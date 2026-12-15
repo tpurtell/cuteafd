@@ -45,6 +45,10 @@ fn is_mcg_codebook(codebook: &cuteafd_loader_io::formats::exl3_storage::Exl3Code
 /// blocks wider than 128. The mix of the layer's rows applies it; the kernels' own gate / up sign
 /// tables are then ones (`Exl3Weights::prepare_wide_input`).
 pub const INPUT_MIX_SIGNS: &str = "input_mix_suh";
+/// What the names of the input mix programs start with.
+pub const INPUT_MIX_PREFIX: &str = "expert_reply_exl3_input_mix_h";
+/// The exported program that mixes rows of `hidden` values for an input rotation of `rotation`.
+pub fn input_mix_program(hidden: usize, rotation: usize) -> String { format!("{INPUT_MIX_PREFIX}{hidden}_r{rotation}") }
 
 fn narrow(rotation: &usize) -> bool { *rotation == 128 }
 

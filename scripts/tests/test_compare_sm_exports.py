@@ -3,6 +3,7 @@ import ast
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -2182,8 +2183,14 @@ def test_exl3_input_mixes_are_linked_beside_the_expert_wire_programs_in_every_bu
         ("exl3_input_mix_h2048_r2048", "trellis_input_mix", {"max_rows": 4096},
          {"features": 2048, "rotation": 2048, "max_rows": 4096})]
     # The loader asks for the same names, and no build kind leaves them out.
-    weights = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/experts/exl3.rs").read_text()
-    assert 'PROGRAM_PREFIX: &\'static str = "expert_reply_exl3_input_mix_h"' in weights
+    residency = (ROOT / "rust/crates/cuteafd-loader-placement/src/families/deepseek_v41/v41_exl3_residency.rs").read_text()
+    assert 'INPUT_MIX_PREFIX: &str = "expert_reply_exl3_input_mix_h"' in residency
+    # Every width the planner lets a family use is exported, and no other.
+    geometry = (ROOT / "rust/crates/cuteafd-core/src/expert_geometry.rs").read_text()
+    table = re.search(r"const WIDE_ROUTED_INPUTS: .*?= &\[(.*?)\n    \];", geometry, re.S)[1]
+    planned = {(int(re.search(rf"const {family}: Self = Self {{ hidden: (\d+)", geometry)[1]), int(width))
+               for family, widths in re.findall(r"\(Self::(\w+), &\[([\d, ]+)\]\)", table) for width in widths.split(",")}
+    assert planned == set(exporter.EXL3_INPUT_MIXES)
     source = (ROOT / "python/tools/aot/export_b12x_dsv4_aot.py").read_text()
     family = source[source.index('        if name == "expert_reply":'):]
     assert family.index("exl3_input_mix_programs(") < family.index('"CUTEAFD_BUILD_KIND"')

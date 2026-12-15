@@ -87,6 +87,18 @@ fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
         // No SM121 FP8 role in the kit: MC Spark ranks run their own EXL3 package.
         let (manifest, _) = build_union_program_kit(kit.path(), false)?;
         testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+        if snapshot == "fitq-wide" {
+            // Routed layers on Sparks alone still need the mix program of the build.
+            use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit_without;
+            let (name, kit) = (cuteafd_loader_placement::input_mix_program(2048, 2048), tempfile::tempdir()?);
+            let (manifest, _) = build_union_program_kit_without(kit.path(), false, None, Some(&name))?;
+            testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+            let reason = match input.plan(&options(1, 2, Some(0), &manifest)) {
+                Ok(plan) => { assert!(!plan.native_serving_admitted); format!("{:?}", plan.hints) }
+                Err(error) => format!("{error:#}"),
+            };
+            assert!(reason.contains(&name), "{reason}");
+        }
         for (rtx, sparks) in [(1usize, 2usize), (1, 1), (2, 4), (1, 4)] {
             for onboard in [0usize, 12] {
                 let mut opts = options(rtx, sparks, Some(onboard), &manifest);

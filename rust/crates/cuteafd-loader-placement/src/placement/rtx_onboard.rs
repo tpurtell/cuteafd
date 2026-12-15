@@ -106,6 +106,23 @@ pub fn fp8_workspace_requests(fp8: &crate::formats::fp8_experts::Fp8ExpertTensor
     Ok(requests)
 }
 
+/// The owners of routed layers with a wide input rotation, RTX or Spark, mix the rows with a program of their kit:
+/// refuse a kit without it here, not when an engine loads. Reads nothing for a package that rotates in 128.
+fn require_input_mixes(programs: &std::collections::BTreeSet<String>, manifest: &std::path::Path) -> Result<()> {
+    if programs.is_empty() { return Ok(()); }
+    #[derive(serde::Deserialize)]
+    struct Kit { programs: Vec<Entry> }
+    #[derive(serde::Deserialize)]
+    struct Entry { name: String }
+    let kit: Kit = serde_json::from_slice(&std::fs::read(manifest).with_context(|| format!("read {}", manifest.display()))?)
+        .with_context(|| format!("program names of {}", manifest.display()))?;
+    for program in programs {
+        ensure!(kit.programs.iter().any(|entry| entry.name == *program), "the routed experts' wide input rotation needs {program}, \
+            which {} does not list; rebuild or update the program kit", manifest.display());
+    }
+    Ok(())
+}
+
 /// Locate an installed `<package>/<layout>` EXL3 directory beside `manifest` (or in `image_lib`),
 /// returning `Ok(None)` when absent so callers with a sealed census fallback can distinguish an
 /// uninstalled layout from a malformed one.
@@ -115,6 +132,7 @@ pub fn exl3_layout_package(
     layout: &str,
 ) -> Result<Option<std::path::PathBuf>> {
     let exl3 = catalog.exl3().context("EXL3 package lookup needs EXL3 expert headers")?;
+    if let Some(manifest) = manifest { require_input_mixes(&exl3.input_mix_programs(), manifest)?; }
     let family = catalog
         .routed_experts()
         .geometry()?

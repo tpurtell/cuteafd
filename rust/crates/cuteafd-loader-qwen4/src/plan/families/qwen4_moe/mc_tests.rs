@@ -1130,7 +1130,7 @@ fn mc_native_mtp_rejects_incomplete_packed_experts() -> anyhow::Result<()> {
 /// kit without the wide programs is refused; and the same package in format 1.0 plans as before.
 #[test]
 fn mc_fitq_wide_inputs_plan_on_one_and_two_rtx_with_their_own_programs() -> anyhow::Result<()> {
-    use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit_with, placement::families::qwen4::moe_plan::Model};
+    use crate::placement::families::qwen4::moe_plan::{tests::{build_union_program_kit_with, build_union_program_kit_without}, Model};
     use cuteafd_loader_placement::{V41Exl3Layer, INPUT_MIX_SIGNS};
     for (bits, tiers) in [(4, [4, 6]), (FITQ_Q3K2, FITQ_Q3_TIERS), (FITQ_Q3K3, FITQ_Q3_TIERS)] {
         let (wide, flat) = (snapshot("fitq-wide", bits), snapshot("fitq", bits));
@@ -1177,6 +1177,27 @@ fn mc_fitq_wide_inputs_plan_on_one_and_two_rtx_with_their_own_programs() -> anyh
                     let plan = input.plan(&mtp_layout_options(rtx, &manifest, false));
                     let served = plan.as_ref().is_ok_and(|plan| plan.fits && plan.placement_supported && plan.native_serving_admitted);
                     assert_eq!(served, fits, "K{bits} {view} {rtx} RTX: {:?}", plan.map(|plan| plan.hints));
+                }
+            }
+            // A kit with the wide core but without the routed input mix is refused when planning, by the
+            // program's name; format 1.0 does not ask for it.
+            let name = cuteafd_loader_placement::input_mix_program(2048, 2048);
+            for (dir, kit_programs, wide) in [(&flat, &programs[0], false), (&wide, &programs[1], true)] {
+                let kit = tempfile::tempdir()?;
+                let (manifest, _) = build_union_program_kit_without(kit.path(), false, Some(kit_programs), Some(&name))?;
+                testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", tiers);
+                let input = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), view)?, crate::FAMILIES)?;
+                let catalog = input.expert_catalog()?;
+                for tp in [1, 2] {
+                    let found = cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package(&catalog, Some(&manifest), tp);
+                    assert_eq!(found.as_ref().err().map(|error| error.to_string().contains(&name)), wide.then_some(true), "{found:?}");
+                }
+                for rtx in [1, 2] {
+                    let reason = match input.plan(&mtp_layout_options(rtx, &manifest, false)) {
+                        Ok(plan) => { assert!(!wide || !plan.native_serving_admitted); format!("{:?}", plan.hints) }
+                        Err(error) => format!("{error:#}"),
+                    };
+                    assert_eq!(reason.contains(&name), wide, "K{bits} {view} {rtx} RTX: {reason}");
                 }
             }
         }

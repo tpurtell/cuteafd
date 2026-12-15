@@ -116,8 +116,9 @@ A FITQ package whose matrices state their rotation widths declares `"fitq_format
 `suh` as `[K / R, R]` and `svh` as `[N / R, R]`, with R a power of two from 128 to 4096 (outputs: 128),
 and repeats the widths in the matrix's `tensor_storage` entry as
 `"rotation": {"input": R, "output": 128}`. Without the key the package is format 1.0: flat sign
-vectors and 128-wide blocks. An engine refuses other values and packages that mix both layouts. Which
-widths a model runs is on its model page.
+vectors and 128-wide blocks. An engine refuses other values, packages that mix both layouts and widths
+the model's family does not run (routed experts: `ExpertGeometry::wide_routed_inputs`). Which widths a
+model runs is on its model page.
 
 The optional top-level `exl3_codebook` object records the uniform EXL3
 codebook used by a direct MC package. Its fields are `name` and `multiplier`.

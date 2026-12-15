@@ -252,8 +252,10 @@ impl CheckpointView {
             };
             check_references(&value, &allowed_quant, &index_name)?;
             bind(name, &bytes);
-            // The parsed storage map is an object only when it names FITQ Q codes.
-            stores_fitq_q |= name != config_name && value.get("tensor_storage").is_some_and(Value::is_object);
+            // The parsed storage map keeps the FITQ codes it names; q4k6, a core code, has no unit to read.
+            stores_fitq_q |= name != config_name && value.get("tensor_storage").and_then(Value::as_object)
+                .is_some_and(|modules| modules.values().any(|module| module["codebook"].as_str()
+                    .is_some_and(|code| cuteafd_loader_io::formats::exl3_storage::fitq_q_key(code).is_some())));
             if name != config_name && quantize_config.is_none() { quantize_config = Some(Arc::new(value)); }
         }
         let weight_map = if snapshot.join(&index_name).is_file() {

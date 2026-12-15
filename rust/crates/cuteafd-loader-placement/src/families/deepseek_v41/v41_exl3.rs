@@ -113,7 +113,7 @@ impl V41Exl3Projection {
                 vec![self.input_features],
                 self.input_features * 2,
             ),
-            "svh" => (
+            "svh" if self.input_rotation == 128 => (
                 DType::F16,
                 vec![self.output_features],
                 self.output_features * 2,
@@ -297,6 +297,13 @@ impl V41Exl3Manifest {
         let up = V41Exl3ProjectionKind::Up;
         (0..self.experts.layers).filter_map(|layer| self.naming.projection(false, layer, 0, up))
             .filter_map(|name| self.projections.get(&name)).map(|p| p.input_rotation).collect()
+    }
+
+    /// The programs that mix the rows of this package's wide gate / up inputs, target and draft; empty for a
+    /// package that rotates in 128.
+    pub fn input_mix_programs(&self) -> std::collections::BTreeSet<String> {
+        self.projections.values().filter(|p| p.input_rotation != 128)
+            .map(|p| crate::input_mix_program(p.input_features, p.input_rotation)).collect()
     }
 
     pub fn package_name(&self, family: &str) -> String {
@@ -637,6 +644,15 @@ enum TierScope {
     Backbone,
 }
 
+/// Refuses a routed input rotation the model's family does not run ([`cuteafd_core::ExpertGeometry::wide_routed_inputs`]).
+fn check_routed_input(name: &str, rotation: usize, geometry: Option<&cuteafd_core::ExpertGeometry>) -> Result<()> {
+    let wide = geometry.map_or(&[][..], |geometry| geometry.wide_routed_inputs());
+    ensure!(rotation == 128 || wide.contains(&rotation), "projection {name} states a {rotation}-wide input rotation; \
+        the routed experts of {} run {}", geometry.and_then(|geometry| geometry.family()).unwrap_or("this model"),
+        if wide.is_empty() { "128 only".to_owned() } else { format!("128 and {wide:?}") });
+    Ok(())
+}
+
 fn build_deepseek_v4_manifest(
     storage: Exl3StorageSource,
     derived: &Exl3StorageMap,
@@ -694,6 +710,7 @@ fn build_deepseek_v4_manifest(
         (stages, experts)
     };
     let (hidden, intermediate) = (backbone.hidden, backbone.intermediate);
+    let geometry = backbone.geometry().ok();
     let mut projections = BTreeMap::new();
     let mut target = BTreeMap::new();
     let mut routed_codebook = None;
@@ -743,6 +760,7 @@ fn build_deepseek_v4_manifest(
                         "projection {name} states a {}-wide input rotation; the down kernels rotate in 128",
                         module.rotation()[0]
                     );
+                    check_routed_input(&name, module.rotation()[0], geometry.as_ref())?;
                     let projection = V41Exl3Projection {
                         input_rotation: module.rotation()[0],
                         name: name.clone(),
@@ -1235,6 +1253,48 @@ mod tests {
             }
             out
         }).collect()
+    }
+
+    /// A wide input rotation states its width in the sign shapes of both records: the tensor contract of such a
+    /// projection takes neither flat `suh` nor flat `svh`; a 128-wide one takes both spellings of 128.
+    #[test]
+    fn wide_projections_take_no_flat_sign_record() {
+        let (_, _, _, headers) = deepseek_v4_publication_with(|_| 4, &[]);
+        let header = |suffix: &str, shape: &[usize]| {
+            let mut tensor = fitq_headers(&headers).into_iter().find(|h| h.name.ends_with(&format!("gate_proj.{suffix}"))).unwrap();
+            (tensor.shape, tensor.byte_length) = (shape.to_vec(), 2 * shape.iter().product::<usize>() as u64);
+            tensor
+        };
+        let name = header("suh", &[256]).name.trim_end_matches(".suh").to_owned();
+        let flat = V41Exl3Projection { name, kind: V41Exl3ProjectionKind::Gate, input_features: 256, output_features: 384,
+            bits: 4, input_rotation: 128, codebook: cuteafd_loader_io::Exl3Codebook::Fitq };
+        let wide = V41Exl3Projection { input_rotation: 256, ..flat.clone() };
+        for (suffix, shape, takes) in [("suh", &[256][..], [true, false]), ("svh", &[384], [true, false]),
+            ("suh", &[1, 256], [false, true]), ("suh", &[2, 128], [true, false]), ("svh", &[3, 128], [true, true])] {
+            let tensor = header(suffix, shape);
+            assert_eq!([flat.validate_tensor(&tensor).is_ok(), wide.validate_tensor(&tensor).is_ok()], takes, "{suffix} {shape:?}");
+        }
+    }
+
+    /// Only the families that name a wide routed input take one, each its own widths; the refusal names the family.
+    #[test]
+    fn wide_routed_inputs_are_refused_by_family_name() {
+        use cuteafd_core::ExpertGeometry as G;
+        assert_eq!(G::QWEN4_MOE.wide_routed_inputs(), [2048]);
+        for (family, _) in G::FAMILIES {
+            for &width in family.wide_routed_inputs() {
+                assert!(width.is_power_of_two() && width > 128 && family.hidden as usize % width == 0, "{family:?}");
+            }
+        }
+        check_routed_input("m.up_proj", 2048, Some(&G::QWEN4_MOE)).unwrap();
+        for (family, _) in G::FAMILIES { check_routed_input("m.up_proj", 128, Some(&family)).unwrap(); }
+        check_routed_input("m.up_proj", 128, None).unwrap();
+        for (width, family, reason) in [(1024, Some(G::QWEN4_MOE), "qwen4moe run 128 and [2048]"),
+            (4096, Some(G::MIMO_V26_PRO), "mimop run 128 only"), (2048, Some(G::HY4_FLASH), "hy4f run 128 only"),
+            (2048, None, "this model run 128 only")] {
+            let error = check_routed_input("m.up_proj", width, family.as_ref()).unwrap_err().to_string();
+            assert!(error.contains("m.up_proj") && error.contains(reason), "{error}");
+        }
     }
 
     /// FITQ routed experts load their row scales and always resolve the (4,6)

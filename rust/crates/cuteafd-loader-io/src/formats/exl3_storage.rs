@@ -544,6 +544,12 @@ pub fn exl3_module<'a>(
             malformed(extra, format!("unexpected member .{extra} beside an EXL3 trellis"))
         });
     }
+    // Both sign records are flat (format 1.0) or both state their width (format 2): a mix would read as flat
+    // in one check and as wide in the other.
+    if tensors["suh"].shape.len() != tensors["svh"].shape.len() {
+        return Err(malformed("svh", format!("FITQ signs of shape {:?} beside suh {:?} (both flat, or both stating a rotation)",
+            tensors["svh"].shape, tensors["suh"].shape)));
+    }
     Ok(Exl3Module { codebook, bits, input_features: k, output_features: n, tensors })
 }
 
@@ -963,6 +969,7 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
         let ok = match key.as_str() {
             "method" | "format" | "checkpoint_format" => value == "exl3",
             "codebook" => matches!(value.as_str(), Some("mcg" | "mul1" | "fitq")),
+            FITQ_FORMAT_KEY => value.as_u64() == Some(FITQ_FORMAT_ROTATION) && object.get("codebook").is_some_and(|book| book == "fitq"),
             // Whether the quantizer folded output scales into svh; the
             // kernels apply svh per channel either way.
             "out_scales" => matches!(value.as_str(), Some("auto" | "never")),
@@ -980,6 +987,7 @@ pub fn check_quantization_config(quant: &Value) -> Result<(), Exl3StorageError> 
             let reason = match key.as_str() {
                 "codebook" => "this build runs the MCG, MUL1 or FITQ codebook",
                 "tensor_storage" => "an inline storage map belongs in quantize_config.json",
+                FITQ_FORMAT_KEY => "this build reads format 2 of codebook fitq (absent: 1.0)",
                 _ => "unsupported EXL3 storage contract",
             };
             return Err(config(key, value, reason));
@@ -1541,7 +1549,9 @@ mod tests {
             ("a lost format key", load(&[2, 2048], &[2, 128], record(2048, 128), None), "declares no fitq_format"),
             ("flat signs in format 2", load(&[4096], &[256], None, two()), "flat FITQ signs"),
             ("a record on flat signs", load(&[4096], &[256], record(128, 128), None), "whose sign records state none"),
-            ("one flat side", load(&[2, 2048], &[256], None, two()), "flat FITQ signs"),
+            ("one flat side", load(&[2, 2048], &[256], None, two()), "both flat, or both stating a rotation"),
+            ("a flat output in format 1.0", load(&[2, 2048], &[256], None, None), "both flat, or both stating a rotation"),
+            ("a flat input in format 1.0", load(&[4096], &[2, 128], None, None), "both flat, or both stating a rotation"),
             ("another format", load(&[4096], &[256], None, Some(serde_json::json!(3))), "is not a format this build reads"),
             ("a wide output", load(&[2, 2048], &[1, 256], record(2048, 256), two()), "output rotation of 256"),
             ("no power of two", load(&[4, 1024 + 512], &[2, 128], None, two()), "FITQ signs of shape"),
@@ -1549,6 +1559,23 @@ mod tests {
         ] {
             let error = result.expect_err(case);
             assert!(error.contains(reason), "{case}: {error}");
+        }
+    }
+
+    /// A checkpoint without a storage map declares its format in `config.json` alone: only format 2, and only
+    /// beside the FITQ codebook.
+    #[test]
+    fn a_config_alone_declares_fitq_format_2_beside_codebook_fitq_only() {
+        let check = |codebook: Option<&str>, format: Value| {
+            let mut config = serde_json::json!({"quant_method": "exl3", "bits": 4, FITQ_FORMAT_KEY: format});
+            if let Some(codebook) = codebook { config["codebook"] = codebook.into(); }
+            check_quantization_config(&config)
+        };
+        check(Some("fitq"), serde_json::json!(2)).unwrap();
+        for (codebook, format) in [(Some("fitq"), serde_json::json!(1)), (Some("fitq"), serde_json::json!(3)), (Some("fitq"), serde_json::json!("2")),
+            (Some("mcg"), serde_json::json!(2)), (Some("mul1"), serde_json::json!(2)), (None, serde_json::json!(2))] {
+            let error = check(codebook, format.clone()).expect_err(&format!("{codebook:?} {format}")).to_string();
+            assert!(error.contains(FITQ_FORMAT_KEY) && error.contains("format 2 of codebook fitq"), "{error}");
         }
     }
 
