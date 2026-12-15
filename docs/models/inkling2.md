@@ -60,8 +60,8 @@ MXFP8 W8A8, NVFP4 W4A4 and EXL3 trellis.
 Decode and verify graphs run on live-row buckets by default (`DECODE_GRAPH_BUCKETS=auto`,
 #650): one graph per rung of the shared ladder instead of one per row count, with
 the same output and 143 MB of graphs instead of 392 MB at C16 on 1 RTX + 4
-Sparks, at unchanged C1 speed (within 1%). The `k8-compact` core and BMS KV formats keep
-exact-row graphs. Numbers and limits are in the `DECODE_GRAPH_BUCKETS` row of
+Sparks, at unchanged C1 speed (within 1%). BMS KV formats keep exact-row graphs. The
+`k8-compact` core buckets too; its speed against exact rows is not measured. Numbers and limits are in the `DECODE_GRAPH_BUCKETS` row of
 [options](../options.md).
 
 Serving status, layouts, configs and measurements land here stage by stage;

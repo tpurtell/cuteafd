@@ -72,6 +72,9 @@ loaded or charged, and are not converted by `fp8-compact`.
 Plain checkpoints have no implicit compact views.
 FP8 conversion retains the family's existing runtime scope; no tower,
 router, embedding or routed expert is converted by core selection.
+The view also decides the decode graphs: `k8-compact` and `fp8-compact` use
+live-row buckets under `DECODE_GRAPH_BUCKETS=auto`, while `k6-compact` and the
+BF16 `original` core have no live projection route and keep exact-row graphs.
 
 `fp8-compact` converts the selected target-owned original attention, dense/shared FFN
 and vocabulary-head matrices to block FP8. It leaves native keep tensors,
