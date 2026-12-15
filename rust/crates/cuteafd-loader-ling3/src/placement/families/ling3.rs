@@ -311,14 +311,24 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
     let width = |layer: usize, rank: usize| cuteafd_core::tp_units::LayerShard::new(cfg.moe_intermediate,
         crate::families::ling3::weights::BLOCK, layer, inv.sparks, rank).map(|shard| shard.width as u64)
         .map_err(|error| invalid(format!("ling3 Spark slice: {error:?}")));
-    // Decode stays on m80. The family decides which prefill capacities
-    // are admitted; unsupported geometries retain the sizing-only forecast.
-    let decode = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u64;
-    let prefill = crate::plan::families::ling3::prefill_limits(inv.sparks).max_unit_rows;
-    let k4 = if inv.spark_k4 && (cfg.hidden, cfg.experts, cfg.topk, cfg.moe_intermediate) == (4096, 512, 8, 1280)
-        && s.decode_rows <= decode && rows <= decode.max(prefill) {
-        Some(crate::plan::families::ling3::spark_executions(s.decode_rows as u32, rows, s.prefill.waves)
-            .map_err(refusal)?)
+    // Decode stays on the fixed class brick (m80 EXL3 / m64 FP8). The family decides which
+    // prefill capacities are admitted; unsupported geometries retain the sizing-only forecast.
+    let release_shape = (cfg.hidden, cfg.experts, cfg.topk, cfg.moe_intermediate) == (4096, 512, 8, 1280);
+    let spark_exec = if release_shape && inv.sparks > 0 {
+        if inv.spark_k4 {
+            let decode = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u64;
+            let prefill = crate::plan::families::ling3::prefill_limits(inv.sparks).max_unit_rows;
+            (s.decode_rows <= decode && rows <= decode.max(prefill)).then(|| {
+                crate::plan::families::ling3::spark_executions(s.decode_rows as u32, rows, s.prefill.waves)
+                    .map_err(refusal)
+            }).transpose()?
+        } else {
+            let export = cuteafd_core::expert_geometry::LingFixed64::FP8_CAPACITY as u64;
+            (s.decode_rows <= export && rows <= export).then(|| {
+                crate::plan::families::ling3::spark_executions_fp8(s.decode_rows as u32, rows, s.prefill.waves)
+                    .map_err(refusal)
+            }).transpose()?
+        }
     } else { None };
     let layers = cfg.routed_layers();
     for (option, &count) in counts.iter().enumerate() {
@@ -330,28 +340,44 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             continue;
         }
         if count > 0 {
+            let mut classes = std::collections::BTreeSet::new();
+            for &layer in &layers[..count] {
+                classes.insert(crate::families::ling3::routed::layer_slice(cfg, layer, gpus, 0).map_err(refusal)?.class);
+            }
+            let bank_count = classes.len();
+            let expert_width = (cfg.moe_intermediate / gpus) as u64;
+            let rtx_workspace = if inv.spark_k4 {
+                workspace::rtx_exl3_workspace(cfg, expert_width, bank_count)
+            } else {
+                let (scratch, output) = workspace::rtx_fp8_workspace_for(cfg, expert_width);
+                scratch + output
+            };
             for gpu in 0..gpus {
                 let mut packed = crate::families::ling3::weights::Packed::default();
                 for layer in &inv.routed[..count] { packed.extend(if gpus == 1 { layer.whole } else { layer.halves }); }
                 let location = Location::coordinator(gpu as u8);
                 components.extend(when(p::weight_arena_extent_components(&format!("ling3.r{gpu}.experts.{count}"),
                     packed.bytes(), location, Lifetime::RESIDENT, maximum, MemoryKind::Experts)?, &activation));
-                let expert_width = (cfg.moe_intermediate / gpus) as u64;
                 components.extend(when(fixed(format!("ling3.r{gpu}.experts.{count}.workspace"), location,
-                    workspace::rtx_expert_bytes(cfg, rows.max(s.decode_rows), expert_width), live,
-                    Category::Workspace, "onboarded expert workspace (provisional #505)", maximum)
+                    rtx_workspace, live, Category::Workspace,
+                    "onboarded RTX routed-expert workspace", maximum)
                     .into_iter().collect(), &activation));
             }
         }
         if remote {
             use crate::{families::ling3::routed::LingRoutedFormat, families::ling3::routed::LingRoutedRole};
             use crate::plan::experts::ling::{ling_bank_recipe, LingHome};
-            if let Some(executions) = &k4 {
-                let banks = ling_bank_recipe(cfg, LingRoutedFormat::Exl3K45Mul1,
+            if let Some(executions) = &spark_exec {
+                let format = if inv.spark_k4 { LingRoutedFormat::Exl3K45Mul1 } else { LingRoutedFormat::Fp8 };
+                let banks = ling_bank_recipe(cfg, format,
                     LingHome { world: if count == 0 { 0 } else { gpus }, layers: &layers[..count] },
                     LingHome { world: inv.sparks, layers: &layers[count..] }).map_err(refusal)?;
                 for (rank, banks) in banks.ranks(LingRoutedRole::Spark).iter().enumerate() {
-                    let workspace = workspace::spark_k4_workspace(banks, executions).map_err(refusal)?;
+                    let workspace = if inv.spark_k4 {
+                        workspace::spark_k4_workspace(banks, executions)
+                    } else {
+                        workspace::spark_fp8_workspace(cfg, banks, executions)
+                    }.map_err(refusal)?;
                     for (name, bytes) in [("execution", workspace.device_bytes), ("staging", workspace.pinned_bytes)] {
                         components.extend(when(fixed(format!("ling3.spark{rank}.experts.{count}.{name}"), spark(rank), bytes,
                             live, Category::Workspace, "Ling class programs and route staging", maximum)
@@ -376,7 +402,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
             .ok_or(Refusal::Overflow("Spark runtime residual"))?;
         for rank in 0..inv.sparks {
-            if k4.is_none() {
+            if spark_exec.is_none() {
                 let widest = inv.routed.iter().map(|layer| width(layer.layer, rank)).collect::<Result<Vec<_>, _>>()?
                     .into_iter().max().unwrap_or(0);
                 components.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(0, maximum),
@@ -430,6 +456,15 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
     };
     contract.add_driver_page_tables();
     Ok(contract)
+}
+
+/// Read the admitted onboarded RTX expert workspace on `gpu` for the selected onboarding count.
+pub fn rtx_expert_workspace(plan: &p::ResolvedPlan, gpu: usize, onboard: usize) -> anyhow::Result<u64> {
+    let id = format!("ling3.r{gpu}.experts.{onboard}.workspace");
+    plan.facts.allocations.iter()
+        .find(|a| a.id == id && a.location.device == Device::Coordinator(gpu as u8))
+        .map(|a| a.bytes)
+        .ok_or_else(|| anyhow::anyhow!("missing admitted Ling RTX expert workspace owner {id}"))
 }
 
 /// Read the two retained workspace owners from the selected onboarding profile.
@@ -586,8 +621,54 @@ pub fn solve(cfg: &Ling3Config, inv: &Inventory, s: &Settings, mut budgets: Vec<
         spark_reply_formats: if inv.sparks > 0 { s.replies } else { Default::default() },
     };
     let named = owner_names(&contract);
-    p::solve_prepared(request, budgets.clone(), &Prepared(contract), &pool)
+    let prepared = Prepared(contract);
+    // Keep automatic onboarding at 0 whenever the Spark ranks already hold every routed layer
+    // (preserving existing 1-RTX KV headroom and prefill path until onboarding is qualified, #768).
+    // Fall back to automatic onboarding when zero onboarded layers cannot fit on the Sparks.
+    if s.onboard == p::Pin::Auto && inv.sparks > 0 {
+        let mut zero = request.clone();
+        zero.onboard = p::Pin::Exact(0);
+        if let Ok(plan) = p::solve_prepared(zero, budgets.clone(), &prepared, &pool) {
+            return Ok(plan);
+        }
+    }
+    p::solve_prepared(request, budgets.clone(), &prepared, &pool)
         .map_err(|refusal| with_owners(refusal, &budgets, &named))
+}
+
+/// Whether every routed layer fits on the Spark ranks (`onboard == 0`) for the given Spark budgets.
+/// Runs purely from headers and Spark capacities (zero CUDA state) so startup knows whether
+/// automatic onboarding needs to preload RTX expert code modules during pre-weight inventory.
+pub fn sparks_fit_all_routed(
+    cfg: &Ling3Config,
+    inv: &Inventory,
+    s: &Settings,
+    spark_bytes: &[u64],
+    host: (u64, u64),
+    headroom: u64,
+) -> bool {
+    if inv.sparks == 0 || spark_bytes.len() != inv.sparks {
+        return false;
+    }
+    let mut budgets: Vec<p::Budget> = (0..inv.gpus)
+        .map(|gpu| planned_budget(gpu as u8, 1u64 << 40))
+        .collect();
+    budgets.extend(spark_bytes.iter().enumerate().map(|(rank, &bytes)| spark_budget(rank as u8, bytes)));
+    budgets.push(p::Budget {
+        id: "host".into(),
+        locations: vec![Location::HOST, Location::PINNED],
+        physical_bytes: host.0,
+        logical_bytes: host.0,
+        headroom,
+        baseline: p::Baseline::Forecast {
+            occupied: host.0.saturating_sub(host.1),
+            source: "host memory".into(),
+            assumed: false,
+        },
+    });
+    let mut zero = s.clone();
+    zero.onboard = p::Pin::Exact(0);
+    solve(cfg, inv, &zero, budgets).is_ok()
 }
 
 /// One contract owner a capacity witness may name.

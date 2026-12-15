@@ -459,13 +459,20 @@ fn installed_ling3_min_and_max_layouts_from_bound_owners() {
     let max = plan(2, 6, 64, Some(80));
     assert!(max.fits && max.sizing_admitted && !max.executable(), "max: {:?}", max.hints);
     assert!(max.memory_layout.as_ref().unwrap().pool_tokens >= 2 << 20);
-    // Min: one RTX needs five Sparks for the FP8 experts; four refuse naming the Spark expert owner.
+    // Min: one RTX needs five Sparks for the FP8 experts (509 GiB fits on 5x110 GiB Sparks with
+    // onboard=0); four Sparks with MTP+vision on 1 RTX refuses naming the Spark expert owner,
+    // while 2 RTX + 4 Sparks fits by automatically onboarding the Spark overflow onto the RTX pair.
     let min = plan(1, 5, 16, None);
-    assert!(min.fits && min.sizing_admitted, "min: {:?}", min.hints);
+    assert!(min.fits && min.sizing_admitted && min.onboard_layers == Some(0), "min: {:?}", min.hints);
     assert!(refused_naming(&plan(1, 4, 16, None), "ling3.spark0.experts.{n}"));
-    // One RTX + 6 Sparks still admits C64 with 80 device marks (36.7 GiB of KDA) by onboarding fewer layers.
+    let overflow = plan(2, 4, 16, None);
+    assert!(overflow.fits && overflow.sizing_admitted && overflow.onboard_layers.unwrap_or(0) > 0,
+        "2 RTX + 4 Sparks FP8 auto must onboard Spark overflow onto 2x RTX: {:?}", overflow.hints);
+    // Six Sparks already hold all 68 FP8 layers, so auto keeps 0 onboarded layers at both C16 and
+    // C64 with 80 device marks (36.7 GiB of KDA), preserving maximum RTX KV pool.
+    assert_eq!(plan(1, 6, 16, None).onboard_layers, Some(0));
     let c64 = plan(1, 6, 64, Some(80));
-    assert!(c64.fits && c64.onboard_layers < plan(1, 6, 16, None).onboard_layers, "{:?}", c64.hints);
+    assert!(c64.fits && c64.onboard_layers == Some(0), "{:?}", c64.hints);
 }
 
 /// The plain EXL3-K4 package (#515), synthesized from the release's own headers
@@ -505,7 +512,33 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     // Min: one RTX (about 15 onboarded K4 layers) + two Sparks; one Spark refuses naming its expert owner.
     let min = plan(1, 2, 16, None);
     assert!(min.fits && min.sizing_admitted, "K4 min: {:?}", min.hints);
+    assert!(min.onboard_layers.unwrap_or(0) > 0, "1 RTX + 2 Sparks K4 auto must onboard overflow layers");
     assert!(refused_naming(&plan(1, 1, 16, None), "ling3.spark0.experts.{n}"));
+    // Automatic onboarding keeps 0 layers wherever Sparks already fit all 68 K4 layers (1 RTX + 4 Sparks),
+    // preserving the ~12M KV pool of existing configs while still allowing explicit RTX_EXPERT_LAYERS=N.
+    let auto_1x4 = {
+        let mut options = cluster(1, 4);
+        options.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+        let layout = options.layout.as_mut().unwrap();
+        layout.native_mtp_layers = 0;
+        layout.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Auto);
+        input.plan(&options).unwrap()
+    };
+    assert!(auto_1x4.fits && auto_1x4.wip_launchable(), "1x4 auto: {:?}", auto_1x4.hints);
+    assert_eq!(auto_1x4.onboard_layers, Some(0), "1 RTX + 4 Sparks auto must keep 0 onboarded layers");
+    assert!(auto_1x4.memory_layout.as_ref().unwrap().pool_tokens > 10_000_000,
+        "1 RTX + 4 Sparks auto must preserve full KV pool, got {}",
+        auto_1x4.memory_layout.as_ref().unwrap().pool_tokens);
+    let explicit_4 = {
+        let mut options = cluster(1, 4);
+        options.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+        let layout = options.layout.as_mut().unwrap();
+        layout.native_mtp_layers = 0;
+        layout.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(4));
+        input.plan(&options).unwrap()
+    };
+    assert!(explicit_4.fits && explicit_4.wip_launchable(), "1x4 explicit 4: {:?}", explicit_4.hints);
+    assert_eq!(explicit_4.onboard_layers, Some(4));
     // C64 with 80 device marks needs a third Spark on one RTX; two RTX + four Sparks is the max layout.
     for (gpus, sparks, c, marks) in [(1, 2, 64, Some(80)), (1, 3, 64, Some(80)), (2, 2, 64, Some(80)), (2, 4, 64, Some(80))] {
         plan(gpus, sparks, c, marks);
@@ -592,7 +625,8 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     let refusal = cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&served, &deployment).err().unwrap();
     assert_eq!(refusal.downcast_ref::<cuteafd_loader_placement::plan::experts_core::SparkRecipeRefusal>(),
         Some(&cuteafd_loader_placement::plan::experts_core::SparkRecipeRefusal::UnknownPackage("ling3:unknown".into())));
-    // Official FP8 inventory on 2x RTX + 8 Sparks admits with auto onboarding and Layers attention.
+    // Official FP8 inventory on 2x RTX + 8 Sparks admits with auto=0 (8 Sparks hold all 68 layers)
+    // and Layers attention, while 2x RTX + 4 Sparks automatically onboards overflow layers onto 2x RTX.
     let mut fp8_opts = cluster(2, 8);
     fp8_opts.vision = Off;
     let fp8_layout = fp8_opts.layout.as_mut().unwrap();
@@ -602,7 +636,54 @@ fn installed_ling3_k4_package_min_and_max_layouts() {
     assert!(fp8_report.fits && fp8_report.sizing_admitted && fp8_report.wip_launchable(),
         "FP8 2xRTX + 8 Sparks: {:?}", fp8_report.hints);
     assert_eq!(fp8_report.attention_placement, cuteafd_loader_placement::placement::AttentionPlacement::Layers);
-    assert!(fp8_report.onboard_layers.unwrap_or(0) > 0, "auto onboarding places routed layers on 2x RTX");
+    assert_eq!(fp8_report.onboard_layers, Some(0), "8 Sparks already fit all 68 FP8 layers");
+    let mut fp8_overflow = cluster(2, 4);
+    fp8_overflow.vision = Off;
+    let fp8_ov_layout = fp8_overflow.layout.as_mut().unwrap();
+    fp8_ov_layout.native_mtp_layers = 0;
+    fp8_ov_layout.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Auto);
+    let fp8_ov_report = source.plan(&fp8_overflow).unwrap();
+    assert!(fp8_ov_report.fits && fp8_ov_report.sizing_admitted && fp8_ov_report.wip_launchable(),
+        "FP8 2xRTX + 4 Sparks: {:?}", fp8_ov_report.hints);
+    assert!(fp8_ov_report.onboard_layers.unwrap_or(0) > 0, "4 Sparks overflow auto-onboards onto 2x RTX");
+
+    // Official FP8 Spark launches admit exact execution & staging owners (not provisional forecasts),
+    // and onboarded RTX expert workspace stays fixed at the m80 EXL3 / m64 FP8 brick across PREFILL_ROWS=64 and 2752.
+    let release_cfg = Ling3Config::from_hf(&source.checkpoint().config).unwrap();
+    for (label, plan_input, is_exl3, prefill_cases) in [
+        ("exl3", &input, true, vec![64u64, 2752u64]),
+        ("fp8", &source, false, vec![64u64]),
+    ] {
+        for gpus in [1usize, 2] {
+            let sparks = if is_exl3 { 4 } else { 6 };
+            let inv = header_inventory(&release_cfg, plan_input, false, gpus, sparks).unwrap();
+            for &prefill_rows in &prefill_cases {
+                let mut s = settings(&release_cfg, 16, 0, 64, cuteafd_core::MlaKvLayout::Fp8);
+                s.mtp = false;
+                s.prefill = p::PrefillShape { rows: prefill_rows, waves: 3 };
+                s.onboard = p::Pin::Exact(4);
+                s.spark_ingress = if is_exl3 {
+                    cuteafd_core::SparkIngress::Bf16
+                } else {
+                    cuteafd_core::SparkIngress::Fp8K32
+                };
+                let solved = recipe::solve(&release_cfg, &inv, &s, budgets(gpus, sparks, 110 * GIB)).unwrap();
+                let width = (release_cfg.moe_intermediate / gpus) as u64;
+                let expected_ws = if is_exl3 {
+                    crate::families::ling3::workspace::rtx_exl3_workspace(&release_cfg, width, 1)
+                } else {
+                    let (scratch, out) = crate::families::ling3::workspace::rtx_fp8_workspace_for(&release_cfg, width);
+                    scratch + out
+                };
+                for gpu in 0..gpus {
+                    assert_eq!(recipe::rtx_expert_workspace(&solved, gpu, 4).unwrap(), expected_ws,
+                        "{label} TP{gpus} gpu{gpu} prefill={prefill_rows}");
+                }
+                let spark_owners = recipe::spark_execution_owners(&solved, sparks, 4).unwrap();
+                assert_eq!(spark_owners.len(), sparks, "{label} TP{gpus} prefill={prefill_rows}");
+            }
+        }
+    }
 }
 
 // Review #1483 R1 findings, one named test each.

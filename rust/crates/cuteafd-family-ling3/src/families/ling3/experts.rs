@@ -408,4 +408,290 @@ mod tests {
             ExpertV2Dtype::Bf16, routes(2, 8, 1), bf16).is_err());
         Ok(())
     }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct EnqueueCall {
+        rank_tag: u16,
+        layer: usize,
+        rows: usize,
+        input_addr: usize,
+        ids_addr: usize,
+        weights_addr: usize,
+    }
+
+    struct FakeRtxOwner<'a> {
+        rank_tag: u16,
+        device_id: i32,
+        shard: crate::shared::experts::rtx::RtxShard,
+        layers: Vec<usize>,
+        chunk_rows: usize,
+        hidden: usize,
+        topk: usize,
+        output: crate::shared::memory::device::Allocation<'a>,
+        calls: std::rc::Rc<std::cell::RefCell<Vec<EnqueueCall>>>,
+    }
+
+    impl<'a> RtxExpertLayer for FakeRtxOwner<'a> {
+        fn shard(&self) -> crate::shared::experts::rtx::RtxShard { self.shard }
+        fn partial(&self) -> PartialDtype { PartialDtype::Bf16 }
+        fn uses_fp8_input(&self) -> bool { false }
+        fn layers(&self) -> &[usize] { &self.layers }
+        fn device(&self) -> i32 { self.device_id }
+        fn workspace_bytes(&self) -> usize { self.output.buffer.bytes }
+        fn decode_chunk_rows(&self) -> usize { self.chunk_rows }
+        fn output(&self) -> *mut c_void { self.output.buffer.ptr }
+
+        unsafe fn enqueue(
+            &mut self,
+            layer: usize,
+            rows: usize,
+            input: ExpertInput,
+            routes: Routes,
+            _stream: *mut c_void,
+            _abort: &mut dyn FnMut(),
+        ) -> Result<()> {
+            ensure!(rows > 0 && rows <= self.chunk_rows, "chunk {rows} exceeds {}", self.chunk_rows);
+            let ExpertInput::Bf16(in_ptr) = input else { anyhow::bail!("expected BF16 input") };
+            self.calls.borrow_mut().push(EnqueueCall {
+                rank_tag: self.rank_tag,
+                layer,
+                rows,
+                input_addr: in_ptr as usize,
+                ids_addr: routes.ids as usize,
+                weights_addr: routes.weights as usize,
+            });
+            // Compute a per-row deterministic BF16 signature from input[r], ids[r], and rank_tag
+            // into self.output[0..rows * hidden] (simulating a fixed-brick owner output buffer).
+            // SAFETY: CPU test fixture owns host-accessible memory for input, routes, and output.
+            unsafe {
+                let src = std::slice::from_raw_parts(in_ptr.cast::<u16>(), rows * self.hidden);
+                let ids = std::slice::from_raw_parts(routes.ids.cast::<u32>(), rows * self.topk);
+                let dst = std::slice::from_raw_parts_mut(self.output.buffer.ptr.cast::<u16>(), rows * self.hidden);
+                for r in 0..rows {
+                    let route_tag = (ids[r * self.topk] & 0xFF) as u16;
+                    for c in 0..self.hidden {
+                        dst[r * self.hidden + c] = src[r * self.hidden + c] ^ route_tag ^ self.rank_tag;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn local_chunked_tp2_writes_every_chunk_at_its_exact_row_offset() -> Result<()> {
+        use crate::shared::experts::rtx::RtxShard;
+        use crate::shared::memory::{device::{Allocation, Device, Stream}, Tag};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use std::{cell::RefCell, rc::Rc};
+
+        const HIDDEN: usize = 8;
+        const TOPK: usize = 4;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let add = library.bf16_add()?;
+
+        // Exercise both brick boundaries: EXL3 (80 rows -> 80 + 80 + 10) and FP8 (64 rows -> 64 + 64 + 12).
+        for (chunk_rows, rows, expected_chunks) in [
+            (SPARK_ROWS, 170usize, vec![(0usize, 80usize), (80, 80), (160, 10)]),
+            (SPARK_FP8_ROWS, 140usize, vec![(0usize, 64usize), (64, 64), (128, 12)]),
+        ] {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let out_alloc = Allocation::new(device, chunk_rows * HIDDEN * 2, Tag::workspace("test/fake-rtx-out"))?;
+            let owner = FakeRtxOwner {
+                rank_tag: 0x3300,
+                device_id: 0,
+                shard: RtxShard::Tp2 { rank: 0 },
+                layers: vec![4, 5],
+                chunk_rows,
+                hidden: HIDDEN,
+                topk: TOPK,
+                output: out_alloc,
+                calls: Rc::clone(&calls),
+            };
+            let mut experts = RoutedExperts {
+                rtx: vec![RtxExperts::new(Box::new(owner))?],
+                nextn: None,
+                spark: None,
+            };
+
+            let input = Allocation::new(device, rows * HIDDEN * 2, Tag::workspace("test/in"))?;
+            let ids = Allocation::new(device, rows * TOPK * 4, Tag::workspace("test/ids"))?;
+            let weights = Allocation::new(device, rows * TOPK * 4, Tag::workspace("test/w"))?;
+            let delta = Allocation::new(device, rows * HIDDEN * 2, Tag::workspace("test/delta"))?;
+            let narrow = Allocation::new(device, rows * HIDDEN * 2, Tag::workspace("test/narrow"))?;
+            // SAFETY: CPU fixture backs Allocations with host-accessible memory.
+            unsafe {
+                let in_slice = std::slice::from_raw_parts_mut(input.buffer.ptr.cast::<u16>(), rows * HIDDEN);
+                let id_slice = std::slice::from_raw_parts_mut(ids.buffer.ptr.cast::<u32>(), rows * TOPK);
+                let d_slice = std::slice::from_raw_parts_mut(delta.buffer.ptr.cast::<u16>(), rows * HIDDEN);
+                for r in 0..rows {
+                    for c in 0..HIDDEN {
+                        in_slice[r * HIDDEN + c] = ((r as u16).wrapping_mul(17)).wrapping_add(c as u16);
+                        d_slice[r * HIDDEN + c] = 0xDEAD;
+                    }
+                    for k in 0..TOPK {
+                        id_slice[r * TOPK + k] = ((r * 3 + k) % 251) as u32;
+                    }
+                }
+                experts.local(
+                    0, &library, &add, 4, rows,
+                    input.buffer, (ids.buffer, weights.buffer), None,
+                    delta.buffer, narrow.buffer, HIDDEN, stream.raw,
+                )?;
+                let recorded = calls.borrow();
+                assert_eq!(recorded.len(), expected_chunks.len());
+                for (call, &(first, n)) in recorded.iter().zip(&expected_chunks) {
+                    assert_eq!((call.layer, call.rows), (4, n));
+                    assert_eq!(call.input_addr, input.buffer.ptr as usize + first * HIDDEN * 2);
+                    assert_eq!(call.ids_addr, ids.buffer.ptr as usize + first * TOPK * 4);
+                    assert_eq!(call.weights_addr, weights.buffer.ptr as usize + first * TOPK * 4);
+                }
+                for r in 0..rows {
+                    let route_tag = (id_slice[r * TOPK] & 0xFF) as u16;
+                    for c in 0..HIDDEN {
+                        let expected = in_slice[r * HIDDEN + c] ^ route_tag ^ 0x3300;
+                        assert_eq!(
+                            d_slice[r * HIDDEN + c], expected,
+                            "chunk_rows={chunk_rows} row={r} col={c} must land at its chunk offset (never row 0)"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_tp2_dispatches_each_rank_to_its_own_owner_and_chunked_tp1_adds_shared() -> Result<()> {
+        use crate::shared::experts::rtx::RtxShard;
+        use crate::shared::memory::{device::{Allocation, Device, Stream}, Tag};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use std::{cell::RefCell, rc::Rc};
+
+        extern "C" fn spy_add_xor(
+            a: *const u16,
+            b: *const u16,
+            out: *mut u16,
+            count: usize,
+            _stream: *mut c_void,
+        ) -> i32 {
+            // Exact elementwise combine so every chunk element is verified bit-for-bit.
+            for i in 0..count {
+                // SAFETY: test-owned contiguous host-backed allocations.
+                unsafe { *out.add(i) = (*a.add(i)).wrapping_add(*b.add(i)); }
+            }
+            0
+        }
+
+        const HIDDEN: usize = 8;
+        const TOPK: usize = 4;
+        const ROWS: usize = 135; // 64 + 64 + 7
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.configure_memory(&library, 1, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let dev0 = Device { library: &library, id: 0 };
+        let dev1 = Device { library: &library, id: 1 };
+        let stream0 = Stream::new(dev0)?;
+        let stream1 = Stream::new(dev1)?;
+        let mut add = library.bf16_add()?;
+        add.with_launch_for_test(spy_add_xor);
+
+        let calls0 = Rc::new(RefCell::new(Vec::new()));
+        let calls1 = Rc::new(RefCell::new(Vec::new()));
+        let owner0 = FakeRtxOwner {
+            rank_tag: 0x1100,
+            device_id: 0,
+            shard: RtxShard::Tp2 { rank: 0 },
+            layers: vec![4],
+            chunk_rows: SPARK_FP8_ROWS,
+            hidden: HIDDEN,
+            topk: TOPK,
+            output: Allocation::new(dev0, SPARK_FP8_ROWS * HIDDEN * 2, Tag::workspace("test/r0-out"))?,
+            calls: Rc::clone(&calls0),
+        };
+        let owner1 = FakeRtxOwner {
+            rank_tag: 0x2200,
+            device_id: 1,
+            shard: RtxShard::Tp2 { rank: 1 },
+            layers: vec![4],
+            chunk_rows: SPARK_FP8_ROWS,
+            hidden: HIDDEN,
+            topk: TOPK,
+            output: Allocation::new(dev1, SPARK_FP8_ROWS * HIDDEN * 2, Tag::workspace("test/r1-out"))?,
+            calls: Rc::clone(&calls1),
+        };
+        let mut experts = RoutedExperts {
+            rtx: vec![RtxExperts::new(Box::new(owner0))?, RtxExperts::new(Box::new(owner1))?],
+            nextn: None,
+            spark: None,
+        };
+
+        let mut run_rank = |rank: usize, dev: Device<'_>, stream: *mut c_void, shared_on: bool| -> Result<Vec<u16>> {
+            let input = Allocation::new(dev, ROWS * HIDDEN * 2, Tag::workspace("test/in"))?;
+            let ids = Allocation::new(dev, ROWS * TOPK * 4, Tag::workspace("test/ids"))?;
+            let weights = Allocation::new(dev, ROWS * TOPK * 4, Tag::workspace("test/w"))?;
+            let shared = Allocation::new(dev, ROWS * HIDDEN * 2, Tag::workspace("test/shared"))?;
+            let delta = Allocation::new(dev, ROWS * HIDDEN * 2, Tag::workspace("test/delta"))?;
+            let narrow = Allocation::new(dev, ROWS * HIDDEN * 2, Tag::workspace("test/narrow"))?;
+            // SAFETY: CPU fixture owns host-accessible memory.
+            unsafe {
+                let in_s = std::slice::from_raw_parts_mut(input.buffer.ptr.cast::<u16>(), ROWS * HIDDEN);
+                let id_s = std::slice::from_raw_parts_mut(ids.buffer.ptr.cast::<u32>(), ROWS * TOPK);
+                let sh_s = std::slice::from_raw_parts_mut(shared.buffer.ptr.cast::<u16>(), ROWS * HIDDEN);
+                for r in 0..ROWS {
+                    for c in 0..HIDDEN {
+                        in_s[r * HIDDEN + c] = (r as u16) * 5 + c as u16;
+                        sh_s[r * HIDDEN + c] = 0x0040 + r as u16;
+                    }
+                    for k in 0..TOPK {
+                        id_s[r * TOPK + k] = (r % 199) as u32;
+                    }
+                }
+                experts.local(
+                    rank, &library, &add, 4, ROWS,
+                    input.buffer, (ids.buffer, weights.buffer),
+                    shared_on.then_some(shared.buffer),
+                    delta.buffer, narrow.buffer, HIDDEN, stream,
+                )?;
+                Ok(std::slice::from_raw_parts(delta.buffer.ptr.cast::<u16>(), ROWS * HIDDEN).to_vec())
+            }
+        };
+
+        // Rank 0 TP2 dispatches strictly to owner 0 (not owner 1).
+        let out0 = run_rank(0, dev0, stream0.raw, false)?;
+        assert_eq!((calls0.borrow().len(), calls1.borrow().len()), (3, 0));
+        // Rank 1 TP2 dispatches strictly to owner 1 (never rank 0's owner).
+        let out1 = run_rank(1, dev1, stream1.raw, false)?;
+        assert_eq!((calls0.borrow().len(), calls1.borrow().len()), (3, 3));
+        assert!(calls0.borrow().iter().all(|c| c.rank_tag == 0x1100));
+        assert!(calls1.borrow().iter().all(|c| c.rank_tag == 0x2200));
+        for r in 0..ROWS {
+            let route_tag = (r % 199) as u16;
+            for c in 0..HIDDEN {
+                let src = (r as u16) * 5 + c as u16;
+                assert_eq!(out0[r * HIDDEN + c], src ^ route_tag ^ 0x1100);
+                assert_eq!(out1[r * HIDDEN + c], src ^ route_tag ^ 0x2200);
+            }
+        }
+
+        // Chunked TP1 (shared = Some) adds routed + shared across every chunk at exact row offsets.
+        let out_tp1 = run_rank(0, dev0, stream0.raw, true)?;
+        assert_eq!((calls0.borrow().len(), calls1.borrow().len()), (6, 3));
+        for r in 0..ROWS {
+            let route_tag = (r % 199) as u16;
+            for c in 0..HIDDEN {
+                let routed = ((r as u16) * 5 + c as u16) ^ route_tag ^ 0x1100;
+                let shared_val = 0x0040 + r as u16;
+                assert_eq!(out_tp1[r * HIDDEN + c], routed.wrapping_add(shared_val), "row={r} col={c}");
+            }
+        }
+        Ok(())
+    }
 }

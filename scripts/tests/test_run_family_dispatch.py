@@ -3621,7 +3621,7 @@ LING_MODEL = "wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4"
 LING_KEYS = "RTX_GPUS=1\nSPARK_COUNT=4\n"
 
 
-def _ling_launch(tmp_path, extra="", *, mtp_weights="index"):
+def _ling_launch(tmp_path, extra="", *, mtp_weights="index", base_keys=LING_KEYS):
     config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ling3/fixtures/config.json").read_text())
     ckpt = tmp_path / "ling_ckpt"
     ckpt.mkdir()
@@ -3643,7 +3643,7 @@ def _ling_launch(tmp_path, extra="", *, mtp_weights="index"):
         }).encode()
         (ckpt / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
     return _family_launch_result(
-        tmp_path, config, LING_MODEL, LING_KEYS + extra, extra_args=("--wip", "ling-test"), checkpoint_source=ckpt
+        tmp_path, config, LING_MODEL, base_keys + extra, extra_args=("--wip", "ling-test"), checkpoint_source=ckpt
     )
 
 
@@ -3710,6 +3710,19 @@ def test_ling_native_mtp_default_and_overrides_reach_plan_and_serve(tmp_path, mt
         assert "--mtp" not in serve
 
 
+def test_ling_unset_rtx_gpus_on_two_gpu_host_keeps_one_rtx_and_mtp(tmp_path):
+    """Until TP2 is hardware-qualified, leaving RTX_GPUS unset on a 2-GPU host stays on 1 RTX + MTP."""
+    result = _ling_launch(tmp_path, "", base_keys="SPARK_COUNT=4\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert "note: ling3 head split is opt-in" in result.stderr
+    assert "--split-device" not in serve
+    assert "--rtx 1" in plan and "--speculator mtp" in plan
+    assert _kv_flag(serve, "--mtp") == _kv_flag(plan, "--native-mtp-layers") == "3"
+
+
 @pytest.mark.parametrize("placement", ["auto", "layers"])
 def test_ling_two_rtx_tp2_uses_layers_attention_and_split_device(tmp_path, placement):
     result = _ling_launch(tmp_path, f"RTX_GPUS=2\nATTENTION_PLACEMENT={placement}\nRTX_EXPERT_LAYERS=auto\n")
@@ -3725,6 +3738,8 @@ def test_ling_two_rtx_tp2_uses_layers_attention_and_split_device(tmp_path, place
 
 
 def test_ling_zero_spark_local_all_onboard_dispatches_without_workers(tmp_path):
+    """Launcher plumbing for zero-Spark local routing (synthetic/tiny checkpoints only; full K4/FP8
+    routed experts ~277/~550 GB exceed 2x96 GB and are refused on memory by the planner)."""
     result = _ling_launch(tmp_path, "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nRTX_EXPERT_LAYERS=all\n")
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()

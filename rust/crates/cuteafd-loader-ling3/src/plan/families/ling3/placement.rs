@@ -36,7 +36,7 @@ pub fn header_inventory(cfg: &Ling3Config, input: &PlanInput, mtp: bool, gpus: u
     let targets = (0..gpus).map(|gpu| WeightArenaLayout::new(format!("ling3.r{gpu}.weights"),
         weights::target_regions(cfg, &tensors, gpu, gpus)?.into_iter().map(|region| (region.name, region.bytes))))
         .collect::<Result<Vec<_>>>()?;
-    let exl3 = if sparks > 0 { input.expert_catalog()?.exl3() } else { None };
+    let exl3 = input.expert_catalog()?.exl3();
     let routed = weights::routed_layers(cfg, &tensors, sparks, exl3)?;
     // The runtime's own NextN arenas on the head GPU: the layer fused like a target MLA layer,
     // and its experts' stacked FP8 planes.
@@ -226,10 +226,10 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
             if gpus == 1 { "whole layers" } else { "TP2 halves" }),
         format!("Spark: LayerShard slices of routed layers {}..={}; widest rank {:.1} GiB",
             inv.routed.get(onboarded).map_or(cfg.layers, |l| l.layer), cfg.layers - 1, widest as f64 / GIB),
-        "Provisional owners include step workspaces, default decode graphs, Spark execution outside K4 m80 and \
-            vision scratch, until the ling3 programs publish their census (#503/#505/#506/#508/#510).".into(),
+        "Provisional owners include step workspaces, default decode graphs, Spark execution outside admitted \
+            K4/FP8 class banks and vision scratch, until the ling3 programs publish their census (#503/#505/#506/#508/#510).".into(),
         if served { "serve-ling3 binds this layout for WIP launches; Ling-3.2-flash stays Planned until it is qualified (#506)." }
-            else { "Sizing only: serve-ling3 binds 1–2 RTX with EXL3 K4 or official FP8 experts (RTX onboarding + 0–8 Sparks; NextN MTP on 1 RTX), no vision, BMS or compressed replies (#506/#508/#768)." }.into(),
+            else { "Sizing only: serve-ling3 binds 1–2 RTX with EXL3 K4 or official FP8 experts (RTX onboarding + Sparks; zero-Spark only fits tiny fixtures; NextN MTP on 1 RTX), no vision, BMS or compressed replies (#506/#508/#768)." }.into(),
     ];
     Ok(MemoryLayout { devices, pool_tokens: plan.pool_tokens, waste: Vec::new(), notes })
 }

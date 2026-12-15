@@ -102,19 +102,8 @@ pub fn checkpoint_ling_bank_recipe(
 }
 
 /// Per-rank bank tables for one home (`role`) hosting a strictly increasing subset
-/// of target routed layers (`layers`), without requiring the other home's layer set.
-/// Used by Spark workers hosting the non-onboarded suffix (or all routed layers).
-pub fn ling_rank_banks(
-    cfg: &Ling3Config,
-    role: LingRoutedRole,
-    format: LingRoutedFormat,
-    world: usize,
-    layers: &[usize],
-) -> Result<Vec<LingRankBanks>> {
-    ling_rank_banks_meta(&cfg.routed_meta(), role, format, world, layers)
-}
-
-/// [`ling_rank_banks`] over pre-extracted [`cuteafd_loader_placement::family_options::LingRoutedMeta`].
+/// of target routed layers (`layers`), without requiring the other home's layer set,
+/// over pre-extracted [`cuteafd_loader_placement::family_options::LingRoutedMeta`].
 pub fn ling_rank_banks_meta(
     cfg: &cuteafd_loader_placement::family_options::LingRoutedMeta,
     role: LingRoutedRole,

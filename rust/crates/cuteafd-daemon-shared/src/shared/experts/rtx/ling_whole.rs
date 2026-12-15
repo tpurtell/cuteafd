@@ -14,7 +14,7 @@ use crate::shared::memory::{device::{Allocation, Device, DeviceOwner, Event}, re
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_geometry::LingFixed64;
 use cuteafd_ffi::fp8_moe::{fp8_slot_scratch_bytes, Fp8MoeInfo, Fp8MoeMetadata, Fp8MoeModule, FP8_MOE_POINTERS};
-use cuteafd_loader_ling3::{families::ling3::routed::LingRoutedFormat, families::ling3::routed::LingRoutedRole, plan::experts::ling::LingRankBanks};
+use cuteafd_loader_ling3::{families::ling3::routed::{LingBankKey, LingRoutedFormat, LingRoutedRole}, plan::experts::ling::LingRankBanks};
 use cuteafd_loader_placement::{formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Slicing, serving_capacity::fp8moe_tp2_workspace, serving_capacity::WeightArenaLayout};
 use std::ffi::c_void;
 
@@ -120,6 +120,7 @@ pub struct LingWholeCode<'a> {
     world: usize,
     rank: usize,
     directory: Option<std::path::PathBuf>,
+    keys: Vec<LingBankKey>,
     layers: Vec<usize>,
     banks: Vec<usize>,
     metadata: Vec<Fp8MoeMetadata>,
@@ -149,22 +150,56 @@ impl<'a> LingWholeCode<'a> {
         ling_banks::verify_fp8_banks(banks.required(),
             &packages.iter().map(|package| &package.metadata().info).collect::<Vec<_>>(), LingRoutedRole::Rtx)?;
         let directory = kit.first().map(|bank| bank.directory().to_path_buf());
-        Self::mount_rank(device, world, rank, directory, layers, selected, packages)
+        Self::mount_rank(device, world, rank, directory, banks.required().to_vec(), layers, selected, packages)
+    }
+
+    /// Narrow preloaded bank modules to the exact `banks` resolved by placement,
+    /// failing closed if any required bank was not loaded during pre-weight inventory.
+    pub fn rebind(self, banks: &LingRankBanks) -> Result<Self> {
+        let (layers, selected) = bindings_for(banks, self.world, self.rank)?;
+        let Self { world, rank, directory, keys, metadata, modules, .. } = self;
+        let device = modules.device;
+        let mut available: Vec<Option<(LingBankKey, Fp8MoeMetadata, Fp8MoeModule)>> = keys
+            .into_iter()
+            .zip(metadata)
+            .zip(modules.into_inner())
+            .map(|((k, m), module)| Some((k, m, module)))
+            .collect();
+        let mut kept_keys = Vec::with_capacity(banks.required().len());
+        let mut kept_meta = Vec::with_capacity(banks.required().len());
+        let mut kept_mods = Vec::with_capacity(banks.required().len());
+        for &need in banks.required() {
+            let entry = available
+                .iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|(k, _, _)| *k == need))
+                .and_then(Option::take)
+                .with_context(|| format!("Ling RTX FP8 bank {need:?} was not preloaded before weight inventory"))?;
+            kept_keys.push(entry.0);
+            kept_meta.push(entry.1);
+            kept_mods.push(entry.2);
+        }
+        device.run(|| {
+            drop(available);
+            Ok(())
+        })?;
+        let modules = device.own(|| Ok(kept_mods))?;
+        Ok(Self { world, rank, directory, keys: kept_keys, layers, banks: selected, metadata: kept_meta, modules })
     }
 
     #[cfg(test)]
     fn mount(device: Device<'a>, layers: Vec<usize>, banks: Vec<usize>, packages: Vec<Fp8Bank>) -> Result<Self> {
-        Self::mount_rank(device, 1, 0, None, layers, banks, packages)
+        Self::mount_rank(device, 1, 0, None, Vec::new(), layers, banks, packages)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mount_rank(device: Device<'a>, world: usize, rank: usize, directory: Option<std::path::PathBuf>,
-        layers: Vec<usize>, banks: Vec<usize>, packages: Vec<Fp8Bank>) -> Result<Self> {
+        keys: Vec<LingBankKey>, layers: Vec<usize>, banks: Vec<usize>, packages: Vec<Fp8Bank>) -> Result<Self> {
         let metadata = packages.iter().map(|package| package.metadata().clone()).collect();
         let modules = device.own(|| packages.into_iter().map(|package| {
             // SAFETY: trusted bank code on this current device; the owner drains before drop.
             unsafe { package.module() }
         }).collect::<Result<Vec<_>>>())?;
-        Ok(Self { world, rank, directory, layers, banks, metadata, modules })
+        Ok(Self { world, rank, directory, keys, layers, banks, metadata, modules })
     }
 }
 
@@ -196,25 +231,8 @@ impl<'a> LingWhole<'a> {
         Self::bind(code, &tensors, slicing, budget)
     }
 
-    /// Load TP`world` rank `rank` (`world` 1 or 2) RTX FP8 class banks from the authenticated role kit,
-    /// checked against the bank table and every owned layer before any device allocation.
-    ///
-    /// # Safety
-    /// As [`Fp8Bank::open`]: the kit is bound to trusted release provenance.
-    pub unsafe fn load_rank(device: Device<'a>, tensors: &Fp8ExpertTensors, store: &LingBankStore,
-        banks: &LingRankBanks, world: usize, rank: usize, budget: usize) -> Result<Self> {
-        // SAFETY: forwarded trusted-kit contract.
-        let code = unsafe { LingWholeCode::load_rank(device, store, banks, world, rank)? };
-        let tensors = tensors.for_coordinator();
-        let slicing = match &code.directory {
-            Some(dir) => fp8::exact_layout(dir, &tensors, world, rank).1,
-            None => Slicing::Padded,
-        };
-        Self::bind(code, &tensors, slicing, budget)
-    }
-
     fn bind(code: LingWholeCode<'a>, tensors: &Fp8ExpertTensors, slicing: Slicing, budget: usize) -> Result<Self> {
-        let LingWholeCode { world, rank, directory: _, layers, banks, metadata, modules } = code;
+        let LingWholeCode { world, rank, directory: _, keys: _, layers, banks, metadata, modules } = code;
         let device = modules.device;
         let infos = metadata.iter().map(|package| (&package.info, package.scratch_layout().collect())).collect::<Vec<_>>();
         let plan = plan_for(device.id, tensors, &layers, &banks, &infos, world, rank, slicing)?;
@@ -450,6 +468,34 @@ mod tests {
         assert_eq!(fixture.owner.events()?, after, "refusals enqueue nothing");
         drop(whole);
         assert_eq!(fixture.owner.device_free_mismatch(&fixture.library)?.0, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rebind_narrows_preloaded_banks_and_rejects_unloaded_bank() -> Result<()> {
+        let fixture = packages()?;
+        let device = Device { library: &fixture.library, id: 1 };
+        let full = all_layers(LingRoutedRole::Rtx, LingRoutedFormat::Fp8, 1);
+        let cfg = crate::shared::experts::ling_banks::tests::official();
+        let routed = cfg.routed_layers();
+        let prefix = cuteafd_loader_ling3::plan::experts::ling::ling_bank_recipe(
+            &cfg,
+            LingRoutedFormat::Fp8,
+            cuteafd_loader_ling3::plan::experts::ling::LingHome { world: 1, layers: &routed[..12] },
+            cuteafd_loader_ling3::plan::experts::ling::LingHome { world: 4, layers: &routed[12..] },
+        )?;
+        let prefix_banks = &prefix.ranks(LingRoutedRole::Rtx)[0];
+        // Preloading both classes [once0, post10] and rebinding to a 12-layer prefix drops post10 cleanly.
+        let code = LingWholeCode::mount_rank(
+            device, 1, 0, None, full.required().to_vec(), (4..=71).collect(),
+            (4..=71).map(|l| usize::from(l >= 64)).collect(), fixture.banks()?,
+        )?;
+        let narrowed = code.rebind(prefix_banks)?;
+        assert_eq!(narrowed.keys, prefix_banks.required());
+        assert_eq!(narrowed.layers, routed[..12]);
+        assert_eq!(narrowed.modules.len(), 1);
+        // Rebinding a narrowed [once0]-only preload back to [once0, post10] fails closed.
+        assert!(narrowed.rebind(&full).is_err());
         Ok(())
     }
 }

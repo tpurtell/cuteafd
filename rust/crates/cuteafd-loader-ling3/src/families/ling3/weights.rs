@@ -219,9 +219,11 @@ pub fn routed_layers(cfg: &Ling3Config, tensors: &[(String, Vec<usize>, u64)], w
     }
     ensure!(found > 0, "Ling checkpoint has no routed expert headers");
     for entry in &mut layers {
-        if let Some(manifest) = exl3 {
-            let bytes = manifest.resident_arena_bytes_all_ranks(cuteafd_loader_placement::V41Exl3Layer::Backbone(entry.layer), world, true)?;
-            for (rank, bytes) in entry.spark.iter_mut().zip(bytes) { rank.push(bytes); }
+        if world > 0 {
+            if let Some(manifest) = exl3 {
+                let bytes = manifest.resident_arena_bytes_all_ranks(cuteafd_loader_placement::V41Exl3Layer::Backbone(entry.layer), world, true)?;
+                for (rank, bytes) in entry.spark.iter_mut().zip(bytes) { rank.push(bytes); }
+            }
         }
         ensure!(entry.whole.padded > 0, "Ling routed layer {} has no expert headers", entry.layer);
     }

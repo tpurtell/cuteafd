@@ -258,8 +258,9 @@ mod tests {
                 for onboard in [OnboardSetting::Auto, OnboardSetting::All, OnboardSetting::Layers(0), OnboardSetting::Layers(8)] {
                     check(resolved, &Layout { onboard, format: Some(format), ..wired })?;
                 }
-                // Zero Sparks with auto or all onboarding (including DECODE_ROWS=128 and
-                // compressed reply env vars ignored when no Sparks serve) is allowed on TP1 and TP2.
+                // Zero-Spark all-onboard checks (used by tiny/synthetic fixtures; full K4/FP8
+                // routed experts ~277/~550 GB exceed 2x96 GB and are refused on memory by placement)
+                // pass check on TP1 and TP2, including DECODE_ROWS=128 and ignored compressed reply env vars.
                 for onboard in [OnboardSetting::Auto, OnboardSetting::All, OnboardSetting::Layers(routed_layers)] {
                     check(&local_wide, &Layout { peers: &[], onboard, format: Some(format), ..wired })?;
                     check(&local_wide, &Layout { peers: &[], onboard, format: Some(format), replies: compressed, ..wired })?;

@@ -25,7 +25,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_geometry::LingFixed64;
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_loader_ling3::{
-    families::ling3::routed::{LingRoutedFormat, LingRoutedRole},
+    families::ling3::routed::{LingBankKey, LingRoutedFormat, LingRoutedRole},
     plan::experts::ling::LingRankBanks,
 };
 use cuteafd_loader_placement::OfficialV41Catalog;
@@ -86,6 +86,111 @@ pub fn bank_members(bank_count: usize, selected: &[usize]) -> Result<Vec<Vec<usi
     Ok(groups)
 }
 
+/// The EXL3 RTX owner's native code, mounted inside pre-weight inventory so its
+/// CUDA module footprint is measured before placement resolves the final layer set.
+pub struct LingExl3Code<'a> {
+    world: usize,
+    rank: usize,
+    keys: Vec<LingBankKey>,
+    layers: Vec<usize>,
+    banks: Vec<usize>,
+    manifests: Vec<serde_json::Value>,
+    modules: DeviceOwner<'a, Vec<Exl3Modules<'a>>>,
+}
+
+impl<'a> LingExl3Code<'a> {
+    /// Load TP`world` rank `rank` (`world` 1 or 2) RTX EXL3 K4 MUL1 class banks
+    /// from the authenticated role kit, checked against the bank table and geometry
+    /// before any weight or workspace allocation.
+    ///
+    /// # Safety
+    /// As [`Exl3Modules::load_sealed`]: the kit is bound to trusted release provenance.
+    pub unsafe fn load_rank(
+        device: Device<'a>,
+        store: &LingBankStore,
+        banks: &LingRankBanks,
+        world: usize,
+        rank: usize,
+    ) -> Result<Self> {
+        let (layers, selected) = bindings_for(banks, world, rank)?;
+        let exports = banks.required().iter().map(|&key| store.exl3(key)).collect::<Result<Vec<_>>>()?;
+        let geometry = cuteafd_core::expert_geometry();
+        for export in &exports {
+            let bank = export.geometry();
+            ensure!(
+                (bank.hidden, bank.experts, bank.topk) == (geometry.hidden, geometry.experts, geometry.topk),
+                "Ling RTX EXL3 bank {:?} geometry {bank:?} differs from process expert geometry {geometry:?}",
+                export.key()
+            );
+        }
+        let manifests = exports.iter().map(|export| ling_banks::exl3_manifest(export)).collect::<Result<Vec<_>>>()?;
+        let bound = manifests
+            .iter()
+            .map(|manifest| ling_banks::exl3_bank_key_for_role(manifest, LingRoutedRole::Rtx, world, ROWS))
+            .collect::<Result<Vec<_>>>()?;
+        banks.verify_bound(&bound)?;
+        let modules = device.own(|| {
+            exports
+                .iter()
+                .map(|export| {
+                    // SAFETY: authenticated kit bank on the current device; owner drains before drop.
+                    unsafe { Exl3Modules::load_sealed(device.library, *export, Exl3InputFormat::Bf16) }
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok(Self {
+            world,
+            rank,
+            keys: banks.required().to_vec(),
+            layers,
+            banks: selected,
+            manifests,
+            modules,
+        })
+    }
+
+    /// Narrow preloaded bank modules to the exact `banks` resolved by placement,
+    /// failing closed if any required bank was not loaded during pre-weight inventory.
+    pub fn rebind(self, banks: &LingRankBanks) -> Result<Self> {
+        let (layers, selected) = bindings_for(banks, self.world, self.rank)?;
+        let Self { world, rank, keys, manifests, modules, .. } = self;
+        let device = modules.device;
+        let mut available: Vec<Option<(LingBankKey, serde_json::Value, Exl3Modules<'a>)>> = keys
+            .into_iter()
+            .zip(manifests)
+            .zip(modules.into_inner())
+            .map(|((k, m), module)| Some((k, m, module)))
+            .collect();
+        let mut kept_keys = Vec::with_capacity(banks.required().len());
+        let mut kept_manifests = Vec::with_capacity(banks.required().len());
+        let mut kept_mods = Vec::with_capacity(banks.required().len());
+        for &need in banks.required() {
+            let entry = available
+                .iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|(k, _, _)| *k == need))
+                .and_then(Option::take)
+                .with_context(|| format!("Ling RTX EXL3 bank {need:?} was not preloaded before weight inventory"))?;
+            kept_keys.push(entry.0);
+            kept_manifests.push(entry.1);
+            kept_mods.push(entry.2);
+        }
+        device.run(|| {
+            drop(available);
+            Ok(())
+        })?;
+        let modules = device.own(|| Ok(kept_mods))?;
+        Ok(Self {
+            world,
+            rank,
+            keys: kept_keys,
+            layers,
+            banks: selected,
+            manifests: kept_manifests,
+            modules,
+        })
+    }
+}
+
 /// Exclusive to one serialized stream. Completion drains before any execution,
 /// shared workspace, weight arena or output retires.
 pub struct LingExl3<'a> {
@@ -106,39 +211,12 @@ pub struct LingExl3<'a> {
 }
 
 impl<'a> LingExl3<'a> {
-    /// Load TP`world` rank `rank` (`world` 1 or 2) RTX EXL3 K4 MUL1 class banks
-    /// from the authenticated role kit, checked against the bank table and every
-    /// owned layer before any device allocation.
-    ///
-    /// # Safety
-    /// As [`Exl3Modules::load_sealed`]: the kit is bound to trusted release provenance.
-    pub unsafe fn load_rank(
-        device: Device<'a>,
-        catalog: &OfficialV41Catalog,
-        store: &LingBankStore,
-        banks: &LingRankBanks,
-        world: usize,
-        rank: usize,
-        budget: usize,
-    ) -> Result<Self> {
-        let (layers, selected) = bindings_for(banks, world, rank)?;
-        let groups = bank_members(banks.required().len(), &selected)?;
-        let exports = banks.required().iter().map(|&key| store.exl3(key)).collect::<Result<Vec<_>>>()?;
+    /// Mount weights, shared workspace and output for preloaded [`LingExl3Code`].
+    pub fn load(code: LingExl3Code<'a>, catalog: &OfficialV41Catalog, budget: usize) -> Result<Self> {
+        let LingExl3Code { world, rank, keys: _, layers, banks: selected, manifests, modules } = code;
+        let device = modules.device;
+        let groups = bank_members(manifests.len(), &selected)?;
         let geometry = cuteafd_core::expert_geometry();
-        for export in &exports {
-            let bank = export.geometry();
-            ensure!(
-                (bank.hidden, bank.experts, bank.topk) == (geometry.hidden, geometry.experts, geometry.topk),
-                "Ling RTX EXL3 bank {:?} geometry {bank:?} differs from process expert geometry {geometry:?}",
-                export.key()
-            );
-        }
-        let manifests = exports.iter().map(|export| ling_banks::exl3_manifest(export)).collect::<Result<Vec<_>>>()?;
-        let bound = manifests
-            .iter()
-            .map(|manifest| ling_banks::exl3_bank_key_for_role(manifest, LingRoutedRole::Rtx, world, ROWS))
-            .collect::<Result<Vec<_>>>()?;
-        banks.verify_bound(&bound)?;
         let shared_manifest = Exl3Worker::bank_workspace(&manifests)?;
         let hidden = geometry.hidden as usize;
         let topk = geometry.topk as usize;
@@ -171,15 +249,6 @@ impl<'a> LingExl3<'a> {
         crate::shared::experts::weight_layout::admit(&arena_layout, staging, workspace_bytes, budget)?;
 
         let completion = RankCompletion::new(Event::new(device)?);
-        let modules = device.own(|| {
-            exports
-                .iter()
-                .map(|export| {
-                    // SAFETY: authenticated kit bank on the current device; owner drains before drop.
-                    unsafe { Exl3Modules::load_sealed(device.library, *export, Exl3InputFormat::Bf16) }
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
         let mut remaining = budget.saturating_sub(workspace_bytes);
         let weights = device.own(|| {
             let _memory_scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
@@ -416,6 +485,55 @@ mod tests {
                 let key = ling_banks::exl3_bank_key_for_role(&manifest, LingRoutedRole::Rtx, world, ROWS)?;
                 assert_eq!((key.role(), key.format(), key.world(), key.width(), key.class()),
                     (LingRoutedRole::Rtx, LingRoutedFormat::Exl3K45Mul1, world, width, expected_class));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sm120_m80_manifest_workspace_matches_rtx_exl3_workspace_formula() -> Result<()> {
+        let cfg = official();
+        for width in [1280usize, 640] {
+            let routes = ROWS * 8;
+            let slots = ROWS.next_power_of_two() * 8 + 512 * 7;
+            let blocks = slots.div_ceil(8);
+            let sm120_scratch = (188 * 4 * 8 * 256) * 2 * 4;
+            let manifest = serde_json::json!({
+                "capacity": ROWS,
+                "hidden": 4096,
+                "intermediate": width,
+                "trellis_lut": {"bytes": 4096},
+                "buffers": {
+                    "rotation_gate": {"bytes": routes * 4096 * 2, "allocation": "rotation_gate", "dtype": "torch.float16", "zero_on_create": false},
+                    "rotation_up": {"bytes": routes * 4096 * 2, "allocation": "rotation_up", "dtype": "torch.float16", "zero_on_create": false},
+                    "fc1": {"bytes": routes * 2 * width * 2, "allocation": "fc1", "dtype": "torch.float16", "zero_on_create": false},
+                    "activated": {"bytes": routes * width * 2, "allocation": "activated", "dtype": "torch.float16", "zero_on_create": false},
+                    "fc2": {"bytes": routes * 4096 * 2, "allocation": "rotation_gate", "dtype": "torch.float16", "zero_on_create": false},
+                    "output": {"bytes": ROWS * 4096 * 2, "allocation": "output", "dtype": "torch.bfloat16", "zero_on_create": false},
+                    "packed_route_indices": {"bytes": slots * 4, "allocation": "packed_route_indices", "dtype": "torch.int32", "zero_on_create": false},
+                    "block_expert_ids": {"bytes": blocks * 4, "allocation": "block_expert_ids", "dtype": "torch.int32", "zero_on_create": false},
+                    "packed_route_count": {"bytes": 4, "allocation": "packed_route_count", "dtype": "torch.int32", "zero_on_create": false},
+                    "expert_offsets": {"bytes": 513 * 4, "allocation": "expert_offsets", "dtype": "torch.int32", "zero_on_create": false},
+                    "expert_counts": {"bytes": 512 * 4, "allocation": "expert_counts", "dtype": "torch.int32", "zero_on_create": false},
+                    "fc1_scratch": {"bytes": sm120_scratch, "allocation": "fc1_scratch", "dtype": "torch.float32", "zero_on_create": false},
+                    "fc2_scratch": {"bytes": sm120_scratch, "allocation": "fc2_scratch", "dtype": "torch.float32", "zero_on_create": false},
+                    "workspace": {"bytes": (188 * 4 + 2) * 4, "allocation": "workspace", "dtype": "torch.int32", "zero_on_create": true},
+                }
+            });
+            for bank_count in [1usize, 2] {
+                let manifests = vec![manifest.clone(); bank_count];
+                let shared = Exl3Worker::bank_workspace(&manifests)?;
+                let scratch = Exl3Workspace::plan_banks(
+                    std::slice::from_ref(&shared),
+                    &manifests,
+                    Exl3InputFormat::Bf16,
+                    Exl3Epilogue::Sum,
+                )?;
+                let total = (scratch + ROWS * 4096 * 2) as u64;
+                let planned = cuteafd_loader_ling3::families::ling3::workspace::rtx_exl3_workspace(
+                    &cfg, width as u64, bank_count,
+                );
+                assert_eq!(total, planned, "width={width} banks={bank_count}");
             }
         }
         Ok(())

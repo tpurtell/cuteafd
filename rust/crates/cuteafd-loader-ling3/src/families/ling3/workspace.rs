@@ -176,22 +176,76 @@ impl RankStep<'_> {
     pub fn unit_bytes(&self, rows: u64) -> Result<u64> { self.total(Phase::Prefill, rows) }
 }
 
-/// RTX expert workspace for onboarded layers at `rows`: top-k routed rows of
-/// gate|up (BF16) and the F32 partial combine.
-pub fn rtx_expert_bytes(cfg: &Ling3Config, rows: u64, width: u64) -> u64 {
-    align(rows * cfg.topk as u64 * (2 * 2 * width + 4 * cfg.hidden as u64))
-}
-
-/// The FP8 class package's decode workspace at its 64-row brick: the program scratch (route
-/// metadata, pair tables, the BF16 rows, gate|up and the SwiGLU product) and one BF16 output.
-/// The coordinator checks both against its installed package before allocating.
-pub fn rtx_fp8_workspace(cfg: &Ling3Config) -> (u64, u64) {
-    let (rows, hidden, width) = (cuteafd_core::expert_geometry::LingFixed64::FP8_CAPACITY as u64, cfg.hidden as u64,
-        cfg.moe_intermediate as u64);
+/// The FP8 class package's decode workspace at its 64-row brick for `width` (TP1 1280 or TP2 640):
+/// the program scratch (route metadata, pair tables, the BF16 rows, gate|up and the SwiGLU
+/// product) and one BF16 output. The coordinator checks both against its installed package
+/// before allocating.
+pub fn rtx_fp8_workspace_for(cfg: &Ling3Config, width: u64) -> (u64, u64) {
+    let (rows, hidden) = (cuteafd_core::expert_geometry::LingFixed64::FP8_CAPACITY as u64, cfg.hidden as u64);
     let pairs = rows * cfg.topk as u64;
     let scratch = [(4 + 3 * cfg.experts as u64 + 1) * 4, pairs * 4, pairs * 4, pairs * hidden * 2, pairs * 2 * width * 2,
         pairs * width * 2].iter().map(|bytes| bytes.next_multiple_of(1024)).sum();
     (scratch, rows * hidden * 2)
+}
+
+/// Whole TP1 FP8 class package workspace (NextN and 1-RTX onboarded FP8 experts).
+pub fn rtx_fp8_workspace(cfg: &Ling3Config) -> (u64, u64) {
+    rtx_fp8_workspace_for(cfg, cfg.moe_intermediate as u64)
+}
+
+/// Exact SM120 m80 EXL3 K4 MUL1 RTX expert workspace (`LingExl3::workspace_bytes`):
+/// shared mixed-Trellis m80 planes, packed route tables, SM120 FC1/FC2 scratch caps,
+/// per-bank zeroed barrier workspace + `mul1` LUT, and the owner's BF16 output plane.
+/// Fixed at the 80-row brick regardless of `PREFILL_ROWS`.
+pub fn rtx_exl3_workspace(cfg: &Ling3Config, width: u64, banks: usize) -> u64 {
+    const ROWS: u64 = cuteafd_core::expert_geometry::LingFixed64::EXL3_CAPACITY as u64;
+    const BLOCK: u64 = 8;
+    const SM120_SMS: u64 = 188;
+    const TRELLIS_LUT_BYTES: u64 = 4096;
+    let (hidden, topk, experts) = (cfg.hidden as u64, cfg.topk as u64, cfg.experts as u64);
+    let routes = ROWS * topk;
+    // Shared manifest planes: rotation_gate (FC2 aliases it), rotation_up (distinct for
+    // non-fused m80 decode), fc1 (2*width), activated (width), and the manifest output.
+    let planes = (routes * (2 * hidden + 3 * width) + ROWS * hidden) * 2;
+    // Canonical route_pack_capacity bucket for m80 metadata.
+    let bucket_slots = ROWS.next_power_of_two() * topk + experts * (BLOCK - 1);
+    let routing = (bucket_slots + bucket_slots.div_ceil(BLOCK) + 2 * experts + 1) * 4 + 16;
+    // packed_gemm_scratch_elements uses unbucketed max_packed_route_slots(routes, 8, experts).
+    let raw_slots = routes + experts * (BLOCK - 1);
+    let raw_slots = if routes < experts { (routes * BLOCK).min(raw_slots) } else { raw_slots };
+    let cap = SM120_SMS * 4 * BLOCK * 256;
+    let fc1_scratch = (2 * width * raw_slots).min(cap) * 2 * 4;
+    let fc2_scratch = (hidden * raw_slots).min(cap) * 2 * 4;
+    // Per-bank private zeroed barrier workspace + trellis LUT (blocks_per_sm <= 2 < 4).
+    let private = banks as u64 * ((SM120_SMS * 4 + 2) * 4 + TRELLIS_LUT_BYTES);
+    // LingExl3 allocates its own BF16 output buffer on top of Exl3Workspace::plan_banks.
+    let owner_output = ROWS * hidden * 2;
+    planes + routing + fc1_scratch + fc2_scratch + private + owner_output
+}
+
+/// SM121 official FP8 class-bank owner census matching `Fp8Groups` and `Fp8Worker`:
+/// one shared m64 scratch allocation across the rank's bank groups, plus per-group
+/// wire-input/routes/BF16-output device planes and per-group pinned route staging.
+pub fn spark_fp8_workspace(
+    cfg: &Ling3Config,
+    banks: &crate::plan::experts::ling::LingRankBanks,
+    executions: &cuteafd_core::SparkExecutions,
+) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    const EXPORT: u64 = cuteafd_core::expert_geometry::LingFixed64::FP8_CAPACITY as u64;
+    let groups = u64::try_from(banks.required().len())?;
+    ensure!(groups > 0, "empty Ling Spark rank");
+    let max_width = banks.required().iter().map(|bank| bank.width() as u64).max().context("empty Ling Spark rank")?;
+    let (hidden, topk) = (cfg.hidden as u64, cfg.topk as u64);
+    let scratch = rtx_fp8_workspace_for(cfg, max_width).0;
+    let row_io = (hidden + hidden / 32) + topk * 8 + hidden * 2;
+    executions.workspace_bytes(|extent| {
+        ensure!(u64::from(extent.compiled) == EXPORT, "unsupported Ling FP8 Spark owner {extent:?}");
+        Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes {
+            scratch,
+            io: groups * u64::from(extent.capacity) * row_io,
+            pinned_staging: groups * u64::from(extent.staging_rows) * topk * 8,
+        })
+    })?.context("Ling FP8 Spark execution workspace overflow")
 }
 
 /// SM121 K45 class-bank owner census. The coordinator has no worker DSOs.
@@ -310,10 +364,48 @@ mod tests {
         Ok(())
     }
 
-    /// The scratch the exported `fp8-ling3/rtx/tp1-w1280-once0-v1` bridge reports at m64.
+    /// The scratch the exported `fp8-ling3/rtx/tp1-w1280-once0-v1` and TP2 w640 bridges report at m64.
     #[test]
     fn fp8_workspace_matches_the_class_package() {
-        assert_eq!(rtx_fp8_workspace(&cfg()), (8_137_728, 64 * 4096 * 2));
+        let cfg = cfg();
+        assert_eq!(rtx_fp8_workspace(&cfg), (8_137_728, 64 * 4096 * 2));
+        assert_eq!(rtx_fp8_workspace_for(&cfg, 1280), rtx_fp8_workspace(&cfg));
+        // TP2 halves the gate|up and SwiGLU scratch planes while keeping metadata/BF16 rows/output fixed.
+        let (tp2_scratch, tp2_out) = rtx_fp8_workspace_for(&cfg, 640);
+        assert_eq!(tp2_out, 64 * 4096 * 2);
+        assert_eq!(rtx_fp8_workspace(&cfg).0 - tp2_scratch, 512 * 3 * 640 * 2);
+    }
+
+    #[test]
+    fn rtx_exl3_and_spark_fp8_workspaces_match_exact_m80_and_m64_contracts() -> Result<()> {
+        use crate::{families::ling3::routed::LingRoutedFormat, families::ling3::routed::LingRoutedRole};
+        use crate::plan::experts::ling::{ling_bank_recipe, LingHome};
+        let cfg = cfg();
+        // SM120 EXL3 m80 workspace: fixed at the 80-row brick regardless of prefill width.
+        // TP1 w1280 1-bank: planes (16_056_320) + routing (24_852) + fc1/fc2 scratch (24_641_536)
+        // + 1-bank private (3_016 + 4_096) + owner output (655_360) = 41_385_180.
+        assert_eq!(rtx_exl3_workspace(&cfg, 1280, 1), 41_385_180);
+        assert_eq!(rtx_exl3_workspace(&cfg, 1280, 2), 41_385_180 + 7_112);
+        // TP2 w640 reduces only the fc1+activated planes by 640 * 3 * 640 * 2 = 2_457_600 bytes.
+        assert_eq!(rtx_exl3_workspace(&cfg, 640, 1), 41_385_180 - 2_457_600);
+        assert_eq!(rtx_exl3_workspace(&cfg, 640, 2), 41_385_180 - 2_457_600 + 7_112);
+
+        // SM121 FP8 Spark workspace across TP4 ranks (both once0 and post10 groups present).
+        let layers = cfg.routed_layers();
+        let recipe = ling_bank_recipe(&cfg, LingRoutedFormat::Fp8, LingHome::default(),
+            LingHome { world: 4, layers: &layers })?;
+        let executions = crate::plan::families::ling3::spark_executions_fp8(64, 64, 3)?;
+        for banks in recipe.ranks(LingRoutedRole::Spark) {
+            let groups = banks.required().len() as u64;
+            let width = banks.required().iter().map(|b| b.width() as u64).max().unwrap();
+            let scratch = rtx_fp8_workspace_for(&cfg, width).0;
+            let row_io = (4096 + 4096 / 32) + 8 * 8 + 4096 * 2;
+            let owner = spark_fp8_workspace(&cfg, banks, &executions)?;
+            // One decode owner (64 rows, 1 unit) + one prefill owner (64 rows, 3 units).
+            assert_eq!(owner.device_bytes, 2 * (scratch + groups * 64 * row_io));
+            assert_eq!(owner.pinned_bytes, (1 + 3) * groups * 64 * 8 * 8);
+        }
+        Ok(())
     }
 
     #[test]

@@ -2228,7 +2228,10 @@ if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 ]]; then
   fi
 fi
 ling3_coordinators=1
-[[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -lt 2 || "$split" == off ]] || ling3_coordinators=2
+if [[ ${#RELEASE_COORDINATOR_GPU_INDICES[@]} -ge 2 && "$split" != off ]] \
+  && [[ "$rtx_gpus" == 2 || "$explicit_coordinator_gpus" == *,* || "$split" == heads ]]; then
+  ling3_coordinators=2
+fi
 if [[ "$family" == ling3 && "$speculator" == auto ]]; then
   speculator=off
   if ((ling3_coordinators == 1)) && python3 -c '
@@ -2947,12 +2950,13 @@ fi
 split_hint=""
 split_opt_in=""
 case "$family:$model_type" in
-  deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|ergo:*|ling3:*) ;;
+  deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|ergo:*) ;;
+  ling3:*) split_opt_in="TP2 is not yet hardware-qualified (#768); pass RTX_GPUS=2 to opt in" ;;
   qwen4:*|qwen4_moe:*|qwen3_5:*) ;; # Shared admission selects contiguous whole-layer owners.
   mimo_v2:*) split_hint="add MiMo head-split attention/projection kernels for $model_type" ;;
   *) split_hint="add coordinator head-split kernels for $model_type" ;;
 esac
-if [[ -n "$split_opt_in" && "$split" == auto && "$explicit_split" == 0 && -z "$split_hint" ]]; then
+if [[ -n "$second" && -n "$split_opt_in" && "$split" == auto && "$explicit_split" == 0 && -z "$split_hint" ]]; then
   echo "note: $family head split is opt-in ($split_opt_in); auto selected GPU $gpu alone" >&2
   second=""
 fi

@@ -3,8 +3,10 @@
 //! Supports 1 or 2 RTX coordinator GPUs (TP1 whole or TP2 KDA head-split +
 //! alternating whole MLA layers), automatic or explicit RTX expert onboarding
 //! (FP8 and EXL3 K4 MUL1, TP1 whole and TP2 halves), native NextN MTP on 1 RTX,
-//! and 0–8 Spark ranks hosting EXL3 K4 (BF16 ingress, m80 decode / m2752 prefill)
-//! or official FP8 (FP8-K32 wire ingress, m64) class banks. [`check`] refuses
+//! and 1–8 Spark ranks (plus zero-Spark routing for tiny/synthetic fixtures; full
+//! K4/FP8 checkpoints exceed 2×96 GB and require Sparks) hosting EXL3 K4 (BF16
+//! ingress, m80 decode / m2752 prefill) or official FP8 (FP8-K32 wire ingress, m64)
+//! class banks. [`check`] refuses
 //! unsupported layouts by name before the native library loads; [`serve`] then
 //! runs the shared order: measure the coordinator GPUs with their programs
 //! loaded, solve placement, admit the Sparks, mount target and onboarded expert
@@ -20,7 +22,11 @@ use super::{
 use crate::shared::{
     experts::{
         ling_banks::LingBankStore,
-        rtx::{ling_exl3::LingExl3, ling_whole::{LingWhole, LingWholeCode}, RtxExpertLayer},
+        rtx::{
+            ling_exl3::{LingExl3, LingExl3Code},
+            ling_whole::{LingWhole, LingWholeCode},
+            RtxExpertLayer,
+        },
     },
     inventory::{InventoryPhase, RuntimeInventory},
     launch_grid::Fp8QuantizeGrid,
@@ -41,7 +47,7 @@ use cuteafd_loader_ling3::{
         workspace, Ling3Config,
     },
     placement::families::ling3 as recipe,
-    plan::{experts::ling::{ling_bank_recipe, ling_nextn_banks, LingHome}, families::ling3 as plan},
+    plan::{experts::ling::{ling_bank_recipe, ling_nextn_banks, ling_rank_banks_meta, LingHome}, families::ling3 as plan},
 };
 use cuteafd_loader_placement::{placement, placement::graph_reserve, placement::planner as p, placement::OnboardSetting, placement::SparkWorkingSet, OfficialV41Catalog};
 use cuteafd_loader_plan::plan::PlanInput;
@@ -231,11 +237,8 @@ fn spark_request(
     geometry: cuteafd_core::ExpertGeometry,
     resolved: &Resolved,
     format: LingRoutedFormat,
-    rtx_layers: &[usize],
-    spark_layers: &[usize],
-    sparks: usize,
     max_frame_bytes: usize,
-) -> Result<(ModelAdmission, SparkWorkingSet)> {
+) -> Result<ModelAdmission> {
     let (ingress, _, _) = spark_format_contract(format);
     let endpoint = SparkEndpoint { ring_depth: None, capacity: u32::try_from(resolved.prefill.unit_rows)?,
         ingress, partial_reply_bytes: None };
@@ -244,10 +247,82 @@ fn spark_request(
         LingRoutedFormat::Exl3K45Mul1 => plan::spark_executions(decode, resolved.prefill.unit_rows, resolved.prefill.waves)?,
         LingRoutedFormat::Fp8 => plan::spark_executions_fp8(decode, resolved.prefill.unit_rows, resolved.prefill.waves)?,
     };
-    let model = ModelAdmission::for_clients(geometry, endpoint, spark_rings(max_frame_bytes)?, 1, executions)?;
-    let working = SparkWorkingSet { rtx_layers: rtx_layers.to_vec(), spark_layers: spark_layers.to_vec(),
-        spark_ranks: sparks, prefill_lanes: 1 };
-    Ok((model, working))
+    ModelAdmission::for_clients(geometry, endpoint, spark_rings(max_frame_bytes)?, 1, executions)
+}
+
+enum PreloadedRtxCode<'a> {
+    Fp8(LingWholeCode<'a>),
+    Exl3(LingExl3Code<'a>),
+}
+
+/// Which routed layers' RTX class-bank code modules must load inside `InventoryPhase::PreWeight`
+/// so their CUDA module footprint is measured in the pre-weight sample. Returns empty whenever
+/// placement is guaranteed to keep `onboard_layers == 0` (e.g. `RTX_EXPERT_LAYERS=0`, or `auto`
+/// when the Spark ranks already hold every routed layer).
+#[allow(clippy::too_many_arguments)]
+fn preload_rtx_layers<'a>(
+    onboard: OnboardSetting,
+    routed: &'a [usize],
+    cfg: &Ling3Config,
+    input: &PlanInput,
+    settings: &recipe::Settings,
+    ranks: usize,
+    spark_bytes: &[u64],
+    host: (u64, u64),
+    headroom: u64,
+) -> Result<&'a [usize]> {
+    if spark_bytes.is_empty() {
+        return Ok(routed);
+    }
+    match onboard {
+        OnboardSetting::Layers(0) => Ok(&[]),
+        OnboardSetting::Layers(n) => {
+            ensure!(n <= routed.len(), "RTX_EXPERT_LAYERS={n} exceeds {} routed layers", routed.len());
+            Ok(&routed[..n])
+        }
+        OnboardSetting::All => Ok(routed),
+        OnboardSetting::Auto => {
+            let inv = plan::header_inventory(cfg, input, settings.mtp, ranks, spark_bytes.len())?;
+            if recipe::sparks_fit_all_routed(cfg, &inv, settings, spark_bytes, host, headroom) {
+                Ok(&[])
+            } else {
+                Ok(routed)
+            }
+        }
+    }
+}
+
+/// Emit structured `[UNQUALIFIED_WORK]` warnings for unmeasured #768 cells while leaving the
+/// hardware-verified 1-RTX EXL3 K4 Spark-only path silent.
+fn emit_unqualified_warnings(ranks: usize, sparks: usize, onboard_layers: usize, format: LingRoutedFormat) {
+    let fmt = match format {
+        LingRoutedFormat::Exl3K45Mul1 => "exl3-k4",
+        LingRoutedFormat::Fp8 => "fp8",
+    };
+    if ranks > 1 {
+        cuteafd_core::unqualified_work::warn_unqualified_work(
+            "ling3_tp2",
+            "ling3",
+            &format!("{ranks}xRTX+{sparks}xSpark/{fmt}"),
+            "Ling-3.2-flash 2x RTX TP2 coordinator path is not yet hardware-qualified (#768)",
+        );
+    }
+    if onboard_layers > 0 {
+        cuteafd_core::unqualified_work::warn_unqualified_work(
+            "ling3_rtx_onboard",
+            "ling3",
+            &format!("{ranks}xRTX+{sparks}xSpark/onboard={onboard_layers}/{fmt}"),
+            "Ling-3.2-flash RTX routed-expert onboarding is not yet hardware-qualified (#768)",
+        );
+    }
+    if format == LingRoutedFormat::Fp8 {
+        cuteafd_core::unqualified_work::warn_unqualified_work(
+            "ling3_fp8",
+            "ling3",
+            &format!("{ranks}xRTX+{sparks}xSpark/fp8"),
+            "Ling-3.2-flash official FP8 routed experts are not yet hardware-qualified (#768)",
+        );
+    }
 }
 
 /// Every program the launch may bind, the drafter's included.
@@ -319,7 +394,25 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
         ensure!(missing.is_empty(),
             "the installed package lacks {} Ling programs on rank {rank}: {}", missing.len(), missing.join(", "));
     }
+    let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
+    let settings = settings(args, cfg, &resolved, PrefixOwners::resolve(cfg, &resolved, &prefix, host.0)?, format);
+    let spark_bytes = if peers.is_empty() {
+        Vec::new()
+    } else {
+        let bytes = cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(
+            &peers.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+        ensure!(bytes.len() == peers.len(), "Ling Spark budgets cover {} of {} ranks", bytes.len(), peers.len());
+        bytes
+    };
+    let routed = cfg.routed_layers();
+    let preload_layers = preload_rtx_layers(args.rtx_expert_layers, &routed, cfg, input, &settings,
+        ranks, &spark_bytes, host, prefix.host_cache_headroom_bytes)?;
+    let preload_banks = (!preload_layers.is_empty()).then(|| {
+        ling_rank_banks_meta(&cfg.routed_meta(), LingRoutedRole::Rtx, format, ranks, preload_layers)
+    }).transpose()?;
+
     let mut nextn_code = None;
+    let mut rtx_code: Vec<Option<PreloadedRtxCode<'_>>> = (0..ranks).map(|_| None).collect();
     let inventory = RuntimeInventory::measure(&library, &physical, InventoryPhase::PreWeight, |device_id| {
         let rank = physical.iter().position(|&id| id == device_id)
             .with_context(|| format!("Ling inventory device {device_id} not in launch devices {physical:?}"))?;
@@ -333,27 +426,30 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
             // SAFETY: the kit is the release share `--manifest` selects, as its programs are.
             nextn_code = Some(unsafe { LingWholeCode::load(devices[0], &store, &banks)? });
         }
+        if let Some(banks) = &preload_banks {
+            let store = LingBankStore::open(&args.manifest, LingRoutedRole::Rtx, &banks[rank])?;
+            rtx_code[rank] = Some(match format {
+                LingRoutedFormat::Fp8 => PreloadedRtxCode::Fp8(
+                    // SAFETY: authenticated kit banks beside PROGRAMS.json loaded inside pre-weight sample.
+                    unsafe { LingWholeCode::load_rank(devices[rank], &store, &banks[rank], ranks, rank)? },
+                ),
+                LingRoutedFormat::Exl3K45Mul1 => PreloadedRtxCode::Exl3(
+                    // SAFETY: authenticated kit banks beside PROGRAMS.json loaded inside pre-weight sample.
+                    unsafe { LingExl3Code::load_rank(devices[rank], &store, &banks[rank], ranks, rank)? },
+                ),
+            });
+        }
         Ok(())
     })?;
 
-    let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
-    let settings = settings(args, cfg, &resolved, PrefixOwners::resolve(cfg, &resolved, &prefix, host.0)?, format);
-    let spark_bytes = if peers.is_empty() {
-        Vec::new()
-    } else {
-        let bytes = cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(
-            &peers.iter().map(ToString::to_string).collect::<Vec<_>>())?;
-        ensure!(bytes.len() == peers.len(), "Ling Spark budgets cover {} of {} ranks", bytes.len(), peers.len());
-        bytes
-    };
     let (solved, placed) = place(cfg, input, &settings, ranks, peers.len(),
         budgets(&inventory.gpus, &spark_bytes, host, prefix.host_cache_headroom_bytes))?;
     resolved.context = usize::try_from(solved.served_context())?;
     cuteafd_bench::context::ResolvedSettings::placement(&placed)
         .value("max-context-tokens", resolved.context)
         .value("prefix-cache-entries", prefix.prefix_cache_entries).publish();
+    emit_unqualified_warnings(ranks, peers.len(), placed.onboard_layers, format);
 
-    let routed = cfg.routed_layers();
     let rtx_layers = &routed[..placed.onboard_layers];
     let spark_layers = &routed[placed.onboard_layers..];
     ensure!(spark_layers.is_empty() == peers.is_empty(),
@@ -375,14 +471,9 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
     let pending = if spark_layers.is_empty() {
         None
     } else {
-        let (model, working) = spark_request(geometry, &resolved, format, rtx_layers, spark_layers,
-            peers.len(), config.max_frame_bytes)?;
-        let admission = SparkAdmission::plan_view(view, geometry, Some(catalog), &working, peers.len(), model, None)?;
-        let admission = if format == LingRoutedFormat::Exl3K45Mul1 {
-            admission.with_execution_owners(recipe::spark_execution_owners(&solved, peers.len(), placed.onboard_layers)?)?
-        } else {
-            admission
-        };
+        let model = spark_request(geometry, &resolved, format, config.max_frame_bytes)?;
+        let admission = SparkAdmission::plan_view(view, geometry, Some(catalog), &working, peers.len(), model, None)?
+            .with_execution_owners(recipe::spark_execution_owners(&solved, peers.len(), placed.onboard_layers)?)?;
         Some(admission.start(peers)?)
     };
     let rank_weights = load_while_admitting(pending, || {
@@ -400,22 +491,32 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
             LingHome { world: peers.len(), layers: spark_layers },
         )?;
         let rtx_banks = recipe.ranks(LingRoutedRole::Rtx);
-        for (rank, &device) in devices.iter().enumerate() {
-            let store = LingBankStore::open(&args.manifest, LingRoutedRole::Rtx, &rtx_banks[rank])?;
+        for (rank, (&device, preloaded)) in devices.iter().zip(rtx_code.into_iter()).enumerate() {
+            let preloaded = preloaded.with_context(|| {
+                format!("Ling rank {rank} RTX expert code was not preloaded inside pre-weight inventory")
+            })?;
             let budget = device.run(|| library.cuda_allocatable_memory_info())?.0;
-            let owner: Box<dyn RtxExpertLayer + '_> = match format {
-                LingRoutedFormat::Fp8 => {
+            let owner: Box<dyn RtxExpertLayer + '_> = match preloaded {
+                PreloadedRtxCode::Fp8(code) => {
                     let tensors = catalog.fp8().context("Ling FP8 RTX onboarding requires FP8 tensors")?;
-                    // SAFETY: authenticated kit banks beside PROGRAMS.json.
-                    Box::new(unsafe { LingWhole::load_rank(device, tensors, &store, &rtx_banks[rank], ranks, rank, budget)? })
+                    let code = code.rebind(&rtx_banks[rank])?;
+                    Box::new(LingWhole::load(code, tensors, budget)?)
                 }
-                LingRoutedFormat::Exl3K45Mul1 => {
-                    // SAFETY: authenticated kit banks beside PROGRAMS.json.
-                    Box::new(unsafe { LingExl3::load_rank(device, catalog, &store, &rtx_banks[rank], ranks, rank, budget)? })
+                PreloadedRtxCode::Exl3(code) => {
+                    let code = code.rebind(&rtx_banks[rank])?;
+                    Box::new(LingExl3::load(code, catalog, budget)?)
                 }
             };
+            let charged = recipe::rtx_expert_workspace(&solved, rank, placed.onboard_layers)?;
+            ensure!(
+                owner.workspace_bytes() as u64 == charged,
+                "Ling rank {rank} RTX expert package needs a {} B workspace, the placement charged {charged}",
+                owner.workspace_bytes()
+            );
             rtx.push(RtxExperts::new(owner)?);
         }
+    } else {
+        drop(rtx_code);
     }
 
     let device0 = devices[0];
@@ -708,18 +809,17 @@ mod tests {
         // The rings follow the unit: 16 slots of one request or reply.
         for (flags, rings) in [(&["--prefill-rows", "64"][..], 134_217_728), (&[], 363_823_104)] {
             let (_, resolved) = launch(flags, 4)?;
-            let (model, _) = spark_request(geometry, &resolved, LingRoutedFormat::Exl3K45Mul1, &[], &layers, 4,
+            let model = spark_request(geometry, &resolved, LingRoutedFormat::Exl3K45Mul1,
                 TcpTransportConfig::default().max_frame_bytes)?;
             assert_eq!(model.ring_bytes(geometry)?, rings, "{flags:?}");
             handshake(&WorkerSelection::new(identity.clone(), &layers)?.with_model(model)?, 4, &layers)?;
         }
         // Official FP8 Spark request selects FP8-K32 wire ingress and fixed m64 export.
         let (_, fp8_args_resolved) = launch(&["--prefill-rows", "64"], 4)?;
-        let (fp8_model, fp8_working) = spark_request(geometry, &fp8_args_resolved, LingRoutedFormat::Fp8,
-            &layers[..8], &layers[8..], 4, TcpTransportConfig::default().max_frame_bytes)?;
+        let fp8_model = spark_request(geometry, &fp8_args_resolved, LingRoutedFormat::Fp8,
+            TcpTransportConfig::default().max_frame_bytes)?;
         assert_eq!(fp8_model.endpoints[0].ingress, SparkIngress::Fp8K32);
         assert_eq!(fp8_model.compiled_capacity(), SPARK_FP8_ROWS as u32);
-        assert_eq!((fp8_working.rtx_layers.len(), fp8_working.spark_layers.len()), (8, 60));
         Ok(())
     }
 
@@ -779,8 +879,10 @@ mod tests {
         assert_eq!(suffix_banks[0].layers().count(), layers.len() - 1);
         let (args, resolved) = launch(&["--rtx-expert-layers", "0"], 4)?;
         // Admission expects of each rank exactly the layers and bytes its worker loads.
-        let (model, working) = spark_request(expert_geometry, &resolved, LingRoutedFormat::Exl3K45Mul1, &[], &layers, 4,
+        let model = spark_request(expert_geometry, &resolved, LingRoutedFormat::Exl3K45Mul1,
             TcpTransportConfig::default().max_frame_bytes)?;
+        let working = SparkWorkingSet { rtx_layers: Vec::new(), spark_layers: layers.clone(),
+            spark_ranks: 4, prefill_lanes: 1 };
         let admission = SparkAdmission::plan_original_for_test(std::path::Path::new(&snapshot), expert_geometry,
             Some(catalog), &working, 4, model)?;
         let manifest = catalog.exl3().context("EXL3 manifest")?;
@@ -888,5 +990,81 @@ mod tests {
         assert_eq!(planned, real);
         assert!(solved.pool_tokens < off.pool_tokens);
         Ok(())
+    }
+
+    #[test]
+    fn unqualified_warnings_fire_for_tp2_onboarding_and_fp8_only() {
+        use std::collections::BTreeMap;
+        use std::fmt::Debug;
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct AreaRecorder(Option<String>);
+        impl Visit for AreaRecorder {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if field.name() == "area" {
+                    self.0 = Some(value.to_owned());
+                }
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+                if field.name() == "area" && self.0.is_none() {
+                    self.0 = Some(format!("{value:?}").trim_matches('"').to_owned());
+                }
+            }
+        }
+        struct Capture(Arc<Mutex<Vec<(String, String)>>>);
+        impl Subscriber for Capture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.target() == cuteafd_core::unqualified_work::UNQUALIFIED_WORK_TARGET
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut rec = AreaRecorder(None);
+                event.record(&mut rec);
+                if let Some(area) = rec.0 {
+                    self.0.lock().unwrap().push((event.metadata().target().to_owned(), area));
+                }
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let _guard_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let cases: BTreeMap<(usize, usize, usize, bool), Vec<&str>> = BTreeMap::from([
+            ((1, 4, 0, false), vec![]),
+            ((2, 4, 0, false), vec!["ling3_tp2"]),
+            ((1, 2, 16, false), vec!["ling3_rtx_onboard"]),
+            ((1, 6, 0, true), vec!["ling3_fp8"]),
+            ((2, 4, 12, true), vec!["ling3_tp2", "ling3_rtx_onboard", "ling3_fp8"]),
+        ]);
+        for ((ranks, sparks, onboard, fp8), expected) in cases {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let format = if fp8 { LingRoutedFormat::Fp8 } else { LingRoutedFormat::Exl3K45Mul1 };
+            tracing::subscriber::with_default(Capture(Arc::clone(&captured)), || {
+                tracing::callsite::rebuild_interest_cache();
+                emit_unqualified_warnings(ranks, sparks, onboard, format);
+            });
+            let areas: Vec<String> = captured.lock().unwrap().iter().map(|(_, a)| a.clone()).collect();
+            assert_eq!(areas, expected, "ranks={ranks} sparks={sparks} onboard={onboard} fp8={fp8}");
+        }
+    }
+
+    #[test]
+    fn rtx_code_preloads_in_preweight_sample_and_checks_workspace_and_fp8_owners() {
+        let source = include_str!("startup.rs").split("\n#[cfg(test)]").next().unwrap();
+        let body = source.split_once("pub(super) fn with_runtime<T>(").unwrap().1
+            .split_once("pub(super) fn serve(").unwrap().0;
+        let preweight = body.find("InventoryPhase::PreWeight").unwrap();
+        let place_at = body.find("place(").unwrap();
+        let exl3_load = body.find("LingExl3Code::load_rank(").unwrap();
+        let fp8_load = body.find("LingWholeCode::load_rank(").unwrap();
+        assert!(preweight < exl3_load && exl3_load < place_at, "EXL3 code must preload in PreWeight");
+        assert!(preweight < fp8_load && fp8_load < place_at, "FP8 code must preload in PreWeight");
+        assert!(body.contains("recipe::rtx_expert_workspace("), "onboarded workspace must be verified");
+        assert!(body.contains(".with_execution_owners(recipe::spark_execution_owners("),
+            "Spark execution owners must be verified unconditionally for K4 and FP8");
     }
 }
