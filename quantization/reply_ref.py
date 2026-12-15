@@ -60,7 +60,7 @@ for _path in (HERE, REPOSITORY / "scripts/lib"):
 
 import file_layout  # noqa: E402
 import mc_manifest  # noqa: E402
-from mcq import calibrate, encode, journal as journaling, source as sourcing  # noqa: E402
+from mcq import calibrate, encode, journal as journaling, profiles, source as sourcing  # noqa: E402
 
 SCHEMA = mc_manifest.REPLY_REF_SCHEMA
 METHOD = mc_manifest.REPLY_REF_METHOD
@@ -455,6 +455,7 @@ def _prepared(family, source_path, root):
 
 
 def run(family, source_path, root, *, device, layers=None, window_tokens=WINDOW_TOKENS, commit=None):
+    profiles.limit_gpu(device)
     adapter_class, source, prompts, manifest, corpus_dir = _prepared(family, source_path, root)
     return source_pass(adapter_class, source, prompts, root, corpus_digest=journaling.file_digest(
         corpus_dir / "manifest.json"), dataset=manifest["dataset"], device=device, layers=layers,

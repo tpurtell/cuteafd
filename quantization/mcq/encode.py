@@ -22,7 +22,7 @@ from typing import Any, Protocol
 
 import torch
 
-from . import fork, rotation as rotating
+from . import fork, profiles, rotation as rotating
 
 # Held-out NMSE bars per width. They catch a broken encode; they are not quality gates: quant quality is
 # the engine's fidelity verdict. K3 and K2 are about 2x the worst held-out error the Qwen4-35B-A3B pilot
@@ -253,8 +253,7 @@ def _two_streams(weights, device, reserve=0):
     # Per stream: FP32 working transpose and projection/error matrix, plus four
     # FP64 input-square buffers during the Hessian congruence.
     per_stream = 2 * 4 * inputs * stored + 4 * 8 * inputs * inputs
-    free, _ = torch.cuda.mem_get_info(device)
-    return free - reserve >= max(16 << 30, 2 * per_stream)
+    return profiles.gpu_headroom(device) - reserve >= max(16 << 30, 2 * per_stream)
 
 
 def _on_stream(device, ready, function, *arguments):

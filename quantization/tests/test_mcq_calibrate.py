@@ -415,7 +415,41 @@ def test_admission_names_every_owner_and_fails_closed():
         profiles.admit(rtx, device_owners=owners, mem_available=64 << 30, device_free=1000)
     with pytest.raises(ValueError):
         profiles.admit(rtx, device_owners=owners, mem_available=64 << 30)
+    # This process's share of the card bounds the device owners, on unified memory too.
+    plan = profiles.admit(gb10, device_owners=owners, mem_available=64 << 30, device_cap=sum(owners.values()))
+    assert [row["pool"] for row in plan["pools"]] == ["unified RAM", "GPU memory share"]
+    with pytest.raises(MemoryError, match="GPU memory share cannot admit"):
+        profiles.admit(gb10, device_owners=owners, mem_available=64 << 30, device_cap=sum(owners.values()) - 1)
     assert profiles.device_budget(90 << 30, 96 << 30, 0, wsl2=False) == 90 << 30
     assert profiles.device_budget(96 << 30, 96 << 30, 0, wsl2=True) == 90 << 30
     with pytest.raises(ValueError):
         profiles.profile("tpu")
+
+
+def test_the_gpu_limit_caps_the_process_and_sets_the_allocator(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(profiles, "_caps", {})
+    monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", calls.append)
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda share, device: calls.append((share, str(device))))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(total_memory=100 << 30))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (90 << 30, 100 << 30))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 30 << 30)
+    assert profiles.limit_gpu("cpu") is None and not calls
+    assert profiles.gpu_cap("cuda:1") is None and profiles.gpu_headroom("cuda:1") == 90 << 30
+    limit = profiles.limit_gpu("cuda:1")
+    assert calls == [profiles.GPU_ALLOCATOR, (.80, "cuda:1")]
+    assert limit == dict(share=.80, cap_bytes=80 << 30, device_bytes=100 << 30, allocator=profiles.GPU_ALLOCATOR)
+    assert "capped at 80.0 of 100.0 GiB (0.80)" in capsys.readouterr().err
+    assert profiles.gpu_cap("cuda:1") == 80 << 30 and profiles.gpu_headroom("cuda:1") == 50 << 30
+    assert profiles.gpu_cap("cuda:0") is None
+    for share in (0, 1.1):
+        with pytest.raises(ValueError, match="share"):
+            profiles.limit_gpu("cuda:1", share)
+
+
+def test_torch_takes_the_allocator_settings():
+    """The settings call is torch's own and refuses a key it does not know."""
+    torch._C._accelerator_setAllocatorSettings(profiles.GPU_ALLOCATOR)
+    assert torch._C._accelerator_getAllocatorSettings() == profiles.GPU_ALLOCATOR
+    with pytest.raises(ValueError, match="Unrecognized key"):
+        torch._C._accelerator_setAllocatorSettings("no_such_key:1")

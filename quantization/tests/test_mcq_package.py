@@ -715,7 +715,8 @@ def test_recipe_is_exactly_the_documented_fields(snapshot, tmp_path):
 @pytest.mark.parametrize("given, used", [("cuda", "cuda:0"), (torch.device("cuda"), "cuda:0"), ("cuda:1", "cuda:1"),
                                          ("cpu", "cpu")])
 def test_every_command_resolves_a_bare_cuda_to_an_indexed_device(tmp_path, monkeypatch, given, used):
-    """``torch.cuda.set_device`` refuses a device without an index, long after the run took the GPU."""
+    """``torch.cuda.set_device`` refuses a device without an index, long after the run took the GPU. Every command caps
+    that device's memory before anything else."""
     from mcq import adapters, preflight
     seen = []
     recipe = SimpleNamespace(output=tmp_path / "out", adapter="x", contract=lambda: SimpleNamespace(host_class="rtx"))
@@ -726,10 +727,25 @@ def test_every_command_resolves_a_bare_cuda_to_an_indexed_device(tmp_path, monke
     monkeypatch.setattr(adapters, "load", lambda name: lambda *args, **options: adapter)
     for name, value in (("_source", None), ("_records", ([], None)), ("_options", {}), ("_identity", {}), ("_pilot", None)):
         monkeypatch.setattr(cli, name, lambda *args, value=value, **options: value)
+    monkeypatch.setattr(cli.profiles, "limit_gpu", lambda device, share: seen.append((str(device), share)))
     cli.run(recipe, tmp_path, device=given)
-    cli.verify(recipe, tmp_path, device=given)
+    cli.verify(recipe, tmp_path, device=given, gpu_share=.5)
     cli.preflight(recipe, tmp_path, device=given)
-    assert list(map(str, seen)) == [used] * 3
+    assert seen[::2] == [(used, .80), (used, .5), (used, .80)] and list(map(str, seen[1::2])) == [used] * 3
+
+
+def test_the_gpu_memory_limit_is_in_the_provenance_and_not_in_the_identity(reference, snapshot, tmp_path, stubs, monkeypatch):
+    limit = dict(share=.8, cap_bytes=8, device_bytes=10, allocator="x")
+    monkeypatch.setattr(cli.profiles, "limit_gpu", lambda device, share: limit)
+    root, output = tmp_path / "root", tmp_path / "output"
+    recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output))
+    tiny.prepare(root, monkeypatch.setattr)
+    cli.preflight(recipe, root, device="cpu", layers=1)
+    cli.run(recipe, root, device="cpu", layers=1, budgets=tiny.BUDGETS)
+    run = json.loads((root / "run.json").read_text())
+    assert run["provenance"]["gpu_memory"] == limit
+    assert "gpu_memory" not in json.dumps(json.loads((root / "journal/identity.json").read_text()))
+    assert "gpu_memory" not in json.loads((reference[1] / "run.json").read_text())["provenance"]     # no GPU
 
 
 def test_run_needs_a_preflight_admission_and_the_same_identity(reference, snapshot, tmp_path, monkeypatch):

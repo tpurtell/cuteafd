@@ -3,10 +3,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import sys
 
 OS_RESERVE_BYTES = 10 << 30
 WSL2_TOTAL_HEADROOM_BYTES = 6 << 30
 WSL2_AVAILABLE_HEADROOM_BYTES = 4 << 30
+GPU_SHARE = .80                # of the card, for this process; on a GB10 of the unified memory
+# Cached blocks go back to the driver above 70% of the cap, and a block of more than 256 MiB is never split: the pieces of
+# a large one kept 13 GiB reserved and unusable in #836.
+GPU_ALLOCATOR = "garbage_collection_threshold:0.7,max_split_size_mb:256"
+_caps = {}                     # device index -> this process's cap in bytes
 
 
 @dataclass(frozen=True)
@@ -44,6 +50,39 @@ def container_remaining(cgroup=Path("/sys/fs/cgroup")):
     return int(limit) - int((cgroup / "memory.current").read_text()) + reclaimable
 
 
+def limit_gpu(device, share=GPU_SHARE):
+    """Cap this process's allocations at ``share`` of the card and set the allocator; print and return the values
+    (None on the host). Past the cap an allocation fails: under WSL it would otherwise spill into shared system memory
+    and crawl, and on a GB10, where a container's memory limit does not count CUDA allocations, take the host down."""
+    import torch
+    if not 0 < share <= 1:
+        raise ValueError("the GPU memory share is above 0 and at most 1")
+    device = torch.device(device)
+    if device.type != "cuda":
+        return None
+    torch._C._accelerator_setAllocatorSettings(GPU_ALLOCATOR)
+    torch.cuda.set_per_process_memory_fraction(float(share), device)
+    total = torch.cuda.get_device_properties(device).total_memory
+    cap = _caps[device.index or 0] = int(total * share)
+    print(f"mcq: GPU memory capped at {cap / 2**30:.1f} of {total / 2**30:.1f} GiB ({share:.2f}), allocator {GPU_ALLOCATOR}",
+          file=sys.stderr, flush=True)
+    return dict(share=float(share), cap_bytes=cap, device_bytes=total, allocator=GPU_ALLOCATOR)
+
+
+def gpu_cap(device):
+    """The cap ``limit_gpu`` set on ``device``, or None."""
+    import torch
+    return _caps.get(torch.device(device).index or 0)
+
+
+def gpu_headroom(device):
+    """Bytes this process can still allocate: what the driver has free, within the cap."""
+    import torch
+    free, _ = torch.cuda.mem_get_info(device)
+    cap = gpu_cap(device)
+    return free if cap is None else min(free, cap - torch.cuda.memory_allocated(device))
+
+
 def device_budget(free, total, reserved, *, wsl2):
     """Device bytes the run may plan for; WSL2 keeps WDDM headroom."""
     base = free + reserved
@@ -70,8 +109,9 @@ def expert_owners(tokens, width, top_k, *, input_dtype_bytes, frontier_bytes=0, 
 
 
 def admit(memory_profile, *, device_owners, host_owners=None, mem_available, container_remaining=None,
-          device_free=None):
-    """Fail closed before allocating. Budgets are passed in: tests never read live host state.
+          device_free=None, device_cap=None):
+    """Fail closed before allocating. Budgets are passed in: tests never read live host state. ``device_cap`` is this
+    process's share of the card (``limit_gpu``), which holds on unified memory too.
 
     Source page cache is reclaimable and is never counted as free by the caller.
     """
@@ -85,6 +125,8 @@ def admit(memory_profile, *, device_owners, host_owners=None, mem_available, con
         if device_free is None:
             raise ValueError("the discrete profile needs the device budget")
         checks = [("device", dict(device_owners), device_free), ("host RAM", host_owners, available)]
+    if device_cap is not None:
+        checks.append(("GPU memory share", dict(device_owners), device_cap))
     plan = dict(profile=memory_profile.name, mem_available=mem_available, pools=[
         dict(pool=pool, owners=owners, required=sum(owners.values()), available=limit) for pool, owners, limit in checks])
     for row in plan["pools"]:
