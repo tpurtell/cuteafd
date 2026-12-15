@@ -2799,6 +2799,20 @@ impl<'a> DenseTrellisDispatch<'a> {
         self.core(rows, b, stream)?;
         self.output(rows, b.accumulator, b.svh, output, stream)
     }
+    /// Whether [`Self::local`] runs `rows` as the three-program chain, which leaves the rotated rows in `b.rotated`.
+    pub fn local_is_chain(&self, rows: usize) -> bool {
+        self.policy.side != 2 && !self.native.static_prefill && !self.native.can_fused_local(rows)
+    }
+    /// [`Self::local`] for rows that the preceding chain launch on `b.rotated` / `b.scales` already rotated: the same
+    /// input rows, signs and input program. Core and egress only, so the result has the bits of [`Self::local`].
+    pub fn local_rotated(&self, rows: usize, b: DenseTrellisBuffers, output: Buffer, stream: *mut c_void) -> Result<()> {
+        self.native.rows(rows)?;
+        if !self.local_is_chain(rows) { return Err(DenseTrellisError::Invalid("rotated rows need the unfused local chain")); }
+        disjoint(&[b.rotated, b.pointer_table, b.payload, b.scales, b.partial, b.accumulator])?;
+        buffers("rotated rows", &[("rotated", b.rotated, rows*self.policy.input*2)])?;
+        self.native.core(rows, b.pointer_table, b.payload, b.scales, b.partial, b.accumulator, stream)?;
+        self.output(rows, b.accumulator, b.svh, output, stream)
+    }
     /// Zero-waste step-header variant of [`Self::local`]: `None` dispatches exact-row [`Self::local`];
     /// `Some(header)` validates ALL operands (including egress `svh`/`output` and all 16 header
     /// bytes) BEFORE enqueuing any stripe and **fails closed** on missing/narrow/unsupported twins,

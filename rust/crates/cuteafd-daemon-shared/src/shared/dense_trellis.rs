@@ -744,8 +744,21 @@ impl<'a> Projection<'a> {
         ensure!(self.program.policy().side!=2,"K-split output requires F32 peer reduction before egress");
         self.program.local_a8(rows,scratch.buffers(input,weights),output,stream)?;Ok(())
     }
+    /// Whether [`Self::local`] at `rows` leaves its rotated rows in the scratch, for [`Self::local_rotated`].
+    pub fn local_is_chain(&self,rows:usize)->bool { self.program.local_is_chain(rows) }
     pub fn local(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         output:Buffer,stream:*mut c_void)->Result<()> {
+        self.local_from(rows,input,weights,scratch,output,false,stream)
+    }
+    /// [`Self::local`] without its input step: the preceding [`Self::local`] on this scratch rotated the same `input`
+    /// with the same signs, width and program, and nothing has written the scratch since.
+    pub fn local_rotated(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        output:Buffer,stream:*mut c_void)->Result<()> {
+        self.local_from(rows,input,weights,scratch,output,true,stream)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn local_from(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        output:Buffer,rotated:bool,stream:*mut c_void)->Result<()> {
         ensure!(rows>0 && rows<=scratch.rows,"K6 scratch live-row ceiling");
         let policy=self.program.policy();
         let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
@@ -755,7 +768,8 @@ impl<'a> Projection<'a> {
             && codebook(weights)==policy.codebook && weights.width()==policy.bits && weights.rotation==policy.rotation,
             "trellis projection and resident weight geometry/width/codebook differ");
         let b=scratch.buffers(input,weights);
-        self.program.local(rows,b,output,stream)?;Ok(())
+        if rotated { self.program.local_rotated(rows,b,output,stream)?; } else { self.program.local(rows,b,output,stream)?; }
+        Ok(())
     }
     /// [`Self::core_into_live`] into the scratch accumulator, which it returns.
     pub fn core_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
@@ -1155,6 +1169,16 @@ mod upload_tests {
                 }
                 let got: String = fixture.events()?[before..].chars().filter(|c| matches!(c, 'I'|'C'|'O'|'F')).collect();
                 assert_eq!(got, expect, "side={side} out={out_dtype} fused={with_fused} rows={rows}");
+                // Rows rotated by an equal input step: the chain without `I`; refused wherever the chain does not run.
+                let chain = side == 1 && expect == "ICO";
+                assert_eq!(projection.local_is_chain(rows), chain, "side={side} fused={with_fused} rows={rows}");
+                if side == 1 {
+                    let before = fixture.events()?.len();
+                    let dst = if dtype == TrellisDType::F32 { out_f32.buffer } else { out_bf16.buffer };
+                    let shared = projection.local_rotated(rows, clear(input.buffer), &weights, &scratch, clear(dst), std::ptr::null_mut());
+                    let got: String = fixture.events()?[before..].chars().filter(|c| matches!(c, 'I'|'C'|'O'|'F')).collect();
+                    assert_eq!((shared.is_ok(), got.as_str()), (chain, if chain { "CO" } else { "" }), "fused={with_fused} rows={rows}");
+                }
             }
             (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags) = saved_flags;
         }

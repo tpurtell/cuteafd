@@ -963,6 +963,7 @@ pub(super) mod tests {
                     projection.input_rotation = if name.contains("mtp.") { draft } else { backbone };
                 }
             }
+            assert_eq!(manifest.target_input_rotations(), [backbone], "the fixture stores one target layer");
             for (world, rank) in [(1, 0), (2, 0), (2, 1), (4, 3)] {
                 for (layer, width) in [(V41Exl3Layer::Backbone(0), backbone), (V41Exl3Layer::Dspark(0), draft),
                     (V41Exl3Layer::Backbone(manifest.experts.layers), draft)] {

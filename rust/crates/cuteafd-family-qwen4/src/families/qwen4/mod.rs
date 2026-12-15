@@ -2335,6 +2335,8 @@ impl Opened {
         }
         engine.configure_packing(args.prefill_packing)?;
         engine.bind_compact_core(exec.compact.clone(), &compact_programs, args.fitq_prefill)?;
+        engine.log_input_rotations(&self.experts.as_ref().and_then(|catalog| catalog.exl3())
+            .map_or_else(Vec::new, |manifest| manifest.target_input_rotations()));
         engine.admitted_host = Some(exec.host);
         // Warm host geometry reads the actual existing ring planes. Install
         // the admitted drafter before that validation, while preserving the

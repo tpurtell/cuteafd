@@ -291,6 +291,14 @@ impl V41Exl3Manifest {
         &self.decoder_tiers
     }
 
+    /// The input rotation width of every target layer's gate and up matrices. Above 128, the layer's owner
+    /// mixes its rows before the routed launch.
+    pub fn target_input_rotations(&self) -> Vec<usize> {
+        let up = V41Exl3ProjectionKind::Up;
+        (0..self.experts.layers).filter_map(|layer| self.naming.projection(false, layer, 0, up))
+            .filter_map(|name| self.projections.get(&name)).map(|p| p.input_rotation).collect()
+    }
+
     pub fn package_name(&self, family: &str) -> String {
         self.codebook.package_name(family, &self.decoder_tiers)
     }
