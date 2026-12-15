@@ -869,6 +869,26 @@ fn explicit_unsafe_build_root_override_is_refused() -> Result<()> {
 
 #[test]
 fn carveout_device_buffer_rounds_range_tracks_ledger_and_frees_whole_slices() -> Result<()> {
+    // Reads process-wide `memory_ledger::snapshot().total(Space::Device, 0)` and `carveout_pad(0)`;
+    // isolate from sibling tests under `cargo test` that allocate without holding `memory_ledger::test_guard()`.
+    const CHILD: &str = "CUTEAFD_CARVEOUT_ROUNDING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "native_library_lifetime::carveout_device_buffer_rounds_range_tracks_ledger_and_frees_whole_slices",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "isolated carveout rounding check failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
     use std::os::fd::{FromRawFd, OwnedFd};
     let _ledger_guard = memory_ledger::test_guard();
     let _attic_guard = attic::test_guard();

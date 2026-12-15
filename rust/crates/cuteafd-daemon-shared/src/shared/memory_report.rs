@@ -355,7 +355,7 @@ mod budget_tests {
         let writer = output.clone();
         let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
             .with_writer(move || writer.clone()).finish();
-        tracing::subscriber::with_default(subscriber, || {
+        cuteafd_core::test_tracing::with_default(subscriber, || {
             assert_eq!(finish(Ok(7)).unwrap(), 7);
             let failure = memory_ledger::FailureSnapshot::new(
                 anyhow::anyhow!("startup fixture failure"), memory_ledger::Snapshot::default(), BTreeMap::new());
@@ -386,7 +386,7 @@ mod budget_tests {
         let writer = output.clone();
         let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
             .with_writer(move || writer.clone()).finish();
-        tracing::subscriber::with_default(subscriber, || {
+        cuteafd_core::test_tracing::with_default(subscriber, || {
             log("ready");
             let (send, receive) = std::sync::mpsc::channel();
             let error = anyhow::Error::new(memory_ledger::FailureSnapshot::new(

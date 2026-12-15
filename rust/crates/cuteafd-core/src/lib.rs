@@ -11,6 +11,7 @@ pub mod paths;
 mod build_identity;
 pub use build_identity::{build_identity, BuildIdentity};
 pub mod remote_arena;
+pub mod test_tracing;
 pub mod unqualified_work;
 pub mod tp_units;
 pub mod mxfp4_layouts;

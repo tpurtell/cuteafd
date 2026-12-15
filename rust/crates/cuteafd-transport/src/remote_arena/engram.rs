@@ -3690,7 +3690,7 @@ Committed_AS:     1000000 kB\n"
             .finish();
 
         let reason = "scheduler stopped: Spark rank 2 disconnected while wave pending";
-        tracing::subscriber::with_default(subscriber, || {
+        cuteafd_core::test_tracing::with_default(subscriber, || {
             let r0: &dyn SparkEngramReader = layer0.as_ref();
             let r1: &dyn SparkEngramReader = layer1.as_ref();
             // First drain drains all 3 decode + 3 prefill = 6 unique engines.

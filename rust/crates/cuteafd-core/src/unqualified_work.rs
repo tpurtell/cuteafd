@@ -132,11 +132,7 @@ mod tests {
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let subscriber = CaptureSubscriber(Arc::clone(&events));
-        // Hold a second live `Dispatch` so `tracing-core`'s `Dispatchers::has_just_one` switches
-        // off (avoiding `tracing-core` 0.1.36's `Rebuilder::JustOne` parallel-test callsite race).
-        let _guard_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::callsite::rebuild_interest_cache();
+        crate::test_tracing::with_default(subscriber, || {
             warn_unqualified_work(
                 "engram_placement",
                 "deepseek_v41",
@@ -178,8 +174,7 @@ mod tests {
             "ENGRAM_PLACEMENT=auto promoted to Spark on an unverified topology/cell; hardware verification pending",
         );
         assert_eq!(warning.format(), expected_msg);
-        tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&events)), || {
-            tracing::callsite::rebuild_interest_cache();
+        crate::test_tracing::with_default(CaptureSubscriber(Arc::clone(&events)), || {
             warning.emit();
         });
         let captured = events.lock().expect("capture lock");

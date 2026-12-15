@@ -1754,7 +1754,7 @@ mod tests {
         let writer = Writer(bytes.clone());
         let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
             .with_writer(move || writer.clone()).finish();
-        tracing::subscriber::with_default(subscriber, || {
+        cuteafd_core::test_tracing::with_default(subscriber, || {
             let result: Result<()> = submit_scoped(|| Ok(()), || {
                 let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
                 assert!(logged.contains("submission failed; draining queued owners"), "{logged}");

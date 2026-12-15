@@ -459,7 +459,7 @@ mod tests {
             .with_writer(move || Buffer(writer.clone()))
             .with_max_level(tracing::Level::TRACE)
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = cuteafd_core::test_tracing::set_default(subscriber);
         let (_f, g) = fixture();
         let response = app(&g)
             .oneshot(

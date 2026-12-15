@@ -319,7 +319,7 @@ pub fn keyed_site_fixture<K: Clone + Eq + std::hash::Hash + std::fmt::Debug>(
     }
     let _subscriber = tracing_subscriber::fmt().with_ansi(false).with_max_level(tracing::Level::INFO)
         .with_writer(std::io::stderr).finish();
-    let _subscriber = tracing::subscriber::set_default(_subscriber);
+    let _subscriber = cuteafd_core::test_tracing::set_default(_subscriber);
     use super::device::{Basis, Cycle, Preference, Site};
     let mut bank = super::GraphBank::<K, usize>::with_family("deepseek_v41");
     bank.attach_device_for_test(device, 64 << 20, Site { name, cycle: Cycle::Verify,

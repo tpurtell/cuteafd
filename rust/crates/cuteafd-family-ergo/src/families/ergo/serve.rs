@@ -1478,7 +1478,7 @@ mod tests {
             let log = Log::default();
             let writer = log.clone();
             let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
-            let (_, published) = tracing::subscriber::with_default(subscriber, || {
+            let (_, published) = cuteafd_core::test_tracing::with_default(subscriber, || {
                 cuteafd_bench::context::capture_resolved(|| publish_replies(phases, omitted, formats))
             });
             assert_eq!(published.0, [("spark-prefill-reply-format".to_owned(), prefill.to_owned()),

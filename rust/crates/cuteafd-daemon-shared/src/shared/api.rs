@@ -596,7 +596,7 @@ mod tests {
             client: client.clone(), messages: messages.clone(),
         });
         let published = std::cell::RefCell::new(None);
-        let result = tracing::subscriber::with_default(subscriber, || run_scheduler_with_health(|| {
+        let result = cuteafd_core::test_tracing::with_default(subscriber, || run_scheduler_with_health(|| {
             assert!(!owner.is_closed());
             Err(anyhow::anyhow!("underlying CUDA failure")).context("decode scheduler")
         }, |reason| {

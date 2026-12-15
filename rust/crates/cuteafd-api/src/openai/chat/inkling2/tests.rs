@@ -273,7 +273,7 @@ fn markerless_output_stays_empty_and_warns_instead_of_silently_disappearing() {
     let sink = Log(bytes.clone());
     let subscriber = tracing_subscriber::fmt().with_ansi(false).without_time()
         .with_max_level(tracing::Level::WARN).with_writer(move || sink.clone()).finish();
-    tracing::subscriber::with_default(subscriber, || {
+    cuteafd_core::test_tracing::with_default(subscriber, || {
         assert_eq!(parsed(&["no", " channels\n"], options()), (String::new(), String::new(), Vec::new()));
     });
     let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();

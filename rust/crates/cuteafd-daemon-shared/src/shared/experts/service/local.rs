@@ -2318,7 +2318,7 @@ mod owner_tests {
             let writer = buffer.clone();
             let subscriber = tracing_subscriber::fmt().with_max_level(level).with_ansi(false)
                 .with_writer(move || writer.clone()).finish();
-            tracing::subscriber::with_default(subscriber, || queues.log_stats(3));
+            cuteafd_core::test_tracing::with_default(subscriber, || queues.log_stats(3));
             let bytes = buffer.0.lock().unwrap().clone();
             String::from_utf8(bytes).unwrap()
         };

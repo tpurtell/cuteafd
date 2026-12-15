@@ -907,6 +907,26 @@ mod tests {
 
     #[test]
     fn spark_carveout_engages_non_2mib_mount_push_and_qwen4_moe_without_exposing_pad() -> Result<()> {
+        // Installs a process-wide pending attic lease; isolate in a child process so sibling
+        // parallel tests that construct Spark/push arenas cannot steal or release the lease.
+        const CHILD: &str = "CUTEAFD_SPARK_CARVEOUT_ARENA_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "shared::memory::weight_arena::tests::spark_carveout_engages_non_2mib_mount_push_and_qwen4_moe_without_exposing_pad",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            ensure!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "isolated spark carveout arena check failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
         use std::os::fd::{FromRawFd, OwnedFd};
         use cuteafd_ffi::attic;
         use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;

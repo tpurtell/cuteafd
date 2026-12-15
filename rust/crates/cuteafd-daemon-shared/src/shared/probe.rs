@@ -439,7 +439,7 @@ mod matched_prompt_tests {
         let subscriber = tracing_subscriber::fmt().with_writer(move || Buffer(writer.clone()))
             .without_time().with_ansi(false).finish();
         {
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let _guard = cuteafd_core::test_tracing::set_default(subscriber);
             matched_prompt_line(&probe, "test", &[1, 2, 3]);
         }
         let line = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();

@@ -4795,14 +4795,10 @@ mod admission_tests {
             fn exit(&self, _: &Id) {}
         }
 
-        // Hold a second live `Dispatch` so `tracing-core`'s `Dispatchers::has_just_one` switches
-        // off (avoiding `tracing-core` 0.1.36's `Rebuilder::JustOne` bug where a parallel test
-        // thread without a thread-local subscriber caches `Interest::never()` on a new callsite).
-        let _guard_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        // Hold a single shared multi-dispatcher helper for tracing capture.
         let capture = |f: &mut dyn FnMut()| -> Vec<RecordedEvent> {
             let events = Arc::new(Mutex::new(Vec::new()));
-            tracing::subscriber::with_default(Capture(Arc::clone(&events)), || {
-                tracing::callsite::rebuild_interest_cache();
+            cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&events)), || {
                 f();
             });
             Arc::try_unwrap(events).unwrap().into_inner().unwrap()
@@ -5456,11 +5452,9 @@ mod admission_tests {
             fn exit(&self, _: &Id) {}
         }
 
-        let _guard_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let capture = |f: &mut dyn FnMut()| -> Vec<RecordedEvent> {
             let events = Arc::new(Mutex::new(Vec::new()));
-            tracing::subscriber::with_default(Capture(Arc::clone(&events)), || {
-                tracing::callsite::rebuild_interest_cache();
+            cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&events)), || {
                 f();
             });
             Arc::try_unwrap(events).unwrap().into_inner().unwrap()
@@ -5672,11 +5666,9 @@ mod admission_tests {
             fn exit(&self, _: &Id) {}
         }
 
-        let _guard_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let capture = |f: &mut dyn FnMut()| -> Vec<String> {
             let cells = Arc::new(Mutex::new(Vec::new()));
-            tracing::subscriber::with_default(Capture(Arc::clone(&cells)), || {
-                tracing::callsite::rebuild_interest_cache();
+            cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&cells)), || {
                 f();
             });
             Arc::try_unwrap(cells).unwrap().into_inner().unwrap()
@@ -6222,7 +6214,6 @@ mod admission_tests {
         let expected_dmabuf_pad =
             crate::families::deepseek_v41::v41_backbone_cache::BackboneCache::max_dmabuf_pad_per_gpu()?;
         assert!(expected_dmabuf_pad > 0);
-        let _guard_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
 
         let make_6spark_args = |onboard: LocalLayers, hc_bytes: HostBudget| {
             let mut a = args(dir.path());
@@ -6508,13 +6499,12 @@ mod admission_tests {
             ] {
                 let a = make_6spark_args(onboard, HostBudget::Bytes(32u64 << 30));
                 let all_logs = Arc::new(Mutex::new(Vec::new()));
-                let (admitted_res, facts) = tracing::subscriber::with_default(
+                let (admitted_res, facts) = cuteafd_core::test_tracing::with_default(
                     Capture {
                         target_filter: None,
                         events: Arc::clone(&all_logs),
                     },
                     || {
-                        tracing::callsite::rebuild_interest_cache();
                         cuteafd_bench::context::capture_resolved(|| {
                             resolve_with_owners_for_host_with_catalog_and_preflight(
                                 &a,
@@ -6649,13 +6639,12 @@ mod admission_tests {
                 "{rendered}"
             );
             let emitted = Arc::new(Mutex::new(Vec::new()));
-            tracing::subscriber::with_default(
+            cuteafd_core::test_tracing::with_default(
                 Capture {
                     target_filter: Some(UNQUALIFIED_WORK_TARGET),
                     events: Arc::clone(&emitted),
                 },
                 || {
-                    tracing::callsite::rebuild_interest_cache();
                     report.emit_unqualified_work_warnings();
                 },
             );

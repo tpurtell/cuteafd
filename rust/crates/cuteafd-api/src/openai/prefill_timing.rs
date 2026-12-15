@@ -128,7 +128,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || capture.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = cuteafd_core::test_tracing::set_default(subscriber);
         let mut profile = ModelProfile::default();
         assert!(Receipt::start(&profile, "chat").is_none());
         profile.trace_prefill = true;
@@ -247,7 +247,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || capture.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = cuteafd_core::test_tracing::set_default(subscriber);
         let mut profile = ModelProfile::default();
         profile.trace_prefill = true;
         let job = || {

@@ -877,7 +877,7 @@ mod tests {
         if std::env::var_os("CUTEAFD_ACTIVATION_TRACE_POSITION").is_some() { return Ok(()) }
         let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG)
             .with_test_writer().finish();
-        tracing::subscriber::with_default(subscriber, || {
+        cuteafd_core::test_tracing::with_default(subscriber, || {
             assert!(tracing::enabled!(target: "cuteafd::activation_trace", tracing::Level::DEBUG));
             assert!(super::activation_trace_directory(&[0, 1, 2], || unreachable!("no trace selected"))?.is_none());
             Ok(())

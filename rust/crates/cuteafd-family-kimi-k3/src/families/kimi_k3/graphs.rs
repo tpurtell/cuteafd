@@ -2295,7 +2295,7 @@ mod tests {
             .without_time()
             .with_writer(move || writer.clone())
             .finish();
-        let out = tracing::subscriber::with_default(subscriber, f);
+        let out = cuteafd_core::test_tracing::with_default(subscriber, f);
         let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         (out, log)
     }

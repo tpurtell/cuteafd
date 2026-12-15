@@ -1515,7 +1515,7 @@ fn exchange_timing_posts_and_arrivals_are_opt_in() -> Result<()> {
         let writer = bytes.clone();
         let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
             .with_writer(move || Writer(writer.clone())).finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = cuteafd_core::test_tracing::set_default(subscriber);
         let (mut backend, _control, _pulls) = ring_backend(Ring::new(2, 1, 1, 16), 1);
         backend.timing = timing;
         let job = built_job(42, 0, 1, &[0], Vec::new());

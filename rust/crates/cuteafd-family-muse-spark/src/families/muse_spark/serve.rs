@@ -699,7 +699,7 @@ mod tests {
         let writer = capture.clone();
         let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
             .with_writer(move || writer.clone()).finish();
-        tracing::subscriber::with_default(subscriber, || {
+        cuteafd_core::test_tracing::with_default(subscriber, || {
             let _owner = Owner(capture);
             let original = anyhow::anyhow!("native launch failed").context("draft round");
             let address = (&*original) as *const _;

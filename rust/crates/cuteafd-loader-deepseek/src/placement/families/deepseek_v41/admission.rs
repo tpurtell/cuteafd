@@ -5735,10 +5735,6 @@ mod measured_adoption_tests {
         let host_128g = (128u64 << 30, 120u64 << 30);
         let commit = RemoteArenaDecision::Commit;
 
-        // Hold a second live `Dispatch` so `tracing-core`'s `Dispatchers::has_just_one` switches
-        // off (avoiding `tracing-core` 0.1.36's `Rebuilder::JustOne` bug where a parallel test
-        // thread without a thread-local subscriber caches `Interest::never()` on a new callsite).
-        let _guard_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let run_case = |cfg: &serde_json::Value,
                         hdrs: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
                         gpus: usize,
@@ -5748,8 +5744,7 @@ mod measured_adoption_tests {
                         mode: EngramPlacementMode|
          -> anyhow::Result<(HostFacts, Vec<RecordedEvent>)> {
             let events = Arc::new(Mutex::new(Vec::new()));
-            let facts = tracing::subscriber::with_default(Capture(Arc::clone(&events)), || {
-                tracing::callsite::rebuild_interest_cache();
+            let facts = cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&events)), || {
                 HostFacts::prepare_with_spark_plan(
                     cfg,
                     hdrs,
@@ -5837,8 +5832,7 @@ mod measured_adoption_tests {
             assert_eq!(warning.format(), expected_msg);
 
             let emitted = Arc::new(Mutex::new(Vec::new()));
-            tracing::subscriber::with_default(Capture(Arc::clone(&emitted)), || {
-                tracing::callsite::rebuild_interest_cache();
+            cuteafd_core::test_tracing::with_default(Capture(Arc::clone(&emitted)), || {
                 warning.emit();
             });
             let evs = Arc::try_unwrap(emitted).unwrap().into_inner().unwrap();
@@ -6008,7 +6002,6 @@ mod measured_adoption_tests {
         .per_rank_accounting
         .total_bytes();
         let spacious_6_leftovers = [70u64 << 30; 6];
-        let _guard_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
 
         // 1. Coordinator host budget fits -> stays Local, zero Spark KV deduction, preflight NOT called.
         let preflight_calls = AtomicUsize::new(0);
@@ -6225,13 +6218,12 @@ mod measured_adoption_tests {
         //    emits ONE structured log with `available`, `fixed_owners`, `headroom`, `quota` on
         //    `log_host_cache_decision`.
         let spec_evs = Arc::new(Mutex::new(Vec::new()));
-        let promoted = tracing::subscriber::with_default(
+        let promoted = cuteafd_core::test_tracing::with_default(
             Capture {
                 target_filter: None,
                 events: Arc::clone(&spec_evs),
             },
             || {
-                tracing::callsite::rebuild_interest_cache();
                 let _probe = HostFacts::prepare_onboarding_probe(
                     &config,
                     &header_refs,
@@ -6301,13 +6293,12 @@ mod measured_adoption_tests {
             "prepare/probe must not emit HostCache resolution logs or [UNQUALIFIED_WORK] warnings directly: {bad_evs:?}"
         );
         let log_evs = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(
+        cuteafd_core::test_tracing::with_default(
             Capture {
                 target_filter: None,
                 events: Arc::clone(&log_evs),
             },
             || {
-                tracing::callsite::rebuild_interest_cache();
                 promoted.log_host_cache_decision(6);
             },
         );
@@ -6357,13 +6348,12 @@ mod measured_adoption_tests {
         );
         assert_eq!(hc_warn.format(), expected_msg);
         let emitted = Arc::new(Mutex::new(Vec::new()));
-        tracing::subscriber::with_default(
+        cuteafd_core::test_tracing::with_default(
             Capture {
                 target_filter: Some(UNQUALIFIED_WORK_TARGET),
                 events: Arc::clone(&emitted),
             },
             || {
-                tracing::callsite::rebuild_interest_cache();
                 hc_warn.emit();
             },
         );

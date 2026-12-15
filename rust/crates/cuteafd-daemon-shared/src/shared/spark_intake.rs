@@ -2663,7 +2663,7 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .with_writer(move || Writer(writer.clone())).finish();
 
-        tracing::subscriber::with_default(subscriber, || -> Result<()> {
+        cuteafd_core::test_tracing::with_default(subscriber, || -> Result<()> {
             // Call 1 on GPU 0 ("auto", peer_a): route() fails -> cached as Pinned and logged once.
             library.cuda_set_device(0)?;
             let first = choose_mode_in(&cache, "auto", &library, peer_a_route)?;
@@ -2800,7 +2800,7 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .with_writer(move || Writer(writer.clone())).finish();
 
-        tracing::subscriber::with_default(subscriber, || -> Result<()> {
+        cuteafd_core::test_tracing::with_default(subscriber, || -> Result<()> {
             let first = choose_mode_with(
                 &device_cache,
                 "auto",
@@ -3127,7 +3127,7 @@ mod tests {
         let subscriber = tracing_subscriber::fmt().with_ansi(false).without_time()
             .with_max_level(tracing::Level::INFO)
             .with_writer(move || Writer(writer.clone())).finish();
-        let probe = tracing::subscriber::with_default(subscriber, || probe_gpu_landing(&library, route))?;
+        let probe = cuteafd_core::test_tracing::with_default(subscriber, || probe_gpu_landing(&library, route))?;
         assert!(probe.usable());
         let output = String::from_utf8(captured.lock().unwrap().clone())?;
         for field in [

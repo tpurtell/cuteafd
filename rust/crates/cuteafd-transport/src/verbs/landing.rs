@@ -266,7 +266,7 @@ mod tests {
             let writer = bytes.clone();
             let subscriber = tracing_subscriber::fmt().with_ansi(false).without_time()
                 .with_writer(move || Writer(writer.clone())).finish();
-            tracing::subscriber::with_default(subscriber, || trace_arrival(timing, 3, 2, &header));
+            cuteafd_core::test_tracing::with_default(subscriber, || trace_arrival(timing, 3, 2, &header));
             let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
             if timing {
                 for field in ["spark exchange rank arrived", "request_id=42", "layer_id=7",

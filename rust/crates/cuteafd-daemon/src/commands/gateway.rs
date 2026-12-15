@@ -187,7 +187,7 @@ mod tests {
         let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let capture = Capture(bytes.clone());
         let subscriber = tracing_subscriber::fmt().with_ansi(false).without_time().with_writer(move || capture.clone()).finish();
-        tracing::subscriber::with_default(subscriber,|| log_ready(Flavor::OpenaiChat,&args.model,"none"));
+        cuteafd_core::test_tracing::with_default(subscriber,|| log_ready(Flavor::OpenaiChat,&args.model,"none"));
         let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
         assert!(log.contains("configured") && log.contains("gateway ready"));
         assert!(!log.contains("private-example") && !log.contains("private-path") && !log.contains("https://"));

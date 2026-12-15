@@ -1951,7 +1951,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
                 })
                 .finish();
 
-            let (err1, err2) = tracing::subscriber::with_default(subscriber, || {
+            let (err1, err2) = cuteafd_core::test_tracing::with_default(subscriber, || {
                 let first = engine.fail_and_drain("peer rank died mid-burst");
                 let second = engine.fail_and_drain("duplicate call must not re-emit drain log");
                 (first, second)
@@ -2034,7 +2034,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
                 })
                 .finish();
 
-            let err = tracing::subscriber::with_default(subscriber, || {
+            let err = cuteafd_core::test_tracing::with_default(subscriber, || {
                 engine.fail_and_drain("simulated unresponsive HCA")
             });
             assert!(matches!(
@@ -2094,7 +2094,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
                 })
                 .finish();
 
-            let err = tracing::subscriber::with_default(subscriber, || {
+            let err = cuteafd_core::test_tracing::with_default(subscriber, || {
                 engine.fail_and_drain("drain_qp failure")
             });
             assert!(matches!(

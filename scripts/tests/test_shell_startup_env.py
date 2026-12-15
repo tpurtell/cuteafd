@@ -26,10 +26,13 @@ HERE = Path(__file__).resolve().parent
 STARTUP = """_RUNNING_CUDA_VERSION="$(nvidia-smi -q -d COMPUTE 2>/dev/null | grep "^CUDA Version" | sed 's/^.*: //')"
 """
 
-# The stub. Its guard is POSIX sh, for which no shell runs a startup file when it is not
-# interactive, so the guard always runs first: it logs the depth and refuses past 2. Then
-# it answers from bash, which runs $BASH_ENV first, like the launcher tests' stubs.
-STUB = """#!/bin/sh
+# The stub. Its guard runs in POSIX-mode bash directly (`#!/bin/bash --posix`), bypassing
+# `/bin/sh` because NGC images point `/bin/sh -> /bin/sh-wrap`, which execs `/bin/bash`
+# (non-POSIX, running `$BASH_ENV`) whenever `_CUDA_COMPAT_STATUS` is unset — as it is under
+# `minimal_env()`. Non-interactive `bash --posix` ignores both `$BASH_ENV` and `$ENV`, so the
+# guard always runs first: it logs the depth and refuses past 2. Then it answers from plain
+# `bash`, which runs `$BASH_ENV` first, like the launcher tests' stubs.
+STUB = """#!/bin/bash --posix
 depth=$(( ${STUB_DEPTH:-0} + 1 ))
 echo "$depth" >> "$STUB_LOG"
 if [ "$depth" -gt 2 ]; then

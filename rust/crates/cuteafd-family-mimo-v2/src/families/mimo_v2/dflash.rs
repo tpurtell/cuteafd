@@ -562,7 +562,7 @@ mod mask_tests {
         let sink = log.clone();
         let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
             .with_writer(move || LogWriter(sink.clone())).finish();
-        tracing::subscriber::with_default(subscriber, || {
+        cuteafd_core::test_tracing::with_default(subscriber, || {
             assert_eq!(mask_embedding(dir.path(), 2).unwrap(), data);
         });
         let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();

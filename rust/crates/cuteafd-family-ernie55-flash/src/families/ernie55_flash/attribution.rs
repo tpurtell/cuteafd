@@ -562,7 +562,7 @@ mod tests {
                 .with_writer(move || writer.clone()).finish();
             let mut calls = 0;
             let enabled = setting == Some(OsStr::new("1"));
-            tracing::subscriber::with_default(subscriber, || -> Result<()> {
+            cuteafd_core::test_tracing::with_default(subscriber, || -> Result<()> {
                 diagnostic.preweight(&inventory, &ledger);
                 let (value, after) = diagnostic.observe_capture(&[3], Site::RetainedPrefix, || {
                     calls += 1;

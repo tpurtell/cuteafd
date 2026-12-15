@@ -481,7 +481,7 @@ fn receive_host_arena_commits_handles_empty_selection_and_drains_on_abort() -> R
             .with_ansi(false)
             .with_writer(log.try_clone()?)
             .finish();
-        let delivered = tracing::subscriber::with_default(subscriber, || receive_host_arena_with_ring(
+        let delivered = cuteafd_core::test_tracing::with_default(subscriber, || receive_host_arena_with_ring(
             &library,
             HostArenaBacking::from_owned(vec![0u8; 1024]),
             expected,

@@ -647,9 +647,24 @@ impl<'a> PartialEpilogue<'a> {
 mod tests {
     use super::*;
 
-    /// Tests that measure the process-wide `experts/workspace/partial_*`
-    /// ledger rows, or allocate them, run one at a time.
-    static PARTIAL_LEDGER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Sum process-wide ledger rows stamped with this test's thread-local `owner`,
+    /// asserting every allocation under that owner carries an `experts/workspace/partial_*`
+    /// scope and that no unexpected spaces or sibling-test allocations leak in.
+    fn owned_partial_bytes(owner: &str, space: cuteafd_ffi::memory_ledger::Space, device: i32) -> usize {
+        let rows: Vec<_> = cuteafd_ffi::memory_ledger::snapshot()
+            .rows
+            .into_iter()
+            .filter(|row| row.key.owner == Some(owner))
+            .collect();
+        assert!(
+            rows.iter().all(|row| row.key.scope.starts_with("experts/workspace/partial_")),
+            "unexpected partial epilogue scope under {owner}: {rows:?}"
+        );
+        rows.into_iter()
+            .filter(|row| row.key.space == space && row.key.device == device)
+            .map(|row| row.bytes)
+            .sum()
+    }
 
     #[test]
     fn immutable_identity_map_has_every_bf16_prefix() -> Result<()> {
@@ -682,7 +697,6 @@ mod tests {
             "scratch_bytes_at_capacity": {}, "capacity_rows": 64,
             "geometry": {"width": 4096, "topk": 8},
         });
-        let _ledger = PARTIAL_LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entries = vec![entry("expert_partial_bf16", 8192), entry("expert_partial_nvfp4", 2304),
             entry("expert_partial_fp8", 4224)];
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -697,21 +711,17 @@ mod tests {
         }
         fixture.record_program_launches(&library)?;
         let programs = library.programs()?.with_manifest_value(serde_json::json!({ "programs": entries }))?;
-        let tagged = |space: cuteafd_ffi::memory_ledger::Space, device: i32| -> usize {
-            cuteafd_ffi::memory_ledger::snapshot().rows.into_iter()
-                .filter(|row| row.key.space == space && row.key.device == device
-                    && row.key.scope.starts_with("experts/workspace/partial_"))
-                .map(|row| row.bytes).sum()
+        const OWNER: &str = "test/muse_partial_epilogue";
+        let mut epilogue = {
+            let _owner = cuteafd_ffi::memory_ledger::owner(OWNER);
+            PartialEpilogue::load(&library, &programs, 16, 2)?
         };
-        let (dev0, pin0) = (tagged(cuteafd_ffi::memory_ledger::Space::Device, 0),
-            tagged(cuteafd_ffi::memory_ledger::Space::Pinned, -1));
-        let mut epilogue = PartialEpilogue::load(&library, &programs, 16, 2)?;
         assert!(epilogue.merges_waves() && epilogue.slots() == 2);
         // The backend's charge: device maps once, pinned maps per queued unit
         // (the workspace sum multiplies the per-unit pinned term by the units).
         let per_unit = muse_staging_bytes(16, 1)?;
-        assert_eq!(tagged(cuteafd_ffi::memory_ledger::Space::Device, 0) - dev0, per_unit);
-        assert_eq!(tagged(cuteafd_ffi::memory_ledger::Space::Pinned, -1) - pin0, 2 * per_unit);
+        assert_eq!(owned_partial_bytes(OWNER, cuteafd_ffi::memory_ledger::Space::Device, 0), per_unit);
+        assert_eq!(owned_partial_bytes(OWNER, cuteafd_ffi::memory_ledger::Space::Pinned, -1), 2 * per_unit);
         let tag = |name| crate::shared::memory::Tag::workspace(name);
         let (rows, topk, width) = (7usize, 8usize, 4096usize);
         let fc2 = crate::shared::memory::DeviceAllocation::new(&library, rows * topk * width * 2, tag("test/fc2"))?;
@@ -823,7 +833,6 @@ mod tests {
             })
         };
 
-        let _ledger = PARTIAL_LEDGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 256 << 20)?;
@@ -872,19 +881,9 @@ mod tests {
         assert!(PartialEpilogue::load_ergo(&library, &programs, 128, 1, decode_reply, None).is_err());
 
         // Exact device & pinned memory ledger receipts match ErgoPartialOwners down to 1 byte
-        // (scoped to our named partial_* owners so parallel tests cannot perturb totals).
-        let tagged_bytes = |space: cuteafd_ffi::memory_ledger::Space, device: i32| -> usize {
-            cuteafd_ffi::memory_ledger::snapshot()
-                .rows
-                .into_iter()
-                .filter(|row| {
-                    row.key.space == space
-                        && row.key.device == device
-                        && row.key.scope.starts_with("experts/workspace/partial_")
-                })
-                .map(|row| row.bytes)
-                .sum()
-        };
+        // (stamped with a test-private thread-local owner so parallel `PartialEpilogue::load*`
+        // callers in other modules cannot perturb totals).
+        const OWNER: &str = "test/ergo_checked_epilogue";
         use super::super::reply_ref::DirectionTable;
         let table = if reference {
             Some(DirectionTable {
@@ -897,18 +896,19 @@ mod tests {
         let charged = planned.map(|owners| owners.q(2)).transpose()?.unwrap_or_default();
         let measured = table.as_ref().map_or(0, |table| table.device.raw_buffer().bytes);
         assert_eq!(charged, measured as u64);
-        let before_dev = tagged_bytes(cuteafd_ffi::memory_ledger::Space::Device, 0);
-        let before_pin = tagged_bytes(cuteafd_ffi::memory_ledger::Space::Pinned, -1);
-        let mut epilogue = PartialEpilogue::load_ergo(&library, &programs, 16, 3, prefill_reply, table.as_ref())?;
+        assert_eq!(owned_partial_bytes(OWNER, cuteafd_ffi::memory_ledger::Space::Device, 0), 0);
+        assert_eq!(owned_partial_bytes(OWNER, cuteafd_ffi::memory_ledger::Space::Pinned, -1), 0);
+        let mut epilogue = {
+            let _owner = cuteafd_ffi::memory_ledger::owner(OWNER);
+            PartialEpilogue::load_ergo(&library, &programs, 16, 3, prefill_reply, table.as_ref())?
+        };
         epilogue.validate_layers(&[3, 5])?;
         if reference {
             assert!(epilogue.validate_layers(&[5, 3]).is_err());
             assert!(epilogue.validate_layers(&[3]).is_err());
         }
-        let used_dev = tagged_bytes(cuteafd_ffi::memory_ledger::Space::Device, 0)
-            .saturating_sub(before_dev);
-        let used_pin = tagged_bytes(cuteafd_ffi::memory_ledger::Space::Pinned, -1)
-            .saturating_sub(before_pin);
+        let used_dev = owned_partial_bytes(OWNER, cuteafd_ffi::memory_ledger::Space::Device, 0);
+        let used_pin = owned_partial_bytes(OWNER, cuteafd_ffi::memory_ledger::Space::Pinned, -1);
         let owners = ErgoPartialOwners::new(16, 3)?;
         assert_eq!(used_dev as u64, owners.device_bytes()?);
         assert_eq!(used_pin as u64, owners.pinned_bytes_total()?);
