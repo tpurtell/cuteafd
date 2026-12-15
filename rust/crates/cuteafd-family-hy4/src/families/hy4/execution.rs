@@ -44,7 +44,7 @@ use crate::shared::peer_split::{
 };
 use crate::shared::prefill_pipeline::{run_prefill_units, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use crate::shared::spark_intake::SparkLink;
-use crate::shared::spark_waves::{self, WaveTicket, Waves};
+use crate::shared::spark_waves::{self, RequestPlane, WaveTicket, Waves};
 use crate::shared::target_head::{self, TargetHead};
 use crate::shared::token_io::DeviceLogits;
 use anyhow::{ensure, Context, Result};
@@ -142,6 +142,10 @@ struct WaveScratch<'a> {
     positions_i32: Allocation<'a>,
     dsa_slots_i64: Allocation<'a>,
     r_a: Allocation<'a>,
+    /// Rank-0 per-wave FP8 K32 expert input plane (mid-arena for 4 KiB host-page containment).
+    wire_in: Option<Allocation<'a>>,
+    /// Rank-0 validated in-place Spark prefill request plane over `wire_in`.
+    wire_in_plane: Option<RequestPlane>,
     r_b: Allocation<'a>,
     post_ffn: Allocation<'a>,
     y: Allocation<'a>,
@@ -204,11 +208,31 @@ impl<'a> WaveScratch<'a> {
         };
         let step_header = view("step_header")?;
         let header = DecodeStepHeaderDeviceRef::from_buffer(step_header.buffer)?;
+        let (wire_in, wire_in_plane) = if rank == 0 {
+            let wire_in = view("wire_in")?;
+            // SAFETY: on rank 0, `wire_in` belongs exclusively to this wave slot and is written
+            // only by `moe_router` on rank 0's single compute stream (`r0.stream`) before
+            // `Waves::send_from`. `run_spark_shared_ffn` writes only `ffn_*`, native scratch, and
+            // `wave.shared_out`/`shared_f32`. The shared `run_prefill_units` scheduler never
+            // reuses this wave slot until `land_experts` queues `Waves::land` on `r0.stream`.
+            // On wave failure or cancellation, `Waves`'s worker stops every Spark queue pair
+            // before releasing stream waits (or aborts if a QP cannot stop, #837), so later
+            // stream work cannot race a live SEND. `Hy4Engine::terminate` (and `Drop`) quiesces
+            // the Spark link, drains rank streams and copies, releases registrations via
+            // `fatal_drain`, and drops `self.spark` before `self.ranks` (`_arena`), and field
+            // order also places `spark` before `ranks`.
+            let plane = unsafe { RequestPlane::new(wire_in.buffer, arena.allocation().buffer)? };
+            (Some(wire_in), Some(plane))
+        } else {
+            (None, None)
+        };
         Ok(Self {
             positions_i64: view("positions_i64")?,
             positions_i32: view("positions_i32")?,
             dsa_slots_i64: view("dsa_slots_i64")?,
             r_a: view("r_a")?,
+            wire_in,
+            wire_in_plane,
             r_b: view("r_b")?,
             post_ffn: view("post_ffn")?,
             y: view("y")?,
@@ -249,6 +273,9 @@ impl<'a> WaveScratch<'a> {
             ("step_header", &self.step_header),
         ] {
             alloc.inventory(inventory, &format!("{prefix}.{name}"))?;
+        }
+        if let Some(alloc) = &self.wire_in {
+            alloc.inventory(inventory, &format!("{prefix}.wire_in"))?;
         }
         if let Some(alloc) = &self.ctx_gather_tables {
             alloc.inventory(inventory, &format!("{prefix}.ctx_gather_tables"))?;
@@ -504,7 +531,8 @@ struct SharedScratch<'a> {
     router_select: Allocation<'a>,
     route_ids: Allocation<'a>,
     route_weights: Allocation<'a>,
-    wire_in: Allocation<'a>,
+    /// TP2 rank-1 FP8 K32 expert input scratch (rank 0 owns `wire_in` per wave in `WaveScratch`).
+    wire_in: Option<Allocation<'a>>,
     routed_out: Allocation<'a>,
     logits_tile: Allocation<'a>,
     head_logits_f32: Option<Allocation<'a>>,
@@ -629,7 +657,7 @@ impl<'a> SharedScratch<'a> {
             router_select: view("router_select")?,
             route_ids: view("route_ids")?,
             route_weights: view("route_weights")?,
-            wire_in: view("wire_in")?,
+            wire_in: if rank != 0 { Some(view("wire_in")?) } else { None },
             routed_out: view("routed_out")?,
             logits_tile: view("logits_tile")?,
             head_logits_f32,
@@ -671,11 +699,13 @@ impl<'a> SharedScratch<'a> {
             ("router_select", &self.router_select),
             ("route_ids", &self.route_ids),
             ("route_weights", &self.route_weights),
-            ("wire_in", &self.wire_in),
             ("routed_out", &self.routed_out),
             ("logits_tile", &self.logits_tile),
         ] {
             alloc.inventory(inventory, &format!("{prefix}.{name}"))?;
+        }
+        if let Some(alloc) = &self.wire_in {
+            alloc.inventory(inventory, &format!("{prefix}.wire_in"))?;
         }
         if let Some(ctx) = &self.ctx {
             for (name, alloc) in [
@@ -1535,6 +1565,15 @@ impl<'a> RankRuntime<'a> {
         self.shared_ffn(p, gpus, wave_slot, rows, phase)
     }
 
+    fn wire_in(&self, wave_slot: usize) -> Result<CuteafdDeviceBuffer> {
+        self.waves[wave_slot]
+            .wire_in
+            .as_ref()
+            .or(self.shared.wire_in.as_ref())
+            .map(|alloc| alloc.buffer)
+            .context("Hy4 rank missing wire_in scratch")
+    }
+
     fn moe_router(
         &self,
         p: &str,
@@ -1544,6 +1583,7 @@ impl<'a> RankRuntime<'a> {
         phase: StepPhase,
     ) -> Result<()> {
         let w = &self.waves[wave_slot];
+        let wire_in = self.wire_in(wave_slot)?;
         let s_rows = [Scalar::I32(rows as i32)];
         // SAFETY: all buffers live through stream drain.
         unsafe {
@@ -1622,9 +1662,9 @@ impl<'a> RankRuntime<'a> {
             self.live.launch(&self.programs.expert_input_quant,
                 &[
                     w.y.buffer.ptr,
-                    self.shared.wire_in.buffer.ptr,
-                    self.shared.wire_in.buffer.ptr.wrapping_byte_add(H),
-                    self.shared.wire_in.buffer.ptr,
+                    wire_in.ptr,
+                    wire_in.ptr.wrapping_byte_add(H),
+                    wire_in.ptr,
                 ],
                 &[Scalar::I32(rows as i32), Scalar::I32(grid as i32)],
                 self.stream.raw,
@@ -1683,6 +1723,7 @@ impl<'a> RankRuntime<'a> {
         &self,
         layer: usize,
         gpus: usize,
+        wave_slot: usize,
         rows: usize,
         skip_routed_experts: bool,
     ) -> Result<()> {
@@ -1690,6 +1731,7 @@ impl<'a> RankRuntime<'a> {
             self.live.step_header().is_none(),
             "Hy4 local EXL3 experts have no live kernel: they run in the exact-row LocalExperts section"
         );
+        let wire_in = self.wire_in(wave_slot)?;
         // SAFETY: all buffers live through stream drain.
         unsafe {
             if !skip_routed_experts {
@@ -1698,7 +1740,7 @@ impl<'a> RankRuntime<'a> {
                     experts.enqueue(
                         layer,
                         rows,
-                        ExpertInput::Fp8K32(self.shared.wire_in.buffer.ptr),
+                        ExpertInput::Fp8K32(wire_in.ptr),
                         Routes {
                             ids: self.shared.route_ids.buffer.ptr,
                             weights: self.shared.route_weights.buffer.ptr,
@@ -2043,6 +2085,9 @@ pub struct Hy4Engine<'a> {
     admitted_pages: usize,
     graphs_enabled: Cell<bool>,
     graph_cycles: RefCell<Option<graph_device::EventCycles<'a>>>,
+    // SparkLink sessions register rank-0 wave `wire_in` request planes; `spark` must drop
+    // before `ranks` so its QPs/MRs are destroyed before `WaveScratch` device arenas are freed.
+    spark: Option<SparkLink<'a>>,
     metadata_uploads: Vec<Vec<MetadataUpload<'a>>>,
     ranks: Vec<RankRuntime<'a>>,
     // ContextExchange borrows PeerExchange's abort words, so it must drop before peer_exchange.
@@ -2050,7 +2095,6 @@ pub struct Hy4Engine<'a> {
     peer_exchange: Option<PeerExchange<'a>>,
     ffn_routed_recv_offset: usize,
     head_handoff: Option<Handoff<'a>>,
-    spark: Option<SparkLink<'a>>,
     onboarded_layers: BTreeSet<usize>,
     next_identity: u64,
     placement_version: u64,
@@ -3068,9 +3112,11 @@ impl<'a> Hy4Engine<'a> {
         }
         self.terminal = true;
         self.abandon_graph_cycle();
-        if let Some(spark) = &mut self.spark {
-            let _ = spark.terminal_quiesce();
-        }
+        let spark_quiesce = if let Some(spark) = &mut self.spark {
+            spark.terminal_quiesce()
+        } else {
+            Ok(())
+        };
         if let Some(exchange) = &self.peer_exchange {
             let _ = exchange.publish_abort();
         }
@@ -3090,10 +3136,16 @@ impl<'a> Hy4Engine<'a> {
                 let _ = u.retire();
             }
         }
-        if let Some(spark) = &mut self.spark {
-            let _ = spark.terminal_drain_copies();
-            let _ = spark.terminal_release();
-        }
+        let spark_release = spark_quiesce.and_then(|()| {
+            if let Some(spark) = &mut self.spark {
+                spark.terminal_drain_copies()?;
+                spark.terminal_release()?;
+            }
+            Ok(())
+        });
+        crate::shared::decode_graph::fatal_drain(spark_release, "Hy4 Spark terminal release");
+        // Destroy SparkLink QPs/MRs before any `ranks` (`WaveScratch`) arena can be freed.
+        drop(self.spark.take());
     }
 
     pub fn require_live(&self) -> Result<()> {
@@ -5093,7 +5145,7 @@ impl<'a> Hy4Engine<'a> {
                     } else {
                         r.moe_router_shared(&p, 1, wave_slot, rows, routed_scale, phase)?;
                         if !split_experts {
-                            r.local_exl3(layer, 1, rows, skip_routed)?;
+                            r.local_exl3(layer, 1, wave_slot, rows, skip_routed)?;
                             r.record_expert_usage_local(
                                 usage, count_usage, skip_routed, false, layer, usage_phase, rows,
                             )?;
@@ -5634,7 +5686,7 @@ impl<'a> Hy4Engine<'a> {
                     }
                     r.moe_router_shared(&p, gpus, wave_slot, rows, routed_scale, phase)?;
                     if !bucketed {
-                        r.local_exl3(layer, gpus, rows, skip_routed)?;
+                        r.local_exl3(layer, gpus, wave_slot, rows, skip_routed)?;
                         if rank == 0 {
                             r.record_expert_usage_local(
                                 usage, count_usage, skip_routed, false, layer, usage_phase, rows,
@@ -5657,7 +5709,7 @@ impl<'a> Hy4Engine<'a> {
 
         self.run_moe_frontend(layer, batch, true)?;
         for r in &self.ranks {
-            r.device.run(|| r.local_exl3(layer, gpus, rows, skip_routed))?;
+            r.device.run(|| r.local_exl3(layer, gpus, wave_slot, rows, skip_routed))?;
         }
         self.finish_ffn_combine_and_post(layer, batch, true)
     }
@@ -5668,10 +5720,11 @@ impl<'a> Hy4Engine<'a> {
     fn run_local_experts(&self, layer: usize, batch: &ActiveBatch) -> Result<()> {
         let gpus = self.ranks.len();
         let rows = batch.rows;
+        let wave_slot = batch.wave_slot;
         let skip_routed = self.skip_routed_experts;
         for (rank, r) in self.ranks.iter().enumerate() {
             r.section(GraphKey::new(layer, rows, GraphSection::LocalExperts), None, || {
-                r.local_exl3(layer, gpus, rows, skip_routed)?;
+                r.local_exl3(layer, gpus, wave_slot, rows, skip_routed)?;
                 if rank == 0 {
                     r.record_expert_usage_local(
                         self.expert_usage.as_ref(), self.count_expert_usage, skip_routed, false, layer,
@@ -6162,45 +6215,81 @@ impl<'a> Hy4Engine<'a> {
                     let source = unit.sequence as u64 + 1;
                     let start = unit.rows.start;
                     let r0 = &self.engine.ranks[0];
+                    let wave = &r0.waves[batch.wave_slot];
+                    let wire_in = wave
+                        .wire_in
+                        .as_ref()
+                        .context("Hy4 rank-0 wave missing wire_in")?;
+                    let wire_in_plane = wave
+                        .wire_in_plane
+                        .as_ref()
+                        .context("Hy4 rank-0 wave missing wire_in RequestPlane")?;
+                    let plane = (self.kind == ExpertV2SourceKind::Prefill).then_some(wire_in_plane);
+                    let build: spark_waves::BuildRequest = Box::new(move |routes, wire| {
+                        let mut req = build_hy4_spark_request(
+                            identity, version, layer, source, start, rows, kind, dtype, routes, wire,
+                        )?;
+                        if let Some(packed) = packed {
+                            packed.apply(&mut req)?;
+                        }
+                        ensure!(
+                            origins.len() == req.rows.len(),
+                            "Hy4 Spark origin count differs"
+                        );
+                        for (row, &(src_id, pos)) in req.rows.iter_mut().zip(&origins) {
+                            row.source_request_id = src_id;
+                            row.token_position = pos;
+                            row.source_kind = kind;
+                        }
+                        Ok(req)
+                    });
                     let ticket = r0.device.run(|| {
-                        // SAFETY: admitted rank-0 scratch owns route_ids/route_weights/wire_in on r0.stream.
+                        // SAFETY: admitted rank-0 scratch owns `route_ids`/`route_weights` and
+                        // per-wave `wave.wire_in` on `r0.stream`. Prefill waves send from
+                        // `wave.wire_in_plane` via `Waves::send_from` (`RequestPlane::new`:
+                        // `run_moe_frontend` writes `wave.wire_in` on `r0.stream`,
+                        // `run_spark_shared_ffn` writes only `ffn_*` / `wave.shared_out`, and this
+                        // wave slot is not reused until `land_experts` queues `Waves::land`; on
+                        // failure or cancellation, `Waves`'s worker stops all QPs before releasing
+                        // stream waits or aborts, #837). Decode / MtpVerify stay staged via
+                        // `Waves::send` to preserve `spec == decode` bitwise invariance even at
+                        // `DECODE_ROWS=128`.
                         unsafe {
-                            waves.send(
-                                rows,
-                                rows * H * 2,
-                                staging,
-                                [
-                                    r0.shared.route_ids.buffer,
-                                    r0.shared.route_weights.buffer,
-                                    r0.shared.wire_in.buffer,
-                                ],
-                                r0.stream.raw,
-                                combined,
-                                Box::new(move |routes, wire| {
-                                    let mut req = build_hy4_spark_request(
-                                        identity, version, layer, source, start, rows, kind, dtype, routes, wire,
-                                    )?;
-                                    if let Some(packed) = packed {
-                                        packed.apply(&mut req)?;
-                                    }
-                                    ensure!(
-                                        origins.len() == req.rows.len(),
-                                        "Hy4 Spark origin count differs"
-                                    );
-                                    for (row, &(src_id, pos)) in req.rows.iter_mut().zip(&origins) {
-                                        row.source_request_id = src_id;
-                                        row.token_position = pos;
-                                        row.source_kind = kind;
-                                    }
-                                    Ok(req)
-                                }),
-                            )
+                            match plane {
+                                Some(plane) => waves.send_from(
+                                    rows,
+                                    rows * H * 2,
+                                    staging,
+                                    [
+                                        r0.shared.route_ids.buffer,
+                                        r0.shared.route_weights.buffer,
+                                    ],
+                                    plane,
+                                    r0.stream.raw,
+                                    combined,
+                                    build,
+                                ),
+                                None => waves.send(
+                                    rows,
+                                    rows * H * 2,
+                                    staging,
+                                    [
+                                        r0.shared.route_ids.buffer,
+                                        r0.shared.route_weights.buffer,
+                                        wire_in.buffer,
+                                    ],
+                                    r0.stream.raw,
+                                    combined,
+                                    build,
+                                ),
+                            }
                         }
                     })?;
-                    // Waves::send copies route_ids, route_weights and wire_in to slot-owned staging
-                    // in stream order, then publishes staged. The shared FFN reads wave.y and writes
-                    // ffn_gate/up/act, native projection scratch and wave.shared_out/shared_f32 only.
-                    // Queue it now so Spark work overlaps it, before land/reduce and TP2 FFN exchange.
+                    // Prefill waves send `wave.wire_in` in place via `Waves::send_from` (staging
+                    // only `route_ids` and `route_weights`); decode waves stage all three via
+                    // `Waves::send`. The shared FFN reads `wave.y` and writes `ffn_gate/up/act`,
+                    // native projection scratch, and `wave.shared_out`/`shared_f32` only, never
+                    // touching `wave.wire_in`. Queue it now so Spark work overlaps it before land.
                     self.engine.run_spark_shared_ffn(layer, batch)?;
                     if !batch.graphed {
                         self.engine.record_expert_usage(layer, batch)?;
@@ -6717,11 +6806,11 @@ mod tests {
             && pad.contains("pad_masked_lengths("));
         // Exact-row batches keep the fused local experts; only bucketed ones split them out.
         let local = body(prod, "    fn run_layer_local_ffn(", "    fn run_local_experts(");
-        assert!(local.contains("if !bucketed {\n                        r.local_exl3(layer, gpus, rows, skip_routed)?;"));
+        assert!(local.contains("if !bucketed {\n                        r.local_exl3(layer, gpus, wave_slot, rows, skip_routed)?;"));
         assert!(local.contains("if bucketed {\n                self.run_local_experts(layer, batch)?;"));
         let attn = body(prod, "    fn run_layer_attention(", "    fn run_moe_frontend(");
         assert!(attn.contains("let split_experts = bucketed && !is_dense;"));
-        assert!(attn.contains("if !split_experts {\n                            r.local_exl3(layer, 1, rows, skip_routed)?;"));
+        assert!(attn.contains("if !split_experts {\n                            r.local_exl3(layer, 1, wave_slot, rows, skip_routed)?;"));
         let experts = body(prod, "    fn run_local_experts(", "    fn record_expert_usage(");
         assert!(experts.contains("GraphKey::new(layer, rows, GraphSection::LocalExperts), None,"));
         assert!(experts.contains("let rows = batch.rows;"));
@@ -6778,6 +6867,125 @@ mod tests {
         assert!(super::pad_masked_lengths(5, 4, &mut lengths).is_err());
         assert!(super::pad_masked_lengths(3, 4, &mut vec![0; 8]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn rank0_wave_wire_in_builds_request_plane_across_standard_and_odd_rows() -> anyhow::Result<()> {
+        use super::{RequestPlane, WaveScratchLayout};
+        use cuteafd_ffi::CuteafdDeviceBuffer;
+        use cuteafd_loader_hy4::families::hy4::{Hy4Config, Hy4IndexerKind, IndexCacheSchedule};
+        use std::ffi::c_void;
+
+        let kinds: Vec<Hy4IndexerKind> = (0..78)
+            .map(|i| {
+                if i == 0 || (i >= 1 && (i - 1) % 4 == 0) {
+                    Hy4IndexerKind::Full
+                } else {
+                    Hy4IndexerKind::Shared
+                }
+            })
+            .collect();
+        let cfg = Hy4Config {
+            vocab_size: 120_832,
+            hidden: 6144,
+            layers: 78,
+            intermediate: 18_432,
+            max_position: 1_048_576,
+            rms_norm_eps: 1e-5,
+            qa_kva_eps: 1e-6,
+            hc_mult: 4,
+            hc_eps: 1e-6,
+            hc_magnitude: 2.0,
+            heads: 64,
+            q_lora_rank: 2048,
+            kv_lora_rank: 512,
+            qk_nope_dim: 192,
+            qk_rope_dim: 64,
+            v_head_dim: 256,
+            rope_theta: 10_000_000.0,
+            indexer_heads: 32,
+            indexer_head_dim: 128,
+            indexer_topk: 2048,
+            index_cache: IndexCacheSchedule::from_kinds(kinds)?,
+            dense_layer: (0..78).map(|i| i == 0).collect(),
+            experts: 256,
+            topk: 8,
+            moe_intermediate: 2048,
+            shared_experts: 1,
+            n_group: 1,
+            topk_group: 1,
+            norm_topk_prob: true,
+            routed_scaling_factor: 2.827,
+            swiglu_limit: 10.0,
+            image_token_id: 120_120,
+            video_token_id: 120_124,
+            eos: vec![120_025],
+        };
+        let base = 0x1000_0000usize;
+        for (tp, ctx) in [(1usize, false), (2, false), (2, true)] {
+            for max_rows in [1usize, 3, 7, 64, 65, 127, 128, 1023, 2048, 2751, 2752, 2753, 4095, 4096] {
+                let layout = WaveScratchLayout::new_with_context(&cfg, 0, 0, tp, max_rows, 16, 1, ctx)?;
+                let wire = layout.arena.view("wire_in").expect("rank-0 wave wire_in");
+                let alloc = CuteafdDeviceBuffer {
+                    ptr: base as *mut c_void,
+                    bytes: layout.arena.bytes(),
+                    device_id: 0,
+                    flags: 0,
+                };
+                let plane_buf = CuteafdDeviceBuffer {
+                    ptr: (base + wire.offset()) as *mut c_void,
+                    bytes: wire.bytes(),
+                    device_id: 0,
+                    flags: 0,
+                };
+                // SAFETY: synthetic aligned addresses; RequestPlane::new checks page containment only.
+                let plane = unsafe { RequestPlane::new(plane_buf, alloc)? };
+                assert_eq!(plane.buffer().ptr as usize, base + wire.offset());
+                assert_eq!(plane.buffer().bytes, max_rows * 6336);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_sends_from_wave_request_plane_while_decode_stays_staged() {
+        let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
+        let hook = body(prod, "fn send_experts(", "fn land_experts(");
+        assert!(
+            hook.contains("let plane = (self.kind == ExpertV2SourceKind::Prefill).then_some(wire_in_plane);"),
+            "Hy4 send_experts must gate RequestPlane strictly on ExpertV2SourceKind::Prefill"
+        );
+        let router = hook.find("run_moe_frontend(layer, batch, false)").unwrap();
+        let send_from = hook.find("waves.send_from(").unwrap();
+        let send_staged = hook.find("waves.send(").unwrap();
+        let shared = hook.find("run_spark_shared_ffn(layer, batch)").unwrap();
+        assert!(router < send_from && send_from < send_staged && send_staged < shared);
+        assert!(hook.contains("let wave = &r0.waves[batch.wave_slot];"));
+        assert!(!hook.contains("r0.shared.wire_in"));
+    }
+
+    #[test]
+    fn spark_drops_before_ranks_and_terminate_enforces_fatal_spark_release() {
+        let prod = include_str!("execution.rs").split("#[cfg(test)]").next().unwrap();
+        let engine_struct = body(prod, "pub struct Hy4Engine<'a> {", "impl<'a> Hy4Engine<'a> {");
+        let spark_at = engine_struct.find("spark: Option<SparkLink<'a>>,").unwrap();
+        let ranks_at = engine_struct.find("ranks: Vec<RankRuntime<'a>>,").unwrap();
+        assert!(spark_at < ranks_at, "Hy4Engine must drop spark before ranks");
+
+        let drop_impl = body(prod, "impl Drop for Hy4Engine<'_> {", "fn build_hy4_spark_request(");
+        assert!(drop_impl.contains("self.terminate();"));
+
+        let terminate = body(prod, "pub fn terminate(&mut self) {", "pub fn require_live(&self)");
+        assert!(!terminate.contains("let _ = spark.terminal_quiesce"));
+        assert!(!terminate.contains("let _ = spark.terminal_drain_copies"));
+        assert!(!terminate.contains("let _ = spark.terminal_release"));
+        let quiesce = terminate.find("spark.terminal_quiesce()").unwrap();
+        let drain = terminate.find("let drained = self.drain();").unwrap();
+        let copies = terminate.find("spark.terminal_drain_copies()?").unwrap();
+        let release = terminate.find("spark.terminal_release()?").unwrap();
+        let fatal = terminate.find("fatal_drain(spark_release, \"Hy4 Spark terminal release\")").unwrap();
+        let take_drop = terminate.find("drop(self.spark.take());").unwrap();
+        assert!(quiesce < drain && drain < copies && copies < release && release < fatal && fatal < take_drop);
     }
 
 }

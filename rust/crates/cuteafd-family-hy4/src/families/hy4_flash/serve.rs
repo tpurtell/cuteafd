@@ -1545,6 +1545,43 @@ mod tests {
         assert!(r_ctx.iter().any(|r| r.allocation.id == "hy4_flash.context_staging.0"));
         assert!(r_ctx.iter().any(|r| r.allocation.id == "hy4_flash.context_staging.1"));
         super::reconcile_runtime_inventory(&admitted_ctx.solved, &inputs_ctx, &w_ctx, &r_ctx)?;
+        {
+            use cuteafd_loader_hy4::families::hy4_flash::execution::{SharedScratchLayout, WaveScratchLayout};
+            let max_seq_pages = usize::try_from(inputs_ctx.context.maximum)?.div_ceil(64).max(16);
+            let wire_bytes = prefill.rows as usize
+                * (inputs_ctx.cfg.routed_expert_hidden + inputs_ctx.cfg.routed_expert_hidden / 32);
+            for rank in 0..2usize {
+                let shared = SharedScratchLayout::new_with_context(
+                    &inputs_ctx.cfg, rank, 2, prefill.rows as usize, hy4_place::DECODE_ROWS as usize,
+                    max_seq_pages, inputs_ctx.sequences as usize, inputs_ctx.cfg.vocab_size / 2, true,
+                )?;
+                assert_eq!(shared.arena.view("wire_in").is_some(), rank == 1);
+                let admitted_shared = r_ctx
+                    .iter()
+                    .find(|r| r.allocation.id == format!("hy4_flash.scratch.{rank}"))
+                    .unwrap();
+                assert_eq!(admitted_shared.allocation.bytes, shared.arena.bytes() as u64);
+            }
+            for slot in 0..prefill.waves as usize {
+                let w0 = r_ctx
+                    .iter()
+                    .find(|r| r.allocation.id == format!("hy4_flash.wave.0.{slot}"))
+                    .unwrap();
+                let w1 = r_ctx
+                    .iter()
+                    .find(|r| r.allocation.id == format!("hy4_flash.wave.1.{slot}"))
+                    .unwrap();
+                let layout0 = WaveScratchLayout::new_with_context(
+                    &inputs_ctx.cfg, 0, slot, 2, prefill.rows as usize, max_seq_pages, inputs_ctx.sequences as usize, true,
+                )?;
+                assert_eq!(w0.allocation.bytes, layout0.arena.bytes() as u64);
+                assert_eq!(
+                    w0.allocation.bytes - w1.allocation.bytes,
+                    wire_bytes.next_multiple_of(WeightArenaLayout::ALIGNMENT) as u64,
+                    "rank-0 wave {slot} must exceed rank-1 wave {slot} by exact aligned wire_in"
+                );
+            }
+        }
         Ok(())
     }
 

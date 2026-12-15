@@ -1679,6 +1679,29 @@ mod tests {
             }
         }
         super::reconcile_runtime_inventory(&admitted.solved, &inputs, &weights_receipts, &retained_receipts)?;
+        {
+            use cuteafd_loader_hy4::families::hy4::execution::{SharedScratchLayout, WaveScratchLayout};
+            let max_seq_pages = usize::try_from(inputs.context.maximum)?.div_ceil(64).max(16);
+            let shared0 = SharedScratchLayout::new(
+                &inputs.cfg, 0, 1, prefill.rows as usize, hy4_place::DECODE_ROWS as usize,
+                inputs.cfg.vocab_size, false, inputs.index_topk,
+            )?;
+            assert!(shared0.arena.view("wire_in").is_none());
+            let admitted_shared0 = retained_receipts.iter().find(|r| r.allocation.id == "hy4.scratch.0").unwrap();
+            assert_eq!(admitted_shared0.allocation.bytes, shared0.arena.bytes() as u64);
+            for slot in 0..prefill.waves as usize {
+                let wave0 = WaveScratchLayout::new_with_context(
+                    &inputs.cfg, 0, slot, 1, prefill.rows as usize, max_seq_pages, inputs.sequences as usize, false,
+                )?;
+                let wire = wave0.arena.view("wire_in").expect("rank-0 wave wire_in");
+                assert_eq!(wire.bytes(), prefill.rows as usize * (inputs.cfg.hidden + inputs.cfg.hidden / 32));
+                let admitted_wave0 = retained_receipts
+                    .iter()
+                    .find(|r| r.allocation.id == format!("hy4.wave.0.{slot}"))
+                    .unwrap();
+                assert_eq!(admitted_wave0.allocation.bytes, wave0.arena.bytes() as u64);
+            }
+        }
 
         let mut missing = retained_receipts.clone();
         missing.pop();

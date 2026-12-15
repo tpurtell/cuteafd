@@ -358,6 +358,7 @@ impl WaveScratchLayout {
         );
         let h = cfg.hidden;
         let hc = cfg.hc_mult;
+        let wire_row = cfg.routed_expert_hidden + cfg.routed_expert_hidden / 32;
         let pages = max_seq_pages.max(16);
         let max_batch_groups = max_rows / cfg.indexer_compress_ratio + max_sequences + 2;
         let tp2_f32_bytes = if tp == 2 { max_rows * h * 4 } else { 256 };
@@ -370,6 +371,16 @@ impl WaveScratchLayout {
             ("dsa_slots_i64".into(), (max_rows * 8).max(256)),
             ("swa_slots_i64".into(), (max_rows * 8).max(256)),
             ("r_a".into(), (max_rows * hc * h * 2).max(256)),
+        ];
+        if gpu == 0 {
+            // Mid-arena (never at the arena tail): rank-0 prefill waves send FP8 rows in place
+            // via `RequestPlane::new`, which requires every host page covering `wire_in` to lie
+            // inside the arena allocation. `r_a` (>= 24 KiB) precedes and `r_b` + trailing views
+            // (>= 38 KiB) follow even at `max_rows = 1`, guaranteeing 4 KiB page containment for
+            // `2752 * 1584 = 1024 mod 4096` and all odd diagnostic row counts.
+            views.push(("wire_in".into(), (max_rows * wire_row).max(256)));
+        }
+        views.extend([
             ("r_b".into(), (max_rows * hc * h * 2).max(256)),
             ("post_ffn".into(), (max_rows * hc * 4).max(256)),
             ("y".into(), (max_rows * h * 2).max(256)),
@@ -383,7 +394,7 @@ impl WaveScratchLayout {
             ("idx_limits".into(), (max_rows * 4).max(256)),
             ("idx_group_pos".into(), (max_batch_groups * 24).max(256)),
             ("idx_group_slots".into(), (max_batch_groups * 8).max(256)),
-        ];
+        ]);
         if context_split {
             let gather_per_member = 2 * pages.div_ceil(2) * 4;
             let commit_limit = context_commit_limit(max_rows);
@@ -518,7 +529,6 @@ impl SharedScratchLayout {
             ("route_ids".into(), (max_rows * cfg.topk * 4).max(256)),
             ("route_weights".into(), (max_rows * cfg.topk * 4).max(256)),
             ("latent_in".into(), (max_rows * cfg.routed_expert_hidden * 2).max(256)),
-            ("wire_in".into(), (max_rows * wire_row).max(256)),
             ("routed_latent".into(), (max_rows * cfg.routed_expert_hidden * 2).max(256)),
             ("routed_out".into(), (max_rows * h * 2).max(256)),
             (
@@ -526,6 +536,11 @@ impl SharedScratchLayout {
                 if tp == 2 { (HEAD_TILE_ROWS * local_vocab * 4).max(256) } else { 256 },
             ),
         ];
+        if rank != 0 {
+            // Rank 0 owns `wire_in` per wave in `WaveScratchLayout` for in-place Spark prefill
+            // ingress (`#839`); TP2 rank 1 only uses `wire_in` for synchronous local EXL3 experts.
+            views.push(("wire_in".into(), (max_rows * wire_row).max(256)));
+        }
         if context_split {
             let half_dsa_heads = cfg.sparse_heads / 2;
             views.push(("ctx_cand_scores".into(), (decode_rows * cfg.indexer_group_topk * 4).max(256)));
@@ -856,6 +871,65 @@ mod tests {
                 assert_eq!(s128.arena.view("logits_tile").unwrap().bytes(), expected_tile);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rank0_wave_wire_in_is_4k_page_contained_and_accounts_for_exact_scratch_delta() -> Result<()> {
+        const PAGE: usize = 4096;
+        let cfg = test_cfg();
+        let wire_row = cfg.routed_expert_hidden + cfg.routed_expert_hidden / 32;
+        assert_eq!(wire_row, 1584);
+        assert_eq!((2752 * wire_row) % PAGE, 1024);
+        for (tp, ctx) in [(1usize, false), (2, false), (2, true)] {
+            for max_rows in [1usize, 3, 7, 13, 64, 65, 127, 128, 1023, 2048, 2751, 2752, 2753, 4095, 4096] {
+                let expected_wire = (max_rows * wire_row).max(256);
+                let expected_aligned = expected_wire.next_multiple_of(WeightArenaLayout::ALIGNMENT);
+                let shared0 = SharedScratchLayout::new_with_context(
+                    &cfg, 0, tp, max_rows, 64, 16, 1, cfg.vocab_size / tp, ctx,
+                )?;
+                assert!(shared0.arena.view("wire_in").is_none(), "rank 0 shared must not own wire_in");
+                let wave0 = WaveScratchLayout::new_with_context(
+                    &cfg, 0, 0, tp, max_rows, 16, 1, ctx,
+                )?;
+                let wire = wave0.arena.view("wire_in").expect("rank 0 wave missing wire_in");
+                assert_eq!(wire.bytes(), expected_wire);
+                assert!(wire.offset() >= PAGE, "wire_in must not start on the arena's first page");
+                let end = wire.offset() + wire.bytes();
+                assert!(
+                    end.next_multiple_of(PAGE) <= wave0.arena.bytes(),
+                    "tp={tp} ctx={ctx} max_rows={max_rows}: wire_in end {end} rounded to 4 KiB exceeds arena {}",
+                    wave0.arena.bytes()
+                );
+                assert!(
+                    wave0.arena.bytes() - end >= PAGE,
+                    "tp={tp} ctx={ctx} max_rows={max_rows}: trailing bytes {} < 4096",
+                    wave0.arena.bytes() - end
+                );
+                if tp == 2 {
+                    let shared1 = SharedScratchLayout::new_with_context(
+                        &cfg, 1, tp, max_rows, 64, 16, 1, cfg.vocab_size / tp, ctx,
+                    )?;
+                    let s1_wire = shared1.arena.view("wire_in").expect("rank 1 shared missing wire_in");
+                    assert_eq!(s1_wire.bytes(), expected_wire);
+                    let wave1 = WaveScratchLayout::new_with_context(
+                        &cfg, 1, 0, tp, max_rows, 16, 1, ctx,
+                    )?;
+                    assert!(wave1.arena.view("wire_in").is_none(), "rank 1 wave must not own wire_in");
+                    assert_eq!(
+                        wave0.arena.bytes() - wave1.arena.bytes(),
+                        expected_aligned,
+                        "rank-0 per-wave delta must equal aligned wire_in bytes (max_rows={max_rows})"
+                    );
+                }
+            }
+        }
+        // Exact 3-wave rank-0 delta at default 2752 rows: +2 * (2752 * 1584) = +8,718,336 B (~8.31 MiB).
+        let w0 = WaveScratchLayout::new_with_context(&cfg, 0, 0, 2, 2752, 4096, 16, true)?;
+        let w1 = WaveScratchLayout::new_with_context(&cfg, 1, 0, 2, 2752, 4096, 16, true)?;
+        let delta_per_wave = w0.arena.bytes() - w1.arena.bytes();
+        assert_eq!(delta_per_wave, 2752 * 1584);
+        assert_eq!(2 * delta_per_wave, 8_718_336);
         Ok(())
     }
 }
