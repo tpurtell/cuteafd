@@ -1779,6 +1779,63 @@ mod prefill_plan_tests {
         (dir, manifest, manifest_json)
     }
 
+    /// Only a FITQ checkpoint's Spark selection names a routed prefill (#830): the official FP8 and the
+    /// MCG launches keep the wire bytes they had before the field existed.
+    #[test]
+    fn only_a_fitq_checkpoint_seals_a_routed_prefill() -> Result<()> {
+        use anyhow::Context as _;
+        use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::fitq_prefill::Policy};
+        use cuteafd_transport::worker_selection::{ModelAdmission, WorkerSelection};
+        for codebook in [None, Some("mcg"), Some("fitq")] {
+            let mut cfg = testing::glm5_flash_config(2);
+            let mut tensors = cuteafd_loader_glm5_flash::plan::testing::glm5_flash_tensors(&cfg);
+            if let Some(codebook) = codebook {
+                cfg["quantization_config"] = json!({"quant_method": "exl3", "version": "0.0.43", "bits": 4, "head_bits": 16,
+                    "codebook": codebook, "scope": "glm53_routed_experts_only", "non_routed_dtype_policy": "official_source_native",
+                    "serving_reader_qualified": false});
+                tensors.retain(|(name, ..)| !name.contains(".mlp.experts."));
+                for expert in 0..288 {
+                    for (proj, n, k) in [("gate_proj", 2048, 4096), ("up_proj", 2048, 4096), ("down_proj", 4096, 2048)] {
+                        let stem = format!("model.language_model.layers.1.mlp.experts.{expert}.{proj}");
+                        let mut projection = testing::exl3(&stem, n, k, 4);
+                        if codebook == "fitq" {
+                            let (_, dtype, shape) = projection.iter().find(|(name, ..)| name.ends_with(".svh")).context("svh")?.clone();
+                            projection.push((format!("{stem}.fitq_srow"), dtype, shape));
+                            let marker = projection.iter_mut().find(|(name, ..)| name.ends_with(".mcg")).context("marker")?;
+                            (marker.0, marker.2) = (format!("{stem}.fitq"), vec![]);
+                        }
+                        tensors.extend(projection);
+                    }
+                }
+            }
+            let dir = tempfile::tempdir()?;
+            testing::write_snapshot(dir.path(), &cfg, &tensors, None);
+            let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(
+                dir.path(), cuteafd_loader_glm5_flash::FAMILIES)?;
+            assert_eq!(catalog.exl3().map(|exl3| exl3.codebook().marker()), codebook);
+            let admission = || -> Result<_> {
+                crate::shared::placement::SparkAdmission::plan_original_for_test(dir.path(),
+                    cuteafd_core::ExpertGeometry::GLM5_FLASH, Some(&catalog), &SparkWorkingSet::default(), 2,
+                    ModelAdmission::new(vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity: 2048,
+                        ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None }],
+                        crate::shared::placement::spark_rings(64 << 20)?,
+                        cuteafd_loader_plan::plan::spark_executions::admit_family("glm5_flash",
+                            &cuteafd_core::EXL3_CAPACITIES, None, 2048, 4)?)?)
+            };
+            let unsealed = serde_json::to_string(admission()?.selection_for_test())?;
+            assert!(!unsealed.contains("fitq_prefill"), "{codebook:?}");
+            for mode in [Policy::Int8, Policy::Exact] {
+                let sealed = serde_json::to_string(admission()?.with_fitq_prefill(Some(&catalog), mode).selection_for_test())?;
+                if codebook == Some("fitq") {
+                    assert_eq!(serde_json::from_str::<WorkerSelection>(&sealed)?.fitq_prefill(), Some(mode));
+                } else {
+                    assert_eq!(sealed, unsealed, "{codebook:?} {mode}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn run_engine_prefill(deployment: &DeploymentSpec<'_>, onboard_arg: Option<&str>) -> Result<EngineArgs> {
         let mut argv = vec![
             "test".to_string(),
@@ -3601,7 +3658,7 @@ impl Opened {
             let source_view = &self.expert_view;
             let admission = crate::shared::placement::SparkAdmission::plan_view(&source_view, geometry, self.experts.as_ref(),
                 &working, peers.len(), model, args.exlr8_manifest.as_deref())?
-                .with_fitq_prefill(args.fitq_prefill);
+                .with_fitq_prefill(self.experts.as_ref(), args.fitq_prefill);
             let native_ranks = if native_admission.is_some() {
                 push_policy.plan(|| {
                     ensure!(admission.coordinator_pushes(), "native Flash Spark admission did not select required push");

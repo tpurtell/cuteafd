@@ -444,7 +444,7 @@ impl Opened {
                 let admission = crate::shared::placement::SparkAdmission::plan_view(&view, geometry, Some(catalog),
                     &working, peers.len(), super::admission::moe_exl3_spark_model(backend, rows, prefill.waves,
                         decode_rows)?, None)?;
-                let admission = bind_qwen4_moe_exl3_spark_admission(admission, spark, &working.spark_layers)?;
+                let admission = bind_qwen4_moe_exl3_spark_admission(admission, catalog, spark, &working.spark_layers)?;
                 match &admitted.spark_sessions {
                     Some(sessions) => {
                         ensure!(sessions.len() == peers.len(), "Qwen4 MoE probed Spark session count ({}) differs \
@@ -650,6 +650,7 @@ fn rows_for_link(args: &EngineArgs, shape: Option<cuteafd_loader_placement::serv
 
 fn bind_qwen4_moe_exl3_spark_admission(
     admission: crate::shared::placement::SparkAdmission,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     spark: &[cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::AdmittedSparkExl3],
     spark_layers: &[usize],
 ) -> Result<crate::shared::placement::SparkAdmission> {
@@ -669,7 +670,7 @@ fn bind_qwen4_moe_exl3_spark_admission(
     let prefill = spark.first().context("Qwen4 MoE MC EXL3 Spark admission has no priced rank")?.fitq_prefill;
     ensure!(spark.iter().all(|rank| rank.fitq_prefill == prefill),
         "Qwen4 MoE MC EXL3 Spark ranks resolve different routed prefills");
-    admission.with_fitq_prefill(prefill)
+    admission.with_fitq_prefill(Some(catalog), prefill)
         .with_execution_owners(spark.iter().map(|rank| rank.workspace).collect())
 }
 
@@ -860,6 +861,60 @@ mod tests {
         Ok(())
     }
 
+    /// The solver's Spark owners of `experts`' priced ranks, every one of `layers` on the Sparks.
+    fn admitted_spark_ranks(experts: &cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::Exl3Experts,
+        layers: &[usize]) -> Result<Vec<cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::AdmittedSparkExl3>> {
+        let spark = experts.spark.as_ref().context("priced Spark owners")?;
+        spark.ranks.iter().enumerate().map(|(rank, owner)| {
+            let arena = owner.arena(rank, 0)?;
+            let resident_bytes = u64::try_from(arena.bytes())?;
+            Ok(cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::AdmittedSparkExl3 {
+                rank, arena_id: arena.id().to_owned(), layers: layers.to_vec(), resident_bytes,
+                driver_overhead_bytes: cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(resident_bytes),
+                load_staging_bytes: 0, workspace: owner.workspace, fitq_prefill: owner.fitq_prefill, io: spark.io })
+        }).collect()
+    }
+
+    /// Only a FITQ checkpoint's selection names a routed prefill (#830): MCG and MUL1 ranks keep the
+    /// wire bytes they had before the field existed, whatever mode the launch asks for.
+    #[test]
+    fn only_fitq_spark_ranks_are_sealed_a_routed_prefill() -> Result<()> {
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy}};
+        use cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::{Exl3Experts, MountMode};
+        let spark_layers: Vec<usize> = (0..40).collect();
+        let working = SparkWorkingSet { rtx_layers: Vec::new(), spark_layers: spark_layers.clone(), spark_ranks: 2, prefill_lanes: 1 };
+        for (codebook, tiers) in [("mcg", [4, 5]), ("mul1", [4, 5]), ("fitq", [4, 6])] {
+            let (snap, kit) = (tempfile::tempdir()?, tempfile::tempdir()?);
+            testing::write_qwen4_moe_mc_snapshot(snap.path(), codebook, 4);
+            let manifest = kit.path().join("PROGRAMS.json");
+            std::fs::write(&manifest, b"{}")?;
+            testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, tiers);
+            let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+            let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_qwen4::FAMILIES)?;
+            let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
+            let model = super::super::admission::moe_exl3_spark_model(backend, 2752, 3, 64)?;
+            for policy in [Policy::Int8, Policy::Exact] {
+                let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, policy)?
+                    .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::PushGroup, policy)?;
+                let admission = crate::shared::placement::SparkAdmission::plan_view(&view, cuteafd_core::ExpertGeometry::QWEN4_MOE,
+                    Some(&catalog), &working, 2, model.clone(), None)?;
+                let unsealed = serde_json::to_string(admission.selection_for_test())?;
+                let bound = bind_qwen4_moe_exl3_spark_admission(admission, &catalog,
+                    &admitted_spark_ranks(&experts, &spark_layers)?, &spark_layers)?;
+                let sealed = serde_json::to_string(bound.selection_for_test())?;
+                assert!(!unsealed.contains("fitq_prefill"), "{codebook}");
+                if codebook == "fitq" {
+                    let wire: cuteafd_transport::worker_selection::WorkerSelection = serde_json::from_str(&sealed)?;
+                    assert_eq!(wire.fitq_prefill(), Some(policy));
+                } else {
+                    assert_eq!(sealed, unsealed, "{codebook} {policy}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// #691: Qwen4 MoE MC EXL3 Spark admission reconciles solver-priced Spark arenas, transport
     /// I/O, and SM121 execution owners 1-to-1 with `SparkAdmission` and live GB10 receipts
     /// (verified against the measured #614 `ostrich.log` TP2 numbers) and fails closed on drift.
@@ -872,7 +927,7 @@ mod tests {
         use cuteafd_loader::plan::testing;
         use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::fitq_prefill::Policy};
         use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
-        use cuteafd_loader_qwen4::{placement::families::qwen4::moe_plan::AdmittedSparkExl3, placement::families::qwen4::moe_plan::Exl3Experts, placement::families::qwen4::moe_plan::MountMode};
+        use cuteafd_loader_qwen4::{placement::families::qwen4::moe_plan::Exl3Experts, placement::families::qwen4::moe_plan::MountMode};
         let snap = tempfile::tempdir()?;
         testing::write_qwen4_moe_mc_snapshot(snap.path(), "mcg", 4);
         let kit = tempfile::tempdir()?;
@@ -904,41 +959,20 @@ mod tests {
                 None,
             )
         };
-        let admitted_ranks: Vec<AdmittedSparkExl3> = spark
-            .ranks
-            .iter()
-            .enumerate()
-            .map(|(rank, owner)| -> Result<_> {
-                let arena = owner.arena(rank, 0)?;
-                let resident_bytes = u64::try_from(arena.bytes())?;
-                Ok(AdmittedSparkExl3 {
-                    rank,
-                    arena_id: arena.id().to_owned(),
-                    layers: spark_layers.clone(),
-                    resident_bytes,
-                    driver_overhead_bytes: cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(
-                        resident_bytes,
-                    ),
-                    load_staging_bytes: 0,
-                    workspace: owner.workspace,
-                    fitq_prefill: owner.fitq_prefill,
-                    io: spark.io,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let admission = bind_qwen4_moe_exl3_spark_admission(make_admission()?, &admitted_ranks, &spark_layers)?;
+        let admitted_ranks = admitted_spark_ranks(&experts, &spark_layers)?;
+        let admission = bind_qwen4_moe_exl3_spark_admission(make_admission()?, &catalog, &admitted_ranks, &spark_layers)?;
 
         // Shifted equal-length layer range (same resident_bytes) must fail closed before selection.
         let mut shifted = admitted_ranks.clone();
         shifted[0].layers = (1..41).collect();
         assert!(
-            bind_qwen4_moe_exl3_spark_admission(make_admission()?, &shifted, &spark_layers).is_err(),
+            bind_qwen4_moe_exl3_spark_admission(make_admission()?, &catalog, &shifted, &spark_layers).is_err(),
             "shifted equal-length layer range must fail closed"
         );
         // 1-byte resident drift must fail closed before selection.
         let mut drifted = admitted_ranks.clone();
         drifted[1].resident_bytes += 1;
-        assert!(bind_qwen4_moe_exl3_spark_admission(make_admission()?, &drifted, &spark_layers).is_err());
+        assert!(bind_qwen4_moe_exl3_spark_admission(make_admission()?, &catalog, &drifted, &spark_layers).is_err());
 
         // Literal live GB10 #614 coordinator.log/ostrich.log TP2 receipt fields (zero circular
         // copies from `admission.admitted()`):

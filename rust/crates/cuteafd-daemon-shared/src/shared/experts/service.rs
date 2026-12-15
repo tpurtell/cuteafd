@@ -1060,6 +1060,20 @@ mod tests {
         assert_eq!(explicit.exl3_directory_for(&[4, 5], cuteafd_loader_io::Exl3Codebook::Mul1, "tp6-compact-rank0"), PathBuf::from("/custom-export"));
     }
 
+    /// The coordinator's selection as this worker gets it: built from its admitted model, through the
+    /// JSON wire form, and applied by the start-up path.
+    fn select_prefill(worker: &mut NativeExpertServiceConfig, geometry: cuteafd_core::ExpertGeometry,
+        sealed: Option<cuteafd_loader_placement::plan::fitq_prefill::Policy>) -> Result<()> {
+        use cuteafd_transport::worker_selection::{WorkerIdentity, WorkerSelection};
+        let identity = WorkerIdentity::from_snapshot(&worker.snapshot, geometry, worker.declared_world)?;
+        let layers = worker.selected_layers.clone().unwrap_or_default();
+        let model = worker.model_admission.clone().context("admitted model")?;
+        let mut selection = WorkerSelection::new(identity, &layers)?.with_model(model)?;
+        if let Some(sealed) = sealed { selection = selection.with_fitq_prefill(sealed); }
+        let selection = serde_json::from_slice(&serde_json::to_vec(&selection)?)?;
+        local::apply_worker_selection(worker, &selection, 0, geometry.layers as usize)
+    }
+
     /// The coordinator's selection decides the routed prefill (#830), whatever this rank's package
     /// ships; a FITQ selection without one is refused.
     #[test]
@@ -1067,14 +1081,21 @@ mod tests {
         use crate::shared::experts::exl3::execution::Exl3Prefill;
         use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg};
         use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+        let snapshot = tempfile::tempdir()?;
+        std::fs::write(snapshot.path().join("config.json"), "{}")?;
+        std::fs::write(snapshot.path().join("model.safetensors.index.json"), r#"{"weight_map":{}}"#)?;
+        let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
         let mut worker = config(2, 0);
+        worker.snapshot = snapshot.path().into();
         assert!(worker.exl3_exports(Fitq).unwrap_err().to_string().contains("names no FITQ routed prefill"));
         assert_eq!(worker.exl3_exports(Mcg)?.prefill, Exl3Prefill::A16);
         for (sealed, prefill) in [(Policy::Int8, Exl3Prefill::A8), (Policy::Exact, Exl3Prefill::A16)] {
-            worker.fitq_prefill = Some(sealed);
+            select_prefill(&mut worker, geometry, Some(sealed))?;
             assert_eq!(worker.exl3_exports(Fitq)?.prefill, prefill);
             assert_eq!(worker.exl3_exports(Mcg)?.prefill, Exl3Prefill::A16);
         }
+        select_prefill(&mut worker, geometry, None)?;
+        assert!(worker.exl3_exports(Fitq).is_err(), "a later selection without a mode leaves none behind");
         Ok(())
     }
 
@@ -1149,7 +1170,7 @@ mod tests {
             let mut check = |programs: &std::path::Path, policy, mode, device_bytes| -> Result<()> {
                 let (sealed, plan) = planned(programs, policy)?;
                 assert_eq!((sealed, plan.device_bytes, plan.pinned_bytes), (mode, device_bytes, 532_480), "{package}");
-                worker.fitq_prefill = Some(sealed);
+                select_prefill(&mut worker, geometry, Some(sealed))?;
                 assert_eq!(backend::exl3_execution_workspace(&catalog, &worker, false)?, plan, "{package}");
                 Ok(())
             };
