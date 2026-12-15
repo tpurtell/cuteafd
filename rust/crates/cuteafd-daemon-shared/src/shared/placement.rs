@@ -228,6 +228,12 @@ impl SparkAdmission {
         Ok(self)
     }
 
+    /// Seal the routed prefill the plan resolved for a FITQ checkpoint's Spark ranks.
+    pub fn with_fitq_prefill(mut self, resolved: cuteafd_loader_placement::plan::fitq_prefill::Policy) -> Self {
+        self.selection = self.selection.with_fitq_prefill(resolved);
+        self
+    }
+
     /// Fail-closed check that `SparkAdmission`'s planned per-rank resident weight arenas and
     /// transport I/O match the solver's admitted Spark owners before talking to the workers.
     pub fn verify_assignment_bytes(

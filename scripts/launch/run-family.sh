@@ -181,9 +181,8 @@ export CUTEAFD_FP8_PREFILL="$fp8_prefill"
 # FITQ_PREFILL (GLM Flash and Qwen4 MoE FITQ checkpoints): int8 (default) runs FITQ dense core
 # prefill on the A8 IMMA route (GLM Flash and Qwen4 MoE compact trellis core views) and the
 # routed experts' prefill units above 128 rows on the FITQ WS A8 exports, on the RTX lanes
-# (2-RTX TP2 and the 1-RTX whole layer) and on the Spark workers, which read the same
-# CUTEAFD_FITQ_PREFILL from the shared environment (as does serve-qwen4's --fitq-prefill);
-# exact keeps A16 everywhere. Decode stays exact; other codebooks ignore it.
+# (2-RTX TP2 and the 1-RTX whole layer) and on the Spark workers, which run the mode the
+# coordinator's plan seals into their selection; exact keeps A16 everywhere. Decode stays exact; other codebooks ignore it.
 fitq_prefill="$(get FITQ_PREFILL int8)"
 case "$fitq_prefill" in int8|exact) ;; *) release_die "FITQ_PREFILL must be int8 or exact" ;; esac
 # Refused before anything starts: a release never serves pages from a checkout.
@@ -391,7 +390,7 @@ if [[ -n $idle_park ]]; then
   wait_env_args+=(-e "CUTEAFD_IDLE_PARK_SECONDS=$idle_park")
 fi
 shared_env_args+=("${wait_env_args[@]}")
-shared_worker_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill" -e "CUTEAFD_FITQ_PREFILL=$fitq_prefill" -e "CUTEAFD_THERMAL=$(get THERMAL on)"
+shared_worker_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_FP8_PREFILL=$fp8_prefill" -e "CUTEAFD_THERMAL=$(get THERMAL on)"
   "${wait_env_args[@]}")
 # A Spark worker binds its reply kernels from the same selection as the coordinator's plan.
 if [[ -n $spark_prefill_reply_format ]]; then

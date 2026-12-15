@@ -2961,9 +2961,9 @@ def test_glmf_decode_rows_reject_unsupported_layouts_before_launch(tmp_path, key
 
 
 @pytest.mark.parametrize("value", [None, "int8", "exact"])
-def test_glmf_fitq_prefill_reaches_the_coordinator_and_every_spark_worker(tmp_path, value):
-    # Spark expert workers read CUTEAFD_FITQ_PREFILL for their routed FITQ prefill units (#587);
-    # without it FITQ_PREFILL=exact left the Sparks on the int8 default.
+def test_glmf_fitq_prefill_reaches_the_coordinator_alone(tmp_path, value):
+    # The coordinator's plan seals the resolved mode into the Spark workers' selection (#830);
+    # a worker setting would be a second source for it.
     keys = "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
     if value is not None:
         keys += f"FITQ_PREFILL={value}\n"
@@ -2973,8 +2973,7 @@ def test_glmf_fitq_prefill_reaches_the_coordinator_and_every_spark_worker(tmp_pa
     workers = [line for line in lines if "cuteafd expertd-native" in line]
     serve = next(line for line in lines if "cuteafd serve-glmf" in line)
     assert len(workers) == 2, result.stderr
-    expected = [f"CUTEAFD_FITQ_PREFILL={value or 'int8'}"]
-    for launch in [serve, *workers]:
+    for launch, expected in [(serve, [f"CUTEAFD_FITQ_PREFILL={value or 'int8'}"]), *((worker, []) for worker in workers)]:
         assert [word for word in launch.replace("\\", "").split() if "CUTEAFD_FITQ_PREFILL=" in word] == expected, launch
 
 

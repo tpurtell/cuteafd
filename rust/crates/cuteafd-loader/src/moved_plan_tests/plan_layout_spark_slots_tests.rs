@@ -857,13 +857,13 @@ mod tests {
                 let default_pref = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, prefill)?;
                 assert_eq!((default_pref.scratch, default_pref.io), (int8_scratch, expected_io_2752),
                     "{codebook} TP{world} default");
-                let exact_pref = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill,
+                let (exact_pref, _) = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill,
                     Policy::Exact, None)?;
                 assert_eq!((exact_pref.scratch, exact_pref.io), (exact_scratch, expected_io_2752),
                     "{codebook} TP{world} exact");
                 // Decode stays A16 under both policies with BF16 ingress I/O.
                 let dec_default = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, decode)?;
-                let dec_exact = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, decode,
+                let (dec_exact, _) = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, decode,
                     Policy::Exact, None)?;
                 assert_eq!(dec_default, dec_exact, "{codebook} TP{world} decode");
                 assert_eq!(dec_default.io, expected_io_64, "{codebook} TP{world} decode BF16 io");
@@ -895,12 +895,15 @@ mod tests {
                 let default_pref = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, prefill)?;
                 assert_eq!((default_pref.scratch, default_pref.io), (int8_scratch, expected_io_2752),
                     "fitq K{bits} TP{world} default");
-                let exact_pref = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill,
+                // The mode returned for the workers' selection is the one the bytes are priced at.
+                let resolved = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill, Policy::Int8, None)?.1;
+                assert_eq!(resolved, if int8_scratch == exact_scratch { Policy::Exact } else { Policy::Int8 });
+                let (exact_pref, _) = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill,
                     Policy::Exact, None)?;
                 assert_eq!((exact_pref.scratch, exact_pref.io), (exact_scratch, expected_io_2752),
                     "fitq K{bits} TP{world} exact");
                 let dec_default = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, decode)?;
-                let dec_exact = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, decode,
+                let (dec_exact, _) = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, decode,
                     Policy::Exact, None)?;
                 assert_eq!(dec_default, dec_exact, "fitq K{bits} TP{world} decode");
                 assert_eq!(dec_default.io, expected_io_64, "fitq K{bits} TP{world} decode BF16 io");

@@ -197,7 +197,7 @@ fn fitq_merged_waves_take_the_segments_twin_of_the_prefill_activations() -> Resu
     Ok(())
 }
 
-/// `--fitq-prefill int8` (#587): a FITQ worker runs the `m<capacity>-a8` FITQ WS A8
+/// Sealed `int8` routed prefill (#587, #830): a FITQ worker runs the `m<capacity>-a8` FITQ WS A8
 /// siblings of its prefill capacities and the default (or gb10) decode exports, and
 /// refuses a missing or mislabeled sibling before any weight read.
 #[test]

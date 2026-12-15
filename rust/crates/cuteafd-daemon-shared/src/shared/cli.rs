@@ -352,11 +352,6 @@ pub struct NativeExpertDaemonArgs {
     /// m80, 64x128 tiles at two CTAs per SM.
     #[arg(long, value_enum, default_value_t = crate::shared::experts::exl3::execution::Exl3Schedule::Default)]
     pub exl3_schedule: crate::shared::experts::exl3::execution::Exl3Schedule,
-    /// FITQ routed-expert prefill of this worker's EXL3 units above 128 rows (`FITQ_PREFILL`):
-    /// `int8` (default) runs the `m<capacity>-a8` FITQ WS A8 exports of a FITQ checkpoint,
-    /// `exact` the A16 ones. Decode and verify units always run A16; other codebooks ignore it.
-    #[arg(long, env = cuteafd_loader_placement::plan::fitq_prefill::ENV, default_value = "int8")]
-    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     /// Override the FP8 expert package layout directory (`fp8-<family>/tp<world>`).
     #[arg(long)]
     pub fp8_package: Option<PathBuf>,

@@ -145,6 +145,10 @@ pub struct WorkerSelection {
     /// when Remote Engram is inactive (preserving exact wire bytes for all other launches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote_engram: Option<RemoteEngramSelection>,
+    /// Routed prefill of a FITQ checkpoint's Spark ranks, as the coordinator's plan resolved and
+    /// priced it. The worker runs exactly this; it never resolves the mode from its own package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fitq_prefill: Option<cuteafd_loader_placement::plan::fitq_prefill::Policy>,
 }
 
 /// The same immutable placement seal also fixes every persistent endpoint.
@@ -263,6 +267,7 @@ impl WorkerSelection {
             push_weights: false,
             expected_worker_sessions: None,
             remote_engram: None,
+            fitq_prefill: None,
         };
         selection.validate()?;
         Ok(selection)
@@ -278,7 +283,12 @@ impl WorkerSelection {
     pub fn push_weights(&self) -> bool { self.push_weights }
     pub fn expected_worker_sessions(&self) -> Option<&[u64]> { self.expected_worker_sessions.as_deref() }
     pub fn remote_engram(&self) -> Option<RemoteEngramSelection> { self.remote_engram }
+    pub fn fitq_prefill(&self) -> Option<cuteafd_loader_placement::plan::fitq_prefill::Policy> { self.fitq_prefill }
     pub fn with_push_weights(mut self) -> Self { self.push_weights = true; self }
+    pub fn with_fitq_prefill(mut self, resolved: cuteafd_loader_placement::plan::fitq_prefill::Policy) -> Self {
+        self.fitq_prefill = Some(resolved);
+        self
+    }
     pub fn with_model(mut self, model: ModelAdmission) -> Result<Self> {
         self.model = Some(model);
         self.validate()?;

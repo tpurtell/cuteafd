@@ -75,6 +75,8 @@ pub struct Exl3SparkRank {
     pub layers: Vec<Exl3SparkLayer>,
     pub owners: Vec<Exl3SparkOwner>,
     pub workspace: SparkWorkspaceBytes,
+    /// The routed prefill `workspace` is priced at.
+    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
 }
 
 impl Exl3SparkRank {
@@ -127,6 +129,8 @@ pub struct AdmittedSparkExl3 {
     pub resident_bytes: u64,
     pub layers: Vec<usize>,
     pub workspace: SparkWorkspaceBytes,
+    /// The routed prefill `workspace` is priced at, sealed into the workers' selection.
+    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     pub io: SparkIoBytes,
     pub driver_overhead_bytes: u64,
     pub load_staging_bytes: u64,
@@ -408,9 +412,10 @@ impl Exl3Experts {
                 });
             }
             let mut owners = Vec::new();
+            let mut fitq_prefill = None;
             let workspace = executions
                 .workspace_bytes(|extent| -> Result<cuteafd_core::OwnerBytes> {
-                    let bytes = cuteafd_loader_plan::plan::layout::spark_slots::catalog_owner_bytes_with(
+                    let (bytes, resolved) = cuteafd_loader_plan::plan::layout::spark_slots::catalog_owner_bytes_with(
                         catalog,
                         "qwen4_moe",
                         &probe_working,
@@ -419,6 +424,10 @@ impl Exl3Experts {
                         requested_fitq_prefill,
                         manifest,
                     )?;
+                    ensure!(
+                        *fitq_prefill.get_or_insert(resolved) == resolved,
+                        "Qwen4 MoE EXL3 Spark rank {rank} owners resolve different routed prefills"
+                    );
                     let route_staging_bytes = bytes
                         .pinned_staging
                         .checked_mul(u64::from(extent.buffered_units))
@@ -437,6 +446,7 @@ impl Exl3Experts {
                 layers: layer_entries,
                 owners,
                 workspace,
+                fitq_prefill: fitq_prefill.context("Qwen4 MoE EXL3 Spark rank has no execution owner")?,
             });
         }
         self.spark = Some(Exl3Spark {
@@ -1022,6 +1032,7 @@ impl Exl3Experts {
                 resident_bytes,
                 layers: (prefix..self.layers).collect(),
                 workspace: owner.workspace,
+                fitq_prefill: owner.fitq_prefill,
                 io: spark.io,
                 driver_overhead_bytes: expected_overhead,
                 load_staging_bytes,

@@ -666,7 +666,11 @@ fn bind_qwen4_moe_exl3_spark_admission(
         .map(|rank| (rank.resident_bytes, rank.io))
         .collect();
     admission.verify_assignment_bytes(&expected_assignments)?;
-    admission.with_execution_owners(spark.iter().map(|rank| rank.workspace).collect())
+    let prefill = spark.first().context("Qwen4 MoE MC EXL3 Spark admission has no priced rank")?.fitq_prefill;
+    ensure!(spark.iter().all(|rank| rank.fitq_prefill == prefill),
+        "Qwen4 MoE MC EXL3 Spark ranks resolve different routed prefills");
+    admission.with_fitq_prefill(prefill)
+        .with_execution_owners(spark.iter().map(|rank| rank.workspace).collect())
 }
 
 #[cfg(test)]
@@ -917,6 +921,7 @@ mod tests {
                     ),
                     load_staging_bytes: 0,
                     workspace: owner.workspace,
+                    fitq_prefill: owner.fitq_prefill,
                     io: spark.io,
                 })
             })

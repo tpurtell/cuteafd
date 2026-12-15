@@ -11,7 +11,7 @@ use std::{fmt, str::FromStr};
 pub const ENV: &str = "CUTEAFD_FITQ_PREFILL";
 pub const KEY: &str = "FITQ_PREFILL";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Policy {
     /// A8 prefill on every FITQ dense core projection (default).
     #[default]

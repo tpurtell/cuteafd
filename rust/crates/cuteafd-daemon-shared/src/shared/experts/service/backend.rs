@@ -331,7 +331,7 @@ impl<'a> Weights<'a> {
                     &directory,
                     config.capacity,
                     remaining,
-                    config.exl3_exports(plan.codebook, &directory)?,
+                    config.exl3_exports(plan.codebook)?,
                     epilogue,
                     modules.take_exl3()?,
                     Exl3Worker::input_format(config.model_admission.as_ref())?,
@@ -951,8 +951,8 @@ fn ergo_rank_input(config: &NativeExpertServiceConfig) -> Result<cuteafd_core::E
 pub(super) fn exl3_execution_workspace(catalog: &OfficialV41Catalog, config: &NativeExpertServiceConfig, ergo_grouped: bool)
     -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
     let exl3_directory = config.exl3_directory(catalog)?;
-    let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook(), &exl3_directory)?;
-    tracing::info!(rank = config.rank, requested = %config.fitq_prefill, resolved = ?exports.prefill,
+    let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook())?;
+    tracing::info!(rank = config.rank, prefill = ?exports.prefill,
         package = %exl3_directory.display(), "EXL3 Spark routed prefill");
     Exl3Worker::validate_exports(&exl3_directory, config.capacity, config.rank, exports)?;
     config.validate_exl3_residency(catalog, &exl3_directory)?;

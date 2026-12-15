@@ -180,7 +180,7 @@ impl<'a> WarmModules<'a> {
                     cuteafd_ffi::ergo::Exl3RotPartial::validate_export(programs, format, reference)?;
                 }
                 let directory = config.exl3_directory(catalog)?;
-                let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook(), &directory)?;
+                let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook())?;
                 Exl3Worker::validate_exports(&directory, config.capacity, config.rank, exports)?;
                 config.validate_exl3_residency(catalog, &directory)?;
                 let modules = cuteafd_core::Exl3RowPolicy::active().capacities(config.capacity as usize)?
@@ -266,7 +266,7 @@ impl<'a> WarmModules<'a> {
         }
         if catalog.exl3().is_some() {
             let directory = config.exl3_directory(catalog)?;
-            let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook(), &directory)?;
+            let exports = config.exl3_exports(catalog.exl3().context("EXL3 worker needs its catalog")?.codebook())?;
             Exl3Worker::validate_exports(&directory, config.capacity, config.rank, exports)?;
             config.validate_exl3_residency(catalog, &directory)?;
             let modules = cuteafd_core::Exl3RowPolicy::active().capacities(config.capacity as usize)?

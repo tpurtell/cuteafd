@@ -31,6 +31,7 @@ pub(super) fn apply_worker_selection(config: &mut NativeExpertServiceConfig,
                 | cuteafd_core::SparkIngress::Bf16Decode { .. }));
         config.model_admission = Some(model.clone());
     }
+    config.fitq_prefill = selection.fitq_prefill();
     config.selected_layers = Some(selected);
     Ok(())
 }

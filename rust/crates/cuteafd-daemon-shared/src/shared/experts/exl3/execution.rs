@@ -64,7 +64,7 @@ impl Exl3Schedule {
 
 /// Which sibling of each capacity a Spark EXL3 worker runs: the decode schedule
 /// (`--exl3-schedule`, decode capacities 1 and 80) and the FITQ routed prefill
-/// activations (`--fitq-prefill`, capacities above 128 rows). The two never
+/// activations (`FITQ_PREFILL`, capacities above 128 rows). The two never
 /// name the same capacity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Exl3Exports {
