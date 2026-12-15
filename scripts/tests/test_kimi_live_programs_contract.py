@@ -40,6 +40,7 @@ class _StubProgram:
 def kimi_env(monkeypatch):
     monkeypatch.setattr(sys, "path", [str(AOT_DIR), *sys.path])
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", types.SimpleNamespace(REVISION="test"))
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", types.SimpleNamespace())
     torch_stub = types.SimpleNamespace(uint8="uint8", bfloat16="bf16", float32="f32", int32="i32")
     monkeypatch.setitem(sys.modules, "torch", torch_stub)
     package = types.ModuleType("b12x.integration.cuteafd")

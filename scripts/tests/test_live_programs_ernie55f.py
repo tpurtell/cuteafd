@@ -31,6 +31,7 @@ class _Compilers(ModuleType):
 def ernie(monkeypatch):
     monkeypatch.syspath_prepend(str(AOT))
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", SimpleNamespace(REVISION="test"))
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", SimpleNamespace())
     package = ModuleType("b12x.integration.cuteafd")
     for name in ("dsv4_mhc", "ernie55_compressor", "ernie55_hca", "ernie55_mhc", "ernie55_output",
                  "ernie55_router", "ernie55_context", "trellis_linear", "trellis_transform"):

@@ -17,6 +17,7 @@ AOT = ROOT / "python/tools/aot"
 
 def dense_inventory(monkeypatch):
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", ModuleType("_sparkinfer_capabilities"))
     monkeypatch.setattr(sys, "path", list(sys.path))
     return runpy.run_path(str(AOT / "export_b12x_dense_trellis_k6_aot.py"))
 

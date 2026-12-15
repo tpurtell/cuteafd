@@ -1361,6 +1361,7 @@ CACHE_PLUMBING = frozenset({
     "src:python/tools/lib/export_cache_site/sitecustomize.py",
     "src:python/tools/lib/_export_jobs.py",
     "src:python/tools/lib/_pinned_sparkinfer.py",
+    "src:python/tools/lib/_sparkinfer_capabilities.py",
     "src:scripts/build/verify-sparkinfer-source.py",
     "src:scripts/build/kernel-records.py",
 })

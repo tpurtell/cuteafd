@@ -195,6 +195,13 @@ def _run_cached(source: Path, build: Path, store: Path, stats: Path, script: str
     return result, kind, fields
 
 
+def _program_fields(stdout: str) -> dict[str, str]:
+    events = re.findall(r"^export cache programs: layer=program (.*)$", stdout, re.M)
+    if not events:
+        return {}
+    return dict(tok.split("=", 1) for tok in events[-1].split() if "=" in tok)
+
+
 def _stored_checks(store: Path) -> set[str]:
     checks: set[str] = set()
     for path in (store / "identities").rglob("*.json"):
@@ -382,7 +389,11 @@ def test_dense_trellis_non_fitq_families_do_not_import_capabilities(monkeypatch:
 def test_capabilities_soundness_across_cache_plumbing_placement_and_native_keys() -> None:
     export_cache = _load_module("export_cache_check_865", ROOT / "python/tools/lib/_export_cache.py")
     assert "src:python/tools/lib/_pinned_sparkinfer.py" in export_cache.CACHE_PLUMBING
-    assert "src:python/tools/lib/_sparkinfer_capabilities.py" not in export_cache.CACHE_PLUMBING
+    # Program-layer scopes (e.g. export_b12x_exl3_aot.export) statically reference
+    # _sparkinfer_capabilities inside lazy branches; probes only gate/refuse while the
+    # selected options live in the program identity, so _sparkinfer_capabilities belongs
+    # in CACHE_PLUMBING alongside _pinned_sparkinfer (command-layer caches still check it).
+    assert "src:python/tools/lib/_sparkinfer_capabilities.py" in export_cache.CACHE_PLUMBING
 
     placement = json.loads((ROOT / "scripts/build/placement-sources.json").read_text(encoding="utf-8"))
     for kind in ("all", "v4"):
@@ -394,6 +405,155 @@ def test_capabilities_soundness_across_cache_plumbing_placement_and_native_keys(
 
     rules = json.loads((ROOT / "scripts/build/kernel-input-rules.json").read_text(encoding="utf-8"))
     assert "python/tools/lib/_sparkinfer_capabilities.py" not in rules["global"]
+
+
+def test_lazy_capability_import_inside_program_scope_preserves_mcg_hit_and_fitq_program_hit(tmp_path: Path) -> None:
+    """Review #3114: lazy `import _sparkinfer_capabilities` inside a tracked program scope
+    must not invalidate MCG command caches OR FITQ program-layer entries on a probe edit."""
+    source, build, store, stats = _make_verified_repo(tmp_path)
+    aot = source / "python/tools/aot"
+    aot.mkdir(parents=True, exist_ok=True)
+    core = aot / "export_exl3_core_fixture.py"
+    core.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))\n"
+        "import _pinned_sparkinfer\n"
+        "\n"
+        "def export(output_dir: Path, codebook: str) -> list[str]:\n"
+        "    if codebook in ('mul1', 'fitq'):\n"
+        "        import _sparkinfer_capabilities as caps\n"
+        "        caps.require_routed_fitq()\n"
+        "    output_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    (output_dir / 'kernel.so').write_text(f'compiled:{codebook}:v1\\n', encoding='utf-8')\n"
+        "    return ['kernel.so']\n",
+        encoding="utf-8",
+    )
+    packager = aot / "package_exl3_fixture.py"
+    packager.write_text(
+        "import argparse, json, sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'lib'))\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
+        "\n"
+        "def main() -> None:\n"
+        "    p = argparse.ArgumentParser()\n"
+        "    p.add_argument('--codebook', required=True)\n"
+        "    p.add_argument('--output-dir', type=Path, required=True)\n"
+        "    args = p.parse_args()\n"
+        "    import _pinned_sparkinfer\n"
+        "    if args.codebook == 'fitq':\n"
+        "        import _sparkinfer_capabilities as caps\n"
+        "        caps.require_routed_fitq()\n"
+        "    ec = sys.modules.get('_export_cache')\n"
+        "    prog_cache = ec.standalone_program_cache(args.output_dir) if ec else None\n"
+        "    cache_id = {'exporter': 'exl3_fixture', 'codebook': args.codebook}\n"
+        "    args.output_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    try:\n"
+        "        cached = prog_cache.lookup(cache_id, output_dir=args.output_dir) if prog_cache else None\n"
+        "        if cached is None:\n"
+        "            from export_exl3_core_fixture import export\n"
+        "            if prog_cache is not None:\n"
+        "                with prog_cache.scope(recipe=export) as scope:\n"
+        "                    files = export(args.output_dir, args.codebook)\n"
+        "                prog_cache.store_program(cache_id, scope, files, {'codebook': args.codebook}, output_dir=args.output_dir)\n"
+        "            else:\n"
+        "                export(args.output_dir, args.codebook)\n"
+        "        (args.output_dir / 'manifest.json').write_text(\n"
+        "            json.dumps({'codebook': args.codebook, 'revision': _pinned_sparkinfer.REVISION}),\n"
+        "            encoding='utf-8',\n"
+        "        )\n"
+        "    finally:\n"
+        "        if prog_cache is not None:\n"
+        "            prog_cache.report()\n"
+        "            prog_cache.close()\n"
+        "\n"
+        "if __name__ == '__main__':\n"
+        "    main()\n",
+        encoding="utf-8",
+    )
+
+    mcg_out = build / "mcg_out"
+    fitq_out = build / "fitq_out"
+
+    res_mcg1, inv_mcg1, _ = _run_cached(
+        source, build, store, stats, "python/tools/aot/package_exl3_fixture.py",
+        "--codebook", "mcg", "--output-dir", str(mcg_out),
+    )
+    assert inv_mcg1 == "miss"
+    assert _program_fields(res_mcg1.stdout).get("misses") == "1"
+
+    res_fitq1, inv_fitq1, _ = _run_cached(
+        source, build, store, stats, "python/tools/aot/package_exl3_fixture.py",
+        "--codebook", "fitq", "--output-dir", str(fitq_out),
+    )
+    assert inv_fitq1 == "miss"
+    assert _program_fields(res_fitq1.stdout).get("misses") == "1"
+
+    # Edit _sparkinfer_capabilities.py (e.g., adding a new FITQ capability probe).
+    caps_file = source / "python/tools/lib/_sparkinfer_capabilities.py"
+    caps_file.write_text(
+        caps_file.read_text(encoding="utf-8") + "\ndef supports_future_probe(source=None) -> bool:\n    return True\n",
+        encoding="utf-8",
+    )
+
+    # MCG: command-layer HIT (program layer not even reached).
+    shutil.rmtree(mcg_out)
+    res_mcg2, inv_mcg2, _ = _run_cached(
+        source, build, store, stats, "python/tools/aot/package_exl3_fixture.py",
+        "--codebook", "mcg", "--output-dir", str(mcg_out),
+    )
+    assert inv_mcg2 == "hit", res_mcg2.stdout + res_mcg2.stderr
+    assert _program_fields(res_mcg2.stdout) == {}
+    assert (mcg_out / "kernel.so").read_text(encoding="utf-8") == "compiled:mcg:v1\n"
+
+    # FITQ: command-layer MISS (soundness), but program-layer HIT (no recompilation).
+    shutil.rmtree(fitq_out)
+    res_fitq2, inv_fitq2, fields_fitq2 = _run_cached(
+        source, build, store, stats, "python/tools/aot/package_exl3_fixture.py",
+        "--codebook", "fitq", "--output-dir", str(fitq_out),
+    )
+    assert inv_fitq2 == "miss"
+    assert fields_fitq2.get("miss_reason") == "check-changed", fields_fitq2
+    assert fields_fitq2.get("first_diff") == "file|src:python/tools/lib/_sparkinfer_capabilities.py", fields_fitq2
+    prog_fitq2 = _program_fields(res_fitq2.stdout)
+    assert prog_fitq2.get("hits") == "1" and prog_fitq2.get("misses") == "0", prog_fitq2
+    assert (fitq_out / "kernel.so").read_text(encoding="utf-8") == "compiled:fitq:v1\n"
+
+    # Real kernel code edit inside the recipe still invalidates the program layer cleanly.
+    core.write_text(
+        core.read_text(encoding="utf-8").replace("compiled:{codebook}:v1", "compiled:{codebook}:v2"),
+        encoding="utf-8",
+    )
+    shutil.rmtree(fitq_out)
+    res_fitq3, inv_fitq3, _ = _run_cached(
+        source, build, store, stats, "python/tools/aot/package_exl3_fixture.py",
+        "--codebook", "fitq", "--output-dir", str(fitq_out),
+    )
+    assert inv_fitq3 == "miss"
+    prog_fitq3 = _program_fields(res_fitq3.stdout)
+    assert prog_fitq3.get("hits") == "0" and prog_fitq3.get("misses") == "1", prog_fitq3
+    assert (fitq_out / "kernel.so").read_text(encoding="utf-8") == "compiled:fitq:v2\n"
+
+
+def test_capability_probes_fail_loudly_when_pinned_sparkinfer_lacks_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A broken `_pinned_sparkinfer` stub without `SOURCE` must fail loudly instead of silently returning False."""
+    before = set(sys.modules)
+    try:
+        monkeypatch.setattr(sys, "path", [str(ROOT / "python/tools/lib"), *sys.path])
+        broken = ModuleType("_pinned_sparkinfer")
+        broken.REVISION = "broken-stub"
+        monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", broken)
+        sys.modules.pop("_sparkinfer_capabilities", None)
+        import _sparkinfer_capabilities as caps
+
+        with pytest.raises(AttributeError, match="SOURCE"):
+            caps.supports_dense_fitq()
+        with pytest.raises(AttributeError, match="SOURCE"):
+            caps.supports_routed_fitq()
+    finally:
+        for mod in set(sys.modules) - before:
+            sys.modules.pop(mod, None)
 
 
 def test_moved_capability_probes_parity_and_missing_tree_refusal(tmp_path: Path) -> None:

@@ -16,6 +16,7 @@ EXPORTER = ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
 
 def load_exporter(monkeypatch):
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", ModuleType("_sparkinfer_capabilities"))
     # The exporter prepends its lib path like every standalone AOT entry point.
     monkeypatch.setattr(sys, "path", list(sys.path))
     return runpy.run_path(str(EXPORTER))
