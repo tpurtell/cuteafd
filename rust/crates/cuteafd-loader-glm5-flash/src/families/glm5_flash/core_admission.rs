@@ -316,14 +316,19 @@ mod tests {
         let policies = manifest["families"]["dense_trellis_k6"]["row_policies"].as_array()
             .context("dense_trellis_k6 row policies")?;
         let mut checked = std::collections::BTreeSet::new();
+        let mut wide = 0;
         for policy in policies.iter().filter(|p| p["codebook"].as_str().is_some_and(|b| b.starts_with("fitq"))) {
             let get = |key: &str| policy[key].as_u64().map(|v| v as usize).context("row policy integer");
             let (k, n, side, bits) = (get("input_features")?, get("output_features")?, get("sharded_side")?,
                 policy.get("bits").map_or(Ok(6), |_| get("bits"))?);
             let book = policy["codebook"].as_str().unwrap();
             let shape = policy["shape"].as_str().context("row policy shape")?;
-            let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(&manifest, k, n, side, bits, book, 4096)?;
-            if shape.ends_with("_lm_head") {
+            // A policy of a wider input rotation names it, and its shape ends in it.
+            let rotation = policy.get("rotation").map_or(Ok(128), |_| get("rotation"))?;
+            let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_rotated(&manifest, k, n, side, bits, book, rotation, 4096)?;
+            let matrix = if rotation == 128 { shape } else {
+                shape.strip_suffix(&format!("_r{rotation}")).with_context(|| format!("{shape}: rotation {rotation}"))? };
+            if matrix.ends_with("_lm_head") {
                 anyhow::ensure!(bundle.is_none(), "{shape}: the LM head never runs A8 prefill");
                 continue;
             }
@@ -331,7 +336,9 @@ mod tests {
             anyhow::ensure!(bundle.capacity_rows == 4096
                 && bundle.scratch == cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096, k)?, "{shape} {book}");
             checked.insert((side, bits));
+            wide += usize::from(rotation != 128);
         }
+        println!("{}: {wide} wide-input A8 programs", path.display());
         anyhow::ensure!([(1, 6), (2, 6), (1, 8), (2, 8)].iter().all(|key| checked.contains(key)),
             "FITQ A8 coverage by (side, bits): {checked:?}");
         Ok(())

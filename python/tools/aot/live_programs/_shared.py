@@ -1040,6 +1040,8 @@ def live_twin(entry: WorkItem, fused_stems: frozenset[str] = frozenset()) -> Wor
     family, suffix, op, params, _factory = entry
     if params.get("live_rows") or suffix.endswith("_live"):
         return None
+    if params.get("rotation", 128) != 128:  # wide FITQ inputs run in exact-row graphs only
+        return None
     live_params = {**params, "live_rows": True}
     if op == "attention_projection" and family == "native_attention":
         match = NATIVE_FP8_SUFFIX.fullmatch(suffix)

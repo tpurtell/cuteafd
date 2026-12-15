@@ -134,7 +134,7 @@ def _cached_release_v7_dense_families() -> tuple[str, ...]:
 
 
 @contextmanager
-def _isolated_aot_env(monkeypatch, *, dense_fitq: bool, fused_fitq: bool, fitq_a8: bool):
+def _isolated_aot_env(monkeypatch, *, dense_fitq: bool, fused_fitq: bool, fitq_a8: bool, wide: bool | None = None):
     """Import dense-trellis exporter and ``live_programs`` with stub SparkInfer compilers,
     restoring newly imported AOT/live modules on exit so tests remain order-independent."""
     before_modules = set(sys.modules)
@@ -142,7 +142,7 @@ def _isolated_aot_env(monkeypatch, *, dense_fitq: bool, fused_fitq: bool, fitq_a
     pinned = types.ModuleType("_pinned_sparkinfer")
     pinned.REVISION = "test"
     caps = capability_stub(supports_dense_fitq=dense_fitq, supports_dense_fitq_q4k6=dense_fitq,
-                           supports_fused_fitq=fused_fitq, supports_fitq_a8=fitq_a8, supports_wide_rotation=dense_fitq)
+                           supports_fused_fitq=fused_fitq, supports_fitq_a8=fitq_a8, supports_wide_rotation=dense_fitq if wide is None else wide)
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
 
@@ -354,6 +354,33 @@ def test_full_release_scope_live_programs_validate_every_fused_k8_geometry(
             assert any(p["codebook"] == "fitq_plain8" for p in fused_live.values())
         else:
             assert not any(p["codebook"].startswith("fitq") for p in fused_live.values())
+
+
+@pytest.mark.parametrize("families", [
+    ("step5", "hy4", "ernie55f", "qwen4moe"),
+    ("kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe"),
+])
+def test_wide_rotation_programs_get_no_live_twin_in_a_build_of_several_families(monkeypatch, families):
+    """The families share one worklist, and a family's live twins are picked from it by width and op alone. Qwen4 MoE's
+    wide inputs (exact-row graphs only) must add nothing to the twins of the families built beside it."""
+    def worklist(wide):
+        with _isolated_aot_env(monkeypatch, dense_fitq=True, fused_fitq=True, fitq_a8=True, wide=wide) as (aot, live):
+            work = [("dense_trellis_k6", *item) for item in aot.programs(families=families, input_dtype="bf16")]
+            geometries = ("dense_trellis_k6", "step5", "step52", "muse", "muse2", "ernie55f", "inkling2", "hy4", "hy42", "hy4f", "hy4f2")
+            live.append_live_programs(work, _cmake_live_row_families(), live.LiveExportContext(
+                geometries=geometries, decode_rows=64, prefill_rows=4096, max_context=1 << 20, context_split="off",
+                kv_caches={}, dense_families=families, glmf_wide_decode_rows=128, geometry_context=lambda _name, cap: cap,
+                page_rows=64, args=types.SimpleNamespace(context_split_only=False, p3c_k3_kv=False),
+                props=types.SimpleNamespace(major=12, minor=0)))
+            return {f"{family}_{suffix}": params for family, suffix, _op, params, _ in work}
+
+    plain, wide = worklist(False), worklist(True)
+    added = set(wide) - set(plain)
+    assert "dense_trellis_k6_trellis_input_k2048_r2048_bf16" in added
+    assert any(name.endswith("_live") for name in plain), "the scope builds live twins"
+    assert not [name for name in added if name.endswith("_live") or wide[name].get("live_rows")]
+    assert all(wide[name].get("rotation") == 2048 for name in added)
+    assert {name: wide[name] for name in plain} == plain
 
 
 @pytest.mark.parametrize(
