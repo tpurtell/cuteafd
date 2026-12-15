@@ -36,7 +36,8 @@ KDA, MLA = "linear_attention", "deepseek_sparse_attention"
 MTP_NATIVE = ("enorm", "hnorm", "eh_proj")     # the MTP input envelope: read by the head unit, never quantized
 GROUP_SIZE = 16                                # experts per read unit: orchestration, not numerics
 CHUNK_ROWS = 2048
-QUERY_BLOCK = 2048                             # sparse-attention queries per vendor call on a longer record
+QUERY_BLOCK = 2048                             # sparse-attention queries per vendor call on a longer record; fixed, as
+                                               # which of two pools with tied scores is selected can depend on it
 PROBE_TOKENS = 256
 PROBES = 6
 WITNESS_BUDGETS = 4                            # the long probe's length, in indexer budgets (index_topk)
@@ -245,7 +246,7 @@ class Adapter:
 
     def __init__(self, source, prompts, *, core_widths=(8, 6), expert_bits=4, units=None):
         """``prompts`` are the calibration token rows in corpus order; ``units`` restricts the pass
-        (a pilot's leading layers, or the preflight's representative ones)."""
+        (a pilot's leading layers)."""
         self.source, self.inventory = source, source.inventory()
         self.document = json.loads((source.snapshot / "config.json").read_text())
         text = self.config = self.document["text_config"]
@@ -622,10 +623,15 @@ class Adapter:
         config["text_config"]["quantization_config"] = dict(declaration)
         return config
 
-    # Reference-forward preflight and held-out probes.
+    # The layer probe's vendor forward and the held-out records.
+    @property
+    def reference_tokens(self):
+        """Past the DSA budget several times, so that the indexer drops most earlier pools and the query blocks are
+        held to the vendor's one-call forward."""
+        return max(self.config["index_topk"] + self.config["index_kpool"], WITNESS_BUDGETS * self.config["index_topk"])
+
     def probes(self, records):
-        """Real held-out prompt tails; one is past the DSA budget, up to WITNESS_BUDGETS times, so that the indexer
-        drops most earlier pools and the query blocks are held to the vendor's one-call forward (``reference``)."""
+        """Real held-out prompt tails; one is past the DSA budget, up to ``reference_tokens``."""
         cutoff = self.config["index_topk"] + self.config["index_kpool"]
         rows = [torch.tensor(record["input_ids"][-PROBE_TOKENS:]) for record in records[:PROBES]]
         witness = next((record["input_ids"] for record in records if len(record["input_ids"]) >= cutoff), None)
@@ -633,17 +639,13 @@ class Adapter:
             witness = _joined_windows(records, cutoff)
         if witness is None:
             raise ValueError(f"no held-out record reaches the {cutoff}-token DSA witness length")
-        return [*rows, torch.tensor(witness[-max(cutoff, WITNESS_BUDGETS * self.config["index_topk"]):])]
+        return [*rows, torch.tensor(witness[-self.reference_tokens:])]
 
-    def preflight_units(self):
-        """The shortest causal prefix that reaches every block kind, then the head and MTP."""
-        kinds, last = set(), 0
-        for index in range(self.layers):
-            kind = (self.kinds[index], self.mlps[index])
-            if kind not in kinds:
-                kinds.add(kind)
-                last = index
-        return ["embed", *[self._unit(i) for i in range(last + 1)], "head", self._unit(self.layers)]
+    def kind(self, unit):
+        if unit in ("embed", "head"):
+            return None if unit == "embed" else "head"
+        index = self._index(unit)
+        return "mtp" if index == self.layers else f"{self.kinds[index]}, {self.mlps[index]}"
 
     def exact(self, unit):
         """Dense layers and the MTP envelope must equal the vendor forward bit for bit. A routed

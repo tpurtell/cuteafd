@@ -696,7 +696,7 @@ class CausalPass:
     source weights, the routed sum is replayed from the source experts and the next boundary is
     the source forward. No encode feeds back into the pass, so one pass calibrates every output:
     each Hessian is accumulated once and encoded once per codebook. With no outputs the pass is
-    the source forward alone (the preflight): no Hessian is accumulated and nothing is encoded.
+    the source forward alone: no Hessian is accumulated and nothing is encoded.
 
     ``held_out`` (``(calibration records, row stride)``) marks the adapter's records after the first ones as held out:
     they are replayed, but enter no Hessian and no expert's selection, and every stride-th of their core input rows
@@ -704,10 +704,13 @@ class CausalPass:
 
     ``reply_ref`` (a ``reply_ref.LayerSums``) takes each routed decoder layer's ``DownInputMean``, accumulated as the
     experts are replayed and saved before the layer seals.
+
+    ``carried`` (a ``heldout.Carried``) takes held-out records of its own through every unit beside the pass: its
+    forwards, banks and expert chunks hold no calibration row.
     """
 
     def __init__(self, adapter, prefetcher, journal, outputs, *, contract, profile, device,
-                 workers=None, cache=None, witness=False, hooks=None, held_out=None, reply_ref=None):
+                 workers=None, cache=None, witness=False, hooks=None, held_out=None, reply_ref=None, carried=None):
         self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
         self.outputs = tuple(outputs)
         names = [output.key for output in self.outputs]
@@ -733,7 +736,7 @@ class CausalPass:
             raise ValueError("a codebook that chooses its core input scales needs held-out records")
         if held_out is not None and cache is not None:
             raise ValueError("the Hessian cache holds no held-out rows")
-        self.held_out, self.reply_ref = held_out, reply_ref
+        self.held_out, self.reply_ref, self.carried = held_out, reply_ref, carried
         self.contract, self.profile = contract, profile
         self.device = torch.device(device)
         self.workers = profile.workers if workers is None else workers
@@ -769,44 +772,15 @@ class CausalPass:
     def _record(self, evidence, codec, name, tensors):
         evidence["modules"][f"{codec}:{name}"] = self.journal.packed(f"{codec}:{name}", tensors)
 
-    @torch.inference_mode()
-    def unit(self, unit):
-        journal, adapter = self.journal, self.adapter
-        timing = journal.begin_unit_timing()
-        plan = adapter.read_plan(unit)
-        natives = [read for read in plan[1:] if read.native]
-        groups = [read for read in plan[1:] if not read.native]
-        evidence = dict(hessians={}, modules={}, prefetch={})
-        context = UnitContext(unit, self.device,
-                              (lambda *keys, start=0: journal.edge().records(*keys, start=start, device=self.device)),
-                              lambda name: journal.scratch(unit, name),
-                              hessian=self._accumulator if self.outputs else None)
-        timing.mark("prepare_ns")
-        journal.progress(phase="core", unit=unit, groups_done=0, groups=len(groups))
-        timing.mark("core_progress_ns")
-        module = None
-        if plan:
-            lease = self.prefetcher.take(plan[0].id)
-            for output in self.outputs:
-                output.sink.original(unit, lease)
-            module = adapter.build(unit, lease.tensors, context)
-            lease.release(after=h2d_event(self.device))
-        for read in natives:
-            # Native tensors too large for the core lease (an embedding table): written as they
-            # are, and shown to the adapter once for whatever its arithmetic needs of them.
-            lease = self.prefetcher.take(read.id)
-            for output in self.outputs:
-                output.sink.original(unit, lease)
-            adapter.gather(module, lease.tensors, context)
-            lease.release(after=h2d_event(self.device))
-        timing.mark("load_ns")
+    def captures(self, module, context, evidence):
+        """Run the unit's core forward: ``CoreEncodes``'s captures, each ``(modules, raw Hessian, widths, held-out rows)``."""
         captures = []
-        for capture in adapter.stages(module, context):
+        for capture in self.adapter.stages(module, context):
             if not self.outputs:
                 continue
             names = list(capture.modules)
             width = next(iter(capture.modules.values())).shape[1]
-            key = journal.upstream_key("+".join(names))
+            key = self.journal.upstream_key("+".join(names))
             raw = self.cache.get(key, width, self.device) if self.cache else None
             rows = None
             if raw is None:
@@ -827,8 +801,52 @@ class CausalPass:
                 evidence["hessians"]["+".join(names)] = hessian_witness(raw)
             captures.append((capture.modules, raw, tuple(capture.widths), rows))
             del capture, raw, rows
-        timing.mark("capture_ns")
+        return captures
+
+    @torch.inference_mode()
+    def unit(self, unit):
+        journal, adapter = self.journal, self.adapter
+        timing = journal.begin_unit_timing()
+        plan = adapter.read_plan(unit)
+        natives = [read for read in plan[1:] if read.native]
+        groups = [read for read in plan[1:] if not read.native]
+        evidence = dict(hessians={}, modules={}, prefetch={})
+        context = UnitContext(unit, self.device,
+                              (lambda *keys, start=0: journal.edge().records(*keys, start=start, device=self.device)),
+                              lambda name: journal.scratch(unit, name),
+                              hessian=self._accumulator if self.outputs else None)
+        timing.mark("prepare_ns")
+        journal.progress(phase="core", unit=unit, groups_done=0, groups=len(groups))
+        timing.mark("core_progress_ns")
+        module = None
+        beside = None if self.carried is None else self.carried.begin(unit)
+        if plan:
+            lease = self.prefetcher.take(plan[0].id)
+            for output in self.outputs:
+                output.sink.original(unit, lease)
+            module = adapter.build(unit, lease.tensors, context)
+            if beside is not None:
+                beside.build(lease.tensors)
+            lease.release(after=h2d_event(self.device))
+        for read in natives:
+            # Native tensors too large for the core lease (an embedding table): written as they
+            # are, and shown to the adapter once for whatever its arithmetic needs of them.
+            lease = self.prefetcher.take(read.id)
+            for output in self.outputs:
+                output.sink.original(unit, lease)
+            adapter.gather(module, lease.tensors, context)
+            if beside is not None:
+                beside.gather(lease.tensors)
+            lease.release(after=h2d_event(self.device))
+        timing.mark("load_ns")
+        captures = self.captures(module, context, evidence)
         spec = adapter.expert_groups(unit)
+        if beside is not None:
+            beside.dense()
+            if spec is None:
+                self.carried.finish(beside)
+                beside = None
+        timing.mark("capture_ns")
         routed = None if spec is None else dict(tokens=adapter.tokens(unit), width=spec.width, top_k=spec.top_k,
                                                 input_dtype=spec.input_dtype)
         # Every core encode of the unit at once (longest first, two streams), running while the routes and
@@ -914,11 +932,14 @@ class CausalPass:
             encoding.fit_groups(bank, spec, math, groups, self.prefetcher, codecs=self.targets,
                                 contract=self.contract, workers=self.workers, commit=commit, reducer=reducer,
                                 witness=self.witness, device=self.device,
-                                progress=progress, original=original, means=means)
+                                progress=progress, original=original, means=means, beside=beside)
             journal.progress(phase="replay")
             combined = reducer.finish()
             if means is not None:
                 evidence["reply_ref"] = self.reply_ref.save(unit, means)
+            if beside is not None:
+                self.carried.finish(beside)
+                beside = None
         edge = journal.next_edge(unit)
         state = xxhash.xxh3_128()
         for record in adapter.finish(module, context, combined, bank):
@@ -936,6 +957,8 @@ class CausalPass:
         journal.progress(phase="seal")
         self._hook("seal", unit=unit)
         journal.seal(unit, evidence)
+        if self.carried is not None:
+            self.carried.sealed(unit)
         if self.cache:
             self.cache.clear()
         journal.event("unit", unit=unit, prefetch=stats)

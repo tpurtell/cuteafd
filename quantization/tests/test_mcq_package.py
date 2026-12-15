@@ -20,7 +20,7 @@ from safetensors import safe_open
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mcq import calibrate, cli, encode, journal as journaling, naming, source as sourcing, verify, writer
-from mcq.adapters import Module, glm5_flash
+from mcq.adapters import Module, first_units, glm5_flash
 import file_layout
 import mc_package
 import mcq_glm5_flash_tiny as tiny
@@ -47,7 +47,6 @@ def reference(snapshot, tmp_path_factory):
     recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, output))
     with pytest.MonkeyPatch.context() as patch:
         tiny.prepare(root, patch.setattr)
-        cli.preflight(recipe, root, device="cpu")
         result = cli.run(recipe, root, device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
     assert result["status"] == "complete" and result["output"] == str(output) and list(result["packages"]) == [NAME]
     assert sorted(path.name for path in output.iterdir()) == [NAME]
@@ -233,7 +232,6 @@ def test_no_weight_byte_is_hashed_with_sha256(reference, snapshot, tmp_path, mon
     monkeypatch.setattr(hashlib, "sha256", Tracked)
     tiny.prepare(tmp_path / "root", monkeypatch.setattr)
     other = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output"))
-    cli.preflight(other, tmp_path / "root", device="cpu")
     cli.run(other, tmp_path / "root", device="cpu", workers=2, budgets=tiny.BUDGETS)
     metadata = {name for view in VIEW_FILES.values() for name in view[:3]}
     sidecar = (output / SIDECAR).stat().st_size
@@ -593,8 +591,8 @@ def test_verify_measures_heldout_bars_and_checks_the_package_on_all_four_views(r
     assert (report["codebook"], report["repo"], report["output"]) == ("mul1", f"{naming.ORGANIZATION}/{NAME}", str(output))
     adapter, plan = adapter_and_plan(snapshot)
     measured = {(row["module"], row["bits"]) for row in report["heldout"]}
-    core = {(m.name, bits) for m in plan.modules.values() if not m.expert for bits in m.bits}
-    assert core <= measured and len(report["heldout"]) == len(core) + 3 * 3      # one expert in each routed layer
+    core = {(m.name, bits) for unit in first_units(adapter) for m in adapter.modules(unit) if not m.expert for bits in m.bits}
+    assert core <= measured and len(report["heldout"]) == len(core) + 3 * 3      # one expert in each routed kind
     for row in report["heldout"]:
         assert 0 < row["heldout_nmse"] <= row["heldout_bar"] == encode.ERROR_BARS[row["bits"]]
         assert row["heldout_rows"] > 0
@@ -661,18 +659,8 @@ def test_verify_fails_closed_on_changed_bytes(reference, snapshot, tmp_path, stu
     changed = copy("packed")
     entry = plan.entries["k8-compact", "model.language_model.layers.0.self_attn.v_proj.trellis"]
     corrupt(changed / entry.file, entry.offset, entry.nbytes // 2)
-    probes = [torch.as_tensor(ids) for ids in adapter.probes(tiny.records(root, recipe, "heldout")[0])]
-    probe = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), probes, units=adapter.preflight_units())
     with pytest.raises(ValueError, match="v_proj K8 held-out NMSE .* exceeds 0.0001"):
-        verify.heldout(probe, plan, encode.ForkCodec("mul1"), changed, root, device="cpu")
-    # A package's own scratch: another package's verification scratch beside it is left alone.
-    other = root / "verify" / "other-package" / "prefetch"
-    other.mkdir(parents=True)
-    (other / "kept").write_bytes(b"")
-    assert verify.heldout(probe, plan, encode.ForkCodec("mul1"), output, root, device="cpu",
-                          scratch=root / "verify" / "this-package")
-    assert (other / "kept").exists() and not (root / "verify" / "this-package").exists()
-    shutil.rmtree(root / "verify")
+        verify.heldout(adapter, plan, encode.ForkCodec("mul1"), changed, root / "heldout", device="cpu")
     # The golden decode compares the plugin with the engine reference on real tiles.
     module = plan.modules["model.language_model.layers.0.self_attn.q_proj"]
     broken = Decode("mul1")
@@ -717,20 +705,20 @@ def test_recipe_is_exactly_the_documented_fields(snapshot, tmp_path):
 def test_every_command_resolves_a_bare_cuda_to_an_indexed_device(tmp_path, monkeypatch, given, used):
     """``torch.cuda.set_device`` refuses a device without an index, long after the run took the GPU. Every command caps
     that device's memory before anything else."""
-    from mcq import adapters, preflight
+    from mcq import probe
     seen = []
     recipe = SimpleNamespace(output=tmp_path / "out", adapter="x", contract=lambda: SimpleNamespace(host_class="rtx"))
     monkeypatch.setattr(cli, "_run", lambda recipe, root, device, *rest: seen.append(device))
     monkeypatch.setattr(cli, "_verify", lambda recipe, root, device, *rest: seen.append(device))
-    monkeypatch.setattr(preflight, "run", lambda *args, device, **rest: seen.append(device))
-    adapter = SimpleNamespace(probes=lambda records: [])
-    monkeypatch.setattr(adapters, "load", lambda name: lambda *args, **options: adapter)
-    for name, value in (("_source", None), ("_records", ([], None)), ("_options", {}), ("_identity", {}), ("_pilot", None)):
+    monkeypatch.setattr(probe, "run", lambda *args, device, **rest: seen.append(device))
+    adapter = SimpleNamespace(audit=dict, units=lambda: ["embed"], read_plan=lambda unit: [], prompts=[])
+    for name, value in (("_source", None), ("_pass", (None, None, [], {}, None, adapter)), ("_identity", {}),
+                        ("_options", {}), ("_admit_memory", None)):
         monkeypatch.setattr(cli, name, lambda *args, value=value, **options: value)
     monkeypatch.setattr(cli.profiles, "limit_gpu", lambda device, share: seen.append((str(device), share)))
     cli.run(recipe, tmp_path, device=given)
     cli.verify(recipe, tmp_path, device=given, gpu_share=.5)
-    cli.preflight(recipe, tmp_path, device=given)
+    cli.probe(recipe, tmp_path, device=given)
     assert seen[::2] == [(used, .80), (used, .5), (used, .80)] and list(map(str, seen[1::2])) == [used] * 3
 
 
@@ -740,7 +728,6 @@ def test_the_gpu_memory_limit_is_in_the_provenance_and_not_in_the_identity(refer
     root, output = tmp_path / "root", tmp_path / "output"
     recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output))
     tiny.prepare(root, monkeypatch.setattr)
-    cli.preflight(recipe, root, device="cpu", layers=1)
     cli.run(recipe, root, device="cpu", layers=1, budgets=tiny.BUDGETS)
     run = json.loads((root / "run.json").read_text())
     assert run["provenance"]["gpu_memory"] == limit
@@ -748,17 +735,15 @@ def test_the_gpu_memory_limit_is_in_the_provenance_and_not_in_the_identity(refer
     assert "gpu_memory" not in json.loads((reference[1] / "run.json").read_text())["provenance"]     # no GPU
 
 
-def test_run_needs_a_preflight_admission_and_the_same_identity(reference, snapshot, tmp_path, monkeypatch):
+def test_run_needs_an_admission_and_the_same_identity(reference, snapshot, tmp_path, monkeypatch):
     import shutil
     root, output = tmp_path / "root", tmp_path / "output"
     recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output))
     tiny.prepare(root, monkeypatch.setattr)
-    with pytest.raises(ValueError, match="passed reference-forward preflight"):
-        cli.run(recipe, root, device="cpu", budgets=tiny.BUDGETS)
-    cli.preflight(recipe, root, device="cpu")
     shutil.copytree(root, tmp_path / "pilot")
     with pytest.raises(MemoryError, match="unified RAM cannot admit"):
         cli.run(recipe, root, device="cpu", budgets=dict(tiny.BUDGETS, mem_available=(10 << 30) + (1 << 20)))
+    assert not (root / "probe.json").exists() and not (root / "probe").exists()      # refused before the probe allocates
     with pytest.raises(OSError, match="cannot hold"):
         cli.run(recipe, root, device="cpu", budgets=dict(tiny.BUDGETS, disk_free=1 << 20))
     assert not any(output.rglob("*.safetensors"))
@@ -775,14 +760,18 @@ def test_run_needs_a_preflight_admission_and_the_same_identity(reference, snapsh
     assert evidence["frontier"] and len(evidence["hessians"]) == 4 and len(evidence["modules"]) == 7
     report = cli.verify(recipe, root, device="cpu", layers=2)
     assert report["status"] == "pilot-passed" and "package" not in report
-    assert {row["module"].split(".")[3] for row in report["heldout"]} == {"0", "1"}
-    # The same root with another unit list is a different journal identity; another recipe does
-    # not get past the preflight receipt.
+    assert {row["module"].split(".")[3] for row in report["heldout"]} == {"0"}         # one kind so far
+    # The same root with another unit list, or another recipe, is a different journal identity.
     with pytest.raises(journaling.IdentityMismatch):
         cli.run(recipe, root, device="cpu", budgets=tiny.BUDGETS)
     other = cli.Recipe.load(tiny.write_recipe(tmp_path / "other.toml", snapshot, output, minimum=128))
-    with pytest.raises(ValueError, match="preflight of the same source, recipe"):
+    with pytest.raises(journaling.IdentityMismatch):
         cli.run(other, root, device="cpu", layers=2, budgets=tiny.BUDGETS)
+    for layers in (None, 1):
+        with pytest.raises(ValueError, match="needs a finished run of the same source"):
+            cli.verify(recipe, root, device="cpu", layers=layers)
+    with pytest.raises(ValueError, match="needs a finished run of the same source"):
+        cli.verify(other, root, device="cpu", layers=2)
 
 
 def test_command_line_reads_one_recipe_and_prints_one_json_result(reference, snapshot, tmp_path, stubs, capsys,
@@ -802,53 +791,45 @@ def test_command_line_reads_one_recipe_and_prints_one_json_result(reference, sna
         cli.main(["publish", "--recipe", str(recipe), "--root", str(tmp_path / "root")])
 
 
-def test_a_preflight_receipt_binds_recipe_contract_pins_corpus_and_code(reference, snapshot, tmp_path, monkeypatch):
-    """Reusing a run root after any numeric input changed needs a new preflight (run and verify)."""
+def test_a_probe_receipt_binds_recipe_contract_pins_corpus_code_and_card(reference, snapshot, tmp_path, monkeypatch):
+    """A run takes the receipt in its root when it belongs to the same numbers on the same card, else it probes."""
     import shutil
+    from mcq import probe
     _, reference_root, _, _ = reference
-    root, output = tmp_path / "root", tmp_path / "output"
+    root, output, runs = tmp_path / "root", tmp_path / "output", []
     tiny.prepare(root, monkeypatch.setattr)
-    shutil.copy(reference_root / "preflight.json", root / "preflight.json")
-    shutil.copytree(reference_root / "heldout", root / "heldout")
+    shutil.copy(reference_root / "probe.json", root / "probe.json")
+    monkeypatch.setattr(probe, "run", lambda *args, binding, **options: runs.append(binding))
     recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output))
-    receipt = json.loads((root / "preflight.json").read_text())
-    assert len(receipt["binding"]) == 32 and receipt["source"]
-    go = lambda recipe=recipe: cli.run(recipe, root, device="cpu", layers=1, budgets=tiny.BUDGETS)
-    refused = "needs a passed reference-forward preflight of the same source, recipe"
-    # The recipe's contract, widths and codebook.
+
+    def probes(recipe=recipe, **options):
+        runs.clear()
+        cli.probe(recipe, root, device="cpu", budgets=tiny.BUDGETS, **options)
+        return len(runs)
+    assert probes() == 0
+    # The recipe's contract, widths and codebook, and the worker count.
     for change in (dict(minimum=128), dict(codebook="mcg")):
-        other = cli.Recipe.load(tiny.write_recipe(tmp_path / "other.toml", snapshot, output, **change))
-        with pytest.raises(ValueError, match=refused):
-            go(other)
-    text = (tmp_path / "recipe.toml").read_text()
-    (tmp_path / "other.toml").write_text(text.replace("[8, 6]", "[8]"))
-    with pytest.raises(ValueError, match=refused):
-        go(cli.Recipe.load(tmp_path / "other.toml"))
-    # The fork pin, the adapter's vendor pin, a numeric source file and the corpus.
-    with monkeypatch.context() as patch:
-        patch.setattr(cli_fork(), "pin", lambda: dict(revision="other", source_tree_sha256="0"))
-        with pytest.raises(ValueError, match=refused):
-            go()
-    with monkeypatch.context() as patch:
-        patch.setattr(glm5_flash.Adapter, "pins", lambda self: dict(transformers=dict(revision="other")))
-        with pytest.raises(ValueError, match=refused):
-            go()
-    with monkeypatch.context() as patch:
-        digest = journaling.file_digest
-        patch.setattr(journaling, "file_digest",
-                      lambda path: "0" * 32 if Path(path).name == "modeling_glm5_next.py" else digest(path))
-        with pytest.raises(ValueError, match=refused):
-            go()
+        assert probes(cli.Recipe.load(tiny.write_recipe(tmp_path / "other.toml", snapshot, output, **change))) == 1
+    (tmp_path / "other.toml").write_text((tmp_path / "recipe.toml").read_text().replace("[8, 6]", "[8]"))
+    assert probes(cli.Recipe.load(tmp_path / "other.toml")) == 1 and probes(workers=3) == 1
+    # The fork pin, the adapter's vendor pin, a numeric source file, the corpus and the card.
+    digest = journaling.file_digest
+    for target, name, value in (
+            (cli_fork(), "pin", lambda: dict(revision="other", source_tree_sha256="0")),
+            (glm5_flash.Adapter, "pins", lambda self: dict(transformers=dict(revision="other"))),
+            (journaling, "file_digest",
+             lambda path: "0" * 32 if Path(path).name == "modeling_glm5_next.py" else digest(path)),
+            (cli.profiles, "limit_gpu", lambda device, share: dict(cap_bytes=1))):
+        with monkeypatch.context() as patch:
+            patch.setattr(target, name, value)
+            assert probes() == 1, name
     manifest = (root / "corpus/manifest.json").read_text()
     (root / "corpus/manifest.json").write_text(manifest.replace("agentic", "agentic2"))
-    with pytest.raises(ValueError, match=refused):
-        go()
-    with pytest.raises(ValueError, match=refused):
-        cli.verify(recipe, root, device="cpu", layers=1)
+    assert probes() == 1
     (root / "corpus/manifest.json").write_text(manifest)
-    assert not output.exists() or not any(output.iterdir())
-    # Unchanged, the receipt admits the run; another output path or pilot length is not a numeric input.
-    assert go()["status"] == "pilot"
+    # Another output path or pilot length is not a numeric input.
+    runs.clear()
+    assert cli.run(recipe, root, device="cpu", layers=1, budgets=tiny.BUDGETS)["status"] == "pilot" and not runs
     assert cli.verify(recipe, root, device="cpu", layers=1)["status"] == "pilot-passed"
     # The pins are in the journal identity too: a resume across a Transformers change is refused.
     identity = json.loads((root / "journal/identity.json").read_text())["identity"]

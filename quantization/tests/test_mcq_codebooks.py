@@ -141,7 +141,8 @@ def test_the_recipe_lists_its_codebooks(snapshot, tmp_path):
 # One pass, three packages, through the CLI functions.
 
 def complete(base, snapshot, codebooks, workers, refit_scales=0, input_scales=None):
-    """A complete run: (recipe, root, output parent, result, the tool record it ran under)."""
+    """A complete run: (recipe, root, output parent, result, the tool record it ran under). The probe's encodes are made
+    before it, and ``tiny.CALLS`` counts the run's alone."""
     root, output = base / "root", base / "output"
     recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, output, codebooks=list(codebooks),
                                                refit_scales=refit_scales, input_scales=input_scales))
@@ -149,7 +150,8 @@ def complete(base, snapshot, codebooks, workers, refit_scales=0, input_scales=No
         # The container sees no Git metadata of a worktree: the run records the commit it is told.
         patch.setenv("MCQ_TOOL_COMMIT", TOOL_COMMIT)
         tiny.prepare(root, patch.setattr)
-        cli.preflight(recipe, root, device="cpu")
+        cli.probe(recipe, root, device="cpu", workers=workers, budgets=tiny.BUDGETS)
+        tiny.CALLS.clear()
         result = cli.run(recipe, root, device="cpu", workers=workers, witness=True, budgets=tiny.BUDGETS)
         tool = cli.tool_commit()
     return recipe, root, output, result, tool
@@ -358,9 +360,8 @@ def test_the_recipe_names_signs_only_in_its_identity_and_takes_it_for_fitq_alone
 
 def test_a_signs_only_pass_stores_signs_everywhere_and_encodes_the_core_once(snapshot, singles, tmp_path):
     """No held-out record is replayed, the Hessians are the gated pass's, and only the core ``suh`` differ."""
-    before = collections.Counter(tiny.CALLS)
     _, root, output, _, _ = complete(tmp_path, snapshot, ("fitq",), workers=1, input_scales="signs")
-    calls = collections.Counter(tiny.CALLS) - before
+    calls = collections.Counter(tiny.CALLS)
     _, gated_root, gated_output, _, _ = singles["fitq"]
     _, plan = plan_of(snapshot, "fitq")
     core = [module for module in plan.modules.values() if not module.expert]
@@ -617,10 +618,9 @@ def refitted(snapshot, tmp_path_factory):
     """The three codebooks with the refit on, beside the same pass with it off, and the encodes each made."""
     runs = {}
     for refit_scales in (0, 2):
-        before = collections.Counter(tiny.CALLS)
         run = complete(tmp_path_factory.mktemp(f"refit{refit_scales}"), snapshot, CODEBOOKS, workers=2,
                        refit_scales=refit_scales)
-        runs[refit_scales] = run, collections.Counter(tiny.CALLS) - before
+        runs[refit_scales] = run, collections.Counter(tiny.CALLS)
     return runs
 
 

@@ -19,7 +19,7 @@ from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import adapters, calibrate, cli, encode, journal as journaling, preflight, profiles, source as sourcing, \
+from mcq import adapters, calibrate, cli, encode, journal as journaling, probe, profiles, source as sourcing, \
     verify, writer
 from mcq.adapters import Stored, glm5_flash
 from mcq.journal import tensor_bytes
@@ -313,20 +313,19 @@ class Decode(tiny.Codebook):
         return torch.from_numpy(tiles.transpose(1, 0, 2).reshape(16, 128).astype(dtype))
 
 
-def test_preflight_and_the_cli_run_and_verify_through_native_units(snapshot, tmp_path, monkeypatch):
-    """Preflight (both forwards), the pass and held-out verify all
-    take the native units; the package checks pass."""
+def test_the_probe_and_the_cli_run_and_verify_through_native_units(snapshot, tmp_path, monkeypatch):
+    """The probe (both forwards), the pass and its held-out records all take the native units; the package checks pass."""
     tiny.prepare(tmp_path / "root", monkeypatch.setattr)
     monkeypatch.setattr(adapters, "load", lambda name: NativeTable)
     source = sourcing.SnapshotSource(snapshot)
-    probes = tiny.prompts(tiny.HELDOUT, seed=8)
-    report = preflight.run(NativeTable, source, probes, tmp_path / "preflight", device="cpu")
-    baseline = preflight.run(glm5_flash.Adapter, source, probes, tmp_path / "baseline", device="cpu")
-    assert report["status"] == "passed" and report["checks"] == baseline["checks"]
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=1)
+    checks = [[row["arithmetic"] for row in probe.run(
+        adapter, source, tiny.prompts(), tmp_path / adapter.__module__, outputs=(), contract=contract,
+        profile=profiles.profile("gb10"), device="cpu", workers=1)["kinds"]] for adapter in (NativeTable, glm5_flash.Adapter)]
+    assert len(checks[0]) == 5 and checks[0] == checks[1]
     root = tmp_path / "root"
     recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output",
                                                codebooks=["mul1", "fitq"]))
-    cli.preflight(recipe, root, device="cpu")
     result = cli.run(recipe, root, device="cpu", workers=2, budgets=tiny.BUDGETS)
     assert result["status"] == "complete" and len(result["packages"]) == 2
     adapter = NativeTable(source, [])

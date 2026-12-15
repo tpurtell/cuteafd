@@ -1,4 +1,4 @@
-"""``python -m quantization.mcq {audit,corpus,preflight,run,verify} --recipe RECIPE --root RUN_ROOT``
+"""``python -m quantization.mcq {audit,corpus,probe,run,verify} --recipe RECIPE --root RUN_ROOT``
 and ``python -m quantization.mcq publish OUTPUT --repo ORG/NAME --baseline FILE --root RUN_ROOT/packages/NAME [--dry-run]``
 and ``python -m quantization.mcq postpublish-inputs --root RUN_ROOT/packages/NAME`` (the packet and the token-free Hub audit
 that ``mc_postpublish.py stage`` takes; see ``postpublish_inputs.py``)
@@ -11,13 +11,13 @@ experts in EXL3, the source's core kept byte for byte, no MC views); any other
 list makes MC packages with one compact view per width. Calibration runs on the
 original model's activations (``calibrate.ACTIVATIONS``), so one pass writes one
 package per codebook, each in ``output/<name>`` (``naming.package_name``). The run root holds this
-run's journal, prefetch scratch, prepared corpus, preflight boundaries and receipts; it is
+run's journal, prefetch scratch, prepared corpus, saved held-out inputs and receipts; it is
 orchestration. Each package's verification and publication receipts live under
 ``RUN_ROOT/packages/<name>`` (the ``--root`` of ``publish`` and ``postpublish-inputs``).
 
-Order: ``corpus`` (render the panel), ``audit``, ``preflight`` (reference
-forward), ``run`` (``--layers N`` for a pilot over the leading layers), then
-``verify --codebook NAME`` per package. Publishing (``publish``; its environment and run recipe are in ``publish.py``) is a separate step after a verification whose package checks all passed (the loader check is optional).
+Order: ``corpus`` (render the panel), ``audit``, ``run`` (``--layers N`` for a pilot over the leading
+layers), then ``verify --codebook NAME`` per package. A run starts with the layer probe (``probe.py``; the
+``probe`` command does it alone) unless the run root holds its receipt. Publishing (``publish``; its environment and run recipe are in ``publish.py``) is a separate step after a verification whose package checks all passed (the loader check is optional).
 """
 from __future__ import annotations
 
@@ -311,24 +311,6 @@ def _identity(recipe, root, source, adapter, **scope):
         contract=recipe.contract().identity())
 
 
-def _require_preflight(root, binding, units, scope):
-    """The receipt and the held-out boundaries beside it belong to exactly this recipe, contract,
-    corpus and code; a run root reused after any of them changed needs a new preflight. ``units``
-    are the representative units this pass needs and ``scope`` every unit it runs: a receipt made
-    for a pilot admits that pilot's units only (the pilot itself or a shorter one), whatever
-    representative prefix the two share."""
-    path = Path(root) / "preflight.json"
-    receipt = json.loads(path.read_text()) if path.exists() else {}
-    if receipt.get("status") != "passed" or receipt.get("binding") != binding:
-        raise ValueError("this needs a passed reference-forward preflight of the same source, recipe, "
-                         "numerics contract, pins and corpus in the run root")
-    made_for = receipt.get("scope")
-    missing = [unit for unit in units if unit not in receipt.get("units", [])]
-    missing += [] if made_for is None else [unit for unit in scope if unit not in made_for]
-    if missing:
-        raise ValueError(f"the preflight in the run root was scoped to a shorter pass: it lacks {missing[:4]}")
-
-
 def corpus(recipe, root, panel):
     """Render the pinned panel with the checkpoint's own tokenizer into ``root/corpus``."""
     from . import adapters
@@ -381,19 +363,55 @@ def _indexed(device):
     return "cuda:0" if str(device) == "cuda" else device
 
 
-def preflight(recipe, root, *, device, layers=None, gpu_share=profiles.GPU_SHARE):
-    """``layers`` scopes the preflight to a pilot's units, for an adapter that bounds it (see
-    ``preflight.run``); the receipt then admits that pilot only."""
+def _pass(recipe, root, source, scope):
+    """What a run holds: the calibration rows and manifest, the packages with one codec per codebook (those with and
+    without the refit share it), the held-out rows a codebook needs beside the calibration ones with
+    ``CausalPass``'s ``held_out``, and the adapter over all of them."""
     import torch
-    from . import adapters, journal as journaling, preflight as preflighting
-    profiles.limit_gpu(_indexed(device), gpu_share)
-    adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
-    records, _ = _records(root, recipe, "heldout")
-    adapter = adapter_class(source, [], **_options(recipe))
-    return preflighting.run(adapter_class, source, [torch.as_tensor(ids) for ids in adapter.probes(records)], root,
-                            device=_indexed(device), host_class=recipe.contract().host_class,
-                            binding=journaling.digest(_identity(recipe, root, source, adapter)),
-                            scope=_pilot(adapter_class, source, recipe, layers), **_options(recipe))
+    from . import adapters
+    adapter_class = adapters.load(recipe.adapter)
+    records, manifest = _records(root, recipe, "calibration")
+    rows = packages(recipe, source, root)
+    codecs = {row.codebook: row.codec(recipe.refit_scales) for row in rows}
+    extra, held_out = _held_out(codecs.values(), recipe, root, records)
+    adapter = adapter_class(source, [torch.tensor(row["input_ids"]) for row in (*records, *extra)], units=scope,
+                            **_options(recipe))
+    return records, manifest, rows, codecs, held_out, adapter
+
+
+def _outputs(recipe, rows, codecs, sinks):
+    from . import calibrate
+    return [calibrate.Output(codecs[row.codebook], sinks.get(row.name), expert_bits=row.expert_bits,
+                             name=_output_key(recipe, row), scales={None: None, False: "plain", True: "refit"}[row.refit])
+            for row in rows]
+
+
+def probe(recipe, root, *, device, workers=None, budgets=None, gpu_share=profiles.GPU_SHARE):
+    """The layer probe alone, for every layer kind of the checkpoint; ``run`` then finds its receipt."""
+    gpu_memory, source = profiles.limit_gpu(_indexed(device), gpu_share), _source(recipe)
+    _, _, rows, codecs, held_out, adapter = _pass(recipe, root, source, None)
+    adapter.audit()
+    return _probe(recipe, Path(root).resolve(), _indexed(device), workers, budgets, gpu_memory, source, rows, codecs,
+                  held_out, adapter)
+
+
+def _probe(recipe, root, device, workers, budgets, gpu_memory, source, rows, codecs, held_out, adapter):
+    """The receipt in the run root when it belongs to this source, recipe, contract, corpus, code, worker count and card;
+    else the working set admitted from its calculation, then the probe."""
+    from . import journal as journaling, probe as probing
+    contract = recipe.contract()
+    profile = profiles.profile(contract.host_class)
+    workers = profile.workers if workers is None else workers
+    binding = dict(identity=journaling.digest(_identity(recipe, root, source, adapter)), gpu_memory=gpu_memory,
+                   workers=workers)
+    path = root / probing.RECEIPT
+    receipt = json.loads(path.read_text()) if path.exists() else {}
+    if receipt.get("binding") == binding:
+        return receipt
+    _admit_memory(adapter, adapter.read_plan(adapter.units()[-1]), profile, workers, device, budgets, held_out)
+    return probing.run(type(adapter), source, adapter.prompts, root, outputs=_outputs(recipe, rows, codecs, {}),
+                       contract=contract, profile=profile, device=device, workers=workers, held_out=held_out,
+                       options=_options(recipe), binding=binding)
 
 
 def _held_out(codecs, recipe, root, calibration):
@@ -416,33 +434,43 @@ def _held_out_bytes(adapter, held_out):
                                    for unit in adapter.units())
 
 
-def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, device, budgets, held_out):
-    """Fail closed before layer 0: named memory owners and the disk peak. Budgets are injectable."""
+def _budgets(profile, device):
     import torch
+    budgets = dict(mem_available=profiles.mem_available(), container_remaining=profiles.container_remaining())
+    if profile.name == "discrete":
+        free, total = torch.cuda.mem_get_info(device)         # free of this process and of every other on the card
+        budgets["device_free"] = profiles.device_budget(
+            free, total, torch.cuda.memory_reserved(device), wsl2="microsoft" in os.uname().release.lower())
+    budgets["device_cap"] = profiles.gpu_cap(device)
+    return budgets
+
+
+def _admit_memory(adapter, read_plan, profile, workers, device, budgets, held_out):
+    """Fail closed before anything is allocated: named memory owners, from geometry. Budgets are injectable."""
     from . import source as sourcing
+    budgets = _budgets(profile, device) if budgets is None else budgets
     working = adapter.working_set(workers)
-    if budgets is None:
-        budgets = dict(mem_available=profiles.mem_available(), container_remaining=profiles.container_remaining())
-        if profile.name == "discrete":
-            free, total = torch.cuda.mem_get_info(device)
-            budgets["device_free"] = profiles.device_budget(
-                free, total, torch.cuda.memory_reserved(device), wsl2="microsoft" in os.uname().release.lower())
-        budgets["device_cap"] = profiles.gpu_cap(device)
-        budgets["disk_free"] = {str(path): shutil.disk_usage(path).free for path in (root, recipe.output)}
     # Host owners: the prefetch RAM window and what the adapter keeps on the host (e.g. gathered table rows).
     host = dict(working.get("host") or {}, **(dict(prefetch=sourcing.default_ram_window(read_plan)) if read_plan else {}))
     owners = dict(working["device"], held_out_rows=_held_out_bytes(adapter, held_out))
-    memory = profiles.admit(profile, device_owners=owners, host_owners=host,
-                            mem_available=budgets["mem_available"],
-                            container_remaining=budgets.get("container_remaining"),
-                            device_free=budgets.get("device_free"), device_cap=budgets.get("device_cap"))
-    committed = journal.committed()
+    return profiles.admit(profile, device_owners=owners, host_owners=host, mem_available=budgets["mem_available"],
+                          container_remaining=budgets.get("container_remaining"),
+                          device_free=budgets.get("device_free"), device_cap=budgets.get("device_cap"))
+
+
+def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, device, budgets, held_out):
+    """Fail closed before layer 0: the memory and the disk peak."""
+    from . import source as sourcing
+    memory = _admit_memory(adapter, read_plan, profile, workers, device, budgets, held_out)
+    free_bytes = (budgets or {}).get("disk_free") or {str(path): shutil.disk_usage(path).free
+                                                      for path in (root, recipe.output)}
+    committed, working = journal.committed(), adapter.working_set(workers)
     disk = {str(recipe.output): dict(output=sum(plan.total_bytes for plan in plans) - sum(committed.values())),
             str(root): dict(working["disk"], prefetch=sourcing.default_disk_window(read_plan))}
     if os.stat(root).st_dev == os.stat(recipe.output).st_dev:
         disk = {str(root): {**disk[str(recipe.output)], **disk[str(root)]}}
     for path, owners in disk.items():
-        free = budgets["disk_free"][path] if isinstance(budgets["disk_free"], dict) else budgets["disk_free"]
+        free = free_bytes[path] if isinstance(free_bytes, dict) else free_bytes
         if sum(owners.values()) > free:
             raise OSError(f"{path} cannot hold {sum(owners.values())} bytes (free {free}): {owners}")
     journal.event("admission", memory=memory, disk=disk)
@@ -463,7 +491,7 @@ def _output_fence(output):
     """Fence flat and named packages through journal close or verification.
 
     Lock existing directories immediately. Invalid pilots must never create
-    output, so acquire any missing locks at first access after preflight.
+    output, so acquire any missing locks at first access after the probe.
     """
     output = output.resolve()
     with ExitStack() as locks:
@@ -498,19 +526,11 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import reply_ref
     import torch
-    from . import adapters, calibrate, encode, journal as journaling, writer
+    from . import adapters, calibrate, heldout, journal as journaling, verify as verifying, writer
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
-    records, manifest = _records(root, recipe, "calibration")
     scope = _pilot(adapter_class, source, recipe, layers)
-    rows = packages(recipe, source, root)
-    # One codec per codebook: the packages with and without the refit share it.
-    codecs = {row.codebook: row.codec(recipe.refit_scales) for row in rows}
-    extra, held_out = _held_out(codecs.values(), recipe, root, records)
-    adapter = adapter_class(source, [torch.tensor(row["input_ids"]) for row in (*records, *extra)], units=scope,
-                            **_options(recipe))
-    _require_preflight(root, journaling.digest(_identity(recipe, root, source, adapter)), adapter.preflight_units(),
-                       adapter.units())
+    records, manifest, rows, codecs, held_out, adapter = _pass(recipe, root, source, scope)
     adapter.audit()
     contract = recipe.contract()
     profile = profiles.profile(contract.host_class)
@@ -539,15 +559,25 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                  for group in adapter.read_plan(unit)]
     workers = profile.workers if workers is None else workers
     watchdog = None
+    # A few held-out records travel beside the pass, in forwards of their own.
+    probes = [torch.as_tensor(ids) for ids in adapter.probes(_records(root, recipe, "heldout")[0])]
+    carried = heldout.Carried(adapter_class(source, probes, units=scope, **_options(recipe)), journal, root / "heldout",
+                              device)
 
     def seal(unit):
         for sink in sinks.values():
             sink.seal(unit)
+        if unit in carried.first:
+            # A miss ends the run with the unit still open.
+            journal.event("heldout", unit=unit, rows={
+                row.name: verifying.heldout(adapter, plans[row.name], codecs[row.codebook], row.output, root / "heldout",
+                                            device=device, units=[unit]) for row in rows})
 
     try:
         if sums is not None:
             sums.check(journal)
         if read_plan:
+            _probe(recipe, root, device, workers, budgets, gpu_memory, source, rows, codecs, held_out, adapter)
             _admit(journal, adapter, list(plans.values()), read_plan, profile, workers, recipe, root, device,
                    budgets, held_out)
             watchdog = journaling.Watchdog(
@@ -555,14 +585,10 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                                            print(f"mcq: no progress in {progress}", file=sys.stderr, flush=True)),
                 lambda progress: (journal.event("stop", **progress), _thread.interrupt_main()))
             with source.open(read_plan, root / "prefetch", pin=profile.pin) as prefetcher:
-                calibrate.CausalPass(adapter, prefetcher, journal,
-                                     [calibrate.Output(codecs[row.codebook], sinks[row.name],
-                                                       expert_bits=row.expert_bits, name=_output_key(recipe, row),
-                                                       scales={None: None, False: "plain", True: "refit"}[row.refit])
-                                      for row in rows],
+                calibrate.CausalPass(adapter, prefetcher, journal, _outputs(recipe, rows, codecs, sinks),
                                      contract=contract, profile=profile, device=device, workers=workers,
                                      witness=witness, hooks=dict(hooks or {}, seal=seal), held_out=held_out,
-                                     reply_ref=sums).run()
+                                     reply_ref=sums, carried=carried).run()
         result = dict(status="pilot", units=journal.sealed, output=str(recipe.output),
                       packages={row.name: dict(codebook=row.codebook, expert_bits=row.expert_bits,
                                                output=str(row.output)) for row in rows})
@@ -593,8 +619,7 @@ def verify(recipe, root, *, device, layers=None, codebook=None, planner=None, pl
 
 
 def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exhaustive, baseline, acquire):
-    import torch
-    from . import adapters, encode, journal as journaling, verify as verifying
+    from . import adapters, journal as journaling, verify as verifying
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     package = _package(recipe, source, root, codebook)
@@ -602,18 +627,16 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
     options = _options(recipe, package.expert_bits)
     subject = adapter_class(source, [], units=_pilot(adapter_class, source, recipe, layers), **options)
     plan = _plan(recipe, subject, codec.codebook)
-    _require_preflight(root, journaling.digest(_identity(recipe, root, source, subject)), subject.preflight_units(),
-                       subject.units())
-    records, _ = _records(root, recipe, "heldout")
-    probes = [torch.as_tensor(ids) for ids in subject.probes(records)]
-    probe = adapter_class(source, probes, units=subject.preflight_units(), **options)
+    done = json.loads((root / "run.json").read_text()) if (root / "run.json").exists() else {}
+    if done.get("identity") != journaling.digest(_identity(recipe, root, source, subject, units=subject.units())):
+        raise ValueError("this needs a finished run of the same source, recipe, numerics contract, pins, corpus, code "
+                         "and layers in the run root")
     acquire()
     output = package.output
     report = dict(status="pilot-passed", output=str(output), codebook=package.codebook,
                   expert_bits=package.expert_bits, repo=package.repo,
                   source=source.identity(), loader="not run",
-                  heldout=verifying.heldout(probe, plan, codec, output, root, device=device,
-                                            scratch=root / "verify" / package.name))
+                  heldout=verifying.heldout(subject, plan, codec, output, root / "heldout", device=device))
     if subject.complete:
         report["package"] = (verifying.plain_package(subject, plan, codec.codebook, output) if plan.plain
                              else verifying.package(subject, plan, codec.codebook, output, exhaustive=exhaustive))
@@ -635,18 +658,17 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m quantization.mcq", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("audit", "corpus", "postpublish-inputs", "preflight", "publish", "run",
+    parser.add_argument("command", choices=("audit", "corpus", "postpublish-inputs", "probe", "publish", "run",
                                             "verify"))
     parser.add_argument("--recipe", type=Path, help="every command but publish and postpublish-inputs")
     parser.add_argument("--root", required=True, type=Path, help="this run's journal, scratch, corpus and receipts")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--gpu-share", type=float, default=profiles.GPU_SHARE,
-                        help="preflight, run, verify: this process's share of the card's memory (default %(default)s); "
+                        help="probe, run, verify: this process's share of the card's memory (default %(default)s); "
                              "on a GB10 of the unified memory")
-    parser.add_argument("--layers", type=int, help="pilot: the embedding and the first N layers only "
-                                                   "(preflight: scope the receipt to that pilot)")
+    parser.add_argument("--layers", type=int, help="audit, run, verify: a pilot of the embedding and the first N layers")
     parser.add_argument("--panel", type=Path, help="corpus: the pinned panel dataset snapshot")
-    parser.add_argument("--workers", type=int, help="run: expert slot workers (default: the memory profile's)")
+    parser.add_argument("--workers", type=int, help="probe, run: expert slot workers (default: the memory profile's)")
     parser.add_argument("--codebook", help="verify: the package to check, by codebook (needed when the recipe "
                                            "names more than one)")
     parser.add_argument("--witness", action="store_true",
@@ -682,9 +704,8 @@ def main(argv=None):
         result = corpus(recipe, args.root, args.panel)
     elif args.command == "audit":
         result = audit(recipe, args.root, layers=args.layers)
-    elif args.command == "preflight":
-        result = preflight(recipe, args.root, device=args.device, layers=args.layers,
-                           gpu_share=args.gpu_share)
+    elif args.command == "probe":
+        result = probe(recipe, args.root, device=args.device, workers=args.workers, gpu_share=args.gpu_share)
     elif args.command == "run":
         result = run(recipe, args.root, device=args.device, layers=args.layers, workers=args.workers,
                      witness=args.witness, gpu_share=args.gpu_share)

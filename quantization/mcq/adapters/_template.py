@@ -7,8 +7,8 @@ question and never touches files, Hessians, codebooks or recovery itself:
 2. how one unit is computed, in causal order (``build``, ``stages``,
    ``routes``, ``expert_math``, ``finish``);
 3. how the vendor would compute it (``reference``, ``load_experts``,
-   ``exact``): the reference-forward preflight compares the two before any
-   quantization;
+   ``exact``): the layer probe (``probe.py``) compares the two, one layer of
+   every kind, before any quantization;
 4. what the package metadata needs (``view_config``, ``expert_patterns``).
 
 ``glm5_flash.py`` is the worked example; ``quantization/tests/mcq_synthetic.py``
@@ -53,9 +53,12 @@ is the smallest runnable one. Rules that every adapter keeps:
 - Per-unit intermediates go to ``context.scratch(name)`` (layer-local, on
   disk); delete a store when its last reader is done. Nothing of calibration
   size stays in memory across captures except the routed layer's input bank.
-- Optional: an adapter that bounds a pilot's preflight to the pilot's own units
-  (``preflight_units`` reading its ``units``) defines ``standalone_checks(scratch,
-  device)`` for the kinds past that prefix; the preflight records what it returns.
+- Attention over a long record never builds a ``[T, T]`` tensor: split the query rows
+  into blocks, bounded in bytes where the arithmetic does not depend on the block size
+  (``qwen4_moe.py``), and say in the adapter why where it does.
+- Optional: a family whose arithmetic has limits that made-up input rarely reaches (an
+  activation clamp) defines ``act_limits(module, context, scale=None)``, which scales the
+  probe's input inside the layer until every one acts (``ling3.py``).
 """
 from __future__ import annotations
 
@@ -73,7 +76,7 @@ class Adapter:
     whole_documents = False
     """True once the adapter calibrates on whole long documents as the engine computes them: attention over whole
     records in query blocks with the vendor's own selection (indexer/top-k, sliding windows), memory bounded; a pilot
-    through the first long-attention layer and a preflight probe past the selection cutoff have run. A recipe in
+    through the first long-attention layer and a ``reference_tokens`` past the selection cutoff have run. A recipe in
     ``long_context = "full"`` mode (the default) is refused until it is set."""
     split_inputs = None
     """Name patterns (``re.fullmatch``) of the matrices whose input an engine layout splits across GPUs (tensor
@@ -86,7 +89,7 @@ class Adapter:
     def __init__(self, source, prompts, *, core_widths=(8, 6), expert_bits=4, units=None):
         """``source`` is a ``SnapshotSource``; ``prompts`` the calibration token rows in corpus
         order (empty for header-only commands); ``units`` restricts the pass to a causal subset
-        that starts at the first unit (a pilot's leading layers, the preflight's units)."""
+        that starts at the first unit (a pilot's leading layers)."""
         self.source, self.inventory = source, source.inventory()
         self.layers = 0     # decoder layers of the checkpoint: ``--layers N`` pilots need N < layers
         raise NotImplementedError("read config.json, validate the reviewed contract, assign roles")
@@ -183,14 +186,22 @@ class Adapter:
         output (FP32, corpus row order) or None."""
         raise NotImplementedError
 
-    # 3. The reference-forward preflight and held-out probes.
-    def probes(self, records) -> list:
-        """A few real held-out prompt tails (token id lists) that exercise every code path, for
-        example one long enough for a sparse attention selection."""
+    # 3. The layer probe's vendor forward and the held-out records.
+    def kind(self, unit) -> str | None:
+        """What ``unit`` computes, in words: two units with one answer run the same arithmetic on the same geometry
+        (attention kind, dense or routed, a limit that acts, the head, the drafter). None for a unit that computes
+        nothing or has no input (the embedding). The probe runs the first unit of each kind, and the held-out check
+        measures it."""
         raise NotImplementedError
 
-    def preflight_units(self) -> list[str]:
-        """A causal subset that reaches every block kind, the head and any drafter unit."""
+    reference_tokens = 0
+    """The length of the probe's record for the vendor's one-call forward: past a sparse attention's selection
+    cutoff and longer than one query block, short enough for the vendor to hold."""
+
+    def probes(self, records) -> list:
+        """A few real held-out prompt tails (token id lists) that exercise every code path, for
+        example one long enough for a sparse attention selection. A run carries them beside the
+        calibration records for the held-out check."""
         raise NotImplementedError
 
     def reference(self, unit, module, context):

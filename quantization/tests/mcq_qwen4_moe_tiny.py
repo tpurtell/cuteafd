@@ -209,8 +209,6 @@ def main():
     args = parser.parse_args()
     prepare(args.root)
     recipe = cli.Recipe.load(args.recipe)
-    if not (args.root / "preflight.json").exists():
-        cli.preflight(recipe, args.root, device="cpu")
     print(json.dumps(cli.run(recipe, args.root, device="cpu", workers=1, witness=True, budgets=glm_tiny.BUDGETS),
                      default=str))
 

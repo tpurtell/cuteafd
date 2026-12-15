@@ -1,11 +1,11 @@
 """Verification of what the run wrote, always from the packed bytes in the output files.
 
-- ``heldout``: on the preflight's representative units, each module's held-out
+- ``heldout``: on the first unit of every layer kind, each module's held-out
   NMSE from its packed bytes against the bars (K8 1e-4, K6 1e-3, K4 1e-2). The
-  held-out input of a unit is the (source) boundary the preflight kept; inside
-  the unit the rows are the source module's, as calibration's were. One routed
-  expert per layer, the one with the most real held-out rows, is measured on its
-  own routed rows.
+  run carried a few held-out records along and saved what each module sees of
+  them, the source model's activations as calibration's were; one routed expert
+  per unit, the one with the most real held-out rows, on its own routed rows. The
+  run makes the same check itself before it seals such a unit.
 - ``package``: the file layout rule, the ``cuteafd-mc-v1`` manifest with its
   shared-inventory digests, ``required_features`` against the codebook, every
   header and index against the plan, every module in every view (the bundled
@@ -34,12 +34,13 @@ import json
 import math
 import os
 from pathlib import Path
-import shutil
 
 import torch
 
-from . import calibrate, encode, journal as journaling, plain
+from . import encode, plain
+from .adapters import first_units
 from .fork import REPOSITORY, fork_module
+from .heldout import Captures
 from .journal import tensor_bytes
 from .writer import (FITQ_CODES, MANIFEST, adapter_extras, adapter_stored, file_layout, fitq_codes, format_fields,
                      package as mc_package,
@@ -104,85 +105,27 @@ def projection_nmse(inputs, native, candidate):
     return error / energy
 
 
-def _take(source, unit, scratch):
-    with source.open([unit], scratch) as prefetcher:
-        lease = prefetcher.take(unit.id)
-        tensors = {name: value.clone() for name, value in lease.tensors.items()}
-        lease.release()
-    return tensors
-
-
 @torch.inference_mode()
-def heldout(adapter, plan, codec, output, root, *, device, scratch=None):
-    """Held-out NMSE of every module of the preflight units present in ``plan``, from packed bytes.
-
-    ``adapter`` is built over the preflight's probes and units; ``root`` holds the preflight's
-    held-out boundaries. ``scratch`` (default ``root/verify``) is this verification's own and is
-    removed before and after: give each package its own so concurrent verifications never share it.
-    Returns the measurement rows; raises on the first module outside its bar.
-    """
-    root, device = Path(root), torch.device(device)
-    scratch = root / "verify" if scratch is None else Path(scratch)
-    shutil.rmtree(scratch, ignore_errors=True)
+def heldout(adapter, plan, codec, output, directory, *, device, units=None):
+    """Held-out NMSE, from packed bytes, of every module the run saved held-out inputs for (``heldout.Carried`` under
+    ``directory``): the projections of the first unit of each layer kind, and one expert of a routed one. ``units`` are
+    the units to measure (default: each of those). Returns the rows; raises on the first module outside its bar."""
+    device = torch.device(device)
     package, rows = Package(output, plan), []
-
-    def measure(module, bits, inputs, native):
-        restored = codec.reconstruct(package.packed(codec.codebook, module, bits), native.shape, device)
-        error, bar = projection_nmse(inputs, native, restored), encode.ERROR_BARS[bits]
-        rows.append(dict(module=module.name, bits=bits, heldout_nmse=error, heldout_bar=bar,
-                         heldout_rows=inputs.reshape(-1, inputs.shape[-1]).shape[0]))
-        if not 0 <= error <= bar:
-            raise ValueError(f"{module.name} K{bits} held-out NMSE {error} exceeds {bar}")
-        return restored
-
     try:
-        for unit in adapter.units():
-            modules = [module for module in adapter.modules(unit) if module.name in plan.modules]
-            if not modules:
-                continue
-            store = journaling.RecordStore.load(root / "heldout" / unit)
-            context = calibrate.UnitContext(
-                unit, device, lambda *keys, start=0, store=store: store.records(*keys, start=start, device=device),
-                lambda name, unit=unit: journaling.RecordStore(scratch / "scratch" / unit / name, durable=False))
-            groups = adapter.read_plan(unit)
-            module = adapter.build(unit, _take(adapter.source, groups[0], scratch / "prefetch"), context)
-            for read in groups[1:]:
-                if read.native:
-                    adapter.gather(module, _take(adapter.source, read, scratch / "prefetch"), context)
-            groups = [groups[0], *(read for read in groups[1:] if not read.native)]
-            for capture in adapter.stages(module, context):
-                inputs = torch.cat([value.reshape(-1, value.shape[-1]) for value in capture.rows()])
-                for name, weight in capture.modules.items():
-                    for bits in plan.modules[name].bits:
-                        measure(plan.modules[name], bits, inputs, weight)
-            spec = adapter.expert_groups(unit)
-            if spec is None:
-                continue
-            # No recovery rows here: only real held-out routes measure an expert.
-            bank = calibrate.ExpertBank(adapter.routes(module, context), tokens=adapter.tokens(unit),
-                                        width=spec.width, experts=spec.count, top_k=spec.top_k, device=device,
-                                        input_dtype=spec.input_dtype, minimum=0)
-            bounds = bank.native.bounds
-            expert = max(range(spec.count), key=lambda e: (bounds[e + 1] - bounds[e], -e))
-            selected, gamma = bank.natural(expert)
-            if not len(selected):
-                raise ValueError(f"{unit} has no naturally routed held-out expert witness")
-            math_ = adapter.expert_math(module, context)
-            tensors = _take(adapter.source, groups[1 + expert // spec.group_size], scratch / "prefetch")
-            weights = {part: value.to(device) for part, value in math_.weights(tensors, expert).items()}
-            buffers, workspace = encode.GatherBuffers.allocate(spec, device), math_.workspace(device)
-            for stage, parts in enumerate(spec.stages):
-                offset, chunks = 0, []
-                for chunk in bank.chunks(selected, buffers.gather, native_buffer=buffers.native):
-                    chunks.append(math_.capture(stage, chunk, weights, gamma[offset:offset + len(chunk)],
-                                                workspace).clone())
-                    offset += len(chunk)
-                for part in parts:
-                    measure(plan.modules[math_.name(expert, part)], spec.bits, torch.cat(chunks), weights[part])
-            del bank, module
+        for unit in first_units(adapter) if units is None else units:
+            for inputs, weights in Captures.load(Path(directory) / unit, device):
+                for name, native in weights.items():
+                    module = plan.modules.get(name)
+                    for bits in () if module is None else module.bits:
+                        restored = codec.reconstruct(package.packed(codec.codebook, module, bits), native.shape, device)
+                        error, bar = projection_nmse(inputs, native, restored), encode.ERROR_BARS[bits]
+                        rows.append(dict(module=name, bits=bits, heldout_nmse=error, heldout_bar=bar,
+                                         heldout_rows=len(inputs)))
+                        if not 0 <= error <= bar:
+                            raise ValueError(f"{name} K{bits} held-out NMSE {error} exceeds {bar}")
     finally:
         package.close()
-        shutil.rmtree(scratch, ignore_errors=True)
     return rows
 
 

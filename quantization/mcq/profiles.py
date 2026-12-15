@@ -83,6 +83,19 @@ def gpu_headroom(device):
     return free if cap is None else min(free, cap - torch.cuda.memory_allocated(device))
 
 
+def gpu_usage(device):
+    """This process's GPU memory in one line, beside its cap and what the driver has free."""
+    import torch
+    device = torch.device(device)
+    if device.type != "cuda":
+        return "not on a GPU"
+    free, total = torch.cuda.mem_get_info(device)
+    rows = dict(allocated=torch.cuda.memory_allocated(device), reserved=torch.cuda.memory_reserved(device),
+                peak_allocated=torch.cuda.max_memory_allocated(device),
+                peak_reserved=torch.cuda.max_memory_reserved(device), cap=gpu_cap(device) or total, free=free, card=total)
+    return ", ".join(f"{name} {value / 2**30:.2f}" for name, value in rows.items()) + " GiB"
+
+
 def device_budget(free, total, reserved, *, wsl2):
     """Device bytes the run may plan for; WSL2 keeps WDDM headroom."""
     base = free + reserved

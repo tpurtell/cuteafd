@@ -75,6 +75,7 @@ NATIVE_UNIT_BYTES = 4 << 30        # PLE shards per native read unit, inside the
 CHUNK_ROWS = 2048
 PROBE_TOKENS = 256
 PROBES = 6
+REFERENCE_BUDGETS = 4              # the layer probe's record for the vendor's one-call forward, in indexer budgets
 REFERENCE_BAR = 1e-4
 LOCK = REPOSITORY / "python/reference/families/qwen4_moe/reference-lock.json"
 # The official FP8 release whose PLE table format the package stores: its latest commit (Hub main on
@@ -224,6 +225,19 @@ def _blocked_attention(modeling):
         modeling.eager_attention_forward = _query_blocks(modeling.eager_attention_forward, builder)
         modeling.build_attention_mask_from_topk = _block_masks(builder)
         indexer.forward = _indexer_blocks(indexer.forward)
+
+
+@contextlib.contextmanager
+def _one_call(modeling):
+    """The vendor's own indexer and attention, undivided: what the query blocks are compared with."""
+    indexer = modeling.Qwen4MoeTextQSAIndexer
+    blocked = modeling.eager_attention_forward, modeling.build_attention_mask_from_topk, indexer.forward
+    modeling.eager_attention_forward, modeling.build_attention_mask_from_topk, indexer.forward = (
+        function.vendor for function in blocked)
+    try:
+        yield
+    finally:
+        modeling.eager_attention_forward, modeling.build_attention_mask_from_topk, indexer.forward = blocked
 
 
 # The vendor Gated DeltaNet functions whose implementation Transformers picks at import: the installed
@@ -514,7 +528,7 @@ class Adapter:
 
     def __init__(self, source, prompts, *, core_widths=(8, 6), expert_bits=4, units=None):
         """``prompts`` are the calibration token rows in corpus order; ``units`` restricts the pass
-        (a pilot's leading layers, or the preflight's representative ones)."""
+        (a pilot's leading layers)."""
         self.source, self.inventory = source, source.inventory()
         self.document = json.loads((source.snapshot / "config.json").read_text())
         document = self.document
@@ -1171,7 +1185,13 @@ class Adapter:
         config["text_config"]["quantization_config"] = dict(declaration)
         return config
 
-    # Reference-forward preflight and held-out probes.
+    # The layer probe's vendor forward and the held-out records.
+    @property
+    def reference_tokens(self):
+        """Past the indexer's budget several times, and more than one query block of the calibration path."""
+        c = self.config
+        return max(c.indexer_budget + c.indexer_compress_ratio, REFERENCE_BUDGETS * c.indexer_budget)
+
     def probes(self, records):
         """Real held-out prompt tails; one is longer than the QSA token budget, so the indexer
         selects a sparse subset of the complete compressed blocks."""
@@ -1185,12 +1205,11 @@ class Adapter:
             raise ValueError(f"no held-out record reaches the {cutoff}-token QSA witness length")
         return [*rows, torch.tensor(witness[-cutoff:])]
 
-    def preflight_units(self):
-        """The shortest causal prefix that reaches a gated DeltaNet, the PLE layer and an indexed
-        attention layer, then the head and any drafter."""
-        firsts = [self.kinds.index(kind) for kind in (GDN, ATTENTION) if kind in self.kinds]
-        last = max([*firsts, *([] if self.ple is None else [self.ple])])
-        return ["embed", *[self._unit(i) for i in range(last + 1)], "head", *([DRAFTER] if self.drafter else [])]
+    def kind(self, unit):
+        index = self._index(unit)
+        if index is None:
+            return None if unit == "embed" else unit
+        return self.kinds[index] + (", PLE" if index == self.ple else "")
 
     def exact(self, unit):
         """Every decoder layer and the drafter is routed: its ordered FP32 routed sum is held to
@@ -1218,5 +1237,6 @@ class Adapter:
             return None
         if unit == "head":
             return (dict(hidden=record["hidden"]) for _, record in context.edge("hidden")) if self.drafter else iter(())
-        return (dict(hidden=self._run(module, state["hidden"], ids.to(context.device))())
-                for (_, state), ids in zip(context.edge("hidden"), self.prompts, strict=True))
+        with _one_call(_vendor()[1]):
+            return [dict(hidden=self._run(module, state["hidden"], ids.to(context.device))())
+                    for (_, state), ids in zip(context.edge("hidden"), self.prompts, strict=True)]

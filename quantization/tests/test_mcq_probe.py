@@ -1,0 +1,108 @@
+"""The layer probe's own rules (CPU); each family's test holds its forwards to the vendor's."""
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mcq_glm5_flash_tiny as tiny
+from mcq import calibrate, cli, encode, probe
+
+
+@pytest.fixture
+def prepared(tmp_path, monkeypatch):
+    tiny.cpu_kda()
+    snapshot = tiny.write_snapshot(tiny.snapshot_path(tmp_path / "source"))
+    root = tmp_path / "root"
+    tiny.prepare(root, monkeypatch.setattr)
+    return cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebook="fitq")), root
+
+
+def test_it_holds_the_full_input_bank_and_a_few_expert_groups_whatever_the_number_of_layers(prepared, monkeypatch):
+    recipe, root = prepared
+    banks, groups, forwards = [], [], []
+    create, fit, stages = calibrate.ExpertBank.__init__, encode.fit_groups, calibrate.CausalPass.captures
+    monkeypatch.setattr(calibrate.ExpertBank, "__init__", lambda self, batches, *, tokens, minimum, **options: (
+        banks.append((tokens, minimum)), create(self, batches, tokens=tokens, minimum=minimum, **options))[1])
+    monkeypatch.setattr(encode, "fit_groups", lambda bank, spec, math, units, *args, **options: (
+        groups.append((len(units), options["workers"])), fit(bank, spec, math, units, *args, **options))[1])
+
+    def captures(self, module, context, evidence):
+        forwards.append((context.unit, [ids.numel() for ids in self.adapter.prompts]))
+        return stages(self, module, context, evidence)
+    monkeypatch.setattr(calibrate.CausalPass, "captures", captures)
+    report = cli.probe(recipe, root, device="cpu", workers=1, budgets=tiny.BUDGETS)
+    # The corpus as the run holds it: FITQ keeps the held-out records in the same bank.
+    rows = [len(row["input_ids"]) for split in ("calibration", "heldout") for row in tiny.records(root, recipe, split)[0]]
+    minimum = recipe.contract().min_expert_rows
+    assert [row for row in banks if row[1]] == [(sum(rows), minimum)]
+    count = -(-tiny.EXPERTS // 16)
+    assert groups == [(min(probe.EXPERT_ROUNDS, count), 1)]
+    kinds = ["layer-00", "layer-03", "layer-04", "head", "layer-05"]
+    assert forwards == [(unit, sorted(rows)[-2:]) for unit in kinds for _ in range(probe.ROUNDS)]
+    assert [row["unit"] for row in report["kinds"]] == kinds and json.loads((root / "probe.json").read_text()) == report
+    assert not (root / "probe").exists() and not recipe.output.exists()
+    # The run takes the receipt of the same workers.
+    monkeypatch.setattr(probe, "run", lambda *args, **options: pytest.fail("probed again"))
+    assert cli.run(recipe, root, device="cpu", workers=1, layers=1, budgets=tiny.BUDGETS)["status"] == "pilot"
+
+
+def test_a_working_set_that_cannot_fit_is_refused_before_anything_is_allocated(prepared, monkeypatch):
+    recipe, root = prepared
+    monkeypatch.setattr(probe, "run", lambda *args, **options: pytest.fail("probed"))
+    with pytest.raises(MemoryError, match="GPU memory share cannot admit .*input_bank"):
+        cli.probe(recipe, root, device="cpu", budgets=dict(tiny.BUDGETS, device_cap=1 << 10))
+
+
+def test_out_of_memory_names_the_step_and_leaves_no_receipt(prepared, monkeypatch):
+    recipe, root = prepared
+
+    def full(*args, **options):
+        raise torch.OutOfMemoryError("CUDA out of memory")
+    monkeypatch.setattr(encode, "fit_groups", full)
+    with pytest.raises(MemoryError, match="layer-03, the input bank of .* rows and 1 workers' expert groups"):
+        cli.probe(recipe, root, device="cpu", budgets=tiny.BUDGETS)
+    assert not (root / "probe.json").exists() and not (root / "probe").exists()
+
+
+def test_the_increment_is_held_to_the_bar_beside_a_much_larger_stream():
+    g = torch.Generator().manual_seed(1)
+    stream = 100 * torch.randn(1, 64, 128, generator=g)
+    increment = torch.randn(1, 64, 128, generator=g)
+    wrong = increment * 1.05
+    record = lambda value: [dict(hidden=value)]
+    compare = lambda ours, start=stream: probe._compare("layer-40", record(start), record(ours), record(start + increment),
+                                                        False, 1e-4)
+    assert probe.nmse(stream + wrong, stream + increment) < 1e-6           # the output alone hides it
+    with pytest.raises(ValueError, match="layer-40 differs from the vendor forward: record 0 adds an increment at NMSE 2"):
+        compare(stream + wrong)
+    assert compare(stream + increment)["increment_nmse"] is None
+    # BF16 streams: two sums that round differently are no error, though the increment is small beside the step.
+    start = stream.to(torch.bfloat16)
+    theirs, ours = (start + increment).to(torch.bfloat16), (start + increment * (1 + 2 ** -9)).to(torch.bfloat16)
+    row = probe._compare("layer-40", record(start), record(ours), record(theirs), False, 1e-4)
+    assert not row["equal"] and row["increment_nmse"] > 0
+
+
+def test_reserved_memory_that_keeps_growing_is_refused(monkeypatch):
+    gib = 1 << 30
+    fake = SimpleNamespace(empty_cache=lambda: None, reset_peak_memory_stats=lambda device: None,
+                           max_memory_allocated=lambda device: 5 * gib, max_memory_reserved=lambda device: 9 * gib)
+    monkeypatch.setattr(torch, "cuda", fake)
+    monkeypatch.setattr(probe.profiles, "gpu_cap", lambda device: 10 * gib)
+
+    def step(samples, **options):
+        memory = probe._Memory(torch.device("cuda:0"))
+        values = iter(samples)
+        fake.memory_reserved = lambda device: int(next(values) * gib)
+        for _ in samples:
+            memory.sample()
+        return memory.close("layer-03, its step", **options)
+    assert step([4, 8, 8.1])["reserved_by_round"][-1] == int(8.1 * gib)
+    assert step([2, 6, 8, 8, 7, 8], per_round=2)["peak_allocated"] == 5 * gib
+    with pytest.raises(MemoryError, match=r"layer-03, its step: reserved GPU memory still grows in round 3: \['4.00'"):
+        step([4, 6, 8])

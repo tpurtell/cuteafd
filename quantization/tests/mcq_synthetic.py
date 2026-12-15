@@ -15,10 +15,11 @@ import sys
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mcq import calibrate, journal as journaling, profiles, source as sourcing
+from mcq import calibrate, heldout, journal as journaling, profiles, source as sourcing
 
 HIDDEN, INNER, EXPERTS, TOP_K, GROUP, LAYERS, VOCAB = 32, 16, 24, 4, 4, 3, 50
 PROMPTS = [37, 41, 29, 44, 33, 40]
+CARRIED = [35, 28]                     # held-out prompts beside the pass (``heldout.Carried``)
 FILES = ["original/core.bin", "k8/core.bin", "k6/core.bin", *[f"experts/layer-{i}.bin" for i in range(LAYERS)]]
 
 
@@ -124,6 +125,9 @@ class Adapter:
     def units(self):
         return ["embed", *[f"layer-{i}" for i in range(LAYERS)]]
 
+    def kind(self, unit):
+        return None if unit == "embed" else "last layer" if unit == f"layer-{LAYERS - 1}" else "layer"
+
     def tokens(self, unit):
         return sum(map(len, self.prompts))
 
@@ -227,6 +231,13 @@ class Sink:
                 file.append(journaling.tensor_bytes(packed[name][key]))
 
 
+def carried_adapter(source):
+    adapter = Adapter(source)
+    g = torch.Generator().manual_seed(17)
+    adapter.prompts = [torch.randint(0, VOCAB, (count,), generator=g) for count in CARRIED]
+    return adapter
+
+
 def identity(source, contract, codecs=(Codec(),)):
     return journaling.numeric_identity(
         source=source.identity(), corpus="synthetic-tokens-v1",
@@ -237,10 +248,10 @@ def identity(source, contract, codecs=(Codec(),)):
 
 
 def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hooks=None, codecs=(Codec(),),
-        taps=False, held_out=(), stride=1, reply_ref=False):
+        taps=False, held_out=(), stride=1, reply_ref=False, carried=False):
     """Run or resume the synthetic quant under ``root``, one output per codec in ``root/output/<name>``.
     ``held_out`` prompts follow the calibration prompts. ``reply_ref`` saves the reply-reference sums under
-    ``root/reply-ref/layers``, as the CLI does.
+    ``root/reply-ref/layers``, as the CLI does. ``carried`` takes ``CARRIED`` beside the pass (``heldout.Carried``).
     ``kill=(unit, groups)`` dies mid-layer."""
     root = Path(root)
     source = sourcing.SnapshotSource(snapshot)
@@ -266,7 +277,8 @@ def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hoo
             contract=contract,
             profile=profiles.profile("gb10"), device="cpu", workers=workers, witness=True, hooks=hooks,
             cache=calibrate.CoreHessianCache(root / "hessians") if cache else None,
-            held_out=(len(PROMPTS), stride) if held_out else None, reply_ref=sums).run()
+            held_out=(len(PROMPTS), stride) if held_out else None, reply_ref=sums,
+            carried=heldout.Carried(carried_adapter(source), journal, root / "heldout", "cpu") if carried else None).run()
         stats = prefetcher.stats()
     journal.close()
     return journal, stats
@@ -281,9 +293,10 @@ def main():
     parser.add_argument("--kill-groups", type=int)
     parser.add_argument("--triple", action="store_true", help="three outputs (TRIPLE) instead of one")
     parser.add_argument("--reply-ref", action="store_true", help="save the reply-reference sums")
+    parser.add_argument("--carried", action="store_true", help="take held-out records beside the pass")
     args = parser.parse_args()
     run(args.root, args.snapshot, workers=args.workers, codecs=TRIPLE if args.triple else (Codec(),),
-        reply_ref=args.reply_ref,
+        reply_ref=args.reply_ref, carried=args.carried,
         kill=(args.kill_unit, args.kill_groups) if args.kill_unit else None)
 
 

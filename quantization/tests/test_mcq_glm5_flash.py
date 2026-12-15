@@ -7,7 +7,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import calibrate, encode, fork, journal as journaling, preflight, profiles, source as sourcing
+from mcq import calibrate, encode, fork, journal as journaling, probe, profiles, source as sourcing
 from mcq.adapters import glm5_flash, load
 import mcq_glm5_flash_tiny as tiny
 
@@ -162,7 +162,7 @@ def test_worker_count_and_a_repeat_give_the_same_bytes_through_head_and_mtp(snap
 
 def test_every_boundary_is_the_source_forward_whatever_the_outputs(snapshot, tmp_path, monkeypatch):
     """Calibration runs on the original activations: a pass encoding MUL1, one encoding MCG (other
-    packed bytes) and the preflight's pass with no outputs (which accumulates no Hessian and encodes
+    packed bytes) and a pass with no outputs (which accumulates no Hessian and encodes
     nothing) hand on the same boundary after every unit, head and MTP layer included."""
     stub_fork(monkeypatch)
     _, mul1, encoded, boundaries = run(tmp_path / "mul1", snapshot, minimum=64)
@@ -253,7 +253,7 @@ def test_sparse_attention_in_query_blocks_is_the_vendor_one_call_attention(snaps
                 same.append(chosen == other_chosen)
                 dropped += len(scores) > k
             same = torch.tensor(same)
-            assert same.float().mean() > 0.9 and preflight.nmse(rows[same], expected[same]) < 1e-4
+            assert same.float().mean() > 0.9 and probe.nmse(rows[same], expected[same]) < 1e-4
     assert dropped > 100                                        # a real selection, not every pool
     with monkeypatch.context() as patch:
         patch.setattr("transformers.cache_utils.DynamicCache", None)
@@ -299,43 +299,44 @@ def test_the_long_probe_reaches_past_the_selection_budget(adapter):
         adapter.probes(records[:2])
 
 
-def probes():
-    return tiny.prompts([40, 12, 21], seed=8)
+def probed(source, root, adapter_class=glm5_flash.Adapter):
+    """The probe's arithmetic by unit, without outputs: nothing is accumulated or encoded."""
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=1)
+    report = probe.run(adapter_class, source, tiny.prompts(), root, outputs=(), contract=contract,
+                       profile=profiles.profile("gb10"), device="cpu", workers=1)
+    return {row["unit"]: row for row in report["kinds"]}
 
 
-def test_reference_forward_preflight_passes_and_keeps_the_heldout_boundaries(snapshot, tmp_path):
-    source = sourcing.SnapshotSource(snapshot)
-    report = preflight.run(glm5_flash.Adapter, source, probes(), tmp_path, device="cpu")
-    assert report["status"] == "passed"
-    assert report["units"] == ["embed", "layer-00", "layer-01", "layer-02", "layer-03", "layer-04", "head", "layer-05"]
-    checks = {row["unit"]: row for row in report["checks"]}
-    assert "embed" not in checks and len(checks) == 7
-    for unit in ("layer-00", "layer-01", "layer-02", "head"):
-        assert checks[unit]["exact"] and checks[unit]["equal"] and checks[unit]["records"] == 3
+def test_the_probe_holds_one_layer_of_every_kind_to_the_vendor_forward(snapshot, tmp_path, monkeypatch):
+    """The record is past the DSA budget and several query blocks long; the vendor's forward takes it in one call."""
+    monkeypatch.setattr(glm5_flash, "QUERY_BLOCK", 16)
+    rows = probed(sourcing.SnapshotSource(snapshot), tmp_path)
+    assert {unit: row["kind"] for unit, row in rows.items()} == {
+        "layer-00": "linear_attention, dense", "layer-03": "deepseek_sparse_attention, sparse",
+        "layer-04": "linear_attention, sparse", "head": "head", "layer-05": "mtp"}
+    checks = {unit: row["arithmetic"] for unit, row in rows.items()}
+    for unit in ("layer-00", "head"):
+        assert checks[unit]["exact"] and checks[unit]["equal"]
     for unit in ("layer-03", "layer-04", "layer-05"):
         assert not checks[unit]["exact"] and 0 <= checks[unit]["nmse"] <= glm5_flash.REFERENCE_BAR
-    # The 40-token probe is past the DSA budget of this config: a sparse selection was exercised.
-    assert probes()[0].numel() > 8 + 4
-    for unit in report["units"][1:]:
-        store = journaling.RecordStore.load(tmp_path / "heldout" / unit)
-        assert len(store) == 3
-    with pytest.raises(ValueError, match="already holds a preflight"):
-        preflight.run(glm5_flash.Adapter, source, probes(), tmp_path, device="cpu")
+    # The stream grows with the layers before: the input of a later layer is the larger one.
+    assert rows["layer-00"]["input_scale"] == 1 and rows["layer-04"]["input_scale"] > 1 and rows["head"]["input_scale"] > 1
 
 
-def test_preflight_fails_closed_when_the_adapter_path_leaves_the_vendor_forward(snapshot, tmp_path, monkeypatch):
+def test_the_probe_fails_closed_when_the_adapter_path_leaves_the_vendor_forward(snapshot, tmp_path, monkeypatch):
     source = sourcing.SnapshotSource(snapshot)
     down = glm5_flash._Experts.down
     monkeypatch.setattr(glm5_flash._Experts, "down",
                         lambda self, activation, restored, workspace: down(self, activation, restored, workspace) * 1.5)
     with pytest.raises(ValueError, match="layer-03 differs from the vendor forward"):
-        preflight.run(glm5_flash.Adapter, source, probes(), tmp_path / "routed", device="cpu")
+        probed(source, tmp_path / "routed")
+    assert not (tmp_path / "routed/probe.json").exists() and not (tmp_path / "routed/probe").exists()
     monkeypatch.undo()
     finish = glm5_flash.flash.attention_finish
     monkeypatch.setattr(glm5_flash.flash, "attention_finish", lambda block, residual, output: finish(
         block, residual, output * (1 + 2 ** -6)))
     with pytest.raises(ValueError, match="layer-00 differs from the vendor forward"):
-        preflight.run(glm5_flash.Adapter, source, probes(), tmp_path / "dense", device="cpu")
+        probed(source, tmp_path / "dense")
 
 
 def test_template_declares_the_adapter_contract():

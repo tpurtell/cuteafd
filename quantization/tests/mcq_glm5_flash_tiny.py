@@ -196,7 +196,7 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, ref
     if refit_scales:
         if plain_scales:
             packed["plain.svh"] = svh.clone()
-        packed["svh"] = (svh.float() * (1 + 1 / 64)).to(torch.float16)
+        packed["svh"] = (svh.float() * (1 + 1 / 256)).to(torch.float16)
         metrics = {"hessian_weighted_relative_error": .9e-4 / bits,
                    "scale_refit": {"iterations": refit_scales, "status": "ok", "plain": dict(metrics)}}
     return packed, metrics, {"hessian_rows": raw["count"]}
@@ -321,8 +321,6 @@ def main():
     args = parser.parse_args()
     prepare(args.root)
     recipe = cli.Recipe.load(args.recipe)
-    if not (args.root / "preflight.json").exists():
-        cli.preflight(recipe, args.root, device="cpu")
 
     def die(unit, done):
         if (unit, done) == (args.kill_unit, args.kill_groups):

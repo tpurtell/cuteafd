@@ -49,7 +49,7 @@ else:
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from mcq import calibrate, cli, encode, journal as journaling, preflight, profiles, source as sourcing, verify
+    from mcq import adapters, calibrate, cli, encode, journal as journaling, probe, profiles, source as sourcing, verify
     from mcq.adapters import load, qwen4_moe
     import mcq_qwen4_moe_tiny as tiny
 
@@ -187,10 +187,10 @@ else:
         assert adapter.role(PREFIX + "hyper_connection_mixer.input_mix_weight_up.weight") == "native"
         assert adapter.role("model.visual.blocks.0.attn.qkv.bias") == "native"
         assert adapter.tokens("layer-03") == sum(tiny.PROMPTS)
-        assert adapter.preflight_units() == ["embed", "layer-00", "layer-01", "layer-02", "layer-03", "head", "mtp"]
+        assert adapters.first_units(adapter) == ["layer-00", "layer-01", "layer-03", "head", "mtp"]
         # A plain recipe has no compact view: the whole drafter stays native, read by the head.
         plain = qwen4_moe.Adapter(adapter.source, tiny.prompts(), core_widths=())
-        assert plain.units()[-1] == "head" and plain.preflight_units()[-1] == "head"
+        assert plain.units()[-1] == "head" == adapters.first_units(plain)[-1]
         # The drafter needs a next token for every row: a one-token prompt is refused up front.
         short = [*tiny.prompts(), torch.tensor([7])]
         with pytest.raises(ValueError, match="two or more"):
@@ -539,30 +539,38 @@ else:
             with pytest.raises(ValueError, match="outside the gathered rows"):
                 layer.block.ple.ple_embedding(torch.tensor([[7, 9, 11, 13, 200, 3]]), None)
 
-    def test_reference_forward_preflight_passes_and_keeps_the_heldout_boundaries(snapshot, tmp_path):
-        source = sourcing.SnapshotSource(snapshot)
-        report = preflight.run(qwen4_moe.Adapter, source, probes(), tmp_path, device="cpu")
-        assert report["status"] == "passed"
-        assert report["units"] == ["embed", "layer-00", "layer-01", "layer-02", "layer-03", "head", "mtp"]
-        checks = {row["unit"]: row for row in report["checks"]}
-        assert sorted(checks) == ["head", "layer-00", "layer-01", "layer-02", "layer-03", "mtp"]
-        head = checks.pop("head")                           # the head passes its input on to the drafter
-        assert head["exact"] and head["equal"] and head["records"] == 3
-        for row in checks.values():
-            assert not row["exact"] and 0 <= row["nmse"] <= qwen4_moe.REFERENCE_BAR and row["records"] == 3
-        print("preflight NMSE", {unit: row["nmse"] for unit, row in checks.items()})
-        # The 40-token probe is past the QSA budget of this config: a sparse selection was exercised.
-        assert probes()[0].numel() > 8 + 4
-        for unit in report["units"][1:]:
-            assert len(journaling.RecordStore.load(tmp_path / "heldout" / unit)) == 3
+    def probed(source, root):
+        contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=1)
+        report = probe.run(qwen4_moe.Adapter, source, tiny.prompts(), root, outputs=(), contract=contract,
+                           profile=profiles.profile("gb10"), device="cpu", workers=1)
+        return {row["unit"]: row for row in report["kinds"]}
 
-    def test_preflight_fails_closed_when_the_adapter_path_leaves_the_vendor_forward(snapshot, tmp_path, monkeypatch):
+    def test_the_probe_holds_one_layer_of_every_kind_to_the_undivided_vendor_forward(snapshot, tmp_path, monkeypatch):
+        """Our path runs in query blocks, the vendor's in one call with its own functions."""
+        from transformers.models.qwen4_moe import modeling_qwen4_moe as vendor
+        monkeypatch.setattr(qwen4_moe, "QUERY_BLOCK", 8)
+        monkeypatch.setattr(qwen4_moe, "ATTENTION_BYTES", 8 * 4 * 8)
+        blocked, calls = vendor.eager_attention_forward, []
+        monkeypatch.setattr(blocked, "vendor", lambda *args, _vendor=blocked.vendor, **kwargs: calls.append(
+            args[1].shape[2]) or _vendor(*args, **kwargs))
+        rows = probed(sourcing.SnapshotSource(snapshot), tmp_path)
+        assert {unit: row["kind"] for unit, row in rows.items()} == {
+            "layer-00": "linear_attention", "layer-01": "linear_attention, PLE", "layer-03": "indexed_attention",
+            "head": "head", "mtp": "mtp"}
+        length = qwen4_moe.Adapter(sourcing.SnapshotSource(snapshot), []).reference_tokens
+        assert length > 8 and length in calls and vendor.eager_attention_forward is blocked
+        head = rows.pop("head")["arithmetic"]                           # the head passes its input on to the drafter
+        assert head["exact"] and head["equal"]
+        for row in rows.values():
+            assert not row["arithmetic"]["exact"] and 0 <= row["arithmetic"]["nmse"] <= qwen4_moe.REFERENCE_BAR
+
+    def test_the_probe_fails_closed_when_the_adapter_path_leaves_the_vendor_forward(snapshot, tmp_path, monkeypatch):
         source = sourcing.SnapshotSource(snapshot)
         down = qwen4_moe._Experts.down
         monkeypatch.setattr(qwen4_moe._Experts, "down",
                             lambda self, activation, weights, workspace: down(self, activation, weights, workspace) * 1.5)
         with pytest.raises(ValueError, match="layer-00 differs from the vendor forward"):
-            preflight.run(qwen4_moe.Adapter, source, probes(), tmp_path / "routed", device="cpu")
+            probed(source, tmp_path / "routed")
 
     def test_probes_include_a_witness_past_the_qsa_budget(adapter):
         records = [dict(id=f"r{i}", input_ids=list(range(i, i + 10))) for i in range(7)]
@@ -578,7 +586,6 @@ else:
         root.mkdir()
         tiny.prepare(root, monkeypatch.setattr)
         recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output))
-        cli.preflight(recipe, root, device="cpu")
         result = cli.run(recipe, root, device="cpu", workers=1, budgets=tiny.glm_tiny.BUDGETS)
         assert result["status"] == "complete"
         (name, package), = result["packages"].items()
@@ -637,19 +644,17 @@ else:
             dtype="BF16", shape=[tiny.EXPERTS, tiny.WIDTH, 128])
         for asset in qwen4_moe.ASSETS:
             assert (package / asset).read_bytes() == (snapshot / asset).read_bytes()
-        # Held-out bars from the packed bytes on the preflight units, then the package checks: the
+        # Held-out bars from the packed bytes on the first unit of each kind, then the package checks: the
         # format and every native byte (the PLE shards against their conversion, the scale against
         # the adapter's). The golden decode is the codebook plugin's, not the adapter's.
         codec = encode.ForkCodec("mul1")
         subject = qwen4_moe.Adapter(source, [])
         plan = cli._plan(recipe, subject, codec.codebook)
-        heldout = [torch.as_tensor(ids) for ids in subject.probes(tiny.records(root, recipe, "heldout")[0])]
-        probe = qwen4_moe.Adapter(source, heldout, units=subject.preflight_units())
-        rows = verify.heldout(probe, plan, codec, package, root, device="cpu")
-        core = {(m.name, bits) for unit in probe.units() for m in probe.modules(unit) if not m.expert
+        rows = verify.heldout(subject, plan, codec, package, root / "heldout", device="cpu")
+        core = {(m.name, bits) for unit in adapters.first_units(subject) for m in subject.modules(unit) if not m.expert
                 for bits in m.bits}
         assert {(row["module"], row["bits"]) for row in rows} >= core
-        assert len(rows) == len(core) + 5 * 3                     # one expert in each routed layer and the drafter
+        assert len(rows) == len(core) + 4 * 3                     # one expert in each routed layer and the drafter
         assert any(row["module"].startswith("mtp.layers.0.mlp.experts.") for row in rows)
         assert all(0 < row["heldout_nmse"] <= row["heldout_bar"] for row in rows)
         checked = verify.package(subject, plan, codec.codebook, package, exhaustive=True)

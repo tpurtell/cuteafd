@@ -536,7 +536,7 @@ def replay_expert(bank, expert, weights, *, math, buffers, workspace, means=None
 
 
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,
-               witness=False, progress=None, stop=None, original=None, means=None):
+               witness=False, progress=None, stop=None, original=None, means=None, beside=None):
     """Fit expert groups on ``workers`` slot threads; commit and replay them strictly in order.
 
     ``units`` are the read units of the groups, in order (one unit per group of
@@ -545,7 +545,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
     ``original(lease)`` writes its native bytes before dispatch. ``commit(group, results)``
     receives ``[(expert, (packed, metrics, witnesses))]`` with packed and metrics by codebook;
     the committer then replays the group's source experts into ``reducer`` and, when given, ``means``
-    (``replay_expert``). With no codecs nothing is fit and the groups are only replayed. ``stop`` (an Event, also set by any failure)
+    (``replay_expert``), and each expert once more for ``beside`` (a ``heldout.SourceForward``), whose rows never
+    share a chunk with the bank's. With no codecs nothing is fit and the groups are only replayed. ``stop`` (an Event, also set by any failure)
     cancels the pass: once it is set no group is dispatched, published or committed.
     """
     groups = [list(range(start, min(start + spec.group_size, spec.count)))
@@ -654,6 +655,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                     for expert, _, weights in results:
                         reducer.add(expert, replay_expert(bank, expert, weights, math=math,
                                                           buffers=buffers, workspace=workspace, means=means))
+                        if beside is not None:
+                            beside.expert(expert, weights, math=math, buffers=buffers, workspace=workspace)
                     del results
                     expected += 1
                     window.release()

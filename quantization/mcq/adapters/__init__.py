@@ -3,7 +3,7 @@
 ``glm5_flash`` is the first adapter and the worked example; ``_template`` is the
 file a new family copies. The calibration contract (``units``, ``read_plan``,
 ``build``, ``stages``, ``routes``, ``expert_math``, ``finish``) is in
-``calibrate.py``; the writer, the preflight and the verifier add the few
+``calibrate.py``; the writer, the probe and the verifier add the few
 methods listed in ``_template.py``.
 """
 from __future__ import annotations
@@ -51,6 +51,16 @@ class Stored:
     dtype: str
     shape: tuple
     convert: Callable
+
+
+def first_units(adapter):
+    """The first unit of every layer kind (``Adapter.kind``) among ``adapter``'s units, in causal order."""
+    first = {}
+    for unit in adapter.units():
+        kind = adapter.kind(unit)
+        if kind is not None:
+            first.setdefault(kind, unit)
+    return list(first.values())
 
 
 def load(name):

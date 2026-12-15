@@ -358,7 +358,7 @@ def routed_experts(x, ids, gamma, experts, c, limit):
 
 
 def block_forward(hidden, w, c, index, numerics, experts=None):
-    """One whole pre-norm decoder layer ``[T, hidden] -> [T, hidden]``: the preflight's reference.
+    """One whole pre-norm decoder layer ``[T, hidden] -> [T, hidden]``: the layer probe's reference.
     ``experts(e)`` gives a routed expert's FP32 (gate, up, down)."""
     residual = attend(hidden, w, c, index, numerics)
     x = mlp_input(residual, w, c)

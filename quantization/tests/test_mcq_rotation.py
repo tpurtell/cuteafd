@@ -205,7 +205,6 @@ def wide(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:
         tiny.prepare(root, patch.setattr)
         patch.setattr(glm5_flash.Adapter, "split_inputs", (), raising=False)
-        cli.preflight(recipe, root, device="cpu")
         result = cli.run(recipe, root, device="cpu", workers=1, budgets=tiny.BUDGETS)
         name, = result["packages"]
         package, = cli.packages(recipe, sourcing.SnapshotSource(snapshot), root)

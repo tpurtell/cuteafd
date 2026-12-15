@@ -202,8 +202,6 @@ def main():
     args = parser.parse_args()
     prepare(args.root)
     recipe = cli.Recipe.load(args.recipe)
-    if not (args.root / "preflight.json").exists():
-        cli.preflight(recipe, args.root, device="cpu")
 
     def die(unit, done):
         if (unit, done) == (args.kill_unit, args.kill_groups):
