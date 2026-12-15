@@ -17,7 +17,8 @@ orchestration. Each package's verification and publication receipts live under
 
 Order: ``corpus`` (render the panel), ``audit``, ``run`` (``--layers N`` for a pilot over the leading
 layers), then ``verify --codebook NAME`` per package. A run starts with the layer probe (``probe.py``; the
-``probe`` command does it alone) unless the run root holds its receipt. Publishing (``publish``; its environment and run recipe are in ``publish.py``) is a separate step after a verification whose package checks all passed (the loader check is optional).
+``probe`` command does it alone) unless the run root holds its receipt, and goes on from its journal after a
+crash (``supervise.py``). Publishing (``publish``; its environment and run recipe are in ``publish.py``) is a separate step after a verification whose package checks all passed (the loader check is optional).
 """
 from __future__ import annotations
 
@@ -33,7 +34,7 @@ import sys
 import _thread
 import tomllib
 
-from . import naming, postpublish_inputs, profiles, publish as publishing, rotation as rotating
+from . import naming, postpublish_inputs, profiles, publish as publishing, rotation as rotating, supervise
 import hub_lfs
 from mc_postpublish import package_fence
 
@@ -707,8 +708,11 @@ def main(argv=None):
     elif args.command == "probe":
         result = probe(recipe, args.root, device=args.device, workers=args.workers, gpu_share=args.gpu_share)
     elif args.command == "run":
-        result = run(recipe, args.root, device=args.device, layers=args.layers, workers=args.workers,
-                     witness=args.witness, gpu_share=args.gpu_share)
+        if not supervise.is_attempt():
+            raise SystemExit(supervise.run(sys.argv[1:] if argv is None else argv, args.root))
+        with supervise.report(args.root, _indexed(args.device)):
+            result = run(recipe, args.root, device=args.device, layers=args.layers, workers=args.workers,
+                         witness=args.witness, gpu_share=args.gpu_share)
     else:
         result = verify(recipe, args.root, device=args.device, layers=args.layers, codebook=args.codebook,
                         planner=args.planner, gpu_share=args.gpu_share,
