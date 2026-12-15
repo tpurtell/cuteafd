@@ -50,7 +50,7 @@ encode per core matrix, and `run` replays no held-out records for this choice. T
 layers ("GPU memory", below) stay.
 
 `rotation = "wide"` (`fitq` only; the default is `"128"`) rotates each matrix's input over the largest power of two that
-divides its width, instead of in blocks of 128. Inputs that a tensor-parallel layout would split across GPUs stay at
+divides its width, at most 4,096, instead of in blocks of 128. Inputs that a tensor-parallel layout would split across GPUs stay at
 128, and so does every output. The adapter names the split inputs (`split_inputs`); one that does not is refused. The
 engine must run the widths a package has: the model's page in `docs/models/` lists them.
 

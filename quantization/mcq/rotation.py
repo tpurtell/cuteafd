@@ -7,8 +7,8 @@ output in Hadamard blocks whose widths the package records per matrix: the tenso
 MUL1) store flat signs that imply 128 x 128 and take no rotation.
 
 - ``"128"`` (the default): 128 x 128.
-- ``"wide"``: the input rotates over the largest power-of-two factor of its width (Qwen4-35B-A3B: hidden 2,048),
-  except where a tensor-parallel layout would split the input across GPUs, which keeps 128 per shard (its output
+- ``"wide"``: the input rotates over the largest power-of-two factor of its width (Qwen4-35B-A3B: hidden 2,048), at most
+  ``MAX``, except where a tensor-parallel layout would split the input across GPUs, which keeps 128 per shard (its output
   projections and every down_proj). The adapter declares those matrices (``Adapter.split_inputs``: name patterns, ``()`` for none); an
   adapter that does not declare them cannot take ``"wide"``. Outputs keep 128. The engine's int8 activation blocks
   stay 128 wide either way: only the rotation widens.
@@ -20,13 +20,14 @@ import re
 
 MODES = ("128", "wide")
 BASE = 128
+MAX = 4096         # the widest rotation the engine runs (cuteafd-loader-io ``MAX_ROTATION``)
 
 
 def widest(width):
-    """The largest power-of-two factor of ``width`` (at least 128 for a 128-aligned width)."""
+    """The largest power-of-two factor of ``width``, at most ``MAX`` (and at least 128 for a 128-aligned width)."""
     if type(width) is not int or width <= 0 or width % BASE:
         raise ValueError(f"a rotated width is a positive multiple of {BASE}, not {width!r}")
-    return width & -width
+    return min(width & -width, MAX)
 
 
 @dataclass(frozen=True)

@@ -25,6 +25,8 @@ def test_the_policy_takes_the_largest_power_of_two_factor_except_split_inputs():
     assert wide("model.layers.3.mlp.experts.7.gate_proj", 2048, 512) == (2048, 128)
     assert wide("model.layers.3.mlp.experts.7.down_proj", 512, 2048) == (128, 128)       # split across Sparks
     assert wide("model.layers.3.mlp.shared_expert.down_proj", 512, 2048) == (512, 128)
+    # The engine runs no rotation wider than 4,096 (``MAX_ROTATION``).
+    assert [wide("m", width, 128)[0] for width in (4096, 8192, 12288, 16384)] == [4096] * 4
     assert wide("m", 7168, 128) == (1024, 128) and wide("m", 2560, 128) == (512, 128) and wide("m", 384, 128) == (128, 128)
     assert rotating.NARROW("m", 2048, 512) == (128, 128) == rotating.Rotation()("m", 512, 2048)
     for width in (0, 100, 2049, 64):
@@ -240,12 +242,19 @@ def test_a_wide_package_states_its_widths_in_every_view_and_sign_record(wide, mo
     assert verify.package(wide.adapter, wide.plan, tiny.Codebook("fitq"), wide.output)["views"] == list(wide.plan.views)
 
 
+def _drop_a_row(entry, suffix):
+    next(row for key, row in entry["stored_tensors"].items() if key.endswith(suffix))["shape"][0] -= 1
+
+
 @pytest.mark.parametrize("change,message", [
     (lambda entry: entry.pop("rotation"), "states no rotation"),
     (lambda entry: entry.update(rotation={"input": 128}), "states no rotation"),
     (lambda entry: entry.update(rotation={"input": 128, "output": 128}), "differs from the plan"),
     (lambda entry: entry["stored_tensors"][next(key for key in entry["stored_tensors"] if key.endswith(".suh"))]
      .update(shape=[1, 99]), "does not carry"),
+    # The right row length with a row too few: some inputs, or outputs, would have no sign.
+    (lambda entry: _drop_a_row(entry, ".suh"), "does not carry"),
+    (lambda entry: _drop_a_row(entry, ".svh"), "does not carry"),
 ])
 def test_the_verifier_refuses_a_package_without_its_widths(wide, tmp_path, monkeypatch, change, message):
     import shutil
@@ -263,6 +272,19 @@ def test_the_verifier_refuses_a_package_without_its_widths(wide, tmp_path, monke
     # A classic codebook's package has no rotation record to check.
     verify.rotation_records(document["tensor_storage"], wide.plan, tiny.Codebook("mul1"),
                             [(module, module.bits[0]) for module in wide.plan.modules.values()])
+
+
+@pytest.mark.parametrize("width,accepted", [(128, True), (4096, True), (8192, False), (64, False), (384, False)])
+def test_the_verifier_refuses_a_width_the_engine_does_not_run_even_where_the_plan_has_it(width, accepted):
+    module = Module("m", 24576, 128, (8, 6))
+    plan = SimpleNamespace(rotation=SimpleNamespace(module=lambda module: (width, 128)))
+    storage = {"m": dict(rotation={"input": width, "output": 128},
+                         stored_tensors={"m.suh": dict(shape=[24576 // width, width]), "m.svh": dict(shape=[1, 128])})}
+    check = lambda: verify.rotation_records(storage, plan, tiny.Codebook("fitq"), [(module, 8)])
+    if accepted:
+        return check()
+    with pytest.raises(ValueError, match=f"m: the engine runs no {width}-wide rotation"):
+        check()
 
 
 def _declarations(config, quantize):

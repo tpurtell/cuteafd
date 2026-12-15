@@ -37,7 +37,7 @@ from pathlib import Path
 
 import torch
 
-from . import encode, plain
+from . import encode, plain, rotation as rotating
 from .adapters import first_units
 from .fork import REPOSITORY, fork_module
 from .heldout import Captures
@@ -255,8 +255,8 @@ def _fitq_codes(output, plan, codebook):
 
 def rotation_records(storage, plan, codebook, modules):
     """Every planned module's rotation record in one storage map (``tensor_storage``), for a codebook that states its
-    rotation: the record names the widths (``{"input": R_in, "output": R_out}``, refused when missing), they are the
-    plan's, and the record's sign tensors carry them as their row length."""
+    rotation: the record names the widths (``{"input": R_in, "output": R_out}``, refused when missing), the engine runs
+    them, they are the plan's, and the record's sign tensors hold one row of that length per block."""
     if not codebook.states_rotation:
         return
     for module, bits in modules:
@@ -267,14 +267,19 @@ def rotation_records(storage, plan, codebook, modules):
         if (not isinstance(stated, dict) or set(stated) != {"input", "output"}
                 or any(type(value) is not int for value in stated.values())):
             raise ValueError(f"{module.name}: the storage record states no rotation ({stated!r}); no width is implied")
+        for width in stated.values():
+            if not rotating.BASE <= width <= rotating.MAX or width & (width - 1):
+                raise ValueError(f"{module.name}: the engine runs no {width}-wide rotation")
         widths = plan.rotation.module(module)
         if (stated["input"], stated["output"]) != widths:
             raise ValueError(f"{module.name}: the storage record's rotation {stated} differs from the plan's {widths}")
         tensors = entry.get("stored_tensors", {})
-        for suffix, width in (("suh", widths[0]), ("svh", widths[1])):
+        for suffix, features, width in (("suh", module.in_features, widths[0]),
+                                        ("svh", module.stored_out_features, widths[1])):
             shape = tensors.get(f"{module.name}.{suffix}", {}).get("shape")
-            if not isinstance(shape, list) or len(shape) != 2 or shape[1] != width:
-                raise ValueError(f"{module.name}.{suffix} {shape} does not carry the {width}-wide rotation block")
+            if shape != [features // width, width]:
+                raise ValueError(f"{module.name}.{suffix} {shape} does not carry the {features // width} "
+                                 f"{width}-wide rotation blocks")
 
 
 def _format_field(codebook, config, quantize, what):
