@@ -2262,7 +2262,7 @@ impl<'a> QwenMoe<'a> {
         let exl3_spark = self
             .exl3
             .as_ref()
-            .map(|exl3| exl3.admitted_spark(solved, local.len()))
+            .map(|exl3| exl3.admitted_spark(&solved.facts, local.len()))
             .transpose()?
             .unwrap_or_default();
         let draft_experts = experts.mtp.as_ref().map(|mtp| DraftExpertPlacement {

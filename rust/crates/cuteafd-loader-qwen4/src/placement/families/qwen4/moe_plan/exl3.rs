@@ -820,10 +820,10 @@ impl Exl3Experts {
     }
 
     /// Fail-closed: verify every Spark rank's EXL3 weight arena, driver overhead, load staging,
-    /// execution owners (`decode` + `prefill`), and worker transport against `solved.facts`.
+    /// execution owners (`decode` + `prefill`), and worker transport against the solved `facts`.
     pub(super) fn admitted_spark(
         &self,
-        solved: &ResolvedPlan,
+        facts: &cuteafd_loader_placement::placement::planner::Facts,
         prefix: usize,
     ) -> Result<Vec<AdmittedSparkExl3>> {
         ensure!(
@@ -835,8 +835,7 @@ impl Exl3Experts {
             return Ok(Vec::new());
         };
         if prefix == self.layers {
-            let leaked = solved
-                .facts
+            let leaked = facts
                 .allocations
                 .iter()
                 .filter(|a| {
@@ -845,8 +844,7 @@ impl Exl3Experts {
                         && a.id.starts_with("qwen4moe:exl3.")
                 })
                 .count();
-            let leaked_tables = solved
-                .facts
+            let leaked_tables = facts
                 .driver_page_tables
                 .iter()
                 .filter(|m| {
@@ -861,8 +859,7 @@ impl Exl3Experts {
             return Ok(Vec::new());
         }
         let find_unique = |id: &str, location: Location, lifetime: Lifetime| -> Result<u64> {
-            let matches: Vec<_> = solved
-                .facts
+            let matches: Vec<_> = facts
                 .allocations
                 .iter()
                 .filter(|a| {
@@ -890,8 +887,7 @@ impl Exl3Experts {
             let expected_overhead =
                 cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(expected_resident);
             if expected_resident > 0 {
-                let tables: Vec<_> = solved
-                    .facts
+                let tables: Vec<_> = facts
                     .driver_page_tables
                     .iter()
                     .filter(|m| {
@@ -1106,6 +1102,46 @@ mod tests {
                     && a.category == Category::Experts && a.bytes > 0));
             }
         }
+        Ok(())
+    }
+
+    /// The rank list a launch seals its selection from (#830) carries the prefill mode each rank was
+    /// priced at, beside that mode's workspace.
+    #[test]
+    fn admitted_spark_ranks_carry_the_prefill_they_were_priced_at() -> Result<()> {
+        use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_qwen4_moe_mc_snapshot(dir.path(), "fitq", 3);
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
+            &CheckpointView::select(dir.path(), CoreView::Original)?, crate::FAMILIES)?;
+        let kit = tempfile::tempdir()?;
+        let manifest = kit.path().join("PROGRAMS.json");
+        crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", [2, 3]);
+        let mut workspaces = Vec::new();
+        for policy in [Policy::Int8, Policy::Exact] {
+            let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, policy)?
+                .with_sparks(&catalog, Some(&manifest), 2, 2048, 1, 64, MountMode::DirectMount, policy)?;
+            let mut contract = Contract {
+                phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+                spark_reply_formats: None,
+                resident_weight_limit: None,
+                page_rows: 256,
+                pool_page_multiple: 1,
+                maximum_pages: 16,
+                gpus: 1,
+                variables: vec![
+                    Variable::Prefill(vec![PrefillShape { rows: 2048, waves: 1 }]),
+                    Variable::Lanes(vec![1]),
+                ],
+                requires: vec![],
+                components: vec![],
+            };
+            experts.extend(&mut contract, &Activation::always(), 0)?;
+            let ranks = experts.admitted_spark(&contract.facts(&[0, 0], 8)?, 0)?;
+            assert_eq!(ranks.iter().map(|rank| rank.fitq_prefill).collect::<Vec<_>>(), [policy; 2]);
+            workspaces.push(ranks[0].workspace.device_bytes);
+        }
+        assert!(workspaces[0] < workspaces[1], "int8 and exact price different programs: {workspaces:?}");
         Ok(())
     }
 
