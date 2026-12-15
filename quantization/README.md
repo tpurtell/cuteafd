@@ -156,6 +156,17 @@ PY
 
 Once per brief, on a host with network: the revision is on the pinned origin's main. Fetch from the pinned URL itself, never from whatever `origin` points at: `git -C third_party/gptqmodel fetch https://github.com/tpurtell/GPTQModel.git main && git -C third_party/gptqmodel merge-base --is-ancestor $REV FETCH_HEAD`. The adapter's own vendor pins are checked by the adapter (`pins()`).
 
+## Comparing two calibration passes
+
+Do not judge two passes by the difference of their activations. BF16 rounding grows through the layers, and routed experts and the sparse attention turn small differences into large ones for some tokens. In Qwen4-35B-A3B, flipping the last bit of 1% of the values after layer 0 (3e-7 of the energy) gives 4% and 10% of the energy after layer 39, on two records of 700 and 780 tokens. The vendor model in BF16 is as far from itself in FP32, and so is every correct pass. Most of the growth lies between layers 10 and 23.
+
+Compare the next-token loss at the last boundary instead, and the activations only against this noise floor, measured on the same records.
+
+- **Score the model's own turns.** Inside a user or tool turn the model predicts badly (a loss of 4 to 11 here) while it reads the same text well without the template (0.6 to 2.2). That is neither a wrong text nor a wrong forward.
+- **Long documents:** take the loss of the assistant turns in blocks of 2,048 tokens. It must not rise with the position.
+- **Reference:** the vendor's layers on the same record, from the embedding on. On tokens 16,416 to 16,952 of a 17,569-token document two passes gave 0.688 and 0.691, the vendor 0.694.
+- A change of the record set alone also changes the bytes from layer 1 on: it moves the end of each expert's last chunk of rows.
+
 ## Environment
 
 - **Jobs.** `peerswarm job run --name <slug> --peer <peer> --item <N> --host kakapo --locks kakapo --exclusive --max-run <s> -- scripts/build/cuteafd-dev.sh expert -- <command>` on a GB10 host; `--host maxq --sync --locks maxq` with the `dev` role on maxq. Wait with `peerswarm job wait`. A job queued behind another GPU run needs a lock wait longer than the default 7,200 s.
