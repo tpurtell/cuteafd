@@ -1197,6 +1197,41 @@ mod tests {
         manifest
     }
 
+    /// `manifest` plus the fused decode program of every K8 policy.
+    fn with_fused(mut manifest: serde_json::Value, vocab: usize) -> serde_json::Value {
+        use serde_json::json;
+        let mut entries = Vec::new();
+        for policy in manifest["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
+            let [k, n, side] = ["input_features", "output_features", "sharded_side"].map(|key| policy[key].as_u64().unwrap() as usize);
+            let name = format!("{}_fused", policy["native_program"].as_str().unwrap());
+            policy["fused_program"] = json!(name);
+            let mut pointers = vec!["x", "payload", "suh"];
+            if side == 1 { pointers.push("svh"); }
+            pointers.extend(["scratch", "output"]);
+            let output = if side == 2 { "raw_f32" } else if n == vocab { "f32" } else { "bf16" };
+            entries.push(json!({"name": format!("dense_trellis_k6_{name}"), "capacity_rows": 128,
+                "pointers": pointers.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(), "scalars": [{"type": "int32"}, {"type": "int32"}],
+                "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fused_scratch_bytes(128, k, n).unwrap()},
+                "geometry": {"abi_version": 1, "fused_transform": true, "input_features": k, "output_features": n, "bits": 8,
+                    "codebook": policy["codebook"], "sharded_side": side, "max_rows": 128, "split_k_blocks": 8, "splits": k.div_ceil(1024),
+                    "input_dtype": "bf16", "output_dtype": output, "ctas_per_sm": 4, "exact_row_cap": 128, "decode_route_thresholds": []}}));
+        }
+        manifest["programs"].as_array_mut().unwrap().extend(entries);
+        manifest
+    }
+
+    /// `checkpoint` in FITQ format 2 with every matrix rotated in 128: the same signs in rows of 128, and the format's key.
+    fn with_signs_in_rows(mut checkpoint: Checkpoint) -> Checkpoint {
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
+        checkpoint.config["quantization_config"][FITQ_FORMAT_KEY] = serde_json::json!(FITQ_FORMAT_ROTATION);
+        for tensor in &mut checkpoint.tensors {
+            if tensor.meta.name.ends_with(".suh") || tensor.meta.name.ends_with(".svh") {
+                tensor.meta.shape = vec![tensor.meta.shape[0] / 128, 128];
+            }
+        }
+        checkpoint
+    }
+
     fn trellis_programs(charges: &super::super::core_admission::CoreCharges) -> Vec<&String> {
         charges.programs.iter().filter(|n| n.starts_with("dense_trellis_k6_")).collect()
     }
@@ -1387,41 +1422,31 @@ mod tests {
         Ok(())
     }
 
-    /// Item #840: GLM 5.3 Flash FITQ K4 + K8-compact core on 2 RTX + 2 Sparks with
-    /// `VISION=auto`, `AUDIO=auto`, `POOL_TOKENS=auto`, and `RTX_EXPERT_LAYERS` unset.
-    /// All 42 routed layers fit on the 2 RTX GPUs (`spark_expert_world == 0`) while
-    /// 1 Spark serves Vision (`spark_ranks == 1`). Planner must re-admit the full local
-    /// geometry (`PREFILL_WAVES=1, PREFILL_ROWS=4096`), refuse explicit multi-wave pins
-    /// by name, and preserve `PREFILL_WAVES=3` on `RTX_EXPERT_LAYERS=0` / `21` controls.
-    #[test]
-    fn glm5_flash_fitq_k8_two_rtx_two_sparks_840_re_admits_local_prefill_shape() -> Result<()> {
+    /// A GLM Flash FITQ K4 package with a compact core of width key `key` in `root`, its signs flat (format 1.0) or in
+    /// `rows` of 128 (format 2), with its program kit and a DFlash drafter: `(PROGRAMS.json, drafter)`.
+    fn write_fitq_package(root: &std::path::Path, key: usize, rows: bool) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
         use crate::plan::testing;
-        use cuteafd_loader_placement::placement::{ExpertHome, OnboardSetting};
-        use cuteafd_loader_plan::plan::{
-            deployment::{DeploymentOptions, DeploymentSpec},
-            encoder::EncoderKind,
-            layout::LayoutOptions,
-            ExpertPlacement, MediaMode, PlanOptions,
-        };
+        use cuteafd_loader_io::formats::exl3_storage::{core_width, Exl3Codebook};
         use serde_json::json;
 
+        let bits = core_width(key);
         let (cfg, mut checkpoint) = complete_fixture();
         checkpoint.config["quantization_config"]["codebook"] = json!("fitq");
-        checkpoint.config["quantization_config"]["core_bits"] = json!(8.0);
-        checkpoint.config["quantization_config"]["head_bits"] = json!(8.0);
+        checkpoint.config["quantization_config"]["core_bits"] = json!(bits as f64);
+        checkpoint.config["quantization_config"]["head_bits"] = json!(bits as f64);
         checkpoint.config["vision_config"] = json!({"depth":24,"hidden_size":1024,"intermediate_size":4096,
             "num_heads":16,"out_hidden_size":4096,"patch_size":14,"temporal_patch_size":2,"spatial_merge_size":2,
             "projection_intermediate_size":10240,"in_channels":3,"attention_bias":true,"hidden_act":"silu",
             "rms_norm_eps":1e-5,"swiglu_limit":10.0});
 
-        // Restamp the dense core + head to FITQ K8 (`shape[2] = 128`) and routed experts
+        // Restamp the dense core + head to FITQ K`bits` (`shape[2] = 16 * bits`) and routed experts
         // to FITQ K4 (`shape[2] = 64`), adding `fitq_srow` beside every `svh`.
         let mut row_scales = Vec::new();
         for tensor in &mut checkpoint.tensors {
             let is_routed_or_mtp = tensor.meta.name.contains(".mlp.experts.")
                 || tensor.meta.name.starts_with(&format!("{PREFIX}45."));
             if tensor.meta.name.ends_with(".trellis") && !is_routed_or_mtp {
-                tensor.meta.shape[2] = 16 * 8;
+                tensor.meta.shape[2] = 16 * bits;
                 tensor.meta.byte_length = tensor.meta.shape.iter().product::<usize>() as u64 * 2;
             } else if tensor.meta.name.ends_with(".mcg") {
                 tensor.meta.name = tensor.meta.name.replacen(".mcg", ".fitq", 1);
@@ -1436,7 +1461,29 @@ mod tests {
         checkpoint.weight_map = checkpoint.tensors.iter()
             .map(|t| (t.meta.name.clone(), t.shard.clone())).collect();
 
-        let root = tempfile::tempdir()?;
+        if rows { checkpoint = with_signs_in_rows(checkpoint); }
+        // The storage map beside the headers names each code, and each rotation the sign records state.
+        let mut storage = serde_json::Map::new();
+        for tensor in &checkpoint.tensors {
+            let Some((stem, suffix @ ("trellis" | "suh" | "svh" | "fitq" | "fitq_srow"))) = tensor.meta.name.rsplit_once('.') else { continue };
+            let entry = storage.entry(stem).or_insert_with(|| json!({"quant_format": "exl3", "stored_tensors": {}}));
+            if suffix == "trellis" {
+                let core = !stem.contains(".mlp.experts.") && !stem.starts_with(&format!("{PREFIX}45."));
+                let key = if core { key } else { tensor.meta.shape[2] / 16 };
+                entry["bits_per_weight"] = json!(core_width(key));
+                entry["codebook"] = json!(Exl3Codebook::Fitq.native_name(key));
+                if rows { entry["rotation"] = json!({"input": 128, "output": 128}); }
+            }
+            let dtype = match tensor.meta.dtype { DType::F16 => "float16", DType::I16 => "int16", _ => "int32" };
+            entry["stored_tensors"][&tensor.meta.name] = json!({"torch_dtype": dtype, "shape": tensor.meta.shape});
+        }
+        checkpoint.config["quantization_config"].as_object_mut().unwrap().extend([("method".into(), json!("exl3")),
+            ("out_scales".into(), json!("auto")), ("group_size".into(), json!(-1)), ("desc_act".into(), json!(false))]);
+        let mut document = checkpoint.config["quantization_config"].clone();
+        document["tensor_storage"] = storage.into();
+        std::fs::write(root.join("quantize_config.json"), document.to_string())?;
+        checkpoint.quantize_config = Some(document);
+
         let mut shards: BTreeMap<String, Vec<testing::Tensor>> = BTreeMap::new();
         for tensor in &checkpoint.tensors {
             let layer = tensor.meta.name.strip_prefix(PREFIX).and_then(|s| s.split_once('.')).map(|(l, _)| l).unwrap_or("shared");
@@ -1445,16 +1492,16 @@ mod tests {
         }
         let mut weight_map = serde_json::Map::new();
         for (name, tensors) in shards {
-            testing::write_safetensors(&root.path().join(&name), &tensors);
+            testing::write_safetensors(&root.join(&name), &tensors);
             for (tensor, ..) in tensors { weight_map.insert(tensor, json!(name)); }
         }
-        std::fs::write(root.path().join("config.json"), checkpoint.config.to_string())?;
-        std::fs::write(root.path().join("model.safetensors.index.json"), json!({"weight_map": weight_map}).to_string())?;
+        std::fs::write(root.join("config.json"), checkpoint.config.to_string())?;
+        std::fs::write(root.join("model.safetensors.index.json"), json!({"weight_map": weight_map}).to_string())?;
 
-        let share = root.path().join("share");
+        let share = root.join("share");
         std::fs::create_dir_all(&share)?;
         let core_inv = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
-        let mut manifest = with_a8(codebook_manifest(&cfg, &core_inv, 8, &["fitq_plain8"], None)?);
+        let mut manifest = with_a8(codebook_manifest(&cfg, &core_inv, bits, &[Exl3Codebook::Fitq.native_name(key)], None)?);
         let programs = manifest["programs"].as_array_mut().unwrap();
         for name in [
             "glmf_scored_index_topk_decode_m64", "glmf_dsa_candidate_merge",
@@ -1485,13 +1532,111 @@ mod tests {
                 }).to_string())?;
             }
         }
-        let draft = root.path().join("draft");
+        let draft = root.join("draft");
         std::fs::create_dir_all(&draft)?;
         std::fs::write(draft.join("config.json"), json!({"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":5,
             "num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":154880,
             "rms_norm_eps":1e-6,"sliding_window":2048,"rope_theta":10000.0,
             "dflash_config":{"target_layer_ids":[0,8,16,24,32],"conv_group_size":16,"selector_rank":256,"block_size":8,
                 "conv_kernel_size":2,"mask_token_id":0,"selector_top_k":16}}).to_string())?;
+        Ok((manifest_path, draft))
+    }
+
+    /// FITQ format 2 with every rotation 128 wide (#843) admits exactly as format 1.0 does: the same matrices, programs and
+    /// bytes, for both compact codes, exact and INT8 prefill, with and without fused K8 programs, on one and two RTX.
+    #[test]
+    fn dense_core_fitq_signs_in_rows_of_128_admit_like_flat_signs() -> Result<()> {
+        use super::super::core_admission::CoreCharges;
+        use cuteafd_loader_io::formats::exl3_storage::{core_width, FITQ_FORMAT_KEY, FITQ_Q4K6};
+        let int8 = cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8;
+        for (key, code, fused) in [(FITQ_Q4K6, "fitq_q4k6", false), (8, "fitq_plain8", false), (8, "fitq_plain8", true)] {
+            let (cfg, flat) = fitq_checkpoint(key);
+            let rows = with_signs_in_rows(fitq_checkpoint(key).1);
+            let (core, stated) = (CoreInventory::from_checkpoint(&cfg, &flat)?, CoreInventory::from_checkpoint(&cfg, &rows)?);
+            assert!(!core.projections.is_empty() && core.projections.values().all(|p| (p.rotation, p.bits) == (128, key)));
+            assert_eq!(format!("{:?}", stated.projections), format!("{:?}", core.projections), "{code}");
+            // The key and the shape go together.
+            let mut unstated = rows;
+            unstated.config["quantization_config"].as_object_mut().unwrap().remove(FITQ_FORMAT_KEY);
+            let error = format!("{:#}", CoreInventory::from_checkpoint(&cfg, &unstated).unwrap_err());
+            assert!(error.contains(FITQ_FORMAT_KEY), "{error}");
+            let mut kit = with_a8(codebook_manifest(&cfg, &core, core_width(key), &[code], None)?);
+            if fused { kit = with_fused(kit, cfg.vocab_size); }
+            for (ranks, policy) in [(1usize, EXACT), (1, int8), (2, EXACT), (2, int8)] {
+                let charge = |core: &CoreInventory|
+                    CoreCharges::from_package(&cfg, core, cfg.layers, ranks, None, 4096, 1, 64, None, false, policy, &kit);
+                let charges = charge(&stated)?;
+                assert_eq!(charges, charge(&core)?, "{code} {ranks} RTX {policy:?}");
+                let has = |suffix: &str| trellis_programs(&charges).iter().any(|n| n.ends_with(suffix));
+                assert_eq!((has("_a8"), has("_fused")), (policy == int8, fused), "{code} {ranks} RTX {policy:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A whole package in format 2 with every rotation 128 wide, routed experts included, opens and plans as in format 1.0:
+    /// on one RTX beside two Sparks and on two RTX with and without them, the same placement and bytes, and no input mix.
+    #[test]
+    fn fitq_package_with_signs_in_rows_of_128_plans_like_flat_signs() -> Result<()> {
+        use crate::plan::testing;
+        use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
+        use cuteafd_loader_placement::{plan::fitq_prefill::Policy, V41Exl3Layer, INPUT_MIX_SIGNS};
+        use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, MediaMode, PlanOptions};
+        for key in [FITQ_Q4K6, 8] {
+            let roots = [tempfile::tempdir()?, tempfile::tempdir()?];
+            let mut inputs = Vec::new();
+            for (root, rows) in roots.iter().zip([false, true]) {
+                let kit = write_fitq_package(root.path(), key, rows)?;
+                let input = testing::BudgetedPlanInput::open_with_families(root.path(), crate::FAMILIES)?;
+                let part = input.expert_catalog()?.exl3_spark_residency(V41Exl3Layer::Backbone(3), 2, 1)?;
+                assert!(part.input_rotation == 128 && part.buffers.iter().all(|b| b.name != INPUT_MIX_SIGNS));
+                inputs.push((input, kit));
+            }
+            // One RTX alone does not hold the K4 experts.
+            for (rtx, sparks) in [(1usize, 2usize), (2, 0), (2, 2)] { for policy in [Policy::Exact, Policy::Int8] {
+                let label = format!("K{key}, {rtx} RTX + {sparks} Sparks, {policy:?}");
+                let mut plans = Vec::new();
+                for (input, (manifest, draft)) in &inputs {
+                    let report = input.plan(&PlanOptions {
+                        placement: if sparks == 0 { ExpertPlacement::Local } else { ExpertPlacement::Sparks { ranks: sparks } },
+                        vision: MediaMode::Off, audio: MediaMode::Off,
+                        layout: Some(LayoutOptions {
+                            rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; rtx], head_split: rtx == 2,
+                            host_memory: Some(testing::SimulatedHost::raptor().host_ram), workspace_manifest: Some(manifest.clone()),
+                            glmf_drafter_snapshot: Some(draft.clone()), fitq_prefill: policy, ..Default::default() }),
+                        ..Default::default() })?;
+                    assert!(report.executable(), "{label}: {}", cuteafd_loader_plan::plan::render(&report));
+                    let placement = report.solver_placement.as_ref().unwrap();
+                    assert!(placement.items.len() == rtx && placement.items.iter().all(|items| !items.is_empty()), "{label}");
+                    plans.push((report.onboard_layers, report.spark_expert_world(), report.prefill_unit_rows, report.prefill_waves,
+                        placement.pool_tokens, format!("{:?}", placement.items), serde_json::to_value(&report.phase_ledger)?));
+                }
+                assert!(plans[0] == plans[1], "{label}: {plans:?}");
+            } }
+        }
+        Ok(())
+    }
+
+    /// Item #840: GLM 5.3 Flash FITQ K4 + K8-compact core on 2 RTX + 2 Sparks with
+    /// `VISION=auto`, `AUDIO=auto`, `POOL_TOKENS=auto`, and `RTX_EXPERT_LAYERS` unset.
+    /// All 42 routed layers fit on the 2 RTX GPUs (`spark_expert_world == 0`) while
+    /// 1 Spark serves Vision (`spark_ranks == 1`). Planner must re-admit the full local
+    /// geometry (`PREFILL_WAVES=1, PREFILL_ROWS=4096`), refuse explicit multi-wave pins
+    /// by name, and preserve `PREFILL_WAVES=3` on `RTX_EXPERT_LAYERS=0` / `21` controls.
+    #[test]
+    fn glm5_flash_fitq_k8_two_rtx_two_sparks_840_re_admits_local_prefill_shape() -> Result<()> {
+        use crate::plan::testing;
+        use cuteafd_loader_placement::placement::{ExpertHome, OnboardSetting};
+        use cuteafd_loader_plan::plan::{
+            deployment::{DeploymentOptions, DeploymentSpec},
+            encoder::EncoderKind,
+            layout::LayoutOptions,
+            ExpertPlacement, MediaMode, PlanOptions,
+        };
+        use serde_json::json;
+
+        let root = tempfile::tempdir()?;
+        let (manifest_path, draft) = write_fitq_package(root.path(), 8, false)?;
 
         let input = testing::BudgetedPlanInput::open_with_families(root.path(), crate::FAMILIES)?;
         let base_layout = LayoutOptions {
