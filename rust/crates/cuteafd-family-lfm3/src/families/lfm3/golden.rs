@@ -244,8 +244,13 @@ pub fn run(args: Args) -> Result<()> {
     let mut score = DenseRowMetrics::default();
     let mut wanted = generated.iter().copied().peekable();
     let mut host = vec![0u8; meta.vocab * 4];
-    for first in (0..context).step_by(chunk) {
-        let end = (first + chunk).min(context);
+    for range in super::prefix_probe::prefill_steps(
+        engine.bms(),
+        context,
+        chunk,
+        engine.ranks[0].work.capacity,
+    )? {
+        let (first, end) = (range.start, range.end);
         super::prefix_probe::append(&engine, &mut placement, &win.tokens[first..end])?;
         while let Some(&(raw_idx, pos)) = wanted.peek() {
             // Vendor rows predict the token at pos from the hidden state at pos-1.

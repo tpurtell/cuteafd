@@ -30,6 +30,103 @@ use cuteafd_engine::{
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use std::{cell::RefCell, collections::HashSet, ops::Range, path::Path, rc::Rc};
 
+fn validate_member_append(
+    cache_pages: usize,
+    cache_slots: usize,
+    served_context: usize,
+    p: &Placement,
+    input: &[u32],
+    pool: Option<&RefPagePool>,
+    written: &mut HashSet<u32>,
+) -> Result<usize> {
+    let end = p
+        .len
+        .checked_add(input.len())
+        .context("LFM3 sequence overflow")?;
+    ensure!(
+        !input.is_empty() && end <= served_context,
+        "invalid LFM3 append"
+    );
+    ensure!(p.slot < cache_slots, "LFM3 slot exceeds cache slots");
+    let total_pages = end.div_ceil(64);
+    let all_pages = p
+        .pages
+        .get(..total_pages)
+        .context("LFM3 append lacks pages")?;
+    for &page in all_pages {
+        ensure!((page as usize) < cache_pages, "LFM3 page out of cache range");
+    }
+    let writes = &all_pages[p.len / 64..];
+    for &page in writes {
+        ensure!(
+            written.insert(page),
+            "LFM3 writes overlap across packed members"
+        );
+        if let Some(pool) = pool {
+            ensure!(
+                (page as usize) < pool.capacity() && pool.refs(page) == 1,
+                "LFM3 append needs private writable pages"
+            )
+        }
+    }
+    Ok(end)
+}
+
+struct PlannedPrefill {
+    call_end: usize,
+    units: Vec<crate::shared::prefill_pipeline::Unit>,
+}
+
+/// Validate the full prefill append (end frontier, read/write page bounds,
+/// writable-page ownership, and final-unit logit width) up front so a split
+/// append can never mutate KV or `p.len` on an earlier unit before returning
+/// an error on a later chunk.
+fn plan_prefill_append(
+    cache_pages: usize,
+    cache_slots: usize,
+    served_context: usize,
+    unit_rows: usize,
+    head_rows: usize,
+    bms: bool,
+    p: &Placement,
+    tokens: &[u32],
+    logit_rows: usize,
+    scoring: bool,
+    pool: &RefPagePool,
+) -> Result<PlannedPrefill> {
+    ensure!(
+        !tokens.is_empty() && logit_rows <= tokens.len(),
+        "invalid LFM3 prefill logit range"
+    );
+    let mut written = HashSet::new();
+    let call_end = validate_member_append(
+        cache_pages,
+        cache_slots,
+        served_context,
+        p,
+        tokens,
+        Some(pool),
+        &mut written,
+    )?;
+    let units = crate::shared::bms_seal::call_units(bms, p.len, tokens.len(), unit_rows, 1, 1)?;
+    if !scoring && logit_rows > 0 {
+        let final_live = units
+            .last()
+            .context("empty LFM3 prefill unit plan")?
+            .rows
+            .len();
+        ensure!(
+            logit_rows <= final_live,
+            "LFM3 split prefill logit_rows ({logit_rows}) exceed final unit ({final_live})"
+        );
+        ensure!(
+            logit_rows <= head_rows,
+            "LFM3 prefill logit_rows ({logit_rows}) exceed head capacity ({head_rows})"
+        );
+    }
+    Ok(PlannedPrefill { call_end, units })
+}
+
 /// The actual LFM3 table builder used by legacy and candidate paths. The
 /// candidate calls it with a live pool witness, one eager unit, no graph cycle.
 fn pack_rows(
@@ -47,30 +144,15 @@ fn pack_rows(
     let mut written = HashSet::new();
     for (id, (p, input)) in members.iter().enumerate() {
         let start = tokens.len();
-        let end = p
-            .len
-            .checked_add(input.len())
-            .context("LFM3 sequence overflow")?;
-        ensure!(
-            !input.is_empty() && end <= served_context,
-            "invalid LFM3 append"
-        );
-        let writes = p
-            .pages
-            .get(p.len / 64..end.div_ceil(64))
-            .context("LFM3 append lacks pages")?;
-        for &page in writes {
-            ensure!(
-                (page as usize) < cap.pages && written.insert(page),
-                "LFM3 writes overlap across packed members"
-            );
-            if let Some(pool) = pool {
-                ensure!(
-                    (page as usize) < pool.capacity() && pool.refs(page) == 1,
-                    "LFM3 append needs private writable pages"
-                )
-            }
-        }
+        let end = validate_member_append(
+            cap.pages,
+            cap.slots,
+            served_context,
+            p,
+            input,
+            pool,
+            &mut written,
+        )?;
         tokens.extend_from_slice(input);
         segments.push(UnitSegment {
             sequence: id,
@@ -269,27 +351,24 @@ impl<'a> Runtime<'a> {
         scoring: Option<probe::ScoringRows<'_>>,
         pool: &RefPagePool,
     ) -> Result<Option<probe::ScoreLogits>> {
-        ensure!(
-            !tokens.is_empty() && logit_rows <= tokens.len(),
-            "invalid LFM3 prefill logit range"
-        );
-        let unit_rows = self.engine.ranks[0].work.capacity;
-        let units = crate::shared::bms_seal::call_units(
+        let base = &self.engine.ranks[0];
+        let plan = plan_prefill_append(
+            base.cache.layout.pages,
+            base.cache.layout.slots,
+            self.served_context,
+            base.work.capacity,
+            base.work.head_rows,
             self.engine.bms(),
-            p.len,
-            tokens.len(),
-            unit_rows,
-            1,
-            1,
+            p,
+            tokens,
+            logit_rows,
+            scoring.is_some(),
+            pool,
         )?;
-        let call_end = p
-            .len
-            .checked_add(tokens.len())
-            .context("LFM3 prefill call_end overflow")?;
         let head_first = tokens.len() - logit_rows;
-        let last_index = units.len() - 1;
+        let last_index = plan.units.len() - 1;
         let mut device_logits = None;
-        for (index, unit) in units.into_iter().enumerate() {
+        for (index, unit) in plan.units.into_iter().enumerate() {
             let first = unit.rows.start;
             let end = unit.rows.end;
             let chunk = &tokens[first..end];
@@ -305,7 +384,7 @@ impl<'a> Runtime<'a> {
                             pages: &p.pages,
                         })
                     },
-                    |_| Ok(call_end),
+                    |_| Ok(plan.call_end),
                 )?;
                 self.engine
                     .forward_bms_prefill(&prepared, &padded_tokens, &segments)?;
@@ -329,10 +408,6 @@ impl<'a> Runtime<'a> {
                     }
                 }
             } else if index == last_index && logit_rows > 0 {
-                ensure!(
-                    logit_rows <= live,
-                    "LFM3 split prefill logit_rows ({logit_rows}) exceed final unit ({live})"
-                );
                 device_logits = Some(self.head(live - logit_rows..live, live)?);
             }
         }
@@ -986,5 +1061,162 @@ mod tests {
             assert_eq!(bucket_rows(rows, 64), expected, "rows={rows}");
         }
         assert_eq!(bucket_rows(17, 32), 32);
+    }
+
+    #[test]
+    fn prefill_plan_validates_whole_split_append_before_first_unit() -> Result<()> {
+        let (cache_pages, cache_slots) = (8, 4);
+        let mut pool = RefPagePool::new(8, 64);
+        let pages = pool.alloc(3)?;
+        let tokens = vec![1u32; 8];
+        let p = Placement {
+            pages: pages.clone(),
+            slot: 0,
+            len: 60,
+        };
+
+        // Valid BMS split append: 60..64 (unit 0) + 64..68 (unit 1).
+        let ok = plan_prefill_append(
+            cache_pages,
+            cache_slots,
+            128,
+            64,
+            4,
+            true,
+            &p,
+            &tokens,
+            4,
+            false,
+            &pool,
+        )?;
+        assert_eq!(ok.call_end, 68);
+        assert_eq!(ok.units.len(), 2);
+        assert_eq!(ok.units[0].rows, 0..4);
+        assert_eq!(ok.units[1].rows, 4..8);
+
+        // Later chunk exceeds served_context: rejected up front even though unit 0 (60..64) fits.
+        assert!(
+            plan_prefill_append(
+                cache_pages,
+                cache_slots,
+                66,
+                64,
+                4,
+                true,
+                &p,
+                &tokens,
+                1,
+                false,
+                &pool,
+            )
+            .is_err(),
+            "later chunk past served_context must fail before unit 0"
+        );
+
+        // Later chunk lacks a backing page: rejected up front even though unit 0 has page 0.
+        let short_pages = Placement {
+            pages: vec![pages[0]],
+            slot: 0,
+            len: 60,
+        };
+        assert!(
+            plan_prefill_append(
+                cache_pages,
+                cache_slots,
+                128,
+                64,
+                4,
+                true,
+                &short_pages,
+                &tokens,
+                1,
+                false,
+                &pool,
+            )
+            .is_err(),
+            "missing later-chunk page must fail before unit 0"
+        );
+
+        // Later chunk targets a shared (non-private) page: rejected up front.
+        let mut shared_pool = RefPagePool::new(8, 64);
+        let src_pages = shared_pool.alloc(2)?;
+        let forked = shared_pool.fork(&src_pages, 128, 2)?;
+        assert_eq!(shared_pool.refs(src_pages[1]), 2);
+        let shared_second = Placement {
+            pages: vec![shared_pool.alloc(1)?[0], src_pages[1]],
+            slot: 0,
+            len: 60,
+        };
+        assert!(
+            plan_prefill_append(
+                cache_pages,
+                cache_slots,
+                128,
+                64,
+                4,
+                true,
+                &shared_second,
+                &tokens,
+                1,
+                false,
+                &shared_pool,
+            )
+            .is_err(),
+            "non-private later-chunk page must fail before unit 0"
+        );
+        drop(forked);
+
+        // Final-unit logit-width overflow (logit_rows=5 > final_live=4) rejected up front when not scoring.
+        assert!(
+            plan_prefill_append(
+                cache_pages,
+                cache_slots,
+                128,
+                64,
+                8,
+                true,
+                &p,
+                &tokens,
+                5,
+                false,
+                &pool,
+            )
+            .is_err(),
+            "logit_rows exceeding final unit must fail before unit 0"
+        );
+        // Scoring streams every unit's rows through head_spans, so logit_rows=8 across two units is valid.
+        let scored = plan_prefill_append(
+            cache_pages,
+            cache_slots,
+            128,
+            64,
+            4,
+            true,
+            &p,
+            &tokens,
+            8,
+            true,
+            &pool,
+        )?;
+        assert_eq!(scored.units.len(), 2);
+        // Non-scoring logit_rows exceeding head capacity rejected up front.
+        assert!(
+            plan_prefill_append(
+                cache_pages,
+                cache_slots,
+                128,
+                64,
+                2,
+                true,
+                &p,
+                &tokens,
+                4,
+                false,
+                &pool,
+            )
+            .is_err(),
+            "logit_rows exceeding head capacity must fail before unit 0"
+        );
+        Ok(())
     }
 }
