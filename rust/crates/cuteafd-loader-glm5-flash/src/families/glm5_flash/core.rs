@@ -119,7 +119,7 @@ impl CoreInventory {
                 && !leaf.contains(".experts."));
         let expected = expected(cfg);
         let projections = read_projections(checkpoint, &expected, selected,
-            |stem| split(cfg, stem).map(|split| CoreContract { family: "GLM Flash", widths: NATIVE_CORE_WIDTHS, split, view_varying: true, padded_outputs: false }))?;
+            |stem| split(cfg, stem).map(|split| CoreContract { wide_inputs: false, family: "GLM Flash", widths: NATIVE_CORE_WIDTHS, split, view_varying: true, padded_outputs: false }))?;
         let mut inventory = Self { projections, native: BTreeMap::new() };
         // Stage complete native MLA/FFN groups whenever a member is BF16.
         // KDA's packed BF16 path already preserves its source precision.
@@ -1109,6 +1109,20 @@ mod tests {
         (cfg, checkpoint)
     }
 
+    /// [`codebook_checkpoint`] with a FITQ core of width key `key`, named in the storage map where
+    /// the headers cannot (the metadata as the view's reader keeps it).
+    fn fitq_checkpoint(key: usize) -> (GlmNextConfig, Checkpoint) {
+        use cuteafd_loader_io::formats::exl3_storage::{core_width, fitq_shares_width, Exl3Codebook};
+        let (cfg, mut checkpoint) = codebook_checkpoint(core_width(key), "fitq");
+        if fitq_shares_width(key) {
+            let storage = checkpoint.tensors.iter().filter_map(|t| t.meta.name.strip_suffix(".trellis"))
+                .map(|stem| (stem.to_owned(), serde_json::json!({"codebook": Exl3Codebook::Fitq.native_name(key)})))
+                .collect::<serde_json::Map<_, _>>();
+            checkpoint.quantize_config = Some(serde_json::json!({"tensor_storage": storage}));
+        }
+        (cfg, checkpoint)
+    }
+
     /// A package manifest whose dense-trellis policies and programs exist once
     /// per codebook in `books`, optionally keeping the policies of one.
     fn codebook_manifest(cfg: &GlmNextConfig, core: &CoreInventory, bits: usize, books: &[&str],
@@ -1237,16 +1251,17 @@ mod tests {
     #[test]
     fn dense_core_fitq_resolves_fitq_programs_and_leaves_mul1_admission_unchanged() -> Result<()> {
         use super::super::core_admission::CoreCharges;
-        use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
+        use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::{core_width, Exl3Codebook, FITQ_Q4K6}};
         use cuteafd_loader_placement::{formats::trellis_core::CoreWeightLayout};
 
-        for (bits, code) in [(4usize, "fitq_t4"), (6, "fitq_t6"), (8, "fitq_plain8")] {
+        for (key, code) in [(4usize, "fitq_t4"), (6, "fitq_t6"), (FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
+            let bits = core_width(key);
             let (cfg, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
-            let (_, fitq_ckpt) = codebook_checkpoint(bits, "fitq");
+            let (_, fitq_ckpt) = fitq_checkpoint(key);
             let mul1_core = CoreInventory::from_checkpoint(&cfg, &mul1_ckpt)?;
             let fitq_core = CoreInventory::from_checkpoint(&cfg, &fitq_ckpt)?;
             assert_eq!(fitq_core.projections.len(), mul1_core.projections.len());
-            assert!(fitq_core.projections.values().all(|p| p.codebook == Exl3Codebook::Fitq && p.bits == bits
+            assert!(fitq_core.projections.values().all(|p| p.codebook == Exl3Codebook::Fitq && p.bits == key
                 && p.codebook.native_name(p.bits) == code));
 
             // Each FITQ shard owns its tiles plus the F16 row scales of its outputs; MUL1 bytes do not move.
@@ -1295,9 +1310,10 @@ mod tests {
         // FITQ_PREFILL=exact: the exact FITQ core splits K at every prefill row (SparkInfer
         // 52f7efb5 wide prefill), so the prefill slot owns the partial for every row it writes;
         // int8 never runs that core at prefill and keeps the 129-row split bound (#491).
-        for (bits, code) in [(6usize, "fitq_t6"), (8, "fitq_plain8")] {
+        for (key, code) in [(6usize, "fitq_t6"), (FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
+            let bits = core_width(key);
             let (cfg, mul1_ckpt) = codebook_checkpoint(bits, "mul1");
-            let (_, fitq_ckpt) = codebook_checkpoint(bits, "fitq");
+            let (_, fitq_ckpt) = fitq_checkpoint(key);
             let mul1_core = CoreInventory::from_checkpoint(&cfg, &mul1_ckpt)?;
             let fitq_core = CoreInventory::from_checkpoint(&cfg, &fitq_ckpt)?;
             let plain = codebook_manifest(&cfg, &mul1_core, bits, &["mul1", code], None)?;
@@ -1346,6 +1362,16 @@ mod tests {
                 }
             }
         }
+        // The two 6-bit codes never share programs, and one core holds one of them.
+        let (cfg, named) = fitq_checkpoint(FITQ_Q4K6);
+        let core = CoreInventory::from_checkpoint(&cfg, &named)?;
+        let t6_only = codebook_manifest(&cfg, &core, 6, &["fitq_t6"], None)?;
+        assert!(CoreCharges::from_package(&cfg, &core, cfg.layers, 1, None, 4096, 1, 64, None, false, EXACT, &t6_only).is_err());
+        let mut mixed = named;
+        let stem = core.projections.keys().next().unwrap();
+        mixed.quantize_config.as_mut().unwrap()["tensor_storage"].as_object_mut().unwrap().remove(stem);
+        let error = format!("{:#}", CoreInventory::from_checkpoint(&cfg, &mixed).unwrap_err());
+        assert!(error.contains("the K6 core mixes trellis codes fitq_t6 and fitq_q4k6"), "{error}");
         // A FITQ marker without its row scale, and a second marker, both fail closed.
         let (cfg, mut missing) = codebook_checkpoint(6, "fitq");
         missing.tensors.retain(|t| !t.meta.name.ends_with(".fitq_srow"));
@@ -1633,5 +1659,23 @@ mod tests {
                 (2752, 3, 8256));
         }
         Ok(())
+    }
+
+    /// Installed FITQ 1.0 packages (`CUTEAFD_TEST_GLMF_FITQ_SNAPSHOTS`, comma separated): no rotation record, flat signs,
+    /// every core matrix 128 wide in each view.
+    #[test]
+    #[ignore = "reads installed packages named by CUTEAFD_TEST_GLMF_FITQ_SNAPSHOTS"]
+    fn installed_fitq_packages_read_as_128_wide() {
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        for path in std::env::var("CUTEAFD_TEST_GLMF_FITQ_SNAPSHOTS").unwrap().split(',') {
+            for (view, compact) in [(CoreView::Original, false), (CoreView::K8Compact, true), (CoreView::K6Compact, true)] {
+                let checkpoint = Checkpoint::open_view(&CheckpointView::select(std::path::Path::new(path), view).unwrap()).unwrap();
+                let cfg = GlmNextConfig::from_hf(&checkpoint.config).unwrap();
+                let core = CoreInventory::from_checkpoint(&cfg, &checkpoint).unwrap();
+                assert_eq!(!core.projections.is_empty(), compact, "{path} {view}");
+                assert!(core.projections.values().all(|p| p.rotation == 128));
+                println!("{path} {view}: {} trellis core matrices", core.projections.len());
+            }
+        }
     }
 }

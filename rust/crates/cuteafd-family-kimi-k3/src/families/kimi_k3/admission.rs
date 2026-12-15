@@ -3071,11 +3071,11 @@ pub(super) mod tests {
             (2,"block_sparse_moe.routed_expert_down_proj",[3584,7168],3584),
             (2,"block_sparse_moe.routed_expert_up_proj",[7168,3584],7168)] {
             let stem=format!("language_model.model.layers.{layer}.{leaf}");
-            core.projections.insert(stem.clone(),CoreProjection{split:split(&stem).unwrap(),stem,
+            core.projections.insert(stem.clone(),CoreProjection{ rotation: 128,split:split(&stem).unwrap(),stem,
                 bits:6,codebook:Exl3Codebook::Mul1,shape,stored_outputs,source_bytes:0});
         }
         let stem="language_model.lm_head".to_owned();
-        core.projections.insert(stem.clone(),CoreProjection{split:split(&stem).unwrap(),stem,bits:6,
+        core.projections.insert(stem.clone(),CoreProjection{ rotation: 128,split:split(&stem).unwrap(),stem,bits:6,
             codebook:Exl3Codebook::Mul1,shape:[cfg.vocab_size,cfg.hidden],stored_outputs:cfg.vocab_size,source_bytes:0});
         for attention in [Some(AttentionPlacement::Layers),Some(AttentionPlacement::Heads)] {
             let mut i=inputs(&cfg);i.core=core.clone();i.attention=attention;

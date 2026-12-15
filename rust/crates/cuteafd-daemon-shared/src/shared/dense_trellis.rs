@@ -2,7 +2,7 @@
 use crate::shared::memory::device::{Allocation, Device};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category};
-use cuteafd_loader_io::{LoadedTensor, formats::dense_trellis::LoadedDenseTrellis, formats::dense_trellis::TrellisSide, formats::exl3_storage::exl3_module, formats::exl3_storage::Exl3Codebook};
+use cuteafd_loader_io::{LoadedTensor, formats::dense_trellis::LoadedDenseTrellis, formats::dense_trellis::TrellisSide, formats::exl3_storage::{core_width, exl3_module, tile_bytes, trellis_bytes, Exl3Codebook}};
 use cuteafd_loader_placement::{placement::Demand, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::Programs, Bf16F32Add, F32Bf16Narrow,
     dense_trellis::{DenseTrellisBuffers, DenseTrellisDispatch, DenseTrellisPolicy,
@@ -18,11 +18,16 @@ pub struct CoreWeightLayout {
     pub stem: String, pub side: cuteafd_loader_io::formats::dense_trellis::TrellisSide,
     pub rank: usize, pub ranks: usize, pub shape: [usize;2], pub bytes: usize, pub bits: usize,
     pub codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook,
+    /// The input's Hadamard block width.
+    pub rotation: usize,
 }
 impl CoreWeightLayout {
+    /// Bits per weight (4, 6 or 8) of the width key `bits`.
+    pub fn width(&self) -> usize { core_width(self.bits) }
     pub fn from_shared(layout: cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout) -> Self {
         Self { stem: layout.stem, side: layout.side, rank: layout.rank, ranks: layout.ranks,
-            shape: layout.shape, bytes: layout.bytes, bits: layout.bits, codebook: layout.codebook }
+            shape: layout.shape, bytes: layout.bytes, bits: layout.bits, codebook: layout.codebook,
+            rotation: layout.rotation }
     }
     pub fn new(projection: &cuteafd_loader_placement::formats::trellis_core::CoreProjection,
         side: TrellisSide, rank: usize, ranks: usize) -> Result<Self> {
@@ -49,13 +54,24 @@ impl CoreWeightLayout {
             byte_offset: tensor.info.byte_offset, byte_length: tensor.info.byte_length,
         })).collect::<BTreeMap<_, _>>();
         let suffixes = tensors.keys().copied().collect::<Vec<_>>();
-        let module = exl3_module(&self.stem, &suffixes, |suffix| metadata.get(suffix))?;
+        let module = self.module(&suffixes, |suffix| metadata.get(suffix))?;
         let loaded = self.pack(&module, |name| {
             let suffix = name.strip_prefix(&format!("{}.", self.stem)).context("native K6 source stem")?;
             tensors.remove(suffix).context("native K6 source member already consumed")
         })?;
         self.check(&loaded)?;
         Ok(loaded)
+    }
+
+    /// This projection as its headers store it, under the admitted width key: where two codes share
+    /// the tile width the headers give the other one, and the `.fitq` marker payload decides.
+    fn module<'m>(&self, suffixes: &[&str], member: impl Fn(&str) -> Option<&'m cuteafd_loader_io::SafetensorsTensorMetadata>)
+        -> Result<cuteafd_loader_io::formats::exl3_storage::Exl3Module> {
+        let mut module = exl3_module(&self.stem, suffixes, member)?;
+        ensure!(module.codebook == self.codebook && tile_bytes(module.bits) == tile_bytes(self.bits),
+            "{}: trellis codebook/bits differ from admission", self.stem);
+        module.bits = self.bits;
+        Ok(module)
     }
 
     /// The checkpoint members of this projection, by suffix.
@@ -68,7 +84,7 @@ impl CoreWeightLayout {
     pub fn shared_layout(&self) -> cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout {
         cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout {
             stem: self.stem.clone(), side: self.side, rank: self.rank, ranks: self.ranks,
-            shape: self.shape, bytes: self.bytes, bits: self.bits, codebook: self.codebook,
+            shape: self.shape, bytes: self.bytes, bits: self.bits, codebook: self.codebook, rotation: self.rotation,
         }
     }
 
@@ -112,8 +128,8 @@ impl CoreWeightLayout {
         let suffixes = self.members();
         let metadata = suffixes.iter().map(|&s| Ok((s, metadata(&format!("{stem}.{s}"))?.clone())))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let module = exl3_module(stem, &suffixes, |s| metadata.get(s))?;
-        ensure!(module.codebook == self.codebook && module.bits == self.bits, "{stem}: trellis codebook/bits differ from admission");
+        let module = self.module(&suffixes, |s| metadata.get(s))?;
+        ensure!(module.rotation() == [self.rotation, 128], "{stem}: rotation widths {:?} differ from admission", module.rotation());
         // The marker is four bytes: checked on the host while planning.
         let marker = crate::shared::checkpoint_read::read_tensor(checkpoint, &format!("{stem}.{}", self.codebook.marker()))?;
         ensure!(marker.bytes.as_slice() == self.codebook.marker_value(self.bits).to_le_bytes(),
@@ -127,8 +143,8 @@ impl CoreWeightLayout {
         ensure!(match self.side { TrellisSide::Output => local_k == k,
             TrellisSide::Input => local_n == n && local_k * self.ranks == k }
             && local_n % 128 == 0 && local_k % 128 == 0, "{stem}: K6 shard geometry");
-        let tile_bytes = 32 * module.bits;
-        let tile_payload = local_n * local_k * module.bits / 8;
+        let tile_bytes = tile_bytes(self.bits);
+        let tile_payload = trellis_bytes(local_k, local_n, self.bits);
         let payload = allocate(&format!("{stem}.trellis"), self.shared_layout().payload_bytes()?)?;
         let k16 = local_k / 16;
         let default = [n0..n0 + local_n];
@@ -139,7 +155,7 @@ impl CoreWeightLayout {
             && bands.iter().map(|b| b.len()).sum::<usize>() == local_n, "{stem}: invalid output bands");
         let mut offset = 0;
         for band in bands {
-            let size = band.len()*local_k*self.bits/8;
+            let size = trellis_bytes(local_k, band.len(), self.bits);
             let dst = Buffer { ptr: payload.buffer.ptr.wrapping_byte_add(offset), bytes: size, ..payload.buffer };
             for (kr, source) in self.payload_rects_band(checkpoint, n, k0, band.clone())? {
                 let rows = source.rows.len();
@@ -154,7 +170,7 @@ impl CoreWeightLayout {
             let mut lands = Vec::new();
             let mut bytes = 0;
             for span in spans {
-                let rect = Rect::tensor(checkpoint, &name, None, Some(span.start*2..span.end*2))?;
+                let rect = Rect::run(checkpoint, &name, span.start*2..span.end*2)?;
                 let size = rect.bytes();
                 lands.push((rect, bytes));
                 bytes += size;
@@ -171,7 +187,7 @@ impl CoreWeightLayout {
             let mut lands = Vec::new();
             let mut bytes = 0;
             for span in bands {
-                let rect = Rect::tensor(checkpoint, &name, None, Some(span.start*2..span.end*2))?;
+                let rect = Rect::run(checkpoint, &name, span.start*2..span.end*2)?;
                 let size = rect.bytes();
                 lands.push((rect, bytes));
                 bytes += size;
@@ -184,7 +200,8 @@ impl CoreWeightLayout {
         let svh = vector("svh", bands)?;
         ensure!(payload.buffer.bytes + suh.buffer.bytes + svh.buffer.bytes == self.bytes,
             "{stem}: K6 shard differs from admitted bytes");
-        Ok(CoreWeights { payload, suh, svh, shape: self.shape, side: self.side, bits: self.bits, codebook: self.codebook })
+        Ok(CoreWeights { payload, suh, svh, shape: self.shape, side: self.side, bits: self.bits, codebook: self.codebook,
+            rotation: self.rotation })
     }
 
     /// Header-only source windows shared by recorded loading and admission tests.
@@ -202,7 +219,7 @@ impl CoreWeightLayout {
         k0: usize, band: std::ops::Range<usize>) -> Result<Vec<(usize, crate::shared::experts::rtx::dense::Rect)>> {
         use crate::shared::experts::rtx::dense::{Rect, TRANSFORM_BYTES};
         let local_k = self.shape[1];
-        let tile_bytes = 32 * self.bits;
+        let tile_bytes = tile_bytes(self.bits);
         let trellis = format!("{}.trellis", self.stem);
         // Checkpoint [K16][N16][tile]: each shard is a column window of K16 rows.
         let cols = (band.start / 16) * tile_bytes..band.end / 16 * tile_bytes;
@@ -221,6 +238,7 @@ impl CoreWeightLayout {
     }
     pub fn pack(&self,module:&cuteafd_loader_io::formats::exl3_storage::Exl3Module,
         read:impl FnMut(&str)->Result<LoadedTensor>) -> Result<cuteafd_loader_io::formats::dense_trellis::LoadedDenseTrellis> {
+        ensure!(module.rotation() == [self.rotation, 128], "{}: rotation widths {:?} differ from admission", self.stem, module.rotation());
         let loaded=cuteafd_loader_io::formats::dense_trellis::load_native_shard(&self.stem,module,self.side,self.rank,self.ranks,read)?;
         ensure!(loaded.codebook==self.codebook && loaded.shard.shape==self.shape
             && loaded.shard.payload.len()+loaded.shard.suh.len()+loaded.shard.svh.len()==self.bytes,
@@ -247,13 +265,19 @@ impl CoreWeightLayout {
             Ok(owner)
         };
         Ok(CoreWeights{payload:upload("trellis",&shard.payload)?,suh:upload("suh",&shard.suh)?,svh:upload("svh",&shard.svh)?,
-            shape:self.shape,side:self.side,bits:self.bits,codebook:self.codebook})
+            shape:self.shape,side:self.side,bits:self.bits,codebook:self.codebook,rotation:self.rotation})
     }
 }
 pub struct CoreWeights<'a> {
     pub payload:Allocation<'a>, pub suh:Allocation<'a>, pub svh:Allocation<'a>,
     pub shape:[usize;2], pub side:cuteafd_loader_io::formats::dense_trellis::TrellisSide, pub bits:usize,
     pub codebook:cuteafd_loader_io::formats::exl3_storage::Exl3Codebook,
+    /// The input's Hadamard block width: a projection launches only with a program of the same width.
+    pub rotation:usize,
+}
+impl CoreWeights<'_> {
+    /// Bits per weight (4, 6 or 8) of the width key `bits`, as program policies state it.
+    pub fn width(&self) -> usize { core_width(self.bits) }
 }
 
 
@@ -643,6 +667,13 @@ impl<'a> Projection<'a> {
         let policy=DenseTrellisPolicy::from_package_geometry_bits(programs,input,output,side,bits,book)?;
         Ok(Self{program:DenseTrellisDispatch::load(programs,policy,rows,dtype)?})
     }
+    /// [`Self::load_geometry_bits`] for weights whose input rotates in `rotation`-wide blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_rotated(programs:&'a Programs<'a>,input:usize,output:usize,side:usize,bits:usize,
+        book:&str,rotation:usize,rows:usize,dtype:TrellisDType)->Result<Self> {
+        let policy=DenseTrellisPolicy::from_package_rotated(programs,input,output,side,bits,book,rotation)?;
+        Ok(Self{program:DenseTrellisDispatch::load(programs,policy,rows,dtype)?})
+    }
     /// Base-only form: loads only exact-row base programs without touching `*_live` twins.
     /// Call [`Self::bind_live`] during bucket admission when live decode graphs activate.
     pub fn load_geometry_bits_base_only(programs:&'a Programs<'a>,input:usize,output:usize,side:usize,bits:usize,
@@ -668,7 +699,7 @@ impl<'a> Projection<'a> {
             cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
         let book=weights.codebook.native_name(weights.bits);
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side && book==policy.codebook
-            && weights.bits==policy.bits,
+            && weights.width()==policy.bits && weights.rotation==policy.rotation,
             "trellis projection and resident weight geometry/width/codebook differ");
         let b=scratch.buffers(input,weights);self.program.core(rows,b,stream)?;Ok(b.accumulator)
     }
@@ -681,7 +712,7 @@ impl<'a> Projection<'a> {
         let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
             cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
-            && codebook(weights)==policy.codebook && weights.bits==policy.bits
+            && codebook(weights)==policy.codebook && weights.width()==policy.bits && weights.rotation==policy.rotation
             && accumulator.bytes>=rows*policy.output*4,"trellis F32 core destination geometry/width/codebook");
         let b=DenseTrellisBuffers{accumulator,..scratch.buffers(input,weights)};
         self.program.core(rows,b,stream)?;Ok(())
@@ -694,7 +725,7 @@ impl<'a> Projection<'a> {
         let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
             cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
-            && codebook(weights)==policy.codebook && weights.bits==policy.bits,
+            && codebook(weights)==policy.codebook && weights.width()==policy.bits && weights.rotation==policy.rotation,
             "trellis projection and resident weight geometry/width/codebook differ");
         ensure!(scratch.buffers.contains_key("a8"),"FITQ A8 prefill scratch not admitted in this slot");
         Ok(())
@@ -721,7 +752,7 @@ impl<'a> Projection<'a> {
             cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
         ensure!(policy.side!=2,"K-split output requires F32 peer reduction before egress");
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
-            && codebook(weights)==policy.codebook && weights.bits==policy.bits,
+            && codebook(weights)==policy.codebook && weights.width()==policy.bits && weights.rotation==policy.rotation,
             "trellis projection and resident weight geometry/width/codebook differ");
         let b=scratch.buffers(input,weights);
         self.program.local(rows,b,output,stream)?;Ok(())
@@ -745,7 +776,7 @@ impl<'a> Projection<'a> {
         let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
             cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
-            && codebook(weights)==policy.codebook && weights.bits==policy.bits
+            && codebook(weights)==policy.codebook && weights.width()==policy.bits && weights.rotation==policy.rotation
             && accumulator.bytes>=rows*policy.output*4,"trellis F32 core destination geometry/width/codebook");
         let b=DenseTrellisBuffers{accumulator,..scratch.buffers(input,weights)};
         self.program.core_live(rows,b,step_header,stream)?;Ok(())
@@ -764,7 +795,7 @@ impl<'a> Projection<'a> {
             cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>2};
         ensure!(policy.side!=2,"K-split output requires F32 peer reduction before egress");
         ensure!(weights.shape==[policy.output,policy.input] && side==policy.side
-            && codebook(weights)==policy.codebook && weights.bits==policy.bits,
+            && codebook(weights)==policy.codebook && weights.width()==policy.bits && weights.rotation==policy.rotation,
             "trellis projection and resident weight geometry/width/codebook differ");
         let b=scratch.buffers(input,weights);
         self.program.local_live(rows,b,output,step_header,stream)?;Ok(())
@@ -829,8 +860,11 @@ impl<'a> CoreHead<'a> {
         admitted: &cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout, tag: Tag) -> Result<Self> {
         ensure!(weights.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output,
             "GLM K6 head must be whole on rank 0");
-        let projection = device.run(|| Projection::load_geometry_bits_base_only(programs, weights.shape[1], weights.shape[0],
-            1, weights.bits, codebook(weights), rows, TrellisDType::F32))?;
+        let projection = device.run(|| {
+            let policy = DenseTrellisPolicy::from_package_rotated(programs, weights.shape[1], weights.shape[0], 1,
+                weights.width(), codebook(weights), weights.rotation)?;
+            Ok(Projection { program: DenseTrellisDispatch::load_base_only(programs, policy, rows, TrellisDType::F32)? })
+        })?;
         let layout = ProjectionLayout::new(&projection.program, rows)?;
         ensure!(admitted.rows == layout.rows && admitted.extents == layout.extents,
             "GLM K6 head scratch differs from admission");
@@ -884,7 +918,7 @@ mod upload_tests {
         // A FITQ payload plane also carries its 256 F16 row scales after the tiles.
         for (bits, codebook) in [4,6,8].into_iter().flat_map(|bits| [(bits, Exl3Codebook::Mcg), (bits, Exl3Codebook::Fitq)]) {
             let payload_bytes = 256*128*bits/8 + codebook.row_scale_bytes(256);
-            let layout = CoreWeightLayout { stem: format!("model.k{bits}"), side: TrellisSide::Output,
+            let layout = CoreWeightLayout { rotation: 128, stem: format!("model.k{bits}"), side: TrellisSide::Output,
                 rank:0,ranks:1,shape:[256,128],bytes:payload_bytes+2*(256+128),bits,codebook };
             let requests = layout.shared_layout().arena_tensors(&layout.stem)?;
             let loaded = || LoadedDenseTrellis { codebook: layout.codebook, shard: NativeTrellisShard {
@@ -910,6 +944,106 @@ mod upload_tests {
             }
             assert_eq!(inventory.receipts.iter().filter(|r| r.allocation.view.is_none()).count(),1);
             assert_eq!(inventory.receipts.iter().filter(|r| r.allocation.view.is_some()).count(),3);
+        }
+        Ok(())
+    }
+
+    /// FITQ core matrices through the recorded loader, from files (#843): format 2 stores a sign vector in rows of its
+    /// rotation width, format 1.0 flat. The same bytes land from both, for each code, whole and split over two RTX, by
+    /// mount and as pushed records, and equal the host loader's. A sign record of another shape is refused by name.
+    #[test]
+    fn recorded_fitq_loads_are_the_same_bytes_for_flat_and_rowed_signs() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
+        use cuteafd_loader_placement::{formats::trellis_core::{CoreProjection, CoreSplit}, plan::{testing, Checkpoint}};
+        use crate::shared::experts::rtx::dense::DenseLoad;
+        use std::os::unix::fs::FileExt;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        for device in 0..2 { fixture.configure_memory(&library, device, 256 << 20)?; }
+        // (stem, outputs, inputs, split, input rotation in format 2): Qwen4's and GLM Flash's kinds of matrix.
+        let matrices = [("a.qkv", 1024, 2048, CoreSplit::Output, 2048), ("a.o", 2048, 512, CoreSplit::Input, 128),
+            ("a.q_b", 512, 1536, CoreSplit::Output, 512), ("a.gate", 256, 4096, CoreSplit::Output, 4096),
+            ("lm_head", 1920, 2048, CoreSplit::Whole, 2048)];
+        for bits in [6, FITQ_Q4K6, 8] {
+            let write = |shape: &dyn Fn(&str, &str, usize, usize) -> Vec<usize>| -> Result<(tempfile::TempDir, Checkpoint)> {
+                let dir = tempfile::tempdir()?;
+                let mut tensors = Vec::new();
+                for (stem, n, k, _, rotation) in matrices {
+                    for mut tensor in testing::exl3_codebook(stem, n, k, bits, "fitq") {
+                        let suffix = tensor.0.rsplit_once('.').unwrap().1.to_owned();
+                        if suffix == "suh" { tensor.2 = shape(stem, "suh", k, rotation); }
+                        if suffix == "svh" { tensor.2 = shape(stem, "svh", n, 128); }
+                        tensors.push(tensor);
+                    }
+                }
+                testing::write_snapshot(dir.path(), &serde_json::json!({}), &tensors, None);
+                let checkpoint = Checkpoint::open(dir.path())?;
+                let file = std::fs::OpenOptions::new().write(true).open(dir.path().join("model-00001-of-00001.safetensors"))?;
+                for tensor in &checkpoint.tensors {
+                    let (name, seed) = (&tensor.meta.name, tensor.meta.name.bytes().map(u64::from).sum::<u64>());
+                    let halves = |value: &dyn Fn(u64) -> u16| (0..tensor.meta.byte_length / 2).flat_map(|i| value(i + seed).to_le_bytes())
+                        .collect::<Vec<_>>();
+                    let bytes = if name.ends_with(".fitq") { Exl3Codebook::Fitq.marker_value(bits).to_le_bytes().to_vec() }
+                        else if name.ends_with(".fitq_srow") { halves(&|i| 0x3c00 + (i % 911) as u16) }
+                        // Signs that repeat in no block width, so a misplaced row shows.
+                        else if name.ends_with("uh") || name.ends_with("vh") { halves(&|i| 0x3c00 | (u16::from(i * i % 8191 % 3 == 0) << 15)) }
+                        else { (0..tensor.meta.byte_length).map(|i| ((i + seed).wrapping_mul(17) % 251) as u8).collect() };
+                    file.write_all_at(&bytes, tensor.meta.byte_offset)?;
+                }
+                Ok((dir, checkpoint))
+            };
+            let layout = |stem: &str, side, rank, ranks, rotation| -> Result<CoreWeightLayout> {
+                let (_, n, k, split, _) = *matrices.iter().find(|m| m.0 == stem).unwrap();
+                CoreWeightLayout::new(&CoreProjection { rotation, stem: stem.into(), bits, codebook: Exl3Codebook::Fitq,
+                    shape: [n, k], stored_outputs: n, split, source_bytes: 0 }, side, rank, ranks)
+            };
+            let (_flat_dir, flat) = write(&|_, _, features, _| vec![features])?;
+            let (_rows_dir, rows) = write(&|_, _, features, width| vec![features / width, width])?;
+            for (stem, _, _, split, rotation) in matrices {
+                for (rank, ranks) in if split == CoreSplit::Whole { vec![(0, 1)] } else { vec![(0, 1), (0, 2), (1, 2)] } {
+                    let side = if split == CoreSplit::Input && ranks == 2 { TrellisSide::Input } else { TrellisSide::Output };
+                    let device = Device { library: &library, id: rank as i32 };
+                    let mut landed = Vec::new();
+                    for (checkpoint, rotation) in [(&flat, 128), (&rows, rotation)] {
+                        let label = format!("{stem} K{bits} rank {rank}/{ranks} rotation {rotation}");
+                        let layout = layout(stem, side, rank, ranks, rotation)?;
+                        let host = layout.read(|name| crate::shared::checkpoint_read::read_tensor(checkpoint, name))?.shard;
+                        let weights = layout.load_recorded(device, checkpoint, &DenseLoad::mount(&library), std::ptr::null_mut())
+                            .with_context(|| label.clone())?;
+                        assert_eq!(weights.rotation, rotation, "{label}");
+                        let got = [&weights.payload, &weights.suh, &weights.svh].map(|owner| {
+                            let mut bytes = vec![0; owner.buffer.bytes];
+                            device.run(|| library.copy_d2h_quiescent(&mut bytes, owner.buffer)).unwrap(); bytes
+                        });
+                        assert_eq!(got[1], host.suh, "{label}: input signs");
+                        assert_eq!(got[2], host.svh, "{label}: output signs");
+                        assert!(got[0] == host.payload, "{label}: payload");
+                        // The pushed form carries the same source windows.
+                        let push = DenseLoad::push(&library);
+                        let pushed = layout.load_recorded(device, checkpoint, &push, std::ptr::null_mut())?;
+                        let (operands, _) = push.sink.as_ref().unwrap().take();
+                        for (owner, expected) in [(&pushed.suh, &host.suh), (&pushed.svh, &host.svh)] {
+                            let operand = operands.iter().find(|o| o.buffer.ptr == owner.buffer.ptr).context("pushed signs")?;
+                            let mut bytes = vec![0; operand.bytes];
+                            for (rect, at) in &operand.lands { rect.read(&mut bytes[*at..*at + rect.bytes()])?; }
+                            assert_eq!(&bytes, expected, "{label}: pushed signs");
+                        }
+                        landed.push(got);
+                    }
+                    assert!(landed[0] == landed[1], "{stem} K{bits} rank {rank}/{ranks}: formats differ");
+                }
+            }
+            // Sign records whose shape is not the matrix's: refused by the matrix's name, whichever vector it is.
+            for (bad, shape) in [("svh", vec![1024 / 256, 256]), ("svh", vec![128, 1024 / 128]), ("svh", vec![7, 128]),
+                ("suh", vec![2048 / 512, 512]), ("suh", vec![3, 2048]), ("suh", vec![1, 2, 1024])] {
+                let (_dir, checkpoint) = write(&|stem, suffix, features, width|
+                    if stem == "a.qkv" && suffix == bad { shape.clone() } else { vec![features / width, width] })?;
+                let error = layout("a.qkv", TrellisSide::Output, 0, 1, 2048)?
+                    .load_recorded(Device { library: &library, id: 0 }, &checkpoint, &DenseLoad::mount(&library), std::ptr::null_mut())
+                    .err().with_context(|| format!("{bad} {shape:?} loaded"))?;
+                assert!(format!("{error:#}").contains("a.qkv"), "{bad} {shape:?}: {error:#}");
+            }
         }
         Ok(())
     }
@@ -992,6 +1126,7 @@ mod upload_tests {
             }
             for buf in scratch.buffers.values_mut() { buf.flags = 0; }
             let mut weights = CoreWeights {
+                rotation: 128,
                 payload: Allocation::new(device, k * n, crate::shared::memory::TEST)?,
                 suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
                 svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
@@ -1154,6 +1289,7 @@ mod upload_tests {
                 buf.flags = 0;
             }
             let mut weights = CoreWeights {
+                rotation: 128,
                 payload: Allocation::new(device, k * n * 6 / 8, crate::shared::memory::TEST)?,
                 suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
                 svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
@@ -1339,3 +1475,6 @@ mod core_into_live_tests {
         assert!(partial.contains("self.program.output_live(rows,core,weights.svh.buffer,output,step_header,stream)"));
     }
 }
+
+#[cfg(test)]
+mod gpu_tests;

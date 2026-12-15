@@ -131,22 +131,22 @@ impl CoreCharges {
             let side = if weight.side == TrellisSide::Input { 2 } else { 1 };
             let is_head = weight.stem == "lm_head";
             let resolved = cuteafd_ffi::dense_trellis::validate_package_geometry_bits(manifest,
-                weight.shape[1], weight.shape[0], side, weight.bits, book,
+                weight.shape[1], weight.shape[0], side, weight.width(), book,
                 if is_head { decode_rows.max(draft_rows.unwrap_or(1)) } else { unit.max(decode_rows) },
                 if is_head { cuteafd_ffi::dense_trellis::TrellisDType::F32 }
                 else { cuteafd_ffi::dense_trellis::TrellisDType::Bf16 })?;
             if resolved.len() == 4 {
-                fused_keys.insert((weight.shape[1], weight.shape[0], side, weight.bits, book, is_head));
+                fused_keys.insert((weight.shape[1], weight.shape[0], side, weight.width(), book, is_head));
             }
             programs.extend(resolved);
             // FITQ A8 prefill: a separate typed bundle, never part of the exact chain's names.
             if fitq_prefill.dense() && !is_head && weight.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {
                 let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(manifest, weight.shape[1], weight.shape[0],
-                    side, weight.bits, book, unit.max(decode_rows))?
+                    side, weight.width(), book, unit.max(decode_rows))?
                     .with_context(|| format!("FITQ_PREFILL=int8: the package has no FITQ A8 prefill program for {} \
                         ({book} K{} N{} side {side}); use placement inputs exported with the A8 ABI or set FITQ_PREFILL=exact",
                         weight.stem, weight.shape[1], weight.shape[0]))?;
-                a8_bytes.insert((weight.shape[1], weight.shape[0], side, weight.bits, book), bundle.scratch);
+                a8_bytes.insert((weight.shape[1], weight.shape[0], side, weight.width(), book), bundle.scratch);
                 programs.insert(bundle.program);
             }
         }
@@ -178,7 +178,7 @@ impl CoreCharges {
         for name in native_names.iter().flatten().flatten() { lookup(name)?; programs.insert(name.clone()); }
         let has_fused = |w: &CoreWeightLayout| fused_keys.contains(&(
             w.shape[1], w.shape[0], if w.side == TrellisSide::Input { 2 } else { 1 },
-            w.bits, w.codebook.native_name(w.bits), w.stem == "lm_head",
+            w.width(), w.codebook.native_name(w.bits), w.stem == "lm_head",
         ));
         let projection = |body: &[CoreWeightLayout], rows, prefill: bool| -> Result<Option<ProjectionScratchLayout>> {
             let mut result: Option<ProjectionScratchLayout> = None;
@@ -188,10 +188,10 @@ impl CoreCharges {
                 // program replaces the exact core, prefill never runs that core; elsewhere the
                 // exact core's split-K partial spans the rows it writes (every row for FITQ).
                 let layout = match a8_bytes.get(&(w.shape[1], w.shape[0],
-                    if w.side == TrellisSide::Input { 2 } else { 1 }, w.bits, book)).filter(|_| prefill) {
+                    if w.side == TrellisSide::Input { 2 } else { 1 }, w.width(), book)).filter(|_| prefill) {
                     Some(&bytes) => ProjectionScratchLayout::new_with_fused(w.shape[1], w.shape[0], rows, has_fused(w))?
                         .with_a8(bytes)?,
-                    None => ProjectionScratchLayout::for_exact_core(w.shape[1], w.shape[0], rows, has_fused(w), book, w.bits)?,
+                    None => ProjectionScratchLayout::for_exact_core(w.shape[1], w.shape[0], rows, has_fused(w), book, w.width())?,
                 };
                 if let Some(result) = &mut result { result.merge(&layout)?; } else { result = Some(layout); }
             }

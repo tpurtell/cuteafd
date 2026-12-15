@@ -920,7 +920,7 @@ mod core_owner_tests {
     fn inventory(layer: usize, leaves: &[(&str, [usize; 2])]) -> CoreInventory {
         CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections: leaves.iter().map(|(leaf, shape)| {
             let stem = format!("language_model.model.layers.{layer}.{leaf}");
-            let projection = CoreProjection { stem: stem.clone(), bits: 6, codebook: Exl3Codebook::Mul1,
+            let projection = CoreProjection { rotation: 128, stem: stem.clone(), bits: 6, codebook: Exl3Codebook::Mul1,
                 shape: *shape, stored_outputs: shape[0], split: cuteafd_loader_kimi_k3::families::kimi_k3::core::split(&stem).unwrap(),
                 source_bytes: 0 };
             (stem, projection)
@@ -1119,6 +1119,7 @@ mod core_owner_tests {
         let mut cfg=fixture_config();cfg.vocab_size=128;
         let stem="language_model.lm_head".to_owned();
         let core=CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections:BTreeMap::from([(stem.clone(),CoreProjection{
+            rotation: 128,
             stem,bits:6,codebook:Exl3Codebook::Mul1,shape:[cfg.vocab_size,cfg.hidden],
             stored_outputs:cfg.vocab_size,split:CoreSplit::Whole,source_bytes:0})])};
         let baseline=GlobalLayout::pair(&cfg)?;
@@ -1147,6 +1148,7 @@ mod core_owner_tests {
         cfg.vocab_size = 128;
         let stem = "language_model.lm_head".to_owned();
         let core = CoreInventory { selected_core_view: None, shared_pmul_k2: false, native: BTreeMap::new(), projections: BTreeMap::from([(stem.clone(), CoreProjection {
+            rotation: 128,
             stem, bits: 6, codebook: Exl3Codebook::Mul1, shape: [cfg.vocab_size, cfg.hidden],
             stored_outputs: cfg.vocab_size, split: CoreSplit::Whole, source_bytes: 0,
         })]) };
@@ -1222,7 +1224,7 @@ mod core_owner_tests {
     #[test]
     fn native_owner_charge_matches_planner_and_storage_side() {
         for (split,side) in [(CoreSplit::Output,TrellisSide::Output),(CoreSplit::Input,TrellisSide::Input)] {
-            let p=CoreProjection{stem:"projection".into(),bits:6,codebook:Exl3Codebook::Mul1,
+            let p=CoreProjection{ rotation: 128,stem:"projection".into(),bits:6,codebook:Exl3Codebook::Mul1,
                 shape:[12288,7168],stored_outputs:12288,split,source_bytes:0};
             for rank in 0..2 {
                 let layout=CoreWeightLayout::new(&p,side,rank,2).unwrap();
@@ -1232,7 +1234,7 @@ mod core_owner_tests {
             assert!(CoreWeightLayout::new(&p,side,2,2).is_err());
             assert!(CoreWeightLayout::new(&p,side,0,3).is_err());
         }
-        let p=CoreProjection{stem:"kv_a".into(),bits:6,codebook:Exl3Codebook::Mcg,
+        let p=CoreProjection{ rotation: 128,stem:"kv_a".into(),bits:6,codebook:Exl3Codebook::Mcg,
             shape:[576,7168],stored_outputs:640,split:CoreSplit::Whole,source_bytes:0};
         let layout=CoreWeightLayout::new(&p,TrellisSide::Output,0,1).unwrap();
         assert_eq!(layout.shape,[640,7168]);assert_eq!(layout.bytes as u64,p.resident_bytes(1).unwrap());

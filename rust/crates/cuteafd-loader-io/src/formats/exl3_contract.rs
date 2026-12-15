@@ -106,8 +106,8 @@ fn check_header_widths_with_role(
         ensure!(modules.peek().is_some() || key == "head_bits" && width == 16,
             "EXL3 {key}={width} but the headers carry no matching EXL3 modules");
         for (name, module) in modules {
-            ensure!(module.bits == width,
-                "EXL3 {key}={width} disagrees with the headers at {name} (K{})", module.bits);
+            ensure!(super::exl3_storage::declares_bits(&Value::from(width), module.bits),
+                "EXL3 {key}={width} disagrees with the headers at {name} (K{})", super::exl3_storage::bits_tag(module.bits));
         }
     }
     // Routed experts: `expert_bits_by_layer` overrides `expert_bits` per target layer.
@@ -288,7 +288,7 @@ fn check_gptqmodel_manifest_with_role(
             | "desc_act" | "format" | "group_size" | "lm_head" | "meta" | "method" | "module_include"
             | "out_scales" | "pack_dtype" | "quant_method" | "tensor_storage" | "per_module_metadata"
             | "sym" | "calibration" | "native_quantization_config" | "mcg_multiplier" | "mul1_multiplier"
-            | "expert_bits" | "expert_bits_by_layer"
+            | "expert_bits" | "expert_bits_by_layer" | super::exl3_storage::FITQ_FORMAT_KEY
             | "kept_tensors" | "fused_expert_layout" | "retained_native_tensors"), "EXL3 manifest has unexpected key {key}");
     }
     if let Some(layout) = manifest.get("fused_expert_layout") {
@@ -314,6 +314,11 @@ fn check_gptqmodel_manifest_with_role(
         ensure!(multiplier.as_u64() == Some(expected),
             "EXL3 codebook_multiplier {multiplier} disagrees with codebook {} ({expected})", manifest["codebook"]);
     }
+    // Both files state the same FITQ format: a config alone must not read as format 1.0 (`check_fitq_format`).
+    let format = manifest.get(super::exl3_storage::FITQ_FORMAT_KEY);
+    ensure!(format == compact.get(super::exl3_storage::FITQ_FORMAT_KEY),
+        "compact/full EXL3 metadata disagree at {}", super::exl3_storage::FITQ_FORMAT_KEY);
+    ensure!(format.is_none() || manifest["codebook"] == "fitq", "EXL3 {} requires codebook=fitq", super::exl3_storage::FITQ_FORMAT_KEY);
     if let Some(dtype) = manifest.get("engram_checkpoint_dtype") {
         ensure!(dtype.as_str() == Some("BF16"),
             "EXL3 engram_checkpoint_dtype must be BF16, not {dtype}");
@@ -460,6 +465,20 @@ mod tests {
         assert!(check_fused_expert_layout(&layout, &derived, 1).unwrap_err().to_string().contains(name));
         derived.remove(name);
         assert!(check_fused_expert_layout(&layout, &derived, 1).unwrap_err().to_string().contains("count"));
+    }
+
+    /// `core_bits` states bits per weight: 6 for the core's second 6-bit FITQ code (key 1046) as for t6.
+    #[test]
+    fn core_bits_state_the_width_of_a_code_key() {
+        use super::super::exl3_storage::{Exl3Codebook, Exl3Module, FITQ_Q4K6};
+        let core = |bits| Exl3StorageMap::from([("model.layers.0.self_attn.q_proj".to_owned(), Exl3Module {
+            codebook: Exl3Codebook::Fitq, bits, input_features: 128, output_features: 128, tensors: Default::default() })]);
+        let quant = |bits: Value| serde_json::json!({"core_bits": bits});
+        for bits in [6, FITQ_Q4K6] {
+            for declared in [Value::from(6), Value::from(6.0)] { check_header_widths(&quant(declared), &core(bits), 1).unwrap(); }
+        }
+        let error = check_header_widths(&quant(8.into()), &core(FITQ_Q4K6), 1).unwrap_err().to_string();
+        assert!(error.contains("core_bits=8") && error.contains("(Kq4k6)"), "{error}");
     }
 
     #[test]

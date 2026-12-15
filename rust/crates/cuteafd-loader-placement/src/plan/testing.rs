@@ -1253,6 +1253,9 @@ pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     let shapes = target.iter().chain(mtp).map(|(name, shape)| (name.clone(), shape.clone())).collect::<BTreeMap<_, _>>();
+    let format2 = config["quantization_config"][FITQ_FORMAT_KEY] == FITQ_FORMAT_ROTATION;
+    let stored = |tensors: &[Tensor]| tensors.iter().cloned().map(|t| if format2 { fitq_wide_tensor(t) } else { t }).collect::<Vec<_>>();
+    let (native_draft, compact_draft) = (&stored(native_draft)[..], &stored(compact_draft)[..]);
     fs::create_dir_all(dir).unwrap();
     let core_stems = shapes.keys().map(|n| n.strip_suffix(".weight").unwrap_or(n)).collect::<BTreeSet<_>>();
     let mtp_stems = mtp.keys().map(|n| n.strip_suffix(".weight").unwrap_or(n)).collect::<BTreeSet<_>>();
@@ -1263,6 +1266,7 @@ pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
     let shared = tensors.iter().filter(|(name, ..)|
         !core_stems.contains(name.as_str()) && !has_member_prefix(&core_stems, name))
         .cloned().collect::<Vec<_>>();
+    let shared = stored(&shared);
     let shard = "shared-and-core.safetensors";
     let mut h = Sha256::new();
     let shared_names = shared.iter().map(|(name, ..)| name.as_str()).collect::<BTreeSet<_>>();
@@ -1290,7 +1294,7 @@ pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
                 // for alternate payloads that share tensor names.
                 tensor.0 = tensor.0.replace(&format!("{stem}{suffix}."), &format!("{stem}."));
                 core.push(tensor.0.clone());
-                generated_core.push(tensor);
+                generated_core.push(if format2 { fitq_wide_tensor(tensor) } else { tensor });
             }
         }
         let draft = if bits == 16 { native_draft } else { compact_draft };
@@ -1330,6 +1334,7 @@ pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
         cfg["quantization_config"] = compact.clone();
         cfg["transformers_weights"] = json!(index_name);
         let mut quant = exl3_manifest(&compact, &projections);
+        if format2 { fitq_wide_manifest(&mut quant); }
         if bits == 16 && !native_draft.is_empty() {
             // A retained-native manifest is exhaustive. Include every native header
             // in the selected view, not just the two original MTP stacks.
@@ -1523,7 +1528,7 @@ pub fn write_ergo_installed_inventory(dir: &Path) -> std::path::PathBuf {
 
 /// The official Qwen4-35B-A3B `config.json` (7e689cc8) with an MC EXL3 declaration in place
 /// of its FP8 `quantization_config`, as MCQ writes the original view (`codebook`: mcg, mul1
-/// or fitq; routed `bits`). The BF16 source and FP8 configs are identical apart from that section.
+/// or fitq, `fitq-wide` for FITQ format 2; routed `bits`). The BF16 source and FP8 configs are identical apart from that section.
 pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
     let mut config: Value = serde_json::from_str(include_str!("../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"))
         .expect("qwen4_moe text config fixture");
@@ -1535,7 +1540,8 @@ pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
         json!(cuteafd_loader_io::formats::exl3_storage::bits_per_weight(bits))
     } else if cuteafd_loader_io::formats::exl3_storage::fitq_q(bits) { json!(bits % 10) } else { json!(bits) };
     let mut declaration = json!({"quant_method": "exl3", "format": "exl3", "checkpoint_format": "exl3", "bits": declared,
-        "codebook": codebook});
+        "codebook": if codebook == "fitq-wide" { "fitq" } else { codebook }});
+    if codebook == "fitq-wide" { declaration[FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION); }
     if let Some(multiplier) = match codebook { "mul1" => Some(0x83DC_D12Du64), _ => None } {
         declaration["codebook_multiplier"] = json!(multiplier);
     }
@@ -1552,6 +1558,44 @@ pub fn write_fitq_codes(dir: &Path, codes: &[(usize, f64)]) {
             "centre": (15 * v + delta) as f64 / 2.0, "unit": unit})
     }).collect::<Vec<_>>();
     fs::write(dir.join(cuteafd_loader_io::formats::exl3_storage::FITQ_CODES_JSON), serde_json::to_vec(&json!({"codes": rows})).unwrap()).unwrap();
+}
+
+use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
+
+/// The routed layer whose experts the test packages of FITQ format 2 keep in 128-wide blocks: the width is
+/// stated per matrix, so one model may hold layers of both.
+pub const FITQ_WIDE_NARROW_LAYER: usize = 5;
+
+/// The input rotation the test packages of FITQ format 2 store for the matrix `stem` of `k` inputs: the
+/// hidden state's 2048 in one block, every other input in 128.
+fn fitq_wide_rotation(stem: &str, k: usize) -> usize {
+    if k == 2048 && !stem.contains(&format!("layers.{FITQ_WIDE_NARROW_LAYER}.mlp.experts.")) { 2048 } else { 128 }
+}
+
+/// `tensor` as FITQ format 2 stores it: the sign records in rows of their rotation width.
+fn fitq_wide_tensor(mut tensor: Tensor) -> Tensor {
+    let width = match tensor.0.rsplit_once('.') {
+        Some((stem, "suh")) => fitq_wide_rotation(stem, tensor.2[0]),
+        Some((_, "svh")) => 128,
+        _ => return tensor,
+    };
+    tensor.2 = vec![tensor.2[0] / width, width];
+    tensor
+}
+
+/// The storage records of a format 1.0 manifest rewritten to format 2.
+fn fitq_wide_manifest(manifest: &mut Value) {
+    for (stem, entry) in manifest["tensor_storage"].as_object_mut().unwrap() {
+        let stored = entry["stored_tensors"].as_object_mut().unwrap();
+        let mut widths = [0, 0];
+        for (at, suffix) in ["suh", "svh"].into_iter().enumerate() {
+            let record = &mut stored.get_mut(&format!("{stem}.{suffix}")).unwrap()["shape"];
+            let features = record[0].as_u64().unwrap() as usize;
+            widths[at] = if at == 0 { fitq_wide_rotation(stem, features) } else { 128 };
+            *record = json!([features / widths[at], widths[at]]);
+        }
+        entry["rotation"] = json!({"input": widths[0], "output": widths[1]});
+    }
 }
 
 /// One EXL3 projection `[n, k]` at `bits` in `codebook` (mcg, mul1 or fitq: FITQ's
@@ -1581,20 +1625,24 @@ pub fn qwen4_moe_compact_programs(
     let mut programs = Vec::new();
     for (stem, projection) in core {
         let [n, k] = projection.shape;
-        let bits = projection.bits;
-        let book = projection.codebook.native_name(bits);
+        let bits = projection.width();
+        let book = projection.codebook.native_name(projection.bits);
         let output = if stem == "lm_head" { "f32" } else { "bf16" };
-        let shape = format!("qwen4moe_k{k}_n{n}_{book}_b{bits}_{output}");
+        let rotation = projection.rotation;
+        let wide = if rotation == 128 { String::new() } else { format!("_r{rotation}") };
+        let shape = format!("qwen4moe_k{k}_n{n}_{book}_b{bits}_{output}{wide}");
         if policies.contains_key(&shape) { continue; }
         let routes = [format!("input_{shape}"), format!("core_{shape}"), format!("output_{shape}")];
         policies.insert(shape.clone(), json!({"shape":shape,"input_features":k,"output_features":n,
             "sharded_side":1,"codebook":book,"bits":bits,"native_input":routes[0],"native_program":routes[1],
             "output_program":routes[2]}));
-        let geometries = [json!({"features":k,"input_dtype":"bf16","max_rows":4096}),
+        if rotation != 128 { policies.get_mut(&shape).unwrap()["rotation"] = json!(rotation); }
+        let mut geometries = [json!({"features":k,"input_dtype":"bf16","max_rows":4096}),
             json!({"abi_version":1,"input_features":k,"output_features":n,"bits":bits,"codebook":book,
                 "sharded_side":1,"rotation_count":1,"max_rows":4096,"split_k_blocks":8,
                 "splits":k.div_ceil(1024),"ctas_per_sm":4}),
             json!({"features":n,"output_dtype":output,"max_rows":4096})];
+        if rotation != 128 { geometries[0]["rotation"] = json!(rotation); }
         let pointers = [vec!["input", "suh", "rotated", "input_block_scales"],
             vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"],
             vec!["input", "svh", "output"]];

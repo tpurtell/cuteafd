@@ -1168,6 +1168,7 @@ mod runtime_layout_tests {
             for buf in scratch.buffers.values_mut() { buf.flags = 0; }
 
             let mut weights = CoreWeights {
+                rotation: 128,
                 payload: Allocation::new(device, k * n * bits / 8, crate::shared::memory::TEST)?,
                 suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
                 svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
@@ -1254,6 +1255,7 @@ mod runtime_layout_tests {
         let side2_scratch = ProjectionLayout::new(&side2_proj.program, 64)?
             .allocate_packed(device, crate::shared::memory::TEST)?;
         let side2_weights = CoreWeights {
+            rotation: 128,
             payload: Allocation::new(device, k * n * 6 / 8, crate::shared::memory::TEST)?,
             suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
             svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
@@ -1579,6 +1581,7 @@ mod runtime_layout_tests {
                 suh.buffer = synth(k * 2);
                 svh.buffer = synth(n * 2);
                 weights_vec.push(CoreWeights {
+                    rotation: 128,
                     payload: p, suh, svh, shape: [n, k], side: TrellisSide::Output, bits, codebook: codebook_enum,
                 });
             }

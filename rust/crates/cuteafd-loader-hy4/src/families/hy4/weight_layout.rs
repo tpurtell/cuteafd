@@ -39,7 +39,7 @@ pub fn target_mount_load(
 /// (`quantization/hy4/recipe.py::reviewed_core_modules` at f7d709ce88; the legacy pipeline was deleted in #451).
 pub fn core_contract(stem: &str) -> Option<CoreContract> {
     if stem == HEAD_STEM {
-        return Some(CoreContract {
+        return Some(CoreContract { wide_inputs: false,
             family: "Hy4",
             widths: &[6, 8],
             split: CoreSplit::Output,
@@ -61,7 +61,7 @@ pub fn core_contract(stem: &str) -> Option<CoreContract> {
                 | "up_proj"
                 | "down_proj"
         );
-        return eligible.then_some(CoreContract {
+        return eligible.then_some(CoreContract { wide_inputs: false,
             family: "Hy4 DFly2 drafter",
             widths: &[6, 8],
             split: CoreSplit::Whole,
@@ -86,7 +86,7 @@ pub fn core_contract(stem: &str) -> Option<CoreContract> {
             | "mlp.shared_experts.up_proj"
             | "mlp.shared_experts.down_proj"
     );
-    eligible.then(|| CoreContract {
+    eligible.then(|| CoreContract { wide_inputs: false,
         family: "Hy4",
         widths: &[6, 8],
         split: core_split(stem),

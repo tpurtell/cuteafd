@@ -36,11 +36,11 @@ use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
 use std::collections::BTreeMap;
 
-/// `(K, N, codebook, bits)` of a whole trellis projection.
-type Key = (usize, usize, &'static str, usize);
+/// `(K, N, codebook, bits per weight, input rotation width)` of a whole trellis projection.
+type Key = (usize, usize, &'static str, usize, usize);
 
 fn key(w: &CoreWeights<'_>) -> Key {
-    (w.shape[1], w.shape[0], codebook(w), w.bits)
+    (w.shape[1], w.shape[0], codebook(w), w.width(), w.rotation)
 }
 
 fn row_count(rows: Scalar) -> Result<usize> {
@@ -198,7 +198,7 @@ impl<'a> Qwen4Engine<'a> {
         for weights in layers.iter().flat_map(|layer| layer.trellis_projections().map(|(_, w)| w)) {
             let k = key(weights);
             if projections.contains_key(&k) { continue; }
-            let mut projection = Projection::load_geometry_bits(programs, k.0, k.1, 1, k.3, k.2, sizing.body_rows,
+            let mut projection = Projection::load_rotated(programs, k.0, k.1, 1, k.3, k.2, k.4, sizing.body_rows,
                 TrellisDType::Bf16)?;
             if fitq_prefill.dense() && weights.codebook == Exl3Codebook::Fitq {
                 projection.program.bind_a8(programs)
@@ -207,7 +207,7 @@ impl<'a> Qwen4Engine<'a> {
             projections.insert(k, projection);
         }
         let mut admitted_body = admitted.body.iter().map(|w| match w {
-            CoreWeight::Trellis(w) => Ok((w.shape[1], w.shape[0], w.codebook.native_name(w.bits), w.bits)),
+            CoreWeight::Trellis(w) => Ok((w.shape[1], w.shape[0], w.codebook.native_name(w.bits), w.width(), w.rotation)),
             CoreWeight::Fp8(w) => anyhow::bail!("{}: block FP8 in a trellis rank", w.stem),
         }).collect::<Result<Vec<_>>>()?;
         admitted_body.sort_unstable();
@@ -217,7 +217,7 @@ impl<'a> Qwen4Engine<'a> {
         let slot = |index: usize| -> Result<Slot<'a>> {
             let rows = sizing.slot_rows(index);
             let mut actual: Option<ProjectionScratchLayout> = None;
-            for (&(k, n, book, bits), projection) in &projections {
+            for (&(k, n, book, bits, _), projection) in &projections {
                 let program = &projection.program;
                 // The prefill slot carries the bound A8 programs' scratch (decode never runs them).
                 let next = match program.a8_scratch_bytes().filter(|_| index == 1) {
@@ -629,6 +629,7 @@ mod tests {
         // 1. Dense-trellis compact_rank parity against CoreCharges::from_package at unit_rows = 2752.
         let trellis_proj = |stem: &str, n: usize, k: usize| -> CoreProjection {
             CoreProjection {
+                rotation: 128,
                 stem: stem.to_owned(),
                 bits: 8,
                 codebook: Exl3Codebook::Fitq,

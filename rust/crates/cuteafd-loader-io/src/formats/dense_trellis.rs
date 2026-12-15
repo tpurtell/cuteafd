@@ -127,7 +127,7 @@ pub fn load_native_shard(stem: &str, module: &super::exl3_storage::Exl3Module,
     let suh = load("suh")?;
     let svh = load("svh")?;
     let checkpoint = DenseTrellisCheckpoint { shape: [module.output_features,module.input_features],
-        bits: module.bits, payload: &payload, suh: &suh, svh: &svh };
+        bits: super::exl3_storage::core_width(module.bits), payload: &payload, suh: &suh, svh: &svh };
     let mut shard = checkpoint.native_shard(side,rank,ranks)?;
     if module.codebook == super::exl3_storage::Exl3Codebook::Fitq {
         let row_scale = load("fitq_srow")?;
@@ -233,12 +233,14 @@ mod tests {
 
     #[test]
     fn fitq_shards_append_their_row_scales_and_check_marker_and_scale_payloads() {
-        use super::super::exl3_storage::{Exl3Codebook, Exl3StoredTensor, Exl3Module};
+        use super::super::exl3_storage::{core_width, Exl3Codebook, Exl3StoredTensor, Exl3Module, FITQ_Q4K6};
         use cuteafd_core::{DType, TensorInfo, TensorRole};
         use std::collections::BTreeMap;
         let (n, k) = (256usize, 256usize);
-        for bits in [4usize, 6, 8] {
-            let module = Exl3Module { codebook: Exl3Codebook::Fitq, bits, input_features: k, output_features: n,
+        // `key` is the marker payload and width key; `bits` the tile's bits per weight.
+        for key in [4usize, 6, FITQ_Q4K6, 8] {
+            let bits = core_width(key);
+            let module = Exl3Module { codebook: Exl3Codebook::Fitq, bits: key, input_features: k, output_features: n,
                 tensors: BTreeMap::from([
                     ("trellis".into(), Exl3StoredTensor { dtype: DType::I16, shape: vec![k / 16, n / 16, 16 * bits] }),
                     ("suh".into(), Exl3StoredTensor { dtype: DType::F16, shape: vec![k] }),
@@ -272,7 +274,7 @@ mod tests {
                 for ranks in [1usize, 2] {
                     for rank in 0..ranks {
                         let loaded = load_native_shard("fixture", &module, side, rank, ranks,
-                            |name| read(name, bits as u32, None)).unwrap();
+                            |name| read(name, key as u32, None)).unwrap();
                         let [local_n, local_k] = loaded.shard.shape;
                         let tile_bytes = local_n * local_k * bits / 8;
                         // The tiles are exactly the MCG/MUL1 shard order; the tail is this shard's outputs.
@@ -284,7 +286,7 @@ mod tests {
                 }
             }
             // The marker must hold this module's width; a scale must be finite and positive.
-            for marker in [5, bits as u32 ^ 2, 0x83dc_d12d] {
+            for marker in [5, key as u32 ^ 2, if bits == 6 { (6 + FITQ_Q4K6 - key) as u32 } else { 1046 }, 0x83dc_d12d] {
                 let error = load_native_shard("fixture", &module, TrellisSide::Output, 0, 1,
                     |name| read(name, marker, None)).unwrap_err();
                 assert!(error.to_string().contains("marker payload"), "{error}");
@@ -298,7 +300,7 @@ mod tests {
             }, ..module.clone() };
             let wide_tiles = [tiles.clone(), tiles.clone()].concat();
             let error = load_native_shard("fixture", &wide, TrellisSide::Output, 1, 2, |name| {
-                let mut tensor = read(name, bits as u32, None)?;
+                let mut tensor = read(name, key as u32, None)?;
                 if name.ends_with(".trellis") { tensor.bytes = wide_tiles.clone(); }
                 if name.ends_with(".svh") { tensor.bytes = vec![0; 4 * n]; }
                 if !name.ends_with(".fitq_srow") {
@@ -310,7 +312,7 @@ mod tests {
             assert!(error.to_string().contains("fixture.fitq_srow") && error.to_string().contains("outputs"), "{error}");
             for bad in [0x0000u16, 0x8000, 0xbc00, 0x7c00, 0x7e00, 0xfc00] {
                 let error = load_native_shard("fixture", &module, TrellisSide::Input, 1, 2,
-                    |name| read(name, bits as u32, Some((n - 1, bad)))).unwrap_err();
+                    |name| read(name, key as u32, Some((n - 1, bad)))).unwrap_err();
                 assert!(error.to_string().contains("fixture.fitq_srow[255]"), "{error}");
             }
         }

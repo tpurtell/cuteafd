@@ -1,5 +1,5 @@
 //! Header-native dense trellis inventory and exact TP payload/vector layouts.
-use cuteafd_loader_io::formats::exl3_storage::exl3_module;
+use cuteafd_loader_io::formats::exl3_storage::{adopt_declared_codes, bits_tag, core_width, exl3_module, trellis_bytes, Exl3StorageMap};
 use crate::plan::{checkpoint::Checkpoint, format};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -11,6 +11,8 @@ pub enum CoreSplit { Output, Input, Whole }
 #[derive(Debug, Clone)]
 pub struct CoreProjection {
     pub stem: String,
+    /// The trellis width key: K, or a code's id where two codes share K (FITQ q4k6: 1046).
+    /// Sizes and program lookups take [`Self::width`].
     pub bits: usize,
     pub codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook,
     /// Logical checkpoint shape [N,K], before any explicit output padding.
@@ -18,15 +20,21 @@ pub struct CoreProjection {
     pub stored_outputs: usize,
     pub split: CoreSplit,
     pub source_bytes: u64,
+    /// The width of the input's Hadamard blocks, as the checkpoint states it per matrix (FITQ) or
+    /// its layout implies (128). Outputs rotate in 128.
+    pub rotation: usize,
 }
 
 impl CoreProjection {
+    /// Bits per weight (4, 6 or 8), as the views and program manifests state it.
+    pub fn width(&self) -> usize { core_width(self.bits) }
+
     /// Payload and vectors only; the four-byte codebook marker stays on host.
     pub fn resident_bytes(&self, ranks: usize) -> Result<u64> {
         ensure!(matches!(ranks, 1 | 2), "dense trellis supports one or two coordinator ranks");
         let [_, k] = self.shape;
         let n = self.stored_outputs;
-        let payload = k as u64 * n as u64 * self.bits as u64 / 8;
+        let payload = trellis_bytes(k, n, self.bits) as u64;
         // A FITQ row scale follows each shard's tiles: sliced with the outputs,
         // repeated on every input shard.
         let row_scale = |outputs: usize| self.codebook.row_scale_bytes(outputs) as u64;
@@ -48,7 +56,7 @@ impl CoreProjection {
     pub fn residency(&self) -> (u64, u64) {
         let [_, k] = self.shape;
         let n = self.stored_outputs;
-        let payload = k as u64 * n as u64 * self.bits as u64 / 8;
+        let payload = trellis_bytes(k, n, self.bits) as u64;
         let row_scale = self.codebook.row_scale_bytes(n) as u64;
         match self.split {
             CoreSplit::Output => (payload + 2 * n as u64 + row_scale, 2 * k as u64),
@@ -64,13 +72,18 @@ pub struct CoreWeightLayout {
     pub stem: String, pub side: cuteafd_loader_io::formats::dense_trellis::TrellisSide, pub rank: usize, pub ranks: usize,
     pub shape: [usize;2], pub bytes: usize, pub bits: usize,
     pub codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook,
+    /// The input's Hadamard block width ([`CoreProjection::rotation`]).
+    pub rotation: usize,
 }
 impl CoreWeightLayout {
+    /// Bits per weight (4, 6 or 8): [`CoreProjection::width`].
+    pub fn width(&self) -> usize { core_width(self.bits) }
+
     /// Bytes of the `trellis` owner: the native tiles, then a FITQ shard's
     /// F16 row scales for its outputs.
     pub fn payload_bytes(&self) -> Result<usize> {
         let [n, k] = self.shape;
-        n.checked_mul(k).and_then(|v| v.checked_mul(self.bits)).map(|v| v / 8)
+        n.checked_mul(k).and_then(|v| v.checked_mul(self.width())).map(|v| v / 8)
             .and_then(|tiles| tiles.checked_add(self.codebook.row_scale_bytes(n)))
             .context("dense trellis payload extent overflow")
     }
@@ -117,15 +130,18 @@ impl CoreWeightLayout {
             cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>(n/ranks,k),
             cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input=>(n,k/ranks),
         };
-        ensure!(matches!(projection.bits,4 | 6 | 8) && n>0 && k>0 && n%128==0 && k%128==0,
+        ensure!(matches!(projection.width(),4 | 6 | 8) && n>0 && k>0 && n%128==0 && k%128==0,
             "dense trellis K4/K6/K8 local H128 geometry");
-        let payload=n.checked_mul(k).and_then(|v|v.checked_mul(projection.bits)).map(|v|v/8)
+        ensure!(projection.rotation == 128 || k == projection.shape[1],
+            "{}: an input split would cut its {}-wide rotation blocks", projection.stem, projection.rotation);
+        let payload=n.checked_mul(k).and_then(|v|v.checked_mul(projection.width())).map(|v|v/8)
             .and_then(|tiles|tiles.checked_add(projection.codebook.row_scale_bytes(n)))
             .context("dense trellis payload extent overflow")?;
         let vectors=n.checked_add(k).and_then(|v|v.checked_mul(2))
             .context("dense trellis vector extent overflow")?;
         let bytes=payload.checked_add(vectors).context("dense trellis resident extent overflow")?;
-        Ok(Self{stem:projection.stem.clone(),side,rank,ranks,shape:[n,k],bytes,bits:projection.bits,codebook:projection.codebook})
+        Ok(Self{stem:projection.stem.clone(),side,rank,ranks,shape:[n,k],bytes,bits:projection.bits,codebook:projection.codebook,
+            rotation:projection.rotation})
     }
 }
 
@@ -206,7 +222,7 @@ impl ProjectionScratchLayout {
         let side = if weight.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input { 2 } else { 1 };
         Self::new_with_fused(
             weight.shape[1], weight.shape[0], rows,
-            Self::has_fused_k8_route(weight.shape[1], weight.shape[0], side, weight.bits),
+            Self::has_fused_k8_route(weight.shape[1], weight.shape[0], side, weight.width()),
         )
     }
     /// A grouped native launch (KDA q/k/v/g):
@@ -287,6 +303,8 @@ pub struct CoreContract {
     pub padded_outputs: bool,
     /// Only target-core widths follow CORE_VIEW; shared fixed-width drafts do not.
     pub view_varying: bool,
+    /// Whether the family's programs rotate inputs in the wider blocks a FITQ matrix may state.
+    pub wide_inputs: bool,
 }
 
 impl CoreContract {
@@ -342,6 +360,7 @@ pub fn read_projections(
             names.into_iter().collect::<Vec<_>>().join(", "));
     }
     let mut projections = BTreeMap::new();
+    let mut view_codes = BTreeMap::<usize, &'static str>::new();
     for (stem, members) in format::group_by_stem(&selected) {
         if !members.contains_key("trellis") { continue; }
         let contract = contract(&stem).with_context(|| format!("{stem}: native keep-list forbids core quantization"))?;
@@ -350,15 +369,29 @@ pub fn read_projections(
             .with_context(|| format!("{stem}: outside the family core tensor geometry"))?;
         ensure!(shape.len() == 2, "{stem}: core projection must be a matrix");
         let suffixes = members.keys().map(String::as_str).collect::<Vec<_>>();
-        let module = exl3_module(&stem, &suffixes, |suffix| members.get(suffix).map(|t| &t.meta))?;
-        contract.validate_width(&stem, module.bits)?;
+        // The headers give the tile width; the storage map names the code where two codes share it.
+        let mut module = Exl3StorageMap::from([(stem.clone(),
+            exl3_module(&stem, &suffixes, |suffix| members.get(suffix).map(|t| &t.meta))?)]);
+        if let Some(metadata) = &checkpoint.quantize_config { adopt_declared_codes(&mut module, metadata)?; }
+        let module = module.remove(&stem).expect("the one module");
+        let width = core_width(module.bits);
+        contract.validate_width(&stem, width)?;
+        if contract.view_varying {
+            let code = module.codebook.native_name(module.bits);
+            let first = *view_codes.entry(width).or_insert(code);
+            ensure!(first == code, "{stem}: the K{width} core mixes trellis codes {first} and {code}");
+        }
+        cuteafd_loader_io::formats::exl3_storage::check_fitq_format(&checkpoint.config["quantization_config"], [(&stem, &module)])
+            .map_err(anyhow::Error::msg)?;
+        ensure!(module.rotation() == [128, 128] || contract.wide_inputs,
+            "{stem}: {} runs 128-wide rotations only; this matrix states {:?} (input, output)", contract.family, module.rotation());
         if contract.view_varying && checkpoint.view.as_ref().is_some_and(|view| view.is_mc()) {
             let expected_bits = match checkpoint.core_view() {
                 crate::plan::checkpoint::CoreView::K6Compact => 6,
                 crate::plan::checkpoint::CoreView::K8Compact => 8,
                 _ => anyhow::bail!("{stem}: MC original core must be native, not trellis"),
             };
-            ensure!(module.bits == expected_bits, "{stem}: selected core view requires K{expected_bits}, found K{}", module.bits);
+            ensure!(width == expected_bits, "{stem}: selected core view requires K{expected_bits}, found K{}", bits_tag(module.bits));
         }
         let padded = contract.padded_outputs && module.output_features == shape[0].next_multiple_of(128);
         ensure!(module.input_features == shape[1] && (module.output_features == shape[0] || padded),
@@ -371,7 +404,7 @@ pub fn read_projections(
             "{stem}: checkpoint contains both native and EXL3 storage");
         let projection = CoreProjection { stem: stem.clone(), bits: module.bits, codebook: module.codebook,
             shape: [shape[0], shape[1]], stored_outputs: module.output_features, split: contract.split,
-            source_bytes: members.values().map(|t| t.meta.byte_length).sum() };
+            source_bytes: members.values().map(|t| t.meta.byte_length).sum(), rotation: module.rotation()[0] };
         projection.resident_bytes(1)?;
         projections.insert(stem, projection);
     }
@@ -384,7 +417,7 @@ mod tests {
     use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
 
     fn projection(n: usize, k: usize, split: CoreSplit) -> CoreProjection {
-        CoreProjection { stem: "model.projection".into(), bits: 6, codebook: Exl3Codebook::Mcg,
+        CoreProjection { rotation: 128, stem: "model.projection".into(), bits: 6, codebook: Exl3Codebook::Mcg,
             shape: [n, k], stored_outputs: n, split, source_bytes: 0 }
     }
 
@@ -475,7 +508,7 @@ mod tests {
     #[test]
     fn family_shipping_contracts_refuse_nonshipping_widths() -> Result<()> {
         for family in ["GLM 5.3", "GLM Flash", "Muse", "Mistral Large 4", "Step-5"] {
-            let contract = CoreContract { family, widths: &[6], split: CoreSplit::Whole, view_varying: true, padded_outputs: false };
+            let contract = CoreContract { wide_inputs: false, family, widths: &[6], split: CoreSplit::Whole, view_varying: true, padded_outputs: false };
             contract.validate_width("model.q_proj", 6)?;
             for bits in [4, 5, 8] {
                 let error = contract.validate_width("model.q_proj", bits).unwrap_err().to_string();
@@ -537,18 +570,21 @@ mod tests {
     fn fused_k8_scratch_charges_route_arena_once_and_leaves_k6_and_hy4_head_unchanged() -> Result<()> {
         let unfused = ProjectionScratchLayout::new(6144, 120832, 64)?;
         let hy4_head_k8 = CoreWeightLayout {
+            rotation: 128,
             stem: "lm_head".into(), side: TrellisSide::Output, rank: 0, ranks: 1,
             shape: [120832, 6144], bytes: 0, bits: 8, codebook: Exl3Codebook::Mul1,
         };
         assert_eq!(ProjectionScratchLayout::for_weight(&hy4_head_k8, 64)?, unfused);
         let unfused_tp2 = ProjectionScratchLayout::new(6144, 60416, 64)?;
         let hy4_head_tp2_k8 = CoreWeightLayout {
+            rotation: 128,
             stem: "lm_head".into(), side: TrellisSide::Output, rank: 0, ranks: 2,
             shape: [60416, 6144], bytes: 0, bits: 8, codebook: Exl3Codebook::Mul1,
         };
         assert_eq!(ProjectionScratchLayout::for_weight(&hy4_head_tp2_k8, 64)?, unfused_tp2);
         assert!(!ProjectionScratchLayout::has_fused_k8_route(6144, 60416, 1, 8));
         let k6_body = CoreWeightLayout {
+            rotation: 128,
             stem: "q_a".into(), side: TrellisSide::Output, rank: 0, ranks: 1,
             shape: [2048, 6144], bytes: 0, bits: 6, codebook: Exl3Codebook::Mul1,
         };

@@ -77,7 +77,7 @@ impl Source {
         let members=headers.iter().filter(|m|m.name.strip_prefix(&format!("{prefix}.")).is_some_and(|suffix|
             matches!(suffix,"trellis"|"suh"|"svh"|"mcg"|"mul1"))).collect::<Vec<_>>();
         let modules=derive_storage_map(members)?;let module=&modules[&prefix];
-        let descriptor=CoreProjection{stem:prefix.clone(),bits:6,codebook:module.codebook,
+        let descriptor=CoreProjection{ rotation: 128,stem:prefix.clone(),bits:6,codebook:module.codebook,
             shape:[module.output_features,module.input_features],stored_outputs:module.output_features,
             split:CoreSplit::Whole,source_bytes:0};
         let layout=CoreWeightLayout::new(&descriptor,side,rank,ranks)?;

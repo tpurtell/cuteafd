@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 type Key = (usize, usize, usize, &'static str, usize);
 fn key(w: &CoreWeights<'_>) -> Key {
-    (w.shape[1], w.shape[0], if w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input { 2 } else { 1 }, codebook(w), w.bits)
+    (w.shape[1], w.shape[0], if w.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input { 2 } else { 1 }, codebook(w), w.width())
 }
 fn rows(value: Scalar) -> Result<usize> {
     match value { Scalar::I32(n) if n > 0 => Ok(n as usize), _ => anyhow::bail!("Flash K6 positive row count") }
@@ -94,7 +94,7 @@ impl<'a> Rank<'a> {
                     Some(bytes) => ProjectionScratchLayout::new_with_fused(
                         weights.shape[1], weights.shape[0], rows, program.has_fused())?.with_a8(bytes)?,
                     None => ProjectionScratchLayout::for_exact_core(weights.shape[1], weights.shape[0], rows,
-                        program.has_fused(), &program.policy().codebook, weights.bits)?,
+                        program.has_fused(), &program.policy().codebook, weights.width())?,
                 };
                 if let Some(actual) = &mut actual { actual.merge(&next)?; } else { actual = Some(next); }
             }
@@ -768,6 +768,7 @@ mod tests {
 
         let make_weights = |bits: usize, book: Exl3Codebook| -> Result<CoreWeights<'_>> {
             Ok(CoreWeights {
+                rotation: 128,
                 payload: Allocation::new(device, n * k * bits / 8, crate::shared::memory::TEST)?,
                 suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
                 svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
@@ -1133,6 +1134,7 @@ mod tests {
         let make_weights = |side: TrellisSide, book: Exl3Codebook| -> Result<(CoreWeights<'_>, (u64, u64, u64))> {
             let tail = if book == Exl3Codebook::Fitq { 2 * n } else { 0 };
             let mut weights = CoreWeights {
+                rotation: 128,
                 payload: Allocation::new(device, n * k + tail, crate::shared::memory::TEST)?,
                 suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
                 svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
@@ -1531,6 +1533,7 @@ mod tests {
 
             let tail = if book == Exl3Codebook::Fitq { 2 * n } else { 0 };
             let mut weights = CoreWeights {
+                rotation: 128,
                 payload: Allocation::new(device, n * k + tail, crate::shared::memory::TEST)?,
                 suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
                 svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,
@@ -1577,6 +1580,7 @@ mod tests {
         ).unwrap_err();
         assert!(err_no_out.to_string().contains(&expected_out_live), "{err_no_out:#}");
         let mut weights = CoreWeights {
+            rotation: 128,
             payload: Allocation::new(device, n * k, crate::shared::memory::TEST)?,
             suh: Allocation::new(device, k * 2, crate::shared::memory::TEST)?,
             svh: Allocation::new(device, n * 2, crate::shared::memory::TEST)?,

@@ -75,6 +75,9 @@ pub enum DenseTrellisError {
         address: usize, actual: usize, required: usize, device: i32, expected_device: i32, flags: u64 },
     #[error("dense_trellis_k6 has no native K{bits} row policy for [N={output}, K={input}], side={side}, codebook={codebook}")]
     MissingGeometry { input: usize, output: usize, side: usize, codebook: String, bits: usize },
+    #[error("native dense_trellis_k6 package has no K{bits} program with a {rotation}-wide input rotation for \
+        N={output} K={input} side={side} codebook={codebook}; use placement inputs exported with it")]
+    MissingRotation { input: usize, output: usize, side: usize, codebook: String, bits: usize, rotation: usize },
     #[error("native dense trellis program: {0}")]
     Program(#[from] anyhow::Error),
 }
@@ -943,10 +946,10 @@ fn thresholds_from_specs(
     Ok(edges)
 }
 
-/// FITQ codes are width-bound: t4 at K4, t6 at K6, plain8 at K8. Their
+/// FITQ codes are width-bound: t4 at K4, t6 and q4k6 at K6, plain8 at K8. Their
 /// payload operand is the native tiles followed by the F16 row scales.
 fn fitq_codebook(codebook: &str, bits: usize) -> bool {
-    matches!((codebook, bits), ("fitq_t4", 4) | ("fitq_t6", 6) | ("fitq_plain8", 8))
+    matches!((codebook, bits), ("fitq_t4", 4) | ("fitq_t6" | "fitq_q4k6", 6) | ("fitq_plain8", 8))
 }
 
 /// A FITQ core program reads one F16 row scale per output after its tiles.
@@ -1084,6 +1087,9 @@ fn validate_fused_live_manifest(live_spec: &ProgramSpec, base_spec: &ProgramSpec
     if live_max_rows != base_max_rows {
         return Err(DenseTrellisError::Invalid("fused K8 _live capacity differs from base"));
     }
+    if program_rotation(&live_spec.geometry) != program_rotation(&base_spec.geometry) {
+        return Err(DenseTrellisError::Invalid("fused K8 _live input rotation differs from base"));
+    }
     if parse_decode_route_thresholds(live_spec)? != parse_decode_route_thresholds(base_spec)? {
         return Err(DenseTrellisError::Invalid("fused K8 _live decode_route_thresholds differs from base"));
     }
@@ -1125,6 +1131,16 @@ pub fn validate_package_geometry_bits(manifest: &serde_json::Value, input: usize
     validate_package_geometry_bits_with_egress(manifest, input, output, side, bits, codebook, rows, output_dtype, None)
 }
 
+/// [`validate_package_geometry_bits`] for a projection whose input rotates in `rotation`-wide
+/// Hadamard blocks: the chain the package exports for exactly that width.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_package_rotated(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
+    bits: usize, codebook: &str, rotation: usize, rows: usize, output_dtype: TrellisDType) -> Result<Vec<String>> {
+    let policy = DenseTrellisPolicy::from_rotated_metadata(&manifest["families"]["dense_trellis_k6"],
+        input, output, side, bits, codebook, rotation)?;
+    validate_policy(manifest, &policy, rows, output_dtype, None)
+}
+
 /// Validate the static chain without loading a native library.
 pub fn validate_static_package_geometry_bits(manifest: &serde_json::Value,
     input: usize, output: usize, side: usize, bits: usize, codebook: &str,
@@ -1147,6 +1163,13 @@ pub fn validate_package_geometry_bits_with_egress(manifest: &serde_json::Value, 
     egress: Option<&str>) -> Result<Vec<String>> {
     let policy = DenseTrellisPolicy::from_geometry_metadata(&manifest["families"]["dense_trellis_k6"],
         input, output, side, bits, codebook)?;
+    validate_policy(manifest, &policy, rows, output_dtype, egress)
+}
+
+fn validate_policy(manifest: &serde_json::Value, policy: &DenseTrellisPolicy, rows: usize,
+    output_dtype: TrellisDType, egress: Option<&str>) -> Result<Vec<String>> {
+    let (input, output, side, bits, codebook) =
+        (policy.input, policy.output, policy.side, policy.bits, policy.codebook.as_str());
     policy.validate_rows(rows)?;
     let mut names = vec![
         policy.native_input.clone(),
@@ -1158,8 +1181,10 @@ pub fn validate_package_geometry_bits_with_egress(manifest: &serde_json::Value, 
     let geometry = DenseTrellisGeometry { input, output, bits, side, rows,
         input_dtype: TrellisDType::Bf16, output_dtype };
     validate_manifest([&specs[0], &specs[1], &specs[2]], geometry, codebook, geometry.workspace()?)?;
+    policy.check_rotation(&specs[0])?;
     if let Some(fused_name) = policy.fused_program_for(output_dtype) {
         let fused_spec = parse_manifest_spec(entries, fused_name)?;
+        policy.check_rotation(&fused_spec)?;
         validate_fused_manifest(&fused_spec, geometry, codebook)?;
         names.push(fused_name.to_owned());
     }
@@ -1689,7 +1714,7 @@ mod tests {
                 "ctas_per_sm": 4, "exact_row_cap": cap, "decode_route_thresholds": []}), live)});
         let policy = DenseTrellisPolicy { shape: "x".into(), input: k, output: n, side, bits: 8,
             codebook: "mul1".into(), native: "core".into(), native_input: "in".into(), output_program: "out".into(),
-            fused_program: Some("fused".into()), fused_f32_program: None, a8_program: None };
+            fused_program: Some("fused".into()), fused_f32_program: None, a8_program: None, rotation: ROTATION_BLOCK };
         let load = |entries: Vec<serde_json::Value>, test: &dyn Fn(Result<DenseTrellisDispatch<'_>>)| {
             fixture.register_programs(&library, &entries).unwrap();
             let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
@@ -1975,7 +2000,7 @@ mod tests {
     }
     #[test]
     fn fitq_programs_require_their_row_scales_after_the_tiles() {
-        for (codebook, bits) in [("fitq_t4", 4), ("fitq_t6", 6), ("fitq_plain8", 8)] {
+        for (codebook, bits) in [("fitq_t4", 4), ("fitq_t6", 6), ("fitq_q4k6", 6), ("fitq_plain8", 8)] {
             let g = DenseTrellisGeometry { bits, ..geometry() };
             assert_eq!(fitq_row_scale_bytes(codebook, g), 2 * g.output);
             let mut s = specs(g);
@@ -2095,7 +2120,21 @@ pub struct DenseTrellisPolicy {
     /// The FITQ fused H128 + A8 (INT8 IMMA) prefill program, bound only on request
     /// ([`DenseTrellisDispatch::bind_a8`]).
     pub a8_program: Option<String>,
+    /// The width of the input's Hadamard blocks. The input, fused and A8 programs rotate in it;
+    /// an entry (and a program geometry) without the key rotates in 128.
+    pub rotation: usize,
 }
+
+/// The input rotation width a program geometry or row policy declares; `None` when malformed.
+fn program_rotation(geometry: &serde_json::Value) -> Option<usize> {
+    match geometry.get("rotation") {
+        None => Some(ROTATION_BLOCK),
+        Some(value) => value.as_u64().and_then(|v| usize::try_from(v).ok()),
+    }
+}
+/// The rotation block of every trellis program that declares none.
+pub const ROTATION_BLOCK: usize = 128;
+
 impl DenseTrellisPolicy {
     pub fn parse(value: &serde_json::Value) -> Result<Self> {
         let integer = |key: &str| value[key].as_u64().and_then(|v| usize::try_from(v).ok())
@@ -2113,7 +2152,8 @@ impl DenseTrellisPolicy {
             native_input:text("native_input")?, output_program:text("output_program")?,
             fused_program: opt_text("fused_program")?,
             fused_f32_program: opt_text("fused_f32_program")?,
-            a8_program: opt_text("a8_program")? };
+            a8_program: opt_text("a8_program")?,
+            rotation: program_rotation(value).ok_or(DenseTrellisError::Invalid("row-policy integer"))? };
         policy.validate()?;
         Ok(policy)
     }
@@ -2125,8 +2165,26 @@ impl DenseTrellisPolicy {
             || self.fused_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8)
             || self.fused_f32_program.as_deref().is_some_and(|n| n.is_empty() || self.bits != 8 || self.side != 1)
             // A8 prefill decodes FITQ payloads only.
-            || self.a8_program.as_deref().is_some_and(|n| n.is_empty() || !fitq_codebook(&self.codebook, self.bits)) {
+            || self.a8_program.as_deref().is_some_and(|n| n.is_empty() || !fitq_codebook(&self.codebook, self.bits))
+            // Only FITQ matrices state a rotation; a K-split shard would cut a wide block.
+            || !self.rotation.is_power_of_two() || !(ROTATION_BLOCK..=4096).contains(&self.rotation)
+            || self.input % self.rotation != 0
+            || (self.rotation != ROTATION_BLOCK && (self.side != 1 || !fitq_codebook(&self.codebook, self.bits))) {
             return Err(DenseTrellisError::Invalid("row-policy geometry/route/scratch"));
+        }
+        Ok(())
+    }
+    /// A program that rotates this policy's input does so in the policy's blocks.
+    fn check_rotation(&self, spec: &ProgramSpec) -> Result<()> {
+        if program_rotation(&spec.geometry) != Some(self.rotation) {
+            return Err(DenseTrellisError::Invalid("program input rotation differs from its row policy"));
+        }
+        Ok(())
+    }
+    /// The bound ingress and fused programs' rotations, before any is loaded.
+    fn check_programs(&self, programs: &Programs<'_>, fused: Option<&str>) -> Result<()> {
+        for name in [Some(self.native_input.as_str()), fused].into_iter().flatten() {
+            self.check_rotation(programs.spec(name)?)?;
         }
         Ok(())
     }
@@ -2156,13 +2214,29 @@ impl DenseTrellisPolicy {
         codebook:&str)->Result<Self> {
         Self::from_geometry_metadata(programs.family_metadata("dense_trellis_k6")?,input,output,side,bits,codebook)
     }
+    /// The policy of a projection whose input rotates in `rotation`-wide Hadamard blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_package_rotated(programs:&Programs<'_>,input:usize,output:usize,side:usize,bits:usize,
+        codebook:&str,rotation:usize)->Result<Self> {
+        Self::from_rotated_metadata(programs.family_metadata("dense_trellis_k6")?,input,output,side,bits,codebook,rotation)
+    }
     fn from_geometry_metadata(family:&serde_json::Value,input:usize,output:usize,side:usize,bits:usize,
         codebook:&str)->Result<Self> {
+        Self::from_rotated_metadata(family,input,output,side,bits,codebook,ROTATION_BLOCK)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn from_rotated_metadata(family:&serde_json::Value,input:usize,output:usize,side:usize,bits:usize,
+        codebook:&str,rotation:usize)->Result<Self> {
         Self::select_metadata(family, |p| p["input_features"].as_u64()==Some(input as u64)
             && p["output_features"].as_u64()==Some(output as u64)
             && p["sharded_side"].as_u64()==Some(side as u64) && p["codebook"].as_str()==Some(codebook)
-            && p.get("bits").map_or(Some(6), serde_json::Value::as_u64)==Some(bits as u64))
+            && p.get("bits").map_or(Some(6), serde_json::Value::as_u64)==Some(bits as u64)
+            && program_rotation(p)==Some(rotation))
             .map_err(|error| match error {
+                DenseTrellisError::Invalid("missing row policy") if rotation != ROTATION_BLOCK =>
+                    DenseTrellisError::MissingRotation {
+                        input, output, side, codebook: codebook.to_owned(), bits, rotation,
+                    },
                 DenseTrellisError::Invalid("missing row policy") => DenseTrellisError::MissingGeometry {
                     input, output, side, codebook: codebook.to_owned(), bits,
                 },
@@ -2253,6 +2327,7 @@ fn validate_a8_manifest(spec: &ProgramSpec, policy: &DenseTrellisPolicy) -> Resu
         || geom["fused_h128_ingress"].as_bool() != Some(true)
         || geom["input_dtype"].as_str() != Some("bf16")
         || geom["codebook"].as_str() != Some(policy.codebook.as_str())
+        || program_rotation(geom) != Some(policy.rotation)
         || geom["max_rows"].as_u64() != Some(rows as u64)
         || geom["exact_row_cap"].as_u64() != Some(rows as u64)
         || [("abi_version", 1), ("input_features", policy.input), ("output_features", policy.output),
@@ -2274,8 +2349,15 @@ pub struct A8Bundle { pub program: String, pub capacity_rows: usize, pub scratch
 /// policy names none (a package exported before the A8 ABI).
 pub fn validate_package_a8(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
     bits: usize, codebook: &str, rows: usize) -> Result<Option<A8Bundle>> {
-    let policy = DenseTrellisPolicy::from_geometry_metadata(&manifest["families"]["dense_trellis_k6"],
-        input, output, side, bits, codebook)?;
+    validate_package_a8_rotated(manifest, input, output, side, bits, codebook, ROTATION_BLOCK, rows)
+}
+
+/// [`validate_package_a8`] for a projection whose input rotates in `rotation`-wide blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_package_a8_rotated(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
+    bits: usize, codebook: &str, rotation: usize, rows: usize) -> Result<Option<A8Bundle>> {
+    let policy = DenseTrellisPolicy::from_rotated_metadata(&manifest["families"]["dense_trellis_k6"],
+        input, output, side, bits, codebook, rotation)?;
     let Some(program) = policy.a8_program.clone() else { return Ok(None) };
     let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let capacity_rows = validate_a8_manifest(&parse_manifest_spec(entries, &program)?, &policy)?;
@@ -2289,6 +2371,7 @@ impl<'a> DenseTrellisDispatch<'a> {
         policy.validate()?;
         policy.validate_rows(rows)?;
         let fused_name = policy.fused_program_for(output_dtype);
+        policy.check_programs(programs, fused_name)?;
         let native=DenseTrellis::load_with_fused(programs,[&policy.native_input,&policy.native,&policy.output_program],
             fused_name,
             DenseTrellisGeometry{input:policy.input,output:policy.output,bits:policy.bits,side:policy.side,rows,
@@ -2302,6 +2385,7 @@ impl<'a> DenseTrellisDispatch<'a> {
         policy.validate()?;
         policy.validate_rows(rows)?;
         let fused_name = policy.fused_program_for(output_dtype);
+        policy.check_programs(programs, fused_name)?;
         let native = DenseTrellis::load_with_fused_base_only(
             programs,
             [&policy.native_input, &policy.native, &policy.output_program],
@@ -3495,7 +3579,7 @@ mod grouped_tests {
                 codebook: codebook.into(), native: format!("dense_trellis_k6_core_{codebook}{suffix}"),
                 native_input: format!("dense_trellis_k6_in_{k}"),
                 output_program: format!("dense_trellis_k6_out_{n}"),
-                fused_program: None, fused_f32_program: None, a8_program: None,
+                fused_program: None, fused_f32_program: None, a8_program: None, rotation: ROTATION_BLOCK,
             };
             let grouped_policy = GroupedPolicy {
                 groups: GROUPS, max_rows: 4096,
@@ -3820,7 +3904,7 @@ mod two_stripe_tests {
             let policy = DenseTrellisPolicy {
                 shape: "fixture".into(), input: k, output: n, side, bits: 6, codebook: "mcg".into(),
                 native: "core".into(), native_input: "in".into(), output_program: "out".into(),
-                fused_program: None, fused_f32_program: None, a8_program: None,
+                fused_program: None, fused_f32_program: None, a8_program: None, rotation: ROTATION_BLOCK,
             };
 
             let entries = vec![
@@ -4093,7 +4177,7 @@ mod two_stripe_tests {
         let policy = DenseTrellisPolicy {
             shape: "fixture_tp2".into(), input: k, output: n, side: 2, bits: 6, codebook: "mcg".into(),
             native: "core".into(), native_input: "in".into(), output_program: "out".into(),
-            fused_program: None, fused_f32_program: None, a8_program: None,
+            fused_program: None, fused_f32_program: None, a8_program: None, rotation: ROTATION_BLOCK,
         };
 
         let mut add = library.bf16_f32_add().unwrap();
@@ -4252,7 +4336,7 @@ mod two_stripe_tests {
             let policy = DenseTrellisPolicy {
                 shape: format!("wide_{codebook}_k{bits}_s{side}"), input: k, output: n, side, bits,
                 codebook: codebook.into(), native: "core".into(), native_input: "in".into(),
-                output_program: "out".into(), fused_program: None, fused_f32_program: None, a8_program: None,
+                output_program: "out".into(), fused_program: None, fused_f32_program: None, a8_program: None, rotation: ROTATION_BLOCK,
             };
 
             // 1. Valid exact-64 live twin admits wide 1..=128 via public bind_live & live_covers,

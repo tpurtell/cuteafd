@@ -207,36 +207,37 @@ impl CoreCharges {
         for (weight, is_head) in bodies.iter().flatten().map(|w| (w, false)).chain(head.iter().map(|w| (w, true))) {
             let book = weight.codebook.native_name(weight.bits);
             let [n, k] = weight.shape;
-            let resolved = cuteafd_ffi::dense_trellis::validate_package_geometry_bits(manifest, k, n, 1,
-                weight.bits, book, if is_head { head_rows } else { body_rows },
+            let resolved = cuteafd_ffi::dense_trellis::validate_package_rotated(manifest, k, n, 1,
+                weight.width(), book, weight.rotation, if is_head { head_rows } else { body_rows },
                 if is_head { cuteafd_ffi::dense_trellis::TrellisDType::F32 }
                 else { cuteafd_ffi::dense_trellis::TrellisDType::Bf16 })
-                .with_context(|| format!("{}: no installed dense trellis program ({book} K{k} N{n})", weight.stem))?;
-            if resolved.len() == 4 { fused.insert((k, n, weight.bits, book, is_head)); }
+                .with_context(|| format!("{}: no installed dense trellis program ({book} K{k} N{n}, input rotation {})",
+                    weight.stem, weight.rotation))?;
+            if resolved.len() == 4 { fused.insert((k, n, weight.width(), book, weight.rotation, is_head)); }
             programs.extend(resolved);
             // FITQ A8 prefill: a separate bundle, never part of the exact chain (the head never runs A8).
             if fitq_prefill.dense() && !is_head && weight.codebook == Exl3Codebook::Fitq {
-                let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(manifest, k, n, 1, weight.bits, book,
-                    body_rows)?.with_context(|| format!("FITQ_PREFILL=int8: the package has no FITQ A8 prefill \
+                let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_rotated(manifest, k, n, 1, weight.width(),
+                    book, weight.rotation, body_rows)?.with_context(|| format!("FITQ_PREFILL=int8: the package has no FITQ A8 prefill \
                         program for {} ({book} K{k} N{n}); use placement inputs exported with the A8 ABI or set \
                         FITQ_PREFILL=exact", weight.stem))?;
-                a8.insert((k, n, weight.bits, book), bundle.scratch);
+                a8.insert((k, n, weight.width(), book, weight.rotation), bundle.scratch);
                 programs.insert(bundle.program);
             }
         }
         let has_fused = |w: &CoreWeightLayout, is_head: bool|
-            fused.contains(&(w.shape[1], w.shape[0], w.bits, w.codebook.native_name(w.bits), is_head));
+            fused.contains(&(w.shape[1], w.shape[0], w.width(), w.codebook.native_name(w.bits), w.rotation, is_head));
         let projection = |body: &[CoreWeightLayout], rows: usize, prefill: bool| -> Result<ProjectionScratchLayout> {
             let mut result: Option<ProjectionScratchLayout> = None;
             for w in body {
                 let book = w.codebook.native_name(w.bits);
                 // The A8 scratch serves prefill only; where the A8 program replaces the exact
                 // core, prefill never runs that core.
-                let layout = match a8.get(&(w.shape[1], w.shape[0], w.bits, book)).filter(|_| prefill) {
+                let layout = match a8.get(&(w.shape[1], w.shape[0], w.width(), book, w.rotation)).filter(|_| prefill) {
                     Some(&bytes) => ProjectionScratchLayout::new_with_fused(w.shape[1], w.shape[0], rows,
                         has_fused(w, false))?.with_a8(bytes)?,
                     None => ProjectionScratchLayout::for_exact_core(w.shape[1], w.shape[0], rows,
-                        has_fused(w, false), book, w.bits)?,
+                        has_fused(w, false), book, w.width())?,
                 };
                 match &mut result { Some(result) => result.merge(&layout)?, None => result = Some(layout) }
             }
@@ -245,7 +246,7 @@ impl CoreCharges {
         // The head's exact core at its capacity (FITQ splits every row at K > 1024).
         let head_scratch = |rows: usize| head.as_ref()
             .map(|h| ProjectionScratchLayout::for_exact_core(h.shape[1], h.shape[0], rows, has_fused(h, true),
-                h.codebook.native_name(h.bits), h.bits))
+                h.codebook.native_name(h.bits), h.width()))
             .transpose();
         let ranks = bodies.into_iter().enumerate().map(|(rank, body)| -> Result<CoreRankLayout> {
             Ok(CoreRankLayout {

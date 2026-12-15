@@ -607,7 +607,7 @@ mod tests {
                 let device = Device { library: &library, id: rank as i32 };
                 for compact in [false, true] {
                     let projection = |stem: &str, split, side, local_rank, local_ranks| {
-                        let projection = CoreProjection { stem: stem.into(), bits: 6, codebook: Exl3Codebook::Mcg,
+                        let projection = CoreProjection { rotation: 128, stem: stem.into(), bits: 6, codebook: Exl3Codebook::Mcg,
                             shape: [if stem == head { 193 } else { 256 }, 256], stored_outputs: 256,
                             split, source_bytes: 0 };
                         cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout::new(&projection, side, local_rank, local_ranks)

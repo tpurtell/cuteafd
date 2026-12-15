@@ -133,7 +133,7 @@ impl CoreInventory {
         };
         checkpoint.validate_fp8_roles("Ergo", |name| fp8_role(cfg, name))?;
         let projections = read_projections(checkpoint, &expected(cfg), selected, |stem| {
-            split(cfg, stem).map(|split| CoreContract {
+            split(cfg, stem).map(|split| CoreContract { wide_inputs: false,
                 family: "Ergo",
                 widths: &[4, 6, 8],
                 split,

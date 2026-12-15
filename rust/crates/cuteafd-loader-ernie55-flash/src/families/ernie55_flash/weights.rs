@@ -206,7 +206,7 @@ pub fn core_contract(stem: &str) -> Option<CoreContract> {
             | "block_sparse_moe.fc1_latent_proj" | "block_sparse_moe.fc2_latent_proj"
             | "block_sparse_moe.shared_experts.w1" | "block_sparse_moe.shared_experts.w2"
             | "block_sparse_moe.shared_experts.w3" | "mlp.gate_proj" | "mlp.up_proj" | "mlp.down_proj");
-    eligible.then(|| CoreContract {
+    eligible.then(|| CoreContract { wide_inputs: false,
         family: "ERNIE 5.5 Flash",
         widths: &[6, 8],
         split: core_split(stem),

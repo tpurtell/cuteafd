@@ -49,6 +49,15 @@ impl Rect {
             base: tensor.meta.byte_offset, row_bytes, rows, cols })
     }
 
+    /// Bytes `bytes` of a tensor read as one run of values, whatever its shape: FITQ format 2 stores a sign
+    /// vector in rows of its rotation width.
+    pub fn run(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, name: &str, bytes: Range<usize>) -> Result<Self> {
+        let whole = Self::tensor(checkpoint, name, None, None)?;
+        let total = whole.bytes();
+        ensure!(!bytes.is_empty() && bytes.end <= total, "{name}: bytes {bytes:?} outside the tensor's {total}");
+        Ok(Self { row_bytes: total, rows: 0..1, cols: bytes, ..whole })
+    }
+
     pub fn width(&self) -> usize { self.cols.len() }
     pub fn bytes(&self) -> usize { self.rows.len() * self.cols.len() }
 

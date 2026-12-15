@@ -499,7 +499,7 @@ fn row_reader_refuses_bad_members_and_scales() {
 #[test]
 fn core_load_payload_overflow_refuses_before_updating_maxima() {
     use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
-    let layout = CoreWeightLayout { stem: "projection".into(), side: TrellisSide::Output,
+    let layout = CoreWeightLayout { rotation: 128, stem: "projection".into(), side: TrellisSide::Output,
         rank: 0, ranks: 1, shape: [128, 128], bytes: 128 * 128 * 6 / 8 + 512,
         bits: 6, codebook: Exl3Codebook::Mcg };
     let mut loading = CoreLoading::default();

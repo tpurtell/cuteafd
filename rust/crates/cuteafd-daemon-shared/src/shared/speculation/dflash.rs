@@ -1004,7 +1004,7 @@ fn check_checkpoint_target_head(checkpoint: &cuteafd_loader_placement::plan::Che
     let family = cuteafd_loader::plan::family_registry::detect(checkpoint)
         .context("DFlash target head has no recognized checkpoint family")?;
     let native = read_projections(&checkpoint, &expected, |name| name.starts_with(&prefix),
-        |stem| (stem == head_stem).then_some(CoreContract {
+        |stem| (stem == head_stem).then_some(CoreContract { wide_inputs: false,
             family: family.id(), widths: family.native_head_widths(),
             split: CoreSplit::Whole, view_varying: true, padded_outputs: false,
         }))?;

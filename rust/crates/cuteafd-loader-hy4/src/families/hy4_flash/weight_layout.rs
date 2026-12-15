@@ -64,7 +64,7 @@ pub fn core_split(stem: &str) -> CoreSplit {
 /// Core projections eligible for K8/K6 EXL3 compact views in Hy4-flash.
 pub fn core_contract(stem: &str) -> Option<CoreContract> {
     if stem == HEAD_STEM {
-        return Some(CoreContract {
+        return Some(CoreContract { wide_inputs: false,
             family: "Hy4-flash",
             widths: &[6, 8],
             split: CoreSplit::Output,
@@ -84,7 +84,7 @@ pub fn core_contract(stem: &str) -> Option<CoreContract> {
             "o_proj" | "down_proj" => CoreSplit::Input,
             _ => CoreSplit::Whole,
         };
-        return eligible.then_some(CoreContract {
+        return eligible.then_some(CoreContract { wide_inputs: false,
             family: "Hy4-flash DFly2 drafter",
             widths: &[6, 8],
             split,
@@ -111,7 +111,7 @@ pub fn core_contract(stem: &str) -> Option<CoreContract> {
             | "mlp.routed_expert_down_proj"
             | "mlp.routed_expert_up_proj"
     );
-    eligible.then(|| CoreContract {
+    eligible.then(|| CoreContract { wide_inputs: false,
         family: "Hy4-flash",
         widths: &[6, 8],
         split: core_split(stem),
