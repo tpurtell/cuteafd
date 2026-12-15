@@ -79,28 +79,54 @@ else:
             save_file(tensors(load_file(str(shard))), str(shard))
         return copied
 
-    def test_attention_runs_long_prompts_in_query_blocks(adapter):
-        """A whole long document never builds a [heads, T, T] weight tensor: the vendor attention sees at most
-        QUERY_BLOCK queries at once, and the result equals one call over every query."""
+    def test_a_long_prompt_runs_in_bounded_blocks_with_the_results_of_whole_calls(adapter, monkeypatch):
+        """A whole document never builds a [heads, T, T] weight, a [T, heads, pools] score or a [T, T] mask. The selected
+        tokens equal the vendor indexer's one call, and the attention equals one call over all heads per query block,
+        bit for bit, however few heads the byte budget leaves per call."""
         _, modeling = qwen4_moe._vendor()
-        blocked = modeling.eager_attention_forward
-        vendor = blocked.vendor
+        eager, builder = modeling.eager_attention_forward.vendor, modeling.build_attention_mask_from_topk.vendor
+        indexer = modeling.Qwen4MoeTextQSAIndexer.forward.vendor
+        config = copy.deepcopy(adapter.config)
+        config.hidden_size, config.num_attention_heads, config.num_key_value_heads, config.head_dim = 256, 8, 2, 64
+        generator, block, length = torch.Generator().manual_seed(853), 32, 4 * 32 + 13
+        attention = modeling.Qwen4MoeTextAttention(config, 3).to(torch.bfloat16).eval()
+        tiny._fill(attention, generator)
+        hidden = torch.randn(1, length, 256, generator=generator).to(torch.bfloat16)
+        layer = SimpleNamespace(rotary=modeling.Qwen4MoeTextRotaryEmbedding(config))
+        inputs = adapter._inputs(layer, hidden)
+        positions, counts = inputs["position_embeddings"], inputs["attention_mask"]
+        monkeypatch.setattr(qwen4_moe, "QUERY_BLOCK", block)
         seen = []
 
-        def spy(module, query, *args, **kwargs):
-            seen.append(query.shape[2])
-            return vendor(module, query, *args, **kwargs)
-        heads, tokens, dim = 2, 2 * qwen4_moe.QUERY_BLOCK + 37, 8
-        module = SimpleNamespace(num_key_value_groups=1, training=False)
-        generator = torch.Generator().manual_seed(836)
-        query, key, value = (torch.randn(1, heads, tokens, dim, generator=generator) for _ in range(3))
-        mask = torch.full((tokens, tokens), float("-inf")).triu(1)[None, None]
-        expected, _ = vendor(module, query, key, value, mask, 0.125)
-        output, weights = qwen4_moe._query_blocks(spy)(module, query, key, value, mask, 0.125)
-        assert seen == [qwen4_moe.QUERY_BLOCK, qwen4_moe.QUERY_BLOCK, 37] and weights is None
-        torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
-        short = query[:, :, :100], key[:, :, :100], value[:, :, :100], mask[:, :, :100, :100]
-        assert torch.equal(blocked(module, *short, 0.125)[0], vendor(module, *short, 0.125)[0])
+        def recorded(module, query, key, value, mask, scaling, dropout=0.0, **kwargs):
+            output, weights = eager(module, query, key, value, mask, scaling, dropout, **kwargs)
+            seen.append(tuple(weights.shape[1:]))
+            return output, weights
+
+        def whole_heads(module, query, key, value, mask, scaling, dropout=0.0, *, indices=None, **kwargs):
+            mask = builder(module.config, indices, query, key.shape[2])
+            return torch.cat([eager(module, query[:, :, start:start + block], key, value, mask[:, :, start:start + block],
+                                    scaling, dropout)[0] for start in range(0, length, block)], dim=1), None
+        with torch.inference_mode():
+            selected = attention.indexer(hidden_states=hidden, position_embeddings=positions, attention_mask=counts)
+            assert torch.equal(selected, indexer(attention.indexer, hidden, positions, counts))
+            assert (selected[0, -1] >= 0).sum() < length          # a real selection, not every token
+            with monkeypatch.context() as patch:
+                patch.setattr(modeling, "eager_attention_forward", whole_heads)
+                expected, _ = attention(hidden, positions, counts)
+            patched = qwen4_moe._query_blocks(recorded, builder)
+            monkeypatch.setattr(modeling, "eager_attention_forward", patched)
+            for heads, calls in ((8, [8]), (4, [4, 4]), (3, [3, 1, 3, 1]), (1, [1] * 8), (0, [1] * 8)):
+                monkeypatch.setattr(qwen4_moe, "ATTENTION_BYTES", heads * 4 * block * length)
+                seen.clear()
+                assert torch.equal(attention(hidden, positions, counts)[0], expected), heads
+                assert seen == [(count, rows, length) for rows in (*[block] * 4, 13) for count in calls]
+            # A prompt of at most one block is the vendor's own call.
+            short = hidden[:, :block]
+            few = adapter._inputs(layer, short)
+            blocked, _ = attention(short, few["position_embeddings"], few["attention_mask"])
+            assert qwen4_moe._block_masks(builder)(config, selected[:, :block], short[:, None], block) is not None
+            assert blocked.shape == short.shape and seen[-1] == (8, block, block)
 
     # 1. What the checkpoint holds.
     def test_units_modules_and_the_core_keep_list_follow_the_engine_contract(adapter):

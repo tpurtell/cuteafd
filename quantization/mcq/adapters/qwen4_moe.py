@@ -116,28 +116,114 @@ def _masking():
     return masking_utils
 
 
-QUERY_BLOCK = 2048
+QUERY_BLOCK = 2048              # queries per attention call on a longer record: part of the arithmetic, so fixed
+ATTENTION_BYTES = 1 << 30       # largest tensor of one attention call: it sets the heads per call, so fixed as well
 
 
-def _query_blocks(eager):
-    """The vendor's eager attention, run QUERY_BLOCK queries at a time: each block is the vendor function on its
-    queries and their mask rows against every key, so no [heads, T, T] weight tensor is built for a whole document
-    (32K tokens: 4 GiB per head). A prompt of at most QUERY_BLOCK tokens is one call, unchanged."""
-    def attention(module, query, key, value, attention_mask, scaling, dropout=0.0, **kwargs):
-        if query.shape[2] <= QUERY_BLOCK:
+class _With:
+    """``module`` with some attributes replaced, for one call of a vendor method. The module itself is left alone: the
+    forwards of two records share it."""
+
+    def __init__(self, module, **replaced):
+        self.__dict__.update(replaced, _module=module)
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+
+class _PoolKeys:
+    """What the vendor indexer asks of a cache, holding the pool keys of the whole record: the first call keeps the
+    keys it is given and ends there, before any score; every later call gets them back in place of its block's."""
+    keys = None
+
+    def get_compression_tail(self, layer):
+        return None
+
+    def update_compressed_states(self, keys, *args, **kwargs):
+        if self.keys is None:
+            self.keys = keys
+            raise _Stop
+        return self.keys
+
+
+def _indexer_blocks(vendor):
+    """The vendor indexer's selection, scored QUERY_BLOCK queries at a time: its one call holds the scores of every
+    query against every pool twice (a 36K-token record: 2 x 4.8 GiB). Projections and pool keys are those of the whole
+    record and each query is scored in its own matrix product, so on the CPU
+    the selected tokens are the one call's. On CUDA that is not checked (#853)."""
+    def forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
+        length = hidden_states.shape[1]
+        if length <= QUERY_BLOCK:
+            return vendor(self, hidden_states, position_embeddings, attention_mask, cache, **kwargs)
+        if cache is not None or attention_mask.ndim != 2 or attention_mask.shape[1] != length + 1:
+            raise ValueError("query blocks take one whole unpadded record")
+        (cos, sin), projected, pools = position_embeddings, self.index_qk_proj(hidden_states), _PoolKeys()
+        with contextlib.suppress(_Stop):
+            vendor(_With(self, index_qk_proj=lambda _: projected), hidden_states, position_embeddings, attention_mask,
+                   pools)
+        selected = []
+        for start in range(0, length, QUERY_BLOCK):
+            part = slice(start, min(start + QUERY_BLOCK, length))
+            selected.append(vendor(_With(self, index_qk_proj=lambda _: projected[:, part]), hidden_states[:, part],
+                                   (cos[:, part], sin[:, part]), attention_mask[:, :part.stop + 1], pools))
+        return torch.cat(selected, dim=1)
+    forward.vendor = vendor
+    return forward
+
+
+def _heads_per_call(length):
+    """How many heads' FP32 attention weights over ``length`` keys fit ATTENTION_BYTES. On CUDA the split reaches the
+    encoded bytes, so it follows from the record's length alone: never from the card, its free memory or its cap."""
+    return max(1, ATTENTION_BYTES // (4 * QUERY_BLOCK * length))
+
+
+def _query_blocks(eager, mask):
+    """The vendor's eager attention over a whole document in bounded memory: QUERY_BLOCK queries at a time against every
+    key, and within a block as many heads per call as keep the attention weights within ATTENTION_BYTES (all sixteen
+    heads of a 36K-token record: 4.4 GiB). Every head's matrix products keep their shape, and on the CPU the heads per
+    call change no bit. On CUDA they and the indexer's blocks together do: from #853 on the attention layers encode to
+    slightly different bytes than before (quantization/README.md). The queries per call matter too (#861).
+    ``mask`` is the vendor's mask builder, which runs per block on the indexer's selection. At most QUERY_BLOCK tokens
+    are one call, unchanged."""
+    def attention(module, query, key, value, attention_mask, scaling, dropout=0.0, *, indices=None, **kwargs):
+        length = query.shape[2]
+        if length <= QUERY_BLOCK:
             return eager(module, query, key, value, attention_mask, scaling, dropout, **kwargs)
-        parts = [eager(module, query[:, :, start:start + QUERY_BLOCK], key, value,
-                       None if attention_mask is None else attention_mask[:, :, start:start + QUERY_BLOCK],
-                       scaling, dropout, **kwargs)[0] for start in range(0, query.shape[2], QUERY_BLOCK)]
-        return torch.cat(parts, dim=1), None
+        heads, groups = query.shape[1], module.num_key_value_groups
+        fit = _heads_per_call(key.shape[2])
+        # A call takes every head, or heads that share one key head.
+        calls = ([(slice(None), slice(None), groups)] if fit >= heads else
+                 [(slice(head, min(head + fit, shared + groups)), slice(shared // groups, shared // groups + 1),
+                   min(fit, shared + groups - head))
+                  for shared in range(0, heads, groups) for head in range(shared, shared + groups, fit)])
+        blocks = []
+        for start in range(0, length, QUERY_BLOCK):
+            block = query[:, :, start:start + QUERY_BLOCK]
+            visible = mask(module.config, topk_indices=indices[:, start:start + QUERY_BLOCK], query_states=block,
+                           kv_length=key.shape[2])
+            blocks.append(torch.cat([
+                eager(_With(module, num_key_value_groups=shared), block[:, part], key[:, owner], value[:, owner], visible,
+                      scaling, dropout, **kwargs)[0] for part, owner, shared in calls], dim=2))
+        return torch.cat(blocks, dim=1), None
     attention.vendor = eager
     return attention
 
 
+def _block_masks(vendor):
+    """The vendor's mask builder, left to ``_query_blocks`` on a longer record: no [T, T] mask of a whole document."""
+    def build(config, topk_indices, query_states, kv_length):
+        return vendor(config, topk_indices, query_states, kv_length) if query_states.shape[2] <= QUERY_BLOCK else None
+    build.vendor = vendor
+    return build
+
+
 def _blocked_attention(modeling):
-    """Route the vendor's eager attention through query blocks, once per process."""
+    """Route the vendor's indexer and eager attention through query blocks, once per process."""
     if not hasattr(modeling.eager_attention_forward, "vendor"):
-        modeling.eager_attention_forward = _query_blocks(modeling.eager_attention_forward)
+        builder, indexer = modeling.build_attention_mask_from_topk, modeling.Qwen4MoeTextQSAIndexer
+        modeling.eager_attention_forward = _query_blocks(modeling.eager_attention_forward, builder)
+        modeling.build_attention_mask_from_topk = _block_masks(builder)
+        indexer.forward = _indexer_blocks(indexer.forward)
 
 
 # The vendor Gated DeltaNet functions whose implementation Transformers picks at import: the installed
