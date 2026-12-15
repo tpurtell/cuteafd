@@ -169,11 +169,28 @@ that one file, the writer lists it in the manifest, and `verify` checks it. Pilo
 plain packages get no sidecar.
 
 `quantization/reply_ref.py run` computes the same means without an encode, for an
-existing package or a family that MCQ does not encode. It feeds the experts in windows
-of tokens, so its means can differ from an encode's in the last bits. `reply_ref.py
-store` keeps one sidecar per source (`<store>/<org>--<name>@<revision>/`), from its own
-run root or an encode's `RUN_ROOT/reply-ref`, and `reply_ref.py attach` adds a sidecar
-to an existing local package.
+existing package or a family that MCQ does not encode. `reply_ref.py store` keeps one
+sidecar per source (`<store>/<org>--<name>@<revision>/`), from its own run root or an
+encode's `RUN_ROOT/reply-ref`, and `reply_ref.py attach` adds a sidecar to an existing
+local package.
+
+The two ways do not write the same bytes. An encode feeds each expert from the whole
+layer; the stand-alone pass feeds it in windows of 131,072 tokens (`--window-tokens`),
+so its chunks hold other rows. That changes rounding, then some nearly tied routes in
+later layers. With the whole layer in one window the stand-alone sums equal the
+encode's byte for byte. On Qwen4-35B-A3B (256 experts, 15.2M routed rows per layer)
+the encode's means differ from the 131,072-token file's by (relative L2 per expert):
+
+| Layer | Rows moved (net) | Median | Largest | Experts over 1% |
+|---|---|---|---|---|
+| 0 | 0 | 0.00006% | 0.004% | 0 |
+| 1 | 2,966 | 0.09% | 4.2% (121 rows) | 2 |
+| 2 | 5,744 | 0.16% | 9.4% (122 rows) | 5 |
+| 3 | 7,800 | 0.28% | 1.7% (25,890 rows) | 8 |
+
+The largest differences are experts with few rows; layers past 3 are not measured. A
+package's sidecar is therefore not reproducible bit for bit with another window. Its
+SHA256 identifies the file, not the only valid means of that source.
 
 ```json
 "reply_ref": {
