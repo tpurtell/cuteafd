@@ -111,16 +111,19 @@ const INSTALLED_MANIFEST: &str = "/opt/cuteafd/share/PROGRAMS.json";
 
 /// The owners of routed layers with a wide input rotation, RTX or Spark, mix the rows with a program of their kit:
 /// refuse a kit without it when planning, not when an engine loads. [`exl3_layout_package`] asks this for every
-/// package it looks up; a planner that charges Sparks without looking theirs up asks it once itself. Without
-/// `manifest` the installed image's counts, and an image without one is left to the callers that read it.
+/// package it looks up; a planner that charges Sparks without looking theirs up asks it once itself. A `manifest`
+/// that cannot be read is an error. Without one the installed image's counts, and only that one may be missing:
+/// such an image is left to the callers that read it.
 pub fn require_input_mixes(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>) -> Result<()> {
-    input_mixes_in(catalog, manifest.unwrap_or(std::path::Path::new(INSTALLED_MANIFEST)))
+    input_mixes_in(catalog, manifest, std::path::Path::new(INSTALLED_MANIFEST))
 }
 
 /// Reads nothing for a package that rotates in 128.
-fn input_mixes_in(catalog: &crate::OfficialV41Catalog, manifest: &std::path::Path) -> Result<()> {
+fn input_mixes_in(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, installed: &std::path::Path)
+    -> Result<()> {
     let programs = catalog.exl3().map(|exl3| exl3.input_mix_programs()).unwrap_or_default();
-    if programs.is_empty() || !manifest.is_file() { return Ok(()); }
+    if programs.is_empty() || (manifest.is_none() && !installed.is_file()) { return Ok(()); }
+    let manifest = manifest.unwrap_or(installed);
     #[derive(serde::Deserialize)]
     struct Kit { programs: Vec<Entry> }
     #[derive(serde::Deserialize)]
@@ -146,7 +149,7 @@ pub fn exl3_layout_package(
 }
 
 /// [`exl3_layout_package`] with the image's manifest at `installed`. The kit whose packages are looked up is the
-/// kit whose programs are checked; an image without a manifest is left to the callers that read it.
+/// kit whose programs are checked ([`require_input_mixes`]).
 pub fn exl3_layout_package_in(
     catalog: &crate::OfficialV41Catalog,
     manifest: Option<&std::path::Path>,
@@ -154,8 +157,8 @@ pub fn exl3_layout_package_in(
     layout: &str,
 ) -> Result<Option<std::path::PathBuf>> {
     let exl3 = catalog.exl3().context("EXL3 package lookup needs EXL3 expert headers")?;
+    input_mixes_in(catalog, manifest, installed)?;
     let manifest = manifest.unwrap_or(installed);
-    input_mixes_in(catalog, manifest)?;
     let family = catalog
         .routed_experts()
         .geometry()?

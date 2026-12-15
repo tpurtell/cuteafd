@@ -1206,7 +1206,8 @@ fn mc_fitq_wide_inputs_plan_on_one_and_two_rtx_with_their_own_programs() -> anyh
 }
 
 /// Without an explicit manifest the packages come from the installed image, and so does the kit whose programs are
-/// checked: a wide package is refused there too, for RTX and Spark layouts. An image without a manifest is not.
+/// checked: a wide package is refused there too, for RTX and Spark layouts. Only the installed manifest may be
+/// missing; one that was named must be readable.
 #[test]
 fn mc_fitq_wide_inputs_check_the_installed_kit_without_an_explicit_manifest() -> anyhow::Result<()> {
     use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit_without;
@@ -1233,6 +1234,10 @@ fn mc_fitq_wide_inputs_check_the_installed_kit_without_an_explicit_manifest() ->
             }
             std::fs::remove_file(&installed)?;
             assert!(exl3_layout_package_in(&catalog, None, &installed, "rtx-tp1")?.is_some());
+            let named = exl3_layout_package_in(&catalog, Some(&installed), &installed, "rtx-tp1");
+            assert_eq!(named.as_ref().err().map(|error| error.to_string().contains(&format!("read {}", installed.display()))),
+                wide.then_some(true), "{codebook}: {named:?}");
+            assert_eq!(cuteafd_loader_placement::placement::rtx_onboard::require_input_mixes(&catalog, Some(&installed)).is_err(), wide);
         }
     }
     Ok(())

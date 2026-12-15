@@ -438,7 +438,9 @@ pub fn live_twins_proof(manifest: Option<&std::path::Path>, geometry: &str) -> s
         }
         // Families share geometries under the first one's name: another family's wide input rotation, exact-row
         // only, can be listed under this architecture.
-        if policy.get("rotation").is_some_and(|rotation| rotation != 128) { continue; }
+        let rotation = policy.get("rotation").map_or(Ok(128), |rotation| rotation.as_u64()
+            .ok_or_else(|| format!("row policy {shape} has rotation {rotation}, not a width")))?;
+        if rotation != 128 { continue; }
         for key in ["native_input", "output_program"] {
             let program = policy[key].as_str().ok_or_else(|| format!("row policy {shape} has no {key}"))?;
             let exact_name = format!("dense_trellis_k6_{program}");
@@ -592,6 +594,14 @@ mod bucket_census_tests {
             "output_program": "trellis_output_n2048_bf16"});
         let union = write(full_set(), serde_json::json!({"row_policies": [none["row_policies"][0].clone(), wide.clone()]}));
         assert_eq!(live_twins_proof(Some(&union), "hy4"), Ok(()));
+        for (rotation, proof) in [(serde_json::json!(128), None), (serde_json::json!("2048"), Some("hy4_q_a has rotation")),
+            (serde_json::Value::Null, Some("hy4_q_a has rotation"))] {
+            let mut policy = none["row_policies"][0].clone();
+            policy["rotation"] = rotation.clone();
+            let error = live_twins_proof(Some(&write(full_set(), serde_json::json!({"row_policies": [policy]}))), "hy4").err();
+            assert_eq!(error.as_ref().map(|error| proof.is_some_and(|needle| error.contains(needle))), proof.map(|_| true),
+                "{rotation}: {error:?}");
+        }
         let only_wide = write(full_set(), serde_json::json!({"row_policies": [wide]}));
         assert!(live_twins_proof(Some(&only_wide), "hy4").unwrap_err().contains("no hy4 target projection"));
         // The row-policy table is required, must be an array and must list a target projection
