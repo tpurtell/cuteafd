@@ -11,13 +11,16 @@ from types import ModuleType
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
+from capability_stub import capability_stub  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 AOT = ROOT / "python/tools/aot"
 
 
 def dense_inventory(monkeypatch):
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
-    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", ModuleType("_sparkinfer_capabilities"))
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub())
     monkeypatch.setattr(sys, "path", list(sys.path))
     return runpy.run_path(str(AOT / "export_b12x_dense_trellis_k6_aot.py"))
 

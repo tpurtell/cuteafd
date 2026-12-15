@@ -16,6 +16,7 @@ import types
 from pathlib import Path
 
 import pytest
+from capability_stub import capability_stub  # scripts/lib, on the path by conftest
 
 ROOT = Path(__file__).resolve().parents[2]
 EXPORTER = ROOT / "python" / "tools" / "aot" / "export_b12x_dsv4_aot.py"
@@ -43,7 +44,7 @@ def exporter(monkeypatch):
     for name in ("B12X_COMPILE_DISK_CACHE", "B12X_COMPILE_MEMORY_CACHE"):
         monkeypatch.setenv(name, "1")
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", types.SimpleNamespace(REVISION="test"))
-    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub())
     package = types.ModuleType("b12x.integration.cuteafd")
     for name in ("glmf", "glmf_split", "glm_ffn", "glm_attention", "glm_indexer", "dsv4_mhc", "glm_sparse_mla", "context_split", "qwen4", "qwen4_gdn", "qwen4_attention", "qwen_dense", "qwen_dense_fp8", "kimi_mla", "kimi_dsa", "kimi_residual", "pointwise", "mimo_attention", "mimo_ffn", "native_dense"):
         module = _Compilers(f"b12x.integration.cuteafd.{name}")

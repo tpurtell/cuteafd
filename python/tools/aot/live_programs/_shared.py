@@ -1019,7 +1019,7 @@ def _trellis_core_live_unsupported(params: dict, fused_stems: frozenset[str], st
         return "grouped live trellis decode supports groups in (1, 4)"
     if groups != 1 and params.get("sharded_side", 1) != 1:
         return "grouped live trellis decode requires sharded_side == 1"
-    if params.get("codebook", "e4m3") not in ("mcg", "mul1", "fitq_t4", "fitq_t6", "fitq_plain8"):
+    if params.get("codebook", "e4m3") not in ("mcg", "mul1", "fitq_t4", "fitq_t6", "fitq_q4k6", "fitq_plain8"):
         return "live trellis decode requires the mcg, mul1 or a fitq codebook"
     if params.get("compact_head_shard") or (
             (params["input_features"], params["output_features"], params.get("sharded_side", 1))

@@ -616,6 +616,24 @@ def test_fitq_q_probe_needs_the_registered_q_widths(tmp_path, monkeypatch):
     assert caps.supports_routed_fitq_q_spark_a8()
 
 
+def test_the_second_six_bit_core_code_needs_its_own_probe(tmp_path, monkeypatch):
+    """A tree with the older FITQ cores does not decode fitq_q4k6: only the registered name does."""
+    import sys
+
+    monkeypatch.syspath_prepend(str(REPO / "python" / "tools" / "lib"))
+    sys.modules.pop("_pinned_sparkinfer", None)
+    sys.modules.pop("_sparkinfer_capabilities", None)
+    import _sparkinfer_capabilities as caps
+
+    fitq = tmp_path / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
+    fitq.parent.mkdir(parents=True)
+    for text, expected in (('FITQ_T6 = "fitq_t6"\n', False), ('# FITQ_Q4K6 = "fitq_q4k6"\n', False),
+                           ('FITQ_T6 = "fitq_t6"\nFITQ_Q4K6 = "fitq_q4k6"\n', True)):
+        fitq.write_text(text, encoding="utf-8")
+        assert caps.supports_dense_fitq(tmp_path) and caps.supports_dense_fitq_q4k6(tmp_path) == expected, text
+    assert not caps.supports_dense_fitq_q4k6(tmp_path / "missing")
+
+
 def test_fitq_t2p5_probe_needs_the_registered_t2p5_code(tmp_path, monkeypatch):
     """#631: the t2p5 pin probe accepts a SparkInfer tree whose FITQ registry defines
     `FITQ_T2P5 = "fitq_t2p5"`; a tree without that line (a commented or differently spelled

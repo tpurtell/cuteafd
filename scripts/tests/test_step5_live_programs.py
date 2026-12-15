@@ -7,6 +7,7 @@ import sys
 import types
 
 import pytest
+from capability_stub import capability_stub  # scripts/lib, on the path by conftest
 
 from test_glmf_wide_decode_export import ROOT, _Compilers, exporter  # noqa: F401 (fixture)
 
@@ -128,10 +129,7 @@ def test_fused_k8_live_twins_match_the_target_fused_row_policies(step5, monkeypa
     for name in ("trellis_linear", "trellis_transform"):
         monkeypatch.setitem(sys.modules, f"b12x.integration.cuteafd.{name}", _Compilers(f"b12x.integration.cuteafd.{name}"))
     pinned = types.SimpleNamespace(REVISION="test")
-    caps = types.SimpleNamespace(
-        supports_dense_fitq=lambda: fitq,
-        supports_fused_fitq=lambda: fitq,
-    )
+    caps = capability_stub(supports_dense_fitq=fitq, supports_dense_fitq_q4k6=fitq, supports_fused_fitq=fitq)
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
     monkeypatch.delitem(sys.modules, "export_b12x_dense_trellis_k6_aot", raising=False)

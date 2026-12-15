@@ -9,6 +9,7 @@ import sys
 import types
 
 import pytest
+from capability_stub import capability_stub  # scripts/lib, on the path by conftest
 
 from test_glmf_wide_decode_export import EXPORTER, ROOT, _Compilers, exporter  # noqa: F401 (fixture)
 
@@ -229,14 +230,12 @@ def test_fused_k8_shapes_export_output_only_live_egress(trellis, shared):
 def test_fitq_trellis_cores_get_live_twins_unless_a_fused_k8_program_decodes_them(trellis, shared, monkeypatch):
     """Mirror of SparkInfer's live_rows_unsupported: FITQ codes have unfused live twins; a K8
     plain8 shape whose fused K8 program is exported decodes through the fused live program."""
-    caps = types.ModuleType("_sparkinfer_capabilities")
-    caps.supports_dense_fitq = lambda: True
     for fused in (False, True):
-        caps.supports_fused_fitq = lambda fused=fused: fused
+        caps = capability_stub(supports_dense_fitq=True, supports_dense_fitq_q4k6=True, supports_fused_fitq=fused)
         monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
         work = [("dense_trellis_k6", *item) for item in trellis.programs(families=("glmf",), input_dtype="bf16")]
         fitq = [entry for entry in work if entry[2] == "trellis_linear" and entry[3]["codebook"].startswith("fitq")]
-        assert {entry[3]["codebook"] for entry in fitq} == {"fitq_t6", "fitq_plain8"}
+        assert {entry[3]["codebook"] for entry in fitq} == {"fitq_t6", "fitq_q4k6", "fitq_plain8"}
         fused_stems = {suffix for _, suffix, op, *_ in work if op == "trellis_linear_fused"}
         names = {s for _, s, *_ in shared.live_twins(work, lambda entry: True)}
         for _, suffix, _, params, _ in fitq:

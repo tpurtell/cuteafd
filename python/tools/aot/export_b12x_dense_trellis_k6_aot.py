@@ -319,13 +319,25 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 )
 
 
-# GLM 5.3 Flash and Qwen4 MoE MC-FITQ cores: width-bound FITQ codes (K6 t6, K8 plain8),
-# exported once the pinned SparkInfer tree decodes them. K8 plain8 rows take the
+# GLM 5.3 Flash and Qwen4 MoE MC-FITQ cores: width-bound FITQ codes (K6 t6 and q4k6, K8 plain8),
+# each exported once the pinned SparkInfer tree decodes it. K8 plain8 rows take the
 # fused K8 program (and its live twin) once the pinned tree compiles it, exactly
 # as MCG/MUL1 do; until then they run the unfused three-program path.
-FITQ_DENSE_CODES = {6: "fitq_t6", 8: "fitq_plain8"}
+FITQ_DENSE_CODES = {6: ("fitq_t6", "fitq_q4k6"), 8: ("fitq_plain8",)}
 FITQ_DENSE_FAMILIES = ("glmf", "qwen4moe")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
+
+
+# Input rotations wider than 128 (#843): a FITQ checkpoint states each matrix's Hadamard block widths, and the loader
+# asks for the programs of exactly that width. Only the input step differs, so a rotated policy shares the core and
+# the egress of its shape and names its own input, fused K8 and A8 programs. The 128 policies stay beside it.
+WIDE_INPUTS = {"qwen4moe": {"qwen4moe_qkv": 2048, "qwen4moe_gdn_z": 2048, "qwen4moe_kv_shared_gate_up": 2048,
+                            "qwen4moe_index_qk": 2048, "qwen4moe_lm_head": 2048}}
+
+
+def wide_input(name, bits, book, shared):
+    """The wider input rotation also exported for the geometry owner `name` with `book`, or None."""
+    return (shared or {}).get("wide", {}).get((name, bits)) if book.startswith("fitq") else None
 
 
 def shared_codebooks(families):
@@ -333,7 +345,8 @@ def shared_codebooks(families):
     the first family's name for every geometry, so an owner exports the union of what
     every selected family with that geometry needs (e.g. `hy4_q_b_dsa_tp2` stands for the
     Qwen4 MoE qkv projection in a hy4 + qwen4moe build and needs MCG and FITQ beside its
-    own MUL1). Owners whose own codebooks already cover every sharer are omitted."""
+    own MUL1). Owners whose own codebooks already cover every sharer are omitted.
+    `"wide"` maps owners to the wider FITQ input rotation a selected family needs there."""
     built = tuple(f for f in families if f != "ergo")
     owners = {_key(item): item[0] for item in shapes_for(built)}
     needed = {}
@@ -347,7 +360,10 @@ def shared_codebooks(families):
         own = _codebooks(name, bits)
         if set(books) - set(own):
             result[(name, bits)] = own + tuple(book for book in books if book not in own)
-    return result
+    wide = {(owners[_key(item)], _bits(item)): WIDE_INPUTS[family][item[0]]
+            for family in built if family in WIDE_INPUTS and _wide_rotation()
+            for item in shapes_for((family,)) if item[0] in WIDE_INPUTS[family]}
+    return {**result, "wide": wide} if wide else result
 
 
 def _sparkinfer_capabilities_module():
@@ -355,19 +371,30 @@ def _sparkinfer_capabilities_module():
     return _sparkinfer_capabilities
 
 
-def _fitq_dense():
-    probe = getattr(_sparkinfer_capabilities_module(), "supports_dense_fitq", None)
-    return bool(probe and probe())
+def _fitq_dense(bits):
+    """The FITQ core codes at `bits` the pinned SparkInfer tree decodes."""
+    if bits not in FITQ_DENSE_CODES or not _probed("supports_dense_fitq"):
+        return ()
+    return tuple(code for code in FITQ_DENSE_CODES[bits]
+                 if code != "fitq_q4k6" or _probed("supports_dense_fitq_q4k6"))
+
+
+def _probed(name):
+    """The answer of the capability probe `name`. A probe that does not exist is an error: read as
+    "unsupported", it would drop every program behind it without a word."""
+    return bool(getattr(_sparkinfer_capabilities_module(), name)())
 
 
 def _fitq_fused():
-    probe = getattr(_sparkinfer_capabilities_module(), "supports_fused_fitq", None)
-    return bool(probe and probe())
+    return _probed("supports_fused_fitq")
+
+
+def _wide_rotation():
+    return _probed("supports_wide_rotation")
 
 
 def _fitq_a8():
-    probe = getattr(_sparkinfer_capabilities_module(), "supports_fitq_a8", None)
-    return bool(probe and probe())
+    return _probed("supports_fitq_a8")
 
 
 # FITQ A8 (INT8 IMMA) prefill (#491): every FITQ core projection except the LM head gets one fused
@@ -386,10 +413,11 @@ def _a8_books(name, bits, shared=None):
     return books
 
 
-def _a8_policy(name, book, bits, shared=None):
+def _a8_policy(name, book, bits, shared=None, rotation=None):
     if book not in _a8_books(name, bits, shared):
         return {}
-    return {"a8_program": f"trellis_{name}_{book}{'_k8' if bits == 8 else ''}_a8"}
+    stem = name if rotation is None else f"{name}_r{rotation}"
+    return {"a8_program": f"trellis_{stem}_{book}{'_k8' if bits == 8 else ''}_a8"}
 
 
 def _codebooks(name, bits=6, shared=None):
@@ -401,9 +429,7 @@ def _codebooks(name, bits=6, shared=None):
         return ("mcg",)
     if name.startswith(("hy4f_", "hy4_", "ernie55f_", "ergo_")):
         return ("mul1",)
-    if name.startswith(FITQ_DENSE_PREFIXES) and bits in FITQ_DENSE_CODES and _fitq_dense():
-        return ("mcg", "mul1", FITQ_DENSE_CODES[bits])
-    return ("mcg", "mul1")
+    return ("mcg", "mul1", *(_fitq_dense(bits) if name.startswith(FITQ_DENSE_PREFIXES) else ()))
 
 
 def _fused_codebooks(name, shared=None):
@@ -420,6 +446,15 @@ def row_policies(families=("kimik3",)):
         for book in _codebooks(name, bits, shared):
             has_fused = (bits == 8 and (k, n, side) not in FUSED_K8_EXCLUDED
                          and book in _fused_codebooks(name, shared))
+            if rotation := wide_input(name, bits, book, shared):
+                result.append(dict(shape=f"{name}_r{rotation}", input_features=k, output_features=n,
+                    sharded_side=side, codebook=book, rotation=rotation,
+                    **({} if bits == 6 else {"bits": bits}),
+                    native_program=f"trellis_{name}_{book}{_suffix(item)}",
+                    native_input=f"trellis_input_k{k}_r{rotation}_bf16",
+                    output_program=f"trellis_output_n{n}_{output_dtype(k, n, side)}",
+                    **({"fused_program": f"trellis_{name}_r{rotation}_{book}_k8_fused"} if has_fused else {}),
+                    **_a8_policy(name, book, bits, shared, rotation)))
             result.append(dict(shape=name, input_features=k, output_features=n,
                 sharded_side=side, codebook=book,
                 **({} if bits == 6 else {"bits": bits}),
@@ -538,6 +573,11 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
         params = dict(features=k, input_dtype="bf16", max_rows=max_rows, **ingress_dtype)
         result.append((f"trellis_input_k{k}_bf16", "trellis_input", params,
                        partial(compile_trellis_input_aot, **params)))
+    for k, rotation in sorted({(item[1], wide) for item in shapes for book in _codebooks(item[0], _bits(item), shared)
+                               if (wide := wide_input(item[0], _bits(item), book, shared))}):
+        params = dict(features=k, input_dtype="bf16", max_rows=max_rows, rotation=rotation, **ingress_dtype)
+        result.append((f"trellis_input_k{k}_r{rotation}_bf16", "trellis_input", params,
+                       partial(compile_trellis_input_aot, **params)))
     for n, dtype in sorted({(item[2], output_dtype(*item[1:4], f32_outputs))
                             for item in shapes}):
         params = dict(features=n, output_dtype=dtype, max_rows=max_rows)
@@ -572,6 +612,10 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
                           input_dtype="bf16", output_dtype=fused_odt)
             result.append((f"trellis_{name}_{codebook}_k8_fused", "trellis_linear_fused", params,
                            partial(compile_trellis_linear_fused_aot, **params)))
+            if rotation := wide_input(name, 8, codebook, shared):
+                wide = dict(params, rotation=rotation)
+                result.append((f"trellis_{name}_r{rotation}_{codebook}_k8_fused", "trellis_linear_fused", wide,
+                               partial(compile_trellis_linear_fused_aot, **wide)))
             if (k, n, side) in INKLING_TARGET_F32_GEOMETRIES:
                 f32_params = dict(params, output_dtype="f32")
                 result.append((f"trellis_{name}_{codebook}_k8_fused_f32", "trellis_linear_fused", f32_params,
@@ -600,6 +644,10 @@ def fitq_a8_programs(shapes, shared=None):
                           sharded_side=side, max_rows=FITQ_A8_MAX_ROWS, input_dtype="bf16")
             result.append((_a8_policy(name, book, bits, shared)["a8_program"], "trellis_linear_fitq_h128_a8", params,
                            partial(compile_trellis_linear_h128_a8_aot, **params)))
+            if rotation := wide_input(name, bits, book, shared):
+                wide = dict(params, rotation=rotation)
+                result.append((_a8_policy(name, book, bits, shared, rotation)["a8_program"],
+                               "trellis_linear_fitq_h128_a8", wide, partial(compile_trellis_linear_h128_a8_aot, **wide)))
     return result
 
 

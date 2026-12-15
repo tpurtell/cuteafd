@@ -10,6 +10,7 @@ import sys
 import types
 
 import pytest
+from capability_stub import capability_stub  # scripts/lib, on the path by conftest
 
 ROOT = Path(__file__).resolve().parents[2]
 AOT_DIR = ROOT / "python" / "tools" / "aot"
@@ -40,7 +41,7 @@ class _StubProgram:
 def kimi_env(monkeypatch):
     monkeypatch.setattr(sys, "path", [str(AOT_DIR), *sys.path])
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", types.SimpleNamespace(REVISION="test"))
-    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub())
     torch_stub = types.SimpleNamespace(uint8="uint8", bfloat16="bf16", float32="f32", int32="i32")
     monkeypatch.setitem(sys.modules, "torch", torch_stub)
     package = types.ModuleType("b12x.integration.cuteafd")
@@ -575,7 +576,7 @@ def test_kimik3_k8_shared_down_owned_unfused_edges_vs_fused_live_invariance(kimi
     fitq_py = b12x_root / "gemm" / "trellis_linear" / "_fitq.py"
     fitq_scope = _exec_ast_symbols(
         fitq_py,
-        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
+        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_Q4K6", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
     )
     glmf_scope = _exec_ast_symbols(
         glmf_k8_py,
@@ -730,7 +731,7 @@ def test_kimik3_grouped_trellis_g4_live_contract_matches_pinned_sparkinfer(kimi_
     fitq_py = b12x_root / "gemm" / "trellis_linear" / "_fitq.py"
     fitq_scope = _exec_ast_symbols(
         fitq_py,
-        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
+        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_Q4K6", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
     )
     glmf_scope = _exec_ast_symbols(
         glmf_k8_py,

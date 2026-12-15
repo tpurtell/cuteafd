@@ -2173,6 +2173,22 @@ def test_combined_exl3_reply_exports_cover_supported_geometries_without_sm_sizin
     assert "reply_codec" not in worker
 
 
+def test_exl3_input_mixes_are_linked_beside_the_expert_wire_programs_in_every_build_kind(monkeypatch):
+    exporter = compare_sm.load_file("test_input_mix_exporter", ROOT / "python/tools/aot/export_b12x_dsv4_aot.py")
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.trellis_transform",
+                        SimpleNamespace(compile_trellis_input_mix_aot=lambda **params: params))
+    jobs = exporter.exl3_input_mix_programs(4096)
+    assert [(suffix, op, params, thunk()) for suffix, op, params, thunk in jobs] == [
+        ("exl3_input_mix_h2048_r2048", "trellis_input_mix", {"max_rows": 4096},
+         {"features": 2048, "rotation": 2048, "max_rows": 4096})]
+    # The loader asks for the same names, and no build kind leaves them out.
+    weights = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/experts/exl3.rs").read_text()
+    assert 'PROGRAM_PREFIX: &\'static str = "expert_reply_exl3_input_mix_h"' in weights
+    source = (ROOT / "python/tools/aot/export_b12x_dsv4_aot.py").read_text()
+    family = source[source.index('        if name == "expert_reply":'):]
+    assert family.index("exl3_input_mix_programs(") < family.index('"CUTEAFD_BUILD_KIND"')
+
+
 def test_combined_exl3_reply_export_operand_and_scalar_abi(monkeypatch):
     exporter = compare_sm.load_file("test_reply_exporter", ROOT / "python/tools/aot/export_b12x_dsv4_aot.py")
     def record(*args, **kwargs):

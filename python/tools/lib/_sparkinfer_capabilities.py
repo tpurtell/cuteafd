@@ -75,6 +75,18 @@ def supports_dense_fitq(source: Path | None = None) -> bool:
     return (resolved / "b12x" / "gemm" / "trellis_linear" / "_fitq.py").is_file()
 
 
+def supports_dense_fitq_q4k6(source: Path | None = None) -> bool:
+    """True when the verified SparkInfer tree decodes the second 6-bit dense FITQ code (marker 1046)."""
+    fitq = _default_source(source) / "b12x" / "gemm" / "trellis_linear" / "_fitq.py"
+    return fitq.is_file() and any(line.strip() == 'FITQ_Q4K6 = "fitq_q4k6"'
+                                  for line in fitq.read_text(encoding="utf-8").splitlines())
+
+
+def supports_wide_rotation(source: Path | None = None) -> bool:
+    """True when the verified SparkInfer tree compiles input rotations wider than 128."""
+    return (_default_source(source) / "b12x" / "gemm" / "trellis_linear" / "_wide_input.py").is_file()
+
+
 def supports_fused_fitq(source: Path | None = None) -> bool:
     """True when the verified SparkInfer tree compiles fitq_plain8 fused K8 programs (and their live twins)."""
     resolved = _default_source(source)

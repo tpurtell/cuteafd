@@ -10,13 +10,16 @@ import runpy
 import sys
 from types import ModuleType
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
+from capability_stub import capability_stub  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 EXPORTER = ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py"
 
 
 def load_exporter(monkeypatch):
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
-    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", ModuleType("_sparkinfer_capabilities"))
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub())
     # The exporter prepends its lib path like every standalone AOT entry point.
     monkeypatch.setattr(sys, "path", list(sys.path))
     return runpy.run_path(str(EXPORTER))
@@ -473,13 +476,10 @@ def _glmf_build(monkeypatch):
     return tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f not in ("ergo", "qwen4moe"))
 
 
-def _fitq_exporter(monkeypatch, supported, fused=False, a8=False):
-    pinned = ModuleType("_pinned_sparkinfer")
-    caps = ModuleType("_sparkinfer_capabilities")
-    caps.supports_dense_fitq = lambda: supported
-    caps.supports_fused_fitq = lambda: fused
-    caps.supports_fitq_a8 = lambda: a8
-    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
+def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=False, wide=False):
+    caps = capability_stub(supports_dense_fitq=supported, supports_dense_fitq_q4k6=q4k6, supports_fused_fitq=fused,
+                           supports_fitq_a8=a8, supports_wide_rotation=wide)
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
     monkeypatch.setattr(sys, "path", list(sys.path))
     module = runpy.run_path(str(EXPORTER))
@@ -529,6 +529,27 @@ def test_glmf_fitq_core_programs_follow_the_pinned_tree(monkeypatch):
     keys = [(p["input_features"], p["output_features"], p["sharded_side"], p["codebook"], p.get("bits", 6))
             for p in policies]
     assert len(keys) == len(set(keys))
+
+
+@pytest.mark.parametrize("families", [("qwen4moe",), ("glmf",), ("glm", "glmf", "hy4", "qwen4moe")])
+def test_the_second_six_bit_fitq_code_adds_its_own_programs_beside_t6(monkeypatch, families):
+    """A pinned tree that decodes fitq_q4k6 adds one K6 row and program set per t6 one; every
+    other export, its parameters and the order stay as they were."""
+    before = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
+    base_programs = [p[:3] for p in before["programs"](families=families, input_dtype="bf16")]
+    base_policies = before["row_policies"](families)
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
+    programs = [p[:3] for p in module["programs"](families=families, input_dtype="bf16")]
+    policies = module["row_policies"](families)
+    assert [p for p in programs if "fitq_q4k6" not in p[0]] == base_programs
+    assert [p for p in policies if p["codebook"] != "fitq_q4k6"] == base_policies
+    renamed = lambda value: json.loads(json.dumps(value).replace("fitq_t6", "fitq_q4k6"))
+    t6 = [p for p in base_policies if p["codebook"] == "fitq_t6"]
+    assert t6 and [p for p in policies if p["codebook"] == "fitq_q4k6"] == renamed(t6)
+    assert [list(p) for p in programs if "fitq_q4k6" in p[0]] == renamed([p for p in base_programs if "fitq_t6" in p[0]])
+    # Without the older FITQ cores the tree has no FITQ core at all.
+    assert not [p for p in _fitq_exporter(monkeypatch, False, q4k6=True)["row_policies"](families)
+                if p["codebook"].startswith("fitq")]
 
 
 def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
@@ -618,6 +639,70 @@ def test_qwen4moe_fitq_cores_cover_every_geometry_in_any_build(monkeypatch, fuse
         assert not [p for p in without["row_policies"](families) if p["codebook"].startswith("fitq")
                     and (p["input_features"], p["output_features"], p["sharded_side"]) in QWEN4MOE_GEOMETRIES
                     and families == ("qwen4moe",)]
+
+
+@pytest.mark.parametrize("probe", ["supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq",
+                                   "supports_fitq_a8", "supports_wide_rotation"])
+def test_a_missing_capability_probe_is_an_error_and_drops_no_program(monkeypatch, probe):
+    """A probe that was renamed or moved must not read as "the pinned tree lacks this": the export would succeed
+    without the programs behind it."""
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True, wide=True)
+    module["programs"](families=("qwen4moe",), input_dtype="bf16")
+    monkeypatch.delattr(sys.modules["_sparkinfer_capabilities"], probe)
+    with pytest.raises(AttributeError, match=probe):
+        module["programs"](families=("qwen4moe",), input_dtype="bf16")
+
+
+def test_the_exporter_asks_only_for_probes_that_exist():
+    """Every probe name the exporter passes to `_probed` is a function of `_sparkinfer_capabilities.py`."""
+    import ast
+    asked = {node.args[0].value for node in ast.walk(ast.parse(EXPORTER.read_text(encoding="utf-8")))
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_probed"}
+    probes = ast.parse((ROOT / "python/tools/lib/_sparkinfer_capabilities.py").read_text(encoding="utf-8"))
+    assert asked == {"supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq", "supports_fitq_a8",
+                     "supports_wide_rotation"}
+    assert asked <= {node.name for node in probes.body if isinstance(node, ast.FunctionDef)}
+
+
+def test_qwen4moe_wide_input_programs_stand_beside_the_128_ones(monkeypatch):
+    """A pinned tree with wide input rotations adds one 2048-wide policy per wide FITQ core geometry, also where another
+    family's name owns the geometry, and the routed experts' input mix. Every other export and policy is unchanged."""
+    plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
+    glmf_build = _glmf_build(monkeypatch)
+    expected = {}
+    for families in (("qwen4moe",), glmf_build + ("qwen4moe",), glmf_build):
+        expected[families] = (plain["programs"](families=families, input_dtype="bf16"), plain["row_policies"](families))
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, wide=True)
+    for families, (programs, policies) in expected.items():
+        wide_programs = module["programs"](families=families, input_dtype="bf16")
+        wide_policies = module["row_policies"](families)
+        assert [p[:3] for p in wide_programs if "rotation" not in p[2]] == [p[:3] for p in programs]
+        assert [p for p in wide_policies if "rotation" not in p] == policies
+        wide, added = ([p for p in wide_policies if "rotation" in p],
+                       {p[0]: p[1:3] for p in wide_programs if "rotation" in p[2]})
+        assert len({p[0] for p in wide_programs}) == len(wide_programs)
+        if "qwen4moe" not in families:
+            assert not wide and not added
+            continue
+        head = (2048, 248320, 1)
+        assert {(p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6)) for p in wide} == \
+            {(*geometry, bits) for geometry in QWEN4MOE_GEOMETRIES if geometry[0] == 2048 for bits in (6, 8)}
+        assert len(wide) == 10 and all(p["rotation"] == 2048 and p["codebook"].startswith("fitq") for p in wide)
+        names = {p[0] for p in wide_programs}
+        for p in wide:
+            assert p["native_input"] == "trellis_input_k2048_r2048_bf16"
+            assert ("fused_program" in p) == (p.get("bits", 6) == 8)
+            assert ("a8_program" in p) == ((p["input_features"], p["output_features"], p["sharded_side"]) != head)
+            assert {p[key] for key in ("native_program", "native_input", "output_program", "fused_program", "a8_program")
+                    if key in p} <= names
+            # The core and the egress are the 128 policy's own programs.
+            (narrow,) = [q for q in policies if all(q.get(key) == p.get(key) for key in (
+                "input_features", "output_features", "sharded_side", "codebook", "bits"))]
+            assert (narrow["native_program"], narrow["output_program"]) == (p["native_program"], p["output_program"])
+            assert all(narrow[key] != p[key] for key in ("native_input", "fused_program", "a8_program") if key in p)
+        used = {p[key] for p in wide for key in ("native_input", "fused_program", "a8_program") if key in p}
+        assert set(added) == used
+        assert all(params["rotation"] == 2048 for _, params in added.values())
 
 
 @pytest.mark.parametrize("fitq", [False, True])

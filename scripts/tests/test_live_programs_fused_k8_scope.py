@@ -17,6 +17,7 @@ import sys
 import types
 
 import pytest
+from capability_stub import capability_stub  # scripts/lib, on the path by conftest
 
 ROOT = Path(__file__).resolve().parents[2]
 AOT = ROOT / "python" / "tools" / "aot"
@@ -52,13 +53,14 @@ def _load_sparkinfer_trellis_validators(monkeypatch):
     """Load real ``geometry`` and ``fused_geometry`` from pinned SparkInfer ``trellis_linear.py``."""
     fitq_py = SPARKINFER_B12X / "gemm" / "trellis_linear" / "_fitq.py"
     fused_k8_py = SPARKINFER_B12X / "gemm" / "trellis_linear" / "_fused_k8.py"
+    wide_input_py = SPARKINFER_B12X / "gemm" / "trellis_linear" / "_wide_input.py"
     trellis_aot_py = SPARKINFER_B12X / "integration" / "cuteafd" / "trellis_linear.py"
     if not trellis_aot_py.is_file():
         pytest.skip(f"pinned SparkInfer submodule not checked out at {SPARKINFER_B12X}")
 
     fitq_scope = _exec_ast_symbols(
         fitq_py,
-        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
+        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_Q4K6", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
     )
     fused_k8_scope = _exec_ast_symbols(
         fused_k8_py,
@@ -73,10 +75,15 @@ def _load_sparkinfer_trellis_validators(monkeypatch):
     fused_mod.FUSED_DECODE_MAX_ROWS = fused_k8_scope["FUSED_DECODE_MAX_ROWS"]
     fused_mod.fused_scratch_bytes = fused_k8_scope["fused_scratch_bytes"]
     monkeypatch.setitem(sys.modules, fused_mod.__name__, fused_mod)
+    if wide_input_py.is_file():
+        wide_scope = _exec_ast_symbols(wide_input_py, names={"BLOCK", "MAX_ROTATION", "check_rotation"})
+        wide_mod = types.ModuleType("b12x.gemm.trellis_linear._wide_input")
+        wide_mod.BLOCK, wide_mod.check_rotation = wide_scope["BLOCK"], wide_scope["check_rotation"]
+        monkeypatch.setitem(sys.modules, wide_mod.__name__, wide_mod)
 
     trellis_scope = _exec_ast_symbols(
         trellis_aot_py,
-        names={"ABI_VERSION", "CTAS_PER_SM", "geometry", "fused_geometry"},
+        names={"ABI_VERSION", "CTAS_PER_SM", "geometry", "_wide_rotation", "fused_geometry"},
         extra_scope=fitq_scope,
     )
     return trellis_scope["geometry"], trellis_scope["fused_geometry"]
@@ -134,10 +141,8 @@ def _isolated_aot_env(monkeypatch, *, dense_fitq: bool, fused_fitq: bool, fitq_a
     monkeypatch.setattr(sys, "path", [str(AOT), *sys.path])
     pinned = types.ModuleType("_pinned_sparkinfer")
     pinned.REVISION = "test"
-    caps = types.ModuleType("_sparkinfer_capabilities")
-    caps.supports_dense_fitq = lambda: dense_fitq
-    caps.supports_fused_fitq = lambda: fused_fitq
-    caps.supports_fitq_a8 = lambda: fitq_a8
+    caps = capability_stub(supports_dense_fitq=dense_fitq, supports_dense_fitq_q4k6=dense_fitq,
+                           supports_fused_fitq=fused_fitq, supports_fitq_a8=fitq_a8, supports_wide_rotation=dense_fitq)
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
 
@@ -441,6 +446,8 @@ def test_every_fused_k8_live_emitter_matches_row_policies_and_fused_geometry(
                 for p in policies
                 if p.get("bits") == 8
                 and "fused_program" in p
+                # Wide inputs are Qwen4 MoE's, which runs exact-row graphs only: no live twin.
+                and "rotation" not in p
                 and (p["input_features"], p["output_features"], p["sharded_side"], 8) in fam_keys
             }
             actual = {}
