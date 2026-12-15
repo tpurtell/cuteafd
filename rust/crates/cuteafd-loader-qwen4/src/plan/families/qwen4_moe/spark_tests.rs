@@ -76,9 +76,12 @@ fn auto_onboard_preserves_malformed_ring_diagnostic() -> anyhow::Result<()> {
 #[test]
 fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
     use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
-    for codebook in CODEBOOKS {
+    // `fitq-wide`: routed gate / up inputs rotated in one 2048-wide block (#843). Every rank mixes its rows in
+    // storage it already owns, so the layouts and their workspaces stay those of `fitq`.
+    for snapshot in CODEBOOKS.into_iter().chain(["fitq-wide"]) {
+        let codebook = snapshot.trim_end_matches("-wide");
         let dir = tempfile::tempdir()?;
-        testing::write_qwen4_moe_mc_snapshot(dir.path(), codebook, 4);
+        testing::write_qwen4_moe_mc_snapshot(dir.path(), snapshot, 4);
         let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
         let kit = tempfile::tempdir()?;
         // No SM121 FP8 role in the kit: MC Spark ranks run their own EXL3 package.
@@ -89,7 +92,7 @@ fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
                 let mut opts = options(rtx, sparks, Some(onboard), &manifest);
                 opts.layout.as_mut().unwrap().fitq_prefill = Policy::Exact;
                 let report = input.plan(&opts)?;
-                let label = format!("{codebook} {rtx} RTX + {sparks} Sparks, onboard {onboard}");
+                let label = format!("{snapshot} {rtx} RTX + {sparks} Sparks, onboard {onboard}");
                 assert!(
                     report.fits && report.native_serving_admitted,
                     "{label}: {:?}",

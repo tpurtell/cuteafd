@@ -5,7 +5,7 @@ use anyhow::Context;
 use cuteafd_loader_placement::push_load::Credentials;
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, push_ring::DEFAULT_SLOT_BYTES};
 use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot, push_load::proto::Event, push_load::proto::Request, push_load::slot, push_load::PushClient};
-use std::{fs::File, net::TcpStream, os::unix::fs::FileExt, time::Duration};
+use std::{collections::BTreeMap, fs::File, net::TcpStream, os::unix::fs::FileExt, time::Duration};
 
 
 #[cfg(test)]
@@ -995,6 +995,113 @@ fn independent_expert_sets_share_one_ring_and_retire_separately() -> Result<()> 
     let before = fixture.events()?;
     drop(second);
     assert_eq!(fixture.events()?[before.len()..].matches('d').count(), 1);
+    Ok(())
+}
+
+/// Routed FITQ experts through every loader, from files (#843): format 2 stores signs in rows of their rotation
+/// width, format 1.0 flat. Mounted whole, as a TP2 pair, as a Spark share, as a draft stage and pushed, the same
+/// bytes land from both; a wide layer adds only its mix signs. A sign record of another shape is refused by name.
+#[cfg(test)]
+#[test]
+fn routed_fitq_loads_are_the_same_bytes_for_flat_and_rowed_signs() -> Result<()> {
+    use crate::shared::experts::{exl3::Exl3Weights, layer::ExpertLayer};
+    use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
+    use cuteafd_loader_placement::plan::testing::{exl3_codebook, t};
+    const WIDE: usize = 512;
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.immediate_copies(&library)?;
+    for device in 0..2 { fixture.configure_memory(&library, device, 64 << 30)?; }
+    let write = |format2: bool, bad: Option<(&str, Vec<usize>)>| -> Result<tempfile::TempDir> {
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        let mut config = qwen4_config(2);
+        config["text_config"]["num_experts"] = serde_json::json!(1);
+        config["text_config"]["num_experts_per_tok"] = serde_json::json!(1);
+        config["text_config"]["mtp_num_hidden_layers"] = serde_json::json!(1);
+        config["text_config"]["moe_intermediate_size"] = serde_json::json!(512);
+        config["quantization_config"]["codebook"] = serde_json::json!("fitq");
+        if format2 { config["quantization_config"][FITQ_FORMAT_KEY] = serde_json::json!(FITQ_FORMAT_ROTATION); }
+        let mut tensors = Vec::new();
+        for prefix in ["model.language_model.layers.0", "model.language_model.layers.1", "mtp.layers.0"] {
+            tensors.push(t(format!("{prefix}.mlp.gate.weight"), "BF16", &[1, 2560]));
+            for (stem, n, k, rotation) in [("gate_proj", 512, 2560, WIDE), ("up_proj", 512, 2560, WIDE), ("down_proj", 2560, 512, 128)] {
+                for mut tensor in exl3_codebook(&format!("{prefix}.mlp.experts.0.{stem}"), n, k, 4, "fitq") {
+                    if format2 {
+                        if tensor.0.ends_with(".suh") { tensor.2 = vec![k / rotation, rotation]; }
+                        if tensor.0.ends_with(".svh") { tensor.2 = vec![n / 128, 128]; }
+                    }
+                    if let Some((name, shape)) = &bad { if tensor.0 == *name { tensor.2 = shape.clone(); } }
+                    tensors.push(tensor);
+                }
+            }
+        }
+        write_snapshot(root.path(), &config, &tensors, None);
+        let path = root.path().join("model-00001-of-00001.safetensors");
+        let file = File::options().write(true).open(&path)?;
+        for tensor in cuteafd_loader_io::read_safetensors_metadata(&path)? {
+            // gate and up of one layer share their input signs, as a wide layer requires.
+            let seed = tensor.name.replace("up_proj.suh", "gate_proj.suh").bytes().map(u64::from).sum::<u64>();
+            let halves = |value: &dyn Fn(u64) -> u16| (0..tensor.byte_length / 2).flat_map(|i| value(i + seed).to_le_bytes()).collect::<Vec<_>>();
+            let bytes = if tensor.name.ends_with(".fitq") { Exl3Codebook::Fitq.marker_value(4).to_le_bytes().to_vec() }
+                else if tensor.name.ends_with(".fitq_srow") { halves(&|i| 0x3c00 + (i % 911) as u16) }
+                else if tensor.name.ends_with("uh") || tensor.name.ends_with("vh") { halves(&|i| 0x3c00 | (u16::from(i * i % 8191 % 3 == 0) << 15)) }
+                else { (0..tensor.byte_length).map(|i| ((i + seed).wrapping_mul(17) % 251) as u8).collect() };
+            file.write_all_at(&bytes, tensor.byte_offset)?;
+        }
+        Ok(root)
+    };
+    let contents = |device: Device<'_>, weights: &Exl3Weights<'_>| -> Result<BTreeMap<String, Vec<u8>>> {
+        weights.layout.buffers.iter().map(|spec| {
+            let buffer = weights.buffer(&spec.name)?;
+            let mut bytes = vec![0; buffer.bytes];
+            device.run(|| library.copy_d2h_quiescent(&mut bytes, buffer))?;
+            Ok((spec.name.clone(), bytes))
+        }).collect()
+    };
+    let load = |root: &std::path::Path| -> Result<Vec<(String, usize, BTreeMap<String, Vec<u8>>)>> {
+        let catalog = cuteafd_loader::read_expert_catalog(root)?;
+        let device = |id| Device { library: &library, id };
+        let mut all = Vec::new();
+        let mut add = |label: String, id: i32, weights: &Exl3Weights<'_>| -> Result<()> {
+            all.push((label, weights.layout.input_rotation, contents(device(id), weights)?)); Ok(())
+        };
+        for layer in [ExpertLayer::BackboneFull { layer: 0 }, ExpertLayer::BackboneTp2 { layer: 1, rank: 1 },
+            ExpertLayer::BackboneExl3Tp { layer: 0, rank: 0, world: 1 }, ExpertLayer::BackboneExl3Tp { layer: 1, rank: 1, world: 2 },
+            ExpertLayer::BackboneExl3Tp { layer: 1, rank: 3, world: 4 }, ExpertLayer::Dspark { stage: 0 },
+            ExpertLayer::DsparkTp2 { stage: 0, rank: 1 }] {
+            let weights = device(0).run(|| Exl3Weights::load(&library, &catalog, layer, usize::MAX)).with_context(|| format!("{layer:?}"))?;
+            add(format!("mount {layer:?}"), 0, &weights)?;
+        }
+        let pair = Exl3Weights::load_tp2_pair([device(0), device(1)], &catalog, &[0, 1], [usize::MAX; 2])?;
+        for (rank, weights) in pair.iter().enumerate() {
+            for (layer, weights) in weights.iter().enumerate() { add(format!("pair rank {rank} layer {layer}"), rank as i32, weights)?; }
+        }
+        drop(pair);
+        let selections = CoordinatorExperts::Whole { owners: vec![WholeOwner { rank: 0, selections: vec![
+            ExpertLayer::BackboneFull { layer: 0 }, ExpertLayer::BackboneFull { layer: 1 }], budget: usize::MAX }] };
+        let sockets = tempfile::tempdir_in(fixture.directory())?;
+        let pushed = receive_pushed_sets(device(0), Some(&catalog), root, sockets.path(), &Default::default(),
+            selections.plans(Some(&catalog), 0)?, 0, 0)?.pop().context("pushed experts")?.exl3()?;
+        for (layer, weights) in pushed.iter().enumerate() { add(format!("pushed layer {layer}"), 0, weights)?; }
+        Ok(all)
+    };
+    let (flat, rows) = (load(write(false, None)?.path())?, load(write(true, None)?.path())?);
+    assert_eq!((flat.len(), rows.len()), (13, 13));
+    for ((label, rotation, flat), (_, wide, mut rows)) in flat.into_iter().zip(rows) {
+        assert_eq!((rotation, wide), (128, WIDE), "{label}");
+        let mix = rows.remove(cuteafd_loader_placement::INPUT_MIX_SIGNS).with_context(|| format!("{label}: no mix signs"))?;
+        assert!(mix.len() == 2560 * 2 && mix == flat["gate_suh"][..mix.len()], "{label}: mix signs");
+        assert_eq!(flat.keys().collect::<Vec<_>>(), rows.keys().collect::<Vec<_>>(), "{label}");
+        for (name, bytes) in &flat { assert!(bytes == &rows[name], "{label}: {name} differs"); }
+    }
+    for (stem, suffix, shape) in [("model.language_model.layers.1.mlp.experts.0.gate_proj", "svh", vec![512 / 64, 64]),
+        ("model.language_model.layers.0.mlp.experts.0.up_proj", "suh", vec![3, 512]),
+        ("mtp.layers.0.mlp.experts.0.down_proj", "svh", vec![128, 2560 / 128])] {
+        let name = format!("{stem}.{suffix}");
+        let error = cuteafd_loader::read_expert_catalog(write(true, Some((&name, shape.clone())))?.path())
+            .err().with_context(|| format!("{name} {shape:?} was accepted"))?;
+        assert!(format!("{error:#}").contains(stem), "{name} {shape:?}: {error:#}");
+    }
     Ok(())
 }
 

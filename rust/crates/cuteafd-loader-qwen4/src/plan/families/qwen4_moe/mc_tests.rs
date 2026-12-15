@@ -551,6 +551,65 @@ fn mc_compact_layouts_price_the_trellis_core_on_one_and_two_rtx() -> anyhow::Res
     Ok(())
 }
 
+/// The K6 view's core in the second 6-bit FITQ code: only its storage map names it. The experts' Q
+/// codes, the K8 core and the t6 core's bytes do not move; the core binds that code's programs
+/// alone, and a map that names it for part of the core is refused.
+#[test]
+fn mc_k6_core_runs_the_code_its_storage_map_names() -> anyhow::Result<()> {
+    use crate::families::qwen4::core_admission::{CoreCharges, SplitCore};
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
+    use cuteafd_loader_placement::plan::{checkpoint::mc::MC_MANIFEST, fitq_prefill::Policy};
+    use sha2::{Digest, Sha256};
+    let dir = snapshot("fitq", FITQ_Q3K2);
+    let (path, manifest) = (dir.path().join("quantize_config.k6.json"), dir.path().join(MC_MANIFEST));
+    let t6_map = std::fs::read_to_string(&path)?;
+    // Replaces the K6 view's storage map and reseals the view in the MC manifest.
+    let store = |map: &str| -> anyhow::Result<()> {
+        std::fs::write(&path, map)?;
+        let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+        let shared = document["shared_inventory_sha256"].as_str().unwrap().to_owned();
+        let view = document["variants"].as_array_mut().unwrap().iter_mut()
+            .find(|view| view["quantize"] == "quantize_config.k6.json").unwrap();
+        view["metadata_sha256"]["quantize_config.k6.json"] = format!("{:x}", Sha256::digest(map.as_bytes())).into();
+        let mut seal = format!("cuteafd-mc-view-v1\0{}\0{shared}\0", view["name"].as_str().unwrap());
+        for (name, digest) in view["metadata_sha256"].as_object().unwrap().iter().collect::<std::collections::BTreeMap<_, _>>() {
+            seal += &format!("{name}\0{}\n", digest.as_str().unwrap());
+        }
+        view["fingerprint"] = format!("{:x}", Sha256::digest(seal.as_bytes())).into();
+        Ok(std::fs::write(&manifest, document.to_string())?)
+    };
+    let open = |view| anyhow::Ok(Qwen4MoeMc::from_checkpoint(&Checkpoint::open_view(&CheckpointView::select(dir.path(), view)?)?)?);
+    let t6 = open(CoreView::K6Compact)?;
+    assert!(t6.core.values().all(|p| p.codebook.native_name(p.bits) == "fitq_t6"));
+    store(&t6_map.replace("\"fitq_t6\"", "\"fitq_q4k6\""))?;
+    let mc = open(CoreView::K6Compact)?;
+    assert_eq!(mc.core.len(), 261);
+    for (stem, projection) in &mc.core {
+        assert_eq!((projection.bits, projection.width()), (FITQ_Q4K6, 6), "{stem}");
+        assert_eq!(projection.resident_bytes(1)?, t6.core[stem].resident_bytes(1)?, "{stem}");
+        assert_eq!(projection.residency(), t6.core[stem].residency(), "{stem}");
+    }
+    assert!(open(CoreView::K8Compact)?.core.values().all(|p| p.codebook.native_name(p.bits) == "fitq_plain8"));
+    let report = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::K6Compact)?, crate::FAMILIES)?
+        .plan(&PlanOptions::default())?;
+    assert!(report.unclassified.is_empty(), "{:?}", report.unclassified);
+    let charge = |core, manifest: &serde_json::Value| CoreCharges::from_package(&mc.geometry, SplitCore::Trellis(core),
+        &vec![0; 40], 1, 64, 2048, None, Policy::Exact, manifest);
+    let (own, other) = (testing::qwen4_moe_compact_programs(&mc.core), testing::qwen4_moe_compact_programs(&t6.core));
+    let (charges, t6_charges) = (charge(&mc.core, &own)?, charge(&t6.core, &other)?);
+    assert!(!charges.programs.is_empty() && charges.programs.iter().all(|name| name.contains("_fitq_q4k6_b6_")), "{:?}", charges.programs);
+    assert_eq!((&charges.ranks[0].projections, &charges.ranks[0].target_head),
+        (&t6_charges.ranks[0].projections, &t6_charges.ranks[0].target_head));
+    assert!(format!("{:#}", charge(&mc.core, &other).unwrap_err()).contains("no installed dense trellis program (fitq_q4k6"));
+    // One module left at t6.
+    let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    document["tensor_storage"]["lm_head"]["codebook"] = "fitq_t6".into();
+    store(&serde_json::to_string(&document)?)?;
+    let error = format!("{:#}", open(CoreView::K6Compact).unwrap_err());
+    assert!(error.contains("the K6 core mixes trellis codes"), "{error}");
+    Ok(())
+}
+
 /// DECODE_ROWS=128 readiness of the MC routed path: the exl3-qwen4moe packages carry an
 /// m128 export, and the 128-row decode/verify bucket binds A16 even under
 /// FITQ_PREFILL=int8 (A8 siblings start above it), so a 128-row decode slot prices the
@@ -1061,6 +1120,100 @@ fn mc_native_mtp_rejects_incomplete_packed_experts() -> anyhow::Result<()> {
         cp.tensors.retain(|t| t.meta.name != name);
         cp.weight_map.remove(name);
         assert!(matches!(Qwen4MoeMc::from_checkpoint(&cp), Err(InventoryError::Missing(n)) if n == name));
+    }
+    Ok(())
+}
+
+/// FITQ format 2 (#843): the core's 2048-wide inputs and the routed gate / up inputs rotate in one block.
+/// The core plan takes each matrix's width from the package and asks for that width's programs; a whole
+/// routed layer carries its mix signs on every rank of every layout, and a 128-wide layer beside it none; a
+/// kit without the wide programs is refused; and the same package in format 1.0 plans as before.
+#[test]
+fn mc_fitq_wide_inputs_plan_on_one_and_two_rtx_with_their_own_programs() -> anyhow::Result<()> {
+    use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit_with, placement::families::qwen4::moe_plan::Model};
+    use cuteafd_loader_placement::{V41Exl3Layer, INPUT_MIX_SIGNS};
+    for (bits, tiers) in [(4, [4, 6]), (FITQ_Q3K2, FITQ_Q3_TIERS), (FITQ_Q3K3, FITQ_Q3_TIERS)] {
+        let (wide, flat) = (snapshot("fitq-wide", bits), snapshot("fitq", bits));
+        for view in [CoreView::K8Compact, CoreView::K6Compact] {
+            let mut programs = Vec::new();
+            for (dir, rotation) in [(&flat, 128), (&wide, 2048)] {
+                let selected = CheckpointView::select(dir.path(), view)?;
+                let model = Model::open_view(dir.path(), view)?;
+                let core = model.compact_core().unwrap();
+                assert!(core.values().all(|p| p.rotation == if p.shape[1] == 2048 { rotation } else { 128 }));
+                assert_eq!(core.values().filter(|p| p.rotation == 2048).count(), if rotation == 128 { 0 } else { 261 - 80 });
+                programs.push(testing::qwen4_moe_compact_programs(core));
+                let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+                let catalog = input.expert_catalog()?;
+                let exl3 = catalog.exl3().unwrap();
+                let layer = exl3.residency(V41Exl3Layer::Backbone(3), 1, 0)?;
+                let mix = layer.buffers.iter().position(|buffer| buffer.name == INPUT_MIX_SIGNS);
+                assert_eq!((layer.input_rotation, mix.is_some()), (rotation, rotation != 128));
+                if let Some(mix) = mix {
+                    assert_eq!(layer.buffers[mix].bytes, 2048 * 2);
+                    let sources = layer.loads.iter().filter(|load| load.destinations.iter().any(|&(buffer, _)| buffer == mix))
+                        .map(|load| load.tensor.as_str()).collect::<Vec<_>>();
+                    assert_eq!(sources, ["model.language_model.layers.3.mlp.experts.0.gate_proj.suh"]);
+                }
+                // Every rank of two RTX and of 1, 2 or 4 Sparks holds the same signs: each mixes the whole rows.
+                for (world, rank) in [(1, 0), (2, 0), (2, 1), (4, 0), (4, 3)] {
+                    for (index, width) in [(3, rotation), (testing::FITQ_WIDE_NARROW_LAYER, 128)] {
+                        let layer = V41Exl3Layer::Backbone(index);
+                        for part in [exl3.residency(layer, world, rank)?, exl3.balanced_residency(layer, world, rank)?] {
+                            let signs = part.buffers.iter().filter(|buffer| buffer.name == INPUT_MIX_SIGNS)
+                                .map(|buffer| buffer.bytes).collect::<Vec<_>>();
+                            assert_eq!((part.input_rotation, signs), (width, vec![2048 * 2; usize::from(width != 128)]),
+                                "layer {index} TP{world} rank {rank}");
+                        }
+                    }
+                }
+            }
+            for (dir, kit_programs, fits) in [(&flat, &programs[0], true), (&wide, &programs[1], true), (&wide, &programs[0], false)] {
+                let kit = tempfile::tempdir()?;
+                let (manifest, _) = build_union_program_kit_with(kit.path(), false, Some(kit_programs))?;
+                testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", tiers);
+                let input = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), view)?, crate::FAMILIES)?;
+                for rtx in [1, 2] {
+                    let plan = input.plan(&mtp_layout_options(rtx, &manifest, false));
+                    let served = plan.as_ref().is_ok_and(|plan| plan.fits && plan.placement_supported && plan.native_serving_admitted);
+                    assert_eq!(served, fits, "K{bits} {view} {rtx} RTX: {:?}", plan.map(|plan| plan.hints));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Installed FITQ packages in both formats: `CUTEAFD_TEST_FITQ_SNAPSHOTS` lists `<input rotation>=<snapshot>`,
+/// 128 for a 1.0 package. Every stored core matrix and every routed layer states that width.
+#[test]
+#[ignore = "reads installed packages named by CUTEAFD_TEST_FITQ_SNAPSHOTS"]
+fn installed_fitq_packages_state_their_input_rotation() -> anyhow::Result<()> {
+    use cuteafd_loader_placement::V41Exl3Layer;
+    for item in std::env::var("CUTEAFD_TEST_FITQ_SNAPSHOTS")?.split(',') {
+        let (rotation, path) = item.split_once('=').unwrap();
+        let (rotation, path) = (rotation.parse::<usize>()?, std::path::Path::new(path));
+        for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
+            let selected = CheckpointView::select(path, view)?;
+            let mc = Qwen4MoeMc::from_checkpoint(&Checkpoint::open_view(&selected)?)?;
+            assert!(mc.core.values().all(|p| p.rotation == if p.shape[1] == 2048 { rotation } else { 128 }));
+            let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+            let catalog = input.expert_catalog()?;
+            let exl3 = catalog.exl3().unwrap();
+            let widths = (0..40).map(|layer| Ok(exl3.residency(V41Exl3Layer::Backbone(layer), 1, 0)?.input_rotation))
+                .collect::<anyhow::Result<std::collections::BTreeSet<_>>>()?;
+            assert_eq!(widths, [rotation].into(), "{}", path.display());
+            println!("{} {view}: {} core matrices, routed tiers {:?}", path.display(), mc.core.len(), exl3.decoder_tiers());
+            // A kit with the programs of exactly this core takes the package on one RTX.
+            if view == CoreView::Original { continue; }
+            let kit = tempfile::tempdir()?;
+            let programs = testing::qwen4_moe_compact_programs(&mc.core);
+            let (manifest, _) = crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit_with(
+                kit.path(), false, Some(&programs))?;
+            testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", exl3.decoder_tiers().try_into()?);
+            let plan = input.plan(&mtp_layout_options(1, &manifest, false))?;
+            assert!(plan.fits && plan.placement_supported && plan.native_serving_admitted, "{} {view}: {:?}", path.display(), plan.hints);
+        }
     }
     Ok(())
 }

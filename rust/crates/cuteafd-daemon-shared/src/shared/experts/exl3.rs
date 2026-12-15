@@ -112,6 +112,23 @@ pub struct Exl3Weights<'a> {
     fitq_ws_a8_bound: std::cell::OnceCell<f64>,
     /// Set once the resident gate/up SUH tables are verified uniform (shared FC1 rotation).
     fitq_ws_a8_shared_suh: std::cell::OnceCell<bool>,
+    /// Set once a wide layer's kernel sign tables are ones ([`Exl3Weights::prepare_wide_input`]).
+    wide_input_ready: std::cell::OnceCell<()>,
+}
+
+/// What the input mix of one routed layer applies: `H_(rotation / 128)` across the 128-wide blocks of
+/// `x * signs`. The kernels' own H128 then completes the rotation.
+#[derive(Debug, Clone, Copy)]
+pub struct InputMix {
+    pub signs: CuteafdDeviceBuffer,
+    pub rotation: usize,
+}
+
+impl InputMix {
+    pub const PROGRAM_PREFIX: &'static str = "expert_reply_exl3_input_mix_h";
+
+    /// The exported program that applies it to rows of `hidden` values.
+    fn program(hidden: usize, rotation: usize) -> String { format!("{}{hidden}_r{rotation}", Self::PROGRAM_PREFIX) }
 }
 
 enum ArenaOwner<'a> {
@@ -279,7 +296,7 @@ impl<'a> Exl3Weights<'a> {
         budget.pinned_host_bytes = 0;
         budget.read_scratch_bytes = 0;
         Ok(Self { buffers, _arena: ArenaOwner::Push { _rank: rank }, layout, budget, fitq_ws_a8_bound: Default::default(),
-            fitq_ws_a8_shared_suh: Default::default() })
+            fitq_ws_a8_shared_suh: Default::default(), wide_input_ready: Default::default() })
     }
 
     pub fn plan(
@@ -351,7 +368,7 @@ impl<'a> Exl3Weights<'a> {
                         WeightBuffer { buffer }
                     }).collect();
                     weights[rank].push(Self { buffers, _arena: ArenaOwner::Mount(arena), layout: plan, budget,
-                        fitq_ws_a8_bound: Default::default(), fitq_ws_a8_shared_suh: Default::default() });
+                        fitq_ws_a8_bound: Default::default(), fitq_ws_a8_shared_suh: Default::default(), wide_input_ready: Default::default() });
                     Ok(())
                 })?;
             }
@@ -669,7 +686,7 @@ impl<'a> Exl3Weights<'a> {
             layout,
             budget,
             fitq_ws_a8_bound: Default::default(),
-            fitq_ws_a8_shared_suh: Default::default(),
+            fitq_ws_a8_shared_suh: Default::default(), wide_input_ready: Default::default(),
         })
     }
 
@@ -727,6 +744,36 @@ impl<'a> Exl3Weights<'a> {
         };
         ensure!(same || !shared, "layer {:?}: FITQ WS A8 shared rotation needs one SUH for both projections, \
             but up SUH row 0 differs from gate row 0", self.layout.layer);
+        Ok(())
+    }
+
+    /// The layer's input mix when its gate / up inputs rotate in blocks wider than 128; its execution
+    /// applies it to the rows before every core launch. `None` for a 128-wide layer.
+    pub fn input_mix(&self) -> Option<InputMix> {
+        let signs = self.buffer(cuteafd_loader_placement::INPUT_MIX_SIGNS).ok()?;
+        Some(InputMix { signs, rotation: self.layout.input_rotation })
+    }
+
+    /// A wide layer's mix applies its signs once for all experts, so every gate and up row must equal
+    /// them; the kernels, which rotate the mixed rows with H128, then read ones. Verifies the resident
+    /// tables and rewrites them once, before any launch or graph capture.
+    pub fn prepare_wide_input(&self, library: &NativeLibrary, hidden: usize) -> Result<()> {
+        let Some(InputMix { signs, .. }) = self.input_mix() else { return Ok(()) };
+        if self.wide_input_ready.get().is_some() { return Ok(()); }
+        ensure!(self.read_uniform_suh(library, hidden)?, "layer {:?}: a wide input rotation needs one sign vector for \
+            gate and up, but up row 0 differs from gate row 0", self.layout.layer);
+        for name in ["gate_suh", "up_suh"] {
+            let table = self.buffer(name)?;
+            if name == "gate_suh" {
+                let (mut row, mut mix) = (vec![0u8; hidden * 2], vec![0u8; hidden * 2]);
+                library.copy_d2h_quiescent(&mut row, CuteafdDeviceBuffer { bytes: hidden * 2, ..table })?;
+                library.copy_d2h_quiescent(&mut mix, CuteafdDeviceBuffer { bytes: hidden * 2, ..signs })?;
+                ensure!(row == mix, "layer {:?}: the mix signs differ from the gate table", self.layout.layer);
+            }
+            // FP16 1.0 in every row of every tier's copy.
+            library.copy_h2d(table, &0x3c00u16.to_le_bytes().repeat(table.bytes / 2))?;
+        }
+        let _ = self.wide_input_ready.set(());
         Ok(())
     }
 

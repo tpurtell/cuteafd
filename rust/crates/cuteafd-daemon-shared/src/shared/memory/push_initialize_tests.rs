@@ -204,7 +204,7 @@ fn exl3_semantics_reject_nonfinite_and_upload_exact_descriptors() -> Result<()> 
         library: &library,
         id: 0,
     };
-    let residency = V41Exl3Residency {
+    let residency = V41Exl3Residency { input_rotation: 128,
         layer: V41Exl3Layer::Backbone(0),
         world: 1,
         rank: 0,

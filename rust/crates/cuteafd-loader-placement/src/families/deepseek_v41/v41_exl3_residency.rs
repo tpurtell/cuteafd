@@ -41,6 +41,13 @@ fn is_mcg_codebook(codebook: &cuteafd_loader_io::formats::exl3_storage::Exl3Code
     *codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg
 }
 
+/// The resident buffer holding the one sign vector of a layer whose gate / up inputs rotate in
+/// blocks wider than 128. The mix of the layer's rows applies it; the kernels' own gate / up sign
+/// tables are then ones (`Exl3Weights::prepare_wide_input`).
+pub const INPUT_MIX_SIGNS: &str = "input_mix_suh";
+
+fn narrow(rotation: &usize) -> bool { *rotation == 128 }
+
 #[derive(Debug, Serialize)]
 pub struct V41Exl3Residency {
     pub layer: V41Exl3Layer,
@@ -65,6 +72,10 @@ pub struct V41Exl3Residency {
     pub intermediate_start: usize,
     pub experts: usize,
     pub intermediate: usize,
+    /// The Hadamard block width of every gate / up input. Above 128 the layer carries
+    /// [`INPUT_MIX_SIGNS`] and its owner mixes the rows before the routed launch.
+    #[serde(skip_serializing_if = "narrow")]
+    pub input_rotation: usize,
     pub tiers: Vec<usize>,
     /// Gate/up/down counts for each tier, passed unchanged to native launches.
     pub projection_counts: Vec<[usize; 3]>,
@@ -343,6 +354,8 @@ struct ResidentBytesKey {
     compact_layer: Option<usize>,
     ling_slice: Option<crate::family_options::LingLayerSlice>,
     balanced: bool,
+    /// A wide gate / up rotation adds the layer's mix signs.
+    wide_input: bool,
     ergo_spark_mode: cuteafd_core::ErgoSparkExl3Mode,
     projections: Vec<(usize, usize, usize, usize)>,
 }
@@ -434,12 +447,14 @@ impl V41Exl3Manifest {
             ensure!(!draft, "compact EXL3 draft placement is not qualified");
         }
         let kinds = V41Exl3ProjectionKind::for_gated(self.experts.activation.is_gated());
+        let mut wide_input = false;
         let projections = (0..experts).flat_map(|expert| kinds.iter().copied().map(move |kind| (expert, kind)))
             .map(|(expert, kind)| {
                 let name = self.naming.projection(draft, index, expert, kind)
                     .with_context(|| format!("missing EXL3 projection naming for {kind:?}"))?;
                 let p = self.projections.get(&name)
                     .context("missing EXL3 resident projection")?;
+                wide_input |= p.input_rotation != 128;
                 Ok((p.kind.slot(), p.bits, p.input_features, p.output_features))
             }).collect::<Result<Vec<_>>>()?;
         let ling_slice = self.ling_slice(layer, world, rank)?;
@@ -451,7 +466,7 @@ impl V41Exl3Manifest {
         Ok(ResidentBytesKey { world, rank, codebook: self.codebook, hidden: self.experts.hidden,
             intermediate: self.experts.intermediate, experts, tiers: self.decoder_tiers.clone(),
             compact_layer: (ling_slice.is_none() && balanced && self.experts.intermediate / 128 % world != 0).then_some(index),
-            ling_slice, balanced, ergo_spark_mode: effective_mode, projections })
+            ling_slice, balanced, wide_input, ergo_spark_mode: effective_mode, projections })
     }
 
     fn resident_bytes_for_key(&self, layer: V41Exl3Layer, key: ResidentBytesKey) -> Result<u64> {
@@ -636,6 +651,14 @@ impl V41Exl3Manifest {
             }
             projections.push(row);
         }
+        // One rotation width serves a layer's gate and up inputs: its rows are mixed once.
+        let rotation = projections[0][0].input_rotation;
+        for p in projections.iter().flatten().filter(|p| p.kind != V41Exl3ProjectionKind::Down) {
+            ensure!(p.input_rotation == rotation, "{}: a {}-wide input rotation in a layer whose first expert states {rotation}",
+                p.name, p.input_rotation);
+        }
+        ensure!(rotation == 128 || shape.activation.is_gated(),
+            "routed experts with {rotation}-wide input rotations need gated experts: the mix serves gate and up");
         // Generic mixed EXL3 artifacts retain an empty adjacent decoder tier,
         // including duplicate rotation planes. Ergo's legacy fixed-width rank
         // and RTX local grouped artifacts use single-tier K4 MUL1 unit-major
@@ -723,6 +746,8 @@ impl V41Exl3Manifest {
         }
         let gate = shape.activation.is_gated().then(|| add("gate_suh".into(), stride * hidden * 2, vec![]));
         let up = add("up_suh".into(), stride * hidden * 2, vec![]);
+        // The layer's signs for the cross-block mix of a wide rotation ([`INPUT_MIX_SIGNS`]).
+        let mix = (rotation != 128).then(|| add(INPUT_MIX_SIGNS.into(), hidden * 2, vec![]));
         let down = add("down_svh".into(), stride * hidden * 2, vec![]);
         let intermediate = add(
             "intermediate_rotations".into(),
@@ -794,7 +819,7 @@ impl V41Exl3Manifest {
                     } else {
                         (intermediate, width * 2)
                     };
-                    let destinations = (0..tiers.len())
+                    let mut destinations = (0..tiers.len())
                         .map(|copy| {
                             let global = copy * experts + expert;
                             (
@@ -806,7 +831,10 @@ impl V41Exl3Manifest {
                                 },
                             )
                         })
-                        .collect();
+                        .collect::<Vec<_>>();
+                    if let Some(mix) = mix.filter(|_| expert == 0 && p.kind == V41Exl3ProjectionKind::Gate && suffix == "suh") {
+                        destinations.push((mix, 0));
+                    }
                     loads.push(V41Exl3Load {
                         tensor: format!("{}.{suffix}", p.name),
                         expert: None,
@@ -837,7 +865,7 @@ impl V41Exl3Manifest {
             intermediate_start: partition.start,
             experts,
             intermediate: width,
-            tiers,
+            input_rotation: rotation, tiers,
             projection_counts: counts,
             unit_map: None,
             buffers,
@@ -914,6 +942,38 @@ pub(super) mod tests {
         manifest.experts.draft_experts -= 1;
         assert!(manifest.residency(absolute, 2, 0).is_err());
         assert!(manifest.resident_arena_bytes(absolute, 2, 0, false).is_err());
+        Ok(())
+    }
+
+    /// A drafter's layer states its own input rotation (#843): wide beside a 128-wide backbone or the reverse, every
+    /// rank of it holds mix signs exactly when it is wide itself, and the byte cache keeps the two apart.
+    #[test]
+    fn draft_layers_rotate_by_their_own_width() -> Result<()> {
+        for (backbone, draft) in [(2048, 128), (128, 2048), (2048, 4096), (4096, 4096)] {
+            let mut manifest = fixture_geometry(&[2, 3], 4096, 2048, 16);
+            manifest.experts.draft_stages = 1;
+            manifest.experts.draft_experts = manifest.experts.experts;
+            let stages = manifest.projections.values().cloned().map(|mut projection| {
+                projection.name = projection.name.replacen("layers.", "mtp.", 1);
+                (projection.name.clone(), projection)
+            }).collect::<Vec<_>>();
+            manifest.projections.extend(stages);
+            for (name, projection) in &mut manifest.projections {
+                if projection.kind != V41Exl3ProjectionKind::Down {
+                    projection.input_rotation = if name.contains("mtp.") { draft } else { backbone };
+                }
+            }
+            for (world, rank) in [(1, 0), (2, 0), (2, 1), (4, 3)] {
+                for (layer, width) in [(V41Exl3Layer::Backbone(0), backbone), (V41Exl3Layer::Dspark(0), draft),
+                    (V41Exl3Layer::Backbone(manifest.experts.layers), draft)] {
+                    let part = manifest.residency(layer, world, rank)?;
+                    let signs = part.buffers.iter().filter(|b| b.name == INPUT_MIX_SIGNS).map(|b| b.bytes).collect::<Vec<_>>();
+                    assert_eq!((part.input_rotation, signs), (width, vec![4096 * 2; usize::from(width != 128)]),
+                        "{layer:?} TP{world} rank {rank}");
+                    assert_eq!(manifest.resident_arena_bytes(layer, world, rank, false)?, part.device_arena_layout()?.1 as u64);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1053,6 +1113,7 @@ pub(super) mod tests {
                 projections.insert(
                     name.clone(),
                     V41Exl3Projection {
+                        input_rotation: 128,
                         name,
                         kind,
                         codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,
@@ -1097,6 +1158,7 @@ pub(super) mod tests {
                     manifest.projections.insert(
                         name.clone(),
                         V41Exl3Projection {
+                            input_rotation: 128,
                             name,
                             kind,
                             codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,

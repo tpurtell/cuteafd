@@ -349,6 +349,7 @@ mod tests {
                 projections: names[..2].iter().map(|name| {
                     let name = name.strip_suffix(".weight").unwrap().to_owned();
                     (name.clone(), cuteafd_loader_placement::V41Exl3Projection {
+                        input_rotation: 128,
                         name,
                         kind: cuteafd_loader_placement::V41Exl3ProjectionKind::Gate,
                         codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,

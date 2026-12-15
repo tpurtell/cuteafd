@@ -1959,7 +1959,9 @@ impl Opened {
             crate::shared::inventory::InventoryPhase::PreWeight,
             |id| {
                 let rank = usize::from(peer_id == Some(id));
+                // The input mix of routed experts whose gate / up inputs rotate in wide blocks.
                 let (loaded, skipped) = programs[rank].load_matching(|name| selected(name)
+                    || name.starts_with(crate::shared::experts::exl3::InputMix::PROGRAM_PREFIX)
                     || rank == 0 && draft_programs.iter().any(|draft| draft == name))?;
                 tracing::info!(rank, loaded, skipped, "Qwen4 MoE programs loaded");
                 if devices.len() == 2 {

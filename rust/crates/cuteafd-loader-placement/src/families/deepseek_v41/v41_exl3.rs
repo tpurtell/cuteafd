@@ -52,6 +52,8 @@ pub struct V41Exl3Projection {
     pub bits: usize,
     pub input_features: usize,
     pub output_features: usize,
+    /// The width of the input's Hadamard blocks: 128, or the wider one a FITQ gate / up matrix states.
+    pub input_rotation: usize,
 }
 
 impl V41Exl3Projection {
@@ -94,7 +96,19 @@ impl V41Exl3Projection {
                 self.trellis_shape().to_vec(),
                 self.trellis_bytes(),
             ),
-            "suh" => (
+            // FITQ format 2 signs carry their rotation width in their shape ([`Exl3Module::rotation`]);
+            // format 1.0's flat ones take the arms below.
+            "suh" if tensor.shape.len() == 2 && self.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq => (
+                DType::F16,
+                vec![self.input_features / self.input_rotation, self.input_rotation],
+                self.input_features * 2,
+            ),
+            "svh" if tensor.shape.len() == 2 && self.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq => (
+                DType::F16,
+                vec![self.output_features / 128, 128],
+                self.output_features * 2,
+            ),
+            "suh" if self.input_rotation == 128 => (
                 DType::F16,
                 vec![self.input_features],
                 self.input_features * 2,
@@ -587,6 +601,7 @@ fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, confi
         Some(source) => Ok(source),
         None => {
             check_quantization_config(compact)?;
+            cuteafd_loader_io::formats::exl3_storage::check_fitq_format(compact, &*derived).map_err(anyhow::Error::msg)?;
             Ok(Exl3StorageSource::Headers)
         }
     }
@@ -715,7 +730,13 @@ fn build_deepseek_v4_manifest(
                         input % 128 == 0 && output % 128 == 0,
                         "projection {name} requires H128-aligned geometry"
                     );
+                    ensure!(
+                        module.rotation()[0] == 128 || kind != V41Exl3ProjectionKind::Down,
+                        "projection {name} states a {}-wide input rotation; the down kernels rotate in 128",
+                        module.rotation()[0]
+                    );
                     let projection = V41Exl3Projection {
+                        input_rotation: module.rotation()[0],
                         name: name.clone(),
                         kind,
                         codebook: module.codebook,
@@ -1467,6 +1488,7 @@ mod tests {
         for kind in [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Down] {
             let (input, output) = if kind == V41Exl3ProjectionKind::Down { (3072, 7168) } else { (7168, 3072) };
             let p = V41Exl3Projection {
+                input_rotation: 128,
                 name: "test".into(),
                 kind,
                 codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,
@@ -1491,7 +1513,7 @@ mod tests {
                 } else {
                     (5120, intermediate)
                 };
-                let p = V41Exl3Projection { name: "test".into(), kind,
+                let p = V41Exl3Projection { input_rotation: 128, name: "test".into(), kind,
                     codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg, bits: 4,
                     input_features, output_features };
                 for world in [1, 5] {
@@ -1523,7 +1545,7 @@ mod tests {
         // GLM 5.3 / GLM 5.3 Flash / MiMo: 16 H128 blocks -> 3, 3, 3, 3, 2, 2.
         for kind in [V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down] {
             let (input, output) = if kind == V41Exl3ProjectionKind::Down { (2048, 6144) } else { (6144, 2048) };
-            let p = V41Exl3Projection { name: "test".into(), kind,
+            let p = V41Exl3Projection { input_rotation: 128, name: "test".into(), kind,
                 codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg, bits: 4, input_features: input, output_features: output };
             let mut cursor = 0;
             for (rank, width) in [384, 384, 384, 384, 256, 256].into_iter().enumerate() {
@@ -1547,6 +1569,7 @@ mod tests {
                 (5120, 2304)
             };
             let p = V41Exl3Projection {
+                input_rotation: 128,
                 name: "test".into(),
                 kind,
                 codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg,

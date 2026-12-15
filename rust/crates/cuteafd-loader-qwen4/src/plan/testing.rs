@@ -155,6 +155,7 @@ pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, b
     let mut compact_draft = Vec::new();
     use crate::{families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
     let config = qwen4_moe_mc_config(codebook, bits);
+    let codebook = config["quantization_config"]["codebook"].as_str().unwrap();
     let cfg = Qwen4Config::from_moe_hf(&config).expect("qwen4_moe geometry");
     let (h, i, hc, shared) = (cfg.hidden, cfg.moe_intermediate, cfg.hc_width(), cfg.shared_intermediate);
     let mut tensors = vec![t("lm_head.weight", "BF16", &[cfg.vocab_size, h]),

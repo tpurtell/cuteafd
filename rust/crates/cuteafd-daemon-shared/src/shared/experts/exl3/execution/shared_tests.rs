@@ -157,6 +157,72 @@ fn shared_capacity_scratch_matches_private_and_graph_replay() -> Result<()> {
     Ok(())
 }
 
+/// A wide layer gives the same token sums wherever its rows are mixed (#843): into the arena's unused token output with
+/// the caller's own output or, for a separate sum, without one, and in place for rows of one launch. The caller's rows
+/// stay as they are unless it gave them away, and a core that sums as it goes refuses the arena's output.
+#[test]
+#[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_SNAPSHOT (FITQ format 2), CUTEAFD_EXL3_AOT (its TP1 BF16 package) and one CUDA GPU"]
+fn wide_layers_mix_beside_the_callers_rows_or_in_place() -> Result<()> {
+    // SAFETY: the trusted library of this build.
+    let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+    library.cuda_set_device(0)?;
+    let catalog = cuteafd_loader::read_expert_catalog(Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
+    let geometry = catalog.routed_experts().geometry()?;
+    cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("expert geometry already selected"))?;
+    let (h, k) = (geometry.hidden as usize, geometry.topk as usize);
+    let root = PathBuf::from(std::env::var("CUTEAFD_EXL3_AOT")?);
+    let weights = Rc::new(vec![Exl3Weights::load(&library, &catalog, ExpertLayer::BackboneFull { layer: 0 }, usize::MAX)?]);
+    ensure!(weights[0].input_mix().is_some(), "layer 0 rotates its inputs in blocks of 128");
+    let mut fused_cores = 0;
+    for name in ["m1", "m80", "m256", "m256-a8", "m4096-a8"] {
+        let path = root.join(name);
+        let arena = Exl3Workspace::new(&library, std::slice::from_ref(&path), Exl3Epilogue::Sum)?;
+        // SAFETY: the trusted package; every launch below is serialized on one stream.
+        let mut execution = unsafe { Exl3Execution::with_shared_workspace(&library, weights.clone(), &path,
+            Exl3InputFormat::Bf16, Exl3Epilogue::Sum, Some(arena.clone()))? };
+        let rows = execution.capacity();
+        let allocate = |bytes| DeviceAllocation::new(&library, bytes, crate::shared::memory::TEST);
+        let (inputs, own) = ([allocate(rows * h * 2)?, allocate(rows * k * 4)?, allocate(rows * k * 4)?], allocate(rows * h * 4)?);
+        let hidden = (0..rows * h).flat_map(|i| {
+            let [_, _, low, high] = (((i * 7919 + i / h) % 257) as f32 / 256. - 0.5).to_le_bytes();
+            [low, high]
+        }).collect::<Vec<_>>();
+        library.copy_h2d(inputs[0].buffer, &hidden)?;
+        library.copy_h2d(inputs[1].buffer, &(0..rows * k).flat_map(|i| (((i / k * 13 + i % k * 31) % geometry.experts as usize) as i32)
+            .to_ne_bytes()).collect::<Vec<_>>())?;
+        library.copy_h2d(inputs[2].buffer, &vec![1f32 / k as f32; rows * k].into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>())?;
+        let stream = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+        let buffers = || std::array::from_fn(|i| inputs[i].buffer);
+        let read = |buffer: CuteafdDeviceBuffer| -> Result<Vec<u8>> {
+            // SAFETY: the owned stream; nothing else runs.
+            unsafe { library.cuda_stream_synchronize(stream.raw)?; }
+            let mut bytes = vec![0; buffer.bytes]; library.copy_d2h_quiescent(&mut bytes, buffer)?; Ok(bytes)
+        };
+        // SAFETY: the operands above hold `rows` rows and outlive the stream's work.
+        let expected = read(unsafe { execution.launch_layer_into(0, buffers(), rows, stream.raw, own.buffer)? })?;
+        ensure!(expected.chunks_exact(4).any(|b| f32::from_ne_bytes(b.try_into().unwrap()) != 0.), "{name}: zero token sums");
+        ensure!(read(inputs[0].buffer)? == hidden, "{name}: the caller's rows changed");
+        // SAFETY: as above.
+        match unsafe { execution.launch_layer(0, buffers(), rows, stream.raw) } {
+            Ok(output) => ensure!(read(output)? == expected && !execution.fitq_ws_a8() && !execution.fused_sum(),
+                "{name}: the arena's own output differs"),
+            Err(error) => {
+                ensure!(error.to_string().contains("need the caller's output"), "{name}: {error:#}");
+                fused_cores += 1;
+            }
+        }
+        ensure!(read(inputs[0].buffer)? == hidden, "{name}: the caller's rows changed");
+        execution.own_input_rows();
+        // SAFETY: as above; these rows are given away.
+        ensure!(read(unsafe { execution.launch_layer_into(0, buffers(), rows, stream.raw, own.buffer)? })? == expected,
+            "{name}: rows mixed in place differ");
+        ensure!(read(inputs[0].buffer)? != hidden, "{name}: the rows were not mixed in place");
+        eprintln!("{name}: {rows} rows, all ways equal");
+    }
+    ensure!(fused_cores > 0, "no program of this package sums in its core");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
 fn retained_modules_are_measured_once_and_consumed_without_reload() -> Result<()> {
@@ -220,12 +286,13 @@ fn retained_modules_are_measured_once_and_consumed_without_reload() -> Result<()
     let weights = Rc::new(vec![Exl3Weights {
         buffers: specs.iter().map(|s| WeightBuffer { buffer: CuteafdDeviceBuffer { bytes:s.bytes, ..arena.buffer } }).collect(),
         _arena: crate::shared::experts::exl3::ArenaOwner::Mount(arena),
-        layout: V41Exl3Residency { layer:V41Exl3Layer::Backbone(0),world:2,rank:1,
+        layout: V41Exl3Residency { input_rotation: 128, layer:V41Exl3Layer::Backbone(0),world:2,rank:1,
             codebook:cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false,
             ling_slice: None, intermediate_start:1152,experts:6,intermediate:1152,tiers:vec![3,4],projection_counts:vec![[0;3];2],unit_map:None,buffers:specs,loads:vec![] },
         budget: ExpertLoadBudget { resident_bytes:1024,device_staging_bytes:0,pinned_host_bytes:0,read_scratch_bytes:0 },
         fitq_ws_a8_bound: Default::default(),
         fitq_ws_a8_shared_suh: Default::default(),
+        wide_input_ready: Default::default(),
     }]);
     let mut executions = Vec::new();
     for modules in lanes {
