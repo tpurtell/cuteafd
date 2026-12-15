@@ -447,6 +447,20 @@ def test_the_gpu_limit_caps_the_process_and_sets_the_allocator(monkeypatch, caps
             profiles.limit_gpu("cuda:1", share)
 
 
+def test_a_cap_belongs_to_one_card_whatever_the_device_is_called(monkeypatch):
+    monkeypatch.setattr(profiles, "_caps", {})
+    monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", lambda settings: None)
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda share, device: None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(total_memory=100 << 30))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    caps = lambda: [profiles.gpu_cap(device) for device in ("cpu", "cuda", "cuda:0", "cuda:1")]
+    assert caps() == [None] * 4
+    profiles.limit_gpu("cuda:0", .5)
+    assert caps() == [None, None, 50 << 30, None]
+    profiles.limit_gpu("cuda")                  # the current card
+    assert caps() == [None, 80 << 30, 50 << 30, 80 << 30]
+
+
 def test_torch_takes_the_allocator_settings():
     """The settings call is torch's own and refuses a key it does not know."""
     torch._C._accelerator_setAllocatorSettings(profiles.GPU_ALLOCATOR)

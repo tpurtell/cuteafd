@@ -50,6 +50,12 @@ def container_remaining(cgroup=Path("/sys/fs/cgroup")):
     return int(limit) - int((cgroup / "memory.current").read_text()) + reclaimable
 
 
+def _card(device):
+    """The index of a CUDA device; a bare ``cuda`` is the current one."""
+    import torch
+    return torch.cuda.current_device() if device.index is None else device.index
+
+
 def limit_gpu(device, share=GPU_SHARE):
     """Cap this process's allocations at ``share`` of the card and set the allocator; print and return the values
     (None on the host). Past the cap an allocation fails: under WSL it would otherwise spill into shared system memory
@@ -63,16 +69,17 @@ def limit_gpu(device, share=GPU_SHARE):
     torch._C._accelerator_setAllocatorSettings(GPU_ALLOCATOR)
     torch.cuda.set_per_process_memory_fraction(float(share), device)
     total = torch.cuda.get_device_properties(device).total_memory
-    cap = _caps[device.index or 0] = int(total * share)
+    cap = _caps[_card(device)] = int(total * share)
     print(f"mcq: GPU memory capped at {cap / 2**30:.1f} of {total / 2**30:.1f} GiB ({share:.2f}), allocator {GPU_ALLOCATOR}",
           file=sys.stderr, flush=True)
     return dict(share=float(share), cap_bytes=cap, device_bytes=total, allocator=GPU_ALLOCATOR)
 
 
 def gpu_cap(device):
-    """The cap ``limit_gpu`` set on ``device``, or None."""
+    """The cap ``limit_gpu`` set on ``device``, or None (always on the host)."""
     import torch
-    return _caps.get(torch.device(device).index or 0)
+    device = torch.device(device)
+    return _caps.get(_card(device)) if device.type == "cuda" else None
 
 
 def gpu_headroom(device):

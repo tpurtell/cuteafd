@@ -18,7 +18,7 @@ expert groups on every worker (a group takes minutes on the larger families). Th
 that cannot fit is refused before anything is allocated.
 
 Refused: an arithmetic difference (after every kind has been probed, so one probe names them all), an allocation past the
-cap, and reserved memory that still grows by more than ``GROWTH`` of the cap in the last round.
+cap, and reserved memory that still grows by more than ``GROWTH`` of the cap (of the card without one) in the last round.
 """
 from __future__ import annotations
 
@@ -102,7 +102,8 @@ class _Memory:
         rounds = [max(self.samples[start:start + per_round]) for start in range(0, len(self.samples), per_round)]
         row = dict(peak_allocated=torch.cuda.max_memory_allocated(self.device),
                    peak_reserved=torch.cuda.max_memory_reserved(self.device), reserved_by_round=rounds)
-        if len(rounds) > 1 and rounds[-1] - max(rounds[:-1]) > GROWTH * profiles.gpu_cap(self.device):
+        limit = profiles.gpu_cap(self.device) or torch.cuda.get_device_properties(self.device).total_memory
+        if len(rounds) > 1 and rounds[-1] - max(rounds[:-1]) > GROWTH * limit:
             raise MemoryError(f"{what}: reserved GPU memory still grows in round {len(rounds)}: "
                               f"{[f'{value / 2**30:.2f}' for value in rounds]} GiB")
         return row

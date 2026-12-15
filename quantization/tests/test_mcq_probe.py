@@ -93,7 +93,7 @@ def test_reserved_memory_that_keeps_growing_is_refused(monkeypatch):
     fake = SimpleNamespace(empty_cache=lambda: None, reset_peak_memory_stats=lambda device: None,
                            max_memory_allocated=lambda device: 5 * gib, max_memory_reserved=lambda device: 9 * gib)
     monkeypatch.setattr(torch, "cuda", fake)
-    monkeypatch.setattr(probe.profiles, "gpu_cap", lambda device: 10 * gib)
+    monkeypatch.setattr(probe.profiles, "_caps", {0: 10 * gib})
 
     def step(samples, **options):
         memory = probe._Memory(torch.device("cuda:0"))
@@ -106,3 +106,9 @@ def test_reserved_memory_that_keeps_growing_is_refused(monkeypatch):
     assert step([2, 6, 8, 8, 7, 8], per_round=2)["peak_allocated"] == 5 * gib
     with pytest.raises(MemoryError, match=r"layer-03, its step: reserved GPU memory still grows in round 3: \['4.00'"):
         step([4, 6, 8])
+    # Without a cap the growth is measured against the card.
+    monkeypatch.setattr(probe.profiles, "_caps", {})
+    fake.get_device_properties = lambda device: SimpleNamespace(total_memory=100 * gib)
+    assert step([4, 6, 8])["reserved_by_round"][-1] == 8 * gib
+    with pytest.raises(MemoryError, match="still grows in round 3"):
+        step([4, 6, 8.1])
