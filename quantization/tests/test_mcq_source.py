@@ -209,8 +209,8 @@ def test_a_cancelled_take_of_an_unstaged_unit_returns_none_and_takes_nothing(sna
     plan = plan_for(source)
     with source.open(plan, tmp_path / "scratch") as prefetcher:
         cancel = threading.Event()
-        threading.Timer(0.2, cancel.set).start()
         started = time.monotonic()
+        threading.Timer(0.2, cancel.set).start()
         # The disk window stages one layer: with nothing taken, a later unit never arrives.
         assert prefetcher.take(plan[-1].id, cancel=cancel) is None
         assert 0.2 <= time.monotonic() - started < 5
