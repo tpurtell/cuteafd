@@ -50,14 +50,14 @@ def _position(root):
 def report(root, device):
     """In the child: out of memory is logged with its numbers, a refusal exits with ``REFUSED``."""
     import torch
-    from . import journal, profiles, source
+    from . import profiles, source
     try:
         yield
     except torch.OutOfMemoryError as error:
         _log(root, event="out of memory", unit=_position(root)[1], memory=profiles.gpu_usage(device),
              error=str(error).splitlines()[0])
         raise
-    except (ValueError, MemoryError, source.InsufficientDisk, journal.IdentityMismatch, journal.JournalCorrupt):
+    except (ValueError, MemoryError, source.InsufficientDisk):       # the journal's refusals are ValueErrors
         traceback.print_exc()
         raise SystemExit(REFUSED)
 

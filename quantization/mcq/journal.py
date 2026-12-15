@@ -34,11 +34,11 @@ STOP_SECONDS = 1800
 _DTYPES = ("bool", "uint8", "int8", "int16", "int32", "int64", "bfloat16", "float16", "float32", "float64")
 
 
-class IdentityMismatch(RuntimeError):
+class IdentityMismatch(ValueError):
     """The run on disk was made with a different numeric identity or file plan."""
 
 
-class JournalCorrupt(RuntimeError):
+class JournalCorrupt(ValueError):
     """Committed bytes are missing or differ from the journal."""
 
 

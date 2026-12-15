@@ -11,6 +11,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mcq import cli, supervise
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
 
 CHILD = textwrap.dedent("""
     import json, os, signal, sys
@@ -75,6 +77,25 @@ def test_a_refusal_is_not_tried_again(tmp_path, capfd, ending, message):
     code, attempts, _ = play(tmp_path, (3, ending), (4, None))
     assert code == supervise.REFUSED and attempts == [(supervise.REFUSED, 3)]
     assert message in capfd.readouterr().err
+
+
+def test_the_command_refuses_damaged_reply_reference_sums(tmp_path):
+    """``python -m quantization.mcq`` and ``reply_ref`` (which imports ``mcq``) each have their own journal classes."""
+    tool = Path(__file__).resolve().parents[1]
+    child = subprocess.run([sys.executable, "-c", textwrap.dedent(f"""
+        import sys
+        from types import SimpleNamespace
+        sys.path.insert(0, {str(tool.parent)!r})
+        from quantization.mcq import journal, supervise
+        sys.path.insert(0, {str(tool)!r})
+        import reply_ref
+        assert reply_ref.journaling is not journal
+        sealed = SimpleNamespace(sealed=["layer-00"], evidence=lambda unit: dict(reply_ref=dict(layer=0, xxh3_128="0")))
+        with supervise.report({str(tmp_path)!r}, "cpu"):
+            reply_ref.LayerSums({str(tmp_path / "layers")!r}, ["layer-00"]).check(sealed)
+    """)], capture_output=True, text=True, env=minimal_env())
+    assert "JournalCorrupt: the saved down_proj input sums of layer-00 differ" in child.stderr
+    assert child.returncode == supervise.REFUSED
 
 
 def test_another_input_error_is_tried_again(tmp_path):
