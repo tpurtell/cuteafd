@@ -916,7 +916,39 @@ fn worker(
     // workspace or exchange owner existed. The device now holds them: charge
     // what it holds beyond the plan's owners and re-fit the pool to the
     // budgets (#1634) before the pool's own pages exist.
-    args.max_context_tokens = admission::adopt_measured_pool(&lib, &args, &mut pool)?;
+    // Include the persistent expert scratch and output allocations in the pre-pool ledger.
+    if args.rtx_expert_layers != admission::LocalLayers::Count(0) {
+        let local_started = Instant::now();
+        tracing::info!(layers=local_layers,peak_bytes=admitted_experts.peak_bytes,"shared RTX expert placement");
+        if local_layers > 0 {
+            let loaded = match pushed.take() {
+                Some(weights) => weights,
+                None => {
+                    let device = crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? };
+                    let selections = selected.iter().map(|(layer, _)| *layer).collect::<Vec<_>>();
+                    let layout = ExpertWeights::arena_layout(device, &catalog, selections.iter().copied())?;
+                    crate::shared::experts::weight_layout::admit(&layout,
+                        budgets.iter().map(|b| b.device_staging_bytes).max().unwrap_or(0),
+                        per_slot * slots + per_decode * usize::from(lanes), usize::try_from(admitted_experts.peak_bytes)?)?;
+                    let arena = ExpertWeights::arena(device, &catalog, selections.iter().copied())?;
+                    selections.into_iter().enumerate().map(|(index, layer)| ExpertWeights::load_into(
+                        &lib, &catalog, layer, budgets[index].peak_device_bytes()?, &arena))
+                        .collect::<Result<Vec<_>>>()?
+                },
+            };
+            let weights = std::rc::Rc::new(loaded);
+            for (_, transport) in &mut prefill_slots.slots {
+                transport.install_local(LocalExpertWave::new(&lib, weights.clone(), aot_capacity, per_slot)?)?;
+            }
+            for transport in std::iter::once(&mut transport).chain(second_transport.as_mut()) {
+                transport.install_local(LocalExpertWave::new(&lib, weights.clone(), decode_expert_capacity, per_decode)?)?;
+            }
+        }
+        tracing::info!(layers=local_layers, elapsed_ms=local_started.elapsed().as_millis(),
+            "local RTX experts ready");
+    }
+    let (context, staged_prefix) = admission::adopt_measured_pool(&lib, &args, &mut pool, draft.is_some())?;
+    args.max_context_tokens = context;
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
@@ -956,36 +988,6 @@ fn worker(
     admission::startup_phase(&lib, "v41/kv", device_total)?;
     requests.use_engine_pages()?;
     admission::startup_phase(&lib, "v41/kv-prefix-install", device_total)?;
-    if args.rtx_expert_layers != admission::LocalLayers::Count(0) {
-        let local_started = Instant::now();
-        tracing::info!(layers=local_layers,peak_bytes=admitted_experts.peak_bytes,"shared RTX expert placement");
-        if local_layers > 0 {
-            let loaded = match pushed.take() {
-                Some(weights) => weights,
-                None => {
-                    let device = crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? };
-                    let selections = selected.iter().map(|(layer, _)| *layer).collect::<Vec<_>>();
-                    let layout = ExpertWeights::arena_layout(device, &catalog, selections.iter().copied())?;
-                    crate::shared::experts::weight_layout::admit(&layout,
-                        budgets.iter().map(|b| b.device_staging_bytes).max().unwrap_or(0),
-                        per_slot * slots + per_decode * usize::from(lanes), usize::try_from(admitted_experts.peak_bytes)?)?;
-                    let arena = ExpertWeights::arena(device, &catalog, selections.iter().copied())?;
-                    selections.into_iter().enumerate().map(|(index, layer)| ExpertWeights::load_into(
-                        &lib, &catalog, layer, budgets[index].peak_device_bytes()?, &arena))
-                        .collect::<Result<Vec<_>>>()?
-                },
-            };
-            let weights = std::rc::Rc::new(loaded);
-            for (_, transport) in &mut prefill_slots.slots {
-                transport.install_local(LocalExpertWave::new(&lib, weights.clone(), aot_capacity, per_slot)?)?;
-            }
-            for transport in std::iter::once(&mut transport).chain(second_transport.as_mut()) {
-                transport.install_local(LocalExpertWave::new(&lib, weights.clone(), decode_expert_capacity, per_decode)?)?;
-            }
-        }
-        tracing::info!(layers=local_layers, elapsed_ms=local_started.elapsed().as_millis(),
-            "local RTX experts ready");
-    }
     if let Some(pending) = spark_admission {
         // When `pool.host.spark_engram_active` is true, `spark_admission` was already consumed
         // before `engram_pipeline` above; any remaining handle here completes Spark routed-expert
@@ -1061,6 +1063,7 @@ fn worker(
         prefix_arenas,
         draft.is_some(),
         &mut pool,
+        staged_prefix,
         shared_remote_ctx,
     )?;
     scheduler::publish_capacity(&requests, &prefixes, pool.placement.max_pool_tokens_no_onboard);

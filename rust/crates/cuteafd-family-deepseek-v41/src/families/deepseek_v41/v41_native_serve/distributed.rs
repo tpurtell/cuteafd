@@ -553,7 +553,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     }
     memory_checkpoint("TP2 transports")?;
     if let Some(draft) = &mut draft { draft.bind_policy((0..40).filter(|&layer| transport.has_local_layer(layer)).count()); }
-    args.max_context_tokens = admission::adopt_measured_pool(&lib, &args, &mut pool)?;
+    let (context, staged_prefix) = admission::adopt_measured_pool(&lib, &args, &mut pool, draft.is_some())?;
+    args.max_context_tokens = context;
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
@@ -678,6 +679,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         prefix_arenas,
         draft.is_some(),
         &mut pool,
+        staged_prefix,
         shared_remote_ctx,
     )?;
     scheduler::publish_capacity(&requests, &prefixes, pool.placement.max_pool_tokens_no_onboard);

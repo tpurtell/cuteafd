@@ -1292,7 +1292,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
                 owners_vec.push(Owner::charged(
                     gpu as u8,
                     Category::Transport,
-                    "dmabuf KV plane alignment",
+                    admission::KV_PLANE_ALIGNMENT,
                     dmabuf_pad,
                 ));
             }
@@ -1646,6 +1646,30 @@ pub(super) fn log_runtime_base(lib: &cuteafd_ffi::NativeLibrary, admitted: &Admi
     Ok(())
 }
 
+mod backing;
+use crate::shared::prefix::cuda_copy::StagedChunks;
+
+fn stage_prefix(lib: &std::sync::Arc<cuteafd_ffi::NativeLibrary>, args: &crate::cli::NativeServeArgs,
+    admitted: &mut Admitted, draft: bool) -> Result<Option<StagedChunks>> {
+    let prefix = &args.prefix;
+    let bytes = admitted.host.prefix_bytes;
+    if admitted.spark_host_cache_active() || bytes == 0 || !prefix.host_cache_bytes.enabled()
+        || prefix.prefix_cache_entries == 0 { return Ok(None); }
+    // The chunk size is independent of the final pool page count. The
+    // scheduler verifies that geometry before consuming these same slabs.
+    let layout = super::prefix::layout(admitted.pages[0], draft);
+    let chunk = crate::shared::prefix::PrefixArgs::host_chunk_bytes(layout).min(bytes);
+    ensure!(chunk > 0, "empty V4.1 host chunk");
+    let count = usize::try_from(bytes / chunk)?;
+    let devices = (0..admitted.placement.items.len() as i32).collect::<Vec<_>>();
+    let mut slabs = StagedChunks::new(lib.clone(), &devices)?;
+    slabs.retain_compatible(usize::try_from(chunk)?, count)?;
+    let (_, costs) = slabs.fill(count)?.pop().context("missing V4.1 host mapping measurement")?;
+    families::deepseek_v41::admission::adopt_prefix_mapping(&mut admitted.solved.facts, slabs.bytes(), &costs)?;
+    slabs.seal(&costs)?;
+    Ok(Some(slabs))
+}
+
 /// Adopt the pre-pool device measurement into the admitted plan (#1634).
 ///
 /// Called once, after the last loading owner and before the KV pool exists:
@@ -1655,49 +1679,67 @@ pub(super) fn log_runtime_base(lib: &cuteafd_ffi::NativeLibrary, admitted: &Admi
 /// named occupancy and the pool is re-fitted to what the budgets still hold,
 /// so a budget-bound boot loses KV instead of discovering the bytes at Ready.
 pub(super) fn adopt_measured_pool(
-    lib: &cuteafd_ffi::NativeLibrary,
+    lib: &std::sync::Arc<cuteafd_ffi::NativeLibrary>,
     args: &crate::cli::NativeServeArgs,
     admitted: &mut Admitted,
-) -> Result<u32> {
+    draft: bool,
+) -> Result<(u32, Option<StagedChunks>)> {
     use cuteafd_ffi::memory_ledger::{Space, snapshot};
-    use families::deepseek_v41::admission::{MeasuredOccupancy, adopt_measured, untracked_ready_owners, whole_gpu_reserve};
+    use families::deepseek_v41::admission::{adopt_measured, untracked_ready_owners, whole_gpu_reserve};
     // Explicit reserve overrides retain the sampled base but replace the
     // optional runtime-growth owners, so do not reintroduce them here.
-    if whole_gpu_reserve() { return Ok(admitted.served_context); }
+    if whole_gpu_reserve() { return Ok((admitted.served_context, None)); }
+    let slabs = stage_prefix(lib, args, admitted, draft)?;
+    let dmabuf = admitted.spark_host_cache_active();
     let gpus = admitted.placement.items.len();
-    let current = lib.cuda_get_device()?;
     let mut measured = Vec::with_capacity(gpus);
     for gpu in 0..gpus {
-        lib.cuda_set_device(gpu as i32)?;
+        let _scope = crate::shared::memory::device::Device { library: lib, id: gpu as i32 }.enter()?;
         let (free, total) = lib.cuda_memory_info()?;
         let used = (total as u64).saturating_sub(free as u64);
         let device = lib.cuda_get_device()?;
         let ledger = snapshot();
-        let tracked = ledger.total(Space::Device, device) as u64;
+        let direct = ledger.total(Space::Device, device) as u64;
+        let tracked = direct.checked_add(ledger.total(Space::Managed, device) as u64)
+            .context("V4.1 tracked bytes overflow")?;
         let rounding = ledger.granularity.get(&(Space::Device, device)).copied().unwrap_or_default();
-        let backing = rounding.tail as u64;
+        let arenas = admitted.solved.facts.allocation_granularity.iter()
+            .filter(|a| a.location == planner::Location::coordinator(gpu as u8))
+            .try_fold(0u64, |sum, a| -> Result<u64> {
+                sum.checked_add(a.bytes()?).context("V4.1 arena backing overflow")
+            })?;
+        let backing = backing::additional(rounding, arenas, &[])?;
         let named = untracked_ready_owners(&admitted.solved.facts, gpu as u8)?;
         let unattributed = used
             .saturating_sub(tracked)
             .saturating_sub(named)
             .saturating_sub(backing);
-        tracing::info!(gpu, used_bytes = used, tracked_bytes = tracked,
-            named_bytes = named, backing_bytes = backing,
+        tracing::info!(gpu, used_bytes = used, tracked_bytes = tracked, direct_bytes = direct,
+            named_bytes = named, backing_bytes = backing, arena_tail_bytes = arenas,
             large_requests = rounding.large_requests, small_bytes = rounding.small_bytes,
             unattributed_bytes = unattributed,
             "V4.1 pre-pool device measurement");
-        measured.push(MeasuredOccupancy { gpu: gpu as u8, backing, unattributed });
+        measured.push(backing::Sample { rounding, arenas, unattributed });
     }
-    lib.cuda_set_device(current)?;
     let ranks = gpus;
     let slots = args.concurrency as u64;
     let retained = args.resolved_prefix_entries() as u64;
     let adopted = adopt_measured(&admitted.config, ranks, slots, retained,
-        args.tp2_attention, admitted.maximum_pool_tokens, &mut admitted.solved, &measured)
+        args.tp2_attention, admitted.maximum_pool_tokens, &mut admitted.solved, |groups|
+            backing::price(&measured, slots as usize, groups, args.tp2_attention, dmabuf))
         .context("V4.1 pre-pool measurement adoption")?;
     let exact = cuteafd_loader_deepseek::serving_capacity::deepseek_v41_cache_bytes(
         &admitted.config, ranks, slots, adopted.groups, args.tp2_attention)?;
     ensure!(exact == adopted.bytes, "adopted V4.1 cache owners differ from allocator");
+    if dmabuf {
+        for (gpu, pad) in admitted.dmabuf_kv_pad_bytes.iter_mut().enumerate() {
+            let exact_pad = admitted.solved.facts.allocations.iter().find(|a|
+                a.location == planner::Location::coordinator(gpu as u8)
+                    && a.group == families::deepseek_v41::admission::KV_PLANE_ALIGNMENT)
+                .context("missing adopted V4.1 source alignment")?;
+            *pad = usize::try_from(exact_pad.bytes)?;
+        }
+    }
     let groups = usize::try_from(adopted.groups)?;
     // The runtime geometry follows the adopted plan exactly: the same page
     // array, per-GPU cache bytes and global extent the solve would have built.
@@ -1717,7 +1759,7 @@ pub(super) fn adopt_measured_pool(
         pool_tokens = admitted.placement.pool_tokens, cache_bytes = ?admitted.cache_bytes,
         served_context = admitted.served_context,
         "V4.1 pool re-fitted to the measured pre-pool device state");
-    Ok(admitted.served_context)
+    Ok((admitted.served_context, slabs))
 }
 
 /// Charge all occupancy arriving after the context/module inventory, including
@@ -1847,6 +1889,62 @@ mod admission_tests {
             whole_supported: true,
             spark_ok: true,
         }; 40]
+    }
+
+    #[test]
+    fn prefix_tables_bind_admitted_ranks_before_pool_refit() -> Result<()> {
+        use families::deepseek_v41::admission::{adopt_prefix_mapping, adopt_measured,
+            PREFIX_MAPPING, KV_PLANE_ALIGNMENT};
+        let dir = tempfile::tempdir()?;
+        for (ranks, remote) in [(1usize, false), (2, false), (1, true), (2, true)] {
+            let mut a = args(dir.path());
+            a.rtx_gpus = ranks as u32;
+            a.rtx_expert_layers = LocalLayers::Count(10);
+            a.peers = (1..=4).map(|i| format!("10.55.0.{i}:19441").parse().unwrap()).collect();
+            use crate::shared::prefix::HostCachePlacementArg;
+            a.prefix.host_cache_placement = if remote { HostCachePlacementArg::Spark } else { HostCachePlacementArg::Local };
+            a.engram_placement = crate::cli::EngramPlacementArg::Local;
+            let quota = 71 * (256_u64 << 20);
+            a.prefix.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(quota);
+            let memory = vec![(80usize << 30, 96usize << 30); ranks];
+            let mut admitted = resolve(&a, &memory, no_experts(), 0, &vec![0; ranks],
+                usize::from(ranks == 2), None).with_context(|| format!("admitting {ranks} ranks"))?;
+            assert_eq!(admitted.host.prefix_bytes, if remote { 0 } else { quota });
+            let costs = if remote { vec![] } else { vec![37_748_736; ranks] };
+            let plan = &mut admitted.solved;
+            if !remote { adopt_prefix_mapping(&mut plan.facts, quota, &costs)?; }
+            let slots = a.concurrency as u64;
+            let samples = vec![backing::Sample::default(); ranks];
+            for wrong in [false, true] {
+                let mut rejected = plan.clone();
+                let result = adopt_measured(&admitted.config, ranks, slots,
+                    a.resolved_prefix_entries() as u64, a.tp2_attention, admitted.maximum_pool_tokens,
+                    &mut rejected, |groups| {
+                        let mut measured = backing::price(&samples, slots as usize, groups,
+                            a.tp2_attention, if wrong { !remote } else { remote })?;
+                        if !wrong { measured.pop(); }
+                        Ok(measured)
+                    });
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(if wrong { "cache alignment" } else { "rank mismatch" }), "{error}");
+            }
+            let adopted = adopt_measured(&admitted.config, ranks, slots,
+                a.resolved_prefix_entries() as u64, a.tp2_attention, admitted.maximum_pool_tokens,
+                plan, |groups| backing::price(&samples, slots as usize,
+                    groups, a.tp2_attention, remote))?;
+            assert_eq!(adopted.bytes, cuteafd_loader_deepseek::serving_capacity::deepseek_v41_cache_bytes(
+                &admitted.config, ranks, slots, adopted.groups, a.tp2_attention)?);
+            let pending = backing::requests(ranks, slots as usize, adopted.groups as usize, a.tp2_attention, remote)?;
+            for (gpu, requests) in pending.iter().enumerate() {
+                let alignment = plan.facts.allocations.iter().filter(|a| a.group == KV_PLANE_ALIGNMENT
+                    && a.location == planner::Location::coordinator(gpu as u8)).map(|a| a.bytes).sum::<u64>();
+                assert_eq!(requests.iter().sum::<u64>(), adopted.bytes[gpu] + alignment);
+                assert_eq!(alignment > 0, remote);
+            }
+            assert_eq!(plan.facts.allocations.iter().filter(|a| a.group == PREFIX_MAPPING)
+                .map(|a| a.bytes).collect::<Vec<_>>(), costs);
+        }
+        Ok(())
     }
 
     #[test]
@@ -4347,13 +4445,12 @@ mod admission_tests {
                 .iter()
                 .any(|i| i.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH));
 
-            let measured: Vec<families::deepseek_v41::admission::MeasuredOccupancy> = (0..rtx_gpus)
-                .map(|gpu| families::deepseek_v41::admission::MeasuredOccupancy {
-                    gpu: gpu as u8,
-                    backing: 64 << 20,
-                    unattributed: 32 << 20,
-                })
-                .collect();
+            let measured = vec![backing::Sample {
+                rounding: cuteafd_ffi::memory_ledger::Granularity { tail: 64 << 20, ..Default::default() },
+                arenas: 0,
+                unattributed: 32 << 20,
+            }; rtx_gpus];
+            let dmabuf = pool.spark_host_cache_active();
             let slots = a.concurrency as u64;
             let retained = a.resolved_prefix_entries() as u64;
 
@@ -4367,7 +4464,7 @@ mod admission_tests {
                     a.tp2_attention,
                     pool.maximum_pool_tokens,
                     &mut pool.solved,
-                    &measured,
+                    |groups| backing::price(&measured, slots as usize, groups, a.tp2_attention, dmabuf),
                 )?;
                 let groups = usize::try_from(adopted.groups)?;
                 pool.pages = [groups, groups, groups, 2 * groups];
@@ -4487,7 +4584,7 @@ mod admission_tests {
                     a.tp2_attention,
                     pool.maximum_pool_tokens,
                     &mut pool.solved,
-                    &measured,
+                    |groups| backing::price(&measured, slots as usize, groups, a.tp2_attention, dmabuf),
                 )?;
                 assert!(adopted.pages > 0);
             }

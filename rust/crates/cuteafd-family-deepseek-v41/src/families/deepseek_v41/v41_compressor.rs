@@ -17,7 +17,7 @@ use commit::PendingCommit;
 mod prefix;
 pub use prefix::COMPRESSOR_PREFIX_BYTES;
 use source_cache::SourceCache;
-pub use source_cache::{IndexCacheView, KvCacheView, SourcePoolExhausted, PAGE_ROWS, SOURCE_ROW_BYTES};
+pub use source_cache::{IndexCacheView, KvCacheView, SourcePoolExhausted, PAGE_ROWS, SOURCE_ROW_BYTES, DMABUF_PLANE_ROW_BYTES};
 
 /// Exact per-source GPUDirect dma-buf alignment overhead (`dmabuf - base`) for `pages`.
 pub fn source_dmabuf_pad_for_pages(pages: usize, page_bytes: usize) -> Result<usize> {

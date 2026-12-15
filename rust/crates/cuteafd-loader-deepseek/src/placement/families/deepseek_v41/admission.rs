@@ -217,6 +217,7 @@ pub fn untracked_ready_owners(facts: &Facts, gpu: u8) -> Result<u64, Refusal> {
             || allocation.category == Category::Kv
             || !allocation.lifetime.contains(Phase::Ready, facts.phase_order)
             || !(RUNTIME_OWNERS.contains(&allocation.group.as_str())
+                || allocation.group == PREFIX_MAPPING
                 || allocation.group.starts_with(serving::CUBLAS_HANDLE_OWNER)
                 || allocation.group.starts_with(serving::BLAS_INITIALIZATION_OWNER))
         {
@@ -527,14 +528,46 @@ pub fn cache_owners(
     Ok(out)
 }
 
+pub const KV_PLANE_ALIGNMENT: &str = "dmabuf KV plane alignment";
+pub const PREFIX_MAPPING: &str = "pinned host prefix mapping";
+
+/// Replace only the portable tables of the retained prefix slabs. The rest
+/// must round together again, not lose a proportion of the shared tail.
+pub fn adopt_prefix_mapping(facts: &mut Facts, payload: u64, charges: &[u64]) -> Result<(), Refusal> {
+    let mut slabs = facts.allocations.iter().filter(|a| a.location == Location::PINNED
+        && a.group == "host prefix cache" && a.category == Category::Prefix);
+    let slab = slabs.next().ok_or_else(|| invalid("missing V4.1 prefix slabs"))?;
+    if slabs.next().is_some() || payload == 0 || slab.bytes != payload || slab.view.is_some()
+        || !(1..=2).contains(&charges.len()) {
+        return Err(invalid("V4.1 prefix mapping differs from admitted slabs"));
+    }
+    let id = slab.id.clone();
+    let lifetime = slab.lifetime;
+    let tables = facts.driver_page_tables.iter().filter(|m| m.backing == id).collect::<Vec<_>>();
+    if tables.len() != charges.len() || !(0..charges.len()).all(|gpu| tables.iter().any(|table|
+        table.location == Location::coordinator(gpu as u8) && table.mapped_bytes == payload
+        && table.lifetime == lifetime && table.model == DriverPageTableModel::Sm120Portable)) {
+        return Err(invalid("V4.1 prefix mapping rank or extent mismatch"));
+    }
+    facts.driver_page_tables.retain(|m| m.backing != id);
+    for (gpu, &charge) in charges.iter().enumerate() {
+        if charge == 0 { continue; }
+        facts.allocations.push(Allocation::buffer(format!("v41.prefix.mapping.{gpu}"),
+            Location::coordinator(gpu as u8), charge, lifetime, Category::Runtime, PREFIX_MAPPING));
+    }
+    Ok(())
+}
+
 /// One coordinator GPU's measured pre-pool device state that no allocator
 /// ledger row and no named owner prices (#1634).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeasuredOccupancy {
     pub gpu: u8,
-    /// The driver's 2 MiB backing beyond the live requests' own bytes
-    /// (`memory_ledger::Granularity::tail`).
+    /// Extra SM120 backing for the live and pending requests after excluding
+    /// independently charged arena tails.
     pub backing: u64,
+    /// Raw KV requests, including any source export alignment.
+    pub cache_raw: u64,
     /// Device bytes beyond both the ledger and every named owner.
     pub unattributed: u64,
 }
@@ -574,33 +607,69 @@ pub fn adopt_measured(
     replicated: bool,
     maximum_pool_tokens: u64,
     plan: &mut ResolvedPlan,
-    measured: &[MeasuredOccupancy],
+    measured: impl Fn(u64) -> Result<Vec<MeasuredOccupancy>, Refusal>,
 ) -> Result<AdoptedPool, Refusal> {
     let tails = slots
         .checked_add(retained_turns.checked_mul(2).ok_or(Refusal::Overflow("V4.1 retained turns"))?)
         .ok_or(Refusal::Overflow("V4.1 private tails"))?;
     let maximum = maximum_pool_tokens.div_ceil(plan.pool_page_rows);
+    let owners = cache_owners(config, gpus, slots, tails, replicated, maximum)?;
+    let limits = plan.facts.allocations.iter().filter(|a| a.group == KV_PLANE_ALIGNMENT)
+        .map(|a| (a.location, a.bytes)).collect::<Vec<_>>();
+    refit_pool(plan, &owners, tails, |facts, groups, logical| {
+        let records = measured(groups)?;
+        if records.len() != gpus || records.iter().enumerate().any(|(gpu, r)| r.gpu as usize != gpu) {
+            return Err(invalid("V4.1 measurement rank mismatch"));
+        }
+        // A fixed maximum alignment plus page-dependent raw backing would
+        // count some padding twice and could make the search nonmonotonic.
+        for (record, &bytes) in records.iter().zip(logical) {
+            let location = Location::coordinator(record.gpu);
+            let pad = record.cache_raw.checked_sub(bytes).ok_or_else(|| invalid("V4.1 cache request shortfall"))?;
+            let mut matching = limits.iter().filter(|(loc, _)| *loc == location);
+            let Some(&(_, limit)) = matching.next() else {
+                if pad != 0 { return Err(invalid("unadmitted V4.1 cache alignment")); }
+                continue;
+            };
+            if matching.next().is_some() || pad == 0 || pad > limit {
+                return Err(invalid("invalid V4.1 cache alignment"));
+            }
+            let owner = facts.allocations.iter_mut().find(|a| a.location == location
+                && a.group == KV_PLANE_ALIGNMENT).ok_or_else(|| invalid("missing V4.1 cache alignment"))?;
+            owner.bytes = pad;
+            owner.shape = vec![pad];
+        }
+        install_measurements(facts, &records);
+        Ok(())
+    })
+}
+
+fn install_measurements(facts: &mut Facts, measured: &[MeasuredOccupancy]) {
+    facts.allocations.retain(|a| !a.id.starts_with("v41.measured."));
     // Zero is a measurement too: an owner with no bytes is not a charge.
     for occupant in measured {
         let location = Location::coordinator(occupant.gpu);
         for (index, (group, bytes)) in [(BACKING_OWNER, occupant.backing),
             (UNATTRIBUTED_OWNER, occupant.unattributed)].into_iter().enumerate() {
             if bytes == 0 { continue; }
-            plan.facts.allocations.push(Allocation::buffer(
+            facts.allocations.push(Allocation::buffer(
                 format!("v41.measured.{}.{index}", occupant.gpu),
                 location, bytes, Lifetime { first: Phase::Ready, last: Phase::Growth },
                 Category::Runtime, group));
         }
     }
-    let owners = cache_owners(config, gpus, slots, tails, replicated, maximum)?;
-    refit_pool(plan, &owners, tails)
 }
 
 /// Charge `owners` (one KV component list per GPU) in place of the solved
 /// pool's facts and return the largest page count that still fits every
-/// budget. Only the KV components depend on the page count, so the rest of the
-/// plan is re-priced untouched.
-fn refit_pool(plan: &mut ResolvedPlan, owners: &[Vec<Component>], tails: u64) -> Result<AdoptedPool, Refusal> {
+/// budget. Recompute request backing on every probe, including final publication.
+fn refit_pool(plan: &mut ResolvedPlan, owners: &[Vec<Component>], tails: u64,
+    price: impl Fn(&mut Facts, u64, &[u64]) -> Result<(), Refusal>) -> Result<AdoptedPool, Refusal> {
+    let install = |plan: &mut ResolvedPlan, pages: u64| {
+        let logical = install_pool_facts(plan, owners, pages)?;
+        price(&mut plan.facts, pages.checked_add(tails).ok_or(Refusal::Overflow("V4.1 groups"))?, &logical)?;
+        Ok::<_, Refusal>(logical)
+    };
     let page_rows = plan.pool_page_rows;
     let solved = plan.pool_tokens.div_ceil(page_rows);
     let floor = if matches!(plan.request.pool, Pin::Exact(_)) {
@@ -612,14 +681,14 @@ fn refit_pool(plan: &mut ResolvedPlan, owners: &[Vec<Component>], tails: u64) ->
     let mut best: Option<AdoptedPool> = None;
     while low <= high {
         let pages = low + (high - low) / 2;
-        let bytes = install_pool_facts(plan, owners, pages)?;
+        let bytes = install(plan, pages)?;
         match evaluate(&plan.facts, &plan.budgets) {
             Ok(_) => {
                 best = Some(AdoptedPool { pages, groups: pages.saturating_add(tails), bytes });
                 low = pages.saturating_add(1);
             }
             Err(Refusal::Capacity { .. }) if pages > 0 => high = pages - 1,
-            Err(_) => break,
+            Err(error) => return Err(error),
         }
     }
     let adopted = match best {
@@ -628,14 +697,14 @@ fn refit_pool(plan: &mut ResolvedPlan, owners: &[Vec<Component>], tails: u64) ->
             // No probe fit. The floor is the smallest legal pool: adopt it
             // when it fits (a degenerate solved pool can leave the search
             // empty) and otherwise report why it does not.
-            let bytes = install_pool_facts(plan, owners, floor)?;
+            let bytes = install(plan, floor)?;
             evaluate(&plan.facts, &plan.budgets)?;
             AdoptedPool { pages: floor, groups: floor.saturating_add(tails), bytes }
         }
     };
     // The search's last probe may be the rejected one just above `best`; the
     // plan's facts must end at the adopted page count, not at that probe.
-    let bytes = install_pool_facts(plan, owners, adopted.pages)?;
+    let bytes = install(plan, adopted.pages)?;
     debug_assert_eq!(bytes, adopted.bytes);
     plan.pool_tokens = adopted.pages.checked_mul(page_rows).ok_or(Refusal::Overflow("pool tokens"))?;
     plan.phases = evaluate(&plan.facts, &plan.budgets)?;
@@ -3988,10 +4057,53 @@ mod measured_adoption_tests {
     }
 
     #[test]
+    fn pinned_prefix_mapping_replaces_only_its_own_tables() {
+        let prefix = 71 * (256 << 20);
+        let mut f = facts(vec![
+            Allocation::buffer("slabs", Location::PINNED, prefix, Lifetime::RESIDENT, Category::Prefix, "host prefix cache"),
+            Allocation::buffer("other", Location::PINNED, 256 << 20, Lifetime::RESIDENT, Category::Workspace, "staging"),
+        ]);
+        for rank in 0..2 {
+            for (id, bytes) in [("slabs", prefix), ("other", 256 << 20)] {
+                f.driver_page_tables.push(DriverPageTable { model: DriverPageTableModel::Sm120Portable,
+                    location: Location::coordinator(rank), lifetime: Lifetime::RESIDENT,
+                    backing: id.into(), mapped_bytes: bytes });
+            }
+        }
+        let mapping = 37_748_736;
+        assert!(adopt_prefix_mapping(&mut f, prefix, &[mapping]).is_err());
+        assert!(adopt_prefix_mapping(&mut f, prefix - 1, &[mapping, 0]).is_err());
+        assert_eq!(f.driver_page_tables.len(), 4);
+        adopt_prefix_mapping(&mut f, prefix, &[mapping, 0]).unwrap();
+        assert_eq!(f.driver_page_tables.len(), 2);
+        assert!(f.driver_page_tables.iter().all(|m| m.backing == "other"));
+        assert_eq!(untracked_ready_owners(&f, 0).unwrap(), mapping + (2 << 20));
+        assert_eq!(untracked_ready_owners(&f, 1).unwrap(), 2 << 20);
+        assert!(adopt_prefix_mapping(&mut f, prefix, &[mapping, 0]).is_err());
+    }
+
+    #[test]
+    fn measured_probe_replaces_prior_backing_and_respects_exact_pool() {
+        let (mut p, owners, unit) = plan(12, 16 << 20);
+        let price = |facts: &mut Facts, groups, _: &[u64]| {
+            let backing = if groups <= 10 { 3 * unit } else { 4 * unit };
+            install_measurements(facts, &[MeasuredOccupancy { gpu: 0, backing, cache_raw: 0, unattributed: 0 }]);
+            Ok(())
+        };
+        let chosen = refit_pool(&mut p, &owners, 2, price).unwrap();
+        assert_eq!((chosen.pages, chosen.groups), (8, 10));
+        assert_eq!(p.facts.allocations.iter().filter(|a| a.group == BACKING_OWNER)
+            .map(|a| a.bytes).collect::<Vec<_>>(), [3 * unit]);
+        let (mut fixed, owners, _) = plan(12, 16 << 20);
+        fixed.request.pool = Pin::Exact(fixed.pool_tokens);
+        assert!(matches!(refit_pool(&mut fixed, &owners, 2, price), Err(Refusal::Capacity { .. })));
+    }
+
+    #[test]
     fn a_measured_charge_shrinks_a_budget_bound_pool_and_keeps_a_free_one() {
         // 16 MiB available, 4 MiB fixed and 12 MiB of KV: the solved pool fills it.
         let (mut bound, owners, unit) = plan(12, 16 * (1 << 20));
-        let adopted = refit_pool(&mut bound, &owners, 0).unwrap();
+        let adopted = refit_pool(&mut bound, &owners, 0, |_, _, _| Ok(())).unwrap();
         assert_eq!(adopted.pages, 12, "an uncharged pool is not re-fitted");
         assert_eq!(adopted.groups, 12);
         assert_eq!(adopted.bytes, vec![12 * unit]);
@@ -4004,7 +4116,7 @@ mod measured_adoption_tests {
         bound.facts.allocations.push(Allocation::buffer("v41.measured.0.1",
             Location::coordinator(0), unit, Lifetime { first: Phase::Ready, last: Phase::Growth },
             Category::Runtime, UNATTRIBUTED_OWNER));
-        let adopted = refit_pool(&mut bound, &owners, 0).unwrap();
+        let adopted = refit_pool(&mut bound, &owners, 0, |_, _, _| Ok(())).unwrap();
         assert_eq!((adopted.pages, adopted.groups, adopted.bytes), (9, 9, vec![9 * unit]));
         assert_eq!(bound.pool_tokens, 9 * 512);
         // The pool's facts are the components at the adopted page count, so the
@@ -4024,7 +4136,7 @@ mod measured_adoption_tests {
         tight.facts.allocations.push(Allocation::buffer("v41.measured.0.1",
             Location::coordinator(0), unit, Lifetime { first: Phase::Ready, last: Phase::Growth },
             Category::Runtime, UNATTRIBUTED_OWNER));
-        let adopted = refit_pool(&mut tight, &owners, 0).unwrap();
+        let adopted = refit_pool(&mut tight, &owners, 0, |_, _, _| Ok(())).unwrap();
         assert_eq!((adopted.pages, adopted.bytes), (8, vec![8 * unit]));
         let kv = tight.facts.allocations.iter()
             .filter(|owner| owner.category == Category::Kv).map(|owner| owner.bytes).sum::<u64>();
@@ -4032,7 +4144,7 @@ mod measured_adoption_tests {
 
         // A pool with room to spare keeps every page.
         let (mut slack, owners, _) = plan(12, 24 * (1 << 20));
-        assert_eq!(refit_pool(&mut slack, &owners, 0).unwrap().pages, 12);
+        assert_eq!(refit_pool(&mut slack, &owners, 0, |_, _, _| Ok(())).unwrap().pages, 12);
     }
 
     #[test]
