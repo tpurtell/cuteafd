@@ -46,7 +46,8 @@ int8 prefill step. The scales stay only if they lower the exact error and do not
 Routed experts always store signs alone.
 
 `input_scales = "signs"` (`fitq` only; the default is `"gated"`, as above) stores the input signs alone in the core too: one
-encode per core matrix and no held-out records in `run`.
+encode per core matrix, and `run` replays no held-out records for this choice. The few it carries for its check of the first
+layers ("GPU memory", below) stay.
 
 `rotation = "wide"` (`fitq` only; the default is `"128"`) rotates each matrix's input over the largest power of two that
 divides its width, instead of in blocks of 128. Inputs that a tensor-parallel layout would split across GPUs stay at
@@ -58,30 +59,19 @@ storage entry (`"rotation": {"input": R, "output": R}`) and in the shape of its 
 `mcq verify` refuses a package where one of them is missing or disagrees, and the pinned fork decodes format 2 only. It
 does not read FITQ 1.0 packages. At 6 bits the codebook writes `fitq_q4k6` (marker 1046); `fitq_t6` was the code of 1.0.
 
-The pilot has its own recipe file, identical except `output = ".../<run>/pilot/output"`. `output` and `source` are locations and are not part of the numeric identity (`mcq/cli.py:71-74`).
+A pilot has its own recipe file, identical except `output = ".../<run>/pilot/output"`. `output` and `source` are locations and are not part of the numeric identity (`Recipe.identity` in `mcq/cli.py`).
 
 ## Commands
 
 Every command is `python -m quantization.mcq <command> --recipe RECIPE --root RUN_ROOT`, run from the checkout root inside the dev container, as a `peerswarm job run` (below).
-
-**The pilot and the full run use different run roots and different outputs.** A run's identity includes its unit list (`mcq/cli.py:263`) and the journal refuses a root that holds another identity or file plan (`mcq/journal.py:535`); a root holds exactly one preflight receipt (`mcq/preflight.py:89`) and one corpus (`panel_corpus.py:638-639` needs a fresh directory); a receipt made with `--layers N` admits that pilot only (`mcq/cli.py:142-146`). So the full run starts again from `corpus` in its own root:
 
 ```bash
 M='python3 -m quantization.mcq'
 S=/home/tj/Developer/cuteafd/peerswarm.state/work/scratch/<run>
 PANEL=/mnt/sparknest/hf-home/hub/datasets--wrldsuksgo2mars--agentic-quant-panel-v3/snapshots/e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99
 
-# Pilot: root $S/pilot, recipe output $S/pilot/output
-$M corpus    --recipe $S/pilot/recipe.toml --root $S/pilot --panel $PANEL
-$M audit     --recipe $S/pilot/recipe.toml --root $S/pilot --layers 4
-$M preflight --recipe $S/pilot/recipe.toml --root $S/pilot --layers 4
-$M run       --recipe $S/pilot/recipe.toml --root $S/pilot --layers 4 --witness
-$M verify    --recipe $S/pilot/recipe.toml --root $S/pilot --layers 4
-
-# Full run: root $S/full, recipe output $S/full/output. Its own corpus and an unscoped preflight.
 $M corpus    --recipe $S/full/recipe.toml --root $S/full --panel $PANEL
 $M audit     --recipe $S/full/recipe.toml --root $S/full
-$M preflight --recipe $S/full/recipe.toml --root $S/full
 $M run       --recipe $S/full/recipe.toml --root $S/full
 (cd $S/full/output/NAME && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) > $S/full/NAME.sha256
 # Per package: NAME from run.json (or the audit); one baseline each.
@@ -89,24 +79,72 @@ $M verify    --recipe $S/full/recipe.toml --root $S/full --codebook mcg --baseli
     [--planner <cuteafd binary> --plan-args '--layout --rtx 2 --spark-ranks 6 --workspace-manifest <PROGRAMS.json>']
 ```
 
-`--layers 4` is GLM-5.3-Flash's value (layer 3 is its first routed layer). The pilot root and output stay until the pilot is reported and are removed under the run's cleanup authorization (Publishing, step 7). What each command does:
+**No separate pilot when only the model is new.** `run` begins with the layer probe (one layer of every kind, alone), and its first layers are the pilot: after the first layer of each kind is encoded it measures the packed bytes on held-out text and stops if a bar is missed. Layers are sealed as they finish, so nothing is encoded twice. New code or a new recipe is compared on a few layers with `run --layers N` and `verify --layers N`, in a run root and an output of its own: a run's identity includes its unit list, and the journal refuses a root that holds another one.
+
+What each command does:
 
 | Command | What it does | Needs |
 |---|---|---|
 | `corpus --panel PANEL_SNAPSHOT` | Renders the pinned panel with the checkpoint's tokenizer into `RUN_ROOT/corpus` | CPU |
 | `audit [--layers N]` | A role for every source tensor, the planned files per stack, the working set. Reads headers only | CPU |
-| `preflight [--layers N]` | The calibration path against the vendor forward on held-out tails; writes `preflight.json` and the held-out boundaries. Never resumed: a run root holds one | GPU |
+| `probe [--workers N]` | The layer probe alone: our forward against the vendor's and the GPU memory of the largest work, one layer of every kind. Writes `probe.json`. `run` does it by itself when the run root has no receipt for the same recipe, code, corpus, worker count and card | GPU |
 | `run --layers N` | Pilot: the embedding and the first N layers. Writes no package metadata | GPU |
-| `run` | The full causal pass; ends with the package metadata. Repeat the same command to resume | GPU |
+| `run` | The probe, then the full causal pass; ends with the package metadata. Goes on from its journal after a crash; repeat the same command to resume | GPU |
 | `verify [--layers N] [--codebook C]` | One package (`--codebook` when the recipe lists several): held-out bars from the packed bytes; for a complete package also the format, source bytes and the golden decode. Writes `packages/NAME/verification.json` | GPU |
 | `verify --baseline SHA256FILE` | A complete package verification (status `loader-pending`) with the package inventory that `publish` checks | GPU |
 | `verify --baseline SHA256FILE --planner CUTEAFD --plan-args '...'` | The same plus the real loader on every view (status `passed`). Required before serving, optional for publishing (see Publishing) | GPU |
 | `publish OUTPUT/NAME --repo ORG/NAME --baseline SHA256FILE --root RUN_ROOT/packages/NAME [--dry-run]` | Verified, resumable HTTP LFS upload with a receipt | network, no GPU |
 | `postpublish-inputs --root RUN_ROOT/packages/NAME` | The packet and the token-free Hub audit that `mc_postpublish.py stage` takes | network, no GPU |
 
-Other `run` options: `--workers N` (expert slot workers; the default is the host class's: 1 on `gb10`, 4 on `rtx`; it does not change the output), `--witness` (records raw Hessian, route and boundary digests per layer, for determinism comparisons). `verify --exhaustive` compares every native byte with the source.
+`probe`, `run` and `verify` take `--gpu-share S` (default 0.80; see GPU memory). Other `run` options: `--workers N` (expert slot workers; the default is the host class's: 1 on `gb10`, 4 on `rtx`; it does not change the output), `--witness` (records raw Hessian, route and boundary digests per layer, for determinism comparisons). `verify --exhaustive` compares every native byte with the source.
 
-A run refuses to start without a passed preflight bound to the same source, recipe, numerics contract, pins and corpus. A pilot's preflight (`preflight --layers N`) admits that pilot only.
+## GPU memory
+
+The tool sets its own limits, for every family and host. Nothing needs to be set in a job script.
+
+| Rule | Why |
+|---|---|
+| **A cap.** `probe`, `run` and `verify` may allocate 0.80 of the card (`--gpu-share`). On a GB10 the share is of the unified memory | Under WSL the allocator gets no error at the card's limit: it grows into shared system memory, where the work crawls or fails with "device not ready" (#836). A GB10 container's memory limit does not count CUDA allocations, so an uncapped process takes the host down |
+| **Allocator settings**, set at start: cached blocks go back to the driver above 70% of the cap, and blocks over 256 MiB are never split | The pieces of split large blocks stayed reserved and unusable: one run ended out of memory with 13 GiB reserved and free (#836) |
+| **No tensor grows with the square of a document.** Attention over a long record runs in query blocks | A 32,000-token document made blocks of about 4 GiB each, which is what fragments the cache. Qwen4 sizes each attention call from a fixed 1 GiB through the number of heads per call, which follows from the record's length alone and is the same on every host. It keeps 2,048 queries per block, because a BF16 product may round differently with another number of rows. This changed Qwen4's bytes, see below. GLM Flash keeps its fixed 2,048-query blocks: its indexer ranks pools whose scores can tie, and which of them is selected can depend on the block |
+| **A calculation, then the probe.** The run's working set is admitted from geometry against the cap and what is free on the card at that moment, other processes included; then the probe runs the largest work for real | A run that cannot fit stops in minutes and not after hours |
+| **One pass per card.** A control or comparison pass runs after the main one, or on another host | Two passes at shares of 0.50 and 0.46 ended in a driver error (#836) |
+| **Restart.** A crashed run goes on from its journal as long as it keeps sealing layers | See Restart below |
+
+`run` prints the cap and the settings and records them in each package's provenance (`gpu_memory`); they are not part of the numeric identity.
+
+**The layer probe** (`mcq/probe.py`) runs the first layer of every kind (attention kind, dense or routed, activation limits, the head, the drafter) without the layers before it, so its cost follows the size of one layer and not the number of layers. Weights are real; the input is made up: token ids drawn from the corpus with a fixed seed, through the checkpoint's own embedding, scaled to the size the stream has at that depth.
+
+- **Arithmetic:** our forward against the vendor's own, in one call. What the layer adds to the stream is compared as well as its output, because a late layer's stream is large enough to hide an error in it.
+- **Memory:** the two longest records at once with their Hessians, three times, then the two largest core matrices encoded side by side. Once, the expert input bank at the corpus's full size with two rounds of expert groups on every worker. The probe refuses an allocation past the cap, and reserved memory that still grows in the last round.
+
+Measured on an RTX PRO 6000 (95 GiB, cap 76 GiB, 4 workers), peaks as allocated / reserved GiB:
+
+| Family | Whole probe | Longest kind | Records and core encodes, highest kind | Expert bank and groups |
+|---|---|---|---|---|
+| Qwen4-35B-A3B | 171 s | 82 s (linear attention with PLE) | 9.3 / 53.5 | 27.2 / 32.2, 1.90 million tokens |
+| GLM-5.3-Flash | 520 s | 337 s (sparse attention, routed; includes the bank) | 19.0 / 55.6 | 69.7 / 70.1, 1.84 million tokens |
+
+The calculated working sets, which refuse a run before anything is allocated, are 28.8 GiB (Qwen4) and 71.8 GiB (GLM Flash).
+
+It does not replace real text: made-up input has flat Hessians and no real routing. For that the run carries a few held-out records beside the calibration ones, in forwards, expert banks and expert chunks of their own, so no calibration byte changes. At the first layer of each kind it saves what every quantized matrix sees of them (`heldout/<unit>`), checks the packed bytes against the bars before the layer is sealed, and stops on a miss. `verify` measures against the same rows without another forward.
+
+A probe of single layers cannot promise that no later layer runs out of memory. The restart covers that.
+
+**Qwen4 packages change with #853.** From this change on, Qwen4's attention layers (`indexed_attention`), and every layer whose input passed through one, encode to slightly different bytes than before. The attention call is split differently (fewer heads per call, the indexer in query blocks). That gives the same bits on the CPU but not on CUDA; which of the two parts does it was not separated. Layers 0 to 3 of Qwen4-35B-A3B, FITQp K4, against the previous tool on the same card:
+
+| | Before | Now |
+|---|---|---|
+| Live tensors of one attention call, 41,483 tokens (calculated) | 18.0 GiB | 4.1 GiB |
+| embed and layers 0 to 2 (linear attention, 774 matrices each) | | identical |
+| Layer 3, `q_proj`, `k_proj`, `v_proj`, `index_qk_proj` | | identical |
+| Layer 3, `o_proj` and the three shared-expert matrices | | different |
+| Layer 3, expert matrices | | 763 of 768 different |
+| Layer 3, encoding error, now / before, over every matrix and width | | median 0.99999, 0.975 to 1.008 |
+| Layer 3, routed rows that changed expert (net) | | 257 of 15,190,400 |
+| Layer 3, NMSE against the vendor's one call (different inputs, so not a direct comparison) | 1.3e-6 | 1.1e-6 at 8,192 tokens |
+
+At the probe's 8,192 tokens all heads still fit one call, so its last row covers the indexer's blocks and not the split of the heads. The adapter file is part of the numeric identity: a run started with the old form is refused, not resumed.
 
 ## The run root
 
@@ -115,7 +153,9 @@ A run refuses to start without a passed preflight bound to the same source, reci
 | Path | Content |
 |---|---|
 | `corpus/` | The rendered panel and its manifest |
-| `preflight.json`, `heldout/<unit>/` | The preflight receipt and the held-out boundaries `verify` measures against |
+| `probe.json` | The layer probe's receipt: arithmetic, peaks and seconds per layer kind |
+| `heldout/<unit>/`, `heldout/edge/` | What the matrices of the first layer of each kind see of the held-out records (inputs and source weights), which the run and `verify` measure against, and those records' rolling boundary |
+| `attempts.jsonl` | One line per crashed attempt, and the memory numbers of every out-of-memory stop |
 | `journal/identity.json`, `frontier.json`, `layers/` | The numeric identity, the sealed units with each file's committed length, one manifest per sealed layer |
 | `journal/edge/` | The rolling activation edge: at most two layer boundaries |
 | `journal/scratch/` | The open layer's intermediates; removed on restart |
@@ -127,9 +167,11 @@ A run refuses to start without a passed preflight bound to the same source, reci
 
 **Disk.** Admission before layer 0 checks the output plus the edge, the largest scratch and the prefetch window against free space. For GLM-5.3-Flash the edge alone is 112 GiB (two 56 GiB BF16 boundaries) and the full run peaks near 390 GiB with the 177 GiB package on the same disk.
 
+**Restart.** `run` does its work in a child process. When that process dies, it starts another, which goes on from the journal. Two attempts in a row that end on the same layer stop the run, out of memory or not, and the memory numbers of each are printed. What another attempt cannot change stops at once: a wrong recipe, a working set that does not fit, a refused probe, a held-out miss.
+
 **Resume.** Repeat the same `run` command. A crash loses at most the open layer: every output file is truncated to its committed length, the last sealed segment is checked with XXH3, and the open layer is recomputed from the edge. A run root whose identity (source, corpus, recipe, contract, fork pin, numeric files) no longer matches refuses to resume; that needs a new run root, not an override.
 
-**Stalls.** The watchdog writes a `stall` event after 10 minutes without progress in the expert phase (20 in a core phase) and stops the run cleanly after 30. Diagnose from `events.jsonl`, then resume.
+**Stalls.** The watchdog writes a `stall` event after 10 minutes without progress in the expert phase (20 in a core phase) and ends the attempt after 30; the run then goes on as after a crash. Diagnose from `events.jsonl`.
 
 ## Source lock check
 
@@ -171,10 +213,6 @@ Compare the next-token loss at the last boundary instead, and the activations on
 
 - **Jobs.** `peerswarm job run --name <slug> --peer <peer> --item <N> --host kakapo --locks kakapo --exclusive --max-run <s> -- scripts/build/cuteafd-dev.sh expert -- <command>` on a GB10 host; `--host maxq --sync --locks maxq` with the `dev` role on maxq. Wait with `peerswarm job wait`. A job queued behind another GPU run needs a lock wait longer than the default 7,200 s.
 - **Container.** Mount SparkNest (`HF_HOME=/mnt/sparknest/hf-home`), set `CUTEAFD_DEV_CONTAINER_HOME` to a directory under the run's scratch, and put `third_party/transformers/src` on `PYTHONPATH`. Set `NVIDIA_TF32_OVERRIDE=0` and `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0`; the run refuses the latter set to 1.
-- **GPU memory on maxq.** Cap each GPU process with `torch.cuda.set_per_process_memory_fraction`, for example from a
-  driver that sets it before running `quantization.mcq`. Under WSL the CUDA caching allocator gets no out-of-memory
-  error at the card's limit and grows into shared system memory, where the work slows to a crawl or fails with
-  "device not ready" (#836).
 - **Fork extension.** The pinned fork builds its CUDA extension on first use; give it a build directory with `GPTQMODEL_EXLLAMAV3_BUILD_ROOT`. On maxq set `TORCH_CUDA_ARCH_LIST=12.0`.
 - **`pypcre` and `logbar`.** The fork's extension loader imports them and the dev images do not carry them. Until they do, install the pinned pair once into a directory under the run's scratch and add it to `PYTHONPATH`:
   `python3 -m pip install --no-deps --target <scratch>/pylib 'pypcre==0.6.6' 'logbar==0.4.16'`

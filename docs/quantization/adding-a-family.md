@@ -10,7 +10,7 @@ The adapter lands on `dev` as its own reviewed change (numerics review tier) bef
 |---|---|
 | What the checkpoint holds | `units`, `complete`, `tokens`, `modules`, `role`, `audit`, `working_set`, `read_plan` |
 | How one unit is computed, in causal order | `build`, `stages`, `expert_groups`, `routes`, `expert_math`, `finish` |
-| How the vendor computes it | `probes`, `preflight_units`, `reference`, `load_experts`, `exact` |
+| How the vendor computes it | `kind`, `probes`, `reference_tokens`, `reference`, `load_experts`, `exact` |
 | What the package metadata needs | `view_config`, `expert_patterns` |
 | What decides the numbers | `pins`, `numeric_files`, `chat` |
 
@@ -35,17 +35,20 @@ Each method's contract is its docstring in `_template.py`. The calibration types
 - [ ] Top-k, the routing function (softmax or sigmoid, biases, scaling) and the ranking score are taken from the reference, not from another family.
 - [ ] Thinking mode and template date are in `chat`, as values the checkpoint's template accepts.
 - [ ] Drafter units (MTP and similar) are in `units()` after the head and are calibrated from the target's hidden states (the head passes them on); their native envelope is listed. Their routed experts are `Module(..., expert=True, drafter=True)` and their stacked source tensors take the `drafter` role: per-expert EXL3 in the compact views, and `original` keeps the BF16 copy byte for byte (ask #250).
-- [ ] Whole documents: the adapter computes attention over whole records in query blocks with the vendor's own selection (indexer/top-k, sliding windows), its memory bounded, and sets `whole_documents = True`. Until then a recipe in the default `long_context = "full"` mode is refused. The pilot reaches the first long-attention layer.
+- [ ] Whole documents: the adapter computes attention over whole records in query blocks with the vendor's own selection (indexer/top-k, sliding windows), and sets `whole_documents = True`. No tensor may grow with the square of the record's length, the selection scores and the mask included: split the queries into blocks, and where a block's size cannot change the arithmetic take it from a byte budget (`qwen4_moe.py`: 1 GiB per call). A BF16 product may round differently with another number of rows, so the number of queries stays fixed and heads or batches are split instead; where a selection can tie, keep the block fixed and say why (`glm5_flash.py`). Until then a recipe in the default `long_context = "full"` mode is refused. The pilot reaches the first long-attention layer.
 - [ ] `split_inputs` names the matrices whose input a tensor-parallel layout would split across GPUs, as patterns (`()` for none), also where the engine offers no such layout yet. A recipe with `rotation = "wide"` is refused without it.
 - [ ] `probes` returns real held-out tails that reach every code path, including one longer than the attention selection's cutoff.
-- [ ] `preflight_units` reaches every block kind, the head and any drafter unit.
+- [ ] `kind` tells apart every unit that computes something different: attention kind, dense or routed, an activation limit that acts, an extra table, the head, the drafter. The probe and the held-out check run the first unit of each and nothing else.
+- [ ] `reference_tokens` is past the attention selection's cutoff and longer than one query block: the vendor takes that record in one call, our path in blocks. `reference` must run the vendor's own functions, not our blocked ones.
+- [ ] A limit that ordinary input rarely reaches (a SwiGLU clamp) has an `act_limits` that makes it act in the probe.
 - [ ] `exact(unit)` is True wherever the calibration path can equal the vendor forward bit for bit; the routed sum is the usual exception and is held to `reference_bar`.
-- [ ] `working_set` names every device and disk owner at the peak, from geometry. The activation edge is two boundaries: tokens × streams × width × dtype bytes each.
-- [ ] A tiny snapshot builder and a CPU test (`quantization/tests/mcq_<family>_tiny.py`, `test_mcq_<family>.py`): audit, preflight, a full run, kill and resume with identical bytes, and `verify`.
+- [ ] `working_set` names every device and disk owner at the peak, from geometry. The activation edge is two boundaries: tokens × streams × width × dtype bytes each. The expert encodes' share comes from `encode.group_bytes`; the sum stays above the peak the probe measures.
+- [ ] Where a call is split to bound memory, the split follows from the record's length and a constant, never from the card or its free memory: on CUDA it can reach the encoded bytes.
+- [ ] A tiny snapshot builder and a CPU test (`quantization/tests/mcq_<family>_tiny.py`, `test_mcq_<family>.py`): audit, the probe (and that it fails when our path is changed), a full run, kill and resume with identical bytes, and `verify`.
 
 ## Order of work on real weights
 
 1. `corpus`, then `audit`. Fix roles until the audit passes and its totals are right.
-2. `preflight`. A mismatch here is a wiring error in `stages`, `routes`, `expert_math` or `finish`; it is found before a day of encodes.
-3. A pilot (`run --layers N`, `verify --layers N`) on a GB10 host or maxq, reported on the item with the determinism checks a new adapter owes: 1 worker against the profile's worker count, and a kill in the routed layer's expert phase followed by a resume, both byte-identical (`run --witness` records the raw Hessian, route and boundary digests to compare).
+2. `probe`: one layer of every kind against the vendor's forward, and the GPU memory of the largest work. A mismatch here is a wiring error in `stages`, `routes`, `expert_math` or `finish`; it is found before a day of encodes.
+3. A pilot of the new code (`run --layers N`, `verify --layers N`) on a GB10 host or maxq, reported on the item with the determinism checks a new adapter owes: 1 worker against the profile's worker count, and a kill in the routed layer's expert phase followed by a resume, both byte-identical (`run --witness` records the raw Hessian, route and boundary digests to compare).
 4. The engine side, if the family is new to the engine, is separate work: the loader and planner must accept the package (`verify --planner` runs `cuteafd plan --require-ready` on every view). That check is mandatory before serving. Publishing needs the complete package verification and not the loader check (TJ ask #204), once merges #332 and #333 land; see the operator page's Publishing section.
