@@ -1205,6 +1205,39 @@ fn mc_fitq_wide_inputs_plan_on_one_and_two_rtx_with_their_own_programs() -> anyh
     Ok(())
 }
 
+/// Without an explicit manifest the packages come from the installed image, and so does the kit whose programs are
+/// checked: a wide package is refused there too, for RTX and Spark layouts. An image without a manifest is not.
+#[test]
+fn mc_fitq_wide_inputs_check_the_installed_kit_without_an_explicit_manifest() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit_without;
+    use cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package_in;
+    let name = cuteafd_loader_placement::input_mix_program(2048, 2048);
+    for (codebook, wide) in [("fitq", false), ("fitq-wide", true)] {
+        let dir = snapshot(codebook, 4);
+        let input = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::Original)?, crate::FAMILIES)?;
+        let catalog = input.expert_catalog()?;
+        for omitted in [None, Some(name.as_str())] {
+            let kit = tempfile::tempdir()?;
+            let (installed, _) = build_union_program_kit_without(kit.path(), false, None, omitted)?;
+            testing::install_qwen4_moe_exl3_rtx_package(&installed, "fitq", [4, 6]);
+            let asked = cuteafd_loader_placement::placement::rtx_onboard::require_input_mixes(&catalog, Some(&installed));
+            assert_eq!(asked.is_err(), wide && omitted.is_some(), "{codebook}: {asked:?}");
+            // Only the RTX package is installed: the Spark layout is absent, never found.
+            for (layout, present) in [("rtx-tp1", true), ("rtx-tp2", true), ("tp2-rank0", false)] {
+                let found = exl3_layout_package_in(&catalog, None, &installed, layout);
+                if wide && omitted.is_some() {
+                    assert!(found.unwrap_err().to_string().contains(&name), "{layout}");
+                } else {
+                    assert_eq!(found?.is_some(), present, "{codebook} {layout}");
+                }
+            }
+            std::fs::remove_file(&installed)?;
+            assert!(exl3_layout_package_in(&catalog, None, &installed, "rtx-tp1")?.is_some());
+        }
+    }
+    Ok(())
+}
+
 /// Installed FITQ packages in both formats: `CUTEAFD_TEST_FITQ_SNAPSHOTS` lists `<input rotation>=<snapshot>`,
 /// 128 for a 1.0 package. Every stored core matrix and every routed layer states that width.
 #[test]

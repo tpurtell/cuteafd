@@ -417,6 +417,27 @@ impl CheckpointView {
 mod tests {
     use super::*;
 
+    /// `codes.json` holds the units of Q codes. A storage map that names only q4k6 has none to read: the file,
+    /// even a broken one, is neither opened nor part of the view's identity.
+    #[test]
+    fn only_a_view_that_stores_a_q_code_reads_codes_json() {
+        let view = |codebook: &str, codes: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            let write = |name: &str, value: String| std::fs::write(dir.path().join(name), value).unwrap();
+            write("config.json", serde_json::json!({"model_type": "qwen4_moe"}).to_string());
+            write("quantize_config.json", serde_json::json!({"bits": 4, "tensor_storage":
+                {"m.up_proj": {"quant_format": "exl3", "codebook": codebook, "stored_tensors": {}}}}).to_string());
+            if let Some(codes) = codes { write("codes.json", codes.into()); }
+            CheckpointView::select(dir.path(), CoreView::Original).unwrap()
+        };
+        for codebook in ["fitq_q4k6", "fitq_t6"] {
+            let with = view(codebook, Some("not JSON"));
+            assert!(with.fitq_codes().is_none() && with.fingerprint == view(codebook, None).fingerprint, "{codebook}");
+        }
+        let code = cuteafd_loader_io::Exl3Codebook::Fitq.native_name(1023);
+        assert_eq!(view(code, Some("{}")).fitq_codes(), Some(&b"{}"[..]), "{code}");
+    }
+
     #[test]
     fn dense_block_checksums_propagates_poisoned_lock_as_error() {
         let view = CheckpointView {

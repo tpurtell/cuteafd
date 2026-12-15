@@ -84,7 +84,7 @@ pub fn fp8_workspace_requests(fp8: &crate::formats::fp8_experts::Fp8ExpertTensor
     let shape = fp8.shape();
     let name = fp8.format().package_name(family);
     // Beside the program manifest (a WIP slot's share), else the image lib.
-    let parent = manifest.unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json")).parent()
+    let parent = manifest.unwrap_or(std::path::Path::new(INSTALLED_MANIFEST)).parent()
         .context("program manifest directory")?;
     let lib = [parent.to_path_buf(), inventory::image_lib(manifest)].into_iter()
         .find(|lib| lib.join("fp8").join(&name).join("manifest.json").is_file())
@@ -106,44 +106,64 @@ pub fn fp8_workspace_requests(fp8: &crate::formats::fp8_experts::Fp8ExpertTensor
     Ok(requests)
 }
 
+/// The program manifest of an installed image, which every lookup without an explicit one reads.
+const INSTALLED_MANIFEST: &str = "/opt/cuteafd/share/PROGRAMS.json";
+
 /// The owners of routed layers with a wide input rotation, RTX or Spark, mix the rows with a program of their kit:
-/// refuse a kit without it here, not when an engine loads. Reads nothing for a package that rotates in 128.
-fn require_input_mixes(programs: &std::collections::BTreeSet<String>, manifest: &std::path::Path) -> Result<()> {
-    if programs.is_empty() { return Ok(()); }
+/// refuse a kit without it when planning, not when an engine loads. [`exl3_layout_package`] asks this for every
+/// package it looks up; a planner that charges Sparks without looking theirs up asks it once itself. Without
+/// `manifest` the installed image's counts, and an image without one is left to the callers that read it.
+pub fn require_input_mixes(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>) -> Result<()> {
+    input_mixes_in(catalog, manifest.unwrap_or(std::path::Path::new(INSTALLED_MANIFEST)))
+}
+
+/// Reads nothing for a package that rotates in 128.
+fn input_mixes_in(catalog: &crate::OfficialV41Catalog, manifest: &std::path::Path) -> Result<()> {
+    let programs = catalog.exl3().map(|exl3| exl3.input_mix_programs()).unwrap_or_default();
+    if programs.is_empty() || !manifest.is_file() { return Ok(()); }
     #[derive(serde::Deserialize)]
     struct Kit { programs: Vec<Entry> }
     #[derive(serde::Deserialize)]
     struct Entry { name: String }
     let kit: Kit = serde_json::from_slice(&std::fs::read(manifest).with_context(|| format!("read {}", manifest.display()))?)
         .with_context(|| format!("program names of {}", manifest.display()))?;
-    for program in programs {
+    for program in &programs {
         ensure!(kit.programs.iter().any(|entry| entry.name == *program), "the routed experts' wide input rotation needs {program}, \
             which {} does not list; rebuild or update the program kit", manifest.display());
     }
     Ok(())
 }
 
-/// Locate an installed `<package>/<layout>` EXL3 directory beside `manifest` (or in `image_lib`),
-/// returning `Ok(None)` when absent so callers with a sealed census fallback can distinguish an
-/// uninstalled layout from a malformed one.
+/// Locate an installed `<package>/<layout>` EXL3 directory beside `manifest` (or in `image_lib`; without one,
+/// in the installed image), returning `Ok(None)` when absent so callers with a sealed census fallback can
+/// distinguish an uninstalled layout from a malformed one.
 pub fn exl3_layout_package(
     catalog: &crate::OfficialV41Catalog,
     manifest: Option<&std::path::Path>,
     layout: &str,
 ) -> Result<Option<std::path::PathBuf>> {
+    exl3_layout_package_in(catalog, manifest, std::path::Path::new(INSTALLED_MANIFEST), layout)
+}
+
+/// [`exl3_layout_package`] with the image's manifest at `installed`. The kit whose packages are looked up is the
+/// kit whose programs are checked; an image without a manifest is left to the callers that read it.
+pub fn exl3_layout_package_in(
+    catalog: &crate::OfficialV41Catalog,
+    manifest: Option<&std::path::Path>,
+    installed: &std::path::Path,
+    layout: &str,
+) -> Result<Option<std::path::PathBuf>> {
     let exl3 = catalog.exl3().context("EXL3 package lookup needs EXL3 expert headers")?;
-    if let Some(manifest) = manifest { require_input_mixes(&exl3.input_mix_programs(), manifest)?; }
+    let manifest = manifest.unwrap_or(installed);
+    input_mixes_in(catalog, manifest)?;
     let family = catalog
         .routed_experts()
         .geometry()?
         .family()
         .context("EXL3 routed geometry has no expert package family")?;
     let stem = exl3.package_name(family);
-    let lib = inventory::image_lib(manifest);
-    let parent = manifest
-        .unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"))
-        .parent()
-        .context("program manifest directory")?;
+    let lib = inventory::image_lib(Some(manifest));
+    let parent = manifest.parent().context("program manifest directory")?;
     let exl3_roots = [parent.join("exl3"), lib.join("exl3")];
     Ok(exl3_roots.iter().map(|r| r.join(&stem).join(layout)).find(|p| p.is_dir()))
 }
@@ -159,7 +179,7 @@ pub fn exl3_rank_package(catalog: &crate::OfficialV41Catalog, manifest: Option<&
     let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
     let family = catalog.routed_experts().geometry()?.family().context("EXL3 routed geometry has no expert package family")?;
     let lib = inventory::image_lib(manifest);
-    let parent = manifest.unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json")).parent()
+    let parent = manifest.unwrap_or(std::path::Path::new(INSTALLED_MANIFEST)).parent()
         .context("program manifest directory")?;
     let exl3_roots = [parent.join("exl3"), lib.join("exl3")];
     anyhow::bail!(
