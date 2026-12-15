@@ -34,6 +34,10 @@ import _export_cache as cache  # noqa: E402
 BOOTSTRAP = ROOT / "python/tools/lib/export_cache_site"
 
 
+def _is_cxx_driver_name(path: str) -> bool:
+    return "++" in os.path.basename(os.path.normpath(path))
+
+
 def _normalize_cxx(value: str) -> str:
     has_sep = bool(value) and (os.sep in value or (os.altsep is not None and os.altsep in value))
     found = value if has_sep else shutil.which(value)
@@ -41,7 +45,13 @@ def _normalize_cxx(value: str) -> str:
     target = cache.resolve_compiler_shim(candidate)
     if target is not None:
         return target
-    return os.path.realpath(candidate) if candidate and os.path.exists(candidate) else value
+    if candidate and os.path.exists(candidate):
+        resolved = os.path.realpath(candidate)
+        if _is_cxx_driver_name(candidate) != _is_cxx_driver_name(resolved):
+            mode = "c++" if _is_cxx_driver_name(candidate) else "cc"
+            return f"{resolved} ({mode})"
+        return resolved
+    return value
 
 
 def normalized(argument: str, roots: cache.Roots, *, previous: str = "") -> str:

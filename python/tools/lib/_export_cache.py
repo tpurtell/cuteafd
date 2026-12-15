@@ -236,13 +236,14 @@ class Roots:
     def aliases(self):
         """Other mount points of the source tree (the dev shell's /workspace/cuteafd)."""
         if not hasattr(self, "_aliases"):
-            self._aliases = []
+            aliases = []
             for candidate in ("/workspace/cuteafd",):
                 try:
                     if os.path.samefile(candidate, self.source) and os.path.realpath(candidate) != str(self.source):
-                        self._aliases.append(os.path.realpath(candidate))
+                        aliases.append(os.path.realpath(candidate))
                 except OSError:
                     pass
+            self._aliases = aliases
         return self._aliases
 
     def _name_resolved(self, resolved: str) -> str | None:
@@ -559,9 +560,24 @@ class _Unknown(set):
         self.recorder = recorder
 
     def add(self, item):
-        super().add(item)
-        for scope in self.recorder.scopes:
-            scope.unknown.add(item)
+        with self.recorder.lock:
+            super().add(item)
+            for scope in self.recorder.scopes:
+                scope.unknown.add(item)
+
+
+def _env_get(environment, name: str):
+    """Look up an environment variable in str- or bytes-keyed mappings (including os.environ / os.environb)."""
+    try:
+        value = environment.get(name)
+    except TypeError:
+        value = None
+    if value is None:
+        try:
+            value = environment.get(name.encode("utf-8"))
+        except TypeError:
+            value = None
+    return value
 
 
 class Recorder:
@@ -590,7 +606,14 @@ class Recorder:
         self.lock = threading.RLock()
         self.local = threading.local()
         self.active = False
-        self.paused = 0
+
+    @property
+    def paused(self) -> int:
+        return getattr(self.local, "paused", 0)
+
+    @paused.setter
+    def paused(self, value: int) -> None:
+        self.local.paused = int(value)
 
     # Observations -----------------------------------------------------------------
     def _observe(self, check, value_fn, *, import_fullname: str | None = None):
@@ -632,7 +655,7 @@ class Recorder:
         return _Context()
 
     def recording(self) -> bool:
-        return self.active and not self.paused and not getattr(self.local, "busy", False)
+        return self.active and not getattr(self.local, "paused", 0) and not getattr(self.local, "busy", False)
 
     def guarded(self, method, *args, **kwargs) -> None:
         """Run one observation with recording off for its own filesystem calls."""
@@ -842,7 +865,7 @@ class Recorder:
             resolved = raw
         else:
             if environment is not None:
-                raw_path = environment.get("PATH", environment.get(b"PATH"))
+                raw_path = _env_get(environment, "PATH")
                 search_path = os.fsdecode(raw_path) if raw_path is not None else os.defpath
             else:
                 search_path = None
@@ -1092,15 +1115,21 @@ ACTIVE: Recorder | None = None
 
 
 class paused:
-    """Suspend recording around work that verifies, rather than consumes, its inputs."""
+    """Suspend recording on the current thread around work that verifies, rather than consumes, its inputs."""
+
+    def __init__(self):
+        self._recorders: list[Recorder | None] = []
 
     def __enter__(self):
-        if ACTIVE is not None:
-            ACTIVE.paused += 1
+        recorder = ACTIVE
+        self._recorders.append(recorder)
+        if recorder is not None:
+            recorder.local.paused = getattr(recorder.local, "paused", 0) + 1
 
     def __exit__(self, *exc):
-        if ACTIVE is not None:
-            ACTIVE.paused -= 1
+        recorder = self._recorders.pop() if self._recorders else None
+        if recorder is not None:
+            recorder.local.paused = max(0, getattr(recorder.local, "paused", 0) - 1)
 
 
 def note_read(path) -> None:

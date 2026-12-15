@@ -1,6 +1,8 @@
 """Lean contract tests for the content-addressed export cache (hit/restore, invalidation, fail-closed)."""
 from __future__ import annotations
 
+import contextlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -275,6 +277,52 @@ def _make_kache_shim(shim_dir: Path, name: str, launcher: Path, compiler: Path) 
     return _write_exec(shim_dir / name, text)
 
 
+_TEST_AUDIT_RECORDER: list = [None]
+_TEST_AUDIT_HOOK_INSTALLED = False
+
+
+def _ensure_test_audit_hook() -> None:
+    global _TEST_AUDIT_HOOK_INSTALLED
+    if not _TEST_AUDIT_HOOK_INSTALLED:
+        def _dispatch(event, args):
+            recorder = _TEST_AUDIT_RECORDER[0]
+            if recorder is not None:
+                recorder.hook(event, args)
+        sys.addaudithook(_dispatch)
+        _TEST_AUDIT_HOOK_INSTALLED = True
+
+
+@contextlib.contextmanager
+def _armed_recorder(cache, recorder):
+    """Arm a real CPython audit hook + stat/environ patches for ``recorder`` and restore cleanly on exit."""
+    _ensure_test_audit_hook()
+    environ_type = type(os.environ)
+    orig_stat = os.stat
+    orig_lstat = os.lstat
+    orig_getitem = environ_type.__getitem__
+    orig_contains = environ_type.__contains__
+    orig_setitem = environ_type.__setitem__
+    orig_delitem = environ_type.__delitem__
+    prev_active = cache.ACTIVE
+    cache.ACTIVE = recorder
+    recorder._patch_environment()
+    recorder._patch_stat()
+    recorder.active = True
+    _TEST_AUDIT_RECORDER[0] = recorder
+    try:
+        yield recorder
+    finally:
+        _TEST_AUDIT_RECORDER[0] = None
+        recorder.active = False
+        cache.ACTIVE = prev_active
+        os.stat = orig_stat
+        os.lstat = orig_lstat
+        environ_type.__getitem__ = orig_getitem
+        environ_type.__contains__ = orig_contains
+        environ_type.__setitem__ = orig_setitem
+        environ_type.__delitem__ = orig_delitem
+
+
 def test_resolve_compiler_shim_strict_contract_and_paused_read(tmp_path, monkeypatch):
     lib_dir = str(ROOT / "python/tools/lib")
     if lib_dir not in sys.path:
@@ -289,12 +337,13 @@ def test_resolve_compiler_shim_strict_contract_and_paused_read(tmp_path, monkeyp
     shim_cc = _make_kache_shim(shim_dir, "cc", launcher, real_cc)
     monkeypatch.setenv("CUTEAFD_KACHE_SHIM_DIR", str(shim_dir))
 
-    # Active recorder with audit hook must stay completely clean when resolving a valid shim.
+    # Active recorder with a real audit hook + stat/environ patches must stay completely clean
+    # when resolving a valid shim (classified as foreign, just like /wip/.../compiler-cache/bin).
     build = tmp_path / "wip/native"
     build.mkdir(parents=True)
-    recorder = cache.Recorder(cache.Roots(tmp_path / "repo", build))
-    recorder.active = True
-    monkeypatch.setattr(cache, "ACTIVE", recorder)
+    roots = cache.Roots(tmp_path / "repo", build)
+    roots.temporary = ()
+    recorder = cache.Recorder(roots)
     seen_reads: list[str] = []
     orig_note_read = recorder.note_read
 
@@ -303,9 +352,17 @@ def test_resolve_compiler_shim_strict_contract_and_paused_read(tmp_path, monkeyp
         return orig_note_read(path)
 
     monkeypatch.setattr(recorder, "note_read", spy_note_read)
-    assert cache.resolve_compiler_shim(str(shim_cxx)) == str(real_cxx.resolve())
-    assert cache.resolve_compiler_shim(str(shim_cc)) == str(real_cc.resolve())
-    assert not seen_reads and not recorder.unknown and not recorder.checks and not recorder.temp_read
+    with _armed_recorder(cache, recorder):
+        assert cache.resolve_compiler_shim(str(shim_cxx)) == str(real_cxx.resolve())
+        assert cache.resolve_compiler_shim(str(shim_cc)) == str(real_cc.resolve())
+        assert not seen_reads and not recorder.unknown and not recorder.checks and not recorder.temp_read
+
+        # Control: prove the armed audit hook and stat patch genuinely catch an unmuted read/stat.
+        assert shim_cxx.read_text().startswith("#!/bin/sh\n")
+        assert os.path.isfile(launcher)
+        assert f"read:{shim_cxx.resolve()}" in recorder.unknown
+        assert "stat|src:scripts/build/compiler-cache.sh" in recorder.checks
+        assert any(os.path.realpath(path) == str(shim_cxx.resolve()) for path in seen_reads)
 
     # Reject tampered/non-passthrough shims fail-closed.
     bad_cases = [
@@ -475,3 +532,336 @@ def test_compiler_shim_invocation_cache_hit_sharing_and_invalidation(tmp_path):
         assert ev == "hit", detail
         (ev, detail), _ = run_link("c++", None)
         assert ev == "hit", detail
+
+
+def test_resolve_compiler_shim_and_spawn_thread_local_muting(tmp_path):
+    """4 worker threads spawning/resolving through a real kache shim never drop a concurrent reader's 3,000 reads."""
+    source = tmp_path / "repo"
+    build = tmp_path / "wip/native"
+    build.mkdir(parents=True)
+    launcher = _write_exec(source / "scripts/build/compiler-cache.sh", "#!/bin/sh\nexec \"$@\"\n")
+    real_cxx = _write_exec(source / "tools/bin/g++", "#!/bin/sh\nexit 0\n")
+    dummy_src = source / "dummy.cc"
+    dummy_src.write_text("int f() { return 0; }\n")
+    shim_dir = tmp_path / "wip/compiler-cache/bin/c593622f25622ecc"
+    shim_cxx = _make_kache_shim(shim_dir, "c++", launcher, real_cxx)
+
+    file_count = 3000
+    inputs_dir = source / "inputs"
+    inputs_dir.mkdir(parents=True)
+    for i in range(file_count):
+        (inputs_dir / f"f{i:04d}.txt").write_text(f"payload-{i}\n")
+
+    probe = tmp_path / "thread_probe.py"
+    probe.write_text(
+        "import json, os, subprocess, sys, threading\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(ROOT / 'python/tools/lib')!r})\n"
+        "import _export_cache as cache\n"
+        "source, build, shim_cxx, real_cxx, dummy_src, n_files = (\n"
+        "    Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6])\n"
+        ")\n"
+        "roots = cache.Roots(source, build)\n"
+        "roots.temporary = ()\n"
+        "recorder = cache.Recorder(roots).install()\n"
+        "barrier = threading.Barrier(5)\n"
+        "done = threading.Event()\n"
+        "errors = []\n"
+        "spawns = [0, 0, 0, 0]\n"
+        "directs = [0, 0, 0, 0]\n"
+        "def worker(idx):\n"
+        "    try:\n"
+        "        barrier.wait()\n"
+        "        while not done.is_set() or spawns[idx] < 5:\n"
+        "            subprocess.run([shim_cxx, '-c', dummy_src], check=True)\n"
+        "            spawns[idx] += 1\n"
+        "            resolved = cache.resolve_compiler_shim(shim_cxx)\n"
+        "            if resolved != real_cxx:\n"
+        "                raise AssertionError(f'unexpected shim target: {resolved!r} != {real_cxx!r}')\n"
+        "            directs[idx] += 1\n"
+        "    except BaseException as exc:\n"
+        "        errors.append(f'worker-{idx}:{type(exc).__name__}:{exc}')\n"
+        "def reader():\n"
+        "    try:\n"
+        "        barrier.wait()\n"
+        "        inputs = source / 'inputs'\n"
+        "        for i in range(n_files):\n"
+        "            with open(inputs / f'f{i:04d}.txt', 'r') as fh:\n"
+        "                fh.read()\n"
+        "    except BaseException as exc:\n"
+        "        errors.append(f'reader:{type(exc).__name__}:{exc}')\n"
+        "    finally:\n"
+        "        done.set()\n"
+        "threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]\n"
+        "threads.append(threading.Thread(target=reader))\n"
+        "for t in threads:\n"
+        "    t.start()\n"
+        "for t in threads:\n"
+        "    t.join()\n"
+        "recorder.active = False\n"
+        "missing = [i for i in range(n_files) if f'file|src:inputs/f{i:04d}.txt' not in recorder.checks]\n"
+        "print(json.dumps({\n"
+        "    'errors': errors,\n"
+        "    'missing': len(missing),\n"
+        "    'unknown': sorted(recorder.unknown),\n"
+        "    'has_compiler': 'file|src:tools/bin/g++' in recorder.checks,\n"
+        "    'spawns': spawns,\n"
+        "    'directs': directs,\n"
+        "}))\n"
+    )
+    env = dict(minimal_env())
+    env["CUTEAFD_KACHE_SHIM_DIR"] = str(shim_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    res = subprocess.run(
+        [sys.executable, str(probe), str(source), str(build), str(shim_cxx), str(real_cxx.resolve()),
+         str(dummy_src), str(file_count)],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    summary = json.loads(res.stdout.strip().splitlines()[-1])
+    assert summary["errors"] == [], summary
+    assert summary["missing"] == 0, f"lost {summary['missing']}/{file_count} concurrent reads: {summary}"
+    assert summary["unknown"] == [], summary
+    assert summary["has_compiler"] is True, summary
+    assert all(count >= 5 for count in summary["spawns"]), summary
+    assert all(count >= 5 for count in summary["directs"]), summary
+
+
+def test_note_compiler_executable_env_os_environ_and_bytes_path(tmp_path, monkeypatch):
+    """Recorder._note_compiler_executable handles env=os.environ, missing PATH, env=os.environb, and bytes dicts."""
+    lib_dir = str(ROOT / "python/tools/lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import _export_cache as cache
+
+    source = tmp_path / "source"
+    for name in (
+        "scripts/build/export-cache.py",
+        "python/tools/lib/_export_cache.py",
+        "python/tools/lib/export_cache_site/sitecustomize.py",
+    ):
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / name, source / name)
+
+    bin_dir = source / "tools/bin"
+    fake_cxx = _write_exec(
+        bin_dir / "c++",
+        "#!/bin/sh\n"
+        "out=\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n"
+        "  shift\n"
+        "done\n"
+        "printf 'ok-env' > \"$out\"\n",
+    )
+    build = tmp_path / "build"
+    build.mkdir()
+
+    # 1. Direct note_child() with real os.environ (str-only mapping) must not raise TypeError.
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    roots = cache.Roots(source, build)
+    roots.temporary = ()
+    rec_str = cache.Recorder(roots)
+    rec_str.note_child("c++", ["c++", "-c", "bridge.cc"], os.environ)
+    assert not rec_str.unknown
+    assert "file|src:tools/bin/c++" in rec_str.checks
+
+    # 2. Direct note_child() with bytes-keyed dict and with os.environb.
+    rec_bytes = cache.Recorder(roots)
+    rec_bytes.note_child("c++", ["c++", "-c", "bridge.cc"], {b"PATH": os.fsencode(str(bin_dir))})
+    assert not rec_bytes.unknown
+    assert "file|src:tools/bin/c++" in rec_bytes.checks
+
+    rec_envb = cache.Recorder(roots)
+    rec_envb.note_child("c++", ["c++", "-c", "bridge.cc"], os.environb)
+    assert not rec_envb.unknown
+    assert "file|src:tools/bin/c++" in rec_envb.checks
+
+    # 3. Direct note_child() with os.environ when PATH is absent falls back cleanly without TypeError.
+    monkeypatch.delenv("PATH", raising=False)
+    rec_nopath = cache.Recorder(roots)
+    rec_nopath.note_child("c++", ["c++", "-c", "bridge.cc"], os.environ)
+    assert not rec_nopath.unknown
+
+    # 4. End-to-end export-cache.py run spawning a bare compiler with env=os.environ stays cacheable (miss -> hit).
+    exporter = source / "python/tools/aot/export_os_environ.py"
+    exporter.parent.mkdir(parents=True, exist_ok=True)
+    exporter.write_text(
+        "import argparse, os, subprocess\n"
+        "from pathlib import Path\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--output-dir', type=Path, required=True)\n"
+        "a = p.parse_args()\n"
+        "a.output_dir.mkdir(parents=True, exist_ok=True)\n"
+        "src = a.output_dir / 'bridge.cc'\n"
+        "src.write_text('int ok() { return 1; }\\n')\n"
+        "subprocess.run(['c++', '-shared', str(src), '-o', str(a.output_dir / 'libout.so')], env=os.environ, check=True)\n"
+    )
+    store = tmp_path / "store"
+    stats = tmp_path / "stats.jsonl"
+    env = {
+        key: value
+        for key, value in minimal_env().items()
+        if not key.startswith(("CUTEAFD_", "B12X_", "TRITON_", "CUTE_"))
+    }
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    env.update({
+        "CUTEAFD_EXPORT_CACHE": str(store),
+        "CUTEAFD_EXPORT_IMAGE_ID": "sha256:" + "0" * 64,
+        "CUTEAFD_EXPORT_CACHE_STATS": str(stats),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    })
+
+    def run_once():
+        out = build / "out_env"
+        if out.exists():
+            shutil.rmtree(out)
+        res = subprocess.run(
+            [
+                sys.executable, str(source / "scripts/build/export-cache.py"),
+                "run", "--build-dir", str(build), "--",
+                sys.executable, str(exporter), "--output-dir", str(out),
+            ],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        events = re.findall(r"^export cache ([a-z-]+): (.*)$", res.stdout, re.M)
+        return events[-1], (out / "libout.so").read_bytes()
+
+    (ev, detail), data = run_once()
+    assert ev == "miss" and data == b"ok-env", detail
+    (ev, detail), data = run_once()
+    assert ev == "hit" and data == b"ok-env", detail
+    assert fake_cxx.is_file()
+
+
+def test_normalize_cxx_keeps_clang_and_clangxx_distinct(tmp_path, monkeypatch):
+    """Symlinked clang and clang++ pointing to the same binary must keep distinct invocation cache keys."""
+    spec = importlib.util.spec_from_file_location("_test_export_cache_cli", ROOT / "scripts/build/export-cache.py")
+    export_cache_cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(export_cache_cli)
+
+    source = tmp_path / "source"
+    for name in (
+        "scripts/build/export-cache.py",
+        "python/tools/lib/_export_cache.py",
+        "python/tools/lib/export_cache_site/sitecustomize.py",
+    ):
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / name, source / name)
+    launcher = _write_exec(source / "scripts/build/compiler-cache.sh", "#!/bin/sh\nexec \"$@\"\n")
+
+    # Multi-call clang binary: driver mode depends on argv[0] (*++* => C++ / libstdc++ vs C).
+    clang_bin = _write_exec(
+        source / "tools/llvm/bin/clang-23",
+        "#!/bin/sh\n"
+        "mode=cc\n"
+        "case \"$(basename \"$0\")\" in *++*) mode=cxx ;; esac\n"
+        "out=\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n"
+        "  shift\n"
+        "done\n"
+        "printf '%s' \"$mode\" > \"$out\"\n",
+    )
+    bin_dir = source / "tools/bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    clang_link = bin_dir / "clang"
+    clangxx_link = bin_dir / "clang++"
+    cxx_link = bin_dir / "c++"
+    clang_link.symlink_to(clang_bin)
+    clangxx_link.symlink_to(clang_bin)
+    cxx_link.symlink_to(clangxx_link)
+
+    # Distinct GCC-style C++ binary + symlink + kache shim must still collapse to one shared key.
+    gcc_cxx_bin = _write_exec(source / "tools/gcc/bin/g++-15", "#!/bin/sh\nexit 0\n")
+    gxx_link = bin_dir / "g++"
+    gxx_link.symlink_to(gcc_cxx_bin)
+    shim_dir = tmp_path / "wip/compiler-cache/bin/abcdef0123456789"
+    shim_cxx = _make_kache_shim(shim_dir, "c++", launcher, gcc_cxx_bin)
+
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    monkeypatch.setenv("CUTEAFD_KACHE_SHIM_DIR", str(shim_dir))
+    build = tmp_path / "build"
+    build.mkdir()
+    roots = export_cache_cli.cache.Roots(source, build)
+
+    norm_bare_clang = export_cache_cli._normalize_cxx("clang")
+    norm_bare_clangxx = export_cache_cli._normalize_cxx("clang++")
+    norm_abs_clang = export_cache_cli._normalize_cxx(str(clang_link))
+    norm_abs_clangxx = export_cache_cli._normalize_cxx(str(clangxx_link))
+    norm_bare_cxx_to_clangxx = export_cache_cli._normalize_cxx("c++")
+
+    assert norm_bare_clang != norm_bare_clangxx
+    assert norm_abs_clang != norm_abs_clangxx
+    assert norm_bare_clang == norm_abs_clang
+    assert norm_bare_clangxx == norm_abs_clangxx == norm_bare_cxx_to_clangxx
+    assert export_cache_cli.normalized("--cxx=clang", roots) != export_cache_cli.normalized("--cxx=clang++", roots)
+    assert export_cache_cli.normalized("clang", roots, previous="--cxx") != export_cache_cli.normalized(
+        "clang++", roots, previous="--cxx"
+    )
+
+    # GCC-style g++ / absolute g++ / kache shim still share the exact canonical path key.
+    expected_gcc = str(gcc_cxx_bin.resolve())
+    assert export_cache_cli._normalize_cxx("g++") == expected_gcc
+    assert export_cache_cli._normalize_cxx(str(gxx_link)) == expected_gcc
+    assert export_cache_cli._normalize_cxx(str(shim_cxx)) == expected_gcc
+
+    # End-to-end: running export-cache.py with --cxx clang then --cxx clang++ must miss (not falsely hit).
+    exporter = source / "python/tools/aot/export_clang_mode.py"
+    exporter.parent.mkdir(parents=True, exist_ok=True)
+    exporter.write_text(
+        "import argparse, subprocess\n"
+        "from pathlib import Path\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--output-dir', type=Path, required=True)\n"
+        "p.add_argument('--cxx', required=True)\n"
+        "a = p.parse_args()\n"
+        "a.output_dir.mkdir(parents=True, exist_ok=True)\n"
+        "src = a.output_dir / 'bridge.cc'\n"
+        "src.write_text('int ok() { return 1; }\\n')\n"
+        "subprocess.run([a.cxx, '-shared', str(src), '-o', str(a.output_dir / 'libout.so')], check=True)\n"
+    )
+    store = tmp_path / "store"
+    stats = tmp_path / "stats.jsonl"
+    env = {
+        key: value
+        for key, value in minimal_env().items()
+        if not key.startswith(("CUTEAFD_", "B12X_", "TRITON_", "CUTE_"))
+    }
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    env.update({
+        "CUTEAFD_EXPORT_CACHE": str(store),
+        "CUTEAFD_EXPORT_IMAGE_ID": "sha256:" + "0" * 64,
+        "CUTEAFD_EXPORT_CACHE_STATS": str(stats),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    })
+
+    def run_cxx(cxx_arg: str):
+        out = build / "out_clang"
+        if out.exists():
+            shutil.rmtree(out)
+        res = subprocess.run(
+            [
+                sys.executable, str(source / "scripts/build/export-cache.py"),
+                "run", "--build-dir", str(build), "--",
+                sys.executable, str(exporter), "--output-dir", str(out), "--cxx", cxx_arg,
+            ],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        events = re.findall(r"^export cache ([a-z-]+): (.*)$", res.stdout, re.M)
+        return events[-1], (out / "libout.so").read_bytes()
+
+    (ev, detail), data = run_cxx("clang")
+    assert ev == "miss" and data == b"cc", detail
+    (ev, detail), data = run_cxx("clang")
+    assert ev == "hit" and data == b"cc", detail
+    (ev, detail), data = run_cxx("clang++")
+    assert ev == "miss" and data == b"cxx", detail
+    (ev, detail), data = run_cxx("clang++")
+    assert ev == "hit" and data == b"cxx", detail
+    (ev, detail), data = run_cxx(str(clangxx_link))
+    assert ev == "hit" and data == b"cxx", detail
+    (ev, detail), data = run_cxx(str(clang_link))
+    assert ev == "hit" and data == b"cc", detail
