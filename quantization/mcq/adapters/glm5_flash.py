@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import shutil
 from types import SimpleNamespace
 
 import torch
@@ -37,8 +36,10 @@ KDA, MLA = "linear_attention", "deepseek_sparse_attention"
 MTP_NATIVE = ("enorm", "hnorm", "eh_proj")     # the MTP input envelope: read by the head unit, never quantized
 GROUP_SIZE = 16                                # experts per read unit: orchestration, not numerics
 CHUNK_ROWS = 2048
+QUERY_BLOCK = 2048                             # sparse-attention queries per vendor call on a longer record
 PROBE_TOKENS = 256
 PROBES = 6
+WITNESS_BUDGETS = 4                            # the long probe's length, in indexer budgets (index_topk)
 REFERENCE_BAR = 1e-4
 ASSETS = ("LICENSE", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
           "generation_config.json", "processor_config.json")
@@ -70,6 +71,14 @@ def _joined_windows(records, cutoff):
     return None
 
 
+def _fresh(value):
+    """``value`` contiguous in its own aligned allocation, as a record store hands it back: the Hessian accumulator
+    picks its kernel by layout and alignment."""
+    if value.is_contiguous() and value.data_ptr() % 256 == 0:
+        return value
+    return value.clone(memory_format=torch.contiguous_format)
+
+
 class _LeaseSource(flash.GlmFlashBF16Source):
     """The fork's block materialization, reading one lease's tensors instead of shards."""
 
@@ -85,6 +94,31 @@ class _LeaseSource(flash.GlmFlashBF16Source):
 
     def close(self):
         pass
+
+
+def _o_input(block, x, position_ids):
+    """The rows that enter ``o_proj`` for one record's normalized attention input ``x``: the vendor's own attention,
+    stopped there.
+
+    Linear attention runs over the whole record. Sparse attention takes a record of more than QUERY_BLOCK tokens
+    QUERY_BLOCK queries at a time through the vendor's own cache, as its chunked prefill does: each block's queries see
+    every earlier key and the indexer pools of the whole prefix, so the selection is the vendor's over the whole
+    record, and no [queries, heads, pools] score tensor or [queries, keys] mask is built for a whole document (36K
+    tokens: 43 GB of scores). A record of at most QUERY_BLOCK tokens is one vendor call."""
+    attention, length = block.self_attn, x.shape[1]
+    context = flash.prepare_context(x, position_ids=position_ids)
+    if block.block_type == KDA or length <= QUERY_BLOCK:
+        return flash.capture_linear_input(attention.o_proj, flash.attention_forward, block, x, context)
+    if attention.indexer is None or QUERY_BLOCK % attention.indexer.index_kpool:
+        raise ValueError("query blocks need a layer with its own indexer and whole pools per block")
+    from transformers.cache_utils import DynamicCache
+    cache, rows = DynamicCache(config=attention.config), []
+    for start in range(0, length, QUERY_BLOCK):
+        part = slice(start, start + QUERY_BLOCK)
+        rows.append(flash.capture_linear_input(
+            attention.o_proj, attention, x[:, part], attention_mask=context["attention_mask"][:, part],
+            past_key_values=cache))
+    return torch.cat(rows, dim=1)
 
 
 class _Workspace:
@@ -157,8 +191,14 @@ class Adapter:
     chat = CHAT
     original_core_dtype = ORIGINAL_CORE_DTYPE
     reference_bar = REFERENCE_BAR
-    whole_documents = False             # windowed calibration only (see _template.Adapter.whole_documents)
-    split_inputs = None                 # undeclared: FITQ rotation stays 128 (see _template.Adapter.split_inputs)
+    # Whole documents: linear attention over the whole record, the indexer's selection in query blocks (``_o_input``).
+    whole_documents = True
+    # The matrices whose input a tensor-parallel split would divide: attention heads into ``o_proj``, the inner axis of
+    # every MLP and expert into ``down_proj`` (cuteafd-loader families/glm5_flash/core.rs ``split``: ``CoreSplit::Input``;
+    # the Spark expert worlds for the routed one). They keep the 128 rotation per shard, the MTP layer's included, whether
+    # or not the engine runs it. Every other input is whole on each GPU and rotates over its largest power of two: 4,096
+    # for the hidden width, 512 for ``q_b_proj`` (1,536).
+    split_inputs = (r".*\.self_attn\.o_proj", r".*\.mlp\.(shared_experts\.|experts\.\d+\.)?down_proj")
 
     @property
     def numeric_files(self):
@@ -223,10 +263,7 @@ class Adapter:
 
     def _core_leaves(self, index):
         """A layer's quantized core projections, in the order they are captured and sealed."""
-        attention = (("q_proj", "k_proj", "v_proj", "o_proj") if self._kind(index) == KDA
-                     else ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "o_proj"))
-        mlp = "mlp.shared_experts." if self._sparse(index) else "mlp."
-        return [*("self_attn." + leaf for leaf in attention), *(mlp + part for part in PARTS)]
+        return [leaf for leaves in self._taps(index).values() for leaf in leaves]
 
     def _layer_prefix(self, index):
         return f"{PREFIX}layers.{index}."
@@ -339,17 +376,18 @@ class Adapter:
         """Peak owners by name, from geometry: device bytes of a routed layer and local disk bytes."""
         tokens, width, streams = self.tokens("embed"), self.width, self.config["hc_mult"]
         intermediate = self.config["moe_intermediate_size"]
-        widest = max((module.in_features for unit in self._units for module in self.modules(unit)
-                      if not module.expert and module.name != "lm_head"), default=width)
         edge = tokens * streams * width * 2
-        attention, o_input, mlp = tokens * width * 2, tokens * widest * 2, 2 * tokens * width * 2
         chunk = CHUNK_ROWS * (width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 2 + 4))
-        trellis = 2 * 4 * width * intermediate + 4 * 8 * width * width
+        # One lockstep encode: at most 16 matrices' rotated weight, reconstruction and product cache, Hessian and factor.
+        batch = 16 * (3 * 4 * width * intermediate + 2 * 4 * width * width)
         device = dict(input_bank=tokens * width * 2, output_sum=tokens * width * 4,
                       routes=tokens * 2 * 8 * (4 + 8 + 8 + 8 + 4 + 4),
-                      weights=workers * GROUP_SIZE * 3 * width * intermediate * 2,
-                      hessians=workers * width * width * 16, workspace=(workers + 1) * chunk + workers * trellis)
-        disk = dict(edge=2 * edge, scratch=max(attention + o_input, o_input + mlp))
+                      # per worker two groups' source weights and two stages' Hessians (``encode.fit_groups``)
+                      weights=2 * workers * GROUP_SIZE * 3 * width * intermediate * 2,
+                      hessians=2 * workers * GROUP_SIZE * width * width * 4,
+                      workspace=(workers + 1) * chunk + workers * batch)
+        # The attention output and the MLP input of every record; the core Hessians are fed during the forward.
+        disk = dict(edge=2 * edge, scratch=2 * tokens * width * 2)
         return dict(device=device, disk=disk)
 
     # Reading.
@@ -418,8 +456,30 @@ class Adapter:
 
     # Calibration, in causal order.
     def _mlp(self, block):
+        """The MLP whose core projections are quantized: the shared experts of a routed layer, else the dense MLP."""
         index = block.layer_idx
-        return (block.mlp.shared_experts, "mlp.shared_experts.") if self._sparse(index) else (block.mlp, "mlp.")
+        return block.mlp.shared_experts if self._sparse(index) else block.mlp
+
+    def _taps(self, index):
+        """A layer's core projections by the input they share, in capture (and sealing) order."""
+        mlp = "mlp.shared_experts." if self._sparse(index) else "mlp."
+        attention = (dict(x=("q_proj", "k_proj", "v_proj"), o=("o_proj",)) if self._kind(index) == KDA else
+                     dict(x=("q_a_proj", "kv_a_proj_with_mqa"), q_b=("q_b_proj",), o=("o_proj",)))
+        return {**{tap: tuple("self_attn." + leaf for leaf in leaves) for tap, leaves in attention.items()},
+                "normalized": (mlp + "gate_proj", mlp + "up_proj"), "down": (mlp + "down_proj",)}
+
+    def _inputs(self, block, state):
+        """One record's core inputs by tap (``_taps``), in causal order, and its attention output."""
+        attention = block.self_attn
+        x = flash.attention_inputs(block, state["hidden"])
+        seen = dict(x=x)
+        if block.block_type == MLA:
+            seen["q_b"] = attention.q_a_layernorm(attention.q_a_proj(x))
+        seen["o"] = _o_input(block, x, state.get("position_ids"))
+        seen["attention"] = attention.o_proj(seen["o"])
+        seen["normalized"] = flash.attention_finish(block, state["hidden"], seen["attention"])[1]
+        seen["down"] = flash.shared_down_input(self._mlp(block), seen["normalized"])
+        return seen
 
     def stages(self, module, context):
         unit, device = context.unit, context.device
@@ -431,50 +491,36 @@ class Adapter:
                 rows=lambda: (module.norm(record["hidden"].mean(2)) for _, record in context.edge("hidden")))
             return
         block, prefix = module, self._layer_prefix(self._index(unit))
-        attention = block.self_attn
-
-        def capture(leaves, rows):
-            weights = {prefix + leaf: flash.module(block, leaf).weight for leaf in leaves}
-            return calibrate.Capture(modules=weights, rows=rows, widths=self.core_widths)
-
-        def rows(store, key, transform=lambda value: value):
-            return lambda: (transform(record[key]) for _, record in store.records(key, device=device))
-
-        def drop(store):
-            shutil.rmtree(store.directory)
-
-        inputs = context.scratch("attention")
+        captures = {tap: {prefix + leaf: flash.module(block, leaf).weight for leaf in leaves}
+                    for tap, leaves in self._taps(block.layer_idx).items()}
+        mlp = context.state["mlp"] = context.scratch("mlp")
+        # Only what the routed phase and ``finish`` read again is kept: the attention output (not the mHC streams it
+        # expands to, four times the bytes) and the MLP input.
+        kept = ("attention", "normalized")
+        if context.hessian is not None:
+            # An encoding pass feeds each core Hessian during its one forward, one add per record in corpus order.
+            hessians = {tap: context.hessian(next(iter(weights.values())).shape[1]) for tap, weights in captures.items()}
+            with calibrate.HessianFeed(hessians, device) as feed:
+                for _, state in context.edge():
+                    seen = self._inputs(block, state)
+                    feed.add({tap: _fresh(seen[tap]) for tap in hessians})
+                    mlp.append({key: seen[key] for key in kept})
+                    del seen, state
+            mlp.complete()
+            for tap, weights in captures.items():
+                yield calibrate.Capture(modules=weights, widths=self.core_widths, hessian=hessians.pop(tap))
+            return
         for _, state in context.edge():
-            inputs.append(dict(x=flash.attention_inputs(block, state["hidden"]),
-                               **{key: value for key, value in state.items() if key == "position_ids"}))
-        inputs.complete()
-        if block.block_type == KDA:
-            yield capture(["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], rows(inputs, "x"))
-        else:
-            yield capture(["self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa"], rows(inputs, "x"))
-            yield capture(["self_attn.q_b_proj"],
-                          rows(inputs, "x", lambda x: attention.q_a_layernorm(attention.q_a_proj(x))))
-        o_input = context.scratch("o-input")
-        for _, state in inputs.records(device=device):
-            positions = flash.prepare_context(state["x"], position_ids=state.get("position_ids"))
-            o_input.append(dict(x=flash.capture_linear_input(
-                attention.o_proj, flash.attention_forward, block, state["x"], positions)))
-        o_input.complete()
-        drop(inputs)
-        yield capture(["self_attn.o_proj"], rows(o_input, "x"))
-        # Keep the attention output, not the mHC residual streams it expands to (four times the
-        # bytes): ``finish`` expands it again from the input boundary with the same native leaves.
-        mlp_input = context.scratch("mlp")
-        for (_, state), (_, o) in zip(context.edge("hidden"), o_input.records("x", device=device), strict=True):
-            output = attention.o_proj(o["x"])
-            mlp_input.append(dict(attention=output, normalized=flash.attention_finish(block, state["hidden"], output)[1]))
-        mlp_input.complete()
-        drop(o_input)
-        shared, leaf = self._mlp(block)
-        yield capture([leaf + "gate_proj", leaf + "up_proj"], rows(mlp_input, "normalized"))
-        yield capture([leaf + "down_proj"],
-                      rows(mlp_input, "normalized", lambda x: flash.shared_down_input(shared, x)))
-        context.state["mlp"] = mlp_input
+            seen = self._inputs(block, state)
+            mlp.append({key: seen[key] for key in kept})
+            del seen, state
+        mlp.complete()
+
+        def rows(tap):
+            # Verification: the few held-out records' inputs, computed again when they are asked for.
+            return lambda: (self._inputs(block, state)[tap] for _, state in context.edge())
+        for tap, weights in captures.items():
+            yield calibrate.Capture(modules=weights, rows=rows(tap), widths=self.core_widths)
 
     def expert_groups(self, unit):
         if not unit.startswith("layer-") or not self._sparse(self._index(unit)):
@@ -516,7 +562,7 @@ class Adapter:
                 yield dict(hidden=module.eh_proj(envelope), position_ids=aligned["position_ids"])
             return
         block = module
-        shared, _ = self._mlp(block)
+        shared = self._mlp(block)
         offset = 0
         for (_, state), (_, kept) in zip(context.edge("hidden"), context.state["mlp"].records(device=device),
                                          strict=True):
@@ -555,7 +601,8 @@ class Adapter:
 
     # Reference-forward preflight and held-out probes.
     def probes(self, records):
-        """Real held-out prompt tails; one is long enough for DSA to select a sparse subset."""
+        """Real held-out prompt tails; one is past the DSA budget, up to WITNESS_BUDGETS times, so that the indexer
+        drops most earlier pools and the query blocks are held to the vendor's one-call forward (``reference``)."""
         cutoff = self.config["index_topk"] + self.config["index_kpool"]
         rows = [torch.tensor(record["input_ids"][-PROBE_TOKENS:]) for record in records[:PROBES]]
         witness = next((record["input_ids"] for record in records if len(record["input_ids"]) >= cutoff), None)
@@ -563,7 +610,7 @@ class Adapter:
             witness = _joined_windows(records, cutoff)
         if witness is None:
             raise ValueError(f"no held-out record reaches the {cutoff}-token DSA witness length")
-        return [*rows, torch.tensor(witness[-cutoff:])]
+        return [*rows, torch.tensor(witness[-max(cutoff, WITNESS_BUDGETS * self.config["index_topk"]):])]
 
     def preflight_units(self):
         """The shortest causal prefix that reaches every block kind, then the head and MTP."""

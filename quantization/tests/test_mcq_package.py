@@ -903,10 +903,12 @@ def test_whole_documents_need_an_adapter_that_declares_them(tmp_path):
     tiny.write_recipe(recipe, tmp_path, tmp_path / "out")
     loaded = cli.Recipe.load(recipe)
     assert loaded.long_context == "full" and loaded.identity()["long_context"] == "full"
+    undeclared = SimpleNamespace(whole_documents=False)
     with pytest.raises(ValueError, match="adapter glm5_flash does not declare whole-document calibration"):
-        cli.long_context_mode(loaded, glm5_flash.Adapter)
+        cli.long_context_mode(loaded, undeclared)
     from dataclasses import replace
-    assert cli.long_context_mode(replace(loaded, long_context="windowed"), glm5_flash.Adapter) == "windowed"
+    assert cli.long_context_mode(replace(loaded, long_context="windowed"), undeclared) == "windowed"
+    assert cli.long_context_mode(loaded, glm5_flash.Adapter) == "full"
     recipe.write_text('long_context = "whole"\n' + recipe.read_text())
     with pytest.raises(ValueError, match="long_context is one of full, windowed"):
         cli.Recipe.load(recipe)

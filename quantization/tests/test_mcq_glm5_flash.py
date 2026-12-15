@@ -199,6 +199,101 @@ def test_every_boundary_is_the_source_forward_whatever_the_outputs(snapshot, tmp
             assert all(torch.equal(ours[key], theirs[key]) for key in ours)
 
 
+def test_sparse_attention_in_query_blocks_is_the_vendor_one_call_attention(snapshot, monkeypatch):
+    """A whole document's queries run in blocks through the vendor's cache: every pool the indexer may choose has the
+    same score as in one call over the record, so the same pools are chosen. Only pools that tie at the cut (the
+    vendor's relu makes exact zeros) may differ: ``topk`` promises no order for them."""
+    from types import SimpleNamespace
+    source = sourcing.SnapshotSource(snapshot)
+    adapter = glm5_flash.Adapter(source, [])
+    generator = torch.Generator().manual_seed(861)
+    topk, calls = torch.Tensor.topk, []
+
+    def recorded(scores, k, *args, **kwargs):
+        result = topk(scores, k, *args, **kwargs)
+        calls.append((scores[0].clone(), k, result.indices[0]))
+        return result
+
+    def attention(block, x, size):
+        """The ``o_proj`` input, and per query its selectable pools' scores and the chosen ones."""
+        calls.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(glm5_flash, "QUERY_BLOCK", size)
+            patch.setattr(torch.Tensor, "topk", recorded)
+            rows = glm5_flash._o_input(block, x, None)
+        low, queries = torch.finfo(torch.float32).min, []
+        for scores, k, indices in calls:
+            for row, chosen in zip(scores, indices):
+                valid = row > low
+                queries.append((row[valid], k, {int(i) for i in chosen if valid[i]}))
+        return rows[0], queries, [len(scores) for scores, _, _ in calls]
+
+    dropped = 0
+    for unit in ("layer-03", "layer-05"):                       # a target layer, and the MTP decoder
+        with source.open(adapter.read_plan(unit)[:1], snapshot.parent / f"blocks-{unit}") as prefetcher:
+            lease = prefetcher.take(f"{unit}/core")
+            block = adapter.build(unit, lease.tensors, SimpleNamespace(device=torch.device("cpu")))
+            lease.release()
+        for length in (61, 64, 33):                             # with and without an incomplete last pool
+            x = torch.randn(1, length, tiny.WIDTH, generator=generator).to(torch.bfloat16)
+            expected, whole, _ = attention(block, x, length)
+            rows, blocked, sizes = attention(block, x, 16)
+            assert sizes == [16] * (length // 16) + [length % 16] * bool(length % 16)
+            same = []
+            for (scores, k, chosen), (other, other_k, other_chosen) in zip(whole, blocked, strict=True):
+                assert torch.equal(other, scores)
+                ranked = scores.sort(descending=True).values
+                tied = len(ranked) > k and bool(ranked[k - 1] == ranked[k])
+                assert k == other_k and (chosen == other_chosen or tied)
+                same.append(chosen == other_chosen)
+                dropped += len(scores) > k
+            same = torch.tensor(same)
+            assert same.float().mean() > 0.9 and preflight.nmse(rows[same], expected[same]) < 1e-4
+    assert dropped > 100                                        # a real selection, not every pool
+    with monkeypatch.context() as patch:
+        patch.setattr("transformers.cache_utils.DynamicCache", None)
+        glm5_flash._o_input(block, x, None)                     # 33 tokens, a block of 2,048: no cache, one call
+
+
+def test_a_fed_capture_is_the_hessian_of_its_rows(snapshot, tmp_path, monkeypatch):
+    """The encoding pass feeds each core Hessian during its one forward; verification asks the same stages for rows.
+    Both give the same Hessian bytes for every core projection of a linear, a sparse and the MTP layer."""
+    stub_fork(monkeypatch)
+    monkeypatch.setattr(glm5_flash, "QUERY_BLOCK", 16)
+    _, _, evidence, boundaries = run(tmp_path / "fed", snapshot, minimum=64)
+    source = sourcing.SnapshotSource(snapshot)
+    adapter = glm5_flash.Adapter(source, tiny.prompts())
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
+    for unit, before in (("layer-00", "embed"), ("layer-03", "layer-02"), ("layer-05", "head")):
+        with source.open(adapter.read_plan(unit)[:1], tmp_path / f"read-{unit}") as prefetcher:
+            lease = prefetcher.take(f"{unit}/core")
+            context = calibrate.UnitContext(
+                unit, torch.device("cpu"),
+                lambda *keys, start=0: ((i, {key: record[key] for key in keys or record})
+                                        for i, record in enumerate(boundaries[before])),
+                lambda name: journaling.RecordStore(tmp_path / unit / name, durable=False))
+            module = adapter.build(unit, lease.tensors, context)
+            lease.release()
+        captures = list(adapter.stages(module, context))
+        assert [name for capture in captures for name in capture.modules] == [
+            row.name for row in adapter.modules(unit) if not row.expert]
+        for capture in captures:
+            accumulator = contract.accumulator(next(iter(capture.modules.values())).shape[1], "cpu")
+            for rows in capture.rows():
+                accumulator.add(rows)
+            assert calibrate.hessian_witness(calibrate.raw_hessian(accumulator)) == \
+                evidence[unit]["hessians"]["+".join(capture.modules)], (unit, list(capture.modules))
+
+
+def test_the_long_probe_reaches_past_the_selection_budget(adapter):
+    budget = adapter.config["index_topk"]
+    records = [dict(id=f"r{i}", input_ids=list(range(count))) for i, count in enumerate((5, 9, 100))]
+    assert [len(row) for row in adapter.probes(records)] == [5, 9, 100, glm5_flash.WITNESS_BUDGETS * budget]
+    assert len(adapter.probes([*records[:2], dict(id="r", input_ids=list(range(budget + 4)))])[-1]) == budget + 4
+    with pytest.raises(ValueError, match="DSA witness length"):
+        adapter.probes(records[:2])
+
+
 def probes():
     return tiny.prompts([40, 12, 21], seed=8)
 

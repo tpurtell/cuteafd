@@ -36,9 +36,10 @@ def test_the_policy_takes_the_largest_power_of_two_factor_except_split_inputs():
 
 
 def test_wide_needs_an_adapter_that_declares_its_split_inputs():
-    assert rotating.for_recipe("128", glm5_flash.Adapter) is rotating.NARROW
-    with pytest.raises(ValueError, match="does not declare which matrix inputs"):
-        rotating.for_recipe("wide", glm5_flash.Adapter)
+    undeclared = SimpleNamespace(name="family", split_inputs=None)
+    assert rotating.for_recipe("128", undeclared) is rotating.NARROW
+    with pytest.raises(ValueError, match="family does not declare which matrix inputs"):
+        rotating.for_recipe("wide", undeclared)
     assert rotating.for_recipe("wide", qwen4_moe.Adapter) == rotating.Rotation("wide", qwen4_moe.Adapter.split_inputs)
 
 
@@ -76,6 +77,62 @@ def test_qwen4_moe_rotates_wide_only_over_the_hidden_width(name):
         assert entry["rotation"] == {"input": width, "output": 128}
         assert entry["stored_tensors"][name + ".suh"]["shape"] == [inputs // width, width]
         assert entry["stored_tensors"][name + ".svh"]["shape"] == [outputs // 128, 128]
+
+
+# Every quantized matrix type of GLM-5.3-Flash: (inputs, outputs) and its input rotation under "wide". The engine's
+# two-RTX split of each (cuteafd-loader families/glm5_flash/core.rs ``split``) is Output or Whole where it is wide.
+GLM5_FLASH = {
+    "lm_head": (4096, 154880, 4096),
+    "model.language_model.layers.0.self_attn.q_proj": (4096, 8192, 4096),
+    "model.language_model.layers.0.self_attn.k_proj": (4096, 8192, 4096),
+    "model.language_model.layers.0.self_attn.v_proj": (4096, 8192, 4096),
+    "model.language_model.layers.0.self_attn.o_proj": (8192, 4096, 128),
+    "model.language_model.layers.0.mlp.gate_proj": (4096, 12288, 4096),
+    "model.language_model.layers.0.mlp.up_proj": (4096, 12288, 4096),
+    "model.language_model.layers.0.mlp.down_proj": (12288, 4096, 128),
+    "model.language_model.layers.3.self_attn.q_a_proj": (4096, 1536, 4096),
+    "model.language_model.layers.3.self_attn.kv_a_proj_with_mqa": (4096, 512, 4096),
+    "model.language_model.layers.3.self_attn.q_b_proj": (1536, 16384, 512),
+    "model.language_model.layers.3.self_attn.o_proj": (16384, 4096, 128),
+    "model.language_model.layers.44.mlp.shared_experts.gate_proj": (4096, 2048, 4096),
+    "model.language_model.layers.44.mlp.shared_experts.up_proj": (4096, 2048, 4096),
+    "model.language_model.layers.44.mlp.shared_experts.down_proj": (2048, 4096, 128),
+    "model.language_model.layers.44.mlp.experts.287.gate_proj": (4096, 2048, 4096),
+    "model.language_model.layers.44.mlp.experts.287.up_proj": (4096, 2048, 4096),
+    "model.language_model.layers.44.mlp.experts.287.down_proj": (2048, 4096, 128),
+    # The MTP layer: a sparse-attention routed layer.
+    "model.language_model.layers.45.self_attn.q_b_proj": (1536, 16384, 512),
+    "model.language_model.layers.45.self_attn.o_proj": (16384, 4096, 128),
+    "model.language_model.layers.45.mlp.shared_experts.down_proj": (2048, 4096, 128),
+    "model.language_model.layers.45.mlp.experts.0.gate_proj": (4096, 2048, 4096),
+    "model.language_model.layers.45.mlp.experts.0.down_proj": (2048, 4096, 128),
+}
+
+
+@pytest.mark.parametrize("name", GLM5_FLASH)
+def test_glm5_flash_rotates_wide_except_on_tensor_parallel_inputs(name):
+    """The stored record and the sign records of every matrix type; ``q_b_proj`` (3 x 512) rotates over 512."""
+    inputs, outputs, width = GLM5_FLASH[name]
+    wide = rotating.for_recipe("wide", glm5_flash.Adapter)
+    expert = ".experts." in name
+    module = Module(name, inputs, outputs, (4,) if expert else (8, 6), expert=expert)
+    for bits in module.bits:
+        entry = writer.storage_entry(tiny.Codebook("fitq"), module, bits, wide)
+        assert entry["rotation"] == {"input": width, "output": 128}
+        assert entry["stored_tensors"][name + ".suh"]["shape"] == [inputs // width, width]
+        assert entry["stored_tensors"][name + ".svh"]["shape"] == [outputs // 128, 128]
+
+
+def test_the_glm5_flash_table_names_every_quantized_matrix_type(tmp_path):
+    """The adapter's own module list has no type that the table above misses."""
+    tiny.cpu_kda()
+    adapter = glm5_flash.Adapter(sourcing.SnapshotSource(tiny.write_snapshot(tiny.snapshot_path(tmp_path))), [])
+
+    def leaf(name):
+        return name if name == "lm_head" else ".".join(
+            part for part in name.split("layers.", 1)[1].split(".")[1:] if not part.isdigit())
+    table = {leaf(name) for name in GLM5_FLASH}
+    assert {leaf(module.name) for unit in adapter.units() for module in adapter.modules(unit)} == table
 
 
 def test_the_recipe_takes_rotation_and_names_wide_in_its_identity(tmp_path):
@@ -140,7 +197,7 @@ def test_the_codec_gives_each_projection_its_widths(monkeypatch):
 # --------------------------------------------------------------------- a complete wide package, and its refusals
 @pytest.fixture(scope="module")
 def wide(tmp_path_factory):
-    """A complete tiny FITQ MC run at rotation = "wide" (glm5_flash declares no split inputs here)."""
+    """A complete tiny FITQ MC run at rotation = "wide" (no split inputs here: the tiny hidden width is 128)."""
     base = tmp_path_factory.mktemp("wide")
     snapshot = tiny.write_snapshot(tiny.snapshot_path(base / "source"))
     root, output = base / "root", base / "output"
