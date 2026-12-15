@@ -314,7 +314,7 @@ class Decode(tiny.Codebook):
 
 
 def test_preflight_and_the_cli_run_and_verify_through_native_units(snapshot, tmp_path, monkeypatch):
-    """Preflight (both forwards), the reply-reference pre-stage, the pass and held-out verify all
+    """Preflight (both forwards), the pass and held-out verify all
     take the native units; the package checks pass."""
     tiny.prepare(tmp_path / "root", monkeypatch.setattr)
     monkeypatch.setattr(adapters, "load", lambda name: NativeTable)

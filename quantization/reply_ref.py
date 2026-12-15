@@ -1,17 +1,22 @@
 """Reply-reference sidecar (RFC #573 R2): each routed expert's mean down_proj input, from the source.
 
 The reply wire transform derives each Spark rank's reference direction at load as
-``W_down[:, slice] · mean``. ``mean`` comes from one SOURCE-only pass per family: the
-source (unquantized or vendor) checkpoint every quant of the family was made from,
-never an encoder's causal quantized forward. The same sidecar attaches to all of
-those quants, bound to the source's repo and revision.
+``W_down[:, slice] · mean``. ``mean`` comes from the source checkpoint (unquantized or
+vendor) every quant of the family was made from, over the calibration corpus, so the
+same sidecar attaches to all of those quants, bound to the source's repo and revision.
+
+An MCQ encode writes it itself: it calibrates on the source model's activations
+(``mcq.calibrate.ACTIVATIONS``) and accumulates the same sums where it replays each
+layer's source experts (``mcq.encode.replay_expert``), saved through ``LayerSums`` and
+assembled by ``finalize``. This command line is the stand-alone pass, for a package that
+was made without the sidecar and for a family MCQ does not encode:
 
     python3 quantization/reply_ref.py corpus --family F --source SNAPSHOT --panel PANEL --root ROOT
     python3 quantization/reply_ref.py run    --family F --source SNAPSHOT --root ROOT [--layers N]
     python3 quantization/reply_ref.py store  --root ROOT --store STORE
     python3 quantization/reply_ref.py attach PACKAGE --root ROOT|STORE_ENTRY
 
-``run`` is MCQ's causal pass without Hessians or encodes: the same snapshot
+``run`` is the encode's causal pass without Hessians or encodes: the same snapshot
 streaming (``mcq.source``), durable activation edge and per-unit journal
 (``mcq.journal``), the family adapter's own layer arithmetic and routes, and
 ``calibrate.ExpertBank`` for the natural routed rows. Core and expert weights stay
@@ -26,9 +31,9 @@ Outputs under ``ROOT/output``: ``reply-ref-00001-of-00001.safetensors`` (its own
 ``reply-ref`` stack, listed in no view index; per layer an F32 ``[E, I]`` mean and
 I32 ``[E]`` rows; ``__metadata__`` names the schema and the source) and
 ``reply-ref.json``, the receipt with the manifest entry and per-layer coverage.
-The family store keeps one sidecar per ``repo@revision``; the MCQ encoder runs
-``ensure`` as its pre-stage (link from the store, else compute), and ``attach``
-patches an existing local package.
+The family store keeps one sidecar per ``repo@revision``: ``store`` publishes a finished
+root into it (an encode's is ``RUN_ROOT/reply-ref``), and ``attach`` patches an existing
+local package from a root or a store entry.
 """
 from __future__ import annotations
 
@@ -45,6 +50,7 @@ import tempfile
 import time
 
 import torch
+import xxhash
 
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parent
@@ -64,28 +70,6 @@ RECEIPT = "reply-ref.json"
 MIN_ROWS = 8
 WINDOW_TOKENS = 1 << 17
 FAMILIES = ("glm5_flash", "ergo")
-
-
-class DownInputMean:
-    """Per-expert F64 column sums and natural row counts of the unweighted down_proj input.
-
-    The one accumulation every producer uses: callers pass natural routed rows only.
-    """
-
-    def __init__(self, experts, intermediate, device):
-        self.sums = torch.zeros((experts, intermediate), dtype=torch.float64, device=device)
-        self.rows = torch.zeros(experts, dtype=torch.int64, device=device)
-
-    @torch.inference_mode()
-    def add(self, expert, activation):
-        if activation.ndim != 2 or activation.shape[1] != self.sums.shape[1]:
-            raise ValueError("down input rows do not match the expert's intermediate width")
-        self.sums[expert].add_(activation.sum(0, dtype=torch.float64))
-        self.rows[expert] += len(activation)
-
-    def mean(self):
-        """F32 ``[E, I]``; an expert with no rows has a zero mean."""
-        return (self.sums / self.rows.clamp(min=1).to(torch.float64)[:, None]).to(torch.float32)
 
 
 # Minimal deterministic safetensors I/O: tensors in the given order, contiguous, 8-byte aligned header.
@@ -155,8 +139,42 @@ def _windows(batches, tokens):
         yield window, count
 
 
+class LayerSums:
+    """The ``calibrate.DownInputMean`` of each routed layer among ``units`` (the decoder's, ``decoder_units``), one
+    file per layer under ``directory``.
+
+    A file is durable before its layer seals, and the layer's evidence names its digest: a resumed pass finishes
+    from the sums its sealed layers saved, and a rerun of the open layer rewrites that layer's file.
+    """
+
+    def __init__(self, directory, units):
+        self.directory, self.units = Path(directory), frozenset(units)
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+    def save(self, unit, means):
+        """Write the layer's sums; returns the evidence its seal carries."""
+        layer = layer_index(unit)
+        data = _safetensors_bytes(dict(sums=means.sums, rows=means.rows),
+                                  dict(schema=f"{SCHEMA}-partial", layer=str(layer)))
+        _atomic_write(layer_file(self.directory, layer), data)
+        return dict(coverage(layer, means.rows), xxh3_128=xxhash.xxh3_128_hexdigest(data))
+
+    def check(self, journal):
+        """Every sealed layer's file holds the bytes its evidence names."""
+        for unit in journal.sealed:
+            saved = journal.evidence(unit).get("reply_ref")
+            path = None if saved is None else layer_file(self.directory, saved["layer"])
+            if path is not None and not (path.is_file() and journaling.file_digest(path) == saved["xxh3_128"]):
+                raise journaling.JournalCorrupt(f"the saved down_proj input sums of {unit} differ from the journal: "
+                                                f"{path}")
+
+
+def layer_file(directory, layer):
+    return Path(directory) / f"layer-{layer:05d}.safetensors"
+
+
 class ReplyRefPass:
-    """MCQ's causal pass over source weights, without Hessians or encodes; one routed layer at a time.
+    """The encode's causal pass without Hessians or encodes; one routed layer at a time.
 
     Experts of the open layer stay resident while the layer's tokens pass in windows: each
     window builds an ``ExpertBank`` (natural routes only), feeds every natural row through
@@ -168,17 +186,14 @@ class ReplyRefPass:
         if type(window_tokens) is not int or window_tokens <= 0:
             raise ValueError("window_tokens must be a positive integer")
         self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
-        self.layers, self.device = Path(layers), torch.device(device)
+        self.sums, self.device = LayerSums(layers, adapter.units()), torch.device(device)
         self.window_tokens, self.hooks = window_tokens, hooks or {}
-        self.layers.mkdir(parents=True, exist_ok=True)
 
     def run(self):
+        self.sums.check(self.journal)
         for unit in self.adapter.units():
             if unit not in self.journal.sealed:
                 self.unit(unit)
-
-    def layer_file(self, layer):
-        return self.layers / f"layer-{layer:05d}.safetensors"
 
     @torch.inference_mode()
     def unit(self, unit):
@@ -205,7 +220,7 @@ class ReplyRefPass:
         if spec is not None:
             math = adapter.expert_math(module, context)
             weights = self._resident(plan[1:], spec, math, unit)
-            accumulator = DownInputMean(spec.count, math.intermediate, device)
+            accumulator = calibrate.DownInputMean(spec.count, math.intermediate, device)
             combined = torch.empty((adapter.tokens(unit), spec.width), device=device,
                                    dtype=getattr(adapter, "combined_dtype", torch.float32))
             buffers, workspace = encode.GatherBuffers.allocate(spec, device), math.workspace(device)
@@ -227,7 +242,7 @@ class ReplyRefPass:
             if offset != len(combined):
                 raise ValueError(f"{unit} routed {offset} tokens, expected {len(combined)}")
             del weights, buffers, workspace
-            evidence = self._save(layer_index(unit), accumulator)
+            evidence = dict(reply_ref=self.sums.save(unit, accumulator))
             del accumulator
         edge = journal.next_edge(unit)
         for record in adapter.finish(module, context, combined, None):
@@ -270,12 +285,6 @@ class ReplyRefPass:
             accumulator.add(expert, activation)
             yield math.down(activation, weights, workspace)
 
-    def _save(self, layer, accumulator):
-        """The layer's sums, durable before its seal; a rerun of the open unit rewrites them."""
-        _atomic_write(self.layer_file(layer), _safetensors_bytes(
-            dict(sums=accumulator.sums, rows=accumulator.rows), dict(schema=f"{SCHEMA}-partial", layer=str(layer))))
-        return coverage(layer, accumulator.rows.cpu())
-
 
 def coverage(layer, rows):
     rows = rows.to(torch.int64)
@@ -292,7 +301,7 @@ def sidecar_bytes(layer_files, source):
         saved, metadata = _read_safetensors(layer_files[layer])
         if metadata != dict(schema=f"{SCHEMA}-partial", layer=str(layer)):
             raise ValueError(f"saved sums for layer {layer} are not this tool's")
-        accumulator = DownInputMean.__new__(DownInputMean)
+        accumulator = calibrate.DownInputMean.__new__(calibrate.DownInputMean)
         accumulator.sums, accumulator.rows = saved["sums"], saved["rows"]
         shape = tuple(accumulator.sums.shape)
         if geometry not in (None, shape):
@@ -336,7 +345,7 @@ def finalize(root, layers, *, source, dataset, tokens, commit):
     output = root / "output"
     output.mkdir(parents=True, exist_ok=True)
     data, (experts, intermediate), report = sidecar_bytes(
-        {layer: root / "layers" / f"layer-{layer:05d}.safetensors" for layer in layers}, source)
+        {layer: layer_file(root / "layers", layer) for layer in layers}, source)
     _atomic_write(output / SIDECAR, data)
     entry = manifest_entry(hashlib.sha256(data).hexdigest(), source=source, layers=layers, experts=experts,
                            intermediate=intermediate, dataset=dataset, tokens=tokens, commit=commit)
@@ -394,8 +403,8 @@ def identity(source, adapter, corpus_digest, *, window_tokens, numeric_files):
         fork_pin=None, numeric_files=numeric_files, contract=dict(accumulation="fp64-column-sum", output="f32"))
 
 
-def _routed(adapter):
-    return [layer_index(unit) for unit in adapter.units() if adapter.expert_groups(unit) is not None]
+def routed_layers(adapter):
+    return [layer_index(unit) for unit in decoder_units(adapter) if adapter.expert_groups(unit) is not None]
 
 
 def source_pass(adapter_class, source, prompts, root, *, corpus_digest, dataset, device, layers=None,
@@ -424,7 +433,7 @@ def source_pass(adapter_class, source, prompts, root, *, corpus_digest, dataset,
     result = dict(status="pilot" if layers is not None else "complete", units=journal.sealed,
                   seconds=round(time.time() - started, 1))
     if layers is None:
-        receipt = finalize(root, _routed(adapter), source=dict(repo=source.repo, revision=source.revision),
+        receipt = finalize(root, routed_layers(adapter), source=dict(repo=source.repo, revision=source.revision),
                            dataset=dataset, tokens=adapter.tokens(adapter.units()[-1]), commit=commit)
         result.update(sidecar=str(root / "output" / SIDECAR), sha256=receipt["entry"]["sha256"],
                       totals=receipt["totals"])
@@ -463,7 +472,7 @@ def refinalize(family, source_path, root, *, commit):
     if (saved["source"] != source.identity() or saved["corpus"] != journaling.file_digest(corpus_dir / "manifest.json")
             or saved["recipe"]["units"] != adapter.units() or frontier["units"] != adapter.units()):
         raise ValueError("the journal is not a complete pass of this source and corpus")
-    receipt = finalize(root, _routed(adapter), source=dict(repo=source.repo, revision=source.revision),
+    receipt = finalize(root, routed_layers(adapter), source=dict(repo=source.repo, revision=source.revision),
                        dataset=manifest["dataset"], tokens=adapter.tokens(adapter.units()[-1]), commit=commit)
     return dict(status="complete", sidecar=str(root / "output" / SIDECAR), sha256=receipt["entry"]["sha256"],
                 totals=receipt["totals"])
@@ -495,25 +504,6 @@ def publish_to_store(store, output):
     journaling.atomic_json(directory / RECEIPT, receipt)
     store_entry(store, receipt["entry"]["source"])
     return directory
-
-
-def ensure(adapter_class, source, prompts, root, *, corpus_digest, dataset, device, store=None,
-           window_tokens=WINDOW_TOKENS, commit=None):
-    """The encoder pre-stage: link the family store's sidecar for this source, or compute and store it.
-
-    Returns ``(entry, sidecar path)``.
-    """
-    if store is not None:
-        directory, receipt = store_entry(store, dict(repo=source.repo, revision=source.revision))
-        if receipt is not None:
-            return receipt["entry"], directory / SIDECAR
-    source_pass(adapter_class, source, prompts, root, corpus_digest=corpus_digest, dataset=dataset, device=device,
-                window_tokens=window_tokens, commit=commit)
-    output = Path(root) / "output"
-    if store is not None:
-        directory = publish_to_store(store, output)
-        return json.loads((directory / RECEIPT).read_text())["entry"], directory / SIDECAR
-    return json.loads((output / RECEIPT).read_text())["entry"], output / SIDECAR
 
 
 # Attaching to a local package.

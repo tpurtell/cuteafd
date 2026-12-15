@@ -1,7 +1,9 @@
-"""Reply-reference sidecar (#573): the source pass on the synthetic MCQ family, against brute force."""
+"""Reply-reference sidecar (#573): the stand-alone source pass on the synthetic MCQ family against brute force, and
+the sums an encode accumulates itself (#864) against that pass."""
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 import pytest
@@ -12,7 +14,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 import mcq_synthetic as synthetic  # noqa: E402
 import reply_ref  # noqa: E402
-from mcq import journal as journaling, source as sourcing  # noqa: E402
+from mcq import calibrate, journal as journaling, source as sourcing  # noqa: E402
 
 ROUTED = list(range(synthetic.LAYERS))
 SOURCE = dict(repo="example/source", revision="0123456789abcdef0123456789abcdef01234567")
@@ -153,8 +155,102 @@ def test_resume_writes_an_identical_file(tmp_path, snapshot, stop):
     assert receipts[0] == receipts[1]
 
 
+def encode(root, snapshot, **options):
+    """The synthetic encode with the reply reference, and its sidecar assembled as the CLI does."""
+    synthetic.run(root, snapshot, reply_ref=True, **options)
+    return finalize(root)
+
+
+def finalize(root):
+    return reply_ref.finalize(root / "reply-ref", ROUTED, source=SOURCE, dataset=DATASET,
+                              tokens=sum(synthetic.PROMPTS), commit=COMMIT)
+
+
+def encoded_files(root, codecs):
+    return {name: (Path(root) / "output" / name).read_bytes() for name in synthetic.files(codecs)}
+
+
+@pytest.fixture(scope="module")
+def whole(snapshot, tmp_path_factory):
+    """The stand-alone pass with every token in one window: the encode's own bank."""
+    root = tmp_path_factory.mktemp("whole")
+    return root, run_pass(root, snapshot, window_tokens=1 << 20)
+
+
+@pytest.mark.parametrize("workers,codecs", [(1, (synthetic.Codec(),)), (3, synthetic.TRIPLE)])
+def test_the_encode_writes_the_stand_alone_pass_s_file(tmp_path, snapshot, whole, workers, codecs):
+    """Byte for byte, receipt included, for any worker count and any number of packages; the encoded bytes are those of
+    an encode without it. Recovery and identity rows, which this encode has, are in neither."""
+    root, receipt = whole
+    assert encode(tmp_path / "with", snapshot, workers=workers, codecs=codecs) == receipt
+    for name in (reply_ref.SIDECAR, reply_ref.RECEIPT):
+        assert (tmp_path / "with/reply-ref/output" / name).read_bytes() == (root / "output" / name).read_bytes()
+    synthetic.run(tmp_path / "without", snapshot, workers=workers, codecs=codecs)
+    assert encoded_files(tmp_path / "with", codecs) == encoded_files(tmp_path / "without", codecs)
+    for path in sorted((tmp_path / "without/journal/layers").iterdir()):
+        ours, theirs = (json.loads(at.read_text())["evidence"]
+                        for at in (tmp_path / "with/journal/layers" / path.name, path))
+        assert ("reply_ref" in ours) == (path.stem != "00000")       # the embedding routes nothing
+        assert {key: value for key, value in ours.items() if key not in ("reply_ref", "prefetch")} == \
+            {key: value for key, value in theirs.items() if key != "prefetch"}
+    rows = [row for path in (tmp_path / "with/journal/layers").iterdir()
+            for row in json.loads(path.read_text())["evidence"].get("route_rows", [])]
+    assert any(augmented for _, augmented, _ in rows) and any(missing for _, _, missing in rows)
+
+
+def test_held_out_records_stay_out_of_the_reply_reference(tmp_path, snapshot, whole):
+    """They are replayed after the calibration records, so an expert's last chunk may hold rows of both."""
+    g = torch.Generator().manual_seed(3)
+    extra = [torch.randint(0, synthetic.VOCAB, (count,), generator=g) for count in (35, 28)]
+    encode(tmp_path, snapshot, held_out=extra, cache=False)
+    ours, theirs = sidecar(tmp_path / "reply-ref")[0], sidecar(whole[0])[0]
+    assert ours.keys() == theirs.keys()
+    for name, value in theirs.items():
+        if name.endswith(".rows"):
+            assert torch.equal(ours[name], value)
+        else:
+            torch.testing.assert_close(ours[name], value, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("unit,groups", [("layer-0", 2), ("layer-2", 5)])
+def test_a_killed_encode_resumes_to_the_same_file(tmp_path, snapshot, whole, unit, groups):
+    command = [sys.executable, str(Path(synthetic.__file__)), "--root", str(tmp_path), "--snapshot", str(snapshot),
+               "--workers", "2", "--reply-ref"]
+    killed = subprocess.run([*command, "--kill-unit", unit, "--kill-groups", str(groups)], capture_output=True)
+    assert killed.returncode == 137, killed.stderr.decode()
+    sealed = int(unit[-1])
+    assert len(json.loads((tmp_path / "journal/frontier.json").read_text())["units"]) == 1 + sealed
+    # Only sealed layers have their sums on disk.
+    saved = sorted((tmp_path / "reply-ref/layers").iterdir())
+    assert [path.name for path in saved] == [f"layer-{layer:05d}.safetensors" for layer in range(sealed)]
+    kept = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in saved}
+    resumed = subprocess.run(command, capture_output=True)
+    assert resumed.returncode == 0, resumed.stderr.decode()
+    assert all((path.read_bytes(), path.stat().st_mtime_ns) == was for path, was in kept.items())
+    assert finalize(tmp_path) == whole[1]
+    assert (tmp_path / "reply-ref/output" / reply_ref.SIDECAR).read_bytes() == \
+        (whole[0] / "output" / reply_ref.SIDECAR).read_bytes()
+
+
+@pytest.mark.parametrize("damage", ["change", "remove"])
+def test_a_resume_refuses_sums_that_differ_from_the_sealed_layer(tmp_path, snapshot, damage):
+    def die(unit):
+        if unit == "layer-2":
+            raise Stop(unit)
+    with pytest.raises(Stop):
+        synthetic.run(tmp_path, snapshot, reply_ref=True, hooks=dict(seal=die))
+    path = reply_ref.layer_file(tmp_path / "reply-ref/layers", 1)
+    data = bytearray(path.read_bytes())
+    data[-1] ^= 1
+    path.unlink()
+    if damage == "change":
+        path.write_bytes(bytes(data))
+    with pytest.raises(journaling.JournalCorrupt, match="sums of layer-1"):
+        synthetic.run(tmp_path, snapshot, reply_ref=True)
+
+
 def test_down_input_mean_accumulates_in_f64():
-    accumulator = reply_ref.DownInputMean(3, 4, "cpu")
+    accumulator = calibrate.DownInputMean(3, 4, "cpu")
     rows = torch.full((5, 4), 1 + 2 ** -7, dtype=torch.bfloat16)
     accumulator.add(1, rows[:2])
     accumulator.add(1, rows[2:])

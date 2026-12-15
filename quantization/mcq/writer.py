@@ -397,9 +397,8 @@ def plain_metadata(document, codebook, *, bits, tensor_storage, retained, proven
 class Writer:
     """The causal pass's sink, and the package's metadata once every unit has sealed."""
 
-    def __init__(self, journal, plan, adapter, codebook, *, directory, provenance, reply_ref=None):
-        """One package of the pass, in ``directory`` under the journal's output. ``reply_ref`` is
-        ``(manifest entry, sidecar path)`` from the source pre-stage, or None."""
+    def __init__(self, journal, plan, adapter, codebook, *, directory, provenance):
+        """One package of the pass, in ``directory`` under the journal's output."""
         directory = Path(directory)
         if directory.is_absolute() or len(directory.parts) != 1 or directory.name in ("", ".", ".."):
             raise ValueError(f"a package directory is one plain name: {directory}")
@@ -418,9 +417,6 @@ class Writer:
         self.metrics_dir = journal.root / "metrics" / self.directory
         self.metrics_dir.mkdir(parents=True, exist_ok=True)
         self._rows = {}
-        if reply_ref is not None and plan.plain:
-            raise ValueError("a plain package has no cuteafd-mc.json to carry a reply_ref sidecar")
-        self.reply_ref = reply_ref
         # Built now, from the plan alone: an unsupported codebook or feature stops before layer 0.
         self._metadata = {**self._build_metadata(), **fitq_codes(codebook, plan.modules.values())}
 
@@ -599,8 +595,6 @@ class Writer:
             manifest["required_features"] = features
         if multiplier is not None:
             manifest["exl3_codebook"] = dict(name=name, multiplier=multiplier)
-        if self.reply_ref is not None:
-            manifest["reply_ref"] = self.reply_ref[0]
         if self.adapter.complete:
             package.mc_manifest.validate(manifest)
         files[MANIFEST] = (canonical(manifest) + "\n").encode()
@@ -622,9 +616,10 @@ class Writer:
                             for key, value in row.items()})
         return text.getvalue().encode()
 
-    def finalize(self):
+    def finalize(self, reply_ref=None):
         """Write indexes, configs, per-module errors, assets and the discovery file last: the MC
-        manifest, or a plain package's ``config.json``. Idempotent."""
+        manifest, or a plain package's ``config.json``. Idempotent. ``reply_ref`` is the pass's
+        reply-reference ``(manifest entry, sidecar path)``, or None."""
         journal, plan = self.journal, self.plan
         if not self.adapter.complete or journal.sealed != plan.units:
             raise ValueError("only a complete pass over every unit becomes a package")
@@ -635,10 +630,15 @@ class Writer:
         last = PLAIN_CONFIG if plan.plain else MANIFEST
         discovery = documents.pop(last)
         documents[ERROR_CSV] = self._error_csv()
-        if self.reply_ref is not None:
-            # The family's source sidecar, outside every index (RFC #573 R2 section 4).
-            entry, sidecar = self.reply_ref
+        if reply_ref is not None:
+            if plan.plain:
+                raise ValueError("a plain package has no cuteafd-mc.json to carry a reply_ref sidecar")
+            # Outside every index (RFC #573 R2 section 4).
+            entry, sidecar = reply_ref
             documents[entry["file"]] = Path(sidecar).read_bytes()
+            manifest = dict(json.loads(discovery), reply_ref=entry)
+            package.mc_manifest.validate(manifest)
+            discovery = (canonical(manifest) + "\n").encode()
         for asset in self.adapter.assets:
             if asset in documents or asset == last:
                 raise ValueError(f"a source asset would replace package metadata: {asset}")

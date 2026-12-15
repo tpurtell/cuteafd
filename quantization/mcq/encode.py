@@ -521,17 +521,23 @@ def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, 
 
 
 @torch.inference_mode()
-def replay_expert(bank, expert, weights, *, math, buffers, workspace):
-    """The source expert's outputs on its natural rows, for the ordered routed sum."""
+def replay_expert(bank, expert, weights, *, math, buffers, workspace, means=None):
+    """The source expert's outputs on its natural rows, for the ordered routed sum. ``means`` (a
+    ``calibrate.DownInputMean``) takes the down_proj input of the calibration rows, which lead the natural ones."""
     rows, _ = bank.natural(expert)
     if not len(rows):
         return
+    left = bank.calibrated[expert]
     for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
-        yield math.forward(chunk, weights, workspace)
+        activation = math.down_input(chunk, weights, workspace)
+        if means is not None and left > 0:
+            means.add(expert, activation[:left])
+            left -= len(activation)
+        yield math.down(activation, weights, workspace)
 
 
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,
-               witness=False, progress=None, stop=None, original=None):
+               witness=False, progress=None, stop=None, original=None, means=None):
     """Fit expert groups on ``workers`` slot threads; commit and replay them strictly in order.
 
     ``units`` are the read units of the groups, in order (one unit per group of
@@ -539,8 +545,8 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
     releases it once its weights are on the device. For a group marked ``keep_original``,
     ``original(lease)`` writes its native bytes before dispatch. ``commit(group, results)``
     receives ``[(expert, (packed, metrics, witnesses))]`` with packed and metrics by codebook;
-    the committer then replays the group's source experts into ``reducer``. With no codecs
-    nothing is fit and the groups are only replayed. ``stop`` (an Event, also set by any failure)
+    the committer then replays the group's source experts into ``reducer`` and, when given, ``means``
+    (``replay_expert``). With no codecs nothing is fit and the groups are only replayed. ``stop`` (an Event, also set by any failure)
     cancels the pass: once it is set no group is dispatched, published or committed.
     """
     groups = [list(range(start, min(start + spec.group_size, spec.count)))
@@ -648,7 +654,7 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                         buffers, workspace = GatherBuffers.allocate(spec, device), math.workspace(device)
                     for expert, _, weights in results:
                         reducer.add(expert, replay_expert(bank, expert, weights, math=math,
-                                                          buffers=buffers, workspace=workspace))
+                                                          buffers=buffers, workspace=workspace, means=means))
                     del results
                     expected += 1
                     window.release()

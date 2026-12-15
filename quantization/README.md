@@ -104,7 +104,7 @@ $M verify    --recipe $S/full/recipe.toml --root $S/full --codebook mcg --baseli
 | `publish OUTPUT/NAME --repo ORG/NAME --baseline SHA256FILE --root RUN_ROOT/packages/NAME [--dry-run]` | Verified, resumable HTTP LFS upload with a receipt | network, no GPU |
 | `postpublish-inputs --root RUN_ROOT/packages/NAME` | The packet and the token-free Hub audit that `mc_postpublish.py stage` takes | network, no GPU |
 
-Other `run` options: `--workers N` (expert slot workers; the default is the host class's: 1 on `gb10`, 4 on `rtx`; it does not change the output), `--witness` (records raw Hessian, route and boundary digests per layer, for determinism comparisons), `--reply-ref-store DIR` (the family store of reply-reference sidecars). `verify --exhaustive` compares every native byte with the source.
+Other `run` options: `--workers N` (expert slot workers; the default is the host class's: 1 on `gb10`, 4 on `rtx`; it does not change the output), `--witness` (records raw Hessian, route and boundary digests per layer, for determinism comparisons). `verify --exhaustive` compares every native byte with the source.
 
 A run refuses to start without a passed preflight bound to the same source, recipe, numerics contract, pins and corpus. A pilot's preflight (`preflight --layers N`) admits that pilot only.
 
@@ -121,7 +121,7 @@ A run refuses to start without a passed preflight bound to the same source, reci
 | `journal/scratch/` | The open layer's intermediates; removed on restart |
 | `journal/events.jsonl`, `progress.json` | Timings, admission by named owner, prefetch waits; phase, unit and groups done |
 | `prefetch/` | The next layer's source bytes, staged on local disk |
-| `reply-ref/` | The reply-reference pre-stage of a complete MC run |
+| `reply-ref/` | The reply reference of an MC run: each sealed routed layer's sums and, once the run is complete, the sidecar and its receipt |
 | `run.json` | The run result with its provenance (tool commit, codebook, recipe, `activations = "original"`) per package |
 | `packages/NAME/` | One package's receipts: `verification.json`, `publish/`, `publish-receipt.json`, `postpublish/` (the `--root` of `publish` and `postpublish-inputs`) |
 
@@ -212,6 +212,6 @@ tensor bytes (`--plan` for a dry run, `--audit` for a report). The V4.1 PLE weig
 scale tables keep their own files.
 
 The reply-reference sidecar (`reply_ref.py`, see `docs/mc-checkpoints.md`) is a
-separate `reply-ref` stack. It is one file, listed in no view index, and is computed
-once per family from the source checkpoint. `reply_ref.py attach` adds it to a local
-MC package.
+separate `reply-ref` stack. It is one file, listed in no view index. An MCQ encode of an MC
+package computes it as it calibrates. `reply_ref.py run` computes the same means without an
+encode, and `reply_ref.py attach` adds a sidecar to a local MC package.

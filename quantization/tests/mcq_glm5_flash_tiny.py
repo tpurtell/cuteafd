@@ -302,7 +302,7 @@ def prepare(root, set_attribute=setattr):
     import reply_ref
     install(set_attribute)
     set_attribute(cli, "_records", records)
-    # The suite's read-only checkout has no Git metadata: the pre-stage records a fixed producer.
+    # The suite's read-only checkout has no Git metadata: the reply reference records a fixed producer.
     set_attribute(reply_ref, "producer_commit", lambda commit=None: commit or "0" * 40)
     (Path(root) / "corpus").mkdir(parents=True, exist_ok=True)
     (Path(root) / "corpus/manifest.json").write_text(json.dumps(MANIFEST, sort_keys=True))

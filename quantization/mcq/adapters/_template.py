@@ -100,6 +100,8 @@ class Adapter:
     # 1. What the checkpoint holds.
     def units(self) -> list[str]:
         """Unit names in causal order: the embedding first, layers, then head and drafter units.
+        Decoder layer N is ``layer-N`` (zero-padded or not) and a drafter's number is ``layers`` or
+        more, if it has one: the reply reference covers the units numbered below ``layers``.
         Layer tensors must be named so ``file_layout.layer_unit`` finds their layer (a drafter's
         under ``mtp.layers.N.`` or the decoder's own container)."""
         raise NotImplementedError
@@ -172,7 +174,8 @@ class Adapter:
         """One expert's arithmetic, shared by fitting, replay and held-out rows: ``workspace``,
         ``name``, ``weights``, ``capture(stage, ...)`` (stage 0 returns the chunk), ``down_input``
         (the unweighted down_proj input, ``intermediate`` wide), ``down`` and ``forward``
-        (``down(down_input(...))``). The reply-reference pass reads ``down_input`` and ``down``."""
+        (``down(down_input(...))``). The replay computes ``down_input``, whose mean per expert is the
+        reply reference, and then ``down``."""
         raise NotImplementedError
 
     def finish(self, module, context, combined, bank):

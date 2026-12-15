@@ -237,9 +237,10 @@ def identity(source, contract, codecs=(Codec(),)):
 
 
 def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hooks=None, codecs=(Codec(),),
-        taps=False, held_out=(), stride=1):
+        taps=False, held_out=(), stride=1, reply_ref=False):
     """Run or resume the synthetic quant under ``root``, one output per codec in ``root/output/<name>``.
-    ``held_out`` prompts follow the calibration prompts.
+    ``held_out`` prompts follow the calibration prompts. ``reply_ref`` saves the reply-reference sums under
+    ``root/reply-ref/layers``, as the CLI does.
     ``kill=(unit, groups)`` dies mid-layer."""
     root = Path(root)
     source = sourcing.SnapshotSource(snapshot)
@@ -248,6 +249,11 @@ def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hoo
     journal = journaling.Journal(root / "journal", root / "output", identity(source, contract, codecs),
                                  files(codecs))
     plan = [unit for name in adapter.units() if name not in journal.sealed for unit in adapter.read_plan(name)]
+    sums = None
+    if reply_ref:
+        from reply_ref import LayerSums
+        sums = LayerSums(root / "reply-ref/layers", adapter.units())
+        sums.check(journal)
     hooks = dict(hooks or {})
     if kill is not None:
         def die(unit, done):
@@ -260,7 +266,7 @@ def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hoo
             contract=contract,
             profile=profiles.profile("gb10"), device="cpu", workers=workers, witness=True, hooks=hooks,
             cache=calibrate.CoreHessianCache(root / "hessians") if cache else None,
-            held_out=(len(PROMPTS), stride) if held_out else None).run()
+            held_out=(len(PROMPTS), stride) if held_out else None, reply_ref=sums).run()
         stats = prefetcher.stats()
     journal.close()
     return journal, stats
@@ -274,8 +280,10 @@ def main():
     parser.add_argument("--kill-unit")
     parser.add_argument("--kill-groups", type=int)
     parser.add_argument("--triple", action="store_true", help="three outputs (TRIPLE) instead of one")
+    parser.add_argument("--reply-ref", action="store_true", help="save the reply-reference sums")
     args = parser.parse_args()
     run(args.root, args.snapshot, workers=args.workers, codecs=TRIPLE if args.triple else (Codec(),),
+        reply_ref=args.reply_ref,
         kill=(args.kill_unit, args.kill_groups) if args.kill_unit else None)
 
 

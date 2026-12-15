@@ -446,18 +446,14 @@ def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, d
     journal.event("admission", memory=memory, disk=disk)
 
 
-def _reply_ref(adapter_class, source, records, manifest, root, *, device, store):
-    """Pre-stage (RFC #573 R2 section 5): the family's reply-reference sidecar from a SOURCE-only pass,
-    linked from the family store when it holds one for this source, else computed under
-    ``ROOT/reply-ref`` (and stored). Never from the causal quantized forward that follows."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    import torch
+def _reply_ref(root, adapter, records, dataset, commit):
+    """The pass's reply-reference sidecar under ``ROOT/reply-ref/output``, one for all its packages, from the sums its
+    layers sealed: ``(manifest entry, sidecar path)``."""
     import reply_ref
-    from . import journal as journaling
-    return reply_ref.ensure(adapter_class, source, [torch.tensor(row["input_ids"]) for row in records],
-                            Path(root) / "reply-ref", corpus_digest=journaling.file_digest(
-                                Path(root) / "corpus/manifest.json"),
-                            dataset=manifest["dataset"], device=device, store=store)
+    receipt = reply_ref.finalize(root / "reply-ref", reply_ref.routed_layers(adapter),
+                                 source=dict(repo=adapter.source.repo, revision=adapter.source.revision),
+                                 dataset=dataset, tokens=sum(len(row["input_ids"]) for row in records), commit=commit)
+    return receipt["entry"], root / "reply-ref/output" / reply_ref.SIDECAR
 
 
 @contextmanager
@@ -484,17 +480,19 @@ def _output_fence(output):
         yield acquire
 
 
-def run(recipe, root, *, device, layers=None, workers=None, witness=False, budgets=None, hooks=None,
-        reply_ref_store=None):
+def run(recipe, root, *, device, layers=None, workers=None, witness=False, budgets=None, hooks=None):
     """Run or resume the causal pass; a complete pass ends with every package's metadata.
 
-    One pass writes one package per recipe codebook from the same calibration. A complete MC pass
-    first runs the reply-reference pre-stage; pilots and plain packages skip it."""
+    One pass writes one package per recipe codebook from the same calibration. An MC pass also accumulates the
+    reply-reference sums (``calibrate.DownInputMean``) as it replays each layer's experts; every package of a complete
+    one gets the sidecar they make."""
     with _output_fence(recipe.output) as acquire:
-        return _run(recipe, root, _indexed(device), layers, workers, witness, budgets, hooks, reply_ref_store, acquire)
+        return _run(recipe, root, _indexed(device), layers, workers, witness, budgets, hooks, acquire)
 
 
-def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_ref_store, acquire):
+def _run(recipe, root, device, layers, workers, witness, budgets, hooks, acquire):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import reply_ref
     import torch
     from . import adapters, calibrate, encode, journal as journaling, profiles, writer
     root = Path(root).resolve()
@@ -514,23 +512,23 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
     profile = profiles.profile(contract.host_class)
     plans = {row.name: _plan(recipe, _planned(adapter_class, source, recipe, adapter, scope, row.expert_bits),
                              codecs[row.codebook].codebook) for row in rows}
-    reply = None
-    if adapter.complete and not plans[rows[0].name].plain:
-        reply = _reply_ref(adapter_class, source, records, manifest, root, device=device, store=reply_ref_store)
     identity = _identity(recipe, root, source, adapter, units=adapter.units())
     provenance = dict(schema="cuteafd-mcq-v1", identity=journaling.digest(identity),
                       source=dict(repo=source.repo, revision=source.revision), fork=identity["fork"],
                       recipe=recipe.identity(), contract=identity["contract"], dataset=manifest["dataset"],
                       components=manifest["components"], corpus_manifest_xxh3_128=identity["corpus"],
                       activations=calibrate.ACTIVATIONS, tool=tool_commit())
+    sums = None if plans[rows[0].name].plain else reply_ref.LayerSums(root / "reply-ref/layers",
+                                                                      reply_ref.decoder_units(adapter))
+    # Resolved before layer 0: the sidecar of a complete pass names its producer.
+    commit = reply_ref.producer_commit((provenance["tool"] or {}).get("commit")) if sums and adapter.complete else None
     acquire(create=True)
     files = [f"{row.name}/{filename}" for row in rows for filename in plans[row.name].files]
     journal = journaling.Journal(root / "journal", recipe.output, identity, files)
     sinks = {row.name: writer.Writer(journal, plans[row.name], adapter,
                                      codecs[row.codebook].codebook, directory=row.name,
                                      provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits,
-                                                     **({} if row.refit is None else {"scale_refit": row.refit})),
-                                     reply_ref=reply)
+                                                     **({} if row.refit is None else {"scale_refit": row.refit})))
              for row in rows}
     read_plan = [group for unit in adapter.units() if unit not in journal.sealed
                  for group in adapter.read_plan(unit)]
@@ -542,6 +540,8 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
             sink.seal(unit)
 
     try:
+        if sums is not None:
+            sums.check(journal)
         if read_plan:
             _admit(journal, adapter, list(plans.values()), read_plan, profile, workers, recipe, root, device,
                    budgets, held_out)
@@ -556,13 +556,15 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, reply_r
                                                        scales={None: None, False: "plain", True: "refit"}[row.refit])
                                       for row in rows],
                                      contract=contract, profile=profile, device=device, workers=workers,
-                                     witness=witness, hooks=dict(hooks or {}, seal=seal), held_out=held_out).run()
+                                     witness=witness, hooks=dict(hooks or {}, seal=seal), held_out=held_out,
+                                     reply_ref=sums).run()
         result = dict(status="pilot", units=journal.sealed, output=str(recipe.output),
                       packages={row.name: dict(codebook=row.codebook, expert_bits=row.expert_bits,
                                                output=str(row.output)) for row in rows})
         if adapter.complete:
+            reply = None if sums is None else _reply_ref(root, adapter, records, manifest["dataset"], commit)
             result = dict(status="complete", output=str(recipe.output),
-                          packages={row.name: dict(sinks[row.name].finalize(), codebook=row.codebook,
+                          packages={row.name: dict(sinks[row.name].finalize(reply), codebook=row.codebook,
                                                    expert_bits=row.expert_bits,
                                                    repo=row.repo, receipts=str(row.receipts))
                                     for row in rows})
@@ -638,9 +640,6 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, help="run: expert slot workers (default: the memory profile's)")
     parser.add_argument("--codebook", help="verify: the package to check, by codebook (needed when the recipe "
                                            "names more than one)")
-    parser.add_argument("--reply-ref-store", type=Path,
-                        help="run: the family store of reply-reference sidecars (one per source repo@revision); "
-                             "linked when it holds this source's, else filled by the pre-stage")
     parser.add_argument("--witness", action="store_true",
                         help="run: record raw Hessian, route and boundary digests per layer (determinism matrix)")
     parser.add_argument("--planner", type=Path, help="verify: the cuteafd binary for the loader check")
@@ -678,7 +677,7 @@ def main(argv=None):
         result = preflight(recipe, args.root, device=args.device, layers=args.layers)
     elif args.command == "run":
         result = run(recipe, args.root, device=args.device, layers=args.layers, workers=args.workers,
-                     witness=args.witness, reply_ref_store=args.reply_ref_store)
+                     witness=args.witness)
     else:
         result = verify(recipe, args.root, device=args.device, layers=args.layers, codebook=args.codebook,
                         planner=args.planner,

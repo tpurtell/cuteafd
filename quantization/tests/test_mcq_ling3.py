@@ -612,9 +612,9 @@ def test_a_pilot_scoped_preflight_probes_the_clamped_layers_standalone(snapshot,
 
 def test_preflight_fails_closed_when_the_staged_path_leaves_the_whole_layer_forward(snapshot, tmp_path, monkeypatch):
     source = sourcing.SnapshotSource(snapshot)
-    forward = ling3._Experts.forward
-    monkeypatch.setattr(ling3._Experts, "forward",
-                        lambda self, chunk, restored, workspace: forward(self, chunk, restored, workspace) * 1.01)
+    down = ling3._Experts.down
+    monkeypatch.setattr(ling3._Experts, "down",
+                        lambda self, activation, restored, workspace: down(self, activation, restored, workspace) * 1.01)
     with pytest.raises(ValueError, match="layer-01 differs from the vendor forward"):
         preflight.run(ling3.Adapter, source, probes(), tmp_path / "routed", device="cpu")
     monkeypatch.undo()
@@ -685,6 +685,7 @@ def reference(snapshot, tmp_path_factory):
     name = package_name(snapshot)
     assert result["status"] == "complete" and list(result["packages"]) == [name]
     assert result["packages"][name]["output"] == str(output / name)
+    assert not (root / "reply-ref").exists()        # a plain package has no reply-reference sidecar
     return recipe, root, output / name, result["packages"][name]
 
 

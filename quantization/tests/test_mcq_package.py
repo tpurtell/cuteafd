@@ -104,7 +104,7 @@ def test_package_files_are_safetensors_with_native_bytes_and_planned_packed_tens
     adapter, plan = adapter_and_plan(snapshot)
     assert result["status"] == "complete" and result["weight_files"] == len(plan.files) == 5
     assert {path.name for path in output.glob("*.safetensors")} == set(plan.files) | {SIDECAR}
-    # The source pre-stage's reply-reference sidecar: indexed nowhere, bound to the source.
+    # The pass's reply-reference sidecar: indexed nowhere, bound to the source, without the MTP layer.
     manifest = json.loads((output / "cuteafd-mc.json").read_text())
     mc_package.mc_manifest.check_reply_ref_file(output, manifest["reply_ref"])
     assert manifest["reply_ref"]["source"] == manifest["source"] and manifest["reply_ref"]["layers"] == [3, 4]
@@ -241,6 +241,19 @@ def test_no_weight_byte_is_hashed_with_sha256(reference, snapshot, tmp_path, mon
         (output / name).stat().st_size for name in metadata)
     # Worker count and the witness are orchestration: the package is the same.
     assert package_files(tmp_path / "output" / NAME) == package_files(output)
+
+
+def test_the_sidecar_is_the_stand_alone_pass_s_byte_for_byte(reference, snapshot, tmp_path, stubs):
+    """The encode's own sums against ``reply_ref.py run`` over the same records, in one window as the encode's bank."""
+    import reply_ref
+    _, root, output, _ = reference
+    records, manifest = tiny.records(root, None, "calibration")
+    reply_ref.source_pass(glm5_flash.Adapter, sourcing.SnapshotSource(snapshot),
+                          [torch.tensor(row["input_ids"]) for row in records], tmp_path, corpus_digest="tiny",
+                          dataset=manifest["dataset"], device="cpu", window_tokens=1 << 20)
+    assert (output / SIDECAR).read_bytes() == (tmp_path / "output" / SIDECAR).read_bytes()
+    receipts = [json.loads((at / reply_ref.RECEIPT).read_text()) for at in (root / "reply-ref/output", tmp_path / "output")]
+    assert receipts[0] == receipts[1]
 
 
 @pytest.mark.parametrize("unit,groups,workers", [("layer-05", 1, 2)])
@@ -741,7 +754,7 @@ def test_run_needs_a_preflight_admission_and_the_same_identity(reference, snapsh
     assert set(audit["packages"][NAME]["stacks"]) == {"native", "original", "k8-compact", "k6-compact"}
     result = cli.run(recipe, root, device="cpu", layers=2, witness=True, budgets=tiny.BUDGETS)
     assert result["status"] == "pilot" and result["units"] == ["embed", "layer-00", "layer-01"]
-    assert not (output / NAME / "cuteafd-mc.json").exists()
+    assert not (output / NAME / "cuteafd-mc.json").exists() and not (root / "reply-ref/output").exists()
     evidence = json.loads((root / "journal/layers/00002.json").read_text())["evidence"]
     assert evidence["frontier"] and len(evidence["hessians"]) == 4 and len(evidence["modules"]) == 7
     report = cli.verify(recipe, root, device="cpu", layers=2)

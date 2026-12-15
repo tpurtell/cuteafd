@@ -225,9 +225,9 @@ def test_reference_forward_preflight_passes_and_keeps_the_heldout_boundaries(sna
 
 def test_preflight_fails_closed_when_the_adapter_path_leaves_the_vendor_forward(snapshot, tmp_path, monkeypatch):
     source = sourcing.SnapshotSource(snapshot)
-    forward = glm5_flash._Experts.forward
-    monkeypatch.setattr(glm5_flash._Experts, "forward",
-                        lambda self, chunk, restored, workspace: forward(self, chunk, restored, workspace) * 1.5)
+    down = glm5_flash._Experts.down
+    monkeypatch.setattr(glm5_flash._Experts, "down",
+                        lambda self, activation, restored, workspace: down(self, activation, restored, workspace) * 1.5)
     with pytest.raises(ValueError, match="layer-03 differs from the vendor forward"):
         preflight.run(glm5_flash.Adapter, source, probes(), tmp_path / "routed", device="cpu")
     monkeypatch.undo()

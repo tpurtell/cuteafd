@@ -532,9 +532,9 @@ else:
 
     def test_preflight_fails_closed_when_the_adapter_path_leaves_the_vendor_forward(snapshot, tmp_path, monkeypatch):
         source = sourcing.SnapshotSource(snapshot)
-        forward = qwen4_moe._Experts.forward
-        monkeypatch.setattr(qwen4_moe._Experts, "forward",
-                            lambda self, chunk, weights, workspace: forward(self, chunk, weights, workspace) * 1.5)
+        down = qwen4_moe._Experts.down
+        monkeypatch.setattr(qwen4_moe._Experts, "down",
+                            lambda self, activation, weights, workspace: down(self, activation, weights, workspace) * 1.5)
         with pytest.raises(ValueError, match="layer-00 differs from the vendor forward"):
             preflight.run(qwen4_moe.Adapter, source, probes(), tmp_path / "routed", device="cpu")
 
@@ -628,6 +628,14 @@ else:
         assert all(0 < row["heldout_nmse"] <= row["heldout_bar"] for row in rows)
         checked = verify.package(subject, plan, codec.codebook, package, exhaustive=True)
         assert checked["views"] == ["original", "k8-compact", "k6-compact"]
+        # The reply reference the encode accumulated is the stand-alone pass's, without the drafter.
+        import reply_ref
+        records, manifest = tiny.records(root, recipe, "calibration")
+        alone = reply_ref.source_pass(qwen4_moe.Adapter, source, [torch.tensor(row["input_ids"]) for row in records],
+                                      tmp_path / "alone", corpus_digest="tiny", dataset=manifest["dataset"],
+                                      device="cpu", window_tokens=1 << 20)
+        assert (package / reply_ref.SIDECAR).read_bytes() == Path(alone["sidecar"]).read_bytes()
+        assert json.loads((package / "cuteafd-mc.json").read_text())["reply_ref"]["layers"] == list(range(tiny.LAYERS))
 
     # 5. The corpus renderer: the checkpoint's own tokenizer, as the official example renders.
     def test_the_native_tokenizer_renders_the_official_example_with_the_panel_kwargs():

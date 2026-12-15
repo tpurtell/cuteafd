@@ -404,6 +404,30 @@ class _Reducer:
         return self.result
 
 
+class DownInputMean:
+    """The reply reference of one routed layer: per expert, the F64 column sum of its unweighted down_proj input, on
+    the device, and the row count, which the host knows.
+
+    The one accumulation every producer uses (the encode's replay, ``reply_ref.ReplyRefPass``): callers pass natural
+    routed rows of the calibration corpus only.
+    """
+
+    def __init__(self, experts, intermediate, device):
+        self.sums = torch.zeros((experts, intermediate), dtype=torch.float64, device=device)
+        self.rows = torch.zeros(experts, dtype=torch.int64)
+
+    @torch.inference_mode()
+    def add(self, expert, activation):
+        if activation.ndim != 2 or activation.shape[1] != self.sums.shape[1]:
+            raise ValueError("down input rows do not match the expert's intermediate width")
+        self.sums[expert].add_(activation.sum(0, dtype=torch.float64))
+        self.rows[expert] += len(activation)
+
+    def mean(self):
+        """F32 ``[E, I]``; an expert with no rows has a zero mean."""
+        return (self.sums / self.rows.clamp(min=1).to(self.sums)[:, None]).to(torch.float32)
+
+
 # What the causal pass asks of a family adapter (the W3 contract; see INTERFACES.md).
 
 @dataclass
@@ -677,10 +701,13 @@ class CausalPass:
     ``held_out`` (``(calibration records, row stride)``) marks the adapter's records after the first ones as held out:
     they are replayed, but enter no Hessian and no expert's selection, and every stride-th of their core input rows
     goes to the codecs that choose their core input scales there (``encode.gates_input_scales``).
+
+    ``reply_ref`` (a ``reply_ref.LayerSums``) takes each routed decoder layer's ``DownInputMean``, accumulated as the
+    experts are replayed and saved before the layer seals.
     """
 
     def __init__(self, adapter, prefetcher, journal, outputs, *, contract, profile, device,
-                 workers=None, cache=None, witness=False, hooks=None, held_out=None):
+                 workers=None, cache=None, witness=False, hooks=None, held_out=None, reply_ref=None):
         self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
         self.outputs = tuple(outputs)
         names = [output.key for output in self.outputs]
@@ -706,7 +733,7 @@ class CausalPass:
             raise ValueError("a codebook that chooses its core input scales needs held-out records")
         if held_out is not None and cache is not None:
             raise ValueError("the Hessian cache holds no held-out rows")
-        self.held_out = held_out
+        self.held_out, self.reply_ref = held_out, reply_ref
         self.contract, self.profile = contract, profile
         self.device = torch.device(device)
         self.workers = profile.workers if workers is None else workers
@@ -855,6 +882,8 @@ class CausalPass:
             timing.mark("experts_progress_ns")
             reducer = bank.reducer()
             math = adapter.expert_math(module, context)
+            means = (DownInputMean(spec.count, math.intermediate, self.device)
+                     if self.reply_ref is not None and unit in self.reply_ref.units else None)
 
             def commit(group, results):
                 for output in self.outputs:
@@ -885,9 +914,11 @@ class CausalPass:
             encoding.fit_groups(bank, spec, math, groups, self.prefetcher, codecs=self.targets,
                                 contract=self.contract, workers=self.workers, commit=commit, reducer=reducer,
                                 witness=self.witness, device=self.device,
-                                progress=progress, original=original)
+                                progress=progress, original=original, means=means)
             journal.progress(phase="replay")
             combined = reducer.finish()
+            if means is not None:
+                evidence["reply_ref"] = self.reply_ref.save(unit, means)
         edge = journal.next_edge(unit)
         state = xxhash.xxh3_128()
         for record in adapter.finish(module, context, combined, bank):

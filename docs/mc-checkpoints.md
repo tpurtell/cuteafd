@@ -156,22 +156,24 @@ The file's `__metadata__` is exactly `{"schema": "cuteafd-reply-ref-v1",
 Nothing is stored per Spark rank. The reply-wire transform derives each rank's
 direction at load as `W_down[:, slice] · mean`, which holds for any slicing.
 
-The means come from a SOURCE-only pass over the family's source checkpoint
-(`source` below), never from an encoder's causal quantized forward. They are
-computed once per family by `quantization/reply_ref.py`, so one file attaches to
-every quant made from that source. For example, the GLM Flash MUL1 and FITQ
-packages share one sidecar. The pass is the MCQ calibration pass over source
-weights on the pinned panel's calibration split. It counts only natural top-k
-routes, with no recovery candidates, no identity rows and no route gains. It
-accumulates in F64 and stores F32. An expert with no rows stores a zero mean and
-`rows = 0`. MTP layers are not covered.
+The means are the source checkpoint's (`source` below), over the pinned panel's
+calibration split, so one file attaches to every quant made from that source. They
+count only natural top-k routes, with no recovery candidates, no identity rows, no
+held-out records and no route gains. They accumulate in F64 and are stored as F32.
+An expert with no rows stores a zero mean and `rows = 0`. MTP layers are not covered.
 
-The MCQ encoder runs this pass as a pre-stage of every complete MC run. With
-`--reply-ref-store`, it first links the family store's sidecar for the same source
-(`<store>/<org>--<name>@<revision>/`, checked by SHA256, geometry and source) and
-fills the store otherwise. The writer copies the file into the package and lists
-it in the manifest, and `verify` checks it. Pilots and plain packages skip it.
-`reply_ref.py attach` adds a sidecar to an existing local package.
+MCQ calibrates on the source model's activations, so an MC encode accumulates the
+means itself, as it replays each layer's source experts. The sums are saved with each
+sealed layer, so a resumed run writes the same file. Every package of the run carries
+that one file, the writer lists it in the manifest, and `verify` checks it. Pilots and
+plain packages get no sidecar.
+
+`quantization/reply_ref.py run` computes the same means without an encode, for an
+existing package or a family that MCQ does not encode. It feeds the experts in windows
+of tokens, so its means can differ from an encode's in the last bits. `reply_ref.py
+store` keeps one sidecar per source (`<store>/<org>--<name>@<revision>/`), from its own
+run root or an encode's `RUN_ROOT/reply-ref`, and `reply_ref.py attach` adds a sidecar
+to an existing local package.
 
 ```json
 "reply_ref": {
