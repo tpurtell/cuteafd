@@ -2714,3 +2714,188 @@ fn healthy_multi_wave_prefill_lands_in_order_without_quiesce_or_health_fault() {
         assert!(cuteafd_transport::health::failure_reason().is_none());
     }
 }
+
+#[test]
+fn in_place_region_validates_bounds_devices_offsets_and_host_pages() -> Result<()> {
+    let buf = |addr: usize, bytes: usize, device_id: i32| CuteafdDeviceBuffer {
+        ptr: addr as *mut c_void, bytes, device_id, flags: 0,
+    };
+    const BASE: usize = 0x7f00_1000_0000;
+    const PAGE: usize = 4096;
+    // Sub-region followed by enough trailing bytes inside the arena covers whole host pages.
+    let arena = buf(BASE, 100 * 17105, 0);
+    let region_buf = buf(BASE + 100 * 10240, 100 * 5280, 0);
+    let region = InPlaceRegion::within(region_buf, arena)?;
+    assert_eq!((region.region().ptr, region.region().bytes, region.region().device_id),
+        (region_buf.ptr, region_buf.bytes, region_buf.device_id));
+    assert!(region.page_contained(PAGE), "trailing planes cover host page rounding");
+    assert!(region.page_contained(65536), "trailing planes also cover 64 KiB host pages");
+
+    // Multiple slots inside the single contiguous region resolve to distinct offsets.
+    for slot in 0..4usize {
+        let off = slot * 25 * 5280;
+        let slice = buf(region_buf.ptr as usize + off, 25 * 5280, 0);
+        assert_eq!(region.offset_of(slice, 13 * 5280)?, off);
+        assert_eq!(region.offset_of(slice, 25 * 5280)?, off);
+        assert!(region.offset_of(slice, 25 * 5280 + 1).is_err());
+    }
+
+    // Whole allocation whose end is NOT page-aligned fails page_contained (negative control).
+    let unaligned = InPlaceRegion::whole(buf(BASE, 8256 * 5280, 0))?;
+    assert!(!unaligned.page_contained(PAGE), "8256 * 5280 % 4096 == 2048 runs past its allocation");
+    let aligned = InPlaceRegion::whole(buf(BASE, 3 * 2752 * 6336, 0))?;
+    assert!(aligned.page_contained(PAGE), "MiMo V2.6 Pro 3x2752 wire is page-aligned");
+
+    // Invalid bounds, devices, and pointers are rejected.
+    assert!(InPlaceRegion::whole(buf(0, PAGE, 0)).is_err());
+    assert!(InPlaceRegion::whole(buf(BASE, 0, 0)).is_err());
+    assert!(InPlaceRegion::within(buf(BASE, PAGE, 1), arena).is_err());
+    assert!(InPlaceRegion::within(buf(BASE - 16, PAGE, 0), arena).is_err());
+    assert!(InPlaceRegion::within(buf(BASE + arena.bytes - 16, 32, 0), arena).is_err());
+    assert!(region.offset_of(buf(region_buf.ptr as usize, 5280, 1), 5280).is_err());
+    assert!(region.offset_of(buf(region_buf.ptr as usize - 16, 5280, 0), 5280).is_err());
+    assert!(region.offset_of(buf(region_buf.ptr as usize + region_buf.bytes - 16, 32, 0), 32).is_err());
+    assert!(!aligned.page_contained(0));
+    assert!(!aligned.page_contained(3000));
+    Ok(())
+}
+
+/// CPU-only verification of [`Waves::send_prefill_or_staged`] through `Native::post`:
+/// - `in_place = None` (decode) ALWAYS stays host-staged even above `IN_PLACE_MIN_BYTES`;
+/// - `in_place = Some(region)` below `IN_PLACE_MIN_BYTES` or on a link with `in_place = false`
+///   stays host-staged;
+/// - `in_place = Some(region)` at/above `IN_PLACE_MIN_BYTES` on an in-place link produces
+///   `DevicePayload::at(region.ptr, region.bytes, offset, wire_bytes)` with ONE constant
+///   `(plane, plane_bytes)` across multiple slots and variable tail lengths;
+/// - an unaligned region whose host pages overrun its backing allocation fails closed.
+#[test]
+fn send_prefill_or_staged_enforces_decode_threshold_offsets_and_page_containment() -> Result<()> {
+    use crate::shared::memory::DeviceAllocation;
+    struct EmptyFrame;
+    impl ReplyFrame for EmptyFrame {
+        fn len(&self) -> usize { 0 }
+        fn device_address(&self) -> Option<u64> { None }
+    }
+    struct CaptureTransport {
+        sends_device: bool,
+        captured: Arc<Mutex<Vec<Option<cuteafd_transport::DevicePayload>>>>,
+    }
+    impl Transport for CaptureTransport {
+        type Wave = ();
+        type Frame = EmptyFrame;
+        fn dispatch(&mut self, request: &ExpertProtocolV2Request, _landing: Option<&[cuteafd_transport::LandingSlice]>) -> Result<()> {
+            self.captured.lock().unwrap().push(request.device_payload());
+            Ok(())
+        }
+        fn poll(&mut self, _wave: &mut (), _sink: &mut dyn FnMut(usize, u32, EmptyFrame) -> Result<()>) -> Result<Option<u8>> {
+            Ok(Some(1))
+        }
+        fn timeout(&self) -> Duration { HANG }
+        fn abandon(&mut self) {}
+        fn retained_reply_slots(&self) -> Vec<usize> { vec![0] }
+        fn sends_device_payloads(&self) -> bool { self.sends_device }
+    }
+
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 40)?;
+    let (slots, unit_rows, hidden, topk) = (3usize, 256usize, 5120usize, 6usize);
+    let wire_row = 5280usize;
+    let reply_row = hidden * 2;
+    let reserve_rows = slots * unit_rows;
+    let arena = DeviceAllocation::new(&library, reserve_rows * 17105, crate::shared::memory::TEST)?;
+    let wire_base = CuteafdDeviceBuffer {
+        ptr: arena.buffer.ptr.cast::<u8>().wrapping_add(reserve_rows * 10240).cast(),
+        bytes: reserve_rows * wire_row, ..arena.buffer
+    };
+    let region = InPlaceRegion::within(wire_base, arena.buffer)?;
+    let control = HostAllocation::new(&library, Counter::words(slots) * LINE, crate::shared::memory::TEST)?;
+    let words = Words { base: control.buffer.ptr as usize, slots };
+
+    for sends_device in [true, false] {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let max_layout = RouteStaging::new(unit_rows, topk, wire_row)?;
+        let arenas: Vec<_> = (0..slots).map(|_| StagingArena::with_library(library.clone(), max_layout.bytes)).collect::<Result<_>>()?;
+        let mut native = Native {
+            transport: CaptureTransport { sends_device, captured: captured.clone() },
+            reply_formats: cuteafd_core::spark_reply::SparkReplyFormats::default(),
+            reply_payloads: vec![0; slots], prefill_rows: 0, compressed_prefill_rows: 0,
+            mixed_decode_rows: 0, timing: false, arenas,
+            unstaged_rows: bytes::Bytes::from(vec![0u8; if sends_device { max_layout.bytes } else { 0 }]),
+            words, pulls: Pulls { base: 0 }, slots, ranks: 1, row_bytes: reply_row, landing: 1,
+            placed: true, receiving: vec![(0, Vec::new(), Vec::new())], retained: VecDeque::new(),
+        };
+
+        let make_build = |rows: usize| -> BuildRequest {
+            Box::new(move |routes, wire| {
+                let descriptors = (0..rows as u32).map(|r| cuteafd_transport::ExpertProtocolV2RowDescriptor {
+                    row_id: u64::from(r), source_kind: cuteafd_transport::ExpertV2SourceKind::Prefill,
+                    source_request_id: 1, token_position: u64::from(r),
+                    route_offset: r * topk as u32, route_count: topk as u32,
+                }).collect();
+                ExpertProtocolV2Request::new_bytes(1, 1, 0, hidden as u32,
+                    cuteafd_transport::ExpertV2Dtype::Fp8E4m3Ue8m0K32, descriptors, routes, wire)
+            })
+        };
+        let slot_slice = |slot: usize, rows: usize| CuteafdDeviceBuffer {
+            ptr: wire_base.ptr.cast::<u8>().wrapping_add(slot * unit_rows * wire_row).cast(),
+            bytes: rows * wire_row, ..wire_base
+        };
+
+        // 1) Decode (`in_place = None`) stays staged even when wire_bytes >= IN_PLACE_MIN_BYTES.
+        // 2) Small prefill (`< IN_PLACE_MIN_BYTES`: 64 * 5280 = 337,920 B) stays staged.
+        // 3) Full prefill (`>= IN_PLACE_MIN_BYTES`: 256 * 5280 = 1,351,680 B) at slot 0, slot 1, slot 2
+        //    and a 200-row tail at slot 2 (`1,056,000 B >= 1 MiB`) all share ONE registered region
+        //    `(wire_base.ptr, wire_base.bytes)` at their respective offsets.
+        let cases = [
+            (unit_rows, 0usize, None, false),
+            (64usize, 1usize, Some(region), false),
+            (unit_rows, 0usize, Some(region), sends_device),
+            (unit_rows, 1usize, Some(region), sends_device),
+            (200usize, 2usize, Some(region), sends_device),
+        ];
+        for (seq, (rows, slot_idx, in_place, expect_device)) in cases.into_iter().enumerate() {
+            let sequence = seq as u32 + 1;
+            let layout = RouteStaging::new(rows, topk, wire_row)?;
+            let src = slot_slice(slot_idx, rows);
+            // SAFETY: test-only device pointers; `CaptureTransport` never posts RDMA.
+            let payload = match in_place {
+                None => None,
+                Some(r) => unsafe { r.resolve_payload(sends_device, src, layout.wire_bytes, 4096)? },
+            };
+            let job = Job {
+                sequence, slot: slot_idx, rows, payload_bytes: rows * reply_row,
+                source: Source::Staged { layout, build: make_build(rows), combined_reply: false, in_place: payload },
+                consumed: vec![(slot_idx, 0)], slice: (0, unit_rows * reply_row),
+                release: 1, sent: Instant::now(),
+            };
+            words.store(Counter::Staged(slot_idx), sequence);
+            let mut wave = native.post(job)?;
+            let info = WaveInfo { sequence, slot: slot_idx, rows,
+                payload_bytes: rows * reply_row, slice: (0, unit_rows * reply_row), release: 1 };
+            assert!(native.poll(&mut wave, &info)?);
+            native.publish(sequence);
+
+            let observed = captured.lock().unwrap().pop().unwrap();
+            if expect_device {
+                let payload = observed.expect("expected in-place DevicePayload");
+                assert_eq!(payload.plane(), wire_base.ptr as u64);
+                assert_eq!(payload.plane_bytes(), wire_base.bytes);
+                assert_eq!(payload.offset(), slot_idx * unit_rows * wire_row);
+                assert_eq!(payload.bytes(), rows * wire_row);
+            } else {
+                assert_eq!(observed, None, "wave should have stayed host-staged");
+            }
+        }
+
+        // Unaligned whole allocation whose trailing host page runs past the allocation fails closed.
+        if sends_device {
+            let bad_alloc = DeviceAllocation::new(&library, 200 * wire_row, crate::shared::memory::TEST)?;
+            let bad_region = InPlaceRegion::whole(bad_alloc.buffer)?;
+            assert!(!bad_region.page_contained(4096));
+            let err = unsafe { bad_region.resolve_payload(true, bad_alloc.buffer, 200 * wire_row, 4096) }.unwrap_err();
+            assert!(format!("{err:#}").contains("host pages"), "{err:#}");
+        }
+    }
+    Ok(())
+}

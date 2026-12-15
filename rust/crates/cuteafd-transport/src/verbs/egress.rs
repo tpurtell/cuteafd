@@ -26,10 +26,13 @@ unsafe impl Sync for EgressBuffer {}
 
 impl EgressBuffer {
     pub(crate) fn new(slot_bytes: usize, slots: usize) -> Result<Arc<Self>> {
+        Self::with_library(load_verbs_host_native_library()?, slot_bytes, slots)
+    }
+
+    pub(crate) fn with_library(library: Arc<NativeLibrary>, slot_bytes: usize, slots: usize) -> Result<Arc<Self>> {
         anyhow::ensure!(slots > 0, "empty egress slot ring");
         let bytes = slot_bytes.checked_mul(slots).context("egress slot extent overflow")?;
         anyhow::ensure!(bytes > 0, "empty egress buffer");
-        let library = load_verbs_host_native_library()?;
         let host = library.alloc_host_buffer(bytes, cuteafd_ffi::memory_ledger::Tag::new(cuteafd_ffi::memory_ledger::MemoryKind::Transport, "transport/egress"))?;
         Ok(Arc::new(Self { library, host, views: (0..slots).map(|_| Arc::new(())).collect(), slot_bytes }))
     }
@@ -88,6 +91,10 @@ impl StagingArena {
     /// A standalone pinned arena of `bytes` (not registered on any session).
     pub fn new(bytes: usize) -> Result<Self> {
         Ok(Self { buffer: EgressBuffer::new(bytes, 1)?, slot: 0 })
+    }
+    /// A standalone pinned arena backed by an explicit `NativeLibrary` (for CPU fixture tests).
+    pub fn with_library(library: Arc<NativeLibrary>, bytes: usize) -> Result<Self> {
+        Ok(Self { buffer: EgressBuffer::with_library(library, bytes, 1)?, slot: 0 })
     }
     /// Slot `slot` of a link's registered egress ring.
     pub(crate) fn of(buffer: &Arc<EgressBuffer>, slot: usize) -> Result<Self> {

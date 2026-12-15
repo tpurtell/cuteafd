@@ -1105,7 +1105,19 @@ fn device_payload_request_keeps_the_wire_prefix_and_has_no_host_frame() -> Resul
     assert!(device.clone().with_device_payload(plane).is_err());
     assert!(host.clone().with_device_payload(at(0x7f00_0000_0100, bytes + 512, bytes - 1)).is_err());
     assert!(host.clone().with_device_payload(at(0x7f00_0000_0100, bytes - 1, bytes)).is_err());
-    assert!(host.with_device_payload(at(0, bytes + 512, bytes)).is_err());
+    assert!(host.clone().with_device_payload(at(0, bytes + 512, bytes)).is_err());
+
+    // Offset slices inside a single multi-slot backing region preserve prefix and bounds-check cleanly.
+    let slice = |offset, region_bytes| unsafe { crate::DevicePayload::at(0x7f00_0000_1000, region_bytes, offset, bytes) };
+    let mid = host.clone().with_device_payload(slice(bytes, bytes * 3))?;
+    assert_eq!(mid.device_payload().map(|p| (p.plane(), p.plane_bytes(), p.offset(), p.bytes())),
+        Some((0x7f00_0000_1000, bytes * 3, bytes, bytes)));
+    assert_eq!(frame.encode_gathered_request_prefix(&mid)?, host_prefix.as_slice());
+    let tail = host.clone().with_device_payload(slice(bytes * 2, bytes * 3))?;
+    assert_eq!(tail.device_payload().unwrap().offset(), bytes * 2);
+    assert!(host.clone().with_device_payload(slice(bytes * 2 + 1, bytes * 3)).is_err());
+    assert!(host.clone().with_device_payload(slice(usize::MAX, bytes * 3)).is_err());
+    assert!(host.with_device_payload(slice(bytes * 3 + 1, bytes * 3)).is_err());
     Ok(())
 }
 

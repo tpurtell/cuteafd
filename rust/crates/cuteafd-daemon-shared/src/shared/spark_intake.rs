@@ -2166,6 +2166,29 @@ impl<'a> SparkLink<'a> {
         self.idle_transport()?.set_expect_installed_grouping(expected)
     }
 
+    /// Closes the exchange worker (releasing any queued waits if waves are still
+    /// outstanding), returning the transport to this link while retaining intake
+    /// planes and reply frames so the caller can drain compute streams before
+    /// dropping the link (which destroys QPs and device request-plane MRs).
+    pub fn close_exchange(&mut self) {
+        if let Some(exchange) = self.exchange.take() {
+            match exchange.close::<SparkExperts>() {
+                Ok((transport, frames, result)) => {
+                    if let Err(error) = self.intake.keep_frames(frames) {
+                        tracing::error!(error = %format!("{error:#}"), "retaining Spark reply frames during close");
+                    }
+                    self.transport = Some(transport);
+                    if let Err(error) = result {
+                        tracing::warn!(error = %format!("{error:#}"), "Spark exchange closed with a failure");
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(error = %format!("{error:#}"), "Spark exchange worker failed to close");
+                }
+            }
+        }
+    }
+
     /// Terminal teardown, step 1: closes the exchange (releasing every queued
     /// wait), takes its transport back and quiesces the QPs (#784: the
     /// exchange owns the transport once started).

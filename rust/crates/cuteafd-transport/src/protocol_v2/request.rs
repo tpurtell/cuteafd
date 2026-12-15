@@ -717,7 +717,8 @@ impl ExpertProtocolV2Request {
         if let Some(payload) = self.device_payload {
             // The checksum and a stream plan are computed from host bytes.
             if !self.hidden_payload.is_empty() || payload.plane == 0 || payload.bytes == 0
-                || payload.bytes > payload.plane_bytes || stream_plan || self.debug_checksum_enabled()
+                || payload.offset > payload.plane_bytes || payload.bytes > payload.plane_bytes - payload.offset
+                || stream_plan || self.debug_checksum_enabled()
             {
                 bail!("ExpertProtocolV2 request device payload is invalid for this request");
             }

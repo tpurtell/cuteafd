@@ -793,4 +793,56 @@ mod tests {
         assert!(encoder_units(&[&vec![0; 4097]]).is_err());
         Ok(())
     }
+
+    /// Write-before-reply-landed safety for GPU-memory prefill ingress: while a
+    /// slot has an in-flight Spark wave, no later step (`Begin`, `Attention`,
+    /// `Local`, or `Send`) may touch that slot's `BackboneRouterStorage` window
+    /// before its matching `Land` queues `Landed`.
+    #[test]
+    fn encoder_units_never_rewrite_router_slot_while_wave_in_flight() -> Result<()> {
+        let chunk = vec![0u32; 2752];
+        for waves in 1..=4usize {
+            for count in [1usize, waves, waves * 2 + 1] {
+                let chunks: Vec<&[u32]> = (0..count).map(|_| chunk.as_slice()).collect();
+                let mut units = encoder_units(&chunks)?;
+                for unit in &mut units { unit.slot = unit.index % waves; }
+                for local_prefix in [0usize, 3, 10, 19] {
+                    let routes: Vec<_> = (0..20).map(|layer| if layer < local_prefix {
+                        FfnRoute::Local
+                    } else { FfnRoute::Spark }).collect();
+                    let schedule = prefill_schedule(&routes, &units, waves)?;
+                    let mut inflight_by_slot: Vec<Option<(usize, usize)>> = vec![None; waves];
+                    let mut fifo = std::collections::VecDeque::new();
+                    for step in schedule {
+                        match step {
+                            Step::Begin { unit } | Step::Attention { unit, .. } | Step::Local { unit, .. } => {
+                                let slot = units[unit].slot;
+                                assert!(inflight_by_slot[slot].is_none(),
+                                    "waves={waves} step={step:?} rewrites slot {slot} while {:?} is in flight",
+                                    inflight_by_slot[slot]);
+                            }
+                            Step::Send { layer, unit } => {
+                                let slot = units[unit].slot;
+                                assert!(inflight_by_slot[slot].is_none(),
+                                    "waves={waves} Send({layer}, {unit}) overwrites slot {slot} while {:?} is in flight",
+                                    inflight_by_slot[slot]);
+                                inflight_by_slot[slot] = Some((unit, layer));
+                                fifo.push_back((unit, layer));
+                            }
+                            Step::Land { layer, unit } => {
+                                assert_eq!(fifo.pop_front(), Some((unit, layer)));
+                                let slot = units[unit].slot;
+                                assert_eq!(inflight_by_slot[slot].take(), Some((unit, layer)));
+                            }
+                            Step::End { unit } | Step::Commit { unit } => {
+                                assert!(inflight_by_slot[units[unit].slot].is_none());
+                            }
+                        }
+                    }
+                    assert!(fifo.is_empty() && inflight_by_slot.iter().all(Option::is_none));
+                }
+            }
+        }
+        Ok(())
+    }
 }

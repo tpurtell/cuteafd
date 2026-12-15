@@ -431,14 +431,16 @@ pub struct ExpertProtocolV2ResponseHeader {
     pub pace: Option<(u32, u32)>,
 }
 
-/// A request payload that stays in device memory: the first `bytes` of the
-/// device plane at `plane` (`plane_bytes` long). A registered RDMA session
-/// registers the plane once and its NIC reads the payload from there, so no
-/// host copy of it exists.
+/// A request payload that stays in device memory: `bytes` at `offset` inside
+/// the device region at `plane` (`plane_bytes` long). A registered RDMA
+/// session registers the whole region once and its NIC reads each wave's
+/// payload from `plane + offset`, so no host copy of it exists and multi-slot
+/// contiguous planes reuse a single registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DevicePayload {
     plane: u64,
     plane_bytes: usize,
+    offset: usize,
     bytes: usize,
 }
 
@@ -446,23 +448,35 @@ impl DevicePayload {
     /// The first `bytes` of the `plane_bytes`-long device plane at `plane`.
     ///
     /// # Safety
+    /// As [`Self::at`] with `offset = 0`.
+    pub unsafe fn new(plane: u64, plane_bytes: usize, bytes: usize) -> Self {
+        // SAFETY: forwarded from caller.
+        unsafe { Self::at(plane, plane_bytes, 0, bytes) }
+    }
+
+    /// `bytes` at byte `offset` inside the `plane_bytes`-long device region at `plane`.
+    ///
+    /// # Safety
     /// - `plane` is live device memory of `plane_bytes` bytes and stays
     ///   allocated until the queue pair of every transport session it is
-    ///   sent on is destroyed (a session keeps the plane registered once it
+    ///   sent on is destroyed (a session keeps the region registered once it
     ///   has sent from it). Where a queue pair cannot be destroyed, the
-    ///   session is kept and the plane must never be freed;
-    /// - whatever wrote the payload has completed on the device;
-    /// - nothing rewrites the payload before every reply to its request has
-    ///   arrived (each rank's SEND has then completed), or, for a failed or
-    ///   cancelled request, before its transport gave the request up: it
-    ///   then delivers no reply to it. A SEND of such a request may still
-    ///   be queued, and reads whatever the plane holds when it goes out;
-    ///   the caller discards everything that request produces.
-    pub unsafe fn new(plane: u64, plane_bytes: usize, bytes: usize) -> Self {
-        Self { plane, plane_bytes, bytes }
+    ///   session is kept and the region must never be freed;
+    /// - whatever wrote `[plane + offset, plane + offset + bytes)` has
+    ///   completed on the device;
+    /// - nothing rewrites `[plane + offset, plane + offset + bytes)` before
+    ///   every reply to its request has arrived (each rank's SEND has then
+    ///   completed), or, for a failed or cancelled request, before its
+    ///   transport gave the request up: it then delivers no reply to it. A
+    ///   SEND of such a request may still be queued, and reads whatever the
+    ///   slice holds when it goes out; the caller discards everything that
+    ///   request produces.
+    pub unsafe fn at(plane: u64, plane_bytes: usize, offset: usize, bytes: usize) -> Self {
+        Self { plane, plane_bytes, offset, bytes }
     }
     pub fn plane(&self) -> u64 { self.plane }
     pub fn plane_bytes(&self) -> usize { self.plane_bytes }
+    pub fn offset(&self) -> usize { self.offset }
     pub fn bytes(&self) -> usize { self.bytes }
 }
 

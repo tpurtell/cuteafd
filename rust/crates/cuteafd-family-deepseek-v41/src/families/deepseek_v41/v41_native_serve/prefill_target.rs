@@ -700,6 +700,17 @@ impl<'a, P: PrefillTarget<'a>> PrefillSlots<'a, P> {
     }
 }
 
+impl<'a, P: PrefillTarget<'a>> Drop for PrefillSlots<'a, P> {
+    fn drop(&mut self) {
+        // Retire every prefill Spark link (destroying its QPs and dma-buf
+        // request-plane registrations) before any slot's pass drops its shared
+        // `BackboneRouterStorage`.
+        for (_, transport) in &mut self.slots {
+            P::retire_link(transport);
+        }
+    }
+}
+
 pub trait PrefillTarget<'a>: VerificationTarget<'a> + Sized {
     fn visit_graph_banks(&mut self, f: &mut crate::shared::decode_graph::device::GraphVisitor<'_>) -> Result<()>;
     type Suffix;
@@ -708,6 +719,9 @@ pub trait PrefillTarget<'a>: VerificationTarget<'a> + Sized {
     type PrefillLink;
     fn take_link(transport: &mut Self::Transport) -> Result<Self::PrefillLink>;
     fn restore_link(transport: &mut Self::Transport, link: Self::PrefillLink) -> Result<()>;
+    /// Drains `transport` and drops its Spark link before any slot pass frees
+    /// router storage registered for in-place prefill sends.
+    fn retire_link(transport: &mut Self::Transport);
     fn new_packed_storage(&self, lib: &'a NativeLibrary, unit: usize, concurrency: usize) -> Result<Self::Suffix>;
     fn new_packed_suffix(storage: &Self::Suffix,
         segments: &[crate::shared::prefill_packing::Segment]) -> Result<Self::Suffix>;
@@ -759,6 +773,7 @@ impl<'a> PrefillTarget<'a> for TargetPass<'_, 'a> {
     fn restore_link(transport: &mut Self::Transport, link: Self::PrefillLink) -> Result<()> {
         transport.restore_link(link)
     }
+    fn retire_link(transport: &mut Self::Transport) { transport.retire_link(); }
     fn new_packed_storage(&self, lib: &'a NativeLibrary, unit: usize, concurrency: usize) -> Result<Self::Suffix> {
         EncoderSuffix::packed_storage(lib, unit, concurrency)
     }
@@ -828,6 +843,12 @@ impl<'a> PrefillTarget<'a> for DistributedTargetPass<'_, 'a> {
         let device = transport.device;
         ensure!(link.device.id == device.id, "prefill link device differs from slot 0's");
         device.run(|| transport.get_mut().restore_link(link.into_inner()))
+    }
+    fn retire_link(transport: &mut Self::Transport) {
+        let device = transport.device;
+        if let Err(error) = device.run(|| { transport.get_mut().retire_link(); Ok(()) }) {
+            tracing::error!(%error, "retiring distributed prefill Spark link");
+        }
     }
     fn new_packed_storage(&self, lib: &'a NativeLibrary, unit: usize, concurrency: usize) -> Result<Self::Suffix> {
         self.encoder_device()?.own(|| EncoderSuffix::packed_storage(lib, unit, concurrency))
@@ -1734,5 +1755,29 @@ mod unit_exit_tests {
         let router = include_str!("../v41_backbone_router.rs");
         let discard = body(router, "pub fn discard_ring(");
         assert!(discard.find("self.synchronize()?").unwrap() < discard.find("self.ring_pending.clear()").unwrap(), "{discard}");
+    }
+
+    /// `PrefillSlots::drop` must retire every Spark link (destroying its QPs
+    /// and dma-buf request-plane registrations) before any slot's `TargetPass`
+    /// drops its shared `BackboneRouterStorage` — including 1-wave configs
+    /// where slot 0 holds the sole `Rc<BackboneRouterStorage>`.
+    #[test]
+    fn prefill_slots_drop_retires_spark_links_before_router_storage() {
+        let source = include_str!("prefill_target.rs");
+        let drop_impl = &source[source.find("impl<'a, P: PrefillTarget<'a>> Drop for PrefillSlots").unwrap()..];
+        let drop_body = &drop_impl[..drop_impl.find("\n}\n").unwrap()];
+        assert!(drop_body.contains("P::retire_link(transport)"), "{drop_body}");
+        let coord = include_str!("../v41_experts/coordinator.rs");
+        let retire = &coord[coord.find("pub fn retire_link(&mut self)").unwrap()..];
+        let retire = &retire[..retire.find("\n    }\n").unwrap()];
+        assert!(retire.find("link.close_exchange()").unwrap() < retire.find("self.synchronize()").unwrap());
+        assert!(retire.find("self.synchronize()").unwrap() < retire.find("drop(self.link.take())").unwrap());
+        // Decode lanes also declare `pass` before `transport` so `transport` drops first.
+        for (name, serve) in [("1 RTX", include_str!("../v41_native_serve.rs")),
+            ("2 RTX", include_str!("distributed.rs"))] {
+            let pass_at = serve.find("let mut pass =").unwrap_or_else(|| panic!("{name}: pass"));
+            let transport_at = serve.find("let mut transport = decode_transport").unwrap_or_else(|| panic!("{name}: transport"));
+            assert!(pass_at < transport_at, "{name}: decode transport must drop before pass");
+        }
     }
 }

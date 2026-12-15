@@ -113,7 +113,9 @@ impl VerbsHostProtocolV2PersistentClientSession {
         let send_started = config.timing.then(Instant::now);
         let slot_offset = self.request_ring.slot_offset(self.request_send_sequence);
         let wr_id = VERBS_HOST_SEND_WR_ID + (self.request_send_sequence % self.request_ring.depth) as u64;
-        let device_region = request.device_payload().map(|payload| self.device_payload_region(payload)).transpose()?;
+        let device_region = request.device_payload()
+            .map(|payload| Ok::<_, anyhow::Error>((self.device_payload_region(payload)?, payload.offset())))
+            .transpose()?;
         let payload_region = self.egress.as_ref()
             .and_then(|(buffer, region)| Some((*region, buffer.offset_of(&request.hidden_payload)?)))
             .filter(|_| !request.hidden_payload.is_empty());
@@ -129,11 +131,11 @@ impl VerbsHostProtocolV2PersistentClientSession {
         let (head, payload) = slot.split_at_mut(prefix_bytes);
         head.copy_from_slice(self.request_frame.as_slice());
         let egress_slot = match (device_region, payload_region) {
-            (Some(region), _) => {
+            (Some((region, offset)), _) => {
                 // The header from this session's slot, the payload straight
                 // from device memory: the NIC never reads it from the host.
                 self.endpoint.library.rdma_rc_endpoint_post_send_slot_region(self.endpoint.info.handle, slot_offset,
-                    prefix_bytes, region, 0, request.payload_len(), wr_id)?;
+                    prefix_bytes, region, offset, request.payload_len(), wr_id)?;
                 self.endpoint.traffic.sent(bytes);
                 None
             }

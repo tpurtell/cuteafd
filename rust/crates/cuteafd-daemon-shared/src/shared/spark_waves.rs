@@ -109,6 +109,128 @@ pub type BuildRequest = Box<dyn FnOnce(Vec<ExpertProtocolV2RouteEntry>, bytes::B
 /// nothing measurable, and a staged request leaves its plane free at once.
 pub const IN_PLACE_MIN_BYTES: usize = 1 << 20;
 
+pub fn host_page_size() -> Result<usize> {
+    // SAFETY: sysconf(_SC_PAGESIZE) has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    ensure!(page > 0, "host page size is unavailable (sysconf returned {page})");
+    let page = usize::try_from(page).context("host page size overflow")?;
+    ensure!(page.is_power_of_two(), "host page size {page} is not a power of two");
+    Ok(page)
+}
+
+/// A fixed, long-lived device region that [`Waves::send_prefill_or_staged`]
+/// sends prefill expert input rows from without copying them through host
+/// memory.
+///
+/// Registering one whole contiguous region `(region.ptr, region.bytes)` instead
+/// of per-wave row slices keeps each transport session's dma-buf region count
+/// O(1) across variable chunk/tail lengths and dynamic slot windows. The host
+/// pages covering `region` (`[floor(start, PAGE), ceil(end, PAGE))`) must lie
+/// inside its owning CUDA allocation (`backing`), because `register_device_dmabuf`
+/// exports whole host pages and refuses a rounded range that runs past the
+/// allocation.
+#[derive(Debug, Clone, Copy)]
+pub struct InPlaceRegion {
+    region: CuteafdDeviceBuffer,
+    backing_offset: usize,
+    backing_bytes: usize,
+}
+
+impl PartialEq for InPlaceRegion {
+    fn eq(&self, other: &Self) -> bool {
+        self.region.ptr == other.region.ptr
+            && self.region.bytes == other.region.bytes
+            && self.region.device_id == other.region.device_id
+            && self.region.flags == other.region.flags
+            && self.backing_offset == other.backing_offset
+            && self.backing_bytes == other.backing_bytes
+    }
+}
+impl Eq for InPlaceRegion {}
+
+impl InPlaceRegion {
+    /// A region backed by its own whole `DeviceAllocation`.
+    pub fn whole(allocation: CuteafdDeviceBuffer) -> Result<Self> {
+        Self::within(allocation, allocation)
+    }
+
+    /// A fixed sub-region inside a larger `DeviceAllocation` (`backing`).
+    pub fn within(region: CuteafdDeviceBuffer, backing: CuteafdDeviceBuffer) -> Result<Self> {
+        ensure!(!region.ptr.is_null() && !backing.ptr.is_null() && region.bytes > 0 && backing.bytes > 0,
+            "in-place Spark device region is empty or null");
+        ensure!(region.device_id == backing.device_id,
+            "in-place Spark device region GPU {} differs from backing allocation GPU {}",
+            region.device_id, backing.device_id);
+        let start = region.ptr as usize;
+        let base = backing.ptr as usize;
+        ensure!(start >= base, "in-place Spark device region starts before its backing allocation");
+        let backing_offset = start - base;
+        ensure!(backing_offset <= backing.bytes && region.bytes <= backing.bytes - backing_offset,
+            "in-place Spark device region ({backing_offset} + {} bytes) exceeds its {}-byte backing allocation",
+            region.bytes, backing.bytes);
+        Ok(Self { region, backing_offset, backing_bytes: backing.bytes })
+    }
+
+    /// The whole device region registered with the transport session.
+    pub fn region(&self) -> CuteafdDeviceBuffer { self.region }
+
+    /// Whether the host pages covering `self.region` lie inside its owning
+    /// backing allocation (assuming `backing.ptr` is host-page aligned, as
+    /// `cudaMalloc` guarantees for allocations carrying in-place waves).
+    pub fn page_contained(&self, page_size: usize) -> bool {
+        page_size > 0 && page_size.is_power_of_two()
+            && self.backing_offset.checked_add(self.region.bytes)
+                .and_then(|end| end.checked_next_multiple_of(page_size))
+                .is_some_and(|rounded| rounded <= self.backing_bytes)
+    }
+
+    /// Byte offset of `source` (of at least `wire_bytes`) inside `self.region`.
+    pub fn offset_of(&self, source: CuteafdDeviceBuffer, wire_bytes: usize) -> Result<usize> {
+        ensure!(!source.ptr.is_null() && source.bytes >= wire_bytes,
+            "Spark in-place source is short ({} < {wire_bytes} bytes) or null", source.bytes);
+        ensure!(source.device_id == self.region.device_id,
+            "Spark in-place source GPU {} differs from registered region GPU {}",
+            source.device_id, self.region.device_id);
+        let ptr = source.ptr as usize;
+        let base = self.region.ptr as usize;
+        ensure!(ptr >= base, "Spark in-place source starts before its registered region");
+        let offset = ptr - base;
+        ensure!(offset <= self.region.bytes && wire_bytes <= self.region.bytes - offset,
+            "Spark in-place source ({offset} + {wire_bytes} bytes) exceeds its {}-byte registered region",
+            self.region.bytes);
+        Ok(offset)
+    }
+
+    /// Resolves whether a prefill wave of `wire_bytes` starting at `source`
+    /// goes straight from this region (`Some(DevicePayload)`) or stays
+    /// host-staged (`None`). Always validates `source` against `self.region`,
+    /// and fails closed if the region's host pages run past its allocation when
+    /// an in-place send is eligible.
+    ///
+    /// # Safety
+    /// As [`cuteafd_transport::DevicePayload::at`] when this returns `Ok(Some(_))`.
+    pub(crate) unsafe fn resolve_payload(
+        self,
+        sends_device: bool,
+        source: CuteafdDeviceBuffer,
+        wire_bytes: usize,
+        page_size: usize,
+    ) -> Result<Option<cuteafd_transport::DevicePayload>> {
+        let offset = self.offset_of(source, wire_bytes)?;
+        if sends_device && wire_bytes >= IN_PLACE_MIN_BYTES {
+            ensure!(self.page_contained(page_size),
+                "Spark in-place region ({} + {} bytes) host pages ({page_size} B) run past its {}-byte allocation",
+                self.backing_offset, self.region.bytes, self.backing_bytes);
+            // SAFETY: forwarded from caller.
+            Ok(Some(unsafe {
+                cuteafd_transport::DevicePayload::at(self.region.ptr as u64, self.region.bytes, offset, wire_bytes)
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 /// Reply extent is independent of the reserved slot stride (mixed-format planes).
 pub fn validate_payload(payload_bytes: usize, capacity: usize) -> Result<()> {
     ensure!(payload_bytes > 0 && payload_bytes <= capacity,
@@ -1617,6 +1739,34 @@ impl<'a> Waves<'a> {
         let in_place = (self.in_place && layout.wire_bytes >= IN_PLACE_MIN_BYTES).then(|| unsafe {
             cuteafd_transport::DevicePayload::new(sources[2].ptr as u64, sources[2].bytes, layout.wire_bytes) });
         self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place },
+            Some((stream, layout, sources)))
+    }
+
+    /// Sends a prefill wave straight from GPU memory (`in_place = Some(region)`)
+    /// when this link supports device payloads and `layout.wire_bytes >= IN_PLACE_MIN_BYTES`;
+    /// otherwise stages all three buffers in host memory ([`Self::send`]).
+    ///
+    /// Decode waves MUST pass `in_place = None` so decode stays staged.
+    /// When `in_place` is `Some(region)`, `sources[2]` is validated against
+    /// `region` on every call (even on pinned links or below [`IN_PLACE_MIN_BYTES`]),
+    /// and the transport registers the whole `region` once and gathers each
+    /// wave's rows at `sources[2]`'s byte offset inside it.
+    ///
+    /// # Safety
+    /// As [`Self::send_in_place`], applied to `[sources[2].ptr, sources[2].ptr + layout.wire_bytes)`
+    /// for rewrite ordering behind this wave's `Landed` wait, and to `region`'s
+    /// owning backing allocation for lifetime outliving every queue pair of this link.
+    pub unsafe fn send_prefill_or_staged(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
+        sources: [CuteafdDeviceBuffer; 3], in_place: Option<InPlaceRegion>, stream: *mut c_void,
+        combined_reply: bool, build: BuildRequest) -> Result<WaveTicket> {
+        let payload = match in_place {
+            None => None,
+            // SAFETY: this function's contract and fence are `DevicePayload::at`'s.
+            Some(region) => unsafe {
+                region.resolve_payload(self.in_place, sources[2], layout.wire_bytes, host_page_size()?)?
+            },
+        };
+        self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place: payload },
             Some((stream, layout, sources)))
     }
 

@@ -872,10 +872,12 @@ pub struct MimoEngine<'a> {
     exchange: Option<Rc<PeerExchange<'a>>>,
     /// Per layer: the paged record pool (full) or the rings (SWA).
     kv: Vec<Rc<Allocation<'a>>>,
+    /// Drop Spark links (and their registered device request planes) before
+    /// the workspaces that own `x` and `wire` are freed.
+    experts: Option<Experts<'a>>,
     workspace: RefCell<Option<Workspace<'a>>>,
     decode_workspace: RefCell<Option<Workspace<'a>>>,
     prefill_kv_wide: RefCell<Option<Rc<Dev<'a>>>>,
-    experts: Option<Experts<'a>>,
     pub(super) expert_usage: Option<cuteafd_ffi::expert_usage::ExpertUsage<'a>>,
     packed_row_cap: Cell<Option<usize>>,
     packed_programs: crate::shared::prefill_packing::ProgramInventory,
@@ -3617,23 +3619,34 @@ impl<'a> MimoEngine<'a> {
         }
     }
 
-    /// A wave on the link's exchange: routes and expert input rows copy into
-    /// the wave slot's pinned staging on the stream, and the worker builds and
-    /// posts the request once they complete. This thread does not wait for
-    /// the GPU. Complete with [`Self::wave_land`].
+    /// A wave on the link's exchange: routes copy into the wave slot's pinned
+    /// staging on the stream; prefill expert input rows (`w.wire` for FP8 or
+    /// `w.x` for BF16) stay in GPU memory and go out via
+    /// [`crate::shared::spark_waves::Waves::send_prefill_or_staged`] when the
+    /// link supports device payloads and the payload is at least
+    /// [`crate::shared::spark_waves::IN_PLACE_MIN_BYTES`]. Decode requests
+    /// stay host-staged. This thread does not wait for the GPU. Complete with
+    /// [`Self::wave_land`].
     fn wave_send(&self, w: &Workspace<'_>, index: usize, t: usize, kind: ExpertV2SourceKind, bf16_input: bool,
         exchange: &mut crate::shared::spark_waves::Waves<'_>, origins: Option<crate::shared::prefill_pipeline::ReplyOrigins>) -> Result<crate::shared::spark_waves::WaveTicket> {
         let (h, topk) = (self.cfg.hidden, self.cfg.topk);
         let layout = crate::shared::experts::staging::RouteStaging::new(t, topk,
             if bf16_input { h * 2 } else { h + h / 32 })?;
         let input = if bf16_input { &w.x } else { &w.wire };
+        let in_place = in_place_prefill_region(kind, input)?;
         ensure!(exchange.ranks() <= MAX_RANKS, "{} Spark ranks exceed the reduction planes", exchange.ranks());
-        // SAFETY: ids, weights and input rows hold this wave's `t` rows in
-        // stream order; the copies read them before later stream work.
         let combined_reply = origins.as_ref().map_or_else(|| crate::shared::spark_waves::single_reply_eligible(t, kind),
             crate::shared::prefill_pipeline::ReplyOrigins::combined_reply_eligible);
+        // SAFETY: ids, weights and input rows hold this wave's `t` rows in
+        // stream order. For prefill waves sent in place, each in-flight unit
+        // owns a disjoint slot slice of `input._owner` (`w.x` or `w.wire`) and
+        // rewrites it only on `self.stream` behind this wave's `Landed` wait in
+        // `wave_land`; `MimoEngine` declares `experts` before `workspace` so
+        // `SparkLink` destroys its QPs and dma-buf MRs before `workspace` frees
+        // `x`/`wire`, and failed `terminal_shutdown` retains the engine (`Retained`).
         unsafe {
-            exchange.send(t, exchange.compact_payload(t), layout, [w.route_ids.buffer, w.route_weights.buffer, input.buffer], self.stream, combined_reply,
+            exchange.send_prefill_or_staged(t, exchange.compact_payload(t), layout,
+                [w.route_ids.buffer, w.route_weights.buffer, input.buffer], in_place, self.stream, combined_reply,
                 Box::new(move |routes, wire| {
                     let mut request = mimo_request(routes, wire, index, t, h, topk, kind, bf16_input)?;
                     if let Some(origins) = origins { origins.apply(&mut request)?; }
@@ -3681,6 +3694,23 @@ unsafe fn record_mimo_routes(usage: Option<&cuteafd_ffi::expert_usage::ExpertUsa
         else { cuteafd_ffi::expert_usage::UsagePhase::Prefill };
     // SAFETY: the caller retains the selected real rows on this stream.
     unsafe { usage.routes(device, layer, phase)?.record(ids, rows, None, u32::MAX, true, stream) }
+}
+
+/// Decode requests stay staged; prefill waves send straight from the whole
+/// backing `DeviceAllocation` owning `w.wire` (FP8) or `w.x` (BF16).
+/// Odd diagnostic `--prefill-rows` whose standalone FP8 `wire` plane ends
+/// mid-host-page stay staged rather than failing dma-buf export; every
+/// 64-row-aligned prefill shape and every BF16 shape sends in place.
+fn in_place_prefill_region(
+    kind: ExpertV2SourceKind,
+    input: &Dev<'_>,
+) -> Result<Option<crate::shared::spark_waves::InPlaceRegion>> {
+    if kind != ExpertV2SourceKind::Prefill {
+        return Ok(None);
+    }
+    let region = crate::shared::spark_waves::InPlaceRegion::whole(input._owner.buffer)?;
+    let page = crate::shared::spark_waves::host_page_size()?;
+    Ok(region.page_contained(page).then_some(region))
 }
 
 /// A wave's request from its route entries and input rows (`wire` views the
@@ -4590,8 +4620,157 @@ mod bms_route_tests {
         let engine = fields("MimoEngine");
         let at = |field: &str| engine.iter().position(|f| f == field).unwrap_or_else(|| panic!("{field} in {engine:?}"));
         assert!(at("bms") < at("peer") && at("bms") < at("kv"));
+        assert!(at("graphs") < at("experts") && at("experts") < at("workspace") && at("experts") < at("decode_workspace"),
+            "Spark links must drop after captured graphs and before workspace request planes");
         assert_eq!(engine.last().map(String::as_str), Some("stream_owner"));
         assert_eq!(fields("Peer").last().map(String::as_str), Some("stream_owner"));
+    }
+
+    /// GPU-memory prefill ingress invariants for MiMo V2 (both V2 Flash and V2.6 Pro,
+    /// FP8 K32 `wire` and BF16 `x`):
+    /// - Whole backing allocations cover host pages (`page_contained(4096)`) with
+    ///   unchanged `MimoWorkspaceLayout` device byte counts;
+    /// - Every prefill slot (`unit_view(slot, ...)`) maps into ONE registered
+    ///   `InPlaceRegion` at disjoint byte offsets `slot * rows * stride`;
+    /// - Decode waves stay host-staged (`in_place_prefill_region` returns `None`);
+    /// - `prefill_schedule` never touches a slot while its Spark wave is in flight.
+    #[test]
+    fn mimo_gpu_prefill_ingress_regions_drop_order_and_slot_safety() -> anyhow::Result<()> {
+        use super::{in_place_prefill_region, Dev, ExpertInput};
+        use crate::shared::memory::DeviceAllocation;
+        use crate::shared::prefill_pipeline::{prefill_schedule, sequence_units, FfnRoute, Step};
+        use cuteafd_loader::families::mimo_v2::{MimoAttentionWorkspace, MimoExpertInput, MimoPrefillOutput,
+            MimoV2Config, MimoWorkspaceLayout, MimoWorkspaceOptions};
+        use cuteafd_transport::ExpertV2SourceKind;
+        use std::rc::Rc;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 40)?;
+        let make_cfg = |family: &str| -> anyhow::Result<MimoV2Config> {
+            let v = match family {
+                "mimo" => serde_json::json!({
+                    "model_type": "mimo_v2_flash", "vocab_size": 152576, "hidden_size": 4096, "num_hidden_layers": 48,
+                    "num_attention_heads": 64, "num_key_value_heads": 4, "head_dim": 192, "v_head_dim": 128,
+                    "swa_num_attention_heads": 64, "swa_num_key_value_heads": 8, "swa_head_dim": 192,
+                    "swa_v_head_dim": 128, "partial_rotary_factor": 0.334, "rope_theta": 5000000,
+                    "swa_rope_theta": 10000, "sliding_window": 128, "sliding_window_size": 128,
+                    "add_swa_attention_sink_bias": true, "add_full_attention_sink_bias": false,
+                    "intermediate_size": 16384, "n_routed_experts": 256, "num_experts_per_tok": 8,
+                    "moe_intermediate_size": 2048, "layernorm_epsilon": 1e-5, "attention_value_scale": 0.707,
+                }),
+                "mimof" => serde_json::json!({
+                    "model_type": "mimo_v2", "vocab_size": 152576, "hidden_size": 4096, "num_hidden_layers": 48,
+                    "num_attention_heads": 64, "num_key_value_heads": 4, "head_dim": 192, "v_head_dim": 128,
+                    "swa_num_attention_heads": 64, "swa_num_key_value_heads": 8, "swa_head_dim": 192,
+                    "swa_v_head_dim": 128, "partial_rotary_factor": 0.334, "rope_theta": 10000000,
+                    "swa_rope_theta": 10000, "sliding_window": 128, "sliding_window_size": 128,
+                    "add_swa_attention_sink_bias": true, "add_full_attention_sink_bias": false,
+                    "intermediate_size": 16384, "n_routed_experts": 256, "num_experts_per_tok": 8,
+                    "moe_intermediate_size": 2048, "layernorm_epsilon": 1e-6, "attention_value_scale": 0.707,
+                    "moe_router_dtype": "bfloat16",
+                }),
+                "mimop" => serde_json::json!({
+                    "model_type": "mimo_v2", "vocab_size": 152576, "hidden_size": 6144, "num_hidden_layers": 70,
+                    "num_attention_heads": 128, "num_key_value_heads": 8, "head_dim": 192, "v_head_dim": 128,
+                    "swa_num_attention_heads": 128, "swa_num_key_value_heads": 8, "swa_head_dim": 192,
+                    "swa_v_head_dim": 128, "partial_rotary_factor": 0.334, "rope_theta": 10000000,
+                    "swa_rope_theta": 10000, "sliding_window": 128, "sliding_window_size": 128,
+                    "add_swa_attention_sink_bias": true, "add_full_attention_sink_bias": false,
+                    "intermediate_size": 16384, "n_routed_experts": 384, "num_experts_per_tok": 8,
+                    "moe_intermediate_size": 2048, "layernorm_epsilon": 1e-5, "attention_value_scale": 0.612,
+                }),
+                _ => unreachable!(),
+            };
+            let cfg = MimoV2Config::from_hf(&v)?;
+            assert_eq!(cfg.program_family()?, family);
+            Ok(cfg)
+        };
+        for family in ["mimo", "mimof", "mimop"] {
+            let cfg = make_cfg(family)?;
+            let hidden = cfg.hidden;
+            for expert_input in [ExpertInput::Fp8, ExpertInput::Bf16, ExpertInput::Bf16Decode] {
+                let bf16 = expert_input.bf16(false);
+                let stride = if bf16 { hidden * 2 } else { hidden + hidden / 32 };
+                for waves in 1..=4usize {
+                    for rows in [64usize, 256, 2048, 2752, 4096] {
+                        let layout = MimoWorkspaceLayout::new(&cfg, MimoWorkspaceOptions {
+                            rows: rows as u64, waves: waves as u64, decode: false, lead: true,
+                            with_head: true, spark: true, max_context: 131072,
+                            expert_input: MimoExpertInput::from(expert_input),
+                            pool_pages: 64, kv_cache: MimoKvFormats::default(),
+                            attention: MimoAttentionWorkspace::Global,
+                            prefill_output: MimoPrefillOutput::LastRow,
+                            native_scratch_bytes: 256, head_workspace_bytes: 256,
+                        })?;
+                        let plane_bytes = if bf16 { layout.x } else { layout.wire } as usize;
+                        assert_eq!(plane_bytes, waves * rows * stride);
+                        let owner = Rc::new(DeviceAllocation::new(&library, plane_bytes, crate::shared::memory::TEST)?);
+                        let base = Dev { buffer: owner.buffer, _owner: owner };
+                        assert_eq!(in_place_prefill_region(ExpertV2SourceKind::Decode, &base)?, None,
+                            "decode must stay host-staged");
+                        let region = in_place_prefill_region(ExpertV2SourceKind::Prefill, &base)?
+                            .expect("prefill must select in-place region");
+                        assert!(region.page_contained(4096),
+                            "{family} hidden={hidden} bf16={bf16} {waves}x{rows} must cover 4K host pages");
+                        for slot in 0..waves {
+                            let view = base.view(slot * rows * stride, rows * stride)?;
+                            // Every slot maps into the ONE backing region at its disjoint offset.
+                            assert_eq!(in_place_prefill_region(ExpertV2SourceKind::Prefill, &view)?, Some(region));
+                            for live in [1usize, rows.min(199), rows] {
+                                assert_eq!(region.offset_of(view.buffer, live * stride)?, slot * rows * stride);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Odd diagnostic row count whose standalone FP8 `wire` plane stops mid-page stays host-staged.
+        let odd_owner = Rc::new(DeviceAllocation::new(&library, 300 * 4224, crate::shared::memory::TEST)?);
+        let odd_wire = Dev { buffer: odd_owner.buffer, _owner: odd_owner };
+        assert_eq!(in_place_prefill_region(ExpertV2SourceKind::Prefill, &odd_wire)?, None);
+
+        // Write-before-reply-landed safety across MiMo V2's 48 layers (layer 0 dense + MoE).
+        for waves in 1..=4usize {
+            let units = sequence_units(waves * 2752 + 512, 2752, waves, 48)?;
+            for onboarded in [0usize, 8, 24] {
+                let routes: Vec<_> = (0..48).map(|l| if l == 0 || l <= onboarded {
+                    FfnRoute::Local
+                } else { FfnRoute::Spark }).collect();
+                let mut inflight: Vec<Option<(usize, usize)>> = vec![None; waves];
+                let mut fifo = std::collections::VecDeque::new();
+                for step in prefill_schedule(&routes, &units, waves)? {
+                    match step {
+                        Step::Begin { unit } | Step::Attention { unit, .. } | Step::Local { unit, .. } => {
+                            let slot = units[unit].slot;
+                            assert!(inflight[slot].is_none(),
+                                "step {step:?} rewrites slot {slot}'s x/wire while {:?} is in flight", inflight[slot]);
+                        }
+                        Step::Send { layer, unit } => {
+                            let slot = units[unit].slot;
+                            assert!(inflight[slot].is_none(),
+                                "Send({layer}, {unit}) overwrites slot {slot} while {:?} is in flight", inflight[slot]);
+                            inflight[slot] = Some((unit, layer));
+                            fifo.push_back((unit, layer));
+                        }
+                        Step::Land { layer, unit } => {
+                            assert_eq!(fifo.pop_front(), Some((unit, layer)));
+                            assert_eq!(inflight[units[unit].slot].take(), Some((unit, layer)));
+                        }
+                        Step::End { unit } | Step::Commit { unit } => {
+                            assert!(inflight[units[unit].slot].is_none());
+                        }
+                    }
+                }
+                assert!(fifo.is_empty() && inflight.iter().all(Option::is_none));
+            }
+        }
+
+        let source = include_str!("engine.rs");
+        let send = &source[source.find("    fn wave_send(").unwrap()..source.find("    fn wave_land(").unwrap()];
+        assert!(send.contains("exchange.send_prefill_or_staged("));
+        assert!(!send.contains("exchange.send("));
+        Ok(())
     }
 
     /// One launch-rows scratch serves every BMS layer: `attention_on` runs part 0 (the
