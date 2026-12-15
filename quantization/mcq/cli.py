@@ -236,7 +236,7 @@ def long_context_mode(recipe, adapter_class):
         raise ValueError(
             f"adapter {recipe.adapter} does not declare whole-document calibration: compute attention over whole "
             f"records in query blocks with the family's own selection (indexer/top-k, sliding windows), memory "
-            f"bounded, pilot through the first long-attention layer, a preflight probe past the selection cutoff, "
+            f"bounded, pilot through the first long-attention layer, a layer probe past the selection cutoff, "
             f"then set whole_documents = True (docs/quantization/adding-a-family.md)")
     return recipe.long_context
 
@@ -332,7 +332,7 @@ def corpus(recipe, root, panel):
 def audit(recipe, root, *, layers=None):
     """Roles for every source tensor, the planned files and the working set. Reads headers only."""
     import torch
-    from . import adapters, encode
+    from . import adapters
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     prompts = []
     if (Path(root) / "corpus/manifest.json").exists():
