@@ -1139,9 +1139,11 @@ mod tests {
             experts.extend(&mut contract, &Activation::always(), 0)?;
             let ranks = experts.admitted_spark(&contract.facts(&[0, 0], 8)?, 0)?;
             assert_eq!(ranks.iter().map(|rank| rank.fitq_prefill).collect::<Vec<_>>(), [policy; 2]);
-            workspaces.push(ranks[0].workspace.device_bytes);
+            workspaces.push(ranks.iter().map(|rank| rank.workspace.device_bytes).collect::<Vec<_>>());
         }
-        assert!(workspaces[0] < workspaces[1], "int8 and exact price different programs: {workspaces:?}");
+        for (rank, (int8, exact)) in workspaces[0].iter().zip(&workspaces[1]).enumerate() {
+            assert!(int8 < exact, "rank {rank}: int8 and exact price different programs: {workspaces:?}");
+        }
         Ok(())
     }
 
