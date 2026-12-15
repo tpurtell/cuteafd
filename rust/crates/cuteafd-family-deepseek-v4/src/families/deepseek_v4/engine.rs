@@ -68,13 +68,16 @@ impl<'a> From<DeviceAllocation<'a>> for Dev<'a> {
 }
 
 impl<'a> Dev<'a> {
-    fn rows(&self, slot: usize, bytes: usize) -> Self {
-        let offset = slot * bytes;
-        assert!(offset + bytes <= self.buffer.bytes);
-        // SAFETY: each slot is a disjoint, bounded view; the shared owner outlives every view.
+    fn slice(&self, offset: usize, bytes: usize) -> Self {
+        assert!(offset.checked_add(bytes).is_some_and(|end| end <= self.buffer.bytes));
+        // SAFETY: bounded view inside `self.buffer`; the shared owner outlives every view.
         let ptr = unsafe { self.buffer.ptr.cast::<u8>().add(offset) }.cast();
         Self { buffer: cuteafd_ffi::CuteafdDeviceBuffer { ptr, bytes, ..self.buffer },
             _owner: std::rc::Rc::clone(&self._owner) }
+    }
+
+    fn rows(&self, slot: usize, bytes: usize) -> Self {
+        self.slice(slot * bytes, bytes)
     }
 }
 
@@ -479,6 +482,14 @@ struct UnitSlot<'a> {
     /// from a standalone pre or the previous layer's [`Close::Chain`]. Per lane, because
     /// other lanes' attention runs between a prefill unit's FFN close and its next layer.
     attn_in: Dev<'a>,
+    /// FP8 K32 routed-expert input rows of this lane, `[rows, dim + dim / 32]`.
+    /// On rank 0 prefill, each lane owns a distinct slice packed between `shared` and `attn_in`
+    /// so in-flight waves never overwrite each other's rows and every host page stays inside
+    /// the backing allocation.
+    wire: Dev<'a>,
+    /// Rank 0 prefill lane's `wire` as the Spark request plane ([`crate::shared::spark_waves::Waves::send_from`]).
+    /// `None` for decode and rank 1 (decode stays staged; rank 1 never sends to Sparks).
+    request: Option<crate::shared::spark_waves::RequestPlane>,
     /// Persistent TP2 payload: consumed before this lane advances to another layer.
     payload: Option<Dev<'a>>,
     tables: StepBuffers<'a>,
@@ -504,7 +515,6 @@ struct Workspace<'a> {
     /// Routes: expert ids (U32) and weights (FP32), [rows, topk].
     route_ids: Dev<'a>,
     route_weights: Dev<'a>,
-    wire: Dev<'a>,
     scratch: Dev<'a>,
     dummy: Dev<'a>,
     vocab_logits: Dev<'a>,
@@ -524,6 +534,68 @@ struct Workspace<'a> {
     // Drops before its workspace below (rank 0 only).
     head: Option<cuteafd_ffi::programs::VocabularyHead<'a>>,
     _head_workspace: Dev<'a>,
+}
+
+struct LaneWirePlanes<'a> {
+    shared: Dev<'a>,
+    attn_in: Dev<'a>,
+    wires: Vec<Dev<'a>>,
+    requests: Vec<Option<crate::shared::spark_waves::RequestPlane>>,
+}
+
+/// Allocates `shared`, `wire`, and `attn_in` lane planes for one rank's workspace.
+///
+/// On rank 0 prefill (`lead && prefill`), packs all `lanes` FP8 K32 `wire` slices between
+/// `shared` and `attn_in` in one backing allocation and builds one [`RequestPlane`] per lane
+/// so in-flight waves never overwrite each other's rows and every lane's host pages lie
+/// inside the backing allocation. Decode and rank 1 keep a single shared `wire` allocation
+/// and `None` request planes.
+///
+/// # Safety
+/// For `lead && prefill`, callers must uphold [`crate::shared::spark_waves::RequestPlane::new`]:
+/// every write of a lane's `wire` runs on rank 0's single engine stream before `Waves::send_from`,
+/// no rewrite is queued until `Waves::land`, and the backing outlives every link's `terminal_release`.
+unsafe fn allocate_lane_wire_planes<'a>(
+    library: &'a NativeLibrary,
+    hidden: usize,
+    rows: usize,
+    lanes: usize,
+    lead: bool,
+    prefill: bool,
+) -> Result<LaneWirePlanes<'a>> {
+    let alloc = |bytes: usize| -> Result<Dev<'a>> {
+        let owner = std::rc::Rc::new(DeviceAllocation::new(library, bytes.max(256), WORKSPACE)?);
+        Ok(Dev { buffer: owner.buffer, _owner: owner })
+    };
+    if lead && prefill {
+        let layout = cuteafd_loader_deepseek::serving_capacity::V4PrefillWireArenaLayout::new(
+            hidden as u64, rows as u64, lanes as u64)?;
+        let backing = alloc(usize::try_from(layout.total_bytes)?)?;
+        let shared = backing.slice(0, usize::try_from(layout.shared_bytes)?);
+        let attn_in = backing.slice(usize::try_from(layout.attn_in_offset)?, usize::try_from(layout.attn_in_bytes)?);
+        let mut wires = Vec::with_capacity(lanes);
+        let mut requests = Vec::with_capacity(lanes);
+        for index in 0..lanes {
+            let (offset, bytes) = layout.wire_slice(index as u64)
+                .context("V4 prefill wire lane outside packed arena")?;
+            let wire = backing.slice(usize::try_from(offset)?, usize::try_from(bytes)?);
+            // SAFETY: caller upholds `RequestPlane::new`'s stream-order and lifetime contracts.
+            let request = unsafe { crate::shared::spark_waves::RequestPlane::new(wire.buffer, backing.buffer)? };
+            wires.push(wire);
+            requests.push(Some(request));
+        }
+        Ok(LaneWirePlanes { shared, attn_in, wires, requests })
+    } else {
+        let shared = alloc(lanes * rows * hidden * 2)?;
+        let attn_in = alloc(lanes * rows * hidden * 2)?;
+        let single_wire = alloc(rows * (hidden + hidden / 32))?;
+        Ok(LaneWirePlanes {
+            shared,
+            attn_in,
+            wires: vec![single_wire; lanes],
+            requests: (0..lanes).map(|_| None).collect(),
+        })
+    }
 }
 
 /// Device copies of one step's tables.
@@ -932,10 +1004,25 @@ impl<'a> Engine<'a> {
         let stream_b = plane(t * 4 * h * 2)?;
         let post = plane(t * 4 * 4)?;
         let comb = plane(t * 16 * 4)?;
-        let shared = plane(t * h * 2)?;
-        let attn_in = plane(t * h * 2)?;
+        // SAFETY:
+        // - For `lead && shared_page_list` (rank 0 prefill), every write of `lane.wire` runs in
+        //   `attention_back` -> `quantize_input` on rank 0's single engine stream (`self.stream`),
+        //   immediately before `UnitHooks::send_experts` calls `wave_send` -> `Waves::send_from`
+        //   on that same stream (`shared_ffn` writes only `lane.shared`). The shared prefill
+        //   pipeline schedules no write to `lane` between `send_experts` and `land_experts`; on
+        //   wave failure or cancellation, `Waves` stops every link queue pair before releasing
+        //   stream waits (or aborts the process if a queue pair cannot be stopped), and
+        //   `pair::submit` runs `shutdown_submission` to drain streams and release links.
+        // - The packed backing stays owned by `Workspace::slots` inside `Engine` until
+        //   `with_engine` finishes `fatal_drain(engine.shutdown_submission(&mut transports))`
+        //   (which drains rank streams, quiesces links, drains copy streams, and calls
+        //   `terminal_release()`, or aborts) and drops `transports` before `engine`.
+        let lane_planes = unsafe {
+            allocate_lane_wire_planes(self.library, h, t, lanes, lead, shared_page_list)?
+        };
         let payload = self.tp2.as_ref().map(|_| plane(t * h * 4)).transpose()?;
-        let lane = |index: usize| -> Result<UnitSlot<'a>> {
+        let mut slots = Vec::with_capacity(lanes);
+        for (index, (wire, request)) in lane_planes.wires.into_iter().zip(lane_planes.requests).enumerate() {
             let slot = UnitSlot {
                 index,
                 payload: payload.as_ref().map(|p| p.rows(index, t * h * 4)),
@@ -944,18 +1031,20 @@ impl<'a> Engine<'a> {
                 post: post.rows(index, t * 4 * 4),
                 comb: comb.rows(index, t * 16 * 4),
                 tokens: self.alloc(t * 4, WORKSPACE)?,
-                shared: shared.rows(index, t * h * 2),
-                attn_in: attn_in.rows(index, t * h * 2),
+                shared: lane_planes.shared.rows(index, t * h * 2),
+                attn_in: lane_planes.attn_in.rows(index, t * h * 2),
+                wire,
+                request,
                 tables: self.step_buffers(rank, index, shared_page_list, t, if shared_page_list { cuteafd_loader_deepseek::serving_capacity::V4_PACKED_MEMBERS } else { t },
                     if shared_page_list { cuteafd_loader_deepseek::serving_capacity::V4_PACKED_MEMBERS } else { 1 })?,
                 taps: self.alloc(draft_bytes(cuteafd_loader_deepseek::serving_capacity::deepseek_v4_tap_rows(t, shared_page_list)
                     * self.cfg.dspark_target_layer_ids.len() * h * 2), DRAFT_WORKSPACE)?,
             };
             self.reserve_slot_uploads(&slot, lead)?;
-            Ok(slot)
-        };
+            slots.push(slot);
+        }
         Ok(Workspace {
-            slots: (0..lanes).map(lane).collect::<Result<_>>()?,
+            slots,
             y: self.alloc(t * h * 2, WORKSPACE)?,
             query: self.alloc(t * heads * 512 * 2, WORKSPACE)?,
             q_rank: self.alloc(t * self.cfg.q_lora_rank * 2, WORKSPACE)?,
@@ -968,7 +1057,6 @@ impl<'a> Engine<'a> {
             logits: self.alloc(t * experts * 4, WORKSPACE)?,
             route_ids: self.alloc(t * topk * 4, WORKSPACE)?,
             route_weights: self.alloc(t * topk * 4, WORKSPACE)?,
-            wire: self.alloc(t * (h + h / 32), WORKSPACE)?,
             scratch: self.alloc(self.scratch_bytes(shared_page_list)?, WORKSPACE)?,
             dummy: self.zeroed(4096, WORKSPACE)?,
             vocab_logits: self.alloc(lead_only(if shared_page_list { t.min(LOGIT_ROWS) } else { t } * self.cfg.vocab_size * 4), WORKSPACE)?,
@@ -2025,11 +2113,11 @@ impl<'a> Engine<'a> {
             }
             Ok(())
         })?;
-        self.quantize_input(rank, w, t as usize)
+        self.quantize_input(rank, w, lane, t as usize)
     }
 
-    fn quantize_input(&self, rank: usize, w: &Workspace<'_>, t: usize) -> Result<()> {
-        self.quantize_to(rank, w, &w.wire, t)
+    fn quantize_input(&self, rank: usize, w: &Workspace<'_>, lane: &UnitSlot<'_>, t: usize) -> Result<()> {
+        self.quantize_to(rank, w, &lane.wire, t)
     }
 
     fn quantize_to(&self, rank: usize, w: &Workspace<'_>, wire: &Dev<'_>, t: usize) -> Result<()> {
@@ -2203,10 +2291,10 @@ impl<'a> Engine<'a> {
                 let local = local.as_mut().context("local experts")?;
                 // SAFETY: wire, routes and shared rows are complete in stream order.
                 if decode {
-                    unsafe { local.run_decode(super::local::LocalLayer::Backbone(layer), t, w.wire.buffer.ptr,
+                    unsafe { local.run_decode(super::local::LocalLayer::Backbone(layer), t, lane.wire.buffer.ptr,
                         w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, lane.shared.buffer.ptr, self.stream)?; }
                 } else {
-                    unsafe { local.run(super::local::LocalLayer::Backbone(layer), t, w.wire.buffer.ptr,
+                    unsafe { local.run(super::local::LocalLayer::Backbone(layer), t, lane.wire.buffer.ptr,
                         w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, lane.shared.buffer.ptr, self.stream)?; }
                 }
             }
@@ -2542,22 +2630,29 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    /// A prefill unit's wave on the link's transport worker: routes and wire
-    /// rows copy into the wave slot's pinned staging on the stream; the worker
-    /// builds (row positions start at `first`) and posts the request once they
-    /// complete. This thread does not wait for the GPU.
-    fn wave_send(&self, layer: usize, t: usize, w: &Workspace<'_>, first: u64,
+    /// A prefill unit's wave on the link's transport worker: routes copy into
+    /// the wave slot's pinned staging on the stream, and FP8 wire rows go from
+    /// `lane`'s device `RequestPlane` via [`Waves::send_from`] (in place when
+    /// `>= 1 MiB` on a device-ingress link, staged otherwise). This thread does
+    /// not wait for the GPU.
+    #[allow(clippy::too_many_arguments)]
+    fn wave_send(&self, layer: usize, t: usize, w: &Workspace<'_>, lane: &UnitSlot<'_>, first: u64,
         members: Vec<(usize, usize, usize, usize)>, transport: &mut crate::shared::spark_waves::Waves<'_>) -> Result<crate::shared::spark_waves::WaveTicket> {
         let (h, topk) = (self.cfg.dim, self.cfg.n_activated_experts);
         let combined_reply = if members.is_empty() { crate::shared::spark_waves::single_reply_eligible(t, ExpertV2SourceKind::Prefill) }
             else { crate::shared::spark_waves::combined_reply_eligible(members.iter().flat_map(|&(_, rows, _, state)|
                 (0..rows).map(move |_| (state as u64 + 1, true)))) };
         let layout = crate::shared::experts::staging::RouteStaging::new(t, topk, h + h / 32)?;
+        let plane = lane.request.as_ref().context("V4 prefill lane missing Spark request plane")?;
         let timer = Instant::now();
-        // SAFETY: ids, weights and wire rows hold this unit's `t` rows in
-        // stream order; the copies read them before later stream work.
+        // SAFETY: `w.route_ids` and `w.route_weights` hold this unit's `t` rows in stream order
+        // and copy into staging before later stream work; `plane` is `lane.wire` written by
+        // `attention_back` on `self.stream` immediately before `send_experts` (`shared_ffn` writes
+        // only `lane.shared`), and the shared prefill pipeline schedules no rewrite of `lane`
+        // until `wave_land` queues its wait (after a failure or cancellation, `Waves` stops every
+        // link QP before releasing waits, or aborts the process).
         let ticket = unsafe {
-            transport.send(t, transport.compact_payload(t), layout, [w.route_ids.buffer, w.route_weights.buffer, w.wire.buffer], self.stream, combined_reply,
+            transport.send_from(t, transport.compact_payload(t), layout, [w.route_ids.buffer, w.route_weights.buffer], plane, self.stream, combined_reply,
                 Box::new(move |routes, wire| {
                     let mut request = spark_request(h, topk, layer, t, routes, wire, ExpertV2SourceKind::Prefill)?;
                     for row in &mut request.rows { row.token_position += first; }
@@ -2663,7 +2758,7 @@ impl<'a> Engine<'a> {
                 let layout = crate::shared::experts::staging::RouteStaging::new(chunk, topk, wire_row_bytes)?;
                 let ids = slice_buf(&w.route_ids, start * route_row_bytes, chunk * route_row_bytes)?;
                 let weights = slice_buf(&w.route_weights, start * route_row_bytes, chunk * route_row_bytes)?;
-                let wire = slice_buf(&w.wire, start * wire_row_bytes, chunk * wire_row_bytes)?;
+                let wire = slice_buf(&lane.wire, start * wire_row_bytes, chunk * wire_row_bytes)?;
                 let timer = Instant::now();
                 // SAFETY: sliced route/wire rows hold this chunk's rows in stream order.
                 let ticket = unsafe {
@@ -2691,9 +2786,9 @@ impl<'a> Engine<'a> {
         let timer = Instant::now();
         // SAFETY: ids, weights and wire rows hold this unit's `t` rows in
         // stream order (the segment's router ran before); the copies read
-        // them before later stream work rewrites them.
+        // them before later stream work rewrites them. Decode stays staged.
         let ticket = unsafe {
-            exchange.send(t, exchange.compact_payload(t), layout, [w.route_ids.buffer, w.route_weights.buffer, w.wire.buffer], self.stream, false,
+            exchange.send(t, exchange.compact_payload(t), layout, [w.route_ids.buffer, w.route_weights.buffer, lane.wire.buffer], self.stream, false,
                 Box::new(move |routes, wire| spark_request(h, topk, layer, t, routes, wire, ExpertV2SourceKind::Decode)))?
         };
         self.profile.borrow_mut().add(Phase::Routing, timer);
@@ -3082,5 +3177,124 @@ mod phase_dispatch_tests {
         assert!(prod.contains("if peer_front_runs_tp2_experts(phase, true)"));
         assert!(prod.contains("let decode = phase.is_decode();"));
         assert!(prod.contains("ensure!(phase == StepPhase::from_decode(tables.decode)"));
+    }
+}
+
+/// GPU-memory prefill ingress (#839): per-lane `wire` RequestPlane containment,
+/// staged decode separation, and link-before-arena retirement ordering.
+#[cfg(test)]
+mod request_plane_tests {
+    use super::*;
+
+    /// Every rank-0 prefill lane builds a real `RequestPlane` inside its packed
+    /// `shared + wire + attn_in` allocation across Pro (2752x7392), Flash (2752x4224),
+    /// 4096, and odd diagnostic row counts; decode and rank 1 produce no request plane.
+    #[test]
+    fn every_prefill_lanes_wire_request_plane_lies_inside_backing_host_pages() -> Result<()> {
+        const PAGE: usize = 4096;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 40)?;
+        for (hidden, row_bytes) in [(4096usize, 4224usize), (7168usize, 7392usize)] {
+            for rows in [1usize, 3, 13, 64, 257, 2751, 2752, 4096] {
+                for lanes in 1usize..=4 {
+                    // SAFETY: fixture allocations are only bounds-checked by `RequestPlane::new`.
+                    let prefill = unsafe {
+                        allocate_lane_wire_planes(&library, hidden, rows, lanes, true, true)?
+                    };
+                    assert_eq!(prefill.wires.len(), lanes);
+                    assert_eq!(prefill.requests.len(), lanes);
+                    let mut seen_ptrs = std::collections::BTreeSet::new();
+                    for lane in 0..lanes {
+                        let wire = &prefill.wires[lane];
+                        let plane = prefill.requests[lane].as_ref()
+                            .expect("rank 0 prefill lane owns a RequestPlane");
+                        let arena = wire._owner.buffer;
+                        let start = wire.buffer.ptr as usize;
+                        let base = arena.ptr as usize;
+                        let end = start + wire.buffer.bytes;
+                        let limit = base + arena.bytes;
+                        assert_eq!(wire.buffer.bytes, rows * row_bytes);
+                        assert_eq!(start % 256, 0);
+                        assert_eq!(plane.buffer().ptr, wire.buffer.ptr);
+                        assert_eq!(plane.buffer().bytes, wire.buffer.bytes);
+                        assert!(seen_ptrs.insert(start), "lane {lane} aliases another lane's wire");
+                        assert!(start / PAGE * PAGE >= base,
+                            "hidden={hidden} rows={rows} lanes={lanes} lane={lane}");
+                        assert!(end.next_multiple_of(PAGE) <= limit,
+                            "hidden={hidden} rows={rows} lanes={lanes} lane={lane}");
+                    }
+                    // Decode and rank 1 keep staged sends (`request: None`).
+                    for (lead, is_prefill) in [(true, false), (false, true), (false, false)] {
+                        // SAFETY: `lead && is_prefill` is false, so no RequestPlane is created.
+                        let staged = unsafe {
+                            allocate_lane_wire_planes(&library, hidden, rows, lanes, lead, is_prefill)?
+                        };
+                        assert!(staged.requests.iter().all(Option::is_none),
+                            "lead={lead} is_prefill={is_prefill} must not build a RequestPlane");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_sends_from_lane_request_plane_while_decode_stays_staged() {
+        let engine = include_str!("engine.rs").split("\n#[cfg(test)]\nmod coverage_tests").next().unwrap();
+        let body = |source: &'static str, start: &str, end: &str| {
+            let from = source.find(start).unwrap_or_else(|| panic!("missing {start}"));
+            let to = from + source[from..].find(end).unwrap_or_else(|| panic!("missing {end}"));
+            &source[from..to]
+        };
+        let workspace = body(engine, "struct Workspace<'a> {", "struct LaneWirePlanes<'a>");
+        assert!(!workspace.contains("wire: Dev<'a>"), "Workspace must not hold a shared wire buffer");
+        let wave_send = body(engine, "    fn wave_send(", "    /// The land half of");
+        assert!(wave_send.contains("lane.request.as_ref()"));
+        assert!(wave_send.contains("transport.send_from("));
+        assert!(!wave_send.contains("transport.send("), "prefill wave_send must route through send_from");
+
+        let decode_experts = body(engine, "    fn decode_experts(", "    /// Logits of the last");
+        assert_eq!(decode_experts.matches("exchange.send(").count(), 2,
+            "both chunked and regular decode sends must stay staged");
+        assert!(!decode_experts.contains("send_from("), "decode must never use in-place send_from");
+        assert!(!decode_experts.contains(".request"), "decode must not touch RequestPlane");
+
+        let prefill = include_str!("engine/prefill.rs");
+        let send_experts = body(prefill, "    fn send_experts(", "    fn land_experts(");
+        assert!(send_experts.contains("let lane = &self.w.slots[unit.slot];"));
+        assert!(send_experts.contains("e.wave_send(layer, unit.rows.len(), self.w, lane,"));
+        assert!(send_experts.contains("e.shared_ffn(layer, self.w, lane,"));
+        let shared_ffn = body(engine, "    fn shared_ffn(", "    /// Shared and routed experts");
+        assert!(shared_ffn.contains("(\"out\", lane.shared.buffer.ptr)"));
+        assert!(!shared_ffn.contains("wire"), "shared_ffn must not touch lane.wire");
+    }
+
+    #[test]
+    fn teardown_and_drop_order_retire_spark_links_before_unit_slot_arenas() {
+        let module = include_str!("mod.rs");
+        let with_engine = module.split("pub fn with_engine<T>(").nth(1).unwrap()
+            .split("\nfn golden(").next().unwrap();
+        let at_mod = |needle: &str| with_engine.find(needle).unwrap_or_else(|| panic!("with_engine lost {needle}"));
+        // Panic-unwind order: `transports` is declared after `engine`, so it drops first.
+        assert!(at_mod("let mut engine = engine::Engine::new(") < at_mod("let mut transports = Vec::new();"));
+        // Normal/Err retirement order: shutdown drains and releases links, then drops links before engine.
+        let shutdown = at_mod("fatal_drain(engine.shutdown_submission(&mut transports),");
+        let drop_links = at_mod("drop(transports);");
+        let drop_engine = at_mod("drop(engine);");
+        assert!(shutdown < drop_links && drop_links < drop_engine,
+            "with_engine must shutdown_submission, drop(transports), then drop(engine)");
+
+        let tp2 = include_str!("engine/tp2.rs").split("\n#[cfg(test)]").next().unwrap();
+        let teardown = tp2.split("pub fn shutdown_submission(").nth(1).unwrap()
+            .split("\n    pub(super) fn tp2_layer(").next().unwrap();
+        let at_td = |needle: &str| teardown.find(needle).unwrap_or_else(|| panic!("shutdown_submission lost {needle}"));
+        assert!(teardown.contains("if self.terminal.get() == TerminalState::Drained && transports.is_empty()"),
+            "shutdown_submission must still release links passed later after a partial decode/draft failure");
+        assert!(at_td("ranks: ||") < at_td("links: ||"));
+        assert!(at_td("links: ||") < at_td("copies: ||"));
+        assert!(at_td("copies: ||") < at_td("graphs: ||"));
+        assert!(at_td("link.terminal_drain_copies()") < at_td("link.terminal_release()"));
+        assert!(at_td("link.terminal_release()") < at_td("fatal_drain(result, \"V4 submission shutdown\")"));
     }
 }

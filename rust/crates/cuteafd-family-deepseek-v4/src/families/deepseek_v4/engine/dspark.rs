@@ -217,8 +217,8 @@ impl<'a> Engine<'a> {
             }
             let grid = self.quantize_grid.blocks(rows, h);
             self.run("expert_input_quant", &[
-                ("source_ptr", w.y.buffer.ptr), ("values_ptr", w.wire.buffer.ptr),
-                ("scale_rows_ptr", offset(&w.wire, h)), ("scale_mma_ptr", w.dummy.buffer.ptr),
+                ("source_ptr", w.y.buffer.ptr), ("values_ptr", lane.wire.buffer.ptr),
+                ("scale_rows_ptr", offset(&lane.wire, h)), ("scale_mma_ptr", w.dummy.buffer.ptr),
             ], &[scalar, Scalar::I32(grid as i32)])?;
             self.shared_ffn(layer, w, lane, scalar, phase, weights)?;
             if self.tp2.as_ref().is_some_and(|tp2| tp2.has_stages(self.cfg.n_layers, dspark.stages.len())) {
@@ -229,7 +229,7 @@ impl<'a> Engine<'a> {
                 let local = owner.as_mut().context("local experts")?;
                 // SAFETY: wire, routes and shared rows are complete in stream order.
                 unsafe {
-                    local.run_decode(LocalLayer::Stage(stage), rows, w.wire.buffer.ptr, w.route_ids.buffer.ptr,
+                    local.run_decode(LocalLayer::Stage(stage), rows, lane.wire.buffer.ptr, w.route_ids.buffer.ptr,
                         w.route_weights.buffer.ptr, lane.shared.buffer.ptr, self.stream)?;
                 }
                 drop(owner);

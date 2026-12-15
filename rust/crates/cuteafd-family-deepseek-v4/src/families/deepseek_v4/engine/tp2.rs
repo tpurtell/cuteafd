@@ -172,13 +172,14 @@ impl<'a> Engine<'a> {
         let tp2 = self.tp2.as_ref().context("dSpark TP2 arena")?;
         let peer_workspace = self.peer()?.decode_workspace.borrow();
         let peer = peer_workspace.as_ref().context("dSpark peer workspace")?;
+        let peer_lane = &peer.slots[0];
         let wire_row = self.cfg.dim + self.cfg.dim / 32;
         let route_row = self.cfg.n_activated_experts * 4;
         let bf16_row = self.cfg.dim * 2;
         let (wire_off, route_off, bf16_off) = (start * wire_row, start * route_row, start * bf16_row);
         ensure!(wire_off % 16 == 0 && route_off % 16 == 0 && bf16_off % 16 == 0,
             "dSpark TP2 chunk offsets must stay 16-byte aligned");
-        let inputs = [(&w.wire, &peer.wire, wire_off, rows * wire_row),
+        let inputs = [(&lane.wire, &peer_lane.wire, wire_off, rows * wire_row),
             (&w.route_ids, &peer.route_ids, route_off, rows * route_row),
             (&w.route_weights, &peer.route_weights, route_off, rows * route_row)];
         let planes = inputs.into_iter().map(|(source, destination, off, bytes)| {
@@ -194,14 +195,14 @@ impl<'a> Engine<'a> {
         }).collect::<Result<Vec<_>>>()?;
         tp2.routes.push_planes(0, 0, &planes)?;
         tp2.routes.wait(1, 0)?;
-        for (rank, workspace) in [(0, w), (1, peer)] {
+        for (rank, workspace, slot) in [(0, w, lane), (1, peer, peer_lane)] {
             self.on(rank, || {
                 let mut experts = tp2.ranks[rank].borrow_mut();
                 // SAFETY: published inputs/routes remain live on each rank's
                 // serialized stream through its output publication below.
                 unsafe {
                     experts.enqueue(layer, rows,
-                        ExpertInput::Fp8K32(workspace.wire.buffer.ptr.cast::<u8>().add(wire_off).cast()),
+                        ExpertInput::Fp8K32(slot.wire.buffer.ptr.cast::<u8>().add(wire_off).cast()),
                         Routes {
                             ids: workspace.route_ids.buffer.ptr.cast::<u8>().add(route_off).cast(),
                             weights: workspace.route_weights.buffer.ptr.cast::<u8>().add(route_off).cast(),
@@ -265,7 +266,7 @@ impl<'a> Engine<'a> {
 
     pub fn shutdown_submission(&self, transports: &mut [SparkLink<'_>]) -> Result<()> {
         use crate::shared::{experts::rtx::pair::{teardown, Teardown}, peer_split::TerminalState};
-        if self.terminal.get() == TerminalState::Drained { return Ok(()); }
+        if self.terminal.get() == TerminalState::Drained && transports.is_empty() { return Ok(()); }
         self.terminal.set(TerminalState::Aborting);
         let transports = RefCell::new(transports);
         let result = teardown(&mut Teardown {
@@ -404,7 +405,7 @@ impl<'a> Engine<'a> {
                     experts.enqueue(
                         layer,
                         chunk,
-                        ExpertInput::Fp8K32(w.wire.buffer.ptr.cast::<u8>().add(start * wire_row).cast()),
+                        ExpertInput::Fp8K32(lane.wire.buffer.ptr.cast::<u8>().add(start * wire_row).cast()),
                         Routes {
                             ids: routes.ids.cast::<u8>().add(start * route_row).cast(),
                             weights: routes.weights.cast::<u8>().add(start * route_row).cast(),
@@ -638,7 +639,7 @@ impl<'a> Engine<'a> {
                         w.route_ids.buffer.ptr, w.route_weights.buffer.ptr, 1, self.cfg.n_routed_experts,
                         self.cfg.n_activated_experts, self.cfg.route_scale as f32, self.stream_of(rank))?; }
                 }
-                self.quantize_input(rank, w, 1)?;
+                self.quantize_input(rank, w, lane, 1)?;
                 let payload = lane.payload.as_ref().context("combine warm-up payload")?;
                 for combine in &tp2.combine {
                     // SAFETY: zero shared rows, persistent payload and disjoint output, all on this rank.

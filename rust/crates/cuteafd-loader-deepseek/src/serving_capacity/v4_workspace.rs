@@ -12,6 +12,76 @@ pub const V4_PACKED_MEMBERS: usize = 16;
 /// Per-member compressor headers plus padding for 16-byte-aligned table views.
 pub const V4_PACKED_TABLE_EXTRA_ROWS: usize = 6 * V4_PACKED_MEMBERS;
 
+/// Layout of rank 0's packed prefill lane backing (`shared`, per-lane `wire`, `attn_in`).
+///
+/// Spark link sessions register whole host pages for each lane's FP8 K32 `wire` plane
+/// (`RequestPlane::new`). Packing all lanes' `wire` slices between the full `shared` and
+/// `attn_in` planes keeps every lane's host pages strictly inside the owning allocation
+/// for every row count (`>= 1`) with zero padding whenever `rows * (hidden + hidden / 32)`
+/// is already 256-byte aligned (all serving row counts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V4PrefillWireArenaLayout {
+    pub shared_lane_bytes: u64,
+    pub wire_lane_bytes: u64,
+    pub wire_stride_bytes: u64,
+    pub attn_in_lane_bytes: u64,
+    pub shared_bytes: u64,
+    pub wire_offset: u64,
+    pub wire_bytes: u64,
+    pub attn_in_offset: u64,
+    pub attn_in_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl V4PrefillWireArenaLayout {
+    pub fn new(hidden: u64, rows: u64, lanes: u64) -> Result<Self, CacheGeometryError> {
+        if hidden == 0 || hidden % 32 != 0 || rows == 0 || lanes == 0 {
+            return Err(CacheGeometryError::Unsupported {
+                family: "deepseek_v4",
+                what: "prefill wire arena requires positive hidden (multiple of 32), rows and lanes",
+            });
+        }
+        let shared_lane_bytes = product("V4 prefill shared lane", &[rows, hidden, 2])?;
+        let wire_row = hidden
+            .checked_add(hidden / 32)
+            .ok_or(CacheGeometryError::Overflow("V4 wire row"))?;
+        let wire_lane_bytes = product("V4 prefill wire lane", &[rows, wire_row])?;
+        let wire_stride_bytes = wire_lane_bytes
+            .checked_next_multiple_of(256)
+            .ok_or(CacheGeometryError::Overflow("V4 wire lane stride"))?;
+        let attn_in_lane_bytes = shared_lane_bytes;
+        let shared_bytes = product("V4 prefill shared planes", &[lanes, shared_lane_bytes])?;
+        let wire_bytes = product("V4 prefill wire planes", &[lanes, wire_stride_bytes])?;
+        let attn_in_bytes = product("V4 prefill attn_in planes", &[lanes, attn_in_lane_bytes])?;
+        let wire_offset = shared_bytes;
+        let attn_in_offset = wire_offset
+            .checked_add(wire_bytes)
+            .ok_or(CacheGeometryError::Overflow("V4 prefill wire arena attn_in offset"))?;
+        let total_bytes = attn_in_offset
+            .checked_add(attn_in_bytes)
+            .ok_or(CacheGeometryError::Overflow("V4 prefill wire arena total"))?;
+        Ok(Self {
+            shared_lane_bytes,
+            wire_lane_bytes,
+            wire_stride_bytes,
+            attn_in_lane_bytes,
+            shared_bytes,
+            wire_offset,
+            wire_bytes,
+            attn_in_offset,
+            attn_in_bytes,
+            total_bytes,
+        })
+    }
+
+    /// Byte `(offset, bytes)` of `lane`'s FP8 K32 `wire` plane inside the packed arena.
+    pub fn wire_slice(&self, lane: u64) -> Option<(u64, u64)> {
+        let offset = self.wire_offset.checked_add(lane.checked_mul(self.wire_stride_bytes)?)?;
+        let end = offset.checked_add(self.wire_lane_bytes)?;
+        (end <= self.attn_in_offset).then_some((offset, self.wire_lane_bytes))
+    }
+}
+
 /// Decode retains one window; packed prefill admits one window per member.
 pub fn deepseek_v4_tap_rows(rows: usize, prefill: bool) -> usize {
     rows.min(128 * if prefill { V4_PACKED_MEMBERS } else { 1 })
@@ -264,18 +334,26 @@ fn step(
     let metadata_rows = table_rows
         .checked_add(2)
         .ok_or(CacheGeometryError::Overflow("V4 metadata rows"))?;
+    let packed_wire = rank == 0 && prefill;
     let mut requests = Vec::new();
-    // The six peer/staging planes are one allocation each, `lanes` wide: the residual
-    // streams, mHC post and comb, the shared-expert output and the attention input.
+    // Peer/staging planes are one allocation each, `lanes` wide: the residual
+    // streams, mHC post and comb, and (on rank 0 prefill) the combined
+    // shared/wire/attn_in backing so every lane's FP8 wire plane keeps its
+    // host pages inside one allocation.
     for bytes in [
         mul(&[rows, 4, h, 2])?,
         mul(&[rows, 4, h, 2])?,
         mul(&[rows, 4, 4])?,
         mul(&[rows, 16, 4])?,
-        mul(&[rows, h, 2])?,
-        mul(&[rows, h, 2])?,
     ] {
         requests.push(product("V4 stream plane", &[lanes, bytes])?.max(256));
+    }
+    if packed_wire {
+        requests.push(V4PrefillWireArenaLayout::new(h, rows, lanes)?.total_bytes.max(256));
+    } else {
+        for bytes in [mul(&[rows, h, 2])?, mul(&[rows, h, 2])?] {
+            requests.push(product("V4 stream plane", &[lanes, bytes])?.max(256));
+        }
     }
     let tokens = mul(&[rows, 4])?.max(256);
     let taps = draft(mul(&[
@@ -309,7 +387,7 @@ fn step(
         requests.extend(tables.iter().map(|&bytes| bytes.max(256)));
         requests.push(taps);
     }
-    let fixed = [
+    let mut fixed = vec![
         mul(&[rows, h, 2])?,
         mul(&[rows, heads, 512, 2])?,
         mul(&[rows, cfg.q_lora_rank as u64, 2])?,
@@ -322,7 +400,11 @@ fn step(
         mul(&[rows, cfg.n_routed_experts as u64, 4])?,
         mul(&[rows, topk, 4])?,
         mul(&[rows, topk, 4])?,
-        mul(&[rows, h + h / 32])?,
+    ];
+    if !packed_wire {
+        fixed.push(mul(&[rows, h + h / 32])?);
+    }
+    fixed.extend([
         scratch.shared_bytes,
         4096,
         lead(mul(&[if prefill { rows.min(64) } else { rows }, cfg.vocab_size as u64, 4])?),
@@ -335,8 +417,8 @@ fn step(
         draft(mul(&[rows, 4])?),
         if ranks == 2 { mul(&[rows, h, 2])? } else { 256 },
         lead(4 << 20), // VocabularyHead persistent workspace.
-    ];
-    requests.extend(fixed.map(|bytes| bytes.max(256)));
+    ]);
+    requests.extend(fixed.into_iter().map(|bytes| bytes.max(256)));
     Ok((
         requests,
         lead(mul(&[rows, topk * 8 + h + h / 32])?).max(256),
@@ -433,8 +515,13 @@ mod tests {
                         for waves in [1, 2, 4] {
                             let (requests, _) = step(&cfg, rows, waves, 1024, rank, ranks,
                                 V4WorkspaceScratch::default(), true).unwrap();
-                            // Six shared planes, 28 table/tap planes per wave, then fixed plane 15.
-                            let logits = requests[6 + waves as usize * 28 + 15];
+                            // Rank 0 prefill packs shared+wire+attn_in into 1 plane (5 total, 14 fixed before logits);
+                            // rank 1 keeps 6 planes and 15 fixed before logits.
+                            let logits = if rank == 0 {
+                                requests[5 + waves as usize * 28 + 14]
+                            } else {
+                                requests[6 + waves as usize * 28 + 15]
+                            };
                             assert_eq!(logits, if rank == 0 { rows.min(64) * 129280 * 4 } else { 256 });
                         }
                     }
@@ -460,9 +547,11 @@ mod tests {
         let packed_tables = 2 * (96 * (16 + 512 + 16 + 1024 * 4 + 18 * 4) + 15 * 1032 * 4 + 16 * 3 * 4);
         // Each lane's BF16 attention input (prefill: two lanes; decode: one).
         let attn_in = |h: u64| (2 * 4096 + 64) * h * 2;
+        // Rank 0 prefill adds `(waves - 1)` extra FP8 K32 wire lanes; rank 1 stays unchanged.
+        let extra_wire = |h: u64| 4096 * (h + h / 32);
         let flash =
             deepseek_v4_workspace_geometry(&config(false), 4096, 64, 131072, 2, 2, scratch).unwrap();
-        assert_eq!(flash[0].device_bytes(1032).unwrap(), 3_677_619_184 - (2 * 4096 + 64) * 4096 * 4 + packed_tables + attn_in(4096));
+        assert_eq!(flash[0].device_bytes(1032).unwrap(), 3_677_619_184 - (2 * 4096 + 64) * 4096 * 4 + packed_tables + attn_in(4096) + extra_wire(4096));
         assert_eq!(flash[1].device_bytes(1032).unwrap(), 3_330_410_480 - (2 * 4096 + 64) * 4096 * 4 + packed_tables + attn_in(4096));
         assert_eq!(flash[0].pool_unit_device_bytes, (2 * V4_PACKED_MEMBERS as u64 + 64) * 4);
         let pro = deepseek_v4_workspace_geometry(
@@ -479,7 +568,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(pro[0].device_bytes(1032).unwrap(), 4_906_392_560 - (2 * 4096 + 64) * 7168 * 4 + packed_tables + attn_in(7168));
+        assert_eq!(pro[0].device_bytes(1032).unwrap(), 4_906_392_560 - (2 * 4096 + 64) * 7168 * 4 + packed_tables + attn_in(7168) + extra_wire(7168));
         assert_eq!(pro[1].device_bytes(1032).unwrap(), 4_286_554_096 - (2 * 4096 + 64) * 7168 * 4 + packed_tables + attn_in(7168));
         assert_eq!(
             pro[0].device_bytes(1033).unwrap() - pro[0].device_bytes(1032).unwrap(),
@@ -627,5 +716,69 @@ mod tests {
             }
         );
         assert!(deepseek_v4_workspace_scratch(&manifest, "dsv4p", false, 4096, 64).is_err());
+    }
+
+    #[test]
+    fn prefill_wire_arena_contains_every_lanes_4k_host_pages_and_exact_rank0_delta() {
+        const PAGE: u64 = 4096;
+        // Negative control: standalone 2752x7392 (Pro) and odd-row Flash wire allocations end mid-page.
+        assert_eq!((2752 * 7392) % PAGE, 2048);
+        assert_ne!((2751 * 4224) % PAGE, 0);
+
+        for (pro, hidden, row_bytes) in [(false, 4096u64, 4224u64), (true, 7168u64, 7392u64)] {
+            let cfg = config(pro);
+            for rows in [1u64, 3, 13, 64, 257, 2751, 2752, 4095, 4096] {
+                for lanes in 1u64..=4 {
+                    let layout = V4PrefillWireArenaLayout::new(hidden, rows, lanes).unwrap();
+                    assert_eq!(layout.wire_lane_bytes, rows * row_bytes);
+                    if rows % 8 == 0 {
+                        // Zero padding overhead at all serving/aligned row counts.
+                        assert_eq!(layout.wire_stride_bytes, layout.wire_lane_bytes);
+                    }
+                    assert_eq!(layout.wire_stride_bytes % 256, 0);
+                    assert_eq!(layout.wire_offset % 256, 0);
+                    assert_eq!(layout.attn_in_offset % 256, 0);
+                    assert!(layout.wire_slice(lanes).is_none());
+                    for lane in 0..lanes {
+                        let (offset, bytes) = layout.wire_slice(lane).unwrap();
+                        assert_eq!(offset % 256, 0);
+                        assert_eq!(bytes, rows * row_bytes);
+                        // Holds for both page-aligned cudaMalloc bases and 256-byte-aligned fixture bases.
+                        for misalign in [0u64, 256, 512, 2048, 3840] {
+                            let base = 64 * PAGE + misalign;
+                            let start = base + offset;
+                            let end = start + bytes;
+                            let limit = base + layout.total_bytes;
+                            assert!(
+                                start / PAGE * PAGE >= base,
+                                "hidden={hidden} rows={rows} lanes={lanes} lane={lane} misalign={misalign}"
+                            );
+                            assert!(
+                                end.next_multiple_of(PAGE) <= limit,
+                                "hidden={hidden} rows={rows} lanes={lanes} lane={lane} misalign={misalign}"
+                            );
+                        }
+                    }
+                    // Exact rank-0 vs rank-1 delta against 1-wave baseline for aligned serving rows.
+                    let w1 = deepseek_v4_workspace_geometry(&cfg, rows, 64, 131072, 2, 1,
+                        V4WorkspaceScratch::default()).unwrap();
+                    let wn = deepseek_v4_workspace_geometry(&cfg, rows, 64, 131072, 2, lanes,
+                        V4WorkspaceScratch::default()).unwrap();
+                    assert_eq!(wn[0].requests[4], layout.total_bytes.max(256));
+                    let rank0_step_delta = wn[0].fixed_device_bytes - w1[0].fixed_device_bytes;
+                    let rank1_step_delta = wn[1].fixed_device_bytes - w1[1].fixed_device_bytes;
+                    // Rank 0 differs from rank 1's per-lane growth by exactly `(lanes - 1) * wire_stride`
+                    // (plus `0` for `rows % 8 == 0`, since `taps` is 256 B on both when `n_mtp_layers == 0`).
+                    let expected_wire_delta = (lanes - 1) * layout.wire_stride_bytes;
+                    assert_eq!(rank0_step_delta - rank1_step_delta, expected_wire_delta,
+                        "hidden={hidden} rows={rows} lanes={lanes}");
+                }
+            }
+        }
+        // Concrete 3-wave Pro & Flash deltas (2752 rows): +38.80 MiB (Pro), +22.17 MiB (Flash) on rank 0.
+        let pro3 = V4PrefillWireArenaLayout::new(7168, 2752, 3).unwrap();
+        assert_eq!(2 * pro3.wire_stride_bytes, 40_685_568);
+        let flash3 = V4PrefillWireArenaLayout::new(4096, 2752, 3).unwrap();
+        assert_eq!(2 * flash3.wire_stride_bytes, 23_248_896);
     }
 }

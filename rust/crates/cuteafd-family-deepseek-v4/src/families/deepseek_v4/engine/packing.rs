@@ -119,6 +119,7 @@ impl<'a> UnitSlot<'a> {
         Self { index: self.index, stream_a: rows(&self.stream_a, 4 * h * 2),
             stream_b: rows(&self.stream_b, 4 * h * 2), post: rows(&self.post, 16), comb: rows(&self.comb, 64),
             tokens: rows(&self.tokens, 4), shared: rows(&self.shared, h * 2), attn_in: rows(&self.attn_in, h * 2),
+            wire: rows(&self.wire, h + h / 32), request: None,
             payload: self.payload.as_ref().map(|p| rows(p, h * 4)), tables: self.tables.clone(), taps: tapped }
     }
 }

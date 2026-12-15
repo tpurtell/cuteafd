@@ -237,8 +237,9 @@ impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_> {
         let members = self.packed.map_or_else(Vec::new, |members| members.iter().map(|m|
             (m.segment.first, m.segment.rows, m.segment.start,
                 m.tables.main_slots[0] as usize / (e.shape.ring_pages * metadata::SOURCE_PAGE_TOKENS))).collect());
-        let wave = e.wave_send(layer, unit.rows.len(), self.w, (self.placement.len + unit.rows.start) as u64, members, transport)?;
-        e.shared_ffn(layer, self.w, &self.w.slots[unit.slot], Scalar::I32(unit.rows.len() as i32),
+        let lane = &self.w.slots[unit.slot];
+        let wave = e.wave_send(layer, unit.rows.len(), self.w, lane, (self.placement.len + unit.rows.start) as u64, members, transport)?;
+        e.shared_ffn(layer, self.w, lane, Scalar::I32(unit.rows.len() as i32),
             super::StepPhase::Prefill, &e.weights.layers[layer])?;
         Ok(wave)
     }

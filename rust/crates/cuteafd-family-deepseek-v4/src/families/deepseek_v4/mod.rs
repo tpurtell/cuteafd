@@ -856,16 +856,19 @@ pub fn with_engine<T>(
         let remote_experts = !skip && placement.layers.iter().any(|layer|
             layer.experts == cuteafd_loader_placement::placement::ExpertHome::Spark);
         if remote_experts {
-            transports.push(SparkLink::new(&loaded.library,
+            let mut decode_link = SparkLink::new(&loaded.library,
                 spark_world.context("Spark transport needs a declared world")?, &peers, engine.spark_decode_rows as u32,
                 TcpTransportConfig { timing: cuteafd_transport::protocol_v2_timing_from_env(), timeout: Duration::from_secs(120), max_frame_bytes: 64 << 20 },
-                loaded.cfg.dim * 2)?);
-            transports.push(SparkLink::new_waves(&loaded.library,
+                loaded.cfg.dim * 2)?;
+            decode_link.enable_terminal_ownership(loaded.library.clone())?;
+            transports.push(decode_link);
+            let mut prefill_link = SparkLink::new_waves(&loaded.library,
                 spark_world.context("Spark transport needs a declared world")?, &peers, engine.prefill_rows.max(engine.spark_decode_rows) as u32,
                 TcpTransportConfig { timing: cuteafd_transport::protocol_v2_timing_from_env(), timeout: Duration::from_secs(120), max_frame_bytes: 64 << 20 },
-                loaded.cfg.dim * 2, engine.prefill_waves, engine.prefill_rows as u32)?);
+                loaded.cfg.dim * 2, engine.prefill_waves, engine.prefill_rows as u32)?;
+            prefill_link.enable_terminal_ownership(loaded.library.clone())?;
+            transports.push(prefill_link);
         }
-        for transport in &mut transports { transport.enable_terminal_ownership(loaded.library.clone())?; }
         for (index, transport) in transports.iter_mut().enumerate() {
             let rows = if index == 0 { engine.spark_decode_rows } else { engine.prefill_rows };
             transport.bootstrap(&engine.session_shape(rows)?)?;
@@ -917,8 +920,10 @@ pub fn with_engine<T>(
         // Teardown may fail after a device fault and would otherwise hide this.
         tracing::error!("{error:#}");
     }
-    drop(engine);
+    // Retire Spark links before freeing `UnitSlot` wire arenas (belt-and-suspenders behind
+    // `shutdown_submission`'s `terminal_release` above).
     drop(transports);
+    drop(engine);
     std::rc::Rc::into_inner(stream_owner).context("deepseek_v4 lead stream still referenced")?.destroy()?;
     if let Some((_, peer_owner)) = peer_stream_owner {
         std::rc::Rc::into_inner(peer_owner).context("deepseek_v4 peer stream still referenced")?.destroy()?;
