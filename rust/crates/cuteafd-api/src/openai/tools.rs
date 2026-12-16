@@ -54,8 +54,9 @@ pub(super) enum ToolSyntax {
     InklingJson,
     /// Ergo <ctrl3>{"name":...,"arguments":{...}}<ctrl4>, repeated calls.
     ErgoJson,
-    /// Hy4-flash `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`.
-    Hy4Xml,
+    /// Hy4 / Hy4-flash `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`
+    /// delimited by resolved added-token IDs so XGrammar never allows BPE-spelled XML tags.
+    Hy4Xml(super::chat::hy4_flash::Hy4ToolTokens),
     /// ERNIE `<ernie:tool_call>\n<invoke name="NAME"><parameter name="k">v</parameter></invoke>\n</ernie:tool_call>`:
     /// raw string values, JSON otherwise (XGrammar's `minimax_xml` parameter style).
     ErnieXml,
@@ -326,14 +327,12 @@ impl ToolConstraints {
                 ToolSyntax::ErnieXml => json!({"type":"tag", "begin":format!("<invoke name=\"{}\">", tool.name),
                     "content":{"type":"json_schema", "json_schema":schema, "style":"minimax_xml", "any_order":false},
                     "end":"</invoke>"}),
-                ToolSyntax::Hy4Xml => {
-                    // Hy4 uses a tag regex rather than a JSON-schema argument grammar.
+                ToolSyntax::Hy4Xml(_) => {
+                    // Hy4 uses a token-delimited tag regex rather than a JSON-schema argument grammar.
                     if constrained {
                         outcome = ToolGrammarOutcome::Fallback;
                     }
-                    json!({"type":"tag", "begin":format!("<tool_call:opensource>{}", tool.name),
-                        "content":{"type":"regex", "pattern":"(<arg_key:opensource>[^<]+</arg_key:opensource><arg_value:opensource>[^<]*</arg_value:opensource>)*"},
-                        "end":"</tool_call:opensource>"})
+                    json!({"type":"const_string", "value":tool.name})
                 }
                 // The JSON object closes the call: the next call, or the end of the turn, follows it.
                 ToolSyntax::MistralCalls => json!({"type":"tag", "begin":format!("[TOOL_CALLS]{}[ARGS]", tool.name),
@@ -415,13 +414,48 @@ impl ToolConstraints {
                 json!({"type":"triggered_tags", "triggers":["<tool_call>"], "tags":tags, "at_least_one":false,
                     "stop_after_first":!parallel}),
             ),
-            ToolSyntax::Hy4Xml => {
-                let calls = json!({"type":"tag", "begin":"<tool_calls:opensource>",
-                    "content":{"type":"tags_with_separator", "tags":tags, "separator":"",
-                        "at_least_one":true, "stop_after_first":!parallel},
-                    "end":"</tool_calls:opensource>"});
-                let triggered = json!({"type":"triggered_tags", "triggers":["<tool_calls:opensource>"],
-                    "tags":[calls.clone()], "at_least_one":false, "stop_after_first":true});
+            ToolSyntax::Hy4Xml(tokens) => {
+                let names = if tags.len() == 1 {
+                    tags.into_iter().next().expect("non-empty tools")
+                } else {
+                    json!({"type":"or", "elements":tags})
+                };
+                let arg_pair = json!({"type":"sequence", "elements":[
+                    {"type":"tag",
+                        "begin":{"type":"token", "token":tokens.arg_key[0]},
+                        "content":{"type":"regex", "pattern":"[^<]+"},
+                        "end":{"type":"token", "token":tokens.arg_key[1]}},
+                    {"type":"tag",
+                        "begin":{"type":"token", "token":tokens.arg_value[0]},
+                        "content":{"type":"regex", "pattern":"[^<]*"},
+                        "end":{"type":"token", "token":tokens.arg_value[1]}},
+                ]});
+                let call = json!({"type":"tag",
+                    "begin":{"type":"token", "token":tokens.tool_call[0]},
+                    "content":{"type":"sequence", "elements":[
+                        names,
+                        {"type":"star", "content":arg_pair},
+                    ]},
+                    "end":{"type":"token", "token":tokens.tool_call[1]}});
+                let calls_content = if parallel {
+                    json!({"type":"plus", "content":call})
+                } else {
+                    call
+                };
+                let calls = json!({"type":"tag",
+                    "begin":{"type":"token", "token":tokens.tool_calls[0]},
+                    "content":calls_content,
+                    "end":{"type":"token", "token":tokens.tool_calls[1]}});
+                let triggered = json!({"type":"token_triggered_tags",
+                    "trigger_tokens":[tokens.tool_calls[0]],
+                    "exclude_tokens":[
+                        tokens.tool_calls[1],
+                        tokens.tool_call[0], tokens.tool_call[1],
+                        tokens.arg_key[0], tokens.arg_key[1],
+                        tokens.arg_value[0], tokens.arg_value[1],
+                    ],
+                    "tags":[calls.clone()],
+                    "at_least_one":false, "stop_after_first":true});
                 (calls, triggered)
             }
             // The checkpoint encoder ends each invoke with a newline inside the block.
@@ -973,6 +1007,261 @@ mod tests {
         }).await;
         let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
         crate::openai::tests::terminal_sse_error(&bytes);
+    }
+
+    #[test]
+    fn hy4_xml_constraints_emit_resolved_token_ids_never_raw_xml_strings() {
+        use super::super::chat::hy4_flash::Hy4ToolTokens;
+
+        let custom = Hy4ToolTokens {
+            tool_calls: [300_035, 300_036],
+            tool_call: [300_033, 300_034],
+            arg_key: [300_040, 300_041],
+            arg_value: [300_042, 300_043],
+        };
+        let weather = ToolDefinition {
+            name: "get_weather".into(),
+            description: Some("Current weather".into()),
+            parameters: json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}),
+            strict: Some(true),
+        };
+        let time = ToolDefinition {
+            name: "get_time".into(),
+            description: None,
+            parameters: json!({"type":"object","properties":{}}),
+            strict: None,
+        };
+
+        for (tools, parallel) in [
+            (vec![weather.clone()], false),
+            (vec![weather.clone(), time.clone()], true),
+        ] {
+            let tc = ToolConstraints::new(
+                &tools,
+                ToolChoice::Auto,
+                true,
+                parallel,
+                true,
+                ToolSyntax::Hy4Xml(custom),
+            )
+            .unwrap()
+            .unwrap();
+            let format = tc.format.as_ref().expect("required format");
+            let triggered = tc.triggered.as_ref().expect("triggered format");
+
+            // No raw Hy4 XML tag strings anywhere in the serialized grammar.
+            for serialized in [format.to_string(), triggered.to_string()] {
+                for raw in [
+                    "<tool_calls:opensource>",
+                    "</tool_calls:opensource>",
+                    "<tool_call:opensource>",
+                    "</tool_call:opensource>",
+                    "<arg_key:opensource>",
+                    "</arg_key:opensource>",
+                    "<arg_value:opensource>",
+                    "</arg_value:opensource>",
+                ] {
+                    assert!(
+                        !serialized.contains(raw),
+                        "Hy4Xml grammar must emit token IDs, not raw string {raw}: {serialized}"
+                    );
+                }
+            }
+
+            // Outer <tool_calls:opensource>...</tool_calls:opensource> uses token IDs.
+            assert_eq!(format["type"], "tag");
+            assert_eq!(format["begin"], json!({"type":"token","token":custom.tool_calls[0]}));
+            assert_eq!(format["end"], json!({"type":"token","token":custom.tool_calls[1]}));
+
+            // Inner <tool_call:opensource>...</tool_call:opensource> uses token IDs.
+            let call = if parallel {
+                assert_eq!(format["content"]["type"], "plus");
+                &format["content"]["content"]
+            } else {
+                &format["content"]
+            };
+            assert_eq!(call["type"], "tag");
+            assert_eq!(call["begin"], json!({"type":"token","token":custom.tool_call[0]}));
+            assert_eq!(call["end"], json!({"type":"token","token":custom.tool_call[1]}));
+
+            let elements = call["content"]["elements"].as_array().unwrap();
+            assert_eq!(elements.len(), 2);
+            if tools.len() == 1 {
+                assert_eq!(elements[0], json!({"type":"const_string","value":"get_weather"}));
+            } else {
+                assert_eq!(
+                    elements[0],
+                    json!({"type":"or","elements":[
+                        {"type":"const_string","value":"get_weather"},
+                        {"type":"const_string","value":"get_time"},
+                    ]})
+                );
+            }
+
+            // Inner <arg_key>/<arg_value> pairs also use token IDs.
+            let arg_pair = &elements[1]["content"]["elements"];
+            assert_eq!(elements[1]["type"], "star");
+            assert_eq!(arg_pair[0]["begin"], json!({"type":"token","token":custom.arg_key[0]}));
+            assert_eq!(arg_pair[0]["content"], json!({"type":"regex","pattern":"[^<]+"}));
+            assert_eq!(arg_pair[0]["end"], json!({"type":"token","token":custom.arg_key[1]}));
+            assert_eq!(arg_pair[1]["begin"], json!({"type":"token","token":custom.arg_value[0]}));
+            assert_eq!(arg_pair[1]["content"], json!({"type":"regex","pattern":"[^<]*"}));
+            assert_eq!(arg_pair[1]["end"], json!({"type":"token","token":custom.arg_value[1]}));
+
+            // Optional auto branch uses token_triggered_tags keyed on tool_calls[0]
+            // and excludes stray XML tool tokens outside <tool_calls:opensource>.
+            assert_eq!(triggered["type"], "token_triggered_tags");
+            assert_eq!(triggered["trigger_tokens"], json!([custom.tool_calls[0]]));
+            assert_eq!(
+                triggered["exclude_tokens"],
+                json!([
+                    custom.tool_calls[1],
+                    custom.tool_call[0],
+                    custom.tool_call[1],
+                    custom.arg_key[0],
+                    custom.arg_key[1],
+                    custom.arg_value[0],
+                    custom.arg_value[1],
+                ])
+            );
+            assert_eq!(triggered["at_least_one"], false);
+            assert_eq!(triggered["stop_after_first"], true);
+            assert_eq!(triggered["tags"][0], *format);
+        }
+    }
+
+    #[tokio::test]
+    async fn hy4_router_composes_token_delimited_tool_constraints_with_reasoning() {
+        use super::super::chat::hy4_flash::{fixtures, Hy4Encoding, Hy4TokenIds};
+
+        let custom_ids = Hy4TokenIds {
+            eos: vec![400_025],
+            think_open: 400_029,
+            think_close: 400_030,
+            tool_calls: [400_035, 400_036],
+            tool_call: [400_033, 400_034],
+            arg_key: [400_040, 400_041],
+            arg_value: [400_042, 400_043],
+            turn_markers: vec![400_000, 400_001],
+        };
+        let encoding = Arc::new(Hy4Encoding::new(fixtures::TEMPLATE, custom_ids.clone()).unwrap());
+        let tool = json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Current weather",
+                "parameters": {"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}
+            }
+        });
+
+        let capture_constraint = |body: Value| {
+            let encoding = encoding.clone();
+            async move {
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<NativeRequest>(1);
+                let profile = ModelProfile::new("hy4-test", ModelEncoding::Hy4Flash(encoding));
+                let app = router_for_model(
+                    tx,
+                    NativeLimits::default(),
+                    Arc::new(std::sync::Mutex::new(Value::Null)),
+                    std::time::Duration::from_secs(10),
+                    ConsoleHub::disabled(),
+                    profile,
+                );
+                let payload = body.to_string();
+                let payload_for_err = payload.clone();
+                let task = tokio::spawn(async move {
+                    app.oneshot(
+                        Request::post("/v1/chat/completions")
+                            .header("content-type", "application/json")
+                            .body(Body::from(payload))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                });
+                let Some(job) = rx.recv().await else {
+                    let resp = task.await.unwrap();
+                    let status = resp.status();
+                    let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+                    panic!("request rejected ({status}): {} for body {payload_for_err}", String::from_utf8_lossy(&bytes));
+                };
+                let spec: Value = serde_json::from_str(&job.constraint.unwrap().0).unwrap();
+                task.abort();
+                let _ = task.await;
+                spec
+            }
+        };
+
+        // 1. Named tool choice with thinking enabled (matches baseline.rs template audit).
+        let named = capture_constraint(json!({
+            "model": "hy4-test",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [tool.clone()],
+            "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+            "thinking": {"type": "enabled"},
+            "reasoning_effort": "low"
+        }))
+        .await;
+        assert_eq!(named["format"]["type"], "sequence");
+        assert_eq!(
+            named["format"]["elements"][0],
+            json!({"type":"any_tokens","exclude_tokens":[custom_ids.think_close]})
+        );
+        assert_eq!(
+            named["format"]["elements"][1],
+            json!({"type":"token","token":custom_ids.think_close})
+        );
+        assert_eq!(
+            named["format"]["elements"][2]["begin"],
+            json!({"type":"token","token":custom_ids.tool_calls[0]})
+        );
+
+        // 2. Auto with tool_decoding_assistance uses token_triggered_tags.
+        let assisted = capture_constraint(json!({
+            "model": "hy4-test",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [tool.clone()],
+            "tool_choice": "auto",
+            "tool_decoding_assistance": true
+        }))
+        .await;
+        assert_eq!(assisted["format"]["elements"][2]["type"], "token_triggered_tags");
+        assert_eq!(
+            assisted["format"]["elements"][2]["trigger_tokens"],
+            json!([custom_ids.tool_calls[0]])
+        );
+
+        // 3. thinking disabled (no_think) + required starts directly at the tool_calls token tag.
+        let no_think = capture_constraint(json!({
+            "model": "hy4-test",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [tool.clone()],
+            "tool_choice": "required",
+            "thinking": {"type": "disabled"}
+        }))
+        .await;
+        assert_eq!(no_think["format"]["type"], "tag");
+        assert_eq!(
+            no_think["format"]["begin"],
+            json!({"type":"token","token":custom_ids.tool_calls[0]})
+        );
+
+        // 4. Auto + response_format composes OR(json_object, token-delimited calls).
+        let or_json = capture_constraint(json!({
+            "model": "hy4-test",
+            "messages": [{"role": "user", "content": "Weather in Paris? Reply in JSON."}],
+            "tools": [tool],
+            "tool_choice": "auto",
+            "response_format": {"type": "json_object"}
+        }))
+        .await;
+        let body = &or_json["format"]["elements"][2];
+        assert_eq!(body["type"], "or");
+        assert_eq!(body["elements"][0]["type"], "ds41_json_schema");
+        assert_eq!(
+            body["elements"][1]["begin"],
+            json!({"type":"token","token":custom_ids.tool_calls[0]})
+        );
     }
 
 }

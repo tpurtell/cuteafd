@@ -26,6 +26,15 @@ pub const ARG_VALUE_CLOSE: &str = "</arg_value:opensource>";
 pub const TOOL_RESPONSE_OPEN: &str = "<tool_response:opensource>";
 pub const TOOL_RESPONSE_CLOSE: &str = "</tool_response:opensource>";
 
+/// Token IDs for the eight Hy4 XML tool-call structural tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hy4ToolTokens {
+    pub tool_calls: [u32; 2],
+    pub tool_call: [u32; 2],
+    pub arg_key: [u32; 2],
+    pub arg_value: [u32; 2],
+}
+
 /// Special token IDs from the Hy4-flash checkpoint tokenizer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hy4TokenIds {
@@ -34,6 +43,8 @@ pub struct Hy4TokenIds {
     pub think_close: u32,
     pub tool_calls: [u32; 2],
     pub tool_call: [u32; 2],
+    pub arg_key: [u32; 2],
+    pub arg_value: [u32; 2],
     pub turn_markers: Vec<u32>,
 }
 
@@ -46,7 +57,18 @@ impl Hy4TokenIds {
             think_close: 120_030,
             tool_calls: [120_035, 120_036],
             tool_call: [120_033, 120_034],
+            arg_key: [120_040, 120_041],
+            arg_value: [120_042, 120_043],
             turn_markers: vec![120_000, 120_001, 120_037, 120_038],
+        }
+    }
+
+    pub fn tool_tokens(&self) -> Hy4ToolTokens {
+        Hy4ToolTokens {
+            tool_calls: self.tool_calls,
+            tool_call: self.tool_call,
+            arg_key: self.arg_key,
+            arg_value: self.arg_value,
         }
     }
 }
@@ -85,7 +107,7 @@ impl Hy4Encoding {
                 .iter()
                 .find(|token| token["content"] == content)
                 .and_then(|token| token["id"].as_u64())
-                .map(|id| id as u32)
+                .and_then(|id| u32::try_from(id).ok())
                 .with_context(|| format!("Hy4-flash tokenizer.json has no {content} token"))
         };
         let tokens = Hy4TokenIds {
@@ -94,6 +116,8 @@ impl Hy4Encoding {
             think_close: id(THINK_CLOSE)?,
             tool_calls: [id(TOOL_CALLS_OPEN)?, id(TOOL_CALLS_CLOSE)?],
             tool_call: [id(TOOL_CALL_OPEN)?, id(TOOL_CALL_CLOSE)?],
+            arg_key: [id(ARG_KEY_OPEN)?, id(ARG_KEY_CLOSE)?],
+            arg_value: [id(ARG_VALUE_OPEN)?, id(ARG_VALUE_CLOSE)?],
             turn_markers: [HY_START, HY_MIDDLE, TOOL_RESPONSE_OPEN, TOOL_RESPONSE_CLOSE]
                 .into_iter()
                 .filter_map(|m| id(m).ok())

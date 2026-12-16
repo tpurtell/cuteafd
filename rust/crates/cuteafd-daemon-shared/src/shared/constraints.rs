@@ -628,6 +628,368 @@ mod tests {
         }
     }
 
+    /// Hy4 & Hy4-flash: every XML structural tag emits its explicit added-token
+    /// ID so XGrammar masks out raw `<` / `<t` / `</` / `<a` BPE spellings and
+    /// turn-2 re-rendering through `Hy4Encoding` produces 0 token divergence.
+    #[tokio::test]
+    async fn hy4_native_constraints_enforce_token_ids_and_preserve_turn2_prefix() {
+        use axum::{body::Body, http::Request};
+        use cuteafd_api::openai::{self, chat::hy4_flash, ModelEncoding, ModelProfile, NativeLimits, NativeRequest};
+        use serde_json::{json, Value};
+        use tower::ServiceExt;
+
+        let Some(path) = std::env::var_os("CUTEAFD_NATIVE_LIB") else {
+            eprintln!("skipping: CUTEAFD_NATIVE_LIB is not set");
+            return;
+        };
+        let snapshots = [
+            (
+                "hy4-exl3",
+                std::path::Path::new("/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--Hy4-EXL3-K4-MC/snapshots/67346c4bdee2d8694606b4b4db9a96442e8667b7"),
+            ),
+            (
+                "hy4-flash-exl3",
+                std::path::Path::new("/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d"),
+            ),
+        ];
+        if !snapshots.iter().any(|(_, s)| s.exists()) {
+            eprintln!("skipping: Hy4 snapshots not present");
+            return;
+        }
+        // SAFETY: the native DSO outlives its compiler, grammars and matchers.
+        let library = unsafe { NativeLibrary::load(path).unwrap() };
+
+        let mask_allowed = |mask: &[u32], vocab: usize| -> Vec<u32> {
+            let mut ids = Vec::new();
+            for (w_idx, &word) in mask.iter().enumerate() {
+                if word == 0 {
+                    continue;
+                }
+                for bit in 0..32usize {
+                    if (word & (1u32 << bit)) != 0 {
+                        let id = w_idx * 32 + bit;
+                        if id < vocab {
+                            ids.push(id as u32);
+                        }
+                    }
+                }
+            }
+            ids
+        };
+        let is_allowed = |mask: &[u32], id: u32| (mask[id as usize / 32] & (1u32 << (id % 32))) != 0;
+
+        let weather_tool = json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Current weather for a city.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                    },
+                    "required": ["city"]
+                }
+            }
+        });
+        let ping_tool = json!({
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "Zero-argument health check.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        });
+
+        for (label, snapshot) in snapshots {
+            if !snapshot.exists() {
+                continue;
+            }
+            let encoding = Arc::new(hy4_flash::Hy4Encoding::from_snapshot(snapshot).unwrap());
+            let ids = encoding.tokens().clone();
+            assert_eq!(ids.eos, vec![120_025], "{label}");
+            assert_eq!(ids.think_close, 120_030, "{label}");
+            assert_eq!(ids.tool_calls, [120_035, 120_036], "{label}");
+            assert_eq!(ids.tool_call, [120_033, 120_034], "{label}");
+            assert_eq!(ids.arg_key, [120_040, 120_041], "{label}");
+            assert_eq!(ids.arg_value, [120_042, 120_043], "{label}");
+
+            let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot).unwrap();
+            let vocab = 120_832usize;
+            let mut compiler = Compiler::with_vocab(&library, snapshot.join("tokenizer.json"), vocab, ids.eos.clone());
+
+            // Known BPE-split XML prefix tokens in Hy4's tokenizer.
+            let bpe_lt = tokenizer.encode_ids("<").unwrap();
+            let bpe_lt_t = tokenizer.encode_ids("<t").unwrap();
+            let bpe_lt_slash = tokenizer.encode_ids("</").unwrap();
+            let bpe_lt_a = tokenizer.encode_ids("<a").unwrap();
+            assert_eq!(bpe_lt, vec![27], "{label}");
+            assert_eq!(bpe_lt_t, vec![93_936], "{label}");
+            assert_eq!(bpe_lt_slash, vec![358], "{label}");
+            assert_eq!(bpe_lt_a, vec![24_011], "{label}");
+
+            // Scenario 1: named tool_choice (exact baseline.rs template audit scenario),
+            // Scenario 2: parallel required (two calls including a zero-arg call),
+            // Scenario 3: auto + tool_decoding_assistance (prose + tool call),
+            // Scenario 4: no_think + required.
+            let scenarios = [
+                (
+                    "named-thinking",
+                    json!({
+                        "model": label,
+                        "messages": [{"role": "user", "content": "What is the weather in Paris right now? Use the get_weather tool."}],
+                        "tools": [weather_tool.clone()],
+                        "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+                        "parallel_tool_calls": false,
+                        "thinking": {"type": "enabled"},
+                        "reasoning_effort": "low"
+                    }),
+                    "I should call get_weather for Paris.</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource><arg_key:opensource>unit</arg_key:opensource><arg_value:opensource>celsius</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+                    true,
+                    false,
+                    true,
+                ),
+                (
+                    "parallel-required",
+                    json!({
+                        "model": label,
+                        "messages": [{"role": "user", "content": "Check Paris weather and ping."}],
+                        "tools": [weather_tool.clone(), ping_tool.clone()],
+                        "tool_choice": "required",
+                        "parallel_tool_calls": true,
+                        "thinking": {"type": "enabled"},
+                        "reasoning_effort": "high"
+                    }),
+                    "Calling both tools.</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource><tool_call:opensource>ping</tool_call:opensource></tool_calls:opensource>",
+                    true,
+                    true,
+                    true,
+                ),
+                (
+                    "auto-assisted",
+                    json!({
+                        "model": label,
+                        "messages": [{"role": "user", "content": "Check Paris weather."}],
+                        "tools": [weather_tool.clone()],
+                        "tool_choice": "auto",
+                        "parallel_tool_calls": false,
+                        "tool_decoding_assistance": true,
+                        "thinking": {"type": "enabled"},
+                        "reasoning_effort": "high"
+                    }),
+                    "Need weather.</think:opensource>Checking now.<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+                    false,
+                    false,
+                    true,
+                ),
+                (
+                    "no-think-required",
+                    json!({
+                        "model": label,
+                        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                        "tools": [weather_tool.clone()],
+                        "tool_choice": "required",
+                        "parallel_tool_calls": false,
+                        "thinking": {"type": "disabled"}
+                    }),
+                    "<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+                    true,
+                    false,
+                    false,
+                ),
+            ];
+
+            for (case, req_body, wire, required, parallel, thinking) in scenarios {
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<NativeRequest>(1);
+                let profile = ModelProfile::new(label, ModelEncoding::Hy4Flash(encoding.clone()));
+                let app = openai::router_for_model(
+                    tx,
+                    NativeLimits::default(),
+                    Arc::new(std::sync::Mutex::new(Value::Null)),
+                    std::time::Duration::from_secs(25),
+                    openai::ConsoleHub::disabled(),
+                    profile,
+                );
+                let body_str = req_body.to_string();
+                let task = tokio::spawn(async move {
+                    app.oneshot(
+                        Request::post("/v1/chat/completions")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body_str))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                });
+                let request = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let spec = request.constraint.as_ref().expect("Hy4 request must be constrained");
+                let mut state = compiler.matcher(spec).unwrap();
+                let turn1_prompt_ids = tokenizer.encode_ids(&request.prompt).unwrap();
+                let wire_ids = tokenizer.encode_ids(wire).unwrap();
+
+                let mut prev: Option<u32> = None;
+                let mut in_calls = false;
+                for &tok in &wire_ids {
+                    let mask = state.mask().unwrap().map(|m| m.to_vec());
+                    if let Some(ref m) = mask {
+                        assert!(is_allowed(m, tok), "{label}/{case}: token {tok} was masked out");
+                    }
+                    // Verify exact token-only masks at every structural XML tag boundary.
+                    if required && ((thinking && prev == Some(ids.think_close)) || (!thinking && prev.is_none())) {
+                        let m = mask.as_deref().expect("required tool_calls open must mask");
+                        assert_eq!(
+                            mask_allowed(m, vocab),
+                            vec![ids.tool_calls[0]],
+                            "{label}/{case}: right after </think:opensource>, ONLY 120035 may be allowed (not '<'=27 or '<t'=93936)"
+                        );
+                        assert!(!is_allowed(m, 27) && !is_allowed(m, 93_936));
+                    }
+                    if !required && prev == Some(ids.think_close) {
+                        let m = mask.as_deref().expect("auto triggered mode excludes stray tool tokens");
+                        assert!(is_allowed(m, ids.tool_calls[0]), "{label}/{case}: 120035 must be allowed in auto mode");
+                        assert!(!is_allowed(m, ids.tool_call[0]), "{label}/{case}: stray 120033 must be excluded outside <tool_calls:opensource>");
+                    }
+                    if prev == Some(ids.tool_calls[0]) {
+                        let m = mask.as_deref().expect("tool_call open must mask");
+                        assert_eq!(mask_allowed(m, vocab), vec![ids.tool_call[0]], "{label}/{case}: only 120033 after 120035");
+                    }
+                    if prev == Some(ids.arg_key[1]) {
+                        let m = mask.as_deref().expect("arg_value open must mask");
+                        assert_eq!(mask_allowed(m, vocab), vec![ids.arg_value[0]], "{label}/{case}: only 120042 after 120041");
+                    }
+                    if prev == Some(ids.arg_value[1]) {
+                        let m = mask.as_deref().expect("post arg_value must mask");
+                        assert_eq!(
+                            mask_allowed(m, vocab),
+                            vec![ids.tool_call[1], ids.arg_key[0]],
+                            "{label}/{case}: only 120034 or 120040 after 120043"
+                        );
+                    }
+                    if prev == Some(ids.tool_call[1]) {
+                        let m = mask.as_deref().expect("post tool_call must mask");
+                        let expected = if parallel {
+                            vec![ids.tool_call[0], ids.tool_calls[1]]
+                        } else {
+                            vec![ids.tool_calls[1]]
+                        };
+                        assert_eq!(mask_allowed(m, vocab), expected, "{label}/{case}: post 120034 mask");
+                    }
+                    if in_calls {
+                        if let Some(ref m) = mask {
+                            assert!(!is_allowed(m, 27), "{label}/{case}: raw '<'(27) must never be allowed inside <tool_calls:opensource> (before tok={tok})");
+                            assert!(!is_allowed(m, 358), "{label}/{case}: raw '</'(358) must never be allowed inside <tool_calls:opensource>");
+                            assert!(!is_allowed(m, 24_011), "{label}/{case}: raw '<a'(24011) must never be allowed inside <tool_calls:opensource>");
+                            assert!(!is_allowed(m, 93_936), "{label}/{case}: raw '<t'(93936) must never be allowed inside <tool_calls:opensource>");
+                        }
+                    }
+
+                    state.accept(tok).unwrap();
+                    if tok == ids.tool_calls[0] {
+                        in_calls = true;
+                    }
+                    prev = Some(tok);
+                }
+
+                assert!(state.matcher.is_completed().unwrap(), "{label}/{case}: grammar should be completed");
+                let eos_mask = state.mask().unwrap().expect("completed grammar masks to EOS");
+                assert_eq!(mask_allowed(eos_mask, vocab), ids.eos, "{label}/{case}: only EOS after 120036");
+                state.accept(ids.eos[0]).unwrap();
+                assert!(state.terminated());
+
+                // Replay decoded text through the real API response pipeline and verify Turn-2 re-render matches token-for-token.
+                let decoded = tokenizer.decode_ids(&wire_ids, false).unwrap().text;
+                assert_eq!(decoded, wire, "{label}/{case}");
+                request
+                    .events
+                    .send(Ok(openai::InferenceChunk::Ready {
+                        system_fingerprint: None,
+                        prompt_usage: openai::PromptUsage {
+                            prompt_tokens: turn1_prompt_ids.len(),
+                            prompt_cache_hit_tokens: 0,
+                        },
+                    }))
+                    .unwrap();
+                for ch in decoded.chars() {
+                    request
+                        .events
+                        .send(Ok(openai::InferenceChunk::Text {
+                            content: ch.to_string(),
+                            content_tokens: 1,
+                        }))
+                        .unwrap();
+                }
+                request
+                    .events
+                    .send(Ok(openai::InferenceChunk::Finish {
+                        finish_reason: openai::InferenceFinishReason::Stop,
+                    }))
+                    .unwrap();
+
+                let response = task.await.unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::OK);
+                let resp_bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                let resp_json: Value = serde_json::from_slice(&resp_bytes).unwrap();
+                let msg = &resp_json["choices"][0]["message"];
+                let parsed_calls = msg["tool_calls"].as_array().expect("parsed tool_calls");
+                assert_eq!(parsed_calls.len(), if parallel { 2 } else { 1 }, "{label}/{case}");
+
+                // Build Turn-2 history exactly as baseline.rs does and re-render via Hy4Encoding.
+                let mut turn2_messages = req_body["messages"].as_array().unwrap().clone();
+                turn2_messages.push(json!({
+                    "role": "assistant",
+                    "content": msg["content"].as_str().unwrap_or(""),
+                    "reasoning_content": msg["reasoning_content"].as_str().unwrap_or(""),
+                    "tool_calls": parsed_calls,
+                }));
+                for call in parsed_calls {
+                    turn2_messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": "{\"ok\": true}"
+                    }));
+                }
+                let mut turn2_body = req_body.clone();
+                turn2_body["messages"] = Value::Array(turn2_messages);
+                let tool_names: Vec<String> = req_body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
+                    .collect();
+                let turn2_prompt = encoding
+                    .render(&turn2_body, &hy4_flash::Hy4PromptOptions { tool_names })
+                    .unwrap();
+                let turn2_ids = tokenizer.encode_ids(&turn2_prompt).unwrap();
+
+                let mut turn1_full = turn1_prompt_ids.clone();
+                turn1_full.extend_from_slice(&wire_ids);
+                turn1_full.push(ids.eos[0]);
+                let common = turn1_full.iter().zip(&turn2_ids).take_while(|(a, b)| a == b).count();
+                assert_eq!(
+                    common,
+                    turn1_full.len(),
+                    "{label}/{case}: Turn-2 re-render diverged at token {common} of {}",
+                    turn1_full.len()
+                );
+
+                // In auto mode, also confirm a plain text-only answer completes cleanly.
+                if !required {
+                    let mut plain = compiler.matcher(spec).unwrap();
+                    for tok in tokenizer.encode_ids("No tool needed.</think:opensource>It is sunny in Paris.").unwrap() {
+                        plain.accept(tok).unwrap();
+                    }
+                    assert!(plain.matcher.is_completed().unwrap());
+                    plain.accept(ids.eos[0]).unwrap();
+                    assert!(plain.terminated());
+                }
+            }
+        }
+    }
+
     /// The XGrammar matcher's mask buffer is reused across rows and
     /// `fill_bitmask` returns whether that row needs a mask at all. A row whose
     /// grammar allows every token must be recorded as `None`; recording the

@@ -1209,7 +1209,7 @@ fn build_shielded(
             Some((Templated::Mistral(_), _, _)) => tools::ToolSyntax::MistralCalls,
             Some((Templated::MiniMax(_), _, _)) => tools::ToolSyntax::MiniMaxXml,
             Some((Templated::Inkling(_), _, _)) => tools::ToolSyntax::InklingJson,
-            Some((Templated::Hy4Flash(_), _, _)) => tools::ToolSyntax::Hy4Xml,
+            Some((Templated::Hy4Flash(encoding), _, _)) => tools::ToolSyntax::Hy4Xml(encoding.tokens().tool_tokens()),
             Some((Templated::Ernie55Flash(_), _, _)) => tools::ToolSyntax::ErnieXml,
             Some((Templated::Ergo(_), _, _)) => tools::ToolSyntax::ErgoJson,
             None => tools::ToolSyntax::Dsml,

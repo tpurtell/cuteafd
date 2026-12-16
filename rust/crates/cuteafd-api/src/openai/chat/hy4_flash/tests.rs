@@ -101,3 +101,90 @@ fn hy4_parser_splits_reasoning_content_and_parallel_tool_calls_across_arbitrary_
         assert_eq!(args, vec![json!({"path": "a.rs", "limit": 42}), json!({"path": "b.rs"})]);
     }
 }
+
+#[test]
+fn hy4_from_snapshot_resolves_all_eight_tool_tokens_and_fails_closed_when_missing() {
+    use super::{
+        Hy4Encoding, ARG_KEY_CLOSE, ARG_KEY_OPEN, ARG_VALUE_CLOSE, ARG_VALUE_OPEN, HY_END,
+        HY_MIDDLE, HY_START, THINK_CLOSE, THINK_OPEN, TOOL_CALLS_CLOSE, TOOL_CALLS_OPEN,
+        TOOL_CALL_CLOSE, TOOL_CALL_OPEN, TOOL_RESPONSE_CLOSE, TOOL_RESPONSE_OPEN,
+    };
+
+    let all_added = [
+        (200_000u32, HY_START),
+        (200_001, HY_MIDDLE),
+        (200_025, HY_END),
+        (200_029, THINK_OPEN),
+        (200_030, THINK_CLOSE),
+        (200_033, TOOL_CALL_OPEN),
+        (200_034, TOOL_CALL_CLOSE),
+        (200_035, TOOL_CALLS_OPEN),
+        (200_036, TOOL_CALLS_CLOSE),
+        (200_037, TOOL_RESPONSE_OPEN),
+        (200_038, TOOL_RESPONSE_CLOSE),
+        (200_040, ARG_KEY_OPEN),
+        (200_041, ARG_KEY_CLOSE),
+        (200_042, ARG_VALUE_OPEN),
+        (200_043, ARG_VALUE_CLOSE),
+    ];
+
+    let write_snapshot = |dir: &std::path::Path, omit: Option<&str>| {
+        std::fs::write(dir.join("chat_template.jinja"), fixtures::TEMPLATE).unwrap();
+        let added: Vec<_> = all_added
+            .iter()
+            .filter(|&&(_, content)| omit != Some(content))
+            .map(|&(id, content)| {
+                json!({
+                    "id": id,
+                    "content": content,
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": false
+                })
+            })
+            .collect();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            json!({"added_tokens": added}).to_string(),
+        )
+        .unwrap();
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    write_snapshot(dir.path(), None);
+    let enc = Hy4Encoding::from_snapshot(dir.path()).unwrap();
+    assert_eq!(enc.tokens().tool_calls, [200_035, 200_036]);
+    assert_eq!(enc.tokens().tool_call, [200_033, 200_034]);
+    assert_eq!(enc.tokens().arg_key, [200_040, 200_041]);
+    assert_eq!(enc.tokens().arg_value, [200_042, 200_043]);
+    assert_eq!(
+        enc.tokens().tool_tokens(),
+        super::Hy4ToolTokens {
+            tool_calls: [200_035, 200_036],
+            tool_call: [200_033, 200_034],
+            arg_key: [200_040, 200_041],
+            arg_value: [200_042, 200_043],
+        }
+    );
+
+    for required_tag in [
+        TOOL_CALLS_OPEN,
+        TOOL_CALLS_CLOSE,
+        TOOL_CALL_OPEN,
+        TOOL_CALL_CLOSE,
+        ARG_KEY_OPEN,
+        ARG_KEY_CLOSE,
+        ARG_VALUE_OPEN,
+        ARG_VALUE_CLOSE,
+    ] {
+        write_snapshot(dir.path(), Some(required_tag));
+        let err = Hy4Encoding::from_snapshot(dir.path())
+            .expect_err(&format!("missing {required_tag} must fail closed"));
+        assert!(
+            format!("{err:#}").contains(required_tag),
+            "error should name {required_tag}: {err:#}"
+        );
+    }
+}
