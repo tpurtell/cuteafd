@@ -588,9 +588,27 @@ pub const CUTEAFD_STATUS_OK: CuteafdStatus = 0;
 pub const CUTEAFD_STATUS_BUFFER_TOO_SMALL: CuteafdStatus = 2;
 pub const CUTEAFD_STATUS_ALLOCATION_FAILED: CuteafdStatus = 4;
 pub const CUTEAFD_STATUS_CUDA_UNAVAILABLE: CuteafdStatus = 3;
+pub const CUTEAFD_STATUS_INTERNAL_ERROR: CuteafdStatus = 6;
 pub const CUTEAFD_STATUS_RDMA_UNAVAILABLE: CuteafdStatus = 7;
 pub const CUTEAFD_STATUS_NCCL_UNAVAILABLE: CuteafdStatus = 8;
 pub const CUTEAFD_STATUS_CAPTURE_REQUIRES_PREPARE: CuteafdStatus = 9;
+
+/// The result of a native launch that returns a raw `cudaError_t`. Those numbers are not
+/// [`CuteafdStatus`] values (CUDA's 2 is out of memory; 4 and 9 mean other things here), and such
+/// launches leave no text for `cuteafd_last_error`, so the CUDA code is kept in `detail`.
+pub fn cuda_status_to_result(context: &str, cuda_status: c_int) -> Result<()> {
+    const CUDA_ERROR_MEMORY_ALLOCATION: c_int = 2;
+    let status = match cuda_status {
+        0 => return Ok(()),
+        CUDA_ERROR_MEMORY_ALLOCATION => CUTEAFD_STATUS_ALLOCATION_FAILED,
+        _ => CUTEAFD_STATUS_INTERNAL_ERROR,
+    };
+    Err(memory_ledger::capture_failure(anyhow::Error::new(NativeStatusError {
+        context: context.to_string(),
+        status,
+        detail: format!("{context} failed with CUDA status {cuda_status}"),
+    })))
+}
 
 /// Capture succeeded, but recording <=2 nodes is not worth an executable.
 /// No captured work ran; the caller must execute the segment eagerly.
@@ -6721,6 +6739,18 @@ mod tests {
         library.status_to_result("draft test", 0)?;
         assert_draft_native_failure(library.status_to_result("draft test", 98));
         Ok(())
+    }
+
+    #[test]
+    fn raw_cuda_codes_never_pass_for_cuteafd_statuses() {
+        cuda_status_to_result("wire decode", 0).unwrap();
+        for (cuda, status) in [(2, CUTEAFD_STATUS_ALLOCATION_FAILED), (4, CUTEAFD_STATUS_INTERNAL_ERROR),
+            (9, CUTEAFD_STATUS_INTERNAL_ERROR), (900, CUTEAFD_STATUS_INTERNAL_ERROR)] {
+            let error = cuda_status_to_result("wire decode", cuda).unwrap_err();
+            assert_eq!(error.downcast_ref::<NativeStatusError>().unwrap(), &NativeStatusError {
+                context: "wire decode".into(), status, detail: format!("wire decode failed with CUDA status {cuda}") });
+            assert!(format!("{error:#}").contains(&format!("CUDA status {cuda}")));
+        }
     }
 
     fn native_library_path() -> Option<PathBuf> {
