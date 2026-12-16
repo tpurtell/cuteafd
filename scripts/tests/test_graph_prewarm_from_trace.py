@@ -703,7 +703,7 @@ def test_odd_half_table_width_is_refused():
 def test_generator_prefix_matches_shared_engine_graph_site(family):
     import re
     engine = SCRIPT.parents[2] / "rust/crates/cuteafd-family-glm5/src/families/glm5/engine.rs"
-    sites = re.findall(r'name:\s*"([^"]+)"', engine.read_text())
+    sites = re.findall(r'\bname:\s*"([^"]+)"', engine.read_text())
     assert "glm5.decode_local" in sites
     assert all(site.startswith(MODULE.SITE_PREFIX[family]) for site in sites)
 
