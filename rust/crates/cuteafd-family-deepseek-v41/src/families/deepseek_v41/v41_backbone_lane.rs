@@ -740,7 +740,8 @@ impl<'a> LaneStorage<'a> {
     /// The current CUDA device selects the placed GPU; unplaced weights use
     /// their first layer. Readers includes every device the hook can join on.
     pub fn new(weights: &BackboneLaneWeights<'a>, rows: u32, unit: u32, readers: &[i32]) -> Result<std::rc::Rc<Self>> {
-        Self::storage_bytes(weights.library, rows, unit, weights.split_query_b, weights.split_output_b, weights.placement.is_some())?;
+        ensure!(unit > 0 && unit <= 4096 && unit <= rows
+            && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid lane storage geometry");
         let current = weights.library.cuda_get_device()?;
         let first_layer = if weights.placement.is_some() {
             weights.layers.iter().position(|l| l.device.id == current).context("device owns no backbone layers")?
@@ -751,7 +752,7 @@ impl<'a> LaneStorage<'a> {
             hc: [crate::families::deepseek_v41::v41_hc::HcStorage::new(weights.library, rows as usize)?,
                 crate::families::deepseek_v41::v41_hc::HcStorage::new(weights.library, rows as usize)?],
             query: first.query.storage(unit, readers)?, projection: first.projection.storage(rows, unit)?,
-            shared: first.shared.as_ref().map(|_| crate::families::deepseek_v41::v41_backbone_shared::BackboneSharedStorage::new(weights.library, rows, unit)).transpose()?,
+            shared: first.shared.as_ref().map(|w| crate::families::deepseek_v41::v41_backbone_shared::BackboneSharedStorage::new_for(w, rows, unit)).transpose()?,
             router: crate::families::deepseek_v41::v41_backbone_router::BackboneRouterStorage::new(weights.library, rows, unit)?,
             sparse: crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionStorage::new(weights.library, unit as usize, readers)?,
             device: first.device, unit, first_layer,
@@ -911,6 +912,25 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
             BackboneRouterWave::device_bytes(capacity)?,
         ])
     }
+    /// Exact per-component workspace bytes for `weights` (FP8 or EXL3 dense core).
+    pub fn workspace_bytes_for(weights: &BackboneLaneWeights<'_>, capacity: u32, first_layer: usize) -> Result<[usize; 6]> {
+        ensure!(
+            (1..=4096).contains(&capacity),
+            "invalid backbone lane capacity"
+        );
+        let first = weights.layers.get(first_layer).context("lane weights are empty")?;
+        Ok([
+            BackboneBlockWave::device_bytes(capacity as usize)?,
+            first.query.wave_bytes(capacity)?,
+            first.projection.wave_bytes(capacity)?,
+            match &first.shared {
+                Some(shared) => shared.wave_bytes(capacity)?,
+                None => 0,
+            },
+            SparseAttentionWave::device_bytes(capacity as usize)?,
+            BackboneRouterWave::device_bytes(capacity)?,
+        ])
+    }
     /// One lane owns one allocation of each workspace group. Independent lanes
     /// borrow the same immutable weights and allocate distinct mutable storage.
     pub fn new(weights: &'w BackboneLaneWeights<'a>, capacity: u32, budget: usize) -> Result<Self> {
@@ -918,19 +938,16 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         Self::new_inner(weights, capacity, budget, 0)
     }
     fn new_inner(weights: &'w BackboneLaneWeights<'a>, capacity: u32, budget: usize, first_layer: usize) -> Result<Self> {
-        let mut sizes = Self::workspace_bytes(weights.library, capacity)?;
-        if weights.placement.is_some() { sizes[3] = 0; }
-        sizes[1]=AttentionQueryWave::device_bytes_with_split(weights.library,capacity,weights.split_query_b)?;
-        sizes[2]=AttentionOutputWave::device_bytes_with_split(weights.library,capacity,weights.split_output_b)?;
+        ensure!(
+            weights.layers.len() == 40,
+            "backbone lane requires all 40 layers"
+        );
+        let sizes = Self::workspace_bytes_for(weights, capacity, first_layer)?;
         let total = sizes.into_iter().try_fold(0usize, |n, b| {
             n.checked_add(b)
                 .ok_or_else(|| anyhow::anyhow!("backbone lane budget overflow"))
         })?;
         ensure!(total <= budget, "backbone lane exceeds budget");
-        ensure!(
-            weights.layers.len() == 40,
-            "backbone lane requires all 40 layers"
-        );
         let first = weights.layers.get(first_layer).context("lane weights are empty")?;
         Ok(Self {
             tp2_ffn_graphs: weights.split_output_b.then(||Tp2FfnGraphs::new(first.device)),

@@ -117,25 +117,34 @@ impl<'w, 'a> IndexLane<'w, 'a> {
             IndexSelectionWave::shared_device_bytes(capacity as usize)?,
         ])
     }
+    pub fn workspace_bytes_for(weights: &IndexLaneWeights<'_>, capacity: u32, device: Option<i32>) -> Result<[usize; 3]> {
+        let first = Self::next_owned(weights, device, 0);
+        if first >= LAYERS.len() {
+            return Ok([0; 3]);
+        }
+        let query = weights.weights[first].wave_bytes(capacity)?;
+        let source = IndexSelectionWave::device_bytes(capacity as usize)?;
+        let reindex = match (device, weights.placement) {
+            (Some(gpu), Some(placement)) if placement.attention(20)? != gpu as usize => 0,
+            _ => IndexSelectionWave::shared_device_bytes(capacity as usize)?,
+        };
+        Ok([query, source, reindex])
+    }
     pub fn new(weights: &'w IndexLaneWeights<'a>, capacity: u32, budget: usize) -> Result<Self> {
         Self::new_inner(weights, capacity, budget, None)
     }
     fn new_inner(weights: &'w IndexLaneWeights<'a>, capacity: u32, budget: usize,
         device: Option<i32>) -> Result<Self> {
-        let bytes = match device {
-            Some(gpu) => Self::placed_workspace_bytes(weights.library,
-                weights.placement.context("placed index weights absent")?,capacity,gpu as usize)?,
-            None => Self::workspace_bytes(weights.library, capacity)?,
-        };
-        let total = bytes.iter().try_fold(0usize, |n, &b| {
-            n.checked_add(b).context("index workspace budget overflow")
-        })?;
-        ensure!(total <= budget, "index lane workspace exceeds budget");
         ensure!(
             weights.weights.len() == 8,
             "index lane requires all eight weight owners"
         );
         ensure!(weights.placement.is_some() == device.is_some(), "index workspace placement differs from weights");
+        let bytes = Self::workspace_bytes_for(weights, capacity, device)?;
+        let total = bytes.iter().try_fold(0usize, |n, &b| {
+            n.checked_add(b).context("index workspace budget overflow")
+        })?;
+        ensure!(total <= budget, "index lane workspace exceeds budget");
         let first = Self::next_owned(weights, device, 0);
         ensure!(first < LAYERS.len(), "GPU has no index producers");
         Self::on_storage(weights, Self::storage_inner(weights, capacity, capacity, device, &[weights.library.cuda_get_device()?])?)

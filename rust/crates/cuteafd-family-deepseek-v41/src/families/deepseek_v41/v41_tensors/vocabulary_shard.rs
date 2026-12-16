@@ -9,19 +9,52 @@ pub struct VocabularyShard<'a> {
     tokens: Range<usize>,
     fp8: Option<crate::shared::fp8_linear::Fp8Weight<'a>>,
     packed: Option<crate::shared::packed_head::PackedHead<'a>>,
+    trellis: Option<crate::shared::dense_trellis::CoreWeights<'a>>,
+    programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>,
     pending: std::cell::RefCell<Option<DeviceAllocation<'a>>>,
 }
 impl<'a> VocabularyShard<'a> {
     #[cfg(test)]
     pub fn without_resident_weights_for_test() -> Self {
-        Self { allocation: None, device_id: 0, tokens: 0..16, fp8: None, packed: None, pending: Default::default() }
+        Self {
+            allocation: None,
+            device_id: 0,
+            tokens: 0..16,
+            fp8: None,
+            packed: None,
+            trellis: None,
+            programs: None,
+            pending: Default::default(),
+        }
     }
     const VOCAB: usize = 129280;
     const ROW_BYTES: usize = 5120 * 2;
 
+    fn trellis_shard_rank(tokens: &Range<usize>) -> Result<(usize, usize)> {
+        if *tokens == (0..Self::VOCAB) {
+            Ok((0, 1))
+        } else if *tokens == (0..Self::VOCAB / 2) {
+            Ok((0, 2))
+        } else if *tokens == (Self::VOCAB / 2..Self::VOCAB) {
+            Ok((1, 2))
+        } else {
+            anyhow::bail!("unsupported EXL3 vocabulary shard range {tokens:?} (expected whole 0..129280 or TP2 halves)")
+        }
+    }
+
     pub fn device_bytes(catalog: &OfficialV41Catalog, tokens: Range<usize>) -> Result<usize> {
         ensure!(tokens.start < tokens.end && tokens.end <= Self::VOCAB,
             "invalid vocabulary shard token range");
+        if super::super::v41_trellis_core::has_module(catalog, "head") {
+            let (rank, ranks) = Self::trellis_shard_rank(&tokens)?;
+            return super::super::v41_trellis_core::module_bytes_from_catalog(
+                catalog,
+                "head",
+                cuteafd_loader_placement::formats::trellis_core::CoreSplit::Output,
+                rank,
+                ranks,
+            );
+        }
         ensure!(NativeRtxTensors::plan(catalog, &["head.weight".into()])? == Self::VOCAB * Self::ROW_BYTES,
             "unexpected vocabulary checkpoint geometry");
         Ok(tokens.len() * Self::ROW_BYTES)
@@ -30,6 +63,9 @@ impl<'a> VocabularyShard<'a> {
     /// Peak GPU allocation while packing. Final residency is smaller in `all` and `packed`.
     pub fn load_bytes(catalog: &OfficialV41Catalog, tokens: Range<usize>) -> Result<usize> {
         let source = Self::device_bytes(catalog, tokens)?;
+        if super::super::v41_trellis_core::has_module(catalog, "head") {
+            return Ok(source);
+        }
         Ok(Self::peak_bytes(source, super::fp8_head()))
     }
     fn peak_bytes(source: usize, mode: super::Fp8Head) -> usize {
@@ -65,10 +101,55 @@ impl<'a> VocabularyShard<'a> {
     pub fn load_in(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         tokens: Range<usize>, budget: usize, staging_bytes: usize,
         arena: Option<&DeviceWeightArena<'a>>) -> Result<Self> {
+        Self::load_in_with_programs(library, catalog, tokens, budget, staging_bytes, arena, None)
+    }
+    pub fn load_in_with_programs(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
+        tokens: Range<usize>, budget: usize, staging_bytes: usize,
+        arena: Option<&DeviceWeightArena<'a>>,
+        programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>) -> Result<Self> {
         let bytes = Self::device_bytes(catalog, tokens.clone())?;
         ensure!(Self::load_bytes(catalog, tokens.clone())? <= budget, "vocabulary shard peak load exceeds device budget");
         ensure!((1..=64 * 1024 * 1024).contains(&staging_bytes),
             "vocabulary pinned staging must be 1 byte through 64 MiB");
+        if super::super::v41_trellis_core::has_module(catalog, "head") {
+            let programs = programs.context("V4.1 EXL3 vocabulary head requires dense-trellis Programs")?;
+            let (rank, ranks) = Self::trellis_shard_rank(&tokens)?;
+            let device_id = library.cuda_get_device()?;
+            let device = Device { library, id: device_id };
+            let weights = super::super::v41_trellis_core::load_module_in(
+                device,
+                catalog,
+                "head",
+                cuteafd_loader_placement::formats::trellis_core::CoreSplit::Output,
+                rank,
+                ranks,
+                arena,
+                ArenaTag::weights("v41/target"),
+            )?;
+            ensure!(
+                weights.shape == [tokens.len(), 5120],
+                "EXL3 vocabulary shard shape {:?} differs from expected [{}, 5120]",
+                weights.shape,
+                tokens.len()
+            );
+            tracing::info!(
+                device_id,
+                rows = tokens.len(),
+                trellis_bytes = super::super::v41_trellis_core::weights_bytes(&weights),
+                bits = weights.width(),
+                "V4.1 EXL3 vocabulary residency"
+            );
+            return Ok(Self {
+                allocation: None,
+                device_id,
+                tokens,
+                fp8: None,
+                packed: None,
+                trellis: Some(weights),
+                programs: Some(programs),
+                pending: std::cell::RefCell::new(None),
+            });
+        }
         let _ = bytes;
         Self::load_recipe(library, super::rect(catalog, "head.weight", Some(tokens))?, arena, super::fp8_head())
     }
@@ -134,7 +215,7 @@ impl<'a> VocabularyShard<'a> {
         tracing::info!(device_id, rows = tokens.len(), bf16_bytes = allocation.as_ref().map_or(0, |a| a.buffer.bytes),
             fp8_bytes = fp8.as_ref().map_or(0, |w| w.bytes()), packed12_bytes = packed.as_ref().map_or(0, |h| h.bytes()),
             exceptions, row_exceptions, "V4.1 vocabulary residency");
-        Ok(Self { allocation, device_id, tokens, fp8, packed, pending: std::cell::RefCell::new(pending) })
+        Ok(Self { allocation, device_id, tokens, fp8, packed, trellis: None, programs: None, pending: std::cell::RefCell::new(pending) })
     }
 
     /// The complete push group has drained. Pack before graphs execute, then
@@ -155,18 +236,27 @@ impl<'a> VocabularyShard<'a> {
         if let Some(allocation) = &self.allocation { allocation.inventory(inventory, &format!("{name}.bf16"))?; }
         if let Some(fp8) = &self.fp8 { fp8.inventory(inventory, &format!("{name}.fp8"))?; }
         if let Some(packed) = &self.packed { packed.inventory(inventory, &name)?; }
+        if let Some(trellis) = &self.trellis { super::super::v41_trellis_core::weights_inventory(trellis, &name, inventory)?; }
         Ok(())
     }
     pub fn resident_bytes(&self) -> usize {
         self.allocation.as_ref().map_or(0, |a| a.buffer.bytes)
             + self.fp8.as_ref().map_or(0, |w| w.bytes())
             + self.packed.as_ref().map_or(0, |head| head.bytes())
+            + self.trellis.as_ref().map_or(0, super::super::v41_trellis_core::weights_bytes)
     }
     pub fn weight(&self) -> Option<CuteafdDeviceBuffer> { self.allocation.as_ref().map(|a| a.buffer) }
     pub fn device_id(&self) -> i32 { self.device_id }
-    /// The resident copy (`CUTEAFD_V41_FP8_HEAD`), when one was packed.
+    /// The resident copy (`CUTEAFD_V41_FP8_HEAD`), when one was packed, or the native EXL3 head.
     pub fn copy(&self) -> Option<super::HeadCopy<'_, 'a>> {
+        if let (Some(weights), Some(programs)) = (&self.trellis, self.programs) {
+            return Some(super::HeadCopy::Trellis(weights, programs));
+        }
         self.packed.as_ref().map(super::HeadCopy::Packed).or(self.fp8.as_ref().map(super::HeadCopy::Fp8))
+    }
+    /// Native EXL3 head weights, when this shard is trellis-quantized.
+    pub fn trellis(&self) -> Option<(&crate::shared::dense_trellis::CoreWeights<'a>, &'a cuteafd_ffi::programs::Programs<'a>)> {
+        self.trellis.as_ref().zip(self.programs)
     }
     pub fn tokens(&self) -> Range<usize> { self.tokens.clone() }
     #[doc(hidden)]
@@ -190,6 +280,16 @@ pub mod tests {
         for rows in [129280, 64640] {
             let layout = cuteafd_core::packed_head::PackedHeadLayout::new(rows, 5120).unwrap();
             assert_eq!(VocabularyShard::peak_bytes(rows * 10240, Fp8Head::Packed), rows * 10240 + layout.total_bytes());
+        }
+    }
+
+    #[test]
+    fn trellis_vocabulary_shard_ranks_accept_whole_and_tp2_halves_only() {
+        assert_eq!(VocabularyShard::trellis_shard_rank(&(0..129280)).unwrap(), (0, 1));
+        assert_eq!(VocabularyShard::trellis_shard_rank(&(0..64640)).unwrap(), (0, 2));
+        assert_eq!(VocabularyShard::trellis_shard_rank(&(64640..129280)).unwrap(), (1, 2));
+        for invalid in [0..16, 0..64512, 128..129280, 64640..129024] {
+            assert!(VocabularyShard::trellis_shard_rank(&invalid).is_err(), "{invalid:?}");
         }
     }
 
@@ -240,5 +340,10 @@ impl VocabularyShard<'_> {
         if let Some(a) = &self.allocation { f(format!("{prefix}bf16"), a.buffer); }
         if let Some(w) = &self.fp8 { w.visit(&format!("{prefix}fp8."), f); }
         if let Some(head) = &self.packed { head.visit(prefix, f); }
+        if let Some(trellis) = &self.trellis {
+            f(format!("{prefix}trellis"), trellis.payload.buffer);
+            f(format!("{prefix}suh"), trellis.suh.buffer);
+            f(format!("{prefix}svh"), trellis.svh.buffer);
+        }
     }
 }

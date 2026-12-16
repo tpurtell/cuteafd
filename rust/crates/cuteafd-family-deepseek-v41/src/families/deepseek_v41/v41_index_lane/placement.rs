@@ -47,6 +47,14 @@ impl<'a> IndexLaneWeights<'a> {
         placement: Option<CachePlacement>,
         arenas: Option<&crate::families::deepseek_v41::weight_layout::TargetArenas<'a>>,
     ) -> Result<Self> {
+        Self::load_in_with_programs(library, catalog, staging, placement, arenas, None)
+    }
+    pub fn load_in_with_programs(
+        library: &'a NativeLibrary, catalog: &OfficialV41Catalog, staging: usize,
+        placement: Option<CachePlacement>,
+        arenas: Option<&crate::families::deepseek_v41::weight_layout::TargetArenas<'a>>,
+        programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>,
+    ) -> Result<Self> {
         let original = library.cuda_get_device()?;
         let weights = LAYERS
             .into_iter()
@@ -57,10 +65,10 @@ impl<'a> IndexLaneWeights<'a> {
                 };
                 let arena = arenas.map(|arenas| arenas.get(id)).transpose()?;
                 Device { library, id }.own(|| {
-                    IndexQueryWeights::load_in(
+                    IndexQueryWeights::load_in_with_programs(
                         library, catalog, layer,
                         IndexQueryWeights::device_bytes(library, catalog, layer)?,
-                        staging, arena,
+                        staging, arena, programs,
                     )
                 })
             })

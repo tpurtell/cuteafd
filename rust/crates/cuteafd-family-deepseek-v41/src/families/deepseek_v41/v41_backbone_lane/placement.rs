@@ -64,6 +64,14 @@ impl<'a> BackboneLaneWeights<'a> {
         staging: usize, placement: Option<CachePlacement>, split_query_b: bool,
         split_output_b: bool, arenas: Option<&crate::families::deepseek_v41::weight_layout::TargetArenas<'a>>,
     ) -> Result<Self> {
+        Self::load_in_with_programs(library, catalog, staging, placement, split_query_b, split_output_b, arenas, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_in_with_programs(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
+        staging: usize, placement: Option<CachePlacement>, split_query_b: bool,
+        split_output_b: bool, arenas: Option<&crate::families::deepseek_v41::weight_layout::TargetArenas<'a>>,
+        programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>,
+    ) -> Result<Self> {
         let original = library.cuda_get_device()?;
         let layers = (0..40)
             .map(|layer| {
@@ -77,17 +85,17 @@ impl<'a> BackboneLaneWeights<'a> {
                 Device { library, id }.own(|| {
                     Ok(LayerWeights {
                         hc: BackboneHcWeights::load_in(library, catalog, layer, hc, staging, arena)?,
-                        query: AttentionQueryWeights::load_in(
-                            library, catalog, layer, query, staging, split_query_b, arena,
+                        query: AttentionQueryWeights::load_in_with_programs(
+                            library, catalog, layer, query, staging, split_query_b, arena, programs,
                         )?,
-                        projection: AttentionOutputWeights::load_in(
-                            library, catalog, layer, projection, staging, split_output_b, arena,
+                        projection: AttentionOutputWeights::load_in_with_programs(
+                            library, catalog, layer, projection, staging, split_output_b, arena, programs,
                         )?,
                         shared: if placement.is_some() {
                             None
                         } else {
-                            Some(BackboneSharedWeights::load_in(
-                                library, catalog, layer, shared, staging, arena,
+                            Some(BackboneSharedWeights::load_in_with_programs(
+                                library, catalog, layer, shared, staging, arena, programs,
                             )?)
                         },
                         router: BackboneRouterWeights::load_in(
@@ -155,6 +163,17 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
             n.checked_add(b)
                 .context("placed backbone workspace overflow")
         })
+    }
+    pub fn placed_workspace_bytes_for(weights: &BackboneLaneWeights<'_>, capacity: u32, gpu: usize) -> Result<usize> {
+        ensure!(gpu < 2 && weights.placement.is_some(), "placed backbone lane requires distributed weights and GPU 0 or 1");
+        let first = weights
+            .layers
+            .iter()
+            .position(|layer| layer.device.id == gpu as i32)
+            .context("GPU owns no backbone layers")?;
+        Self::workspace_bytes_for(weights, capacity, first)?
+            .into_iter()
+            .try_fold(0usize, |n, b| n.checked_add(b).context("placed backbone workspace overflow"))
     }
     pub fn new_on_device(
         weights: &'w BackboneLaneWeights<'a>,

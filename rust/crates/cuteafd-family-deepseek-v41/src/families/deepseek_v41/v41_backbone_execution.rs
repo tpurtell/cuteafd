@@ -352,6 +352,17 @@ impl<'a> ProducerStorage<'a> {
             batch_rows: unit,
         })
     }
+    pub fn new_for(weights: &CacheProducerWeights<'a>, rows: usize, unit: usize) -> Result<Self> {
+        ensure!(weights.placement.is_none() && weights.windows.len() == 40,
+            "unplaced producer storage requires 40 unplaced window weights");
+        let library = weights.library;
+        Ok(Self {
+            windows: weights.windows[0].build_storage(rows, unit, &(0..40).collect::<Vec<_>>(), false)?,
+            sources: vec![crate::families::deepseek_v41::v41_compressor::CompressorStorage::new(
+                library, rows, unit, &SOURCES)?; SOURCES.len()],
+            batch_rows: unit,
+        })
+    }
 }
 impl Clone for ProducerStorage<'_> {
     fn clone(&self) -> Self {
@@ -550,6 +561,21 @@ impl<'w, 'a> BackboneExecution<'w, 'a> {
         }
         Ok(total)
     }
+    pub fn workspace_bytes_for(weights: &CacheProducerWeights<'_>, capacity: u32) -> Result<usize> {
+        ensure!(weights.placement.is_none() && weights.windows.len() == 40,
+            "cache producer workspace requires 40 unplaced window weights");
+        let mut total = weights.windows[0].storage_bytes(capacity as usize, capacity, 40, true)?;
+        for layer in SOURCES {
+            total = total
+                .checked_add(CompressorWave::device_bytes(layer, capacity as usize)?)
+                .context("source workspace budget overflow")?;
+        }
+        if Self::window_batch_enabled() {
+            total = total.checked_add(WindowBatch::bytes(capacity as usize))
+                .context("window batch table budget overflow")?;
+        }
+        Ok(total)
+    }
     pub fn new(
         weights: &'w CacheProducerWeights<'a>,
         capacity: u32,
@@ -557,12 +583,12 @@ impl<'w, 'a> BackboneExecution<'w, 'a> {
     ) -> Result<Self> {
         ensure!(weights.placement.is_none(), "distributed producer weights require placed execution workspaces");
         ensure!(
-            Self::workspace_bytes(weights.library, capacity)? <= budget,
+            Self::workspace_bytes_for(weights, capacity)? <= budget,
             "cache producer workspace exceeds budget"
         );
         // A private pass: its layers share scratch and one producer stream.
-        let windows = crate::families::deepseek_v41::v41_window::WindowStorage::new_decode(weights.library,
-            capacity as usize, capacity as usize, &(0..40).collect::<Vec<_>>())?;
+        let windows = weights.windows[0].build_storage(
+            capacity as usize, capacity as usize, &(0..40).collect::<Vec<_>>(), true)?;
         let sources = SOURCES.iter().map(|&layer| crate::families::deepseek_v41::v41_compressor::CompressorStorage::new(
             weights.library, capacity as usize, capacity as usize, &[layer])).collect::<Result<Vec<_>>>()?;
         Self::on_storage(weights, ProducerStorage { windows, sources, batch_rows: capacity as usize })

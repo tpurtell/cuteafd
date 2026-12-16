@@ -1,15 +1,27 @@
 //! Device-owned TP2 shared-expert weights and one rank's lane workspace.
+use crate::families::deepseek_v41::v41_trellis_core;
+use crate::shared::dense_trellis::{CoreWeights, Projection, ProjectionScratch};
 use crate::shared::memory::Tag;
 use crate::shared::memory::device::{Allocation, Device, Event, PeerTransfer, Stream};
 use anyhow::{ensure, Context, Result};
+use cuteafd_ffi::dense_trellis::TrellisDType;
+use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, Bf16Add, V41Fp8Plan, V41SharedSwiGlu};
+use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::rc::Rc;
 use cuteafd_core::memory_layout::ArenaTag;
 
-/// The packed weight and scales; the raw scales live until their pack ran
-/// (a push lands them and packs at Done), then [`Weights::release_raw_scales`].
-struct Matrix<'a> { weight: Allocation<'a>, scales: Allocation<'a>, source_scales: Option<Allocation<'a>> }
+/// The packed weight and scales (or EXL3 trellis planes); raw FP8 scales live
+/// until their pack ran (a push lands them and packs at Done), then [`Weights::release_raw_scales`].
+enum Matrix<'a> {
+    Fp8 {
+        weight: Allocation<'a>,
+        scales: Allocation<'a>,
+        source_scales: Option<Allocation<'a>>,
+    },
+    Trellis(CoreWeights<'a>),
+}
 
 /// Shared TP2 storage. Final outputs are reserve planes read by a later
 /// Spark reduction hook. Rank GEMM arenas and peer staging are unit scratch;
@@ -31,9 +43,14 @@ impl<'a> Storage<'a> {
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid shared TP2 storage geometry");
         Ok(RankWave::device_bytes(library, unit)? + unit as usize * 10240 + rows as usize * 10240)
     }
+    pub fn storage_bytes_for(weights: &Weights<'_>, rows: u32, unit: u32) -> Result<usize> {
+        ensure!(unit > 0 && unit <= 4096 && unit <= rows
+            && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid shared TP2 storage geometry");
+        Ok(RankWave::device_bytes_for(weights, unit)? + unit as usize * 10240 + rows as usize * 10240)
+    }
     pub fn new(weights: [Rc<Vec<Weights<'a>>>; 2], rows: u32, unit: u32) -> Result<Rc<Self>> {
         let first = weights[0].first().context("shared TP2 weights absent")?;
-        Self::storage_bytes(first.device.library, rows, unit)?;
+        Self::storage_bytes_for(first, rows, unit)?;
         let layers = weights[0].len();
         Ok(Rc::new(Self { execution: tokio::sync::Mutex::new(Execution::new(weights, rows, unit)?), rows, unit, layers }))
     }
@@ -178,33 +195,111 @@ impl<'a> Execution<'a> {
 pub struct Weights<'a> {
     device: Device<'a>,
     layer: usize,
+    programs: Option<&'a Programs<'a>>,
     matrices: [Matrix<'a>; 3],
 }
 impl<'a> Weights<'a> {
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
         for (stem, matrix) in ["w1", "w3", "w2"].into_iter().zip(&self.matrices) {
-            let name = format!("gpu{}.layers.{}.ffn.shared_experts.{stem}.weight", self.device.id, self.layer);
-            matrix.weight.inventory(inventory, &name)?;
-            matrix.scales.inventory(inventory,
-                &crate::families::deepseek_v41::weight_layout::packed_scale_name(&name))?;
-            if let Some(raw) = &matrix.source_scales { raw.inventory(inventory, &format!("{name}.transient_scales"))?; }
+            match matrix {
+                Matrix::Fp8 { weight, scales, source_scales } => {
+                    let name = format!("gpu{}.layers.{}.ffn.shared_experts.{stem}.weight", self.device.id, self.layer);
+                    weight.inventory(inventory, &name)?;
+                    scales.inventory(inventory,
+                        &crate::families::deepseek_v41::weight_layout::packed_scale_name(&name))?;
+                    if let Some(raw) = source_scales { raw.inventory(inventory, &format!("{name}.transient_scales"))?; }
+                }
+                Matrix::Trellis(weights) => {
+                    let name = format!("gpu{}.layers.{}.ffn.shared_experts.{stem}", self.device.id, self.layer);
+                    v41_trellis_core::weights_inventory(weights, &name, inventory)?;
+                }
+            }
         }
         Ok(())
     }
     pub fn device(&self) -> Device<'a> { self.device }
     /// Frees raw scales kept for a recorded scale pack (after it ran).
-    pub fn release_raw_scales(&mut self) { for m in &mut self.matrices { drop(m.source_scales.take()); } }
+    pub fn release_raw_scales(&mut self) {
+        for m in &mut self.matrices {
+            if let Matrix::Fp8 { source_scales, .. } = m {
+                drop(source_scales.take());
+            }
+        }
+    }
     pub fn device_bytes() -> usize { 3 * (5120 * 1152 + 5120 * 1152 / 32) }
     /// Including every matrix's raw scales (resident until their pack ran).
     pub fn load_peak_device_bytes() -> usize { Self::device_bytes() + 3 * (5120 * 1152 / 1024) }
+    fn is_exl3(catalog: &OfficialV41Catalog, layer: usize) -> bool {
+        v41_trellis_core::has_module(catalog, &format!("layers.{layer}.ffn.shared_experts.w1"))
+    }
+    pub fn device_bytes_for(catalog: &OfficialV41Catalog, layer: usize, rank: usize) -> Result<usize> {
+        ensure!(layer < 40 && rank < 2, "invalid TP2 shared weight layer or rank");
+        if Self::is_exl3(catalog, layer) {
+            let mut total = 0usize;
+            for name in ["w1", "w3", "w2"] {
+                let split = if name == "w2" { CoreSplit::Input } else { CoreSplit::Output };
+                total = total
+                    .checked_add(v41_trellis_core::module_bytes_from_catalog(
+                        catalog,
+                        &format!("layers.{layer}.ffn.shared_experts.{name}"),
+                        split,
+                        rank,
+                        2,
+                    )?)
+                    .context("EXL3 TP2 shared weight budget overflow")?;
+            }
+            return Ok(total);
+        }
+        Ok(Self::device_bytes())
+    }
+    pub fn load_peak_device_bytes_for(catalog: &OfficialV41Catalog, layer: usize, rank: usize) -> Result<usize> {
+        if Self::is_exl3(catalog, layer) {
+            return Self::device_bytes_for(catalog, layer, rank);
+        }
+        Ok(Self::load_peak_device_bytes())
+    }
     #[cfg(test)]
     pub fn load(device: Device<'a>, catalog: &OfficialV41Catalog, layer: usize, budget: usize) -> Result<Self> {
         Self::load_in(device, catalog, layer, budget, None)
     }
     pub fn load_in(device: Device<'a>, catalog: &OfficialV41Catalog, layer: usize, budget: usize,
         arena: Option<&crate::shared::memory::weight_arena::DeviceWeightArena<'a>>) -> Result<Self> {
-        ensure!(layer < 40 && matches!(device.id, 0 | 1) && budget >= Self::load_peak_device_bytes(),
-            "invalid TP2 shared weight layer, rank, or budget");
+        Self::load_in_with_programs(device, catalog, layer, budget, arena, None)
+    }
+    pub fn load_in_with_programs(device: Device<'a>, catalog: &OfficialV41Catalog, layer: usize, budget: usize,
+        arena: Option<&crate::shared::memory::weight_arena::DeviceWeightArena<'a>>,
+        programs: Option<&'a Programs<'a>>) -> Result<Self> {
+        ensure!(layer < 40 && matches!(device.id, 0 | 1), "invalid TP2 shared weight layer or rank");
+        let rank = device.id as usize;
+        let peak = Self::load_peak_device_bytes_for(catalog, layer, rank)?;
+        ensure!(budget >= peak, "invalid TP2 shared weight budget ({budget} < {peak})");
+        if Self::is_exl3(catalog, layer) {
+            let programs = programs.context("V4.1 EXL3 TP2 shared experts require dense-trellis Programs")?;
+            let tag = ArenaTag::weights("v41/target");
+            let w1 = v41_trellis_core::load_module_in(
+                device, catalog, &format!("layers.{layer}.ffn.shared_experts.w1"), CoreSplit::Output, rank, 2, arena, tag,
+            )?;
+            let w3 = v41_trellis_core::load_module_in(
+                device, catalog, &format!("layers.{layer}.ffn.shared_experts.w3"), CoreSplit::Output, rank, 2, arena, tag,
+            )?;
+            // TP2 w2 is K-split (TrellisSide::Input) and runs via `local_partial` -> BF16 partial.
+            let w2 = v41_trellis_core::load_module_in(
+                device, catalog, &format!("layers.{layer}.ffn.shared_experts.w2"), CoreSplit::Input, rank, 2, arena, tag,
+            )?;
+            ensure!(
+                w1.shape == [1152, 5120]
+                    && w3.shape == [1152, 5120]
+                    && w2.shape == [5120, 1152]
+                    && w2.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input,
+                "layers.{layer}.ffn.shared_experts TP2 EXL3 shapes or sides differ"
+            );
+            return Ok(Self {
+                device,
+                layer,
+                programs: Some(programs),
+                matrices: [Matrix::Trellis(w1), Matrix::Trellis(w3), Matrix::Trellis(w2)],
+            });
+        }
         let stream = Stream::new(device)?;
         let dense = crate::shared::experts::rtx::dense::DenseLoad::mount(device.library);
         let mut matrices = Vec::with_capacity(3);
@@ -231,22 +326,34 @@ impl<'a> Weights<'a> {
             packed.and(drained)?;
             // Through the mount the pack already drained: release the raw scales now.
             let source_scales = crate::shared::experts::rtx::dense::is_recording().then_some(source_scales);
-            matrices.push(Matrix { weight, scales, source_scales });
+            matrices.push(Matrix::Fp8 { weight, scales, source_scales });
         }
-        Ok(Self { device, layer, matrices: matrices.try_into().ok().unwrap() })
+        Ok(Self { device, layer, programs: None, matrices: matrices.try_into().ok().unwrap() })
     }
+}
+
+enum RankWaveBackend<'a> {
+    Fp8 {
+        up_kernel: V41Fp8Plan<'a>,
+        down_kernel: V41Fp8Plan<'a>,
+        up_scratch: Allocation<'a>,
+        down_scratch: Allocation<'a>,
+        alpha: Allocation<'a>,
+    },
+    Trellis {
+        up_proj: Projection<'a>,
+        down_proj: Projection<'a>,
+        up_scratch: ProjectionScratch<'a>,
+        down_scratch: ProjectionScratch<'a>,
+    },
 }
 
 pub struct RankWave<'a> {
     pub stream: Stream<'a>,
     ready: Event<'a>,
     weights: Rc<Vec<Weights<'a>>>,
-    up_kernel: V41Fp8Plan<'a>,
-    down_kernel: V41Fp8Plan<'a>,
+    backend: RankWaveBackend<'a>,
     activation: V41SharedSwiGlu<'a>,
-    up_scratch: Allocation<'a>,
-    down_scratch: Allocation<'a>,
-    alpha: Allocation<'a>,
     gate: Allocation<'a>,
     up: Allocation<'a>,
     intermediate: Allocation<'a>,
@@ -263,27 +370,63 @@ impl<'a> RankWave<'a> {
         let down = library.v41_fp8_matrix_plan_info(capacity,1152,5120)?;
         Ok(Self::allocation_sizes(up.scratch_bytes as usize, down.scratch_bytes as usize, capacity).into_iter().sum())
     }
+    pub fn device_bytes_for(weights: &Weights<'_>, capacity: u32) -> Result<usize> {
+        ensure!((1..=4096).contains(&capacity), "invalid shared TP2 capacity");
+        match (&weights.matrices[0], &weights.matrices[2]) {
+            (Matrix::Fp8 { .. }, Matrix::Fp8 { .. }) => Self::device_bytes(weights.device.library, capacity),
+            (Matrix::Trellis(w1), Matrix::Trellis(w2)) => {
+                let programs = weights.programs.context("EXL3 TP2 shared rank wave missing Programs")?;
+                let up = v41_trellis_core::scratch_bytes_for_weights(
+                    weights.device, programs, w1, capacity as usize, TrellisDType::Bf16,
+                )?;
+                let down = v41_trellis_core::scratch_bytes_for_weights(
+                    weights.device, programs, w2, capacity as usize, TrellisDType::Bf16,
+                )?;
+                Ok(up + down + capacity as usize * (2304 * 3 + 10240))
+            }
+            _ => anyhow::bail!("mixed FP8/EXL3 matrices in shared TP2 weights"),
+        }
+    }
     pub fn new(weights: Rc<Vec<Weights<'a>>>, capacity: u32) -> Result<Self> {
         ensure!(!weights.is_empty() && weights.len() <= 40, "shared TP2 needs resident layers");
         let device = weights[0].device;
         ensure!(weights.iter().enumerate().all(|(layer,w)| w.layer == layer && w.device.id == device.id
             && std::ptr::eq(w.device.library, device.library)), "shared TP2 weight owners differ");
-        let up_kernel = device.run(|| device.library.v41_fp8_matrix_plan(capacity, 5120, 1152))?;
-        let down_kernel = device.run(|| device.library.v41_fp8_matrix_plan(capacity, 1152, 5120))?;
         let stream = Stream::new(device)?;
-        let [up,down,a,gate,u,intermediate,output] = Self::allocation_sizes(
-            up_kernel.info().scratch_bytes as usize, down_kernel.info().scratch_bytes as usize, capacity);
-        let up_scratch = Allocation::new(device, up, Tag::workspace("v41/shared-tp2"))?;
-        let down_scratch = Allocation::new(device, down, Tag::workspace("v41/shared-tp2"))?;
-        let alpha = Allocation::new(device, a, Tag::workspace("v41/shared-tp2"))?;
-        let initialized = device.run(|| unsafe {
-            up_kernel.initialize_scratch(up_scratch.buffer, alpha.buffer, stream.raw)?;
-            down_kernel.initialize_scratch(down_scratch.buffer, alpha.buffer, stream.raw)
-        });
-        let drained = stream.drain();
-        initialized.and(drained)?;
-        Ok(Self { stream, ready: Event::new(device)?, weights, up_kernel, down_kernel,
-            activation: device.library.v41_shared_tp2_swiglu()?, up_scratch, down_scratch, alpha,
+        let [_, _, _, gate, u, intermediate, output] = Self::allocation_sizes(0, 0, capacity);
+        let backend = match (&weights[0].matrices[0], &weights[0].matrices[2]) {
+            (Matrix::Fp8 { .. }, Matrix::Fp8 { .. }) => {
+                let up_kernel = device.run(|| device.library.v41_fp8_matrix_plan(capacity, 5120, 1152))?;
+                let down_kernel = device.run(|| device.library.v41_fp8_matrix_plan(capacity, 1152, 5120))?;
+                let [up, down, a, ..] = Self::allocation_sizes(
+                    up_kernel.info().scratch_bytes as usize, down_kernel.info().scratch_bytes as usize, capacity);
+                let up_scratch = Allocation::new(device, up, Tag::workspace("v41/shared-tp2"))?;
+                let down_scratch = Allocation::new(device, down, Tag::workspace("v41/shared-tp2"))?;
+                let alpha = Allocation::new(device, a, Tag::workspace("v41/shared-tp2"))?;
+                let initialized = device.run(|| unsafe {
+                    up_kernel.initialize_scratch(up_scratch.buffer, alpha.buffer, stream.raw)?;
+                    down_kernel.initialize_scratch(down_scratch.buffer, alpha.buffer, stream.raw)
+                });
+                let drained = stream.drain();
+                initialized.and(drained)?;
+                RankWaveBackend::Fp8 { up_kernel, down_kernel, up_scratch, down_scratch, alpha }
+            }
+            (Matrix::Trellis(w1), Matrix::Trellis(w2)) => {
+                let programs = weights[0].programs.context("EXL3 TP2 shared rank wave missing Programs")?;
+                let up_proj = v41_trellis_core::load_projection(device, programs, w1, capacity as usize, TrellisDType::Bf16)?;
+                let down_proj = v41_trellis_core::load_projection(device, programs, w2, capacity as usize, TrellisDType::Bf16)?;
+                let up_scratch = v41_trellis_core::allocate_packed_scratch(
+                    device, &up_proj, capacity as usize, Tag::workspace("v41/shared-tp2"),
+                )?;
+                let down_scratch = v41_trellis_core::allocate_packed_scratch(
+                    device, &down_proj, capacity as usize, Tag::workspace("v41/shared-tp2"),
+                )?;
+                RankWaveBackend::Trellis { up_proj, down_proj, up_scratch, down_scratch }
+            }
+            _ => anyhow::bail!("mixed FP8/EXL3 matrices in shared TP2 weights"),
+        };
+        Ok(Self { stream, ready: Event::new(device)?, weights, backend,
+            activation: device.library.v41_shared_tp2_swiglu()?,
             gate: Allocation::new(device, gate, Tag::workspace("v41/shared-tp2"))?,
             up: Allocation::new(device, u, Tag::workspace("v41/shared-tp2"))?,
             intermediate: Allocation::new(device, intermediate, Tag::workspace("v41/shared-tp2"))?,
@@ -302,15 +445,40 @@ impl<'a> RankWave<'a> {
         let matrices = &self.weights[layer].matrices;
         let queued = device.run(|| unsafe {
             device.library.cuda_stream_wait_event(self.stream.raw, self.ready.raw)?;
-            for (matrix, output) in [(&matrices[0], &self.gate), (&matrices[1], &self.up)] {
-                self.up_kernel.launch(input, matrix.weight.buffer, matrix.scales.buffer,
-                    self.up_scratch.buffer, self.alpha.buffer, output.buffer, rows, self.stream.raw)
-                    .with_context(|| format!("shared TP2 up/gate on GPU {}", device.id))?;
+            match (&self.backend, &matrices[0], &matrices[1], &matrices[2]) {
+                (
+                    RankWaveBackend::Fp8 { up_kernel, down_kernel, up_scratch, down_scratch, alpha },
+                    Matrix::Fp8 { weight: w1, scales: s1, .. },
+                    Matrix::Fp8 { weight: w3, scales: s3, .. },
+                    Matrix::Fp8 { weight: w2, scales: s2, .. },
+                ) => {
+                    for ((weight, scales), output) in [((w1, s1), &self.gate), ((w3, s3), &self.up)] {
+                        up_kernel.launch(input, weight.buffer, scales.buffer,
+                            up_scratch.buffer, alpha.buffer, output.buffer, rows, self.stream.raw)
+                            .with_context(|| format!("shared TP2 up/gate on GPU {}", device.id))?;
+                    }
+                    self.activation.launch(self.gate.buffer, self.up.buffer, self.intermediate.buffer, rows, self.stream.raw)?;
+                    down_kernel.launch(self.intermediate.buffer, w2.buffer, s2.buffer,
+                        down_scratch.buffer, alpha.buffer, self.output.buffer, rows, self.stream.raw)
+                        .with_context(|| format!("shared TP2 down on GPU {}", device.id))
+                }
+                (
+                    RankWaveBackend::Trellis { up_proj, down_proj, up_scratch, down_scratch },
+                    Matrix::Trellis(w1),
+                    Matrix::Trellis(w3),
+                    Matrix::Trellis(w2),
+                ) => {
+                    up_proj.local(rows as usize, input, w1, up_scratch, self.gate.buffer, self.stream.raw)
+                        .with_context(|| format!("EXL3 shared TP2 gate on GPU {}", device.id))?;
+                    up_proj.local(rows as usize, input, w3, up_scratch, self.up.buffer, self.stream.raw)
+                        .with_context(|| format!("EXL3 shared TP2 up on GPU {}", device.id))?;
+                    self.activation.launch(self.gate.buffer, self.up.buffer, self.intermediate.buffer, rows, self.stream.raw)?;
+                    // Rank-local K-split core + H128/svh egress -> BF16 partial summed via PeerTransfer + Bf16Add.
+                    down_proj.local_partial(rows as usize, self.intermediate.buffer, w2, down_scratch, self.output.buffer, self.stream.raw)
+                        .with_context(|| format!("EXL3 shared TP2 down partial on GPU {}", device.id))
+                }
+                _ => anyhow::bail!("shared TP2 rank wave storage and weight backends differ"),
             }
-            self.activation.launch(self.gate.buffer, self.up.buffer, self.intermediate.buffer, rows, self.stream.raw)?;
-            self.down_kernel.launch(self.intermediate.buffer, matrices[2].weight.buffer, matrices[2].scales.buffer,
-                self.down_scratch.buffer, self.alpha.buffer, self.output.buffer, rows, self.stream.raw)
-                .with_context(|| format!("shared TP2 down on GPU {}", device.id))
         });
         if let Err(error) = queued { self.stream.drain()?; return Err(error); }
         Ok(())
@@ -418,8 +586,17 @@ impl Weights<'_> {
     pub fn visit(&self, f: &mut dyn FnMut(String, cuteafd_ffi::CuteafdDeviceBuffer)) {
         for (name, m) in ["w1", "w3", "w2"].iter().zip(&self.matrices) {
             let p = format!("gpu{}.shared_tp2.layers.{}.{name}.", self.device.id, self.layer);
-            f(format!("{p}weight"), m.weight.buffer);
-            f(format!("{p}packed_scale"), m.scales.buffer);
+            match m {
+                Matrix::Fp8 { weight, scales, .. } => {
+                    f(format!("{p}weight"), weight.buffer);
+                    f(format!("{p}packed_scale"), scales.buffer);
+                }
+                Matrix::Trellis(w) => {
+                    f(format!("{p}trellis"), w.payload.buffer);
+                    f(format!("{p}suh"), w.suh.buffer);
+                    f(format!("{p}svh"), w.svh.buffer);
+                }
+            }
         }
     }
 }

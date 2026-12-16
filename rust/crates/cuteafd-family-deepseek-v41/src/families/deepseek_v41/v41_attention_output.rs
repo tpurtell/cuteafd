@@ -5,29 +5,67 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionOutput;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
+use crate::families::deepseek_v41::v41_trellis_core;
+use crate::shared::dense_trellis::{CoreWeights, Projection, ProjectionScratch};
+use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_ffi::dense_trellis::TrellisDType;
+use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{
-    CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan,
+    CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan, V41PeerCopy,
 };
+use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
 const ROW_BYTES: [usize; 5] = [65536, 16384, 10240, 8, 256];
 #[cfg(test)]
 thread_local! { static IGNORE_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+enum OutputWeightsBackend<'a> {
+    Fp8 {
+        tensors: NativeRtxTensors<'a>,
+        grouped_scales: DeviceAllocation<'a>,
+        scales: Option<DeviceAllocation<'a>>,
+    },
+    Trellis {
+        programs: &'a Programs<'a>,
+        wo_a: [CoreWeights<'a>; v41_trellis_core::WO_A_SLICES],
+        wo_b: Option<CoreWeights<'a>>,
+    },
+}
+
 pub struct AttentionOutputWeights<'a> {
     library: &'a NativeLibrary,
     layer: usize,
     names: [String; 4],
-    tensors: NativeRtxTensors<'a>,
-    grouped_scales: DeviceAllocation<'a>,
-    scales: Option<DeviceAllocation<'a>>,
+    backend: OutputWeightsBackend<'a>,
 }
 impl<'a> AttentionOutputWeights<'a> {
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
-        self.tensors.inventory(inventory)?;
-        self.grouped_scales.inventory(inventory, &super::weight_layout::packed_scale_name(&self.names[0]))?;
-        if let Some(scales) = &self.scales {
-            scales.inventory(inventory, &super::weight_layout::packed_scale_name(&self.names[2]))?;
+        match &self.backend {
+            OutputWeightsBackend::Fp8 { tensors, grouped_scales, scales } => {
+                tensors.inventory(inventory)?;
+                grouped_scales.inventory(inventory, &super::weight_layout::packed_scale_name(&self.names[0]))?;
+                if let Some(scales) = scales {
+                    scales.inventory(inventory, &super::weight_layout::packed_scale_name(&self.names[2]))?;
+                }
+            }
+            OutputWeightsBackend::Trellis { wo_a, wo_b, .. } => {
+                for (g, slice) in wo_a.iter().enumerate() {
+                    v41_trellis_core::weights_inventory(
+                        slice,
+                        &format!("layers.{}.attn.wo_a.slice.{g}", self.layer),
+                        inventory,
+                    )?;
+                }
+                if let Some(wo_b) = wo_b {
+                    v41_trellis_core::weights_inventory(
+                        wo_b,
+                        &format!("layers.{}.attn.wo_b", self.layer),
+                        inventory,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -40,7 +78,22 @@ impl<'a> AttentionOutputWeights<'a> {
             format!("layers.{layer}.attn.wo_b.scale"),
         ])
     }
-    /// Official FP8 weights and packed scales for both output projections.
+    fn is_exl3(catalog: &OfficialV41Catalog, layer: usize) -> bool {
+        v41_trellis_core::has_grouped_wo_a(catalog, &format!("layers.{layer}.attn.wo_a"))
+    }
+    fn device_id(&self) -> i32 {
+        match &self.backend {
+            OutputWeightsBackend::Fp8 { grouped_scales, .. } => grouped_scales.buffer.device_id,
+            OutputWeightsBackend::Trellis { wo_a, .. } => wo_a[0].payload.buffer.device_id,
+        }
+    }
+    fn has_wo_b(&self) -> bool {
+        match &self.backend {
+            OutputWeightsBackend::Fp8 { scales, .. } => scales.is_some(),
+            OutputWeightsBackend::Trellis { wo_b, .. } => wo_b.is_some(),
+        }
+    }
+    /// Official FP8 (or EXL3) weights and packed scales for both output projections.
     pub fn device_bytes(
         library: &NativeLibrary,
         catalog: &OfficialV41Catalog,
@@ -50,6 +103,28 @@ impl<'a> AttentionOutputWeights<'a> {
     }
     pub fn device_bytes_with_split(library:&NativeLibrary,catalog:&OfficialV41Catalog,
         layer:usize,split_output_b:bool)->Result<usize> {
+        if Self::is_exl3(catalog, layer) {
+            ensure!(
+                !split_output_b,
+                "layers.{layer}.attn.wo_b: --tp2-output-projection is not supported for V4.1 EXL3 checkpoints"
+            );
+            let mut bytes = v41_trellis_core::grouped_wo_a_bytes(
+                catalog,
+                &format!("layers.{layer}.attn.wo_a"),
+            )?;
+            if !split_output_b {
+                bytes = bytes
+                    .checked_add(v41_trellis_core::module_bytes_from_catalog(
+                        catalog,
+                        &format!("layers.{layer}.attn.wo_b"),
+                        CoreSplit::Whole,
+                        0,
+                        1,
+                    )?)
+                    .context("EXL3 wo_b weight budget overflow")?;
+            }
+            return Ok(bytes);
+        }
         let names=Self::names(layer)?;
         Ok(NativeRtxTensors::plan(catalog,&names[..if split_output_b {2} else {4}])?
             + library.v41_fp8_matrix_info(1,32768,8192)?.packed_weight_scale_bytes as usize
@@ -73,11 +148,45 @@ impl<'a> AttentionOutputWeights<'a> {
     pub fn load_in(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, layer: usize,
         budget: usize, staging: usize, split_output_b: bool,
         arena: Option<&crate::shared::memory::weight_arena::DeviceWeightArena<'a>>) -> Result<Self> {
+        Self::load_in_with_programs(library, catalog, layer, budget, staging, split_output_b, arena, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_in_with_programs(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, layer: usize,
+        budget: usize, staging: usize, split_output_b: bool,
+        arena: Option<&crate::shared::memory::weight_arena::DeviceWeightArena<'a>>,
+        programs: Option<&'a Programs<'a>>) -> Result<Self> {
         ensure!(
             Self::device_bytes_with_split(library, catalog, layer,split_output_b)? <= budget,
             "attention output weights exceed budget"
         );
         let names = Self::names(layer)?;
+        if Self::is_exl3(catalog, layer) {
+            ensure!(
+                !split_output_b,
+                "layers.{layer}.attn.wo_b: --tp2-output-projection is not supported for V4.1 EXL3 checkpoints"
+            );
+            let programs = programs.context("V4.1 EXL3 attention output requires dense-trellis Programs")?;
+            let device = Device { library, id: library.cuda_get_device()? };
+            let tag = ArenaTag::weights("v41/target");
+            let wo_a = v41_trellis_core::load_grouped_wo_a_in(
+                device, catalog, &format!("layers.{layer}.attn.wo_a"), arena, tag,
+            )?;
+            let wo_b = if split_output_b {
+                None
+            } else {
+                let w = v41_trellis_core::load_module_in(
+                    device, catalog, &format!("layers.{layer}.attn.wo_b"), CoreSplit::Whole, 0, 1, arena, tag,
+                )?;
+                ensure!(w.shape == [5120, 8192], "layers.{layer}.attn.wo_b EXL3 shape differs: {:?}", w.shape);
+                Some(w)
+            };
+            return Ok(Self {
+                library,
+                layer,
+                names,
+                backend: OutputWeightsBackend::Trellis { programs, wo_a, wo_b },
+            });
+        }
         let grouped_kernel = library.v41_fp8_matrix_kernel(1, 32768, 8192)?;
         let grouped_scales = super::weight_layout::allocation(library, arena,
             &super::weight_layout::packed_scale_name(&names[0]), grouped_kernel.info().packed_weight_scale_bytes as usize)?;
@@ -104,21 +213,65 @@ impl<'a> AttentionOutputWeights<'a> {
             library,
             layer,
             names,
-            tensors,
-            grouped_scales,
-            scales,
+            backend: OutputWeightsBackend::Fp8 {
+                tensors,
+                grouped_scales,
+                scales,
+            },
         })
     }
+    /// Exact workspace bytes for a wave/storage built against these weights.
+    pub fn wave_bytes(&self, capacity: u32) -> Result<usize> {
+        self.storage_bytes(capacity, capacity)
+    }
+    pub fn storage_bytes(&self, rows: u32, unit: u32) -> Result<usize> {
+        ensure!(unit > 0 && unit <= 4096 && unit <= rows
+            && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid output storage geometry");
+        match &self.backend {
+            OutputWeightsBackend::Fp8 { scales, .. } => {
+                AttentionOutputStorage::storage_bytes(self.library, rows, unit, scales.is_none())
+            }
+            OutputWeightsBackend::Trellis { programs, wo_a, wo_b } => {
+                let device = Device { library: self.library, id: self.device_id() };
+                let wo_a_scratch = v41_trellis_core::scratch_bytes_for_weights(
+                    device, programs, &wo_a[0], unit as usize, TrellisDType::Bf16,
+                )?;
+                let wo_b_scratch = match wo_b {
+                    Some(w) => v41_trellis_core::scratch_bytes_for_weights(
+                        device, programs, w, unit as usize, TrellisDType::Bf16,
+                    )?,
+                    None => 0,
+                };
+                let planes: usize = ROW_BYTES.into_iter().map(|n| n * rows as usize).sum();
+                let staging = unit as usize * v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES;
+                Ok(wo_a_scratch + wo_b_scratch + staging + planes)
+            }
+        }
+    }
     /// The buffers a decode step reads, in order (L2 prefetch): grouped wo_a and
-    /// its packed scales, then wo_b and its scales unless TP2 splits it.
+    /// its packed scales (or 8 EXL3 slices), then wo_b unless TP2 splits it.
     pub fn decode_reads(&self) -> Vec<CuteafdDeviceBuffer> {
-        [self.tensors.get(&self.names[0]).ok(), Some(self.grouped_scales.buffer),
-            self.tensors.get(&self.names[2]).ok(), self.scales.as_ref().map(|scales| scales.buffer)]
-            .into_iter().flatten().collect()
+        match &self.backend {
+            OutputWeightsBackend::Fp8 { tensors, grouped_scales, scales } => {
+                [tensors.get(&self.names[0]).ok(), Some(grouped_scales.buffer),
+                    tensors.get(&self.names[2]).ok(), scales.as_ref().map(|scales| scales.buffer)]
+                    .into_iter().flatten().collect()
+            }
+            OutputWeightsBackend::Trellis { wo_a, wo_b, .. } => {
+                let mut reads = Vec::with_capacity(v41_trellis_core::WO_A_SLICES * 3 + 3);
+                for slice in wo_a {
+                    reads.extend(v41_trellis_core::weights_decode_reads(slice));
+                }
+                if let Some(wo_b) = wo_b {
+                    reads.extend(v41_trellis_core::weights_decode_reads(wo_b));
+                }
+                reads
+            }
+        }
     }
     pub fn wave(&self, capacity: u32, budget: usize) -> Result<AttentionOutputWave<'_, 'a>> {
         ensure!(
-            AttentionOutputWave::device_bytes_with_split(self.library, capacity,self.scales.is_none())? <= budget,
+            self.wave_bytes(capacity)? <= budget,
             "attention output wave exceeds budget"
         );
         self.on_storage(self.storage(capacity, capacity)?)
@@ -131,17 +284,66 @@ impl<'a> AttentionOutputWeights<'a> {
             library: self.library,
             raw: self.library.cuda_stream_create()?,
         };
-        let kernel=self.scales.as_ref().map(|_|self.library.v41_fp8_matrix_plan(unit,8192,5120)).transpose()?;
-        let grouped = self.library.v41_fp8_matrix_plan(unit, 32768, 8192)?;
-        let (grouped_bytes, down_bytes, alpha_bytes, planes) = AttentionOutputStorage::allocation_sizes(
-            grouped.info().scratch_bytes as usize, kernel.as_ref().map(|k|k.info().scratch_bytes as usize).unwrap_or(0), rows);
+        let planes = ROW_BYTES.map(|n| n * rows as usize);
+        let backend = match &self.backend {
+            OutputWeightsBackend::Fp8 { scales, .. } => {
+                let kernel = scales.as_ref().map(|_| self.library.v41_fp8_matrix_plan(unit, 8192, 5120)).transpose()?;
+                let grouped = self.library.v41_fp8_matrix_plan(unit, 32768, 8192)?;
+                let (grouped_bytes, down_bytes, alpha_bytes, _) = AttentionOutputStorage::allocation_sizes(
+                    grouped.info().scratch_bytes as usize,
+                    kernel.as_ref().map(|k| k.info().scratch_bytes as usize).unwrap_or(0),
+                    rows,
+                );
+                let grouped_scratch = DeviceAllocation::new(self.library, grouped_bytes, Tag::workspace("v41/attention-output"))?;
+                let scratch = kernel.as_ref().map(|_| DeviceAllocation::new(self.library, down_bytes, Tag::workspace("v41/attention-output"))).transpose()?;
+                let alpha = DeviceAllocation::new(self.library, alpha_bytes, Tag::workspace("v41/attention-output"))?;
+                let launched = (|| unsafe {
+                    grouped.initialize_scratch(grouped_scratch.buffer, alpha.buffer, stream.raw)?;
+                    if let (Some(kernel), Some(scratch)) = (&kernel, &scratch) {
+                        kernel.initialize_scratch(scratch.buffer, alpha.buffer, stream.raw)?;
+                    }
+                    Ok(())
+                })();
+                launched.and(unsafe { self.library.cuda_stream_synchronize(stream.raw) })?;
+                OutputStorageBackend::Fp8 { grouped, grouped_scratch, kernel, scratch, alpha }
+            }
+            OutputWeightsBackend::Trellis { programs, wo_a, wo_b } => {
+                let device = Device { library: self.library, id: self.library.cuda_get_device()? };
+                let wo_a_proj = v41_trellis_core::load_projection(device, programs, &wo_a[0], unit as usize, TrellisDType::Bf16)?;
+                let wo_a_scratch = v41_trellis_core::allocate_packed_scratch(
+                    device, &wo_a_proj, unit as usize, Tag::workspace("v41/attention-output"),
+                )?;
+                let (wo_b_proj, wo_b_scratch) = match wo_b {
+                    Some(w) => {
+                        let proj = v41_trellis_core::load_projection(device, programs, w, unit as usize, TrellisDType::Bf16)?;
+                        let scratch = v41_trellis_core::allocate_packed_scratch(
+                            device, &proj, unit as usize, Tag::workspace("v41/attention-output"),
+                        )?;
+                        (Some(proj), Some(scratch))
+                    }
+                    None => (None, None),
+                };
+                OutputStorageBackend::Trellis {
+                    wo_a_proj,
+                    wo_a_scratch,
+                    wo_b_proj,
+                    wo_b_scratch,
+                    row_copy: self.library.v41_peer_copy()?,
+                    rope_rotated: DeviceAllocation::new(
+                        self.library, unit as usize * v41_trellis_core::WO_A_FULL_IN_ROW_BYTES, Tag::workspace("v41/attention-output"),
+                    )?,
+                    slice_in: DeviceAllocation::new(
+                        self.library, unit as usize * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES, Tag::workspace("v41/attention-output"),
+                    )?,
+                    slice_out: DeviceAllocation::new(
+                        self.library, unit as usize * v41_trellis_core::WO_A_SLICE_OUT_ROW_BYTES, Tag::workspace("v41/attention-output"),
+                    )?,
+                }
+            }
+        };
         let storage = AttentionOutputStorage {
             stream,
-            grouped,
-            grouped_scratch: DeviceAllocation::new(self.library, grouped_bytes, Tag::workspace("v41/attention-output"))?,
-            scratch: kernel.as_ref().map(|_|DeviceAllocation::new(self.library, down_bytes, Tag::workspace("v41/attention-output"))).transpose()?,
-            kernel,
-            alpha: DeviceAllocation::new(self.library, alpha_bytes, Tag::workspace("v41/attention-output"))?,
+            backend,
             buffers: planes
                 .into_iter()
                 .map(|n| DeviceAllocation::new(self.library, n, Tag::workspace("v41/attention-output")))
@@ -149,19 +351,20 @@ impl<'a> AttentionOutputWeights<'a> {
             rows,
             unit,
         };
-        let launched = (|| unsafe {
-            storage.grouped.initialize_scratch(storage.grouped_scratch.buffer, storage.alpha.buffer, storage.stream.raw)?;
-            if let (Some(kernel),Some(scratch))=(&storage.kernel,&storage.scratch) {
-                kernel.initialize_scratch(scratch.buffer,storage.alpha.buffer,storage.stream.raw)?;
-            }
-            Ok(())
-        })();
-        launched.and(unsafe { self.library.cuda_stream_synchronize(storage.stream.raw) })?;
         Ok(std::rc::Rc::new(storage))
     }
     /// A slot's projection over shared `storage` (one per GPU for prefill slots).
     pub fn on_storage(&self, storage: std::rc::Rc<AttentionOutputStorage<'a>>) -> Result<AttentionOutputWave<'_, 'a>> {
-        ensure!(storage.kernel.is_some() == self.scales.is_some(), "attention output storage plans differ from the weights");
+        let compatible = match (&storage.backend, &self.backend) {
+            (OutputStorageBackend::Fp8 { kernel, .. }, OutputWeightsBackend::Fp8 { scales, .. }) => {
+                kernel.is_some() == scales.is_some()
+            }
+            (OutputStorageBackend::Trellis { wo_b_proj, .. }, OutputWeightsBackend::Trellis { wo_b, .. }) => {
+                wo_b_proj.is_some() == wo_b.is_some()
+            }
+            _ => false,
+        };
+        ensure!(compatible, "attention output storage plans differ from the weights");
         let value = AttentionOutputWave {
             norm: self.library.v41_attention_ops()?,
             position_staging: HostAllocation::new(self.library, storage.unit as usize * 8, Tag::staging("v41/attention-output"))?,
@@ -174,7 +377,7 @@ impl<'a> AttentionOutputWeights<'a> {
             storage,
         };
         ensure!(
-            value.b(0).device_id == self.grouped_scales.buffer.device_id,
+            value.b(0).device_id == self.device_id(),
             "output weight device differs"
         );
         Ok(value)
@@ -208,13 +411,29 @@ impl AttentionOutput<'_> {
 /// attention writes the input, positions and frequencies on its stream, the
 /// mHC post reads the projection on its own, and the grouped intermediate
 /// (16 KB/row) is kept with them. Prefill slots share one per GPU.
+enum OutputStorageBackend<'a> {
+    Fp8 {
+        grouped: V41Fp8Plan<'a>,
+        grouped_scratch: DeviceAllocation<'a>,
+        kernel: Option<V41Fp8Plan<'a>>,
+        scratch: Option<DeviceAllocation<'a>>,
+        alpha: DeviceAllocation<'a>,
+    },
+    Trellis {
+        wo_a_proj: Projection<'a>,
+        wo_a_scratch: ProjectionScratch<'a>,
+        wo_b_proj: Option<Projection<'a>>,
+        wo_b_scratch: Option<ProjectionScratch<'a>>,
+        row_copy: V41PeerCopy<'a>,
+        rope_rotated: DeviceAllocation<'a>,
+        slice_in: DeviceAllocation<'a>,
+        slice_out: DeviceAllocation<'a>,
+    },
+}
+
 pub struct AttentionOutputStorage<'a> {
     stream: LoadStream<'a>,
-    grouped: V41Fp8Plan<'a>,
-    grouped_scratch: DeviceAllocation<'a>,
-    kernel: Option<V41Fp8Plan<'a>>,
-    scratch: Option<DeviceAllocation<'a>>,
-    alpha: DeviceAllocation<'a>,
+    backend: OutputStorageBackend<'a>,
     buffers: Vec<DeviceAllocation<'a>>,
     rows: u32,
     unit: u32,
@@ -266,10 +485,30 @@ impl<'w, 'a> AttentionOutputWave<'w, 'a> {
         self.origin = None;
         ensure!(
             std::ptr::eq(self.storage.stream.library, weights.library)
-                && self.storage.kernel.is_some()==weights.scales.is_some()
-                && weights.grouped_scales.buffer.device_id == self.b(0).device_id,
+                && weights.device_id() == self.b(0).device_id,
             "attention rebound weight library or device differs"
         );
+        match (&self.storage.backend, &self.weights.backend, &weights.backend) {
+            (
+                OutputStorageBackend::Fp8 { kernel, .. },
+                OutputWeightsBackend::Fp8 { .. },
+                OutputWeightsBackend::Fp8 { scales, .. },
+            ) => ensure!(kernel.is_some() == scales.is_some(), "attention rebound weight split differs"),
+            (
+                OutputStorageBackend::Trellis { wo_b_proj, .. },
+                OutputWeightsBackend::Trellis { wo_a: old_a, wo_b: old_b, .. },
+                OutputWeightsBackend::Trellis { wo_a, wo_b, .. },
+            ) => {
+                ensure!(wo_b_proj.is_some() == wo_b.is_some(), "attention rebound trellis split differs");
+                for (a, b) in old_a.iter().zip(wo_a.iter()) {
+                    v41_trellis_core::ensure_compatible_weights(a, b, "attention wo_a.slice")?;
+                }
+                if let (Some(a), Some(b)) = (old_b, wo_b) {
+                    v41_trellis_core::ensure_compatible_weights(a, b, "attention wo_b")?;
+                }
+            }
+            _ => anyhow::bail!("attention output rebound weight format differs from storage"),
+        }
         if !crate::shared::memory::chain::active() { self.storage.stream.require_complete()?; }
         self.weights = weights;
         Ok(())
@@ -355,34 +594,94 @@ impl AttentionOutputWave<'_, '_> {
                 self.weights.layer as u32,
                 stream,
             )?;
-            self.storage.grouped.launch_rope(
-                self.b(0),
-                self.b(4),
-                self.weights.tensors.get(&self.weights.names[0])?,
-                self.weights.grouped_scales.buffer,
-                self.storage.grouped_scratch.buffer,
-                self.storage.alpha.buffer,
-                self.b(1),
-                rows,
-                stream,
-            )?;
+            match (&self.storage.backend, &self.weights.backend) {
+                (
+                    OutputStorageBackend::Fp8 { grouped, grouped_scratch, alpha, .. },
+                    OutputWeightsBackend::Fp8 { tensors, grouped_scales, .. },
+                ) => {
+                    grouped.launch_rope(
+                        self.b(0),
+                        self.b(4),
+                        tensors.get(&self.weights.names[0])?,
+                        grouped_scales.buffer,
+                        grouped_scratch.buffer,
+                        alpha.buffer,
+                        self.b(1),
+                        rows,
+                        stream,
+                    )?;
+                }
+                (
+                    OutputStorageBackend::Trellis {
+                        wo_a_proj,
+                        wo_a_scratch,
+                        row_copy,
+                        rope_rotated,
+                        slice_in,
+                        slice_out,
+                        ..
+                    },
+                    OutputWeightsBackend::Trellis { wo_a, .. },
+                ) => {
+                    v41_trellis_core::enqueue_grouped_wo_a(
+                        &self.norm,
+                        row_copy,
+                        wo_a_proj,
+                        wo_a_scratch,
+                        wo_a,
+                        self.b(0),
+                        self.b(4),
+                        rope_rotated.buffer,
+                        slice_in.buffer,
+                        slice_out.buffer,
+                        self.b(1),
+                        rows,
+                        stream,
+                    )?;
+                }
+                _ => anyhow::bail!("attention output grouped storage and weight backends differ"),
+            }
         }
         Ok(())
     }
     unsafe fn enqueue_on(&mut self,rows:u32,stream:*mut std::ffi::c_void)->Result<()> {
-        ensure!(self.storage.kernel.is_some(),"split output-B requires TP2 execution");
+        ensure!(self.weights.has_wo_b(), "split output-B requires TP2 execution");
         unsafe {
             self.enqueue_grouped_on(rows,stream)?;
-            self.storage.kernel.as_ref().context("full output-B kernel absent")?.launch(
-                self.b(1),
-                self.weights.tensors.get(&self.weights.names[2])?,
-                self.weights.scales.as_ref().context("full output-B scales absent")?.buffer,
-                self.storage.scratch.as_ref().context("full output-B scratch absent")?.buffer,
-                self.storage.alpha.buffer,
-                self.b(2),
-                rows,
-                stream,
-            )?;
+            match (&self.storage.backend, &self.weights.backend) {
+                (
+                    OutputStorageBackend::Fp8 { kernel, scratch, alpha, .. },
+                    OutputWeightsBackend::Fp8 { tensors, scales, .. },
+                ) => {
+                    kernel.as_ref().context("full output-B kernel absent")?.launch(
+                        self.b(1),
+                        tensors.get(&self.weights.names[2])?,
+                        scales.as_ref().context("full output-B scales absent")?.buffer,
+                        scratch.as_ref().context("full output-B scratch absent")?.buffer,
+                        alpha.buffer,
+                        self.b(2),
+                        rows,
+                        stream,
+                    )?;
+                }
+                (
+                    OutputStorageBackend::Trellis { wo_b_proj, wo_b_scratch, .. },
+                    OutputWeightsBackend::Trellis { wo_b: Some(wo_b), .. },
+                ) => {
+                    wo_b_proj
+                        .as_ref()
+                        .context("full EXL3 output-B projection absent")?
+                        .local(
+                            rows as usize,
+                            self.b(1),
+                            wo_b,
+                            wo_b_scratch.as_ref().context("full EXL3 output-B scratch absent")?,
+                            self.b(2),
+                            stream,
+                        )?;
+                }
+                _ => anyhow::bail!("attention output-B storage and weight backends differ"),
+            }
         }
         Ok(())
     }
@@ -645,7 +944,7 @@ impl AttentionOutputWave<'_, '_> {
     pub unsafe fn enqueue_grouped_chain_graph(&mut self,
         attention:&crate::families::deepseek_v41::v41_sparse_attention::QueuedSparseAttention,
         stream:*mut std::ffi::c_void)->Result<CuteafdDeviceBuffer> {
-        ensure!(self.storage.kernel.is_none() && attention.layer==self.weights.layer && attention.rows>0
+        ensure!(!self.weights.has_wo_b() && attention.layer==self.weights.layer && attention.rows>0
             && attention.rows<=self.capacity as usize && attention.values.device_id==self.b(0).device_id,
             "split output prefix differs");
         unsafe {
@@ -662,7 +961,7 @@ impl AttentionOutputWave<'_, '_> {
         projection:&mut crate::families::deepseek_v41::v41_projection_tp2::Wave<'_, '_>,producer:Option<*mut std::ffi::c_void>,
         consume:impl FnOnce(CuteafdDeviceBuffer,*mut std::ffi::c_void)->Result<T>)->Result<T> {
         self.validate(rows)?;
-        ensure!(self.storage.kernel.is_none() && projection.kind()==crate::families::deepseek_v41::v41_projection_tp2::Kind::OutputB
+        ensure!(!self.weights.has_wo_b() && projection.kind()==crate::families::deepseek_v41::v41_projection_tp2::Kind::OutputB
             && projection.output_device().id==self.b(0).device_id
             && std::ptr::eq(projection.output_device().library,self.storage.stream.library),"output projection owner differs");
         unsafe { projection.execute_after(self.weights.layer,rows,
@@ -802,10 +1101,10 @@ mod tp2_tests {
                 AttentionOutputWeights::device_bytes(&library,&catalog,layer)?,1<<20))?;
             let split=device.own(||AttentionOutputWeights::load_with_split(&library,&catalog,layer,
                 AttentionOutputWeights::device_bytes_with_split(&library,&catalog,layer,true)?,1<<20,true))?;
-            assert!(split.scales.is_none() && split.tensors.get(&split.names[2]).is_err());
+            assert!(matches!(&split.backend, OutputWeightsBackend::Fp8 { tensors, scales: None, .. } if tensors.get(&split.names[2]).is_err()));
             let mut reference=device.own(||weights.wave(capacity,usize::MAX))?;
             let mut output=device.own(||split.wave(capacity,usize::MAX))?;
-            assert!(output.storage.scratch.is_none() && output.rebind(&weights).is_err());
+            assert!(matches!(&output.storage.backend, OutputStorageBackend::Fp8 { scratch: None, .. }) && output.rebind(&weights).is_err());
             let halves=[vec![Weights::load(devices[0],&catalog,layer,Kind::OutputB,0,
                 Weights::load_peak_device_bytes(Kind::OutputB))?],
                 vec![Weights::load(devices[1],&catalog,layer,Kind::OutputB,1,
@@ -877,9 +1176,25 @@ mod tp2_tests {
 #[cfg(test)]
 impl AttentionOutputWeights<'_> {
     pub fn visit(&self, prefix: &str, f: &mut dyn FnMut(String, cuteafd_ffi::CuteafdDeviceBuffer)) {
-        self.tensors.visit(prefix, f);
-        f(format!("{prefix}grouped_scale"), self.grouped_scales.buffer);
-        if let Some(s) = &self.scales { f(format!("{prefix}packed_scale"), s.buffer); }
+        match &self.backend {
+            OutputWeightsBackend::Fp8 { tensors, grouped_scales, scales } => {
+                tensors.visit(prefix, f);
+                f(format!("{prefix}grouped_scale"), grouped_scales.buffer);
+                if let Some(s) = scales { f(format!("{prefix}packed_scale"), s.buffer); }
+            }
+            OutputWeightsBackend::Trellis { wo_a, wo_b, .. } => {
+                for (g, slice) in wo_a.iter().enumerate() {
+                    f(format!("{prefix}wo_a.slice.{g}.trellis"), slice.payload.buffer);
+                    f(format!("{prefix}wo_a.slice.{g}.suh"), slice.suh.buffer);
+                    f(format!("{prefix}wo_a.slice.{g}.svh"), slice.svh.buffer);
+                }
+                if let Some(wo_b) = wo_b {
+                    f(format!("{prefix}wo_b.trellis"), wo_b.payload.buffer);
+                    f(format!("{prefix}wo_b.suh"), wo_b.suh.buffer);
+                    f(format!("{prefix}wo_b.svh"), wo_b.svh.buffer);
+                }
+            }
+        }
     }
 }
 

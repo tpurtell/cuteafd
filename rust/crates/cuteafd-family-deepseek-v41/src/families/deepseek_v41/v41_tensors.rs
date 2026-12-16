@@ -11,6 +11,193 @@ use cuteafd_core::memory_layout::ArenaTag;
 mod vocabulary_shard;
 pub use vocabulary_shard::VocabularyShard;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum F16Target {
+    Bf16,
+    F32,
+}
+
+/// Target device dtype when a V4.1 checkpoint (e.g. Mia EXL3) stores an
+/// unquantized auxiliary tensor as `F16`. Fails closed on unknown tensor roles.
+pub fn f16_target_dtype(name: &str) -> Result<F16Target> {
+    if name.ends_with(".ffn.gate.bias") || name.ends_with(".ffn.gate.bias_vl") {
+        Ok(F16Target::F32)
+    } else if name.ends_with(".weight") {
+        Ok(F16Target::Bf16)
+    } else {
+        anyhow::bail!("{name}: unsupported F16 V4.1 coordinator tensor without declared conversion target")
+    }
+}
+
+/// Exact IEEE-754 binary16 -> binary32 decode (preserves `-0.0` and all F16 subnormals).
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x03ff);
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let shift = frac.leading_zeros() - 21;
+            let norm_frac = (frac << shift) & 0x03ff;
+            let norm_exp = 127 - 14 - shift;
+            sign | (norm_exp << 23) | (norm_frac << 13)
+        }
+    } else if exp == 0x1f {
+        sign | (0xff << 23) | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+/// IEEE-754 round-to-nearest-even narrowing from finite F32 to BF16 bits.
+pub fn f32_to_bf16_rne(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7fff + lsb);
+    (rounded >> 16) as u16
+}
+
+/// Convert little-endian F16 bytes to BF16 bytes on host, accepting all finite values
+/// including F16 subnormals and failing closed on NaN or Inf.
+pub fn convert_f16_to_bf16_checked(
+    name: &str,
+    f16_bytes: &[u8],
+    out: &mut [u8],
+    base_elem: usize,
+) -> Result<()> {
+    ensure!(
+        f16_bytes.len() % 2 == 0 && out.len() == f16_bytes.len(),
+        "{name}: F16->BF16 conversion buffer length mismatch ({} vs {})",
+        f16_bytes.len(),
+        out.len()
+    );
+    for (idx, (src, dst)) in f16_bytes
+        .chunks_exact(2)
+        .zip(out.chunks_exact_mut(2))
+        .enumerate()
+    {
+        let value = f16_bits_to_f32(u16::from_le_bytes([src[0], src[1]]));
+        ensure!(
+            value.is_finite(),
+            "{name}: non-finite F16 element at index {}",
+            base_elem + idx
+        );
+        dst.copy_from_slice(&f32_to_bf16_rne(value).to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Promote little-endian F16 bytes to F32 bytes on host, accepting all finite values
+/// including F16 subnormals and failing closed on NaN or Inf.
+pub fn convert_f16_to_f32_checked(
+    name: &str,
+    f16_bytes: &[u8],
+    out: &mut [u8],
+    base_elem: usize,
+) -> Result<()> {
+    ensure!(
+        f16_bytes.len() % 2 == 0 && out.len() == f16_bytes.len() * 2,
+        "{name}: F16->F32 conversion buffer length mismatch ({} vs {})",
+        f16_bytes.len(),
+        out.len()
+    );
+    for (idx, (src, dst)) in f16_bytes
+        .chunks_exact(2)
+        .zip(out.chunks_exact_mut(4))
+        .enumerate()
+    {
+        let value = f16_bits_to_f32(u16::from_le_bytes([src[0], src[1]]));
+        ensure!(
+            value.is_finite(),
+            "{name}: non-finite F16 element at index {}",
+            base_elem + idx
+        );
+        dst.copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Resident device bytes for coordinator tensor `name`, accounting for host
+/// F16 -> F32 promotion on `.ffn.gate.bias` / `.ffn.gate.bias_vl`.
+pub fn resident_tensor_bytes(catalog: &OfficialV41Catalog, name: &str) -> Result<usize> {
+    let raw = usize::try_from(catalog.device_tensor_bytes(name, None)?)?;
+    if catalog.tensor(name)?.metadata.dtype == cuteafd_core::DType::F16 {
+        ensure!(raw % 2 == 0, "{name}: F16 tensor byte length {raw} is not even");
+        match f16_target_dtype(name)? {
+            F16Target::Bf16 => Ok(raw),
+            F16Target::F32 => raw
+                .checked_mul(2)
+                .context("F16->F32 RTX resident tensor budget overflow"),
+        }
+    } else {
+        Ok(raw)
+    }
+}
+
+fn upload_f16_converted(
+    library: &NativeLibrary,
+    catalog: &OfficialV41Catalog,
+    name: &str,
+    dst: CuteafdDeviceBuffer,
+    staging_bytes: usize,
+) -> Result<()> {
+    let target = f16_target_dtype(name)?;
+    let reader = catalog.coordinator_tensor_reader(name)?;
+    let raw_bytes = usize::try_from(catalog.device_tensor_bytes(name, None)?)?;
+    let expected_dst_bytes = match target {
+        F16Target::Bf16 => raw_bytes,
+        F16Target::F32 => raw_bytes
+            .checked_mul(2)
+            .context("F16->F32 upload extent overflow")?,
+    };
+    ensure!(
+        raw_bytes % 2 == 0 && dst.bytes == expected_dst_bytes,
+        "{name}: F16 converted destination buffer size {} differs from expected {expected_dst_bytes}",
+        dst.bytes
+    );
+    let max_raw_chunk = match target {
+        F16Target::Bf16 => (staging_bytes & !1).max(2),
+        F16Target::F32 => ((staging_bytes / 2) & !1).max(2),
+    }
+    .min(raw_bytes.max(2));
+    let mut raw_buf = vec![0u8; max_raw_chunk];
+    let mut converted_buf = vec![
+        0u8;
+        match target {
+            F16Target::Bf16 => max_raw_chunk,
+            F16Target::F32 => max_raw_chunk * 2,
+        }
+    ];
+    let mut raw_offset = 0usize;
+    let mut dst_offset = 0usize;
+    while raw_offset < raw_bytes {
+        let count = (raw_bytes - raw_offset).min(max_raw_chunk);
+        reader.read_into(raw_offset as u64, &mut raw_buf[..count])?;
+        let dst_len = match target {
+            F16Target::Bf16 => {
+                convert_f16_to_bf16_checked(name, &raw_buf[..count], &mut converted_buf[..count], raw_offset / 2)?;
+                count
+            }
+            F16Target::F32 => {
+                let out_len = count * 2;
+                convert_f16_to_f32_checked(name, &raw_buf[..count], &mut converted_buf[..out_len], raw_offset / 2)?;
+                out_len
+            }
+        };
+        let sub = CuteafdDeviceBuffer {
+            ptr: dst.ptr.wrapping_byte_add(dst_offset),
+            bytes: dst_len,
+            ..dst
+        };
+        library.copy_h2d(sub, &converted_buf[..dst_len])?;
+        raw_offset += count;
+        dst_offset += dst_len;
+    }
+    Ok(())
+}
+
 pub fn allocation<'a>(library: &'a NativeLibrary,
     arena: Option<&DeviceWeightArena<'a>>, name: &str, bytes: usize) -> Result<DeviceAllocation<'a>> {
     Ok(DeviceAllocation::from_allocation(weight_allocation(
@@ -92,7 +279,7 @@ impl<'a> NativeRtxTensors<'a> {
                 !name.contains(".ffn.experts."),
                 "routed expert weights require native expert packing"
             );
-            let bytes = usize::try_from(catalog.device_tensor_bytes(name, None)?)?;
+            let bytes = resident_tensor_bytes(catalog, name)?;
             total
                 .checked_add(bytes)
                 .context("RTX resident tensor budget overflow")
@@ -122,16 +309,21 @@ impl<'a> NativeRtxTensors<'a> {
             staging_bytes > 0 && staging_bytes <= 64 * 1024 * 1024,
             "RTX pinned staging must be 1 byte through 64 MiB"
         );
-        let _ = staging_bytes;
         let dense = crate::shared::experts::rtx::dense::DenseLoad::mount(library);
         let device = library.cuda_get_device()?;
         let mut tensors = BTreeMap::new();
         for name in names {
-            let bytes = usize::try_from(catalog.device_tensor_bytes(name, None)?)?;
+            let bytes = resident_tensor_bytes(catalog, name)?;
             let allocation = DeviceAllocation::from_allocation(weight_allocation(
                 Device { library, id: device }, arena, name, bytes, ArenaTag::weights("v41/target"))?);
-            dense.operand(crate::shared::experts::rtx::dense::Operand { device, buffer: allocation.buffer,
-                lands: vec![(rect(catalog, name, None)?, 0)], bytes })?;
+            if catalog.tensor(name)?.metadata.dtype == cuteafd_core::DType::F16 {
+                // Convert F16 aux weights/biases on host and upload directly so
+                // recorded raw-byte push groups cannot overwrite them with unconverted F16.
+                upload_f16_converted(library, catalog, name, allocation.buffer, staging_bytes)?;
+            } else {
+                dense.operand(crate::shared::experts::rtx::dense::Operand { device, buffer: allocation.buffer,
+                    lands: vec![(rect(catalog, name, None)?, 0)], bytes })?;
+            }
             tensors.insert(name.clone(), allocation);
         }
         Ok(Self {
@@ -216,6 +408,8 @@ pub enum HeadCopy<'h, 'a> {
     Fp8(&'h crate::shared::fp8_linear::Fp8Weight<'a>),
     /// The exact 12-bit head (`packed`).
     Packed(&'h crate::shared::packed_head::PackedHead<'a>),
+    /// Native EXL3 dense-trellis head (`K6` `MUL1`, `F32` logits).
+    Trellis(&'h crate::shared::dense_trellis::CoreWeights<'a>, &'a cuteafd_ffi::programs::Programs<'a>),
 }
 
 impl HeadCopy<'_, '_> {
@@ -224,15 +418,26 @@ impl HeadCopy<'_, '_> {
         match self {
             HeadCopy::Fp8(weight) => (weight.n, weight.k),
             HeadCopy::Packed(head) => (head.n, head.k),
+            HeadCopy::Trellis(weights, _) => (weights.shape[0], weights.shape[1]),
         }
     }
 }
 
+enum HeadScratchKind<'a> {
+    Copy {
+        allocation: DeviceAllocation<'a>,
+        /// The dSpark drafter's site: a packed head is read through its coarse plane.
+        coarse: bool,
+    },
+    Trellis {
+        projection: crate::shared::dense_trellis::Projection<'a>,
+        scratch: crate::shared::dense_trellis::ProjectionScratch<'a>,
+    },
+}
+
 /// GEMV scratch of a head copy at one projection site.
 pub struct HeadScratch<'a> {
-    allocation: DeviceAllocation<'a>,
-    /// The dSpark drafter's site: a packed head is read through its coarse plane.
-    coarse: bool,
+    kind: HeadScratchKind<'a>,
 }
 
 /// Packs a resident BF16 head, draining before releasing the source. Failed
@@ -298,13 +503,17 @@ pub unsafe fn project_vocabulary(library: &NativeLibrary, projection: Option<&cu
     };
     ensure!(input.bytes >= rows * 10240 && logits.bytes >= rows * copy.shape().0 * 4
         && input.device_id == logits.device_id, "vocabulary head copy projection buffers differ");
-    match copy {
-        HeadCopy::Fp8(weight) => unsafe {
-            weight.apply(library, input.ptr, logits.ptr, true, rows, 0, weight.n, &scratch.allocation, stream)
+    match (copy, &scratch.kind) {
+        (HeadCopy::Fp8(weight), HeadScratchKind::Copy { allocation, .. }) => unsafe {
+            weight.apply(library, input.ptr, logits.ptr, true, rows, 0, weight.n, allocation, stream)
         },
-        HeadCopy::Packed(head) => unsafe {
-            head.apply(library, input.ptr, logits.ptr, true, rows, scratch.coarse, scratch.allocation.buffer, stream)
+        (HeadCopy::Packed(head), HeadScratchKind::Copy { allocation, coarse }) => unsafe {
+            head.apply(library, input.ptr, logits.ptr, true, rows, *coarse, allocation.buffer, stream)
         },
+        (HeadCopy::Trellis(weights, _), HeadScratchKind::Trellis { projection, scratch }) => {
+            projection.local(rows, input, weights, scratch, logits, stream)
+        }
+        _ => anyhow::bail!("vocabulary head copy and scratch backend differ"),
     }
 }
 
@@ -339,8 +548,27 @@ fn copy_site(mode: Fp8Head, site: Fp8Head) -> Option<bool> {
 }
 
 /// GEMV scratch for `rows` rows of a head copy, when `site` uses one (see [`copy_site`]).
-pub fn fp8_scratch<'a>(library: &'a NativeLibrary, copy: Option<HeadCopy<'_, '_>>,
+pub fn fp8_scratch<'a>(library: &'a NativeLibrary, copy: Option<HeadCopy<'_, 'a>>,
     rows: usize, site: Fp8Head) -> Result<Option<HeadScratch<'a>>> {
+    if let Some(HeadCopy::Trellis(weights, programs)) = copy {
+        let device = Device { library, id: library.cuda_get_device()? };
+        let projection = super::v41_trellis_core::load_projection(
+            device,
+            programs,
+            weights,
+            rows,
+            cuteafd_ffi::dense_trellis::TrellisDType::F32,
+        )?;
+        let tag = if site == Fp8Head::Draft {
+            Tag::drafter_workspace("v41/draft-head-projection")
+        } else {
+            Tag::workspace("v41/target-head-projection")
+        };
+        let scratch = super::v41_trellis_core::allocate_packed_scratch(device, &projection, rows, tag)?;
+        return Ok(Some(HeadScratch {
+            kind: HeadScratchKind::Trellis { projection, scratch },
+        }));
+    }
     let (Some(copy), Some(coarse)) = (copy, copy_site(fp8_head(), site)) else { return Ok(None) };
     let (n, k) = copy.shape();
     let allocation = match copy {
@@ -348,8 +576,9 @@ pub fn fp8_scratch<'a>(library: &'a NativeLibrary, copy: Option<HeadCopy<'_, '_>
         HeadCopy::Packed(_) => crate::shared::packed_head::scratch(library, rows, &[(k, n)],
             if coarse { Tag::drafter_workspace("v41/draft-head-projection") }
             else { Tag::workspace("v41/target-head-projection") })?,
+        HeadCopy::Trellis(..) => unreachable!("EXL3 trellis head handled above"),
     };
-    Ok(Some(HeadScratch { allocation, coarse }))
+    Ok(Some(HeadScratch { kind: HeadScratchKind::Copy { allocation, coarse } }))
 }
 
 #[cfg(test)]
@@ -402,6 +631,9 @@ impl<'library> VocabularyHead<'library> {
         VocabularyShard::load_bytes(catalog, 0..129280)
     }
     pub fn resident_bytes(catalog: &OfficialV41Catalog) -> Result<usize> {
+        if super::v41_trellis_core::has_module(catalog, "head") {
+            return VocabularyShard::device_bytes(catalog, 0..129280);
+        }
         let source = VocabularyShard::device_bytes(catalog, 0..129280)?;
         Ok(usize::try_from(fp8_head().resident(source as u64).0)?)
     }
@@ -416,7 +648,14 @@ impl<'library> VocabularyHead<'library> {
     }
     pub fn load_in(library: &'library NativeLibrary, catalog: &OfficialV41Catalog,
         budget: usize, staging_bytes: usize, arena: Option<&DeviceWeightArena<'library>>) -> Result<Self> {
-        Ok(Self { shard: VocabularyShard::load_in(library, catalog, 0..129280, budget, staging_bytes, arena)? })
+        Self::load_in_with_programs(library, catalog, budget, staging_bytes, arena, None)
+    }
+    pub fn load_in_with_programs(library: &'library NativeLibrary, catalog: &OfficialV41Catalog,
+        budget: usize, staging_bytes: usize, arena: Option<&DeviceWeightArena<'library>>,
+        programs: Option<&'library cuteafd_ffi::programs::Programs<'library>>) -> Result<Self> {
+        Ok(Self {
+            shard: VocabularyShard::load_in_with_programs(library, catalog, 0..129280, budget, staging_bytes, arena, programs)?,
+        })
     }
     pub fn finish_push(&self) -> Result<()> { self.shard.finish_push() }
     pub fn weight(&self) -> Option<CuteafdDeviceBuffer> { self.shard.weight() }
@@ -463,6 +702,117 @@ impl<'a> NativeRtxTensors<'a> {
         if self.mapped_embedding.is_some() {
             f(format!("{prefix}embed.weight"), self.get("embed.weight").expect("committed host embedding"));
         }
+    }
+    pub fn test_fixture(library: &'a NativeLibrary, specs: &[(&str, usize)]) -> Result<Self> {
+        let layout = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+            "v41-test-fixture",
+            specs.iter().map(|&(name, bytes)| (name.to_owned(), bytes)),
+        )?;
+        let arena = DeviceWeightArena::new(
+            Device { library, id: library.cuda_get_device()? },
+            layout,
+            ArenaTag::weights("v41/test-fixture"),
+        )?;
+        let tensors = specs
+            .iter()
+            .map(|&(name, bytes)| Ok((name.to_owned(), DeviceAllocation::from_allocation(arena.view(name, bytes)?))))
+            .collect::<Result<_>>()?;
+        Ok(Self { tensors, resident_bytes: arena.layout().bytes(), mapped_embedding: None })
+    }
+}
+
+#[cfg(test)]
+mod f16_aux_conversion_tests {
+    use super::*;
+
+    #[test]
+    fn f16_target_dtype_maps_aux_weights_and_biases_and_fails_closed() {
+        for weight in [
+            "layers.0.ffn.gate.weight",
+            "layers.2.attn.compressor.wgate.weight",
+            "layers.2.attn.compressor.wkv.weight",
+            "layers.2.attn.indexer.wk.weight",
+            "layers.2.attn.indexer.weights_proj.weight",
+            "mtp.0.ffn.gate.weight",
+            "mtp.2.confidence_head.proj.weight",
+            "mtp.2.markov_head.head.weight",
+        ] {
+            assert_eq!(f16_target_dtype(weight).unwrap(), F16Target::Bf16, "{weight}");
+        }
+        for bias in [
+            "layers.0.ffn.gate.bias",
+            "layers.0.ffn.gate.bias_vl",
+            "mtp.0.ffn.gate.bias",
+            "mtp.2.ffn.gate.bias_vl",
+        ] {
+            assert_eq!(f16_target_dtype(bias).unwrap(), F16Target::F32, "{bias}");
+        }
+        for unknown in ["layers.0.attn.attn_sink", "layers.0.hc.base", "head.trellis"] {
+            assert!(f16_target_dtype(unknown).is_err(), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn f16_to_bf16_and_f32_accept_subnormals_round_rne_and_reject_nonfinite() -> Result<()> {
+        // Exact F16 -> F32 decoding across normals, -0.0, and subnormals.
+        assert_eq!(f16_bits_to_f32(0x0000).to_bits(), 0x0000_0000);
+        assert_eq!(f16_bits_to_f32(0x8000).to_bits(), 0x8000_0000);
+        assert_eq!(f16_bits_to_f32(0x0001), 2f32.powi(-24));
+        assert_eq!(f16_bits_to_f32(0x8001), -2f32.powi(-24));
+        assert_eq!(f16_bits_to_f32(0x03ff), 1023.0 * 2f32.powi(-24));
+        assert_eq!(f16_bits_to_f32(0x0400), 2f32.powi(-14));
+        assert_eq!(f16_bits_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_bits_to_f32(0xbe00), -1.5);
+        assert_eq!(f16_bits_to_f32(0x7bff), 65504.0);
+        assert_eq!(f16_bits_to_f32(0xfbff), -65504.0);
+
+        // RNE tie-to-even + subnormal preservation in F16 -> BF16.
+        // 0x3c04 = 1.0 + 4/1024 = 1.0 + 1/256 (exact midpoint between 0x3f80 [even] and 0x3f81 [odd]) -> 0x3f80
+        // 0x3c0c = 1.0 + 12/1024 = 1.0 + 3/256 (exact midpoint between 0x3f81 [odd] and 0x3f82 [even]) -> 0x3f82
+        let samples: [u16; 7] = [0x0000, 0x8000, 0x0001, 0x03ff, 0x3c04, 0x3c0c, 0x7bff];
+        let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut bf16_out = vec![0u8; raw.len()];
+        convert_f16_to_bf16_checked("layers.0.ffn.gate.weight", &raw, &mut bf16_out, 0)?;
+        let bf16_vals: Vec<u16> = bf16_out
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(bf16_vals[0], 0x0000);
+        assert_eq!(bf16_vals[1], 0x8000);
+        // F16 smallest subnormal 2^-24 = 0x3380_0000 in F32 -> exact 0x3380 in BF16 (NOT flushed!).
+        assert_eq!(bf16_vals[2], 0x3380);
+        assert_eq!(bf16_vals[3], f32_to_bf16_rne(1023.0 * 2f32.powi(-24)));
+        assert_eq!(bf16_vals[4], 0x3f80);
+        assert_eq!(bf16_vals[5], 0x3f82);
+        assert_eq!(bf16_vals[6], f32_to_bf16_rne(65504.0));
+
+        // Exact F16 -> F32 promotion on gate bias.
+        let mut f32_out = vec![0u8; raw.len() * 2];
+        convert_f16_to_f32_checked("layers.0.ffn.gate.bias", &raw, &mut f32_out, 0)?;
+        let f32_vals: Vec<f32> = f32_out
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(f32_vals[1].to_bits(), 0x8000_0000);
+        assert_eq!(f32_vals[2], 2f32.powi(-24));
+        assert_eq!(f32_vals[6], 65504.0);
+
+        // Non-finite F16 values (+Inf, -Inf, qNaN, sNaN) must fail closed with tensor name and index.
+        for bad in [0x7c00u16, 0xfc00, 0x7e00, 0x7c01] {
+            let pair: Vec<u8> = [0x3c00u16, bad].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut b_out = vec![0u8; 4];
+            let err = convert_f16_to_bf16_checked("mtp.0.ffn.gate.weight", &pair, &mut b_out, 10)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("mtp.0.ffn.gate.weight") && err.contains("11"), "{err}");
+
+            let mut f_out = vec![0u8; 8];
+            let err = convert_f16_to_f32_checked("mtp.0.ffn.gate.bias", &pair, &mut f_out, 10)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("mtp.0.ffn.gate.bias") && err.contains("11"), "{err}");
+        }
+        Ok(())
     }
 }
 

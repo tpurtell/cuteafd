@@ -52,6 +52,10 @@ impl<'a> Weights<'a> {
             "invalid projection shard layer, rank or budget");
         let (k,n)=kind.geometry(); let n=n/2;
         let prefix=format!("layers.{layer}.attn.{}",kind.name());
+        ensure!(
+            !super::v41_trellis_core::has_module(catalog, &prefix),
+            "{prefix}: TP2 query/output projection splitting (--tp2-query-projection / --tp2-output-projection) is not supported for V4.1 EXL3 checkpoints"
+        );
         let weight_name=format!("{prefix}.weight"); let scale_name=format!("{prefix}.scale");
         ensure!(catalog.tensor(&weight_name)?.metadata.shape==[2*n,k]
             && catalog.tensor(&scale_name)?.metadata.shape==[2*n/32,k/32],

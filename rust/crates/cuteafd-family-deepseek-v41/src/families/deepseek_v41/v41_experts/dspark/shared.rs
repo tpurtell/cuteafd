@@ -1,7 +1,10 @@
 //! Native shared-expert projections, packed scales and exclusive per-wave scratch.
 use super::DsparkWeights;
-use crate::shared::memory::{DeviceAllocation, LoadStream};
+use crate::families::deepseek_v41::v41_shared_ffn::{SharedFfn, SharedFfnStorage};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
+use crate::families::deepseek_v41::v41_trellis_core::DsparkDenseTrellisWeights;
+use crate::shared::memory::Tag;
+use crate::shared::memory::{DeviceAllocation, LoadStream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use std::ffi::c_void;
@@ -74,6 +77,45 @@ impl<'library> DsparkWeights<'library> {
                 &self.shared_scales[stage * 3..stage * 3 + 3],
                 capacity,
                 budget,
+            )?,
+        })
+    }
+}
+impl<'weights, 'library> DsparkSharedFfn<'weights, 'library> {
+    pub fn trellis_device_bytes(
+        library: &NativeLibrary,
+        trellis: &DsparkDenseTrellisWeights<'_>,
+        stage: usize,
+        capacity: u32,
+    ) -> Result<usize> {
+        let s = trellis.stage(stage)?;
+        SharedFfnStorage::trellis_storage_bytes(
+            library,
+            trellis.programs,
+            [&s.shared[0], &s.shared[1], &s.shared[2]],
+            capacity,
+        )
+    }
+
+    pub fn new_trellis(
+        weights: &'weights DsparkWeights<'library>,
+        trellis: &'weights DsparkDenseTrellisWeights<'library>,
+        stage: usize,
+        capacity: u32,
+        budget: usize,
+    ) -> Result<Self> {
+        ensure!(stage < 3, "invalid shared FFN stage");
+        let s = trellis.stage(stage)?;
+        Ok(Self {
+            weights,
+            stage,
+            inner: SharedFfn::new_trellis(
+                weights.library,
+                trellis.programs,
+                [&s.shared[0], &s.shared[1], &s.shared[2]],
+                capacity,
+                budget,
+                Tag::drafter_workspace("v41/draft-shared-ffn"),
             )?,
         })
     }

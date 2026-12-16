@@ -89,9 +89,15 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             embedding == crate::shared::memory::EmbedPlacement::Gpu,
             crate::families::deepseek_v41::v41_tensors::fp8_head(),
             args.tp2_query_projection, args.tp2_output_projection)?)?;
+    ensure!(
+        !super::super::v41_trellis_core::has_exl3_core(&catalog)
+            || !(args.tp2_query_projection || args.tp2_output_projection),
+        "V4.1 EXL3 checkpoints do not support --tp2-query-projection or --tp2-output-projection"
+    );
+    let programs = super::super::v41_trellis_core::open_programs_if_exl3(&lib, &catalog)?;
     let recorder = crate::shared::experts::rtx::dense::Recorder::start(pushing)?;
-    let weights = BackboneLaneWeights::load_in(&lib, &catalog, 16 << 20, Some(map),
-        args.tp2_query_projection, args.tp2_output_projection, Some(&target_arenas))?;
+    let weights = BackboneLaneWeights::load_in_with_programs(&lib, &catalog, 16 << 20, Some(map),
+        args.tp2_query_projection, args.tp2_output_projection, Some(&target_arenas), programs.as_ref())?;
     let query_shards=if args.tp2_query_projection {
         use crate::families::deepseek_v41::v41_projection_tp2::{Kind,Weights};
         Some([0usize,1].map(|rank| (0..40).map(|layer|
@@ -107,9 +113,9 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             .into_iter().collect::<Result<Vec<_>>>()?)
     } else { None };
     memory_checkpoint("attention mHC router weights")?;
-    let producers = CacheProducerWeights::load_in(&lib, &catalog, 16 << 20, Some(map), Some(&target_arenas))?;
+    let producers = CacheProducerWeights::load_in_with_programs(&lib, &catalog, 16 << 20, Some(map), Some(&target_arenas), programs.as_ref())?;
     memory_checkpoint("cache producer weights")?;
-    let iw = IndexLaneWeights::load_in(&lib, &catalog, 16 << 20, Some(map), Some(&target_arenas))?;
+    let iw = IndexLaneWeights::load_in_with_programs(&lib, &catalog, 16 << 20, Some(map), Some(&target_arenas), programs.as_ref())?;
     memory_checkpoint("index query weights")?;
     let ew = PlacedEngramWeights::load_in(&lib, &catalog, map, 16 << 20, Some(&target_arenas))?;
     memory_checkpoint("Engram weights")?;
@@ -118,12 +124,12 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     })?;
     memory_checkpoint("embedding weights")?;
     let vocab = [
-        devices[0].own(|| crate::families::deepseek_v41::v41_tensors::VocabularyShard::load_in(&lib, &catalog, 0..64640,
+        devices[0].own(|| crate::families::deepseek_v41::v41_tensors::VocabularyShard::load_in_with_programs(&lib, &catalog, 0..64640,
             crate::families::deepseek_v41::v41_tensors::VocabularyShard::load_bytes(&catalog, 0..64640)?,
-            16 << 20, Some(target_arenas.get(0)?)))?,
-        devices[1].own(|| crate::families::deepseek_v41::v41_tensors::VocabularyShard::load_in(&lib, &catalog, 64640..129280,
+            16 << 20, Some(target_arenas.get(0)?), programs.as_ref()))?,
+        devices[1].own(|| crate::families::deepseek_v41::v41_tensors::VocabularyShard::load_in_with_programs(&lib, &catalog, 64640..129280,
             crate::families::deepseek_v41::v41_tensors::VocabularyShard::load_bytes(&catalog, 64640..129280)?,
-            16 << 20, Some(target_arenas.get(1)?)))?,
+            16 << 20, Some(target_arenas.get(1)?), programs.as_ref()))?,
     ];
     memory_checkpoint("vocabulary weights")?;
     let hw = devices[1].own(|| {
@@ -137,9 +143,9 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         .map(|r| {
             (0..40)
                 .map(|l| {
-                    SharedWeights::load_in(
-                        devices[r], &catalog, l, SharedWeights::load_peak_device_bytes(),
-                        Some(target_arenas.get(r as i32)?),
+                    SharedWeights::load_in_with_programs(
+                        devices[r], &catalog, l, SharedWeights::load_peak_device_bytes_for(&catalog, l, r)?,
+                        Some(target_arenas.get(r as i32)?), programs.as_ref(),
                     )
                 })
                 .collect::<Result<Vec<_>>>()
@@ -169,8 +175,10 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         Ok(())
     })?;
     memory_checkpoint("weights")?;
-    tracing::info!(capacity, backbone_lane_bytes=BackboneLane::placed_workspace_bytes_with_split(&lib, capacity,args.tp2_query_projection,args.tp2_output_projection)?,
-        producer_bytes=?crate::families::deepseek_v41::v41_backbone_execution::PlacedProducerWaves::device_bytes(&lib, map, capacity)?,
+    tracing::info!(capacity,
+        backbone_lane_bytes_gpu0=BackboneLane::placed_workspace_bytes_for(&weights, capacity, 0)?,
+        backbone_lane_bytes_gpu1=BackboneLane::placed_workspace_bytes_for(&weights, capacity, 1)?,
+        producer_bytes=?crate::families::deepseek_v41::v41_backbone_execution::PlacedProducerWaves::device_bytes_for(&producers, map, capacity)?,
         "dual RTX per-lane workspace plan");
     // A decode lane: every owner private at decode width.
     let make_pass = |capacity: u32| -> Result<DistributedTargetPass<'_, '_>> {
@@ -180,13 +188,13 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             BackboneLane::new_on_device(
                 &weights,
                 capacity,
-                BackboneLane::placed_workspace_bytes_with_split(&lib, capacity,args.tp2_query_projection,args.tp2_output_projection)?,
+                BackboneLane::placed_workspace_bytes_for(&weights, capacity, 0)?,
                 0,
             )?,
             BackboneLane::new_on_device(
                 &weights,
                 capacity,
-                BackboneLane::placed_workspace_bytes_with_split(&lib, capacity,args.tp2_query_projection,args.tp2_output_projection)?,
+                BackboneLane::placed_workspace_bytes_for(&weights, capacity, 1)?,
                 1,
             )?,
         ]))?;
@@ -210,7 +218,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             Some(IndexLane::new_on_device(
                 &iw,
                 capacity,
-                IndexLane::placed_workspace_bytes(&lib, map, capacity, 0)?
+                IndexLane::workspace_bytes_for(&iw, capacity, Some(0))?
                     .iter()
                     .sum(),
                 0,
@@ -218,7 +226,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             Some(IndexLane::new_on_device(
                 &iw,
                 decoder_capacity,
-                IndexLane::placed_workspace_bytes(&lib, map, decoder_capacity, 1)?
+                IndexLane::workspace_bytes_for(&iw, decoder_capacity, Some(1))?
                     .iter()
                     .sum(),
                 1,
@@ -239,8 +247,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             admission::scoped(d, "cache producers", || DistributedExecution::new(
                 &producers,
                 capacity,
-                crate::families::deepseek_v41::v41_backbone_execution::PlacedProducerWaves::device_bytes(
-                    &lib, map, capacity,
+                crate::families::deepseek_v41::v41_backbone_execution::PlacedProducerWaves::device_bytes_for(
+                    &producers, map, capacity,
                 )?,
             ))?,
             admission::scoped(d, "engram", || PlacedEngram::new(&ew, capacity as usize, PlacedEngram::device_bytes(&lib, map, capacity as usize)?))?,
@@ -274,7 +282,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let index_storage = admission::scoped(p, "index", || { let [a, b] = [0usize, 1].map(|gpu|
         IndexLane::storage_on_device(&iw, prefill_reserve as u32, capacity, gpu, &both)); Ok([a?, b?]) })?;
     let producer_storage = admission::scoped(p, "cache producers", ||
-        crate::families::deepseek_v41::v41_backbone_execution::PlacedProducerStorage::new(&lib, map, reserve, capacity as usize))?;
+        crate::families::deepseek_v41::v41_backbone_execution::PlacedProducerStorage::new_for(&producers, map, reserve, capacity as usize))?;
     let embedding_storage = admission::scoped(p, "embedding", || devices[0].own(|| TargetEmbeddingWave::storage(&lib, reserve, capacity as usize)))?;
     let engram_storage = admission::scoped(p, "engram", || PlacedEngram::storage(&ew, reserve, capacity as usize))?;
     let tap_storage = admission::scoped(p, "target taps", || devices[1].own(|| TargetTapWave::storage(&lib, reserve, capacity as usize)))?;

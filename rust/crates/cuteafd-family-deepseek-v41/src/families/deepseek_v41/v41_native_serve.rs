@@ -662,10 +662,17 @@ fn worker(
             embedding == crate::shared::memory::EmbedPlacement::Gpu,
             super::v41_tensors::fp8_head(), false, false)?)?;
     let arena = Some(target_arenas.get(lib.cuda_get_device()?)?);
+    let programs = super::v41_trellis_core::open_programs_if_exl3(&lib, &catalog)?;
     let recorder = dense::Recorder::start(push_policy == PushPolicy::Required)?;
-    let weights = BackboneLaneWeights::load_in(&lib, &catalog, 16 << 20, None, false, false, Some(&target_arenas))?;
-    let producers = CacheProducerWeights::load_in(&lib, &catalog, 16 << 20, None, Some(&target_arenas))?;
-    let index_weights = IndexLaneWeights::load_in(&lib, &catalog, 16 << 20, None, Some(&target_arenas))?;
+    let weights = BackboneLaneWeights::load_in_with_programs(
+        &lib, &catalog, 16 << 20, None, false, false, Some(&target_arenas), programs.as_ref(),
+    )?;
+    let producers = CacheProducerWeights::load_in_with_programs(
+        &lib, &catalog, 16 << 20, None, Some(&target_arenas), programs.as_ref(),
+    )?;
+    let index_weights = IndexLaneWeights::load_in_with_programs(
+        &lib, &catalog, 16 << 20, None, Some(&target_arenas), programs.as_ref(),
+    )?;
     let table = NativeRtxTensors::load_embedding_in(&lib, &catalog, embedding, arena)?;
     eprintln!(
         "native target backbone/index/embedding weights loaded in {:.3}s",
@@ -682,8 +689,8 @@ fn worker(
         .map(|i| EngramLayerWeights::load_in(&lib, &catalog, i, 256 * 1024 * 1024, 16 * 1024 * 1024, arena))
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-    let vocabulary = VocabularyHead::load_in(
-        &lib, &catalog, VocabularyHead::plan(&catalog)?, 16 << 20, arena,
+    let vocabulary = VocabularyHead::load_in_with_programs(
+        &lib, &catalog, VocabularyHead::plan(&catalog)?, 16 << 20, arena, programs.as_ref(),
     )?;
     let head_weights = TargetHeadWeights::load_in(
         &lib, &catalog, TargetHeadWeights::device_bytes(&catalog)?, 16 << 20, arena,
@@ -712,11 +719,11 @@ fn worker(
         admission::scoped(DECODE_LANES_SCOPE, "embedding", || TargetEmbeddingWave::new(&lib, &table, decode_rows_usize,
             TargetEmbeddingWave::device_bytes(decode_rows_usize)?))?,
         admission::scoped(DECODE_LANES_SCOPE, "backbone", || BackboneLane::new(&weights, decode_rows,
-            BackboneLane::workspace_bytes(&lib, decode_rows)?.into_iter().sum()))?,
+            BackboneLane::workspace_bytes_for(&weights, decode_rows, 0)?.into_iter().sum()))?,
         admission::scoped(DECODE_LANES_SCOPE, "index", || IndexLane::new(&index_weights, decode_rows,
-            IndexLane::workspace_bytes(&lib, decode_rows)?.into_iter().sum()))?,
+            IndexLane::workspace_bytes_for(&index_weights, decode_rows, None)?.into_iter().sum()))?,
         admission::scoped(DECODE_LANES_SCOPE, "cache producers", || BackboneExecution::new(&producers, decode_rows,
-            BackboneExecution::workspace_bytes(&lib, decode_rows)?))?,
+            BackboneExecution::workspace_bytes_for(&producers, decode_rows)?))?,
         admission::scoped(DECODE_LANES_SCOPE, "engram rows", || EngramDeviceRows::new(&lib, decode_rows_usize,
             EngramDeviceRows::device_bytes(decode_rows_usize)?))?,
         admission::scoped(DECODE_LANES_SCOPE, "engram gates", || Ok([
@@ -742,8 +749,8 @@ fn worker(
         lane: admission::scoped(p, "lane", || crate::families::deepseek_v41::v41_backbone_lane::LaneStorage::new(
             &weights, prefill_reserve as u32, capacity, &readers))?,
         index: admission::scoped(p, "index", || IndexLane::storage(&index_weights, prefill_reserve as u32, capacity, &readers))?,
-        producers: admission::scoped(p, "cache producers", || crate::families::deepseek_v41::v41_backbone_execution::ProducerStorage::new(
-            &lib, reserve, rows))?,
+        producers: admission::scoped(p, "cache producers", || crate::families::deepseek_v41::v41_backbone_execution::ProducerStorage::new_for(
+            &producers, reserve, rows))?,
         embedding: admission::scoped(p, "embedding", || TargetEmbeddingWave::storage(&lib, reserve, rows))?,
         upload: admission::scoped(p, "engram rows", || EngramDeviceRows::storage(&lib, reserve, rows))?,
         gates: admission::scoped(p, "engram gates", || Ok([EngramGate::storage(&lib, reserve, rows)?, EngramGate::storage(&lib, reserve, rows)?]))?,

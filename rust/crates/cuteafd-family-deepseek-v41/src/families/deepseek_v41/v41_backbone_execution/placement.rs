@@ -28,6 +28,30 @@ impl<'a> PlacedProducerStorage<'a> {
         }
         Ok(storage)
     }
+    pub fn new_for(
+        weights: &CacheProducerWeights<'a>,
+        placement: CachePlacement,
+        rows: usize,
+        unit: usize,
+    ) -> Result<Self> {
+        let library = weights.library;
+        let windows = PlacedProducerWaves::window_layers(placement)?;
+        let sources = PlacedProducerWaves::source_layers(placement)?;
+        let device = |gpu: usize| Device { library, id: gpu as i32 };
+        let mut storage = Self { windows: [None, None], sources: [None, None] };
+        for gpu in 0..2 {
+            if let Some(&first_layer) = windows[gpu].first() {
+                storage.windows[gpu] = Some(device(gpu).own(|| {
+                    weights.windows[first_layer].build_storage(rows, unit, &windows[gpu], false)
+                })?);
+            }
+            if !sources[gpu].is_empty() {
+                storage.sources[gpu] = Some(device(gpu).own(|| crate::families::deepseek_v41::v41_compressor::CompressorStorage::new(
+                    library, rows, unit, &sources[gpu]))?);
+            }
+        }
+        Ok(storage)
+    }
 }
 pub struct PlacedProducerWaves<'w, 'a> {
     pub windows: Vec<DeviceOwner<'a, WindowWave<'w, 'a>>>,
@@ -360,6 +384,27 @@ impl<'w, 'a> PlacedProducerWaves<'w, 'a> {
         }
         Ok(())
     }
+    pub fn device_bytes_for(
+        weights: &CacheProducerWeights<'_>,
+        placement: CachePlacement,
+        capacity: u32,
+    ) -> Result<[usize; 2]> {
+        let mut bytes = [0usize; 2];
+        for (gpu, layers) in Self::window_layers(placement)?.iter().enumerate() {
+            let Some(&first_layer) = layers.first() else { continue; };
+            bytes[gpu] = bytes[gpu]
+                .checked_add(weights.windows[first_layer].storage_bytes(
+                    capacity as usize, capacity, layers.len(), true)?)
+                .context("placed SWA workspace overflow")?;
+        }
+        for layer in SOURCES {
+            let gpu = placement.attention(layer)?;
+            bytes[gpu] = bytes[gpu]
+                .checked_add(CompressorWave::device_bytes(layer, capacity as usize)?)
+                .context("placed compressor workspace overflow")?;
+        }
+        Ok(bytes)
+    }
     pub fn new(
         weights: &'w CacheProducerWeights<'a>,
         capacity: u32,
@@ -368,7 +413,7 @@ impl<'w, 'a> PlacedProducerWaves<'w, 'a> {
         let placement = weights
             .placement
             .context("placed producer workspaces need a placement map")?;
-        let bytes = Self::device_bytes(weights.library, placement, capacity)?;
+        let bytes = Self::device_bytes_for(weights, placement, capacity)?;
         ensure!(
             bytes
                 .into_iter()
@@ -386,8 +431,8 @@ impl<'w, 'a> PlacedProducerWaves<'w, 'a> {
                     let gpu = usize::try_from(weights.device.id)?.min(1);
                     let shared = match &storage[gpu] {
                         Some(shared) => shared.clone(),
-                        None => crate::families::deepseek_v41::v41_window::WindowStorage::new_decode(weights.device.library,
-                            capacity as usize, capacity as usize, &layers[gpu])?,
+                        None => weights.build_storage(
+                            capacity as usize, capacity as usize, &layers[gpu], true)?,
                     };
                     storage[gpu] = Some(shared.clone());
                     weights.on_storage(shared)
@@ -532,6 +577,14 @@ impl<'a> CacheProducerWeights<'a> {
         placement: Option<CachePlacement>,
         arenas: Option<&crate::families::deepseek_v41::weight_layout::TargetArenas<'a>>,
     ) -> Result<Self> {
+        Self::load_in_with_programs(library, catalog, staging, placement, arenas, None)
+    }
+    pub fn load_in_with_programs(
+        library: &'a NativeLibrary, catalog: &OfficialV41Catalog, staging: usize,
+        placement: Option<CachePlacement>,
+        arenas: Option<&crate::families::deepseek_v41::weight_layout::TargetArenas<'a>>,
+        programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>,
+    ) -> Result<Self> {
         let original = library.cuda_get_device()?;
         let device_for = |layer| -> Result<Device<'a>> {
             Ok(Device {
@@ -547,12 +600,12 @@ impl<'a> CacheProducerWeights<'a> {
                 let device = device_for(layer)?;
                 let arena = arenas.map(|arenas| arenas.get(device.id)).transpose()?;
                 device.own(|| {
-                    WindowWeights::load_in(
+                    WindowWeights::load_in_with_programs(
                         library,
                         catalog,
                         layer,
                         WindowWeights::device_bytes(library, catalog, layer)?,
-                        staging, arena,
+                        staging, arena, programs,
                     )
                 })
             })

@@ -4,8 +4,15 @@ use crate::shared::decode_graph::{CacheAttached, LayerGraphs};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
+use crate::families::deepseek_v41::v41_trellis_core;
+use crate::shared::dense_trellis::{CoreWeights, Projection, ProjectionScratch};
+use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_ffi::dense_trellis::TrellisDType;
+use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan};
+use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
 #[cfg(test)]
@@ -21,19 +28,40 @@ fn part(mut b: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> CuteafdDevic
     b.bytes = bytes;
     b
 }
+enum QueryWeightsBackend<'a> {
+    Fp8 {
+        scales: Vec<DeviceAllocation<'a>>,
+    },
+    Trellis {
+        programs: &'a Programs<'a>,
+        wq_a: CoreWeights<'a>,
+        wq_b: Option<CoreWeights<'a>>,
+    },
+}
+
 pub struct AttentionQueryWeights<'a> {
     library: &'a NativeLibrary,
     layer: usize,
     names: [String; 5],
     tensors: NativeRtxTensors<'a>,
-    scales: Vec<DeviceAllocation<'a>>,
+    backend: QueryWeightsBackend<'a>,
     split_query_b: bool,
 }
 impl<'a> AttentionQueryWeights<'a> {
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
         self.tensors.inventory(inventory)?;
-        for (index, scales) in self.scales.iter().enumerate() {
-            scales.inventory(inventory, &cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::packed_scale_name(&self.names[index * 2]))?;
+        match &self.backend {
+            QueryWeightsBackend::Fp8 { scales } => {
+                for (index, scales) in scales.iter().enumerate() {
+                    scales.inventory(inventory, &cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::packed_scale_name(&self.names[index * 2]))?;
+                }
+            }
+            QueryWeightsBackend::Trellis { wq_a, wq_b, .. } => {
+                v41_trellis_core::weights_inventory(wq_a, &format!("layers.{}.attn.wq_a", self.layer), inventory)?;
+                if let Some(wq_b) = wq_b {
+                    v41_trellis_core::weights_inventory(wq_b, &format!("layers.{}.attn.wq_b", self.layer), inventory)?;
+                }
+            }
         }
         Ok(())
     }
@@ -47,6 +75,12 @@ impl<'a> AttentionQueryWeights<'a> {
             format!("layers.{layer}.attn.q_norm.weight"),
         ])
     }
+    fn is_exl3(catalog: &OfficialV41Catalog, layer: usize) -> bool {
+        v41_trellis_core::has_module(catalog, &format!("layers.{layer}.attn.wq_a"))
+    }
+    fn device_id(&self) -> Result<i32> {
+        Ok(self.tensors.get(&self.names[4])?.device_id)
+    }
     pub fn device_bytes(
         library: &NativeLibrary,
         catalog: &OfficialV41Catalog,
@@ -57,6 +91,34 @@ impl<'a> AttentionQueryWeights<'a> {
     pub fn device_bytes_with_split(library:&NativeLibrary,catalog:&OfficialV41Catalog,
         layer:usize,split_query_b:bool)->Result<usize> {
         let names=Self::names(layer)?;
+        if Self::is_exl3(catalog, layer) {
+            ensure!(
+                !split_query_b,
+                "layers.{layer}.attn.wq_b: --tp2-query-projection is not supported for V4.1 EXL3 checkpoints"
+            );
+            let mut bytes = NativeRtxTensors::plan(catalog, &[names[4].clone()])?;
+            bytes = bytes
+                .checked_add(v41_trellis_core::module_bytes_from_catalog(
+                    catalog,
+                    &format!("layers.{layer}.attn.wq_a"),
+                    CoreSplit::Whole,
+                    0,
+                    1,
+                )?)
+                .context("EXL3 wq_a weight budget overflow")?;
+            if !split_query_b {
+                bytes = bytes
+                    .checked_add(v41_trellis_core::module_bytes_from_catalog(
+                        catalog,
+                        &format!("layers.{layer}.attn.wq_b"),
+                        CoreSplit::Whole,
+                        0,
+                        1,
+                    )?)
+                    .context("EXL3 wq_b weight budget overflow")?;
+            }
+            return Ok(bytes);
+        }
         let selected:Vec<_>=names.iter().enumerate().filter(|(i,_)|!split_query_b || !matches!(i,2|3))
             .map(|(_,name)|name.clone()).collect();
         let mut bytes=NativeRtxTensors::plan(catalog,&selected)?;
@@ -83,11 +145,49 @@ impl<'a> AttentionQueryWeights<'a> {
     pub fn load_in(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, layer: usize,
         budget: usize, staging: usize, split_query_b: bool,
         arena: Option<&crate::shared::memory::weight_arena::DeviceWeightArena<'a>>) -> Result<Self> {
+        Self::load_in_with_programs(library, catalog, layer, budget, staging, split_query_b, arena, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_in_with_programs(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, layer: usize,
+        budget: usize, staging: usize, split_query_b: bool,
+        arena: Option<&crate::shared::memory::weight_arena::DeviceWeightArena<'a>>,
+        programs: Option<&'a Programs<'a>>) -> Result<Self> {
         ensure!(
             Self::device_bytes_with_split(library, catalog, layer,split_query_b)? <= budget,
             "attention query weights exceed budget"
         );
         let names = Self::names(layer)?;
+        if Self::is_exl3(catalog, layer) {
+            ensure!(
+                !split_query_b,
+                "layers.{layer}.attn.wq_b: --tp2-query-projection is not supported for V4.1 EXL3 checkpoints"
+            );
+            let programs = programs.context("V4.1 EXL3 attention query requires dense-trellis Programs")?;
+            let device = Device { library, id: library.cuda_get_device()? };
+            let tensors = NativeRtxTensors::load_in(library, catalog, &[names[4].clone()], budget, staging, arena)?;
+            let tag = ArenaTag::weights("v41/target");
+            let wq_a = v41_trellis_core::load_module_in(
+                device, catalog, &format!("layers.{layer}.attn.wq_a"), CoreSplit::Whole, 0, 1, arena, tag,
+            )?;
+            ensure!(wq_a.shape == [1280, 5120], "layers.{layer}.attn.wq_a EXL3 shape differs: {:?}", wq_a.shape);
+            let wq_b = if split_query_b {
+                None
+            } else {
+                let w = v41_trellis_core::load_module_in(
+                    device, catalog, &format!("layers.{layer}.attn.wq_b"), CoreSplit::Whole, 0, 1, arena, tag,
+                )?;
+                ensure!(w.shape == [32768, 1280], "layers.{layer}.attn.wq_b EXL3 shape differs: {:?}", w.shape);
+                Some(w)
+            };
+            return Ok(Self {
+                library,
+                layer,
+                names,
+                tensors,
+                backend: QueryWeightsBackend::Trellis { programs, wq_a, wq_b },
+                split_query_b,
+            });
+        }
         let selected:Vec<_>=names.iter().enumerate().filter(|(i,_)|!split_query_b || !matches!(i,2|3))
             .map(|(_,name)|name.clone()).collect();
         let tensors = NativeRtxTensors::load_in(library, catalog, &selected, budget, staging, arena)?;
@@ -112,20 +212,59 @@ impl<'a> AttentionQueryWeights<'a> {
             layer,
             names,
             tensors,
-            scales,
+            backend: QueryWeightsBackend::Fp8 { scales },
             split_query_b,
         })
     }
+    /// Exact workspace bytes for a wave/storage built against these weights.
+    pub fn wave_bytes(&self, capacity: u32) -> Result<usize> {
+        self.storage_bytes_with_mode(capacity, true)
+    }
+    pub fn storage_bytes(&self, unit: u32) -> Result<usize> {
+        self.storage_bytes_with_mode(unit, false)
+    }
+    fn storage_bytes_with_mode(&self, unit: u32, decode: bool) -> Result<usize> {
+        match &self.backend {
+            QueryWeightsBackend::Fp8 { .. } => {
+                AttentionQueryWave::bytes_with_mode(self.library, unit, self.split_query_b, decode)
+            }
+            QueryWeightsBackend::Trellis { programs, wq_a, wq_b } => {
+                let device = Device { library: self.library, id: self.device_id()? };
+                let mut bytes = unit as usize * ROW_BYTES.iter().enumerate()
+                    .filter(|(i, _)| *i != 4 || cfg!(test)).map(|(_, bytes)| bytes).sum::<usize>();
+                bytes += v41_trellis_core::scratch_bytes_for_weights(device, programs, wq_a, unit as usize, TrellisDType::Bf16)?;
+                if let Some(wq_b) = wq_b {
+                    bytes += v41_trellis_core::scratch_bytes_for_weights(device, programs, wq_b, unit as usize, TrellisDType::Bf16)?;
+                }
+                Ok(bytes)
+            }
+        }
+    }
     /// The buffers a decode step reads, in order (L2 prefetch): wq_a and its
-    /// packed scales, q_norm, then wq_b and its scales unless TP2 splits it.
+    /// packed scales (or trellis planes), q_norm, then wq_b unless TP2 splits it.
     pub fn decode_reads(&self) -> Vec<CuteafdDeviceBuffer> {
-        let mut scales = self.scales.iter().map(|scale| scale.buffer);
-        [self.tensors.get(&self.names[0]).ok(), scales.next(), self.tensors.get(&self.names[4]).ok(),
-            self.tensors.get(&self.names[2]).ok(), scales.next()].into_iter().flatten().collect()
+        match &self.backend {
+            QueryWeightsBackend::Fp8 { scales } => {
+                let mut scales = scales.iter().map(|scale| scale.buffer);
+                [self.tensors.get(&self.names[0]).ok(), scales.next(), self.tensors.get(&self.names[4]).ok(),
+                    self.tensors.get(&self.names[2]).ok(), scales.next()].into_iter().flatten().collect()
+            }
+            QueryWeightsBackend::Trellis { wq_a, wq_b, .. } => {
+                let mut reads = Vec::with_capacity(7);
+                reads.extend(v41_trellis_core::weights_decode_reads(wq_a));
+                if let Ok(norm) = self.tensors.get(&self.names[4]) {
+                    reads.push(norm);
+                }
+                if let Some(wq_b) = wq_b {
+                    reads.extend(v41_trellis_core::weights_decode_reads(wq_b));
+                }
+                reads
+            }
+        }
     }
     pub fn wave(&self, capacity: u32, budget: usize) -> Result<AttentionQueryWave<'_, 'a>> {
         ensure!(
-            AttentionQueryWave::device_bytes_with_split(self.library, capacity,self.split_query_b)? <= budget,
+            self.wave_bytes(capacity)? <= budget,
             "attention query wave exceeds budget"
         );
         self.on_storage(self.storage_with_mode(capacity, &[self.library.cuda_get_device()?], true)?)
@@ -143,23 +282,51 @@ impl<'a> AttentionQueryWeights<'a> {
             library: self.library,
             raw: self.library.cuda_stream_create()?,
         };
-        let kernels = MATRICES
-            .into_iter().take(if self.split_query_b {1} else {2})
-            .map(|(k, n)| if decode {
-                self.library.v41_fp8_decode_matrix_plan(unit, k, n)
-            } else {
-                self.library.v41_fp8_matrix_plan(unit, k, n)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let scratch = kernels
-            .iter()
-            .map(|k| DeviceAllocation::new(self.library, k.info().scratch_bytes as usize, Tag::workspace("v41/attention-query")))
-            .collect::<Result<Vec<_>>>()?;
+        let backend = match &self.backend {
+            QueryWeightsBackend::Fp8 { .. } => {
+                let kernels = MATRICES
+                    .into_iter().take(if self.split_query_b {1} else {2})
+                    .map(|(k, n)| if decode {
+                        self.library.v41_fp8_decode_matrix_plan(unit, k, n)
+                    } else {
+                        self.library.v41_fp8_matrix_plan(unit, k, n)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let scratch = kernels
+                    .iter()
+                    .map(|k| DeviceAllocation::new(self.library, k.info().scratch_bytes as usize, Tag::workspace("v41/attention-query")))
+                    .collect::<Result<Vec<_>>>()?;
+                let alpha = DeviceAllocation::new(self.library, 4, Tag::workspace("v41/attention-query"))?;
+                for i in 0..kernels.len() {
+                    let launched = unsafe {
+                        kernels[i].initialize_scratch(
+                            scratch[i].buffer,
+                            alpha.buffer,
+                            stream.raw,
+                        )
+                    };
+                    launched.and(unsafe { self.library.cuda_stream_synchronize(stream.raw) })?;
+                }
+                QueryStorageBackend::Fp8 { kernels, scratch, alpha }
+            }
+            QueryWeightsBackend::Trellis { programs, wq_a, wq_b } => {
+                let device = Device { library: self.library, id: self.library.cuda_get_device()? };
+                let mut projs = Vec::with_capacity(if wq_b.is_some() { 2 } else { 1 });
+                let mut scratches = Vec::with_capacity(if wq_b.is_some() { 2 } else { 1 });
+                for weights in std::iter::once(wq_a).chain(wq_b.as_ref()) {
+                    let proj = v41_trellis_core::load_projection(device, programs, weights, unit as usize, TrellisDType::Bf16)?;
+                    let scratch = v41_trellis_core::allocate_packed_scratch(
+                        device, &proj, unit as usize, Tag::workspace("v41/attention-query"),
+                    )?;
+                    projs.push(proj);
+                    scratches.push(scratch);
+                }
+                QueryStorageBackend::Trellis { projs, scratches }
+            }
+        };
         let storage = AttentionQueryStorage {
             stream,
-            kernels,
-            scratch,
-            alpha: DeviceAllocation::new(self.library, 4, Tag::workspace("v41/attention-query"))?,
+            backend,
             buffers: ROW_BYTES
                 .into_iter().enumerate()
                 .map(|(i, n)| {
@@ -170,21 +337,20 @@ impl<'a> AttentionQueryWeights<'a> {
             guard: crate::shared::memory::row_window::ScratchGuard::new(self.library, readers)?,
             unit,
         };
-        for i in 0..storage.kernels.len() {
-            let launched = unsafe {
-                storage.kernels[i].initialize_scratch(
-                    storage.scratch[i].buffer,
-                    storage.alpha.buffer,
-                    storage.stream.raw,
-                )
-            };
-            launched.and(unsafe { self.library.cuda_stream_synchronize(storage.stream.raw) })?;
-        }
         Ok(std::rc::Rc::new(storage))
     }
     /// A slot's query over shared `storage` (one per GPU for prefill slots).
     pub fn on_storage(&self, storage: std::rc::Rc<AttentionQueryStorage<'a>>) -> Result<AttentionQueryWave<'_, 'a>> {
-        ensure!(storage.kernels.len() == self.scales.len(), "attention query storage plans differ from the weights");
+        let compatible = match (&storage.backend, &self.backend) {
+            (QueryStorageBackend::Fp8 { kernels, .. }, QueryWeightsBackend::Fp8 { scales }) => {
+                kernels.len() == scales.len()
+            }
+            (QueryStorageBackend::Trellis { projs, .. }, QueryWeightsBackend::Trellis { wq_b, .. }) => {
+                projs.len() == if wq_b.is_some() { 2 } else { 1 }
+            }
+            _ => false,
+        };
+        ensure!(compatible, "attention query storage plans differ from the weights");
         let value = AttentionQueryWave {
             position_staging: HostAllocation::new(self.library, storage.unit as usize * 8, Tag::staging("v41/attention-query"))?,
             norm: self.library.v41_attention_ops()?,
@@ -199,7 +365,7 @@ impl<'a> AttentionQueryWeights<'a> {
             storage,
         };
         ensure!(
-            value.b(0).device_id == self.tensors.get(&self.names[0])?.device_id,
+            value.b(0).device_id == self.device_id()?,
             "query weight device differs"
         );
         Ok(value)
@@ -259,11 +425,21 @@ impl AttentionQueryOutput<'_> {
 /// [`AttentionQueryWave::release_scratch`] after the hook's join, and an
 /// `acquire` before every write. The GEMM plans' scratch and alpha are plain
 /// scratch, ordered by this stream. Prefill slots share one per GPU.
+enum QueryStorageBackend<'a> {
+    Fp8 {
+        kernels: Vec<V41Fp8Plan<'a>>,
+        scratch: Vec<DeviceAllocation<'a>>,
+        alpha: DeviceAllocation<'a>,
+    },
+    Trellis {
+        projs: Vec<Projection<'a>>,
+        scratches: Vec<ProjectionScratch<'a>>,
+    },
+}
+
 pub struct AttentionQueryStorage<'a> {
     stream: LoadStream<'a>,
-    kernels: Vec<V41Fp8Plan<'a>>,
-    scratch: Vec<DeviceAllocation<'a>>,
-    alpha: DeviceAllocation<'a>,
+    backend: QueryStorageBackend<'a>,
     buffers: Vec<Option<DeviceAllocation<'a>>>,
     /// Orders every write of the outputs after the previous unit's joined
     /// readers (`ScratchGuard`).
@@ -307,10 +483,28 @@ impl<'w, 'a> AttentionQueryWave<'w, 'a> {
         self.tokens.clear();
         ensure!(
             std::ptr::eq(self.storage.stream.library, weights.library)
-                && self.storage.kernels.len()==weights.scales.len()
-                && weights.tensors.get(&weights.names[0])?.device_id == self.b(0).device_id,
+                && weights.device_id()? == self.b(0).device_id,
             "attention rebound weight library or device differs"
         );
+        match (&self.storage.backend, &self.weights.backend, &weights.backend) {
+            (
+                QueryStorageBackend::Fp8 { kernels, .. },
+                QueryWeightsBackend::Fp8 { .. },
+                QueryWeightsBackend::Fp8 { scales },
+            ) => ensure!(kernels.len() == scales.len(), "attention rebound weight split differs"),
+            (
+                QueryStorageBackend::Trellis { projs, .. },
+                QueryWeightsBackend::Trellis { wq_a: old_a, wq_b: old_b, .. },
+                QueryWeightsBackend::Trellis { wq_a, wq_b, .. },
+            ) => {
+                ensure!(projs.len() == if wq_b.is_some() { 2 } else { 1 }, "attention rebound trellis split differs");
+                v41_trellis_core::ensure_compatible_weights(old_a, wq_a, "attention wq_a")?;
+                if let (Some(a), Some(b)) = (old_b, wq_b) {
+                    v41_trellis_core::ensure_compatible_weights(a, b, "attention wq_b")?;
+                }
+            }
+            _ => anyhow::bail!("attention rebound weight format differs from storage"),
+        }
         if !crate::shared::memory::chain::active() { self.storage.stream.require_complete()?; }
         self.weights = weights;
         Ok(())
@@ -392,16 +586,37 @@ impl AttentionQueryWave<'_, '_> {
                 self.weights.layer as u32,
                 self.storage.stream.raw,
             )?;
-            self.storage.kernels[0].launch(
-                self.b(0),
-                self.weights.tensors.get(&self.weights.names[0])?,
-                self.weights.scales[0].buffer,
-                self.storage.scratch[0].buffer,
-                self.storage.alpha.buffer,
-                self.b(1),
-                rows,
-                self.storage.stream.raw,
-            )?;
+            match (&self.storage.backend, &self.weights.backend) {
+                (
+                    QueryStorageBackend::Fp8 { kernels, scratch, alpha },
+                    QueryWeightsBackend::Fp8 { scales },
+                ) => {
+                    kernels[0].launch(
+                        self.b(0),
+                        self.weights.tensors.get(&self.weights.names[0])?,
+                        scales[0].buffer,
+                        scratch[0].buffer,
+                        alpha.buffer,
+                        self.b(1),
+                        rows,
+                        self.storage.stream.raw,
+                    )?;
+                }
+                (
+                    QueryStorageBackend::Trellis { projs, scratches },
+                    QueryWeightsBackend::Trellis { wq_a, .. },
+                ) => {
+                    projs[0].local(
+                        rows as usize,
+                        self.b(0),
+                        wq_a,
+                        &scratches[0],
+                        self.b(1),
+                        self.storage.stream.raw,
+                    )?;
+                }
+                _ => anyhow::bail!("attention query storage and weight backends differ"),
+            }
             self.norm.norm(
                 self.b(1),
                 self.weights.tensors.get(&self.weights.names[4])?,
@@ -418,16 +633,37 @@ impl AttentionQueryWave<'_, '_> {
         ensure!(!self.weights.split_query_b,"split query-B weights require TP2 execution");
         unsafe {
             self.enqueue_rank(rows)?;
-            self.storage.kernels[1].launch(
-                self.b(2),
-                self.weights.tensors.get(&self.weights.names[2])?,
-                self.weights.scales[1].buffer,
-                self.storage.scratch[1].buffer,
-                self.storage.alpha.buffer,
-                self.b(3),
-                rows,
-                self.storage.stream.raw,
-            )?;
+            match (&self.storage.backend, &self.weights.backend) {
+                (
+                    QueryStorageBackend::Fp8 { kernels, scratch, alpha },
+                    QueryWeightsBackend::Fp8 { scales },
+                ) => {
+                    kernels[1].launch(
+                        self.b(2),
+                        self.weights.tensors.get(&self.weights.names[2])?,
+                        scales[1].buffer,
+                        scratch[1].buffer,
+                        alpha.buffer,
+                        self.b(3),
+                        rows,
+                        self.storage.stream.raw,
+                    )?;
+                }
+                (
+                    QueryStorageBackend::Trellis { projs, scratches },
+                    QueryWeightsBackend::Trellis { wq_b: Some(wq_b), .. },
+                ) => {
+                    projs[1].local(
+                        rows as usize,
+                        self.b(2),
+                        wq_b,
+                        &scratches[1],
+                        self.b(3),
+                        self.storage.stream.raw,
+                    )?;
+                }
+                _ => anyhow::bail!("attention query-B storage and weight backends differ"),
+            }
             // Preserve the pre-RoPE tensor only for numerical trace fixtures.
             // Serving rotates the completed projection in place, saving one
             // 64-head BF16 buffer per lane without changing the kernel math.
@@ -740,7 +976,10 @@ impl AttentionQueryWave<'_, '_> {
             #[cfg(test)]
             projected: b(4),
             #[cfg(test)]
-            qb_scratch: self.storage.scratch.get(1).map(|scratch|scratch.buffer),
+            qb_scratch: match &self.storage.backend {
+                QueryStorageBackend::Fp8 { scratch, .. } => scratch.get(1).map(|scratch| scratch.buffer),
+                QueryStorageBackend::Trellis { .. } => None,
+            },
             rotated: b(3),
             positions: b(5),
             frequencies: b(6),
@@ -799,9 +1038,9 @@ mod tp2_tests {
             let split_weights=device.own(||AttentionQueryWeights::load_with_split(&library,&catalog,layer,
                 AttentionQueryWeights::device_bytes_with_split(&library,&catalog,layer,true)?,1<<20,true))?;
             assert!(split_weights.tensors.get(&split_weights.names[2]).is_err());
-            assert_eq!(split_weights.scales.len(),1);
+            assert!(matches!(&split_weights.backend, QueryWeightsBackend::Fp8 { scales } if scales.len() == 1));
             let mut query=device.own(||split_weights.wave(capacity,usize::MAX))?;
-            assert_eq!(query.storage.scratch.len(),1);
+            assert!(matches!(&query.storage.backend, QueryStorageBackend::Fp8 { scratch, .. } if scratch.len() == 1));
             assert!(query.rebind(&weights).is_err());
             let halves=[vec![Weights::load(devices[0],&catalog,layer,Kind::QueryB,0,
                 Weights::load_peak_device_bytes(Kind::QueryB))?],
@@ -863,7 +1102,20 @@ mod tp2_tests {
 impl AttentionQueryWeights<'_> {
     pub fn visit(&self, prefix: &str, f: &mut dyn FnMut(String, cuteafd_ffi::CuteafdDeviceBuffer)) {
         self.tensors.visit(prefix, f);
-        for (i, s) in self.scales.iter().enumerate() { f(format!("{prefix}packed_scale{i}"), s.buffer); }
+        match &self.backend {
+            QueryWeightsBackend::Fp8 { scales } => {
+                for (i, s) in scales.iter().enumerate() { f(format!("{prefix}packed_scale{i}"), s.buffer); }
+            }
+            QueryWeightsBackend::Trellis { wq_a, wq_b, .. } => {
+                for (name, w) in [("wq_a", Some(wq_a)), ("wq_b", wq_b.as_ref())] {
+                    if let Some(w) = w {
+                        f(format!("{prefix}{name}.trellis"), w.payload.buffer);
+                        f(format!("{prefix}{name}.suh"), w.suh.buffer);
+                        f(format!("{prefix}{name}.svh"), w.svh.buffer);
+                    }
+                }
+            }
+        }
     }
 }
 

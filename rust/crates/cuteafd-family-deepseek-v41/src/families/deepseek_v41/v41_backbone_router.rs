@@ -175,7 +175,7 @@ impl<'a> BackboneRouterWeights<'a> {
         Ok(Self {
             library,
             layer,
-            nvfp4: catalog.nvfp4().is_some(),
+            nvfp4: catalog.nvfp4().is_some() || super::v41_trellis_core::has_exl3_core(catalog),
             tensors: NativeRtxTensors::load_in(
                 library, catalog, &Self::names(layer)?, budget, staging, arena,
             )?,

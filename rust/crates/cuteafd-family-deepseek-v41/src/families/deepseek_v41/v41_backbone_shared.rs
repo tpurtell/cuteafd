@@ -8,8 +8,14 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_shared_ffn::{SharedFfn, SharedFfnStorage};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
+use crate::families::deepseek_v41::v41_trellis_core;
+use crate::shared::dense_trellis::CoreWeights;
+use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
+use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -48,6 +54,29 @@ impl<'a> BackboneSharedStorage<'a> {
             result: DeviceAllocation::new(library, result, Tag::workspace("v41/backbone-shared"))?, rows, unit,
         }))
     }
+    pub fn new_for(weights: &BackboneSharedWeights<'a>, rows: u32, unit: u32) -> Result<Rc<Self>> {
+        ensure!(unit > 0 && unit <= 4096 && unit <= rows
+            && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
+            "invalid shared expert storage rows/unit");
+        let library = weights.library;
+        let [input, result] = Self::plane_sizes(rows);
+        let inner = match &weights.backend {
+            BackboneSharedBackend::Fp8 { .. } => SharedFfnStorage::new(library, unit)?,
+            BackboneSharedBackend::Trellis { programs, weights } => SharedFfnStorage::new_trellis(
+                library,
+                programs,
+                [&weights[0], &weights[1], &weights[2]],
+                unit,
+                Tag::workspace("v41/shared-ffn"),
+            )?,
+        };
+        Ok(Rc::new(Self {
+            stream: LoadStream { library, raw: library.cuda_stream_create()? },
+            inner,
+            input: DeviceAllocation::new(library, input, Tag::workspace("v41/backbone-shared"))?,
+            result: DeviceAllocation::new(library, result, Tag::workspace("v41/backbone-shared"))?, rows, unit,
+        }))
+    }
 }
 impl Drop for BackboneSharedStorage<'_> {
     fn drop(&mut self) {
@@ -58,18 +87,41 @@ impl Drop for BackboneSharedStorage<'_> {
     }
 }
 
+enum BackboneSharedBackend<'a> {
+    Fp8 {
+        tensors: NativeRtxTensors<'a>,
+        scales: Vec<DeviceAllocation<'a>>,
+    },
+    Trellis {
+        programs: &'a Programs<'a>,
+        weights: [CoreWeights<'a>; 3],
+    },
+}
+
 pub struct BackboneSharedWeights<'a> {
     library: &'a NativeLibrary,
     layer: usize,
-    tensors: NativeRtxTensors<'a>,
-    scales: Vec<DeviceAllocation<'a>>,
+    backend: BackboneSharedBackend<'a>,
 }
 impl<'a> BackboneSharedWeights<'a> {
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
-        self.tensors.inventory(inventory)?;
-        let names = Self::names(self.layer)?;
-        for (index, scales) in self.scales.iter().enumerate() {
-            scales.inventory(inventory, &super::weight_layout::packed_scale_name(&names[index * 2]))?;
+        match &self.backend {
+            BackboneSharedBackend::Fp8 { tensors, scales } => {
+                tensors.inventory(inventory)?;
+                let names = Self::names(self.layer)?;
+                for (index, scales) in scales.iter().enumerate() {
+                    scales.inventory(inventory, &super::weight_layout::packed_scale_name(&names[index * 2]))?;
+                }
+            }
+            BackboneSharedBackend::Trellis { weights, .. } => {
+                for (name, w) in ["w1", "w3", "w2"].into_iter().zip(weights) {
+                    v41_trellis_core::weights_inventory(
+                        w,
+                        &format!("layers.{}.ffn.shared_experts.{name}", self.layer),
+                        inventory,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -82,11 +134,31 @@ impl<'a> BackboneSharedWeights<'a> {
             })
             .collect())
     }
+    fn is_exl3(catalog: &OfficialV41Catalog, layer: usize) -> bool {
+        v41_trellis_core::has_module(catalog, &format!("layers.{layer}.ffn.shared_experts.w1"))
+    }
     pub fn device_bytes(
         library: &NativeLibrary,
         catalog: &OfficialV41Catalog,
         layer: usize,
     ) -> Result<usize> {
+        ensure!(layer < 40, "invalid backbone shared FFN layer");
+        if Self::is_exl3(catalog, layer) {
+            let mut total = 0usize;
+            for name in ["w1", "w3", "w2"] {
+                let split = if name == "w2" { CoreSplit::Input } else { CoreSplit::Output };
+                total = total
+                    .checked_add(v41_trellis_core::module_bytes_from_catalog(
+                        catalog,
+                        &format!("layers.{layer}.ffn.shared_experts.{name}"),
+                        split,
+                        0,
+                        1,
+                    )?)
+                    .context("EXL3 shared expert weight budget overflow")?;
+            }
+            return Ok(total);
+        }
         Ok(NativeRtxTensors::plan(catalog, &Self::names(layer)?)?
             + (2 * library
                 .v41_fp8_matrix_info(1, 5120, 2304)?
@@ -107,10 +179,39 @@ impl<'a> BackboneSharedWeights<'a> {
     }
     pub fn load_in(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, layer: usize,
         budget: usize, staging: usize, arena: Option<&crate::shared::memory::weight_arena::DeviceWeightArena<'a>>) -> Result<Self> {
+        Self::load_in_with_programs(library, catalog, layer, budget, staging, arena, None)
+    }
+    pub fn load_in_with_programs(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, layer: usize,
+        budget: usize, staging: usize, arena: Option<&crate::shared::memory::weight_arena::DeviceWeightArena<'a>>,
+        programs: Option<&'a Programs<'a>>) -> Result<Self> {
         ensure!(
             Self::device_bytes(library, catalog, layer)? <= budget,
             "backbone shared weights exceed budget"
         );
+        if Self::is_exl3(catalog, layer) {
+            let programs = programs.context("V4.1 EXL3 backbone shared experts require dense-trellis Programs")?;
+            let device = Device { library, id: library.cuda_get_device()? };
+            let tag = ArenaTag::weights("v41/target");
+            let w1 = v41_trellis_core::load_module_in(
+                device, catalog, &format!("layers.{layer}.ffn.shared_experts.w1"), CoreSplit::Output, 0, 1, arena, tag,
+            )?;
+            let w3 = v41_trellis_core::load_module_in(
+                device, catalog, &format!("layers.{layer}.ffn.shared_experts.w3"), CoreSplit::Output, 0, 1, arena, tag,
+            )?;
+            // TP1 w2 uses `side = Output` (`side_for_split(Input, 1) == Output`).
+            let w2 = v41_trellis_core::load_module_in(
+                device, catalog, &format!("layers.{layer}.ffn.shared_experts.w2"), CoreSplit::Input, 0, 1, arena, tag,
+            )?;
+            ensure!(
+                w1.shape == [2304, 5120] && w3.shape == [2304, 5120] && w2.shape == [5120, 2304],
+                "layers.{layer}.ffn.shared_experts EXL3 shapes differ"
+            );
+            return Ok(Self {
+                library,
+                layer,
+                backend: BackboneSharedBackend::Trellis { programs, weights: [w1, w3, w2] },
+            });
+        }
         let names = Self::names(layer)?;
         let tensors = NativeRtxTensors::load_in(library, catalog, &names, budget, staging, arena)?;
         let mut scales = Vec::with_capacity(3);
@@ -140,32 +241,60 @@ impl<'a> BackboneSharedWeights<'a> {
         Ok(Self {
             library,
             layer,
-            tensors,
-            scales,
+            backend: BackboneSharedBackend::Fp8 { tensors, scales },
         })
     }
+    pub fn storage_bytes(&self, rows: u32, unit: u32) -> Result<usize> {
+        ensure!(unit > 0 && unit <= 4096 && unit <= rows
+            && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
+            "invalid shared expert storage rows/unit");
+        let inner = match &self.backend {
+            BackboneSharedBackend::Fp8 { .. } => SharedFfnStorage::storage_bytes(self.library, unit)?,
+            BackboneSharedBackend::Trellis { programs, weights } => SharedFfnStorage::trellis_storage_bytes(
+                self.library, programs, [&weights[0], &weights[1], &weights[2]], unit,
+            )?,
+        };
+        Ok(inner + BackboneSharedStorage::plane_sizes(rows).into_iter().sum::<usize>())
+    }
+    pub fn wave_bytes(&self, capacity: u32) -> Result<usize> {
+        self.storage_bytes(capacity, capacity)
+    }
     /// The buffers a decode step reads, in order (L2 prefetch): w1, w3 (gate
-    /// and up) and w2 (down), each followed by its packed scales.
+    /// and up) and w2 (down), each followed by its packed scales or trellis planes.
     pub fn decode_reads(&self) -> Vec<CuteafdDeviceBuffer> {
-        ["w1", "w3", "w2"].into_iter().zip(&self.scales).flat_map(|(name, scales)| [
-            self.tensors.get(&format!("layers.{}.ffn.shared_experts.{name}.weight", self.layer)).ok(),
-            Some(scales.buffer),
-        ]).flatten().collect()
+        match &self.backend {
+            BackboneSharedBackend::Fp8 { tensors, scales } => {
+                ["w1", "w3", "w2"].into_iter().zip(scales).flat_map(|(name, scales)| [
+                    tensors.get(&format!("layers.{}.ffn.shared_experts.{name}.weight", self.layer)).ok(),
+                    Some(scales.buffer),
+                ]).flatten().collect()
+            }
+            BackboneSharedBackend::Trellis { weights, .. } => {
+                weights.iter().flat_map(v41_trellis_core::weights_decode_reads).collect()
+            }
+        }
     }
     pub fn wave(&self, capacity: u32, budget: usize) -> Result<BackboneSharedWave<'_, 'a>> {
         ensure!(
-            BackboneSharedWave::device_bytes(self.library, capacity)? <= budget,
+            self.wave_bytes(capacity)? <= budget,
             "backbone shared wave exceeds budget"
         );
-        self.on_storage(BackboneSharedStorage::new(self.library, capacity, capacity)?)
+        self.on_storage(BackboneSharedStorage::new_for(self, capacity, capacity)?)
     }
     pub fn on_storage(&self, storage: Rc<BackboneSharedStorage<'a>>) -> Result<BackboneSharedWave<'_, 'a>> {
         ensure!(std::ptr::eq(storage.stream.library, self.library)
             && storage.input.buffer.device_id == self.library.cuda_get_device()?, "shared expert storage device/library differs");
         let capacity = storage.unit;
+        let inner = match &self.backend {
+            BackboneSharedBackend::Fp8 { tensors, scales } => SharedFfn::on_storage(
+                self.library, tensors, &format!("layers.{}.ffn.shared_experts", self.layer), scales, storage.inner.clone(),
+            )?,
+            BackboneSharedBackend::Trellis { weights, .. } => SharedFfn::on_storage_trellis(
+                [&weights[0], &weights[1], &weights[2]], storage.inner.clone(),
+            )?,
+        };
         Ok(BackboneSharedWave {
-            inner: SharedFfn::on_storage(self.library, &self.tensors,
-                &format!("layers.{}.ffn.shared_experts", self.layer), &self.scales, storage.inner.clone())?,
+            inner,
             #[cfg(test)]
             private_stream: if PRIVATE_STREAM.with(|flag| flag.get()) {
                 Some(LoadStream { library: self.library, raw: self.library.cuda_stream_create()? })
@@ -223,14 +352,19 @@ impl<'w, 'a> BackboneSharedWave<'w, 'a> {
         // Chained shared work is ordered before the reduction that consumes it;
         // later enqueues with the new weights follow it on this stream.
         if !crate::shared::memory::chain::active() { self.stream().require_complete()?; }
-        // LayerGraphs retains the full owner, including packed scales, for
-        // every cached graph. Only this drained stream consumes the workspace.
-        unsafe {
-            self.inner.rebind(
-                &weights.tensors,
-                &format!("layers.{}.ffn.shared_experts", weights.layer),
-                &weights.scales,
-            )?;
+        // LayerGraphs retains the full owner, including packed scales or trellis planes,
+        // for every cached graph. Only this drained stream consumes the workspace.
+        match &weights.backend {
+            BackboneSharedBackend::Fp8 { tensors, scales } => unsafe {
+                self.inner.rebind(
+                    tensors,
+                    &format!("layers.{}.ffn.shared_experts", weights.layer),
+                    scales,
+                )?;
+            },
+            BackboneSharedBackend::Trellis { weights: w, .. } => unsafe {
+                self.inner.rebind_trellis([&w[0], &w[1], &w[2]])?;
+            },
         }
         self.weights = weights;
         self.layer = weights.layer;
@@ -499,8 +633,19 @@ impl Drop for BackboneSharedWave<'_, '_> {
 #[cfg(test)]
 impl BackboneSharedWeights<'_> {
     pub fn visit(&self, prefix: &str, f: &mut dyn FnMut(String, cuteafd_ffi::CuteafdDeviceBuffer)) {
-        self.tensors.visit(prefix, f);
-        for (i, s) in self.scales.iter().enumerate() { f(format!("{prefix}packed_scale{i}"), s.buffer); }
+        match &self.backend {
+            BackboneSharedBackend::Fp8 { tensors, scales } => {
+                tensors.visit(prefix, f);
+                for (i, s) in scales.iter().enumerate() { f(format!("{prefix}packed_scale{i}"), s.buffer); }
+            }
+            BackboneSharedBackend::Trellis { weights, .. } => {
+                for (name, w) in ["w1", "w3", "w2"].into_iter().zip(weights) {
+                    f(format!("{prefix}{name}.trellis"), w.payload.buffer);
+                    f(format!("{prefix}{name}.suh"), w.suh.buffer);
+                    f(format!("{prefix}{name}.svh"), w.svh.buffer);
+                }
+            }
+        }
     }
 }
 

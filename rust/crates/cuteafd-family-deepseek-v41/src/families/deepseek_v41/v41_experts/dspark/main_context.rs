@@ -2,6 +2,7 @@
 use crate::shared::decode_graph::{fatal_drain, BindingGraphs};
 use super::{DsparkProjection, DsparkWeights, ProjectionKind};
 use crate::families::deepseek_v41::v41_dspark_cache::{DsparkWindow, WindowChunk, WindowWrite};
+use crate::families::deepseek_v41::v41_trellis_core::DsparkDenseTrellisWeights;
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use anyhow::{ensure, Context, Result};
@@ -79,6 +80,90 @@ impl<'library> DsparkWeights<'library> {
             pending_writes: None,
             commit_descriptors: [DeviceAllocation::new(library, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, Tag::drafter_workspace("v41/draft-context"))?, DeviceAllocation::new(library, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, Tag::drafter_workspace("v41/draft-context"))?, DeviceAllocation::new(library, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, Tag::drafter_workspace("v41/draft-context"))?],
             commit_staging: HostAllocation::new(library, capacity as usize*8 + 3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, Tag::staging("v41/draft-context"))?,
+        })
+    }
+}
+impl<'weights, 'library> DsparkMainContext<'weights, 'library> {
+    pub fn trellis_additional_bytes(
+        library: &NativeLibrary,
+        trellis: &DsparkDenseTrellisWeights<'_>,
+        capacity: u32,
+    ) -> Result<usize> {
+        ensure!((1..=4096).contains(&capacity), "invalid main context capacity");
+        let mut kv_bytes = 0usize;
+        for stage in 0..3 {
+            kv_bytes = kv_bytes
+                .checked_add(DsparkProjection::trellis_device_bytes(
+                    library, trellis, ProjectionKind::Kv(stage), capacity, true,
+                )?)
+                .context("EXL3 main context KV storage overflow")?;
+        }
+        Ok(3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES
+            + capacity as usize * (10240 + 256 + 8 + 3 * 1024)
+            + kv_bytes)
+    }
+
+    pub fn trellis_device_bytes(
+        library: &NativeLibrary,
+        trellis: &DsparkDenseTrellisWeights<'_>,
+        capacity: u32,
+    ) -> Result<usize> {
+        Self::trellis_additional_bytes(library, trellis, capacity)?
+            .checked_add(DsparkProjection::trellis_device_bytes(
+                library, trellis, ProjectionKind::Main, capacity, false,
+            )?)
+            .context("EXL3 main context storage overflow")
+    }
+
+    pub fn new_trellis(
+        weights: &'weights DsparkWeights<'library>,
+        trellis: &'weights DsparkDenseTrellisWeights<'library>,
+        capacity: u32,
+        budget: usize,
+    ) -> Result<Self> {
+        let library = weights.library;
+        ensure!(
+            Self::trellis_device_bytes(library, trellis, capacity)? <= budget,
+            "EXL3 dSpark main context exceeds budget"
+        );
+        let normalized = DeviceAllocation::new(library, capacity as usize * 10240, Tag::drafter_workspace("v41/draft-context"))?;
+        let main_budget = DsparkProjection::trellis_device_bytes(library, trellis, ProjectionKind::Main, capacity, false)?;
+        // SAFETY: `normalized` lives inside `Self` and outlives the `kv` projections; `main` owns its input.
+        let main = unsafe { DsparkProjection::new_trellis(weights, trellis, ProjectionKind::Main, capacity, None, main_budget)? };
+        let kv = |stage| -> Result<_> {
+            let b = DsparkProjection::trellis_device_bytes(library, trellis, ProjectionKind::Kv(stage), capacity, true)?;
+            unsafe { DsparkProjection::new_trellis(weights, trellis, ProjectionKind::Kv(stage), capacity, Some(normalized.buffer), b) }
+        };
+        Ok(Self {
+            timing: crate::shared::draft::timing::DraftTiming::from_env(library, "v41-context")?,
+            stream: LoadStream { library, raw: library.cuda_stream_create()? },
+            main,
+            kv: [kv(0)?, kv(1)?, kv(2)?],
+            ops: library.v41_attention_ops()?,
+            main_norm: weights.tensor("mtp.0.main_norm.weight")?,
+            kv_norm: [
+                weights.tensor("mtp.0.attn.kv_norm.weight")?,
+                weights.tensor("mtp.1.attn.kv_norm.weight")?,
+                weights.tensor("mtp.2.attn.kv_norm.weight")?,
+            ],
+            normalized,
+            positions: DeviceAllocation::new(library, capacity as usize * 8, Tag::drafter_workspace("v41/draft-context"))?,
+            frequencies: DeviceAllocation::new(library, capacity as usize * 256, Tag::drafter_workspace("v41/draft-context"))?,
+            rotated: [
+                DeviceAllocation::new(library, capacity as usize * 1024, Tag::drafter_workspace("v41/draft-context"))?,
+                DeviceAllocation::new(library, capacity as usize * 1024, Tag::drafter_workspace("v41/draft-context"))?,
+                DeviceAllocation::new(library, capacity as usize * 1024, Tag::drafter_workspace("v41/draft-context"))?,
+            ],
+            capacity,
+            graph: BindingGraphs::new(library, "dspark_main_context")?,
+            ready: None,
+            pending_writes: None,
+            commit_descriptors: [
+                DeviceAllocation::new(library, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, Tag::drafter_workspace("v41/draft-context"))?,
+                DeviceAllocation::new(library, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, Tag::drafter_workspace("v41/draft-context"))?,
+                DeviceAllocation::new(library, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, Tag::drafter_workspace("v41/draft-context"))?,
+            ],
+            commit_staging: HostAllocation::new(library, capacity as usize * 8 + 3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, Tag::staging("v41/draft-context"))?,
         })
     }
 }
