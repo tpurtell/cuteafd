@@ -440,7 +440,7 @@ def seed_checkpoint_metadata(hf):
         (root / "refs/main").write_text("fixture")
         if "EXL3" in name or (config.get("quantization_config") or {}).get("quant_method") == "exl3":
             ernie = config.get("model_type") == "ernie5_5_moe"
-            codebook = ("mul1" if (config.get("model_type") in ("hy_v4_flash", "hy_v4_vl") or "MUL1" in name or ernie)
+            codebook = ("mul1" if (config.get("model_type") in ("hy_v4_flash", "hy_v4_vl", "deepseek_v41") or "MUL1" in name or ernie)
                         else "fitq" if "FITQ" in name else "mcg")
             if ernie:
                 seed_exl3_index(hf, name, revision="fixture", codebook=codebook,

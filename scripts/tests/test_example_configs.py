@@ -83,6 +83,8 @@ CHECKPOINTS = {
     "deepseek-ai/DeepSeek-V4.1-Flash": {"model_type": "deepseek_v41"},
     "deepseek-ai/DeepSeek-V4.1-Flash-1017": {"model_type": "deepseek_v41"},
     "deepseek-ai/DeepSeek-V4.1-Flash-1214": {"model_type": "deepseek_v41"},
+    **{f"Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-{size}": {"model_type": "deepseek_v41", "quantization_config": {
+        "quant_method": "exl3"}} for size in ("v3-2.9bpw", "2xRTX-PRO-6000")},
     "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE": {"model_type": "deepseek_v41"},
     "nvidia/DeepSeek-V4.1-Flash-NVFP4": {"model_type": "deepseek_v41",
                                          "quantization_config": {"moe_quant_algo": "NVFP4"}},
@@ -320,7 +322,7 @@ LOCAL_PLAN = {**SPARK_PLAN, "spark_ranks": 0, "encoder": {"kind": {"kind": "off"
 def test_one_starting_config_per_release_card() -> None:
     names = {p.name for p in starting_configs()}
     expected = {f"{model}-{profile}.config" for model in (
-        "deepseek-v41-mxfp4", "v41-flash-strided", "v41-flash-1214", "deepseek-v4-flash-mxfp4", "deepseek-v4-pro-exl3",
+        "deepseek-v41-mxfp4", "v41-flash-strided", "v41-flash-1214", "v41-flash-1214-exl3", "deepseek-v4-flash-mxfp4", "deepseek-v4-pro-exl3",
         "glm53-flash-fp8",
         "mimo-v26-flash-mxfp4", "mimo-v26-pro-mxfp4") for profile in ("min", "max")}
     # Qwen fits one RTX: the 2x RTX column is n/a, so only min exists.

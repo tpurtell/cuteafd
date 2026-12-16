@@ -35,6 +35,7 @@ Cards and quality findings are in the main README and each family doc.
 | DeepSeek V4.1 Flash · MXFP4, release-only NVFP4/NVFP4 replies | - | [2 RTX + 6 Spark](deepseek-v41-mxfp4-max-nvfp4-reply.config) | `dspark` | `auto` |
 | DeepSeek V4.1 Flash · StridedPLE (byte-identical FP8 Engram) | [1 RTX + 3 Spark](v41-flash-strided-min.config) | [2 RTX + 6 Spark](v41-flash-strided-max.config) | `dspark` | `auto` |
 | DeepSeek V4.1 Flash 1214 · MXFP4 (official, `ENGRAM_PLACEMENT=auto`: `local` / `mmap classic` on min, `spark` on max) | [1 RTX + 3 Spark](v41-flash-1214-min.config) | [2 RTX + 6 Spark](v41-flash-1214-max.config) | `dspark` | `auto` |
+| DeepSeek V4.1 Flash 1214 · EXL3 (Mia-AiLab; also needs the official 1214 checkpoint for the Engram tables) | [1 RTX + 2 Spark](v41-flash-1214-exl3-min.config) | [2 RTX, 0 Spark](v41-flash-1214-exl3-max.config) | `dspark` | `auto` |
 | [DeepSeek V4 Flash · MXFP4](../../docs/models/deepseek_v4.md) | [1 RTX + 2 Spark](deepseek-v4-flash-mxfp4-min.config) | [2 RTX + 4 Spark](deepseek-v4-flash-mxfp4-max.config) | `dspark` | `auto` |
 | [DeepSeek V4 Pro · EXL3 K2](../../docs/models/deepseek_v4.md) | [1 RTX + 4 Spark](deepseek-v4-pro-exl3-min.config) | [2 RTX + 6 Spark](deepseek-v4-pro-exl3-max.config) | `dspark` | `auto` |
 | [GLM 5.3 Flash · FP8](../../docs/models/glm5_flash.md) | [1 RTX + 4 Spark](glm53-flash-fp8-min.config) | [2 RTX + 4 Spark](glm53-flash-fp8-max.config) | `dflash2` `incoai/GLM-5.3-Flash-DFlash2` | `auto` |

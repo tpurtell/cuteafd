@@ -45,6 +45,8 @@ Official 1214 MXFP4 (fit-driven `ENGRAM_PLACEMENT=auto`: `local` / `mmap classic
 on min, `spark` on max; host-budget-driven `HOST_CACHE_PLACEMENT=auto`):
 [min](../../examples/configs/v41-flash-1214-min.config) ·
 [max](../../examples/configs/v41-flash-1214-max.config).
+Full EXL3 quants of 1214: [min](../../examples/configs/v41-flash-1214-exl3-min.config) ·
+[max](../../examples/configs/v41-flash-1214-exl3-max.config); see [EXL3 memory](#exl3-memory).
 Byte-identical StridedPLE storage: [min](../../examples/configs/v41-flash-strided-min.config) · [max](../../examples/configs/v41-flash-strided-max.config).
 Its U8 rows contain 256 FP8 weight bytes followed by eight UE8M0 scale bytes.
 Three row-range parts per layer form one shared mapped row space;
@@ -169,6 +171,29 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
 | `ENGRAM_PLACEMENT` | `auto` (fit-driven `spark` across all `SPARK_COUNT > 0` topologies with `264 B/row` FP8 / StridedPLE Engram tables when un-preloaded, Spark leftovers fit, and all Spark peers share one coordinator RDMA endpoint; silent on verified `1× RTX PRO 6000 96 GB + 4× Spark` FP8 / StridedPLE, emits `[UNQUALIFIED_WORK]` on other feasible cells; `local` when Spark RAM is insufficient, peers split across coordinator RDMA endpoints, or on unsupported ABI) | Engram table placement (`auto`, `local`, `spark`). `remote-arena/kv` (`HOST_CACHE_PLACEMENT=spark`) is reserved before `remote-arena/engram`, while `HOST_CACHE_PLACEMENT=auto` protects an otherwise-fitting `ENGRAM_PLACEMENT=auto` from starvation. `auto` suppresses `MAPPED_SCALE_PRELOAD_GIB` to `0` on Spark offload and falls back cleanly to mapped-only `local` (`preloaded_bytes=0`) after confirmed all-rank cleanup on startup decline; explicit `spark` refuses `ENGRAM_WARM=on`, `SPARK_COUNT=0`, nonzero `MAPPED_SCALE_PRELOAD_GIB`, and multi-endpoint coordinator RDMA fabrics. |
 | `HOST_CACHE_PLACEMENT` | `auto` (prefers coordinator-local pinned RAM whenever host admission fits `HOST_CACHE_BYTES` — local pinned RAM needs no network/RDMA traffic while matching Spark restore bandwidth, and Spark KV restores are not yet proven stall-free: earlier `1×6` runs restored 5 MiB at `21–23 GB/s`, while `#17665` observed a 124 ms stall on a 25 MiB `2×6` transfer, tracked separately; promotes to Spark `remote-arena/kv` when host admission cannot fit the quota locally, Spark attic fits after protecting `ENGRAM_PLACEMENT=auto`, all Spark peers share one coordinator RDMA endpoint, and every GPU passes `GpuLandingProbe::usable()`, emitting `[UNQUALIFIED_WORK]` `area="host_cache_placement"`) | Prefix-cache host tier placement (`auto`, `local`, `spark`). Explicit `local`/`spark` and `auto -> local` keep 2 device staging marks; `auto -> spark` reserves the full host-off device mark count (at least 2) so on live Spark setup or attach failure under `auto` (before Spark commit or after confirmed all-rank Spark cleanup), startup falls back cleanly to `off` (no host tier, retaining full GPU prefix snapshots, republishing `host-cache-placement=off`). Explicit `spark` preserves KV-first `SPARK_ADMISSION_ORDER` (`remote-arena/kv` reserved before `remote-arena/engram`) and fails closed without Sparks, RDMA, usable GPUDirect dma-buf, sufficient Spark RAM, or live commit. |
 | `TP2_DSPARK_EXPERTS` | `on` with two RTX GPUs and dSpark; otherwise `off` | Splits dSpark routed experts across the RTX pair. `off` keeps them on the draft GPU. Explicit `on` requires V4.1, two RTX GPUs and dSpark. |
+
+## EXL3 memory
+
+Plans for the two full EXL3 quants, with vision and the dSpark drafter on. Nothing here has run on
+hardware yet.
+
+| Config | Device | Capacity | Used without the KV pool | Free | KV pool |
+| --- | --- | ---: | ---: | ---: | ---: |
+| min, 32 GB card | RTX | 31.80 GiB | 23.32 GiB | 8.48 GiB | 10,065,920 tokens |
+| | Spark 0 (vision) | 115.50 GiB | 99.90 GiB | 15.60 GiB | |
+| | Spark 1 | 115.50 GiB | 97.17 GiB | 18.33 GiB | |
+| max | RTX 0 | 94.97 GiB | 93.76 GiB | 1.21 GiB | 2,031,104 tokens |
+| | RTX 1 | 94.97 GiB | 92.63 GiB | 2.34 GiB | |
+
+- **RTX figures** use the workspaces of the RTX export. The decode graph reserve is still the one
+  measured on the FP8 checkpoint; EXL3 graphs are larger.
+- **Spark figures** use the kernel buffers of the measured Spark export and 115.5 GiB of memory,
+  about what a freshly booted Spark has available.
+- **max sets `PREFILL_BATCH_TOKENS=2048`** because 2,752 rows are 0.35 GiB short with the drafter on.
+  min keeps the planner's default.
+- **min with `SPECULATOR=off`** has room to spare, so the planner moves two expert layers onto the RTX
+  (pool 3,768,832 tokens). `RTX_EXPERT_LAYERS=0` keeps every layer on the Sparks (pool 19,593,216).
+  With the drafter on, all layers are on the Sparks anyway.
 
 ## Known limits
 
