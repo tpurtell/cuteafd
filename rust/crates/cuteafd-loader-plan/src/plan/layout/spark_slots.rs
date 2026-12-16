@@ -559,7 +559,13 @@ pub fn sized_from_package(family: &str, backend: crate::plan::spark_executions::
         && !matches!(family, "muse_spark" | "mistral_large4") && calibrated_exl3_prefill(family).is_none()
 }
 
-/// [`charge_owners`] for owners sized from their package. They hold the request, decoded and route planes as well
+/// Whether `family`'s owners are known to hold everything the separate intake and wave rows stand for: checked
+/// against the worker's allocations for V4.1 only. Any other family keeps both rows until it is checked too.
+pub fn owners_hold_intake(family: &str, backend: crate::plan::spark_executions::SparkBackend) -> bool {
+    family == "deepseek_v41" && sized_from_package(family, backend)
+}
+
+/// [`charge_owners`] for [`owners_hold_intake`]. They hold the request, decoded and route planes as well
 /// as the scratch, so neither the separate intake nor the old wave allowance is charged beside them.
 pub fn charge_package_owners(device: &mut DeviceLayout, executions: &cuteafd_core::SparkExecutions,
     bytes: impl Fn(cuteafd_core::OwnerExtent) -> anyhow::Result<cuteafd_core::OwnerBytes>) -> anyhow::Result<()> {
@@ -921,7 +927,7 @@ fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::Pla
         }
     }
     let bytes = owner_bytes_beside(input, working, family, rank, manifest)?;
-    if sized_from_package(family, crate::plan::spark_executions::SparkBackend::for_catalog(input.expert_catalog()?)?) {
+    if owners_hold_intake(family, crate::plan::spark_executions::SparkBackend::for_catalog(input.expert_catalog()?)?) {
         return charge_package_owners(device, executions, bytes);
     }
     charge_owners(device, executions, bytes)

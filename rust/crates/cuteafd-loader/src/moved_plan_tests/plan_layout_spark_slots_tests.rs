@@ -869,6 +869,11 @@ mod tests {
         for (family, backend, sized) in [("deepseek_v41", exl3, true), ("deepseek_v41", SparkBackend::V41, false),
             ("deepseek_v4", exl3, false), ("glm5_flash", exl3, false), ("muse_spark", exl3, false), ("mistral_large4", exl3, false)] {
             assert_eq!(sized_from_package(family, backend), sized, "{family} {backend:?}");
+            assert_eq!(owners_hold_intake(family, backend), sized, "{family} {backend:?}");
+        }
+        // Sized from their package as well, but their separate rows have not been checked against the worker.
+        for family in ["qwen4_moe", "ernie55_flash", "ling3", "hy4_flash"] {
+            assert!(sized_from_package(family, exl3) && !owners_hold_intake(family, exl3), "{family}");
         }
         let error = exl3_owner_bytes("deepseek_v41", geometry, single, None).unwrap_err().to_string();
         assert!(error.contains("no calibrated Spark EXL3 scratch for deepseek_v41"), "{error}");
