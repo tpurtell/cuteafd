@@ -34,7 +34,7 @@ fn catalog_with_stages(stages: usize) -> OfficialV41Catalog {
 }
 
 /// One export per shipped capacity; `workspace` bytes of scratch per row.
-pub(super) fn write_package(package: &Path, bits: [u32; 2], experts: u32, topk: u32, intermediate: u32) -> Result<()> {
+pub fn write_package(package: &Path, bits: [u32; 2], experts: u32, topk: u32, intermediate: u32) -> Result<()> {
     for capacity in cuteafd_core::EXL3_CAPACITIES {
         let directory = package.join(format!("m{capacity}"));
         std::fs::create_dir_all(&directory)?;

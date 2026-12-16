@@ -156,7 +156,7 @@ impl<'a> Storage<'a> {
             Self::shared_storage_bytes(library, catalog, rows, unit)?)
     }
     /// One card's shared-expert half (`v41_backbone_shared::tp2::Storage`), known before its weights are.
-    fn shared_storage_bytes(library: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    pub fn shared_storage_bytes(library: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         rows: u32, unit: u32) -> Result<usize> {
         use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::exl3::core_layout, formats::trellis_core::ProjectionScratchLayout};
         let module = |name: &str| catalog.exl3_core().get(&format!("layers.0.ffn.shared_experts.{name}"));

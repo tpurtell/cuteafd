@@ -9,7 +9,7 @@ pub mod tp2;
 pub mod tp2_ffn;
 pub mod dspark;
 #[cfg(test)]
-mod exl3_tests;
+pub(super) mod exl3_tests;
 pub use crate::shared::experts::exl3;
 pub use crate::shared::experts::execution::ExpertExecution;
 pub use crate::shared::experts::layer::{ExpertFormat, ExpertLayer, ExpertLoadBudget, ExpertWeights};
