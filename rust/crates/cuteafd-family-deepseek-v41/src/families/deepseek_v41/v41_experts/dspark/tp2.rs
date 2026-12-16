@@ -60,9 +60,10 @@ impl<'a> Exl3Experts<'a> {
     /// One rank's EXL3 workspace and FP32 token sums for one stage of one lane.
     fn workspace(package: &Path, capacity: u32) -> Result<usize> {
         let geometry = LAYOUT.geometry;
-        Exl3Tp2::workspace_bytes_for_selection(package, geometry.hidden as usize, capacity as usize,
+        Exl3Tp2::workspace_bytes_for_selection_aligned(package, geometry.hidden as usize, capacity as usize,
             cuteafd_core::Exl3RowPolicy::for_geometry(geometry), EXL3_SELECTION,
-            Exl3Tp2::input_format_for(geometry), Exl3Prefill::A16)
+            Exl3Tp2::input_format_for(geometry), Exl3Prefill::A16,
+            crate::shared::experts::exl3::execution::Exl3WorkspaceAlign::for_rtx_geometry(geometry))
     }
 }
 
@@ -87,7 +88,9 @@ impl<'w,'a> RoutedWave<'w,'a> {
         Ok(bytes)
     }
     /// BF16 rows, routes and the shared expert's rows on the drafter's card.
-    fn root_bytes(capacity:u32)->usize {capacity as usize*(10240*2+12*2)}
+    fn root_bytes(capacity:u32)->usize {
+        capacity as usize * (10240 * 2 + 12 * 2) + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
+    }
     /// `[peer, drafter]` bytes of one stage's EXL3 wave; a single card has no peer.
     pub fn exl3_device_bytes(package:&Path,capacity:u32,cards:usize)->Result<[usize;2]> {
         use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::DraftArenas;
@@ -115,7 +118,7 @@ impl<'w,'a> RoutedWave<'w,'a> {
     fn over(owner:&'w DsparkWeights<'a>,routed:Routed<'a>,stage:usize,capacity:u32)->Result<Self> {
         let device=owner.standalone.device;
         Ok(Self {routed,
-            inputs:[Allocation::new(device,capacity as usize*10240,Tag::drafter_workspace("v41/draft-tp2"))?,Allocation::new(device,capacity as usize*12,Tag::drafter_workspace("v41/draft-tp2"))?,Allocation::new(device,capacity as usize*12,Tag::drafter_workspace("v41/draft-tp2"))?],
+            inputs:[Allocation::aligned_64k(device,capacity as usize*10240,Tag::drafter_workspace("v41/draft-tp2"))?,Allocation::new(device,capacity as usize*12,Tag::drafter_workspace("v41/draft-tp2"))?,Allocation::new(device,capacity as usize*12,Tag::drafter_workspace("v41/draft-tp2"))?],
             shared:Allocation::new(device,capacity as usize*10240,Tag::drafter_workspace("v41/draft-tp2"))?,owner,stage,capacity})
     }
     pub fn peer_stream(&self)->Option<Rc<Stream<'a>>> {match &self.routed {Routed::Pair(pair)=>Some(pair.peer_stream()),Routed::Whole(_)=>None}}
@@ -158,14 +161,15 @@ mod exl3_tests {
         write_package(&packages[0], [3, 4], 128, 3, 2304)?;
         write_package(&packages[1], [3, 4], 128, 3, 1152)?;
         for capacity in [1u32, 80, 128, 448] {
+            let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
             let rows = capacity as usize;
-            let root_rows = rows * (2 * 10240 + 2 * 12);
+            let root_rows = rows * (2 * 10240 + 2 * 12) + pad;
             let whole = Exl3Experts::workspace(&packages[0], capacity)?;
             assert_eq!(RoutedWave::exl3_device_bytes(&packages[0], capacity, 1)?,
-                [0, whole + rows * (5280 + 10240) + root_rows]);
+                [0, whole + rows * (5280 + 10240) + pad + root_rows]);
             let half = Exl3Experts::workspace(&packages[1], capacity)?;
             assert_eq!(RoutedWave::exl3_device_bytes(&packages[1], capacity, 2)?,
-                [half + rows * (5280 + 24), half + rows * (5280 + 20480 + 10240 + 10240) + root_rows]);
+                [half + rows * (5280 + 24) + pad, half + rows * (5280 + 20480 + 10240 + 10240) + pad + root_rows]);
             // The shared price is what the shared owners allocate.
             let [peer, home] = pair::Pair::exl3_device_bytes(half, capacity, LAYOUT)?;
             assert_eq!(RoutedWave::exl3_device_bytes(&packages[1], capacity, 2)?, [peer, home + RoutedWave::root_bytes(capacity)]);

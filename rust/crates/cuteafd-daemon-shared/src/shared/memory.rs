@@ -109,21 +109,29 @@ pub struct DeviceAllocation<'a> {
     pub library: &'a NativeLibrary,
     pub buffer: CuteafdDeviceBuffer,
     pub backing: Option<device::Allocation<'a>>,
-    dmabuf_raw: Option<CuteafdDeviceBuffer>,
+    aligned_raw: Option<CuteafdDeviceBuffer>,
 }
 impl<'a> DeviceAllocation<'a> {
     pub fn from_allocation(allocation: device::Allocation<'a>) -> Self {
-        Self { library: allocation.device.library, buffer: allocation.buffer, backing: Some(allocation), dmabuf_raw: None }
+        Self { library: allocation.device.library, buffer: allocation.buffer, backing: Some(allocation), aligned_raw: None }
     }
 
     pub fn from_raw(library: &'a NativeLibrary, buffer: CuteafdDeviceBuffer) -> Self {
-        Self { library, buffer, backing: None, dmabuf_raw: None }
+        Self { library, buffer, backing: None, aligned_raw: None }
     }
 
     pub fn raw_buffer(&self) -> CuteafdDeviceBuffer {
         match &self.backing {
             Some(allocation) => allocation.raw_buffer(),
-            None => self.dmabuf_raw.unwrap_or(self.buffer),
+            None => self.aligned_raw.unwrap_or(self.buffer),
+        }
+    }
+
+    /// Logical byte extent exposed in `self.buffer` before alignment padding.
+    pub fn logical_bytes(&self) -> usize {
+        match &self.backing {
+            Some(allocation) => allocation.logical_bytes(),
+            None => self.buffer.bytes,
         }
     }
 
@@ -148,7 +156,36 @@ impl<'a> DeviceAllocation<'a> {
     /// Device memory on the current device holding `tag`.
     #[track_caller]
     pub fn new(library: &'a NativeLibrary, bytes: usize, tag: Tag) -> Result<Self> {
-        Ok(Self { library, buffer: library.alloc_device_buffer(bytes, tag)?, backing: None, dmabuf_raw: None })
+        Ok(Self { library, buffer: library.alloc_device_buffer(bytes, tag)?, backing: None, aligned_raw: None })
+    }
+
+    /// 64 KiB-aligned device allocation on the current device holding `tag` (#898 / #28352):
+    /// over-allocates by `DEVICE_ALIGN_64K_PAD` (65_536 B) and exposes the 64 KiB-aligned
+    /// interior `[ptr, ptr + logical_bytes)` in `self.buffer` while charging and freeing the
+    /// exact raw allocation in `memory_ledger` (`other_bytes == 0`).
+    #[track_caller]
+    pub fn aligned_64k(library: &'a NativeLibrary, logical_bytes: usize, tag: Tag) -> Result<Self> {
+        let raw_bytes = cuteafd_core::aligned_device::aligned_64k_raw_bytes(logical_bytes)?;
+        let mut raw = library.alloc_device_buffer(raw_bytes, tag)?;
+        let interior = match cuteafd_core::aligned_device::aligned_64k_interior(
+            raw.ptr as usize,
+            raw.bytes,
+            logical_bytes,
+        ) {
+            Ok(interior) => interior,
+            Err(err) => {
+                if let Err(free_err) = library.free_device_buffer(&mut raw) {
+                    tracing::error!(error = %free_err, "freeing 64 KiB aligned device allocation during alignment rollback");
+                }
+                return Err(anyhow::anyhow!("64 KiB interior alignment failed: {err}"));
+            }
+        };
+        let buffer = CuteafdDeviceBuffer {
+            ptr: interior.interior_ptr as *mut c_void,
+            bytes: interior.logical_bytes,
+            ..raw
+        };
+        Ok(Self { library, buffer, backing: None, aligned_raw: Some(raw) })
     }
 
     /// GPUDirect dma-buf exportable device allocation on the current device holding `tag`
@@ -178,7 +215,7 @@ impl<'a> DeviceAllocation<'a> {
             bytes: interior.interior_bytes,
             ..raw
         };
-        Ok(Self { library, buffer, backing: None, dmabuf_raw: Some(raw) })
+        Ok(Self { library, buffer, backing: None, aligned_raw: Some(raw) })
     }
 
     /// Kind and owner as the ledger recorded them (`None` for empty backing).
@@ -204,8 +241,8 @@ impl Drop for DeviceAllocation<'_> {
         }
         self.buffer.ptr = std::ptr::null_mut();
         self.buffer.bytes = 0;
-        if self.dmabuf_raw.is_some() {
-            self.dmabuf_raw = Some(raw);
+        if self.aligned_raw.is_some() {
+            self.aligned_raw = Some(raw);
         }
     }
 }

@@ -78,7 +78,7 @@ impl<'library> DsparkWeights<'library> {
         Ok(DsparkTerminal {
             timing: crate::shared::draft::timing::DraftTiming::from_env(library, "v41-terminal")?,
             local_head,
-            normalized: DeviceAllocation::new(library, capacity * self.draft_width * 10240, Tag::drafter_workspace("v41/draft-terminal"))?,
+            normalized: DeviceAllocation::aligned_64k(library, capacity * self.draft_width * 10240, Tag::drafter_workspace("v41/draft-terminal"))?,
             weights: self,
             stream: LoadStream {
                 library,
@@ -129,6 +129,7 @@ impl DsparkTerminal<'_, '_> {
         );
         Ok(
             capacity * (width * 129280 * 4 * 2 + (width + 2) * 4 + 16 + width * 10240 + width * (40960 + 16))
+                + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
                 + V41VocabularyProjection::WORKSPACE_BYTES,
         )
     }

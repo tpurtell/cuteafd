@@ -66,8 +66,9 @@ pub fn load_exl3_routed_weights<'a>(
     let OwnerPolicy::Exl3 { selection, .. } = OwnerPolicy::exl3(package) else { unreachable!() };
     let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
     let prefill = crate::shared::experts::exl3::execution::Exl3Prefill::A16;
-    let workspace = Exl3Tp2::workspace_bytes_for_selection(package, geometry.hidden as usize, capacity as usize,
-        cuteafd_core::Exl3RowPolicy::for_geometry(geometry), selection, Exl3Tp2::input_format_for(geometry), prefill)?;
+    let workspace = Exl3Tp2::workspace_bytes_for_selection_aligned(package, geometry.hidden as usize, capacity as usize,
+        cuteafd_core::Exl3RowPolicy::for_geometry(geometry), selection, Exl3Tp2::input_format_for(geometry), prefill,
+        crate::shared::experts::exl3::execution::Exl3WorkspaceAlign::for_rtx_geometry(geometry))?;
     let budgets = [budgets[0].checked_add(workspace).context("TP2 EXL3 load budget overflow")?,
         budgets[1].checked_add(workspace).context("TP2 EXL3 load budget overflow")?];
     Ok(Exl3Tp2::load_pair_weights(devices, catalog, geometry, [package; 2], (0..layers).collect(),
@@ -101,12 +102,21 @@ struct PeerInputs<'a> {
     routing: Allocation<'a>,
 }
 impl<'a> PeerInputs<'a> {
-    fn allocation_sizes(rows: u32) -> [usize; 4] { [10240,5280,24,24].map(|width| width*rows as usize) }
+    fn logical_sizes(rows: u32) -> [usize; 4] { [10240, 5280, 24, 24].map(|width| width * rows as usize) }
+    fn allocation_sizes(rows: u32) -> [usize; 4] {
+        let [values, wire, ids, routing] = Self::logical_sizes(rows);
+        [
+            values + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD,
+            wire + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD,
+            ids,
+            routing,
+        ]
+    }
     fn new(device: Device<'a>, capacity: u32) -> Result<Self> {
-        let [values, wire, ids, routing] = Self::allocation_sizes(capacity);
+        let [values, wire, ids, routing] = Self::logical_sizes(capacity);
         Ok(Self {
-            values: Allocation::new(device, values, Tag::workspace("v41/tp2-experts"))?,
-            wire: Allocation::new(device, wire, Tag::workspace("v41/tp2-experts"))?,
+            values: Allocation::aligned_64k(device, values, Tag::workspace("v41/tp2-experts"))?,
+            wire: Allocation::aligned_64k(device, wire, Tag::workspace("v41/tp2-experts"))?,
             ids: Allocation::new(device, ids, Tag::workspace("v41/tp2-experts"))?,
             routing: Allocation::new(device, routing, Tag::workspace("v41/tp2-experts"))?,
         })
@@ -163,10 +173,11 @@ impl<'a> Storage<'a> {
         let (Some(up), Some(down)) = (module("w1"), module("w2")) else {
             return crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::storage_bytes(library, rows, unit);
         };
-        let scratch = |module| ProjectionScratchLayout::for_weight(&core_layout(module, 0, 2)?, unit as usize)?.packed_bytes();
+        let scratch = |module| ProjectionScratchLayout::for_weight(&core_layout(module, 0, 2)?, unit as usize)?.packed_aligned_64k_bytes();
         // Both up projections run the w1 program; gate, up and product are 1152 wide, and the sums leave in BF16.
         Ok(scratch(up)? + scratch(down)?
-            + unit as usize * (3 * 2304 + 2 * 10240) + rows as usize * 10240)
+            + unit as usize * (3 * 2304 + 2 * 10240) + rows as usize * 10240
+            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
     }
     fn storage_bytes_over(library: &cuteafd_ffi::NativeLibrary, rows: u32, unit: u32,
         policy: OwnerPolicy<'_>, shared: usize) -> Result<usize> {
@@ -1139,6 +1150,7 @@ mod shared_storage_tests {
     }
     #[test]
     fn peer_input_storage_bytes_equal_planned_allocations() {
-        assert_eq!(PeerInputs::allocation_sizes(8192).into_iter().sum::<usize>(),8192*15568);
+        assert_eq!(PeerInputs::allocation_sizes(8192).into_iter().sum::<usize>(),
+            8192 * 15568 + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD);
     }
 }

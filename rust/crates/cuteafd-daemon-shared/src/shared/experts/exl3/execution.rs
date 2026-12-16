@@ -3,7 +3,7 @@
 use super::{Exl3Weights, InputMix};
 use crate::shared::memory::DeviceAllocation;
 use crate::shared::memory::Tag;
-pub use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
+pub use cuteafd_loader_placement::serving_capacity::{Exl3Epilogue, Exl3WorkspaceAlign};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Exl3Kernel, V41Exl3Routes};
 use serde::Deserialize;
@@ -804,12 +804,16 @@ pub enum SharedWorkspaceError {
 pub struct Exl3Workspace<'a> {
     allocations: BTreeMap<String, DeviceAllocation<'a>>,
     dtypes: BTreeMap<String, String>,
+    align: Exl3WorkspaceAlign,
     serial: Option<(i32, *mut c_void)>,
     output: Option<Rc<crate::shared::memory::device::Allocation<'a>>>,
 }
 impl<'a> Exl3Workspace<'a> {
     pub fn bytes(&self) -> usize {
-        self.allocations.values().map(|allocation| allocation.buffer.bytes).sum()
+        self.allocations.values().map(|allocation| allocation.raw_buffer().bytes).sum()
+    }
+    pub fn align(&self) -> Exl3WorkspaceAlign {
+        self.align
     }
     fn manifests(directories: &[PathBuf]) -> Result<Vec<serde_json::Value>> {
         directories.iter().map(|directory| -> Result<serde_json::Value> {
@@ -829,14 +833,38 @@ impl<'a> Exl3Workspace<'a> {
     /// Total allocation payload for all specializations sharing one lane arena.
     pub fn plan(directories: &[PathBuf], format: Exl3InputFormat,
         epilogue: Exl3Epilogue) -> Result<usize> {
-        Self::plan_manifests(&Self::manifests(directories)?, format, epilogue)
+        Self::plan_with_align(directories, format, epilogue, Exl3WorkspaceAlign::Standard)
+    }
+
+    pub fn plan_with_align(
+        directories: &[PathBuf],
+        format: Exl3InputFormat,
+        epilogue: Exl3Epilogue,
+        align: Exl3WorkspaceAlign,
+    ) -> Result<usize> {
+        Self::plan_manifests_with_align(&Self::manifests(directories)?, format, epilogue, align)
     }
 
     /// [`Self::plan`] over manifests already read (authenticated bank bytes).
     pub fn plan_manifests(manifests: &[serde_json::Value], format: Exl3InputFormat,
         epilogue: Exl3Epilogue) -> Result<usize> {
-        Ok(usize::try_from(cuteafd_loader_placement::serving_capacity::exl3_workspace_bytes(manifests,
-            format == Exl3InputFormat::Fp8K32, epilogue)?)?)
+        Self::plan_manifests_with_align(manifests, format, epilogue, Exl3WorkspaceAlign::Standard)
+    }
+
+    pub fn plan_manifests_with_align(
+        manifests: &[serde_json::Value],
+        format: Exl3InputFormat,
+        epilogue: Exl3Epilogue,
+        align: Exl3WorkspaceAlign,
+    ) -> Result<usize> {
+        Ok(usize::try_from(
+            cuteafd_loader_placement::serving_capacity::exl3_workspace_bytes_with_align(
+                manifests,
+                format == Exl3InputFormat::Fp8K32,
+                epilogue,
+                align,
+            )?,
+        )?)
     }
 
     /// Class banks over one arena planned from one manifest per capacity (the
@@ -858,19 +886,43 @@ impl<'a> Exl3Workspace<'a> {
 
     pub fn new(library: &'a NativeLibrary, directories: &[PathBuf],
         epilogue: Exl3Epilogue) -> Result<Rc<Self>> {
-        Self::with_manifests(library, &Self::manifests(directories)?, epilogue)
+        Self::new_aligned(library, directories, epilogue, Exl3WorkspaceAlign::Standard)
+    }
+
+    pub fn new_aligned(
+        library: &'a NativeLibrary,
+        directories: &[PathBuf],
+        epilogue: Exl3Epilogue,
+        align: Exl3WorkspaceAlign,
+    ) -> Result<Rc<Self>> {
+        Self::with_manifests_aligned(library, &Self::manifests(directories)?, epilogue, align)
     }
 
     /// [`Self::new`] over manifests already read (authenticated bank bytes).
     pub fn with_manifests(library: &'a NativeLibrary, manifests: &[serde_json::Value],
         epilogue: Exl3Epilogue) -> Result<Rc<Self>> {
+        Self::with_manifests_aligned(library, manifests, epilogue, Exl3WorkspaceAlign::Standard)
+    }
+
+    pub fn with_manifests_aligned(
+        library: &'a NativeLibrary,
+        manifests: &[serde_json::Value],
+        epilogue: Exl3Epilogue,
+        align: Exl3WorkspaceAlign,
+    ) -> Result<Rc<Self>> {
         let mut allocations = BTreeMap::new();
         let mut dtypes = BTreeMap::new();
         for (name, (bytes, dtype)) in Self::layout(manifests, epilogue)? {
-            allocations.insert(name.clone(), DeviceAllocation::new(library, bytes, Tag::workspace("experts/exl3-shared-scratch"))?);
+            let tag = Tag::workspace("experts/exl3-shared-scratch");
+            let alloc = if align.align_buffer(&name) {
+                DeviceAllocation::aligned_64k(library, bytes, tag)?
+            } else {
+                DeviceAllocation::new(library, bytes, tag)?
+            };
+            allocations.insert(name.clone(), alloc);
             dtypes.insert(name, dtype);
         }
-        Ok(Rc::new(Self { allocations, dtypes, serial: None, output: None }))
+        Ok(Rc::new(Self { allocations, dtypes, align, serial: None, output: None }))
     }
 
     /// One opt-in target/draft execution owner. Weight sets stay independent;
@@ -1421,13 +1473,13 @@ pub enum Exl3InputFormat {
 impl<'a> Exl3Execution<'a> {
     pub fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
         name: &str) -> Result<()> {
-        if let Some(wire) = &self.wire { inventory.device(&format!("{name}.wire"), wire.buffer)?; }
+        if let Some(wire) = &self.wire { inventory.device(&format!("{name}.wire"), wire.raw_buffer())?; }
         for (index, owner) in self._storage.iter().enumerate() {
-            inventory.device(&format!("{name}.storage.{index}"), owner.buffer)?;
+            inventory.device(&format!("{name}.storage.{index}"), owner.raw_buffer())?;
         }
         if let Some(shared) = &self._shared_workspace {
             for (key, owner) in &shared.allocations {
-                inventory.backed_device(&format!("{name}.shared.{key}"), owner.buffer, owner.buffer)?;
+                inventory.backed_device(&format!("{name}.shared.{key}"), owner.buffer, owner.raw_buffer())?;
             }
         }
         Ok(())
@@ -1642,6 +1694,9 @@ impl<'a> Exl3Execution<'a> {
             Scratch::Owned(shared) => (shared, None),
             Scratch::Segment { arena, regions, rows } => (None, Some((arena, regions, rows))),
         };
+        let align = shared
+            .as_ref()
+            .map_or(Exl3WorkspaceAlign::Standard, |arena| arena.align);
         if let Some((arena, regions, rows)) = &segment {
             for (name, offset, bytes, zero) in meta.segment_buffers(regions, fitq_ws_a8.as_ref())? {
                 ensure!(offset + bytes <= arena.buffer.bytes, "EXL3 segment region exceeds the arena");
@@ -1683,7 +1738,12 @@ impl<'a> Exl3Execution<'a> {
                 pointers.insert(name.clone(), buffer);
                 continue;
             }
-            let allocation = DeviceAllocation::new(library, spec.bytes.max(16), Tag::workspace("experts/exl3-scratch"))?;
+            let logical = spec.bytes.max(16);
+            let allocation = if align.align_buffer(name) {
+                DeviceAllocation::aligned_64k(library, logical, Tag::workspace("experts/exl3-scratch"))?
+            } else {
+                DeviceAllocation::new(library, logical, Tag::workspace("experts/exl3-scratch"))?
+            };
             if spec.zero_on_create {
                 library.copy_h2d(allocation.buffer, &vec![0; spec.bytes])?;
             }
@@ -1855,7 +1915,13 @@ impl<'a> Exl3Execution<'a> {
         // admitted merged rows (#659); a singleton decodes at its own capacity.
         let decoded_rows = segment.as_ref().map_or(meta.capacity, |(_, _, rows)| *rows);
         let wire = if modules.owner.wire.is_some() {
-            Some(DeviceAllocation::new(library, decoded_rows * meta.hidden * 2, Tag::workspace("experts/exl3-wire"))?)
+            let logical = decoded_rows * meta.hidden * 2;
+            let tag = Tag::workspace("experts/exl3-wire");
+            Some(if align.align_buffer("wire") {
+                DeviceAllocation::aligned_64k(library, logical, tag)?
+            } else {
+                DeviceAllocation::new(library, logical, tag)?
+            })
         } else { None };
         let merged_rows_cap = fitq_ws_a8.as_ref().and_then(super::fitq_ws_a8::Contract::merged_rows_cap);
         let mixer = if wide.is_empty() { None } else {
@@ -1985,8 +2051,8 @@ impl<'a> Exl3Execution<'a> {
 
     /// Privately allocated payload; shared arenas are counted once by their planner.
     pub fn workspace_bytes(&self) -> usize {
-        self._storage.iter().map(|b| b.buffer.bytes).sum::<usize>()
-            + self.wire.as_ref().map_or(0, |b| b.buffer.bytes)
+        self._storage.iter().map(|b| b.raw_buffer().bytes).sum::<usize>()
+            + self.wire.as_ref().map_or(0, |b| b.raw_buffer().bytes)
     }
 
     /// # Safety
@@ -2378,7 +2444,7 @@ mod tests {
     fn serial_workspace_refuses_different_stream_or_device_with_typed_error() {
         let stream = 16usize as *mut c_void;
         let arena = Exl3Workspace { allocations: BTreeMap::new(), dtypes: BTreeMap::new(),
-            serial: Some((1, stream)), output: None };
+            align: Exl3WorkspaceAlign::Standard, serial: Some((1, stream)), output: None };
         assert!(arena.validate_stream(1, stream).is_ok());
         for (device, stream) in [(0, stream), (1, 32usize as *mut c_void)] {
             let error = arena.validate_stream(device, stream).unwrap_err();
@@ -2672,6 +2738,65 @@ mod tests {
         assert!(rtx_msg.contains("EXL3 MUL1 routed-expert programs are not exported"), "{rtx_msg}");
         assert!(rtx_msg.contains(&format!("only MCG package {mcg_pkg} is installed")), "{rtx_msg}");
         assert!(rtx_msg.contains("refusing fallback to MCG"), "{rtx_msg}");
+        Ok(())
+    }
+
+    #[test]
+    fn aligned_64k_exl3_workspace_aligns_hot_buffers_and_matches_plan_exact() -> Result<()> {
+        use cuteafd_core::aligned_device::{DEVICE_ALIGN_64K, DEVICE_ALIGN_64K_PAD};
+        use cuteafd_ffi::memory_ledger::{self, Space};
+        use cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout;
+
+        const OWNER: &str = "test-align64k-exl3-ws";
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let manifest = |rows: u64| serde_json::json!({
+            "capacity": rows, "hidden": 5120, "trellis_lut": {"bytes": 32},
+            "buffers": {
+                "rotation_gate": {"bytes": rows * 10240, "allocation": "rotation_gate", "dtype": "torch.float16", "zero_on_create": false},
+                "fc1_scratch": {"bytes": rows * 4096, "allocation": "fc1_scratch", "dtype": "torch.float32", "zero_on_create": false},
+                "fc2_scratch": {"bytes": rows * 2048, "allocation": "fc2_scratch", "dtype": "torch.float32", "zero_on_create": false},
+                "packed_route_indices": {"bytes": rows * 24, "allocation": "packed_route_indices", "dtype": "torch.int32", "zero_on_create": false},
+                "workspace": {"bytes": 64, "allocation": "workspace", "dtype": "torch.int32", "zero_on_create": true}
+            }
+        });
+        let manifests = [manifest(1), manifest(64)];
+        let expected_layout = Exl3WorkspaceLayout::from_manifests_with_align(
+            &manifests, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K,
+        )?;
+        let expected_shared: usize = expected_layout
+            .owners
+            .iter()
+            .filter(|o| o.name.starts_with("shared."))
+            .map(|o| o.bytes as usize)
+            .sum();
+        let owner_bytes = || {
+            memory_ledger::snapshot()
+                .by_owner(Space::Device, 0)
+                .get(OWNER)
+                .copied()
+                .unwrap_or(0)
+        };
+        assert_eq!(owner_bytes(), 0);
+
+        let ws = {
+            let _owner = memory_ledger::owner(OWNER);
+            Exl3Workspace::with_manifests_aligned(
+                &library, &manifests, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K,
+            )?
+        };
+        assert_eq!(ws.align(), Exl3WorkspaceAlign::Align64K);
+        assert_eq!(ws.bytes(), expected_shared);
+        assert_eq!(owner_bytes(), expected_shared);
+        for aligned in ["rotation_gate", "fc1_scratch", "fc2_scratch"] {
+            let alloc = &ws.allocations[aligned];
+            assert_eq!(alloc.buffer.ptr as usize % DEVICE_ALIGN_64K, 0, "{aligned}");
+            assert_eq!(alloc.raw_buffer().bytes, alloc.buffer.bytes + DEVICE_ALIGN_64K_PAD);
+        }
+        let routes = &ws.allocations["packed_route_indices"];
+        assert_eq!(routes.raw_buffer().bytes, routes.buffer.bytes);
+        drop(ws);
+        assert_eq!(owner_bytes(), 0);
         Ok(())
     }
 

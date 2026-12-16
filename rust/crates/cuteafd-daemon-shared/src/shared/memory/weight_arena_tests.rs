@@ -91,6 +91,68 @@ fn static_weight_receipts_share_one_backing_across_inventories() -> Result<()> {
 }
 
 #[test]
+fn aligned_64k_workspace_arena_exposes_64k_views_and_exact_receipts() -> Result<()> {
+    use cuteafd_core::aligned_device::{DEVICE_ALIGN_64K, DEVICE_ALIGN_64K_PAD};
+    use cuteafd_core::memory_layout::{ArenaTag, Category};
+    use cuteafd_loader_placement::{
+        placement::planner::{CoordinatorDevices, Lifetime, PhaseOrder},
+        serving_capacity::WeightArenaLayout,
+    };
+    use super::super::receipts::{Census, Inventory};
+
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.strict_device_free(&library, true)?;
+    let layout = WeightArenaLayout::new_aligned_64k(
+        "v41/align-test",
+        [
+            ("normalized".into(), 64 * 10240, DEVICE_ALIGN_64K),
+            ("meta".into(), 64, WeightArenaLayout::ALIGNMENT),
+            ("scratch".into(), 8192, DEVICE_ALIGN_64K),
+        ],
+    )?;
+    let expected_raw_bytes = layout.bytes();
+    assert_eq!(expected_raw_bytes, layout.view_bytes() + DEVICE_ALIGN_64K_PAD);
+
+    let arena = workspace_arena(&library, layout, ArenaTag::workspace("v41/align-test"))?;
+    let expected_raw_addr = arena.allocation().raw_buffer().ptr as u64;
+    assert_eq!(arena.allocation().buffer.ptr as usize % DEVICE_ALIGN_64K, 0);
+    assert_eq!(arena.allocation().raw_buffer().bytes, expected_raw_bytes);
+
+    let normalized = arena.view("normalized", 64 * 10240)?;
+    let meta = arena.view("meta", 64)?;
+    let scratch = arena.view("scratch", 8192)?;
+    assert_eq!(normalized.buffer.ptr as usize % DEVICE_ALIGN_64K, 0);
+    assert_eq!(scratch.buffer.ptr as usize % DEVICE_ALIGN_64K, 0);
+    assert_eq!(meta.buffer.ptr as usize % WeightArenaLayout::ALIGNMENT, 0);
+    assert!((normalized.buffer.ptr as u64 - expected_raw_addr) < DEVICE_ALIGN_64K as u64);
+
+    let devices = [0];
+    let devices = CoordinatorDevices::new(&devices)?;
+    let mut inv = Inventory::new(devices, "ws", Lifetime::TARGET, Category::Workspace, "workspace");
+    normalized.inventory(&mut inv, "normalized")?;
+    meta.inventory(&mut inv, "meta")?;
+    scratch.inventory(&mut inv, "scratch")?;
+    drop(arena);
+
+    let mut census = Census::default();
+    census.owners(inv.receipts);
+    census.normalize(PhaseOrder::DRAFT_THEN_TARGET)?;
+    let backings = census.receipts.iter().filter(|r| r.allocation.view.is_none()).collect::<Vec<_>>();
+    assert_eq!(backings.len(), 1);
+    assert_eq!(backings[0].allocation.bytes, expected_raw_bytes as u64);
+    assert_eq!(backings[0].address, expected_raw_addr);
+
+    drop(normalized);
+    drop(meta);
+    assert_eq!(fixture.events()?.matches('d').count(), 0);
+    drop(scratch);
+    assert_eq!(fixture.events()?.matches('d').count(), 1);
+    assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+    Ok(())
+}
+
+#[test]
 fn static_weight_partial_load_and_failed_drain_keep_owner_contract() -> Result<()> {
     for failed_drain in [false, true] {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;

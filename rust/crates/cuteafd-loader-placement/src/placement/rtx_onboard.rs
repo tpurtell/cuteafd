@@ -275,8 +275,16 @@ pub fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std
         }
         Ok(value)
     }).collect::<Result<Vec<_>>>()?;
-    let mut requests = crate::serving_capacity::Exl3WorkspaceLayout::from_manifests(
-        &manifests, !geometry.exl3_bf16_input(), Exl3Epilogue::Sum)?.owners.into_iter().map(|owner| (owner.name, owner.bytes)).collect::<Vec<_>>();
+    let mut requests = crate::serving_capacity::Exl3WorkspaceLayout::from_manifests_with_align(
+        &manifests,
+        !geometry.exl3_bf16_input(),
+        Exl3Epilogue::Sum,
+        crate::serving_capacity::Exl3WorkspaceAlign::for_rtx_geometry(geometry),
+    )?
+    .owners
+    .into_iter()
+    .map(|owner| (owner.name, owner.bytes))
+    .collect::<Vec<_>>();
     requests.push(("output".into(), crate::serving_capacity::exl3_rtx_output_bytes(rows, shape.hidden as u64)?));
     Ok(requests)
 }

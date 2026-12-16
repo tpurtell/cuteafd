@@ -33,7 +33,7 @@ impl<'w, 'a> Rank<'w, 'a> {
             Some(unsafe { library.v41_vocabulary_shard(workspace.buffer, weights.tokens().len(),
                 crate::shared::target_head::TargetHead::configured().native_mode())? })
         };
-        let input = DeviceAllocation::new(library, capacity * 10240, Tag::workspace("v41/target-head"))?;
+        let input = DeviceAllocation::aligned_64k(library, capacity * 10240, Tag::workspace("v41/target-head"))?;
         ensure!(input.buffer.device_id == weights.device_id(), "vocabulary rank weight device differs");
         Ok(Self {
             stream: LoadStream { library, raw: library.cuda_stream_create()? },
@@ -115,8 +115,9 @@ pub struct DistributedVocabularyWave<'w, 'a> {
 impl<'w, 'a> DistributedVocabularyWave<'w, 'a> {
     pub fn device_bytes(capacity: usize, split: usize) -> Result<[usize; 2]> {
         ensure!((1..=cuteafd_core::V41_VOCAB_ROWS).contains(&capacity) && (1..129280).contains(&split), "invalid distributed vocabulary geometry");
-        Ok([V41VocabularyProjection::WORKSPACE_BYTES + capacity * (10240 + split * 4 + 8),
-            V41VocabularyProjection::WORKSPACE_BYTES + capacity * (10240 + (129280 - split) * 4 + 24)])
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
+        Ok([V41VocabularyProjection::WORKSPACE_BYTES + capacity * (10240 + split * 4 + 8) + pad,
+            V41VocabularyProjection::WORKSPACE_BYTES + capacity * (10240 + (129280 - split) * 4 + 24) + pad])
     }
     pub fn new(devices: [Device<'a>; 2], weights: [&'w VocabularyShard<'a>; 2],
         capacity: usize, budgets: [usize; 2], site: Fp8Head) -> Result<Self> {

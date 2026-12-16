@@ -61,8 +61,12 @@ pub use peer_storage::{
 pub use spark_intake::{prefill_return_bytes, prefill_return_bytes_with_format,
     prefill_return_requests_with_format, spark_intake_bytes, spark_intake_requests, PrefillShape};
 pub mod exl3_workspace;
-pub use exl3_workspace::exl3_workspace_bytes_from_refs;
-pub use exl3_workspace::{exl3_rtx_output_bytes, exl3_workspace_bytes, ErgoPartialOwners, Exl3Epilogue, Exl3WorkspaceBinding, Exl3WorkspaceLayout, Exl3WorkspaceOwner};
+pub use exl3_workspace::{
+    exl3_buffer_align_64k, exl3_rtx_output_bytes, exl3_workspace_bytes,
+    exl3_workspace_bytes_from_refs, exl3_workspace_bytes_from_refs_with_align,
+    exl3_workspace_bytes_with_align, ErgoPartialOwners, Exl3Epilogue, Exl3WorkspaceAlign,
+    Exl3WorkspaceBinding, Exl3WorkspaceLayout, Exl3WorkspaceOwner,
+};
 pub mod decode_graph_buckets;
 pub mod decode_graph_key;
 

@@ -10,6 +10,7 @@ pub use tap_site::TapSite;
 pub mod paths;
 mod build_identity;
 pub use build_identity::{build_identity, BuildIdentity};
+pub mod aligned_device;
 pub mod remote_arena;
 pub mod test_tracing;
 pub mod unqualified_work;

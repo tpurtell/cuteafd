@@ -51,13 +51,15 @@ impl<'a> BackboneRouterStorage<'a> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
             "invalid router storage rows/unit");
-        Ok(Self::allocation_sizes(rows).into_iter().sum())
+        let logical: usize = Self::allocation_sizes(rows).into_iter().sum();
+        Ok(cuteafd_core::aligned_device::aligned_64k_raw_bytes(logical)?)
     }
     fn allocation_sizes(rows: u32) -> [usize; 6] { ROW_BYTES.map(|n| n * rows as usize) }
     pub fn new(library: &'a NativeLibrary, rows: u32, unit: u32) -> Result<Rc<Self>> {
-        let total = Self::storage_bytes(rows, unit)?;
+        Self::storage_bytes(rows, unit)?;
         let sizes = Self::allocation_sizes(rows);
-        let arena = DeviceAllocation::new(library, total, Tag::workspace("v41/backbone-router"))?;
+        let logical: usize = sizes.into_iter().sum();
+        let arena = DeviceAllocation::aligned_64k(library, logical, Tag::workspace("v41/backbone-router"))?;
         let mut buffers = [arena.buffer; 6];
         let mut offset = 0usize;
         for index in Self::LAYOUT_ORDER {
@@ -69,7 +71,7 @@ impl<'a> BackboneRouterStorage<'a> {
             };
             offset += bytes;
         }
-        ensure!(offset == total, "router storage arena layout mismatch");
+        ensure!(offset == logical, "router storage arena layout mismatch");
         Ok(Rc::new(Self {
             stream: LoadStream { library, raw: library.cuda_stream_create()? },
             arena,
@@ -85,7 +87,7 @@ impl<'a> BackboneRouterStorage<'a> {
     /// As [`crate::shared::spark_waves::RequestPlane::new_at`].
     pub unsafe fn request_plane(&self, nvfp4: bool) -> Result<crate::shared::spark_waves::RequestPlane> {
         let plane = if nvfp4 { self.buffers[0] } else { self.buffers[5] };
-        // SAFETY: forwarded from caller; `plane` lies inside `self.arena`.
+        // SAFETY: forwarded from caller; `plane` lies inside `self.arena.buffer`.
         unsafe { crate::shared::spark_waves::RequestPlane::new(plane, self.arena.buffer) }
     }
 }
@@ -1557,7 +1559,8 @@ mod storage_bytes_tests {
     fn router_storage_bytes_equal_planned_allocations() -> Result<()> {
         for unit in [4096, 2752, 2048] {
             assert_eq!(BackboneRouterStorage::storage_bytes(8192, unit)?,
-                BackboneRouterStorage::allocation_sizes(8192).into_iter().sum::<usize>());
+                BackboneRouterStorage::allocation_sizes(8192).into_iter().sum::<usize>()
+                    + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD);
         }
         Ok(())
     }
@@ -1585,9 +1588,13 @@ mod storage_bytes_tests {
             assert_eq!(actual, BackboneRouterStorage::storage_bytes(reserve, unit)?,
                 "plan == runtime mismatch for {waves}x{unit}");
 
-            // Relative alignments from arena base (cudaMalloc base is >= 256B aligned).
+            // Relative and absolute 64 KiB alignments of the hot router activation planes.
             let base = storage.arena.buffer.ptr as usize;
             let rel = |i: usize| storage.buffers[i].ptr as usize - base;
+            assert_eq!(storage.buffers[0].ptr as usize % cuteafd_core::aligned_device::DEVICE_ALIGN_64K, 0,
+                "input 64 KiB aligned");
+            assert_eq!(storage.buffers[5].ptr as usize % cuteafd_core::aligned_device::DEVICE_ALIGN_64K, 0,
+                "expert_input 64 KiB aligned");
             assert_eq!(rel(0) % 256, 0, "input 256B aligned");
             assert_eq!(rel(5) % 256, 0, "expert_input 256B aligned");
             assert_eq!(rel(2) % 16, 0, "scores 16B aligned for AOT router");

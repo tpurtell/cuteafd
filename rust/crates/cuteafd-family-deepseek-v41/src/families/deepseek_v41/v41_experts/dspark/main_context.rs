@@ -44,7 +44,7 @@ impl<'library> DsparkWeights<'library> {
             DsparkMainContext::device_bytes(library, capacity)? <= budget,
             "dSpark main context exceeds budget"
         );
-        let normalized = DeviceAllocation::new(library, capacity as usize * 10240, Tag::drafter_workspace("v41/draft-context"))?;
+        let normalized = DeviceAllocation::aligned_64k(library, capacity as usize * 10240, Tag::drafter_workspace("v41/draft-context"))?;
         let kv = |stage| unsafe {
             self.projection_from(ProjectionKind::Kv(stage), capacity, normalized.buffer,
                 DsparkProjection::external_input_bytes(library, ProjectionKind::Kv(stage), capacity)?)
@@ -101,6 +101,7 @@ impl<'weights, 'library> DsparkMainContext<'weights, 'library> {
         }
         Ok(3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES
             + capacity as usize * (10240 + 256 + 8 + 3 * 1024)
+            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
             + kv_bytes)
     }
 
@@ -127,7 +128,7 @@ impl<'weights, 'library> DsparkMainContext<'weights, 'library> {
             Self::trellis_device_bytes(library, trellis, capacity)? <= budget,
             "EXL3 dSpark main context exceeds budget"
         );
-        let normalized = DeviceAllocation::new(library, capacity as usize * 10240, Tag::drafter_workspace("v41/draft-context"))?;
+        let normalized = DeviceAllocation::aligned_64k(library, capacity as usize * 10240, Tag::drafter_workspace("v41/draft-context"))?;
         let main_budget = DsparkProjection::trellis_device_bytes(library, trellis, ProjectionKind::Main, capacity, false)?;
         // SAFETY: `normalized` lives inside `Self` and outlives the `kv` projections; `main` owns its input.
         let main = unsafe { DsparkProjection::new_trellis(weights, trellis, ProjectionKind::Main, capacity, None, main_budget)? };
@@ -177,7 +178,9 @@ impl DsparkMainContext<'_, '_> {
             (1..=4096).contains(&capacity),
             "invalid main context capacity"
         );
-        Ok(3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES + capacity as usize * (10240 + 256 + 8 + 3 * 1024)
+        Ok(3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES
+            + capacity as usize * (10240 + 256 + 8 + 3 * 1024)
+            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
             + 3 * DsparkProjection::external_input_bytes(library, ProjectionKind::Kv(0), capacity)?)
     }
     pub fn device_bytes(library: &NativeLibrary, capacity: u32) -> Result<usize> {

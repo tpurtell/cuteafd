@@ -282,9 +282,16 @@ fn expert_workspace(
         // Shared TP2 (its sums a plane at the reserve) and the peer inputs
         // and final output planes at the reserve (WP7 `tp2_ffn::Storage`).
         let programs = owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), false)?;
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
         let mut routed = routed;
         routed.extend(shared_workspace_of(&programs, rows, reserve)?);
-        routed.extend([10240, 5280, 24, 24, 10240].map(|stride| reserve * stride));
+        routed.extend([
+            reserve * 10240 + pad,
+            reserve * 5280 + pad,
+            reserve * 24,
+            reserve * 24,
+            reserve * 10240,
+        ]);
         routed
     };
     let experts = (0..40)
@@ -367,8 +374,16 @@ fn exl3_draft_scratch(catalog: &cuteafd_loader_placement::OfficialV41Catalog, pr
         }
         Ok(value)
     }).collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests(&manifests, true,
-        cuteafd_loader_placement::serving_capacity::Exl3Epilogue::Sum)?.owners.into_iter().map(|owner| owner.bytes).collect())
+    Ok(cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests_with_align(
+        &manifests,
+        true,
+        cuteafd_loader_placement::serving_capacity::Exl3Epilogue::Sum,
+        cuteafd_loader_placement::serving_capacity::Exl3WorkspaceAlign::Align64K,
+    )?
+    .owners
+    .into_iter()
+    .map(|owner| owner.bytes)
+    .collect())
 }
 
 /// The shared pair's reducer: one FP32 plane per reply column the peer sends, and the BF16 output.
@@ -386,8 +401,9 @@ pub fn shared_workspace(manifest: &serde_json::Value, rows: u64, sms: u32) -> an
 
 /// One card's shared-expert half at `rows`, whose sums are a plane at the `reserve`.
 fn shared_workspace_of(programs: &owners::NativePrograms, rows: u64, reserve: u64) -> anyhow::Result<Vec<u64>> {
+    let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
     let mut requests = vec![programs.scratch(rows, 5120, 1152)?, programs.scratch(rows, 1152, 5120)?];
-    requests.extend([rows * 1152 * 2; 3]);
+    requests.extend([rows * 1152 * 2, rows * 1152 * 2, rows * 1152 * 2 + pad]);
     requests.extend([rows * 10240, rows * 10240, reserve * 10240]);
     // An EXL3 shared expert has no `alpha` scalars.
     requests.extend(Some(programs.fp8_only(5120, 1152, 16)).filter(|&bytes| bytes > 0));
@@ -925,7 +941,8 @@ mod tests {
                 "output_dim":n,"label":format!("shared_{k}_{n}_m{c}"),"scratch_bytes":c+1}))).collect::<Vec<_>>();
         let manifest = serde_json::json!({"variants":variants});
         assert_eq!(shared_workspace(&manifest,257,188).unwrap(),
-            2*(256+256+256+1280)+16+257*((3*1152+5120)*2+5120*4));
+            2*(256+256+256+1280)+16+257*((3*1152+5120)*2+5120*4)
+                + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64);
         let mut bad = manifest.clone();
         bad["variants"].as_array_mut().unwrap().remove(0);
         assert!(shared_workspace(&bad,257,188).is_err());

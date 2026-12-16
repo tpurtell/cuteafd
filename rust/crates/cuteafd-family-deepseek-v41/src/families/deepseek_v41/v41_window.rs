@@ -370,7 +370,7 @@ impl<'a> WindowWeights<'a> {
             WindowWeightsBackend::Trellis { programs, wkv } => {
                 ensure!(unit >= 1 && unit as usize <= rows, "window unit {unit} outside {rows} rows");
                 let device = Device { library: self.library, id: self.device_id()? };
-                let scratch = v41_trellis_core::scratch_bytes_for_weights(
+                let scratch = v41_trellis_core::arena_scratch_bytes_for_weights(
                     device, programs, wkv, unit as usize, TrellisDType::Bf16,
                 )?;
                 Ok(cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(
@@ -657,7 +657,7 @@ impl<'a> WindowStorage<'a> {
         let device = Device { library, id: library.cuda_get_device()? };
         let proj = v41_trellis_core::load_projection(device, programs, wkv, unit, TrellisDType::Bf16)?;
         let layout = ProjectionLayout::new(&proj.program, unit)?;
-        let packed_bytes = v41_trellis_core::packed_scratch_bytes(&proj, unit)?;
+        let packed_bytes = v41_trellis_core::arena_packed_scratch_bytes(&proj, unit)?;
         let arena = crate::shared::memory::weight_arena::workspace_arena(
             library,
             cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(rows, unit, layers, packed_bytes)?,

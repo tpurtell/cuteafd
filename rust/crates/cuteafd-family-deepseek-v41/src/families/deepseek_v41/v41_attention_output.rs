@@ -244,7 +244,8 @@ impl<'a> AttentionOutputWeights<'a> {
                 };
                 let planes: usize = ROW_BYTES.into_iter().map(|n| n * rows as usize).sum();
                 let staging = unit as usize * v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES;
-                Ok(wo_a_scratch + wo_b_scratch + staging + planes)
+                Ok(wo_a_scratch + wo_b_scratch + staging + planes
+                    + 3 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
             }
         }
     }
@@ -332,7 +333,7 @@ impl<'a> AttentionOutputWeights<'a> {
                     rope_rotated: DeviceAllocation::new(
                         self.library, unit as usize * v41_trellis_core::WO_A_FULL_IN_ROW_BYTES, Tag::workspace("v41/attention-output"),
                     )?,
-                    slice_in: DeviceAllocation::new(
+                    slice_in: DeviceAllocation::aligned_64k(
                         self.library, unit as usize * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES, Tag::workspace("v41/attention-output"),
                     )?,
                     slice_out: DeviceAllocation::new(
@@ -346,7 +347,14 @@ impl<'a> AttentionOutputWeights<'a> {
             backend,
             buffers: planes
                 .into_iter()
-                .map(|n| DeviceAllocation::new(self.library, n, Tag::workspace("v41/attention-output")))
+                .enumerate()
+                .map(|(i, n)| {
+                    if matches!(i, 0 | 1) {
+                        DeviceAllocation::aligned_64k(self.library, n, Tag::workspace("v41/attention-output"))
+                    } else {
+                        DeviceAllocation::new(self.library, n, Tag::workspace("v41/attention-output"))
+                    }
+                })
                 .collect::<Result<Vec<_>>>()?,
             rows,
             unit,
@@ -449,7 +457,8 @@ impl AttentionOutputStorage<'_> {
         let (grouped, down, alpha, planes) = Self::allocation_sizes(
             library.v41_fp8_matrix_plan_info(unit, 32768, 8192)?.scratch_bytes as usize,
             if split { 0 } else { library.v41_fp8_matrix_plan_info(unit, 8192, 5120)?.scratch_bytes as usize }, rows);
-        Ok(grouped + down + alpha + planes.into_iter().sum::<usize>())
+        Ok(grouped + down + alpha + planes.into_iter().sum::<usize>()
+            + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
     }
 }
 impl Drop for AttentionOutputStorage<'_> {

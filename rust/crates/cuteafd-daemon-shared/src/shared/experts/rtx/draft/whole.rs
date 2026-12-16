@@ -25,7 +25,9 @@ impl<'a> Whole<'a> {
     /// `experts` is the EXL3 workspace with its FP32 token sums at `capacity` rows.
     pub fn device_bytes(experts: usize, capacity: u32, layout: Layout) -> Result<usize> {
         layout.validate()?;
-        Ok(experts + capacity as usize * (layout.input_bytes()[0] + layout.geometry.row_bytes() as usize))
+        Ok(experts
+            + capacity as usize * (layout.input_bytes()[0] + layout.geometry.row_bytes() as usize)
+            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
     }
     pub fn new(weights: &Exl3Tp2Weights<'a>, modules: Option<Vec<Exl3Modules<'a>>>, capacity: u32,
         layout: Layout) -> Result<Self> {
@@ -38,7 +40,7 @@ impl<'a> Whole<'a> {
         let rows = capacity as usize;
         Ok(Self {
             experts,
-            wire: Allocation::new(device, rows * layout.input_bytes()[0], Tag::drafter_workspace("experts/draft-whole"))?,
+            wire: Allocation::aligned_64k(device, rows * layout.input_bytes()[0], Tag::drafter_workspace("experts/draft-whole"))?,
             output: Allocation::new(device, rows * layout.geometry.row_bytes() as usize,
                 Tag::drafter_workspace("experts/draft-whole"))?,
             quantizer: device.run(|| device.library.v41_expert_input_quantizer())?,
@@ -86,7 +88,11 @@ mod tests {
             owner: 1,
         };
         for capacity in [16, 80, 256] {
-            assert_eq!(Whole::device_bytes(1000, capacity, layout).unwrap(), 1000 + capacity as usize * (5280 + 10240));
+            assert_eq!(
+                Whole::device_bytes(1000, capacity, layout).unwrap(),
+                1000 + capacity as usize * (5280 + 10240)
+                    + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
+            );
         }
         assert!(Whole::device_bytes(1000, 16, Layout { stages: 2, ..layout }).is_err());
     }

@@ -430,18 +430,30 @@ pub fn load_projection<'a>(
     })
 }
 
-/// Packed scratch byte extent for a [`Projection`] at `rows` live rows.
+/// Physical `cudaMalloc` byte extent for a standalone 64 KiB-aligned [`Projection`] scratch
+/// at `rows` live rows (`packed_rotated_first_bytes() + 65_536`).
 pub fn packed_scratch_bytes(projection: &Projection<'_>, rows: usize) -> Result<usize> {
     let layout = ProjectionLayout::new(&projection.program, rows)?;
     let scratch_layout = ProjectionScratchLayout {
         extents: layout.extents,
         rows: layout.rows,
     };
-    scratch_layout.packed_bytes()
+    scratch_layout.packed_aligned_64k_bytes()
 }
 
-/// Compute the exact packed scratch byte extent from offline header metadata alone
-/// (matching [`packed_scratch_bytes`] without requiring loaded GPU programs).
+/// Interior view byte extent for a rotated-first [`Projection`] scratch bound inside an
+/// already 64 KiB-aligned `v41_workspace` arena (`packed_rotated_first_bytes()`).
+pub fn arena_packed_scratch_bytes(projection: &Projection<'_>, rows: usize) -> Result<usize> {
+    let layout = ProjectionLayout::new(&projection.program, rows)?;
+    let scratch_layout = ProjectionScratchLayout {
+        extents: layout.extents,
+        rows: layout.rows,
+    };
+    scratch_layout.packed_rotated_first_bytes()
+}
+
+/// Compute the exact standalone 64 KiB-aligned packed scratch byte extent from offline header
+/// metadata alone (matching [`packed_scratch_bytes`] without requiring loaded GPU programs).
 #[cfg(test)]
 pub(crate) fn scratch_bytes_for_layout(layout: &CoreWeightLayout, rows: usize) -> Result<usize> {
     let side = match layout.side {
@@ -462,11 +474,11 @@ pub(crate) fn scratch_bytes_for_layout(layout: &CoreWeightLayout, rows: usize) -
         layout.codebook.native_name(layout.bits),
         layout.width(),
     )?
-    .packed_bytes()
+    .packed_aligned_64k_bytes()
 }
 
-/// Compute the exact packed scratch byte extent for `weights` at `rows` using `programs`
-/// without allocating GPU scratch.
+/// Compute the exact standalone 64 KiB-aligned packed scratch byte extent for `weights` at `rows`
+/// using `programs` without allocating GPU scratch.
 pub fn scratch_bytes_for_weights(
     device: Device<'_>,
     programs: &Programs<'_>,
@@ -478,25 +490,41 @@ pub fn scratch_bytes_for_weights(
     packed_scratch_bytes(&projection, rows)
 }
 
-/// Allocate a single packed [`ProjectionScratch`] for `projection` at `rows` live rows.
+/// Compute the interior packed scratch byte extent for `weights` at `rows` when bound inside an
+/// already 64 KiB-aligned `v41_workspace` arena.
+pub fn arena_scratch_bytes_for_weights(
+    device: Device<'_>,
+    programs: &Programs<'_>,
+    weights: &CoreWeights<'_>,
+    rows: usize,
+    output_dtype: TrellisDType,
+) -> Result<usize> {
+    let projection = load_projection(device, programs, weights, rows, output_dtype)?;
+    arena_packed_scratch_bytes(&projection, rows)
+}
+
+/// Allocate a single standalone 64 KiB-aligned [`ProjectionScratch`] (`rotated.ptr % 65_536 == 0`)
+/// for `projection` at `rows` live rows.
+#[track_caller]
 pub fn allocate_packed_scratch<'a>(
     device: Device<'a>,
     projection: &Projection<'_>,
     rows: usize,
     tag: Tag,
 ) -> Result<ProjectionScratch<'a>> {
-    ProjectionLayout::new(&projection.program, rows)?.allocate_packed(device, tag)
+    ProjectionLayout::new(&projection.program, rows)?.allocate_packed_aligned_64k(device, tag)
 }
 
-/// Bind a [`ProjectionScratch`] directly onto a caller-owned `backing` allocation
-/// (for example a `"scratch"` view carved out of a `v41_workspace` arena), delegating
-/// directly to [`ProjectionLayout::bind_packed`] with zero extra device allocations.
+/// Bind a rotated-first [`ProjectionScratch`] directly onto a 64 KiB-aligned caller-owned
+/// `backing` allocation (for example a `"scratch"` view carved out of a `v41_workspace` arena),
+/// delegating directly to [`ProjectionLayout::bind_packed_aligned_64k`] with zero extra device
+/// allocations.
 pub fn bind_packed_scratch<'a>(
     device: Device<'a>,
     layout: &ProjectionLayout,
     backing: Allocation<'a>,
 ) -> Result<ProjectionScratch<'a>> {
-    layout.bind_packed(device, backing)
+    layout.bind_packed_aligned_64k(device, backing)
 }
 
 /// Record `trellis`, `suh`, and `svh` into `inventory` under `{stem}.{trellis,suh,svh}`.
@@ -850,7 +878,7 @@ mod tests {
                 extents: shared.extents.clone(),
                 rows: shared.rows,
             };
-            let packed_bytes = shared.packed_bytes()?;
+            let packed_bytes = shared.packed_rotated_first_bytes()?;
             let ws_layout = cuteafd_loader_deepseek::serving_capacity::v41_workspace::projection(
                 rows,
                 k,
@@ -865,10 +893,13 @@ mod tests {
             )?;
             let scratch_view = arena.view("scratch", packed_bytes)?;
             let expected_base = scratch_view.buffer.ptr as usize;
+            assert_eq!(expected_base % cuteafd_core::aligned_device::DEVICE_ALIGN_64K, 0);
             let scratch = bind_packed_scratch(device, &layout, scratch_view)?;
             assert_eq!(scratch._owners.len(), 1);
             assert_eq!(scratch.rows, rows);
             assert_eq!(scratch._owners["projection arena"].buffer.ptr as usize, expected_base);
+            assert_eq!(scratch.buffers["rotated"].ptr as usize, expected_base);
+            assert_eq!(scratch.buffers["rotated"].ptr as usize % cuteafd_core::aligned_device::DEVICE_ALIGN_64K, 0);
 
             let mut table_bytes = vec![0u8; 8];
             device.run(|| library.copy_d2h_quiescent(&mut table_bytes, scratch.buffers["table"]))?;

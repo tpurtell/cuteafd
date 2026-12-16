@@ -94,7 +94,14 @@ impl<'a> TargetHeadWeights<'a> {
         };
         let buffers = STRIDES
             .into_iter()
-            .map(|n| DeviceAllocation::new(self.library, n * capacity, Tag::workspace("v41/target-head")))
+            .enumerate()
+            .map(|(i, n)| {
+                if i == 3 {
+                    DeviceAllocation::aligned_64k(self.library, n * capacity, Tag::workspace("v41/target-head"))
+                } else {
+                    DeviceAllocation::new(self.library, n * capacity, Tag::workspace("v41/target-head"))
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
         ensure!(
             head.device_id() == buffers[0].buffer.device_id
@@ -179,6 +186,7 @@ impl<'a> TargetHeadWave<'a, '_> {
         );
         Ok(V41VocabularyProjection::WORKSPACE_BYTES
             + capacity * STRIDES.iter().sum::<usize>()
+            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
             + TargetSamplingWave::device_bytes(capacity, SAMPLING_VOCAB))
     }
     fn b(&self, i: usize) -> CuteafdDeviceBuffer {
@@ -612,6 +620,7 @@ mod sampling_budget_tests {
             assert_eq!(TargetHeadWave::device_bytes(capacity).unwrap(),
                 V41VocabularyProjection::WORKSPACE_BYTES
                     + capacity * (40960 + 16 + 10240 + 10240 + 129280 * 4 + 4 + 4)
+                    + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD
                     + TargetSamplingWave::device_bytes(capacity, 129280));
         }
     }

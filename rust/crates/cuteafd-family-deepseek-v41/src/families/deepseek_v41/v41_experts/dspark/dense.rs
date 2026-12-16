@@ -27,7 +27,11 @@ pub struct DenseLayouts {
 }
 
 fn scratch(weight: &CoreWeightLayout, rows: usize) -> Result<usize> {
-    ProjectionScratchLayout::for_weight(weight, rows)?.packed_bytes()
+    ProjectionScratchLayout::for_weight(weight, rows)?.packed_aligned_64k_bytes()
+}
+
+fn arena_scratch(weight: &CoreWeightLayout, rows: usize) -> Result<usize> {
+    ProjectionScratchLayout::for_weight(weight, rows)?.packed_rotated_first_bytes()
 }
 
 impl DenseLayouts {
@@ -69,7 +73,7 @@ impl DenseLayouts {
     pub fn projection_bytes(&self, kind: ProjectionKind, capacity: u32, external_input: bool) -> Result<usize> {
         let weight = self.weight(kind)?;
         let rows = capacity as usize;
-        Ok(v41_workspace::projection(rows, weight.shape[1], weight.shape[0], scratch(weight, rows)?, !external_input)?.bytes())
+        Ok(v41_workspace::projection(rows, weight.shape[1], weight.shape[0], arena_scratch(weight, rows)?, !external_input)?.bytes())
     }
     /// The thirteen projections one draft wave and its main context run.
     pub fn projection_wave_bytes(&self, capacity: u32) -> Result<usize> {
@@ -85,8 +89,13 @@ impl DenseLayouts {
     pub fn attention_output_bytes(&self, stage: usize, capacity: u32) -> Result<usize> {
         let rows = capacity as usize;
         let wo_a = &self.stages.get(stage).context("invalid dSpark EXL3 stage")?.wo_a;
-        self.projection_bytes(ProjectionKind::OutputB(stage), capacity, false)?.checked_add(scratch(wo_a, rows)?
-            + rows * (65536 + 256 + v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES)).context("dSpark attention output overflow")
+        self.projection_bytes(ProjectionKind::OutputB(stage), capacity, false)?
+            .checked_add(
+                scratch(wo_a, rows)?
+                    + rows * (65536 + 256 + v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES)
+                    + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD,
+            )
+            .context("dSpark attention output overflow")
     }
     /// The widest stage, so every stage fits one budget.
     pub fn attention_wave_bytes(&self, requests: u32, width: usize) -> Result<usize> {
@@ -101,14 +110,22 @@ impl DenseLayouts {
     }
     pub fn shared_ffn_bytes(&self, capacity: u32) -> Result<usize> {
         let rows = capacity as usize;
-        self.stages.iter().try_fold(0, |widest, stage|
-            Ok((scratch(&stage.shared[0], rows)? + scratch(&stage.shared[1], rows)? + rows * 4608 * 3).max(widest)))
+        self.stages.iter().try_fold(0, |widest, stage| {
+            Ok((scratch(&stage.shared[0], rows)?
+                + scratch(&stage.shared[1], rows)?
+                + rows * 4608 * 3
+                + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+                .max(widest))
+        })
     }
     pub fn main_context_bytes(&self, capacity: u32) -> Result<usize> {
         let kv = (0..3).try_fold(0usize, |sum, stage|
             Ok::<_, anyhow::Error>(sum + self.projection_bytes(ProjectionKind::Kv(stage), capacity, true)?))?;
-        Ok(self.projection_bytes(ProjectionKind::Main, capacity, false)? + kv + 3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES
-            + capacity as usize * (10240 + 256 + 8 + 3 * 1024))
+        Ok(self.projection_bytes(ProjectionKind::Main, capacity, false)?
+            + kv
+            + 3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES
+            + capacity as usize * (10240 + 256 + 8 + 3 * 1024)
+            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
     }
 
     /// The loaded weights' own sizes must be these: admission was made with them.

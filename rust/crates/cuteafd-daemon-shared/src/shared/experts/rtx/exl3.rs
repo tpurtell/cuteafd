@@ -4,8 +4,8 @@ use super::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxSelectionPolic
 use crate::shared::experts::{
     exl3::{
         execution::{
-            Exl3Epilogue, Exl3Modules, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan,
-            Exl3RowPolicy, Exl3Workspace,
+            Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Modules, Exl3Prefill, Exl3ReductionPlan,
+            Exl3RowPolicy, Exl3Workspace, Exl3WorkspaceAlign,
         },
         Exl3Weights,
     },
@@ -120,8 +120,9 @@ impl<'a> Exl3Tp2Weights<'a> {
         let shard = if ranks == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } };
         validate_shard_package(package, max_rows, row_policy, selection, geometry,
             u64::from(geometry.intermediate) / ranks as u64, Exl3Prefill::A16)?;
-        let workspace_bytes = Exl3Tp2::workspace_bytes_for_selection(package, geometry.hidden as usize,
-            max_rows, row_policy, selection, Exl3Tp2::input_format_for(geometry), Exl3Prefill::A16)?;
+        let workspace_bytes = Exl3Tp2::workspace_bytes_for_selection_aligned(package, geometry.hidden as usize,
+            max_rows, row_policy, selection, Exl3Tp2::input_format_for(geometry), Exl3Prefill::A16,
+            Exl3WorkspaceAlign::for_rtx_geometry(geometry))?;
         let weights = device.own(|| {
             let mut weights = Vec::with_capacity(regions.len());
             for (stage, region) in regions.iter().enumerate() {
@@ -139,8 +140,9 @@ impl<'a> Exl3Tp2Weights<'a> {
     /// The same resident weights admitted at another row capacity: lanes built
     /// from it select packages, workspace and output at `max_rows`.
     pub fn with_max_rows(&self, max_rows: usize) -> Result<Self> {
-        let workspace_bytes = Exl3Tp2::workspace_bytes_for_selection(&self.package, self.geometry.hidden as usize,
-            max_rows, self.row_policy, self.selection, Exl3Tp2::input_format_for(self.geometry), self.prefill)?;
+        let workspace_bytes = Exl3Tp2::workspace_bytes_for_selection_aligned(&self.package, self.geometry.hidden as usize,
+            max_rows, self.row_policy, self.selection, Exl3Tp2::input_format_for(self.geometry), self.prefill,
+            Exl3WorkspaceAlign::for_rtx_geometry(self.geometry))?;
         Ok(Self { max_rows, workspace_bytes, ..self.clone() })
     }
     pub fn execution_with_modules(&self, modules: Option<Vec<Exl3Modules<'a>>>) -> Result<Exl3Tp2<'a>> {
@@ -353,8 +355,32 @@ impl<'a> Exl3Tp2<'a> {
         format: Exl3InputFormat,
         prefill: Exl3Prefill,
     ) -> Result<usize> {
-        let sizes = Self::allocation_sizes_for_selection(package, hidden, max_rows, row_policy, selection, format,
-            prefill)?;
+        Self::workspace_bytes_for_selection_aligned(
+            package,
+            hidden,
+            max_rows,
+            row_policy,
+            selection,
+            format,
+            prefill,
+            Exl3WorkspaceAlign::Standard,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn workspace_bytes_for_selection_aligned(
+        package: &Path,
+        hidden: usize,
+        max_rows: usize,
+        row_policy: Exl3RowPolicy,
+        selection: RtxSelectionPolicy,
+        format: Exl3InputFormat,
+        prefill: Exl3Prefill,
+        align: Exl3WorkspaceAlign,
+    ) -> Result<usize> {
+        let sizes = Self::allocation_sizes_for_selection_aligned(
+            package, hidden, max_rows, row_policy, selection, format, prefill, align,
+        )?;
         sizes[0].checked_add(sizes[1]).context("EXL3 TP2 workspace overflow")
     }
 
@@ -363,6 +389,29 @@ impl<'a> Exl3Tp2<'a> {
     pub fn allocation_sizes_for_selection(package: &Path, hidden: usize, max_rows: usize,
         row_policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat,
         prefill: Exl3Prefill) -> Result<[usize; 2]> {
+        Self::allocation_sizes_for_selection_aligned(
+            package,
+            hidden,
+            max_rows,
+            row_policy,
+            selection,
+            format,
+            prefill,
+            Exl3WorkspaceAlign::Standard,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocation_sizes_for_selection_aligned(
+        package: &Path,
+        hidden: usize,
+        max_rows: usize,
+        row_policy: Exl3RowPolicy,
+        selection: RtxSelectionPolicy,
+        format: Exl3InputFormat,
+        prefill: Exl3Prefill,
+        align: Exl3WorkspaceAlign,
+    ) -> Result<[usize; 2]> {
         let paths = selected_directories(package, max_rows, row_policy, selection, prefill)?;
         for (path, capacity) in paths.iter().zip(selected_capacities(max_rows, row_policy, selection)?) {
             let metadata = path.join("v41_exl3.json");
@@ -378,7 +427,7 @@ impl<'a> Exl3Tp2<'a> {
         if selection == RtxSelectionPolicy::CanonicalDecode {
             Exl3ReductionPlan::new(&paths)?;
         }
-        Ok([Exl3Workspace::plan(&paths, format, Exl3Epilogue::Sum)?,
+        Ok([Exl3Workspace::plan_with_align(&paths, format, Exl3Epilogue::Sum, align)?,
             usize::try_from(cuteafd_loader_placement::serving_capacity::exl3_rtx_output_bytes(
                 max_rows as u64, hidden as u64)?)?])
     }
@@ -503,8 +552,9 @@ impl<'a> Exl3Tp2<'a> {
             devices[0].id != devices[1].id && std::ptr::eq(devices[0].library, devices[1].library),
             "invalid EXL3 TP2 device pair"
         );
+        let align = Exl3WorkspaceAlign::for_rtx_geometry(geometry);
         let workspace_bytes = [
-            Self::workspace_bytes_for_selection(
+            Self::workspace_bytes_for_selection_aligned(
                 packages[0],
                 geometry.hidden as usize,
                 max_rows,
@@ -512,8 +562,9 @@ impl<'a> Exl3Tp2<'a> {
                 selection,
                 Self::input_format_for(geometry),
                 prefill,
+                align,
             )?,
-            Self::workspace_bytes_for_selection(
+            Self::workspace_bytes_for_selection_aligned(
                 packages[1],
                 geometry.hidden as usize,
                 max_rows,
@@ -521,6 +572,7 @@ impl<'a> Exl3Tp2<'a> {
                 selection,
                 Self::input_format_for(geometry),
                 prefill,
+                align,
             )?,
         ];
         let mut remaining = [0; 2];
@@ -667,8 +719,9 @@ impl<'a> Exl3Tp2<'a> {
         geometry: ExpertGeometry, selection: RtxSelectionPolicy) -> Result<usize> {
         let policy = Exl3RowPolicy::for_geometry(geometry);
         validate_whole_package(package, max_rows, policy, selection, geometry)?;
-        Self::workspace_bytes_for_selection(package, geometry.hidden as usize,
-            max_rows, policy, selection, Self::input_format_for(geometry), Exl3Prefill::A16)
+        Self::workspace_bytes_for_selection_aligned(package, geometry.hidden as usize,
+            max_rows, policy, selection, Self::input_format_for(geometry), Exl3Prefill::A16,
+            Exl3WorkspaceAlign::for_rtx_geometry(geometry))
     }
 
     /// Named physical requests for callers which reconcile each allocation.
@@ -680,7 +733,12 @@ impl<'a> Exl3Tp2<'a> {
         let manifests = directories.iter().map(|path| -> Result<serde_json::Value> {
             Ok(serde_json::from_slice(&crate::shared::experts::exl3::read_export_manifest_bytes(path, None)?)?)
         }).collect::<Result<Vec<_>>>()?;
-        let physical = Exl3WorkspaceLayout::from_manifests(&manifests, Self::input_format_for(geometry) == Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?;
+        let physical = Exl3WorkspaceLayout::from_manifests_with_align(
+            &manifests,
+            Self::input_format_for(geometry) == Exl3InputFormat::Fp8K32,
+            Exl3Epilogue::Sum,
+            Exl3WorkspaceAlign::for_rtx_geometry(geometry),
+        )?;
         let capacities = selected_capacities(rows, policy, selection)?;
         let mut out = Exl3WorkspaceLayout::rtx_receipts(
             physical.owners.iter().map(|owner| (owner.name.as_str(), owner.bytes)), &capacities)?
@@ -743,9 +801,9 @@ impl<'a> Exl3Tp2<'a> {
         validate_layers(&layers, 0)?;
         let geometry = expert_geometry();
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
-        let workspace_bytes = Self::workspace_bytes_for_selection(package,
+        let workspace_bytes = Self::workspace_bytes_for_selection_aligned(package,
             geometry.hidden as usize, max_rows, row_policy, selection, Self::input_format_for(geometry),
-            prefill)?;
+            prefill, Exl3WorkspaceAlign::for_rtx_geometry(geometry))?;
         validate_whole_package(package, max_rows, row_policy, selection, geometry)?;
         let plans = layers.iter().map(|&layer| Exl3Weights::plan(catalog,
             ExpertLayer::BackboneFull { layer })).collect::<Result<Vec<_>>>()?;
@@ -801,10 +859,11 @@ impl<'a> Exl3Tp2<'a> {
             self.selection,
             self.prefill,
         )?;
+        let align = Exl3WorkspaceAlign::for_rtx_geometry(self.geometry);
         self.executions = Some(self.device.own(|| {
             let arena = match &serial {
                 Some((arena, _)) => arena.clone(),
-                None => Exl3Workspace::new(self.device.library, &paths, Exl3Epilogue::Sum)?,
+                None => Exl3Workspace::new_aligned(self.device.library, &paths, Exl3Epilogue::Sum, align)?,
             };
             let modules = match modules {
                 Some(modules) => modules,

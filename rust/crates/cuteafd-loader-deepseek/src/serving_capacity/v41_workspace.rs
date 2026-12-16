@@ -1,49 +1,99 @@
 //! Physical layouts for independently retired V4.1 workspace sets.
-use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use anyhow::{ensure, Result};
+use cuteafd_core::aligned_device::DEVICE_ALIGN_64K;
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 
-fn layout(component: &str, planes: impl IntoIterator<Item = (String, usize)>) -> Result<WeightArenaLayout> {
-    WeightArenaLayout::new(format!("v41/{component}"), planes.into_iter().map(|(name, bytes)| (name, bytes.max(1))))
+const ALIGN_256: usize = WeightArenaLayout::ALIGNMENT;
+
+fn layout(
+    component: &str,
+    planes: impl IntoIterator<Item = (String, usize, usize)>,
+) -> Result<WeightArenaLayout> {
+    WeightArenaLayout::new_aligned_64k(
+        format!("v41/{component}"),
+        planes.into_iter().map(|(name, bytes, align)| (name, bytes.max(1), align)),
+    )
 }
 
 pub fn hc(rows: usize) -> Result<WeightArenaLayout> {
     ensure!((1..=8256).contains(&rows), "invalid mHC workspace rows");
-    layout("hc", [("residual", 40960), ("incoming_pre", 16), ("next_pre", 16),
-        ("post", 16), ("comb", 64), ("collapsed", 10240), ("normalized", 10240),
-        ("sublayer", 10240), ("output", 40960)].map(|(name, stride)| (name.into(), rows * stride)))
+    // Place `normalized` (the activation feeding every downstream decode GEMM/trellis/EXL3 op)
+    // first at offset 0 (64 KiB aligned). Placing the 5 large row planes before the small
+    // mHC scalars keeps internal padding identical to 256-byte packing while also landing
+    // `collapsed`, `sublayer`, `residual`, and `output` on 64 KiB boundaries at 64/8256 rows.
+    layout(
+        "hc",
+        [
+            ("normalized", 10240, DEVICE_ALIGN_64K),
+            ("collapsed", 10240, ALIGN_256),
+            ("sublayer", 10240, ALIGN_256),
+            ("residual", 40960, ALIGN_256),
+            ("output", 40960, ALIGN_256),
+            ("incoming_pre", 16, ALIGN_256),
+            ("next_pre", 16, ALIGN_256),
+            ("post", 16, ALIGN_256),
+            ("comb", 64, ALIGN_256),
+        ]
+        .map(|(name, stride, align)| (name.into(), rows * stride, align)),
+    )
 }
 
 pub fn window(rows: usize, unit: usize, layers: &[usize], scratch: usize) -> Result<WeightArenaLayout> {
     ensure!(unit > 0 && unit <= rows && rows <= 8256 && !layers.is_empty(), "invalid window workspace geometry");
-    let mut planes = vec![("scratch".into(), scratch), ("alpha".into(), 4),
-        ("input".into(), unit * 10240), ("projected".into(), unit * 1024),
-        ("normalized".into(), unit * 1024), ("positions".into(), unit * 8),
-        ("frequencies".into(), unit * 256)];
+    // `input` (unit * 10240 is an exact multiple of 64 KiB for 64/2752 rows) precedes `scratch`
+    // (whose rotated-first ProjectionScratch puts `rotated` at offset 0), giving both 64 KiB
+    // alignment with zero internal padding at decode/prefill row counts.
+    let mut planes = vec![
+        ("input".into(), unit * 10240, DEVICE_ALIGN_64K),
+        ("scratch".into(), scratch, DEVICE_ALIGN_64K),
+        ("projected".into(), unit * 1024, ALIGN_256),
+        ("normalized".into(), unit * 1024, ALIGN_256),
+        ("positions".into(), unit * 8, ALIGN_256),
+        ("frequencies".into(), unit * 256, ALIGN_256),
+        ("alpha".into(), 4, ALIGN_256),
+    ];
     for layer in layers {
-        planes.extend([("values", 512), ("scales", 16), ("destinations", 8)]
-            .map(|(name, stride)| (format!("layer{layer}.{name}"), rows * stride)));
+        planes.extend(
+            [("values", 512), ("scales", 16), ("destinations", 8)]
+                .map(|(name, stride)| (format!("layer{layer}.{name}"), rows * stride, ALIGN_256)),
+        );
     }
     layout("window-proposal", planes)
 }
 
 pub fn engram(unit: usize, scratch: usize) -> Result<WeightArenaLayout> {
     ensure!((1..=4096).contains(&unit), "invalid Engram workspace unit");
-    layout("engram-layer", [("output", unit * 40960), ("residual", unit * 40960),
-        ("embeddings", unit * 24 * 512), ("text_mask", unit), ("projected", unit * 51200),
-        ("scratch", scratch), ("alpha", 4)].map(|(name, bytes)| (name.into(), bytes)))
+    layout(
+        "engram-layer",
+        [
+            ("embeddings", unit * 24 * 512, DEVICE_ALIGN_64K),
+            ("output", unit * 40960, DEVICE_ALIGN_64K),
+            ("residual", unit * 40960, DEVICE_ALIGN_64K),
+            ("projected", unit * 51200, DEVICE_ALIGN_64K),
+            ("scratch", scratch, DEVICE_ALIGN_64K),
+            ("text_mask", unit, ALIGN_256),
+            ("alpha", 4, ALIGN_256),
+        ]
+        .map(|(name, bytes, align)| (name.into(), bytes, align)),
+    )
 }
 
 pub fn projection(rows: usize, k: usize, n: usize, scratch: usize, owned_input: bool) -> Result<WeightArenaLayout> {
     ensure!((1..=4096).contains(&rows) && k > 0 && n > 0, "invalid draft projection geometry");
-    let mut planes = vec![("scratch".into(), scratch), ("output".into(), rows * n * 2)];
-    if owned_input { planes.push(("input".into(), rows * k * 2)); }
-    planes.push(("alpha".into(), 4));
+    let mut planes = Vec::with_capacity(4);
+    if owned_input {
+        planes.push(("input".into(), rows * k * 2, DEVICE_ALIGN_64K));
+    }
+    planes.push(("scratch".into(), scratch, DEVICE_ALIGN_64K));
+    planes.push(("output".into(), rows * n * 2, ALIGN_256));
+    planes.push(("alpha".into(), 4, ALIGN_256));
     layout("draft-projection", planes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
 
     #[test]
     fn census9_components_match_payloads_and_independent_backing_tails() -> Result<()> {
@@ -74,10 +124,10 @@ mod tests {
             }
         }
         for (sets, old_count, old_payload, new_payload, old_tail, new_tail) in [
-            (hc_sets, 162, 1_944_746_496, 1_944_751_104, 38_535_168, 26_571_776),
-            (window_sets, 381, 240_074_252, 240_075_008, 86_664_192, 3_194_624),
-            (engram_sets, 42, 894_559_896, 894_560_792, 29_495_296, 3_020_264),
-            (projection_sets, 122, 309_213_312, 309_213_312, 18_226_176, 15_590_308),
+            (hc_sets, 162, 1_944_746_496, 1_945_930_752, 38_535_168, 25_392_128),
+            (window_sets, 381, 240_074_252, 240_271_616, 86_664_192, 2_998_016),
+            (engram_sets, 42, 894_559_896, 894_954_008, 29_495_296, 2_627_048),
+            (projection_sets, 122, 309_213_312, 312_072_320, 18_226_176, 15_713_188),
         ] {
             let old_requests = sets.iter().flat_map(|set| set.views().values()
                 .map(|view| view.bytes() as u64)).collect::<Vec<_>>();
@@ -94,14 +144,29 @@ mod tests {
     #[test]
     fn packed_components_preserve_planes_and_one_physical_extent() -> Result<()> {
         for rows in [1, 16, 64, 256, 4096] {
-            for layout in [hc(rows)?, window(rows, rows, &(0..40).collect::<Vec<_>>(), 12345)?,
-                engram(rows, 12345)?, projection(rows, 5120, 512, 12345, true)?,
-                projection(rows, 5120, 512, 12345, false)?] {
+            let hc_layout = hc(rows)?;
+            assert_eq!(hc_layout.view("normalized").unwrap().offset() % DEVICE_ALIGN_64K, 0);
+            let win_layout = window(rows, rows, &(0..40).collect::<Vec<_>>(), 12345)?;
+            assert_eq!(win_layout.view("input").unwrap().offset() % DEVICE_ALIGN_64K, 0);
+            assert_eq!(win_layout.view("scratch").unwrap().offset() % DEVICE_ALIGN_64K, 0);
+            let eng_layout = engram(rows, 12345)?;
+            for name in ["embeddings", "output", "residual", "projected", "scratch"] {
+                assert_eq!(eng_layout.view(name).unwrap().offset() % DEVICE_ALIGN_64K, 0);
+            }
+            let proj_owned = projection(rows, 5120, 512, 12345, true)?;
+            assert_eq!(proj_owned.view("input").unwrap().offset() % DEVICE_ALIGN_64K, 0);
+            assert_eq!(proj_owned.view("scratch").unwrap().offset() % DEVICE_ALIGN_64K, 0);
+            let proj_borrowed = projection(rows, 5120, 512, 12345, false)?;
+            assert_eq!(proj_borrowed.view("scratch").unwrap().offset() % DEVICE_ALIGN_64K, 0);
+
+            for layout in [hc_layout, win_layout, eng_layout, proj_owned, proj_borrowed] {
+                assert_eq!(layout.base_align(), DEVICE_ALIGN_64K);
                 let mut planes = layout.views().values().collect::<Vec<_>>();
                 planes.sort_by_key(|view| view.offset());
                 assert!(planes.iter().all(|view| view.offset() % 256 == 0 && view.bytes() > 0));
                 assert!(planes.windows(2).all(|pair| pair[0].offset() + pair[0].bytes() <= pair[1].offset()));
-                assert_eq!(planes.last().unwrap().offset() + planes.last().unwrap().bytes(), layout.bytes());
+                assert_eq!(planes.last().unwrap().offset() + planes.last().unwrap().bytes(), layout.view_bytes());
+                assert_eq!(layout.bytes(), layout.view_bytes() + DEVICE_ALIGN_64K_PAD);
             }
         }
         Ok(())

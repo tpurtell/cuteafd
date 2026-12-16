@@ -41,7 +41,9 @@ impl<'a> BackboneSharedStorage<'a> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
             "invalid shared expert storage rows/unit");
-        Ok(SharedFfnStorage::storage_bytes(library, unit)? + Self::plane_sizes(rows).into_iter().sum::<usize>())
+        Ok(SharedFfnStorage::storage_bytes(library, unit)?
+            + Self::plane_sizes(rows).into_iter().sum::<usize>()
+            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
     }
     fn plane_sizes(rows: u32) -> [usize; 2] { [rows as usize * 10240; 2] }
     pub fn new(library: &'a NativeLibrary, rows: u32, unit: u32) -> Result<Rc<Self>> {
@@ -50,7 +52,7 @@ impl<'a> BackboneSharedStorage<'a> {
         Ok(Rc::new(Self {
             stream: LoadStream { library, raw: library.cuda_stream_create()? },
             inner: SharedFfnStorage::new(library, unit)?,
-            input: DeviceAllocation::new(library, input, Tag::workspace("v41/backbone-shared"))?,
+            input: DeviceAllocation::aligned_64k(library, input, Tag::workspace("v41/backbone-shared"))?,
             result: DeviceAllocation::new(library, result, Tag::workspace("v41/backbone-shared"))?, rows, unit,
         }))
     }
@@ -73,7 +75,7 @@ impl<'a> BackboneSharedStorage<'a> {
         Ok(Rc::new(Self {
             stream: LoadStream { library, raw: library.cuda_stream_create()? },
             inner,
-            input: DeviceAllocation::new(library, input, Tag::workspace("v41/backbone-shared"))?,
+            input: DeviceAllocation::aligned_64k(library, input, Tag::workspace("v41/backbone-shared"))?,
             result: DeviceAllocation::new(library, result, Tag::workspace("v41/backbone-shared"))?, rows, unit,
         }))
     }
@@ -254,7 +256,9 @@ impl<'a> BackboneSharedWeights<'a> {
                 self.library, programs, [&weights[0], &weights[1], &weights[2]], unit,
             )?,
         };
-        Ok(inner + BackboneSharedStorage::plane_sizes(rows).into_iter().sum::<usize>())
+        Ok(inner
+            + BackboneSharedStorage::plane_sizes(rows).into_iter().sum::<usize>()
+            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
     }
     pub fn wave_bytes(&self, capacity: u32) -> Result<usize> {
         self.storage_bytes(capacity, capacity)

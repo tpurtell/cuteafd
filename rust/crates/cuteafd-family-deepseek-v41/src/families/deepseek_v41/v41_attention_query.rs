@@ -231,7 +231,8 @@ impl<'a> AttentionQueryWeights<'a> {
             QueryWeightsBackend::Trellis { programs, wq_a, wq_b } => {
                 let device = Device { library: self.library, id: self.device_id()? };
                 let mut bytes = unit as usize * ROW_BYTES.iter().enumerate()
-                    .filter(|(i, _)| *i != 4 || cfg!(test)).map(|(_, bytes)| bytes).sum::<usize>();
+                    .filter(|(i, _)| *i != 4 || cfg!(test)).map(|(_, bytes)| bytes).sum::<usize>()
+                    + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
                 bytes += v41_trellis_core::scratch_bytes_for_weights(device, programs, wq_a, unit as usize, TrellisDType::Bf16)?;
                 if let Some(wq_b) = wq_b {
                     bytes += v41_trellis_core::scratch_bytes_for_weights(device, programs, wq_b, unit as usize, TrellisDType::Bf16)?;
@@ -330,8 +331,13 @@ impl<'a> AttentionQueryWeights<'a> {
             buffers: ROW_BYTES
                 .into_iter().enumerate()
                 .map(|(i, n)| {
-                    if i == 4 && !cfg!(test) { Ok(None) }
-                    else { DeviceAllocation::new(self.library, n * unit as usize, Tag::workspace("v41/attention-query")).map(Some) }
+                    if i == 4 && !cfg!(test) {
+                        Ok(None)
+                    } else if matches!(i, 0 | 2) {
+                        DeviceAllocation::aligned_64k(self.library, n * unit as usize, Tag::workspace("v41/attention-query")).map(Some)
+                    } else {
+                        DeviceAllocation::new(self.library, n * unit as usize, Tag::workspace("v41/attention-query")).map(Some)
+                    }
                 })
                 .collect::<Result<Vec<_>>>()?,
             guard: crate::shared::memory::row_window::ScratchGuard::new(self.library, readers)?,
@@ -522,7 +528,8 @@ impl AttentionQueryWave<'_, '_> {
     }
     fn bytes_with_mode(library:&NativeLibrary,capacity:u32,split_query_b:bool,decode:bool)->Result<usize> {
         let mut bytes = 4 + capacity as usize * ROW_BYTES.iter().enumerate()
-            .filter(|(i, _)| *i != 4 || cfg!(test)).map(|(_, bytes)| bytes).sum::<usize>();
+            .filter(|(i, _)| *i != 4 || cfg!(test)).map(|(_, bytes)| bytes).sum::<usize>()
+            + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
         for (k, n) in MATRICES.into_iter().take(if split_query_b {1} else {2}) {
             let plan = if decode {
                 library.v41_fp8_decode_matrix_plan_info(capacity, k, n)?

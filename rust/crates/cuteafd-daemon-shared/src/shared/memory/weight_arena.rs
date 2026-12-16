@@ -27,7 +27,17 @@ impl<'a, C: arena_class::Class> DeviceArena<'a, C> {
         tag: ArenaTag<C>) -> Result<Self> {
         let allocation = allocate_weight_arena(device, &layout, tag.tag())?;
         let allocation = std::rc::Rc::new(allocation);
-        ensure!(allocation.buffer.bytes == layout.bytes(), "weight arena allocation differs from admitted backing");
+        ensure!(
+            allocation.raw_buffer().bytes == layout.bytes()
+                && allocation.buffer.bytes == layout.view_bytes(),
+            "weight arena allocation differs from admitted backing"
+        );
+        if layout.base_align() == cuteafd_core::aligned_device::DEVICE_ALIGN_64K {
+            ensure!(
+                allocation.buffer.ptr as usize % cuteafd_core::aligned_device::DEVICE_ALIGN_64K == 0,
+                "64 KiB aligned weight arena base is not 64 KiB aligned"
+            );
+        }
         Ok(Self { layout, allocation, tag })
     }
     /// The one tag every view of this arena carries.
@@ -69,8 +79,16 @@ fn allocate_weight_arena<'a>(device: Device<'a>,
             name: name.clone(), offset: view.offset(), bytes: view.bytes(),
         }).collect(),
     });
-    let mut allocation = Allocation::weight_arena(device, layout.bytes(), layout.id(), tag)?;
-    registration.bind(allocation.buffer.ptr as usize);
+    let mut allocation = if layout.base_align() == cuteafd_core::aligned_device::DEVICE_ALIGN_64K {
+        Allocation::weight_arena_aligned_64k(device, layout.view_bytes(), layout.id(), tag)?
+    } else {
+        Allocation::weight_arena(device, layout.bytes(), layout.id(), tag)?
+    };
+    let raw = allocation.raw_buffer();
+    let base_shift = (allocation.buffer.ptr as usize)
+        .checked_sub(raw.ptr as usize)
+        .context("aligned weight arena interior precedes raw backing")?;
+    registration.bind_shifted(raw.ptr as usize, base_shift);
     allocation.register_weight_arena(registration);
     Ok(allocation)
 }
@@ -84,13 +102,7 @@ pub fn workspace_arena<'a>(library: &'a cuteafd_ffi::NativeLibrary,
     let device = Device { library, id: library.cuda_get_device()? };
     let id = format!("{}.gpu{}.{}", layout.id(), device.id,
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let mut planes = layout.views().iter().collect::<Vec<_>>();
-    planes.sort_by_key(|(_, view)| view.offset());
-    let renamed = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(id,
-        planes.into_iter().map(|(name, view)| (name.clone(), view.bytes())))?;
-    ensure!(renamed.bytes() == layout.bytes() && renamed.views() == layout.views(),
-        "workspace arena identity changed its layout");
-    let layout = renamed;
+    let layout = layout.with_id(id)?;
     DeviceArena::new(device, layout, tag)
 }
 

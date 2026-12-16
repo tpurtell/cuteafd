@@ -78,7 +78,7 @@ impl<'library> DsparkWeights<'library> {
                 weight: self.auxiliary.get(&format!("mtp.{stage}.attn.wo_a.weight"))?,
             },
             projection,
-            input: DeviceAllocation::new(library, capacity as usize * 65536, Tag::drafter_workspace("v41/draft-attention-output"))?,
+            input: DeviceAllocation::aligned_64k(library, capacity as usize * 65536, Tag::drafter_workspace("v41/draft-attention-output"))?,
             frequencies: DeviceAllocation::new(library, capacity as usize * 256, Tag::drafter_workspace("v41/draft-attention-output"))?,
             capacity,
             graph: BindingGraphs::new(library, "dspark_attention_output")?,
@@ -104,7 +104,8 @@ impl<'weights, 'library> DsparkAttentionOutput<'weights, 'library> {
             TrellisDType::Bf16,
         )?;
         Ok(scratch
-            + capacity as usize * (65536 + 256 + v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES))
+            + capacity as usize * (65536 + 256 + v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES)
+            + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
     }
 
     pub fn trellis_device_bytes(
@@ -154,11 +155,11 @@ impl<'weights, 'library> DsparkAttentionOutput<'weights, 'library> {
                 norm: library.v41_attention_ops()?,
                 row_copy: library.v41_peer_copy()?,
                 rope_rotated: DeviceAllocation::new(library, capacity as usize * v41_trellis_core::WO_A_FULL_IN_ROW_BYTES, tag)?,
-                slice_in: DeviceAllocation::new(library, capacity as usize * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES, tag)?,
+                slice_in: DeviceAllocation::aligned_64k(library, capacity as usize * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES, tag)?,
                 slice_out: DeviceAllocation::new(library, capacity as usize * v41_trellis_core::WO_A_SLICE_OUT_ROW_BYTES, tag)?,
             },
             projection,
-            input: DeviceAllocation::new(library, capacity as usize * 65536, tag)?,
+            input: DeviceAllocation::aligned_64k(library, capacity as usize * 65536, tag)?,
             frequencies: DeviceAllocation::new(library, capacity as usize * 256, tag)?,
             capacity,
             graph: BindingGraphs::new(library, "dspark_attention_output")?,
@@ -173,7 +174,10 @@ impl DsparkAttentionOutput<'_, '_> {
             (1..=4096).contains(&capacity),
             "invalid dSpark attention output capacity"
         );
-        Ok(library.v41_fp8_matrix_plan_info(capacity, 32768, 8192)?.scratch_bytes as usize + 4 + capacity as usize * (65536 + 256))
+        Ok(library.v41_fp8_matrix_plan_info(capacity, 32768, 8192)?.scratch_bytes as usize
+            + 4
+            + capacity as usize * (65536 + 256)
+            + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
     }
     pub fn device_bytes(library: &NativeLibrary, capacity: u32) -> Result<usize> {
         DsparkProjection::device_bytes(library, ProjectionKind::OutputB(0), capacity)?

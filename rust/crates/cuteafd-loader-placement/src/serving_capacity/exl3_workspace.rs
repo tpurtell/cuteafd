@@ -3,6 +3,66 @@ use super::{product, sum, CacheGeometryError};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Alignment policy for retained EXL3 expert workspace buffers (#898 / #28352).
+///
+/// `Align64K` over-allocates each SM120 GEMM/activation buffer by `DEVICE_ALIGN_64K_PAD`
+/// (65_536 B) so the exposed device pointer satisfies `ptr % 65_536 == 0` while keeping
+/// every allocated byte accounted once in `memory_ledger`. `Standard` preserves raw 256-byte
+/// `cudaMalloc` sizing for non-V4.1 families and Spark SM121 workers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Exl3WorkspaceAlign {
+    #[default]
+    Standard,
+    Align64K,
+}
+
+impl Exl3WorkspaceAlign {
+    /// Enable 64 KiB alignment for V4.1 SM120 RTX target and dSpark EXL3 expert workspaces.
+    pub fn for_rtx_geometry(geometry: cuteafd_core::ExpertGeometry) -> Self {
+        let is_v41_dspark = geometry.hidden == 5120
+            && geometry.experts == 128
+            && geometry.topk == 3
+            && geometry.intermediate == 2304
+            && geometry.activation == cuteafd_core::ExpertActivation::SiluClamp10;
+        if geometry.family() == Some("v41") || is_v41_dspark {
+            Self::Align64K
+        } else {
+            Self::Standard
+        }
+    }
+
+    pub fn align_buffer(self, name: &str) -> bool {
+        self == Self::Align64K && exl3_buffer_align_64k(name)
+    }
+
+    pub fn physical_bytes(self, name: &str, logical_bytes: u64) -> Result<u64, CacheGeometryError> {
+        if self.align_buffer(name) {
+            cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(logical_bytes)
+                .map_err(|err| invalid(name, &err.to_string()))
+        } else {
+            Ok(logical_bytes)
+        }
+    }
+}
+
+/// EXL3 workspace owners whose pointers feed SM120 GEMM/activation kernels and therefore take
+/// 64 KiB interior alignment under [`Exl3WorkspaceAlign::Align64K`].
+pub fn exl3_buffer_align_64k(name: &str) -> bool {
+    matches!(
+        name,
+        "rotation_gate"
+            | "rotation_up"
+            | "fc1"
+            | "activated"
+            | "fc1_scratch"
+            | "fc2_scratch"
+            | "fc2"
+            | "output"
+            | "workspace"
+            | "wire"
+    )
+}
+
 /// RTX whole and TP2 executors both retain an F32 routed-output plane.
 pub fn exl3_rtx_output_bytes(rows: u64, hidden: u64) -> Result<u64, CacheGeometryError> {
     product("EXL3 RTX output", &[rows.max(1), hidden, 4])
@@ -92,6 +152,15 @@ impl Exl3WorkspaceLayout {
     }
 
     pub fn from_manifests(manifests: &[Value], fp8_k32: bool, epilogue: Exl3Epilogue) -> Result<Self, CacheGeometryError> {
+        Self::from_manifests_with_align(manifests, fp8_k32, epilogue, Exl3WorkspaceAlign::Standard)
+    }
+
+    pub fn from_manifests_with_align(
+        manifests: &[Value],
+        fp8_k32: bool,
+        epilogue: Exl3Epilogue,
+        align: Exl3WorkspaceAlign,
+    ) -> Result<Self, CacheGeometryError> {
         if manifests.is_empty() {
             return Err(invalid("manifests", "no capacity specializations"));
         }
@@ -141,7 +210,7 @@ impl Exl3WorkspaceLayout {
                     if buffer.zero {
                         owners.push(Exl3WorkspaceOwner {
                             name: format!("{prefix}.storage.{name}"),
-                            bytes,
+                            bytes: align.physical_bytes(name, bytes)?,
                             dtype: buffer.dtype.into(),
                         });
                     } else {
@@ -174,9 +243,10 @@ impl Exl3WorkspaceLayout {
                         .as_u64()
                         .filter(|&n| n > 0)
                         .ok_or_else(|| invalid("hidden", "missing or empty hidden extent"))?;
+                    let logical = product("EXL3 wire decode", &[rows, hidden, 2])?;
                     owners.push(Exl3WorkspaceOwner {
                         name: format!("{prefix}.wire"),
-                        bytes: product("EXL3 wire decode", &[rows, hidden, 2])?,
+                        bytes: align.physical_bytes("wire", logical)?,
                         dtype: "bytes".into(),
                     });
                 }
@@ -185,15 +255,13 @@ impl Exl3WorkspaceLayout {
             }
             states.push((prefix, state));
         }
-        owners.extend(
-            shared
-                .iter()
-                .map(|(name, (bytes, dtype))| Exl3WorkspaceOwner {
-                    name: format!("shared.{name}"),
-                    bytes: *bytes,
-                    dtype: dtype.clone(),
-                }),
-        );
+        for (name, (bytes, dtype)) in &shared {
+            owners.push(Exl3WorkspaceOwner {
+                name: format!("shared.{name}"),
+                bytes: align.physical_bytes(name, *bytes)?,
+                dtype: dtype.clone(),
+            });
+        }
         let mut names = BTreeSet::new();
         if owners
             .iter()
@@ -439,11 +507,29 @@ impl Exl3Epilogue {
 
 pub fn exl3_workspace_bytes(manifests: &[Value], fp8_k32: bool, epilogue: Exl3Epilogue)
     -> Result<u64, CacheGeometryError> {
-    exl3_workspace_bytes_from_refs(manifests.iter(), fp8_k32, epilogue)
+    exl3_workspace_bytes_from_refs_with_align(manifests.iter(), fp8_k32, epilogue, Exl3WorkspaceAlign::Standard)
+}
+
+pub fn exl3_workspace_bytes_with_align(
+    manifests: &[Value],
+    fp8_k32: bool,
+    epilogue: Exl3Epilogue,
+    align: Exl3WorkspaceAlign,
+) -> Result<u64, CacheGeometryError> {
+    exl3_workspace_bytes_from_refs_with_align(manifests.iter(), fp8_k32, epilogue, align)
 }
 
 pub fn exl3_workspace_bytes_from_refs<'a>(manifests: impl IntoIterator<Item = &'a Value>,
     fp8_k32: bool, epilogue: Exl3Epilogue) -> Result<u64, CacheGeometryError> {
+    exl3_workspace_bytes_from_refs_with_align(manifests, fp8_k32, epilogue, Exl3WorkspaceAlign::Standard)
+}
+
+pub fn exl3_workspace_bytes_from_refs_with_align<'a>(
+    manifests: impl IntoIterator<Item = &'a Value>,
+    fp8_k32: bool,
+    epilogue: Exl3Epilogue,
+    align: Exl3WorkspaceAlign,
+) -> Result<u64, CacheGeometryError> {
     let invalid = |name: &str, what: &str| CacheGeometryError::ResidentTensor {
         name: format!("EXL3 workspace/{name}"), what: what.into(),
     };
@@ -460,7 +546,10 @@ pub fn exl3_workspace_bytes_from_refs<'a>(manifests: impl IntoIterator<Item = &'
             if name != allocation || !epilogue.allocates(name) { continue; }
             let bytes = spec["bytes"].as_u64().ok_or_else(|| invalid(name, "missing byte extent"))?.max(16);
             let zero = spec["zero_on_create"].as_bool().ok_or_else(|| invalid(name, "missing initialization policy"))?;
-            if zero { private.push(bytes); continue; }
+            if zero {
+                private.push(align.physical_bytes(name, bytes)?);
+                continue;
+            }
             let dtype = spec["dtype"].as_str().ok_or_else(|| invalid(name, "missing dtype"))?;
             let entry = shared.entry(name.clone()).or_insert((0, dtype.into()));
             if entry.1 != dtype { return Err(invalid(name, "shared capacity arena has conflicting dtypes")); }
@@ -471,13 +560,16 @@ pub fn exl3_workspace_bytes_from_refs<'a>(manifests: impl IntoIterator<Item = &'
             None | Some("bf16") if fp8_k32 => {
                 let rows = manifest["capacity"].as_u64().ok_or_else(|| invalid("capacity", "missing row extent"))?;
                 let hidden = manifest["hidden"].as_u64().ok_or_else(|| invalid("hidden", "missing hidden extent"))?;
-                private.push(product("EXL3 wire decode", &[rows, hidden, 2])?);
+                let logical = product("EXL3 wire decode", &[rows, hidden, 2])?;
+                private.push(align.physical_bytes("wire", logical)?);
             }
             None | Some("bf16") => (),
             _ => return Err(invalid("input_format", "unknown wire representation")),
         }
     }
-    private.extend(shared.into_values().map(|(bytes, _)| bytes));
+    for (name, (bytes, _)) in shared {
+        private.push(align.physical_bytes(&name, bytes)?);
+    }
     sum("EXL3 capacity arenas", &private)
 }
 
@@ -510,6 +602,38 @@ mod tests {
         let mut conflict = manifests.clone();
         conflict[1]["buffers"]["scratch"]["dtype"] = json!("f32");
         assert!(exl3_workspace_bytes(&conflict, true, Exl3Epilogue::Sum).is_err());
+    }
+
+    #[test]
+    fn align_64k_adds_exact_pad_only_to_v41_activation_and_workspace_owners() {
+        use cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
+        let manifest = |rows: u64| json!({
+            "capacity": rows, "hidden": 5120, "trellis_lut": {"bytes": 32},
+            "buffers": {
+                "rotation_gate": {"bytes": rows * 10240, "allocation": "rotation_gate", "dtype": "torch.float16", "zero_on_create": false},
+                "fc1_scratch": {"bytes": rows * 4096, "allocation": "fc1_scratch", "dtype": "torch.float32", "zero_on_create": false},
+                "fc2_scratch": {"bytes": rows * 2048, "allocation": "fc2_scratch", "dtype": "torch.float32", "zero_on_create": false},
+                "packed_route_indices": {"bytes": rows * 24, "allocation": "packed_route_indices", "dtype": "torch.int32", "zero_on_create": false},
+                "workspace": {"bytes": 64, "allocation": "workspace", "dtype": "torch.int32", "zero_on_create": true}
+            }
+        });
+        let manifests = [manifest(1), manifest(64)];
+        let std_layout = Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Standard).unwrap();
+        let aligned_layout = Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K).unwrap();
+        // 3 aligned shared owners (rotation_gate, fc1_scratch, fc2_scratch)
+        // + 2 capacities * (workspace + wire) = 3 + 4 = 7 aligned owners;
+        // packed_route_indices and trellis_lut stay unpadded.
+        assert_eq!(
+            aligned_layout.bytes().unwrap() - std_layout.bytes().unwrap(),
+            7 * DEVICE_ALIGN_64K_PAD_U64
+        );
+        assert_eq!(
+            exl3_workspace_bytes_with_align(&manifests, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K).unwrap(),
+            aligned_layout.bytes().unwrap()
+        );
+        assert_eq!(Exl3WorkspaceAlign::for_rtx_geometry(cuteafd_core::ExpertGeometry::DEEPSEEK_V41), Exl3WorkspaceAlign::Align64K);
+        assert_eq!(Exl3WorkspaceAlign::for_rtx_geometry(cuteafd_core::ExpertGeometry::GLM5), Exl3WorkspaceAlign::Standard);
+        assert_eq!(Exl3WorkspaceAlign::for_rtx_geometry(cuteafd_core::ExpertGeometry::KIMI_K3), Exl3WorkspaceAlign::Standard);
     }
 }
 

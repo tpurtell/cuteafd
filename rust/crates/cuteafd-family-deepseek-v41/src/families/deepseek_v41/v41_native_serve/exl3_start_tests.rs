@@ -252,7 +252,7 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                 "scratch_bytes": 256}))});
             let plan = NativePrograms::new(&fp8, 188)?.with_core(catalog.exl3_core(), dspark)?;
             let head = |rank, ranks, rows: usize| ProjectionScratchLayout::for_weight(
-                &core_layout(&catalog.exl3_core()["head"], rank, ranks)?, rows)?.packed_bytes();
+                &core_layout(&catalog.exl3_core()["head"], rank, ranks)?, rows)?.packed_aligned_64k_bytes();
             let placement = crate::families::deepseek_v41::v41_backbone_cache::CachePlacement::encoder_decoder();
             for ranks in [1usize, 2] {
                 for (reserve, unit, slots, decode, lanes) in SHAPES {
@@ -546,6 +546,52 @@ fn exl3_starts_name_their_engram_source() -> Result<()> {
     for (args, catalog) in [(&pinned, &first), (&named, &second)] {
         assert_eq!(worker(&admission::worker_view(args)?)?, opened);
         assert_ne!(worker(catalog.selected_view().context("view")?)?, opened, "the coordinator's own view names its source");
+    }
+    Ok(())
+}
+
+/// Every V4.1 workspace arena (`hc`, `window`, `engram`, `projection`) exposes 64 KiB-aligned hot
+/// activation views, charges its exact padded backing once to its named owner with zero untagged
+/// bytes, and releases every byte on drop.
+#[test]
+fn v41_workspace_arenas_expose_64k_hot_views_and_exact_ledger_accounting() -> Result<()> {
+    use crate::shared::memory::weight_arena::workspace_arena;
+    use cuteafd_core::{aligned_device::DEVICE_ALIGN_64K, memory_layout::ArenaTag};
+    use cuteafd_ffi::memory_ledger::{self, Space};
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 34)?;
+    let device = library.cuda_get_device()?;
+    let window_layers: Vec<usize> = (0..20).collect();
+    let cases = [
+        ("v41-hc-64", v41_workspace::hc(64)?, &["normalized"][..]),
+        ("v41-window-64", v41_workspace::window(64, 64, &window_layers, 128 * 1024)?, &["input", "scratch"][..]),
+        ("v41-engram-64", v41_workspace::engram(64, 128 * 1024)?,
+            &["embeddings", "output", "residual", "projected", "scratch"][..]),
+        ("v41-proj-64", v41_workspace::projection(64, 5120, 5120, 128 * 1024, true)?,
+            &["input", "scratch"][..]),
+    ];
+    for (name, layout, hot_views) in cases {
+        let owner = format!("test/v41-align64k/{name}");
+        let expected_bytes = layout.bytes();
+        {
+            let _guard = memory_ledger::owner(&owner);
+            let arena = workspace_arena(&library, layout, ArenaTag::workspace("test/v41-align64k"))?;
+            for &view_name in hot_views {
+                let bytes = arena.layout().view(view_name).context(view_name)?.bytes();
+                let view = arena.view(view_name, bytes)?;
+                assert_eq!(view.buffer.ptr as usize % DEVICE_ALIGN_64K, 0,
+                    "{name}.{view_name} must be 64 KiB aligned");
+            }
+            let snap = memory_ledger::snapshot();
+            let (_, untagged) = snap.by_kind(Space::Device, device);
+            assert_eq!(untagged, 0, "{name} left untagged bytes");
+            let charged = snap.by_owner(Space::Device, device).get(owner.as_str()).copied().unwrap_or(0);
+            assert_eq!(charged, expected_bytes, "{name} ledger bytes must equal exact planned arena bytes");
+        }
+        let after = memory_ledger::snapshot().by_owner(Space::Device, device).get(owner.as_str()).copied().unwrap_or(0);
+        assert_eq!(after, 0, "{name} drop must release full backing");
     }
     Ok(())
 }

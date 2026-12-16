@@ -92,9 +92,10 @@ impl<'a> Pair<'a> {
         let rows = capacity as usize;
         let widths = layout.input_bytes();
         let bf16 = layout.geometry.row_bytes() as usize;
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
         let mut bytes = [experts; 2];
-        bytes[1 - layout.owner] += rows * widths.iter().sum::<usize>();
-        bytes[layout.owner] += rows * (widths[0] + layout.partial_bytes(exl3) + bf16 + if exl3 { bf16 } else { 0 });
+        bytes[1 - layout.owner] += rows * widths.iter().sum::<usize>() + pad;
+        bytes[layout.owner] += rows * (widths[0] + layout.partial_bytes(exl3) + bf16 + if exl3 { bf16 } else { 0 }) + pad;
         bytes
     }
     pub fn new(weights: [Rc<Weights<'a>>; 2], capacity: u32, layout: Layout) -> Result<Self> {
@@ -154,9 +155,9 @@ impl<'a> Pair<'a> {
             ready: Event::new(owner)?,
             done: Event::new(peer)?,
             ranks,
-            wire: Allocation::new(owner, rows * widths[0], Tag::drafter_workspace("experts/draft-pair"))?,
+            wire: Allocation::aligned_64k(owner, rows * widths[0], Tag::drafter_workspace("experts/draft-pair"))?,
             peer_inputs: [
-                Allocation::new(peer, rows * widths[0], Tag::transport("experts/draft-pair"))?,
+                Allocation::aligned_64k(peer, rows * widths[0], Tag::transport("experts/draft-pair"))?,
                 Allocation::new(peer, rows * widths[1], Tag::transport("experts/draft-pair"))?,
                 Allocation::new(peer, rows * widths[2], Tag::transport("experts/draft-pair"))?,
             ],
@@ -332,11 +333,12 @@ mod tests {
             let rows = capacity as usize;
             let native = Pair::rank_bytes(1000, capacity, layout, false);
             let exl3 = Pair::exl3_device_bytes(1000, capacity, layout).unwrap();
-            // The peer receives the same FP8 rows and routes either way.
-            assert_eq!([native[1 - owner], exl3[1 - owner]], [1000 + rows * (5280 + 24); 2]);
-            assert_eq!(native[owner], 1000 + rows * (5280 + 61440 + 10240));
+            let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
+            // The peer receives the same FP8 rows and routes either way (64 KiB-aligned FP8 wire + peer input).
+            assert_eq!([native[1 - owner], exl3[1 - owner]], [1000 + rows * (5280 + 24) + pad; 2]);
+            assert_eq!(native[owner], 1000 + rows * (5280 + 61440 + 10240) + pad);
             // Wire rows, the peer's sums, the rounded sums and the finished rows.
-            assert_eq!(exl3[owner], 1000 + rows * (5280 + 20480 + 10240 + 10240));
+            assert_eq!(exl3[owner], 1000 + rows * (5280 + 20480 + 10240 + 10240) + pad);
         }
     }
 }

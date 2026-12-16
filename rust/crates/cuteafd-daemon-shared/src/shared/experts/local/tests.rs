@@ -64,6 +64,7 @@ fn write_v41_k2p53_package(package: &Path) -> Result<()> {
 #[test]
 fn local_exl3_lane_is_the_shared_whole_layer_owner() -> Result<()> {
     use crate::shared::experts::exl3::execution::{Exl3Epilogue, Exl3InputFormat, Exl3Workspace};
+    use cuteafd_loader_placement::serving_capacity::Exl3WorkspaceAlign;
     let g = ExpertGeometry::DEEPSEEK_V41;
     let root = tempfile::tempdir()?;
     let package = root.path().join("exl3/exl3-v41-k2p53-mul1/rtx-tp1");
@@ -71,7 +72,8 @@ fn local_exl3_lane_is_the_shared_whole_layer_owner() -> Result<()> {
     for (rows, capacities) in [(1, &[1u32][..]), (16, &[1, 16, 80]), (64, &[1, 16, 80]),
         (256, &[1, 16, 80, 128, 256]), (4096, &[1, 16, 80, 128, 256, 1024, 2048, 2752, 4096])] {
         let directories = capacities.iter().map(|c| package.join(format!("m{c}"))).collect::<Vec<_>>();
-        let workspace = Exl3Workspace::plan(&directories, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?;
+        let workspace = Exl3Workspace::plan_with_align(&directories, Exl3InputFormat::Fp8K32,
+            Exl3Epilogue::Sum, Exl3WorkspaceAlign::for_rtx_geometry(g))?;
         assert_eq!(LocalExpertWave::exl3_device_bytes(&package, rows, g)?,
             workspace + rows as usize * 5120 * (4 + 2), "rows={rows}");
     }

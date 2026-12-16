@@ -123,10 +123,10 @@ impl<F: Future> Drop for DeviceFuture<'_, F> {
     }
 }
 
-/// Raw physical allocation retained beneath a host-page-aligned dma-buf interior view
-/// (RFC #425 R2 B2, §7 M2b).
+/// Raw physical allocation retained beneath an aligned interior view
+/// (4 KiB dma-buf export per RFC #425 R2 B2 or 64 KiB SM120 decode alignment per #898).
 #[derive(Clone, Copy)]
-struct DmabufBacking {
+struct AlignedBacking {
     raw: CuteafdDeviceBuffer,
     logical_bytes: usize,
 }
@@ -135,7 +135,7 @@ pub struct Allocation<'a> {
     pub device: Device<'a>,
     pub buffer: CuteafdDeviceBuffer,
     backing: Option<std::rc::Rc<Allocation<'a>>>,
-    dmabuf: Option<DmabufBacking>,
+    aligned: Option<AlignedBacking>,
     weight_id: Option<(String, super::MemoryKind)>,
     arena_registration: Option<cuteafd_ffi::memory_ledger::fault::ArenaRegistration>,
 }
@@ -169,7 +169,45 @@ impl<'a> Allocation<'a> {
     pub fn new(device: Device<'a>, bytes: usize, tag: super::Tag) -> Result<Self> {
         let _site = cuteafd_ffi::memory_ledger::allocation_site(std::panic::Location::caller());
         let buffer = device.run(|| device.library.alloc_device_buffer(bytes, tag))?;
-        Ok(Self { device, buffer, backing: None, dmabuf: None, weight_id: None, arena_registration: None })
+        Ok(Self { device, buffer, backing: None, aligned: None, weight_id: None, arena_registration: None })
+    }
+
+    /// 64 KiB-aligned device allocation on `device` holding `tag` (#898 / #28352):
+    /// over-allocates by `DEVICE_ALIGN_64K_PAD` (65_536 B) so `self.buffer` exposes a
+    /// 64 KiB-aligned interior `[interior_ptr, interior_ptr + logical_bytes)` strictly
+    /// inside the raw `cudaMalloc` backing. `Drop`, `tag()`, and `inventory()` all operate
+    /// on the exact raw backing recorded in `memory_ledger` (`other_bytes == 0`).
+    #[track_caller]
+    pub fn aligned_64k(device: Device<'a>, logical_bytes: usize, tag: super::Tag) -> Result<Self> {
+        let _site = cuteafd_ffi::memory_ledger::allocation_site(std::panic::Location::caller());
+        let raw_bytes = cuteafd_core::aligned_device::aligned_64k_raw_bytes(logical_bytes)?;
+        let mut raw = device.run(|| device.library.alloc_device_buffer(raw_bytes, tag))?;
+        let interior = match cuteafd_core::aligned_device::aligned_64k_interior(
+            raw.ptr as usize,
+            raw.bytes,
+            logical_bytes,
+        ) {
+            Ok(interior) => interior,
+            Err(err) => {
+                if let Err(free_err) = device.run(|| device.library.free_device_buffer(&mut raw)) {
+                    tracing::error!(error = %free_err, "freeing 64 KiB aligned device allocation during alignment rollback");
+                }
+                return Err(anyhow::anyhow!("64 KiB interior alignment failed: {err}"));
+            }
+        };
+        let buffer = CuteafdDeviceBuffer {
+            ptr: interior.interior_ptr as *mut std::ffi::c_void,
+            bytes: interior.logical_bytes,
+            ..raw
+        };
+        Ok(Self {
+            device,
+            buffer,
+            backing: None,
+            aligned: Some(AlignedBacking { raw, logical_bytes }),
+            weight_id: None,
+            arena_registration: None,
+        })
     }
 
     /// GPUDirect dma-buf exportable device allocation on `device` holding `tag` (RFC #425 R2 B2):
@@ -206,16 +244,16 @@ impl<'a> Allocation<'a> {
             device,
             buffer,
             backing: None,
-            dmabuf: Some(DmabufBacking { raw, logical_bytes }),
+            aligned: Some(AlignedBacking { raw, logical_bytes }),
             weight_id: None,
             arena_registration: None,
         })
     }
 
     /// Underlying physical `cudaMalloc` buffer recorded in `memory_ledger` (differs from
-    /// `self.buffer` only for dma-buf over-allocated interior exports).
+    /// `self.buffer` only for over-allocated aligned interior views).
     pub fn raw_buffer(&self) -> CuteafdDeviceBuffer {
-        self.dmabuf.map_or(self.buffer, |backing| backing.raw)
+        self.aligned.map_or(self.buffer, |backing| backing.raw)
     }
 
     /// Outermost physical allocation backing this buffer (or `self.raw_buffer()` when unviewed).
@@ -226,9 +264,9 @@ impl<'a> Allocation<'a> {
         }
     }
 
-    /// Logical byte request before dma-buf host-page padding.
+    /// Logical byte request before alignment padding.
     pub fn logical_bytes(&self) -> usize {
-        self.dmabuf.map_or(self.buffer.bytes, |backing| backing.logical_bytes)
+        self.aligned.map_or(self.buffer.bytes, |backing| backing.logical_bytes)
     }
 
     /// Kind and owner of the physical backing (a view reports its arena's).
@@ -242,6 +280,13 @@ impl<'a> Allocation<'a> {
     #[track_caller]
     pub(super) fn weight_arena(device: Device<'a>, bytes: usize, id: &str, tag: super::Tag) -> Result<Self> {
         let mut allocation = Self::expert_backing(device, bytes, id, tag)?;
+        allocation.weight_id = Some((id.into(), tag.kind));
+        Ok(allocation)
+    }
+
+    #[track_caller]
+    pub(super) fn weight_arena_aligned_64k(device: Device<'a>, view_bytes: usize, id: &str, tag: super::Tag) -> Result<Self> {
+        let mut allocation = Self::aligned_64k(device, view_bytes, tag)?;
         allocation.weight_id = Some((id.into(), tag.kind));
         Ok(allocation)
     }
@@ -263,7 +308,7 @@ impl<'a> Allocation<'a> {
                             carveout_bytes = lease.bytes(), tail_bytes = tail,
                             attic_version = %lease.version, "expert weight arena backed by the GB10 display carveout");
                         cuteafd_ffi::attic::retain(lease);
-                        Self { device, buffer, backing: None, dmabuf: None, weight_id: None, arena_registration: None }
+                        Self { device, buffer, backing: None, aligned: None, weight_id: None, arena_registration: None }
                     }
                     Err(error) => {
                         tracing::warn!(arena = id, %error, "spark-attic: mapping the display carveout failed; running without it");
@@ -282,7 +327,7 @@ impl<'a> Allocation<'a> {
 
     pub fn weight_backing(&self) -> Option<WeightArenaBacking<'_>> {
         if let Some(backing) = &self.backing { return backing.weight_backing(); }
-        self.weight_id.as_ref().map(|(id, kind)| WeightArenaBacking { id, buffer: self.buffer, kind: *kind })
+        self.weight_id.as_ref().map(|(id, kind)| WeightArenaBacking { id, buffer: self.raw_buffer(), kind: *kind })
     }
 
     pub fn inventory(&self, inventory: &mut super::receipts::Inventory<'_>, name: &str) -> Result<()> {
@@ -300,7 +345,7 @@ impl<'a> Allocation<'a> {
             .ok_or_else(|| anyhow::anyhow!("device allocation view address overflow"))?;
         ensure!(address % 256 == 0, "weight arena view requires 256-byte alignment");
         Ok(Self { device: owner.device, buffer: CuteafdDeviceBuffer {
-            ptr: address as *mut std::ffi::c_void, bytes, ..owner.buffer }, backing: Some(owner.clone()), dmabuf: None, weight_id: None, arena_registration: None })
+            ptr: address as *mut std::ffi::c_void, bytes, ..owner.buffer }, backing: Some(owner.clone()), aligned: None, weight_id: None, arena_registration: None })
     }
 }
 impl Drop for Allocation<'_> {
@@ -316,7 +361,7 @@ impl Drop for Allocation<'_> {
         }
         self.buffer.ptr = std::ptr::null_mut();
         self.buffer.bytes = 0;
-        if let Some(backing) = &mut self.dmabuf {
+        if let Some(backing) = &mut self.aligned {
             backing.raw = raw;
         }
     }
@@ -381,6 +426,93 @@ mod allocation_lifetime_tests {
             let raw_addr = dev_alloc.raw_buffer().ptr as usize;
             drop(dev_alloc);
             assert_eq!(cuteafd_ffi::memory_ledger::tag_of(raw_addr), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aligned_64k_allocations_are_64k_aligned_and_keep_ledger_and_receipts_exact() -> Result<()> {
+        use crate::shared::memory::receipts::Inventory;
+        use cuteafd_core::aligned_device::{aligned_64k_raw_bytes, DEVICE_ALIGN_64K, DEVICE_ALIGN_64K_PAD};
+        use cuteafd_core::memory_layout::Category;
+        use cuteafd_ffi::memory_ledger::{self, Space};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
+
+        const OWNER: &str = "test-align64k-device";
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let tag = crate::shared::memory::Tag::workspace("test/align64k-activation");
+        let owner_bytes = || {
+            memory_ledger::snapshot()
+                .by_owner(Space::Device, 0)
+                .get(OWNER)
+                .copied()
+                .unwrap_or(0)
+        };
+
+        for logical in [256usize, 10_240, 65_536, 131_072, 655_360] {
+            let expected_raw = aligned_64k_raw_bytes(logical)?;
+            assert_eq!(expected_raw, logical + DEVICE_ALIGN_64K_PAD);
+            assert_eq!(owner_bytes(), 0);
+
+            let alloc = {
+                let _owner = memory_ledger::owner(OWNER);
+                Allocation::aligned_64k(device, logical, tag)?
+            };
+            assert_eq!(alloc.buffer.ptr as usize % DEVICE_ALIGN_64K, 0);
+            assert_eq!(alloc.buffer.bytes, logical);
+            assert_eq!(alloc.logical_bytes(), logical);
+            assert_eq!(alloc.raw_buffer().bytes, expected_raw);
+            assert!(alloc.buffer.ptr as usize >= alloc.raw_buffer().ptr as usize);
+            assert!(
+                alloc.buffer.ptr as usize + alloc.buffer.bytes
+                    <= alloc.raw_buffer().ptr as usize + alloc.raw_buffer().bytes
+            );
+            assert_eq!(alloc.tag(), Some(tag));
+
+            let live = memory_ledger::snapshot();
+            assert_eq!(live.by_owner(Space::Device, 0).get(OWNER).copied().unwrap_or(0), expected_raw);
+            let (_, untagged) = live.by_kind(Space::Device, 0);
+            assert_eq!(untagged, 0);
+            let rows = crate::shared::memory_report::reconcile::ledger_owner_rows(&memory_ledger::allocations(), 0);
+            assert!(rows.iter().any(|row| row["owner"] == OWNER && row["bytes"] == expected_raw && row["allocations"] == 1));
+
+            let physical = [0];
+            let devices = CoordinatorDevices::new(&physical)?;
+            let mut inv = Inventory::new(devices, "align64k", Lifetime::TARGET, Category::Workspace, "workspace");
+            alloc.inventory(&mut inv, "activation")?;
+            assert_eq!(inv.receipts.len(), 1);
+            assert_eq!(inv.receipts[0].address, alloc.raw_buffer().ptr as u64);
+            assert_eq!(inv.receipts[0].allocation.bytes, expected_raw as u64);
+
+            let raw_addr = alloc.raw_buffer().ptr as usize;
+            drop(alloc);
+            assert_eq!(memory_ledger::tag_of(raw_addr), None);
+            assert_eq!(owner_bytes(), 0);
+
+            // Also verify `DeviceAllocation::aligned_64k` (used by V4.1 standalone & EXL3 workspaces).
+            let dev_alloc = {
+                let _owner = memory_ledger::owner(OWNER);
+                crate::shared::memory::DeviceAllocation::aligned_64k(&library, logical, tag)?
+            };
+            assert_eq!(dev_alloc.buffer.ptr as usize % DEVICE_ALIGN_64K, 0);
+            assert_eq!(dev_alloc.buffer.bytes, logical);
+            assert_eq!(dev_alloc.logical_bytes(), logical);
+            assert_eq!(dev_alloc.raw_buffer().bytes, expected_raw);
+            assert_eq!(dev_alloc.tag(), Some(tag));
+            assert_eq!(owner_bytes(), expected_raw);
+
+            let mut dev_inv = Inventory::new(devices, "align64k-dev", Lifetime::TARGET, Category::Workspace, "workspace");
+            dev_alloc.inventory(&mut dev_inv, "activation")?;
+            assert_eq!(dev_inv.receipts.len(), 1);
+            assert_eq!(dev_inv.receipts[0].address, dev_alloc.raw_buffer().ptr as u64);
+            assert_eq!(dev_inv.receipts[0].allocation.bytes, expected_raw as u64);
+
+            let raw_addr = dev_alloc.raw_buffer().ptr as usize;
+            drop(dev_alloc);
+            assert_eq!(memory_ledger::tag_of(raw_addr), None);
+            assert_eq!(owner_bytes(), 0);
         }
         Ok(())
     }

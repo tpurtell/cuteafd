@@ -292,6 +292,41 @@ impl ProjectionScratchLayout {
     }
     pub fn packed_bytes(&self) -> Result<usize> { Ok(self.packed()?.bytes) }
 
+    /// Owner packing order placing `"rotated"` (the direct activation input to `trellis_linear`)
+    /// at offset 0 so a 64 KiB-aligned backing aligns `"rotated"` to 64 KiB with zero internal pad.
+    pub fn rotated_first_owners(&self) -> Result<(ProjectionStorageLayout, Vec<(&'static str, usize)>)> {
+        let storage = self.storage()?;
+        let mut ordered = Vec::with_capacity(storage.owners.len());
+        if let Some(&bytes) = storage.owners.get("rotated") {
+            ordered.push(("rotated", bytes));
+        }
+        for (&name, &bytes) in &storage.owners {
+            if name != "rotated" {
+                ordered.push((name, bytes));
+            }
+        }
+        Ok((storage, ordered))
+    }
+
+    /// Packed regions with `"rotated"` at offset 0 (for 64 KiB-aligned V4.1 scratch bindings).
+    pub fn packed_rotated_first(&self) -> Result<crate::serving_capacity::PackedWeightRegions> {
+        let (_, ordered) = self.rotated_first_owners()?;
+        crate::serving_capacity::PackedWeightRegions::new(ordered.into_iter().map(|(_, bytes)| bytes))
+    }
+
+    /// Interior view bytes of [`Self::packed_rotated_first`] (used inside an already 64 KiB-aligned arena).
+    pub fn packed_rotated_first_bytes(&self) -> Result<usize> {
+        Ok(self.packed_rotated_first()?.bytes)
+    }
+
+    /// Physical `cudaMalloc` bytes for a standalone 64 KiB-aligned [`Self::packed_rotated_first`]
+    /// backing (`packed_rotated_first_bytes() + 65_536`).
+    pub fn packed_aligned_64k_bytes(&self) -> Result<usize> {
+        Ok(cuteafd_core::aligned_device::aligned_64k_raw_bytes(
+            self.packed_rotated_first_bytes()?,
+        )?)
+    }
+
     pub fn bytes(&self) -> Result<usize> {
         self.storage()?.owners.values().try_fold(0usize, |a, b| a.checked_add(*b))
             .context("dense trellis scratch sum overflow")
@@ -578,6 +613,29 @@ mod tests {
         assert_eq!(storage.owners["route arena"], layout.extents["partial"]);
         assert_eq!(layout.bytes()?, layout.extents.values().sum::<usize>());
         assert!(layout.merge(&ProjectionScratchLayout::new(6144, 640, 64)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_first_packed_layout_places_rotated_at_offset_zero_and_adds_exact_64k_pad() -> Result<()> {
+        use cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD;
+        for layout in [
+            ProjectionScratchLayout::new(5120, 1152, 64)?,
+            ProjectionScratchLayout::new_with_fused(5120, 1152, 64, true)?,
+            ProjectionScratchLayout::new(4096, 1024, 64)?,
+            ProjectionScratchLayout::new(1280, 32768, 40)?,
+        ] {
+            let (_, owners) = layout.rotated_first_owners()?;
+            assert_eq!(owners[0].0, "rotated");
+            let packed = layout.packed_rotated_first()?;
+            assert_eq!(packed.regions[0].start, 0);
+            assert_eq!(packed.regions[0].len(), layout.extents["rotated"]);
+            assert_eq!(layout.packed_rotated_first_bytes()?, packed.bytes);
+            assert_eq!(
+                layout.packed_aligned_64k_bytes()?,
+                packed.bytes + DEVICE_ALIGN_64K_PAD
+            );
+        }
         Ok(())
     }
 

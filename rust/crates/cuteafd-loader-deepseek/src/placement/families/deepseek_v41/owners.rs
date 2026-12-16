@@ -325,7 +325,13 @@ impl<'a> NativePrograms<'a> {
     fn trellis_scratch(&self, rows: u64, k: u64, n: u64) -> Result<Option<u64>> {
         use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
         self.trellis.get(&(k, n)).map(|layouts| layouts.iter().try_fold(0u64, |most, layout|
-            Ok(most.max(ProjectionScratchLayout::for_weight(layout, usize::try_from(rows)?)?.packed_bytes()? as u64)))).transpose()
+            Ok(most.max(ProjectionScratchLayout::for_weight(layout, usize::try_from(rows)?)?.packed_aligned_64k_bytes()? as u64)))).transpose()
+    }
+
+    fn trellis_scratch_in_arena(&self, rows: u64, k: u64, n: u64) -> Result<Option<u64>> {
+        use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
+        self.trellis.get(&(k, n)).map(|layouts| layouts.iter().try_fold(0u64, |most, layout|
+            Ok(most.max(ProjectionScratchLayout::for_weight(layout, usize::try_from(rows)?)?.packed_rotated_first_bytes()? as u64)))).transpose()
     }
 
     pub fn scratch(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
@@ -335,11 +341,23 @@ impl<'a> NativePrograms<'a> {
                 .context("V4.1 projection arena overflow"))
     }
 
+    /// Scratch bound inside an already 64 KiB-aligned `v41_workspace` arena (`window`, `projection`).
+    pub fn arena_scratch(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
+        if let Some(bytes) = self.trellis_scratch_in_arena(rows, k, n)? { return Ok(bytes); }
+        ProgramSet::v41_fp8(self.manifest, &[(k, n)], rows, self.sms)?.scratch
+            .into_iter().try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes)
+                .context("V4.1 projection arena overflow"))
+    }
+
     /// Planes around the eight EXL3 groups of `wo_a` (`v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES`): the rotated
-    /// BF16 rows, which the FP8 kernel rotates itself, then one group's gathered input and its output.
+    /// BF16 rows, which the FP8 kernel rotates itself, then one group's 64 KiB-aligned gathered input and its output.
     fn grouped_output_staging(&self, rows: u64) -> Vec<u64> {
-        if self.trellis.contains_key(&(32768, 8192)) { planes(rows, &[32768 * 2, 4096 * 2, 1024 * 2]).collect() }
-        else { Vec::new() }
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
+        if self.trellis.contains_key(&(32768, 8192)) {
+            vec![rows * 32768 * 2, rows * 4096 * 2 + pad, rows * 1024 * 2]
+        } else {
+            Vec::new()
+        }
     }
 
     /// `bytes` that only the FP8 kernel of the `k` x `n` matrix owns (its `alpha` scalar); an EXL3 one allocates none.
@@ -349,6 +367,13 @@ impl<'a> NativePrograms<'a> {
 
     pub fn decode_scratch(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
         if let Some(bytes) = self.trellis_scratch(rows, k, n)? { return Ok(bytes); }
+        ProgramSet::v41_fp8_decode(self.manifest, &[(k, n)], rows, self.sms)?.scratch
+            .into_iter().try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes)
+                .context("V4.1 decode projection arena overflow"))
+    }
+
+    pub fn decode_arena_scratch(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
+        if let Some(bytes) = self.trellis_scratch_in_arena(rows, k, n)? { return Ok(bytes); }
         ProgramSet::v41_fp8_decode(self.manifest, &[(k, n)], rows, self.sms)?.scratch
             .into_iter().try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes)
                 .context("V4.1 decode projection arena overflow"))
@@ -374,25 +399,41 @@ impl<'a> NativePrograms<'a> {
     }
 
     fn shared_ffn(&self, rows: u64) -> Result<Vec<u64>> {
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
         let mut requests = vec![self.scratch(rows, 5120, 2304)?, self.scratch(rows, 2304, 5120)?,
             self.fp8_only(5120, 2304, 4)];
-        requests.extend([rows * 2304 * 2; 3]);
+        requests.extend([rows * 2304 * 2, rows * 2304 * 2, rows * 2304 * 2 + pad]);
         Ok(requests)
     }
 
     /// Attention query: both up projections and the planes around them. `first` is the scratch of `wq_a`.
     fn attention_query(&self, rows: u64, first: u64) -> Result<Vec<u64>> {
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
         let mut requests = vec![self.fp8_only(5120, 1280, 4), first, self.scratch(rows, 1280, 32768)?];
-        requests.extend(planes(rows, &[10240, 2560, 2560, 65536, 8, 256]));
+        requests.extend([
+            rows * 10240 + pad,
+            rows * 2560,
+            rows * 2560 + pad,
+            rows * 65536,
+            rows * 8,
+            rows * 256,
+        ]);
         Ok(requests)
     }
 
     /// Attention output: scratch at the `unit`, planes at the `reserve`.
     fn attention_output(&self, reserve: u64, unit: u64) -> Result<Vec<u64>> {
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
         let mut requests = vec![self.fp8_only(32768, 8192, 4), self.scratch(unit, 32768, 8192)?,
             self.scratch(unit, 8192, 5120)?];
         requests.extend(self.grouped_output_staging(unit));
-        requests.extend(planes(reserve, &[65536, 16384, 10240, 8, 256]));
+        requests.extend([
+            reserve * 65536 + pad,
+            reserve * 16384 + pad,
+            reserve * 10240,
+            reserve * 8,
+            reserve * 256,
+        ]);
         Ok(requests)
     }
 
@@ -411,25 +452,44 @@ impl<'a> NativePrograms<'a> {
     }
 
     fn index_query(&self, rows: u64) -> Result<Vec<u64>> {
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
         let mut requests = vec![COMPRESSOR_WORKSPACE, self.scratch(rows, 1280, 4096)?, self.fp8_only(1280, 4096, 4)];
-        requests.extend(planes(rows, &[2560, 10240, 8, 256, 8192, 64, 2048, 128, 64]));
+        requests.extend([
+            rows * 2560 + pad,
+            rows * 10240 + pad,
+            rows * 8,
+            rows * 256,
+            rows * 8192,
+            rows * 64,
+            rows * 2048,
+            rows * 128,
+            rows * 64,
+        ]);
         Ok(requests)
     }
 
     fn projection(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
         Ok(crate::serving_capacity::v41_workspace::projection(rows as usize, k as usize, n as usize,
-            self.scratch(rows, k, n)? as usize, true)?.bytes() as u64)
+            self.arena_scratch(rows, k, n)? as usize, true)?.bytes() as u64)
     }
 
     fn external_projection(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
         Ok(crate::serving_capacity::v41_workspace::projection(rows as usize, k as usize, n as usize,
-            self.scratch(rows, k, n)? as usize, false)?.bytes() as u64)
+            self.arena_scratch(rows, k, n)? as usize, false)?.bytes() as u64)
     }
 
     fn main_context(&self, rows: u64) -> Result<Vec<u64>> {
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
         let mut requests = vec![self.projection(rows, 15360, 5120)?];
         requests.extend([cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES as u64; 3]);
-        requests.extend(planes(rows, &[10240, 256, 8, 1024, 1024, 1024]));
+        requests.extend([
+            rows * 10240 + pad,
+            rows * 256,
+            rows * 8,
+            rows * 1024,
+            rows * 1024,
+            rows * 1024,
+        ]);
         requests.extend([self.external_projection(rows, 5120, 512)?; 3]);
         Ok(requests)
     }
@@ -492,15 +552,16 @@ impl<'a> NativePrograms<'a> {
             let mut lane = vec![crate::serving_capacity::v41_workspace::hc(r as usize)?.bytes() as u64; 2];
             lane.extend(self.attention_query(u, self.scratch(u, 5120, 1280)?)?);
             lane.extend(self.attention_output(r, u)?);
-            if !placed { lane.extend(self.shared_ffn(u)?); lane.extend([r * 10240; 2]); }
+            let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
+            if !placed { lane.extend(self.shared_ffn(u)?); lane.extend([r * 10240 + pad, r * 10240]); }
             lane.extend(sparse64(u, decode_rows));
-            lane.push(r * 17105);
+            lane.push(r * 17105 + pad);
             add(&mut out, "lane", lane);
             // Cache producers: window storage and the source compressor storage(s).
             let windows = if placed { (0..40).filter(|&l| v41_attention_gpu(l) == rank).count() as u64 } else { 40 };
             let window = if windows == 0 { 0 } else {
                 crate::serving_capacity::v41_workspace::window(r as usize, u as usize,
-                    &(0..windows as usize).collect::<Vec<_>>(), self.scratch(u, 5120, 512)? as usize)?.bytes() as u64
+                    &(0..windows as usize).collect::<Vec<_>>(), self.arena_scratch(u, 5120, 512)? as usize)?.bytes() as u64
             };
             // Compression ratio two at sources 2, 8 and 14; one at 20.
             let sources = [2usize, 8, 14, 20].into_iter()
@@ -543,15 +604,20 @@ impl<'a> NativePrograms<'a> {
         // `TargetSamplingWave::allocate`: parameters, masks, scratch, histogram, then the per-row results.
         const MASK: u64 = VOCAB.div_ceil(32) * 4;
         const SAMPLER: [u64; 15] = [64, MASK, 64, MASK, 2048 * 4, 4, 4, 4, 4, 4, 4, 256 * 4, 256 * 8, 4, 4];
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
         let mut requests = vec![BLAS];
         if ranks == 1 {
             requests.extend(planes(head_rows, &[VOCAB * 4, 4, 4]));
         } else {
-            requests.extend(planes(head_rows, &[10240, VOCAB / 2 * 4, 8]));
+            requests.extend([head_rows * 10240 + pad, head_rows * (VOCAB / 2 * 4), head_rows * 8]);
             // The decoder card merges both candidate sets and assembles the full logits.
             if rank == 1 { requests.extend(planes(head_rows, &[8, 8, VOCAB * 4])); }
         }
-        if rank == ranks - 1 { requests.extend(planes(head_rows, &NORMALIZATION).chain(planes(head_rows, &SAMPLER))); }
+        if rank == ranks - 1 {
+            let mut norm: Vec<u64> = planes(head_rows, &NORMALIZATION).collect();
+            if ranks == 1 { norm[3] += pad; }
+            requests.extend(norm.into_iter().chain(planes(head_rows, &SAMPLER)));
+        }
         if head_mode.target() { requests.push(self.head_scratch(head_mode, head_rows, VOCAB / ranks as u64)?); }
         Ok(requests)
     }
@@ -581,16 +647,17 @@ impl<'a> NativePrograms<'a> {
                 let mut backbone = vec![crate::serving_capacity::v41_workspace::hc(rows as usize)?.bytes() as u64; 2];
                 backbone.extend(self.attention_query(rows, self.decode_scratch(rows, 5120, 1280)?)?);
                 backbone.extend(self.attention_output(rows, rows)?);
+                let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
                 backbone.extend(sparse64(rows, rows));
-                backbone.push(rows * 17105);
-                if ranks == 1 { backbone.extend(self.shared_ffn(rows)?); backbone.extend([rows * 10240; 2]); }
+                backbone.push(rows * 17105 + pad);
+                if ranks == 1 { backbone.extend(self.shared_ffn(rows)?); backbone.extend([rows * 10240 + pad, rows * 10240]); }
                 add(&mut out, "backbone", backbone);
                 // One shared window producer scratch per pass and GPU; each of
                 // the GPU's window layers keeps only its proposal and commit
                 // destinations until the accepted rows commit.
                 let window = crate::serving_capacity::v41_workspace::window(rows as usize, rows as usize,
                     &(0..if ranks == 1 { 40 } else { 20 }).collect::<Vec<_>>(),
-                    self.decode_scratch(rows, 5120, 512)? as usize)?.bytes() as u64;
+                    self.decode_arena_scratch(rows, 5120, 512)? as usize)?.bytes() as u64;
                 let mut producers = vec![window];
                 if rank == 0 { for _ in 0..3 { producers.extend(self.compressor(rows, rows, &[true])); } }
                 if rank == ranks - 1 { producers.extend(self.compressor(rows, rows, &[false])); }
@@ -655,8 +722,9 @@ impl<'a> NativePrograms<'a> {
         stage.push(capacity * 128 * 4);
         stage.extend([crate::serving_capacity::v41_workspace::hc(capacity as usize)?.bytes() as u64; 2]);
         stage.extend([live * 1024, live * 8, cuteafd_core::V41_READ_DESCRIPTOR_BYTES as u64]);
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
         stage.extend([self.scratch(capacity, 32768, 8192)?, self.fp8_only(32768, 8192, 4)]);
-        stage.extend(planes(capacity, &[65536, 256]));
+        stage.extend([capacity * 65536 + pad, capacity * 256]);
         stage.extend(self.grouped_output_staging(capacity));
         for (k, n) in [(8192, 5120), (5120, 1280), (1280, 32768), (5120, 512)] {
             stage.push(self.projection(capacity, k, n)?);
@@ -668,7 +736,7 @@ impl<'a> NativePrograms<'a> {
             // The vocabulary workspace, and with two cards each shard's input, logits and candidates.
             let mut lane = vec![BLAS];
             if ranks == 2 {
-                lane.extend(planes(live, &[10240, VOCAB / 2 * 4, 8]));
+                lane.extend([live * 10240 + pad, live * (VOCAB / 2 * 4), live * 8]);
                 if rank == decoder { lane.extend([live * 8; 2]); }
             }
             if head_mode.draft() { lane.push(self.head_scratch(head_mode, live, VOCAB / ranks as u64)?); }
@@ -676,7 +744,7 @@ impl<'a> NativePrograms<'a> {
                 lane.extend(stage.repeat(3));
                 lane.push(members * 4);
                 // Terminal, then the Markov step with its own GEMM workspace, then the confidence head.
-                lane.extend(planes(live, &[VOCAB * 4, VOCAB * 4, 10240, 40960, 16]));
+                lane.extend([live * (VOCAB * 4), live * (VOCAB * 4), live * 10240 + pad, live * 40960, live * 16]);
                 lane.extend(planes(members, &[(width + 1) * 4, 4, 16]));
                 lane.push(BLAS);
                 lane.extend(planes(members, &[4, 512, VOCAB * 4]));
@@ -744,26 +812,44 @@ impl DraftArenas {
     /// FP8 K32 input and routes the peer card receives.
     const PEER: [u64; 3] = [5280, 12, 12];
 
+    fn root_planes(rows: u64) -> [u64; 4] {
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
+        [rows * Self::ROOT[0] + pad, rows * Self::ROOT[1], rows * Self::ROOT[2], rows * Self::ROOT[3]]
+    }
+    fn peer_planes(rows: u64) -> [u64; 3] {
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
+        [rows * Self::PEER[0] + pad, rows * Self::PEER[1], rows * Self::PEER[2]]
+    }
+
     /// EXL3 experts at `rows` compiled rows. `whole` and `half` are what one card's experts own: the package
     /// workspace and one FP32 sum per token (`Exl3Tp2::workspace_bytes_for_selection`). The planes around them are the
     /// FP8 K32 input and routes; the decoder card adds its BF16 rows, and with halves the peer's reply, the sum and
     /// the output. The planner and the drafter's runtime budget both price from here.
     pub fn exl3(whole: Vec<u64>, half: Option<Vec<u64>>, rows: u64) -> Self {
-        let with = |experts: &[u64], strides: &[&[u64]]| experts.iter().copied()
-            .chain(strides.iter().flat_map(|strides| planes(rows, strides))).collect::<Vec<_>>();
-        Self { whole: with(&whole, &[&Self::ROOT, &[5280, 10240]]),
-            halves: half.map_or_else(Default::default, |half| [with(&half, &[&Self::PEER]),
-                with(&half, &[&Self::ROOT, &[5280, 5120 * 4, 10240, 10240]])]) }
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
+        let whole_out = whole.iter().copied()
+            .chain(Self::root_planes(rows))
+            .chain([rows * 5280 + pad, rows * 10240])
+            .collect();
+        let halves = half.map_or_else(Default::default, |half| [
+            half.iter().copied().chain(Self::peer_planes(rows)).collect(),
+            half.iter().copied()
+                .chain(Self::root_planes(rows))
+                .chain([rows * 5280 + pad, rows * 5120 * 4, rows * 10240, rows * 10240])
+                .collect(),
+        ]);
+        Self { whole: whole_out, halves }
     }
     /// The native kernel's scratch, its staged rows and routes, the shared expert and the output.
     fn native_whole(scratch: u64, rows: u64) -> Vec<u64> {
         std::iter::once(scratch).chain(planes(rows, &[10240, 12, 12, 10240, 10240])).collect()
     }
     fn native_tp2([full, half]: [u64; 2], rows: u64) -> Self {
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
         Self { whole: Self::native_whole(full, rows),
-            halves: [std::iter::once(half).chain(planes(rows, &Self::PEER)).collect(),
-                std::iter::once(half).chain(planes(rows, &Self::ROOT))
-                    .chain(planes(rows, &[5280, 3 * 5120 * 4, 10240])).collect()] }
+            halves: [std::iter::once(half).chain(Self::peer_planes(rows)).collect(),
+                std::iter::once(half).chain(Self::root_planes(rows))
+                    .chain([rows * 5280 + pad, rows * 3 * 5120 * 4, rows * 10240]).collect()] }
     }
 }
 
@@ -842,11 +928,12 @@ mod tests {
     /// The planes per row around an EXL3 stage's experts, as the drafter's owners allocate them (#887 WS5a).
     #[test]
     fn exl3_draft_arenas_add_the_drafter_planes_to_each_card() {
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
         for rows in [1, 80, 128, 448] {
             let whole = DraftArenas::exl3(vec![7_000], None, rows);
-            assert_eq!((total(&whole.whole), whole.halves), (7_000 + rows * 36_024, Default::default()));
+            assert_eq!((total(&whole.whole), whole.halves), (7_000 + rows * 36_024 + 2 * pad, Default::default()));
             assert_eq!(DraftArenas::exl3(vec![7_000], Some(vec![5_000]), rows).halves.map(|half| total(&half)),
-                [5_000 + rows * 5_304, 5_000 + rows * 66_744]);
+                [5_000 + rows * 5_304 + pad, 5_000 + rows * 66_744 + 2 * pad]);
         }
     }
 
@@ -862,8 +949,9 @@ mod tests {
         }).collect();
         let native = NativePrograms::new(&manifest, 188)?;
         let exl3 = NativePrograms::new(&manifest, 188)?.with_core(&core, true)?;
+        let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
         let delta = |rows: u64| -> Result<u64> {
-            Ok(exl3.scratch(rows, 32768, 8192)? + rows * 75_776 - native.scratch(rows, 32768, 8192)? - 4) };
+            Ok(exl3.scratch(rows, 32768, 8192)? + rows * 75_776 + pad - native.scratch(rows, 32768, 8192)? - 4) };
         for ranks in [1, 2] {
             let lanes = |programs: &NativePrograms| programs.decode_lanes(64, 1, ranks, Fp8Head::Packed, false);
             let slots = |programs: &NativePrograms| programs.prefill_slots(512, 256, 64, ranks, 2, 16, Fp8Head::Packed, false);
@@ -1307,12 +1395,13 @@ mod tests {
                 let cover = if capacity <= 16 { 16 } else if capacity <= 80 { 80 } else { 256 };
                 let full = programs.dspark(&experts, 1024, DECODE_LANE_ROWS, requests, lanes, width, 2, Fp8Head::All)?;
                 let split = programs.dspark_tp2(&experts, &halves, 1024, DECODE_LANE_ROWS, requests, lanes, width, Fp8Head::All)?;
+                let pad = cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD_U64;
                 let scratch = cover * 11;
                 assert_eq!(owner(&split, 0, "dSpark request lanes") - owner(&full, 0, "dSpark request lanes"),
-                    lanes * 3 * (scratch + capacity * 5304));
+                    lanes * 3 * (scratch + capacity * 5304 + pad));
                 assert_eq!(owner(&split, 1, "dSpark request lanes"),
                     owner(&full, 1, "dSpark request lanes") - lanes * 3 * capacity * (7 + 30744)
-                        + lanes * 3 * (scratch + capacity * 97464));
+                        + lanes * 3 * (scratch + capacity * 97464 + 2 * pad));
                 for group in ["dSpark main context", "dSpark windows"] {
                     assert_eq!(owner(&split, 1, group), owner(&full, 1, group));
                 }

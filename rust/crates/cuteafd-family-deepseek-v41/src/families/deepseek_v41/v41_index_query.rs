@@ -163,7 +163,8 @@ impl<'a> IndexQueryWeights<'a> {
                 let scratch = v41_trellis_core::scratch_bytes_for_weights(
                     device, programs, wq_b, capacity as usize, TrellisDType::Bf16,
                 )?;
-                Ok(V41Compressor::WORKSPACE_BYTES + scratch + capacity as usize * 23560)
+                Ok(V41Compressor::WORKSPACE_BYTES + scratch + capacity as usize * 23560
+                    + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
             }
         }
     }
@@ -205,8 +206,8 @@ impl<'a> IndexQueryWeights<'a> {
         let storage = IndexQueryStorage {
             stream,
             backend, dense, _workspace: workspace,
-            qr: DeviceAllocation::new(self.library, unit as usize * 2560, Tag::workspace("v41/index-query"))?,
-            hidden: DeviceAllocation::new(self.library, unit as usize * 10240, Tag::workspace("v41/index-query"))?,
+            qr: DeviceAllocation::aligned_64k(self.library, unit as usize * 2560, Tag::workspace("v41/index-query"))?,
+            hidden: DeviceAllocation::aligned_64k(self.library, unit as usize * 10240, Tag::workspace("v41/index-query"))?,
             positions: DeviceAllocation::new(self.library, unit as usize * 8, Tag::workspace("v41/index-query"))?,
             frequencies: DeviceAllocation::new(self.library, unit as usize * 256, Tag::workspace("v41/index-query"))?,
             projected: DeviceAllocation::new(self.library, unit as usize * 8192, Tag::workspace("v41/index-query"))?,
@@ -394,7 +395,8 @@ impl IndexQueryWave<'_, '_> {
         Ok(V41Compressor::WORKSPACE_BYTES
             + info.scratch_bytes as usize
             + 4
-            + capacity as usize * 23560)
+            + capacity as usize * 23560
+            + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
     }
     /// Hook-local BF16 query-rank staging [unit,1280]; attention is copied on our stream.
     pub fn query_rank(&self) -> CuteafdDeviceBuffer {

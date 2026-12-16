@@ -1213,11 +1213,12 @@ impl<'a> OwnerPair<'a> {
                 super::native::NativeTp2::allocation_sizes_for_format(library,
                     capacity as usize, selection, output, nvfp4)?,
             OwnerPolicy::Exl3 { package, selection } =>
-                super::exl3::Exl3Tp2::allocation_sizes_for_selection(package,
+                super::exl3::Exl3Tp2::allocation_sizes_for_selection_aligned(package,
                     geometry.hidden as usize, capacity as usize,
                     cuteafd_core::Exl3RowPolicy::for_geometry(geometry), selection,
                     super::exl3::Exl3Tp2::input_format_for(geometry),
-                    crate::shared::experts::exl3::execution::Exl3Prefill::A16)?,
+                    crate::shared::experts::exl3::execution::Exl3Prefill::A16,
+                    crate::shared::experts::exl3::execution::Exl3WorkspaceAlign::for_rtx_geometry(geometry))?,
         };
         Self::allocation_sizes(backend, capacity, geometry, policy.widest_partial(geometry))?.into_iter()
             .try_fold(0usize, |sum, n| sum.checked_add(n).context("owner arena overflow"))

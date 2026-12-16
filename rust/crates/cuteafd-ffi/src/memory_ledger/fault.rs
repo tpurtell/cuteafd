@@ -47,6 +47,28 @@ impl ArenaRegistration {
     pub fn bind(&self, address: usize) {
         attachments().lock().unwrap_or_else(|e| e.into_inner()).backings.insert(self.0, address);
     }
+    pub fn bind_shifted(&self, address: usize, shift: usize) {
+        let mut data = attachments().lock().unwrap_or_else(|e| e.into_inner());
+        if shift != 0 {
+            if let Some(arena) = data.arenas.get_mut(&self.0) {
+                let updated = Arena {
+                    id: arena.id.clone(),
+                    kind: arena.kind,
+                    device: arena.device,
+                    bytes: arena.bytes,
+                    padding_bytes: arena.padding_bytes,
+                    tail_bytes: arena.tail_bytes,
+                    views: arena.views.iter().map(|v| ArenaView {
+                        name: v.name.clone(),
+                        offset: v.offset.saturating_add(shift),
+                        bytes: v.bytes,
+                    }).collect(),
+                };
+                *arena = Arc::new(updated);
+            }
+        }
+        data.backings.insert(self.0, address);
+    }
 }
 pub fn register_arena(arena: Arena) -> ArenaRegistration {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

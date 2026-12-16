@@ -1869,7 +1869,8 @@ mod storage_bytes_tests {
     fn lane_storage_bytes_equal_composed_allocation_groups() {
         for placed in [false, true] {
             let groups=LaneStorage::allocation_groups(8192,123,456,789,111,222,placed);
-            assert_eq!(groups,[8192*225504,123,456,if placed {0}else {789},111,222]);
+            assert_eq!(groups, [8192 * 225504 + 2 * cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD,
+                123, 456, if placed { 0 } else { 789 }, 111, 222]);
         }
     }
     #[test]

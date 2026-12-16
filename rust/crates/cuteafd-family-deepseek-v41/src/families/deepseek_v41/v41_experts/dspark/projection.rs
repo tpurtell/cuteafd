@@ -220,7 +220,7 @@ impl<'weights, 'library> DsparkProjection<'weights, 'library> {
         let (_, _, k, n) = kind.binding()?;
         let core = trellis.projection(kind)?;
         let device = Device { library, id: core.payload.buffer.device_id };
-        let scratch = v41_trellis_core::scratch_bytes_for_weights(
+        let scratch = v41_trellis_core::arena_scratch_bytes_for_weights(
             device,
             trellis.programs,
             core,
@@ -261,7 +261,7 @@ impl<'weights, 'library> DsparkProjection<'weights, 'library> {
         let device = Device { library, id: library.cuda_get_device()? };
         let proj = v41_trellis_core::load_projection(device, trellis.programs, core, capacity as usize, TrellisDType::Bf16)?;
         let layout = ProjectionLayout::new(&proj.program, capacity as usize)?;
-        let packed_bytes = v41_trellis_core::packed_scratch_bytes(&proj, capacity as usize)?;
+        let packed_bytes = v41_trellis_core::arena_packed_scratch_bytes(&proj, capacity as usize)?;
         let arena = crate::shared::memory::weight_arena::workspace_arena(
             library,
             cuteafd_loader_deepseek::serving_capacity::v41_workspace::projection(

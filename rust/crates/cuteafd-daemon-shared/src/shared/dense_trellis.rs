@@ -323,6 +323,16 @@ impl ProjectionLayout {
         let backing = Allocation::new(device, packed.bytes, tag)?;
         self.bind_packed(device, backing)
     }
+    /// Allocate one standalone 64 KiB-aligned packed scratch backing (`#898 / #28352`) with
+    /// `"rotated"` at offset 0 (`ptr % 65_536 == 0`), charging the exact physical allocation
+    /// (`packed_aligned_64k_bytes()`) once to `tag` in `memory_ledger`.
+    #[track_caller]
+    pub fn allocate_packed_aligned_64k<'a>(&self, device: Device<'a>, tag: Tag) -> Result<ProjectionScratch<'a>> {
+        let layout = ProjectionScratchLayout { extents: self.extents.clone(), rows: self.rows };
+        let packed = layout.packed_rotated_first()?;
+        let backing = Allocation::aligned_64k(device, packed.bytes, tag)?;
+        self.bind_packed_aligned_64k(device, backing)
+    }
     /// Bind packed scratch regions onto a caller-owned arena backing view and
     /// initialize its rotated-input pointer table. Shared by [`Self::allocate_packed`]
     /// and family workspace arenas so region carving is never duplicated.
@@ -330,6 +340,31 @@ impl ProjectionLayout {
         let layout = ProjectionScratchLayout { extents: self.extents.clone(), rows: self.rows };
         let storage = layout.storage()?;
         let packed = layout.packed()?;
+        let ordered: Vec<_> = storage.owners.keys().copied().collect();
+        self.bind_packed_regions(device, backing, &storage, &ordered, packed)
+    }
+    /// Bind rotated-first packed scratch regions onto a 64 KiB-aligned backing view so
+    /// `"rotated"` starts at offset 0 (`ptr % 65_536 == 0`).
+    pub fn bind_packed_aligned_64k<'a>(&self, device: Device<'a>, backing: Allocation<'a>) -> Result<ProjectionScratch<'a>> {
+        ensure!(
+            backing.buffer.ptr as usize % cuteafd_core::aligned_device::DEVICE_ALIGN_64K == 0,
+            "dense trellis 64 KiB aligned scratch backing is misaligned ({:#x})",
+            backing.buffer.ptr as usize
+        );
+        let layout = ProjectionScratchLayout { extents: self.extents.clone(), rows: self.rows };
+        let (storage, owners) = layout.rotated_first_owners()?;
+        let packed = layout.packed_rotated_first()?;
+        let ordered: Vec<_> = owners.into_iter().map(|(name, _)| name).collect();
+        self.bind_packed_regions(device, backing, &storage, &ordered, packed)
+    }
+    fn bind_packed_regions<'a>(
+        &self,
+        device: Device<'a>,
+        backing: Allocation<'a>,
+        storage: &cuteafd_loader_placement::formats::trellis_core::ProjectionStorageLayout,
+        ordered: &[&'static str],
+        packed: cuteafd_loader_placement::serving_capacity::PackedWeightRegions,
+    ) -> Result<ProjectionScratch<'a>> {
         ensure!(
             backing.buffer.device_id == device.id && backing.buffer.bytes == packed.bytes,
             "dense trellis packed scratch backing differs (device {} vs {}, bytes {} vs {})",
@@ -338,7 +373,7 @@ impl ProjectionLayout {
             backing.buffer.bytes,
             packed.bytes
         );
-        let owner_regions: BTreeMap<&'static str, _> = storage.owners.keys().copied().zip(packed.regions).collect();
+        let owner_regions: BTreeMap<&'static str, _> = ordered.iter().copied().zip(packed.regions).collect();
         let buffers = self.extents.iter().map(|(&name, &bytes)| {
             let (owner, offset) = if let Some(&offset) = storage.route_offsets.get(name) {
                 ("route arena", offset)
@@ -384,20 +419,21 @@ impl ProjectionScratch<'_> {
     pub fn allocation_receipts(&self,
         inventory: &mut crate::shared::memory::receipts::Inventory<'_>, name: &str) -> Result<()> {
         for (&key, owner) in &self._owners {
-            inventory.device(&format!("{name}.storage.{}", key.replace(' ', "_")), owner.buffer)?;
+            inventory.device(&format!("{name}.storage.{}", key.replace(' ', "_")), owner.raw_buffer())?;
         }
         for (&key, &buffer) in &self.buffers {
             let start = buffer.ptr as usize;
             let end = start.checked_add(buffer.bytes).context("projection view overflow")?;
             let mut owners = self._owners.iter().filter(|(_, owner)| {
-                buffer.device_id == owner.buffer.device_id && start >= owner.buffer.ptr as usize
-                    && (owner.buffer.ptr as usize).checked_add(owner.buffer.bytes)
+                let raw = owner.raw_buffer();
+                buffer.device_id == raw.device_id && start >= raw.ptr as usize
+                    && (raw.ptr as usize).checked_add(raw.bytes)
                         .is_some_and(|limit| end <= limit)
             });
             let (&backing, owner) = owners.next().context("projection view without backing")?;
             ensure!(owners.next().is_none(), "ambiguous projection backing");
             inventory.view(&format!("{name}.view.{key}"), buffer,
-                &format!("{name}.storage.{}", backing.replace(' ', "_")), owner.buffer)?;
+                &format!("{name}.storage.{}", backing.replace(' ', "_")), owner.raw_buffer())?;
         }
         Ok(())
     }
@@ -544,6 +580,43 @@ mod retained_tests {
             assert_eq!(inventory.receipts.iter().filter(|r| r.allocation.view.is_some()).count(), layout.extents.len());
             // Families that have not opted in still retain the original five owners.
             assert_eq!(projection.allocate(device, Tag::workspace("step5/test-projection"))?._owners.len(), 5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_aligned_64k_projection_places_rotated_at_64k_boundary_and_charges_exact_backing() -> Result<()> {
+        use crate::shared::memory::receipts::Inventory;
+        use cuteafd_core::aligned_device::{DEVICE_ALIGN_64K, DEVICE_ALIGN_64K_PAD};
+        use cuteafd_loader_placement::{placement::planner::CoordinatorDevices, placement::planner::Lifetime};
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        for layout in [
+            ProjectionScratchLayout::new(4096, 1024, 64)?,
+            ProjectionScratchLayout::new_with_fused(5120, 1152, 64, true)?,
+        ] {
+            let projection = ProjectionLayout { extents: layout.extents.clone(), rows: layout.rows };
+            let scratch = projection.allocate_packed_aligned_64k(device, Tag::workspace("v41/test-align64k-proj"))?;
+            let owner = &scratch._owners["projection arena"];
+            assert_eq!(owner.buffer.ptr as usize % DEVICE_ALIGN_64K, 0);
+            assert_eq!(owner.buffer.bytes, layout.packed_rotated_first_bytes()?);
+            assert_eq!(owner.raw_buffer().bytes, layout.packed_aligned_64k_bytes()?);
+            assert_eq!(owner.raw_buffer().bytes, owner.buffer.bytes + DEVICE_ALIGN_64K_PAD);
+            assert_eq!(scratch.buffers["rotated"].ptr as usize, owner.buffer.ptr as usize);
+            assert_eq!(scratch.buffers["rotated"].ptr as usize % DEVICE_ALIGN_64K, 0);
+
+            let mut actual = vec![0u8; 8];
+            device.run(|| library.copy_d2h_quiescent(&mut actual, scratch.buffers["table"]))?;
+            assert_eq!(u64::from_le_bytes(actual.try_into().unwrap()), scratch.buffers["rotated"].ptr as u64);
+
+            let mut inventory = Inventory::new(CoordinatorDevices::new(&[0])?, "aligned",
+                Lifetime::TARGET, Category::Workspace, "projection");
+            scratch.allocation_receipts(&mut inventory, "core")?;
+            let backings: Vec<_> = inventory.receipts.iter().filter(|r| r.allocation.view.is_none()).collect();
+            assert_eq!(backings.len(), 1);
+            assert_eq!(backings[0].address, owner.raw_buffer().ptr as u64);
+            assert_eq!(backings[0].allocation.bytes, layout.packed_aligned_64k_bytes()? as u64);
         }
         Ok(())
     }
