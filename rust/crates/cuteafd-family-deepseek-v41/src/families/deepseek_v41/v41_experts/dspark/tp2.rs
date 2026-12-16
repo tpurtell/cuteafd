@@ -90,11 +90,12 @@ impl<'w,'a> RoutedWave<'w,'a> {
     fn root_bytes(capacity:u32)->usize {capacity as usize*(10240*2+12*2)}
     /// `[peer, drafter]` bytes of one stage's EXL3 wave; a single card has no peer.
     pub fn exl3_device_bytes(package:&Path,capacity:u32,cards:usize)->Result<[usize;2]> {
-        let workspace=Exl3Experts::workspace(package,capacity)?;
-        let mut bytes=if cards==2 {pair::Pair::exl3_device_bytes(workspace,capacity,LAYOUT)?}
-            else {[0,whole::Whole::device_bytes(workspace,capacity,LAYOUT)?]};
-        bytes[1]+=Self::root_bytes(capacity);
-        Ok(bytes)
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::DraftArenas;
+        ensure!(matches!(cards,1|2),"draft EXL3 experts run on one or two cards");
+        let workspace=Exl3Experts::workspace(package,capacity)? as u64;
+        let arenas=DraftArenas::exl3(workspace,(cards==2).then_some(workspace),u64::from(capacity));
+        let bytes=if cards==2 {arenas.halves} else {[0,arenas.whole]};
+        Ok([usize::try_from(bytes[0])?,usize::try_from(bytes[1])?])
     }
     pub fn new(owner:&'w DsparkWeights<'a>,weights:[Rc<Weights<'a>>;2],stage:usize,capacity:u32)->Result<Self> {
         ensure!(stage<3 && owner.library.cuda_get_device()?==1,"draft TP2 transformer must reside on RTX1");
@@ -165,6 +166,11 @@ mod exl3_tests {
             let half = Exl3Experts::workspace(&packages[1], capacity)?;
             assert_eq!(RoutedWave::exl3_device_bytes(&packages[1], capacity, 2)?,
                 [half + rows * (5280 + 24), half + rows * (5280 + 20480 + 10240 + 10240) + root_rows]);
+            // The shared price is what the shared owners allocate.
+            let [peer, home] = pair::Pair::exl3_device_bytes(half, capacity, LAYOUT)?;
+            assert_eq!(RoutedWave::exl3_device_bytes(&packages[1], capacity, 2)?, [peer, home + RoutedWave::root_bytes(capacity)]);
+            assert_eq!(RoutedWave::exl3_device_bytes(&packages[0], capacity, 1)?[1],
+                whole::Whole::device_bytes(whole, capacity, LAYOUT)? + RoutedWave::root_bytes(capacity));
         }
         Ok(())
     }

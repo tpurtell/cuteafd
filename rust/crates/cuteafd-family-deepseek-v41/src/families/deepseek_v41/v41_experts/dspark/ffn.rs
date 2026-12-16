@@ -47,7 +47,7 @@ impl<'library> DsparkWeights<'library> {
             shared: self.shared_ffn(
                 stage,
                 capacity,
-                DsparkSharedFfn::device_bytes(library, capacity)?,
+                self.shape().shared_ffn_bytes(capacity)?,
             )?,
             standalone: &self.standalone,
             device_bytes: bytes,

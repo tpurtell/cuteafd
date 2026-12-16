@@ -43,7 +43,7 @@ impl<'library> DsparkWeights<'library> {
             attention: self.attention_wave(
                 stage,
                 requests,
-                DsparkAttentionWave::device_bytes_with_width(library, requests, self.draft_width)?,
+                self.shape().attention_wave_bytes(requests)?,
             )?,
             library,
             graph: BindingGraphs::new(library, "dspark_stage")?,

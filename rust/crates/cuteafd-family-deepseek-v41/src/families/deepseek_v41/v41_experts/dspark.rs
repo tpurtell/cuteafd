@@ -10,6 +10,10 @@ pub use attention_wave::DsparkAttentionWave;
 mod attention_output;
 pub use attention_output::DsparkAttentionOutput;
 mod confidence;
+mod dense;
+#[cfg(test)]
+mod dense_tests;
+use dense::{DenseLayouts, HeadLayouts};
 mod projection;
 pub use projection::{DsparkProjection, ProjectionKind};
 mod ffn;
@@ -29,8 +33,9 @@ pub use terminal::{DsparkTerminal, DistributedDsparkTerminal};
 use super::{ExpertLayer, ExpertWeights};
 use crate::families::deepseek_v41::v41_dspark_cache::DsparkWindow;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
+use crate::families::deepseek_v41::v41_trellis_core::DsparkDenseTrellisWeights;
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
+use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::{path::{Path, PathBuf}, rc::Rc};
 use cuteafd_core::memory_layout::ArenaTag;
@@ -120,6 +125,10 @@ pub struct DsparkShape<'library> {
     pub library: &'library NativeLibrary,
     pub width: usize,
     pub experts: DraftExpertKind<'library>,
+    /// The dense matrices, when they are EXL3; native FP8 otherwise.
+    dense: Option<&'library DenseLayouts>,
+    /// The vocabulary, when it is EXL3.
+    head: Option<&'library HeadLayouts>,
 }
 
 impl DsparkShape<'_> {
@@ -131,15 +140,33 @@ impl DsparkShape<'_> {
             DraftExpertKind::Exl3 { package, cards } => Ok(tp2::RoutedWave::exl3_device_bytes(package, capacity, cards)?[1]),
         }
     }
+    pub fn shared_ffn_bytes(&self, capacity: u32) -> Result<usize> {
+        match self.dense { Some(dense) => dense.shared_ffn_bytes(capacity), None => DsparkSharedFfn::device_bytes(self.library, capacity) }
+    }
+    pub fn attention_wave_bytes(&self, requests: u32) -> Result<usize> {
+        match self.dense {
+            Some(dense) => dense.attention_wave_bytes(requests, self.width),
+            None => DsparkAttentionWave::device_bytes_with_width(self.library, requests, self.width),
+        }
+    }
+    pub fn main_context_bytes(&self, capacity: u32) -> Result<usize> {
+        match self.dense { Some(dense) => dense.main_context_bytes(capacity), None => DsparkMainContext::device_bytes(self.library, capacity) }
+    }
+    /// The scratch each vocabulary half binds for a distributed lane's `rows`.
+    pub fn head_scratch_bytes(&self, rows: usize, split: usize) -> Result<[usize; 2]> {
+        let Some(head) = self.head else { return DistributedDsparkTerminal::head_scratch_bytes(self.library, rows, split) };
+        ensure!(split == 64640, "EXL3 vocabulary splits into equal halves");
+        head.half_scratch(rows)
+    }
     pub fn ffn_bytes(&self, capacity: u32) -> Result<usize> {
         [HcSublayer::device_bytes(capacity as usize)?, DsparkRouter::device_bytes(capacity as usize)?,
-            DsparkSharedFfn::device_bytes(self.library, capacity)?].into_iter()
+            self.shared_ffn_bytes(capacity)?].into_iter()
             .try_fold(self.expert_bytes(capacity)?, |bytes, next| bytes.checked_add(next)
                 .context("dSpark FFN combined budget overflow"))
     }
     pub fn stage_bytes(&self, requests: u32) -> Result<usize> {
         let capacity = DsparkAttentionWave::projection_capacity_with_width(requests, self.width)?;
-        let attention = DsparkAttentionWave::device_bytes_with_width(self.library, requests, self.width)?;
+        let attention = self.attention_wave_bytes(requests)?;
         self.ffn_bytes(capacity)?
             .checked_add(HcSublayer::device_bytes(capacity as usize)?)
             .and_then(|v| v.checked_add(attention))
@@ -169,18 +196,25 @@ pub struct DsparkWeights<'library> {
     experts: ExpertStages<'library>,
     auxiliary: NativeRtxTensors<'library>,
     budget: DsparkBudget,
-    shared_scales: [crate::shared::memory::DeviceAllocation<'library>; 9],
-    grouped_output_scales: [crate::shared::memory::DeviceAllocation<'library>; 3],
-    projection_scales: [crate::shared::memory::DeviceAllocation<'library>; 13],
+    /// Packed FP8 scales; empty when the dense matrices are EXL3 (`trellis`).
+    shared_scales: Vec<crate::shared::memory::DeviceAllocation<'library>>,
+    grouped_output_scales: Vec<crate::shared::memory::DeviceAllocation<'library>>,
+    projection_scales: Vec<crate::shared::memory::DeviceAllocation<'library>>,
+    trellis: Option<DsparkDenseTrellisWeights<'library>>,
+    dense: Option<DenseLayouts>,
+    head: Option<HeadLayouts>,
 }
 pub struct PreparedDspark<'a> {
     library: &'a NativeLibrary,
     draft_width: usize,
     auxiliary: NativeRtxTensors<'a>,
     budget: DsparkBudget,
-    shared_scales: [crate::shared::memory::DeviceAllocation<'a>; 9],
-    grouped_output_scales: [crate::shared::memory::DeviceAllocation<'a>; 3],
-    projection_scales: [crate::shared::memory::DeviceAllocation<'a>; 13],
+    shared_scales: Vec<crate::shared::memory::DeviceAllocation<'a>>,
+    grouped_output_scales: Vec<crate::shared::memory::DeviceAllocation<'a>>,
+    projection_scales: Vec<crate::shared::memory::DeviceAllocation<'a>>,
+    trellis: Option<DsparkDenseTrellisWeights<'a>>,
+    dense: Option<DenseLayouts>,
+    head: Option<HeadLayouts>,
 }
 
 /// The draft lanes a request limit runs on and each lane's member limit: the
@@ -197,10 +231,10 @@ pub fn draft_lanes(requests: u32, lanes: u8) -> Result<(u32, u32)> {
 impl<'a> PreparedDspark<'a> {
     fn finish(self, experts: ExpertStages<'a>) -> DsparkWeights<'a> {
         DsparkWeights { standalone: std::rc::Rc::new(crate::shared::memory::StandaloneStream::new(
-            crate::shared::memory::device::Device { library: self.library, id: self.auxiliary.get("mtp.0.main_proj.weight").expect("validated draft main weight").device_id })),
+            crate::shared::memory::device::Device { library: self.library, id: self.auxiliary.get("mtp.0.main_norm.weight").expect("validated draft main norm").device_id })),
             library: self.library, draft_width: self.draft_width, auxiliary: self.auxiliary,
             budget: self.budget, shared_scales: self.shared_scales, grouped_output_scales: self.grouped_output_scales,
-            projection_scales: self.projection_scales, experts }
+            projection_scales: self.projection_scales, trellis: self.trellis, dense: self.dense, head: self.head, experts }
     }
     pub fn expert_resident_bytes(&self) -> usize { self.budget.expert_resident_bytes }
     pub fn install(self, stages: [Vec<ExpertWeights<'a>>; 2]) -> Result<DsparkWeights<'a>> {
@@ -221,7 +255,7 @@ impl<'library> DsparkWeights<'library> {
             ExpertStages::Tp2(_) => DraftExpertKind::Tp2,
             ExpertStages::Full(_) => DraftExpertKind::Full,
             ExpertStages::Exl3(experts) => DraftExpertKind::Exl3 { package: experts.package(), cards: experts.cards() },
-        } }
+        }, dense: self.dense.as_ref(), head: self.head.as_ref() }
     }
     fn expert_bytes(&self, capacity: u32) -> Result<usize> { self.shape().expert_bytes(capacity) }
     fn expert_wave(&self, stage: usize, capacity: u32) -> Result<DraftExperts<'_, 'library>> {
@@ -239,7 +273,8 @@ impl<'library> DsparkWeights<'library> {
             .tensors()
             .iter()
             .map(|tensor| &tensor.metadata.name)
-            .filter(|name| name.starts_with("mtp.") && !name.contains(".ffn.experts."))
+            .filter(|name| name.starts_with("mtp.") && !name.contains(".ffn.experts.")
+                && !catalog.exl3_core().contains_key(cuteafd_loader_placement::plan::format::split_stem(name).0))
             .cloned()
             .collect()
     }
@@ -273,21 +308,35 @@ impl<'library> DsparkWeights<'library> {
         let padding = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?.padding_bytes();
         let auxiliary_resident_bytes = NativeRtxTensors::plan(catalog, &Self::auxiliary_names(catalog))?
             .checked_add(padding).context("dSpark arena padding overflow")?;
-        let execution_bytes_per_wave = DsparkShape { library, width, experts }.expert_bytes(capacity)?
+        let dense = DenseLayouts::of(catalog)?;
+        let shape = DsparkShape { library, width, experts, dense: dense.as_ref(), head: None };
+        let execution_bytes_per_wave = shape.expert_bytes(capacity)?
             .checked_mul(3)
             .context("dSpark stage workspace overflow")?;
+        // EXL3 matrices live in the dense arena unpacked: no FP8 scales beside them.
+        let (dense_resident, scale_bytes, projection_bytes_per_wave, main_context_additional_bytes_per_wave,
+            attention_output_additional_bytes_per_wave) = match &dense {
+            Some(dense) => (dense.resident_bytes, [0; 3], dense.projection_wave_bytes(capacity)?,
+                dense.main_context_bytes(capacity)? - dense.projection_bytes(ProjectionKind::Main, capacity, false)?,
+                dense.attention_output_additional_bytes(capacity)?),
+            None => (0, [shared::packed_scale_bytes(library)?, projection::packed_bytes(library)?, 3 * 1048576],
+                projection::wave_bytes(library, capacity)?, DsparkMainContext::additional_bytes(library, capacity)?,
+                DsparkAttentionOutput::additional_bytes(library, capacity)? * 3),
+        };
+        let auxiliary_resident_bytes = auxiliary_resident_bytes.checked_add(dense_resident)
+            .context("dSpark EXL3 residency overflow")?;
         Ok(DsparkBudget {
             expert_resident_bytes,
             auxiliary_resident_bytes,
-            shared_packed_scale_bytes: shared::packed_scale_bytes(library)?,
-            projection_packed_scale_bytes: projection::packed_bytes(library)?,
-            grouped_output_resident_bytes: 3 * 1048576,
-            projection_bytes_per_wave: projection::wave_bytes(library, capacity)?,
+            shared_packed_scale_bytes: scale_bytes[0],
+            projection_packed_scale_bytes: scale_bytes[1],
+            grouped_output_resident_bytes: scale_bytes[2],
+            projection_bytes_per_wave,
             draft_token_bytes_per_wave: cuteafd_core::V41_MAX_DRAFT_MEMBERS * 4,
-            main_context_additional_bytes_per_wave: DsparkMainContext::additional_bytes(library, capacity)?,
-            attention_output_additional_bytes_per_wave: DsparkAttentionOutput::additional_bytes(library, capacity)? * 3,
+            main_context_additional_bytes_per_wave,
+            attention_output_additional_bytes_per_wave,
             attention_wave_additional_bytes_per_wave: DsparkAttentionWave::additional_bytes(capacity)? * 3,
-            shared_execution_bytes_per_wave: DsparkSharedFfn::device_bytes(library, capacity)? * 3,
+            shared_execution_bytes_per_wave: shape.shared_ffn_bytes(capacity)? * 3,
             load_staging_bytes,
             window_cache_bytes: DsparkWindow::device_bytes(cuteafd_core::V41_MAX_REQUESTS, 4096)? * 3,
             execution_bytes_per_wave,
@@ -338,7 +387,8 @@ impl<'library> DsparkWeights<'library> {
         let capacity = DsparkAttentionWave::projection_capacity_with_width(lane_requests, width)?;
         let package = draft_package(library, catalog, tp2_experts)?;
         let experts = DraftExpertKind::select(&package, tp2_experts);
-        let shape = DsparkShape { library, width, experts };
+        let (dense, head) = (DenseLayouts::of(catalog)?, HeadLayouts::of(catalog)?);
+        let shape = DsparkShape { library, width, experts, dense: dense.as_ref(), head: head.as_ref() };
         let budget = Self::plan_with_width(library, catalog, capacity, width, tp2_experts)?;
         // Weights on GPU1 (auxiliary, packed scales, grouped outputs, experts or
         // their GPU1 half) and, under TP2, the GPU0 half.
@@ -359,14 +409,13 @@ impl<'library> DsparkWeights<'library> {
         // Lane chains and terminals per GPU, as DistributedDsparkChain::device_bytes.
         let mut lane = DistributedDsparkTerminal::device_bytes_with_width(lane_requests as usize, split, width)?;
         // The terminal binds each vocabulary shard's head-copy scratch after construction.
-        for (bytes, scratch) in lane.iter_mut().zip(DistributedDsparkTerminal::head_scratch_bytes(
-            library, lane_requests as usize * width, split)?) {
+        for (bytes, scratch) in lane.iter_mut().zip(shape.head_scratch_bytes(lane_requests as usize * width, split)?) {
             *bytes = bytes.checked_add(scratch).context("draft head scratch overflow")?;
         }
         lane[0] = lane[0].checked_add(shape.peer_chain_bytes(lane_requests)?).context("draft peer lane overflow")?;
         lane[1] = lane[1].checked_add(shape.chain_bytes(lane_requests)?).context("draft lane overflow")?;
-        let mut main = DsparkMainContext::device_bytes(library, context_capacity)?;
-        if lanes > 1 { main = main.checked_add(DsparkMainContext::device_bytes(library, decode_rows)?).context("draft main overflow")?; }
+        let mut main = shape.main_context_bytes(context_capacity)?;
+        if lanes > 1 { main = main.checked_add(shape.main_context_bytes(decode_rows)?).context("draft main overflow")?; }
         let windows = DsparkWindow::device_bytes(requests as usize, context_capacity)?.checked_mul(3)
             .context("draft windows overflow")?;
         let demand = |gpu, group, bytes: usize| Demand::new(gpu, Category::Drafter, group, bytes as u64, Basis::Exact);
@@ -386,20 +435,25 @@ impl<'library> DsparkWeights<'library> {
         let (lanes, members) = draft_lanes(requests, lanes)?;
         let capacity = DsparkAttentionWave::projection_capacity_with_width(members, width)?;
         let budget = Self::plan_with_width(library, catalog, capacity, width, false)?;
+        let (dense, head) = (DenseLayouts::of(catalog)?, HeadLayouts::of(catalog)?);
+        let package = draft_package(library, catalog, false)?;
+        let shape = DsparkShape { library, width, experts: DraftExpertKind::select(&package, false), dense: dense.as_ref(),
+            head: head.as_ref() };
         let chain = [budget.execution_bytes_per_wave, budget.shared_execution_bytes_per_wave,
             budget.router_bytes_per_wave, budget.hc_bytes_per_wave,
-            DsparkAttentionWave::device_bytes_with_width(library, members, width)?.checked_mul(3).context("draft attention overflow")?,
+            shape.attention_wave_bytes(members)?.checked_mul(3).context("draft attention overflow")?,
             members as usize * 4, DsparkTerminal::device_bytes_with_width(members as usize, width)?]
             .into_iter().try_fold(0usize, |n, b| n.checked_add(b).context("draft chain overflow"))?;
-        let head_scratch = match crate::families::deepseek_v41::v41_tensors::fp8_head() {
+        let head_scratch = if let Some(head) = &head { head.whole_scratch(members as usize * width)? }
+            else { match crate::families::deepseek_v41::v41_tensors::fp8_head() {
             crate::families::deepseek_v41::v41_tensors::Fp8Head::Off => 0,
             crate::families::deepseek_v41::v41_tensors::Fp8Head::Packed =>
                 library.packed_head_workspace(members as usize * width, 5120, 129280)?.max(256),
             _ => library.fp8_w8a16_workspace(members as usize * width, 5120, 129280)?.max(256),
-        };
+        } };
         let mut runtime = chain.checked_add(head_scratch).and_then(|n| n.checked_mul(lanes as usize)).context("draft lanes overflow")?
-            .checked_add(DsparkMainContext::device_bytes(library, context_capacity)?).context("draft main overflow")?;
-        if lanes > 1 { runtime = runtime.checked_add(DsparkMainContext::device_bytes(library, decode_rows)?).context("draft second main overflow")?; }
+            .checked_add(shape.main_context_bytes(context_capacity)?).context("draft main overflow")?;
+        if lanes > 1 { runtime = runtime.checked_add(shape.main_context_bytes(decode_rows)?).context("draft second main overflow")?; }
         runtime = runtime.checked_add(DsparkWindow::device_bytes(requests as usize, context_capacity)? * 3)
             .context("draft windows overflow")?;
         Ok((budget.resident_bytes()?, runtime, budget.load_staging_bytes))
@@ -424,24 +478,45 @@ impl<'library> DsparkWeights<'library> {
     pub fn load_serving_with_width(library: &'library NativeLibrary, catalog: &OfficialV41Catalog,
         context_capacity: u32, requests: u32, lanes: u8, device_budget: usize,
         pinned_staging_bytes: usize, width: usize) -> Result<Self> {
+        Self::load_serving_with_programs(library, catalog, context_capacity, requests, lanes, device_budget,
+            pinned_staging_bytes, width, None)
+    }
+    /// [`Self::load_serving_with_width`] of any checkpoint: `programs` runs the dense matrices
+    /// of one that stores them as EXL3.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_serving_with_programs(library: &'library NativeLibrary, catalog: &OfficialV41Catalog,
+        context_capacity: u32, requests: u32, lanes: u8, device_budget: usize, pinned_staging_bytes: usize,
+        width: usize, programs: Option<&'library Programs<'library>>) -> Result<Self> {
         // The main context is a draft-runtime owner, allocated later from its own budget.
         let _ = context_capacity;
         let draft_capacity = DsparkAttentionWave::projection_capacity_with_width(draft_lanes(requests, lanes)?.1, width)?;
-        Self::load_with_width(library, catalog, draft_capacity, 1, device_budget, pinned_staging_bytes, width)
+        Self::load_with_experts(library, catalog, draft_capacity, 1, device_budget, pinned_staging_bytes, width, None, programs)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn load_serving_tp2(library:&'library NativeLibrary,catalog:&OfficialV41Catalog,
         context_capacity:u32,requests:u32,lanes:u8,budgets:[usize;2],pinned_staging_bytes:usize,width:usize)->Result<Self> {
+        Self::load_serving_tp2_with_programs(library,catalog,context_capacity,requests,lanes,budgets,pinned_staging_bytes,width,None)
+    }
+    /// [`Self::load_serving_tp2`] of any checkpoint, as [`Self::load_serving_with_programs`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_serving_tp2_with_programs(library:&'library NativeLibrary,catalog:&OfficialV41Catalog,
+        context_capacity:u32,requests:u32,lanes:u8,budgets:[usize;2],pinned_staging_bytes:usize,width:usize,
+        programs:Option<&'library Programs<'library>>)->Result<Self> {
         let _ = context_capacity;
         let capacity=DsparkAttentionWave::projection_capacity_with_width(draft_lanes(requests, lanes)?.1,width)?;
-        Self::load_tp2_with_width(library,catalog,capacity,2,budgets,pinned_staging_bytes,width)
+        Self::load_tp2(library,catalog,capacity,2,budgets,pinned_staging_bytes,width,programs)
     }
 
     /// Native routed-expert TP2; attention/shared/projections stay on RTX1.
     /// Both ranks are admitted before loading any checkpoint payload.
     pub fn load_tp2_with_width(library:&'library NativeLibrary,catalog:&OfficialV41Catalog,
         capacity:u32,waves:usize,budgets:[usize;2],pinned_staging_bytes:usize,width:usize)->Result<Self> {
+        Self::load_tp2(library,catalog,capacity,waves,budgets,pinned_staging_bytes,width,None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn load_tp2(library:&'library NativeLibrary,catalog:&OfficialV41Catalog,capacity:u32,waves:usize,budgets:[usize;2],
+        pinned_staging_bytes:usize,width:usize,programs:Option<&'library Programs<'library>>)->Result<Self> {
         let (budget, _) = Self::tp2_budget(library, catalog, capacity, budgets, width)?;
         let devices = [crate::shared::memory::device::Device { library, id: 0 },
             crate::shared::memory::device::Device { library, id: 1 }];
@@ -449,7 +524,7 @@ impl<'library> DsparkWeights<'library> {
             Some(package) => ExpertStages::Exl3(tp2::Exl3Experts::load(&devices, catalog, &package, capacity)?),
             None => ExpertStages::Tp2(tp2::Weights::load_pair(devices,catalog,budgets,tp2::LAYOUT)?),
         };
-        Self::load_with_experts(library,catalog,capacity,waves,budgets[1],pinned_staging_bytes,width,Some((experts,budget)))
+        Self::load_with_experts(library,catalog,capacity,waves,budgets[1],pinned_staging_bytes,width,Some((experts,budget)),programs)
     }
 
     /// Resident bytes and largest transient staging of each GPU's expert half.
@@ -497,7 +572,7 @@ impl<'library> DsparkWeights<'library> {
         ensure!(catalog.exl3().is_none(), "pushed draft halves are native MXFP4; EXL3 drafters load from the checkpoint");
         let capacity = DsparkAttentionWave::projection_capacity_with_width(draft_lanes(requests, lanes)?.1, width)?;
         let (budget, resident) = Self::tp2_budget(library, catalog, capacity, budgets, width)?;
-        Self::prepare_auxiliary(library, catalog, budgets[1], pinned_staging_bytes, width, budget, resident[1])
+        Self::prepare_auxiliary(library, catalog, budgets[1], pinned_staging_bytes, width, budget, resident[1], None)
     }
 
     /// Admit all three stages and the requested expert wave workspaces before
@@ -515,11 +590,14 @@ impl<'library> DsparkWeights<'library> {
     fn load_with_width(library: &'library NativeLibrary, catalog: &OfficialV41Catalog,
         capacity: u32, waves: usize, device_budget: usize, pinned_staging_bytes: usize,
         width: usize) -> Result<Self> {
-        Self::load_with_experts(library,catalog,capacity,waves,device_budget,pinned_staging_bytes,width,None)
+        Self::load_with_experts(library,catalog,capacity,waves,device_budget,pinned_staging_bytes,width,None,None)
     }
+    #[allow(clippy::too_many_arguments)]
     fn load_with_experts(library: &'library NativeLibrary, catalog: &OfficialV41Catalog,
         capacity:u32,waves:usize,device_budget:usize,pinned_staging_bytes:usize,width:usize,
-        loaded:Option<(ExpertStages<'library>,DsparkBudget)>)->Result<Self> {
+        loaded:Option<(ExpertStages<'library>,DsparkBudget)>,programs:Option<&'library Programs<'library>>)->Result<Self> {
+        ensure!(programs.is_some() || !DsparkDenseTrellisWeights::is_exl3(catalog),
+            "the drafter's EXL3 dense matrices need the installed dense-trellis programs");
         let budget = if let Some((_,budget))=&loaded {*budget} else {Self::plan_with_width(library, catalog, capacity, width, false)?};
         let _ = waves;
         ensure!(
@@ -548,12 +626,13 @@ impl<'library> DsparkWeights<'library> {
             }
             ExpertStages::Full(weights.try_into().ok().context("dSpark requires three stages")?)
         };
-        Self::prepare_auxiliary(library, catalog, device_budget, pinned_staging_bytes, width, budget, resident)
+        Self::prepare_auxiliary(library, catalog, device_budget, pinned_staging_bytes, width, budget, resident, programs)
             .map(|prepared| prepared.finish(experts))
     }
+    #[allow(clippy::too_many_arguments)]
     fn prepare_auxiliary(library: &'library NativeLibrary, catalog: &OfficialV41Catalog,
         device_budget: usize, pinned_staging_bytes: usize, width: usize, budget: DsparkBudget,
-        resident: usize) -> Result<PreparedDspark<'library>> {
+        resident: usize, programs: Option<&'library Programs<'library>>) -> Result<PreparedDspark<'library>> {
         ensure!(budget.load_bound()? <= device_budget, "dSpark auxiliary preparation exceeds load admission");
         ensure!((1..=64 * 1024 * 1024).contains(&pinned_staging_bytes), "invalid dSpark auxiliary staging");
         let layout = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?;
@@ -565,12 +644,23 @@ impl<'library> DsparkWeights<'library> {
             library, catalog, &Self::auxiliary_names(catalog),
             budget.auxiliary_resident_bytes, pinned_staging_bytes, Some(&arena),
         )?;
-        let shared_scales = shared::pack_scales(library, &auxiliary, &arena)?;
-        let projection_scales = projection::pack_scales(library, &auxiliary, &arena)?;
-        let grouped_output_scales = attention_output::pack_grouped_scales(library, &auxiliary, &arena)?;
+        let (dense, head) = (DenseLayouts::of(catalog)?, HeadLayouts::of(catalog)?);
+        let (mut shared_scales, mut projection_scales, mut grouped_output_scales) = (Vec::new(), Vec::new(), Vec::new());
+        let trellis = if let Some(dense) = &dense {
+            let device = crate::shared::memory::device::Device { library, id: library.cuda_get_device()? };
+            let trellis = DsparkDenseTrellisWeights::load_in(device, programs.context("EXL3 dSpark programs")?, catalog, Some(&arena))?;
+            dense.check_loaded(library, &trellis, 1, width)?;
+            Some(trellis)
+        } else {
+            shared_scales.extend(shared::pack_scales(library, &auxiliary, &arena)?);
+            projection_scales.extend(projection::pack_scales(library, &auxiliary, &arena)?);
+            grouped_output_scales.extend(attention_output::pack_grouped_scales(library, &auxiliary, &arena)?);
+            None
+        };
         crate::families::deepseek_v41::weight_layout::probe_weights(library,
             &[library.cuda_get_device()?], "v41/dspark-dense-loaded", |inventory| {
                 auxiliary.inventory(inventory)?;
+                if let Some(trellis) = &trellis { trellis.inventory(inventory)?; }
                 for (index, scales) in shared_scales.iter().enumerate() {
                     scales.inventory(inventory, &format!("dspark.shared_scales.{index}"))?;
                 }
@@ -588,6 +678,7 @@ impl<'library> DsparkWeights<'library> {
             grouped_output_scales,
             shared_scales,
             projection_scales,
+            trellis, dense, head,
             auxiliary,
             budget,
         })

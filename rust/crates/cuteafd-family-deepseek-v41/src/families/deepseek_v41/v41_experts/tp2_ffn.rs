@@ -146,16 +146,34 @@ pub struct Storage<'a> {
 }
 impl<'a> Storage<'a> {
     pub fn storage_bytes(library: &cuteafd_ffi::NativeLibrary, rows: u32, unit: u32, nvfp4: bool) -> Result<usize> {
-        Self::storage_bytes_for(library, rows, unit, OwnerPolicy::native(library, nvfp4)?)
+        Self::storage_bytes_over(library, rows, unit, OwnerPolicy::native(library, nvfp4)?,
+            crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::storage_bytes(library, rows, unit)?)
     }
-    /// [`Self::storage_bytes`] of the routed halves `policy` loads ([`OwnerPolicy::exl3`] for EXL3).
-    pub fn storage_bytes_for(library: &cuteafd_ffi::NativeLibrary, rows: u32, unit: u32,
-        policy: OwnerPolicy<'_>) -> Result<usize> {
+    /// [`Self::storage_bytes`] of EXL3 routed halves that run `package`, and of the shared expert as `catalog` stores it.
+    pub fn exl3_storage_bytes(library: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+        package: &std::path::Path, rows: u32, unit: u32) -> Result<usize> {
+        Self::storage_bytes_over(library, rows, unit, OwnerPolicy::exl3(package),
+            Self::shared_storage_bytes(library, catalog, rows, unit)?)
+    }
+    /// One card's shared-expert half (`v41_backbone_shared::tp2::Storage`), known before its weights are.
+    fn shared_storage_bytes(library: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+        rows: u32, unit: u32) -> Result<usize> {
+        use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::exl3::core_layout, formats::trellis_core::ProjectionScratchLayout};
+        let module = |name: &str| catalog.exl3_core().get(&format!("layers.0.ffn.shared_experts.{name}"));
+        let (Some(up), Some(down)) = (module("w1"), module("w2")) else {
+            return crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::storage_bytes(library, rows, unit);
+        };
+        let scratch = |module| ProjectionScratchLayout::for_weight(&core_layout(module, 0, 2)?, unit as usize)?.packed_bytes();
+        // Both up projections run the w1 program; gate, up and product are 1152 wide, and the sums leave in BF16.
+        Ok(scratch(up)? + scratch(down)?
+            + unit as usize * (3 * 2304 + 2 * 10240) + rows as usize * 10240)
+    }
+    fn storage_bytes_over(library: &cuteafd_ffi::NativeLibrary, rows: u32, unit: u32,
+        policy: OwnerPolicy<'_>, shared: usize) -> Result<usize> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid TP2 FFN storage geometry");
         Ok(OwnerPair::device_bytes_for(library, unit, cuteafd_core::ExpertGeometry::DEEPSEEK_V41, policy)?
-            + crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::storage_bytes(library, rows, unit)?
-            + PeerInputs::allocation_sizes(rows).into_iter().sum::<usize>() + rows as usize * 10240)
+            + shared + PeerInputs::allocation_sizes(rows).into_iter().sum::<usize>() + rows as usize * 10240)
     }
     pub fn new(routed: [OwnerWeights<'a>; 2], shared: [Rc<Vec<SharedWeights<'a>>>; 2],
         layers: usize, rows: u32, unit: u32,
