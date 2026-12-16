@@ -517,13 +517,41 @@ def _build_cluster_at(base_dir: Path, monkeypatch) -> dict:
     fake_ps = _make_fake_peerswarm(base_dir / 'ps_bin', db_path)
     monkeypatch.setenv('PEERSWARM_BIN', str(fake_ps))
 
-    # Hermetic host-liveness sandbox (#18457): route default /proc scans, live driver scans,
-    # kache daemon PID scans, default nvidia-smi queries, and default in-suite local host-agent
-    # runs through isolated per-test stubs so concurrent host processes (e.g. maxq cpu-gate
-    # workers) can never leak into or fail-close unrelated unit tests.
+    # Hermetic host-liveness sandbox (#18457): route /proc, live-driver, kache-daemon,
+    # nvidia-smi/systemctl/gh, and in-process + CLI/SSH subprocess runs through per-test stubs.
     fake_proc = base_dir / 'fake_proc'
     fake_proc.mkdir(exist_ok=True)
-    default_nvsmi = _make_fake_nvidia_smi(base_dir / 'default_nvsmi_bin', [])
+    hermetic_bin = base_dir / 'hermetic_bin'
+    default_nvsmi = _make_fake_nvidia_smi(hermetic_bin, [])
+    for stub_name, stub_body in (('systemctl', '#!/bin/sh\necho offline\nexit 1\n'), ('gh', '#!/bin/sh\nexit 1\n')):
+        (p := hermetic_bin / stub_name).write_text(stub_body, encoding='utf-8')
+        p.chmod(0o755)
+    hermetic_site = base_dir / 'hermetic_site'
+    hermetic_site.mkdir(exist_ok=True)
+    (hermetic_site / 'sitecustomize.py').write_text(textwrap.dedent("""\
+        import importlib.machinery, importlib.util, os, pathlib, sys
+        _here = os.path.dirname(os.path.realpath(__file__))
+        _prev = importlib.machinery.PathFinder.find_spec('sitecustomize', [p for p in sys.path if os.path.realpath(p or '.') != _here])
+        if _prev is not None and _prev.loader is not None:
+            _prev.loader.exec_module(importlib.util.module_from_spec(_prev))
+        if _fp := os.environ.get('CUTEAFD_TEST_FAKE_PROC'):
+            _orig = pathlib.Path.__init__
+            pathlib.Path.__init__ = lambda self, *a: _orig(self, _fp) if (len(a) == 1 and a[0] == '/proc') else _orig(self, *a)
+    """), encoding='utf-8')
+
+    def _cli_env(*, docker_bin: Path | None = None, peerswarm_bin: Path | None = None, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = minimal_env()
+        parts = ([str(Path(docker_bin).parent)] if docker_bin is not None else []) + [str(hermetic_bin)]
+        if base_path := (env.get('PATH') or os.environ.get('PATH', '')):
+            parts.append(base_path)
+        env['PATH'] = ':'.join(parts)
+        pp = env.get('PYTHONPATH', '')
+        env['PYTHONPATH'] = pp if pp.split(':', 1)[0] == str(hermetic_site) else (f'{hermetic_site}:{pp}' if pp else str(hermetic_site))
+        env['CUTEAFD_TEST_FAKE_PROC'] = str(fake_proc)
+        env['PEERSWARM_BIN'] = str(fake_ps if peerswarm_bin is None else peerswarm_bin)
+        if extra:
+            env.update(extra)
+        return env
 
     def _expose_real_pid(pid: int) -> Path:
         link = fake_proc / str(int(pid))
@@ -595,6 +623,7 @@ def _build_cluster_at(base_dir: Path, monkeypatch) -> dict:
         'remote_caches': remote_caches,
         'peerswarm_bin': fake_ps,
         'fake_proc': fake_proc,
+        'cli_env': _cli_env,
         'expose_pid': _expose_real_pid,
         'tmp': base_dir,
     }
@@ -1212,18 +1241,17 @@ def test_ssh_wire_protocol_and_cli_plan_json_default(cluster):
 
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_wire', cluster['tmp'] / 'dk_wire.json', [])
     ssh_log = cluster['tmp'] / 'ssh_argv.json'
+    fake_ssh_env = cluster['cli_env'](docker_bin=fake_dk, extra={'HOME': str(remote_home)})
     fake_ssh = cluster['tmp'] / 'fake_ssh'
     fake_ssh.write_text(textwrap.dedent(f"""\
         #!{sys.executable}
-        import json, os, subprocess, sys
+        import json, subprocess, sys
         from pathlib import Path
         argv = sys.argv[1:]
         Path({str(ssh_log)!r}).write_text(json.dumps(argv))
         sep = argv.index('--')
         remote_shell_cmd = ' '.join(argv[sep + 2:])
-        env = dict(os.environ)
-        env['HOME'] = {str(remote_home)!r}
-        env['PATH'] = {str(fake_dk.parent)!r} + ':' + env.get('PATH', '')
+        env = json.loads({json.dumps(fake_ssh_env)!r})
         res = subprocess.run(['/bin/sh', '-c', remote_shell_cmd], env=env)
         sys.exit(res.returncode)
     """), encoding='utf-8')
@@ -1250,7 +1278,7 @@ def test_ssh_wire_protocol_and_cli_plan_json_default(cluster):
     _make_file(cluster['raptor_cache'] / 'builds/cli-old/blob')
     _backdate_tree(cluster['raptor_cache'] / 'builds/cli-old')
     plan_file = cluster['tmp'] / 'plan.json'
-    env = {**minimal_env(), 'PATH': f'{fake_dk.parent}:{os.environ["PATH"]}', 'PEERSWARM_BIN': str(cluster['peerswarm_bin'])}
+    env = cluster['cli_env'](docker_bin=fake_dk)
     proc = subprocess.run(
         [
             sys.executable, str(SCRIPT),
@@ -1275,7 +1303,7 @@ def test_ssh_wire_protocol_and_cli_plan_json_default(cluster):
 
 def test_cli_validation_grace_hours_and_apply_audit(cluster):
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_cli', cluster['tmp'] / 'dk_cli.json', [])
-    env = {**minimal_env(), 'PATH': f'{fake_dk.parent}:{os.environ["PATH"]}', 'PEERSWARM_BIN': str(cluster['peerswarm_bin'])}
+    env = cluster['cli_env'](docker_bin=fake_dk)
 
     def run_cli(*extra):
         return subprocess.run(
@@ -2833,7 +2861,7 @@ def test_session_id_and_lock_busy_for_cache_gc_lock_and_work_gc_lock(cluster):
 
     # 3. Release locks -> CLI --session succeeds and persists session in report AND every audit row!
     (root / 'cache-gc-audit.jsonl').unlink(missing_ok=True)
-    env = {**minimal_env(), 'PATH': f'{fake_dk.parent}:{os.environ["PATH"]}', 'PEERSWARM_BIN': str(cluster['peerswarm_bin'])}
+    env = cluster['cli_env'](docker_bin=fake_dk)
     proc = subprocess.run(
         [
             sys.executable, str(SCRIPT),
@@ -3169,7 +3197,7 @@ def test_cleanup_classes_scraps_vs_build_caches_vs_all_kache_and_ordering(relati
     assert any('disk_bytes_reclaimed' in e for e in rep_badk['hosts'][0]['errors'])
 
     # 6. CLI accepts both --class and --kinds alias cleanly!
-    env = {**minimal_env(), 'PATH': f'{fake_dk.parent}:{os.environ["PATH"]}', 'PEERSWARM_BIN': str(cluster['peerswarm_bin'])}
+    env = cluster['cli_env'](docker_bin=fake_dk)
     for flag in ('--class', '--kinds'):
         proc = subprocess.run(
             [
@@ -3247,7 +3275,7 @@ def test_no_kache_reason_keys_local_apply_timeout_and_exclusive_hosts_api(relati
         )
 
     # Apply with --no-kache via CLI (with fresh --plan-in generated by CLI) empties sccache while leaving kache untouched!
-    env = {**minimal_env(), 'PATH': f'{fake_dk.parent}:{os.environ["PATH"]}', 'PEERSWARM_BIN': str(cluster['peerswarm_bin'])}
+    env = cluster['cli_env'](docker_bin=fake_dk)
     cli_nk_plan = cluster['tmp'] / 'cli_no_kache_plan.json'
     proc_plan = subprocess.run(
         [
@@ -3830,7 +3858,7 @@ def test_phase3_requires_plan_in_and_exclusive_build_locks(relatime_cluster, mon
                 '--hosts', 'local', '--no-placement-prune',
                 '--class', cls, '--apply', '--actor', 'agy',
             ],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, env=cluster['cli_env'](docker_bin=fake_dk), timeout=30,
         )
         assert proc_fail.returncode == 2
         assert '--plan-in' in proc_fail.stderr
@@ -4001,7 +4029,7 @@ def test_cli_hygiene_check_pins_dry_run_graphql_timeline_and_no_wrapper_shims(cl
     def run_cli(*extra: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             [sys.executable, str(SCRIPT), '--root', str(root), *extra],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, env=cluster['cli_env'](), timeout=30,
         )
 
     # 2. --check-pins combined with multi-host flags fails closed!
@@ -4591,6 +4619,92 @@ def test_hermetic_proc_isolation_ignores_unrelated_host_procs_and_keeps_fail_clo
         os.chmod(hostile_unreadable / 'fd', 0o700)
 
 
+def test_cli_subprocess_hermetic_proc_isolation_and_fail_closed(relatime_cluster, monkeypatch):
+    """Wave 32 #22559 regression: CLI subprocesses stay isolated from live host /proc while still
+    enforcing real /proc open-fd protection and fail-closed unreadable-proc aborts via fake_proc."""
+    cluster = relatime_cluster
+    root = cluster['raptor_cache']
+    monkeypatch.delenv('CACHE_GC_REQUIRED_LOCKS', raising=False)
+    old_age = dt.datetime.now(dt.timezone.utc).timestamp() - 72 * 3600
+    d_dead = _make_file(root / 'builds/cli-proc-dead/blob', age=old_age).parent
+    d_live = _make_file(root / 'builds/cli-proc-live/blob', age=old_age).parent
+    for d in (d_dead, d_live):
+        _backdate_tree(d, age=old_age)
+
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_cli_proc', cluster['tmp'] / 'dk_cli_proc.json', [])
+    cli_env = cluster['cli_env'](docker_bin=fake_dk)
+    cli_env.pop('CACHE_GC_REQUIRED_LOCKS', None)
+    base_cmd = [
+        sys.executable, str(SCRIPT), '--root', str(root),
+        '--peerswarm-config', str(cluster['config']), '--peerswarm-db', str(cluster['db']),
+        '--hosts', 'local', '--no-placement-prune', '--allow-busy', '--json',
+    ]
+
+    def _run_cli(*extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run([*base_cmd, *extra], capture_output=True, text=True, env=cli_env, timeout=60)
+
+    # 1. Live unexposed host proc referencing d_dead MUST NOT leak into CLI subprocesses, while a real
+    #    open-fd holder exposed in cluster['fake_proc'] MUST still protect d_live end-to-end.
+    ready = cluster['tmp'] / 'cli_proc_live.ready'
+    p_unexposed = subprocess.Popen(
+        [sys.executable, '-c', 'import time; time.sleep(60)', str(d_dead)],
+        env={**minimal_env(), 'WIP_INSTANCE': d_dead.name},
+    )
+    p_exposed = subprocess.Popen([
+        sys.executable, '-c',
+        'import pathlib, sys, time; f = open(sys.argv[1], "rb"); '
+        'pathlib.Path(sys.argv[2]).write_text("ok"); time.sleep(60)',
+        str(d_live / 'blob'), str(ready),
+    ])
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not ready.exists():
+            assert p_exposed.poll() is None
+            time.sleep(0.02)
+        assert ready.exists()
+        _backdate_tree(d_live, age=old_age)
+        cluster['expose_pid'](p_exposed.pid)
+
+        plan_path = cluster['tmp'] / 'cli_proc_plan.json'
+        p_plan = _run_cli('--plan', '--plan-out', str(plan_path))
+        assert p_plan.returncode == 0, (p_plan.stdout, p_plan.stderr)
+        plan_doc = json.loads(p_plan.stdout)
+        assert [c['rel'] for c in plan_doc['hosts'][0]['candidates']] == ['builds/cli-proc-dead']
+        kept_by_rel = {k['rel']: k['reasons'] for k in plan_doc['hosts'][0]['kept']}
+        assert any('in_use_by_process' in r for r in kept_by_rel['builds/cli-proc-live'])
+
+        p_apply = _run_cli('--apply', '--plan-in', str(plan_path), '--actor', 'operator-ui')
+        assert p_apply.returncode == 0, (p_apply.stdout, p_apply.stderr)
+        assert not d_dead.exists()
+        assert (d_live / 'blob').is_file()
+    finally:
+        for proc in (p_unexposed, p_exposed):
+            proc.terminate()
+            proc.wait(timeout=5)
+        (cluster['fake_proc'] / str(p_exposed.pid)).unlink(missing_ok=True)
+
+    # 2. Unreadable same-uid proc placed in fake_proc between --plan and --apply MUST fail closed (exit 2).
+    if os.geteuid() != 0:
+        d_guard = _make_file(root / 'builds/cli-proc-guarded/blob', age=old_age).parent
+        _backdate_tree(d_guard, age=old_age)
+        plan2 = cluster['tmp'] / 'cli_proc_plan2.json'
+        assert _run_cli('--plan', '--plan-out', str(plan2)).returncode == 0
+        bad_proc = _make_fake_proc_entry(
+            cluster['fake_proc'], 77778, comm='cli-race-unreadable',
+            cmdline=b'/usr/bin/cli-race-unreadable\x00', unreadable=True,
+        )
+        try:
+            p_fc = _run_cli('--apply', '--plan-in', str(plan2), '--actor', 'operator-ui')
+            assert p_fc.returncode == 2, (p_fc.stdout, p_fc.stderr)
+            fc_doc = json.loads(p_fc.stdout)
+            assert fc_doc['hosts'][0]['status'] == 'error'
+            assert 'unreadable_user_processes_fail_closed' in fc_doc['hosts'][0]['error']
+            assert (d_guard / 'blob').is_file()
+        finally:
+            os.chmod(bad_proc / 'environ', 0o600)
+            os.chmod(bad_proc / 'fd', 0o700)
+
+
 def test_required_locks_matching_acquires_single_exclusive_ticket(relatime_cluster, monkeypatch):
     """Wave 56 #585 R4: Matching CACHE_GC_REQUIRED_LOCKS passes pre-check and acquires all required locks
     in a single canonical --exclusive ticket across raptor, maxq, kakapo, and cassowary."""
@@ -4740,7 +4854,7 @@ def test_required_locks_malformed_unknown_uncovered_and_bad_grant_fail_closed(re
         assert (root / 'jit/protected_raptor.cubin').is_file()
 
     # CLI check for empty value too.
-    cli_env = dict(minimal_env(), CACHE_GC_REQUIRED_LOCKS='', PEERSWARM_BIN=str(logged_ps))
+    cli_env = cluster['cli_env'](docker_bin=fake_dk, peerswarm_bin=logged_ps, extra={'CACHE_GC_REQUIRED_LOCKS': ''})
     proc_bad = subprocess.run(
         [
             sys.executable, str(SCRIPT),
@@ -5413,12 +5527,11 @@ def test_allow_busy_conflicts_with_required_locks_fails_closed(relatime_cluster,
 
     # CLI verification too!
     cli_out = cluster['tmp'] / 'conf_cli_out.json'
-    cli_env = {
-        **minimal_env(),
-        'PATH': f'{fake_dk.parent}:{os.environ["PATH"]}',
-        'PEERSWARM_BIN': str(logged_ps),
-        'CACHE_GC_REQUIRED_LOCKS': 'build,export-mem,cpu-gate',
-    }
+    cli_env = cluster['cli_env'](
+        docker_bin=fake_dk,
+        peerswarm_bin=logged_ps,
+        extra={'CACHE_GC_REQUIRED_LOCKS': 'build,export-mem,cpu-gate'},
+    )
     proc = subprocess.run(
         [
             sys.executable, str(SCRIPT),
@@ -5530,11 +5643,7 @@ def test_allow_busy_plan_in_binding_enforced(relatime_cluster, monkeypatch):
     assert (idle_dir / 'a.bin').is_file()
 
     # 5. CLI mismatch exits 2 with zero deletions!
-    cli_env = {
-        **minimal_env(),
-        'PATH': f'{fake_dk.parent}:{os.environ["PATH"]}',
-        'PEERSWARM_BIN': str(cluster['peerswarm_bin']),
-    }
+    cli_env = cluster['cli_env'](docker_bin=fake_dk)
     cli_env.pop('CACHE_GC_REQUIRED_LOCKS', None)
     proc_mm = subprocess.run(
         [
@@ -5574,7 +5683,7 @@ def test_allow_busy_cli_help_parsing_and_remote_driver_attribution(relatime_clus
     # 1. --help documents --allow-busy and its preserved safety checks.
     help_proc = subprocess.run(
         [sys.executable, str(SCRIPT), '--help'],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, env=cluster['cli_env'](), timeout=30,
     )
     assert help_proc.returncode == 0
     assert '--allow-busy' in help_proc.stdout
@@ -5585,7 +5694,7 @@ def test_allow_busy_cli_help_parsing_and_remote_driver_attribution(relatime_clus
     for bad_args in (['--allow-busy', '--dry-run'], ['--allow-busy', '--check-pins']):
         bad_proc = subprocess.run(
             [sys.executable, str(SCRIPT), '--root', str(root), *bad_args],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, env=cluster['cli_env'](), timeout=30,
         )
         assert bad_proc.returncode != 0
 
@@ -5607,11 +5716,7 @@ def test_allow_busy_cli_help_parsing_and_remote_driver_attribution(relatime_clus
     fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_cli_ab', cluster['tmp'] / 'dk_cli_ab.json', [])
     argv_log = cluster['tmp'] / 'ps_cli_ab_argvs.jsonl'
     logged_ps = _make_fake_peerswarm(cluster['tmp'] / 'ps_cli_ab', cluster['db'], argv_log=argv_log)
-    cli_env = {
-        **minimal_env(),
-        'PATH': f'{fake_dk.parent}:{os.environ["PATH"]}',
-        'PEERSWARM_BIN': str(logged_ps),
-    }
+    cli_env = cluster['cli_env'](docker_bin=fake_dk, peerswarm_bin=logged_ps)
     cli_env.pop('CACHE_GC_REQUIRED_LOCKS', None)
 
     plan_path = cluster['tmp'] / 'cli_ab_plan.json'
@@ -5626,7 +5731,7 @@ def test_allow_busy_cli_help_parsing_and_remote_driver_attribution(relatime_clus
         ],
         capture_output=True, text=True, env=cli_env, timeout=60,
     )
-    assert p_plan.returncode == 0, p_plan.stderr
+    assert p_plan.returncode == 0, (p_plan.stdout, p_plan.stderr)
     plan_doc = json.loads(p_plan.stdout)
     assert plan_doc['allow_busy'] is True
     assert plan_doc['hosts'][0]['status'] == 'ok'
@@ -5645,7 +5750,7 @@ def test_allow_busy_cli_help_parsing_and_remote_driver_attribution(relatime_clus
         ],
         capture_output=True, text=True, env=cli_env, timeout=60,
     )
-    assert p_apply.returncode == 0, p_apply.stderr
+    assert p_apply.returncode == 0, (p_apply.stdout, p_apply.stderr)
     apply_doc = json.loads(p_apply.stdout)
     assert apply_doc['allow_busy'] is True
     assert apply_doc['hosts'][0]['status'] == 'ok'
