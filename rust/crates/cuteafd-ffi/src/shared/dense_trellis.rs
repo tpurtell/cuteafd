@@ -199,14 +199,14 @@ fn with_live_pointer(pointers: &[&'static str]) -> Vec<&'static str> {
     pointers.iter().copied().chain([crate::LIVE_ROWS_POINTER]).collect()
 }
 
-/// Resolves the non-fused `_live` twins the package exports. A core twin requires its input
-/// twin (fails closed otherwise); an input twin without a core twin belongs to another shape
-/// sharing the input width and is not bound; an output twin binds on its own.
+/// Resolves the non-fused `_live` twins the package exports. The live core needs both its input and
+/// its core twin. One without the other belongs to another policy (a shape of the same input width,
+/// or the 128-wide input of the same core) and is not bound: the exact chain loads and bucketed
+/// decode is refused for this projection. An output twin binds on its own.
 fn load_unfused_live<'a>(programs: &'a Programs<'a>, names: [&str; 3]) -> Result<UnfusedLive<'a>> {
     let live_names = names.map(crate::live_program_name);
     let core = match (programs.spec_optional(&live_names[0])?, programs.spec_optional(&live_names[1])?) {
-        (_, None) => None,
-        (None, Some(_)) => return Err(DenseTrellisError::Invalid("non-fused live trellis core without its input twin")),
+        (_, None) | (None, Some(_)) => None,
         (Some(input), Some(core)) => {
             validate_live_core([programs.spec(names[0])?, programs.spec(names[1])?], [input, core])?;
             Some(LiveCore {
@@ -1680,6 +1680,45 @@ mod tests {
         assert!(DenseTrellisPolicy::parse(&bad_k6).is_err());
     }
 
+    /// A core shared by two input rotations can have a live twin while the wide input has none: a bundle of several
+    /// families twins the cores another family decodes through. The exact chain must still load.
+    #[test]
+    fn a_core_twin_without_its_input_twin_stays_unbound_and_the_exact_chain_loads() {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        let (k, n) = (128usize, 256usize);
+        let g = DenseTrellisGeometry { input: k, output: n, bits: 6, side: 1, rows: 64,
+            input_dtype: TrellisDType::Bf16, output_dtype: TrellisDType::Bf16 };
+        let entry = |name: &str, rows: usize, pointers: &[&str], scalars: usize, scratch: serde_json::Value, mut geometry: serde_json::Value| {
+            let live = name.ends_with("_live");
+            if live { geometry["live_rows"] = json!(true); }
+            json!({"name": name, "capacity_rows": rows, "scratch_bytes_at_capacity": scratch, "geometry": geometry,
+                "pointers": pointers.iter().copied().chain(live.then_some("live_rows_ptr")).map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": vec![json!({"type": "int32"}); scalars]})
+        };
+        let input = |name: &str| entry(name, 4096, INPUT, 2, json!({}),
+            json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}));
+        let core = |name: &str, rows: usize| entry(name, rows, CORE, 3, json!({"partial": rows * n * 4}),
+            json!({"abi_version": 1, "input_features": k, "output_features": n, "bits": 6, "codebook": "mul1", "sharded_side": 1,
+                "rotation_count": 1, "max_rows": rows, "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4}));
+        let output = |name: &str| entry(name, 4096, OUTPUT, 2, json!({}),
+            json!({"features": n, "output_dtype": "bf16", "max_rows": 4096}));
+        let policy = DenseTrellisPolicy { shape: "x".into(), input: k, output: n, side: 1, bits: 6,
+            codebook: "mul1".into(), native: "core".into(), native_input: "in".into(), output_program: "out".into(),
+            fused_program: None, fused_f32_program: None, a8_program: None, rotation: ROTATION_BLOCK };
+        let exact = || vec![input("in"), core("core", 4096), output("out"), core("core_live", 64), output("out_live")];
+        for with_input in [false, true] {
+            let mut entries = exact();
+            if with_input { entries.push(input("in_live")); }
+            fixture.register_programs(&library, &entries).unwrap();
+            let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+            let native = DenseTrellis::load_with_fused(&programs, ["in", "core", "out"], None, g, "mul1").unwrap();
+            let d = DenseTrellisDispatch { native, policy: policy.clone(), a8: None };
+            assert_eq!(d.live_covers(TrellisRoute::Local, 64), with_input);
+            assert_eq!(d.missing_live(TrellisRoute::Local, 64).contains(&"in_live".to_string()), !with_input);
+        }
+    }
+
     #[test]
     fn fused_k8_k_split_binds_output_only_live_egress_and_never_substitutes_non_fused() {
         let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
@@ -1857,12 +1896,13 @@ mod tests {
         );
         assert!(!d_base.has_output_live());
 
-        // A core twin without its input twin fails closed at load.
+        // A core twin without its input twin belongs to another policy of the same core: it stays
+        // unbound and the fused live route is untouched.
         let mut entries = base();
         entries.extend([fused(true), core(true)]);
         load(entries, &|d| {
-            let err = d.err().unwrap();
-            assert!(err.to_string().contains("without its input twin"), "{err}");
+            let d = d.unwrap();
+            assert!(d.has_fused_live() && !d.has_unfused_live());
         });
     }
 
