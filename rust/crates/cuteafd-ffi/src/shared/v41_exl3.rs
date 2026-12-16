@@ -120,7 +120,7 @@ pub struct V41Exl3Kernel {
     _owner_thread: PhantomData<Rc<()>>,
 }
 
-fn check_native_launch_status(context: &str, status: i32, detail: &str) -> Result<()> {
+fn check_native_launch_status(context: &str, status: i32, detail: String) -> Result<()> {
     if status == crate::CUTEAFD_STATUS_OK {
         return Ok(());
     }
@@ -128,7 +128,7 @@ fn check_native_launch_status(context: &str, status: i32, detail: &str) -> Resul
         crate::NativeStatusError {
             context: context.to_owned(),
             status,
-            detail: detail.to_owned(),
+            detail,
         },
     )))
 }
@@ -137,7 +137,7 @@ fn check_exl3_core_status(status: i32) -> Result<()> {
     check_native_launch_status(
         "EXL3 core launch",
         status,
-        "EXL3 core failed with non-zero CUDA status",
+        format!("EXL3 core failed with CUDA status {status}"),
     )
 }
 
@@ -145,7 +145,7 @@ fn check_exl3_sum_status(status: i32) -> Result<()> {
     check_native_launch_status(
         "EXL3 sum launch",
         status,
-        "EXL3 sum failed with non-zero CUDA status",
+        format!("EXL3 sum failed with CUDA status {status}"),
     )
 }
 
@@ -153,7 +153,7 @@ fn check_exl3_route_launch_status(status: i32) -> Result<()> {
     check_native_launch_status(
         "EXL3 route launch",
         status,
-        "EXL3 route launch failed with non-zero CUDA status",
+        format!("EXL3 route build failed with CUDA status {status}"),
     )
 }
 
@@ -620,6 +620,7 @@ mod info_tests {
 
     #[test]
     fn native_launch_failures_carry_native_status_error() {
+        let _guard = crate::memory_ledger::test_guard();
         let checks: [(&str, fn(i32) -> Result<()>); 3] = [
             ("EXL3 core launch", check_exl3_core_status),
             ("EXL3 sum launch", check_exl3_sum_status),
@@ -627,7 +628,7 @@ mod info_tests {
         ];
         for (expected_context, check) in checks {
             assert!(check(crate::CUTEAFD_STATUS_OK).is_ok(), "{expected_context}");
-            for status in [2i32, 98, 700] {
+            for status in [2i32, 98, 700, 900] {
                 let err = check(status).unwrap_err();
                 let tagged = err
                     .chain()
@@ -637,7 +638,11 @@ mod info_tests {
                     });
                 assert_eq!(tagged.context, expected_context);
                 assert_eq!(tagged.status, status);
-                assert!(!tagged.detail.is_empty());
+                assert!(
+                    tagged.detail.contains(&format!("CUDA status {status}")),
+                    "detail must preserve 'CUDA status {status}': {}",
+                    tagged.detail
+                );
             }
         }
     }

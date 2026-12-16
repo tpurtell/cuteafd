@@ -1141,6 +1141,26 @@ mod tests {
         assert!(is_capture_specific_recording_error(&anyhow::anyhow!(
             "foo launch failed with status 901"
         )));
+        for (context, detail) in [
+            ("EXL3 core launch", "EXL3 core failed with CUDA status 900"),
+            ("EXL3 sum launch", "EXL3 sum failed with CUDA status 900"),
+            ("EXL3 route launch", "EXL3 route build failed with CUDA status 900"),
+        ] {
+            assert!(is_capture_specific_recording_error(&anyhow::Error::new(
+                cuteafd_ffi::NativeStatusError {
+                    context: context.into(),
+                    status: 900,
+                    detail: detail.into(),
+                }
+            )));
+        }
+        assert!(!is_capture_specific_recording_error(&anyhow::Error::new(
+            cuteafd_ffi::NativeStatusError {
+                context: "EXL3 core launch".into(),
+                status: 700,
+                detail: "EXL3 core failed with CUDA status 700".into(),
+            }
+        )));
         assert!(!is_capture_specific_recording_error(&anyhow::anyhow!(
             "loading foo failed with CUDA status 201"
         )));
