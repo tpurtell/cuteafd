@@ -101,14 +101,14 @@ fn split_exl3_shared_experts_follow_the_official_checkpoint() -> Result<()> {
     let devices = [0, 1].map(|id| Device { library: &library, id });
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let input = noise(CAPACITY as usize * 5120, |_| 1.0);
+    // A wave finds its layer by position, so both cards hold every layer, as in serving.
+    let half = |device| anyhow::Ok(Rc::new((0..40).map(|layer| tp2::Weights::load_in_with_programs(device, &quant, layer, usize::MAX,
+        None, Some(&programs))).collect::<Result<Vec<_>>>()?));
+    let mut split = tp2::Wave::new([half(devices[0])?, half(devices[1])?], CAPACITY)?;
     for layer in [0, 2, 20, 39] {
         let expected = devices[0].own(|| BackboneSharedWeights::load_in_with_programs(&library, &official, layer, usize::MAX,
             1 << 20, None, None))?;
         let mut reference = devices[0].own(|| expected.wave(CAPACITY, usize::MAX))?;
-        let half = |device| -> Result<_> {
-            Ok(Rc::new(vec![tp2::Weights::load_in_with_programs(device, &quant, layer, usize::MAX, None, Some(&programs))?]))
-        };
-        let mut split = tp2::Wave::new([half(devices[0])?, half(devices[1])?], CAPACITY)?;
         let rank = |device| Allocation::new(device, input.len(), crate::shared::memory::TEST);
         let inputs = [rank(devices[0])?, rank(devices[1])?];
         for plane in &inputs { plane.device.run(|| library.copy_h2d(plane.buffer, &input))?; }
@@ -122,7 +122,7 @@ fn split_exl3_shared_experts_follow_the_official_checkpoint() -> Result<()> {
             })?.values;
             let want = read(devices[0], want)?;
             for destination in 0..2 {
-                let values = runtime.block_on(unsafe { split.execute(0, rows, destination, inputs.each_ref().map(|plane| plane.buffer),
+                let values = runtime.block_on(unsafe { split.execute(layer, rows, destination, inputs.each_ref().map(|plane| plane.buffer),
                     producers.each_ref()) })?;
                 let off = error(&read(devices[destination], CuteafdDeviceBuffer { bytes, ..values })?, &want);
                 println!("layer {layer} rows {rows} card {destination}: split shared experts {off:.4}");
