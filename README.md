@@ -494,8 +494,9 @@ restores the saved originals. Details: [Host tuning](docs/host-tuning.md).
    plus `./run.sh --wip S --restart` is the faster loop while iterating.
 
 V4.1's vocabulary head defaults to `V41_FP8_HEAD=packed`, an exact 12-bit copy
-of the BF16 target weights that dSpark also reads. `all`, `draft` and `off` are
-in [Options](docs/options.md); EXL3 checkpoints run their stored head.
+of the BF16 target weights; dSpark reads its approximate coarse plane. `all`,
+`draft` and `off` are in [Options](docs/options.md). A checkpoint with an EXL3
+head runs it as stored.
 
 ## Working on it
 
