@@ -979,14 +979,17 @@ fn template(run: &mut Run<'_>, check: &mut Check) -> Result<()> {
         return text_template(run, check, tools);
     }
     let question = format!("[{}] What is the weather in Paris right now? Use the get_weather tool.", nonce());
-    let mut body = json!({"messages": messages(&question), "tools": tools, "max_tokens": 600, "temperature": 0,
+    let mut body = json!({"messages": messages(&question), "tools": tools, "max_tokens": 2048, "temperature": 0,
         "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
         "thinking": {"type": "enabled"}, "reasoning_effort": "low"});
     let first = run.client.chat(body.clone(), Some(quality_diagnostic_probe()))?;
     let Some(call) = first.tool_calls.first().cloned() else {
+        let (reasoning_chars, content_chars) = (first.reasoning.chars().count() as u64, first.content.chars().count() as u64);
+        check.set("reasoning_chars", reasoning_chars);
+        check.set("content_chars", content_chars);
         check.status = CheckStatus::Fail;
-        check.summary = format!("no tool call in {} tokens (finish {})", first.timing.completion_tokens,
-            first.timing.finish_reason.as_deref().unwrap_or("?"));
+        check.summary = format!("no tool call in {} tokens (finish {}, reasoning={reasoning_chars} content={content_chars})",
+            first.timing.completion_tokens, first.timing.finish_reason.as_deref().unwrap_or("?"));
         return Ok(());
     };
     let arguments: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap_or(""))
@@ -1056,7 +1059,7 @@ fn text_template(run: &mut Run<'_>, check: &mut Check, tools: Value) -> Result<(
         check.summary = "declares no tool support but accepted a tool request".into();
         return Ok(());
     }
-    let body = json!({"messages": messages(&question), "max_tokens": 600, "temperature": 0,
+    let body = json!({"messages": messages(&question), "max_tokens": 2048, "temperature": 0,
         "thinking": {"type": "enabled"}, "reasoning_effort": "low"});
     let first = run.client.chat(body.clone(), Some(quality_diagnostic_probe()))?;
     check.set("reasoning_chars", first.reasoning.chars().count() as u64);
@@ -1744,5 +1747,41 @@ mod tests {
             batch_variant_speculation(&mut q);
             assert_eq!(q.checks[0].status, CheckStatus::Fail);
         }
+    }
+
+    #[test]
+    fn template_uses_2048_budget_and_diagnoses_missing_tool_call() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || (0..4).map(|i| {
+            let (mut s, _) = listener.accept().unwrap();
+            let (mut r, mut len, mut line) = (BufReader::new(s.try_clone().unwrap()), 0usize, String::new());
+            while r.read_line(&mut line).unwrap() > 2 {
+                if let Some((_, v)) = line.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")) { len = v.trim().parse().unwrap(); }
+                line.clear();
+            }
+            let mut body = vec![0; len]; r.read_exact(&mut body).unwrap();
+            let (st, ct, resp) = if i == 1 { ("400 Bad Request", "application/json", "{}") } else { ("200 OK", "text/event-stream",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\",\"content\":\"ans\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2048}}\n\ndata: [DONE]\n\n") };
+            write!(s, "HTTP/1.1 {st}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len()).unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }).collect::<Vec<_>>());
+        let mut client = Client::new(&format!("http://{addr}"), None, std::sync::Arc::default()).with_local_probes();
+        let run_one = |client: &Client| {
+            let mut check = Check::new("template", "Template round trip");
+            let mut run = Run { client, info: &ServerInfo::default(), progress: &Progress::default(), max_context: 32768, attempt: 0,
+                baseline: Baseline { fingerprint: String::new(), run_id: String::new(), created: now_rfc3339(),
+                    card: BasicCard::default(), quality: Quality::default(), seconds: 0.0, thermal: None, fabric: vec![] } };
+            template(&mut run, &mut check).unwrap();
+            check
+        };
+        let fail = run_one(&client);
+        assert_eq!((fail.status, fail.metrics["reasoning_chars"].as_u64(), fail.metrics["content_chars"].as_u64()), (CheckStatus::Fail, Some(5), Some(3)));
+        assert!(fail.summary.contains("reasoning=5 content=3"), "{}", fail.summary);
+        client.configuration.supports_tools = Some(false);
+        assert_eq!(run_one(&client).status, CheckStatus::Pass);
+        let bodies = server.join().unwrap();
+        assert_eq!((bodies[0]["max_tokens"].as_u64(), bodies[2]["max_tokens"].as_u64()), (Some(2048), Some(2048)));
     }
 }
