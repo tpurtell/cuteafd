@@ -10,13 +10,11 @@ See [memory policy](../options.md#memory-and-pools).
 serves `mistralai/Mistral-Large-4-1T-A52B` with EXL3 K4 routed experts and
 the original mixed FP8/BF16 vendor core. Revision
 `9c354cee78cd6feddb057549b8edde6e3b319822` is a plain checkpoint, not MC;
-only `CORE_VIEW=original` is supported. New WIP examples:
+only `CORE_VIEW=original` is supported. The release images serve both examples:
 [min, 1 RTX + 5 Sparks](../../examples/configs/mistral-large4-exl3-k4-min.config)
 and [max, 2 RTX + 6 Sparks](../../examples/configs/mistral-large4-exl3-k4-max.config).
-These preserve the earlier layouts and bundled dSpark; the new checkpoint
-has no benchmark cards yet. They require an engine with MC `CORE_VIEW` support
-(dev after #1778; first release after v5.0.0); v5.0.0 and the image tags
-retained from the earlier configs cannot run these recipes.
+These preserve the earlier layouts and bundled dSpark. v5.0.0 and older images
+cannot run these recipes.
 
 Core-K6 was retired on 2026-11-12; its v5 cards remain archived in the changelog.
 

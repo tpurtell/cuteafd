@@ -96,7 +96,7 @@ MXFP8 unchanged since `#430` (`306d4902be`) — strictly monotonic in `us/row`, 
 ## Serving and Qualification
 
 - Public serve command: `cuteafd serve --family inkling2_mini` (`serve-inkling2-mini`) or
-  `./run.sh --config examples/configs/inkling2-mini-1x-rtx.config --wip SLOT`.
+  `./run.sh --config examples/configs/inkling2-mini-1x-rtx.config` with the release images.
 - Public golden command: `cuteafd golden --family inkling2_mini` (`inkling2-mini-golden`) via
   `scripts/bench/golden-run.py --family inkling2_mini`.
 - **Fidelity gate (4 to <6 bpw tier):** Mini's effective routed-expert bpw is `4.67–5.13` (20 NVFP4 + 4 MXFP8),

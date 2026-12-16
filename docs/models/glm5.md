@@ -29,7 +29,7 @@ a top-8 sigmoid router, and a DFlash2 draft speculator.
   group-16; dense parts run through the FP8-block/W8A8 paths described
   below.
 
-**Starting configs** (use a matching WIP build and replace the
+**Starting configs** (the release images serve them; replace the
 placeholder Spark hosts and addresses): MC original
 [min](../../examples/configs/glm53-exl3-k4-mc-min.config) ·
 [max](../../examples/configs/glm53-exl3-k4-mc-max.config).

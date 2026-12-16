@@ -26,11 +26,9 @@ RHT-128 rotated BMS `i4mr` with `DECODE_ROWS <= 64`, while `i8:i4mr` stays refus
 
 ## Launch
 
-Use `cuteafd serve --family minimax_m3` or `./run.sh` with a build containing
-MiniMax exports. The existing [minimum config](../../examples/configs/minimax-m31-flash-nvfp4-min.config)
-has the qualified geometry; its old WIP-only comments are historical. Set your
-own endpoints and use images built from the qualified source, not the config's
-older image tags. Shared settings are in [MiniMax Serving](../options.md#minimax-serving).
+Use `cuteafd serve --family minimax_m3` or `./run.sh`; the release images serve
+it. The existing [minimum config](../../examples/configs/minimax-m31-flash-nvfp4-min.config)
+has the qualified geometry. Set your own endpoints. Shared settings are in [MiniMax Serving](../options.md#minimax-serving).
 Bundled native DSpark defaults on for one RTX, two-RTX Layers and two-RTX Heads:
 unset/`SPECULATOR=auto` selects `dspark`; `SPECULATOR=off` disables it. Direct
 `cuteafd serve --family minimax_m3` uses the same default, with `--dspark=false`

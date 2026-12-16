@@ -204,8 +204,9 @@ preserve target KV/CSA, predictor histories and cursors exactly.
 ## Launch
 
 Start with `examples/configs/step5-exl3-k4-mc-min.config` or
-`examples/configs/step5-fp8-max.config`. Replace the sample fabric endpoints
-and select a sealed WIP slot containing `serve-step5`. Bundled PE vision defaults
+`examples/configs/step5-fp8-max.config`. Replace the sample fabric endpoints.
+The release images serve the EXL3 config. The FP8 config needs a `./wip.sh` slot,
+because the release images have no Step-5 FP8 expert package. Bundled PE vision defaults
 to automatic joint admission (Spark-first with RTX fallback) whenever the KV
 pool still meets `KV_MIN_TOKENS`; `VISION=off`
 explicitly selects text-only operation. One or two coordinator GPUs execute
