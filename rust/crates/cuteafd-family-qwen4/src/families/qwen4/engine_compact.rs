@@ -23,7 +23,7 @@
 //! Each rank holds one [`Projection`] per `(K, N, codebook, bits)` of its layers, and a decode
 //! and a prefill slot of projection scratch and named stage planes, each exactly the extents
 //! `QwenMoe` admitted (checked before allocation). Every projection is whole (side 1).
-//! FITQ_PREFILL=int8 binds each FITQ projection's fused A8 program, run by the prefill slot
+//! EXL3_PREFILL=int8 binds each FITQ projection's fused A8 program, run by the prefill slot
 //! only: the route depends on the phase, never on the row count. Compact views run exact-row
 //! decode graphs; bucketed live graphs are not qualified for them.
 use super::*;
@@ -275,7 +275,7 @@ impl<'a> Qwen4Engine<'a> {
                 TrellisDType::Bf16)?;
             if fitq_prefill.dense() && weights.codebook == Exl3Codebook::Fitq {
                 projection.program.bind_a8(programs)
-                    .with_context(|| format!("FITQ_PREFILL=int8 for {k:?}; FITQ_PREFILL=exact keeps A16 prefill"))?;
+                    .with_context(|| format!("EXL3_PREFILL=int8 for {k:?}; EXL3_PREFILL=exact keeps A16 prefill"))?;
             }
             projections.insert(k, projection);
         }

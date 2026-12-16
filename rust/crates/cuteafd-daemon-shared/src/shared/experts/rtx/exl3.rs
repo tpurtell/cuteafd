@@ -1433,7 +1433,7 @@ mod tests {
         Ok(())
     }
 
-    /// FITQ_PREFILL=int8 (#491): prefill capacities size their `m<c>-a8` FITQ WS A8
+    /// EXL3_PREFILL=int8 (#491): prefill capacities size their `m<c>-a8` FITQ WS A8
     /// siblings, each with its own zeroed fixed-point accumulator (never shared),
     /// while decode/verify capacities keep the A16 exports; mislabeled exports fail.
     #[test]

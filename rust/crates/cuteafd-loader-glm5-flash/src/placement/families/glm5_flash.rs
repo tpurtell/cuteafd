@@ -609,7 +609,7 @@ pub fn expert_workspace(catalog: &cuteafd_loader_placement::OfficialV41Catalog, 
     expert_workspace_for(catalog, manifest, rows, tp, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact)
 }
 
-/// [`expert_workspace`] under a launch's `FITQ_PREFILL`: a FITQ checkpoint with `int8`
+/// [`expert_workspace`] under a launch's `EXL3_PREFILL`: a FITQ checkpoint with `int8`
 /// sizes the `m<capacity>-a8` routed prefill exports its lanes bind (whole layer and TP2).
 pub fn expert_workspace_for(catalog: &cuteafd_loader_placement::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize, fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy) -> anyhow::Result<u64> {

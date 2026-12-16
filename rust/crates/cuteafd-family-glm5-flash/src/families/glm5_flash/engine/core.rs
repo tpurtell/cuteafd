@@ -76,10 +76,10 @@ impl<'a> Rank<'a> {
             let mut p = Projection::load_rotated(engine.programs, k.0, k.1, k.2, k.4, k.3, k.5,
                 engine.prefill_rows.max(engine.decode_rows), TrellisDType::Bf16)?;
             ProjectionLayout::new(&p.program, engine.prefill_rows.max(engine.decode_rows))?;
-            // FITQ_PREFILL=int8: every FITQ body projection binds its fused A8 prefill program.
+            // EXL3_PREFILL=int8: every FITQ body projection binds its fused A8 prefill program.
             if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {
                 p.program.bind_a8(engine.programs)
-                    .with_context(|| format!("FITQ_PREFILL=int8 for {k:?}; FITQ_PREFILL=exact keeps A16 prefill"))?;
+                    .with_context(|| format!("EXL3_PREFILL=int8 for {k:?}; EXL3_PREFILL=exact keeps A16 prefill"))?;
             }
             projections.insert(k, p);
         }
@@ -1072,7 +1072,7 @@ mod tests {
             assert!(before.trim_end().ends_with("if a8 {"), "{call} must be guarded by the phase decision");
         }
         assert!(!linear.contains("core_live_a8") && !linear.contains("local_live_a8"));
-        // Only FITQ_PREFILL=int8 binds the A8 programs, and only for FITQ weights; the prefill
+        // Only EXL3_PREFILL=int8 binds the A8 programs, and only for FITQ weights; the prefill
         // slot (index 1) alone charges their scratch.
         let new = source.split("fn new(engine: &GlmfEngine<'a>").nth(1).unwrap().split("fn slot(").next().unwrap();
         assert!(new.contains("if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {"));

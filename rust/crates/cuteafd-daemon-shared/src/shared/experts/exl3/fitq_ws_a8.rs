@@ -128,7 +128,7 @@ pub(super) fn uniform_suh(gate: &[u16], up: &[u16], hidden: usize) -> Result<boo
         if let Some(row) = table.chunks_exact(hidden).position(|row| row != first) {
             anyhow::bail!("FITQ WS A8 one-SUH programs need one SUH for every expert, but {name} SUH row {row} differs \
                 from {name} row 0: the checkpoint stores per-expert gate / up input scales (a research PerExpertGU \
-                package); prefill it A16 with FITQ_PREFILL=exact");
+                package); prefill it A16 with EXL3_PREFILL=exact");
         }
     }
     Ok(gate[..hidden] == up[..hidden])
@@ -177,7 +177,7 @@ pub(super) fn check_tiers(bits: &[usize]) -> Result<()> {
     sorted.sort_unstable();
     ensure!([SPLIT_TIERS, SYAV_TIERS, FITQ_Q2_TIERS, FITQ_Q3_TIERS].iter().any(|family| sorted == family),
         "FITQ WS A8 export decodes tiers {bits:?}, which the pinned FITQ WS A8 kernel cannot certify \
-         (two tiers of one family: split t4/t6, SyAv t2/t3, Q2 or Q3); set FITQ_PREFILL=exact to run A16");
+         (two tiers of one family: split t4/t6, SyAv t2/t3, Q2 or Q3); set EXL3_PREFILL=exact to run A16");
     Ok(())
 }
 
@@ -546,7 +546,7 @@ mod tests {
         other[2 * hidden + 1] = 0x3c00;
         let refusal = shared_suh(&other, &table, hidden).unwrap_err().to_string();
         assert!(refusal.contains("gate SUH row 2") && refusal.contains("per-expert gate / up input scales")
-            && refusal.contains("FITQ_PREFILL=exact"), "{refusal}");
+            && refusal.contains("EXL3_PREFILL=exact"), "{refusal}");
         assert!(shared_suh(&table, &other, hidden).unwrap_err().to_string().contains("up SUH row 2"));
         assert!(shared_suh(&table, &table[..hidden], hidden).is_err());
         assert!(shared_suh(&[], &[], hidden).is_err());
@@ -650,7 +650,7 @@ mod tests {
         for tiers in [&[2, 2][..], &[3, 3], &[4, 4], &[6, 6], &[2, 4], &[3, 6], &[2], &[4], &[2, 3, 4],
             &[4, 6, 6], &[], &[4, 5], &[3, 8], &[25, 3]] {
             let error = check_tiers(tiers).unwrap_err().to_string();
-            assert!(error.contains(&format!("{tiers:?}")) && error.contains("FITQ_PREFILL=exact"), "{error}");
+            assert!(error.contains(&format!("{tiers:?}")) && error.contains("EXL3_PREFILL=exact"), "{error}");
         }
         let hidden = 128;
         let srow = vec![f16(0.5); hidden];

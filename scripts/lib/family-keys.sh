@@ -382,7 +382,7 @@ EOF
   [[ "$1" != glm5 && "$1" != glm5_flash ]] || printf '%s\n' EXLR8_MANIFEST EXLR8_PREFILL_ACTIVATIONS
   # MC-FITQ checkpoints: GLM Flash (#465; dense + routed prefill precision, #491) and
   # Qwen4 MoE (#610; routed prefill precision).
-  [[ "$1" != glm5_flash && "$1" != qwen4_moe ]] || printf '%s\n' FITQ_PREFILL
+  [[ "$1" != glm5_flash && "$1" != qwen4_moe ]] || printf '%s\n' EXL3_PREFILL
   [[ "$1" != glm5 && "$1" != mimo_v2 && "$1" != kimi_k3 && "$1" != glm5_flash ]] || printf '%s\n' TP2_DFLASH
   case "$1" in
     deepseek_v4)

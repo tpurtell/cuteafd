@@ -1262,7 +1262,7 @@ mod tests {
             check(&programs, Policy::Int8, Policy::Exact, A16)?;
             if ships {
                 let error = format!("{:#}", check(&coordinator, Policy::Int8, Policy::Int8, A8).unwrap_err());
-                assert!(error.contains("FITQ_PREFILL=exact"), "{error}");
+                assert!(error.contains("EXL3_PREFILL=exact"), "{error}");
             } else {
                 check(&coordinator, Policy::Int8, Policy::Exact, A16)?;
             }

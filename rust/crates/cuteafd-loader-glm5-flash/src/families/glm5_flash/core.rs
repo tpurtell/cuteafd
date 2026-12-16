@@ -1339,10 +1339,10 @@ mod tests {
                     "FITQ dense core must refuse a MUL1-only manifest");
             }
         }
-        // FITQ_PREFILL=int8 (the default): the FITQ body charges one A8 program per geometry as a
+        // EXL3_PREFILL=int8 (the default): the FITQ body charges one A8 program per geometry as a
         // separate bundle and one "a8" prefill extent; decode slots, the exact chain (and its fused
         // sentinel) and MUL1 admission do not move. A package without A8 programs fails closed.
-        // FITQ_PREFILL=exact: the exact FITQ core splits K at every prefill row (SparkInfer
+        // EXL3_PREFILL=exact: the exact FITQ core splits K at every prefill row (SparkInfer
         // 52f7efb5 wide prefill), so the prefill slot owns the partial for every row it writes;
         // int8 never runs that core at prefill and keeps the 129-row split bound (#491).
         for (key, code) in [(6usize, "fitq_t6"), (FITQ_Q4K6, "fitq_q4k6"), (8, "fitq_plain8")] {
@@ -1387,7 +1387,7 @@ mod tests {
                 }
                 let error = CoreCharges::from_package(&cfg, &fitq_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, int8, &plain)
                     .unwrap_err();
-                assert!(format!("{error:#}").contains("FITQ_PREFILL=exact"), "{error:#}");
+                assert!(format!("{error:#}").contains("EXL3_PREFILL=exact"), "{error:#}");
                 // Non-FITQ cores ignore the setting and keep the 129-row split bound.
                 let mul1 = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, EXACT, &plain)?;
                 assert_eq!(CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, ranks, None, 4096, 1, 64, None, false, int8, &a8)?, mul1);

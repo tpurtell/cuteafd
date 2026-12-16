@@ -64,7 +64,7 @@ impl Exl3Schedule {
 
 /// Which sibling of each capacity a Spark EXL3 worker runs: the decode schedule
 /// (`--exl3-schedule`, decode capacities 1 and 80) and the FITQ routed prefill
-/// activations (`FITQ_PREFILL`, capacities above 128 rows). The two never
+/// activations (`EXL3_PREFILL`, capacities above 128 rows). The two never
 /// name the same capacity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Exl3Exports {
@@ -107,13 +107,13 @@ impl Exl3Exports {
                 .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                 .and_then(|meta| meta.get("bits").map(|bits| format!(" (its m{capacity} A16 export decodes tiers {bits})")))
                 .unwrap_or_default();
-            anyhow::bail!("FITQ_PREFILL=int8 runs the FITQ WS A8 program {} for m{capacity} routed prefill, but the \
+            anyhow::bail!("EXL3_PREFILL=int8 runs the FITQ WS A8 program {} for m{capacity} routed prefill, but the \
                 EXL3 package does not ship it{shipped}; use a package built with its a8 siblings or set \
-                FITQ_PREFILL=exact (A16)", directory.display());
+                EXL3_PREFILL=exact (A16)", directory.display());
         }
         let bytes = std::fs::read(directory.join("v41_exl3.json")).with_context(|| format!(
             "EXL3 {} schedule export {}{}", self.schedule.name(), directory.display(),
-            if self.prefill.a8(capacity) { " (FITQ_PREFILL=int8 needs the FITQ WS A8 sibling; FITQ_PREFILL=exact keeps A16)" } else { "" }))?;
+            if self.prefill.a8(capacity) { " (EXL3_PREFILL=int8 needs the FITQ WS A8 sibling; EXL3_PREFILL=exact keeps A16)" } else { "" }))?;
         let meta: Record = serde_json::from_slice(&bytes)?;
         self.prefill.check_export(capacity, &serde_json::from_slice(&bytes)?)
             .with_context(|| directory.display().to_string())?;
@@ -156,7 +156,7 @@ impl Exl3Exports {
     }
 }
 
-/// Routed FITQ prefill activations of the EXL3 exports (`FITQ_PREFILL`, #491, #587):
+/// Routed FITQ prefill activations of the EXL3 exports (`EXL3_PREFILL`, #491, #587):
 /// the RTX TP2 ranks, the 1-RTX whole layer and the Spark workers share the rule.
 /// `A8` runs the `m<capacity>-a8` FITQ WS A8 fused direct-reduce siblings of the
 /// prefill capacities (above [`Self::DECODE_ROWS`]); decode and verify steps never
@@ -3178,7 +3178,7 @@ mod tests {
         }
         for tiers in [&[2, 4][..], &[3, 6], &[3], &[4, 5], &[2, 3, 4], &[2, 2], &[3, 3], &[4, 4], &[6, 6]] {
             let error = check(tiers).unwrap_err();
-            assert!(error.contains("FITQ WS A8 export decodes tiers") && error.contains("FITQ_PREFILL=exact"), "{error}");
+            assert!(error.contains("FITQ WS A8 export decodes tiers") && error.contains("EXL3_PREFILL=exact"), "{error}");
         }
         for tiers in [[1022, 1023], [1032, 1033]] {
             let mut q = manifest(&tiers);

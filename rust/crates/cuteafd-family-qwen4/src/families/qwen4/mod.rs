@@ -40,7 +40,7 @@ pub struct EngineArgs {
     /// FITQ routed-expert prefill precision of a Qwen4 MoE MC quant: int8 binds the FITQ
     /// package's (t4/t6 or SyAv t2/t3) A8 prefill exports above the decode capacities; exact
     /// keeps A16 everywhere.
-    #[arg(long, env = "CUTEAFD_FITQ_PREFILL", default_value = "int8")]
+    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "int8")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]

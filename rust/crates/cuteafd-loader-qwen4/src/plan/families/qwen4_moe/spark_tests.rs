@@ -1,7 +1,7 @@
 //! Spark layouts of the Qwen4-35B-A3B MC quants (#614, #691): the K4 routed experts past the
 //! onboarded prefix run on GB10 Spark ranks at an even world (1, 2 or 4; no compact storage),
 //! with every Spark rank's packed EXL3 arena, SM121 workspace/I/O/route staging (including
-//! `m<c>-a8` siblings under `FITQ_PREFILL=int8`), RDMA/exchange transport, driver overhead,
+//! `m<c>-a8` siblings under `EXL3_PREFILL=int8`), RDMA/exchange transport, driver overhead,
 //! and Load-phase mount/push staging priced directly in the `QwenMoe` contract.
 use cuteafd_loader_placement::placement::OnboardSetting;
 use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
@@ -72,7 +72,7 @@ fn auto_onboard_preserves_malformed_ring_diagnostic() -> anyhow::Result<()> {
 /// the Sparks or a partial onboarded prefix, plus K8/K6 compact core views: every K4 Spark
 /// layout admits with exact Spark-side EXL3 owners (weights, SM121 workspace/I/O/route staging,
 /// RDMA rings/exchange, arena driver overhead, zero `"other"`), reconciling 1-to-1 with live
-/// GB10 #614 `ostrich.log` measurements and respecting `FITQ_PREFILL=int8` vs `exact` (#691).
+/// GB10 #614 `ostrich.log` measurements and respecting `EXL3_PREFILL=int8` vs `exact` (#691).
 #[test]
 fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
     use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
@@ -191,8 +191,8 @@ fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
                 }
             }
         }
-        // FITQ_PREFILL=int8 prices the smaller SM121 A8 prefill siblings on FITQ Sparks, while
-        // MCG/MUL1 ignore FITQ_PREFILL and keep identical Spark execution workspace bytes.
+        // EXL3_PREFILL=int8 prices the smaller SM121 A8 prefill siblings on FITQ Sparks, while
+        // MCG/MUL1 ignore EXL3_PREFILL and keep identical Spark execution workspace bytes.
         let mut exact_opts = options(1, 2, Some(0), &manifest);
         exact_opts.layout.as_mut().unwrap().fitq_prefill = Policy::Exact;
         let mut int8_opts = options(1, 2, Some(0), &manifest);
@@ -357,7 +357,7 @@ fn installed_spark_package_manifests_are_validated_fail_closed() -> anyhow::Resu
     );
 
     // Same fail-closed installed SM121 manifest validation for FITQ SyAv K3 and the FITQ Q pairs
-    // (TP1, FITQ_PREFILL=int8): each package against its own census row.
+    // (TP1, EXL3_PREFILL=int8): each package against its own census row.
     use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3, FITQ_Q2_TIERS, FITQ_Q3K3, FITQ_Q3_TIERS};
     for (bits, tiers, tag) in [(3, [2, 3], "k23"), (FITQ_Q3K3, FITQ_Q3_TIERS, "k23q3"), (FITQ_Q2K3, FITQ_Q2_TIERS, "k23q2")] {
         let k3_dir = tempfile::tempdir()?;
@@ -513,7 +513,7 @@ fn fitq_k3_mc_k8_1rtx_1spark_card_plans_cleanly_with_exact_spark_owners() -> any
         let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
         testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", [2, 3]);
 
-        // 1. Original view: exercises both FITQ_PREFILL=int8 (SM121 A8 prefill siblings) and exact.
+        // 1. Original view: exercises both EXL3_PREFILL=int8 (SM121 A8 prefill siblings) and exact.
         let orig_input = PlanInput::open_with_families(snap, crate::FAMILIES)?;
         let mut int8_opts = options(1, 1, Some(0), &manifest);
         int8_opts.layout.as_mut().unwrap().fitq_prefill = Policy::Int8;

@@ -609,7 +609,7 @@ pub struct LocalExl3<'a> {
     pub layers: Vec<usize>,
     pub max_rows: usize,
     pub budget: usize,
-    /// FITQ routed prefill activations of the whole-layer package (`FITQ_PREFILL`).
+    /// FITQ routed prefill activations of the whole-layer package (`EXL3_PREFILL`).
     pub prefill: crate::shared::experts::exl3::execution::Exl3Prefill,
     pub loads: RefCell<usize>,
 }
@@ -1774,7 +1774,7 @@ pub struct GlmfEngine<'a> {
     ops: Option<RefCell<OpTimes>>,
     /// Prefill projections that run block-FP8 GEMMs (the layers need FP8 copies).
     pub fp8_prefill: Fp8Prefill,
-    /// FITQ dense core prefill precision (`FITQ_PREFILL`, #491); set from the launch
+    /// FITQ dense core prefill precision (`EXL3_PREFILL`, #491); set from the launch
     /// arguments before [`Self::bind_core`]. Decode and verify always run exact.
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     pub kda_fp32_partials: bool,

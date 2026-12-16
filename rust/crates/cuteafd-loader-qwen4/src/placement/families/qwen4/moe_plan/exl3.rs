@@ -9,7 +9,7 @@
 //! driver overhead, load-phase mount or push staging (`Phase::Load`), decode + prefill
 //! execution owners (`scratch`, BF16 ingress I/O, and per-unit route staging, sized from
 //! installed `tp<world>-rank<r>` SM121 manifests when present beside `PROGRAMS.json` or the
-//! sealed SM121 census, including `m<c>-a8` siblings under `FITQ_PREFILL=int8`), and worker
+//! sealed SM121 census, including `m<c>-a8` siblings under `EXL3_PREFILL=int8`), and worker
 //! RDMA transport (`SparkWorkingSet::rank_endpoints_io`).
 use super::super::experts::ExpertCandidate;
 use super::{MountMode, PUSH_RING_STAGING_BYTES};

@@ -9,7 +9,7 @@ const CORE: &str = "core";
 const LAYOUT: &str = "layout";
 const SPECULATOR: &str = "speculator";
 const KV: &str = "kv";
-const FITQ_PREFILL: &str = "fitq-prefill";
+const FITQ_PREFILL: &str = "exl3-prefill";
 
 const R1: &str = "1xRTX+0xSpark";
 const R2: &str = "2xRTX+0xSpark";

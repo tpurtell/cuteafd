@@ -875,7 +875,7 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         if let Some(value) = get("FP8_PREFILL") { args.fp8_prefill = value.parse().map_err(anyhow::Error::msg)?; }
     }
     if !args.explicit_settings.contains("fitq_prefill") {
-        if let Some(value) = get("FITQ_PREFILL") { args.fitq_prefill = value.parse().map_err(anyhow::Error::msg)?; }
+        if let Some(value) = get("EXL3_PREFILL") { args.fitq_prefill = value.parse().map_err(anyhow::Error::msg)?; }
     }
     if args.memory.spark_memory_cap.is_none() {
         args.memory.spark_memory_cap = get("SPARK_MEMORY_CAP").map(|v| v.parse::<cuteafd_core::memory_policy::Size>().map(|v| v.0)).transpose()?;
@@ -7179,7 +7179,7 @@ mod tests {
             ("CONCURRENCY", "4", "--concurrency", "4"),
             ("PREFILL_WAVES", "2", "--prefill-waves", "2"),
             ("FP8_PREFILL", "off", "--fp8-prefill", "off"),
-            ("FITQ_PREFILL", "exact", "--fitq-prefill", "exact"),
+            ("EXL3_PREFILL", "exact", "--exl3-prefill", "exact"),
             ("GPU_MEMORY_CAP", "32GiB", "--gpu-memory-cap", "32GiB"),
             ("SPARK_MEMORY_CAP", "110GiB", "--spark-memory-cap", "110GiB"),
             ("POOL_TOKENS", "65536", "--pool-tokens", "65536"),

@@ -172,7 +172,7 @@ fn gb10_schedule_runs_the_glm_flash_decode_exports_and_refuses_mislabels() -> Re
 }
 
 /// A FITQ worker merges through the merged-wave twin of its prefill activations (#659):
-/// `m8192-segments-a8` under FITQ_PREFILL=int8, `m8192-segments` under exact, and
+/// `m8192-segments-a8` under EXL3_PREFILL=int8, `m8192-segments` under exact, and
 /// none when the package lacks it or the ingress is BF16.
 #[test]
 fn fitq_merged_waves_take_the_segments_twin_of_the_prefill_activations() -> Result<()> {
@@ -265,13 +265,13 @@ fn fitq_prefill_runs_the_a8_prefill_siblings_and_refuses_mislabels() -> Result<(
     assert!(exact.check_export(&root, 1024).is_err());
     std::fs::remove_dir_all(root.join("m4096-a8"))?;
     let missing = format!("{:#}", a8.check_export(&root, 4096).unwrap_err());
-    assert!(missing.contains("FITQ_PREFILL=exact"), "{missing}");
+    assert!(missing.contains("EXL3_PREFILL=exact"), "{missing}");
     exact.check_export(&root, 4096)?;
     Ok(())
 }
 
 /// A qwen4moe k23 (FITQ SyAv t2/t3, #629) package runs its `m<capacity>-a8` siblings under
-/// `FITQ_PREFILL=int8` exactly like a k46 one (#680); a k23 package without them is refused
+/// `EXL3_PREFILL=int8` exactly like a k46 one (#680); a k23 package without them is refused
 /// by name, with the tiers it does ship and the A16 opt-out, before any weight read.
 #[test]
 fn fitq_prefill_binds_packaged_k23_a8_siblings_and_names_absent_ones() -> Result<()> {
@@ -304,7 +304,7 @@ fn fitq_prefill_binds_packaged_k23_a8_siblings_and_names_absent_ones() -> Result
             } else {
                 let error = format!("{:#}", result.unwrap_err());
                 assert!(error.contains(&format!("m{capacity}-a8")) && error.contains("does not ship it")
-                    && error.contains("decodes tiers [2,3]") && error.contains("FITQ_PREFILL=exact"), "{error}");
+                    && error.contains("decodes tiers [2,3]") && error.contains("EXL3_PREFILL=exact"), "{error}");
             }
         }
     }
@@ -319,7 +319,7 @@ fn fitq_ws_a8_units_reply_bf16_sums_only() {
     for output in [ExpertV2Dtype::F32, ExpertV2Dtype::F16, ExpertV2Dtype::Fp8Debug, ExpertV2Dtype::Fp8E4m3RowScaled,
         ExpertV2Dtype::Fp8E4m3Ue8m0K32, ExpertV2Dtype::Nvfp4E2m1Fp8E4m3] {
         let error = fitq_ws_a8_reply(output, false).unwrap_err().to_string();
-        assert!(error.contains("BF16 sums only") && error.contains("FITQ_PREFILL=exact"), "{error}");
+        assert!(error.contains("BF16 sums only") && error.contains("EXL3_PREFILL=exact"), "{error}");
     }
     assert!(fitq_ws_a8_reply(ExpertV2Dtype::Bf16, true).unwrap_err().to_string().contains("partial"));
 }
@@ -508,7 +508,7 @@ fn merged_exl3_waves_publish_one_timing_span() {
 /// `expert_reply_exl3` producer over its FC2 rows; the singletons then also
 /// run unstaged, through the shipped singleton path.
 #[test]
-#[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB (release for CUTEAFD_EXL3_REPLY=fp8|nvfp4), CUTEAFD_EXL3_SNAPSHOT, CUTEAFD_EXL3_LAYOUT (a Spark package layout directory with m8192-segments), CUTEAFD_EXL3_WORLD and CUTEAFD_EXL3_LAYER; CUTEAFD_EXL3_PREFILL=a8 runs a FITQ checkpoint's m<c>-a8 and m8192-segments-a8 exports"]
+#[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB (release for CUTEAFD_EXL3_REPLY=fp8|nvfp4), CUTEAFD_EXL3_SNAPSHOT, CUTEAFD_EXL3_LAYOUT (a Spark package layout directory with m8192-segments), CUTEAFD_EXL3_WORLD and CUTEAFD_EXL3_LAYER; CUTEAFD_EXL3_PREFILL=int8 runs a FITQ checkpoint's m<c>-a8 and m8192-segments-a8 exports"]
 fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     use crate::shared::experts::layer::ExpertLayer;
     use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
@@ -538,12 +538,12 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     let rank: usize = std::env::var("CUTEAFD_EXL3_RANK").unwrap_or_else(|_| "0".into()).parse()?;
     let unit: u32 = std::env::var("CUTEAFD_EXL3_UNIT").unwrap_or_else(|_| "2752".into()).parse()?;
     ensure!(rank < world && matches!(unit, 2752 | 4096), "invalid wave test rank or unit");
-    // FITQ (#659): A16 or the FITQ_PREFILL=int8 A8 exports, merged through BF16 rows
+    // FITQ (#659): A16 or the EXL3_PREFILL=int8 A8 exports, merged through BF16 rows
     // decoded per member from the same FP8 K32 frames.
     let exports = Exl3Exports { prefill: match std::env::var("CUTEAFD_EXL3_PREFILL").as_deref() {
-        Ok("a8") => super::super::execution::Exl3Prefill::A8,
-        Ok("a16") | Err(_) => super::super::execution::Exl3Prefill::A16,
-        Ok(other) => anyhow::bail!("CUTEAFD_EXL3_PREFILL must be a8 or a16, got {other}"),
+        Ok("int8") => super::super::execution::Exl3Prefill::A8,
+        Ok("exact") | Err(_) => super::super::execution::Exl3Prefill::A16,
+        Ok(other) => anyhow::bail!("CUTEAFD_EXL3_PREFILL must be int8 or exact, got {other}"),
     }, ..Exl3Exports::default() };
     ensure!(Exl3Worker::segments_directory(&directory, Exl3Epilogue::Sum, exports.prefill).is_some(),
         "layout {} ships no {:?} m8192-segments program", directory.display(), exports.prefill);

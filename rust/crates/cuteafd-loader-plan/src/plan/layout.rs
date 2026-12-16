@@ -91,7 +91,7 @@ pub struct LayoutOptions {
     pub glmf_representation: cuteafd_loader_placement::family_options::GlmfRepresentation,
     /// Recurrent state precision, including active slots, prefix marks and program scratch.
     pub glmf_kda_state: cuteafd_loader_placement::family_options::GlmfKdaState,
-    /// FITQ dense prefill precision (`FITQ_PREFILL`): `int8` charges the A8 prefill scratch.
+    /// FITQ dense prefill precision (`EXL3_PREFILL`): `int8` charges the A8 prefill scratch.
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     /// Expanded KDA head-split prefill; the launcher enables it.
     pub glmf_prefill_expanded: bool,

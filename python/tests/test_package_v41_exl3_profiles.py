@@ -1923,7 +1923,7 @@ class PackageProfileTests(unittest.TestCase):
             # Prefill keeps the warp-specialized cells; decode stays cooperative.
             ws = {c.args[3] for c in calls if c.kwargs.get('warp_specialized')}
             self.assertEqual(ws, {256, 1024, 4096})
-            # FITQ_PREFILL=int8 (#491, #587): each prefill capacity of both coordinator layouts
+            # EXL3_PREFILL=int8 (#491, #587): each prefill capacity of both coordinator layouts
             # adds its additive A8 sibling; every decode capacity keeps only the A16 export.
             a8 = {v['directory']: v for v in manifest['variants'] if v.get('activations') == 'a8'}
             self.assertEqual(set(a8), {f'{p}/m{c}-a8' for p in ('rtx-tp1', 'rtx-tp2') for c in (256, 1024, 4096)})

@@ -404,7 +404,7 @@ fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> an
 
 /// The offline `--layout` plan prices every routed layer as the shared EXL3 executor's owners
 /// (one packed arena and the installed package's workspace per rank) on 1 RTX (whole) and
-/// 2 RTX (TP2 halves), and fails closed without the quant's package. `FITQ_PREFILL=int8`
+/// 2 RTX (TP2 halves), and fails closed without the quant's package. `EXL3_PREFILL=int8`
 /// sizes the FITQ A8 prefill exports (t4/t6, and SyAv t2/t3 since #629); MCG and MUL1 price
 /// the A16 workspace whatever it says.
 #[test]
@@ -470,7 +470,7 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
             .plan(&options(1, &manifest, Default::default()))?;
         assert!(!compact.native_serving_admitted && compact.hints.iter().any(|h| h.what.contains("compact-core stage")),
             "{codebook} K{bits}: {:?}", compact.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
-        // FITQ_PREFILL=int8 sizes the FITQ A8 prefill exports; other codebooks, and the
+        // EXL3_PREFILL=int8 sizes the FITQ A8 prefill exports; other codebooks, and the
         // cooperative-only FITQ t2p5/t3 package (#631), ignore it.
         if workspace.len() == 2 {
             assert_eq!(workspace[0] != workspace[1], codebook == "fitq" && !t2p5(quant),
@@ -483,7 +483,7 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
 /// Compact views (#610) price the trellis keep-list in the core arenas and the compact core's
 /// own owners (each rank's decode/prefill projection scratch and stage planes, rank 0's head
 /// scratch) from the dense trellis package beside a kit carrying the stage programs, on 1 and
-/// 2 RTX for every codebook; FITQ_PREFILL=int8 needs the package's A8 programs.
+/// 2 RTX for every codebook; EXL3_PREFILL=int8 needs the package's A8 programs.
 #[test]
 fn mc_compact_layouts_price_the_trellis_core_on_one_and_two_rtx() -> anyhow::Result<()> {
     use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit_with, placement::families::qwen4::moe_plan::Model};
@@ -517,7 +517,7 @@ fn mc_compact_layouts_price_the_trellis_core_on_one_and_two_rtx() -> anyhow::Res
             if codebook == "fitq" && view != CoreView::Original {
                 let refused = input.plan(&options(1, &manifest, cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8))?;
                 assert!(!refused.native_serving_admitted && refused.hints.iter()
-                    .any(|h| h.what.contains("FITQ_PREFILL=int8")), "{view}: {:?}", refused.hints);
+                    .any(|h| h.what.contains("EXL3_PREFILL=int8")), "{view}: {:?}", refused.hints);
             }
             for rtx in [1usize, 2] {
                 let report = input.plan(&options(rtx, &manifest, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact))?;
@@ -612,7 +612,7 @@ fn mc_k6_core_runs_the_code_its_storage_map_names() -> anyhow::Result<()> {
 
 /// DECODE_ROWS=128 readiness of the MC routed path: the exl3-qwen4moe packages carry an
 /// m128 export, and the 128-row decode/verify bucket binds A16 even under
-/// FITQ_PREFILL=int8 (A8 siblings start above it), so a 128-row decode slot prices the
+/// EXL3_PREFILL=int8 (A8 siblings start above it), so a 128-row decode slot prices the
 /// same EXL3 owners in both FITQ policies; the 1 and 2 RTX owners bind at 128 rows.
 #[test]
 fn mc_routed_owners_bind_128_decode_rows_on_a16() -> anyhow::Result<()> {
@@ -662,7 +662,7 @@ fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> 
     Ok(())
 }
 
-/// FITQ_PREFILL=int8 follows the installed package's A8 prefill programs, not a width list
+/// EXL3_PREFILL=int8 follows the installed package's A8 prefill programs, not a width list
 /// (#680): every FITQ package that ships `m<capacity>-a8` siblings (t4/t6 and SyAv t2/t3)
 /// binds them, the same package without them (cooperative A16 only, as t2p5 ships, #631)
 /// resolves exact and prices the A16 owners, and MCG/MUL1 resolve exact whatever is installed.

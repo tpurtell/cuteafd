@@ -310,7 +310,7 @@ pub(crate) struct PlanArgs {
     #[arg(long, env = "CUTEAFD_FP8_PREFILL", default_value = "auto")]
     pub fp8_prefill: cuteafd_loader_plan::plan::fp8_prefill::Policy,
     /// GLM Flash FITQ dense core prefill precision: int8 (A8 IMMA, default) or exact (A16).
-    #[arg(long, env = "CUTEAFD_FITQ_PREFILL", default_value = "int8")]
+    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "int8")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     #[command(flatten)]
     pub attention: CoreViewArgs,

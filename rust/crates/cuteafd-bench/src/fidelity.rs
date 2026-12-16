@@ -606,9 +606,9 @@ pub fn minimax_golden_report(score: Fidelity, provenance: serde_json::Value) -> 
 /// state's storage) and target-head (the target LM head's GEMM) change numerics only.
 /// CUTEAFD_SPARK_PREFILL_REPLY_FORMAT selects the Spark expert reply's wire encoding.
 /// `fp8-prefill` changes activation precision over already-resident FP8 weights;
-/// `fitq-prefill` the FITQ dense core's prefill activations (A8 or exact A16).
+/// `exl3-prefill` the FITQ dense core's prefill activations (A8 or exact A16).
 const PRECISION_SETTINGS: &[&str] = &["CUTEAFD_V41_FP8_HEAD", "fp8-head", "kda-fp8", "fp8-prefill", "CUTEAFD_FP8_PREFILL",
-    "fitq-prefill", "CUTEAFD_FITQ_PREFILL",
+    "exl3-prefill", "CUTEAFD_EXL3_PREFILL",
     "fp8-decode", "fp8-prefill-w8a8", "fp8-scales", "fp8-o-proj", "mtp-fp8-head", "mla-kv-cache", "gqa-kv-cache", "swa-kv-cache", "kv-format", "expert-input", "kda-state", "target-head",
     "ergo-expert-input", "CUTEAFD_ERGO_EXPERT_INPUT",
     "CUTEAFD_SPARK_PREFILL_REPLY_FORMAT", "CUTEAFD_SPARK_DECODE_REPLY_FORMAT",
@@ -659,7 +659,7 @@ fn peer_hosts(value: &serde_json::Value) -> serde_json::Value {
 /// differs too, so `CAPACITY_SETTINGS` may change beside one of these, and only then. On its own
 /// (or beside a KV format change) a pool change refuses.
 const CAPACITY_CHANGING_SETTINGS: &[&str] = &["core-view", "core-view-fingerprint", "CUTEAFD_CORE_VIEW",
-    "fitq-prefill", "CUTEAFD_FITQ_PREFILL"];
+    "exl3-prefill", "CUTEAFD_EXL3_PREFILL"];
 const CAPACITY_SETTINGS: &[&str] = &["pool-tokens"];
 
 /// The values a run's server recorded for `name` (normally one; duplicates are checked later).
@@ -1802,8 +1802,8 @@ mod tests {
         // pool it sized itself and its own Spark worker ports.
         let mut b = run(3, 8);
         b.settings = serde_json::json!({"model": "checkpoint", "settings": [
-            {"name": "fitq-prefill", "value": "exact", "source": "env"},
-            {"name": "CUTEAFD_FITQ_PREFILL", "value": "exact", "source": "env"},
+            {"name": "exl3-prefill", "value": "exact", "source": "env"},
+            {"name": "CUTEAFD_EXL3_PREFILL", "value": "exact", "source": "env"},
             {"name": "pool-tokens", "value": "6941952", "source": "resolved"},
             {"name": "peers", "value": "10.55.0.6:19934,10.55.0.7:19934", "source": "cli"},
             {"name": "prefill-rows", "value": "2752", "source": "cli"}]});

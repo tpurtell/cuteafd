@@ -222,7 +222,7 @@ pub fn exl3_routed_prefill(catalog: &crate::OfficialV41Catalog, manifest: Option
 }
 
 /// The export manifest one routed capacity runs: `m<capacity>`, or a FITQ checkpoint's
-/// `m<capacity>-a8` prefill sibling under `FITQ_PREFILL=int8`. A missing or mislabeled
+/// `m<capacity>-a8` prefill sibling under `EXL3_PREFILL=int8`. A missing or mislabeled
 /// sibling fails closed; it never sizes (or runs) another precision.
 pub fn routed_capacity_manifest(root: &std::path::Path, codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
     fitq_prefill: crate::plan::fitq_prefill::Policy) -> Result<serde_json::Value> {
@@ -230,7 +230,7 @@ pub fn routed_capacity_manifest(root: &std::path::Path, codebook: cuteafd_loader
     let path = root.join(fitq_prefill.routed_export(codebook, capacity)).join("v41_exl3.json");
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!(
         "read {}{}", path.display(),
-        if a8 { " (FITQ_PREFILL=int8 needs the FITQ WS A8 export; FITQ_PREFILL=exact keeps A16)" } else { "" }))?)?;
+        if a8 { " (EXL3_PREFILL=int8 needs the FITQ WS A8 export; EXL3_PREFILL=exact keeps A16)" } else { "" }))?)?;
     codebook.check_aot_manifest(&value)?;
     let recorded = crate::plan::fitq_prefill::manifest_a8(&value).with_context(|| path.display().to_string())?;
     ensure!(recorded == a8, "{} activations differ from FITQ routed prefill {fitq_prefill}", path.display());
@@ -244,7 +244,7 @@ pub fn exl3_workspace_exact(catalog: &crate::OfficialV41Catalog, manifest: Optio
 }
 
 /// Physical workspace and F32 routed output of the selected RTX package. `fitq_prefill`
-/// selects a FITQ checkpoint's `m<capacity>-a8` prefill siblings (`FITQ_PREFILL=int8`) when
+/// selects a FITQ checkpoint's `m<capacity>-a8` prefill siblings (`EXL3_PREFILL=int8`) when
 /// the package ships them, as the engine binds them; every other codebook, a FITQ package
 /// without A8 programs and `exact` size the A16 exports ([`exl3_routed_prefill`]).
 pub fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
@@ -296,7 +296,7 @@ mod tests {
     use cuteafd_loader_io::Exl3Codebook;
     use crate::plan::fitq_prefill::Policy;
 
-    /// `FITQ_PREFILL=int8` sizes a FITQ package's A8 prefill siblings (#587) and nothing else.
+    /// `EXL3_PREFILL=int8` sizes a FITQ package's A8 prefill siblings (#587) and nothing else.
     #[test]
     fn fitq_int8_sizes_the_a8_prefill_siblings_and_fails_closed() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(read(Exl3Codebook::Fitq, 128, Policy::Int8)?["marker"], "m128");
         // A missing sibling names the opt-out; a mislabeled one is refused in both directions.
         let missing = format!("{:#}", read(Exl3Codebook::Fitq, 4096, Policy::Int8).unwrap_err());
-        assert!(missing.contains("m4096-a8") && missing.contains("FITQ_PREFILL=exact"), "{missing}");
+        assert!(missing.contains("m4096-a8") && missing.contains("EXL3_PREFILL=exact"), "{missing}");
         write("m4096-a8", Some("fitq"), false)?;
         assert!(read(Exl3Codebook::Fitq, 4096, Policy::Int8).is_err());
         write("m4096", Some("fitq"), true)?;

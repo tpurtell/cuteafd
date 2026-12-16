@@ -867,7 +867,7 @@ impl<'a> Exl3Worker<'a> {
     }
 
     /// The layout's row-addressed merged-wave program, when its package ships
-    /// one. A FITQ_PREFILL=int8 worker merges through the A8 twin
+    /// one. An EXL3_PREFILL=int8 worker merges through the A8 twin
     /// `m8192-segments-a8` (#659; weighted-sum epilogue only), so merged
     /// members run the activations of their singleton exports. A partial-reply
     /// owner runs only its core, then each member's own epilogue;
@@ -1472,7 +1472,7 @@ impl<'a> Exl3Worker<'a> {
 /// reply, and has no FP32 conversion for a mapped FP32 reply. Checked before any device work.
 fn fitq_ws_a8_reply(output: ExpertV2Dtype, partial: bool) -> Result<()> {
     ensure!(output == ExpertV2Dtype::Bf16 && !partial,
-        "FITQ routed int8 prefill replies BF16 sums only (requested {output:?}{}); set FITQ_PREFILL=exact \
+        "FITQ routed int8 prefill replies BF16 sums only (requested {output:?}{}); set EXL3_PREFILL=exact \
          for partial, compressed or FP32 Spark replies", if partial { ", partial" } else { "" });
     Ok(())
 }

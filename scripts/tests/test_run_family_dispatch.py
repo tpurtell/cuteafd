@@ -2975,15 +2975,15 @@ def test_glmf_fitq_prefill_reaches_the_coordinator_alone(tmp_path, value):
     # a worker setting would be a second source for it.
     keys = "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
     if value is not None:
-        keys += f"FITQ_PREFILL={value}\n"
+        keys += f"EXL3_PREFILL={value}\n"
     result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", keys)
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
     workers = [line for line in lines if "cuteafd expertd-native" in line]
     serve = next(line for line in lines if "cuteafd serve-glmf" in line)
     assert len(workers) == 2, result.stderr
-    for launch, expected in [(serve, [f"CUTEAFD_FITQ_PREFILL={value or 'int8'}"]), *((worker, []) for worker in workers)]:
-        assert [word for word in launch.replace("\\", "").split() if "CUTEAFD_FITQ_PREFILL=" in word] == expected, launch
+    for launch, expected in [(serve, [f"CUTEAFD_EXL3_PREFILL={value or 'int8'}"]), *((worker, []) for worker in workers)]:
+        assert [word for word in launch.replace("\\", "").split() if "CUTEAFD_EXL3_PREFILL=" in word] == expected, launch
 
 
 ML4_CONFIG = {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",

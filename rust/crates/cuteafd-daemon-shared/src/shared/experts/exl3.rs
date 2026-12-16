@@ -842,7 +842,7 @@ mod tests {
         for (rows, mix, reason) in [(&rows[..], &mix[..], "up_suh row 2 differs"), (&rows[..7], &mix[..], "up_suh holds 7"),
             (&[][..], &mix[..], "up_suh holds 0"), (&rows[..], &[][..], "rows of 0 signs")] {
             let error = super::check_wide_signs("up_suh", rows, mix).unwrap_err().to_string();
-            assert!(error.contains(reason) && !error.contains("A8") && !error.contains("FITQ_PREFILL"), "{error}");
+            assert!(error.contains(reason) && !error.contains("A8") && !error.contains("EXL3_PREFILL"), "{error}");
         }
     }
 

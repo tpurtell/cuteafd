@@ -395,7 +395,7 @@ impl<'a> LocalExperts<'a> {
 
     /// The coordinator EXL3 package's directories and capacities for `max_rows`,
     /// or None when this image has no package for the checkpoint's tiers. `prefill`
-    /// selects the FITQ WS A8 siblings of the prefill capacities (`FITQ_PREFILL=int8`).
+    /// selects the FITQ WS A8 siblings of the prefill capacities (`EXL3_PREFILL=int8`).
     fn exl3_package(native_lib: &Path, catalog: &OfficialV41Catalog, max_rows: usize, prefill: Exl3Prefill)
         -> Result<Option<(Vec<std::path::PathBuf>, Vec<u32>, Exl3RowPolicy)>> {
         let manifest = catalog.exl3().context("EXL3 local experts need an EXL3 checkpoint")?;
@@ -425,7 +425,7 @@ impl<'a> LocalExperts<'a> {
         let Some((export, _)) = missing else { return Ok(Some(directories)) };
         if let Some((sibling, _)) = directories.iter().zip(capacities).find(|&(export, &capacity)| prefill.a8(capacity)
             && !export.join("v41_exl3.json").is_file() && directory.join(format!("m{capacity}/v41_exl3.json")).is_file()) {
-            anyhow::bail!("FITQ_PREFILL=int8 needs the FITQ WS A8 export {}; FITQ_PREFILL=exact keeps A16 prefill", sibling.display());
+            anyhow::bail!("EXL3_PREFILL=int8 needs the FITQ WS A8 export {}; EXL3_PREFILL=exact keeps A16 prefill", sibling.display());
         }
         tracing::warn!(package = %export.display(), "no coordinator EXL3 package for this geometry; \
             build with CUTEAFD_*_EXPERT_FAMILIES=<family>:exl3-k<tiers> to keep layers local");
@@ -790,7 +790,7 @@ mod tests {
         // A missing A8 sibling beside its installed A16 twin fails closed and names the opt-out.
         std::fs::remove_dir_all(root.path().join("m4096-a8"))?;
         let error = format!("{:#}", select(Exl3Prefill::A8).unwrap_err());
-        assert!(error.contains("m4096-a8") && error.contains("FITQ_PREFILL=exact"), "{error}");
+        assert!(error.contains("m4096-a8") && error.contains("EXL3_PREFILL=exact"), "{error}");
         select(Exl3Prefill::A16)?.unwrap();
         Ok(())
     }

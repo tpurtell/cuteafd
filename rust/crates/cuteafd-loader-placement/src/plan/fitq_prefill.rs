@@ -8,8 +8,8 @@
 //! (MCG, MUL1) and non-trellis cores ignore the setting ([`Policy::routed_for`]).
 use std::{fmt, str::FromStr};
 
-pub const ENV: &str = "CUTEAFD_FITQ_PREFILL";
-pub const KEY: &str = "FITQ_PREFILL";
+pub const ENV: &str = "CUTEAFD_EXL3_PREFILL";
+pub const KEY: &str = "EXL3_PREFILL";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Policy {
@@ -127,7 +127,7 @@ mod tests {
             assert_eq!(value.parse::<Policy>().unwrap().to_string(), value);
         }
         for value in ["", "on", "off", "auto", "INT8", "a8"] {
-            assert!(value.parse::<Policy>().unwrap_err().contains("FITQ_PREFILL must be int8 or exact"));
+            assert!(value.parse::<Policy>().unwrap_err().contains("EXL3_PREFILL must be int8 or exact"));
         }
     }
 
@@ -155,7 +155,7 @@ mod tests {
         for format in [Fp8, Nvfp4] {
             for policy in [Policy::Int8, Policy::Exact] {
                 let error = check_spark_replies(policy, Some(Fitq), true, format).unwrap_err().to_string();
-                assert!(error.contains("SPARK_PREFILL_REPLY_FORMAT") && error.contains(&format!("FITQ_PREFILL={policy}"))
+                assert!(error.contains("SPARK_PREFILL_REPLY_FORMAT") && error.contains(&format!("EXL3_PREFILL={policy}"))
                     && error.contains("no FC2 rows"), "{error}");
                 // A placement with no routed layer on a Spark, and other codebooks.
                 check_spark_replies(policy, Some(Fitq), false, format).unwrap();

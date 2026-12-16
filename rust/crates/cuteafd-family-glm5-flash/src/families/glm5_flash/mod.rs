@@ -284,7 +284,7 @@ pub struct EngineArgs {
     pub fp8_prefill: cuteafd_loader_plan::plan::fp8_prefill::Policy,
     /// FITQ dense core prefill: `int8` (A8 IMMA activations, the default) or `exact` (A16).
     /// Decode/verify stay exact; other codebooks ignore it.
-    #[arg(long, env = "CUTEAFD_FITQ_PREFILL", default_value = "int8")]
+    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "int8")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     /// Profiling only: MoE layers run the router, the expert wire rows and the
     /// shared expert; the routed experts contribute nothing.
@@ -1822,7 +1822,7 @@ mod prefill_plan_tests {
             for mode in [Policy::Int8, Policy::Exact] {
                 let snapshot = dir.path().to_str().context("snapshot path")?;
                 let args = Parse::try_parse_from(["test", "--snapshot", snapshot, "--native-lib", "/native",
-                    "--fitq-prefill", &mode.to_string()])?.engine;
+                    "--exl3-prefill", &mode.to_string()])?.engine;
                 let model = ModelAdmission::new(vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity: 2048,
                     ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None }],
                     crate::shared::placement::spark_rings(64 << 20)?,
@@ -2631,7 +2631,7 @@ fn admitted_expert_layers(cfg: &GlmNextConfig, assignments: &[cuteafd_loader_pla
 }
 
 /// The launch's Spark admission: every rank's planned weights, and for a FITQ checkpoint the routed
-/// prefill this launch asks for (`FITQ_PREFILL`), which the workers then run (#830).
+/// prefill this launch asks for (`EXL3_PREFILL`), which the workers then run (#830).
 fn plan_spark_admission(args: &EngineArgs, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     geometry: cuteafd_core::ExpertGeometry, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     working: &cuteafd_loader_placement::placement::SparkWorkingSet, world: usize,
@@ -2641,7 +2641,7 @@ fn plan_spark_admission(args: &EngineArgs, view: &cuteafd_loader_placement::plan
 }
 
 /// FITQ routed prefill activations of the whole-layer (1-RTX and onboarded) EXL3 package:
-/// the same `FITQ_PREFILL` rule as the TP2 ranks and the Spark workers (#587).
+/// the same `EXL3_PREFILL` rule as the TP2 ranks and the Spark workers (#587).
 fn whole_prefill(args: &EngineArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog) -> crate::shared::experts::exl3::execution::Exl3Prefill {
     catalog.exl3().map_or(crate::shared::experts::exl3::execution::Exl3Prefill::A16, |exl3| crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(args.fitq_prefill, exl3.codebook()))
 }
@@ -3730,7 +3730,7 @@ impl Opened {
             } else if let Some(manifest) = catalog.exl3() {
                 let package = tp2_package(manifest);
                 let geometry = cuteafd_core::expert_geometry();
-                // FITQ_PREFILL=int8: prefill capacities bind the FITQ WS A8 exports (#491).
+                // EXL3_PREFILL=int8: prefill capacities bind the FITQ WS A8 exports (#491).
                 let prefill = crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(args.fitq_prefill, manifest.codebook());
                 Tp2Weights::Exl3(match pushed {
                     Some(pushed) => Exl3Tp2::pushed_pair_weights(devices, catalog, geometry, [&package; 2],
