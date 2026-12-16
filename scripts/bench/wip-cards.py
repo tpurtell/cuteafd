@@ -3356,7 +3356,7 @@ def measured_fidelity_miss(check):
             and verdict.get('pass') is False and isinstance(reasons, list) and bool(reasons)
             and all(isinstance(r, str) and (
                 # Match Tier::name() and the .2 formatter in fidelity::verdict.
-                re.fullmatch(r'generated (top-1 below|KL above) (strict|3 to <6 bpw|<3 bpw) tier bar [0-9]+\.[0-9]{2}', r)
+                re.fullmatch(r'generated (top-1 below|KL above) (strict|4 to <6 bpw|3 to <4 bpw|<3 bpw) tier bar [0-9]+\.[0-9]{2}', r)
                 or r in ('confident top-1 below calibrated tripwire', 'top-3 below calibrated tripwire',
                          'generated window top-1 below 80% floor')
             ) for r in reasons))

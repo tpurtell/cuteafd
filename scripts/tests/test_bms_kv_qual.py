@@ -172,7 +172,7 @@ def make_fidelity_verdict_payload(
         "confident_top1_min": 0.98,
         "top3_min": 0.99,
         "reasons": list(reasons) if reasons is not None else ([] if passed else ["generated KL above tier bar"]),
-        "active_tier": "3 to <6 bpw",
+        "active_tier": "4 to <6 bpw",
         "label": "standard-v2",
     }
     payload: dict[str, Any] = {

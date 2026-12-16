@@ -493,7 +493,7 @@ def test_official_full_golden_seals_and_compares_without_prefix(tmp_path, monkey
     assert module.compare(args)
 
 
-@pytest.mark.parametrize("bpw,kl,top1", [(2.99, .07, .90), (3., .05, .93), (4., .05, .93), (6., .03, .95)])
+@pytest.mark.parametrize("bpw,kl,top1", [(2.99, .07, .90), (3., .06, .93), (3.999, .06, .93), (4., .05, .93), (5.999, .05, .93), (6., .03, .95)])
 def test_native_expert_bit_tiers(bpw, kl, top1):
     bar = module.fidelity_bar(bpw)
     assert (bar["max_kl"], bar["min_top1"]) == (kl, top1)

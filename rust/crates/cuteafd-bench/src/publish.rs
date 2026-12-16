@@ -2452,7 +2452,7 @@ mod tests {
         quality.checks.iter_mut().find(|c| c.id == "fidelity").unwrap().set("verdict", serde_json::json!({
             "generated": {"kl": 0.0953, "top1": 0.9256, "confident_top1": 0.9517, "top3_contained": 0.9612},
             "kl_max": 0.05, "top1_min": 0.93, "confident_top1_min": 0.96, "top3_min": 0.97,
-            "reasons": ["generated top-1 below 3 to <6 bpw tier bar 0.93", "generated KL above 3 to <6 bpw tier bar 0.05",
+            "reasons": ["generated top-1 below 4 to <6 bpw tier bar 0.93", "generated KL above 4 to <6 bpw tier bar 0.05",
                 "confident top-1 below calibrated tripwire", "top-3 below calibrated tripwire"]}));
         let named = "top-1 92.56% under 93%; KL 0.0953 over 0.05; confident top-1 95.17% under 96%; top-3 96.12% under 97%";
         // All four stay uncut: on the card, and in the report's banner, which wraps.

@@ -499,7 +499,7 @@ pub struct Verdict {
     pub reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Active gating tier name applied by `scoring_policy` (e.g. "3 to <6 bpw" for MiniMax).
+    /// Active gating tier name applied by `scoring_policy` (e.g. "4 to <6 bpw" for MiniMax).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tier: Option<String>,
     /// Explicit disambiguation when `scoring_policy` uses different bars from the raw checkpoint `precision` block.
@@ -1073,13 +1073,13 @@ mod tests {
         let v = verdict(&r);
         assert!(v.pass, "{:?}", v.reasons);
         assert_eq!((v.top1_min, v.kl_max), (0.93, 0.05));
-        assert_eq!(v.active_tier.as_deref(), Some("3 to <6 bpw"));
+        assert_eq!(v.active_tier.as_deref(), Some("4 to <6 bpw"));
         let note = v.precision_bar_note.as_deref().expect("MiniMax verdict must disambiguate active vs precision-block bars");
-        assert!(note.contains("3 to <6 bpw") && note.contains("0.93") && note.contains("0.05")
+        assert!(note.contains("4 to <6 bpw") && note.contains("0.93") && note.contains("0.05")
             && note.contains("strict") && note.contains("0.95") && note.contains("0.03") && note.contains("not gated"), "{note}");
         let p = r.precision.as_ref().unwrap();
         let mm_label = ScoringPolicy::MiniMaxGeneratedAggregate.precision_label(p);
-        assert!(mm_label.contains("3 to <6 bpw") && mm_label.contains("93%") && mm_label.contains("0.05")
+        assert!(mm_label.contains("4 to <6 bpw") && mm_label.contains("93%") && mm_label.contains("0.05")
             && !mm_label.contains("strict tier") && !mm_label.contains("reference-root format"), "{mm_label}");
         assert_eq!(ScoringPolicy::CalibratedGenerated.precision_label(p), p.label());
         assert_eq!(v.context.positions, 1);
@@ -1118,7 +1118,7 @@ mod tests {
         assert!(v.reasons.iter().any(|s| s.contains("tier disagrees")), "{:?}", v.reasons);
         let label = ScoringPolicy::MiniMaxGeneratedAggregate.precision_label(&bad_precision);
         assert!(label.contains("unresolved"), "{label}");
-        for forbidden in ["93%", "0.05", "95%", "0.03", "90%", "0.08", "3 to <6 bpw", "strict tier"] {
+        for forbidden in ["93%", "0.05", "95%", "0.03", "90%", "0.08", "4 to <6 bpw", "strict tier"] {
             assert!(!label.contains(forbidden), "{forbidden} must not appear in unresolved label: {label}");
         }
     }
@@ -1132,7 +1132,7 @@ mod tests {
         assert_eq!(ScoringPolicy::from_verdict_value(&calibrated), Some(ScoringPolicy::CalibratedGenerated));
         assert_eq!(ScoringPolicy::from_verdict_value(&minimax), Some(ScoringPolicy::MiniMaxGeneratedAggregate));
         assert_eq!(ScoringPolicy::precision_label_for_verdicts(&[&calibrated], &p), p.label());
-        assert!(ScoringPolicy::precision_label_for_verdicts(&[&minimax], &p).contains("3 to <6 bpw"));
+        assert!(ScoringPolicy::precision_label_for_verdicts(&[&minimax], &p).contains("4 to <6 bpw"));
 
         // Omitted or null scoring_policy preserves legacy calibrated display.
         let legacy_omitted = serde_json::json!({"pass": true});
@@ -1201,7 +1201,7 @@ mod tests {
 
     #[test]
     fn every_tier_bar_is_inclusive_and_rejects_the_next_value() {
-        for (bpw, top1, kl) in [(2.0, 0.90, 0.08), (3.0, 0.93, 0.05), (6.0, 0.95, 0.03)] {
+        for (bpw, top1, kl) in [(2.0, 0.90, 0.08), (3.0, 0.93, 0.06), (4.0, 0.93, 0.05), (6.0, 0.95, 0.03)] {
             let at = tier_run(bpw, false, top1, kl);
             // The expected bars and the adjacent inputs are independent of
             // Precision::bars(), the paired comparator and its preconditions.
@@ -1229,6 +1229,7 @@ mod tests {
             ("V4 Pro", 2.0, false, 0.920, 0.0605, true),
             ("V4.1 NVFP4", 4.0, false, 0.936, 0.0655, false),
             ("GLM Flash", 3.25, false, 0.9525, 0.0389, true),
+            ("Qwen4 K3", 3.0, false, 0.9525, 0.0510, true),
             ("V4 Flash", 8.0, true, 0.9658, 0.0123, true),
         ] {
             let r = tier_run(bpw, root, top1, kl);

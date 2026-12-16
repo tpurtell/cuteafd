@@ -265,11 +265,11 @@ mod tests {
             }));
         }
         let card = super::card::card_svg(&report);
-        assert!(card.contains("active bars: 3 to &lt;6 bpw (top-1 ≥ 93%, KL ≤ 0.05)"), "{card}");
+        assert!(card.contains("active bars: 4 to &lt;6 bpw (top-1 ≥ 93%, KL ≤ 0.05)"), "{card}");
         assert!(!card.contains("strict tier"), "{card}");
         assert!(!card.contains("reference-root format"), "{card}");
         let body = super::report::report_svg(&report);
-        assert!(body.contains("active bars: 3 to &lt;6 bpw (top-1 ≥ 93%, KL ≤ 0.05)"), "{body}");
+        assert!(body.contains("active bars: 4 to &lt;6 bpw (top-1 ≥ 93%, KL ≤ 0.05)"), "{body}");
         assert!(!body.contains("strict tier"), "{body}");
         assert!(!body.contains("reference-root format"), "{body}");
 

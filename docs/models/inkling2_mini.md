@@ -99,7 +99,7 @@ MXFP8 unchanged since `#430` (`306d4902be`) — strictly monotonic in `us/row`, 
   `./run.sh --config examples/configs/inkling2-mini-1x-rtx.config --wip SLOT`.
 - Public golden command: `cuteafd golden --family inkling2_mini` (`inkling2-mini-golden`) via
   `scripts/bench/golden-run.py --family inkling2_mini`.
-- **Fidelity gate (3–6 bpw tier):** Mini's effective routed-expert bpw is `4.67–5.13` (20 NVFP4 + 4 MXFP8),
+- **Fidelity gate (4 to <6 bpw tier):** Mini's effective routed-expert bpw is `4.67–5.13` (20 NVFP4 + 4 MXFP8),
   measured against published reference set `wrldsuksgo2mars/cuteafd-fidelity` @
   `eabfaec64c7e96206ac1dffbbe51ad6deb73f635` (`inkling2-mini-v1_20261124_own-text-native`, manifest
   SHA-256 `a7276a3e4f10653614bfe8b591acc3b32878d8f88ff1bdf5d9cf22f189ade449`, 64 windows, pooled NLL `0.79864`):

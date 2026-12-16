@@ -1116,7 +1116,7 @@ mod context_load_tests {
             let svg = doc.finish();
             for label in ["generated aggregate only", "Context rows (informational)", "confident top-1 (info)",
                 "top-3 (info)", "Per-window numbers: informational only", "aggregate bar 0.050",
-                "active bars: 3 to &lt;6 bpw (top-1 ≥ 93%, KL ≤ 0.05)"] {
+                "active bars: 4 to &lt;6 bpw (top-1 ≥ 93%, KL ≤ 0.05)"] {
                 assert!(svg.contains(label), "{label} not found in SVG");
             }
             assert!(!svg.contains("red: past its floor"));
@@ -1192,7 +1192,7 @@ mod context_load_tests {
             for forbidden in [
                 "strict tier",
                 "reference-root format",
-                "3 to &lt;6 bpw",
+                "4 to &lt;6 bpw",
                 "MiniMax: generated aggregate only",
                 "≤ 0.0500",
                 "≥ 93.00%",

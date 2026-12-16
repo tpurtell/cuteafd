@@ -95,7 +95,7 @@ Standard fidelity (2026-11-13) uses the published 32 decode + 32 prefill
 windows rooted at `zai-org/GLM-5.3-BF16`, on the min card. Both paths use
 bounded streamed prefill scoring (`full-prefill-logits=false`); every completed
 path scored 16,384 positions with zero missing or non-finite rows. The
-routed-expert 3-6 bpw bar is generated-row KL <= 0.05 and top-1 >= 0.93;
+routed-expert 4 to <6 bpw bar is generated-row KL <= 0.05 and top-1 >= 0.93;
 context-inclusive scores are informational, not the qualification policy.
 
 | View / report | Path | All KL / top-1 | Generated KL / top-1 | All / generated NLL | Tier verdict |

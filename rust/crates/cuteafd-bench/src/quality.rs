@@ -248,7 +248,7 @@ mod tests {
         for p in &mut run.score.records { p.kl = 0.0655; }
         let verdict = crate::fidelity::verdict(&run);
         assert!(!verdict.pass);
-        assert!(verdict.reasons.iter().any(|s| s.contains("KL above 3 to <6 bpw tier bar 0.05")));
+        assert!(verdict.reasons.iter().any(|s| s.contains("KL above 4 to <6 bpw tier bar 0.05")));
         let check = report.baseline.as_mut().unwrap().quality.checks.iter_mut().find(|c| c.id == "fidelity").unwrap();
         check.set("run", json!(run)); check.set("verdict", json!(verdict));
         check.set("precision", json!(run.precision));

@@ -432,7 +432,8 @@ def test_opt_in_kv_report_preserves_missed_bar_and_card_metrics(tmp_path):
 
 @pytest.mark.parametrize('tier,top1_bar,kl_bar', [
     ('strict', 0.95, 0.03),
-    ('3 to <6 bpw', 0.93, 0.05),
+    ('4 to <6 bpw', 0.93, 0.05),
+    ('3 to <4 bpw', 0.93, 0.06),
     ('<3 bpw', 0.90, 0.08),
 ])
 def test_opt_in_kv_numeric_miss_accepts_all_rust_tier_names(tmp_path, tier, top1_bar, kl_bar):
@@ -462,9 +463,9 @@ def test_opt_in_kv_numeric_miss_accepts_all_rust_tier_names(tmp_path, tier, top1
     ({'reasons': ['generated KL above unresolved tier bar 0.00']}, 0),
     ({'reasons': ['generated KL above unknown tier bar 0.05']}, 0),
     ({'reasons': ['generated KL above mid tier bar 0.05']}, 0),
-    ({'reasons': ['generated KL above 3 to <6 bpw tier bar 0.050']}, 0),
+    ({'reasons': ['generated KL above 4 to <6 bpw tier bar 0.050']}, 0),
     ({'reasons': ['generated KL above <3 bpw tier bar 0.08 extra']}, 0),
-    ({'reasons': ['generated KL above 3 to <6 bpw tier bar 0.05',
+    ({'reasons': ['generated KL above 4 to <6 bpw tier bar 0.05',
                   'missing routed-expert precision/tier']}, 0),
     ({'report_status': 'failed'}, 0),
     ({'outcome': 'failed'}, 0),

@@ -40,7 +40,8 @@ pub struct RunRow {
 /// store then re-derives every row once (a backfill), and listings read only
 /// the stored columns, never the report JSON. 2: summaries of runs saved by
 /// a build without these columns after an earlier backfill are re-derived.
-pub const VERDICT_RULE: i64 = 2;
+/// 3: 3 to <4 bpw experts have their own KL limit.
+pub const VERDICT_RULE: i64 = 3;
 
 /// The summary columns a run's report earns under the rule in force now.
 struct Summary { quality_failed: bool, panels: String, has_baseline: bool }

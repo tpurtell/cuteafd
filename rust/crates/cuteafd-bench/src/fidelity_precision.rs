@@ -1,6 +1,6 @@
 //! Fidelity bars follow routed-expert precision, not dense/head storage.
 use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::checkpoint::Exlr8Codec};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::path::Path;
 
@@ -22,6 +22,7 @@ type Result<T> = std::result::Result<T, Error>;
 pub enum Tier {
     Strict,
     Mid,
+    MidLow,
     Low,
 }
 impl Tier {
@@ -29,19 +30,22 @@ impl Tier {
         match self {
             Self::Strict => (0.95, 0.03),
             Self::Mid => (0.93, 0.05),
+            Self::MidLow => (0.93, 0.06),
             Self::Low => (0.90, 0.08),
         }
     }
     pub fn name(self) -> &'static str {
         match self {
             Self::Strict => "strict",
-            Self::Mid => "3 to <6 bpw",
+            Self::Mid => "4 to <6 bpw",
+            Self::MidLow => "3 to <4 bpw",
             Self::Low => "<3 bpw",
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Precision {
     pub expert_bpw: f64,
     pub format: String,
@@ -51,6 +55,24 @@ pub struct Precision {
     pub reference_root_format: bool,
     pub source: String,
 }
+impl Serialize for Precision {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Precision {
+    /// Runs recorded while `Mid` covered 3 to <6 bpw read as the tier 3 to <4 bpw
+    /// has now, so they can be shown, published and compared without a rerun.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut p = Self::deserialize(deserializer)?;
+        if p.tier == Tier::Mid && (p.tier_top1_min, p.tier_kl_max) == Tier::Mid.bars()
+            && !p.reference_root_format && (3.0..4.0).contains(&p.expert_bpw) {
+            p.tier = Tier::MidLow;
+            (p.tier_top1_min, p.tier_kl_max) = p.tier.bars();
+        }
+        Ok(p)
+    }
+}
 impl Precision {
     pub fn new(bpw: f64, format: &str, reference_root_format: bool, source: &str) -> Result<Self> {
         if !bpw.is_finite() || bpw <= 0.0 || bpw > 64.0 {
@@ -58,8 +80,10 @@ impl Precision {
         }
         let tier = if reference_root_format || bpw >= 6.0 {
             Tier::Strict
-        } else if bpw >= 3.0 {
+        } else if bpw >= 4.0 {
             Tier::Mid
+        } else if bpw >= 3.0 {
+            Tier::MidLow
         } else {
             Tier::Low
         };
@@ -831,7 +855,10 @@ mod tests {
     fn tier_boundaries_and_invalid_widths() {
         for (bpw, tier) in [
             (2.999, Tier::Low),
-            (3.0, Tier::Mid),
+            (3.0, Tier::MidLow),
+            (3.25, Tier::MidLow),
+            (3.999, Tier::MidLow),
+            (4.0, Tier::Mid),
             (5.999, Tier::Mid),
             (6.0, Tier::Strict),
             (16.0, Tier::Strict),
@@ -843,6 +870,24 @@ mod tests {
         }
         for bpw in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(Precision::new(bpw, "test", false, "test").is_err());
+        }
+    }
+
+    #[test]
+    fn runs_recorded_before_the_3_to_4_bpw_tier_read_under_it() {
+        let recorded = |bpw: f64, tier: &str, kl: f64| serde_json::from_value::<Precision>(json!({
+            "expert_bpw": bpw, "format": "exl3", "tier": tier, "tier_top1_min": 0.93, "tier_kl_max": kl,
+            "reference_root_format": false, "source": "test"})).unwrap();
+        for bpw in [3.0, 3.25, 3.999] {
+            let p = recorded(bpw, "mid", 0.05);
+            assert_eq!(p, Precision::new(bpw, "exl3", false, "test").unwrap());
+            assert_eq!(serde_json::from_value::<Precision>(serde_json::to_value(&p).unwrap()).unwrap(), p);
+        }
+        assert_eq!(recorded(4.0, "mid", 0.05), Precision::new(4.0, "exl3", false, "test").unwrap());
+        // Anything else that disagrees with its width is still rejected.
+        for p in [recorded(2.999, "mid", 0.05), recorded(3.25, "mid", 0.06), recorded(3.25, "low", 0.05),
+            recorded(4.0, "mid-low", 0.06)] {
+            assert!(p.validate().is_err(), "{p:?}");
         }
     }
 
@@ -1079,7 +1124,7 @@ mod tests {
         .unwrap();
         let p = manifest_precision(temp.path(), &config, "test").unwrap();
         assert_eq!(p.expert_bpw, 20.0 / 6.0);
-        assert_eq!(p.tier, Tier::Mid);
+        assert_eq!(p.tier, Tier::MidLow);
         assert!(manifest_precision(temp.path(), &config, "../test").is_err());
     }
 
@@ -1157,6 +1202,8 @@ mod tests {
                     Tier::Strict
                 } else if bpw < 3.0 {
                     Tier::Low
+                } else if bpw < 4.0 {
+                    Tier::MidLow
                 } else {
                     Tier::Mid
                 }
