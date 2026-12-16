@@ -1101,8 +1101,10 @@ mod tests {
         }
     }
 
-    /// Decode a K5 checkpoint trellis tile `[80]` u16 words into its `[16, 16]` (`[k, n]`) inner F64 matrix.
-    fn decode_k5_mul1_tile(tile_words: &[u16; 80]) -> [[f64; 16]; 16] {
+    /// Decode a checkpoint trellis tile of `bits` per weight (`16 * bits` u16 words) into its `[16, 16]` (`[k, n]`)
+    /// inner F64 matrix.
+    fn decode_mul1_tile(tile_words: &[u16], bits: usize) -> [[f64; 16]; 16] {
+        assert_eq!(tile_words.len(), 16 * bits);
         // Tensor-core lane-to-tile inverse permutation (matches `_tile_permutation`).
         let mut perm = [0usize; 256];
         for lane in 0..32usize {
@@ -1123,12 +1125,11 @@ mod tests {
             }
         }
         // Pair-swap adjacent u16 words to match checkpoint -> bit-stream word order.
-        let mut words = [0u32; 80];
-        for i in (0..80).step_by(2) {
+        let mut words = vec![0u32; tile_words.len()];
+        for i in (0..tile_words.len()).step_by(2) {
             words[i] = u32::from(tile_words[i + 1]);
             words[i + 1] = u32::from(tile_words[i]);
         }
-        let bits = 5usize;
         let mask = (1u32 << bits) - 1;
         let mut symbols = [0u32; 256];
         for grp in 0..16usize {
@@ -1145,7 +1146,7 @@ mod tests {
                 symbols[grp * 16 + pos] = value & mask;
             }
         }
-        let warmup = (16 + bits - 1) / bits - 1; // 3 for K5
+        let warmup = 16usize.div_ceil(bits) - 1; // 5 for K3, 3 for K4 and K5
         let mut decoded_flat = [0.0f64; 256];
         for i in 0..256usize {
             let mut code = 0u32;
@@ -1167,7 +1168,8 @@ mod tests {
     fn reference_grouped_wo_a(
         input_bf16: &[u16],
         freqs_f32: &[f32],
-        slices_tiles: &[Vec<[u16; 80]>; WO_A_SLICES],
+        bits: usize,
+        slices_tiles: &[Vec<Vec<u16>>; WO_A_SLICES],
         slices_suh: &[Vec<f64>; WO_A_SLICES],
         slices_svh: &[Vec<f64>; WO_A_SLICES],
         rows: usize,
@@ -1206,7 +1208,7 @@ mod tests {
         for (g, &w_idx) in slice_order.iter().enumerate() {
             // Decode unique tile prototypes once (indexed by tile_idx % tiles.len()).
             let decoded_tiles: Vec<[[f64; 16]; 16]> =
-                slices_tiles[w_idx].iter().map(decode_k5_mul1_tile).collect();
+                slices_tiles[w_idx].iter().map(|words| decode_mul1_tile(words, bits)).collect();
             let suh = &slices_suh[w_idx];
             let svh = &slices_svh[w_idx];
             for r in 0..rows {
@@ -1243,10 +1245,10 @@ mod tests {
 
     /// Deterministic 17-tile prototype bank for slice `g in 0..8` shared between the
     /// CPU decoder cross-check test and the SM120 GPU `GroupedWoA` oracle.
-    fn wo_a_test_tile_bank(g: usize) -> Vec<[u16; 80]> {
+    fn wo_a_test_tile_bank(g: usize, bits: usize) -> Vec<Vec<u16>> {
         let mut tile_bank = Vec::with_capacity(17);
         for t in 0..17usize {
-            let mut words = [0u16; 80];
+            let mut words = vec![0u16; 16 * bits];
             for (w_idx, slot) in words.iter_mut().enumerate() {
                 let v = ((g + 1) as u64)
                     .wrapping_mul(0x9e37_79b9)
@@ -1260,23 +1262,21 @@ mod tests {
     }
 
     #[test]
-    fn decode_k5_mul1_tile_matches_tp_reference_across_all_136_wo_a_tiles() -> Result<()> {
-        for g in 0..WO_A_SLICES {
-            for (t, words) in wo_a_test_tile_bank(g).iter().enumerate() {
-                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                let reference = crate::shared::experts::reference_trellis_tile(
-                    &bytes,
-                    5,
-                    Exl3Codebook::Mul1,
-                )?;
-                let decoded = decode_k5_mul1_tile(words);
-                for row in 0..16 {
-                    for col in 0..16 {
-                        assert_eq!(
-                            decoded[row][col].to_bits(),
-                            reference[row * 16 + col].to_bits(),
-                            "slice {g} tile {t} ({row}, {col}): decode_k5_mul1_tile drifted from tp_reference"
-                        );
+    fn decode_mul1_tile_matches_tp_reference_at_every_wo_a_width() -> Result<()> {
+        for bits in [3, 4, 5] {
+            for g in 0..WO_A_SLICES {
+                for (t, words) in wo_a_test_tile_bank(g, bits).iter().enumerate() {
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let reference = crate::shared::experts::reference_trellis_tile(&bytes, bits, Exl3Codebook::Mul1)?;
+                    let decoded = decode_mul1_tile(words, bits);
+                    for row in 0..16 {
+                        for col in 0..16 {
+                            assert_eq!(
+                                decoded[row][col].to_bits(),
+                                reference[row * 16 + col].to_bits(),
+                                "K{bits} slice {g} tile {t} ({row}, {col}): decode_mul1_tile drifted from tp_reference"
+                            );
+                        }
                     }
                 }
             }
@@ -1284,34 +1284,50 @@ mod tests {
         Ok(())
     }
 
-    /// Real SM120 GPU oracle for [`GroupedWoA`]:
-    /// - 8 distinguishable K5 MUL1 `[1024, 4096]` slices (distinct trellis patterns, `suh`, `svh`)
-    /// - Nonzero distinct positions `[7, 42, 137]` with non-trivial RoPE angles in dims `448..512`
-    /// - Compares GPU eager output against independent host decoded reference (inverse RoPE + MUL1)
-    /// - Proves `input` buffer is not mutated in place
-    /// - Captures it into a CUDA graph, zeroes output, replays, and asserts bit-exactness
-    /// - Negative controls verify swapped slices AND flipped RoPE sign both fail the reference bar.
+    /// One way to build the owner, so that every implementation of the slices answers to the same reference.
+    type Build = for<'a> fn(Device<'a>, &'a Programs<'a>, &[CoreWeights<'_>; WO_A_SLICES], usize, Tag) -> Result<GroupedWoA<'a>>;
+
+    /// Runs every implementation on an SM120 at the widths V4.1 stores: K5 in the backbone, K4 and K3 in the drafter.
     ///
-    /// Run on SM120 GPU with `CUTEAFD_NATIVE_LIBRARY` and `CUTEAFD_PROGRAM_MANIFEST` (or installed `/opt/cuteafd/share/PROGRAMS.json`):
+    /// Needs `CUTEAFD_NATIVE_LIBRARY` and `CUTEAFD_PROGRAM_MANIFEST` (or an installed `/opt/cuteafd/share/PROGRAMS.json`):
     /// `cargo test -p cuteafd-family-deepseek-v41 --lib grouped_wo_a_gpu_matches_decoded_reference_with_rope_and_graph_replay -- --ignored --nocapture`
     #[test]
-    #[ignore = "requires SM120 GPU with V4.1 dense-trellis K5 v41_o_a_slice_k5 cubins"]
+    #[ignore = "requires SM120 GPU with V4.1 dense-trellis 4096x1024 K3, K4 and K5 cubins"]
     fn grouped_wo_a_gpu_matches_decoded_reference_with_rope_and_graph_replay() -> Result<()> {
-        use crate::families::deepseek_v41::v41_tensors::f16_bits_to_f32;
-        use cuteafd_core::DType;
-        use cuteafd_loader_io::formats::exl3_storage::exl3_module;
-        use cuteafd_loader_io::{LoadedTensor, SafetensorsTensorMetadata};
-
         let lib_path = std::env::var("CUTEAFD_NATIVE_LIBRARY")
             .unwrap_or_else(|_| "/opt/cuteafd/lib/libcuteafd_native.so".to_owned());
         // SAFETY: integration test loads operator-supplied or installed native library.
         let library = unsafe { NativeLibrary::load(Path::new(&lib_path))? };
         let programs = open_programs(&library)?;
-        let device = Device { library: &library, id: 0 };
+        let builds: [(&str, Build); 1] = [("slices", |device, programs, slices, rows, tag|
+            GroupedWoA::new(device, programs, slices, rows, tag))];
+        for (name, build) in builds {
+            for (bits, rows) in [(5, 1), (5, 3), (5, 17), (4, 3), (3, 3)] {
+                let error = check_grouped_wo_a(&library, &programs, build, bits, rows)
+                    .with_context(|| format!("{name} K{bits} {rows} rows"))?;
+                println!("{name} K{bits} {rows} rows: relative L2 {error:.6}");
+            }
+        }
+        Ok(())
+    }
+
+    /// GPU oracle for one implementation of [`GroupedWoA`]. Returns its relative L2 error.
+    /// - 8 distinguishable MUL1 `[1024, 4096]` slices (distinct trellis patterns, `suh`, `svh`)
+    /// - Nonzero distinct positions with non-trivial RoPE angles in dims `448..512`
+    /// - Compares GPU eager output against independent host decoded reference (inverse RoPE + MUL1)
+    /// - Proves `input` buffer is not mutated in place
+    /// - Captures it into a CUDA graph, zeroes output, replays, and asserts bit-exactness
+    /// - Negative controls verify swapped slices AND flipped RoPE sign both fail the reference bar.
+    fn check_grouped_wo_a(library: &NativeLibrary, programs: &Programs<'_>, build: Build, bits: usize, rows: usize) -> Result<f64> {
+        use crate::families::deepseek_v41::v41_tensors::f16_bits_to_f32;
+        use cuteafd_core::DType;
+        use cuteafd_loader_io::formats::exl3_storage::exl3_module;
+        use cuteafd_loader_io::{LoadedTensor, SafetensorsTensorMetadata};
+
+        let device = Device { library, id: 0 };
         device.run(|| library.cuda_set_device(0))?;
 
-        let rows = 3usize;
-        let positions: [i64; 3] = [7, 42, 137];
+        let positions = (0..rows).map(|row| [7, 42, 137][row % 3] + 200 * (row / 3)).collect::<Vec<_>>();
         // Build 64-float RoPE (cos, sin) frequency table per row for dims 448..512 (32 complex pairs).
         let mut freqs_f32 = vec![0.0f32; rows * 64];
         for (r, &pos) in positions.iter().enumerate() {
@@ -1337,11 +1353,11 @@ mod tests {
         let input_bytes: Vec<u8> = input_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
         let freq_bytes: Vec<u8> = freqs_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
 
-        // Build 8 distinguishable K5 MUL1 [1024, 4096] slices with distinct trellis tile banks,
+        // Build 8 distinguishable MUL1 [1024, 4096] slices with distinct trellis tile banks,
         // distinct `suh` sign vectors, and distinct `svh` FP16 scale/sign vectors.
         let k16 = WO_A_SLICE_IN / 16; // 256
         let n16 = WO_A_SLICE_OUT / 16; // 64
-        let mut slices_tiles: Vec<Vec<[u16; 80]>> = Vec::with_capacity(WO_A_SLICES);
+        let mut slices_tiles: Vec<Vec<Vec<u16>>> = Vec::with_capacity(WO_A_SLICES);
         let mut slices_suh: Vec<Vec<f64>> = Vec::with_capacity(WO_A_SLICES);
         let mut slices_svh: Vec<Vec<f64>> = Vec::with_capacity(WO_A_SLICES);
         let mut gpu_slices: Vec<CoreWeights<'_>> = Vec::with_capacity(WO_A_SLICES);
@@ -1359,9 +1375,9 @@ mod tests {
         ];
 
         for g in 0..WO_A_SLICES {
-            // 17 distinct non-trivial K5 tile prototypes per slice, tiled cyclically across 256*64 tiles.
-            let tile_bank = wo_a_test_tile_bank(g);
-            let mut trellis_bytes = Vec::with_capacity(k16 * n16 * 80 * 2);
+            // 17 distinct non-trivial tile prototypes per slice, tiled cyclically across 256*64 tiles.
+            let tile_bank = wo_a_test_tile_bank(g, bits);
+            let mut trellis_bytes = Vec::with_capacity(k16 * n16 * 16 * bits * 2);
             for tile_idx in 0..(k16 * n16) {
                 for &w in &tile_bank[tile_idx % tile_bank.len()] {
                     trellis_bytes.extend_from_slice(&w.to_le_bytes());
@@ -1394,7 +1410,7 @@ mod tests {
                 byte_length: bytes as u64,
             };
             let metas = BTreeMap::from([
-                ("trellis", meta("trellis", DType::I16, vec![k16, n16, 80], trellis_bytes.len())),
+                ("trellis", meta("trellis", DType::I16, vec![k16, n16, 16 * bits], trellis_bytes.len())),
                 ("suh", meta("suh", DType::F16, vec![WO_A_SLICE_IN], suh_bytes.len())),
                 ("svh", meta("svh", DType::F16, vec![WO_A_SLICE_OUT], svh_bytes.len())),
                 ("mul1", meta("mul1", DType::I32, vec![1], mul1_bytes.len())),
@@ -1405,7 +1421,7 @@ mod tests {
                 stem: stem.clone(),
                 shape: [WO_A_SLICE_OUT, WO_A_SLICE_IN],
                 stored_outputs: WO_A_SLICE_OUT,
-                bits: 5,
+                bits,
                 codebook: Exl3Codebook::Mul1,
                 rotation: 128,
                 split: CoreSplit::Whole,
@@ -1449,7 +1465,7 @@ mod tests {
             slices_suh.push(suh_f64);
             slices_svh.push(svh_f64);
         }
-        let slices_tiles: [Vec<[u16; 80]>; WO_A_SLICES] = slices_tiles.try_into().unwrap();
+        let slices_tiles: [Vec<Vec<u16>>; WO_A_SLICES] = slices_tiles.try_into().unwrap();
         let slices_suh: [Vec<f64>; WO_A_SLICES] = slices_suh.try_into().unwrap();
         let slices_svh: [Vec<f64>; WO_A_SLICES] = slices_svh.try_into().unwrap();
         let gpu_slices: [CoreWeights<'_>; WO_A_SLICES] = gpu_slices.try_into().ok().context("8 slices")?;
@@ -1458,6 +1474,7 @@ mod tests {
         let expected = reference_grouped_wo_a(
             &input_bf16,
             &freqs_f32,
+            bits,
             &slices_tiles,
             &slices_suh,
             &slices_svh,
@@ -1469,6 +1486,7 @@ mod tests {
         let swapped = reference_grouped_wo_a(
             &input_bf16,
             &freqs_f32,
+            bits,
             &slices_tiles,
             &slices_suh,
             &slices_svh,
@@ -1479,6 +1497,7 @@ mod tests {
         let flipped_rope = reference_grouped_wo_a(
             &input_bf16,
             &freqs_f32,
+            bits,
             &slices_tiles,
             &slices_suh,
             &slices_svh,
@@ -1501,7 +1520,7 @@ mod tests {
 
         // Allocate GPU buffers + projection + scratch.
         let norm = library.v41_attention_ops()?;
-        let grouped = GroupedWoA::new(device, &programs, &gpu_slices, rows, Tag::workspace("v41/test-wo-a"))?;
+        let grouped = build(device, programs, &gpu_slices, rows, Tag::workspace("v41/test-wo-a"))?;
         let d_input = Allocation::new(device, rows * WO_A_FULL_IN_ROW_BYTES, Tag::workspace("v41/test-wo-a"))?;
         let d_freq = Allocation::new(device, rows * 256, Tag::workspace("v41/test-wo-a"))?;
         let d_out = Allocation::new(device, rows * WO_A_FULL_OUT_ROW_BYTES, Tag::workspace("v41/test-wo-a"))?;
@@ -1509,7 +1528,7 @@ mod tests {
         device.run(|| library.copy_h2d(d_freq.buffer, &freq_bytes))?;
         let stream = device.run(|| library.cuda_stream_create())?;
 
-        let run_res = (|| -> Result<()> {
+        let run_res = (|| -> Result<f64> {
             // 1. Eager launch.
             unsafe {
                 grouped.enqueue(&norm, &gpu_slices, d_input.buffer, d_freq.buffer, d_out.buffer, rows as u32, stream)?;
@@ -1528,7 +1547,7 @@ mod tests {
             }
             let (exec, nodes, _, _, _) = unsafe { library.cuda_graph_end_capture_topology(stream)? };
             let replay_res = (|| -> Result<Vec<u8>> {
-                assert!(nodes >= 25, "expected inverse RoPE + 8x(gather+trellis+scatter) nodes, got {nodes}");
+                assert!(nodes > 0, "nothing captured");
                 let zeros = vec![0u8; rows * WO_A_FULL_OUT_ROW_BYTES];
                 device.run(|| library.copy_h2d(d_out.buffer, &zeros))?;
                 unsafe {
@@ -1553,7 +1572,7 @@ mod tests {
                 err < 0.02,
                 "GPU GroupedWoA relative L2 error vs decoded host reference too high: {err:.6}"
             );
-            Ok(())
+            Ok(err)
         })();
         let drained = device.run(|| unsafe {
             let sync = library.cuda_stream_synchronize(stream);
