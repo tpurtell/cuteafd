@@ -24,8 +24,7 @@ from hermetic_env import minimal_env  # noqa: E402  #846: children never get the
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "examples" / "configs"
 STARTING = re.compile(r"^(?P<model>[a-z0-9.-]+)-(?P<profile>min|max)(?:-(?:fp8|nvfp4)-reply)?\.config$")
-# WIP qualification configs for families without a release card yet (#273, #274):
-# served from ./wip.sh slots only, checked by test_serve_launch_new_families.py.
+# Qualification configs for families without a release card yet (#273, #274), checked by test_serve_launch_new_families.py.
 ML4_QUALIFICATION = {f"mistral-large4-exl3-k4-{size}.config" for size in ("min", "max")}
 NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
                     ("mistral-large4-exl3-k4", "glm53-flash-exl3-k4-mc",
@@ -1068,6 +1067,17 @@ def test_ernie_cards_pin_the_k8_main_cards_and_archive_core_view_study():
         # The split label follows the resolved attention placement, not split-device.
         layout = server["configuration"]["layout"]
         assert "head split" not in layout and ("(layer split)" in layout) == (gpus == 2)
+
+
+def test_every_config_names_the_release_images_of_cuteafd_config() -> None:
+    # build.sh takes the release version from the image tags in cuteafd.config, so that file is
+    # the source and an example must not fall behind it. An example without a pin inherits it.
+    images = ("COORDINATOR_DOCKER_INFERENCE", "SPARK_EXPERT_DOCKER_INFERENCE")
+    release = {image: keys(ROOT / "cuteafd.config")[image] for image in images}
+    assert len({value.rpartition(":")[2] for value in release.values()}) == 1, release
+    stale = {(path.name, image): values[image] for path in sorted(EXAMPLES.glob("*.config"))
+             for values in [keys(path)] for image in images if values.get(image, release[image]) != release[image]}
+    assert not stale
 
 
 @pytest.mark.parametrize("path", starting_configs(), ids=lambda p: p.name)
@@ -2200,7 +2210,7 @@ def test_kimi_k31_k1p5_configs_pin_revisions_and_spark_counts(
     text = path.read_text()
     assert name in QUALIFICATION
     assert not any(token in text.lower() for token in PRIVATE), name
-    assert f"./run.sh --config examples/configs/{name} --wip SLOT --dry-run" in text
+    assert f"./run.sh --config examples/configs/{name} --dry-run" in text
     assert f"({name})" in (EXAMPLES / "README.md").read_text()
     assert f"../../examples/configs/{name}" in (ROOT / "docs/models/kimi_k3.md").read_text()
     release = keys(ROOT / "cuteafd.config")

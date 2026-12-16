@@ -62,7 +62,7 @@ step S5 unifies this default with the other families'.
 
 ## Newly published checkpoints
 
-These pinned recipes need a matching WIP build and have no benchmark cards yet.
+These pinned recipes run on the release images and have no benchmark cards yet.
 Layouts, speculators and image keys match their earlier Core-K6 examples; this
 is not a claim that the restored original core has the same memory or speed.
 `CORE_VIEW=original` is explicit in each config. Mistral is a plain checkpoint;
@@ -81,11 +81,11 @@ checkpoints (#637); `CORE_VIEW=k6-compact` on these MC files gives the K6 core.
 
 ## Families under qualification
 
-These have no release card yet. Use a `./wip.sh` slot containing the path
-under qualification (`--wip SLOT`); the image keys remain the promoted pair
-for consistency, not a support claim. Speculator and placement choices are
-listed per recipe. New families without a release serve command are refused
-outside a matching WIP slot.
+These have no release card yet. The release images serve them, except the
+recipes whose expert package they do not include: Qwen4-35B-A3B MCG-K4, MCG-K2,
+MUL1-K2 and FITQ-K2P5, and Step-5-Preview FP8. Those need a `./wip.sh` slot
+built with the package (`--wip SLOT`). Speculator and placement choices are
+listed per recipe.
 
 | Model · quant | Config | Layout |
 | --- | --- | --- |
