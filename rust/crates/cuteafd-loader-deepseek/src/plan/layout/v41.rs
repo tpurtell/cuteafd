@@ -325,6 +325,14 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         owners_vec.extend(host_facts.owners.clone());
         let mut allowances_vec = reserves.clone();
         allowances_vec.extend(host_facts.estimates.clone());
+        allowances_vec.extend(v41::streams::ServingStreams {
+            gpus: ranks, decode_lanes: u64::from(lanes), prefill_slots: slots as u64, spark_links: spark_ranks > 0,
+            local_experts: !matches!(onboard, Onboard::Layers(0)),
+            draft_lanes: if draft_opt.is_some() { u64::from(lanes).min(shape.concurrency) } else { 0 },
+            vision: candidate_encoders.iter().any(|encoder|
+                matches!(encoder.kind, cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { .. })),
+            host_cache: host_facts.prefix_bytes > 0, expert_usage: options.expert_usage,
+        }.allowances()?);
         let mut prepared = ProductionInput {
             blas: blas.clone(),
             expert_usage: options.expert_usage,

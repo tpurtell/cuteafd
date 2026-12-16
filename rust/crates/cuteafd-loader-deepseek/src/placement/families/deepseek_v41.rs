@@ -4,6 +4,7 @@ use cuteafd_loader_placement::placement::*;
 pub mod admission;
 pub mod owners;
 pub mod resident;
+pub mod streams;
 pub mod weight_layout;
 
 /// Exact expert allocation extents, supplied either by linked native info or

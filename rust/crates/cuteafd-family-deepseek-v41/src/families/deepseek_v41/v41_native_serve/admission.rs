@@ -1345,6 +1345,14 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         owners_vec.extend(host.owners.clone());
         let mut allowances_vec = allowances.clone();
         allowances_vec.extend(host.estimates.clone());
+        let lanes = u64::from(args.resolved_decode_lanes());
+        allowances_vec.extend(families::deepseek_v41::streams::ServingStreams {
+            gpus: ranks, decode_lanes: lanes, prefill_slots: prefill.waves, spark_links: !args.peers.is_empty(),
+            local_experts: !matches!(onboard, Onboard::Layers(0)),
+            draft_lanes: if draft_opt.is_some() { lanes.min(args.concurrency as u64) } else { 0 },
+            vision: local_vision_owner(cuteafd_api::openai::vision_input_enabled(), args.vision_peers.is_some()),
+            host_cache: host.prefix_bytes > 0, expert_usage,
+        }.allowances()?);
         let input = ProductionInput {
             blas: blas.clone(),
             expert_usage,
@@ -2490,8 +2498,9 @@ mod admission_tests {
                     let items = &admitted.placement.items[gpu];
                     let kv = items.iter().filter(|item| item.category == cuteafd_core::memory_layout::Category::Kv).map(|item| item.bytes as usize).sum::<usize>();
                     assert!(kv >= bytes);
-                    // The driver's rounding.
-                    let backing = items.iter().filter(|item| [ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP].iter().any(|group| item.group.starts_with(group)))
+                    // The driver's rounding and stream slabs.
+                    let backing = items.iter().filter(|item| [ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP,
+                        cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::STREAM_SLABS].iter().any(|group| item.group.starts_with(group)))
                         .map(|item| item.bytes as usize).sum::<usize>();
                     let reserve = cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41") as usize
                         + graph_reserves[gpu];

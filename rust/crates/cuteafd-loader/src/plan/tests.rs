@@ -5849,14 +5849,14 @@ fn v41_vision_off_removes_only_the_tower_from_fixed_layout() {
         .filter(|item| item.group.starts_with("cuBLAS handles:")).map(|item| item.bytes).sum::<u64>();
     assert_eq!(handles(&local.devices[0]) - handles(&off.devices[0]), 64 << 20);
     use cuteafd_loader_placement::placement::planner::{independent_backing_slack, ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP};
-    use cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::vision_scratch_requests;
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::{resident::vision_scratch_requests, streams::STREAM_SLABS};
     let group = |device: &cuteafd_core::memory_layout::DeviceLayout, names: &[&str]| device.items.iter()
         .filter(|item| names.iter().any(|name| item.group.starts_with(name))).map(|item| item.bytes).sum::<u64>();
     let tails = |device| group(device, &[ALLOCATION_GRANULARITY_GROUP]);
     assert_eq!(tails(&local.devices[0]) - tails(&off.devices[0]),
         vision_tail + independent_backing_slack(vision_scratch_requests()).unwrap());
     let owned = |device: &cuteafd_core::memory_layout::DeviceLayout|
-        device.used_bytes() - group(device, &[ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP]);
+        device.used_bytes() - group(device, &[ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP, STREAM_SLABS]);
     assert_eq!(owned(&local.devices[0]) - owned(&off.devices[0]), local_tower + vision_b + (64 << 20));
     assert_eq!(auto.pool_tokens, off.pool_tokens);
     assert_eq!(local.pool_tokens, off.pool_tokens);

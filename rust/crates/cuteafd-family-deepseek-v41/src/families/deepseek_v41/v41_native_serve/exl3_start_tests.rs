@@ -353,13 +353,21 @@ fn start_args(quant: V41Exl3Quant, snapshot: &std::path::Path, library: &std::pa
 
 /// Startup admission as both workers call it, for one snapshot and the start its quant is published for.
 fn admit_start(quant: V41Exl3Quant, snapshot: &std::path::Path, dspark: bool) -> Result<admission::Admitted> {
+    admit_start_on(quant, snapshot, dspark, None, if quant.name == "max" { 101_970_345_984 } else { 34_190_917_632 })
+}
+
+/// The same with a fixed pool, on cards of `card` bytes.
+fn admit_start_on(quant: V41Exl3Quant, snapshot: &std::path::Path, dspark: bool, pool: Option<usize>, card: usize) -> Result<admission::Admitted> {
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     let root = library.artifact_root().to_owned();
     let args = start_args(quant, snapshot, &root.join("libcuteafd_native.so"), dspark)?;
+    let args = match pool {
+        Some(tokens) => crate::cli::NativeServeArgs { pool_tokens: Some(tokens as u64), max_context_tokens: 32768, ..args },
+        None => args,
+    };
     let ranks = args.rtx_gpus as usize;
     // The cards' own sizes; the launcher resolves the weight budget to the same.
-    let card = if ranks == 1 { 34_190_917_632 } else { 101_970_345_984 };
     for gpu in 0..ranks { fixture.configure_memory(&library, gpu as i32, card)?; }
     let mut catalog = super::open_catalog(&args)?;
     cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog,
@@ -394,6 +402,34 @@ fn exl3_starts_pass_admission() -> Result<()> {
         }
     }
     assert!(refused.is_empty(), "{}", refused.join("\n"));
+    Ok(())
+}
+
+/// Job 22263: MAX with the drafter and a fixed pool of 262,144 tokens passed the plan, loaded, and then missed
+/// 16 MiB on RTX 0, because the plan knew neither the driver's rounding nor its stream slabs.
+#[test]
+fn a_fixed_pool_short_of_the_driver_s_backing_is_refused_before_loading() -> Result<()> {
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::STREAM_SLABS;
+    use cuteafd_loader_placement::placement::planner::{Location, Refusal};
+    const POOL: usize = 262_144;
+    let home = tempfile::tempdir()?;
+    let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
+    let admitted = admit_start_on(V41_EXL3_MAX, &snapshot, true, Some(POOL), 101_970_345_984)?;
+    let facts = &admitted.solved.facts;
+    let tightest = |budget: &str| admitted.solved.phases.iter().filter(|row| row.budget == budget)
+        .map(|row| row.available - row.owned - row.opaque).min().unwrap();
+    let spare = tightest("rtx0").min(tightest("rtx1"));
+    let backing = (0..2).map(|gpu| {
+        let here = Location::coordinator(gpu);
+        facts.allocation_granularity.iter().filter(|tail| tail.location == here).map(|tail| tail.bytes().unwrap()).sum::<u64>()
+            + facts.allowances.iter().filter(|owner| owner.location == here && owner.source.starts_with(STREAM_SLABS))
+                .map(|owner| owner.bytes).sum::<u64>()
+    }).min().unwrap();
+    assert!(backing > 16 << 20, "{backing}");
+    let card = 101_970_345_984 - spare as usize;
+    assert_eq!(admit_start_on(V41_EXL3_MAX, &snapshot, true, Some(POOL), card)?.placement.pool_tokens, POOL as u64);
+    let refused = admit_start_on(V41_EXL3_MAX, &snapshot, true, Some(POOL), card - (16 << 20)).err().context("16 MiB short")?;
+    assert!(refused.chain().any(|cause| matches!(cause.downcast_ref::<Refusal>(), Some(Refusal::Capacity { .. }))), "{refused:#}");
     Ok(())
 }
 

@@ -622,7 +622,8 @@ pub fn adopt_measured(
 fn install_measurements(facts: &mut Facts, measured: &[MeasuredOccupancy]) {
     facts.allocations.retain(|a| !a.id.starts_with("v41.measured."));
     // The measured backing rounds the live small requests and the cache's own together.
-    facts.allowances.retain(|a| !a.source.starts_with(SUB_MIB_POOL_GROUP));
+    // Its unattributed part holds the driver's stream slabs.
+    facts.allowances.retain(|a| !a.source.starts_with(SUB_MIB_POOL_GROUP) && !a.source.starts_with(super::streams::STREAM_SLABS));
     facts.allocation_granularity.retain(|a| !a.id.starts_with(KV_OWNERS));
     // Zero is a measurement too: an owner with no bytes is not a charge.
     for occupant in measured {
