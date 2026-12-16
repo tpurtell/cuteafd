@@ -12,7 +12,11 @@ pub const DEFAULT_POOL_TOKENS: u64 = 2 * 1_048_576;
 /// `packed`, the exact 12-bit copy of the BF16 head (`cuteafd_core::packed_head`):
 /// target logits read it exactly, dSpark its coarse plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fp8Head { Off, Draft, All, Packed }
+pub enum Fp8Head {
+    Off, Draft, All, Packed,
+    /// The checkpoint's own EXL3 module, for both; the setting does not apply.
+    Exl3,
+}
 
 /// Vocabulary rows are hidden_size (5120) wide.
 const HEAD_WIDTH: u64 = 5120;
@@ -31,13 +35,18 @@ impl Fp8Head {
         Self::parse(&std::env::var("CUTEAFD_V41_FP8_HEAD").unwrap_or_default())
     }
 
+    /// The mode `catalog`'s vocabulary runs in: an EXL3 head as stored, else the configured copy.
+    pub fn for_catalog(catalog: &cuteafd_loader_placement::OfficialV41Catalog) -> Self {
+        if catalog.exl3_core().contains_key("head") { Self::Exl3 } else { Self::configured() }
+    }
+
     /// Resolved setting shared by planner, execution and benchmark provenance.
     pub fn setting(self) -> &'static str {
-        match self { Self::Off => "off", Self::Draft => "draft", Self::All => "all", Self::Packed => "packed" }
+        match self { Self::Off => "off", Self::Draft => "draft", Self::All => "all", Self::Packed => "packed", Self::Exl3 => "exl3" }
     }
 
     /// Target logits project through a resident copy (and its scratch), not BF16.
-    pub fn target(self) -> bool { matches!(self, Self::All | Self::Packed) }
+    pub fn target(self) -> bool { matches!(self, Self::All | Self::Packed | Self::Exl3) }
     /// dSpark projects through a resident copy.
     pub fn draft(self) -> bool { self != Self::Off }
 
@@ -54,7 +63,7 @@ impl Fp8Head {
     /// Peak while packing: the BF16 source and the copy's destination.
     pub fn load_bytes(self, source: u64) -> u64 {
         source + match self {
-            Self::Off => 0,
+            Self::Off | Self::Exl3 => 0,
             Self::Draft | Self::All => Self::packed_bytes(source),
             Self::Packed => Self::packed12_bytes(source),
         }
@@ -63,6 +72,7 @@ impl Fp8Head {
     pub fn resident(self, source: u64) -> (u64, &'static str) {
         match self {
             Self::Off => (source, "bf16"),
+            Self::Exl3 => (source, "exl3"),
             Self::Draft => (self.load_bytes(source), "bf16+fp8-row128"),
             Self::All => (Self::packed_bytes(source), "fp8-row128"),
             Self::Packed => (Self::packed12_bytes(source), "bf16-packed12"),
@@ -111,17 +121,55 @@ pub fn resident_weights(checkpoint: &Checkpoint, ranks: usize, dspark: bool)
 pub fn resident_headers<'a>(config: &serde_json::Value,
     tensors: impl IntoIterator<Item = &'a cuteafd_loader_io::SafetensorsTensorMetadata>,
     ranks: usize, dspark: bool) -> Option<Vec<Vec<Item>>> {
-    resident_inventory(config, tensors, ranks, dspark, true)
+    resident_inventory(config, tensors, &Default::default(), None, ranks, dspark, true)
+}
+
+/// [`resident_headers`] of an opened checkpoint, in the storage it runs: EXL3 modules and routed
+/// draft experts included.
+pub fn catalog_weights(catalog: &cuteafd_loader_placement::OfficialV41Catalog, config: &serde_json::Value,
+    ranks: usize, dspark: bool) -> anyhow::Result<Vec<Vec<Item>>> {
+    catalog_inventory(catalog, config, ranks, dspark, true)
+}
+
+/// [`drafter_weights`] of an opened checkpoint.
+pub fn catalog_drafter_weights(catalog: &cuteafd_loader_placement::OfficialV41Catalog, config: &serde_json::Value,
+    ranks: usize) -> anyhow::Result<Vec<Vec<Item>>> {
+    catalog_inventory(catalog, config, ranks, true, false)
+}
+
+fn catalog_inventory(catalog: &cuteafd_loader_placement::OfficialV41Catalog, config: &serde_json::Value,
+    ranks: usize, dspark: bool, target: bool) -> anyhow::Result<Vec<Vec<Item>>> {
+    use anyhow::Context;
+    let draft_experts = match catalog.exl3() {
+        Some(_) if dspark => Some(exl3_draft_expert_bytes(catalog, 1, 0)?),
+        _ => None,
+    };
+    resident_inventory(config, catalog.tensors().iter().map(|tensor| &tensor.metadata), catalog.exl3_core(),
+        draft_experts, ranks, dspark, target).context("unsupported V4.1 residency: check tensor formats and geometry")
+}
+
+/// Device bytes of the three drafter stages' EXL3 experts on `rank` of `world`.
+pub fn exl3_draft_expert_bytes(catalog: &cuteafd_loader_placement::OfficialV41Catalog, world: usize, rank: usize)
+    -> anyhow::Result<u64> {
+    use anyhow::Context;
+    let exl3 = catalog.exl3().context("the drafter's routed experts are not EXL3")?;
+    (0..catalog.routed_experts().draft_stages).try_fold(0u64, |sum, stage| {
+        let arena = exl3.residency(cuteafd_loader_placement::V41Exl3Layer::Dspark(stage), world, rank)?.device_arena_layout()?.1;
+        sum.checked_add(arena as u64).context("EXL3 drafter experts overflow")
+    })
 }
 
 /// Only the drafter's own checkpoint allocations; borrowed target owners are excluded.
 pub fn drafter_weights(checkpoint: &Checkpoint, ranks: usize) -> Option<Vec<Vec<Item>>> {
-    resident_inventory(&checkpoint.config, checkpoint.tensors.iter().map(|tensor| &tensor.meta), ranks, true, false)
+    resident_inventory(&checkpoint.config, checkpoint.tensors.iter().map(|tensor| &tensor.meta), &Default::default(), None, ranks, true, false)
 }
 
 fn resident_inventory<'a>(config: &serde_json::Value,
     tensors: impl IntoIterator<Item = &'a cuteafd_loader_io::SafetensorsTensorMetadata>,
+    core: &super::weight_layout::CoreModules, exl3_draft_experts: Option<u64>,
     ranks: usize, dspark: bool, target: bool) -> Option<Vec<Vec<Item>>> {
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::{core_layout, resident_bytes, resident_dtype};
+    let stem = |name: &'a str| cuteafd_loader_placement::plan::format::split_stem(name).0;
     let config = config.get("text_config").unwrap_or(config);
     let tensors = tensors.into_iter().collect::<Vec<_>>();
     if ![1, 2].contains(&ranks) || config["num_hidden_layers"].as_u64() != Some(40)
@@ -130,7 +178,9 @@ fn resident_inventory<'a>(config: &serde_json::Value,
             let name = &t.name;
             let backbone_expert = name.starts_with("layers.") && name.contains(".ffn.experts.")
                 || name.starts_with("model.layers.") && name.contains(".mlp.experts.");
-            !backbone_expert && (dspark || !name.starts_with("mtp."))
+            !backbone_expert && !core.contains_key(stem(name))
+                && !(exl3_draft_experts.is_some() && name.starts_with("mtp.") && name.contains(".ffn.experts."))
+                && (dspark || !name.starts_with("mtp."))
                 && !name.contains(".engram.embed.")
                 && (name.ends_with("weight_scale_2") || name.contains(".qweight") || name.ends_with(".trellis"))
         }) {
@@ -140,7 +190,7 @@ fn resident_inventory<'a>(config: &serde_json::Value,
     // The dense dSpark arena's inter-view alignment, from the same header
     // recipe the serving loader allocates; charged once beside its payload.
     let draft_padding = if dspark && tensors.iter().any(|t| t.name.starts_with("mtp.") && !t.name.contains(".ffn.experts.")) {
-        super::weight_layout::draft_layout_from_headers(tensors.iter().copied()).ok()?.padding_bytes() as u64
+        super::weight_layout::draft_layout_from_headers(tensors.iter().copied(), core).ok()?.padding_bytes() as u64
     } else { 0 };
     let head_mode = Fp8Head::configured();
     let mut totals: Vec<BTreeMap<(Category, String, String), u64>> = vec![BTreeMap::new(); ranks];
@@ -150,8 +200,21 @@ fn resident_inventory<'a>(config: &serde_json::Value,
     let mut draft_experts = false;
     for tensor in tensors {
         let name = tensor.name.as_str();
-        let mut bytes = tensor.byte_length;
-        let format = format!("{:?}", tensor.dtype).to_ascii_lowercase();
+        let mut bytes = resident_bytes(tensor);
+        let mut format = format!("{:?}", resident_dtype(tensor)).to_ascii_lowercase();
+        let module = core.get(stem(name));
+        if let Some(module) = module {
+            // One entry per module, at its payload: the vectors join it, the marker stays on the host.
+            if !name.ends_with(".trellis") { continue; }
+            bytes = module.resident_bytes(1).ok()?;
+            format = format!("exl3-k{}", module.width());
+            if stem(name) == "head" && target {
+                for rank in 0..ranks {
+                    add(rank, Category::Weights, "lm_head", &format, core_layout(module, rank, ranks).ok()?.bytes as u64);
+                }
+                continue;
+            }
+        }
         if name.starts_with("mtp.") {
             if !dspark { continue; }
             if name.contains(".ffn.experts.") { draft_experts = true; continue; }
@@ -200,10 +263,17 @@ fn resident_inventory<'a>(config: &serde_json::Value,
             // Shared TP2 copies retain the packed scales only; checkpoint
             // scale tensors are transient. Three FP8 matrices per rank.
             if name.ends_with(".scale") { continue; }
-            for rank in 0..2 { add(rank, category, group, &format, bytes / 2); }
+            for rank in 0..2 {
+                add(rank, category, group, &format, match module {
+                    Some(module) => core_layout(module, rank, 2).ok()?.bytes as u64,
+                    None => bytes / 2,
+                });
+            }
         } else { add(if ranks == 2 && layer >= 20 { 1 } else { 0 }, category, group, &format, bytes); }
     }
-    if draft_experts {
+    if let Some(bytes) = exl3_draft_experts.filter(|_| draft_experts) {
+        add(decoder, Category::Drafter, "dspark-experts", "exl3-packed", bytes);
+    } else if draft_experts {
         let experts = config["dspark_n_routed_experts"].as_u64()?;
         let intermediate = config["moe_intermediate_size"].as_u64()?;
         add(decoder, Category::Drafter, "dspark-experts", "mxfp4-packed", 3 * native_expert_bytes(experts, 5120, intermediate));
@@ -393,7 +463,7 @@ mod tests {
         for ranks in [1, 2] {
             let owned = drafter_weights(&checkpoint(combined.clone()), ranks).unwrap();
             assert_eq!(owned, drafter_weights(&checkpoint(draft.clone()), ranks).unwrap());
-            let layout = super::super::weight_layout::draft_layout_from_headers(draft.iter().map(|t| &t.meta)).unwrap();
+            let layout = super::super::weight_layout::draft_layout_from_headers(draft.iter().map(|t| &t.meta), &Default::default()).unwrap();
             assert_eq!(owned[ranks - 1].iter().map(|i| i.bytes).sum::<u64>(), layout.bytes() as u64);
             assert_eq!(layout.payload_bytes(), 3200 + 100 + 3200 + 20);
             assert!(owned[..ranks - 1].iter().all(Vec::is_empty));
@@ -414,7 +484,7 @@ mod tests {
             tensor("mtp.0.attn.wq_a.scale", DType::F32, &[2, 2], 16),
             tensor("mtp.0.norm.weight", DType::Bf16, &[37], 74),
         ];
-        let layout = super::super::weight_layout::draft_layout_from_headers(draft.iter().map(|t| &t.meta)).unwrap();
+        let layout = super::super::weight_layout::draft_layout_from_headers(draft.iter().map(|t| &t.meta), &Default::default()).unwrap();
         assert!(layout.padding_bytes() > 0, "fixture must exercise alignment padding");
         for ranks in [1, 2] {
             let owned = drafter_weights(&checkpoint(draft.clone()), ranks).unwrap();
@@ -518,10 +588,10 @@ mod tests {
             assert_eq!(mode.target(), matches!(mode, Fp8Head::All | Fp8Head::Packed));
             assert_eq!(mode.draft(), mode != Fp8Head::Off);
             assert_eq!(mode.load_bytes(source), source + match mode {
-                Fp8Head::Off => 0, Fp8Head::Draft | Fp8Head::All => packed, Fp8Head::Packed => packed12,
+                Fp8Head::Off | Fp8Head::Exl3 => 0, Fp8Head::Draft | Fp8Head::All => packed, Fp8Head::Packed => packed12,
             });
             assert_eq!(mode.resident(source).0, match mode {
-                Fp8Head::Off => source, Fp8Head::Draft => source + packed, Fp8Head::All => packed,
+                Fp8Head::Off | Fp8Head::Exl3 => source, Fp8Head::Draft => source + packed, Fp8Head::All => packed,
                 Fp8Head::Packed => packed12,
             });
         }

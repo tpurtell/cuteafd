@@ -154,6 +154,14 @@ pub fn graph_allowance(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, d
     })
 }
 
+/// [`graph_allowance`] is a census of FP8 graphs. An EXL3 layer captures more launches (`wo_a` 41 instead of 2).
+pub fn unmeasured_exl3_graphs(catalog: &cuteafd_loader_placement::OfficialV41Catalog, ranks: usize,
+    decode_graphs: bool) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
+    (decode_graphs && !catalog.exl3_core().is_empty()).then(|| cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+        "graph_reserve", "deepseek_v41", format!("{ranks}xRTX EXL3"),
+        "the decode graph reserve was measured on the FP8 checkpoint; EXL3 graphs are larger and not measured yet"))
+}
+
 /// Component identities used by calibrated/offline reconciliation. Live startup
 /// represents the entire pre-weight base as one protected sampled allowance.
 pub const CONTEXT_OWNER: &str = "CUDA context";

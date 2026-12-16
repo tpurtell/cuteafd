@@ -324,7 +324,9 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     let fitq = (format == "exl3-k46-fitq" && matches!(family, "glmf" | "qwen4moe"))
         || (family == "qwen4moe" && matches!(format, "exl3-k23-fitq" | "exl3-k23q3-fitq" | "exl3-k23q2-fitq"));
     let exl3_tiers = format.strip_prefix("exl3-k").map(|rest| rest.strip_suffix("-mul1").unwrap_or(rest));
-    let exl3 = fitq || exl3_tiers.is_some_and(|bits| (1..=2).contains(&bits.len())
+    // DeepSeek V4.1's half-rate MUL1 experts: K2.5 and K3 in one package (#887).
+    let half_rate = family == "v41" && format == "exl3-k2p53-mul1";
+    let exl3 = fitq || half_rate || exl3_tiers.is_some_and(|bits| (1..=2).contains(&bits.len())
         && bits.bytes().all(|bit| (b'2'..=b'6').contains(&bit))
         && (bits.len() == 1 || bits.as_bytes()[0] != bits.as_bytes()[1]))
         && (matches!(family, "dsv4p" | "glm" | "glmf" | "qwen4" | "kimik3" | "step5" | "muse" | "ml4" | "inkling2")

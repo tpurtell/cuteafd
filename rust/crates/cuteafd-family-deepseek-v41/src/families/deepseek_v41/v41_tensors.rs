@@ -330,7 +330,8 @@ pub unsafe fn project_target_vocabulary(library: &NativeLibrary,
 /// whether it reads a packed head's coarse plane (the drafter does).
 fn copy_site(mode: Fp8Head, site: Fp8Head) -> Option<bool> {
     let enabled = match mode {
-        Fp8Head::Off => false,
+        // An EXL3 head projects itself, through no copy.
+        Fp8Head::Off | Fp8Head::Exl3 => false,
         Fp8Head::Draft => site == Fp8Head::Draft,
         Fp8Head::All | Fp8Head::Packed => true,
     };

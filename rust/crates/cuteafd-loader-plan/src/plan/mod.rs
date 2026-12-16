@@ -368,6 +368,9 @@ impl PlannedEngramPlacement {
 pub struct PlanReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_admission: Option<StartupAdmission>,
+    /// The checkpoint that supplies tensors the planned one does not store (V4.1 Engram tables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<cuteafd_loader_placement::plan::checkpoint::CompanionSource>,
     #[serde(skip)]
     hybrid_codec: Option<cuteafd_loader_placement::plan::checkpoint::Exlr8Codec>,
     #[serde(skip)]
@@ -1026,7 +1029,9 @@ impl PlanInput {
         families: &'static [&'static dyn Family],
     ) -> anyhow::Result<Self> {
         let start = Instant::now();
-        let (checkpoint, validation) = Checkpoint::open_view_with_header_validation(view)?;
+        // A V4.1 EXL3 checkpoint plans with its Engram source; a caller that resolved one attached it.
+        let view = cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::with_engram_source(view.clone(), None)?;
+        let (checkpoint, validation) = Checkpoint::open_view_with_header_validation(&view)?;
         Ok(Self { checkpoint, families, header_validation: Some(validation), catalog: OnceLock::new(), manifests: ManifestCache::default(),
             open_time: start.elapsed(), open_reported: AtomicBool::new(false), phases: PhaseCounters::default(),
             native_spark_headers: OnceLock::new(), module_numerics: OnceLock::new(),
@@ -1283,6 +1288,7 @@ pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<
     let checkpoint = input.checkpoint();
     Ok(PlanReport {
         startup_admission: None,
+        companion: checkpoint.view.as_ref().and_then(|view| view.companion()).map(|companion| companion.report()),
         hybrid_codec: checkpoint.view.as_ref().and_then(|view| view.hybrid_codec()),
         pmul_roles: None,
         pmul_artifact_bytes: BTreeMap::new(),
@@ -2268,6 +2274,9 @@ pub fn render(report: &PlanReport) -> String {
             encoder.reason, encoder.weights, encoder.scratch, arch, encoder.shortfall);
     }
     let _ = writeln!(out, "snapshot   {}", report.snapshot);
+    if let Some(companion) = &report.companion {
+        let _ = writeln!(out, "companion  {}: {}", companion.source, companion.tensors.join(", "));
+    }
     let _ = writeln!(out, "arch       {}", report.architectures.join(", "));
     if let Some(activations) = report.exlr8_prefill_activations {
         let _ = writeln!(out, "exlr8      prefill activations {activations}{}", match activations {

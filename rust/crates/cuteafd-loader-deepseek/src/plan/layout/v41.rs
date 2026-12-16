@@ -81,8 +81,10 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let fp8: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("V41_FP8_AOT.json"))
         .context("missing V4.1 native FP8 allocation manifest")?)?;
     let sms = options.coordinator_sms(0);
-    let programs = v41::owners::NativePrograms::new(&fp8, sms)?;
-    let mode = Fp8Head::configured();
+    let catalog = input.expert_catalog()?;
+    let exl3 = catalog.exl3().is_some();
+    let programs = v41::owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), dspark)?;
+    let mode = Fp8Head::for_catalog(catalog);
     let window_batch = ranks == 1 && std::env::var("CUTEAFD_WINDOW_BATCH").map_or(true, |v| v != "0");
     // The prefill slots, one storage set over their units; the resolved
     // decode lanes (one or two) at decode width.
@@ -93,8 +95,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let span = slots as u64 * rows;
     let target = programs.target(decode_rows, lanes, span, rows, ranks, slots,
         shape.concurrency, mode, window_batch)?;
-    let weights = resident_weights(checkpoint, ranks, false)
-        .context("unsupported V4.1 native backbone residency: check non-expert tensor formats and geometry")?;
+    let weights = catalog_weights(catalog, &checkpoint.config, ranks, false)?;
     let mut devices = options.rtx_bytes.iter().enumerate().map(|(rank, &bytes)| DeviceLayout {
         kind: DeviceKind::Rtx, index: rank as u32, capacity_bytes: bytes, worker_budget_bytes: 0,
         items: weights[rank].clone(), kv_tokens: 0,
@@ -113,7 +114,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     // query/output projections, the only configuration the planner models.
     let gpu_embedding = devices[0].items.iter().any(|item| item.category == Category::Embedding);
     let target_layout = v41::weight_layout::TargetLayout::from_headers(
-        checkpoint.tensors.iter().map(|tensor| &tensor.meta),
+        catalog.tensors().iter().map(|tensor| &tensor.metadata), catalog.exl3_core(),
         (ranks == 2).then(|| std::array::from_fn(|layer| usize::from(layer >= 20))),
         gpu_embedding, mode, false, false)?;
     for device in &mut devices { device.items.retain(|item| !v41::owners::is_arena_weight(item)); }
@@ -135,21 +136,41 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             options.drafter_bytes, Basis::Exact).with_resident_weights(ResidentWeights(options.drafter_bytes)));
     }
     let owners = v41::owners::TargetOwners::new(fixed, target, ranks, transport, marks)?;
-    let catalog = input.expert_catalog()?;
     let (experts, workspace) = v41::expert_inventory(catalog, manifest, rows, ranks, sms, slots, span,
         decode_rows, lanes)?;
-    let draft = if dspark {
-        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("V41_EXPERT_AOT.json"))
-            .context("missing V4.1 dSpark coordinator allocation manifest")?)?;
-        let resident = drafter_weights(checkpoint, ranks).context("unsupported V4.1 dSpark resident format")?;
+    let draft = dspark.then(|| -> Result<DraftInventory> {
+        let resident = catalog_drafter_weights(catalog, &checkpoint.config, ranks)?;
         let bytes = resident.iter().flatten().try_fold(0u64, |sum, owner|
             sum.checked_add(owner.bytes).context("V4.1 draft weight budget overflow"))?;
-        let staging = catalog.expert_staging(cuteafd_loader_placement::V41ExpertSelection::Dspark { stage: 0, expert: 0 })?.staging_bytes() as u64;
         // The drafter always loads its full native block; DRAFT_LENGTH only caps what is verified.
         let width = cuteafd_core::MAX_DSPARK_PROPOSALS as u64;
-        let dense = v41::weight_layout::draft_layout_from_headers(checkpoint.tensors.iter().map(|tensor| &tensor.meta))?;
+        let dense = v41::weight_layout::draft_layout(catalog)?;
         let draft_marks = v41::resident::draft_prefix_arena_bytes(marks)?;
-        let mut draft = DraftInventory { resident: bytes, runtime: programs.dspark(&manifest, rows, decode_rows, shape.concurrency, u64::from(lanes), width, ranks,
+        let requests = shape.concurrency;
+        if exl3 {
+            // Their own package sizes the experts; they load through registered host pages, with no
+            // device staging.
+            let capacity = v41::owners::draft_capacity(requests, u64::from(lanes), width)?;
+            let arenas = v41::exl3_draft_arenas(catalog, manifest, capacity, options.tp2_dspark_experts)?;
+            let whole = exl3_draft_expert_bytes(catalog, 1, 0)?;
+            let mut draft = DraftInventory { resident: bytes, marks: draft_marks, dense: Some(dense),
+                loading_experts: [whole, 0], loader_peak: [bytes, 0], ..Default::default() };
+            if options.tp2_dspark_experts {
+                draft.runtime = programs.dspark_tp2_over(arenas, rows, decode_rows, requests, u64::from(lanes), width, mode)?;
+                let [peer, home] = [exl3_draft_expert_bytes(catalog, 2, 0)?, exl3_draft_expert_bytes(catalog, 2, 1)?];
+                draft.resident = bytes.checked_sub(whole).context("V4.1 draft resident underflow")? + home;
+                draft.peer_half = peer;
+                draft.loading_experts = [home, peer];
+                draft.loader_peak = [draft.resident, peer];
+            } else {
+                draft.runtime = programs.dspark_over(arenas.whole, rows, decode_rows, requests, u64::from(lanes), width, ranks, mode)?;
+            }
+            return Ok(draft);
+        }
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("V41_EXPERT_AOT.json"))
+            .context("missing V4.1 dSpark coordinator allocation manifest")?)?;
+        let staging = catalog.expert_staging(cuteafd_loader_placement::V41ExpertSelection::Dspark { stage: 0, expert: 0 })?.staging_bytes() as u64;
+        let mut draft = DraftInventory { resident: bytes, runtime: programs.dspark(&manifest, rows, decode_rows, requests, u64::from(lanes), width, ranks,
             mode)?, marks: draft_marks,
             staging: [staging, 0], loading_experts: [3 * native_expert_bytes(128, 5120, 2304), 0],
             loader_peak: [bytes, 0], dense: Some(dense), ..Default::default() };
@@ -171,8 +192,8 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             draft.loading_experts = [resident; 2];
             draft.loader_peak = [draft.resident.max(resident + staging), resident + peer_staging];
         }
-        Some(draft)
-    } else { None };
+        Ok(draft)
+    }).transpose()?;
     let mut facts = cuteafd_loader_placement::placement::PoolFacts::new(cuteafd_loader_placement::placement::planner::Context::resolve(shape.context_tokens,
             (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, 512);
     let geometry = crate::serving_capacity::deepseek_v41_cache_geometry(&checkpoint.config, ranks)?;
@@ -193,7 +214,11 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let mut physical = owners.fixed.iter().map(Owner::from_demand).collect::<Vec<_>>();
     let mut reserves = Vec::new();
     let draft_rows = dspark.then(|| v41::owners::draft_rows(shape.concurrency, u64::from(lanes)));
-    let modules = programs.modules(decode_rows, rows, ranks, draft_rows)?;
+    let package: Option<serde_json::Value> = if exl3 {
+        let bytes = std::fs::read(manifest).with_context(|| format!("reading the program manifest {}", manifest.display()))?;
+        Some(serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", manifest.display()))?)
+    } else { None };
+    let modules = programs.modules(decode_rows, rows, ranks, draft_rows, package.as_ref())?;
     let mut cards = Vec::with_capacity(ranks);
     for (gpu, &total) in options.rtx_bytes.iter().enumerate() {
         let arch = ArchContext::coordinator(total, None);
@@ -241,6 +266,9 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let engram_warm = options.engram_warm;
     let preload_cap = report.mapped_placement.cap_bytes;
     let preload_budget = Some(report.mapped_placement.host_budget_bytes);
+    if engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && exl3 {
+        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::SPARK_ENGRAM_UNSUPPORTED);
+    }
     if engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && engram_warm {
         anyhow::bail!("ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on");
     }
@@ -522,6 +550,10 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         report.unqualified_work_warnings.push(warning.clone());
     }
     report.engram_placement = Some(planned_engram);
+    if let Some(warning) = admission::unmeasured_exl3_graphs(catalog, ranks, options.decode_graphs) {
+        notes.push(warning.format());
+        report.unqualified_work_warnings.push(warning);
+    }
     report.spark_remote_arena_plan = host_facts.spark_remote_arena_plan.clone();
     report.spark_leftover_bytes = (!spark_leftovers.is_empty()).then_some(spark_leftovers);
     report.host_ledger = Some(admitted.host_ledger(host_facts.prefix_bytes)?);

@@ -5859,7 +5859,7 @@ fn v41_vision_off_removes_only_the_tower_from_fixed_layout() {
     assert!(!gpu.devices[0].by_category().contains_key(&Category::Embedding));
     let embedding = component(&input.plan(&options).unwrap(), Component::Embedding).bytes;
     let target = |embedding| cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::TargetLayout::from_headers(
-        checkpoint.tensors.iter().map(|tensor| &tensor.meta), None, embedding,
+        checkpoint.tensors.iter().map(|tensor| &tensor.meta), &Default::default(), None, embedding,
         cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::Fp8Head::configured(), false, false).unwrap();
     let host_target = target(false);
     let gpu_target = target(true);
@@ -6136,15 +6136,110 @@ fn v41_two_rtx_prefill_runs_three_units_and_pins_still_override() {
     }
 }
 
+fn v41_exl3_workspaces(dir: &std::path::Path) -> std::path::PathBuf {
+    let manifest = write_v41_workspaces(dir);
+    write_v41_exl3_packages(&manifest, &V41_EXL3_PACKAGES);
+    manifest
+}
+
+/// Two 96 GiB RTX and no Spark: the embedding in host memory and 2048-row prefill leave room for a pool.
+fn v41_exl3_two_rtx(manifest: &std::path::Path) -> PlanOptions {
+    let mut options = wave_plan_options(manifest.parent().unwrap().parent().unwrap(), 0);
+    options.vision = MediaMode::Rtx(None);
+    options.coordinator_budget_bytes = 96 << 30;
+    let layout = options.layout.as_mut().unwrap();
+    layout.rtx_bytes = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2];
+    layout.workspace_manifest = Some(manifest.to_owned());
+    (layout.native_mtp_layers, layout.tp2_dspark_experts) = (3, true);
+    (layout.host_embedding, layout.prefill_rows) = (true, 2048);
+    options
+}
+
 #[test]
-fn v41_exl3_is_unsupported_without_a_loader_crash() {
-    let dir = tempfile::tempdir().unwrap();
-    write_v41_exl3_snapshot(dir.path(), 3);
-    let report = plan(dir.path(), &sparks(4)).unwrap();
-    assert!(!report.executable());
-    assert!(render(&report).contains("unsupported: EXL3 for DeepSeek V4/V4.1 Flash"), "{}", render(&report));
-    assert!(cuteafd_loader_placement::read_official_v41_catalog(dir.path()).unwrap_err().to_string()
-        .contains("unsupported: EXL3 for DeepSeek V4/V4.1 Flash"));
+fn v41_exl3_plans_two_rtx_with_vision_and_split_drafter() {
+    use cuteafd_core::memory_layout::Category;
+    let home = tempfile::tempdir().unwrap();
+    let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
+    let input = crate::plan::open(&snapshot).unwrap();
+    let manifest = v41_exl3_workspaces(home.path());
+    let mut options = v41_exl3_two_rtx(&manifest);
+    let report = input.plan(&options).unwrap();
+    let text = render(&report);
+    assert!(report.executable(), "{text}");
+    let companion = report.companion.as_ref().unwrap();
+    assert_eq!((companion.model_id.as_deref(), companion.revision.as_deref()),
+        (Some(cuteafd_core::launch_settings::V41_ENGRAM), Some(cuteafd_core::launch_settings::V41_ENGRAM_REVISION)));
+    assert!(text.contains(&format!("companion  {}: layers.1.engram.embed.scale", companion.source)), "{text}");
+    assert_eq!(companion.tensors.len(), 8);
+    let unmeasured = |report: &PlanReport| report.unqualified_work_warnings.iter().filter(|w| w.area == "graph_reserve").count();
+    assert_eq!(unmeasured(&report), 1);
+    assert!(report.memory_layout.as_ref().unwrap().notes.iter().any(|note|
+        note.starts_with("[UNQUALIFIED_WORK] area=graph_reserve family=deepseek_v41 cell=2xRTX EXL3")));
+    options.layout.as_mut().unwrap().decode_graphs = false;
+    assert_eq!(unmeasured(&input.plan(&options).unwrap()), 0, "no graphs, no reserve to measure");
+    options.layout.as_mut().unwrap().decode_graphs = true;
+
+    // The whole package set, independently of the planner's arenas: payloads halve across the cards, rotation
+    // vectors and page rounding add less than two percent.
+    let devices = &report.memory_layout.as_ref().unwrap().devices;
+    let charged = |category, group: &str| devices.iter().flat_map(|d| &d.items)
+        .filter(|item| item.category == category && item.group.contains(group)).map(|item| item.bytes).sum::<u64>();
+    let trellis = |modules: u64, eighths: u64| modules * 5120 * 2304 * eighths / 64;
+    for (bytes, payload) in [(charged(Category::Drafter, "expert"), trellis(3 * 128 * 3, 24)),
+        (charged(Category::Experts, ""), trellis(40 * 384 * 3, 20))] {
+        assert!(bytes > payload && bytes < payload + payload / 20, "{bytes} against {payload}");
+    }
+    let layout = options.layout.as_mut().unwrap();
+    layout.engram_placement = cuteafd_core::remote_arena::EngramPlacementMode::Spark;
+    let refused = render(&input.plan(&options).unwrap());
+    assert!(refused.contains("ENGRAM_PLACEMENT=spark is unsupported for an EXL3 checkpoint"), "{refused}");
+}
+
+/// With the drafter off, neither its routed package nor its dense programs are asked for.
+#[test]
+fn v41_exl3_plans_without_its_drafter() {
+    let home = tempfile::tempdir().unwrap();
+    let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
+    let manifest = v41_exl3_workspaces(home.path());
+    let share = manifest.parent().unwrap();
+    std::fs::remove_dir_all(share.join("exl3/exl3-v41_dspark-k34-mul1")).unwrap();
+    let mut programs: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    programs["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap()
+        .retain(|policy| !matches!(policy["bits"].as_u64(), Some(3 | 4)));
+    std::fs::write(&manifest, serde_json::to_vec(&programs).unwrap()).unwrap();
+    let mut options = v41_exl3_two_rtx(&manifest);
+    options.draft_ownership = Some(cuteafd_loader_plan::plan::spec::DraftOwnership::selected("deepseek_v41", "off"));
+    let layout = options.layout.as_mut().unwrap();
+    (layout.native_mtp_layers, layout.tp2_dspark_experts) = (0, false);
+    let report = crate::plan::open(&snapshot).unwrap().plan(&options).unwrap();
+    assert!(report.executable(), "{}", render(&report));
+    assert!(report.memory_layout.as_ref().unwrap().devices.iter().flat_map(|device| &device.items)
+        .all(|item| item.category != cuteafd_core::memory_layout::Category::Drafter));
+}
+
+#[test]
+fn v41_exl3_plans_name_the_packages_they_lack() {
+    let home = tempfile::tempdir().unwrap();
+    let input = crate::plan::open(&write_v41_exl3_hub(home.path(), V41_EXL3_MAX)).unwrap();
+    let manifest = v41_exl3_workspaces(home.path());
+    let share = manifest.parent().unwrap().to_owned();
+    let refusal = || {
+        let report = crate::plan::open(&input.checkpoint().snapshot).unwrap().plan(&v41_exl3_two_rtx(&manifest)).unwrap();
+        assert!(!report.executable());
+        render(&report)
+    };
+    let mut programs: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    programs["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap()
+        .retain(|policy| policy["input_features"] != 1280 || policy["output_features"] != 32768);
+    std::fs::write(&manifest, serde_json::to_vec(&programs).unwrap()).unwrap();
+    let text = refusal();
+    assert!(text.contains("dense_trellis_k6 package lacks V4.1 EXL3 programs: 1280x32768 K")
+        && text.contains("1280x32768 K5 mul1") && text.contains("1280x32768 K3 mul1") && !text.contains("5120x1280 K"), "{text}");
+    for package in ["exl3-v41_dspark-k34-mul1", "exl3-v41-k2p53-mul1"] {
+        std::fs::remove_dir_all(share.join("exl3").join(package)).unwrap();
+        let text = refusal();
+        assert!(text.contains(&format!("{package}/rtx-tp")) && text.contains("missing"), "{text}");
+    }
 }
 
 #[test]
@@ -6157,7 +6252,7 @@ fn v4_flash_exl3_is_unsupported_without_a_loader_crash() {
     std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let report = plan(dir.path(), &sparks(4)).unwrap();
     assert!(!report.executable());
-    assert!(render(&report).contains("unsupported: EXL3 for DeepSeek V4/V4.1 Flash"), "{}", render(&report));
+    assert!(render(&report).contains("unsupported: EXL3 for DeepSeek V4 Flash"), "{}", render(&report));
 }
 
 #[test]

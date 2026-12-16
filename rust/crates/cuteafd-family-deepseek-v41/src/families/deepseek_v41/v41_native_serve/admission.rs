@@ -3620,6 +3620,7 @@ mod admission_tests {
         let mode = families::deepseek_v41::resident::Fp8Head::configured();
         let target_layout = families::deepseek_v41::weight_layout::TargetLayout::from_headers(
             headers.iter().copied(),
+            &Default::default(),
             None,
             true,
             mode,
@@ -3671,7 +3672,7 @@ mod admission_tests {
             decode_lanes,
         )?;
         let arch_ctx = cuteafd_loader_placement::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
-        let mod_bytes = programs.modules(u64::from(decode_rows), u64::from(prefill_rows), 1, None)?[0].module_bytes();
+        let mod_bytes = programs.modules(u64::from(decode_rows), u64::from(prefill_rows), 1, None, None)?[0].module_bytes();
         let preweight_used = arch_ctx + mod_bytes + cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41");
         let memory = vec![(rtx_total - usize::try_from(preweight_used)?, rtx_total)];
 
@@ -5796,6 +5797,7 @@ mod admission_tests {
         let mode = families::deepseek_v41::resident::Fp8Head::configured();
         let target_layout = families::deepseek_v41::weight_layout::TargetLayout::from_headers(
             headers.iter().copied(),
+            &Default::default(),
             Some(std::array::from_fn(|layer| usize::from(layer >= 20))),
             true,
             mode,
@@ -5844,7 +5846,7 @@ mod admission_tests {
         )?;
         let arch_ctx =
             cuteafd_loader_placement::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
-        let modules = programs.modules(u64::from(decode_rows), u64::from(prefill_rows), 2, None)?;
+        let modules = programs.modules(u64::from(decode_rows), u64::from(prefill_rows), 2, None, None)?;
         let gpu_reserve = cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41");
         let preweight_used: Vec<u64> = modules
             .iter()

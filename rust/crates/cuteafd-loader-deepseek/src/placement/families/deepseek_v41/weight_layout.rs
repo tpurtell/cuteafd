@@ -2,6 +2,11 @@
 use super::resident::Fp8Head;
 use cuteafd_loader_io::SafetensorsTensorMetadata;
 use cuteafd_loader_placement::{OfficialV41Catalog, serving_capacity::WeightArenaLayout};
+use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::{core_layout, core_modules, resident_bytes};
+use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
+
+/// Coordinator EXL3 modules by stem; empty for a checkpoint that stores its matrices natively.
+pub type CoreModules = BTreeMap<String, CoreProjection>;
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 
@@ -9,20 +14,23 @@ pub struct TargetLayout { pub ranks: Vec<WeightArenaLayout> }
 impl TargetLayout {
     pub fn new(catalog: &OfficialV41Catalog, placement: Option<[usize; 40]>,
         gpu_embedding: bool, head: Fp8Head, split_query: bool, split_output: bool) -> Result<Self> {
-        Self::from_headers(catalog.tensors().iter().map(|tensor| &tensor.metadata),
+        Self::from_headers(catalog.tensors().iter().map(|tensor| &tensor.metadata), catalog.exl3_core(),
             placement, gpu_embedding, head, split_query, split_output)
     }
 
-    pub fn from_headers<'a>(tensors: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
+    pub fn from_headers<'a>(tensors: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>, core: &CoreModules,
         placement: Option<[usize; 40]>, gpu_embedding: bool, head: Fp8Head,
         split_query: bool, split_output: bool) -> Result<Self> {
         let tensors: BTreeMap<_, _> = tensors.into_iter().map(|tensor| (tensor.name.as_str(), tensor)).collect();
         ensure!(placement.is_some() || !(split_query || split_output), "projection TP2 requires two target GPUs");
         ensure!(placement.as_ref().is_none_or(|map| map.iter().all(|&rank| rank < 2)), "invalid target weight placement");
         let count = if placement.is_some() { 2 } else { 1 };
-        let head_tensor = tensors.get("head.weight").context("missing vocabulary checkpoint operand")?;
-        ensure!(head_tensor.dtype == cuteafd_core::DType::Bf16 && head_tensor.shape == [129280, 5120]
-            && head_tensor.byte_length == 129280 * 10240, "unexpected vocabulary checkpoint geometry");
+        ensure!(core.is_empty() || !(split_query || split_output), "projection TP2 is unsupported for EXL3 attention");
+        ensure!((head == Fp8Head::Exl3) == core.contains_key("head"), "vocabulary mode {} does not fit this checkpoint", head.setting());
+        let head_tensor = tensors.get("head.weight").filter(|_| head != Fp8Head::Exl3);
+        ensure!(head_tensor.is_some() || head == Fp8Head::Exl3, "missing vocabulary checkpoint operand");
+        ensure!(head_tensor.is_none_or(|head_tensor| head_tensor.dtype == cuteafd_core::DType::Bf16 && head_tensor.shape == [129280, 5120]
+            && head_tensor.byte_length == 129280 * 10240), "unexpected vocabulary checkpoint geometry");
         let mut requests = vec![BTreeMap::new(); count];
         for layer in 0..40 {
             let rank = placement.map(|map| map[layer]).unwrap_or(0);
@@ -33,11 +41,11 @@ impl TargetLayout {
                     format!("layers.{layer}.{kind}_norm.weight")]);
             }
             names.extend(["weight", "bias", "bias_vl"].map(|suffix| format!("layers.{layer}.ffn.gate.{suffix}")));
-            names.extend(["wkv.weight", "wkv.scale", "kv_norm.weight", "wq_a.weight", "wq_a.scale",
-                "q_norm.weight", "wo_a.weight", "wo_a.scale", "attn_sink"]
-                .map(|suffix| format!("layers.{layer}.attn.{suffix}")));
+            names.extend(["kv_norm.weight", "q_norm.weight", "attn_sink"].map(|suffix| format!("layers.{layer}.attn.{suffix}")));
+            // Quantized matrices: an FP8 payload with its scales, or EXL3 modules.
+            let mut matrices = ["wkv", "wq_a", "wo_a"].map(|stem| format!("layers.{layer}.attn.{stem}")).to_vec();
             for (split, stem) in [(split_query, "wq_b"), (split_output, "wo_b")] {
-                if !split { names.extend(["weight", "scale"].map(|suffix| format!("layers.{layer}.attn.{stem}.{suffix}"))); }
+                if !split { matrices.push(format!("layers.{layer}.attn.{stem}")); }
             }
             if [2, 8, 14, 20].contains(&layer) {
                 names.extend(["wkv", "norm"].map(|stem| format!("layers.{layer}.attn.compressor.{stem}.weight")));
@@ -45,21 +53,24 @@ impl TargetLayout {
                 names.extend(["wk.weight", "k_norm.weight"].map(|suffix| format!("layers.{layer}.attn.indexer.{suffix}")));
             }
             if [2, 8, 14, 20, 24, 28, 32, 36].contains(&layer) {
-                names.extend(["wq_b.weight", "wq_b.scale", "weights_proj.weight"]
-                    .map(|suffix| format!("layers.{layer}.attn.indexer.{suffix}")));
+                matrices.push(format!("layers.{layer}.attn.indexer.wq_b"));
+                names.push(format!("layers.{layer}.attn.indexer.weights_proj.weight"));
             }
             if placement.is_none() {
-                for stem in ["w1", "w3", "w2"] {
-                    names.extend(["weight", "scale"].map(|suffix| format!("layers.{layer}.ffn.shared_experts.{stem}.{suffix}")));
-                }
+                matrices.extend(["w1", "w3", "w2"].map(|stem| format!("layers.{layer}.ffn.shared_experts.{stem}")));
             }
             if [1, 14].contains(&layer) {
                 names.extend(["wkv.weight", "wkv.scale", "q_weight", "k_weight"]
                     .map(|suffix| format!("layers.{layer}.engram.{suffix}")));
             }
+            for stem in matrices {
+                let modules = core_modules(core, &stem);
+                if modules.is_empty() { names.extend(["weight", "scale"].map(|suffix| format!("{stem}.{suffix}"))); }
+                for module in modules { insert_module(&mut requests[rank], module, 0, 1)?; }
+            }
             for name in names {
                 let tensor = tensors.get(name.as_str()).with_context(|| format!("missing target operand {name}"))?;
-                let bytes = usize::try_from(tensor.byte_length)?;
+                let bytes = usize::try_from(resident_bytes(tensor))?;
                 insert(&mut requests[rank], name.clone(), bytes)?;
                 if name.ends_with(".weight") && tensor.dtype == cuteafd_core::DType::F8E4M3 {
                     // Grouped wo_a uses its stored group-local extent, not expanded geometry.
@@ -67,8 +78,12 @@ impl TargetLayout {
                 }
             }
             if placement.is_some() {
-                for requests in &mut requests {
+                for (rank, requests) in requests.iter_mut().enumerate() {
                     for stem in ["w1", "w3", "w2"] {
+                        if let Some(module) = core.get(&format!("layers.{layer}.ffn.shared_experts.{stem}")) {
+                            insert_module(requests, module, rank, 2)?;
+                            continue;
+                        }
                         let name = format!("layers.{layer}.ffn.shared_experts.{stem}.weight");
                         let shape = if stem == "w2" { [5120, 2304] } else { [2304, 5120] };
                         let bytes = fp8_half_bytes(&tensors, &name, shape)?;
@@ -90,8 +105,9 @@ impl TargetLayout {
             insert(&mut requests[0], "embed.weight".into(), usize::try_from(tensors.get("embed.weight").context("missing embedding")?.byte_length)?)?;
         }
         insert(&mut requests[count - 1], "norm.weight".into(), usize::try_from(tensors.get("norm.weight").context("missing norm")?.byte_length)?)?;
-        for rank in &mut requests {
-            for (name, bytes) in head_requests(129280 / count, head)? { insert(rank, name, bytes)?; }
+        for (rank, requests) in requests.iter_mut().enumerate() {
+            if let Some(module) = core.get("head") { insert_module(requests, module, rank, count)?; }
+            for (name, bytes) in head_requests(129280 / count, head)? { insert(requests, name, bytes)?; }
         }
         Ok(Self { ranks: requests.into_iter().enumerate().map(|(rank, requests)|
             WeightArenaLayout::new(format!("v41/target/gpu{rank}"), requests)).collect::<Result<_>>()? })
@@ -103,25 +119,29 @@ impl TargetLayout {
         Ok(match head {
             Fp8Head::Packed => (129280 / ranks) * 10240,
             Fp8Head::All => 16 * 10240,
-            Fp8Head::Off | Fp8Head::Draft => 0,
+            Fp8Head::Off | Fp8Head::Draft | Fp8Head::Exl3 => 0,
         })
     }
 }
 
 /// Independently retired dense dSpark weights; routed experts have their own arena.
 pub fn draft_layout(catalog: &OfficialV41Catalog) -> Result<WeightArenaLayout> {
-    draft_layout_from_headers(catalog.tensors().iter().map(|tensor| &tensor.metadata))
+    draft_layout_from_headers(catalog.tensors().iter().map(|tensor| &tensor.metadata), catalog.exl3_core())
 }
 
 /// The one dSpark dense recipe the planner and the serving loader both charge:
 /// checkpoint headers only, so planning needs no catalog or payload read.
-pub fn draft_layout_from_headers<'a>(tensors: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>)
-    -> Result<WeightArenaLayout> {
+pub fn draft_layout_from_headers<'a>(tensors: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
+    core: &CoreModules) -> Result<WeightArenaLayout> {
     let mut requests = BTreeMap::new();
+    for module in core.values().filter(|module| module.stem.starts_with("mtp.")) {
+        insert_module(&mut requests, module, 0, 1)?;
+    }
     for meta in tensors {
         let name = &meta.name;
-        if !name.starts_with("mtp.") || name.contains(".ffn.experts.") { continue; }
-        let bytes = usize::try_from(meta.byte_length)?;
+        if !name.starts_with("mtp.") || name.contains(".ffn.experts.")
+            || core.contains_key(cuteafd_loader_placement::plan::format::split_stem(name).0) { continue; }
+        let bytes = usize::try_from(resident_bytes(meta))?;
         insert(&mut requests, name.clone(), bytes)?;
         if name.ends_with(".weight") && meta.dtype == cuteafd_core::DType::F8E4M3
             && (!name.ends_with(".main_proj.weight") || name == "mtp.0.main_proj.weight") {
@@ -172,6 +192,12 @@ fn fp8_half_bytes(tensors: &BTreeMap<&str, &SafetensorsTensorMetadata>, name: &s
     Ok(usize::try_from(tensor.byte_length)? / 2)
 }
 
+/// One EXL3 module's payload and rotation vectors; its codebook marker stays on the host.
+fn insert_module(requests: &mut BTreeMap<String, usize>, module: &CoreProjection, rank: usize, ranks: usize) -> Result<()> {
+    for (name, bytes) in core_layout(module, rank, ranks)?.arena_tensors(&module.stem)? { insert(requests, name, bytes)?; }
+    Ok(())
+}
+
 fn insert(requests: &mut BTreeMap<String, usize>, name: String, bytes: usize) -> Result<()> {
     ensure!(bytes > 0 && requests.insert(name.clone(), bytes).is_none(), "invalid or duplicate V4.1 weight {name}");
     Ok(())
@@ -213,9 +239,9 @@ mod tests {
     #[test]
     fn target_rejects_invalid_placement_and_missing_vocabulary() {
         let empty = Vec::<SafetensorsTensorMetadata>::new();
-        assert!(TargetLayout::from_headers(&empty, None, false, Fp8Head::All, true, false).is_err());
-        assert!(TargetLayout::from_headers(&empty, Some([2; 40]), false, Fp8Head::All, false, false).is_err());
-        assert!(TargetLayout::from_headers(&empty, None, false, Fp8Head::All, false, false).is_err());
+        assert!(TargetLayout::from_headers(&empty, &Default::default(), None, false, Fp8Head::All, true, false).is_err());
+        assert!(TargetLayout::from_headers(&empty, &Default::default(), Some([2; 40]), false, Fp8Head::All, false, false).is_err());
+        assert!(TargetLayout::from_headers(&empty, &Default::default(), None, false, Fp8Head::All, false, false).is_err());
     }
 
     #[test]

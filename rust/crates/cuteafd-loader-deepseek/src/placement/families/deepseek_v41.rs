@@ -145,6 +145,10 @@ pub fn expert_cost(
         matches!(world, 1 | 2) && rank < world && layer < 40,
         "invalid V4.1 RTX expert selection"
     );
+    if let Some(exl3) = catalog.exl3() {
+        let resident = exl3.residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world, rank)?.device_arena_layout()?.1;
+        return Ok(Bytes2 { resident: resident as u64, staging: 0 });
+    }
     let selection = if world == 1 {
         cuteafd_loader_placement::V41ExpertSelection::BackboneFull { layer, expert: 0 }
     } else {
@@ -234,7 +238,15 @@ fn expert_workspace(
     let role = if local { "rtx_backbone" } else { "rtx_tp2" };
     // A compiled capacity on one RTX (the caller covers live rows); TP2 rows.
     let capacity = rows;
-    let (stored, routed) = {
+    let (stored, routed) = if catalog.exl3().is_some() {
+        let owners = rtx_onboard::exl3_workspace_exact(catalog, Some(programs), capacity, gpus)?;
+        let rows = capacity * shape.hidden as u64;
+        let scratch = owners.into_iter().try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes))
+            .context("V4.1 EXL3 expert workspace overflow")?;
+        // The package's owners and FP32 sums, then one RTX's BF16 output, or the shared pair's reducer: its BF16
+        // output and one FP32 staging plane, as each card replies one sum per token (`PartialLayout::Tokens`).
+        (0, scratch + if local { rows * 2 } else { owner_workspace(capacity, shape.hidden as u64, 1)? })
+    } else {
         let format = if catalog.nvfp4().is_some() {
             "nvfp4"
         } else {
@@ -274,8 +286,9 @@ fn expert_workspace(
             serde_json::from_slice(&std::fs::read(parent.join("V41_FP8_AOT.json"))?)?;
         // Shared TP2 (its sums a plane at the reserve) and the peer inputs
         // and final output planes at the reserve (WP7 `tp2_ffn::Storage`).
+        let programs = owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), false)?;
         routed
-            .checked_add(shared_workspace(&fp8, rows, sms)? - rows * 10240 + reserve * 10240)
+            .checked_add(shared_workspace_of(&programs, rows)? - rows * 10240 + reserve * 10240)
             .and_then(|n| n.checked_add(reserve * (10240 + 5280 + 24 + 24 + 10240)))
             .context("V4.1 FFN workspace overflow")?
     };
@@ -300,6 +313,45 @@ fn expert_workspace(
     Ok((experts, lane))
 }
 
+/// Every device byte one draft stage's EXL3 experts own at `rows`: the package's workspace and FP32 sums
+/// (`Exl3Tp2::workspace_bytes_for_selection`) plus the draft owner's planes around them (#887 WS5).
+pub fn exl3_draft_arenas(catalog: &cuteafd_loader_placement::OfficialV41Catalog, programs: &std::path::Path,
+    rows: u64, tp2: bool) -> anyhow::Result<owners::DraftArenas> {
+    const SUMS: u64 = 5120 * 4;
+    let full = exl3_draft_scratch(catalog, programs, rows, 1)?;
+    let half = if tp2 { Some(exl3_draft_scratch(catalog, programs, rows, 2)? + rows * SUMS) } else { None };
+    Ok(owners::DraftArenas::exl3(full + rows * SUMS, half, rows))
+}
+
+/// Kernel scratch of the drafter's EXL3 experts at `rows`, from their own package: its routed
+/// geometry (128 experts, top 3) and decoder tiers differ from the target's.
+fn exl3_draft_scratch(catalog: &cuteafd_loader_placement::OfficialV41Catalog, programs: &std::path::Path,
+    rows: u64, world: usize) -> anyhow::Result<u64> {
+    use anyhow::{ensure, Context};
+    const FAMILY: &str = "v41_dspark";
+    const TOP_K: u64 = 3;
+    ensure!((1..=4096).contains(&rows) && matches!(world, 1 | 2), "invalid V4.1 EXL3 draft expert geometry");
+    let exl3 = catalog.exl3().context("the drafter's routed experts are not EXL3")?;
+    ensure!(exl3.experts.draft_stages > 0, "this catalog was opened without the drafter's routed experts");
+    let shape = catalog.routed_experts();
+    let roots = [programs.parent().context("program manifest has no parent")?.join("exl3"),
+        inventory::image_lib(Some(programs)).join("exl3")];
+    let layout = format!("rtx-tp{world}");
+    let package = roots.iter().map(|root| root.join(exl3.draft_package_name(FAMILY)).join(&layout)).find(|path| path.is_dir())
+        .with_context(|| exl3.codebook().missing_package_detail(FAMILY, exl3.draft_decoder_tiers(), &layout, &roots))?;
+    let manifests = inventory::exl3_capacities(rows).into_iter().map(|capacity| {
+        let value = rtx_onboard::routed_capacity_manifest(&package, exl3.codebook(), u32::try_from(capacity)?,
+            cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact)?;
+        for (key, expected) in [("capacity", capacity), ("hidden", shape.hidden as u64), ("top_k", TOP_K),
+            ("intermediate", (shape.intermediate / world) as u64), ("experts", shape.draft_experts as u64)] {
+            ensure!(value[key].as_u64() == Some(expected), "{}/m{capacity}: {key} is not {expected}", package.display());
+        }
+        Ok(value)
+    }).collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(cuteafd_loader_placement::serving_capacity::exl3_workspace_bytes(&manifests, true,
+        cuteafd_loader_placement::serving_capacity::Exl3Epilogue::Sum)?)
+}
+
 pub fn owner_workspace(rows: u64, hidden: u64, topk: u64) -> anyhow::Result<u64> {
     let columns = topk.checked_mul(4).and_then(|n| n.checked_add(2))
         .ok_or_else(|| anyhow::anyhow!("V4.1 owner route extent overflow"))?;
@@ -311,11 +363,13 @@ pub fn owner_workspace(rows: u64, hidden: u64, topk: u64) -> anyhow::Result<u64>
 /// The two TP2 FP8 projection plans keep each capacity's aligned arena, while
 /// routed experts share a maximum-sized scratch arena across capacities.
 pub fn shared_workspace(manifest: &serde_json::Value, rows: u64, sms: u32) -> anyhow::Result<u64> {
+    shared_workspace_of(&owners::NativePrograms::new(manifest, sms)?, rows)
+}
+
+fn shared_workspace_of(programs: &owners::NativePrograms, rows: u64) -> anyhow::Result<u64> {
     use anyhow::Context;
-    let programs = ProgramSet::v41_fp8(manifest, &[(5120, 1152), (1152, 5120)], rows, sms)?;
-    programs.scratch.into_iter().try_fold(0u64, |sum, (_, bytes)| {
-        sum.checked_add(bytes).context("FP8 capacity arenas overflow")
-    })?.checked_add(16 + rows * ((3 * 1152 + 5120) * 2 + 5120 * 4))
+    programs.scratch(rows, 5120, 1152)?.checked_add(programs.scratch(rows, 1152, 5120)?)
+        .context("shared FFN capacity arenas overflow")?.checked_add(16 + rows * ((3 * 1152 + 5120) * 2 + 5120 * 4))
         .context("shared FFN workspace overflow")
 }
 

@@ -114,14 +114,15 @@ impl Family for DeepSeek {
                 strided_parts.entry(stem.into()).or_default().push((tensor.meta.name.clone(), tensor.meta.shape[0]));
             }
         }
-        Ok(Box::new(DeepSeekModel { strided_parts, id: self.id, spec, v4_config, config: checkpoint.config.clone() }))
+        Ok(Box::new(DeepSeekModel { exl3_tiers: exl3_target_tiers(checkpoint), strided_parts, id: self.id, spec, v4_config, config: checkpoint.config.clone() }))
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
         use Component::*;
         match name {
             "embed.weight" => return Some(TensorRole::new(Embedding)),
-            "head.weight" => return Some(TensorRole::new(LmHead)),
+            // EXL3 stores the vocabulary as `head.{trellis,suh,svh,mul1}`.
+            _ if cuteafd_loader_placement::plan::format::split_stem(name).0 == "head" => return Some(TensorRole::new(LmHead)),
             "norm.weight" => return Some(TensorRole::new(Norm)),
             _ => {}
         }
@@ -403,6 +404,39 @@ struct DeepSeekModel {
     v4_config: Option<DeepseekV4Config>,
     config: Value,
     strided_parts: std::collections::BTreeMap<String, Vec<(String, usize)>>,
+    /// Decoder tiers of the package every target EXL3 expert runs on.
+    exl3_tiers: Option<Vec<usize>>,
+}
+
+/// The target's routed EXL3 package tiers from the stored widths, by the catalog's own rule.
+fn exl3_target_tiers(checkpoint: &Checkpoint) -> Option<Vec<usize>> {
+    use cuteafd_loader_io::formats::exl3_storage::{exl3_module, EXL3_SUFFIXES};
+    use cuteafd_loader_placement::families::deepseek_v41::v41_exl3::V41Exl3ProjectionKind;
+    let mut modules = std::collections::BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (at, tensor) in checkpoint.tensors.iter().enumerate() {
+        let Some(stem) = tensor.meta.name.strip_suffix(".trellis").filter(|stem|
+            stem.starts_with("layers.") && stem.contains(".ffn.experts.")) else { continue };
+        // One module per stored tile width decides.
+        if !seen.insert(tensor.meta.shape.last().copied()) { continue; }
+        let prefix = format!("{stem}.");
+        let start = checkpoint.tensors[..at].partition_point(|t| t.meta.name.as_str() < prefix.as_str());
+        let members = checkpoint.tensors[start..].iter().take_while(|t| t.meta.name.starts_with(&prefix))
+            .map(|t| (&t.meta.name[prefix.len()..], &t.meta)).filter(|(suffix, _)| EXL3_SUFFIXES.contains(suffix))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let suffixes = members.keys().copied().collect::<Vec<_>>();
+        let module = exl3_module(stem, &suffixes, |suffix| members.get(suffix).copied()).ok()?;
+        modules.insert(stem.to_owned(), cuteafd_loader_placement::V41Exl3Projection { name: stem.to_owned(),
+            kind: match stem.rsplit('.').next() {
+                Some("w2" | "down_proj") => V41Exl3ProjectionKind::Down,
+                Some("w3" | "up_proj") => V41Exl3ProjectionKind::Up,
+                _ => V41Exl3ProjectionKind::Gate,
+            },
+            bits: module.bits, codebook: module.codebook, input_rotation: module.rotation()[0],
+            input_features: module.input_features, output_features: module.output_features });
+    }
+    if modules.is_empty() { return None; }
+    cuteafd_loader_placement::families::deepseek_v41::v41_exl3::decoder_family(&modules).ok()
 }
 
 impl DeepSeekModel {
@@ -423,22 +457,35 @@ impl DeepSeekModel {
         let moe = self.spec.moe.as_ref().ok_or("no MoE geometry")?;
         let geometry = self.geometry().ok_or_else(|| format!("no expert kernels at hidden {} / intermediate {} / {} \
             experts / top-{} (cuteafd_core::ExpertGeometry)", self.spec.hidden, moe.intermediate, moe.experts, moe.top_k))?;
-        if operand.exl3_routed().is_some() && matches!(geometry, "v41" | "dsv4f") {
-            return Err("unsupported: EXL3 for DeepSeek V4/V4.1 Flash".into());
+        if operand.exl3_routed().is_some() && geometry == "dsv4f" {
+            return Err("unsupported: EXL3 for DeepSeek V4 Flash".into());
         }
         let shape = routed_shape(stem, self.spec.hidden, moe.intermediate)
             .ok_or_else(|| format!("not a routed projection (w1/w2/w3 or gate/up/down_proj)"))?;
         require(operand.logical == shape, || format!("{geometry} experts are {shape:?}, found {}", describe(operand)))?;
-        let nvfp4 = self.id == "deepseek_v41" && operand.is_nvfp4();
-        require(operand.is_mxfp4(32) || matches!(operand.exl3_routed(), Some((2..=4, _))) || nvfp4, || {
-            format!("{geometry} experts run MXFP4 (E2M1 + UE8M0 per 32), EXL3 K2-K4{}; found {}",
-                if self.id == "deepseek_v41" { " or ModelOpt NVFP4" } else { "" }, describe(operand))
+        if self.id == "deepseek_v41" {
+            // Which EXL3 widths run is the package's answer (`experts`), not a list here.
+            return require(operand.is_mxfp4(32) || operand.exl3_routed().is_some() || operand.is_nvfp4(), || {
+                format!("{geometry} experts run MXFP4 (E2M1 + UE8M0 per 32), EXL3 or ModelOpt NVFP4; found {}", describe(operand))
+            });
+        }
+        require(operand.is_mxfp4(32) || matches!(operand.exl3_routed(), Some((2..=4, _))), || {
+            format!("{geometry} experts run MXFP4 (E2M1 + UE8M0 per 32), EXL3 K2-K4; found {}", describe(operand))
         })
     }
 
     /// Block-FP8 coordinator weights: E4M3 with UE8M0 scales, 32x32 (V4.1)
     /// or 128x128 with 128-multiple extents (V4's scale prep).
-    fn coordinator(&self, operand: &QuantOperand) -> Result<(), String> {
+    fn coordinator(&self, stem: &str, operand: &QuantOperand) -> Result<(), String> {
+        if self.id == "deepseek_v41" && self.config["quantization_config"]["quant_method"] == "exl3" {
+            // Attention, shared experts, indexer, drafter and head as EXL3 modules; the matrices
+            // beside them in F16, run in their official dtype.
+            if let Some((bits, _)) = operand.exl3_codebook() {
+                return cuteafd_loader_placement::formats::trellis_core::validate_core_width(stem, bits)
+                    .map_err(|error| error.to_string());
+            }
+            if operand.is_plain(&[Encoding::F16]) { return Ok(()); }
+        }
         if operand.is_plain(&[Encoding::Bf16, Encoding::F32]) || matches!(operand.encoding, Encoding::Int { .. }) {
             return Ok(());
         }
@@ -515,13 +562,15 @@ impl FamilyModel for DeepSeekModel {
                 require(operand.is_fp8_row_groups(32, &[ScaleEncoding::Ue8m0]) || operand.is_nvfp4(),
                     || format!("engram rows are E4M3 with UE8M0 1x32 scales or NVFP4; found {}", describe(operand)))
             },
-            _ => self.coordinator(operand),
+            _ => self.coordinator(stem, operand),
         }
     }
 
     fn experts(&self, operand: &QuantOperand) -> Option<ExpertContract> {
         let geometry = self.geometry()?;
         let format = match operand.exl3_routed() {
+            Some((_, codebook)) if self.id == "deepseek_v41" => format!("exl3-k{}{}",
+                cuteafd_loader_io::formats::exl3_storage::tier_tag(self.exl3_tiers.as_ref()?), codebook.package_suffix()),
             // The decoder-tier package the runtime loads, not the checkpoint
             // tier: Pro K2/K3 serve the shipped k23 pair (v41_catalog
             // exl3_catalog_or_read(.., &[2, 3])), a uniform tier its adjacent pair.
@@ -560,7 +609,7 @@ fn read_deepseek_v4_expert_catalog(
     };
     let raw_config = cuteafd_loader_placement::families::deepseek_v41::v41_exl3::read_json(&snapshot.join("config.json"), 1024 * 1024)?;
     if raw_config["quantization_config"]["quant_method"] == "exl3" {
-        ensure!(hidden != 4096, "unsupported: EXL3 for DeepSeek V4/V4.1 Flash");
+        ensure!(hidden != 4096, "unsupported: EXL3 for DeepSeek V4 Flash");
         return cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3_catalog_or_read(snapshot, backbone, &[2, 3], checkpoint);
     }
     #[derive(serde::Deserialize)]
