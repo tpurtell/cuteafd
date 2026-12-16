@@ -431,6 +431,9 @@ pub(crate) struct PlanArgs {
     /// Separately configured drafter checkpoint to include in JSON inventory.
     #[arg(long)]
     pub(crate) drafter_snapshot: Option<PathBuf>,
+    /// Checkpoint whose Engram tables a V4.1 EXL3 checkpoint takes (default: the pinned official one).
+    #[arg(long)]
+    pub(crate) engram_snapshot: Option<PathBuf>,
     /// Charge DFlash FP8 residency (GLM Flash defaults to FP8); explicit false uses BF16.
     #[arg(long, action = clap::ArgAction::Set)]
     pub(crate) draft_fp8: Option<bool>,

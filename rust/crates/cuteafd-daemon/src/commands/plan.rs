@@ -1787,6 +1787,11 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     anyhow::ensure!(args.exlr8_prefill_activations.is_none(),
         "--exlr8-prefill-activations requires an EXLR8 checkpoint");
     let role_inventory = args.files || args.fetch || args.role.is_some();
+    if args.engram_snapshot.is_none() { args.engram_snapshot = configured_engram(&args, &launch_config(args.config.as_deref())?)?; }
+    // A role's file list names the source as its own snapshot (`attach_snapshots`).
+    let view = if role_inventory { view } else {
+        cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::with_engram_source(view, args.engram_snapshot.as_deref())?
+    };
     let input = if role_inventory { None } else { Some(cuteafd_loader::plan::open_view(&view)?) };
     let inventory;
     let checkpoint = if let Some(input) = &input { input.checkpoint() } else {
@@ -1896,7 +1901,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
                 let manifests = hosts.iter().map(|(host, names)| {
                     let roles = complete_roles(names.iter().map(|name| parse(name)).collect::<Result<Vec<_>>>()?);
                     let mut manifest = manifest_roles_view(&view, &roles)?;
-                    attach_snapshots(&mut manifest, &roles, &args)?;
+                    attach_snapshots(&mut manifest, &roles, &args, &view)?;
                     Ok((host.clone(), manifest))
                 }).collect::<Result<std::collections::BTreeMap<_, _>>>()?;
                 if args.fetch {
@@ -1926,7 +1931,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         };
         let roles = complete_roles(roles);
         let mut manifest = manifest_roles_view(&view, &roles)?;
-        attach_snapshots(&mut manifest, &roles, &args)?;
+        attach_snapshots(&mut manifest, &roles, &args, &view)?;
         if args.fetch {
             transfer(&snapshot, &manifest, &args)?;
         } else if args.files {
@@ -2011,6 +2016,15 @@ fn launch_config(path: Option<&std::path::Path>) -> Result<std::collections::BTr
             .then(|| (key.to_owned(), value.to_owned()))
     }).collect();
     Ok(configured)
+}
+
+/// The Engram source a config names; None leaves the pinned default to the checkpoint.
+fn configured_engram(args: &PlanArgs, cfg: &std::collections::BTreeMap<String, String>) -> Result<Option<PathBuf>> {
+    let key = |name: &str| cfg.get(name).filter(|value| !value.is_empty()).map(String::as_str);
+    let (model, revision) = (key("ENGRAM_MODEL_ID"), key("ENGRAM_MODEL_REVISION"));
+    if model.is_none() && revision.is_none() { return Ok(None); }
+    let home = args.hf_home.clone().unwrap_or_else(default_hf_home);
+    cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::resolve_engram_snapshot(model, revision, Some(&home)).map(Some)
 }
 
 fn spark_hosts_count(cfg: &std::collections::BTreeMap<String, String>) -> Result<Option<usize>> {
@@ -2560,7 +2574,8 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
 }
 
 fn attach_snapshots(manifest: &mut cuteafd_loader_plan::plan::files::FileManifest,
-    roles: &[cuteafd_loader_plan::plan::files::ReadRole], args: &PlanArgs) -> Result<()> {
+    roles: &[cuteafd_loader_plan::plan::files::ReadRole], args: &PlanArgs,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Result<()> {
     use cuteafd_loader_plan::{plan::files::manifest_standalone, plan::files::ReadRole};
     let coordinator = roles.iter().any(|r| matches!(r, ReadRole::Coordinator { .. }));
     if (coordinator || roles.contains(&ReadRole::Drafter) || roles.contains(&ReadRole::ExternalDrafter)) && args.speculator == "dflash2"
@@ -2576,6 +2591,15 @@ fn attach_snapshots(manifest: &mut cuteafd_loader_plan::plan::files::FileManifes
     ];
     for (role, path, enabled) in configured {
         if let Some(path) = path.as_ref().filter(|_| enabled) { manifest.additional_snapshots.push(manifest_standalone(path, role)?); }
+    }
+    if coordinator {
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::with_engram_source;
+        if let Some(companion) = with_engram_source(view.clone(), args.engram_snapshot.as_deref())?.companion() {
+            let files = companion.shards().into_iter().map(|shard| Ok(std::path::Path::new(shard)
+                .strip_prefix(companion.snapshot())?.to_string_lossy().into_owned())).collect::<Result<_>>()?;
+            manifest.additional_snapshots.push(cuteafd_loader_plan::plan::files::manifest_from_files(
+                companion.snapshot(), "engram".into(), files)?);
+        }
     }
     manifest.total_bytes = manifest.additional_snapshots.iter().fold(manifest.total_bytes, |sum, repo|
         sum.and_then(|sum| sum.checked_add(repo.total_bytes?)));
@@ -5868,7 +5892,7 @@ mod tests {
             files: false, role: None, host: None, file_layout: None, fetch_parallel: 2, fetch: false, destination: None, source: None, forward_agent: false,
             dry_run: false, force: false, include_speculator: false,
             config: None, speculator: "auto".into(), no_speculator: false,
-            drafter_snapshot: None, draft_fp8: None, draft_linear: Default::default(), vision_snapshot: None, audio_snapshot: None,
+            drafter_snapshot: None, draft_fp8: None, draft_linear: Default::default(), engram_snapshot: None, vision_snapshot: None, audio_snapshot: None,
             require_ready,
             layout: true,
             rtx: 2,
@@ -5926,6 +5950,46 @@ mod tests {
         }
     }
 
+    fn original_view(snapshot: &std::path::Path) -> cuteafd_loader_placement::plan::checkpoint::CheckpointView {
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        CheckpointView::select(snapshot, CoreView::Original).unwrap()
+    }
+
+    #[test]
+    fn v41_exl3_files_list_the_engram_source_for_its_coordinator_only() {
+        use cuteafd_core::launch_settings::{V41_ENGRAM, V41_ENGRAM_REVISION};
+        use cuteafd_loader_placement::plan::testing::{write_v41_engram_source, write_v41_exl3_hub, V41_EXL3_MAX};
+        use cuteafd_loader_plan::plan::files::ReadRole;
+        let home = tempfile::tempdir().unwrap();
+        let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
+        let mut args = args(&snapshot, 2, false);
+        (args.speculator, args.hf_home) = ("dspark".into(), Some(home.path().into()));
+        let sources = |role: ReadRole, args: &PlanArgs| {
+            let mut manifest = cuteafd_loader::plan::files::manifest_roles(&snapshot, &[role]).unwrap();
+            attach_snapshots(&mut manifest, &[role], args, &original_view(&snapshot)).map(|()| manifest.additional_snapshots)
+        };
+        let coordinator = ReadRole::Coordinator { local_experts: false, speculator: true };
+        assert!(sources(ReadRole::Spark { rank: 0, world: 2 }, &args).unwrap().is_empty());
+        let [engram] = &sources(coordinator, &args).unwrap()[..] else { panic!("one Engram source") };
+        assert_eq!((engram.repo_id.as_deref(), engram.revision.as_deref()), (Some(V41_ENGRAM), Some(V41_ENGRAM_REVISION)));
+        let shards = engram.files.iter().filter(|file| file.path.ends_with(".safetensors")).map(|file| file.path.as_str()).collect::<Vec<_>>();
+        assert_eq!(shards, ["model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"]);
+
+        // A config names another source once; its revision is not the default model's.
+        let configured = |text: &str| configured_engram(&args, &text.lines().filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.to_owned(), value.to_owned())).collect());
+        assert_eq!(configured("ENGRAM_MODEL_ID=\nENGRAM_MODEL_REVISION=").unwrap(), None);
+        let pinned = home.path().join(format!("hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/{V41_ENGRAM_REVISION}"));
+        assert_eq!(configured(&format!("ENGRAM_MODEL_ID={V41_ENGRAM}")).unwrap(), Some(pinned));
+        let other = home.path().join("hub/models--someone--engram/snapshots/abc");
+        write_v41_engram_source(&other);
+        assert_eq!(configured("ENGRAM_MODEL_ID=someone/engram\nENGRAM_MODEL_REVISION=abc").unwrap(), Some(other.clone()));
+        let error = format!("{:#}", configured("ENGRAM_MODEL_REVISION=def").unwrap_err());
+        assert!(error.contains(&format!("{V41_ENGRAM}@def is not downloaded")), "{error}");
+        args.engram_snapshot = Some(other);
+        assert_eq!(sources(coordinator, &args).unwrap()[0].repo_id.as_deref(), Some("someone/engram"));
+    }
+
     #[test]
     fn standalone_repos_are_inventory_only_when_the_host_runs_that_role() {
         use cuteafd_loader::plan::files::manifest_roles;
@@ -5939,11 +6003,11 @@ mod tests {
         args.drafter_snapshot = Some(draft.path().into());
         let spark = ReadRole::Spark { rank: 0, world: 4 };
         let mut manifest = manifest_roles(main.path(), &[spark]).unwrap();
-        attach_snapshots(&mut manifest, &[spark], &args).unwrap();
+        attach_snapshots(&mut manifest, &[spark], &args, &original_view(main.path())).unwrap();
         assert!(manifest.additional_snapshots.is_empty());
         let coordinator = ReadRole::Coordinator { local_experts: false, speculator: true };
         let mut manifest = manifest_roles(main.path(), &[coordinator]).unwrap();
-        attach_snapshots(&mut manifest, &[coordinator], &args).unwrap();
+        attach_snapshots(&mut manifest, &[coordinator], &args, &original_view(main.path())).unwrap();
         assert_eq!(manifest.additional_snapshots.len(), 1);
         assert!(manifest.additional_snapshots[0].files.iter().any(|f| f.path == "model-00001-of-00001.safetensors"));
     }
@@ -6812,7 +6876,7 @@ mod tests {
         let roles = [cuteafd_loader_plan::plan::files::ReadRole::Coordinator { local_experts: false, speculator: false }];
         let mut manifest = cuteafd_loader::plan::files::manifest_roles(target.path(), &roles).unwrap();
         let primary_bytes = manifest.total_bytes;
-        attach_snapshots(&mut manifest, &roles, &input).unwrap();
+        attach_snapshots(&mut manifest, &roles, &input, &original_view(target.path())).unwrap();
         assert!(manifest.additional_snapshots.is_empty());
         assert_eq!(manifest.total_bytes, primary_bytes);
     }
@@ -6895,7 +6959,7 @@ mod tests {
         let automatic = file_args(official, target.path()).unwrap();
         let roles = [cuteafd_loader_plan::plan::files::ReadRole::Coordinator { local_experts: false, speculator: false }];
         let mut manifest = cuteafd_loader::plan::files::manifest_roles(target.path(), &roles).unwrap();
-        attach_snapshots(&mut manifest, &roles, &automatic).unwrap();
+        attach_snapshots(&mut manifest, &roles, &automatic, &original_view(target.path())).unwrap();
         for entry in std::fs::read_dir(&draft).unwrap() {
             let relative = format!("dflash/{}", entry.unwrap().file_name().to_str().unwrap());
             assert!(manifest.files.iter().any(|f| f.path == relative), "loader input missing: {relative}");
@@ -6904,14 +6968,14 @@ mod tests {
         input.no_speculator = true;
         let off = file_args(input, target.path()).unwrap();
         let mut manifest = cuteafd_loader::plan::files::manifest_roles(target.path(), &roles).unwrap();
-        attach_snapshots(&mut manifest, &roles, &off).unwrap();
+        attach_snapshots(&mut manifest, &roles, &off, &original_view(target.path())).unwrap();
         assert!(!manifest.files.iter().any(|f| f.path.starts_with("dflash/")));
         let external = cuteafd_loader_plan::plan::files::ReadRole::parse("drafter", ExpertPlacement::Local, false).unwrap();
         assert_eq!(external, cuteafd_loader_plan::plan::files::ReadRole::ExternalDrafter);
         let inventory = cuteafd_loader_placement::plan::Checkpoint::inventory(target.path()).unwrap();
         assert!(cuteafd_loader::plan::files::required_tensors(&inventory, external).unwrap().is_empty());
         let mut manifest = cuteafd_loader::plan::files::manifest_roles(target.path(), &[external]).unwrap();
-        attach_snapshots(&mut manifest, &[external], &automatic).unwrap();
+        attach_snapshots(&mut manifest, &[external], &automatic, &original_view(target.path())).unwrap();
         assert!(manifest.files.iter().any(|f| f.path.starts_with("dflash/")));
     }
 
