@@ -860,9 +860,6 @@ def _export_exl3(extra, output, compute=None):
         raise ValueError(f"unsupported EXL3 codebook: {codebook}")
     compact = "--compact-companions" in extra
     role = extra[extra.index("--role") + 1] if "--role" in extra else "coordinator"
-    # FITQ t2p5 and the coordinator's Q pairs run the cooperative kernel only (#631, #796).
-    cooperative_only = (hasattr(package, "fitq_cooperative_only")
-                        and package.fitq_cooperative_only(codebook, bits, role))
     fitq_q = hasattr(package, "fitq_q") and package.fitq_q(codebook, bits)
     q_a8 = "--fitq-q-a8" in extra
     if q_a8 and not fitq_q:
@@ -875,6 +872,9 @@ def _export_exl3(extra, output, compute=None):
     else:
         profiles = (package.build_profiles(role, geometry) if "--source-package-layouts" in extra
                     else package.profiles_for_role(role, geometry))
+    # FITQ t2p5 and the coordinator's Q pairs run the cooperative kernel only (#631, #796).
+    cooperative_only = (hasattr(package, "fitq_cooperative_only")
+                        and package.fitq_cooperative_only(codebook, bits, role))
     for profile, width, experts, topk, dtype, _ in profiles:
         for rows in capacities:
             options = {"compile_only": True}
