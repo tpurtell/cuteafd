@@ -128,8 +128,8 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     }
     let spark_ranks = report.placement.spark_ranks();
     // The decode lanes' links, further slots' reduce outputs and the one prefill link.
-    let transport = if spark_ranks > 0 { v41::owners::transports_bytes(decode_rows, u64::from(lanes),
-        rows, spark_ranks, slots, options.resolved_spark_reply_format(false))? } else { 0 };
+    let transport = v41::owners::transports_bytes(decode_rows, u64::from(lanes),
+        rows, spark_ranks, slots, options.resolved_spark_reply_format(false))?;
     let mut fixed = fixed;
     if options.drafter_bytes > 0 {
         fixed.push(Demand::new(0, Category::Drafter, "external drafter weights",

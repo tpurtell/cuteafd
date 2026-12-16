@@ -99,12 +99,14 @@ pub fn transport_bytes(rows: u64, ranks: usize) -> Result<u64> {
 /// `decode_rows`), each of the `slots` prefill slots' reduce output at the
 /// unit `rows` (slot 0's FFN owner also holds the link), and the one prefill
 /// link's intake: every rank's partial-sum plane over its `slots` return slots.
+/// Without Sparks (`ranks` 0) nothing is linked and only the waves' outputs remain.
 pub fn transports_bytes(decode_rows: u64, lanes: u64, rows: u64, ranks: usize, slots: usize,
     format: cuteafd_core::SparkReplyFormat) -> Result<u64> {
     ensure!((1..=4).contains(&slots), "invalid V4.1 prefill slots");
     ensure!((1..=2).contains(&lanes), "invalid V4.1 decode lanes");
-    let lanes = lanes * transport_bytes(decode_rows, ranks)?;
     let outputs = slots as u64 * rows * 5120 * 2;
+    if ranks == 0 { return Ok(lanes * decode_rows * 5120 * 2 + outputs); }
+    let lanes = lanes * transport_bytes(decode_rows, ranks)?;
     Ok(lanes + outputs + cuteafd_loader_placement::serving_capacity::prefill_return_bytes_with_format(slots as u64, rows, ranks as u64, 5120, format)?)
 }
 
