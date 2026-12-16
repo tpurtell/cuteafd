@@ -4,7 +4,7 @@ use crate::shared::dense_trellis::{CoreWeightLayout, CoreWeights, Projection, Pr
 use crate::shared::experts::rtx::dense::DenseLoad;
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::weight_arena::{weight_allocation, DeviceWeightArena};
-use crate::shared::memory::Tag;
+use crate::shared::memory::{DeviceAllocation, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::dense_trellis::{DenseTrellisDispatch, DenseTrellisPolicy, TrellisDType};
@@ -585,87 +585,89 @@ pub fn wo_a_slice_view(
     })
 }
 
-/// Execute non-mutating inverse RoPE followed by 8 independent `[1024, 4096]` EXL3
-/// projections (`attn.wo_a.slice.{0..7}`) concatenated along the 8192 output axis into
-/// `grouped_output` (`[rows, 8192]`), strictly CUDA-graph-safe with zero host syncs.
-///
-/// `input` (`[rows, 32768]`) is NEVER modified in place so `capture()` + `replay()`
-/// over the same input buffer remain bit-identical.
-///
-/// # Safety
-/// All buffers live on the active stream's device, remain live through stream completion
-/// and any captured graph replay, and `rope_rotated`, `slice_in`, `slice_out`, and
-/// `grouped_output` do not alias `input` or each other.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn enqueue_grouped_wo_a(
-    norm: &V41AttentionOps<'_>,
-    row_copy: &V41PeerCopy<'_>,
-    projection: &Projection<'_>,
-    scratch: &ProjectionScratch<'_>,
-    slices: &[CoreWeights<'_>; WO_A_SLICES],
-    input: CuteafdDeviceBuffer,
-    frequencies: CuteafdDeviceBuffer,
-    rope_rotated: CuteafdDeviceBuffer,
-    slice_in: CuteafdDeviceBuffer,
-    slice_out: CuteafdDeviceBuffer,
-    grouped_output: CuteafdDeviceBuffer,
-    rows: u32,
-    stream: *mut c_void,
-) -> Result<()> {
-    let rows_usize = rows as usize;
-    ensure!(
-        rows_usize > 0 && rows_usize <= scratch.rows,
-        "EXL3 grouped wo_a live rows {rows} outside scratch capacity {}",
-        scratch.rows
-    );
-    ensure!(
-        input.bytes >= rows_usize * WO_A_FULL_IN_ROW_BYTES
-            && rope_rotated.bytes >= rows_usize * WO_A_FULL_IN_ROW_BYTES
-            && slice_in.bytes >= rows_usize * WO_A_SLICE_IN_ROW_BYTES
-            && slice_out.bytes >= rows_usize * WO_A_SLICE_OUT_ROW_BYTES
-            && grouped_output.bytes >= rows_usize * WO_A_FULL_OUT_ROW_BYTES,
-        "EXL3 grouped wo_a staging or plane buffer too small for {rows} rows"
-    );
-    ensure!(
-        input.ptr != rope_rotated.ptr,
-        "EXL3 grouped wo_a inverse RoPE must not mutate input in place"
-    );
-    // 1. Non-mutating inverse RoPE: [rows, 64, 512] -> rope_rotated [rows, 64, 512].
-    unsafe {
-        norm.rope(input, frequencies, rope_rotated, rows, 64, true, stream)?;
+/// The eight EXL3 slices of `attn.wo_a` at work: their program and the device memory it runs on, for units of up to
+/// a fixed number of rows. The backbone's output storage and every drafter stage own one.
+pub struct GroupedWoA<'a> {
+    projection: Projection<'a>,
+    scratch: ProjectionScratch<'a>,
+    row_copy: V41PeerCopy<'a>,
+    /// The rows after the inverse RoPE (BF16 `[rows, 32768]`).
+    rotated: DeviceAllocation<'a>,
+    /// One slice's gathered input and its output.
+    slice_in: DeviceAllocation<'a>,
+    slice_out: DeviceAllocation<'a>,
+}
+
+impl<'a> GroupedWoA<'a> {
+    /// Device bytes of [`Self::new`], without allocating them.
+    pub fn device_bytes(device: Device<'_>, programs: &Programs<'_>, slices: &[CoreWeights<'_>; WO_A_SLICES],
+        rows: usize) -> Result<usize> {
+        Ok(scratch_bytes_for_weights(device, programs, &slices[0], rows, TrellisDType::Bf16)?
+            + rows * WO_A_SLICE_STAGING_ROW_BYTES + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
     }
-    // 2. For each of the 8 head-groups g in 0..8:
-    //    gather [rows, 4096] (pitch 65536) -> slice_in [rows, 4096],
-    //    project 4096 -> 1024 via slices[g],
-    //    scatter slice_out [rows, 1024] -> grouped_output + g * 2048 (pitch 16384).
-    for (g, slice_weights) in slices.iter().enumerate() {
-        let src = wo_a_slice_view(rope_rotated, g, WO_A_SLICE_IN_ROW_BYTES)?;
-        let dst = wo_a_slice_view(grouped_output, g, WO_A_SLICE_OUT_ROW_BYTES)?;
-        unsafe {
-            row_copy.launch_rows(
-                slice_in,
-                src,
-                WO_A_SLICE_IN_ROW_BYTES,
-                rows_usize,
-                WO_A_SLICE_IN_ROW_BYTES,
-                WO_A_FULL_IN_ROW_BYTES,
-                stream,
-            )?;
-        }
-        projection.local(rows_usize, slice_in, slice_weights, scratch, slice_out, stream)?;
-        unsafe {
-            row_copy.launch_rows(
-                dst,
-                slice_out,
-                WO_A_SLICE_OUT_ROW_BYTES,
-                rows_usize,
-                WO_A_FULL_OUT_ROW_BYTES,
-                WO_A_SLICE_OUT_ROW_BYTES,
-                stream,
-            )?;
-        }
+
+    pub fn new(device: Device<'a>, programs: &'a Programs<'a>, slices: &[CoreWeights<'_>; WO_A_SLICES], rows: usize,
+        tag: Tag) -> Result<Self> {
+        let projection = load_projection(device, programs, &slices[0], rows, TrellisDType::Bf16)?;
+        let scratch = allocate_packed_scratch(device, &projection, rows, tag)?;
+        let plane = |row_bytes: usize| DeviceAllocation::new(device.library, rows * row_bytes, tag);
+        Ok(Self {
+            projection,
+            scratch,
+            row_copy: device.library.v41_peer_copy()?,
+            rotated: plane(WO_A_FULL_IN_ROW_BYTES)?,
+            slice_in: DeviceAllocation::aligned_64k(device.library, rows * WO_A_SLICE_IN_ROW_BYTES, tag)?,
+            slice_out: plane(WO_A_SLICE_OUT_ROW_BYTES)?,
+        })
     }
-    Ok(())
+
+    /// Inverse RoPE of `input` (`[rows, 32768]`), then the eight `[1024, 4096]` slices, concatenated into `output`
+    /// (`[rows, 8192]`). Graph-safe: no host synchronization, and `input` stays as it is, so a replay over it
+    /// repeats the result.
+    ///
+    /// # Safety
+    /// All buffers live on the stream's device and stay live through its completion and every captured graph's
+    /// replay. `output` aliases neither `input` nor this owner's memory.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn enqueue(
+        &self,
+        norm: &V41AttentionOps<'_>,
+        slices: &[CoreWeights<'_>; WO_A_SLICES],
+        input: CuteafdDeviceBuffer,
+        frequencies: CuteafdDeviceBuffer,
+        output: CuteafdDeviceBuffer,
+        rows: u32,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let rows_usize = rows as usize;
+        ensure!(
+            rows_usize > 0 && rows_usize <= self.scratch.rows,
+            "EXL3 grouped wo_a live rows {rows} outside scratch capacity {}",
+            self.scratch.rows
+        );
+        ensure!(
+            input.bytes >= rows_usize * WO_A_FULL_IN_ROW_BYTES && output.bytes >= rows_usize * WO_A_FULL_OUT_ROW_BYTES,
+            "EXL3 grouped wo_a input or output too small for {rows} rows"
+        );
+        let (rotated, slice_in, slice_out) = (self.rotated.buffer, self.slice_in.buffer, self.slice_out.buffer);
+        unsafe {
+            norm.rope(input, frequencies, rotated, rows, 64, true, stream)?;
+        }
+        for (g, weights) in slices.iter().enumerate() {
+            let src = wo_a_slice_view(rotated, g, WO_A_SLICE_IN_ROW_BYTES)?;
+            let dst = wo_a_slice_view(output, g, WO_A_SLICE_OUT_ROW_BYTES)?;
+            unsafe {
+                self.row_copy.launch_rows(slice_in, src, WO_A_SLICE_IN_ROW_BYTES, rows_usize,
+                    WO_A_SLICE_IN_ROW_BYTES, WO_A_FULL_IN_ROW_BYTES, stream)?;
+            }
+            self.projection.local(rows_usize, slice_in, weights, &self.scratch, slice_out, stream)?;
+            unsafe {
+                self.row_copy.launch_rows(dst, slice_out, WO_A_SLICE_OUT_ROW_BYTES, rows_usize,
+                    WO_A_FULL_OUT_ROW_BYTES, WO_A_SLICE_OUT_ROW_BYTES, stream)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Exact EXL3 dense weight bundle for V4.1 dSpark MTP stages `0..3` (`K4` on MIN,
@@ -994,7 +996,7 @@ mod tests {
             }
         }
 
-        // Simulate our exact gather -> slice GEMM -> scatter sequence from `enqueue_grouped_wo_a`.
+        // Simulate our exact gather -> slice GEMM -> scatter sequence from `GroupedWoA::enqueue`.
         let mut actual = vec![0.0f32; rows * full_out];
         let mut slice_in = vec![0.0f32; rows * in_per_slice];
         let mut slice_out = vec![0.0f32; rows * out_per_slice];
@@ -1236,7 +1238,7 @@ mod tests {
     }
 
     /// Deterministic 17-tile prototype bank for slice `g in 0..8` shared between the
-    /// CPU decoder cross-check test and the SM120 GPU `enqueue_grouped_wo_a` oracle.
+    /// CPU decoder cross-check test and the SM120 GPU `GroupedWoA` oracle.
     fn wo_a_test_tile_bank(g: usize) -> Vec<[u16; 80]> {
         let mut tile_bank = Vec::with_capacity(17);
         for t in 0..17usize {
@@ -1278,12 +1280,12 @@ mod tests {
         Ok(())
     }
 
-    /// Real SM120 GPU oracle for [`enqueue_grouped_wo_a`]:
+    /// Real SM120 GPU oracle for [`GroupedWoA`]:
     /// - 8 distinguishable K5 MUL1 `[1024, 4096]` slices (distinct trellis patterns, `suh`, `svh`)
     /// - Nonzero distinct positions `[7, 42, 137]` with non-trivial RoPE angles in dims `448..512`
     /// - Compares GPU eager output against independent host decoded reference (inverse RoPE + MUL1)
     /// - Proves `input` buffer is not mutated in place
-    /// - Captures `enqueue_grouped_wo_a` into a CUDA graph, zeroes output, replays, and asserts bit-exactness
+    /// - Captures it into a CUDA graph, zeroes output, replays, and asserts bit-exactness
     /// - Negative controls verify swapped slices AND flipped RoPE sign both fail the reference bar.
     ///
     /// Run on SM120 GPU with `CUTEAFD_NATIVE_LIBRARY` and `CUTEAFD_PROGRAM_MANIFEST` (or installed `/opt/cuteafd/share/PROGRAMS.json`):
@@ -1495,14 +1497,9 @@ mod tests {
 
         // Allocate GPU buffers + projection + scratch.
         let norm = library.v41_attention_ops()?;
-        let row_copy = library.v41_peer_copy()?;
-        let projection = load_projection(device, &programs, &gpu_slices[0], rows, TrellisDType::Bf16)?;
-        let scratch = allocate_packed_scratch(device, &projection, rows, Tag::workspace("v41/test-wo-a"))?;
+        let grouped = GroupedWoA::new(device, &programs, &gpu_slices, rows, Tag::workspace("v41/test-wo-a"))?;
         let d_input = Allocation::new(device, rows * WO_A_FULL_IN_ROW_BYTES, Tag::workspace("v41/test-wo-a"))?;
         let d_freq = Allocation::new(device, rows * 256, Tag::workspace("v41/test-wo-a"))?;
-        let d_rope_rot = Allocation::new(device, rows * WO_A_FULL_IN_ROW_BYTES, Tag::workspace("v41/test-wo-a"))?;
-        let d_slice_in = Allocation::new(device, rows * WO_A_SLICE_IN_ROW_BYTES, Tag::workspace("v41/test-wo-a"))?;
-        let d_slice_out = Allocation::new(device, rows * WO_A_SLICE_OUT_ROW_BYTES, Tag::workspace("v41/test-wo-a"))?;
         let d_out = Allocation::new(device, rows * WO_A_FULL_OUT_ROW_BYTES, Tag::workspace("v41/test-wo-a"))?;
         device.run(|| library.copy_h2d(d_input.buffer, &input_bytes))?;
         device.run(|| library.copy_h2d(d_freq.buffer, &freq_bytes))?;
@@ -1511,29 +1508,19 @@ mod tests {
         let run_res = (|| -> Result<()> {
             // 1. Eager launch.
             unsafe {
-                enqueue_grouped_wo_a(
-                    &norm, &row_copy, &projection, &scratch, &gpu_slices,
-                    d_input.buffer, d_freq.buffer, d_rope_rot.buffer,
-                    d_slice_in.buffer, d_slice_out.buffer, d_out.buffer,
-                    rows as u32, stream,
-                )?;
+                grouped.enqueue(&norm, &gpu_slices, d_input.buffer, d_freq.buffer, d_out.buffer, rows as u32, stream)?;
                 library.cuda_stream_synchronize(stream)?;
             }
             let mut eager_bytes = vec![0u8; rows * WO_A_FULL_OUT_ROW_BYTES];
             let mut input_after = vec![0u8; input_bytes.len()];
             device.run(|| library.copy_d2h_quiescent(&mut eager_bytes, d_out.buffer))?;
             device.run(|| library.copy_d2h_quiescent(&mut input_after, d_input.buffer))?;
-            assert_eq!(input_after, input_bytes, "enqueue_grouped_wo_a must not mutate input in place");
+            assert_eq!(input_after, input_bytes, "GroupedWoA must not mutate its input");
 
             // 2. CUDA graph capture + zero output + replay.
             unsafe {
                 library.cuda_graph_begin_capture(stream)?;
-                enqueue_grouped_wo_a(
-                    &norm, &row_copy, &projection, &scratch, &gpu_slices,
-                    d_input.buffer, d_freq.buffer, d_rope_rot.buffer,
-                    d_slice_in.buffer, d_slice_out.buffer, d_out.buffer,
-                    rows as u32, stream,
-                )?;
+                grouped.enqueue(&norm, &gpu_slices, d_input.buffer, d_freq.buffer, d_out.buffer, rows as u32, stream)?;
             }
             let (exec, nodes, _, _, _) = unsafe { library.cuda_graph_end_capture_topology(stream)? };
             let replay_res = (|| -> Result<Vec<u8>> {
@@ -1560,7 +1547,7 @@ mod tests {
             let err = rel_l2(&gpu_f32, &expected);
             assert!(
                 err < 0.02,
-                "GPU enqueue_grouped_wo_a relative L2 error vs decoded host reference too high: {err:.6}"
+                "GPU GroupedWoA relative L2 error vs decoded host reference too high: {err:.6}"
             );
             Ok(())
         })();

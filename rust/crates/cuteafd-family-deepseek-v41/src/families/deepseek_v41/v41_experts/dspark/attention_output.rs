@@ -1,15 +1,14 @@
 //! Inverse RoPE -> grouped FP8 wo_a -> native FP8 wo_b in caller stream order.
 use crate::shared::decode_graph::{fatal_drain, BindingGraphs};
 use super::{DsparkProjection, DsparkWeights, ProjectionKind};
-use crate::families::deepseek_v41::v41_trellis_core::{self, DsparkDenseTrellisWeights};
-use crate::shared::dense_trellis::{CoreWeights, Projection, ProjectionScratch};
+use crate::families::deepseek_v41::v41_trellis_core::{self, DsparkDenseTrellisWeights, GroupedWoA};
+use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::{
-    CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan, V41PeerCopy,
+    CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan,
 };
 use std::ffi::c_void;
 
@@ -22,14 +21,9 @@ enum GroupedOutputBackend<'weights, 'library> {
         weight: CuteafdDeviceBuffer,
     },
     Trellis {
-        wo_a_proj: Projection<'library>,
-        wo_a_scratch: ProjectionScratch<'library>,
+        grouped: GroupedWoA<'library>,
         wo_a: &'weights [CoreWeights<'library>; v41_trellis_core::WO_A_SLICES],
         norm: V41AttentionOps<'library>,
-        row_copy: V41PeerCopy<'library>,
-        rope_rotated: DeviceAllocation<'library>,
-        slice_in: DeviceAllocation<'library>,
-        slice_out: DeviceAllocation<'library>,
     },
 }
 
@@ -94,21 +88,10 @@ impl<'weights, 'library> DsparkAttentionOutput<'weights, 'library> {
         capacity: u32,
     ) -> Result<usize> {
         ensure!((1..=4096).contains(&capacity), "invalid dSpark attention output capacity");
-        let wo_a = &trellis.stage(stage)?.wo_a[0];
-        let device = Device { library, id: wo_a.payload.buffer.device_id };
-        let scratch = v41_trellis_core::scratch_bytes_for_weights(
-            device,
-            trellis.programs,
-            wo_a,
-            capacity as usize,
-            TrellisDType::Bf16,
-        )?;
-        Ok(scratch
-            + capacity as usize * (65536 + 256 + v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES)
-            + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 65536)
-            + cuteafd_core::aligned_device::aligned_64k_pad(
-                capacity as usize * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES,
-            ))
+        let wo_a = &trellis.stage(stage)?.wo_a;
+        let device = Device { library, id: wo_a[0].payload.buffer.device_id };
+        Ok(GroupedWoA::device_bytes(device, trellis.programs, wo_a, capacity as usize)? + capacity as usize * 256
+            + cuteafd_core::aligned_device::aligned_64k_backing_bytes(capacity as usize * 65536))
     }
 
     pub fn trellis_device_bytes(
@@ -138,10 +121,7 @@ impl<'weights, 'library> DsparkAttentionOutput<'weights, 'library> {
         let stage_weights = trellis.stage(stage)?;
         let device = Device { library, id: library.cuda_get_device()? };
         let tag = Tag::drafter_workspace("v41/draft-attention-output");
-        let wo_a_proj = v41_trellis_core::load_projection(
-            device, trellis.programs, &stage_weights.wo_a[0], capacity as usize, TrellisDType::Bf16,
-        )?;
-        let wo_a_scratch = v41_trellis_core::allocate_packed_scratch(device, &wo_a_proj, capacity as usize, tag)?;
+        let grouped = GroupedWoA::new(device, trellis.programs, &stage_weights.wo_a, capacity as usize, tag)?;
         let wo_b_budget = DsparkProjection::trellis_device_bytes(
             library, trellis, ProjectionKind::OutputB(stage), capacity, false,
         )?;
@@ -152,14 +132,9 @@ impl<'weights, 'library> DsparkAttentionOutput<'weights, 'library> {
         Ok(Self {
             standalone: &weights.standalone,
             backend: GroupedOutputBackend::Trellis {
-                wo_a_proj,
-                wo_a_scratch,
+                grouped,
                 wo_a: &stage_weights.wo_a,
                 norm: library.v41_attention_ops()?,
-                row_copy: library.v41_peer_copy()?,
-                rope_rotated: DeviceAllocation::new(library, capacity as usize * v41_trellis_core::WO_A_FULL_IN_ROW_BYTES, tag)?,
-                slice_in: DeviceAllocation::aligned_64k(library, capacity as usize * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES, tag)?,
-                slice_out: DeviceAllocation::new(library, capacity as usize * v41_trellis_core::WO_A_SLICE_OUT_ROW_BYTES, tag)?,
             },
             projection,
             input: DeviceAllocation::aligned_64k(library, capacity as usize * 65536, tag)?,
@@ -221,32 +196,8 @@ impl DsparkAttentionOutput<'_, '_> {
                         stream,
                     )?;
                 }
-                GroupedOutputBackend::Trellis {
-                    wo_a_proj,
-                    wo_a_scratch,
-                    wo_a,
-                    norm,
-                    row_copy,
-                    rope_rotated,
-                    slice_in,
-                    slice_out,
-                } => {
-                    v41_trellis_core::enqueue_grouped_wo_a(
-                        norm,
-                        row_copy,
-                        wo_a_proj,
-                        wo_a_scratch,
-                        wo_a,
-                        self.input.buffer,
-                        self.frequencies.buffer,
-                        rope_rotated.buffer,
-                        slice_in.buffer,
-                        slice_out.buffer,
-                        self.projection.input(),
-                        rows,
-                        stream,
-                    )?;
-                }
+                GroupedOutputBackend::Trellis { grouped, wo_a, norm } => grouped.enqueue(norm, wo_a, self.input.buffer,
+                    self.frequencies.buffer, self.projection.input(), rows, stream)?,
             }
             self.projection.enqueue(
                 self.projection.input(),

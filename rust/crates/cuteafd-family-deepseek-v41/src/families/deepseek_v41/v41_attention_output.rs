@@ -5,7 +5,7 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionOutput;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use crate::families::deepseek_v41::v41_trellis_core;
+use crate::families::deepseek_v41::v41_trellis_core::{self, GroupedWoA};
 use crate::shared::dense_trellis::{CoreWeights, Projection, ProjectionScratch};
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
@@ -13,7 +13,7 @@ use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{
-    CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan, V41PeerCopy,
+    CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan,
 };
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
@@ -233,9 +233,7 @@ impl<'a> AttentionOutputWeights<'a> {
             }
             OutputWeightsBackend::Trellis { programs, wo_a, wo_b } => {
                 let device = Device { library: self.library, id: self.device_id() };
-                let wo_a_scratch = v41_trellis_core::scratch_bytes_for_weights(
-                    device, programs, &wo_a[0], unit as usize, TrellisDType::Bf16,
-                )?;
+                let grouped = GroupedWoA::device_bytes(device, programs, wo_a, unit as usize)?;
                 let wo_b_scratch = match wo_b {
                     Some(w) => v41_trellis_core::scratch_bytes_for_weights(
                         device, programs, w, unit as usize, TrellisDType::Bf16,
@@ -254,11 +252,7 @@ impl<'a> AttentionOutputWeights<'a> {
                         }
                     })
                     .sum();
-                let staging = unit as usize * v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES
-                    + cuteafd_core::aligned_device::aligned_64k_pad(
-                        unit as usize * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES,
-                    );
-                Ok(wo_a_scratch + wo_b_scratch + staging + planes)
+                Ok(grouped + wo_b_scratch + planes)
             }
         }
     }
@@ -323,10 +317,7 @@ impl<'a> AttentionOutputWeights<'a> {
             }
             OutputWeightsBackend::Trellis { programs, wo_a, wo_b } => {
                 let device = Device { library: self.library, id: self.library.cuda_get_device()? };
-                let wo_a_proj = v41_trellis_core::load_projection(device, programs, &wo_a[0], unit as usize, TrellisDType::Bf16)?;
-                let wo_a_scratch = v41_trellis_core::allocate_packed_scratch(
-                    device, &wo_a_proj, unit as usize, Tag::workspace("v41/attention-output"),
-                )?;
+                let grouped = GroupedWoA::new(device, programs, wo_a, unit as usize, Tag::workspace("v41/attention-output"))?;
                 let (wo_b_proj, wo_b_scratch) = match wo_b {
                     Some(w) => {
                         let proj = v41_trellis_core::load_projection(device, programs, w, unit as usize, TrellisDType::Bf16)?;
@@ -337,22 +328,7 @@ impl<'a> AttentionOutputWeights<'a> {
                     }
                     None => (None, None),
                 };
-                OutputStorageBackend::Trellis {
-                    wo_a_proj,
-                    wo_a_scratch,
-                    wo_b_proj,
-                    wo_b_scratch,
-                    row_copy: self.library.v41_peer_copy()?,
-                    rope_rotated: DeviceAllocation::new(
-                        self.library, unit as usize * v41_trellis_core::WO_A_FULL_IN_ROW_BYTES, Tag::workspace("v41/attention-output"),
-                    )?,
-                    slice_in: DeviceAllocation::aligned_64k(
-                        self.library, unit as usize * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES, Tag::workspace("v41/attention-output"),
-                    )?,
-                    slice_out: DeviceAllocation::new(
-                        self.library, unit as usize * v41_trellis_core::WO_A_SLICE_OUT_ROW_BYTES, Tag::workspace("v41/attention-output"),
-                    )?,
-                }
+                OutputStorageBackend::Trellis { grouped, wo_b_proj, wo_b_scratch }
             }
         };
         let storage = AttentionOutputStorage {
@@ -441,14 +417,9 @@ enum OutputStorageBackend<'a> {
         alpha: DeviceAllocation<'a>,
     },
     Trellis {
-        wo_a_proj: Projection<'a>,
-        wo_a_scratch: ProjectionScratch<'a>,
+        grouped: GroupedWoA<'a>,
         wo_b_proj: Option<Projection<'a>>,
         wo_b_scratch: Option<ProjectionScratch<'a>>,
-        row_copy: V41PeerCopy<'a>,
-        rope_rotated: DeviceAllocation<'a>,
-        slice_in: DeviceAllocation<'a>,
-        slice_out: DeviceAllocation<'a>,
     },
 }
 
@@ -644,33 +615,9 @@ impl AttentionOutputWave<'_, '_> {
                     )?;
                 }
                 (
-                    OutputStorageBackend::Trellis {
-                        wo_a_proj,
-                        wo_a_scratch,
-                        row_copy,
-                        rope_rotated,
-                        slice_in,
-                        slice_out,
-                        ..
-                    },
+                    OutputStorageBackend::Trellis { grouped, .. },
                     OutputWeightsBackend::Trellis { wo_a, .. },
-                ) => {
-                    v41_trellis_core::enqueue_grouped_wo_a(
-                        &self.norm,
-                        row_copy,
-                        wo_a_proj,
-                        wo_a_scratch,
-                        wo_a,
-                        self.b(0),
-                        self.b(4),
-                        rope_rotated.buffer,
-                        slice_in.buffer,
-                        slice_out.buffer,
-                        self.b(1),
-                        rows,
-                        stream,
-                    )?;
-                }
+                ) => grouped.enqueue(&self.norm, wo_a, self.b(0), self.b(4), self.b(1), rows, stream)?,
                 _ => anyhow::bail!("attention output grouped storage and weight backends differ"),
             }
         }
