@@ -400,6 +400,7 @@ fn validate_exl3_owner_manifests(
         for (m, &cap) in manifests.iter().zip(capacities) {
             anyhow::ensure!(m["compute"] == serde_json::json!([12, 1]) && m["sms"] == 48 && m["intermediate"] == u64::from(width)
                 && m["output_dtype"] == "bf16" && m.get("input_format").is_none_or(|v| v == "bf16")
+                && (m["descriptor_rows"] == 7) == compact
                 && tiers.is_none_or(|t| m["bits"] == serde_json::json!(t)),
                 "invalid DeepSeek V4.1 SM121 EXL3 manifest for width{width}/m{cap}");
             if let Some(codebook) = codebook { codebook.check_aot_manifest(m)?; }

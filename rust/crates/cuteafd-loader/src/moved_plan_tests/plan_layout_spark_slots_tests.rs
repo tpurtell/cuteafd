@@ -525,6 +525,7 @@ mod tests {
         use serde_json::json;
         // v3.0.1 SM121 TP2 maxima. rotation_up aliases rotation_gate at
         // m4096, but smaller capacities retain a separate owner of that name.
+        // V4.1 has no calibrated number: its owners are sized from the package itself.
         for (family, hidden, topk, arenas, expected) in [
             ("glm5_flash", 4096, 8, vec![("rotation_gate", 268_435_456), ("rotation_up", 8_388_608),
                 ("fc1", 134_217_728), ("activated", 67_108_864), ("output", 33_554_432),
@@ -536,11 +537,6 @@ mod tests {
                 ("packed_route_indices", 195_072), ("block_expert_ids", 3_048), ("packed_route_count", 16),
                 ("expert_offsets", 1_540), ("expert_counts", 1_536),
                 ("fc1_scratch", 12_582_912), ("fc2_scratch", 12_582_912)], 853_538_116),
-            ("deepseek_v41", 5120, 6, vec![("rotation_gate", 251_658_240), ("rotation_up", 251_658_240),
-                ("fc1", 113_246_208), ("activated", 56_623_104), ("output", 41_943_040),
-                ("packed_route_indices", 109_056), ("block_expert_ids", 13_632), ("packed_route_count", 16),
-                ("expert_offsets", 1_540), ("expert_counts", 1_536),
-                ("fc1_scratch", 3_145_728), ("fc2_scratch", 3_145_728)], 849_919_644),
         ] {
             let manifests = cuteafd_core::EXL3_CAPACITIES.into_iter().map(|rows| {
                 let mut buffers = serde_json::Map::new();
@@ -839,6 +835,15 @@ mod tests {
         let error = recorded_exl3_owner_bytes_for(&[row([3, 4])], "deepseek_v41", geometry, 1152, 2, false,
             Some(Exl3Codebook::Mul1), Some(&[25, 3]), Policy::Exact, single).unwrap_err().to_string();
         assert!(error.contains("invalid DeepSeek V4.1 SM121 EXL3 manifest for width1152/m1"), "{error}");
+        // A compact package names its seven descriptor rows; neither kind stands in for the other.
+        for (compact, descriptor_rows, valid) in [(false, 3, true), (false, 7, false), (true, 7, true), (true, 3, false)] {
+            let mut row = row([25, 3]);
+            row["compact"] = compact.into();
+            for manifest in row["manifests"].as_array_mut().unwrap() { manifest["descriptor_rows"] = descriptor_rows.into(); }
+            let owner = recorded_exl3_owner_bytes_for(&[row], "deepseek_v41", geometry, 1152, 2, compact,
+                Some(Exl3Codebook::Mul1), Some(&[25, 3]), Policy::Exact, single);
+            assert_eq!(owner.is_ok(), valid, "compact {compact}, {descriptor_rows} rows: {owner:?}");
+        }
         let error = exl3_owner_bytes("deepseek_v41", geometry, single, None).unwrap_err().to_string();
         assert!(error.contains("no calibrated Spark EXL3 scratch for deepseek_v41"), "{error}");
         Ok(())

@@ -49,18 +49,30 @@ fn engram_tensor(layers: &[usize], name: &str, part: &str) -> bool {
     layers.iter().any(|layer| name.strip_prefix(&format!("layers.{layer}.engram.")).is_some_and(|rest| rest.starts_with(part)))
 }
 
-/// Select `view`'s Engram source. `explicit` is the snapshot the launcher resolved; without one a
-/// checkpoint that needs tables takes the pinned official checkpoint of its own hub cache. A
-/// checkpoint with its own tables takes none.
+/// Whether `view` is an EXL3 checkpoint whose Engram source is still to be selected.
+pub fn needs_engram_source(view: &CheckpointView) -> Result<bool> {
+    Ok(is_v41_exl3(&view.config()?) && view.companion().is_none())
+}
+
+/// An EXL3 checkpoint's own Engram tables have no loader: every one so far takes them from another checkpoint.
+fn refuse_own_tables(view: &CheckpointView) -> Result<()> {
+    let layers = engram_layers(&view.config()?);
+    let own = view.weight_map().and_then(|map| map.keys().find(|name| engram_tensor(&layers, name, "embed.")));
+    ensure!(own.is_none(), "{}: an EXL3 checkpoint with its own Engram tables is unsupported ({})",
+        view.snapshot().display(), own.map_or("", String::as_str));
+    Ok(())
+}
+
+/// Select `view`'s Engram source. `explicit` is the snapshot the launcher resolved; without one an EXL3
+/// checkpoint takes the pinned official checkpoint of its own hub cache. Any other checkpoint takes none.
 pub fn with_engram_source(view: CheckpointView, explicit: Option<&Path>) -> Result<CheckpointView> {
-    let config = view.config()?;
-    let layers = engram_layers(&config);
-    let own = view.weight_map().is_some_and(|map| map.keys().any(|name| engram_tensor(&layers, name, "embed.")));
-    if !is_v41_exl3(&config) || own || view.companion().is_some() {
+    if !needs_engram_source(&view)? {
         ensure!(explicit.is_none(), "{} takes no separate Engram tables; unset ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION",
             view.snapshot().display());
         return Ok(view);
     }
+    refuse_own_tables(&view)?;
+    let layers = engram_layers(&view.config()?);
     let snapshot = match explicit {
         Some(snapshot) => snapshot.to_path_buf(),
         None => default_engram_snapshot(view.snapshot())?,
@@ -166,10 +178,18 @@ fn module_contract(stem: &str) -> CoreContract {
         view_varying: false, wide_inputs: false }
 }
 
+/// What the loader converts F16 tensor `name` to: router biases to F32, matrices to BF16. Nothing converts the
+/// vision tower, the hyper-connections or any other tensor.
+fn f16_runs_as(name: &str) -> Option<DType> {
+    if name.ends_with(".ffn.gate.bias") || name.ends_with(".ffn.gate.bias_vl") { Some(DType::F32) }
+    else if name.ends_with(".weight") && !name.starts_with("vision.") && !name.starts_with("aligner.") { Some(DType::Bf16) }
+    else { None }
+}
+
 /// Auxiliary matrices and router biases may be stored in F16; they run in the official dtype.
 fn stored_as(official: &ExpectedTensor, actual: &SafetensorsTensorMetadata) -> ExpectedTensor {
     let mut spec = official.clone();
-    if actual.dtype == DType::F16 && matches!(official.dtype, DType::Bf16 | DType::F32) {
+    if actual.dtype == DType::F16 && f16_runs_as(&actual.name).as_ref() == Some(&official.dtype) {
         spec.bytes = spec.bytes / if official.dtype == DType::F32 { 2 } else { 1 };
         spec.dtype = DType::F16;
     }
@@ -180,8 +200,7 @@ fn stored_as(official: &ExpectedTensor, actual: &SafetensorsTensorMetadata) -> E
 /// as the official checkpoint stores them. An EXL3 module's own vectors stay F16.
 pub fn resident_dtype(tensor: &SafetensorsTensorMetadata) -> DType {
     match &tensor.dtype {
-        DType::F16 if tensor.name.ends_with(".ffn.gate.bias") => DType::F32,
-        DType::F16 if tensor.name.ends_with(".weight") => DType::Bf16,
+        DType::F16 => f16_runs_as(&tensor.name).unwrap_or(DType::F16),
         stored => stored.clone(),
     }
 }
@@ -210,6 +229,7 @@ pub fn core_layout(projection: &CoreProjection, rank: usize, ranks: usize) -> Re
 /// projection, an EXL3 core module, an official tensor, or named as unused.
 pub fn read_v41_exl3_catalog(checkpoint: &Checkpoint) -> Result<OfficialV41Catalog> {
     let view = checkpoint.view.as_ref().context("a V4.1 EXL3 catalog needs a selected checkpoint view")?;
+    if view.companion().is_none() { refuse_own_tables(view)?; }
     let companion = view.companion().with_context(|| format!("{TABLES}: this checkpoint stores none and no source was selected"))?;
     ensure!(checkpoint.missing_shards.is_empty(), "V4.1 EXL3 catalog needs readable shards: {:?}", checkpoint.missing_shards);
     let config = exl3_config(&checkpoint.config, Some(companion))?;
@@ -337,7 +357,7 @@ mod tests {
         let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
         let error = || format!("{:#}", read_official_v41_catalog(&snapshot).unwrap_err());
         type Edit = fn(&mut Vec<Tensor>);
-        let cases: [(Edit, &str); 7] = [
+        let cases: [(Edit, &str); 10] = [
             (|t| t.push(("vision.surprise.weight".into(), "BF16", vec![4])), "unexpected checkpoint tensor vision.surprise.weight"),
             (|t| t.retain(|(name, ..)| name != "norm.weight"), "lacks 1 official tensors: norm.weight"),
             (|t| t.retain(|(name, ..)| !name.starts_with("head.")), "missing EXL3 module head"),
@@ -345,6 +365,10 @@ mod tests {
             (|t| t.iter_mut().find(|(name, ..)| name == "mtp.1.ffn.gate.bias").unwrap().2 = vec![127], "mtp.1.ffn.gate.bias shape mismatch"),
             (|t| t.retain(|(name, ..)| name != "mtp.0.ffn.gate.bias"), "lacks 1 official tensors: mtp.0.ffn.gate.bias"),
             (|t| t.push(("mtp.0.ffn.gate.bias_vl".into(), "F32", vec![128])), ""),
+            // Nothing converts these from F16.
+            (|t| t.iter_mut().find(|(name, ..)| name == "mtp.0.hc_attn_base").unwrap().1 = "F16", "mtp.0.hc_attn_base dtype mismatch"),
+            (|t| t.iter_mut().find(|(name, ..)| name == "mtp.0.attn.attn_sink").unwrap().1 = "F16", "mtp.0.attn.attn_sink dtype mismatch"),
+            (|t| t.iter_mut().find(|(name, ..)| name == "aligner.w1.weight").unwrap().1 = "F16", "aligner.w1.weight dtype mismatch"),
         ];
         for (edit, expected) in cases {
             edit_shard(&snapshot, REST, V41_EXL3_MAX, edit);
@@ -355,6 +379,25 @@ mod tests {
         // The target's image-token router bias is not optional.
         edit_shard(&snapshot, "model-00008-of-00041.safetensors", V41_EXL3_MAX, |t| t.retain(|(name, ..)| !name.ends_with(".bias_vl")));
         assert!(error().contains("layers.7.ffn.gate.bias_vl"), "{}", error());
+        // It may be stored in F16, and then takes twice its stored bytes.
+        edit_shard(&snapshot, "model-00008-of-00041.safetensors", V41_EXL3_MAX, |t| for tensor in t.iter_mut() {
+            if tensor.0.ends_with(".gate.bias_vl") { tensor.1 = "F16"; }
+        });
+        let catalog = read_official_v41_catalog(&snapshot).unwrap();
+        let bias = &catalog.tensor("layers.7.ffn.gate.bias_vl").unwrap().metadata;
+        assert_eq!((&bias.dtype, resident_dtype(bias), bias.byte_length, resident_bytes(bias)), (&DType::F16, DType::F32, 768, 1536));
+    }
+
+    #[test]
+    fn exl3_checkpoints_with_their_own_tables_are_refused_wherever_they_open() {
+        let home = tempfile::tempdir().unwrap();
+        let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
+        edit_shard(&snapshot, REST, V41_EXL3_MAX, |t| t.push(("layers.1.engram.embed.weight".into(), "F8_E4M3", vec![4, 256])));
+        let view = CheckpointView::select(&snapshot, CoreView::Original).unwrap();
+        let checkpoint = Checkpoint::open_view_for_role(&view, "full catalog", |_| true).unwrap();
+        for error in [with_engram_source(view, None).unwrap_err(), read_v41_exl3_catalog(&checkpoint).unwrap_err()] {
+            assert!(error.to_string().contains("its own Engram tables is unsupported (layers.1.engram.embed.weight)"), "{error:#}");
+        }
     }
 
     #[test]

@@ -38,10 +38,14 @@ pub fn hub_source(snapshot: &Path) -> Option<(String, String)> {
 }
 
 /// What names a shard's bytes without reading them: the hub cache's content-addressed blob, else
-/// the file itself.
+/// the file itself with its length and time.
 fn shard_identity(path: &Path) -> Result<String> {
     let file = std::fs::canonicalize(path)?;
-    if file.parent().and_then(Path::file_name).is_some_and(|name| name == "blobs") {
+    // Only the hub's `models--ORG--NAME/blobs` is named by content.
+    let named = |path: Option<&Path>, test: fn(&str) -> bool|
+        path.and_then(Path::file_name).and_then(std::ffi::OsStr::to_str).is_some_and(test);
+    let blobs = file.parent();
+    if named(blobs, |name| name == "blobs") && named(blobs.and_then(Path::parent), |name| name.starts_with("models--")) {
         return Ok(format!("blob:{}", file.file_name().unwrap_or_default().to_string_lossy()));
     }
     let metadata = file.metadata()?;

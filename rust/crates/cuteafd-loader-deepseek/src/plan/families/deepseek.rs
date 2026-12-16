@@ -114,7 +114,13 @@ impl Family for DeepSeek {
                 strided_parts.entry(stem.into()).or_default().push((tensor.meta.name.clone(), tensor.meta.shape[0]));
             }
         }
-        Ok(Box::new(DeepSeekModel { exl3_tiers: exl3_target_tiers(checkpoint), strided_parts, id: self.id, spec, v4_config, config: checkpoint.config.clone() }))
+        // The checkpoint that stores the tables declares their layout.
+        let engram_storage = match checkpoint.view.as_ref().and_then(|view| view.companion()) {
+            Some(companion) => cuteafd_loader_io::read_json_file::<Value>(&companion.snapshot().join("config.json"))
+                .map_err(|error| ConfigError::from_anyhow(error.into()))?.get("engram_storage").cloned(),
+            None => checkpoint.config.get("engram_storage").cloned(),
+        };
+        Ok(Box::new(DeepSeekModel { exl3_tiers: exl3_target_tiers(checkpoint), strided_parts, engram_storage, id: self.id, spec, v4_config, config: checkpoint.config.clone() }))
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
@@ -404,6 +410,8 @@ struct DeepSeekModel {
     v4_config: Option<DeepseekV4Config>,
     config: Value,
     strided_parts: std::collections::BTreeMap<String, Vec<(String, usize)>>,
+    /// The declared layout of interleaved Engram tables; None for paired ones.
+    engram_storage: Option<Value>,
     /// Decoder tiers of the package every target EXL3 expert runs on.
     exl3_tiers: Option<Vec<usize>>,
 }
@@ -546,7 +554,7 @@ impl FamilyModel for DeepSeekModel {
                 let strided = operand.companions.iter().any(|s| s == "strided");
                 if strided {
                     require(self.id == "deepseek_v41", || "strided engram requires V4.1".into())?;
-                    let storage = self.config.get("engram_storage")
+                    let storage = self.engram_storage.as_ref()
                         .ok_or_else(|| "strided engram requires the checkpoint's fp8_row_interleaved_v1 declaration".to_string())?;
                     let storage = cuteafd_loader_placement::families::deepseek_v41::v41_config::EngramStorage::parse(storage)
                         .map_err(|error| format!("strided engram: {error:#}"))?;
@@ -557,7 +565,7 @@ impl FamilyModel for DeepSeekModel {
                         && self.strided_parts.get(stem) == Some(&parts.iter().map(|p| (p.tensor.clone(), p.rows)).collect()),
                         || "strided engram config/header part rows differ".into())?;
                 }
-                require(self.config.get("engram_storage").is_none() || strided,
+                require(self.engram_storage.is_none() || strided,
                     || "declared strided engram has a paired tensor layout".into())?;
                 require(operand.is_fp8_row_groups(32, &[ScaleEncoding::Ue8m0]) || operand.is_nvfp4(),
                     || format!("engram rows are E4M3 with UE8M0 1x32 scales or NVFP4; found {}", describe(operand)))

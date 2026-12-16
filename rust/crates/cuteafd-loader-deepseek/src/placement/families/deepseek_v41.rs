@@ -318,9 +318,9 @@ fn expert_workspace(
 pub fn exl3_draft_arenas(catalog: &cuteafd_loader_placement::OfficialV41Catalog, programs: &std::path::Path,
     rows: u64, tp2: bool) -> anyhow::Result<owners::DraftArenas> {
     const SUMS: u64 = 5120 * 4;
-    let full = exl3_draft_scratch(catalog, programs, rows, 1)?;
-    let half = if tp2 { Some(exl3_draft_scratch(catalog, programs, rows, 2)? + rows * SUMS) } else { None };
-    Ok(owners::DraftArenas::exl3(full + rows * SUMS, half, rows))
+    // Split experts never run the whole package, so it need not be installed; their price is the halves.
+    let own = exl3_draft_scratch(catalog, programs, rows, if tp2 { 2 } else { 1 })? + rows * SUMS;
+    Ok(owners::DraftArenas::exl3(own, tp2.then_some(own), rows))
 }
 
 /// Kernel scratch of the drafter's EXL3 experts at `rows`, from their own package: its routed

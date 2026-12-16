@@ -6162,6 +6162,8 @@ fn v41_exl3_plans_two_rtx_with_vision_and_split_drafter() {
     let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
     let input = crate::plan::open(&snapshot).unwrap();
     let manifest = v41_exl3_workspaces(home.path());
+    // Split drafter experts run the halves alone.
+    std::fs::remove_dir_all(manifest.with_file_name("exl3").join("exl3-v41_dspark-k34-mul1/rtx-tp1")).unwrap();
     let mut options = v41_exl3_two_rtx(&manifest);
     let report = input.plan(&options).unwrap();
     let text = render(&report);
@@ -6193,6 +6195,43 @@ fn v41_exl3_plans_two_rtx_with_vision_and_split_drafter() {
     layout.engram_placement = cuteafd_core::remote_arena::EngramPlacementMode::Spark;
     let refused = render(&input.plan(&options).unwrap());
     assert!(refused.contains("ENGRAM_PLACEMENT=spark is unsupported for an EXL3 checkpoint"), "{refused}");
+}
+
+/// The source declares its interleaved rows in its own configuration.
+#[test]
+fn v41_exl3_plans_on_an_interleaved_engram_source() {
+    use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::exl3::with_engram_source,
+        plan::checkpoint::{CheckpointView, CoreView}};
+    let home = tempfile::tempdir().unwrap();
+    let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
+    let source = home.path().join("hub/models--someone--strided/snapshots/rev");
+    write_v41_engram_source(&source);
+    let mut config: Value = serde_json::from_slice(&std::fs::read(source.join("config.json")).unwrap()).unwrap();
+    let mut index = json!({"weight_map": {}});
+    let mut parts = json!({});
+    for (layer, rows) in [(1, [128_002_056usize; 3]), (14, [128_005_561, 128_005_561, 128_005_560])] {
+        let prefix = format!("layers.{layer}.engram");
+        let mut tensors = vec![(format!("{prefix}.wkv.weight"), "F8_E4M3", vec![25600, 6144]),
+            (format!("{prefix}.wkv.scale"), "F8_E8M0", vec![800, 192])];
+        parts[layer.to_string()] = rows.into_iter().enumerate().map(|(part, rows)| {
+            let name = format!("{prefix}.embed.strided_{part:05}");
+            tensors.push((name.clone(), "U8", vec![rows, 264]));
+            json!({"tensor": name, "rows": rows})
+        }).collect();
+        let shard = format!("engram-{layer}.safetensors");
+        write_safetensors(&source.join(&shard), &tensors);
+        for (name, ..) in &tensors { index["weight_map"][name] = shard.clone().into(); }
+    }
+    config["engram_storage"] = json!({"layout": "fp8_row_interleaved_v1", "weight_bytes": 256, "scale_bytes": 8,
+        "tensor_suffix": "strided", "parts": parts});
+    std::fs::write(source.join("config.json"), config.to_string()).unwrap();
+    std::fs::write(source.join("model.safetensors.index.json"), index.to_string()).unwrap();
+
+    let view = with_engram_source(CheckpointView::select(&snapshot, CoreView::Original).unwrap(), Some(&source)).unwrap();
+    let report = crate::plan::open_view(&view).unwrap().plan(&v41_exl3_two_rtx(&v41_exl3_workspaces(home.path()))).unwrap();
+    let text = render(&report);
+    assert!(report.executable(), "{text}");
+    assert!(text.contains("layers.14.engram.embed.strided_00002"), "{text}");
 }
 
 /// With the drafter off, neither its routed package nor its dense programs are asked for.

@@ -1787,10 +1787,10 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     anyhow::ensure!(args.exlr8_prefill_activations.is_none(),
         "--exlr8-prefill-activations requires an EXLR8 checkpoint");
     let role_inventory = args.files || args.fetch || args.role.is_some();
-    if args.engram_snapshot.is_none() { args.engram_snapshot = configured_engram(&args, &launch_config(args.config.as_deref())?)?; }
     // A role's file list names the source as its own snapshot (`attach_snapshots`).
     let view = if role_inventory { view } else {
-        cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::with_engram_source(view, args.engram_snapshot.as_deref())?
+        let engram = engram_source(&args, &view)?;
+        cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::with_engram_source(view, engram.as_deref())?
     };
     let input = if role_inventory { None } else { Some(cuteafd_loader::plan::open_view(&view)?) };
     let inventory;
@@ -2016,6 +2016,17 @@ fn launch_config(path: Option<&std::path::Path>) -> Result<std::collections::BTr
             .then(|| (key.to_owned(), value.to_owned()))
     }).collect();
     Ok(configured)
+}
+
+/// The Engram source a coordinator of `view` opens: `--engram-snapshot`, the config's, or the pinned default in
+/// `--hf-home`. None leaves the default to the checkpoint's own hub cache.
+fn engram_source(args: &PlanArgs, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> Result<Option<PathBuf>> {
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::{needs_engram_source, resolve_engram_snapshot};
+    if args.engram_snapshot.is_some() { return Ok(args.engram_snapshot.clone()); }
+    let configured = configured_engram(args, &launch_config(args.config.as_deref())?)?;
+    if configured.is_some() { return Ok(configured); }
+    let Some(home) = &args.hf_home else { return Ok(None) };
+    needs_engram_source(view)?.then(|| resolve_engram_snapshot(None, None, Some(home))).transpose()
 }
 
 /// The Engram source a config names; None leaves the pinned default to the checkpoint.
@@ -2594,7 +2605,7 @@ fn attach_snapshots(manifest: &mut cuteafd_loader_plan::plan::files::FileManifes
     }
     if coordinator {
         use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::with_engram_source;
-        if let Some(companion) = with_engram_source(view.clone(), args.engram_snapshot.as_deref())?.companion() {
+        if let Some(companion) = with_engram_source(view.clone(), engram_source(args, view)?.as_deref())?.companion() {
             let files = companion.shards().into_iter().map(|shard| Ok(std::path::Path::new(shard)
                 .strip_prefix(companion.snapshot())?.to_string_lossy().into_owned())).collect::<Result<_>>()?;
             manifest.additional_snapshots.push(cuteafd_loader_plan::plan::files::manifest_from_files(
@@ -5988,6 +5999,23 @@ mod tests {
         assert!(error.contains(&format!("{V41_ENGRAM}@def is not downloaded")), "{error}");
         args.engram_snapshot = Some(other);
         assert_eq!(sources(coordinator, &args).unwrap()[0].repo_id.as_deref(), Some("someone/engram"));
+
+        // A Spark host needs no source, whatever its config names.
+        let config = home.path().join("launch.env");
+        std::fs::write(&config, "ENGRAM_MODEL_ID=someone/absent\n").unwrap();
+        (args.engram_snapshot, args.config) = (None, Some(config));
+        assert!(sources(ReadRole::Spark { rank: 0, world: 2 }, &args).unwrap().is_empty());
+        let error = format!("{:#}", sources(coordinator, &args).unwrap_err());
+        assert!(error.contains("someone/absent is not downloaded"), "{error}");
+
+        // `--hf-home` holds the default source of a checkpoint outside any hub cache.
+        let local = tempfile::tempdir().unwrap();
+        cuteafd_loader_placement::plan::testing::write_v41_full_exl3_snapshot(local.path(), V41_EXL3_MAX);
+        args.config = None;
+        let pinned = engram_source(&args, &original_view(local.path())).unwrap().unwrap();
+        assert!(pinned.starts_with(home.path()) && pinned.ends_with(V41_ENGRAM_REVISION), "{}", pinned.display());
+        args.hf_home = None;
+        assert_eq!(engram_source(&args, &original_view(local.path())).unwrap(), None);
     }
 
     #[test]
