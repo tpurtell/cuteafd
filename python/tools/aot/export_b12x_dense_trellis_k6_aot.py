@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from functools import partial
+import importlib
 from pathlib import Path
 import sys
 
@@ -343,6 +344,30 @@ def shapes_for(families):
     return tuple(result)
 
 
+# V4.1's eight wo_a slices run together, the inverse RoPE included: (first row, last row, launches in order), covering rows
+# 1 to 4096 without a gap. A launch is (stem, "module:function" of SparkInfer, parameters); "{bits}" in its stem makes
+# one program per slice width (K5 backbone, K4 and K3 MTP) and passes `bits`, otherwise all widths share it. Empty without
+# the kernels: the engine then runs the slices in turn.
+V41_WO_A_RANGES = ()
+
+
+def _wo_a_launches(item):
+    """V41_WO_A_RANGES for the `*_o_a_slice` shape `item`: (first row, last row, [(program, target, parameters)])."""
+    if item[0] not in ("v41_o_a_slice", "v41_mtp_o_a_slice"):
+        return []
+    bits = _bits(item)
+    return [(first, last, [(f"trellis_{stem.format(bits=bits)}", target,
+                            {**({"bits": bits} if "{bits}" in stem else {}), **params})
+                           for stem, target, params in launches])
+            for first, last, launches in V41_WO_A_RANGES]
+
+
+def _wo_a_policy(item):
+    ranges = [dict(first_row=first, last_row=last, programs=[name for name, _, _ in launches])
+              for first, last, launches in _wo_a_launches(item)]
+    return {"wo_a_programs": ranges} if ranges else {}
+
+
 # Projections sharing one activation and geometry, launched as one group of four.
 GROUPED_SHAPES = {"kda_qkvg_tp2": 4}
 GROUPED_MAX_ROWS = 4096
@@ -539,6 +564,7 @@ def row_policies(families=("kimik3",)):
                 **({"fused_f32_program": f"trellis_{name}_{book}_k8_fused_f32"}
                    if has_fused and (k, n, side) in INKLING_TARGET_F32_GEOMETRIES else {}),
                 **({"grouped": grouped_policy(name, k, n, book, bits)} if name in GROUPED_SHAPES else {}),
+                **_wo_a_policy(item),
                 **_a8_policy(name, book, bits, shared)))
     return result
 
@@ -698,6 +724,12 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
                 f32_params = dict(params, output_dtype="f32")
                 result.append((f"trellis_{name}_{codebook}_k8_fused_f32", "trellis_linear_fused", f32_params,
                                partial(compile_trellis_linear_fused_aot, **f32_params)))
+    for item in shapes:
+        for _, _, launches in _wo_a_launches(item):
+            for name, target, params in launches:
+                module, function = target.split(":")
+                result.append((name, "trellis_wo_a", params,
+                               partial(getattr(importlib.import_module(module), function), **params)))
     result.extend(fitq_a8_programs(shapes, shared))
     unique = {}
     for entry in result:

@@ -861,6 +861,26 @@ def test_cleanup_failure_preserves_hash_stream_error(monkeypatch):
         identity.stream_xxh128([b"abc"])
 
 
+def test_every_program_a_dense_policy_names_is_in_the_catalog():
+    policy = dict(native_program="core", native_input="input", output_program="output",
+                  wo_a_programs=[dict(first_row=1, last_row=64, programs=["narrow"]),
+                                 dict(first_row=65, last_row=4096, programs=["rotate", "wide"])])
+    dense = dict(architectures=["v41"], row_policies=[policy])
+    names = ["core", "input", "output", "narrow", "rotate", "wide"]
+
+    def split(names):
+        manifest = dict(schema=1, capability=[12, 0], sparkinfer_revision=LOCK["revision"], capacities={},
+                        families={"dense_trellis_k6": dense}, family_capacities={},
+                        programs=[dict(name=f"dense_trellis_k6_{name}", family="dense_trellis_k6", op="trellis_linear",
+                                       labels=[f"dense_trellis_k6_{name}"]) for name in names])
+        return normalizer.split("all", manifest, LOCK["revision"], LOCK["source_tree_sha256"], dense)
+
+    split(names)
+    for name in names:
+        with pytest.raises(ValueError, match=f"missing dense program {name}"):
+            split([other for other in names if other != name])
+
+
 def test_pmul_lock_is_selected_by_checkout(tmp_path, pair):
     selection, _ = pair
     lock_file = tmp_path / "third_party/sparkinfer.lock.json"

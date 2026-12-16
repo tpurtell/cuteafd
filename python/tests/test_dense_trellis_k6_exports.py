@@ -833,6 +833,47 @@ def test_v41_dense_trellis_shapes_mul1_only_and_zero_existing_drift(monkeypatch)
     assert after_policies[len(before_policies):] == policies
 
 
+def test_v41_wo_a_exports_the_programs_of_each_row_range(monkeypatch):
+    """Without the kernels the packages stay as they are; each launch adds one program its slices' policies name."""
+    module = load_exporter(monkeypatch)
+    fakes = {"trellis_linear": ("compile_trellis_linear_aot", "compile_trellis_linear_fused_aot"),
+             "trellis_transform": ("compile_trellis_input_aot", "compile_trellis_output_aot"),
+             "wo_a_fixture": ("compile_narrow", "compile_rotate", "compile_wide")}
+    for name, functions in fakes.items():
+        fake = ModuleType(f"b12x.integration.cuteafd.{name}")
+        for function in functions:
+            setattr(fake, function, lambda _name=function, **params: (_name, params))
+        monkeypatch.setitem(sys.modules, fake.__name__, fake)
+
+    def build():
+        programs = module["programs"](families=("v41",), input_dtype="bf16")
+        return module["row_policies"](("v41",)), {name: (op, params, make) for name, op, params, make in programs}
+
+    policies, programs = build()
+    assert module["V41_WO_A_RANGES"] == ()
+    assert not any("wo_a_programs" in policy for policy in policies)
+    assert not any(op == "trellis_wo_a" for op, _, _ in programs.values())
+    target = "b12x.integration.cuteafd.wo_a_fixture:"
+    monkeypatch.setitem(module["_wo_a_launches"].__globals__, "V41_WO_A_RANGES", (
+        (1, 64, (("wo_a_narrow_k{bits}", target + "compile_narrow", {"max_rows": 64}),)),
+        (65, 4096, (("wo_a_rotate", target + "compile_rotate", {"max_rows": 4096}),
+                    ("wo_a_wide_k{bits}", target + "compile_wide", {"max_rows": 4096})))))
+    wide_policies, wide_programs = build()
+    stated = {(p["input_features"], p["output_features"], p["bits"]): p.pop("wo_a_programs")
+              for p in wide_policies if "wo_a_programs" in p}
+    assert stated == {(4096, 1024, bits): [
+        dict(first_row=1, last_row=64, programs=[f"trellis_wo_a_narrow_k{bits}"]),
+        dict(first_row=65, last_row=4096, programs=["trellis_wo_a_rotate", f"trellis_wo_a_wide_k{bits}"]),
+    ] for bits in (5, 4, 3)}
+    assert wide_policies == policies
+    added = {name: (op, params, make()) for name, (op, params, make) in wide_programs.items() if name not in programs}
+    expected = {"trellis_wo_a_rotate": ("compile_rotate", dict(max_rows=4096))}
+    for bits in (5, 4, 3):
+        expected[f"trellis_wo_a_narrow_k{bits}"] = ("compile_narrow", dict(bits=bits, max_rows=64))
+        expected[f"trellis_wo_a_wide_k{bits}"] = ("compile_wide", dict(bits=bits, max_rows=4096))
+    assert added == {name: ("trellis_wo_a", params, (function, params)) for name, (function, params) in expected.items()}
+
+
 def test_v41_dense_trellis_matches_real_mia_checkpoints_bijectively(monkeypatch):
     """Verify exact 28 == 28 bijection between V41_SHAPES and the union of both real Mia HF
     snapshots (skip explicitly when local snapshots are not mounted)."""
