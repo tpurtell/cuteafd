@@ -425,6 +425,11 @@ fn exl3_starts_name_their_engram_source() -> Result<()> {
     assert!(admission::provenance_layout(&plain, &catalog, 1).get("engram_source").is_none());
     let refused = super::open_catalog(&serve_args(official.path(), &["--engram-snapshot", other.to_str().context("path")?])?);
     assert!(refused.unwrap_err().to_string().contains("takes no separate Engram tables"));
+    // The checkpoint opens before any weight is loaded, so this refusal costs nothing.
+    let spark = ["--engram-placement", "spark"];
+    let refused = super::open_catalog(&serve_args(&snapshot, &spark)?).unwrap_err();
+    assert_eq!(refused.to_string(), cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::SPARK_ENGRAM_UNSUPPORTED);
+    super::open_catalog(&serve_args(official.path(), &spark)?)?;
 
     // A worker identifies the checkpoint it opens itself, so the view its admission names must be that one.
     let worker = |view: &CheckpointView| cuteafd_transport::worker_selection::WorkerIdentity::from_view(view,

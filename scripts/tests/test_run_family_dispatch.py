@@ -4211,6 +4211,35 @@ def test_v41_names_peers_only_when_sparks_serve(tmp_path: Path, sparks: int) -> 
     assert len(peers) == sparks
 
 
+def test_v41_exl3_refuses_engram_tables_on_the_sparks_before_a_restart_stops_anything(tmp_path: Path) -> None:
+    _snapshot(tmp_path / "hf", V41_ENGRAM[0], {"model_type": "deepseek_v41"}, V41_ENGRAM[1])
+    result = _family_launch_result(tmp_path, V41_EXL3_CONFIG, "test/v41-exl3",
+                                   "SPARK_COUNT=2\nVISION=off\nENGRAM_PLACEMENT=spark\n", restart=True,
+                                   extra_args=("--wip", "v41-exl3-test"),
+                                   extra_env={"STUB_SERVED_MODEL_ID": "test/v41-exl3"})
+    source = (ROOT / "rust/crates/cuteafd-loader-placement/src/families/deepseek_v41/v41_catalog/exl3.rs").read_text()
+    refusal = re.search(r'SPARK_ENGRAM_UNSUPPORTED: &str = "(.*?)";', source, re.S)[1]
+    assert result.returncode == 2 and re.sub(r"\\\n\s*", "", refusal) in result.stderr, result.stderr
+    _nothing_stopped(result)
+
+
+def test_v41_exl3_engram_source_on_a_hung_mount_fails_after_one_bound(tmp_path: Path) -> None:
+    _snapshot(tmp_path / "hf", V41_ENGRAM[0], {"model_type": "deepseek_v41"}, V41_ENGRAM[1])
+    tools = tmp_path / "hang-tools"
+    tools.mkdir()
+    for tool in ("test", "readlink"):
+        (tools / tool).write_text("#!/usr/bin/env bash\n"
+                                  f'[[ "$*" != *"/snapshots/{V41_ENGRAM[1]}"* ]] || {{ echo "hung {tool}" >&2; exec sleep 600; }}\n'
+                                  f'exec {shutil.which(tool)} "$@"\n')
+        (tools / tool).chmod(0o755)
+    result = _family_launch_result(tmp_path, V41_EXL3_CONFIG, "test/v41-exl3", "SPARK_COUNT=2\nVISION=off\n",
+                                   extra_args=("--wip", "v41-exl3-test"), launch_timeout=60,
+                                   extra_env={"PATH": f"{tools}:{tmp_path / 'bin'}:{os.environ['PATH']}",
+                                              "CUTEAFD_NEST_CHECK_SECONDS": "1"})
+    assert result.returncode == 2 and f"{V41_ENGRAM[1]} did not answer in time (SparkNest mount)" in result.stderr, result.stderr
+    assert result.stderr.count("hung ") == 1, result.stderr
+
+
 def test_v41_exl3_expert_layers_are_admitted_by_the_plan(tmp_path: Path) -> None:
     """All 40 EXL3 layers fit two cards that cannot hold 40 native ones: only the plan knows their size."""
     _snapshot(tmp_path / "hf", V41_ENGRAM[0], {"model_type": "deepseek_v41"}, V41_ENGRAM[1])

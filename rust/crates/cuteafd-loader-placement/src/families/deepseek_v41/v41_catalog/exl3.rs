@@ -88,7 +88,9 @@ impl Stored {
     fn open(path: &Path, name: &str, dtype: DType) -> Result<Self> {
         let meta = cuteafd_loader_io::read_safetensors_metadata(path)?.into_iter().find(|meta| meta.name == name)
             .with_context(|| format!("{} lacks {name}", path.display()))?;
-        ensure!(meta.dtype == dtype && meta.shape.len() == 2, "{name} in {} is {:?} {:?}", path.display(), meta.dtype, meta.shape);
+        let width = if dtype == DType::F16 { 2 } else { 1 };
+        ensure!(meta.dtype == dtype && meta.shape.len() == 2 && meta.byte_length as usize == meta.shape.iter().product::<usize>() * width,
+            "{name} in {} is {:?} {:?} in {} bytes", path.display(), meta.dtype, meta.shape, meta.byte_length);
         Ok(Self { file: File::open(path)?, offset: meta.byte_offset, meta })
     }
     fn read(&self, start: usize, bytes: usize) -> Result<Vec<u8>> {
@@ -121,7 +123,7 @@ fn rounds_to(value: f64, stored: f64) -> bool {
 }
 
 /// The quantization stores its Engram projections in F16 and this build runs the source's FP8 ones: both must be
-/// the same matrix. Reads both, about 1.3 GB.
+/// the same matrix. Reads both, about 0.9 GB.
 pub fn check_engram_projections(view: &CheckpointView) -> Result<()> {
     use rayon::prelude::*;
     const BLOCK: usize = 32;
@@ -512,6 +514,22 @@ mod tests {
         // One F16 step beside it is another value.
         write(&own, name, at * 2, &0xc481u16.to_le_bytes());
         assert!(check_engram_projections(&view).is_err());
+        // A header that gives the matrix fewer bytes than its shape needs is refused before it is read.
+        write(&own, name, at * 2, &0xc480u16.to_le_bytes());
+        let mut header = vec![0; 8];
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&own).unwrap();
+        file.read_exact_at(&mut header, 0).unwrap();
+        header = vec![0; u64::from_le_bytes(header.try_into().unwrap()) as usize];
+        file.read_exact_at(&mut header, 8).unwrap();
+        let mut entries: serde_json::Value = serde_json::from_slice(&header).unwrap();
+        let end = entries[name]["data_offsets"][1].as_u64().unwrap();
+        entries[name]["data_offsets"][1] = (end - 2).into();
+        let mut short = serde_json::to_vec(&entries).unwrap();
+        assert!(short.len() <= header.len());
+        short.resize(header.len(), b' ');
+        file.write_all_at(&short, 8).unwrap();
+        let error = check_engram_projections(&view).unwrap_err().to_string();
+        assert!(error.contains(name) && error.contains("bytes"), "{error}");
         assert!(rounds_to(2f64.powi(-15), 0.0) && !rounds_to(2f64.powi(-14), 0.0) && e4m3(0x7f).is_none() && f16(0x7c00).is_none());
     }
 

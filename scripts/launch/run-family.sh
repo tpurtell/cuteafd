@@ -855,6 +855,9 @@ v41_engram_model="$(get ENGRAM_MODEL_ID)"
 v41_engram_revision="$(get ENGRAM_MODEL_REVISION)"
 v41_engram_args=()
 if [[ "$v41_exl3" == true ]]; then
+  # The planner's refusal (v41_catalog/exl3.rs), before --restart stops anything.
+  [[ "$v41_engram_placement" != spark ]] ||
+    release_die "ENGRAM_PLACEMENT=spark is unsupported for an EXL3 checkpoint: its Engram tables come from a companion checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local"
   if [[ "${v41_engram_model:-$V41_ENGRAM_MODEL}" == "$V41_ENGRAM_MODEL" ]]; then
     v41_engram_revision="${v41_engram_revision:-$V41_ENGRAM_MODEL_REVISION}"
   fi
@@ -867,9 +870,11 @@ if [[ "$v41_exl3" == true ]]; then
   [[ "$v41_engram_revision" =~ ^[0-9a-f]{40,64}$ ]] ||
     release_die "ENGRAM_MODEL_REVISION must be 40..64 lowercase hex: $v41_engram_revision"
   v41_engram_rel="hub/models--${v41_engram_model//\//--}/snapshots/$v41_engram_revision"
-  # A mount that does not answer is release_hub_mounts' error; an absent snapshot names its download.
+  # An absent snapshot names its download; any other failure is release_hub_mounts' to report.
   engram_status=0
   timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" test -d "$hf_home/$v41_engram_rel" || engram_status=$?
+  ((engram_status != 124 && engram_status != 137)) ||
+    release_die "checkpoint unavailable: checking $hf_home/$v41_engram_rel did not answer in time (SparkNest mount)"
   ((engram_status != 1)) ||
     release_die "the Engram tables of $RELEASE_MODEL_ID come from $v41_engram_model@$v41_engram_revision, which is missing: download it (nest hf download $v41_engram_model --revision $v41_engram_revision) or set ENGRAM_MODEL_ID"
   release_hub_mounts "$namespace_root" "$site_hub" "$hf_home" "$v41_engram_rel"

@@ -506,6 +506,8 @@ fn ensure_inactive_spark_engram_admission_with(
 fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_placement::OfficialV41Catalog> {
     use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3;
     let catalog = exl3::open_v41_catalog(&args.snapshot, args.engram_snapshot.as_deref())?;
+    anyhow::ensure!(catalog.exl3().is_none() || args.engram_placement.into_mode() != cuteafd_core::remote_arena::EngramPlacementMode::Spark,
+        exl3::SPARK_ENGRAM_UNSUPPORTED);
     if let Some(source) = engram_source(&catalog) {
         exl3::check_engram_projections(catalog.selected_view().context("V4.1 EXL3 catalog has no view")?)?;
         tracing::info!(checkpoint = %args.snapshot.display(), engram_source = source.label(), "V4.1 Engram tables come from a second checkpoint");
