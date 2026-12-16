@@ -131,6 +131,11 @@ pub struct BackboneRouterWeights<'a> {
     nvfp4: bool,
 }
 
+fn router_uses_bf16_wire(catalog: &OfficialV41Catalog) -> bool {
+    // Only NVFP4 bypasses the FP8 K32 expert-input quantizer; EXL3 keeps FP8 K32
+    // (5280 B/row) on both RTX experts and Sparks so `expert_input` is always populated.
+    catalog.nvfp4().is_some()
+}
 fn request_hidden_format(nvfp4: bool) -> (cuteafd_transport::ExpertV2Dtype, usize) {
     if nvfp4 {
         (cuteafd_transport::ExpertV2Dtype::Bf16, 10240)
@@ -175,7 +180,7 @@ impl<'a> BackboneRouterWeights<'a> {
         Ok(Self {
             library,
             layer,
-            nvfp4: catalog.nvfp4().is_some() || super::v41_trellis_core::has_exl3_core(catalog),
+            nvfp4: router_uses_bf16_wire(catalog),
             tensors: NativeRtxTensors::load_in(
                 library, catalog, &Self::names(layer)?, budget, staging, arena,
             )?,
@@ -302,6 +307,85 @@ mod reuse_tests {
                 assert_eq!((h.len(), i.len(), w.len()), (rows * width, rows * 24, rows * 24));
             }
         }
+    }
+
+    #[test]
+    fn exl3_catalog_keeps_fp8_k32_router_wire_and_input_quantizer() -> Result<()> {
+        use cuteafd_core::{DType, ExpertActivation};
+        use cuteafd_loader_io::formats::exl3_storage::trellis_width;
+        use cuteafd_loader_io::{RoutedExpertShape, SafetensorsTensorMetadata};
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::deepseek_v4_exl3_catalog_input;
+        use cuteafd_loader_placement::plan::checkpoint::CheckpointTensor;
+        use cuteafd_loader_placement::plan::Checkpoint;
+        use cuteafd_transport::ExpertV2Dtype;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir()?;
+        let config = serde_json::json!({
+            "num_hidden_layers": 1,
+            "quantization_config": {
+                "quant_method": "exl3",
+                "bits": 2,
+                "codebook": "mul1",
+            },
+        });
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config)?)?;
+
+        let shape = RoutedExpertShape {
+            layers: 1,
+            first_layer: 0,
+            experts: 1,
+            topk: 1,
+            hidden: 256,
+            intermediate: 384,
+            draft_stages: 0,
+            draft_experts: 0,
+            activation: ExpertActivation::SiluUnclamped,
+        };
+        let header = |name: &str, dtype: DType, dims: Vec<usize>, elem_bytes: u64| SafetensorsTensorMetadata {
+            byte_length: elem_bytes * dims.iter().product::<usize>() as u64,
+            name: name.to_owned(),
+            dtype,
+            shape: dims,
+            byte_offset: 0,
+        };
+        let mut metas = vec![
+            header("layers.0.attn.wq_a.trellis", DType::I16, vec![5120 / 16, 1280 / 16, trellis_width(5)], 2),
+            header("layers.0.attn.wq_a.suh", DType::F16, vec![5120], 2),
+            header("layers.0.attn.wq_a.svh", DType::F16, vec![1280], 2),
+            header("layers.0.attn.wq_a.mul1", DType::I32, vec![1], 4),
+        ];
+        for (proj, input, output) in [("gate_proj", 256usize, 384usize), ("up_proj", 256, 384), ("down_proj", 384, 256)] {
+            let stem = format!("model.layers.0.mlp.experts.0.{proj}");
+            metas.push(header(&format!("{stem}.trellis"), DType::I16, vec![input / 16, output / 16, trellis_width(2)], 2));
+            metas.push(header(&format!("{stem}.suh"), DType::F16, vec![input], 2));
+            metas.push(header(&format!("{stem}.svh"), DType::F16, vec![output], 2));
+            metas.push(header(&format!("{stem}.mul1"), DType::I32, vec![1], 4));
+        }
+        let mut weight_map = BTreeMap::new();
+        let mut tensors = Vec::with_capacity(metas.len());
+        for meta in metas {
+            weight_map.insert(meta.name.clone(), "model-00001-of-00001.safetensors".to_owned());
+            tensors.push(CheckpointTensor { shard: "model-00001-of-00001.safetensors".to_owned(), meta });
+        }
+        let checkpoint = Checkpoint {
+            view: None,
+            snapshot: dir.path().to_path_buf(),
+            config,
+            quantize_config: None,
+            weight_map: weight_map.clone(),
+            tensors,
+            missing_shards: Vec::new(),
+            shard_bytes: 0,
+        };
+        let catalog = deepseek_v4_exl3_catalog_input(dir.path(), &weight_map, shape, &[2], Some(&checkpoint))?;
+        assert!(catalog.exl3().is_some());
+        assert!(super::super::v41_trellis_core::has_exl3_core(&catalog));
+        assert!(catalog.nvfp4().is_none());
+        let uses_bf16 = router_uses_bf16_wire(&catalog);
+        assert!(!uses_bf16, "EXL3 must keep nvfp4=false so router runs the FP8 K32 input quantizer");
+        assert_eq!(request_hidden_format(uses_bf16), (ExpertV2Dtype::Fp8E4m3Ue8m0K32, 5280));
+        Ok(())
     }
     fn bytes(library: &NativeLibrary, buffer: CuteafdDeviceBuffer) -> Result<Vec<u8>> {
         let mut result = vec![0; buffer.bytes];
