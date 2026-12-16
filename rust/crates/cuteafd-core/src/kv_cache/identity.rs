@@ -309,11 +309,14 @@ pub struct PrefixIdentity {
     /// Deterministic cross-rank RHT-128 sign-table aggregate digest
     /// ([`super::rht128_identity_digest`]); `None` when no layer is RHT-128 rotated.
     pub rht128: Option<[u8; 32]>,
+    /// Digest naming a second checkpoint whose weights the snapshots depend on (V4.1's companion
+    /// Engram tables); `None` when one checkpoint supplies every weight.
+    pub companion: Option<[u8; 32]>,
 }
 
 impl std::hash::Hash for PrefixIdentity {
-    /// Manual `Hash` skipping `rht128` completely when `None` so every unrotated
-    /// [`PrefixIdentity`] produces the 100% bit-identical legacy partition hash (Review #1411 N1).
+    /// Manual `Hash` skipping `rht128` and `companion` completely when `None` so every identity
+    /// without them produces the 100% bit-identical legacy partition hash (Review #1411 N1).
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.schema.hash(state);
         self.kv.hash(state);
@@ -322,6 +325,11 @@ impl std::hash::Hash for PrefixIdentity {
         self.split.hash(state);
         self.geometry.hash(state);
         if let Some(digest) = &self.rht128 {
+            digest.hash(state);
+        }
+        if let Some(digest) = &self.companion {
+            // Tagged: an equal RHT-128 digest must not share this partition.
+            "companion".hash(state);
             digest.hash(state);
         }
     }
@@ -333,7 +341,7 @@ impl PrefixIdentity {
 
     /// `kv` records on one rank, no second cache, drafters restoring cold.
     pub const fn new(schema: &'static str, kv: KvRecords) -> Self {
-        Self { schema, kv, swa: None, draft: None, split: KvSplit::Whole, geometry: 0, rht128: None }
+        Self { schema, kv, swa: None, draft: None, split: KvSplit::Whole, geometry: 0, rht128: None, companion: None }
     }
 
     pub const fn with_swa(mut self, swa: KvRecords) -> Self {
@@ -362,10 +370,16 @@ impl PrefixIdentity {
         self.rht128 = digest;
         self
     }
+
+    /// Bind the digest of the companion checkpoint the snapshots' weights also come from.
+    pub const fn with_companion(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.companion = digest;
+        self
+    }
 }
 
 impl std::fmt::Display for PrefixIdentity {
-    /// `schema/kv=…[/swa=…]/draft=species:…|cold/tp=…[/geometry=…][/rht128=…]`, e.g.
+    /// `schema/kv=…[/swa=…]/draft=species:…|cold/tp=…[/geometry=…][/rht128=…][/companion=…]`, e.g.
     /// `glm5_v1/kv=mla-fp8-v1[512+64]/draft=cold/tp=layers2`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/kv={}", self.schema, self.kv)?;
@@ -376,8 +390,9 @@ impl std::fmt::Display for PrefixIdentity {
         }
         write!(f, "/tp={}", self.split)?;
         if self.geometry != 0 { write!(f, "/geometry={:016x}", self.geometry)?; }
-        if let Some(digest) = self.rht128 {
-            f.write_str("/rht128=")?;
+        for (label, digest) in [("rht128", self.rht128), ("companion", self.companion)] {
+            let Some(digest) = digest else { continue };
+            write!(f, "/{label}=")?;
             for byte in digest {
                 write!(f, "{byte:02x}")?;
             }
@@ -650,7 +665,8 @@ mod tests {
 
         for id in samples {
             assert_eq!(id.rht128, None);
-            assert_eq!(id.with_rht128_digest(None), id);
+            assert_eq!(id.companion, None);
+            assert_eq!(id.with_rht128_digest(None).with_companion(None), id);
             let legacy = LegacyPrefixIdentity {
                 schema: id.schema,
                 kv: id.kv,
@@ -665,7 +681,34 @@ mod tests {
                 "Review #1411 N1: unrotated PrefixIdentity ({id}) MUST preserve 100% bit-identical legacy hash"
             );
             assert!(!id.to_string().contains("/rht128="), "unrotated Display must stay unchanged: {id}");
+            assert!(!id.to_string().contains("/companion="), "single-checkpoint Display must stay unchanged: {id}");
         }
+    }
+
+    #[test]
+    fn companion_digests_separate_equality_partition_and_text() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let hash_of = |id: &PrefixIdentity| {
+            let mut h = DefaultHasher::new();
+            id.hash(&mut h);
+            h.finish()
+        };
+        let (a, b) = ([7u8; 32], [8u8; 32]);
+        let ids = [
+            PrefixIdentity::NATIVE,
+            PrefixIdentity::NATIVE.with_companion(Some(a)),
+            PrefixIdentity::NATIVE.with_companion(Some(b)),
+            PrefixIdentity::NATIVE.with_rht128_digest(Some(a)),
+            PrefixIdentity::NATIVE.with_rht128_digest(Some(a)).with_companion(Some(a)),
+        ];
+        for (i, left) in ids.iter().enumerate() {
+            for right in &ids[i + 1..] {
+                assert_ne!(left, right);
+                assert_ne!(hash_of(left), hash_of(right), "{left} vs {right}");
+                assert_ne!(left.to_string(), right.to_string());
+            }
+        }
+        assert_eq!(ids[1].to_string(), format!("{}/companion={}", PrefixIdentity::NATIVE, "07".repeat(32)));
     }
 
     #[test]
