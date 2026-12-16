@@ -11,7 +11,21 @@ pub fn set_resident_weight_limit(limit: ResidentWeights) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("coordinator resident-weight limit is already installed"))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! { static SCOPED_WEIGHT_LIMIT: std::cell::Cell<Option<ResidentWeights>> = const { std::cell::Cell::new(None) }; }
+
+/// Runs `body` under `limit` on this thread, as a daemon started with that limit.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_resident_weight_limit<T>(limit: ResidentWeights, body: impl FnOnce() -> T) -> T {
+    struct Restore(Option<ResidentWeights>);
+    impl Drop for Restore { fn drop(&mut self) { SCOPED_WEIGHT_LIMIT.set(self.0); } }
+    let _restore = Restore(SCOPED_WEIGHT_LIMIT.replace(Some(limit)));
+    body()
+}
+
 pub fn resident_weight_limit() -> ResidentWeights {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(limit) = SCOPED_WEIGHT_LIMIT.get() { return limit; }
     RESIDENT_WEIGHT_LIMIT.get().copied().unwrap_or(ResidentWeights::DEFAULT_LIMIT)
 }
 

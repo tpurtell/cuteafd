@@ -321,8 +321,7 @@ pub(super) fn admit_startup(
     let config = serde_json::from_slice(&std::fs::read(catalog.snapshot().join("config.json"))?)?;
     // The checkpoint must still be a supported native backbone; its retained
     // device weights are charged as the exact arenas serving allocates.
-    resident::resident_headers(&config, catalog.tensors().iter().map(|tensor| &tensor.metadata), ranks, false)
-        .context("unsupported V4.1 native backbone residency")?;
+    resident::catalog_weights(catalog, &config, ranks, false).context("unsupported V4.1 native backbone residency")?;
     let gpu_embedding = embedding_placement(args.embedding_placement, total) == crate::shared::memory::EmbedPlacement::Gpu;
     let target_layout = crate::families::deepseek_v41::weight_layout::target_layout(catalog,
         (ranks == 2).then(crate::families::deepseek_v41::v41_backbone_cache::CachePlacement::encoder_decoder),
@@ -436,7 +435,7 @@ pub(super) fn admit_startup(
         }
         #[cfg(test)]
         {
-            resolve_with_owners(
+            resolve_with_owners_with_catalog(
                 args,
                 &memory,
                 experts,
@@ -448,6 +447,7 @@ pub(super) fn admit_startup(
                 &startup,
                 draft.as_ref(),
                 preweight_context,
+                catalog,
             )
         }
     }

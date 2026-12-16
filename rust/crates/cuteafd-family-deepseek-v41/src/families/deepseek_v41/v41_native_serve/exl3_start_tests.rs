@@ -289,6 +289,106 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
     Ok(())
 }
 
+/// A start without Sparks still owns every wave's output, and the plan charges exactly those.
+#[test]
+fn unlinked_transports_pass_the_start_check() -> Result<()> {
+    use crate::families::deepseek_v41::v41_experts::coordinator::NativeTp4Wave;
+    let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = fixture.load()?;
+    for (_, unit, slots, decode, lanes) in SHAPES {
+        let waves = || -> Result<Vec<_>> { (0..lanes).map(|_| decode).chain((0..slots).map(|_| unit))
+            .map(|rows| NativeTp4Wave::unlinked(&library, rows)).collect() };
+        let plan = cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::transports_bytes(decode.into(), lanes.into(),
+            unit.into(), 0, slots, cuteafd_core::SparkReplyFormat::Bf16)?;
+        assert_eq!(allocated(&[0], waves)?, [plan as usize]);
+        // Prefill borrows slot 0's link for every long prompt; here it lends none.
+        let mut slot = NativeTp4Wave::unlinked(&library, unit)?;
+        let link = slot.take_link();
+        assert!(link.is_none());
+        slot.restore_link(link)?;
+    }
+    Ok(())
+}
+
+/// What the launcher starts for each published quant: both RTX and no Sparks for MAX; one RTX and two Sparks
+/// that run every expert layer for MIN.
+fn start_args(quant: V41Exl3Quant, snapshot: &std::path::Path, library: &std::path::Path, dspark: bool) -> Result<crate::cli::NativeServeArgs> {
+    use clap::Parser;
+    let mut arguments = vec!["cuteafd", "serve-native", "--snapshot", snapshot.to_str().context("path")?,
+        "--native-lib", library.to_str().context("path")?, "--embedding-placement", "host", "--prefill-batch-tokens", "2048", "--prefill-waves", "1", "--prefill-reserve-rows", "2048"];
+    arguments.extend(if quant.name == "max" { &["--rtx-gpus", "2", "--pool-tokens", "1500000"][..] }
+        else { &["--rtx-gpus", "1", "--rtx-expert-layers", "0", "--peers", "10.55.0.1:19441,10.55.0.2:19441"][..] });
+    if dspark { arguments.push("--dspark"); }
+    if dspark && quant.name == "max" { arguments.push("--tp2-dspark-experts"); }
+    let crate::cli::Commands::ServeNative(args) = crate::cli::Cli::try_parse_from(arguments)?.command else {
+        anyhow::bail!("serve-native")
+    };
+    Ok(args)
+}
+
+/// Startup admission as both workers call it, for one snapshot and the start its quant is published for.
+fn admit_start(quant: V41Exl3Quant, snapshot: &std::path::Path, dspark: bool) -> Result<admission::Admitted> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let root = library.artifact_root().to_owned();
+    let args = start_args(quant, snapshot, &root.join("libcuteafd_native.so"), dspark)?;
+    let ranks = args.rtx_gpus as usize;
+    // The cards' own sizes; the launcher resolves the weight budget to the same.
+    let card = if ranks == 1 { 34_190_917_632 } else { 101_970_345_984 };
+    for gpu in 0..ranks { fixture.configure_memory(&library, gpu as i32, card)?; }
+    let mut catalog = super::open_catalog(&args)?;
+    cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog,
+        &cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41, cuteafd_loader_plan::plan::spec::DraftOwnership::selected(
+            "deepseek_v41", if dspark { "dspark" } else { "off" }))?;
+    let fp8 = json!({"variants": cuteafd_core::V41_TARGET_CAPACITIES.map(|capacity| json!({"capacity": capacity,
+        "input_dim": 6144, "output_dim": 25600, "plan_sms": 0, "label": format!("engram_m{capacity}"), "scratch_bytes": 256}))});
+    for (file, value) in [("PROGRAMS.json", programs(&catalog)?.0), ("V41_FP8_AOT.json", fp8)] {
+        std::fs::write(root.join(file), serde_json::to_vec(&value)?)?;
+    }
+    for cards in [1, 2] {
+        write_package(&exl3_package(&root, &catalog, cards)?, [25, 3], 384, 6, if cards == 1 { 2304 } else { 1152 })?;
+        if dspark { write_package(&exl3_draft_package(&root, &catalog, cards)?, [3, 4], 128, 3, if cards == 1 { 2304 } else { 1152 })?; }
+    }
+    cuteafd_core::memory_policy::MemoryPolicy { spark_cap: Some(115 << 30), ..Default::default() }
+        .scoped(|| crate::shared::memory::budget::with_resident_weight_limit(cuteafd_loader_placement::placement::ResidentWeights(card as u64),
+            || admission::admit_startup(&library, &catalog, &args, &vec![650 << 20; ranks])))
+}
+
+/// Nothing between opening an EXL3 checkpoint and its first weight may know only the official tensors.
+#[test]
+fn exl3_starts_pass_admission() -> Result<()> {
+    let mut refused = Vec::new();
+    for quant in [V41_EXL3_MIN, V41_EXL3_MAX] {
+        let home = tempfile::tempdir()?;
+        let snapshot = write_v41_exl3_hub(home.path(), quant);
+        for dspark in [false, true] {
+            match admit_start(quant, &snapshot, dspark) {
+                Ok(admitted) => assert_eq!(admitted.placement.onboard_layers, if quant.name == "max" { 40 } else { 0 }),
+                Err(error) => refused.push(format!("{} drafter {dspark}: {error:#}", quant.name)),
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+    Ok(())
+}
+
+/// The same over the published headers, with the vision tower each of those starts opens.
+#[test]
+#[ignore = "reads the headers of the published MIN and MAX checkpoints: CUTEAFD_V41_EXL3_MIN, CUTEAFD_V41_EXL3_MAX"]
+fn published_exl3_starts_pass_admission() -> Result<()> {
+    for (quant, name) in [(V41_EXL3_MIN, "CUTEAFD_V41_EXL3_MIN"), (V41_EXL3_MAX, "CUTEAFD_V41_EXL3_MAX")] {
+        let snapshot = std::path::PathBuf::from(std::env::var(name).with_context(|| name.to_owned())?);
+        let tower = crate::families::deepseek_v41::v41_vision::VisionRuntime::names();
+        let catalog = cuteafd_loader_placement::read_official_v41_role_catalog(&snapshot, "vision", |name| tower.iter().any(|own| own == name))?;
+        assert_eq!(catalog.tensors().len(), tower.len());
+        for dspark in [false, true] {
+            let admitted = admit_start(quant, &snapshot, dspark).with_context(|| format!("{} drafter {dspark}", quant.name))?;
+            eprintln!("{} drafter {dspark}: {} local layers, {} pool tokens", quant.name, admitted.placement.onboard_layers, admitted.placement.pool_tokens);
+        }
+    }
+    Ok(())
+}
+
 fn serve_args(snapshot: &std::path::Path, extra: &[&str]) -> Result<crate::cli::NativeServeArgs> {
     use clap::Parser;
     let base = ["cuteafd", "serve-native", "--snapshot", snapshot.to_str().context("path")?, "--native-lib", "/unused.so",
