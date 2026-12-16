@@ -11,6 +11,8 @@ use scores::RetainedScores;
 pub mod prefix;
 pub mod admission;
 #[cfg(test)]
+mod exl3_reference_tests;
+#[cfg(test)]
 mod exl3_start_tests;
 use crate::families::deepseek_v41::v41_backbone_execution::BackboneExecution;
 use crate::families::deepseek_v41::v41_backbone_execution::CacheProducerWeights;
