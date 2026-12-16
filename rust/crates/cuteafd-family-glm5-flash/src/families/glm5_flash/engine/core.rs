@@ -79,7 +79,7 @@ impl<'a> Rank<'a> {
             // EXL3_PREFILL=int8: every FITQ body projection binds its fused A8 prefill program.
             if engine.fitq_prefill.dense() && weights.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {
                 p.program.bind_a8(engine.programs)
-                    .with_context(|| format!("EXL3_PREFILL=int8 for {k:?}; EXL3_PREFILL=exact keeps A16 prefill"))?;
+                    .with_context(|| format!("int8 prefill for {k:?}; EXL3_PREFILL=exact keeps A16 prefill"))?;
             }
             projections.insert(k, p);
         }

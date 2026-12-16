@@ -410,6 +410,21 @@ impl OfficialV41Catalog {
     pub fn snapshot(&self) -> &Path {
         &self.snapshot
     }
+    /// [`crate::plan::checkpoint::model_name`] of this checkpoint.
+    pub fn model_name(&self) -> String { crate::plan::checkpoint::model_name(&self.snapshot) }
+    /// What this checkpoint's routed experts prefill with under `request`, from a package that `ships_a8`
+    /// ([`Request::routed_for`](crate::plan::fitq_prefill::Request::routed_for)). A refusal names the model.
+    pub fn routed_prefill(&self, request: crate::plan::fitq_prefill::Request, ships_a8: bool)
+        -> anyhow::Result<crate::plan::fitq_prefill::Policy> {
+        request.routed_for(self.exl3().map(|exl3| exl3.codebook()), ships_a8)
+            .map_err(|error| anyhow::anyhow!("{}: {error}", self.model_name()))
+    }
+    /// [`Self::routed_prefill`] for GLM Flash, whose FITQ package always has the int8 programs: one without them
+    /// fails where its programs are read.
+    pub fn routed_prefill_by_codebook(&self, request: crate::plan::fitq_prefill::Request)
+        -> anyhow::Result<crate::plan::fitq_prefill::Policy> {
+        self.routed_prefill(request, self.exl3().is_some_and(|exl3| exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Fitq))
+    }
     pub fn tensors(&self) -> &[V41Tensor] {
         &self.tensors
     }

@@ -272,9 +272,8 @@ impl Opened {
             (decode_rows, args.prefill_wave_rows().max(decode_rows))
         };
         let prefill = match catalog.exl3() {
-            Some(exl3) if moe => crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(
-                cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill(catalog, Some(&args.manifest),
-                    devices.len(), args.fitq_prefill)?, exl3.codebook()),
+            Some(_) if moe => cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill(catalog,
+                Some(&args.manifest), devices.len(), args.fitq_prefill)?.into(),
             _ => crate::shared::experts::exl3::execution::Exl3Prefill::A16,
         };
         let log_prefill = |package: &Path| {
@@ -880,7 +879,7 @@ mod tests {
     #[test]
     fn only_fitq_spark_ranks_are_sealed_a_routed_prefill() -> Result<()> {
         use cuteafd_loader::plan::testing;
-        use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy}};
+        use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::{Policy, Request}}};
         use cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::{Exl3Experts, MountMode};
         let spark_layers: Vec<usize> = (0..40).collect();
         let working = SparkWorkingSet { rtx_layers: Vec::new(), spark_layers: spark_layers.clone(), spark_ranks: 2, prefill_lanes: 1 };
@@ -894,9 +893,9 @@ mod tests {
             let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_qwen4::FAMILIES)?;
             let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
             let model = super::super::admission::moe_exl3_spark_model(backend, 2752, 3, 64)?;
-            for policy in [Policy::Int8, Policy::Exact] {
-                let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, policy)?
-                    .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::PushGroup, policy)?;
+            for (request, policy) in [(Request::Auto, Policy::Int8), (Request::Exact, Policy::Exact)] {
+                let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, request)?
+                    .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::PushGroup, request)?;
                 let admission = crate::shared::placement::SparkAdmission::plan_view(&view, cuteafd_core::ExpertGeometry::QWEN4_MOE,
                     Some(&catalog), &working, 2, model.clone(), None)?;
                 let unsealed = serde_json::to_string(admission.selection_for_test())?;
@@ -925,7 +924,7 @@ mod tests {
             SparkRuntimeInventory, SparkSlice,
         };
         use cuteafd_loader::plan::testing;
-        use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::fitq_prefill::Policy};
+        use cuteafd_loader_placement::{placement::SparkWorkingSet, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::fitq_prefill::Request};
         use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
         use cuteafd_loader_qwen4::{placement::families::qwen4::moe_plan::Exl3Experts, placement::families::qwen4::moe_plan::MountMode};
         let snap = tempfile::tempdir()?;
@@ -936,8 +935,8 @@ mod tests {
         testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mcg", [4, 5]);
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_qwen4::FAMILIES)?;
-        let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, Policy::Exact)?
-            .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::PushGroup, Policy::Exact)?;
+        let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, Request::Exact)?
+            .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::PushGroup, Request::Exact)?;
         let spark = experts.spark.as_ref().expect("priced Spark owners");
         let spark_layers: Vec<usize> = (0..40).collect();
         let working = SparkWorkingSet {

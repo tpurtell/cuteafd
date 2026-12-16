@@ -1339,7 +1339,7 @@ mod tests {
                     "FITQ dense core must refuse a MUL1-only manifest");
             }
         }
-        // EXL3_PREFILL=int8 (the default): the FITQ body charges one A8 program per geometry as a
+        // Int8 prefill (the default): the FITQ body charges one A8 program per geometry as a
         // separate bundle and one "a8" prefill extent; decode slots, the exact chain (and its fused
         // sentinel) and MUL1 admission do not move. A package without A8 programs fails closed.
         // EXL3_PREFILL=exact: the exact FITQ core splits K at every prefill row (SparkInfer
@@ -1584,7 +1584,7 @@ mod tests {
     fn fitq_package_with_signs_in_rows_of_128_plans_like_flat_signs() -> Result<()> {
         use crate::plan::testing;
         use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
-        use cuteafd_loader_placement::{plan::fitq_prefill::Policy, V41Exl3Layer, INPUT_MIX_SIGNS};
+        use cuteafd_loader_placement::{plan::fitq_prefill::Request, V41Exl3Layer, INPUT_MIX_SIGNS};
         use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, MediaMode, PlanOptions};
         for key in [FITQ_Q4K6, 8] {
             let roots = [tempfile::tempdir()?, tempfile::tempdir()?];
@@ -1597,7 +1597,7 @@ mod tests {
                 inputs.push((input, kit));
             }
             // One RTX alone does not hold the K4 experts.
-            for (rtx, sparks) in [(1usize, 2usize), (2, 0), (2, 2)] { for policy in [Policy::Exact, Policy::Int8] {
+            for (rtx, sparks) in [(1usize, 2usize), (2, 0), (2, 2)] { for policy in [Request::Exact, Request::Auto] {
                 let label = format!("K{key}, {rtx} RTX + {sparks} Sparks, {policy:?}");
                 let mut plans = Vec::new();
                 for (input, (manifest, draft)) in &inputs {
@@ -1627,7 +1627,7 @@ mod tests {
     #[test]
     fn dense_and_routed_fitq_wide_inputs_plan_beside_sparks() -> Result<()> {
         use crate::plan::testing;
-        use cuteafd_loader_placement::{placement::OnboardSetting, plan::fitq_prefill::Policy, V41Exl3Layer, INPUT_MIX_SIGNS};
+        use cuteafd_loader_placement::{placement::OnboardSetting, plan::fitq_prefill::Request, V41Exl3Layer, INPUT_MIX_SIGNS};
         use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, MediaMode, PlanOptions};
         let roots = [tempfile::tempdir()?, tempfile::tempdir()?];
         let (mut inputs, mut arenas) = (Vec::new(), Vec::new());
@@ -1675,13 +1675,13 @@ mod tests {
         let without = manifest.with_file_name("PROGRAMS-without-mix.json");
         std::fs::write(&without, kit.to_string())?;
         for rtx in [1, 2] {
-            let reason = match input.plan(&options(rtx, 2, 0, Policy::Exact, &without, draft)) {
+            let reason = match input.plan(&options(rtx, 2, 0, Request::Exact, &without, draft)) {
                 Ok(report) => { assert!(!report.executable()); format!("{:?}", report.hints) }
                 Err(error) => format!("{error:#}"),
             };
             assert!(reason.contains(&mix), "{rtx} RTX: {reason}");
         }
-        for rtx in [1usize, 2] { for sparks in [1usize, 2, 4] { for onboard in [0usize, 12] { for policy in [Policy::Exact, Policy::Int8] {
+        for rtx in [1usize, 2] { for sparks in [1usize, 2, 4] { for onboard in [0usize, 12] { for policy in [Request::Exact, Request::Auto] {
             let mut plans = Vec::new();
             for (input, (manifest, draft)) in &inputs {
                 let report = input.plan(&options(rtx, sparks, onboard, policy, manifest, draft))?;
@@ -1731,7 +1731,6 @@ mod tests {
             glmf_drafter_snapshot: Some(draft),
             pool_tokens: None,
             onboard: None,
-            fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8,
             ..Default::default()
         };
         let auto_opts = PlanOptions {
@@ -1743,6 +1742,13 @@ mod tests {
         };
         let peers = vec!["spark0:19441".to_string(), "spark1:19441".to_string()];
         let deploy_opts = DeploymentOptions { rtx_gpus: 2, peers: peers.clone(), ..Default::default() };
+
+        // This kit's expert packages have no int8 programs. A launch that asks for int8 is refused; it must not
+        // run with every routed layer on the Sparks instead (#898).
+        let asked = input.plan(&PlanOptions { layout: Some(LayoutOptions {
+            fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Int8, ..base_layout.clone() }), ..auto_opts.clone() })?;
+        assert!(!asked.executable() && format!("{:?}", asked.hints).contains(": EXL3_PREFILL=int8 needs int8 prefill programs"),
+            "{}", cuteafd_loader_plan::plan::render(&asked));
 
         // 1. Exact #840: 2 RTX + 2 Sparks, VISION=auto, RTX_EXPERT_LAYERS unset -> all 42 layers
         //    onboard onto RTX, Vision stays on Spark 0, prefill resolves to 1 x 4096.

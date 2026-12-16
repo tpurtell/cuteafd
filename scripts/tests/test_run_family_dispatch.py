@@ -2969,7 +2969,7 @@ def test_glmf_decode_rows_reject_unsupported_layouts_before_launch(tmp_path, key
     assert result.returncode != 0 and message in result.stderr, result.stderr
 
 
-@pytest.mark.parametrize("value", [None, "int8", "exact"])
+@pytest.mark.parametrize("value", [None, "auto", "int8", "exact"])
 def test_glmf_fitq_prefill_reaches_the_coordinator_alone(tmp_path, value):
     # The coordinator's plan seals the resolved mode into the Spark workers' selection (#830);
     # a worker setting would be a second source for it.
@@ -2982,7 +2982,7 @@ def test_glmf_fitq_prefill_reaches_the_coordinator_alone(tmp_path, value):
     workers = [line for line in lines if "cuteafd expertd-native" in line]
     serve = next(line for line in lines if "cuteafd serve-glmf" in line)
     assert len(workers) == 2, result.stderr
-    for launch, expected in [(serve, [f"CUTEAFD_EXL3_PREFILL={value or 'int8'}"]), *((worker, []) for worker in workers)]:
+    for launch, expected in [(serve, [f"CUTEAFD_EXL3_PREFILL={value or 'auto'}"]), *((worker, []) for worker in workers)]:
         assert [word for word in launch.replace("\\", "").split() if "CUTEAFD_EXL3_PREFILL=" in word] == expected, launch
 
 

@@ -178,13 +178,13 @@ case "$fp8_prefill" in
     done ;;
 esac
 export CUTEAFD_FP8_PREFILL="$fp8_prefill"
-# EXL3_PREFILL (GLM Flash and Qwen4 MoE FITQ checkpoints): int8 (default) runs FITQ dense core
-# prefill on the A8 IMMA route (GLM Flash and Qwen4 MoE compact trellis core views) and the
-# routed experts' prefill units above 128 rows on the FITQ WS A8 exports, on the RTX lanes
-# (2-RTX TP2 and the 1-RTX whole layer) and on the Spark workers, which run the mode the
-# coordinator's plan seals into their selection; exact keeps A16 everywhere. Decode stays exact; other codebooks ignore it.
-fitq_prefill="$(get EXL3_PREFILL int8)"
-case "$fitq_prefill" in int8|exact) ;; *) release_die "EXL3_PREFILL must be int8 or exact" ;; esac
+# EXL3_PREFILL (GLM Flash and Qwen4 MoE EXL3 checkpoints): auto (default) runs int8 prefill where the package
+# has it, which is FITQ: the dense core of the compact trellis views, and the routed experts' prefill units
+# above 128 rows on the FITQ WS A8 exports, on the RTX lanes (2-RTX TP2 and the 1-RTX whole layer) and on the
+# Spark workers, which run the mode the coordinator's plan seals into their selection. int8 refuses a package
+# without those exports; exact keeps A16 everywhere. Decode stays exact.
+fitq_prefill="$(get EXL3_PREFILL auto)"
+case "$fitq_prefill" in auto|int8|exact) ;; *) release_die "EXL3_PREFILL must be auto, int8 or exact" ;; esac
 # Refused before anything starts: a release never serves pages from a checkout.
 case "$(get CONSOLE_ASSETS off)" in
   on) [[ -n "$wip_slot" ]] || release_die "CONSOLE_ASSETS=on serves pages from a checkout and needs --wip SLOT; release images serve their compiled-in pages" ;;

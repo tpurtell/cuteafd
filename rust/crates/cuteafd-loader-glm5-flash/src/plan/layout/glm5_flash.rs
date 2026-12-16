@@ -237,6 +237,11 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 manifest.context("native Flash requires PROGRAMS.json")?, ranks, max_rows)
         } else { glmf::expert_workspace_for(&catalog, options.workspace_manifest.as_deref(), max_rows, tp, options.fitq_prefill) };
         let needed = spark_ranks == 0 || (onboard != Onboard::Auto && onboard.layers(shape.layers - shape.first_layer) != Some(0));
+        // An RTX package that only lacks the int8 programs a launch asks for refuses it. Falling through would
+        // move every routed layer to the Sparks instead.
+        let int8 = cuteafd_loader_placement::plan::fitq_prefill::Request::Int8;
+        let needed = needed || (onboard == Onboard::Auto && options.fitq_prefill == int8 && scratch.is_err() && exlr8.is_none()
+            && glmf::expert_workspace(&catalog, options.workspace_manifest.as_deref(), max_rows, tp).is_ok());
         let available = match scratch { Ok(bytes) => Some(bytes), Err(error) if needed => return Err(error), Err(error) => {
             notes.push(format!("RTX expert onboarding unavailable: {error}")); None } };
         let experts = if let Some((_, metadata)) = exlr8 {
@@ -333,7 +338,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             });
             Some(crate::families::glm5_flash::core_admission::CoreCharges::from_package(&cfg, &core,
                 cfg.layers, ranks, owners.as_deref(), rows as usize, lanes as usize,
-                decode_rows as usize, draft_rows, ranks == 2 && representation.output_shard, options.fitq_prefill,
+                decode_rows as usize, draft_rows, ranks == 2 && representation.output_shard, options.fitq_prefill.fitq_core(),
                 manifest.ok_or_else(|| anyhow::anyhow!("Flash K6 requires PROGRAMS.json with native exports"))?)?)
         } else { None };
         if let Some(charge) = &core_charge {
@@ -529,7 +534,8 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         }
         notes.push(format!("selected Spark ranks {}, prefill lanes {}, layers {:?}",
             working.spark_ranks, working.prefill_lanes, working.spark_layers));
-        // The engine refuses this at startup; the plan must not report it as placeable.
+        // The engine refuses these at startup; the plan must not report them as placeable.
+        catalog.routed_prefill_by_codebook(options.fitq_prefill)?;
         cuteafd_loader_placement::plan::fitq_prefill::check_spark_replies(options.fitq_prefill, catalog.exl3().map(|exl3| exl3.codebook()),
             !working.spark_layers.is_empty(), options.resolved_spark_reply_format(false))?;
         Ok((placed, working))

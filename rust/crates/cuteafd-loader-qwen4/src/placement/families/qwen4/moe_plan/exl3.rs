@@ -189,7 +189,7 @@ impl Exl3Experts {
         layers: usize,
         gpus: usize,
         rows: usize,
-        fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        requested_fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     ) -> Result<Self> {
         let exl3 = catalog.exl3().context("Qwen4 MoE MC routed experts need EXL3 headers")?;
         let shape = catalog.routed_experts();
@@ -205,7 +205,7 @@ impl Exl3Experts {
             catalog,
             manifest,
             gpus,
-            fitq_prefill,
+            requested_fitq_prefill,
         )?;
         let ranks = (0..gpus)
             .map(|rank| -> Result<Exl3Rank> {
@@ -229,7 +229,7 @@ impl Exl3Experts {
                     manifest,
                     rows as u64,
                     gpus,
-                    fitq_prefill,
+                    requested_fitq_prefill,
                 )?;
                 Ok(Exl3Rank { regions, workspace })
             })
@@ -310,7 +310,7 @@ impl Exl3Experts {
         prefill_waves: usize,
         decode_rows: usize,
         mount_mode: MountMode,
-        requested_fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        requested_fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     ) -> Result<Self> {
         if sparks == 0 {
             self.spark = None;
@@ -1109,7 +1109,7 @@ mod tests {
     /// priced at, beside that mode's workspace.
     #[test]
     fn admitted_spark_ranks_carry_the_prefill_they_were_priced_at() -> Result<()> {
-        use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+        use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
         let dir = tempfile::tempdir()?;
         crate::plan::testing::write_qwen4_moe_mc_snapshot(dir.path(), "fitq", 3);
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
@@ -1118,9 +1118,9 @@ mod tests {
         let manifest = kit.path().join("PROGRAMS.json");
         crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", [2, 3]);
         let mut workspaces = Vec::new();
-        for policy in [Policy::Int8, Policy::Exact] {
-            let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, policy)?
-                .with_sparks(&catalog, Some(&manifest), 2, 2048, 1, 64, MountMode::DirectMount, policy)?;
+        for (request, policy) in [(Request::Int8, Policy::Int8), (Request::Exact, Policy::Exact)] {
+            let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, request)?
+                .with_sparks(&catalog, Some(&manifest), 2, 2048, 1, 64, MountMode::DirectMount, request)?;
             let mut contract = Contract {
                 phase_order: PhaseOrder::TARGET_THEN_DRAFT,
                 spark_reply_formats: None,

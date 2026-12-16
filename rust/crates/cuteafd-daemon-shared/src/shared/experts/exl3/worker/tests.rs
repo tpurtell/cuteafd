@@ -202,18 +202,13 @@ fn fitq_merged_waves_take_the_segments_twin_of_the_prefill_activations() -> Resu
 /// refuses a missing or mislabeled sibling before any weight read.
 #[test]
 fn fitq_prefill_runs_the_a8_prefill_siblings_and_refuses_mislabels() -> Result<()> {
-    use super::super::execution::{Exl3Exports, Exl3Prefill};
-    use cuteafd_loader_io::Exl3Codebook;
+    use super::super::execution::Exl3Exports;
     use cuteafd_loader_placement::plan::fitq_prefill::Policy;
     let package = tempfile::tempdir()?;
     let root = package.path().join("tp2-rank0");
-    let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::for_checkpoint(Policy::Int8, Exl3Codebook::Fitq) };
-    let exact = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::for_checkpoint(Policy::Exact, Exl3Codebook::Fitq) };
+    let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Policy::Int8.into() };
+    let exact = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Policy::Exact.into() };
     assert_eq!(exact, Exl3Exports::from(Exl3Schedule::Default));
-    // MCG and MUL1 checkpoints never select A8, whatever the policy.
-    for codebook in [Exl3Codebook::Mcg, Exl3Codebook::Mul1] {
-        assert_eq!(Exl3Prefill::for_checkpoint(Policy::Int8, codebook), Exl3Prefill::A16);
-    }
     let capacities = Exl3RowPolicy::GlmFlashK64.capacities(4096)?;
     assert_eq!(capacities.iter().map(|&c| a8.directory(&root, c).file_name().unwrap().to_str().unwrap().to_owned())
         .collect::<Vec<_>>(), ["m1", "m80", "m128", "m256-a8", "m1024-a8", "m2048-a8", "m2752-a8", "m4096-a8"]);

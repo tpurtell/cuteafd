@@ -37,11 +37,11 @@ pub struct EngineArgs {
     /// Select a complete dense-core view; compact widths require an MC checkpoint.
     #[arg(long, env = "CUTEAFD_CORE_VIEW", default_value = "original")]
     pub core_view: cuteafd_loader_placement::plan::checkpoint::CoreView,
-    /// FITQ routed-expert prefill precision of a Qwen4 MoE MC quant: int8 binds the FITQ
-    /// package's (t4/t6 or SyAv t2/t3) A8 prefill exports above the decode capacities; exact
-    /// keeps A16 everywhere.
-    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "int8")]
-    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    /// Int8 prefill of a Qwen4 MoE MC quant: auto runs it for FITQ's dense core and for the routed
+    /// experts of a FITQ package with int8 prefill programs; int8 refuses a package without them;
+    /// exact prefills at 16 bits. Decode is always exact.
+    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
+    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
@@ -1906,6 +1906,9 @@ impl Opened {
             }.into());
         }
         cuteafd_bench::context::set_resolved("decode-rows", &plan.decode_rows.to_string());
+        // FITQ's core and routed experts; a package without int8 programs is refused or runs exact where it binds.
+        cuteafd_bench::context::set_resolved("exl3-prefill", &self.experts.as_ref().map_or_else(
+            || args.fitq_prefill.routed_for(None, false), |catalog| catalog.routed_prefill_by_codebook(args.fitq_prefill))?.to_string());
         cuteafd_bench::context::set_resolved(
             "mtp",
             &if plan.mtp { args.mtp.min(engine::DECODE_ROWS - 1) } else { 0 }.to_string(),
@@ -1934,7 +1937,7 @@ impl Opened {
         // native FP8 programs in this manifest, and every rank loads them (counted as pending code).
         let draft_rows = draft_config.as_deref().map(|config|
             moe_plan::draft_head_rows(config.config().block, plan.shape.sequences)).transpose()?;
-        let compact = moe_plan::CompactCore::read(&model, &kit.manifest()?, args.fitq_prefill, draft_rows)?;
+        let compact = moe_plan::CompactCore::read(&model, &kit.manifest()?, args.fitq_prefill.fitq_core(), draft_rows)?;
         let compact_programs = compact.as_ref().map(|core| core.programs(&self.cfg, &plan.shape)).transpose()?
             .unwrap_or_default();
         let compact_family = compact.as_ref().map_or("dense_trellis_k6", moe_plan::CompactCore::program_family);
@@ -2253,7 +2256,7 @@ impl Opened {
                 sparks: plan.shape.sparks,
                 speculator: if draft_config.is_some() { "dflash2" } else if plan.mtp { "mtp" } else { "off" },
                 kv: args.kv_format,
-                fitq_prefill: args.fitq_prefill,
+                fitq_prefill: args.fitq_prefill.fitq_core(),
                 vision: plan.encoder.as_ref().is_some_and(|encoder| encoder.vision_on()),
             }).unmeasured() {
                 warning.emit();
@@ -2350,7 +2353,7 @@ impl Opened {
             )?);
         }
         engine.configure_packing(args.prefill_packing)?;
-        engine.bind_compact_core(exec.compact.clone(), &compact_programs, args.fitq_prefill)?;
+        engine.bind_compact_core(exec.compact.clone(), &compact_programs, args.fitq_prefill.fitq_core())?;
         engine.log_input_rotations(&self.experts.as_ref().and_then(|catalog| catalog.exl3())
             .map_or_else(Vec::new, |manifest| manifest.target_input_rotations()));
         engine.admitted_host = Some(exec.host);

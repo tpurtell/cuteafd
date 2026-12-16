@@ -410,9 +410,9 @@ fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> an
 #[test]
 fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
     use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
-    use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+    use cuteafd_loader_placement::plan::fitq_prefill::Request;
     use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::MediaMode};
-    let options = |rtx: usize, manifest: &std::path::Path, fitq: Policy| {
+    let options = |rtx: usize, manifest: &std::path::Path, fitq: Request| {
         let mut layout = LayoutOptions::default();
         layout.rtx_bytes = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; rtx];
         layout.head_split = rtx == 2;
@@ -441,7 +441,7 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
                 .filter(|(w, _)| !w.contains("other than")).collect::<Vec<_>>());
         testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
         // MCG/MUL1 K2 has no FITQ prefill to compare: one policy keeps the sweep short.
-        let policies = if codebook == "fitq" || bits == 4 { &[Policy::Int8, Policy::Exact][..] } else { &[Policy::Int8] };
+        let policies = if codebook == "fitq" || bits == 4 { &[Request::Auto, Request::Exact][..] } else { &[Request::Auto] };
         let mut workspace = Vec::new();
         for &policy in policies {
             for rtx in [1usize, 2] {
@@ -465,13 +465,19 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
                 }
             }
         }
+        // Asking for int8 is refused exactly where auto runs exact: no int8 programs in this package.
+        let asked = input.plan(&options(1, &manifest, Request::Int8))?;
+        let a8 = codebook == "fitq" && !t2p5(quant);
+        assert_eq!(asked.native_serving_admitted, a8, "{codebook} K{bits}: {:?}", asked.hints);
+        assert!(a8 || asked.hints.iter().any(|h| h.what.contains(": EXL3_PREFILL=int8 needs int8 prefill programs")),
+            "{codebook} K{bits}: {:?}", asked.hints);
         // A kit without the compact-core stage programs refuses the compact views by name.
         let compact = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::K8Compact)?, crate::FAMILIES)?
             .plan(&options(1, &manifest, Default::default()))?;
         assert!(!compact.native_serving_admitted && compact.hints.iter().any(|h| h.what.contains("compact-core stage")),
             "{codebook} K{bits}: {:?}", compact.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
-        // EXL3_PREFILL=int8 sizes the FITQ A8 prefill exports; other codebooks, and the
-        // cooperative-only FITQ t2p5/t3 package (#631), ignore it.
+        // EXL3_PREFILL=auto sizes the FITQ A8 prefill exports; other codebooks, and the
+        // cooperative-only FITQ t2p5/t3 package (#631), stay exact.
         if workspace.len() == 2 {
             assert_eq!(workspace[0] != workspace[1], codebook == "fitq" && !t2p5(quant),
                 "{codebook} K{bits}: {workspace:?}");
@@ -489,7 +495,7 @@ fn mc_compact_layouts_price_the_trellis_core_on_one_and_two_rtx() -> anyhow::Res
     use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit_with, placement::families::qwen4::moe_plan::Model};
     use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::MediaMode};
     use cuteafd_core::memory_layout::Category;
-    let options = |rtx: usize, manifest: &std::path::Path, fitq: cuteafd_loader_placement::plan::fitq_prefill::Policy| {
+    let options = |rtx: usize, manifest: &std::path::Path, fitq: cuteafd_loader_placement::plan::fitq_prefill::Request| {
         let mut layout = LayoutOptions::default();
         layout.rtx_bytes = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; rtx];
         layout.head_split = rtx == 2;
@@ -515,12 +521,12 @@ fn mc_compact_layouts_price_the_trellis_core_on_one_and_two_rtx() -> anyhow::Res
             let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
             testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
             if codebook == "fitq" && view != CoreView::Original {
-                let refused = input.plan(&options(1, &manifest, cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8))?;
+                let refused = input.plan(&options(1, &manifest, cuteafd_loader_placement::plan::fitq_prefill::Request::Int8))?;
                 assert!(!refused.native_serving_admitted && refused.hints.iter()
-                    .any(|h| h.what.contains("EXL3_PREFILL=int8")), "{view}: {:?}", refused.hints);
+                    .any(|h| h.what.contains("int8 prefill: the package has no FITQ A8 prefill")), "{view}: {:?}", refused.hints);
             }
             for rtx in [1usize, 2] {
-                let report = input.plan(&options(rtx, &manifest, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact))?;
+                let report = input.plan(&options(rtx, &manifest, cuteafd_loader_placement::plan::fitq_prefill::Request::Exact))?;
                 assert!(report.fits && report.native_serving_admitted, "{codebook} {view} {rtx} RTX: {:?}", report.hints);
                 let layout = report.memory_layout.as_ref().unwrap();
                 for device in &layout.devices {
@@ -617,7 +623,7 @@ fn mc_k6_core_runs_the_code_its_storage_map_names() -> anyhow::Result<()> {
 #[test]
 fn mc_routed_owners_bind_128_decode_rows_on_a16() -> anyhow::Result<()> {
     use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit, placement::families::qwen4::moe_plan::Exl3Experts};
-    use cuteafd_loader_placement::{plan::fitq_prefill::Policy, plan::fitq_prefill::ROUTED_DECODE_ROWS};
+    use cuteafd_loader_placement::{plan::fitq_prefill::Request, plan::fitq_prefill::ROUTED_DECODE_ROWS};
     assert_eq!(ROUTED_DECODE_ROWS, 128);
     for codebook in CODEBOOKS {
         let dir = snapshot(codebook, 4);
@@ -627,11 +633,11 @@ fn mc_routed_owners_bind_128_decode_rows_on_a16() -> anyhow::Result<()> {
         testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
         for gpus in [1, 2] {
             let read = |rows, policy| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, rows, policy);
-            let decode = read(128, Policy::Int8)?;
-            assert_eq!(decode.ranks, read(128, Policy::Exact)?.ranks, "{codebook} {gpus} RTX");
+            let decode = read(128, Request::Auto)?;
+            assert_eq!(decode.ranks, read(128, Request::Exact)?.ranks, "{codebook} {gpus} RTX");
             assert!(decode.ranks.iter().all(|rank| rank.workspace.iter().any(|(_, bytes)| *bytes > 0)));
             // A FITQ prefill wider than the decode bucket binds the A8 siblings.
-            assert_eq!(read(2048, Policy::Int8)?.ranks != read(2048, Policy::Exact)?.ranks, codebook == "fitq",
+            assert_eq!(read(2048, Request::Auto)?.ranks != read(2048, Request::Exact)?.ranks, codebook == "fitq",
                 "{codebook} {gpus} RTX");
         }
     }
@@ -662,7 +668,7 @@ fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> 
     Ok(())
 }
 
-/// EXL3_PREFILL=int8 follows the installed package's A8 prefill programs, not a width list
+/// EXL3_PREFILL follows the installed package's A8 prefill programs, not a width list
 /// (#680): every FITQ package that ships `m<capacity>-a8` siblings (t4/t6 and SyAv t2/t3)
 /// binds them, the same package without them (cooperative A16 only, as t2p5 ships, #631)
 /// resolves exact and prices the A16 owners, and MCG/MUL1 resolve exact whatever is installed.
@@ -670,7 +676,7 @@ fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> 
 fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()> {
     use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit, placement::families::qwen4::moe_plan::Exl3Experts};
     use cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8;
-    use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+    use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
     // The fixture ships A8 siblings only for the FITQ tier sets the packager builds them for
     // (t4/t6, t2/t3): any other FITQ tier set installs A16 programs only (review #2396).
     let other = tempfile::tempdir()?;
@@ -692,15 +698,16 @@ fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()
         for gpus in [1usize, 2] {
             let root = package.join(format!("rtx-tp{gpus}"));
             assert_eq!(package_ships_a8(&root)?, a8, "{codebook} K{bits} {gpus} RTX");
-            let int8 = read(gpus, Policy::Int8)?;
+            let int8 = read(gpus, Request::Auto)?;
             assert_eq!(int8.fitq_prefill, if a8 { Policy::Int8 } else { Policy::Exact },
                 "{codebook} K{bits} {gpus} RTX");
-            assert_eq!(read(gpus, Policy::Exact)?.fitq_prefill, Policy::Exact);
+            assert_eq!(read(gpus, Request::Exact)?.fitq_prefill, Policy::Exact);
+            assert_eq!(read(gpus, Request::Int8).map(|asked| asked.fitq_prefill).ok(), a8.then_some(Policy::Int8));
         }
         if !a8 {
             continue;
         }
-        // Drop the A8 siblings: the package now ships A16 programs only and int8 resolves exact.
+        // Drop the A8 siblings: the package now ships A16 programs only and auto resolves exact; int8 is refused.
         for gpus in [1usize, 2] {
             let root = package.join(format!("rtx-tp{gpus}"));
             for entry in std::fs::read_dir(&root)? {
@@ -710,11 +717,21 @@ fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()
                 }
             }
             assert!(!package_ships_a8(&root)?);
-            let int8 = read(gpus, Policy::Int8)?;
+            let int8 = read(gpus, Request::Auto)?;
             assert_eq!(int8.fitq_prefill, Policy::Exact, "K{bits} {gpus} RTX without A8 programs");
-            assert_eq!(int8.ranks, read(gpus, Policy::Exact)?.ranks, "K{bits} {gpus} RTX");
+            assert_eq!(int8.ranks, read(gpus, Request::Exact)?.ranks, "K{bits} {gpus} RTX");
+            assert!(format!("{:#}", read(gpus, Request::Int8).err().unwrap()).contains("needs int8 prefill programs"));
         }
     }
+    // The refusal names the model and the way out.
+    let cache = tempfile::tempdir()?;
+    let dir = cache.path().join("models--org--Qwen-MUL1-K4-MC/snapshots/0123");
+    std::fs::create_dir_all(&dir)?;
+    testing::write_qwen4_moe_mc_snapshot(&dir, "mul1", 4);
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&CheckpointView::select(&dir, CoreView::Original)?, crate::FAMILIES)?;
+    assert_eq!(catalog.routed_prefill(Request::Int8, false).unwrap_err().to_string(), "org/Qwen-MUL1-K4-MC: EXL3_PREFILL=int8 \
+        needs int8 prefill programs, and the MUL1 expert package this layout runs has none; leave EXL3_PREFILL at auto or set it \
+        to exact to prefill at 16 bits");
     Ok(())
 }
 
@@ -817,7 +834,7 @@ fn mc_fp8_compact_layouts_price_the_block_fp8_core_on_one_and_two_rtx() -> anyho
         layout.prefill_rows = 2048;
         layout.decode_graphs = false;
         layout.workspace_manifest = Some(manifest.to_path_buf());
-        layout.fitq_prefill = cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact;
+        layout.fitq_prefill = cuteafd_loader_placement::plan::fitq_prefill::Request::Exact;
         PlanOptions { placement: cuteafd_loader_plan::plan::ExpertPlacement::Local, vision: MediaMode::Off, audio: MediaMode::Off,
             draft_ownership: Some(cuteafd_loader_plan::plan::spec::DraftOwnership::None), layout: Some(layout), ..Default::default() }
     };
@@ -1048,7 +1065,7 @@ fn mtp_layout_options(rtx: usize, manifest: &std::path::Path, mtp: bool)
     layout.prefill_rows = 2048;
     layout.decode_graphs = false;
     layout.workspace_manifest = Some(manifest.to_path_buf());
-    layout.fitq_prefill = cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact;
+    layout.fitq_prefill = cuteafd_loader_placement::plan::fitq_prefill::Request::Exact;
     PlanOptions { placement: cuteafd_loader_plan::plan::ExpertPlacement::Local, vision: MediaMode::Off, audio: MediaMode::Off,
         draft_ownership: Some(if mtp { DraftOwnership::NativeMtp } else { DraftOwnership::None }),
         layout: Some(layout), ..Default::default() }
@@ -1358,7 +1375,7 @@ fn installed_qwen4_mc_native_mtp_inventory() -> anyhow::Result<()> {
 fn mc_compact_granularity_includes_sub_mib_pool_tp2_and_spark_intake_tails() -> anyhow::Result<()> {
     use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit_with, placement::families::qwen4::moe_plan::Model};
     use cuteafd_loader_placement::{placement::planner::ALLOCATION_GRANULARITY_GROUP, placement::planner::SUB_MIB_POOL_GROUP};
-    use cuteafd_loader_placement::plan::fitq_prefill::Policy as FitqPrefill;
+    use cuteafd_loader_placement::plan::fitq_prefill::Request as FitqPrefill;
     use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::spec::DraftOwnership, plan::ExpertPlacement, plan::MediaMode};
 
     let dir = drafter_snapshot("fitq", 4);

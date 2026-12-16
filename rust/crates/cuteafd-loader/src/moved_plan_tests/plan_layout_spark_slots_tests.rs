@@ -809,7 +809,7 @@ mod tests {
     fn half_rate_exl3_packages_charge_no_merged_waves() -> anyhow::Result<()> {
         use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
         use cuteafd_loader_io::Exl3Codebook;
-        use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+        use cuteafd_loader_placement::plan::fitq_prefill::Request;
         use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
         use serde_json::json;
         for (tiers, segments) in [([25, 3], false), ([2, 3], true), ([3, 4], true), ([4, 6], true)] {
@@ -825,7 +825,7 @@ mod tests {
         let waves = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 2752, compiled: 2752, staging_rows: 2752, buffered_units: 3 };
         let single = OwnerExtent { buffered_units: 1, ..waves };
         let bytes = |tiers: [usize; 2], extent| recorded_exl3_owner_bytes_for(&[row(tiers)], "deepseek_v41", geometry, 1152, 2,
-            false, Some(Exl3Codebook::Mul1), Some(&tiers), Policy::Exact, extent);
+            false, Some(Exl3Codebook::Mul1), Some(&tiers), Request::Exact, extent);
         assert_eq!(bytes([25, 3], waves)?, bytes([25, 3], single)?);
         // Requests arrive as FP8 K32 rows and the core reads BF16: every capacity also owns its decoded plane.
         assert_eq!(bytes([25, 3], single)?.scratch, (1 << 20) + cuteafd_core::EXL3_CAPACITIES.into_iter()
@@ -834,7 +834,7 @@ mod tests {
         assert!(bytes([3, 4], waves)?.io > bytes([3, 4], single)?.io);
         // Another package's manifests are refused, and no calibrated number stands in for a missing one.
         let error = recorded_exl3_owner_bytes_for(&[row([3, 4])], "deepseek_v41", geometry, 1152, 2, false,
-            Some(Exl3Codebook::Mul1), Some(&[25, 3]), Policy::Exact, single).unwrap_err().to_string();
+            Some(Exl3Codebook::Mul1), Some(&[25, 3]), Request::Exact, single).unwrap_err().to_string();
         assert!(error.contains("invalid DeepSeek V4.1 SM121 EXL3 manifest for width1152/m1"), "{error}");
         // A compact package names its seven descriptor rows; neither kind stands in for the other.
         for (compact, descriptor_rows, valid) in [(false, 3, true), (false, 7, false), (true, 7, true), (true, 3, false)] {
@@ -842,7 +842,7 @@ mod tests {
             row["compact"] = compact.into();
             for manifest in row["manifests"].as_array_mut().unwrap() { manifest["descriptor_rows"] = descriptor_rows.into(); }
             let owner = recorded_exl3_owner_bytes_for(&[row], "deepseek_v41", geometry, 1152, 2, compact,
-                Some(Exl3Codebook::Mul1), Some(&[25, 3]), Policy::Exact, single);
+                Some(Exl3Codebook::Mul1), Some(&[25, 3]), Request::Exact, single);
             assert_eq!(owner.is_ok(), valid, "compact {compact}, {descriptor_rows} rows: {owner:?}");
         }
         // The owner holds every plane of the separate intake charge, which therefore goes, with the old allowance.
@@ -884,7 +884,7 @@ mod tests {
     fn qwen4_moe_shared_catalog_owner_bytes_matches_live_gb10_ostrich_and_selects_codebook_and_a8() -> anyhow::Result<()> {
         use crate::plan::testing;
         use cuteafd_loader_io::Exl3Codebook;
-        use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::fitq_prefill::Policy};
+        use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::fitq_prefill::{Policy, Request}};
         use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
         // Live GB10 #614 ostrich.log (MCG K4, TP2 width 256, 3 x 2752 prefill, 64 decode):
         // decode scratch=12_874_412 + io=266_240; prefill scratch=164_866_116 + io=11_448_320;
@@ -900,9 +900,9 @@ mod tests {
         assert!(recorded_exl3_owner_bytes(rows, "qwen4_moe", geom, 256, 2, false, prefill).is_err());
 
         let dec_b = recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
-            Some(Exl3Codebook::Mcg), Some(&[4, 5]), Policy::Exact, decode)?;
+            Some(Exl3Codebook::Mcg), Some(&[4, 5]), Request::Exact, decode)?;
         let pref_b = recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
-            Some(Exl3Codebook::Mcg), Some(&[4, 5]), Policy::Exact, prefill)?;
+            Some(Exl3Codebook::Mcg), Some(&[4, 5]), Request::Exact, prefill)?;
         assert_eq!((dec_b.scratch, dec_b.io, dec_b.pinned_staging), (12_874_412, 266_240, 4_096));
         assert_eq!((pref_b.scratch, pref_b.io, pref_b.pinned_staging), (164_866_116, 11_448_320, 176_128));
         assert_eq!(dec_b.scratch + dec_b.io + pref_b.scratch + pref_b.io, 189_455_088);
@@ -926,18 +926,18 @@ mod tests {
             for ((world, exact_scratch), (_, int8_scratch)) in scratch_by_world.into_iter().zip(a8_by_world) {
                 let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: vec![0],
                     spark_ranks: world, prefill_lanes: 1 };
-                // Default `catalog_owner_bytes` uses Policy::default() (Int8 for FITQ, A16 for MCG/MUL1).
+                // Default `catalog_owner_bytes` asks `auto` (int8 for FITQ, A16 for MCG/MUL1).
                 let default_pref = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, prefill)?;
                 assert_eq!((default_pref.scratch, default_pref.io), (int8_scratch, expected_io_2752),
                     "{codebook} TP{world} default");
                 let (exact_pref, _) = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill,
-                    Policy::Exact, None)?;
+                    Request::Exact, None)?;
                 assert_eq!((exact_pref.scratch, exact_pref.io), (exact_scratch, expected_io_2752),
                     "{codebook} TP{world} exact");
                 // Decode stays A16 under both policies with BF16 ingress I/O.
                 let dec_default = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, decode)?;
                 let (dec_exact, _) = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, decode,
-                    Policy::Exact, None)?;
+                    Request::Exact, None)?;
                 assert_eq!(dec_default, dec_exact, "{codebook} TP{world} decode");
                 assert_eq!(dec_default.io, expected_io_64, "{codebook} TP{world} decode BF16 io");
             }
@@ -971,28 +971,28 @@ mod tests {
                 assert_eq!((default_pref.scratch, default_pref.io), (int8_scratch, expected_io_2752),
                     "fitq K{bits} TP{world} default");
                 // The mode returned for the workers' selection is the one the bytes are priced at.
-                let resolved = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill, Policy::Int8, None)?.1;
+                let resolved = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill, Request::Auto, None)?.1;
                 assert_eq!(resolved, if int8_scratch == exact_scratch { Policy::Exact } else { Policy::Int8 });
                 let (exact_pref, _) = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, prefill,
-                    Policy::Exact, None)?;
+                    Request::Exact, None)?;
                 assert_eq!((exact_pref.scratch, exact_pref.io), (exact_scratch, expected_io_2752),
                     "fitq K{bits} TP{world} exact");
                 let dec_default = catalog_owner_bytes(&catalog, "qwen4_moe", &working, 0, decode)?;
                 let (dec_exact, _) = catalog_owner_bytes_with(&catalog, "qwen4_moe", &working, 0, decode,
-                    Policy::Exact, None)?;
+                    Request::Exact, None)?;
                 assert_eq!(dec_default, dec_exact, "fitq K{bits} TP{world} decode");
                 assert_eq!(dec_default.io, expected_io_64, "fitq K{bits} TP{world} decode BF16 io");
             }
         }
         // Missing tiers on tier-keyed FITQ, MCG/MUL1 K2/K3, and FITQ t2p5 all fail closed.
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
-            Some(Exl3Codebook::Fitq), None, Policy::Int8, prefill).is_err());
+            Some(Exl3Codebook::Fitq), None, Request::Auto, prefill).is_err());
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
-            Some(Exl3Codebook::Fitq), Some(&[25, 3]), Policy::Exact, prefill).is_err());
+            Some(Exl3Codebook::Fitq), Some(&[25, 3]), Request::Exact, prefill).is_err());
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
-            Some(Exl3Codebook::Mcg), Some(&[2, 3]), Policy::Exact, prefill).is_err());
+            Some(Exl3Codebook::Mcg), Some(&[2, 3]), Request::Exact, prefill).is_err());
         assert!(recorded_exl3_owner_bytes_for(rows, "qwen4_moe", geom, 256, 2, false,
-            Some(Exl3Codebook::Mul1), Some(&[2, 3]), Policy::Exact, prefill).is_err());
+            Some(Exl3Codebook::Mul1), Some(&[2, 3]), Request::Exact, prefill).is_err());
         Ok(())
     }
 

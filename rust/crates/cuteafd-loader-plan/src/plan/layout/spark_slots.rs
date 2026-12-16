@@ -206,12 +206,12 @@ pub fn catalog_owner_bytes(catalog: &cuteafd_loader_placement::OfficialV41Catalo
     working: &SparkWorkingSet, rank: usize, extent: cuteafd_core::OwnerExtent)
     -> anyhow::Result<cuteafd_core::OwnerBytes> {
     catalog_owner_bytes_with(catalog, family, working, rank, extent,
-        cuteafd_loader_placement::plan::fitq_prefill::Policy::default(), None).map(|(bytes, _)| bytes)
+        cuteafd_loader_placement::plan::fitq_prefill::Request::default(), None).map(|(bytes, _)| bytes)
 }
 
-/// Shared catalog-owner dispatch with explicit `fitq_prefill` policy and optional
-/// `PROGRAMS.json` manifest path. The package decides whether `int8` runs: one without
-/// `m<capacity>-a8` programs prefills A16 ([`cuteafd_loader_placement::plan::fitq_prefill::Policy::routed_for`]).
+/// Shared catalog-owner dispatch with the launch's `EXL3_PREFILL` request and optional
+/// `PROGRAMS.json` manifest path. The package decides what runs
+/// ([`cuteafd_loader_placement::plan::fitq_prefill::Request::routed_for`]).
 /// Returns that resolved mode beside the bytes priced at it; the coordinator seals it into the
 /// workers' selection, so they run what was priced. When an installed `tp<world>-rank<rank>` EXL3
 /// package exists beside `manifest`, reads and validates its capacity manifests via
@@ -219,13 +219,16 @@ pub fn catalog_owner_bytes(catalog: &cuteafd_loader_placement::OfficialV41Catalo
 /// validates the sealed SM121 census row matching `(family, codebook, width, compact)`.
 pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41Catalog, family: &str,
     working: &SparkWorkingSet, rank: usize, extent: cuteafd_core::OwnerExtent,
-    fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy, manifest: Option<&std::path::Path>)
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request, manifest: Option<&std::path::Path>)
     -> anyhow::Result<(cuteafd_core::OwnerBytes, cuteafd_loader_placement::plan::fitq_prefill::Policy)> {
-    let exact = cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact;
     if catalog.exlr8_codec() == Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
-        return Ok((cuteafd_loader_placement::placement::shared_helpers::pmul_owner_bytes(extent, pmul_unit_limit(working, rank)?)?, exact));
+        return Ok((cuteafd_loader_placement::placement::shared_helpers::pmul_owner_bytes(extent, pmul_unit_limit(working, rank)?)?,
+            catalog.routed_prefill(requested, false)?));
     }
-    if catalog.fp8().is_some() { return Ok((native_catalog_owner_bytes(catalog, family, working, rank, extent)?, exact)); }
+    if catalog.fp8().is_some() {
+        return Ok((native_catalog_owner_bytes(catalog, family, working, rank, extent)?,
+            catalog.routed_prefill(requested, false)?));
+    }
     let geometry = catalog.routed_experts().geometry()?;
     let rows = exl3_census();
     if calibrated_exl3_prefill(family).is_some()
@@ -234,7 +237,7 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
             .then(|| exl3_catalog_segment_width(catalog, geometry, working.spark_ranks))
             .flatten();
         let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Fitq);
-        let resolved = if fitq { fitq_prefill } else { exact };
+        let resolved = catalog.routed_prefill_by_codebook(requested)?;
         return Ok((exl3_owner_bytes_for(family, geometry, extent, segment_width, fitq)?, resolved));
     }
     anyhow::ensure!(!working.spark_layers.is_empty(), "EXL3 worker has no retained layers");
@@ -258,8 +261,8 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     let decoder_tiers = exl3.decoder_tiers();
     let layout = recipe.required_layouts.get(rank).context("EXL3 worker rank outside recipe")?;
     if let Some(root) = cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package(catalog, manifest, layout)? {
-        let requested = fitq_prefill;
-        let fitq_prefill = requested.routed_for(codebook, cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8(&root)?);
+        let fitq_prefill = catalog.routed_prefill(requested,
+            cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8(&root)?)?;
         log_spark_prefill(codebook, extent.capacity, requested, fitq_prefill, &root.display());
         let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
         anyhow::ensure!(capacities.last() == Some(&extent.compiled), "EXL3 retained exports differ from owner extent");
@@ -271,14 +274,14 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
         return Ok((exl3_owner_bytes_from_manifests(&manifests, geometry, width, working.spark_ranks, compact, extent)?, fitq_prefill));
     }
     recorded_exl3_owner(rows, family, geometry, width, working.spark_ranks, compact,
-        Some(codebook), Some(decoder_tiers), fitq_prefill, extent)
-        .with_context(|| format!("{}/{layout} is neither installed nor in the Spark slot census (#776)",
-            exl3.package_name(package_family)))
+        Some(codebook), Some(decoder_tiers), requested, extent)
+        .with_context(|| format!("{}: {}/{layout} is not installed, and its Spark slot census row (#776) does not serve",
+            catalog.model_name(), exl3.package_name(package_family)))
 }
 
 /// The mode the plan prices and seals; the worker repeats it as "EXL3 Spark routed prefill".
 fn log_spark_prefill(codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
-    requested: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
     resolved: cuteafd_loader_placement::plan::fitq_prefill::Policy, package: &dyn std::fmt::Display) {
     if codebook == cuteafd_loader_io::Exl3Codebook::Fitq
         && capacity > cuteafd_loader_placement::plan::fitq_prefill::ROUTED_DECODE_ROWS {
@@ -303,7 +306,7 @@ fn select_recorded_exl3_manifests(
     codebook: Option<cuteafd_loader_io::Exl3Codebook>,
     tiers: Option<&[usize]>,
     capacities: &[u32],
-    fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
 ) -> anyhow::Result<(Vec<serde_json::Value>, cuteafd_loader_placement::plan::fitq_prefill::Policy)> {
     let matches_shape = |row: &&serde_json::Value| {
         row["family"] == family
@@ -349,9 +352,7 @@ fn select_recorded_exl3_manifests(
     };
     let a16_pool = row["manifests"].as_array().context("EXL3 census manifests absent")?;
     let a8_pool = row.get("a8_manifests").and_then(serde_json::Value::as_array);
-    let requested = fitq_prefill;
-    let fitq_prefill = codebook.map_or(cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
-        |cb| requested.routed_for(cb, a8_pool.is_some()));
+    let fitq_prefill = requested.routed_for(codebook, a8_pool.is_some())?;
     if let (Some(cb), Some(&capacity)) = (codebook, capacities.last()) {
         log_spark_prefill(cb, capacity, requested, fitq_prefill,
             &format_args!("{} (census)", row["package"].as_str().unwrap_or("unnamed")));
@@ -467,15 +468,15 @@ pub fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str,
     geometry: cuteafd_core::ExpertGeometry, width: u32, world: usize, compact: bool, extent: cuteafd_core::OwnerExtent)
     -> anyhow::Result<cuteafd_core::OwnerBytes> {
     recorded_exl3_owner_bytes_for(rows, family, geometry, width, world, compact,
-        None, None, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact, extent)
+        None, None, cuteafd_loader_placement::plan::fitq_prefill::Request::Exact, extent)
 }
 
 pub fn recorded_exl3_owner_bytes_for(rows: &[serde_json::Value], family: &str,
     geometry: cuteafd_core::ExpertGeometry, width: u32, world: usize, compact: bool,
     codebook: Option<cuteafd_loader_io::Exl3Codebook>, tiers: Option<&[usize]>,
-    fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy, extent: cuteafd_core::OwnerExtent)
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request, extent: cuteafd_core::OwnerExtent)
     -> anyhow::Result<cuteafd_core::OwnerBytes> {
-    recorded_exl3_owner(rows, family, geometry, width, world, compact, codebook, tiers, fitq_prefill, extent)
+    recorded_exl3_owner(rows, family, geometry, width, world, compact, codebook, tiers, requested, extent)
         .map(|(bytes, _)| bytes)
 }
 
@@ -483,12 +484,12 @@ pub fn recorded_exl3_owner_bytes_for(rows: &[serde_json::Value], family: &str,
 fn recorded_exl3_owner(rows: &[serde_json::Value], family: &str,
     geometry: cuteafd_core::ExpertGeometry, width: u32, world: usize, compact: bool,
     codebook: Option<cuteafd_loader_io::Exl3Codebook>, tiers: Option<&[usize]>,
-    fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy, extent: cuteafd_core::OwnerExtent)
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request, extent: cuteafd_core::OwnerExtent)
     -> anyhow::Result<(cuteafd_core::OwnerBytes, cuteafd_loader_placement::plan::fitq_prefill::Policy)> {
     let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
     anyhow::ensure!(capacities.last() == Some(&extent.compiled), "EXL3 retained exports differ from owner extent");
     let (manifests, fitq_prefill) = select_recorded_exl3_manifests(
-        rows, family, geometry, width, compact, codebook, tiers, &capacities, fitq_prefill,
+        rows, family, geometry, width, compact, codebook, tiers, &capacities, requested,
     )?;
     validate_exl3_owner_manifests(&manifests, geometry, width, compact, codebook, tiers, &capacities, fitq_prefill)?;
     Ok((exl3_owner_bytes_from_manifests(&manifests, geometry, width, world, compact, extent)?, fitq_prefill))
@@ -503,11 +504,11 @@ pub fn recorded_exl3_manifests(
     codebook: cuteafd_loader_io::Exl3Codebook,
     tiers: Option<&[usize]>,
     capacity: u32,
-    fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
     let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(capacity as usize)?;
     select_recorded_exl3_manifests(
-        exl3_census(), family, geometry, width, compact, Some(codebook), tiers, &capacities, fitq_prefill,
+        exl3_census(), family, geometry, width, compact, Some(codebook), tiers, &capacities, requested,
     ).map(|(manifests, _)| manifests)
 }
 
@@ -836,12 +837,13 @@ pub fn pmul_unit_limit(working: &SparkWorkingSet, rank: usize) -> anyhow::Result
 /// One owner's bytes on this rank's installed backend.
 pub fn owner_bytes<'a>(input: &'a super::super::PlanInput, working: &'a SparkWorkingSet, family: &str, rank: usize)
     -> anyhow::Result<impl Fn(cuteafd_core::OwnerExtent) -> anyhow::Result<cuteafd_core::OwnerBytes> + use<'a>> {
-    owner_bytes_beside(input, working, family, rank, None)
+    owner_bytes_beside(input, working, family, rank, Default::default(), None)
 }
 
-/// [`owner_bytes`] with the packages installed beside the program manifest `manifest`.
+/// [`owner_bytes`] under a launch's `EXL3_PREFILL`, with the packages installed beside the program manifest
+/// `manifest`.
 fn owner_bytes_beside<'a>(input: &'a super::super::PlanInput, working: &'a SparkWorkingSet, family: &str, rank: usize,
-    manifest: Option<&'a std::path::Path>)
+    prefill: cuteafd_loader_placement::plan::fitq_prefill::Request, manifest: Option<&'a std::path::Path>)
     -> anyhow::Result<impl Fn(cuteafd_core::OwnerExtent) -> anyhow::Result<cuteafd_core::OwnerBytes> + use<'a>> {
     use crate::plan::spark_executions::SparkBackend;
     let catalog = input.expert_catalog()?;
@@ -871,7 +873,7 @@ fn owner_bytes_beside<'a>(input: &'a super::super::PlanInput, working: &'a Spark
             (_, SparkBackend::Exl3(_)) if family == "mistral_large4" => ml4_owner_bytes(world, extent),
             _ if sized_from_package(&family, backend) =>
                 catalog_owner_bytes_with(catalog, &family, working, rank, extent,
-                    cuteafd_loader_placement::plan::fitq_prefill::Policy::default(), manifest).map(|(bytes, _)| bytes),
+                    prefill, manifest).map(|(bytes, _)| bytes),
             (_, SparkBackend::Exl3(_)) => exl3_owner_bytes_for(&family, geometry, extent, segment_width, fitq),
             (_, SparkBackend::Pmul1xF16K1p5) =>
                 cuteafd_loader_placement::placement::shared_helpers::pmul_owner_bytes(extent, unit_limit.context("missing PMUL1x Spark unit limit")?),
@@ -887,11 +889,12 @@ fn owner_bytes_beside<'a>(input: &'a super::super::PlanInput, working: &'a Spark
 /// the buffered units, through the same owner sum the worker uses.
 pub fn charge_executions(device: &mut DeviceLayout, input: &super::super::PlanInput,
     working: &SparkWorkingSet, family: &str, executions: &cuteafd_core::SparkExecutions) -> anyhow::Result<()> {
-    charge_executions_beside(device, input, working, family, executions, None)
+    charge_executions_beside(device, input, working, family, executions, Default::default(), None)
 }
 
 fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::PlanInput, working: &SparkWorkingSet,
-    family: &str, executions: &cuteafd_core::SparkExecutions, manifest: Option<&std::path::Path>) -> anyhow::Result<()> {
+    family: &str, executions: &cuteafd_core::SparkExecutions,
+    prefill: cuteafd_loader_placement::plan::fitq_prefill::Request, manifest: Option<&std::path::Path>) -> anyhow::Result<()> {
     device.items.retain(|item| !matches!(item.group.as_str(), "execution owners" | "execution staging" | "GLM mount staging above serve"));
     if !working.selected_ranks().contains(&(device.index as usize)) { return Ok(()); }
     if input.expert_catalog()?.exlr8_codec() == Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
@@ -927,7 +930,7 @@ fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::Pla
         // The EXL3 execution plan already retains wire, route and output
         // planes. Only the independent exchange and endpoint owners remain.
         device.items.retain(|i| !matches!(i.group.as_str(), "expert waves" | "expert intake"));
-        charge_owners(device, executions, owner_bytes_beside(input, working, family, rank, manifest)?)?;
+        charge_owners(device, executions, owner_bytes_beside(input, working, family, rank, prefill, manifest)?)?;
         // load_exl3 checks the mount fallback even for push. The arena and
         // runtime are common to both phases, so compare only disjoint owners.
         let load = mount.into_iter().try_fold(0u64, u64::checked_add).context("GLM mount staging overflow")?;
@@ -967,7 +970,7 @@ fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::Pla
             return Ok(());
         }
     }
-    let bytes = owner_bytes_beside(input, working, family, rank, manifest)?;
+    let bytes = owner_bytes_beside(input, working, family, rank, prefill, manifest)?;
     if owners_hold_intake(family, crate::plan::spark_executions::SparkBackend::for_catalog(input.expert_catalog()?)?) {
         return charge_package_owners(device, executions, bytes);
     }
@@ -985,7 +988,8 @@ pub fn charge_installed_executions(device: &mut DeviceLayout, input: &super::sup
     let geometry = catalog.routed_experts().geometry()?;
     let native = backend.is_native_census() && catalog.nvfp4().is_none();
     if !native {
-        return charge_executions_beside(device, input, working, family, executions, options.workspace_manifest.as_deref());
+        return charge_executions_beside(device, input, working, family, executions,
+            options.fitq_prefill, options.workspace_manifest.as_deref());
     }
     let path = options.workspace_manifest.as_deref().unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     let programs = input.manifest(path)?;

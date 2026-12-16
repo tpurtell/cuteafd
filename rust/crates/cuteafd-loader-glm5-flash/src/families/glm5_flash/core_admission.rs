@@ -147,7 +147,7 @@ impl CoreCharges {
             if fitq_prefill.dense() && !is_head && weight.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq {
                 let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_rotated(manifest, weight.shape[1], weight.shape[0],
                     side, weight.width(), book, weight.rotation, unit.max(decode_rows))?
-                    .with_context(|| format!("EXL3_PREFILL=int8: the package has no FITQ A8 prefill program for {} \
+                    .with_context(|| format!("int8 prefill: the package has no FITQ A8 prefill program for {} \
                         ({book} K{} N{} side {side}, input rotation {}); use placement inputs exported with the A8 ABI or set EXL3_PREFILL=exact",
                         weight.stem, weight.shape[1], weight.shape[0], weight.rotation))?;
                 a8_bytes.insert((weight.shape[1], weight.shape[0], side, weight.width(), book, weight.rotation), bundle.scratch);

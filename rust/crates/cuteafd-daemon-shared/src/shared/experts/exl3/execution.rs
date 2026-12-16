@@ -107,13 +107,13 @@ impl Exl3Exports {
                 .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                 .and_then(|meta| meta.get("bits").map(|bits| format!(" (its m{capacity} A16 export decodes tiers {bits})")))
                 .unwrap_or_default();
-            anyhow::bail!("EXL3_PREFILL=int8 runs the FITQ WS A8 program {} for m{capacity} routed prefill, but the \
+            anyhow::bail!("int8 prefill runs the FITQ WS A8 program {} for m{capacity} routed prefill, but the \
                 EXL3 package does not ship it{shipped}; use a package built with its a8 siblings or set \
                 EXL3_PREFILL=exact (A16)", directory.display());
         }
         let bytes = std::fs::read(directory.join("v41_exl3.json")).with_context(|| format!(
             "EXL3 {} schedule export {}{}", self.schedule.name(), directory.display(),
-            if self.prefill.a8(capacity) { " (EXL3_PREFILL=int8 needs the FITQ WS A8 sibling; EXL3_PREFILL=exact keeps A16)" } else { "" }))?;
+            if self.prefill.a8(capacity) { " (int8 prefill needs the FITQ WS A8 sibling; EXL3_PREFILL=exact keeps A16)" } else { "" }))?;
         let meta: Record = serde_json::from_slice(&bytes)?;
         self.prefill.check_export(capacity, &serde_json::from_slice(&bytes)?)
             .with_context(|| directory.display().to_string())?;
@@ -168,15 +168,15 @@ pub enum Exl3Prefill {
     A8,
 }
 
+impl From<cuteafd_loader_placement::plan::fitq_prefill::Policy> for Exl3Prefill {
+    fn from(policy: cuteafd_loader_placement::plan::fitq_prefill::Policy) -> Self {
+        if policy.routed() { Self::A8 } else { Self::A16 }
+    }
+}
+
 impl Exl3Prefill {
     /// The widest decode or verify step (`--decode-rows 128`), the last A16 capacity.
     pub const DECODE_ROWS: u32 = cuteafd_loader_placement::plan::fitq_prefill::ROUTED_DECODE_ROWS;
-
-    /// `int8` selects A8 for FITQ checkpoints; other codebooks have no A8 export.
-    pub fn for_checkpoint(policy: cuteafd_loader_placement::plan::fitq_prefill::Policy,
-        codebook: cuteafd_loader_io::Exl3Codebook) -> Self {
-        if policy.routed() && codebook == cuteafd_loader_io::Exl3Codebook::Fitq { Self::A8 } else { Self::A16 }
-    }
 
     pub fn a8(self, capacity: u32) -> bool { self == Self::A8 && capacity > Self::DECODE_ROWS }
 
@@ -3097,31 +3097,30 @@ mod tests {
             for world in [1, 2] {
                 let path = format!("exl3-qwen4moe-k23q{q}-fitq/rtx-tp{world}");
                 use cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill;
-                use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+                use cuteafd_loader_placement::plan::fitq_prefill::Request;
                 // First stage only the standard package's exact programs. Then
                 // add the private siblings and exercise both arms on that image.
                 let image = tempfile::tempdir()?;
                 let programs = image.path().join("PROGRAMS.json");
                 let rank_root = image.path().join("exl3").join(&path);
                 let resolve = |request| -> Result<Exl3Prefill> {
-                    let policy = exl3_routed_prefill(&catalog, Some(&programs), world, request)?;
-                    Ok(Exl3Prefill::for_checkpoint(policy, catalog.exl3().unwrap().codebook()))
+                    Ok(exl3_routed_prefill(&catalog, Some(&programs), world, request)?.into())
                 };
                 for dir in ["m16", "m256", "m1024", "m256-a8", "m1024-a8"] {
                     if dir == "m256-a8" {
-                        assert_eq!(resolve(Policy::default())?, Exl3Prefill::A16);
-                        assert_eq!(resolve(Policy::Int8)?, Exl3Prefill::A16);
+                        assert_eq!(resolve(Request::Auto)?, Exl3Prefill::A16);
+                        assert!(resolve(Request::Int8).is_err());
                     }
                     let staged = rank_root.join(dir);
                     std::fs::create_dir_all(&staged)?;
                     std::fs::copy(exports.join(&path).join(dir).join("v41_exl3.json"), staged.join("v41_exl3.json"))?;
                 }
-                assert_eq!(resolve(Policy::default())?, Exl3Prefill::A8);
-                for (request, expected) in [(Policy::Exact, Exl3Prefill::A16), (Policy::Int8, Exl3Prefill::A8)] {
+                assert_eq!(resolve(Request::Auto)?, Exl3Prefill::A8);
+                for (request, expected) in [(Request::Exact, Exl3Prefill::A16), (Request::Int8, Exl3Prefill::A8)] {
                     let mode = resolve(request)?;
                     assert_eq!(mode, expected);
                     assert!(!mode.a8(128));
-                    assert_eq!(mode.a8(256), request == Policy::Int8);
+                    assert_eq!(mode.a8(256), request == Request::Int8);
                     let mut bank = Vec::new();
                     for capacity in [16, 256, 1024] {
                         let read = |root: &Path| -> Result<serde_json::Value> {

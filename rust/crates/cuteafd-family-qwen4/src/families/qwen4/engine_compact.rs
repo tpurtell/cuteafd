@@ -275,7 +275,7 @@ impl<'a> Qwen4Engine<'a> {
                 TrellisDType::Bf16)?;
             if fitq_prefill.dense() && weights.codebook == Exl3Codebook::Fitq {
                 projection.program.bind_a8(programs)
-                    .with_context(|| format!("EXL3_PREFILL=int8 for {k:?}; EXL3_PREFILL=exact keeps A16 prefill"))?;
+                    .with_context(|| format!("int8 prefill for {k:?}; EXL3_PREFILL=exact keeps A16 prefill"))?;
             }
             projections.insert(k, projection);
         }

@@ -606,13 +606,13 @@ pub use cuteafd_loader_placement::placement::rtx_onboard::expert_costs;
 /// closed, never become zero scratch.
 pub fn expert_workspace(catalog: &cuteafd_loader_placement::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize) -> anyhow::Result<u64> {
-    expert_workspace_for(catalog, manifest, rows, tp, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact)
+    expert_workspace_for(catalog, manifest, rows, tp, cuteafd_loader_placement::plan::fitq_prefill::Request::Exact)
 }
 
-/// [`expert_workspace`] under a launch's `EXL3_PREFILL`: a FITQ checkpoint with `int8`
-/// sizes the `m<capacity>-a8` routed prefill exports its lanes bind (whole layer and TP2).
+/// [`expert_workspace`] under a launch's `EXL3_PREFILL`: a FITQ checkpoint
+/// sizes the `m<capacity>-a8` routed prefill exports its lanes bind (whole layer and TP2), unless `exact`.
 pub fn expert_workspace_for(catalog: &cuteafd_loader_placement::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
-    tp: usize, fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy) -> anyhow::Result<u64> {
+    tp: usize, fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request) -> anyhow::Result<u64> {
     if catalog.exl3().is_none() {
         return cuteafd_loader_placement::placement::rtx_onboard::expert_workspace(catalog, manifest, rows, tp, "glmf");
     }

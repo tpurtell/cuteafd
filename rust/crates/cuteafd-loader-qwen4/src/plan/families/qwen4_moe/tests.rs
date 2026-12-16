@@ -358,6 +358,14 @@ fn serving_admission_needs_a_solved_layout_and_the_sealed_kit() {
         assert!(dual_report.executable(), "Dual0Spark graphs={decode_graphs}");
     }
 
+    // FP8 experts have no int8 prefill programs: asking for them names the checkpoint and is refused.
+    let mut asked = make_options(1, true, Some(manifest_path.clone()), MediaMode::Off);
+    asked.layout.as_mut().unwrap().fitq_prefill = cuteafd_loader_placement::plan::fitq_prefill::Request::Int8;
+    let asked = input.plan(&asked).unwrap();
+    assert!(!asked.native_serving_admitted && asked.hints.iter().any(|hint| hint.what.contains(&format!(
+        "{}: EXL3_PREFILL=int8 needs int8 prefill programs, and this checkpoint's experts (not EXL3) have none",
+        snap_dir.path().display()))), "{:?}", asked.hints);
+
     // 5. Calibrated SingleSparks and DualSparks solve QwenMoe placement cleanly on a
     //    Spark-attached ProgramKit for both decode_graphs=true and decode_graphs=false
     //    (charging exact calibrated RTX reserves and zero Spark graph reserve when ON).

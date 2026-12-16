@@ -1484,10 +1484,8 @@ mod tests {
         assert!(size(Exl3Prefill::A16).is_err());
         use cuteafd_loader_io::Exl3Codebook;
         use cuteafd_loader_placement::plan::fitq_prefill::Policy;
-        assert_eq!(Exl3Prefill::for_checkpoint(Policy::Int8, Exl3Codebook::Fitq), Exl3Prefill::A8);
-        assert_eq!(Exl3Prefill::for_checkpoint(Policy::Exact, Exl3Codebook::Fitq), Exl3Prefill::A16);
-        assert_eq!(Exl3Prefill::for_checkpoint(Policy::Int8, Exl3Codebook::Mcg), Exl3Prefill::A16);
-        assert_eq!(Exl3Prefill::for_checkpoint(Policy::Int8, Exl3Codebook::Mul1), Exl3Prefill::A16);
+        assert_eq!(Exl3Prefill::from(Policy::Int8), Exl3Prefill::A8);
+        assert_eq!(Exl3Prefill::from(Policy::Exact), Exl3Prefill::A16);
         Ok(())
     }
 

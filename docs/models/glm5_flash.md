@@ -46,7 +46,7 @@ release after v5.0.0); v5.0.0 and the retained image tags cannot run these recip
 - `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ` (rev `5b6ffe7e5b847ef64915e95f48fefdecd6d46a6b`):
   FITQ K4 routed experts packed in the same MC layout, with the original BF16 core and FITQ
   `k8-compact` (plain 8-bit) / `k6-compact` core views. Prefill runs the dense core and the
-  routed experts on INT8 activations by default (`EXL3_PREFILL=int8`; what that means for short prompts:
+  routed experts on INT8 activations by default (`EXL3_PREFILL=auto`; what that means for short prompts:
   [FITQ INT8 prefill](../options.md#fitq-int8-prefill)).
 - `wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC` (rev `a89b9716f433f7df715f2a107cea2e9901468307`, #875): the same views and INT8 prefill in FITQ format 2, whose
   matrices state their own input rotation widths ([format](../mc-checkpoints.md)), with the 6-bit code

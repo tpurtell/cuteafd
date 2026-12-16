@@ -26,6 +26,14 @@ pub enum CheckpointFormat { HfIndexed, HfSingle, Exlr8, Exlr8V4 }
 /// The default Hugging Face safetensors index.
 pub const HF_INDEX: &str = "model.safetensors.index.json";
 
+/// The checkpoint as a message names it: `org/model` from a Hugging Face snapshot path, else the path itself.
+pub fn model_name(snapshot: &Path) -> String {
+    snapshot.ancestors().find_map(|dir| {
+        let (org, model) = dir.file_name()?.to_str()?.strip_prefix("models--")?.split_once("--")?;
+        Some(format!("{org}/{model}"))
+    }).unwrap_or_else(|| snapshot.display().to_string())
+}
+
 /// The safetensors index a checkpoint declares: `config.json`'s
 /// `transformers_weights` (Mistral's `consolidated.safetensors.index.json`,
 /// honored by transformers' loader), else the standard name. The declared

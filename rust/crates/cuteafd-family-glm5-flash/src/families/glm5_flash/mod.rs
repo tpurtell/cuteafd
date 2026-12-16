@@ -282,10 +282,10 @@ pub struct EngineArgs {
     /// Prefill activation precision over resident FP8 weights: auto, off or projection groups.
     #[arg(long, env = "CUTEAFD_FP8_PREFILL", default_value = "auto")]
     pub fp8_prefill: cuteafd_loader_plan::plan::fp8_prefill::Policy,
-    /// FITQ dense core prefill: `int8` (A8 IMMA activations, the default) or `exact` (A16).
-    /// Decode/verify stay exact; other codebooks ignore it.
-    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "int8")]
-    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    /// Int8 prefill of a FITQ checkpoint's core and routed experts: `auto` (the default) runs it, `exact`
+    /// prefills at 16 bits, and `int8` refuses every other checkpoint. Decode and verify stay exact.
+    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
+    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     /// Profiling only: MoE layers run the router, the expert wire rows and the
     /// shared expert; the routed experts contribute nothing.
     #[arg(long, hide = true)]
@@ -1828,10 +1828,16 @@ mod prefill_plan_tests {
                     crate::shared::placement::spark_rings(64 << 20)?,
                     cuteafd_loader_plan::plan::spark_executions::admit_family("glm5_flash",
                         &cuteafd_core::EXL3_CAPACITIES, None, 2048, 4)?)?;
-                let admission = super::plan_spark_admission(&args, &view, cuteafd_core::ExpertGeometry::GLM5_FLASH, &catalog,
-                    &SparkWorkingSet::default(), 2, model)?;
-                let wire = serde_json::to_string(admission.selection_for_test())?;
                 let fitq = codebook == Some("fitq");
+                let admission = super::plan_spark_admission(&args, &view, cuteafd_core::ExpertGeometry::GLM5_FLASH, &catalog,
+                    &SparkWorkingSet::default(), 2, model);
+                if mode == Policy::Int8 && !fitq {
+                    let error = format!("{:#}", admission.err().context("int8 without int8 programs")?);
+                    assert!(error.contains("EXL3_PREFILL=int8 needs int8 prefill programs"), "{error}");
+                    continue;
+                }
+                let admission = admission?;
+                let wire = serde_json::to_string(admission.selection_for_test())?;
                 assert_eq!(wire.contains("fitq_prefill"), fitq, "{codebook:?} {mode}");
                 assert_eq!(serde_json::from_str::<WorkerSelection>(&wire)?.fitq_prefill(), fitq.then_some(mode), "{codebook:?}");
             }
@@ -2637,13 +2643,14 @@ fn plan_spark_admission(args: &EngineArgs, view: &cuteafd_loader_placement::plan
     working: &cuteafd_loader_placement::placement::SparkWorkingSet, world: usize,
     model: cuteafd_transport::worker_selection::ModelAdmission) -> Result<crate::shared::placement::SparkAdmission> {
     Ok(crate::shared::placement::SparkAdmission::plan_view(view, geometry, Some(catalog), working, world, model,
-        args.exlr8_manifest.as_deref())?.with_fitq_prefill(Some(catalog), args.fitq_prefill))
+        args.exlr8_manifest.as_deref())?.with_fitq_prefill(Some(catalog), routed_prefill(args, Some(catalog))?))
 }
 
-/// FITQ routed prefill activations of the whole-layer (1-RTX and onboarded) EXL3 package:
-/// the same `EXL3_PREFILL` rule as the TP2 ranks and the Spark workers (#587).
-fn whole_prefill(args: &EngineArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog) -> crate::shared::experts::exl3::execution::Exl3Prefill {
-    catalog.exl3().map_or(crate::shared::experts::exl3::execution::Exl3Prefill::A16, |exl3| crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(args.fitq_prefill, exl3.codebook()))
+/// What the routed experts prefill with under this launch's `EXL3_PREFILL`, on every lane: the 1-RTX and
+/// onboarded whole layers, the TP2 ranks and the Spark workers (#587).
+fn routed_prefill(args: &EngineArgs, catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>)
+    -> Result<cuteafd_loader_placement::plan::fitq_prefill::Policy> {
+    catalog.map_or_else(|| args.fitq_prefill.routed_for(None, false), |catalog| catalog.routed_prefill_by_codebook(args.fitq_prefill))
 }
 
 fn admitted_whole_layers(cfg: &GlmNextConfig, assignments: &[cuteafd_loader_placement::placement::LayerAssignment],
@@ -2855,7 +2862,7 @@ impl Opened {
         }).transpose()?;
         Ok(Some(CoreCharges::from_package(&self.cfg, &core, layers, ranks, owners.as_deref(),
             args.prefill_rows, args.prefill_waves, args.program_decode_rows(), draft_rows, args.kda_output_shard,
-            args.fitq_prefill, manifest)?))
+            args.fitq_prefill.fitq_core(), manifest)?))
     }
 
     fn admission_inventory(&self, args: &EngineArgs, programs: &cuteafd_ffi::programs::Programs<'_>,
@@ -3014,7 +3021,7 @@ impl Opened {
                     let exl3 = catalog.exl3().context("EXL3 inventory")?;
                     let package = crate::shared::experts::exl3::aot_layout_directory_for(&args.native_lib, exl3.decoder_tiers(), exl3.codebook(), "rtx-tp2");
                     tp2_workspace = [crate::shared::experts::rtx::exl3::Exl3Tp2::workspace_bytes_for(&package,
-                        self.cfg.hidden, args.expert_rows(), crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(args.fitq_prefill, exl3.codebook()))? as u64; 2];
+                        self.cfg.hidden, args.expert_rows(), crate::shared::experts::exl3::execution::Exl3Prefill::from(routed_prefill(args, Some(catalog))?))? as u64; 2];
                 }
             } else { expert_workspace = admission::expert_workspace_for(catalog, Some(&args.manifest), args.expert_rows() as u64, 1,
                 args.fitq_prefill)?; }
@@ -3161,6 +3168,7 @@ impl Opened {
         }
         probe("peer-enabled")?;
         native::publish_resolved(&resolved);
+        cuteafd_bench::context::set_resolved("exl3-prefill", &routed_prefill(&resolved, self.experts.as_ref())?.to_string());
         cuteafd_bench::context::set_resolved("split-device", &resolved.split_device.map_or_else(|| "none".into(), |device| device.to_string()));
         let raw_args = resolved.clone();
         let args = &resolved;
@@ -3574,7 +3582,7 @@ impl Opened {
                     let workspace = if let Some(manifest) = catalog.exl3() {
                         crate::shared::experts::rtx::exl3::Exl3Tp2::workspace_bytes_for(
                             &tp2_package(manifest), self.cfg.hidden, args.expert_rows(),
-                            crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(args.fitq_prefill, manifest.codebook()))?
+                            crate::shared::experts::exl3::execution::Exl3Prefill::from(routed_prefill(args, Some(catalog))?))?
                     } else {
                         let tensors = catalog.fp8().context("FP8 TP2 tensors")?;
                         let package = args.fp8_package.clone().unwrap_or_else(||
@@ -3593,7 +3601,7 @@ impl Opened {
                 let peak = usize::try_from(placement.expert_ranges.get(rank).context("whole expert arena")?.peak_bytes)?;
                 let selections = if catalog.exl3().is_some() {
                     let (selections, _) = crate::shared::experts::exl3::local::LocalExperts::exl3_selections(
-                        &args.native_lib, catalog, 0, selected, args.expert_rows(), peak, whole_prefill(args, catalog))?
+                        &args.native_lib, catalog, 0, selected, args.expert_rows(), peak, crate::shared::experts::exl3::execution::Exl3Prefill::from(routed_prefill(args, Some(catalog))?))?
                         .context("GLM Flash whole EXL3 package")?;
                     ensure!(selections.len() == selected.len(), "GLM Flash admitted whole EXL3 inventory does not fit");
                     selections
@@ -3731,7 +3739,7 @@ impl Opened {
                 let package = tp2_package(manifest);
                 let geometry = cuteafd_core::expert_geometry();
                 // EXL3_PREFILL=int8: prefill capacities bind the FITQ WS A8 exports (#491).
-                let prefill = crate::shared::experts::exl3::execution::Exl3Prefill::for_checkpoint(args.fitq_prefill, manifest.codebook());
+                let prefill = crate::shared::experts::exl3::execution::Exl3Prefill::from(routed_prefill(args, Some(catalog))?);
                 Tp2Weights::Exl3(match pushed {
                     Some(pushed) => Exl3Tp2::pushed_pair_weights(devices, catalog, geometry, [&package; 2],
                         tp2_layers.clone(), args.expert_rows(), budgets, RtxSelectionPolicy::CanonicalDecode, prefill,
@@ -3918,7 +3926,7 @@ impl Opened {
             let shared = native_shared.take().context("native shared owners missing after load")?;
             engine.bind_native(launch.raw(), &native.charges, shared)?;
         } else {
-            engine.fitq_prefill = args.fitq_prefill;
+            engine.fitq_prefill = args.fitq_prefill.fitq_core();
             engine.bind_core(self.core_admission(args, layers, 1 + usize::from(split_device.is_some()), attention,
                 launch.manifest())?)?;
         }
@@ -4196,7 +4204,7 @@ impl Opened {
             let resident = match pushed {
                 Some(pushed) => {
                     let (selections, _) = crate::shared::experts::exl3::local::LocalExperts::exl3_selections(
-                        &args.native_lib, catalog, 0, selected, args.expert_rows(), budget, whole_prefill(args, catalog))?
+                        &args.native_lib, catalog, 0, selected, args.expert_rows(), budget, crate::shared::experts::exl3::execution::Exl3Prefill::from(routed_prefill(args, Some(catalog))?))?
                         .context("GLM Flash whole EXL3 package")?;
                     ensure!(selections.len() == selected.len(), "committed EXL3 inventory exceeds admission");
                     let weights = pushed.exl3()?;
@@ -4206,7 +4214,7 @@ impl Opened {
                         "committed GLM Flash whole EXL3 payload differs from solved inventory");
                     let local = crate::shared::experts::exl3::local::LocalExperts::from_exl3_weights(
                         &self.library, &args.native_lib, catalog, &selections, weights, args.expert_rows(),
-                        whole_prefill(args, catalog))?
+                        crate::shared::experts::exl3::execution::Exl3Prefill::from(routed_prefill(args, Some(catalog))?))?
                         .context("committed GLM Flash EXL3 backend is empty")?;
                     Some((selected.to_vec(), local))
                 }
@@ -4217,7 +4225,7 @@ impl Opened {
                 library: &self.library, native_lib: args.native_lib.clone(), catalog,
                 resident: std::cell::RefCell::new(resident), window: selected.len(),
                 layers: selected.to_vec(), max_rows: args.expert_rows(),
-                budget, prefill: whole_prefill(args, catalog), loads: std::cell::RefCell::new(loads),
+                budget, prefill: crate::shared::experts::exl3::execution::Exl3Prefill::from(routed_prefill(args, Some(catalog))?), loads: std::cell::RefCell::new(loads),
             })));
         }
         let Some(peers) = args.peers.as_deref() else { return Ok(None) };

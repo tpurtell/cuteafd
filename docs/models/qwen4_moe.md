@@ -189,7 +189,7 @@ Routed experts are uniform K4 EXL3 (MCG, MUL1 or FITQ codebook); the BF16
 core serves at `CORE_VIEW=original`. The routed packages are
 `exl3-qwen4moe-k45`, `exl3-qwen4moe-k45-mul1` and `exl3-qwen4moe-k46-fitq`
 (BF16-input RTX exports; FITQ adds the `m<capacity>-a8` prefill siblings that
-`EXL3_PREFILL=int8`, the default, selects). Layouts: min = 1 RTX, max = 2 RTX
+`EXL3_PREFILL=auto`, the default, selects). Layouts: min = 1 RTX, max = 2 RTX
 with `ATTENTION_PLACEMENT=layers`, all experts local, no Sparks
 ([MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-max.config),
@@ -209,7 +209,7 @@ with whole-layer attention: the shared dense trellis
 programs run the keep-list between the program kit's compact-core stage programs
 (`qwen4moe_gdn_projected_m{64,128,4096}`, `qwen4moe_attn_pack`,
 `qwen4moe_attn_gate`, `qwen4moe_shared_act`, `qwen4moe_shared_gate`), and a kit
-without them refuses the view by name. `EXL3_PREFILL=int8` also runs FITQ core
+without them refuses the view by name. `EXL3_PREFILL=auto` also runs FITQ core
 projections through their A8 prefill programs. The b|a projection and the
 shared-expert gate stay BF16. Compact views run exact-row decode graphs only and
 no native MTP. `fp8-compact` (#613) reads the original
@@ -231,7 +231,7 @@ blocks evenly serve (1, 2 or 4 Sparks): no codebook has compact Spark storage,
 and 3 Sparks is refused by name. The `QwenMoe` contract prices every Spark
 rank's packed EXL3 weight arena over the routed suffix, arena driver overhead,
 load-phase mount/push staging, SM121 decode/prefill execution owners (including
-A8 siblings under `EXL3_PREFILL=int8`), and RDMA/exchange transport, reconciling
+A8 siblings under `EXL3_PREFILL=auto`), and RDMA/exchange transport, reconciling
 1-to-1 against runtime `SparkAdmission`. The configs put every routed layer on the
 Sparks (`RTX_EXPERT_LAYERS=0`), since the experts fit one RTX and automatic
 onboarding would leave the Sparks idle: 1 RTX + 1 Spark (`k6-compact`, for the
@@ -268,7 +268,7 @@ FITQ point: `wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K2-MC`, `-MUL1-K2-MC`,
 routed packages are `exl3-qwen4moe-k23`, `exl3-qwen4moe-k23-mul1` and
 `exl3-qwen4moe-k23-fitq` (one package for FITQ K2 and K3). FITQ SyAv decodes in
 the cooperative kernel and prefills on the warp-specialized kernel, with the
-same `m<capacity>-a8` siblings as FITQ K4, so `EXL3_PREFILL=int8` (default) runs
+same `m<capacity>-a8` siblings as FITQ K4, so `EXL3_PREFILL=auto` (default) runs
 routed prefill units above 128 rows on the FITQ WS A8 exports (#629). Core views
 (original, k8-compact, k6-compact) and RTX layouts as above
 ([MCG-K2](../../examples/configs/qwen4-35b-a3b-mcg-k2-mc-min.config) /
@@ -290,7 +290,7 @@ widths that include t2p5 resolve the decoder tiers [25, 3] (t2p5, then an
 empty or used t3 tier) and the package `exl3-qwen4moe-k2p53-fitq`; t2 beside
 t2p5, or SyAv beside t4/t6, is refused. The package runs the cooperative kernel
 only (no warp-specialized prefill and no A8 siblings), so routed prefill is A16
-and `EXL3_PREFILL` does not apply. Building it needs a SparkInfer pin that
+and `EXL3_PREFILL=int8` is refused. Building it needs a SparkInfer pin that
 registers the t2p5 code; the packager refuses older pins. Layouts as above
 ([FITQ-K2P5](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-max.config)).
@@ -313,7 +313,7 @@ tiers [1032, 1033] (package `exl3-qwen4moe-k23q3-fitq`) or [1022, 1023]
 packages run on the RTX coordinators (cooperative A16 for decode and prefill) and on 1, 2 or 4
 Sparks (#830), where they take the FITQ SyAv K2/K3 recipe: cooperative decode and
 warp-specialized prefill above 128 rows. They have no row-addressed segments. The k23q3 package
-ships the INT8 prefill siblings for every RTX and Spark layout, so `EXL3_PREFILL=int8` (default)
+ships the INT8 prefill siblings for every RTX and Spark layout, so `EXL3_PREFILL=auto` (default)
 runs FITQp K2/K3 routed prefill above 128 rows on them, and `EXL3_PREFILL=exact` keeps A16
 ([what INT8 prefill changes between runs](../options.md#fitq-int8-prefill)). Int8
 against exact on FITQp K2 and K3 (`k6-compact`, Standard-v2 generated rows, 2,752-row units): KL

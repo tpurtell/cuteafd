@@ -5,7 +5,7 @@
 //! and Load-phase mount/push staging priced directly in the `QwenMoe` contract.
 use cuteafd_loader_placement::placement::OnboardSetting;
 use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
-use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+use cuteafd_loader_placement::plan::fitq_prefill::Request;
 use cuteafd_loader_plan::{plan::ExpertPlacement, plan::PlanInput, plan::PlanOptions};
 use crate::plan::testing;
 use cuteafd_core::memory_layout::{
@@ -102,7 +102,7 @@ fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
         for (rtx, sparks) in [(1usize, 2usize), (1, 1), (2, 4), (1, 4)] {
             for onboard in [0usize, 12] {
                 let mut opts = options(rtx, sparks, Some(onboard), &manifest);
-                opts.layout.as_mut().unwrap().fitq_prefill = Policy::Exact;
+                opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
                 let report = input.plan(&opts)?;
                 let label = format!("{snapshot} {rtx} RTX + {sparks} Sparks, onboard {onboard}");
                 assert!(
@@ -191,12 +191,12 @@ fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
                 }
             }
         }
-        // EXL3_PREFILL=int8 prices the smaller SM121 A8 prefill siblings on FITQ Sparks, while
-        // MCG/MUL1 ignore EXL3_PREFILL and keep identical Spark execution workspace bytes.
+        // EXL3_PREFILL=auto prices the smaller SM121 A8 prefill siblings on FITQ Sparks, while
+        // MCG/MUL1 stay exact and keep identical Spark execution workspace bytes.
         let mut exact_opts = options(1, 2, Some(0), &manifest);
-        exact_opts.layout.as_mut().unwrap().fitq_prefill = Policy::Exact;
+        exact_opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
         let mut int8_opts = options(1, 2, Some(0), &manifest);
-        int8_opts.layout.as_mut().unwrap().fitq_prefill = Policy::Int8;
+        int8_opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
         let exact_rep = input.plan(&exact_opts)?;
         let int8_rep = input.plan(&int8_opts)?;
         assert!(exact_rep.fits && int8_rep.fits, "{codebook}");
@@ -234,7 +234,7 @@ fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
             let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
             testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
             let mut opts = options(1, 2, Some(0), &manifest);
-            opts.layout.as_mut().unwrap().fitq_prefill = Policy::Exact;
+            opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
             let report = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), view)?, crate::FAMILIES)?.plan(&opts)?;
             assert!(
                 report.fits && report.native_serving_admitted,
@@ -331,7 +331,7 @@ fn installed_spark_package_manifests_are_validated_fail_closed() -> anyhow::Resu
             cuteafd_loader_io::Exl3Codebook::Mcg,
             Some(&[4, 5]),
             2752,
-            Policy::Exact,
+            Request::Exact,
         )?;
         for m in manifests {
             let cap = m["capacity"].as_u64().unwrap();
@@ -340,8 +340,8 @@ fn installed_spark_package_manifests_are_validated_fail_closed() -> anyhow::Resu
             std::fs::write(cap_dir.join("v41_exl3.json"), serde_json::to_vec(&m)?)?;
         }
     }
-    let valid = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, Policy::Exact)?
-        .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::DirectMount, Policy::Exact)?;
+    let valid = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, Request::Exact)?
+        .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::DirectMount, Request::Exact)?;
     assert_eq!(valid.spark.as_ref().unwrap().ranks[0].workspace.device_bytes, 189_455_088);
 
     // Tamper tp2-rank0/m2752/v41_exl3.json to SM120 -> must fail closed, never fall back to census.
@@ -350,8 +350,8 @@ fn installed_spark_package_manifests_are_validated_fail_closed() -> anyhow::Resu
     tampered["compute"] = serde_json::json!([12, 0]);
     std::fs::write(&bad_path, serde_json::to_vec(&tampered)?)?;
     assert!(
-        Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, Policy::Exact)?
-            .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::DirectMount, Policy::Exact)
+        Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, Request::Exact)?
+            .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::DirectMount, Request::Exact)
             .is_err(),
         "tampered installed SM121 manifest must fail closed"
     );
@@ -366,7 +366,7 @@ fn installed_spark_package_manifests_are_validated_fail_closed() -> anyhow::Resu
         let k3_catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&CheckpointView::select(k3_dir.path(), CoreView::Original)?, crate::FAMILIES)?;
         let k3_root = manifest.parent().unwrap().join(format!("exl3/exl3-qwen4moe-{tag}-fitq/tp1-rank0"));
         // As exported: every capacity in A16, and the A8 siblings of a package that ships them.
-        for policy in [Policy::Exact, Policy::Int8] {
+        for policy in [Request::Exact, Request::Auto] {
             for m in cuteafd_loader_plan::plan::layout::spark_slots::recorded_exl3_manifests("qwen4_moe",
                 cuteafd_core::ExpertGeometry::QWEN4_MOE, 512, false, cuteafd_loader_io::Exl3Codebook::Fitq, Some(&tiers),
                 2752, policy)? {
@@ -376,36 +376,36 @@ fn installed_spark_package_manifests_are_validated_fail_closed() -> anyhow::Resu
                 std::fs::write(cap_dir.join("v41_exl3.json"), serde_json::to_vec(&m)?)?;
             }
         }
-        let k3_valid = Exl3Experts::read(&k3_catalog, Some(&manifest), 40, 1, 2752, Policy::Int8)?
-            .with_sparks(&k3_catalog, Some(&manifest), 1, 2752, 3, 64, MountMode::DirectMount, Policy::Int8)?;
+        let k3_valid = Exl3Experts::read(&k3_catalog, Some(&manifest), 40, 1, 2752, Request::Auto)?
+            .with_sparks(&k3_catalog, Some(&manifest), 1, 2752, 3, 64, MountMode::DirectMount, Request::Auto)?;
         assert_eq!(k3_valid.package(), format!("qwen4moe:exl3-{tag}-fitq"));
         assert_eq!(k3_valid.spark.as_ref().unwrap().ranks[0].width, 512);
         if tiers == [2, 3] {
             continue;
         }
         // The standard k23q3 package ships A8 programs and int8 is priced by them. The k23q2 one ships none:
-        // int8 prices the A16 ones it runs, unless a private `--fitq-q-a8` package adds them (#830).
+        // auto prices the A16 ones it runs, unless a private `--fitq-q-a8` package adds them (#830).
         let workspace = |policy| -> anyhow::Result<_> {
             Ok(Exl3Experts::read(&k3_catalog, Some(&manifest), 40, 1, 2752, policy)?
                 .with_sparks(&k3_catalog, Some(&manifest), 1, 2752, 3, 64, MountMode::DirectMount, policy)?
                 .spark.unwrap().ranks[0].workspace)
         };
-        let exact = workspace(Policy::Exact)?;
+        let exact = workspace(Request::Exact)?;
         let ships = tiers == FITQ_Q3_TIERS;
-        assert_eq!(workspace(Policy::Int8)? != exact, ships, "{tag}");
+        assert_eq!(workspace(Request::Auto)? != exact, ships, "{tag}");
         if ships {
             continue;
         }
         for mut m in cuteafd_loader_plan::plan::layout::spark_slots::recorded_exl3_manifests("qwen4_moe",
             cuteafd_core::ExpertGeometry::QWEN4_MOE, 512, false, cuteafd_loader_io::Exl3Codebook::Fitq, Some(&[2, 3]), 2752,
-            Policy::Int8)?.into_iter().filter(|m| m["activations"] == "a8") {
+            Request::Auto)?.into_iter().filter(|m| m["activations"] == "a8") {
             m["bits"] = serde_json::json!(tiers);
             let dir = k3_root.join(format!("m{}-a8", m["capacity"]));
             std::fs::create_dir_all(&dir)?;
             std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&m)?)?;
         }
-        assert_ne!(workspace(Policy::Int8)?, exact, "{tag}");
-        assert_eq!(workspace(Policy::Exact)?, exact, "{tag}");
+        assert_ne!(workspace(Request::Auto)?, exact, "{tag}");
+        assert_eq!(workspace(Request::Exact)?, exact, "{tag}");
     }
     Ok(())
 }
@@ -516,7 +516,7 @@ fn fitq_k3_mc_k8_1rtx_1spark_card_plans_cleanly_with_exact_spark_owners() -> any
         // 1. Original view: exercises both EXL3_PREFILL=int8 (SM121 A8 prefill siblings) and exact.
         let orig_input = PlanInput::open_with_families(snap, crate::FAMILIES)?;
         let mut int8_opts = options(1, 1, Some(0), &manifest);
-        int8_opts.layout.as_mut().unwrap().fitq_prefill = Policy::Int8;
+        int8_opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
         let int8_rep = orig_input.plan(&int8_opts)?;
         assert!(
             int8_rep.fits && int8_rep.native_serving_admitted,
@@ -531,7 +531,7 @@ fn fitq_k3_mc_k8_1rtx_1spark_card_plans_cleanly_with_exact_spark_owners() -> any
         );
 
         let mut exact_opts = options(1, 1, Some(0), &manifest);
-        exact_opts.layout.as_mut().unwrap().fitq_prefill = Policy::Exact;
+        exact_opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
         let exact_rep = orig_input.plan(&exact_opts)?;
         assert!(
             exact_rep.fits && exact_rep.native_serving_admitted,
