@@ -856,7 +856,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         # This pinned root mixes 20 NVFP4 and 4 MXFP8 equally sized expert banks.
         # Both payload (4.667) and payload plus block scales (5.125) are mid-tier.
         expect.update(top1_min=.93, kl_max=.05)
-        expect_provenance = '4 to <6 routed expert bpw tier; pooled generated rows, independent of engine measurements'
+        expect_provenance = '3 to <6 routed expert bpw tier; pooled generated rows, independent of engine measurements'
     provider_provenance = load_text_source_provenance(text_source_provenance) if text_source_provenance else None
     qualification = dict(schema='cuteafd.fidelity.qualification/1', kind='reference', qualifies=True,
                          **role_metrics, standard_generated_rows=generated_rows,

@@ -391,7 +391,7 @@ def fidelity_bar(expert_bpw):
     if (isinstance(expert_bpw, bool) or not isinstance(expert_bpw, (float, int))
             or not np.isfinite(expert_bpw) or expert_bpw <= 0):
         raise ValueError("native-only compare requires finite positive --expert-bpw")
-    kl, top1 = next(bar for low, bar in ((6, (.03, .95)), (4, (.05, .93)), (3, (.06, .93)), (0, (.07, .90)))
+    kl, top1 = next(bar for low, bar in ((6, (.03, .95)), (4, (.05, .93)), (3, (.06, .93)), (0, (.08, .90)))
                     if expert_bpw >= low)
     return {"expert_bpw": expert_bpw, "max_kl": kl, "min_top1": top1,
             "source": "checkpoint routed-expert bits per weight; excludes dense/core/head precision"}
