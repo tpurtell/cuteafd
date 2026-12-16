@@ -25,8 +25,11 @@ pub mod service;
 pub mod staging;
 #[cfg(test)]
 mod tp_gate;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code))]
 mod tp_reference;
+#[cfg(any(test, feature = "test-support"))]
+pub use tp_reference::trellis_tile as reference_trellis_tile;
 
 /// Shuffle checkpoint traffic independently per rank, but retain the caller's
 /// layer-indexed residency. Admission must finish before invoking this loader.

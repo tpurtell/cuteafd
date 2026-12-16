@@ -50,7 +50,8 @@ impl<'a> Storage<'a> {
     }
     /// Price shared TP2 storage directly from `catalog` (trellis packed scratch for EXL3,
     /// FP8 scratch otherwise) before weights are resident, matching [`Self::storage_bytes_for`].
-    pub fn storage_bytes_for_catalog(
+    #[cfg(test)]
+    fn storage_bytes_for_catalog(
         library: &cuteafd_ffi::NativeLibrary,
         catalog: &OfficialV41Catalog,
         rows: u32,
@@ -415,7 +416,8 @@ impl<'a> RankWave<'a> {
     }
     /// Exact per-rank workspace bytes derived from `catalog` headers (offline-safe for admission
     /// and startup `verify_expert_charges`, matching [`Self::device_bytes_for`] byte-for-byte).
-    pub fn device_bytes_for_catalog(
+    #[cfg(test)]
+    fn device_bytes_for_catalog(
         library: &cuteafd_ffi::NativeLibrary,
         catalog: &OfficialV41Catalog,
         capacity: u32,

@@ -257,7 +257,7 @@ fn hadamard(values: &mut [f64]) {
 
 // Tail-biting MCG / MUL1 code and lane order, independently ported from the
 // public GPTQModel/ExLlamaV3 reference (Apache-2.0).
-fn trellis_tile(bytes: &[u8], bits: usize, codebook: cuteafd_loader_io::Exl3Codebook) -> Result<[f64; 256]> {
+pub fn trellis_tile(bytes: &[u8], bits: usize, codebook: cuteafd_loader_io::Exl3Codebook) -> Result<[f64; 256]> {
     ensure!(matches!(bits, 2..=6) && bytes.len() == 32 * bits, "invalid EXL3 tile");
     let words: Vec<_> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
     let mut symbols = [0u32; 256];

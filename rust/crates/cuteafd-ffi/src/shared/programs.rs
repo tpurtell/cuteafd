@@ -1021,12 +1021,8 @@ pub struct BoundProgram<'a> {
     index: u32,
     spec: ProgramSpec,
 }
-fn program_launch_error(name: &str, status: crate::CuteafdStatus) -> anyhow::Error {
-    crate::memory_ledger::capture_failure(anyhow::Error::new(crate::NativeStatusError {
-        context: format!("{name} launch"),
-        status,
-        detail: format!("{name} launch failed with CUDA status {status}"),
-    }))
+fn program_launch_result(name: &str, status: std::ffi::c_int) -> Result<()> {
+    crate::cuda_status_to_result(&format!("{name} launch"), status)
 }
 
 impl BoundProgram<'_> {
@@ -1044,8 +1040,7 @@ impl BoundProgram<'_> {
         let slots: Vec<u64> = scalars.iter().map(|s| s.slot()).collect();
         // SAFETY: ABI counts/kinds checked above, extents guaranteed by caller, and `self.owner` pins the kernel DSO.
         let status = unsafe { (self.owner.dispatch.launch)(self.index, pointers.as_ptr(), slots.as_ptr(), stream) };
-        if status != 0 { return Err(program_launch_error(&self.spec.name, status)); }
-        Ok(())
+        program_launch_result(&self.spec.name, status)
     }
 }
 impl<'a> Program<'a> {
@@ -1111,8 +1106,7 @@ impl<'a> Program<'a> {
         // SAFETY: counts and kinds were checked against the native table; `self.owner` pins the kernel DSO;
         // the caller guarantees pointer validity (see the function contract).
         let status = unsafe { (self.owner.dispatch.launch)(self.index, pointers.as_ptr(), slots.as_ptr(), stream) };
-        if status != 0 { return Err(program_launch_error(&self.spec.name, status)); }
-        Ok(())
+        program_launch_result(&self.spec.name, status)
     }
 }
 
@@ -4800,7 +4794,7 @@ __attribute__((visibility("default"))) int32_t cuteafd_kernels_program_launch(
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<crate::NativeStatusError>())
                 .unwrap_or_else(|| panic!("{label} must carry NativeStatusError: {err:#}"));
-            assert_eq!(native_err.status, 1, "{label}");
+            assert_eq!(native_err.status, crate::CUTEAFD_STATUS_INTERNAL_ERROR, "{label}");
             assert!(
                 native_err.detail.contains("failed with CUDA status 1"),
                 "{label} detail must retain CUDA status string: {}",
@@ -4812,7 +4806,7 @@ __attribute__((visibility("default"))) int32_t cuteafd_kernels_program_launch(
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<crate::NativeStatusError>())
                 .unwrap_or_else(|| panic!("{label} wrapped in DenseTrellisError::Program lost NativeStatusError: {wrapped:#}"));
-            assert_eq!(chained.status, 1, "{label} wrapped");
+            assert_eq!(chained.status, crate::CUTEAFD_STATUS_INTERNAL_ERROR, "{label} wrapped");
         }
         Ok(())
     }

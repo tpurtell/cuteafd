@@ -267,10 +267,20 @@ impl<'a> ModuleLoader<'a> {
         })
     }
 
+    fn drain_stream(&self) -> Result<()> {
+        if self.stream.is_null() {
+            return Ok(());
+        }
+        self.device
+            .run(|| unsafe { self.device.library.cuda_stream_synchronize(self.stream) })
+    }
+
     /// Enqueue one V4.1 EXL3 dense module load onto this loader's shared stream.
     ///
-    /// Supports both mount and coordinator-push recording transparently. Call
-    /// [`Self::finish`] once all modules on this loader have been enqueued.
+    /// Supports both mount and coordinator-push recording transparently. On error,
+    /// drains the shared stream BEFORE returning so any previously loaded weights
+    /// in the caller unwind only after all queued device copies have completed.
+    /// Call [`Self::finish`] once all modules on this loader have been enqueued.
     pub fn load_module_in(
         &self,
         catalog: &OfficialV41Catalog,
@@ -281,17 +291,24 @@ impl<'a> ModuleLoader<'a> {
         arena: Option<&DeviceWeightArena<'a>>,
         tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
     ) -> Result<CoreWeights<'a>> {
-        let layout = layout_from_catalog(catalog, stem, split, rank, ranks)?;
-        let checkpoint = module_checkpoint(catalog, &layout)?;
-        self.device.run(|| {
-            layout.load_recorded_with(self.device, &checkpoint, &self.dense, self.stream, |name, bytes| {
-                weight_allocation(self.device, arena, name, bytes, tag)
+        let result = (|| {
+            let layout = layout_from_catalog(catalog, stem, split, rank, ranks)?;
+            let checkpoint = module_checkpoint(catalog, &layout)?;
+            self.device.run(|| {
+                layout.load_recorded_with(self.device, &checkpoint, &self.dense, self.stream, |name, bytes| {
+                    weight_allocation(self.device, arena, name, bytes, tag)
+                })
             })
-        })
+        })();
+        if result.is_err() {
+            let _ = self.drain_stream();
+        }
+        result
     }
 
     /// Enqueue all 8 `attn.wo_a.slice.{0..7}` EXL3 modules in exact output-concatenation
-    /// order on this loader's shared stream.
+    /// order on this loader's shared stream. On error, drains the shared stream before
+    /// any earlier slice allocation drops.
     pub fn load_grouped_wo_a_in(
         &self,
         catalog: &OfficialV41Catalog,
@@ -303,12 +320,14 @@ impl<'a> ModuleLoader<'a> {
         for slice in 0..WO_A_SLICES {
             let stem = format!("{prefix}.slice.{slice}");
             let weights = self.load_module_in(catalog, &stem, CoreSplit::Whole, 0, 1, arena, tag)?;
-            ensure!(
-                weights.shape == [WO_A_SLICE_OUT, WO_A_SLICE_IN] && weights.side == TrellisSide::Output,
-                "{stem}: unexpected wo_a EXL3 slice shape {:?} or side {:?}",
-                weights.shape,
-                weights.side
-            );
+            if weights.shape != [WO_A_SLICE_OUT, WO_A_SLICE_IN] || weights.side != TrellisSide::Output {
+                let _ = self.drain_stream();
+                anyhow::bail!(
+                    "{stem}: unexpected wo_a EXL3 slice shape {:?} or side {:?}",
+                    weights.shape,
+                    weights.side
+                );
+            }
             slices.push(weights);
         }
         slices
@@ -423,7 +442,8 @@ pub fn packed_scratch_bytes(projection: &Projection<'_>, rows: usize) -> Result<
 
 /// Compute the exact packed scratch byte extent from offline header metadata alone
 /// (matching [`packed_scratch_bytes`] without requiring loaded GPU programs).
-pub fn scratch_bytes_for_layout(layout: &CoreWeightLayout, rows: usize) -> Result<usize> {
+#[cfg(test)]
+pub(crate) fn scratch_bytes_for_layout(layout: &CoreWeightLayout, rows: usize) -> Result<usize> {
     let side = match layout.side {
         TrellisSide::Output => 1,
         TrellisSide::Input => 2,
@@ -680,7 +700,6 @@ impl<'a> DsparkDenseTrellisWeights<'a> {
         let tag = ArenaTag::weights("v41/dspark");
         let loader = ModuleLoader::new(device)?;
         let main_proj = loader.load_module_in(catalog, "mtp.0.main_proj", CoreSplit::Whole, 0, 1, arena, tag)?;
-        ensure!(main_proj.shape == [5120, 15360], "mtp.0.main_proj EXL3 shape differs: {:?}", main_proj.shape);
         let mut stages = Vec::with_capacity(3);
         for stage in 0..3 {
             let wq_a = loader.load_module_in(catalog, &format!("mtp.{stage}.attn.wq_a"), CoreSplit::Whole, 0, 1, arena, tag)?;
@@ -691,16 +710,6 @@ impl<'a> DsparkDenseTrellisWeights<'a> {
             let w1 = loader.load_module_in(catalog, &format!("mtp.{stage}.ffn.shared_experts.w1"), CoreSplit::Whole, 0, 1, arena, tag)?;
             let w3 = loader.load_module_in(catalog, &format!("mtp.{stage}.ffn.shared_experts.w3"), CoreSplit::Whole, 0, 1, arena, tag)?;
             let w2 = loader.load_module_in(catalog, &format!("mtp.{stage}.ffn.shared_experts.w2"), CoreSplit::Whole, 0, 1, arena, tag)?;
-            ensure!(
-                wq_a.shape == [1280, 5120]
-                    && wq_b.shape == [32768, 1280]
-                    && wkv.shape == [512, 5120]
-                    && wo_b.shape == [5120, 8192]
-                    && w1.shape == [2304, 5120]
-                    && w3.shape == [2304, 5120]
-                    && w2.shape == [5120, 2304],
-                "mtp.{stage} EXL3 dense shape differs"
-            );
             stages.push(DsparkStageTrellisWeights {
                 wq_a,
                 wq_b,
@@ -710,7 +719,22 @@ impl<'a> DsparkDenseTrellisWeights<'a> {
                 shared: [w1, w3, w2],
             });
         }
+        // Drain and destroy the shared stream BEFORE validating shapes so any error
+        // unwinds only after all queued device copies have completed.
         loader.finish()?;
+        ensure!(main_proj.shape == [5120, 15360], "mtp.0.main_proj EXL3 shape differs: {:?}", main_proj.shape);
+        for (stage, s) in stages.iter().enumerate() {
+            ensure!(
+                s.wq_a.shape == [1280, 5120]
+                    && s.wq_b.shape == [32768, 1280]
+                    && s.wkv.shape == [512, 5120]
+                    && s.wo_b.shape == [5120, 8192]
+                    && s.shared[0].shape == [2304, 5120]
+                    && s.shared[1].shape == [2304, 5120]
+                    && s.shared[2].shape == [5120, 2304],
+                "mtp.{stage} EXL3 dense shape differs"
+            );
+        }
         Ok(Self {
             programs,
             main_proj,
@@ -973,7 +997,40 @@ mod tests {
         crate::families::deepseek_v41::v41_tensors::f32_to_bf16_rne(value)
     }
 
-    /// Exact EXL3 MUL1 16-bit state decode (`codebook.cuh`: byte-sum + FP16 FMA).
+    /// IEEE-754 binary64 -> binary16 round-to-nearest-even (matching `tp_reference.rs` / `hfma`).
+    fn round_f64_to_f16(value: f64) -> f64 {
+        use crate::families::deepseek_v41::v41_tensors::f16_bits_to_f32;
+        let bits = value.to_bits();
+        let sign = ((bits >> 48) & 0x8000) as u16;
+        let exp64 = ((bits >> 52) & 0x7ff) as i32 - 1023;
+        let mant64 = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+        if (bits & !(1u64 << 63)) == 0 || exp64 < -26 {
+            return f64::from(f16_bits_to_f32(sign));
+        }
+        if exp64 < -14 {
+            let shift = (-14 - exp64) as u32 + 42;
+            let q = if shift >= 64 { 0 } else { mant64 >> shift };
+            let half = 1u64 << (shift - 1);
+            let rem = if shift >= 64 { mant64 } else { mant64 & ((1u64 << shift) - 1) };
+            let round_up = rem > half || (rem == half && (q & 1) == 1);
+            return f64::from(f16_bits_to_f32(sign | ((q as u16) + u16::from(round_up))));
+        }
+        let q = (mant64 >> 42) & 0x3ff;
+        let rem = mant64 & ((1u64 << 42) - 1);
+        let half = 1u64 << 41;
+        let mut frac = q as u16;
+        let mut biased = (exp64 + 15) as u16;
+        if rem > half || (rem == half && (frac & 1) == 1) {
+            frac += 1;
+            if frac == 1024 {
+                frac = 0;
+                biased += 1;
+            }
+        }
+        f64::from(f16_bits_to_f32(sign | (biased << 10) | frac))
+    }
+
+    /// Exact EXL3 MUL1 16-bit state decode (`codebook.cuh`: byte-sum + single-rounded FP16 FMA).
     fn mul1_decode_code(code: u16) -> f64 {
         use crate::families::deepseek_v41::v41_tensors::f16_bits_to_f32;
         let raw = u32::from(code).wrapping_mul(0x83dc_d12d);
@@ -981,7 +1038,7 @@ mod tests {
         let h = f64::from(f16_bits_to_f32((0x6400u32 + byte_sum) as u16));
         let kinv = f64::from(f16_bits_to_f32(0x1eee));
         let kbias = f64::from(f16_bits_to_f32(0xc931));
-        h * kinv + kbias
+        round_f64_to_f16(h.mul_add(kinv, kbias))
     }
 
     /// Normalized blockwise Sylvester H128 transform in F64 along `values` (length multiple of 128).
@@ -1048,7 +1105,7 @@ mod tests {
                     let second = shift + bits - 16;
                     (w[word] << second) | (w[word + 1] >> (16 - second))
                 };
-                symbols[pos * 16 + grp] = value & mask;
+                symbols[grp * 16 + pos] = value & mask;
             }
         }
         let warmup = (16 + bits - 1) / bits - 1; // 3 for K5
@@ -1147,6 +1204,49 @@ mod tests {
         out
     }
 
+    /// Deterministic 17-tile prototype bank for slice `g in 0..8` shared between the
+    /// CPU decoder cross-check test and the SM120 GPU `enqueue_grouped_wo_a` oracle.
+    fn wo_a_test_tile_bank(g: usize) -> Vec<[u16; 80]> {
+        let mut tile_bank = Vec::with_capacity(17);
+        for t in 0..17usize {
+            let mut words = [0u16; 80];
+            for (w_idx, slot) in words.iter_mut().enumerate() {
+                let v = ((g + 1) as u64)
+                    .wrapping_mul(0x9e37_79b9)
+                    ^ ((t + 3) as u64).wrapping_mul(0xbf58_476d)
+                    ^ ((w_idx + 11) as u64).wrapping_mul(0x94d0_49bb);
+                *slot = (v ^ (v >> 16)) as u16;
+            }
+            tile_bank.push(words);
+        }
+        tile_bank
+    }
+
+    #[test]
+    fn decode_k5_mul1_tile_matches_tp_reference_across_all_136_wo_a_tiles() -> Result<()> {
+        for g in 0..WO_A_SLICES {
+            for (t, words) in wo_a_test_tile_bank(g).iter().enumerate() {
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let reference = crate::shared::experts::reference_trellis_tile(
+                    &bytes,
+                    5,
+                    Exl3Codebook::Mul1,
+                )?;
+                let decoded = decode_k5_mul1_tile(words);
+                for row in 0..16 {
+                    for col in 0..16 {
+                        assert_eq!(
+                            decoded[row][col].to_bits(),
+                            reference[row * 16 + col].to_bits(),
+                            "slice {g} tile {t} ({row}, {col}): decode_k5_mul1_tile drifted from tp_reference"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Real SM120 GPU oracle for [`enqueue_grouped_wo_a`]:
     /// - 8 distinguishable K5 MUL1 `[1024, 4096]` slices (distinct trellis patterns, `suh`, `svh`)
     /// - Nonzero distinct positions `[7, 42, 137]` with non-trivial RoPE angles in dims `448..512`
@@ -1223,18 +1323,7 @@ mod tests {
 
         for g in 0..WO_A_SLICES {
             // 17 distinct non-trivial K5 tile prototypes per slice, tiled cyclically across 256*64 tiles.
-            let mut tile_bank = Vec::with_capacity(17);
-            for t in 0..17usize {
-                let mut words = [0u16; 80];
-                for (w_idx, slot) in words.iter_mut().enumerate() {
-                    let v = ((g + 1) as u64)
-                        .wrapping_mul(0x9e37_79b9)
-                        ^ ((t + 3) as u64).wrapping_mul(0xbf58_476d)
-                        ^ ((w_idx + 11) as u64).wrapping_mul(0x94d0_49bb);
-                    *slot = (v ^ (v >> 16)) as u16;
-                }
-                tile_bank.push(words);
-            }
+            let tile_bank = wo_a_test_tile_bank(g);
             let mut trellis_bytes = Vec::with_capacity(k16 * n16 * 80 * 2);
             for tile_idx in 0..(k16 * n16) {
                 for &w in &tile_bank[tile_idx % tile_bank.len()] {

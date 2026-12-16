@@ -1973,11 +1973,9 @@ mod device_tests {
             panic!("expected capture miss");
         };
         let cache = bank.device.as_ref().expect("attached device binding").cache.clone();
-        let oom = anyhow::Error::new(cuteafd_ffi::NativeStatusError {
-            context: "v41_q_a_k5 launch".into(),
-            status: cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED,
-            detail: "v41_q_a_k5 launch failed with CUDA status 4".into(),
-        });
+        // Raw CUDA status 2 (cudaErrorMemoryAllocation) maps through `cuda_status_to_result`
+        // to `CUTEAFD_STATUS_ALLOCATION_FAILED`.
+        let oom = cuteafd_ffi::cuda_status_to_result("v41_q_a_k5 launch", 2).unwrap_err();
         let wrapped = anyhow::Error::new(cuteafd_ffi::dense_trellis::DenseTrellisError::Program(oom))
             .context("capturing V4.1 trellis attention query");
         assert!(capture_failed(&cache, id, &wrapped), "first OOM must report warning");
@@ -1985,24 +1983,25 @@ mod device_tests {
         // OOM backoff turns the immediate retry into Miss::Eager (whereas cancel_capture would retry Miss::Capture).
         assert!(
             matches!(bank.cache_miss(&1, false, None), Miss::Eager),
-            "capture_failed must classify wrapped NativeStatusError OOM via error chain into OOM cooldown"
+            "capture_failed must classify wrapped CUDA status 2 OOM via error chain into OOM cooldown"
         );
-        // Contrast: a non-OOM wrapped error cancels capture without triggering OOM cooldown.
-        let Miss::Capture(id2) = bank.cache_miss(&2, false, None) else {
-            panic!("expected second capture miss");
-        };
-        let non_oom = anyhow::Error::new(cuteafd_ffi::dense_trellis::DenseTrellisError::Program(
-            anyhow::Error::new(cuteafd_ffi::NativeStatusError {
-                context: "v41_q_a_k5 launch".into(),
-                status: 1,
-                detail: "v41_q_a_k5 launch failed with CUDA status 1".into(),
-            }),
-        ));
-        assert!(capture_failed(&cache, id2, &non_oom));
-        assert!(
-            matches!(bank.cache_miss(&2, false, None), Miss::Capture(_)),
-            "non-OOM failure must cancel capture without entering OOM cooldown"
-        );
+        // Contrast: raw CUDA statuses 4 and 9 (which collide numerically with CuteafdStatus
+        // ALLOCATION_FAILED and CAPTURE_REQUIRES_PREPARE) map to INTERNAL_ERROR via
+        // `cuda_status_to_result` and must cancel capture without entering OOM cooldown.
+        for (key, raw_cuda) in [(2u64, 4), (3u64, 9)] {
+            let Miss::Capture(cid) = bank.cache_miss(&key, false, None) else {
+                panic!("expected capture miss for key {key}");
+            };
+            let non_oom = anyhow::Error::new(cuteafd_ffi::dense_trellis::DenseTrellisError::Program(
+                cuteafd_ffi::cuda_status_to_result("v41_q_a_k5 launch", raw_cuda).unwrap_err(),
+            ))
+            .context("capturing V4.1 trellis attention query");
+            assert!(capture_failed(&cache, cid, &non_oom));
+            assert!(
+                matches!(bank.cache_miss(&key, false, None), Miss::Capture(_)),
+                "raw CUDA status {raw_cuda} must not misclassify as OOM cooldown"
+            );
+        }
     }
 }
 
