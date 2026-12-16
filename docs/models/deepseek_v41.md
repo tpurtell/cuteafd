@@ -187,7 +187,7 @@ hardware yet.
 | | Spark 0 (vision) | 115.50 GiB | 99.90 GiB | 15.60 GiB | |
 | | Spark 1 | 115.50 GiB | 97.17 GiB | 18.33 GiB | |
 | max | RTX 0 | 94.97 GiB | 93.76 GiB | 1.21 GiB | 2,031,104 tokens |
-| | RTX 1 | 94.97 GiB | 92.63 GiB | 2.34 GiB | |
+| | RTX 1 | 94.97 GiB | 92.65 GiB | 2.32 GiB | |
 
 - **RTX figures** use the workspaces of the RTX export. The decode graph reserve is still the one
   measured on the FP8 checkpoint; EXL3 graphs are larger.
