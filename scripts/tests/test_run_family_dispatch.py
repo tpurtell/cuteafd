@@ -4199,6 +4199,18 @@ def test_v41_refuses_an_unusable_engram_source_before_planning(tmp_path: Path, c
     assert not any(" plan " in line and "--deployment" in line for line in result.stderr.splitlines())
 
 
+@pytest.mark.parametrize("sparks", [0, 2])
+def test_v41_names_peers_only_when_sparks_serve(tmp_path: Path, sparks: int) -> None:
+    """#887: a V4.1 checkpoint that fits the RTX cards starts without Sparks; an empty --peers stopped the daemon."""
+    result = _family_launch_result(tmp_path, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash",
+                                   f"SPARK_COUNT={sparks}\nRTX_GPUS=1\nVISION=off\n", extra_args=("--wip", "v41-peers-test"))
+    assert result.returncode == 0, result.stderr
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-native " in line))
+    assert "" not in serve
+    peers = serve[serve.index("--peers") + 1].split(",") if "--peers" in serve else []
+    assert len(peers) == sparks
+
+
 def test_v41_exl3_expert_layers_are_admitted_by_the_plan(tmp_path: Path) -> None:
     """All 40 EXL3 layers fit two cards that cannot hold 40 native ones: only the plan knows their size."""
     _snapshot(tmp_path / "hf", V41_ENGRAM[0], {"model_type": "deepseek_v41"}, V41_ENGRAM[1])
