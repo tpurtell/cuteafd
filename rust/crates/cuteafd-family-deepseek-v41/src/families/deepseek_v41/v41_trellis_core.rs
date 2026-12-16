@@ -582,6 +582,33 @@ pub fn wo_a_slice_view(
     })
 }
 
+/// Where the eight slices of one `attn.wo_a` lie, for programs that run them together: I64 `[8]` device tables of their
+/// payloads, `suh` and `svh`. Written once, before any launch or capture; the weights must not move afterwards.
+pub struct WoATables<'a> { tables: DeviceAllocation<'a> }
+
+impl<'a> WoATables<'a> {
+    const TABLE_BYTES: usize = WO_A_SLICES * 8;
+    pub const BYTES: usize = 3 * Self::TABLE_BYTES;
+
+    pub fn new(device: Device<'a>, slices: &[CoreWeights<'_>; WO_A_SLICES], tag: Tag) -> Result<Self> {
+        ensure!(slices.iter().all(|slice| slice.payload.buffer.device_id == device.id), "wo_a slices lie on another GPU");
+        let tables = DeviceAllocation::new(device.library, Self::BYTES, tag)?;
+        device.run(|| device.library.copy_h2d(tables.buffer, &Self::contents(
+            slices.each_ref().map(|slice| [&slice.payload, &slice.suh, &slice.svh].map(|plane| plane.buffer.ptr as u64)))))?;
+        Ok(Self { tables })
+    }
+    /// Table by table, slice by slice.
+    fn contents(slices: [[u64; 3]; WO_A_SLICES]) -> Vec<u8> {
+        (0..3).flat_map(|plane| slices.map(|slice| slice[plane])).flat_map(u64::to_le_bytes).collect()
+    }
+    fn table(&self, plane: usize) -> Result<CuteafdDeviceBuffer> {
+        crate::shared::prefix::view(self.tables.buffer, plane * Self::TABLE_BYTES, Self::TABLE_BYTES)
+    }
+    pub fn payloads(&self) -> Result<CuteafdDeviceBuffer> { self.table(0) }
+    pub fn suh(&self) -> Result<CuteafdDeviceBuffer> { self.table(1) }
+    pub fn svh(&self) -> Result<CuteafdDeviceBuffer> { self.table(2) }
+}
+
 /// The eight EXL3 slices of `attn.wo_a` at work: their program and the device memory it runs on, for units of up to
 /// a fixed number of rows. The backbone's output storage and every drafter stage own one.
 pub struct GroupedWoA<'a> {
@@ -833,6 +860,11 @@ mod tests {
         assert_eq!(WO_A_FULL_OUT_ROW_BYTES, 16384);
         assert_eq!(WO_A_SLICE_IN_ROW_BYTES, 8192);
         assert_eq!(WO_A_SLICE_OUT_ROW_BYTES, 2048);
+        // The tables hold all payloads first, then every `suh`, then every `svh`, in slice order.
+        let tables = WoATables::contents(std::array::from_fn(|slice| [0, 1, 2].map(|plane| 100 * plane + slice as u64)));
+        assert_eq!(tables.len(), WoATables::BYTES);
+        assert_eq!(tables.chunks(8).map(|entry| u64::from_le_bytes(entry.try_into().unwrap())).collect::<Vec<_>>(),
+            [0, 100, 200].into_iter().flat_map(|first| first..first + 8).collect::<Vec<_>>());
         assert_eq!(v41_workspace::grouped_wo_a_planes(1).map(|plane| (plane.bytes, plane.aligned_64k)),
             [(WO_A_FULL_IN_ROW_BYTES, false), (WO_A_SLICE_IN_ROW_BYTES, true), (WO_A_SLICE_OUT_ROW_BYTES, false)]);
 
