@@ -185,21 +185,19 @@ impl<'w,'a> Tp2FfnGraphs<'w,'a> {
         self.device.run(||unsafe {
             let Some(mut ticket)=self.bank.cache_ticket(&(binding.layer(),rows as u32),
                 super::graph_policy::pinned_shape(self.device.id, rows as u32),None) else {return Ok(())};
+            let warmed=block.ffn_graph_state();
             block.restore_ffn_graph_warmup(binding,rows)?;
-            ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.device.library, stream, &ticket))?;
-            let queued=block.enqueue_ffn(binding,rows,projected,stream);
-            let captured={ let captured = crate::shared::decode_graph::end_capture(&self.device.library, stream, &mut ticket); ticket.capture_result(captured) };
-            match (queued,captured) {
-                (Ok(_),Ok((graph,nodes,width,spans,_)))=> {
-                    if let Err(error)=self.bank.cache_insert(binding.layer(),weights,rows as u32,graph,ticket,nodes as u64,width,spans) {
-                        self.device.library.cuda_graph_exec_destroy(graph)?;return Err(error);
-                    }
-                    Ok(())
-                },
-                (Err(error),Ok((graph,..)))=> {self.device.library.cuda_graph_exec_destroy(graph)?;Err(error)},
-                (Ok(_),Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
-                (Err(error),Err(_)) | (Ok(_),Err(error))=>Err(error),
+            let captured=crate::shared::decode_graph::capture(self.device.library, stream, &mut ticket,
+                || block.enqueue_ffn(binding,rows,projected,stream).map(|_| ()))?;
+            let Some((graph,nodes,width,spans,_))=captured else {
+                // The warmup's output stands. Recording may have stopped anywhere, so put its phase back.
+                block.restore_ffn_graph_state(warmed);
+                return Ok(());
+            };
+            if let Err(error)=self.bank.cache_insert(binding.layer(),weights,rows as u32,graph,ticket,nodes as u64,width,spans) {
+                self.device.library.cuda_graph_exec_destroy(graph)?;return Err(error);
             }
+            Ok(())
         })
     }
 }
@@ -1594,6 +1592,50 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
 mod tests {
     use super::*;
     use cuteafd_loader_placement::read_official_v41_catalog;
+
+    /// #894, two RTX: the FFN tail's graph is captured after its warmup. Without memory for it the
+    /// warmup's output and block phase stand, nothing runs again, and the key cools down.
+    #[test]
+    fn tp2_ffn_keeps_its_warmup_when_the_capture_finds_no_memory() -> Result<()> {
+        use crate::families::deepseek_v41::v41_block::ffn_fixture;
+        use crate::shared::decode_graph::device::{Basis, Cycle, Preference, Site};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let weights = BackboneHcWeights::fixture(&library)?;
+        let binding = QueryBinding::new(0)?;
+        let projected = crate::shared::memory::DeviceAllocation::new(&library, 10240, crate::shared::memory::TEST)?;
+        library.copy_h2d(projected.buffer, &vec![3; 10240])?;
+        // Out of memory at begin, while recording, at the end and while instantiating.
+        for (case, status) in [13, 14, cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED, 15].into_iter().enumerate() {
+            let mut block = ffn_fixture::block(&library, weights.tensors())?;
+            ffn_fixture::prepare(&library, &mut block, binding)?;
+            let stream = block.finish_stream();
+            // SAFETY: the fixture retains initialized operands through this test.
+            let values = unsafe { block.enqueue_ffn(binding, 1, projected.buffer, stream)? };
+            let (warmed, expected) = (block.ffn_graph_state(), ffn_fixture::output(&library, &block)?);
+            let mut graphs = Tp2FfnGraphs::new(Device { library: &library, id: 0 });
+            graphs.bank.attach_device(&library, -894_100 - case as i32, 100, Site { name: "tp2-ffn-oom",
+                cycle: Cycle::Wave, preference: Preference::Capture, bootstrap: 10, basis: Basis::Bytes,
+                spans_devices: false })?;
+            let ran = fixture.ran_operations(&library)?;
+            for attempt in 0..3 {
+                // Memory is back for the later attempts: only the cooldown keeps them from capturing.
+                fixture.configure_capture(&library, if attempt == 0 { status } else { 0 })?;
+                // SAFETY: as above; the fixture's warmup has completed.
+                unsafe { graphs.capture_ready(&mut block, &weights, binding, 1, projected.buffer, stream)?; }
+                graphs.bank.cache_measured(0);
+                assert_eq!(graphs.bank.len(), 0, "status {status} attempt {attempt}");
+                assert_eq!(block.ffn_graph_state(), warmed, "status {status} attempt {attempt}");
+            }
+            assert_eq!(fixture.ran_operations(&library)?, ran, "status {status}: the step ran once, in its warmup");
+            assert_eq!(ffn_fixture::output(&library, &block)?, expected);
+            // SAFETY: the warmup is complete and its values were not reused.
+            unsafe { block.complete_queued_ffn(values)?; }
+        }
+        Ok(())
+    }
 
     #[test]
     fn startup_prefill_rearms_only_successfully_selected_idle_lanes() -> Result<()> {

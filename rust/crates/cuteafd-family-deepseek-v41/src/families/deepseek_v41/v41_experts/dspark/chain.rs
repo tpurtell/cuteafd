@@ -521,37 +521,23 @@ impl DsparkChain<'_, '_> {
         if self.graphs.contains(&key) { return Ok(()); }
         let pinned = cuteafd_loader_deepseek::serving_capacity::v41_graphs::v41_pinned_draft(crate::families::deepseek_v41::graph_policy::ranks(), self.tokens.buffer.device_id as usize, count, self.width);
         let Some(mut ticket) = self.graphs.cache_ticket(&key, pinned, None) else { return Ok(()); };
-        unsafe {
-            ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream.library, self.stream.raw, &ticket))?;
-        }
-        let launched = unsafe { self.enqueue_geometry(reads, count, record) };
-        let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.stream.library, self.stream.raw, &mut ticket); ticket.capture_result(captured) };
+        let (library, stream) = (self.stream.library, self.stream.raw);
+        // SAFETY: recording queues this chain's own work, on its stream and its stages' peers, and runs nothing.
+        let captured = unsafe { crate::shared::decode_graph::capture(library, stream, &mut ticket,
+            || self.enqueue_geometry(reads, count, record)) };
         self.invalidate();
-        match (launched, captured) {
-            (Ok(()), Ok((graph, nodes, width, spans, inspection))) => {
-                let device = self.tokens.buffer.device_id;
-                // SAFETY: chain pins all captured weights/workspaces and drains on Drop.
-                let owner = unsafe { GraphOwner::new(self.stream.library, device, graph,
-                    reads.each_ref().map(|r| r.owner))? };
-                warn_topology(inspection);
-                self.graphs.census_capture_device_key("dspark_chain", device, &key, graph);
-                self.graphs.cache_commit(key, owner, ticket, nodes as u64, width,
-                    spans || self.spans_devices());
-                tracing::debug!(target: "cuteafd::graph_capture", count, width=self.width,
-                    bank=self as *const Self as usize, retained=self.graphs.len(),
-                    "native dSpark chain graph captured");
-                Ok(())
-            }
-            (Err(error), Ok((graph, _, _, _, _))) => {
-                unsafe {
-                    self.stream.library.cuda_graph_exec_destroy(graph)?;
-                }
-                Err(error)
-            }
-            (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
-            (Ok(()), Err(error)) => Err(error),
-            (Err(launched), Err(captured)) => Err(prefer_device(launched, captured)),
-        }
+        let Some((graph, nodes, width, spans, inspection)) = captured? else { return Ok(()) };
+        let device = self.tokens.buffer.device_id;
+        // SAFETY: chain pins all captured weights/workspaces and drains on Drop.
+        let owner = unsafe { GraphOwner::new(library, device, graph, reads.each_ref().map(|r| r.owner))? };
+        warn_topology(inspection);
+        self.graphs.census_capture_device_key("dspark_chain", device, &key, graph);
+        self.graphs.cache_commit(key, owner, ticket, nodes as u64, width,
+            spans || self.spans_devices());
+        tracing::debug!(target: "cuteafd::graph_capture", count, width=self.width,
+            bank=self as *const Self as usize, retained=self.graphs.len(),
+            "native dSpark chain graph captured");
+        Ok(())
     }
     /// # Safety
     /// Same contract as execute; owner IDs and request count must match capture.

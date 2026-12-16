@@ -2256,7 +2256,8 @@ def test_muse_cli_reports_onboard_geometry_and_reproduces_output(tmp_path):
 
 
 def test_capture_ticket_native_failures_always_report_backoff():
-    """New V4.1 capture sites must not silently cancel OOM ghosts by Drop."""
+    """Every V4.1 site goes through `decode_graph::capture`, which settles the ticket and lets a
+    step without graph memory run eagerly instead of failing its requests (#894)."""
     import re
 
     from daemon_sources import family_dir
@@ -2264,19 +2265,14 @@ def test_capture_ticket_native_failures_always_report_backoff():
     checked = 0
     for path in family_dir(repo, "deepseek_v41").rglob("*.rs"):
         # Test modules may precede production impls (notably the router).
-        source = re.sub(r"^#\[cfg\(test\)\]\s*mod \w+\s*\{.*?^\}", "",
+        source = re.sub(r"^#\[cfg\(test\)\]\s*(?:pub(?:\(\w+\))? )?mod \w+\s*\{.*?^\}", "",
                         path.read_text(), flags=re.MULTILINE | re.DOTALL)
-        if ".cache_ticket(" not in source and path.name != "dual.rs":
-            continue
-        for native in re.finditer(r"(?:decode_graph::begin_capture|decode_graph::end_capture|\.cuda_graph_end_capture_topology)\(", source):
-            prefix = source[max(0, native.start() - 180):native.start()]
-            if "decode_graph::end_capture(" in native.group():
-                suffix = source[native.start():native.start() + 280]
-                assert re.search(r"(?:plan\.)?ticket\.capture_result\(captured\)", suffix), path
-            else:
-                assert re.search(r"(?:plan\.)?ticket\.capture_result\([^;{}]*$", prefix), path
-            checked += 1
-    assert checked >= 44, "the remaining V4.1 capture inventory must stay covered"
+        assert not re.search(r"decode_graph::(?:begin_capture|end_capture)\(", source), path
+        checked += source.count("decode_graph::capture(")
+    assert checked >= 23, "the V4.1 capture inventory must stay covered"
+    shared = (repo / "rust/crates/cuteafd-daemon-shared/src/shared/decode_graph.rs").read_text()
+    capture = shared.split("pub unsafe fn capture(", 1)[1].split("\n}\n", 1)[0]
+    assert "ticket.capture_result" in capture
     for family, file, api in [
         ("qwen4", "engine.rs", "cache_ticket_failed"),
         ("qwen3_5", "graphs.rs", "cache_ticket_failed"),

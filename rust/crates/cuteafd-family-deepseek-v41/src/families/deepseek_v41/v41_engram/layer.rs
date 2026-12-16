@@ -401,33 +401,18 @@ impl<'weights, 'library> EngramGate<'weights, 'library> {
         };
         self.ready_rows = None;
         ensure!(!self.window.is_windowed(), "windowed gate cannot capture");
-        unsafe {
-            ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.weights.library, self.storage.stream.raw, &ticket))?;
+        // SAFETY: recording queues this gate's own work on its stream and runs nothing.
+        let captured = unsafe { crate::shared::decode_graph::capture(self.weights.library, self.storage.stream.raw, &mut ticket,
+            || self.enqueue(rows)) }?;
+        let Some((graph, nodes, width, spans, _)) = captured else { return Ok(()) };
+        // SAFETY: this executable has not launched; the containing gate
+        // retains its buffers until the completed-step consumer drain.
+        if let Err(error) = unsafe { self.graphs.cache_insert(rows, graph, ticket, nodes as u64, width, spans) } {
+            // SAFETY: the rejected graph has no queued launches.
+            unsafe { self.weights.library.cuda_graph_exec_destroy(graph)?; }
+            return Err(error);
         }
-        let launched = unsafe { self.enqueue(rows) };
-        // End on both paths so a failed enqueue cannot leave the stream capturing.
-        let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.weights.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
-        match (launched, captured) {
-            (Ok(()), Ok((graph, nodes, width, spans, _))) => {
-                // SAFETY: this executable has not launched; the containing gate
-                // retains its buffers until the completed-step consumer drain.
-                if let Err(error) = unsafe { self.graphs.cache_insert(rows, graph, ticket, nodes as u64, width, spans) } {
-                    // SAFETY: the rejected graph has no queued launches.
-                    unsafe { self.weights.library.cuda_graph_exec_destroy(graph)?; }
-                    return Err(error);
-                }
-                Ok(())
-            }
-            (Err(error), Ok((graph, _, _, _, _))) => {
-                if let Err(cleanup) = unsafe { self.weights.library.cuda_graph_exec_destroy(graph) }
-                {
-                    tracing::error!(%cleanup, "destroying failed engram capture");
-                }
-                Err(error)
-            }
-            (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
-            (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
-        }
+        Ok(())
     }
     /// # Safety
     /// Same initialized-input contract as execute; row count must match capture.

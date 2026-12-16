@@ -299,8 +299,7 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
         let plan = self.attention_plan.context("sparse startup reduction plan absent")?;
         let recipe = self.storage.kernel.startup_batch_recipe(plan, rows, layer >= 2, aligned)?;
         // SAFETY: this owner is drained and the caller retains every bound plane.
-        unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.storage.stream.library, self.storage.stream.raw, &ticket))?; }
-        let queued = (|| unsafe {
+        let captured = unsafe { crate::shared::decode_graph::capture(self.storage.stream.library, self.storage.stream.raw, &mut ticket, || {
             self.storage.kernel.record_startup_batch(&recipe, self.storage.query.buffer, sink,
                 self.storage.metadata.buffer, selected, self.storage.output.buffer, self.storage.descriptors.buffer,
                 self.storage.replay_begins.buffer, self.storage.split_scratch.buffer, self.storage.stream.raw)?;
@@ -309,25 +308,14 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
                     layer, rows }, self.storage.stream.raw)?;
             }
             Ok(())
-        })();
-        // End capture even if a tail failed, so the owner is not left capturing.
-        let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.storage.stream.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
-        match (queued, captured) {
-            (Ok(()), Ok((graph, nodes, width, spans, inspection))) => {
-                if let Some(error) = inspection { tracing::warn!(%error, "sparse graph topology inspection failed"); }
-                if let Err(error) = self.insert_graph(key, graph, ticket, nodes, width, spans) {
-                    unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
-                    return Err(error);
-                }
-                Ok(())
-            }
-            (Err(error), Ok((graph, _, _, _, _))) => {
-                unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
-                Err(error)
-            }
-            (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
-            (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
+        }) }?;
+        let Some((graph, nodes, width, spans, inspection)) = captured else { return Ok(()) };
+        if let Some(error) = inspection { tracing::warn!(%error, "sparse graph topology inspection failed"); }
+        if let Err(error) = self.insert_graph(key, graph, ticket, nodes, width, spans) {
+            unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
+            return Err(error);
         }
+        Ok(())
     }
     fn insert_graph(&mut self, key: (usize, Vec<usize>), graph: *mut c_void,
         ticket: CaptureTicket, nodes: usize, width: usize, spans: bool) -> Result<()> {
@@ -530,22 +518,17 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
             |tail, checkpoint| { if let Some(tail) = tail { tail.rollback(checkpoint); } })
     }
     unsafe fn record_plan(&self, plan: &mut ColdSparse, tail: &mut Option<&mut dyn AttentionGraphTail>) -> Result<(*mut c_void, usize, usize, bool)> {
-        unsafe { plan.ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.storage.stream.library, self.storage.stream.raw, &plan.ticket))?; }
-        let launched = (|| unsafe {
-            self.enqueue(plan.sink, &plan.launches, plan.selected, plan.batch.as_ref())?;
+        let ColdSparse { sink, launches, selected, batch, layer, rows, ticket, .. } = plan;
+        let captured = unsafe { crate::shared::decode_graph::capture(self.storage.stream.library, self.storage.stream.raw, ticket, || {
+            self.enqueue(*sink, launches, *selected, batch.as_ref())?;
             if let Some(tail) = tail.as_deref_mut() { tail.enqueue(&QueuedSparseAttention {
-                values: slice(self.storage.output.buffer, 0, plan.rows * (HEADS*1024)), layer: plan.layer, rows: plan.rows }, self.storage.stream.raw)?; }
+                values: slice(self.storage.output.buffer, 0, *rows * (HEADS*1024)), layer: *layer, rows: *rows }, self.storage.stream.raw)?; }
             Ok(())
-        })();
-        let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.storage.stream.library, self.storage.stream.raw, &mut plan.ticket); plan.ticket.capture_result(captured) };
-        match (launched, captured) {
-            (Ok(()), Ok((graph, nodes, width, spans, inspection))) => {
-                if let Some(error) = inspection { tracing::warn!(%error, "sparse graph topology inspection failed"); }
-                Ok((graph, nodes, width, spans))
-            },
-            (Err(error), Ok((graph, _, _, _, _))) => { unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; } Err(error) }
-            (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
-        }
+        }) }?;
+        // The transaction around this recording rolls the tail back only on an error.
+        let (graph, nodes, width, spans, inspection) = captured.ok_or(cuteafd_ffi::GraphCacheEager)?;
+        if let Some(error) = inspection { tracing::warn!(%error, "sparse graph topology inspection failed"); }
+        Ok((graph, nodes, width, spans))
     }
     /// # Safety
     /// Retain all query/cache/selection and tail owners through this direct drain.

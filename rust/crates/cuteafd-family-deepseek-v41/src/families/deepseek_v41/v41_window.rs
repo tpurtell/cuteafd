@@ -920,17 +920,9 @@ impl WindowWave<'_, '_> {
                 // buffers; it neither executes them nor commits cache storage.
                 let Some(mut ticket) = this.graphs.cache_ticket(&(key, owner),
                     super::graph_policy::pinned_shape(this.storage.input.buffer.device_id, key as u32), None) else { return Ok(()) };
-                unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&library, stream, &ticket))?; }
-                let queued = unsafe { this.enqueue(key) };
-                let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&library, stream, &mut ticket); ticket.capture_result(captured) };
-                match (queued, captured) {
-                    (Ok(()), Ok((graph, nodes, width, spans, _))) => this.insert_graph(key, owner, graph, ticket, nodes as u64, width, spans)?,
-                    (Err(error), Ok((graph, ..))) => {
-                        unsafe { library.cuda_graph_exec_destroy(graph)?; }
-                        return Err(error);
-                    }
-                    (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => {},
-                    (Err(error), Err(_)) | (Ok(()), Err(error)) => return Err(error),
+                let captured = unsafe { crate::shared::decode_graph::capture(library, stream, &mut ticket, || this.enqueue(key)) }?;
+                if let Some((graph, nodes, width, spans, _)) = captured {
+                    this.insert_graph(key, owner, graph, ticket, nodes as u64, width, spans)?;
                 }
                 crate::shared::decode_graph::device::observe_device(library, this.storage.input.buffer.device_id)
             })?;
@@ -985,19 +977,11 @@ impl WindowWave<'_, '_> {
             let ticket = if *capture { self.graphs.cache_ticket(&(key, state.owner),
                 super::graph_policy::pinned_shape(self.storage.input.buffer.device_id, key as u32), None) } else { None };
             if let Some(mut ticket) = ticket {
-                unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream().library, self.stream().raw, &ticket))?; }
-                let queued = unsafe { self.enqueue(key) };
-                let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.stream().library, self.stream().raw, &mut ticket); ticket.capture_result(captured) };
-                match (queued, captured) {
-                    (Ok(()), Ok((graph, nodes, width, spans, _))) => {
-                        self.insert_graph(key, state.owner, graph, ticket, nodes as u64, width, spans)?;
-                    }
-                    (Err(error), Ok((graph, ..))) => {
-                        unsafe { self.stream().library.cuda_graph_exec_destroy(graph)?; }
-                        return Err(error);
-                    }
-                    (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => {},
-                    (Err(error), Err(_)) | (Ok(()), Err(error)) => return Err(error),
+                // SAFETY: recording queues this wave's own work on its stream and runs nothing.
+                let captured = unsafe { crate::shared::decode_graph::capture(self.stream().library, self.stream().raw, &mut ticket,
+                    || self.enqueue(key)) }?;
+                if let Some((graph, nodes, width, spans, _)) = captured {
+                    self.insert_graph(key, state.owner, graph, ticket, nodes as u64, width, spans)?;
                 }
                 // Eager proposal is complete. Capture records future work without
                 // committing cache state; publish the existing result below.
@@ -1105,21 +1089,11 @@ impl WindowWave<'_, '_> {
                 self.ready = Some(p);
                 return Ok(());
             };
-        unsafe {
-            ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream().library, self.stream().raw, &ticket))?;
-        }
-        let launched = unsafe { self.enqueue(key) };
-        let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.stream().library, self.stream().raw, &mut ticket); ticket.capture_result(captured) };
-        match (launched, captured) {
-            (Ok(()), Ok((g, nodes, width, spans, _))) => self.insert_graph(key, state.owner, g, ticket, nodes as u64, width, spans)?,
-            (Err(e), Ok((g, ..))) => {
-                unsafe {
-                    self.stream().library.cuda_graph_exec_destroy(g)?;
-                }
-                return Err(e);
-            }
-            (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => {},
-            (Err(e), Err(_)) | (Ok(()), Err(e)) => return Err(e),
+        // SAFETY: recording queues this wave's own work on its stream and runs nothing.
+        let captured = unsafe { crate::shared::decode_graph::capture(self.stream().library, self.stream().raw, &mut ticket,
+            || self.enqueue(key)) }?;
+        if let Some((graph, nodes, width, spans, _)) = captured {
+            self.insert_graph(key, state.owner, graph, ticket, nodes as u64, width, spans)?;
         }
         self.ready = Some(p);
         Ok(())

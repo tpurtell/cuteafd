@@ -465,32 +465,19 @@ impl<'a> BackboneSharedWave<'_, 'a> {
             return Ok(());
         };
         self.invalidate();
-        unsafe {
-            ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream().library, self.stream().raw, &ticket))?;
+        let (library, stream) = (self.stream().library, self.stream().raw);
+        // SAFETY: recording queues this wave's own work on its stream and runs nothing.
+        let captured = unsafe { crate::shared::decode_graph::capture(library, stream, &mut ticket,
+            || self.enqueue(rows)) }?;
+        let Some((graph, nodes, width, spans, _)) = captured else { return Ok(()) };
+        if let Err(error) = unsafe {
+            self.graphs.cache_insert(self.layer, self.weights, rows, graph, ticket, nodes as u64, width, spans)
+        } {
+            // SAFETY: insertion failed before taking this executable, which never launched.
+            unsafe { library.cuda_graph_exec_destroy(graph)?; }
+            return Err(error);
         }
-        let launched = unsafe { self.enqueue(rows) };
-        let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.stream().library, self.stream().raw, &mut ticket); ticket.capture_result(captured) };
-        match (launched, captured) {
-            (Ok(()), Ok((graph, nodes, width, spans, _))) => {
-                if let Err(error) =
-                    unsafe { self.graphs.cache_insert(self.layer, self.weights, rows, graph, ticket, nodes as u64, width, spans) }
-                {
-                    unsafe {
-                        self.stream().library.cuda_graph_exec_destroy(graph)?;
-                    }
-                    return Err(error);
-                }
-                Ok(())
-            }
-            (Err(e), Ok((graph, _, _, _, _))) => {
-                unsafe {
-                    self.stream().library.cuda_graph_exec_destroy(graph)?;
-                }
-                Err(e)
-            }
-            (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
-            (Err(e), Err(_)) | (Ok(()), Err(e)) => Err(e),
-        }
+        Ok(())
     }
     /// # Safety
     /// Same contract as execute; graph live row count must match.

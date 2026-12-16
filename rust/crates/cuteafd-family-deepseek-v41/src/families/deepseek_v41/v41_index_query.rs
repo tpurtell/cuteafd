@@ -541,32 +541,18 @@ impl IndexQueryWave<'_, '_> {
             super::graph_policy::note_miss(format!("index_query rows={rows} layer={}", self.weights.layer), self.graphs.miss_site(), || "graph cache selected eager".into());
             return Ok(());
         };
-        unsafe {
-            ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.storage.stream.library, self.storage.stream.raw, &ticket))?;
+        // SAFETY: recording queues this wave's own work on its stream and runs nothing.
+        let captured = unsafe { crate::shared::decode_graph::capture(self.storage.stream.library, self.storage.stream.raw, &mut ticket,
+            || self.enqueue(rows)) }?;
+        let Some((graph, nodes, width, spans, _)) = captured else { return Ok(()) };
+        if let Err(error) = unsafe {
+            self.graphs.cache_insert(self.weights.layer, self.weights, rows, graph, ticket, nodes as u64, width, spans)
+        } {
+            // SAFETY: insertion failed before taking this executable, which never launched.
+            unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
+            return Err(error);
         }
-        let launched = unsafe { self.enqueue(rows) };
-        let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.storage.stream.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
-        match (launched, captured) {
-            (Ok(()), Ok((graph, nodes, width, spans, _))) => {
-                if let Err(error) = unsafe {
-                    self.graphs.cache_insert(self.weights.layer, self.weights, rows, graph, ticket, nodes as u64, width, spans)
-                } {
-                    unsafe {
-                        self.storage.stream.library.cuda_graph_exec_destroy(graph)?;
-                    }
-                    return Err(error);
-                }
-                Ok(())
-            }
-            (Err(e), Ok((graph, _, _, _, _))) => {
-                unsafe {
-                    self.storage.stream.library.cuda_graph_exec_destroy(graph)?;
-                }
-                Err(e)
-            }
-            (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
-            (Err(e), Err(_)) | (Ok(()), Err(e)) => Err(e),
-        }
+        Ok(())
     }
     /// # Safety
     /// Same matching initialized inputs as execute. Captured live row count is fixed.

@@ -137,6 +137,7 @@ pub struct CaptureTicket {
     pinned: bool,
     committed: bool,
     updated: bool,
+    spans_devices: bool,
 }
 
 fn capture_failed(cache: &super::device::SharedCache, id: u64, error: &anyhow::Error) -> bool {
@@ -144,16 +145,13 @@ fn capture_failed(cache: &super::device::SharedCache, id: u64, error: &anyhow::E
     let small = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<cuteafd_ffi::SmallGraphCapture>());
-    cache.source_capture_failed(id, small.map(|small| small.nodes));
+    let refused = cuteafd_ffi::is_gpu_memory_refusal(error);
+    let source_warning = cache.source_capture_failed(id, small.map(|small| small.nodes), refused);
     if let Some(small) = small {
         cache.capture_too_small(id, small.nodes);
         false
-    } else if error
-        .chain()
-        .filter_map(|cause| cause.downcast_ref::<cuteafd_ffi::NativeStatusError>())
-        .any(|error| error.status == cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED)
-    {
-        cache.capture_oom(id)
+    } else if refused {
+        cache.capture_oom(id) || source_warning
     } else {
         cache.cancel_capture(id);
         true
@@ -163,6 +161,8 @@ fn capture_failed(cache: &super::device::SharedCache, id: u64, error: &anyhow::E
 impl CaptureTicket {
     pub fn id(&self) -> u64 { self.id }
     pub fn updated(&self) -> bool { self.updated }
+    /// The site records work on both GPUs, so its capture joins a stream of each.
+    pub(super) fn spans_devices(&self) -> bool { self.spans_devices }
 
     pub(super) fn require_active(&self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.committed, "graph capture ticket already settled");
@@ -236,16 +236,19 @@ impl CaptureTicket {
     /// discard an OOM ghost. `committed` also prevents reporting twice.
     pub fn capture_result<T>(&mut self, result: anyhow::Result<T>) -> anyhow::Result<T> {
         if let Err(error) = &result {
-            if !self.committed {
-                if self.updated {
-                    self.cache.lock().unwrap_or_else(|p| p.into_inner()).remove_drained(&[self.id]);
-                } else if capture_failed(&self.cache, self.id, error) {
-                    tracing::warn!(%error, "graph capture unavailable");
-                }
-                self.committed = true;
-            }
+            if self.settle_failed(error) { tracing::warn!(%error, "graph capture unavailable"); }
         }
         result
+    }
+
+    /// Returns whether to log the failure: not twice, and once per key for refused memory.
+    fn settle_failed(&mut self, error: &anyhow::Error) -> bool {
+        if std::mem::replace(&mut self.committed, true) { return false; }
+        if !self.updated { return capture_failed(&self.cache, self.id, error); }
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cuteafd_ffi::is_gpu_memory_refusal(error) { return cache.updated_oom(self.id); }
+        cache.remove_drained(&[self.id]);
+        true
     }
 }
 
@@ -430,7 +433,9 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
     /// failed path cancels the ticket, without synchronizing a peer segment.
     pub fn cache_ticket(&mut self, key: &K, pinned: bool, estimate: Option<super::device::Estimate>) -> Option<CaptureTicket> {
         let super::device::Miss::Capture(id) = self.cache_miss(key, pinned, estimate) else { return None };
-        Some(CaptureTicket { cache: self.device.as_ref()?.cache.clone(), id, pinned, committed: false, updated: false })
+        let binding = self.device.as_ref()?;
+        Some(CaptureTicket { cache: binding.cache.clone(), id, pinned, committed: false, updated: false,
+            spans_devices: binding.site.spans_devices })
     }
 
     /// Returns whether the device cache retained the capture. A capture it
@@ -454,6 +459,7 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
 
     /// Cancel a failed capture, backing off allocation failures by exact key.
     /// Returns whether the caller should emit the failure warning.
+    #[cfg(test)]
     fn cache_capture_failed(&mut self, id: u64, error: &anyhow::Error) -> bool {
         let Some(binding) = &self.device else { return true };
         capture_failed(&binding.cache, id, error)
@@ -461,12 +467,7 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
 
     /// Consume a failed reservation without cancelling its retained OOM ghost.
     pub fn cache_ticket_failed(&mut self, mut ticket: CaptureTicket, error: &anyhow::Error) -> bool {
-        let warn = if ticket.committed { false } else if ticket.updated {
-            ticket.cache.lock().unwrap_or_else(|p| p.into_inner()).remove_drained(&[ticket.id]);
-            true
-        } else { self.cache_capture_failed(ticket.id, error) };
-        ticket.committed = true;
-        warn
+        ticket.settle_failed(error)
     }
 
     pub fn cache_cancel(&mut self, id: u64) {
@@ -1039,6 +1040,149 @@ mod device_tests {
         }
         drop(donor);
         drop(receiver);
+        Ok(())
+    }
+
+    const CAPTURE_STREAM: *mut std::ffi::c_void = 0x3000usize as *mut std::ffi::c_void;
+
+    fn gpu_out_of_memory() -> anyhow::Error { cuteafd_ffi::cuda_status_to_result("recorded launch", 2).unwrap_err() }
+
+    /// #894: refused GPU memory, wherever it strikes, leaves no capture, no executable and a key
+    /// that cools down; the caller is told to run without a graph.
+    #[test]
+    fn refused_memory_declines_the_capture_and_cools_the_key_down() -> anyhow::Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let budget = || anyhow::Error::from(cuteafd_core::serving_capacity::CapacityError::GpuBudgetExceeded {
+            device: 0, required: 3, budget: 2, shortfall: 1 });
+        type Recorded = Option<fn() -> anyhow::Error>;
+        let recorded: [(i32, Recorded, bool); 5] = [
+            (13, None, false), // begin
+            (0, Some(gpu_out_of_memory), false), // recording, with a graph of what preceded it
+            (cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED, None, false), // end
+            (15, None, false), // instantiate
+            (0, None, true), // the coordinator's budget
+        ];
+        for (case, (status, failure, over_budget)) in recorded.into_iter().enumerate() {
+            let device = -164_430 - case as i32;
+            let mut bank = GraphBank::<u32, u32>::new();
+            bank.attach_device_for_test(device, 100, site())?;
+            let mut ticket = bank.cache_ticket(&1, false, None).expect("a new key captures");
+            fixture.configure_capture(&library, status)?;
+            let mut recordings = 0;
+            // SAFETY: the CPU fixture records no device work.
+            let captured = unsafe { super::super::capture(&library, CAPTURE_STREAM, &mut ticket, || {
+                recordings += 1;
+                if over_budget { return Err(budget()); }
+                failure.map_or(Ok(()), |failure| Err(failure()))
+            }) };
+            fixture.configure_capture(&library, 0)?;
+            assert!(captured?.is_none(), "case {case}");
+            drop(ticket);
+            assert_eq!(recordings, i32::from(status != 13), "case {case}");
+            assert_eq!(fixture.events()?, "", "case {case}: no executable");
+            bank.cache_measured(0);
+            for _ in 0..256 { assert!(bank.cache_ticket(&1, false, None).is_none(), "case {case}: cooldown"); }
+            assert!(bank.cache_ticket(&1, false, None).is_some(), "case {case}: the cooldown expires");
+        }
+        Ok(())
+    }
+
+    /// Errors that are no memory refusal, and streams that may still be recording, stay errors.
+    #[test]
+    fn a_capture_is_declined_only_when_the_segment_can_run_once() -> anyhow::Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let peer = Site { spans_devices: true, ..site() };
+        for (case, (site, status, record, message)) in [
+            (site(), 5, None, "status 5"),
+            (site(), 0, Some(anyhow::anyhow!("CUDA out of memory")), "CUDA out of memory"),
+            (site(), 0, Some(cuteafd_ffi::cuda_status_to_result("launch", 4).unwrap_err()), "CUDA status 4"),
+            (site(), 16, None, "still records"),
+            (site(), 16, Some(gpu_out_of_memory()), "still records"),
+            // The peer's stream may not have left a capture whose end failed.
+            (peer, cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED, None, "status 4"),
+        ].into_iter().enumerate() {
+            let mut bank = GraphBank::<u32, u32>::new();
+            bank.attach_device_for_test(-164_440 - case as i32, 100, site)?;
+            let mut ticket = bank.cache_ticket(&1, false, None).expect("a new key captures");
+            fixture.configure_capture(&library, status)?;
+            // SAFETY: the CPU fixture records no device work.
+            let captured = unsafe { super::super::capture(&library, CAPTURE_STREAM, &mut ticket,
+                || record.map_or(Ok(()), Err)) };
+            fixture.configure_capture(&library, 0)?;
+            let error = captured.expect_err("the segment must not run eagerly");
+            assert!(format!("{error:#}").contains(message), "case {case}: {error:#}");
+            assert_eq!(fixture.events()?, "", "case {case}: no executable");
+        }
+        // A spanning capture that did end has released both streams.
+        let mut bank = GraphBank::<u32, u32>::new();
+        bank.attach_device_for_test(-164_449, 100, peer)?;
+        let mut ticket = bank.cache_ticket(&1, false, None).expect("a new key captures");
+        // SAFETY: the CPU fixture records no device work.
+        let captured = unsafe { super::super::capture(&library, CAPTURE_STREAM, &mut ticket, || Err(gpu_out_of_memory())) };
+        assert!(captured?.is_none());
+        Ok(())
+    }
+
+    /// An untagged recording error must not hide that the device failed too.
+    #[test]
+    fn a_failed_end_keeps_its_native_status_beside_the_recording_error() -> anyhow::Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let mut bank = GraphBank::<u32, u32>::new();
+        bank.attach_device_for_test(-164_450, 100, site())?;
+        let mut ticket = bank.cache_ticket(&1, false, None).expect("a new key captures");
+        fixture.configure_capture(&library, 5)?;
+        // SAFETY: the CPU fixture records no device work.
+        let error = unsafe { super::super::capture(&library, CAPTURE_STREAM, &mut ticket, || Err(anyhow::anyhow!("bad extent"))) }
+            .unwrap_err();
+        let native = error.chain().find_map(|cause| cause.downcast_ref::<cuteafd_ffi::NativeStatusError>());
+        assert_eq!(native.map(|native| native.status), Some(5));
+        assert!(format!("{error:#}").contains("bad extent"));
+        Ok(())
+    }
+
+    /// #894: reusing an old executable for the key counts as a capture too. Memory refused while
+    /// recording, or by the upload of the re-keyed executable, cools the new key down.
+    #[test]
+    fn refused_memory_while_reusing_an_executable_cools_the_key_down() -> anyhow::Result<()> {
+        use super::super::GraphOwner;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for (case, status) in [cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED, 15].into_iter().enumerate() {
+            let device = -164_460 - case as i32;
+            let mut donor = GraphBank::new();
+            let mut receiver = GraphBank::<u32, GraphOwner<'_, ()>>::new();
+            for bank in [&mut donor, &mut receiver] { bank.attach_device_for_test(device, 100, site())?; }
+            donor.cache_lane_owner(1);
+            receiver.cache_lane_owner(0);
+            let mut ticket = donor.cache_ticket(&1, false, None).unwrap();
+            // SAFETY: the CPU fixture records no device work and its graph has no operands.
+            unsafe {
+                let (raw, nodes, width, spans, _) = super::super::capture(&library, CAPTURE_STREAM, &mut ticket, || Ok(()))?
+                    .expect("memory for the first graph");
+                donor.cache_commit(1, GraphOwner::new(&library, 0, raw, ())?, ticket, nodes as u64, width, spans);
+            }
+            donor.cache_measured(10);
+            let cache = donor.device.as_ref().unwrap().cache.clone();
+            cache.lock().unwrap().advance_for_update_fixture(1, 2);
+            cache.lock().unwrap().set_soft_limit_for_fixture(10);
+
+            let mut ticket = receiver.cache_ticket(&2, false, None).expect("soft-cap update admitted");
+            fixture.configure_capture(&library, status)?;
+            // SAFETY: as above.
+            let captured = unsafe { super::super::capture(&library, CAPTURE_STREAM, &mut ticket, || Ok(())) };
+            fixture.configure_capture(&library, 0)?;
+            assert!(captured?.is_none(), "case {case}");
+            assert_eq!(ticket.updated(), status == 15, "case {case}: the upload fails after the donor changed hands");
+            drop(ticket);
+            receiver.cache_measured(0);
+            for _ in 0..256 { assert!(receiver.cache_ticket(&2, false, None).is_none(), "case {case}: cooldown"); }
+            assert!(receiver.cache_ticket(&2, false, None).is_some(), "case {case}: the cooldown expires");
+            let snapshot = super::super::device::snapshots().into_iter().find(|row| row.device == device).unwrap();
+            assert_eq!(snapshot.pools.live_execs, u64::from(status != 15), "case {case}");
+        }
         Ok(())
     }
 

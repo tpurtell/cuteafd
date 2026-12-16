@@ -166,20 +166,12 @@ impl<'w,'a> Rank<'w,'a> {
             return Ok(());
         };
         device.run(||unsafe {
-            ticket.capture_result(crate::shared::decode_graph::begin_capture(&device.library, self.storage.stream.raw, &ticket))?;
-            let queued=self.enqueue(weights,rows);
-            let captured={ let captured = crate::shared::decode_graph::end_capture(&device.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
-            match (queued,captured) {
-                (Ok(()),Ok((graph, nodes, width, spans, _))) => {
-                    if let Err(error)=self.graphs.cache_insert(layer,weights,rows,graph,ticket,nodes as u64,width,spans) {
-                        device.library.cuda_graph_exec_destroy(graph)?;return Err(error);
-                    }
-                    Ok(())
-                },
-                (Err(error),Ok((graph, _, _, _, _))) => { device.library.cuda_graph_exec_destroy(graph)?;Err(error) },
-                (Ok(()),Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
-                (Err(error),Err(_)) | (Ok(()),Err(error)) => Err(error),
+            let captured=crate::shared::decode_graph::capture(device.library, self.storage.stream.raw, &mut ticket, || self.enqueue(weights,rows))?;
+            let Some((graph,nodes,width,spans,_))=captured else { return Ok(()) };
+            if let Err(error)=self.graphs.cache_insert(layer,weights,rows,graph,ticket,nodes as u64,width,spans) {
+                device.library.cuda_graph_exec_destroy(graph)?;return Err(error);
             }
+            Ok(())
         })
     }
 }
@@ -321,20 +313,12 @@ impl<'w,'a> Wave<'w,'a> {
             return Ok(());
         };
         device.run(||unsafe {
-            ticket.capture_result(crate::shared::decode_graph::begin_capture(&device.library, stream, &ticket))?;
-            let queued=self.enqueue_gather(rows);
-            let captured={ let captured = crate::shared::decode_graph::end_capture(&device.library, stream, &mut ticket); ticket.capture_result(captured) };
-            match (queued,captured) {
-                (Ok(()),Ok((graph, nodes, width, _spans, _))) => {
-                    if let Err(error)=self.gather_graphs.cache_insert(0,weights,rows,graph,ticket,nodes as u64,width,true) {
-                        device.library.cuda_graph_exec_destroy(graph)?;return Err(error);
-                    }
-                    Ok(())
-                },
-                (Err(error),Ok((graph, _, _, _, _))) => { device.library.cuda_graph_exec_destroy(graph)?;Err(error) },
-                (Ok(()),Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
-                (Err(error),Err(_)) | (Ok(()),Err(error)) => Err(error),
+            let captured=crate::shared::decode_graph::capture(device.library, stream, &mut ticket, || self.enqueue_gather(rows))?;
+            let Some((graph,nodes,width,_spans,_))=captured else { return Ok(()) };
+            if let Err(error)=self.gather_graphs.cache_insert(0,weights,rows,graph,ticket,nodes as u64,width,true) {
+                device.library.cuda_graph_exec_destroy(graph)?;return Err(error);
             }
+            Ok(())
         })
     }
     fn drain(&self) -> Result<()> {

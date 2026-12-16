@@ -2495,28 +2495,48 @@ impl DeviceCache {
         Ok(())
     }
 
-    pub(super) fn source_capture_failed(&mut self, id: u64, small: Option<usize>) {
-        if let Some(request) = self.update_requests.remove(&id) {
-            // End/begin failures precede any update. Settle through the ordinary
-            // miss accounting, without retaining a source-only reservation.
-            self.take_native(id);
-            let counters = self.counters.entry(request.site.cycle).or_default();
-            counters.misses += 1;
-            counters.eager_runs += 1;
-            counters.eager_other += 1;
-            let counters = self.site_counters(request.site.name, request.site.cycle, request.identity.bank);
-            counters.misses += 1; counters.eager_runs += 1; counters.eager_other += 1;
-            if small.is_some() {
-                if let Some(old) = self.identities.get(&request.identity).copied() { self.forget(old); }
-                self.identities.insert(request.identity.clone(), id);
-                self.records.insert(id, Record { token: None, last_used: None, identity: request.identity, cycle: request.site.cycle,
-                    bytes: 0, estimate: 0, list: None, previous: None, next: None, pinned: false,
-                    pending_destroy: false, pending_capture: false, frequent: false, nodes: 0,
-                    node_rate: 1, graph_rate: 0, parallel_width: 0, spans_devices: request.site.spans_devices,
-                    oom: None, oom_warned: false, permanently_eager: false, signature: None,
-                    stats: KeyStats::new(self.clock_ms), accounted: Inventory::default() });
-            }
-        }
+    /// `small` is the node count of a source too small to keep; `refused` means the GPU had no
+    /// memory for it. Returns true for the key's first memory warning while it is retained.
+    pub(super) fn source_capture_failed(&mut self, id: u64, small: Option<usize>, refused: bool) -> bool {
+        let Some(request) = self.update_requests.remove(&id) else { return false };
+        // End/begin failures precede any update. Settle through the ordinary
+        // miss accounting, without retaining a source-only reservation.
+        self.take_native(id);
+        let counters = self.counters.entry(request.site.cycle).or_default();
+        counters.misses += 1;
+        counters.eager_runs += 1;
+        counters.eager_other += 1;
+        let counters = self.site_counters(request.site.name, request.site.cycle, request.identity.bank);
+        counters.misses += 1; counters.eager_runs += 1; counters.eager_other += 1;
+        if small.is_none() && !refused { return false; }
+        self.insert_empty(id, request.identity, request.site.cycle, request.site.spans_devices);
+        refused && self.cool_down(id)
+    }
+
+    /// A record without an executable for `identity`, replacing its old one but keeping what that
+    /// one learned: the topology, and whether a memory warning was already logged.
+    fn insert_empty(&mut self, id: u64, identity: Identity, cycle: Cycle, spans_devices: bool) {
+        let old = self.identities.get(&identity).copied();
+        let (signature, oom_warned) = old.map_or((None, false), |old|
+            (self.records[&old].signature.clone(), self.records[&old].oom_warned));
+        if let Some(old) = old { self.forget(old); }
+        self.identities.insert(identity.clone(), id);
+        self.records.insert(id, Record { token: None, last_used: None, identity, cycle,
+            bytes: 0, estimate: 0, list: None, previous: None, next: None, pinned: false,
+            pending_destroy: false, pending_capture: false, frequent: false, nodes: 0,
+            node_rate: 1, graph_rate: 0, parallel_width: 0, spans_devices,
+            oom: None, oom_warned, permanently_eager: false, signature,
+            stats: KeyStats::new(self.clock_ms), accounted: Inventory::default() });
+    }
+
+    /// A re-keyed donor whose upload found no memory: retire it and cool the key down.
+    /// Returns true for the key's first memory warning while it is retained.
+    pub(super) fn updated_oom(&mut self, id: u64) -> bool {
+        let Some(record) = self.records.get(&id) else { return false };
+        let (identity, cycle, spans_devices) = (record.identity.clone(), record.cycle, record.spans_devices);
+        self.remove_drained(&[id]);
+        self.insert_empty(id, identity, cycle, spans_devices);
+        self.cool_down(id)
     }
 
     pub(super) fn hit_token(&mut self, id: u64) -> Arc<HitToken> {
@@ -3100,6 +3120,15 @@ impl DeviceCache {
         self.pools.live_nodes = self.pools.live_nodes.saturating_sub(record.nodes);
         self.pools.live_execs = self.pools.live_execs.saturating_sub(1);
         record.pending_capture = false;
+        let warn = self.cool_down(id);
+        if self.measurement_failed { self.unmeasured = self.records.values().any(|r| r.pending_capture); }
+        warn
+    }
+
+    /// Run `id` without a graph for the next misses, as a ghost that keeps the exact key.
+    /// Returns true for its first memory warning.
+    fn cool_down(&mut self, id: u64) -> bool {
+        let record = self.records.get_mut(&id).expect("retained graph identity");
         record.pinned = false;
         record.oom = Some(OomBackoff { remaining: OOM_RETRY_MISSES, level: self.level,
             recovery_generation: self.recovery_generation });
@@ -3111,7 +3140,6 @@ impl DeviceCache {
         self.push(id, ghost);
         self.sync_inventory(id);
         self.trim_ghosts();
-        if self.measurement_failed { self.unmeasured = self.records.values().any(|r| r.pending_capture); }
         warn
     }
 
@@ -4095,7 +4123,7 @@ mod tests {
         let (mut cache, _) = aged_update_fixture(2, false);
         let identity = key(2);
         let id = cache.update_ticket(identity.clone(), site(Preference::Capture), None, false).unwrap();
-        cache.source_capture_failed(id, Some(2));
+        cache.source_capture_failed(id, Some(2), false);
         cache.capture_too_small(id, 2);
         assert!(cache.records[&id].permanently_eager);
         for _ in 0..10 {

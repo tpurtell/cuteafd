@@ -199,14 +199,9 @@ impl<'a> DualAttentionWave<'a> {
             tail.restore_warmup()?;
             let checkpoint = tail.checkpoint();
             let recorded = crate::shared::decode_graph::capture_transaction(tail, checkpoint, |tail| {
-                ticket.capture_result(crate::shared::decode_graph::begin_capture(&library, stream, &ticket))?;
-                let queued=tail.enqueue(&attention,stream);
-                let captured={ let captured = crate::shared::decode_graph::end_capture(&library, stream, &mut ticket); ticket.capture_result(captured) };
-                match (queued,captured) {
-                    (Ok(()),Ok(graph))=>Ok(graph),
-                    (Err(error),Ok((graph,_,_,_,_)))=> { library.cuda_graph_exec_destroy(graph)?;Err(error) },
-                    (Err(error),Err(_)) | (Ok(()),Err(error))=>Err(error),
-                }
+                // The transaction rolls the tail back only on an error.
+                crate::shared::decode_graph::capture(library, stream, &mut ticket, || tail.enqueue(&attention,stream))?
+                    .ok_or_else(|| cuteafd_ffi::GraphCacheEager.into())
             }, |tail, checkpoint| tail.rollback(checkpoint));
             let (graph,nodes,width,spans,inspection) = match recorded {
                 Ok(graph) => graph,

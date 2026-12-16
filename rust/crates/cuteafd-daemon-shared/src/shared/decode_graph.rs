@@ -129,6 +129,65 @@ pub unsafe fn end_capture(library: &cuteafd_ffi::NativeLibrary,
     ticket.complete_source(library, source, stream)
 }
 
+/// An executable no bank owns yet, with its nodes, width, device span and topology error.
+pub type CapturedGraph = (*mut std::ffi::c_void, usize, usize, bool, Option<String>);
+
+/// Captures `record` on `stream` as one graph. `None` means that the segment must run without one:
+/// the cache declined it, or the GPU refused memory for it (its key then cools down in the cache).
+///
+/// Recording never runs device work, and `None` is returned only once `stream` records no more, so
+/// nothing of the segment has run and running it once is correct. The caller first restores what
+/// `record` changed on the host. Every other failure is an error, and so is refused memory when
+/// the stream may still be recording.
+///
+/// # Safety
+/// As [`begin_capture`] and [`end_capture`]; `record` queues work on `stream`, and on another
+/// stream only at a site attached as spanning both GPUs.
+pub unsafe fn capture(library: &cuteafd_ffi::NativeLibrary, stream: *mut std::ffi::c_void,
+    ticket: &mut CaptureTicket, record: impl FnOnce() -> anyhow::Result<()>)
+    -> anyhow::Result<Option<CapturedGraph>> {
+    let mut end_failed = false;
+    // SAFETY: forwarded stream ownership and captured-storage contract.
+    let (error, ended) = match unsafe { begin_capture(library, stream, ticket) } {
+        Err(error) => (error, None),
+        Ok(()) => {
+            let recorded = record();
+            // SAFETY: this capture began above; it ends here whether or not recording succeeded.
+            let source = unsafe { library.cuda_graph_capture_source(stream) };
+            end_failed = source.as_ref().is_err_and(|error| !cuteafd_ffi::is_small_graph(error));
+            match (recorded, source) {
+                (Ok(()), Ok(source)) => match ticket.complete_source(library, source, stream) {
+                    Ok(graph) => return Ok(Some(graph)),
+                    Err(error) => (error, None),
+                },
+                (Ok(()), Err(error)) => (error, None),
+                // Half a segment is never instantiated, and no donor is re-keyed to it.
+                (Err(error), source) => (error, source.err().filter(|_| end_failed)),
+            }
+        }
+    };
+    let refused = cuteafd_ffi::is_gpu_memory_refusal(&error);
+    let error = match ended { Some(ended) => both_failed(error, ended), None => error };
+    let Err(error) = ticket.capture_result::<()>(Err(error)) else { unreachable!("a failed capture stays failed") };
+    if cuteafd_ffi::is_small_graph(&error) { return Ok(None); }
+    // A failed end proves nothing about the other stream of a spanning capture.
+    if !refused || (end_failed && ticket.spans_devices()) { return Err(error); }
+    // SAFETY: the caller owns this live stream.
+    match unsafe { library.cuda_graph_capture_stopped(stream) } {
+        Ok(true) => Ok(None),
+        Ok(false) => Err(error.context("the stream still records after a failed graph capture")),
+        Err(query) => Err(error.context(format!("the state of a failed graph capture is unknown: {query:#}"))),
+    }
+}
+
+/// The recording's own error, unless only the failed end carries the native status that callers
+/// classify a device failure by.
+fn both_failed(recorded: anyhow::Error, ended: anyhow::Error) -> anyhow::Error {
+    let native = |error: &anyhow::Error| error.chain().any(|cause| cause.is::<cuteafd_ffi::NativeStatusError>());
+    if native(&ended) && !native(&recorded) { ended.context(format!("recording failed first: {recorded:#}")) }
+    else { recorded.context(format!("ending the capture failed too: {ended:#}")) }
+}
+
 /// # Safety
 /// The executable comes from an attached bank. Its captured allocations and
 /// stream remain live until every queued consumer has drained.

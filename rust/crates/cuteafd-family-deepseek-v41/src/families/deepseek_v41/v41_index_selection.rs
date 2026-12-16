@@ -390,26 +390,15 @@ impl<'a> IndexSelectionWave<'a> {
         let Some(mut ticket) = self.graphs.cache_ticket(&key, super::graph_policy::pinned_shape(self.storage.buffers[0].buffer.device_id, rows as u32), None)
             else { return Ok(()) };
         // SAFETY: only commands are recorded; real metadata is uploaded before replay.
-        unsafe { ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.storage.stream.library, self.storage.stream.raw, &ticket))?; }
-        let recorded = unsafe { self.enqueue(query, &[source], &groups, shared, rows, 1, DECODE_WIDTH_BUCKET, false) };
-        let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.storage.stream.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
-        match (recorded, captured) {
-            (Ok(()), Ok((graph, nodes, width, spans, _))) => {
-                if let Err(error) = self.insert_graph(graph, key, ticket, nodes as u64, width, spans) {
-                    // SAFETY: insertion failed before taking executable ownership.
-                    unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
-                    return Err(error);
-                }
-                Ok(())
-            }
-            (Err(error), Ok((graph, ..))) => {
-                // SAFETY: graph was recorded but never launched or published.
-                unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
-                Err(error)
-            }
-            (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
-            (Err(error), Err(_)) | (Ok(()), Err(error)) => Err(error),
+        let captured = unsafe { crate::shared::decode_graph::capture(self.storage.stream.library, self.storage.stream.raw, &mut ticket,
+            || self.enqueue(query, &[source], &groups, shared, rows, 1, DECODE_WIDTH_BUCKET, false)) }?;
+        let Some((graph, nodes, width, spans, _)) = captured else { return Ok(()) };
+        if let Err(error) = self.insert_graph(graph, key, ticket, nodes as u64, width, spans) {
+            // SAFETY: insertion failed before taking executable ownership.
+            unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
+            return Err(error);
         }
+        Ok(())
     }
     pub fn visit_graph_banks(&mut self,
         f: &mut dyn FnMut(i32, &'static str, bool, &mut dyn crate::shared::decode_graph::CacheAttached) -> Result<()>,
@@ -735,30 +724,16 @@ impl<'a> IndexSelectionWave<'a> {
         }
         if capture && self.graph.is_none() {
             let mut ticket = ticket.context("index capture ticket missing")?;
-            unsafe {
-                ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.storage.stream.library, self.storage.stream.raw, &ticket))?;
-            }
-            let launched = unsafe {
-                self.enqueue(&geometry, &sources, &groups, shared_blocks, rows, tiles, width, use_candidates)
-            };
-            let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.storage.stream.library, self.storage.stream.raw, &mut ticket); ticket.capture_result(captured) };
-            match (launched, captured) {
-                (Ok(()), Ok((g, nodes, parallel_width, spans, _))) => {
-                    if let Err(error) = self.insert_graph(g, fingerprint, ticket, nodes as u64, parallel_width, spans) {
-                        // SAFETY: insertion failed before taking executable ownership.
-                        unsafe { self.storage.stream.library.cuda_graph_exec_destroy(g)?; }
-                        return Err(error);
-                    }
-                },
-                (Err(e), Ok((g, ..))) => {
-                    unsafe {
-                        self.storage.stream.library.cuda_graph_exec_destroy(g)?;
-                    }
-                    return Err(e);
+            // SAFETY: recording queues this wave's own work on its stream and runs nothing.
+            let captured = unsafe { crate::shared::decode_graph::capture(self.storage.stream.library, self.storage.stream.raw, &mut ticket,
+                || self.enqueue(&geometry, &sources, &groups, shared_blocks, rows, tiles, width, use_candidates)) }?;
+            if let Some((graph, nodes, parallel_width, spans, _)) = captured {
+                if let Err(error) = self.insert_graph(graph, fingerprint, ticket, nodes as u64, parallel_width, spans) {
+                    // SAFETY: insertion failed before taking executable ownership.
+                    unsafe { self.storage.stream.library.cuda_graph_exec_destroy(graph)?; }
+                    return Err(error);
                 }
-                (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => { capture = false; },
-                (Err(e), Err(_)) | (Ok(()), Err(e)) => return Err(e),
-            }
+            } else { capture = false; }
         }
         let dispatch = || unsafe {
             if capture {

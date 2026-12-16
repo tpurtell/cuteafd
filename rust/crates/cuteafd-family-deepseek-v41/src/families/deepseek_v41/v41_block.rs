@@ -750,12 +750,60 @@ impl<'a> BlockOutput<'a> {
     }
 }
 
+/// One block over the CPU fixture: deterministic dependency markers, not mHC numerics.
+#[cfg(test)]
+pub(super) mod ffn_fixture {
+    use super::*;
+    use super::super::v41_tensors::NativeRtxTensors;
+
+    pub fn block<'w, 'a>(library: &'a NativeLibrary, weights: &'w NativeRtxTensors<'a>) -> Result<BackboneBlockWave<'w, 'a>> {
+        let names = || ["projection", "scale", "base", "norm"].map(str::to_owned);
+        Ok(BackboneBlockWave::new(library, 0,
+            HcSublayer::new(library, weights, names(), 1, usize::MAX)?,
+            HcSublayer::new(library, weights, names(), 1, usize::MAX)?, 1))
+    }
+    /// The unpublished attention state a query producer leaves, over initialized operands.
+    pub fn prepare(library: &NativeLibrary, block: &mut BackboneBlockWave<'_, '_>, binding: QueryBinding) -> Result<()> {
+        library.copy_h2d(block.inputs()[0], &vec![7; 40960])?;
+        library.copy_h2d(block.inputs()[1], &[0; 16])?;
+        block.tokens = vec![9];
+        block.phase = Phase::Attention(binding, 1);
+        // SAFETY: fixture operands are initialized above.
+        unsafe { block.attention.graph_begin_state(1) }
+    }
+    pub fn output(library: &NativeLibrary, block: &BackboneBlockWave<'_, '_>) -> Result<Vec<Vec<u8>>> {
+        [block.graph_normalized_storage(1), block.ffn.inputs()[0], block.ffn.inputs()[1]]
+            .into_iter().map(|buffer| {
+                let mut bytes = vec![0; buffer.bytes];
+                library.copy_d2h_quiescent(&mut bytes, buffer)?; Ok(bytes)
+            }).collect()
+    }
+}
+
 #[cfg(test)]
 mod capture_rejection_tests {
     use super::*;
+    use super::ffn_fixture::{block as make, output, prepare};
     use crate::shared::decode_graph::{self, GraphBank};
     use crate::shared::decode_graph::device::{Basis, Cycle, Preference, Site};
     use super::super::v41_tensors::NativeRtxTensors;
+
+    /// How a capture fails, and whether the step may then run without a graph.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Failure { Small, CacheEager, Launch, Begin, OomAtBegin, OomRecording, OomAtEnd, OomInstantiating }
+    impl Failure {
+        const ALL: [Self; 8] = [Self::Small, Self::CacheEager, Self::Launch, Self::Begin,
+            Self::OomAtBegin, Self::OomRecording, Self::OomAtEnd, Self::OomInstantiating];
+        fn capture_status(self) -> i32 {
+            match self {
+                Self::Small => 10, Self::CacheEager | Self::Launch => 0, Self::Begin => 12,
+                Self::OomAtBegin => 13, Self::OomRecording => 14,
+                Self::OomAtEnd => cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED, Self::OomInstantiating => 15,
+            }
+        }
+        fn declines(self) -> bool { !matches!(self, Self::Launch | Self::Begin) }
+        fn out_of_memory(self) -> bool { self.capture_status() >= 13 || self == Self::OomAtEnd }
+    }
 
     fn check(warmup: bool, device_id: i32) -> Result<()> {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -763,41 +811,24 @@ mod capture_rejection_tests {
         fixture.configure_memory(&library, 0, 1 << 30)?;
         fixture.immediate_copies(&library)?;
         let weights = NativeRtxTensors::hc_fixture(&library)?;
-        let names = || ["projection", "scale", "base", "norm"].map(str::to_owned);
-        let make = || -> Result<_> { Ok(BackboneBlockWave::new(&library, 0,
-            HcSublayer::new(&library, &weights, names(), 1, usize::MAX)?,
-            HcSublayer::new(&library, &weights, names(), 1, usize::MAX)?, 1)) };
         let binding = QueryBinding::new(0)?;
         let projected = crate::shared::memory::DeviceAllocation::new(&library, 10240,
             crate::shared::memory::TEST)?;
         library.copy_h2d(projected.buffer, &vec![3; 10240])?;
-        let prepare = |block: &mut BackboneBlockWave<'_, '_>| -> Result<()> {
-            library.copy_h2d(block.inputs()[0], &vec![7; 40960])?;
-            library.copy_h2d(block.inputs()[1], &[0; 16])?;
-            block.tokens = vec![9];
-            block.phase = Phase::Attention(binding, 1);
-            // SAFETY: fixture operands are initialized; this establishes the
-            // same unpublished attention state as the query producer.
-            unsafe { block.attention.graph_begin_state(1) }
-        };
-        let output = |block: &BackboneBlockWave<'_, '_>| -> Result<Vec<Vec<u8>>> {
-            [block.graph_normalized_storage(1), block.ffn.inputs()[0], block.ffn.inputs()[1]]
-                .into_iter().map(|buffer| {
-                    let mut bytes = vec![0; buffer.bytes];
-                    library.copy_d2h_quiescent(&mut bytes, buffer)?; Ok(bytes)
-                }).collect()
-        };
-        let mut reference = make()?;
-        prepare(&mut reference)?;
+        let mut reference = make(&library, &weights)?;
+        prepare(&library, &mut reference, binding)?;
+        let ran = fixture.ran_operations(&library)?;
         // SAFETY: CPU stand-ins retain all operands, use deterministic dependency
         // markers and execute only outside native capture, never CUDA numerics.
         unsafe { reference.enqueue_ffn(binding, 1, projected.buffer, reference.finish_stream())?; }
-        let expected = output(&reference)?;
+        let step = fixture.ran_operations(&library)? - ran;
+        assert!(step > 0);
+        let expected = output(&library, &reference)?;
         assert!(expected[0].iter().any(|&byte| byte != 0));
 
-        for failure in [0, 1, 2, 3] {
-            let mut block = make()?;
-            prepare(&mut block)?;
+        for (case, failure) in Failure::ALL.into_iter().enumerate() {
+            let mut block = make(&library, &weights)?;
+            prepare(&library, &mut block, binding)?;
             let stream = block.finish_stream();
             if warmup {
                 // SAFETY: warmup is complete before restoring its host state.
@@ -808,43 +839,48 @@ mod capture_rejection_tests {
                 }
             }
             let before = block.ffn_graph_state();
-            let bytes_before = output(&block)?;
+            let bytes_before = output(&library, &block)?;
             let mut bank: GraphBank<u32, ()> = GraphBank::new();
-            bank.attach_device_for_test(device_id - failure, 100, Site {
+            bank.attach_device_for_test(device_id - case as i32, 100, Site {
                 name: "capture-rejection", cycle: Cycle::Decode, preference: Preference::Capture,
                 bootstrap: 10, basis: Basis::Bytes, spans_devices: false,
             })?;
             let mut ticket = bank.cache_ticket(&1, false, None).unwrap();
-            fixture.configure_capture(&library, match failure { 0 => 10, 3 => 12, _ => 0 })?;
-            if failure == 2 { fixture.configure_pack(&library, 98, 0)?; }
+            fixture.configure_capture(&library, failure.capture_status())?;
+            if failure == Failure::Launch { fixture.configure_pack(&library, 98, 0)?; }
+            let ran = fixture.ran_operations(&library)?;
+            // As the sparse-attention and dual-attention sites record a block tail.
             let result = decode_graph::capture_transaction(&mut block, before, |block| {
-                // SAFETY: end the capture even when enqueue fails halfway.
-                unsafe {
-                    ticket.capture_result(decode_graph::begin_capture(&library, stream, &ticket))?;
-                    let queued = block.enqueue_ffn(binding, 1, projected.buffer, stream);
-                    let captured = decode_graph::end_capture(&library, stream, &mut ticket);
-                    let captured = ticket.capture_result(captured);
-                    if let Ok((raw, ..)) = &captured { library.cuda_graph_exec_destroy(*raw)?; }
-                    queued?;
-                    captured?;
+                // SAFETY: the block retains every recorded operand.
+                let captured = unsafe { decode_graph::capture(&library, stream, &mut ticket,
+                    || block.enqueue_ffn(binding, 1, projected.buffer, stream).map(|_| ())) }?;
+                if let Some((raw, ..)) = captured {
+                    // SAFETY: never launched nor published.
+                    unsafe { library.cuda_graph_exec_destroy(raw)?; }
                 }
                 // Force the shared-cache eager sentinel after a completed record.
                 Err::<(), _>(cuteafd_ffi::GraphCacheEager.into())
             }, |block, checkpoint| block.restore_ffn_graph_state(checkpoint));
-            assert!(result.is_err());
-            if failure < 2 { assert!(cuteafd_ffi::is_small_graph(&result.unwrap_err())); }
-            assert_eq!(block.ffn_graph_state(), before, "every recorded host flag rolls back");
-            assert_eq!(output(&block)?, bytes_before, "recording never executes device work");
+            assert_eq!(cuteafd_ffi::is_small_graph(&result.unwrap_err()), failure.declines(), "{failure:?}");
+            assert_eq!(block.ffn_graph_state(), before, "{failure:?}: every recorded host flag rolls back");
+            assert_eq!(output(&library, &block)?, bytes_before, "{failure:?}: recording never executes device work");
+            assert_eq!(fixture.ran_operations(&library)?, ran, "{failure:?}: recording runs nothing");
             fixture.configure_capture(&library, 0)?;
             fixture.configure_pack(&library, 0, 0)?;
             // SAFETY: failed record is ended; the exact input checkpoint was restored.
             unsafe { block.enqueue_ffn(binding, 1, projected.buffer, stream)?; }
-            assert_eq!(output(&block)?, expected, "fallback equals never-captured execution");
+            assert_eq!(fixture.ran_operations(&library)?, ran + step, "{failure:?}: the step runs once");
+            assert_eq!(output(&library, &block)?, expected, "{failure:?}: fallback equals never-captured execution");
             assert_eq!(block.ffn_graph_state(), reference.ffn_graph_state());
+            drop(ticket);
+            bank.cache_measured(0);
+            if failure.out_of_memory() {
+                assert!(bank.cache_ticket(&1, false, None).is_none(), "{failure:?}: the key cools down");
+            }
         }
         // Negative control: the old fallback fails after recording changed phase.
-        let mut block = make()?;
-        prepare(&mut block)?;
+        let mut block = make(&library, &weights)?;
+        prepare(&library, &mut block, binding)?;
         let stream = block.finish_stream();
         // SAFETY: same initialized CPU fixture storage as the successful reference.
         unsafe { block.enqueue_ffn(binding, 1, projected.buffer, stream)?; }

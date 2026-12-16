@@ -261,30 +261,17 @@ impl<'a> TargetHeadWave<'a, '_> {
             "target head graph for {rows} rows already captured or out of range");
         let Some(mut ticket) = self.graphs.cache_ticket(&rows,
             super::graph_policy::pinned_shape(self.b(0).device_id, rows as u32), None) else { return Ok(()) };
-        unsafe {
-            ticket.capture_result(crate::shared::decode_graph::begin_capture(&self.stream.library, self.stream.raw, &ticket))?;
+        // SAFETY: recording queues this wave's own work on its stream and runs nothing.
+        let captured = unsafe { crate::shared::decode_graph::capture(self.stream.library, self.stream.raw, &mut ticket,
+            || self.enqueue(rows)) }?;
+        let Some((graph, nodes, width, spans, _)) = captured else { return Ok(()) };
+        // SAFETY: warmup drained and the wave owns every captured pointer.
+        if let Err(error) = unsafe { self.graphs.cache_insert(rows, graph, ticket, nodes as u64, width, spans) } {
+            // SAFETY: failed insertion did not take ownership of graph.
+            unsafe { self.stream.library.cuda_graph_exec_destroy(graph)?; }
+            return Err(error);
         }
-        let launched = unsafe { self.enqueue(rows) };
-        let captured = unsafe { let captured = crate::shared::decode_graph::end_capture(&self.stream.library, self.stream.raw, &mut ticket); ticket.capture_result(captured) };
-        match (launched, captured) {
-            (Ok(()), Ok((graph, nodes, width, spans, _))) => {
-                // SAFETY: warmup drained and the wave owns every captured pointer.
-                if let Err(error) = unsafe { self.graphs.cache_insert(rows, graph, ticket, nodes as u64, width, spans) } {
-                    // SAFETY: failed insertion did not take ownership of graph.
-                    unsafe { self.stream.library.cuda_graph_exec_destroy(graph)?; }
-                    return Err(error);
-                }
-                Ok(())
-            }
-            (Err(e), Ok((graph, ..))) => {
-                unsafe {
-                    self.stream.library.cuda_graph_exec_destroy(graph)?;
-                }
-                Err(e)
-            }
-            (Ok(()), Err(error)) if cuteafd_ffi::is_small_graph(&error) => Ok(()),
-            (Err(e), Err(_)) | (Ok(()), Err(e)) => Err(e),
-        }
+        Ok(())
     }
     /// # Safety
     /// Same inputs as execute; live row count must match the captured graph.

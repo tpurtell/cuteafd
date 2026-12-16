@@ -10,6 +10,12 @@ pub struct BackboneHcWeights<'a> {
     tensors: NativeRtxTensors<'a>,
 }
 impl<'a> BackboneHcWeights<'a> {
+    #[cfg(test)]
+    pub fn fixture(library: &'a NativeLibrary) -> Result<Self> {
+        Ok(Self { library, layer: 0, tensors: NativeRtxTensors::hc_fixture(library)? })
+    }
+    #[cfg(test)]
+    pub fn tensors(&self) -> &NativeRtxTensors<'a> { &self.tensors }
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
         self.tensors.inventory(inventory)
     }

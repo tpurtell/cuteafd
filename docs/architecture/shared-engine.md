@@ -787,6 +787,11 @@ populate a bank until the device controller grants a cancellable ticket.
 `begin_capture` requires a live ticket, and production CUDA capture/replay
 entry points live in `shared/decode_graph`; the source contract test allows
 raw calls only in test/oracle code (`scripts/tests/test_decode_graph_cache_contract.py`).
+V4.1 captures through `decode_graph::capture`, which runs a step without a graph
+when the GPU has no memory for one: CUDA is out of memory at the begin, in the
+recording, at the end or while instantiating, or the coordinator's GPU budget
+refuses. It declines only once the stream has stopped recording, so nothing of the
+step has run, and the key then stays eager for its out-of-memory cooldown.
 
 ### Porting a family
 
