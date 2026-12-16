@@ -164,3 +164,23 @@ fn native_local_and_tp2_freeze_decode_recipe_selection() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn local_exl3_lane_outlives_a_failed_completion_record() -> Result<()> {
+    use crate::shared::experts::rtx::exl3::assert_drains_before_stream_destruction;
+    let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = fixture.load()?;
+    let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+    let stream = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+    let execution = Exl3Tp2::failed_record_for_test(device, stream.raw)?;
+    let lane = LocalExpertWave {
+        stream,
+        backend: Backend::Exl3(Some(execution)),
+        output: DeviceAllocation::new(&library, 16, crate::shared::memory::TEST)?,
+        reducer: library.v41_local_expert_reducer()?,
+        capacity: 1,
+        input_format: LocalInputFormat::Fp8K32,
+        geometry: ExpertGeometry::DEEPSEEK_V41,
+    };
+    assert_drains_before_stream_destruction(&fixture, lane)
+}

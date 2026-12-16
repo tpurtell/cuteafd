@@ -227,9 +227,10 @@ fn cuda_exl3_dspark_whole_split_and_replay_agree() -> Result<()> {
     const CAPACITY: u32 = 256;
     let whole = Exl3Experts::load(&[owner], &catalog, &package(1)?, CAPACITY)?;
     let split = Exl3Experts::load(&devices, &catalog, &package(2)?, CAPACITY)?;
+    // Outlives both waves.
+    let root = Stream::new(owner)?;
     let mut whole = owner.own(|| Whole::new(&whole.ranks[0], None, CAPACITY, LAYOUT))?;
     let mut pair = owner.own(|| Pair::new_exl3([&split.ranks[0], &split.ranks[1]], [None, None], CAPACITY, LAYOUT))?;
-    let root = Stream::new(owner)?;
     let buffer = |bytes: usize| Allocation::new(owner, CAPACITY as usize * bytes, crate::shared::memory::TEST);
     let planes = [buffer(10240)?, buffer(12)?, buffer(12)?];
     let (inputs, shared) = (planes.each_ref().map(|plane| plane.buffer), buffer(10240)?);

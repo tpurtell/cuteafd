@@ -49,9 +49,8 @@ enum Join<'a> {
 }
 
 pub struct Pair<'a> {
-    // External root stream and its graphs must be drained/destroyed by caller
-    // first. Our peer stream drains before any of its referenced allocations.
-    peer: Rc<Stream<'a>>,
+    // The caller destroys its graphs and drains the external root stream first, and destroys
+    // that stream only after this owner.
     ready: Event<'a>,
     done: Event<'a>,
     ranks: [Rank<'a>; 2],
@@ -65,6 +64,14 @@ pub struct Pair<'a> {
     owner: Device<'a>,
     capacity: u32,
     layout: Layout,
+    // Last: a rank that failed to record its completion drains this stream itself.
+    peer: Rc<Stream<'a>>,
+}
+impl Drop for Pair<'_> {
+    fn drop(&mut self) {
+        // Before any allocation the peer's work references.
+        self.peer.drain_or_abort("draft expert peer");
+    }
 }
 impl<'a> Pair<'a> {
     pub fn device_bytes(
@@ -288,6 +295,29 @@ impl<'a> Pair<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_stream_outlives_a_failed_completion_record() -> Result<()> {
+        use crate::shared::experts::rtx::exl3::assert_drains_before_stream_destruction;
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?; // Admits the peer copy; nothing launches here.
+        let devices = [0, 1].map(|id| Device { library: &library, id });
+        let layout = Layout {
+            geometry: cuteafd_core::ExpertGeometry { experts: 128, topk: 3, layers: 3,
+                ..cuteafd_core::ExpertGeometry::DEEPSEEK_V41 },
+            stages: 3,
+            owner: 1,
+        };
+        // The drafter's chain owns the root stream, which outlives the pair.
+        let root = Stream::new(devices[1])?;
+        let mut pair = Pair::bind(devices, 1, layout, true, || Ok([
+            Rank::Exl3(Exl3Tp2::failed_record_for_test(devices[0], std::ptr::null_mut())?),
+            Rank::Exl3(Exl3Tp2::failed_record_for_test(devices[1], root.raw)?),
+        ]))?;
+        pair.ranks[0] = Rank::Exl3(Exl3Tp2::failed_record_for_test(devices[0], pair.peer.raw)?);
+        assert_drains_before_stream_destruction(&fixture, pair)
+    }
 
     #[test]
     fn exl3_halves_cross_one_token_sum_where_native_halves_cross_three_routes() {

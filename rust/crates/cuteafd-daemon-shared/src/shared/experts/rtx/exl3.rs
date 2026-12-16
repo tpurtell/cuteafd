@@ -1099,6 +1099,34 @@ impl Exl3Tp2<'_> {
 }
 
 #[cfg(test)]
+impl<'a> Exl3Tp2<'a> {
+    /// A rank without weights or modules that could not record its completion on `stream`.
+    pub(in crate::shared::experts) fn failed_record_for_test(device: Device<'a>, stream: *mut c_void) -> Result<Self> {
+        let geometry = ExpertGeometry::DEEPSEEK_V41;
+        let mut completion = RankCompletion::new(Event::new(device)?);
+        completion.fail_record_for_test(stream);
+        Ok(Self {
+            completion, device, rank: 0, shard: RtxShard::Whole, layers: Vec::new(), geometry,
+            row_policy: Exl3RowPolicy::for_geometry(geometry), selection: RtxSelectionPolicy::FixedCapacity,
+            reduction_plan: None, package: PathBuf::new(), prefill: Exl3Prefill::A16, max_rows: 1, workspace_bytes: 0,
+            executions: None, weights: Rc::new(device.own(|| Ok(Rc::new(Vec::new())))?), output: None,
+        })
+    }
+}
+/// Drop `owner`, which owns one stream: every drain must precede that stream's destruction.
+#[cfg(test)]
+pub(in crate::shared::experts) fn assert_drains_before_stream_destruction<T>(
+    fixture: &cuteafd_ffi::native_library_lifetime_fixture::Fixture, owner: T) -> Result<()> {
+    let before = fixture.events()?.len();
+    drop(owner);
+    let events = fixture.events()?.split_off(before);
+    let destroyed = events.find('T').context("owner destroyed no stream")?;
+    ensure!(events.matches('T').count() == 1 && events.rfind('S').is_some_and(|drain| drain < destroyed),
+        "a drain follows the stream's destruction: {events}");
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

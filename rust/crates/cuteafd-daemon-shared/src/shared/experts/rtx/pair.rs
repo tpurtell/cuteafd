@@ -1145,11 +1145,17 @@ pub struct OwnerInputs<'s, 'a> {
 }
 
 struct OwnerRank<'a> {
-    // Streams drain before launch owners and immutable weights are released.
-    stream: crate::shared::memory::device::Stream<'a>,
     ready: crate::shared::memory::device::Event<'a>,
     timing: Option<[crate::shared::memory::device::Event<'a>; 2]>,
     execution: OwnerExecution<'a>,
+    // Last: an execution that failed to record its completion drains this stream itself.
+    stream: crate::shared::memory::device::Stream<'a>,
+}
+impl Drop for OwnerRank<'_> {
+    fn drop(&mut self) {
+        // Launch owners and immutable weights are released only after their work.
+        self.stream.drain_or_abort("owner expert rank");
+    }
 }
 
 /// The loader and admission share the same arithmetic/output selection.
@@ -1554,6 +1560,19 @@ mod tests {
         }
         let prime = source.split("    pub unsafe fn prime(").nth(1).unwrap().split("\n    }\n").next().unwrap();
         assert!(prime.contains("self.primed.mark(rank)"));
+    }
+
+    #[test]
+    fn owner_rank_outlives_a_failed_completion_record() -> anyhow::Result<()> {
+        use crate::shared::{experts::rtx::exl3::{assert_drains_before_stream_destruction, Exl3Tp2},
+            memory::device::{Device, Event, Stream}};
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let execution = super::OwnerExecution::Exl3(Exl3Tp2::failed_record_for_test(device, stream.raw)?);
+        let rank = super::OwnerRank { stream, ready: Event::new(device)?, timing: None, execution };
+        assert_drains_before_stream_destruction(&fixture, rank)
     }
 
     #[test]

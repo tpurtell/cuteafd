@@ -71,7 +71,6 @@ impl DraftFailure {
 }
 
 pub struct DsparkChain<'weights, 'library> {
-    stream: LoadStream<'library>,
     timing: crate::shared::draft::timing::DraftTiming<'library>,
     /// Live draft width; storage and the maximum are fixed at load time.
     width: usize,
@@ -90,6 +89,8 @@ pub struct DsparkChain<'weights, 'library> {
     ops: V41AttentionOps<'library>,
     /// A CUDA/replay failure is terminal for this chain.
     failure: DraftFailure,
+    /// Last: draft experts that failed to record their completion drain this stream themselves.
+    stream: LoadStream<'library>,
 }
 /// Own reservations before the first upload. Errors and unwinding drain before
 /// pinned inputs or cache ring slots may be reused. Successful polls disarm it.
@@ -690,6 +691,14 @@ impl Drop for DsparkChain<'_, '_> {
 #[cfg(test)]
 mod failure_tests {
     use super::*;
+    #[test]
+    fn the_chains_stream_outlives_its_stages() {
+        // A chain needs draft weights and kernels the CPU fixture has not: read its drop order.
+        let fields = include_str!("chain.rs").split("pub struct DsparkChain<").nth(1).unwrap().split("\n}").next().unwrap();
+        let last = fields.lines().rfind(|line| !line.trim_start().starts_with("//")).unwrap();
+        assert_eq!(last.trim(), "stream: LoadStream<'library>,");
+        assert!(fields.contains("stages: ["));
+    }
     #[test]
     fn dspark_chain_has_keyed_capture_hit_and_census_identity() -> Result<()> {
         let production = include_str!("chain.rs").split("#[cfg(test)]\nmod failure_tests").next().unwrap();

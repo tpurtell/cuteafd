@@ -255,6 +255,15 @@ int fixture_native_initializations(void) { return native_initializations; }
 int cuteafd_tp2_native_initialize(void) { ++native_initializations; return 0; }
 int cuteafd_peer_exchange_initialize(void) { return 0; }
 /* Binding-only: CPU ownership fixtures never implement BF16 arithmetic. */
+/* Expert reductions and the wire quantizer: bound so their owners construct; launches fail. */
+int cuteafd_finish_local_experts_async(const float *routed, const uint16_t *shared, uint16_t *out, uint32_t rows,
+    uint32_t token_sums, void *stream) { (void)routed; (void)shared; (void)out; (void)rows; (void)token_sums; (void)stream; return 1; }
+int cuteafd_reduce_tp2_experts_async(const float *a, const float *b, uint16_t *out, uint32_t rows,
+    uint32_t token_sums, void *stream) { (void)a; (void)b; (void)out; (void)rows; (void)token_sums; (void)stream; return 1; }
+int cuteafd_v41_expert_input_quant_initialize(void **out) { static int context; *out = &context; return 0; }
+int cuteafd_v41_expert_input_quantize_async(void *context, const uint16_t *in, uint8_t *out, uint32_t rows, void *stream) {
+    (void)context; (void)in; (void)out; (void)rows; (void)stream; return 1;
+}
 int32_t cuteafd_add_tp2_shared_async(const uint16_t *a, const uint16_t *b, uint16_t *out, size_t count, void *stream) { (void)a; (void)b; (void)out; (void)count; (void)stream; return 1; }
 
 /* Compact-reply reductions: bound so link construction resolves them. Extent-only
