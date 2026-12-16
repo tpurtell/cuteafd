@@ -501,6 +501,27 @@ fn ensure_inactive_spark_engram_admission_with(
     }
 }
 
+/// The checkpoint a launch serves, with the Engram source of an EXL3 one. The quant's own projections are not
+/// loaded, so the source's must hold the same values.
+fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_placement::OfficialV41Catalog> {
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3;
+    let catalog = exl3::open_v41_catalog(&args.snapshot, args.engram_snapshot.as_deref())?;
+    if let Some(source) = engram_source(&catalog) {
+        exl3::check_engram_projections(catalog.selected_view().context("V4.1 EXL3 catalog has no view")?)?;
+        tracing::info!(checkpoint = %args.snapshot.display(), engram_source = source.label(), "V4.1 Engram tables come from a second checkpoint");
+        cuteafd_bench::context::set_resolved("engram-source", &source.label());
+    }
+    if let Some(warning) = cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::unmeasured_exl3_graphs(
+        &catalog, args.rtx_gpus as usize, args.decode_graphs) { warning.emit(); }
+    Ok(catalog)
+}
+
+/// The second checkpoint `catalog`'s Engram tables come from.
+fn engram_source(catalog: &cuteafd_loader_placement::OfficialV41Catalog)
+    -> Option<&cuteafd_loader_placement::plan::checkpoint::Companion> {
+    catalog.selected_view().and_then(|view| view.companion())
+}
+
 /// The Engram pipeline both V4.1 layouts serve: host staging for
 /// the prefill units and the decode lanes (admitted against host
 /// memory), the admitted scale or whole-table preload (or wired Spark
@@ -608,8 +629,7 @@ fn worker(
     let decode_rows = args.resolved_decode_rows();
     super::graph_policy::set_prefill_rows(args.prefill_batch_tokens)?;
     super::graph_policy::set_decode_rows(decode_rows)?;
-    let mut catalog = cuteafd_loader_placement::read_official_v41_catalog(&args.snapshot,
-    )?;
+    let mut catalog = open_catalog(&args)?;
     cuteafd_bench::context::set_family(catalog.config().family_id());
     cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(&mut catalog, &cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41, cuteafd_loader_plan::plan::spec::DraftOwnership::selected("deepseek_v41",
         if args.dspark { "dspark" } else { "off" }))?;
@@ -661,10 +681,10 @@ fn worker(
         Ok(())
     })?;
     let embedding = admission::embedding_placement(args.embedding_placement, device_total);
+    let head = super::v41_tensors::head_mode(&catalog);
     let target_arenas = super::weight_layout::TargetArenas::new(&lib,
         super::weight_layout::target_layout(&catalog, None,
-            embedding == crate::shared::memory::EmbedPlacement::Gpu,
-            super::v41_tensors::head_mode(&catalog), false, false)?)?;
+            embedding == crate::shared::memory::EmbedPlacement::Gpu, head, false, false)?, head)?;
     let arena = Some(target_arenas.get(lib.cuda_get_device()?)?);
     let programs = super::v41_trellis_core::open_programs_if_exl3(&lib, &catalog)?;
     let recorder = dense::Recorder::start(push_policy == PushPolicy::Required)?;
@@ -858,7 +878,7 @@ fn worker(
     let snapshot_slots = pool.prefix_mark_slots;
     let prefix_arenas = prefix::Arenas::new(
         crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? },
-        draft.as_ref().map(|d| d.mark_device()), snapshot_slots)?;
+        draft.as_ref().map(|d| d.mark_device()), snapshot_slots)?.with_engram_source(engram_source(&catalog));
     let snapshot_bytes = prefix::Arenas::device_bytes(snapshot_slots, draft.is_some())?;
     tracing::info!(snapshot_slots, snapshot_bytes, "snapshot arenas reserved before serving");
     admission::startup_phase(&lib, "v41/prefix-snapshots", device_total)?;
@@ -1120,7 +1140,7 @@ fn worker(
     if draft.is_some() {
         crate::shared::draft::report::publish(drafter_report(0, &[inventory.gpus[0].device], &pool.solved)?);
     }
-    admission::publish_provenance(&args, &inventory, &pool)?;
+    admission::publish_provenance(&args, &catalog, &inventory, &pool)?;
     admission::log_runtime_base(&lib, &pool)?;
     admission::startup_phase(&lib, "v41/ready", device_total)?;
     crate::shared::memory_report::reconcile::capture("ready");

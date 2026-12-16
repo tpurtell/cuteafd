@@ -174,7 +174,7 @@ pub fn mount_two_gpu(library: &NativeLibrary, catalog: &cuteafd_loader_placement
     let devices = [Device { library, id: 0 }, Device { library, id: 1 }];
     let map = CachePlacement::encoder_decoder();
     let arenas = super::weight_layout::TargetArenas::new(library,
-        super::weight_layout::target_layout(catalog, Some(map), true, super::v41_tensors::fp8_head(), false, false)?)?;
+        super::weight_layout::target_layout(catalog, Some(map), true, super::v41_tensors::fp8_head(), false, false)?, super::v41_tensors::fp8_head())?;
     let weights = BackboneLaneWeights::load_in(library, catalog, 16 << 20, Some(map), false, false, Some(&arenas))?;
     collect(library, out, |f| weights.visit(f))?;
     drop(weights);
@@ -236,7 +236,7 @@ pub fn mount_one_gpu(library: &NativeLibrary, catalog: &cuteafd_loader_placement
     let device = Device { library, id: 0 };
     device.run(|| {
         let arenas = super::weight_layout::TargetArenas::new(library,
-            super::weight_layout::target_layout(catalog, None, false, super::v41_tensors::fp8_head(), false, false)?)?;
+            super::weight_layout::target_layout(catalog, None, false, super::v41_tensors::fp8_head(), false, false)?, super::v41_tensors::fp8_head())?;
         let arena = Some(arenas.get(device.id)?);
         let weights = BackboneLaneWeights::load_in(library, catalog, 16 << 20, None, false, false, Some(&arenas))?;
         collect(library, out, |f| weights.visit(&mut |n, b| f(format!("single.{n}"), b)))?;
@@ -377,7 +377,7 @@ fn pushed_coordinator_operands(real_push: bool) -> Result<()> {
     let socket_dir = tempfile::tempdir()?;
     let map = CachePlacement::encoder_decoder();
     let arenas = super::weight_layout::TargetArenas::new(&library,
-        super::weight_layout::target_layout(&catalog, Some(map), true, super::v41_tensors::fp8_head(), false, false)?)?;
+        super::weight_layout::target_layout(&catalog, Some(map), true, super::v41_tensors::fp8_head(), false, false)?, super::v41_tensors::fp8_head())?;
     // Bind the same final arena views as serving before recording delivery.
     let recorder = Recorder::start(true)?.context("recorder")?;
     let mut owners = Digests::new();

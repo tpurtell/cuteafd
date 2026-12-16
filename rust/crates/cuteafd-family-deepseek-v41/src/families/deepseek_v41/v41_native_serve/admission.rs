@@ -25,6 +25,12 @@ fn spark_model(catalog: &cuteafd_loader_placement::OfficialV41Catalog, capacity:
     Ok(model)
 }
 
+/// The checkpoint as the Spark workers open it: without an Engram source, which their identity must not name.
+pub(super) fn worker_view(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_placement::plan::checkpoint::CheckpointView> {
+    use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+    Ok(CheckpointView::select(&args.snapshot, CoreView::Original)?)
+}
+
 /// The Spark admission (headers only), before any worker is contacted.
 pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
     catalog: &cuteafd_loader_placement::OfficialV41Catalog, local_layers: usize,
@@ -43,8 +49,7 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
         return Ok(None);
     }
     let slots = super::AdmittedPrefill::resolve(args)?.waves;
-    let mut admission = spark_admission(&cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
-        &args.snapshot, cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?, catalog, local_layers, args.peers.len(), capacity, slots,
+    let mut admission = spark_admission(&worker_view(args)?, catalog, local_layers, args.peers.len(), capacity, slots,
         args.resolved_decode_lanes(), args.resolved_decode_rows())?;
     if spark_engram_active {
         let engram_load = crate::shared::memory::push_engram::EngramLoadCoordinatorPlan::for_v41(
@@ -1545,8 +1550,19 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     })
 }
 
+/// The served layout and the checkpoints it reads; `engram_source` only where the tables come from a second one.
+pub(super) fn provenance_layout(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    ranks: usize) -> serde_json::Value {
+    let mut layout = serde_json::json!({"snapshot": args.snapshot, "ranks": ranks, "concurrency": args.concurrency,
+        "context": args.max_context_tokens, "prefill_rows": args.prefill_batch_tokens,
+        "attention": format!("{:?}", args.tp2_attention), "dspark": args.dspark,
+        "spark_world": args.peers.len()});
+    if let Some(source) = super::engram_source(catalog) { layout["engram_source"] = source.label().into(); }
+    layout
+}
+
 /// Publish identity only after measured-pool adoption has finalized owners.
-pub(super) fn publish_provenance(args: &crate::cli::NativeServeArgs,
+pub(super) fn publish_provenance(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     inventory: &crate::shared::inventory::RuntimeInventory, admitted: &Admitted) -> Result<()> {
     use sha2::{Digest, Sha256};
     let hash = |path: &std::path::Path| -> Result<String> {
@@ -1564,10 +1580,7 @@ pub(super) fn publish_provenance(args: &crate::cli::NativeServeArgs,
             "source_commit": cuteafd_core::build_identity().commit(), "source_dirty": cuteafd_core::build_identity().dirty(),
             "toolchain": crate::shared::BUILD_TOOLCHAIN, "native_sha256": hash(&args.native_lib)?,
             "programs_sha256": programs_hash, "programs_hash_method": "sha256 canonical serde_json manifest",
-            "layout": {"snapshot": args.snapshot, "ranks": inventory.gpus.len(), "concurrency": args.concurrency,
-                "context": args.max_context_tokens, "prefill_rows": args.prefill_batch_tokens,
-                "attention": format!("{:?}", args.tp2_attention), "dspark": args.dspark,
-                "spark_world": args.peers.len()},
+            "layout": provenance_layout(args, catalog, inventory.gpus.len()),
             "devices": inventory.gpus, "onboard_layers": admitted.solved.decisions.onboard_layers,
             "prefill": admitted.solved.decisions.prefill,
             "decode_graphs": args.decode_graphs,

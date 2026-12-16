@@ -33,6 +33,8 @@ pub struct CheckpointView {
     /// The package's FITQ `codes.json` (the units of its Q codes), bound into the fingerprint.
     fitq_codes: Option<Arc<Vec<u8>>>,
     companion: Option<Arc<super::Companion>>,
+    /// This checkpoint's own tensors a companion's stand in for, with their shards.
+    replaced: Arc<BTreeMap<String, String>>,
     pub(super) classification_headers: Arc<Vec<super::CheckpointTensor>>,
 }
 
@@ -290,7 +292,8 @@ impl CheckpointView {
         Ok(Self { snapshot: snapshot.into(), hybrid_codec, exlr8_v4_manifest, pmul1x: Arc::default(), dense_checksums: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
             quant_names, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
-            reply_ref, metadata_digests, fitq_codes, companion: None, classification_headers: Arc::default() })
+            reply_ref, metadata_digests, fitq_codes, companion: None, replaced: Arc::default(),
+            classification_headers: Arc::default() })
     }
 
     /// Take `companion`'s tensors into the inventory in place of this checkpoint's own `replaced`
@@ -298,6 +301,8 @@ impl CheckpointView {
     pub fn with_companion(mut self, companion: super::Companion, replaced: impl Fn(&str) -> bool) -> Result<Self> {
         ensure!(self.companion.is_none(), "a checkpoint view takes one companion");
         let mut weights = self.weight_map.as_deref().context("a companion needs an indexed checkpoint")?.clone();
+        self.replaced = Arc::new(weights.iter().filter(|(name, _)| replaced(name))
+            .map(|(name, shard)| (name.clone(), shard.clone())).collect());
         weights.retain(|name, _| !replaced(name));
         for (name, shard) in companion.tensors() {
             ensure!(weights.insert(name.clone(), shard.clone()).is_none(),
@@ -315,6 +320,9 @@ impl CheckpointView {
 
     /// The second checkpoint this view's inventory also draws on.
     pub fn companion(&self) -> Option<&super::Companion> { self.companion.as_deref() }
+
+    /// This checkpoint's own tensors that [`Self::companion`] replaces: name -> shard.
+    pub fn replaced(&self) -> &BTreeMap<String, String> { &self.replaced }
 
     pub fn hybrid_codec(&self) -> Option<super::Exlr8Codec> { self.hybrid_codec }
 
@@ -490,6 +498,7 @@ mod tests {
             reply_ref: None,
             fitq_codes: None,
             companion: None,
+            replaced: Arc::default(),
             classification_headers: Arc::default(),
         };
         let lock = view.dense_checksums.clone();

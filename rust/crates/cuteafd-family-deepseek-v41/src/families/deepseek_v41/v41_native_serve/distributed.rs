@@ -40,7 +40,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         Ok(())
     };
     memory_checkpoint("CUDA contexts and peer access")?;
-    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&args.snapshot)?;
+    let catalog = super::open_catalog(&args)?;
     cuteafd_bench::context::set_family(catalog.config().family_id());
 
     let map = CachePlacement::encoder_decoder();
@@ -90,11 +90,11 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         "V4.1 EXL3 checkpoints do not support --tp2-query-projection or --tp2-output-projection"
     );
     let programs = super::super::v41_trellis_core::open_programs_if_exl3(&lib, &catalog)?;
+    let head = crate::families::deepseek_v41::v41_tensors::head_mode(&catalog);
     let target_arenas = crate::families::deepseek_v41::weight_layout::TargetArenas::new(&lib,
         crate::families::deepseek_v41::weight_layout::target_layout(&catalog, Some(map),
-            embedding == crate::shared::memory::EmbedPlacement::Gpu,
-            crate::families::deepseek_v41::v41_tensors::head_mode(&catalog),
-            args.tp2_query_projection, args.tp2_output_projection)?)?;
+            embedding == crate::shared::memory::EmbedPlacement::Gpu, head,
+            args.tp2_query_projection, args.tp2_output_projection)?, head)?;
     let recorder = crate::shared::experts::rtx::dense::Recorder::start(pushing)?;
     let weights = BackboneLaneWeights::load_in_with_programs(&lib, &catalog, 16 << 20, Some(map),
         args.tp2_query_projection, args.tp2_output_projection, Some(&target_arenas), programs.as_ref())?;
@@ -370,7 +370,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         &args, &catalog, records.is_some())?;
     if let Some(records) = records.as_mut() { records.extend(vision_push.records()); }
     memory_checkpoint("vision")?;
-    let prefix_arenas = super::prefix::Arenas::new(devices[0], None, snapshot_slots)?;
+    let prefix_arenas = super::prefix::Arenas::new(devices[0], None, snapshot_slots)?.with_engram_source(super::engram_source(&catalog));
     let snapshot_bytes = super::prefix::Arenas::device_bytes(snapshot_slots, args.dspark)?;
     memory_checkpoint("target snapshot arenas")?;
     // Every other persistent owner is now live. Reserve both transport lanes,
@@ -709,7 +709,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         let lead = cuteafd_loader_placement::placement::planner::CoordinatorDevices::new(&physical)?.logical_rank(draft.device.id)?;
         crate::shared::draft::report::publish(super::drafter_report(lead, &physical, &pool.solved)?);
     }
-    admission::publish_provenance(&args, &inventory, &pool)?;
+    admission::publish_provenance(&args, &catalog, &inventory, &pool)?;
     admission::log_runtime_base(&lib, &pool)?;
     memory_checkpoint("ready")?;
     crate::shared::memory_report::reconcile::capture("ready");

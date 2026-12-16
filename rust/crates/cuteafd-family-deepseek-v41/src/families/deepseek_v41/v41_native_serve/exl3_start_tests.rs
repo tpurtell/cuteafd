@@ -3,7 +3,7 @@
 use super::admission;
 use crate::families::deepseek_v41::{
     v41_attention_output::AttentionOutputWeights, v41_attention_query::AttentionQueryWeights,
-    v41_backbone_router::BackboneRouterStorage, v41_backbone_shared::{tp2, BackboneSharedWeights},
+    v41_backbone_router::BackboneRouterStorage, v41_backbone_shared::{tp2, BackboneSharedStorage, BackboneSharedWeights},
     v41_compressor::{CompressorStorage, CompressorWave}, v41_experts::{exl3_draft_package, exl3_package, exl3_tests::write_package,
         local::LocalExpertWave, tp2_ffn},
     v41_index_query::IndexQueryWeights, v41_index_selection::IndexSelectionWave, v41_sparse_attention::SparseAttentionStorage,
@@ -37,7 +37,8 @@ fn catalog(home: &std::path::Path, quant: V41Exl3Quant, dspark: bool) -> Result<
 /// Header-only fixtures hold zeros; the dense loader also reads each module's codebook marker.
 fn write_markers(catalog: &OfficialV41Catalog) -> Result<()> {
     use std::{fs::OpenOptions, os::unix::fs::FileExt};
-    for module in catalog.exl3_core().values().filter(|module| module.stem.starts_with("layers.2.")) {
+    for module in catalog.exl3_core().values().filter(|module| ["layers.2.", "layers.0.ffn.shared_experts."].iter()
+        .any(|prefix| module.stem.starts_with(prefix))) {
         let tensor = catalog.tensor(&format!("{}.{}", module.stem, module.codebook.marker()))?;
         OpenOptions::new().write(true).open(catalog.snapshot().join(&tensor.shard))?
             .write_all_at(&module.codebook.marker_value(module.bits).to_le_bytes(), tensor.metadata.byte_offset)?;
@@ -168,6 +169,47 @@ impl<'a> Owners<'a> {
     }
 }
 
+/// `build`'s device bytes on `gpus`, freed again.
+fn allocated<T>(gpus: &[i32], build: impl FnOnce() -> Result<T>) -> Result<Vec<usize>> {
+    use cuteafd_ffi::memory_ledger::{owner, snapshot, Space};
+    const LABEL: &str = "exl3-start-test";
+    let live = || gpus.iter().map(|&gpu| snapshot().by_owner(Space::Device, gpu).get(LABEL).copied().unwrap_or(0)).collect::<Vec<_>>();
+    let before = live();
+    let value = { let _owner = owner(LABEL); build()? };
+    let bytes = live().into_iter().zip(before).map(|(after, before)| after - before).collect();
+    drop(value);
+    Ok(bytes)
+}
+
+impl<'a> Owners<'a> {
+    /// The sizes the start checks compare are the bytes the owners then allocate.
+    fn check_allocations(self, library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
+        programs: &'a cuteafd_ffi::programs::Programs<'a>, report: &mut Report) -> Result<()> {
+        // A pair of halves starts at the first layer.
+        let half = |id| tp2::Weights::load_in_with_programs(Device { library, id }, catalog, 0, 1 << 30, None, Some(programs));
+        let halves = [std::rc::Rc::new(vec![half(0)?]), std::rc::Rc::new(vec![half(1)?])];
+        library.cuda_set_device(0)?;
+        let Self { query, output, shared, window, index, .. } = self;
+        for (rows, unit, _, decode, _) in SHAPES {
+            for (rows, unit, decode) in [(rows, unit, false), (decode, decode, true)] {
+                let mut check = |name: &str, stated: usize, real: Vec<usize>| for real in real {
+                    report.equal(format!("{name} at {rows} rows in units of {unit}: allocated against stated"), real, stated as u64);
+                };
+                check("query", if decode { query.wave_bytes(unit)? } else { query.storage_bytes(unit)? },
+                    allocated(&[0], || query.storage(unit, &[0]))?);
+                check("output", output.storage_bytes(rows, unit)?, allocated(&[0], || output.storage(rows, unit))?);
+                check("shared FFN", shared.storage_bytes(rows, unit)?, allocated(&[0], || BackboneSharedStorage::new_for(&shared, rows, unit))?);
+                check("index query", index.wave_bytes(unit)?, allocated(&[0], || index.storage(rows, unit, &[0]))?);
+                check("window", window.storage_bytes(rows as usize, unit, 1, decode)?,
+                    allocated(&[0], || window.build_storage(rows as usize, unit as usize, &[0], decode))?);
+                check("shared halves", tp2::Storage::storage_bytes_for(&halves[0][0], rows, unit)?,
+                    allocated(&[0, 1], || tp2::Storage::new(halves.clone(), rows, unit))?);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn exl3_target_owners_pass_the_start_check() -> Result<()> {
     let mut report = Report(Vec::new());
@@ -237,8 +279,60 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                         tp2_ffn::Storage::shared_storage_bytes(&library, &catalog, reserve, unit)? as u64);
                 }
             }
+            if dspark {
+                fixture.extent_only(&library)?;
+                owners.check_allocations(&library, &catalog, &dense, &mut report)?;
+            }
         }
     }
     report.check();
+    Ok(())
+}
+
+fn serve_args(snapshot: &std::path::Path, extra: &[&str]) -> Result<crate::cli::NativeServeArgs> {
+    use clap::Parser;
+    let base = ["cuteafd", "serve-native", "--snapshot", snapshot.to_str().context("path")?, "--native-lib", "/unused.so",
+        "--peers", "10.55.0.1:19441,10.55.0.2:19441", "--prefill-batch-tokens", "2752"];
+    let crate::cli::Commands::ServeNative(args) = crate::cli::Cli::try_parse_from(base.iter().chain(extra))?.command else {
+        anyhow::bail!("serve-native")
+    };
+    Ok(args)
+}
+
+/// A second Engram source separates everything cached or reported, and nothing the Spark workers compare.
+#[test]
+fn exl3_starts_name_their_engram_source() -> Result<()> {
+    use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, testing::{write_v41_engram_source, write_v41_snapshot}};
+    let home = tempfile::tempdir()?;
+    let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MIN);
+    let other = home.path().join("hub/models--someone--engram/snapshots/rev");
+    write_v41_engram_source(&other);
+    let official = tempfile::tempdir()?;
+    write_v41_snapshot(official.path());
+    let identity = |catalog: &OfficialV41Catalog| super::prefix::Arenas::empty().with_engram_source(super::engram_source(catalog)).identity();
+
+    let (pinned, named) = (serve_args(&snapshot, &[])?, serve_args(&snapshot, &["--engram-snapshot", other.to_str().context("path")?])?);
+    let [first, second] = [super::open_catalog(&pinned)?, super::open_catalog(&named)?];
+    assert_ne!(identity(&first), identity(&second));
+    let source = |args, catalog: &OfficialV41Catalog| admission::provenance_layout(args, catalog, 1)["engram_source"].clone();
+    assert_eq!(source(&pinned, &first), format!("{}@{}", cuteafd_core::launch_settings::V41_ENGRAM,
+        cuteafd_core::launch_settings::V41_ENGRAM_REVISION));
+    assert_eq!(source(&named, &second), "someone/engram@rev");
+
+    let plain = serve_args(official.path(), &[])?;
+    let catalog = super::open_catalog(&plain)?;
+    assert_eq!(identity(&catalog), cuteafd_core::PrefixIdentity::NATIVE);
+    assert!(admission::provenance_layout(&plain, &catalog, 1).get("engram_source").is_none());
+    let refused = super::open_catalog(&serve_args(official.path(), &["--engram-snapshot", other.to_str().context("path")?])?);
+    assert!(refused.unwrap_err().to_string().contains("takes no separate Engram tables"));
+
+    // A worker identifies the checkpoint it opens itself, so the view its admission names must be that one.
+    let worker = |view: &CheckpointView| cuteafd_transport::worker_selection::WorkerIdentity::from_view(view,
+        first.routed_experts().geometry()?, crate::shared::spark_topology::world(2)?, None);
+    let opened = worker(&CheckpointView::select(&snapshot, CoreView::Original)?)?;
+    for (args, catalog) in [(&pinned, &first), (&named, &second)] {
+        assert_eq!(worker(&admission::worker_view(args)?)?, opened);
+        assert_ne!(worker(catalog.selected_view().context("view")?)?, opened, "the coordinator's own view names its source");
+    }
     Ok(())
 }

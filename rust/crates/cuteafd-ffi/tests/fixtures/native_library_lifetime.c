@@ -1730,6 +1730,8 @@ int cuteafd_v41_dspark_tap(const uint16_t *i, uint16_t *o, int r, int d, void *s
 int cuteafd_v41_dspark_frequencies(const uint64_t *p, float *o, int r, void *s) { (void)p; (void)o; (void)r; (void)s; return 1; }
 int cuteafd_v41_attention_kv(const uint16_t *i, const uint16_t *w, const float *f, uint16_t *o, int r, void *s) { (void)i; (void)w; (void)f; (void)o; (void)r; (void)s; return 1; }
 int cuteafd_v41_attention_rope(const uint16_t *i, const float *f, uint16_t *o, int r, int h, int d, void *s) { (void)i; (void)f; (void)o; (void)r; (void)h; (void)d; (void)s; return 1; }
+int cuteafd_v41_shared_swiglu(const uint16_t *g, const uint16_t *u, uint16_t *o, int r, void *s) { (void)g; (void)u; (void)o; (void)r; (void)s; return 1; }
+int cuteafd_v41_shared_tp2_swiglu(const uint16_t *g, const uint16_t *u, uint16_t *o, int r, void *s) { (void)g; (void)u; (void)o; (void)r; (void)s; return 1; }
 /* Deterministic dependency markers, not BF16/CUDA numerical emulation. */
 int cuteafd_v41_hc_project_initialize(void) { hc_fixture = 1; return 0; }
 int cuteafd_v41_hc_begin(void *residual, void *projection, void *scale, void *base,

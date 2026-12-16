@@ -93,6 +93,8 @@ pub struct Arenas<'a> {
     target: Option<std::rc::Rc<Allocation<'a>>>,
     draft: Option<std::rc::Rc<Allocation<'a>>>,
     slots: usize,
+    /// What the marks and pages hold: snapshots of other weights never restore here.
+    identity: cuteafd_core::PrefixIdentity,
 }
 
 impl<'a> Arenas<'a> {
@@ -123,7 +125,18 @@ impl<'a> Arenas<'a> {
             }
             _ => None,
         };
-        Ok(Self { target, draft, slots })
+        Ok(Self { target, draft, slots, identity: cuteafd_core::PrefixIdentity::NATIVE })
+    }
+    /// No marks (component fixtures).
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self { target: None, draft: None, slots: 0, identity: cuteafd_core::PrefixIdentity::NATIVE }
+    }
+    pub fn identity(&self) -> cuteafd_core::PrefixIdentity { self.identity }
+    /// Name the second checkpoint whose Engram tables shaped the cached states.
+    pub fn with_engram_source(mut self, source: Option<&cuteafd_loader_placement::plan::checkpoint::Companion>) -> Self {
+        self.identity = self.identity.with_companion(source.map(|source| source.digest()));
+        self
     }
     /// Draft marks allocated after admission placed the drafter (two-RTX
     /// dSpark loads after the solve, so its marks are admitted, not sampled).
@@ -278,6 +291,7 @@ impl<'a, C: DraftChain<'a>> PrefixFamily<V41Meta> for V41Prefix<'_, 'a, '_, C> {
         self.requests.borrow().approximate_from(placement.lease).map_err(boxed)
     }
     fn plan_restore(&self, hit: RestoreCandidate<'_>) -> RestorePlan { plan(hit) }
+    fn record_format(&self) -> cuteafd_core::PrefixIdentity { self.arena.identity() }
     fn capture_meta(&self, placement: &V41Placement, len: usize) -> Result<V41Meta, BoxError> {
         let requests = self.requests.borrow();
         let backbone = requests.cache().mark_meta(placement.lease).map_err(boxed)?;
@@ -483,7 +497,7 @@ impl<'a> V41Cache<'a> {
     #[cfg(test)]
     pub fn configured(entries: usize) -> Self {
         let config = PrefixConfig { entries, mark_slots: 0, keep_logits: true, min_tokens: 1 };
-        Self::new(Arenas { target: None, draft: None, slots: 0 }, config, None, layout(1, false))
+        Self::new(Arenas::empty(), config, None, layout(1, false))
             .expect("a fixture prefix cache")
     }
     pub fn engine(&self) -> &PrefixCache<HostCopyEngine<'a>, V41Meta> { &self.cache }
@@ -812,8 +826,8 @@ mod tests {
         let config = PrefixConfig { entries: 4, mark_slots: 0, keep_logits: true, min_tokens: 64 };
         let mut invalid = layout(1, false);
         invalid.rule = ReuseRule::EXACT;
-        assert!(V41Cache::new(Arenas { target: None, draft: None, slots: 0 }, config, None, invalid).is_err());
-        assert!(V41Cache::new(Arenas { target: None, draft: None, slots: 0 }, config, None, layout(1, false)).is_ok());
+        assert!(V41Cache::new(Arenas::empty(), config, None, invalid).is_err());
+        assert!(V41Cache::new(Arenas::empty(), config, None, layout(1, false)).is_ok());
     }
 
     /// The private prefix stream is safe by ownership (module docs): every function that queues

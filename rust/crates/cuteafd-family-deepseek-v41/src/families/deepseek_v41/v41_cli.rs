@@ -183,6 +183,9 @@ pub struct NativeServeArgs {
     pub decode_share: crate::shared::prefill_share::DecodeShareArgs,
 
     #[arg(long)] pub snapshot: PathBuf,
+    /// Checkpoint that supplies the Engram tables of an EXL3 `--snapshot`, which stores none; defaults to the
+    /// pinned official checkpoint in the same hub cache.
+    #[arg(long)] pub engram_snapshot: Option<PathBuf>,
     /// Public model id; defaults to the snapshot's Hugging Face id.
     #[arg(long)] pub model_id: Option<String>,
     #[arg(long, env = "CUTEAFD_NATIVE_LIB")] pub native_lib: PathBuf,

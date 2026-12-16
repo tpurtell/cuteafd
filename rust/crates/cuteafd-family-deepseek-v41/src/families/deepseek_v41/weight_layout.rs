@@ -30,10 +30,11 @@ pub fn probe_weights(library: &cuteafd_ffi::NativeLibrary, devices: &[i32],
 
 pub struct TargetArenas<'a> { arenas: Vec<(i32, DeviceWeightArena<'a>)> }
 impl<'a> TargetArenas<'a> {
-    pub fn new(library: &'a cuteafd_ffi::NativeLibrary, layout: TargetLayout) -> Result<Self> {
+    /// `head` is the mode `layout` was made for.
+    pub fn new(library: &'a cuteafd_ffi::NativeLibrary, layout: TargetLayout, head: Fp8Head) -> Result<Self> {
         let original = library.cuda_get_device()?;
         let count = layout.ranks.len();
-        let transient = TargetLayout::vocabulary_transient_bytes(Fp8Head::configured(), count)?;
+        let transient = TargetLayout::vocabulary_transient_bytes(head, count)?;
         // Check every rank before allocating any backing. The full final arena
         // coexists with conversion sources even before their views are filled.
         for (rank, layout) in layout.ranks.iter().enumerate() {
