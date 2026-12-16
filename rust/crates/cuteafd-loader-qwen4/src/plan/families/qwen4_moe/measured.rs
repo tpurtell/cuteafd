@@ -181,7 +181,7 @@ mod tests {
                             .is_some_and(|(rtx, sparks)| ["1", "2"].contains(&rtx) && sparks.parse::<usize>().is_ok_and(|n| n <= 8)),
                         SPECULATOR => ["dflash2", "mtp"].contains(value),
                         KV => GqaRowServingLayout::ALL.iter().chain(GqaRowServingLayout::BMS).any(|kv| kv.label() == *value),
-                        FITQ_PREFILL => value.parse::<fitq_prefill::Request>().is_ok(),
+                        FITQ_PREFILL => ["int8", "exact"].contains(value),
                         _ => false,
                     };
                     assert!(known, "{key}={value}");
