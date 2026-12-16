@@ -46,6 +46,15 @@ impl NativeLibrary {
             decode, destroy, _owner_thread: PhantomData })
     }
 }
+#[cfg(test)]
+impl<'a> V41Exl3Wire<'a> {
+    /// A decoder whose every launch returns 98, the status the sibling draft reducers inject.
+    pub(crate) fn failing_for_test(library: &'a NativeLibrary) -> Self {
+        unsafe extern "C" fn decode(_: *mut c_void, _: *const u8, _: u64, _: *mut u16, _: u64, _: u32, _: *mut c_void) -> i32 { 98 }
+        unsafe extern "C" fn destroy(_: *mut c_void) {}
+        Self { _library: library, context: NonNull::dangling(), decode, destroy, _owner_thread: PhantomData }
+    }
+}
 impl V41Exl3Wire<'_> {
     /// # Safety
     /// Input/output are distinct on the owning current device and must stay
@@ -55,7 +64,7 @@ impl V41Exl3Wire<'_> {
         ensure!((1..=4096).contains(&rows) && input.device_id == output.device_id, "invalid EXL3 wire extent/device");
         let status = (self.decode)(self.context.as_ptr(), input.ptr.cast(), input.bytes as u64,
             output.ptr.cast(), output.bytes as u64, rows as u32, stream);
-        self._library.status_to_result("EXL3 wire decoding", status)
+        crate::cuda_status_to_result("EXL3 wire decoding", status)
     }
 }
 impl Drop for V41Exl3Wire<'_> {

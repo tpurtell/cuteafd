@@ -1895,7 +1895,7 @@ impl V41Tp2ExpertReducer<'_> {
             "TP2 reduction buffers have incompatible device or extent");
         let status = unsafe { (self.reduce)(rank0.ptr.cast(), rank1.ptr.cast(), output.ptr.cast(),
             rows, u32::from(token_sums), stream) };
-        self._library.status_to_result("TP2 expert reduction", status)
+        crate::cuda_status_to_result("TP2 expert reduction", status)
     }
 }
 
@@ -1933,7 +1933,7 @@ impl V41LocalExpertReducer<'_> {
     pub unsafe fn finish(&self, routed: *const f32, shared: *const u16,
         output: *mut u16, rows: u32, token_sums: bool, stream: *mut c_void) -> Result<()> {
         let status = unsafe { (self.finish)(routed, shared, output, rows, u32::from(token_sums), stream) };
-        self._library.status_to_result("local expert reduction", status)
+        crate::cuda_status_to_result("local expert reduction", status)
     }
 }
 
@@ -1977,12 +1977,19 @@ mod draft_failure_tests {
         shared.with_launch_for_test(add);
         let (sums, out) = (CuteafdDeviceBuffer { bytes: 20480, ..b },
             CuteafdDeviceBuffer { ptr: 0x40000usize as *mut c_void, ..b });
+        let wire = crate::V41Exl3Wire::failing_for_test(&library);
         // SAFETY: as above.
-        unsafe {
-            crate::tests::assert_draft_native_failure(local.finish(b.ptr.cast(), b.ptr.cast(), b.ptr.cast(), 1, true,
-                std::ptr::null_mut()));
-            crate::tests::assert_draft_native_failure(tp2.reduce(sums, sums, b, 1, true, std::ptr::null_mut()));
-            crate::tests::assert_draft_native_failure(shared.launch(b, b, out, 5120, std::ptr::null_mut()));
+        for (result, context) in unsafe { [
+            (local.finish(b.ptr.cast(), b.ptr.cast(), b.ptr.cast(), 1, true, std::ptr::null_mut()), "local expert reduction"),
+            (tp2.reduce(sums, sums, b, 1, true, std::ptr::null_mut()), "TP2 expert reduction"),
+            (shared.launch(b, b, out, 5120, std::ptr::null_mut()), "shared TP2 addition"),
+            (wire.decode(b, out, 1, std::ptr::null_mut()), "EXL3 wire decoding"),
+        ] } {
+            // These return raw CUDA codes, without text in the native last error.
+            let error = result.unwrap_err();
+            let tagged = error.downcast_ref::<crate::NativeStatusError>().expect("draft launch must retain the native tag");
+            assert_eq!((tagged.status, tagged.detail.as_str()), (crate::CUTEAFD_STATUS_INTERNAL_ERROR,
+                format!("{context} failed with CUDA status 98").as_str()));
         }
         Ok(())
     }

@@ -35,7 +35,7 @@ impl Bf16Add<'_> {
         let status = unsafe {
             (self.launch)(a.ptr.cast(), b.ptr.cast(), output.ptr.cast(), count, stream)
         };
-        self._library.status_to_result("shared TP2 addition", status)
+        crate::cuda_status_to_result("shared TP2 addition", status)
     }
 
     /// Zero-waste `*live_rows_ptr` variant of [`Self::launch`].
