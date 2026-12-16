@@ -2,6 +2,7 @@
 //! states about them. A package without them runs the slices in turn.
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// `[K, N]` of one slice, whose row policy names the programs.
 pub const SLICE: [usize; 2] = [4096, 1024];
@@ -50,6 +51,22 @@ pub fn programs(manifest: &Value, bits: usize, codebook: &str, rungs: &[usize]) 
     Ok(Some(ranges))
 }
 
+/// The programs only `wo_a_programs` name in `core`, the `dense_trellis_k6` metadata. Every family's programs share that
+/// package and prefix: whoever reads them all has to know that no family but V4.1 launches these.
+pub fn only_v41(core: &Value) -> Result<BTreeSet<String>> {
+    let (mut own, mut shared) = (BTreeSet::new(), BTreeSet::new());
+    for policy in ["row_policies", "static_row_policies"].iter().filter_map(|key| core.get(key)?.as_array()).flatten() {
+        shared.extend(["native_input", "native_program", "output_program"].iter().filter_map(|key| policy[key].as_str()));
+        let Some(ranges) = policy.get("wo_a_programs") else { continue };
+        for range in ranges.as_array().context("wo_a row ranges")? {
+            for name in range["programs"].as_array().context("wo_a programs")? {
+                own.insert(name.as_str().context("wo_a program name")?);
+            }
+        }
+    }
+    Ok(own.difference(&shared).map(|name| format!("dense_trellis_k6_{name}")).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +97,24 @@ mod tests {
         for (bits, codebook) in [(4, "mul1"), (3, "mul1"), (6, "mul1"), (5, "mcg")] {
             assert_eq!(programs(&package(), bits, codebook, &RUNGS)?, None, "K{bits} {codebook}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_program_another_policy_names_too_is_not_only_v41s() -> Result<()> {
+        let mut package = package();
+        let names = |stems: &[&str]| stems.iter().map(|stem| format!("dense_trellis_k6_{stem}")).collect::<BTreeSet<_>>();
+        let core = package.pointer_mut("/families/dense_trellis_k6").unwrap();
+        assert_eq!(only_v41(core)?, names(&["narrow_k5", "rotate", "wide_k5"]));
+        core["row_policies"][0]["native_input"] = json!("rotate");
+        assert_eq!(only_v41(core)?, names(&["narrow_k5", "wide_k5"]));
+        for (path, value) in [("/row_policies/1/wo_a_programs", json!({})), ("/row_policies/1/wo_a_programs/0/programs", json!("narrow_k5")),
+            ("/row_policies/1/wo_a_programs/0/programs/0", json!(5))] {
+            let mut bad = core.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(only_v41(&bad).is_err(), "{path}");
+        }
+        assert!(only_v41(&Value::Null)?.is_empty());
         Ok(())
     }
 

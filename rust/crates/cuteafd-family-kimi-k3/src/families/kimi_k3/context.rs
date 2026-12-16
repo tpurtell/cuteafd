@@ -198,7 +198,9 @@ impl<'a> Programs<'a> {
             Ok(serde_json::json!({"name": name, "geometry": spec.geometry,
                 "scratch_bytes_at_capacity": spec.scratch}))
         }).collect::<Result<Vec<_>>>()?;
-        ContextLayout::from_manifest_for_config_rows(&serde_json::json!({"programs": entries}), format, extent, rows, banks, cfg, decode_rows)
+        let core = programs.family_metadata("dense_trellis_k6").ok();
+        ContextLayout::from_manifest_for_config_rows(&serde_json::json!({"families": {"dense_trellis_k6": core}, "programs": entries}),
+            format, extent, rows, banks, cfg, decode_rows)
     }
 }
 
