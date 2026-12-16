@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+pub mod companion;
 pub mod header_policy;
 pub mod identity;
 mod routed;
@@ -14,6 +15,7 @@ pub use unique::unique_map;
 pub use routed::Exlr8Codec;
 pub mod mc;
 pub mod view;
+pub use companion::{Companion, CompanionSource};
 pub use mc::CoreView;
 pub use view::{CheckpointView, SelectedConfig};
 
@@ -527,7 +529,8 @@ impl Checkpoint {
         // Group once instead of scanning the complete index for every shard.
         let mut shards = BTreeMap::<&String, BTreeSet<&str>>::new();
         for (name, shard) in &weight_map {
-            ensure!(!shard.is_empty() && Path::new(shard).components().all(|component|
+            let supplied = view.companion().and_then(|companion| companion.tensors().get(name)) == Some(shard);
+            ensure!(supplied || !shard.is_empty() && Path::new(shard).components().all(|component|
                 matches!(component, std::path::Component::Normal(_))),
                 "invalid checkpoint shard path {shard:?}");
             if needed(name) || native.contains(name.as_str()) { shards.entry(shard).or_default().insert(name); }

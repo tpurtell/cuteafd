@@ -1,5 +1,5 @@
 //! Generic family-parameterized expert catalog dispatch and draft filtering (Layer 1C).
-use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::read_official_v41_catalog, families::deepseek_v41::v41_catalog::MissingBundledDspark, families::deepseek_v41::v41_catalog::OfficialV41Catalog};
+use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::exl3::{is_v41_exl3, read_v41_exl3_catalog}, families::deepseek_v41::v41_catalog::read_official_v41_catalog, families::deepseek_v41::v41_catalog::MissingBundledDspark, families::deepseek_v41::v41_catalog::OfficialV41Catalog};
 use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
 use crate::{plan::family::Family, plan::spec::DraftOwnership, plan::spec::SpeculatorSpec, plan::Component};
 use anyhow::{ensure, Context, Result};
@@ -75,7 +75,10 @@ pub fn read_expert_catalog_with_families(
         }
     }
     if config.get("text_config").is_some() {
-        return read_official_v41_catalog(snapshot);
+        return match checkpoint.filter(|_| is_v41_exl3(config)) {
+            Some(checkpoint) => read_v41_exl3_catalog(checkpoint),
+            None => read_official_v41_catalog(snapshot),
+        };
     }
     for family in families {
         if !matches!(family.id(), "deepseek_v4" | "glm5" | "mimo_v2") {

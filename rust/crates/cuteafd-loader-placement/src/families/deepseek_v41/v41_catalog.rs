@@ -11,6 +11,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod exl3;
+pub use exl3::open_v41_catalog;
+
 thread_local! {
     static PROJECTION_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -82,6 +85,9 @@ pub struct OfficialV41Catalog {
     snapshot: PathBuf,
     tensors: Vec<V41Tensor>,
     exl3: Option<crate::V41Exl3Manifest>,
+    /// Dense matrices stored as EXL3 modules (V4.1: attention, shared experts, indexer, drafter,
+    /// head), by stem.
+    exl3_core: BTreeMap<String, crate::formats::trellis_core::CoreProjection>,
     exl3_arena_bytes: std::sync::Mutex<BTreeMap<(usize, usize), Vec<u64>>>,
     nvfp4: Option<crate::V41Nvfp4Contract>,
     fp8: Option<crate::formats::fp8_experts::Fp8ExpertTensors>,
@@ -131,7 +137,7 @@ impl OfficialV41Catalog {
     pub fn exlr8_transport_fixture(snapshot: &Path, experts: RoutedExpertShape) -> Self {
         Self { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::Exlr8,
             config: None, experts, snapshot: snapshot.into(), tensors: Vec::new(),
-            exl3: None, nvfp4: None, fp8: None }
+            exl3: None, exl3_core: Default::default(), nvfp4: None, fp8: None }
     }
 
     pub(super) fn has_indexed_tensor(&self, name: &str) -> bool {
@@ -170,7 +176,7 @@ impl OfficialV41Catalog {
             experts,
             snapshot: snapshot.to_path_buf(),
             tensors: Vec::new(),
-            exl3: None,
+            exl3: None, exl3_core: Default::default(),
             nvfp4: None,
             fp8: Some(fp8),
         }
@@ -186,7 +192,7 @@ impl OfficialV41Catalog {
             experts,
             snapshot: snapshot.to_path_buf(),
             tensors: Vec::new(),
-            exl3: None,
+            exl3: None, exl3_core: Default::default(),
             nvfp4: None,
             fp8: None,
         }
@@ -206,7 +212,7 @@ impl OfficialV41Catalog {
             experts,
             snapshot: view.snapshot().to_path_buf(),
             tensors: Vec::new(),
-            exl3: None,
+            exl3: None, exl3_core: Default::default(),
             nvfp4: None,
             fp8: None,
         }
@@ -222,7 +228,7 @@ impl OfficialV41Catalog {
             experts,
             snapshot: snapshot.to_path_buf(),
             tensors,
-            exl3: None,
+            exl3: None, exl3_core: Default::default(),
             nvfp4: None,
             fp8: None,
         }
@@ -244,7 +250,7 @@ impl OfficialV41Catalog {
             experts,
             snapshot,
             tensors,
-            exl3: Some(exl3),
+            exl3: Some(exl3), exl3_core: Default::default(),
             exl3_arena_bytes: Default::default(),
             nvfp4: None,
             fp8: None,
@@ -286,7 +292,9 @@ impl OfficialV41Catalog {
             manifest.projections.retain(|name, _| keep(name));
             manifest.experts.draft_stages = 0;
             manifest.experts.draft_experts = 0;
+            manifest.draft_decoder_tiers = None;
         }
+        self.exl3_core.retain(|stem, _| keep(&format!("{stem}.trellis")));
         self.experts.draft_stages = 0;
         self.experts.draft_experts = 0;
         if let Some(tensors) = &mut self.fp8 {
@@ -313,6 +321,11 @@ impl OfficialV41Catalog {
 
     pub fn exl3(&self) -> Option<&crate::V41Exl3Manifest> {
         self.exl3.as_ref()
+    }
+
+    /// The dense EXL3 modules of a V4.1 checkpoint quantized throughout; empty for every other one.
+    pub fn exl3_core(&self) -> &BTreeMap<String, crate::formats::trellis_core::CoreProjection> {
+        &self.exl3_core
     }
 
     /// Private catalog headers are immutable between explicit draft selections.
@@ -708,6 +721,28 @@ struct ExpectedTensor {
     bytes: u64,
 }
 
+fn raw_config(snapshot: &Path) -> Result<serde_json::Value> {
+    crate::families::deepseek_v41::v41_exl3::read_json(&snapshot.join("config.json"), 1024 * 1024)
+}
+
+/// Replace the two FP8 planes of each Engram table by its row-interleaved parts.
+fn strided_engram_tensors(expected: &mut BTreeMap<String, ExpectedTensor>, config: &OfficialV41Config) -> Result<()> {
+    for layer in &config.text().engram_layer_ids {
+        let prefix = format!("layers.{layer}.engram.embed");
+        let weight = expected.remove(&format!("{prefix}.weight")).context("missing engram weight")?;
+        let scale = expected.remove(&format!("{prefix}.scale")).context("missing engram scale")?;
+        let parts = config.engram_parts(*layer);
+        ensure!(parts.iter().map(|part| part.rows).sum::<usize>() == weight.shape[0]
+            && weight.bytes + scale.bytes == weight.shape[0] as u64 * 264, "invalid strided row count");
+        for part in parts {
+            expected.insert(part.tensor.clone(), ExpectedTensor {
+                dtype: DType::U8, shape: vec![part.rows, 264], bytes: part.rows as u64 * 264,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn expected_tensors() -> Result<BTreeMap<String, ExpectedTensor>> {
     let templates: Vec<Template> = serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-tensors.json"))?;
     let mut expected = BTreeMap::new();
@@ -792,19 +827,22 @@ pub fn v41_tensor_placement(name: &str) -> V41TensorPlacement {
     }
 }
 
+/// Any V4.1 checkpoint's full inventory, with the default Engram source where it stores no tables.
 pub fn read_official_v41_catalog(snapshot: &Path) -> Result<OfficialV41Catalog> {
-    read_official_v41_role_catalog(snapshot, "full catalog", |_| true)
+    open_v41_catalog(snapshot, None)
 }
 
 /// Official-format worker inventory, without opening coordinator-only shards.
 pub fn read_official_v41_spark_catalog(snapshot: &Path, rank: usize, world: usize) -> Result<OfficialV41Catalog> {
     ensure!(rank < world, "Spark rank {rank} outside TP{world}");
-    read_official_v41_role_catalog(snapshot, &format!("spark{rank} (TP{world})"),
-        |name| name.starts_with("layers.") && name.contains(".ffn.experts."))
+    let role = format!("spark{rank} (TP{world})");
+    if exl3::is_v41_exl3(&raw_config(snapshot)?) { return exl3::open_spark_catalog(snapshot, &role); }
+    read_official_v41_role_catalog(snapshot, &role, |name| name.starts_with("layers.") && name.contains(".ffn.experts."))
 }
 
 /// Official-format Engram-only header inventory, without opening expert or attention shards.
 pub fn read_official_v41_engram_catalog(snapshot: &Path) -> Result<OfficialV41Catalog> {
+    ensure!(!exl3::is_v41_exl3(&raw_config(snapshot)?), "{}", exl3::SPARK_ENGRAM_UNSUPPORTED);
     read_official_v41_role_catalog(snapshot, "engram", |name| name.contains(".engram.embed."))
 }
 
@@ -814,9 +852,8 @@ pub fn read_official_v41_engram_catalog(snapshot: &Path) -> Result<OfficialV41Ca
 /// coordinator-only Engram shards).
 pub fn read_official_v41_role_catalog(snapshot: &Path, role: &str, needed: impl Fn(&str) -> bool)
     -> Result<OfficialV41Catalog> {
-    let raw_config: serde_json::Value = crate::families::deepseek_v41::v41_exl3::read_json(&snapshot.join("config.json"), 1024 * 1024)?;
-    ensure!(raw_config["quantization_config"]["quant_method"] != "exl3",
-        "unsupported: EXL3 for DeepSeek V4/V4.1 Flash");
+    ensure!(raw_config(snapshot)?["quantization_config"]["quant_method"] != "exl3",
+        "{role}: an EXL3 checkpoint has no official-format inventory");
     let nvfp4 = crate::read_v41_nvfp4_contract(snapshot)?;
     let config = match &nvfp4 {
         Some(contract) => contract.config.clone(),
@@ -838,19 +875,7 @@ pub fn read_official_v41_role_catalog(snapshot: &Path, role: &str, needed: impl 
     let mut expected = expected_tensors()?;
     if config.strided_engram() {
         ensure!(nvfp4.is_none(), "strided FP8 engram requires native official quantization");
-        for layer in &config.text().engram_layer_ids {
-            let prefix = format!("layers.{layer}.engram.embed");
-            let weight = expected.remove(&format!("{prefix}.weight")).context("missing engram weight")?;
-            let scale = expected.remove(&format!("{prefix}.scale")).context("missing engram scale")?;
-            let parts = config.engram_parts(*layer);
-            ensure!(parts.iter().map(|part| part.rows).sum::<usize>() == weight.shape[0]
-                && weight.bytes + scale.bytes == weight.shape[0] as u64 * 264, "invalid strided row count");
-            for part in parts {
-                expected.insert(part.tensor.clone(), ExpectedTensor {
-                    dtype: DType::U8, shape: vec![part.rows, 264], bytes: part.rows as u64 * 264,
-                });
-            }
-        }
+        strided_engram_tensors(&mut expected, &config)?;
     }
     if let Some(contract) = &nvfp4 {
         // ModelOpt NVFP4 replaces the two native routed-expert tensors with a
@@ -966,7 +991,7 @@ pub fn read_official_v41_role_catalog(snapshot: &Path, role: &str, needed: impl 
         config: Some(config),
         snapshot: snapshot.to_path_buf(),
         tensors,
-        exl3: None,
+        exl3: None, exl3_core: Default::default(),
         nvfp4,
         fp8: None,
     })
@@ -1081,7 +1106,7 @@ pub fn fp8_catalog_with_checkpoint(
         experts: shape,
         snapshot: snapshot.to_path_buf(),
         tensors: coordinator,
-        exl3: None,
+        exl3: None, exl3_core: Default::default(),
         nvfp4: None,
         fp8: Some(fp8),
     })
@@ -1219,7 +1244,7 @@ pub fn deepseek_v4_exl3_catalog_input_with_role_checked(snapshot: &Path, weight_
         experts: manifest.experts,
         snapshot: snapshot.to_path_buf(),
         tensors,
-        exl3: Some(manifest),
+        exl3: Some(manifest), exl3_core: Default::default(),
         nvfp4: None,
         fp8: None,
     })
@@ -1349,7 +1374,7 @@ pub mod tests {
         let mut catalog = OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(),
             format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
             config: Some(config), experts: shape, snapshot: PathBuf::new(), tensors,
-            exl3: None, nvfp4: None, fp8: None };
+            exl3: None, exl3_core: Default::default(), nvfp4: None, fp8: None };
         catalog.validate_native_spark_layer(0).unwrap();
         for index in 0..catalog.tensors.len() {
             let valid = catalog.tensors[index].clone();
@@ -1418,7 +1443,7 @@ pub mod tests {
                 config: None, experts: RoutedExpertShape { layers: 8, first_layer: 0, experts: 2,
                     topk: 1, hidden, intermediate, draft_stages: 0, draft_experts: 0,
                     activation: cuteafd_core::ExpertActivation::SiluClamp10 },
-                snapshot: dir.path().into(), tensors, exl3: None, nvfp4: None, fp8: None };
+                snapshot: dir.path().into(), tensors, exl3: None, exl3_core: Default::default(), nvfp4: None, fp8: None };
             for world in 2..=8 { for layer in 0..world {
                 let mut reconstructed = originals.values().map(|bytes| vec![0u8; bytes.len()]).collect::<Vec<_>>();
                 let mut coverage = vec![0u8; intermediate / 32];
@@ -1661,7 +1686,7 @@ pub mod tests {
         let mut catalog = OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(),
             format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
             config: None, experts: manifest.experts, snapshot: PathBuf::new(), tensors: Vec::new(),
-            exl3: Some(manifest), nvfp4: None, fp8: None };
+            exl3: Some(manifest), exl3_core: Default::default(), nvfp4: None, fp8: None };
         for world in [1, 2, 4, 6] {
             let expected = (0..world).map(|rank| {
                 let plan = catalog.exl3().unwrap().balanced_residency(crate::V41Exl3Layer::Backbone(0), world, rank)?;
@@ -1719,7 +1744,7 @@ pub mod tests {
         let mut catalog = OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
             config: Some(official_config()),
             experts: crate::families::deepseek_v41::v41_catalog::v41_routed_shape(&official_config()),
-            exl3: None,
+            exl3: None, exl3_core: Default::default(),
             nvfp4: None,
             fp8: None,
             snapshot: dir.path().into(),
@@ -1870,7 +1895,7 @@ pub mod tests {
         let catalog = OfficialV41Catalog { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
             config: Some(official_config()),
             experts: crate::families::deepseek_v41::v41_catalog::v41_routed_shape(&official_config()),
-            exl3: None,
+            exl3: None, exl3_core: Default::default(),
             nvfp4: None,
             fp8: None,
             snapshot: dir.path().into(),

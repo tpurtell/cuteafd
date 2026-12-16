@@ -86,6 +86,12 @@ impl OfficialV41Config {
 
     pub fn strided_engram(&self) -> bool { self.1.is_some() }
 
+    /// This configuration with the Engram table storage of `source`.
+    pub fn with_engram_of(mut self, source: &Self) -> Self {
+        self.1 = source.1.clone();
+        self
+    }
+
     pub fn engram_parts(&self, layer: usize) -> &[EngramPart] {
         self.1.as_ref().and_then(|storage| storage.parts.get(&layer.to_string()))
             .map(Vec::as_slice).unwrap_or(&[])

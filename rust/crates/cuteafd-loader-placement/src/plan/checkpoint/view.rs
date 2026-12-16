@@ -32,6 +32,7 @@ pub struct CheckpointView {
     reply_ref: Option<Arc<ReplyRef>>,
     /// The package's FITQ `codes.json` (the units of its Q codes), bound into the fingerprint.
     fitq_codes: Option<Arc<Vec<u8>>>,
+    companion: Option<Arc<super::Companion>>,
     pub(super) classification_headers: Arc<Vec<super::CheckpointTensor>>,
 }
 
@@ -289,8 +290,31 @@ impl CheckpointView {
         Ok(Self { snapshot: snapshot.into(), hybrid_codec, exlr8_v4_manifest, pmul1x: Arc::default(), dense_checksums: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
             quant_names, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
-            reply_ref, metadata_digests, fitq_codes, classification_headers: Arc::default() })
+            reply_ref, metadata_digests, fitq_codes, companion: None, classification_headers: Arc::default() })
     }
+
+    /// Take `companion`'s tensors into the inventory in place of this checkpoint's own `replaced`
+    /// ones. The fingerprint then names both sources.
+    pub fn with_companion(mut self, companion: super::Companion, replaced: impl Fn(&str) -> bool) -> Result<Self> {
+        ensure!(self.companion.is_none(), "a checkpoint view takes one companion");
+        let mut weights = self.weight_map.as_deref().context("a companion needs an indexed checkpoint")?.clone();
+        weights.retain(|name, _| !replaced(name));
+        for (name, shard) in companion.tensors() {
+            ensure!(weights.insert(name.clone(), shard.clone()).is_none(),
+                "{name} is in both the checkpoint and its companion {}", companion.label());
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"cuteafd-core-view-companion-v1\0");
+        hash.update(&self.fingerprint);
+        hash.update(companion.digest());
+        self.fingerprint = format!("{:x}", hash.finalize());
+        self.weight_map = Some(Arc::new(weights));
+        self.companion = Some(Arc::new(companion));
+        Ok(self)
+    }
+
+    /// The second checkpoint this view's inventory also draws on.
+    pub fn companion(&self) -> Option<&super::Companion> { self.companion.as_deref() }
 
     pub fn hybrid_codec(&self) -> Option<super::Exlr8Codec> { self.hybrid_codec }
 
@@ -465,6 +489,7 @@ mod tests {
             exl3_codebook: None,
             reply_ref: None,
             fitq_codes: None,
+            companion: None,
             classification_headers: Arc::default(),
         };
         let lock = view.dense_checksums.clone();

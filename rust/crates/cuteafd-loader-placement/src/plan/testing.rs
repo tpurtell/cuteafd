@@ -186,10 +186,10 @@ pub fn exl3(name: &str, n: usize, k: usize, bits: usize) -> Vec<Tensor> {
     ]
 }
 
-/// A complete EXL3 MUL1 projection `[n, k]` at `bits`.
+/// A complete EXL3 MUL1 projection `[n, k]` at the width key `bits`.
 pub fn exl3_mul1(name: &str, n: usize, k: usize, bits: usize) -> Vec<Tensor> {
     vec![
-        t(format!("{name}.trellis"), "I16", &[k / 16, n / 16, 16 * bits]),
+        t(format!("{name}.trellis"), "I16", &[k / 16, n / 16, cuteafd_loader_io::formats::exl3_storage::trellis_width(bits)]),
         t(format!("{name}.suh"), "F16", &[k]),
         t(format!("{name}.svh"), "F16", &[n]),
         t(format!("{name}.mul1"), "I32", &[]),
@@ -666,6 +666,144 @@ pub fn write_v41_exl3_snapshot(dir: &Path, bits: usize) {
     write_v41_snapshot_format(dir, false, Some(bits));
 }
 
+/// Routed-expert width keys of a V4.1 checkpoint quantized to EXL3 throughout, after the two
+/// published DeepSeek-V4.1-Flash-1214 ones; attention and shared experts are K5 in the target,
+/// the drafter's own width in the drafter, the head K6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V41Exl3Quant { pub name: &'static str, pub backbone: fn(usize) -> usize, pub draft: usize }
+/// Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw.
+pub const V41_EXL3_MIN: V41Exl3Quant = V41Exl3Quant { name: "min",
+    backbone: |layer| if (18..=25).contains(&layer) { 25 } else { 3 }, draft: 4 };
+/// Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000.
+pub const V41_EXL3_MAX: V41Exl3Quant = V41Exl3Quant { name: "max", backbone: |_| 25, draft: 3 };
+
+fn official_v41_tensors() -> Vec<Tensor> {
+    let templates: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../cuteafd-loader/src/families/deepseek_v41/official-v41-tensors.json")).unwrap();
+    templates.iter().flat_map(|template| {
+        let mut names = vec![template["pattern"].as_str().unwrap().to_owned()];
+        for axis in template["axes"].as_array().unwrap() {
+            names = names.into_iter().flat_map(|name| axis.as_array().unwrap().iter()
+                .map(move |i| name.replacen("{}", &i.to_string(), 1))).collect();
+        }
+        let dtype = ["BF16", "F32", "I8", "F8_E4M3", "F8_E8M0"].into_iter()
+            .find(|dtype| template["dtype"] == *dtype).expect("official dtype");
+        let shape = template["shape"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap() as usize).collect::<Vec<_>>();
+        names.into_iter().map(move |name| (name, dtype, shape.clone()))
+    }).collect()
+}
+
+/// The stored tensors of `quant`, in the published names, dtypes and shapes.
+pub fn v41_exl3_tensors(quant: V41Exl3Quant) -> Vec<Tensor> {
+    let mut out = Vec::new();
+    for (name, dtype, shape) in official_v41_tensors() {
+        if name.contains(".engram.embed.") || name.ends_with(".scale") || name.starts_with("mtp.") && name.ends_with(".bias_vl") {
+            continue;
+        }
+        let layer = name.split('.').nth(1).and_then(|layer| layer.parse::<usize>().ok());
+        let draft = name.starts_with("mtp.");
+        let stem = name.strip_suffix(".weight").unwrap_or(&name);
+        if name.contains(".ffn.experts.") {
+            let (n, k) = if stem.ends_with(".w2") { (5120, 2304) } else { (2304, 5120) };
+            out.extend(exl3_mul1(stem, n, k, if draft { quant.draft } else { (quant.backbone)(layer.unwrap()) }));
+        } else if name == "head.weight" || dtype == "F8_E4M3" && !name.contains(".engram.") {
+            let bits = if draft { quant.draft } else if name == "head.weight" || name.contains(".indexer.") { 6 } else { 5 };
+            if stem.ends_with(".wo_a") {
+                for group in 0..8 { out.extend(exl3_mul1(&format!("{stem}.slice.{group}"), shape[0] / 8, shape[1], bits)); }
+            } else { out.extend(exl3_mul1(stem, shape[0], shape[1], bits)); }
+        } else {
+            let half = name.contains(".engram.wkv.") || name.contains(".ffn.gate.") && !name.ends_with("_vl")
+                || name.contains(".attn.compressor.w") || name.contains(".attn.indexer.w")
+                || name.contains(".confidence_head.") || name.contains(".markov_head.head.");
+            let stored = name.replace(".markov_head.embed.", ".markov_head.markov_w1.")
+                .replace(".markov_head.head.", ".markov_head.markov_w2.");
+            if name.ends_with(".attn.compressor.norm.weight") {
+                let ratio = if layer == Some(20) { 1 } else { 2 };
+                out.push(t(name.replace(".norm.weight", ".ape"), "F32", &[ratio, 512]));
+            }
+            out.push((stored, if half { "F16" } else { dtype }, shape));
+        }
+    }
+    out
+}
+
+pub fn v41_exl3_shard(name: &str) -> String {
+    let shard = name.strip_prefix("layers.").map_or(40, |rest| rest.split('.').next().unwrap().parse::<usize>().unwrap());
+    format!("model-{:05}-of-00041.safetensors", shard + 1)
+}
+
+pub fn v41_exl3_config(quant: V41Exl3Quant) -> Value {
+    let mut config: Value = serde_json::from_str(include_str!(
+        "../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json")).unwrap();
+    let original = config["quantization_config"].take();
+    config["quantization_config"] = json!({"quant_method": "exl3", "version": "1.7.1", "head_bits": 6,
+        "calibration": {"rows": 250, "cols": 2048}, "out_scales": "auto", "codebook": "mul1",
+        "original_quantization_config": original, "mtp_bits": quant.draft,
+        "avg_bits": if quant.draft == 4 { 2.92 } else { 2.53 }});
+    config
+}
+
+fn write_sharded(dir: &Path, config: &Value, shards: &std::collections::BTreeMap<String, Vec<Tensor>>) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("config.json"), serde_json::to_vec(config).unwrap()).unwrap();
+    let mut weight_map = serde_json::Map::new();
+    for (shard, tensors) in shards {
+        for (name, ..) in tensors { weight_map.insert(name.clone(), json!(shard)); }
+        write_safetensors(&dir.join(shard), tensors);
+    }
+    fs::write(dir.join("model.safetensors.index.json"), serde_json::to_vec(&json!({"weight_map": weight_map})).unwrap()).unwrap();
+}
+
+/// The published `quantization_config.json`: every EXL3 module of the checkpoint, the drafter's included.
+fn v41_exl3_module_map(config: &Value, shards: &std::collections::BTreeMap<String, Vec<Tensor>>) -> Value {
+    use cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5;
+    let mut modules = Vec::new();
+    for (name, _, shape) in shards.values().flatten() {
+        let Some(stem) = name.strip_suffix(".trellis") else { continue };
+        let bits = if shape[2] == 40 { EXL3_K2P5 } else { shape[2] / 16 };
+        modules.push((stem.to_owned(), bits, shape[0] * 16, shape[1] * 16));
+    }
+    let mut compact = config["quantization_config"].clone();
+    let average = compact.as_object_mut().unwrap().remove("avg_bits").unwrap();
+    compact["bits"] = average;
+    exl3_manifest(&compact, &modules)
+}
+
+/// `quant`'s snapshot: one shard per target layer, then everything else.
+pub fn write_v41_full_exl3_snapshot(dir: &Path, quant: V41Exl3Quant) {
+    header_templates::snapshot_with_source(dir, &format!("v41-full-exl3-{}", quant.name), include_bytes!("testing.rs"), |root| {
+        let mut shards = std::collections::BTreeMap::<String, Vec<Tensor>>::new();
+        for tensor in v41_exl3_tensors(quant) {
+            shards.entry(v41_exl3_shard(&tensor.0)).or_default().push(tensor);
+        }
+        let config = v41_exl3_config(quant);
+        write_sharded(root, &config, &shards);
+        fs::write(root.join("quantization_config.json"), serde_json::to_vec(&v41_exl3_module_map(&config, &shards)).unwrap()).unwrap();
+    });
+}
+
+/// The official checkpoint's Engram shards (47 and 48), all an Engram source needs on disk.
+pub fn write_v41_engram_source(dir: &Path) {
+    let config: Value = serde_json::from_str(include_str!(
+        "../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json")).unwrap();
+    let mut shards = std::collections::BTreeMap::<String, Vec<Tensor>>::new();
+    for tensor in official_v41_tensors().into_iter().filter(|(name, ..)| name.contains(".engram.")) {
+        let shard = if tensor.0.starts_with("layers.1.") { 47 } else { 48 };
+        shards.entry(format!("model-{shard:05}-of-00048.safetensors")).or_default().push(tensor);
+    }
+    write_sharded(dir, &config, &shards);
+}
+
+/// A hub cache holding `quant` and the pinned Engram source; returns `quant`'s snapshot.
+pub fn write_v41_exl3_hub(home: &Path, quant: V41Exl3Quant) -> std::path::PathBuf {
+    use cuteafd_core::launch_settings::{V41_ENGRAM, V41_ENGRAM_REVISION};
+    let source = home.join("hub").join(format!("models--{}", V41_ENGRAM.replace('/', "--"))).join("snapshots").join(V41_ENGRAM_REVISION);
+    write_v41_engram_source(&source);
+    let snapshot = home.join("hub/models--fixture--v41-exl3").join("snapshots").join(quant.name);
+    write_v41_full_exl3_snapshot(&snapshot, quant);
+    snapshot
+}
+
 /// Manifest-only native segment inventory for synthetic planner snapshots.
 pub fn native_segment_programs() -> Vec<Value> {
     let mut segment_programs = Vec::new();
@@ -742,6 +880,73 @@ pub fn write_v41_workspaces(dir: &Path) -> std::path::PathBuf {
     })).unwrap()).unwrap();
     programs
 }
+
+/// The dense programs the V4.1 EXL3 export ships (`V41_SHAPES` of export_b12x_dense_trellis_k6_aot.py):
+/// `(input, output, sharded side)` with the width keys each is exported at. Listed, not derived from the
+/// planner's layouts, so a geometry the planner asks for by mistake is missing here.
+const V41_DENSE_TRELLIS: &[(&[usize], &[(usize, usize, usize)])] = &[
+    (&[6], &[(5120, 129280, 1), (5120, 64640, 1), (1280, 4096, 1)]),
+    (&[5, 4, 3], &[(5120, 1280, 1), (5120, 512, 1), (1280, 32768, 1), (4096, 1024, 1), (8192, 5120, 1),
+        (5120, 2304, 1), (2304, 5120, 1)]),
+    // The target's shared experts in halves on two RTX; the drafter's main projection.
+    (&[5], &[(5120, 1152, 1), (1152, 5120, 2)]),
+    (&[4, 3], &[(15360, 5120, 1)]),
+];
+
+/// Synthetic EXL3 packages beside [`write_v41_workspaces`]' manifest: the exported dense program list, and
+/// the routed `packages` (name, experts, top-k) for one and two RTX. Buffer extents follow the MUL1
+/// exporter's shapes; they stand in for packages no export has built yet.
+pub fn write_v41_exl3_packages(programs: &Path, packages: &[(&str, usize, usize)]) {
+    let mut manifest: Value = serde_json::from_slice(&fs::read(programs).unwrap()).unwrap();
+    let chains = V41_DENSE_TRELLIS.iter().flat_map(|(widths, shapes)| widths.iter()
+        .flat_map(move |&bits| shapes.iter().map(move |&(k, n, side)| (([n, k], side, bits, "mul1"), matches!(n, 129280 | 64640)))));
+    let (mut policies, mut entries) = (Vec::new(), std::collections::BTreeMap::new());
+    let scalars = |count: usize| (0..count).map(|_| json!({"type": "int32"})).collect::<Vec<_>>();
+    let pointers = |names: &[&str]| names.iter().map(|name| json!({"name": name})).collect::<Vec<_>>();
+    for (([n, k], side, bits, book), head) in chains {
+        let dtype = if head { "f32" } else { "bf16" };
+        let (input, core, output) = (format!("trellis_input_k{k}_bf16"), format!("trellis_k{k}_n{n}_s{side}_{book}_k{bits}"),
+            format!("trellis_output_n{n}_{dtype}"));
+        policies.push(json!({"shape": core, "input_features": k, "output_features": n, "sharded_side": side, "bits": bits,
+            "codebook": book, "native_program": core, "native_input": input, "output_program": output}));
+        entries.insert(input, json!({"scalars": scalars(2), "pointers": pointers(&["input", "suh", "rotated", "input_block_scales"]),
+            "geometry": {"features": k, "input_dtype": "bf16", "max_rows": 4096}, "scratch_bytes_at_capacity": {}}));
+        entries.insert(output, json!({"scalars": scalars(2), "pointers": pointers(&["input", "svh", "output"]),
+            "geometry": {"features": n, "output_dtype": dtype, "max_rows": 4096}, "scratch_bytes_at_capacity": {}}));
+        entries.insert(core, json!({"scalars": scalars(3),
+            "pointers": pointers(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"]),
+            "geometry": {"abi_version": 1, "input_features": k, "output_features": n, "bits": bits, "codebook": book,
+                "sharded_side": side, "rotation_count": 1, "max_rows": 4096, "split_k_blocks": 8, "splits": k.div_ceil(1024),
+                "ctas_per_sm": 4},
+            "scratch_bytes_at_capacity": {"partial": 4096 * k.div_ceil(1024) * n * 4}}));
+    }
+    manifest["families"]["dense_trellis_k6"] = json!({"abi_version": 1, "row_policies": policies});
+    let list = manifest["programs"].as_array_mut().unwrap();
+    for (name, mut entry) in entries {
+        entry["name"] = json!(format!("dense_trellis_k6_{name}"));
+        entry["capacity_rows"] = json!(4096);
+        list.push(entry);
+    }
+    fs::write(programs, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    for &(package, experts, top_k) in packages {
+        for (world, capacity) in [1, 2].into_iter().flat_map(|world| cuteafd_core::EXL3_CAPACITIES.map(|c| (world, c as usize))) {
+            let (routes, width) = (capacity * top_k, 2304 / world);
+            let mut buffers = serde_json::Map::new();
+            for (name, dtype, bytes) in [("rotation_gate", "f16", routes * 5120 * 2), ("rotation_up", "f16", routes * 5120 * 2),
+                ("fc1", "f16", routes * width * 4), ("activated", "f16", routes * width * 2), ("output", "f32", capacity * 5120 * 4),
+                ("fc1_scratch", "f32", routes.min(1024) * 48128), ("fc2_scratch", "f32", routes.min(1024) * 48128)] {
+                buffers.insert(name.into(), json!({"allocation": name, "dtype": dtype, "bytes": bytes, "zero_on_create": false}));
+            }
+            let dir = programs.parent().unwrap().join(format!("exl3/{package}/rtx-tp{world}/m{capacity}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&json!({"codebook": "mul1", "capacity": capacity, "hidden": 5120,
+                "experts": experts, "intermediate": width, "top_k": top_k, "trellis_lut": {"bytes": 32}, "buffers": buffers})).unwrap()).unwrap();
+        }
+    }
+}
+
+/// The routed packages [`V41_EXL3_MIN`] and [`V41_EXL3_MAX`] run: target and drafter.
+pub const V41_EXL3_PACKAGES: [(&str, usize, usize); 2] = [("exl3-v41-k2p53-mul1", 384, 6), ("exl3-v41_dspark-k34-mul1", 128, 3)];
 
 fn write_v41_snapshot_format(dir: &Path, nvfp4: bool, exl3_bits: Option<usize>) {
     let key = format!("v41-headers-v1-{nvfp4}-{exl3_bits:?}");
