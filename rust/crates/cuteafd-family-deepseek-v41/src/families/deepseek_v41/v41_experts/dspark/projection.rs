@@ -153,6 +153,10 @@ impl<'library> DsparkWeights<'library> {
     unsafe fn projection_input(
         &self, kind: ProjectionKind, capacity: u32, external: Option<CuteafdDeviceBuffer>, budget: usize,
     ) -> Result<DsparkProjection<'_, 'library>> {
+        if let Some(trellis) = &self.trellis {
+            // SAFETY: the caller's contract for `external` is the trellis owner's.
+            return unsafe { DsparkProjection::new_trellis(self, trellis, kind, capacity, external, budget) };
+        }
         let library = self.library;
         ensure!(
             (if external.is_some() { DsparkProjection::external_input_bytes(library, kind, capacity)? }

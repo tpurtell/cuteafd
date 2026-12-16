@@ -66,6 +66,7 @@ impl<'library> DsparkWeights<'library> {
         capacity: u32,
         budget: usize,
     ) -> Result<DsparkSharedFfn<'_, 'library>> {
+        if let Some(trellis) = &self.trellis { return DsparkSharedFfn::new_trellis(self, trellis, stage, capacity, budget); }
         ensure!(stage < 3, "invalid shared FFN stage");
         Ok(DsparkSharedFfn {
             weights: self,

@@ -37,6 +37,11 @@ pub struct BackboneLaneWeights<'a> {
     split_output_b: bool,
 }
 impl<'a> BackboneLaneWeights<'a> {
+    /// Every layer's router writes the rows that experts of `format` read.
+    pub fn check_expert_rows(&self, format: crate::families::deepseek_v41::v41_experts::ExpertFormat) -> Result<()> {
+        self.layers.iter().try_for_each(|layer|
+            crate::families::deepseek_v41::v41_experts::check_router_rows(layer.router.request_nvfp4(), format.is_nvfp4()))
+    }
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
         for layer in &self.layers {
             layer.hc.inventory(inventory)?;

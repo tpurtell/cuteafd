@@ -165,8 +165,8 @@ impl<'w, 'a> DraftRuntime<'w, 'a> {
             DsparkWindow::device_bytes(requests as usize, capacity)?);
         let shared_bytes = weights.draft_bytes(lane_requests)?;
         let lane_bytes = weights.draft_bytes(lane_requests)?;
-        let mut mains = vec![weights.main_context(capacity, DsparkMainContext::device_bytes(lib, capacity)?)?];
-        if lane_count > 1 { mains.push(weights.main_context(decode_rows, DsparkMainContext::device_bytes(lib, decode_rows)?)?); }
+        let mut mains = vec![weights.main_context(capacity, weights.shape().main_context_bytes(capacity)?)?];
+        if lane_count > 1 { mains.push(weights.main_context(decode_rows, weights.shape().main_context_bytes(decode_rows)?)?); }
         let chains = (0..lane_count).map(|_| weights.draft(table, head, lane_requests, lane_bytes))
             .collect::<Result<Vec<_>>>()?;
         tracing::info!(lanes=lane_count, lane_requests, draft_width=weights.draft_width(), shared_workspace_bytes=shared_bytes,

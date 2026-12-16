@@ -38,6 +38,7 @@ impl<'library> DsparkWeights<'library> {
         capacity: u32,
         budget: usize,
     ) -> Result<DsparkMainContext<'_, 'library>> {
+        if let Some(trellis) = &self.trellis { return DsparkMainContext::new_trellis(self, trellis, capacity, budget); }
         let library = self.library;
         ensure!(
             DsparkMainContext::device_bytes(library, capacity)? <= budget,

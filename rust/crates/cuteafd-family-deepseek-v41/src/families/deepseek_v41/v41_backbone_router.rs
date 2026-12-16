@@ -144,6 +144,8 @@ fn request_hidden_format(nvfp4: bool) -> (cuteafd_transport::ExpertV2Dtype, usiz
     }
 }
 impl<'a> BackboneRouterWeights<'a> {
+    /// Whether the router sends its experts BF16 rows (NVFP4) instead of FP8 K32 rows.
+    pub fn request_nvfp4(&self) -> bool { self.nvfp4 }
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
         self.tensors.inventory(inventory)
     }

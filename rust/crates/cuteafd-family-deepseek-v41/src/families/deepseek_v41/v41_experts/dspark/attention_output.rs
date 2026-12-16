@@ -50,6 +50,7 @@ impl<'library> DsparkWeights<'library> {
         capacity: u32,
         budget: usize,
     ) -> Result<DsparkAttentionOutput<'_, 'library>> {
+        if let Some(trellis) = &self.trellis { return DsparkAttentionOutput::new_trellis(self, trellis, stage, capacity, budget); }
         ensure!(stage < 3, "invalid dSpark attention output stage");
         let library = self.library;
         ensure!(

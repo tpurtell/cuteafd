@@ -57,7 +57,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let slots = prefill_shape.waves;
     memory_checkpoint("before native preload")?;
     let inventory = crate::shared::inventory::RuntimeInventory::measure(&lib,&[0,1], crate::shared::inventory::InventoryPhase::PreWeight, |gpu| {
-        admission::preload(&lib,capacity,2,catalog.nvfp4().is_some())?;
+        admission::preload(&lib,capacity,2,format)?;
         Ok(())
     })?;
     memory_checkpoint("after native preload")?;
@@ -87,7 +87,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let target_arenas = crate::families::deepseek_v41::weight_layout::TargetArenas::new(&lib,
         crate::families::deepseek_v41::weight_layout::target_layout(&catalog, Some(map),
             embedding == crate::shared::memory::EmbedPlacement::Gpu,
-            crate::families::deepseek_v41::v41_tensors::fp8_head(),
+            crate::families::deepseek_v41::v41_tensors::head_mode(&catalog),
             args.tp2_query_projection, args.tp2_output_projection)?)?;
     ensure!(
         !super::super::v41_trellis_core::has_exl3_core(&catalog)
@@ -98,6 +98,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let recorder = crate::shared::experts::rtx::dense::Recorder::start(pushing)?;
     let weights = BackboneLaneWeights::load_in_with_programs(&lib, &catalog, 16 << 20, Some(map),
         args.tp2_query_projection, args.tp2_output_projection, Some(&target_arenas), programs.as_ref())?;
+    weights.check_expert_rows(format)?;
     let query_shards=if args.tp2_query_projection {
         use crate::families::deepseek_v41::v41_projection_tp2::{Kind,Weights};
         Some([0usize,1].map(|rank| (0..40).map(|layer|
@@ -339,7 +340,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // Plan == runtime (WP6), unless the experimental TP2 attention/projections
     // replace or add owners the planner does not model.
     if !(args.tp2_attention || args.tp2_query_projection || args.tp2_output_projection) {
-        admission::verify_target_charges(&lib, &args.native_lib, &[0, 1], decode_rows, lanes, reserve as u64, capacity,
+        admission::verify_target_charges(&lib, &catalog, &args.native_lib, &[0, 1], decode_rows, lanes, reserve as u64, capacity,
             slots, args.concurrency)?;
     }
     pass.install_attention_plan(attention_plan)?;
@@ -376,8 +377,12 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // minimum routed weights, KV and setup headroom before filling extra layers.
     // TP2 FFN arenas per GPU: the prefill slots' one shared arena (planes at
     // the reserve, scratch at the unit) and each decode lane's own.
+    // Routed EXL3 experts run their own package and always load through the mount (#887).
+    let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
+        lib.artifact_root(), &catalog, 2)).transpose()?;
     let ffn_bytes = |rows: u32, unit: u32| -> Result<usize> { match format {
-        crate::families::deepseek_v41::v41_experts::ExpertFormat::Exl3 => unreachable!("Flash EXL3 refused by the loader"),
+        crate::families::deepseek_v41::v41_experts::ExpertFormat::Exl3 => tp2_ffn::Storage::exl3_storage_bytes(&lib, &catalog,
+            exl3.as_deref().context("EXL3 package")?, rows, unit),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Nvfp4 => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, true),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Native => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, false),
     } };
@@ -398,17 +403,17 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         ensure!(cuteafd_loader_plan::placement::draft::home(&pool.placement) == Some(1), "V4.1 dSpark must be placed beside the decoder head");
     }
     let recorder = crate::shared::experts::rtx::dense::Recorder::start(records.is_some())?;
-    let prepared_draft = if args.dspark && args.tp2_dspark_experts && records.is_some() {
+    let prepared_draft = if args.dspark && args.tp2_dspark_experts && records.is_some() && exl3.is_none() {
         Some(devices[1].own(|| crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::prepare_serving_tp2(
             &lib, &catalog, args.concurrency, lanes, [draft_budgets(0), draft_budgets(1)], 16 << 20, draft_width))?)
     } else { None };
     let draft_expert_bytes = prepared_draft.as_ref().map_or(0, |draft| draft.expert_resident_bytes());
     let mut draft_weights = if args.dspark && prepared_draft.is_none() {
         Some(if args.tp2_dspark_experts {
-            devices[1].own(||crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::load_serving_tp2(&lib,&catalog,
-                capacity,args.concurrency,lanes,[draft_budgets(0),draft_budgets(1)],16<<20,draft_width))?
-        } else {devices[1].own(|| crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::load_serving_with_width(&lib, &catalog,
-            capacity, args.concurrency, lanes, draft_budgets(1), 16 << 20, draft_width))?})
+            devices[1].own(||crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::load_serving_tp2_with_programs(&lib,&catalog,
+                capacity,args.concurrency,lanes,[draft_budgets(0),draft_budgets(1)],16<<20,draft_width,programs.as_ref()))?
+        } else {devices[1].own(|| crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::load_serving_with_programs(&lib, &catalog,
+            capacity, args.concurrency, lanes, draft_budgets(1), 16 << 20, draft_width, programs.as_ref()))?})
     } else { None };
     if let (Some(records), Some(recorder)) = (records.as_mut(), recorder) { records.extend(recorder.finish()); }
     memory_checkpoint("draft weights")?;
@@ -439,7 +444,9 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             "V4.1 Spark admission did not select required push"
         );
         let records = records.as_ref().context("V4.1 required dense push records")?;
-        super::coordinator_push::plan(&args.snapshot, &catalog, devices, records, expert_layers, rank_budgets, draft_expert_bytes,
+        // The coordinator's push group carries native experts only.
+        super::coordinator_push::plan(&args.snapshot, &catalog, devices, records,
+            if exl3.is_some() { 0 } else { expert_layers }, rank_budgets, draft_expert_bytes,
             expert_world)
     })?;
     let (coordinator, ranks) = match coordinator {
@@ -465,6 +472,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         Some(weights.map(crate::shared::experts::rtx::push::PushedExperts::Native))
     } else { pushed };
     let routed = match pushed {
+        _ if exl3.is_some() => tp2_ffn::load_exl3_routed_weights(devices, &catalog, exl3.as_deref().context("EXL3 package")?,
+            expert_layers, capacity, rank_budgets)?,
         Some(pushed) if expert_layers > 0 => {
             let [left, right] = pushed;
             tp2_ffn::pushed_routed_weights(devices, &catalog, expert_layers, capacity, rank_budgets,

@@ -387,6 +387,13 @@ pub fn fp8_head() -> Fp8Head {
     *HEAD_MODE.get_or_init(|| publish_head(Fp8Head::configured()))
 }
 
+/// The mode `catalog`'s vocabulary runs in: an EXL3 head as stored, else the configured copy.
+pub fn head_mode(catalog: &OfficialV41Catalog) -> Fp8Head {
+    if !catalog.exl3_core().contains_key("head") { return fp8_head(); }
+    cuteafd_bench::context::set_resolved("v41-fp8-head", Fp8Head::Exl3.setting());
+    Fp8Head::Exl3
+}
+
 #[cfg(test)]
 pub fn use_golden_fp8_head() -> Result<()> {
     // The pinned operand inventory and its load budgets describe the all-FP8 head.
