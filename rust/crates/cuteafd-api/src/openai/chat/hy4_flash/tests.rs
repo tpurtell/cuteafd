@@ -155,12 +155,8 @@ fn hy4_from_snapshot_resolves_all_eight_tool_tokens_and_fails_closed_when_missin
     let dir = tempfile::tempdir().unwrap();
     write_snapshot(dir.path(), None);
     let enc = Hy4Encoding::from_snapshot(dir.path()).unwrap();
-    assert_eq!(enc.tokens().tool_calls, [200_035, 200_036]);
-    assert_eq!(enc.tokens().tool_call, [200_033, 200_034]);
-    assert_eq!(enc.tokens().arg_key, [200_040, 200_041]);
-    assert_eq!(enc.tokens().arg_value, [200_042, 200_043]);
     assert_eq!(
-        enc.tokens().tool_tokens(),
+        enc.tokens().tools,
         super::Hy4ToolTokens {
             tool_calls: [200_035, 200_036],
             tool_call: [200_033, 200_034],

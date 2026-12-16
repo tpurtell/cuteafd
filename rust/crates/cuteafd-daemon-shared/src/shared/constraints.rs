@@ -629,8 +629,10 @@ mod tests {
     }
 
     /// Hy4 & Hy4-flash: every XML structural tag emits its explicit added-token
-    /// ID so XGrammar masks out raw `<` / `<t` / `</` / `<a` BPE spellings and
-    /// turn-2 re-rendering through `Hy4Encoding` produces 0 token divergence.
+    /// ID so XGrammar refuses BPE-spelled XML tags across `named`, `required`,
+    /// `auto` (with `tool_decoding_assistance` or `strict` tools), `no_think`,
+    /// and `auto` + `response_format=json_object`, and adversarial Turn-1 traces
+    /// achieve 100% Turn-2 prefix match through `Hy4Encoding`.
     #[tokio::test]
     async fn hy4_native_constraints_enforce_token_ids_and_preserve_turn2_prefix() {
         use axum::{body::Body, http::Request};
@@ -642,18 +644,21 @@ mod tests {
             eprintln!("skipping: CUTEAFD_NATIVE_LIB is not set");
             return;
         };
+        let hf_home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/mnt/sparknest/hf-home"));
         let snapshots = [
             (
                 "hy4-exl3",
-                std::path::Path::new("/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--Hy4-EXL3-K4-MC/snapshots/67346c4bdee2d8694606b4b4db9a96442e8667b7"),
+                hf_home.join("hub/models--wrldsuksgo2mars--Hy4-EXL3-K4-MC/snapshots/67346c4bdee2d8694606b4b4db9a96442e8667b7"),
             ),
             (
                 "hy4-flash-exl3",
-                std::path::Path::new("/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d"),
+                hf_home.join("hub/models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d"),
             ),
         ];
         if !snapshots.iter().any(|(_, s)| s.exists()) {
-            eprintln!("skipping: Hy4 snapshots not present");
+            eprintln!("skipping: Hy4 snapshots not present under {}", hf_home.display());
             return;
         }
         // SAFETY: the native DSO outlives its compiler, grammars and matchers.
@@ -678,6 +683,62 @@ mod tests {
         };
         let is_allowed = |mask: &[u32], id: u32| (mask[id as usize / 32] & (1u32 << (id % 32))) != 0;
 
+        // Fork `matcher` and attempt to drive `tokens` step by step.
+        // Returns `Some(step)` at the first token blocked by the bitmask/matcher,
+        // or `None` if the grammar allowed the entire token sequence to complete.
+        let try_accept_sequence =
+            |matcher: &CuteafdXGrammarMatcher<'_>, vocab: usize, tokens: &[u32]| -> Option<usize> {
+                let mut fork = matcher.fork().unwrap();
+                let mut buf = vec![0u32; vocab.div_ceil(32)];
+                for (step, &tok) in tokens.iter().enumerate() {
+                    let needs_mask = fork.fill_bitmask(&mut buf).unwrap();
+                    if needs_mask && !is_allowed(&buf, tok) {
+                        assert!(!fork.accept_token(tok).unwrap(), "bitmask and accept_token disagreed on {tok}");
+                        return Some(step);
+                    }
+                    if !fork.accept_token(tok).unwrap() {
+                        return Some(step);
+                    }
+                }
+                None
+            };
+
+        // Build multiple multi-token BPE spellings of `tag_text` (none using the single
+        // added token): split after `<`, split after first 2 chars (`<t`/`</`/`<a`),
+        // and character-by-character ASCII pieces.
+        let spelled_variants =
+            |tokenizer: &cuteafd_loader_io::LoadedTokenizer, tag_text: &str, canonical: u32| -> Vec<(&'static str, Vec<u32>)> {
+                let mut split1 = tokenizer.encode_ids(&tag_text[..1]).unwrap();
+                split1.extend(tokenizer.encode_ids(&tag_text[1..]).unwrap());
+                let mut split2 = tokenizer.encode_ids(&tag_text[..2]).unwrap();
+                split2.extend(tokenizer.encode_ids(&tag_text[2..]).unwrap());
+                let mut chars = Vec::new();
+                for ch in tag_text.chars() {
+                    chars.extend(tokenizer.encode_ids(&ch.to_string()).unwrap());
+                }
+                let variants = vec![("split-<", split1), ("split-2", split2), ("chars", chars)];
+                for (kind, seq) in &variants {
+                    assert!(seq.len() > 1, "{tag_text}/{kind}: expected multi-token BPE spelling");
+                    assert!(
+                        !seq.contains(&canonical),
+                        "{tag_text}/{kind}: BPE spelling must not contain canonical token {canonical}"
+                    );
+                    assert_eq!(
+                        tokenizer.decode_ids(seq, false).unwrap().text,
+                        tag_text,
+                        "{tag_text}/{kind}: decoded BPE spelling mismatch"
+                    );
+                }
+                variants
+            };
+
+        #[derive(Clone, Copy)]
+        enum Step<'a> {
+            Text(&'a str),
+            ThinkClose,
+            XmlTag { canonical: u32, text: &'static str },
+        }
+
         let weather_tool = json!({
             "type": "function",
             "function": {
@@ -693,6 +754,23 @@ mod tests {
                 }
             }
         });
+        let strict_weather_tool = json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Current weather for a city.",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                    },
+                    "required": ["city"],
+                    "additionalProperties": false
+                }
+            }
+        });
         let ping_tool = json!({
             "type": "function",
             "function": {
@@ -702,107 +780,76 @@ mod tests {
             }
         });
 
-        for (label, snapshot) in snapshots {
+        let mut snapshots_tested = 0usize;
+        for (label, snapshot) in &snapshots {
             if !snapshot.exists() {
                 continue;
             }
+            snapshots_tested += 1;
             let encoding = Arc::new(hy4_flash::Hy4Encoding::from_snapshot(snapshot).unwrap());
             let ids = encoding.tokens().clone();
+            let t = ids.tools;
             assert_eq!(ids.eos, vec![120_025], "{label}");
             assert_eq!(ids.think_close, 120_030, "{label}");
-            assert_eq!(ids.tool_calls, [120_035, 120_036], "{label}");
-            assert_eq!(ids.tool_call, [120_033, 120_034], "{label}");
-            assert_eq!(ids.arg_key, [120_040, 120_041], "{label}");
-            assert_eq!(ids.arg_value, [120_042, 120_043], "{label}");
+            assert_eq!(t.tool_calls, [120_035, 120_036], "{label}");
+            assert_eq!(t.tool_call, [120_033, 120_034], "{label}");
+            assert_eq!(t.arg_key, [120_040, 120_041], "{label}");
+            assert_eq!(t.arg_value, [120_042, 120_043], "{label}");
 
             let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot).unwrap();
             let vocab = 120_832usize;
             let mut compiler = Compiler::with_vocab(&library, snapshot.join("tokenizer.json"), vocab, ids.eos.clone());
 
             // Known BPE-split XML prefix tokens in Hy4's tokenizer.
-            let bpe_lt = tokenizer.encode_ids("<").unwrap();
-            let bpe_lt_t = tokenizer.encode_ids("<t").unwrap();
-            let bpe_lt_slash = tokenizer.encode_ids("</").unwrap();
-            let bpe_lt_a = tokenizer.encode_ids("<a").unwrap();
-            assert_eq!(bpe_lt, vec![27], "{label}");
-            assert_eq!(bpe_lt_t, vec![93_936], "{label}");
-            assert_eq!(bpe_lt_slash, vec![358], "{label}");
-            assert_eq!(bpe_lt_a, vec![24_011], "{label}");
+            assert_eq!(tokenizer.encode_ids("<").unwrap(), vec![27], "{label}");
+            assert_eq!(tokenizer.encode_ids("<t").unwrap(), vec![93_936], "{label}");
+            assert_eq!(tokenizer.encode_ids("</").unwrap(), vec![358], "{label}");
+            assert_eq!(tokenizer.encode_ids("<a").unwrap(), vec![24_011], "{label}");
 
-            // Scenario 1: named tool_choice (exact baseline.rs template audit scenario),
-            // Scenario 2: parallel required (two calls including a zero-arg call),
-            // Scenario 3: auto + tool_decoding_assistance (prose + tool call),
-            // Scenario 4: no_think + required.
-            let scenarios = [
-                (
-                    "named-thinking",
-                    json!({
-                        "model": label,
-                        "messages": [{"role": "user", "content": "What is the weather in Paris right now? Use the get_weather tool."}],
-                        "tools": [weather_tool.clone()],
-                        "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
-                        "parallel_tool_calls": false,
-                        "thinking": {"type": "enabled"},
-                        "reasoning_effort": "low"
-                    }),
-                    "I should call get_weather for Paris.</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource><arg_key:opensource>unit</arg_key:opensource><arg_value:opensource>celsius</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
-                    true,
-                    false,
-                    true,
-                ),
-                (
-                    "parallel-required",
-                    json!({
-                        "model": label,
-                        "messages": [{"role": "user", "content": "Check Paris weather and ping."}],
-                        "tools": [weather_tool.clone(), ping_tool.clone()],
-                        "tool_choice": "required",
-                        "parallel_tool_calls": true,
-                        "thinking": {"type": "enabled"},
-                        "reasoning_effort": "high"
-                    }),
-                    "Calling both tools.</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource><tool_call:opensource>ping</tool_call:opensource></tool_calls:opensource>",
-                    true,
-                    true,
-                    true,
-                ),
-                (
-                    "auto-assisted",
-                    json!({
-                        "model": label,
-                        "messages": [{"role": "user", "content": "Check Paris weather."}],
-                        "tools": [weather_tool.clone()],
-                        "tool_choice": "auto",
-                        "parallel_tool_calls": false,
-                        "tool_decoding_assistance": true,
-                        "thinking": {"type": "enabled"},
-                        "reasoning_effort": "high"
-                    }),
-                    "Need weather.</think:opensource>Checking now.<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
-                    false,
-                    false,
-                    true,
-                ),
-                (
-                    "no-think-required",
-                    json!({
-                        "model": label,
-                        "messages": [{"role": "user", "content": "Weather in Paris?"}],
-                        "tools": [weather_tool.clone()],
-                        "tool_choice": "required",
-                        "parallel_tool_calls": false,
-                        "thinking": {"type": "disabled"}
-                    }),
-                    "<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
-                    true,
-                    false,
-                    false,
-                ),
-            ];
+            let spelled_calls_open = spelled_variants(&tokenizer, hy4_flash::TOOL_CALLS_OPEN, t.tool_calls[0]);
+            let spelled_call_open = spelled_variants(&tokenizer, hy4_flash::TOOL_CALL_OPEN, t.tool_call[0]);
 
-            for (case, req_body, wire, required, parallel, thinking) in scenarios {
-                let (tx, mut rx) = tokio::sync::mpsc::channel::<NativeRequest>(1);
-                let profile = ModelProfile::new(label, ModelEncoding::Hy4Flash(encoding.clone()));
+            let calls_open = Step::XmlTag { canonical: t.tool_calls[0], text: hy4_flash::TOOL_CALLS_OPEN };
+            let calls_close = Step::XmlTag { canonical: t.tool_calls[1], text: hy4_flash::TOOL_CALLS_CLOSE };
+            let call_open = Step::XmlTag { canonical: t.tool_call[0], text: hy4_flash::TOOL_CALL_OPEN };
+            let call_close = Step::XmlTag { canonical: t.tool_call[1], text: hy4_flash::TOOL_CALL_CLOSE };
+            let key_open = Step::XmlTag { canonical: t.arg_key[0], text: hy4_flash::ARG_KEY_OPEN };
+            let key_close = Step::XmlTag { canonical: t.arg_key[1], text: hy4_flash::ARG_KEY_CLOSE };
+            let val_open = Step::XmlTag { canonical: t.arg_value[0], text: hy4_flash::ARG_VALUE_OPEN };
+            let val_close = Step::XmlTag { canonical: t.arg_value[1], text: hy4_flash::ARG_VALUE_CLOSE };
+
+            let assert_openers_refused =
+                |matcher: &CuteafdXGrammarMatcher<'_>, ctx: &str, must_reject_at_first_token: bool| {
+                    for (tag_name, variants) in [
+                        (hy4_flash::TOOL_CALLS_OPEN, &spelled_calls_open),
+                        (hy4_flash::TOOL_CALL_OPEN, &spelled_call_open),
+                    ] {
+                        for (kind, seq) in variants {
+                            let rejected_at = try_accept_sequence(matcher, vocab, seq);
+                            assert!(
+                                rejected_at.is_some(),
+                                "{ctx}: grammar allowed BPE-spelled {tag_name} ({kind}: {seq:?}) to complete"
+                            );
+                            if must_reject_at_first_token {
+                                assert_eq!(
+                                    rejected_at,
+                                    Some(0),
+                                    "{ctx}: {tag_name} ({kind}) must be rejected at token 0"
+                                );
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        try_accept_sequence(matcher, vocab, &[t.tool_call[0]]),
+                        Some(0),
+                        "{ctx}: stray <tool_call:opensource> token ({}) must be refused",
+                        t.tool_call[0]
+                    );
+                };
+
+            let spawn_request = |req_body: &Value| {
+                let (tx, rx) = tokio::sync::mpsc::channel::<NativeRequest>(1);
+                let profile = ModelProfile::new(*label, ModelEncoding::Hy4Flash(encoding.clone()));
                 let app = openai::router_for_model(
                     tx,
                     NativeLimits::default(),
@@ -822,6 +869,208 @@ mod tests {
                     .await
                     .unwrap()
                 });
+                (rx, task)
+            };
+
+            // Scenarios covering every Hy4 constraint composition:
+            // 1. named tool_choice + thinking (matches baseline.rs template audit),
+            // 2. parallel required + thinking (two calls including zero-arg ping),
+            // 3. auto + tool_decoding_assistance (prose with "a < b" and "</x>" + tool call),
+            // 4. auto + strict tool (assistance=false, prose with "a < b" and "</x>" + tool call),
+            // 5. no_think + required,
+            // 6. auto + response_format=json_object (both tool-call and JSON-object branches).
+            struct Scenario<'a> {
+                case: &'static str,
+                req_body: Value,
+                steps: Vec<Step<'a>>,
+                required: bool,
+                parallel: bool,
+                thinking: bool,
+                is_auto_free_text: bool,
+                is_json_object: bool,
+            }
+
+            let scenarios = [
+                Scenario {
+                    case: "named-thinking",
+                    req_body: json!({
+                        "model": label,
+                        "messages": [{"role": "user", "content": "What is the weather in Paris right now? Use the get_weather tool."}],
+                        "tools": [weather_tool.clone()],
+                        "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+                        "parallel_tool_calls": false,
+                        "thinking": {"type": "enabled"},
+                        "reasoning_effort": "low"
+                    }),
+                    steps: vec![
+                        Step::Text("I should call get_weather for Paris."),
+                        Step::ThinkClose,
+                        calls_open,
+                        call_open,
+                        Step::Text("get_weather"),
+                        key_open, Step::Text("city"), key_close,
+                        val_open, Step::Text("Paris"), val_close,
+                        key_open, Step::Text("unit"), key_close,
+                        val_open, Step::Text("celsius"), val_close,
+                        call_close,
+                        calls_close,
+                    ],
+                    required: true,
+                    parallel: false,
+                    thinking: true,
+                    is_auto_free_text: false,
+                    is_json_object: false,
+                },
+                Scenario {
+                    case: "parallel-required",
+                    req_body: json!({
+                        "model": label,
+                        "messages": [{"role": "user", "content": "Check Paris weather and ping."}],
+                        "tools": [weather_tool.clone(), ping_tool.clone()],
+                        "tool_choice": "required",
+                        "parallel_tool_calls": true,
+                        "thinking": {"type": "enabled"},
+                        "reasoning_effort": "high"
+                    }),
+                    steps: vec![
+                        Step::Text("Calling both tools."),
+                        Step::ThinkClose,
+                        calls_open,
+                        call_open,
+                        Step::Text("get_weather"),
+                        key_open, Step::Text("city"), key_close,
+                        val_open, Step::Text("Paris"), val_close,
+                        call_close,
+                        call_open,
+                        Step::Text("ping"),
+                        call_close,
+                        calls_close,
+                    ],
+                    required: true,
+                    parallel: true,
+                    thinking: true,
+                    is_auto_free_text: false,
+                    is_json_object: false,
+                },
+                Scenario {
+                    case: "auto-assisted",
+                    req_body: json!({
+                        "model": label,
+                        "messages": [{"role": "user", "content": "Check Paris weather."}],
+                        "tools": [weather_tool.clone()],
+                        "tool_choice": "auto",
+                        "parallel_tool_calls": false,
+                        "tool_decoding_assistance": true,
+                        "thinking": {"type": "enabled"},
+                        "reasoning_effort": "high"
+                    }),
+                    steps: vec![
+                        Step::Text("Need weather."),
+                        Step::ThinkClose,
+                        Step::Text("Checking now: a < b and </x>. "),
+                        calls_open,
+                        call_open,
+                        Step::Text("get_weather"),
+                        key_open, Step::Text("city"), key_close,
+                        val_open, Step::Text("Paris"), val_close,
+                        call_close,
+                        calls_close,
+                    ],
+                    required: false,
+                    parallel: false,
+                    thinking: true,
+                    is_auto_free_text: true,
+                    is_json_object: false,
+                },
+                Scenario {
+                    case: "auto-strict",
+                    req_body: json!({
+                        "model": label,
+                        "messages": [{"role": "user", "content": "Check Paris weather."}],
+                        "tools": [strict_weather_tool.clone()],
+                        "tool_choice": "auto",
+                        "parallel_tool_calls": false,
+                        "tool_decoding_assistance": false,
+                        "thinking": {"type": "enabled"},
+                        "reasoning_effort": "high"
+                    }),
+                    steps: vec![
+                        Step::Text("Need strict weather call."),
+                        Step::ThinkClose,
+                        Step::Text("Checking (a < b, </x>). "),
+                        calls_open,
+                        call_open,
+                        Step::Text("get_weather"),
+                        key_open, Step::Text("city"), key_close,
+                        val_open, Step::Text("Paris"), val_close,
+                        call_close,
+                        calls_close,
+                    ],
+                    required: false,
+                    parallel: false,
+                    thinking: true,
+                    is_auto_free_text: true,
+                    is_json_object: false,
+                },
+                Scenario {
+                    case: "no-think-required",
+                    req_body: json!({
+                        "model": label,
+                        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                        "tools": [weather_tool.clone()],
+                        "tool_choice": "required",
+                        "parallel_tool_calls": false,
+                        "thinking": {"type": "disabled"}
+                    }),
+                    steps: vec![
+                        calls_open,
+                        call_open,
+                        Step::Text("get_weather"),
+                        key_open, Step::Text("city"), key_close,
+                        val_open, Step::Text("Paris"), val_close,
+                        call_close,
+                        calls_close,
+                    ],
+                    required: true,
+                    parallel: false,
+                    thinking: false,
+                    is_auto_free_text: false,
+                    is_json_object: false,
+                },
+                Scenario {
+                    case: "auto-json-object",
+                    req_body: json!({
+                        "model": label,
+                        "messages": [{"role": "user", "content": "Weather in Paris? Reply in JSON or call get_weather."}],
+                        "tools": [weather_tool.clone()],
+                        "tool_choice": "auto",
+                        "parallel_tool_calls": false,
+                        "response_format": {"type": "json_object"},
+                        "thinking": {"type": "enabled"},
+                        "reasoning_effort": "high"
+                    }),
+                    steps: vec![
+                        Step::Text("Need weather before returning JSON."),
+                        Step::ThinkClose,
+                        calls_open,
+                        call_open,
+                        Step::Text("get_weather"),
+                        key_open, Step::Text("city"), key_close,
+                        val_open, Step::Text("Paris"), val_close,
+                        call_close,
+                        calls_close,
+                    ],
+                    required: false,
+                    parallel: false,
+                    thinking: true,
+                    is_auto_free_text: false,
+                    is_json_object: true,
+                },
+            ];
+
+            for sc in &scenarios {
+                let ctx = format!("{label}/{}", sc.case);
+                let (mut rx, task) = spawn_request(&sc.req_body);
                 let request = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
                     .await
                     .unwrap()
@@ -829,80 +1078,212 @@ mod tests {
                 let spec = request.constraint.as_ref().expect("Hy4 request must be constrained");
                 let mut state = compiler.matcher(spec).unwrap();
                 let turn1_prompt_ids = tokenizer.encode_ids(&request.prompt).unwrap();
-                let wire_ids = tokenizer.encode_ids(wire).unwrap();
 
+                // Adversarial Turn-1 driver: at every XML tag boundary, attempt every BPE-spelled
+                // form first and choose spelled pieces whenever the bitmask allows a spelled tag
+                // to complete; only fall back to the canonical added token when the grammar blocks
+                // every spelled form.
+                let mut emitted_ids: Vec<u32> = Vec::new();
                 let mut prev: Option<u32> = None;
                 let mut in_calls = false;
-                for &tok in &wire_ids {
-                    let mask = state.mask().unwrap().map(|m| m.to_vec());
-                    if let Some(ref m) = mask {
-                        assert!(is_allowed(m, tok), "{label}/{case}: token {tok} was masked out");
-                    }
-                    // Verify exact token-only masks at every structural XML tag boundary.
-                    if required && ((thinking && prev == Some(ids.think_close)) || (!thinking && prev.is_none())) {
-                        let m = mask.as_deref().expect("required tool_calls open must mask");
-                        assert_eq!(
-                            mask_allowed(m, vocab),
-                            vec![ids.tool_calls[0]],
-                            "{label}/{case}: right after </think:opensource>, ONLY 120035 may be allowed (not '<'=27 or '<t'=93936)"
-                        );
-                        assert!(!is_allowed(m, 27) && !is_allowed(m, 93_936));
-                    }
-                    if !required && prev == Some(ids.think_close) {
-                        let m = mask.as_deref().expect("auto triggered mode excludes stray tool tokens");
-                        assert!(is_allowed(m, ids.tool_calls[0]), "{label}/{case}: 120035 must be allowed in auto mode");
-                        assert!(!is_allowed(m, ids.tool_call[0]), "{label}/{case}: stray 120033 must be excluded outside <tool_calls:opensource>");
-                    }
-                    if prev == Some(ids.tool_calls[0]) {
-                        let m = mask.as_deref().expect("tool_call open must mask");
-                        assert_eq!(mask_allowed(m, vocab), vec![ids.tool_call[0]], "{label}/{case}: only 120033 after 120035");
-                    }
-                    if prev == Some(ids.arg_key[1]) {
-                        let m = mask.as_deref().expect("arg_value open must mask");
-                        assert_eq!(mask_allowed(m, vocab), vec![ids.arg_value[0]], "{label}/{case}: only 120042 after 120041");
-                    }
-                    if prev == Some(ids.arg_value[1]) {
-                        let m = mask.as_deref().expect("post arg_value must mask");
-                        assert_eq!(
-                            mask_allowed(m, vocab),
-                            vec![ids.tool_call[1], ids.arg_key[0]],
-                            "{label}/{case}: only 120034 or 120040 after 120043"
-                        );
-                    }
-                    if prev == Some(ids.tool_call[1]) {
-                        let m = mask.as_deref().expect("post tool_call must mask");
-                        let expected = if parallel {
-                            vec![ids.tool_call[0], ids.tool_calls[1]]
-                        } else {
-                            vec![ids.tool_calls[1]]
-                        };
-                        assert_eq!(mask_allowed(m, vocab), expected, "{label}/{case}: post 120034 mask");
-                    }
-                    if in_calls {
-                        if let Some(ref m) = mask {
-                            assert!(!is_allowed(m, 27), "{label}/{case}: raw '<'(27) must never be allowed inside <tool_calls:opensource> (before tok={tok})");
-                            assert!(!is_allowed(m, 358), "{label}/{case}: raw '</'(358) must never be allowed inside <tool_calls:opensource>");
-                            assert!(!is_allowed(m, 24_011), "{label}/{case}: raw '<a'(24011) must never be allowed inside <tool_calls:opensource>");
-                            assert!(!is_allowed(m, 93_936), "{label}/{case}: raw '<t'(93936) must never be allowed inside <tool_calls:opensource>");
+                let mut spelled_escapes: Vec<String> = Vec::new();
+                let mut expected_wire = String::new();
+                let mut step_masks: Vec<Option<Vec<u32>>> = Vec::new();
+
+                for &step in &sc.steps {
+                    match step {
+                        Step::Text(text) => {
+                            expected_wire.push_str(text);
+                            let toks = tokenizer.encode_ids(text).unwrap();
+                            for tok in toks {
+                                let mask = state.mask().unwrap().map(|m| m.to_vec());
+                                if let Some(ref m) = mask {
+                                    assert!(is_allowed(m, tok), "{ctx}: text token {tok} ({text:?}) masked out");
+                                }
+                                if in_calls {
+                                    if let Some(ref m) = mask {
+                                        assert!(!is_allowed(m, 27), "{ctx}: raw '<'(27) allowed inside calls");
+                                        assert!(!is_allowed(m, 358), "{ctx}: raw '</'(358) allowed inside calls");
+                                        assert!(!is_allowed(m, 24_011), "{ctx}: raw '<a'(24011) allowed inside calls");
+                                        assert!(!is_allowed(m, 93_936), "{ctx}: raw '<t'(93936) allowed inside calls");
+                                    }
+                                }
+                                step_masks.push(mask);
+                                state.accept(tok).unwrap();
+                                emitted_ids.push(tok);
+                                prev = Some(tok);
+                            }
+                        }
+                        Step::ThinkClose => {
+                            expected_wire.push_str(hy4_flash::THINK_CLOSE);
+                            let mask = state.mask().unwrap().map(|m| m.to_vec());
+                            if let Some(ref m) = mask {
+                                assert!(is_allowed(m, ids.think_close), "{ctx}: think_close masked out");
+                            }
+                            step_masks.push(mask);
+                            state.accept(ids.think_close).unwrap();
+                            emitted_ids.push(ids.think_close);
+                            prev = Some(ids.think_close);
+
+                            // Immediately after </think:opensource>, verify spelled openers and
+                            // stray <tool_call:opensource> are refused in every mode.
+                            assert_openers_refused(&state.matcher, &format!("{ctx}@post-think"), !sc.is_auto_free_text);
+                        }
+                        Step::XmlTag { canonical, text } => {
+                            expected_wire.push_str(text);
+                            let variants = spelled_variants(&tokenizer, text, canonical);
+
+                            // Probe both openers right before <tool_calls:opensource> (including
+                            // after prose in auto modes).
+                            if canonical == t.tool_calls[0] {
+                                assert_openers_refused(
+                                    &state.matcher,
+                                    &format!("{ctx}@before-calls-open"),
+                                    !sc.is_auto_free_text,
+                                );
+                            }
+
+                            // Adversarially try every spelled form of this tag; emit spelled pieces
+                            // if the grammar ever lets a spelled tag complete.
+                            let mut chosen_spelled: Option<(&'static str, Vec<u32>)> = None;
+                            for (kind, seq) in &variants {
+                                if try_accept_sequence(&state.matcher, vocab, seq).is_none() {
+                                    chosen_spelled = Some((*kind, seq.clone()));
+                                    break;
+                                }
+                            }
+                            if let Some((kind, seq)) = chosen_spelled {
+                                spelled_escapes.push(format!("{text} ({kind}: {seq:?})"));
+                                for tok in seq {
+                                    let mask = state.mask().unwrap().map(|m| m.to_vec());
+                                    step_masks.push(mask);
+                                    state.accept(tok).unwrap();
+                                    emitted_ids.push(tok);
+                                    prev = Some(tok);
+                                }
+                                continue;
+                            }
+
+                            let mask = state.mask().unwrap().map(|m| m.to_vec());
+                            if let Some(ref m) = mask {
+                                assert!(is_allowed(m, canonical), "{ctx}: canonical tag {text} ({canonical}) masked out");
+                            }
+
+                            // Exact boundary mask assertions.
+                            if sc.required && ((sc.thinking && prev == Some(ids.think_close)) || (!sc.thinking && prev.is_none())) {
+                                let m = mask.as_deref().expect("required tool_calls open must mask");
+                                assert_eq!(
+                                    mask_allowed(m, vocab),
+                                    vec![t.tool_calls[0]],
+                                    "{ctx}: required tool_calls open must allow ONLY 120035"
+                                );
+                            }
+                            if sc.is_auto_free_text && canonical == t.tool_calls[0] {
+                                let m = mask.as_deref().expect("auto mode must mask");
+                                assert!(is_allowed(m, t.tool_calls[0]), "{ctx}: 120035 must be allowed in auto mode");
+                                assert!(!is_allowed(m, t.tool_call[0]), "{ctx}: stray 120033 must be excluded in auto mode");
+                            }
+                            if sc.is_json_object && canonical == t.tool_calls[0] {
+                                let m = mask.as_deref().expect("json_object+tools must mask");
+                                assert!(is_allowed(m, t.tool_calls[0]), "{ctx}: 120035 must be allowed in json_object+tools");
+                                assert!(!is_allowed(m, 27) && !is_allowed(m, 93_936), "{ctx}: '<'/'<t' must be refused in json_object+tools");
+                            }
+                            if prev == Some(t.tool_calls[0]) {
+                                let m = mask.as_deref().expect("tool_call open must mask");
+                                assert_eq!(mask_allowed(m, vocab), vec![t.tool_call[0]], "{ctx}: only 120033 after 120035");
+                            }
+                            if prev == Some(t.arg_key[1]) {
+                                let m = mask.as_deref().expect("arg_value open must mask");
+                                assert_eq!(mask_allowed(m, vocab), vec![t.arg_value[0]], "{ctx}: only 120042 after 120041");
+                            }
+                            if prev == Some(t.arg_value[1]) {
+                                let m = mask.as_deref().expect("post arg_value must mask");
+                                assert_eq!(
+                                    mask_allowed(m, vocab),
+                                    vec![t.tool_call[1], t.arg_key[0]],
+                                    "{ctx}: only 120034 or 120040 after 120043"
+                                );
+                            }
+                            if prev == Some(t.tool_call[1]) {
+                                let m = mask.as_deref().expect("post tool_call must mask");
+                                let expected = if sc.parallel {
+                                    vec![t.tool_call[0], t.tool_calls[1]]
+                                } else {
+                                    vec![t.tool_calls[1]]
+                                };
+                                assert_eq!(mask_allowed(m, vocab), expected, "{ctx}: post 120034 mask");
+                                if !sc.parallel {
+                                    assert_eq!(
+                                        try_accept_sequence(&state.matcher, vocab, &[t.tool_call[0]]),
+                                        Some(0),
+                                        "{ctx}: parallel_tool_calls=false must refuse a second 120033"
+                                    );
+                                    for (kind, seq) in &spelled_call_open {
+                                        assert_eq!(
+                                            try_accept_sequence(&state.matcher, vocab, seq),
+                                            Some(0),
+                                            "{ctx}: parallel_tool_calls=false must refuse spelled second call ({kind})"
+                                        );
+                                    }
+                                }
+                            }
+                            if in_calls {
+                                if let Some(ref m) = mask {
+                                    assert!(!is_allowed(m, 27), "{ctx}: raw '<'(27) allowed inside calls before {text}");
+                                    assert!(!is_allowed(m, 358), "{ctx}: raw '</'(358) allowed inside calls before {text}");
+                                    assert!(!is_allowed(m, 24_011), "{ctx}: raw '<a'(24011) allowed inside calls before {text}");
+                                    assert!(!is_allowed(m, 93_936), "{ctx}: raw '<t'(93936) allowed inside calls before {text}");
+                                }
+                            }
+
+                            step_masks.push(mask);
+                            state.accept(canonical).unwrap();
+                            emitted_ids.push(canonical);
+                            if canonical == t.tool_calls[0] {
+                                in_calls = true;
+                            }
+                            // Right after <tool_call:opensource>, verify an undeclared tool name is refused.
+                            if canonical == t.tool_call[0] {
+                                let undeclared = tokenizer.encode_ids("delete_all").unwrap();
+                                assert!(
+                                    try_accept_sequence(&state.matcher, vocab, &undeclared).is_some(),
+                                    "{ctx}: undeclared tool name 'delete_all' must be refused"
+                                );
+                            }
+                            prev = Some(canonical);
                         }
                     }
-
-                    state.accept(tok).unwrap();
-                    if tok == ids.tool_calls[0] {
-                        in_calls = true;
-                    }
-                    prev = Some(tok);
                 }
 
-                assert!(state.matcher.is_completed().unwrap(), "{label}/{case}: grammar should be completed");
+                assert!(
+                    spelled_escapes.is_empty(),
+                    "{ctx}: adversarial driver escaped into BPE-spelled XML tags: {spelled_escapes:?}"
+                );
+                assert!(state.matcher.is_completed().unwrap(), "{ctx}: grammar should be completed");
                 let eos_mask = state.mask().unwrap().expect("completed grammar masks to EOS");
-                assert_eq!(mask_allowed(eos_mask, vocab), ids.eos, "{label}/{case}: only EOS after 120036");
+                assert_eq!(mask_allowed(eos_mask, vocab), ids.eos, "{ctx}: only EOS after 120036");
                 state.accept(ids.eos[0]).unwrap();
                 assert!(state.terminated());
 
-                // Replay decoded text through the real API response pipeline and verify Turn-2 re-render matches token-for-token.
-                let decoded = tokenizer.decode_ids(&wire_ids, false).unwrap().text;
-                assert_eq!(decoded, wire, "{label}/{case}");
+                // Verify batch speculative verification masks agree with step-by-step masks.
+                if sc.is_auto_free_text {
+                    let mut fork_state = compiler.matcher(spec).unwrap();
+                    fork_state.accept(emitted_ids[0]).unwrap();
+                    let batch_masks = fork_state.prepare_verification_masks(&emitted_ids).unwrap();
+                    assert_eq!(batch_masks.len(), emitted_ids.len());
+                    for row in 0..emitted_ids.len() - 1 {
+                        assert_eq!(
+                            batch_masks[row],
+                            step_masks[row + 1],
+                            "{ctx}: verification mask mismatch at row {row}"
+                        );
+                    }
+                }
+
+                // Replay the actual adversarial Turn-1 token stream through the real API response
+                // pipeline and verify Turn-2 re-rendering achieves 100% prefix match (0 divergence).
+                let decoded = tokenizer.decode_ids(&emitted_ids, false).unwrap().text;
+                assert_eq!(decoded, expected_wire, "{ctx}");
                 request
                     .events
                     .send(Ok(openai::InferenceChunk::Ready {
@@ -930,15 +1311,15 @@ mod tests {
                     .unwrap();
 
                 let response = task.await.unwrap();
-                assert_eq!(response.status(), axum::http::StatusCode::OK);
+                assert_eq!(response.status(), axum::http::StatusCode::OK, "{ctx}");
                 let resp_bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
                 let resp_json: Value = serde_json::from_slice(&resp_bytes).unwrap();
                 let msg = &resp_json["choices"][0]["message"];
                 let parsed_calls = msg["tool_calls"].as_array().expect("parsed tool_calls");
-                assert_eq!(parsed_calls.len(), if parallel { 2 } else { 1 }, "{label}/{case}");
+                assert_eq!(parsed_calls.len(), if sc.parallel { 2 } else { 1 }, "{ctx}");
 
                 // Build Turn-2 history exactly as baseline.rs does and re-render via Hy4Encoding.
-                let mut turn2_messages = req_body["messages"].as_array().unwrap().clone();
+                let mut turn2_messages = sc.req_body["messages"].as_array().unwrap().clone();
                 turn2_messages.push(json!({
                     "role": "assistant",
                     "content": msg["content"].as_str().unwrap_or(""),
@@ -952,9 +1333,9 @@ mod tests {
                         "content": "{\"ok\": true}"
                     }));
                 }
-                let mut turn2_body = req_body.clone();
+                let mut turn2_body = sc.req_body.clone();
                 turn2_body["messages"] = Value::Array(turn2_messages);
-                let tool_names: Vec<String> = req_body["tools"]
+                let tool_names: Vec<String> = sc.req_body["tools"]
                     .as_array()
                     .unwrap()
                     .iter()
@@ -966,28 +1347,94 @@ mod tests {
                 let turn2_ids = tokenizer.encode_ids(&turn2_prompt).unwrap();
 
                 let mut turn1_full = turn1_prompt_ids.clone();
-                turn1_full.extend_from_slice(&wire_ids);
+                turn1_full.extend_from_slice(&emitted_ids);
                 turn1_full.push(ids.eos[0]);
                 let common = turn1_full.iter().zip(&turn2_ids).take_while(|(a, b)| a == b).count();
                 assert_eq!(
                     common,
                     turn1_full.len(),
-                    "{label}/{case}: Turn-2 re-render diverged at token {common} of {}",
+                    "{ctx}: Turn-2 re-render diverged at token {common} of {}",
+                    turn1_full.len()
+                );
+                eprintln!(
+                    "hy4-native-proof {ctx}: spelled tags refused (0 escapes), Turn-2 prefix {common}/{} (100%)",
                     turn1_full.len()
                 );
 
-                // In auto mode, also confirm a plain text-only answer completes cleanly.
-                if !required {
+                // In auto free-text modes, also confirm plain prose containing "a < b" and "</x>"
+                // completes cleanly without any tool call while still refusing spelled openers.
+                if sc.is_auto_free_text {
                     let mut plain = compiler.matcher(spec).unwrap();
-                    for tok in tokenizer.encode_ids("No tool needed.</think:opensource>It is sunny in Paris.").unwrap() {
+                    for tok in tokenizer.encode_ids("No tool needed.").unwrap() {
                         plain.accept(tok).unwrap();
                     }
-                    assert!(plain.matcher.is_completed().unwrap());
+                    plain.accept(ids.think_close).unwrap();
+                    assert_openers_refused(&plain.matcher, &format!("{ctx}@plain-post-think"), false);
+                    for tok in tokenizer.encode_ids("It is sunny: a < b and </x> work fine.").unwrap() {
+                        plain.accept(tok).unwrap();
+                    }
+                    assert_openers_refused(&plain.matcher, &format!("{ctx}@plain-after-prose"), false);
+                    assert!(plain.matcher.is_completed().unwrap(), "{ctx}: plain prose should be completable");
                     plain.accept(ids.eos[0]).unwrap();
                     assert!(plain.terminated());
                 }
+
+                // In auto + response_format=json_object, also confirm the JSON-object branch
+                // accepts valid JSON, refuses spelled openers, completes to EOS, and returns 200.
+                if sc.is_json_object {
+                    let (mut json_rx, json_task) = spawn_request(&sc.req_body);
+                    let json_req = tokio::time::timeout(std::time::Duration::from_secs(30), json_rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let json_spec = json_req.constraint.as_ref().expect("json_object+tools must be constrained");
+                    let mut jm = compiler.matcher(json_spec).unwrap();
+                    let json_wire = "Answering directly in JSON.</think:opensource>{\"city\":\"Paris\",\"ok\":true}";
+                    let json_toks = tokenizer.encode_ids(json_wire).unwrap();
+                    for &tok in &json_toks {
+                        jm.accept(tok).unwrap();
+                        if tok == ids.think_close {
+                            assert_openers_refused(&jm.matcher, &format!("{ctx}@json-branch-post-think"), true);
+                        }
+                    }
+                    assert!(jm.matcher.is_completed().unwrap(), "{ctx}: JSON-object branch must complete");
+                    let jm_eos = jm.mask().unwrap().expect("completed JSON-object masks to EOS");
+                    assert_eq!(mask_allowed(jm_eos, vocab), ids.eos, "{ctx}: only EOS after JSON object");
+                    jm.accept(ids.eos[0]).unwrap();
+                    assert!(jm.terminated());
+
+                    json_req
+                        .events
+                        .send(Ok(openai::InferenceChunk::Ready {
+                            system_fingerprint: None,
+                            prompt_usage: openai::PromptUsage { prompt_tokens: 10, prompt_cache_hit_tokens: 0 },
+                        }))
+                        .unwrap();
+                    for ch in json_wire.chars() {
+                        json_req
+                            .events
+                            .send(Ok(openai::InferenceChunk::Text {
+                                content: ch.to_string(),
+                                content_tokens: 1,
+                            }))
+                            .unwrap();
+                    }
+                    json_req
+                        .events
+                        .send(Ok(openai::InferenceChunk::Finish {
+                            finish_reason: openai::InferenceFinishReason::Stop,
+                        }))
+                        .unwrap();
+                    let json_resp = json_task.await.unwrap();
+                    assert_eq!(json_resp.status(), axum::http::StatusCode::OK, "{ctx}: json branch HTTP 200");
+                    let json_bytes = axum::body::to_bytes(json_resp.into_body(), 1 << 20).await.unwrap();
+                    let json_body: Value = serde_json::from_slice(&json_bytes).unwrap();
+                    assert_eq!(json_body["choices"][0]["message"]["content"], "{\"city\":\"Paris\",\"ok\":true}");
+                    assert!(json_body["choices"][0]["message"]["tool_calls"].is_null());
+                }
             }
         }
+        assert!(snapshots_tested > 0, "expected at least one Hy4 snapshot to be tested");
     }
 
     /// The XGrammar matcher's mask buffer is reused across rows and

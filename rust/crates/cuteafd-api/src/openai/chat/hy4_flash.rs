@@ -41,10 +41,7 @@ pub struct Hy4TokenIds {
     pub eos: Vec<u32>,
     pub think_open: u32,
     pub think_close: u32,
-    pub tool_calls: [u32; 2],
-    pub tool_call: [u32; 2],
-    pub arg_key: [u32; 2],
-    pub arg_value: [u32; 2],
+    pub tools: Hy4ToolTokens,
     pub turn_markers: Vec<u32>,
 }
 
@@ -55,20 +52,13 @@ impl Hy4TokenIds {
             eos: vec![120_025],
             think_open: 120_029,
             think_close: 120_030,
-            tool_calls: [120_035, 120_036],
-            tool_call: [120_033, 120_034],
-            arg_key: [120_040, 120_041],
-            arg_value: [120_042, 120_043],
+            tools: Hy4ToolTokens {
+                tool_calls: [120_035, 120_036],
+                tool_call: [120_033, 120_034],
+                arg_key: [120_040, 120_041],
+                arg_value: [120_042, 120_043],
+            },
             turn_markers: vec![120_000, 120_001, 120_037, 120_038],
-        }
-    }
-
-    pub fn tool_tokens(&self) -> Hy4ToolTokens {
-        Hy4ToolTokens {
-            tool_calls: self.tool_calls,
-            tool_call: self.tool_call,
-            arg_key: self.arg_key,
-            arg_value: self.arg_value,
         }
     }
 }
@@ -114,10 +104,12 @@ impl Hy4Encoding {
             eos: vec![id(HY_END)?],
             think_open: id(THINK_OPEN)?,
             think_close: id(THINK_CLOSE)?,
-            tool_calls: [id(TOOL_CALLS_OPEN)?, id(TOOL_CALLS_CLOSE)?],
-            tool_call: [id(TOOL_CALL_OPEN)?, id(TOOL_CALL_CLOSE)?],
-            arg_key: [id(ARG_KEY_OPEN)?, id(ARG_KEY_CLOSE)?],
-            arg_value: [id(ARG_VALUE_OPEN)?, id(ARG_VALUE_CLOSE)?],
+            tools: Hy4ToolTokens {
+                tool_calls: [id(TOOL_CALLS_OPEN)?, id(TOOL_CALLS_CLOSE)?],
+                tool_call: [id(TOOL_CALL_OPEN)?, id(TOOL_CALL_CLOSE)?],
+                arg_key: [id(ARG_KEY_OPEN)?, id(ARG_KEY_CLOSE)?],
+                arg_value: [id(ARG_VALUE_OPEN)?, id(ARG_VALUE_CLOSE)?],
+            },
             turn_markers: [HY_START, HY_MIDDLE, TOOL_RESPONSE_OPEN, TOOL_RESPONSE_CLOSE]
                 .into_iter()
                 .filter_map(|m| id(m).ok())
@@ -134,8 +126,8 @@ impl Hy4Encoding {
         let mut ids = self.tokens.eos.clone();
         ids.extend(&self.tokens.turn_markers);
         if !tools_declared {
-            ids.extend(self.tokens.tool_calls);
-            ids.extend(self.tokens.tool_call);
+            ids.extend(self.tokens.tools.tool_calls);
+            ids.extend(self.tokens.tools.tool_call);
         }
         ids.sort_unstable();
         ids.dedup();

@@ -380,7 +380,16 @@ mod tests {
             bos: 0, eos: vec![1], think_close: 2, tool_call: [3, 4], turn_markers: vec![],
         }, "<s>".into()).unwrap());
         let hy4 = Arc::new(chat::hy4_flash::Hy4Encoding::new(template, chat::hy4_flash::Hy4TokenIds {
-            eos: vec![1], think_open: 2, think_close: 3, tool_calls: [4, 5], tool_call: [6, 7], arg_key: [8, 9], arg_value: [10, 11], turn_markers: vec![],
+            eos: vec![1],
+            think_open: 2,
+            think_close: 3,
+            tools: chat::hy4_flash::Hy4ToolTokens {
+                tool_calls: [4, 5],
+                tool_call: [6, 7],
+                arg_key: [8, 9],
+                arg_value: [10, 11],
+            },
+            turn_markers: vec![],
         }).unwrap());
         let inkling = Arc::new(chat::inkling2::InklingEncoding::new(template, chat::inkling2::InklingTokenIds {
             eos: vec![1], message_model: 2, thinking: 3, text: 4, invoke_tool_json: 5, end_message: 6,

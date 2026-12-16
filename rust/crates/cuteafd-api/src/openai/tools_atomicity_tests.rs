@@ -394,7 +394,7 @@ fn grammar_outcome_classifies_constrained_unconstrained_and_fallback_across_all_
         false,
         true,
         false,
-        ToolSyntax::Hy4Xml(hy4_flash::Hy4TokenIds::hy4_flash().tool_tokens()),
+        ToolSyntax::Hy4Xml(hy4_flash::Hy4TokenIds::hy4_flash().tools),
     )
     .unwrap()
     .unwrap();
@@ -407,7 +407,7 @@ fn grammar_outcome_classifies_constrained_unconstrained_and_fallback_across_all_
         false,
         true,
         false,
-        ToolSyntax::Hy4Xml(hy4_flash::Hy4TokenIds::hy4_flash().tool_tokens()),
+        ToolSyntax::Hy4Xml(hy4_flash::Hy4TokenIds::hy4_flash().tools),
     )
     .unwrap()
     .unwrap();

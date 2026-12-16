@@ -415,6 +415,7 @@ impl ToolConstraints {
                     "stop_after_first":!parallel}),
             ),
             ToolSyntax::Hy4Xml(tokens) => {
+                use super::chat::hy4_flash::{TOOL_CALLS_OPEN, TOOL_CALL_OPEN};
                 let names = if tags.len() == 1 {
                     tags.into_iter().next().expect("non-empty tools")
                 } else {
@@ -446,16 +447,14 @@ impl ToolConstraints {
                     "begin":{"type":"token", "token":tokens.tool_calls[0]},
                     "content":calls_content,
                     "end":{"type":"token", "token":tokens.tool_calls[1]}});
-                let triggered = json!({"type":"token_triggered_tags",
-                    "trigger_tokens":[tokens.tool_calls[0]],
-                    "exclude_tokens":[
-                        tokens.tool_calls[1],
-                        tokens.tool_call[0], tokens.tool_call[1],
-                        tokens.arg_key[0], tokens.arg_key[1],
-                        tokens.arg_value[0], tokens.arg_value[1],
-                    ],
-                    "tags":[calls.clone()],
-                    "at_least_one":false, "stop_after_first":true});
+                // Exclude both XML tool-call openers in free text so BPE-spelled
+                // `<tool_calls:opensource>` / `<tool_call:opensource>` (and stray
+                // `<tool_call:opensource>` tokens) cannot sneak past the grammar while
+                // canonical `tokens.tool_calls[0]` enters `optional(calls)`.
+                let triggered = json!({"type":"sequence", "elements":[
+                    {"type":"any_text", "excludes":[TOOL_CALLS_OPEN, TOOL_CALL_OPEN]},
+                    {"type":"optional", "content":calls.clone()},
+                ]});
                 (calls, triggered)
             }
             // The checkpoint encoder ends each invoke with a newline inside the block.
@@ -1049,23 +1048,22 @@ mod tests {
             let format = tc.format.as_ref().expect("required format");
             let triggered = tc.triggered.as_ref().expect("triggered format");
 
-            // No raw Hy4 XML tag strings anywhere in the serialized grammar.
-            for serialized in [format.to_string(), triggered.to_string()] {
-                for raw in [
-                    "<tool_calls:opensource>",
-                    "</tool_calls:opensource>",
-                    "<tool_call:opensource>",
-                    "</tool_call:opensource>",
-                    "<arg_key:opensource>",
-                    "</arg_key:opensource>",
-                    "<arg_value:opensource>",
-                    "</arg_value:opensource>",
-                ] {
-                    assert!(
-                        !serialized.contains(raw),
-                        "Hy4Xml grammar must emit token IDs, not raw string {raw}: {serialized}"
-                    );
-                }
+            // No raw Hy4 XML tag strings anywhere in the serialized calls grammar.
+            let serialized = format.to_string();
+            for raw in [
+                "<tool_calls:opensource>",
+                "</tool_calls:opensource>",
+                "<tool_call:opensource>",
+                "</tool_call:opensource>",
+                "<arg_key:opensource>",
+                "</arg_key:opensource>",
+                "<arg_value:opensource>",
+                "</arg_value:opensource>",
+            ] {
+                assert!(
+                    !serialized.contains(raw),
+                    "Hy4Xml calls grammar must emit token IDs, not raw string {raw}: {serialized}"
+                );
             }
 
             // Outer <tool_calls:opensource>...</tool_calls:opensource> uses token IDs.
@@ -1108,40 +1106,40 @@ mod tests {
             assert_eq!(arg_pair[1]["content"], json!({"type":"regex","pattern":"[^<]*"}));
             assert_eq!(arg_pair[1]["end"], json!({"type":"token","token":custom.arg_value[1]}));
 
-            // Optional auto branch uses token_triggered_tags keyed on tool_calls[0]
-            // and excludes stray XML tool tokens outside <tool_calls:opensource>.
-            assert_eq!(triggered["type"], "token_triggered_tags");
-            assert_eq!(triggered["trigger_tokens"], json!([custom.tool_calls[0]]));
+            // Optional auto branch pairs `any_text` excluding both XML openers with
+            // `optional(calls)` so spelled openers are refused while canonical
+            // `tool_calls[0]` enters the token-delimited calls block.
+            assert_eq!(triggered["type"], "sequence");
             assert_eq!(
-                triggered["exclude_tokens"],
+                triggered["elements"],
                 json!([
-                    custom.tool_calls[1],
-                    custom.tool_call[0],
-                    custom.tool_call[1],
-                    custom.arg_key[0],
-                    custom.arg_key[1],
-                    custom.arg_value[0],
-                    custom.arg_value[1],
+                    {
+                        "type": "any_text",
+                        "excludes": ["<tool_calls:opensource>", "<tool_call:opensource>"],
+                    },
+                    {
+                        "type": "optional",
+                        "content": format,
+                    }
                 ])
             );
-            assert_eq!(triggered["at_least_one"], false);
-            assert_eq!(triggered["stop_after_first"], true);
-            assert_eq!(triggered["tags"][0], *format);
         }
     }
 
     #[tokio::test]
     async fn hy4_router_composes_token_delimited_tool_constraints_with_reasoning() {
-        use super::super::chat::hy4_flash::{fixtures, Hy4Encoding, Hy4TokenIds};
+        use super::super::chat::hy4_flash::{fixtures, Hy4Encoding, Hy4TokenIds, Hy4ToolTokens};
 
         let custom_ids = Hy4TokenIds {
             eos: vec![400_025],
             think_open: 400_029,
             think_close: 400_030,
-            tool_calls: [400_035, 400_036],
-            tool_call: [400_033, 400_034],
-            arg_key: [400_040, 400_041],
-            arg_value: [400_042, 400_043],
+            tools: Hy4ToolTokens {
+                tool_calls: [400_035, 400_036],
+                tool_call: [400_033, 400_034],
+                arg_key: [400_040, 400_041],
+                arg_value: [400_042, 400_043],
+            },
             turn_markers: vec![400_000, 400_001],
         };
         let encoding = Arc::new(Hy4Encoding::new(fixtures::TEMPLATE, custom_ids.clone()).unwrap());
@@ -1151,6 +1149,15 @@ mod tests {
                 "name": "get_weather",
                 "description": "Current weather",
                 "parameters": {"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}
+            }
+        });
+        let strict_tool = json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Current weather",
+                "strict": true,
+                "parameters": {"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}
             }
         });
 
@@ -1213,10 +1220,10 @@ mod tests {
         );
         assert_eq!(
             named["format"]["elements"][2]["begin"],
-            json!({"type":"token","token":custom_ids.tool_calls[0]})
+            json!({"type":"token","token":custom_ids.tools.tool_calls[0]})
         );
 
-        // 2. Auto with tool_decoding_assistance uses token_triggered_tags.
+        // 2a. Auto with tool_decoding_assistance uses sequence([any_text(excludes), optional(calls)]).
         let assisted = capture_constraint(json!({
             "model": "hy4-test",
             "messages": [{"role": "user", "content": "Weather in Paris?"}],
@@ -1225,10 +1232,37 @@ mod tests {
             "tool_decoding_assistance": true
         }))
         .await;
-        assert_eq!(assisted["format"]["elements"][2]["type"], "token_triggered_tags");
+        let auto_body = &assisted["format"]["elements"][2];
+        assert_eq!(auto_body["type"], "sequence");
         assert_eq!(
-            assisted["format"]["elements"][2]["trigger_tokens"],
-            json!([custom_ids.tool_calls[0]])
+            auto_body["elements"][0],
+            json!({"type":"any_text","excludes":["<tool_calls:opensource>","<tool_call:opensource>"]})
+        );
+        assert_eq!(auto_body["elements"][1]["type"], "optional");
+        assert_eq!(
+            auto_body["elements"][1]["content"]["begin"],
+            json!({"type":"token","token":custom_ids.tools.tool_calls[0]})
+        );
+
+        // 2b. Auto with a strict tool (assistance=false) uses the same opener-excluding sequence.
+        let auto_strict = capture_constraint(json!({
+            "model": "hy4-test",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [strict_tool],
+            "tool_choice": "auto",
+            "tool_decoding_assistance": false
+        }))
+        .await;
+        let strict_body = &auto_strict["format"]["elements"][2];
+        assert_eq!(strict_body["type"], "sequence");
+        assert_eq!(
+            strict_body["elements"][0],
+            json!({"type":"any_text","excludes":["<tool_calls:opensource>","<tool_call:opensource>"]})
+        );
+        assert_eq!(strict_body["elements"][1]["type"], "optional");
+        assert_eq!(
+            strict_body["elements"][1]["content"]["begin"],
+            json!({"type":"token","token":custom_ids.tools.tool_calls[0]})
         );
 
         // 3. thinking disabled (no_think) + required starts directly at the tool_calls token tag.
@@ -1243,14 +1277,14 @@ mod tests {
         assert_eq!(no_think["format"]["type"], "tag");
         assert_eq!(
             no_think["format"]["begin"],
-            json!({"type":"token","token":custom_ids.tool_calls[0]})
+            json!({"type":"token","token":custom_ids.tools.tool_calls[0]})
         );
 
-        // 4. Auto + response_format composes OR(json_object, token-delimited calls).
+        // 4. Auto + response_format=json_object composes OR(ds41_json_schema, token-delimited calls).
         let or_json = capture_constraint(json!({
             "model": "hy4-test",
             "messages": [{"role": "user", "content": "Weather in Paris? Reply in JSON."}],
-            "tools": [tool],
+            "tools": [tool.clone()],
             "tool_choice": "auto",
             "response_format": {"type": "json_object"}
         }))
@@ -1260,7 +1294,31 @@ mod tests {
         assert_eq!(body["elements"][0]["type"], "ds41_json_schema");
         assert_eq!(
             body["elements"][1]["begin"],
-            json!({"type":"token","token":custom_ids.tool_calls[0]})
+            json!({"type":"token","token":custom_ids.tools.tool_calls[0]})
+        );
+
+        // 5. Auto + response_format=json_schema composes OR(ds41_json_schema, token-delimited calls).
+        let or_schema = capture_constraint(json!({
+            "model": "hy4-test",
+            "messages": [{"role": "user", "content": "Weather in Paris? Reply in JSON."}],
+            "tools": [tool],
+            "tool_choice": "auto",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "weather_reply",
+                    "strict": true,
+                    "schema": {"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"],"additionalProperties":false}
+                }
+            }
+        }))
+        .await;
+        let schema_body = &or_schema["format"]["elements"][2];
+        assert_eq!(schema_body["type"], "or");
+        assert_eq!(schema_body["elements"][0]["type"], "ds41_json_schema");
+        assert_eq!(
+            schema_body["elements"][1]["begin"],
+            json!({"type":"token","token":custom_ids.tools.tool_calls[0]})
         );
     }
 
