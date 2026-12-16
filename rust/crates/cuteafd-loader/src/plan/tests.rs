@@ -6048,15 +6048,15 @@ fn v41_prefill_reserve_is_the_largest_that_fits_never_shrunk_for_kv() {
         .map(|item| item.bytes).sum::<u64>();
     let arch = cuteafd_loader_placement::placement::ArchContext::coordinator(31 << 30, None);
     assert_eq!(bytes("CUDA context"), arch.context_bytes);
-    let modules = bytes("V4.1 selected native modules");
-    assert!(modules >= 34 << 20);
+    let modules = bytes("V4.1 native modules");
+    assert_eq!(modules, cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::MODULE_BYTES);
     let blas = bytes("cuBLAS handles:") + bytes("BLAS device initialization");
     assert_eq!(blas, 66 << 20);
     assert_eq!(bytes("graph reserve"), cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::graph_allowance(1, 0, compact.decode_lanes, 64, true,
         cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto).unwrap().bytes);
     assert_eq!(bytes("native LoadedCode estimate"), 0);
     let retired = (2u64 << 30) + arch.cublas_bytes - modules - blas;
-    eprintln!("V4.1 synthetic 31 GiB: selected modules {modules}, named BLAS {blas}, retired mixed allowance delta {retired} B; one graph reserve");
+    eprintln!("V4.1 synthetic 31 GiB: modules {modules}, named BLAS {blas}, retired mixed allowance delta {retired} B; one graph reserve");
     // Less physical capacity still refuses rather than shrinking the reserve.
     let limited = PlanOptions { decode_rows: Some(64), layout: Some(layout::LayoutOptions {
         rtx_bytes: vec![28 << 30], ..layout.clone() }), ..sparks(4) };
@@ -8234,7 +8234,7 @@ fn v41_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
 
 /// Regression for #801 Review #2864 I1: V4.1 converts SM120 cuBLAS handles and
 /// BLAS initialization through `serving::blas_occupancy`, so both coordinator
-/// GPUs must retain them (plus offline CUDA context & selected native modules)
+/// GPUs must retain them (plus offline CUDA context & native modules)
 /// under `GPU_RESERVE=0` and non-zero `GPU_RESERVE`.
 #[test]
 fn v41_sm120_blas_occupancy_and_offline_context_persist_under_gpu_reserve_override() {
@@ -8265,7 +8265,7 @@ fn v41_sm120_blas_occupancy_and_offline_context_persist_under_gpu_reserve_overri
         (handles, init)
     };
     let context_bytes = |items: &[cuteafd_core::memory_layout::Item]| -> u64 {
-        items.iter().filter(|i| i.group == "CUDA context" || i.group == "V4.1 selected native modules")
+        items.iter().filter(|i| i.group == "CUDA context" || i.group == "V4.1 native modules")
             .map(|i| i.bytes).sum()
     };
     for gpu in 0..2 {
@@ -8282,7 +8282,7 @@ fn v41_sm120_blas_occupancy_and_offline_context_persist_under_gpu_reserve_overri
             assert_eq!(blas_bytes(&devices[gpu].items), blas_bytes(&base_devices[gpu].items),
                 "gpu{gpu} GPU_RESERVE={reserve}: SM120 cuBLAS handles & BLAS init must persist");
             assert_eq!(context_bytes(&devices[gpu].items), context_bytes(&base_devices[gpu].items),
-                "gpu{gpu} GPU_RESERVE={reserve}: offline CUDA context & selected native modules must persist");
+                "gpu{gpu} GPU_RESERVE={reserve}: offline CUDA context & native modules must persist");
         }
     }
 }

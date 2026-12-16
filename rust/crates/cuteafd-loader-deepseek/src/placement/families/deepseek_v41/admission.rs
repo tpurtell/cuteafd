@@ -173,6 +173,9 @@ pub fn exl3_graphs_measured_serially(catalog: &cuteafd_loader_placement::Officia
 pub const CONTEXT_OWNER: &str = "CUDA context";
 pub const MODULE_OWNER: &str = "module images";
 pub const RUNTIME_OWNERS: [&str; 2] = [CONTEXT_OWNER, MODULE_OWNER];
+/// What the native library's modules take on each SM120 card before any weight loads. Over 150 V4.1 samples from
+/// 13 to 16 December 2026 all had exactly this, on one and two RTX, for MXFP4 and EXL3, with and without the drafter (#899).
+pub const MODULE_BYTES: u64 = 82 << 20;
 
 /// Whether GPU_RESERVE replaces optional runtime-growth owners. Sampled
 /// physical occupancy remains protected in every reserve mode.

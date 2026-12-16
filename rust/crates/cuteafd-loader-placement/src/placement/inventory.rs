@@ -482,10 +482,8 @@ impl ProgramSet {
     /// Offline estimate of the module bytes a family's programs take on one
     /// device: calibrated on MiMo's selected set (35,651,584 B, SM120,
     /// 2026-10-09), scaled 2 MiB per 16 programs over an unverified 32 MiB
-    /// base. It prices `plan --layout` only, as `Basis::Estimated`: V4.1's
-    /// selected set measures 83,886,080 B, so this understates it, and serve
-    /// charges the measured pre-weight drop instead
-    /// (`deepseek_v41::admission::runtime_base`).
+    /// base. It prices `plan --layout` only, as `Basis::Estimated`. V4.1 plans
+    /// its measured `deepseek_v41::admission::MODULE_BYTES` instead.
     pub fn module_bytes(&self) -> u64 {
         (self.names.len() as u64).div_ceil(16).max(1) * 2 * MIB + 32 * MIB
     }

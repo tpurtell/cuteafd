@@ -252,18 +252,6 @@ pub fn blas_owners(ranks: usize, head: cuteafd_loader_placement::placement::plan
     Ok(owners)
 }
 
-/// Draft-row bucket a concurrency and resolved decode-lane count select: the
-/// smallest compiled draft shape a lane's live rows fit. Offline layout and
-/// serving admission both select modules with it, so the predicted module set
-/// and the one the drafter loads are the same.
-pub fn draft_rows(concurrency: u64, lanes: u64) -> u64 {
-    let live = cuteafd_core::v41_draft_members(concurrency.div_ceil(lanes.max(1)) as usize, cuteafd_core::MAX_DSPARK_PROPOSALS) as u64 * cuteafd_core::MAX_DSPARK_PROPOSALS as u64;
-    [16, 40, cuteafd_core::V41_DRAFT_LEGACY_ROWS as u64,
-        cuteafd_core::V41_DRAFT_WIDE_ROWS as u64].into_iter()
-        .find(|&rows| rows >= live)
-        .unwrap_or(cuteafd_core::V41_DRAFT_WIDE_ROWS as u64)
-}
-
 pub struct NativePrograms<'a> {
     manifest: &'a Value,
     sms: u32,
@@ -337,87 +325,23 @@ impl<'a> NativePrograms<'a> {
                 .context("V4.1 decode projection arena overflow"))
     }
 
-    /// Selected native projection modules, not the all-family PROGRAMS.json.
-    /// Each selected variant loads quantization and GEMM; grouped queries also
-    /// load their RoPE quantizer. The shared module formula includes fixed CUDA
-    /// kernels, but no BLAS residency or graph executables. `package` is the program manifest an
-    /// EXL3 checkpoint's matrices resolve their programs in.
-    pub fn modules(&self, decode_rows: u64, unit: u64, ranks: usize,
-        draft_rows: Option<u64>, package: Option<&Value>) -> Result<Vec<ProgramSet>> {
-        ensure!(matches!(ranks, 1 | 2), "invalid V4.1 module owners");
-        let trellis = self.trellis_programs(package)?;
-        let target = [(5120, 1280), (1280, 32768), (32768, 8192),
-            (8192, 5120), (5120, 512), (1280, 4096)];
-        (0..ranks).map(|rank| {
-            let mut selected = std::collections::BTreeSet::new();
-            let mut add = |rows, matrices: &[(u64, u64)], decode: bool| -> Result<()> {
-                let mut native = Vec::new();
-                for matrix in matrices {
-                    match trellis.get(matrix) {
-                        Some(programs) => selected.extend(programs.iter().cloned()),
-                        None => native.push(*matrix),
-                    }
-                }
-                let matrices = native.as_slice();
-                if matrices.is_empty() { return Ok(()); }
-                let plans = if decode {
-                    ProgramSet::v41_fp8_decode(self.manifest, matrices, rows, self.sms)?
-                } else {
-                    ProgramSet::v41_fp8(self.manifest, matrices, rows, self.sms)?
-                };
-                for label in plans.names {
-                    selected.insert(format!("{label}/quant"));
-                    selected.insert(format!("{label}/gemm"));
-                    let variant = self.manifest["variants"].as_array().context("missing native module variants")?.iter()
-                        .find(|variant| variant["label"].as_str() == Some(label.as_str()))
-                        .context("selected native module label disappeared")?;
-                    if variant["groups"].as_u64().unwrap_or(1) > 1 {
-                        selected.insert(format!("{label}/quant_rope"));
-                    }
-                }
-                Ok(())
-            };
-            let vocabulary = (5120, VOCAB / ranks as u64);
-            if trellis.contains_key(&vocabulary) { add(decode_rows, &[vocabulary], true)?; }
-            for (rows, decode) in [(decode_rows, true), (unit, false)] {
-                add(rows, &target, decode)?;
-                if rank == 0 { add(rows, &[(6144, 25600)], decode)?; }
-                add(rows, if ranks == 1 { &[(5120, 2304), (2304, 5120)] }
-                    else { &[(5120, 1152), (1152, 5120)] }, decode)?;
-            }
-            if rank == ranks - 1 {
-                if let Some(rows) = draft_rows {
-                    add(rows, &target, false)?;
-                    add(rows, &[(15360, 5120), (5120, 2304), (2304, 5120)], false)?;
-                }
-            }
-            Ok(ProgramSet { families: vec!["v41".into()],
-                names: selected.into_iter().collect(), scratch: Vec::new() })
-        }).collect()
-    }
-
-    /// The dense EXL3 programs of every matrix. One error names every geometry the package lacks.
-    fn trellis_programs(&self, package: Option<&Value>) -> Result<std::collections::BTreeMap<(u64, u64), Vec<String>>> {
+    /// Refuse a package without the dense EXL3 programs of every matrix. One error names every geometry it lacks.
+    pub fn require_trellis_programs(&self, package: &Value) -> Result<()> {
         use cuteafd_ffi::dense_trellis::{validate_package_geometry_bits, TrellisDType};
         use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
-        if self.trellis.is_empty() { return Ok(Default::default()); }
-        let package = package.context("V4.1 EXL3 matrices need the program manifest (PROGRAMS.json)")?;
-        let (mut programs, mut missing) = (std::collections::BTreeMap::new(), Vec::new());
-        for (key, layouts) in &self.trellis {
-            let names: &mut Vec<String> = programs.entry(*key).or_default();
-            for layout in layouts {
-                let [n, k] = layout.shape;
-                let side = if layout.side == TrellisSide::Input { 2 } else { 1 };
-                let dtype = if layout.stem == "head" { TrellisDType::F32 } else { TrellisDType::Bf16 };
-                match validate_package_geometry_bits(package, k, n, side, layout.bits, layout.codebook.marker(), 4096, dtype) {
-                    Ok(found) => names.extend(found),
-                    Err(error) => missing.push(format!("{k}x{n} K{} {}{} ({error})", layout.width(), layout.codebook.marker(),
-                        if side == 2 { " input half" } else { "" })),
-                }
+        let mut missing = Vec::new();
+        for layout in self.trellis.values().flatten() {
+            let [n, k] = layout.shape;
+            let side = if layout.side == TrellisSide::Input { 2 } else { 1 };
+            let dtype = if layout.stem == "head" { TrellisDType::F32 } else { TrellisDType::Bf16 };
+            if let Err(error) = validate_package_geometry_bits(package, k, n, side, layout.bits,
+                layout.codebook.marker(), 4096, dtype) {
+                missing.push(format!("{k}x{n} K{} {}{} ({error})", layout.width(), layout.codebook.marker(),
+                    if side == 2 { " input half" } else { "" }));
             }
         }
         ensure!(missing.is_empty(), "the dense_trellis_k6 package lacks V4.1 EXL3 programs: {}", missing.join(", "));
-        Ok(programs)
+        Ok(())
     }
 
     fn shared_ffn(&self, rows: u64) -> Result<u64> {
@@ -829,26 +753,6 @@ mod tests {
         demands.iter().find(|d| d.gpu == rank && d.group == group).unwrap().bytes
     }
 
-    #[test]
-    fn selected_native_modules_follow_devices_capacities_and_draft_home() -> Result<()> {
-        let manifest = manifest();
-        let programs = NativePrograms::new(&manifest, 188)?;
-        let target = programs.modules(DECODE_LANE_ROWS, 256, 2, None, None)?;
-        assert!(target[0].names.iter().any(|name| name.contains("6144_25600")));
-        assert!(!target[1].names.iter().any(|name| name.contains("6144_25600")));
-        assert!(target.iter().all(|set| set.names.iter().any(|name| name.contains("5120_1152"))));
-        assert!(target.iter().all(|set| !set.names.iter().any(|name| name.contains("_4096/"))));
-        let draft = programs.modules(DECODE_LANE_ROWS, 256, 2, Some(80), None)?;
-        assert_eq!(target[0], draft[0]);
-        assert!(draft[1].names.iter().any(|name| name.contains("15360_5120")));
-        assert!(draft[1].names.len() > target[1].names.len());
-        for set in draft {
-            assert_eq!(set.names.len(), set.names.iter().collect::<std::collections::BTreeSet<_>>().len());
-            assert!(set.scratch.is_empty());
-        }
-        Ok(())
-    }
-
     /// The planes per row around an EXL3 stage's experts, as the drafter's owners allocate them (#887 WS5a).
     #[test]
     fn exl3_draft_arenas_add_the_drafter_planes_to_each_card() {
@@ -1242,15 +1146,15 @@ mod tests {
     }
 
     #[test]
-    fn native_seven_draft_rows_select_the_wide_module_bucket_before_admission() {
+    fn native_seven_draft_rows_select_the_wide_capacity_before_admission() {
         for (requests, rows) in [(1, 16), (2, 16), (4, 16), (8, 40), (16, 80),
             (17, 80), (23, 256), (32, 256), (64, 256)] {
             let lanes = if requests == 1 { 1 } else { 2 };
-            assert_eq!(draft_rows(requests, lanes), rows, "C{requests}: seven-position lanes");
+            assert_eq!(draft_capacity(requests, lanes, 7).unwrap(), rows, "C{requests}: seven-position lanes");
         }
         // One lane carries every request's seven positions.
         for (requests, rows) in [(2, 16), (4, 40), (8, 80), (16, 256), (32, 256)] {
-            assert_eq!(draft_rows(requests, 1), rows, "C{requests}: one seven-position lane");
+            assert_eq!(draft_capacity(requests, 1, 7).unwrap(), rows, "C{requests}: one seven-position lane");
         }
     }
 

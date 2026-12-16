@@ -3698,7 +3698,7 @@ mod admission_tests {
             decode_lanes,
         )?;
         let arch_ctx = cuteafd_loader_placement::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
-        let mod_bytes = programs.modules(u64::from(decode_rows), u64::from(prefill_rows), 1, None, None)?[0].module_bytes();
+        let mod_bytes = families::deepseek_v41::admission::MODULE_BYTES;
         let preweight_used = arch_ctx + mod_bytes + cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41");
         let memory = vec![(rtx_total - usize::try_from(preweight_used)?, rtx_total)];
 
@@ -5872,12 +5872,8 @@ mod admission_tests {
         )?;
         let arch_ctx =
             cuteafd_loader_placement::placement::ArchContext::coordinator(rtx_total as u64, None).context_bytes;
-        let modules = programs.modules(u64::from(decode_rows), u64::from(prefill_rows), 2, None, None)?;
         let gpu_reserve = cuteafd_loader_placement::placement::reserve::gpu("deepseek_v41");
-        let preweight_used: Vec<u64> = modules
-            .iter()
-            .map(|m| arch_ctx + m.module_bytes() + gpu_reserve)
-            .collect();
+        let preweight_used = [arch_ctx + families::deepseek_v41::admission::MODULE_BYTES + gpu_reserve; 2];
         let memory: Vec<(usize, usize)> = preweight_used
             .iter()
             .map(|&used| (rtx_total - usize::try_from(used).unwrap(), rtx_total))

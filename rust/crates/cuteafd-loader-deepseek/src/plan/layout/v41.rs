@@ -213,12 +213,11 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     // and the routed-expert arenas are separate contract components.
     let mut physical = owners.fixed.iter().map(Owner::from_demand).collect::<Vec<_>>();
     let mut reserves = Vec::new();
-    let draft_rows = dspark.then(|| v41::owners::draft_rows(shape.concurrency, u64::from(lanes)));
-    let package: Option<serde_json::Value> = if exl3 {
+    if exl3 {
         let bytes = std::fs::read(manifest).with_context(|| format!("reading the program manifest {}", manifest.display()))?;
-        Some(serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", manifest.display()))?)
-    } else { None };
-    let modules = programs.modules(decode_rows, rows, ranks, draft_rows, package.as_ref())?;
+        programs.require_trellis_programs(&serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing {}", manifest.display()))?)?;
+    }
     let mut cards = Vec::with_capacity(ranks);
     for (gpu, &total) in options.rtx_bytes.iter().enumerate() {
         let arch = ArchContext::coordinator(total, None);
@@ -226,11 +225,8 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         devices[gpu].capacity_bytes = ceiling;
         devices[gpu].items.clear();
         cards.push((total, ceiling));
-        for (bytes, basis, source) in [
-            (arch.context_bytes, Basis::Calibrated, "CUDA context"),
-            (modules[gpu].module_bytes(), Basis::Estimated, "V4.1 selected native modules"),
-        ] {
-            reserves.push(Opaque { location: Location::coordinator(gpu as u8), bytes, basis,
+        for (bytes, source) in [(arch.context_bytes, "CUDA context"), (admission::MODULE_BYTES, "V4.1 native modules")] {
+            reserves.push(Opaque { location: Location::coordinator(gpu as u8), bytes, basis: Basis::Calibrated,
                 lifetime: Lifetime::RESIDENT, source: source.into(), physical: true });
         }
         reserves.push(admission::graph_allowance(ranks, gpu, lanes, options.decode_rows, options.decode_graphs,
