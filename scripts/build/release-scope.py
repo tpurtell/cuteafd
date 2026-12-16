@@ -454,9 +454,13 @@ def check_qwen4_moe_kit(root, role, contract):
     role = 'spark' if role == 'expert' else role
     share, digest = root / 'share', lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
     kit = read_json(share / 'qwen4moe/kit.json')
-    receipts = {f'roles.{role}': kit.get('roles', {}).get(role) or {}}
+    roles = kit.get('roles', {})
+    receipts = {f'roles/{role}/role-receipt.json': roles.get(role) or {}}
     if role == 'coordinator':
-        receipts['core'] = kit.get('core') or {}
+        # FP8 experts on a Spark need the Spark build's receipt, which build.sh attaches.
+        require(roles.get('spark'), 'qwen4moe coordinator kit has no Spark receipt')
+        receipts['roles/spark/role-receipt.json'] = roles['spark']
+        receipts['core/core-receipt.json'] = kit.get('core') or {}
     require((kit.get('schema'), kit.get('role'), kit.get('sm')) == (contract['schema'], role, contract['sm'][role]),
             f'qwen4moe kit is not a {contract["schema"]} {role} kit')
     require(kit.get('manifest_sha256') == digest(share / 'PROGRAMS.json'),
@@ -464,8 +468,9 @@ def check_qwen4_moe_kit(root, role, contract):
     require(kit.get('library_sha256') == digest(root / 'lib/libcuteafd_native.so'),
             'qwen4moe kit was packaged with another native library')
     for name, record in receipts.items():
-        path = share / 'qwen4moe' / record.get('receipt', 'kit.json')
-        require(path.is_file() and digest(path) == record.get('receipt_sha256'), f'qwen4moe kit: {name} receipt mismatch')
+        path = share / 'qwen4moe' / name
+        require(record.get('receipt') == name and path.is_file() and digest(path) == record.get('receipt_sha256'),
+                f'qwen4moe kit: {name} receipt mismatch')
     names = {p.get('name') for p in read_json(share / 'PROGRAMS.json').get('programs', [])
              if p.get('family') == 'qwen4moe'}
     routed = {name for name in names if name.startswith(contract['routed_prefix'])}
@@ -628,7 +633,10 @@ def check_inventory(root, role, wanted, symbols=None):
                 missing = {'ergo_mxfp4', 'ergo_exl3'} - present
                 require(not missing, f'PROGRAMS.json missing Ergo Spark program families {sorted(missing)}')
             if entry['family'] == 'qwen4_moe':
-                check_qwen4_moe_kit(root, role, entry['qwen4_moe_kit'])
+                contract = json.dumps(entry['qwen4_moe_kit'], sort_keys=True)
+                if contract not in verified:
+                    check_qwen4_moe_kit(root, role, entry['qwen4_moe_kit'])
+                    verified.add(contract)
             if entry.get('exlr8'):
                 # Each role's table carries the fork's EXLR8 set for that role (the
                 # exporter records it); the coordinator's sits beside the family programs.

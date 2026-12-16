@@ -55,7 +55,8 @@ def _image(root, role, contract, programs=None):
         "schema": contract["schema"], "role": role, "sm": contract["sm"][role],
         "manifest_sha256": digest(share / "PROGRAMS.json"),
         "library_sha256": digest(lib / "libcuteafd_native.so"),
-        "roles": {role: receipt(f"roles/{role}/role-receipt.json")},
+        "roles": {name: receipt(f"roles/{name}/role-receipt.json")
+                  for name in {"coordinator": ("coordinator", "spark"), "spark": ("spark",)}[role]},
         "core": receipt("core/core-receipt.json") if role == "coordinator" else None}))
     return root
 
@@ -192,6 +193,51 @@ def test_image_kit_check(release, tmp_path, role):
     if role == "coordinator":
         with pytest.raises(ValueError, match="missing Qwen4 MoE core programs"):
             check(_image(tmp_path / "core", kit_role, contract, routed + contract["core"][1:]))
+
+
+def _edit_kit(root, edit):
+    path = root / "share/qwen4moe/kit.json"
+    kit = json.loads(path.read_text())
+    edit(kit)
+    path.write_text(json.dumps(kit))
+
+
+def test_coordinator_image_needs_the_spark_receipt(release, tmp_path):
+    contract = release.scopes_module(ROOT).qwen4_moe_kit_contract()
+    check = lambda root: release.check_inventory(root, "coordinator", [_entry(contract)], symbols=set())
+    root = _image(tmp_path / "unattached", "coordinator", contract)
+    _edit_kit(root, lambda kit: kit["roles"].pop("spark"))
+    with pytest.raises(ValueError, match="has no Spark receipt"):
+        check(root)
+    root = _image(tmp_path / "missing", "coordinator", contract)
+    (root / "share/qwen4moe/roles/spark/role-receipt.json").unlink()
+    with pytest.raises(ValueError, match="roles/spark/role-receipt.json receipt mismatch"):
+        check(root)
+
+
+@pytest.mark.parametrize("role,name", [("coordinator", "coordinator"), ("coordinator", "spark"),
+                                       ("coordinator", "core"), ("expert", "spark")])
+def test_image_kit_receipts_are_at_the_packagers_paths(release, tmp_path, role, name):
+    contract = release.scopes_module(ROOT).qwen4_moe_kit_contract()
+    root = _image(tmp_path, "spark" if role == "expert" else role, contract)
+    record = lambda kit: kit["core"] if name == "core" else kit["roles"][name]
+    folder = root / "share/qwen4moe"
+    original = record(json.loads((folder / "kit.json").read_text()))["receipt"]
+    (folder / "elsewhere.json").write_bytes((folder / original).read_bytes())
+    _edit_kit(root, lambda kit: record(kit).update(receipt="elsewhere.json"))
+    with pytest.raises(ValueError, match=f"{original} receipt mismatch"):
+        release.check_inventory(root, role, [_entry(contract)], symbols=set())
+
+
+def test_image_kit_is_checked_once_per_role_and_image(release, tmp_path, monkeypatch):
+    contract = release.scopes_module(ROOT).qwen4_moe_kit_contract()
+    calls, check = [], release.check_qwen4_moe_kit
+    monkeypatch.setattr(release, "check_qwen4_moe_kit", lambda *args: (calls.append(args[:2]), check(*args)))
+    images = [(_image(tmp_path / role, "spark" if role == "expert" else role, contract), role)
+              for role in ("coordinator", "expert")]
+    for root, role in images:
+        release.check_inventory(root, role, [_entry(contract), {**_entry(contract), "name": "other"}], symbols=set())
+    assert calls == images
 
 
 def test_image_without_qwen4_moe_needs_no_kit(release, tmp_path):
