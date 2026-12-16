@@ -3,7 +3,9 @@
 The v9 card set moves to the official `deepseek-ai/DeepSeek-V4.1-Flash-1214`
 checkpoint with `ENGRAM_PLACEMENT=auto` (`local` / `mmap classic` on min `1×3`,
 `spark` RemoteArena offload on max `2×6`) and retires both v8 StridedPLE cards
-(alongside the earlier v6 Flash-1017 cards). The 1017 and StridedPLE
+(alongside the earlier v6 Flash-1017 cards). It also has one card for each of
+the two Mia DS4.1 EXL3 quants of 1214: 2.9 bpw on 1 RTX held to 31.8 GiB with
+2 Sparks, and 2.5 bpw on 2 RTX without Sparks. The 1017 and StridedPLE
 checkpoints, example configs, serving support, and historical measurements
 remain available.
 
@@ -123,8 +125,9 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
   genuine headroom decline -> siblings released `0 B` -> mapped-only local
   fallback `preloaded_bytes = 0`, `other_bytes = 0`); G6 exact accounting
   `other_bytes = 0` active and post-fallback.
-- Routed experts run on 2, 3, 4 or 6 Spark ranks over `expertd-native`
-  (MXFP4, EXL3 K2.5/K3, or ModelOpt NVFP4); mHC hyper-connections mix the
+- Routed experts run on 2 to 8 Spark ranks over `expertd-native` (MXFP4 or
+  EXL3 K2.5/K3; ModelOpt NVFP4 on 2, 3, 4 or 6). EXL3 experts also run on the
+  RTX without Sparks. mHC hyper-connections mix the
   coordinator residual stream.
 - Speculator: three-stage dSpark drafter (`markov_head`, `confidence_head`,
   `main_proj`) with the full native seven-position block. The shared `history`

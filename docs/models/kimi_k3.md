@@ -43,8 +43,8 @@ K3 DFlash2 hidden-state compatibility remains independently unqualified.
 Inferact block dSpark integration is tracked in #2261: native BF16 weights,
 checkpoint-derived 2,048-token GQA window, rank-512 Markov confidence, shared
 policy/executor and target embedding/head. Unset/`auto` `SPECULATOR` selects DSpark
-for K3.1 targets, whatever the core view, GPU count or KV format. Other Kimi
-targets default to `off` and refuse `dspark`. This default doesn't mean every setup works: view,
+for K3.1 targets, whatever the core view, GPU count or KV format. K3 targets
+default to the `lightseekorg/kimi-k3-dflash2` DFlash2 drafter and refuse `dspark`. This default doesn't mean every setup works: view,
 KV, placement and memory checks still apply. `SPECULATOR_FP8=auto` selects FP8 projection weights and
 `DRAFT_KV_CACHE=fp8` stores the independent drafter rings. Explicit
 `SPECULATOR=off` wins; weight and ring precision overrides remain independent.

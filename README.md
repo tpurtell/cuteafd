@@ -427,7 +427,14 @@ Family pages hold supported checkpoints, engineering notes and known limits:
 [DeepSeek V4 Flash/Pro](docs/models/deepseek_v4.md),
 [GLM 5.3](docs/models/glm5.md), [GLM 5.3 Flash](docs/models/glm5_flash.md),
 [MiMo V2 Flash / V2.6 Pro](docs/models/mimo_v2.md),
-[Qwen 3.8 Flash Next](docs/models/qwen4.md). Every launch key and CLI option,
+[Qwen 3.8 Flash Next](docs/models/qwen4.md),
+[Qwen4-35B-A3B](docs/models/qwen4_moe.md), [dense Qwen](docs/models/qwen3_5.md),
+[Kimi K3 and K3.1](docs/models/kimi_k3.md), [Amazon Ergo](docs/models/ergo.md),
+[LFM3](docs/models/lfm3.md), [Mistral Large 4](docs/models/mistral_large4.md),
+[Step-5](docs/models/step5.md), [Muse Spark](docs/models/muse_spark.md),
+[MiniMax M3](docs/models/minimax_m3.md), [Inkling 2](docs/models/inkling2.md),
+[Inkling 2 Mini](docs/models/inkling2_mini.md), [Hy4](docs/models/hy4.md),
+[Hy4-flash](docs/models/hy4_flash.md), [ERNIE 5.5 Flash](docs/models/ernie55_flash.md). Every launch key and CLI option,
 with defaults and per-family support: [Options](docs/options.md).
 
 ## Storage
@@ -481,16 +488,14 @@ restores the saved originals. Details: [Host tuning](docs/host-tuning.md).
    admission for V4, V4.1 and Qwen; the engine spelling is `--pool-tokens 0`.
    V4.1 keeps its existing pool policy when this option is omitted.
 3. `./run.sh` launches the release images named in the config,
-   `ghcr.io/tpurtell/cuteafd-coordinator:v3.0.0` on the RTX host and
-   `ghcr.io/tpurtell/cuteafd-spark-expert:v3.0.0` on each Spark; `docker pull`
+   `ghcr.io/tpurtell/cuteafd-coordinator` on the RTX host and
+   `ghcr.io/tpurtell/cuteafd-spark-expert` on each Spark; `docker pull`
    them on those hosts first (`./run.sh` does not pull). `./wip.sh --slot S --role both`
    plus `./run.sh --wip S --restart` is the faster loop while iterating.
 
-V4.1 defaults to `CUTEAFD_V41_FP8_HEAD=all`: one E4M3 vocabulary head
-(or one shard per GPU) shared by target and dSpark, with BF16 released after
-packing. `off` selects BF16; experimental `draft` retains BF16 for the target
-and adds FP8 for dSpark. The accepted target-head quality gate and matched
-controls support the release default.
+V4.1's vocabulary head defaults to `V41_FP8_HEAD=packed`, an exact 12-bit copy
+of the BF16 target weights that dSpark also reads. `all`, `draft` and `off` are
+in [Options](docs/options.md); EXL3 checkpoints run their stored head.
 
 ## Working on it
 
