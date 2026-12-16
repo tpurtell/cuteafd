@@ -1624,7 +1624,7 @@ def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, 
     path = EXAMPLES / name
     text = path.read_text()
     assert not any(private in text.lower() for private in PRIVATE), name
-    assert f"./run.sh --config examples/configs/{name} --wip SLOT --dry-run" in text
+    assert f"./run.sh --config examples/configs/{name} --dry-run" in text
     expected = {
         "MODEL_ID": "LiquidAI/LFM3-1.7B-NVFP4",
         "MODEL_REVISION": "cfe4b5eabe33e828256f760f72c0af600ceff0ad",
