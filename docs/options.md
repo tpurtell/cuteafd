@@ -1560,8 +1560,12 @@ when the server has no drafter or its effective draft policy is `off`.
 | Value | What runs |
 | --- | --- |
 | `auto` (default) | INT8 where the installed expert package has the programs: FITQ and FITQp on GLM Flash and Qwen4 MoE. Everything else prefills at 16 bits. |
-| `int8` | INT8, or the launch is refused: before any weight is loaded, when the expert package of the chosen layout has no INT8 programs. The message names the model. It never falls back to 16 bits. |
+| `int8` | INT8, or the launch is refused. `cuteafd plan`, and so `./run.sh --dry-run`, refuses it for every other family and checkpoint, with or without Sparks, and for an RTX expert package without the programs. The server refuses the same before it loads any weight. The message names the model. It never falls back to 16 bits. |
 | `exact` | 16 bits everywhere. |
+
+Benchmark cards report what ran as `exl3-prefill`: `int8`, `exact`, or each part by name when they differ, such as
+`core:int8,rtx:exact` for a compact FITQ core beside an expert package without INT8 programs. A card shows it as a
+changed option only when it is not what `auto` would have run.
 
 With INT8 prefill, FITQ and FITQp checkpoints use INT8 activations in two places. Both depend on how many rows a prefill step has, so INT8 prefill is not bit-stable across
 step sizes:

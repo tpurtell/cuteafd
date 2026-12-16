@@ -370,10 +370,6 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             .with_encoders(encoders.clone());
         // MC quants: the routed experts are the shared EXL3 executor's owners from the
         // exl3-qwen4moe package installed beside the selected PROGRAMS.json (#610).
-        if model.publication() == Publication::Fp8 {
-            opts.fitq_prefill.routed_for(None, false).map_err(|error| anyhow::anyhow!("{}: {error}",
-                cuteafd_loader_placement::plan::checkpoint::model_name(&input.checkpoint().snapshot)))?;
-        }
         let recipe = match model.publication() {
             Publication::Fp8 if ranks > 0 => recipe.with_fp8_spark_rings(cuteafd_loader_plan::plan::layout::configured_spark_rings()?),
             Publication::Fp8 => recipe,

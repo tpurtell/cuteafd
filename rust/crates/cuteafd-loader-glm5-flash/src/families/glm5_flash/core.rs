@@ -105,6 +105,12 @@ pub struct CoreInventory {
 pub use cuteafd_loader_placement::{formats::native_attention::NativeLayout, formats::native_attention::NativeProjection};
 
 impl CoreInventory {
+    /// Whether a projection of this core is stored in FITQ, which is what int8 prefill runs on. The LM head never does.
+    pub fn runs_fitq(&self) -> bool {
+        self.projections.iter().any(|(stem, projection)| stem != "lm_head"
+            && projection.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq)
+    }
+
     pub fn from_checkpoint(cfg: &GlmNextConfig, checkpoint: &Checkpoint) -> Result<Self> {
         checkpoint.validate_fp8_roles("GLM Flash", |name| {
             let stem = name.strip_suffix(".weight").unwrap_or(name);
@@ -1721,6 +1727,7 @@ mod tests {
 
         let root = tempfile::tempdir()?;
         let (manifest_path, draft) = write_fitq_package(root.path(), 8, None)?;
+        let packages = manifest_path.with_file_name("exl3").join("exl3-glmf-k46-fitq");
 
         let input = testing::BudgetedPlanInput::open_with_families(root.path(), crate::FAMILIES)?;
         let base_layout = LayoutOptions {
@@ -1749,6 +1756,25 @@ mod tests {
             fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Int8, ..base_layout.clone() }), ..auto_opts.clone() })?;
         assert!(!asked.executable() && format!("{:?}", asked.hints).contains(": EXL3_PREFILL=int8 needs int8 prefill programs"),
             "{}", cuteafd_loader_plan::plan::render(&asked));
+
+        // With int8 programs for one prefill capacity only, the package is incomplete: `auto` refuses it too, as the
+        // engine does. `exact`, which does not need them, places the routed layers on the RTX.
+        let partial = packages.join("rtx-tp2/m256-a8");
+        std::fs::create_dir(&partial)?;
+        let mut a8: serde_json::Value = serde_json::from_slice(&std::fs::read(packages.join("rtx-tp2/m256/v41_exl3.json"))?)?;
+        a8["activations"] = json!("a8");
+        std::fs::write(partial.join("v41_exl3.json"), a8.to_string())?;
+        for request in [cuteafd_loader_placement::plan::fitq_prefill::Request::Auto, cuteafd_loader_placement::plan::fitq_prefill::Request::Exact] {
+            let report = input.plan(&PlanOptions { layout: Some(LayoutOptions { fitq_prefill: request, ..base_layout.clone() }),
+                ..auto_opts.clone() })?;
+            if request == cuteafd_loader_placement::plan::fitq_prefill::Request::Exact {
+                assert!(report.executable() && report.onboard_layers == Some(42), "{}", cuteafd_loader_plan::plan::render(&report));
+            } else {
+                assert!(!report.executable() && format!("{:?}", report.hints).contains("EXL3_PREFILL=exact keeps A16"),
+                    "{}", cuteafd_loader_plan::plan::render(&report));
+            }
+        }
+        std::fs::remove_dir_all(&partial)?;
 
         // 1. Exact #840: 2 RTX + 2 Sparks, VISION=auto, RTX_EXPERT_LAYERS unset -> all 42 layers
         //    onboard onto RTX, Vision stays on Spark 0, prefill resolves to 1 x 4096.

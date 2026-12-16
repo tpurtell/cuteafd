@@ -1204,6 +1204,12 @@ pub fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut Pl
         report.refuse_placement(reason.clone(), "Use a supported boot-time concurrency or add the named program capacity.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
     }
+    if let Err(error) = options.fitq_prefill.check_checkpoint(&input.checkpoint().snapshot, family,
+        cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&input.checkpoint().config)) {
+        let reason = error.to_string();
+        report.refuse_placement(reason.clone(), "Leave EXL3_PREFILL at auto or set it to exact.");
+        return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
+    }
     if options.mimo_prefix_entries == u64::MAX {
         options.mimo_prefix_entries = cuteafd_core::concurrency::prefix_entries(concurrency);
     }

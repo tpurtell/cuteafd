@@ -51,13 +51,59 @@ impl Request {
         match self {
             Self::Auto | Self::Int8 if runs => Ok(Policy::Int8),
             Self::Auto | Self::Exact => Ok(Policy::Exact),
-            Self::Int8 => anyhow::bail!("{KEY}=int8 needs int8 prefill programs, and {} none; leave {KEY} at auto \
-                or set it to exact to prefill at 16 bits", match codebook {
-                    Some(codebook) => format!("the {} expert package this layout runs has", codebook.marker().to_uppercase()),
-                    None => "this checkpoint's experts (not EXL3) have".into(),
-                }),
+            Self::Int8 => Err(no_int8(&match codebook {
+                Some(codebook) => format!("the {} expert package this layout runs has none", codebook.marker().to_uppercase()),
+                None => "this launch runs no EXL3 experts".into(),
+            })),
         }
     }
+    /// The check every plan and every engine makes before anything else (#898): `int8` is refused, with the name of
+    /// the model at `snapshot`, where no package could have the programs for it. That is any family without an int8
+    /// prefill path and any other `codebook` than the one it has the path for (`None`: no EXL3 experts). Whether the
+    /// installed package has them is checked where its programs are read ([`Self::routed_for`]).
+    pub fn check_checkpoint(self, snapshot: &std::path::Path, family: &str,
+        codebook: Option<cuteafd_loader_io::Exl3Codebook>) -> anyhow::Result<()> {
+        match int8_codebook(family) {
+            _ if self != Self::Int8 => Ok(()),
+            None => Err(no_int8(&format!("CuteAFD has none for {family}"))),
+            Some(has) => self.routed_for(codebook, codebook == Some(has)).map(drop),
+        }.map_err(|error| anyhow::anyhow!("{}: {error}", super::checkpoint::model_name(snapshot)))
+    }
+}
+
+/// The codebook whose experts `family` can prefill in int8. `None`: it has no int8 prefill path.
+pub fn int8_codebook(family: &str) -> Option<cuteafd_loader_io::Exl3Codebook> {
+    matches!(family, "glm5_flash" | "qwen4_moe").then_some(cuteafd_loader_io::Exl3Codebook::Fitq)
+}
+
+/// The codebook of the EXL3 weights a checkpoint's `config.json` declares. `None`: it declares none.
+pub fn declared_codebook(config: &serde_json::Value) -> Option<cuteafd_loader_io::Exl3Codebook> {
+    let declared = &config["quantization_config"];
+    // Checkpoints from before the key are MCG.
+    (declared["quant_method"] == "exl3").then(|| declared["codebook"].as_str().unwrap_or("mcg"))
+        .and_then(cuteafd_loader_io::Exl3Codebook::from_marker)
+}
+
+fn no_int8(why: &str) -> anyhow::Error {
+    anyhow::anyhow!("{KEY}=int8 needs int8 prefill programs, and {why}; leave {KEY} at auto or set it to exact to \
+        prefill at 16 bits")
+}
+
+/// What a server reports for its setting, and for the same launch under `auto`, so that a launch that sets nothing
+/// shows no changed option. `parts` names every part of the launch that could prefill in int8 and what it runs under
+/// a request: one mode when they agree (`exact` when there is none), else each part's.
+pub fn reported(request: Request, parts: impl Fn(Request) -> anyhow::Result<Vec<(&'static str, Policy)>>)
+    -> anyhow::Result<(String, String)> {
+    let text = |request| parts(request).map(|parts| match parts.split_first() {
+        None => Policy::Exact.to_string(),
+        Some(((_, first), rest)) if rest.iter().all(|(_, policy)| policy == first) => first.to_string(),
+        Some(_) => parts.iter().map(|(part, policy)| format!("{part}:{policy}")).collect::<Vec<_>>().join(","),
+    });
+    let value = text(request)?;
+    // `exact` also serves a package that `auto` refuses. Int8 is what `auto` was looking for there.
+    let default = if request == Request::Auto { value.clone() }
+        else { text(Request::Auto).unwrap_or_else(|_| Policy::Int8.to_string()) };
+    Ok((value, default))
 }
 
 /// What a package runs: a resolved [`Request`].
@@ -143,7 +189,7 @@ mod tests {
             let error = asked.unwrap_err().to_string();
             assert!(error.contains("EXL3_PREFILL=int8 needs int8 prefill programs")
                 && error.contains("leave EXL3_PREFILL at auto or set it to exact"), "{error}");
-            assert!(error.contains(codebook.map_or("not EXL3".into(), |c| c.marker().to_uppercase()).as_str()), "{error}");
+            assert!(error.contains(codebook.map_or("no EXL3 experts".into(), |c| c.marker().to_uppercase()).as_str()), "{error}");
         }
         // FITQ's dense core: no package choice, and only `exact` keeps it at 16 bits.
         for (request, core) in [(Request::Auto, Policy::Int8), (Request::Int8, Policy::Int8), (Request::Exact, Policy::Exact)] {
@@ -163,6 +209,60 @@ mod tests {
         for value in ["", "on", "off", "AUTO", "INT8", "a8"] {
             assert!(value.parse::<Request>().unwrap_err().contains("EXL3_PREFILL must be auto, int8 or exact"));
         }
+    }
+
+    /// No family may ignore `int8`: the shared check refuses it by model name for every family without an int8 path
+    /// and for every checkpoint of the others that has no FITQ experts. `auto` and `exact` pass everywhere.
+    #[test]
+    fn int8_is_refused_by_model_name_wherever_no_package_could_run_it() {
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg, Mul1};
+        let snapshot = std::path::Path::new("/hub/models--org--Model/snapshots/abc");
+        let declared = |quant: serde_json::Value| declared_codebook(&serde_json::json!({"quantization_config": quant}));
+        use serde_json::json;
+        assert_eq!([json!({"quant_method": "exl3", "codebook": "fitq"}), json!({"quant_method": "exl3", "codebook": "mul1"}),
+            json!({"quant_method": "exl3"}), json!({"quant_method": "fp8"}), json!(null)].map(declared),
+            [Some(Fitq), Some(Mul1), Some(Mcg), None, None]);
+        for family in ["glm5_flash", "qwen4_moe", "qwen4", "kimi_k3", "hy4", "inkling2", "deepseek_v41", "lfm3", "unknown"] {
+            let has_path = matches!(family, "glm5_flash" | "qwen4_moe");
+            for codebook in [None, Some(Fitq), Some(Mcg), Some(Mul1)] {
+                for request in [Request::Auto, Request::Exact] { request.check_checkpoint(snapshot, family, codebook).unwrap(); }
+                let asked = Request::Int8.check_checkpoint(snapshot, family, codebook);
+                if has_path && codebook == Some(Fitq) { asked.unwrap(); continue; }
+                let error = asked.unwrap_err().to_string();
+                assert!(error.starts_with("org/Model: EXL3_PREFILL=int8 needs int8 prefill programs, and ")
+                    && error.contains("leave EXL3_PREFILL at auto or set it to exact"), "{error}");
+                assert_eq!(error.contains(&format!("CuteAFD has none for {family}")), !has_path, "{error}");
+            }
+        }
+    }
+
+    /// The reported setting is what runs, and its default what `auto` runs for the same launch: equal, so no changed
+    /// option, when nothing is set, whether or not the package has int8 programs.
+    #[test]
+    fn the_reported_setting_is_what_runs_beside_what_auto_would_run() {
+        let launch = |core: bool, rtx: Option<bool>, sparks: Option<bool>| move |request: Request| -> anyhow::Result<_> {
+            let mut parts = Vec::new();
+            if core { parts.push(("core", request.fitq_core())); }
+            for (part, ships_a8) in [("rtx", rtx), ("sparks", sparks)] {
+                if let Some(ships_a8) = ships_a8 {
+                    parts.push((part, request.routed_for(Some(cuteafd_loader_io::Exl3Codebook::Fitq), ships_a8)?));
+                }
+            }
+            Ok(parts)
+        };
+        let pair = |value: &str, default: &str| (value.to_owned(), default.to_owned());
+        for (parts, auto) in [((false, None, None), "exact"), ((true, None, None), "int8"), ((true, Some(true), Some(true)), "int8"),
+            ((false, Some(false), None), "exact"), ((true, Some(false), None), "core:int8,rtx:exact"),
+            ((false, Some(false), Some(true)), "rtx:exact,sparks:int8")] {
+            let parts = launch(parts.0, parts.1, parts.2);
+            assert_eq!(reported(Request::Auto, parts).unwrap(), pair(auto, auto));
+            assert_eq!(reported(Request::Exact, parts).unwrap(), pair("exact", auto));
+        }
+        assert_eq!(reported(Request::Int8, launch(true, Some(true), None)).unwrap(), pair("int8", "int8"));
+        assert!(reported(Request::Int8, launch(true, Some(false), None)).is_err());
+        // A package `auto` refuses, served with `exact`.
+        let refused = |request| if request == Request::Exact { Ok(vec![("rtx", Policy::Exact)]) } else { anyhow::bail!("refused") };
+        assert_eq!(reported(Request::Exact, refused).unwrap(), pair("exact", "int8"));
     }
 
     #[test]

@@ -363,7 +363,7 @@ fn serving_admission_needs_a_solved_layout_and_the_sealed_kit() {
     asked.layout.as_mut().unwrap().fitq_prefill = cuteafd_loader_placement::plan::fitq_prefill::Request::Int8;
     let asked = input.plan(&asked).unwrap();
     assert!(!asked.native_serving_admitted && asked.hints.iter().any(|hint| hint.what.contains(&format!(
-        "{}: EXL3_PREFILL=int8 needs int8 prefill programs, and this checkpoint's experts (not EXL3) have none",
+        "{}: EXL3_PREFILL=int8 needs int8 prefill programs, and this launch runs no EXL3 experts",
         snap_dir.path().display()))), "{:?}", asked.hints);
 
     // 5. Calibrated SingleSparks and DualSparks solve QwenMoe placement cleanly on a

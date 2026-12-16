@@ -237,7 +237,7 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
             .then(|| exl3_catalog_segment_width(catalog, geometry, working.spark_ranks))
             .flatten();
         let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Fitq);
-        let resolved = catalog.routed_prefill_by_codebook(requested)?;
+        let resolved = catalog.worker_prefill_by_codebook(requested)?;
         return Ok((exl3_owner_bytes_for(family, geometry, extent, segment_width, fitq)?, resolved));
     }
     anyhow::ensure!(!working.spark_layers.is_empty(), "EXL3 worker has no retained layers");

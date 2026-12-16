@@ -1703,6 +1703,8 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             if args.no_speculator { Some("off") } else { (requested_speculator != "auto").then_some(requested_speculator.as_str()) },cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?));
     }
     if args.resolve_settings_only {
+        args.fitq_prefill.check_checkpoint(&snapshot, family,
+            cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&family_config))?;
         if family == "inkling2_mini" { check_mini_bms_record(&args, &family_config)?; }
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
         if matches!(family, "glm5" | "mistral_large4") {
@@ -4965,6 +4967,34 @@ mod tests {
         }
         if !hy4_lane {
             settings_only_kv_check(dir.path(), hy4("hy_v4_vl"), "MLA_KV_CACHE=i4\n", true);
+        }
+    }
+
+    /// run-family.sh asks this before --restart stops anything: `EXL3_PREFILL=int8` needs FITQ experts and a family
+    /// that prefills them in int8.
+    #[test]
+    fn settings_only_plan_refuses_int8_prefill_the_checkpoint_cannot_run() {
+        use cuteafd_loader_placement::plan::testing;
+        let quantized = |mut config: serde_json::Value, quant: serde_json::Value| { config["quantization_config"] = quant; config };
+        for (config, runs) in [
+            (quantized(testing::glm5_flash_config(2), serde_json::json!({"quant_method": "exl3", "codebook": "fitq"})), true),
+            (testing::qwen4_moe_mc_config("fitq", 4), true),
+            (quantized(testing::glm5_flash_config(2), serde_json::json!({"quant_method": "exl3"})), false),
+            (testing::glm5_flash_config(2), false), (testing::qwen4_moe_mc_config("mul1", 4), false),
+            (testing::qwen4_config(2), false), (testing::kimi_k3_config(), false),
+        ] {
+            for (value, refused) in [("auto", false), ("exact", false), ("int8", !runs)] {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+                let launch = dir.path().join("launch.config");
+                std::fs::write(&launch, format!("EXL3_PREFILL={value}\n")).unwrap();
+                let mut request = args(dir.path(), 0, false);
+                (request.config, request.layout, request.resolve_settings_only) = (Some(launch), false, true);
+                request.speculator = "off".into();
+                let result = run_plan(request).map_err(|error| format!("{error:#}"));
+                assert_eq!(result.is_err(), refused, "{value}: {result:?} {config}");
+                if let Err(error) = result { assert!(error.contains("EXL3_PREFILL=int8 needs int8 prefill programs"), "{error}"); }
+            }
         }
     }
 

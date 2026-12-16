@@ -58,6 +58,12 @@ impl CompactCore {
         match &self.core { Keep::Trellis(core) => SplitCore::Trellis(core), Keep::Fp8(core) => SplitCore::Fp8(core) }
     }
 
+    /// Whether a projection of this core is stored in FITQ, which is what int8 prefill runs on. The LM head never does.
+    pub fn runs_fitq(&self) -> bool {
+        matches!(&self.core, Keep::Trellis(core) if core.iter().any(|(stem, projection)| !stem.ends_with("lm_head")
+            && projection.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq))
+    }
+
     /// The program family the bound projections load from (`pending_code` charges it).
     pub fn program_family(&self) -> &'static str {
         match self.core { Keep::Trellis(_) => "dense_trellis_k6", Keep::Fp8(_) => "native_attention" }
