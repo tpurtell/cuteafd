@@ -1,7 +1,7 @@
 //! Physical layouts for independently retired V4.1 workspace sets.
+use cuteafd_loader_placement::{formats::trellis_core::{CoreWeightLayout, ProjectionScratchLayout}, serving_capacity::WeightArenaLayout};
 use anyhow::{ensure, Result};
-use cuteafd_core::aligned_device::DEVICE_ALIGN_64K;
-use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+use cuteafd_core::aligned_device::{aligned_64k_raw_bytes, DEVICE_ALIGN_64K};
 
 const ALIGN_256: usize = WeightArenaLayout::ALIGNMENT;
 
@@ -90,10 +90,54 @@ pub fn projection(rows: usize, k: usize, n: usize, scratch: usize, owned_input: 
     layout("draft-projection", planes)
 }
 
+/// One device buffer of `v41_trellis_core::GroupedWoA`: the bytes its programs see, and whether they start on a 64 KiB
+/// page. The plan and the runtime both read it, so neither counts a pad on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WoABuffer { pub bytes: usize, pub aligned_64k: bool }
+
+impl WoABuffer {
+    /// Device bytes of its own allocation.
+    pub fn allocated(self) -> Result<usize> {
+        if self.aligned_64k { Ok(aligned_64k_raw_bytes(self.bytes)?) } else { Ok(self.bytes) }
+    }
+}
+
+/// Planes of the owner that runs the eight EXL3 slices of `attn.wo_a` (`v41_trellis_core::GroupedWoA`) on units of
+/// `rows`, BF16: the rows after the inverse RoPE, one slice's gathered input and its output.
+pub fn grouped_wo_a_planes(rows: usize) -> [WoABuffer; 3] {
+    [(32768, false), (4096, true), (1024, false)].map(|(width, aligned_64k)| WoABuffer { bytes: rows * width * 2, aligned_64k })
+}
+
+/// Every device allocation of that owner: the packed scratch of `slice`'s program, then the planes.
+pub fn grouped_wo_a(slice: &CoreWeightLayout, rows: usize) -> Result<[usize; 4]> {
+    let [rotated, slice_in, slice_out] = grouped_wo_a_planes(rows);
+    Ok([ProjectionScratchLayout::for_weight(slice, rows)?.packed_aligned_64k_bytes()?, rotated.allocated()?,
+        slice_in.allocated()?, slice_out.allocated()?])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cuteafd_core::aligned_device::aligned_64k_raw_bytes;
+
+    fn slice(bits: usize) -> Result<CoreWeightLayout> {
+        use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, CoreSplit};
+        CoreWeightLayout::new(&CoreProjection { stem: "layers.0.attn.wo_a.slice.0".into(), shape: [1024, 4096],
+            stored_outputs: 1024, bits, codebook: Exl3Codebook::Mul1, rotation: 128, split: CoreSplit::Whole, source_bytes: 0 },
+            TrellisSide::Output, 0, 1)
+    }
+
+    /// The plan's bytes of `wo_a` before its owner existed: the aligned scratch, then the three planes, one padded.
+    #[test]
+    fn the_wo_a_owner_takes_what_its_parts_took() -> Result<()> {
+        for (bits, rows) in [(5, 64), (5, 2752), (4, 48), (3, 80)] {
+            let scratch = 8192 * rows + 4096 * rows + 16384 * rows.min(129) + 256 + 8 + DEVICE_ALIGN_64K_PAD;
+            assert_eq!(grouped_wo_a(&slice(bits)?, rows)?,
+                [scratch, 65536 * rows, 8192 * rows + DEVICE_ALIGN_64K_PAD, 2048 * rows], "K{bits} {rows} rows");
+        }
+        Ok(())
+    }
 
     #[test]
     fn census9_components_match_payloads_and_independent_backing_tails() -> Result<()> {

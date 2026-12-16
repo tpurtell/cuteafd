@@ -349,18 +349,15 @@ impl<'a> NativePrograms<'a> {
                 .context("V4.1 projection arena overflow"))
     }
 
-    /// Planes around the eight EXL3 groups of `wo_a` (`v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES`): the rotated
-    /// BF16 rows, which the FP8 kernel rotates itself, then one group's 64 KiB-aligned gathered input and its output.
-    fn grouped_output_staging(&self, rows: u64) -> Vec<u64> {
-        if self.trellis.contains_key(&(32768, 8192)) {
-            vec![
-                rows * 32768 * 2,
-                cuteafd_core::aligned_device::aligned_64k_backing_bytes_u64(rows * 4096 * 2),
-                rows * 1024 * 2,
-            ]
-        } else {
-            Vec::new()
+    /// The owner of `wo_a`: one FP8 kernel with its `alpha`, or the EXL3 slices' program with its planes.
+    fn grouped_output(&self, rows: u64) -> Result<Vec<u64>> {
+        let Some(slices) = self.trellis.get(&(32768, 8192)) else { return Ok(vec![4, self.scratch(rows, 32768, 8192)?]); };
+        let mut widest = [0; 4];
+        for slice in slices {
+            let owner = crate::serving_capacity::v41_workspace::grouped_wo_a(slice, usize::try_from(rows)?)?;
+            for (most, bytes) in widest.iter_mut().zip(owner) { *most = (*most).max(bytes as u64); }
         }
+        Ok(widest.to_vec())
     }
 
     /// `bytes` that only the FP8 kernel of the `k` x `n` matrix owns (its `alpha` scalar); an EXL3 one allocates none.
@@ -428,9 +425,8 @@ impl<'a> NativePrograms<'a> {
 
     /// Attention output: scratch at the `unit`, planes at the `reserve`.
     fn attention_output(&self, reserve: u64, unit: u64) -> Result<Vec<u64>> {
-        let mut requests = vec![self.fp8_only(32768, 8192, 4), self.scratch(unit, 32768, 8192)?,
-            self.scratch(unit, 8192, 5120)?];
-        requests.extend(self.grouped_output_staging(unit));
+        let mut requests = self.grouped_output(unit)?;
+        requests.push(self.scratch(unit, 8192, 5120)?);
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 65536)?,
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 16384)?,
@@ -739,12 +735,11 @@ impl<'a> NativePrograms<'a> {
         stage.push(capacity * 128 * 4);
         stage.extend([crate::serving_capacity::v41_workspace::hc(capacity as usize)?.bytes() as u64; 2]);
         stage.extend([live * 1024, live * 8, cuteafd_core::V41_READ_DESCRIPTOR_BYTES as u64]);
-        stage.extend([self.scratch(capacity, 32768, 8192)?, self.fp8_only(32768, 8192, 4)]);
+        stage.extend(self.grouped_output(capacity)?);
         stage.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(capacity * 65536)?,
             capacity * 256,
         ]);
-        stage.extend(self.grouped_output_staging(capacity));
         for (k, n) in [(8192, 5120), (5120, 1280), (1280, 32768), (5120, 512)] {
             stage.push(self.projection(capacity, k, n)?);
         }

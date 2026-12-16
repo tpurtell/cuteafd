@@ -10,6 +10,7 @@ use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::dense_trellis::{DenseTrellisDispatch, DenseTrellisPolicy, TrellisDType};
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41PeerCopy};
+use cuteafd_loader_deepseek::serving_capacity::v41_workspace;
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_io::formats::exl3_storage::exl3_module;
 use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, CoreSplit, ProjectionScratchLayout};
@@ -33,10 +34,6 @@ pub const WO_A_FULL_OUT_ROW_BYTES: usize = WO_A_SLICES * WO_A_SLICE_OUT * 2;
 pub const WO_A_SLICE_IN_ROW_BYTES: usize = WO_A_SLICE_IN * 2;
 /// Per-slice contiguous output row width (`1024 * 2`).
 pub const WO_A_SLICE_OUT_ROW_BYTES: usize = WO_A_SLICE_OUT * 2;
-/// Per-row extra device staging for non-mutating inverse RoPE + 8-slice gather/scatter:
-/// `rope_rotated` (65536 B) + `slice_in` (8192 B) + `slice_out` (2048 B) = 75776 B/row.
-pub const WO_A_SLICE_STAGING_ROW_BYTES: usize =
-    WO_A_FULL_IN_ROW_BYTES + WO_A_SLICE_IN_ROW_BYTES + WO_A_SLICE_OUT_ROW_BYTES;
 
 /// Default installed union manifest path matching the other CuteAFD families.
 const INSTALLED_MANIFEST: &str = "/opt/cuteafd/share/PROGRAMS.json";
@@ -602,22 +599,28 @@ impl<'a> GroupedWoA<'a> {
     /// Device bytes of [`Self::new`], without allocating them.
     pub fn device_bytes(device: Device<'_>, programs: &Programs<'_>, slices: &[CoreWeights<'_>; WO_A_SLICES],
         rows: usize) -> Result<usize> {
-        Ok(scratch_bytes_for_weights(device, programs, &slices[0], rows, TrellisDType::Bf16)?
-            + rows * WO_A_SLICE_STAGING_ROW_BYTES + cuteafd_core::aligned_device::DEVICE_ALIGN_64K_PAD)
+        v41_workspace::grouped_wo_a_planes(rows).into_iter().try_fold(
+            scratch_bytes_for_weights(device, programs, &slices[0], rows, TrellisDType::Bf16)?,
+            |sum, plane| Ok(sum + plane.allocated()?))
     }
 
     pub fn new(device: Device<'a>, programs: &'a Programs<'a>, slices: &[CoreWeights<'_>; WO_A_SLICES], rows: usize,
         tag: Tag) -> Result<Self> {
         let projection = load_projection(device, programs, &slices[0], rows, TrellisDType::Bf16)?;
         let scratch = allocate_packed_scratch(device, &projection, rows, tag)?;
-        let plane = |row_bytes: usize| DeviceAllocation::new(device.library, rows * row_bytes, tag);
+        let plane = |plane: v41_workspace::WoABuffer| if plane.aligned_64k {
+            DeviceAllocation::aligned_64k(device.library, plane.bytes, tag)
+        } else {
+            DeviceAllocation::new(device.library, plane.bytes, tag)
+        };
+        let [rotated, slice_in, slice_out] = v41_workspace::grouped_wo_a_planes(rows);
         Ok(Self {
             projection,
             scratch,
             row_copy: device.library.v41_peer_copy()?,
-            rotated: plane(WO_A_FULL_IN_ROW_BYTES)?,
-            slice_in: DeviceAllocation::aligned_64k(device.library, rows * WO_A_SLICE_IN_ROW_BYTES, tag)?,
-            slice_out: plane(WO_A_SLICE_OUT_ROW_BYTES)?,
+            rotated: plane(rotated)?,
+            slice_in: plane(slice_in)?,
+            slice_out: plane(slice_out)?,
         })
     }
 
@@ -830,7 +833,8 @@ mod tests {
         assert_eq!(WO_A_FULL_OUT_ROW_BYTES, 16384);
         assert_eq!(WO_A_SLICE_IN_ROW_BYTES, 8192);
         assert_eq!(WO_A_SLICE_OUT_ROW_BYTES, 2048);
-        assert_eq!(WO_A_SLICE_STAGING_ROW_BYTES, 75776);
+        assert_eq!(v41_workspace::grouped_wo_a_planes(1).map(|plane| (plane.bytes, plane.aligned_64k)),
+            [(WO_A_FULL_IN_ROW_BYTES, false), (WO_A_SLICE_IN_ROW_BYTES, true), (WO_A_SLICE_OUT_ROW_BYTES, false)]);
 
         for unit in [1usize, 16, 64, 256, 2048] {
             let rope_rotated = CuteafdDeviceBuffer {

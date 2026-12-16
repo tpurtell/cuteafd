@@ -89,15 +89,9 @@ impl DenseLayouts {
     pub fn attention_output_bytes(&self, stage: usize, capacity: u32) -> Result<usize> {
         let rows = capacity as usize;
         let wo_a = &self.stages.get(stage).context("invalid dSpark EXL3 stage")?.wo_a;
-        self.projection_bytes(ProjectionKind::OutputB(stage), capacity, false)?
-            .checked_add(
-                scratch(wo_a, rows)?
-                    + rows * (65536 + 256 + v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES)
-                    + cuteafd_core::aligned_device::aligned_64k_pad(rows * 65536)
-                    + cuteafd_core::aligned_device::aligned_64k_pad(
-                        rows * v41_trellis_core::WO_A_SLICE_IN_ROW_BYTES,
-                    ),
-            )
+        self.projection_bytes(ProjectionKind::OutputB(stage), capacity, false)?.checked_add(
+            v41_workspace::grouped_wo_a(wo_a, rows)?.into_iter().sum::<usize>() + rows * 256
+                + cuteafd_core::aligned_device::aligned_64k_backing_bytes(rows * 65536))
             .context("dSpark attention output overflow")
     }
     /// The widest stage, so every stage fits one budget.
