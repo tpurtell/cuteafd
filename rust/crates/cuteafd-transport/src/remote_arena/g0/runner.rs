@@ -70,7 +70,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs;
 use std::io::{BufReader, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -136,7 +136,7 @@ fn resolve_rdma_selection(
     device_override: Option<&str>,
     port_override: Option<u32>,
     gid_override: Option<u32>,
-    stream: Option<&TcpStream>,
+    local_ip: Option<IpAddr>,
 ) -> Result<RdmaSelection, G0Error> {
     if let (Some(dev), Some(port), Some(gid)) = (device_override, port_override, gid_override) {
         return Ok(RdmaSelection {
@@ -147,17 +147,13 @@ fn resolve_rdma_selection(
     }
     let report = fabric::discover()
         .map_err(|e| G0Error::Runtime(format!("RDMA fabric discovery failed: {e:#}")))?;
-    if let Some(sock) = stream {
-        if let Ok(local_addr) = sock.local_addr() {
-            if let Ok(sel) =
-                fabric::select_rdma_address(&report.ports, local_addr.ip(), device_override)
-            {
-                return Ok(RdmaSelection {
-                    device: sel.device,
-                    port: port_override.unwrap_or(sel.port),
-                    gid_index: gid_override.unwrap_or(sel.gid_index),
-                });
-            }
+    if let Some(ip) = local_ip {
+        if let Ok(sel) = fabric::select_rdma_address(&report.ports, ip, device_override) {
+            return Ok(RdmaSelection {
+                device: sel.device,
+                port: port_override.unwrap_or(sel.port),
+                gid_index: gid_override.unwrap_or(sel.gid_index),
+            });
         }
     }
     for port in &report.ports {
@@ -705,7 +701,7 @@ pub fn run_g0_server(cfg: G0ServerConfig) -> Result<(), G0Error> {
         cfg.rdma_device.as_deref(),
         cfg.rdma_port,
         cfg.gid_index,
-        Some(&stream),
+        stream.local_addr().ok().map(|addr| addr.ip()),
     ) {
         Ok(sel) => sel,
         Err(err) => {
@@ -1197,8 +1193,9 @@ impl RdmaClusterSession {
             .map_err(|e| G0Error::Runtime(format!("cuda_set_device({}) failed: {e:#}", cfg.cuda_device)))?;
         let gpu_pci_bus_id = library.cuda_device_pci_bus_id(cfg.cuda_device);
 
-        // Open TCP control channels to every Spark peer first so we can resolve local RoCE route.
-        let mut streams = Vec::with_capacity(cfg.peers.len());
+        // Resolve peer addresses and local RoCE route first without opening TCP sockets
+        // yet so local GPU probe and MR registrations never leave Spark control sockets idle.
+        let mut peer_addrs = Vec::with_capacity(cfg.peers.len());
         for (rank, peer_str) in cfg.peers.iter().enumerate() {
             let addr: SocketAddr = peer_str
                 .to_socket_addrs()
@@ -1209,16 +1206,17 @@ impl RdmaClusterSession {
                 .ok_or_else(|| {
                     G0Error::Runtime(format!("peer rank {rank} `{peer_str}` resolved to no address"))
                 })?;
-            let stream = TcpStream::connect_timeout(&addr, cfg.timeout)?;
-            configure_control_stream(&stream, cfg.timeout)?;
-            streams.push((peer_str.clone(), stream));
+            peer_addrs.push((peer_str.clone(), addr));
         }
 
+        let routed_local_ip = peer_addrs
+            .first()
+            .and_then(|(_, addr)| fabric::route_source(*addr).ok());
         let selection = resolve_rdma_selection(
             cfg.rdma_device.as_deref(),
             cfg.rdma_port,
             cfg.gid_index,
-            streams.first().map(|(_, s)| s),
+            routed_local_ip,
         )?;
 
         let gpu_landing_probe = if cfg.skip_gpu_probe {
@@ -1308,11 +1306,14 @@ impl RdmaClusterSession {
             }
         };
 
-        // Handshake and connect all Spark responder QP sets.
-        let mut peers = Vec::with_capacity(streams.len());
+        // Connect each Spark control channel immediately before its Hello handshake
+        // (after all local probe/context/MR registrations have finished).
+        let mut peers = Vec::with_capacity(peer_addrs.len());
         let mut min_negotiated_depth = u32::MAX;
 
-        for (rank, (peer_addr, mut stream)) in streams.into_iter().enumerate() {
+        for (rank, (peer_addr, addr)) in peer_addrs.into_iter().enumerate() {
+            let mut stream = TcpStream::connect_timeout(&addr, cfg.timeout)?;
+            configure_control_stream(&stream, cfg.timeout)?;
             let mut reader = BufReader::new(stream.try_clone()?);
             client_send_hello_handshake(
                 &mut stream,

@@ -228,17 +228,54 @@ fn parse_verbs_host_rdma_device_map(raw: &str, local_ip: IpAddr) -> Result<Optio
     Ok(selected)
 }
 
+fn verbs_host_rdma_device_for_local_ip(
+    peer: SocketAddr,
+    local_ip: IpAddr,
+    message: &'static str,
+) -> Result<crate::fabric::RdmaSelection> {
+    let device_override = env::var(VERBS_HOST_RDMA_DEVICE_MAP_ENV).ok()
+        .map(|raw| parse_verbs_host_rdma_device_map(&raw, local_ip)).transpose()?.flatten();
+    let selection = crate::fabric::select_rdma_address(&crate::fabric::discover()?.ports,
+        local_ip, device_override.as_deref())?;
+    tracing::info!(peer = %peer, local = %local_ip,
+        device = %selection.device, port = selection.port, gid_index = selection.gid_index,
+        "{message}");
+    flows::monitor_bond(&selection, local_ip);
+    Ok(selection)
+}
+
 fn verbs_host_rdma_device_for_stream(stream: &TcpStream) -> Result<Option<crate::fabric::RdmaSelection>> {
     let local_addr = stream.local_addr().context("reading verbs-host control connection local address")?;
-    let device_override = env::var(VERBS_HOST_RDMA_DEVICE_MAP_ENV).ok()
-        .map(|raw| parse_verbs_host_rdma_device_map(&raw, local_addr.ip())).transpose()?.flatten();
-    let selection = crate::fabric::select_rdma_address(&crate::fabric::discover()?.ports,
-        local_addr.ip(), device_override.as_deref())?;
-    tracing::info!(peer = %stream.peer_addr()?, local = %local_addr.ip(),
-        device = %selection.device, port = selection.port, gid_index = selection.gid_index,
-        "expert RoCE endpoint selected from control address");
-    flows::monitor_bond(&selection, local_addr.ip());
-    Ok(Some(selection))
+    let peer_addr = stream.peer_addr().context("reading verbs-host control connection peer address")?;
+    Ok(Some(verbs_host_rdma_device_for_local_ip(
+        peer_addr,
+        local_addr.ip(),
+        "expert RoCE endpoint selected from control address",
+    )?))
+}
+
+fn verbs_host_rdma_device_for_peer(peer: SocketAddr) -> Result<(crate::fabric::RdmaSelection, IpAddr)> {
+    let local_ip = crate::fabric::route_source(peer)
+        .with_context(|| format!("routing verbs-host control plane to {peer}"))?;
+    let selection = verbs_host_rdma_device_for_local_ip(
+        peer,
+        local_ip,
+        "expert RoCE endpoint selected from peer route",
+    )?;
+    Ok((selection, local_ip))
+}
+
+fn warn_if_control_local_ip_changed(peer: SocketAddr, routed_local_ip: IpAddr, stream: &TcpStream) {
+    if let Ok(actual) = stream.local_addr() {
+        if actual.ip() != routed_local_ip {
+            tracing::warn!(
+                peer = %peer,
+                routed_local = %routed_local_ip,
+                actual_local = %actual.ip(),
+                "verbs-host control TCP socket bound a different local IP than pre-connect RDMA route"
+            );
+        }
+    }
 }
 
 struct VerbsHostCudaStream {
@@ -2368,51 +2405,59 @@ impl VerbsHostProtocolV2PersistentClientSession {
         let request_registered_span_bytes = request_ring.registered_span_bytes;
         let response_registered_span_bytes = response_ring.registered_span_bytes;
         let peer = addr.to_string();
-        let mut stream = connect_control_stream(&peer, config.timeout)?;
-        configure_control_stream(&stream, config.timeout)?;
-        let rdma_device = verbs_host_rdma_device_for_stream(&stream)?;
-        let mut endpoint = if retain_final_response {
-            NativeRdmaEndpoint::create_from_wire_bytes_mapped_for_ring_on_device(
-                Arc::clone(&library), "client", request_capacity_wire_bytes,
-                response_capacity_wire_bytes, request_registered_span_bytes,
-                response_registered_span_bytes, next_local_psn("client"), response_ring.depth, rdma_device.as_ref(),
-                // A landing receive scatters header and payload, a gathered
-                // send gathers them (two entries each).
-                if landing.is_some() || gathered_sends { 2 } else { 1 },
-            )?
-        } else {
-            NativeRdmaEndpoint::create_from_wire_bytes_on_device(
-                Arc::clone(&library), "client", request_capacity_wire_bytes,
-                response_capacity_wire_bytes, request_registered_span_bytes,
-                response_registered_span_bytes, next_local_psn("client"), rdma_device.as_ref(),
-            )?
-        };
-        // Publish the external-owner witness before landing registration or
-        // any fallible bootstrap work can drop this temporary endpoint.
-        endpoint.terminal_owner = terminal_owner;
-        let model_endpoint = admitted.as_ref().map(|lease| lease.index());
-        endpoint.credits.endpoint = admitted;
-        let mut reader = BufReader::new(stream.try_clone()?);
-        let (client_host, _server_host) =
-            distinct_endpoint_hosts(local_control_host("client"), peer.clone());
-        let start = VerbsHostProtocolV2PersistentStart {
-            message: "protocol_v2_persistent_start".to_owned(),
-            wire_version: PERSISTENT_CONTROL_VERSION,
-            execution_lane,
-            request_capacity_wire_bytes,
-            response_capacity_wire_bytes,
-            request_registered_span_bytes,
-            response_registered_span_bytes,
-            ring_depth: request_ring.depth,
-            request_slot_stride_bytes: request_ring.slot_stride_bytes,
-            response_slot_stride_bytes: response_ring.slot_stride_bytes,
-            client_endpoint: endpoint.verbs_descriptor("client", &client_host),
-            client_native_endpoint: endpoint.native_descriptor(),
-            flow_label,
-            worker_selection_digest: crate::worker_selection::peer_selection_digest(addr)?,
-            model_endpoint,
-        };
-        write_control(&mut stream, &start)?;
+        let (rdma_device, routed_local_ip) = verbs_host_rdma_device_for_peer(addr)?;
+        let (endpoint, stream, mut reader, start) = open_verbs_control_after_local_prepare(
+            addr,
+            &peer,
+            Some(routed_local_ip),
+            config.timeout,
+            || {
+                let mut endpoint = if retain_final_response {
+                    NativeRdmaEndpoint::create_from_wire_bytes_mapped_for_ring_on_device(
+                        Arc::clone(&library), "client", request_capacity_wire_bytes,
+                        response_capacity_wire_bytes, request_registered_span_bytes,
+                        response_registered_span_bytes, next_local_psn("client"), response_ring.depth, Some(&rdma_device),
+                        // A landing receive scatters header and payload, a gathered
+                        // send gathers them (two entries each).
+                        if landing.is_some() || gathered_sends { 2 } else { 1 },
+                    )?
+                } else {
+                    NativeRdmaEndpoint::create_from_wire_bytes_on_device(
+                        Arc::clone(&library), "client", request_capacity_wire_bytes,
+                        response_capacity_wire_bytes, request_registered_span_bytes,
+                        response_registered_span_bytes, next_local_psn("client"), Some(&rdma_device),
+                    )?
+                };
+                // Publish the external-owner witness before landing registration or
+                // any fallible bootstrap work (including TCP connect) can drop this
+                // temporary endpoint.
+                endpoint.terminal_owner = terminal_owner;
+                endpoint.credits.endpoint = admitted;
+                Ok(endpoint)
+            },
+            |endpoint| {
+                let model_endpoint = endpoint.credits.endpoint.as_ref().map(|lease| lease.index());
+                let (client_host, _server_host) =
+                    distinct_endpoint_hosts(local_control_host("client"), peer.clone());
+                Ok(VerbsHostProtocolV2PersistentStart {
+                    message: "protocol_v2_persistent_start".to_owned(),
+                    wire_version: PERSISTENT_CONTROL_VERSION,
+                    execution_lane,
+                    request_capacity_wire_bytes,
+                    response_capacity_wire_bytes,
+                    request_registered_span_bytes,
+                    response_registered_span_bytes,
+                    ring_depth: request_ring.depth,
+                    request_slot_stride_bytes: request_ring.slot_stride_bytes,
+                    response_slot_stride_bytes: response_ring.slot_stride_bytes,
+                    client_endpoint: endpoint.verbs_descriptor("client", &client_host),
+                    client_native_endpoint: endpoint.native_descriptor(),
+                    flow_label,
+                    worker_selection_digest: crate::worker_selection::peer_selection_digest(addr)?,
+                    model_endpoint,
+                })
+            },
+        )?;
         let ready: VerbsHostProtocolV2PersistentReady = decode_persistent_control(read_control_value(&mut reader)?)?;
         if ready.message != "protocol_v2_persistent_ready" {
             bail!(
@@ -3124,28 +3169,39 @@ fn verbs_host_protocol_v2_roundtrip_blocking(
         crate::verbs_host_capabilities().preferred_alignment,
     )?;
     let peer = addr.to_string();
-    let mut stream = connect_control_stream(&peer, config.timeout)?;
-    configure_control_stream(&stream, config.timeout)?;
-    let rdma_device = verbs_host_rdma_device_for_stream(&stream)?;
-    let endpoint = NativeRdmaEndpoint::create_from_wire_bytes_on_device(
-        Arc::clone(&library), "client", endpoint_plan.request_frame_bytes,
-        endpoint_plan.response_frame_bytes, endpoint_plan.request_registered_span_bytes,
-        endpoint_plan.response_registered_span_bytes, next_local_psn("client"), rdma_device.as_ref(),
+    let (rdma_device, routed_local_ip) = verbs_host_rdma_device_for_peer(addr)?;
+    let (endpoint, _stream, mut reader, start) = open_verbs_control_after_local_prepare(
+        addr,
+        &peer,
+        Some(routed_local_ip),
+        config.timeout,
+        || {
+            NativeRdmaEndpoint::create_from_wire_bytes_on_device(
+                Arc::clone(&library),
+                "client",
+                endpoint_plan.request_frame_bytes,
+                endpoint_plan.response_frame_bytes,
+                endpoint_plan.request_registered_span_bytes,
+                endpoint_plan.response_registered_span_bytes,
+                next_local_psn("client"),
+                Some(&rdma_device),
+            )
+        },
+        |endpoint| {
+            let (client_host, _server_host) =
+                distinct_endpoint_hosts(local_control_host("client"), peer.clone());
+            Ok(VerbsHostProtocolV2RunStart {
+                message: "protocol_v2_run_start".to_owned(),
+                request_id: request.header.request_id,
+                request_wire_bytes: endpoint_plan.request_frame_bytes,
+                response_wire_bytes: endpoint_plan.response_frame_bytes,
+                request_registered_span_bytes: endpoint_plan.request_registered_span_bytes,
+                response_registered_span_bytes: endpoint_plan.response_registered_span_bytes,
+                client_endpoint: endpoint.verbs_descriptor("client", &client_host),
+                client_native_endpoint: endpoint.native_descriptor(),
+            })
+        },
     )?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let (client_host, _server_host) =
-        distinct_endpoint_hosts(local_control_host("client"), peer.clone());
-    let start = VerbsHostProtocolV2RunStart {
-        message: "protocol_v2_run_start".to_owned(),
-        request_id: request.header.request_id,
-        request_wire_bytes: endpoint_plan.request_frame_bytes,
-        response_wire_bytes: endpoint_plan.response_frame_bytes,
-        request_registered_span_bytes: endpoint_plan.request_registered_span_bytes,
-        response_registered_span_bytes: endpoint_plan.response_registered_span_bytes,
-        client_endpoint: endpoint.verbs_descriptor("client", &client_host),
-        client_native_endpoint: endpoint.native_descriptor(),
-    };
-    write_control(&mut stream, &start)?;
     let ready: VerbsHostProtocolV2RunReady = read_control(&mut reader)?;
     if ready.message != "protocol_v2_run_ready" || ready.request_id != request.header.request_id {
         bail!("verbs-host ProtocolV2 client received invalid run_ready message");
@@ -4155,25 +4211,42 @@ impl VerbsHostMappedRdmaRing {
         );
         let layout = config.layout()?;
         let library = load_verbs_host_native_library()?;
-        let mut stream = connect_control_stream(peer, transport.timeout)?;
-        configure_control_stream(&stream, transport.timeout)?;
-        let selected = verbs_host_rdma_device_for_stream(&stream)?;
-        let rdma_device = rdma_device.or(selected.as_ref());
-        let endpoint = NativeRdmaEndpoint::create_from_wire_bytes_mapped_for_ring_on_device(
-            Arc::clone(&library), "client", layout.slot_capacity_bytes, layout.slot_capacity_bytes,
-            layout.registered_span_bytes, layout.registered_span_bytes, next_local_psn("client"),
-            layout.depth, rdma_device, 2,
-        )?;
-        let mut reader = BufReader::new(stream.try_clone()?);
-        write_control(
-            &mut stream,
-            &VerbsHostMappedRdmaRingStart {
-                message: "mapped_rdma_ring_start".to_owned(),
-                slot_capacity_bytes: layout.slot_capacity_bytes,
-                slot_stride_bytes: layout.slot_stride_bytes,
-                ring_depth: layout.depth,
-                registered_span_bytes: layout.registered_span_bytes,
-                client_native_endpoint: endpoint.native_descriptor(),
+        let peer_addr = resolve_control_peer(peer)?;
+        let (selected_device, routed_local_ip) = match rdma_device {
+            Some(device) => (device.clone(), None),
+            None => {
+                let (device, local_ip) = verbs_host_rdma_device_for_peer(peer_addr)?;
+                (device, Some(local_ip))
+            }
+        };
+        let (endpoint, stream, mut reader, _start) = open_verbs_control_after_local_prepare(
+            peer_addr,
+            peer,
+            routed_local_ip,
+            transport.timeout,
+            || {
+                NativeRdmaEndpoint::create_from_wire_bytes_mapped_for_ring_on_device(
+                    Arc::clone(&library),
+                    "client",
+                    layout.slot_capacity_bytes,
+                    layout.slot_capacity_bytes,
+                    layout.registered_span_bytes,
+                    layout.registered_span_bytes,
+                    next_local_psn("client"),
+                    layout.depth,
+                    Some(&selected_device),
+                    2,
+                )
+            },
+            |endpoint| {
+                Ok(VerbsHostMappedRdmaRingStart {
+                    message: "mapped_rdma_ring_start".to_owned(),
+                    slot_capacity_bytes: layout.slot_capacity_bytes,
+                    slot_stride_bytes: layout.slot_stride_bytes,
+                    ring_depth: layout.depth,
+                    registered_span_bytes: layout.registered_span_bytes,
+                    client_native_endpoint: endpoint.native_descriptor(),
+                })
             },
         )?;
         let ready: VerbsHostMappedRdmaRingReady = read_control(&mut reader)?;
@@ -4746,17 +4819,55 @@ fn validate_control_endpoint_metadata(
     Ok(())
 }
 
-fn connect_control_stream(peer: &str, timeout: Duration) -> Result<TcpStream> {
+fn resolve_control_peer(peer: &str) -> Result<SocketAddr> {
     let mut addrs = peer
         .to_socket_addrs()
         .with_context(|| format!("resolving verbs-host ProtocolV2 peer {peer}"))?;
-    let first = addrs
+    addrs
         .next()
-        .with_context(|| format!("verbs-host ProtocolV2 peer {peer} resolved no addresses"))?;
-    let stream = TcpStream::connect_timeout(&first, timeout)
-        .with_context(|| format!("connecting verbs-host ProtocolV2 control plane to {peer}"))?;
-    crate::traffic::observe_peers(&[first]);
+        .with_context(|| format!("verbs-host ProtocolV2 peer {peer} resolved no addresses"))
+}
+
+fn connect_control_stream_addr(
+    addr: SocketAddr,
+    peer_label: &str,
+    timeout: Duration,
+) -> Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&addr, timeout)
+        .with_context(|| format!("connecting verbs-host ProtocolV2 control plane to {peer_label}"))?;
+    crate::traffic::observe_peers(&[addr]);
     Ok(stream)
+}
+
+/// Prepare local RDMA resources FIRST, then open and configure the TCP control
+/// stream and immediately transmit the start message.
+///
+/// Deferring `TcpStream::connect_timeout` until after `prepare_local` finishes
+/// guarantees the Spark worker's control-plane classifier never accepts an idle
+/// TCP socket while the coordinator is pinning/registering large RDMA rings.
+fn open_verbs_control_after_local_prepare<T, M, F, B>(
+    peer_addr: SocketAddr,
+    peer_label: &str,
+    routed_local_ip: Option<IpAddr>,
+    timeout: Duration,
+    prepare_local: F,
+    build_start: B,
+) -> Result<(T, TcpStream, BufReader<TcpStream>, M)>
+where
+    F: FnOnce() -> Result<T>,
+    B: FnOnce(&T) -> Result<M>,
+    M: Serialize,
+{
+    let local = prepare_local()?;
+    let start = build_start(&local)?;
+    let mut stream = connect_control_stream_addr(peer_addr, peer_label, timeout)?;
+    configure_control_stream(&stream, timeout)?;
+    if let Some(expected_local_ip) = routed_local_ip {
+        warn_if_control_local_ip_changed(peer_addr, expected_local_ip, &stream);
+    }
+    let reader = BufReader::new(stream.try_clone()?);
+    write_control(&mut stream, &start)?;
+    Ok((local, stream, reader, start))
 }
 
 fn configure_control_stream(stream: &TcpStream, timeout: Duration) -> Result<()> {
@@ -5310,6 +5421,147 @@ mod persistent_tests {
         assert!(!verbs_host_control_plane_closed(&server).unwrap());
         client.shutdown(std::net::Shutdown::Both).unwrap();
         assert!(verbs_host_control_plane_closed(&server).unwrap());
+    }
+
+    #[test]
+    fn deferred_control_connect_completes_local_prepare_before_tcp_syn() -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let peer_addr = listener.local_addr()?;
+        let (prep_started_tx, prep_started_rx) = mpsc::channel();
+        let (release_prep_tx, release_prep_rx) = mpsc::channel();
+
+        let client_join = thread::spawn(move || -> Result<()> {
+            let (local, _stream, _reader, start) = open_verbs_control_after_local_prepare(
+                peer_addr,
+                &peer_addr.to_string(),
+                Some(crate::fabric::route_source(peer_addr)?),
+                Duration::from_secs(5),
+                || {
+                    prep_started_tx.send(()).unwrap();
+                    release_prep_rx.recv().unwrap();
+                    Ok(42usize)
+                },
+                |val| Ok(serde_json::json!({ "message": "protocol_v2_persistent_start", "token": val })),
+            )?;
+            assert_eq!(local, 42);
+            assert_eq!(start["token"], 42);
+            Ok(())
+        });
+
+        // Hold `prepare_local` longer than the server's tight 60 ms peek timeout:
+        // no TCP connection may arrive while local RDMA ring registration is running.
+        prep_started_rx.recv_timeout(Duration::from_secs(5))?;
+        let hold_until = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < hold_until {
+            match listener.accept() {
+                Ok(_) => bail!("TCP control connection opened before local RDMA preparation completed"),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        // Release `prepare_local`: TCP opens now and the JSON start frame arrives immediately,
+        // passing a tight 60 ms Spark classifier peek timeout even though prepare took 120 ms.
+        release_prep_tx.send(()).unwrap();
+        let accept_deadline = Instant::now() + Duration::from_secs(5);
+        let server_stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < accept_deadline => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        server_stream.set_nonblocking(false)?;
+        assert!(
+            !crate::remote_arena::peek_is_remote_arena_control_with_timeout(
+                &server_stream,
+                Duration::from_millis(60),
+            )?
+        );
+        let mut server_reader = BufReader::new(server_stream);
+        let received = read_control_value(&mut server_reader)?;
+        assert_eq!(received["message"], "protocol_v2_persistent_start");
+        assert_eq!(received["token"], 42);
+        client_join.join().unwrap()?;
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_control_connect_skips_tcp_when_local_prepare_fails() -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let peer_addr = listener.local_addr()?;
+
+        let err = open_verbs_control_after_local_prepare::<(), serde_json::Value, _, _>(
+            peer_addr,
+            &peer_addr.to_string(),
+            None,
+            Duration::from_secs(5),
+            || bail!("injected local ring registration failure"),
+            |_| unreachable!("start builder must not run when prepare_local fails"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected local ring registration failure"));
+        match listener.accept() {
+            Err(io_err) if io_err.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+            Ok(_) => bail!("TCP connect occurred even though local prepare failed"),
+            Err(io_err) => Err(io_err.into()),
+        }
+    }
+
+    #[test]
+    fn deferred_control_connect_drops_local_resource_when_tcp_connect_fails() -> Result<()> {
+        #[derive(Debug)]
+        struct DropWitness(Arc<AtomicBool>);
+        impl Drop for DropWitness {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let closed_addr = {
+            let listener = TcpListener::bind(("127.0.0.1", 0))?;
+            listener.local_addr()?
+        };
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_for_prepare = Arc::clone(&dropped);
+
+        let err = open_verbs_control_after_local_prepare(
+            closed_addr,
+            &closed_addr.to_string(),
+            None,
+            Duration::from_secs(2),
+            move || Ok(DropWitness(dropped_for_prepare)),
+            |_| Ok(serde_json::json!({ "message": "protocol_v2_persistent_start" })),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("connecting verbs-host ProtocolV2 control plane"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "local RDMA endpoint resource must drop cleanly when deferred TCP connect fails"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_control_peer_parses_without_opening_tcp() -> Result<()> {
+        let closed_addr = {
+            let listener = TcpListener::bind(("127.0.0.1", 0))?;
+            listener.local_addr()?
+        };
+        let resolved = resolve_control_peer(&closed_addr.to_string())?;
+        assert_eq!(resolved, closed_addr);
+        assert_eq!(crate::fabric::route_source(resolved)?, closed_addr.ip());
+        Ok(())
     }
 
     #[test]

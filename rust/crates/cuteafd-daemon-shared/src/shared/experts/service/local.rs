@@ -337,8 +337,9 @@ mod selection_tests {
 }
 
 /// Upper bound on concurrent pre-classification peek phases spawned by a worker accept loop so
-/// silent TCP peers (up to 5 s peek timeout) never stall `accept()` or starve legacy/RACT
-/// dispatch. Released immediately after `peek_is_remote_arena_control` finishes.
+/// silent TCP peers (up to `DEFAULT_REMOTE_ARENA_PEEK_TIMEOUT` = 60 s peek timeout) never stall
+/// `accept()` or starve legacy/RACT dispatch. Released immediately after
+/// `peek_is_remote_arena_control_with_timeout` finishes.
 const MAX_CONCURRENT_WORKER_PEEK_HANDLERS: usize = 64;
 /// Hard upper bound on total concurrent worker connection handler threads (pre-classification
 /// peek plus active `serve_stream` / `on_legacy` handlers) so a sustained connection flood cannot
@@ -404,9 +405,10 @@ impl Drop for AcceptHandlerPermit {
 
 /// Spawns a per-connection handler thread bounded by dual permit caps:
 /// - `peek` (`MAX_CONCURRENT_WORKER_PEEK_HANDLERS` = 64): held ONLY across
-///   `peek_is_remote_arena_control` (up to 5 s on silent TCP peers) and dropped BEFORE dispatching
-///   `serve_stream` or `on_legacy`, so active handlers cannot starve new accepts and silent peers
-///   cannot stall the worker's single accept thread.
+///   `peek_is_remote_arena_control_with_timeout` (up to `DEFAULT_REMOTE_ARENA_PEEK_TIMEOUT` = 60 s
+///   on silent TCP peers) and dropped BEFORE dispatching `serve_stream` or `on_legacy`, so active
+///   handlers cannot starve new accepts and silent peers cannot stall the worker's single accept
+///   thread.
 /// - `active` (`MAX_CONCURRENT_WORKER_ACTIVE_HANDLERS` = 256): acquired before spawning and held
 ///   for the full lifetime of `serve_stream` / `on_legacy`, so total OS threads and FDs remain
 ///   strictly bounded under any connection flood.
@@ -418,6 +420,68 @@ fn spawn_classified_connection<D, F>(
     rank: usize,
     counters: &WorkerAcceptCounters,
     remote_arenas: Arc<cuteafd_transport::remote_arena::SparkRemoteArenaHost<D>>,
+    on_legacy: F,
+) where
+    D: cuteafd_transport::remote_arena::RemoteArenaResponderDriver + 'static,
+    F: FnOnce(std::net::TcpStream) + Send + 'static,
+{
+    spawn_classified_connection_with_timeout(
+        stream,
+        rank,
+        counters,
+        remote_arenas,
+        cuteafd_transport::remote_arena::DEFAULT_REMOTE_ARENA_PEEK_TIMEOUT,
+        on_legacy,
+    );
+}
+
+fn classify_and_dispatch_connection<D, F>(
+    stream: std::net::TcpStream,
+    rank: usize,
+    peek_permit: AcceptHandlerPermit,
+    remote_arenas: Arc<cuteafd_transport::remote_arena::SparkRemoteArenaHost<D>>,
+    peek_timeout: Duration,
+    on_legacy: F,
+) where
+    D: cuteafd_transport::remote_arena::RemoteArenaResponderDriver + 'static,
+    F: FnOnce(std::net::TcpStream),
+{
+    let _ = stream.set_nonblocking(false);
+    let peer = stream.peer_addr().ok();
+    let peek_started = Instant::now();
+    let classification =
+        cuteafd_transport::remote_arena::peek_is_remote_arena_control_with_timeout(
+            &stream,
+            peek_timeout,
+        );
+    drop(peek_permit);
+    match classification {
+        Ok(true) => {
+            if let Err(error) = remote_arenas.serve_stream(stream) {
+                tracing::warn!(rank, ?peer, %error, "RemoteArena control stream failed");
+            }
+        }
+        Ok(false) => on_legacy(stream),
+        Err(error) => {
+            tracing::warn!(
+                rank,
+                peer = %peer.map_or_else(|| "<unknown>".to_owned(), |addr| addr.to_string()),
+                elapsed_ms = peek_started.elapsed().as_millis() as u64,
+                timeout_ms = peek_timeout.as_millis() as u64,
+                kind = ?error.kind(),
+                %error,
+                "dropping connection after RemoteArena control peek failed"
+            );
+        }
+    }
+}
+
+fn spawn_classified_connection_with_timeout<D, F>(
+    stream: std::net::TcpStream,
+    rank: usize,
+    counters: &WorkerAcceptCounters,
+    remote_arenas: Arc<cuteafd_transport::remote_arena::SparkRemoteArenaHost<D>>,
+    peek_timeout: Duration,
     on_legacy: F,
 ) where
     D: cuteafd_transport::remote_arena::RemoteArenaResponderDriver + 'static,
@@ -445,25 +509,14 @@ fn spawn_classified_connection<D, F>(
         .name(format!("worker-ctl-r{rank}"))
         .spawn(move || {
             let _active_permit = active_permit;
-            let _ = stream.set_nonblocking(false);
-            let classification =
-                cuteafd_transport::remote_arena::peek_is_remote_arena_control(&stream);
-            drop(peek_permit);
-            match classification {
-                Ok(true) => {
-                    if let Err(error) = remote_arenas.serve_stream(stream) {
-                        tracing::warn!(rank, %error, "RemoteArena control stream failed");
-                    }
-                }
-                Ok(false) => on_legacy(stream),
-                Err(error) => {
-                    tracing::debug!(
-                        rank,
-                        %error,
-                        "dropping connection after RemoteArena control peek failed"
-                    );
-                }
-            }
+            classify_and_dispatch_connection(
+                stream,
+                rank,
+                peek_permit,
+                remote_arenas,
+                peek_timeout,
+                on_legacy,
+            );
         })
     {
         tracing::warn!(rank, %error, "failed to spawn worker connection handler");
@@ -2426,7 +2479,7 @@ mod owner_tests {
         let _silent = std::net::TcpStream::connect(addr)?;
         thread::sleep(Duration::from_millis(20));
 
-        // Each step below must finish well inside the 5 s peek timeout a
+        // Each step below must finish well inside the 60 s peek timeout a
         // serialized accept would wait out; the bound leaves room for a
         // loaded host without reaching it.
         const PROMPT: Duration = Duration::from_secs(4);
@@ -2660,6 +2713,208 @@ mod owner_tests {
         ok_rx.recv_timeout(Duration::from_secs(30))?;
         drop(c4);
         drop(clients);
+        Ok(())
+    }
+
+    #[test]
+    fn default_worker_peek_timeout_matches_control_timeout() {
+        assert_eq!(
+            cuteafd_transport::remote_arena::DEFAULT_REMOTE_ARENA_PEEK_TIMEOUT,
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn peek_timeout_logs_warn_and_releases_permits_without_calling_legacy() -> Result<()> {
+        use cuteafd_transport::remote_arena::control::test_fabric::MockControlFabric;
+        use cuteafd_transport::remote_arena::SparkRemoteArenaHost;
+        use std::io::Read;
+
+        #[derive(Clone, Default)]
+        struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let fabric = MockControlFabric::new();
+        let arenas = Arc::new(SparkRemoteArenaHost::new(
+            1,
+            9004,
+            fabric.responder_driver(1, false),
+            None,
+        ));
+        let counters = WorkerAcceptCounters::new();
+
+        // 1. Direct synchronous classification test captures WARN log with peer/elapsed/timeout.
+        let silent_client = std::net::TcpStream::connect(addr)?;
+        let expected_peer = silent_client.local_addr()?.to_string();
+        let (server_stream, _) = listener.accept()?;
+        let peek_permit =
+            AcceptHandlerPermit::try_acquire(&counters.peek, counters.max_peek).unwrap();
+        let captured = CaptureWriter::default();
+        let captured_for_sub = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || captured_for_sub.clone())
+            .finish();
+        let legacy_called = Arc::new(AtomicBool::new(false));
+        let legacy_called_bg = Arc::clone(&legacy_called);
+        tracing::subscriber::with_default(subscriber, || {
+            classify_and_dispatch_connection(
+                server_stream,
+                1,
+                peek_permit,
+                Arc::clone(&arenas),
+                Duration::from_millis(60),
+                move |_| {
+                    legacy_called_bg.store(true, Ordering::Release);
+                },
+            );
+        });
+        assert!(!legacy_called.load(Ordering::Acquire));
+        assert_eq!(counters.peek.load(Ordering::Acquire), 0);
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone())?;
+        assert!(logs.contains("WARN"), "expected WARN log, got: {logs}");
+        assert!(
+            logs.contains("dropping connection after RemoteArena control peek failed"),
+            "missing drop message in logs: {logs}"
+        );
+        assert!(
+            logs.contains(&expected_peer),
+            "missing peer address {expected_peer} in logs: {logs}"
+        );
+        assert!(
+            logs.contains("timeout_ms=60") && logs.contains("elapsed_ms="),
+            "missing timing context in logs: {logs}"
+        );
+        drop(silent_client);
+
+        // 2. Spawned handler drops socket and releases both peek and active permits on timeout.
+        let mut spawned_silent = std::net::TcpStream::connect(addr)?;
+        spawned_silent.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let (server_stream2, _) = listener.accept()?;
+        let legacy_called2 = Arc::new(AtomicBool::new(false));
+        let legacy_called2_bg = Arc::clone(&legacy_called2);
+        spawn_classified_connection_with_timeout(
+            server_stream2,
+            1,
+            &counters,
+            arenas,
+            Duration::from_millis(60),
+            move |_| {
+                legacy_called2_bg.store(true, Ordering::Release);
+            },
+        );
+        let mut buf = [0u8; 1];
+        assert_eq!(spawned_silent.read(&mut buf)?, 0, "server must close timed-out socket");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (counters.peek.load(Ordering::Acquire) != 0
+            || counters.active.load(Ordering::Acquire) != 0)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!legacy_called2.load(Ordering::Acquire));
+        assert_eq!(counters.peek.load(Ordering::Acquire), 0);
+        assert_eq!(counters.active.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_legacy_header_succeeds_and_clean_eof_does_not_warn() -> Result<()> {
+        use cuteafd_transport::remote_arena::control::test_fabric::MockControlFabric;
+        use cuteafd_transport::remote_arena::SparkRemoteArenaHost;
+        use std::io::{Read, Write};
+
+        #[derive(Clone, Default)]
+        struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let fabric = MockControlFabric::new();
+        let arenas = Arc::new(SparkRemoteArenaHost::new(
+            0,
+            9005,
+            fabric.responder_driver(0, false),
+            None,
+        ));
+        let counters = WorkerAcceptCounters::new();
+
+        // 1. Delayed first byte succeeds when peek_timeout exceeds peer delay.
+        let delayed_client = thread::spawn(move || -> Result<()> {
+            let mut s = std::net::TcpStream::connect(addr)?;
+            thread::sleep(Duration::from_millis(80));
+            s.write_all(b"{\"message\":\"delayed_start\"}\n")?;
+            Ok(())
+        });
+        let (server_stream, _) = listener.accept()?;
+        let (tx, rx) = mpsc::channel::<String>();
+        spawn_classified_connection_with_timeout(
+            server_stream,
+            0,
+            &counters,
+            Arc::clone(&arenas),
+            Duration::from_secs(2),
+            move |mut s| {
+                let mut body = String::new();
+                let _ = s.read_to_string(&mut body);
+                let _ = tx.send(body);
+            },
+        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, "{\"message\":\"delayed_start\"}\n");
+        delayed_client.join().unwrap()?;
+
+        // 2. Clean immediate EOF probe routes to on_legacy without emitting a classifier peek WARN.
+        let eof_client = std::net::TcpStream::connect(addr)?;
+        let (eof_server, _) = listener.accept()?;
+        drop(eof_client);
+        let peek_permit =
+            AcceptHandlerPermit::try_acquire(&counters.peek, counters.max_peek).unwrap();
+        let captured = CaptureWriter::default();
+        let captured_for_sub = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || captured_for_sub.clone())
+            .finish();
+        let legacy_called = Arc::new(AtomicBool::new(false));
+        let legacy_called_bg = Arc::clone(&legacy_called);
+        tracing::subscriber::with_default(subscriber, || {
+            classify_and_dispatch_connection(
+                eof_server,
+                0,
+                peek_permit,
+                arenas,
+                Duration::from_secs(2),
+                move |_| {
+                    legacy_called_bg.store(true, Ordering::Release);
+                },
+            );
+        });
+        assert!(legacy_called.load(Ordering::Acquire));
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone())?;
+        assert!(
+            !logs.contains("dropping connection after RemoteArena control peek failed"),
+            "clean EOF must not emit classifier peek WARN: {logs}"
+        );
         Ok(())
     }
 }

@@ -48,16 +48,18 @@ pub use cuteafd_ffi::thp_arena::{
     ThpAllocationPolicy, ThpArenaError, ThpHostArena, ThpSystem, SPARK_COLLAPSE_CHUNK_BYTES,
 };
 pub use control::{
-    configure_control_stream, peek_is_remote_arena_control, read_len_frame,
+    configure_control_stream, peek_is_remote_arena_control,
+    peek_is_remote_arena_control_with_timeout, read_len_frame,
     release_remote_arena_peers_with_deadline, write_len_frame,
     AttachedEngramServingRank, AttachedKvRank, AttachedReplyRefRank,
     NativeRemoteArenaInitiatorDriver, NativeRemoteArenaResponderDriver, NativeResponderQpSet,
     ReadyQpSets, RemoteArenaClusterClient, RemoteArenaControlError, RemoteArenaControlRequest,
     RemoteArenaControlResponse, RemoteArenaInitiatorDriver, RemoteArenaResponderDriver,
     ReplyRefLanding, RequestedQpSets, ResponderEndpoint, SparkControlPeer, SparkRemoteArenaHost,
-    DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT, MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES,
-    POST_COMMIT_RELEASE_DEADLINE, RELEASE_IN_PROGRESS_DEADLINE, REMOTE_ARENA_CONTROL_MAGIC,
-    REMOTE_ARENA_CONTROL_VERSION, REPLY_REF_READ_TIMEOUT,
+    DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT, DEFAULT_REMOTE_ARENA_PEEK_TIMEOUT,
+    MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES, POST_COMMIT_RELEASE_DEADLINE,
+    RELEASE_IN_PROGRESS_DEADLINE, REMOTE_ARENA_CONTROL_MAGIC, REMOTE_ARENA_CONTROL_VERSION,
+    REPLY_REF_READ_TIMEOUT,
 };
 pub use engine::{
     production_failure_sink, EngineConfig, EngineState, FailureSink, NativeRemoteArenaBackend,

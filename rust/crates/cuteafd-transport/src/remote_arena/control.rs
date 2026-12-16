@@ -73,6 +73,9 @@ pub const REPLY_REF_READ_TIMEOUT: Duration = Duration::from_secs(120);
 pub const MAX_REMOTE_ARENA_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 /// Default per-RPC I/O timeout for startup control handshakes (covers 2 MiB THP fault-in on large arenas).
 pub const DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default timeout for peeking the opening bytes of a Spark worker control stream
+/// (matches [`DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT`] and the verbs-host 60 s control timeout).
+pub const DEFAULT_REMOTE_ARENA_PEEK_TIMEOUT: Duration = DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT;
 /// Default time-based deadline for retrying `RemoteArenaRelease` when a Spark owner slot is still
 /// `InProgress` (matches the responder's Phase-2 Commit/Abort control timeout).
 pub const RELEASE_IN_PROGRESS_DEADLINE: Duration = DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT;
@@ -291,17 +294,54 @@ pub fn configure_control_stream(
     Ok(())
 }
 
-/// Peeks the first bytes of a newly accepted Spark worker control stream without consuming them.
+/// Peeks the first bytes of a newly accepted Spark worker control stream without consuming them,
+/// using [`DEFAULT_REMOTE_ARENA_PEEK_TIMEOUT`] (60 s).
 ///
 /// Returns `Ok(true)` iff the stream begins with [`REMOTE_ARENA_CONTROL_MAGIC`] (`b"RACT"`).
 /// Legacy newline-delimited JSON control streams begin with `b'{'`, which returns `Ok(false)` on
 /// the very first byte without waiting for 4 bytes.
 pub fn peek_is_remote_arena_control(stream: &TcpStream) -> std::io::Result<bool> {
+    peek_is_remote_arena_control_with_timeout(stream, DEFAULT_REMOTE_ARENA_PEEK_TIMEOUT)
+}
+
+/// Peeks the first bytes of a newly accepted Spark worker control stream without consuming them,
+/// bounded by `timeout`.
+///
+/// Returns `Ok(true)` iff the stream begins with [`REMOTE_ARENA_CONTROL_MAGIC`] (`b"RACT"`).
+/// Legacy newline-delimited JSON control streams begin with `b'{'`, which returns `Ok(false)` on
+/// the very first byte without waiting for 4 bytes. Clean EOF (`0` bytes) returns `Ok(false)`.
+/// A silent peer or a stalled partial `b"RACT"` prefix fails with a timeout I/O error.
+pub fn peek_is_remote_arena_control_with_timeout(
+    stream: &TcpStream,
+    timeout: Duration,
+) -> std::io::Result<bool> {
+    if timeout.is_zero() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "RemoteArena control peek timeout must be positive",
+        ));
+    }
     let mut buf = [0u8; 4];
     let prev_timeout = stream.read_timeout().ok().flatten();
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
     let result = loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "timed out waiting for RemoteArena control stream header",
+            ));
+        };
+        if remaining.is_zero() {
+            break Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "timed out waiting for RemoteArena control stream header",
+            ));
+        }
+        // Clamp strictly positive sub-microsecond remainders to 1 us so `setsockopt`
+        // can never round down to a zero `timeval` (which Linux treats as infinite).
+        if let Err(err) = stream.set_read_timeout(Some(remaining.max(Duration::from_micros(1)))) {
+            break Err(err);
+        }
         match stream.peek(&mut buf) {
             Ok(0) => break Ok(false),
             Ok(_n) if buf[0] != REMOTE_ARENA_CONTROL_MAGIC[0] => break Ok(false),
@@ -309,10 +349,19 @@ pub fn peek_is_remote_arena_control(stream: &TcpStream) -> std::io::Result<bool>
                 if &buf[..n] != &REMOTE_ARENA_CONTROL_MAGIC[..n] {
                     break Ok(false);
                 }
-                if Instant::now() >= deadline {
-                    break Ok(false);
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "timed out waiting for complete RemoteArena control magic header",
+                    ));
+                };
+                if rem.is_zero() {
+                    break Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "timed out waiting for complete RemoteArena control magic header",
+                    ));
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                std::thread::sleep(rem.min(Duration::from_millis(1)));
             }
             Ok(_) => break Ok(buf == REMOTE_ARENA_CONTROL_MAGIC),
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
@@ -4275,6 +4324,97 @@ mod tests {
         srv2.read_to_end(&mut all).unwrap();
         assert_eq!(all, b"RACTtail");
         ract_client.join().unwrap();
+    }
+
+    #[test]
+    fn peek_default_timeout_matches_control_timeout() {
+        assert_eq!(
+            DEFAULT_REMOTE_ARENA_PEEK_TIMEOUT,
+            DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT
+        );
+        assert_eq!(DEFAULT_REMOTE_ARENA_PEEK_TIMEOUT, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn peek_with_timeout_honors_explicit_bound_and_restores_socket_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Zero timeout fails closed immediately instead of setting Linux's infinite SO_RCVTIMEO.
+        let _silent_zero = TcpStream::connect(addr).unwrap();
+        let (srv_zero, _) = listener.accept().unwrap();
+        let err = peek_is_remote_arena_control_with_timeout(&srv_zero, Duration::ZERO).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+        // 2. Silent peer times out near the explicit short bound and restores prior SO_RCVTIMEO.
+        let _silent = TcpStream::connect(addr).unwrap();
+        let (srv_silent, _) = listener.accept().unwrap();
+        let prior = Some(Duration::from_secs(17));
+        srv_silent.set_read_timeout(prior).unwrap();
+        let started = Instant::now();
+        let err = peek_is_remote_arena_control_with_timeout(&srv_silent, Duration::from_millis(60))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock),
+            "expected timeout error, got {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(40) && elapsed < Duration::from_secs(2),
+            "expected peek timeout near 60 ms, took {elapsed:?}"
+        );
+        assert_eq!(srv_silent.read_timeout().unwrap(), prior);
+
+        // 3. Delayed legacy JSON header succeeds when timeout exceeds peer delay.
+        let delayed_legacy = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            s.write_all(b"{\"message\":\"delayed\"}\n").unwrap();
+        });
+        let (mut srv_legacy, _) = listener.accept().unwrap();
+        assert!(
+            !peek_is_remote_arena_control_with_timeout(&srv_legacy, Duration::from_secs(2))
+                .unwrap()
+        );
+        let mut line = String::new();
+        srv_legacy.read_to_string(&mut line).unwrap();
+        assert_eq!(line, "{\"message\":\"delayed\"}\n");
+        delayed_legacy.join().unwrap();
+
+        // 4. Split `b"RACT"` header arriving after delay succeeds without consuming bytes.
+        let delayed_ract = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            s.write_all(b"RA").unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            s.write_all(b"CTbody").unwrap();
+        });
+        let (mut srv_ract, _) = listener.accept().unwrap();
+        assert!(
+            peek_is_remote_arena_control_with_timeout(&srv_ract, Duration::from_secs(2)).unwrap()
+        );
+        let mut all = Vec::new();
+        srv_ract.read_to_end(&mut all).unwrap();
+        assert_eq!(all, b"RACTbody");
+        delayed_ract.join().unwrap();
+
+        // 5. Partial `b"RA"` prefix that stalls past timeout fails with TimedOut.
+        let mut partial = TcpStream::connect(addr).unwrap();
+        let (srv_partial, _) = listener.accept().unwrap();
+        partial.write_all(b"RA").unwrap();
+        let err =
+            peek_is_remote_arena_control_with_timeout(&srv_partial, Duration::from_millis(60))
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        drop(partial);
+
+        // 6. Clean immediate EOF returns Ok(false) without blocking.
+        let eof_client = TcpStream::connect(addr).unwrap();
+        let (srv_eof, _) = listener.accept().unwrap();
+        drop(eof_client);
+        assert!(
+            !peek_is_remote_arena_control_with_timeout(&srv_eof, Duration::from_secs(2)).unwrap()
+        );
     }
 
     #[test]

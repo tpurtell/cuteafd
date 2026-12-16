@@ -190,21 +190,32 @@ fn probe_once(
     probe_bytes: usize,
     counters: &mut dyn PortCounters,
 ) -> Result<ProbeResult> {
-    let mut stream = connect_control_stream(&peer.to_string(), PROBE_CONTROL_TIMEOUT)?;
-    configure_control_stream(&stream, PROBE_CONTROL_TIMEOUT)?;
-    let selection = verbs_host_rdma_device_for_stream(&stream)?;
-    let endpoint = NativeRdmaEndpoint::create_from_wire_bytes_on_device(
-        Arc::clone(library), "client", PROBE_CONTROL_BYTES, probe_bytes,
-        PROBE_CONTROL_BYTES, probe_bytes, next_local_psn("client"), selection.as_ref(),
-    )?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    write_control(
-        &mut stream,
-        &VerbsHostFlowProbeStart {
-            message: FLOW_PROBE_START.to_owned(),
-            flow_label: label,
-            probe_bytes,
-            client_native_endpoint: endpoint.native_descriptor(),
+    let (selection, routed_local_ip) = verbs_host_rdma_device_for_peer(peer)?;
+    let peer_label = peer.to_string();
+    let (endpoint, mut stream, mut reader, _start) = open_verbs_control_after_local_prepare(
+        peer,
+        &peer_label,
+        Some(routed_local_ip),
+        PROBE_CONTROL_TIMEOUT,
+        || {
+            NativeRdmaEndpoint::create_from_wire_bytes_on_device(
+                Arc::clone(library),
+                "client",
+                PROBE_CONTROL_BYTES,
+                probe_bytes,
+                PROBE_CONTROL_BYTES,
+                probe_bytes,
+                next_local_psn("client"),
+                Some(&selection),
+            )
+        },
+        |endpoint| {
+            Ok(VerbsHostFlowProbeStart {
+                message: FLOW_PROBE_START.to_owned(),
+                flow_label: label,
+                probe_bytes,
+                client_native_endpoint: endpoint.native_descriptor(),
+            })
         },
     )?;
     let ready: VerbsHostFlowProbeReady = read_control(&mut reader)
@@ -319,11 +330,10 @@ impl Balancer {
 
     fn find_measure(peer: SocketAddr, probe_bytes: usize) -> Result<Option<Measure>> {
         let library = load_verbs_host_native_library()?;
-        let stream = connect_control_stream(&peer.to_string(), PROBE_CONTROL_TIMEOUT)?;
-        let selection = verbs_host_rdma_device_for_stream(&stream)?;
+        let (selection, _routed_local_ip) = verbs_host_rdma_device_for_peer(peer)?;
         let endpoint = NativeRdmaEndpoint::create_from_wire_bytes_on_device(
             Arc::clone(&library), "client", PROBE_CONTROL_BYTES, probe_bytes,
-            PROBE_CONTROL_BYTES, probe_bytes, next_local_psn("client"), selection.as_ref(),
+            PROBE_CONTROL_BYTES, probe_bytes, next_local_psn("client"), Some(&selection),
         )?;
         let device = c_char_array_to_string(&endpoint.info.device_name);
         let gid = c_char_array_to_string(&endpoint.info.gid_hex);
