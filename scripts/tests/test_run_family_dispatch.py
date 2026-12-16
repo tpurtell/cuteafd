@@ -2234,6 +2234,10 @@ def capture_v41_real_planner_launch(snapshot: Path, example: Path, binary: Path,
     # Fake only hardware and execution: the planner reads the actual snapshot,
     # drafter and native export manifests, not a canned deployment response.
     keys = _real_planner_keys(raw)
+    if "EXL3" in config["MODEL_ID"]:  # its Engram tables come from the official checkpoint
+        engram = "models--" + V41_ENGRAM[0].replace("/", "--")
+        (temporary / "hf/hub").mkdir(parents=True)
+        (temporary / "hf/hub" / engram).symlink_to((hf_home / "hub" / engram).resolve(), target_is_directory=True)
     output = temporary / "real-deployment.json"
     result = _family_launch_result(temporary, json.loads((snapshot / "config.json").read_text()),
         "test/v41-real-plan", keys, physical_gpus=tuple(range(gpus)), root_launcher=True,
@@ -2254,14 +2258,15 @@ def capture_v41_real_planner_launch(snapshot: Path, example: Path, binary: Path,
     deployment = _read_real_deployment(output)
     assert deployment["family"] == "deepseek_v41", deployment
     assert deployment["wip_launchable"] and deployment["report"]["fits"], deployment
-    # One shared prefill policy sizes the reserve and cuts it into three units.
+    # One shared prefill policy sizes the reserve and cuts it into three units; without Sparks one unit runs.
+    rows, waves = config.get("PREFILL_BATCH_TOKENS", "2752"), 1 if config["SPARK_COUNT"] == "0" else 3
     assert (deployment["prefill_reserve_rows"], deployment["prefill_unit_rows"],
-            deployment["prefill_waves"]) == (8192, 2752, 3), deployment
+            deployment["prefill_waves"]) == (8192, int(rows), waves), deployment
     assert deployment["memory_layout"]["pool_tokens"] >= 1048576, deployment
     serve = next(shlex.split(line) for line in result.stderr.splitlines()
                  if "serve-native" in line and "--snapshot" in line)
-    assert serve[serve.index("--prefill-batch-tokens") + 1] == "2752"
-    assert serve[serve.index("--prefill-waves") + 1] == "3"
+    assert serve[serve.index("--prefill-batch-tokens") + 1] == rows
+    assert serve[serve.index("--prefill-waves") + 1] == str(waves)
     assert serve[serve.index("--prefill-reserve-rows") + 1] == "8192"
 
 
@@ -4142,6 +4147,66 @@ def test_v41_validates_and_forwards_engram_placement_to_plan_and_serve(tmp_path:
             assert "--engram-placement" not in command, command
         else:
             assert f"--engram-placement {mode}" in command, command
+
+
+V41_EXL3_CONFIG = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "exl3"}}
+V41_ENGRAM = ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "8108c1f477ea07125394e8be834696f6f9b13cfe")
+
+
+def test_v41_engram_default_is_the_daemons() -> None:
+    settings = (ROOT / "rust/crates/cuteafd-core/src/launch_settings.rs").read_text()
+    common = (ROOT / "scripts/lib/release-common.sh").read_text()
+    for (rust, shell), value in zip((("V41_ENGRAM", "V41_ENGRAM_MODEL"),
+                                     ("V41_ENGRAM_REVISION", "V41_ENGRAM_MODEL_REVISION")), V41_ENGRAM):
+        assert f'pub const {rust}: &str = "{value}";' in settings
+        assert f"\n{shell}={value}\n" in common
+
+
+@pytest.mark.parametrize("keys, source", [
+    ("", V41_ENGRAM),
+    (f"ENGRAM_MODEL_ID={V41_ENGRAM[0]}\n", V41_ENGRAM),
+    (f"ENGRAM_MODEL_REVISION={'c' * 40}\n", (V41_ENGRAM[0], "c" * 40)),
+    ("ENGRAM_MODEL_ID=test/engram\n", ("test/engram", "d" * 40)),
+    (f"ENGRAM_MODEL_ID=test/engram\nENGRAM_MODEL_REVISION={'d' * 40}\n", ("test/engram", "d" * 40)),
+])
+def test_v41_exl3_plans_and_serves_one_engram_source(tmp_path: Path, keys: str, source: tuple[str, str]) -> None:
+    """#887: an EXL3 checkpoint takes its Engram tables from another snapshot, resolved once for plan and serve."""
+    _snapshot(tmp_path / "hf", source[0], {"model_type": "deepseek_v41"}, source[1])
+    result = _family_launch_result(tmp_path, V41_EXL3_CONFIG, "test/v41-exl3", f"SPARK_COUNT=2\nVISION=off\n{keys}",
+                                   extra_args=("--wip", "v41-exl3-test"),
+                                   extra_env={"STUB_SERVED_MODEL_ID": "test/v41-exl3"})
+    assert result.returncode == 0, result.stderr
+    commands = [shlex.split(next(line for line in result.stderr.splitlines() if marker in line and extra in line))
+                for marker, extra in ((" plan ", "--deployment"), ("serve-native ", ""))]
+    paths = {command[command.index("--engram-snapshot") + 1] for command in commands}
+    snapshot = tmp_path / "hf" / "hub" / f"models--{source[0].replace('/', '--')}" / "snapshots" / source[1]
+    assert paths == {str(snapshot.resolve())}
+    assert f"Engram tables: {source[0]}@{source[1]}" in result.stdout
+
+
+@pytest.mark.parametrize("config, keys, error", [
+    (V41_EXL3_CONFIG, "", f"come from {V41_ENGRAM[0]}@{V41_ENGRAM[1]}, which is missing: download it (nest hf download "
+                          f"{V41_ENGRAM[0]} --revision {V41_ENGRAM[1]}) or set ENGRAM_MODEL_ID"),
+    (V41_EXL3_CONFIG, "ENGRAM_MODEL_ID=../engram\n", "ENGRAM_MODEL_ID must be a Hugging Face repo id"),
+    (V41_EXL3_CONFIG, "ENGRAM_MODEL_REVISION=main\n", "ENGRAM_MODEL_REVISION must be 40..64 lowercase hex"),
+    ({"model_type": "deepseek_v41"}, "ENGRAM_MODEL_ID=test/engram\n", "has its own Engram tables; unset ENGRAM_MODEL_ID"),
+])
+def test_v41_refuses_an_unusable_engram_source_before_planning(tmp_path: Path, config: dict, keys: str, error: str) -> None:
+    result = _family_launch_result(tmp_path, config, "test/v41-exl3", f"SPARK_COUNT=2\nVISION=off\n{keys}",
+                                   extra_args=("--wip", "v41-exl3-test"),
+                                   extra_env={"STUB_SERVED_MODEL_ID": "test/v41-exl3"})
+    assert result.returncode != 0 and error in result.stderr, result.stderr
+    assert not any(" plan " in line and "--deployment" in line for line in result.stderr.splitlines())
+
+
+def test_v41_exl3_expert_layers_are_admitted_by_the_plan(tmp_path: Path) -> None:
+    """All 40 EXL3 layers fit two cards that cannot hold 40 native ones: only the plan knows their size."""
+    _snapshot(tmp_path / "hf", V41_ENGRAM[0], {"model_type": "deepseek_v41"}, V41_ENGRAM[1])
+    result = _family_launch_result(tmp_path, V41_EXL3_CONFIG, "test/v41-exl3",
+                                   "SPARK_COUNT=0\nRTX_GPUS=2\nRTX_EXPERT_LAYERS=40\nEMBEDDING=host\nVISION=off\n",
+                                   physical_gpus=(0, 1), extra_args=("--wip", "v41-exl3-test"),
+                                   extra_env={"STUB_SERVED_MODEL_ID": "test/v41-exl3"})
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("warm", ["off", "on"])

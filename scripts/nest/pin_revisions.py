@@ -64,8 +64,8 @@ REPO_ONLY_RE = re.compile(rf"{REPO}")
 # Names whose SHAs are git commits of source trees, never HF revisions.
 NOT_HF = re.compile(r"vllm|sglang|transformers|exllama|github|gptqmodel|sparkinfer|angelslim|commit", re.I)
 
-JSON_REPO_KEYS = ("MODEL_ID", "SPECULATOR_MODEL_ID", "DRAFT_MODEL_ID", "checkpoint", "model_id", "repo_id", "repo", "id")
-JSON_REV_KEYS = ("MODEL_REVISION", "SPECULATOR_MODEL_REVISION", "DRAFT_MODEL_REVISION", "snapshot_revision", "revision")
+JSON_REPO_KEYS = ("MODEL_ID", "SPECULATOR_MODEL_ID", "DRAFT_MODEL_ID", "ENGRAM_MODEL_ID", "checkpoint", "model_id", "repo_id", "repo", "id")
+JSON_REV_KEYS = ("MODEL_REVISION", "SPECULATOR_MODEL_REVISION", "DRAFT_MODEL_REVISION", "ENGRAM_MODEL_REVISION", "snapshot_revision", "revision")
 
 
 @dataclass

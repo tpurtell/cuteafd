@@ -848,7 +848,36 @@ nest_snapshots_available "$v41_snapshot"
 v41_exl3="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
   jq -r '.quantization_config.quant_method == "exl3"' "$v41_snapshot/config.json")" ||
   release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/config.json failed or did not answer in time"
-[[ "$v41_exl3" != true ]] || release_die "unsupported: EXL3 for DeepSeek V4/V4.1 Flash"
+# An EXL3 checkpoint has no Engram tables: ENGRAM_MODEL_ID / ENGRAM_MODEL_REVISION name the
+# checkpoint they come from (default: the pinned official one, as in launch_settings.rs). Resolved
+# once; the planner and the coordinator get the same path. Spark workers read no Engram tensor.
+v41_engram_model="$(get ENGRAM_MODEL_ID)"
+v41_engram_revision="$(get ENGRAM_MODEL_REVISION)"
+v41_engram_args=()
+if [[ "$v41_exl3" == true ]]; then
+  if [[ "${v41_engram_model:-$V41_ENGRAM_MODEL}" == "$V41_ENGRAM_MODEL" ]]; then
+    v41_engram_revision="${v41_engram_revision:-$V41_ENGRAM_MODEL_REVISION}"
+  fi
+  v41_engram_model="${v41_engram_model:-$V41_ENGRAM_MODEL}"
+  [[ "$v41_engram_model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
+    release_die "ENGRAM_MODEL_ID must be a Hugging Face repo id: $v41_engram_model"
+  [[ -n "$v41_engram_revision" ]] ||
+    v41_engram_revision="$(release_resolve_model_revision "$v41_engram_model" "" "$hf_home")" ||
+    release_die "the revision of ENGRAM_MODEL_ID=$v41_engram_model could not be resolved (error above); set ENGRAM_MODEL_REVISION"
+  [[ "$v41_engram_revision" =~ ^[0-9a-f]{40,64}$ ]] ||
+    release_die "ENGRAM_MODEL_REVISION must be 40..64 lowercase hex: $v41_engram_revision"
+  v41_engram_rel="hub/models--${v41_engram_model//\//--}/snapshots/$v41_engram_revision"
+  # A mount that does not answer is release_hub_mounts' error; an absent snapshot names its download.
+  engram_status=0
+  timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" test -d "$hf_home/$v41_engram_rel" || engram_status=$?
+  ((engram_status != 1)) ||
+    release_die "the Engram tables of $RELEASE_MODEL_ID come from $v41_engram_model@$v41_engram_revision, which is missing: download it (nest hf download $v41_engram_model --revision $v41_engram_revision) or set ENGRAM_MODEL_ID"
+  release_hub_mounts "$namespace_root" "$site_hub" "$hf_home" "$v41_engram_rel"
+  nest_snapshots_available "$RELEASE_HUB_SNAPSHOT"
+  v41_engram_args=(--engram-snapshot "$RELEASE_HUB_SNAPSHOT")
+elif [[ -n "$v41_engram_model$v41_engram_revision" ]]; then
+  release_die "$RELEASE_MODEL_ID has its own Engram tables; unset ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION"
+fi
 coordinator="$RELEASE_COORDINATOR_CONTAINER_NAME"
 spark_prefix="$RELEASE_SPARK_CONTAINER_PREFIX"
 [[ "$TP2_DSPARK_EXPERTS" != on || "$SPECULATOR" == dspark ]] || release_die "TP2_DSPARK_EXPERTS requires dSpark"
@@ -856,7 +885,8 @@ spark_prefix="$RELEASE_SPARK_CONTAINER_PREFIX"
 RELEASE_RECLAIM_ARGS=()
 ((restart == 0)) || release_coordinator_reclaim_args "$coordinator"
 minimum_expert_layers=1
-[[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == 0 ]] || minimum_expert_layers="$RTX_EXPERT_LAYERS"
+# The card check knows the sizes of native layers only; the plan admits a requested EXL3 count exactly.
+[[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == 0 || "$v41_exl3" == true ]] || minimum_expert_layers="$RTX_EXPERT_LAYERS"
 expert_format=native
 model_is_nvfp4="$(jq -r '.quantization_config.moe_quant_algo // empty' "$hf_home/$snapshot_rel/config.json" 2>/dev/null || true)"
 [[ "$model_is_nvfp4" == "NVFP4" ]] && expert_format=nvfp4
@@ -936,6 +966,7 @@ count_args=(--available-sparks "$RELEASE_AVAILABLE_SPARKS" --mapped-scale-preloa
 [[ "${v41_host_cache_placement:-auto}" == auto ]] || count_args+=(--host-cache-placement "$v41_host_cache_placement")
 [[ "${v41_engram_placement:-auto}" == auto ]] || count_args+=(--engram-placement "$v41_engram_placement")
 [[ "${v41_engram_warm:-off}" != on ]] || count_args+=(--engram-warm)
+count_args+=(${v41_engram_args[@]+"${v41_engram_args[@]}"})
 # Pass loader-resolved values: the planner's plain config parser does not parse
 # shell quoting/comments or supply the loader's default Spark inventory.
 count_config_text="$(printf '%s=%s\n' TP2_DSPARK_EXPERTS "$TP2_DSPARK_EXPERTS" SPECULATOR "$SPECULATOR" EXPERT_USAGE "$(get EXPERT_USAGE on)"
@@ -1230,7 +1261,7 @@ assert hashlib.sha256((root / "lib/libcuteafd_native.so").read_bytes()).hexdiges
 fi
 
 peers="$(jq -er '.peers | join(",")' <<<"$count_plan")"
-fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
+fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${v41_engram_args[@]+"engram=$v41_engram_model@$v41_engram_revision"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
 spark_prefix="$RELEASE_SPARK_CONTAINER_PREFIX"
 # Launch features shared with every family, validated before a dry run returns
 # and before any service is stopped.
@@ -1257,6 +1288,7 @@ if ((dry_run)); then
   echo "  graph node padding: ${GRAPH_NODE_PADDING:-2.5%} (independent of GPU_RESERVE)"
   echo "  memory policy: ${memory_policy_args[*]:-defaults (full GPU cap, family reserves, 2M KV target)}"
   echo "  host cache placement: $v41_host_cache_placement; engram placement: $v41_engram_placement"
+  ((${#v41_engram_args[@]} == 0)) || echo "  Engram tables: $v41_engram_model@$v41_engram_revision"
   echo "  prefill batch tokens: $PREFILL_BATCH_TOKENS; expert capacity: $expert_capacity"
   echo "  dSpark draft: ${draft_length:+fixed }${draft_length:-$(get DRAFT_POLICY history) (native block 7)}"
   [[ -z "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" ]] || echo "  RDMA device map: $CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP"
@@ -1410,6 +1442,7 @@ args+=("${draft_policy_args[@]}")
 [[ -z "$v41_l2_prefetch" ]] || args+=(--l2-prefetch "$v41_l2_prefetch")
 [[ "$v41_engram_warm" != on ]] || args+=(--engram-warm)
 [[ "${v41_engram_placement:-auto}" == auto ]] || args+=(--engram-placement "$v41_engram_placement")
+args+=(${v41_engram_args[@]+"${v41_engram_args[@]}"})
 release_serving_docker_args
 docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator" --restart no "${RELEASE_COORDINATOR_DEVICE_ARGS[@]}" --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \
   --security-opt "seccomp=$repo_root/docker/seccomp-code-bench.json" \
@@ -1570,6 +1603,7 @@ echo "CUTEAFD native API is ready at $api_url/v1/"
 if ((console_supported)); then release_print_console_link "http://$(hostname):${ADDR##*:}"; fi
 echo "  API model: $RELEASE_NATIVE_API_MODEL_ID"
 echo "  checkpoint: $RELEASE_MODEL_ID@$RELEASE_MODEL_REVISION"
+((${#v41_engram_args[@]} == 0)) || echo "  Engram tables: $v41_engram_model@$v41_engram_revision"
 echo "  RTX layout: $RELEASE_RTX_GPUS GPU(s), host indices $gpu_index_csv ($gpu_uuid_csv)"
 echo "  cache: FP4 compressed source, FP8 SWA, FP4 index"
 echo "  concurrency: $CONCURRENCY; retained turns: $PREFIX_CACHE_ENTRIES"

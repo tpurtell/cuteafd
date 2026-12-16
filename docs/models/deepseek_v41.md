@@ -27,7 +27,11 @@ A core CuteAFD reference family. Releases are checked against this engine's own 
   the 3-Spark min layout and `spark` RemoteArena offload on the 6-Spark max
   layout) and host-budget-driven
   `HOST_CACHE_PLACEMENT=auto` (no StridedPLE repack).
-- EXL3 K2–K4 routed-expert quants of the same checkpoint.
+- Full EXL3 quants of `1214` (MUL1; routed experts K2.5/K3, dense matrices K3–K6, vocabulary K6),
+  such as `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` and
+  `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000`. They carry no Engram tables: those come
+  from the official checkpoint (`ENGRAM_MODEL_ID`, `ENGRAM_MODEL_REVISION`), which must be
+  downloaded too. `ENGRAM_PLACEMENT=spark` and split query/output projections are refused.
 - NVIDIA ModelOpt NVFP4 release: native W4A4 routed experts (E2M1 weights
   and activations with E4M3 group-16 scales). The coordinator sends BF16
   hidden rows; Sparks quantize each routed row to FP4 before the MMA.
@@ -119,7 +123,7 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
   fallback `preloaded_bytes = 0`, `other_bytes = 0`); G6 exact accounting
   `other_bytes = 0` active and post-fallback.
 - Routed experts run on 2, 3, 4 or 6 Spark ranks over `expertd-native`
-  (MXFP4, EXL3 K2–K4, or ModelOpt NVFP4); mHC hyper-connections mix the
+  (MXFP4, EXL3 K2.5/K3, or ModelOpt NVFP4); mHC hyper-connections mix the
   coordinator residual stream.
 - Speculator: three-stage dSpark drafter (`markov_head`, `confidence_head`,
   `main_proj`) with the full native seven-position block. The shared `history`
