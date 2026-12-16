@@ -228,9 +228,10 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     if catalog.fp8().is_some() { return Ok((native_catalog_owner_bytes(catalog, family, working, rank, extent)?, exact)); }
     let geometry = catalog.routed_experts().geometry()?;
     let rows = exl3_census();
-    if !rows.iter().any(|row| row["family"] == family && row["format"] == "exl3" && row["width"].is_number()) {
+    if calibrated_exl3_prefill(family).is_some()
+        && !rows.iter().any(|row| row["family"] == family && row["format"] == "exl3" && row["width"].is_number()) {
         let segment_width = working.selected_ranks().contains(&rank)
-            .then(|| exl3_segment_width(geometry, working.spark_ranks))
+            .then(|| exl3_catalog_segment_width(catalog, geometry, working.spark_ranks))
             .flatten();
         let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Fitq);
         let resolved = if fitq { fitq_prefill } else { exact };
@@ -238,6 +239,7 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     }
     anyhow::ensure!(!working.spark_layers.is_empty(), "EXL3 worker has no retained layers");
     let package_family = match family {
+        "deepseek_v41" => "v41",
         "glm5" => "glm", "glm5_flash" => "glmf", "kimi_k3" | "kimi_k31" => "kimik3",
         "muse_spark" => "muse", "mistral_large4" => "ml4", "deepseek_v4" => "dsv4p",
         "hy4_flash" => "hy4f", "ernie55_flash" => "ernie55f", "qwen4_moe" => "qwen4moe",
@@ -254,8 +256,8 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     let compact = recipe.rule == cuteafd_core::tp_units::UnitRule::Rotated;
     let codebook = exl3.codebook();
     let decoder_tiers = exl3.decoder_tiers();
-    let layout = format!("tp{}-rank{rank}", working.spark_ranks);
-    if let Some(root) = cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package(catalog, manifest, &layout)? {
+    let layout = recipe.required_layouts.get(rank).context("EXL3 worker rank outside recipe")?;
+    if let Some(root) = cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package(catalog, manifest, layout)? {
         let requested = fitq_prefill;
         let fitq_prefill = requested.routed_for(codebook, cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8(&root)?);
         log_spark_prefill(codebook, extent.capacity, requested, fitq_prefill, &root.display());
@@ -270,6 +272,8 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     }
     recorded_exl3_owner(rows, family, geometry, width, working.spark_ranks, compact,
         Some(codebook), Some(decoder_tiers), fitq_prefill, extent)
+        .with_context(|| format!("{}/{layout} is neither installed nor in the Spark slot census (#776)",
+            exl3.package_name(package_family)))
 }
 
 /// The mode the plan prices and seals; the worker repeats it as "EXL3 Spark routed prefill".
@@ -392,6 +396,14 @@ fn validate_exl3_owner_manifests(
             && m["activation"] == "situ" && m["output_dtype"] == "fp32" && m["codebook"] == "mul1"
             && m["bits"] == serde_json::json!([4, 5]) && m.get("input_format").is_none_or(|v| v == "bf16")
             && (m["descriptor_rows"] == 7) == compact), "invalid ERNIE SM121 census");
+    } else if geometry.same_shape(&cuteafd_core::ExpertGeometry::DEEPSEEK_V41) {
+        for (m, &cap) in manifests.iter().zip(capacities) {
+            anyhow::ensure!(m["compute"] == serde_json::json!([12, 1]) && m["sms"] == 48 && m["intermediate"] == u64::from(width)
+                && m["output_dtype"] == "bf16" && m.get("input_format").is_none_or(|v| v == "bf16")
+                && tiers.is_none_or(|t| m["bits"] == serde_json::json!(t)),
+                "invalid DeepSeek V4.1 SM121 EXL3 manifest for width{width}/m{cap}");
+            if let Some(codebook) = codebook { codebook.check_aot_manifest(m)?; }
+        }
     } else if geometry.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE) {
         for (m, &cap) in manifests.iter().zip(capacities) {
             anyhow::ensure!(
@@ -440,7 +452,9 @@ fn exl3_owner_bytes_from_manifests(
         + u64::from(geometry.topk) * 8).context("EXL3 owner I/O overflow")?;
     let mut bytes = cuteafd_core::OwnerBytes { scratch, io,
         pinned_staging: u64::from(extent.staging_rows) * u64::from(geometry.topk) * 8 };
-    if exl3_has_segments(geometry, width, compact.then_some(world), world) {
+    let tiers = manifests.iter().filter_map(|m| m["bits"].as_array()).flatten().filter_map(serde_json::Value::as_u64)
+        .map(|bits| bits as usize).collect::<Vec<_>>();
+    if exl3_tiers_have_segments(&tiers) && exl3_has_segments(geometry, width, compact.then_some(world), world) {
         let waves = exl3_wave_bytes(geometry, width, extent).context("EXL3 merged-wave extent overflow")?;
         bytes.io += waves.0;
         bytes.pinned_staging += waves.1;
@@ -526,6 +540,18 @@ pub fn nvfp4_owner_bytes_for(family: &str, geometry: cuteafd_core::ExpertGeometr
     Ok(bytes)
 }
 
+/// Calibrated bytes of one prefill-scale EXL3 owner at 4096 rows, wire and routes included. None for a family
+/// whose owners are sized from its package's own manifests, installed or in the census.
+fn calibrated_exl3_prefill(family: &str) -> Option<u64> {
+    match family {
+        "glm5_flash" => Some(611 * (1 << 20)),
+        "deepseek_v4" => Some(815 * (1 << 20)),
+        "deepseek_v41" => None,
+        "kimi_k3" => Some(cuteafd_loader_placement::family_options::KIMI_SPARK_SLOT_BYTES),
+        other => Some(spark_slot_bytes(other, 4096)).filter(|&bytes| bytes > 0),
+    }
+}
+
 /// EXL3 owner bytes. Prefill-scale exports charge the calibrated retained
 /// arena maxima plus private capacity state (#762 census totals, which include
 /// 4096 rows of K32 wire/routes; those rows are re-charged as the owner's I/O
@@ -554,14 +580,8 @@ pub fn exl3_owner_bytes_for(family: &str, geometry: cuteafd_core::ExpertGeometry
     let scratch = if extent.compiled <= 80 { DECODE_SET }
         else if extent.compiled <= 128 { DECODE_SET_128 }
         else {
-        let total = match family {
-            "glm5_flash" => 611 * (1 << 20),
-            "deepseek_v4" | "deepseek_v41" => 815 * (1 << 20),
-            "kimi_k3" => cuteafd_loader_placement::family_options::KIMI_SPARK_SLOT_BYTES,
-            other => spark_slot_bytes(other, 4096),
-        };
-        anyhow::ensure!(total > 0, "no calibrated Spark EXL3 scratch for {family}; add the package census (#776)");
-        total.saturating_sub(4096 * row)
+        calibrated_exl3_prefill(family).with_context(|| format!(
+            "no calibrated Spark EXL3 scratch for {family}; add the package census (#776)"))?.saturating_sub(4096 * row)
     };
     let mut bytes = cuteafd_core::OwnerBytes { scratch, io: u64::from(extent.capacity) * row,
         pinned_staging: u64::from(extent.staging_rows) * topk * 8 };
@@ -602,6 +622,20 @@ pub fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, com
     }
     geometry.hidden % 512 == 0
         && compact_world.is_none_or(|world| Exl3SegmentGeometry::qualified_compact(geometry, world, width as usize))
+}
+
+/// Whether a package of these decoder tiers ships a merged-wave program where its layout allows one. The
+/// half-rate tier decodes in the cooperative kernel only, in every codebook, and that kernel takes no row
+/// addresses (`cooperative_only_export` of package_exl3_aot.py).
+pub fn exl3_tiers_have_segments(tiers: &[usize]) -> bool {
+    !tiers.contains(&cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5)
+}
+
+/// [`exl3_segment_width`] of the package `catalog` runs.
+fn exl3_catalog_segment_width(catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    geometry: cuteafd_core::ExpertGeometry, world: usize) -> Option<u32> {
+    if catalog.exl3().is_some_and(|exl3| !exl3_tiers_have_segments(exl3.decoder_tiers())) { return None; }
+    exl3_segment_width(geometry, world)
 }
 
 pub fn exl3_segment_width(geometry: cuteafd_core::ExpertGeometry, world: usize) -> Option<u32> {
@@ -779,8 +813,15 @@ pub fn pmul_unit_limit(working: &SparkWorkingSet, rank: usize) -> anyhow::Result
 }
 
 /// One owner's bytes on this rank's installed backend.
-pub fn owner_bytes(input: &super::super::PlanInput, working: &SparkWorkingSet, family: &str,
-    rank: usize) -> anyhow::Result<impl Fn(cuteafd_core::OwnerExtent) -> anyhow::Result<cuteafd_core::OwnerBytes>> {
+pub fn owner_bytes<'a>(input: &'a super::super::PlanInput, working: &'a SparkWorkingSet, family: &str, rank: usize)
+    -> anyhow::Result<impl Fn(cuteafd_core::OwnerExtent) -> anyhow::Result<cuteafd_core::OwnerBytes> + use<'a>> {
+    owner_bytes_beside(input, working, family, rank, None)
+}
+
+/// [`owner_bytes`] with the packages installed beside the program manifest `manifest`.
+fn owner_bytes_beside<'a>(input: &'a super::super::PlanInput, working: &'a SparkWorkingSet, family: &str, rank: usize,
+    manifest: Option<&'a std::path::Path>)
+    -> anyhow::Result<impl Fn(cuteafd_core::OwnerExtent) -> anyhow::Result<cuteafd_core::OwnerBytes> + use<'a>> {
     use crate::plan::spark_executions::SparkBackend;
     let catalog = input.expert_catalog()?;
     let geometry = catalog.routed_experts().geometry()?;
@@ -794,7 +835,7 @@ pub fn owner_bytes(input: &super::super::PlanInput, working: &SparkWorkingSet, f
     let coded = catalog.mxfp4_scale_codes();
     let segment_width = match backend {
         SparkBackend::Exl3(_) if working.selected_ranks().contains(&rank) =>
-            exl3_segment_width(geometry, world),
+            exl3_catalog_segment_width(catalog, geometry, world),
         _ => None,
     };
     let family = family.to_owned();
@@ -807,6 +848,9 @@ pub fn owner_bytes(input: &super::super::PlanInput, working: &SparkWorkingSet, f
             (Some((geometry, formats)), SparkBackend::Fp8) => fp8_owner_bytes(&family, *geometry, formats, extent),
             (_, SparkBackend::Exl3(_)) if family == "muse_spark" => muse_owner_bytes(world, extent),
             (_, SparkBackend::Exl3(_)) if family == "mistral_large4" => ml4_owner_bytes(world, extent),
+            (_, SparkBackend::Exl3(_)) if calibrated_exl3_prefill(&family).is_none() =>
+                catalog_owner_bytes_with(catalog, &family, working, rank, extent,
+                    cuteafd_loader_placement::plan::fitq_prefill::Policy::default(), manifest).map(|(bytes, _)| bytes),
             (_, SparkBackend::Exl3(_)) => exl3_owner_bytes_for(&family, geometry, extent, segment_width, fitq),
             (_, SparkBackend::Pmul1xF16K1p5) =>
                 cuteafd_loader_placement::placement::shared_helpers::pmul_owner_bytes(extent, unit_limit.context("missing PMUL1x Spark unit limit")?),
@@ -822,6 +866,11 @@ pub fn owner_bytes(input: &super::super::PlanInput, working: &SparkWorkingSet, f
 /// the buffered units, through the same owner sum the worker uses.
 pub fn charge_executions(device: &mut DeviceLayout, input: &super::super::PlanInput,
     working: &SparkWorkingSet, family: &str, executions: &cuteafd_core::SparkExecutions) -> anyhow::Result<()> {
+    charge_executions_beside(device, input, working, family, executions, None)
+}
+
+fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::PlanInput, working: &SparkWorkingSet,
+    family: &str, executions: &cuteafd_core::SparkExecutions, manifest: Option<&std::path::Path>) -> anyhow::Result<()> {
     device.items.retain(|item| item.group != "execution owners" && item.group != "execution staging");
     if !working.selected_ranks().contains(&(device.index as usize)) { return Ok(()); }
     if input.expert_catalog()?.exlr8_codec() == Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
@@ -856,7 +905,7 @@ pub fn charge_executions(device: &mut DeviceLayout, input: &super::super::PlanIn
             return Ok(());
         }
     }
-    charge_owners(device, executions, owner_bytes(input, working, family, rank)?)
+    charge_owners(device, executions, owner_bytes_beside(input, working, family, rank, manifest)?)
 }
 
 /// Installed wave programs are part of the same owner, not an extra arena charge.
@@ -869,7 +918,9 @@ pub fn charge_installed_executions(device: &mut DeviceLayout, input: &super::sup
     let backend = crate::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
     let geometry = catalog.routed_experts().geometry()?;
     let native = backend.is_native_census() && catalog.nvfp4().is_none();
-    if !native { return charge_executions(device, input, working, family, executions); }
+    if !native {
+        return charge_executions_beside(device, input, working, family, executions, options.workspace_manifest.as_deref());
+    }
     let path = options.workspace_manifest.as_deref().unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     let programs = input.manifest(path)?;
     let rank = device.index as usize;

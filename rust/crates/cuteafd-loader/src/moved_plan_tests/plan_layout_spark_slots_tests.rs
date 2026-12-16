@@ -807,6 +807,43 @@ mod tests {
         Ok(())
     }
 
+    /// The half-rate tier has no row-addressed program in any codebook, so its owners never charge merged waves
+    /// on a layout where other tiers do.
+    #[test]
+    fn half_rate_exl3_packages_charge_no_merged_waves() -> anyhow::Result<()> {
+        use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
+        use cuteafd_loader_io::Exl3Codebook;
+        use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+        use serde_json::json;
+        for (tiers, segments) in [([25, 3], false), ([2, 3], true), ([3, 4], true), ([4, 6], true)] {
+            assert_eq!(exl3_tiers_have_segments(&tiers), segments, "{tiers:?}");
+        }
+        let geometry = ExpertGeometry::DEEPSEEK_V41;
+        assert_eq!(exl3_segment_width(geometry, 2), Some(1152), "the layout itself allows merged waves");
+        let row = |tiers: [usize; 2]| json!({"family": "deepseek_v41", "format": "exl3", "codebook": "mul1", "width": 1152,
+            "compact": false, "manifests": cuteafd_core::EXL3_CAPACITIES.map(|capacity| json!({"compute": [12, 1], "sms": 48,
+                "capacity": capacity, "hidden": 5120, "intermediate": 1152, "experts": 384, "top_k": 6, "bits": tiers,
+                "codebook": "mul1", "output_dtype": "bf16", "trellis_lut": {"bytes": 4096}, "buffers": {
+                    "fc1": {"allocation": "fc1", "dtype": "f16", "bytes": 1 << 20, "zero_on_create": false}}}))});
+        let waves = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 2752, compiled: 2752, staging_rows: 2752, buffered_units: 3 };
+        let single = OwnerExtent { buffered_units: 1, ..waves };
+        let bytes = |tiers: [usize; 2], extent| recorded_exl3_owner_bytes_for(&[row(tiers)], "deepseek_v41", geometry, 1152, 2,
+            false, Some(Exl3Codebook::Mul1), Some(&tiers), Policy::Exact, extent);
+        assert_eq!(bytes([25, 3], waves)?, bytes([25, 3], single)?);
+        // Requests arrive as FP8 K32 rows and the core reads BF16: every capacity also owns its decoded plane.
+        assert_eq!(bytes([25, 3], single)?.scratch, (1 << 20) + cuteafd_core::EXL3_CAPACITIES.into_iter()
+            .filter(|&capacity| capacity <= 2752).map(|capacity| 4096 + u64::from(capacity) * 10_240).sum::<u64>());
+        assert_eq!(bytes([25, 3], single)?.io, 2752 * (5280 + 6 * 8));
+        assert!(bytes([3, 4], waves)?.io > bytes([3, 4], single)?.io);
+        // Another package's manifests are refused, and no calibrated number stands in for a missing one.
+        let error = recorded_exl3_owner_bytes_for(&[row([3, 4])], "deepseek_v41", geometry, 1152, 2, false,
+            Some(Exl3Codebook::Mul1), Some(&[25, 3]), Policy::Exact, single).unwrap_err().to_string();
+        assert!(error.contains("invalid DeepSeek V4.1 SM121 EXL3 manifest for width1152/m1"), "{error}");
+        let error = exl3_owner_bytes("deepseek_v41", geometry, single, None).unwrap_err().to_string();
+        assert!(error.contains("no calibrated Spark EXL3 scratch for deepseek_v41"), "{error}");
+        Ok(())
+    }
+
     #[test]
     fn qwen4_moe_shared_catalog_owner_bytes_matches_live_gb10_ostrich_and_selects_codebook_and_a8() -> anyhow::Result<()> {
         use crate::plan::testing;
