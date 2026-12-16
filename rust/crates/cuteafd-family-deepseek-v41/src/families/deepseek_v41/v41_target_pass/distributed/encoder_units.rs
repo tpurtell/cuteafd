@@ -125,7 +125,7 @@ struct UnitHooks<'s, 'r, 'w, 'a> {
     unit_rows: usize,
     /// The one prefill transport (on the transports' GPU): every unit's wave
     /// lands in its own return slot.
-    prefill: &'s mut DeviceOwner<'a, crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>,
+    prefill: &'s mut DeviceOwner<'a, Option<crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>>,
     requests: RefCell<&'r mut Requests<'a>>,
     lease: CacheLease,
     packed: Option<&'s [(CacheLease, &'s [u32])]>,
@@ -147,7 +147,7 @@ impl Drop for UnitHooks<'_, '_, '_, '_> {
         // (`drain_unit_chains`; host-only, no device scope).
         let prefill = self.prefill.get_mut();
         crate::shared::decode_graph::fatal_drain(crate::shared::spark_waves::drain_unit_chains(self.complete,
-            || prefill.release_waits(), self.slots.iter().filter(|slot| slot.pass.chain.is_some())
+            || if let Some(link) = prefill { link.release_waits() }, self.slots.iter().filter(|slot| slot.pass.chain.is_some())
                 .map(|slot| slot.pass.drain_chain())), "cancelled prefill unit chain");
         for slot in &mut self.slots {
             // A completed prompt drained every unit's ring at its commit; a
@@ -254,7 +254,7 @@ impl<'a> UnitHooks<'_, '_, '_, 'a> {
         let device = slot.pass.resources.lanes[gpu].device;
         // SAFETY: the slot is retained until the matching FIFO landing hook.
         device.future(unsafe { prepared.send(slot.pass.resources.lanes[gpu].get_mut(), slot.transport.get_mut(),
-            self.prefill.get_mut(), 0, batch.image_mask()) }).await
+            self.prefill.get_mut().as_mut().context("a remote prefill layer has no Spark link")?, 0, batch.image_mask()) }).await
     }
     async fn land_experts_inner(&mut self, layer: usize, unit: &Unit, ticket: UnitPendingLayer) -> Result<()> {
         let slot = &mut self.slots[unit.slot];
@@ -265,7 +265,7 @@ impl<'a> UnitHooks<'_, '_, '_, 'a> {
         // As `PlacedPreparedLayer::execute`: on the lane's GPU; the collect
         // switches to the transport's GPU and returns the result here.
         let completed = device.future(unsafe { ticket.land(slot.pass.resources.lanes[gpu].get_mut(),
-            slot.transport.get_mut(), self.prefill.get_mut()) }).await?;
+            slot.transport.get_mut(), self.prefill.get_mut().as_mut().context("a remote prefill layer has no Spark link")?) }).await?;
         unsafe { slot.pass.complete_unit_layer(&self.requests, batch, layer, completed).await }
     }
     async fn end_unit_inner(&mut self, unit: &Unit) -> Result<()> {
@@ -388,7 +388,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
     /// Passes and transports have independent mutable storage and the same model,
     /// placement and capacity. Poll on one CUDA-owning executor thread.
     pub async unsafe fn execute_encoder_units(slots: Vec<(&mut Self, &mut DeviceOwner<'a, NativeTp4Wave<'a>>)>,
-        prefill: &mut DeviceOwner<'a, crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>, requests: &mut Requests<'a>, lease: CacheLease, chunks: &[&[u32]],
+        prefill: &mut DeviceOwner<'a, Option<crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>>, requests: &mut Requests<'a>, lease: CacheLease, chunks: &[&[u32]],
         suffix: &mut DeviceOwner<'a, EncoderSuffix<'a>>, ahead: &[&[u32]],
         before_unit: &dyn Fn() -> Result<()>) -> Result<()> {
         // SAFETY: forwards the caller's retained slot, request and suffix contract.
@@ -400,7 +400,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
     /// Every member owns its lease and the shared suffix through drained completion.
     pub async unsafe fn execute_packed_encoder_unit(
         slots: Vec<(&mut Self, &mut DeviceOwner<'a, NativeTp4Wave<'a>>)>,
-        prefill: &mut DeviceOwner<'a, crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>,
+        prefill: &mut DeviceOwner<'a, Option<crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>>,
         requests: &mut Requests<'a>, members: &[(CacheLease, &[u32])], suffix: &mut DeviceOwner<'a, EncoderSuffix<'a>>,
     ) -> Result<()> {
         let tokens: Vec<_> = members.iter().flat_map(|(_, t)| t.iter().copied()).collect();
@@ -409,7 +409,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
             members[0].0, &[&tokens], suffix, &[], &|| Ok(())).await }
     }
     async unsafe fn execute_encoder_units_inner(slots: Vec<(&mut Self, &mut DeviceOwner<'a, NativeTp4Wave<'a>>)>,
-        prefill: &mut DeviceOwner<'a, crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>, requests: &mut Requests<'a>, packed: Option<&[(CacheLease, &[u32])]>, lease: CacheLease, chunks: &[&[u32]],
+        prefill: &mut DeviceOwner<'a, Option<crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>>, requests: &mut Requests<'a>, packed: Option<&[(CacheLease, &[u32])]>, lease: CacheLease, chunks: &[&[u32]],
         suffix: &mut DeviceOwner<'a, EncoderSuffix<'a>>, ahead: &[&[u32]],
         before_unit: &dyn Fn() -> Result<()>) -> Result<()> {
         if packed.is_none() { requests.prefetch_encoder(lease, &chunks.iter().chain(ahead).copied().collect::<Vec<_>>())?; }

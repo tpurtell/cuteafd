@@ -1707,8 +1707,9 @@ mod tests {
                 ensure!(lanes.iter().all(|window| *window == RowWindow::NONE), "a cancelled unit left a lane windowed");
                 ensure!(tp2.is_none_or(|window| window == RowWindow::NONE), "a cancelled unit left its TP2 FFN windowed");
             }
-            ensure!(prefill_slots.slots[0].1.get_mut().take_link().map(|link| prefill_slots.slots[0].1.get_mut().restore_link(link)).is_ok(),
-                "a cancelled units call left slot 0 without its link");
+            let link = prefill_slots.slots[0].1.get_mut().take_link();
+            ensure!(link.is_some(), "a cancelled units call left slot 0 without its link");
+            prefill_slots.slots[0].1.get_mut().restore_link(link)?;
             // Slot 0 serves the next prompt (units, replay) after the cancel.
             let lease = requests.admit(0, 93501)?;
             let anchor = crate::families::deepseek_v41::v41_native_serve::prefill_target::exercise_prefill::<_, DsparkChain<'_, '_>>(

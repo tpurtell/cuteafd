@@ -224,13 +224,14 @@ impl<'a> NativeTp4Wave<'a> {
     /// Prefill slot 0 owns the one prefill link (its non-unit work sends on
     /// it). A units call borrows it for every slot's waves
     /// ([`Self::dispatch_unit`]) and returns it ([`Self::restore_link`]).
-    pub fn take_link(&mut self) -> Result<V41Link<'a>> {
+    /// None when no Spark serves: every layer then runs on the coordinator.
+    pub fn take_link(&mut self) -> Option<V41Link<'a>> {
         self.ready_rows = None;
-        self.link.take().context("prefill slot 0 has no link to lend")
+        self.link.take()
     }
-    pub fn restore_link(&mut self, link: V41Link<'a>) -> Result<()> {
+    pub fn restore_link(&mut self, link: Option<V41Link<'a>>) -> Result<()> {
         ensure!(self.link.is_none(), "prefill slot 0 already holds a link");
-        self.link = Some(link);
+        self.link = link;
         Ok(())
     }
     /// A prefill slot 0's FFN owner around the one prefill `link`.

@@ -154,10 +154,10 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
         let mut second_transport = NativeTp4Wave::new(&lib,
             SparkExperts::new_world(cuteafd_transport::expert::SparkWorld::canonical(peers.len())?, &peers, 80, crate::families::deepseek_v41::v41_native_serve::transport_config(false), 0)?, NativeTp4Wave::device_bytes(80)?)?;
         // The one prefill link (execution lane 2): two return slots of 80 rows.
-        let mut prefill_link = crate::families::deepseek_v41::v41_experts::coordinator::V41Link::prefill(&lib,
+        let mut prefill_link = Some(crate::families::deepseek_v41::v41_experts::coordinator::V41Link::prefill(&lib,
             SparkExperts::new_world(cuteafd_transport::expert::SparkWorld::canonical(peers.len())?, &peers, 80,
                 crate::families::deepseek_v41::v41_native_serve::transport_config(false), 2)?,
-            2, 80)?;
+            2, 80)?);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         if std::env::var_os("CUTEAFD_TARGET_PASS_DECODE_LANES").is_some() {
             let draft_weights = crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::load(

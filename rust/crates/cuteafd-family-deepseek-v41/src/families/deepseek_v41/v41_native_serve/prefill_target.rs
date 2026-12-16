@@ -715,7 +715,8 @@ pub trait PrefillTarget<'a>: VerificationTarget<'a> + Sized {
     fn visit_graph_banks(&mut self, f: &mut crate::shared::decode_graph::device::GraphVisitor<'_>) -> Result<()>;
     type Suffix;
     /// The one prefill transport (PLAN "Prefill contract"): its return slots
-    /// hold the in-flight units' waves. Slot 0's FFN owner holds it.
+    /// hold the in-flight units' waves. Slot 0's FFN owner holds it, and lends
+    /// an empty one when no Spark serves.
     type PrefillLink;
     fn take_link(transport: &mut Self::Transport) -> Result<Self::PrefillLink>;
     fn restore_link(transport: &mut Self::Transport, link: Self::PrefillLink) -> Result<()>;
@@ -768,8 +769,8 @@ impl<'a> PrefillTarget<'a> for TargetPass<'_, 'a> {
         self.visit_graph_banks(f)
     }
     type Suffix = EncoderSuffix<'a>;
-    type PrefillLink = crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>;
-    fn take_link(transport: &mut Self::Transport) -> Result<Self::PrefillLink> { transport.take_link() }
+    type PrefillLink = Option<crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>;
+    fn take_link(transport: &mut Self::Transport) -> Result<Self::PrefillLink> { Ok(transport.take_link()) }
     fn restore_link(transport: &mut Self::Transport, link: Self::PrefillLink) -> Result<()> {
         transport.restore_link(link)
     }
@@ -834,10 +835,10 @@ impl<'a> PrefillTarget<'a> for DistributedTargetPass<'_, 'a> {
         self.visit_graph_banks(f)
     }
     type Suffix = DeviceOwner<'a, EncoderSuffix<'a>>;
-    type PrefillLink = DeviceOwner<'a, crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>;
+    type PrefillLink = DeviceOwner<'a, Option<crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>>;
     fn take_link(transport: &mut Self::Transport) -> Result<Self::PrefillLink> {
         let device = transport.device;
-        device.own(|| transport.get_mut().take_link())
+        device.own(|| Ok(transport.get_mut().take_link()))
     }
     fn restore_link(transport: &mut Self::Transport, link: Self::PrefillLink) -> Result<()> {
         let device = transport.device;

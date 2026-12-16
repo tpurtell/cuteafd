@@ -154,7 +154,7 @@ struct UnitHooks<'s, 'r, 'w, 'a> {
     /// The call's unit: slot `k`'s window is rows `k * unit_rows` onward.
     unit_rows: usize,
     /// The one prefill transport: every unit's wave lands in its own return slot.
-    prefill: &'s mut crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>,
+    prefill: &'s mut Option<crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>,
     requests: RefCell<&'r mut Requests<'a>>,
     lease: CacheLease,
     packed: Option<&'s [(CacheLease, &'s [u32])]>,
@@ -176,7 +176,7 @@ impl Drop for UnitHooks<'_, '_, '_, '_> {
         // link releases its waits first (`drain_unit_chains`).
         let prefill = &mut *self.prefill;
         crate::shared::decode_graph::fatal_drain(crate::shared::spark_waves::drain_unit_chains(self.complete,
-            || prefill.release_waits(), self.slots.iter().map(|slot| slot.pass.drain_chain())),
+            || if let Some(link) = prefill { link.release_waits() }, self.slots.iter().map(|slot| slot.pass.drain_chain())),
             "cancelled prefill unit chain");
         for slot in &mut self.slots {
             if let Some(mut batch) = slot.batch.take() {
@@ -327,7 +327,7 @@ impl<'a> UnitHooks<'_, '_, '_, 'a> {
                 .send(
                     &mut slot.pass.resources.lane,
                     slot.transport,
-                    self.prefill,
+                    self.prefill.as_mut().context("a remote prefill layer has no Spark link")?,
                     0,
                     batch.image_mask(),
                 )
@@ -345,7 +345,8 @@ impl<'a> UnitHooks<'_, '_, '_, 'a> {
         // SAFETY: no other unit can overwrite this original slot's shared values.
         let completed = unsafe {
             ticket
-                .land(&mut slot.pass.resources.lane, slot.transport, self.prefill)
+                .land(&mut slot.pass.resources.lane, slot.transport,
+                    self.prefill.as_mut().context("a remote prefill layer has no Spark link")?)
                 .await?
         };
         // SAFETY: result and batch belong to the original prepared layer. The
@@ -529,7 +530,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
     /// Every slot retains its independent lane/TP2/shared/output storage until
     /// completion or drained cancellation. Decode is idle during this span.
     pub async unsafe fn execute_encoder_units(
-        slots: Vec<(&mut Self, &mut NativeTp4Wave<'a>)>, prefill: &mut crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>, requests: &mut Requests<'a>,
+        slots: Vec<(&mut Self, &mut NativeTp4Wave<'a>)>, prefill: &mut Option<crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>, requests: &mut Requests<'a>,
         lease: CacheLease, chunks: &[&[u32]], suffix: &mut EncoderSuffix<'a>, ahead: &[&[u32]],
         before_unit: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
@@ -542,7 +543,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
     /// Every member owns its lease and the shared suffix through drained completion.
     pub async unsafe fn execute_packed_encoder_unit(
         slots: Vec<(&mut Self, &mut NativeTp4Wave<'a>)>,
-        prefill: &mut crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>,
+        prefill: &mut Option<crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>,
         requests: &mut Requests<'a>, members: &[(CacheLease, &[u32])], suffix: &mut EncoderSuffix<'a>,
     ) -> Result<()> {
         let tokens: Vec<_> = members.iter().flat_map(|(_, t)| t.iter().copied()).collect();
@@ -551,7 +552,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
             members[0].0, &[&tokens], suffix, &[], &|| Ok(())).await }
     }
     async unsafe fn execute_encoder_units_inner(
-        slots: Vec<(&mut Self, &mut NativeTp4Wave<'a>)>, prefill: &mut crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>, requests: &mut Requests<'a>,
+        slots: Vec<(&mut Self, &mut NativeTp4Wave<'a>)>, prefill: &mut Option<crate::families::deepseek_v41::v41_experts::coordinator::V41Link<'a>>, requests: &mut Requests<'a>,
         packed: Option<&[(CacheLease, &[u32])]>, lease: CacheLease, chunks: &[&[u32]], suffix: &mut EncoderSuffix<'a>, ahead: &[&[u32]],
         before_unit: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
@@ -610,7 +611,7 @@ mod tests {
             let drop = source.split("impl Drop for UnitHooks").nth(1).unwrap().split("\n    }\n}").next().unwrap();
             let release = drop.find("drain_unit_chains(self.complete,")
                 .unwrap_or_else(|| panic!("{name}: the drop drains through drain_unit_chains"));
-            assert!(drop[release..].contains("prefill.release_waits()"), "{name}: the helper is given the link's release");
+            assert!(drop[release..].contains("link.release_waits()"), "{name}: the helper is given the link's release");
             assert_eq!(drop.matches("drain_chain()").count(), 1, "{name}: the only drain is the helper's");
             assert!(drop.find("drain_chain()").unwrap() > release, "{name}");
             let inner = source.split("async unsafe fn execute_encoder_units_inner").nth(1).unwrap();
