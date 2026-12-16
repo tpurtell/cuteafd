@@ -852,8 +852,7 @@ pub fn read_official_v41_engram_catalog(snapshot: &Path) -> Result<OfficialV41Ca
 /// coordinator-only Engram shards).
 pub fn read_official_v41_role_catalog(snapshot: &Path, role: &str, needed: impl Fn(&str) -> bool)
     -> Result<OfficialV41Catalog> {
-    ensure!(raw_config(snapshot)?["quantization_config"]["quant_method"] != "exl3",
-        "{role}: an EXL3 checkpoint has no official-format inventory");
+    if exl3::is_v41_exl3(&raw_config(snapshot)?) { return exl3::open_native_role(snapshot, role, needed); }
     let nvfp4 = crate::read_v41_nvfp4_contract(snapshot)?;
     let config = match &nvfp4 {
         Some(contract) => contract.config.clone(),

@@ -212,6 +212,31 @@ pub(super) fn open_spark_catalog(snapshot: &Path, role: &str) -> Result<Official
     Ok(catalog(view, config, tensors, manifest, BTreeMap::new()))
 }
 
+/// A role that reads only tensors an EXL3 checkpoint stores as the official one does, such as the vision tower:
+/// opens just their shards and needs no Engram source. A role that needs a quantized matrix is refused.
+pub(super) fn open_native_role(snapshot: &Path, role: &str, needed: impl Fn(&str) -> bool) -> Result<OfficialV41Catalog> {
+    let view = CheckpointView::select(snapshot, CoreView::Original)?;
+    let checkpoint = Checkpoint::open_view_for_spark_role(&view, role, |name| needed(official_name(name)))?;
+    ensure!(checkpoint.missing_shards.is_empty(), "{role} needs readable shards: {:?}", checkpoint.missing_shards);
+    let config = exl3_config(&checkpoint.config, None)?;
+    let mut expected = expected_tensors()?;
+    expected.retain(|name, _| needed(name));
+    let mut tensors = Vec::with_capacity(expected.len());
+    for CheckpointTensor { shard, meta } in &checkpoint.tensors {
+        let Some(spec) = expected.remove(official_name(&meta.name)) else { continue };
+        validate_tensor(meta, &stored_as(&spec, meta))?;
+        let metadata = SafetensorsTensorMetadata { name: official_name(&meta.name).to_owned(), ..meta.clone() };
+        tensors.push(V41Tensor { shard: shard.clone(), placement: v41_tensor_placement(&metadata.name), metadata });
+    }
+    ensure!(expected.is_empty(), "{role}: this EXL3 checkpoint does not store {} as the official one does",
+        expected.keys().take(8).map(String::as_str).collect::<Vec<_>>().join(", "));
+    tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    Ok(OfficialV41Catalog { snapshot: view.snapshot().to_path_buf(), source: CatalogSource::Selected(view),
+        reader: Default::default(), exl3_arena_bytes: Default::default(),
+        format: crate::plan::checkpoint::CheckpointFormat::HfIndexed, experts: v41_routed_shape(&config), config: Some(config),
+        tensors, exl3: None, exl3_core: Default::default(), nvfp4: None, fp8: None })
+}
+
 /// The one place that admits routed-expert storage: codebook, widths and the package tiers of the
 /// target and of the drafter.
 fn admit_routed_tiers(view: &CheckpointView, config: &OfficialV41Config, checkpoint: &Checkpoint, spark: bool)

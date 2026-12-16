@@ -500,6 +500,31 @@ mod push_route_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Both owners of the tower open an EXL3 checkpoint: the worker without its experts or an Engram source, naming
+    /// the same encoder as the coordinator's full catalog.
+    #[test]
+    fn exl3_checkpoints_serve_their_native_vision_tower() -> Result<()> {
+        use cuteafd_loader_placement::plan::testing::{write_v41_exl3_hub, V41_EXL3_MAX, V41_EXL3_MIN};
+        for quant in [V41_EXL3_MIN, V41_EXL3_MAX] {
+            let home = tempfile::tempdir()?;
+            let snapshot = write_v41_exl3_hub(home.path(), quant);
+            let full = cuteafd_loader_placement::read_official_v41_catalog(&snapshot)?;
+            let shards: HashSet<_> = VisionRuntime::names().iter().map(|name| Ok(full.tensor(name)?.shard.clone()))
+                .collect::<Result<_>>()?;
+            for entry in std::fs::read_dir(&snapshot)? {
+                let path = entry?.path();
+                let name = path.file_name().context("shard")?.to_string_lossy().into_owned();
+                if name.ends_with(".safetensors") && !shards.contains(&name) { std::fs::remove_file(path)?; }
+            }
+            let tower = vision_catalog(&snapshot)?;
+            assert_eq!(tower.tensors().len(), VisionRuntime::names().len());
+            assert_eq!(VisionRuntime::device_bytes(&tower, CAPACITY)?, VisionRuntime::device_bytes(&full, CAPACITY)?);
+            assert_eq!(handshake(&tower, "revision", 121, [7; 32])?.encoder_id, handshake(&full, "revision", 121, [7; 32])?.encoder_id);
+            let refused = cuteafd_loader_placement::read_official_v41_role_catalog(&snapshot, "norm", |name| name == "head.weight");
+            assert!(format!("{:#}", refused.unwrap_err()).contains("head.weight"));
+        }
+        Ok(())
+    }
     #[test]
     #[ignore = "requires an official V4.1 snapshot; shards without vision tensors may be absent"]
     fn vision_catalog_needs_only_vision_shards() -> Result<()> {
