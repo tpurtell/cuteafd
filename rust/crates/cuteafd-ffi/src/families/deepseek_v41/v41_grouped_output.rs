@@ -43,7 +43,7 @@ impl NativeLibrary {
                 stream,
             )
         };
-        ensure!(status == 0, "grouped dequant CUDA status {status}");
+        crate::cuda_status_to_result("grouped dequant", status)?;
         Ok(())
     }
     /// # Safety
@@ -120,7 +120,7 @@ impl V41GroupedOutput<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "grouped output launch status {status}");
+        crate::cuda_status_to_result("grouped output launch", status)?;
         Ok(())
     }
 }

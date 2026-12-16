@@ -134,7 +134,7 @@ impl V41IndexScores<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native index scoring status {status}");
+        crate::cuda_status_to_result("native index scoring", status)?;
         Ok(())
     }
     /// # Safety
@@ -217,7 +217,7 @@ impl V41IndexScores<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native index scoring status {status}");
+        crate::cuda_status_to_result("native index scoring", status)?;
         Ok(())
     }
 }

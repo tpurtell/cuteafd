@@ -46,7 +46,7 @@ impl NativeLibrary {
                 b"cuteafd_v41_dspark_attention_initialize_width")? };
             unsafe { initialize_width(width as i32) }
         };
-        self.status_to_result("dSpark attention initialization", status)?;
+        crate::cuda_status_to_result("dSpark attention initialization", status)?;
         Ok(V41DsparkAttention {
             _library: self,
             width,
@@ -112,7 +112,7 @@ impl V41DsparkAttention<'_> {
                 stream,
             ) }
         };
-        self._library.status_to_result("dSpark attention CUDA status", status)?;
+        crate::cuda_status_to_result("dSpark attention", status)?;
         Ok(())
     }
 }

@@ -624,6 +624,17 @@ pub fn is_small_graph(error: &anyhow::Error) -> bool {
 #[error("graph cache selected eager after source capture")]
 pub struct GraphCacheEager;
 
+/// Whether the GPU refused memory: CUDA ran out, or an allocation would exceed the coordinator's
+/// GPU budget. Only a [`CuteafdStatus`] is compared, so every launch that returns a raw CUDA code
+/// must report it through [`cuda_status_to_result`].
+pub fn is_gpu_memory_refusal(error: &anyhow::Error) -> bool {
+    use cuteafd_core::serving_capacity::CapacityError;
+    error.chain().any(|cause| {
+        cause.downcast_ref::<NativeStatusError>().is_some_and(|native| native.status == CUTEAFD_STATUS_ALLOCATION_FAILED)
+            || matches!(cause.downcast_ref::<CapacityError>(), Some(CapacityError::GpuBudgetExceeded { .. }))
+    })
+}
+
 pub const CUTEAFD_STATUS_GRAPH_TOO_SMALL: CuteafdStatus = 10;
 pub const CUTEAFD_DEVICE_BUFFER_FLAG_HOST_FALLBACK: u64 = 1;
 pub const CUTEAFD_DEVICE_BUFFER_FLAG_MANAGED: u64 = 2;
@@ -6737,6 +6748,14 @@ mod tests {
         assert_eq!(tagged.detail, "injected CPU fixture failure");
     }
 
+    /// A launch that returns raw CUDA codes: tagged, and no code passes for a CuteAFD status.
+    pub(super) fn assert_raw_cuda_failure(result: Result<()>) {
+        let error = result.unwrap_err();
+        let tagged = error.downcast_ref::<NativeStatusError>().expect("draft launch must retain the native tag");
+        assert_eq!(tagged.status, CUTEAFD_STATUS_INTERNAL_ERROR);
+        assert!(tagged.detail.contains("failed with CUDA status 98"), "{}", tagged.detail);
+    }
+
     #[test]
     fn native_status_keeps_driver_diagnostics_and_success() -> Result<()> {
         let library = draft_failure_library()?;
@@ -6754,6 +6773,24 @@ mod tests {
             assert_eq!(error.downcast_ref::<NativeStatusError>().unwrap(), &NativeStatusError {
                 context: "wire decode".into(), status, detail: format!("wire decode failed with CUDA status {cuda}") });
             assert!(format!("{error:#}").contains(&format!("CUDA status {cuda}")));
+        }
+    }
+
+    #[test]
+    fn only_refused_gpu_memory_is_a_memory_refusal() {
+        use cuteafd_core::serving_capacity::CapacityError;
+        let native = |status| anyhow::Error::new(NativeStatusError {
+            context: "end capture".into(), status, detail: "out of memory".into() });
+        let budget = || anyhow::Error::from(CapacityError::GpuBudgetExceeded {
+            device: 0, required: 3, budget: 2, shortfall: 1 });
+        for refused in [native(CUTEAFD_STATUS_ALLOCATION_FAILED), native(CUTEAFD_STATUS_ALLOCATION_FAILED).context("peer"),
+            cuda_status_to_result("launch", 2).unwrap_err(), budget(), budget().context("graph executable")] {
+            assert!(is_gpu_memory_refusal(&refused), "{refused:#}");
+        }
+        // CUDA's 4, CuteAFD's 2 and matching text are other failures.
+        for other in [cuda_status_to_result("launch", 4).unwrap_err(), native(CUTEAFD_STATUS_BUFFER_TOO_SMALL),
+            native(CUTEAFD_STATUS_INTERNAL_ERROR), anyhow::anyhow!("out of memory"), GraphCacheEager.into()] {
+            assert!(!is_gpu_memory_refusal(&other), "{other:#}");
         }
     }
 

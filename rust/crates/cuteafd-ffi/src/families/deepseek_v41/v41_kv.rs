@@ -88,7 +88,7 @@ impl V41Kv<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native KV packing status {status}");
+        crate::cuda_status_to_result("native KV packing", status)?;
         Ok(())
     }
     /// # Safety

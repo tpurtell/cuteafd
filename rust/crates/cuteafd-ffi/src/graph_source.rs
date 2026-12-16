@@ -45,6 +45,22 @@ impl NativeLibrary {
         Ok(GraphSource { library: self, raw, nodes, width, spans_devices: spans != 0, signature, inspection_error })
     }
 
+    /// After a failed capture on `stream`: whether it has stopped recording, so that a launch on
+    /// it runs. Consumes the thread's last CUDA error, which the next launch would report.
+    ///
+    /// # Safety
+    /// `stream` is a live CUDA stream on the current device.
+    pub unsafe fn cuda_graph_capture_stopped(&self, stream: *mut c_void) -> Result<bool> {
+        type Stopped = unsafe extern "C" fn(*mut c_void, *mut i32) -> CuteafdStatus;
+        // SAFETY: fixed ABI owned by the retained native module.
+        let query = unsafe { self.lib.get::<Stopped>(b"cuteafd_cuda_graph_capture_stopped")? };
+        let mut stopped = 0;
+        // SAFETY: the caller owns the stream and the output is a live local.
+        let status = unsafe { query(stream, &mut stopped) };
+        self.status_to_result("cuteafd_cuda_graph_capture_stopped", status)?;
+        Ok(stopped != 0)
+    }
+
     /// Invalidates a cache-owned handle before removing its cache identity.
     pub fn cuda_graph_exec_invalidate(&self, exec: usize) -> Result<()> {
         type Invalidate = unsafe extern "C" fn(*mut c_void) -> CuteafdStatus;

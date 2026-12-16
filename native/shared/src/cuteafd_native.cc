@@ -554,6 +554,8 @@ bool destroy_rdma_rc_endpoint(CuteafdRdmaRcEndpointHandle* endpoint) {
 
 #if CUTEAFD_NATIVE_ENABLE_CUDA
 cuteafd_status_t fail_cuda(cuteafd_status_t status, const char* action, cudaError_t err) {
+  // Out of memory has its own status whatever failed, so a caller can tell it apart.
+  if (err == cudaErrorMemoryAllocation) status = CUTEAFD_STATUS_ALLOCATION_FAILED;
   return fail(status, std::string(action) + ": " + cudaGetErrorString(err));
 }
 
@@ -2012,6 +2014,27 @@ extern "C" cuteafd_status_t cuteafd_cuda_graph_begin_capture(void* cuda_stream) 
 #endif
 }
 
+extern "C" cuteafd_status_t cuteafd_cuda_graph_capture_stopped(void* cuda_stream, int* stopped) {
+  if (cuda_stream == nullptr || stopped == nullptr) {
+    return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "null graph capture query input");
+  }
+  *stopped = 0;
+#if CUTEAFD_NATIVE_ENABLE_CUDA
+  // The failed capture's error must not surface again from the next launch.
+  (void)cudaGetLastError();
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusActive;
+  const cudaError_t err = cuteafd::diagnostic_cuda(
+      cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(cuda_stream), &capture));
+  if (err != cudaSuccess) {
+    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR, "cudaStreamIsCapturing failed", err);
+  }
+  *stopped = capture == cudaStreamCaptureStatusNone;
+  return ok();
+#else
+  return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "CUDA graph capture is unavailable in this build");
+#endif
+}
+
 extern "C" cuteafd_status_t cuteafd_cuda_graph_end_capture(void* cuda_stream,
                                                         void** out_cuda_graph_exec) {
   if (out_cuda_graph_exec == nullptr) {
@@ -2271,7 +2294,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_graph_source_instantiate(void* source, 
   if (err == cudaSuccess) err = cuteafd::diagnostic_cuda(cudaGraphUpload(target, reinterpret_cast<cudaStream_t>(stream)));
   if (err != cudaSuccess) {
     if (target) cuteafd::diagnostic_cuda(cudaGraphExecDestroy(target));
-    return fail_cuda(err == cudaErrorMemoryAllocation ? CUTEAFD_STATUS_ALLOCATION_FAILED : CUTEAFD_STATUS_INTERNAL_ERROR,
+    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR,
         "source graph instantiate/upload", cuteafd::diagnostic_cuda(err));
   }
   std::lock_guard<std::mutex> guard(graph_handles_mutex);
@@ -2428,7 +2451,7 @@ static cuteafd_status_t end_capture_retained(void* cuda_stream,
     // A cache miss retries eagerly on the same host thread. OOM is not sticky,
     // but leaving its last-error slot set makes the next valid peer-wait launch
     // report the old OOM and permanently retire an otherwise healthy TP2 engine.
-    return fail_cuda(err == cudaErrorMemoryAllocation ? CUTEAFD_STATUS_ALLOCATION_FAILED : CUTEAFD_STATUS_INTERNAL_ERROR,
+    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR,
                      "cudaGraphInstantiate failed; lower GPU_MEMORY_CAP or increase GPU_RESERVE to leave graph headroom",
                      cuteafd::diagnostic_cuda(err));
   }
@@ -2442,7 +2465,7 @@ static cuteafd_status_t end_capture_retained(void* cuda_stream,
   if (err != cudaSuccess) {
     cuteafd::diagnostic_cuda(cudaGraphExecDestroy(graph_exec));
     cuteafd::diagnostic_cuda(cudaGraphDestroy(graph));
-    return fail_cuda(err == cudaErrorMemoryAllocation ? CUTEAFD_STATUS_ALLOCATION_FAILED : CUTEAFD_STATUS_INTERNAL_ERROR,
+    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR,
                      "cudaGraphUpload failed", err);
   }
   cuteafd_status_t status = fill_cuda_graph_capture_info(graph, graph_exec, out);
@@ -2512,8 +2535,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_graph_upload(void* cuda_graph_exec, voi
   const cudaError_t err = cuteafd::diagnostic_cuda(
       cudaGraphUpload(target, reinterpret_cast<cudaStream_t>(cuda_stream)));
   if (err != cudaSuccess) {
-    return fail_cuda(err == cudaErrorMemoryAllocation ? CUTEAFD_STATUS_ALLOCATION_FAILED
-                                                      : CUTEAFD_STATUS_INTERNAL_ERROR,
+    return fail_cuda(CUTEAFD_STATUS_INTERNAL_ERROR,
                      "cudaGraphUpload failed", err);
   }
   if (tagged) {

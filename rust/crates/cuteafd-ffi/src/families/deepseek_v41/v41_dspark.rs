@@ -57,7 +57,7 @@ impl V41DsparkConfidence<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("native dSpark confidence CUDA status", status)?;
+        crate::cuda_status_to_result("native dSpark confidence", status)?;
         Ok(())
     }
 }
@@ -149,7 +149,7 @@ impl NativeLibrary {
         let status = unsafe { launch(candidates[0].0.ptr.cast(), candidates[0].1.ptr.cast(),
             candidates[1].0.ptr.cast(), candidates[1].1.ptr.cast(), output.0.ptr.cast(),
             output.1.ptr.cast(), rows as i32, split as i32, stream) };
-        self.status_to_result("vocabulary greedy merge status", status)?;
+        crate::cuda_status_to_result("vocabulary greedy merge", status)?;
         Ok(())
     }
     unsafe fn v41_head_projection(
@@ -288,7 +288,7 @@ impl V41VocabularyProjection<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("Markov launch status", status)?;
+        crate::cuda_status_to_result("Markov launch", status)?;
         Ok(())
     }
 }
@@ -371,7 +371,7 @@ impl V41DraftStep<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("draft sampling CUDA status", status)?;
+        crate::cuda_status_to_result("draft sampling", status)?;
         Ok(())
     }
 }

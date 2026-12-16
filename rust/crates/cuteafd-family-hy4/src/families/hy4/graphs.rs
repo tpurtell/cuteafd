@@ -171,7 +171,7 @@ pub enum PrewarmOutcome {
     /// aborting remaining keys or ranks.
     KeyDeclined,
     /// Confirmed bank/reserve capacity refusal (`cache_ticket` returned `None`,
-    /// `GraphCacheEager`, or `CUTEAFD_STATUS_ALLOCATION_FAILED`). Stops further
+    /// `GraphCacheEager`, or refused GPU memory). Stops further
     /// prewarm captures on this rank's bank only.
     ReserveExhausted,
 }
@@ -632,12 +632,8 @@ fn is_small_graph_capture(error: &anyhow::Error) -> bool {
 }
 
 fn is_reserve_exhaustion_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.is::<cuteafd_ffi::GraphCacheEager>()
-            || cause
-                .downcast_ref::<cuteafd_ffi::NativeStatusError>()
-                .is_some_and(|native| native.status == cuteafd_ffi::CUTEAFD_STATUS_ALLOCATION_FAILED)
-    })
+    cuteafd_ffi::is_gpu_memory_refusal(error)
+        || error.chain().any(|cause| cause.is::<cuteafd_ffi::GraphCacheEager>())
 }
 
 fn is_capture_invalidated_error(error: &anyhow::Error) -> bool {

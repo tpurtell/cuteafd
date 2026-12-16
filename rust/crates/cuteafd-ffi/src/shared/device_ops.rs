@@ -53,7 +53,7 @@ impl Bf16Add<'_> {
             launch(a.ptr.cast(), b.ptr.cast(), output.ptr.cast(), u32::try_from(rows)?,
                 u32::try_from(hidden)?, live_rows_ptr, stream)
         };
-        ensure!(status == 0, "live shared TP2 addition failed with CUDA status {status}");
+        crate::cuda_status_to_result("live shared TP2 addition", status)?;
         Ok(())
     }
 }
@@ -81,7 +81,7 @@ impl F32Add<'_> {
         validate_f32_add_buffers(a,b,output,count)?;
         // SAFETY: validated F32 extents/devices; caller owns stream/lifetimes.
         let status = unsafe { (self.launch)(a.ptr.cast(),b.ptr.cast(),output.ptr.cast(),count,stream) };
-        ensure!(status == 0, "shared F32 addition failed with CUDA status {status}");
+        self._library.status_to_result("shared F32 addition", status)?;
         Ok(())
     }
 
@@ -107,7 +107,7 @@ impl F32Add<'_> {
             launch(a.ptr.cast(), b.ptr.cast(), output.ptr.cast(), u32::try_from(rows)?,
                 u32::try_from(width)?, live_rows_ptr, stream)
         };
-        ensure!(status == 0, "live shared F32 addition failed with CUDA status {status}");
+        self._library.status_to_result("live shared F32 addition", status)?;
         Ok(())
     }
 }
@@ -176,7 +176,7 @@ impl Bf16F32Add<'_> {
         validate_bf16_f32_add_buffers(a, b, output, count)?;
         // SAFETY: validated typed extents and disjoint output; caller owns ordering.
         let status = unsafe { (self.launch)(a.ptr.cast(), b.ptr.cast(), output.ptr.cast(), count, self.sms, stream) };
-        ensure!(status == 0, "shared BF16/F32 addition failed with CUDA status {status}");
+        crate::cuda_status_to_result("shared BF16/F32 addition", status)?;
         Ok(())
     }
 
@@ -195,7 +195,7 @@ impl Bf16F32Add<'_> {
             launch(a.ptr.cast(), b.ptr.cast(), output.ptr.cast(), u32::try_from(rows)?,
                 u32::try_from(width)?, self.sms, live_rows_ptr, stream)
         };
-        ensure!(status == 0, "live shared BF16/F32 addition failed with CUDA status {status}");
+        crate::cuda_status_to_result("live shared BF16/F32 addition", status)?;
         Ok(())
     }
 }
@@ -443,7 +443,7 @@ impl DeviceRowCopy<'_> {
             let status = unsafe {
                 fused(destination.ptr, gate.ptr, up.ptr, row_bytes as u64, rows as u64, live_rows_ptr, stream)
             };
-            self._library.status_to_result("SM fused live interleave", status)?;
+            crate::cuda_status_to_result("SM fused live interleave", status)?;
             return Ok(());
         }
         let second = CuteafdDeviceBuffer { ptr: destination.ptr.wrapping_byte_add(row_bytes),
@@ -469,7 +469,7 @@ impl DeviceRowCopy<'_> {
         ensure!(bytes>0 && bytes<=destination.bytes && bytes<=source.bytes
             && destination.flags==0 && source.flags==0,"invalid peer copy extent or buffer flags");
         let status=unsafe { (self.launch)(destination.ptr,source.ptr,bytes as u64,stream) };
-        self._library.status_to_result("SM peer copy", status)?;
+        crate::cuda_status_to_result("SM peer copy", status)?;
         Ok(())
     }
     /// # Safety
@@ -486,7 +486,7 @@ impl DeviceRowCopy<'_> {
         }
         let status=unsafe { (self.rows)(destination.ptr,source.ptr,width as u64,rows as u64,
             destination_pitch as u64,source_pitch as u64,stream) };
-        self._library.status_to_result("SM pitched copy", status)?;Ok(())
+        crate::cuda_status_to_result("SM pitched copy", status)?;Ok(())
     }
 
     /// Zero-waste `*live_rows_ptr` variant of [`Self::launch_rows`]. Only a copy between two
@@ -527,7 +527,7 @@ impl DeviceRowCopy<'_> {
             launch(destination.ptr, source.ptr, width as u64, rows as u64,
                 destination_pitch as u64, source_pitch as u64, live_rows_ptr, stream)
         };
-        self._library.status_to_result("SM live pitched copy", status)?;
+        crate::cuda_status_to_result("SM live pitched copy", status)?;
         Ok(())
     }
 
@@ -572,7 +572,7 @@ impl NativeLibrary {
         // SAFETY: extents, device, disjointness and header alignment are checked above; the caller's contract.
         let status = unsafe { f(destination.ptr, source.ptr.cast_const(), pitch, rows as u64, pitch, pitch,
             live_rows_ptr, stream) };
-        ensure!(status == 0, "live row copy of {rows} x {row_bytes} bytes failed with CUDA status {status}");
+        crate::cuda_status_to_result(&format!("live row copy of {rows} x {row_bytes} bytes"), status)?;
         Ok(())
     }
 
@@ -587,7 +587,7 @@ impl NativeLibrary {
         let f = *unsafe { self.lib.get::<ZeroRowsLiveFn>(b"cuteafd_zero_rows_live_async") }?;
         // SAFETY: extent, device and header alignment are checked above; the caller's contract.
         let status = unsafe { f(destination.ptr, row_bytes as u64, rows as u64, row_bytes as u64, live_rows_ptr, stream) };
-        ensure!(status == 0, "live row zeroing of {rows} x {row_bytes} bytes failed with CUDA status {status}");
+        crate::cuda_status_to_result(&format!("live row zeroing of {rows} x {row_bytes} bytes"), status)?;
         Ok(())
     }
 }
@@ -671,9 +671,9 @@ mod draft_failure_tests {
         let live = 0x2000usize as *const u32;
         // SAFETY: the injected entry points do not dereference synthetic buffers.
         unsafe {
-            crate::tests::assert_draft_native_failure(copy.launch(b, CuteafdDeviceBuffer { device_id: 1, ..b }, 16, std::ptr::null_mut()));
-            crate::tests::assert_draft_native_failure(copy.launch_rows(b, b, 8, 2, 8, 8, std::ptr::null_mut()));
-            crate::tests::assert_draft_native_failure(copy.launch_rows_live(b, b, 8, 2, 8, 8, live, std::ptr::null_mut()));
+            crate::tests::assert_raw_cuda_failure(copy.launch(b, CuteafdDeviceBuffer { device_id: 1, ..b }, 16, std::ptr::null_mut()));
+            crate::tests::assert_raw_cuda_failure(copy.launch_rows(b, b, 8, 2, 8, 8, std::ptr::null_mut()));
+            crate::tests::assert_raw_cuda_failure(copy.launch_rows_live(b, b, 8, 2, 8, 8, live, std::ptr::null_mut()));
         }
         Ok(())
     }
@@ -807,7 +807,7 @@ mod draft_failure_tests {
             assert_eq!(FUSED_CALLS.load(Ordering::Relaxed), 1);
             assert_eq!(FALLBACK_CALLS.load(Ordering::Relaxed), 0);
             assert_eq!((LAST_ROW_BYTES.load(Ordering::Relaxed), LAST_ROWS.load(Ordering::Relaxed)), (8, 4));
-            crate::tests::assert_draft_native_failure(fail.interleave_bf16_live(dst, gate, up, 4, 4, live, std::ptr::null_mut()));
+            crate::tests::assert_raw_cuda_failure(fail.interleave_bf16_live(dst, gate, up, 4, 4, live, std::ptr::null_mut()));
         }
         Ok(())
     }

@@ -98,7 +98,7 @@ impl V41Router<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("native router", status)?;
+        crate::cuda_status_to_result("native router", status)?;
         Ok(())
     }
 }
@@ -116,7 +116,7 @@ mod draft_failure_tests {
             bytes: 4 << 20, device_id: 0, flags: 0 };
         // SAFETY: the injected entry point never dereferences synthetic buffers.
         unsafe {
-            crate::tests::assert_draft_native_failure(router.launch(b, b, b, b, None, b, b, b, 1, 128, std::ptr::null_mut()));
+            crate::tests::assert_raw_cuda_failure(router.launch(b, b, b, b, None, b, b, b, 1, 128, std::ptr::null_mut()));
             let error = router.launch(b, b, b, b, None, b, b, b, 0, 128, std::ptr::null_mut()).unwrap_err();
             assert!(error.downcast_ref::<crate::NativeStatusError>().is_none());
         }

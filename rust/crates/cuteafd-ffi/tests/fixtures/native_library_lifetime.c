@@ -712,8 +712,19 @@ static void *hc_capture_stream;
 static int hc_is_recording(void *stream) {
     return (hc_fixture || compressor_fixture) && hc_recording && hc_capture_stream == stream;
 }
+/* 10 too small, 11 unknown topology, 12 an ordinary begin and upload failure. Out of memory:
+ * 13 at begin, 14 in the first recorded operation (a raw CUDA code), 15 when the source is
+ * instantiated or uploaded, 16 at the end with the stream still recording. Any other nonzero
+ * value is the status of the end. */
 static int capture_status;
 void fixture_configure_capture(int status) { capture_status = status; }
+/* Operations that ran, so that a test can tell running once from twice. */
+static int ran_operations;
+int fixture_ran_operations(void) { return ran_operations; }
+#define RECORD_OR_RUN(stream) do { \
+    if (hc_is_recording(stream)) return capture_status == 14 ? 2 : 0; \
+    ++ran_operations; \
+} while (0)
 /* Node count a successful topology capture reports (owners that keep only
  * graphs of two or more nodes need 2 to replay). */
 static size_t capture_nodes = 1;
@@ -721,6 +732,7 @@ void fixture_configure_capture_nodes(size_t nodes) { capture_nodes = nodes; }
 struct graph_exec { int device; size_t bytes; int invalid; int uploaded; void *uploaded_stream; };
 int cuteafd_cuda_graph_end_capture(void *stream, void **out) {
     if (hc_is_recording(stream)) hc_recording = 0;
+    if (capture_status == 15) return 4;
     if (capture_status) return capture_status;
     struct graph_exec *graph = malloc(sizeof(*graph));
     if (!graph) return 1;
@@ -752,10 +764,11 @@ int cuteafd_cuda_graph_end_capture_topology(void *stream, void **out,
 struct fixture_graph_source { int device; };
 int cuteafd_cuda_graph_capture_source(void *stream, void **out, size_t *nodes,
     size_t *width, int *spans, const uint64_t **signature, size_t *words) {
-    if (hc_is_recording(stream)) hc_recording = 0;
     *out = NULL; *nodes = *width = *words = 0; *spans = 0; *signature = NULL;
+    if (capture_status == 16) return 4;
+    if (hc_is_recording(stream)) hc_recording = 0;
     if (capture_status == 10) { *nodes = 2; return capture_status; }
-    if (capture_status && capture_status != 11) return capture_status;
+    if (capture_status && (capture_status < 11 || capture_status == 12 || capture_status > 15)) return capture_status;
     struct fixture_graph_source *source = malloc(sizeof(*source));
     if (!source) return 1;
     source->device = current_device;
@@ -799,6 +812,7 @@ int cuteafd_cuda_graph_upload(void *handle, void *stream) {
     struct graph_exec *graph = handle;
     if (!graph || graph->invalid || graph->device != current_device) return 1;
     if (capture_status == 12) return 1;
+    if (capture_status == 15) return 4;
     if (graph->uploaded && graph->uploaded_stream == stream) return 0;
     graph->uploaded = 1;
     graph->uploaded_stream = stream;
@@ -1656,20 +1670,25 @@ int cuteafd_ernie55_dspark_cache_write_bf16_v1(const uint16_t *src, const void *
 }
 int cuteafd_cuda_graph_begin_capture(void *stream) {
     if ((hc_fixture || compressor_fixture) && capture_status == 12) return 1;
+    if (capture_status == 13) return 4;
     if (hc_fixture || compressor_fixture) { hc_recording = 1; hc_capture_stream = stream; }
+    return 0;
+}
+int cuteafd_cuda_graph_capture_stopped(void *stream, int *stopped) {
+    *stopped = capture_status != 16 && !hc_is_recording(stream);
     return 0;
 }
 /* Deterministic CPU stand-ins for V4.1 compressor eager/capture tests. */
 int cuteafd_v41_compressor_create(void *w, uint64_t b, void **o) { (void)w; (void)b; compressor_fixture = 1; *o = (void *)(uintptr_t)0xC047; return 0; }
 int cuteafd_v41_compressor_destroy(void *h) { (void)h; return 0; }
 int cuteafd_v41_backbone_frequencies(const uint64_t *p, float *o, int r, int l, void *s) {
-    if (hc_is_recording(s)) return 0;
+    RECORD_OR_RUN(s);
     for (int i = 0; i < r; ++i) for (int j = 0; j < 64; ++j) o[i * 64 + j] = (float)((p[i] * 131 + (uint64_t)l * 17 + (uint64_t)j) & 0xff);
     return 0;
 }
 int cuteafd_v41_compressor_project(void *h, const uint16_t *x, const uint16_t *w, void *o, int r, int ratio, void *s) {
     (void)h; (void)w;
-    if (hc_is_recording(s)) return 0;
+    RECORD_OR_RUN(s);
     for (int i = 0; i < r; ++i) for (int j = 0; j < 512; ++j) {
         if (ratio == 2) ((float *)o)[i * 512 + j] = (float)(x[i * 5120] + j);
         else ((uint16_t *)o)[i * 512 + j] = (uint16_t)(x[i * 5120] + j);
@@ -1679,7 +1698,7 @@ int cuteafd_v41_compressor_project(void *h, const uint16_t *x, const uint16_t *w
 int cuteafd_v41_compressor_pool(const float *kv, const float *sc, const float *pk, const float *ps,
         const uint64_t *pred, const uint16_t *nw, uint16_t *o, int r, int sl, void *s) {
     (void)sc; (void)pk; (void)ps; (void)nw; (void)sl;
-    if (hc_is_recording(s)) return 0;
+    RECORD_OR_RUN(s);
     for (int i = 0; i < r; ++i) {
         uint16_t b = (uint16_t)((uint32_t)kv[i * 512] ^ (uint32_t)(pred[i] & 0xff));
         for (int j = 0; j < 512; ++j) o[i * 512 + j] = (uint16_t)(b + j * 3);
@@ -1688,13 +1707,13 @@ int cuteafd_v41_compressor_pool(const float *kv, const float *sc, const float *p
 }
 int cuteafd_v41_index_key_project(void *h, const uint16_t *x, const uint16_t *w, uint16_t *o, int r, void *s) {
     (void)h; (void)w;
-    if (hc_is_recording(s)) return 0;
+    RECORD_OR_RUN(s);
     for (int i = 0; i < r; ++i) for (int j = 0; j < 128; ++j) o[i * 128 + j] = (uint16_t)(x[i * 512] + j);
     return 0;
 }
 int cuteafd_v41_attention_norm(const uint16_t *x, const uint16_t *w, const float *f, uint16_t *o, int r, int c, void *s) {
     (void)w;
-    if (hc_is_recording(s)) return 0;
+    RECORD_OR_RUN(s);
     for (int i = 0; i < r; ++i) {
         uint32_t fq = f ? (uint32_t)f[i * 64] : 0;
         for (int j = 0; j < c; ++j) o[i * c + j] = (uint16_t)(x[i * c] ^ fq ^ (uint32_t)(j * 7));
@@ -1702,7 +1721,7 @@ int cuteafd_v41_attention_norm(const uint16_t *x, const uint16_t *w, const float
     return 0;
 }
 int cuteafd_v41_index_pack(const uint16_t *x, uint8_t *p, uint8_t *sc, int r, void *s) {
-    if (hc_is_recording(s)) return 0;
+    RECORD_OR_RUN(s);
     for (int i = 0; i < r; ++i) {
         uint32_t b = x[i * 128];
         for (int j = 0; j < 64; ++j) p[i * 64 + j] = (uint8_t)((b + (uint32_t)j * 5) & 0xff);
@@ -1711,7 +1730,7 @@ int cuteafd_v41_index_pack(const uint16_t *x, uint8_t *p, uint8_t *sc, int r, vo
     return 0;
 }
 int cuteafd_v41_compressed_kv_pack(const uint16_t *x, const float *f, uint8_t *v, uint8_t *sc, int r, void *s) {
-    if (hc_is_recording(s)) return 0;
+    RECORD_OR_RUN(s);
     for (int i = 0; i < r; ++i) {
         uint32_t b = (uint32_t)x[i * 512] ^ (f ? (uint32_t)f[i * 64] : 0);
         for (int j = 0; j < 256; ++j) v[i * 256 + j] = (uint8_t)((b + (uint32_t)j * 13) & 0xff);
@@ -1739,7 +1758,7 @@ int cuteafd_v41_hc_begin(void *residual, void *projection, void *scale, void *ba
     void *normalized, void *scratch, uint64_t bytes, int rows, void *stream) {
     (void)projection; (void)scale; (void)base; (void)norm; (void)post;
     (void)comb; (void)scratch; (void)bytes;
-    if (hc_is_recording(stream)) return 0;
+    RECORD_OR_RUN(stream);
     for (int row = 0; row < rows; ++row) {
         for (int col = 0; col < 5120; ++col)
             ((uint16_t *)normalized)[row * 5120 + col] =
@@ -1752,7 +1771,7 @@ int cuteafd_v41_hc_begin(void *residual, void *projection, void *scale, void *ba
 int cuteafd_v41_hc_post(const uint16_t *result, const uint16_t *residual,
     const float *post, const float *comb, uint16_t *out, int rows, void *stream) {
     (void)post; (void)comb;
-    if (hc_is_recording(stream)) return 0;
+    RECORD_OR_RUN(stream);
     for (int row = 0; row < rows; ++row) for (int col = 0; col < 20480; ++col)
         out[row * 20480 + col] = residual[row * 20480 + col] + result[row * 5120 + col % 5120];
     return 0;

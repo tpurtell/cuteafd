@@ -347,6 +347,9 @@ cuteafd_status_t cuteafd_nvtx_range_pop(void);
 cuteafd_status_t cuteafd_cuda_prepare_cublas_stream(void* cuda_stream);
 cuteafd_status_t cuteafd_cuda_prepare_cublas_handle();
 cuteafd_status_t cuteafd_cuda_graph_begin_capture(void* cuda_stream);
+// After a failed capture: whether the stream has stopped recording, so that a launch on it runs.
+// Consumes the calling thread's last CUDA error.
+cuteafd_status_t cuteafd_cuda_graph_capture_stopped(void* cuda_stream, int* stopped);
 cuteafd_status_t cuteafd_cuda_graph_end_capture(void* cuda_stream, void** out_cuda_graph_exec);
 // Test oracles only: permit tiny graphs for eager/replay exactness checks.
 cuteafd_status_t cuteafd_cuda_graph_end_capture_for_test(void* cuda_stream, void** out_cuda_graph_exec);

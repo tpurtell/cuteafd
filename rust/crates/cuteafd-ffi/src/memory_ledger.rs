@@ -846,11 +846,7 @@ pub(crate) fn capture_failure(error: anyhow::Error) -> anyhow::Error {
         return error;
     }
     let report = fault::take_failure().or_else(|| {
-        let memory = error.downcast_ref::<crate::NativeStatusError>()
-            .is_some_and(|status| status.status == crate::CUTEAFD_STATUS_ALLOCATION_FAILED)
-            || error.downcast_ref::<cuteafd_core::serving_capacity::CapacityError>()
-                .is_some_and(|error| matches!(error, cuteafd_core::serving_capacity::CapacityError::GpuBudgetExceeded { .. }));
-        memory.then(fault::fallback).flatten()
+        crate::is_gpu_memory_refusal(&error).then(fault::fallback).flatten()
     });
     let ledger = snapshot();
     // A native callback has already sampled before cleanup. Do not replace it

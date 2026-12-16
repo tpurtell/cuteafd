@@ -356,7 +356,7 @@ impl V41SparseAttention<'_> {
             selected.map_or(std::ptr::null(), |b| b.ptr.cast()), output.ptr.cast(), rows as i32,
             views.as_ptr(), descriptors.ptr.cast(), bounds.ptr.cast(), scratch.ptr.cast(),
             scratch.bytes as u64, parts as i32, compressed) };
-        ensure!(status == 0, "native sparse batch validation status {status}");
+        crate::cuda_status_to_result("native sparse batch validation", status)?;
         let aligned = scratch.ptr as usize % 16 == 0
             && views.iter().all(|view| view.values.iter().chain(view.scales.iter())
                 .all(|pointer| *pointer as usize % 16 == 0));
@@ -505,7 +505,7 @@ impl V41SparseAttention<'_> {
                 )
             }
         };
-        ensure!(status == 0, "native sparse attention status {status}");
+        crate::cuda_status_to_result("native sparse attention", status)?;
         Ok(())
     }
 }
@@ -526,7 +526,7 @@ unsafe fn dispatch_batch_recipe(
         selected.map_or(std::ptr::null(), |b| b.ptr.cast()), output.ptr.cast(), recipe.rows as i32,
         descriptors.ptr.cast(), stream, bounds.ptr.cast(), scratch.ptr.cast(),
         if recipe.compressed != 0 { 10 } else { 2 }, recipe.compressed) };
-    ensure!(status == 0, "native sparse batch status {status}");
+    crate::cuda_status_to_result("native sparse batch", status)?;
     Ok(())
 }
 

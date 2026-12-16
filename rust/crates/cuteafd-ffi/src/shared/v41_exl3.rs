@@ -120,43 +120,6 @@ pub struct V41Exl3Kernel {
     _owner_thread: PhantomData<Rc<()>>,
 }
 
-fn check_native_launch_status(context: &str, status: i32, detail: &str) -> Result<()> {
-    if status == crate::CUTEAFD_STATUS_OK {
-        return Ok(());
-    }
-    Err(crate::memory_ledger::capture_failure(anyhow::Error::new(
-        crate::NativeStatusError {
-            context: context.to_owned(),
-            status,
-            detail: detail.to_owned(),
-        },
-    )))
-}
-
-fn check_exl3_core_status(status: i32) -> Result<()> {
-    check_native_launch_status(
-        "EXL3 core launch",
-        status,
-        "EXL3 core failed with non-zero CUDA status",
-    )
-}
-
-fn check_exl3_sum_status(status: i32) -> Result<()> {
-    check_native_launch_status(
-        "EXL3 sum launch",
-        status,
-        "EXL3 sum failed with non-zero CUDA status",
-    )
-}
-
-fn check_exl3_route_launch_status(status: i32) -> Result<()> {
-    check_native_launch_status(
-        "EXL3 route launch",
-        status,
-        "EXL3 route launch failed with non-zero CUDA status",
-    )
-}
-
 impl V41Exl3Kernel {
     /// # Safety
     /// Load only trusted generated code, with a current CUDA device. Caller must
@@ -243,7 +206,7 @@ impl V41Exl3Kernel {
             scalars.as_ptr(),
             stream,
         );
-        check_exl3_core_status(status)
+        crate::cuda_status_to_result("EXL3 core launch", status)
     }
 
     /// # Safety
@@ -266,7 +229,7 @@ impl V41Exl3Kernel {
             scalars.as_ptr(),
             stream,
         );
-        check_exl3_sum_status(status)
+        crate::cuda_status_to_result("EXL3 sum launch", status)
     }
 }
 
@@ -345,7 +308,7 @@ impl V41Exl3Routes {
             rows,
             stream,
         );
-        check_exl3_route_launch_status(status)
+        crate::cuda_status_to_result("EXL3 route launch", status)
     }
 }
 impl Drop for V41Exl3Routes {
@@ -615,30 +578,6 @@ mod info_tests {
         for bad in [[3u32, 25], [25, 26], [25, 4]] {
             let words = [2, 5120, 1152, 384, 16, 6, 2, 44, 18, 7, 3, bad[0], bad[1], 0, 0, 2];
             assert!(V41Exl3Info::from_words_for_geometry(words, geometry).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn native_launch_failures_carry_native_status_error() {
-        let checks: [(&str, fn(i32) -> Result<()>); 3] = [
-            ("EXL3 core launch", check_exl3_core_status),
-            ("EXL3 sum launch", check_exl3_sum_status),
-            ("EXL3 route launch", check_exl3_route_launch_status),
-        ];
-        for (expected_context, check) in checks {
-            assert!(check(crate::CUTEAFD_STATUS_OK).is_ok(), "{expected_context}");
-            for status in [2i32, 98, 700] {
-                let err = check(status).unwrap_err();
-                let tagged = err
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<crate::NativeStatusError>())
-                    .unwrap_or_else(|| {
-                        panic!("{expected_context} status {status} must carry NativeStatusError: {err:#}")
-                    });
-                assert_eq!(tagged.context, expected_context);
-                assert_eq!(tagged.status, status);
-                assert!(!tagged.detail.is_empty());
-            }
         }
     }
 }

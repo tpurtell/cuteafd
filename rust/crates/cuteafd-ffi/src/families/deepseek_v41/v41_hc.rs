@@ -71,7 +71,7 @@ impl NativeLibrary {
                 .get::<unsafe extern "C" fn() -> i32>(b"cuteafd_v41_hc_project_initialize")?
         };
         let status = unsafe { initialize() };
-        self.status_to_result("mHC AOT initialization CUDA status", status)?;
+        crate::cuda_status_to_result("mHC AOT initialization", status)?;
         Ok(V41Hc {
             _library: self,
             begin: unsafe {
@@ -172,7 +172,7 @@ impl V41Hc<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("mHC begin CUDA status", status)?;
+        crate::cuda_status_to_result("mHC begin", status)?;
         Ok(true)
     }
 
@@ -210,7 +210,7 @@ impl V41Hc<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("mHC mixes CUDA status", status)?;
+        crate::cuda_status_to_result("mHC mixes", status)?;
         Ok(())
     }
 
@@ -255,7 +255,7 @@ impl V41Hc<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("mHC mixes CUDA status", status)?;
+        crate::cuda_status_to_result("mHC mixes", status)?;
         Ok(())
     }
 
@@ -293,7 +293,7 @@ impl V41Hc<'_> {
                     residual.ptr.cast(), pre.ptr.cast(), output.ptr.cast(), rows as i32, live, stream)
             }
         };
-        self._library.status_to_result("mHC pre CUDA status", status)?;
+        crate::cuda_status_to_result("mHC pre", status)?;
         Ok(())
     }
     /// # Safety
@@ -344,7 +344,7 @@ impl V41Hc<'_> {
                     output.ptr.cast(), rows as i32, live, stream)
             }
         };
-        self._library.status_to_result("mHC post CUDA status", status)?;
+        crate::cuda_status_to_result("mHC post", status)?;
         Ok(())
     }
 }

@@ -446,10 +446,7 @@ impl V41CompactReducer<'_> {
         stream: *mut c_void,
     ) -> Result<()> {
         let status = unsafe { (self.compact)(routes, output, rows, stream) };
-        ensure!(
-            status == 0,
-            "V4.1 route compaction failed with CUDA status {status}"
-        );
+        crate::cuda_status_to_result("V4.1 route compaction", status)?;
         Ok(())
     }
 
@@ -461,7 +458,7 @@ impl V41CompactReducer<'_> {
         rows: u32, stream: *mut c_void) -> Result<()> {
         let function = self.compact_bf16_routes.context("native BF16 route compaction unavailable")?;
         let status = unsafe { function(routes, output, rows, stream) };
-        ensure!(status == 0, "V4.1 BF16 route compaction failed with CUDA status {status}");
+        crate::cuda_status_to_result("V4.1 BF16 route compaction", status)?;
         Ok(())
     }
 
@@ -473,7 +470,7 @@ impl V41CompactReducer<'_> {
         rows: u32, stream: *mut c_void) -> Result<()> {
         let function = self.compact_tokens.context("native token compaction unavailable")?;
         let status = unsafe { function(tokens, output, rows, stream) };
-        ensure!(status == 0, "V4.1 token compaction failed with CUDA status {status}");
+        crate::cuda_status_to_result("V4.1 token compaction", status)?;
         Ok(())
     }
 
@@ -499,7 +496,7 @@ impl V41CompactReducer<'_> {
         }
         let function = self.reduce_tp2.context("native TP2 compact BF16 reduction unavailable")?;
         let status = unsafe { function(planes.as_ptr(), shared, output, rows, stream) };
-        ensure!(status == 0, "V4.1 TP2 compact reduction failed with CUDA status {status}");
+        crate::cuda_status_to_result("V4.1 TP2 compact reduction", status)?;
         Ok(())
     }
 
@@ -522,10 +519,7 @@ impl V41CompactReducer<'_> {
             return unsafe { self.reduce_planes(planes, 4, shared, output, rows, stream) };
         }
         let status = unsafe { (self.reduce)(planes.as_ptr(), shared, output, rows, stream) };
-        ensure!(
-            status == 0,
-            "V4.1 compact reduction failed with CUDA status {status}"
-        );
+        crate::cuda_status_to_result("V4.1 compact reduction", status)?;
         Ok(())
     }
 
@@ -562,10 +556,7 @@ impl V41CompactReducer<'_> {
         // SAFETY: the local eight-slot host array is read synchronously; device
         // buffers retain the caller's documented stream/graph lifetime.
         let status = unsafe { function(eight.as_ptr(), shared, output, rows, ranks, stream) };
-        ensure!(
-            status == 0,
-            "V4.1 {ranks}-plane compact reduction failed with CUDA status {status}"
-        );
+        crate::cuda_status_to_result(&format!("V4.1 {ranks}-plane compact reduction"), status)?;
         Ok(())
     }
 }
@@ -590,7 +581,7 @@ impl V41RouteReducer<'_> {
     ) -> Result<()> {
         let status =
             unsafe { (self.reduce)(planes.as_ptr(), shared, output, rows, ranks, topk, stream) };
-        self._library.status_to_result("V4.1 route reduction", status)?;
+        crate::cuda_status_to_result("V4.1 route reduction", status)?;
         Ok(())
     }
 }
@@ -1233,7 +1224,7 @@ impl V41ExpertKernel<'_> {
     /// every captured graph replay, with stream ordering enforced by the caller.
     pub unsafe fn launch(&self, args: &V41ExpertLaunchArgs) -> Result<()> {
         let status = unsafe { (self.launch)(self.handle.as_ptr(), args) };
-        self._library.status_to_result("V4.1 expert launch", status)?;
+        crate::cuda_status_to_result("V4.1 expert launch", status)?;
         Ok(())
     }
 }
@@ -1789,7 +1780,7 @@ impl V41ExpertInputQuantizer<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("expert input quantization", status)?;
+        crate::cuda_status_to_result("expert input quantization", status)?;
         Ok(())
     }
 }
@@ -1846,7 +1837,7 @@ impl V41Tp2ExpertReducer<'_> {
         // SAFETY: callers provide the documented device storage and ordering; extents checked above.
         let status = unsafe { function(routes.ptr.cast(), sums.ptr.cast(), rows,
             geometry.hidden, geometry.topk, stream) };
-        ensure!(status == 0, "TP2 geometry route sums failed with CUDA status {status}");
+        crate::cuda_status_to_result("TP2 geometry route sums", status)?;
         Ok(())
     }
     /// FP32 token sums of one rank's six FP32 route planes, route order 0..5.
@@ -1861,7 +1852,7 @@ impl V41Tp2ExpertReducer<'_> {
             "TP2 route-sum buffers have incompatible device or extent");
         let function = self.sum_routes.context("native TP2 route sums unavailable")?;
         let status = unsafe { function(routes.ptr.cast(), sums.ptr.cast(), rows, stream) };
-        ensure!(status == 0, "TP2 route sums failed with CUDA status {status}");
+        crate::cuda_status_to_result("TP2 route sums", status)?;
         Ok(())
     }
     /// Sum corresponding BF16 route pairs in FP32, then routes, rounding once.
@@ -1877,7 +1868,7 @@ impl V41Tp2ExpertReducer<'_> {
             "TP2 BF16 route buffers have incompatible device or extent");
         let function = self.reduce_bf16_routes.context("native TP2 BF16 route reduction unavailable")?;
         let status = unsafe { function(rank0.ptr.cast(), rank1.ptr.cast(), output.ptr.cast(), rows, stream) };
-        ensure!(status == 0, "TP2 BF16 route reduction failed with CUDA status {status}");
+        crate::cuda_status_to_result("TP2 BF16 route reduction", status)?;
         Ok(())
     }
 
@@ -1922,7 +1913,7 @@ impl V41LocalExpertReducer<'_> {
         output: *mut u16, rows: u32, stream: *mut c_void) -> Result<()> {
         let function = self.finish_bf16_routes.context("native local BF16 route reduction unavailable")?;
         let status = unsafe { function(routed, shared, output, rows, stream) };
-        ensure!(status == 0, "local BF16 expert reduction failed with CUDA status {status}");
+        crate::cuda_status_to_result("local BF16 expert reduction", status)?;
         Ok(())
     }
     /// # Safety
@@ -1961,10 +1952,10 @@ mod draft_failure_tests {
         let quantizer = V41ExpertInputQuantizer { _library: &library, handle: NonNull::dangling(), launch: quantize };
         // SAFETY: these injected native callbacks return a status without dereferencing pointers.
         unsafe {
-            crate::tests::assert_draft_native_failure(kernel.launch(&args));
-            crate::tests::assert_draft_native_failure(reducer.launch([b.ptr.cast(); 4], b.ptr.cast(),
+            crate::tests::assert_raw_cuda_failure(kernel.launch(&args));
+            crate::tests::assert_raw_cuda_failure(reducer.launch([b.ptr.cast(); 4], b.ptr.cast(),
                 b.ptr.cast(), 1, 4, 6, std::ptr::null_mut()));
-            crate::tests::assert_draft_native_failure(quantizer.launch(b, b, 1, std::ptr::null_mut()));
+            crate::tests::assert_raw_cuda_failure(quantizer.launch(b, b, 1, std::ptr::null_mut()));
         }
         // The EXL3 drafter's token-sum reducers, on one card and over a pair.
         unsafe extern "C" fn finish(_: *const f32, _: *const u16, _: *mut u16, _: u32, _: u32, _: *mut c_void) -> i32 { 98 }

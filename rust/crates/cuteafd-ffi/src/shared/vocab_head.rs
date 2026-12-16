@@ -27,7 +27,7 @@ impl NativeLibrary {
         let status = unsafe {
             f(x, weight, logits, i32::try_from(rows)?, i32::try_from(width)?, i32::try_from(vocab)?, stream)
         };
-        ensure!(status == 0, "vocabulary head of {rows} rows failed with {status}");
+        crate::cuda_status_to_result(&format!("vocabulary head of {rows} rows"), status)?;
         Ok(())
     }
 
@@ -47,7 +47,7 @@ impl NativeLibrary {
             f(x, weight, logits, i32::try_from(rows)?, i32::try_from(width)?, i32::try_from(vocab)?,
                 live_rows_ptr, stream)
         };
-        ensure!(status == 0, "live vocabulary head of {rows} rows failed with {status}");
+        crate::cuda_status_to_result(&format!("live vocabulary head of {rows} rows"), status)?;
         Ok(())
     }
 }

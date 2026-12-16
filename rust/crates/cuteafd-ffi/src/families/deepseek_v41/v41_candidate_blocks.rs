@@ -70,7 +70,7 @@ impl V41CandidateBlocks<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native candidate tile status {status}");
+        crate::cuda_status_to_result("native candidate tile", status)?;
         Ok(())
     }
     /// # Safety
@@ -114,7 +114,7 @@ impl V41CandidateBlocks<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native candidate maxima status {status}");
+        crate::cuda_status_to_result("native candidate maxima", status)?;
         Ok(())
     }
     /// # Safety
@@ -148,7 +148,7 @@ impl V41CandidateBlocks<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native candidate expansion status {status}");
+        crate::cuda_status_to_result("native candidate expansion", status)?;
         Ok(())
     }
 }

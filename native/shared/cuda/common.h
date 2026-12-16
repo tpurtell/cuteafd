@@ -104,7 +104,7 @@ cuteafd_status_t status_from_cuda(cudaError_t err) {
     return CUTEAFD_STATUS_OK;
   }
   cuteafd_set_last_error_message(cudaGetErrorString(err));
-  return CUTEAFD_STATUS_COPY_FAILED;
+  return err == cudaErrorMemoryAllocation ? CUTEAFD_STATUS_ALLOCATION_FAILED : CUTEAFD_STATUS_COPY_FAILED;
 }
 
 cuteafd_status_t find_kernel_node_by_index(void* cuda_graph, size_t kernel_node_index,

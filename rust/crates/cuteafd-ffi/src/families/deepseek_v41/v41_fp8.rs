@@ -363,7 +363,7 @@ impl V41Fp8Kernel<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("native FP8 projection", status)?;
+        crate::cuda_status_to_result("native FP8 projection", status)?;
         Ok(())
     }
 }
@@ -412,7 +412,7 @@ impl V41SharedSwiGlu<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("native shared SwiGLU CUDA status", status)?;
+        crate::cuda_status_to_result("native shared SwiGLU", status)?;
         Ok(())
     }
 }
@@ -438,7 +438,7 @@ mod draft_failure_tests {
         let buffer = CuteafdDeviceBuffer { ptr: NonNull::<u16>::dangling().as_ptr().cast(),
             bytes: 4 << 20, device_id: 0, flags: 0 };
         // SAFETY: the injected native entry point never dereferences the synthetic buffers.
-        crate::tests::assert_draft_native_failure(unsafe { kernel.launch(buffer, buffer, buffer,
+        crate::tests::assert_raw_cuda_failure(unsafe { kernel.launch(buffer, buffer, buffer,
             buffer, buffer, buffer, 1, std::ptr::null_mut()) });
         Ok(())
     }

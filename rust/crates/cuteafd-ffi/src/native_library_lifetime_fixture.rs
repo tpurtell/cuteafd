@@ -557,6 +557,12 @@ impl Fixture {
         Ok(())
     }
 
+    /// V4.1 operations that ran, not those only recorded.
+    pub fn ran_operations(&self, library: &NativeLibrary) -> Result<i32> {
+        // SAFETY: the CPU-only fixture export only reads its local count.
+        Ok(unsafe { library.lib.get::<unsafe extern "C" fn() -> i32>(b"fixture_ran_operations")?() })
+    }
+
     /// Node count each successful topology capture reports (default 1).
     pub fn configure_capture_nodes(&self, library: &NativeLibrary, nodes: usize) -> Result<()> {
         // SAFETY: the CPU-only fixture export only updates its local reported count.

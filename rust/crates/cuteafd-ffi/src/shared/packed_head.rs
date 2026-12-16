@@ -84,7 +84,7 @@ impl NativeLibrary {
         // SAFETY: the caller's contract; the native call reads `planes` before it returns.
         let code = unsafe { f(x, planes.as_ptr(), out, i32::from(out_f32), i32::try_from(rows)?,
             i32::try_from(k)?, i32::try_from(n)?, i32::from(coarse), workspace, workspace_bytes, stream) };
-        self.status_to_result("packed head linear", code)?;
+        crate::cuda_status_to_result("packed head linear", code)?;
         Ok(())
     }
 }
@@ -97,7 +97,7 @@ mod draft_failure_tests {
         let library = crate::tests::draft_failure_library()?;
         let p = std::ptr::null_mut();
         // SAFETY: the CPU fixture export returns an error without touching pointers.
-        crate::tests::assert_draft_native_failure(unsafe {
+        crate::tests::assert_raw_cuda_failure(unsafe {
             library.packed_head_linear(p, &[p; 6], p, true, 1, 128, 16, false, p, 0, p)
         });
         Ok(())

@@ -143,7 +143,7 @@ impl V41IndexTopK<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native index top-k status {status}");
+        crate::cuda_status_to_result("native index top-k", status)?;
         Ok(())
     }
 }

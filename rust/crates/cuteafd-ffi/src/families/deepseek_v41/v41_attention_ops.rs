@@ -103,7 +103,7 @@ impl V41AttentionOps<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("native backbone frequency status", status)?;
+        crate::cuda_status_to_result("native backbone frequency", status)?;
         Ok(())
     }
 
@@ -142,7 +142,7 @@ impl V41AttentionOps<'_> {
                 stream,
             ) }
         };
-        self._library.status_to_result("native terminal layout CUDA status", status)?;
+        crate::cuda_status_to_result("native terminal layout", status)?;
         Ok(())
     }
 
@@ -184,7 +184,7 @@ impl V41AttentionOps<'_> {
                 stream,
             ) }
         };
-        self._library.status_to_result("native embedding CUDA status", status)?;
+        crate::cuda_status_to_result("native embedding", status)?;
         Ok(())
     }
 
@@ -214,7 +214,7 @@ impl V41AttentionOps<'_> {
             (self.target_embed)(table.ptr.cast(), tokens.ptr.cast(), residual.ptr.cast(),
                 pre.ptr.cast(), rows as i32, stream)
         };
-        self._library.status_to_result("native target embedding CUDA status", status)?;
+        crate::cuda_status_to_result("native target embedding", status)?;
         Ok(())
     }
 
@@ -245,7 +245,7 @@ impl V41AttentionOps<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("native tap CUDA status", status)?;
+        crate::cuda_status_to_result("native tap", status)?;
         Ok(())
     }
 
@@ -265,7 +265,7 @@ impl V41AttentionOps<'_> {
         let status = unsafe {
             (self.frequencies)(positions.ptr.cast(), output.ptr.cast(), rows as i32, stream)
         };
-        self._library.status_to_result("native frequency CUDA status", status)?;
+        crate::cuda_status_to_result("native frequency", status)?;
         Ok(())
     }
 
@@ -296,7 +296,7 @@ impl V41AttentionOps<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("native KV CUDA status", status)?;
+        crate::cuda_status_to_result("native KV", status)?;
         Ok(())
     }
     /// # Safety
@@ -338,7 +338,7 @@ impl V41AttentionOps<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("native attention norm CUDA status", status)?;
+        crate::cuda_status_to_result("native attention norm", status)?;
         Ok(())
     }
     /// # Safety
@@ -373,7 +373,7 @@ impl V41AttentionOps<'_> {
                 stream,
             )
         };
-        self._library.status_to_result("native attention RoPE CUDA status", status)?;
+        crate::cuda_status_to_result("native attention RoPE", status)?;
         Ok(())
     }
 }

@@ -148,10 +148,7 @@ impl V41Compressor<'_> {
                 stream,
             )
         };
-        ensure!(
-            status == 0,
-            "native index weight projection status {status}"
-        );
+        crate::cuda_status_to_result("native index weight projection", status)?;
         Ok(())
     }
     /// # Safety
@@ -193,7 +190,7 @@ impl V41Compressor<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native index query prepare status {status}");
+        crate::cuda_status_to_result("native index query prepare", status)?;
         Ok(())
     }
 
@@ -261,7 +258,7 @@ impl V41Compressor<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native index packing status {status}");
+        crate::cuda_status_to_result("native index packing", status)?;
         Ok(())
     }
     /// # Safety
@@ -291,7 +288,7 @@ impl V41Compressor<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native index projection status {status}");
+        crate::cuda_status_to_result("native index projection", status)?;
         Ok(())
     }
 
@@ -329,7 +326,7 @@ impl V41Compressor<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native compressor projection status {status}");
+        crate::cuda_status_to_result("native compressor projection", status)?;
         Ok(())
     }
     /// # Safety
@@ -379,7 +376,7 @@ impl V41Compressor<'_> {
                 stream,
             )
         };
-        ensure!(status == 0, "native compressor pool status {status}");
+        crate::cuda_status_to_result("native compressor pool", status)?;
         Ok(())
     }
 }
