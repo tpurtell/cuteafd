@@ -352,6 +352,31 @@ def glmf_stage_live_programs(g, decode_rows: int, kv_caches=("fp8",)):
     return out
 
 
+def glmf_core_geometries() -> dict[tuple[int, int, int], int]:
+    """(K, N, side) -> FITQ input rotation of the body matrices; the LM head runs outside the graphs."""
+    from export_b12x_dense_trellis_k6_aot import GLMF_SHAPES, WIDE_INPUTS
+    return {(k, n, side): WIDE_INPUTS["glmf"].get(name, 128) for name, k, n, side in GLMF_SHAPES
+            if name != "glmf_lm_head"}
+
+
+def is_core_projection(entry, geometries) -> bool:
+    """Whether a shared worklist entry is a program of the BF16 original core or of the non-fused trellis chain."""
+    family, suffix, op, params, _factory = entry
+    if op == "bf16_projection" and family == "draft_bf16":
+        match = _shared.DRAFT_BF16_SUFFIX.fullmatch(suffix)
+        return match is not None and match.group(3) is None and \
+            (int(match.group(1)), int(match.group(2))) in {(k, n) for k, n, _ in geometries}
+    if family != "dense_trellis_k6" or params.get("groups", 1) != 1:
+        return False
+    if op == "trellis_linear":
+        return params.get("bits", 6) in (6, 8) and \
+            (params["input_features"], params["output_features"], params.get("sharded_side", 1)) in geometries
+    if op == "trellis_input":
+        return params["features"] in {k for k, _, _ in geometries}
+    return op == "trellis_output" and params["output_dtype"] == "bf16" and \
+        params["features"] in {n for _, n, _ in geometries}
+
+
 def append_live_work(work: list, ctx: LiveExportContext) -> None:
     """Append GLM 5.3 Flash ``*_live`` decode programs for the active geometries."""
     geometries = ctx.geometries
@@ -399,31 +424,17 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
                 page_rows=ctx.page_rows, wide_rows=ctx.glmf_wide_decode_rows,
                 kv_caches=ctx.kv_caches["glmf"])]
     if wants_dense:
-        from export_b12x_dense_trellis_k6_aot import (
-            F32_OUTPUTS,
-            glmf_fused_k8_live_programs,
-            output_dtype,
-            shapes_for,
-        )
+        from export_b12x_dense_trellis_k6_aot import glmf_fused_k8_live_programs
         # A shared geometry's fused twin may already come from another namespace
         # (ernie55f twins the union stems it decodes through); export it once.
         existing = {(family, suffix) for family, suffix, *_ in work}
         work += [("dense_trellis_k6", *item) for item in glmf_fused_k8_live_programs(families=ctx.dense_families)
                  if ("dense_trellis_k6", item[0]) not in existing]
-        # K-split (`side == 2`) fused K8 projections emit raw F32 partials reduced across TP2
-        # ranks before H128/svh egress (`DenseTrellisDispatch::reduce_output_live`), which
-        # requires the standalone `trellis_output_*_live` twin (#571).
-        ksplit_outputs = {
-            (item[2], output_dtype(item[1], item[2], item[3], F32_OUTPUTS))
-            for item in shapes_for(("glmf",))
-            if item[3] == 2
-        }
-        _shared.append_live_twins(
-            work,
-            lambda entry: (
-                entry[0] == "dense_trellis_k6"
-                and entry[2] == "trellis_output"
-                and entry[3].get("groups", 1) == 1
-                and (entry[3].get("features"), entry[3].get("output_dtype")) in ksplit_outputs
-            ),
-        )
+    # The non-fused chain of K6 cores and the BF16 projections of the original core (#882). The output
+    # twins also serve K-split (`side == 2`) fused K8 projections, whose raw F32 partials are summed
+    # over the GPUs before H128/svh egress (`DenseTrellisDispatch::reduce_output_live`, #571).
+    geometries = glmf_core_geometries()
+    _shared.append_live_twins(
+        work,
+        lambda entry: is_core_projection(entry, geometries) and (wants_dense or entry[0] == "draft_bf16"),
+        wide_inputs=frozenset((k, rotation) for (k, _, _), rotation in geometries.items() if rotation != 128))

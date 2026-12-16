@@ -366,10 +366,10 @@ def test_full_release_scope_live_programs_validate_every_fused_k8_geometry(
     ("step5", "glmf"), ("glmf", "step5"), ("kimik3", "glmf"), ("muse", "glmf"), ("glm", "glmf"),
     ("kimik3", "glm", "glmf", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe"),
 ])
-def test_wide_rotation_programs_get_no_live_twin_in_a_build_of_several_families(monkeypatch, families):
+def test_only_glm_flash_wide_inputs_get_live_twins_in_a_build_of_several_families(monkeypatch, families):
     """The families share one worklist, and a family's live twins are picked from it by width and op alone. The wide
     inputs of Qwen4 MoE (exact-row graphs only) and GLM Flash must add nothing to the twins of the families built
-    beside them: the only wide live programs are GLM Flash's own fused K8 ones and the inputs whose rows they read."""
+    beside them: the only wide live programs are GLM Flash's own fused K8 ones and its inputs (#882)."""
     def worklist(wide):
         with _isolated_aot_env(monkeypatch, dense_fitq=True, fused_fitq=True, fitq_a8=True, wide=wide) as (aot, live):
             work = [("dense_trellis_k6", *item) for item in aot.programs(families=families, input_dtype="bf16")]
@@ -389,7 +389,8 @@ def test_wide_rotation_programs_get_no_live_twin_in_a_build_of_several_families(
                       *([(4096, 4096), (1536, 512)] if "glmf" in families else [])}
     assert any(name.endswith("_live") for name in plain), "the scope builds live twins"
     live = {name for name in added if name.endswith("_live") or wide[name].get("live_rows")}
-    assert live == ({f"dense_trellis_k6_{name}_live" for name in glmf_fused} if "glmf" in families else set())
+    glmf_inputs = {"trellis_input_k4096_r4096_bf16", "trellis_input_k1536_r512_bf16"}
+    assert live == ({f"dense_trellis_k6_{name}_live" for name in glmf_fused | glmf_inputs} if "glmf" in families else set())
     assert live or "glmf" not in families
     # The cores that read rows another program rotated state no rotation.
     assert all(name.endswith("_a8_prequant") or wide[name].get("prerotated") or wide[name]["rotation"] in {rotation for _, rotation in inputs} for name in added)

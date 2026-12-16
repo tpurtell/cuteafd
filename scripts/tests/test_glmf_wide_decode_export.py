@@ -1793,14 +1793,69 @@ def test_glmf_live_work_exports_tp2_trellis_output_live_without_duplicating_unio
         (),
         {"features": 4096, "output_dtype": "bf16", "max_rows": 4096, "live_rows": True},
     )
-    # Non-K-split output widths (e.g. N=8192, N=154880 LM head) stay unexported in glmf-only mode.
+    # Every BF16 output of the body has its twin (#882); the LM head's F32 output never does.
     out_live_all = {suf for fam, suf, op_, *_ in work if fam == "dense_trellis_k6" and op_ == "trellis_output" and suf.endswith("_live")}
-    assert out_live_all == {"trellis_output_n4096_bf16_live"}
+    assert out_live_all == {f"trellis_output_n{n}_bf16_live" for n in (512, 1024, 1536, 2048, 4096, 6144, 8192, 12288, 16384)}
     # Calling append_live_work a second time (simulating union exports where another family already
     # exported trellis_output_n4096_bf16_live) is idempotent with zero duplicates.
     before = len(work)
     glmf_live.append_live_work(work, ctx)
     assert len(work) == before
+
+
+@pytest.mark.parametrize("families", [("glmf",), ("step5", "glmf"), ("kimik3", "glm", "glmf", "step5", "hy4", "qwen4moe", "v41")])
+def test_every_program_of_the_k6_and_bf16_cores_has_its_live_twin(exporter, monkeypatch, families):
+    """#882: a live graph launches the twin of each program the exact step launches. A core twin comes with the twin of
+    every input GLM Flash pairs it with, or the engine can't run that matrix live."""
+    from types import SimpleNamespace
+    from capability_stub import capability_stub
+    import live_programs
+    import live_programs.glmf as glmf_live
+    import live_programs._shared as shared
+
+    for mod_name in ("trellis_linear", "trellis_transform"):
+        mod = _Compilers(f"b12x.integration.cuteafd.{mod_name}")
+        monkeypatch.setattr(sys.modules["b12x.integration.cuteafd"], mod_name, mod, raising=False)
+        monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub(
+        supports_dense_fitq=True, supports_dense_fitq_q4k6=True, supports_fused_fitq=True, supports_fitq_a8=True,
+        supports_wide_rotation=True))
+    import export_b12x_dense_trellis_k6_aot as dense_aot
+    monkeypatch.setattr(glmf_live, "_bootstrap_pinned_sparkinfer", lambda: None)
+    monkeypatch.setattr(shared, "_bootstrap_pinned_sparkinfer", lambda: None)
+
+    exact = [("dense_trellis_k6", *item) for item in dense_aot.programs(families=families, input_dtype="bf16")]
+    exact += [("draft_bf16", f"k{k}_n{n}", "bf16_projection", {"max_rows": 4096}, None)
+              for k, n in sorted(exporter.draft_bf16_shapes())]
+    work = list(exact)
+    glmf_live.append_live_work(work, live_programs.LiveExportContext(
+        geometries=("dense_trellis_k6",), decode_rows=64, prefill_rows=4096, max_context=131072, context_split="off",
+        kv_caches={}, dense_families=families, glmf_wide_decode_rows=128, geometry_context=lambda _g, m: m,
+        page_rows=64, args=SimpleNamespace(), props=SimpleNamespace(major=12, minor=0)))
+    assert work[:len(exact)] == exact, "exact programs keep their indices"
+    added = {f"{family}_{suffix}": params for family, suffix, _, params, _ in work[len(exact):]}
+    assert len(added) == len(work) - len(exact) and all(p["live_rows"] is True for p in added.values())
+    key = lambda p: (p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6), p["codebook"], p.get("rotation", 128))
+    own = {key(p) for p in dense_aot.row_policies(("glmf",)) if p["shape"].split("_r")[0] != "glmf_lm_head"}
+    checked = 0
+    for policy in dense_aot.row_policies(families):
+        stages = {f"dense_trellis_k6_{policy[name]}_live"
+                  for name in ("native_input", "native_program", "output_program", "input_mix_program")
+                  if name in policy}
+        if key(policy) not in own:
+            continue
+        if "fused_program" in policy:
+            assert f"dense_trellis_k6_{policy['fused_program']}_live" in added
+            continue
+        assert stages <= set(added), (policy["shape"], policy["codebook"], stages - set(added))
+        assert added[f"dense_trellis_k6_{policy['native_program']}_live"]["max_rows"] == 64
+        checked += 1
+    assert checked == len([p for p in own if p[3] == 6]) > 60
+    bf16 = {(k, n) for name, k, n, _ in dense_aot.GLMF_SHAPES if name != "glmf_lm_head"}
+    assert {name for name in added if name.startswith("draft_bf16_")} == {f"draft_bf16_k{k}_n{n}_live" for k, n in bf16}
+    assert not [name for name in added if "154880" in name or "lm_head" in name and "fused" not in name]
+    # Narrower bit widths from sibling families (Step-5 K4 MTP, V4.1 K3/K4/K5) must not leak into GLM Flash twins.
+    assert not [name for name, p in added.items() if p.get("bits") not in (None, 6, 8)]
 
 
 def test_cmake_live_row_families_scoping_and_default_qualified(tmp_path):
