@@ -677,10 +677,22 @@ impl Model {
                 if b15 {
                     if !exact_packing { return Ok(BucketReason::PrefillPackingNotExact); }
                     if has_external_drafter { return Ok(BucketReason::Ineligible); }
-                    self.b15_graph_selection(candidate, expert, core)
-                } else {
-                    self.measured_live_reason(candidate, expert, core)
                 }
+                let decide = |by_geometry| if b15 {
+                    self.b15_graph_selection(candidate, expert, core, by_geometry)
+                } else {
+                    self.measured_live_reason(candidate, expert, core, by_geometry)
+                };
+                let mut reason = decide(false)?;
+                // `on` runs other kernels of the measured geometry; `auto` waits for a new matched pair.
+                if reason == BucketReason::UnmeasuredSelection
+                    && mode == cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::On {
+                    reason = decide(true)?;
+                    if reason == BucketReason::Qualified {
+                        tracing::warn!("Qwen4 MoE live decode graphs: these kernels differ from the measured ones; using the measured graph reserve");
+                    }
+                }
+                Ok(reason)
             },
             |key, rank| Ok(if b15 {
                 qwen4_moe_b15_resolve_reserve(key, rank, true)?.bytes
@@ -700,7 +712,8 @@ impl Model {
             && self.headers.view.as_ref().is_none_or(|v| v.mode() == cuteafd_loader_placement::plan::checkpoint::CoreView::Original)
     }
 
-    fn b15_graph_selection(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms)
+    /// `by_geometry` skips the object digests alone: shape, live exports and checkpoint still decide.
+    fn b15_graph_selection(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms, by_geometry: bool)
         -> Result<cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketReason> {
         use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketReason;
         // #11181 binds the coordinator library, SparkInfer pin, manifest and routed records.
@@ -708,29 +721,29 @@ impl Model {
         const CORE: &str = "96d5f05d20eb0882e0313e1c6e71193f02d35e94fd0755e86330b113637b91e8";
         const EXACT: &str = "8b58a956433b451526564b41dc576dc9fb3b15a81f71998a9a1b29ab15386a9f";
         const LIVE: &str = "03a6af05743ecb3e260d031ee8fcba42bdb5d7de8a5ab76915e241e13044c1ce";
-        if expert.coordinator_identity().receipt_sha256 != ROLE || core.receipt_sha256() != CORE
-            || !core.matches_selection(&self.selected_programs(shape, expert, core, 0)?,
-                if shape.live_core { LIVE } else { EXACT })
+        let selected = self.selected_programs(shape, expert, core, 0)?;
+        if !by_geometry && (expert.coordinator_identity().receipt_sha256 != ROLE || core.receipt_sha256() != CORE
+            || !core.matches_selection(&selected, if shape.live_core { LIVE } else { EXACT }))
         {
             return Ok(BucketReason::UnmeasuredSelection);
         }
         // The HF revision fences the immutable publication. The index binds its
         // inventory, but cannot distinguish payloads with the same tensor layout.
-        let snapshot = self.headers.snapshot.canonicalize().context("B15 census checkpoint path")?;
-        if snapshot.file_name().and_then(|name| name.to_str())
+        let snapshot = self.headers.snapshot.canonicalize().ok();
+        if snapshot.as_deref().and_then(Path::file_name).and_then(|name| name.to_str())
             != Some("96ea0a8503cae69ab63ba4710bce595e50d2998e")
         {
             return Ok(BucketReason::CheckpointMismatch);
         }
         const INDEX: &str = "2b2c439ee21216b63d9fb49fe214c37f527077f4b40454a34c6e87ced12c0d28";
-        let index = fs::read(snapshot.join("model.safetensors.index.json")).context("B15 census checkpoint index")?;
+        let index = fs::read(self.headers.snapshot.join("model.safetensors.index.json")).context("B15 census checkpoint index")?;
         if format!("{:x}", Sha256::digest(index)) != INDEX {
             return Ok(BucketReason::CheckpointMismatch);
         }
         self.measured_checkpoint_reason()
     }
 
-    fn measured_live_reason(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms)
+    fn measured_live_reason(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms, by_geometry: bool)
         -> Result<cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketReason> {
         use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketReason;
         if shape.embedding_home != EmbeddingHome::Device(0) || shape.rtx != 1 || shape.sparks != 0 || shape.mtp || !shape.graphs
@@ -743,7 +756,7 @@ impl Model {
         }
         let selected = self.selected_programs(shape, expert, core, 0)?;
         const LIVE: &str = "cbf41c0b9b9828c5cd6472ec5415281a0964bd4519a1f6249f7203a63acd48d4";
-        if !core.live || !core.matches_selection(&selected, LIVE) {
+        if !core.live || !by_geometry && !core.matches_selection(&selected, LIVE) {
             return Ok(BucketReason::UnmeasuredSelection);
         }
         self.measured_checkpoint_reason()
@@ -759,8 +772,8 @@ impl Model {
         } else { BucketReason::CheckpointMismatch })
     }
 
-    fn measured_live_owner(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms) -> Result<bool> {
-        Ok(self.measured_live_reason(shape, expert, core)?
+    fn measured_live_owner(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms, by_geometry: bool) -> Result<bool> {
+        Ok(self.measured_live_reason(shape, expert, core, by_geometry)?
             == cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketReason::Qualified)
     }
 
@@ -1350,11 +1363,11 @@ impl<'a> QwenMoe<'a> {
         ensure!(pool.ceiling() / UNIT > 0, "no complete QSA allocation unit fits the physical budgets");
         Ok(Self { model, shape, embedding_bytes, mapped_placement: model.mapped_placement(), expert, core, budgets, pending_code, blas_head,
             encoders: QwenEncoders::default(),
-            graph_census: if model.b15_graph_shape(s) && model.b15_graph_selection(s, expert, core)?
+            graph_census: if model.b15_graph_shape(s) && model.b15_graph_selection(s, expert, core, s.live_core)?
                 == cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketReason::Qualified
             {
                 GraphReserveSource::MeasuredB15
-            } else if s.live_core && model.measured_live_owner(s, expert, core)? {
+            } else if s.live_core && model.measured_live_owner(s, expert, core, true)? {
                 GraphReserveSource::Census(crate::serving_capacity::qwen_graphs::qwen4_moe_live_resolve_reserve)
             } else if s.live_core {
                 GraphReserveSource::Census(|key, rank| Err(GraphCensusError::Uncalibrated { key, rank }))
@@ -3962,7 +3975,7 @@ pub mod tests {
             (&core, true, true, BucketReason::MissingLiveExports.detail()),
             (&live_core, false, true, "requires exact prefill packing"),
             (&live_core, true, false, "requires explicit vision off"),
-            (&live_core, true, true, "selected objects differ"),
+            (&live_core, true, true, "checkpoint differs"),
         ] {
             let err = model.resolve_live_core(&mut shape, BucketsMode::On, packing, vision_off, false, &expert, kit)
                 .unwrap_err();
@@ -4350,7 +4363,7 @@ pub mod tests {
                     code.push(live.module_bytes());
                 }
                 use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
-                let measured = model.measured_live_owner(&s, &expert, &core)?;
+                let measured = model.measured_live_owner(&s, &expert, &core, false)?;
                 for (mode, exact_packing, expected) in [
                     (BucketsMode::Auto, true, measured),
                     (BucketsMode::Auto, false, false), (BucketsMode::Off, true, false),
@@ -4363,7 +4376,8 @@ pub mod tests {
                     assert!(model.resolve_live_core(&mut shape, BucketsMode::On, true, false, false, &expert, &core).is_err());
                 }
                 let mut requested_on = s.clone();
-                assert_eq!(model.resolve_live_core(&mut requested_on, BucketsMode::On, true, true, false, &expert, &core).is_ok(), measured);
+                assert_eq!(model.resolve_live_core(&mut requested_on, BucketsMode::On, true, true, false, &expert, &core).is_ok(),
+                    model.measured_live_owner(&s, &expert, &core, true)?);
                 let budgets = sampled_budgets(&s);
                 let forecast = QwenMoe::new(&model, &s, forecast_budgets(&budgets), &expert, &core, code.clone(), BlasHead::TensorLt)?;
                 let recipe = QwenMoe::new(&model, &s, budgets, &expert, &core, code, BlasHead::TensorLt)?;
@@ -4384,7 +4398,7 @@ pub mod tests {
                         Shape { context_pin: Some(16384), ..s.clone() }, Shape { pool_pin: None, ..s.clone() },
                         Shape { prefill_rows: 256, ..s.clone() }, Shape { decode_rows: 128, ..s.clone() },
                     ] {
-                        assert!(!model.measured_live_owner(&other, &expert, &core)?);
+                        assert!(!model.measured_live_owner(&other, &expert, &core, true)?);
                     }
                     let cap = 1 << 30;
                     let trial = recipe.with_golden_graph_census_trial_cap(cap)?;

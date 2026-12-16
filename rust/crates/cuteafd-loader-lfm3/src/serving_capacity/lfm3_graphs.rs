@@ -140,9 +140,12 @@ fn measured_checkpoint(snapshot: &Path) -> Result<bool> {
     Ok(format!("{:x}", Sha256::digest(config)) == CONFIG_SHA)
 }
 
+/// `by_geometry` (explicit `on`) admits kernels other than the measured objects: the capacities and the twin
+/// contracts below still bind the geometry the reserve was measured at.
 fn measured_programs(
     manifest: &Value,
     formats: KvFormats,
+    by_geometry: bool,
 ) -> Result<(Option<BucketReason>, Vec<String>)> {
     if manifest["capability"] != serde_json::json!([12, 0])
         || programs::capacities(&manifest["families"]["lfm3"])? != (PREFILL_ROWS as usize, DECODE_ROWS)
@@ -178,7 +181,8 @@ fn measured_programs(
         hash.update(b"\n");
     }
     if format!("{:x}", hash.finalize()) != PROGRAMS_SHA {
-        return Ok((Some(BucketReason::UnmeasuredSelection), Vec::new()));
+        if !by_geometry { return Ok((Some(BucketReason::UnmeasuredSelection), Vec::new())); }
+        tracing::warn!("LFM3 live decode graphs: these kernels differ from the measured ones; using the measured graph reserve");
     }
     for &name in exact.iter().filter(|name| name.as_str() != programs::ROPE_TABLES) {
         let exact = ProgramEntry::from_manifest(entries[name.as_str()])?;
@@ -194,7 +198,7 @@ pub fn select(launch: &Launch, snapshot: &Path, manifest: &Value) -> Result<Sele
     let (reason, live_programs) = match shape_reason(launch) {
         Some(reason) => (Some(reason), Vec::new()),
         None if !measured_checkpoint(snapshot)? => (Some(BucketReason::CheckpointMismatch), Vec::new()),
-        None => measured_programs(manifest, launch.formats)?,
+        None => measured_programs(manifest, launch.formats, launch.requested == BucketsMode::On)?,
     };
     if reason.is_none() {
         let reserves = (0..launch.ranks)
@@ -401,6 +405,32 @@ mod tests {
             assert_eq!(padded.reserves.iter().map(|rank| rank.bytes).collect::<Vec<_>>(), [130 * MIB; 2]);
             assert!(select(&measured_launch(BucketsMode::On), snapshot, &manifest).is_err());
         });
+    }
+
+    /// Other kernels of the measured geometry keep `auto` padded, and `on` runs them.
+    #[test]
+    fn explicit_live_admits_other_objects_with_the_measured_geometry() {
+        let names = programs::RankPrograms::<String>::names(2, KvFormats::default(), PREFILL_ROWS as usize).unwrap();
+        let entry = |name: &str, live: bool| {
+            let mut pointers = vec![serde_json::json!({"name": "x"})];
+            if live { pointers.push(serde_json::json!({"name": "live_rows_ptr"})); }
+            serde_json::json!({"name": name, "object_sha256": "0", "capacity_rows": 64, "geometry": {"live_rows": live},
+                "pointers": pointers, "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {}})
+        };
+        let exact: Vec<String> = names.fields().into_iter().cloned().collect();
+        let mut entries: Vec<_> = exact.iter().map(|name| entry(name, false)).collect();
+        entries.extend(exact.iter().filter(|n| n.as_str() != programs::ROPE_TABLES)
+            .map(|name| entry(&cuteafd_ffi::live_program_name(name), true)));
+        let manifest = |entries: &[Value]| serde_json::json!({"capability": [12, 0], "programs": entries,
+            "families": {"lfm3": {"prefill_rows": PREFILL_ROWS, "decode_rows": DECODE_ROWS}}});
+        let select = |entries: &[Value], by_geometry| measured_programs(&manifest(entries), KvFormats::default(), by_geometry);
+        assert_eq!(select(&entries, false).unwrap(), (Some(BucketReason::UnmeasuredSelection), vec![]));
+        let (reason, live) = select(&entries, true).unwrap();
+        assert_eq!((reason, live.len()), (None, exact.len() - 1));
+        // A missing twin still refuses, as does one without the live-row contract.
+        assert_eq!(select(&entries[..entries.len() - 1], true).unwrap().0, Some(BucketReason::MissingLiveExports));
+        entries.last_mut().unwrap()["pointers"].as_array_mut().unwrap().pop();
+        assert!(select(&entries, true).is_err());
     }
 
     #[test]
