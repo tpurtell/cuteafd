@@ -810,6 +810,7 @@ mod tests {
         use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
         use cuteafd_loader_io::Exl3Codebook;
         use cuteafd_loader_placement::plan::fitq_prefill::Policy;
+        use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
         use serde_json::json;
         for (tiers, segments) in [([25, 3], false), ([2, 3], true), ([3, 4], true), ([4, 6], true)] {
             assert_eq!(exl3_tiers_have_segments(&tiers), segments, "{tiers:?}");
@@ -843,6 +844,31 @@ mod tests {
             let owner = recorded_exl3_owner_bytes_for(&[row], "deepseek_v41", geometry, 1152, 2, compact,
                 Some(Exl3Codebook::Mul1), Some(&[25, 3]), Policy::Exact, single);
             assert_eq!(owner.is_ok(), valid, "compact {compact}, {descriptor_rows} rows: {owner:?}");
+        }
+        // The owner holds every plane of the separate intake charge, which therefore goes, with the old allowance.
+        let working = SparkWorkingSet { spark_layers: vec![0], spark_ranks: 2, prefill_lanes: 1, ..Default::default() };
+        let mut device = DeviceLayout { kind: DeviceKind::Spark, index: 0, capacity_bytes: 121 * GIB, worker_budget_bytes: 108 * GIB,
+            items: vec![], kv_tokens: 0 };
+        cuteafd_loader_plan::plan::layout::charge_spark_io(&mut device, &working, geometry, 2752, false,
+            cuteafd_loader_plan::plan::layout::spark_ring_geometry(1), 2 * GIB)?;
+        let find = |device: &DeviceLayout, group: &str| device.items.iter().find(|item| item.group == group).map(|item| item.bytes);
+        let intake = find(&device, "expert intake").unwrap();
+        assert!(intake <= bytes([25, 3], single)?.io + 2752 * 10_240, "{intake}");
+        let (exchange, rings) = (find(&device, "host expert exchange"), find(&device, "rdma rings"));
+        let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+        let compiled_capacity = *policy.capacities(64)?.last().unwrap();
+        let executions = cuteafd_core::SparkExecutions {
+            decode: vec![cuteafd_core::DecodeExecution { capacity: 64, compiled_capacity }],
+            prefill: cuteafd_core::PrefillExecution { capacity: 2752, compiled_capacity: 2752, unit_rows: 2752, buffered_units: 3 } };
+        charge_package_owners(&mut device, &executions, |extent| bytes([25, 3], extent))?;
+        let total = executions.workspace_bytes(|extent| bytes([25, 3], extent))?.unwrap();
+        assert_eq!((find(&device, "expert waves"), find(&device, "expert intake")), (None, None));
+        assert_eq!(find(&device, "execution owners"), Some(total.device_bytes), "no credit for a charge that is gone");
+        assert_eq!((find(&device, "host expert exchange"), find(&device, "rdma rings")), (exchange, rings));
+        let exl3 = SparkBackend::Exl3(policy);
+        for (family, backend, sized) in [("deepseek_v41", exl3, true), ("deepseek_v41", SparkBackend::V41, false),
+            ("deepseek_v4", exl3, false), ("glm5_flash", exl3, false), ("muse_spark", exl3, false), ("mistral_large4", exl3, false)] {
+            assert_eq!(sized_from_package(family, backend), sized, "{family} {backend:?}");
         }
         let error = exl3_owner_bytes("deepseek_v41", geometry, single, None).unwrap_err().to_string();
         assert!(error.contains("no calibrated Spark EXL3 scratch for deepseek_v41"), "{error}");

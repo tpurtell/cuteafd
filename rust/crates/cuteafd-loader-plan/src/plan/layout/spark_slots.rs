@@ -553,6 +553,20 @@ fn calibrated_exl3_prefill(family: &str) -> Option<u64> {
     }
 }
 
+/// Whether `family`'s Spark owners are sized from its installed or recorded EXL3 package, not from a calibrated total.
+pub fn sized_from_package(family: &str, backend: crate::plan::spark_executions::SparkBackend) -> bool {
+    matches!(backend, crate::plan::spark_executions::SparkBackend::Exl3(_))
+        && !matches!(family, "muse_spark" | "mistral_large4") && calibrated_exl3_prefill(family).is_none()
+}
+
+/// [`charge_owners`] for owners sized from their package. They hold the request, decoded and route planes as well
+/// as the scratch, so neither the separate intake nor the old wave allowance is charged beside them.
+pub fn charge_package_owners(device: &mut DeviceLayout, executions: &cuteafd_core::SparkExecutions,
+    bytes: impl Fn(cuteafd_core::OwnerExtent) -> anyhow::Result<cuteafd_core::OwnerBytes>) -> anyhow::Result<()> {
+    device.items.retain(|item| !matches!(item.group.as_str(), "expert waves" | "expert intake"));
+    charge_owners(device, executions, bytes)
+}
+
 /// EXL3 owner bytes. Prefill-scale exports charge the calibrated retained
 /// arena maxima plus private capacity state (#762 census totals, which include
 /// 4096 rows of K32 wire/routes; those rows are re-charged as the owner's I/O
@@ -849,7 +863,7 @@ fn owner_bytes_beside<'a>(input: &'a super::super::PlanInput, working: &'a Spark
             (Some((geometry, formats)), SparkBackend::Fp8) => fp8_owner_bytes(&family, *geometry, formats, extent),
             (_, SparkBackend::Exl3(_)) if family == "muse_spark" => muse_owner_bytes(world, extent),
             (_, SparkBackend::Exl3(_)) if family == "mistral_large4" => ml4_owner_bytes(world, extent),
-            (_, SparkBackend::Exl3(_)) if calibrated_exl3_prefill(&family).is_none() =>
+            _ if sized_from_package(&family, backend) =>
                 catalog_owner_bytes_with(catalog, &family, working, rank, extent,
                     cuteafd_loader_placement::plan::fitq_prefill::Policy::default(), manifest).map(|(bytes, _)| bytes),
             (_, SparkBackend::Exl3(_)) => exl3_owner_bytes_for(&family, geometry, extent, segment_width, fitq),
@@ -906,7 +920,11 @@ fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::Pla
             return Ok(());
         }
     }
-    charge_owners(device, executions, owner_bytes_beside(input, working, family, rank, manifest)?)
+    let bytes = owner_bytes_beside(input, working, family, rank, manifest)?;
+    if sized_from_package(family, crate::plan::spark_executions::SparkBackend::for_catalog(input.expert_catalog()?)?) {
+        return charge_package_owners(device, executions, bytes);
+    }
+    charge_owners(device, executions, bytes)
 }
 
 /// Installed wave programs are part of the same owner, not an extra arena charge.
