@@ -185,6 +185,9 @@ export CUTEAFD_FP8_PREFILL="$fp8_prefill"
 # without those exports; exact keeps A16 everywhere. Decode stays exact.
 fitq_prefill="$(get EXL3_PREFILL auto)"
 case "$fitq_prefill" in auto|int8|exact) ;; *) release_die "EXL3_PREFILL must be auto, int8 or exact" ;; esac
+# The plan gets the same value, so that it refuses and prices what the server will run. auto is its default too.
+exl3_prefill_plan_args=()
+[[ "$fitq_prefill" == auto ]] || exl3_prefill_plan_args=(--exl3-prefill "$fitq_prefill")
 # Refused before anything starts: a release never serves pages from a checkout.
 case "$(get CONSOLE_ASSETS off)" in
   on) [[ -n "$wip_slot" ]] || release_die "CONSOLE_ASSETS=on serves pages from a checkout and needs --wip SLOT; release images serve their compiled-in pages" ;;
@@ -1061,7 +1064,7 @@ readiness_args=(--require-ready)
 shared_plan_graph_env_args
 count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
-  --deployment "${readiness_args[@]}" "${count_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
+  --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_prefill_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
   "${plan_memory_args[@]}" --gpu-memory-cap "$profile_cap" \
   --pool-tokens "$count_pool" --prefill-rows "$count_prefill" --max-context-tokens "$MAX_CONTEXT_TOKENS" \
   --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" --host-cache-bytes "$HOST_CACHE_BYTES")"
@@ -2339,7 +2342,7 @@ sys.exit(1)
     echo "note: Ling drafts with native MTP (default depth 3); SPECULATOR=off disables it" >&2
   fi
 fi
-# Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
+# Check KEY=VALUE settings this build may not serve with the launch plan's own Rust resolver
 # (the settings-only plan, the records in --config, --speculator off unless the caller sets
 # RELEASE_KV_CHECK_SPECULATOR) now, before --restart stops any service; a refusal names the
 # kernels and stops nothing.
@@ -3597,6 +3600,9 @@ audio_encoder_hash=""
   done
   ((${#deployment_peers[@]} == 0)) || deployment_args+=(--deployment-peers "$(IFS=,; printf '%s' "${deployment_peers[*]}")")
   restart_stopped=""
+  # A checkpoint without int8 prefill is refused before --restart stops anything. The full plan below, which needs
+  # the old workers gone, refuses a package without the programs.
+  if ((restart)) && [[ "$fitq_prefill" == int8 ]]; then release_kv_record_check "EXL3_PREFILL=int8"; fi
   if ((restart && !dry_run)); then
     docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
     for ((rank = 0; rank < ranks; rank++)); do
@@ -3665,7 +3671,7 @@ audio_encoder_hash=""
   nest_snapshots_available "$snapshot" ${draft_snapshot:+"$draft_snapshot"}
   plan_json="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
     "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
-    "${deployment_args[@]}" "${count_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
+    "${deployment_args[@]}" "${count_args[@]}" "${exl3_prefill_plan_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
     --checkpoint-model-id "$model" --rtx "$plan_rtx" --gpu-memory-cap "$plan_cap" --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}")"
   release_validate_deployment "$plan_json" "$checkpoint_family" ||
     { [[ -z "${restart_stopped:-}" ]] || echo "old workers were stopped; fix the reported admission constraint before restarting" >&2; exit 1; }

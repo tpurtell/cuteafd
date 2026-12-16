@@ -1435,6 +1435,11 @@ exec python3 -c "$code" "$@"
     from launcher_sandbox import fake_resolved_settings
     deployment_stub.write_text(inspect.getsource(fake_resolved_settings) + "\n" + """import json, os, re, subprocess, sys
 args = sys.argv[1:]
+def check_exl3_prefill(request):
+    # Request::check_checkpoint for the families that take the key: only FITQ experts have int8 prefill.
+    if request == "int8" and (json.loads(os.environ["STUB_CHECKPOINT"]).get("quantization_config") or {}).get("codebook") != "fitq":
+        print("Error: test/model: EXL3_PREFILL=int8 needs int8 prefill programs", file=sys.stderr)
+        sys.exit(2)
 if "--resolve-settings-only" in args:
     from pathlib import Path
     hf = Path(os.environ["HF_HOME"])
@@ -1525,6 +1530,10 @@ if "--resolve-settings-only" in args:
         # every other record is refused unless the fixture says this build serves its K2 lane.
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-kv-check.config:ro"))
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
+        if "EXL3_PREFILL" in named:
+            check_exl3_prefill(named["EXL3_PREFILL"])
+            print(json.dumps(dict(speculator="off")))
+            sys.exit(0)
         family = {"glm_moe_dsa": "glm5", "glm5_next": "glm5_flash", "mistral_large4": "mistral_large4",
                   "kimi_k3": "kimi_k3", "kimi_k31": "kimi_k3", "hy_v4_vl": "hy4",
                   "hy_v4_flash": "hy4_flash"}[checkpoint.get("model_type", "")]
@@ -1763,6 +1772,7 @@ if os.environ.get("STUB_REAL_DEPLOYMENT"):
     sys.exit(0)
 def value(flag, default=None):
     return args[args.index(flag) + 1] if flag in args else default
+check_exl3_prefill(value("--exl3-prefill"))
 config = json.loads(os.environ["STUB_CHECKPOINT"])
 config_path = os.environ["STUB_CONFIG_PATH"]
 if value("--core-view") in ("k6-compact", "k8-compact"):
@@ -2969,21 +2979,61 @@ def test_glmf_decode_rows_reject_unsupported_layouts_before_launch(tmp_path, key
     assert result.returncode != 0 and message in result.stderr, result.stderr
 
 
+GLMF_FITQ_CONFIG = {**GLMF_CONFIG, "quantization_config": {"quant_method": "exl3", "bits": 4, "codebook": "fitq"}}
+EXL3_PREFILL_KEYS = "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+
+
+def _deployment_plans(result: subprocess.CompletedProcess[str]) -> list[list[str]]:
+    """The argv of every full plan the launcher ran, in order."""
+    return [line.replace("\\", "").split() for line in result.stderr.splitlines()
+            if " plan " in line and "--deployment" in line and line.startswith("docker ")]
+
+
 @pytest.mark.parametrize("value", [None, "auto", "int8", "exact"])
-def test_glmf_fitq_prefill_reaches_the_coordinator_alone(tmp_path, value):
-    # The coordinator's plan seals the resolved mode into the Spark workers' selection (#830);
-    # a worker setting would be a second source for it.
-    keys = "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
-    if value is not None:
-        keys += f"EXL3_PREFILL={value}\n"
-    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", keys)
+def test_glmf_exl3_prefill_reaches_the_plan_and_the_coordinator_alone(tmp_path, value):
+    # The plan prices and refuses what the engine will run, so it gets the same value (#898). The coordinator's
+    # plan seals the resolved mode into the Spark workers' selection (#830); a worker setting would be a second
+    # source for it.
+    keys = EXL3_PREFILL_KEYS + ("" if value is None else f"EXL3_PREFILL={value}\n")
+    result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", keys)
     assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    passed = [] if value in (None, "auto") else ["--exl3-prefill", value]  # auto is the plan's own default
+    assert plans, result.stderr
+    for plan in plans:
+        assert [word for i, word in enumerate(plan) if "--exl3-prefill" in plan[max(i - 1, 0):i + 1]] == passed, plan
     lines = result.stderr.splitlines()
     workers = [line for line in lines if "cuteafd expertd-native" in line]
     serve = next(line for line in lines if "cuteafd serve-glmf" in line)
     assert len(workers) == 2, result.stderr
     for launch, expected in [(serve, [f"CUTEAFD_EXL3_PREFILL={value or 'auto'}"]), *((worker, []) for worker in workers)]:
         assert [word for word in launch.replace("\\", "").split() if "CUTEAFD_EXL3_PREFILL=" in word] == expected, launch
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("value", ["auto", "int8", "exact"])
+def test_int8_prefill_is_refused_before_anything_starts(tmp_path, value, dry_run):
+    # MCG experts have no int8 prefill programs.
+    config = {**GLMF_CONFIG, "quantization_config": {"quant_method": "exl3", "bits": 4}}
+    result = _family_launch_result(tmp_path, config, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_PREFILL={value}\n",
+                                   extra_args=("--dry-run",) if dry_run else ())
+    if value != "int8":
+        assert result.returncode == 0, result.stderr
+        return
+    assert result.returncode != 0 and "EXL3_PREFILL=int8 needs int8 prefill programs" in result.stderr, result.stderr
+    assert "cuteafd serve-glmf" not in result.stderr and "expertd-native" not in result.stderr, result.stderr
+
+
+def test_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path):
+    config = {**GLMF_CONFIG, "quantization_config": {"quant_method": "exl3", "bits": 4, "codebook": "mul1"}}
+    keys = EXL3_PREFILL_KEYS + "EXL3_PREFILL=int8\n"
+    result = _family_launch_result(tmp_path, config, "test/glmf", keys, restart=True)
+    assert result.returncode != 0 and "EXL3_PREFILL=int8: refused by the plan above; nothing was stopped" in result.stderr, result.stderr
+    assert "rm -f" not in result.stderr and not _deployment_plans(result), result.stderr
+    (tmp_path / "fitq").mkdir()
+    result = _family_launch_result(tmp_path / "fitq", GLMF_FITQ_CONFIG, "test/glmf", keys, restart=True)
+    assert result.returncode == 0 and _deployment_plans(result), result.stderr
+    assert "docker rm -f" in result.stderr, result.stderr
 
 
 ML4_CONFIG = {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
