@@ -161,65 +161,55 @@ impl<'a> Rank<'a> {
                 out.push(ProjectionThreshold { name: "dense_trellis", skinny_rows: edge });
             }
         }
+        out.extend(self.bf16.decode_route_thresholds(max_rows).into_iter()
+            .map(|edge| ProjectionThreshold { name: "draft_bf16", skinny_rows: edge }));
         Ok(out)
     }
 
     pub(super) fn live_decode_requirements(&self, decode_rows: usize) -> LiveDecodeRequirements {
-        let mut ineligible = Vec::new();
-        let mut missing = Vec::new();
-        for projection in self.projections.values() {
-            for requirement in classify_trellis_live_requirements(&projection.program, decode_rows) {
-                match requirement {
-                    LiveRequirement::Missing(program) => missing.push(program),
-                    LiveRequirement::Ineligible(reason) => ineligible.push(reason),
-                }
-            }
-        }
-        LiveDecodeRequirements { ineligible, missing }
+        let mut missing: Vec<_> = self.projections.values()
+            .flat_map(|p| classify_trellis_live_requirements(&p.program, decode_rows)).collect();
+        missing.extend(self.bf16.missing_live());
+        LiveDecodeRequirements { ineligible: Vec::new(), missing }
+    }
+
+    /// Whether a fused K8 program or an FP8 projection runs every matrix: the cores whose live graphs are measured.
+    pub(super) fn live_route_measured(&self) -> bool {
+        self.bf16.program_names().next().is_none()
+            && self.projections.values().all(|p| p.program.policy().fused_program_for(TrellisDType::Bf16).is_some())
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum LiveRequirement {
-    Missing(String),
-    Ineligible(String),
-}
-
-/// Classifies a bound dense-trellis projection for zero-waste `*d_live_rows` bucket admission
-/// up to `decode_rows`.
+/// The `*_live` twins a bound dense-trellis projection lacks for bucketed decode up to `decode_rows`.
 ///
-/// - Non-fused projections (for example K6 or non-fused K8) return `Ineligible` with an honest
-///   reason instead of a fabricated `*_live` program name.
-/// - Fused K8 projections require their fused `*_live` twin covering `decode_rows`.
-/// - K-split (`side == 2`) fused K8 projections also execute `core_reduce()` ->
-///   `Projection::reduced_live()` -> `DenseTrellisDispatch::reduce_output_live()` inside
-///   bucketed decode capture, so they independently require the standalone
-///   `trellis_output_*_live` twin covering `decode_rows` (#571).
+/// - Fused K8 projections need their fused twin covering `decode_rows`: the non-fused chain never replaces it.
+/// - Non-fused projections (K6) need the live input and core twins, and the live output twin after them.
+/// - K-split (`side == 2`) projections reduce through `Projection::reduced_live()` ->
+///   `DenseTrellisDispatch::reduce_output_live()`, so they need the `trellis_output_*_live` twin in both cases (#571).
 pub(super) fn classify_trellis_live_requirements(
     program: &cuteafd_ffi::dense_trellis::DenseTrellisDispatch<'_>,
     decode_rows: usize,
-) -> Vec<LiveRequirement> {
+) -> Vec<String> {
     let policy = program.policy();
     let Some(fused_name) = policy.fused_program_for(TrellisDType::Bf16) else {
-        return vec![LiveRequirement::Ineligible(format!(
-            "{}: no fused K8 *_live trellis (K{} projection)",
-            policy.shape, policy.bits
-        ))];
+        use cuteafd_ffi::dense_trellis::TrellisRoute;
+        if policy.side != 2 { return program.missing_live(TrellisRoute::Local, decode_rows); }
+        let mut requirements = program.missing_live(TrellisRoute::Core, decode_rows);
+        requirements.extend(program.missing_output_live_for(decode_rows));
+        return requirements;
     };
     let mut requirements = Vec::new();
     if !program.fused_live_covers(decode_rows) {
         let live_name = cuteafd_ffi::live_program_name(fused_name);
         match program.fused_live_max_rows() {
-            Some(cap) if cap < decode_rows => requirements.push(LiveRequirement::Missing(format!(
+            Some(cap) if cap < decode_rows => requirements.push(format!(
                 "{live_name} (capacity {cap} below required bucket {decode_rows})"
-            ))),
-            _ => requirements.push(LiveRequirement::Missing(live_name)),
+            )),
+            _ => requirements.push(live_name),
         }
     }
     if policy.side == 2 {
-        for missing_out in program.missing_output_live_for(decode_rows) {
-            requirements.push(LiveRequirement::Missing(missing_out));
-        }
+        requirements.extend(program.missing_output_live_for(decode_rows));
     }
     requirements
 }
@@ -399,7 +389,8 @@ impl<'a> GlmfEngine<'a> {
         let Some(gate) = layer.core.get(&ffn_key(layer, "gate")) else { return Ok(None) };
         if core.premixed.get(&(gate.suh.buffer.ptr as usize)) != Some(&index) { return Ok(None); }
         let projection = core.projections.get(&key(gate)).context("Flash K6 unbound geometry")?;
-        if !projection.has_input_mix() || !self.rotates_first(rank, projection, rows, cap) { return Ok(None); }
+        let live = self.active_step_header(rank).is_some();
+        if !(live || is_decode(cap) || !projection.has_a8()) || !projection.local_can_mix(rows, live) { return Ok(None); }
         Ok(self.routed_premix(rank, index, rows)?.map(|premix| premix.rows))
     }
     /// The gate and up matrices of a feed-forward block on `w.x`; a routed layer's gate also stores its experts' mix.
@@ -490,12 +481,10 @@ impl<'a> GlmfEngine<'a> {
                         output.ptr, scratch.ptr], &self.fp8_scalars(Scalar::I32(i32::try_from(rows)?),
                             cap, is_decode(cap) || a8), self.stream_of(rank)) };
                 }
-                ensure!(self.active_live_rows(rank).is_null(),
-                    "bucketed decode capture requires a *_live BF16 projection for {name}");
-                // SAFETY: selected rank slice and retained stage buffers cover the
-                // checked BF16 geometry and remain live throughout graph replay.
-                unsafe { self.core_rank(rank)?.bf16.launch(input.ptr, weights.values.buffer.ptr, output.ptr,
-                    rows, k, n, self.stream_of(rank))?; }
+                // SAFETY: selected rank slice, retained stage buffers and the step header cover the
+                // checked BF16 geometry and remain live throughout graph replay. Exact rows pass no header.
+                unsafe { self.core_rank(rank)?.bf16.launch_live(input.ptr, weights.values.buffer.ptr, output,
+                    rows, k, n, self.active_live_rows(rank), self.stream_of(rank))?; }
                 Ok(())
             });
         }
@@ -505,8 +494,8 @@ impl<'a> GlmfEngine<'a> {
         let slot = w.core.as_ref().context("Flash K6 row slot not admitted")?;
         let step_header = self.active_step_header(rank);
         if step_header.is_some() {
-            ensure!(projection.program.fused_live_covers(rows),
-                "bucketed decode capture requires a fused *_live trellis program covering {rows} rows for {name}");
+            ensure!(classify_trellis_live_requirements(&projection.program, rows).is_empty(),
+                "bucketed decode capture requires *_live trellis programs covering {rows} rows for {name}");
         }
         // FITQ A8 prefill: chosen by phase (the prefill program capacity), never by row count;
         // decode, verify and live graphs keep the exact route.
@@ -833,7 +822,8 @@ mod tests {
             }
             let ingress = device.run(|| input_classes(library, layers.iter().flat_map(|l| l.core.values())
                 .map(|w| (w, projections[&key(w)].program.policy().native_input.as_str()))))?;
-            Ok(Some(Rank { projections, ingress, premixed: BTreeMap::new(), bf16: cuteafd_ffi::draft_projection::DraftProjections::load(programs, &[], ROWS)?,
+            let native = layers.iter().flat_map(|l| l.attention_native.values()).map(|w| (w.layout.shape[1], w.layout.shape[0])).collect::<Vec<_>>();
+            Ok(Some(Rank { projections, ingress, premixed: BTreeMap::new(), bf16: cuteafd_ffi::draft_projection::DraftProjections::load(programs, &native, ROWS)?,
                 scratch: [None, None], add: library.bf16_f32_add()?, bf16_add: library.bf16_add()?, narrow: library.f32_bf16_narrow()? }))
         }
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -843,7 +833,7 @@ mod tests {
         fixture.immediate_copies(&library)?;
 
         // One policy per code: `I` the 4096-wide input, `M` the one that also stores the routed mix, `C` / `O` the 128 policy's
-        // core and output, `F` the fused K8 program over rotated rows; `i`, `m` and `f` are live twins.
+        // core and output, `F` the fused K8 program over rotated rows, `B` the BF16 projection; small letters are live twins.
         let (mut entries, mut tags, mut policies) = (Vec::new(), Vec::new(), Vec::new());
         let entry = |name: &str, pointers: &[&str], scalars: usize, scratch: serde_json::Value, cap: usize, geometry: serde_json::Value|
             json!({"name": format!("dense_trellis_k6_{name}"), "capacity_rows": cap, "geometry": geometry,
@@ -860,7 +850,23 @@ mod tests {
         }
         entries.push(entry("output", &["input", "svh", "output"], 2, json!({}), 4096,
             json!({"features": N, "output_dtype": "bf16", "max_rows": 4096})));
-        tags.push('O');
+        entries.push(entry("output_live", &["input", "svh", "output", "live_rows_ptr"], 2, json!({}), 4096,
+            json!({"features": N, "output_dtype": "bf16", "max_rows": 4096, "live_rows": true})));
+        entries.push(entry("core_fitq_q4k6_live", &["rotated_inputs", "payload", "input_block_scales", "partial", "output", "live_rows_ptr"], 3,
+            json!({"partial": ROWS * K.div_ceil(1024) * N * 4}), ROWS,
+            json!({"abi_version": 1, "input_features": K, "output_features": N, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 1,
+                "rotation_count": 1, "max_rows": ROWS, "split_k_blocks": 8, "splits": K.div_ceil(1024), "ctas_per_sm": 4, "live_rows": true})));
+        tags.extend(['O', 'o', 'c']);
+        for (live, tag) in [(false, 'B'), (true, 'b')] {
+            let mut geometry = json!({"width": K, "outputs": N, "output_dtype": "torch.bfloat16", "reduction": "ordered_k16",
+                "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]});
+            let mut pointers = vec!["x", "w", "out"];
+            if live { geometry["live_rows"] = json!(true); pointers.push("live_rows_ptr"); }
+            let mut program = entry("bf16", &pointers, 1, json!({}), 4096, geometry);
+            program["name"] = json!(format!("draft_bf16_k{K}_n{N}{}", if live { "_live" } else { "" }));
+            entries.push(program);
+            tags.push(tag);
+        }
         for (book, bits) in [("fitq_q4k6", 6), ("fitq_plain8", 8)] {
             let core = format!("core_{book}");
             entries.push(entry(&core, &["rotated_inputs", "payload", "input_block_scales", "partial", "output"], 3,
@@ -925,7 +931,14 @@ mod tests {
             let named = |names: &[&'static str], flips: &[bool]| names.iter().copied().zip(flips.iter().copied()).collect::<Vec<_>>();
             let mut matrices = named(&qkv, &flipped);
             matrices.extend(named(&ffn, &[false, false]));
-            let layers = vec![layer(devices[0], GlmNextAttention::Kda, bits, &matrices)?];
+            let mut layers = vec![layer(devices[0], GlmNextAttention::Kda, bits, &matrices)?];
+            let native = bits != 8 || flipped[1];
+            if native {
+                layers[0].attention_native.insert("self_attn.o_proj".into(), crate::shared::native_attention::NativeAttentionWeights {
+                    layout: cuteafd_loader_placement::formats::native_attention::NativeLayout { stem: "o_proj".into(), shape: [N, K],
+                        split: CoreSplit::Output, rank: 0, ranks: 1, fp8: false },
+                    values: DeviceAllocation::from_allocation(Allocation::new(devices[0], N * K * 2, TEST)?), scales: None });
+            }
             let mut peer_matrices = named(&mla, &[true, true]);
             peer_matrices.extend(named(&ffn, &[false, true]));
             let peer_layers = vec![layer(devices[1], GlmNextAttention::Mla, bits, &peer_matrices)?];
@@ -990,23 +1003,47 @@ mod tests {
                     assert!(launches()?.is_empty(), "{label} {rows} rows");
                 }
             }
-            if bits == 8 {
-                // The live twins cover the decode bucket and launch as the exact programs do, each with the step header.
-                let projection = engine.core_rank(0)?.projections.values().next().unwrap();
-                assert!(classify_trellis_live_requirements(&projection.program, ROWS).is_empty(), "{label}");
-                let header = Allocation::new(devices[0], 16, TEST)?;
+            // A live graph runs the same launches on the live twins, shares the same rotations and mix, and passes the step header last.
+            assert_eq!(engine.core_rank(0)?.live_decode_requirements(ROWS).missing, Vec::<String>::new(), "{label}");
+            assert_eq!(engine.core_rank(0)?.live_route_measured(), !native, "{label}");
+            let header = Allocation::new(devices[0], 16, TEST)?;
+            {
                 let _live = engine.enter_live_rows(0, cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(header.buffer)?);
-                fixture.record_program_launches(&library)?;
-                engine.core_linears(0, &w, layer0, &matrices, input.buffer, 8, 0, "m64", None)?;
-                let live = launches()?;
-                assert_eq!(live.iter().map(|l| l.0).collect::<String>(), expected.to_lowercase(), "{label}");
-                assert!(live.iter().all(|l| l.1.last() == Some(&(header.buffer.ptr as usize))), "{label}");
-                let mixed = Allocation::new(devices[0], 8 * K * 2, TEST)?;
-                fixture.record_program_launches(&library)?;
-                engine.core_linears(0, &w, layer0, &matrices, input.buffer, 8, 0, "m64", Some(mixed.buffer))?;
-                let mixing = launches()?;
-                assert_eq!(mixing.iter().map(|l| l.0).collect::<String>(), expected.to_lowercase().replacen('i', "m", 1), "{label}");
-                assert_eq!(mixing[0].1[3], mixed.buffer.ptr as usize, "{label}");
+                for rows in [1, 8, ROWS] {
+                    fixture.record_program_launches(&library)?;
+                    engine.core_linears(0, &w, layer0, &matrices, input.buffer, rows, 0, "m64", None)?;
+                    let live = launches()?;
+                    assert_eq!(live.iter().map(|l| l.0).collect::<String>(), expected.to_lowercase(), "{label} {rows}");
+                    assert!(live.iter().all(|l| l.1.last() == Some(&(header.buffer.ptr as usize))), "{label} {rows}");
+                    let mixed = Allocation::new(devices[0], rows * K * 2, TEST)?;
+                    fixture.record_program_launches(&library)?;
+                    engine.core_linears(0, &w, layer0, &matrices, input.buffer, rows, 0, "m64", Some(mixed.buffer))?;
+                    let mixing = launches()?;
+                    assert_eq!(mixing.iter().map(|l| l.0).collect::<String>(), expected.to_lowercase().replacen('i', "m", 1), "{label} {rows}");
+                    assert_eq!(mixing[0].1[3], mixed.buffer.ptr as usize, "{label} {rows}");
+                    assert!(mixing.iter().all(|l| l.1.last() == Some(&(header.buffer.ptr as usize))), "{label} {rows}");
+                    // Overlapping mixed buffer fails atomically with zero launches in live graphs too.
+                    let scratch = w.core.as_ref().unwrap().scratch.projection.as_ref().unwrap();
+                    let written: &[&str] = if bits == 8 { &["fused"] } else { &["partial", "accumulator"] };
+                    let rows_in = |buffer: Buffer| Buffer { bytes: rows * K * 2, ..buffer };
+                    for taken in written.iter().map(|name| scratch.buffers[name]).chain([outputs[0].buffer, layer0.core[qkv[0]].payload.buffer]) {
+                        fixture.record_program_launches(&library)?;
+                        let refused = engine.core_linears(0, &w, layer0, &matrices[..1], input.buffer, rows, 0, "m64", Some(rows_in(taken)));
+                        assert!(format!("{:#}", refused.unwrap_err()).contains("overlapping buffers"), "{label} live {rows} rows");
+                        assert!(launches()?.is_empty(), "{label} live {rows} rows");
+                    }
+                }
+            }
+            if native {
+                for live in [false, true] {
+                    let _scope = live.then(|| cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(header.buffer)).transpose()?
+                        .map(|header| engine.enter_live_rows(0, header));
+                    fixture.record_program_launches(&library)?;
+                    engine.core_linear(0, &w, layer0, "self_attn.o_proj", input.buffer, outputs[0].buffer, 8, 0, "m64", InputStep::Rotate)?;
+                    let got = launches()?;
+                    assert_eq!(got.iter().map(|l| l.0).collect::<String>(), if live { "b" } else { "B" }, "{label}");
+                    assert_eq!(got[0].1.len(), 3 + usize::from(live), "{label}");
+                }
             }
 
             // The second GPU owns the MLA layer: its matrices and its shared q_a / kv_a rotation count too.
@@ -1037,8 +1074,14 @@ mod tests {
             let entry = changed["programs"].as_array_mut().unwrap().iter_mut()
                 .find(|p| p["name"] == format!("dense_trellis_k6_{program}")).unwrap();
             entry["geometry"]["rotation"] = json!(2048);
-            let error = load(changed, 4096)?;
+            let error = load(changed.clone(), 4096)?;
             assert!(error.contains(expected), "{program}: {error}");
+            if program == "input_r4096_mix_live" {
+                let programs = library.programs()?.with_manifest_value(changed)?;
+                let k6_err = Projection::load_rotated(&programs, K, N, 1, 6, "fitq_q4k6", 4096, ROWS, TrellisDType::Bf16)
+                    .err().map_or_else(String::new, |e| format!("{e:#}"));
+                assert!(k6_err.contains(expected), "K6 {program}: {k6_err}");
+            }
         }
         Ok(())
     }
@@ -1240,7 +1283,7 @@ mod tests {
     }
 
     #[test]
-    fn trellis_live_requirement_reports_honest_non_fused_reason_instead_of_made_up_program_name() -> Result<()> {
+    fn trellis_live_requirements_name_the_twins_each_route_launches() -> Result<()> {
         use serde_json::json;
 
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -1328,25 +1371,25 @@ mod tests {
         }))?)?;
         let programs = library.programs()?.with_manifest(&manifest)?;
 
-        // K6 projection: reports honest ineligibility reason, NOT made-up dense_trellis_k6_*_live.
+        // K6 projection: the three twins of its chain.
         let k6 = Projection::load_geometry_bits(&programs, k, n, side, 6, "mcg", rows, TrellisDType::Bf16)?;
         assert_eq!(
             classify_trellis_live_requirements(&k6.program, 64),
-            vec![LiveRequirement::Ineligible("glmf_live_k6: no fused K8 *_live trellis (K6 projection)".into())]
+            ["input", "core", "output"].map(|stage| format!("dense_trellis_k6_{stage}_glmf_live_k6_live"))
         );
 
-        // Non-fused K8 projection: reports honest ineligibility reason, NOT made-up program name.
+        // Non-fused K8 projection: the same chain, never a fused program it does not have.
         let k8_unfused = Projection::load_geometry_bits(&programs, k, n + 128, side, 8, "mcg", rows, TrellisDType::Bf16)?;
         assert_eq!(
             classify_trellis_live_requirements(&k8_unfused.program, 64),
-            vec![LiveRequirement::Ineligible("glmf_live_k8_unfused: no fused K8 *_live trellis (K8 projection)".into())]
+            ["input", "core", "output"].map(|stage| format!("dense_trellis_k6_{stage}_glmf_live_k8_unfused_live"))
         );
 
         // Fused K8 projection missing *_live: reports exact missing fused *_live program name.
         let k8_missing = Projection::load_geometry_bits(&programs, k, n + 256, side, 8, "mul1", rows, TrellisDType::Bf16)?;
         assert_eq!(
             classify_trellis_live_requirements(&k8_missing.program, 64),
-            vec![LiveRequirement::Missing("dense_trellis_k6_fused_k8_missing_live".into())]
+            vec!["dense_trellis_k6_fused_k8_missing_live".to_string()]
         );
 
         // Fused K8 side=1 projection with *_live present: eligible without output_live.
@@ -1355,9 +1398,7 @@ mod tests {
         // Narrow fused_live (cap 64) requested at wide decode_rows=128 reports capacity shortfall.
         assert_eq!(
             classify_trellis_live_requirements(&k8_present.program, 128),
-            vec![LiveRequirement::Missing(
-                "dense_trellis_k6_fused_k8_present_live (capacity 64 below required bucket 128)".into()
-            )]
+            vec!["dense_trellis_k6_fused_k8_present_live (capacity 64 below required bucket 128)".to_string()]
         );
         Ok(())
     }
@@ -1517,15 +1558,7 @@ mod tests {
         };
 
         let req_of = |proj: &Projection<'_>, decode_rows: usize| -> LiveDecodeRequirements {
-            let mut ineligible = Vec::new();
-            let mut missing = Vec::new();
-            for req in classify_trellis_live_requirements(&proj.program, decode_rows) {
-                match req {
-                    LiveRequirement::Missing(m) => missing.push(m),
-                    LiveRequirement::Ineligible(i) => ineligible.push(i),
-                }
-            }
-            LiveDecodeRequirements { ineligible, missing }
+            LiveDecodeRequirements { ineligible: Vec::new(), missing: classify_trellis_live_requirements(&proj.program, decode_rows) }
         };
 
         let aligned64 = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds(64));
@@ -1594,7 +1627,7 @@ mod tests {
             let expected_out_live = format!("dense_trellis_k6_trellis_output_n{n}_bf16_live");
             assert_eq!(
                 classify_trellis_live_requirements(&tp2.program, 64),
-                vec![LiveRequirement::Missing(expected_out_live.clone())],
+                vec![expected_out_live.clone()],
                 "{book_name} tp2 must require output_live"
             );
             assert!(
@@ -1635,8 +1668,8 @@ mod tests {
         assert_eq!(
             classify_trellis_live_requirements(&tp2_neither.program, 64),
             vec![
-                LiveRequirement::Missing("dense_trellis_k6_trellis_glmf_kda_o_tp2_mul1_k8_fused_live".into()),
-                LiveRequirement::Missing(format!("dense_trellis_k6_trellis_output_n{n}_bf16_live")),
+                "dense_trellis_k6_trellis_glmf_kda_o_tp2_mul1_k8_fused_live".into(),
+                format!("dense_trellis_k6_trellis_output_n{n}_bf16_live"),
             ]
         );
 
@@ -1657,12 +1690,8 @@ mod tests {
         assert_eq!(
             classify_trellis_live_requirements(&tp2_cap64.program, 128),
             vec![
-                LiveRequirement::Missing(
-                    "dense_trellis_k6_trellis_glmf_kda_o_tp2_mul1_k8_fused_live (capacity 64 below required bucket 128)".into()
-                ),
-                LiveRequirement::Missing(format!(
-                    "dense_trellis_k6_trellis_output_n{n}_bf16_live (capacity 64 below required bucket 128)"
-                )),
+                "dense_trellis_k6_trellis_glmf_kda_o_tp2_mul1_k8_fused_live (capacity 64 below required bucket 128)".into(),
+                format!("dense_trellis_k6_trellis_output_n{n}_bf16_live (capacity 64 below required bucket 128)"),
             ]
         );
         assert!(!resolve_decode_graph_buckets(
@@ -1888,15 +1917,7 @@ mod tests {
         };
 
         let req_of = |proj: &Projection<'_>, decode_rows: usize| -> LiveDecodeRequirements {
-            let mut ineligible = Vec::new();
-            let mut missing = Vec::new();
-            for req in classify_trellis_live_requirements(&proj.program, decode_rows) {
-                match req {
-                    LiveRequirement::Missing(m) => missing.push(m),
-                    LiveRequirement::Ineligible(i) => ineligible.push(i),
-                }
-            }
-            LiveDecodeRequirements { ineligible, missing }
+            LiveDecodeRequirements { ineligible: Vec::new(), missing: classify_trellis_live_requirements(&proj.program, decode_rows) }
         };
 
         let mut add = library.bf16_f32_add()?;
@@ -1987,7 +2008,7 @@ mod tests {
         let expected_out_live = format!("dense_trellis_k6_trellis_output_n{n}_bf16_live");
         assert_eq!(
             classify_trellis_live_requirements(&tp2_no_out.program, 128),
-            vec![LiveRequirement::Missing(expected_out_live.clone())]
+            vec![expected_out_live.clone()]
         );
         assert!(!resolve_decode_graph_buckets(
             "glm5_flash", DecodeGraphBuckets::Auto, true, buckets128, || req_of(&tp2_no_out, 128), aligned128
@@ -2031,9 +2052,7 @@ mod tests {
         assert!(classify_trellis_live_requirements(&tp2_narrow.program, 64).is_empty());
         assert_eq!(
             classify_trellis_live_requirements(&tp2_narrow.program, 128),
-            vec![LiveRequirement::Missing(
-                "dense_trellis_k6_trellis_glmf_kda_o_tp2_mul1_k8_fused_live (capacity 64 below required bucket 128)".into()
-            )]
+            vec!["dense_trellis_k6_trellis_glmf_kda_o_tp2_mul1_k8_fused_live (capacity 64 below required bucket 128)".to_string()]
         );
         Ok(())
     }

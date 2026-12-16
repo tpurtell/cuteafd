@@ -857,6 +857,8 @@ impl<'a> Projection<'a> {
     /// Whether [`Self::local_from`] at `rows` has an input step of its own, which leaves the rotated rows in the scratch
     /// for [`InputStep::Reuse`]. `live`: for a launch with a step header.
     pub fn local_rotates_first(&self,rows:usize,live:bool)->bool { self.program.local_rotates_first(rows,live) }
+    /// Whether an input step at `rows` can also store the routed experts' mix ([`InputStep::RotateAndMix`]).
+    pub fn local_can_mix(&self,rows:usize,live:bool)->bool { self.program.local_can_mix(rows,live) }
     pub fn local(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         output:Buffer,stream:*mut c_void)->Result<()> {
         self.local_from(rows,input,weights,scratch,InputStep::Rotate,output,None,stream)

@@ -311,18 +311,15 @@ fn collect_layer_live_decode_requirements(
             / if layer.split { 2 } else { 1 };
         required.insert(format!("{ffn_prefix}_ffn_i{inter}_{cap}_live"));
     }
-    for (name, weight) in &layer.attention_native {
+    for weight in layer.attention_native.values() {
         if weight.layout.fp8 {
             let prefix = cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::fp8_projection_prefix(&weight.layout);
             let cap_rows = if cap == "m128" { 128 } else { 64 };
             required.insert(format!("{}_live",
                 cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::fp8_projection_name(prefix, weight.layout.shape, cap_rows)));
-        } else if name.starts_with("mlp.") {
-            // `core_linear` routes non-FP8 native weights through `DraftProjections::launch`,
-            // which has no *_live dispatcher (`ensure!(active_live_rows.is_null())`).
-            ineligible.insert("BF16 native FFN projection has no *_live dispatcher".to_string());
         } else {
-            ineligible.insert("BF16 attention projection has no *_live dispatcher".to_string());
+            let [n, k] = weight.layout.shape;
+            required.insert(format!("{}_live", cuteafd_ffi::draft_projection::ProjectionOutput::Bf16.program_name(k, n)));
         }
     }
 }
@@ -2091,6 +2088,15 @@ impl<'a> GlmfEngine<'a> {
                     ranks = self.ranks(),
                     decode_rows = self.decode_rows,
                     "decode graph buckets: auto keeps exact-row graphs for wide 2xRTX decode until measured"
+                );
+                DecodeGraphBuckets::Off
+            }
+            // Graph memory and speed are measured for K8 and FP8 cores only (#882). `on` runs the others too.
+            DecodeGraphBuckets::Auto if !self.core.iter().flatten().all(core::Rank::live_route_measured) => {
+                tracing::info!(
+                    family = "glm5_flash",
+                    "decode graph buckets: auto keeps exact-row graphs for K6 and BF16 cores until measured; \
+                     DECODE_GRAPH_BUCKETS=on runs them"
                 );
                 DecodeGraphBuckets::Off
             }
@@ -6748,7 +6754,7 @@ mod decode_extent_tests {
     }
 
     #[test]
-    fn bf16_attention_and_nvfp4_dense_reject_even_if_live_program_names_exist_in_table() -> Result<()> {
+    fn bf16_attention_needs_its_live_twin_and_nvfp4_dense_rejects_even_if_its_name_exists() -> Result<()> {
         use crate::shared::memory::{DeviceAllocation, device::{Allocation, Device}};
         use crate::shared::native_attention::NativeAttentionWeights;
         use crate::shared::placement::layers::AttentionShare;
@@ -6805,8 +6811,7 @@ mod decode_extent_tests {
         let buckets = zero_waste_row_buckets(64);
         let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds(64));
 
-        // 1. BF16 attention projection: rejected with honest dispatcher ineligibility reason
-        //    EVEN THOUGH `draft_bf16_k4096_n4096_live` exists in `programs`!
+        // 1. BF16 attention projection: eligible with its exported twin, refused by name without it.
         let bf16_alloc = DeviceAllocation::from_allocation(Allocation::new(device, 64, crate::shared::memory::TEST)?);
         let mut attn_native = BTreeMap::new();
         attn_native.insert("self_attn.q_proj".to_string(), NativeAttentionWeights {
@@ -6825,12 +6830,14 @@ mod decode_extent_tests {
             GlmNextAttention::Kda, true, false, AttentionShare::Whole, HashMap::new(), attn_native,
         );
         let req = eval(&bf16_layer);
-        assert_eq!(req.ineligible, vec!["BF16 attention projection has no *_live dispatcher"]);
-        assert!(req.missing.is_empty(), "must not ask for draft_bf16_*_live: {:?}", req.missing);
-        assert!(!resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::Auto, true, buckets, || eval(&bf16_layer), aligned)?);
-        let err = resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::On, true, buckets, || eval(&bf16_layer), aligned).unwrap_err();
-        assert!(err.to_string().contains("BF16 attention projection has no *_live dispatcher"), "{err:#}");
-        assert!(!err.to_string().contains("draft_bf16_"), "{err:#}");
+        assert!(req.ineligible.is_empty() && req.missing.is_empty(), "{req:?}");
+        let mut other = bf16_layer;
+        other.attention_native.get_mut("self_attn.q_proj").unwrap().layout.shape = [512, 4096];
+        let lacking = || eval(&other);
+        assert_eq!(lacking().missing, vec!["draft_bf16_k4096_n512_live"]);
+        assert!(!resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::Auto, true, buckets, lacking, aligned)?);
+        let err = resolve_decode_graph_buckets("glm5_flash", DecodeGraphBuckets::On, true, buckets, lacking, aligned).unwrap_err();
+        assert!(err.to_string().contains("draft_bf16_k4096_n512_live"), "{err:#}");
 
         // 2. NVFP4 dense FFN: rejected with honest dispatcher ineligibility reason
         //    EVEN THOUGH `glmf_nvfp4_dense_live` exists in `programs`!
@@ -6878,26 +6885,20 @@ mod decode_extent_tests {
         };
         let merged = evaluate_live_decode_requirements(
             &no_abi_caps,
-            std::iter::once(&bf16_layer),
+            std::iter::once(&fp8_layer),
             &programs,
             [
                 LiveDecodeRequirements {
-                    ineligible: vec![
-                        "glmf_live_k6: no fused K8 *_live trellis (K6 projection)".into(),
-                        "BF16 attention projection has no *_live dispatcher".into(),
-                    ],
+                    ineligible: vec!["second reason".into(), "first reason".into()],
                     missing: vec!["dense_trellis_k6_fused_k8_missing_live".into()],
                 },
                 LiveDecodeRequirements {
-                    ineligible: vec!["glmf_live_k6: no fused K8 *_live trellis (K6 projection)".into()],
+                    ineligible: vec!["second reason".into()],
                     missing: vec!["dense_trellis_k6_fused_k8_missing_live".into()],
                 },
             ],
         );
-        assert_eq!(merged.ineligible, vec![
-            "BF16 attention projection has no *_live dispatcher",
-            "glmf_live_k6: no fused K8 *_live trellis (K6 projection)",
-        ]);
+        assert_eq!(merged.ineligible, vec!["first reason", "second reason"]);
         assert_eq!(merged.missing, vec![
             "dense_trellis_k6_fused_k8_missing_live",
             "libcuteafd_native.so:cuteafd_router_select_live",
