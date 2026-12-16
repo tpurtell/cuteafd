@@ -24,19 +24,25 @@ impl DecodeBuckets {
         ensure!((1..=128).contains(&max_rows), "Kimi context decode row capacity");
         let programs = manifest["programs"].as_array().context("Kimi context program inventory missing")?;
         let mut thresholds = Vec::new();
-        for program in programs.iter().filter(|p| p["name"].as_str().is_some_and(|name|
-            name.starts_with("dense_trellis_") && name.contains("_trellis_"))
-            && matches!(p["geometry"]["bits"].as_u64(), Some(4 | 6 | 8))) {
-            let geometry = &program["geometry"];
+        for (name, geometry) in programs.iter().filter_map(|p| {
+            let name = p["name"].as_str()?;
+            (name.starts_with("dense_trellis_")
+                && name.contains("_trellis_")
+                && matches!(p["geometry"]["bits"].as_u64(), Some(4 | 6 | 8)))
+            .then_some((name, &p["geometry"]))
+        }) {
             let routes = geometry["decode_route_thresholds"].as_array()
-                .context("Kimi context native decode route thresholds missing")?;
+                .with_context(|| format!("Kimi context native decode route thresholds missing for {name}"))?;
             let routes = routes.iter().map(|v| -> Result<usize> {
-                usize::try_from(v.as_u64().context("Kimi context invalid native decode route threshold")?)
-                    .context("Kimi context decode route threshold overflow")
+                usize::try_from(
+                    v.as_u64()
+                        .with_context(|| format!("Kimi context invalid native decode route threshold for {name}"))?,
+                )
+                .with_context(|| format!("Kimi context decode route threshold overflow for {name}"))
             }).collect::<Result<Vec<_>>>()?;
             ensure!(routes.iter().all(|&edge| (1..64).contains(&edge))
                 && routes.windows(2).all(|pair| pair[0] < pair[1]),
-                "Kimi context native decode routes must be sorted unique edges below 64");
+                "Kimi context native decode routes for {name} must be sorted unique edges below 64");
             thresholds.extend(routes);
         }
         thresholds.sort_unstable();

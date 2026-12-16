@@ -392,6 +392,35 @@ impl<'a> ContextOwner<'a> {
 /// Bounded runtime splits; live history updates metadata, not graph selection.
 pub use cuteafd_loader_kimi_k3::families::kimi_k3::context::SPLIT_BUCKETS;
 
+/// Build-time and cross-family check: validate every `dense_trellis_*_trellis_*`
+/// K4/K6/K8 export in `manifest` against Kimi context startup's
+/// `DecodeBuckets::from_manifest_rows` contract (`decode_route_thresholds`).
+/// Returns `Ok(())` when `manifest` carries no Kimi programs (e.g., Spark or
+/// single-family non-Kimi builds).
+pub fn validate_manifest_decode_buckets(manifest: &serde_json::Value) -> Result<()> {
+    let programs = manifest["programs"].as_array()
+        .context("Kimi decode-buckets check: manifest has no programs")?;
+    let mut has_kimi = false;
+    for program in programs {
+        let name = program["name"].as_str()
+            .context("Kimi decode-buckets check: program without a name")?;
+        if name.starts_with("kimik3_") || name.starts_with("kimik31_") {
+            has_kimi = true;
+        }
+    }
+    if !has_kimi {
+        return Ok(());
+    }
+    for max_rows in [64usize, 128usize] {
+        cuteafd_loader_kimi_k3::families::kimi_k3::context::DecodeBuckets::from_manifest_rows(
+            manifest,
+            max_rows,
+        )
+        .with_context(|| format!("Kimi decode-buckets validation failed (max_rows={max_rows})"))?;
+    }
+    Ok(())
+}
+
 pub fn split_bucket(owned_pages: usize, rows: usize, sms: usize) -> Result<usize> {
     ensure!((1..=128).contains(&rows) && sms > 0, "invalid Kimi split work geometry");
     let wave = sms.div_ceil(rows * 6);
@@ -1492,6 +1521,85 @@ mod tests {
                 "{case}: load_combine_live must reject invalid/placeholder pointer list"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_manifest_decode_buckets_gates_kimi_and_skips_non_kimi() -> Result<()> {
+        let path = cuteafd_core::paths::placement_inputs_manifest()
+            .context("CuteAFD builds root unavailable")?;
+        let mut union: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
+            .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+        let ergo: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/plan/fixtures/ergo-sm120-static-trellis.json"
+        ))?;
+        let existing: std::collections::BTreeSet<String> = union["programs"].as_array().context("programs")?.iter()
+            .filter_map(|p| p["name"].as_str().map(str::to_owned)).collect();
+        let merged = union["programs"].as_array_mut().context("programs mut")?;
+        for entry in ergo["programs"].as_array().context("ergo programs")? {
+            if let Some(name) = entry["name"].as_str() {
+                if !existing.contains(name) {
+                    merged.push(entry.clone());
+                }
+            }
+        }
+
+        // Real installed union + Ergo static trellis passes.
+        validate_manifest_decode_buckets(&union)?;
+
+        // Kimi-only manifest (no dense_trellis_* programs) passes.
+        let mut kimi_only = union.clone();
+        kimi_only["programs"].as_array_mut().unwrap()
+            .retain(|p| !p["name"].as_str().unwrap_or("").starts_with("dense_trellis_"));
+        validate_manifest_decode_buckets(&kimi_only)?;
+
+        // Non-Kimi manifest (Spark or single-family non-Kimi, even with dense_trellis_k6 lacking thresholds) passes.
+        let non_kimi = serde_json::json!({
+            "programs": [
+                {"name": "ergo_exl3_grouped_4096", "geometry": {}},
+                {"name": "dense_trellis_k6_trellis_non_kimi_op", "geometry": {"bits": 6}}
+            ]
+        });
+        validate_manifest_decode_buckets(&non_kimi)?;
+
+        // Missing decode_route_thresholds on K4, K6, or K8 in a Kimi-containing manifest fails closed.
+        for (name, bits) in [
+            ("dense_trellis_k4_trellis_synthetic_k4", 4u64),
+            ("dense_trellis_k6_trellis_synthetic_k6", 6u64),
+            ("dense_trellis_k8_trellis_synthetic_k8", 8u64),
+        ] {
+            let mut bad = kimi_only.clone();
+            bad["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": name,
+                "geometry": {"bits": bits}
+            }));
+            let err = format!("{:#}", validate_manifest_decode_buckets(&bad).unwrap_err());
+            assert!(
+                err.contains(name) && err.contains("decode route thresholds missing"),
+                "expected missing-threshold error naming {name}, got: {err}"
+            );
+        }
+
+        // Malformed decode_route_thresholds on an existing K6/K8 program fails closed and names the program.
+        for (target, bad_routes) in [
+            ("dense_trellis_k6_trellis_ergo_qkv_mul1_static", serde_json::json!([16, 8])),
+            ("dense_trellis_k6_trellis_ergo_qkv_mul1_k8_static", serde_json::json!([64])),
+        ] {
+            let mut bad = union.clone();
+            let entry = bad["programs"].as_array_mut().unwrap().iter_mut()
+                .find(|p| p["name"].as_str() == Some(target))
+                .with_context(|| format!("missing fixture entry {target}"))?;
+            entry["geometry"]["decode_route_thresholds"] = bad_routes;
+            let err = format!("{:#}", validate_manifest_decode_buckets(&bad).unwrap_err());
+            assert!(
+                err.contains(target) && err.contains("sorted unique edges below 64"),
+                "expected malformed-threshold error naming {target}, got: {err}"
+            );
+        }
+
+        // Missing programs array or unnamed entry fails closed even without Kimi.
+        assert!(validate_manifest_decode_buckets(&serde_json::json!({})).is_err());
+        assert!(validate_manifest_decode_buckets(&serde_json::json!({"programs": [{"geometry": {}}]})).is_err());
         Ok(())
     }
 }
