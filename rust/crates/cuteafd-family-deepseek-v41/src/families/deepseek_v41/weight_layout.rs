@@ -128,7 +128,7 @@ mod tests {
                 replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
                 experts: vec![ExpertCost { whole: Bytes2 { resident: 0, staging: 0 },
                     half: [Bytes2 { resident: 0, staging: 0 }; 2], tp2: ranks == 2,
-                    whole_supported: true, spark_ok: true }; 40], workspace: 0,
+                    whole_supported: true, spark_ok: true }; 40], workspace: Vec::new(),
                 owners: if draft { vec![] } else { vec![admission::Owner::from_demand(&demand)] },
                 weight_arenas: if draft { vec![] } else { vec![layout.clone()] },
                 startup: vec![], allowances: vec![],

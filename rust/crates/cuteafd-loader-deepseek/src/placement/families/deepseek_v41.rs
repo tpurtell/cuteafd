@@ -73,18 +73,18 @@ impl NativeWorkspace {
         })
     }
 
-    /// One lane, matching LocalExpertWave or OwnerPair (`OwnerPair::
+    /// One lane's allocations, matching LocalExpertWave or OwnerPair (`OwnerPair::
     /// device_bytes_for` with `OwnerPolicy::native`): the TP2 owner keeps
     /// BF16 route planes on NVFP4 and FP32 token sums on MXFP4 (the shipped
     /// TP2 reducer sums routes; startup cross-checks the exact arena).
-    pub fn lane_bytes(
+    pub fn lane_requests(
         self,
         rows: u64,
         hidden: u64,
         topk: u64,
         dual: bool,
         nvfp4: bool,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<Vec<u64>> {
         use anyhow::Context;
         let columns = if dual { if nvfp4 { topk.checked_mul(2).context("V4.1 expert route extent overflow")? } else { 4 } }
             else { 2 };
@@ -92,15 +92,9 @@ impl NativeWorkspace {
             .checked_mul(hidden)
             .and_then(|n| n.checked_mul(columns))
             .context("V4.1 expert output overflow")?;
-        let owner = if dual {
-            owner_workspace(rows, hidden, topk)?
-        } else {
-            0
-        };
-        self.scratch_bytes
-            .checked_add(output)
-            .and_then(|n| n.checked_add(owner))
-            .context("V4.1 expert lane overflow")
+        let mut requests = vec![self.scratch_bytes, output];
+        if dual { requests.extend(owner_workspace(rows, hidden, topk)?); }
+        Ok(requests)
     }
 }
 
@@ -194,7 +188,7 @@ pub fn expert_inventory(
     reserve: u64,
     decode_rows: u64,
     lanes: u8,
-) -> anyhow::Result<(Vec<ExpertCost>, u64)> {
+) -> anyhow::Result<(Vec<ExpertCost>, Vec<u64>)> {
     use anyhow::{ensure, Context};
     ensure!(matches!(gpus, 1 | 2), "V4.1 supports one or two RTX owners");
     ensure!((1..=4).contains(&slots) && rows <= reserve, "V4.1 runs one to four prefill slots in the reserve");
@@ -210,10 +204,10 @@ pub fn expert_inventory(
     } else { decode_rows };
     let (experts, slot) = expert_workspace(catalog, programs, slot_capacity, reserve, gpus, sms)?;
     let (_, decode) = expert_workspace(catalog, programs, decode_capacity, decode_rows, gpus, sms)?;
-    let slots = if gpus == 1 { slots as u64 } else { 1 };
     ensure!(matches!(lanes, 1 | 2), "V4.1 runs one or two decode lanes");
-    Ok((experts, slot.checked_mul(slots).and_then(|n| n.checked_add(u64::from(lanes) * decode))
-        .context("V4.1 expert workspaces overflow")?))
+    let mut workspace = slot.repeat(if gpus == 1 { slots } else { 1 });
+    workspace.extend(decode.repeat(usize::from(lanes)));
+    Ok((experts, workspace))
 }
 
 /// Per-layer costs, and one expert workspace at `rows` (TP2: planes at `reserve`).
@@ -224,7 +218,7 @@ fn expert_workspace(
     reserve: u64,
     gpus: usize,
     sms: u32,
-) -> anyhow::Result<(Vec<ExpertCost>, u64)> {
+) -> anyhow::Result<(Vec<ExpertCost>, Vec<u64>)> {
     use anyhow::{ensure, Context};
     let shape = catalog.routed_experts();
     ensure!(
@@ -240,12 +234,12 @@ fn expert_workspace(
     let capacity = rows;
     let (stored, routed) = if catalog.exl3().is_some() {
         let owners = rtx_onboard::exl3_workspace_exact(catalog, Some(programs), capacity, gpus)?;
-        let rows = capacity * shape.hidden as u64;
-        let scratch = owners.into_iter().try_fold(0u64, |sum, (_, bytes)| sum.checked_add(bytes))
-            .context("V4.1 EXL3 expert workspace overflow")?;
+        let mut requests = owners.into_iter().map(|(_, bytes)| bytes).collect::<Vec<_>>();
         // The package's owners and FP32 sums, then one RTX's BF16 output, or the shared pair's reducer: its BF16
         // output and one FP32 staging plane, as each card replies one sum per token (`PartialLayout::Tokens`).
-        (0, scratch + if local { rows * 2 } else { owner_workspace(capacity, shape.hidden as u64, 1)? })
+        if local { requests.push(capacity * shape.hidden as u64 * 2); }
+        else { requests.extend(owner_workspace(capacity, shape.hidden as u64, 1)?); }
+        (0, requests)
     } else {
         let format = if catalog.nvfp4().is_some() {
             "nvfp4"
@@ -270,7 +264,7 @@ fn expert_workspace(
         )?;
         (
             workspace.kernel_intermediate,
-            workspace.lane_bytes(
+            workspace.lane_requests(
                 capacity,
                 shape.hidden as u64,
                 shape.topk as u64,
@@ -287,10 +281,10 @@ fn expert_workspace(
         // Shared TP2 (its sums a plane at the reserve) and the peer inputs
         // and final output planes at the reserve (WP7 `tp2_ffn::Storage`).
         let programs = owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), false)?;
+        let mut routed = routed;
+        routed.extend(shared_workspace_of(&programs, rows, reserve)?);
+        routed.extend([10240, 5280, 24, 24, 10240].map(|stride| reserve * stride));
         routed
-            .checked_add(shared_workspace_of(&programs, rows)? - rows * 10240 + reserve * 10240)
-            .and_then(|n| n.checked_add(reserve * (10240 + 5280 + 24 + 24 + 10240)))
-            .context("V4.1 FFN workspace overflow")?
     };
     let experts = (0..40)
         .map(|layer| {
@@ -317,16 +311,40 @@ fn expert_workspace(
 /// (`Exl3Tp2::workspace_bytes_for_selection`) plus the draft owner's planes around them (#887 WS5).
 pub fn exl3_draft_arenas(catalog: &cuteafd_loader_placement::OfficialV41Catalog, programs: &std::path::Path,
     rows: u64, tp2: bool) -> anyhow::Result<owners::DraftArenas> {
-    const SUMS: u64 = 5120 * 4;
     // Split experts never run the whole package, so it need not be installed; their price is the halves.
-    let own = exl3_draft_scratch(catalog, programs, rows, if tp2 { 2 } else { 1 })? + rows * SUMS;
-    Ok(owners::DraftArenas::exl3(own, tp2.then_some(own), rows))
+    let mut own = exl3_draft_scratch(catalog, programs, rows, if tp2 { 2 } else { 1 })?;
+    own.push(rows * 5120 * 4);
+    Ok(owners::DraftArenas::exl3(own.clone(), tp2.then_some(own), rows))
+}
+
+/// The drafter's request lanes, main contexts and windows with every allocation listed, from the packages beside the
+/// `programs` manifest. `rows` is the prefill unit; the drafter always runs its full native block.
+#[allow(clippy::too_many_arguments)]
+pub fn draft_runtime(catalog: &cuteafd_loader_placement::OfficialV41Catalog, native: &owners::NativePrograms,
+    programs: &std::path::Path, rows: u64, decode_rows: u64, requests: u64, lanes: u64, ranks: usize,
+    head: resident::Fp8Head, tp2: bool) -> anyhow::Result<Vec<Demand>> {
+    use anyhow::Context;
+    let width = cuteafd_core::MAX_DSPARK_PROPOSALS as u64;
+    if catalog.exl3().is_some() {
+        let arenas = exl3_draft_arenas(catalog, programs, owners::draft_capacity(requests, lanes, width)?, tp2)?;
+        return if tp2 { native.dspark_tp2_over(arenas, rows, decode_rows, requests, lanes, width, head) }
+            else { native.dspark_over(&arenas.whole, rows, decode_rows, requests, lanes, width, ranks, head) };
+    }
+    let directory = programs.parent().context("program manifest has no parent")?;
+    let manifest = |name: &str, what: &str| -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&std::fs::read(directory.join(name))
+            .with_context(|| format!("missing V4.1 {what} allocation manifest"))?)?)
+    };
+    let experts = manifest("V41_EXPERT_AOT.json", "dSpark coordinator")?;
+    if !tp2 { return native.dspark(&experts, rows, decode_rows, requests, lanes, width, ranks, head); }
+    let halves = manifest("V41_EXPERT_WORKSPACES/mxfp4_dspark_tp2.json", "TP2 dSpark")?;
+    native.dspark_tp2(&experts, &halves, rows, decode_rows, requests, lanes, width, head)
 }
 
 /// Kernel scratch of the drafter's EXL3 experts at `rows`, from their own package: its routed
 /// geometry (128 experts, top 3) and decoder tiers differ from the target's.
 fn exl3_draft_scratch(catalog: &cuteafd_loader_placement::OfficialV41Catalog, programs: &std::path::Path,
-    rows: u64, world: usize) -> anyhow::Result<u64> {
+    rows: u64, world: usize) -> anyhow::Result<Vec<u64>> {
     use anyhow::{ensure, Context};
     const FAMILY: &str = "v41_dspark";
     const TOP_K: u64 = 3;
@@ -348,30 +366,31 @@ fn exl3_draft_scratch(catalog: &cuteafd_loader_placement::OfficialV41Catalog, pr
         }
         Ok(value)
     }).collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(cuteafd_loader_placement::serving_capacity::exl3_workspace_bytes(&manifests, true,
-        cuteafd_loader_placement::serving_capacity::Exl3Epilogue::Sum)?)
+    Ok(cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests(&manifests, true,
+        cuteafd_loader_placement::serving_capacity::Exl3Epilogue::Sum)?.owners.into_iter().map(|owner| owner.bytes).collect())
 }
 
-pub fn owner_workspace(rows: u64, hidden: u64, topk: u64) -> anyhow::Result<u64> {
-    let columns = topk.checked_mul(4).and_then(|n| n.checked_add(2))
-        .ok_or_else(|| anyhow::anyhow!("V4.1 owner route extent overflow"))?;
-    rows.checked_mul(hidden)
-        .and_then(|n| n.checked_mul(columns))
-        .ok_or_else(|| anyhow::anyhow!("V4.1 owner workspace overflow"))
+/// The shared pair's reducer: one FP32 plane per reply column the peer sends, and the BF16 output.
+pub fn owner_workspace(rows: u64, hidden: u64, topk: u64) -> anyhow::Result<[u64; 2]> {
+    let plane = |bytes: u64| rows.checked_mul(hidden).and_then(|n| n.checked_mul(bytes))
+        .ok_or_else(|| anyhow::anyhow!("V4.1 owner workspace overflow"));
+    Ok([plane(topk.checked_mul(4).ok_or_else(|| anyhow::anyhow!("V4.1 owner route extent overflow"))?)?, plane(2)?])
 }
 
 /// The two TP2 FP8 projection plans keep each capacity's aligned arena, while
 /// routed experts share a maximum-sized scratch arena across capacities.
 pub fn shared_workspace(manifest: &serde_json::Value, rows: u64, sms: u32) -> anyhow::Result<u64> {
-    shared_workspace_of(&owners::NativePrograms::new(manifest, sms)?, rows)
+    Ok(shared_workspace_of(&owners::NativePrograms::new(manifest, sms)?, rows, rows)?.into_iter().sum())
 }
 
-fn shared_workspace_of(programs: &owners::NativePrograms, rows: u64) -> anyhow::Result<u64> {
-    use anyhow::Context;
-    programs.scratch(rows, 5120, 1152)?.checked_add(programs.scratch(rows, 1152, 5120)?)
-        .context("shared FFN capacity arenas overflow")?.checked_add(programs.fp8_only(5120, 1152, 16)
-            + rows * ((3 * 1152 + 5120) * 2 + 5120 * 4))
-        .context("shared FFN workspace overflow")
+/// One card's shared-expert half at `rows`, whose sums are a plane at the `reserve`.
+fn shared_workspace_of(programs: &owners::NativePrograms, rows: u64, reserve: u64) -> anyhow::Result<Vec<u64>> {
+    let mut requests = vec![programs.scratch(rows, 5120, 1152)?, programs.scratch(rows, 1152, 5120)?];
+    requests.extend([rows * 1152 * 2; 3]);
+    requests.extend([rows * 10240, rows * 10240, reserve * 10240]);
+    // An EXL3 shared expert has no `alpha` scalars.
+    requests.extend(Some(programs.fp8_only(5120, 1152, 16)).filter(|&bytes| bytes > 0));
+    Ok(requests)
 }
 
 /// Growth beyond the calibrated 48-row serving lanes. Keep verifier storage
@@ -423,6 +442,8 @@ pub struct DraftInventory {
     pub resident: u64,
     /// Request lanes, main contexts and windows on each rank (index = GPU).
     pub runtime: Vec<Demand>,
+    /// Equal weight allocations the routed experts split into on each GPU: one EXL3 arena, or one per native stage.
+    pub expert_arenas: u64,
     /// Prefix draft marks (`DRAFT_MARK_BYTES` per retained mark slot).
     pub marks: u64,
     /// `--tp2-dspark-experts`: GPU0's checkpoint expert halves; runtime is separate.
@@ -499,7 +520,7 @@ mod tests {
             config, gpus: ranks, context, pool: cuteafd_loader_placement::placement::prepare_pool(crate::plan::testing::pool_facts(&vec![total; ranks], context, pool, 512, &slopes)).unwrap(),
             prefill: PrefillShape { rows: 128, waves: 1 }, concurrency, retained_turns: turns,
             replicated, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
-            experts, workspace: 0, owners, weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(),
+            experts, workspace: Vec::new(), owners, weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(),
             draft, encoders: Vec::new(), media_cache_bytes: 0,
             resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
             operation: Operation::Serving, budgets,
@@ -521,7 +542,7 @@ mod tests {
                     pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(512, Some(4096), 512)).unwrap(), prefill: PrefillShape { rows: 128, waves: 1 },
                     concurrency: 1, retained_turns: 0, replicated: false, spark_ranks: 4,
                     onboard_minimum: 0, onboard_counts: None, experts: vec![cost(ranks); 40],
-                    workspace: 0, owners: Vec::new(), weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(),
+                    workspace: Vec::new(), owners: Vec::new(), weight_arenas: Vec::new(), startup: Vec::new(), allowances: Vec::new(),
                     draft: None, encoders: Vec::new(), media_cache_bytes: 0,
                     resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
                     operation: Operation::Serving,
@@ -582,7 +603,7 @@ mod tests {
             expert_usage: false, config: &config, gpus: 2, context: 32768, pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(32768, Some(32768), 512)).unwrap(),
             prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0,
             replicated: false, spark_ranks: 1, onboard_minimum: 0, onboard_counts: None,
-            experts: vec![cost(2); 40], workspace: 0, owners: vec![], weight_arenas: Vec::new(), startup: vec![], allowances: vec![],
+            experts: vec![cost(2); 40], workspace: Vec::new(), owners: vec![], weight_arenas: Vec::new(), startup: vec![], allowances: vec![],
             draft: None, encoders: vec![EncoderPlacement { kind: EncoderKind::Spark { rank: 0 },
                 weights: 123456, scratch: 654321, replicas: vec![], reason: "tower only".into(), shortfall: 0 }],
             media_cache_bytes: 0, resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
@@ -629,7 +650,7 @@ mod tests {
                     expert_usage: false, config: &config, gpus: ranks, context: 512, pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(512, Some(512), 512)).unwrap(),
                     prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0,
                     replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
-                    experts: vec![cost(ranks); 40], workspace: 0, owners: vec![], weight_arenas: vec![],
+                    experts: vec![cost(ranks); 40], workspace: Vec::new(), owners: vec![], weight_arenas: vec![],
                     startup: vec![], allowances: vec![], draft: None, encoders, media_cache_bytes: 0,
                     resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
                     operation: Operation::Serving,
@@ -767,9 +788,12 @@ mod tests {
                     let exact = crate::serving_capacity::deepseek_v41_cache_bytes(
                         &config, ranks, slots, physical, replicated)?;
                     for gpu in 0..ranks {
+                        // Tables and planes that grow with the pool carry their rounding; the fixed owner's is its tail.
+                        let requests = &crate::serving_capacity::deepseek_v41_cache_requests(ranks, slots, replicated)[gpu];
+                        assert_eq!(requests.iter().map(|request| request.count * request.at(physical)).sum::<u64>(), exact[gpu]);
                         assert_eq!(admitted.placement.items[gpu].iter()
                             .filter(|i| i.category == Category::Kv).map(|i| i.bytes).sum::<u64>(),
-                            exact[gpu], "ranks={ranks} replicas={replicated} slots={slots} groups={physical} gpu={gpu}");
+                            requests.iter().map(|request| request.planned(physical).unwrap()).sum::<u64>(), "ranks={ranks} replicas={replicated} slots={slots} groups={physical} gpu={gpu}");
                     }
                 }
             }
@@ -795,7 +819,7 @@ mod tests {
                     .map(|rank| rank.persistent_unit_bytes).collect::<Vec<_>>())).unwrap(),
             prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0,
             replicated: false, spark_ranks: 4, onboard_minimum: 0, onboard_counts: None,
-            experts: vec![cost(2); 40], workspace: 0, owners: Vec::new(), weight_arenas: Vec::new(), startup: Vec::new(),
+            experts: vec![cost(2); 40], workspace: Vec::new(), owners: Vec::new(), weight_arenas: Vec::new(), startup: Vec::new(),
             allowances: Vec::new(), draft: None, encoders: Vec::new(), media_cache_bytes: 0,
             resident_weight_limit: u64::MAX, spark_reply_formats: Default::default(),
             operation: Operation::Serving, budgets,
@@ -822,9 +846,9 @@ mod tests {
                 "capacity_rows":c,"core_scratch_nbytes":if c == 16 { 99999 } else { c * 7 }})))});
         let demand = NativeWorkspace::from_manifest(&manifest,"rtx_tp2", 81,5120,1152,256,6).unwrap();
         assert_eq!(demand, NativeWorkspace { scratch_bytes:99999, kernel_intermediate:1280 });
-        assert_eq!(demand.lane_bytes(81,5120,6,true,false).unwrap(),99999+81*5120*(4+26));
-        assert_eq!(demand.lane_bytes(81,5120,6,true,true).unwrap(),99999+81*5120*(12+26));
-        assert_eq!(demand.lane_bytes(81,5120,6,false,false).unwrap(),99999+81*5120*2);
+        assert_eq!(demand.lane_requests(81,5120,6,true,false).unwrap().iter().sum::<u64>(),99999+81*5120*(4+26));
+        assert_eq!(demand.lane_requests(81,5120,6,true,true).unwrap().iter().sum::<u64>(),99999+81*5120*(12+26));
+        assert_eq!(demand.lane_requests(81,5120,6,false,false).unwrap().iter().sum::<u64>(),99999+81*5120*2);
         manifest["variants"][2]["requested_rows"] = 64.into();
         manifest["variants"][2]["capacity_rows"] = 96.into();
         assert_eq!(NativeWorkspace::from_manifest(&manifest,"rtx_tp2",81,5120,1152,256,6).unwrap(), demand);
@@ -864,7 +888,7 @@ mod tests {
         let inventory = DraftInventory { resident: 6 << 30,
             runtime: vec![Demand::new(1, Category::Drafter, "dSpark request lanes", 1 << 30, Basis::Formula)],
             marks: 0, peer_half: 2 << 30, staging: [1 << 30, 1 << 29],
-            loading_experts: [4 << 30, 2 << 30], loader_peak: [0; 2], dense: None };
+            loading_experts: [4 << 30, 2 << 30], loader_peak: [0; 2], dense: None, expert_arenas: 1 };
         let free = 8 << 30;
         let base = admit(&config, 2, Vec::new(), None, vec![cost(2); 40], Onboard::Layers(4),
             None, 512, 1, 0, false, free)?;

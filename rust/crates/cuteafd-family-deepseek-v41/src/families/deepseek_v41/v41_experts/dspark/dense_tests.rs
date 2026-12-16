@@ -38,11 +38,11 @@ fn exl3_drafter_owns_what_the_planner_charges() -> Result<()> {
                     [0, 1].map(|gpu| owned[gpu] as i64 - charged[gpu] as i64)));
             };
             let one = DsparkWeights::single_inventory(&library, &catalog, context, decode_rows, requests, lanes, width)?;
-            compare("one RTX", by_card(&one), charged(programs.dspark_over(arenas.whole, rows, decode, concurrency,
+            compare("one RTX", by_card(&one), charged(programs.dspark_over(&arenas.whole, rows, decode, concurrency,
                 lanes.into(), wide, 1, Fp8Head::Exl3)?));
             let pair = |tp2| DsparkWeights::distributed_inventory(&library, &catalog, context, decode_rows, requests, lanes, width,
                 tp2, 64640, 0);
-            compare("two RTX, whole experts", by_card(&pair(false)?), charged(programs.dspark_over(arenas.whole, rows, decode,
+            compare("two RTX, whole experts", by_card(&pair(false)?), charged(programs.dspark_over(&arenas.whole, rows, decode,
                 concurrency, lanes.into(), wide, 2, Fp8Head::Exl3)?));
             let split = pair(true)?;
             compare("two RTX, split experts", by_card(&split), charged(programs.dspark_tp2_over(arenas, rows, decode, concurrency,

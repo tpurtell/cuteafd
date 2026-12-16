@@ -2562,7 +2562,7 @@ fn v41_tp3_tp6_layout_charges_packed_residency_and_bf16_rings() {
                             u64::from(report.decode_rows), report.decode_lanes).unwrap();
                         let cost = if gpus == 1 { costs[0].whole } else { costs[0].half[device.index as usize] };
                         assert_eq!(cost.resident, packed(gpus as u64));
-                        assert_eq!(local.bytes, cost.resident + cost.staging + workspace);
+                        assert_eq!(local.bytes, cost.resident + cost.staging + workspace.iter().sum::<u64>());
                     }
                     _ => {}
                 }
@@ -5848,8 +5848,16 @@ fn v41_vision_off_removes_only_the_tower_from_fixed_layout() {
     let handles = |device: &cuteafd_core::memory_layout::DeviceLayout| device.items.iter()
         .filter(|item| item.group.starts_with("cuBLAS handles:")).map(|item| item.bytes).sum::<u64>();
     assert_eq!(handles(&local.devices[0]) - handles(&off.devices[0]), 64 << 20);
-    assert_eq!(local.devices[0].used_bytes() - off.devices[0].used_bytes(),
-        local_tower + vision_b + vision_tail + (64 << 20));
+    use cuteafd_loader_placement::placement::planner::{independent_backing_slack, ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP};
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::vision_scratch_requests;
+    let group = |device: &cuteafd_core::memory_layout::DeviceLayout, names: &[&str]| device.items.iter()
+        .filter(|item| names.iter().any(|name| item.group.starts_with(name))).map(|item| item.bytes).sum::<u64>();
+    let tails = |device| group(device, &[ALLOCATION_GRANULARITY_GROUP]);
+    assert_eq!(tails(&local.devices[0]) - tails(&off.devices[0]),
+        vision_tail + independent_backing_slack(vision_scratch_requests()).unwrap());
+    let owned = |device: &cuteafd_core::memory_layout::DeviceLayout|
+        device.used_bytes() - group(device, &[ALLOCATION_GRANULARITY_GROUP, SUB_MIB_POOL_GROUP]);
+    assert_eq!(owned(&local.devices[0]) - owned(&off.devices[0]), local_tower + vision_b + (64 << 20));
     assert_eq!(auto.pool_tokens, off.pool_tokens);
     assert_eq!(local.pool_tokens, off.pool_tokens);
     use cuteafd_core::memory_layout::Category;

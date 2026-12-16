@@ -420,7 +420,8 @@ impl<'a> OwnerReduce<'a> {
             "invalid owner reduction capacity"
         );
         Ok(usize::try_from(cuteafd_loader_deepseek::placement::families::deepseek_v41::owner_workspace(
-            capacity as u64, geometry.hidden as u64, Self::staged_planes(geometry, widest)? as u64)?)?)
+            capacity as u64, geometry.hidden as u64, Self::staged_planes(geometry, widest)? as u64)?
+            .iter().sum::<u64>())?)
     }
 
     pub(super) fn allocation_sizes(capacity: u32, geometry: cuteafd_core::ExpertGeometry,

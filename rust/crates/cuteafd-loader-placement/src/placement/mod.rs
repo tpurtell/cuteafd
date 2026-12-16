@@ -467,12 +467,21 @@ pub struct Demand {
     pub resident_weights: ResidentWeights,
     pub basis: Basis,
     pub lifetime: ItemLifetime,
+    /// The driver requests behind `bytes` where the family lists them ([`Demand::listed`]); empty otherwise.
+    pub requests: Vec<u64>,
 }
 
 impl Demand {
     pub fn new(gpu: u8, category: Category, group: impl Into<String>, bytes: u64, basis: Basis) -> Self {
         Self { gpu, category, group: group.into(), bytes, resident_weights: ResidentWeights::default(),
-            basis, lifetime: ItemLifetime::ReadyResident }
+            basis, lifetime: ItemLifetime::ReadyResident, requests: Vec::new() }
+    }
+
+    /// A demand whose every device allocation is known: it owns their sum, and each rounds on its own.
+    /// Empty planes (an owner the selected kernel does not allocate) are no request.
+    pub fn listed(gpu: u8, category: Category, group: impl Into<String>, mut requests: Vec<u64>, basis: Basis) -> Self {
+        requests.retain(|&bytes| bytes > 0);
+        Self { bytes: requests.iter().sum(), requests, ..Self::new(gpu, category, group, 0, basis) }
     }
 
     pub fn with_resident_weights(self, resident_weights: ResidentWeights) -> Self {

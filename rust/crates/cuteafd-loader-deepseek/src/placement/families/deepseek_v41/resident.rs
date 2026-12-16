@@ -670,9 +670,12 @@ mod tests {
 }
 
 /// Exact resident scratch owned by the V4.1 9216-patch tower, excluding weights.
-pub fn vision_scratch_bytes() -> u64 {
+pub fn vision_scratch_bytes() -> u64 { vision_scratch_requests().into_iter().sum() }
+
+/// The tower's buffers (`VisionRuntime::buffer_sizes`) and its BLAS workspace.
+pub fn vision_scratch_requests() -> Vec<u64> {
     let n = 9216u64;
-    n*588*2 + n*2048*6 + n*6144 + n*5632*2 + n*2816*2
-        + (n*3072).max(1024*5120)*4 + n*16*128*4 + n*16*128*2
-        + 1024*9216*2 + 3*1024*5120*2 + 16*4 + 4*1024*1024
+    vec![n*588*2, n*2048, n*2048, n*6144, n*2048, n*2048, n*2048, n*2048, n*5632*2, n*2816*2,
+        (n*3072).max(1024*5120)*4, n*16*128*4, n*16*128*2, 1024*9216*2, 1024*5120*2, 1024*5120*2, 1024*5120*2, 16*4,
+        4*1024*1024]
 }

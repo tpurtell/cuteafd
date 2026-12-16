@@ -6,8 +6,8 @@ use cuteafd_loader_placement::placement::planner::{independent_request, independ
     SM120_ALLOCATION_GRANULARITY_BYTES};
 use crate::families::deepseek_v41::{
     v41_backbone_cache::{BackboneCache, CachePlacement},
-    v41_compressor::{PAGE_ROWS, DMABUF_PLANE_ROW_BYTES},
 };
+use cuteafd_loader_deepseek::serving_capacity::deepseek_v41_cache_requests;
 
 use cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::MeasuredOccupancy;
 use cuteafd_loader_placement::placement::planner::Refusal;
@@ -47,34 +47,25 @@ pub(super) fn requests(ranks: usize, slots: usize, groups: usize, replicated: bo
     } else {
         BackboneCache::distributed_device_bytes_for(map, slots, pages, dmabuf)?.to_vec()
     };
-    let mut requests = vec![Vec::<u64>::new(); ranks];
-    for (rank, list) in requests.iter_mut().enumerate() {
-        for layer in 0..40 {
-            if ranks == 1 || replicated || map.attention(layer)? == rank {
-                list.extend([slots * 128 * 512, slots * 128 * 16, slots * 8].map(|n| n as u64));
+    deepseek_v41_cache_requests(ranks, slots as u64, replicated).into_iter().zip(expected).enumerate()
+        .map(|(rank, (requests, expected))| {
+            let mut list = Vec::new();
+            for request in requests {
+                let bytes = request.at(groups as u64);
+                let bytes = if request.exported && dmabuf { crate::shared::memory::dmabuf_raw_bytes(bytes as usize)? as u64 }
+                    else { bytes };
+                list.extend(vec![bytes; request.count as usize]);
             }
-        }
-        for (i, (owner, n)) in map.sources().into_iter().zip(pages).enumerate() {
-            let local = ranks == 1 || owner == rank;
-            if !local && !replicated { continue; }
-            list.extend([(slots * 8) as u64, (slots * n.min(4096) * 4) as u64]);
-            // A peer replica has KV only. No index, carry or export pad.
-            for stride in DMABUF_PLANE_ROW_BYTES.into_iter().skip(if local { 0 } else { 2 }) {
-                let bytes = n * PAGE_ROWS * stride;
-                list.push(if local && dmabuf { crate::shared::memory::dmabuf_raw_bytes(bytes)? } else { bytes } as u64);
-            }
-            if local && i < 3 { list.extend([(slots * 2048) as u64; 2]); }
-        }
-        ensure!(list.iter().sum::<u64>() == expected[rank] as u64, "V4.1 cache request drift on rank {rank}");
-    }
-    Ok(requests)
+            ensure!(list.iter().sum::<u64>() == expected as u64, "V4.1 cache request drift on rank {rank}");
+            Ok(list)
+        }).collect()
 }
 
-/// Keep the arena tails already in the plan. Replace the old pooled-small
-/// tail with a single tail over the combined live and pending requests.
-pub(super) fn additional(live: Granularity, arenas: u64, pending: &[u64]) -> Result<u64> {
+/// Backing the live and pending requests need beyond the `planned` tails. A planned tail whose allocation is not live
+/// (a transient of the load) stays charged and takes nothing from the others.
+pub(super) fn additional(live: Granularity, planned: u64, pending: &[u64]) -> Result<u64> {
     let independent = (live.tail as u64).checked_sub(live.pooled_small_tail() as u64)
-        .and_then(|n| n.checked_sub(arenas)).context("V4.1 arena tails exceed independent live backing")?;
+        .context("V4.1 pooled tail exceeds the live backing")?.saturating_sub(planned);
     let small = pending.iter().filter(|&&n| !independent_request(n))
         .try_fold(live.small_bytes as u64, |sum, &n| sum.checked_add(n)).context("V4.1 pooled bytes")?;
     let rounded = small.checked_next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES)
@@ -104,7 +95,7 @@ mod tests {
         }
         assert!(requests(1, 16, 4519, true, false).is_err());
         assert!(requests(2, 16, 0, false, false).is_err());
-        assert!(additional(Granularity::default(), 1, &[]).is_err());
+        assert_eq!(additional(Granularity::default(), 1, &[])?, 0);
         Ok(())
     }
 

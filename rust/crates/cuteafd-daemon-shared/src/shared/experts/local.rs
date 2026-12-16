@@ -154,13 +154,15 @@ impl<'a> LocalExpertWave<'a> {
                 scratch_bytes: arena as u64,
                 kernel_intermediate: 0,
             }
-            .lane_bytes(
+            .lane_requests(
                 capacity as u64,
                 geometry.hidden as u64,
                 geometry.topk as u64,
                 false,
                 nvfp4,
-            )?,
+            )?
+            .iter()
+            .sum::<u64>(),
         )?)
     }
     pub fn new(

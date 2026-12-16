@@ -93,9 +93,9 @@ impl<'w,'a> RoutedWave<'w,'a> {
         use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::DraftArenas;
         ensure!(matches!(cards,1|2),"draft EXL3 experts run on one or two cards");
         let workspace=Exl3Experts::workspace(package,capacity)? as u64;
-        let arenas=DraftArenas::exl3(workspace,(cards==2).then_some(workspace),u64::from(capacity));
-        let bytes=if cards==2 {arenas.halves} else {[0,arenas.whole]};
-        Ok([usize::try_from(bytes[0])?,usize::try_from(bytes[1])?])
+        let arenas=DraftArenas::exl3(vec![workspace],(cards==2).then(||vec![workspace]),u64::from(capacity));
+        let [peer,root]=if cards==2 {arenas.halves} else {[Vec::new(),arenas.whole]};
+        Ok([usize::try_from(peer.iter().sum::<u64>())?,usize::try_from(root.iter().sum::<u64>())?])
     }
     pub fn new(owner:&'w DsparkWeights<'a>,weights:[Rc<Weights<'a>>;2],stage:usize,capacity:u32)->Result<Self> {
         ensure!(stage<3 && owner.library.cuda_get_device()?==1,"draft TP2 transformer must reside on RTX1");

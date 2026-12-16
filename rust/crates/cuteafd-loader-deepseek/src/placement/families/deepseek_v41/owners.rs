@@ -14,16 +14,21 @@ const VOCAB: u64 = 129280;
 /// Sealed WIP artifacts sit beside the library; installed images keep their
 /// manifests in share/, including when the library is a host-ISA variant.
 pub fn native_manifest(library: &std::path::Path, name: &str) -> Result<Value> {
+    let path = native_manifest_path(library, name)?;
+    serde_json::from_slice(&std::fs::read(&path)
+        .with_context(|| format!("reading V4.1 native manifest {}", path.display()))?)
+        .with_context(|| format!("parsing V4.1 native manifest {}", path.display()))
+}
+
+/// Where [`native_manifest`] finds `name`.
+pub fn native_manifest_path(library: &std::path::Path, name: &str) -> Result<std::path::PathBuf> {
     let directory = library.parent().context("V4.1 native library has no parent")?;
     let candidates = [Some(directory.join(name)),
         directory.parent().map(|root| root.join("share").join(name)),
         directory.parent().and_then(std::path::Path::parent)
             .map(|root| root.join("share").join(name))];
-    let path = candidates.into_iter().flatten().find(|path| path.is_file())
-        .with_context(|| format!("missing V4.1 native manifest {name} beside the library or in its image share directory"))?;
-    serde_json::from_slice(&std::fs::read(&path)
-        .with_context(|| format!("reading V4.1 native manifest {}", path.display()))?)
-        .with_context(|| format!("parsing V4.1 native manifest {}", path.display()))
+    candidates.into_iter().flatten().find(|path| path.is_file())
+        .with_context(|| format!("missing V4.1 native manifest {name} beside the library or in its image share directory"))
 }
 
 const COMPRESSOR_WORKSPACE: u64 = 4 << 20;
@@ -42,8 +47,19 @@ pub fn packed_suffix_rows(unit: u64, concurrency: u64) -> u64 {
 /// startup. Prompts mid-encoder (several interleave under the decode share)
 /// each hold one; a request slot holds at most one prompt.
 pub fn encoder_suffix_bytes(unit: u64, concurrency: u64) -> u64 {
-    (packed_suffix_rows(unit, concurrency) + concurrency * ENCODER_SUFFIX_ROWS) * ENCODER_SUFFIX_ROW_BYTES
+    encoder_suffix_requests(unit, concurrency).into_iter().sum()
 }
+/// [`encoder_suffix_bytes`] as the residual and scale buffers of the packed arena and of every prompt.
+fn encoder_suffix_requests(unit: u64, concurrency: u64) -> Vec<u64> {
+    std::iter::once(packed_suffix_rows(unit, concurrency)).chain((0..concurrency).map(|_| ENCODER_SUFFIX_ROWS))
+        .flat_map(|rows| [rows * 40960, rows * 16]).collect()
+}
+
+/// Row strides of the target embedding's buffers, and of one Engram upload region.
+const EMBEDDING: [u64; 5] = [4, 40960, 16, 10240, 4];
+const ENGRAM_ROWS: [u64; 4] = [24 * 256, 24 * 8, 24 * 512, 1];
+const _: () = assert!(ENGRAM_ROWS[0] + ENGRAM_ROWS[1] + ENGRAM_ROWS[2] + ENGRAM_ROWS[3]
+    == cuteafd_loader_placement::ENGRAM_DEVICE_ROW_BYTES as u64);
 
 /// Rows of a decode lane's private owners: the compiled cover of the widest
 /// decode/verify step (`V41_VERIFY_ROWS`).
@@ -54,20 +70,24 @@ const _: () = assert!(cuteafd_core::V41_VERIFY_ROWS as u64 == DECODE_LANE_ROWS);
 /// 0..20 on GPU0, 20..40 on GPU1).
 fn v41_attention_gpu(layer: usize) -> usize { usize::from(layer >= 20) }
 
+/// `rows` of each plane in `strides`, every plane its own allocation.
+fn planes(rows: u64, strides: &[u64]) -> impl Iterator<Item = u64> + '_ { strides.iter().map(move |stride| rows * stride) }
+
 /// Full-head sparse attention storage (64 heads) for units of `unit` rows,
 /// with batched decode split scratch sized to `unit.min(decode_rows)`.
-fn sparse64(unit: u64, decode_rows: u64) -> u64 {
-    let batch = unit.min(decode_rows);
-    2 * unit * 64 * 1024 + batch * 10 * 64 * 514 * 4 / 64 * 64 + batch * 120 + unit * 8 + unit * 80
+pub fn sparse64(unit: u64, decode_rows: u64) -> Vec<u64> {
+    planes(unit, &[64 * 1024, 64 * 1024, 8, 80])
+        .chain(planes(unit.min(decode_rows), &[10 * 64 * 514 * 4, 120])).collect()
 }
 
-/// Index selection's unit scratch (`IndexSelectionWave::sizes`).
-fn index_selection(unit: u64) -> Result<u64> {
+/// Source index selection (`IndexSelectionWave::sizes`): every buffer holds `unit` rows, the selected ids and
+/// candidate blocks `reserve` rows.
+fn index_selection(reserve: u64, unit: u64) -> Vec<u64> {
     const WIDTH: u64 = 16384;
     const BLOCKS: u64 = WIDTH / 8;
     let topk = |candidates: u64, k: u64| candidates.div_ceil(2 * k) * k * 8 * 2;
-    Ok(unit * (48 + 8 + 8 + WIDTH * 8 + WIDTH * 4 + BLOCKS * 4 + BLOCKS * 8 + 4096
-        + topk(WIDTH, 512) + 2048 + 16384 + topk(BLOCKS, 2048) + 8192))
+    planes(unit, &[48, 8, 8, WIDTH * 8, WIDTH * 4, BLOCKS * 4, BLOCKS * 8, 4096, topk(WIDTH, 512), 16384,
+        topk(BLOCKS, 2048)]).chain(planes(reserve, &[2048, 8192])).collect()
 }
 
 /// Source and follower index-selection owners. Selected IDs survive later
@@ -76,9 +96,9 @@ fn index_selection(unit: u64) -> Result<u64> {
 pub fn index_selection_storage_bytes(reserve: u64, unit: u64) -> Result<[u64; 2]> {
     ensure!((1..=4096).contains(&unit) && unit <= reserve && reserve <= 8256,
         "invalid V4.1 index selection geometry");
-    Ok([index_selection(unit)? + (reserve - unit) * (2048 + 8192),
-        reserve * 2048 + unit * 8192])
+    Ok([index_selection(reserve, unit).into_iter().sum(), index_follower(reserve, unit).into_iter().sum()])
 }
+fn index_follower(reserve: u64, unit: u64) -> [u64; 2] { [reserve * 2048, unit * 8192] }
 
 /// Single-RTX cache execution retains a per-layer descriptor/destination table.
 /// Placed two-RTX producers use their own publication storage instead.
@@ -87,11 +107,15 @@ pub fn window_batch_bytes(rows: u64) -> Result<u64> {
     Ok(40 * (64 + rows * 8 + cuteafd_core::V41_MAX_REQUESTS as u64 * 16))
 }
 
-/// Coordinator-owned Spark wave planes. Pinned intake belongs to its own domain.
-pub fn transport_bytes(rows: u64, ranks: usize) -> Result<u64> {
+/// Coordinator-owned Spark wave planes: each rank's intake and the wave's reduce output.
+/// Pinned intake belongs to its own domain.
+pub fn transport_bytes(rows: u64, ranks: usize) -> Result<u64> { Ok(transport_requests(rows, ranks)?.into_iter().sum()) }
+fn transport_requests(rows: u64, ranks: usize) -> Result<Vec<u64>> {
     ensure!((1..=4096).contains(&rows) && (1..=cuteafd_core::MAX_SPARK_WORLD).contains(&ranks),
         "invalid V4.1 transport geometry");
-    Ok(cuteafd_loader_placement::serving_capacity::spark_intake_bytes(1, ranks as u64, rows, 5120) + rows * 2 * 5120 * 2)
+    let mut requests = cuteafd_loader_placement::serving_capacity::spark_intake_requests(1, ranks as u64, rows, 5120);
+    requests.push(rows * 5120 * 2);
+    Ok(requests)
 }
 
 /// Every Spark transport (PLAN "Prefill contract"): each of the `lanes`
@@ -100,15 +124,19 @@ pub fn transport_bytes(rows: u64, ranks: usize) -> Result<u64> {
 /// unit `rows` (slot 0's FFN owner also holds the link), and the one prefill
 /// link's intake: every rank's partial-sum plane over its `slots` return slots.
 /// Without Sparks (`ranks` 0) nothing is linked and only the waves' outputs remain.
-pub fn transports_bytes(decode_rows: u64, lanes: u64, rows: u64, ranks: usize, slots: usize,
-    format: cuteafd_core::SparkReplyFormat) -> Result<u64> {
+pub fn transports(decode_rows: u64, lanes: u64, rows: u64, ranks: usize, slots: usize,
+    format: cuteafd_core::SparkReplyFormat) -> Result<Vec<u64>> {
     ensure!((1..=4).contains(&slots), "invalid V4.1 prefill slots");
     ensure!((1..=2).contains(&lanes), "invalid V4.1 decode lanes");
     ensure!((1..=4096).contains(&decode_rows) && (1..=4096).contains(&rows), "invalid V4.1 transport rows");
-    let outputs = slots as u64 * rows * 5120 * 2;
-    if ranks == 0 { return Ok(lanes * decode_rows * 5120 * 2 + outputs); }
-    let lanes = lanes * transport_bytes(decode_rows, ranks)?;
-    Ok(lanes + outputs + cuteafd_loader_placement::serving_capacity::prefill_return_bytes_with_format(slots as u64, rows, ranks as u64, 5120, format)?)
+    let mut requests = vec![rows * 5120 * 2; slots];
+    for _ in 0..lanes {
+        if ranks == 0 { requests.push(decode_rows * 5120 * 2); }
+        else { requests.extend(transport_requests(decode_rows, ranks)?); }
+    }
+    requests.extend(cuteafd_loader_placement::serving_capacity::prefill_return_requests_with_format(
+        slots as u64, rows, ranks as u64, 5120, format)?);
+    Ok(requests)
 }
 
 /// Single-RTX vocabulary packing peak above the pre-weight sample. The whole
@@ -133,7 +161,7 @@ pub fn packed_head_load_owners(layouts: &[cuteafd_loader_placement::serving_capa
     let bytes = super::weight_layout::TargetLayout::vocabulary_transient_bytes(Fp8Head::Packed, heads.len())? as u64;
     Ok(heads.iter().enumerate()
         .map(|(rank, _)| super::admission::Owner::charged(rank as u8, Category::Staging,
-            "vocabulary BF16 push source", bytes)
+            "vocabulary BF16 push source", bytes).split(1)
             .with_lifetime(Lifetime { first: Phase::Load, last: Phase::Load })).collect())
 }
 
@@ -165,11 +193,11 @@ pub fn is_arena_weight(item: &cuteafd_core::memory_layout::Item) -> bool {
 
 /// Serving lanes allocated after the dual-RTX draft loader drains. Setup is
 /// admission slack, not an allocation live at ready; transports are resident.
-pub fn deferred_owners(ranks: usize, transport: u64) -> Result<Vec<Demand>> {
+pub fn deferred_owners(ranks: usize, transport: Vec<u64>) -> Result<Vec<Demand>> {
     ensure!(matches!(ranks, 1 | 2), "invalid V4.1 coordinator ranks");
     let mut demands = Vec::new();
-    if transport > 0 {
-        demands.push(Demand::new((ranks - 1) as u8, Category::Transport,
+    if !transport.is_empty() {
+        demands.push(Demand::listed((ranks - 1) as u8, Category::Transport,
             "target/prefill transports", transport, Basis::Formula));
     }
     if ranks == 2 {
@@ -192,7 +220,7 @@ pub struct TargetOwners {
 
 impl TargetOwners {
     pub fn new(weights: Vec<Demand>, target: Vec<Demand>, ranks: usize,
-        transport: u64, snapshot_slots: u64) -> Result<Self> {
+        transport: Vec<u64>, snapshot_slots: u64) -> Result<Self> {
         ensure!(matches!(ranks, 1 | 2), "invalid V4.1 coordinator ranks");
         let mut fixed = weights;
         fixed.extend(target);
@@ -201,8 +229,8 @@ impl TargetOwners {
         let mut before_draft = fixed.clone();
         let deferred = deferred_owners(ranks, transport)?;
         let snapshots = super::resident::prefix_arena_bytes(snapshot_slots, false, ranks)?
-            .into_iter().enumerate().map(|(gpu, bytes)| Demand::new(gpu as u8,
-                Category::Prefix, "target snapshot arenas", bytes, Basis::Formula))
+            .into_iter().enumerate().map(|(gpu, bytes)| Demand::listed(gpu as u8,
+                Category::Prefix, "target snapshot arenas", vec![bytes], Basis::Formula))
             .collect::<Vec<_>>();
         if ranks == 1 { before_draft.extend(deferred.iter().cloned()); }
         else { before_draft.extend(snapshots.iter().cloned()); }
@@ -309,8 +337,9 @@ impl<'a> NativePrograms<'a> {
 
     /// Planes around the eight EXL3 groups of `wo_a` (`v41_trellis_core::WO_A_SLICE_STAGING_ROW_BYTES`): the rotated
     /// BF16 rows, which the FP8 kernel rotates itself, then one group's gathered input and its output.
-    fn grouped_output_staging(&self, rows: u64) -> u64 {
-        if self.trellis.contains_key(&(32768, 8192)) { rows * (32768 + 4096 + 1024) * 2 } else { 0 }
+    fn grouped_output_staging(&self, rows: u64) -> Vec<u64> {
+        if self.trellis.contains_key(&(32768, 8192)) { planes(rows, &[32768 * 2, 4096 * 2, 1024 * 2]).collect() }
+        else { Vec::new() }
     }
 
     /// `bytes` that only the FP8 kernel of the `k` x `n` matrix owns (its `alpha` scalar); an EXL3 one allocates none.
@@ -344,9 +373,47 @@ impl<'a> NativePrograms<'a> {
         Ok(())
     }
 
-    fn shared_ffn(&self, rows: u64) -> Result<u64> {
-        Ok(self.scratch(rows, 5120, 2304)? + self.scratch(rows, 2304, 5120)?
-            + rows * 2304 * 6 + self.fp8_only(5120, 2304, 4))
+    fn shared_ffn(&self, rows: u64) -> Result<Vec<u64>> {
+        let mut requests = vec![self.scratch(rows, 5120, 2304)?, self.scratch(rows, 2304, 5120)?,
+            self.fp8_only(5120, 2304, 4)];
+        requests.extend([rows * 2304 * 2; 3]);
+        Ok(requests)
+    }
+
+    /// Attention query: both up projections and the planes around them. `first` is the scratch of `wq_a`.
+    fn attention_query(&self, rows: u64, first: u64) -> Result<Vec<u64>> {
+        let mut requests = vec![self.fp8_only(5120, 1280, 4), first, self.scratch(rows, 1280, 32768)?];
+        requests.extend(planes(rows, &[10240, 2560, 2560, 65536, 8, 256]));
+        Ok(requests)
+    }
+
+    /// Attention output: scratch at the `unit`, planes at the `reserve`.
+    fn attention_output(&self, reserve: u64, unit: u64) -> Result<Vec<u64>> {
+        let mut requests = vec![self.fp8_only(32768, 8192, 4), self.scratch(unit, 32768, 8192)?,
+            self.scratch(unit, 8192, 5120)?];
+        requests.extend(self.grouped_output_staging(unit));
+        requests.extend(planes(reserve, &[65536, 16384, 10240, 8, 256]));
+        Ok(requests)
+    }
+
+    /// One compressor over `sources`, each naming whether it compresses row pairs (2, 8 and 14) or single
+    /// rows (20): its workspace and unit planes, then each source's records at the `reserve` and its carry.
+    fn compressor(&self, reserve: u64, unit: u64, sources: &[bool]) -> Vec<u64> {
+        if sources.is_empty() { return Vec::new(); }
+        let mut requests = vec![COMPRESSOR_WORKSPACE];
+        requests.extend(planes(unit, &[10240, 8, 256, 256, 256, 1024]));
+        if sources.contains(&true) { requests.push(unit * 8); }
+        for &paired in sources {
+            requests.extend(planes(reserve, &[256, 32, 64, 4, 8]));
+            requests.extend(planes(unit, if paired { &[2048, 2048] } else { &[1024] }));
+        }
+        requests
+    }
+
+    fn index_query(&self, rows: u64) -> Result<Vec<u64>> {
+        let mut requests = vec![COMPRESSOR_WORKSPACE, self.scratch(rows, 1280, 4096)?, self.fp8_only(1280, 4096, 4)];
+        requests.extend(planes(rows, &[2560, 10240, 8, 256, 8192, 64, 2048, 128, 64]));
+        Ok(requests)
     }
 
     fn projection(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
@@ -359,10 +426,12 @@ impl<'a> NativePrograms<'a> {
             self.scratch(rows, k, n)? as usize, false)?.bytes() as u64)
     }
 
-    fn main_context(&self, rows: u64) -> Result<u64> {
-        Ok(self.projection(rows, 15360, 5120)? + 3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES as u64
-            + rows * (10240 + 256 + 8 + 3 * 1024)
-            + 3 * self.external_projection(rows, 5120, 512)?)
+    fn main_context(&self, rows: u64) -> Result<Vec<u64>> {
+        let mut requests = vec![self.projection(rows, 15360, 5120)?];
+        requests.extend([cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES as u64; 3]);
+        requests.extend(planes(rows, &[10240, 256, 8, 1024, 1024, 1024]));
+        requests.extend([self.external_projection(rows, 5120, 512)?; 3]);
+        Ok(requests)
     }
 
     /// The vocabulary GEMVs' split-K over 128-wide K blocks (gemv_tiles.cuh).
@@ -416,56 +485,52 @@ impl<'a> NativePrograms<'a> {
         let (r, u) = (reserve, unit);
         let mut out = Vec::new();
         for rank in 0..ranks {
-            let add = |out: &mut Vec<Demand>, group: &str, bytes| out.push(Demand::new(
-                rank as u8, Category::Workspace, format!("prefill slots {group}"), bytes, Basis::Formula));
+            let add = |out: &mut Vec<Demand>, group: &str, requests| out.push(Demand::listed(
+                rank as u8, Category::Workspace, format!("prefill slots {group}"), requests, Basis::Formula));
             let placed = ranks == 2;
             // LaneStorage (WP7): HC boundaries, query, output, shared, sparse, router.
-            let query = self.fp8_only(5120, 1280, 4) + u * 81160 + self.scratch(u, 5120, 1280)? + self.scratch(u, 1280, 32768)?;
-            let output = self.fp8_only(32768, 8192, 4) + r * 92424 + self.scratch(u, 32768, 8192)? + self.scratch(u, 8192, 5120)?
-                + self.grouped_output_staging(u);
-            let shared = if placed { 0 } else { self.shared_ffn(u)? + r * 20480 };
-            let sparse = sparse64(u, decode_rows);
-            add(&mut out, "lane", 2 * crate::serving_capacity::v41_workspace::hc(r as usize)?.bytes() as u64
-                + query + output + shared + sparse + r * 17105);
+            let mut lane = vec![crate::serving_capacity::v41_workspace::hc(r as usize)?.bytes() as u64; 2];
+            lane.extend(self.attention_query(u, self.scratch(u, 5120, 1280)?)?);
+            lane.extend(self.attention_output(r, u)?);
+            if !placed { lane.extend(self.shared_ffn(u)?); lane.extend([r * 10240; 2]); }
+            lane.extend(sparse64(u, decode_rows));
+            lane.push(r * 17105);
+            add(&mut out, "lane", lane);
             // Cache producers: window storage and the source compressor storage(s).
             let windows = if placed { (0..40).filter(|&l| v41_attention_gpu(l) == rank).count() as u64 } else { 40 };
             let window = if windows == 0 { 0 } else {
                 crate::serving_capacity::v41_workspace::window(r as usize, u as usize,
                     &(0..windows as usize).collect::<Vec<_>>(), self.scratch(u, 5120, 512)? as usize)?.bytes() as u64
             };
-            let sources: Vec<u64> = [2u64, 8, 14, 20].into_iter()
-                .filter(|&l| !placed || v41_attention_gpu(l as usize) == rank).collect();
             // Compression ratio two at sources 2, 8 and 14; one at 20.
-            let paired = |l: u64| matches!(l, 2 | 8 | 14);
-            let compressor = if sources.is_empty() { 0 } else {
-                COMPRESSOR_WORKSPACE + u * (10240 + 8 + 256 + 256 + 256 + 1024
-                    + if sources.iter().any(|&l| paired(l)) { 8 } else { 0 })
-                    + sources.iter().map(|&l| r * (288 + 64 + 4 + 8)
-                        + u * if paired(l) { 2048 + 2048 } else { 1024 }).sum::<u64>()
-            };
-            add(&mut out, "cache producers", window + compressor
-                + if window_batch { slots as u64 * window_batch_bytes(u)? } else { 0 });
+            let sources = [2usize, 8, 14, 20].into_iter()
+                .filter(|&l| !placed || v41_attention_gpu(l) == rank).map(|l| l != 20).collect::<Vec<_>>();
+            let mut producers = vec![window];
+            producers.extend(self.compressor(r, u, &sources));
+            if window_batch { producers.extend(vec![window_batch_bytes(u)?; slots]); }
+            add(&mut out, "cache producers", producers);
             // Index lane (query, source selection, reindex follower on source 20's GPU).
             let owns_index = !placed || [2usize, 8, 14, 20, 24, 28, 32, 36].iter().any(|&l| v41_attention_gpu(l) == rank);
             if owns_index {
-                let index_query = COMPRESSOR_WORKSPACE + self.scratch(u, 1280, 4096)? + self.fp8_only(1280, 4096, 4) + u * 23560;
-                let [selection, retained_follower] = index_selection_storage_bytes(r, u)?;
-                let follower = if !placed || v41_attention_gpu(20) == rank { retained_follower } else { 0 };
-                add(&mut out, "index", index_query + selection + follower);
+                let mut index = self.index_query(u)?;
+                index.extend(index_selection(r, u));
+                if !placed || v41_attention_gpu(20) == rank { index.extend(index_follower(r, u)); }
+                add(&mut out, "index", index);
             }
             if !placed || rank == 0 {
-                add(&mut out, "encoder suffix", encoder_suffix_bytes(unit, concurrency));
-                add(&mut out, "embedding", u * (4 + 40960 + 16 + 10240 + 4));
+                add(&mut out, "encoder suffix", encoder_suffix_requests(unit, concurrency));
+                add(&mut out, "embedding", planes(u, &EMBEDDING).collect());
             }
             // Engram: reserve row planes on each gate GPU (layers 1, 14), gates' scratch at the unit.
-            let gates = [1usize, 14].iter().filter(|&&l| !placed || v41_attention_gpu(l) == rank).count() as u64;
+            let gates = [1usize, 14].iter().filter(|&&l| !placed || v41_attention_gpu(l) == rank).count();
             if gates > 0 {
-                add(&mut out, "engram rows", r * cuteafd_loader_placement::ENGRAM_DEVICE_ROW_BYTES as u64);
-                add(&mut out, "engram gates", gates * crate::serving_capacity::v41_workspace::engram(
-                    u as usize, self.scratch(u, 6144, 25600)? as usize)?.bytes() as u64);
+                add(&mut out, "engram rows", planes(r, &ENGRAM_ROWS).collect());
+                add(&mut out, "engram gates", vec![crate::serving_capacity::v41_workspace::engram(
+                    u as usize, self.scratch(u, 6144, 25600)? as usize)?.bytes() as u64; gates]);
             }
-            if rank == ranks - 1 { add(&mut out, "target taps", r * 30720); }
-            add(&mut out, "target heads", slots as u64 * self.head(ranks, rank, head_mode, cuteafd_core::V41_VERIFY_ROWS as u64)?);
+            if rank == ranks - 1 { add(&mut out, "target taps", vec![r * 30720]); }
+            let head = self.head(ranks, rank, head_mode, cuteafd_core::V41_VERIFY_ROWS as u64)?;
+            add(&mut out, "target heads", head.repeat(slots));
         }
         Ok(out)
     }
@@ -473,18 +538,22 @@ impl<'a> NativePrograms<'a> {
     /// One pass's target head on `rank` at `head_rows` rows, with the GEMV
     /// scratch of `head_mode`'s resident copy when target logits project
     /// through it.
-    fn head(&self, ranks: usize, rank: usize, head_mode: Fp8Head, head_rows: u64) -> Result<u64> {
-        let normalization = head_rows * (40960 + 16 + 10240 + 10240);
-        let sampler = head_rows * (64 + 64 + 2 * VOCAB.div_ceil(32) * 4 + 2048 * 4 + 256 * 12 + 32);
-        let head = if ranks == 1 {
-            BLAS + normalization + head_rows * (VOCAB * 4 + 8) + sampler
+    fn head(&self, ranks: usize, rank: usize, head_mode: Fp8Head, head_rows: u64) -> Result<Vec<u64>> {
+        const NORMALIZATION: [u64; 4] = [40960, 16, 10240, 10240];
+        // `TargetSamplingWave::allocate`: parameters, masks, scratch, histogram, then the per-row results.
+        const MASK: u64 = VOCAB.div_ceil(32) * 4;
+        const SAMPLER: [u64; 15] = [64, MASK, 64, MASK, 2048 * 4, 4, 4, 4, 4, 4, 4, 256 * 4, 256 * 8, 4, 4];
+        let mut requests = vec![BLAS];
+        if ranks == 1 {
+            requests.extend(planes(head_rows, &[VOCAB * 4, 4, 4]));
         } else {
-            BLAS + head_rows * (10240 + VOCAB / 2 * 4 + if rank == 0 { 8 } else { 24 })
-                + if rank == 1 { normalization + head_rows * VOCAB * 4 + sampler } else { 0 }
-        };
-        Ok(head + if head_mode.target() {
-            self.head_scratch(head_mode, head_rows, VOCAB / ranks as u64)?
-        } else { 0 })
+            requests.extend(planes(head_rows, &[10240, VOCAB / 2 * 4, 8]));
+            // The decoder card merges both candidate sets and assembles the full logits.
+            if rank == 1 { requests.extend(planes(head_rows, &[8, 8, VOCAB * 4])); }
+        }
+        if rank == ranks - 1 { requests.extend(planes(head_rows, &NORMALIZATION).chain(planes(head_rows, &SAMPLER))); }
+        if head_mode.target() { requests.push(self.head_scratch(head_mode, head_rows, VOCAB / ranks as u64)?); }
+        Ok(requests)
     }
 
     /// Every target owner but the conditional local expert / TP2 FFN arenas,
@@ -507,52 +576,42 @@ impl<'a> NativePrograms<'a> {
         let mut out = Vec::new();
         for rank in 0..ranks {
             for lane in 0..lanes {
-                let add = |out: &mut Vec<Demand>, group: &str, bytes| out.push(Demand::new(
-                    rank as u8, Category::Workspace, format!("lane {lane} {group}"), bytes, Basis::Formula));
-                let query = self.fp8_only(5120, 1280, 4) + rows * (10240 + 2560 + 2560 + 65536 + 8 + 256)
-                    + self.decode_scratch(rows, 5120, 1280)? + self.scratch(rows, 1280, 32768)?;
-                let output = self.fp8_only(32768, 8192, 4) + rows * (65536 + 16384 + 10240 + 8 + 256)
-                    + self.scratch(rows, 32768, 8192)? + self.scratch(rows, 8192, 5120)?
-                    + self.grouped_output_staging(rows);
-                let sparse = rows * (64 * 2048 + 88)
-                    + rows * (10 * 64 * 514 * 4 + 120);
-                let shared = if ranks == 1 { self.shared_ffn(rows)? + rows * 20480 } else { 0 };
-                add(&mut out, "backbone", 2 * crate::serving_capacity::v41_workspace::hc(rows as usize)?.bytes() as u64
-                    + query + output + sparse
-                    + rows * (11825 + 5280) + shared);
+                let add = |out: &mut Vec<Demand>, group: &str, requests| out.push(Demand::listed(
+                    rank as u8, Category::Workspace, format!("lane {lane} {group}"), requests, Basis::Formula));
+                let mut backbone = vec![crate::serving_capacity::v41_workspace::hc(rows as usize)?.bytes() as u64; 2];
+                backbone.extend(self.attention_query(rows, self.decode_scratch(rows, 5120, 1280)?)?);
+                backbone.extend(self.attention_output(rows, rows)?);
+                backbone.extend(sparse64(rows, rows));
+                backbone.push(rows * 17105);
+                if ranks == 1 { backbone.extend(self.shared_ffn(rows)?); backbone.extend([rows * 10240; 2]); }
+                add(&mut out, "backbone", backbone);
                 // One shared window producer scratch per pass and GPU; each of
                 // the GPU's window layers keeps only its proposal and commit
                 // destinations until the accepted rows commit.
                 let window = crate::serving_capacity::v41_workspace::window(rows as usize, rows as usize,
                     &(0..if ranks == 1 { 40 } else { 20 }).collect::<Vec<_>>(),
                     self.decode_scratch(rows, 5120, 512)? as usize)?.bytes() as u64;
-                let compressor = |ratio2| BLAS + rows * if ratio2 {
-                    10240 + 2048 + 2048 + 8 + 1024 + 264 + 512 + 68 + 8 + 288
-                } else { 10240 + 1024 + 1024 + 264 + 512 + 68 + 8 + 288 };
-                add(&mut out, "cache producers", window
-                    + if rank == 0 { 3 * compressor(true) } else { 0 }
-                    + if rank == ranks - 1 { compressor(false) } else { 0 });
+                let mut producers = vec![window];
+                if rank == 0 { for _ in 0..3 { producers.extend(self.compressor(rows, rows, &[true])); } }
+                if rank == ranks - 1 { producers.extend(self.compressor(rows, rows, &[false])); }
+                add(&mut out, "cache producers", producers);
                 if window_batch {
-                    add(&mut out, "window batch table", window_batch_bytes(rows)?);
+                    add(&mut out, "window batch table", vec![window_batch_bytes(rows)?]);
                 }
-                let index_rows = rows;
-                let index_query = BLAS + self.scratch(index_rows, 1280, 4096)? + self.fp8_only(1280, 4096, 4) + index_rows * 23560;
-                let topk = 16384u64.div_ceil(2 * 512) * 512 * 8 * 2;
-                let blocks = 2048u64.div_ceil(2 * 2048) * 2048 * 8 * 2;
-                let selection = index_rows * (48 + 8 + 8 + 16384 * 8 + 16384 * 4
-                    + 2048 * 4 + 2048 * 8 + 4096 + topk + 2048 + 16384 + blocks + 8192);
-                let follower = if rank == ranks - 1 { index_rows * (2048 + 8192) } else { 0 };
-                add(&mut out, "index", index_query + selection + follower);
+                let mut index = self.index_query(rows)?;
+                index.extend(index_selection(rows, rows));
+                if rank == ranks - 1 { index.extend(index_follower(rows, rows)); }
+                add(&mut out, "index", index);
                 if rank == 0 {
-                    add(&mut out, "embedding", rows * (4 + 40960 + 16 + 10240 + 4));
+                    add(&mut out, "embedding", planes(rows, &EMBEDDING).collect());
                     // Each live unit owns one upload region, reused by L1/L14.
                     // Keep it distinct from gate scratch so admission can assert
                     // k * unit_rows exactly, without charging the upload twice.
-                    add(&mut out, "engram rows", rows * cuteafd_loader_placement::ENGRAM_DEVICE_ROW_BYTES as u64);
-                    add(&mut out, "engram gates", 2 * crate::serving_capacity::v41_workspace::engram(
-                        rows as usize, self.scratch(rows, 6144, 25600)? as usize)?.bytes() as u64);
+                    add(&mut out, "engram rows", planes(rows, &ENGRAM_ROWS).collect());
+                    add(&mut out, "engram gates", vec![crate::serving_capacity::v41_workspace::engram(
+                        rows as usize, self.scratch(rows, 6144, 25600)? as usize)?.bytes() as u64; 2]);
                 }
-                if rank == ranks - 1 { add(&mut out, "target taps", index_rows * 30720); }
+                if rank == ranks - 1 { add(&mut out, "target taps", vec![rows * 30720]); }
                 add(&mut out, "target head", self.head(ranks, rank, head_mode, rows)?);
             }
         }
@@ -568,12 +627,19 @@ impl<'a> NativePrograms<'a> {
         ranks: usize, head_mode: Fp8Head) -> Result<Vec<Demand>> {
         let capacity = draft_capacity(requests, lanes, width)?;
         let whole = DraftArenas::native_whole(native_draft_scratch(experts, capacity)?, capacity);
-        self.dspark_over(whole, rows, decode_rows, requests, lanes, width, ranks, head_mode)
+        self.dspark_over(&whole, rows, decode_rows, requests, lanes, width, ranks, head_mode)
     }
 
-    /// [`Self::dspark`] whose routed experts own `expert` bytes per stage ([`DraftArenas::whole`]).
+    /// [`Self::dspark`] whose routed experts own the `expert` allocations per stage ([`DraftArenas::whole`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn dspark_over(&self, expert: u64, rows: u64, decode_rows: u64, requests: u64, lanes: u64, width: u64,
+    pub fn dspark_over(&self, expert: &[u64], rows: u64, decode_rows: u64, requests: u64, lanes: u64, width: u64,
+        ranks: usize, head_mode: Fp8Head) -> Result<Vec<Demand>> {
+        self.drafter([&[], expert], rows, decode_rows, requests, lanes, width, ranks, head_mode)
+    }
+
+    /// The drafter's owners around its routed experts, whose stages allocate `experts` on the peer and the decoder.
+    #[allow(clippy::too_many_arguments)]
+    fn drafter(&self, experts: [&[u64]; 2], rows: u64, decode_rows: u64, requests: u64, lanes: u64, width: u64,
         ranks: usize, head_mode: Fp8Head) -> Result<Vec<Demand>> {
         ensure!((1..=4096).contains(&rows) && (1..=cuteafd_core::V41_VOCAB_ROWS as u64).contains(&decode_rows)
             && (1..=cuteafd_core::V41_MAX_REQUESTS as u64).contains(&requests)
@@ -582,36 +648,49 @@ impl<'a> NativePrograms<'a> {
         let members = cuteafd_core::v41_draft_members(requests.div_ceil(lanes) as usize, width as usize) as u64;
         let live = members * width;
         let capacity = draft_capacity(requests, lanes, width)?;
-        let output = self.projection(capacity, 8192, 5120)?
-            + self.scratch(capacity, 32768, 8192)? + self.fp8_only(32768, 8192, 4) + capacity * (65536 + 256)
-            + self.grouped_output_staging(capacity);
-        let attention = live * (1024 + 8) + cuteafd_core::V41_READ_DESCRIPTOR_BYTES as u64 + output
-            + self.projection(capacity, 5120, 1280)?
-            + self.projection(capacity, 1280, 32768)?
-            + self.projection(capacity, 5120, 512)?;
-        let chain = 3 * (expert + self.shared_ffn(capacity)? + capacity * 128 * 4
-            + 2 * crate::serving_capacity::v41_workspace::hc(capacity as usize)?.bytes() as u64
-            + attention) + members * 4;
-        let terminal = members * (width * VOCAB * 8 + (width + 2) * 4 + 16
-            + width * 10240 + width * (40960 + 16)) + BLAS
-            + members * (4 + 512 + VOCAB * 4) + BLAS
-            + live * (10240 + 512 + 4);
         let decoder = ranks - 1;
-        let mut out = Vec::new();
-        let mut add = |rank, group, bytes| out.push(Demand::new(rank as u8, Category::Drafter,
-            group, bytes, Basis::Formula));
-        for rank in 0..ranks {
-            let terminal = if ranks == 1 { terminal } else {
-                BLAS + live * (10240 + VOCAB / 2 * 4 + if rank == 0 { 8 } else { 24 })
-                    + if rank == decoder { terminal - BLAS } else { 0 }
-            };
-            add(rank, "dSpark request lanes", lanes * (terminal
-                + if rank == decoder { chain } else { 0 }
-                + if head_mode.draft() { self.head_scratch(head_mode, live, VOCAB / ranks as u64)? } else { 0 }));
+        // One stage's FFN, router, mHC sets and attention on the decoder card.
+        let mut stage = experts[1].to_vec();
+        stage.extend(self.shared_ffn(capacity)?);
+        stage.push(capacity * 128 * 4);
+        stage.extend([crate::serving_capacity::v41_workspace::hc(capacity as usize)?.bytes() as u64; 2]);
+        stage.extend([live * 1024, live * 8, cuteafd_core::V41_READ_DESCRIPTOR_BYTES as u64]);
+        stage.extend([self.scratch(capacity, 32768, 8192)?, self.fp8_only(32768, 8192, 4)]);
+        stage.extend(planes(capacity, &[65536, 256]));
+        stage.extend(self.grouped_output_staging(capacity));
+        for (k, n) in [(8192, 5120), (5120, 1280), (1280, 32768), (5120, 512)] {
+            stage.push(self.projection(capacity, k, n)?);
         }
-        add(decoder, "dSpark main context", self.main_context(rows)?
-            + if lanes > 1 { self.main_context(decode_rows)? } else { 0 });
-        add(decoder, "dSpark windows", 3 * (requests * 128 * 528 + rows * 1024 + cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES as u64));
+        let mut out = Vec::new();
+        let mut add = |rank, group, requests| out.push(Demand::listed(rank as u8, Category::Drafter,
+            group, requests, Basis::Formula));
+        for rank in 0..ranks {
+            // The vocabulary workspace, and with two cards each shard's input, logits and candidates.
+            let mut lane = vec![BLAS];
+            if ranks == 2 {
+                lane.extend(planes(live, &[10240, VOCAB / 2 * 4, 8]));
+                if rank == decoder { lane.extend([live * 8; 2]); }
+            }
+            if head_mode.draft() { lane.push(self.head_scratch(head_mode, live, VOCAB / ranks as u64)?); }
+            if rank == decoder {
+                lane.extend(stage.repeat(3));
+                lane.push(members * 4);
+                // Terminal, then the Markov step with its own GEMM workspace, then the confidence head.
+                lane.extend(planes(live, &[VOCAB * 4, VOCAB * 4, 10240, 40960, 16]));
+                lane.extend(planes(members, &[(width + 1) * 4, 4, 16]));
+                lane.push(BLAS);
+                lane.extend(planes(members, &[4, 512, VOCAB * 4]));
+                lane.extend(planes(live, &[10240, 512, 4]));
+            } else {
+                lane.extend(experts[0].repeat(3));
+            }
+            add(rank, "dSpark request lanes", lane.repeat(lanes as usize));
+        }
+        let mut main = self.main_context(rows)?;
+        if lanes > 1 { main.extend(self.main_context(decode_rows)?); }
+        add(decoder, "dSpark main context", main);
+        add(decoder, "dSpark windows", [rows * 1024, requests * 128 * 528,
+            cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES as u64].repeat(3));
         Ok(out)
     }
 
@@ -646,40 +725,45 @@ impl<'a> NativePrograms<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn dspark_tp2_over(&self, experts: DraftArenas, rows: u64, decode_rows: u64, requests: u64, lanes: u64,
         width: u64, head_mode: Fp8Head) -> Result<Vec<Demand>> {
-        let DraftArenas { whole, halves: [peer, home] } = experts;
-        let mut out = self.dspark_over(whole, rows, decode_rows, requests, lanes, width, 2, head_mode)?;
-        for demand in out.iter_mut().filter(|d| d.group == "dSpark request lanes") {
-            demand.bytes = if demand.gpu == 0 { demand.bytes + lanes * 3 * peer }
-                else { demand.bytes.checked_sub(lanes * 3 * whole).context("V4.1 full draft owner underflow")?
-                    + lanes * 3 * home };
-        }
-        Ok(out)
+        let DraftArenas { halves: [peer, home], .. } = &experts;
+        self.drafter([peer, home], rows, decode_rows, requests, lanes, width, 2, head_mode)
     }
 }
 
-/// Device bytes one draft stage's routed experts own at a compiled capacity: kernel scratch and planes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Device allocations one draft stage's routed experts own at a compiled capacity: kernel scratch and planes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftArenas {
     /// Whole experts on the decoder card.
-    pub whole: u64,
-    /// `[peer, decoder]` of the TP2 halves; zero when the experts are whole.
-    pub halves: [u64; 2],
+    pub whole: Vec<u64>,
+    /// `[peer, decoder]` of the TP2 halves; empty when the experts are whole.
+    pub halves: [Vec<u64>; 2],
 }
 impl DraftArenas {
-    /// EXL3 experts at `rows` compiled rows. `whole` and `half` are the bytes one card's experts own: the package
+    /// The decoder card's BF16 rows, routes and shared expert around every stage.
+    const ROOT: [u64; 4] = [10240, 12, 12, 10240];
+    /// FP8 K32 input and routes the peer card receives.
+    const PEER: [u64; 3] = [5280, 12, 12];
+
+    /// EXL3 experts at `rows` compiled rows. `whole` and `half` are what one card's experts own: the package
     /// workspace and one FP32 sum per token (`Exl3Tp2::workspace_bytes_for_selection`). The planes around them are the
-    /// FP8 K32 input and routes; the decoder card adds its BF16 rows, and with halves both replies and their sum.
-    /// The planner and the drafter's runtime budget both price from here.
-    pub fn exl3(whole: u64, half: Option<u64>, rows: u64) -> Self {
-        const WIRE_AND_ROUTES: u64 = 5280 + 3 * 8;
-        Self { whole: whole + rows * (WIRE_AND_ROUTES + 10240 + 2 * 10240),
-            halves: half.map_or([0; 2], |half| [half + rows * WIRE_AND_ROUTES,
-                half + rows * (WIRE_AND_ROUTES + 3 * 5120 * 4)]) }
+    /// FP8 K32 input and routes; the decoder card adds its BF16 rows, and with halves the peer's reply, the sum and
+    /// the output. The planner and the drafter's runtime budget both price from here.
+    pub fn exl3(whole: Vec<u64>, half: Option<Vec<u64>>, rows: u64) -> Self {
+        let with = |experts: &[u64], strides: &[&[u64]]| experts.iter().copied()
+            .chain(strides.iter().flat_map(|strides| planes(rows, strides))).collect::<Vec<_>>();
+        Self { whole: with(&whole, &[&Self::ROOT, &[5280, 10240]]),
+            halves: half.map_or_else(Default::default, |half| [with(&half, &[&Self::PEER]),
+                with(&half, &[&Self::ROOT, &[5280, 5120 * 4, 10240, 10240]])]) }
     }
-    fn native_whole(scratch: u64, rows: u64) -> u64 { scratch + rows * (10240 + 3 * 8 + 2 * 10240) }
+    /// The native kernel's scratch, its staged rows and routes, the shared expert and the output.
+    fn native_whole(scratch: u64, rows: u64) -> Vec<u64> {
+        std::iter::once(scratch).chain(planes(rows, &[10240, 12, 12, 10240, 10240])).collect()
+    }
     fn native_tp2([full, half]: [u64; 2], rows: u64) -> Self {
-        Self { whole: Self::native_whole(full, rows), halves: [half + rows * (5280 + 12 + 12),
-            half + rows * (5280 + 3 * 5120 * 4 + 10240 + 2 * 10240 + 24)] }
+        Self { whole: Self::native_whole(full, rows),
+            halves: [std::iter::once(half).chain(planes(rows, &Self::PEER)).collect(),
+                std::iter::once(half).chain(planes(rows, &Self::ROOT))
+                    .chain(planes(rows, &[5280, 3 * 5120 * 4, 10240])).collect()] }
     }
 }
 
@@ -710,6 +794,8 @@ fn native_draft_scratch(experts: &Value, capacity: u64) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn total(requests: &[u64]) -> u64 { requests.iter().sum() }
     use serde_json::json;
 
     fn manifest() -> Value {
@@ -757,9 +843,10 @@ mod tests {
     #[test]
     fn exl3_draft_arenas_add_the_drafter_planes_to_each_card() {
         for rows in [1, 80, 128, 448] {
-            let whole = DraftArenas::exl3(7_000, None, rows);
-            assert_eq!((whole.whole, whole.halves), (7_000 + rows * 36_024, [0; 2]));
-            assert_eq!(DraftArenas::exl3(7_000, Some(5_000), rows).halves, [5_000 + rows * 5_304, 5_000 + rows * 66_744]);
+            let whole = DraftArenas::exl3(vec![7_000], None, rows);
+            assert_eq!((total(&whole.whole), whole.halves), (7_000 + rows * 36_024, Default::default()));
+            assert_eq!(DraftArenas::exl3(vec![7_000], Some(vec![5_000]), rows).halves.map(|half| total(&half)),
+                [5_000 + rows * 5_304, 5_000 + rows * 66_744]);
         }
     }
 
@@ -780,7 +867,7 @@ mod tests {
         for ranks in [1, 2] {
             let lanes = |programs: &NativePrograms| programs.decode_lanes(64, 1, ranks, Fp8Head::Packed, false);
             let slots = |programs: &NativePrograms| programs.prefill_slots(512, 256, 64, ranks, 2, 16, Fp8Head::Packed, false);
-            let draft = |programs: &NativePrograms| programs.dspark_over(0, 256, 64, 16, 1, 5, ranks, Fp8Head::Packed);
+            let draft = |programs: &NativePrograms| programs.dspark_over(&[], 256, 64, 16, 1, 5, ranks, Fp8Head::Packed);
             for rank in 0..ranks as u8 {
                 assert_eq!(owner(&lanes(&exl3)?, rank, "lane 0 backbone"), owner(&lanes(&native)?, rank, "lane 0 backbone") + delta(64)?);
                 assert_eq!(owner(&slots(&exl3)?, rank, "prefill slots lane"), owner(&slots(&native)?, rank, "prefill slots lane") + delta(256)?);
@@ -818,7 +905,7 @@ mod tests {
             let lane = if ranks == 1 { [query, shared].concat() } else { query.to_vec() };
             let lanes = |programs: &NativePrograms| programs.decode_lanes(64, 1, ranks, Fp8Head::Packed, false);
             let slots = |programs: &NativePrograms| programs.prefill_slots(512, 256, 64, ranks, 2, 16, Fp8Head::Packed, false);
-            let draft = |programs: &NativePrograms| programs.dspark_over(0, 256, 64, 16, 1, 5, ranks, Fp8Head::Packed);
+            let draft = |programs: &NativePrograms| programs.dspark_over(&[], 256, 64, 16, 1, 5, ranks, Fp8Head::Packed);
             for rank in 0..ranks as u8 {
                 for (rows, group, demands) in [(64, "lane 0", [lanes(&native)?, lanes(&exl3)?]),
                     (256, "prefill slots", [slots(&native)?, slots(&exl3)?])] {
@@ -901,7 +988,7 @@ mod tests {
         }
         for ranks in 1..=cuteafd_core::MAX_SPARK_WORLD {
             assert_eq!(transport_bytes(1024, ranks)?, ranks as u64 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(1024 * 10240)?
-                + 2 * 1024 * 10240);
+                + 1024 * 10240);
         }
         assert!(transport_bytes(0, 4).is_err());
         assert!(transport_bytes(4097, 4).is_err());
@@ -915,10 +1002,10 @@ mod tests {
         for ranks in 1..=cuteafd_core::MAX_SPARK_WORLD {
             for decode_rows in [64, 80] {
                 let decode = ranks as u64 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(decode_rows * 10240)?
-                    + decode_rows * 20480;
+                    + decode_rows * 10240;
                 assert_eq!(transport_bytes(decode_rows, ranks)?, decode);
                 let outputs = 3 * 2752 * 10240;
-                assert_eq!(transports_bytes(decode_rows, 2, 2752, ranks, 3, cuteafd_core::SparkReplyFormat::Bf16)?,
+                assert_eq!(total(&transports(decode_rows, 2, 2752, ranks, 3, cuteafd_core::SparkReplyFormat::Bf16)?),
                     2 * decode + outputs + ranks as u64 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(3 * 2752 * 10240)?);
             }
         }
@@ -946,7 +1033,7 @@ mod tests {
         let draft = DraftInventory { resident: 600, loading_experts: [500, 0],
             staging: [200, 0], loader_peak: [600, 0], marks: 50,
             runtime: vec![demand(0, "draft runtime", 70)], ..Default::default() };
-        let mut single = TargetOwners::new(weights, target, 1, 200, 2)?;
+        let mut single = TargetOwners::new(weights, target, 1, vec![200], 2)?;
         single.add_vision(demand(0, "vision", 300))?;
         let snapshots_2 = super::super::resident::prefix_arena_bytes(2, false, 1)?[0];
         // Transport already exists. Vision, target snapshots, draft runtime and
@@ -960,7 +1047,7 @@ mod tests {
         assert_eq!(super::super::admission::draft_owners(&draft, 1)?.iter().map(|o| o.bytes).sum::<u64>(), 720);
 
         let mut dual = TargetOwners::new(vec![demand(0, "weights", 100), demand(1, "weights", 200)],
-            vec![demand(0, "target", 30), demand(1, "target", 40)], 2, 200, 2)?;
+            vec![demand(0, "target", 30), demand(1, "target", 40)], 2, vec![200], 2)?;
         dual.add_vision(demand(0, "vision", 300))?;
         let split = DraftInventory { resident: 600, peer_half: 400,
             loading_experts: [500, 300], staging: [200, 150], loader_peak: [600, 400],
@@ -978,8 +1065,8 @@ mod tests {
         // Renaming owners must not change their structural phase membership.
         for owner in &mut dual.fixed { owner.group = "renamed".into(); }
         assert_eq!(dual.draft_load_phases(&split)?, phases);
-        assert!(TargetOwners::new(vec![demand(2, "bad", 1)], vec![], 2, 0, 0).is_err());
-        let overflow = TargetOwners::new(vec![demand(0, "overflow", u64::MAX)], vec![], 1, 0, 0)?;
+        assert!(TargetOwners::new(vec![demand(2, "bad", 1)], vec![], 2, vec![], 0).is_err());
+        let overflow = TargetOwners::new(vec![demand(0, "overflow", u64::MAX)], vec![], 1, vec![], 0)?;
         assert!(overflow.draft_load_phases(&draft).is_err());
         Ok(())
     }
@@ -1042,7 +1129,7 @@ mod tests {
                 }
                 // One slot set per GPU; four slot passes' heads in it (prefill slots stay at verify-width 64).
                 assert_eq!(owner(&target, rank, "prefill slots target heads"),
-                    4 * programs.head(ranks, rank as usize, Fp8Head::Off, DECODE_LANE_ROWS)?);
+                    4 * total(&programs.head(ranks, rank as usize, Fp8Head::Off, DECODE_LANE_ROWS)?));
                 assert!(owner(&target, rank, "prefill slots lane") > owner(&target, rank, "lane 0 backbone"));
             }
             // The packed arena plus one prompt suffix per request slot.
@@ -1116,9 +1203,9 @@ mod tests {
             assert!(programs.decode_lanes(80, 3, ranks, Fp8Head::Off, false).is_err());
         }
         let format = cuteafd_core::SparkReplyFormat::Bf16;
-        assert_eq!(transports_bytes(DECODE_LANE_ROWS, 2, 4096, 6, 2, format)?
-            - transports_bytes(DECODE_LANE_ROWS, 1, 4096, 6, 2, format)?, transport_bytes(DECODE_LANE_ROWS, 6)?);
-        assert!(transports_bytes(DECODE_LANE_ROWS, 0, 4096, 6, 2, format).is_err());
+        assert_eq!(total(&transports(DECODE_LANE_ROWS, 2, 4096, 6, 2, format)?)
+            - total(&transports(DECODE_LANE_ROWS, 1, 4096, 6, 2, format)?), transport_bytes(DECODE_LANE_ROWS, 6)?);
+        assert!(transports(DECODE_LANE_ROWS, 0, 4096, 6, 2, format).is_err());
         // One lane drafts every request in one chain: no second main context.
         let experts = experts();
         for ranks in [1, 2] {
@@ -1126,7 +1213,7 @@ mod tests {
             let one = programs.dspark(&experts, 1024, DECODE_LANE_ROWS, 16, 1, 7, ranks, Fp8Head::Off)?;
             let two = programs.dspark(&experts, 1024, DECODE_LANE_ROWS, 16, 2, 7, ranks, Fp8Head::Off)?;
             assert_eq!(owner(&two, decoder, "dSpark main context") - owner(&one, decoder, "dSpark main context"),
-                programs.main_context(DECODE_LANE_ROWS)?);
+                total(&programs.main_context(DECODE_LANE_ROWS)?));
             assert_eq!(owner(&one, decoder, "dSpark windows"), owner(&two, decoder, "dSpark windows"));
             // A lane is capped at the member limit.
             assert!(programs.dspark(&experts, 1024, DECODE_LANE_ROWS, cuteafd_core::V41_MAX_REQUESTS as u64 + 1, 1, 7, ranks,
@@ -1134,7 +1221,7 @@ mod tests {
             // Wider decode rows grow lane 1's main context and decode-lane owners.
             let wide_two = programs.dspark(&experts, 1024, 128, 16, 2, 7, ranks, Fp8Head::Off)?;
             assert_eq!(owner(&wide_two, decoder, "dSpark main context") - owner(&one, decoder, "dSpark main context"),
-                programs.main_context(128)?);
+                total(&programs.main_context(128)?));
             let lane64 = programs.decode_lanes(64, 1, ranks, Fp8Head::Packed, ranks == 1)?;
             let lane128 = programs.decode_lanes(128, 1, ranks, Fp8Head::Packed, ranks == 1)?;
             let lane256 = programs.decode_lanes(256, 1, ranks, Fp8Head::Packed, ranks == 1)?;
@@ -1172,7 +1259,7 @@ mod tests {
                     2 * owner(&one, rank, "dSpark request lanes"));
             }
             assert_eq!(owner(&two, decoder, "dSpark main context")
-                - owner(&one, decoder, "dSpark main context"), programs.main_context(DECODE_LANE_ROWS)?);
+                - owner(&one, decoder, "dSpark main context"), total(&programs.main_context(DECODE_LANE_ROWS)?));
             assert_eq!(owner(&two, decoder, "dSpark windows")
                 - owner(&one, decoder, "dSpark windows"), 3 * 128 * 528);
             let lanes_packed = programs.dspark(&experts, 1024, DECODE_LANE_ROWS, 2, 2, 5, ranks, Fp8Head::Packed)?;

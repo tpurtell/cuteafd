@@ -167,6 +167,56 @@ pub fn deepseek_v41_cache_geometry(
     })
 }
 
+/// Equal device allocations of one GPU's V4.1 target cache, at any pool size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V41CacheRequest {
+    /// How many allocations of these bytes the GPU holds.
+    pub count: u64,
+    /// Bytes of one allocation, or of one page of it when it grows with the pool.
+    pub bytes: u64,
+    /// Pages one 512-row pool group adds, and the most the allocation ever holds.
+    pub pages: Option<(u64, u64)>,
+    /// A plane the remote host cache reads through a dma-buf, so its allocation is aligned for export.
+    pub exported: bool,
+}
+impl V41CacheRequest {
+    /// Bytes of one allocation at `groups` pool groups.
+    pub fn at(&self, groups: u64) -> u64 { self.pages.map_or(self.bytes, |(ratio, most)| (groups * ratio).min(most) * self.bytes) }
+
+    /// The plan's KV owners for these allocations: one that grows with the pool is charged with the driver's 2 MiB
+    /// rounding. The fixed ones' rounding is a separate tail.
+    pub fn planned(&self, groups: u64) -> Result<u64, cuteafd_loader_placement::placement::planner::Refusal> {
+        let bytes = self.at(groups);
+        Ok(self.count * if self.pages.is_none() { bytes }
+            else { cuteafd_loader_placement::placement::planner::sm120_request_backing(bytes)? })
+    }
+}
+
+/// Every allocation behind [`deepseek_v41_cache_bytes`], per GPU, as `BackboneCache` makes them: each layer's window,
+/// and each source's page table, four record planes and compressor carry. A replica holds the two KV planes only.
+pub fn deepseek_v41_cache_requests(ranks: usize, slots: u64, replicated: bool) -> Vec<Vec<V41CacheRequest>> {
+    const PAGE_ROWS: u64 = 256;
+    // Own and replicated sources of each GPU, as [compressing row pairs, single rows].
+    let sources: Vec<[[u64; 2]; 2]> = if ranks == 1 { vec![[[3, 1], [0, 0]]] }
+        else if replicated { vec![[[3, 0], [0, 1]], [[0, 1], [3, 0]]] }
+        else { vec![[[3, 0], [0, 0]], [[0, 1], [0, 0]]] };
+    sources.into_iter().map(|[own, replica]| {
+        let windows = if ranks == 1 || replicated { 40 } else { 20 };
+        let fixed = |count, bytes| V41CacheRequest { count, bytes, pages: None, exported: false };
+        let mut requests = vec![fixed(windows, slots * 128 * 512), fixed(windows, slots * 128 * 16),
+            fixed(windows, slots * 8), fixed(own.iter().chain(&replica).sum(), slots * 8), fixed(2 * own[0], slots * 2048)];
+        for (index, ratio) in [1, 2].into_iter().enumerate() {
+            let paged = |count, bytes, most, exported|
+                V41CacheRequest { count, bytes, pages: Some((ratio, most)), exported };
+            requests.push(paged(own[index] + replica[index], slots * 4, 4096, false));
+            requests.extend([64, 4, 256, 32].map(|stride| paged(own[index], PAGE_ROWS * stride, u64::MAX, true)));
+            requests.extend([256, 32].map(|stride| paged(replica[index], PAGE_ROWS * stride, u64::MAX, false)));
+        }
+        requests.retain(|request| request.count > 0);
+        requests
+    }).collect()
+}
+
 /// Exact target cache allocation, including bounded source page tables. Owners
 /// and records match `BackboneCache`; the geometry above reserves maximum
 /// tables so it remains independent of the selected pool.

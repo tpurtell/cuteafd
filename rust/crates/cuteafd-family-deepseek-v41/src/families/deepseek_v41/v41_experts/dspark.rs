@@ -352,6 +352,8 @@ impl<'library> DsparkWeights<'library> {
     /// Single-RTX `serving_bytes` as a drafter inventory: weights, the
     /// request lanes, main contexts and windows as one exact named owner, and
     /// the loader's load phase. Marks are 0; the caller fills `marks`.
+    /// The EXL3 stages share one weight arena; native ones each load their own.
+    fn expert_arenas(catalog: &OfficialV41Catalog) -> u64 { if catalog.exl3().is_some() { 1 } else { 3 } }
     pub fn single_inventory(library: &NativeLibrary, catalog: &OfficialV41Catalog,
         context_capacity: u32, decode_rows: u32, requests: u32, lanes: u8, width: usize)
         -> Result<cuteafd_loader_deepseek::placement::families::deepseek_v41::DraftInventory> {
@@ -365,7 +367,7 @@ impl<'library> DsparkWeights<'library> {
             resident: resident as u64,
             runtime: vec![cuteafd_loader_placement::placement::Demand::new(0, Category::Drafter, "dSpark lanes/windows",
                 runtime as u64, Basis::Exact)],
-            marks: 0, peer_half: 0, staging: [staging as u64, 0],
+            expert_arenas: Self::expert_arenas(catalog), marks: 0, peer_half: 0, staging: [staging as u64, 0],
             loading_experts: [budget.expert_resident_bytes as u64, 0], loader_peak: [peak as u64, 0],
             dense: Some(cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?) })
     }
@@ -424,7 +426,7 @@ impl<'library> DsparkWeights<'library> {
             demand(1, "dSpark main context", main), demand(1, "dSpark windows", windows)];
         Ok(cuteafd_loader_deepseek::placement::families::deepseek_v41::DraftInventory {
             resident: resident as u64, runtime: runtime.into_iter().filter(|d| d.bytes > 0).collect(),
-            marks: mark_bytes as u64, peer_half: peer_half as u64, staging: staging.map(|b| b as u64),
+            expert_arenas: Self::expert_arenas(catalog), marks: mark_bytes as u64, peer_half: peer_half as u64, staging: staging.map(|b| b as u64),
             loading_experts: loading_experts.map(|b| b as u64), loader_peak: loader_peak.map(|b| b as u64),
             dense: Some(cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?) })
     }
