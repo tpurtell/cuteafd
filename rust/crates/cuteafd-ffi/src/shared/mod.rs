@@ -28,6 +28,7 @@ pub mod exlr8;
 pub mod pmul1x;
 pub mod pmul_k2;
 pub mod dense_trellis;
+pub mod v41_wo_a;
 pub(crate) mod l2_prefetch;
 pub mod peer_exchange;
 pub(crate) mod device_ops;

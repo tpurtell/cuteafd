@@ -381,7 +381,7 @@ impl<'a> NativePrograms<'a> {
 
     /// Refuse a package without the dense EXL3 programs of every matrix. One error names every geometry it lacks.
     pub fn require_trellis_programs(&self, package: &Value) -> Result<()> {
-        use cuteafd_ffi::dense_trellis::{validate_package_geometry_bits, TrellisDType};
+        use cuteafd_ffi::{dense_trellis::{validate_package_geometry_bits, TrellisDType}, v41_wo_a};
         use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
         let mut missing = Vec::new();
         for layout in self.trellis.values().flatten() {
@@ -392,6 +392,12 @@ impl<'a> NativePrograms<'a> {
                 layout.codebook.marker(), 4096, dtype) {
                 missing.push(format!("{k}x{n} K{} {}{} ({error})", layout.width(), layout.codebook.marker(),
                     if side == 2 { " input half" } else { "" }));
+            }
+            if [k, n] == v41_wo_a::SLICE {
+                let rungs = &cuteafd_loader_placement::serving_capacity::decode_graph_buckets::WIDE_ZERO_WASTE_ROW_BUCKETS;
+                if let Err(error) = v41_wo_a::programs(package, layout.bits, layout.codebook.marker(), rungs) {
+                    missing.push(format!("{error:#}"));
+                }
             }
         }
         ensure!(missing.is_empty(), "the dense_trellis_k6 package lacks V4.1 EXL3 programs: {}", missing.join(", "));
