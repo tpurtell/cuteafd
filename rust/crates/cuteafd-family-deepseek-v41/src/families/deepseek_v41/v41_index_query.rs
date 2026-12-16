@@ -188,10 +188,9 @@ impl<'a> IndexQueryWeights<'a> {
                 let scratch = DeviceAllocation::new(self.library, fp8.info().scratch_bytes as usize, Tag::workspace("v41/index-query"))?;
                 let alpha = DeviceAllocation::new(self.library, 4, Tag::workspace("v41/index-query"))?;
                 // SAFETY: scratch and alpha belong to this stream and outlive initialization.
-                unsafe {
-                    fp8.initialize_scratch(scratch.buffer, alpha.buffer, stream.raw)?;
-                    self.library.cuda_stream_synchronize(stream.raw)?;
-                }
+                let initialized = unsafe { fp8.initialize_scratch(scratch.buffer, alpha.buffer, stream.raw) };
+                let drained = unsafe { self.library.cuda_stream_synchronize(stream.raw) };
+                initialized.and(drained)?;
                 IndexQueryStorageBackend::Fp8 { fp8, scratch, alpha }
             }
             IndexQueryWeightsBackend::Trellis { programs, wq_b } => {

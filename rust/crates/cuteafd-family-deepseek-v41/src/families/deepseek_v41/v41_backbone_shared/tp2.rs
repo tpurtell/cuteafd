@@ -48,6 +48,18 @@ impl<'a> Storage<'a> {
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid shared TP2 storage geometry");
         Ok(RankWave::device_bytes_for(weights, unit)? + unit as usize * 10240 + rows as usize * 10240)
     }
+    /// Price shared TP2 storage directly from `catalog` (trellis packed scratch for EXL3,
+    /// FP8 scratch otherwise) before weights are resident, matching [`Self::storage_bytes_for`].
+    pub fn storage_bytes_for_catalog(
+        library: &cuteafd_ffi::NativeLibrary,
+        catalog: &OfficialV41Catalog,
+        rows: u32,
+        unit: u32,
+    ) -> Result<usize> {
+        ensure!(unit > 0 && unit <= 4096 && unit <= rows
+            && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid shared TP2 storage geometry");
+        Ok(RankWave::device_bytes_for_catalog(library, catalog, unit)? + unit as usize * 10240 + rows as usize * 10240)
+    }
     pub fn new(weights: [Rc<Vec<Weights<'a>>>; 2], rows: u32, unit: u32) -> Result<Rc<Self>> {
         let first = weights[0].first().context("shared TP2 weights absent")?;
         Self::storage_bytes_for(first, rows, unit)?;
@@ -232,20 +244,30 @@ impl<'a> Weights<'a> {
     fn is_exl3(catalog: &OfficialV41Catalog, layer: usize) -> bool {
         v41_trellis_core::has_module(catalog, &format!("layers.{layer}.ffn.shared_experts.w1"))
     }
+    fn exl3_split_for(name: &str) -> CoreSplit {
+        if name == "w2" { CoreSplit::Input } else { CoreSplit::Output }
+    }
+    fn exl3_layout_for(
+        catalog: &OfficialV41Catalog,
+        layer: usize,
+        name: &str,
+        rank: usize,
+    ) -> Result<crate::shared::dense_trellis::CoreWeightLayout> {
+        v41_trellis_core::layout_from_catalog(
+            catalog,
+            &format!("layers.{layer}.ffn.shared_experts.{name}"),
+            Self::exl3_split_for(name),
+            rank,
+            2,
+        )
+    }
     pub fn device_bytes_for(catalog: &OfficialV41Catalog, layer: usize, rank: usize) -> Result<usize> {
         ensure!(layer < 40 && rank < 2, "invalid TP2 shared weight layer or rank");
         if Self::is_exl3(catalog, layer) {
             let mut total = 0usize;
             for name in ["w1", "w3", "w2"] {
-                let split = if name == "w2" { CoreSplit::Input } else { CoreSplit::Output };
                 total = total
-                    .checked_add(v41_trellis_core::module_bytes_from_catalog(
-                        catalog,
-                        &format!("layers.{layer}.ffn.shared_experts.{name}"),
-                        split,
-                        rank,
-                        2,
-                    )?)
+                    .checked_add(Self::exl3_layout_for(catalog, layer, name, rank)?.bytes)
                     .context("EXL3 TP2 shared weight budget overflow")?;
             }
             return Ok(total);
@@ -276,20 +298,24 @@ impl<'a> Weights<'a> {
         if Self::is_exl3(catalog, layer) {
             let programs = programs.context("V4.1 EXL3 TP2 shared experts require dense-trellis Programs")?;
             let tag = ArenaTag::weights("v41/target");
-            let w1 = v41_trellis_core::load_module_in(
-                device, catalog, &format!("layers.{layer}.ffn.shared_experts.w1"), CoreSplit::Output, rank, 2, arena, tag,
+            let loader = v41_trellis_core::ModuleLoader::new(device)?;
+            let w1 = loader.load_module_in(
+                catalog, &format!("layers.{layer}.ffn.shared_experts.w1"), Self::exl3_split_for("w1"), rank, 2, arena, tag,
             )?;
-            let w3 = v41_trellis_core::load_module_in(
-                device, catalog, &format!("layers.{layer}.ffn.shared_experts.w3"), CoreSplit::Output, rank, 2, arena, tag,
+            let w3 = loader.load_module_in(
+                catalog, &format!("layers.{layer}.ffn.shared_experts.w3"), Self::exl3_split_for("w3"), rank, 2, arena, tag,
             )?;
             // TP2 w2 is K-split (TrellisSide::Input) and runs via `local_partial` -> BF16 partial.
-            let w2 = v41_trellis_core::load_module_in(
-                device, catalog, &format!("layers.{layer}.ffn.shared_experts.w2"), CoreSplit::Input, rank, 2, arena, tag,
+            let w2 = loader.load_module_in(
+                catalog, &format!("layers.{layer}.ffn.shared_experts.w2"), Self::exl3_split_for("w2"), rank, 2, arena, tag,
             )?;
+            loader.finish()?;
             ensure!(
                 w1.shape == [1152, 5120]
                     && w3.shape == [1152, 5120]
                     && w2.shape == [5120, 1152]
+                    && w1.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output
+                    && w3.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output
                     && w2.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input,
                 "layers.{layer}.ffn.shared_experts TP2 EXL3 shapes or sides differ"
             );
@@ -386,6 +412,29 @@ impl<'a> RankWave<'a> {
             }
             _ => anyhow::bail!("mixed FP8/EXL3 matrices in shared TP2 weights"),
         }
+    }
+    /// Exact per-rank workspace bytes derived from `catalog` headers (offline-safe for admission
+    /// and startup `verify_expert_charges`, matching [`Self::device_bytes_for`] byte-for-byte).
+    pub fn device_bytes_for_catalog(
+        library: &cuteafd_ffi::NativeLibrary,
+        catalog: &OfficialV41Catalog,
+        capacity: u32,
+    ) -> Result<usize> {
+        ensure!((1..=4096).contains(&capacity), "invalid shared TP2 capacity");
+        if Weights::is_exl3(catalog, 0) {
+            let up_layout = Weights::exl3_layout_for(catalog, 0, "w1", 0)?;
+            let down_layout = Weights::exl3_layout_for(catalog, 0, "w2", 0)?;
+            ensure!(
+                up_layout.shape == [1152, 5120]
+                    && down_layout.shape == [5120, 1152]
+                    && down_layout.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input,
+                "unexpected EXL3 TP2 shared layout for catalog workspace sizing"
+            );
+            let up = v41_trellis_core::scratch_bytes_for_layout(&up_layout, capacity as usize)?;
+            let down = v41_trellis_core::scratch_bytes_for_layout(&down_layout, capacity as usize)?;
+            return Ok(up + down + capacity as usize * (2304 * 3 + 10240));
+        }
+        Self::device_bytes(library, capacity)
     }
     pub fn new(weights: Rc<Vec<Weights<'a>>>, capacity: u32) -> Result<Self> {
         ensure!(!weights.is_empty() && weights.len() <= 40, "shared TP2 needs resident layers");
@@ -670,5 +719,145 @@ mod shared_storage_tests {
             let rank=RankWave::allocation_sizes(123,456,unit).into_iter().sum::<usize>();
             assert_eq!(rank+unit as usize*10240+8192*10240,123+456+16+unit as usize*27392+8192*10240);
         }
+    }
+
+    #[test]
+    fn tp2_shared_loader_requests_input_side_on_w2_and_prices_trellis_scratch() -> Result<()> {
+        use cuteafd_core::{DType, ExpertActivation};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+        use cuteafd_loader_io::formats::exl3_storage::trellis_width;
+        use cuteafd_loader_io::{RoutedExpertShape, SafetensorsTensorMetadata};
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::deepseek_v4_exl3_catalog_input;
+        use cuteafd_loader_placement::plan::checkpoint::CheckpointTensor;
+        use cuteafd_loader_placement::plan::Checkpoint;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir()?;
+        let config = serde_json::json!({
+            "num_hidden_layers": 1,
+            "quantization_config": { "quant_method": "exl3", "bits": 2, "codebook": "mul1" },
+        });
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config)?)?;
+
+        // Build real safetensors bytes for layer 0 TP2 shared experts (K5 MUL1) + 1 routed expert.
+        let mut raw_specs: Vec<(String, DType, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut push_exl3 = |stem: &str, k: usize, n: usize, bits: usize| {
+            let tw = trellis_width(bits);
+            raw_specs.push((format!("{stem}.trellis"), DType::I16, vec![k / 16, n / 16, tw], vec![0u8; (k / 16) * (n / 16) * tw * 2]));
+            raw_specs.push((format!("{stem}.suh"), DType::F16, vec![k], 0x3c00u16.to_le_bytes().repeat(k)));
+            raw_specs.push((format!("{stem}.svh"), DType::F16, vec![n], 0x3c00u16.to_le_bytes().repeat(n)));
+            raw_specs.push((format!("{stem}.mul1"), DType::I32, vec![1], 0x83dc_d12du32.to_le_bytes().to_vec()));
+        };
+        push_exl3("layers.0.ffn.shared_experts.w1", 5120, 2304, 5);
+        push_exl3("layers.0.ffn.shared_experts.w3", 5120, 2304, 5);
+        push_exl3("layers.0.ffn.shared_experts.w2", 2304, 5120, 5);
+        push_exl3("model.layers.0.mlp.experts.0.gate_proj", 256, 384, 2);
+        push_exl3("model.layers.0.mlp.experts.0.up_proj", 256, 384, 2);
+        push_exl3("model.layers.0.mlp.experts.0.down_proj", 384, 256, 2);
+
+        // Write a real single-shard safetensors file so `Weights::load_in_with_programs` reads real bytes.
+        let shard_name = "model-00001-of-00001.safetensors";
+        let mut header_map = serde_json::Map::new();
+        let mut data_offset = 0usize;
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in &raw_specs {
+            let dtype_str = match dtype {
+                DType::I16 => "I16",
+                DType::F16 => "F16",
+                DType::I32 => "I32",
+                other => anyhow::bail!("unexpected dtype {other:?}"),
+            };
+            let end = data_offset + bytes.len();
+            header_map.insert(
+                name.clone(),
+                serde_json::json!({ "dtype": dtype_str, "shape": shape, "data_offsets": [data_offset, end] }),
+            );
+            data.extend_from_slice(bytes);
+            data_offset = end;
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map))?;
+        let data_base = 8 + header_bytes.len();
+        let mut file_bytes = Vec::with_capacity(data_base + data.len());
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&data);
+        std::fs::write(dir.path().join(shard_name), &file_bytes)?;
+
+        let mut weight_map = BTreeMap::new();
+        let mut tensors = Vec::with_capacity(raw_specs.len());
+        let mut cursor = data_base as u64;
+        for (name, dtype, shape, bytes) in raw_specs {
+            weight_map.insert(name.clone(), shard_name.to_owned());
+            let len = bytes.len() as u64;
+            tensors.push(CheckpointTensor {
+                shard: shard_name.to_owned(),
+                meta: SafetensorsTensorMetadata { name, dtype, shape, byte_offset: cursor, byte_length: len },
+            });
+            cursor += len;
+        }
+        let shape = RoutedExpertShape {
+            layers: 1, first_layer: 0, experts: 1, topk: 1, hidden: 256, intermediate: 384,
+            draft_stages: 0, draft_experts: 0, activation: ExpertActivation::SiluUnclamped,
+        };
+        let checkpoint = Checkpoint {
+            view: None, snapshot: dir.path().to_path_buf(), config, quantize_config: None,
+            weight_map: weight_map.clone(), tensors, missing_shards: Vec::new(), shard_bytes: 0,
+        };
+        let catalog = deepseek_v4_exl3_catalog_input(dir.path(), &weight_map, shape, &[2], Some(&checkpoint))?;
+
+        // 1. Verify layout helper requests Output for w1/w3 and Input for w2 across both ranks.
+        for rank in 0..2 {
+            let l_w1 = Weights::exl3_layout_for(&catalog, 0, "w1", rank)?;
+            let l_w3 = Weights::exl3_layout_for(&catalog, 0, "w3", rank)?;
+            let l_w2 = Weights::exl3_layout_for(&catalog, 0, "w2", rank)?;
+            assert_eq!((l_w1.shape, l_w1.side), ([1152, 5120], TrellisSide::Output));
+            assert_eq!((l_w3.shape, l_w3.side), ([1152, 5120], TrellisSide::Output));
+            assert_eq!((l_w2.shape, l_w2.side), ([5120, 1152], TrellisSide::Input));
+            // Negative control: loading w2 with CoreSplit::Output would produce [2560, 2304] / Output (wrong!).
+            let wrong_w2 = v41_trellis_core::layout_from_catalog(
+                &catalog, "layers.0.ffn.shared_experts.w2", CoreSplit::Output, rank, 2,
+            )?;
+            assert_ne!(wrong_w2.side, TrellisSide::Input);
+            assert_ne!(wrong_w2.shape, [5120, 1152]);
+        }
+
+        // 2. Drive the actual TP2 loader `Weights::load_in_with_programs` on CPU fake DSO for both ranks.
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        for gpu in 0..2 {
+            fixture.configure_memory(&library, gpu, 256 << 20)?;
+        }
+        let programs = library.programs()?;
+        for rank in 0..2 {
+            let device = Device { library: &library, id: rank as i32 };
+            let budget = Weights::load_peak_device_bytes_for(&catalog, 0, rank)?;
+            let loaded = Weights::load_in_with_programs(device, &catalog, 0, budget, None, Some(&programs))?;
+            match &loaded.matrices {
+                [Matrix::Trellis(w1), Matrix::Trellis(w3), Matrix::Trellis(w2)] => {
+                    assert_eq!((w1.shape, w1.side), ([1152, 5120], TrellisSide::Output));
+                    assert_eq!((w3.shape, w3.side), ([1152, 5120], TrellisSide::Output));
+                    assert_eq!((w2.shape, w2.side), ([5120, 1152], TrellisSide::Input));
+                }
+                _ => anyhow::bail!("expected EXL3 trellis matrices for TP2 shared experts"),
+            }
+        }
+
+        // 3. Verify EXL3 TP2 shared workspace sizing prices exact trellis scratch (not FP8):
+        //    at 64 rows ~6.5 MB (vs ~0.44 MB FP8), at 4096 rows ~162 MB (vs ~27 MB FP8).
+        let bytes_64 = Storage::storage_bytes_for_catalog(&library, &catalog, 64, 64)?;
+        let bytes_4096 = Storage::storage_bytes_for_catalog(&library, &catalog, 4096, 4096)?;
+        let planes_64 = 64 * (2304 * 3 + 10240 * 3);
+        let planes_4096 = 4096 * (2304 * 3 + 10240 * 3);
+        let scratch_64 = v41_trellis_core::scratch_bytes_for_layout(&Weights::exl3_layout_for(&catalog, 0, "w1", 0)?, 64)?
+            + v41_trellis_core::scratch_bytes_for_layout(&Weights::exl3_layout_for(&catalog, 0, "w2", 0)?, 64)?;
+        let scratch_4096 = v41_trellis_core::scratch_bytes_for_layout(&Weights::exl3_layout_for(&catalog, 0, "w1", 0)?, 4096)?
+            + v41_trellis_core::scratch_bytes_for_layout(&Weights::exl3_layout_for(&catalog, 0, "w2", 0)?, 4096)?;
+        assert_eq!(bytes_64, scratch_64 + planes_64);
+        assert_eq!(bytes_4096, scratch_4096 + planes_4096);
+        assert!(scratch_64 > 6_000_000 && scratch_64 < 7_000_000, "unexpected 64-row EXL3 TP2 shared trellis scratch: {scratch_64}");
+        assert!(scratch_4096 > 150_000_000 && scratch_4096 < 170_000_000, "unexpected 4096-row EXL3 TP2 shared trellis scratch: {scratch_4096}");
+        Ok(())
     }
 }

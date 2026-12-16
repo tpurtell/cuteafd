@@ -319,9 +319,25 @@ impl ProjectionLayout {
     }
     pub fn allocate_packed<'a>(&self, device: Device<'a>, tag: Tag) -> Result<ProjectionScratch<'a>> {
         let layout = ProjectionScratchLayout { extents: self.extents.clone(), rows: self.rows };
-        let storage = layout.storage()?;
         let packed = layout.packed()?;
         let backing = Allocation::new(device, packed.bytes, tag)?;
+        self.bind_packed(device, backing)
+    }
+    /// Bind packed scratch regions onto a caller-owned arena backing view and
+    /// initialize its rotated-input pointer table. Shared by [`Self::allocate_packed`]
+    /// and family workspace arenas so region carving is never duplicated.
+    pub fn bind_packed<'a>(&self, device: Device<'a>, backing: Allocation<'a>) -> Result<ProjectionScratch<'a>> {
+        let layout = ProjectionScratchLayout { extents: self.extents.clone(), rows: self.rows };
+        let storage = layout.storage()?;
+        let packed = layout.packed()?;
+        ensure!(
+            backing.buffer.device_id == device.id && backing.buffer.bytes == packed.bytes,
+            "dense trellis packed scratch backing differs (device {} vs {}, bytes {} vs {})",
+            backing.buffer.device_id,
+            device.id,
+            backing.buffer.bytes,
+            packed.bytes
+        );
         let owner_regions: BTreeMap<&'static str, _> = storage.owners.keys().copied().zip(packed.regions).collect();
         let buffers = self.extents.iter().map(|(&name, &bytes)| {
             let (owner, offset) = if let Some(&offset) = storage.route_offsets.get(name) {

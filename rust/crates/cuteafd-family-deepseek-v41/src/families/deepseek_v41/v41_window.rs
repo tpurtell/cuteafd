@@ -619,10 +619,11 @@ impl<'a> WindowStorage<'a> {
         let scratch = plane("scratch")?;
         let alpha = plane("alpha")?;
         let stream = LoadStream { library, raw: library.cuda_stream_create()? };
-        unsafe { fp8.initialize_scratch(scratch.buffer, alpha.buffer, stream.raw)?; }
-        unsafe { library.cuda_stream_synchronize(stream.raw)?; }
+        let initialized = unsafe { fp8.initialize_scratch(scratch.buffer, alpha.buffer, stream.raw) };
+        let drained = unsafe { library.cuda_stream_synchronize(stream.raw) };
+        initialized.and(drained)?;
         let value = Self {
-            stream: LoadStream { library, raw: library.cuda_stream_create()? },
+            stream,
             commit_stream: LoadStream { library, raw: library.cuda_stream_create()? },
             backend: WindowStorageBackend::Fp8 { fp8, scratch, alpha },
             input: plane("input")?,

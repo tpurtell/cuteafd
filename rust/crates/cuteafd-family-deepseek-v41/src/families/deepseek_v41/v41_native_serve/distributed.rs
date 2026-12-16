@@ -84,17 +84,17 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let pushing = super::coordinator_push::wanted(&args, &catalog)?;
     let (_, embedding_total) = devices[0].run(|| lib.cuda_memory_info())?;
     let embedding = super::admission::embedding_placement(args.embedding_placement, embedding_total);
-    let target_arenas = crate::families::deepseek_v41::weight_layout::TargetArenas::new(&lib,
-        crate::families::deepseek_v41::weight_layout::target_layout(&catalog, Some(map),
-            embedding == crate::shared::memory::EmbedPlacement::Gpu,
-            crate::families::deepseek_v41::v41_tensors::head_mode(&catalog),
-            args.tp2_query_projection, args.tp2_output_projection)?)?;
     ensure!(
         !super::super::v41_trellis_core::has_exl3_core(&catalog)
             || !(args.tp2_query_projection || args.tp2_output_projection),
         "V4.1 EXL3 checkpoints do not support --tp2-query-projection or --tp2-output-projection"
     );
     let programs = super::super::v41_trellis_core::open_programs_if_exl3(&lib, &catalog)?;
+    let target_arenas = crate::families::deepseek_v41::weight_layout::TargetArenas::new(&lib,
+        crate::families::deepseek_v41::weight_layout::target_layout(&catalog, Some(map),
+            embedding == crate::shared::memory::EmbedPlacement::Gpu,
+            crate::families::deepseek_v41::v41_tensors::head_mode(&catalog),
+            args.tp2_query_projection, args.tp2_output_projection)?)?;
     let recorder = crate::shared::experts::rtx::dense::Recorder::start(pushing)?;
     let weights = BackboneLaneWeights::load_in_with_programs(&lib, &catalog, 16 << 20, Some(map),
         args.tp2_query_projection, args.tp2_output_projection, Some(&target_arenas), programs.as_ref())?;

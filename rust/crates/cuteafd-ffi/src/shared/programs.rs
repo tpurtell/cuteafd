@@ -1021,6 +1021,14 @@ pub struct BoundProgram<'a> {
     index: u32,
     spec: ProgramSpec,
 }
+fn program_launch_error(name: &str, status: crate::CuteafdStatus) -> anyhow::Error {
+    crate::memory_ledger::capture_failure(anyhow::Error::new(crate::NativeStatusError {
+        context: format!("{name} launch"),
+        status,
+        detail: format!("{name} launch failed with CUDA status {status}"),
+    }))
+}
+
 impl BoundProgram<'_> {
     pub fn spec(&self) -> &ProgramSpec {
         &self.spec
@@ -1036,7 +1044,7 @@ impl BoundProgram<'_> {
         let slots: Vec<u64> = scalars.iter().map(|s| s.slot()).collect();
         // SAFETY: ABI counts/kinds checked above, extents guaranteed by caller, and `self.owner` pins the kernel DSO.
         let status = unsafe { (self.owner.dispatch.launch)(self.index, pointers.as_ptr(), slots.as_ptr(), stream) };
-        if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("{} launch failed with status {status}", self.spec.name))); }
+        if status != 0 { return Err(program_launch_error(&self.spec.name, status)); }
         Ok(())
     }
 }
@@ -1103,7 +1111,7 @@ impl<'a> Program<'a> {
         // SAFETY: counts and kinds were checked against the native table; `self.owner` pins the kernel DSO;
         // the caller guarantees pointer validity (see the function contract).
         let status = unsafe { (self.owner.dispatch.launch)(self.index, pointers.as_ptr(), slots.as_ptr(), stream) };
-        if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("{} launch failed with status {status}", self.spec.name))); }
+        if status != 0 { return Err(program_launch_error(&self.spec.name, status)); }
         Ok(())
     }
 }
@@ -4758,6 +4766,53 @@ __attribute__((visibility("default"))) int32_t cuteafd_kernels_program_launch(
                 drop(pre_opened);
             }
             other => bail!("unexpected mode {other}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn program_and_bound_program_launch_failures_carry_native_status_error() -> Result<()> {
+        let tmp = test_tempdir();
+        let events = tmp.path().join("events.txt");
+        let native = build_split_native(tmp.path(), "libcuteafd_native.so", &events);
+        let _kernels = build_kernels_dso(tmp.path(), "libcuteafd_kernels.so", &[("dense_prog", 1, "i")], 42, None, false);
+        // SAFETY: self-contained CPU-only mock DSOs compiled in this test.
+        let library = unsafe { NativeLibrary::load(&native)? };
+        let programs = library.programs()?;
+        let program = programs.program("dense_prog", &["out"])?;
+        let bound = program.bind();
+
+        for (label, err) in [
+            (
+                "Program::launch",
+                // SAFETY: mock DSO returns non-zero status 1 when ptrs[0] is null without dereferencing it.
+                unsafe { program.launch(&[std::ptr::null_mut()], &[Scalar::I32(1)], std::ptr::null_mut()) }
+                    .expect_err("null pointer launch must fail"),
+            ),
+            (
+                "BoundProgram::launch",
+                // SAFETY: mock DSO returns non-zero status 1 when ptrs[0] is null without dereferencing it.
+                unsafe { bound.launch(&[std::ptr::null_mut()], &[Scalar::I32(1)], std::ptr::null_mut()) }
+                    .expect_err("null pointer bound launch must fail"),
+            ),
+        ] {
+            let native_err = err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<crate::NativeStatusError>())
+                .unwrap_or_else(|| panic!("{label} must carry NativeStatusError: {err:#}"));
+            assert_eq!(native_err.status, 1, "{label}");
+            assert!(
+                native_err.detail.contains("failed with CUDA status 1"),
+                "{label} detail must retain CUDA status string: {}",
+                native_err.detail
+            );
+            // Wrapping inside DenseTrellisError::Program must preserve NativeStatusError in the chain.
+            let wrapped = anyhow::Error::new(crate::dense_trellis::DenseTrellisError::Program(err));
+            let chained = wrapped
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<crate::NativeStatusError>())
+                .unwrap_or_else(|| panic!("{label} wrapped in DenseTrellisError::Program lost NativeStatusError: {wrapped:#}"));
+            assert_eq!(chained.status, 1, "{label} wrapped");
         }
         Ok(())
     }

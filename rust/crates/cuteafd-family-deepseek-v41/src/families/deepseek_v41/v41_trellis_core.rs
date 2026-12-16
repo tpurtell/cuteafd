@@ -7,7 +7,7 @@ use crate::shared::memory::weight_arena::{weight_allocation, DeviceWeightArena};
 use crate::shared::memory::Tag;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_ffi::dense_trellis::{DenseTrellisDispatch, DenseTrellisPolicy, GroupedWorkspace, TrellisDType, GROUPS};
+use cuteafd_ffi::dense_trellis::{DenseTrellisDispatch, DenseTrellisPolicy, TrellisDType};
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41PeerCopy};
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
@@ -248,6 +248,102 @@ fn module_checkpoint(catalog: &OfficialV41Catalog, layout: &CoreWeightLayout) ->
     })
 }
 
+/// Reusable per-loader mount + CUDA stream session so multi-module EXL3 loads
+/// (8-slice `wo_a`, attention projections, shared experts, and MTP stages) share
+/// one `DenseLoad::mount` and one stream instead of creating one per module.
+pub struct ModuleLoader<'a> {
+    device: Device<'a>,
+    dense: DenseLoad<'a>,
+    stream: *mut c_void,
+}
+
+impl<'a> ModuleLoader<'a> {
+    pub fn new(device: Device<'a>) -> Result<Self> {
+        let stream = device.run(|| device.library.cuda_stream_create())?;
+        Ok(Self {
+            device,
+            dense: DenseLoad::mount(device.library),
+            stream,
+        })
+    }
+
+    /// Enqueue one V4.1 EXL3 dense module load onto this loader's shared stream.
+    ///
+    /// Supports both mount and coordinator-push recording transparently. Call
+    /// [`Self::finish`] once all modules on this loader have been enqueued.
+    pub fn load_module_in(
+        &self,
+        catalog: &OfficialV41Catalog,
+        stem: &str,
+        split: CoreSplit,
+        rank: usize,
+        ranks: usize,
+        arena: Option<&DeviceWeightArena<'a>>,
+        tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
+    ) -> Result<CoreWeights<'a>> {
+        let layout = layout_from_catalog(catalog, stem, split, rank, ranks)?;
+        let checkpoint = module_checkpoint(catalog, &layout)?;
+        self.device.run(|| {
+            layout.load_recorded_with(self.device, &checkpoint, &self.dense, self.stream, |name, bytes| {
+                weight_allocation(self.device, arena, name, bytes, tag)
+            })
+        })
+    }
+
+    /// Enqueue all 8 `attn.wo_a.slice.{0..7}` EXL3 modules in exact output-concatenation
+    /// order on this loader's shared stream.
+    pub fn load_grouped_wo_a_in(
+        &self,
+        catalog: &OfficialV41Catalog,
+        prefix: &str,
+        arena: Option<&DeviceWeightArena<'a>>,
+        tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
+    ) -> Result<[CoreWeights<'a>; WO_A_SLICES]> {
+        let mut slices = Vec::with_capacity(WO_A_SLICES);
+        for slice in 0..WO_A_SLICES {
+            let stem = format!("{prefix}.slice.{slice}");
+            let weights = self.load_module_in(catalog, &stem, CoreSplit::Whole, 0, 1, arena, tag)?;
+            ensure!(
+                weights.shape == [WO_A_SLICE_OUT, WO_A_SLICE_IN] && weights.side == TrellisSide::Output,
+                "{stem}: unexpected wo_a EXL3 slice shape {:?} or side {:?}",
+                weights.shape,
+                weights.side
+            );
+            slices.push(weights);
+        }
+        slices
+            .try_into()
+            .ok()
+            .context("expected eight EXL3 wo_a slices")
+    }
+
+    /// Drain and destroy the shared CUDA stream, returning any synchronization error.
+    pub fn finish(mut self) -> Result<()> {
+        let stream = std::mem::replace(&mut self.stream, std::ptr::null_mut());
+        if stream.is_null() {
+            return Ok(());
+        }
+        self.device.run(|| unsafe {
+            let sync = self.device.library.cuda_stream_synchronize(stream);
+            let destroy = self.device.library.cuda_stream_destroy(stream);
+            sync.and(destroy)
+        })
+    }
+}
+
+impl Drop for ModuleLoader<'_> {
+    fn drop(&mut self) {
+        let stream = std::mem::replace(&mut self.stream, std::ptr::null_mut());
+        if !stream.is_null() {
+            let _ = self.device.run(|| unsafe {
+                let sync = self.device.library.cuda_stream_synchronize(stream);
+                let destroy = self.device.library.cuda_stream_destroy(stream);
+                sync.and(destroy)
+            });
+        }
+    }
+}
+
 /// Load one V4.1 EXL3 dense module into `arena` (or standalone tagged allocation)
 /// through the shared [`CoreWeightLayout::load_recorded_with`] recipe.
 ///
@@ -262,24 +358,14 @@ pub fn load_module_in<'a>(
     arena: Option<&DeviceWeightArena<'a>>,
     tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
 ) -> Result<CoreWeights<'a>> {
-    let layout = layout_from_catalog(catalog, stem, split, rank, ranks)?;
-    let checkpoint = module_checkpoint(catalog, &layout)?;
-    let dense = DenseLoad::mount(device.library);
-    let stream = device.run(|| device.library.cuda_stream_create())?;
-    let loaded = device.run(|| {
-        layout.load_recorded_with(device, &checkpoint, &dense, stream, |name, bytes| {
-            weight_allocation(device, arena, name, bytes, tag)
-        })
-    });
-    let drained = device.run(|| unsafe {
-        let sync = device.library.cuda_stream_synchronize(stream);
-        let destroy = device.library.cuda_stream_destroy(stream);
-        sync.and(destroy)
-    });
+    let loader = ModuleLoader::new(device)?;
+    let loaded = loader.load_module_in(catalog, stem, split, rank, ranks, arena, tag);
+    let drained = loader.finish();
     drained.and(loaded)
 }
 
-/// Load all 8 `attn.wo_a.slice.{0..7}` EXL3 modules in exact output-concatenation order.
+/// Load all 8 `attn.wo_a.slice.{0..7}` EXL3 modules in exact output-concatenation order
+/// over a single shared [`ModuleLoader`].
 pub fn load_grouped_wo_a_in<'a>(
     device: Device<'a>,
     catalog: &OfficialV41Catalog,
@@ -287,22 +373,10 @@ pub fn load_grouped_wo_a_in<'a>(
     arena: Option<&DeviceWeightArena<'a>>,
     tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
 ) -> Result<[CoreWeights<'a>; WO_A_SLICES]> {
-    let mut slices = Vec::with_capacity(WO_A_SLICES);
-    for slice in 0..WO_A_SLICES {
-        let stem = format!("{prefix}.slice.{slice}");
-        let weights = load_module_in(device, catalog, &stem, CoreSplit::Whole, 0, 1, arena, tag)?;
-        ensure!(
-            weights.shape == [WO_A_SLICE_OUT, WO_A_SLICE_IN] && weights.side == TrellisSide::Output,
-            "{stem}: unexpected wo_a EXL3 slice shape {:?} or side {:?}",
-            weights.shape,
-            weights.side
-        );
-        slices.push(weights);
-    }
-    slices
-        .try_into()
-        .ok()
-        .context("expected eight EXL3 wo_a slices")
+    let loader = ModuleLoader::new(device)?;
+    let loaded = loader.load_grouped_wo_a_in(catalog, prefix, arena, tag);
+    let drained = loader.finish();
+    drained.and(loaded)
 }
 
 /// Load an exact-row [`Projection`] matching `weights` on `device` for up to `rows` live rows.
@@ -347,6 +421,30 @@ pub fn packed_scratch_bytes(projection: &Projection<'_>, rows: usize) -> Result<
     scratch_layout.packed_bytes()
 }
 
+/// Compute the exact packed scratch byte extent from offline header metadata alone
+/// (matching [`packed_scratch_bytes`] without requiring loaded GPU programs).
+pub fn scratch_bytes_for_layout(layout: &CoreWeightLayout, rows: usize) -> Result<usize> {
+    let side = match layout.side {
+        TrellisSide::Output => 1,
+        TrellisSide::Input => 2,
+    };
+    let fused = ProjectionScratchLayout::has_fused_k8_route(
+        layout.shape[1],
+        layout.shape[0],
+        side,
+        layout.width(),
+    );
+    ProjectionScratchLayout::for_exact_core(
+        layout.shape[1],
+        layout.shape[0],
+        rows,
+        fused,
+        layout.codebook.native_name(layout.bits),
+        layout.width(),
+    )?
+    .packed_bytes()
+}
+
 /// Compute the exact packed scratch byte extent for `weights` at `rows` using `programs`
 /// without allocating GPU scratch.
 pub fn scratch_bytes_for_weights(
@@ -371,62 +469,14 @@ pub fn allocate_packed_scratch<'a>(
 }
 
 /// Bind a [`ProjectionScratch`] directly onto a caller-owned `backing` allocation
-/// (for example a `"scratch"` view carved out of a `v41_workspace` arena), initializing
-/// its rotated-input pointer table on `device` with zero extra device allocations.
+/// (for example a `"scratch"` view carved out of a `v41_workspace` arena), delegating
+/// directly to [`ProjectionLayout::bind_packed`] with zero extra device allocations.
 pub fn bind_packed_scratch<'a>(
     device: Device<'a>,
     layout: &ProjectionLayout,
     backing: Allocation<'a>,
 ) -> Result<ProjectionScratch<'a>> {
-    let scratch_layout = ProjectionScratchLayout {
-        extents: layout.extents.clone(),
-        rows: layout.rows,
-    };
-    let storage = scratch_layout.storage()?;
-    let packed = scratch_layout.packed()?;
-    ensure!(
-        backing.buffer.bytes >= packed.bytes && backing.device.id == device.id,
-        "packed trellis scratch backing ({} B on GPU {}) differs from required {} B on GPU {}",
-        backing.buffer.bytes,
-        backing.device.id,
-        packed.bytes,
-        device.id,
-    );
-    let owner_regions: BTreeMap<&'static str, _> = storage
-        .owners
-        .keys()
-        .copied()
-        .zip(packed.regions)
-        .collect();
-    let buffers = layout
-        .extents
-        .iter()
-        .map(|(&name, &bytes)| {
-            let (owner, offset) = if let Some(&offset) = storage.route_offsets.get(name) {
-                ("route arena", offset)
-            } else {
-                (name, 0)
-            };
-            let region = &owner_regions[owner];
-            Ok((
-                name,
-                crate::shared::prefix::view(backing.buffer, region.start + offset, bytes)?,
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    if let Some(&table_bytes) = layout.extents.get("table") {
-        let pointer = if table_bytes >= GROUPS * 8 {
-            GroupedWorkspace::pointer_table(buffers["rotated"])?
-        } else {
-            (buffers["rotated"].ptr as u64).to_le_bytes().to_vec()
-        };
-        device.run(|| device.library.copy_h2d(buffers["table"], &pointer))?;
-    }
-    Ok(ProjectionScratch {
-        _owners: BTreeMap::from([("projection arena", backing)]),
-        buffers,
-        rows: layout.rows,
-    })
+    layout.bind_packed(device, backing)
 }
 
 /// Record `trellis`, `suh`, and `svh` into `inventory` under `{stem}.{trellis,suh,svh}`.
@@ -620,7 +670,7 @@ impl<'a> DsparkDenseTrellisWeights<'a> {
         Ok(total)
     }
 
-    /// Load all MTP `0..3` dense EXL3 weights into `arena` on `device`.
+    /// Load all MTP `0..3` dense EXL3 weights into `arena` on `device` over one shared [`ModuleLoader`].
     pub fn load_in(
         device: Device<'a>,
         programs: &'a Programs<'a>,
@@ -628,18 +678,19 @@ impl<'a> DsparkDenseTrellisWeights<'a> {
         arena: Option<&DeviceWeightArena<'a>>,
     ) -> Result<Self> {
         let tag = ArenaTag::weights("v41/dspark");
-        let main_proj = load_module_in(device, catalog, "mtp.0.main_proj", CoreSplit::Whole, 0, 1, arena, tag)?;
+        let loader = ModuleLoader::new(device)?;
+        let main_proj = loader.load_module_in(catalog, "mtp.0.main_proj", CoreSplit::Whole, 0, 1, arena, tag)?;
         ensure!(main_proj.shape == [5120, 15360], "mtp.0.main_proj EXL3 shape differs: {:?}", main_proj.shape);
         let mut stages = Vec::with_capacity(3);
         for stage in 0..3 {
-            let wq_a = load_module_in(device, catalog, &format!("mtp.{stage}.attn.wq_a"), CoreSplit::Whole, 0, 1, arena, tag)?;
-            let wq_b = load_module_in(device, catalog, &format!("mtp.{stage}.attn.wq_b"), CoreSplit::Whole, 0, 1, arena, tag)?;
-            let wkv = load_module_in(device, catalog, &format!("mtp.{stage}.attn.wkv"), CoreSplit::Whole, 0, 1, arena, tag)?;
-            let wo_a = load_grouped_wo_a_in(device, catalog, &format!("mtp.{stage}.attn.wo_a"), arena, tag)?;
-            let wo_b = load_module_in(device, catalog, &format!("mtp.{stage}.attn.wo_b"), CoreSplit::Whole, 0, 1, arena, tag)?;
-            let w1 = load_module_in(device, catalog, &format!("mtp.{stage}.ffn.shared_experts.w1"), CoreSplit::Whole, 0, 1, arena, tag)?;
-            let w3 = load_module_in(device, catalog, &format!("mtp.{stage}.ffn.shared_experts.w3"), CoreSplit::Whole, 0, 1, arena, tag)?;
-            let w2 = load_module_in(device, catalog, &format!("mtp.{stage}.ffn.shared_experts.w2"), CoreSplit::Whole, 0, 1, arena, tag)?;
+            let wq_a = loader.load_module_in(catalog, &format!("mtp.{stage}.attn.wq_a"), CoreSplit::Whole, 0, 1, arena, tag)?;
+            let wq_b = loader.load_module_in(catalog, &format!("mtp.{stage}.attn.wq_b"), CoreSplit::Whole, 0, 1, arena, tag)?;
+            let wkv = loader.load_module_in(catalog, &format!("mtp.{stage}.attn.wkv"), CoreSplit::Whole, 0, 1, arena, tag)?;
+            let wo_a = loader.load_grouped_wo_a_in(catalog, &format!("mtp.{stage}.attn.wo_a"), arena, tag)?;
+            let wo_b = loader.load_module_in(catalog, &format!("mtp.{stage}.attn.wo_b"), CoreSplit::Whole, 0, 1, arena, tag)?;
+            let w1 = loader.load_module_in(catalog, &format!("mtp.{stage}.ffn.shared_experts.w1"), CoreSplit::Whole, 0, 1, arena, tag)?;
+            let w3 = loader.load_module_in(catalog, &format!("mtp.{stage}.ffn.shared_experts.w3"), CoreSplit::Whole, 0, 1, arena, tag)?;
+            let w2 = loader.load_module_in(catalog, &format!("mtp.{stage}.ffn.shared_experts.w2"), CoreSplit::Whole, 0, 1, arena, tag)?;
             ensure!(
                 wq_a.shape == [1280, 5120]
                     && wq_b.shape == [32768, 1280]
@@ -659,6 +710,7 @@ impl<'a> DsparkDenseTrellisWeights<'a> {
                 shared: [w1, w3, w2],
             });
         }
+        loader.finish()?;
         Ok(Self {
             programs,
             main_proj,
@@ -911,5 +963,492 @@ mod tests {
             }
         }
         assert_eq!(actual, expected);
+    }
+
+    fn bf16_to_f32(bits: u16) -> f32 {
+        f32::from_bits(u32::from(bits) << 16)
+    }
+
+    fn f32_to_bf16(value: f32) -> u16 {
+        crate::families::deepseek_v41::v41_tensors::f32_to_bf16_rne(value)
+    }
+
+    /// Exact EXL3 MUL1 16-bit state decode (`codebook.cuh`: byte-sum + FP16 FMA).
+    fn mul1_decode_code(code: u16) -> f64 {
+        use crate::families::deepseek_v41::v41_tensors::f16_bits_to_f32;
+        let raw = u32::from(code).wrapping_mul(0x83dc_d12d);
+        let byte_sum = (raw & 0xff) + ((raw >> 8) & 0xff) + ((raw >> 16) & 0xff) + ((raw >> 24) & 0xff);
+        let h = f64::from(f16_bits_to_f32((0x6400u32 + byte_sum) as u16));
+        let kinv = f64::from(f16_bits_to_f32(0x1eee));
+        let kbias = f64::from(f16_bits_to_f32(0xc931));
+        h * kinv + kbias
+    }
+
+    /// Normalized blockwise Sylvester H128 transform in F64 along `values` (length multiple of 128).
+    fn hadamard128_in_place(values: &mut [f64]) {
+        assert_eq!(values.len() % 128, 0);
+        let scale = 1.0f64 / (128.0f64).sqrt();
+        for block in values.chunks_exact_mut(128) {
+            let mut step = 1usize;
+            while step < 128 {
+                for base in (0..128).step_by(step * 2) {
+                    for i in 0..step {
+                        let a = block[base + i];
+                        let b = block[base + i + step];
+                        block[base + i] = a + b;
+                        block[base + i + step] = a - b;
+                    }
+                }
+                step *= 2;
+            }
+            for v in block.iter_mut() {
+                *v *= scale;
+            }
+        }
+    }
+
+    /// Decode a K5 checkpoint trellis tile `[80]` u16 words into its `[16, 16]` (`[k, n]`) inner F64 matrix.
+    fn decode_k5_mul1_tile(tile_words: &[u16; 80]) -> [[f64; 16]; 16] {
+        // Tensor-core lane-to-tile inverse permutation (matches `_tile_permutation`).
+        let mut perm = [0usize; 256];
+        for lane in 0..32usize {
+            let row = (lane % 4) * 2;
+            let col = lane / 4;
+            let entries = [
+                row * 16 + col,
+                (row + 1) * 16 + col,
+                (row + 8) * 16 + col,
+                (row + 9) * 16 + col,
+                row * 16 + col + 8,
+                (row + 1) * 16 + col + 8,
+                (row + 8) * 16 + col + 8,
+                (row + 9) * 16 + col + 8,
+            ];
+            for (j, pos) in entries.into_iter().enumerate() {
+                perm[pos] = lane * 8 + j;
+            }
+        }
+        // Pair-swap adjacent u16 words to match checkpoint -> bit-stream word order.
+        let mut words = [0u32; 80];
+        for i in (0..80).step_by(2) {
+            words[i] = u32::from(tile_words[i + 1]);
+            words[i + 1] = u32::from(tile_words[i]);
+        }
+        let bits = 5usize;
+        let mask = (1u32 << bits) - 1;
+        let mut symbols = [0u32; 256];
+        for grp in 0..16usize {
+            let w = &words[grp * bits..(grp + 1) * bits];
+            for pos in 0..16usize {
+                let word = (pos * bits) / 16;
+                let shift = (pos * bits) % 16;
+                let value = if shift + bits <= 16 {
+                    w[word] >> (16 - shift - bits)
+                } else {
+                    let second = shift + bits - 16;
+                    (w[word] << second) | (w[word + 1] >> (16 - second))
+                };
+                symbols[pos * 16 + grp] = value & mask;
+            }
+        }
+        let warmup = (16 + bits - 1) / bits - 1; // 3 for K5
+        let mut decoded_flat = [0.0f64; 256];
+        for i in 0..256usize {
+            let mut code = 0u32;
+            for step in 0..=warmup {
+                let src_idx = (i + 256 - warmup + step) % 256;
+                code |= symbols[src_idx] << (bits * (warmup - step));
+            }
+            decoded_flat[i] = mul1_decode_code((code & 0xffff) as u16);
+        }
+        let mut out = [[0.0f64; 16]; 16];
+        for idx in 0..256usize {
+            out[idx / 16][idx % 16] = decoded_flat[perm[idx]];
+        }
+        out
+    }
+
+    /// Independent host inverse (or forward) RoPE + 8-slice EXL3 MUL1 reference matching
+    /// `v41_attention_ops.cu:23-26, 73-84` and `exllamav3_torch._forward_chunked`.
+    fn reference_grouped_wo_a(
+        input_bf16: &[u16],
+        freqs_f32: &[f32],
+        slices_tiles: &[Vec<[u16; 80]>; WO_A_SLICES],
+        slices_suh: &[Vec<f64>; WO_A_SLICES],
+        slices_svh: &[Vec<f64>; WO_A_SLICES],
+        rows: usize,
+        inverse_rope: bool,
+        slice_order: [usize; WO_A_SLICES],
+    ) -> Vec<f32> {
+        // 1. Host RoPE on dims 448..512 of each of the 64 heads (512 dims/head = 32768/row).
+        let mut rotated = vec![0.0f64; rows * WO_A_SLICES * WO_A_SLICE_IN];
+        for r in 0..rows {
+            for h in 0..64usize {
+                let base = (r * 64 + h) * 512;
+                for i in 0..448usize {
+                    rotated[base + i] = f64::from(bf16_to_f32(input_bf16[base + i]));
+                }
+                for pair in 0..32usize {
+                    let i = 448 + pair * 2;
+                    let x = bf16_to_f32(input_bf16[base + i]);
+                    let y = bf16_to_f32(input_bf16[base + i + 1]);
+                    let c = freqs_f32[r * 64 + pair * 2];
+                    let s = if inverse_rope {
+                        -freqs_f32[r * 64 + pair * 2 + 1]
+                    } else {
+                        freqs_f32[r * 64 + pair * 2 + 1]
+                    };
+                    let rx = bf16_to_f32(f32_to_bf16(x.mul_add(c, -(y * s))));
+                    let ry = bf16_to_f32(f32_to_bf16(y.mul_add(c, x * s)));
+                    rotated[base + i] = f64::from(rx);
+                    rotated[base + i + 1] = f64::from(ry);
+                }
+            }
+        }
+        // 2. For each of the 8 slices: y_g = H128(H128(x_g * suh_g) @ inner_g) * svh_g.
+        let mut out = vec![0.0f32; rows * WO_A_SLICES * WO_A_SLICE_OUT];
+        let k16 = WO_A_SLICE_IN / 16; // 256
+        let n16 = WO_A_SLICE_OUT / 16; // 64
+        for (g, &w_idx) in slice_order.iter().enumerate() {
+            // Decode unique tile prototypes once (indexed by tile_idx % tiles.len()).
+            let decoded_tiles: Vec<[[f64; 16]; 16]> =
+                slices_tiles[w_idx].iter().map(decode_k5_mul1_tile).collect();
+            let suh = &slices_suh[w_idx];
+            let svh = &slices_svh[w_idx];
+            for r in 0..rows {
+                let x_src = &rotated[r * 32768 + g * WO_A_SLICE_IN..r * 32768 + (g + 1) * WO_A_SLICE_IN];
+                let mut xh = vec![0.0f64; WO_A_SLICE_IN];
+                for k in 0..WO_A_SLICE_IN {
+                    xh[k] = x_src[k] * suh[k];
+                }
+                hadamard128_in_place(&mut xh);
+                let mut acc = vec![0.0f64; WO_A_SLICE_OUT];
+                for kt in 0..k16 {
+                    let x_blk = &xh[kt * 16..(kt + 1) * 16];
+                    for nt in 0..n16 {
+                        let tile = &decoded_tiles[(kt * n16 + nt) % decoded_tiles.len()];
+                        let acc_blk = &mut acc[nt * 16..(nt + 1) * 16];
+                        for ki in 0..16 {
+                            let xv = x_blk[ki];
+                            let row = &tile[ki];
+                            for ni in 0..16 {
+                                acc_blk[ni] += xv * row[ni];
+                            }
+                        }
+                    }
+                }
+                hadamard128_in_place(&mut acc);
+                let dst = &mut out[r * 8192 + g * WO_A_SLICE_OUT..r * 8192 + (g + 1) * WO_A_SLICE_OUT];
+                for n in 0..WO_A_SLICE_OUT {
+                    dst[n] = (acc[n] * svh[n]) as f32;
+                }
+            }
+        }
+        out
+    }
+
+    /// Real SM120 GPU oracle for [`enqueue_grouped_wo_a`]:
+    /// - 8 distinguishable K5 MUL1 `[1024, 4096]` slices (distinct trellis patterns, `suh`, `svh`)
+    /// - Nonzero distinct positions `[7, 42, 137]` with non-trivial RoPE angles in dims `448..512`
+    /// - Compares GPU eager output against independent host decoded reference (inverse RoPE + MUL1)
+    /// - Proves `input` buffer is not mutated in place
+    /// - Captures `enqueue_grouped_wo_a` into a CUDA graph, zeroes output, replays, and asserts bit-exactness
+    /// - Negative controls verify swapped slices AND flipped RoPE sign both fail the reference bar.
+    ///
+    /// Run on SM120 GPU with `CUTEAFD_NATIVE_LIBRARY` and `CUTEAFD_PROGRAM_MANIFEST` (or installed `/opt/cuteafd/share/PROGRAMS.json`):
+    /// `cargo test -p cuteafd-family-deepseek-v41 --lib grouped_wo_a_gpu_matches_decoded_reference_with_rope_and_graph_replay -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires SM120 GPU with V4.1 dense-trellis K5 v41_o_a_slice_k5 cubins"]
+    fn grouped_wo_a_gpu_matches_decoded_reference_with_rope_and_graph_replay() -> Result<()> {
+        use crate::families::deepseek_v41::v41_tensors::f16_bits_to_f32;
+        use cuteafd_core::DType;
+        use cuteafd_loader_io::formats::exl3_storage::exl3_module;
+        use cuteafd_loader_io::{LoadedTensor, SafetensorsTensorMetadata};
+
+        let lib_path = std::env::var("CUTEAFD_NATIVE_LIBRARY")
+            .unwrap_or_else(|_| "/opt/cuteafd/lib/libcuteafd_native.so".to_owned());
+        // SAFETY: integration test loads operator-supplied or installed native library.
+        let library = unsafe { NativeLibrary::load(Path::new(&lib_path))? };
+        let programs = open_programs(&library)?;
+        let device = Device { library: &library, id: 0 };
+        device.run(|| library.cuda_set_device(0))?;
+
+        let rows = 3usize;
+        let positions: [i64; 3] = [7, 42, 137];
+        // Build 64-float RoPE (cos, sin) frequency table per row for dims 448..512 (32 complex pairs).
+        let mut freqs_f32 = vec![0.0f32; rows * 64];
+        for (r, &pos) in positions.iter().enumerate() {
+            for pair in 0..32usize {
+                let theta = (pos as f64) * 10_000.0f64.powf(-((2 * pair) as f64) / 64.0);
+                freqs_f32[r * 64 + pair * 2] = theta.cos() as f32;
+                freqs_f32[r * 64 + pair * 2 + 1] = theta.sin() as f32;
+            }
+        }
+        // Build deterministic BF16 input [rows, 32768] with strong signal across both unrotated
+        // (0..448) and RoPE-rotated (448..512) dims of all 64 heads.
+        let mut input_bf16 = vec![0u16; rows * 32768];
+        for r in 0..rows {
+            for h in 0..64usize {
+                for d in 0..512usize {
+                    let seed = ((r * 65537 + h * 1009 + d * 37 + 13) % 199) as f32 / 99.5 - 1.0;
+                    // Amplify rotated tail dims so flipping RoPE sign causes large divergence.
+                    let amp = if d >= 448 { 2.5 } else { 0.35 };
+                    input_bf16[(r * 64 + h) * 512 + d] = f32_to_bf16(seed * amp);
+                }
+            }
+        }
+        let input_bytes: Vec<u8> = input_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let freq_bytes: Vec<u8> = freqs_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        // Build 8 distinguishable K5 MUL1 [1024, 4096] slices with distinct trellis tile banks,
+        // distinct `suh` sign vectors, and distinct `svh` FP16 scale/sign vectors.
+        let k16 = WO_A_SLICE_IN / 16; // 256
+        let n16 = WO_A_SLICE_OUT / 16; // 64
+        let mut slices_tiles: Vec<Vec<[u16; 80]>> = Vec::with_capacity(WO_A_SLICES);
+        let mut slices_suh: Vec<Vec<f64>> = Vec::with_capacity(WO_A_SLICES);
+        let mut slices_svh: Vec<Vec<f64>> = Vec::with_capacity(WO_A_SLICES);
+        let mut gpu_slices: Vec<CoreWeights<'_>> = Vec::with_capacity(WO_A_SLICES);
+
+        // FP16 constants covering distinct magnitudes/signs per slice (exact binary16 encodings).
+        const SLICE_SVH_F16: [u16; 8] = [
+            0x3400, // +0.25
+            0xb600, // -0.375
+            0x3800, // +0.50
+            0xba00, // -0.625
+            0x3a00, // +0.75
+            0xbb00, // -0.875
+            0x3c00, // +1.00
+            0xbd00, // -1.25
+        ];
+
+        for g in 0..WO_A_SLICES {
+            // 17 distinct non-trivial K5 tile prototypes per slice, tiled cyclically across 256*64 tiles.
+            let mut tile_bank = Vec::with_capacity(17);
+            for t in 0..17usize {
+                let mut words = [0u16; 80];
+                for (w_idx, slot) in words.iter_mut().enumerate() {
+                    let v = ((g + 1) as u64)
+                        .wrapping_mul(0x9e37_79b9)
+                        ^ ((t + 3) as u64).wrapping_mul(0xbf58_476d)
+                        ^ ((w_idx + 11) as u64).wrapping_mul(0x94d0_49bb);
+                    *slot = (v ^ (v >> 16)) as u16;
+                }
+                tile_bank.push(words);
+            }
+            let mut trellis_bytes = Vec::with_capacity(k16 * n16 * 80 * 2);
+            for tile_idx in 0..(k16 * n16) {
+                for &w in &tile_bank[tile_idx % tile_bank.len()] {
+                    trellis_bytes.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            let mut suh_bytes = Vec::with_capacity(WO_A_SLICE_IN * 2);
+            let mut suh_f64 = Vec::with_capacity(WO_A_SLICE_IN);
+            for k in 0..WO_A_SLICE_IN {
+                let neg = ((k * 7 + g * 13 + 3) % 5) < 2;
+                let bits = if neg { 0xbc00u16 } else { 0x3c00u16 }; // -1.0 / +1.0
+                suh_bytes.extend_from_slice(&bits.to_le_bytes());
+                suh_f64.push(f64::from(f16_bits_to_f32(bits)));
+            }
+            let mut svh_bytes = Vec::with_capacity(WO_A_SLICE_OUT * 2);
+            let mut svh_f64 = Vec::with_capacity(WO_A_SLICE_OUT);
+            for n in 0..WO_A_SLICE_OUT {
+                let base = SLICE_SVH_F16[g];
+                let flip = if ((n * 11 + g * 5) % 3) == 0 { 0x8000u16 } else { 0 };
+                let bits = base ^ flip;
+                svh_bytes.extend_from_slice(&bits.to_le_bytes());
+                svh_f64.push(f64::from(f16_bits_to_f32(bits)));
+            }
+            let mul1_bytes = 0x83dc_d12du32.to_le_bytes().to_vec();
+            let stem = format!("layers.0.attn.wo_a.slice.{g}");
+            let meta = |suffix: &str, dtype: DType, shape: Vec<usize>, bytes: usize| SafetensorsTensorMetadata {
+                name: format!("{stem}.{suffix}"),
+                dtype,
+                shape,
+                byte_offset: 0,
+                byte_length: bytes as u64,
+            };
+            let metas = BTreeMap::from([
+                ("trellis", meta("trellis", DType::I16, vec![k16, n16, 80], trellis_bytes.len())),
+                ("suh", meta("suh", DType::F16, vec![WO_A_SLICE_IN], suh_bytes.len())),
+                ("svh", meta("svh", DType::F16, vec![WO_A_SLICE_OUT], svh_bytes.len())),
+                ("mul1", meta("mul1", DType::I32, vec![1], mul1_bytes.len())),
+            ]);
+            let suffixes: Vec<&str> = metas.keys().copied().collect();
+            let module = exl3_module(&stem, &suffixes, |s| metas.get(s))?;
+            let proj = CoreProjection {
+                stem: stem.clone(),
+                shape: [WO_A_SLICE_OUT, WO_A_SLICE_IN],
+                stored_outputs: WO_A_SLICE_OUT,
+                bits: 5,
+                codebook: Exl3Codebook::Mul1,
+                rotation: 128,
+                split: CoreSplit::Whole,
+                source_bytes: (trellis_bytes.len() + suh_bytes.len() + svh_bytes.len() + mul1_bytes.len()) as u64,
+            };
+            let layout = CoreWeightLayout::new(&proj, TrellisSide::Output, 0, 1)?;
+            let loaded = layout.pack(&module, |name| {
+                let (suffix, bytes) = if name.ends_with(".trellis") {
+                    ("trellis", trellis_bytes.clone())
+                } else if name.ends_with(".suh") {
+                    ("suh", suh_bytes.clone())
+                } else if name.ends_with(".svh") {
+                    ("svh", svh_bytes.clone())
+                } else if name.ends_with(".mul1") {
+                    ("mul1", mul1_bytes.clone())
+                } else {
+                    anyhow::bail!("unexpected tensor {name}");
+                };
+                let m = &metas[suffix];
+                Ok(LoadedTensor {
+                    info: cuteafd_core::TensorInfo {
+                        name: m.name.clone(),
+                        file: "synthetic.safetensors".into(),
+                        dtype: m.dtype.clone(),
+                        shape: m.shape.clone(),
+                        byte_offset: 0,
+                        byte_length: m.byte_length,
+                        role: cuteafd_core::TensorRole::Other,
+                        layer_id: Some(0),
+                        expert_id: None,
+                        is_quantization_metadata: false,
+                    },
+                    source_path: PathBuf::from("synthetic.safetensors"),
+                    bytes,
+                    elapsed_micros: 0,
+                    sha256: String::new(),
+                })
+            })?;
+            gpu_slices.push(layout.upload(device, loaded)?);
+            slices_tiles.push(tile_bank);
+            slices_suh.push(suh_f64);
+            slices_svh.push(svh_f64);
+        }
+        let slices_tiles: [Vec<[u16; 80]>; WO_A_SLICES] = slices_tiles.try_into().unwrap();
+        let slices_suh: [Vec<f64>; WO_A_SLICES] = slices_suh.try_into().unwrap();
+        let slices_svh: [Vec<f64>; WO_A_SLICES] = slices_svh.try_into().unwrap();
+        let gpu_slices: [CoreWeights<'_>; WO_A_SLICES] = gpu_slices.try_into().ok().context("8 slices")?;
+
+        // Independent host decoded reference (inverse RoPE + exact 0..8 slice order).
+        let expected = reference_grouped_wo_a(
+            &input_bf16,
+            &freqs_f32,
+            &slices_tiles,
+            &slices_suh,
+            &slices_svh,
+            rows,
+            true,
+            [0, 1, 2, 3, 4, 5, 6, 7],
+        );
+        // Non-vacuity negative controls: swapped slice order & flipped RoPE sign must diverge sharply.
+        let swapped = reference_grouped_wo_a(
+            &input_bf16,
+            &freqs_f32,
+            &slices_tiles,
+            &slices_suh,
+            &slices_svh,
+            rows,
+            true,
+            [1, 0, 2, 3, 4, 5, 6, 7],
+        );
+        let flipped_rope = reference_grouped_wo_a(
+            &input_bf16,
+            &freqs_f32,
+            &slices_tiles,
+            &slices_suh,
+            &slices_svh,
+            rows,
+            false,
+            [0, 1, 2, 3, 4, 5, 6, 7],
+        );
+        let rel_l2 = |a: &[f32], b: &[f32]| -> f64 {
+            let mut diff2 = 0.0f64;
+            let mut ref2 = 0.0f64;
+            for (&x, &y) in a.iter().zip(b) {
+                let d = f64::from(x) - f64::from(y);
+                diff2 += d * d;
+                ref2 += f64::from(y) * f64::from(y);
+            }
+            (diff2 / ref2.max(1e-30)).sqrt()
+        };
+        assert!(rel_l2(&swapped, &expected) > 0.25, "negative control: swapped slices must diverge");
+        assert!(rel_l2(&flipped_rope, &expected) > 0.15, "negative control: flipped RoPE sign must diverge");
+
+        // Allocate GPU buffers + projection + scratch.
+        let norm = library.v41_attention_ops()?;
+        let row_copy = library.v41_peer_copy()?;
+        let projection = load_projection(device, &programs, &gpu_slices[0], rows, TrellisDType::Bf16)?;
+        let scratch = allocate_packed_scratch(device, &projection, rows, Tag::workspace("v41/test-wo-a"))?;
+        let d_input = Allocation::new(device, rows * WO_A_FULL_IN_ROW_BYTES, Tag::workspace("v41/test-wo-a"))?;
+        let d_freq = Allocation::new(device, rows * 256, Tag::workspace("v41/test-wo-a"))?;
+        let d_rope_rot = Allocation::new(device, rows * WO_A_FULL_IN_ROW_BYTES, Tag::workspace("v41/test-wo-a"))?;
+        let d_slice_in = Allocation::new(device, rows * WO_A_SLICE_IN_ROW_BYTES, Tag::workspace("v41/test-wo-a"))?;
+        let d_slice_out = Allocation::new(device, rows * WO_A_SLICE_OUT_ROW_BYTES, Tag::workspace("v41/test-wo-a"))?;
+        let d_out = Allocation::new(device, rows * WO_A_FULL_OUT_ROW_BYTES, Tag::workspace("v41/test-wo-a"))?;
+        device.run(|| library.copy_h2d(d_input.buffer, &input_bytes))?;
+        device.run(|| library.copy_h2d(d_freq.buffer, &freq_bytes))?;
+        let stream = device.run(|| library.cuda_stream_create())?;
+
+        let run_res = (|| -> Result<()> {
+            // 1. Eager launch.
+            unsafe {
+                enqueue_grouped_wo_a(
+                    &norm, &row_copy, &projection, &scratch, &gpu_slices,
+                    d_input.buffer, d_freq.buffer, d_rope_rot.buffer,
+                    d_slice_in.buffer, d_slice_out.buffer, d_out.buffer,
+                    rows as u32, stream,
+                )?;
+                library.cuda_stream_synchronize(stream)?;
+            }
+            let mut eager_bytes = vec![0u8; rows * WO_A_FULL_OUT_ROW_BYTES];
+            let mut input_after = vec![0u8; input_bytes.len()];
+            device.run(|| library.copy_d2h_quiescent(&mut eager_bytes, d_out.buffer))?;
+            device.run(|| library.copy_d2h_quiescent(&mut input_after, d_input.buffer))?;
+            assert_eq!(input_after, input_bytes, "enqueue_grouped_wo_a must not mutate input in place");
+
+            // 2. CUDA graph capture + zero output + replay.
+            unsafe {
+                library.cuda_graph_begin_capture(stream)?;
+                enqueue_grouped_wo_a(
+                    &norm, &row_copy, &projection, &scratch, &gpu_slices,
+                    d_input.buffer, d_freq.buffer, d_rope_rot.buffer,
+                    d_slice_in.buffer, d_slice_out.buffer, d_out.buffer,
+                    rows as u32, stream,
+                )?;
+            }
+            let (exec, nodes, _, _, _) = unsafe { library.cuda_graph_end_capture_topology(stream)? };
+            let replay_res = (|| -> Result<Vec<u8>> {
+                assert!(nodes >= 25, "expected inverse RoPE + 8x(gather+trellis+scatter) nodes, got {nodes}");
+                let zeros = vec![0u8; rows * WO_A_FULL_OUT_ROW_BYTES];
+                device.run(|| library.copy_h2d(d_out.buffer, &zeros))?;
+                unsafe {
+                    library.cuda_graph_launch(exec, stream)?;
+                    library.cuda_stream_synchronize(stream)?;
+                }
+                let mut replay_bytes = vec![0u8; rows * WO_A_FULL_OUT_ROW_BYTES];
+                device.run(|| library.copy_d2h_quiescent(&mut replay_bytes, d_out.buffer))?;
+                Ok(replay_bytes)
+            })();
+            unsafe { library.cuda_graph_exec_destroy(exec)? };
+            let replay_bytes = replay_res?;
+            assert_eq!(replay_bytes, eager_bytes, "captured graph replay must match eager output bit-for-bit");
+
+            let gpu_f32: Vec<f32> = eager_bytes
+                .chunks_exact(2)
+                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect();
+            assert!(gpu_f32.iter().all(|v| v.is_finite()), "GPU wo_a output must be finite");
+            let err = rel_l2(&gpu_f32, &expected);
+            assert!(
+                err < 0.02,
+                "GPU enqueue_grouped_wo_a relative L2 error vs decoded host reference too high: {err:.6}"
+            );
+            Ok(())
+        })();
+        let drained = device.run(|| unsafe {
+            let sync = library.cuda_stream_synchronize(stream);
+            let destroy = library.cuda_stream_destroy(stream);
+            sync.and(destroy)
+        });
+        drained.and(run_res)
     }
 }
