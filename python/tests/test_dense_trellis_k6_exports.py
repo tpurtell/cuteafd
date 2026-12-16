@@ -911,7 +911,7 @@ def test_full_cmake_release_union_matches_policy_and_egress_classification(monke
             for key in ("native_input", "native_program", "output_program"):
                 names.add(policy[key])
             if allow_extra:
-                for key in ("fused_program", "fused_f32_program", "a8_program"):
+                for key in ("fused_program", "fused_f32_program", "a8_program", "input_mix_program", "a8_input_program"):
                     if key in policy:
                         names.add(policy[key])
                 if "grouped" in policy:

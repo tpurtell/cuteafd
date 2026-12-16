@@ -458,7 +458,7 @@ pub fn validate_manifest_packing_inventory(manifest: &serde_json::Value) -> Resu
         "Kimi packing check: manifest exports dense_trellis_k6_* programs without families.dense_trellis_k6 metadata");
     let modes: &[bool] = if dense_core.is_some() { &[false, true] } else { &[false] };
     for &core in modes {
-        let metadata = core.then_some(dense_core.expect("dense_trellis_k6 checked above"));
+        let metadata = dense_core.filter(|_| core);
         let catalogue = packing_inventory_with_manifest(metadata, &[], entries.iter().copied())?;
         for layout in [cuteafd_core::MlaKvLayout::Fp8, cuteafd_core::MlaKvLayout::Bf16] {
             let formats = KvFormats::new(layout, DraftKv::Absent)?;
@@ -3875,6 +3875,13 @@ mod packing_inventory_tests {
         let mut broken = union.clone();
         broken["families"]["dense_trellis_k6"]["static_row_policies"].as_array_mut().unwrap().pop();
         assert!(validate_manifest_packing_inventory(&broken).is_err());
+
+        // A Kimi manifest without dense_trellis_k6 programs or metadata must pass (core=false) without panicking.
+        let mut kimi_only = union.clone();
+        kimi_only["programs"].as_array_mut().unwrap()
+            .retain(|p| !p["name"].as_str().unwrap_or("").starts_with("dense_trellis_k6_"));
+        kimi_only["families"].as_object_mut().unwrap().remove("dense_trellis_k6");
+        validate_manifest_packing_inventory(&kimi_only)?;
         Ok(())
     }
 
