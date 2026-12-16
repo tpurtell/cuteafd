@@ -361,6 +361,23 @@ fn packing_inventory(core: Option<&serde_json::Value>, native: &[String])
                 }
             }
         }
+        if let Some(static_policies) = core.get("static_row_policies") {
+            let static_policies = static_policies.as_array()
+                .context("Kimi K6 static row policies must be an array")?;
+            for value in static_policies {
+                let policy = cuteafd_ffi::dense_trellis::DenseTrellisPolicy::parse(value)?;
+                ensure!(
+                    policy.fused_program.is_none()
+                        && policy.fused_f32_program.is_none()
+                        && policy.a8_program.is_none()
+                        && cuteafd_ffi::dense_trellis::GroupedPolicy::parse(value)?.is_none(),
+                    "Kimi K6 static row policy cannot declare fused, a8, or grouped programs"
+                );
+                for name in [policy.native_input, policy.native, policy.output_program] {
+                    add(format!("dense_trellis_k6_{name}"), PackedRows)?;
+                }
+            }
+        }
     }
     for name in native { add(name.clone(), PackedRows)?; }
     Ok(inventory.into_iter().collect())
@@ -421,6 +438,38 @@ fn coordinator_packing_cap(programs: &Programs<'_>, core: bool, rows: usize, nat
     let inventory = classify_packing_inventory(packing_programs(programs.names(), core, formats)
         .chain(native.iter().map(String::as_str)), &catalogue)?;
     crate::shared::prefill_packing::coordinator_row_cap(programs, inventory, rows)
+}
+
+/// Build-time and cross-family check: validate every Kimi packed-path export in
+/// `manifest` (including union `dense_trellis_k6` entries when present) against
+/// the runtime packing catalogue. Returns `Ok(())` when the manifest carries no
+/// Kimi programs (e.g., Spark or single-family non-Kimi builds).
+pub fn validate_manifest_packing_inventory(manifest: &serde_json::Value) -> Result<()> {
+    let programs = manifest["programs"].as_array().context("Kimi packing check: manifest has no programs")?;
+    let entries = programs.iter().map(|program| {
+        Ok((program["name"].as_str().context("Kimi packing check: program without a name")?, &program["geometry"]))
+    }).collect::<Result<Vec<_>>>()?;
+    if !entries.iter().any(|&(name, _)| name.starts_with("kimik3_") || name.starts_with("kimik31_")) {
+        return Ok(());
+    }
+    let dense_core = manifest["families"].get("dense_trellis_k6");
+    let has_dense_programs = entries.iter().any(|&(name, _)| name.starts_with("dense_trellis_k6_"));
+    ensure!(!has_dense_programs || dense_core.is_some(),
+        "Kimi packing check: manifest exports dense_trellis_k6_* programs without families.dense_trellis_k6 metadata");
+    let modes: &[bool] = if dense_core.is_some() { &[false, true] } else { &[false] };
+    for &core in modes {
+        let metadata = core.then_some(dense_core.expect("dense_trellis_k6 checked above"));
+        let catalogue = packing_inventory_with_manifest(metadata, &[], entries.iter().copied())?;
+        for layout in [cuteafd_core::MlaKvLayout::Fp8, cuteafd_core::MlaKvLayout::Bf16] {
+            let formats = KvFormats::new(layout, DraftKv::Absent)?;
+            let required = packing_programs(entries.iter().map(|&(name, _)| name), core, formats)
+                .collect::<std::collections::BTreeSet<_>>();
+            ensure!(!required.is_empty(), "Kimi packing check: empty required set (core={core}, layout={layout})");
+            classify_packing_inventory(required.iter().copied(), &catalogue)
+                .with_context(|| format!("Kimi packing inventory mismatch (core={core}, layout={layout})"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Native module handles for one coordinator device. Load on each actual rank
@@ -3745,6 +3794,87 @@ mod packing_inventory_tests {
         geometry["features"] = 2048.into();
         let catalogue = packing_inventory_with_manifest(Some(&core), &[], [(name, &geometry)])?;
         assert!(classify_packing_inventory([name], &catalogue).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn static_row_policies_are_classified_and_unlisted_or_malformed_static_exports_fail_closed() -> Result<()> {
+        let ergo: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/plan/fixtures/ergo-sm120-static-trellis.json"
+        ))?;
+        let core = &ergo["families"]["dense_trellis_k6"];
+        let entries = ergo["programs"].as_array().context("ergo fixture programs")?.iter()
+            .map(|p| Ok((p["name"].as_str().context("ergo program name")?, &p["geometry"])))
+            .collect::<Result<Vec<_>>>()?;
+        let names: Vec<&str> = entries.iter().map(|&(name, _)| name).collect();
+        assert!(names.contains(&"dense_trellis_k6_trellis_input_k32768_bf16"));
+        assert_eq!(names.iter().filter(|name| name.starts_with("dense_trellis_k6_trellis_ergo_") && name.ends_with("_static")).count(), 20);
+
+        let catalogue = packing_inventory_with_manifest(Some(core), &[], entries.iter().copied())?;
+        let classified = classify_packing_inventory(names.iter().copied(), &catalogue)?;
+        assert_eq!(classified.len(), names.len());
+        assert!(classified.iter().all(|(_, role)| *role == PackedRows));
+
+        // Fail closed when a static program is not declared in static_row_policies.
+        assert!(classify_packing_inventory(
+            names.iter().copied().chain(["dense_trellis_k6_trellis_ergo_unlisted_mul1_static"]),
+            &catalogue
+        ).is_err());
+
+        // Fail closed when static_row_policies is absent (reproduces v9.0.0-rc1 bug if omitted).
+        let without_static = serde_json::json!({"row_policies": []});
+        let no_static_cat = packing_inventory_with_manifest(Some(&without_static), &[], entries.iter().copied())?;
+        assert!(classify_packing_inventory(names.iter().copied(), &no_static_cat).is_err());
+
+        // Fail closed on non-array static_row_policies.
+        for bad in [serde_json::json!(null), serde_json::json!({}), serde_json::json!("bad")] {
+            let malformed = serde_json::json!({"row_policies": [], "static_row_policies": bad});
+            assert!(packing_inventory(Some(&malformed), &[]).is_err(), "accepted malformed static_row_policies {bad}");
+        }
+
+        // Fail closed if a static_row_policies entry declares fused, a8, or grouped programs.
+        let mut with_fused = core.clone();
+        with_fused["static_row_policies"][10]["fused_program"] = serde_json::json!("trellis_ergo_qkv_mul1_k8_fused");
+        assert!(packing_inventory(Some(&with_fused), &[]).is_err());
+        let mut with_grouped = core.clone();
+        with_grouped["static_row_policies"][0]["grouped"] = serde_json::json!({
+            "groups": 4, "max_rows": 4096,
+            "native_input": "input_g4", "native_program": "core_g4", "output_program": "output_g4"
+        });
+        assert!(packing_inventory(Some(&with_grouped), &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn installed_kimi_programs_with_ergo_static_trellis_match_required_packing_inventory() -> Result<()> {
+        let path = cuteafd_core::paths::placement_inputs_manifest()
+            .context("CuteAFD builds root unavailable")?;
+        let mut union: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
+            .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+        let ergo: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/plan/fixtures/ergo-sm120-static-trellis.json"
+        ))?;
+        // Merge Ergo's static_row_policies and static programs into the installed union
+        // (matching a full release build even when placement-inputs omits Ergo).
+        let existing: std::collections::BTreeSet<String> = union["programs"].as_array().context("programs")?.iter()
+            .filter_map(|p| p["name"].as_str().map(str::to_owned)).collect();
+        let merged = union["programs"].as_array_mut().context("programs mut")?;
+        for entry in ergo["programs"].as_array().context("ergo programs")? {
+            if let Some(name) = entry["name"].as_str() {
+                if !existing.contains(name) {
+                    merged.push(entry.clone());
+                }
+            }
+        }
+        union["families"]["dense_trellis_k6"]["static_row_policies"] =
+            ergo["families"]["dense_trellis_k6"]["static_row_policies"].clone();
+
+        validate_manifest_packing_inventory(&union)?;
+
+        // Removing any static policy while keeping its exported program must fail closed.
+        let mut broken = union.clone();
+        broken["families"]["dense_trellis_k6"]["static_row_policies"].as_array_mut().unwrap().pop();
+        assert!(validate_manifest_packing_inventory(&broken).is_err());
         Ok(())
     }
 

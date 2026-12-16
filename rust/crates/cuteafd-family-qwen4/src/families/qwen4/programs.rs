@@ -107,6 +107,54 @@ pub(super) fn packed_inventory<'a>(arch: Qwen4Architecture, required: impl IntoI
     Ok(inventory)
 }
 
+/// Build-time and cross-family check: validate every Qwen4 FlashNext (`qwen4_*`)
+/// and Qwen4-MoE coordinator (`qwen4moe_*`, excluding routed expert receipts)
+/// packed-path export present in `manifest`. Returns `Ok(())` for manifests
+/// carrying neither coordinator target namespace (including Spark manifests that
+/// contain only `qwen4moe_fp8_<digest>` routed expert receipts).
+pub fn validate_manifest_packing_inventory(manifest: &serde_json::Value) -> Result<()> {
+    use cuteafd_core::GqaRowServingLayout;
+    let programs = manifest["programs"].as_array().ok_or_else(|| anyhow::anyhow!("Qwen4 packing check: manifest has no programs"))?;
+    let names: Vec<&str> = programs.iter()
+        .map(|entry| entry["name"].as_str().ok_or_else(|| anyhow::anyhow!("Qwen4 packing check: program without a name")))
+        .collect::<Result<_>>()?;
+    let layouts = [
+        GqaRowServingLayout::Fp8,
+        GqaRowServingLayout::Bf16,
+        GqaRowServingLayout::I8,
+        GqaRowServingLayout::I8I4,
+        GqaRowServingLayout::I4,
+        GqaRowServingLayout::I4m,
+        GqaRowServingLayout::I8I4m,
+        GqaRowServingLayout::I4mr,
+    ];
+    for arch in [Qwen4Architecture::FlashNext, Qwen4Architecture::Moe] {
+        let pfx = prefix(arch);
+        let has_target = names.iter().any(|name| {
+            name.strip_prefix(pfx).is_some_and(|op| {
+                let op = op.strip_suffix("_live").unwrap_or(op);
+                arch == Qwen4Architecture::FlashNext || !moe::is_routed_receipt(op)
+            })
+        });
+        if !has_target {
+            continue;
+        }
+        for layout in layouts {
+            let writer = format!("{pfx}attn_post{}", layout.program_suffix());
+            let always = matches!(layout, GqaRowServingLayout::Fp8 | GqaRowServingLayout::Bf16);
+            if !always && !names.contains(&writer.as_str()) {
+                continue;
+            }
+            let required: Vec<&str> = names.iter().copied()
+                .filter(|name| !name.ends_with("_live") && selected(arch, name, layout))
+                .collect();
+            ensure!(!required.is_empty(), "Qwen4 packing check ({arch:?}, {layout}): empty required set");
+            packed_inventory(arch, required)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn ple_packed_cap(cap: usize, ple: bool) -> usize {
     if ple { cap.min(cuteafd_loader_qwen4::families::qwen4::PLE_SKINNY_ROWS) } else { cap }
 }

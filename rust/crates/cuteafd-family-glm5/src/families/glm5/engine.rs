@@ -49,6 +49,7 @@ fn decode_peer_bytes(rows: usize, hidden: usize, exchange: ExchangeDtype) -> usi
 
 mod tp2;
 mod packing;
+pub use packing::validate_manifest_packing_inventory;
 mod layers;
 mod local_graph;
 mod allocation;

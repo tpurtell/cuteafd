@@ -34,6 +34,7 @@ mod dspark;
 mod tp2;
 mod prefill;
 mod packing;
+pub use packing::validate_manifest_packing_inventory;
 #[cfg(test)]
 mod packed_check;
 #[cfg(test)]

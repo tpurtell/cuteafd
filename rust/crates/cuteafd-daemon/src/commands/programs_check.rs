@@ -30,11 +30,13 @@ pub(crate) fn run(args: ProgramsCheckArgs) -> Result<()> {
     let library = unsafe { NativeLibrary::load(&args.native_lib)? };
     // A build-time check runs with no GPU, and must hold for every supported card:
     // resolve card plans for each card's SM count, never the (absent) current device.
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&args.manifest).with_context(|| format!("reading {}", args.manifest.display()))?,
+    )?;
     for sms in CARD_SM_COUNTS {
         let programs = library.programs()?.with_manifest_for_sms(&args.manifest, sms)?;
         let names: BTreeSet<&str> = programs.names().collect();
         if let Some(role) = &args.exlr8_role {
-            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
             validate_exlr8(&manifest, &names, role, args.exlr8_family.as_deref()
                 .context("EXLR8 requires explicit checkpoint family scope")?,
                 |name| Ok(programs.spec_for_sms(name, sms)?.clone()))?;
@@ -42,6 +44,7 @@ pub(crate) fn run(args: ProgramsCheckArgs) -> Result<()> {
     }
     let programs = library.programs()?.with_manifest_for_sms(&args.manifest, CARD_SM_COUNTS[0])?;
     let names: BTreeSet<&str> = programs.names().collect();
+    validate_packed_inventories(&manifest)?;
     if let Some(role) = &args.pmul_role {
         let role = match role.as_str() {
             "coordinator" => cuteafd_ffi::pmul1x::Role::Rtx,
@@ -116,6 +119,21 @@ fn expert_programs<'a>(names: impl Iterator<Item = &'a str>) -> BTreeSet<&'a str
     names.filter(|n| n.starts_with("exlr8_") && !n.starts_with("exlr8_dense_")).collect()
 }
 
+/// Validate every coordinator family's packed-program inventory present in a
+/// packaged `PROGRAMS.json`. Families absent from a single-family WIP or Spark
+/// manifest are skipped; any present family fails closed on unclassified or
+/// missing packed-path programs (e.g., cross-family `dense_trellis_k6` union
+/// mismatches caught on `v9.0.0-rc1`).
+pub(crate) fn validate_packed_inventories(manifest: &serde_json::Value) -> Result<()> {
+    cuteafd_family_kimi_k3::families::kimi_k3::device::validate_manifest_packing_inventory(manifest)?;
+    cuteafd_family_step5::families::step5::serve::validate_manifest_packing_inventory(manifest)?;
+    cuteafd_family_glm5::families::glm5::engine::validate_manifest_packing_inventory(manifest)?;
+    cuteafd_family_qwen4::families::qwen4::validate_manifest_packing_inventory(manifest)?;
+    cuteafd_family_deepseek_v4::families::deepseek_v4::engine::validate_manifest_packing_inventory(manifest)?;
+    cuteafd_family_qwen3_5::families::qwen3_5::engine::DenseEngine::validate_manifest_packing_inventory(manifest)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +174,74 @@ mod tests {
         assert!(error.contains("glmf checkpoint requires coordinator programs (hidden 4096, experts 288)"), "{error}");
         assert!(validate_exlr8(&manifest, &names, "coordinator", "", |_| unreachable!()).unwrap_err().to_string()
             .contains("explicit checkpoint family scope"));
+    }
+
+    #[test]
+    fn all_families_packed_inventories_match_installed_and_ergo_union_manifest() -> Result<()> {
+        let path = cuteafd_core::paths::placement_inputs_manifest()
+            .context("CuteAFD builds root unavailable")?;
+        let mut union: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
+            .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+        let ergo: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../cuteafd-loader/src/plan/fixtures/ergo-sm120-static-trellis.json"
+        ))?;
+        let existing: BTreeSet<String> = union["programs"].as_array().context("programs")?.iter()
+            .filter_map(|p| p["name"].as_str().map(str::to_owned)).collect();
+        let merged = union["programs"].as_array_mut().context("programs mut")?;
+        for entry in ergo["programs"].as_array().context("ergo programs")? {
+            if let Some(name) = entry["name"].as_str() {
+                if !existing.contains(name) {
+                    merged.push(entry.clone());
+                }
+            }
+        }
+        union["families"]["dense_trellis_k6"]["static_row_policies"] =
+            ergo["families"]["dense_trellis_k6"]["static_row_policies"].clone();
+
+        // Every present coordinator family passes on the union manifest (including Ergo static trellis).
+        validate_packed_inventories(&union)?;
+
+        // Spark-only manifest (no coordinator target families, only qwen4moe routed receipt + ergo experts) passes.
+        let spark = serde_json::json!({
+            "families": {"ergo_exl3": {}, "qwen4moe": {}},
+            "programs": [
+                {"name": "ergo_exl3_grouped_4096", "geometry": {}},
+                {"name": "qwen4moe_fp8_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "geometry": {}}
+            ]
+        });
+        validate_packed_inventories(&spark)?;
+
+        // Fail closed for every family when an unclassified program is injected.
+        for bad_name in [
+            "dense_trellis_k6_trellis_ergo_unlisted_mul1_static",
+            "kimik3_unlisted_packed_op",
+            "step5_unlisted_packed_op",
+            "glm_unlisted_packed_op_m4096",
+            "ml4_unlisted_packed_op_m4096",
+            "qwen4_unlisted_packed_op",
+            "qwen35_unlisted_packed_op",
+        ] {
+            let mut mutated = union.clone();
+            mutated["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": bad_name,
+                "geometry": {}
+            }));
+            assert!(
+                validate_packed_inventories(&mutated).is_err(),
+                "unclassified program {bad_name} must fail programs-check packed inventory validation"
+            );
+        }
+
+        // Dropping an Ergo static_row_policies entry while leaving its exported program fails closed.
+        let mut dropped_policy = union.clone();
+        dropped_policy["families"]["dense_trellis_k6"]["static_row_policies"].as_array_mut().unwrap().pop();
+        assert!(validate_packed_inventories(&dropped_policy).is_err());
+
+        // Dropping a required DeepSeek V4 packed program fails closed.
+        let mut dropped_v4 = union.clone();
+        dropped_v4["programs"].as_array_mut().unwrap()
+            .retain(|p| p["name"].as_str() != Some("dsv4f_mhc_pre"));
+        assert!(validate_packed_inventories(&dropped_v4).is_err());
+        Ok(())
     }
 }

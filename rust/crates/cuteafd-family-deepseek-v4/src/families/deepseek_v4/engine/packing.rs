@@ -50,6 +50,34 @@ pub(super) fn coordinator_inventory(family: &str, split: Option<&str>, rows: usi
     Ok(inventory)
 }
 
+/// Build-time and cross-family check: validate every DeepSeek V4 Flash/Pro
+/// (`dsv4f`/`dsv4f2`, `dsv4p`/`dsv4p2`) packed-path inventory present in
+/// `manifest` and verify every required packed program is exported.
+pub fn validate_manifest_packing_inventory(manifest: &serde_json::Value) -> Result<()> {
+    let programs = manifest["programs"].as_array().context("DeepSeek V4 packing check: manifest has no programs")?;
+    let names: std::collections::BTreeSet<&str> = programs.iter()
+        .map(|entry| entry["name"].as_str().context("DeepSeek V4 packing check: program without a name"))
+        .collect::<Result<_>>()?;
+    for (family, split_family) in [("dsv4f", "dsv4f2"), ("dsv4p", "dsv4p2")] {
+        let prefix = format!("{family}_");
+        if !names.iter().any(|name| name.starts_with(&prefix)) {
+            continue;
+        }
+        let split_prefix = format!("{split_family}_");
+        let split = names.iter().any(|name| name.starts_with(&split_prefix)).then_some(split_family);
+        let gather_c4 = format!("{family}_paged_staging_gather_c4");
+        let gather_index = format!("{family}_paged_staging_gather_index");
+        let context = names.contains(gather_c4.as_str()) || names.contains(gather_index.as_str());
+        let inventory = coordinator_inventory(family, split, 4096, context)
+            .with_context(|| format!("DeepSeek V4 {family} packing inventory mismatch (split={split:?}, context={context})"))?;
+        for (name, _) in &inventory {
+            ensure!(names.contains(name.as_str()),
+                "DeepSeek V4 {family} packed program {name} is missing from manifest");
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct PackedMember<'a> {
     pub segment: Segment,
     pub tables: StepTables,

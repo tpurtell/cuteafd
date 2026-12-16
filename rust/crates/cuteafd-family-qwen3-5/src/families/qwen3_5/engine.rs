@@ -187,6 +187,66 @@ impl<'a> DenseEngine<'a> {
         crate::shared::prefill_packing::coordinator_row_cap(self.programs, refs, 64)
     }
 
+    /// Build-time and cross-family check: validate every dense Qwen (`qwen35_*`,
+    /// `qwen38_*`) non-`_live` program present in `manifest` against the runtime
+    /// packed inventory across all exported weight/KV variants.
+    pub fn validate_manifest_packing_inventory(manifest: &serde_json::Value) -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout;
+        use cuteafd_loader_qwen3_5::placement::families::qwen3_5::native_program_names;
+        use std::collections::BTreeSet;
+        let programs = manifest["programs"].as_array().context("Qwen3.5 packing check: manifest has no programs")?;
+        let names: BTreeSet<&str> = programs.iter()
+            .map(|entry| entry["name"].as_str().context("Qwen3.5 packing check: program without a name"))
+            .collect::<Result<_>>()?;
+        let layouts = [
+            GqaRowServingLayout::Fp8,
+            GqaRowServingLayout::Bf16,
+            GqaRowServingLayout::I8,
+            GqaRowServingLayout::I8I4,
+            GqaRowServingLayout::I4,
+            GqaRowServingLayout::I4m,
+            GqaRowServingLayout::I8I4m,
+            GqaRowServingLayout::I4mr,
+        ];
+        for prefix in ["qwen35", "qwen38"] {
+            let ns = format!("{prefix}_");
+            let present: BTreeSet<&str> = names.iter().copied()
+                .filter(|name| name.starts_with(&ns) && !name.ends_with("_live"))
+                .collect();
+            if present.is_empty() {
+                continue;
+            }
+            let mut classified = BTreeSet::new();
+            let fp8_modes: &[bool] = if present.contains(format!("{prefix}_ffn_fp8_m4096").as_str()) {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &fp8 in fp8_modes {
+                for layout in layouts {
+                    let writer = format!("{prefix}_attn_post{}", layout.program_suffix());
+                    let always = !fp8 && matches!(layout, GqaRowServingLayout::Fp8 | GqaRowServingLayout::Bf16);
+                    if !always && !present.contains(writer.as_str()) {
+                        continue;
+                    }
+                    let required = native_program_names(prefix, layout, fp8);
+                    for name in &required {
+                        ensure!(present.contains(name.as_str()),
+                            "Qwen3.5 ({prefix}, fp8={fp8}, layout={layout}): required packed program {name} is missing from manifest");
+                    }
+                    let inv = Self::packed_inventory_for(prefix, fp8, layout, &required)?;
+                    classified.extend(inv.into_iter().map(|(name, _)| name));
+                }
+            }
+            let extra: Vec<&str> = present.iter().copied()
+                .filter(|name| !classified.contains(*name))
+                .collect();
+            ensure!(extra.is_empty(),
+                "Qwen3.5 ({prefix}) manifest exports unclassified packed programs: {extra:?}");
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn with_prefix(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,

@@ -11,6 +11,7 @@ pub mod engine;
 mod admission;
 mod hybrid;
 mod programs;
+pub use programs::validate_manifest_packing_inventory;
 mod dual;
 mod mtp_golden;
 mod dflash;

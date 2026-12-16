@@ -875,3 +875,72 @@ def test_v41_dense_trellis_matches_real_mia_checkpoints_bijectively(monkeypatch)
         assert seen_dense, repo_dir
         union_seen |= seen_dense
     assert union_seen == v41_keys and len(v41_keys) == 28
+
+
+def test_full_cmake_release_union_matches_policy_and_egress_classification(monkeypatch):
+    """Every non-live program exported by the full CMake release dense_trellis_k6
+    union (including Ergo static_row_policies) must be covered by row_policies,
+    static_row_policies, or shared_trellis_egress_role (v9.0.0-rc1 regression)."""
+    import re
+
+    cmake = (ROOT / "native/cmake/shared/dsv4_programs.cmake").read_text()
+    cmake_families = tuple(re.findall(r"list\(APPEND\s+CUTEAFD_DENSE_TRELLIS_FAMILIES\s+(\w+)\)", cmake))
+    module = load_exporter(monkeypatch)
+    assert set(cmake_families) == set(module["FAMILY_SHAPES"]), (
+        f"CMake CUTEAFD_DENSE_TRELLIS_FAMILIES {cmake_families} differs from exporter FAMILY_SHAPES"
+    )
+    assert "ergo" in cmake_families
+
+    fake = ModuleType("b12x.integration.cuteafd.trellis_linear")
+    fake.compile_trellis_linear_aot = lambda **params: params
+    fake.compile_trellis_linear_fused_aot = lambda **params: params
+    fake.compile_trellis_linear_static_aot = lambda **params: params
+    fake.compile_trellis_linear_h128_a8_aot = lambda **params: params
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    transforms = ModuleType("b12x.integration.cuteafd.trellis_transform")
+    transforms.compile_trellis_input_aot = lambda **params: params
+    transforms.compile_trellis_output_aot = lambda **params: params
+    monkeypatch.setitem(sys.modules, transforms.__name__, transforms)
+
+    exported = module["programs"](families=cmake_families, input_dtype="bf16")
+    exported_names = {name for name, *_ in exported}
+
+    def policy_names(policies, *, allow_extra):
+        names = set()
+        for policy in policies:
+            for key in ("native_input", "native_program", "output_program"):
+                names.add(policy[key])
+            if allow_extra:
+                for key in ("fused_program", "fused_f32_program", "a8_program"):
+                    if key in policy:
+                        names.add(policy[key])
+                if "grouped" in policy:
+                    for key in ("native_input", "native_program", "output_program"):
+                        val = policy["grouped"][key]
+                        names.add(val.removeprefix("dense_trellis_k6_"))
+            else:
+                for forbidden in ("fused_program", "fused_f32_program", "a8_program", "grouped"):
+                    assert forbidden not in policy, f"static_row_policies must not declare {forbidden}: {policy}"
+        return names
+
+    rp = policy_names(module["row_policies"](cmake_families), allow_extra=True)
+    srp = policy_names(module["static_row_policies"](cmake_families), allow_extra=False)
+    shared_egress = {
+        name for name, op, params, _ in exported
+        if op == "trellis_output"
+        and not params.get("groups")
+        and params["features"] > 0
+        and params["features"] % 128 == 0
+        and params["output_dtype"] in ("bf16", "f32")
+        and name == f"trellis_output_n{params['features']}_{params['output_dtype']}"
+    }
+
+    # Exact v9.0.0-rc1 bug pin: omitting static_row_policies leaves Ergo's 20 static linears + k32768 ingress unclassified.
+    missing_without_static = exported_names - (rp | shared_egress)
+    assert len(missing_without_static) == 21
+    assert "trellis_input_k32768_bf16" in missing_without_static
+    assert sum(name.startswith("trellis_ergo_") and name.endswith("_static") for name in missing_without_static) == 20
+
+    # With row_policies + static_row_policies + shared_trellis_egress_role, every exported program is classified.
+    assert exported_names - (rp | srp | shared_egress) == set()
+    assert (rp | srp) <= exported_names

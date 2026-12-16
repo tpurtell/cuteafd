@@ -148,10 +148,15 @@ fn program_fallback_reason(name: &str, geometry: &serde_json::Value) -> Option<S
 /// until their row ownership is reviewed. Decode-only exports never see packs.
 fn coordinator_inventory<'n>(cfg: &GlmDsaConfig, names: impl IntoIterator<Item = &'n str>, split: bool)
     -> Result<Vec<(String, prefill_packing::ProgramRows)>> {
-    use prefill_packing::ProgramRows::{PackedRows, SequenceLocal};
     if !cfg.variant.is_glm() {
         return variant_inventory(cfg.program_family(), names);
     }
+    glm_inventory(names, split)
+}
+
+fn glm_inventory<'n>(names: impl IntoIterator<Item = &'n str>, split: bool)
+    -> Result<Vec<(String, prefill_packing::ProgramRows)>> {
+    use prefill_packing::ProgramRows::{PackedRows, SequenceLocal};
     let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms {
         family: "glm", split_family: split.then_some("glm2") };
     let required = names.into_iter().filter(|name| {
@@ -189,6 +194,33 @@ fn coordinator_inventory<'n>(cfg: &GlmDsaConfig, names: impl IntoIterator<Item =
     let classified = inventory.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
     prefill_packing::validate_program_inventory(required, &classified)?;
     Ok(inventory)
+}
+
+/// Build-time and cross-family check: validate every GLM-5 (`glm`/`glm2`) and
+/// Mistral Large 4 (`ml4`) packed-path export present in `manifest` (after
+/// dropping FP8-vs-BF16 sparse-MLA precision alternates as `Programs::for_launch`
+/// does). Returns `Ok(())` when neither namespace is present.
+pub fn validate_manifest_packing_inventory(manifest: &serde_json::Value) -> Result<()> {
+    use cuteafd_core::attention::{sparse_mla_precision_stem, AttentionPrecision};
+    let programs = manifest["programs"].as_array().context("GLM/ML4 packing check: manifest has no programs")?;
+    let names: Vec<&str> = programs.iter()
+        .map(|entry| entry["name"].as_str().context("GLM/ML4 packing check: program without a name"))
+        .collect::<Result<_>>()?;
+    let active: Vec<&str> = names.into_iter()
+        .filter(|name| !sparse_mla_precision_stem(name).is_some_and(|(_, mode)| mode == AttentionPrecision::Bf16))
+        .collect();
+    if active.iter().any(|name| name.starts_with("glm_")) {
+        let split = active.iter().any(|name| name.starts_with("glm2_"));
+        let inv = glm_inventory(active.iter().copied(), split)
+            .with_context(|| format!("GLM packing inventory mismatch (split={split})"))?;
+        ensure!(!inv.is_empty(), "GLM packing check: empty classified inventory");
+    }
+    if active.iter().any(|name| name.starts_with("ml4_") && !name.starts_with("ml4_draft")) {
+        let inv = variant_inventory("ml4", active.iter().copied())
+            .context("Mistral Large 4 packing inventory mismatch")?;
+        ensure!(!inv.is_empty(), "Mistral Large 4 packing check: empty classified inventory");
+    }
+    Ok(())
 }
 
 /// A whole-attention variant's own namespace (`ml4_*`): per-row transforms

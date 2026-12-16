@@ -323,6 +323,54 @@ fn coordinator_packing_cap(programs: &cuteafd_ffi::programs::Programs<'_>, split
     if mode == PackingMode::Exact { coordinator_row_cap(programs, inventory, rows) } else { Ok(rows) }
 }
 
+/// Build-time and cross-family check: validate every Step-5 packed-path export
+/// in `manifest` against the runtime packing inventory. Returns `Ok(())` when
+/// `manifest` carries no Step-5 programs.
+pub fn validate_manifest_packing_inventory(manifest: &serde_json::Value) -> Result<()> {
+    use crate::shared::prefill_packing::validate_program_inventory;
+    use cuteafd_core::GqaPlaneServingLayout;
+    let programs = manifest["programs"].as_array().context("Step5 packing check: manifest has no programs")?;
+    let names: Vec<&str> = programs.iter()
+        .map(|entry| entry["name"].as_str().context("Step5 packing check: program without a name"))
+        .collect::<Result<_>>()?;
+    if !names.iter().any(|name| name.starts_with("step5_")) {
+        return Ok(());
+    }
+    let split = names.iter().any(|name| name.starts_with("step52_"));
+    let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms {
+        family: "step5", split_family: split.then_some("step52") };
+    let mut format_sets = vec![
+        Step5KvFormats { full: GqaPlaneServingLayout::Fp8, sliding: GqaPlaneServingLayout::Fp8 },
+        Step5KvFormats { full: GqaPlaneServingLayout::Bf16, sliding: GqaPlaneServingLayout::Bf16 },
+    ];
+    for (full, sentinel) in [
+        (GqaPlaneServingLayout::I8, "step5_csa_attention_kv_i8"),
+        (GqaPlaneServingLayout::I8I4, "step5_csa_attention_kv_i8_i4"),
+        (GqaPlaneServingLayout::I4, "step5_csa_attention_kv_i4"),
+        (GqaPlaneServingLayout::I4m, "step5_csa_attention_kv_i4m"),
+        (GqaPlaneServingLayout::I8I4m, "step5_csa_attention_kv_i8_i4m"),
+    ] {
+        if names.contains(&sentinel) {
+            let sliding = if names.contains(&"step5_swa_attention_kv_i8") {
+                GqaPlaneServingLayout::I8
+            } else {
+                GqaPlaneServingLayout::Fp8
+            };
+            format_sets.push(Step5KvFormats { full, sliding });
+        }
+    }
+    for formats in format_sets {
+        let owned = packed_program_inventory(split, formats);
+        let inventory = owned.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
+        let loaded = names.iter().copied()
+            .filter(|name| selected.contains(name) && formats.program_enabled(name))
+            .collect::<Vec<_>>();
+        validate_program_inventory(packed_required(&loaded), &inventory)
+            .with_context(|| format!("Step5 packing inventory mismatch (split={split}, formats={formats:?})"))?;
+    }
+    Ok(())
+}
+
 fn with_backend<T>(args: &ServeArgs,
     run: impl FnOnce(&Step5Backend<'_, '_>, usize, crate::shared::vision::still::Ready) -> Result<T>) -> Result<T> {
     let shape = args.shape()?;
