@@ -322,6 +322,11 @@ impl<'a> NativePrograms<'a> {
         if self.trellis.contains_key(&(32768, 8192)) { rows * (32768 + 4096 + 1024) * 2 } else { 0 }
     }
 
+    /// `bytes` that only the FP8 kernel of the `k` x `n` matrix owns (its `alpha` scalar); an EXL3 one allocates none.
+    pub(super) fn fp8_only(&self, k: u64, n: u64, bytes: u64) -> u64 {
+        if self.trellis.contains_key(&(k, n)) { 0 } else { bytes }
+    }
+
     pub fn decode_scratch(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
         if let Some(bytes) = self.trellis_scratch(rows, k, n)? { return Ok(bytes); }
         ProgramSet::v41_fp8_decode(self.manifest, &[(k, n)], rows, self.sms)?.scratch
@@ -414,7 +419,7 @@ impl<'a> NativePrograms<'a> {
 
     fn shared_ffn(&self, rows: u64) -> Result<u64> {
         Ok(self.scratch(rows, 5120, 2304)? + self.scratch(rows, 2304, 5120)?
-            + rows * 2304 * 6 + 4)
+            + rows * 2304 * 6 + self.fp8_only(5120, 2304, 4))
     }
 
     fn projection(&self, rows: u64, k: u64, n: u64) -> Result<u64> {
@@ -488,8 +493,8 @@ impl<'a> NativePrograms<'a> {
                 rank as u8, Category::Workspace, format!("prefill slots {group}"), bytes, Basis::Formula));
             let placed = ranks == 2;
             // LaneStorage (WP7): HC boundaries, query, output, shared, sparse, router.
-            let query = 4 + u * 81160 + self.scratch(u, 5120, 1280)? + self.scratch(u, 1280, 32768)?;
-            let output = 4 + r * 92424 + self.scratch(u, 32768, 8192)? + self.scratch(u, 8192, 5120)?
+            let query = self.fp8_only(5120, 1280, 4) + u * 81160 + self.scratch(u, 5120, 1280)? + self.scratch(u, 1280, 32768)?;
+            let output = self.fp8_only(32768, 8192, 4) + r * 92424 + self.scratch(u, 32768, 8192)? + self.scratch(u, 8192, 5120)?
                 + self.grouped_output_staging(u);
             let shared = if placed { 0 } else { self.shared_ffn(u)? + r * 20480 };
             let sparse = sparse64(u, decode_rows);
@@ -516,7 +521,7 @@ impl<'a> NativePrograms<'a> {
             // Index lane (query, source selection, reindex follower on source 20's GPU).
             let owns_index = !placed || [2usize, 8, 14, 20, 24, 28, 32, 36].iter().any(|&l| v41_attention_gpu(l) == rank);
             if owns_index {
-                let index_query = COMPRESSOR_WORKSPACE + self.scratch(u, 1280, 4096)? + 4 + u * 23560;
+                let index_query = COMPRESSOR_WORKSPACE + self.scratch(u, 1280, 4096)? + self.fp8_only(1280, 4096, 4) + u * 23560;
                 let [selection, retained_follower] = index_selection_storage_bytes(r, u)?;
                 let follower = if !placed || v41_attention_gpu(20) == rank { retained_follower } else { 0 };
                 add(&mut out, "index", index_query + selection + follower);
@@ -577,9 +582,9 @@ impl<'a> NativePrograms<'a> {
             for lane in 0..lanes {
                 let add = |out: &mut Vec<Demand>, group: &str, bytes| out.push(Demand::new(
                     rank as u8, Category::Workspace, format!("lane {lane} {group}"), bytes, Basis::Formula));
-                let query = 4 + rows * (10240 + 2560 + 2560 + 65536 + 8 + 256)
+                let query = self.fp8_only(5120, 1280, 4) + rows * (10240 + 2560 + 2560 + 65536 + 8 + 256)
                     + self.decode_scratch(rows, 5120, 1280)? + self.scratch(rows, 1280, 32768)?;
-                let output = 4 + rows * (65536 + 16384 + 10240 + 8 + 256)
+                let output = self.fp8_only(32768, 8192, 4) + rows * (65536 + 16384 + 10240 + 8 + 256)
                     + self.scratch(rows, 32768, 8192)? + self.scratch(rows, 8192, 5120)?
                     + self.grouped_output_staging(rows);
                 let sparse = rows * (64 * 2048 + 88)
@@ -604,7 +609,7 @@ impl<'a> NativePrograms<'a> {
                     add(&mut out, "window batch table", window_batch_bytes(rows)?);
                 }
                 let index_rows = rows;
-                let index_query = BLAS + self.scratch(index_rows, 1280, 4096)? + 4 + index_rows * 23560;
+                let index_query = BLAS + self.scratch(index_rows, 1280, 4096)? + self.fp8_only(1280, 4096, 4) + index_rows * 23560;
                 let topk = 16384u64.div_ceil(2 * 512) * 512 * 8 * 2;
                 let blocks = 2048u64.div_ceil(2 * 2048) * 2048 * 8 * 2;
                 let selection = index_rows * (48 + 8 + 8 + 16384 * 8 + 16384 * 4
@@ -651,7 +656,7 @@ impl<'a> NativePrograms<'a> {
         let live = members * width;
         let capacity = draft_capacity(requests, lanes, width)?;
         let output = self.projection(capacity, 8192, 5120)?
-            + self.scratch(capacity, 32768, 8192)? + 4 + capacity * (65536 + 256)
+            + self.scratch(capacity, 32768, 8192)? + self.fp8_only(32768, 8192, 4) + capacity * (65536 + 256)
             + self.grouped_output_staging(capacity);
         let attention = live * (1024 + 8) + cuteafd_core::V41_READ_DESCRIPTOR_BYTES as u64 + output
             + self.projection(capacity, 5120, 1280)?
@@ -864,7 +869,7 @@ mod tests {
         let native = NativePrograms::new(&manifest, 188)?;
         let exl3 = NativePrograms::new(&manifest, 188)?.with_core(&core, true)?;
         let delta = |rows: u64| -> Result<u64> {
-            Ok(exl3.scratch(rows, 32768, 8192)? + rows * 75_776 - native.scratch(rows, 32768, 8192)?) };
+            Ok(exl3.scratch(rows, 32768, 8192)? + rows * 75_776 - native.scratch(rows, 32768, 8192)? - 4) };
         for ranks in [1, 2] {
             let lanes = |programs: &NativePrograms| programs.decode_lanes(64, 1, ranks, Fp8Head::Packed, false);
             let slots = |programs: &NativePrograms| programs.prefill_slots(512, 256, 64, ranks, 2, 16, Fp8Head::Packed, false);
@@ -877,6 +882,54 @@ mod tests {
             assert_eq!(owner(&draft(&exl3)?, decoder, "dSpark request lanes"),
                 owner(&draft(&native)?, decoder, "dSpark request lanes") + 3 * delta(draft_capacity(16, 1, 5)?)?);
         }
+        Ok(())
+    }
+
+    /// The FP8 kernels' `alpha` scalars go with their kernels; the window and the drafter's projections keep theirs.
+    #[test]
+    fn exl3_matrices_own_no_alpha() -> Result<()> {
+        use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, CoreSplit};
+        let manifest = manifest();
+        let core = [("attn.wq_a", [1280, 5120], CoreSplit::Whole), ("attn.wq_b", [32768, 1280], CoreSplit::Whole),
+            ("attn.indexer.wq_b", [4096, 1280], CoreSplit::Whole), ("ffn.shared_experts.w1", [2304, 5120], CoreSplit::Output),
+            ("ffn.shared_experts.w2", [5120, 2304], CoreSplit::Input)].into_iter().map(|(name, shape, split)| {
+            let stem = format!("layers.0.{name}");
+            (stem.clone(), CoreProjection { stem, shape, stored_outputs: shape[0], bits: 5,
+                codebook: cuteafd_loader_io::Exl3Codebook::Mul1, rotation: 128, split, source_bytes: 0 })
+        }).collect::<super::super::weight_layout::CoreModules>();
+        // The drafter's projections pad their scratch inside an arena; its shared FFN allocates it plainly.
+        let ffn = core.iter().filter(|(stem, _)| stem.contains(".ffn.")).map(|(stem, module)| (stem.clone(), module.clone())).collect();
+        let native = NativePrograms::new(&manifest, 188)?;
+        let exl3 = NativePrograms::new(&manifest, 188)?.with_core(&core, true)?;
+        let exl3_ffn = NativePrograms::new(&manifest, 188)?.with_core(&ffn, true)?;
+        // What the owners of `matrices` shrink by beside their kernels' scratch.
+        let saved = |rows: u64, native_bytes: u64, exl3_bytes: u64, matrices: &[(u64, u64)]| -> Result<i64> {
+            matrices.iter().try_fold(native_bytes as i64 - exl3_bytes as i64, |left, &(k, n)|
+                Ok(left + exl3.scratch(rows, k, n)? as i64 - native.scratch(rows, k, n)? as i64)) };
+        let (query, shared, index) = ([(5120, 1280), (1280, 32768)], [(5120, 2304), (2304, 5120)], [(1280, 4096)]);
+        for ranks in [1, 2] {
+            let lane = if ranks == 1 { [query, shared].concat() } else { query.to_vec() };
+            let lanes = |programs: &NativePrograms| programs.decode_lanes(64, 1, ranks, Fp8Head::Packed, false);
+            let slots = |programs: &NativePrograms| programs.prefill_slots(512, 256, 64, ranks, 2, 16, Fp8Head::Packed, false);
+            let draft = |programs: &NativePrograms| programs.dspark_over(0, 256, 64, 16, 1, 5, ranks, Fp8Head::Packed);
+            for rank in 0..ranks as u8 {
+                for (rows, group, demands) in [(64, "lane 0", [lanes(&native)?, lanes(&exl3)?]),
+                    (256, "prefill slots", [slots(&native)?, slots(&exl3)?])] {
+                    let bytes = |group: &str| [0, 1].map(|format| owner(&demands[format], rank, group));
+                    let [fp8, trellis] = bytes(&format!("{group} {}", if rows == 64 { "backbone" } else { "lane" }));
+                    // Decode lanes plan the narrow query matrix apart; its scratch is the FP8 one's alone.
+                    let decode = if rows == 64 { native.scratch(64, 5120, 1280)? as i64 - native.decode_scratch(64, 5120, 1280)? as i64 } else { 0 };
+                    assert_eq!(saved(rows, fp8, trellis, &lane)? + decode, 4 * lane.len() as i64 / 2, "{ranks} RTX {group}");
+                    let [fp8, trellis] = bytes(&format!("{group} index"));
+                    assert_eq!(saved(rows, fp8, trellis, &index)?, 4, "{ranks} RTX {group} index");
+                }
+            }
+            let rows = draft_capacity(16, 1, 5)?;
+            let [fp8, trellis] = [&native, &exl3_ffn].map(|programs| owner(&draft(programs).unwrap(), ranks as u8 - 1, "dSpark request lanes"));
+            assert_eq!(saved(rows, fp8, trellis, &shared.repeat(3))?, 3 * 4, "{ranks} RTX drafter");
+        }
+        assert_eq!(exl3.fp8_only(5120, 1152, 16), 0);
+        assert_eq!(native.fp8_only(5120, 1152, 16), 16);
         Ok(())
     }
 

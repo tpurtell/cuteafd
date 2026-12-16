@@ -369,7 +369,8 @@ pub fn shared_workspace(manifest: &serde_json::Value, rows: u64, sms: u32) -> an
 fn shared_workspace_of(programs: &owners::NativePrograms, rows: u64) -> anyhow::Result<u64> {
     use anyhow::Context;
     programs.scratch(rows, 5120, 1152)?.checked_add(programs.scratch(rows, 1152, 5120)?)
-        .context("shared FFN capacity arenas overflow")?.checked_add(16 + rows * ((3 * 1152 + 5120) * 2 + 5120 * 4))
+        .context("shared FFN capacity arenas overflow")?.checked_add(programs.fp8_only(5120, 1152, 16)
+            + rows * ((3 * 1152 + 5120) * 2 + 5120 * 4))
         .context("shared FFN workspace overflow")
 }
 
