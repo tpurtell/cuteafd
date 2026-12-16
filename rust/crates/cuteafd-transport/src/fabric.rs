@@ -142,13 +142,13 @@ pub fn select_rdma_route(ports: &[RdmaPort], peer: std::net::SocketAddr) -> Resu
     Ok(select_rdma_address(ports, address, None).with_context(|| format!("RDMA source for peer {peer}"))?)
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 static FIXTURE_PORTS: std::sync::OnceLock<Vec<RdmaPort>> = std::sync::OnceLock::new();
 
 /// Test support: makes [`discover`] report one active RoCE v2 port whose GID is the
 /// loopback address `address`, so control connections bound to it select `device` (a CPU
 /// stub native library's endpoints). Process-wide; the first installation wins.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn install_loopback_fixture_port(device: &str, address: Ipv4Addr) {
     FIXTURE_PORTS.get_or_init(|| vec![RdmaPort {
         device: device.to_owned(), port: 1, active: true, link_layer: "Ethernet".into(), link_gbps: 200.0,
@@ -160,15 +160,15 @@ pub fn install_loopback_fixture_port(device: &str, address: Ipv4Addr) {
 /// Whether the test-support loopback fixture port stands in for this host's RDMA
 /// devices, so a CPU stub session needs no `/dev/infiniband` on the test host.
 pub(crate) fn loopback_fixture_installed() -> bool {
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     { FIXTURE_PORTS.get().is_some() }
-    #[cfg(not(feature = "test-support"))]
+    #[cfg(not(any(test, feature = "test-support")))]
     { false }
 }
 
 /// Discovers this host's RDMA ports. A host without RDMA returns an empty report.
 pub fn discover() -> Result<FabricReport> {
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(ports) = FIXTURE_PORTS.get() {
         return Ok(FabricReport { rails: plan_rails(ports), ports: ports.clone(), rdma_traffic_class: RDMA_TRAFFIC_CLASS });
     }

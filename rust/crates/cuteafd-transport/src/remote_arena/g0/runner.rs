@@ -1209,9 +1209,21 @@ impl RdmaClusterSession {
             peer_addrs.push((peer_str.clone(), addr));
         }
 
-        let routed_local_ip = peer_addrs
-            .first()
-            .and_then(|(_, addr)| fabric::route_source(*addr).ok());
+        let routed_local_ip = if cfg.rdma_device.is_some()
+            && cfg.rdma_port.is_some()
+            && cfg.gid_index.is_some()
+        {
+            None
+        } else {
+            match peer_addrs.first() {
+                Some((peer_str, addr)) => Some(fabric::route_source(*addr).map_err(|e| {
+                    G0Error::Runtime(format!(
+                        "resolving local RoCE route to peer rank 0 `{peer_str}` ({addr}): {e}"
+                    ))
+                })?),
+                None => None,
+            }
+        };
         let selection = resolve_rdma_selection(
             cfg.rdma_device.as_deref(),
             cfg.rdma_port,

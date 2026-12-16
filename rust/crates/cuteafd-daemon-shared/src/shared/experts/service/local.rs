@@ -450,18 +450,25 @@ fn classify_and_dispatch_connection<D, F>(
     let peer = stream.peer_addr().ok();
     let peek_started = Instant::now();
     let classification =
-        cuteafd_transport::remote_arena::peek_is_remote_arena_control_with_timeout(
+        cuteafd_transport::remote_arena::peek_control_stream_kind_with_timeout(
             &stream,
             peek_timeout,
         );
     drop(peek_permit);
     match classification {
-        Ok(true) => {
+        Ok(cuteafd_transport::remote_arena::ControlStreamKind::RemoteArena) => {
             if let Err(error) = remote_arenas.serve_stream(stream) {
                 tracing::warn!(rank, ?peer, %error, "RemoteArena control stream failed");
             }
         }
-        Ok(false) => on_legacy(stream),
+        Ok(cuteafd_transport::remote_arena::ControlStreamKind::Legacy) => on_legacy(stream),
+        Ok(cuteafd_transport::remote_arena::ControlStreamKind::CleanEof) => {
+            tracing::debug!(
+                rank,
+                peer = %peer.map_or_else(|| "<unknown>".to_owned(), |addr| addr.to_string()),
+                "ignoring clean EOF on worker control connection before header"
+            );
+        }
         Err(error) => {
             tracing::warn!(
                 rank,
@@ -472,6 +479,44 @@ fn classify_and_dispatch_connection<D, F>(
                 %error,
                 "dropping connection after RemoteArena control peek failed"
             );
+        }
+    }
+}
+
+fn handle_roce_bootstrap_connection(
+    stream: std::net::TcpStream,
+    max_frame_bytes: usize,
+    protocol_v2_timing: bool,
+    ring_budget: Arc<cuteafd_transport::RingBudget>,
+    worker_selection: &cuteafd_transport::worker_selection::InstalledModelAdmission,
+    expert_grouping: Option<&cuteafd_transport::worker_selection::InstalledExpertGrouping>,
+    admit: &mpsc::SyncSender<LocalVerbsExpertConnection>,
+) {
+    let admitted = LocalVerbsExpertConnection::accept_with_grouping(
+        stream,
+        max_frame_bytes,
+        protocol_v2_timing,
+        ring_budget,
+        Some(worker_selection),
+        expert_grouping,
+    );
+    match admitted {
+        Ok(connection) => {
+            if admit.try_send(connection).is_err() {
+                tracing::warn!("native RoCE admission queue full or stopped");
+            }
+        }
+        // A coordinator placing its flows on a bonded port
+        // probes, then connects its sessions separately.
+        Err(error) if error.is::<cuteafd_transport::worker_selection::WorkerSelectionOnly>() => {
+            tracing::debug!("acknowledged unchanged worker selection")
+        }
+        Err(error) if error.is::<cuteafd_transport::traffic::TrafficProbeOnly>() => {}
+        Err(error) if error.is::<cuteafd_transport::FlowProbesOnly>() => {
+            tracing::debug!("served RDMA flow probes")
+        }
+        Err(error) => {
+            tracing::warn!(%error, "native RoCE bootstrap failed")
         }
     }
 }
@@ -1506,40 +1551,15 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                             &counters,
                             Arc::clone(&remote_arenas),
                             move |stream| {
-                                let admitted = LocalVerbsExpertConnection::accept_with_grouping(
+                                handle_roce_bootstrap_connection(
                                     stream,
                                     max_frame_bytes,
                                     protocol_v2_timing,
                                     ring_budget,
-                                    Some(worker_selection.as_ref()),
+                                    worker_selection.as_ref(),
                                     expert_grouping.as_ref().as_ref(),
+                                    &admit,
                                 );
-                                match admitted {
-                                    Ok(connection) => {
-                                        if admit.try_send(connection).is_err() {
-                                            tracing::warn!(
-                                                "native RoCE admission queue full or stopped"
-                                            );
-                                        }
-                                    }
-                                    // A coordinator placing its flows on a bonded port
-                                    // probes, then connects its sessions separately.
-                                    Err(error)
-                                        if error.is::<cuteafd_transport::worker_selection::WorkerSelectionOnly>() =>
-                                    {
-                                        tracing::debug!("acknowledged unchanged worker selection")
-                                    }
-                                    Err(error)
-                                        if error.is::<cuteafd_transport::traffic::TrafficProbeOnly>() => {}
-                                    Err(error)
-                                        if error.is::<cuteafd_transport::FlowProbesOnly>() =>
-                                    {
-                                        tracing::debug!("served RDMA flow probes")
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(%error, "native RoCE bootstrap failed")
-                                    }
-                                }
                             },
                         );
                     }
@@ -2422,7 +2442,7 @@ mod owner_tests {
 
     /// Review #1298 I6: a silent TCP peer connected to the worker listener MUST NEVER block
     /// subsequent `accept()` calls, `b"RACT"` control streams, legacy JSON handshakes, or stop
-    /// responsiveness for the 5 s peek timeout.
+    /// responsiveness for the 60 s peek timeout.
     #[test]
     fn silent_tcp_peer_never_stalls_subsequent_accept_or_ract_classification() -> Result<()> {
         use cuteafd_core::remote_arena::RemoteArenaOwner;
@@ -2793,8 +2813,10 @@ mod owner_tests {
             "missing peer address {expected_peer} in logs: {logs}"
         );
         assert!(
-            logs.contains("timeout_ms=60") && logs.contains("elapsed_ms="),
-            "missing timing context in logs: {logs}"
+            logs.contains("timeout_ms=60")
+                && logs.contains("elapsed_ms=")
+                && logs.contains("kind=TimedOut"),
+            "missing timing/TimedOut context in logs: {logs}"
         );
         drop(silent_client);
 
@@ -2882,7 +2904,21 @@ mod owner_tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, "{\"message\":\"delayed_start\"}\n");
         delayed_client.join().unwrap()?;
 
-        // 2. Clean immediate EOF probe routes to on_legacy without emitting a classifier peek WARN.
+        // 2. Clean immediate EOF probe is quiet across BOTH classifier and real `on_legacy`
+        //    (`handle_roce_bootstrap_connection`), emitting zero WARN logs.
+        let identity: cuteafd_transport::worker_selection::WorkerIdentity =
+            serde_json::from_value(serde_json::json!({
+                "checkpoint": "0".repeat(64),
+                "geometry": [6144, 384, 8, 2048, 70],
+                "world": 1,
+            }))?;
+        let selection =
+            cuteafd_transport::worker_selection::WorkerSelection::new(identity, &[13])?;
+        let installed =
+            cuteafd_transport::worker_selection::InstalledModelAdmission::new(0, selection, None)?;
+        let ring_budget = cuteafd_transport::RingBudget::new(1 << 20);
+        let (admit_tx, _admit_rx) = mpsc::sync_channel(4);
+
         let eof_client = std::net::TcpStream::connect(addr)?;
         let (eof_server, _) = listener.accept()?;
         drop(eof_client);
@@ -2895,25 +2931,72 @@ mod owner_tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(move || captured_for_sub.clone())
             .finish();
-        let legacy_called = Arc::new(AtomicBool::new(false));
-        let legacy_called_bg = Arc::clone(&legacy_called);
         tracing::subscriber::with_default(subscriber, || {
             classify_and_dispatch_connection(
                 eof_server,
                 0,
                 peek_permit,
-                arenas,
+                Arc::clone(&arenas),
                 Duration::from_secs(2),
-                move |_| {
-                    legacy_called_bg.store(true, Ordering::Release);
+                |stream| {
+                    handle_roce_bootstrap_connection(
+                        stream,
+                        1 << 20,
+                        false,
+                        Arc::clone(&ring_budget),
+                        &installed,
+                        None,
+                        &admit_tx,
+                    );
                 },
             );
         });
-        assert!(legacy_called.load(Ordering::Acquire));
         let logs = String::from_utf8(captured.0.lock().unwrap().clone())?;
         assert!(
-            !logs.contains("dropping connection after RemoteArena control peek failed"),
-            "clean EOF must not emit classifier peek WARN: {logs}"
+            logs.is_empty(),
+            "clean EOF must emit zero WARN logs on classifier or real bootstrap path: {logs}"
+        );
+
+        // 3. A non-empty malformed legacy connection still reaches real `handle_roce_bootstrap_connection`
+        //    and logs WARN `"native RoCE bootstrap failed"`.
+        let mut malformed_client = std::net::TcpStream::connect(addr)?;
+        let (malformed_server, _) = listener.accept()?;
+        malformed_client.write_all(b"{")?;
+        drop(malformed_client);
+        let peek_permit =
+            AcceptHandlerPermit::try_acquire(&counters.peek, counters.max_peek).unwrap();
+        let captured_malformed = CaptureWriter::default();
+        let captured_malformed_sub = captured_malformed.clone();
+        let subscriber_malformed = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || captured_malformed_sub.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber_malformed, || {
+            classify_and_dispatch_connection(
+                malformed_server,
+                0,
+                peek_permit,
+                arenas,
+                Duration::from_secs(2),
+                |stream| {
+                    handle_roce_bootstrap_connection(
+                        stream,
+                        1 << 20,
+                        false,
+                        Arc::clone(&ring_budget),
+                        &installed,
+                        None,
+                        &admit_tx,
+                    );
+                },
+            );
+        });
+        let malformed_logs = String::from_utf8(captured_malformed.0.lock().unwrap().clone())?;
+        assert!(
+            malformed_logs.contains("WARN")
+                && malformed_logs.contains("native RoCE bootstrap failed"),
+            "malformed legacy stream must still warn on real bootstrap path: {malformed_logs}"
         );
         Ok(())
     }

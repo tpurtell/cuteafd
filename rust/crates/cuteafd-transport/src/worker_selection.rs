@@ -2197,6 +2197,9 @@ impl Drop for EndpointReservation {
 }
 
 #[cfg(test)]
+pub(crate) use tests::seal_test_single_endpoint;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
@@ -2489,6 +2492,35 @@ mod tests {
             .with_model(ModelAdmission { executions: executions(80, 4096, 4096, 1),
                 endpoints: vec![SparkEndpoint { ring_depth: None, capacity: 4096, ingress: SparkIngress::Bf16Decode { rows: 80 }, partial_reply_bytes: None }],
                 rings: SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 } }).unwrap()
+    }
+
+    /// Seals one compact single-endpoint `ModelAdmission` for `peer` so sibling
+    /// unit tests can exercise real `connect_local` endpoint-credit lifecycle.
+    pub(crate) fn seal_test_single_endpoint(peer: SocketAddr) -> Result<()> {
+        let mut selection = admission_selection();
+        let model = selection.model.as_mut().unwrap();
+        model.executions = executions(80, 80, 80, 1);
+        model.rings.depth = 2;
+        model.rings.slot_bytes = 1 << 18;
+        model.endpoints = vec![cuteafd_core::SparkEndpoint {
+            ring_depth: Some(2),
+            capacity: 80,
+            ingress: cuteafd_core::SparkIngress::Bf16,
+            partial_reply_bytes: None,
+        }];
+        selection.validate()?;
+        let installed =
+            InstalledModelAdmission::new(0, selection.clone(), Some(admission_report(&selection)))?;
+        seals().lock().unwrap().insert(
+            peer,
+            PeerSeal {
+                digest: selection.digest()?,
+                admission: None,
+                worker_session_id: None,
+                endpoints: installed.endpoints,
+            },
+        );
+        Ok(())
     }
 
     pub(super) fn admission_report(selection: &WorkerSelection) -> cuteafd_core::ModelAdmissionResponse {

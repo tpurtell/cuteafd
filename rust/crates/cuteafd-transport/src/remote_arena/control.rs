@@ -294,6 +294,17 @@ pub fn configure_control_stream(
     Ok(())
 }
 
+/// Classification of the opening bytes peeked from an accepted Spark worker control stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlStreamKind {
+    /// Begins with [`REMOTE_ARENA_CONTROL_MAGIC`] (`b"RACT"`).
+    RemoteArena,
+    /// Begins with non-`b"RACT"` bytes (e.g. legacy newline-delimited JSON starting with `b'{'`).
+    Legacy,
+    /// Peer closed the connection cleanly (`0` bytes sent before FIN).
+    CleanEof,
+}
+
 /// Peeks the first bytes of a newly accepted Spark worker control stream without consuming them,
 /// using [`DEFAULT_REMOTE_ARENA_PEEK_TIMEOUT`] (60 s).
 ///
@@ -310,11 +321,26 @@ pub fn peek_is_remote_arena_control(stream: &TcpStream) -> std::io::Result<bool>
 /// Returns `Ok(true)` iff the stream begins with [`REMOTE_ARENA_CONTROL_MAGIC`] (`b"RACT"`).
 /// Legacy newline-delimited JSON control streams begin with `b'{'`, which returns `Ok(false)` on
 /// the very first byte without waiting for 4 bytes. Clean EOF (`0` bytes) returns `Ok(false)`.
-/// A silent peer or a stalled partial `b"RACT"` prefix fails with a timeout I/O error.
+/// A silent peer or a stalled partial `b"RACT"` prefix fails with `ErrorKind::TimedOut`.
 pub fn peek_is_remote_arena_control_with_timeout(
     stream: &TcpStream,
     timeout: Duration,
 ) -> std::io::Result<bool> {
+    Ok(matches!(
+        peek_control_stream_kind_with_timeout(stream, timeout)?,
+        ControlStreamKind::RemoteArena
+    ))
+}
+
+/// Peeks the first bytes of a newly accepted Spark worker control stream without consuming them,
+/// bounded by `timeout`, distinguishing `b"RACT"`, legacy control frames, and clean immediate EOF.
+///
+/// Linux reports `SO_RCVTIMEO` expiry as `EAGAIN`/`WouldBlock`; this helper normalizes timeout
+/// errors to `ErrorKind::TimedOut` so callers and logs report silent-peer timeouts unambiguously.
+pub fn peek_control_stream_kind_with_timeout(
+    stream: &TcpStream,
+    timeout: Duration,
+) -> std::io::Result<ControlStreamKind> {
     if timeout.is_zero() {
         return Err(std::io::Error::new(
             ErrorKind::InvalidInput,
@@ -343,11 +369,13 @@ pub fn peek_is_remote_arena_control_with_timeout(
             break Err(err);
         }
         match stream.peek(&mut buf) {
-            Ok(0) => break Ok(false),
-            Ok(_n) if buf[0] != REMOTE_ARENA_CONTROL_MAGIC[0] => break Ok(false),
+            Ok(0) => break Ok(ControlStreamKind::CleanEof),
+            Ok(_n) if buf[0] != REMOTE_ARENA_CONTROL_MAGIC[0] => {
+                break Ok(ControlStreamKind::Legacy);
+            }
             Ok(n) if n < REMOTE_ARENA_CONTROL_MAGIC.len() => {
                 if &buf[..n] != &REMOTE_ARENA_CONTROL_MAGIC[..n] {
-                    break Ok(false);
+                    break Ok(ControlStreamKind::Legacy);
                 }
                 let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                     break Err(std::io::Error::new(
@@ -363,8 +391,17 @@ pub fn peek_is_remote_arena_control_with_timeout(
                 }
                 std::thread::sleep(rem.min(Duration::from_millis(1)));
             }
-            Ok(_) => break Ok(buf == REMOTE_ARENA_CONTROL_MAGIC),
+            Ok(_) if buf == REMOTE_ARENA_CONTROL_MAGIC => {
+                break Ok(ControlStreamKind::RemoteArena);
+            }
+            Ok(_) => break Ok(ControlStreamKind::Legacy),
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                break Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("timed out waiting for RemoteArena control stream header: {err}"),
+                ));
+            }
             Err(err) => break Err(err),
         }
     };
@@ -4355,9 +4392,10 @@ mod tests {
         let err = peek_is_remote_arena_control_with_timeout(&srv_silent, Duration::from_millis(60))
             .unwrap_err();
         let elapsed = started.elapsed();
-        assert!(
-            matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock),
-            "expected timeout error, got {err:?}"
+        assert_eq!(
+            err.kind(),
+            ErrorKind::TimedOut,
+            "silent peer timeout must normalize Linux WouldBlock to TimedOut, got {err:?}"
         );
         assert!(
             elapsed >= Duration::from_millis(40) && elapsed < Duration::from_secs(2),
@@ -4408,10 +4446,14 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::TimedOut);
         drop(partial);
 
-        // 6. Clean immediate EOF returns Ok(false) without blocking.
+        // 6. Clean immediate EOF distinguishes CleanEof and maps to Ok(false) without blocking.
         let eof_client = TcpStream::connect(addr).unwrap();
         let (srv_eof, _) = listener.accept().unwrap();
         drop(eof_client);
+        assert_eq!(
+            peek_control_stream_kind_with_timeout(&srv_eof, Duration::from_secs(2)).unwrap(),
+            ControlStreamKind::CleanEof
+        );
         assert!(
             !peek_is_remote_arena_control_with_timeout(&srv_eof, Duration::from_secs(2)).unwrap()
         );

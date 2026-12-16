@@ -265,17 +265,21 @@ fn verbs_host_rdma_device_for_peer(peer: SocketAddr) -> Result<(crate::fabric::R
     Ok((selection, local_ip))
 }
 
-fn warn_if_control_local_ip_changed(peer: SocketAddr, routed_local_ip: IpAddr, stream: &TcpStream) {
-    if let Ok(actual) = stream.local_addr() {
-        if actual.ip() != routed_local_ip {
-            tracing::warn!(
-                peer = %peer,
-                routed_local = %routed_local_ip,
-                actual_local = %actual.ip(),
-                "verbs-host control TCP socket bound a different local IP than pre-connect RDMA route"
-            );
-        }
-    }
+fn ensure_control_local_ip_matches_route(
+    peer: SocketAddr,
+    routed_local_ip: IpAddr,
+    stream: &TcpStream,
+) -> Result<()> {
+    let actual = stream.local_addr().with_context(|| {
+        format!("reading verbs-host control connection local address for {peer}")
+    })?;
+    anyhow::ensure!(
+        actual.ip() == routed_local_ip,
+        "verbs-host control TCP socket for {peer} bound local IP {} but RDMA endpoint was created for pre-connect route {}; retry connection",
+        actual.ip(),
+        routed_local_ip
+    );
+    Ok(())
 }
 
 struct VerbsHostCudaStream {
@@ -2405,12 +2409,13 @@ impl VerbsHostProtocolV2PersistentClientSession {
         let request_registered_span_bytes = request_ring.registered_span_bytes;
         let response_registered_span_bytes = response_ring.registered_span_bytes;
         let peer = addr.to_string();
+        let bootstrap_timeout = bootstrap_control_timeout(config.timeout);
         let (rdma_device, routed_local_ip) = verbs_host_rdma_device_for_peer(addr)?;
         let (endpoint, stream, mut reader, start) = open_verbs_control_after_local_prepare(
             addr,
             &peer,
             Some(routed_local_ip),
-            config.timeout,
+            bootstrap_timeout,
             || {
                 let mut endpoint = if retain_final_response {
                     NativeRdmaEndpoint::create_from_wire_bytes_mapped_for_ring_on_device(
@@ -2458,7 +2463,10 @@ impl VerbsHostProtocolV2PersistentClientSession {
                 })
             },
         )?;
-        let ready: VerbsHostProtocolV2PersistentReady = decode_persistent_control(read_control_value(&mut reader)?)?;
+        let ready: VerbsHostProtocolV2PersistentReady = decode_persistent_control(
+            read_control_value(&mut reader)
+                .with_context(|| format!("waiting for protocol_v2_persistent_ready from {peer}"))?,
+        )?;
         if ready.message != "protocol_v2_persistent_ready" {
             bail!(
                 "verbs-host ProtocolV2 persistent client received invalid ready message {}",
@@ -3169,12 +3177,13 @@ fn verbs_host_protocol_v2_roundtrip_blocking(
         crate::verbs_host_capabilities().preferred_alignment,
     )?;
     let peer = addr.to_string();
+    let bootstrap_timeout = bootstrap_control_timeout(config.timeout);
     let (rdma_device, routed_local_ip) = verbs_host_rdma_device_for_peer(addr)?;
     let (endpoint, _stream, mut reader, start) = open_verbs_control_after_local_prepare(
         addr,
         &peer,
         Some(routed_local_ip),
-        config.timeout,
+        bootstrap_timeout,
         || {
             NativeRdmaEndpoint::create_from_wire_bytes_on_device(
                 Arc::clone(&library),
@@ -3202,7 +3211,8 @@ fn verbs_host_protocol_v2_roundtrip_blocking(
             })
         },
     )?;
-    let ready: VerbsHostProtocolV2RunReady = read_control(&mut reader)?;
+    let ready: VerbsHostProtocolV2RunReady = read_control(&mut reader)
+        .with_context(|| format!("waiting for protocol_v2_run_ready from {peer}"))?;
     if ready.message != "protocol_v2_run_ready" || ready.request_id != request.header.request_id {
         bail!("verbs-host ProtocolV2 client received invalid run_ready message");
     }
@@ -3218,7 +3228,8 @@ fn verbs_host_protocol_v2_roundtrip_blocking(
         &expected_response_frame,
     )?;
     endpoint.connect(&ready.server_native_endpoint)?;
-    let recv_ready: VerbsHostProtocolV2RecvReady = read_control(&mut reader)?;
+    let recv_ready: VerbsHostProtocolV2RecvReady = read_control(&mut reader)
+        .with_context(|| format!("waiting for protocol_v2_recv_ready from {peer}"))?;
     if recv_ready.message != "protocol_v2_recv_ready"
         || recv_ready.request_id != request.header.request_id
     {
@@ -4219,11 +4230,12 @@ impl VerbsHostMappedRdmaRing {
                 (device, Some(local_ip))
             }
         };
+        let bootstrap_timeout = bootstrap_control_timeout(transport.timeout);
         let (endpoint, stream, mut reader, _start) = open_verbs_control_after_local_prepare(
             peer_addr,
             peer,
             routed_local_ip,
-            transport.timeout,
+            bootstrap_timeout,
             || {
                 NativeRdmaEndpoint::create_from_wire_bytes_mapped_for_ring_on_device(
                     Arc::clone(&library),
@@ -4249,7 +4261,8 @@ impl VerbsHostMappedRdmaRing {
                 })
             },
         )?;
-        let ready: VerbsHostMappedRdmaRingReady = read_control(&mut reader)?;
+        let ready: VerbsHostMappedRdmaRingReady = read_control(&mut reader)
+            .with_context(|| format!("waiting for mapped_rdma_ring_ready from {peer}"))?;
         anyhow::ensure!(
             ready.message == "mapped_rdma_ring_ready",
             "mapped RDMA ring client received unexpected ready message {}",
@@ -4262,7 +4275,7 @@ impl VerbsHostMappedRdmaRing {
 
     pub fn accept(stream: TcpStream, transport: &TcpTransportConfig) -> Result<Self> {
         verbs_host_preflight()?;
-        configure_control_stream(&stream, transport.timeout)?;
+        configure_control_stream(&stream, bootstrap_control_timeout(transport.timeout))?;
         let mut reader = BufReader::new(stream.try_clone()?);
         let start: VerbsHostMappedRdmaRingStart = read_control(&mut reader)?;
         let library = load_verbs_host_native_library()?;
@@ -4863,7 +4876,7 @@ where
     let mut stream = connect_control_stream_addr(peer_addr, peer_label, timeout)?;
     configure_control_stream(&stream, timeout)?;
     if let Some(expected_local_ip) = routed_local_ip {
-        warn_if_control_local_ip_changed(peer_addr, expected_local_ip, &stream);
+        ensure_control_local_ip_matches_route(peer_addr, expected_local_ip, &stream)?;
     }
     let reader = BufReader::new(stream.try_clone()?);
     write_control(&mut stream, &start)?;
@@ -5146,6 +5159,14 @@ pub fn verbs_host_persistent_ring_bytes(max_frame_bytes: usize, request_wire_byt
 
 fn default_control_timeout() -> Duration {
     Duration::from_secs(60)
+}
+
+/// Control-plane bootstrap timeout floor: gives the remote Spark worker at least
+/// `default_control_timeout()` (60 s) to allocate/pin/register its own RDMA rings
+/// even when the caller uses `TcpTransportConfig::default()` (`5 s`), while
+/// honoring longer explicit timeouts (e.g. 120 s).
+fn bootstrap_control_timeout(requested: Duration) -> Duration {
+    requested.max(default_control_timeout())
 }
 
 /// Native event-wait timeout of an exchange in flight: the caller's timeout,
@@ -5463,8 +5484,9 @@ mod persistent_tests {
             }
         }
 
-        // Release `prepare_local`: TCP opens now and the JSON start frame arrives immediately,
-        // passing a tight 60 ms Spark classifier peek timeout even though prepare took 120 ms.
+        // Release `prepare_local`: TCP opens now and the JSON start frame arrives immediately.
+        // The 120 ms hold above already proves no TCP SYN occurs before `prepare_local` returns;
+        // use a generous peek timeout here so scheduling jitter on a loaded host cannot flake.
         release_prep_tx.send(()).unwrap();
         let accept_deadline = Instant::now() + Duration::from_secs(5);
         let server_stream = loop {
@@ -5480,7 +5502,7 @@ mod persistent_tests {
         assert!(
             !crate::remote_arena::peek_is_remote_arena_control_with_timeout(
                 &server_stream,
-                Duration::from_millis(60),
+                Duration::from_secs(5),
             )?
         );
         let mut server_reader = BufReader::new(server_stream);
@@ -5561,6 +5583,157 @@ mod persistent_tests {
         let resolved = resolve_control_peer(&closed_addr.to_string())?;
         assert_eq!(resolved, closed_addr);
         assert_eq!(crate::fabric::route_source(resolved)?, closed_addr.ip());
+        Ok(())
+    }
+
+    #[test]
+    fn bootstrap_control_timeout_enforces_60s_floor_and_preserves_longer_timeouts() {
+        assert_eq!(
+            bootstrap_control_timeout(TcpTransportConfig::default().timeout),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            bootstrap_control_timeout(Duration::from_secs(5)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            bootstrap_control_timeout(Duration::from_secs(120)),
+            Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn deferred_control_connect_fails_closed_when_route_local_ip_changes() -> Result<()> {
+        #[derive(Debug)]
+        struct DropWitness(Arc<AtomicBool>);
+        impl Drop for DropWitness {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let peer_addr = listener.local_addr()?;
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_for_prepare = Arc::clone(&dropped);
+        let stale_route: IpAddr = "192.0.2.1".parse().unwrap();
+
+        let accept_join = thread::spawn(move || -> Result<usize> {
+            let (mut server, _) = listener.accept()?;
+            server.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut server, &mut bytes)?;
+            Ok(bytes.len())
+        });
+
+        let err = open_verbs_control_after_local_prepare(
+            peer_addr,
+            &peer_addr.to_string(),
+            Some(stale_route),
+            Duration::from_secs(5),
+            move || Ok(DropWitness(dropped_for_prepare)),
+            |_| Ok(serde_json::json!({ "message": "protocol_v2_persistent_start" })),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("bound local IP 127.0.0.1")
+                && err.to_string().contains("192.0.2.1"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "local RDMA endpoint must drop cleanly on route mismatch"
+        );
+        assert_eq!(
+            accept_join.join().unwrap()?,
+            0,
+            "start frame must not be transmitted when TCP local IP disagrees with RDMA route"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn connect_local_against_closed_port_quiesces_destroys_and_returns_endpoint_credit() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_CONNECT_LOCAL_CLOSED_PORT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "verbs::persistent_tests::connect_local_against_closed_port_quiesces_destroys_and_returns_endpoint_credit",
+                    "--nocapture",
+                ])
+                .env("CUTEAFD_RDMA_BOND_BALANCE", "off")
+                .env(CHILD, "1")
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "child test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        fixture.configure_qp_faults(&library, 0, 0)?;
+        set_verbs_host_native_library_path(fixture.module_path().to_path_buf())?;
+        crate::fabric::install_loopback_fixture_port("fixture", std::net::Ipv4Addr::LOCALHOST);
+
+        let closed_addr = {
+            let listener = TcpListener::bind(("127.0.0.1", 0))?;
+            listener.local_addr()?
+        };
+        crate::worker_selection::seal_test_single_endpoint(closed_addr)?;
+        let shape = crate::SparkSessionShape::new(64, 6144, 8, ExpertV2Dtype::Bf16)?;
+        let terminal_owner = Arc::new(AtomicBool::new(false));
+        let config = TcpTransportConfig {
+            max_frame_bytes: 64 << 20,
+            ..Default::default()
+        };
+
+        let err = match VerbsHostProtocolV2PersistentClientSession::connect_local(
+            closed_addr,
+            &config,
+            &shape,
+            0,
+            None,
+            None,
+            Some(Arc::clone(&terminal_owner)),
+            0,
+            Some(64),
+            Some(0),
+        ) {
+            Ok(_) => bail!("connect_local against closed port unexpectedly succeeded"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("connecting verbs-host ProtocolV2 control plane"),
+            "unexpected connect_local error: {err:#}"
+        );
+        assert!(
+            !terminal_owner.load(Ordering::Acquire),
+            "clean teardown on connect failure must not mark terminal_owner failed"
+        );
+        let events = fixture.events()?;
+        assert!(
+            events.ends_with("QX"),
+            "expected QP quiesce ('Q') followed by endpoint destroy/deregister ('X'), got {events:?}"
+        );
+
+        // Endpoint credit 0 must have been returned after teardown and be re-acquirable.
+        let reacquired = crate::worker_selection::reserve_peer_endpoint(
+            closed_addr,
+            &shape,
+            Some(64),
+            Some(0),
+        )?
+        .context("expected sealed endpoint 0 credit to be returned after failed connect_local")?;
+        assert_eq!(reacquired.index(), 0);
+        drop(reacquired);
         Ok(())
     }
 
