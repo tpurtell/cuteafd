@@ -391,6 +391,8 @@ pub struct OwnerReduce<'a> {
     output: Allocation<'a>,
     reducer: V41Tp2ExpertReducer<'a>,
     capacity: u32,
+    /// Planes per row the staging was admitted for.
+    planes: usize,
     local_rank: u8,
     geometry: cuteafd_core::ExpertGeometry,
 }
@@ -454,6 +456,7 @@ impl<'a> OwnerReduce<'a> {
             output: Allocation::new(local, output_bytes, Tag::workspace("experts/tp2-combine"))?,
             reducer: local.run(|| local.library.v41_tp2_expert_reducer())?,
             capacity,
+            planes: Self::staged_planes(geometry, widest)?,
             local_rank: owner,
             geometry,
         })
@@ -477,16 +480,8 @@ impl<'a> OwnerReduce<'a> {
             (1..=self.capacity).contains(&rows),
             "owner reduction exceeds capacity"
         );
-        let columns = match layout {
-            PartialLayout::Tokens => 1,
-            PartialLayout::Routes { topk } => {
-                ensure!(
-                    topk == self.geometry.topk as usize,
-                    "owner route planes differ from admitted geometry"
-                );
-                topk
-            }
-        };
+        let columns = Self::staged_planes(self.geometry, layout)?;
+        ensure!(columns <= self.planes, "owner reduction got {columns} planes per row, admitted for {}", self.planes);
         ensure!(
             dtype != PartialDtype::Bf16 || matches!(layout, PartialLayout::Routes { .. }),
             "BF16 owner reduction requires route planes"
@@ -844,6 +839,28 @@ mod token_owner_tests {
 mod owner_tests {
     use super::*;
     use cuteafd_core::ExpertGeometry;
+
+    #[test]
+    fn token_sum_reducer_refuses_route_planes_that_would_fit_its_staging() -> Result<()> {
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        let devices = [0, 1].map(|id| Device { library: &library, id });
+        let geometry = ExpertGeometry::DEEPSEEK_V41;
+        let mut reducer = OwnerReduce::new(devices, Combine::OwnerReduce { owner: 0 }, 80, geometry, PartialLayout::Tokens)?;
+        let partials = [0, 1].map(|rank| Allocation::new(devices[rank], 6 * 5120 * 4, crate::shared::memory::TEST));
+        let [local, remote] = partials;
+        let (local, remote) = (local?, remote?);
+        let producers = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+        for dtype in [PartialDtype::F32, PartialDtype::Bf16] {
+            // SAFETY: every plane outlives this call, which returns before any launch.
+            let refused = tokio::runtime::Builder::new_current_thread().build()?.block_on(unsafe {
+                reducer.reduce(&local, &remote, &producers[0], &producers[1], 1, dtype, PartialLayout::Routes { topk: 6 })
+            });
+            assert!(refused.unwrap_err().to_string().contains("6 planes per row, admitted for 1"), "{dtype:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn owner_workspace_matches_native_abi_and_rejects_unsupported_geometry() -> Result<()> {
