@@ -996,4 +996,183 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn v4_pro_and_ml4_exl3_drop_duplicate_intake_while_preserving_waves_and_controls() -> anyhow::Result<()> {
+        use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
+        use cuteafd_loader_plan::plan::layout::{charge_spark_io, charge_spark_links, configured_spark_rings, spark_ring_geometry, LayoutOptions};
+        use cuteafd_loader_plan::plan::spark_executions::{admit_family, SparkBackend};
+        use cuteafd_loader_plan::plan::{ExpertPlacement, MediaMode, PlanOptions};
+
+        let sum = |device: &DeviceLayout, group: &str| device.items.iter()
+            .filter(|i| i.group == group).map(|i| i.bytes).sum::<u64>();
+        let rings = configured_spark_rings()?;
+
+        // 1. DeepSeek V4 Pro EXL3: owners already hold K32 input, routes, and Sum BF16 output.
+        let v4_exl3 = tempfile::tempdir()?;
+        cuteafd_loader_deepseek::plan::testing::write_v4_pro_exl3_snapshot(v4_exl3.path());
+        let v4_input = crate::plan::open(v4_exl3.path())?;
+        let v4_geom = ExpertGeometry::DEEPSEEK_V4_PRO;
+        let v4_row = 7168 + 7168 / 32 + 6 * 8 + 7168 * 2;
+        assert_eq!(2752 * v4_row, 59_927_552);
+        for world in [4usize, 5, 6, 7, 8] {
+            let working = SparkWorkingSet { spark_layers: vec![1], spark_ranks: world,
+                prefill_lanes: 1, ..Default::default() };
+            let rank = world - 1;
+            for (unit, waves, decode) in [(2752u32, 3u64, 64u32), (2752, 3, 128), (4096, 1, 64), (64, 1, 64), (64, 1, 128)] {
+                let executions = admit_family("deepseek_v4", &cuteafd_core::EXL3_CAPACITIES, Some(decode), u64::from(unit), waves)?;
+                let owner_fn = owner_bytes(&v4_input, &working, "deepseek_v4", rank)?;
+                let total = executions.workspace_bytes(&owner_fn)?.unwrap();
+                let prefill = owner_fn(executions.owners().last().unwrap())?;
+                for bf16 in [false, true] {
+                    let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32,
+                        capacity_bytes: 121 * GIB, worker_budget_bytes: 108 * GIB, items: vec![], kv_tokens: 0 };
+                    charge_spark_io(&mut device, &working, v4_geom, unit, bf16, spark_ring_geometry(1),
+                        (35 * GIB / 100) * u64::from(unit) / 4096)?;
+                    let intake = sum(&device, "expert intake");
+                    let residual = sum(&device, "expert waves");
+                    let exchange = sum(&device, "host expert exchange");
+                    let indices = sum(&device, "expert row indices");
+                    let rdma = sum(&device, "rdma rings");
+                    assert!(residual > 0);
+                    if !bf16 { assert_eq!(intake, u64::from(unit) * v4_row); }
+                    let covered = u64::from(executions.capacity()) * v4_row;
+                    let expect_intake = if intake > covered { intake } else { 0 };
+                    for _ in 0..2 {
+                        charge_executions(&mut device, &v4_input, &working, "deepseek_v4", &executions)?;
+                        assert_eq!(sum(&device, "expert intake"), expect_intake,
+                            "v4p TP{world} {unit}x{waves}/d{decode} bf16={bf16}");
+                        assert_eq!(sum(&device, "expert waves"), residual);
+                        assert_eq!(sum(&device, "execution owners"),
+                            total.device_bytes - residual.min(prefill.scratch + prefill.io));
+                        assert_eq!(sum(&device, "execution staging"), total.pinned_bytes);
+                        assert!(sum(&device, "expert waves") + sum(&device, "execution owners") >= total.device_bytes);
+                        assert!(total.device_bytes >= u64::from(unit) * v4_row);
+                        assert_eq!((sum(&device, "host expert exchange"), sum(&device, "expert row indices"),
+                            sum(&device, "rdma rings")), (exchange, indices, rdma));
+                        assert!(device.items.iter().all(|i| i.group != "other"));
+                    }
+                }
+            }
+        }
+
+        // 2. Negative control: DeepSeek V4 Pro MXFP4 (SparkBackend::Native) retains expert intake.
+        let v4_mxfp4 = tempfile::tempdir()?;
+        cuteafd_loader_deepseek::plan::testing::write_v4_pro_mxfp4_snapshot(v4_mxfp4.path());
+        let mxfp4_input = crate::plan::open(v4_mxfp4.path())?;
+        let mxfp4_working = SparkWorkingSet { spark_layers: vec![1], spark_ranks: 6, prefill_lanes: 1, ..Default::default() };
+        let mxfp4_exec = admit_family("deepseek_v4", &SparkBackend::Native.exports(), Some(64), 2752, 3)?;
+        let mut mxfp4_dev = DeviceLayout { kind: DeviceKind::Spark, index: 0,
+            capacity_bytes: 121 * GIB, worker_budget_bytes: 108 * GIB, items: vec![], kv_tokens: 0 };
+        charge_spark_io(&mut mxfp4_dev, &mxfp4_working, v4_geom, 2752, false, spark_ring_geometry(1),
+            (35 * GIB / 100) * 2752 / 4096)?;
+        assert_eq!(sum(&mxfp4_dev, "expert intake"), 59_927_552);
+        charge_executions(&mut mxfp4_dev, &mxfp4_input, &mxfp4_working, "deepseek_v4", &mxfp4_exec)?;
+        assert_eq!(sum(&mxfp4_dev, "expert intake"), 59_927_552);
+
+        // 3. Mistral Large 4 EXL3: census owners match worker byte-for-byte and hold K32 input, routes, and Sum output.
+        let ml4_exl3 = tempfile::tempdir()?;
+        cuteafd_loader_placement::plan::testing::write_mistral_large4_snapshot(ml4_exl3.path(), None, true);
+        let ml4_input = crate::plan::open(ml4_exl3.path())?;
+        let ml4_geom = ExpertGeometry::MISTRAL_LARGE4;
+        let ml4_row = 6144 + 6144 / 32 + 4 * 8 + 6144 * 2;
+        assert_eq!(2752 * ml4_row, 51_341_312);
+        for world in 5..=8usize {
+            let working = SparkWorkingSet { spark_layers: vec![1], spark_ranks: world,
+                prefill_lanes: 1, ..Default::default() };
+            let rank = world - 1;
+            for (unit, waves, decode) in [(2752u32, 3u64, 64u32), (2752, 3, 128), (4096, 1, 64), (64, 1, 64), (64, 1, 128)] {
+                let executions = admit_family("mistral_large4", &cuteafd_core::EXL3_CAPACITIES, Some(decode), u64::from(unit), waves)?;
+                let total = executions.workspace_bytes(|ext| ml4_owner_bytes(world, ext))?.unwrap();
+                let prefill = ml4_owner_bytes(world, executions.owners().last().unwrap())?;
+                for ingress in [SparkIngress::Fp8K32, SparkIngress::Bf16] {
+                    let links = [decode, unit].map(|capacity| SparkEndpoint {
+                        capacity, ingress, ring_depth: None, partial_reply_bytes: None,
+                    });
+                    let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32,
+                        capacity_bytes: 121 * GIB, worker_budget_bytes: 108 * GIB, items: vec![], kv_tokens: 0 };
+                    charge_spark_links(&mut device, &working, ml4_geom, unit, &links, rings,
+                        (190 * GIB / 100) * u64::from(unit) / 4096)?;
+                    let intake = sum(&device, "expert intake");
+                    let residual = sum(&device, "expert waves");
+                    let exchange = sum(&device, "host expert exchange");
+                    let indices = sum(&device, "expert row indices");
+                    let rdma = sum(&device, "rdma rings");
+                    let prefixes = sum(&device, "endpoint response prefixes");
+                    assert!(residual > 0);
+                    if ingress == SparkIngress::Fp8K32 {
+                        assert_eq!(intake, u64::from(unit.max(decode)) * ml4_row);
+                    }
+                    let covered = u64::from(executions.capacity()) * ml4_row;
+                    let expect_intake = if intake > covered { intake } else { 0 };
+                    for _ in 0..2 {
+                        charge_executions(&mut device, &ml4_input, &working, "mistral_large4", &executions)?;
+                        assert_eq!(sum(&device, "expert intake"), expect_intake,
+                            "ml4 TP{world} {unit}x{waves}/d{decode} {ingress:?}");
+                        assert_eq!(sum(&device, "expert waves"), residual);
+                        assert_eq!(sum(&device, "execution owners"),
+                            total.device_bytes - residual.min(prefill.scratch + prefill.io));
+                        assert_eq!(sum(&device, "execution staging"), total.pinned_bytes);
+                        assert!(sum(&device, "expert waves") + sum(&device, "execution owners") >= total.device_bytes);
+                        assert!(total.device_bytes >= u64::from(unit.max(decode)) * ml4_row);
+                        assert_eq!((sum(&device, "host expert exchange"), sum(&device, "expert row indices"),
+                            sum(&device, "rdma rings"), sum(&device, "endpoint response prefixes")),
+                            (exchange, indices, rdma, prefixes));
+                        assert!(device.items.iter().all(|i| i.group != "other"));
+                    }
+                }
+            }
+        }
+
+        // 4. Fail-closed negative controls: ML4 unsupported world and ML4 FP8 never drop intake on error.
+        let ml4_fp8 = tempfile::tempdir()?;
+        cuteafd_loader_placement::plan::testing::write_mistral_large4_snapshot(ml4_fp8.path(), None, false);
+        let ml4_fp8_input = crate::plan::open(ml4_fp8.path())?;
+        for (input, world, backend) in [(&ml4_input, 4usize, SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest)),
+            (&ml4_fp8_input, 6usize, SparkBackend::Fp8)] {
+            let working = SparkWorkingSet { spark_layers: vec![1], spark_ranks: world, prefill_lanes: 1, ..Default::default() };
+            let exec = admit_family("mistral_large4", &backend.exports(), Some(64), 2752, 3)?;
+            let links = [64, 2752].map(|capacity| SparkEndpoint {
+                capacity, ingress: SparkIngress::Fp8K32, ring_depth: None, partial_reply_bytes: None,
+            });
+            let mut device = DeviceLayout { kind: DeviceKind::Spark, index: 0,
+                capacity_bytes: 121 * GIB, worker_budget_bytes: 108 * GIB, items: vec![], kv_tokens: 0 };
+            charge_spark_links(&mut device, &working, ml4_geom, 2752, &links, rings,
+                (190 * GIB / 100) * 2752 / 4096)?;
+            assert_eq!(sum(&device, "expert intake"), 51_341_312);
+            assert!(charge_executions(&mut device, input, &working, "mistral_large4", &exec).is_err());
+            assert_eq!(sum(&device, "expert intake"), 51_341_312);
+        }
+
+        // 5. End-to-end plan() check on V4 Pro EXL3 TP6 confirms no expert intake, retained expert waves, and no "other".
+        let report = crate::plan::plan(v4_exl3.path(), &PlanOptions {
+            placement: ExpertPlacement::Sparks { ranks: 6 },
+            vision: MediaMode::Off,
+            audio: MediaMode::Off,
+            layout: Some(LayoutOptions {
+                host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
+                host_cache_bytes: Some(0),
+                rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES],
+                spark_rank_bytes: vec![121 * GIB; 6],
+                pool_tokens: Some(262_144),
+                context_tokens: 262_144,
+                prefill_rows: 2752,
+                prefill_waves: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert!(report.executable(), "{:?}", report.hints);
+        let layout = report.memory_layout.as_ref().unwrap();
+        let sparks: Vec<_> = layout.devices.iter().filter(|d| d.kind == DeviceKind::Spark).collect();
+        assert_eq!(sparks.len(), 6);
+        for spark in sparks {
+            assert_eq!(sum(spark, "expert intake"), 0, "{}", spark.name());
+            assert!(sum(spark, "expert waves") > 0, "{}", spark.name());
+            assert!(sum(spark, "execution owners") > 0, "{}", spark.name());
+            assert!(sum(spark, "execution staging") > 0, "{}", spark.name());
+            assert!(spark.items.iter().all(|i| i.group != "other"), "{}", spark.name());
+        }
+        Ok(())
+    }
+
 }

@@ -379,3 +379,235 @@ fn check_profiled_deployment() -> Result<()> {
     }));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires installed V4 Pro EXL3 or Mistral Large 4 EXL3 snapshot and PROGRAMS.json"]
+fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
+    use crate::shared::experts::{exl3, weight_layout};
+    use crate::shared::experts::exl3::execution::{Exl3Epilogue, Exl3InputFormat, Exl3Workspace};
+    use crate::shared::experts::exl3::worker::Exl3Worker;
+    use cuteafd_loader_placement::placement::OnboardSetting;
+    use cuteafd_loader_plan::plan::layout::spark_slots;
+
+    let family = std::env::var("CUTEAFD_TEST_INTAKE_FAMILY")?;
+    let (geometry, snapshot, worlds, sm121_dir): (_, _, &[usize], Option<&str>) = match family.as_str() {
+        "deepseek_v4" => (
+            ExpertGeometry::DEEPSEEK_V4_PRO,
+            "models--wrldsuksgo2mars--DeepSeek-V4-Pro-0813-EXL3-K2-calibrated-v1/snapshots/7a63f24905223aff19212d65226be708950823ac",
+            &[4, 5, 6],
+            Some("batch36-compare-sm/sm121-r2/exl3-dsv4p-k23-spark/candidate"),
+        ),
+        "mistral_large4" => (
+            ExpertGeometry::MISTRAL_LARGE4,
+            "models--wrldsuksgo2mars--Mistral-Large-4-EXL3-K4/snapshots/9c354cee78cd6feddb057549b8edde6e3b319822",
+            &[5, 6, 7, 8],
+            None,
+        ),
+        other => anyhow::bail!("unknown intake parity family {other}"),
+    };
+    let hub = PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")?).join("hub");
+    let programs = PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?);
+    let artifacts = std::env::var("CUTEAFD_DEV_ARTIFACTS").ok().map(PathBuf::from);
+    let snap_path = hub.join(snapshot);
+    let input = BudgetedPlanInput::open(&snap_path)?;
+    let catalog = input.expert_catalog()?;
+    assert_eq!(catalog.routed_experts().geometry()?, geometry);
+    assert!(catalog.exl3().is_some());
+    assert!(!input.checkpoint().spark_input_is_bf16());
+    assert_eq!(Exl3Epilogue::for_catalog(catalog), Exl3Epilogue::Sum);
+    cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("run alone"))?;
+    let backend = SparkBackend::for_catalog(catalog)?;
+    let rings = crate::shared::placement::spark_rings(64 << 20)?;
+    let shape = catalog.routed_experts();
+    let all_routed: Vec<usize> = (shape.first_layer..shape.layers).collect();
+    let input_row = u64::from(geometry.hidden) + u64::from(geometry.hidden) / 32;
+    let intake_per_row = cuteafd_core::spark_worker_intake_row_bytes(geometry, input_row, false);
+
+    for &world in worlds {
+        let mut cases: Vec<(usize, u32, u64, u32, Option<OnboardSetting>)> = vec![
+            (if world == worlds[0] { 1 } else { 2 }, 2752, 3, 64, None),
+            (1, 2752, 3, 64, Some(OnboardSetting::Layers(0))),
+            (1, 4096, 1, 64, Some(OnboardSetting::Layers(0))),
+            (1, 64, 1, 64, Some(OnboardSetting::Layers(0))),
+        ];
+        if family == "mistral_large4" {
+            // ML4 already uses SparkLinks::Split([decode, prefill]); verify decode > prefill_unit too.
+            cases.push((1, 64, 1, 128, Some(OnboardSetting::Layers(0))));
+        }
+        if world == 6 {
+            cases.push((1, 2752, 3, 128, Some(OnboardSetting::Layers(0))));
+        }
+        for (rtx, unit, waves, decode, onboard) in cases {
+            let report = input.plan(&PlanOptions {
+                placement: ExpertPlacement::from_spark_ranks(world),
+                decode_rows: Some(decode),
+                vision: MediaMode::Off,
+                audio: MediaMode::Off,
+                draft_ownership: Some(DraftOwnership::None),
+                layout: Some(LayoutOptions {
+                    workspace_manifest: Some(programs.clone()),
+                    glm5_drafter_disabled: true,
+                    onboard,
+                    head_split: rtx == 2,
+                    physical_sms: Some(188),
+                    rtx_bytes: vec![96 << 30; rtx],
+                    spark_rank_bytes: vec![121 << 30; world],
+                    pool_tokens: Some(262_144),
+                    context_tokens: 262_144,
+                    concurrency: 16,
+                    host_cache_bytes: Some(0),
+                    decode_rows: decode,
+                    spark_capacity_rows: u64::from(unit),
+                    prefill_unit_rows: Some(u64::from(unit)),
+                    prefill_rows: u64::from(unit),
+                    prefill_waves: waves,
+                    prefill_lanes: waves,
+                    decode_lanes: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })?;
+            ensure!(report.prefill_unit_rows == Some(u64::from(unit)) && report.prefill_waves == Some(waves),
+                "{family} tp{world}: expected {unit}x{waves}, got {:?}x{:?} hints={:?}",
+                report.prefill_unit_rows, report.prefill_waves, report.hints);
+            let layout = report.memory_layout.as_ref().context("missing memory_layout")?;
+            let sparks: Vec<_> = layout.devices.iter().filter(|d| d.kind == DeviceKind::Spark).collect();
+            assert_eq!(sparks.len(), world, "{family} tp{world} {unit}x{waves}/d{decode}");
+            let spark_layers: Vec<usize> = report.solver_placement.as_ref()
+                .map(|p| p.layers.iter().enumerate()
+                    .filter_map(|(l, h)| (h.experts == cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(l))
+                    .collect())
+                .unwrap_or_else(|| all_routed.clone());
+            assert!(!spark_layers.is_empty());
+            let working = SparkWorkingSet {
+                spark_ranks: world,
+                prefill_lanes: waves,
+                spark_layers: spark_layers.clone(),
+                ..Default::default()
+            };
+            let exec_options = LayoutOptions {
+                decode_rows: decode,
+                spark_capacity_rows: u64::from(unit),
+                prefill_unit_rows: Some(u64::from(unit)),
+                prefill_waves: waves,
+                prefill_lanes: waves,
+                decode_lanes: 1,
+                ..Default::default()
+            };
+            let executions = planned_spark_executions_for_world(&family, backend, Some(decode), &exec_options, world, false)?;
+            assert_eq!(executions.prefill.buffered_units, waves as u8);
+            let prefill_link = if family == "mistral_large4" { unit } else { unit.max(decode) };
+            let endpoints = vec![
+                SparkEndpoint { capacity: decode, ingress: SparkIngress::Fp8K32, ring_depth: None, partial_reply_bytes: None },
+                SparkEndpoint { capacity: prefill_link, ingress: SparkIngress::Fp8K32, ring_depth: None, partial_reply_bytes: None },
+            ];
+            let model = ModelAdmission::new(endpoints, rings, executions.clone())?;
+            model.validate(geometry)?;
+
+            for rank in [0usize, world - 1] {
+                let device = sparks.iter().find(|d| d.index as usize == rank).context("missing spark rank")?;
+                let get = |g: &str| device.items.iter().filter(|i| i.group == g).map(|i| i.bytes).sum::<u64>();
+                assert!(device.items.iter().all(|i| i.group != "expert intake"),
+                    "{family} tp{world} rank={rank} {unit}x{waves}/d{decode}: duplicate expert intake present");
+                assert!(device.items.iter().all(|i| i.group != "other"),
+                    "{family} tp{world} rank={rank}: unexpected 'other' ledger item");
+                assert!(get("expert waves") > 0, "{family} tp{world} rank={rank}: expert waves must be retained");
+
+                let mut worker = config(world, rank);
+                worker.snapshot = snap_path.clone();
+                worker.model_admission = Some(model.clone());
+                worker.capacity = model.capacity();
+                worker.rdma_endpoints = model.endpoints.len();
+                worker.selected_layers = Some(spark_layers.clone());
+
+                let selected: Vec<_> = spark_layers.iter().map(|&l| worker.exl3_selection(l)).collect::<Result<_>>()?;
+                let plans: Vec<_> = selected.iter().map(|&s| exl3::Exl3Weights::plan(catalog, s)).collect::<Result<_>>()?;
+                let staging = plans.iter().map(|p| p.device_staging_bytes).max().unwrap_or(0);
+                let pinned = plans.iter().map(|p| p.pinned_host_bytes).max().unwrap_or(0);
+                let scratch = plans.iter().map(|p| p.read_scratch_bytes).max().unwrap_or(0);
+                let regions = exl3::regions(catalog, selected)?;
+                let worker_resident = weight_layout::layout(0, "exl3", regions)?.bytes();
+
+                let owner_fn = spark_slots::owner_bytes(input.raw(), &working, &family, rank)?;
+                let planned_ws = executions.workspace_bytes(&owner_fn)?.context("planned ws overflow")?;
+                let prefill_owner = owner_fn(executions.owners().last().unwrap())?;
+                let plan_waves = get("expert waves");
+                let plan_exec = get("execution owners");
+                let plan_stg = get("execution staging");
+                assert_eq!(plan_exec, planned_ws.device_bytes - plan_waves.min(prefill_owner.scratch + prefill_owner.io),
+                    "{family} tp{world} rank={rank} {unit}x{waves}/d{decode} execution owners credit");
+                assert_eq!(plan_stg, planned_ws.pinned_bytes,
+                    "{family} tp{world} rank={rank} {unit}x{waves}/d{decode} execution staging");
+                assert!(plan_waves + plan_exec >= planned_ws.device_bytes);
+
+                let worker_ws = if family == "deepseek_v4" {
+                    let art = artifacts.as_ref().context("CUTEAFD_DEV_ARTIFACTS required for V4 Pro SM121 manifest check")?;
+                    let rel = sm121_dir.context("missing sm121_dir")?;
+                    let first_plan = exl3::planned_residency(catalog, worker.exl3_selection(spark_layers[0])?)?;
+                    let pkg_dir = art.join(rel).join(format!("tp{}-width{}", world, first_plan.intermediate));
+                    ensure!(pkg_dir.is_dir(), "missing SM121 V4 Pro manifest dir {}", pkg_dir.display());
+                    let exports = crate::shared::experts::exl3::execution::Exl3Exports::default();
+                    let seg = if first_plan.unit_map.is_none() {
+                        Exl3Worker::segments_directory_for_input(&pkg_dir, Exl3Epilogue::Sum, Exl3InputFormat::Fp8K32, exports.prefill)
+                    } else { None };
+                    let ws = spark_execution_workspace(&worker, |cap, _, staging_rows, ext| {
+                        let dev = Exl3Worker::plan_for_input(&pkg_dir, cap, exports, Exl3Epilogue::Sum, Exl3InputFormat::Fp8K32)?;
+                        let stg = staging_rows as usize * geometry.topk as usize * 8;
+                        let w = Exl3Worker::wave_bytes(seg.as_deref(), ext)?;
+                        let desc = if w > 0 { crate::shared::experts::execution::waves::WaveStaging::pinned_bytes(ext) } else { 0 };
+                        Ok((dev, w, stg + desc))
+                    })?;
+                    assert!(planned_ws.device_bytes >= ws.device_bytes,
+                        "v4p tp{world} {unit}x{waves}/d{decode}: planned {} < worker {}", planned_ws.device_bytes, ws.device_bytes);
+                    assert_eq!(planned_ws.pinned_bytes, ws.pinned_bytes,
+                        "v4p tp{world} {unit}x{waves}/d{decode}: pinned mismatch");
+                    ws
+                } else {
+                    let census = spark_slots::exl3_census();
+                    let row = census.iter().find(|r| r["family"] == "mistral_large4" && r["format"] == "exl3" && r["world"] == world)
+                        .context("ml4 census")?;
+                    let installed = row["manifests"].as_array().context("ml4 manifests")?;
+                    let ws = spark_execution_workspace(&worker, |cap, _, staging_rows, ext| {
+                        let caps = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(cap as usize)?;
+                        let ms: Vec<_> = caps.iter().map(|&c| installed.iter().find(|m| m["capacity"] == c).cloned().unwrap()).collect();
+                        let arena = Exl3Workspace::plan_manifests(&ms, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?;
+                        let inputs = cap as usize * (geometry.hidden as usize + geometry.hidden as usize / 32 + geometry.topk as usize * 8);
+                        let stg = staging_rows as usize * geometry.topk as usize * 8;
+                        let (w_dev, w_pin) = spark_slots::exl3_segment_width(geometry, world)
+                            .and_then(|w| spark_slots::exl3_wave_bytes(geometry, w, ext))
+                            .unwrap_or((0, 0));
+                        Ok((arena + inputs, w_dev as usize, stg + w_pin as usize))
+                    })?;
+                    assert_eq!(planned_ws, ws, "ml4 tp{world} {unit}x{waves}/d{decode}: worker workspace mismatch");
+                    ws
+                };
+
+                let io = selected_spark_io(&worker, geometry, worker_ring_geometry(&worker)?)?;
+                assert_eq!(io.intake, u64::from(unit.max(decode)) * intake_per_row);
+                io.validate_workspace(worker_ws)?;
+                let peak = spark_admission_budget_for_geometry(
+                    &worker, geometry, worker_resident, staging, pinned, scratch,
+                    worker_ws.total().context("worker ws total")?.try_into()?,
+                )?;
+                assert_eq!(peak.serve_owners as u64, io.serve_owners(worker_ws)?);
+                assert_eq!(get("host expert exchange"), peak.exchange as u64);
+                assert_eq!(get("expert row indices"), peak.row_indices as u64);
+                if family == "mistral_large4" {
+                    assert_eq!(get("rdma rings"), peak.rings as u64);
+                    assert_eq!(get("endpoint response prefixes"), peak.endpoint_staging as u64);
+                } else {
+                    assert!(get("rdma rings") >= peak.rings as u64);
+                    assert!(get("endpoint response prefixes") >= peak.endpoint_staging as u64);
+                }
+                println!(
+                    "PARITY {family} tp{world} rtx{rtx} rank={rank} {unit}x{waves}/d{decode} onboard={onboard:?}: \
+                     intake_removed={} plan_waves={plan_waves} plan_exec={plan_exec} planned_ws_dev={} worker_ws_dev={} \
+                     pin={} serve_owners={} worker_exact={}",
+                    io.intake, planned_ws.device_bytes, worker_ws.device_bytes,
+                    worker_ws.pinned_bytes, peak.serve_owners, peak.load_peak.max(peak.serve_peak),
+                );
+            }
+        }
+    }
+    Ok(())
+}

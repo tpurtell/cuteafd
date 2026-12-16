@@ -967,11 +967,37 @@ fn charge_executions_beside(device: &mut DeviceLayout, input: &super::super::Pla
             return Ok(());
         }
     }
+    let catalog = input.expert_catalog()?;
+    let backend = crate::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
     let bytes = owner_bytes_beside(input, working, family, rank, manifest)?;
-    if owners_hold_intake(family, crate::plan::spark_executions::SparkBackend::for_catalog(input.expert_catalog()?)?) {
+    if owners_hold_intake(family, backend) {
         return charge_package_owners(device, executions, bytes);
     }
-    charge_owners(device, executions, bytes)
+    charge_owners(device, executions, bytes)?;
+    // V4 Pro and Mistral Large 4 EXL3 workers allocate wire input, route and
+    // Sum-epilogue BF16 output planes inside their execution owners. Preserve
+    // larger ingress and the independent legacy wave residual (#897).
+    let verified_exl3 = match family {
+        "deepseek_v4" => Some(cuteafd_core::ExpertGeometry::DEEPSEEK_V4_PRO),
+        "mistral_large4" => Some(cuteafd_core::ExpertGeometry::MISTRAL_LARGE4),
+        _ => None,
+    };
+    if let Some(shape) = verified_exl3 {
+        if matches!(backend, crate::plan::spark_executions::SparkBackend::Exl3(_))
+            && !input.checkpoint().spark_input_is_bf16()
+            && Exl3Epilogue::for_catalog(catalog) == Exl3Epilogue::Sum
+        {
+            let geometry = catalog.routed_experts().geometry()?;
+            if geometry.same_shape(&shape) {
+                let input_row = u64::from(geometry.hidden) + u64::from(geometry.hidden) / 32;
+                let covered = u64::from(executions.capacity())
+                    .checked_mul(cuteafd_core::spark_worker_intake_row_bytes(geometry, input_row, false))
+                    .context("EXL3 intake coverage overflow")?;
+                device.items.retain(|item| item.group != "expert intake" || item.bytes > covered);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Installed wave programs are part of the same owner, not an extra arena charge.
