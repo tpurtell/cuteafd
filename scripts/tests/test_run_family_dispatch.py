@@ -4240,6 +4240,20 @@ def test_v41_exl3_engram_source_on_a_hung_mount_fails_after_one_bound(tmp_path: 
     assert result.stderr.count("hung ") == 1, result.stderr
 
 
+def test_v41_graph_reserve_reaches_both_plan_and_serve(tmp_path: Path) -> None:
+    """#887: the server held the larger GPU_GRAPH_RESERVE while the plan still charged the default."""
+    keys = {"GPU_GRAPH_RESERVE": "gpu0=1400MiB", "GPU_GRAPH_RESERVE_EXTRA": "gpu1=64MiB", "GPU_GRAPH_RESERVE_EXTRA_CAP": "gpu1=128MiB"}
+    result = _family_launch_result(tmp_path, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash",
+                                   "SPARK_COUNT=4\nVISION=off\n" + "".join(f"{k}={v}\n" for k, v in keys.items()),
+                                   extra_args=("--wip", "v41-graph-reserve-test"))
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if " plan " in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
+    for key, value in keys.items():
+        assert f"CUTEAFD_{key}={value}" in serve, key
+        assert f"CUTEAFD_{key}={value}" in plan, key
+
+
 def test_v41_exl3_expert_layers_are_admitted_by_the_plan(tmp_path: Path) -> None:
     """All 40 EXL3 layers fit two cards that cannot hold 40 native ones: only the plan knows their size."""
     _snapshot(tmp_path / "hf", V41_ENGRAM[0], {"model_type": "deepseek_v41"}, V41_ENGRAM[1])

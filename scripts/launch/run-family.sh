@@ -608,6 +608,17 @@ if [[ -n "${CUTEAFD_GRAPH_EAGER:-}" ]]; then
   graph_census_args+=(-e CUTEAFD_GRAPH_EAGER=layer_row)
 fi
 }
+# The graph reserve keys for the plan container (plan_profile_env), so it charges what the server will hold.
+shared_plan_graph_env_args() {
+plan_profile_env=()
+if [[ "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5 || "$family" == glm5_flash || "$family" == qwen4 || "$family" == qwen4_moe || "$family" == deepseek_v4 || "$family" == deepseek_v41 || "$family" == qwen3_5 || "$family" == muse_spark || "$family" == step5 || "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash || "$family" == lfm3 || "$family" == ergo || "$family" == ling3 ]]; then
+  local key
+  for key in GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP SPARK_GRAPH_RESERVE; do
+    [[ "$family" != kimi_k3 || "$key" != SPARK_GRAPH_RESERVE ]] || continue
+    [[ -z "$(get "$key")" ]] || plan_profile_env+=(-e "CUTEAFD_$key=$(get "$key")")
+  done
+fi
+}
 # API keys, the live console and usage records: arguments for the serve command
 # (api_args) and the coordinator's mounts (api_mount_args), the same in every family.
 # The in-server benchmark keeps its history (SQLite) on the host (bench_dir).
@@ -1047,7 +1058,8 @@ fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
 readiness_args=(--require-ready)
 [[ -z "$wip_slot" ]] || readiness_args=()
-count_plan="$(docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
+shared_plan_graph_env_args
+count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
   --deployment "${readiness_args[@]}" "${count_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
   "${plan_memory_args[@]}" --gpu-memory-cap "$profile_cap" \
@@ -3612,13 +3624,7 @@ audio_encoder_hash=""
   # Only the environment switches are forwarded: the plan writes no reports, so
   # it neither needs nor creates PROFILE_DIR (shared_profile_args owns that, and
   # it still runs after the Spark profile validation below).
-  plan_profile_env=()
-  if [[ "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5 || "$family" == glm5_flash || "$family" == qwen4 || "$family" == qwen4_moe || "$family" == deepseek_v4 || "$family" == deepseek_v41 || "$family" == qwen3_5 || "$family" == muse_spark || "$family" == step5 || "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash || "$family" == lfm3 || "$family" == ergo || "$family" == ling3 ]]; then
-    for key in GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP SPARK_GRAPH_RESERVE; do
-      [[ "$family" != kimi_k3 || "$key" != SPARK_GRAPH_RESERVE ]] || continue
-      [[ -z "$(get "$key")" ]] || plan_profile_env+=(-e "CUTEAFD_$key=$(get "$key")")
-    done
-  fi
+  shared_plan_graph_env_args
   release_profile_docker_args "$(get PROFILE)" "$(get PROFILE_DIR)" "$(hostname -s)" "$(get PROFILE_SPARK)"
   plan_profile_mount=0
   for arg in ${RELEASE_PROFILE_ARGS[@]+"${RELEASE_PROFILE_ARGS[@]}"}; do
