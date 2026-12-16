@@ -278,7 +278,7 @@ impl<'a> LocalExpertWave<'a> {
         let library = device.library;
         ensure!(library.cuda_get_device()? == device.id, "local EXL3 lane is built off its weights' device");
         ensure!(
-            weights.layers().iter().copied().eq(0..weights.layers().len())
+            !weights.layers().is_empty() && weights.layers().iter().copied().eq(0..weights.layers().len())
                 && weights.layers().len() <= geometry.layers as usize,
             "local EXL3 requires the leading resident layers"
         );
