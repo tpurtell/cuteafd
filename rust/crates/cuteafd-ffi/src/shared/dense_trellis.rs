@@ -1894,12 +1894,14 @@ mod tests {
         assert!(upgrade_issues.iter().any(|issue| issue.contains("input mix load failed")), "{upgrade_issues:?}");
         assert!(core_dispatch.live_covers(TrellisRoute::Core, 64));
         assert!(!core_dispatch.live_covers(TrellisRoute::Local, 64));
+        assert_eq!(core_dispatch.missing_live(TrellisRoute::Local, 64), vec!["in_mix_live"]);
 
-        // Local route can launch RotateAndMix, so missing in_mix_live still fails closed and clears core.
+        // Local route can launch RotateAndMix, so missing in_mix_live fails closed and reports in_mix_live as the blocker.
         let mut local_dispatch = DenseTrellisDispatch::load_base_only(&programs, policy, 128, TrellisDType::Bf16).unwrap();
         let local_issues = local_dispatch.bind_live(&programs, TrellisRoute::Local, &[64], false);
         assert!(local_issues.iter().any(|issue| issue.contains("input mix load failed")), "{local_issues:?}");
         assert!(!local_dispatch.live_covers(TrellisRoute::Local, 64));
+        assert_eq!(local_dispatch.missing_live(TrellisRoute::Local, 64), vec!["in_mix_live"]);
     }
 
     #[test]
@@ -2782,6 +2784,9 @@ impl<'a> DenseTrellisDispatch<'a> {
         let rows = self.native.fused_live.as_ref().filter(|live| live.prerotated).map(|live| live.max_rows)
             .or_else(|| self.native.unfused_live.core.as_ref().map(|live| live.max_rows));
         let Some(rows) = rows else { return Ok(()) };
+        self.bind_input_mix_live_for(programs, rows)
+    }
+    fn bind_input_mix_live_for(&mut self, programs: &'a Programs<'a>, rows: usize) -> Result<()> {
         if let Some(mix) = self.input_mix.as_ref().filter(|_| self.input_mix_live.is_none()) {
             self.input_mix_live = Some(bind_live_input(programs, mix.spec(), rows)?);
         }
@@ -2853,8 +2858,9 @@ impl<'a> DenseTrellisDispatch<'a> {
                 if let Some(live) = &self.native.fused_live {
                     if let Some(max_b) = max_fused_bucket.filter(|&b| b > live.max_rows) {
                         issues.push(format!("{live_name} (capacity {} below required bucket {max_b})", live.max_rows));
-                    } else if route == TrellisRoute::Local {
-                        if let Err(err) = self.bind_input_mix_live(programs) {
+                    } else if route == TrellisRoute::Local && live.prerotated {
+                        let mix_rows = live.max_rows;
+                        if let Err(err) = self.bind_input_mix_live_for(programs, mix_rows) {
                             issues.push(format!("{live_name} (input mix load failed: {err:#})"));
                         }
                     }
@@ -2876,10 +2882,11 @@ impl<'a> DenseTrellisDispatch<'a> {
                                 } else {
                                     match bind_fused_live(programs, &live_name, base, self.native.input.spec(), live_max_rows) {
                                         Ok(live) => {
+                                            let prerotated = live.prerotated;
+                                            let mix_rows = live.max_rows;
                                             self.native.fused_live = Some(live);
-                                            if route == TrellisRoute::Local {
-                                                if let Err(err) = self.bind_input_mix_live(programs) {
-                                                    self.native.fused_live = None;
+                                            if route == TrellisRoute::Local && prerotated {
+                                                if let Err(err) = self.bind_input_mix_live_for(programs, mix_rows) {
                                                     issues.push(format!("{live_name} (input mix load failed: {err:#})"));
                                                 }
                                             }
@@ -2907,7 +2914,8 @@ impl<'a> DenseTrellisDispatch<'a> {
                         live.input.spec().capacity_rows
                     ));
                 } else if route == TrellisRoute::Local {
-                    if let Err(err) = self.bind_input_mix_live(programs) {
+                    let mix_rows = live.max_rows;
+                    if let Err(err) = self.bind_input_mix_live_for(programs, mix_rows) {
                         issues.push(format!("{core_live_name} (input mix load failed: {err:#})"));
                     }
                 }
@@ -2965,8 +2973,7 @@ impl<'a> DenseTrellisDispatch<'a> {
                                         max_rows: live_max_rows,
                                     });
                                     if route == TrellisRoute::Local {
-                                        if let Err(err) = self.bind_input_mix_live(programs) {
-                                            self.native.unfused_live.core = None;
+                                        if let Err(err) = self.bind_input_mix_live_for(programs, live_max_rows) {
                                             issues.push(format!("{core_live_name} (input mix load failed: {err:#})"));
                                         }
                                     }

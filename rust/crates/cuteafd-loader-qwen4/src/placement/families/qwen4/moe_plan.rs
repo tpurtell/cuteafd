@@ -4449,31 +4449,31 @@ pub mod tests {
                     assert!(!shape.live_core, "an Auto encoder must not change the exact owner on Off fallback");
                     assert!(model.resolve_live_core(&mut shape, BucketsMode::On, true, false, false, &expert, &core).is_err());
                 }
-                let mut requested_on = s.clone();
+                let mut requested_on = Shape { live_core: false, ..s.clone() };
                 assert_eq!(
                     model.resolve_live_core(&mut requested_on, BucketsMode::On, true, true, false, &expert, &core).is_ok(),
                     by_geometry
                 );
                 assert_eq!(requested_on.live_core, by_geometry);
-                let budgets = sampled_budgets(&s);
-                let forecast = QwenMoe::new(&model, &s, forecast_budgets(&budgets), &expert, &core, code.clone(), BlasHead::TensorLt)?;
-                let recipe = QwenMoe::new(&model, &s, budgets, &expert, &core, code, BlasHead::TensorLt)?;
                 if by_geometry {
+                    let budgets = sampled_budgets(&requested_on);
+                    let forecast = QwenMoe::new(&model, &requested_on, forecast_budgets(&budgets), &expert, &core, code.clone(), BlasHead::TensorLt)?;
+                    let recipe = QwenMoe::new(&model, &requested_on, budgets, &expert, &core, code, BlasHead::TensorLt)?;
                     let admitted = recipe.admit()?;
                     for plan in [&admitted, &forecast.forecast()?] {
                         let owners: Vec<_> = plan.facts.allowances.iter().filter(|a| graph_reserve::is_source(&a.source)).collect();
                         assert_eq!(owners.len(), 1);
-                        assert_eq!((&owners[0].source, owners[0].bytes), (&s.graph_owner_source(0), 122 << 20));
+                        assert_eq!((&owners[0].source, owners[0].bytes), (&requested_on.graph_owner_source(0), 122 << 20));
                         assert_eq!(owners[0].lifetime, Lifetime { first: Phase::Warmup, last: Phase::Growth });
                     }
                     let reserves = recipe.execution(&admitted)?.graph_reserves;
                     assert_eq!(reserves.len(), 1);
                     assert_eq!((reserves[0].base_bytes, reserves[0].growth_headroom), (114 << 20, Some(8 << 20)));
                     for other in [
-                        Shape { sparks: 1, ..s.clone() }, Shape { mtp: true, ..s.clone() },
-                        Shape { sequences: 9, ..s.clone() },
-                        Shape { context_pin: Some(16384), ..s.clone() }, Shape { pool_pin: None, ..s.clone() },
-                        Shape { prefill_rows: 256, ..s.clone() }, Shape { decode_rows: 128, ..s.clone() },
+                        Shape { sparks: 1, ..requested_on.clone() }, Shape { mtp: true, ..requested_on.clone() },
+                        Shape { sequences: 9, ..requested_on.clone() },
+                        Shape { context_pin: Some(16384), ..requested_on.clone() }, Shape { pool_pin: None, ..requested_on.clone() },
+                        Shape { prefill_rows: 256, ..requested_on.clone() }, Shape { decode_rows: 128, ..requested_on.clone() },
                     ] {
                         assert!(!model.measured_live_owner(&other, &expert, &core, true)?);
                     }
@@ -4483,12 +4483,15 @@ pub mod tests {
                     let owners: Vec<_> = solved.facts.allowances.iter()
                         .filter(|a| graph_reserve::is_source(&a.source)).collect();
                     assert_eq!(owners.len(), 1);
-                    assert_eq!((&owners[0].source, owners[0].bytes), (&s.graph_owner_source(0), cap));
+                    assert_eq!((&owners[0].source, owners[0].bytes), (&requested_on.graph_owner_source(0), cap));
                     assert_eq!(owners[0].source, graph_reserve::source("qwen4moe.graphs.live.rtx0"));
                     let exec = trial.execution(&solved)?;
                     assert_eq!((exec.graph_reserves[0].source, exec.graph_reserves[0].bytes),
                         ("golden graph-census trial cap", cap));
                 } else {
+                    let budgets = sampled_budgets(&s);
+                    let forecast = QwenMoe::new(&model, &s, forecast_budgets(&budgets), &expert, &core, code.clone(), BlasHead::TensorLt)?;
+                    let recipe = QwenMoe::new(&model, &s, budgets, &expert, &core, code, BlasHead::TensorLt)?;
                     assert!(format!("{:#}", recipe.admit().unwrap_err()).contains("uncalibrated"));
                     assert!(format!("{:#}", forecast.forecast().unwrap_err()).contains("uncalibrated"));
                     if rtx == 2 {
