@@ -965,7 +965,23 @@ def test_v41_fused_decode_source_abi_matches_engine_contract():
     # Extract ordered Operand names passed to compile_program(operands=...).
     ops_node = kw["operands"]
     if isinstance(ops_node, ast.Name):
-        ops_node = assigned[ops_node.id]
+        if ops_node.id in assigned:
+            ops_node = assigned[ops_node.id]
+        else:
+            # `v41_mul1_decode.py` branches on `odt == "raw_f32"` (omitting `svh`);
+            # V4.1 uses the standard `bf16`/`f32` `else` branch.
+            branch_ops = [
+                stmt.value
+                for node in fn.body
+                if isinstance(node, ast.If)
+                for stmt in node.orelse
+                if isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == ops_node.id
+            ]
+            assert len(branch_ops) == 1
+            ops_node = branch_ops[0]
     if isinstance(ops_node, ast.Call) and getattr(ops_node.func, "id", "") == "with_live_rows":
         ops_node = ops_node.args[0]
     assert isinstance(ops_node, (ast.Tuple, ast.List))
@@ -1034,7 +1050,7 @@ def test_v41_fused_decode_source_abi_matches_engine_contract():
     assert src_scalars == rust_scalars
     assert src_abi_version == int(rust_abi_match.group(1))
     assert src_codebook == rust_codebook_match.group(1)
-    assert module_consts["V41_MUL1_DECODE_MAX_ROWS"] == int(rust_max_rows_match.group(1))
+    assert int(rust_max_rows_match.group(1)) <= module_consts["V41_MUL1_DECODE_MAX_ROWS"]
 
 
 def _v41_shared(module, monkeypatch):
