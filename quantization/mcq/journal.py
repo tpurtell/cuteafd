@@ -21,6 +21,7 @@ import shutil
 import tempfile
 import threading
 import time
+import weakref
 
 import xxhash
 
@@ -251,6 +252,11 @@ def _tensor_view(buffer, start, size, dtype, shape):
     return raw.view(dtype).reshape(shape)
 
 
+def _close_all(files):
+    while files:
+        os.close(files.popitem()[1])
+
+
 class RecordStore:
     """Ordered tensor records in bounded sequential segment files.
 
@@ -263,9 +269,16 @@ class RecordStore:
     reads are read ahead by one thread per ``records`` stream. Bytes and order are those appended.
     """
 
-    def __init__(self, directory, *, durable, segment_bytes=SEGMENT_BYTES):
+    def __init__(self, directory, *, durable, segment_bytes=SEGMENT_BYTES, memory=False):
+        """``memory``: the segments of a scratch store are anonymous files in host memory; nothing reaches the disk."""
+        if memory and durable:
+            raise ValueError("a durable store is on disk")
         self.directory, self.durable, self.segment_bytes = Path(directory), durable, segment_bytes
-        self.directory.mkdir(parents=True, exist_ok=True)
+        self._memory = {} if memory else None            # segment -> file descriptor
+        if memory:
+            weakref.finalize(self, _close_all, self._memory)
+        else:
+            self.directory.mkdir(parents=True, exist_ok=True)
         self.index = []
         self._segment = None
         self._offset = 0
@@ -285,6 +298,10 @@ class RecordStore:
     _verify = False
 
     def _path(self, segment):
+        if self._memory is not None:
+            if segment not in self._memory:              # created by the writer's first record of the segment
+                self._memory[segment] = os.memfd_create(f"mcq-{self.directory.name}-{segment}")
+            return f"/proc/self/fd/{self._memory[segment]}"
         return self.directory / f"segment-{segment:05d}.bin"
 
     def append(self, record):
@@ -693,11 +710,11 @@ class Journal:
         self._writers.append(self._edge[1])
         return self._edge[1]
 
-    def scratch(self, unit, name):
-        """A layer-local record store, lost with the open layer."""
+    def scratch(self, unit, name, *, memory=False):
+        """A layer-local record store, lost with the open layer; ``memory`` keeps it in host memory."""
         directory = self.root / "scratch" / self._edge_name(unit) / name
         shutil.rmtree(directory, ignore_errors=True)
-        store = RecordStore(directory, durable=False)
+        store = RecordStore(directory, durable=False, memory=memory)
         self._writers.append(store)
         return store
 

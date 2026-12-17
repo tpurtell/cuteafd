@@ -206,6 +206,32 @@ def test_expert_bank_matches_the_glm_flash_bank_row_for_row():
     assert same_bits(combined, legacy.combine(lambda expert: expert + 1))
 
 
+def test_routed_inputs_are_the_banks_rows_and_come_back_as_they_were(tmp_path):
+    from mcq import journal
+    records = [dict(attention=torch.randn(1, n, 16).bfloat16(), normalized=torch.randn(1, n, 16).bfloat16())
+               for n in (300, 400)]
+    store = calibrate.RoutedInputs(journal.RecordStore(tmp_path / "attention", durable=False), tokens=700, width=16,
+                                   top_k=8, input_dtype=torch.bfloat16, device="cpu")
+    for record in records:
+        store.append(record)
+    store.complete()
+    for keys in ((), ("attention", "normalized"), ("normalized",), ("attention",)):
+        got = list(store.records(*keys, device="cpu"))
+        assert [index for index, _ in got] == [0, 1]
+        for (_, values), record in zip(got, records):
+            assert values.keys() == set(keys or record) and all(same_bits(values[key], record[key]) for key in values)
+    routes = [batch[1:] for batch in ((h, i, g, *candidates(s, c, i)) for h, s, c, i, g, _ in route_batches())]
+    lengths = [len(batch[0]) for batch in routes]
+    assert sum(lengths) == 700
+    rows = store.rows.split(lengths)
+    bank = calibrate.ExpertBank(((h, *batch) for h, batch in zip(rows, routes)), tokens=700, width=16, experts=40,
+                                top_k=8, device="cpu", input_dtype=torch.bfloat16, inputs=store.rows)
+    assert bank.inputs is store.rows and same_bits(bank.inputs, torch.cat([r["normalized"][0] for r in records]))
+    with pytest.raises(ValueError, match="already in place"):
+        calibrate.ExpertBank(((h.clone(), *batch) for h, batch in zip(rows, routes)), tokens=700, width=16, experts=40,
+                             top_k=8, device="cpu", input_dtype=torch.bfloat16, inputs=store.rows)
+
+
 def test_reducer_requires_ascending_experts_and_a_complete_inventory():
     batches = [(h, i, g, *candidates(s, c, i)) for h, s, c, i, g, _ in route_batches()]
     bank = calibrate.ExpertBank(iter(batches), tokens=700, width=16, experts=40, top_k=8, device="cpu")

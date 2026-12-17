@@ -489,7 +489,7 @@ def _admit_memory(adapter, read_plan, profile, workers, device, budgets, held_ou
 
 def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, device, budgets, held_out):
     """Fail closed before the probe and layer 0: the memory and the disk peak. Returns the device bytes that
-    Hessians may wait in (``calibrate.CausalPass``'s ``mix_room``)."""
+    Hessians may wait in (``calibrate.CausalPass``'s ``mix_room``), and whether a layer's attention outputs fit in host memory."""
     from . import source as sourcing
     memory = _admit_memory(adapter, read_plan, profile, workers, device, budgets, held_out)
     free_bytes = (budgets or {}).get("disk_free") or {str(path): shutil.disk_usage(path).free
@@ -503,9 +503,10 @@ def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, d
         free = free_bytes[path] if isinstance(free_bytes, dict) else free_bytes
         if sum(owners.values()) > free:
             raise sourcing.InsufficientDisk(f"{path} cannot hold {sum(owners.values())} bytes (free {free}): {owners}")
-    journal.event("admission", memory=memory, disk=disk)
-    return max(0, min(row["available"] - row["required"] for row in memory["pools"] if row["pool"] != "host RAM")
-               - UNPLANNED_BYTES)
+    spare = {row["pool"]: row["available"] - row["required"] for row in memory["pools"]}
+    in_memory = 0 < working.get("attention", 0) <= spare.pop("host RAM", 0)
+    journal.event("admission", memory=memory, disk=disk, attention_in_memory=in_memory)
+    return max(0, min(spare.values()) - UNPLANNED_BYTES), in_memory
 
 
 # Twice the 5.8 GiB by which real Qwen4 layers peaked above the plan (30.2 GiB allocated, 24.4 planned; one width, 4 workers,
@@ -616,8 +617,8 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
         if sums is not None:
             sums.check(journal)
         if read_plan:
-            room = _admit(journal, adapter, list(plans.values()), read_plan, profile, workers, recipe, root, device,
-                          budgets, held_out)
+            room, in_memory = _admit(journal, adapter, list(plans.values()), read_plan, profile, workers, recipe, root,
+                                     device, budgets, held_out)
             _probe(recipe, root, device, workers, budgets, gpu_memory, source, rows, codecs, held_out, adapter)
             watchdog = journaling.Watchdog(
                 journal, lambda progress: (journal.event("stall", **progress),
@@ -627,7 +628,8 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                 calibrate.CausalPass(adapter, prefetcher, journal, _outputs(recipe, rows, codecs, sinks),
                                      contract=contract, profile=profile, device=device, workers=workers,
                                      witness=witness, hooks=dict(hooks or {}, seal=seal), held_out=held_out,
-                                     reply_ref=sums, carried=carried, mix=mix, mix_room=room).run()
+                                     reply_ref=sums, carried=carried, mix=mix, mix_room=room,
+                                     attention_in_memory=in_memory).run()
         result = dict(status="pilot", units=journal.sealed, output=str(recipe.output),
                       packages={row.name: dict(codebook=row.codebook, expert_bits=row.expert_bits,
                                                output=str(row.output)) for row in rows})

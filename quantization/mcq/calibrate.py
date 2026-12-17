@@ -232,12 +232,15 @@ class ExpertBank:
 
     @torch.inference_mode()
     def __init__(self, batches, *, tokens, width, experts, top_k, device, input_dtype=torch.float32,
-                 minimum=MINIMUM_EXPERT_ROWS, calibration_batches=None):
+                 minimum=MINIMUM_EXPERT_ROWS, calibration_batches=None, inputs=None):
+        """``inputs`` (``RoutedInputs.rows``): the bank's rows, already in place; the batches then are views of them."""
         if tokens <= 0 or width <= 0 or top_k <= 0 or experts < 2 * top_k:
             raise ValueError("invalid expert bank dimensions")
         if input_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("expert input bank must use FP32 or native BF16")
-        self.inputs = torch.empty((tokens, width), dtype=input_dtype, device=device)
+        self.inputs = torch.empty((tokens, width), dtype=input_dtype, device=device) if inputs is None else inputs
+        if self.inputs.shape != (tokens, width) or self.inputs.dtype != input_dtype:
+            raise ValueError("the rows already in place are not this bank's")
         ids = torch.empty((tokens, top_k), dtype=torch.int32, device=device)
         near = torch.empty_like(ids)
         gamma = torch.empty_like(ids, dtype=torch.float32)
@@ -266,7 +269,10 @@ class ExpertBank:
                       & torch.isfinite(recovery_scales).all() & (scales >= 0).all()
                       & (recovery_scales >= 0).all())
             part = slice(offset, offset + n)
-            self.inputs[part].copy_(hidden)
+            if inputs is None:
+                self.inputs[part].copy_(hidden)
+            elif hidden.data_ptr() != self.inputs[part].data_ptr() or not hidden.is_contiguous():
+                raise ValueError("an expert batch is not the rows already in place")
             ids[part].copy_(native)
             gamma[part].copy_(scales)
             near[part].copy_(candidates)
@@ -489,6 +495,50 @@ class UnitContext:
     # hessian(width) -> an accumulator of the pass's covariance contract, for an adapter that feeds its
     # captures during its own forward (``Capture.hessian``); None when this pass encodes nothing.
     hessian: Callable[[int], Any] | None = None
+    place: Callable[[], RoutedInputs] | None = None      # how an encoding pass makes a routed layer's ``routed_inputs``
+    placed: RoutedInputs | None = None
+
+    def routed_inputs(self):
+        """The store for a layer's ``normalized`` (the MoE input) and ``attention`` (the attention output), which
+        ``routes`` and ``finish`` read again."""
+        if self.place is None:
+            return self.scratch("mlp")
+        self.placed = self.place()
+        return self.placed
+
+
+class RoutedInputs:
+    """A record store whose ``normalized`` rows go straight into the expert bank's place on the device, in corpus order,
+    and are handed back as views of it. The rest of each record goes to ``store``."""
+
+    def __init__(self, store, *, tokens, width, top_k, input_dtype, device):
+        self.store, self.index = store, []              # (first row, shape) of each record
+        self.rows = torch.empty((tokens, width), dtype=input_dtype, device=device)
+        self._offset = 0
+
+    def append(self, record):
+        record = dict(record)
+        value = record.pop("normalized")
+        part = self.rows[self._offset:self._offset + value.shape[:-1].numel()]
+        if value.dtype != self.rows.dtype or part.numel() != value.numel():
+            raise ValueError("incorrect MoE input geometry or precision")
+        part.copy_(value.reshape(part.shape))
+        self.index.append((self._offset, value.shape))
+        self._offset += len(part)
+        self.store.append(record)
+
+    def complete(self):
+        self.store.complete()
+
+    def records(self, *keys, device):
+        """As ``RecordStore.records``; without ``keys``, whole records."""
+        stored = [key for key in keys if key != "normalized"]
+        rest = self.store.records(*stored, device=device) if stored or not keys else ((i, {}) for i in range(len(self.index)))
+        for ordinal, record in rest:
+            if not keys or "normalized" in keys:
+                start, shape = self.index[ordinal]
+                record["normalized"] = self.rows[start:start + shape[:-1].numel()].view(shape)
+            yield ordinal, record
 
 
 FORWARD_WORKERS = 2     # concurrent record forwards: more threads contend for the CUDA launch path
@@ -729,15 +779,18 @@ class CausalPass:
     ``carried`` (a ``heldout.Carried``) takes held-out records of its own through every unit beside the pass: its
     forwards, banks and expert chunks hold no calibration row.
 
+    ``attention_in_memory``: the routed layers' attention outputs wait for ``finish`` in host memory, not on disk.
+
     ``mix`` (``allocate.Split``): the decoder's routed experts take widths chosen layer by layer (``predict.Mix``), with
     ``mix_room`` device bytes for Hessians that wait for their encode.
     """
 
     def __init__(self, adapter, prefetcher, journal, outputs, *, contract, profile, device,
                  workers=None, cache=None, witness=False, hooks=None, held_out=None, reply_ref=None, carried=None,
-                 mix=None, mix_room=0):
+                 mix=None, mix_room=0, attention_in_memory=False):
         self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
         self.outputs, self.mix, self.mix_room = tuple(outputs), mix, mix_room
+        self.attention_in_memory = attention_in_memory
         names = [output.key for output in self.outputs]
         if len(set(names)) != len(names):
             raise ValueError(f"one output per key; name outputs that share a codebook: {names}")
@@ -875,21 +928,26 @@ class CausalPass:
                 beside.gather(lease.tensors)
             lease.release(after=h2d_event(self.device))
         timing.mark("load_ns")
-        captures = self.captures(module, context, evidence)
         spec = adapter.expert_groups(unit)
+        routed = None if spec is None else dict(tokens=adapter.tokens(unit), width=spec.width, top_k=spec.top_k,
+                                                input_dtype=spec.input_dtype)
+        if routed and self.outputs:
+            context.place = lambda: RoutedInputs(journal.scratch(unit, "attention", memory=self.attention_in_memory),
+                                                 device=self.device, **routed)
+        captures = self.captures(module, context, evidence)
         if beside is not None:
             beside.dense()
             if spec is None:
                 self.carried.finish(beside)
                 beside = None
         timing.mark("capture_ns")
-        routed = None if spec is None else dict(tokens=adapter.tokens(unit), width=spec.width, top_k=spec.top_k,
-                                                input_dtype=spec.input_dtype)
+        placed = None if context.placed is None else context.placed.rows
         # Every core encode of the unit at once (longest first, two streams), running while the routes and
         # the expert bank are built, when the device holds both; their results reach the sinks in capture
         # order before any expert.
         core = (encoding.CoreEncodes(captures, self.device, codecs=self.codecs,
-                                     reserve=ExpertBank.device_bytes(**routed) if routed else 0)
+                                     reserve=ExpertBank.device_bytes(**routed) - (0 if placed is None else placed.nbytes)
+                                     if routed else 0)
                 if captures else None)
         del captures
 
@@ -920,7 +978,8 @@ class CausalPass:
                     self._release_cached()
                 bank = ExpertBank(adapter.routes(module, context), experts=spec.count, device=self.device,
                                   minimum=self.contract.min_expert_rows if self.outputs else 0,
-                                  calibration_batches=None if self.held_out is None else self.held_out[0], **routed)
+                                  calibration_batches=None if self.held_out is None else self.held_out[0],
+                                  inputs=placed, **routed)
             timing.mark("routes_ns")
             if core is not None:
                 commit_core()

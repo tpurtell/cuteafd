@@ -1,5 +1,7 @@
 """Journal: sealed-layer commit, truncate-and-replay recovery, the rolling edge, identity and the watchdog."""
+import gc
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -159,15 +161,20 @@ def test_a_checked_read_of_selected_keys_returns_only_those_keys(tmp_path):
     assert list(record) == ["ids"] and torch.equal(record["ids"], torch.arange(3))
 
 
-def test_record_store_keeps_order_dtypes_and_segments(tmp_path):
-    store = j.RecordStore(tmp_path / "s", durable=False, segment_bytes=300)
+@pytest.mark.parametrize("memory", [False, True])
+def test_record_store_keeps_order_dtypes_and_segments(tmp_path, memory):
+    store = j.RecordStore(tmp_path / "s", durable=False, segment_bytes=300, memory=memory)
     records = [dict(hidden=rows(i, (4, 8)).to(torch.bfloat16), position=torch.arange(i + 1)) for i in range(6)]
     for record in records:
         store.append(record)
     with pytest.raises(ValueError):
         next(store.records())
     store.complete()
-    assert len(list((tmp_path / "s").glob("segment-*.bin"))) > 1 and not (tmp_path / "s/index.json").exists()
+    if memory:
+        files = dict(store._memory)
+        assert len(files) > 1 and not (tmp_path / "s").exists()
+    else:
+        assert len(list((tmp_path / "s").glob("segment-*.bin"))) > 1 and not (tmp_path / "s/index.json").exists()
     loaded = list(store.records(start=2))
     assert [ordinal for ordinal, _ in loaded] == [2, 3, 4, 5]
     for ordinal, values in loaded:
@@ -176,6 +183,13 @@ def test_record_store_keeps_order_dtypes_and_segments(tmp_path):
     assert list(next(store.records("position"))[1]) == ["position"]
     with pytest.raises(KeyError):
         next(store.records("absent"))
+    if memory:
+        del store                         # its memory goes with it
+        gc.collect()
+        assert not any(Path(f"/proc/self/fd/{fd}").exists() and "mcq-s" in os.readlink(f"/proc/self/fd/{fd}")
+                       for fd in files.values())
+        with pytest.raises(ValueError, match="durable"):
+            j.RecordStore(tmp_path / "d", durable=True, memory=True)
 
 
 def test_stall_is_phase_aware_and_the_watchdog_alerts_then_stops(tmp_path):
