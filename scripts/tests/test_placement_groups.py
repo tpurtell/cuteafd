@@ -880,8 +880,8 @@ def test_every_program_a_dense_policy_names_is_in_the_catalog():
         with pytest.raises(ValueError, match=f"missing dense program {name}"):
             split([other for other in names if other != name])
 
-    # Flat `v41_programs` entries (Duel B/C) in families.dense_trellis_k6 must also exist in the catalog.
-    v41_only = ["v41_mul1_decode_k5_s1_i5120_o1280_bf16", "v41_mul1_decode_k5_s1_i5120_o1280_bf16_live"]
+    # Flat `v41_programs` entries (fused decode and prefill programs) in families.dense_trellis_k6 must exist in the catalog.
+    v41_only = ["v41_mul1_decode_k5_s1_i5120_o1280_bf16", "v41_mul1_decode_k6_s1_i5120_o129280_f32"]
     def split_with_v41(catalog_names, v41_list):
         header = {**dense, "v41_programs": v41_list}
         manifest = dict(schema=1, capability=[12, 0], sparkinfer_revision=LOCK["revision"], capacities={},

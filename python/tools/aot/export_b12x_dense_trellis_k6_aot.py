@@ -480,7 +480,7 @@ def _fitq_a8():
     return _probed("supports_fitq_a8")
 
 
-# SM120 adaptive fused V4.1 MUL1 decode programs (ABI v16, Duel #898-B winner):
+# SM120 adaptive fused V4.1 MUL1 decode programs (ABI v16):
 # exact 1..64 row cap, exported only for SM120 when `"v41" in families` and the pinned
 # SparkInfer tree provides `b12x.integration.cuteafd.v41_mul1_decode`.
 V41_MUL1_DECODE_MAX_ROWS = 64
@@ -491,8 +491,8 @@ def _v41_mul1_decode():
     return _probed("supports_v41_mul1_decode")
 
 
-def v41_mul1_decode_stem(k, n, bits, side, dtype, *, live_rows=False):
-    return f"v41_mul1_decode_k{bits}_s{side}_i{k}_o{n}_{dtype}" + ("_live" if live_rows else "")
+def v41_mul1_decode_stem(k, n, bits, side, dtype):
+    return f"v41_mul1_decode_k{bits}_s{side}_i{k}_o{n}_{dtype}"
 
 
 def _v41_mul1_decode_specs():
@@ -511,8 +511,8 @@ def _v41_mul1_decode_specs():
     return tuple(specs)
 
 
-def v41_mul1_decode_programs(families=("v41",), *, arch=None, include_live=True):
-    """SM120 adaptive fused V4.1 MUL1 decode programs (ABI v16, exact + live_rows).
+def v41_mul1_decode_programs(families=("v41",), *, arch=None):
+    """SM120 adaptive fused V4.1 MUL1 decode programs (ABI v16, 25 exact shapes).
 
     Leaves SM121, non-V4.1 builds, and SparkInfer pins without `v41_mul1_decode.py` untouched.
     """
@@ -521,32 +521,27 @@ def v41_mul1_decode_programs(families=("v41",), *, arch=None, include_live=True)
     from b12x.integration.cuteafd.v41_mul1_decode import compile_v41_mul1_fused_aot
 
     result = []
-    variants = (False, True) if include_live else (False,)
-    for live_rows in variants:
-        for k, n, bits, side, dtype in _v41_mul1_decode_specs():
-            stem = v41_mul1_decode_stem(k, n, bits, side, dtype, live_rows=live_rows)
-            params = dict(
-                input_features=k,
-                output_features=n,
-                bits=bits,
-                sharded_side=side,
-                output_dtype=dtype,
-                max_rows=V41_MUL1_DECODE_MAX_ROWS,
-                **({"live_rows": True} if live_rows else {}),
-            )
-            result.append((stem, "v41_mul1_decode", params,
-                           partial(compile_v41_mul1_fused_aot, **params)))
+    for k, n, bits, side, dtype in _v41_mul1_decode_specs():
+        stem = v41_mul1_decode_stem(k, n, bits, side, dtype)
+        params = dict(
+            input_features=k,
+            output_features=n,
+            bits=bits,
+            sharded_side=side,
+            output_dtype=dtype,
+            max_rows=V41_MUL1_DECODE_MAX_ROWS,
+        )
+        result.append((stem, "v41_mul1_decode", params,
+                       partial(compile_v41_mul1_fused_aot, **params)))
     return result
 
 
-def v41_program_names(families=("v41",), *, arch=None, include_live=True):
+def v41_program_names(families=("v41",), *, arch=None):
     """Flat list of V4.1-only program stems (`families.dense_trellis_k6.v41_programs`) for this build."""
     if "v41" not in families or arch != V41_MUL1_DECODE_ARCH or not _v41_mul1_decode():
         return []
-    variants = (False, True) if include_live else (False,)
     return [
-        v41_mul1_decode_stem(k, n, bits, side, dtype, live_rows=live_rows)
-        for live_rows in variants
+        v41_mul1_decode_stem(k, n, bits, side, dtype)
         for k, n, bits, side, dtype in _v41_mul1_decode_specs()
     ]
 
@@ -686,7 +681,7 @@ def grouped_policy(name, k, n, book, bits=6):
                 output_program=f"trellis_output_n{n}_bf16_g{groups}")
 
 
-def programs(*, families=("kimik3",), input_dtype="f16", arch=None, include_v41_live=True):
+def programs(*, families=("kimik3",), input_dtype="f16", arch=None):
     # Keep all Kimi compile calls in their original order. Other families append
     # only new geometry/transform entries, including in a multi-family build.
     result, seen_names, seen_shapes = [], set(), set()
@@ -713,7 +708,7 @@ def programs(*, families=("kimik3",), input_dtype="f16", arch=None, include_v41_
             if item[0] not in seen_names:
                 result.append(item)
                 seen_names.add(item[0])
-    for item in v41_mul1_decode_programs(families, arch=arch, include_live=include_v41_live):
+    for item in v41_mul1_decode_programs(families, arch=arch):
         if item[0] not in seen_names:
             result.append(item)
             seen_names.add(item[0])

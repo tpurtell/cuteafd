@@ -294,7 +294,7 @@ def require_routed_fitq(source: Path | None = None, revision: str | None = None)
 
 def supports_v41_mul1_decode(source: Path | None = None) -> bool:
     """True when the verified SparkInfer tree exports SM120 adaptive fused V4.1 MUL1 decode
-    programs (ABI v16, Duel #898-B winner)."""
+    programs (ABI v16)."""
     resolved = _default_source(source)
     abi = resolved / "b12x" / "integration" / "cuteafd" / "v41_mul1_decode.py"
     return abi.is_file() and "def compile_v41_mul1_fused_aot(" in abi.read_text(encoding="utf-8")

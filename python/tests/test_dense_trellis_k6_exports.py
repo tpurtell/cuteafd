@@ -993,9 +993,10 @@ def test_full_cmake_release_union_matches_policy_and_egress_classification(monke
     assert (rp | srp) <= exported_names
 
 
-def test_v41_mul1_decode_sm120_exports_live_twins_and_leaves_sm121_and_other_families_untouched(monkeypatch):
-    """Duel #898-B SM120 adaptive fused V4.1 MUL1 decode programs export 25 exact + 25 live
-    entries only on SM120 with a capable SparkInfer tree; SM121 and non-V4.1 builds stay byte-identical."""
+def test_v41_mul1_decode_sm120_exports_exact_shapes_and_leaves_sm121_and_other_families_untouched(monkeypatch):
+    """SM120 adaptive fused V4.1 MUL1 decode programs export exactly 25 exact-row entries
+    (no unused `_live` twins) only on SM120 with a capable SparkInfer tree; SM121 and
+    non-V4.1 builds stay byte-identical."""
     caps_on = capability_stub(supports_v41_mul1_decode=True)
     caps_off = capability_stub(supports_v41_mul1_decode=False)
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
@@ -1010,9 +1011,9 @@ def test_v41_mul1_decode_sm120_exports_live_twins_and_leaves_sm121_and_other_fam
     fake_xf.compile_trellis_input_aot = lambda **params: params
     fake_xf.compile_trellis_output_aot = lambda **params: params
     monkeypatch.setitem(sys.modules, fake_xf.__name__, fake_xf)
-    fake_b = ModuleType("b12x.integration.cuteafd.v41_mul1_decode")
-    fake_b.compile_v41_mul1_fused_aot = lambda **params: ("v41_mul1_fused", params)
-    monkeypatch.setitem(sys.modules, fake_b.__name__, fake_b)
+    fake_fused = ModuleType("b12x.integration.cuteafd.v41_mul1_decode")
+    fake_fused.compile_v41_mul1_fused_aot = lambda **params: ("v41_mul1_fused", params)
+    monkeypatch.setitem(sys.modules, fake_fused.__name__, fake_fused)
 
     monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps_off)
     mod_off = runpy.run_path(str(EXPORTER))
@@ -1024,7 +1025,7 @@ def test_v41_mul1_decode_sm120_exports_live_twins_and_leaves_sm121_and_other_fam
     mod_on = runpy.run_path(str(EXPORTER))
     mod_on["row_policies"].__globals__["_sparkinfer_capabilities_module"] = lambda: caps_on
 
-    # SM121, arch=None, and non-V4.1 families emit zero Duel B programs and keep base list identical.
+    # SM121, arch=None, and non-V4.1 families emit zero fused-decode programs and keep base list identical.
     assert mod_on["v41_mul1_decode_programs"](("v41",), arch=121) == []
     assert mod_on["v41_mul1_decode_programs"](("v41",), arch=None) == []
     assert mod_on["v41_mul1_decode_programs"](("kimik3", "glm", "ergo"), arch=120) == []
@@ -1033,27 +1034,24 @@ def test_v41_mul1_decode_sm120_exports_live_twins_and_leaves_sm121_and_other_fam
         p[:3] for p in mod_off["programs"](families=("kimik3",), input_dtype="bf16", arch=120)
     ]
 
-    # SM120 with v41 appends exactly 25 exact + 25 live Duel B programs with exact v41_program_names list.
+    # SM120 with v41 appends only the 25 exact fused-decode programs (no unused `_live` twins).
     sm120 = mod_on["programs"](families=("v41",), input_dtype="bf16", arch=120)
     assert [p[:3] for p in sm120[:len(base_v41)]] == [p[:3] for p in base_v41]
     added = sm120[len(base_v41):]
     names = mod_on["v41_program_names"](("v41",), arch=120)
-    assert len(added) == 50 and len(names) == 50 and [p[0] for p in added] == names
-    exact = [p for p in added if not p[0].endswith("_live")]
-    live = [p for p in added if p[0].endswith("_live")]
-    assert len(exact) == 25 and len(live) == 25
-    assert [f"{p[0]}_live" for p in exact] == [p[0] for p in live]
-    assert {p[2]["bits"] for p in exact} == {3, 4, 5, 6}
-    assert {p[2]["sharded_side"] for p in exact} == {1, 2}
-    assert {p[2]["output_dtype"] for p in exact} == {"bf16", "f32"}
+    assert len(added) == 25 and len(names) == 25 and [p[0] for p in added] == names
+    assert not any(p[0].endswith("_live") or "live_rows" in p[2] for p in added)
+    assert {p[2]["bits"] for p in added} == {3, 4, 5, 6}
+    assert {p[2]["sharded_side"] for p in added} == {1, 2}
+    assert {p[2]["output_dtype"] for p in added} == {"bf16", "f32"}
     assert all(p[1] == "v41_mul1_decode" and p[2]["max_rows"] == 64 for p in added)
     assert all(p[3]() == ("v41_mul1_fused", p[2]) for p in added)
     assert all("_trellis_" not in p[0] for p in added)
     assert all(len(f"dense_trellis_k6_{p[0]}".encode("utf-8")) < 128 for p in added)
-    # wo_a_slice shapes stay on Duel C, never Duel B.
+    # wo_a_slice shapes use their own grouped wo_a decode program, never plain dense fused decode.
     assert not any((p[2]["input_features"], p[2]["output_features"]) == (4096, 1024) for p in added)
     # Key representative shapes present: F32 heads, side=2 shared_down_tp2, K3/K4 MTP.
-    exact_names = {p[0] for p in exact}
+    exact_names = {p[0] for p in added}
     assert {
         "v41_mul1_decode_k6_s1_i5120_o129280_f32",
         "v41_mul1_decode_k6_s1_i5120_o64640_f32",

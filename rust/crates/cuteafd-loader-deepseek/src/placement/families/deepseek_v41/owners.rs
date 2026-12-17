@@ -363,7 +363,7 @@ impl<'a> NativePrograms<'a> {
                 .context("V4.1 decode projection arena overflow"))
     }
 
-    /// The programs only V4.1 has that its EXL3 matrices run on this GPU (both Duel B decode <= 64 and Duel C prefill/wo_a).
+    /// The programs only V4.1 has that its EXL3 matrices run on this GPU (fused decode <= 64 and prefill/`wo_a` programs).
     fn own_programs(&self) -> Result<std::collections::BTreeSet<String>> {
         let mut own = std::collections::BTreeSet::new();
         for layout in self.trellis.values().flatten() {
@@ -1086,13 +1086,13 @@ pub(super) mod tests {
             let own = exl3.own_programs()?;
             for n in [VOCAB, VOCAB / 2] {
                 let [head] = exl3.exl3(false, &[(5120, n)])?.context("head")?[..] else { anyhow::bail!("one head per width") };
-                for rows in [1, v41_routes::DUEL_B_DECODE_ROWS] {
+                for rows in [1, v41_routes::FUSED_DECODE_ROWS] {
                     let decode = Rows::of(rows, true);
-                    let duel_b = head.duel_b_program().expect("Duel B head program");
-                    assert!(head.exact_scratch(decode)?.is_none() && head.programs(decode, sms as usize).contains(&duel_b));
-                    assert!(own.contains(&duel_b));
+                    let fused = head.fused_decode_program().expect("fused decode head program");
+                    assert!(head.exact_scratch(decode)?.is_none() && head.programs(decode, sms as usize).contains(&fused));
+                    assert!(own.contains(&fused));
                 }
-                for rows in [v41_routes::DUEL_B_DECODE_ROWS + 1, v41_routes::DECODE_ROWS, draft, cuteafd_core::V41_VOCAB_ROWS] {
+                for rows in [v41_routes::FUSED_DECODE_ROWS + 1, v41_routes::DECODE_ROWS, draft, cuteafd_core::V41_VOCAB_ROWS] {
                     let decode = Rows::of(rows, true);
                     assert!(head.exact_scratch(decode)?.is_some() && head.programs(decode, sms as usize).is_empty());
                     assert!(head.scratch_bytes(decode, sms as usize)? <= head.scratch_bytes(Rows::of(v41_routes::DECODE_ROWS, true), sms as usize)?);
@@ -1110,6 +1110,108 @@ pub(super) mod tests {
             assert!(cuteafd_ffi::v41_core::missing(&package(""), &own)?.is_empty());
             let error = format!("{:#}", exl3.require_trellis_programs(&package(gemm)).unwrap_err());
             assert!(error.contains(gemm), "{error}");
+        }
+        Ok(())
+    }
+
+    /// Real V4.1 EXL3 owners across decode row budgets `8, 64, 65, 128`: `8` and `64` select fused decode with
+    /// exact scratch and non-zero dedicated counters; `65` and `128` keep exact 3-program decode with `0 B` fused counters.
+    #[test]
+    fn fused_decode_owners_switch_cleanly_at_8_64_65_and_128_decode_rows() -> Result<()> {
+        let mut core = exl3_core();
+        // Match real V4.1 checkpoints where indexer.wq_b is K6 alongside the K6 vocabulary head.
+        core.get_mut("layers.2.attn.indexer.wq_b").context("indexer.wq_b")?.bits = 6;
+        let manifest = manifest();
+        let sms = 188usize;
+        let native = NativePrograms::new(&manifest, sms as u32)?;
+        let exl3 = NativePrograms::new(&manifest, sms as u32)?.with_core(&core, true)?;
+        let dense = |k, n, bits, side, f32| Matrix::Dense { k, n, bits, side, f32 };
+        let query = [dense(5120, 1280, 5, 1, false), dense(1280, 32768, 5, 1, false)];
+        let output = [Matrix::WoA { bits: 5 }, dense(8192, 5120, 5, 1, false)];
+        let ffn = [dense(5120, 2304, 5, 1, false), dense(2304, 5120, 5, 1, false)];
+        let ffn_half = [dense(5120, 1152, 5, 1, false), dense(1152, 5120, 5, 2, false)];
+        let window_m = [dense(5120, 512, 5, 1, false)];
+        let index_m = [dense(1280, 4096, 6, 1, false)];
+        let main_ctx_m = [dense(15360, 5120, 4, 1, false), dense(5120, 512, 4, 1, false)];
+        let head_m = |ranks| [dense(5120, (VOCAB / ranks as u64) as usize, 6, 1, true)];
+        let owner_sum = |mats: &[Matrix], rows: u64| -> Result<u64> {
+            Ok(v41_routes::owner_bytes(mats, Rows::of(rows as usize, true), sms)?.into_iter().sum::<usize>() as u64)
+        };
+
+        for rows in [8u64, 64, 65, 128] {
+            let decode = Rows::of(rows as usize, true);
+            let expect_fused = rows <= v41_routes::FUSED_DECODE_ROWS as u64;
+            for mats in [&query[..], &output[..], &ffn[..], &ffn_half[..], &window_m[..], &index_m[..], &main_ctx_m[..]] {
+                let cnt = v41_routes::fused_decode_counter_bytes(mats, decode);
+                if expect_fused {
+                    assert!(cnt > 0, "rows={rows} {mats:?} must allocate fused-decode counters");
+                    assert_eq!(v41_routes::fixed_bytes(mats, decode, sms), v41_routes::fused_decode_counters_offset(sms) + cnt);
+                    for &m in mats {
+                        if matches!(m, Matrix::Dense { .. }) {
+                            assert!(m.uses_fused_decode(decode) && m.exact_scratch(decode)?.is_none());
+                        }
+                    }
+                } else {
+                    assert_eq!(cnt, 0, "rows={rows} {mats:?} must allocate 0 B fused-decode counters");
+                    assert_eq!(v41_routes::fixed_bytes(mats, decode, sms), v41_routes::table_offset(sms) + 8);
+                    for &m in mats {
+                        if matches!(m, Matrix::Dense { .. }) {
+                            assert!(!m.uses_fused_decode(decode) && m.exact_scratch(decode)?.is_some());
+                        }
+                    }
+                }
+            }
+            for ranks in [1usize, 2] {
+                let exl3_lanes = exl3.decode_lanes(rows, 1, ranks, Fp8Head::Exl3, false)?;
+                let native_lanes = native.decode_lanes(rows, 1, ranks, Fp8Head::Off, false)?;
+                let fp8 = |mats: &[(u64, u64)]| -> Result<i64> {
+                    mats.iter().try_fold(0i64, |sum, &(k, n)| Ok(sum + native.scratch(rows, k, n)? as i64))
+                };
+                for rank in 0..ranks as u8 {
+                    let mut expected_backbone_delta = owner_sum(&query, rows)? as i64
+                        + owner_sum(&output, rows)? as i64
+                        - fp8(&[(1280, 32768), (32768, 8192), (8192, 5120)])?
+                        - native.decode_scratch(rows, 5120, 1280)? as i64 - 8;
+                    if ranks == 1 {
+                        expected_backbone_delta += owner_sum(&ffn, rows)? as i64 - fp8(&SHARED_FFN)? - 4;
+                    }
+                    assert_eq!(
+                        owner(&exl3_lanes, rank, "lane 0 backbone") as i64
+                            - owner(&native_lanes, rank, "lane 0 backbone") as i64,
+                        expected_backbone_delta,
+                        "rows={rows} ranks={ranks} rank={rank} backbone"
+                    );
+                    assert_eq!(
+                        owner(&exl3_lanes, rank, "lane 0 index") as i64
+                            - owner(&native_lanes, rank, "lane 0 index") as i64,
+                        owner_sum(&index_m, rows)? as i64 - native.scratch(rows, 1280, 4096)? as i64 - 4,
+                        "rows={rows} ranks={ranks} rank={rank} index"
+                    );
+                    let window_base = |scratch: Option<u64>| crate::serving_capacity::v41_workspace::window(
+                        rows as usize, rows as usize, &(0..40 / ranks).collect::<Vec<_>>(), scratch.map(|b| b as usize),
+                    ).map(|l| l.bytes() as i64);
+                    let wkv_fp8 = native.decode_scratch(rows, 5120, 512)?;
+                    assert_eq!(
+                        owner(&exl3_lanes, rank, "lane 0 cache producers") as i64
+                            - owner(&native_lanes, rank, "lane 0 cache producers") as i64,
+                        window_base(None)? + owner_sum(&window_m, rows)? as i64 - window_base(Some(wkv_fp8))?,
+                        "rows={rows} ranks={ranks} rank={rank} cache producers"
+                    );
+                    assert_eq!(
+                        owner(&exl3_lanes, rank, "lane 0 target head")
+                            - owner(&native_lanes, rank, "lane 0 target head"),
+                        owner_sum(&head_m(ranks), rows)?,
+                        "rows={rows} ranks={ranks} rank={rank} target head"
+                    );
+                }
+                assert_eq!(total(&exl3.head_scratch(Fp8Head::Exl3, rows, VOCAB / ranks as u64, true)?), owner_sum(&head_m(ranks), rows)?);
+            }
+            assert_eq!(total(&exl3.shared_half(rows, true)?), owner_sum(&ffn_half, rows)?);
+            let exl3_main = total(&exl3.main_context(decode)?);
+            let native_main = total(&native.main_context(decode)?);
+            let arena_delta = (native.projection(rows, 15360, 5120, true)? as i64 - exl3.projection(rows, 15360, 5120, true)? as i64)
+                + 3 * (native.projection(rows, 5120, 512, false)? as i64 - exl3.projection(rows, 5120, 512, false)? as i64);
+            assert_eq!(exl3_main as i64 - native_main as i64, owner_sum(&main_ctx_m, rows)? as i64 - arena_delta, "rows={rows} main_context");
         }
         Ok(())
     }
