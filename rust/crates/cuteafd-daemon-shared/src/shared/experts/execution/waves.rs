@@ -149,6 +149,12 @@ pub struct WaveStaging<'a> {
     minimum_rows: usize,
     max_units: usize,
     topk: usize,
+    /// When `true`, merged partial-reply waves require every member to share
+    /// one [`PartialWire`] format (Ergo MXFP4 writes directly through
+    /// [`Wave::output`]). When `false`, partial-reply backends that launch a
+    /// per-member epilogue over `member.output` (Muse EXL3) may merge members
+    /// with different `PartialWire` formats (#950).
+    row_addressed_partials: bool,
     /// Per slot: `unit_rows` input addresses, then `unit_rows` output addresses.
     descriptors: Vec<HostAllocation<'a>>,
     /// Input address table, route ids, route weights, output address table.
@@ -285,7 +291,8 @@ impl<'a> WaveStaging<'a> {
             copy_stream: Rc::new(LoadStream { library, raw: library.cuda_stream_create()? }),
             copied: (0..units).map(|_| device::Event::new(device)).collect::<Result<_>>()?,
             plane, row_bytes, unit_rows, rows, merge_rows: rows, decoded: None,
-            minimum_rows: minimum_rows.max(1), max_units: max_units as usize, topk, descriptors,
+            minimum_rows: minimum_rows.max(1), max_units: max_units as usize, topk,
+            row_addressed_partials: false, descriptors,
             device: [table(rows * 8)?, table(rows * topk * 4)?, table(rows * topk * 4)?, table(rows * 8)?],
             staged: Vec::with_capacity(units), poisoned: false, staged_units: 0, flushes: 0, merged: 0, bypassed: 0,
         }))
@@ -301,6 +308,14 @@ impl<'a> WaveStaging<'a> {
         }
         (self.decoded, self.merge_rows) = (decoded, merge_rows);
         Ok(())
+    }
+
+    /// Require merged partial-reply members to share one [`PartialWire`] format
+    /// (for backends that write partial replies through [`Wave::output`], such
+    /// as Ergo MXFP4).
+    pub fn with_row_addressed_partials(mut self) -> Self {
+        self.row_addressed_partials = true;
+        self
     }
 
     /// Groups on one owner stream share one copy stream.
@@ -388,7 +403,7 @@ impl<'a> WaveStaging<'a> {
         let mut first = 0;
         for unit in &self.staged {
             ensure!(unit.layer == layer && unit.input_dtype == input_dtype && unit.output_dtype == output_dtype
-                && unit.partial.as_ref().map(|p| p.wide) == first_unit.partial.as_ref().map(|p| p.wide),
+                && partial_modes_compatible(self.row_addressed_partials, unit.partial.as_ref(), first_unit.partial.as_ref()),
                 "staged units have different layers, dtypes or reply modes");
             let count = unit.identity.2 as usize;
             // SAFETY: every member's slice and mapped reply stay retained until
@@ -453,7 +468,7 @@ impl<'a> WaveStaging<'a> {
         let partial = request.partial_plan()?;
         if self.staged.first().is_some_and(|unit| unit.layer != arrival.layer
             || unit.input_dtype != input_dtype || unit.output_dtype != output_dtype
-            || unit.partial.as_ref().map(|p| p.wide) != partial.as_ref().map(|p| p.wide)) {
+            || !partial_modes_compatible(self.row_addressed_partials, unit.partial.as_ref(), partial.as_ref())) {
             tracing::debug!(target: "cuteafd::spark_coalesce", reason = "different_layer", "Spark staged boundary");
             self.flush(pending, routes, stream, launch)?;
         }
@@ -506,6 +521,18 @@ pub(super) fn singleton_boundary(rows: usize, minimum_rows: usize, merge_eligibl
 
 fn staged_rows_after(staged: &[StagedUnit]) -> usize {
     staged.iter().map(|unit| unit.identity.2 as usize).sum()
+}
+
+fn partial_modes_compatible(
+    row_addressed_partials: bool,
+    a: Option<&cuteafd_transport::PartialReplyPlan>,
+    b: Option<&cuteafd_transport::PartialReplyPlan>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => !row_addressed_partials || a.wide == b.wide,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -636,5 +663,30 @@ mod tests {
         // Unaligned output base is refused.
         assert!(partial_output_row_addresses(&mixed, base + 8, layout.total, 8, 8192, false).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn mixed_partial_wide_merges_only_when_backend_uses_per_member_epilogues() {
+        use super::partial_modes_compatible;
+        use cuteafd_transport::{PartialReplyPlan, PartialWire};
+        let nvfp4 = PartialReplyPlan { wide: PartialWire::Nvfp4, regions: vec![0, 1] };
+        let fp8 = PartialReplyPlan { wide: PartialWire::Fp8, regions: vec![1, 2] };
+        // Combined-reply units stay compatible with combined-reply units only.
+        assert!(partial_modes_compatible(false, None, None));
+        assert!(partial_modes_compatible(true, None, None));
+        assert!(!partial_modes_compatible(false, Some(&nvfp4), None));
+        assert!(!partial_modes_compatible(true, None, Some(&fp8)));
+        // Matching PartialWire is compatible in both modes.
+        assert!(partial_modes_compatible(false, Some(&nvfp4), Some(&nvfp4)));
+        assert!(partial_modes_compatible(true, Some(&fp8), Some(&fp8)));
+        // Mixed NVFP4/FP8 wide formats merge for per-member epilogues (Muse EXL3),
+        // and split for row-addressed partial writers (Ergo MXFP4) (#950).
+        assert!(partial_modes_compatible(false, Some(&nvfp4), Some(&fp8)));
+        assert!(!partial_modes_compatible(true, Some(&nvfp4), Some(&fp8)));
+        // Ergo MXFP4 opts in explicitly; EXL3 keeps per-member partial merging.
+        let ergo = include_str!("../service/ergo_mxfp4.rs");
+        assert!(ergo.contains(".with_row_addressed_partials()"));
+        let exl3 = include_str!("../exl3/worker.rs");
+        assert!(!exl3.contains("with_row_addressed_partials"));
     }
 }

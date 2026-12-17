@@ -543,7 +543,8 @@ impl<'w, 'a> Worker<'w, 'a> {
             Tag::workspace("experts/workspace/staged_units"),
         )?;
         let waves = WaveStaging::new(library, extent, plane.buffer, row_bytes, 1)?
-            .context("Ergo MXFP4 prefill owner with staged rows has no wave layout")?;
+            .context("Ergo MXFP4 prefill owner with staged rows has no wave layout")?
+            .with_row_addressed_partials();
         ensure!(
             waves.rows() <= self.wave_rows,
             "Ergo MXFP4 wave table rows exceed admitted merged capacity"
