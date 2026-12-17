@@ -1098,4 +1098,137 @@ mod tests {
         drop(ahead);
         Ok(())
     }
+
+    #[test]
+    fn concurrent_failover_inside_start_read_checked_releases_fill_slots_and_opens_gate() -> Result<()> {
+        use super::super::placement::Placement;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct FixedLanding {
+            rows: Vec<[u8; 4]>,
+        }
+        impl RowLanding for FixedLanding {
+            fn poll(&mut self) -> Result<bool> { Ok(true) }
+            fn row(&self, index: usize) -> [&[u8]; 2] { [&self.rows[index], &[]] }
+        }
+        struct FlippingTable {
+            cache: Arc<RowCache>,
+            stats: Arc<TableStats>,
+            spark_active: AtomicBool,
+            refused_running: AtomicUsize,
+            allowed_next: AtomicUsize,
+        }
+        impl LookaheadTable for FlippingTable {
+            fn cache(&self) -> &Arc<RowCache> { &self.cache }
+            fn start_read(&self, rows: &[u64], _: &[u32], _: &mut Pins, _: ReadPriority) -> Result<Box<dyn RowLanding>> {
+                Ok(Box::new(FixedLanding {
+                    rows: rows.iter().map(|&id| (id as u32).to_le_bytes()).collect(),
+                }))
+            }
+            fn start_read_checked(
+                &self,
+                rows: &[u64],
+                slots: &[u32],
+                pins: &mut Pins,
+                priority: ReadPriority,
+                allow_remote_fallback: bool,
+            ) -> Result<Option<Box<dyn RowLanding>>> {
+                if !allow_remote_fallback {
+                    // Simulate demand-path failover flipping Spark inactive right inside submission.
+                    self.spark_active.store(false, Ordering::Release);
+                    self.refused_running.fetch_add(1, Ordering::SeqCst);
+                    return Ok(None);
+                }
+                self.allowed_next.fetch_add(1, Ordering::SeqCst);
+                self.start_read(rows, slots, pins, priority).map(Some)
+            }
+            fn stats(&self) -> &TableStats { &self.stats }
+            fn rows_per_token(&self) -> usize { 1 }
+            fn placement(&self) -> Placement {
+                if self.spark_active.load(Ordering::Acquire) { Placement::Spark } else { Placement::Remote }
+            }
+        }
+        struct GatedSource {
+            tokens: usize,
+            caller: std::thread::ThreadId,
+            gate: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+        }
+        impl RowSource for GatedSource {
+            fn tokens(&self) -> usize {
+                if std::thread::current().id() != self.caller {
+                    if let Some(rx) = self.gate.lock().unwrap().take() {
+                        rx.recv_timeout(std::time::Duration::from_secs(30))
+                            .expect("test did not mark request running");
+                    }
+                }
+                self.tokens
+            }
+            fn rows(&mut self, range: Range<usize>) -> Result<Vec<Vec<u64>>> {
+                Ok(vec![range.map(|t| t as u64 + 100).collect()])
+            }
+        }
+
+        let stats = Arc::new(TableStats::default());
+        let cache = RowCache::new(4, [4096, 256], Arc::clone(&stats))?;
+        let table = Arc::new(FlippingTable {
+            cache: Arc::clone(&cache),
+            stats: Arc::clone(&stats),
+            spark_active: AtomicBool::new(true),
+            refused_running: AtomicUsize::new(0),
+            allowed_next: AtomicUsize::new(0),
+        });
+        let ahead = Lookahead::new("test-toctou-refusal", vec![Arc::clone(&table) as Arc<dyn LookaheadTable>], 1)?;
+
+        let (tx, rx) = mpsc::channel();
+        let source = GatedSource {
+            tokens: 128,
+            caller: std::thread::current().id(),
+            gate: std::sync::Mutex::new(Some(rx)),
+        };
+        let handle = ahead.start(1, 0, Box::new(source), UnitPlan { ends: vec![64, 128], depth: 1, calls: vec![0, 1] });
+        handle.running();
+        tx.send(())?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while handle.last_table_gate().load(Ordering::Acquire) < 64
+            || stats.snapshot().lookahead_rows < 64
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "planner did not recover from submission-time refusal (refused={}, allowed={}, gate={}, rows={})",
+                table.refused_running.load(Ordering::SeqCst),
+                table.allowed_next.load(Ordering::SeqCst),
+                handle.last_table_gate().load(Ordering::Acquire),
+                stats.snapshot().lookahead_rows,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        assert_eq!(table.refused_running.load(Ordering::SeqCst), 1, "running call must hit submission-time refusal once");
+        assert_eq!(table.allowed_next.load(Ordering::SeqCst), 1, "next call must still read ahead");
+        assert!(handle.last_table_gate().load(Ordering::Acquire) >= 64, "gate must open past refused running call");
+        assert!(ahead.remote(), "planner must reflect post-failover Remote placement");
+
+        // Every row of the refused running call (100..164) must have its Fill slot cleanly released (no stuck Wait/Ready).
+        let refused_ids: Vec<u64> = (100..164).collect();
+        let (pins, lookups) = cache.acquire(&refused_ids, RowClass::Decode);
+        assert!(
+            lookups.iter().all(|l| matches!(l, Lookup::Fill(_))),
+            "planner must release all Fill slots on Ok(None) refusal: {lookups:?}"
+        );
+        drop(pins);
+
+        // Next call rows (164..228) landed cleanly.
+        let next_ids: Vec<u64> = (164..228).collect();
+        let (pins, lookups) = cache.acquire(&next_ids, RowClass::Decode);
+        for (&id, lookup) in next_ids.iter().zip(&lookups) {
+            let Lookup::Ready(slot) = *lookup else { panic!("next-call row {id} missing: {lookup:?}") };
+            assert_eq!(pins.row(slot), (id as u32).to_le_bytes());
+        }
+        drop(pins);
+
+        drop(handle);
+        drop(ahead);
+        Ok(())
+    }
 }
