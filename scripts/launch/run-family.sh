@@ -1342,7 +1342,7 @@ ss -ltn "sport = :${ADDR##*:}" 2>/dev/null | tail -n +2 | grep -q . &&
   release_die "API port ${ADDR##*:} is already in use"
 for i in "${spark_worker_ranks[@]}"; do
   worker_port="$EXPERT_PORT"
-  release_spark_role_has_experts "$count_plan" "$i" || worker_port=$((EXPERT_PORT + 100))
+  release_spark_role_has_transport_worker "$count_plan" "$i" || worker_port=$((EXPERT_PORT + 100))
   release_ssh "${hosts[$i]}" \
     "! ss -ltn 'sport = :$worker_port' 2>/dev/null | tail -n +2 | grep -q ." ||
     release_die "${hosts[$i]}:$worker_port is already in use; stop the development worker first"
@@ -1516,13 +1516,13 @@ for i in "${spark_worker_ranks[@]}"; do
     [[ -n "$v41_worker_layout_slot" ]] ||
       release_die "missing staged WIP layout receipt for Spark rank $i ($host)"
   fi
-  remote_args=("$SPARK_EXPERT_DOCKER_INFERENCE" "$remote" "$i" "$worker_budget" "$EXPERT_PORT" "$snapshot_rel" "$fingerprint" "$spark_expert_world" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${RUST_LOG:-info}" "$v41_worker_layout_slot")
+  remote_args=("$SPARK_EXPERT_DOCKER_INFERENCE" "$remote" "$i" "$worker_budget" "$EXPERT_PORT" "$snapshot_rel" "$fingerprint" "$spark_transport_world" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${RUST_LOG:-info}" "$v41_worker_layout_slot")
   worker_encoder_rank=-1
   for vision_rank in "${spark_vision_ranks[@]}"; do
     [[ "$vision_rank" != "$i" ]] || worker_encoder_rank="$i"
   done
   remote_args+=("$worker_encoder_rank" "$encoder_port" "$encoder_hash" "$RELEASE_MODEL_REVISION")
-  if release_spark_role_has_experts "$count_plan" "$i"; then remote_args+=(1); else remote_args+=(0); fi
+  if release_spark_role_has_transport_worker "$count_plan" "$i"; then remote_args+=(1); else remote_args+=(0); fi
   # Docker options for this worker follow a sentinel, after every positional argument:
   # PROFILE switches (absent unless set), the shared worker environment and a
   # PROFILE_SPARK rank's stop options; its profiler argv follows --profile-wrapper.
@@ -4001,7 +4001,7 @@ if [[ "$restart" == 1 ]]; then
     # Switching to local experts must release this coordinator's old workers.
     # A new local launch must not stop another instance's Spark workers.
     previous_csv="$(docker inspect --format '{{json .Config.Cmd}}' "$coordinator_name" 2>/dev/null \
-      | python3 -c 'import json,sys; c=json.load(sys.stdin); print(c[c.index("--peers")+1])' 2>/dev/null || true)"
+      | python3 -c 'import json,sys; c=json.load(sys.stdin); out=[]; [out.extend(c[i+1].split(",")) for i,a in enumerate(c[:-1]) if a in ("--peers","--engram-peers")]; print(",".join(dict.fromkeys(p for p in out if p)))' 2>/dev/null || true)"
   fi
   docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
   if [[ -n "$previous_csv" ]]; then
@@ -4122,8 +4122,8 @@ for rank in "${spark_worker_ranks[@]}"; do
   encoder_flag=--encoder audio_encoder_flag=--audio-encoder
   worker_budget="$(release_spark_role_budget "$deployment_json" "$rank")" || exit 1
   expert_args="--rank $rank --device-budget-bytes $worker_budget"
-  if release_spark_role_has_experts "$deployment_json" "$rank"; then
-    expert_args="--rank $rank --world $spark_expert_world --device-budget-bytes $worker_budget $spark_worker_args --listen 0.0.0.0:$port"
+  if release_spark_role_has_transport_worker "$deployment_json" "$rank"; then
+    expert_args="--rank $rank --world $spark_transport_world --device-budget-bytes $worker_budget $spark_worker_args --listen 0.0.0.0:$port"
   else
     encoder_flag=--encoder-only audio_encoder_flag=--audio-encoder-only
   fi
@@ -4207,6 +4207,13 @@ fi
 peer_csv="$(IFS=,; echo "${peers[*]}")"
 peer_args=()
 [[ -z "$peer_csv" ]] || peer_args=(--peers "$peer_csv")
+engram_peers=()
+for engram_rank in ${spark_engram_ranks[@]+"${spark_engram_ranks[@]}"}; do
+  engram_peers+=("$(get "SPARK_${engram_rank}_LANE_A"):$port")
+done
+engram_peer_csv="$(IFS=,; echo "${engram_peers[*]}")"
+engram_peer_args=()
+[[ -z "$engram_peer_csv" ]] || engram_peer_args=(--engram-peers "$engram_peer_csv")
 shared_api_state "$coordinator_image" "${instance:-default}"
 family_args+=("${api_args[@]}")
 shared_profile_args "$deployment_json" "$coordinator_image"
@@ -4235,7 +4242,7 @@ docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator_name" --restart 
   "${shared_env_args[@]:4}" ${coordinator_module_loading_args[@]+"${coordinator_module_loading_args[@]}"} -e "CUTEAFD_IMAGE=$coordinator_image" "${wip_mount_args[@]}" "${device_map_args[@]}" \
   "${generic_worker_mounts[@]}" -v "$bench_dir:/run/cuteafd/bench" -v "$fidelity_cache:/run/cuteafd/fidelity" -e CUTEAFD_FIDELITY_CACHE=/run/cuteafd/fidelity \
   "${api_mount_args[@]}" "${chat_template_mounts[@]}" "${trace_args[@]}" "${probe_args[@]}" ${profile_args[@]+"${profile_args[@]}"} ${profile_wrapper_args[@]+"${profile_wrapper_args[@]}"} "$coordinator_image" ${profile_wrapper[@]+"${profile_wrapper[@]}"} cuteafd "${graph_policy_args[@]}" "${memory_policy_args[@]}" $serve --snapshot "$snapshot" "${weight_budget_args[@]}" \
-  --native-lib /opt/cuteafd/lib/libcuteafd_native.so "${peer_args[@]}" --listen "$addr" \
+  --native-lib /opt/cuteafd/lib/libcuteafd_native.so "${peer_args[@]}" ${engram_peer_args[@]+"${engram_peer_args[@]}"} --listen "$addr" \
   --max-sequences "$effective_concurrency" "${context_args[@]}" \
   --max-output-tokens "$(get MAX_OUTPUT_TOKENS 131072)" "${kv_reserve_args[@]}" "${dspark_args[@]}" \
   "${family_args[@]}" "${draft_args[@]}" "${served_args[@]}" >/dev/null

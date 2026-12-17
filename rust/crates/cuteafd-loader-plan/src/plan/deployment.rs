@@ -39,6 +39,8 @@ pub struct SparkRole {
 pub struct SparkRankRoles {
     pub rank: usize,
     pub experts: bool,
+    #[serde(default)]
+    pub engram: bool,
     pub layers: Vec<u32>,
     pub encoder: Option<EncoderPlacement>,
     pub audio_encoder: Option<EncoderPlacement>,
@@ -133,17 +135,42 @@ impl<'a> DeploymentSpec<'a> {
         ensure!((1..=2).contains(&options.rtx_gpus), "deployment requires one or two RTX GPUs");
         let layers = report.spark_expert_layers();
         let ranks = report.spark_expert_world();
+        let engram_ranks = if report
+            .engram_placement
+            .as_ref()
+            .is_some_and(|p| p.resolved == cuteafd_core::remote_arena::ResolvedEngramPlacement::Spark)
+        {
+            if ranks > 0 {
+                ranks
+            } else {
+                report
+                    .spark_remote_arena_plan
+                    .as_ref()
+                    .map(|p| p.per_rank_remaining_bytes.len())
+                    .unwrap_or(report.spark_ranks)
+            }
+        } else {
+            0
+        };
         let encoder_ranks = report.encoder.as_ref().map_or_else(Vec::new, EncoderPlacement::spark_ranks);
         let audio_ranks = report.audio_encoder.as_ref().map_or_else(Vec::new, EncoderPlacement::spark_ranks);
-        let physical = encoder_ranks.iter().chain(&audio_ranks).copied().max().map_or(ranks, |r| ranks.max(r + 1));
+        let transport_ranks = ranks.max(engram_ranks);
+        let physical = encoder_ranks
+            .iter()
+            .chain(&audio_ranks)
+            .copied()
+            .max()
+            .map_or(transport_ranks, |r| transport_ranks.max(r + 1));
         let spark_roles = (0..physical).map(|rank| SparkRankRoles { rank,
-            experts: rank < ranks, layers: if rank < ranks { layers.clone() } else { Vec::new() },
+            experts: rank < ranks,
+            engram: rank < engram_ranks,
+            layers: if rank < ranks { layers.clone() } else { Vec::new() },
             encoder: encoder_ranks.contains(&rank).then(|| report.encoder.clone()).flatten(),
             audio_encoder: audio_ranks.contains(&rank).then(|| report.audio_encoder.clone()).flatten(),
             // Drafter placement is coordinator-only until a solved Spark owner exists.
             drafter: None,
-        }).filter(|role| role.experts || role.encoder.is_some() || role.audio_encoder.is_some()
-            || role.drafter.is_some()).collect::<Vec<_>>();
+        }).filter(|role| role.experts || role.engram || role.encoder.is_some()
+            || role.audio_encoder.is_some() || role.drafter.is_some()).collect::<Vec<_>>();
         let physical = spark_roles.len();
         let exl3 = report.experts.as_ref().is_some_and(|e| e.package.contains("exl3"));
         let topology = Topology { tp: ranks };
@@ -159,7 +186,7 @@ impl<'a> DeploymentSpec<'a> {
             ensure!(pmul_roles.is_none() || (report.placement_supported && report.solver_placement.is_some()),
                 "Kimi PMUL deployment requires its selected native roles and placement");
         }
-        ensure!(ranks <= 8, "Spark transport supports at most eight ranks");
+        ensure!(ranks <= 8 && engram_ranks <= 8, "Spark transport supports at most eight ranks");
         if ranks > 0 && !pmul {
             let experts = report.experts.as_ref().context("Spark deployment requires an expert package")?;
             let intermediate = report.spec.as_ref().and_then(|spec| spec.moe.as_ref())
@@ -194,7 +221,7 @@ impl<'a> DeploymentSpec<'a> {
                 ("glm5", "glm:exlr8") | ("glm5_flash", "glmf:exlr8")),
                 "EXLR8 deployment requires a matching native family/package and canonical Sparks"); }
         }
-        ensure!(options.peers.is_empty() || options.peers.len() >= ranks,
+        ensure!(options.peers.is_empty() || options.peers.len() >= transport_ranks,
             "deployment peer inventory does not cover selected Spark ranks");
         for peer in &options.peers {
             let (host, port) = peer.rsplit_once(':').context("deployment peer must be HOST:PORT")?;
@@ -244,5 +271,222 @@ impl<'a> DeploymentSpec<'a> {
                 verify_native_library_sha256: spark_tp_role.is_some(), spark_tp_role,
                 spark_tp_manifest: (family == "deepseek_v41").then_some("V41_EXPERT_TP_AOT.json") },
             executable: report.executable(), wip_launchable: report.wip_launchable(), report })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{ExpertPlacement, MediaMode, PlanReport, PlannedEngramPlacement};
+    use cuteafd_core::memory_layout::MemoryLayout;
+    use cuteafd_core::remote_arena::{
+        plan_spark_remote_arenas, EngramColumnMap, EngramPlacementDecision, EngramPlacementMode,
+        ResolvedEngramPlacement, ENGRAM_QWEN4_MOE_FP8_ROW_BYTES,
+    };
+    use cuteafd_loader_io::formats::mapped_preload::MappedPlacement;
+    use std::collections::BTreeMap;
+
+    fn minimal_report(family: &str, spark_ranks: usize) -> PlanReport {
+        PlanReport {
+            startup_admission: None,
+            companion: None,
+            hybrid_codec: None,
+            pmul_roles: None,
+            pmul_artifact_bytes: BTreeMap::new(),
+            fp8_prefill: Vec::new(),
+            mapped_placement: MappedPlacement::default(),
+            host_cache_placement: None,
+            engram_placement: None,
+            unqualified_work_warnings: Vec::new(),
+            spark_remote_arena_plan: None,
+            spark_leftover_bytes: None,
+            host_budget_bytes: 0,
+            host_ledger: None,
+            phase_ledger: None,
+            admission_timing: None,
+            attention_placement: cuteafd_loader_placement::placement::AttentionPlacement::default(),
+            spark_budget_bytes: 0,
+            requested_attention: None,
+            vision: MediaMode::Off,
+            audio: MediaMode::Off,
+            disabled_media_bytes: 0,
+            encoder: None,
+            audio_encoder: None,
+            encoder_plan_hash: String::new(),
+            max_image_tokens: None,
+            snapshot: "/tmp/snapshot".into(),
+            family: Some(family.into()),
+            architectures: Vec::new(),
+            quantization: None,
+            module_numerics: BTreeMap::new(),
+            precision_optimizations: Vec::new(),
+            numerics_deviations: Vec::new(),
+            runtime: None,
+            native_serving_admitted: true,
+            sizing_admitted: false,
+            config_error: None,
+            spec: None,
+            cache_requirements: None,
+            components: Vec::new(),
+            unclassified: Vec::new(),
+            missing_shards: Vec::new(),
+            role_readiness: Vec::new(),
+            unneeded_missing_shards: Vec::new(),
+            bytes_by_owner: BTreeMap::new(),
+            placement: ExpertPlacement::Local,
+            spark_ranks,
+            spark_count_warning: None,
+            spark_range_refusal: None,
+            prefill_span_rows: None,
+            prefill_unit_rows: None,
+            prefill_waves: None,
+            onboard_layers: None,
+            max_pool_tokens_no_onboard: None,
+            decode_lanes: 1,
+            decode_rows: 64,
+            attention_precision: None,
+            cross_device_graph_kernels: false,
+            prefill_transports: None,
+            prefill_reserve_rows: None,
+            experts: None,
+            placement_supported: true,
+            min_spark_ranks: None,
+            spark_rank_share: 0.0,
+            fits: true,
+            launch: None,
+            expert_storage: None,
+            hints: Vec::new(),
+            exlr8_prefill_activations: None,
+            replay_records: None,
+            speculator: None,
+            memory_layout: Some(MemoryLayout {
+                devices: Vec::new(),
+                pool_tokens: 0,
+                waste: Vec::new(),
+                notes: Vec::new(),
+            }),
+            memory_policy_lines: Vec::new(),
+            solver_placement: None,
+            solved_spark_expert_layers: None,
+            tp2_dflash: None,
+        }
+    }
+
+    #[test]
+    fn spark_rank_roles_engram_supports_table_only_and_hybrid_topologies() -> Result<()> {
+        let cols = [2048u64; 16];
+        let map = EngramColumnMap::from_layer_columns(&[&cols[..]], ENGRAM_QWEN4_MOE_FP8_ROW_BYTES, 4)?;
+        let engram_cost = map.per_rank_accounting(4096)?.total_bytes();
+        let spark_plan = plan_spark_remote_arenas(&[engram_cost * 2; 4], 0, &map, 4096)?;
+        assert!(spark_plan.engram_granted());
+
+        let spark_engram = PlannedEngramPlacement::from_decision(&EngramPlacementDecision {
+            requested: EngramPlacementMode::Auto,
+            resolved: ResolvedEngramPlacement::Spark,
+            reason: "fits on 4 Sparks".into(),
+        });
+        let local_engram = PlannedEngramPlacement::from_decision(&EngramPlacementDecision {
+            requested: EngramPlacementMode::Local,
+            resolved: ResolvedEngramPlacement::Local,
+            reason: "explicit local".into(),
+        });
+
+        let options = DeploymentOptions {
+            rtx_gpus: 1,
+            peers: (0..4).map(|r| format!("spark-{r}:9200")).collect(),
+            speculator: "off".into(),
+            admission: AdmissionArgs::default(),
+        };
+
+        // 1. Table-only Spark topology (`experts: false, engram: true`):
+        //    4 active physical Spark ranks while `spark_expert_world == 0` and expert `peers` is empty.
+        let mut table_only = minimal_report("qwen4_moe", 0);
+        table_only.engram_placement = Some(spark_engram.clone());
+        table_only.spark_remote_arena_plan = Some(spark_plan.clone());
+        let spec = DeploymentSpec::from_report(&table_only, &options)?;
+        assert_eq!(spec.spark_ranks, 4);
+        assert_eq!(spec.spark_expert_world, 0);
+        assert_eq!(spec.topology.tp, 0);
+        assert!(spec.peers.is_empty(), "table-only Sparks must not populate routed-expert --peers");
+        assert!(spec.roles.is_empty());
+        assert_eq!(spec.spark_roles.len(), 4);
+        for (rank, role) in spec.spark_roles.iter().enumerate() {
+            assert_eq!(role.rank, rank);
+            assert!(!role.experts);
+            assert!(role.engram);
+            assert!(role.layers.is_empty());
+        }
+        // Serialized JSON exposes `engram: true` alongside `experts: false`.
+        let json = serde_json::to_value(&spec)?;
+        assert_eq!(json["spark_ranks"], 4);
+        assert_eq!(json["spark_expert_world"], 0);
+        assert_eq!(json["spark_roles"][0]["experts"], false);
+        assert_eq!(json["spark_roles"][0]["engram"], true);
+
+        // 2. Local Engram with 0 expert ranks drops Sparks cleanly.
+        let mut local_only = minimal_report("qwen4_moe", 0);
+        local_only.engram_placement = Some(local_engram);
+        let local_spec = DeploymentSpec::from_report(&local_only, &options)?;
+        assert_eq!(local_spec.spark_ranks, 0);
+        assert_eq!(local_spec.spark_expert_world, 0);
+        assert!(local_spec.spark_roles.is_empty());
+
+        // 3. Hybrid topology (`experts: true, engram: true`) across 4 ranks:
+        let mut hybrid = minimal_report("ergo", 4);
+        hybrid.placement = ExpertPlacement::Sparks { ranks: 4 };
+        hybrid.solved_spark_expert_layers = Some(vec![0, 1, 2, 3]);
+        hybrid.experts = Some(crate::plan::ExpertContract {
+            package: "ergo:mxfp4".into(),
+            block: 32,
+            spark_worlds: vec![4],
+            local: Err("hybrid".into()),
+        });
+        hybrid.spec = Some(crate::plan::spec::ModelSpec {
+            family: "ergo",
+            architecture: "ErgoForCausalLM".into(),
+            hidden: 4096,
+            vocab: 1024,
+            layers: Vec::new(),
+            moe: Some(crate::plan::spec::MoeSpec {
+                experts: 64,
+                top_k: 8,
+                intermediate: 2048,
+                shared_experts: 0,
+                shared_intermediate: 0,
+                scoring: "softmax".into(),
+                routed_scaling: None,
+                groups: None,
+            }),
+            speculator: None,
+            tables: Vec::new(),
+            vision: false,
+            notes: Vec::new(),
+        });
+        hybrid.engram_placement = Some(spark_engram);
+        hybrid.spark_remote_arena_plan = Some(spark_plan);
+        let hybrid_spec = DeploymentSpec::from_report(&hybrid, &options)?;
+        assert_eq!(hybrid_spec.spark_ranks, 4);
+        assert_eq!(hybrid_spec.spark_expert_world, 4);
+        assert_eq!(hybrid_spec.peers.len(), 4);
+        assert_eq!(hybrid_spec.spark_roles.len(), 4);
+        for (rank, role) in hybrid_spec.spark_roles.iter().enumerate() {
+            assert_eq!(role.rank, rank);
+            assert!(role.experts);
+            assert!(role.engram);
+            assert_eq!(role.layers, vec![0, 1, 2, 3]);
+        }
+
+        // 4. Peer inventory shorter than table-only Engram ranks fails closed.
+        let short_peers = DeploymentOptions {
+            peers: vec!["spark-0:9200".into(), "spark-1:9200".into()],
+            ..options.clone()
+        };
+        assert!(DeploymentSpec::from_report(&table_only, &short_peers).is_err());
+
+        // 5. Table-only Engram ranks exceeding 8 fails closed.
+        let mut too_many = minimal_report("qwen4_moe", 9);
+        too_many.engram_placement = hybrid.engram_placement.clone();
+        assert!(DeploymentSpec::from_report(&too_many, &DeploymentOptions { rtx_gpus: 1, ..Default::default() }).is_err());
+        Ok(())
     }
 }

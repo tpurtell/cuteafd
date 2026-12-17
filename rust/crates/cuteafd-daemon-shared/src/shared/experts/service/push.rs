@@ -232,6 +232,90 @@ fn decline_before_offer(
     }
 }
 
+/// Dispatches on the checkpoint's detected family (`config.json`) to construct the Spark worker's
+/// `(Vec<EngramLayerSource>, EngramColumnMap)` and validates **every** layer's exact `row_bytes()`
+/// against `remote_engram.row_bytes` BEFORE any host arena allocation occurs (Item #954).
+///
+/// Shared by BOTH SparkNest host-arena push ([`load_remote_engram_host_arena`]) and Spark-local
+/// parallel mount reading ([`load_remote_engram_local_mount`]) so a valid width paired with the
+/// wrong checkpoint always fails closed identically on both paths.
+pub(crate) fn prepare_remote_engram_sources(
+    snapshot: &std::path::Path,
+    remote_engram: cuteafd_transport::worker_selection::RemoteEngramSelection,
+    world: usize,
+) -> Result<(
+    Vec<cuteafd_loader_placement::push_load::builder::EngramLayerSource>,
+    cuteafd_core::remote_arena::EngramColumnMap,
+)> {
+    use cuteafd_core::remote_arena::{is_supported_engram_row_bytes, EngramColumnMap};
+    use cuteafd_loader_placement::plan::checkpoint::header_policy::detect_family_id;
+    use cuteafd_loader_placement::push_load::builder::EngramLayerSource;
+
+    let requested_row_bytes = remote_engram.row_bytes as usize;
+    ensure!(
+        is_supported_engram_row_bytes(requested_row_bytes),
+        "unsupported Remote Engram row width {requested_row_bytes} B in worker selection"
+    );
+    let config_path = snapshot.join("config.json");
+    let config_text = std::fs::read_to_string(&config_path).with_context(|| {
+        format!(
+            "read checkpoint config {} for Remote Engram source dispatch",
+            config_path.display()
+        )
+    })?;
+    let config: serde_json::Value = serde_json::from_str(&config_text).with_context(|| {
+        format!(
+            "parse checkpoint config {} for Remote Engram source dispatch",
+            config_path.display()
+        )
+    })?;
+    let family = detect_family_id(&config).or_else(|| {
+        (config.get("model_type").and_then(serde_json::Value::as_str) == Some("deepseek_v41"))
+            .then_some("deepseek_v41")
+    });
+    let (layers, column_map) = match family {
+        Some("deepseek_v41") => {
+            let engram_catalog =
+                cuteafd_loader_placement::read_official_v41_engram_catalog(snapshot)
+                    .context("read V4.1 Engram header inventory for Spark Remote Engram load")?;
+            let layers = EngramLayerSource::from_v41_catalog(&engram_catalog)
+                .context("extract V4.1 Engram layer sources for Spark Remote Engram load")?;
+            let column_map = EngramColumnMap::for_v41(requested_row_bytes, world)?;
+            (layers, column_map)
+        }
+        Some(other) => {
+            anyhow::bail!(
+                "Spark Remote Engram loading is not implemented for checkpoint family `{other}`"
+            );
+        }
+        None => {
+            anyhow::bail!(
+                "cannot determine checkpoint family from {} for Spark Remote Engram load",
+                config_path.display()
+            );
+        }
+    };
+    ensure!(
+        !layers.is_empty(),
+        "Spark Remote Engram checkpoint produced zero table layers"
+    );
+    for (layer_idx, layer) in layers.iter().enumerate() {
+        ensure!(
+            layer.row_bytes() == requested_row_bytes,
+            "Spark Remote Engram checkpoint layer {layer_idx} row width ({} B) differs from coordinator selection ({requested_row_bytes} B)",
+            layer.row_bytes()
+        );
+    }
+    ensure!(
+        column_map.row_bytes() == requested_row_bytes && layers.len() == column_map.num_layers(),
+        "Spark Remote Engram column map ({} layers, {} B/row) disagrees with checkpoint ({} layers, {requested_row_bytes} B/row)",
+        column_map.num_layers(),
+        column_map.row_bytes(),
+        layers.len()
+    );
+    Ok((layers, column_map))
+}
+
 /// Receives the single contiguous SparkNest host-arena push pass (`Interleaved` directly or
 /// `PairedBlocks` followed by multi-core in-place block interleave) for Remote Engram into a
 /// 2 MiB THP Spark host arena, verifying per-rank delivered bytes, interleaving if paired, AND
@@ -239,43 +323,23 @@ fn decline_before_offer(
 /// `Frame::Completed` and before `ModelAdmissionResponse` ack (Decision #163, Item #570,
 /// Review `#1714 (1)`).
 ///
-/// Any pre-offer catalog/planning/THP allocation error, sibling decline, pass abort, delivered-byte
-/// mismatch, interleave error, or THP conversion failure settles the push group cleanly, unmaps
-/// every rank's arena immediately, and returns `Ok(RemoteEngramPushOutcome::Declined { reason })`.
-/// Returns `Err` only for unrecoverable control-stream framing/transport or failed-drain errors.
+/// Checkpoint family / row-width validation via [`prepare_remote_engram_sources`] fails closed
+/// (`Err`) BEFORE opening the push offer or allocating any host arena. Any subsequent SparkNest
+/// namespace/planning/THP allocation error, sibling decline, pass abort, delivered-byte mismatch,
+/// interleave error, or THP conversion failure settles the push group cleanly, unmaps every rank's
+/// arena immediately, and returns `Ok(RemoteEngramPushOutcome::Declined { reason })`.
 pub(super) fn load_remote_engram_host_arena(
     library: &NativeLibrary,
     config: &NativeExpertServiceConfig,
     remote_engram: cuteafd_transport::worker_selection::RemoteEngramSelection,
     stream: &mut TcpStream,
 ) -> Result<RemoteEngramPushOutcome<cuteafd_ffi::thp_arena::ThpHostArena>> {
-    use cuteafd_core::remote_arena::EngramColumnMap;
-    use cuteafd_loader_placement::push_load::builder::EngramLayerSource;
-
     ensure!(
         remote_engram.push_host_arena,
         "load_remote_engram_host_arena called when push_host_arena is false"
     );
-    let prepared = (|| -> Result<_> {
-        let engram_catalog = cuteafd_loader_placement::read_official_v41_engram_catalog(&config.snapshot)
-            .context("read V4.1 Engram header inventory for Spark host-arena push")?;
-        let layers = EngramLayerSource::from_v41_catalog(&engram_catalog)
-            .context("extract V4.1 Engram layer sources for Spark host-arena push")?;
-        ensure!(
-            !layers.is_empty() && layers[0].encoding().row_bytes() == remote_engram.row_bytes as usize,
-            "Spark Engram checkpoint row width differs from coordinator selection ({} B)",
-            remote_engram.row_bytes
-        );
-        let column_map = EngramColumnMap::for_v41(remote_engram.row_bytes as usize, config.world)?;
-        Ok((layers, column_map))
-    })();
-    let (layers, column_map) = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            let cause = decline_before_offer(stream, error)?;
-            return Ok(RemoteEngramPushOutcome::Declined { reason: cause });
-        }
-    };
+    let (layers, column_map) =
+        prepare_remote_engram_sources(&config.snapshot, remote_engram, config.world)?;
     receive_remote_engram_host_arena_passes_with(
         library,
         &config.snapshot,
@@ -307,9 +371,8 @@ fn default_engram_load_threads() -> usize {
 /// Reads this Spark rank's assigned Remote Engram columns directly in parallel from the local/NFS
 /// checkpoint mount into a 2 MiB THP host arena (zero coordinator data-plane involvement).
 ///
-/// - Missing, unreadable, or truncated Engram shards fail closed (`Err`) naming the exact shard
-///   path BEFORE any 2 MiB THP allocation occurs (matching the expert loader's fail-closed
-///   contract).
+/// - Checkpoint family / row-width mismatches and missing, unreadable, or truncated Engram shards
+///   fail closed (`Err`) BEFORE any 2 MiB THP allocation occurs.
 /// - THP / headroom / `RLIMIT_MEMLOCK` allocation refusal returns
 ///   `Ok(RemoteEngramPushOutcome::Declined { reason })` with `0` bytes retained so
 ///   `ENGRAM_PLACEMENT=auto` can cleanly fall back to mapped-only local Engram while
@@ -318,23 +381,12 @@ pub(super) fn load_remote_engram_local_mount(
     config: &NativeExpertServiceConfig,
     remote_engram: cuteafd_transport::worker_selection::RemoteEngramSelection,
 ) -> Result<RemoteEngramPushOutcome<cuteafd_ffi::thp_arena::ThpHostArena>> {
-    use cuteafd_core::remote_arena::EngramColumnMap;
-    use cuteafd_loader_placement::push_load::builder::EngramLayerSource;
-
     ensure!(
         !remote_engram.push_host_arena,
         "load_remote_engram_local_mount called when push_host_arena is true"
     );
-    let engram_catalog = cuteafd_loader_placement::read_official_v41_engram_catalog(&config.snapshot)
-        .context("read V4.1 Engram header inventory for Spark local-mount load")?;
-    let layers = EngramLayerSource::from_v41_catalog(&engram_catalog)
-        .context("extract V4.1 Engram layer sources for Spark local-mount load")?;
-    ensure!(
-        !layers.is_empty() && layers[0].encoding().row_bytes() == remote_engram.row_bytes as usize,
-        "Spark Engram checkpoint row width differs from coordinator selection ({} B)",
-        remote_engram.row_bytes
-    );
-    let column_map = EngramColumnMap::for_v41(remote_engram.row_bytes as usize, config.world)?;
+    let (layers, column_map) =
+        prepare_remote_engram_sources(&config.snapshot, remote_engram, config.world)?;
     load_remote_engram_local_mount_with(
         &column_map,
         &layers,
@@ -593,7 +645,7 @@ pub fn receive_remote_engram_host_arena_passes_with<T>(
 
     let push_started = std::time::Instant::now();
     let pass_kind = push_plan.kind;
-    let encoding = push_plan.encoding;
+    let paired_widths = push_plan.paired_widths;
     let worker_threads = default_engram_load_threads();
     let pass_outcome = receive_host_arena_with_ring_and_finalize(
         library,
@@ -615,11 +667,14 @@ pub fn receive_remote_engram_host_arena_passes_with<T>(
             let mut backing = delivered.into_backing();
             let interleave_started = std::time::Instant::now();
             if let EngramPushPassKind::PairedBlocks { block_rows } = pass_kind {
+                let (weight_bytes, scale_bytes) = paired_widths
+                    .context("PairedBlocks push pass missing paired (weight_bytes, scale_bytes)")?;
                 interleave_rank_paired_blocks_parallel(
                     backing.as_mut_slice(),
                     column_map,
                     rank_id,
-                    encoding,
+                    weight_bytes,
+                    scale_bytes,
                     block_rows,
                     worker_threads,
                 )
@@ -901,4 +956,176 @@ fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
     push::drained(stream)?;
     tracing::info!(group, rank = rank_id, "whole Spark push group discarded before startup failure");
     Ok(None)
+}
+
+#[cfg(test)]
+mod engram_dispatch_tests {
+    use super::*;
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_transport::worker_selection::RemoteEngramSelection;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn test_service_config(snapshot: PathBuf, world: usize) -> NativeExpertServiceConfig {
+        NativeExpertServiceConfig {
+            attention: Default::default(),
+            library: PathBuf::from("/native.so"),
+            exl3_aot_dir: None,
+            exl3_schedule: Default::default(),
+            fitq_prefill: Default::default(),
+            fp8_package: None,
+            snapshot,
+            exlr8_manifest: None,
+            exlr8_prefill_activations: Default::default(),
+            rank: 0,
+            world,
+            model_admission: None,
+            selected_layers: None,
+            capacity: 16,
+            device_budget: 64 << 30,
+            max_frame_bytes: 64 << 20,
+            rdma_endpoints: 2,
+            declared_world: crate::shared::spark_topology::world(world).unwrap(),
+            native_spark_roles: super::super::NativeSparkRoles::None,
+            bf16_ingress: false,
+            ergo_replies: None,
+            encoder: None,
+            audio_encoder: None,
+        }
+    }
+
+    fn loopback_pair() -> Result<(TcpStream, TcpStream)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let client = TcpStream::connect(addr)?;
+        let (server, _) = listener.accept()?;
+        server.set_read_timeout(Some(Duration::from_millis(200)))?;
+        Ok((client, server))
+    }
+
+    #[test]
+    fn worker_engram_push_and_local_mount_reject_valid_width_paired_with_wrong_checkpoint_before_allocation()
+    -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+
+        // Official V4.1 FP8 checkpoint (264 B rows across 2 layers).
+        let v41_dir = tempfile::tempdir()?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(v41_dir.path());
+        let config = test_service_config(v41_dir.path().to_path_buf(), 4);
+
+        // Matching width 264 B prepares both V4.1 layers cleanly.
+        let (layers, column_map) = prepare_remote_engram_sources(
+            &config.snapshot,
+            RemoteEngramSelection {
+                row_bytes: 264,
+                push_host_arena: false,
+            },
+            config.world,
+        )?;
+        assert_eq!(layers.len(), 2);
+        assert!(layers.iter().all(|l| l.row_bytes() == 264));
+        assert_eq!(column_map.row_bytes(), 264);
+
+        // Every other valid protocol width paired with the 264 B V4.1 FP8 checkpoint MUST fail
+        // closed BEFORE allocation on BOTH `load_remote_engram_host_arena` and
+        // `load_remote_engram_local_mount`!
+        for mismatched_width in [100u32, 128, 144, 160, 320] {
+            let (mut worker_stream, mut peer_stream) = loopback_pair()?;
+            let push_err = load_remote_engram_host_arena(
+                &library,
+                &config,
+                RemoteEngramSelection {
+                    row_bytes: mismatched_width,
+                    push_host_arena: true,
+                },
+                &mut worker_stream,
+            )
+            .err()
+            .expect("host-arena push must fail closed on valid width != checkpoint width");
+            let push_msg = format!("{push_err:#}");
+            assert!(
+                push_msg.contains("row width (264 B) differs from coordinator selection")
+                    && push_msg.contains(&format!("({mismatched_width} B)")),
+                "push mismatch width={mismatched_width}: {push_msg}"
+            );
+            // Nothing was sent on the push stream (refused before offer & before allocation).
+            drop(worker_stream);
+            let mut buf = [0u8; 16];
+            assert_eq!(peer_stream.read(&mut buf)?, 0);
+
+            let local_err = load_remote_engram_local_mount(
+                &config,
+                RemoteEngramSelection {
+                    row_bytes: mismatched_width,
+                    push_host_arena: false,
+                },
+            )
+            .err()
+            .expect("local-mount load must fail closed on valid width != checkpoint width");
+            let local_msg = format!("{local_err:#}");
+            assert!(
+                local_msg.contains("row width (264 B) differs from coordinator selection")
+                    && local_msg.contains(&format!("({mismatched_width} B)")),
+                "local mismatch width={mismatched_width}: {local_msg}"
+            );
+        }
+
+        // Unimplemented or unknown families also fail closed cleanly on both paths before allocation.
+        for (label, cfg_json, expected_substr) in [
+            (
+                "unimplemented_qwen4_moe",
+                r#"{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}"#,
+                "not implemented for checkpoint family `qwen4_moe`",
+            ),
+            (
+                "unimplemented_hy4_flash",
+                r#"{"architectures":["HYV4FlashForConditionalGeneration"],"model_type":"hy_v4_flash"}"#,
+                "not implemented for checkpoint family `hy4_flash`",
+            ),
+            (
+                "unknown_family",
+                r#"{"architectures":["UnknownModelForCausalLM"],"model_type":"unknown_test"}"#,
+                "cannot determine checkpoint family",
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            std::fs::write(dir.path().join("config.json"), cfg_json)?;
+            let fam_cfg = test_service_config(dir.path().to_path_buf(), 4);
+
+            let (mut worker_stream, _) = loopback_pair()?;
+            let push_err = load_remote_engram_host_arena(
+                &library,
+                &fam_cfg,
+                RemoteEngramSelection {
+                    row_bytes: 128,
+                    push_host_arena: true,
+                },
+                &mut worker_stream,
+            )
+            .err()
+            .expect("host-arena push must fail closed on unimplemented/unknown family");
+            assert!(
+                format!("{push_err:#}").contains(expected_substr),
+                "{label} push: {push_err:#}"
+            );
+
+            let local_err = load_remote_engram_local_mount(
+                &fam_cfg,
+                RemoteEngramSelection {
+                    row_bytes: 128,
+                    push_host_arena: false,
+                },
+            )
+            .err()
+            .expect("local-mount load must fail closed on unimplemented/unknown family");
+            assert!(
+                format!("{local_err:#}").contains(expected_substr),
+                "{label} local: {local_err:#}"
+            );
+        }
+        Ok(())
+    }
 }

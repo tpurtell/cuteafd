@@ -356,8 +356,7 @@ impl WorkerSelection {
         if let Some(engram) = self.remote_engram {
             let row_bytes = engram.row_bytes as usize;
             ensure!(
-                row_bytes == cuteafd_core::remote_arena::ENGRAM_FP8_ROW_BYTES
-                    || row_bytes == cuteafd_core::remote_arena::ENGRAM_NVFP4_ROW_BYTES,
+                cuteafd_core::remote_arena::is_supported_engram_row_bytes(row_bytes),
                 "invalid Remote Engram row width {row_bytes} in worker selection"
             );
         }
@@ -4225,6 +4224,36 @@ mod tests {
 
             report.remote_engram = RemoteEngramAdmissionOutcome::NotRequested;
             assert!(validate_admission_response(&sel, 0, Some(&report)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remote_engram_worker_selection_accepts_all_six_supported_row_widths_and_rejects_others() -> Result<()> {
+        let base = admission_selection();
+        for row_bytes in [100u32, 128, 144, 160, 264, 320] {
+            for push_host_arena in [true, false] {
+                let sel = base.clone().with_remote_engram(RemoteEngramSelection {
+                    row_bytes,
+                    push_host_arena,
+                })?;
+                sel.validate_for(&base.identity)?;
+                assert_eq!(sel.remote_engram().unwrap().row_bytes, row_bytes);
+                assert_eq!(sel.remote_engram().unwrap().push_host_arena, push_host_arena);
+            }
+        }
+        for bad_width in [0u32, 64, 99, 101, 127, 129, 143, 145, 159, 161, 256, 263, 265, 319, 321, 512] {
+            let err = base
+                .clone()
+                .with_remote_engram(RemoteEngramSelection {
+                    row_bytes: bad_width,
+                    push_host_arena: true,
+                })
+                .expect_err("unsupported Remote Engram row width must fail closed");
+            assert!(
+                err.to_string().contains("invalid Remote Engram row width"),
+                "width {bad_width}: {err:#}"
+            );
         }
         Ok(())
     }

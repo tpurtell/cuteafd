@@ -378,6 +378,15 @@ impl SparkEngramServingSession<NativeRemoteArenaBackend> {
     }
 }
 
+/// Generic Spark RemoteArena reader factory accepting any N-layer slice of [`SpotCheckTable`]
+/// tables (DeepSeek V4.1, Qwen PLE, Hy4 Flash Engram; Item #954).
+pub type SparkTableReaderFactory<'a> = Box<
+    dyn FnOnce(
+            &[&dyn cuteafd_loader_io::SpotCheckTable],
+        ) -> Result<Vec<Arc<dyn cuteafd_loader_io::SparkTableReader>>>
+        + 'a,
+>;
+
 impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
     /// Runs coordinator RDMA setup before delegating to [`Self::attach_with_driver_outcome_with_rollback_timeout`].
     ///
@@ -629,16 +638,17 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
         self.native_ctx.clone()
     }
 
-    /// Builds the [`SparkEngramReaderFactory`] consumed by
-    /// `EngramPipeline::new_admitted_with_placement`.
-    ///
     /// Runs the mandatory 1,024-row per-column byte-exact spot-check + `drop_cached` over the
-    /// `REMOTE_READ`-only `ENGRAM_SERVING` MRs before attaching per-layer
-    /// [`RemoteEngramLayerReader`]s backed by registered `RowCache` MRs and per-lane scratch pools.
-    pub fn into_reader_factory(
+    /// `REMOTE_READ`-only `ENGRAM_SERVING` MRs and returns one attached
+    /// [`cuteafd_loader_io::SparkTableReader`] per layer backed by its registered `RowCache` MR
+    /// and a per-layer registered scratch pool of `(scratch_lanes x scratch_slot_bytes)`
+    /// (RFC #425 R2 §§ 4b-4c, Item #954).
+    pub fn attach_tables(
         self,
-        shape: EngramStagingShape,
-    ) -> SparkEngramReaderFactory<'static> {
+        tables: &[&dyn cuteafd_loader_io::SpotCheckTable],
+        scratch_lanes: usize,
+        scratch_slot_bytes: usize,
+    ) -> Result<Vec<Arc<dyn cuteafd_loader_io::SparkTableReader>>> {
         let Self {
             column_map,
             registrar,
@@ -650,87 +660,117 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
             telemetry_guard,
         } = self;
 
-        Box::new(move |tables: &[EngramTable; 2]| -> Result<[Arc<dyn SparkEngramReader>; 2]> {
-            let row_bytes = column_map.row_bytes();
-            // Step 1: Mandatory 1,024-row per-column byte-exact spot-check + `drop_cached`.
-            let mut readback = RegisteredHostBuffer::allocate_and_register_dyn(
-                ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN * row_bytes,
-                Arc::clone(&registrar),
+        ensure!(
+            tables.len() == column_map.num_layers(),
+            "Spark Remote Engram table count ({}) differs from column map layers ({})",
+            tables.len(),
+            column_map.num_layers()
+        );
+        let row_bytes = column_map.row_bytes();
+        // Step 1: Mandatory 1,024-row per-column byte-exact spot-check + `drop_cached`.
+        let mut readback = RegisteredHostBuffer::allocate_and_register_dyn(
+            ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN * row_bytes,
+            Arc::clone(&registrar),
+        )
+        .context("allocating registered readback buffer for Remote Engram spot-check")?;
+        {
+            let mut guards: Vec<std::sync::MutexGuard<'_, RemoteArenaEngine<B>>> = prefill_engines
+                .iter()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+                .collect();
+            let mut targets: Vec<SparkRankServingTarget<'_, B>> = guards
+                .iter_mut()
+                .zip(&serving_rkeys)
+                .map(|(guard, &serving_rkey)| SparkRankServingTarget {
+                    engine: &mut **guard,
+                    serving_rkey,
+                })
+                .collect();
+            let spot = spot_check_spark_engram(
+                tables,
+                &column_map,
+                &mut targets,
+                &mut readback,
+                DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
             )
-            .context("allocating registered readback buffer for Remote Engram spot-check")?;
-            {
-                let mut guards: Vec<std::sync::MutexGuard<'_, RemoteArenaEngine<B>>> =
-                    prefill_engines
-                        .iter()
-                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
-                        .collect();
-                let mut targets: Vec<SparkRankServingTarget<'_, B>> = guards
-                    .iter_mut()
-                    .zip(&serving_rkeys)
-                    .map(|(guard, &serving_rkey)| SparkRankServingTarget {
-                        engine: &mut **guard,
-                        serving_rkey,
-                    })
-                    .collect();
-                let spot = spot_check_spark_engram(
-                    &[&tables[0], &tables[1]],
-                    &column_map,
-                    &mut targets,
-                    &mut readback,
-                    DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
-                )
-                .context("Remote Engram 1,024-row per-column spot-check failed")?;
-                tracing::info!(
-                    columns_checked = spot.columns_checked,
-                    rows_checked = spot.rows_checked,
-                    bytes_checked = spot.bytes_checked,
-                    tables_dropped_cached = spot.tables_dropped_cached,
-                    "Remote Engram byte-exact spot-check passed and local page cache dropped"
-                );
-            }
-            drop(readback);
+            .context("Remote Engram 1,024-row per-column spot-check failed")?;
+            tracing::info!(
+                columns_checked = spot.columns_checked,
+                rows_checked = spot.rows_checked,
+                bytes_checked = spot.bytes_checked,
+                tables_dropped_cached = spot.tables_dropped_cached,
+                "Remote Engram byte-exact spot-check passed and local page cache dropped"
+            );
+        }
+        drop(readback);
 
-            // Step 2: Register each layer's strict 2 MiB THP RowCache landing MR and allocate its
-            // admitted per-lane Uncached scratch pool (`1 prefill + decode_lanes`).
-            let scratch_lanes = 1 + usize::from(shape.decode_lanes());
-            let scratch_slot_bytes = shape.uncached_scratch_per_layer_lane(row_bytes);
-            let mut readers: Vec<Arc<dyn SparkEngramReader>> = Vec::with_capacity(2);
-            for (layer, table) in tables.iter().enumerate() {
-                let cache_mr = Arc::new(
-                    RegisteredRowCacheMr::register_dyn(
-                        Arc::clone(table.cache()),
-                        Arc::clone(&registrar),
-                    )
-                    .with_context(|| {
-                        format!("registering Remote Engram RowCache MR for layer {layer}")
-                    })?,
-                );
-                let scratch_pool = RegisteredScratchPool::new_dyn(
-                    scratch_lanes,
-                    scratch_slot_bytes,
+        // Step 2: Register each layer's 2 MiB THP RowCache landing MR and allocate its admitted
+        // per-lane Uncached scratch pool (`1 prefill + decode_lanes`).
+        let mut readers: Vec<Arc<dyn cuteafd_loader_io::SparkTableReader>> =
+            Vec::with_capacity(tables.len());
+        for (layer, table) in tables.iter().enumerate() {
+            let cache_mr = Arc::new(
+                RegisteredRowCacheMr::register_dyn(
+                    Arc::clone(table.cache()),
                     Arc::clone(&registrar),
                 )
                 .with_context(|| {
-                    format!(
-                        "allocating Remote Engram scratch pool ({scratch_lanes} lanes x {scratch_slot_bytes} B) for layer {layer}"
-                    )
-                })?;
-                let reader = RemoteEngramLayerReader::new(
-                    layer,
-                    Arc::clone(&column_map),
-                    cache_mr,
-                    serving_rkeys.clone(),
-                    decode_engines.clone(),
-                    prefill_engines.clone(),
-                    scratch_pool,
-                    wait_timeout,
+                    format!("registering Remote Engram RowCache MR for layer {layer}")
+                })?,
+            );
+            let scratch_pool = RegisteredScratchPool::new_dyn(
+                scratch_lanes,
+                scratch_slot_bytes,
+                Arc::clone(&registrar),
+            )
+            .with_context(|| {
+                format!(
+                    "allocating Remote Engram scratch pool ({scratch_lanes} lanes x {scratch_slot_bytes} B) for layer {layer}"
                 )
-                .with_context(|| format!("building RemoteEngramLayerReader for layer {layer}"))?;
-                readers.push(Arc::new(TrackedSparkEngramReader {
-                    inner: reader as Arc<dyn SparkEngramReader>,
-                    _telemetry: Arc::clone(&telemetry_guard),
-                }));
-            }
+            })?;
+            let reader = RemoteEngramLayerReader::new(
+                layer,
+                Arc::clone(&column_map),
+                cache_mr,
+                serving_rkeys.clone(),
+                decode_engines.clone(),
+                prefill_engines.clone(),
+                scratch_pool,
+                wait_timeout,
+            )
+            .with_context(|| format!("building RemoteEngramLayerReader for layer {layer}"))?;
+            readers.push(Arc::new(TrackedSparkEngramReader {
+                inner: reader as Arc<dyn cuteafd_loader_io::SparkTableReader>,
+                _telemetry: Arc::clone(&telemetry_guard),
+            }));
+        }
+        Ok(readers)
+    }
+
+    /// Builds a generic N-layer [`SparkTableReaderFactory`] consuming `&[&dyn SpotCheckTable]`
+    /// with explicit `(scratch_lanes, scratch_slot_bytes)` per layer (Item #954).
+    pub fn into_table_reader_factory(
+        self,
+        scratch_lanes: usize,
+        scratch_slot_bytes: usize,
+    ) -> SparkTableReaderFactory<'static> {
+        Box::new(move |tables: &[&dyn cuteafd_loader_io::SpotCheckTable]| {
+            self.attach_tables(tables, scratch_lanes, scratch_slot_bytes)
+        })
+    }
+
+    /// Builds the 2-layer V4.1 [`SparkEngramReaderFactory`] consumed by
+    /// `EngramPipeline::new_admitted_with_placement`.
+    pub fn into_reader_factory(
+        self,
+        shape: EngramStagingShape,
+    ) -> SparkEngramReaderFactory<'static> {
+        let row_bytes = self.column_map.row_bytes();
+        let scratch_lanes = 1 + usize::from(shape.decode_lanes());
+        let scratch_slot_bytes = shape.uncached_scratch_per_layer_lane(row_bytes);
+        Box::new(move |tables: &[EngramTable; 2]| -> Result<[Arc<dyn SparkEngramReader>; 2]> {
+            let spot_tables: [&dyn cuteafd_loader_io::SpotCheckTable; 2] = [&tables[0], &tables[1]];
+            let readers = self.attach_tables(&spot_tables, scratch_lanes, scratch_slot_bytes)?;
             let [r0, r1]: [Arc<dyn SparkEngramReader>; 2] = readers
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("expected exactly 2 Engram layer readers"))?;

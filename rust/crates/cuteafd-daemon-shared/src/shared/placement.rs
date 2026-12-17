@@ -554,7 +554,7 @@ fn finish_engram_push_and_wait(
     let push_declined_reason = match drive_engram_push(&mut pending) {
         Ok(super::memory::push_engram::EngramHostPushOutcome::Committed(report)) => {
             tracing::info!(
-                encoding = ?report.encoding,
+                row_bytes = report.row_bytes,
                 interleaved = report.interleaved,
                 pass_kind = ?report.pass_kind,
                 total_bytes = report.total_bytes,

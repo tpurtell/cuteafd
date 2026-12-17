@@ -18,7 +18,7 @@ use cuteafd_loader_placement::{push_load::builder::EngramHostPushPlan, push_load
 #[cfg(any(test, feature = "test-support"))]
 use cuteafd_loader_placement::push_load::builder::select_engram_load_route_with;
 use cuteafd_loader_placement::{push_load::PushClient, push_load::PushGroup, push_load::proto::RankSpec};
-use cuteafd_loader_placement::{EngramEncoding, OfficialV41Catalog};
+use cuteafd_loader_placement::OfficialV41Catalog;
 use cuteafd_transport::worker_selection::push::Offer;
 use std::path::Path;
 #[cfg(any(test, feature = "test-support"))]
@@ -43,10 +43,21 @@ impl EngramLoadCoordinatorPlan {
         let layers = EngramLayerSource::from_v41_catalog(catalog)
             .context("extract V4.1 Engram layer sources for Spark load")?;
         ensure!(!layers.is_empty(), "V4.1 checkpoint has zero Engram layers");
-        let column_map = EngramColumnMap::for_v41(layers[0].encoding().row_bytes(), world)?;
-        let route = select_engram_load_route(snapshot, &layers)
-            .context("select V4.1 Remote Engram load route")?;
-        Self::from_route(route, column_map, &layers)
+        let column_map = EngramColumnMap::for_v41(layers[0].row_bytes(), world)?;
+        Self::for_layers(snapshot, column_map, &layers)
+    }
+
+    /// Plans Remote Engram / PLE loading for arbitrary validated `(column_map, layers)` across
+    /// `column_map.num_ranks()` Spark ranks using live SparkNest namespace and shard xattr
+    /// discovery (Item #954).
+    pub fn for_layers(
+        snapshot: &Path,
+        column_map: EngramColumnMap,
+        layers: &[EngramLayerSource],
+    ) -> Result<Self> {
+        let route = select_engram_load_route(snapshot, layers)
+            .context("select Remote Engram load route")?;
+        Self::from_route(route, column_map, layers)
     }
 
     /// Injectable variant for deterministic CPU tests with synthetic namespaces and column maps.
@@ -104,7 +115,7 @@ impl EngramLoadCoordinatorPlan {
 /// Summary of a completed single-pass SparkNest host-arena push across all Spark ranks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngramHostPushReport {
-    pub encoding: EngramEncoding,
+    pub row_bytes: usize,
     pub interleaved: bool,
     pub pass_kind: EngramPushPassKind,
     pub total_bytes: u64,
@@ -211,7 +222,7 @@ pub fn drive_spark_host_push_outcome(
                 "Remote Engram SparkNest host-arena push committed"
             );
             Ok(EngramHostPushOutcome::Committed(EngramHostPushReport {
-                encoding: plan.encoding,
+                row_bytes: plan.row_bytes,
                 interleaved: plan.interleaved,
                 pass_kind: plan.kind,
                 total_bytes,
@@ -268,6 +279,7 @@ pub fn drive_spark_host_push(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_loader_placement::EngramEncoding;
     use crate::shared::experts::service::push::{
         PublishedRemoteEngramArena, RemoteEngramPushOutcome, load_remote_engram_local_mount_with,
         receive_remote_engram_host_arena_passes,

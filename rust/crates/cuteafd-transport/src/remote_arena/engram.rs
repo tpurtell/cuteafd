@@ -17,9 +17,13 @@ use cuteafd_core::remote_arena::{
     EngramColumnMap, RemoteArenaContractError, ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN,
 };
 use cuteafd_ffi::remote_arena::{RemoteArenaAccess, RemoteArenaOpcode};
-use cuteafd_loader_io::{formats::mapped_table::row_cache::DmaHold, formats::mapped_table::row_cache::RowCache};
+use cuteafd_loader_io::formats::mapped_table::remote::{
+    SparkTableRead, SparkTableReader, SpotCheckTable,
+};
 use cuteafd_loader_io::formats::mapped_table::ReadPriority;
-use cuteafd_loader_placement::{EngramTable, SparkEngramRead, SparkEngramReader};
+use cuteafd_loader_io::{
+    formats::mapped_table::row_cache::DmaHold, formats::mapped_table::row_cache::RowCache,
+};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -447,9 +451,9 @@ pub struct EngramSpotCheckReport {
 
 /// Executes the post-fill **1,024-row per-column byte-exact spot-check** over the re-registered
 /// `REMOTE_READ`-only `ENGRAM_SERVING` MRs, failing closed on ANY single-byte mismatch, and calls
-/// `EngramTable::drop_cached()` (`mapped_table.rs`) once every column passes (RFC #425 R2 §4b).
+/// [`SpotCheckTable::drop_cached`] once every column passes (RFC #425 R2 §4b, Item #954).
 pub fn spot_check_spark_engram<B: RemoteArenaBackend>(
-    tables: &[&EngramTable],
+    tables: &[&dyn SpotCheckTable],
     column_map: &EngramColumnMap,
     ranks: &mut [SparkRankServingTarget<'_, B>],
     readback: &mut RegisteredHostBuffer,
@@ -470,6 +474,14 @@ pub fn spot_check_spark_engram<B: RemoteArenaBackend>(
         )));
     }
     let row_bytes = column_map.row_bytes();
+    for (layer, table) in tables.iter().enumerate() {
+        if table.row_width() != row_bytes {
+            return Err(EngramRemoteError::InvalidArgument(format!(
+                "layer {layer} table row width {} differs from column map row width {row_bytes}",
+                table.row_width()
+            )));
+        }
+    }
     if readback.len() < row_bytes {
         return Err(EngramRemoteError::InvalidArgument(format!(
             "spot-check readback buffer {} B smaller than one Engram row ({row_bytes} B)",
@@ -837,7 +849,7 @@ impl<B: RemoteArenaBackend + 'static> Drop for ActiveRemoteEngramRead<B> {
     }
 }
 
-impl<B: RemoteArenaBackend + 'static> SparkEngramRead for ActiveRemoteEngramRead<B> {
+impl<B: RemoteArenaBackend + 'static> SparkTableRead for ActiveRemoteEngramRead<B> {
     fn poll(&mut self) -> anyhow::Result<bool> {
         let mut idx = 0usize;
         while idx < self.pending.len() {
@@ -917,7 +929,7 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramRead for ActiveRemoteEngramRead
     }
 }
 
-impl<B: RemoteArenaBackend + 'static> SparkEngramReader for RemoteEngramLayerReader<B> {
+impl<B: RemoteArenaBackend + 'static> SparkTableReader for RemoteEngramLayerReader<B> {
     fn start_read(
         &self,
         cached_rows: &[u64],
@@ -925,7 +937,7 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramReader for RemoteEngramLayerRea
         hold: Option<DmaHold>,
         uncached_rows: &[u64],
         priority: ReadPriority,
-    ) -> anyhow::Result<Box<dyn SparkEngramRead>> {
+    ) -> anyhow::Result<Box<dyn SparkTableRead>> {
         if !self.is_active() {
             anyhow::bail!("Remote Engram reader is permanently terminal after arena failure");
         }
@@ -1062,6 +1074,7 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramReader for RemoteEngramLayerRea
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_loader_placement::{EngramTable, SparkEngramReader};
     use crate::remote_arena::engine::{EngineConfig, FailureSink};
     use crate::remote_arena::error::BackendPostError;
     use crate::remote_arena::lifecycle::{resolve_cluster_two_phase, CommittedRemoteArena, StagedRemoteArena};
@@ -1779,7 +1792,7 @@ Committed_AS:     1000000 kB\n"
                 })
                 .collect();
             let spot = spot_check_spark_engram(
-                &[&tables[0], &tables[1]],
+                &[&tables[0] as &dyn SpotCheckTable, &tables[1] as &dyn SpotCheckTable],
                 &column_map,
                 &mut serving_targets,
                 &mut readback,
@@ -1953,8 +1966,14 @@ Committed_AS:     1000000 kB\n"
                 .collect();
             let result = catch_unwind(AssertUnwindSafe(|| {
                 spot_check_spark_engram(
-                    &[&fixture.tables[0], &fixture.tables[1]], map, &mut ranks,
-                    &mut readback, Duration::ZERO,
+                    &[
+                        &fixture.tables[0] as &dyn SpotCheckTable,
+                        &fixture.tables[1] as &dyn SpotCheckTable,
+                    ],
+                    map,
+                    &mut ranks,
+                    &mut readback,
+                    Duration::ZERO,
                 )
             }));
             match fault {
@@ -2027,7 +2046,7 @@ Committed_AS:     1000000 kB\n"
             })
             .collect();
         let err = spot_check_spark_engram(
-            &[&tables[0], &tables[1]],
+            &[&tables[0] as &dyn SpotCheckTable, &tables[1] as &dyn SpotCheckTable],
             &column_map,
             &mut serving_targets,
             &mut readback,

@@ -59,6 +59,17 @@ type Pipeline = TablePipeline<RowSlot, RowJob>;
 type Ticket = GatherTicket<RowSlot, RowJob, anyhow::Error>;
 pub struct PendingRows { ticket: Option<Ticket>, job: RowJob, pipeline: Arc<Pipeline>, bytes: usize, decode: bool }
 
+/// Optional Spark RemoteArena configuration for [`MappedTableDevice::new_with_spark`].
+pub struct MappedTableSparkOptions<'b> {
+    /// Memory-ledger tag for the opt-in 2 MiB THP `RowCache` backing.
+    pub cache_tag: cuteafd_ffi::memory_ledger::Tag,
+    /// Factory invoked AFTER installing the THP `RowCache` on `TokenTable` so the Spark reader
+    /// registers and targets `token_table.cache()` directly (`Arc::ptr_eq`).
+    pub reader_factory: Box<
+        dyn FnOnce(&TokenTable) -> Result<Arc<dyn cuteafd_loader_io::SparkTableReader>> + 'b,
+    >,
+}
+
 struct Destination { pointer: usize, consumed: *mut c_void, recorded: bool }
 pub struct MappedTableDevice<'a> {
     library: &'a NativeLibrary,
@@ -77,6 +88,7 @@ pub struct MappedTableDevice<'a> {
     active_destination: Cell<usize>,
     upload: Stream<'a>,
     landed: *mut c_void,
+    warm: Option<cuteafd_loader_io::formats::mapped_warm::TableWarm>,
 }
 impl<'a> MappedTableDevice<'a> {
     /// `prefill_rows`/`decode_rows` are table rows per staged prefill unit and
@@ -84,12 +96,34 @@ impl<'a> MappedTableDevice<'a> {
     /// table rows per token size the row cache.
     pub fn new(library: &'a NativeLibrary, name: &'static str, table: MappedTable,
         prefill_rows: usize, prefill_slots: usize, decode_rows: usize, rows_per_token: usize) -> Result<Self> {
+        Self::new_with_spark(library, name, table, prefill_rows, prefill_slots, decode_rows, rows_per_token, None)
+    }
+
+    /// Variant of [`Self::new`] accepting optional Spark RemoteArena THP `RowCache` backing and
+    /// reader attachment (Item #954). When `spark` is `Some`, the THP `RowCache` is installed and
+    /// the Spark reader is attached BEFORE constructing [`TokenTableLookahead`] so look-ahead
+    /// observes `Placement::Spark`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_spark(
+        library: &'a NativeLibrary,
+        name: &'static str,
+        table: MappedTable,
+        prefill_rows: usize,
+        prefill_slots: usize,
+        decode_rows: usize,
+        rows_per_token: usize,
+        spark: Option<MappedTableSparkOptions<'_>>,
+    ) -> Result<Self> {
         table.prepare_reads();
         let _scope = cuteafd_ffi::memory_ledger::scope("mapped-table");
         let staging = cuteafd_loader_io::formats::mapped_table::MappedStaging::new(prefill_rows, prefill_slots, decode_rows, table.row_bytes())?;
         let shares = TokenTable::shares(prefill_rows / rows_per_token.max(1), prefill_slots,
             decode_rows / rows_per_token.max(1), rows_per_token);
-        let cache_bytes = TokenTable::cache_bytes(table.row_bytes(), shares);
+        let cache_bytes = if spark.is_some() {
+            TokenTable::cache_bytes_thp(table.row_bytes(), shares)
+        } else {
+            TokenTable::cache_bytes(table.row_bytes(), shares)
+        };
         // This existing shared preflight includes the mapped pipeline's
         // host-only cache/workers. During the explicit load diagnostic
         // also enforce its named live host reserve before constructing it.
@@ -104,7 +138,15 @@ impl<'a> MappedTableDevice<'a> {
         let device = library.cuda_get_device()?;
         table.name_stats(name);
         let logged = Cell::new(table.stats().snapshot());
-        let table = TokenTable::new(table, shares, rows_per_token)?;
+        let table = match spark {
+            Some(opts) => {
+                let table = TokenTable::new_with_thp(table, shares, rows_per_token, opts.cache_tag)?;
+                let reader = (opts.reader_factory)(&table)?;
+                table.attach_spark_reader(reader)?;
+                table
+            }
+            None => TokenTable::new(table, shares, rows_per_token)?,
+        };
         let pipeline = |rows: usize, slots: usize, suffix: &str, priority: ReadPriority| -> Result<Arc<Pipeline>> {
             let table = Arc::clone(&table);
             let storage = (0..slots).map(|_| Ok(RowSlot { bytes: library.pinned_bytes(rows * table.row_bytes(), Tag::staging("shared/mapped-table-rows"))? }))
@@ -124,9 +166,35 @@ impl<'a> MappedTableDevice<'a> {
             cache_bytes,
             destinations: RefCell::new(Vec::new()), active_destination: Cell::new(0),
             upload: Stream::new(Device { library, id: device })?,
-            landed: library.cuda_event_create_ordering()? })
+            landed: library.cuda_event_create_ordering()?,
+            warm: None })
     }
     pub fn host_workspace_bytes(&self) -> usize { self.host_workspace_bytes }
+    pub fn token_table(&self) -> &Arc<TokenTable> { self.lookahead.table() }
+    pub fn is_spark_backed(&self) -> bool { self.lookahead.table().is_spark_backed() }
+    /// Drains any attached Spark RemoteArena reader via `#408` `fail_and_drain` on terminal
+    /// scheduler shutdown. Idempotent when already drained or when local.
+    pub fn fail_and_drain_spark_reader(&self, reason: &str) {
+        self.lookahead.table().fail_and_drain_spark_reader(reason);
+    }
+    /// Starts an opt-in background Linux page-cache warm (`ENGRAM_WARM=on`) once `ready` holds.
+    /// Fails closed if the table is Spark-backed (`ENGRAM_PLACEMENT=spark` conflict) or already
+    /// warming; dropping this `MappedTableDevice` cancels the warmer cleanly.
+    pub fn start_warm(&mut self, readers: usize, ready: impl Fn() -> bool + Send + 'static) -> Result<()> {
+        ensure!(
+            !self.is_spark_backed(),
+            "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
+        );
+        ensure!(self.warm.is_none(), "mapped table warm already started");
+        self.warm = Some(cuteafd_loader_io::formats::mapped_warm::TableWarm::start(
+            self.name,
+            Arc::clone(self.lookahead.table()),
+            |table| vec![table.table()],
+            readers,
+            ready,
+        )?);
+        Ok(())
+    }
     /// Diagnostic raw retained extents; neither the mapped file payload nor
     /// Vec/mmap reservation implies physical commitment. Worker metadata stays
     /// unknown. Do not alter the existing host admission or formula envelope.

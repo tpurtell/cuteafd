@@ -34,7 +34,10 @@ mod affinity;
 pub mod row_cache;
 pub mod lookahead;
 pub mod placement;
+pub mod remote;
 pub mod token_table;
+
+pub use remote::{SparkTableRead, SparkTableReader, SpotCheckTable};
 
 /// How a gather may use the shared read reactor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

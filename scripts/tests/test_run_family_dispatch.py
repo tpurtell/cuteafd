@@ -5454,3 +5454,159 @@ def test_spark_ring_profile_rejects_unsupported_qwen_format(tmp_path):
     assert result.returncode == 2, result.stderr
     assert "require a Qwen4 MoE EXL3 checkpoint" in result.stderr
     assert "cuteafd plan" not in result.stderr and "docker run -d" not in result.stderr
+
+
+def test_release_deployment_spark_roles_handles_engram_table_only_and_hybrid(tmp_path):
+    """Item #954 PR 1: family-keys.sh recognizes SparkRankRoles.engram cleanly."""
+    source = (ROOT / "scripts/lib/family-keys.sh").read_text()
+    fns = []
+    for name in (
+        "release_deployment_spark_roles",
+        "release_spark_role_has_experts",
+        "release_spark_role_has_engram",
+        "release_spark_role_has_transport_worker",
+        "release_spark_role_ready_marker",
+        "release_spark_role_budget",
+    ):
+        match = re.search(rf"^{name}\(\) \{{\n.*?^\}}$", source, re.MULTILINE | re.DOTALL)
+        assert match, f"missing function {name}"
+        fns.append(match.group())
+
+    def run_check(deployment: dict, inventory: int) -> subprocess.CompletedProcess[str]:
+        plan_path = tmp_path / "deployment.json"
+        plan_path.write_text(json.dumps(deployment))
+        script = "\n".join(fns) + r'''
+release_die() { printf '%s\n' "$*" >&2; exit 1; }
+get() {
+  local idx="${1#SPARK_}"
+  idx="${idx%%_*}"
+  case "$1" in
+    SPARK_*_HOST) printf 'spark%s' "$idx" ;;
+    SPARK_*_LANE_A) printf '10.0.0.%s' "$((10 + idx))" ;;
+    *) ;;
+  esac
+}
+plan="$(cat "$1")"
+release_deployment_spark_roles "$plan" "$2"
+printf 'expert_world=%s engram_world=%s transport_world=%s\n' "$spark_expert_world" "$spark_engram_world" "$spark_transport_world"
+printf 'workers=%s\n' "${spark_worker_ranks[*]-}"
+printf 'experts=%s\n' "${spark_expert_ranks[*]-}"
+printf 'engram=%s\n' "${spark_engram_ranks[*]-}"
+for r in ${spark_worker_ranks[@]+"${spark_worker_ranks[@]}"}; do
+  printf 'rank%s_marker=%s\n' "$r" "$(release_spark_role_ready_marker "$plan" "$r")"
+done
+'''
+        return subprocess.run(
+            ["bash", "-euc", script, "engram-roles-test", str(plan_path), str(inventory)],
+            capture_output=True, text=True,
+        )
+
+    def devices(count: int) -> dict:
+        return {"devices": [{"kind": "spark", "index": i, "worker_budget_bytes": 64 << 30} for i in range(count)]}
+
+    # 1. Table-only Spark topology: experts=false, engram=true, spark_expert_world=0.
+    table_only = {
+        "spark_ranks": 2,
+        "spark_expert_world": 0,
+        "spark_roles": [
+            {"rank": 0, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
+            {"rank": 1, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
+        ],
+        "memory_layout": devices(2),
+    }
+    res = run_check(table_only, 2)
+    assert res.returncode == 0, res.stderr
+    assert "expert_world=0 engram_world=2 transport_world=2" in res.stdout
+    assert "workers=0 1" in res.stdout
+    assert "experts=\n" in res.stdout
+    assert "engram=0 1" in res.stdout
+    assert "rank0_marker=worker bootstrap ready" in res.stdout
+    assert "rank1_marker=worker bootstrap ready" in res.stdout
+
+    # 2. Hybrid topology: experts=true, engram=true across 2 ranks.
+    hybrid = {
+        "spark_ranks": 2,
+        "spark_expert_world": 2,
+        "spark_roles": [
+            {"rank": 0, "experts": True, "engram": True, "layers": [1], "encoder": None, "audio_encoder": None, "drafter": None},
+            {"rank": 1, "experts": True, "engram": True, "layers": [1], "encoder": None, "audio_encoder": None, "drafter": None},
+        ],
+        "memory_layout": devices(2),
+    }
+    res = run_check(hybrid, 2)
+    assert res.returncode == 0, res.stderr
+    assert "expert_world=2 engram_world=2 transport_world=2" in res.stdout
+    assert "experts=0 1" in res.stdout
+    assert "engram=0 1" in res.stdout
+
+    # 3. Backwards compatibility: legacy JSON omitting `engram` key still passes.
+    legacy = {
+        "spark_ranks": 2,
+        "spark_expert_world": 2,
+        "spark_roles": [
+            {"rank": 0, "experts": True, "layers": [1], "encoder": None, "audio_encoder": None, "drafter": None},
+            {"rank": 1, "experts": True, "layers": [1], "encoder": None, "audio_encoder": None, "drafter": None},
+        ],
+        "memory_layout": devices(2),
+    }
+    res = run_check(legacy, 2)
+    assert res.returncode == 0, res.stderr
+    assert "expert_world=2 engram_world=0 transport_world=2" in res.stdout
+
+    # 4. Inconsistent hybrid (experts=2, engram=1) and non-contiguous engram rank fail closed.
+    bad_hybrid = {
+        "spark_ranks": 2,
+        "spark_expert_world": 2,
+        "spark_roles": [
+            {"rank": 0, "experts": True, "engram": True, "layers": [1], "encoder": None, "audio_encoder": None, "drafter": None},
+            {"rank": 1, "experts": True, "engram": False, "layers": [1], "encoder": None, "audio_encoder": None, "drafter": None},
+        ],
+        "memory_layout": devices(2),
+    }
+    assert run_check(bad_hybrid, 2).returncode != 0
+
+    bad_noncontig = {
+        "spark_ranks": 1,
+        "spark_expert_world": 0,
+        "spark_roles": [
+            {"rank": 1, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
+        ],
+        "memory_layout": devices(2),
+    }
+    assert run_check(bad_noncontig, 2).returncode != 0
+
+
+def test_run_family_launches_table_only_engram_workers_and_emits_engram_peers(tmp_path):
+    """Item #954 PR 1: table-only .engram ranks start expertd-native and pass --engram-peers without --peers."""
+    engram_plan = {
+        "spark_ranks": 2,
+        "spark_expert_world": 0,
+        "peers": [],
+        "spark_roles": [
+            {"rank": 0, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
+            {"rank": 1, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
+        ],
+    }
+    result = _family_launch_result(
+        tmp_path,
+        _qwen4_moe_config(),
+        "Qwen/Qwen4-35B-A3B-FP8",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\n",
+        encoder_plan=engram_plan,
+        extra_env={"STUB_WORKER_READY": "worker bootstrap ready"},
+    )
+    assert result.returncode == 0, result.stderr
+    worker_lines = [line for line in result.stderr.splitlines() if "expertd-native --snapshot" in line]
+    assert len(worker_lines) == 2, result.stderr
+    for rank, line in enumerate(worker_lines):
+        assert f"--rank {rank} --world 2 " in line, line
+        assert "--listen 0.0.0.0:" in line, line
+        assert "--encoder-only" not in line, line
+    coord = _coordinator_launches(result.stderr)
+    assert len(coord) == 1, result.stderr
+    cmd = coord[0]
+    assert "--local-experts" in cmd, cmd
+    assert "--peers" not in cmd, cmd
+    assert "--engram-peers" in cmd, cmd
+    engram_peers = cmd[cmd.index("--engram-peers") + 1].split(",")
+    assert len(engram_peers) == 2, engram_peers

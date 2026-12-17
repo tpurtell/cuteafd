@@ -550,7 +550,8 @@ mod tests {
                     backing.as_mut_slice(),
                     &map,
                     rank,
-                    encoding,
+                    encoding.weight_bytes(),
+                    encoding.scale_bytes(),
                     block_rows,
                     4,
                 )?;
@@ -714,9 +715,9 @@ Committed_AS:    10000000 kB\n"
             .map(|i| ((i * 23 + 7) % 251) as u8)
             .collect();
         std::fs::write(&path, &payload)?;
-        let sources = vec![EngramLayerSource::Interleaved {
-            encoding: EngramEncoding::Fp8,
-            rows: vec![TablePart {
+        let sources = vec![EngramLayerSource::SinglePlane {
+            row_bytes: ENGRAM_FP8_ROW_BYTES,
+            parts: vec![TablePart {
                 path,
                 offset: 0,
                 rows: 4,

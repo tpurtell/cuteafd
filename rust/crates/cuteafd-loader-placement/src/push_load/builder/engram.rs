@@ -56,45 +56,83 @@ const ENGRAM_LOCAL_INTERLEAVED_READ_BYTES: usize = 8 * 1024 * 1024;
 /// interleave, `<= 66 MiB` mount).
 pub const ENGRAM_MAX_LOAD_THREADS: usize = 16;
 
-/// Checkpoint source layout for one Engram layer (`layer 1` or `layer 14`).
+/// Checkpoint source layout for one per-token Engram / PLE layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EngramLayerSource {
-    /// Separate weight and scale tables packed into interleaved `[weight|scale]` rows.
+pub enum EngramRowSource {
+    /// Separate weight and scale planes packed into interleaved `[weight|scale]` rows
+    /// (e.g. DeepSeek V4.1 OG FP8 `256+8=264 B` and NVFP4 `128+16=144 B`).
     Paired {
-        encoding: EngramEncoding,
+        weight_bytes: usize,
+        scale_bytes: usize,
         weights: Vec<TablePart>,
         scales: Vec<TablePart>,
     },
-    /// Pre-interleaved `[weight|scale]` rows (`strided_*` checkpoint).
-    Interleaved {
-        encoding: EngramEncoding,
-        rows: Vec<TablePart>,
+    /// Single-plane contiguous rows already stored in final wire/arena row layout
+    /// (e.g. DeepSeek V4.1 strided FP8 `264 B`, Hy4 Flash FP8 `100 B`,
+    /// Qwen4 MoE FP8 `128 B`, Qwen4 Flash Next FP8 `160 B` / BF16 `320 B`).
+    SinglePlane {
+        row_bytes: usize,
+        parts: Vec<TablePart>,
     },
 }
 
-impl EngramLayerSource {
-    pub fn encoding(&self) -> EngramEncoding {
+/// Backwards-compatible alias for [`EngramRowSource`].
+pub type EngramLayerSource = EngramRowSource;
+
+impl EngramRowSource {
+    /// Total bytes per packed row stored in the Spark RemoteArena.
+    pub fn row_bytes(&self) -> usize {
         match self {
-            Self::Paired { encoding, .. } | Self::Interleaved { encoding, .. } => *encoding,
+            Self::Paired {
+                weight_bytes,
+                scale_bytes,
+                ..
+            } => weight_bytes.saturating_add(*scale_bytes),
+            Self::SinglePlane { row_bytes, .. } => *row_bytes,
         }
     }
 
+    /// `(weight_bytes, scale_bytes)` for paired sources, or `None` for single-plane sources.
+    pub fn paired_widths(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Paired {
+                weight_bytes,
+                scale_bytes,
+                ..
+            } => Some((*weight_bytes, *scale_bytes)),
+            Self::SinglePlane { .. } => None,
+        }
+    }
+
+    pub fn is_single_plane(&self) -> bool {
+        matches!(self, Self::SinglePlane { .. })
+    }
+
     pub fn is_interleaved(&self) -> bool {
-        matches!(self, Self::Interleaved { .. })
+        self.is_single_plane()
     }
 
     /// Derives source part descriptors from an already-opened [`EngramTable`].
     pub fn from_engram_table(table: &EngramTable) -> Self {
         match table.scales() {
-            None => Self::Interleaved {
-                encoding: table.encoding(),
-                rows: table.weights().parts().to_vec(),
+            None => Self::SinglePlane {
+                row_bytes: table.row_width(),
+                parts: table.weights().parts().to_vec(),
             },
             Some(scales) => Self::Paired {
-                encoding: table.encoding(),
+                weight_bytes: table.weights().row_bytes(),
+                scale_bytes: scales.row_bytes(),
                 weights: table.weights().parts().to_vec(),
                 scales: scales.parts().to_vec(),
             },
+        }
+    }
+
+    /// Derives a single-plane source from an already-opened [`cuteafd_loader_io::MappedTable`].
+    pub fn from_mapped_table(table: &cuteafd_loader_io::MappedTable) -> Self {
+        Self::SinglePlane {
+            row_bytes: table.row_bytes(),
+            parts: table.parts().to_vec(),
         }
     }
 
@@ -126,9 +164,9 @@ impl EngramLayerSource {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                sources.push(Self::Interleaved {
-                    encoding: EngramEncoding::Fp8,
-                    rows: parts,
+                sources.push(Self::SinglePlane {
+                    row_bytes: EngramEncoding::Fp8.row_bytes(),
+                    parts,
                 });
             } else {
                 let w_tensor = catalog.tensor(&format!("layers.{layer}.engram.embed.weight"))?;
@@ -151,7 +189,8 @@ impl EngramLayerSource {
                     return Err(invalid("Engram tensor byte length differs from rows * width"));
                 }
                 sources.push(Self::Paired {
-                    encoding,
+                    weight_bytes: encoding.weight_bytes(),
+                    scale_bytes: encoding.scale_bytes(),
                     weights: vec![TablePart {
                         path: catalog.snapshot().join(&w_tensor.shard),
                         offset: w_tensor.metadata.byte_offset,
@@ -170,7 +209,7 @@ impl EngramLayerSource {
 
     pub fn total_rows(&self) -> Result<u64> {
         match self {
-            Self::Interleaved { rows, .. } => sum_part_rows(rows),
+            Self::SinglePlane { parts, .. } => sum_part_rows(parts),
             Self::Paired {
                 weights, scales, ..
             } => {
@@ -189,7 +228,7 @@ impl EngramLayerSource {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
         let slices: [&[TablePart]; 2] = match self {
-            Self::Interleaved { rows, .. } => [rows.as_slice(), &[]],
+            Self::SinglePlane { parts, .. } => [parts.as_slice(), &[]],
             Self::Paired { weights, scales, .. } => [weights.as_slice(), scales.as_slice()],
         };
         for parts in slices {
@@ -232,7 +271,8 @@ pub enum EngramPushPassKind {
 /// Complete single-pass SparkNest host-arena push plan for Remote Engram across all Spark ranks.
 #[derive(Debug)]
 pub struct EngramHostPushPlan {
-    pub encoding: EngramEncoding,
+    pub row_bytes: usize,
+    pub paired_widths: Option<(usize, usize)>,
     pub interleaved: bool,
     pub per_rank_arena_bytes: u64,
     pub kind: EngramPushPassKind,
@@ -447,10 +487,34 @@ impl Builder {
     }
 }
 
+fn validate_layer_layout(layer: &EngramLayerSource) -> Result<(usize, Option<(usize, usize)>)> {
+    match layer {
+        EngramLayerSource::SinglePlane { row_bytes, .. } => {
+            if *row_bytes == 0 {
+                return Err(invalid("Engram single-plane row_bytes must be positive"));
+            }
+            Ok((*row_bytes, None))
+        }
+        EngramLayerSource::Paired {
+            weight_bytes,
+            scale_bytes,
+            ..
+        } => {
+            if *weight_bytes == 0 || *scale_bytes == 0 {
+                return Err(invalid("Engram paired weight_bytes and scale_bytes must be positive"));
+            }
+            let row_bytes = weight_bytes
+                .checked_add(*scale_bytes)
+                .ok_or_else(|| invalid("Engram paired row width overflow"))?;
+            Ok((row_bytes, Some((*weight_bytes, *scale_bytes))))
+        }
+    }
+}
+
 fn validate_engram_sources_against_map(
     column_map: &EngramColumnMap,
     layers: &[EngramLayerSource],
-) -> Result<(EngramEncoding, bool)> {
+) -> Result<(usize, Option<(usize, usize)>)> {
     if layers.len() != column_map.num_layers() {
         return Err(BuildError::Layout(format!(
             "Engram source layer count {} differs from column map layer count {}",
@@ -458,25 +522,18 @@ fn validate_engram_sources_against_map(
             column_map.num_layers()
         )));
     }
-    let encoding = layers[0].encoding();
-    let interleaved = layers[0].is_interleaved();
-    let row_bytes = encoding.row_bytes();
+    let (row_bytes, paired_widths) = validate_layer_layout(&layers[0])?;
     if row_bytes != column_map.row_bytes() {
         return Err(BuildError::Layout(format!(
-            "Engram encoding {encoding:?} row width {row_bytes} differs from column map row_bytes {}",
+            "Engram row width {row_bytes} differs from column map row_bytes {}",
             column_map.row_bytes()
         )));
     }
     for (layer_idx, layer) in layers.iter().enumerate() {
-        if layer.encoding() != encoding {
+        let (layer_row_bytes, layer_paired) = validate_layer_layout(layer)?;
+        if layer_row_bytes != row_bytes || layer_paired != paired_widths {
             return Err(BuildError::Layout(format!(
-                "Engram layer {layer_idx} encoding {:?} differs from layer 0 encoding {encoding:?}",
-                layer.encoding()
-            )));
-        }
-        if layer.is_interleaved() != interleaved {
-            return Err(BuildError::Layout(format!(
-                "Engram layer {layer_idx} mixes interleaved and paired source layouts"
+                "Engram layer {layer_idx} layout (row_bytes={layer_row_bytes}, paired={layer_paired:?}) differs from layer 0 (row_bytes={row_bytes}, paired={paired_widths:?})"
             )));
         }
         let expected_rows = column_map
@@ -489,7 +546,7 @@ fn validate_engram_sources_against_map(
             )));
         }
     }
-    Ok((encoding, interleaved))
+    Ok((row_bytes, paired_widths))
 }
 
 /// Builds a checked single-pass SparkNest host-arena push plan for all Engram layers and Spark
@@ -517,45 +574,50 @@ pub fn build_engram_host_push_plan_with_block_rows(
     if block_rows == 0 {
         return Err(invalid("Engram paired block_rows must be positive"));
     }
-    let (encoding, interleaved) = validate_engram_sources_against_map(column_map, layers)?;
+    let (row_bytes, paired_widths) = validate_engram_sources_against_map(column_map, layers)?;
+    let interleaved = paired_widths.is_none();
     let per_rank_arena_bytes = column_map.per_rank_arena_bytes() as u64;
     let arenas = vec![per_rank_arena_bytes; column_map.num_ranks()];
     let mut builder = Builder::new(mount, arenas);
 
-    let kind = if interleaved {
-        let row_bytes_u64 = encoding.row_bytes() as u64;
-        for col in column_map.all_columns() {
-            let EngramLayerSource::Interleaved { rows, .. } = &layers[col.layer] else {
-                unreachable!("validated uniform interleaved layout");
-            };
-            builder.engram_interleaved_column(rows, col, row_bytes_u64)?;
+    let kind = match paired_widths {
+        None => {
+            let row_bytes_u64 = row_bytes as u64;
+            for col in column_map.all_columns() {
+                let EngramLayerSource::SinglePlane { parts, .. } = &layers[col.layer] else {
+                    unreachable!("validated uniform single-plane layout");
+                };
+                builder.engram_interleaved_column(parts, col, row_bytes_u64)?;
+            }
+            EngramPushPassKind::Interleaved
         }
-        EngramPushPassKind::Interleaved
-    } else {
-        let weight_bytes = encoding.weight_bytes() as u64;
-        let scale_bytes = encoding.scale_bytes() as u64;
-        for col in column_map.all_columns() {
-            let EngramLayerSource::Paired {
-                weights, scales, ..
-            } = &layers[col.layer]
-            else {
-                unreachable!("validated uniform paired layout");
-            };
-            builder.engram_paired_column_blocks(
-                weights,
-                scales,
-                col,
-                weight_bytes,
-                scale_bytes,
-                block_rows,
-            )?;
+        Some((w_bytes, s_bytes)) => {
+            let weight_bytes = w_bytes as u64;
+            let scale_bytes = s_bytes as u64;
+            for col in column_map.all_columns() {
+                let EngramLayerSource::Paired {
+                    weights, scales, ..
+                } = &layers[col.layer]
+                else {
+                    unreachable!("validated uniform paired layout");
+                };
+                builder.engram_paired_column_blocks(
+                    weights,
+                    scales,
+                    col,
+                    weight_bytes,
+                    scale_bytes,
+                    block_rows,
+                )?;
+            }
+            EngramPushPassKind::PairedBlocks { block_rows }
         }
-        EngramPushPassKind::PairedBlocks { block_rows }
     };
 
     let plan = builder.finish()?;
     let result = EngramHostPushPlan {
-        encoding,
+        row_bytes,
+        paired_widths,
         interleaved,
         per_rank_arena_bytes,
         kind,
@@ -783,17 +845,22 @@ pub fn interleave_rank_paired_blocks_parallel(
     arena: &mut [u8],
     column_map: &EngramColumnMap,
     rank: usize,
-    encoding: EngramEncoding,
+    weight_bytes: usize,
+    scale_bytes: usize,
     block_rows: u64,
     threads: usize,
 ) -> anyhow::Result<EngramInterleaveStats> {
     ensure!(block_rows > 0, "paired interleave block_rows must be positive");
-    let weight_bytes = encoding.weight_bytes();
-    let scale_bytes = encoding.scale_bytes();
-    let row_bytes = encoding.row_bytes();
+    ensure!(
+        weight_bytes > 0 && scale_bytes > 0,
+        "paired interleave requires positive weight_bytes ({weight_bytes}) and scale_bytes ({scale_bytes})"
+    );
+    let row_bytes = weight_bytes
+        .checked_add(scale_bytes)
+        .context("paired interleave row width overflow")?;
     ensure!(
         row_bytes == column_map.row_bytes(),
-        "Engram encoding {encoding:?} row_bytes {row_bytes} differs from column map {}",
+        "Engram paired row_bytes {row_bytes} ({weight_bytes}+{scale_bytes}) differs from column map {}",
         column_map.row_bytes()
     );
     let cols = rank_columns_sorted(column_map, rank)?;
@@ -922,18 +989,22 @@ pub fn interleave_rank_paired_blocks_parallel(
 /// Validated, pre-opened shard files required by one Spark rank's local-mount Engram load.
 pub struct OpenedRankEngramShards {
     rank: usize,
-    encoding: EngramEncoding,
-    interleaved: bool,
+    row_bytes: usize,
+    paired_widths: Option<(usize, usize)>,
     files: HashMap<PathBuf, Arc<File>>,
 }
 
 impl OpenedRankEngramShards {
-    pub fn encoding(&self) -> EngramEncoding {
-        self.encoding
+    pub fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    pub fn paired_widths(&self) -> Option<(usize, usize)> {
+        self.paired_widths
     }
 
     pub fn is_interleaved(&self) -> bool {
-        self.interleaved
+        self.paired_widths.is_none()
     }
 
     pub fn shard_count(&self) -> usize {
@@ -1017,33 +1088,36 @@ pub fn open_and_validate_rank_engram_shards(
     layers: &[EngramLayerSource],
     rank: usize,
 ) -> anyhow::Result<OpenedRankEngramShards> {
-    let (encoding, interleaved) = validate_engram_sources_against_map(column_map, layers)?;
+    let (row_bytes, paired_widths) = validate_engram_sources_against_map(column_map, layers)?;
     let cols = rank_columns_sorted(column_map, rank)?;
     let mut files = HashMap::new();
     let mut lengths = HashMap::new();
 
     for col in &cols {
         match &layers[col.layer] {
-            EngramLayerSource::Interleaved { rows, .. } => {
+            EngramLayerSource::SinglePlane { parts, .. } => {
                 open_and_check_parts(
                     rank,
-                    rows,
+                    parts,
                     col.row_start,
                     col.row_count,
-                    encoding.row_bytes() as u64,
+                    row_bytes as u64,
                     &mut files,
                     &mut lengths,
                 )?;
             }
             EngramLayerSource::Paired {
-                weights, scales, ..
+                weight_bytes,
+                scale_bytes,
+                weights,
+                scales,
             } => {
                 open_and_check_parts(
                     rank,
                     weights,
                     col.row_start,
                     col.row_count,
-                    encoding.weight_bytes() as u64,
+                    *weight_bytes as u64,
                     &mut files,
                     &mut lengths,
                 )?;
@@ -1052,7 +1126,7 @@ pub fn open_and_validate_rank_engram_shards(
                     scales,
                     col.row_start,
                     col.row_count,
-                    encoding.scale_bytes() as u64,
+                    *scale_bytes as u64,
                     &mut files,
                     &mut lengths,
                 )?;
@@ -1062,8 +1136,8 @@ pub fn open_and_validate_rank_engram_shards(
 
     Ok(OpenedRankEngramShards {
         rank,
-        encoding,
-        interleaved,
+        row_bytes,
+        paired_widths,
         files,
     })
 }
@@ -1197,14 +1271,13 @@ pub fn load_rank_engram_from_opened_shards(
     threads: usize,
 ) -> anyhow::Result<LocalEngramLoadStats> {
     let rank = opened.rank;
-    let encoding = opened.encoding;
-    let interleaved = opened.interleaved;
-    let weight_bytes = encoding.weight_bytes();
-    let scale_bytes = encoding.scale_bytes();
-    let row_bytes = encoding.row_bytes();
+    let row_bytes = opened.row_bytes;
+    let paired_widths = opened.paired_widths;
+    let interleaved = paired_widths.is_none();
+    let (weight_bytes, scale_bytes) = paired_widths.unwrap_or((0, 0));
     ensure!(
         row_bytes == column_map.row_bytes(),
-        "Engram encoding {encoding:?} row_bytes {row_bytes} differs from column map {}",
+        "Engram opened shards row_bytes {row_bytes} differs from column map {}",
         column_map.row_bytes()
     );
     let cols = rank_columns_sorted(column_map, rank)?;
@@ -1317,9 +1390,9 @@ pub fn load_rank_engram_from_opened_shards(
                         break;
                     };
                     let step: anyhow::Result<()> = match &layers[task.layer] {
-                        EngramLayerSource::Interleaved { rows, .. } => {
+                        EngramLayerSource::SinglePlane { parts, .. } => {
                             let runs = build_read_runs(
-                                rows,
+                                parts,
                                 &opened.files,
                                 task.row_start,
                                 task.row_count as u64,
@@ -1579,7 +1652,11 @@ mod tests {
                     build_engram_host_push_plan_with_block_rows(dir.path(), &map, &sources, block_rows)
                         .unwrap();
                 assert!(!push_plan.interleaved);
-                assert_eq!(push_plan.encoding, encoding);
+                assert_eq!(push_plan.row_bytes, encoding.row_bytes());
+                assert_eq!(
+                    push_plan.paired_widths,
+                    Some((encoding.weight_bytes(), encoding.scale_bytes()))
+                );
                 assert_eq!(push_plan.kind, EngramPushPassKind::PairedBlocks { block_rows });
                 // Every single SparkNest pattern MUST be 100% contiguous (zero strided patterns!).
                 for pat in &push_plan.plan.plan.patterns {
@@ -1598,7 +1675,13 @@ mod tests {
 
                 for (rank, arena) in rank_arenas.iter_mut().enumerate() {
                     let stats = interleave_rank_paired_blocks_parallel(
-                        arena, &map, rank, encoding, block_rows, 4,
+                        arena,
+                        &map,
+                        rank,
+                        encoding.weight_bytes(),
+                        encoding.scale_bytes(),
+                        block_rows,
+                        4,
                     )
                     .unwrap();
                     assert_eq!(stats.bytes, map.rank_used_bytes(rank).unwrap());
@@ -1731,7 +1814,8 @@ mod tests {
         let cols: [&[u64]; 1] = [&[4]];
         let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 1).unwrap();
         let missing_layers = vec![EngramLayerSource::Paired {
-            encoding: EngramEncoding::Fp8,
+            weight_bytes: 256,
+            scale_bytes: 8,
             weights: vec![TablePart { path: w_present.clone(), offset: 0, rows: 4 }],
             scales: vec![TablePart { path: s_missing.clone(), offset: 0, rows: 4 }],
         }];
@@ -1749,7 +1833,8 @@ mod tests {
         let s_trunc = dir.path().join("engram_scales_truncated.safetensors");
         write_bytes(&s_trunc, &[0u8; 3 * 8]); // 1 row short!
         let trunc_layers = vec![EngramLayerSource::Paired {
-            encoding: EngramEncoding::Fp8,
+            weight_bytes: 256,
+            scale_bytes: 8,
             weights: vec![TablePart { path: w_present, offset: 0, rows: 4 }],
             scales: vec![TablePart { path: s_trunc, offset: 0, rows: 4 }],
         }];
@@ -1771,7 +1856,8 @@ mod tests {
         write_bytes(&shard_a, &[0u8; 16]);
         write_bytes(&shard_b, &[0u8; 16]);
         let layers = vec![EngramLayerSource::Paired {
-            encoding: EngramEncoding::Fp8,
+            weight_bytes: 256,
+            scale_bytes: 8,
             weights: vec![TablePart { path: shard_a.clone(), offset: 0, rows: 1 }],
             scales: vec![TablePart { path: shard_b, offset: 0, rows: 1 }],
         }];
@@ -1824,16 +1910,191 @@ mod tests {
         let cols: [&[u64]; 1] = [&[4]];
         let map = EngramColumnMap::from_layer_columns(&cols, ENGRAM_FP8_ROW_BYTES, 2).unwrap();
 
-        let bad_rows = vec![EngramLayerSource::Interleaved {
-            encoding: EngramEncoding::Fp8,
-            rows: vec![TablePart { path: file.clone(), offset: 0, rows: 3 }],
+        let bad_rows = vec![EngramLayerSource::SinglePlane {
+            row_bytes: ENGRAM_FP8_ROW_BYTES,
+            parts: vec![TablePart { path: file.clone(), offset: 0, rows: 3 }],
         }];
         assert!(build_engram_host_push_plan(dir.path(), &map, &bad_rows).is_err());
 
-        let bad_enc = vec![EngramLayerSource::Interleaved {
-            encoding: EngramEncoding::Nvfp4,
-            rows: vec![TablePart { path: file, offset: 0, rows: 4 }],
+        let bad_enc = vec![EngramLayerSource::SinglePlane {
+            row_bytes: ENGRAM_NVFP4_ROW_BYTES,
+            parts: vec![TablePart { path: file.clone(), offset: 0, rows: 4 }],
         }];
         assert!(build_engram_host_push_plan(dir.path(), &map, &bad_enc).is_err());
+
+        let zero_width = vec![EngramLayerSource::SinglePlane {
+            row_bytes: 0,
+            parts: vec![TablePart { path: file, offset: 0, rows: 4 }],
+        }];
+        assert!(build_engram_host_push_plan(dir.path(), &map, &zero_width).is_err());
+    }
+
+    #[test]
+    fn single_plane_push_and_local_mount_cover_unaligned_columns_cross_shard_reads_and_exact_arena_sizing() {
+        use cuteafd_core::remote_arena::{
+            ENGRAM_HY4_FLASH_FP8_ROW_BYTES, ENGRAM_QWEN4_BF16_ROW_BYTES,
+            ENGRAM_QWEN4_FP8_ROW_BYTES, ENGRAM_QWEN4_MOE_FP8_ROW_BYTES, REMOTE_ARENA_THP_BYTES,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Cover all 4 single-plane family widths {100, 128, 160, 320} B with prime column row
+        //    counts packed contiguously across ranks (producing non-4KiB-aligned and non-64B-aligned
+        //    column start offsets) AND shard boundaries cutting directly across columns (cross-shard reads).
+        let prime_cols: [u64; 16] = [
+            13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73,
+        ];
+        for (label, row_bytes, num_layers, num_ranks) in [
+            ("hy4_100b_4layers", ENGRAM_HY4_FLASH_FP8_ROW_BYTES, 4usize, 4usize),
+            ("qwen4_moe_128b", ENGRAM_QWEN4_MOE_FP8_ROW_BYTES, 1, 6),
+            ("qwen4_fp8_160b", ENGRAM_QWEN4_FP8_ROW_BYTES, 1, 6),
+            ("qwen4_bf16_320b", ENGRAM_QWEN4_BF16_ROW_BYTES, 1, 6),
+        ] {
+            let layer_cols: Vec<&[u64]> = (0..num_layers).map(|_| &prime_cols[..]).collect();
+            let map = EngramColumnMap::from_layer_columns(&layer_cols, row_bytes, num_ranks).unwrap();
+
+            // Confirm contiguous packing actually exercises unaligned column starts!
+            let has_unaligned_4k = map
+                .all_columns()
+                .any(|c| c.remote_base_offset > 0 && c.remote_base_offset % 4096 != 0);
+            assert!(
+                has_unaligned_4k,
+                "{label}: expected unaligned contiguous column starts across ranks"
+            );
+            if row_bytes == ENGRAM_HY4_FLASH_FP8_ROW_BYTES {
+                let has_unaligned_64 = map
+                    .all_columns()
+                    .any(|c| c.remote_base_offset > 0 && c.remote_base_offset % 64 != 0);
+                assert!(
+                    has_unaligned_64,
+                    "{label}: 100 B x prime must exercise sub-cacheline-aligned remote_base_offset"
+                );
+            }
+
+            let mut sources = Vec::with_capacity(num_layers);
+            let mut references = Vec::with_capacity(num_layers);
+            for layer in 0..num_layers {
+                let total_rows = map.layer_rows(layer).unwrap() as usize;
+                let mut ref_bytes = vec![0u8; total_rows * row_bytes];
+                for r in 0..total_rows {
+                    for b in 0..row_bytes {
+                        ref_bytes[r * row_bytes + b] =
+                            ((layer * 89 + r * 37 + b * 13 + row_bytes) % 251) as u8;
+                    }
+                }
+                // Split into 7 uneven shards with non-zero byte headers so single columns span
+                // across 2 or even 3 shard files (matching Qwen's 128-shard / 16-head layout).
+                let shard_rows: [usize; 7] = [20, 45, 90, 110, 140, 160, total_rows - 565];
+                let mut parts = Vec::with_capacity(shard_rows.len());
+                let mut row_cursor = 0usize;
+                for (shard_idx, &count) in shard_rows.iter().enumerate() {
+                    let header_pad = 17 + shard_idx * 13; // intentionally unaligned file offsets
+                    let shard_path = dir
+                        .path()
+                        .join(format!("{label}_l{layer}_shard_{shard_idx:03}.bin"));
+                    let mut blob = vec![0xCCu8; header_pad];
+                    blob.extend_from_slice(
+                        &ref_bytes[row_cursor * row_bytes..(row_cursor + count) * row_bytes],
+                    );
+                    blob.extend_from_slice(&[0xBBu8; 11]); // trailing bytes after tensor
+                    write_bytes(&shard_path, &blob);
+                    parts.push(TablePart {
+                        path: shard_path,
+                        offset: header_pad as u64,
+                        rows: count as u64,
+                    });
+                    row_cursor += count;
+                }
+                assert_eq!(row_cursor, total_rows);
+                sources.push(EngramRowSource::SinglePlane { row_bytes, parts });
+                references.push(ref_bytes);
+            }
+
+            // Build SparkNest contiguous push plan and verify exact bytes & per-rank accounting.
+            let push_plan = build_engram_host_push_plan(dir.path(), &map, &sources).unwrap();
+            assert!(push_plan.interleaved);
+            assert_eq!(push_plan.row_bytes, row_bytes);
+            assert_eq!(push_plan.paired_widths, None);
+            assert_eq!(push_plan.kind, EngramPushPassKind::Interleaved);
+            assert_eq!(push_plan.per_rank_arena_bytes, map.per_rank_arena_bytes() as u64);
+            for pat in &push_plan.plan.plan.patterns {
+                assert!(pat.dims.is_empty(), "{label}: single-plane plan must be 100% contiguous");
+            }
+
+            let pushed_arenas: Vec<Vec<u8>> = (0..num_ranks)
+                .map(|rank| {
+                    let used = map.rank_used_bytes(rank).unwrap();
+                    assert_eq!(push_plan.rank_total_bytes(rank), used);
+                    replay_plan_for_rank(dir.path(), &push_plan, rank as u32, used as usize)
+                })
+                .collect();
+
+            // Load the exact same columns via Spark-local parallel mount reader.
+            let local_arenas: Vec<Vec<u8>> = (0..num_ranks)
+                .map(|rank| {
+                    let used = map.rank_used_bytes(rank).unwrap() as usize;
+                    let mut arena = vec![0x5Au8; used];
+                    let stats =
+                        load_rank_engram_from_local_mount(&mut arena, &map, &sources, rank, 4)
+                            .unwrap();
+                    assert!(stats.interleaved);
+                    assert_eq!(stats.bytes, used as u64);
+                    arena
+                })
+                .collect();
+
+            for layer in 0..num_layers {
+                let total_rows = map.layer_rows(layer).unwrap();
+                for row in 0..total_rows {
+                    let loc = map.locate(layer, row).unwrap();
+                    let off = loc.remote_offset as usize;
+                    let expected = &references[layer]
+                        [row as usize * row_bytes..(row as usize + 1) * row_bytes];
+                    assert_eq!(
+                        &pushed_arenas[loc.rank][off..off + row_bytes],
+                        expected,
+                        "{label} SparkNest push mismatch at layer={layer} row={row} rank={} off={off}",
+                        loc.rank
+                    );
+                    assert_eq!(
+                        &local_arenas[loc.rank][off..off + row_bytes],
+                        expected,
+                        "{label} SparkLocalMount mismatch at layer={layer} row={row} rank={} off={off}",
+                        loc.rank
+                    );
+                }
+            }
+        }
+
+        // 2. Verify exact `per_rank_arena_bytes()` sizing for 16 near-equal Qwen heads across 6
+        //    Sparks: heaviest ranks hold 3 heads (18.75% vs 16.67% ideal), so per_rank_arena_bytes
+        //    rounds the heaviest rank up to 2 MiB THP and strictly exceeds total_bytes / 6.
+        let qwen_16_heads: [u64; 16] = [
+            10_000_019, 10_000_079, 10_000_103, 10_000_121, 10_000_139, 10_000_141, 10_000_169,
+            10_000_189, 10_000_223, 10_000_229, 10_000_247, 10_000_253, 10_000_261, 10_000_271,
+            10_000_303, 10_000_333,
+        ];
+        let qwen_map = EngramColumnMap::from_layer_columns(
+            &[&qwen_16_heads[..]],
+            ENGRAM_QWEN4_MOE_FP8_ROW_BYTES,
+            6,
+        )
+        .unwrap();
+        let total_table_bytes: u64 = qwen_16_heads.iter().sum::<u64>() * ENGRAM_QWEN4_MOE_FP8_ROW_BYTES as u64;
+        let max_rank_used = (0..6)
+            .map(|r| qwen_map.rank_used_bytes(r).unwrap())
+            .max()
+            .unwrap();
+        let min_rank_used = (0..6)
+            .map(|r| qwen_map.rank_used_bytes(r).unwrap())
+            .min()
+            .unwrap();
+        // 4 ranks hold 3 heads, 2 ranks hold 2 heads.
+        assert!(max_rank_used > total_table_bytes / 6);
+        assert!(max_rank_used > min_rank_used);
+        let expected_arena = max_rank_used.div_ceil(REMOTE_ARENA_THP_BYTES as u64)
+            * REMOTE_ARENA_THP_BYTES as u64;
+        assert_eq!(qwen_map.per_rank_arena_bytes() as u64, expected_arena);
+        assert_eq!(qwen_map.per_rank_arena_bytes() % REMOTE_ARENA_THP_BYTES, 0);
     }
 }

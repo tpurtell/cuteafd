@@ -22,7 +22,7 @@ pub use families::deepseek_v41::engram_pipeline::{
     SparkEngramReaderFactory,
 };
 pub use families::deepseek_v41::engram_prefetch::{
-    EngramEncoding, EngramTable, SparkEngramRead, SparkEngramReader,
+    EngramEncoding, EngramTable, SparkEngramRead, SparkEngramReader, SpotCheckTable,
 };
 pub use families::deepseek_v41::engram_staging::{EngramBatchStaging, EngramGatherView};
 pub use families::deepseek_v41::v41_catalog::{

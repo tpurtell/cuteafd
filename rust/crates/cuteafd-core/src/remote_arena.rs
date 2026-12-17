@@ -48,10 +48,41 @@ pub const OWNER_V41_ENGRAM_ROW_CACHE: &str = "v41/engram-row-cache";
 pub const OWNER_V41_ENGRAM_UNCACHED_SCRATCH: &str = "v41/engram-uncached-scratch";
 /// Byte-exact spot-check row count per Engram column after RDMA fill (RFC §4b).
 pub const ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN: usize = 1024;
-/// Packed `[weight|scale]` byte width of one FP8 Engram row (256 weight + 8 scale).
+/// Packed `[weight|scale]` byte width of one V4.1 FP8 Engram row (256 weight + 8 scale).
 pub const ENGRAM_FP8_ROW_BYTES: usize = 264;
-/// Packed `[weight|scale]` byte width of one NVFP4 Engram row (128 weight + 16 scale).
+/// Packed `[weight|scale]` byte width of one V4.1 NVFP4 Engram row (128 weight + 16 scale).
 pub const ENGRAM_NVFP4_ROW_BYTES: usize = 144;
+/// Row-interleaved byte width of one Hy4 Flash FP8 Engram row (96 E4M3 + 4 F32 scale).
+pub const ENGRAM_HY4_FLASH_FP8_ROW_BYTES: usize = 100;
+/// Single-plane byte width of one Qwen4 35B MoE FP8 PLE row.
+pub const ENGRAM_QWEN4_MOE_FP8_ROW_BYTES: usize = 128;
+/// Single-plane byte width of one Qwen4 Flash Next FP8 PLE row.
+pub const ENGRAM_QWEN4_FP8_ROW_BYTES: usize = 160;
+/// Single-plane byte width of one Qwen4 Flash Next BF16 PLE row.
+pub const ENGRAM_QWEN4_BF16_ROW_BYTES: usize = 320;
+
+/// Supported Remote Engram / PLE row widths across all enabled families (Item #954).
+pub const SUPPORTED_ENGRAM_ROW_BYTES: &[usize] = &[
+    ENGRAM_HY4_FLASH_FP8_ROW_BYTES,
+    ENGRAM_QWEN4_MOE_FP8_ROW_BYTES,
+    ENGRAM_NVFP4_ROW_BYTES,
+    ENGRAM_QWEN4_FP8_ROW_BYTES,
+    ENGRAM_FP8_ROW_BYTES,
+    ENGRAM_QWEN4_BF16_ROW_BYTES,
+];
+
+/// Returns `true` iff `row_bytes` is a supported Remote Engram / PLE table row width.
+pub const fn is_supported_engram_row_bytes(row_bytes: usize) -> bool {
+    matches!(
+        row_bytes,
+        ENGRAM_HY4_FLASH_FP8_ROW_BYTES
+            | ENGRAM_QWEN4_MOE_FP8_ROW_BYTES
+            | ENGRAM_NVFP4_ROW_BYTES
+            | ENGRAM_QWEN4_FP8_ROW_BYTES
+            | ENGRAM_FP8_ROW_BYTES
+            | ENGRAM_QWEN4_BF16_ROW_BYTES
+    )
+}
 
 /// Logical owner of a Spark-side RemoteArena backing (RFC §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1990,5 +2021,17 @@ mod tests {
         assert_eq!(one_set.per_rank_grant.unwrap().bytes as u64, stripe);
         assert_eq!(one_set.granted_cluster_bytes, stripe_set);
         assert!(one_set.granted_cluster_bytes <= stripe_set);
+    }
+
+    #[test]
+    fn supported_engram_row_bytes_accepts_all_family_widths_and_rejects_others() {
+        for width in [100usize, 128, 144, 160, 264, 320] {
+            assert!(is_supported_engram_row_bytes(width), "width {width} should be supported");
+            assert!(SUPPORTED_ENGRAM_ROW_BYTES.contains(&width));
+        }
+        assert_eq!(SUPPORTED_ENGRAM_ROW_BYTES.len(), 6);
+        for invalid in [0usize, 1, 64, 96, 99, 101, 127, 129, 143, 145, 159, 161, 256, 263, 265, 319, 321, 512] {
+            assert!(!is_supported_engram_row_bytes(invalid), "width {invalid} must be rejected");
+        }
     }
 }

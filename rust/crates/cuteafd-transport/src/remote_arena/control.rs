@@ -4831,7 +4831,10 @@ mod tests {
                     })
                     .collect();
                 let report = spot_check_spark_engram(
-                    &[&t0, &t1],
+                    &[
+                        &t0 as &dyn cuteafd_loader_io::SpotCheckTable,
+                        &t1 as &dyn cuteafd_loader_io::SpotCheckTable,
+                    ],
                     &col_map,
                     &mut targets,
                     &mut readback,

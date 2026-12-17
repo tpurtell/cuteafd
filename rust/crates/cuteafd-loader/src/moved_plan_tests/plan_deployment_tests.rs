@@ -48,6 +48,17 @@ mod tests {
             }
         }
         let options = DeploymentOptions { rtx_gpus: 2, peers: vec!["worker:9200".into(); 4], ..Default::default() };
+        // While Spark Engram remains resolved, all-onboarded experts keep those 4 table-only Engram
+        // Spark ranks active (`spark_expert_world == 0`, `role.engram == true`, empty expert `peers`).
+        let engram_only = DeploymentSpec::from_report(&report, &options).unwrap();
+        assert_eq!((engram_only.spark_ranks, engram_only.spark_expert_world), (4, 0));
+        assert_eq!(engram_only.spark_roles.len(), 4);
+        assert!(engram_only.spark_roles.iter().all(|r| !r.experts && r.engram && r.layers.is_empty()));
+        assert!(engram_only.peers.is_empty() && engram_only.roles.is_empty());
+
+        // With local Engram (no Spark Engram), all-onboarded experts keep only sparse media roles.
+        report.engram_placement = None;
+        report.spark_remote_arena_plan = None;
         let local = DeploymentSpec::from_report(&report, &options).unwrap();
         assert_eq!((local.spark_ranks, local.spark_expert_world), (0, 0));
         assert!(local.spark_roles.is_empty() && local.peers.is_empty() && local.roles.is_empty());

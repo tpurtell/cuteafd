@@ -1,58 +1,15 @@
 //! Native paired or row-interleaved engram tables on the shared mapped-table
 //! infrastructure (`formats::mapped_table`): mapping, the layer's bounded row
 //! cache, row reads through the shared read reactor, and per-table stats.
-use cuteafd_loader_io::formats::mapped_table::row_cache::{DmaHold, RowCache};
+use cuteafd_loader_io::formats::mapped_table::row_cache::RowCache;
 use cuteafd_loader_io::formats::mapped_table::{GatherMode, PreparedTableGather, ReadPriority};
 use cuteafd_loader_io::{MappedTable, RowFormat};
 use anyhow::{ensure, Context, Result};
 use std::sync::Arc;
 
-/// One in-flight one-sided RDMA READ batch of Engram rows from Spark RemoteArenas
-/// (RFC #425 R2 §4c).
-///
-/// Cached rows (`Lookup::Fill(slot)`) land directly into `RowCache` at `base + slot * width`
-/// under a [`DmaHold`]; uncached rows (`Lookup::Uncached`) land into a per-lane registered
-/// host scratch buffer (17.4 MB FP8 per layer).
-pub trait SparkEngramRead: Send {
-    /// Non-blocking CQ poll (RFC I1). Returns `Ok(true)` once every row has landed and
-    /// its [`DmaHold`] has been released.
-    fn poll(&mut self) -> Result<bool>;
-    /// Polls the CQ directly until every row lands or the arena fails and completes `#408` drain.
-    fn finish(&mut self) -> Result<()>;
-    /// Packed `[weight|scale]` bytes of the `uncached_idx`-th uncached row passed to `start_read`.
-    fn uncached_row(&self, uncached_idx: usize) -> &[u8];
-}
-
-/// Spark RemoteArena reader attached to one [`EngramTable`] layer.
-pub trait SparkEngramReader: Send + Sync + 'static {
-    /// Starts an asynchronous one-sided RDMA READ for `cached_rows` (landing directly into
-    /// `RowCache` slots `cached_slots`, guarded by `hold`) and `uncached_rows` (landing into
-    /// a per-lane registered scratch buffer).
-    fn start_read(
-        &self,
-        cached_rows: &[u64],
-        cached_slots: &[u32],
-        hold: Option<DmaHold>,
-        uncached_rows: &[u64],
-        priority: ReadPriority,
-    ) -> Result<Box<dyn SparkEngramRead>>;
-
-    /// True while the underlying RemoteArena QP sets remain active (not `#408` terminal).
-    fn is_active(&self) -> bool;
-
-    /// Registered scratch capacity per lane in bytes (e.g. 17,436,672 B for FP8 2,752×24×264).
-    fn scratch_bytes_per_lane(&self) -> usize;
-
-    /// The exact [`RowCache`] whose contiguous backing is registered as this reader's RDMA landing
-    /// MR (`EngramTable::attach_spark_reader` enforces `Arc::ptr_eq` identity).
-    fn cache(&self) -> &Arc<RowCache>;
-
-    /// Executes `#408` terminal failure drain across every underlying `RemoteArenaEngine`,
-    /// aborting/flushing pending RDMA ops, destroying QP sets, and emitting the structured
-    /// `"RemoteArena terminal failure drain complete"` (`drain_ms=...`) telemetry.
-    /// Idempotent when called more than once or across layers sharing the same per-rank engines.
-    fn fail_and_drain(&self, reason: &str);
-}
+pub use cuteafd_loader_io::formats::mapped_table::remote::{
+    SparkTableRead as SparkEngramRead, SparkTableReader as SparkEngramReader, SpotCheckTable,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngramEncoding { Fp8, Nvfp4 }
@@ -452,9 +409,25 @@ impl EngramTable {
     }
 }
 
+impl SpotCheckTable for EngramTable {
+    fn row_width(&self) -> usize {
+        EngramTable::row_width(self)
+    }
+    fn cache(&self) -> &Arc<RowCache> {
+        EngramTable::cache(self)
+    }
+    fn pack_rows(&self, rows: &[u64], dst: &mut [u8]) -> Result<()> {
+        EngramTable::pack_rows(self, rows, dst)
+    }
+    fn drop_cached(&self) {
+        EngramTable::drop_cached(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_loader_io::formats::mapped_table::row_cache::DmaHold;
     use std::io::Write;
 
     #[test]

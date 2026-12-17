@@ -1127,30 +1127,14 @@ pub fn resolve_engram_placement_for_spark_plan(
     engram_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
     unavailable_reason: Option<&str>,
 ) -> anyhow::Result<cuteafd_core::remote_arena::EngramPlacementDecision> {
-    let spark_ranks = spark_plan.per_rank_remaining_bytes.len();
-    match &spark_plan.engram {
-        cuteafd_core::remote_arena::SparkEngramPlan::Granted { .. } => resolve_engram_placement(
-            requested,
-            engram_warm,
-            mapped,
-            spark_ranks,
-            engram_commit,
-            unavailable_reason,
-        ),
-        cuteafd_core::remote_arena::SparkEngramPlan::Insufficient { .. } => {
-            let reason = spark_plan.engram_unavailable_reason();
-            // Never admit Engram on Spark when remaining RAM after HostCache is insufficient,
-            // even if a caller passes a stale commit decision.
-            resolve_engram_placement(
-                requested,
-                engram_warm,
-                mapped,
-                spark_ranks,
-                None,
-                reason.as_deref(),
-            )
-        }
-    }
+    cuteafd_loader_placement::placement::resolve_engram_placement_for_spark_plan(
+        requested,
+        engram_warm,
+        mapped.tables_preloaded(),
+        spark_plan,
+        engram_commit,
+        unavailable_reason,
+    )
 }
 
 /// Resolves `ENGRAM_PLACEMENT=auto|local|spark` according to RFC #425 R2 §§ 2 & 5:
@@ -1169,115 +1153,14 @@ pub fn resolve_engram_placement(
     spark_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
     unavailable_reason: Option<&str>,
 ) -> anyhow::Result<cuteafd_core::remote_arena::EngramPlacementDecision> {
-    use cuteafd_core::remote_arena::{
-        EngramPlacementDecision, EngramPlacementMode, RemoteArenaDecision, ResolvedEngramPlacement,
-    };
-    let decision = match requested {
-        EngramPlacementMode::Local => EngramPlacementDecision {
-            requested,
-            resolved: ResolvedEngramPlacement::Local,
-            reason: "explicit ENGRAM_PLACEMENT=local".into(),
-        },
-        EngramPlacementMode::Spark => {
-            anyhow::ensure!(
-                !engram_warm,
-                "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
-            );
-            anyhow::ensure!(
-                spark_ranks > 0,
-                "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
-            );
-            match spark_commit {
-                Some(RemoteArenaDecision::Commit) => EngramPlacementDecision {
-                    requested,
-                    resolved: ResolvedEngramPlacement::Spark,
-                    reason: format!(
-                        "explicit ENGRAM_PLACEMENT=spark committed across all {spark_ranks} Spark ranks"
-                    ),
-                },
-                Some(RemoteArenaDecision::Abort {
-                    failed_ranks,
-                    missing_ranks,
-                    duplicate_ranks,
-                    mismatched_ranks,
-                }) => {
-                    anyhow::bail!(
-                        "ENGRAM_PLACEMENT=spark refused: two-phase Spark arena admission aborted (failed={}, missing={:?}, duplicate={:?}, mismatched={:?})",
-                        failed_ranks.len(),
-                        missing_ranks,
-                        duplicate_ranks,
-                        mismatched_ranks
-                    );
-                }
-                None => {
-                    anyhow::bail!(
-                        "ENGRAM_PLACEMENT=spark refused: {}",
-                        unavailable_reason.unwrap_or("Spark RemoteArena Engram grant unavailable")
-                    );
-                }
-            }
-        }
-        EngramPlacementMode::Auto => {
-            if mapped.tables_preloaded() {
-                EngramPlacementDecision {
-                    requested,
-                    resolved: ResolvedEngramPlacement::Local,
-                    reason: "all Engram table bytes preloaded in coordinator host RAM".into(),
-                }
-            } else if engram_warm {
-                EngramPlacementDecision {
-                    requested,
-                    resolved: ResolvedEngramPlacement::Local,
-                    reason: "ENGRAM_WARM=on requests local page-cache warming".into(),
-                }
-            } else if spark_ranks == 0 {
-                EngramPlacementDecision {
-                    requested,
-                    resolved: ResolvedEngramPlacement::Local,
-                    reason: "no Spark ranks available".into(),
-                }
-            } else {
-                match spark_commit {
-                    Some(RemoteArenaDecision::Commit) => EngramPlacementDecision {
-                        requested,
-                        resolved: ResolvedEngramPlacement::Spark,
-                        reason: format!(
-                            "local preload left Engram bytes un-preloaded and all {spark_ranks} Spark ranks committed"
-                        ),
-                    },
-                    Some(RemoteArenaDecision::Abort {
-                        failed_ranks,
-                        missing_ranks,
-                        ..
-                    }) => EngramPlacementDecision {
-                        requested,
-                        resolved: ResolvedEngramPlacement::Local,
-                        reason: format!(
-                            "Spark RemoteArena Engram two-phase admission aborted (failed={}, missing={:?}); staying local",
-                            failed_ranks.len(),
-                            missing_ranks
-                        ),
-                    },
-                    None => EngramPlacementDecision {
-                        requested,
-                        resolved: ResolvedEngramPlacement::Local,
-                        reason: unavailable_reason
-                            .unwrap_or("Spark RemoteArena Engram grant not committed; staying local")
-                            .into(),
-                    },
-                }
-            }
-        }
-    };
-    tracing::info!(
-        requested = %decision.requested,
-        resolved = %decision.resolved,
-        reason = %decision.reason,
+    cuteafd_loader_placement::placement::resolve_engram_placement(
+        requested,
+        engram_warm,
+        mapped.tables_preloaded(),
         spark_ranks,
-        tables_preloaded = mapped.tables_preloaded(),
-        "V4.1 Engram placement resolved"
-    );
-    Ok(decision)
+        spark_commit,
+        unavailable_reason,
+    )
 }
 
 /// Minimum per-GPU VRAM (90 GiB, matching CUDA-reported 94.97 GiB on 96 GB RTX PRO 6000 while

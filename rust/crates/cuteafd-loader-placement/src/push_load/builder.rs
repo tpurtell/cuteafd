@@ -6,11 +6,12 @@ mod pmul1x;
 pub use engram::{
     ENGRAM_LOCAL_READ_CHUNK_ROWS, ENGRAM_MAX_LOAD_THREADS, ENGRAM_PAIRED_BLOCK_ROWS,
     EngramHostPushPlan, EngramInterleaveStats, EngramLayerSource, EngramLoadRoute,
-    EngramPushPassKind, LocalEngramLoadStats, OpenedRankEngramShards, build_engram_host_push_plan,
-    build_engram_host_push_plan_with_block_rows, interleave_paired_block_in_place,
-    interleave_paired_chunk_into, interleave_rank_paired_blocks_parallel,
-    load_rank_engram_from_local_mount, load_rank_engram_from_opened_shards,
-    open_and_validate_rank_engram_shards, select_engram_load_route, select_engram_load_route_with,
+    EngramPushPassKind, EngramRowSource, LocalEngramLoadStats, OpenedRankEngramShards,
+    build_engram_host_push_plan, build_engram_host_push_plan_with_block_rows,
+    interleave_paired_block_in_place, interleave_paired_chunk_into,
+    interleave_rank_paired_blocks_parallel, load_rank_engram_from_local_mount,
+    load_rank_engram_from_opened_shards, open_and_validate_rank_engram_shards,
+    select_engram_load_route, select_engram_load_route_with,
 };
 pub use pmul1x::{PmulSources, pmul_coverage_bytes, pmul_rank_push_peaks};
 

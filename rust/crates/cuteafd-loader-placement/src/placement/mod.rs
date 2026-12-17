@@ -17,6 +17,7 @@ use cuteafd_core::memory_layout::{Basis, Category, Item, ItemLifetime};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod engram;
 pub mod executor_modes;
 pub mod expert_usage;
 pub mod rtx_onboard;
@@ -33,6 +34,10 @@ pub mod attention;
 pub mod residual;
 mod solve;
 pub mod spark;
+pub use engram::{
+    plan_and_resolve_engram_placement, resolve_engram_placement,
+    resolve_engram_placement_for_spark_plan,
+};
 pub use spark::{ComponentDemand, PreparedSparkLink, SparkAssignment, SparkBudgetInventory, SparkEndpointOwners, SparkIntakeCandidates, SparkIntakeMode, SparkIntakeOwners, SparkIoBytes, SparkLinkCandidate, SparkLinkOwners, SparkLoadOwners, SparkResidentLayout, SparkRingGeometry, SparkWaveOwners, SparkWaveStaging, SparkWorkerReserve, SparkWorkingSet, WorkingSetComponent};
 
 pub use inventory::{ArchContext, GraphRank, GraphSet, Lifetime, ProgramSet, RuntimeSample, ARCH_CONTEXTS};

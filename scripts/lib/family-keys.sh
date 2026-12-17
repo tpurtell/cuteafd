@@ -611,24 +611,32 @@ release_validate_deployment() {
     release_die "invalid deployment specification"
   fi
 }
-# Physical ranks can own media without joining the expert transport world.
+# Physical ranks can own Remote Engram tables or media without joining the expert transport world.
 release_deployment_spark_roles() {
   local deployment="$1" inventory="$2"
   spark_expert_world="$(jq -er '.spark_expert_world | select(type == "number" and . >= 0 and . <= 8 and . == floor)' <<<"$deployment")" ||
     release_die "the deployment plan names no Spark expert world"
   jq -e --argjson inventory "$inventory" '
     .spark_ranks as $n | .spark_expert_world as $world |
+    ([.spark_roles[] | select(.engram == true)] | length) as $engram_world |
     (.spark_roles | length) == $n and
     ([.spark_roles[].rank] | length == (unique | length)) and
     all(.spark_roles[];
       (.rank | type) == "number" and .rank == (.rank | floor) and
       .rank >= 0 and .rank < $inventory and
-      (.experts or .encoder or .audio_encoder or .drafter)) and
+      (.experts or .engram or .encoder or .audio_encoder or .drafter)) and
     ([.spark_roles[] | select(.experts == true) | .rank] == [range($world)]) and
-    all(.spark_roles[]; (.experts | type) == "boolean")' <<<"$deployment" >/dev/null ||
+    ([.spark_roles[] | select(.engram == true) | .rank] == [range($engram_world)]) and
+    ($world == 0 or $engram_world == 0 or $engram_world == $world) and
+    all(.spark_roles[]; (.experts | type) == "boolean") and
+    all(.spark_roles[]; (.engram == null or (.engram | type) == "boolean"))' <<<"$deployment" >/dev/null ||
     release_die "the deployment plan has inconsistent Spark roles"
-  mapfile -t spark_worker_ranks < <(jq -r '.spark_roles[] | select(.experts or .encoder or .audio_encoder or .drafter) | .rank' <<<"$deployment")
+  mapfile -t spark_worker_ranks < <(jq -r '.spark_roles[] | select(.experts or .engram or .encoder or .audio_encoder or .drafter) | .rank' <<<"$deployment")
   mapfile -t spark_expert_ranks < <(jq -r '.spark_roles[] | select(.experts) | .rank' <<<"$deployment")
+  mapfile -t spark_engram_ranks < <(jq -r '.spark_roles[] | select(.engram == true) | .rank' <<<"$deployment")
+  spark_engram_world="${#spark_engram_ranks[@]}"
+  spark_transport_world="$spark_expert_world"
+  ((spark_transport_world > 0)) || spark_transport_world="$spark_engram_world"
   mapfile -t spark_vision_ranks < <(jq -r '.spark_roles[] | select(.encoder) | .rank' <<<"$deployment")
   mapfile -t spark_audio_ranks < <(jq -r '.spark_roles[] | select(.audio_encoder) | .rank' <<<"$deployment")
   jq -e 'all(.spark_roles[]; .drafter == null)' <<<"$deployment" >/dev/null ||
@@ -643,9 +651,15 @@ release_deployment_spark_roles() {
 release_spark_role_has_experts() {
   jq -e --argjson rank "$2" '.spark_roles[] | select(.rank == $rank) | .experts == true' <<<"$1" >/dev/null
 }
+release_spark_role_has_engram() {
+  jq -e --argjson rank "$2" '.spark_roles[] | select(.rank == $rank) | .engram == true' <<<"$1" >/dev/null
+}
+release_spark_role_has_transport_worker() {
+  jq -e --argjson rank "$2" '.spark_roles[] | select(.rank == $rank) | (.experts == true or .engram == true)' <<<"$1" >/dev/null
+}
 release_spark_role_ready_marker() {
   local deployment="$1" rank="$2"
-  if release_spark_role_has_experts "$deployment" "$rank"; then
+  if release_spark_role_has_transport_worker "$deployment" "$rank"; then
     echo 'worker bootstrap ready'
   elif jq -e --argjson rank "$rank" '.spark_roles[] | select(.rank == $rank) | .audio_encoder' <<<"$deployment" >/dev/null; then
     echo 'audio encoder ready'
