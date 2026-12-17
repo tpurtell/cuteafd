@@ -37,7 +37,7 @@ from pathlib import Path
 
 import torch
 
-from . import encode, plain, rotation as rotating
+from . import encode, fitq_reference, plain, rotation as rotating
 from .adapters import first_units
 from .fork import REPOSITORY, fork_module
 from .heldout import Captures
@@ -368,7 +368,8 @@ def _reference_module(name):
 
 
 class FitqReference:
-    """MC-FITQ tiles through the engine's bit-serial oracle: FP32 format values at unit row scale."""
+    """MC-FITQ tiles through the engine's bit-serial oracle: FP32 format values at unit row scale. A code that the pinned
+    engine's oracle does not know goes through ``fitq_reference`` and its check says so."""
     dtype, comparison = "float32", "plugin-FP32-unit-scale-vs-engine-reference-exact"
 
     def __init__(self, codebook):
@@ -381,8 +382,29 @@ class FitqReference:
     def decode_tiles(self, data, bits):
         # The codebook's code at this width, by name: 32- and 48-int16 tiles are shared by several codes.
         code = self.code(bits)
+        if not self.engine_decodes(bits):
+            return fitq_reference.decode_tiles(data, code)
         codes = self.oracle.tile_matrix(self.oracle.decode_codes(data, code))
         return self.oracle.format_weight(codes, torch.ones((), dtype=torch.float32), code).numpy()
+
+
+    def engine_decodes(self, bits):
+        return self.code(bits) in self.oracle.BITS
+
+    def comparison_for(self, bits):
+        return self.comparison if self.engine_decodes(bits) else \
+            "plugin-FP32-unit-scale-vs-tool-reference-exact; no engine reference decodes this code yet"
+
+
+def engine_gaps(codebook, widths):
+    """The codes at ``widths`` that the pinned engine's reference decoder does not know: ``{"engine_decode_check":
+    "missing: ..."}`` for the package's provenance and report, else ``{}``."""
+    if codebook.marker_suffix != "fitq":
+        return {}
+    reference = FitqReference(codebook)
+    missing = sorted(codebook.code(bits) for bits in widths if not reference.engine_decodes(bits))
+    return {"engine_decode_check": f"missing: {', '.join(missing)} checked only against the encoder tool's own reference "
+                                   "decoder"} if missing else {}
 
 
 def engine_reference(codebook):
@@ -432,14 +454,18 @@ def golden_decode(plan, codebook, output, module, bits, *, device, reference=Non
                                                    expected.view(f"u{dtype.itemsize}")):
         raise ValueError(f"golden decode differs: {module.name} K{bits}")
     return dict(module=module.name, bits=bits, tiles=chosen,
-                comparison=getattr(reference, "comparison", "plugin-F16-vs-engine-reference-exact"))
+                comparison=(reference.comparison_for(bits) if hasattr(reference, "comparison_for")
+                            else getattr(reference, "comparison", "plugin-F16-vs-engine-reference-exact")))
 
 
 def golden_modules(plan):
-    """One module per stored width: the first core module at each core width, the first expert."""
+    """One module per stored width: the first core module at each core width, the first expert at each expert width."""
     core = next((m for m in plan.modules.values() if not m.expert), None)
-    expert = next((m for m in plan.modules.values() if m.expert), None)
-    return [*((core, bits) for bits in (core.bits if core else ())), *([(expert, expert.bits[0])] if expert else [])]
+    experts = {}
+    for module in plan.modules.values():
+        for bits in module.bits if module.expert else ():
+            experts.setdefault(bits, module)
+    return [*((core, bits) for bits in (core.bits if core else ())), *((experts[bits], bits) for bits in sorted(experts))]
 
 
 def loader_views(plan, output, planner, arguments=()):

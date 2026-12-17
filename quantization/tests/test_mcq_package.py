@@ -967,3 +967,21 @@ def test_whole_documents_need_an_adapter_that_declares_them(tmp_path):
     recipe.write_text('long_context = "whole"\n' + recipe.read_text())
     with pytest.raises(ValueError, match="long_context is one of full, windowed"):
         cli.Recipe.load(recipe)
+
+
+@pytest.mark.parametrize("widths,names", [((3, 3.5), ["fitq_q3k3", "fitq_q2k3p5", "fitq_t4"]), ((3, 4), ["fitq_q3k3", "fitq_t4"])])
+def test_a_mix_records_both_codes_and_checks_each_width(widths, names):
+    """The 3.5-bit code's own reference agrees bit for bit with the pinned fork's decoder; the engine does not know it yet."""
+    import numpy as np
+    from quantization.mcq import cli
+    codec = encode.ForkCodec("fitq")
+    reference = verify.engine_reference(codec.codebook)
+    record = cli._code_record(SimpleNamespace(core_widths=(6, 8), expert_widths=widths, expert_bits=4), codec, SimpleNamespace(expert_bits=3.25))
+    assert record["expert_code"] == [dict(name=name, beam=1024) for name in names]
+    assert ("engine_decode_check" in record) == (3.5 in widths)
+    for bits in widths:
+        raw = np.random.default_rng(35).integers(0, 256, 8 * int(32 * bits), dtype=np.uint8).tobytes()
+        expected = reference.decode_tiles(raw, bits)
+        assert np.array_equal(verify.plugin_tiles(codec.codebook, raw, bits, "cpu").view(np.uint32), expected.view(np.uint32))
+    modules = {str(bits): SimpleNamespace(expert=True, bits=(bits,)) for bits in (widths[1], *widths)}
+    assert [bits for _, bits in verify.golden_modules(SimpleNamespace(modules=modules))] == list(widths)

@@ -31,8 +31,9 @@ from . import fork, profiles, rotation as rotating
 # measured (#607 second pass, job #11632: K3 1.01e-2; K2 3.66-3.76e-2 across MCG, MUL1 and FITQ).
 # FITQ t2p5 (2.5, #631) is about 2x the worst of the same pilot run with FITQ at 2.5 (raptor job #12162: 1.92e-2,
 # layer 1 expert 174 down_proj; the other five sampled projections 4.8e-3 .. 8.7e-3). K3 is raised for GLM Flash, which reaches
-# 2.1e-2: four times FITQ's 5.3e-3 at K4 there (layer 4 expert 56 down_proj, #861).
-ERROR_BARS = {8: 1e-4, 6: 1e-3, 4: 1e-2, 3: 4e-2, 2.5: 4e-2, 2: 8e-2}
+# 2.1e-2: four times FITQ's 5.3e-3 at K4 there (layer 4 expert 56 down_proj, #861). 3.5 is twice the 1.1e-2
+# that FITQ's error ratio of 3.5 to 4 bits on Qwen4 gives for that matrix.
+ERROR_BARS = {8: 1e-4, 6: 1e-3, 4: 1e-2, 3.5: 2.2e-2, 3: 4e-2, 2.5: 4e-2, 2: 8e-2}
 SEED, SIGMA = 787, .025
 EXPERT_BATCH = 32          # routed projections per batched encode: one two-part stage of a 16-expert group
 
