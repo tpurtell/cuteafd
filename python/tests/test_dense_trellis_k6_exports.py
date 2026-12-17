@@ -697,6 +697,9 @@ def test_wide_input_programs_stand_beside_the_128_ones(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, wide=True)
     for families, (programs, policies, live) in expected.items():
         wide_programs, wide_policies, wide_live = parts(module, families)
+        # The widths stand beside the codebooks, not among them: the codebook map is the one of a tree without them.
+        assert module["shared_codebooks"](families) == plain["shared_codebooks"](families)
+        assert plain["wide_inputs"](families) == {} and module["wide_inputs"](families)
         is_wide = lambda p: "rotation" in p[2] or "prerotated" in p[2] or p[1] == "trellis_linear_fitq_a8_prequant"
         assert [p[:3] for p in wide_programs if not is_wide(p)] == [p[:3] for p in programs]
         assert [p for p in wide_policies if "rotation" not in p] == policies
