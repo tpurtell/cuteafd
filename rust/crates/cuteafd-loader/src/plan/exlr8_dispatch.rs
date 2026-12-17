@@ -33,6 +33,8 @@ pub fn native_plan_of(input: &PlanInput, selected: &str,
     let checkpoint = input.checkpoint();
     let family = super::family_registry::detect(checkpoint).context("EXLR8 family is not recognized")?;
     let (world, gpu_count, attention, mut resolved_layout) = native_options(selected, options, speculator, family.id())?;
+    // EXLR8 experts are no EXL3 experts.
+    resolved_layout.fitq_prefill.check_checkpoint(&checkpoint.snapshot, family.id(), None)?;
     let model = family.open(checkpoint)?;
     let (layers, first_moe_layer, _) = native::family_geometry(&checkpoint.config)?;
     let snapshot = &checkpoint.snapshot;

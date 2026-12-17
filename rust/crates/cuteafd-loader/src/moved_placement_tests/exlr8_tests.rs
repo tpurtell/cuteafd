@@ -164,6 +164,26 @@ mod tests {
     }
 
     #[test]
+    fn native_refuses_int8_prefill_by_model_name() {
+        use cuteafd_loader_placement::plan::fitq_prefill::Request;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), crate::plan::testing::glm5_flash_config(4).to_string()).unwrap();
+        for file in ["dense/exlr8-dense-000.safetensors", "experts/exlr8-layer-003.index.safetensors"] {
+            std::fs::create_dir(dir.path().join(file).parent().unwrap()).unwrap();
+            write(&dir.path().join(file), metadata(), vec![]);
+        }
+        for request in [Request::Auto, Request::Exact, Request::Int8] {
+            let options = super::super::PlanOptions { placement: cuteafd_loader_plan::plan::ExpertPlacement::Sparks { ranks: 4 },
+                layout: Some(cuteafd_loader_plan::plan::layout::LayoutOptions { fitq_prefill: request,
+                    rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES], ..Default::default() }),
+                ..Default::default() };
+            // The checkpoint has no tensors, so the others fail later.
+            let error = super::super::exlr8_dispatch::native_plan(dir.path(), "k4", &options, "off").err().unwrap().to_string();
+            assert_eq!(error.contains(": EXL3_PREFILL=int8 needs int8 prefill programs"), request == Request::Int8, "{request}: {error}");
+        }
+    }
+
+    #[test]
     fn native_refuses_unqualified_combinations_before_checkpoint_reads() {
         let mut options = super::super::PlanOptions { placement: cuteafd_loader_plan::plan::ExpertPlacement::Sparks { ranks: 4 },
             layout: Some(cuteafd_loader_plan::plan::layout::LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),

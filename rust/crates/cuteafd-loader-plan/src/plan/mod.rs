@@ -642,6 +642,8 @@ pub struct PlanOptions {
     #[cfg(any(test, feature = "test-support"))]
     pub inventory_workspace_manifest: Option<std::path::PathBuf>,
     pub fp8_prefill: fp8_prefill::Policy,
+    /// `EXL3_PREFILL` of a plan without a `layout`, whose own `fitq_prefill` applies otherwise.
+    pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     /// None preserves each family's qualified decode-view default.
     pub decode_lanes: Option<u8>,
     /// None (`auto`) resolves to 64 verify rows per lane.
@@ -684,6 +686,7 @@ impl Default for PlanOptions {
             #[cfg(any(test, feature = "test-support"))]
             inventory_workspace_manifest: None,
             fp8_prefill: Default::default(),
+            fitq_prefill: Default::default(),
             decode_lanes: None,
             decode_rows: None,
             draft_length: None,
@@ -707,7 +710,7 @@ impl Default for PlanOptions {
 impl PlanOptions {
     fn inventory_layout(&self) -> layout::LayoutOptions {
         #[allow(unused_mut)]
-        let mut layout = layout::LayoutOptions::default();
+        let mut layout = layout::LayoutOptions { fitq_prefill: self.fitq_prefill, ..Default::default() };
         #[cfg(any(test, feature = "test-support"))]
         if let Some(memory) = self.inventory_host_memory { layout.host_memory = Some(memory); }
         #[cfg(any(test, feature = "test-support"))]

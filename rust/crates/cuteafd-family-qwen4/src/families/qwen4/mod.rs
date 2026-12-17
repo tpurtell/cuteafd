@@ -1677,6 +1677,8 @@ impl Opened {
             dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library)), arenas: None };
         let source = self.embed_source()?;
         cuteafd_bench::context::set_resolved("mtp", &if with_mtp { args.mtp.min(engine::DECODE_ROWS - 1) } else { 0 }.to_string());
+        // FlashNext has no int8 prefill: auto and exact are the same launch.
+        cuteafd_bench::context::set_resolved_with_default("exl3-prefill", "exact", "exact");
         cuteafd_bench::context::set_rtx_expert_layers(admitted_experts.placement.onboard_layers);
         let admitted_target = admission::single_weights(args, &self.checkpoint, &self.cfg, layers, with_mtp)?;
         // The coordinator's dense records push in a group of this GPU alone when

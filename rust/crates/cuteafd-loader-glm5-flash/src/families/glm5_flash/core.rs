@@ -1757,6 +1757,14 @@ mod tests {
         assert!(!asked.executable() && format!("{:?}", asked.hints).contains(": EXL3_PREFILL=int8 needs int8 prefill programs"),
             "{}", cuteafd_loader_plan::plan::render(&asked));
 
+        // So is the same request without a layout, which reads its own default one.
+        for (request, refused) in [("auto", false), ("exact", false), ("int8", true)] {
+            let report = input.plan(&PlanOptions { layout: None, fitq_prefill: request.parse().map_err(anyhow::Error::msg)?,
+                inventory_workspace_manifest: base_layout.workspace_manifest.clone(), ..auto_opts.clone() })?;
+            assert_eq!(format!("{:?}", report.hints).contains(": EXL3_PREFILL=int8 needs int8 prefill programs"), refused,
+                "{request}: {}", cuteafd_loader_plan::plan::render(&report));
+        }
+
         // With int8 programs for one prefill capacity only, the package is incomplete: `auto` refuses it too, as the
         // engine does. `exact`, which does not need them, places the routed layers on the RTX.
         let partial = packages.join("rtx-tp2/m256-a8");
