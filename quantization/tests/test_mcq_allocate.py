@@ -16,7 +16,7 @@ def book(*widths):
     return SimpleNamespace(name="fitq", supports=lambda bits: bits in widths)
 
 
-WHOLE = book(1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8)
+WHOLE = book(1, 2, 3, 4, 5, 6, 7, 8)
 
 
 def rows(layers=2, experts=16, parts=PARTS, size=64):
@@ -27,7 +27,7 @@ def rows(layers=2, experts=16, parts=PARTS, size=64):
 def raised(matrices, relative, energy=lambda layer, expert: 1.0, uses=lambda layer, expert: 10 ** 9, widths=(3, 4),
            target=None):
     """The matrices at the upper width, every layer chosen from its own numbers only."""
-    split, out = Split(widths, sum(widths) / 2 if target is None else target, matrices, WHOLE), {}
+    split, out = Split(widths, sum(widths) / 2 if target is None else target, matrices, book(*widths)), {}
     for layer, members in split.layers.items():
         experts = {row.expert for row in members}
         out |= split.check(layer, split.choose(layer, {row.name: relative(row) for row in members},
@@ -64,9 +64,9 @@ def test_a_target_without_whole_numbers_is_refused_with_the_nearest_valid_ones()
             (4, PARTS[:2], (3, 4), 3.4, "3.25 and 3.5"),                          # pairs only: whole pairs
             (1, PARTS[:2], (3, 4), 3.5, "none")):
         with pytest.raises(ValueError, match=f"nearest that do: {near}$"):
-            Split(widths, target, rows(experts=experts, parts=parts), WHOLE)
+            Split(widths, target, rows(experts=experts, parts=parts), book(*widths))
         for valid in near.split(" and ") if near != "none" else ():
-            Split(widths, float(valid), rows(experts=experts, parts=parts), WHOLE)
+            Split(widths, float(valid), rows(experts=experts, parts=parts), book(*widths))
     uneven = [*rows(layers=1, experts=16), *[row for row in rows(experts=24) if row.layer == 1]]
     with pytest.raises(ValueError, match="nearest that do: 3.125 and 3.25$"):     # 3.1875 is whole in the first layer only
         Split((3, 4), 3.1875, uneven, WHOLE)
@@ -123,6 +123,12 @@ def test_impossible_splits_are_refused():
     for widths, book_ in (((4, 5), book(3, 4, 6)), ((4, 3), WHOLE)):
         with pytest.raises(ValueError, match="no widths"):
             Split(widths, 4.5, rows(), book_)
+    halves = book(3, 3.5, 4, 5)
+    for widths, between in (((3, 4), "3.5"), ((3, 5), "3.5, 4"), ((3.5, 5), "4")):           # 3 + 4 at 3.5 and all at 3.5
+        with pytest.raises(ValueError, match=rf"fitq has \[{between}\] bits between .* two neighbouring widths"):
+            Split(widths, sum(widths) / 2, rows(), halves)
+    for widths in ((3, 3.5), (3.5, 4), (4, 5)):
+        Split(widths, sum(widths) / 2, rows(), halves)
     for target in (3, 4, 4.5):
         with pytest.raises(ValueError, match="does not lie between"):
             Split((3, 4), target, rows(), WHOLE)

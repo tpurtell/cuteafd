@@ -107,6 +107,11 @@ class Split:
         self.lower, self.upper = widths
         if not self.lower < self.upper or not all(map(codebook.supports, widths)):
             raise ValueError(f"{codebook.name} has no widths {list(widths)}, the lower one first")
+        # A package is named by its mean. Between neighbours no other package has that mean: no single width, no other pair.
+        between = [part // 16 if part % 16 == 0 else part / 16 for part in range(int(16 * self.lower) + 1, int(16 * self.upper))]
+        between = [bits for bits in between if codebook.supports(bits)]
+        if between:
+            raise ValueError(f"{codebook.name} has {between} bits between {list(widths)}: a mix takes two neighbouring widths")
         lower, upper, mean = (Fraction(str(bits)) for bits in (*widths, target))
         if not lower < mean < upper:
             raise ValueError(f"a target of {target} bits does not lie between {list(widths)}")

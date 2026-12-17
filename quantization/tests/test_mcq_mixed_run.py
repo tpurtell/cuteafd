@@ -232,25 +232,26 @@ def test_a_stopped_run_resumes_to_the_same_package(mixed, host, snapshot, tmp_pa
     assert all((again / name).read_bytes() == (mixed[1] / name).read_bytes() for name in files)
 
 
-def test_other_widths_are_another_run(mixed, host, snapshot, tmp_path):
+def test_another_target_is_another_run(mixed, host, snapshot, tmp_path):
     case = Case(tmp_path, "other", snapshot, widths=MIX)
     with pytest.raises(RuntimeError, match="stopped here"):
         case.run(**stop_at("layer-01", 1))
     recipe = tmp_path / "other.toml"
-    recipe.write_text(recipe.read_text().replace("[3, 4]", "[2, 4]"))
+    recipe.write_text("expert_target = 3.25\n" + recipe.read_text())
     case.recipe = cli.Recipe.load(recipe)
-    assert case.recipe.expert_widths == (2, 4)
+    assert (case.recipe.expert_widths, case.recipe.expert_target) == (tuple(MIX), 3.25)
     with pytest.raises(journal.IdentityMismatch):
         case.run()
 
 
 def room(monkeypatch, size):
-    real = cli._admit
-    monkeypatch.setattr(cli, "_admit", lambda *arguments: min(size, real(*arguments)))
+    real, left = cli._admit, []
+    monkeypatch.setattr(cli, "_admit", lambda *arguments: (left.append(real(*arguments)), min(size, left[-1]))[1])
+    return left
 
 
 def test_hessians_that_wait_and_those_built_again_give_the_same_bytes(mixed, host, snapshot, tmp_path, monkeypatch):
-    room(monkeypatch, 5 << 20)
+    left = room(monkeypatch, 5 << 20)
     case = Case(tmp_path, "room", snapshot, widths=MIX)
     case.run(workers=2, layers=2)
     for unit in ("layer-00", "layer-01"):
@@ -258,6 +259,9 @@ def test_hessians_that_wait_and_those_built_again_give_the_same_bytes(mixed, hos
         assert (want["hessians_kept"], want["hessians_rebuilt"]) == (64, 0)
         assert 0 < got["hessians_kept"] < 64 and got["hessians_kept"] + got["hessians_rebuilt"] == 64
         assert got["modules"] == want["modules"] and got["predicted_errors"] == want["predicted_errors"]
+    events = [json.loads(line) for line in (case.root / "journal/events.jsonl").read_text().splitlines()]
+    (pool,) = next(row for row in events if row["event"] == "admission")["memory"]["pools"]
+    assert left == [pool["available"] - pool["required"] - cli.UNPLANNED_BYTES]
 
 
 def test_another_hessian_in_the_encode_stops_it(mixed, host, snapshot, tmp_path, monkeypatch):
