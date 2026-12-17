@@ -148,7 +148,7 @@ def test_a_mix_is_the_fixed_packages_matrices_byte_for_byte(fixed, mixed):
 def test_a_target_sets_the_share_of_every_layer(host, snapshot, tmp_path):
     case = Case(tmp_path, "share", snapshot, widths=MIX, target=3.25)
     case.run(layers=2)
-    (package,) = cli.packages(case.recipe, SimpleNamespace(repo="org/Model"), case.root)
+    (package,) = case.output.iterdir()
     assert package.name.endswith("-FITQp-K3P25-MC")
     for unit in ("layer-00", "layer-01"):
         rows = json.loads((case.root / "journal/metrics" / package.name / f"{unit}.json").read_text())
@@ -201,7 +201,7 @@ def test_verify_reads_the_widths_back_from_the_run(mixed):
     rows = next((case.root / "journal/metrics" / package.name).glob("layer-01.json"))
     stored = rows.read_text()
     changed = json.loads(stored)
-    row = next(row for row in changed if row["module"].endswith("down_proj") and row["bits"] == 3)
+    row = next(row for row in changed if ".mlp.experts." in row["module"] and row["bits"] == 3)
     row["bits"] = 4
     rows.write_text(json.dumps(changed))
     try:
