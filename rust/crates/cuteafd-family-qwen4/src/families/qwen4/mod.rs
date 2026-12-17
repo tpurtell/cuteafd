@@ -1567,6 +1567,8 @@ impl Opened {
         if self.cfg.architecture == Qwen4Architecture::Moe {
             return self.with_moe_engine_media(args, media, body);
         }
+        // FlashNext has no int8 prefill, on one RTX or two: auto and exact are the same launch.
+        cuteafd_bench::context::set_resolved_with_default("exl3-prefill", "exact", "exact");
         let requested = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
         let selected = if args.split_device.is_some() {
             ensure!(requested.is_none() || requested == Some(cuteafd_loader_placement::placement::AttentionPlacement::Layers),
@@ -1678,8 +1680,6 @@ impl Opened {
             dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library)), arenas: None };
         let source = self.embed_source()?;
         cuteafd_bench::context::set_resolved("mtp", &if with_mtp { args.mtp.min(engine::DECODE_ROWS - 1) } else { 0 }.to_string());
-        // FlashNext has no int8 prefill: auto and exact are the same launch.
-        cuteafd_bench::context::set_resolved_with_default("exl3-prefill", "exact", "exact");
         cuteafd_bench::context::set_rtx_expert_layers(admitted_experts.placement.onboard_layers);
         let admitted_target = admission::single_weights(args, &self.checkpoint, &self.cfg, layers, with_mtp)?;
         // The coordinator's dense records push in a group of this GPU alone when
@@ -3459,6 +3459,45 @@ fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<'
         println!("last-row logits: argmax engine {} golden {} cosine {cosine:.6}", argmax(logits), argmax(&last));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod resolved_settings_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Command {
+        #[command(flatten)]
+        engine: EngineArgs,
+    }
+
+    /// Both FlashNext launches run on a CPU library until it lacks a program, past the point where they split.
+    #[test]
+    fn one_and_two_rtx_report_the_exact_prefill_they_run() -> Result<()> {
+        use cuteafd_loader_placement::plan::testing::{qwen4_config, write_snapshot};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        for gpu in [0, 1] { fixture.configure_memory(&fixture.load()?, gpu, 1 << 30)?; }
+        let config = qwen4_config(2);
+        write_snapshot(fixture.directory(), &config, &cuteafd_loader_qwen4::plan::testing::qwen4_coordinator(&config, false), None);
+        let manifest = fixture.directory().join("manifest.json");
+        std::fs::write(&manifest, r#"{"capacities": {"max_context": 4096}}"#)?;
+        let [snapshot, manifest] = [fixture.directory(), &manifest].map(|path| path.to_str().unwrap().to_owned());
+        for (launch, extra) in [("two RTX", &["--split-device", "1"][..]), ("one RTX", &[])] {
+            let opened = Opened { checkpoint: Checkpoint::open(fixture.directory())?, cfg: Qwen4Config::from_hf(&config)?,
+                library: std::sync::Arc::new(fixture.load()?), experts: None, moe: None };
+            let args = Command::try_parse_from(["fixture", "--snapshot", &snapshot, "--native-lib", "unused", "--manifest", &manifest,
+                "--max-context-tokens", "4096"].iter().chain(extra))?.engine;
+            let (result, settings) = cuteafd_bench::context::capture_resolved(|| opened.with_engine(&args, |_| Ok(())));
+            assert!(result.is_err(), "{launch}: the fixture has no programs");
+            let mut context = cuteafd_bench::context::ServerContext::default();
+            settings.apply(&mut context);
+            let value = |name: &str| context.settings.iter().find(|setting| setting.name == name).and_then(|setting| setting.value.clone());
+            assert!(value("decode-rows").is_some(), "{launch} stopped too early: {:#}", result.unwrap_err());
+            assert_eq!(value("exl3-prefill").as_deref(), Some("exact"), "{launch}");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
