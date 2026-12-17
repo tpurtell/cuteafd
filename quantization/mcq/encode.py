@@ -445,11 +445,15 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
         rows, gamma, _, identity = bank.selection(expert)
         accumulator = contract.accumulator(weights[expert][parts[0]].shape[1], device, defer_status=True)
         offset = 0
-        for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
-            count = len(chunk)
-            accumulator.add(math.capture(stage, chunk, weights[expert], gamma[offset:offset + count], workspace))
-            offset += count
-        raw = raw_hessian(accumulator, identity_rows=identity)
+        try:
+            for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
+                count = len(chunk)
+                accumulator.add(math.capture(stage, chunk, weights[expert], gamma[offset:offset + count], workspace))
+                offset += count
+            # On the device a bad chunk shows here. Nobody has seen anything of this Hessian yet.
+            raw = raw_hessian(accumulator, identity_rows=identity)
+        except ValueError as error:
+            raise ValueError(f"the Hessian of {math.name(expert, parts[0])}: {error}") from error
         del accumulator
         if raw["count"] < contract.min_expert_rows:
             raise ValueError(f"routed expert Hessian needs at least {contract.min_expert_rows} effective rows")

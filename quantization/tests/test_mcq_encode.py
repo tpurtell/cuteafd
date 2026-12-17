@@ -1,4 +1,5 @@
 """Encoding: the codebook-generic fork codec, parity with the GLM Flash MUL1 encode, widths and the expert pool."""
+from dataclasses import replace
 import math
 from pathlib import Path
 import sys
@@ -725,6 +726,50 @@ def test_expert_pool_surfaces_worker_and_commit_errors_and_releases_leases():
     with pytest.raises(ValueError, match="different number of expert groups"):
         encode.fit_groups(bank, spec, math, units[:-1], Leases(tensors), codecs=(synthetic.Codec(),), contract=None,
                           workers=1, commit=None, reducer=None, device="cpu")
+
+
+class LateAccumulator:
+    """The fused accumulator's ``defer_status`` on the host: a bad chunk shows at the snapshot."""
+
+    def __init__(self, width, device, *, defer_status):
+        assert defer_status
+        self.inner, self.error = calibrate._k128(width, device), None
+
+    def add(self, rows):
+        try:
+            if self.error is None:
+                self.inner.add(rows)
+        except ValueError as error:
+            self.error = error
+
+    def snapshot(self):
+        if self.error is not None:
+            raise self.error
+        return self.inner.snapshot()
+
+    count = property(lambda self: 10000 if self.error is not None else self.inner.count)
+
+
+@pytest.mark.parametrize("codecs", [(), (synthetic.Codec(),)])
+def test_a_bad_chunk_in_the_middle_names_its_matrix_and_nothing_of_its_hessian_is_used(codecs):
+    bank, math, tensors, spec, units = routed_layer()
+    seen, committed, chunks, capture = [], [], [], math.capture
+
+    def broken(stage, chunk, weights, gamma, workspace):
+        rows = capture(stage, chunk, weights, gamma, workspace)
+        if stage == 1 and torch.equal(weights["up"], tensors[math.name(5, "up")][0]):
+            chunks.append(len(rows))
+            if len(chunks) == 2:
+                rows = torch.full_like(rows, float("nan"))
+        return rows
+    math.capture = broken
+    observer = SimpleNamespace(take=lambda experts, stage: {}, seen=lambda expert, stage, *_, **__: seen.append((expert, stage)))
+    with pytest.raises(ValueError, match=f"the Hessian of {math.name(5, 'down')}: nonfinite"):
+        encode.fit_groups(bank, replace(spec, chunk_rows=16), math, units, Leases(tensors), codecs=codecs,
+                          contract=SimpleNamespace(accumulator=LateAccumulator, min_expert_rows=64), workers=1,
+                          commit=lambda group, results: committed.append(group), reducer=None, device="cpu", observer=observer)
+    assert len(chunks) > 2                                                  # the fault was not in the last chunk
+    assert (5, 0) in seen and (4, 1) not in seen and (5, 1) not in seen and committed in ([], [0])
 
 
 def test_a_failed_drafter_source_write_releases_the_lease_before_dispatch():
