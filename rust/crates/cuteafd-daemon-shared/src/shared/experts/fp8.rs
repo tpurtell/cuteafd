@@ -1604,10 +1604,20 @@ mod tests {
         for odd in [1, 16, 128] {
             fixture.configure_fp8_odd_recipe(&library, odd)?;
             let error = format!("{:#}", load().err().context("a differing decode capacity must not load")?);
-            assert!(error.contains("decode capacity") && error.contains("m1 computes"), "m{odd}: {error}");
+            // With an odd m1 every other capacity differs from it; the first one is named.
+            let named = if odd == 1 { 16 } else { odd };
+            assert!(error.contains(&format!("decode capacity m{named} computes")) && error.contains("m1 computes"),
+                "odd m{odd}: {error}");
         }
         fixture.configure_fp8_odd_recipe(&library, 0)?;
-        load()
+        load()?;
+        // Without m128, waves of 17 to 128 rows would run in m256.
+        let mut gap = words;
+        gap[9..14].copy_from_slice(&[3, 1, 16, 256, 0]);
+        fixture.configure_fp8(&library, &gap, &[256, 256, 256, 0, 0, 0, 0, 0])?;
+        let error = format!("{:#}", load().err().context("a decode wave in an unstated capacity must not load")?);
+        assert!(error.contains("waves of 17 to 128 rows would run in m256"), "{error}");
+        Ok(())
     }
 
     use super::{resident_admission, validate_bf16_package};

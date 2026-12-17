@@ -224,18 +224,43 @@ def decode_recipes(programs: list[dict]) -> list[dict]:
     return [{"capacity": capacity, "recipe": recipe} for capacity, recipe in recipes.items()]
 
 
+def decode_reach(capacities: list[int]) -> list[int]:
+    """The capacities a wave of 1..DECODE_ROWS rows can run in. A launch takes the first that
+    fits, so that is every one below DECODE_ROWS and the first from there on, however wide."""
+    wide = [c for c in capacities if c >= DECODE_ROWS]
+    return sorted(c for c in capacities if c < DECODE_ROWS) + sorted(wide)[:1]
+
+
 def check_decode_recipes(name: str, capacities: list[int], recipes: list[dict] | None) -> None:
-    """A row's bits must not depend on the rows beside it: one recipe for every decode capacity."""
-    stated = {entry["capacity"]: entry["recipe"] for entry in recipes or []}
-    missing = [c for c in capacities if c <= DECODE_ROWS and not stated.get(c)]
+    """A row's bits must not depend on the rows beside it: one recipe, m1's, for every capacity
+    a decode wave can run in. The engine applies the same rule at load (``check_decode_recipes``
+    in cuteafd-ffi). Where all decode waves run in one wide capacity there is nothing to compare."""
+    reach = decode_reach(capacities)
+    if not reach:
+        raise ValueError(f"{name}: no capacity")
+    if len(reach) == 1 and reach[0] > DECODE_ROWS:
+        return
+    stated = {}
+    for entry in recipes if isinstance(recipes, list) else [] if recipes is None else [recipes]:
+        if not (isinstance(entry, dict) and isinstance(entry.get("capacity"), int) and entry["capacity"] not in stated
+                and isinstance(entry.get("recipe"), dict) and entry["recipe"]):
+            raise ValueError(f"{name}: malformed decode recipe entry {entry!r:.200}; export the package again")
+        stated[entry["capacity"]] = entry["recipe"]
+    missing = [c for c in reach if c not in stated]
+    if missing and missing[0] > DECODE_ROWS:
+        raise ValueError(f"{name}: waves of {reach[-2] + 1} to {DECODE_ROWS} rows would run in m{missing[0]}, "
+                         f"which has no decode recipe; export m{DECODE_ROWS} too")
     if missing:
         raise ValueError(f"{name}: decode capacities {missing} have no decode recipe; export the package again")
-    first = min(stated, default=None)
-    for capacity, recipe in stated.items():
-        stages = [stage for stage in sorted(set(recipe) | set(stated[first])) if recipe.get(stage) != stated[first].get(stage)]
+    if len(reach) > 1 and reach[0] != 1:
+        raise ValueError(f"{name}: decode capacities {reach} have no m1 to compare with; export m1 too")
+    canonical = stated[reach[0]]
+    for capacity in reach[1:]:
+        recipe = stated[capacity]
+        stages = [stage for stage in sorted(set(recipe) | set(canonical)) if recipe.get(stage) != canonical.get(stage)]
         if stages:
-            raise ValueError(f"{name}: m{capacity} computes {stages} differently from m{first}: "
-                             f"{[recipe.get(s) for s in stages]} against {[stated[first].get(s) for s in stages]}")
+            raise ValueError(f"{name}: m{capacity} computes {stages} differently from m1: "
+                             f"{[recipe.get(s) for s in stages]} against {[canonical.get(s) for s in stages]}")
 
 
 def capacity_scratch(programs: list[dict]) -> list[dict]:

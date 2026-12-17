@@ -450,14 +450,31 @@ pub fn fp8_slot_io_bytes_for_input(hidden: usize, topk: usize, input: usize, cap
         .and_then(|bytes| bytes.checked_mul(capacity)).context("native slot I/O size overflow")
 }
 
-/// Launch takes the first capacity that fits, so a row may run in any decode
-/// capacity: all of them must compute it the same way. A package with a single
-/// one (Ling's fixed m64) has nothing to compare, but must still state it.
+/// The capacities a wave of 1..=[`FP8_MOE_DECODE_ROWS`] rows can run in. Launch takes the
+/// first that fits, so that is every one below the limit and the first from there on,
+/// however wide. `capacities` ascend (`from_words`).
+fn decode_reach(capacities: &[usize]) -> &[usize] {
+    let end = capacities.iter().position(|&capacity| capacity >= FP8_MOE_DECODE_ROWS)
+        .map_or(capacities.len(), |first| first + 1);
+    &capacities[..end]
+}
+
+/// Every capacity a decode wave can run in must compute a row as m1 does. With a single
+/// one there is nothing to compare: a wide one has no decode recipe, a decode capacity
+/// (Ling's fixed m64) must still state its own. The packager's `check_decode_recipes`
+/// applies the same rule.
 fn check_decode_recipes(capacities: &[usize], mut query: impl FnMut(usize) -> Result<String>) -> Result<()> {
-    let recipes = capacities.iter().filter(|&&capacity| capacity <= FP8_MOE_DECODE_ROWS)
-        .map(|&capacity| Ok((capacity, query(capacity)?))).collect::<Result<Vec<_>>>()?;
+    let reach = decode_reach(capacities);
+    let widest = *reach.last().context("FP8 expert package has no capacity")?;
+    if reach.len() == 1 && widest > FP8_MOE_DECODE_ROWS { return Ok(()); }
+    let recipes = reach.iter().map(|&capacity| {
+        let recipe = query(capacity);
+        if capacity <= FP8_MOE_DECODE_ROWS { return Ok((capacity, recipe?)); }
+        Ok((capacity, recipe.with_context(|| format!("waves of {} to {FP8_MOE_DECODE_ROWS} rows would run in \
+            m{capacity}; export m{FP8_MOE_DECODE_ROWS} too", reach[reach.len() - 2] + 1))?))
+    }).collect::<Result<Vec<_>>>()?;
     if recipes.len() > 1 {
-        crate::ExpertReductionPlan::uniform(&recipes, FP8_MOE_DECODE_ROWS).context("FP8 expert package")?;
+        crate::ExpertReductionPlan::uniform(&recipes, widest).context("FP8 expert package")?;
     }
     Ok(())
 }
@@ -1109,7 +1126,7 @@ mod metadata_tests {
         let capacities = [1, 16, 80, 128, 256, 4096];
         let mut queried = Vec::new();
         check_decode_recipes(&capacities, |capacity| { queried.push(capacity); Ok("one".into()) }).unwrap();
-        assert_eq!(queried, [1, 16, 80, 128], "wide capacities have no decode recipe");
+        assert_eq!(queried, [1, 16, 80, 128], "no decode wave runs wider than m128 here");
         for bad in [16, 80, 128] {
             let error = format!("{:#}", check_decode_recipes(&capacities, |capacity|
                 Ok(if capacity == bad { "other" } else { "one" }.into())).unwrap_err());
@@ -1123,6 +1140,26 @@ mod metadata_tests {
         check_decode_recipes(&[64], |_| Ok("fixed".into())).unwrap();
         assert!(check_decode_recipes(&[64], |_| anyhow::bail!("silent")).is_err());
         assert!(check_decode_recipes(&[16, 64], |_| Ok("one".into())).is_err(), "no m1");
+    }
+
+    #[test]
+    fn every_capacity_a_decode_wave_can_run_in_is_compared() {
+        // As the packager states them: decode capacities only. The same table is in
+        // scripts/tests/test_decode_recipe.py.
+        let stated = |capacity: usize| { ensure!(capacity <= 128, "no recipe for m{capacity}"); Ok("one".to_owned()) };
+        for accepted in [&[1, 16, 80, 128, 256, 4096][..], &[256, 4096], &[2752], &[4096], &[64], &[1, 128]] {
+            check_decode_recipes(accepted, stated).unwrap_or_else(|error| panic!("{accepted:?}: {error:#}"));
+        }
+        for (refused, first) in [(&[1, 16, 256][..], 17), (&[1, 256], 2), (&[16, 4096], 17)] {
+            let error = format!("{:#}", check_decode_recipes(refused, stated).unwrap_err());
+            assert!(error.contains(&format!("waves of {first} to 128 rows")) && error.contains("export m128"), "{error}");
+        }
+        // A wide one that states m1's recipe is as good as m128, another recipe is refused.
+        check_decode_recipes(&[1, 16, 256], |_| Ok("one".into())).unwrap();
+        let error = format!("{:#}", check_decode_recipes(&[1, 16, 256], |capacity|
+            Ok(if capacity == 256 { "other" } else { "one" }.into())).unwrap_err());
+        assert!(error.contains("m256 computes"), "{error}");
+        assert!(check_decode_recipes(&[], stated).is_err());
     }
 
     #[test]

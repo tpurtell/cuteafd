@@ -133,6 +133,41 @@ def test_verify_refuses_a_manifest_with_another_or_no_decode_recipe(tmp_path):
         package.verify(manifest_package(tmp_path / "old", None))
 
 
+def recipes_of(*capacities, **changed):
+    return [{"capacity": c, "recipe": {**RECIPE, **({"down": {"k": 1}} if changed.get("odd") == c else {})}} for c in capacities]
+
+
+@pytest.mark.parametrize("capacities,stated", [  # the engine's test has the same table (fp8_moe.rs)
+    ([1, 16, 80, 128, 256, 4096], [1, 16, 80, 128]), ([256, 4096], []), ([2752], []), ([4096], []), ([64], [64]), ([1, 128], [1, 128])])
+def test_capacities_no_decode_wave_can_tell_apart_are_accepted(capacities, stated):
+    package.check_decode_recipes("layout", capacities, recipes_of(*stated))
+
+
+@pytest.mark.parametrize("capacities,stated,error", [
+    ([1, 16, 256], [1, 16], r"waves of 17 to 128 rows would run in m256, which has no decode recipe; export m128"),
+    ([1, 256], [1], r"waves of 2 to 128 rows would run in m256"),
+    ([16, 4096], [16], r"waves of 17 to 128 rows would run in m4096"),
+    ([16, 64], [16, 64], "no m1 to compare with"), ([64], [], r"\[64\] have no decode recipe"),
+    ([1, 16, 128], [1, 128], r"\[16\] have no decode recipe"), ([], [], "no capacity")])
+def test_every_capacity_a_decode_wave_can_run_in_is_compared(capacities, stated, error):
+    with pytest.raises(ValueError, match=error):
+        package.check_decode_recipes("layout", capacities, recipes_of(*stated))
+    if 256 in capacities:  # stating a recipe is not enough, it must be m1's
+        package.check_decode_recipes("layout", capacities, recipes_of(*capacities))
+        with pytest.raises(ValueError, match=r"m256 computes \['down'\] differently from m1"):
+            package.check_decode_recipes("layout", capacities, recipes_of(*capacities, odd=256))
+
+
+def test_a_malformed_manifest_entry_is_named():
+    good = recipes_of(1, 16)
+    for bad in ("text", {"capacity": 16}, {"recipe": RECIPE}, {"capacity": "16", "recipe": RECIPE},
+                {"capacity": 16, "recipe": []}, {"capacity": 16, "recipe": {}}, good[0]):
+        with pytest.raises(ValueError, match="layout: malformed decode recipe entry"):
+            package.check_decode_recipes("layout", [1, 16], [good[0], bad])
+    with pytest.raises(ValueError, match="malformed"):
+        package.check_decode_recipes("layout", [1, 16], {"capacity": 1})
+
+
 def test_a_failed_export_names_the_program(tmp_path):
     from types import SimpleNamespace
     with pytest.raises(ValueError, match="fp8moe_x_m64: this SparkInfer source states no decode recipes"):

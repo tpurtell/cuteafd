@@ -521,9 +521,9 @@ mod tests {
         // ABI7 | format=2 (Mxfp4) | activation=5 (Relu2) | projection=1 (Bf16)
         let mut words = [
             7 | (2 << 8) | (5 << 16) | (1 << 24),
-            8192, 1024, 256, 8, 4096, 4, 7, 0, 2, 16, 4096, 0, 0, 0, 0, 0, 0, 1.0f32.to_bits(), 0,
+            8192, 1024, 256, 8, 4096, 4, 7, 0, 4, 1, 16, 128, 4096, 0, 0, 0, 0, 1.0f32.to_bits(), 0,
         ];
-        fixture.configure_fp8(&library, &words, &[1024, 4096, 0, 0, 0, 0, 0, 0])?;
+        fixture.configure_fp8(&library, &words, &[1024, 1024, 4096, 4096, 0, 0, 0, 0])?;
 
         let mut config = crate::shared::experts::service::NativeExpertServiceConfig {
             attention: Default::default(),
@@ -582,13 +582,13 @@ mod tests {
 
         // Incompatible package activation (SiLU instead of ReLU^2) must be rejected by metadata check.
         words[0] = 7 | (2 << 8) | (1 << 16) | (1 << 24);
-        fixture.configure_fp8(&library, &words, &[1024, 4096, 0, 0, 0, 0, 0, 0])?;
+        fixture.configure_fp8(&library, &words, &[1024, 1024, 4096, 4096, 0, 0, 0, 0])?;
         assert!(super::fp8::package_metadata(&tp4_w1024, &layer_tensors, &[1], 4, 0, slicing).is_err());
 
         // Native E2 partial replies now exist, but a generic package never
         // substitutes for their actual source-locked native program table.
         words[0] = 7 | (2 << 8) | (5 << 16) | (1 << 24);
-        fixture.configure_fp8(&library, &words, &[1024, 4096, 0, 0, 0, 0, 0, 0])?;
+        fixture.configure_fp8(&library, &words, &[1024, 1024, 4096, 4096, 0, 0, 0, 0])?;
         let error = super::WarmModules::load(&library, &catalog, &config, None)
             .err()
             .context("Ergo MXFP4 WarmModules::load must fail closed without native program table")?;
