@@ -394,6 +394,7 @@ impl<'a> NativePrograms<'a> {
     /// Refuse a package without the dense EXL3 programs of every matrix. One error names everything it lacks.
     pub fn require_trellis_programs(&self, package: &Value) -> Result<()> {
         use cuteafd_ffi::dense_trellis::{validate_package_geometry_bits, TrellisDType};
+        use std::collections::{BTreeMap, BTreeSet};
         let mut missing = Vec::new();
         for layout in self.trellis.values().flatten() {
             let Matrix::Dense { k, n, side, f32, .. } = Matrix::of(layout)? else { continue };
@@ -404,7 +405,31 @@ impl<'a> NativePrograms<'a> {
                     if side == 2 { " input half" } else { "" }));
             }
         }
-        missing.extend(cuteafd_ffi::v41_core::missing(package, &self.own_programs()?)?);
+        let missing_v41 = cuteafd_ffi::v41_core::missing(package, &self.own_programs()?)?;
+        let missing_v41_set: BTreeSet<&str> = missing_v41.iter().map(String::as_str).collect();
+        let by_name: BTreeMap<&str, &Value> = package["programs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|program| program["name"].as_str().map(|name| (name, program)))
+            .collect();
+        let mut checked_fused = BTreeSet::new();
+        for layout in self.trellis.values().flatten() {
+            let Some(fused) = Matrix::of(layout)?.fused_decode_program() else { continue };
+            if !checked_fused.insert(fused.clone()) || missing_v41_set.contains(fused.as_str()) {
+                continue;
+            }
+            let full = format!("{}{fused}", cuteafd_ffi::v41_core::PREFIX);
+            let want = v41_routes::FUSED_DECODE_ROWS as u64;
+            let cap_ok = by_name.get(full.as_str()).is_some_and(|entry| {
+                entry["capacity_rows"].as_u64() == Some(want)
+                    && entry["geometry"]["exact_row_cap"].as_u64() == Some(want)
+            });
+            if !cap_ok {
+                missing.push(format!("{fused} (expected capacity_rows={want} and geometry.exact_row_cap={want})"));
+            }
+        }
+        missing.extend(missing_v41);
         ensure!(missing.is_empty(), "the dense_trellis_k6 package lacks V4.1 EXL3 programs: {}", missing.join(", "));
         Ok(())
     }
@@ -1135,12 +1160,37 @@ pub(super) mod tests {
                 }
             }
             assert_eq!(own.iter().filter(|name| name.ends_with("_f32")).count(), 2, "the vocabulary only decodes: {own:?}");
+            let entry_for = |name: &str, cap: Option<u64>, exact_cap: Option<u64>| {
+                let mut entry = json!({"name": format!("dense_trellis_k6_{name}")});
+                if name.starts_with("v41_mul1_decode_") {
+                    if let Some(c) = cap { entry["capacity_rows"] = json!(c); }
+                    if let Some(ec) = exact_cap { entry["geometry"] = json!({"exact_row_cap": ec}); }
+                }
+                entry
+            };
+            let cap = v41_routes::FUSED_DECODE_ROWS as u64;
             let package = |without: &str| json!({"families": {"dense_trellis_k6": {"v41_programs": own, "row_policies": []}},
-                "programs": own.iter().filter(|name| *name != without).map(|name| json!({"name": format!("dense_trellis_k6_{name}")})).collect::<Vec<_>>()});
+                "programs": own.iter().filter(|name| *name != without).map(|name| entry_for(name, Some(cap), Some(cap))).collect::<Vec<_>>()});
             assert!(cuteafd_ffi::v41_core::missing(&package(""), &own)?.is_empty());
+            let valid_caps_err = format!("{:#}", exl3.require_trellis_programs(&package("")).unwrap_err());
+            assert!(!valid_caps_err.contains("capacity_rows=128"), "{valid_caps_err}");
             for name in &own {
                 let error = format!("{:#}", exl3.require_trellis_programs(&package(name)).unwrap_err());
                 assert!(error.contains(name), "{error}");
+            }
+            // Keeping every program name but supplying legacy 64-row fused metadata must still fail placement.
+            let fused_head = exl3.exl3(false, &[(5120, VOCAB)])?.context("head")?[0]
+                .fused_decode_program()
+                .expect("fused decode head program");
+            for (bad_cap, bad_exact) in [(Some(64), Some(64)), (Some(64), Some(cap)), (Some(cap), Some(64)), (None, None)] {
+                let stale = json!({
+                    "families": {"dense_trellis_k6": {"v41_programs": own, "row_policies": []}},
+                    "programs": own.iter().map(|name| {
+                        if name == &fused_head { entry_for(name, bad_cap, bad_exact) } else { entry_for(name, Some(cap), Some(cap)) }
+                    }).collect::<Vec<_>>()
+                });
+                let error = format!("{:#}", exl3.require_trellis_programs(&stale).unwrap_err());
+                assert!(error.contains(&fused_head) && error.contains("capacity_rows=128"), "{error}");
             }
         }
         Ok(())

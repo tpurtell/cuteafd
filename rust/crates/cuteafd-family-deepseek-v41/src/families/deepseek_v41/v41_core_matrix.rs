@@ -1228,10 +1228,24 @@ pub(crate) mod tests {
                         cm.begin_step(stream, Step::Decode);
                         unsafe { cm.launch_wo_a(cap, inp.buffer, freq.buffer, &wo_a, out.buffer, stream)?; }
                         let launches = fixture.program_launches(&library)?;
-                        assert_eq!(launches.len(), expected_pieces, "wo_a cap={cap}");
-                        for launch in &launches {
-                            assert_eq!(all_entries[launch.index as usize]["name"], "dense_trellis_k6_v41_wo_a_decode_k5_s8");
-                            assert!(launch.scalars[0] <= v41_routes::DECODE_ROWS as u64);
+                        let expected_wo_a: Vec<(usize, usize)> = if cap <= v41_routes::DECODE_ROWS {
+                            vec![(0, cap)]
+                        } else {
+                            vec![(0, v41_routes::DECODE_ROWS), (v41_routes::DECODE_ROWS, cap - v41_routes::DECODE_ROWS)]
+                        };
+                        assert_eq!(launches.len(), expected_wo_a.len(), "wo_a cap={cap}");
+                        for (launch, (first, count)) in launches.iter().zip(expected_wo_a) {
+                            let entry = &all_entries[launch.index as usize];
+                            assert_eq!(entry["name"], "dense_trellis_k6_v41_wo_a_decode_k5_s8");
+                            assert_eq!(launch.scalars[0], count as u64, "wo_a cap={cap} first={first}");
+                            for (ptr_meta, &addr) in entry["pointers"].as_array().unwrap().iter().zip(&launch.ptrs) {
+                                match ptr_meta["name"].as_str().unwrap() {
+                                    "x" => assert_eq!(addr, inp.buffer.ptr as usize + first * 65536, "wo_a cap={cap} first={first} x"),
+                                    "frequencies" => assert_eq!(addr, freq.buffer.ptr as usize + first * 256, "wo_a cap={cap} first={first} frequencies"),
+                                    "output" => assert_eq!(addr, out.buffer.ptr as usize + first * 16384, "wo_a cap={cap} first={first} output"),
+                                    _ => {}
+                                }
+                            }
                         }
                         continue;
                     };
