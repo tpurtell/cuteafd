@@ -103,26 +103,50 @@ impl MediaBackings {
     /// Destroy through `<prefix>_destroy_backings` and retire each backing
     /// whose free native reports as successful; a failed free stays live.
     ///
+    /// Both backings are detached from the ledger before native runs `cudaFree`
+    /// so a parallel allocation reusing either address keeps its new entry,
+    /// while any backing native did not free is restored.
+    ///
     /// # Safety
     /// `owner` is live, exclusively held, and never used again.
     pub(crate) unsafe fn destroy(&mut self, library: &Library, prefix: &str, owner: *mut c_void) -> i32 {
         let symbol = format!("{prefix}_destroy_backings");
         // SAFETY: versioned native ABI.
         let Ok(destroy) = (unsafe { library.get::<DestroyBackings>(symbol.as_bytes()) }) else { return -1 };
+        let pending_weights = memory_ledger::begin_free(self.weights);
+        let pending_workspace = memory_ledger::begin_free(self.workspace);
         let mut released = 0u32;
         // SAFETY: forwarded from this function's contract.
         let status = unsafe { destroy(owner, &mut released) };
-        self.retire(released);
+        self.finish_destroy(released, pending_weights, pending_workspace);
         status
     }
 
-    fn retire(&mut self, released: u32) {
+    fn finish_destroy(
+        &mut self,
+        released: u32,
+        pending_weights: memory_ledger::PendingFree,
+        pending_workspace: memory_ledger::PendingFree,
+    ) {
         if released & RELEASED_WEIGHTS != 0 && self.weights != 0 {
-            memory_ledger::record_released(std::mem::take(&mut self.weights));
+            self.weights = 0;
+            pending_weights.commit();
+        } else {
+            pending_weights.restore();
         }
         if released & RELEASED_WORKSPACE != 0 && self.workspace != 0 {
-            memory_ledger::record_released(std::mem::take(&mut self.workspace));
+            self.workspace = 0;
+            pending_workspace.commit();
+        } else {
+            pending_workspace.restore();
         }
+    }
+
+    #[cfg(test)]
+    fn retire(&mut self, released: u32) {
+        let pending_weights = memory_ledger::begin_free(self.weights);
+        let pending_workspace = memory_ledger::begin_free(self.workspace);
+        self.finish_destroy(released, pending_weights, pending_workspace);
     }
 }
 
@@ -210,5 +234,61 @@ mod tests {
         backings.retire(RELEASED_WEIGHTS | RELEASED_WORKSPACE);
         backings.retire(RELEASED_WEIGHTS | RELEASED_WORKSPACE);
         assert_eq!(snapshot().total(Space::Device, 51), 0);
+    }
+
+    #[test]
+    fn media_backings_destroy_preserves_recycled_addresses_during_native_free() -> anyhow::Result<()> {
+        let _ledger = test_guard();
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = 53;
+        let tags = MediaTags::new("test/tower-race");
+        let native = NativeTags::new(tags).unwrap();
+        fixture.media_configure(&library, false, false)?;
+        let mut owner = std::ptr::null_mut();
+        // SAFETY: fixture export with the tower create ABI; tags outlive the call.
+        let status = unsafe {
+            library.lib.get::<FixtureCreate>(b"cuteafd_fixture_media_create")?(
+                4096, 1024, &native.raw(), &mut owner)
+        };
+        assert_eq!(status, 0);
+        // SAFETY: live fixture owner.
+        let mut backings = unsafe {
+            MediaBackings::created(&library.lib, "cuteafd_fixture_media", status, owner, device, tags)
+        }.map_err(|(s, _)| anyhow::anyhow!("create failed {s}"))?;
+        assert_eq!(snapshot().total(Space::Device, device), 5120);
+
+        struct RecycleCtx {
+            device: i32,
+            recycled: Vec<usize>,
+        }
+        unsafe extern "C" fn recycle_on_free(addr: usize, ctx: *mut c_void) {
+            // SAFETY: ctx points to the live stack struct during synchronous destroy().
+            let ctx = unsafe { &mut *(ctx as *mut RecycleCtx) };
+            let tag = memory_ledger::Tag::workspace("test/media-recycled");
+            memory_ledger::record_tagged(Space::Device, ctx.device, addr, 8192, tag);
+            ctx.recycled.push(addr);
+        }
+
+        let mut ctx = RecycleCtx { device, recycled: Vec::new() };
+        fixture.configure_free_hooks(
+            &library,
+            0,
+            0,
+            Some(recycle_on_free),
+            (&mut ctx as *mut RecycleCtx).cast(),
+        )?;
+        // SAFETY: owner is destroyed once here while hook injects recycled allocations.
+        let destroy_status = unsafe { backings.destroy(&library.lib, "cuteafd_fixture_media", owner) };
+        fixture.configure_free_hooks(&library, 0, 0, None, std::ptr::null_mut())?;
+        assert_eq!(destroy_status, 0);
+        assert_eq!(ctx.recycled.len(), 2, "both weights and workspace addresses must be recycled during destroy");
+        assert_eq!(snapshot().total(Space::Device, device), 16384);
+        for addr in ctx.recycled {
+            assert_eq!(memory_ledger::tag_of(addr), Some(memory_ledger::Tag::workspace("test/media-recycled")));
+            memory_ledger::record_released(addr);
+        }
+        assert_eq!(snapshot().total(Space::Device, device), 0);
+        Ok(())
     }
 }

@@ -2097,14 +2097,20 @@ impl Drop for PinnedBytes {
             if status == 0 { if let Some(trace) = trace { trace.complete(None); } }
         }
         let address = self.buffer.ptr as usize;
+        let pending = memory_ledger::begin_free(address);
         let trace = if memory_ledger::physical_observation::active() {
             memory_ledger::physical_observation::Span::begin_detached(&self.module, "pinned-free",
-                memory_ledger::allocation_tag(address), Some(self.buffer.bytes), Some(address))
+                pending.tag(), Some(self.buffer.bytes), Some(address))
         } else { None };
-        memory_ledger::record_free(address);
         // SAFETY: exclusive allocation, with all queued readers completed above.
         let status = unsafe { (self.free)(&mut self.buffer) };
-        if status == 0 { if let Some(trace) = trace { trace.complete(None); } }
+        if status == CUTEAFD_STATUS_OK {
+            pending.commit();
+            if let Some(trace) = trace { trace.complete(None); }
+        } else {
+            drop(trace);
+            pending.restore();
+        }
     }
 }
 impl NativeLibrary {
@@ -2493,8 +2499,13 @@ impl SyncH2DStagingBuffer {
             return;
         }
         if let Ok(free_fn) = library.cuteafd_free_host_buffer() {
-            memory_ledger::record_free(self.buffer.ptr as usize);
-            let _ = unsafe { free_fn(&mut self.buffer) };
+            let pending = memory_ledger::begin_free(self.buffer.ptr as usize);
+            let status = unsafe { free_fn(&mut self.buffer) };
+            if status == CUTEAFD_STATUS_OK {
+                pending.commit();
+            } else {
+                pending.restore();
+            }
         }
         self.buffer = CuteafdHostBuffer::default();
     }
@@ -2703,12 +2714,17 @@ impl NativeLibrary {
     pub fn free_host_buffer(&self, buffer: &mut CuteafdHostBuffer) -> Result<()> {
         let free_fn: FreeHostBufferFn = self.cuteafd_free_host_buffer()?;
         let address = buffer.ptr as usize;
+        let pending = memory_ledger::begin_free(address);
         let trace = if memory_ledger::physical_observation::active() {
-            memory_ledger::physical_observation::Span::begin(self, "pinned-free", memory_ledger::allocation_tag(address), Some(buffer.bytes), Some(address))
+            memory_ledger::physical_observation::Span::begin(self, "pinned-free", pending.tag(), Some(buffer.bytes), Some(address))
         } else { None };
         let status = unsafe { free_fn(buffer) };
-        self.status_to_result("cuteafd_free_host_buffer", status)?;
-        memory_ledger::record_free(address);
+        if status != CUTEAFD_STATUS_OK {
+            drop(trace);
+            pending.restore();
+            return self.status_to_result("cuteafd_free_host_buffer", status);
+        }
+        pending.commit();
         if let Some(trace) = trace { trace.complete(None); }
         Ok(())
     }
@@ -3125,17 +3141,31 @@ impl NativeLibrary {
         let address = buffer.ptr as usize;
         let is_carveout = buffer.flags & DEVICE_BUFFER_FLAG_CARVEOUT != 0;
         self.retire_ordered_h2d_destinations(*buffer)?;
+        let carveout_entry = if is_carveout {
+            CARVEOUT_TAILS.lock().unwrap_or_else(|e| e.into_inner()).remove(&address)
+        } else {
+            None
+        };
+        let carveout_tail = carveout_entry.flatten();
+        let pending = memory_ledger::begin_free(address);
+        let pending_tail = carveout_tail.map(memory_ledger::begin_free);
         let trace = if memory_ledger::physical_observation::active() {
-            memory_ledger::physical_observation::Span::begin(self, "device-free", memory_ledger::allocation_tag(address), Some(buffer.bytes), Some(address))
+            memory_ledger::physical_observation::Span::begin(self, "device-free", pending.tag(), Some(buffer.bytes), Some(address))
         } else { None };
         // SAFETY: ordered uploads to this allocation (including interior views)
         // completed and released their sources before the native free.
         let status = unsafe { free_fn(buffer) };
-        self.status_to_result("cuteafd_free_device_buffer", status)?;
-        let carveout_tail = is_carveout.then(||
-            CARVEOUT_TAILS.lock().unwrap_or_else(|e| e.into_inner()).remove(&address).flatten());
-        memory_ledger::record_free(address);
-        if let Some(Some(tail)) = carveout_tail { memory_ledger::record_free(tail); }
+        if status != CUTEAFD_STATUS_OK {
+            drop(trace);
+            if let Some(entry) = carveout_entry {
+                CARVEOUT_TAILS.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_insert(entry);
+            }
+            if let Some(tail) = pending_tail { tail.restore(); }
+            pending.restore();
+            return self.status_to_result("cuteafd_free_device_buffer", status);
+        }
+        pending.commit();
+        if let Some(tail) = pending_tail { tail.commit(); }
         if let Some(trace) = trace { trace.complete(None); }
         Ok(())
     }
@@ -5833,10 +5863,14 @@ impl NativeLibrary {
 
     pub fn rdma_rc_endpoint_destroy(&self, handle: *mut c_void) -> Result<()> {
         let destroy_fn: RdmaRcEndpointDestroyFn = self.cuteafd_rdma_rc_endpoint_destroy()?;
+        let pending = memory_ledger::begin_endpoint_free(handle as usize);
         // SAFETY: endpoint ownership and quiescence are established by the caller.
         let status = unsafe { destroy_fn(handle) };
-        self.status_to_result("cuteafd_rdma_rc_endpoint_destroy", status)?;
-        memory_ledger::record_endpoint_free(handle as usize);
+        if status != CUTEAFD_STATUS_OK {
+            pending.restore();
+            return self.status_to_result("cuteafd_rdma_rc_endpoint_destroy", status);
+        }
+        pending.commit();
         Ok(())
     }
 

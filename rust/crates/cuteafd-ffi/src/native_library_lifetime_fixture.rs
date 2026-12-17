@@ -635,6 +635,27 @@ impl Fixture {
         Ok(())
     }
 
+    pub fn configure_free_hooks(
+        &self,
+        library: &NativeLibrary,
+        fail_device_once: i32,
+        fail_host_once: i32,
+        hook: Option<unsafe extern "C" fn(usize, *mut c_void)>,
+        ctx: *mut c_void,
+    ) -> Result<()> {
+        // SAFETY: private CPU fixture test export storing optional free-failure and
+        // post-release callback hooks for deterministic address-recycling race tests.
+        unsafe {
+            library.lib.get::<unsafe extern "C" fn(
+                i32,
+                i32,
+                Option<unsafe extern "C" fn(usize, *mut c_void)>,
+                *mut c_void,
+            )>(b"fixture_configure_free_hooks")?(fail_device_once, fail_host_once, hook, ctx);
+        }
+        Ok(())
+    }
+
     /// `(last_range, last_carveout, last_tail, last_freed_range, live_count)` observed by the fake DSO.
     pub fn carveout_stats(&self, library: &NativeLibrary) -> Result<(usize, usize, usize, usize, usize)> {
         let (mut last_range, mut last_carveout, mut last_tail, mut last_freed, mut live) = (0, 0, 0, 0, 0);

@@ -124,8 +124,8 @@ impl Drop for MountSource {
         if self.recorded {
             let data = std::mem::take(&mut self.bytes);
             let address = data.as_ptr() as usize;
-            drop(data);
             cuteafd_ffi::memory_ledger::record_released(address);
+            drop(data);
         }
     }
 }

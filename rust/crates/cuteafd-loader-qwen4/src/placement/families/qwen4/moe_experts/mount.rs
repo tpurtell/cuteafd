@@ -317,11 +317,12 @@ impl Drop for ReadBank {
     fn drop(&mut self) {
         if self.diagnostic_recorded {
             // The capacity is fixed throughout this bank's entire lifetime.
-            // Retire the ledger only after relinquishing its actual backing.
+            // Retire the ledger entry before releasing the heap backing so a
+            // concurrent allocation reusing this address keeps its entry.
             let source = std::mem::take(&mut self.source);
             let address = source.as_ptr() as usize;
-            drop(source);
             cuteafd_ffi::memory_ledger::record_released(address);
+            drop(source);
         }
     }
 }

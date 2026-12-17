@@ -94,6 +94,11 @@ pub struct Key {
 #[derive(Default)]
 struct State {
     live: HashMap<usize, Live>,
+    /// Entries detached before a fallible native release, keyed by pointer with
+    /// a monotonic token so a late commit/rollback never touches a newer
+    /// allocation or pending free at the same address. Strictly disjoint from `live`.
+    pending_frees: HashMap<usize, (u64, Live)>,
+    next_free_token: u64,
     /// Non-scale formats each full tensor name was uploaded in, per device.
     formats: BTreeMap<(i32, &'static str), Vec<&'static str>>,
     totals: BTreeMap<Key, (usize, usize)>,
@@ -199,11 +204,6 @@ fn live_allocations(state: &State) -> Vec<AllocationRecord> {
 /// Pointer-level snapshot of all currently tracked native owners.
 pub fn allocations() -> Vec<AllocationRecord> {
     live_allocations(&state().lock().unwrap_or_else(|e| e.into_inner()))
-}
-
-/// Native free diagnostics look up the existing tag without inventing one.
-pub(crate) fn allocation_tag(ptr: usize) -> Option<Tag> {
-    state().lock().unwrap_or_else(|e| e.into_inner()).live.get(&ptr).map(|live| live.key.tag)
 }
 
 
@@ -375,8 +375,8 @@ pub fn tag(kind: MemoryKind, owner: &str) -> Tag {
 /// The two tags a native media runtime (vision, audio, PCM tower) receives at
 /// create: its immutable weight arena and its scratch arena. After create,
 /// Rust reads the runtime's backings and records each with [`record_tagged`]
-/// under these tags, then retires each with [`record_released`] once native
-/// reports that backing's free succeeded.
+/// under these tags, then detaches them before destroy and commits each one
+/// native reports freed (restoring any backing whose free failed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaTags {
     pub weights: Tag,
@@ -392,13 +392,15 @@ impl MediaTags {
 
 /// Records native backing this library did not allocate itself (a media
 /// runtime's weights and scratch, read back after create) under its tag.
-/// Retire it with [`record_released`] only after the native free succeeded.
+/// Retire it with [`record_released`] **before** releasing the backing when
+/// release is infallible, or via [`begin_free`] before a fallible release.
 #[track_caller]
 pub fn record_tagged(space: Space, device: i32, ptr: usize, bytes: usize, tag: Tag) {
     record_backing(space, device, ptr, bytes, 0, None, None, tag);
 }
 
-/// Retires backing recorded by [`record_tagged`] after its native free succeeded.
+/// Retires backing recorded by [`record_tagged`] before its backing is freed
+/// so a concurrent allocation reusing `ptr` cannot lose its ledger entry.
 pub fn record_released(ptr: usize) {
     record_free(ptr);
 }
@@ -529,6 +531,14 @@ fn record_backing(space: Space, device: i32, ptr: usize, bytes: usize, carveout_
             return;
         }
     } }
+    if let Some((_, pending)) = state.pending_frees.remove(&ptr) {
+        // The allocator already recycled `ptr`, proving the in-flight free has
+        // released `pending`. Emit `Freed` now so audit streams preserve causal
+        // order (`Freed(old)` before `Allocated(new)`), and retire that token.
+        audit_event(&mut state, AllocationEvent::Freed(AllocationRecord {
+            address: ptr, key: pending.key, bytes: pending.bytes, endpoint: pending.endpoint,
+        }));
+    }
     if let (Some(name), Some(format)) = (name, key.format) {
         if !format.ends_with("scale") {
             let formats = state.formats.entry((device, name)).or_default();
@@ -597,6 +607,135 @@ fn release(state: &mut State, live: Live) {
     }
 }
 
+fn reinsert(state: &mut State, ptr: usize, live: Live) {
+    let total = state.totals.entry(live.key).or_default();
+    total.0 += live.bytes;
+    total.1 += 1;
+    let current = state.current.entry((live.key.space, live.key.device)).or_default();
+    *current += live.bytes;
+    let now = *current;
+    let peak = state.peak.entry((live.key.space, live.key.device)).or_default();
+    *peak = (*peak).max(now);
+    if live.carveout_pad > 0 {
+        *state.carveout_pad.entry(live.key.device).or_default() += live.carveout_pad;
+    }
+    state.live.insert(ptr, live);
+}
+
+/// Ledger entries detached before a fallible native release (`cudaFree`,
+/// `cudaFreeHost`, `munmap`, endpoint or media teardown).
+///
+/// Detaching before the underlying release ensures a parallel allocation that
+/// receives the recycled address keeps its ledger entry. Call [`Self::commit`]
+/// once the release succeeds, or [`Self::restore`] (also automatic on [`Drop`])
+/// if the release fails.
+#[must_use = "commit on release success or restore on release failure"]
+pub(crate) struct PendingFree {
+    entries: Vec<(usize, u64)>,
+    tag: Option<Tag>,
+}
+
+impl PendingFree {
+    pub(crate) fn empty() -> Self {
+        Self { entries: Vec::new(), tag: None }
+    }
+
+    pub(crate) fn tag(&self) -> Option<Tag> {
+        self.tag
+    }
+
+    /// Finalizes the release after the underlying free succeeded.
+    pub(crate) fn commit(mut self) {
+        let entries = std::mem::take(&mut self.entries);
+        if entries.is_empty() {
+            return;
+        }
+        let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
+        for (ptr, token) in entries {
+            if state.pending_frees.get(&ptr).is_some_and(|&(t, _)| t == token) {
+                let (_, live) = state.pending_frees.remove(&ptr).expect("pending free verified under lock");
+                audit_event(&mut state, AllocationEvent::Freed(AllocationRecord {
+                    address: ptr, key: live.key, bytes: live.bytes, endpoint: live.endpoint,
+                }));
+            }
+        }
+    }
+
+    /// Restores entries after the underlying free failed, without overwriting
+    /// any newer live allocation at the same address.
+    pub(crate) fn restore(mut self) {
+        self.restore_in_place();
+    }
+
+    fn restore_in_place(&mut self) {
+        let entries = std::mem::take(&mut self.entries);
+        if entries.is_empty() {
+            return;
+        }
+        let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
+        for (ptr, token) in entries {
+            if state.pending_frees.get(&ptr).is_some_and(|&(t, _)| t == token) {
+                let (_, live) = state.pending_frees.remove(&ptr).expect("pending free verified under lock");
+                debug_assert!(!state.live.contains_key(&ptr), "live and pending_frees must stay disjoint");
+                if !state.live.contains_key(&ptr) {
+                    reinsert(&mut state, ptr, live);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PendingFree {
+    fn drop(&mut self) {
+        self.restore_in_place();
+    }
+}
+
+/// Detach `ptr` from the live ledger before calling the underlying native free.
+pub(crate) fn begin_free(ptr: usize) -> PendingFree {
+    if ptr == 0 {
+        return PendingFree::empty();
+    }
+    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(live) = state.live.remove(&ptr) else {
+        return PendingFree::empty();
+    };
+    let tag = Some(live.key.tag);
+    release(&mut state, live);
+    let token = state.next_free_token;
+    state.next_free_token = state.next_free_token.wrapping_add(1);
+    let displaced = state.pending_frees.insert(ptr, (token, live));
+    debug_assert!(displaced.is_none(), "live and pending_frees must stay disjoint");
+    PendingFree { entries: vec![(ptr, token)], tag }
+}
+
+/// Detach all backing owned by `endpoint` before calling its native destroy.
+pub(crate) fn begin_endpoint_free(endpoint: usize) -> PendingFree {
+    if endpoint == 0 {
+        return PendingFree::empty();
+    }
+    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut addresses = state.live.iter().filter(|(_, live)| live.endpoint == Some(endpoint))
+        .map(|(&address, _)| address).collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return PendingFree::empty();
+    }
+    addresses.sort_unstable();
+    let mut entries = Vec::with_capacity(addresses.len());
+    let mut tag = None;
+    for address in addresses {
+        let live = state.live.remove(&address).expect("endpoint backing retained under lock");
+        tag.get_or_insert(live.key.tag);
+        release(&mut state, live);
+        let token = state.next_free_token;
+        state.next_free_token = state.next_free_token.wrapping_add(1);
+        let displaced = state.pending_frees.insert(address, (token, live));
+        debug_assert!(displaced.is_none(), "live and pending_frees must stay disjoint");
+        entries.push((address, token));
+    }
+    PendingFree { entries, tag }
+}
+
 /// Read-only source locations keyed by live physical backing address.
 pub fn allocation_sites() -> BTreeMap<usize, &'static std::panic::Location<'static>> {
     state().lock().unwrap_or_else(|e| e.into_inner()).live.iter()
@@ -632,18 +771,11 @@ pub(crate) fn record_free(ptr: usize) {
     }
 }
 
-/// Retire all backing of an endpoint only after its native destroy succeeds.
+/// Retire all backing of an endpoint immediately (test helper; production
+/// callers use [`begin_endpoint_free`] before native destroy).
+#[cfg(test)]
 pub(crate) fn record_endpoint_free(endpoint: usize) {
-    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
-    let addresses = state.live.iter().filter(|(_, live)| live.endpoint == Some(endpoint))
-        .map(|(&address, _)| address).collect::<Vec<_>>();
-    for address in addresses {
-        let live = state.live.remove(&address).expect("endpoint backing retained under lock");
-        release(&mut state, live);
-        audit_event(&mut state, AllocationEvent::Freed(AllocationRecord {
-            address, key: live.key, bytes: live.bytes, endpoint: live.endpoint,
-        }));
-    }
+    begin_endpoint_free(endpoint).commit();
 }
 
 /// One aggregated ledger row.
@@ -1268,5 +1400,205 @@ mod tests {
     #[test]
     fn stems_replace_indices() {
         assert_eq!(tensor_stem("model.layers.12.mlp.experts.7.w1"), "model.layers.*.mlp.experts.*.w1");
+    }
+
+    #[test]
+    fn pending_free_preserves_recycled_address_and_causal_audit_order() {
+        let _ledger = test_guard();
+        let addr = 0x7b00_0000_1000usize;
+        let device = 99201;
+        let tag_a = Tag::workspace("test/free-race-a");
+        let tag_b = Tag::weights("test/free-race-b");
+        let audit = AllocationAudit::begin();
+        {
+            let _owner = owner("test/owner-a");
+            record_alloc(Space::Device, device, addr, 512, tag_a);
+        }
+        assert_eq!(current_bytes(Space::Device, device), 512);
+        let pending_a = begin_free(addr);
+        assert_eq!(pending_a.tag(), Some(tag_a));
+        assert_eq!(current_bytes(Space::Device, device), 0);
+        assert_eq!(tag_of(addr), None);
+
+        // Simulate a parallel thread receiving the recycled address while the
+        // first thread's native free is still returning.
+        {
+            let _owner = owner("test/owner-b");
+            record_alloc(Space::Device, device, addr, 1024, tag_b);
+        }
+        assert_eq!(current_bytes(Space::Device, device), 1024);
+        assert_eq!(tag_of(addr), Some(tag_b));
+
+        // Even if B itself starts freeing `addr` before A finishes committing,
+        // A's stale token must neither touch B's pending free nor emit a duplicate.
+        let pending_b = begin_free(addr);
+        pending_a.commit();
+        pending_b.restore();
+        assert_eq!(current_bytes(Space::Device, device), 1024);
+        assert_eq!(tag_of(addr), Some(tag_b));
+        assert_eq!(snapshot().by_owner(Space::Device, device)["test/owner-b"], 1024);
+
+        begin_free(addr).commit();
+        assert_eq!(current_bytes(Space::Device, device), 0);
+
+        let history = audit.finish();
+        let events = history.events.into_iter().filter(|event| match event {
+            AllocationEvent::Allocated(r)
+            | AllocationEvent::Freed(r)
+            | AllocationEvent::Enriched(r)
+            | AllocationEvent::UnobservedRelease(r) => r.address == addr,
+        }).collect::<Vec<_>>();
+        assert!(!events.iter().any(|e| matches!(e, AllocationEvent::UnobservedRelease(_))));
+        let summary = events.iter().map(|e| match e {
+            AllocationEvent::Allocated(r) => ("alloc", r.bytes, r.key.tag),
+            AllocationEvent::Freed(r) => ("free", r.bytes, r.key.tag),
+            AllocationEvent::Enriched(r) => ("enrich", r.bytes, r.key.tag),
+            AllocationEvent::UnobservedRelease(r) => ("unobserved", r.bytes, r.key.tag),
+        }).collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            vec![
+                ("alloc", 512, tag_a),
+                ("free", 512, tag_a),
+                ("alloc", 1024, tag_b),
+                ("free", 1024, tag_b),
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_free_restore_and_drop_recover_entry_without_audit_noise() {
+        let _ledger = test_guard();
+        let addr = 0x7b00_0000_2000usize;
+        let device = 99202;
+        let tag_a = Tag::new(MemoryKind::Experts, "test/carveout-rollback");
+        let tag_b = Tag::workspace("test/partial-recycle");
+        let audit = AllocationAudit::begin();
+        record_carveout_alloc(device, addr, 4096, 1024, tag_a);
+        assert_eq!(current_bytes(Space::Carveout, device), 4096);
+        assert_eq!(snapshot().carveout_pad(device), 1024);
+
+        // Explicit restore recovers entry, totals, and carveout pad with zero Freed events.
+        let pending = begin_free(addr);
+        assert_eq!(current_bytes(Space::Carveout, device), 0);
+        assert_eq!(snapshot().carveout_pad(device), 0);
+        pending.restore();
+        assert_eq!(current_bytes(Space::Carveout, device), 4096);
+        assert_eq!(snapshot().carveout_pad(device), 1024);
+        assert_eq!(tag_of(addr), Some(tag_a));
+
+        // Implicit drop without commit also restores cleanly.
+        {
+            let _dropped_pending = begin_free(addr);
+            assert_eq!(current_bytes(Space::Carveout, device), 0);
+        }
+        assert_eq!(current_bytes(Space::Carveout, device), 4096);
+        assert_eq!(snapshot().carveout_pad(device), 1024);
+
+        // If `addr` was already recycled while pending, restore must NOT clobber the new entry.
+        let stale_pending = begin_free(addr);
+        record_alloc(Space::Device, device, addr, 2048, tag_b);
+        stale_pending.restore();
+        assert_eq!(current_bytes(Space::Carveout, device), 0);
+        assert_eq!(snapshot().carveout_pad(device), 0);
+        assert_eq!(current_bytes(Space::Device, device), 2048);
+        assert_eq!(tag_of(addr), Some(tag_b));
+
+        begin_free(addr).commit();
+        assert_eq!(current_bytes(Space::Device, device), 0);
+
+        let history = audit.finish();
+        let events = history.events.into_iter().filter(|event| match event {
+            AllocationEvent::Allocated(r)
+            | AllocationEvent::Freed(r)
+            | AllocationEvent::Enriched(r)
+            | AllocationEvent::UnobservedRelease(r) => r.address == addr,
+        }).collect::<Vec<_>>();
+        let summary = events.iter().map(|e| match e {
+            AllocationEvent::Allocated(r) => ("alloc", r.bytes),
+            AllocationEvent::Freed(r) => ("free", r.bytes),
+            AllocationEvent::Enriched(r) => ("enrich", r.bytes),
+            AllocationEvent::UnobservedRelease(r) => ("unobserved", r.bytes),
+        }).collect::<Vec<_>>();
+        assert_eq!(summary, vec![("alloc", 4096), ("free", 4096), ("alloc", 2048), ("free", 2048)]);
+    }
+
+    #[test]
+    fn concurrent_overlapping_addresses_preserve_exact_ledger_totals() {
+        let _ledger = test_guard();
+        let device = 99203;
+        let base = 0x7b00_1000_0000usize;
+        const SLOTS: usize = 16;
+        const THREADS: usize = 8;
+        const ITERS: usize = 400;
+        let slots: Vec<Mutex<bool>> = (0..SLOTS).map(|_| Mutex::new(false)).collect();
+        let audit = AllocationAudit::begin();
+        std::thread::scope(|scope| {
+            for tid in 0..THREADS {
+                let slots = &slots;
+                scope.spawn(move || {
+                    let mut cursor = tid * 3;
+                    for iter in 0..ITERS {
+                        // Acquire a free slot from the simulated allocator pool.
+                        let slot_idx = loop {
+                            let idx = cursor % SLOTS;
+                            cursor = cursor.wrapping_add(1);
+                            let mut busy = slots[idx].lock().unwrap();
+                            if !*busy {
+                                *busy = true;
+                                break idx;
+                            }
+                            drop(busy);
+                            std::thread::yield_now();
+                        };
+                        let addr = base + slot_idx * 4096;
+                        let bytes = 64 + ((tid * 31 + iter * 17) % 1024);
+                        record_alloc(Space::Device, device, addr, bytes, TEST);
+
+                        // Periodically exercise failed-free rollback while still holding the slot.
+                        if iter % 5 == 0 {
+                            let failed = begin_free(addr);
+                            std::thread::yield_now();
+                            failed.restore();
+                            assert_eq!(tag_of(addr), Some(TEST));
+                        }
+
+                        // Real free order: detach BEFORE releasing the address to other threads,
+                        // yield so another thread can immediately recycle `addr`, then commit.
+                        let pending = begin_free(addr);
+                        *slots[slot_idx].lock().unwrap() = false;
+                        std::thread::yield_now();
+                        pending.commit();
+                    }
+                });
+            }
+        });
+        assert_eq!(current_bytes(Space::Device, device), 0);
+        assert_eq!(snapshot().total(Space::Device, device), 0);
+        assert!(allocations().iter().all(|r| r.key.device != device));
+        let history = audit.finish();
+        let mut alloc_count = 0usize;
+        let mut free_count = 0usize;
+        let mut alloc_bytes = 0usize;
+        let mut free_bytes = 0usize;
+        for event in history.events {
+            match event {
+                AllocationEvent::Allocated(r) if r.key.device == device => {
+                    alloc_count += 1;
+                    alloc_bytes += r.bytes;
+                }
+                AllocationEvent::Freed(r) if r.key.device == device => {
+                    free_count += 1;
+                    free_bytes += r.bytes;
+                }
+                AllocationEvent::UnobservedRelease(r) if r.key.device == device => {
+                    panic!("unexpected unobserved release under concurrent recycling: {r:?}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(alloc_count, THREADS * ITERS);
+        assert_eq!(free_count, THREADS * ITERS);
+        assert_eq!(alloc_bytes, free_bytes);
     }
 }

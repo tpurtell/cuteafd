@@ -266,12 +266,56 @@ pub(crate) fn install(library: &Arc<libloading::Library>) {
         Err(_) => tracing::warn!(target: "cuteafd::memory", "failure capture unavailable: native pre-cleanup callback unsupported"),
     }
 }
+const NATIVE_EVENT_ALLOC: i32 = 0;
+const NATIVE_EVENT_RELEASED: i32 = 1;
+const NATIVE_EVENT_BEGIN_FREE: i32 = 2;
+const NATIVE_EVENT_COMMIT_FREE: i32 = 3;
+const NATIVE_EVENT_RESTORE_FREE: i32 = 4;
+
+thread_local! {
+    static NATIVE_PENDING_FREES: RefCell<Vec<(usize, super::PendingFree)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// A native event names the tag native allocated under; the owner is copied
 /// (interned) here, never retained. Invalid tags violate the bundled native ABI.
 extern "C" fn event_callback(space: i32, address: usize, bytes: usize, released: i32, file: *const c_char, line: i32,
     kind: u32, owner: *const c_char) {
     let _ = std::panic::catch_unwind(|| {
-        if released != 0 { super::record_free(address); return; }
+        match released {
+            NATIVE_EVENT_ALLOC => {}
+            NATIVE_EVENT_RELEASED => {
+                super::record_free(address);
+                return;
+            }
+            NATIVE_EVENT_BEGIN_FREE => {
+                if address == 0 { return; }
+                let pending = super::begin_free(address);
+                NATIVE_PENDING_FREES.with(|stack| stack.borrow_mut().push((address, pending)));
+                return;
+            }
+            NATIVE_EVENT_COMMIT_FREE => {
+                if address == 0 { return; }
+                let pending = NATIVE_PENDING_FREES.with(|stack| {
+                    let mut stack = stack.borrow_mut();
+                    stack.iter().rposition(|(addr, _)| *addr == address).map(|idx| stack.remove(idx).1)
+                });
+                if let Some(pending) = pending { pending.commit(); }
+                return;
+            }
+            NATIVE_EVENT_RESTORE_FREE => {
+                if address == 0 { return; }
+                let pending = NATIVE_PENDING_FREES.with(|stack| {
+                    let mut stack = stack.borrow_mut();
+                    stack.iter().rposition(|(addr, _)| *addr == address).map(|idx| stack.remove(idx).1)
+                });
+                if let Some(pending) = pending { pending.restore(); }
+                return;
+            }
+            _ => {
+                super::record_free(address);
+                return;
+            }
+        }
         let space = match space { 1 => Space::Pinned, 2 => Space::Managed, 3 => Space::Host, _ => Space::Device };
         let mut device = -1;
         if matches!(space, Space::Device | Space::Managed) { if let Some(q) = cuda_queries() {

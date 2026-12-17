@@ -5,6 +5,7 @@
 #include "../../../../../native/shared/cuda/fp8_load_quant.h"
 #include "../../../../../native/families/deepseek_v41/include/cuteafd_v41_live_rows.h"
 #include "../../../../../native/shared/include/cuteafd_rdma_gpu_landing_probe.h"
+#include "../../../../../native/shared/include/memory_failure.h"
 #include "../../../../../native/shared/src/rdma_pci_topology.h"
 
 #include <cmath>
@@ -447,4 +448,37 @@ extern "C" int fixture_resolve_rdma_gpu_root_topology(const char* sysfs_root,
   fixture_copy_cstr(rdma_root_bus_out, rdma_root_bus_len, topology.rdma_root_bus.c_str());
   fixture_copy_cstr(gpu_root_bus_out, gpu_root_bus_len, topology.gpu_root_bus.c_str());
   return topology.same_root_complex ? 1 : 0;
+}
+
+extern "C" int fixture_tracked_alloc_ptr(size_t bytes, int space, void** out_ptr) {
+  if (!out_ptr || bytes == 0) return 1;
+  *out_ptr = nullptr;
+  auto raw_alloc = [&]() -> int {
+    void* p = ::malloc(bytes);
+    if (!p) return 2;
+    *out_ptr = p;
+    return 0;
+  };
+  return CUTEAFD_TRACK_ALLOC("fixtureMalloc", out_ptr, bytes, space,
+      CUTEAFD_MEMORY_KIND_WORKSPACE, "fixture/native-tracked", raw_alloc());
+}
+
+extern "C" int fixture_tracked_free_ptr(void* ptr, int fail_free,
+                                        void (*during_free)(uintptr_t, void*), void* ctx) {
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  auto raw_free = [&]() -> int {
+    if (fail_free != 0) return fail_free;
+    ::free(ptr);
+    if (during_free && addr != 0) during_free(addr, ctx);
+    return 0;
+  };
+  return CUTEAFD_TRACK_FREE(ptr, raw_free());
+}
+
+extern "C" void* fixture_tracked_malloc_ptr(size_t bytes) {
+  return CUTEAFD_TRACK_MALLOC(bytes, CUTEAFD_MEMORY_KIND_TRANSPORT, "fixture/native-host");
+}
+
+extern "C" void fixture_tracked_host_free_ptr(void* ptr) {
+  CUTEAFD_HOST_FREE(ptr);
 }

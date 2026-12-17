@@ -275,13 +275,21 @@ impl Drop for RawOwner {
             }
             for buffer in [&mut self.snapshot, &mut self.counters] {
                 if !buffer.ptr.is_null() {
-                    memory_ledger::record_free(buffer.ptr as usize);
-                    let _ = (self.free_device)(buffer);
+                    let pending = memory_ledger::begin_free(buffer.ptr as usize);
+                    if (self.free_device)(buffer) == crate::CUTEAFD_STATUS_OK {
+                        pending.commit();
+                    } else {
+                        pending.restore();
+                    }
                 }
             }
             if !self.host.ptr.is_null() {
-                memory_ledger::record_free(self.host.ptr as usize);
-                let _ = (self.free_host)(&mut self.host);
+                let pending = memory_ledger::begin_free(self.host.ptr as usize);
+                if (self.free_host)(&mut self.host) == crate::CUTEAFD_STATUS_OK {
+                    pending.commit();
+                } else {
+                    pending.restore();
+                }
             }
         }
     }

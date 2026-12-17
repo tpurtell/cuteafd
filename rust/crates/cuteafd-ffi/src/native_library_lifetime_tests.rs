@@ -1001,3 +1001,304 @@ fn carveout_device_buffer_rounds_range_tracks_ledger_and_frees_whole_slices() ->
     assert_eq!(final_snap.carveout_pad(0), before.carveout_pad(0));
     Ok(())
 }
+
+#[test]
+fn free_device_buffer_preserves_recycled_address_and_restores_on_failure() -> Result<()> {
+    let _ledger = memory_ledger::test_guard();
+    use memory_ledger::{AllocationAudit, AllocationEvent, FailureSnapshot, Space, Tag};
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    // SAFETY: private CPU fixture symbol enabling single-slot address recycling.
+    unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_reuse_device_storage")?(); }
+    let tag_old = Tag::workspace("fixture/dev-race-old");
+    let tag_new = Tag::weights("fixture/dev-race-new");
+    let before = memory_ledger::snapshot().total(Space::Device, 0);
+    let audit = AllocationAudit::begin();
+
+    let mut old_buf = library.alloc_device_buffer(64, tag_old)?;
+    let addr = old_buf.ptr as usize;
+    assert_eq!(memory_ledger::snapshot().total(Space::Device, 0), before + 64);
+
+    // 1. Failed native free must restore the ledger entry (including in FailureSnapshot).
+    fixture.configure_free_hooks(&library, 1, 0, None, std::ptr::null_mut())?;
+    let err = library.free_device_buffer(&mut old_buf).unwrap_err();
+    let failed_snap = err.downcast_ref::<FailureSnapshot>().expect("FailureSnapshot attached");
+    assert_eq!(failed_snap.ledger.total(Space::Device, 0), before + 64);
+    assert_eq!(memory_ledger::snapshot().total(Space::Device, 0), before + 64);
+    assert_eq!(memory_ledger::tag_of(addr), Some(tag_old));
+
+    // 2. While `free_device_buffer` is inside native free (after backing released, before
+    //    return), another allocation grabs the exact same address via `alloc_device_buffer`.
+    struct HookCtx<'a> {
+        library: &'a NativeLibrary,
+        tag_new: Tag,
+        new_buf: Option<CuteafdDeviceBuffer>,
+    }
+    unsafe extern "C" fn allocate_same_device_addr(freed: usize, ctx: *mut c_void) {
+        // SAFETY: ctx points to live local HookCtx during synchronous free_device_buffer().
+        let ctx = unsafe { &mut *(ctx as *mut HookCtx<'_>) };
+        let recycled = ctx.library.alloc_device_buffer(192, ctx.tag_new)
+            .expect("recycled alloc_device_buffer must succeed once backing is released");
+        assert_eq!(recycled.ptr as usize, freed, "fixture must recycle the exact freed address");
+        ctx.new_buf = Some(recycled);
+    }
+    let mut ctx = HookCtx { library: &library, tag_new, new_buf: None };
+    fixture.configure_free_hooks(
+        &library,
+        0,
+        0,
+        Some(allocate_same_device_addr),
+        (&mut ctx as *mut HookCtx<'_>).cast(),
+    )?;
+    library.free_device_buffer(&mut old_buf)?;
+    fixture.configure_free_hooks(&library, 0, 0, None, std::ptr::null_mut())?;
+
+    let mut new_buf = ctx.new_buf.expect("free hook must have allocated recycled buffer");
+    assert_eq!(new_buf.ptr as usize, addr);
+    assert_eq!(memory_ledger::snapshot().total(Space::Device, 0), before + 192);
+    assert_eq!(memory_ledger::tag_of(addr), Some(tag_new));
+
+    library.free_device_buffer(&mut new_buf)?;
+    assert_eq!(memory_ledger::snapshot().total(Space::Device, 0), before);
+
+    let history = audit.finish();
+    let events = history.events.into_iter().filter(|e| match e {
+        AllocationEvent::Allocated(r)
+        | AllocationEvent::Freed(r)
+        | AllocationEvent::Enriched(r)
+        | AllocationEvent::UnobservedRelease(r) => r.address == addr,
+    }).collect::<Vec<_>>();
+    assert!(!events.iter().any(|e| matches!(e, AllocationEvent::UnobservedRelease(_))));
+    let summary = events.iter().map(|e| match e {
+        AllocationEvent::Allocated(r) => ("alloc", r.bytes, r.key.tag),
+        AllocationEvent::Freed(r) => ("free", r.bytes, r.key.tag),
+        AllocationEvent::Enriched(r) => ("enrich", r.bytes, r.key.tag),
+        AllocationEvent::UnobservedRelease(r) => ("unobserved", r.bytes, r.key.tag),
+    }).collect::<Vec<_>>();
+    assert_eq!(
+        summary,
+        vec![
+            ("alloc", 64, tag_old),
+            ("free", 64, tag_old),
+            ("alloc", 192, tag_new),
+            ("free", 192, tag_new),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn free_host_buffer_preserves_recycled_address_and_restores_on_failure() -> Result<()> {
+    let _ledger = memory_ledger::test_guard();
+    use memory_ledger::{AllocationAudit, AllocationEvent, FailureSnapshot, Space, Tag};
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let tag_old = Tag::staging("fixture/host-race-old");
+    let tag_new = Tag::staging("fixture/host-race-new");
+    let before = memory_ledger::current_bytes(Space::Pinned, -1);
+    let audit = AllocationAudit::begin();
+
+    let mut host = library.alloc_host_buffer(512, tag_old)?;
+    let addr = host.ptr as usize;
+    assert_eq!(memory_ledger::current_bytes(Space::Pinned, -1), before + 512);
+
+    // 1. Failed host free restores the ledger entry and attaches accurate FailureSnapshot.
+    fixture.configure_free_hooks(&library, 0, 1, None, std::ptr::null_mut())?;
+    let err = library.free_host_buffer(&mut host).unwrap_err();
+    let failed_snap = err.downcast_ref::<FailureSnapshot>().expect("FailureSnapshot attached");
+    assert_eq!(failed_snap.ledger.total(Space::Pinned, -1), before + 512);
+    assert_eq!(memory_ledger::current_bytes(Space::Pinned, -1), before + 512);
+    assert_eq!(memory_ledger::tag_of(addr), Some(tag_old));
+
+    // 2. Inject a live allocation at the exact same address during native host free.
+    struct HostHookCtx {
+        tag_new: Tag,
+        recycled_addr: usize,
+    }
+    unsafe extern "C" fn recycle_host_addr(freed: usize, ctx: *mut c_void) {
+        // SAFETY: ctx points to live local HostHookCtx during synchronous free_host_buffer().
+        let ctx = unsafe { &mut *(ctx as *mut HostHookCtx) };
+        memory_ledger::record_tagged(Space::Pinned, -1, freed, 1536, ctx.tag_new);
+        ctx.recycled_addr = freed;
+    }
+    let mut ctx = HostHookCtx { tag_new, recycled_addr: 0 };
+    fixture.configure_free_hooks(
+        &library,
+        0,
+        0,
+        Some(recycle_host_addr),
+        (&mut ctx as *mut HostHookCtx).cast(),
+    )?;
+    library.free_host_buffer(&mut host)?;
+    fixture.configure_free_hooks(&library, 0, 0, None, std::ptr::null_mut())?;
+
+    assert_eq!(ctx.recycled_addr, addr);
+    assert_eq!(memory_ledger::current_bytes(Space::Pinned, -1), before + 1536);
+    assert_eq!(memory_ledger::tag_of(addr), Some(tag_new));
+
+    memory_ledger::record_released(addr);
+    assert_eq!(memory_ledger::current_bytes(Space::Pinned, -1), before);
+
+    let history = audit.finish();
+    let events = history.events.into_iter().filter(|e| match e {
+        AllocationEvent::Allocated(r)
+        | AllocationEvent::Freed(r)
+        | AllocationEvent::Enriched(r)
+        | AllocationEvent::UnobservedRelease(r) => r.address == addr,
+    }).collect::<Vec<_>>();
+    assert!(!events.iter().any(|e| matches!(e, AllocationEvent::UnobservedRelease(_))));
+    assert_eq!(events.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn rdma_rc_endpoint_destroy_preserves_recycled_ring_address_and_restores_on_failure() -> Result<()> {
+    let _ledger = memory_ledger::test_guard();
+    use memory_ledger::{Space, Tag};
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let info = library.rdma_rc_endpoint_create_on_gid_with_buffer_flags(
+        "fixture", 1, 0, 17, 64, 64, 512, 768, 2, 2, 1,
+        CUTEAFD_HOST_BUFFER_FLAG_NONE,
+    )?;
+    let send_view = library.rdma_rc_endpoint_buffer_view(info.handle, false)?;
+    let send_addr = send_view.host_ptr as usize;
+
+    // 1. Failed destroy keeps both endpoint rings in the ledger.
+    fixture.configure_endpoint_failures(&library, 0, 1)?;
+    assert!(library.rdma_rc_endpoint_destroy(info.handle).is_err());
+    assert_eq!(
+        memory_ledger::allocations().iter().filter(|r| r.endpoint == Some(info.handle as usize)).count(),
+        2
+    );
+    fixture.configure_endpoint_failures(&library, 0, 0)?;
+
+    // 2. While destroy is releasing the endpoint, inject a new live allocation at
+    //    the recycled send-ring address under the same handle (modeling handle + ring reuse).
+    struct EndpointRecycleCtx {
+        handle: usize,
+        recycled_addr: usize,
+    }
+    unsafe extern "C" fn recycle_endpoint_ring(freed_send: usize, ctx: *mut c_void) {
+        // SAFETY: ctx points to live local EndpointRecycleCtx during synchronous destroy().
+        let ctx = unsafe { &mut *(ctx as *mut EndpointRecycleCtx) };
+        memory_ledger::record_endpoint_alloc(
+            Space::Host,
+            freed_send,
+            2048,
+            ctx.handle,
+            Tag::transport("fixture/recycled-ring"),
+        );
+        ctx.recycled_addr = freed_send;
+    }
+    let mut ctx = EndpointRecycleCtx { handle: info.handle as usize, recycled_addr: 0 };
+    fixture.configure_free_hooks(
+        &library,
+        0,
+        0,
+        Some(recycle_endpoint_ring),
+        (&mut ctx as *mut EndpointRecycleCtx).cast(),
+    )?;
+    library.rdma_rc_endpoint_destroy(info.handle)?;
+    fixture.configure_free_hooks(&library, 0, 0, None, std::ptr::null_mut())?;
+
+    assert_eq!(ctx.recycled_addr, send_addr);
+    let live_recycled = memory_ledger::allocations().into_iter()
+        .find(|r| r.address == send_addr)
+        .expect("recycled ring entry must survive endpoint destroy");
+    assert_eq!(live_recycled.bytes, 2048);
+    assert_eq!(live_recycled.endpoint, Some(info.handle as usize));
+    memory_ledger::record_endpoint_free(info.handle as usize);
+    assert!(!memory_ledger::allocations().iter().any(|r| r.address == send_addr));
+    Ok(())
+}
+
+#[test]
+fn native_tracked_free_and_host_free_preserve_recycled_address_and_restore_on_failure() -> Result<()> {
+    let _ledger = memory_ledger::test_guard();
+    use memory_ledger::{AllocationAudit, AllocationEvent, Space, Tag};
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    type TrackedAllocFn = unsafe extern "C" fn(usize, i32, *mut *mut c_void) -> i32;
+    type TrackedFreeFn = unsafe extern "C" fn(
+        *mut c_void,
+        i32,
+        Option<unsafe extern "C" fn(usize, *mut c_void)>,
+        *mut c_void,
+    ) -> i32;
+    type TrackedMallocFn = unsafe extern "C" fn(usize) -> *mut c_void;
+    type TrackedHostFreeFn = unsafe extern "C" fn(*mut c_void);
+
+    // SAFETY: CPU fixture exports exercising the real C++ memory_failure.h macros.
+    let (alloc_ptr, free_ptr, malloc_ptr, host_free_ptr) = unsafe {
+        (
+            *library.lib.get::<TrackedAllocFn>(b"fixture_tracked_alloc_ptr")?,
+            *library.lib.get::<TrackedFreeFn>(b"fixture_tracked_free_ptr")?,
+            *library.lib.get::<TrackedMallocFn>(b"fixture_tracked_malloc_ptr")?,
+            *library.lib.get::<TrackedHostFreeFn>(b"fixture_tracked_host_free_ptr")?,
+        )
+    };
+
+    let audit = AllocationAudit::begin();
+    let mut raw_ptr: *mut c_void = std::ptr::null_mut();
+    // Space 1 == Space::Pinned (device = -1, works cleanly without CUDA runtime queries).
+    let status = unsafe { alloc_ptr(512, 1, &mut raw_ptr) };
+    assert_eq!(status, 0);
+    let addr = raw_ptr as usize;
+    assert_ne!(addr, 0);
+    let before = memory_ledger::current_bytes(Space::Pinned, -1);
+    assert_eq!(memory_ledger::tag_of(addr), Some(Tag::workspace("fixture/native-tracked")));
+
+    // 1. Failing CUTEAFD_TRACK_FREE restores the ledger entry with zero Freed events.
+    let fail_status = unsafe { free_ptr(raw_ptr, 1, None, std::ptr::null_mut()) };
+    assert_eq!(fail_status, 1);
+    assert_eq!(memory_ledger::current_bytes(Space::Pinned, -1), before);
+    assert_eq!(memory_ledger::tag_of(addr), Some(Tag::workspace("fixture/native-tracked")));
+
+    // 2. Succeeding CUTEAFD_TRACK_FREE with a recycled allocation injected inside `call()`
+    //    preserves the recycled allocation intact and keeps causal audit ordering.
+    let tag_recycled = Tag::workspace("fixture/native-tracked-recycled");
+    unsafe extern "C" fn recycle_native_addr(freed: usize, ctx: *mut c_void) {
+        // SAFETY: ctx points to live Tag local during synchronous fixture_tracked_free_ptr().
+        let tag = unsafe { *(ctx as *const Tag) };
+        memory_ledger::record_tagged(Space::Pinned, -1, freed, 2048, tag);
+    }
+    let mut tag_ctx = tag_recycled;
+    let ok_status = unsafe {
+        free_ptr(raw_ptr, 0, Some(recycle_native_addr), (&mut tag_ctx as *mut Tag).cast())
+    };
+    assert_eq!(ok_status, 0);
+    assert_eq!(memory_ledger::current_bytes(Space::Pinned, -1), before - 512 + 2048);
+    assert_eq!(memory_ledger::tag_of(addr), Some(tag_recycled));
+
+    memory_ledger::record_released(addr);
+    assert_eq!(memory_ledger::current_bytes(Space::Pinned, -1), before - 512);
+
+    // 3. CUTEAFD_TRACK_MALLOC + CUTEAFD_HOST_FREE tracks and retires cleanly.
+    let host_before = memory_ledger::current_bytes(Space::Host, -1);
+    let host_ptr = unsafe { malloc_ptr(256) };
+    assert!(!host_ptr.is_null());
+    let host_addr = host_ptr as usize;
+    assert_eq!(memory_ledger::current_bytes(Space::Host, -1), host_before + 256);
+    assert_eq!(memory_ledger::tag_of(host_addr), Some(Tag::transport("fixture/native-host")));
+    unsafe { host_free_ptr(host_ptr); }
+    assert_eq!(memory_ledger::current_bytes(Space::Host, -1), host_before);
+    assert_eq!(memory_ledger::tag_of(host_addr), None);
+
+    let history = audit.finish();
+    let tracked_events = history.events.into_iter().filter(|e| match e {
+        AllocationEvent::Allocated(r)
+        | AllocationEvent::Freed(r)
+        | AllocationEvent::Enriched(r)
+        | AllocationEvent::UnobservedRelease(r) => r.address == addr,
+    }).collect::<Vec<_>>();
+    assert!(!tracked_events.iter().any(|e| matches!(e, AllocationEvent::UnobservedRelease(_))));
+    let summary = tracked_events.iter().map(|e| match e {
+        AllocationEvent::Allocated(r) => ("alloc", r.bytes),
+        AllocationEvent::Freed(r) => ("free", r.bytes),
+        AllocationEvent::Enriched(r) => ("enrich", r.bytes),
+        AllocationEvent::UnobservedRelease(r) => ("unobserved", r.bytes),
+    }).collect::<Vec<_>>();
+    assert_eq!(summary, vec![("alloc", 512), ("free", 512), ("alloc", 2048), ("free", 2048)]);
+    Ok(())
+}

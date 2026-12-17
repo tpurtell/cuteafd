@@ -1829,6 +1829,29 @@ impl ThpHostArena {
     }
 }
 
+fn release_thp_mapping(
+    addr: usize,
+    reservation: *mut c_void,
+    reservation_bytes: usize,
+    bytes: usize,
+    unmap: impl FnOnce(*mut c_void, usize) -> libc::c_int,
+) -> libc::c_int {
+    let pending = memory_ledger::begin_free(addr);
+    let rc = unmap(reservation, reservation_bytes);
+    if rc != 0 {
+        pending.restore();
+        tracing::error!(
+            error = %io::Error::last_os_error(),
+            addr = format_args!("{addr:#x}"),
+            bytes,
+            "munmap failed releasing THP host arena"
+        );
+    } else {
+        pending.commit();
+    }
+    rc
+}
+
 impl Drop for ThpHostArena {
     fn drop(&mut self) {
         if !self.mr_registered {
@@ -1838,17 +1861,9 @@ impl Drop for ThpHostArena {
         }
         let addr = self.data.as_ptr() as usize;
         // SAFETY: `reservation` and `reservation_bytes` came directly from `mmap` and are owned exclusively.
-        let rc = unsafe { libc::munmap(self.reservation.as_ptr(), self.reservation_bytes) };
-        if rc != 0 {
-            tracing::error!(
-                error = %io::Error::last_os_error(),
-                addr = format_args!("{addr:#x}"),
-                bytes = self.bytes,
-                "munmap failed releasing THP host arena"
-            );
-        } else {
-            memory_ledger::record_released(addr);
-        }
+        let _ = release_thp_mapping(addr, self.reservation.as_ptr(), self.reservation_bytes, self.bytes, |ptr, len| unsafe {
+            libc::munmap(ptr, len)
+        });
     }
 }
 
@@ -3872,5 +3887,67 @@ Committed_AS:     1000000 kB\n"
         drop(arena);
         assert_eq!(unregistered_thp_bytes(), 0);
         assert_eq!(in_flight_thp_reservation_bytes(), 0);
+    }
+
+    #[test]
+    fn release_thp_mapping_preserves_recycled_address_allocated_during_unmap() {
+        let _ledger = memory_ledger::test_guard();
+        let addr = 0x7b00_2000_0000usize;
+        let old_tag = Tag::new(memory_ledger::MemoryKind::Kv, "test/thp-old");
+        let new_tag = Tag::new(memory_ledger::MemoryKind::Kv, "test/thp-recycled");
+        let old_bytes = 2 << 20;
+        let new_bytes = 4 << 20;
+        let before = memory_ledger::current_bytes(Space::Pinned, -1);
+        let audit = memory_ledger::AllocationAudit::begin();
+        memory_ledger::record_tagged(Space::Pinned, -1, addr, old_bytes, old_tag);
+        assert_eq!(memory_ledger::current_bytes(Space::Pinned, -1), before + old_bytes);
+
+        let rc = release_thp_mapping(addr, addr as *mut c_void, old_bytes, old_bytes, |_ptr, _len| {
+            // Simulate another thread's `mmap` receiving the exact same address right after
+            // `munmap` succeeds, before `ThpHostArena::drop` returns.
+            memory_ledger::record_tagged(Space::Pinned, -1, addr, new_bytes, new_tag);
+            0
+        });
+        assert_eq!(rc, 0);
+        assert_eq!(memory_ledger::current_bytes(Space::Pinned, -1), before + new_bytes);
+        assert_eq!(memory_ledger::tag_of(addr), Some(new_tag));
+
+        memory_ledger::record_released(addr);
+        assert_eq!(memory_ledger::current_bytes(Space::Pinned, -1), before);
+        let history = audit.finish();
+        let events = history.events.into_iter().filter(|e| match e {
+            memory_ledger::AllocationEvent::Allocated(r)
+            | memory_ledger::AllocationEvent::Freed(r)
+            | memory_ledger::AllocationEvent::Enriched(r)
+            | memory_ledger::AllocationEvent::UnobservedRelease(r) => r.address == addr,
+        }).collect::<Vec<_>>();
+        assert!(!events.iter().any(|e| matches!(e, memory_ledger::AllocationEvent::UnobservedRelease(_))));
+        assert_eq!(events.len(), 4);
+    }
+
+    #[test]
+    fn release_thp_mapping_restores_ledger_entry_when_munmap_fails() {
+        let _ledger = memory_ledger::test_guard();
+        let addr = 0x7b00_2040_0000usize;
+        let tag = Tag::new(memory_ledger::MemoryKind::Kv, "test/thp-fail-unmap");
+        let bytes = 2 << 20;
+        let before = memory_ledger::current_bytes(Space::Pinned, -1);
+        let audit = memory_ledger::AllocationAudit::begin();
+        memory_ledger::record_tagged(Space::Pinned, -1, addr, bytes, tag);
+
+        let rc = release_thp_mapping(addr, addr as *mut c_void, bytes, bytes, |_ptr, _len| -1);
+        assert_eq!(rc, -1);
+        assert_eq!(memory_ledger::current_bytes(Space::Pinned, -1), before + bytes);
+        assert_eq!(memory_ledger::tag_of(addr), Some(tag));
+
+        // Succeeding retry retires cleanly.
+        let rc = release_thp_mapping(addr, addr as *mut c_void, bytes, bytes, |_ptr, _len| 0);
+        assert_eq!(rc, 0);
+        assert_eq!(memory_ledger::current_bytes(Space::Pinned, -1), before);
+        let history = audit.finish();
+        let freed_count = history.events.iter().filter(|e| {
+            matches!(e, memory_ledger::AllocationEvent::Freed(r) if r.address == addr)
+        }).count();
+        assert_eq!(freed_count, 1);
     }
 }

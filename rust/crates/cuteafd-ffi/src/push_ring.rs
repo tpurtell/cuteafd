@@ -186,9 +186,23 @@ impl Drop for RegisteredRing<'_> {
                 tracing::error!(%error, "retaining registered push mapping");
                 return;
             }
-            crate::memory_ledger::record_released(self.ptr as usize);
+            let pending = crate::memory_ledger::begin_free(self.ptr as usize);
+            // SAFETY: unique mapping owner, no registration or queued accesses remain.
+            let rc = unsafe { libc::munmap(self.ptr, self.bytes) };
+            if rc != 0 {
+                pending.restore();
+                tracing::error!(
+                    error = %std::io::Error::last_os_error(),
+                    ptr = format_args!("{:#x}", self.ptr as usize),
+                    bytes = self.bytes,
+                    "munmap failed releasing push ring mapping"
+                );
+            } else {
+                pending.commit();
+            }
+            return;
         }
-        // SAFETY: unique mapping owner, no registration or queued accesses remain.
+        // SAFETY: unique mapping owner, registration never succeeded so no ledger entry exists.
         unsafe {
             libc::munmap(self.ptr, self.bytes);
         }

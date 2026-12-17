@@ -449,9 +449,32 @@ static int valid_tag(uint32_t kind, const char *owner) {
     return attempted_owner != NULL;
 }
 int fixture_attempt_tag(uint32_t kind, const char *owner) { return valid_tag(kind, owner); }
+int32_t cuteafd_tag_check(uint32_t kind, const char *owner) { return valid_tag(kind, owner); }
 static cuteafd_memory_failure_callback_t memory_failure_callback;
 void cuteafd_set_memory_failure_callback(cuteafd_memory_failure_callback_t callback) {
     memory_failure_callback = callback;
+}
+void cuteafd_memory_failure(const cuteafd_memory_failure_t *failure) {
+    if (memory_failure_callback) memory_failure_callback(failure);
+}
+static cuteafd_memory_event_callback_t memory_event_callback;
+void cuteafd_set_memory_event_callback_v3(cuteafd_memory_event_callback_t callback) {
+    memory_event_callback = callback;
+}
+void cuteafd_memory_event(int32_t space, uintptr_t ptr, size_t bytes, int32_t released,
+        const char *file, int32_t line, uint32_t kind, const char *owner) {
+    if (memory_event_callback)
+        memory_event_callback(space, ptr, bytes, released, file, line, kind, owner);
+}
+static void (*on_free_hook)(uintptr_t addr, void *ctx);
+static void *on_free_hook_ctx;
+static int device_free_fail_once, host_free_fail_once;
+void fixture_configure_free_hooks(int fail_device_once, int fail_host_once,
+        void (*hook)(uintptr_t, void *), void *ctx) {
+    device_free_fail_once = fail_device_once;
+    host_free_fail_once = fail_host_once;
+    on_free_hook = hook;
+    on_free_hook_ctx = ctx;
 }
 const char *fixture_failure_file(void) { return __FILE__; }
 void fixture_emit_memory_failure(void) {
@@ -494,8 +517,14 @@ int cuteafd_alloc_host_buffer(size_t bytes, struct host_buffer *out, uint32_t ki
 
 int cuteafd_free_host_buffer(struct host_buffer *buffer) {
     event('F');
+    if (host_free_fail_once > 0) {
+        --host_free_fail_once;
+        return 4;
+    }
+    uintptr_t freed = (uintptr_t)buffer->ptr;
     free(buffer->ptr);
     memset(buffer, 0, sizeof(*buffer));
+    if (on_free_hook && freed != 0) on_free_hook(freed, on_free_hook_ctx);
     return 0;
 }
 
@@ -699,6 +728,7 @@ int cuteafd_free_device_buffer(struct device_buffer *buffer) {
         while (*slot && (*slot)->ptr != buffer->ptr) slot = &(*slot)->next;
         if (!*slot) return 1;
         struct carveout_allocation *record = *slot;
+        uintptr_t freed = (uintptr_t)record->ptr;
         if (munmap(record->ptr, record->range_bytes)) return 4;
         carveout_last_freed = record->range_bytes;
         memory_used[record->device_id] -= record->tail_bytes;
@@ -707,9 +737,15 @@ int cuteafd_free_device_buffer(struct device_buffer *buffer) {
         free(record);
         event('c');
         memset(buffer, 0, sizeof(*buffer));
+        if (on_free_hook && freed != 0) on_free_hook(freed, on_free_hook_ctx);
         return 0;
     }
+    if (device_free_fail_once > 0) {
+        --device_free_fail_once;
+        return 4;
+    }
     event('d');
+    uintptr_t freed = (uintptr_t)buffer->ptr;
     struct device_allocation **slot = &device_allocations;
     while (*slot && (*slot)->ptr != buffer->ptr) slot = &(*slot)->next;
     if (*slot) {
@@ -728,6 +764,7 @@ int cuteafd_free_device_buffer(struct device_buffer *buffer) {
         free(record);
     } else { free(buffer->ptr); } /* Managed fixture allocations are not device charged. */
     memset(buffer, 0, sizeof(*buffer));
+    if (on_free_hook && freed != 0) on_free_hook(freed, on_free_hook_ctx);
     return 0;
 }
 
@@ -1686,7 +1723,9 @@ int cuteafd_rdma_rc_endpoint_destroy(void *handle) {
     if (*link) {
         struct fixture_endpoint *endpoint = *link;
         *link = endpoint->next;
+        uintptr_t send_addr = (uintptr_t)endpoint->send;
         free(endpoint->send); free(endpoint->recv); free(endpoint);
+        if (on_free_hook && send_addr != 0) on_free_hook(send_addr, on_free_hook_ctx);
     }
     return 0;
 }
@@ -1906,8 +1945,14 @@ int cuteafd_fixture_media_get_backings(void *p, struct media_backings *out) {
 }
 int cuteafd_fixture_media_destroy_backings(void *p, uint32_t *released) {
     struct fixture_media *o = p;
+    uintptr_t weights_addr = (uintptr_t)o->weights;
+    uintptr_t workspace_addr = (uintptr_t)o->workspace;
     *released = media_release(o);
     if (!o->weights && !o->workspace) free(o);
+    if (on_free_hook) {
+        if ((*released & 1) && weights_addr != 0) on_free_hook(weights_addr, on_free_hook_ctx);
+        if ((*released & 2) && workspace_addr != 0) on_free_hook(workspace_addr, on_free_hook_ctx);
+    }
     return media_free_fails ? 1 : 0;
 }
 
