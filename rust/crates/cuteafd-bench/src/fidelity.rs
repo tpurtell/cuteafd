@@ -677,12 +677,10 @@ const LAYOUT_SETTINGS: &[&str] = &["split-device", "rtx-gpus", "peers", "spark-c
     "listen", "CUTEAFD_CONSOLE_LINK_COMMAND", "CUTEAFD_OBSERVER_CONTEXT_FILE"];
 
 /// `kv-format` names the records and, in its `tp=` part, how the ranks share them. Only that part
-/// is layout ([`cuteafd_core::KvSplit`]): the name without it, or `None` when it has no single known layout.
+/// is layout: the name without it, or `None` unless it has exactly one part that names a [`cuteafd_core::KvSplit`].
 fn kv_format_without_layout(name: &str) -> Option<String> {
-    let known = |layout: &str| layout == "whole" || ["replicated", "layers", "heads", "tokens"].iter().any(|kind| layout.strip_prefix(kind)
-        .is_some_and(|ranks| !ranks.is_empty() && ranks.bytes().all(|b| b.is_ascii_digit())));
     let (layout, records): (Vec<_>, Vec<_>) = name.split('/').partition(|part| part.starts_with("tp="));
-    matches!(layout[..], [one] if known(&one["tp=".len()..])).then(|| records.join("/"))
+    matches!(layout[..], [one] if one["tp=".len()..].parse::<cuteafd_core::KvSplit>().is_ok()).then(|| records.join("/"))
 }
 
 fn layout_settings(server: &serde_json::Value) -> Result<serde_json::Value> {
@@ -1579,6 +1577,8 @@ mod tests {
         for other in ["qwen4_v1/kv=gqa_rows-bf16-v1[2x256]/draft=cold/tp=heads2", "qwen4_v1/kv=gqa_rows-fp8-v1[1x256]/draft=cold/tp=heads2",
             "qwen4_v1/kv=gqa_rows-fp8-v1[2x256]/draft=dflash:gqa_rows-fp8-v1[2x256]/tp=heads2", "qwen4_v2/kv=gqa_rows-fp8-v1[2x256]/draft=cold/tp=heads2",
             "qwen4_v1/kv=gqa_rows-fp8-v1[2x256]/draft=cold/tp=heads2/geometry=0000000000000001", "qwen4_v1/kv=gqa_rows-fp8-v1[2x256]/draft=cold/tp=heads",
+            "qwen4_v1/kv=gqa_rows-fp8-v1[2x256]/draft=cold/tp=heads18446744073709551616", "qwen4_v1/kv=gqa_rows-fp8-v1[2x256]/draft=cold/tp=heads02",
+            "qwen4_v1/kv=gqa_rows-fp8-v1[2x256]/draft=cold/tp=heads1",
             "qwen4_v1/kv=gqa_rows-fp8-v1[2x256]/draft=cold/tp=other2", "qwen4_v1/kv=gqa_rows-fp8-v1[2x256]/draft=cold/tp=heads2/tp=whole",
             "qwen4_v1/kv=gqa_rows-fp8-v1[2x256]/draft=cold"] {
             assert!(compare(other, whole).is_err(), "{other}");

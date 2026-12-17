@@ -231,6 +231,18 @@ impl std::fmt::Display for KvSplit {
     }
 }
 
+impl std::str::FromStr for KvSplit {
+    type Err = String;
+
+    /// Exactly the names [`Display`](std::fmt::Display) writes; a shared split has at least two ranks.
+    fn from_str(name: &str) -> Result<Self, String> {
+        let ranks = name.trim_start_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0);
+        let shared = [Self::Replicated { ranks }, Self::Layers { ranks }, Self::Heads { ranks }, Self::Tokens { ranks }];
+        std::iter::once(Self::Whole).chain(shared.into_iter().filter(|_| ranks >= 2)).find(|split| split.to_string() == name)
+            .ok_or_else(|| format!("unknown KV split {name:?}"))
+    }
+}
+
 /// A drafter's retained snapshot state: its kind (which state rides the snapshot beside its
 /// records: rings, pooled pages, recurrent features, hidden history) and its KV records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -547,6 +559,14 @@ mod tests {
         assert_eq!(ml4.to_string(), format!("glm5_v1/kv=mla-fp8-v1[512+64]/draft=cold/tp=whole/geometry={:016x}",
             geometry_fingerprint(&[656, 528])));
         assert_eq!(KvSplit::layers(1), KvSplit::Whole);
+        let (two, many) = (2, usize::MAX);
+        for split in [KvSplit::Whole, KvSplit::Replicated { ranks: two }, KvSplit::Layers { ranks: two }, KvSplit::Heads { ranks: two },
+            KvSplit::Tokens { ranks: two }, KvSplit::Heads { ranks: many }] {
+            assert_eq!(split.to_string().parse(), Ok(split));
+        }
+        for name in ["", "heads", "heads0", "heads1", "heads02", "heads+2", "heads2x", "heads18446744073709551616", "whole2", "other2", "2"] {
+            assert!(name.parse::<KvSplit>().is_err(), "{name}");
+        }
         assert_eq!(PrefixIdentity::NATIVE.to_string(), "native_v1/kv=native/draft=cold/tp=whole");
     }
 
