@@ -2424,7 +2424,7 @@ mod tests {
                 .map(|i| (i as u32 + seed) % 16)
                 .collect();
             let weights: Vec<f32> = (0..rows * topk)
-                .map(|i| 0.25 + ((i % 4) as f32) * 0.125)
+                .map(|i| 0.25 + (((i + seed as usize) % 7) as f32) * 0.125)
                 .collect();
             let id_bytes = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
             let weight_bytes = weights.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -2546,14 +2546,29 @@ mod tests {
                 }
                 assert_eq!(PEER_ADD_CALLS.load(Ordering::SeqCst), 0);
 
+                let full_payload_bytes = ROWS * HIDDEN * 2;
+                let mut step = 0usize;
                 // Exercise both replicated head-split (`enqueue`) and whole-layer source broadcast
                 // (`enqueue_from` from source 0 and source 1), as Step-5's `tp2_ffn` does.
                 for (mode, layer) in [(None, 4usize), (Some(0), 5usize), (Some(1), 4usize)] {
                     for rows in [1, 7, ROWS] {
+                        step += 1;
                         let sent_bytes = pair.combine.payload_bytes(rows, HIDDEN);
-                        // Poison payloads before each step so stale bytes can never pass.
+                        // Vary source input and routes on every reuse of a receive slot (and per
+                        // rank) across 1 -> 7 -> ROWS, and poison payloads and input/route tails
+                        // before each step so stale bytes can never pass.
+                        let step_inputs = [0, 1].map(|r| make_bf16_bytes(rows * HIDDEN, 10 + step * 2 + r));
+                        let step_routes = [0, 1].map(|r| make_routes(rows, TOPK, 10 + (step as u32) * 2 + r as u32));
                         for r in 0..2 {
-                            devices[r].run(|| library.copy_h2d(payload[r].buffer, &vec![0xA5u8; ROWS * HIDDEN * 2]))?;
+                            devices[r].run(|| {
+                                library.copy_h2d(inputs[r].buffer, &vec![0xA5u8; input_bytes.len()])?;
+                                library.copy_h2d(route_ids[r].buffer, &vec![0x5Au8; id_bytes.len()])?;
+                                library.copy_h2d(route_weights[r].buffer, &vec![0x5Au8; weight_bytes.len()])?;
+                                library.copy_h2d(inputs[r].buffer, &step_inputs[r].1)?;
+                                library.copy_h2d(route_ids[r].buffer, &step_routes[r].2)?;
+                                library.copy_h2d(route_weights[r].buffer, &step_routes[r].3)?;
+                                library.copy_h2d(payload[r].buffer, &vec![0xA5u8; full_payload_bytes])
+                            })?;
                         }
                         let order: [usize; 2] = match mode {
                             Some(1) => [1, 0],
@@ -2619,10 +2634,21 @@ mod tests {
                             stream.drain()?;
                         }
                         let expected_bf16 = [0, 1].map(|r| {
-                            routed_values(r, layer, HIDDEN, TOPK, false, &input_bytes, &ids, &weights, rows)
-                                .into_iter()
-                                .map(bf16_of)
-                                .collect::<Vec<u16>>()
+                            let src = mode.unwrap_or(r);
+                            routed_values(
+                                r,
+                                layer,
+                                HIDDEN,
+                                TOPK,
+                                false,
+                                &step_inputs[src].1,
+                                &step_routes[src].0,
+                                &step_routes[src].1,
+                                rows,
+                            )
+                            .into_iter()
+                            .map(bf16_of)
+                            .collect::<Vec<u16>>()
                         });
                         let expected_sum: Vec<u8> = expected_bf16[0]
                             .iter()
@@ -2640,13 +2666,23 @@ mod tests {
                             unsafe {
                                 pair.combine.sum(first, second, summed[r].buffer.ptr.cast(), rows, HIDDEN, streams[r].raw)?;
                             }
-                            let mut got_payload = vec![0u8; sent_bytes];
+                            let mut got_payload = vec![0u8; full_payload_bytes];
                             let mut got_sum = vec![0u8; sent_bytes];
                             streams[r].copy_d2h(&mut got_payload, payload[r].buffer)?;
                             streams[r].copy_d2h(&mut got_sum, summed[r].buffer)?;
                             let want_payload: Vec<u8> =
                                 expected_bf16[r].iter().flat_map(|w| w.to_le_bytes()).collect();
-                            assert_eq!(got_payload, want_payload, "spy={install_spy} mode={mode:?} rank={r} rows={rows}");
+                            assert_eq!(
+                                &got_payload[..sent_bytes],
+                                want_payload.as_slice(),
+                                "spy={install_spy} mode={mode:?} rank={r} rows={rows}"
+                            );
+                            if rows < ROWS {
+                                assert!(
+                                    got_payload[sent_bytes..].iter().all(|&b| b == 0xA5),
+                                    "payload tail beyond {sent_bytes} bytes was overwritten: spy={install_spy} mode={mode:?} rank={r} rows={rows}"
+                                );
+                            }
                             assert_eq!(got_sum, expected_sum, "spy={install_spy} mode={mode:?} rank={r} rows={rows}");
                         }
                     }

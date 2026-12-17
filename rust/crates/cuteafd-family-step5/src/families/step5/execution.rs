@@ -3211,9 +3211,15 @@ mod decode_extent_tests {
             }
 
             // Also run one head-split (`enqueue`) and one whole-layer broadcast (`enqueue_from`)
-            // step with `std::ptr::null()`, exactly as `tp2_ffn` does.
-            let step_rows = 2usize;
+            // step with `std::ptr::null()`, exactly as `tp2_ffn` does. Use `unit` active rows for
+            // the 128-row case so both live enqueue paths cross `DECODE_PEER_COPY_BYTES` too.
+            let step_rows = if unit == 128 { unit } else { 2 };
             let step_bytes = step_rows * H * 2;
+            if unit == 128 {
+                assert!(step_bytes > DECODE_PEER_COPY_BYTES);
+            } else {
+                assert!(step_bytes <= DECODE_PEER_COPY_BYTES);
+            }
             let ids: Vec<u32> = (0..step_rows * 8).map(|i| ((i + 7) % super::super::routed::EXPERTS) as u32).collect();
             let id_bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
             let weight_bytes = vec![0u8; step_rows * 8 * 4];
@@ -3234,7 +3240,7 @@ mod decode_extent_tests {
             }
             for source in [None, Some(0usize)] {
                 for r in 0..2 {
-                    devices[r].run(|| library.cuda_zero_bytes(onboard.partial[r].buffer, step_bytes))?;
+                    devices[r].run(|| library.copy_h2d(onboard.partial[r].buffer, &vec![0xA5u8; partial_bytes]))?;
                 }
                 for r in 0..2 {
                     let (inp, rt) = if source.is_some_and(|owner| owner != r) {
@@ -3258,12 +3264,20 @@ mod decode_extent_tests {
                 for stream in &streams { stream.drain()?; }
                 let head = if fp8_input { 8.0 * 0.25 } else { 1.5 };
                 for r in 0..2 {
-                    let mut got = vec![0u8; step_bytes];
+                    let mut got = vec![0u8; partial_bytes];
                     streams[r].copy_d2h(&mut got, onboard.partial[r].buffer)?;
                     for row in 0..step_rows {
                         let expected = bf16_of(head + (ids[row * 8] as usize + 4 + r * 5 + 1) as f32 * 0.125).to_le_bytes();
-                        assert_eq!(&got[row * H * 2..row * H * 2 + 2], &expected,
-                            "step partial mismatch partial={partial:?} unit={unit} source={source:?} rank={r} row={row}");
+                        assert!(
+                            got[row * H * 2..(row + 1) * H * 2].chunks_exact(2).all(|word| word == expected),
+                            "step partial mismatch partial={partial:?} unit={unit} source={source:?} rank={r} row={row}"
+                        );
+                    }
+                    if step_rows < unit {
+                        assert!(
+                            got[step_bytes..].iter().all(|&b| b == 0xA5),
+                            "step partial tail beyond {step_bytes} bytes was overwritten: partial={partial:?} unit={unit} source={source:?} rank={r}"
+                        );
                     }
                 }
             }

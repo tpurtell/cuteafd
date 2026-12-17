@@ -988,6 +988,9 @@ pub mod host_kernels {
 
     /// Nearest BF16, ties to even, matching `__float2bfloat16_rn` on finite floats.
     pub fn bf16_of(value: f32) -> u16 {
+        if value.is_nan() {
+            return 0x7fc0;
+        }
         let bits = value.to_bits();
         ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
     }
@@ -1055,5 +1058,64 @@ pub mod host_kernels {
             }
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod host_kernel_tests {
+    use super::host_kernels::{bf16_of, f32_of, partial, sum};
+    use std::ffi::c_void;
+
+    #[test]
+    fn bf16_of_canonicalizes_nans_without_overflow_including_negative_nan() {
+        for bits in [
+            0xffff_ffffu32,
+            0x7fff_ffff,
+            0x7f80_0001,
+            0xff80_0001,
+            0x7fc0_0000,
+            0xffc0_0000,
+        ] {
+            let out = bf16_of(f32::from_bits(bits));
+            assert_eq!(out, 0x7fc0, "expected canonical BF16 NaN for {bits:#010x}");
+            assert!(f32_of(out).is_nan());
+        }
+        assert_eq!(bf16_of(f32::INFINITY), 0x7f80);
+        assert_eq!(bf16_of(f32::NEG_INFINITY), 0xff80);
+        assert_eq!(bf16_of(-f32::MAX), 0xff80);
+        assert_eq!(bf16_of(0.0), 0x0000);
+        assert_eq!(bf16_of(-0.0), 0x8000);
+        assert_eq!(bf16_of(1.0), 0x3f80);
+
+        let neg_nan = f32::from_bits(0xffff_ffff);
+        let mut out_partial = 0u16;
+        let mut out_sum = 0u16;
+        // SAFETY: local scalar pointers address 1 initialized/writable element.
+        unsafe {
+            assert_eq!(
+                partial(
+                    &neg_nan,
+                    std::ptr::null(),
+                    (&mut out_partial as *mut u16).cast::<c_void>(),
+                    1,
+                    0,
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            assert_eq!(
+                sum(
+                    (&neg_nan as *const f32).cast::<c_void>(),
+                    (&neg_nan as *const f32).cast::<c_void>(),
+                    &mut out_sum,
+                    1,
+                    1,
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+        }
+        assert_eq!(out_partial, 0x7fc0);
+        assert_eq!(out_sum, 0x7fc0);
     }
 }
