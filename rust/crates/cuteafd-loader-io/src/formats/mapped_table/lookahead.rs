@@ -396,6 +396,10 @@ fn run(tables: Vec<Arc<dyn LookaheadTable>>, receive: mpsc::Receiver<Command>,
                 let piece = plan.pieces.pop_front().expect("checked front");
                 plan.skipped += piece.steps.iter().map(|step| step.queue.len() as u64).sum::<u64>();
             }
+            match refresh_remote_policy(plan, &tables) {
+                Ok(changed) => progressed |= changed,
+                Err(error) => { abandon(plan, &error); continue; }
+            }
         }
         let reading = |plans: &[Plan]| plans.iter().flat_map(|plan| &plan.pieces).map(PlanPiece::reading).sum::<usize>();
         // The next batch of a started step goes first (oldest piece of the
@@ -578,8 +582,9 @@ fn reserve_batch(step: &mut Step, table: &dyn LookaheadTable) -> Result<[u64; 3]
     Ok(counts)
 }
 
-fn start_piece(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) -> Result<()> {
+fn refresh_remote_policy(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) -> Result<bool> {
     let remote = any_remote(tables);
+    let mut changed = false;
     if remote && !plan.remote {
         tracing::info!(
             request_id = plan.tag,
@@ -588,20 +593,51 @@ fn start_piece(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) -> Result<()
     }
     plan.remote = remote;
     if remote && plan.running.load(Ordering::Acquire) {
-        // A remote table's running call belongs to its demand gathers: pass its
-        // tokens (the source hashes them, nothing is read) and its gate opens.
-        // A queued request's call 0 is read like any other.
+        // A remote table's running call belongs to its demand gathers: drop any
+        // unsubmitted batches / unstarted later-table steps on existing pieces of
+        // the running call (while letting already in-flight reads settle in poll),
+        // advance past its remaining tokens, and open its gate immediately.
         let committed = plan.committed.load(Ordering::Acquire).max(plan.start);
         let first = plan.units.next_call(plan.unit_of(committed));
-        let from = if first == 0 { 0 } else { (plan.units.ends[first - 1] - plan.start) as usize };
-        let from = from.min(plan.source.tokens());
+        let running_end_abs = if first == 0 { plan.start } else { plan.units.ends[first - 1] };
+        let mut gate_dirty = false;
+        for piece in &mut plan.pieces {
+            if piece.end > running_end_abs {
+                break;
+            }
+            for step in &mut piece.steps {
+                if !step.queue.is_empty() {
+                    plan.skipped += step.queue.len() as u64;
+                    step.queue.clear();
+                    gate_dirty = true;
+                    changed = true;
+                }
+                if !step.started {
+                    step.started = true;
+                    gate_dirty = true;
+                    changed = true;
+                }
+            }
+        }
+        if gate_dirty {
+            advance_gate(plan);
+        }
+        let from = (running_end_abs.saturating_sub(plan.start) as usize).min(plan.source.tokens());
         if plan.next < from {
             plan.source.rows(plan.next..from)?;
             plan.skipped_tokens += (from - plan.next) as u64;
             plan.next = from;
             plan.reserved.fetch_max(plan.start + from as u64, Ordering::Release);
-            if plan.next >= plan.source.tokens() { return Ok(()); }
+            changed = true;
         }
+    }
+    Ok(changed)
+}
+
+fn start_piece(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) -> Result<()> {
+    refresh_remote_policy(plan, tables)?;
+    if plan.next >= plan.source.tokens() {
+        return Ok(());
     }
     // Pieces never cross a unit boundary.
     let position = plan.start + plan.next as u64;

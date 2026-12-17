@@ -4026,7 +4026,7 @@ if [[ "$restart" == 1 ]]; then
       | python3 -c 'import json,sys; c=json.load(sys.stdin); out=[]; [out.extend(c[i+1].split(",")) for i,a in enumerate(c[:-1]) if a in ("--peers","--engram-peers")]; print(",".join(dict.fromkeys(p for p in out if p)))' 2>/dev/null || true)"
   fi
   docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
-  if [[ -n "$previous_csv" ]]; then
+  if [[ -z "${restart_stopped:-}" && -n "$previous_csv" ]]; then
     IFS=, read -r -a previous_peers <<<"$previous_csv"
     for ((rank = 0; rank < configured_ranks; rank++)); do
       host="$(get "SPARK_${rank}_HOST")"; lane="$(get "SPARK_${rank}_LANE_A")"

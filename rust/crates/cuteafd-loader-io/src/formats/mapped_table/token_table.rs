@@ -1312,4 +1312,199 @@ mod tests {
         drop(ahead);
         Ok(())
     }
+
+    #[test]
+    fn live_running_request_skips_unsubmitted_piece_rows_and_opens_gate_on_spark_failover() -> Result<()> {
+        use super::super::placement::Placement;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // width=8192 => batch_rows = 1 MiB / 8192 = 128, while MIN_PIECE_TOKENS=64 * 4 = 256 rows/piece.
+        // Piece 0 therefore submits 128 rows in batch 1 and leaves 128 unsubmitted rows in step.queue.
+        let width = 8192usize;
+        let tag = cuteafd_ffi::memory_ledger::Tag::new(
+            cuteafd_ffi::memory_ledger::MemoryKind::Workspace,
+            "test/token-table-live-piece-failover",
+        );
+        let (_file, table) = fixture_thp(1024, width, [1024, 64], tag)?;
+        let mut owned = Arc::try_unwrap(table).ok().expect("sole owner");
+        owned.placement = Some(Placement::Remote);
+        let table = Arc::new(owned);
+
+        struct GatedSparkRead {
+            cache: Arc<RowCache>,
+            width: usize,
+            rows: Vec<u64>,
+            slots: Vec<u32>,
+            hold: Option<super::super::row_cache::DmaHold>,
+            release: Arc<AtomicBool>,
+            done: bool,
+        }
+        impl SparkTableRead for GatedSparkRead {
+            fn poll(&mut self) -> Result<bool> {
+                if self.done {
+                    return Ok(true);
+                }
+                if !self.release.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                for (&row, &slot) in self.rows.iter().zip(&self.slots) {
+                    let offset = self.cache.slot_offset(slot);
+                    let byte = ((row % 251) as u8) ^ 0x5A;
+                    // SAFETY: slot is reserved and protected by `self.hold`.
+                    unsafe {
+                        std::ptr::write_bytes(self.cache.backing_ptr().add(offset), byte, self.width);
+                    }
+                }
+                self.hold = None;
+                self.done = true;
+                Ok(true)
+            }
+            fn finish(&mut self) -> Result<()> {
+                while !self.poll()? {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Ok(())
+            }
+            fn uncached_row(&self, _idx: usize) -> &[u8] {
+                &[]
+            }
+        }
+        struct GatedSparkReader {
+            cache: Arc<RowCache>,
+            width: usize,
+            active: AtomicBool,
+            release: Arc<AtomicBool>,
+            starts: AtomicUsize,
+            drains: AtomicUsize,
+        }
+        impl SparkTableReader for GatedSparkReader {
+            fn is_active(&self) -> bool {
+                self.active.load(Ordering::Acquire)
+            }
+            fn scratch_bytes_per_lane(&self) -> usize {
+                128 * self.width
+            }
+            fn start_read(
+                &self,
+                cached_rows: &[u64],
+                cached_slots: &[u32],
+                hold: Option<super::super::row_cache::DmaHold>,
+                _uncached_rows: &[u64],
+                _priority: ReadPriority,
+            ) -> Result<Box<dyn SparkTableRead>> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(GatedSparkRead {
+                    cache: Arc::clone(&self.cache),
+                    width: self.width,
+                    rows: cached_rows.to_vec(),
+                    slots: cached_slots.to_vec(),
+                    hold,
+                    release: Arc::clone(&self.release),
+                    done: false,
+                }))
+            }
+            fn fail_and_drain(&self, _reason: &str) {
+                self.active.store(false, Ordering::Release);
+                self.drains.fetch_add(1, Ordering::SeqCst);
+            }
+            fn cache(&self) -> &Arc<RowCache> {
+                &self.cache
+            }
+        }
+
+        let release = Arc::new(AtomicBool::new(false));
+        let reader = Arc::new(GatedSparkReader {
+            cache: Arc::clone(table.cache()),
+            width,
+            active: AtomicBool::new(true),
+            release: Arc::clone(&release),
+            starts: AtomicUsize::new(0),
+            drains: AtomicUsize::new(0),
+        });
+        table.attach_spark_reader(Arc::clone(&reader) as Arc<dyn SparkTableReader>)?;
+        let ahead = TokenTableLookahead::new("test-live-piece-failover", Arc::clone(&table))?;
+
+        let source = HashedSource {
+            tokens: (0..64u32).collect(),
+            hash: |t: &[u32], rows: &mut Vec<u64>| -> Result<()> {
+                rows.extend(t.iter().flat_map(|&tok| (0..4u64).map(move |h| u64::from(tok) * 4 + h)));
+                Ok(())
+            },
+        };
+        let handle = ahead.start(
+            1,
+            0,
+            Box::new(source),
+            UnitPlan { ends: vec![64], depth: 1, calls: vec![0] },
+        );
+        handle.running();
+
+        // Wait until piece 0's first 128-row batch is in flight (leaving 128 unsubmitted rows in step.queue).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while reader.starts.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "batch 1 of piece 0 never started");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(reader.starts.load(Ordering::SeqCst), 1, "only batch 1 of the single 64-token piece can be in flight");
+        assert_eq!(
+            handle.last_table_gate().load(Ordering::Acquire),
+            0,
+            "gate must stay closed while piece 0 still has unsubmitted rows in step.queue"
+        );
+
+        // Trigger terminal Spark failover WHILE `handle` is still alive and batch 1 is in flight,
+        // then let the already in-flight Spark batch settle cleanly.
+        table.fail_and_drain_spark_reader("live mid-piece Spark failover");
+        release.store(true, Ordering::Release);
+
+        // Wait until the already in-flight 128-row Spark batch settles AND the running-call gate opens.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while table.stats().snapshot().lookahead_rows < 128
+            || handle.last_table_gate().load(Ordering::Acquire) < 64
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "live request did not settle batch 1 or open gate after failover (rows={}, gate={})",
+                table.stats().snapshot().lookahead_rows,
+                handle.last_table_gate().load(Ordering::Acquire),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Give the planner a short quiet tick to confirm zero extra FUSE reads are submitted for the skipped queue.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        assert_eq!(reader.starts.load(Ordering::SeqCst), 1, "drained Spark reader must receive zero further reads");
+        assert_eq!(
+            table.stats().snapshot().lookahead_rows,
+            128,
+            "the 128 unsubmitted rows of piece 0 (128..256) must NOT be speculatively read from FUSE"
+        );
+        assert!(
+            handle.last_table_gate().load(Ordering::Acquire) >= 64,
+            "running-call gate must open immediately after dropping unsubmitted piece-0 rows"
+        );
+
+        // Verify the 128 in-flight Spark rows landed with Spark bytes while unsubmitted rows 128..256 stayed uncached.
+        let (pins, landed) = table.cache().acquire(&(0..128).collect::<Vec<_>>(), RowClass::Decode);
+        for (idx, lookup) in landed.iter().enumerate() {
+            let Lookup::Ready(slot) = *lookup else {
+                panic!("in-flight Spark row {idx} did not land cleanly: {lookup:?}");
+            };
+            let expected = ((idx % 251) as u8) ^ 0x5A;
+            assert!(pins.row(slot).iter().all(|&b| b == expected));
+        }
+        drop(pins);
+
+        let (pins, unsubmitted) = table.cache().acquire(&(128..256).collect::<Vec<_>>(), RowClass::Decode);
+        let leaked = unsubmitted
+            .iter()
+            .filter(|l| matches!(l, Lookup::Ready(_) | Lookup::Wait(_)))
+            .count();
+        assert_eq!(leaked, 0, "unsubmitted piece-0 rows must not be read speculatively from FUSE");
+        drop(pins);
+
+        drop(handle);
+        drop(ahead);
+        Ok(())
+    }
 }

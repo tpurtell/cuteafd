@@ -5674,14 +5674,12 @@ def test_restart_cleans_up_previous_engram_peers_when_new_plan_selects_zero_rank
     events1 = (case1 / "coord-events.log").read_text().splitlines()
     assert "inspect" in events1 and "rm" in events1, events1
     assert events1.index("inspect") < events1.index("rm"), f"docker inspect must run before first docker rm -f: {events1}"
-    assert "cuteafd-spark-expert-h0-19441" in res1.stderr, res1.stderr
-    assert "cuteafd-spark-expert-h1-19441" in res1.stderr, res1.stderr
-    assert "docker rm -f cuteafd-spark-expert-h0-19441" in res1.stderr, res1.stderr
-    assert "docker rm -f cuteafd-spark-expert-h1-19441" in res1.stderr, res1.stderr
+    assert res1.stderr.count("cuteafd-spark-expert-h0-19441") == 1, res1.stderr
+    assert res1.stderr.count("cuteafd-spark-expert-h1-19441") == 1, res1.stderr
     assert "cuteafd-spark-expert-h2-" not in res1.stderr, res1.stderr
 
     # Case 2: restarting with SPARK_COUNT=2 and a different EXPERT_PORT=19555 where the new plan
-    # selects 0 Spark ranks — old table-only Engram workers on port 19441 must still be cleaned up.
+    # selects 0 Spark ranks — old table-only Engram workers on port 19441 must be cleaned up exactly once.
     case2 = tmp_path / "zero-selected-ranks"
     case2.mkdir()
     res2 = _family_launch_result(
@@ -5702,11 +5700,11 @@ def test_restart_cleans_up_previous_engram_peers_when_new_plan_selects_zero_rank
         },
     )
     assert res2.returncode == 0, res2.stderr
-    assert "docker rm -f cuteafd-spark-expert-h0-19441" in res2.stderr, res2.stderr
-    assert "docker rm -f cuteafd-spark-expert-h1-19441" in res2.stderr, res2.stderr
+    assert res2.stderr.count("cuteafd-spark-expert-h0-19441") == 1, res2.stderr
+    assert res2.stderr.count("cuteafd-spark-expert-h1-19441") == 1, res2.stderr
     assert "cuteafd-spark-expert-h2-" not in res2.stderr, res2.stderr
 
-    # Case 3: hybrid previous coordinator carrying both --peers and --engram-peers deduplicates and cleans all.
+    # Case 3: hybrid previous coordinator carrying both --peers and --engram-peers deduplicates and cleans once.
     case3 = tmp_path / "hybrid-prev"
     case3.mkdir()
     res3 = _family_launch_result(
@@ -5722,6 +5720,6 @@ def test_restart_cleans_up_previous_engram_peers_when_new_plan_selects_zero_rank
         ],
     )
     assert res3.returncode == 0, res3.stderr
-    assert res3.stderr.count("docker rm -f cuteafd-spark-expert-h0-19441") == 1, res3.stderr
-    assert res3.stderr.count("docker rm -f cuteafd-spark-expert-h1-19441") == 1, res3.stderr
+    assert res3.stderr.count("cuteafd-spark-expert-h0-19441") == 1, res3.stderr
+    assert res3.stderr.count("cuteafd-spark-expert-h1-19441") == 1, res3.stderr
     assert "cuteafd-spark-expert-h2-" not in res3.stderr, res3.stderr
