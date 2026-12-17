@@ -133,6 +133,16 @@ def test_verify_refuses_a_manifest_with_another_or_no_decode_recipe(tmp_path):
         package.verify(manifest_package(tmp_path / "old", None))
 
 
+def test_a_failed_export_names_the_program(tmp_path):
+    from types import SimpleNamespace
+    with pytest.raises(ValueError, match="fp8moe_x_m64: this SparkInfer source states no decode recipes"):
+        package.program_decode_recipe("fp8moe_x_m64", SimpleNamespace(geometry={}), tmp_path / "p.o")
+    (tmp_path / "p.o").write_bytes(b"\0.nv.info.kernel_cutlass_kernel_b12xaSilent_object_at__tensor\0")
+    stated = {"decode_recipes": [{"kernel": "b12xaSilent", "recipe": None}]}
+    with pytest.raises(ValueError, match="fp8moe_x_m64: no decode recipe from .*b12xaSilent"):
+        package.program_decode_recipe("fp8moe_x_m64", SimpleNamespace(geometry=stated), tmp_path / "p.o")
+
+
 def test_the_recipe_comes_from_the_kernels_in_the_object(tmp_path):
     stated = [{"kernel": "b12xaWide", "recipe": {"down": {"k_step": 64}}},
               {"kernel": "b12xaNarrow", "recipe": {"down": {"k_step": 64}}},
@@ -153,10 +163,10 @@ def test_the_recipe_comes_from_the_kernels_in_the_object(tmp_path):
     (tmp_path / "p.o").write_bytes(symbol % (b"kernel", b"Down") + symbol % (b"fused_dyn", b"GateUp"))
     assert package.object_kernels(tmp_path / "p.o") == {"b12xintegrationcuteafd_moeDown", "b12xintegrationcuteafd_moeGateUp"}
     (tmp_path / "p.o").write_bytes(symbol % (b"kernel", b"Down") + b"\0.nv.info.kernel_cutlass_other\0")
-    with pytest.raises(ValueError, match="no kernel class for .*kernel_cutlass_other"):
+    with pytest.raises(ValueError, match="no known SparkInfer kernel class: .*kernel_cutlass_other.*on purpose"):
         package.object_kernels(tmp_path / "p.o")
     (tmp_path / "p.o").write_bytes(b"no device code")
-    with pytest.raises(ValueError, match="no kernel class"):
+    with pytest.raises(ValueError, match="no SparkInfer kernel found"):
         package.object_kernels(tmp_path / "p.o")
 
 

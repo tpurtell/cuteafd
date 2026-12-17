@@ -197,7 +197,7 @@ def test_pinned_offline_target_attributes_and_export_exception_preservation(tmp_
         "b12x.integration.cuteafd": types.SimpleNamespace(
             exportable_compilation=contextlib.nullcontext, validate_exported_header=None),
         "package_fp8_moe_aot": types.SimpleNamespace(
-            bridge_source=None, decode_recipe=None, object_kernels=None, POINTERS=11),
+            bridge_source=None, program_decode_recipe=None, POINTERS=11),
         "torch": types.SimpleNamespace(cuda=types.SimpleNamespace(
             is_initialized=lambda: False, get_device_properties=never_query_device)),
     }.items():

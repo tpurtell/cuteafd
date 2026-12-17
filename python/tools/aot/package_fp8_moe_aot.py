@@ -166,8 +166,11 @@ def object_kernels(path: Path) -> set[str]:
     kernels = {match[1].decode() for name in names
                if (match := re.fullmatch(rb"kernel_cutlass_\w*?_(b12x\w+?)_object_at_\w+", name))}
     other = sorted(name.decode() for name in names if b"_b12x" not in name or b"_object_at_" not in name)
-    if not kernels or other:
-        raise ValueError(f"{path}: no kernel class for {other or 'any kernel'}")
+    if other:
+        raise ValueError(f"{path}: device code of no known SparkInfer kernel class: {other}. Refused on purpose, "
+                         "because its part of the decode recipe would go unnoticed; teach object_kernels the name")
+    if not kernels:
+        raise ValueError(f"{path}: no SparkInfer kernel found")
     return kernels
 
 
@@ -193,6 +196,17 @@ def decode_recipe(stated: list[dict], launched: set[str]) -> dict:
     if missing - {"combine"}:
         raise ValueError(f"no launched kernel computes {sorted(missing)}")
     return recipe
+
+
+def program_decode_recipe(stem: str, program, path: Path) -> dict:
+    """The recipe of one exported decode ``program`` whose object is ``path``."""
+    stated = program.geometry.get("decode_recipes")
+    if not stated:
+        raise ValueError(f"{stem}: this SparkInfer source states no decode recipes")
+    try:
+        return decode_recipe(stated, object_kernels(path))
+    except ValueError as error:
+        raise ValueError(f"{stem}: {error}") from error
 
 
 def decode_recipes(programs: list[dict]) -> list[dict]:
@@ -293,7 +307,7 @@ def bridge_source(programs: list[dict], info: list[int]) -> str:
             raise ValueError("installed weight-read grouping does not cover capacity")
     recipe_table = ",\n".join(
         f'  {{{entry["capacity"]}u, {json.dumps(json.dumps(entry["recipe"], sort_keys=True, separators=(",", ":")))}}}'
-        for entry in decode_recipes(programs)) or "  {}"
+        for entry in decode_recipes(programs)) or "  {0u, nullptr}"
     route_table = ",\n".join(route_rows)
     grouping_table = ",\n".join(grouping_rows)
     words = ", ".join(f"{w}u" for w in info)
@@ -748,10 +762,7 @@ def _compile_fp8_moe_program(raw: Path, stem: str, g, capacity: int, form: str,
              "weight_read_grouping": program.geometry["weight_read_grouping"],
              "arithmetic_routes": program.geometry["arithmetic_routes"]}
     if capacity <= DECODE_ROWS and not segmented:
-        stated = program.geometry.get("decode_recipes")
-        if not stated:
-            raise ValueError(f"{stem}: this SparkInfer source states no decode recipes")
-        entry["decode_recipe"] = decode_recipe(stated, object_kernels(raw / f"{stem}.o"))
+        entry["decode_recipe"] = program_decode_recipe(stem, program, raw / f"{stem}.o")
     if core_only:
         reply_layouts = []
         ends = ([capacity] if segmented else
