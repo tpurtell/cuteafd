@@ -643,16 +643,22 @@ def test_qwen4moe_fitq_cores_cover_every_geometry_in_any_build(monkeypatch, fuse
                     and families == ("qwen4moe",)]
 
 
-@pytest.mark.parametrize("probe", ["supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq",
-                                   "supports_fitq_a8", "supports_wide_rotation"])
-def test_a_missing_capability_probe_is_an_error_and_drops_no_program(monkeypatch, probe):
+@pytest.mark.parametrize("probe,families,kwargs", [
+    ("supports_dense_fitq", ("qwen4moe",), {}),
+    ("supports_dense_fitq_q4k6", ("qwen4moe",), {}),
+    ("supports_fused_fitq", ("qwen4moe",), {}),
+    ("supports_fitq_a8", ("qwen4moe",), {}),
+    ("supports_wide_rotation", ("qwen4moe",), {}),
+    ("supports_v41_mul1_decode", ("v41",), {"arch": 120}),
+])
+def test_a_missing_capability_probe_is_an_error_and_drops_no_program(monkeypatch, probe, families, kwargs):
     """A probe that was renamed or moved must not read as "the pinned tree lacks this": the export would succeed
     without the programs behind it."""
     module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True, wide=True)
-    module["programs"](families=("qwen4moe",), input_dtype="bf16")
+    module["programs"](families=families, input_dtype="bf16", **kwargs)
     monkeypatch.delattr(sys.modules["_sparkinfer_capabilities"], probe)
     with pytest.raises(AttributeError, match=probe):
-        module["programs"](families=("qwen4moe",), input_dtype="bf16")
+        module["programs"](families=families, input_dtype="bf16", **kwargs)
 
 
 def test_the_exporter_asks_only_for_probes_that_exist():
@@ -662,7 +668,7 @@ def test_the_exporter_asks_only_for_probes_that_exist():
              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_probed"}
     probes = ast.parse((ROOT / "python/tools/lib/_sparkinfer_capabilities.py").read_text(encoding="utf-8"))
     assert asked == {"supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq", "supports_fitq_a8",
-                     "supports_wide_rotation"}
+                     "supports_wide_rotation", "supports_v41_mul1_decode"}
     assert asked <= {node.name for node in probes.body if isinstance(node, ast.FunctionDef)}
 
 
@@ -985,3 +991,73 @@ def test_full_cmake_release_union_matches_policy_and_egress_classification(monke
     # With row_policies + static_row_policies + shared_trellis_egress_role, every exported program is classified.
     assert exported_names - (rp | srp | shared_egress) == set()
     assert (rp | srp) <= exported_names
+
+
+def test_v41_mul1_decode_sm120_exports_live_twins_and_leaves_sm121_and_other_families_untouched(monkeypatch):
+    """Duel #898-B SM120 adaptive fused V4.1 MUL1 decode programs export 25 exact + 25 live
+    entries only on SM120 with a capable SparkInfer tree; SM121 and non-V4.1 builds stay byte-identical."""
+    caps_on = capability_stub(supports_v41_mul1_decode=True)
+    caps_off = capability_stub(supports_v41_mul1_decode=False)
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    fake_lin = ModuleType("b12x.integration.cuteafd.trellis_linear")
+    fake_lin.compile_trellis_linear_aot = lambda **params: params
+    fake_lin.compile_trellis_linear_fused_aot = lambda **params: params
+    fake_lin.compile_trellis_linear_static_aot = lambda **params: params
+    monkeypatch.setitem(sys.modules, fake_lin.__name__, fake_lin)
+    fake_xf = ModuleType("b12x.integration.cuteafd.trellis_transform")
+    fake_xf.compile_trellis_input_aot = lambda **params: params
+    fake_xf.compile_trellis_output_aot = lambda **params: params
+    monkeypatch.setitem(sys.modules, fake_xf.__name__, fake_xf)
+    fake_b = ModuleType("b12x.integration.cuteafd.v41_mul1_decode")
+    fake_b.compile_v41_mul1_fused_aot = lambda **params: ("v41_mul1_fused", params)
+    monkeypatch.setitem(sys.modules, fake_b.__name__, fake_b)
+
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps_off)
+    mod_off = runpy.run_path(str(EXPORTER))
+    mod_off["row_policies"].__globals__["_sparkinfer_capabilities_module"] = lambda: caps_off
+    base_v41 = mod_off["programs"](families=("v41",), input_dtype="bf16", arch=120)
+    assert mod_off["v41_program_names"](("v41",), arch=120) == []
+
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps_on)
+    mod_on = runpy.run_path(str(EXPORTER))
+    mod_on["row_policies"].__globals__["_sparkinfer_capabilities_module"] = lambda: caps_on
+
+    # SM121, arch=None, and non-V4.1 families emit zero Duel B programs and keep base list identical.
+    assert mod_on["v41_mul1_decode_programs"](("v41",), arch=121) == []
+    assert mod_on["v41_mul1_decode_programs"](("v41",), arch=None) == []
+    assert mod_on["v41_mul1_decode_programs"](("kimik3", "glm", "ergo"), arch=120) == []
+    assert [p[:3] for p in mod_on["programs"](families=("v41",), input_dtype="bf16", arch=121)] == [p[:3] for p in base_v41]
+    assert [p[:3] for p in mod_on["programs"](families=("kimik3",), input_dtype="bf16", arch=120)] == [
+        p[:3] for p in mod_off["programs"](families=("kimik3",), input_dtype="bf16", arch=120)
+    ]
+
+    # SM120 with v41 appends exactly 25 exact + 25 live Duel B programs with exact v41_program_names list.
+    sm120 = mod_on["programs"](families=("v41",), input_dtype="bf16", arch=120)
+    assert [p[:3] for p in sm120[:len(base_v41)]] == [p[:3] for p in base_v41]
+    added = sm120[len(base_v41):]
+    names = mod_on["v41_program_names"](("v41",), arch=120)
+    assert len(added) == 50 and len(names) == 50 and [p[0] for p in added] == names
+    exact = [p for p in added if not p[0].endswith("_live")]
+    live = [p for p in added if p[0].endswith("_live")]
+    assert len(exact) == 25 and len(live) == 25
+    assert [f"{p[0]}_live" for p in exact] == [p[0] for p in live]
+    assert {p[2]["bits"] for p in exact} == {3, 4, 5, 6}
+    assert {p[2]["sharded_side"] for p in exact} == {1, 2}
+    assert {p[2]["output_dtype"] for p in exact} == {"bf16", "f32"}
+    assert all(p[1] == "v41_mul1_decode" and p[2]["max_rows"] == 64 for p in added)
+    assert all(p[3]() == ("v41_mul1_fused", p[2]) for p in added)
+    assert all("_trellis_" not in p[0] for p in added)
+    assert all(len(f"dense_trellis_k6_{p[0]}".encode("utf-8")) < 128 for p in added)
+    # wo_a_slice shapes stay on Duel C, never Duel B.
+    assert not any((p[2]["input_features"], p[2]["output_features"]) == (4096, 1024) for p in added)
+    # Key representative shapes present: F32 heads, side=2 shared_down_tp2, K3/K4 MTP.
+    exact_names = {p[0] for p in exact}
+    assert {
+        "v41_mul1_decode_k6_s1_i5120_o129280_f32",
+        "v41_mul1_decode_k6_s1_i5120_o64640_f32",
+        "v41_mul1_decode_k5_s2_i1152_o5120_bf16",
+        "v41_mul1_decode_k4_s1_i15360_o5120_bf16",
+        "v41_mul1_decode_k3_s1_i15360_o5120_bf16",
+    } <= exact_names

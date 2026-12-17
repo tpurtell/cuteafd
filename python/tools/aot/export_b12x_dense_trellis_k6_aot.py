@@ -480,6 +480,77 @@ def _fitq_a8():
     return _probed("supports_fitq_a8")
 
 
+# SM120 adaptive fused V4.1 MUL1 decode programs (ABI v16, Duel #898-B winner):
+# exact 1..64 row cap, exported only for SM120 when `"v41" in families` and the pinned
+# SparkInfer tree provides `b12x.integration.cuteafd.v41_mul1_decode`.
+V41_MUL1_DECODE_MAX_ROWS = 64
+V41_MUL1_DECODE_ARCH = 120
+
+
+def _v41_mul1_decode():
+    return _probed("supports_v41_mul1_decode")
+
+
+def v41_mul1_decode_stem(k, n, bits, side, dtype, *, live_rows=False):
+    return f"v41_mul1_decode_k{bits}_s{side}_i{k}_o{n}_{dtype}" + ("_live" if live_rows else "")
+
+
+def _v41_mul1_decode_specs():
+    """The 25 plain dense V4.1 shapes (every V41_SHAPES entry except *_o_a_slice)."""
+    seen, specs = set(), []
+    for item in V41_SHAPES:
+        name, k, n, side = item[:4]
+        if name in ("v41_o_a_slice", "v41_mtp_o_a_slice"):
+            continue
+        bits = _bits(item)
+        dtype = output_dtype(k, n, side)
+        key = (k, n, bits, side, dtype)
+        if key not in seen:
+            seen.add(key)
+            specs.append(key)
+    return tuple(specs)
+
+
+def v41_mul1_decode_programs(families=("v41",), *, arch=None, include_live=True):
+    """SM120 adaptive fused V4.1 MUL1 decode programs (ABI v16, exact + live_rows).
+
+    Leaves SM121, non-V4.1 builds, and SparkInfer pins without `v41_mul1_decode.py` untouched.
+    """
+    if "v41" not in families or arch != V41_MUL1_DECODE_ARCH or not _v41_mul1_decode():
+        return []
+    from b12x.integration.cuteafd.v41_mul1_decode import compile_v41_mul1_fused_aot
+
+    result = []
+    variants = (False, True) if include_live else (False,)
+    for live_rows in variants:
+        for k, n, bits, side, dtype in _v41_mul1_decode_specs():
+            stem = v41_mul1_decode_stem(k, n, bits, side, dtype, live_rows=live_rows)
+            params = dict(
+                input_features=k,
+                output_features=n,
+                bits=bits,
+                sharded_side=side,
+                output_dtype=dtype,
+                max_rows=V41_MUL1_DECODE_MAX_ROWS,
+                **({"live_rows": True} if live_rows else {}),
+            )
+            result.append((stem, "v41_mul1_decode", params,
+                           partial(compile_v41_mul1_fused_aot, **params)))
+    return result
+
+
+def v41_program_names(families=("v41",), *, arch=None, include_live=True):
+    """Flat list of V4.1-only program stems (`families.dense_trellis_k6.v41_programs`) for this build."""
+    if "v41" not in families or arch != V41_MUL1_DECODE_ARCH or not _v41_mul1_decode():
+        return []
+    variants = (False, True) if include_live else (False,)
+    return [
+        v41_mul1_decode_stem(k, n, bits, side, dtype, live_rows=live_rows)
+        for live_rows in variants
+        for k, n, bits, side, dtype in _v41_mul1_decode_specs()
+    ]
+
+
 # FITQ A8 (INT8 IMMA) prefill (#491): every FITQ core projection except the LM head gets one fused
 # H128 + A8 program. A8 scratch offsets are fixed by the compiled row capacity. Wide matrices that read
 # the same rows (all but `WIDE_ALONE`) take rows one input program rotated and quantized for all of them (#872).
@@ -615,7 +686,7 @@ def grouped_policy(name, k, n, book, bits=6):
                 output_program=f"trellis_output_n{n}_bf16_g{groups}")
 
 
-def programs(*, families=("kimik3",), input_dtype="f16"):
+def programs(*, families=("kimik3",), input_dtype="f16", arch=None, include_v41_live=True):
     # Keep all Kimi compile calls in their original order. Other families append
     # only new geometry/transform entries, including in a multi-family build.
     result, seen_names, seen_shapes = [], set(), set()
@@ -642,6 +713,10 @@ def programs(*, families=("kimik3",), input_dtype="f16"):
             if item[0] not in seen_names:
                 result.append(item)
                 seen_names.add(item[0])
+    for item in v41_mul1_decode_programs(families, arch=arch, include_live=include_v41_live):
+        if item[0] not in seen_names:
+            result.append(item)
+            seen_names.add(item[0])
     return result
 
 

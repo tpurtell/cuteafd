@@ -3722,15 +3722,20 @@ def build_worklist(args, props):
                                                                          args.prefill_rows, extent, kv_caches[name])]
             continue
         if name == "dense_trellis_k6":
-            from export_b12x_dense_trellis_k6_aot import programs as dense_programs, row_policies, static_row_policies
+            from export_b12x_dense_trellis_k6_aot import (
+                programs as dense_programs, row_policies, static_row_policies, v41_program_names,
+            )
+            arch = props.major * 10 + props.minor
+            v41_names = v41_program_names(dense_families, arch=arch)
             manifest["families"][name] = {
                 "abi_version": 1,
                 "architectures": dense_families,
                 "row_policies": row_policies(dense_families),
                 **({"static_row_policies": static_row_policies(dense_families)} if "ergo" in dense_families else {}),
+                **({"v41_programs": v41_names} if v41_names else {}),
                 "measured_not_exported": ["tiled_mcg"],
             }
-            work += [(name, *item) for item in dense_programs(families=dense_families, input_dtype="bf16")]
+            work += [(name, *item) for item in dense_programs(families=dense_families, input_dtype="bf16", arch=arch)]
             continue
         if name in ("minimax", "inkling2", "inkling2_mini"):
             continue  # appended after existing programs to preserve their indices

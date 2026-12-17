@@ -290,3 +290,11 @@ def require_routed_fitq(source: Path | None = None, revision: str | None = None)
         raise ValueError(
             f"EXL3 routed-expert FITQ requires a newer SparkInfer pin (current revision {_default_revision(revision)})"
         )
+
+
+def supports_v41_mul1_decode(source: Path | None = None) -> bool:
+    """True when the verified SparkInfer tree exports SM120 adaptive fused V4.1 MUL1 decode
+    programs (ABI v16, Duel #898-B winner)."""
+    resolved = _default_source(source)
+    abi = resolved / "b12x" / "integration" / "cuteafd" / "v41_mul1_decode.py"
+    return abi.is_file() and "def compile_v41_mul1_fused_aot(" in abi.read_text(encoding="utf-8")

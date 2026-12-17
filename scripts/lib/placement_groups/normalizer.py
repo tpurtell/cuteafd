@@ -128,6 +128,13 @@ def split(scope, manifest, revision, tree, dense=None):
             for name in (name for rows in row.get("wo_a_programs", ()) for name in rows["programs"]):
                 if "dense_trellis_k6_" + name not in names:
                     raise ValueError(f"missing dense program {name}")
+        if "v41_programs" in header:
+            v41_programs = header["v41_programs"]
+            if not isinstance(v41_programs, list):
+                raise ValueError("invalid dense v41_programs list")
+            for name in v41_programs:
+                if not isinstance(name, str) or "dense_trellis_k6_" + name not in names:
+                    raise ValueError(f"missing dense program {name}")
     layout = dict(capacities=manifest["capacities"], runs=[[k, len(list(g))] for k, g in groupby(sequence)])
     for field in ("families", "family_capacities"):
         layout[field] = list(manifest[field])

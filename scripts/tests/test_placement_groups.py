@@ -880,6 +880,22 @@ def test_every_program_a_dense_policy_names_is_in_the_catalog():
         with pytest.raises(ValueError, match=f"missing dense program {name}"):
             split([other for other in names if other != name])
 
+    # Flat `v41_programs` entries (Duel B/C) in families.dense_trellis_k6 must also exist in the catalog.
+    v41_only = ["v41_mul1_decode_k5_s1_i5120_o1280_bf16", "v41_mul1_decode_k5_s1_i5120_o1280_bf16_live"]
+    def split_with_v41(catalog_names, v41_list):
+        header = {**dense, "v41_programs": v41_list}
+        manifest = dict(schema=1, capability=[12, 0], sparkinfer_revision=LOCK["revision"], capacities={},
+                        families={"dense_trellis_k6": header}, family_capacities={},
+                        programs=[dict(name=f"dense_trellis_k6_{n}", family="dense_trellis_k6", op="trellis_linear",
+                                       labels=[f"dense_trellis_k6_{n}"]) for n in catalog_names])
+        return normalizer.split("all", manifest, LOCK["revision"], LOCK["source_tree_sha256"], dense)
+
+    split_with_v41(names + v41_only, v41_only)
+    with pytest.raises(ValueError, match=f"missing dense program {v41_only[0]}"):
+        split_with_v41(names + v41_only[1:], v41_only)
+    with pytest.raises(ValueError, match="invalid dense v41_programs list"):
+        split_with_v41(names + v41_only, {"bad": True})
+
 
 def test_pmul_lock_is_selected_by_checkout(tmp_path, pair):
     selection, _ = pair
