@@ -749,7 +749,7 @@ def test_the_gpu_memory_limit_is_in_the_provenance_and_not_in_the_identity(refer
 def test_attention_outputs_in_host_memory_give_the_same_package(reference, snapshot, tmp_path, monkeypatch):
     """A discrete card's host keeps them in memory when it has room; the tiny runs otherwise take the unified profile."""
     admit, scratch, memory = cli._admit, journaling.Journal.scratch, []
-    monkeypatch.setattr(cli, "_admit", lambda *arguments: (admit(*arguments)[0], True))
+    monkeypatch.setattr(cli, "_admit", lambda *arguments: (admit(*arguments)[0], True, False))
     monkeypatch.setattr(journaling.Journal, "scratch", lambda self, unit, name, **options: (
         memory.append((name, options)), scratch(self, unit, name, **options))[1])
     root, output = tmp_path / "root", tmp_path / "output"

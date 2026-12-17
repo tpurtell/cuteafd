@@ -3,7 +3,10 @@ encoder on the CPU. Needs the vendor overlay first on PYTHONPATH (``test_mcq_qwe
 import csv
 import json
 from pathlib import Path
+import shutil
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -232,6 +235,100 @@ def test_a_stopped_run_resumes_to_the_same_package(mixed, host, snapshot, tmp_pa
     assert all((again / name).read_bytes() == (mixed[1] / name).read_bytes() for name in files)
 
 
+def sealed(case):
+    """A pilot's result: its files, what its layers sealed, and the boundary it would go on from."""
+    layers = [json.loads(path.read_text()) for path in sorted((case.root / "journal/layers").iterdir())]
+    for row in layers:
+        row["evidence"].pop("prefetch")
+    files = {path.relative_to(case.output): path.read_bytes() for path in case.output.rglob("*.safetensors")}
+    return files, layers, {path.name: path.read_bytes() for path in (case.root / "journal/edge").glob("*/*")}
+
+
+def test_a_crash_between_the_first_round_and_the_end_of_the_boundarys_write_resumes(host, snapshot, tmp_path, monkeypatch):
+    """The run's directories as a crash would leave them, copied at four moments of layer-01."""
+    case, moments, unit, store = Case(tmp_path, "whole", snapshot, widths=MIX), {}, [None], [None]
+    encoding, total = threading.Event(), len(tiny.prompts())
+
+    def crash(name):
+        if name in moments:
+            return
+        copy = Case(tmp_path, name, snapshot, widths=MIX)
+        for ours, theirs in ((case.root / "journal", copy.root / "journal"), (case.output, copy.output)):
+            shutil.copytree(ours, theirs, ignore=shutil.ignore_patterns("scratch", ".json-*"))
+        for extra in ("reply-ref", "heldout"):
+            if (case.root / extra).exists():
+                shutil.copytree(case.root / extra, copy.root / extra, dirs_exist_ok=True)
+        moments[name] = copy
+
+    choose, next_edge, append = predict.Mix.choose, journal.Journal.next_edge, journal.RecordStore.append
+    monkeypatch.setattr(predict.Mix, "choose", lambda self: (crash("chosen") if self.layer == 1 else None, choose(self))[1])
+
+    def opened(self, name):
+        unit[0], store[0] = name, next_edge(self, name)
+        return store[0]
+    monkeypatch.setattr(journal.Journal, "next_edge", opened)
+
+    def appended(self, record):
+        if self is store[0] and unit[0] == "layer-01":
+            if len(self) == 1:
+                assert encoding.wait(600)                      # the second round has encoded a group meanwhile
+                while not any(self.directory.iterdir()):
+                    time.sleep(0.01)
+                crash("part-written")
+        return append(self, record)
+    monkeypatch.setattr(journal.RecordStore, "append", appended)
+
+    def group(*, unit, done):
+        if unit == "layer-01":
+            encoding.set()
+            if done == tiny.EXPERTS // 16:
+                while len(store[0]) < total or store[0]._writer is not None:
+                    time.sleep(0.01)
+                crash("written")
+
+    seal = journal.Journal.seal
+    monkeypatch.setattr(journal.Journal, "seal", lambda self, unit, evidence=None: (
+        crash("before-the-seal") if unit == "layer-01" else None, seal(self, unit, evidence)))
+    case.run(layers=2, hooks=dict(group=group))
+    monkeypatch.undo()
+    assert set(moments) == {"chosen", "part-written", "written", "before-the-seal"}
+    want = sealed(case)
+    for name, copy in moments.items():
+        assert json.loads((copy.root / "journal/frontier.json").read_text())["units"] == ["embed", "layer-00"], name
+        edges = [path.name for path in (copy.root / "journal/edge").iterdir()]
+        assert len(edges) == (1 if name == "chosen" else 2), name                            # the open layer's beside it
+        copy.run(layers=2)
+        assert sealed(copy) == want, name
+
+
+def test_a_boundary_written_between_the_rounds_is_the_same(mixed, host, snapshot, tmp_path, monkeypatch):
+    real = cli._admit
+    monkeypatch.setattr(cli, "_admit", lambda *arguments: (*real(*arguments)[:2], False))
+    case = Case(tmp_path, "between", snapshot, widths=MIX)
+    case.run(layers=2)
+    for unit in ("layer-00", "layer-01"):
+        assert evidence(case, unit)["modules"] == evidence(mixed[0], unit)["modules"]
+
+
+def test_a_failed_boundary_stops_the_encodes(host, snapshot, tmp_path, monkeypatch):
+    groups, store, next_edge, append = [], [None], journal.Journal.next_edge, journal.RecordStore.append
+    monkeypatch.setattr(journal.Journal, "next_edge", lambda self, unit: (
+        store.__setitem__(0, next_edge(self, unit)), store[0])[1])
+    failing = threading.Event()
+
+    def broken(self, record):
+        if self is store[0] and failing.is_set():
+            raise OSError("the disk is full")
+        return append(self, record)
+    monkeypatch.setattr(journal.RecordStore, "append", broken)
+    choose = predict.Mix.choose
+    monkeypatch.setattr(predict.Mix, "choose", lambda self: (failing.set(), choose(self))[1])
+    case = Case(tmp_path, "full-disk", snapshot, widths=MIX)
+    with pytest.raises(OSError, match="the disk is full"):
+        case.run(hooks=dict(group=lambda **fields: groups.append(fields)))
+    assert json.loads((case.root / "journal/frontier.json").read_text())["units"] == ["embed"]
+
+
 def test_another_target_is_another_run(mixed, host, snapshot, tmp_path):
     case = Case(tmp_path, "other", snapshot, widths=MIX)
     with pytest.raises(RuntimeError, match="stopped here"):
@@ -246,7 +343,12 @@ def test_another_target_is_another_run(mixed, host, snapshot, tmp_path):
 
 def room(monkeypatch, size):
     real, left = cli._admit, []
-    monkeypatch.setattr(cli, "_admit", lambda *arguments: (left.append(real(*arguments)), min(size, left[-1]))[1])
+
+    def admit(*arguments):
+        room, *rest = real(*arguments)
+        left.append(room)
+        return min(size, room), *rest
+    monkeypatch.setattr(cli, "_admit", admit)
     return left
 
 
@@ -260,8 +362,9 @@ def test_hessians_that_wait_and_those_built_again_give_the_same_bytes(mixed, hos
         assert 0 < got["hessians_kept"] < 64 and got["hessians_kept"] + got["hessians_rebuilt"] == 64
         assert got["modules"] == want["modules"] and got["predicted_errors"] == want["predicted_errors"]
     events = [json.loads(line) for line in (case.root / "journal/events.jsonl").read_text().splitlines()]
-    (pool,) = next(row for row in events if row["event"] == "admission")["memory"]["pools"]
-    assert left == [pool["available"] - pool["required"] - cli.UNPLANNED_BYTES]
+    row = next(row for row in events if row["event"] == "admission")
+    (pool,) = row["memory"]["pools"]
+    assert row["beside_encode"] and left == [pool["available"] - pool["required"] - cli.UNPLANNED_BYTES - row["boundary"]]
 
 
 def test_another_hessian_in_the_encode_stops_it(mixed, host, snapshot, tmp_path, monkeypatch):
