@@ -1315,9 +1315,8 @@ fn retired_configs(matrix: &serde_json::Value) -> std::collections::BTreeSet<Str
 fn live_release_entries(root: &std::path::Path, matrix: &serde_json::Value) -> Vec<serde_json::Value> {
     let mut entries = Vec::new();
     let supplemental = matrix["supplemental"].as_array().into_iter().flatten();
-    let rtx_vs_spark = matrix["rtx_vs_spark"].as_array().into_iter().flatten();
-    for cell in matrix["cells"].as_array().unwrap().iter().chain(supplemental).chain(rtx_vs_spark) {
-        for column in ["1rtx", "2rtx", "1rtx_spark"] {
+    for cell in matrix["cells"].as_array().unwrap().iter().chain(supplemental) {
+        for column in ["1rtx", "2rtx"] {
             let card = &cell[column];
             if card["status"] != "current" { continue; }
             let report_path = root.join(card["report"].as_str().unwrap()).join("report.json");

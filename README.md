@@ -322,34 +322,6 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <tr><td>wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC</td><td>1× RTX + 4× Sparks</td><td width="27%" valign="top"><a href="benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark/card.svg"><img src="benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark/card.svg" alt="wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 4× DGX Spark"></a><br><sub>1× RTX + 4× Spark</sub></td></tr>
 </table>
 
-### RTX vs Spark expert comparison
-
-One-time v9 comparison of local RTX experts against Spark-only routed experts (`RTX_EXPERT_LAYERS=0`) on the same single-RTX coordinator. The `1× RTX (local)` column reuses each checkpoint's main card.
-
-<table>
-<tr><th>Model · quant</th><th>1× RTX (local)</th><th>1× RTX + Spark (RTX_EXPERT_LAYERS=0)</th></tr>
-<tr>
-<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>Qwen/Qwen4-35B-A3B-FP8</sub><br><sub>1× RTX vs 1× RTX + 1× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/card.svg"><img src="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/card.svg" alt="Qwen/Qwen4-35B-A3B-FP8 on 1× RTX PRO 6000 @ gpu-powerd 435 W (425–600)"></a><br><sub>1× RTX</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-1spark-qwen4-35b-a3b-fp8-1rtx-1spark/card.svg"><img src="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-1spark-qwen4-35b-a3b-fp8-1rtx-1spark/card.svg" alt="Qwen/Qwen4-35B-A3B-FP8 on 1× RTX PRO 6000 @ gpu-powerd 425 W + 1× DGX Spark"></a><br><sub>1× RTX + 1× Spark</sub></td>
-</tr>
-<tr>
-<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC</sub><br><sub>1× RTX vs 1× RTX + 1× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min/card.svg"><img src="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 425 W"></a><br><sub>1× RTX</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-1spark-qwen4-35b-a3b-mul1-1rtx-1spark/card.svg"><img src="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-1spark-qwen4-35b-a3b-mul1-1rtx-1spark/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 415 W (250–425) + 1× DGX Spark"></a><br><sub>1× RTX + 1× Spark</sub></td>
-</tr>
-<tr>
-<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC</sub><br><sub>1× RTX vs 1× RTX + 1× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min/card.svg"><img src="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–580)"></a><br><sub>1× RTX</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark-qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark/card.svg"><img src="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark-qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 425 W + 1× DGX Spark"></a><br><sub>1× RTX + 1× Spark</sub></td>
-</tr>
-<tr>
-<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC</sub><br><sub>1× RTX vs 1× RTX + 1× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-1rtx-qwen4-35b-a3b-fitqp-k3-mc-min/card.svg"><img src="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-1rtx-qwen4-35b-a3b-fitqp-k3-mc-min/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC on 1× RTX PRO 6000 @ gpu-powerd 425 W (425–520)"></a><br><sub>1× RTX</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark-qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark/card.svg"><img src="benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark-qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC on 1× RTX PRO 6000 @ gpu-powerd 425 W + 1× DGX Spark"></a><br><sub>1× RTX + 1× Spark</sub></td>
-</tr>
-</table>
-
 Each card is one launch of the basic profile: tok/s for C1 decode and concurrent decode with thinking off (each stream its own prompt; earlier cards sent one code prompt to every stream, which shares experts and drafts and reads higher), cold exactly-8,192-token prefill, logit fidelity against the family golden reference, prefix-cache restore exactness and lossless speculation. Older releases, other profiles and every report: [benchmarks](benchmarks/README.md).
 
 ### Retired

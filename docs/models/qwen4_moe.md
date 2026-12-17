@@ -112,12 +112,14 @@ Measured is not the same as within the limit: all three K2 quants are over the K
 FITQ K2 reach 0.135 to 0.146 in the quick check, FITQp K2 0.092 to 0.094 on the larger Standard set, against 0.08. The
 README shows quality and speed of the release cards.
 
-**v9 release intent (#327, #719, #875):** 1× RTX and 2× RTX, both with zero Sparks,
+**Release card matrix (#327, #719, #735, #875):** 1× RTX and 2× RTX, both with zero Sparks,
 across official FP8 (`Qwen/Qwen4-35B-A3B-FP8`) and three `CORE_VIEW=k6-compact`
 multi-core EXL3 checkpoints (`MUL1-K4-MC`, `FITQp-K4-MC` and `FITQp-K3-MC`), plus
-a 4-view `1× RTX` multi-core comparison on `MUL1-K4-MC` and a one-time v9
+a 4-view `1× RTX` multi-core comparison on `MUL1-K4-MC`. The one-time v9
 RTX-vs-Spark expert quality comparison (`1× RTX` local vs `1× RTX + 1 Spark`,
-`RTX_EXPERT_LAYERS=0`) across all four checkpoints.
+`RTX_EXPERT_LAYERS=0`) across all four checkpoints was published in v9.0.0 and
+retired from the current matrix (#735); `1× RTX + 1 Spark` serving support,
+starting configs, and archived v9.0.0 reports remain.
 The [min](../../examples/configs/qwen4-35b-a3b-fp8-min.config) and
 [max](../../examples/configs/qwen4-35b-a3b-fp8-max.config) configurations
 are the release configurations for FP8. Their first release-smoke cards (dev
@@ -131,9 +133,10 @@ the run by running `cuteafd plan --layout --json` on the sealed
 `eea95274` binary with the recorded settings. Both explicitly set `DECODE_GRAPHS=off` pending
 #324; admission and package checks remain fail-closed. The
 [1 RTX + 1 Spark](../../examples/configs/qwen4-35b-a3b-fp8-1rtx-1spark.config)
-recipe covers the one-time v9 RTX-vs-Spark expert comparison, while
+recipe was added for the retired one-time v9 RTX-vs-Spark expert comparison
+(serving support remains), while
 [1 RTX + 6 Sparks](../../examples/configs/qwen4-35b-a3b-fp8-1rtx-6spark.config)
-is a separate wide-TP experiment, not a v9 card target.
+is a separate wide-TP experiment, not a release card target.
 
 **External DFlash2 drafter (#551, #788, the default on 1× and 2× RTX with no
 Spark experts for both non-BMS and BMS `i4m`/`i8:i4m`/`i4mr` KV caches):**
@@ -234,8 +237,8 @@ load-phase mount/push staging, SM121 decode/prefill execution owners (including
 A8 siblings under `EXL3_PREFILL=auto`), and RDMA/exchange transport, reconciling
 1-to-1 against runtime `SparkAdmission`. The configs put every routed layer on the
 Sparks (`RTX_EXPERT_LAYERS=0`), since the experts fit one RTX and automatic
-onboarding would leave the Sparks idle: 1 RTX + 1 Spark (`k6-compact`, for the
-one-time v9 RTX-vs-Spark comparison:
+onboarding would leave the Sparks idle: 1 RTX + 1 Spark (`k6-compact`, from the
+retired one-time v9 RTX-vs-Spark comparison; serving support remains:
 [MUL1-K4](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config),
 [FITQp-K4](../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config),
 [FITQp-K3](../../examples/configs/qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark.config)),

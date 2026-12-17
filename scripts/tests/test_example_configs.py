@@ -1661,7 +1661,8 @@ def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, 
 
 
 def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
-    # #658 (FP8) + #719/#855/#869 (MUL1-K4, FITQp-K4, FITQp-K3 current K6 + MUL1 1rtx mc_views + 4 rtx_vs_spark pairs).
+    # #658 (FP8) + #719/#855/#869 (MUL1-K4, FITQp-K4, FITQp-K3 current K6 + MUL1 1rtx mc_views);
+    # #735 retired the 4 one-time v9 rtx_vs_spark comparison pairs from the active matrix.
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     rows = [row for row in matrix["cells"] if row["family"] == "qwen4_moe"]
     assert [row["checkpoint"] for row in rows] == [
@@ -1680,11 +1681,7 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
         "k6-compact": rows[1]["1rtx"]["report"],
         "fp8-compact": None,
     }
-    assert [(entry["family"], entry["checkpoint"], entry["spark_ranks"], entry["1rtx_spark"]["status"])
-            for entry in matrix["rtx_vs_spark"]] == [
-        ("qwen4_moe", cp, 1, "current")
-        for cp in (QWEN4_MOE_FP8, QWEN4_MOE_MUL1_K4, QWEN4_MOE_FITQP_K4, QWEN4_MOE_FITQP_K3)
-    ]
+    assert "rtx_vs_spark" not in matrix
     readme = (EXAMPLES / "README.md").read_text()
     qual_section = readme.split("## Families under qualification", 1)[1]
     expected_profiles = {
@@ -2197,7 +2194,7 @@ def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
         ("ergo", ERGO_MC, "2rtx"),
         ("qwen4_moe", QWEN4_MOE_MUL1_K4, "1rtx"),
     ]
-    assert len(published["rtx_vs_spark"]) == 4
+    assert "rtx_vs_spark" not in published
     assert len(published["supplemental"]) == 2
 
 

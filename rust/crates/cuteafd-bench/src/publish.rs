@@ -173,7 +173,6 @@ pub struct Matrix {
     pub rows: Vec<MatrixRow>,
     pub mc_views: Vec<McViews>,
     supplemental: Vec<Supplemental>,
-    pub rtx_vs_spark: Vec<RtxVsSpark>,
     pub retired: Vec<Retired>,
 }
 
@@ -328,8 +327,6 @@ struct RawMatrix {
     #[serde(default)]
     supplemental: Vec<RawSupplemental>,
     #[serde(default)]
-    rtx_vs_spark: Vec<RawRtxVsSpark>,
-    #[serde(default)]
     retired: Vec<Retired>,
 }
 
@@ -349,26 +346,6 @@ struct RawSupplemental {
     spark_ranks: usize,
     #[serde(rename = "1rtx")]
     one_rtx: RawCell,
-}
-
-/// One-time RTX-vs-Spark expert comparison row: compares the main `1rtx` card
-/// against a `1rtx + spark_ranks` Spark-only (`RTX_EXPERT_LAYERS=0`) card.
-#[derive(Debug, Clone)]
-pub struct RtxVsSpark {
-    pub family: String,
-    pub checkpoint: String,
-    pub spark_ranks: usize,
-    pub spark: Cell,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRtxVsSpark {
-    family: String,
-    checkpoint: String,
-    spark_ranks: usize,
-    #[serde(rename = "1rtx_spark")]
-    one_rtx_spark: RawCell,
 }
 
 #[derive(Deserialize)]
@@ -453,27 +430,7 @@ impl Matrix {
                 "{family}/{checkpoint}: current supplemental card needs a pinned report");
             supplemental.push(Supplemental { family, checkpoint, spark_ranks, cell });
         }
-        let mut rtx_vs_spark = Vec::new();
-        let mut comparisons = BTreeSet::new();
-        for RawRtxVsSpark { family, checkpoint, spark_ranks, one_rtx_spark } in raw.rtx_vs_spark {
-            let base = rows.iter().find(|row| row.family == family && row.checkpoint == checkpoint);
-            anyhow::ensure!((1..=8).contains(&spark_ranks)
-                && base.is_some()
-                && comparisons.insert((family.clone(), checkpoint.clone(), spark_ranks)),
-                "invalid or duplicate rtx_vs_spark comparison: {family}/{checkpoint}, {spark_ranks} Sparks");
-            let spark = cell(Column::OneRtx, one_rtx_spark, &family, &checkpoint)?;
-            anyhow::ensure!(spark.status != Status::Current || spark.report.is_some(),
-                "{family}/{checkpoint}: current rtx_vs_spark card needs a pinned report");
-            if let Some(report) = &spark.report {
-                let parent = Path::new("benchmarks").join(&family);
-                anyhow::ensure!(report.parent() == Some(parent.as_path()),
-                    "{family}/{checkpoint}: rtx_vs_spark report must be benchmarks/{family}/<directory>");
-                anyhow::ensure!(base.unwrap().cells[0].report.as_ref() != Some(report),
-                    "{family}/{checkpoint}: rtx_vs_spark Spark card must be distinct from the 1rtx main card");
-            }
-            rtx_vs_spark.push(RtxVsSpark { family, checkpoint, spark_ranks, spark });
-        }
-        Ok(Matrix { rows, mc_views: raw.mc_views, supplemental, rtx_vs_spark, retired: raw.retired })
+        Ok(Matrix { rows, mc_views: raw.mc_views, supplemental, retired: raw.retired })
     }
 }
 
@@ -913,7 +870,6 @@ fn render_results(placed: &[Placed], matrix: &Matrix, rows: &[Row]) -> Result<St
     }
     out.push_str("</table>\n\n");
     out.push_str(&supplemental_results(placed, &matrix.supplemental)?);
-    out.push_str(&rtx_vs_spark_results(placed, matrix, rows)?);
     out.push_str("Each card is one launch of the basic profile: tok/s for C1 decode and concurrent decode with thinking \
         off (each stream its own prompt; earlier cards sent one code prompt to every stream, which shares experts and \
         drafts and reads higher), cold exactly-8,192-token prefill, logit fidelity against the family golden reference, prefix-cache \
@@ -946,53 +902,6 @@ fn supplemental_results(placed: &[Placed], entries: &[Supplemental]) -> Result<S
         };
         out.push_str(&format!("<tr><td>{}</td><td>1× RTX + {}× Spark{}</td>{}</tr>\n",
             escape(&entry.checkpoint), entry.spark_ranks, if entry.spark_ranks == 1 { "" } else { "s" }, grid_cell(&cell)));
-    }
-    out.push_str("</table>\n\n");
-    Ok(out)
-}
-
-fn rtx_vs_spark_results(placed: &[Placed], matrix: &Matrix, rows: &[Row]) -> Result<String> {
-    if matrix.rtx_vs_spark.is_empty() { return Ok(String::new()); }
-    let escape = crate::render::svg::escape;
-    let mut out = String::from("### RTX vs Spark expert comparison\n\nOne-time v9 comparison of local RTX experts \
-        against Spark-only routed experts (`RTX_EXPERT_LAYERS=0`) on the same single-RTX coordinator. \
-        The `1× RTX (local)` column reuses each checkpoint's main card.\n\n\
-        <table>\n<tr><th>Model · quant</th><th>1× RTX (local)</th><th>1× RTX + Spark (RTX_EXPERT_LAYERS=0)</th></tr>\n");
-    for entry in &matrix.rtx_vs_spark {
-        let index = matrix.rows.iter().position(|row| row.family == entry.family && row.checkpoint == entry.checkpoint)
-            .with_context(|| format!("{}/{}: missing main matrix row for rtx_vs_spark", entry.family, entry.checkpoint))?;
-        let local = &rows[index].cells[0];
-        let local_view = match local {
-            Resolved::Card(lp) => lp.report.server.setting("core-view")
-                .or_else(|| lp.report.server.setting("CUTEAFD_CORE_VIEW")),
-            _ => None,
-        };
-        let spark = match entry.spark.status {
-            Status::Current => {
-                let dir = entry.spark.report.as_ref().context("rtx_vs_spark card needs a pinned report")?;
-                let p = placed.iter().find(|p| &p.dir == dir && accepted(&p.report)
-                    && p.report.server.hardware.used_gpus() == 1
-                    && p.report.server.hardware.sparks.len() == entry.spark_ranks
-                    && !p.report.server.column_5090() && !p.report.server.simulated_5090()
-                    && p.report.server.family.as_deref() == Some(entry.family.as_str())
-                    && p.report.server.checkpoint() == entry.checkpoint
-                    && p.report.server.configuration.settings.iter()
-                        .find(|s| s.name == "rtx-expert-layers" && s.source == "resolved")
-                        .and_then(|s| s.value.as_deref()) == Some("0")
-                    && (local_view.is_none() || p.report.server.setting("core-view")
-                        .or_else(|| p.report.server.setting("CUTEAFD_CORE_VIEW")) == local_view))
-                    .with_context(|| format!("{}: no measured RTX_EXPERT_LAYERS=0 report matching the rtx_vs_spark layout and core view", dir.display()))?;
-                Resolved::Card(p)
-            }
-            Status::Pending => Resolved::Pending(entry.spark.reason.clone()),
-            Status::Held => Resolved::Held(entry.spark.reason.clone()),
-            Status::Na => Resolved::Na(entry.spark.reason.clone()),
-        };
-        out.push_str(&format!("<tr>\n<td width=\"19%\" valign=\"top\"><a href=\"docs/models/{}.md\"><b>{}</b></a>\
-            <br><sub>{}</sub><br><sub>1× RTX vs 1× RTX + {}× Spark{}</sub></td>\n{}\n{}\n</tr>\n",
-            entry.family, family_title(&entry.family), escape(&entry.checkpoint),
-            entry.spark_ranks, if entry.spark_ranks == 1 { "" } else { "s" },
-            grid_cell(local), grid_cell(&spark)));
     }
     out.push_str("</table>\n\n");
     Ok(out)
@@ -1245,13 +1154,6 @@ pub fn publish(root: &Path, dirs: &[PathBuf], matrix_path: &Path) -> Result<(Pat
     for entry in &matrix.mc_views {
         for dir in entry.views.ordered().into_iter().filter_map(|(_, dir)| dir) {
             if let Some(p) = placed.iter().find(|p| p.dir == dir) {
-                rerender(&root.join(&p.dir), &p.report)?;
-            }
-        }
-    }
-    for entry in &matrix.rtx_vs_spark {
-        if let Some(dir) = &entry.spark.report {
-            if let Some(p) = placed.iter().find(|p| &p.dir == dir) {
                 rerender(&root.join(&p.dir), &p.report)?;
             }
         }
@@ -1880,65 +1782,13 @@ mod tests {
     }
 
     #[test]
-    fn rtx_vs_spark_validates_and_renders_local_beside_spark() {
-        let mut local = marked("qwen4-local", 1, None);
-        local.dir = PathBuf::from("benchmarks/qwen4_moe/qwen4-local");
-        local.report.server.family = Some("qwen4_moe".into());
-        local.report.server.model = "Qwen/Qwen4-35B-A3B-FP8".into();
-        local.report.server.configuration.snapshot = None;
-        local.report.server.hardware.sparks.clear();
-        local.report.server.configuration.settings.push(crate::report::Setting {
-            name: "core-view".into(), value: Some("original".into()), default: None, source: "resolved".into(),
+    fn retired_rtx_vs_spark_matrix_field_is_rejected() {
+        let doc = serde_json::json!({
+            "schema": MATRIX_SCHEMA,
+            "cells": [],
+            "rtx_vs_spark": [],
         });
-        let mut spark = marked("qwen4-spark", 1, None);
-        spark.dir = PathBuf::from("benchmarks/qwen4_moe/qwen4-spark");
-        spark.report.server.family = Some("qwen4_moe".into());
-        spark.report.server.model = "Qwen/Qwen4-35B-A3B-FP8".into();
-        spark.report.server.configuration.snapshot = None;
-        spark.report.server.hardware.sparks.truncate(1);
-        spark.report.server.configuration.settings.push(crate::report::Setting {
-            name: "rtx-expert-layers".into(), value: Some("0".into()), default: None, source: "resolved".into(),
-        });
-        spark.report.server.configuration.settings.push(crate::report::Setting {
-            name: "core-view".into(), value: Some("original".into()), default: None, source: "resolved".into(),
-        });
-        let doc = serde_json::json!({"schema": MATRIX_SCHEMA,
-            "cells": [{"family": "qwen4_moe", "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
-                "1rtx": {"status": "current", "report": local.dir},
-                "2rtx": {"status": "pending", "reason": "pending"}}],
-            "rtx_vs_spark": [{"family": "qwen4_moe", "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
-                "spark_ranks": 1,
-                "1rtx_spark": {"status": "current", "report": spark.dir}}]});
-        let html = results(&[local.clone(), spark.clone()], &Matrix::parse(&doc.to_string()).unwrap()).unwrap();
-        let (_, section) = html.split_once("### RTX vs Spark expert comparison").unwrap();
-        assert!(section.contains("qwen4-local/card.svg"), "{section}");
-        assert!(section.contains("qwen4-spark/card.svg"), "{section}");
-        assert!(section.contains("1× RTX vs 1× RTX + 1× Spark"), "{section}");
-        // Nonzero resolved rtx-expert-layers on the Spark card is refused.
-        let mut onboarded = spark.clone();
-        onboarded.report.server.configuration.settings.iter_mut()
-            .find(|s| s.name == "rtx-expert-layers").unwrap().value = Some("40".into());
-        assert!(results(&[local.clone(), onboarded], &Matrix::parse(&doc.to_string()).unwrap()).is_err());
-        // Mismatched core-view between local and Spark cards is refused.
-        let mut wrong_view = spark.clone();
-        wrong_view.report.server.configuration.settings.iter_mut()
-            .find(|s| s.name == "core-view").unwrap().value = Some("k8-compact".into());
-        assert!(results(&[local.clone(), wrong_view], &Matrix::parse(&doc.to_string()).unwrap()).is_err());
-        // Same report as 1rtx main is refused.
-        let mut same = doc.clone();
-        same["rtx_vs_spark"][0]["1rtx_spark"]["report"] = serde_json::json!(local.dir);
-        assert!(Matrix::parse(&same.to_string()).unwrap_err().to_string().contains("distinct from the 1rtx main card"));
-        // Zero sparks or duplicate entry is refused.
-        let mut zero = doc.clone();
-        zero["rtx_vs_spark"][0]["spark_ranks"] = 0.into();
-        assert!(Matrix::parse(&zero.to_string()).is_err());
-        let mut dup = doc.clone();
-        dup["rtx_vs_spark"].as_array_mut().unwrap().push(doc["rtx_vs_spark"][0].clone());
-        assert!(Matrix::parse(&dup.to_string()).is_err());
-        // Missing main row is refused.
-        let mut orphan = doc;
-        orphan["rtx_vs_spark"][0]["checkpoint"] = "Qwen/Other".into();
-        assert!(Matrix::parse(&orphan.to_string()).is_err());
+        assert!(Matrix::parse(&doc.to_string()).unwrap_err().to_string().contains("unknown field"));
     }
 
     #[test]
@@ -1967,9 +1817,6 @@ mod tests {
             }
             for entry in &matrix.supplemental {
                 if let Some(dir) = &entry.cell.report { dirs.insert(dir.clone()); }
-            }
-            for entry in &matrix.rtx_vs_spark {
-                if let Some(dir) = &entry.spark.report { dirs.insert(dir.clone()); }
             }
             for entry in &matrix.retired { dirs.insert(entry.report.clone()); }
             for entry in &old.retired {
@@ -2034,7 +1881,7 @@ mod tests {
         assert_eq!(mc.matches("<img ").count(), measured.len());
         assert_eq!(mc.matches(">pending</td>").count(), pending);
         assert!(rest.contains("### Supplemental layouts"));
-        assert!(rest.contains("### RTX vs Spark expert comparison"));
+        assert!(!rest.contains("### RTX vs Spark expert comparison"));
         let index = std::fs::read_to_string(root.join("benchmarks/README.md")).unwrap();
         for dir in measured {
             assert!(root.join(dir).join("card.svg").is_file());

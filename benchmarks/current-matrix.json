@@ -828,43 +828,5 @@
         "report": "benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark"
       }
     }
-  ],
-  "rtx_vs_spark": [
-    {
-      "family": "qwen4_moe",
-      "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
-      "spark_ranks": 1,
-      "1rtx_spark": {
-        "status": "current",
-        "report": "benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-1spark-qwen4-35b-a3b-fp8-1rtx-1spark"
-      }
-    },
-    {
-      "family": "qwen4_moe",
-      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC",
-      "spark_ranks": 1,
-      "1rtx_spark": {
-        "status": "current",
-        "report": "benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-1spark-qwen4-35b-a3b-mul1-1rtx-1spark"
-      }
-    },
-    {
-      "family": "qwen4_moe",
-      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC",
-      "spark_ranks": 1,
-      "1rtx_spark": {
-        "status": "current",
-        "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark-qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark"
-      }
-    },
-    {
-      "family": "qwen4_moe",
-      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC",
-      "spark_ranks": 1,
-      "1rtx_spark": {
-        "status": "current",
-        "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark-qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark"
-      }
-    }
   ]
 }
