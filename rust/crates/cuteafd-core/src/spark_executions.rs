@@ -331,35 +331,51 @@ impl Exl3SegmentGeometry {
     }
 }
 
-/// Pack mutually exclusive singleton shared-scratch buffers (`singleton_sizes`,
-/// each 256-byte aligned) into the non-`workspace` scratch regions of one EXL3
-/// segment arena (`segment_layout`, `segment_total` from
+/// Pack mutually exclusive singleton shared-scratch buffers (`singleton_regions`,
+/// `(name, bytes)`, each 256-byte aligned) into the non-`workspace` scratch
+/// regions of one EXL3 segment arena (`segment_layout`, `segment_total` from
 /// [`Exl3SegmentGeometry::named_layout`]).
 ///
-/// Every segment region keeps its exact `named_layout` offset, while
-/// `"workspace"` (the only `zero_on_create` segment region) is strictly
-/// untouched by every singleton buffer. Returns `(singleton_offsets, slab_bytes)`.
+/// Regions are packed in descending aligned-size order (breaking ties
+/// deterministically by raw size descending, then region name ascending) using
+/// first-fit before `"workspace"` and overflow after `"workspace"`. Every
+/// segment region keeps its exact `named_layout` offset, while `"workspace"`
+/// (the only `zero_on_create` segment region) is strictly untouched by every
+/// singleton buffer. Returns `(singleton_offsets, slab_bytes)` with offsets in
+/// the caller's original `singleton_regions` order.
 pub fn pack_exl3_shared_with_segment(
     segment_layout: &[(&str, u64, u64)],
     segment_total: u64,
-    singleton_sizes: &[u64],
+    singleton_regions: &[(&str, u64)],
 ) -> Option<(Vec<u64>, u64)> {
     let &(_, ws_off, ws_bytes) = segment_layout.iter().find(|&&(name, _, _)| name == "workspace")?;
     let ws_end = ws_off.checked_add(ws_bytes.div_ceil(256).checked_mul(256)?)?;
     if ws_end > segment_total {
         return None;
     }
+    let mut aligned = Vec::with_capacity(singleton_regions.len());
+    for &(_, size) in singleton_regions {
+        aligned.push(size.max(16).div_ceil(256).checked_mul(256)?);
+    }
+    let mut order: Vec<usize> = (0..singleton_regions.len()).collect();
+    order.sort_by(|&a, &b| {
+        aligned[b]
+            .cmp(&aligned[a])
+            .then_with(|| singleton_regions[b].1.cmp(&singleton_regions[a].1))
+            .then_with(|| singleton_regions[a].0.cmp(singleton_regions[b].0))
+            .then_with(|| a.cmp(&b))
+    });
     let mut before = 0u64;
     let mut after = ws_end;
-    let mut offsets = Vec::with_capacity(singleton_sizes.len());
-    for &size in singleton_sizes {
-        let aligned = size.max(16).div_ceil(256).checked_mul(256)?;
-        if before.checked_add(aligned)? <= ws_off {
-            offsets.push(before);
-            before = before.checked_add(aligned)?;
+    let mut offsets = vec![0u64; singleton_regions.len()];
+    for idx in order {
+        let size = aligned[idx];
+        if before.checked_add(size)? <= ws_off {
+            offsets[idx] = before;
+            before = before.checked_add(size)?;
         } else {
-            offsets.push(after);
-            after = after.checked_add(aligned)?;
+            offsets[idx] = after;
+            after = after.checked_add(size)?;
         }
     }
     Some((offsets, segment_total.max(after)))
@@ -886,29 +902,72 @@ mod wave_staging_tests {
         let geom = Exl3SegmentGeometry::for_spark(6144, 1280, 4, 128);
         let (layout, total) = geom.named_layout(5504).unwrap();
         let ws = layout.iter().find(|&&(name, _, _)| name == "workspace").unwrap();
-        let singleton = [135_266_304u64, 56_360_960, 33_816_576, 33_816_576, 28_180_480, 12_582_912, 12_582_912, 6_291_456, 97_792];
+        let singleton = [
+            ("activated", 28_180_480u64),
+            ("fc1", 56_360_960),
+            ("fc1_scratch", 12_582_912),
+            ("fc2_scratch", 12_582_912),
+            ("output", 33_816_576),
+            ("packed_route_indices", 97_792),
+            ("rotation_gate", 135_266_304),
+            ("rotation_up", 6_291_456),
+            ("wire", 33_816_576),
+        ];
         let (offsets, slab) = pack_exl3_shared_with_segment(&layout, total, &singleton).unwrap();
         assert_eq!(slab, total);
         assert_eq!(offsets.len(), singleton.len());
-        for (&off, &sz) in offsets.iter().zip(&singleton) {
+        let mut placed: Vec<(u64, u64)> = offsets.iter().zip(&singleton)
+            .map(|(&off, &(_, sz))| (off, sz.max(16).div_ceil(256) * 256))
+            .collect();
+        for &(off, sz) in &placed {
             assert_eq!(off % 256, 0);
             assert!(off + sz <= ws.1, "singleton buffer must not touch workspace");
         }
-        for pair in offsets.iter().zip(&singleton).collect::<Vec<_>>().windows(2) {
-            assert!(pair[0].0 + pair[0].1 <= *pair[1].0);
+        placed.sort_unstable();
+        for pair in placed.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0, "singleton buffers must be pairwise disjoint");
         }
+        // Equal-size regions break ties deterministically by name (output < wire, fc1_scratch < fc2_scratch).
+        let by_name: std::collections::BTreeMap<&str, u64> = singleton.iter().map(|&(n, _)| n).zip(offsets).collect();
+        assert!(by_name["output"] < by_name["wire"]);
+        assert!(by_name["fc1_scratch"] < by_name["fc2_scratch"]);
+        // Input permutation yields identical slab size and per-name offsets.
+        let mut reversed = singleton;
+        reversed.reverse();
+        let (rev_offsets, rev_slab) = pack_exl3_shared_with_segment(&layout, total, &reversed).unwrap();
+        assert_eq!(rev_slab, slab);
+        let rev_by_name: std::collections::BTreeMap<&str, u64> = reversed.iter().map(|&(n, _)| n).zip(rev_offsets).collect();
+        assert_eq!(rev_by_name, by_name);
 
-        // FITQ A8 layout with `fc2` after `workspace`: a buffer that crosses `ws_off` jumps past `ws_end`,
-        // smaller subsequent buffers still fill the remaining prefix before `ws_off`, and `slab` extends
-        // past `total` only when overflow exceeds `fc2`.
+        // FITQ A8 layout with `fc2` after `workspace`: descending-size first-fit places 3072 then 1024
+        // into [0..4096), while 2048 and 256 overflow after `workspace` [4096..4608).
         let a8_layout = [("rotation_gate", 0u64, 4096u64), ("workspace", 4096, 512), ("fc2", 4608, 2048)];
-        let (offsets, slab) = pack_exl3_shared_with_segment(&a8_layout, 6656, &[3072, 2048, 1024, 256]).unwrap();
-        assert_eq!(offsets, [0, 4608, 3072, 6656]);
+        let a8_regions = [("a", 256u64), ("b", 2048), ("c", 1024), ("d", 3072)];
+        let (offsets, slab) = pack_exl3_shared_with_segment(&a8_layout, 6656, &a8_regions).unwrap();
+        assert_eq!(offsets, [6656, 4608, 3072, 0]);
         assert_eq!(slab, 6912);
-        for (&off, &sz) in offsets.iter().zip(&[3072u64, 2048, 1024, 256]) {
+        for (&off, &(_, sz)) in offsets.iter().zip(&a8_regions) {
             assert!(off + sz <= 4096 || off >= 4608, "must remain disjoint from workspace [4096..4608)");
         }
+
+        // Descending-size packing eliminates alphabetical fragmentation (Kimi TP6 at 1088 rows: 592 -> 412 MB).
+        let kimi = Exl3SegmentGeometry::for_spark(3584, 512, 16, 896);
+        let (kimi_layout, kimi_total) = kimi.named_layout(2176).unwrap();
+        let kimi_m2048 = [
+            ("activated", 33_554_432u64), ("block_expert_ids", 5_576), ("expert_counts", 3_584),
+            ("expert_offsets", 3_588), ("fc1", 67_108_864), ("fc1_scratch", 12_582_912),
+            ("fc2_scratch", 12_582_912), ("output", 14_680_064), ("packed_route_count", 16),
+            ("packed_route_indices", 356_864), ("rotation_gate", 234_881_024),
+            ("rotation_up", 14_680_064), ("wire", 14_680_064),
+        ];
+        let (kimi_offsets, kimi_slab) = pack_exl3_shared_with_segment(&kimi_layout, kimi_total, &kimi_m2048).unwrap();
+        assert_eq!(kimi_slab, 411_830_272, "descending-size pack saves ~180 MB vs alphabetical 592 MB");
+        let kimi_ws = kimi_layout.iter().find(|&&(n, _, _)| n == "workspace").unwrap();
+        let kimi_ws_end = kimi_ws.1 + kimi_ws.2.div_ceil(256) * 256;
+        for (&off, &(_, sz)) in kimi_offsets.iter().zip(&kimi_m2048) {
+            assert!(off + sz <= kimi_ws.1 || off >= kimi_ws_end, "must not overlap Kimi workspace");
+        }
         // Missing workspace fails closed.
-        assert!(pack_exl3_shared_with_segment(&[("fc1", 0, 256)], 256, &[256]).is_none());
+        assert!(pack_exl3_shared_with_segment(&[("fc1", 0, 256)], 256, &[("fc1", 256)]).is_none());
     }
 }

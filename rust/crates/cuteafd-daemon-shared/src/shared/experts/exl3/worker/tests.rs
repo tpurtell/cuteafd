@@ -555,7 +555,7 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
         capacity: unit, compiled: unit, staging_rows: unit, buffered_units: 3 };
     // FP32-reply families stage BF16 ingress rows and write FP32 reply rows.
     let format = if fp32 { Exl3InputFormat::Bf16 } else { Exl3InputFormat::Fp8K32 };
-    let mut worker = Exl3Worker::with_modules(&library, weights, &directory, unit, usize::MAX,
+    let mut worker = Exl3Worker::with_modules(&library, weights.clone(), &directory, unit, usize::MAX,
         exports, Exl3Epilogue::Sum, None, format)?;
     worker.defer(3, unit as usize, cuteafd_core::ExecutionOwner::Prefill)?;
     if worker.weights[0].layout.unit_map.is_some() {
@@ -699,6 +699,95 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
         "timing span without measured compute");
     std::fs::remove_dir_all(&timing_dir)?;
     eprintln!("EXL3 merged waves with expert timing: {} spans for 5 singletons + 6 waves", samples.len());
+
+    // Production shared-slab + aliased-input path (`Exl3Worker::with_modules_and_extent` ->
+    // `Exl3Workspace::with_segment_slab` -> `Exl3Execution::with_shared_segment_arena`):
+    // exercise singleton -> staged -> merged -> singleton + cancel + merged bitwise against
+    // the separate-buffer singletons above.
+    std::env::remove_var("CUTEAFD_EXPERT_TIMING");
+    let mut shared_worker = Exl3Worker::with_modules_and_extent(&library, weights, &directory, unit, usize::MAX,
+        exports, Exl3Epilogue::Sum, None, format, Some(extent))?;
+    ensure!(shared_worker.segment_slab.is_some(), "shared-extent worker must pre-allocate segment slab");
+    shared_worker.defer(3, unit as usize, cuteafd_core::ExecutionOwner::Prefill)?;
+    shared_worker.prepare_waves(extent)?;
+    ensure!(shared_worker.segment_slab.is_none() && shared_worker.staged_plane.is_none()
+        && shared_worker.singleton_input_done.is_some()
+        && shared_worker.waves.is_some() && shared_worker.segments.is_some(),
+        "shared-extent worker must alias staged_plane onto inputs[0] and bind shared segment slab");
+    shared_worker.bind_layer(0)?;
+
+    let submit_singleton = |member: usize, w: &mut Exl3Worker<'_>, replies: &mut [HostAllocation<'_>],
+        exchange: &mut HostExpertExchange| -> Result<()> {
+        replies[member].bytes_mut().fill(0xa5);
+        let request = BackboneRequest::parse(frames[member].bytes(), unit)?;
+        let slot = library.cuda_host_buffer_device_alias(replies[member].buffer)?;
+        // `hidden = None` bypasses wave staging, writes shared `inputs[0]`, and records the
+        // `self.stream -> copy_stream` `singleton_input_done` handoff while deferred.
+        // SAFETY: frame and reply outlive the drain below.
+        ensure!(unsafe { w.execute_mapped_request(&request, executor, exchange, slot, None)? }.is_some(),
+            "shared-slab singleton was not served into its mapped slot");
+        Ok(())
+    };
+    let submit_staged = |member: usize, w: &mut Exl3Worker<'_>, replies: &mut [HostAllocation<'_>],
+        exchange: &mut HostExpertExchange| -> Result<usize> {
+        replies[member].bytes_mut().fill(0xa5);
+        let view = ExpertProtocolV2RequestView::parse(frames[member].bytes())?;
+        let request = BackboneRequest::parse(frames[member].bytes(), unit)?;
+        let alias = library.cuda_host_buffer_device_alias(frames[member].buffer)?;
+        let hidden_payload = CuteafdDeviceBuffer { ptr: view.hidden_payload().as_ptr().cast_mut().cast(),
+            bytes: view.hidden_payload().len(), ..alias };
+        let source_addr = hidden_payload.ptr as usize;
+        let mapped = ProtocolV2RequestDevicePayload {
+            hidden_payload, execution_lane: 0,
+            response_slot: Some(library.cuda_host_buffer_device_alias(replies[member].buffer)?) };
+        // SAFETY: frame and reply outlive the drain below.
+        ensure!(unsafe { w.execute_mapped_payload(&request, executor, exchange, mapped)? }.is_some(),
+            "shared-slab staged unit was not served into its mapped slot");
+        Ok(source_addr)
+    };
+    let drain_and_verify = |label: &str, members: &[usize], w: &mut Exl3Worker<'_>,
+        replies: &[HostAllocation<'_>]| -> Result<()> {
+        w.flush_staged()?;
+        w.synchronize()?;
+        while !w.pending.is_empty() { ensure!(w.unit_ready()?, "{label}: drained unit not ready"); w.complete()?; }
+        for &member in members {
+            let end = prefix + rows[member] as usize * reply_row;
+            let bytes = replies[member].bytes();
+            ensure!(bytes[..prefix].iter().all(|&b| b == 0xa5) && bytes[end..].iter().all(|&b| b == 0xa5),
+                "{label}: reply guard overwritten for member {member}");
+            let different = bytes[prefix..end].iter().zip(&singles[member]).filter(|(a, b)| a != b).count();
+            ensure!(different == 0, "{label}: shared-slab member {member} differs in {different} bytes from separate-buffer singleton");
+        }
+        Ok(())
+    };
+
+    let shared_merged_before = shared_worker.waves.as_ref().unwrap().merged;
+    // 1. Back-to-back singleton -> staged lone member (exercises `self.stream -> copy_stream` handoff live).
+    submit_singleton(0, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_staged(1, &mut shared_worker, &mut replies, &mut exchange)?;
+    drain_and_verify("singleton->staged", &[0, 1], &mut shared_worker, &replies)?;
+    // 2. Back-to-back singleton -> merged wave ([2, 3] <= 4387 rows, merges on both A16 and FITQ A8).
+    submit_singleton(4, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_staged(2, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_staged(3, &mut shared_worker, &mut replies, &mut exchange)?;
+    drain_and_verify("singleton->merged", &[4, 2, 3], &mut shared_worker, &replies)?;
+    // 3. Back-to-back merged wave ([0, 4]) -> singleton (2).
+    submit_staged(0, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_staged(4, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_singleton(2, &mut shared_worker, &mut replies, &mut exchange)?;
+    drain_and_verify("merged->singleton", &[0, 4, 2], &mut shared_worker, &replies)?;
+    // 4. Staged -> cancel -> singleton -> merged wave ([2, 3]) verifying cancelled copy_stream and untouched workspace.
+    let cancelled_addr = submit_staged(3, &mut shared_worker, &mut replies, &mut exchange)?;
+    ensure!(shared_worker.has_staged(), "expected staged unit before cancel");
+    ensure!(shared_worker.cancel_staged(cancelled_addr)?, "expected cancel_staged to retire staged unit");
+    ensure!(!shared_worker.has_staged(), "expected empty staging queue after cancel");
+    submit_singleton(4, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_staged(2, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_staged(3, &mut shared_worker, &mut replies, &mut exchange)?;
+    drain_and_verify("cancel->singleton->merged", &[4, 2, 3], &mut shared_worker, &replies)?;
+    ensure!(shared_worker.waves.as_ref().unwrap().merged - shared_merged_before == 3,
+        "shared-slab sequence must execute 3 merged waves");
+    eprintln!("EXL3 shared-slab {dtype:?} sequence (singleton->staged->merged->singleton + cancel->singleton->merged): bitwise identical to separate buffers");
     Ok(())
 }
 
@@ -741,7 +830,7 @@ fn exl3_partial_reply_merged_waves_are_byte_identical_to_singleton_units() -> Re
     std::env::set_var("CUTEAFD_PROFILE_HOST", "oracle");
     let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
         capacity: unit, compiled: unit, staging_rows: unit, buffered_units: 3 };
-    let mut worker = Exl3Worker::new(&library, weights, &directory, unit, usize::MAX,
+    let mut worker = Exl3Worker::new(&library, weights.clone(), &directory, unit, usize::MAX,
         Exl3Exports::default(), Exl3Epilogue::PartialReplies)?;
     worker.defer(3, unit as usize, cuteafd_core::ExecutionOwner::Prefill)?;
     // A qualified layout whose package lacks the program is refused, never silently singleton.
@@ -873,6 +962,91 @@ fn exl3_partial_reply_merged_waves_are_byte_identical_to_singleton_units() -> Re
     std::fs::remove_dir_all(&timing_dir)?;
     eprintln!("EXL3 partial-reply merged waves: rank {rank}/{world}, unit {unit}, 5 singletons, 5 staged singletons + {} waves",
         pairs.len());
+
+    // Production shared-slab + aliased-input path (`Exl3Worker::with_modules_and_extent` ->
+    // `Exl3Workspace::with_segment_slab` -> `Exl3Execution::with_shared_segment_arena`) for
+    // partial replies: singleton -> staged -> merged -> singleton + cancel + merged bitwise
+    // against separate-buffer singletons.
+    std::env::remove_var("CUTEAFD_EXPERT_TIMING");
+    let mut shared_worker = Exl3Worker::with_modules_and_extent(&library, weights, &directory, unit, usize::MAX,
+        Exl3Exports::default(), Exl3Epilogue::PartialReplies, None, Exl3InputFormat::Fp8K32, Some(extent))?;
+    ensure!(shared_worker.segment_slab.is_some(), "shared-extent partial worker must pre-allocate segment slab");
+    shared_worker.defer(3, unit as usize, cuteafd_core::ExecutionOwner::Prefill)?;
+    shared_worker.prepare_waves(extent)?;
+    ensure!(shared_worker.segment_slab.is_none() && shared_worker.staged_plane.is_none()
+        && shared_worker.singleton_input_done.is_some()
+        && shared_worker.waves.is_some() && shared_worker.segments.is_some(),
+        "shared-extent partial worker must alias staged_plane onto inputs[0] and bind shared segment slab");
+    shared_worker.install_partial_epilogue(
+        crate::shared::experts::exl3::partial::PartialEpilogue::load(&library, &programs, unit as usize, 3)?)?;
+    shared_worker.bind_layer(0)?;
+
+    let submit_singleton = |member: usize, w: &mut Exl3Worker<'_>, replies: &mut [HostAllocation<'_>],
+        exchange: &mut HostExpertExchange| -> Result<()> {
+        replies[member].bytes_mut().fill(0xa5);
+        let request = BackboneRequest::parse(frames[member].bytes(), unit)?;
+        let slot = library.cuda_host_buffer_device_alias(replies[member].buffer)?;
+        // SAFETY: frame and reply outlive the drain below.
+        ensure!(unsafe { w.execute_mapped_request(&request, executor, exchange, slot, None)? }.is_some(),
+            "shared-slab partial singleton was not served into its mapped slot");
+        Ok(())
+    };
+    let submit_staged = |member: usize, w: &mut Exl3Worker<'_>, replies: &mut [HostAllocation<'_>],
+        exchange: &mut HostExpertExchange| -> Result<usize> {
+        replies[member].bytes_mut().fill(0xa5);
+        let view = ExpertProtocolV2RequestView::parse(frames[member].bytes())?;
+        let request = BackboneRequest::parse(frames[member].bytes(), unit)?;
+        let alias = library.cuda_host_buffer_device_alias(frames[member].buffer)?;
+        let hidden_payload = CuteafdDeviceBuffer { ptr: view.hidden_payload().as_ptr().cast_mut().cast(),
+            bytes: view.hidden_payload().len(), ..alias };
+        let source_addr = hidden_payload.ptr as usize;
+        let mapped = ProtocolV2RequestDevicePayload {
+            hidden_payload, execution_lane: 0,
+            response_slot: Some(library.cuda_host_buffer_device_alias(replies[member].buffer)?) };
+        // SAFETY: frame and reply outlive the drain below.
+        ensure!(unsafe { w.execute_mapped_payload(&request, executor, exchange, mapped)? }.is_some(),
+            "shared-slab partial staged unit was not served into its mapped slot");
+        Ok(source_addr)
+    };
+    let drain_and_verify = |label: &str, members: &[usize], w: &mut Exl3Worker<'_>,
+        replies: &[HostAllocation<'_>]| -> Result<()> {
+        w.flush_staged()?;
+        w.synchronize()?;
+        while !w.pending.is_empty() { ensure!(w.unit_ready()?, "{label}: drained unit not ready"); w.complete()?; }
+        for &member in members {
+            let end = prefix + payloads[member];
+            let bytes = replies[member].bytes();
+            ensure!(bytes[..prefix].iter().all(|&b| b == 0xa5) && bytes[end..].iter().all(|&b| b == 0xa5),
+                "{label}: reply guard overwritten for member {member}");
+            let different = bytes[prefix..end].iter().zip(&singles[member]).filter(|(a, b)| a != b).count();
+            ensure!(different == 0, "{label}: shared-slab partial member {member} differs in {different} bytes from separate-buffer singleton");
+        }
+        Ok(())
+    };
+
+    let shared_merged_before = shared_worker.waves.as_ref().unwrap().merged;
+    submit_singleton(0, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_staged(1, &mut shared_worker, &mut replies, &mut exchange)?;
+    drain_and_verify("partial singleton->staged", &[0, 1], &mut shared_worker, &replies)?;
+    submit_singleton(4, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_staged(2, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_staged(3, &mut shared_worker, &mut replies, &mut exchange)?;
+    drain_and_verify("partial singleton->merged", &[4, 2, 3], &mut shared_worker, &replies)?;
+    submit_staged(0, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_staged(4, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_singleton(2, &mut shared_worker, &mut replies, &mut exchange)?;
+    drain_and_verify("partial merged->singleton", &[0, 4, 2], &mut shared_worker, &replies)?;
+    let cancelled_addr = submit_staged(3, &mut shared_worker, &mut replies, &mut exchange)?;
+    ensure!(shared_worker.has_staged(), "expected staged partial unit before cancel");
+    ensure!(shared_worker.cancel_staged(cancelled_addr)?, "expected cancel_staged to retire partial unit");
+    ensure!(!shared_worker.has_staged(), "expected empty partial staging queue after cancel");
+    submit_singleton(4, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_staged(2, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_staged(3, &mut shared_worker, &mut replies, &mut exchange)?;
+    drain_and_verify("partial cancel->singleton->merged", &[4, 2, 3], &mut shared_worker, &replies)?;
+    ensure!(shared_worker.waves.as_ref().unwrap().merged - shared_merged_before == 3,
+        "shared-slab partial sequence must execute 3 merged waves");
+    eprintln!("EXL3 partial-reply shared-slab sequence: bitwise identical to separate buffers");
     Ok(())
 }
 
@@ -1408,5 +1582,295 @@ fn plan_for_extent_shares_segment_slab_and_matches_ml4_tp5_planner_exact() -> Re
     assert_eq!(total_device, 511_542_828, "exact ML4 TP5 3-wave Spark workspace bytes");
     // Unshared baseline was 891,846,200 B; shared slab + shared wire + aliased plane saves 380.30 MB/Spark.
     assert_eq!(891_846_200 - total_device, 380_303_372);
+    Ok(())
+}
+
+/// Pure-CPU runtime verification of `Exl3Workspace::with_segment_slab` over the
+/// CPU `NativeLibrary` fixture: proves every singleton buffer view is 256-byte
+/// aligned, pairwise disjoint, in-bounds of the shared slab, strictly disjoint
+/// from `"workspace"` (both when everything fits before `"workspace"` and when
+/// large buffers overflow after `"workspace"` on Kimi TP6 576/1088 rows and
+/// FITQ A8), and fails closed if a segments manifest declares any other
+/// `zero_on_create` buffer.
+#[test]
+fn shared_segment_slab_disjoint_from_workspace_and_refuses_extra_zeroed_regions() -> Result<()> {
+    use cuteafd_core::spark_executions::{Exl3SegmentGeometry, FitqA8SegmentExtents};
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout;
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 2 << 30)?;
+    fixture.extent_only(&library)?;
+    library.cuda_set_device(0)?;
+
+    let census = cuteafd_loader_plan::plan::layout::spark_slots::exl3_census();
+    let check_case = |family: &str, world: u64, geometry: cuteafd_core::ExpertGeometry, seg_width: u32,
+                      unit: u32, seg_rows: u32, fitq_a8: Option<FitqA8SegmentExtents>| -> Result<(usize, usize)> {
+        let row = census.iter().find(|r| r["family"] == family && r["world"] == world)
+            .with_context(|| format!("missing census row for {family} TP{world}"))?;
+        let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(unit as usize)?;
+        let root = tempfile::tempdir()?;
+        let mut dirs = Vec::new();
+        let mut manifests = Vec::new();
+        for &cap in &capacities {
+            let mut meta = row["manifests"].as_array().unwrap().iter()
+                .find(|m| m["capacity"].as_u64() == Some(u64::from(cap))).unwrap().clone();
+            meta["decode_capacity"] = serde_json::json!(cap <= 80);
+            meta["tile"] = serde_json::json!([64, 128, 64, 128]);
+            meta["direct"] = serde_json::json!(false);
+            let dir = root.path().join(format!("m{cap}"));
+            std::fs::create_dir(&dir)?;
+            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
+            dirs.push(dir);
+            manifests.push(meta);
+        }
+        let mut seg_spec = Exl3SegmentGeometry::for_spark(geometry.hidden, seg_width, geometry.topk, geometry.experts);
+        seg_spec.fitq_a8 = fitq_a8;
+        let (seg_layout_max, _) = seg_spec.named_layout(seg_spec.maximum).unwrap();
+        let regions: Vec<_> = seg_layout_max.iter()
+            .map(|&(name, offset, bytes)| serde_json::json!({"name": name, "offset": offset, "bytes": bytes}))
+            .collect();
+        let ws_max_bytes = seg_layout_max.iter().find(|&&(n, _, _)| n == "workspace").unwrap().2;
+        let mut seg_json = serde_json::json!({
+            "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
+            "hidden": geometry.hidden, "intermediate": seg_width, "experts": geometry.experts,
+            "capacity": seg_spec.maximum, "top_k": geometry.topk,
+            "bits": if fitq_a8.is_some() { serde_json::json!([4, 6]) } else { serde_json::json!([3, 4]) },
+            "swiglu_limit": null, "direct": false, "sms": 48, "blocks_per_sm": 1,
+            "buffers": {
+                "workspace": {"bytes": ws_max_bytes, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true}
+            },
+            "objects": [], "route_block": seg_spec.block, "row_addresses": true,
+            "input_format": if fitq_a8.is_some() { "bf16" } else { "e4m3_k32" },
+            "segment_geometry": seg_spec, "segment_scratch_regions": regions,
+            "trellis_lut": {"file": "lut", "bytes": Exl3SegmentGeometry::LUT_BYTES, "sha256": "test"}
+        });
+        if let Some(a8) = fitq_a8 {
+            seg_json["codebook"] = serde_json::json!("fitq");
+            seg_json["activations"] = serde_json::json!("a8");
+            seg_json["fitq_ws_a8"] = serde_json::json!({
+                "abi_version": super::super::fitq_ws_a8::ABI_VERSION,
+                "schedule": "fused", "accum_bits": 32, "workspace_words": ws_max_bytes / 4,
+                "tok_exp_off": 16_778_752, "in_kernel_finalize": true, "activated_stride_bytes": a8.activated_stride_bytes,
+                "sum_input": {"buffer": "fc2", "offset_bytes": 0}, "zero_initialized": true,
+                "exclusive_owner": true, "prefill_only": true, "shared_fc1_rotation": true, "fc2_split_rows": 6144
+            });
+        }
+        let seg_dir = root.path().join(format!("m{}-segments", seg_spec.maximum));
+        std::fs::create_dir(&seg_dir)?;
+        std::fs::write(seg_dir.join("v41_exl3.json"), serde_json::to_vec(&seg_json)?)?;
+
+        let planned = Exl3Workspace::plan_with_segment(&dirs, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum, &seg_dir, seg_rows)?;
+        let (workspace, slab) = Exl3Workspace::with_segment_slab(
+            &library, &dirs, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum, &seg_dir, seg_rows)?;
+        let layout = Exl3WorkspaceLayout::from_manifests(&manifests, true, Exl3Epilogue::Sum)?;
+        let (seg_layout_live, seg_total_live) = seg_spec.named_layout(seg_rows).unwrap();
+        assert_eq!(planned as u64, layout.combined_with_segment(&seg_layout_live, seg_total_live)?);
+        assert_eq!(workspace.bytes(), slab.buffer.bytes);
+        assert_eq!(layout.private_bytes()? + slab.buffer.bytes as u64, planned as u64);
+
+        let slab_base = slab.buffer.ptr as usize;
+        let slab_end = slab_base + slab.buffer.bytes;
+        let ws_live = seg_layout_live.iter().find(|&&(n, _, _)| n == "workspace").unwrap();
+        let ws_start = slab_base + usize::try_from(ws_live.1)?;
+        let ws_end = ws_start + usize::try_from(ws_live.2.div_ceil(256) * 256)?;
+        let mut ranges = Vec::new();
+        for (name, bytes, _) in layout.shared_owners() {
+            let buf = workspace.buffer(name).with_context(|| format!("missing shared view {name}"))?;
+            let start = buf.ptr as usize;
+            let end = start + buf.bytes;
+            assert_eq!(buf.bytes, usize::try_from(bytes)?, "{name} byte length");
+            assert_eq!(start % 256, 0, "{name} must be 256-byte aligned");
+            assert!(start >= slab_base && end <= slab_end, "{name} escaped shared slab");
+            assert!(end <= ws_start || start >= ws_end,
+                "{name} [{start:#x}..{end:#x}) overlaps segment workspace [{ws_start:#x}..{ws_end:#x})");
+            ranges.push((start, end, name.to_owned()));
+        }
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "shared views {} and {} overlap", pair[0].2, pair[1].2);
+        }
+
+        // Adding any extra zero_on_create buffer must fail closed on both plan and allocation paths.
+        seg_json["buffers"]["fc1_scratch"] = serde_json::json!({
+            "bytes": 4, "dtype": "torch.int32", "allocation": "fc1_scratch", "zero_on_create": true
+        });
+        std::fs::write(seg_dir.join("v41_exl3.json"), serde_json::to_vec(&seg_json)?)?;
+        assert!(Exl3Workspace::plan_with_segment(&dirs, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum, &seg_dir, seg_rows).is_err());
+        assert!(Exl3Workspace::with_segment_slab(&library, &dirs, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum, &seg_dir, seg_rows).is_err());
+        Ok((planned, slab.buffer.bytes))
+    };
+
+    // 1. ML4 TP5 (2752 x 2 = 5504): all singleton views fit cleanly before workspace.
+    let (_, ml4_slab) = check_case("mistral_large4", 5, cuteafd_core::ExpertGeometry::MISTRAL_LARGE4, 1280, 2752, 5504, None)?;
+    assert_eq!(ml4_slab, 439_828_480);
+    // 2. Kimi TP6 at 576 rows (1152 merged) and 1088 rows (2176 merged): overflow past workspace stays disjoint and compact.
+    let (_, kimi_576_slab) = check_case("kimi_k3", 6, cuteafd_core::ExpertGeometry::KIMI_K3, 512, 576, 1152, None)?;
+    assert_eq!(kimi_576_slab, 229_369_856);
+    let (_, kimi_1088_slab) = check_case("kimi_k3", 6, cuteafd_core::ExpertGeometry::KIMI_K3, 512, 1088, 2176, None)?;
+    assert_eq!(kimi_1088_slab, 411_830_272);
+    // 3. FITQ A8 layout (16.8 MB workspace followed by fc2): singleton views skip [ws_start..ws_end) cleanly.
+    let a8 = FitqA8SegmentExtents {
+        rotation_row_bytes: 6144, rotation_per_token: true,
+        activated_stride_bytes: 1360, workspace_words: 4_202_880, fc2_bytes: 414_720,
+    };
+    let (_, a8_slab) = check_case("mistral_large4", 5, cuteafd_core::ExpertGeometry::MISTRAL_LARGE4, 1280, 256, 512, Some(a8))?;
+    assert!(a8_slab > 16_811_520);
+    Ok(())
+}
+
+/// Pure-CPU verification of `Exl3Worker`'s shared-input aliasing, drop order,
+/// and GPU event-handoff sequence (`singleton -> staged -> cancel -> singleton`)
+/// over the CPU `NativeLibrary` fixture.
+#[test]
+fn shared_slab_worker_drop_order_and_event_handoff_invariants() -> Result<()> {
+    use crate::shared::experts::execution::{timing::PendingUnits, waves::{Arrival, UnitRoutes, WaveStaging}};
+    use cuteafd_core::{ExecutionOwner, OwnerExtent};
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
+        ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2SourceKind};
+
+    // 1. Struct drop-order invariant: `stream` and `waves` must drop before `inputs`,
+    //    `arena`, `segment_slab`, and `staged_plane` so copy_stream drains before freeing backing slabs.
+    let source = include_str!("../worker.rs");
+    let worker_struct = source.split_once("pub struct Exl3Worker<'a> {").unwrap().1
+        .split_once("\n}\n").unwrap().0;
+    let field_pos = |name: &str| worker_struct.find(&format!("\n    {name}:"))
+        .unwrap_or_else(|| panic!("missing field {name} in Exl3Worker"));
+    for stream_field in ["stream", "waves"] {
+        for backing_field in ["inputs", "arena", "segment_slab", "staged_plane"] {
+            assert!(field_pos(stream_field) < field_pos(backing_field),
+                "Exl3Worker must drop `{stream_field}` before `{backing_field}`");
+        }
+    }
+    // 2. Event handoff ordering in `execute`: copy_stream -> self.stream before singleton writes
+    //    shared inputs[0], and self.stream -> copy_stream before deferred singleton returns.
+    let execute = source.split_once("    fn execute(\n").unwrap().1;
+    let d2d_branch = execute.split_once("Some(view) => unsafe {").unwrap().1
+        .split_once("None => {").unwrap().0;
+    let wait_copy = d2d_branch.find("cuda_event_record(done.raw, waves.copy_stream())?").unwrap();
+    let stream_wait = d2d_branch.find("cuda_stream_wait_event(self.stream.raw, done.raw)?").unwrap();
+    let d2d_copy = d2d_branch.find("copy_d2d_async(self.inputs[0].buffer").unwrap();
+    assert!(wait_copy < stream_wait && stream_wait < d2d_copy,
+        "singleton D2D into shared inputs[0] must wait for prior copy_stream work first");
+    let deferred_return = execute.split_once("if self.deferred && destination.is_some() {").unwrap().1
+        .split_once("return Ok(());").unwrap().0;
+    let rec_singleton = deferred_return.find("cuda_event_record(done.raw, self.stream.raw)?").unwrap();
+    let copy_wait = deferred_return.find("cuda_stream_wait_event(waves.copy_stream(), done.raw)?").unwrap();
+    let pending_rec = deferred_return.find("self.pending.record(").unwrap();
+    assert!(rec_singleton < copy_wait && copy_wait < pending_rec,
+        "deferred singleton using shared inputs[0] must gate waves.copy_stream() via singleton_input_done");
+
+    // 3. Live CPU fixture exercise of WaveStaging aliased onto `inputs[0]`:
+    //    singleton -> staged -> merged -> cancel -> singleton, verifying non-overlapping slices,
+    //    real byte preservation, and event record/wait ('R'/'W') handoffs.
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 256 << 20)?;
+    fixture.configure_device_flags(&library, 0)?;
+    fixture.immediate_copies(&library)?;
+    library.cuda_set_device(0)?;
+
+    let geometry = cuteafd_core::expert_geometry();
+    let hidden = geometry.hidden as usize;
+    let row_bytes = hidden + hidden / 32;
+    let unit_rows = 4u32;
+    let extent = OwnerExtent {
+        owner: ExecutionOwner::Prefill,
+        capacity: unit_rows,
+        compiled: 80,
+        staging_rows: unit_rows,
+        buffered_units: 3,
+    };
+    let inputs0 = DeviceAllocation::new(&library, extent.staged_rows().unwrap() as usize * row_bytes,
+        crate::shared::memory::TEST)?;
+    let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+    let compute_stream = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+    let singleton_done = crate::shared::memory::device::Event::new(device)?;
+    let mut waves = WaveStaging::new(&library, extent, inputs0.buffer, row_bytes, 1)?.unwrap();
+    let mut pending = PendingUnits::for_owner(&library, 3, ExecutionOwner::Prefill)?;
+
+    struct DummyRoutes;
+    impl<'a> UnitRoutes<'a> for DummyRoutes {
+        fn pack(&mut self, _slot: usize, _request: &BackboneRequest<'_>) -> Result<()> { Ok(()) }
+        unsafe fn upload(&self, _slot: usize, _count: usize, _ids: CuteafdDeviceBuffer,
+            _weights: CuteafdDeviceBuffer, _stream: *mut std::ffi::c_void) -> Result<()> { Ok(()) }
+    }
+    let mut routes = DummyRoutes;
+
+    let make_req = |id: u64, fill: u8| -> Result<(Vec<u8>, DeviceAllocation<'_>, DeviceAllocation<'_>)> {
+        let mut req = ExpertProtocolV2Request::new(id, 1, 0, geometry.hidden, ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+            (0..unit_rows).map(|r| ExpertProtocolV2RowDescriptor {
+                row_id: u64::from(r), source_kind: ExpertV2SourceKind::Prefill, source_request_id: id,
+                token_position: u64::from(r), route_offset: r * geometry.topk, route_count: geometry.topk,
+            }).collect(),
+            (0..unit_rows * geometry.topk).map(|i| ExpertProtocolV2RouteEntry {
+                row_index: i / geometry.topk, expert_id: i % geometry.experts, gate_weight: 0.25,
+            }).collect(),
+            vec![fill; unit_rows as usize * row_bytes])?;
+        req.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+        let encoded = req.encode()?;
+        let src = DeviceAllocation::new(&library, unit_rows as usize * row_bytes, crate::shared::memory::TEST)?;
+        library.copy_h2d(src.buffer, &vec![fill; unit_rows as usize * row_bytes])?;
+        let dst = DeviceAllocation::new(&library, unit_rows as usize * hidden * 2, crate::shared::memory::TEST)?;
+        Ok((encoded, src, dst))
+    };
+
+    let (enc_a, src_a, dst_a) = make_req(10, 0x11)?;
+    let (enc_b, src_b, dst_b) = make_req(11, 0x22)?;
+    let (enc_c, src_c, dst_c) = make_req(12, 0x33)?;
+    let req_a = BackboneRequest::parse(&enc_a, unit_rows)?;
+    let req_b = BackboneRequest::parse(&enc_b, unit_rows)?;
+    let req_c = BackboneRequest::parse(&enc_c, unit_rows)?;
+
+    // Singleton writes `inputs0` on `compute_stream`, then hands off via `singleton_done` to `copy_stream`.
+    let before_events = fixture.events()?.len();
+    unsafe {
+        library.copy_d2d_async(inputs0.buffer, src_a.buffer, unit_rows as usize * row_bytes, compute_stream.raw)?;
+        library.cuda_event_record(singleton_done.raw, compute_stream.raw)?;
+        library.cuda_stream_wait_event(waves.copy_stream(), singleton_done.raw)?;
+    }
+    let after_handoff = fixture.events()?;
+    assert!(after_handoff[before_events..].contains("CRW"),
+        "expected copy -> record -> wait handoff sequence, got {:?}", &after_handoff[before_events..]);
+
+    // Stage two units -> auto-flushes as one merged wave in disjoint slots of aliased `inputs0`.
+    let mut observed = Vec::new();
+    let mut capture_wave = |wave: &crate::shared::experts::execution::waves::Wave<'_>| -> Result<()> {
+        observed.push((wave.segmented, wave.rows, wave.members.iter().map(|m| m.input.ptr as usize).collect::<Vec<_>>()));
+        Ok(())
+    };
+    assert!(waves.stage(Arrival { request: &req_a, input: src_a.buffer, output: dst_a.buffer, layer: 0, executor_id: 1 },
+        &mut pending, &mut routes, compute_stream.raw, &mut capture_wave)?);
+    assert!(waves.stage(Arrival { request: &req_b, input: src_b.buffer, output: dst_b.buffer, layer: 0, executor_id: 1 },
+        &mut pending, &mut routes, compute_stream.raw, &mut capture_wave)?);
+    drop(capture_wave);
+    assert_eq!(observed.len(), 1);
+    assert!(observed[0].0 && observed[0].1 == 2 * unit_rows as usize);
+    let base = inputs0.buffer.ptr as usize;
+    let slice_bytes = unit_rows as usize * row_bytes;
+    assert_eq!(observed[0].2, vec![base, base + slice_bytes], "staged slices must live in disjoint slots of inputs[0]");
+    while !pending.is_empty() { let _ = pending.pop_with_slot()?; }
+
+    // Stage a third unit, cancel it, then hand off copy_stream -> compute_stream for a singleton write.
+    assert!(waves.stage(Arrival { request: &req_c, input: src_c.buffer, output: dst_c.buffer, layer: 0, executor_id: 1 },
+        &mut pending, &mut routes, compute_stream.raw, &mut |_| anyhow::bail!("single staged unit must not auto-flush"))?);
+    assert!(waves.has_staged());
+    assert!(waves.cancel(&mut pending, src_c.buffer.ptr as usize)?);
+    assert!(!waves.has_staged());
+    let before_cancel_handoff = fixture.events()?.len();
+    unsafe {
+        library.cuda_event_record(singleton_done.raw, waves.copy_stream())?;
+        library.cuda_stream_wait_event(compute_stream.raw, singleton_done.raw)?;
+        library.copy_d2d_async(inputs0.buffer, src_b.buffer, slice_bytes, compute_stream.raw)?;
+    }
+    let after_cancel_handoff = fixture.events()?;
+    assert!(after_cancel_handoff[before_cancel_handoff..].contains("RWC"),
+        "expected record(copy_stream) -> wait(compute_stream) -> copy sequence, got {:?}",
+        &after_cancel_handoff[before_cancel_handoff..]);
+    let mut readback = vec![0u8; slice_bytes];
+    compute_stream.copy_d2h(&mut readback, CuteafdDeviceBuffer { bytes: slice_bytes, ..inputs0.buffer })?;
+    assert!(readback.iter().all(|&b| b == 0x22), "singleton overwrite of aliased inputs[0] corrupted");
     Ok(())
 }

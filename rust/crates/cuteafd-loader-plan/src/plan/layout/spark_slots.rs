@@ -232,7 +232,8 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     let geometry = catalog.routed_experts().geometry()?;
     let rows = exl3_census();
     if calibrated_exl3_prefill(family).is_some()
-        && !rows.iter().any(|row| row["family"] == family && row["format"] == "exl3" && row["width"].is_number()) {
+        && !rows.iter().any(|row| row["family"] == family && row["format"] == "exl3"
+            && row["width"].is_number() && row.get("world").is_none()) {
         let segment_width = working.selected_ranks().contains(&rank)
             .then(|| exl3_catalog_segment_width(catalog, geometry, working.spark_ranks))
             .flatten();
@@ -769,19 +770,23 @@ pub fn exl3_staged_row_bytes(geometry: cuteafd_core::ExpertGeometry) -> u64 {
     if geometry.fp32_combined_reply() { 2 * hidden } else { hidden + hidden / 32 }
 }
 
-/// A prefill owner's merged EXL3 waves on a layout that ships a segments
-/// program: (device bytes, pinned descriptor bytes per queued unit). The
-/// worker's `Exl3Worker::wave_bytes` charges the same terms from the same
-/// core layout: the arena at the widest merged wave, every staged unit's wire
-/// slice, the address and route tables.
+/// Unshared (additive) merged-wave baseline for a prefill owner on an EXL3
+/// layout that ships a segments program: `(device bytes, pinned descriptor
+/// bytes per queued unit)` — the segment arena + LUT at the widest merged
+/// wave, every staged unit's ingress slice, and the address/route tables.
+/// Actual planner and worker sizing (`exl3_manifest_owner_bytes`,
+/// `exl3_merge_calibrated_waves`, `Exl3Worker::plan_for_extent`) shares one
+/// backing slab between singleton scratch and the segment arena and aliases
+/// `inputs[0]` onto the staged plane, so live reservations are strictly below
+/// `singleton + exl3_wave_bytes`.
 pub fn exl3_wave_bytes(geometry: cuteafd_core::ExpertGeometry, width: u32,
     extent: cuteafd_core::OwnerExtent) -> Option<(u64, u64)> {
     exl3_wave_bytes_for(geometry, width, extent, false)
 }
 
-/// [`exl3_wave_bytes`], plus a FITQ program's BF16 plane of the widest wave
-/// (`Exl3Worker::wave_bytes`: FITQ merged waves read rows decoded per member).
-/// The shared A16 arena is charged for both FITQ programs; the A8 arena is smaller.
+/// [`exl3_wave_bytes`], plus a FITQ program's BF16 decode plane of the widest
+/// wave (FITQ merged waves read rows decoded per member). The shared A16 arena
+/// is charged for both FITQ programs; the A8 arena is smaller.
 pub fn exl3_wave_bytes_for(geometry: cuteafd_core::ExpertGeometry, width: u32,
     extent: cuteafd_core::OwnerExtent, decoded_rows: bool) -> Option<(u64, u64)> {
     let (Some(rows), Some(staged)) = (extent.segment_rows(), extent.staged_rows()) else { return Some((0, 0)) };
@@ -1124,23 +1129,28 @@ pub fn pmul_executions(waves: u64, unit_rows: u64, decode_rows: u64) -> anyhow::
     Ok(plan)
 }
 
-/// Calibrated Kimi TP6 Spark owner bytes (shared by `spark_slots` and `families::kimi_k3::spark`).
+/// Recorded Kimi TP6 Spark owner bytes (`m1..m1024`, sized through the exact
+/// manifest packer [`exl3_manifest_owner_bytes`] in byte lockstep with
+/// `Exl3Worker::plan_for_extent`); other worlds and wider exports retain the
+/// conservative calibrated package bound.
 pub fn kimi_owner_bytes(world: usize, extent: cuteafd_core::OwnerExtent) -> anyhow::Result<cuteafd_core::OwnerBytes> {
     let geometry = cuteafd_core::ExpertGeometry::KIMI_K3;
     if world != 6 || extent.compiled > 1024 {
         let segment_width = exl3_segment_width(geometry, world);
         return exl3_owner_bytes("kimi_k3", geometry, extent, segment_width);
     }
-    let mut bytes = cuteafd_core::OwnerBytes {
-        scratch: if extent.compiled <= 80 { 29_782_116 } else { 219_531_260 },
-        io: u64::from(extent.capacity) * (3584 + 3584 / 32 + 16 * 8),
-        pinned_staging: u64::from(extent.staging_rows) * 16 * 8,
-    };
-    if let Some(width) = exl3_segment_width(geometry, world) {
-        exl3_merge_calibrated_waves(&mut bytes, geometry, width, extent, false)
-            .context("Kimi EXL3 merged-wave extent overflow")?;
-    }
-    Ok(bytes)
+    let row = exl3_census().iter().find(|row| row["family"] == "kimi_k3" && row["format"] == "exl3"
+        && row["world"].as_u64() == Some(6))
+        .context("no Kimi K3 TP6 EXL3 allocation census")?;
+    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
+    anyhow::ensure!(capacities.last() == Some(&extent.compiled), "Kimi TP6 owner export and retained capacities disagree");
+    let installed = row["manifests"].as_array().context("Kimi TP6 census has no capacity witnesses")?;
+    let manifests = capacities.into_iter().map(|capacity| installed.iter()
+        .find(|manifest| manifest["capacity"].as_u64() == Some(u64::from(capacity)))
+        .cloned().with_context(|| format!("Kimi TP6 census has no m{capacity}")))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    exl3_manifest_owner_bytes(
+        &manifests, geometry, Exl3Epilogue::Sum, exl3_segment_width(geometry, world), extent, false)
 }
 
 pub fn kimi_charge(device: &mut DeviceLayout, world: usize, executions: &cuteafd_core::SparkExecutions) -> anyhow::Result<()> {

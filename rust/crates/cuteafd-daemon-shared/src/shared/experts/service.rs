@@ -1662,19 +1662,10 @@ mod tests {
                 let bytes = kimi_k3::spark::owner_bytes(6, extent)?;
                 Ok((bytes.scratch as usize, bytes.io as usize, bytes.pinned_staging as usize))
             })?.total().context("workspace overflow")? as usize;
-            let prefill_extent = executions.owners().last().unwrap();
-            let segment_arena = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
-                geometry.hidden, 512, geometry.topk, geometry.experts).layout(prefill_extent.segment_rows().unwrap()).unwrap().1 as usize;
-            let base_scratch = 219_531_260usize;
-            let scratch_delta = base_scratch.max(segment_arena + (64 << 10))
-                + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES as usize
-                - base_scratch;
-            let expected_waves = scratch_delta
-                + (prefill_extent.staged_rows().unwrap() - prefill_extent.capacity) as usize
-                    * (geometry.hidden as usize + geometry.hidden as usize / 32)
-                + prefill_extent.segment_rows().unwrap() as usize * (16 + 8 * geometry.topk as usize)
-                + 3 * prefill_extent.staging_rows as usize * 16;
-            assert_eq!(workspace, 253_875_296 + expected_waves);
+            // Exact Kimi TP6 (3 x 1024) packed workspace from recorded manifests:
+            // decode (29,774,948 scratch + 244,736 io + 8,192 pinned) +
+            // prefill (336,360,232 shared slab/private/LUT + 11,780,096 staged io/tables + 442,368 pinned).
+            assert_eq!(workspace, 378_610_572);
             let resident = 117_692_170_240;
             let budget = spark_admission_budget_for_geometry(&config, geometry, resident,
                 0, 44_826_624, 268_435_456, workspace)?;
@@ -1741,7 +1732,12 @@ mod tests {
                 plans.iter().map(|plan| plan.pinned_host_bytes).max().unwrap(),
                 plans.iter().map(|plan| plan.read_scratch_bytes).max().unwrap(), workspace)?;
             assert_eq!(resident, 117_692_170_240);
-            assert_eq!(workspace, 253_875_296);
+            let planned = spark_execution_workspace(&config, |_, _, _, extent| {
+                let bytes = kimi_k3::spark::owner_bytes(6, extent)?;
+                Ok((bytes.scratch as usize, bytes.io as usize, bytes.pinned_staging as usize))
+            })?.total().context("planned workspace overflow")? as usize;
+            assert_eq!(workspace, planned);
+            assert_eq!(workspace, 378_610_572);
             assert_eq!(peak.load_peak, resident + 44_826_624 + 268_435_456 + peak.headroom);
             assert_eq!(peak.serve_peak, resident + workspace + peak.exchange + peak.row_indices
                 + peak.rings + peak.endpoint_staging + peak.headroom);

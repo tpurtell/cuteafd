@@ -557,6 +557,23 @@ impl Manifest {
         Ok(())
     }
 
+    /// Shared-slab packing (`pack_exl3_shared_with_segment`) keeps only `"workspace"`
+    /// disjoint from singleton scratch. Fail closed if a segments program declares any
+    /// other `zero_on_create` buffer (owner or alias), so persistent zero-initialized
+    /// state can never alias singleton buffers.
+    fn validate_shared_segment_zeroed(&self) -> Result<()> {
+        for (name, spec) in &self.buffers {
+            if spec.zero_on_create {
+                ensure!(
+                    name == "workspace" && spec.allocation == "workspace",
+                    "EXL3 shared segment slab reserves only \"workspace\" as zero_on_create, got \"{name}\" (allocation \"{}\")",
+                    spec.allocation
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The FITQ WS A8 scratch contract of a FITQ `a8` export, validated against its
     /// own buffers; `None` for A16 and for MUL1's A8 ([`Self::check_mul1_a8`]).
     fn fitq_ws_a8(&self) -> Result<Option<&super::fitq_ws_a8::Contract>> {
@@ -921,7 +938,7 @@ impl<'a> Exl3Workspace<'a> {
         let manifests = Self::manifests(directories)?;
         let physical = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests(
             &manifests, format == Exl3InputFormat::Fp8K32, epilogue)?;
-        let (geometry, _, _) = Exl3Execution::segment_program(segment_directory)?;
+        let (geometry, _, _) = Exl3Execution::segment_program_shared(segment_directory)?;
         let (seg_layout, seg_total) = geometry.named_layout(segment_rows)
             .context("EXL3 merged rows exceed the segments program")?;
         Ok(usize::try_from(physical.combined_with_segment(&seg_layout, seg_total)?)?)
@@ -1029,12 +1046,15 @@ impl<'a> Exl3Workspace<'a> {
     ) -> Result<(Rc<Self>, Rc<DeviceAllocation<'a>>)> {
         let manifests = Self::manifests(directories)?;
         let shared = Self::layout(&manifests, format, epilogue)?;
-        let (geometry, _, _) = Exl3Execution::segment_program(segment_directory)?;
+        let (geometry, _, _) = Exl3Execution::segment_program_shared(segment_directory)?;
         let (seg_layout, seg_total) = geometry.named_layout(segment_rows)
             .context("EXL3 merged rows exceed the segments program")?;
-        let sizes: Vec<u64> = shared.values().map(|&(bytes, _)| bytes as u64).collect();
+        let regions: Vec<(&str, u64)> = shared
+            .iter()
+            .map(|(name, &(bytes, _))| (name.as_str(), bytes as u64))
+            .collect();
         let (offsets, slab_bytes) = cuteafd_core::spark_executions::pack_exl3_shared_with_segment(
-            &seg_layout, seg_total, &sizes)
+            &seg_layout, seg_total, &regions)
             .context("EXL3 shared scratch / segment arena packing overflow")?;
         let slab = Rc::new(DeviceAllocation::new(library, usize::try_from(slab_bytes)?,
             Tag::workspace("experts/exl3-segment-arena"))?);
@@ -1681,6 +1701,19 @@ impl<'a> Exl3Execution<'a> {
         Ok((geometry, ingress, fitq))
     }
 
+    /// [`Self::segment_program`] with the shared-slab invariant enforced: `"workspace"`
+    /// must be the only `zero_on_create` buffer declared by the segments manifest.
+    pub fn segment_program_shared(directory: &Path)
+        -> Result<(cuteafd_core::spark_executions::Exl3SegmentGeometry, Exl3InputFormat, bool)> {
+        let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
+        meta.validate_shared_segment_zeroed()?;
+        meta.fitq_ws_a8()?;
+        let geometry = meta.segment_geometry()?;
+        let fitq = meta.codebook()? == cuteafd_loader_io::Exl3Codebook::Fitq;
+        let ingress = if meta.wire_input()? || fitq { Exl3InputFormat::Fp8K32 } else { Exl3InputFormat::Bf16 };
+        Ok((geometry, ingress, fitq))
+    }
+
     /// The worker ingress a segments program serves (FP8 K32 wire, including FITQ
     /// waves decoded per member, or BF16 rows for FP32-reply families), after the
     /// same contract check as [`Self::segment_geometry`].
@@ -1811,6 +1844,7 @@ impl<'a> Exl3Execution<'a> {
     /// As `with_segment_arena`, plus serialization with every singleton sharing `arena`.
     pub unsafe fn with_shared_segment_arena(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
         modules: Exl3Modules<'a>, rows: usize, arena: Rc<DeviceAllocation<'a>>) -> Result<Self> {
+        modules.owner.meta.validate_shared_segment_zeroed()?;
         let geometry = modules.owner.meta.segment_geometry()?;
         let (layout, bytes) = geometry.named_layout(u32::try_from(rows)?).context("EXL3 segment rows exceed the program")?;
         ensure!(arena.buffer.device_id == library.cuda_get_device()?, "EXL3 shared segment arena device mismatch");
@@ -1898,6 +1932,12 @@ impl<'a> Exl3Execution<'a> {
         if let Some((arena, regions, _rows)) = &segment {
             let arena_buf = arena.buffer();
             for (name, offset, bytes, zero) in meta.segment_buffers(regions, fitq_ws_a8.as_ref())? {
+                if matches!(arena, SegmentArena::Shared(_)) && zero {
+                    ensure!(
+                        name == "workspace",
+                        "EXL3 shared segment slab reserves only \"workspace\" as zero_on_create, got \"{name}\""
+                    );
+                }
                 ensure!(offset + bytes <= arena_buf.bytes, "EXL3 segment region exceeds the arena");
                 let buffer = CuteafdDeviceBuffer { ptr: arena_buf.ptr.cast::<u8>().wrapping_add(offset).cast(), bytes,
                     ..arena_buf };
@@ -2658,6 +2698,31 @@ mod tests {
         let mut singleton = fitq_segment_manifest(true);
         singleton["row_addresses"] = false.into();
         assert!(parse(singleton)?.fitq_ws_a8().is_err(), "only a row-address A8 contract records an FC2 pass bound");
+        Ok(())
+    }
+
+    #[test]
+    fn shared_segment_zeroed_check_allows_only_workspace_and_refuses_other_zeroed_buffers() -> Result<()> {
+        let parse = |value: serde_json::Value| serde_json::from_value::<Manifest>(value);
+        for a8 in [false, true] {
+            parse(fitq_segment_manifest(a8))?.validate_shared_segment_zeroed()?;
+        }
+        // Any additional zero_on_create owner buffer must fail closed before sharing a slab.
+        let mut extra = fitq_segment_manifest(false);
+        extra["buffers"]["fc1_scratch"] = serde_json::json!({
+            "bytes": 16, "dtype": "torch.int32", "allocation": "fc1_scratch", "zero_on_create": true
+        });
+        let err = parse(extra)?.validate_shared_segment_zeroed().unwrap_err().to_string();
+        assert!(err.contains("fc1_scratch"), "{err}");
+        // A zero_on_create alias pointing to workspace or another owner also fails closed.
+        let mut alias = fitq_segment_manifest(false);
+        alias["buffers"]["ws_alias"] = serde_json::json!({
+            "bytes": 16, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true
+        });
+        assert!(parse(alias)?.validate_shared_segment_zeroed().is_err());
+        let mut misbound = fitq_segment_manifest(false);
+        misbound["buffers"]["workspace"]["allocation"] = serde_json::json!("fc1");
+        assert!(parse(misbound)?.validate_shared_segment_zeroed().is_err());
         Ok(())
     }
 

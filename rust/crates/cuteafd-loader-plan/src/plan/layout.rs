@@ -575,9 +575,10 @@ pub fn spark_slot_bytes(family: &str, unit_rows: u64) -> u64 {
         // 674,947,868 bytes; every TP2/3/4 rank is smaller (see census test).
         "qwen4" => 644 * MIB,
         // Step-5 EXL3 K4/K6 SM121/48, widest slice (TP2 width 768): nine
-        // retained capacity manifests (including cooperative m128) plus 4096
-        // rows of K32 wire/routes. All TP3..6 and compact companions are smaller.
-        "step5" => 589_577_800,
+        // retained capacity manifests (including cooperative m128) with one
+        // shared widest wire decode buffer plus 4096 rows of K32 wire/routes.
+        // All TP3..6 and compact companions are smaller.
+        "step5" => 537_927_240,
         _ => 0,
     };
     at_4096.saturating_mul(unit_rows.max(4096)).div_ceil(4096)
@@ -801,7 +802,7 @@ mod selected_spark_io_tests {
         let slot = retained + 4096 * (4096 + 4096 / 32 + 8 * 8);
         assert_eq!(slot, 537_927_240);
         for rows in [64, 2048, 2752, 4096] {
-            assert!(spark_slot_bytes("step5", rows) >= slot);
+            assert_eq!(spark_slot_bytes("step5", rows), slot);
         }
     }
 

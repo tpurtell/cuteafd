@@ -356,11 +356,14 @@ impl Exl3WorkspaceLayout {
         segment_layout: &[(&str, u64, u64)],
         segment_total: u64,
     ) -> Result<u64, CacheGeometryError> {
-        let shared_sizes: Vec<u64> = self.shared_owners().map(|(_, bytes, _)| bytes).collect();
+        let shared_regions: Vec<(&str, u64)> = self
+            .shared_owners()
+            .map(|(name, bytes, _)| (name, bytes))
+            .collect();
         let (_, slab_bytes) = cuteafd_core::spark_executions::pack_exl3_shared_with_segment(
             segment_layout,
             segment_total,
-            &shared_sizes,
+            &shared_regions,
         )
         .ok_or_else(|| invalid("segment_slab", "EXL3 shared scratch / segment arena packing overflow"))?;
         sum("EXL3 combined workspace and segment slab", &[self.private_bytes()?, slab_bytes])

@@ -25,9 +25,9 @@ pub fn resolve_attention(requested: Option<cuteafd_loader_placement::placement::
         else { cuteafd_loader_placement::placement::AttentionPlacement::Layers })
 }
 
-/// TP6 retained EXL3 arenas/private capacities plus 4096-row K32 input/routes
-/// (#762 census). GlmFlashK64 does not retain the m16 specialization.
-pub const SPARK_SLOT_BYTES: u64 = 845_619_228;
+/// TP6 retained EXL3 arenas/private capacities (with shared wire decode) plus
+/// 4096-row K32 input/routes (#762 census). GlmFlashK64 does not retain m16.
+pub const SPARK_SLOT_BYTES: u64 = 800_539_676;
 
 /// Compiled Kimi decode/verify capacity covering `decode_rows`.
 pub const fn decode_capacity(decode_rows: usize) -> usize {

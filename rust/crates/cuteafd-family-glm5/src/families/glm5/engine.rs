@@ -4162,10 +4162,14 @@ impl GlmLayerLiveSpec {
 /// Native `libcuteafd_native.so` `*_live` ABI symbols required inside bucketed decode graphs
 /// for GLM 5.3 and Mistral Large 4.
 ///
-/// Note: LM head, ML4 logit softcap, greedy selection, drafter taps, `Whole` routed FFN,
-/// `Pair::enqueue` (`tp2_rank_local`), and Spark `ReplyReduction` run outside bucketed capture
-/// at exact `live_rows`, so `vocab_head_rows`, `logits_greedy_f32`, and `rtx_tp2_partial` are
-/// not required inside bucketed graphs.
+/// Note: LM head, ML4 logit softcap, greedy selection, drafter taps (`ExactRowOutsideGraph`),
+/// `Whole` routed FFN, `Pair::enqueue` (`tp2_rank_local`), and 2-GPU/tapped/tail Spark reductions
+/// run outside bucketed capture at exact `live_rows`. On single-GPU non-tapped layers
+/// (`local_graph.rs`), row-independent Spark `ReplyReduction::launch` is captured in `sub = 0` at
+/// `graph_rows <= reduction.capacity()` (padded rows in `w.delta` are ignored by the
+/// `*d_live_rows`-guarded `input_norm` that follows, and `waves.consumed` stays outside capture).
+/// None of `vocab_head_rows`, `logits_greedy_f32`, or `rtx_tp2_partial` is required inside
+/// bucketed graphs.
 fn glm5_live_decode_abi_requirements(
     is_ml4: bool,
     has_moe: bool,

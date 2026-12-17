@@ -1023,24 +1023,6 @@ impl<'a> Exl3Worker<'a> {
             Exl3Execution::segment_input_format(program).map_or(true, |ingress| ingress == format))
     }
 
-    /// Device bytes a prefill owner's merged waves add (planner and worker
-    /// share it): the row-addressed program's arena at the widest merged
-    /// wave, the staged wire slices of every buffered unit, and the address
-    /// and route tables. Zero when the package ships no segments program.
-    pub fn wave_bytes(segments: Option<&Path>, extent: cuteafd_core::OwnerExtent) -> Result<usize> {
-        let (Some(directory), Some(rows), Some(staged)) = (segments, extent.segment_rows(), extent.staged_rows())
-            else { return Ok(0) };
-        let (geometry, ingress, decoded_bf16) = Exl3Execution::segment_program(directory)?;
-        let arena = geometry.named_layout(rows).context("EXL3 merged rows exceed the segments program")?.1;
-        let tables = super::super::execution::waves::WaveStaging::table_bytes(extent, Self::topk())
-            .context("EXL3 wave table overflow")?;
-        // A FITQ program's BF16 plane holds the decoded members of the widest wave;
-        // staged slices hold the worker's own ingress rows (K32 wire or BF16).
-        let decoded = if decoded_bf16 { rows as usize * Self::wire_row_bytes(Exl3InputFormat::Bf16) } else { 0 };
-        Ok(usize::try_from(arena + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES)?
-            + staged as usize * Self::wire_row_bytes(ingress) + tables + decoded)
-    }
-
     /// Allocate a prefill owner's merged-wave program and staging (after
     /// `defer`); a decode owner, one buffered unit or a package without a
     /// segments program keeps every unit a singleton.

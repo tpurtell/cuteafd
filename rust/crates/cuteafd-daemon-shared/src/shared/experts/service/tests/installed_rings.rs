@@ -384,7 +384,7 @@ fn check_profiled_deployment() -> Result<()> {
 #[ignore = "requires installed V4 Pro EXL3 or Mistral Large 4 EXL3 snapshot and PROGRAMS.json"]
 fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
     use crate::shared::experts::{exl3, weight_layout};
-    use crate::shared::experts::exl3::execution::{Exl3Epilogue, Exl3InputFormat, Exl3Workspace};
+    use crate::shared::experts::exl3::execution::{Exl3Epilogue, Exl3InputFormat};
     use crate::shared::experts::exl3::worker::Exl3Worker;
     use cuteafd_loader_placement::placement::OnboardSetting;
     use cuteafd_loader_plan::plan::layout::spark_slots;
@@ -551,11 +551,14 @@ fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
                         Exl3Worker::segments_directory_for_input(&pkg_dir, Exl3Epilogue::Sum, Exl3InputFormat::Fp8K32, exports.prefill)
                     } else { None };
                     let ws = spark_execution_workspace(&worker, |cap, _, staging_rows, ext| {
-                        let dev = Exl3Worker::plan_for_input(&pkg_dir, cap, exports, Exl3Epilogue::Sum, Exl3InputFormat::Fp8K32)?;
+                        let dev = Exl3Worker::plan_for_extent(&pkg_dir, cap, exports, Exl3Epilogue::Sum, Exl3InputFormat::Fp8K32, seg.as_ref().map(|_| ext))?;
                         let stg = staging_rows as usize * geometry.topk as usize * 8;
-                        let w = Exl3Worker::wave_bytes(seg.as_deref(), ext)?;
-                        let desc = if w > 0 { crate::shared::experts::execution::waves::WaveStaging::pinned_bytes(ext) } else { 0 };
-                        Ok((dev, w, stg + desc))
+                        let desc = if seg.is_some() && ext.segment_rows().is_some() && ext.staged_rows().is_some() {
+                            crate::shared::experts::execution::waves::WaveStaging::pinned_bytes(ext)
+                        } else {
+                            0
+                        };
+                        Ok((dev, 0, stg + desc))
                     })?;
                     assert!(planned_ws.device_bytes >= ws.device_bytes,
                         "v4p tp{world} {unit}x{waves}/d{decode}: planned {} < worker {}", planned_ws.device_bytes, ws.device_bytes);
@@ -570,13 +573,30 @@ fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
                     let ws = spark_execution_workspace(&worker, |cap, _, staging_rows, ext| {
                         let caps = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(cap as usize)?;
                         let ms: Vec<_> = caps.iter().map(|&c| installed.iter().find(|m| m["capacity"] == c).cloned().unwrap()).collect();
-                        let arena = Exl3Workspace::plan_manifests(&ms, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?;
-                        let inputs = cap as usize * (geometry.hidden as usize + geometry.hidden as usize / 32 + geometry.topk as usize * 8);
+                        let layout = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests(
+                            &ms, true, Exl3Epilogue::Sum)?;
+                        let input_row = geometry.hidden as usize + geometry.hidden as usize / 32;
+                        let route_io = cap as usize * geometry.topk as usize * 8;
                         let stg = staging_rows as usize * geometry.topk as usize * 8;
-                        let (w_dev, w_pin) = spark_slots::exl3_segment_width(geometry, world)
-                            .and_then(|w| spark_slots::exl3_wave_bytes(geometry, w, ext))
-                            .unwrap_or((0, 0));
-                        Ok((arena + inputs, w_dev as usize, stg + w_pin as usize))
+                        let (dev, w_pin) = if let (Some(width), Some(seg_rows), Some(staged)) = (
+                            spark_slots::exl3_segment_width(geometry, world),
+                            ext.segment_rows(),
+                            ext.staged_rows(),
+                        ) {
+                            let seg = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
+                                geometry.hidden, width, geometry.topk, geometry.experts);
+                            let (seg_layout, seg_total) = seg.named_layout(seg_rows).context("ml4 segment layout")?;
+                            let combined = usize::try_from(layout.combined_with_segment(&seg_layout, seg_total)?)?
+                                + usize::try_from(cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES)?;
+                            let input_io = (staged.max(cap) as usize) * input_row;
+                            let tables = (seg_rows as usize) * (16 + 8 * geometry.topk as usize);
+                            let desc = crate::shared::experts::execution::waves::WaveStaging::pinned_bytes(ext);
+                            (combined + input_io + route_io + tables, desc)
+                        } else {
+                            let arena = usize::try_from(layout.bytes()?)?;
+                            (arena + cap as usize * input_row + route_io, 0)
+                        };
+                        Ok((dev, 0, stg + w_pin))
                     })?;
                     assert_eq!(planned_ws, ws, "ml4 tp{world} {unit}x{waves}/d{decode}: worker workspace mismatch");
                     ws
