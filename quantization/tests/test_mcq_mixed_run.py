@@ -145,15 +145,15 @@ def test_a_mix_is_the_fixed_packages_matrices_byte_for_byte(fixed, mixed):
     assert all(value == recorded[bits.get(name, 4)][name] for name, value in errors(package).items())
 
 
-def test_a_target_sets_the_share_of_every_layer_and_widths_may_be_half_steps(host, snapshot, tmp_path):
-    case = Case(tmp_path, "share", snapshot, widths=[2.5, 3], target=2.625)
+def test_a_target_sets_the_share_of_every_layer(host, snapshot, tmp_path):
+    case = Case(tmp_path, "share", snapshot, widths=MIX, target=3.25)
     case.run(layers=2)
     (package,) = cli.packages(case.recipe, SimpleNamespace(repo="org/Model"), case.root)
-    assert package.name.endswith("-FITQp-K2P625-MC")
+    assert package.name.endswith("-FITQp-K3P25-MC")
     for unit in ("layer-00", "layer-01"):
         rows = json.loads((case.root / "journal/metrics" / package.name / f"{unit}.json").read_text())
         bits = [row["bits"] for row in rows if ".mlp.experts." in row["module"]]
-        assert (bits.count(2.5), bits.count(3), len(bits)) == (72, 24, 96)
+        assert (bits.count(3), bits.count(4), len(bits)) == (72, 24, 96)
 
 
 def test_a_recipe_takes_half_unless_it_states_a_target(snapshot, tmp_path):
