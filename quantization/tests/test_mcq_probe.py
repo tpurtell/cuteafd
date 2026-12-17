@@ -105,27 +105,36 @@ def test_the_increment_is_held_to_the_bar_beside_a_much_larger_stream():
     assert not row["equal"] and row["increment_nmse"] > 0
 
 
-def test_reserved_memory_that_keeps_growing_is_refused(monkeypatch):
+def test_allocated_memory_that_keeps_growing_or_a_full_card_is_refused(monkeypatch):
     gib = 1 << 30
     fake = SimpleNamespace(empty_cache=lambda: None, reset_peak_memory_stats=lambda device: None,
-                           max_memory_allocated=lambda device: 5 * gib, max_memory_reserved=lambda device: 9 * gib)
+                           max_memory_allocated=lambda device: 5 * gib, max_memory_reserved=lambda device: int(96.9 * gib))
     monkeypatch.setattr(torch, "cuda", fake)
-    monkeypatch.setattr(probe.profiles, "_caps", {0: 10 * gib})
+    monkeypatch.setattr(probe.profiles, "_caps", {0: 100 * gib})
 
-    def step(samples, **options):
+    def step(allocated, reserved=None, **options):
         memory = probe._Memory(torch.device("cuda:0"))
-        values = iter(samples)
-        fake.memory_reserved = lambda device: int(next(values) * gib)
-        for _ in samples:
+        held, kept = iter(allocated), iter(reserved or allocated)
+        fake.memory_allocated = lambda device: int(next(held) * gib)
+        fake.memory_reserved = lambda device: int(next(kept) * gib)
+        for _ in allocated:
             memory.sample()
         return memory.close("layer-03, its step", **options)
-    assert step([4, 8, 8.1])["reserved_by_round"][-1] == int(8.1 * gib)
-    assert step([2, 6, 8, 8, 7, 8], per_round=2)["peak_allocated"] == 5 * gib
-    with pytest.raises(MemoryError, match=r"layer-03, its step: reserved GPU memory still grows in round 3: \['4.00'"):
-        step([4, 6, 8])
-    # Without a cap the growth is measured against the card.
-    monkeypatch.setattr(probe.profiles, "_caps", {})
-    fake.get_device_properties = lambda device: SimpleNamespace(total_memory=100 * gib)
-    assert step([4, 6, 8])["reserved_by_round"][-1] == 8 * gib
-    with pytest.raises(MemoryError, match="still grows in round 3"):
+    row = step([4, 8, 8.1])
+    assert row["allocated_by_round"][-1] == int(8.1 * gib) and not row["reserved_grew"]
+    # The allocator's cache may grow: noted, not refused.
+    row = step([4, 4, 4], [47, 47.2, 50.9])
+    assert row["reserved_grew"] and row["reserved_by_round"][-1] == int(50.9 * gib)
+    # Two workers: a sample beside another worker's group is no growth, a higher floor is.
+    assert step([2, 6, 2, 9], per_round=2)["peak_allocated"] == 5 * gib
+    with pytest.raises(MemoryError, match="still grows in round 2"):
+        step([2, 6, 5, 9], per_round=2)
+    with pytest.raises(MemoryError, match=r"layer-03, its step: allocated GPU memory still grows in round 3: \['4.00'"):
         step([4, 6, 8.1])
+    fake.max_memory_reserved = lambda device: int(97.1 * gib)
+    with pytest.raises(MemoryError, match="reserved GPU memory reached 97.10 of 100.00 GiB"):
+        step([4, 4, 4])
+    # Without a cap both are measured against the card.
+    monkeypatch.setattr(probe.profiles, "_caps", {})
+    fake.get_device_properties = lambda device: SimpleNamespace(total_memory=200 * gib)
+    assert step([4, 6, 8.1])["reserved_grew"] is False

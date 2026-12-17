@@ -18,7 +18,9 @@ expert groups on every worker (a group takes minutes on the larger families). Th
 that cannot fit is refused before anything is allocated.
 
 Refused: an arithmetic difference (after every kind has been probed, so one probe names them all), an allocation past the
-cap, and reserved memory that still grows by more than ``GROWTH`` of the cap (of the card without one) in the last round.
+cap, allocated memory that still grows by more than ``GROWTH`` of the cap (of the card without one) in the last round, and
+reserved memory that comes within ``MARGIN`` of it. Reserved memory that grows alone is noted in the receipt: the allocator
+holds on to blocks, and which ones varies from round to round.
 """
 from __future__ import annotations
 
@@ -41,6 +43,7 @@ RECEIPT = "probe.json"
 ROUNDS = 3
 EXPERT_ROUNDS = 2
 GROWTH = .02
+MARGIN = 3 << 30
 SEED = 853
 
 
@@ -84,7 +87,7 @@ def _compare(unit, inputs, ours, theirs, exact, bar):
 
 
 class _Memory:
-    """One step's peaks on the card (nothing on the host), and whether its reserved memory keeps growing."""
+    """One step's peaks on the card (nothing on the host), and whether its memory keeps growing."""
 
     def __init__(self, device):
         self.device, self.on, self.samples = device, device.type == "cuda", []
@@ -94,18 +97,27 @@ class _Memory:
 
     def sample(self):
         if self.on:
-            self.samples.append(torch.cuda.memory_reserved(self.device))
+            self.samples.append((torch.cuda.memory_allocated(self.device), torch.cuda.memory_reserved(self.device)))
 
     def close(self, what, per_round=1):
         if not self.on:
             return None
-        rounds = [max(self.samples[start:start + per_round]) for start in range(0, len(self.samples), per_round)]
-        row = dict(peak_allocated=torch.cuda.max_memory_allocated(self.device),
-                   peak_reserved=torch.cuda.max_memory_reserved(self.device), reserved_by_round=rounds)
+        rounds = [list(zip(*self.samples[start:start + per_round])) for start in range(0, len(self.samples), per_round)]
+        # A round's floor of allocated memory: at each sample the other workers hold a group of their own.
+        allocated, reserved = [min(held) for held, _ in rounds], [max(held) for _, held in rounds]
         limit = profiles.gpu_cap(self.device) or torch.cuda.get_device_properties(self.device).total_memory
-        if len(rounds) > 1 and rounds[-1] - max(rounds[:-1]) > GROWTH * limit:
-            raise MemoryError(f"{what}: reserved GPU memory still grows in round {len(rounds)}: "
-                              f"{[f'{value / 2**30:.2f}' for value in rounds]} GiB")
+
+        def grows(held):
+            return len(held) > 1 and held[-1] - max(held[:-1]) > GROWTH * limit
+        row = dict(peak_allocated=torch.cuda.max_memory_allocated(self.device),
+                   peak_reserved=torch.cuda.max_memory_reserved(self.device), allocated_by_round=allocated,
+                   reserved_by_round=reserved, reserved_grew=grows(reserved))
+        if grows(allocated):
+            raise MemoryError(f"{what}: allocated GPU memory still grows in round {len(rounds)}: "
+                              f"{[f'{value / 2**30:.2f}' for value in allocated]} GiB")
+        if row["peak_reserved"] > limit - MARGIN:
+            raise MemoryError(f"{what}: reserved GPU memory reached {row['peak_reserved'] / 2**30:.2f} of "
+                              f"{limit / 2**30:.2f} GiB")
         return row
 
 
