@@ -961,6 +961,10 @@ def _export_exl3(extra, output, compute=None):
                 options["route_block"] = block
             if (limit := package.swiglu_limit(geometry)) != 10.0:
                 options["swiglu_limit"] = limit
+            if (not ws and hasattr(package, "mul1_routed_decode_export")
+                    and package.mul1_routed_decode_export(
+                        geometry, role, codebook, bits, compact, rows, compute)):
+                options["mul1_routed_decode"] = True
             default_options = dict(options)
             if (schedule := package.default_decode_schedule(geometry, role, profile, rows, list(bits))) is not None:
                 default_options["decode_schedule"] = schedule

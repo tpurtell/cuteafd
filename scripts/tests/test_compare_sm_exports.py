@@ -2678,7 +2678,11 @@ def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_
     assert not (expected_opt_in & default_names)
 
     package = _fitq_package()
-    fake_caps = SimpleNamespace(require_routed_mul1=lambda: None, require_routed_mul1_k2p5=lambda: None)
+    fake_caps = SimpleNamespace(
+        require_routed_mul1=lambda: None,
+        require_routed_mul1_k2p5=lambda: None,
+        supports_routed_mul1_sm120_decode=lambda: True,
+    )
     monkeypatch.setattr(package, "_sparkinfer_capabilities_module", lambda: fake_caps)
 
     for job_name, compute in (
@@ -2719,6 +2723,11 @@ def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_
                 assert not opts.get("wire_input")
                 assert not opts.get("row_addresses")
                 assert opts.get("route_block", 8) == (64 if int8 or rows >= 1024 else 8)
+                assert not opts.get("mul1_routed_decode")
+        elif job_name == "exl3-v41_dspark-k34-mul1":
+            for _, construction in recorded:
+                _, _, rows, *_, opts = json.loads(construction)
+                assert bool(opts.get("mul1_routed_decode")) == (rows <= 128)
 
 
 
