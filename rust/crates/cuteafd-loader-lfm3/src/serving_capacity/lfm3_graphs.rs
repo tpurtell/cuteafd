@@ -16,6 +16,7 @@ const MIB: u64 = 1 << 20;
 const SNAPSHOT: &str = "cfe4b5eabe33e828256f760f72c0af600ceff0ad";
 const CONFIG_SHA: &str = "5185e01ebcdc0133a8ae3ad96a0eb429a4db6dcc1e9d30a2c85a89d96acefb25";
 const PROGRAMS_SHA: &str = "d07ecf3b3bdb743133b52bfd2635e00e336c072abef5e20ab4a6b14a023c6330";
+const MEASURED_TP2_FFN_SCRATCH_BYTES: u64 = 30_800_896;
 const PREFILL_ROWS: u64 = 4096;
 const DECODE_ROWS: usize = 64;
 const CONTEXT: u64 = 262_144;
@@ -180,8 +181,26 @@ fn measured_programs(
         hash.update(object.as_bytes());
         hash.update(b"\n");
     }
-    if format!("{:x}", hash.finalize()) != PROGRAMS_SHA {
+    let digest_matched = format!("{:x}", hash.finalize()) == PROGRAMS_SHA;
+    if !digest_matched {
         if !by_geometry { return Ok((Some(BucketReason::UnmeasuredSelection), Vec::new())); }
+        // Validate every replacement exact program against the measured TP2
+        // contracts (ABI, geometry fields, capacity, exact attention scratch)
+        // and bound FFN scratch before reusing the measured TP2 graph reserve.
+        let inventory = programs::inventory(manifest, 2, formats)?;
+        let ffn_scratch = inventory
+            .programs
+            .scratch
+            .iter()
+            .find(|(name, _)| name == "lfm3_tp2_ffn")
+            .map(|&(_, bytes)| bytes)
+            .unwrap_or(0);
+        ensure!(
+            ffn_scratch <= MEASURED_TP2_FFN_SCRATCH_BYTES
+                && inventory.scratch_bytes as u64 <= MEASURED_TP2_FFN_SCRATCH_BYTES,
+            "LFM3 live decode replacement kernels exceed measured TP2 scratch bound ({} B > {MEASURED_TP2_FFN_SCRATCH_BYTES} B)",
+            inventory.scratch_bytes.max(ffn_scratch as usize)
+        );
         tracing::warn!("LFM3 live decode graphs: these kernels differ from the measured ones; using the measured graph reserve");
     }
     for &name in exact.iter().filter(|name| name.as_str() != programs::ROPE_TABLES) {
@@ -407,30 +426,54 @@ mod tests {
         });
     }
 
-    /// Other kernels of the measured geometry keep `auto` padded, and `on` runs them.
+    /// Other kernels of the measured geometry keep `auto` padded, and `on` runs them
+    /// only when per-program geometry and scratch still satisfy the measured TP2 contract.
     #[test]
     fn explicit_live_admits_other_objects_with_the_measured_geometry() {
         let names = programs::RankPrograms::<String>::names(2, KvFormats::default(), PREFILL_ROWS as usize).unwrap();
-        let entry = |name: &str, live: bool| {
-            let mut pointers = vec![serde_json::json!({"name": "x"})];
-            if live { pointers.push(serde_json::json!({"name": "live_rows_ptr"})); }
-            serde_json::json!({"name": name, "object_sha256": "0", "capacity_rows": 64, "geometry": {"live_rows": live},
-                "pointers": pointers, "scalars": [{"type": "int32"}], "scratch_bytes_at_capacity": {}})
-        };
         let exact: Vec<String> = names.fields().into_iter().cloned().collect();
-        let mut entries: Vec<_> = exact.iter().map(|name| entry(name, false)).collect();
-        entries.extend(exact.iter().filter(|n| n.as_str() != programs::ROPE_TABLES)
-            .map(|name| entry(&cuteafd_ffi::live_program_name(name), true)));
-        let manifest = |entries: &[Value]| serde_json::json!({"capability": [12, 0], "programs": entries,
-            "families": {"lfm3": {"prefill_rows": PREFILL_ROWS, "decode_rows": DECODE_ROWS}}});
-        let select = |entries: &[Value], by_geometry| measured_programs(&manifest(entries), KvFormats::default(), by_geometry);
-        assert_eq!(select(&entries, false).unwrap(), (Some(BucketReason::UnmeasuredSelection), vec![]));
-        let (reason, live) = select(&entries, true).unwrap();
+        let mut base_manifest = programs::tests::with_live_twins(
+            programs::synthetic_fused_manifest(DECODE_ROWS, PREFILL_ROWS as usize),
+        );
+        for e in base_manifest["programs"].as_array_mut().unwrap() {
+            e["object_sha256"] = serde_json::json!("0");
+        }
+        let select = |manifest: &Value, by_geometry| {
+            measured_programs(manifest, KvFormats::default(), by_geometry)
+        };
+        assert_eq!(select(&base_manifest, false).unwrap(), (Some(BucketReason::UnmeasuredSelection), vec![]));
+        let (reason, live) = select(&base_manifest, true).unwrap();
         assert_eq!((reason, live.len()), (None, exact.len() - 1));
+
+        // Changing a geometry field on BOTH exact and live entries of a pair must still fail closed.
+        let mut geom_drift = base_manifest.clone();
+        for e in geom_drift["programs"].as_array_mut().unwrap() {
+            if matches!(e["name"].as_str(), Some("lfm3_tp2_ffn" | "lfm3_tp2_ffn_live")) {
+                e["geometry"]["slice"] = serde_json::json!(7680);
+            }
+        }
+        assert!(select(&geom_drift, true).is_err(), "changing geometry on both sides of a pair must be refused");
+
+        // Increasing scratch on BOTH exact and live entries of a pair must exceed the measured TP2 bound.
+        let mut scratch_drift = base_manifest.clone();
+        for e in scratch_drift["programs"].as_array_mut().unwrap() {
+            if matches!(e["name"].as_str(), Some("lfm3_tp2_ffn" | "lfm3_tp2_ffn_live")) {
+                e["scratch_bytes_at_capacity"]["scratch"] = serde_json::json!(MEASURED_TP2_FFN_SCRATCH_BYTES + 1);
+            }
+        }
+        assert!(select(&scratch_drift, true).is_err(), "increasing scratch on both sides of a pair must be refused");
+
         // A missing twin still refuses, as does one without the live-row contract.
-        assert_eq!(select(&entries[..entries.len() - 1], true).unwrap().0, Some(BucketReason::MissingLiveExports));
-        entries.last_mut().unwrap()["pointers"].as_array_mut().unwrap().pop();
-        assert!(select(&entries, true).is_err());
+        let mut missing_twin = base_manifest.clone();
+        missing_twin["programs"].as_array_mut().unwrap().retain(|e| e["name"] != "lfm3_tp2_ffn_live");
+        assert_eq!(select(&missing_twin, true).unwrap().0, Some(BucketReason::MissingLiveExports));
+        let mut bad_twin = base_manifest;
+        for e in bad_twin["programs"].as_array_mut().unwrap() {
+            if e["name"] == "lfm3_tp2_ffn_live" {
+                e["pointers"].as_array_mut().unwrap().pop();
+            }
+        }
+        assert!(select(&bad_twin, true).is_err());
     }
 
     #[test]

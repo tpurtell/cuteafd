@@ -319,6 +319,8 @@ pub struct Model {
     headers: Checkpoint,
     model: Inventory,
     max_context: u64,
+    #[cfg(test)]
+    expected_live_config_sha: Option<String>,
 }
 
 /// The header-checked publication the recipe prices: the official FP8 release, whose routed
@@ -622,7 +624,13 @@ impl Model {
             Publication::Exl3 => Inventory::mc(Qwen4MoeMc::from_checkpoint(&headers)?),
         };
         let max_context = headers.text_config()["max_position_embeddings"].as_u64().context("max context")?;
-        Ok(Self { headers, model, max_context })
+        Ok(Self {
+            headers,
+            model,
+            max_context,
+            #[cfg(test)]
+            expected_live_config_sha: None,
+        })
     }
 
     /// The routed-expert storage of this checkpoint.
@@ -766,7 +774,14 @@ impl Model {
         use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketReason;
         let config = fs::read(self.headers.snapshot.join("config.json")).context("live census checkpoint config")?;
         let parsed: serde_json::Value = serde_json::from_slice(&config)?;
-        Ok(if format!("{:x}", Sha256::digest(&config)) == "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f"
+        #[cfg(test)]
+        let expected_sha = self
+            .expected_live_config_sha
+            .as_deref()
+            .unwrap_or("fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f");
+        #[cfg(not(test))]
+        let expected_sha = "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f";
+        Ok(if format!("{:x}", Sha256::digest(&config)) == expected_sha
             && parsed == self.headers.config {
             BucketReason::Qualified
         } else { BucketReason::CheckpointMismatch })
@@ -4328,6 +4343,64 @@ pub mod tests {
         Ok(())
     }
 
+    #[test]
+    fn replacement_kernels_keep_auto_exact_and_admit_measured_reserve_on_explicit_on() -> Result<()> {
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
+        let (dir, expert, core, mut model) = fixture()?;
+        let core = core.with_live_and_bms_exports();
+        // Write the synthetic checkpoint's config.json to a snapshot dir and pin its digest
+        // so checkpoint matching succeeds while the synthetic kit's program digests differ from LIVE.
+        let snap = dir.path().join("snapshot");
+        fs::create_dir_all(&snap)?;
+        let cfg_bytes = serde_json::to_vec(&model.headers.config)?;
+        fs::write(snap.join("config.json"), &cfg_bytes)?;
+        model.headers.snapshot = snap;
+        model.expected_live_config_sha = Some(format!("{:x}", Sha256::digest(&cfg_bytes)));
+
+        let mut s = text(1, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
+        s.graphs = true;
+        s.context_pin = Some(8192);
+        s.pool_pin = Some(32_768);
+        s.sequences = 8;
+
+        // Digest mismatch on eligible geometry: strict predicate rejects Auto, geometry check qualifies On.
+        assert_eq!(model.measured_live_reason(&s, &expert, &core, false)?, BucketReason::UnmeasuredSelection);
+        assert_eq!(model.measured_live_reason(&s, &expert, &core, true)?, BucketReason::Qualified);
+
+        let mut auto_shape = s.clone();
+        assert_eq!(
+            model.resolve_live_core(&mut auto_shape, BucketsMode::Auto, true, true, false, &expert, &core)?,
+            BucketReason::UnmeasuredSelection
+        );
+        assert!(!auto_shape.live_core, "Auto must stay on exact graphs when kernel digests differ");
+
+        let mut on_shape = s.clone();
+        assert_eq!(
+            model.resolve_live_core(&mut on_shape, BucketsMode::On, true, true, false, &expert, &core)?,
+            BucketReason::Qualified
+        );
+        assert!(on_shape.live_core, "On must enable live_core on matching geometry despite digest mismatch");
+
+        let budgets = sampled_budgets(&on_shape);
+        let forecast = recipe(&model, &on_shape, forecast_budgets(&budgets), &expert, &core)?;
+        let adm_recipe = recipe(&model, &on_shape, budgets, &expert, &core)?;
+        let admitted = adm_recipe.admit()?;
+        for plan in [&admitted, &forecast.forecast()?] {
+            let owners: Vec<_> = plan.facts.allowances.iter().filter(|a| graph_reserve::is_source(&a.source)).collect();
+            assert_eq!(owners.len(), 1);
+            assert_eq!((&owners[0].source, owners[0].bytes), (&on_shape.graph_owner_source(0), 122 << 20));
+            assert_eq!(owners[0].lifetime, Lifetime { first: Phase::Warmup, last: Phase::Growth });
+        }
+        let reserves = adm_recipe.execution(&admitted)?.graph_reserves;
+        assert_eq!(reserves.len(), 1);
+        assert_eq!((reserves[0].base_bytes, reserves[0].growth_headroom), (114 << 20, Some(8 << 20)));
+
+        // Non-matching geometry still fails closed under explicit On.
+        let mut wrong_rows = Shape { decode_rows: 128, ..s };
+        assert!(model.resolve_live_core(&mut wrong_rows, BucketsMode::On, true, true, false, &expert, &core).is_err());
+        Ok(())
+    }
+
     /// Run against the packaged role and published checkpoint after the CPU-only native build.
     #[test]
     #[ignore = "requires a sealed SM120 live coordinator role and Qwen4-35B-A3B-FP8 checkpoint"]
@@ -4364,6 +4437,7 @@ pub mod tests {
                 }
                 use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
                 let measured = model.measured_live_owner(&s, &expert, &core, false)?;
+                let by_geometry = model.measured_live_owner(&s, &expert, &core, true)?;
                 for (mode, exact_packing, expected) in [
                     (BucketsMode::Auto, true, measured),
                     (BucketsMode::Auto, false, false), (BucketsMode::Off, true, false),
@@ -4376,12 +4450,15 @@ pub mod tests {
                     assert!(model.resolve_live_core(&mut shape, BucketsMode::On, true, false, false, &expert, &core).is_err());
                 }
                 let mut requested_on = s.clone();
-                assert_eq!(model.resolve_live_core(&mut requested_on, BucketsMode::On, true, true, false, &expert, &core).is_ok(),
-                    model.measured_live_owner(&s, &expert, &core, true)?);
+                assert_eq!(
+                    model.resolve_live_core(&mut requested_on, BucketsMode::On, true, true, false, &expert, &core).is_ok(),
+                    by_geometry
+                );
+                assert_eq!(requested_on.live_core, by_geometry);
                 let budgets = sampled_budgets(&s);
                 let forecast = QwenMoe::new(&model, &s, forecast_budgets(&budgets), &expert, &core, code.clone(), BlasHead::TensorLt)?;
                 let recipe = QwenMoe::new(&model, &s, budgets, &expert, &core, code, BlasHead::TensorLt)?;
-                if measured {
+                if by_geometry {
                     let admitted = recipe.admit()?;
                     for plan in [&admitted, &forecast.forecast()?] {
                         let owners: Vec<_> = plan.facts.allowances.iter().filter(|a| graph_reserve::is_source(&a.source)).collect();

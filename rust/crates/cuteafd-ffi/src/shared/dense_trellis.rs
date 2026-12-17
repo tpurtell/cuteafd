@@ -1851,6 +1851,58 @@ mod tests {
     }
 
     #[test]
+    fn core_route_binds_live_without_input_mix_live_while_local_requires_it() {
+        let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = fixture.load().unwrap();
+        let (k, n, rot) = (512usize, 256usize, 512usize);
+        let entry = |name: &str, cap: usize, pointers: &[&str], scalars: usize, scratch: serde_json::Value, mut geometry: serde_json::Value| {
+            let live = name.ends_with("_live");
+            if live { geometry["live_rows"] = json!(true); }
+            json!({"name": name, "capacity_rows": cap, "scratch_bytes_at_capacity": scratch, "geometry": geometry,
+                "pointers": pointers.iter().copied().chain(live.then_some("live_rows_ptr")).map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": vec![json!({"type": "int32"}); scalars]})
+        };
+        let input = |name: &str, mix: bool| {
+            let mut g = json!({"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096, "rotation": rot});
+            if mix { g["mix"] = json!(true); }
+            entry(name, 4096, if mix { INPUT_MIX } else { INPUT }, 2, json!({}), g)
+        };
+        let core = |name: &str, rows: usize| entry(name, rows, CORE, 3, json!({"partial": rows * n * 4}),
+            json!({"abi_version": 1, "input_features": k, "output_features": n, "bits": 6, "codebook": "fitq_q4k6", "sharded_side": 1,
+                "rotation_count": 1, "max_rows": rows, "split_k_blocks": 8, "splits": 1, "input_dtype": "bf16", "ctas_per_sm": 4}));
+        let output = |name: &str| entry(name, 4096, OUTPUT, 2, json!({}),
+            json!({"features": n, "output_dtype": "bf16", "max_rows": 4096}));
+        let policy = DenseTrellisPolicy { shape: "x".into(), input: k, output: n, side: 1, bits: 6,
+            codebook: "fitq_q4k6".into(), native: "core".into(), native_input: "in".into(), output_program: "out".into(),
+            fused_program: None, fused_f32_program: None, input_mix_program: Some("in_mix".into()),
+            a8_program: None, a8_input_program: None, rotation: rot };
+        // Plain live twins present, exact input_mix present, NO in_mix_live twin.
+        let entries = vec![
+            input("in", false), input("in_mix", true), core("core", 4096), output("out"),
+            input("in_live", false), core("core_live", 64), output("out_live"),
+        ];
+        fixture.register_programs(&library, &entries).unwrap();
+        let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
+
+        // Core route never launches RotateAndMix, so binding succeeds and keeps unfused_live.core bound.
+        let mut core_dispatch = DenseTrellisDispatch::load_base_only(&programs, policy.clone(), 128, TrellisDType::Bf16).unwrap();
+        let core_issues = core_dispatch.bind_live(&programs, TrellisRoute::Core, &[64], false);
+        assert!(core_issues.is_empty(), "Core route must bind without in_mix_live: {core_issues:?}");
+        assert!(core_dispatch.live_covers(TrellisRoute::Core, 64));
+        // Upgrading the same dispatch to Local still fails closed without in_mix_live while keeping Core bound.
+        let upgrade_issues = core_dispatch.bind_live(&programs, TrellisRoute::Local, &[64], false);
+        assert!(upgrade_issues.iter().any(|issue| issue.contains("input mix load failed")), "{upgrade_issues:?}");
+        assert!(core_dispatch.live_covers(TrellisRoute::Core, 64));
+        assert!(!core_dispatch.live_covers(TrellisRoute::Local, 64));
+
+        // Local route can launch RotateAndMix, so missing in_mix_live still fails closed and clears core.
+        let mut local_dispatch = DenseTrellisDispatch::load_base_only(&programs, policy, 128, TrellisDType::Bf16).unwrap();
+        let local_issues = local_dispatch.bind_live(&programs, TrellisRoute::Local, &[64], false);
+        assert!(local_issues.iter().any(|issue| issue.contains("input mix load failed")), "{local_issues:?}");
+        assert!(!local_dispatch.live_covers(TrellisRoute::Local, 64));
+    }
+
+    #[test]
     fn two_stripe_unfused_live_mixes_both_stripes_and_rejects_reuse() {
         let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
         let library = fixture.load().unwrap();
@@ -2695,7 +2747,9 @@ impl<'a> DenseTrellisDispatch<'a> {
             DenseTrellisGeometry{input:policy.input,output:policy.output,bits:policy.bits,side:policy.side,rows,
                 input_dtype:TrellisDType::Bf16,output_dtype},&policy.codebook)?;
         let mut dispatch=Self {native,input_mix:Self::bind_input_mix(programs,&policy)?,input_mix_live:None,policy,a8:None};
-        dispatch.bind_input_mix_live(programs)?;
+        if dispatch.policy.side == 1 {
+            dispatch.bind_input_mix_live(programs)?;
+        }
         Ok(dispatch)
     }
     /// Resolve only exact-row base programs without probing, validating, or loading optional
@@ -2799,6 +2853,10 @@ impl<'a> DenseTrellisDispatch<'a> {
                 if let Some(live) = &self.native.fused_live {
                     if let Some(max_b) = max_fused_bucket.filter(|&b| b > live.max_rows) {
                         issues.push(format!("{live_name} (capacity {} below required bucket {max_b})", live.max_rows));
+                    } else if route == TrellisRoute::Local {
+                        if let Err(err) = self.bind_input_mix_live(programs) {
+                            issues.push(format!("{live_name} (input mix load failed: {err:#})"));
+                        }
                     }
                 } else {
                     match programs.spec_optional(&live_name) {
@@ -2817,12 +2875,16 @@ impl<'a> DenseTrellisDispatch<'a> {
                                     issues.push(format!("{live_name} (capacity {live_max_rows} below required bucket {max_b})"));
                                 } else {
                                     match bind_fused_live(programs, &live_name, base, self.native.input.spec(), live_max_rows) {
-                                        Ok(live) => self.native.fused_live = Some(live),
+                                        Ok(live) => {
+                                            self.native.fused_live = Some(live);
+                                            if route == TrellisRoute::Local {
+                                                if let Err(err) = self.bind_input_mix_live(programs) {
+                                                    self.native.fused_live = None;
+                                                    issues.push(format!("{live_name} (input mix load failed: {err:#})"));
+                                                }
+                                            }
+                                        }
                                         Err(err) => issues.push(format!("{live_name} (load failed: {err:#})")),
-                                    }
-                                    if let Err(err) = self.bind_input_mix_live(programs) {
-                                        self.native.fused_live = None;
-                                        issues.push(format!("{live_name} (input mix load failed: {err:#})"));
                                     }
                                 }
                             }
@@ -2844,6 +2906,10 @@ impl<'a> DenseTrellisDispatch<'a> {
                         "{input_live_name} (capacity {} below required bucket {max_b})",
                         live.input.spec().capacity_rows
                     ));
+                } else if route == TrellisRoute::Local {
+                    if let Err(err) = self.bind_input_mix_live(programs) {
+                        issues.push(format!("{core_live_name} (input mix load failed: {err:#})"));
+                    }
                 }
             } else {
                 let in_spec = match programs.spec_optional(&input_live_name) {
@@ -2898,9 +2964,11 @@ impl<'a> DenseTrellisDispatch<'a> {
                                         core,
                                         max_rows: live_max_rows,
                                     });
-                                    if let Err(err) = self.bind_input_mix_live(programs) {
-                                        self.native.unfused_live.core = None;
-                                        issues.push(format!("{core_live_name} (input mix load failed: {err:#})"));
+                                    if route == TrellisRoute::Local {
+                                        if let Err(err) = self.bind_input_mix_live(programs) {
+                                            self.native.unfused_live.core = None;
+                                            issues.push(format!("{core_live_name} (input mix load failed: {err:#})"));
+                                        }
                                     }
                                 }
                                 (in_r, core_r) => {
@@ -3011,13 +3079,19 @@ impl<'a> DenseTrellisDispatch<'a> {
         if self.fused_route(route, rows) {
             return match route {
                 TrellisRoute::Core => self.native.can_fused_raw_live(rows),
-                TrellisRoute::Local => self.native.can_fused_local_live(rows),
+                TrellisRoute::Local => {
+                    let mix_ok = !self.native.fused_live.as_ref().is_some_and(|l| l.prerotated)
+                        || self.input_mix.is_none()
+                        || self.input_mix_live.is_some();
+                    self.native.can_fused_local_live(rows) && mix_ok
+                }
             };
         }
         let raw = route == TrellisRoute::Core;
         let output_ok = raw || self.native.unfused_live.output.as_ref()
             .is_some_and(|out| out.spec().capacity_rows as usize >= rows);
-        self.native.can_unfused_live(raw, rows, allow_striped) && output_ok
+        let mix_ok = raw || self.input_mix.is_none() || self.input_mix_live.is_some();
+        self.native.can_unfused_live(raw, rows, allow_striped) && output_ok && mix_ok
     }
     /// `*_live` programs a bucketed graph launching `route` at up to `rows` needs and lacks.
     pub fn missing_live(&self, route: TrellisRoute, rows: usize) -> Vec<String> {
@@ -3034,8 +3108,24 @@ impl<'a> DenseTrellisDispatch<'a> {
             return vec![format!("{}: K-split projections have no local route", p.native)];
         }
         if self.fused_route(route, rows) {
-            let fused = p.fused_program_for(self.native.geometry.output_dtype).unwrap_or(&p.native);
-            return vec![crate::live_program_name(fused)];
+            let mut names = Vec::new();
+            let covered = match route {
+                TrellisRoute::Core => self.native.can_fused_raw_live(rows),
+                TrellisRoute::Local => self.native.can_fused_local_live(rows),
+            };
+            if !covered {
+                let fused = p.fused_program_for(self.native.geometry.output_dtype).unwrap_or(&p.native);
+                names.push(crate::live_program_name(fused));
+            }
+            if route == TrellisRoute::Local
+                && self.native.fused_live.as_ref().is_some_and(|l| l.prerotated)
+                && self.input_mix_live.is_none()
+            {
+                if let Some(mix) = p.input_mix_program.as_deref() {
+                    names.push(crate::live_program_name(mix));
+                }
+            }
+            return names;
         }
         let mut names = Vec::new();
         if !self.native.can_unfused_live(route == TrellisRoute::Core, rows, allow_striped) {
@@ -3045,6 +3135,11 @@ impl<'a> DenseTrellisDispatch<'a> {
             && !self.native.unfused_live.output.as_ref().is_some_and(|o| o.spec().capacity_rows as usize >= rows)
         {
             names.push(crate::live_program_name(&p.output_program));
+        }
+        if route == TrellisRoute::Local && self.input_mix.is_some() && self.input_mix_live.is_none() {
+            if let Some(mix) = p.input_mix_program.as_deref() {
+                names.push(crate::live_program_name(mix));
+            }
         }
         names
     }
