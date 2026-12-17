@@ -635,7 +635,6 @@ fn refresh_remote_policy(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) ->
         // the running call (while letting already in-flight reads settle in poll),
         // advance past its remaining tokens, and open its gate immediately.
         let running_end_abs = plan.running_call_end_abs();
-        let mut gate_dirty = false;
         for piece in &mut plan.pieces {
             if piece.end > running_end_abs {
                 break;
@@ -644,19 +643,15 @@ fn refresh_remote_policy(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) ->
                 if !step.queue.is_empty() {
                     plan.skipped += step.queue.len() as u64;
                     step.queue.clear();
-                    gate_dirty = true;
                     changed = true;
                 }
                 if !step.started {
                     step.started = true;
-                    gate_dirty = true;
                     changed = true;
                 }
             }
         }
-        if gate_dirty {
-            advance_gate(plan);
-        }
+        advance_gate(plan);
         let from = (running_end_abs.saturating_sub(plan.start) as usize).min(plan.source.tokens());
         if plan.next < from {
             plan.source.rows(plan.next..from)?;
@@ -1117,6 +1112,7 @@ mod tests {
             spark_active: AtomicBool,
             refused_running: AtomicUsize,
             allowed_next: AtomicUsize,
+            next_gate: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
         }
         impl LookaheadTable for FlippingTable {
             fn cache(&self) -> &Arc<RowCache> { &self.cache }
@@ -1138,6 +1134,10 @@ mod tests {
                     self.spark_active.store(false, Ordering::Release);
                     self.refused_running.fetch_add(1, Ordering::SeqCst);
                     return Ok(None);
+                }
+                if let Some(rx) = self.next_gate.lock().unwrap().take() {
+                    rx.recv_timeout(std::time::Duration::from_secs(30))
+                        .expect("test did not release next call after verifying refusal gate");
                 }
                 self.allowed_next.fetch_add(1, Ordering::SeqCst);
                 self.start_read(rows, slots, pins, priority).map(Some)
@@ -1170,33 +1170,52 @@ mod tests {
 
         let stats = Arc::new(TableStats::default());
         let cache = RowCache::new(4, [4096, 256], Arc::clone(&stats))?;
+        let (next_tx, next_rx) = mpsc::channel();
         let table = Arc::new(FlippingTable {
             cache: Arc::clone(&cache),
             stats: Arc::clone(&stats),
             spark_active: AtomicBool::new(true),
             refused_running: AtomicUsize::new(0),
             allowed_next: AtomicUsize::new(0),
+            next_gate: std::sync::Mutex::new(Some(next_rx)),
         });
         let ahead = Lookahead::new("test-toctou-refusal", vec![Arc::clone(&table) as Arc<dyn LookaheadTable>], 1)?;
 
         let (tx, rx) = mpsc::channel();
         let source = GatedSource {
             tokens: 128,
-            caller: std::thread::current().id(),
+            caller: std::thread::ThreadId::from(std::thread::current().id()),
             gate: std::sync::Mutex::new(Some(rx)),
         };
         let handle = ahead.start(1, 0, Box::new(source), UnitPlan { ends: vec![64, 128], depth: 1, calls: vec![0, 1] });
         handle.running();
         tx.send(())?;
 
+        // 1. Assert refusal ITSELF opens the running-call gate to 64 BEFORE call 1 is allowed to submit.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while handle.last_table_gate().load(Ordering::Acquire) < 64
-            || stats.snapshot().lookahead_rows < 64
+        while table.refused_running.load(Ordering::SeqCst) == 0
+            || handle.last_table_gate().load(Ordering::Acquire) < 64
         {
             assert!(
                 std::time::Instant::now() < deadline,
-                "planner did not recover from submission-time refusal (refused={}, allowed={}, gate={}, rows={})",
+                "refusal alone did not open gate to 64 before next call submitted (refused={}, allowed={}, gate={})",
                 table.refused_running.load(Ordering::SeqCst),
+                table.allowed_next.load(Ordering::SeqCst),
+                handle.last_table_gate().load(Ordering::Acquire),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(table.allowed_next.load(Ordering::SeqCst), 0, "gate must open before next call submits");
+        assert_eq!(handle.last_table_gate().load(Ordering::Acquire), 64, "gate must sit at call 0 end before call 1");
+        assert_eq!(stats.snapshot().lookahead_rows, 0, "no rows landed before call 1 is released");
+
+        // 2. Release call 1 and wait for its 64 rows to land cleanly.
+        next_tx.send(())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while stats.snapshot().lookahead_rows < 64 || handle.last_table_gate().load(Ordering::Acquire) < 128 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "next call did not land after release (allowed={}, gate={}, rows={})",
                 table.allowed_next.load(Ordering::SeqCst),
                 handle.last_table_gate().load(Ordering::Acquire),
                 stats.snapshot().lookahead_rows,
