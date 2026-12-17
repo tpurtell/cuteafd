@@ -247,6 +247,15 @@ extern "C" size_t cuteafd_fp8_linear_workspace(int32_t rows, int32_t k, int32_t 
 extern "C" size_t cuteafd_fp8_w8a16_workspace(int32_t rows, int32_t k, int32_t n) {
   return cuteafd_fp8_linear_workspace(rows, k, n, 0);
 }
+extern "C" size_t cuteafd_packed_head_workspace(int32_t rows, int32_t k, int32_t n) {
+  if (rows <= 0 || n < 16 || k < 128 || n % 16 != 0 || k % 128 != 0) return 0;
+  const int tiles = n / 16, blocks = k / 128;
+  const int wanted = std::min(std::max((16 + tiles - 1) / tiles, 1), blocks);
+  const int per_split = (blocks + wanted - 1) / wanted;
+  const int splits = (blocks + per_split - 1) / per_split;
+  return fixture_align256(uint64_t(k) * 64 * 2)
+      + (splits > 1 ? fixture_align256(uint64_t(splits) * std::min(rows, 64) * n * 4) : 0);
+}
 static uint64_t fixture_draft_attention(int sequences, int kv_heads, int max_keys, int dim) {
   const int partitions = std::min((max_keys + 31) / 32, (2 + kv_heads * 2 - 1) / (kv_heads * 2));
   const int scalar = (std::min(max_keys, 1040) + 127) / 128 * (dim == 64 ? 32 : 16);

@@ -145,6 +145,13 @@ pub struct Pass<'a, R> {
     l2_solo: bool,
 }
 
+/// Returned when a target-head operation (execution, graph capture, sampling, or
+/// logit readback) is invoked on a pass that owns no target head (prefill slots
+/// `1..`, which only run encoder units).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("target pass holds no target head (only prefill slot 0 and decode lanes allocate one)")]
+pub struct MissingTargetHead;
+
 pub type TargetPass<'w, 'a> = Pass<'a, SingleResources<'w, 'a>>;
 
 pub struct SingleResources<'w, 'a> {
@@ -154,7 +161,7 @@ pub struct SingleResources<'w, 'a> {
     execution: BackboneExecution<'w, 'a>,
     upload: EngramDeviceRows<'a>,
     gates: [EngramGate<'w, 'a>; 2],
-    head: TargetHeadWave<'w, 'a>,
+    head: Option<TargetHeadWave<'w, 'a>>,
     taps: TargetTapWave<'a>,
     engram_timeout: Duration,
 }
@@ -212,8 +219,16 @@ impl<'a, R> Pass<'a, R> {
     pub fn set_l2_prefetch(&mut self, on: bool) { self.l2_solo = on; }
 }
 impl<'w, 'a> TargetPass<'w, 'a> {
+    pub fn has_head(&self) -> bool { self.resources.head.is_some() }
+    fn head(&self) -> Result<&TargetHeadWave<'w, 'a>> {
+        self.resources.head.as_ref().ok_or_else(|| MissingTargetHead.into())
+    }
+    fn head_mut(&mut self) -> Result<&mut TargetHeadWave<'w, 'a>> {
+        self.resources.head.as_mut().ok_or_else(|| MissingTargetHead.into())
+    }
     pub fn capture_startup_prefill(&mut self, bank: &crate::families::deepseek_v41::v41_backbone_cache::BackboneCache<'a>, local: &[bool; 40]) -> Result<()> {
         ensure!(self.state == State::Idle, "startup prefill requires idle target pass");
+        let _ = self.resources.head.as_ref().ok_or(MissingTargetHead)?;
         self.select_window(crate::shared::memory::row_window::RowWindow::NONE)?;
         let resources = &mut self.resources;
         let rows = resources.lane.startup_prefill_rows();
@@ -221,16 +236,18 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         resources.index.capture_startup(&rows, |layer, row| resources.execution.startup_source(bank, layer, row))?;
         resources.lane.capture_startup_prefill(local)?;
         for gate in &mut resources.gates { gate.capture_startup(&rows)?; }
-        resources.head.capture_startup(&crate::families::deepseek_v41::graph_policy::PREFILL_HEAD_PREWARM_ROWS)
+        let head = resources.head.as_mut().ok_or(MissingTargetHead)?;
+        head.capture_startup(&crate::families::deepseek_v41::graph_policy::PREFILL_HEAD_PREWARM_ROWS)
     }
     pub fn capture_startup(&mut self, bank: &crate::families::deepseek_v41::v41_backbone_cache::BackboneCache<'a>, local: &[bool; 40]) -> Result<()> {
         ensure!(self.state == State::Idle, "startup graph capture requires idle target pass");
+        self.head()?;
         use crate::families::deepseek_v41::graph_policy;
         let plan = graph_policy::decode_prewarm(graph_policy::traced_decode_rows(0));
         self.capture_startup_rows(bank, local, &plan.traced)?;
         let device = self.resources.lane.startup_device();
         graph_policy::warm_extension(&[device], &plan, |rows| self.capture_startup_rows(bank, local, rows))?;
-        let library = self.resources.head.library();
+        let library = self.resources.upload.library();
         unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
             crate::shared::decode_graph::device::observe_completed(library, |f| self.visit_graph_banks(f)) }
     }
@@ -244,7 +261,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         let selections = resources.index.startup_selections();
         resources.lane.capture_startup(resources.execution.startup_sinks(), &selections, true, local, rows)?;
         for gate in &mut resources.gates { gate.capture_startup(rows)?; }
-        resources.head.capture_startup(rows)
+        resources.head.as_mut().ok_or(MissingTargetHead)?.capture_startup(rows)
     }
 
     pub fn visit_graph_banks(&mut self, f: &mut dyn FnMut(i32, &'static str, bool, &mut dyn crate::shared::decode_graph::CacheAttached) -> Result<()>) -> Result<()> {
@@ -252,7 +269,10 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         self.resources.index.visit_graph_banks(f)?;
         self.resources.execution.visit_graph_banks(f)?;
         for gate in &mut self.resources.gates { gate.visit_graph_banks(f)?; }
-        self.resources.head.visit_graph_banks(f)
+        if let Some(head) = &mut self.resources.head {
+            head.visit_graph_banks(f)?;
+        }
+        Ok(())
     }
     pub fn bind_execution_plan(&self, placement: &cuteafd_loader_placement::placement::Placement) -> Result<()> {
         let plan = cuteafd_loader_placement::placement::LayerExecutionPlan::new(placement,
@@ -294,7 +314,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         execution: BackboneExecution<'w, 'a>,
         upload: EngramDeviceRows<'a>,
         gates: [EngramGate<'w, 'a>; 2],
-        head: TargetHeadWave<'w, 'a>,
+        head: Option<TargetHeadWave<'w, 'a>>,
         taps: TargetTapWave<'a>,
         engram_timeout: Duration,
     ) -> Result<Self> {
@@ -361,20 +381,22 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         placement: u64,
         selected: &[usize],
     ) -> Result<TargetLogits<'_>> {
+        self.head()?;
         self.set_step(Step::Prefill);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "ordinary target execute requires full phase");
         unsafe { self.execute_phase(requests, batch, transport, placement, selected, None, None, HeadTerminal::Regular).await?; }
-        self.resources.head.output()
+        self.head()?.output()
     }
     /// Full-logit decode uses the same fixed attention as device-scored verification.
     /// # Safety
     /// Same ownership and lifetime contract as `execute`.
     pub async unsafe fn execute_decode(&mut self, requests: &Requests<'a>, batch: &mut RequestBatch,
         transport: &mut NativeTp4Wave<'a>, placement: u64, selected: &[usize]) -> Result<TargetLogits<'_>> {
+        self.head()?;
         self.set_step(Step::Decode);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "decode target execute requires full phase");
         unsafe { self.execute_phase(requests, batch, transport, placement, selected, None, None, HeadTerminal::Regular).await?; }
-        self.resources.head.output()
+        self.head()?.output()
     }
     /// Execute one full verification while allowing unrelated request commits
     /// during remote waits. The caller owns disjoint leases and drains queued
@@ -383,25 +405,28 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         requests: &std::cell::RefCell<&mut Requests<'a>>, batch: &mut RequestBatch,
         transport: &mut NativeTp4Wave<'a>, placement: u64, selected: &[usize],
     ) -> Result<TargetLogits<'_>> {
+        self.head()?;
         self.set_step(Step::Decode);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "shared target execute requires full phase");
         unsafe { self.execute_phase(requests, batch, transport, placement, selected, None, None, HeadTerminal::Regular).await?; }
-        self.resources.head.output()
+        self.head()?.output()
     }
     pub async unsafe fn execute_greedy(&mut self, requests: &Requests<'a>, batch: &mut RequestBatch,
         transport: &mut NativeTp4Wave<'a>, placement: u64, selected: &[usize]) -> Result<Vec<(u32, f32)>> {
+        self.head()?;
         self.set_step(Step::Decode);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "greedy target execute requires full phase");
         unsafe { self.execute_phase(requests, batch, transport, placement, selected, None, None, HeadTerminal::Greedy).await?; }
-        self.resources.head.greedy_output()
+        self.head_mut()?.greedy_output()
     }
     pub async unsafe fn execute_shared_greedy(&mut self,
         requests: &std::cell::RefCell<&mut Requests<'a>>, batch: &mut RequestBatch,
         transport: &mut NativeTp4Wave<'a>, placement: u64, selected: &[usize]) -> Result<Vec<(u32, f32)>> {
+        self.head()?;
         self.set_step(Step::Decode);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "shared greedy target execute requires full phase");
         unsafe { self.execute_phase(requests, batch, transport, placement, selected, None, None, HeadTerminal::Greedy).await?; }
-        self.resources.head.greedy_output()
+        self.head_mut()?.greedy_output()
     }
     /// Run one verification pass and select every row on the device with the
     /// v4.1 target-sampler. The caller names the per-row parameters and, for
@@ -411,6 +436,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         batch: &mut RequestBatch, transport: &mut NativeTp4Wave<'a>, placement: u64,
         selected: &[usize], sampling: &[TargetSamplingRowRequest], masks: Option<&[u32]>,
         mask_words: usize, ordered_rows: bool) -> Result<()> {
+        self.head()?;
         self.set_step(Step::Decode);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "sampled target execute requires full phase");
         let terminal = HeadTerminal::Sampled { requests: sampling, masks, mask_words, ordered_rows };
@@ -425,6 +451,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         sampling: &[TargetSamplingRowRequest], masks: Option<&[u32]>, mask_words: usize,
         ordered_rows: bool,
     ) -> Result<()> {
+        self.head()?;
         self.set_step(Step::Decode);
         ensure!(batch.cache()?.stage() == CacheStage::Full, "shared sampled target execute requires full phase");
         let terminal = HeadTerminal::Sampled { requests: sampling, masks, mask_words, ordered_rows };
@@ -439,7 +466,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
     /// Download full logits for a subset of the sampled rows, in the same order.
     pub async fn download_sampled_rows(&mut self, rows: &SampledTargetRows,
         selection: &[usize]) -> Result<Vec<u8>> {
-        self.resources.head.download_sampled_rows(rows, selection).await
+        self.head_mut()?.download_sampled_rows(rows, selection).await
     }
     pub async unsafe fn execute_encoder(&mut self, requests: &Requests<'a>, batch: &mut RequestBatch,
         transport: &mut NativeTp4Wave<'a>, placement: u64, suffix: &mut EncoderSuffix<'a>) -> Result<()> {
@@ -483,6 +510,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         selected: &[usize],
         encoder: &BlockOutput<'_>,
     ) -> Result<TargetLogits<'_>> {
+        self.head()?;
         self.set_step(Step::Prefill);
         ensure!(
             batch.cache()?.stage() == CacheStage::Replay,
@@ -501,7 +529,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
             )
             .await?;
         }
-        self.resources.head.output()
+        self.head()?.output()
     }
     async unsafe fn execute_phase(&mut self, requests: &impl RequestAccess<'a>, batch: &mut RequestBatch,
         transport: &mut NativeTp4Wave<'a>, placement: u64, selected: &[usize],
@@ -530,7 +558,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
             if result.is_ok() { self.resources.lane.drain_route_ring()?; }
             let measured = unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
                 crate::shared::decode_graph::device::observe_completed(
-                self.resources.head.library(), |f| self.visit_graph_banks(f)) };
+                self.resources.upload.library(), |f| self.visit_graph_banks(f)) };
             return result.and(measured);
         };
         let result = crate::shared::memory::chain::watchdog(unsafe { handle.scope(self.execute_phase_inner(
@@ -555,7 +583,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         }
         let measured = unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
             crate::shared::decode_graph::device::observe_completed(
-            self.resources.head.library(), |f| self.visit_graph_banks(f)) };
+            self.resources.upload.library(), |f| self.visit_graph_banks(f)) };
         result.and(measured)
     }
     async unsafe fn execute_phase_inner(&mut self, requests: &impl RequestAccess<'a>, batch: &mut RequestBatch,
@@ -568,9 +596,14 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         let stage = batch.cache()?.stage();
         let activation_trace = activation_trace_directory(&batch.cache()?.positions(),
             || format!("batch{id}-{stage:?}-{rows}rows"))?;
+        let head_capacity = if stage.is_encoder() && selected.is_empty() {
+            0
+        } else {
+            self.head()?.capacity()
+        };
         ensure!(
             (stage.is_encoder() || !selected.is_empty())
-                && selected.len() <= self.resources.head.capacity()
+                && selected.len() <= head_capacity
                 && selected.iter().all(|&i| i < rows)
                 && selected
                     .iter()
@@ -710,20 +743,21 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         } else {
             self.resources.taps.output(guard.batch.cache()?)?;
             let output = self.resources.lane.output()?;
+            let head = self.resources.head.as_mut().ok_or(MissingTargetHead)?;
             match terminal {
                 HeadTerminal::Greedy => {
-                    unsafe { self.resources.head.execute_block_greedy(&output, selected, requests.cooperative_completion()).await?; }
+                    unsafe { head.execute_block_greedy(&output, selected, requests.cooperative_completion()).await?; }
                 }
                 HeadTerminal::Regular => {
                     if requests.cooperative_completion() {
-                        unsafe { self.resources.head.execute_block_cooperative(&output, selected).await?; }
+                        unsafe { head.execute_block_cooperative(&output, selected).await?; }
                     } else {
-                        unsafe { self.resources.head.execute_block(&output, selected)?; }
+                        unsafe { head.execute_block(&output, selected)?; }
                     }
                 }
                 HeadTerminal::Sampled { requests: rows, masks, mask_words, ordered_rows } => {
                     let sampled = unsafe {
-                        self.resources.head
+                        head
                             .execute_block_sampled(&output, selected, rows, masks, mask_words,
                                 ordered_rows, requests.cooperative_completion())
                             .await?
@@ -737,12 +771,14 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         Ok(())
     }
     pub fn output(&self, batch: &RequestBatch) -> Result<TargetLogits<'_>> {
+        let head = self.head()?;
         self.state.ready(batch.cache()?.identity())?;
-        self.resources.head.output()
+        head.output()
     }
     pub async fn download_logits(&mut self, batch: &RequestBatch, rows: &[usize]) -> Result<Vec<u8>> {
+        self.head()?;
         self.state.ready(batch.cache()?.identity())?;
-        self.resources.head.download_rows(rows).await
+        self.head_mut()?.download_rows(rows).await
     }
     pub fn taps(&self, batch: &RequestBatch) -> Result<TargetTaps<'_>> {
         self.state.ready(batch.cache()?.identity())?;

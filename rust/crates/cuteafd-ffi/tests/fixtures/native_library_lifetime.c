@@ -339,6 +339,9 @@ int cuteafd_vocabulary_head_launch_width(void *opaque, const uint16_t *input,
     output[0] = (float)input[0];
     return 0;
 }
+int cuteafd_v41_vocabulary_head_create(void *workspace, uint64_t bytes, int mode, void **out) {
+    return cuteafd_vocabulary_head_create_vocab(workspace, bytes, 5120, 128, 129280, mode, out);
+}
 int cuteafd_v41_vocabulary_shard_create(void *workspace, uint64_t bytes, int vocab, int mode, void **out) {
     return cuteafd_vocabulary_head_create_vocab(workspace, bytes, 5120, 128, vocab, mode, out);
 }
@@ -1972,4 +1975,68 @@ int cuteafd_rdma_rc_endpoint_quiesce(void *handle) {
     if (++stops == fail_stop) return 1;
     endpoint->stopped = 1;
     return 0;
+}
+
+/* Minimal V4.1 FP8 plan stubs for CPU-only TargetPass construction tests
+ * (intentionally no *_live symbols so bucketed-decode probes remain non-vacuous). */
+struct fixture_v41_fp8_info {
+    uint32_t abi_version, capacity_rows, input_dim, output_dim;
+    uint64_t scratch_bytes, values_offset, row_scales_offset, mma_scales_offset, packed_weight_scale_bytes;
+};
+struct fixture_v41_reduction_info {
+    uint32_t abi_version, capacity_rows, expected_rows, split_slices, all_rows;
+};
+static int fixture_v41_fp8_handle;
+int cuteafd_v41_fp8_matrix_info(int capacity, int k, int n, struct fixture_v41_fp8_info *out) {
+    if (!out || capacity <= 0 || k <= 0 || n <= 0) return 1;
+    uint64_t groups = (k == 32768 && n == 8192) ? 8ull : 1ull;
+    out->abi_version = 1;
+    out->capacity_rows = (uint32_t)capacity;
+    out->input_dim = (uint32_t)k;
+    out->output_dim = (uint32_t)n;
+    out->scratch_bytes = 256;
+    out->values_offset = 0;
+    out->row_scales_offset = 64;
+    out->mma_scales_offset = 128;
+    out->packed_weight_scale_bytes = (uint64_t)k * (uint64_t)n / groups / 32ull;
+    return 0;
+}
+int cuteafd_v41_fp8_decode_matrix_info(int capacity, int k, int n, struct fixture_v41_fp8_info *out) {
+    return cuteafd_v41_fp8_matrix_info(capacity, k, n, out);
+}
+int cuteafd_v41_fp8_matrix_reduction_info(int capacity, int k, int n, struct fixture_v41_reduction_info *out) {
+    (void)k; (void)n;
+    if (!out || capacity <= 0) return 1;
+    out->abi_version = 1;
+    out->capacity_rows = (uint32_t)capacity;
+    out->expected_rows = (capacity <= 80) ? 16u : (uint32_t)capacity;
+    out->split_slices = 1;
+    out->all_rows = (capacity <= 80) ? 1u : 0u;
+    return 0;
+}
+int cuteafd_v41_fp8_decode_matrix_reduction_info(int capacity, int k, int n, struct fixture_v41_reduction_info *out) {
+    return cuteafd_v41_fp8_matrix_reduction_info(capacity, k, n, out);
+}
+int cuteafd_v41_fp8_matrix_initialize(int capacity, int k, int n, void **out) {
+    (void)capacity; (void)k; (void)n;
+    if (!out) return 1;
+    *out = &fixture_v41_fp8_handle;
+    return 0;
+}
+int cuteafd_v41_fp8_decode_matrix_initialize(int capacity, int k, int n, void **out) {
+    return cuteafd_v41_fp8_matrix_initialize(capacity, k, n, out);
+}
+int cuteafd_v41_fp8_initialize_scratch(void *handle, void *scratch, uint64_t bytes, float *alpha, void *stream) {
+    (void)handle; (void)scratch; (void)bytes; (void)alpha; (void)stream;
+    return 0;
+}
+int cuteafd_v41_fp8_matrix_pack_scales(const uint8_t *src, uint8_t *dst, int k, int n, void *stream) {
+    (void)src; (void)dst; (void)k; (void)n; (void)stream;
+    return 0;
+}
+int cuteafd_v41_fp8_launch_rope(void *handle, const uint16_t *src, const float *freq, const uint8_t *w,
+        const uint8_t *scales, void *scratch, uint64_t bytes, const float *alpha, uint16_t *out, int rows, void *stream) {
+    (void)handle; (void)src; (void)freq; (void)w; (void)scales;
+    (void)scratch; (void)bytes; (void)alpha; (void)out; (void)rows; (void)stream;
+    return 98;
 }

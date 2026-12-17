@@ -74,22 +74,26 @@ impl<'a> TargetHeadWeights<'a> {
             )?,
         })
     }
-    pub fn wave<'w>(
-        &'w self,
-        head: &'w VocabularyHead<'a>,
-        capacity: usize,
-        budget: usize,
-    ) -> Result<TargetHeadWave<'w, 'a>> {
-        self.slot_wave(head, capacity, budget, 0)
-    }
-    /// The head of prefill slot `slot`. Encoder units end before it and only slot 0 runs anything else, so the other
-    /// slots' heads hold no scratch for EXL3 weights (`fp8_scratch`).
+    /// The head of prefill slot `slot`. Only slot 0 runs a target head (replay,
+    /// continuation, scoring, cold steps, and startup capture); slots `1..` only
+    /// run encoder units and allocate no head buffers, host staging, or streams.
     pub fn slot_wave<'w>(
         &'w self,
         head: &'w VocabularyHead<'a>,
         capacity: usize,
         budget: usize,
         slot: usize,
+    ) -> Result<Option<TargetHeadWave<'w, 'a>>> {
+        if slot != 0 {
+            return Ok(None);
+        }
+        self.wave(head, capacity, budget).map(Some)
+    }
+    pub fn wave<'w>(
+        &'w self,
+        head: &'w VocabularyHead<'a>,
+        capacity: usize,
+        budget: usize,
     ) -> Result<TargetHeadWave<'w, 'a>> {
         ensure!(
             TargetHeadWave::device_bytes(capacity)? <= budget,
@@ -98,7 +102,7 @@ impl<'a> TargetHeadWeights<'a> {
         let workspace =
             DeviceAllocation::new(self.library, V41VocabularyProjection::WORKSPACE_BYTES, Tag::workspace("v41/blas/target-head"))?;
         let native = crate::families::deepseek_v41::v41_tensors::fp8_scratch(self.library, head.copy(), capacity,
-            crate::families::deepseek_v41::v41_tensors::Fp8Head::All, slot == 0)?;
+            crate::families::deepseek_v41::v41_tensors::Fp8Head::All)?;
         let projection = if native.is_some() { None } else {
             Some(unsafe { self.library.v41_vocabulary_head(workspace.buffer,
                 crate::shared::target_head::TargetHead::configured().native_mode())? })

@@ -384,7 +384,26 @@ pub struct VocabularyHead<'library> {
 /// after packing; `draft` retains BF16 for target projections.
 pub use cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::Fp8Head;
 static HEAD_MODE: std::sync::OnceLock<Fp8Head> = std::sync::OnceLock::new();
+#[cfg(test)]
+thread_local!(static HEAD_MODE_FOR_TEST: std::cell::Cell<Option<Fp8Head>> = const { std::cell::Cell::new(None) });
+#[cfg(test)]
+#[must_use = "the head mode restores when the guard drops"]
+pub struct HeadModeForTest(Option<Fp8Head>);
+#[cfg(test)]
+pub fn head_mode_for_test(mode: Fp8Head) -> HeadModeForTest {
+    HeadModeForTest(HEAD_MODE_FOR_TEST.with(|slot| slot.replace(Some(mode))))
+}
+#[cfg(test)]
+impl Drop for HeadModeForTest {
+    fn drop(&mut self) {
+        HEAD_MODE_FOR_TEST.with(|slot| slot.set(self.0));
+    }
+}
 pub fn fp8_head() -> Fp8Head {
+    #[cfg(test)]
+    if let Some(mode) = HEAD_MODE_FOR_TEST.with(std::cell::Cell::get) {
+        return mode;
+    }
     *HEAD_MODE.get_or_init(|| publish_head(Fp8Head::configured()))
 }
 
@@ -437,8 +456,7 @@ enum HeadScratchKind<'a> {
         /// The dSpark drafter's site: a packed head is read through its coarse plane.
         coarse: bool,
     },
-    /// None for a head that never runs.
-    Trellis(Option<CoreMatrix<'a>>),
+    Trellis(CoreMatrix<'a>),
 }
 
 /// GEMV scratch of a head copy at one projection site.
@@ -517,7 +535,6 @@ pub unsafe fn project_vocabulary(library: &NativeLibrary, projection: Option<&cu
             head.apply(library, input.ptr, logits.ptr, true, rows, *coarse, allocation.buffer, stream)
         },
         (HeadCopy::Trellis(weights, _), HeadScratchKind::Trellis(matrix)) => {
-            let matrix = matrix.as_ref().context("only prefill slot 0 runs its EXL3 head; the others hold no scratch for it")?;
             matrix.begin(stream);
             unsafe { matrix.launch(rows, input, weights, logits, stream) }
         }
@@ -556,21 +573,17 @@ fn copy_site(mode: Fp8Head, site: Fp8Head) -> Option<bool> {
 }
 
 /// GEMV scratch for `rows` rows of a head copy, when `site` uses one (see [`copy_site`]). An EXL3 head always decodes,
-/// so a prompt's first token comes from the programs of all the others. One that never `runs` gets no memory, and
-/// launching it is an error.
+/// so a prompt's first token comes from the programs of all the others.
 pub fn fp8_scratch<'a>(library: &'a NativeLibrary, copy: Option<HeadCopy<'_, 'a>>,
-    rows: usize, site: Fp8Head, runs: bool) -> Result<Option<HeadScratch<'a>>> {
+    rows: usize, site: Fp8Head) -> Result<Option<HeadScratch<'a>>> {
     if let Some(HeadCopy::Trellis(weights, programs)) = copy {
         let tag = if site == Fp8Head::Draft {
             Tag::drafter_workspace("v41/draft-head-projection")
         } else {
             Tag::workspace("v41/target-head-projection")
         };
-        let matrix = runs.then(|| {
-            let shared = CoreScratch::new(library, &[matrix("head", weights)?], owner_rows(rows, Step::Decode), tag)?;
-            CoreMatrix::new(programs, "head", weights, &shared)
-        }).transpose()?;
-        return Ok(Some(HeadScratch { kind: HeadScratchKind::Trellis(matrix) }));
+        let shared = CoreScratch::new(library, &[matrix("head", weights)?], owner_rows(rows, Step::Decode), tag)?;
+        return Ok(Some(HeadScratch { kind: HeadScratchKind::Trellis(CoreMatrix::new(programs, "head", weights, &shared)?) }));
     }
     let (Some(copy), Some(coarse)) = (copy, copy_site(fp8_head(), site)) else { return Ok(None) };
     let (n, k) = copy.shape();

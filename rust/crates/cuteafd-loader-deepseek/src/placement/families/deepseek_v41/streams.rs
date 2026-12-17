@@ -67,8 +67,9 @@ impl ServingStreams {
             let storage = 1 + 7 + 2 + 1 + 2;
             // A decode lane adds windows 2, a compressor per source 4, window batch, Engram rows 3, head 2, chain.
             let decode = storage + 2 + 4 + 1 + 3 + 2 + 1;
-            // The slots share windows 2, one compressor and the Engram planes; each has its batch, Engram 2, head 2, chain.
-            let (shared, slot) = (storage + 2 + 1 + 1, 1 + 2 + 2 + 1);
+            // The slots share windows 2, one compressor and the Engram planes; only slot 0 owns a head (2 streams);
+            // each slot has its batch, Engram 2, chain.
+            let (shared, slot) = (storage + 2 + 1 + 1 + 2 * u64::from(slots > 0), 1 + 2 + 1);
             // Each lane's and slot's expert transport, with a local expert wave on it.
             let transports = (lanes + slots) * (1 + u64::from(solved.local));
             // Three windows of 3; main context, chain and terminal per lane.
@@ -77,10 +78,11 @@ impl ServingStreams {
         }
         // Backbone 6 (shared experts run as TP2) and index 2 on both. GPU 0: embedding, Engram gates 2. GPU 1: taps.
         let storage = [6 + 2 + 1 + 2, 6 + 2 + 1];
-        // Windows 2 and the compressors (3 and 1); peer hop and chain; Engram rows 3 and the suffix; head 2 and 7.
+        // Windows 2 and the compressors (3 and 1); peer hop and chain; Engram rows 3 and the suffix; head 2 and 7
+        // (for prefill slots, only slot 0 owns a target head; slots 1.. only run encoder units).
         let decode = [storage[0] + 2 + 3 + 2 + 4 + 2, storage[1] + 2 + 1 + 2 + 7];
-        let shared = [storage[0] + 2 + 1 + 1, storage[1] + 2 + 1];
-        let slot = [2 + 2 + 1 + 2, 2 + 7];
+        let shared = [storage[0] + 2 + 1 + 1 + 2 * u64::from(slots > 0), storage[1] + 2 + 1 + 7 * u64::from(slots > 0)];
+        let slot = [2 + 2 + 1, 2];
         // One TP2 expert set per decode lane and one for the slots: execution, shared, routed, reduce, transfer.
         let tp2 = 5 * (lanes + 1);
         // GPU 1: windows 9, per lane main context, chain, terminal and head 2. GPU 0 per lane: head, and three peers
@@ -129,16 +131,17 @@ mod tests {
         ServingStreams { gpus: 2, decode_lanes: 2, draft_lanes: 2, draft_pair: true, host_cache: false, ..exl3_min() }
     }
 
-    /// `stream_census` of starts on 2026-12-15 and 12-16 (#899).
+    /// `stream_census` of starts on 2026-12-15 and 12-16 (#899), minus the idle heads on prefill slots 1.. (#911):
+    /// 2 streams/slot on 1 GPU (-4 for 3 slots) and [2, 7] streams/slot on 2 GPUs (-4 / -14 for 3 slots).
     #[test]
     fn counts_match_the_census_of_real_starts() {
         let total = |streams: ServingStreams, solved| streams.live(solved).iter().sum::<u64>();
-        assert_eq!(total(exl3_min(), ALL_REMOTE), 73);
-        assert_eq!(total(ServingStreams { draft_lanes: 1, ..exl3_min() }, ALL_REMOTE), 85);
+        assert_eq!(total(exl3_min(), ALL_REMOTE), 69);
+        assert_eq!(total(ServingStreams { draft_lanes: 1, ..exl3_min() }, ALL_REMOTE), 81);
         assert_eq!(total(exl3_max(), ALL_LOCAL), 176);
         assert_eq!(total(ServingStreams { draft_lanes: 2, draft_pair: true, ..exl3_max() }, ALL_LOCAL), 203);
-        assert_eq!(total(ServingStreams { draft_lanes: 1, host_cache: false, ..exl3_min() }, MIXED), 87);
-        assert_eq!(total(official_max(), MIXED), 235);
+        assert_eq!(total(ServingStreams { draft_lanes: 1, host_cache: false, ..exl3_min() }, MIXED), 83);
+        assert_eq!(total(official_max(), MIXED), 217);
     }
 
     /// The measurement sees the slabs of the streams open by then; the KV bank's three on GPU 0 and the host cache's
@@ -151,16 +154,16 @@ mod tests {
             (0..streams.gpus).map(|gpu| owners.iter().filter(|owner| owner.location == Location::coordinator(gpu as u8)
                 && owner.source.starts_with(group)).map(|owner| owner.bytes >> 20).sum()).collect::<Vec<u64>>()
         });
-        // Measured on 2026-12-15 before the KV bank existed: 54 and 62 MiB outside the ledger, no local host cache.
-        assert_eq!(slabs(official_max(), MIXED), [vec![54, 62], vec![2, 0]]);
-        // 100 and 103 live streams, 95 and 101 of them at the measurement.
+        // 3 prefill slots: slot 0 keeps its head ([2, 7] streams); slots 1..2 save 4 streams on GPU 0 and 14 on GPU 1.
+        assert_eq!(slabs(official_max(), MIXED), [vec![52, 56], vec![2, 0]]);
+        // 1 prefill slot: unchanged (100 and 103 live streams, 95 and 101 at the measurement).
         let drafting = ServingStreams { draft_lanes: 2, draft_pair: true, ..exl3_max() };
         assert_eq!(drafting.live(ALL_LOCAL), [100, 103]);
         assert_eq!(slabs(drafting, ALL_LOCAL), [vec![48, 50], vec![2, 2]]);
         assert_eq!(slabs(exl3_max(), ALL_LOCAL), [vec![44, 42], vec![2, 0]]);
-        // 73 and 85 live streams, 68 and 80 at the measurement.
-        assert_eq!(slabs(exl3_min(), ALL_REMOTE), [vec![34], vec![2]]);
-        assert_eq!(slabs(ServingStreams { draft_lanes: 1, ..exl3_min() }, ALL_REMOTE), [vec![40], vec![2]]);
+        // 69 and 81 live streams, 64 and 76 at the measurement (-4 from slots 1..2 having no head).
+        assert_eq!(slabs(exl3_min(), ALL_REMOTE), [vec![32], vec![2]]);
+        assert_eq!(slabs(ServingStreams { draft_lanes: 1, ..exl3_min() }, ALL_REMOTE), [vec![38], vec![2]]);
     }
 
     /// Only split drafter experts open peer streams on GPU 0: three per drafting lane.

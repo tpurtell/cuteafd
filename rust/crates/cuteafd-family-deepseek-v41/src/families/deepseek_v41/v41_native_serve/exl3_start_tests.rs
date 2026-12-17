@@ -373,9 +373,8 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                             + CompressorStorage::device_bytes(&sources(rank), reserve as usize, unit as usize)?);
                         slot("index", owners.index.storage_bytes(unit, Step::Prefill)? + IndexSelectionWave::storage_bytes(reserve as usize, unit as usize)?
                             + follower(reserve as usize, unit as usize)?);
-                        // Only slot 0 runs its head.
-                        slot("target heads", slots * heads(cuteafd_core::V41_VERIFY_ROWS)?[rank]
-                            - (slots - 1) * head(rank, ranks, cuteafd_core::V41_VERIFY_ROWS)?);
+                        // Only slot 0 allocates a target head (#911).
+                        slot("target heads", heads(cuteafd_core::V41_VERIFY_ROWS)?[rank]);
                     }
                     // The shared halves are priced from headers before they are loaded.
                     report.equal(format!("{case} shared halves"), tp2::Storage::storage_bytes_for(&owners.half, reserve, unit, Step::Prefill)?,
@@ -537,9 +536,18 @@ fn check_lanes(quant: V41Exl3Quant, ranks: usize, reserve: u32, unit: u32) -> Re
                 let (norm, vocabulary) = (norm.get(), vocabulary.as_ref().unwrap());
                 on.owner(report, "target head", device, Step::Decode, server, (decode("target head"), 0), &head,
                     || norm.wave(vocabulary, wide, TargetHeadWave::device_bytes(wide)?), |head, rows| head.run_matrices(rows as usize))?;
-                // A prefill slot's head projects the verify rows of a prompt's end: a decode step.
+                // Only prefill slot 0 allocates a target head (verify rows, decode step); slots 1.. hold none.
                 on.owner(report, "prefill slot's target head", device, Step::Decode, verify as u32, (prefill("target heads"), 0), &head,
-                    || norm.slot_wave(vocabulary, verify, TargetHeadWave::device_bytes(verify)?, 0), |head, rows| head.run_matrices(rows as usize))?;
+                    || norm.slot_wave(vocabulary, verify, TargetHeadWave::device_bytes(verify)?, 0)?.context("slot 0 head"),
+                    |head, rows| head.run_matrices(rows as usize))?;
+                for idle_slot in [1usize, 2] {
+                    let bytes = allocated(&[device.id], || {
+                        anyhow::ensure!(norm.slot_wave(vocabulary, verify, TargetHeadWave::device_bytes(verify)?, idle_slot)?.is_none(),
+                            "prefill slot {idle_slot} must not allocate a target head");
+                        Ok(())
+                    })?;
+                    report.equal(format!("{}: GPU{} idle prefill slot {idle_slot} head", on.case, device.id), bytes[0], 0);
+                }
             } else {
                 // Both GPUs' at once; each GPU's own bytes.
                 let windows = |pass: &mut DistributedExecution<'_, '_>, rows: u32| { for window in &pass.producers.windows {
@@ -551,8 +559,19 @@ fn check_lanes(quant: V41Exl3Quant, ranks: usize, reserve: u32, unit: u32) -> Re
                 let shards = [shards[0].get(), shards[1].get()];
                 on.owner(report, "target head", device, Step::Decode, server, (decode("target head"), 0), &head, || DistributedTargetHead::new(devices, norm.get(), shards, wide,
                     DistributedTargetHead::device_bytes(wide, 64640)?), |head, rows| head.run_matrices(rows as usize))?;
-                on.owner(report, "prefill slot's target head", device, Step::Decode, verify as u32, (prefill("target heads"), 0), &head, || DistributedTargetHead::for_slot(devices,
-                    norm.get(), shards, verify, DistributedTargetHead::device_bytes(verify, 64640)?, 0), |head, rows| head.run_matrices(rows as usize))?;
+                on.owner(report, "prefill slot's target head", device, Step::Decode, verify as u32, (prefill("target heads"), 0), &head,
+                    || DistributedTargetHead::for_slot(devices, norm.get(), shards, verify, DistributedTargetHead::device_bytes(verify, 64640)?, 0)?
+                        .context("slot 0 distributed head"),
+                    |head, rows| head.run_matrices(rows as usize))?;
+                for idle_slot in [1usize, 2] {
+                    let bytes = allocated(&[0, 1], || {
+                        anyhow::ensure!(DistributedTargetHead::for_slot(devices, norm.get(), shards, verify,
+                            DistributedTargetHead::device_bytes(verify, 64640)?, idle_slot)?.is_none(),
+                            "distributed prefill slot {idle_slot} must not allocate a target head");
+                        Ok(())
+                    })?;
+                    report.equal(format!("{}: GPU{} idle prefill slot {idle_slot} head", on.case, device.id), bytes[gpu], 0);
+                }
                 let pair = || [halves[0].clone(), halves[1].clone()];
                 let stated = |rows, unit, step| Ok::<_, anyhow::Error>((tp2::Storage::storage_bytes_for(&halves[0][0], rows, unit, step)? as u64, 0));
                 on.owner(report, "shared halves", device, Step::Decode, server, stated(server, server, Step::Decode)?, &half,
@@ -669,49 +688,450 @@ fn a_serial_draft_commit_runs_the_programs_of_its_step() -> Result<()> {
     })
 }
 
-/// Encoder units end before the head, and what is left of a prompt runs on slot 0. So the heads of the other slots hold no
-/// scratch, and one that runs after all is an error instead of a second user of slot 0's.
+/// Encoder units end before the head, and every non-unit prefill step (replay, continuation, scoring, cold steps,
+/// startup capture) runs on slot 0. So across EVERY head format (Off, Draft, All, Packed, Exl3) and both 1-GPU and
+/// 2-GPU topologies, only prefill slot 0 allocates target-head buffers (and streams), planner == runtime holds to the
+/// byte with zero untagged ledger bytes, and slots 1..2 save the full idle head footprint (~88.0 MB 1-GPU; ~42.8 MB
+/// GPU 0 + ~122.5 MB GPU 1 on 2 GPUs, plus head_scratch for Packed/All).
 #[test]
 fn only_the_first_prefill_slot_runs_its_head() -> Result<()> {
-    use crate::families::deepseek_v41::v41_tensors::{self, VocabularyHead};
+    use crate::families::deepseek_v41::{
+        v41_target_head::TargetHeadWeights,
+        v41_tensors::{self, VocabularyHead, VocabularyShard},
+    };
+    use cuteafd_ffi::memory_ledger::{self, Space};
+
+    const SLOTS: usize = 3;
+    const ROWS: usize = cuteafd_core::V41_VERIFY_ROWS;
+    assert_eq!(ROWS, 64);
+    const BASE_1GPU: usize = 44_088_832;
+    const BASE_2GPU: [usize; 2] = [21_463_552, 61_293_056];
+
+    let full_fp8_manifest = {
+        let matrices = [(5120, 1280), (1280, 32768), (32768, 8192), (8192, 5120),
+            (5120, 2304), (2304, 5120), (5120, 512), (1280, 4096),
+            (6144, 25600), (15360, 5120), (5120, 1152), (1152, 5120)];
+        let mut variants = Vec::new();
+        for (k, n) in matrices {
+            let narrow = k == 5120 && matches!(n, 1280 | 512);
+            for capacity in [1, 16, 64, 80, 256, 1024, 4096] {
+                let single_decode = narrow && matches!(capacity, 1 | 16 | 80);
+                variants.push(json!({
+                    "capacity": capacity, "input_dim": k, "output_dim": n,
+                    "plan_sms": 0, "label": format!("matrix_{k}_{n}_{capacity}"),
+                    "scratch_bytes": 256,
+                    "expected_m": if single_decode || (!narrow && capacity <= 80) { 16 } else { capacity },
+                    "split_k_slices": if single_decode { 4 } else { 1 },
+                    "all_rows": single_decode || (!narrow && capacity <= 80),
+                    "decode_only": false,
+                }));
+                if narrow && matches!(capacity, 64 | 256) {
+                    variants.push(json!({
+                        "capacity": capacity, "input_dim": k, "output_dim": n,
+                        "plan_sms": 0, "label": format!("matrix_{k}_{n}_{capacity}_decode"),
+                        "scratch_bytes": 256, "expected_m": 16, "split_k_slices": 4,
+                        "all_rows": true, "decode_only": true,
+                    }));
+                }
+            }
+        }
+        json!({"variants": variants})
+    };
+    let fp8_manifest = json!({"variants": cuteafd_core::V41_TARGET_CAPACITIES.map(|capacity| json!({"capacity": capacity,
+        "input_dim": 6144, "output_dim": 25600, "plan_sms": 0, "label": format!("engram_m{capacity}"),
+        "scratch_bytes": 256}))});
+
+    // 1. Non-EXL3 formats (Off, Draft, All, Packed) on 1 GPU and 2 GPUs.
+    {
+        let fixture = Fixture::build_for_tests()?;
+        let library = &fixture.load()?;
+        fixture.configure_device_identity(library, 188, 12, 0, "fixture")?;
+        fixture.configure_device_flags(library, 0)?;
+        for gpu in 0..2 { fixture.configure_memory(library, gpu, 64 << 30)?; }
+        fixture.immediate_copies(library)?;
+        fixture.extent_only(library)?;
+        let home = tempfile::tempdir()?;
+        cuteafd_loader_placement::plan::testing::write_v41_snapshot(home.path());
+        let catalog = read_official_v41_catalog(home.path())?;
+        let devices = [0, 1].map(|id| Device { library, id });
+        let plan = NativePrograms::new(&full_fp8_manifest, 188)?;
+
+        for mode in [Fp8Head::Off, Fp8Head::Draft, Fp8Head::All, Fp8Head::Packed] {
+            let _mode = v41_tensors::head_mode_for_test(mode);
+            let expected_scratch = if mode.target() {
+                plan.head_scratch(mode, ROWS as u64, 129280)?.into_iter().sum::<u64>() as usize
+            } else { 0 };
+
+            // 1 GPU
+            library.cuda_set_device(0)?;
+            let norm0 = TargetHeadWeights::load_in(library, &catalog, 10240, 16 << 20, None)?;
+            let vocab = {
+                // Recorder avoids reading a 1.3 GiB zero-filled safetensors payload while keeping real allocations.
+                let _rec = crate::shared::experts::rtx::dense::Recorder::start(mode != Fp8Head::Draft)?;
+                VocabularyHead::load_in_with_programs(library, &catalog, VocabularyHead::plan(&catalog)?, 16 << 20, None, None)?
+            };
+            let slots_plan = plan.prefill_slots(8256, 2752, ROWS as u64, 1, SLOTS, 16, mode, true)?;
+            let planned = group(&slots_plan, 0, "prefill slots target heads");
+            let single = BASE_1GPU + expected_scratch;
+            assert_eq!(planned as usize, single, "{mode:?} 1-GPU plan");
+
+            let mut slot_heads = Vec::new();
+            let streams_before = fixture.events()?.bytes().filter(|&b| b == b'V').count();
+            let runtime_bytes = allocated(&[0], || {
+                for slot in 0..SLOTS {
+                    let head = norm0.slot_wave(&vocab, ROWS, TargetHeadWave::device_bytes(ROWS)?, slot)?;
+                    assert_eq!(head.is_some(), slot == 0, "{mode:?} 1-GPU slot {slot}");
+                    slot_heads.push(head);
+                }
+                Ok(())
+            })?;
+            let streams_created = fixture.events()?.bytes().filter(|&b| b == b'V').count() - streams_before;
+            assert_eq!(streams_created, 2, "{mode:?} 1-GPU: only slot 0 opens 2 head streams");
+            assert_eq!(runtime_bytes[0], planned as usize, "{mode:?} 1-GPU planner == runtime");
+            assert_eq!(3 * single - runtime_bytes[0], 2 * single, "{mode:?} 1-GPU 3-slot savings");
+            if !mode.target() {
+                assert_eq!(3 * single - runtime_bytes[0], 88_177_664);
+            }
+            for idle_slot in 1..SLOTS {
+                let before_streams = fixture.events()?.bytes().filter(|&b| b == b'V').count();
+                let idle_bytes = allocated(&[0], || {
+                    assert!(norm0.slot_wave(&vocab, ROWS, TargetHeadWave::device_bytes(ROWS)?, idle_slot)?.is_none());
+                    Ok(())
+                })?;
+                assert_eq!(idle_bytes[0], 0, "{mode:?} 1-GPU idle slot {idle_slot} allocates 0 B");
+                assert_eq!(fixture.events()?.bytes().filter(|&b| b == b'V').count(), before_streams, "{mode:?} 1-GPU idle slot opens 0 streams");
+            }
+            assert_eq!(memory_ledger::snapshot().by_kind(Space::Device, 0).1, 0, "{mode:?} 1-GPU zero untagged bytes");
+            drop(slot_heads);
+            drop(vocab);
+            drop(norm0);
+
+            // 2 GPUs
+            let norm1 = devices[1].own(|| TargetHeadWeights::load_in(library, &catalog, 10240, 16 << 20, None))?;
+            let shards: Vec<_> = {
+                let _rec = crate::shared::experts::rtx::dense::Recorder::start(mode != Fp8Head::Draft)?;
+                (0..2usize).map(|rank| {
+                    let tokens = rank * 64640..(rank + 1) * 64640;
+                    devices[rank].own(|| VocabularyShard::load_in_with_programs(
+                        library, &catalog, tokens.clone(), VocabularyShard::load_bytes(&catalog, tokens)?, 16 << 20, None, None))
+                }).collect::<Result<Vec<_>>>()?
+            };
+            let shard_refs = [shards[0].get(), shards[1].get()];
+            let slots_plan = plan.prefill_slots(8256, 2752, ROWS as u64, 2, SLOTS, 16, mode, false)?;
+            let planned = [0usize, 1].map(|rank| group(&slots_plan, rank, "prefill slots target heads"));
+            let expected_scratch_tp2 = if mode.target() {
+                plan.head_scratch(mode, ROWS as u64, 64640)?.into_iter().sum::<u64>() as usize
+            } else { 0 };
+            let single = [BASE_2GPU[0] + expected_scratch_tp2, BASE_2GPU[1] + expected_scratch_tp2];
+            assert_eq!([planned[0] as usize, planned[1] as usize], single, "{mode:?} 2-GPU plan");
+
+            let mut slot_heads = Vec::new();
+            let streams_before = fixture.events()?.bytes().filter(|&b| b == b'V').count();
+            let runtime_bytes = allocated(&[0, 1], || {
+                for slot in 0..SLOTS {
+                    let head = DistributedTargetHead::for_slot(
+                        devices, norm1.get(), shard_refs, ROWS, DistributedTargetHead::device_bytes(ROWS, 64640)?, slot)?;
+                    assert_eq!(head.is_some(), slot == 0, "{mode:?} 2-GPU slot {slot}");
+                    slot_heads.push(head);
+                }
+                Ok(())
+            })?;
+            let streams_created = fixture.events()?.bytes().filter(|&b| b == b'V').count() - streams_before;
+            assert_eq!(streams_created, 9, "{mode:?} 2-GPU: only slot 0 opens 2+7 head streams");
+            for rank in 0..2 {
+                assert_eq!(runtime_bytes[rank], planned[rank] as usize, "{mode:?} 2-GPU rank {rank} planner == runtime");
+                assert_eq!(3 * single[rank] - runtime_bytes[rank], 2 * single[rank], "{mode:?} 2-GPU rank {rank} savings");
+                assert_eq!(memory_ledger::snapshot().by_kind(Space::Device, rank as i32).1, 0, "{mode:?} 2-GPU rank {rank} zero untagged");
+            }
+            if !mode.target() {
+                assert_eq!(3 * single[0] - runtime_bytes[0], 42_927_104);
+                assert_eq!(3 * single[1] - runtime_bytes[1], 122_586_112);
+            }
+            for idle_slot in 1..SLOTS {
+                let before_streams = fixture.events()?.bytes().filter(|&b| b == b'V').count();
+                let idle_bytes = allocated(&[0, 1], || {
+                    assert!(DistributedTargetHead::for_slot(
+                        devices, norm1.get(), shard_refs, ROWS, DistributedTargetHead::device_bytes(ROWS, 64640)?, idle_slot)?.is_none());
+                    Ok(())
+                })?;
+                assert_eq!(idle_bytes, [0, 0], "{mode:?} 2-GPU idle slot {idle_slot} allocates 0 B");
+                assert_eq!(fixture.events()?.bytes().filter(|&b| b == b'V').count(), before_streams, "{mode:?} 2-GPU idle slot opens 0 streams");
+            }
+            drop(slot_heads);
+        }
+    }
+
+    // 2. EXL3 format across all SERVERS on 1 GPU and 2 GPUs (including decode program routing on slot 0).
     let fixture = Fixture::build_for_tests()?;
-    let library = fixture.load()?;
-    fixture.configure_device_identity(&library, 188, 12, 0, "fixture")?;
-    fixture.configure_device_flags(&library, 0)?;
-    fixture.configure_memory(&library, 0, 8 << 30)?;
-    fixture.immediate_copies(&library)?;
+    let library = &fixture.load()?;
+    fixture.configure_device_identity(library, 188, 12, 0, "fixture")?;
+    fixture.configure_device_flags(library, 0)?;
+    for gpu in 0..2 { fixture.configure_memory(library, gpu, 64 << 30)?; }
+    fixture.immediate_copies(library)?;
     let home = tempfile::tempdir()?;
     let catalog = catalog(home.path(), V41_EXL3_MIN, false)?;
     write_markers(&catalog)?;
     let (manifest, entries) = programs(&catalog)?;
-    fixture.register_programs(&library, &entries)?;
+    fixture.register_programs(library, &entries)?;
     let path = home.path().join("PROGRAMS.json");
     std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
     let dense = library.programs()?.with_manifest(&path)?;
-    let head = VocabularyHead::load_in_with_programs(&library, &catalog, 2 << 30, 16 << 20, None, Some(&dense))?;
-    fixture.accept_program_launches(&library)?;
-    let rows = cuteafd_core::V41_VERIFY_ROWS;
-    let planes = [10240, 129280 * 4].map(|row| crate::shared::memory::DeviceAllocation::new(&library, rows * row, crate::shared::memory::TEST).unwrap());
-    let stream = crate::shared::memory::LoadStream { library: &library, raw: library.cuda_stream_create()? };
+    let devices = [0, 1].map(|id| Device { library, id });
+    let norm0 = TargetHeadWeights::load_in(library, &catalog, 10240, 16 << 20, None)?;
+    let norm1 = devices[1].own(|| TargetHeadWeights::load_in(library, &catalog, 10240, 16 << 20, None))?;
+    let vocab = VocabularyHead::load_in_with_programs(library, &catalog, 2 << 30, 16 << 20, None, Some(&dense))?;
+    let shards: Vec<_> = (0..2usize).map(|rank| {
+        let tokens = rank * 64640..(rank + 1) * 64640;
+        devices[rank].own(|| VocabularyShard::load_in_with_programs(
+            library, &catalog, tokens.clone(), VocabularyShard::load_bytes(&catalog, tokens)?, 16 << 20, None, Some(&dense)))
+    }).collect::<Result<Vec<_>>>()?;
+    let shard_refs = [shards[0].get(), shards[1].get()];
+    fixture.extent_only(library)?;
+    fixture.accept_program_launches(library)?;
+    library.cuda_set_device(0)?;
+
     for server in SERVERS {
         let _server = server_rows_for_test(server);
-        for slot in 0..3 {
-            let mut scratch = None;
-            let bytes = allocated(&[0], || { scratch = v41_tensors::fp8_scratch(&library, head.copy(), rows, v41_tensors::Fp8Head::All, slot == 0)?; Ok(()) })?;
-            let copy = head.copy().zip(scratch.as_ref());
-            fixture.record_program_launches(&library)?;
-            // SAFETY: the mock library launches nothing.
-            let ran = unsafe { v41_tensors::project_target_vocabulary(&library, None, head.weight(), copy, planes[0].buffer, planes[1].buffer, rows, stream.raw) };
-            if slot == 0 {
-                ran?;
-                assert!(bytes[0] > 0);
-                // A prompt's first token comes from the programs of all the others, though this head has 64 rows on every server.
-                assert_eq!(kinds(&fixture, &library, &entries)?, BTreeSet::from([decodes_of(server)]), "a server of {server}");
-            } else {
-                assert!(format!("{:#}", ran.unwrap_err()).contains("only prefill slot 0 runs its EXL3 head"));
-                assert_eq!((bytes[0], kinds(&fixture, &library, &entries)?), (0, BTreeSet::new()));
+        let plan = NativePrograms::new(&fp8_manifest, 188)?.with_core(catalog.exl3_core(), false, server.into())?;
+
+        // 1 GPU EXL3
+        let slots_plan = plan.prefill_slots(8256, 2752, server.into(), 1, SLOTS, 16, Fp8Head::Exl3, true)?;
+        let planned = group(&slots_plan, 0, "prefill slots target heads");
+        let mut slot0_head = None;
+        let runtime_bytes = allocated(&[0], || {
+            for slot in 0..SLOTS {
+                let head = norm0.slot_wave(&vocab, ROWS, TargetHeadWave::device_bytes(ROWS)?, slot)?;
+                assert_eq!(head.is_some(), slot == 0);
+                if slot == 0 { slot0_head = head; }
             }
-        }
+            Ok(())
+        })?;
+        assert_eq!(runtime_bytes[0], planned as usize, "EXL3 1-GPU server={server} planner == runtime");
+        fixture.record_program_launches(library)?;
+        slot0_head.as_ref().unwrap().run_matrices(ROWS)?;
+        assert_eq!(kinds(&fixture, library, &entries)?, BTreeSet::from([decodes_of(server)]), "a server of {server}");
+        drop(slot0_head);
+
+        // 2 GPU EXL3
+        let slots_plan = plan.prefill_slots(8256, 2752, server.into(), 2, SLOTS, 16, Fp8Head::Exl3, false)?;
+        let planned = [0usize, 1].map(|rank| group(&slots_plan, rank, "prefill slots target heads"));
+        let mut slot0_head = None;
+        let runtime_bytes = allocated(&[0, 1], || {
+            for slot in 0..SLOTS {
+                let head = DistributedTargetHead::for_slot(
+                    devices, norm1.get(), shard_refs, ROWS, DistributedTargetHead::device_bytes(ROWS, 64640)?, slot)?;
+                assert_eq!(head.is_some(), slot == 0);
+                if slot == 0 { slot0_head = head; }
+            }
+            Ok(())
+        })?;
+        assert_eq!(runtime_bytes[0], planned[0] as usize, "EXL3 2-GPU rank 0 server={server}");
+        assert_eq!(runtime_bytes[1], planned[1] as usize, "EXL3 2-GPU rank 1 server={server}");
+        fixture.record_program_launches(library)?;
+        slot0_head.as_mut().unwrap().run_matrices(ROWS)?;
+        assert_eq!(kinds(&fixture, library, &entries)?, BTreeSet::from([decodes_of(server)]), "2-GPU server of {server}");
+        drop(slot0_head);
+    }
+    Ok(())
+}
+
+/// Attempting to run, capture, sample, or read logits from a target head on any non-slot-0 prefill pass
+/// fails closed with the typed `MissingTargetHead` error on both 1-GPU `TargetPass` and 2-GPU `DistributedTargetPass`.
+#[test]
+fn non_slot_zero_prefill_pass_rejects_target_head_execution_and_capture() -> Result<()> {
+    use crate::families::deepseek_v41::{
+        v41_backbone_cache::{BackboneCache, CachePlacement},
+        v41_backbone_execution::{BackboneExecution, CacheProducerWeights, DistributedExecution, PlacedProducerWaves},
+        v41_backbone_lane::{BackboneLane, BackboneLaneWeights},
+        v41_block::BlockOutput,
+        v41_engram::{layer::{EngramGate, EngramLayerWeights}, placement::{PlacedEngram, PlacedEngramWeights}, EngramDeviceRows},
+        v41_experts::coordinator::NativeTp4Wave,
+        v41_index_lane::{IndexLane, IndexLaneWeights},
+        v41_requests::{RequestTokens, Requests},
+        v41_target_embedding::TargetEmbeddingWave,
+        v41_target_head::{SampledTargetRows, TargetHeadWeights},
+        v41_target_pass::{DistributedTargetPass, MissingTargetHead, TargetPass, TargetTapWave},
+        v41_tensors::{self, NativeRtxTensors, VocabularyHead, VocabularyShard},
+    };
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    let assert_missing = |label: &str, result: Result<()>| {
+        let error = result.err().unwrap_or_else(|| panic!("{label} must fail with MissingTargetHead"));
+        assert_eq!(error.downcast_ref::<MissingTargetHead>(), Some(&MissingTargetHead), "{label}: got {error:#}");
+    };
+
+    let _mode = v41_tensors::head_mode_for_test(Fp8Head::Off);
+    let fixture = Fixture::build_for_tests()?;
+    let library = &fixture.load()?;
+    fixture.configure_device_identity(library, 188, 12, 0, "fixture")?;
+    fixture.configure_device_flags(library, 0)?;
+    for gpu in 0..2 { fixture.configure_memory(library, gpu, 64 << 30)?; }
+    fixture.immediate_copies(library)?;
+    fixture.extent_only(library)?;
+    let home = tempfile::tempdir()?;
+    cuteafd_loader_placement::plan::testing::write_v41_snapshot(home.path());
+    let vocab_entries: String = (0..129_280usize)
+        .map(|i| if i < 99_092 { format!("\"t{i}\":{i}") } else { format!("\"T{}\":{i}", i - 99_092) })
+        .collect::<Vec<_>>()
+        .join(",");
+    std::fs::write(
+        home.path().join("tokenizer.json"),
+        format!(r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{vocab_entries}}},"unk_token":"t0"}}}}"#),
+    )?;
+    let catalog = &read_official_v41_catalog(home.path())?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let devices = [0, 1].map(|id| Device { library, id });
+    let staging = 16 << 20;
+    let rows = cuteafd_core::V41_VERIFY_ROWS;
+    let rows_u32 = rows as u32;
+    let dummy_residual = crate::shared::memory::DeviceAllocation::new(library, 2 * 40960, crate::shared::memory::TEST)?;
+    let dummy_pre = crate::shared::memory::DeviceAllocation::new(library, 2 * 16, crate::shared::memory::TEST)?;
+    let dummy_logits = crate::shared::memory::DeviceAllocation::new(library, 129280 * 4, crate::shared::memory::TEST)?;
+    let dummy_block = unsafe { BlockOutput::from_test_buffers(19, &[0, 1], dummy_residual.buffer, dummy_pre.buffer)? };
+    let dummy_sampled = SampledTargetRows {
+        logits: dummy_logits.buffer,
+        ids: vec![0],
+        scores: vec![0.0],
+        status: vec![0],
+        status_detail: vec![0],
+    };
+
+    // 1-GPU TargetPass: slot 0 has head, slot 1 has None.
+    {
+        library.cuda_set_device(0)?;
+        let _rec = crate::shared::experts::rtx::dense::Recorder::start(true)?;
+        let backbone = BackboneLaneWeights::load_in_with_programs(library, catalog, staging, None, false, false, None, None)?;
+        let producers = CacheProducerWeights::load_in_with_programs(library, catalog, staging, None, None, None)?;
+        let index = IndexLaneWeights::load_in_with_programs(library, catalog, staging, None, None, None)?;
+        let embed_names = ["embed.weight".to_string()];
+        let table = NativeRtxTensors::load_in(library, catalog, &embed_names, NativeRtxTensors::plan(catalog, &embed_names)?, staging, None)?;
+        let engram_weights = [
+            EngramLayerWeights::load_in(library, catalog, 0, EngramLayerWeights::device_bytes(library, catalog, 0)?, staging, None)?,
+            EngramLayerWeights::load_in(library, catalog, 1, EngramLayerWeights::device_bytes(library, catalog, 1)?, staging, None)?,
+        ];
+        let norm = TargetHeadWeights::load_in(library, catalog, 10240, staging, None)?;
+        let vocab = VocabularyHead::load_in_with_programs(library, catalog, VocabularyHead::plan(catalog)?, staging, None, None)?;
+        drop(_rec);
+
+        let make_slot = |slot: usize| -> Result<TargetPass<'_, '_>> {
+            TargetPass::new(
+                TargetEmbeddingWave::new(library, &table, rows, TargetEmbeddingWave::device_bytes(rows)?)?,
+                BackboneLane::new(&backbone, rows_u32, BackboneLane::workspace_bytes_for(&backbone, rows_u32, 0)?.into_iter().sum())?,
+                IndexLane::new(&index, rows_u32, IndexLane::workspace_bytes_for(&index, rows_u32, None)?.into_iter().sum())?,
+                BackboneExecution::new(&producers, rows_u32, BackboneExecution::workspace_bytes_for(&producers, rows_u32)?)?,
+                EngramDeviceRows::new(library, rows, EngramDeviceRows::device_bytes(rows)?)?,
+                [EngramGate::new(&engram_weights[0], rows, 1 << 30)?, EngramGate::new(&engram_weights[1], rows, 1 << 30)?],
+                norm.slot_wave(&vocab, rows, TargetHeadWave::device_bytes(rows)?, slot)?,
+                TargetTapWave::new(library, rows, TargetTapWave::device_bytes(rows)?)?,
+                Duration::from_secs(120),
+            )
+        };
+        let mut slot0 = make_slot(0)?;
+        let mut slot1 = make_slot(1)?;
+        assert!(slot0.has_head());
+        assert!(!slot1.has_head());
+
+        // Graph-bank visiting works cleanly on both slots; only slot 0 visits "target_head".
+        let mut slot0_sites = Vec::new();
+        slot0.visit_graph_banks(&mut |_, site, _, _| { slot0_sites.push(site); Ok(()) })?;
+        assert!(slot0_sites.contains(&"target_head"));
+        let mut slot1_sites = Vec::new();
+        slot1.visit_graph_banks(&mut |_, site, _, _| { slot1_sites.push(site); Ok(()) })?;
+        assert!(!slot1_sites.contains(&"target_head"));
+
+        let token_map = cuteafd_loader_io::EngramTokenMap::from_file(&home.path().join("tokenizer.json"))?;
+        let pipeline = unsafe { cuteafd_loader_placement::EngramPipeline::new(
+            library, catalog, token_map, cuteafd_loader_placement::EngramStagingShape::new(rows, 2, 1)?, 0)? };
+        let mut requests = Requests::new(library, pipeline, 2, [4, 4, 4, 8], BackboneCache::device_bytes(2, [4, 4, 4, 8])?)?;
+        let lease = requests.admit(0, 1)?;
+        let mut batch = requests.prepare(&[RequestTokens { lease, tokens: &[0, 1], image_mask: None, kind: ExpertV2SourceKind::Prefill }])?;
+        let mut transport = NativeTp4Wave::unlinked(library, rows_u32)?;
+
+        assert_missing("1-GPU capture_startup_prefill", slot1.capture_startup_prefill(requests.cache(), &[false; 40]));
+        assert_missing("1-GPU capture_startup", slot1.capture_startup(requests.cache(), &[false; 40]));
+        assert_missing("1-GPU output", slot1.output(&batch).map(drop));
+        assert_missing("1-GPU download_logits", runtime.block_on(slot1.download_logits(&batch, &[0])).map(drop));
+        assert_missing("1-GPU download_sampled_rows", runtime.block_on(slot1.download_sampled_rows(&dummy_sampled, &[0])).map(drop));
+        assert_missing("1-GPU execute", runtime.block_on(unsafe { slot1.execute(&requests, &mut batch, &mut transport, 0, &[1]) }).map(drop));
+        assert_missing("1-GPU execute_decode", runtime.block_on(unsafe { slot1.execute_decode(&requests, &mut batch, &mut transport, 0, &[1]) }).map(drop));
+        assert_missing("1-GPU execute_greedy", runtime.block_on(unsafe { slot1.execute_greedy(&requests, &mut batch, &mut transport, 0, &[1]) }).map(drop));
+        assert_missing("1-GPU execute_sampled", runtime.block_on(unsafe { slot1.execute_sampled(&requests, &mut batch, &mut transport, 0, &[1], &[], None, 0, false) }));
+        assert_missing("1-GPU execute_replay", runtime.block_on(unsafe { slot1.execute_replay(&requests, &mut batch, &mut transport, 0, &[1], &dummy_block) }).map(drop));
+        let shared = RefCell::new(&mut requests);
+        assert_missing("1-GPU execute_shared", runtime.block_on(unsafe { slot1.execute_shared(&shared, &mut batch, &mut transport, 0, &[1]) }).map(drop));
+        assert_missing("1-GPU execute_shared_greedy", runtime.block_on(unsafe { slot1.execute_shared_greedy(&shared, &mut batch, &mut transport, 0, &[1]) }).map(drop));
+        assert_missing("1-GPU execute_shared_sampled", runtime.block_on(unsafe { slot1.execute_shared_sampled(&shared, &mut batch, &mut transport, 0, &[1], &[], None, 0, false) }));
+        batch.cancel();
+    }
+
+    // 2-GPU DistributedTargetPass: slot 0 has head, slot 1 has None.
+    {
+        let map = CachePlacement::encoder_decoder();
+        let _rec = crate::shared::experts::rtx::dense::Recorder::start(true)?;
+        let backbone = BackboneLaneWeights::load_in_with_programs(library, catalog, staging, Some(map), false, false, None, None)?;
+        let producers = CacheProducerWeights::load_in_with_programs(library, catalog, staging, Some(map), None, None)?;
+        let index = IndexLaneWeights::load_in_with_programs(library, catalog, staging, Some(map), None, None)?;
+        let embed_names = ["embed.weight".to_string()];
+        let table = devices[0].own(|| NativeRtxTensors::load_in(library, catalog, &embed_names, NativeRtxTensors::plan(catalog, &embed_names)?, staging, None))?;
+        let engram_weights = PlacedEngramWeights::load_in(library, catalog, map, staging, None)?;
+        let norm = devices[1].own(|| TargetHeadWeights::load_in(library, catalog, 10240, staging, None))?;
+        let shards: Vec<_> = (0..2usize).map(|rank| {
+            let tokens = rank * 64640..(rank + 1) * 64640;
+            devices[rank].own(|| VocabularyShard::load_in_with_programs(
+                library, catalog, tokens.clone(), VocabularyShard::load_bytes(catalog, tokens)?, staging, None, None))
+        }).collect::<Result<Vec<_>>>()?;
+        drop(_rec);
+
+        let make_slot = |slot: usize| -> Result<DistributedTargetPass<'_, '_>> {
+            DistributedTargetPass::new(
+                map,
+                devices[0].own(|| TargetEmbeddingWave::new(library, &table, rows, TargetEmbeddingWave::device_bytes(rows)?))?,
+                [
+                    BackboneLane::new_on_device(&backbone, rows_u32, BackboneLane::placed_workspace_bytes_for(&backbone, rows_u32, 0)?, 0)?,
+                    BackboneLane::new_on_device(&backbone, rows_u32, BackboneLane::placed_workspace_bytes_for(&backbone, rows_u32, 1)?, 1)?,
+                ],
+                [
+                    Some(IndexLane::new_on_device(&index, rows_u32, IndexLane::workspace_bytes_for(&index, rows_u32, Some(0))?.iter().sum(), 0)?),
+                    Some(IndexLane::new_on_device(&index, rows_u32, IndexLane::workspace_bytes_for(&index, rows_u32, Some(1))?.iter().sum(), 1)?),
+                ],
+                DistributedExecution::new(&producers, rows_u32, PlacedProducerWaves::device_bytes_for(&producers, map, rows_u32)?)?,
+                PlacedEngram::new(&engram_weights, rows, PlacedEngram::device_bytes(library, map, rows)?)?,
+                DistributedTargetHead::for_slot(devices, norm.get(), [shards[0].get(), shards[1].get()], rows, DistributedTargetHead::device_bytes(rows, 64640)?, slot)?,
+                devices[1].own(|| TargetTapWave::new(library, rows, TargetTapWave::device_bytes(rows)?))?,
+                Duration::from_secs(120),
+            )
+        };
+        let slot0 = make_slot(0)?;
+        let mut slot1 = make_slot(1)?;
+        assert!(slot0.has_head());
+        assert!(!slot1.has_head());
+        slot1.visit_graph_banks(&mut |_, _, _, _| Ok(()))?;
+
+        let token_map = cuteafd_loader_io::EngramTokenMap::from_file(&home.path().join("tokenizer.json"))?;
+        let pipeline = unsafe { cuteafd_loader_placement::EngramPipeline::new(
+            library, catalog, token_map, cuteafd_loader_placement::EngramStagingShape::new(rows, 2, 1)?, 0)? };
+        let mut requests = Requests::new_distributed(
+            library, pipeline, 2, [4, 4, 4, 8], map, BackboneCache::distributed_device_bytes(map, 2, [4, 4, 4, 8])?)?;
+        let lease = requests.admit(0, 2)?;
+        let mut batch = requests.prepare(&[RequestTokens { lease, tokens: &[0, 1], image_mask: None, kind: ExpertV2SourceKind::Prefill }])?;
+        let mut transport = devices[1].own(|| NativeTp4Wave::unlinked(library, rows_u32))?;
+
+        assert_missing("2-GPU capture_startup_prefill", slot1.capture_startup_prefill(requests.cache(), &[false; 40]));
+        assert_missing("2-GPU capture_startup", slot1.capture_startup(requests.cache(), &[false; 40]));
+        assert_missing("2-GPU output", slot1.output(&batch).map(drop));
+        assert_missing("2-GPU download_logits", runtime.block_on(slot1.download_logits(&batch, &[0])).map(drop));
+        assert_missing("2-GPU greedy_output", slot1.greedy_output(&batch).map(drop));
+        assert_missing("2-GPU sample_head", runtime.block_on(unsafe { slot1.sample_head(&[], None, 0, false) }));
+        assert_missing("2-GPU download_sampled", runtime.block_on(slot1.download_sampled(&dummy_sampled, &[0])).map(drop));
+        let shared = RefCell::new(&mut requests);
+        assert_missing("2-GPU execute full", runtime.block_on(unsafe {
+            slot1.execute(&shared, &mut batch, &mut transport, 0, &[1], None, None, false, Step::Prefill)
+        }));
+        assert_missing("2-GPU execute greedy", runtime.block_on(unsafe {
+            slot1.execute(&shared, &mut batch, &mut transport, 0, &[1], None, None, true, Step::Decode)
+        }));
+        batch.cancel();
     }
     Ok(())
 }

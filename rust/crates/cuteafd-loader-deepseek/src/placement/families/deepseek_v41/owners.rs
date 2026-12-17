@@ -561,9 +561,9 @@ impl<'a> NativePrograms<'a> {
     /// The prefill slots' one storage set per GPU (`row_window` contract,
     /// #744 WP5/WP6): row planes at the `reserve` rows, scratch at the `unit`
     /// cap, every component as the runtime's `storage_bytes` (asserted equal
-    /// by the daemon's plan == runtime test), plus each of the `slots` slot
-    /// passes' private device owners (its verify-width target head and window
-    /// batch table). Excludes local expert / TP2 FFN arenas.
+    /// by the daemon's plan == runtime test), plus slot 0's verify-width target
+    /// head and each of the `slots` slot passes' window batch table. Excludes
+    /// local expert / TP2 FFN arenas.
     pub fn prefill_slots(&self, reserve: u64, unit: u64, decode_rows: u64, ranks: usize, slots: usize, concurrency: u64,
         head_mode: Fp8Head, window_batch: bool) -> Result<Vec<Demand>> {
         cuteafd_core::concurrency::validate("deepseek_v41", concurrency)?;
@@ -622,19 +622,14 @@ impl<'a> NativePrograms<'a> {
                     u as usize, self.scratch(u, 6144, 25600)? as usize)?.bytes() as u64; gates]);
             }
             if rank == ranks - 1 { add(&mut out, "target taps", vec![r * 30720]); }
-            let rows = cuteafd_core::V41_VERIFY_ROWS as u64;
-            let mut heads = self.head(ranks, rank, head_mode, rows)?.repeat(slots);
-            // Only slot 0 runs its head, so the others hold no scratch for an EXL3 one.
-            if head_mode.target() {
-                heads.extend(self.head_scratch(head_mode, rows, VOCAB / ranks as u64)?.repeat(if head_mode == Fp8Head::Exl3 { 1 } else { slots }));
-            }
-            add(&mut out, "target heads", heads);
+            // Only slot 0 runs its target head; slots 1.. only run encoder units and allocate no head buffers.
+            add(&mut out, "target heads", self.head(ranks, rank, head_mode, cuteafd_core::V41_VERIFY_ROWS as u64)?);
         }
         Ok(out)
     }
 
-    /// One pass's target head on `rank` at `head_rows` rows, without the [`Self::head_scratch`] its logits need when
-    /// they project through `head_mode`'s resident copy.
+    /// One pass's target head on `rank` at `head_rows` rows, with the [`Self::head_scratch`]
+    /// its logits need when they project through `head_mode`'s resident copy.
     fn head(&self, ranks: usize, rank: usize, head_mode: Fp8Head, head_rows: u64) -> Result<Vec<u64>> {
         const NORMALIZATION: [u64; 4] = [40960, 16, 10240, 10240];
         // `TargetSamplingWave::allocate`: parameters, masks, scratch, histogram, then the per-row results.
@@ -659,6 +654,7 @@ impl<'a> NativePrograms<'a> {
             }
             requests.extend(norm.into_iter().chain(planes(head_rows, &SAMPLER)));
         }
+        if head_mode.target() { requests.extend(self.head_scratch(head_mode, head_rows, VOCAB / ranks as u64)?); }
         Ok(requests)
     }
 
@@ -722,9 +718,7 @@ impl<'a> NativePrograms<'a> {
                         rows as usize, self.scratch(rows, 6144, 25600)? as usize)?.bytes() as u64; 2]);
                 }
                 if rank == ranks - 1 { add(&mut out, "target taps", vec![rows * 30720]); }
-                let mut head = self.head(ranks, rank, head_mode, rows)?;
-                if head_mode.target() { head.extend(self.head_scratch(head_mode, rows, VOCAB / ranks as u64)?); }
-                add(&mut out, "target head", head);
+                add(&mut out, "target head", self.head(ranks, rank, head_mode, rows)?);
             }
         }
         Ok(out)
@@ -1464,9 +1458,9 @@ pub(super) mod tests {
                     assert_eq!(owner(&target, rank, &format!("lane 0 {group}")),
                         owner(&target, rank, &format!("lane 1 {group}")), "{group}");
                 }
-                // One slot set per GPU; four slot passes' heads in it (prefill slots stay at verify-width 64).
+                // One slot set per GPU; only slot 0 allocates a verify-width target head (#911).
                 assert_eq!(owner(&target, rank, "prefill slots target heads"),
-                    4 * total(&programs.head(ranks, rank as usize, Fp8Head::Off, DECODE_LANE_ROWS)?));
+                    total(&programs.head(ranks, rank as usize, Fp8Head::Off, DECODE_LANE_ROWS)?));
                 assert!(owner(&target, rank, "prefill slots lane") > owner(&target, rank, "lane 0 backbone"));
             }
             // The packed arena plus one prompt suffix per request slot.
@@ -1497,9 +1491,13 @@ pub(super) mod tests {
                     assert_eq!(owner(&packed, rank, group) - owner(&target, rank, group), 655360);
                     assert_eq!(owner(&draft, rank, group), owner(&target, rank, group));
                 }
-                // Every slot pass's private head carries its own copy scratch.
+                // Only slot 0 holds a target head and its copy scratch (slots 1.. run encoder units only).
                 assert_eq!(owner(&packed, rank, "prefill slots target heads")
-                    - owner(&target, rank, "prefill slots target heads"), 4 * 655360);
+                    - owner(&target, rank, "prefill slots target heads"), 655360);
+                assert_eq!(owner(&fp8, rank, "prefill slots target heads")
+                    - owner(&target, rank, "prefill slots target heads"), 660992);
+                assert_eq!(owner(&draft, rank, "prefill slots target heads"),
+                    owner(&target, rank, "prefill slots target heads"));
             }
         }
         assert!(programs.target(0, 2, 8256, 4096, 1, 2, 16, Fp8Head::All, false).is_err());
@@ -1686,6 +1684,83 @@ pub(super) mod tests {
         assert_eq!(programs.packed_vocabulary_scratch(64, 64640)?, 655360 + 5 * 64 * 64640 * 4);
         assert_eq!(programs.packed_vocabulary_scratch(3, 64640)?, 655360 + 5 * 3 * 64640 * 4);
         assert!(NativePrograms::new(&manifest, 0).is_err());
+        Ok(())
+    }
+
+    /// Only prefill slot 0 allocates a target head across every head format and topology (#911).
+    /// Pin the exact 1-GPU and 2-GPU byte savings at 64 rows against a 3-slot charge.
+    #[test]
+    fn prefill_slots_charge_only_slot_zero_target_head_across_formats() -> Result<()> {
+        let manifest = manifest();
+        let programs = NativePrograms::new(&manifest, 188)?;
+        let rows = DECODE_LANE_ROWS;
+        assert_eq!(rows, 64);
+
+        // Exact 1-head device bytes at 64 rows without head_scratch (Off/Draft/Exl3 base, including 64 KiB align pad).
+        const BASE_1GPU: u64 = 44_088_832; // 2 idle heads saved = 88,177,664 B (~88.2 MB / 84.1 MiB)
+        const BASE_2GPU: [u64; 2] = [21_463_552, 61_293_056]; // 2 idle heads saved = 42,927,104 B / 122,586,112 B
+        const PACKED_SCRATCH: u64 = 655_360;
+        const FP8_SCRATCH: u64 = 660_992;
+
+        for (mode, scratch) in [
+            (Fp8Head::Off, 0u64),
+            (Fp8Head::Draft, 0u64),
+            (Fp8Head::Packed, PACKED_SCRATCH),
+            (Fp8Head::All, FP8_SCRATCH),
+        ] {
+            for ranks in [1usize, 2] {
+                let expected: Vec<u64> = if ranks == 1 {
+                    vec![BASE_1GPU + scratch]
+                } else {
+                    vec![BASE_2GPU[0] + scratch, BASE_2GPU[1] + scratch]
+                };
+                for slots in 1..=4usize {
+                    let demands = programs.prefill_slots(8256, 2752, rows, ranks, slots, 16, mode, ranks == 1)?;
+                    for rank in 0..ranks {
+                        let charged = owner(&demands, rank as u8, "prefill slots target heads");
+                        let single = total(&programs.head(ranks, rank, mode, rows)?);
+                        assert_eq!(charged, single, "{mode:?} ranks={ranks} slots={slots} gpu={rank}");
+                        assert_eq!(charged, expected[rank], "{mode:?} ranks={ranks} slots={slots} gpu={rank}");
+                        // Savings for default 3 prefill slots vs charging all 3 slots:
+                        if slots == 3 {
+                            let saved = 3 * single - charged;
+                            assert_eq!(saved, 2 * expected[rank], "{mode:?} ranks={ranks} gpu={rank}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(2 * BASE_1GPU, 88_177_664);
+        assert_eq!(2 * BASE_2GPU[0], 42_927_104);
+        assert_eq!(2 * BASE_2GPU[1], 122_586_112);
+
+        // EXL3 head: slot 0 carries base + EXL3 CoreScratch; slots 1.. carry neither.
+        let home = tempfile::tempdir()?;
+        let catalog = cuteafd_loader_placement::read_official_v41_catalog(
+            &cuteafd_loader_placement::plan::testing::write_v41_exl3_hub(
+                home.path(),
+                cuteafd_loader_placement::plan::testing::V41_EXL3_MIN,
+            ),
+        )?;
+        let exl3 = NativePrograms::new(&manifest, 188)?.with_core(catalog.exl3_core(), false, rows)?;
+        for ranks in [1usize, 2] {
+            let base = if ranks == 1 { vec![BASE_1GPU] } else { BASE_2GPU.to_vec() };
+            for slots in 1..=4usize {
+                let demands = exl3.prefill_slots(8256, 2752, rows, ranks, slots, 16, Fp8Head::Exl3, ranks == 1)?;
+                for rank in 0..ranks {
+                    let charged = owner(&demands, rank as u8, "prefill slots target heads");
+                    let single = total(&exl3.head(ranks, rank, Fp8Head::Exl3, rows)?);
+                    let scratch = total(&exl3.head_scratch(Fp8Head::Exl3, rows, VOCAB / ranks as u64)?);
+                    assert!(scratch > 0);
+                    assert_eq!(charged, single);
+                    assert_eq!(charged, base[rank] + scratch);
+                    // Savings relative to be0d79e42c (3 * base + 1 * scratch) at 3 slots:
+                    if slots == 3 {
+                        assert_eq!(3 * base[rank] + scratch - charged, 2 * base[rank]);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

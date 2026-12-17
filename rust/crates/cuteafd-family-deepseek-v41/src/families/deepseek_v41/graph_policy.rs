@@ -443,13 +443,17 @@ mod tests {
             assert!(startup.contains("&mut prefill_slots.slots[index]"));
             assert_eq!(source.matches("slot.capture_startup_prefill(").count(), 1);
         }
-        for source in [include_str!("v41_target_pass.rs"), include_str!("v41_target_pass/distributed.rs")] {
+        for (has_head_graph, source) in [
+            (true, include_str!("v41_target_pass.rs")),
+            (false, include_str!("v41_target_pass/distributed.rs")),
+        ] {
             let at = source.find("pub fn capture_startup_prefill").unwrap();
             let end = source[at..].find("pub fn capture_startup(").unwrap() + at;
             let startup = &source[at..end];
             assert!(startup.contains("select_window(crate::shared::memory::row_window::RowWindow::NONE)?"));
-            if source.contains("resources.head.capture_startup(") {
-                assert!(startup.contains("graph_policy::PREFILL_HEAD_PREWARM_ROWS"));
+            assert!(startup.contains("MissingTargetHead"));
+            if has_head_graph {
+                assert!(startup.contains("head.capture_startup(&crate::families::deepseek_v41::graph_policy::PREFILL_HEAD_PREWARM_ROWS)"));
             } else {
                 assert!(!startup.contains("head.capture_startup("));
             }

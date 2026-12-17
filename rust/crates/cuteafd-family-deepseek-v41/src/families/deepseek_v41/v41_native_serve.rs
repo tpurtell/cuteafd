@@ -757,7 +757,7 @@ fn worker(
         admission::scoped(DECODE_LANES_SCOPE, "engram gates", || Ok([
             EngramGate::new(&engram_weights[0], decode_rows_usize, 1024 * 1024 * 1024)?,
             EngramGate::new(&engram_weights[1], decode_rows_usize, 1024 * 1024 * 1024)?]))?,
-        admission::scoped(DECODE_LANES_SCOPE, "target head", decode_head)?,
+        Some(admission::scoped(DECODE_LANES_SCOPE, "target head", decode_head)?),
         admission::scoped(DECODE_LANES_SCOPE, "target taps", || TargetTapWave::new(&lib, decode_rows_usize,
             TargetTapWave::device_bytes(decode_rows_usize)?))?,
         Duration::from_secs(120),

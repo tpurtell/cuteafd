@@ -32,7 +32,7 @@ pub struct PlacedResources<'w, 'a> {
     indices: [Option<DeviceOwner<'a, IndexLane<'w, 'a>>>; 2],
     execution: DistributedExecution<'w, 'a>,
     engram: PlacedEngram<'w, 'a>,
-    head: DistributedTargetHead<'w, 'a>,
+    head: Option<DistributedTargetHead<'w, 'a>>,
     taps: DeviceOwner<'a, TargetTapWave<'a>>,
     transfers: [DirectInputHop<'a>; 2],
     suffix_stream: DeviceOwner<'a, crate::shared::memory::LoadStream<'a>>,
@@ -74,6 +74,13 @@ impl Drop for ReservedPassGuard<'_, '_, '_, '_, '_> {
     }
 }
 impl<'w, 'a> DistributedTargetPass<'w, 'a> {
+    pub fn has_head(&self) -> bool { self.resources.head.is_some() }
+    fn head(&self) -> Result<&DistributedTargetHead<'w, 'a>> {
+        self.resources.head.as_ref().ok_or_else(|| MissingTargetHead.into())
+    }
+    fn head_mut(&mut self) -> Result<&mut DistributedTargetHead<'w, 'a>> {
+        self.resources.head.as_mut().ok_or_else(|| MissingTargetHead.into())
+    }
     pub fn visit_graph_banks(&mut self, f: &mut dyn FnMut(i32, &'static str, bool, &mut dyn crate::shared::decode_graph::CacheAttached) -> Result<()>) -> Result<()> {
         for lane in &mut self.resources.lanes { lane.get_mut().visit_graph_banks(f)?; }
         for index in self.resources.indices.iter_mut().flatten() { index.get_mut().visit_graph_banks(f)?; }
@@ -84,6 +91,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
     pub fn capture_startup_prefill(&mut self,
         bank: &crate::families::deepseek_v41::v41_backbone_cache::BackboneCache<'a>, local: &[bool; 40]) -> Result<()> {
         ensure!(self.state == State::Idle, "startup prefill capture requires idle target pass");
+        let _ = self.resources.head.as_ref().ok_or(MissingTargetHead)?;
         self.select_window(crate::shared::memory::row_window::RowWindow::NONE)?;
         let resources = &mut self.resources;
         // Nonwindowed single/continuation/replay paths use these exact sizes.
@@ -110,6 +118,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
     pub fn capture_startup(&mut self,
         bank: &crate::families::deepseek_v41::v41_backbone_cache::BackboneCache<'a>, local: &[bool; 40]) -> Result<()> {
         ensure!(self.state == State::Idle, "startup graph capture requires idle target pass");
+        self.head()?;
         use crate::families::deepseek_v41::graph_policy;
         // Joined owners capture only rows traced on both ranks; each rank lane
         // keeps its own traced rows. The extension is every other row on both.
@@ -188,7 +197,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         indices: [Option<DeviceOwner<'a, IndexLane<'w, 'a>>>; 2],
         execution: DistributedExecution<'w, 'a>,
         engram: PlacedEngram<'w, 'a>,
-        head: DistributedTargetHead<'w, 'a>,
+        head: Option<DistributedTargetHead<'w, 'a>>,
         taps: DeviceOwner<'a, TargetTapWave<'a>>,
         timeout: Duration,
     ) -> Result<Self> {
@@ -196,10 +205,11 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
             !timeout.is_zero() && lanes[0].device.id == 0 && lanes[1].device.id == 1,
             "invalid distributed target lane devices/timeout"
         );
+        let decoder_device = map.attention(39)? as i32;
         ensure!(
             embedding.device.id == map.attention(0)? as i32
-                && head.device().id == map.attention(39)? as i32
-                && taps.device.id == head.device().id,
+                && taps.device.id == decoder_device
+                && head.as_ref().is_none_or(|head| head.device().id == decoder_device),
             "distributed embedding/head/tap placement differs"
         );
         for layer in [2, 8, 14, 20, 24, 28, 32, 36] {
@@ -370,7 +380,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         requests: &[crate::families::deepseek_v41::v41_target_head::TargetSamplingRowRequest], masks: Option<&[u32]>,
         mask_words: usize, ordered_rows: bool) -> Result<()> {
         self.sampled = None;
-        let rows = unsafe { self.resources.head.sample(requests, masks, mask_words, ordered_rows).await? };
+        let rows = unsafe { self.head_mut()?.sample(requests, masks, mask_words, ordered_rows).await? };
         self.sampled = Some(rows);
         Ok(())
     }
@@ -379,7 +389,7 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
     }
     pub async fn download_sampled(&mut self, rows: &crate::families::deepseek_v41::v41_target_head::SampledTargetRows,
         selection: &[usize]) -> Result<Vec<u8>> {
-        self.resources.head.download_sampled(rows, selection).await
+        self.head_mut()?.download_sampled(rows, selection).await
     }
     /// Device time per layer between FFN finishes on the same GPU. The first
     /// layer after a GPU handoff is timed from its input's arrival (one clock
@@ -456,6 +466,9 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
     ) -> Result<()> {
         // Verification passes run with device-ordered stages. Peer-projection
         // modes (TP2 attention/query/output, all opt-in) keep host drains.
+        if !selected.is_empty() || !batch.cache()?.stage().is_encoder() {
+            self.head()?;
+        }
         let library = self.resources.embedding.device.library;
         self.set_step(step);
         let cycle = if step == Step::Prefill { crate::shared::decode_graph::device::Cycle::Prefill }
@@ -600,9 +613,14 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
             transport.device.id == self.resources.map.attention(20)? as i32,
             "decoder transport reduction GPU differs"
         );
+        let head_capacity = if stage.is_encoder() && selected.is_empty() {
+            0
+        } else {
+            self.head()?.capacity()
+        };
         ensure!(
             (stage.is_encoder() || !selected.is_empty())
-                && selected.len() <= self.resources.head.capacity()
+                && selected.len() <= head_capacity
                 && selected.iter().all(|&i| i < rows)
                 && selected
                     .iter()
@@ -847,7 +865,8 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
             let gpu = self.resources.map.attention(39)?;
             let output = self.resources.lanes[gpu].output()?;
             let head_timed = begin_timed.map(|_| Instant::now());
-            unsafe { self.resources.head.execute_block_with_greedy(&output, selected, greedy).await?; }
+            let head = self.resources.head.as_mut().ok_or(MissingTargetHead)?;
+            unsafe { head.execute_block_with_greedy(&output, selected, greedy).await?; }
             if let Some(t) = head_timed {
                 tracing::debug!(target: "cuteafd::timing", rows, greedy, head_us=t.elapsed().as_micros() as u64,
                     "distributed pass head");
@@ -1000,18 +1019,21 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
             .finish_distributed_encoder_publication(batch, &mut self.resources.execution)
     }
     pub fn output(&self, batch: &RequestBatch) -> Result<DistributedTargetLogits<'_>> {
+        let head = self.head()?;
         self.state.ready(batch.cache()?.identity())?;
-        self.resources.head.output()
+        head.output()
     }
     /// Download selected head rows for sampling or constrained token selection.
     /// Rows index the compact head output, not the original request batch.
     pub async fn download_logits(&mut self, batch: &RequestBatch, rows: &[usize]) -> Result<Vec<u8>> {
+        self.head()?;
         self.state.ready(batch.cache()?.identity())?;
-        self.resources.head.download_rows(rows).await
+        self.head_mut()?.download_rows(rows).await
     }
     pub fn greedy_output(&mut self, batch: &RequestBatch) -> Result<Vec<(u32, f32)>> {
+        let head = self.head()?;
         self.state.ready(batch.cache()?.identity())?;
-        Ok(self.resources.head.greedy_output()?.to_vec())
+        Ok(head.greedy_output()?.to_vec())
     }
     pub fn taps(&self, batch: &RequestBatch) -> Result<TargetTaps<'_>> {
         self.state.ready(batch.cache()?.identity())?;
@@ -1280,8 +1302,8 @@ mod tests {
                     )?,
                 )?,
                 PlacedEngram::new(&ew, 16, PlacedEngram::device_bytes(&lib, map, 16)?)?,
-                DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]], 16,
-                    DistributedTargetHead::device_bytes(16, 64640)?)?,
+                Some(DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]], 16,
+                    DistributedTargetHead::device_bytes(16, 64640)?)?),
                 devices[1]
                     .own(|| TargetTapWave::new(&lib, 16, TargetTapWave::device_bytes(16)?))?,
                 Duration::from_secs(120),
@@ -1312,7 +1334,7 @@ mod tests {
             ))
         };
         let (lane_storage, index_storage, producer_storage, embedding_storage, engram_storage, tap_storage) = slot_storage()?;
-        let make_slot = || -> Result<DistributedTargetPass<'_, '_>> {
+        let make_slot = |slot: usize| -> Result<DistributedTargetPass<'_, '_>> {
             let mut pass = DistributedTargetPass::new(
                 map,
                 devices[0].own(|| TargetEmbeddingWave::on_storage(&lib, &table, embedding_storage.get().clone()))?,
@@ -1322,8 +1344,8 @@ mod tests {
                  Some(IndexLane::on_storage_on_device(&iw, index_storage[1].get().clone())?)],
                 DistributedExecution::on_storage(&producers, &producer_storage)?,
                 PlacedEngram::on_storage(&ew, &engram_storage)?,
-                DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]], 16,
-                    DistributedTargetHead::device_bytes(16, 64640)?)?,
+                DistributedTargetHead::for_slot(devices, &hw, [&vocab[0], &vocab[1]], 16,
+                    DistributedTargetHead::device_bytes(16, 64640)?, slot)?,
                 devices[1].own(|| TargetTapWave::on_storage(tap_storage.get().clone()))?,
                 Duration::from_secs(120),
             )?;
@@ -1499,7 +1521,7 @@ mod tests {
                 Step::Prefill,
             )
         })?;
-        let expected = pass.resources.head.greedy_output()?.to_vec();
+        let expected = pass.head()?.greedy_output()?.to_vec();
         pass.discard(&mut baseline_batch)?;
         requests.release(baseline)?;
         let lease = requests.admit(0, 92001)?;
@@ -1581,7 +1603,7 @@ mod tests {
         let mut prefill_slots = crate::families::deepseek_v41::v41_native_serve::prefill_target::PrefillSlots {
             packed_suffix: pass.new_packed_storage(&lib, unit_rows as usize, 2)?,
             prompt_suffixes: (0..2).map(|_| pass.new_prompt_storage(&lib)).collect::<Result<Vec<_>>>()?,
-            slots: vec![(make_slot()?, slot0_transport), (make_slot()?, slot1_transport)],
+            slots: vec![(make_slot(0)?, slot0_transport), (make_slot(1)?, slot1_transport)],
         };
         if let Some(windows) = packed_windows {
             use clap::Parser;
@@ -1958,7 +1980,7 @@ mod tests {
                         Step::Prefill,
                     )
                 })?;
-                let next = pass.resources.head.greedy_output()?.to_vec();
+                let next = pass.head()?.greedy_output()?.to_vec();
                 if let Some(expected) = expected_case {
                     assert_eq!(
                         next[0], expected,

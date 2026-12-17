@@ -254,8 +254,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
                 )?,
             ))?,
             admission::scoped(d, "engram", || PlacedEngram::new(&ew, capacity as usize, PlacedEngram::device_bytes(&lib, map, capacity as usize)?))?,
-            admission::scoped(d, "target head", || DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]], capacity as usize,
-                DistributedTargetHead::device_bytes(capacity as usize, 64640)?))?,
+            Some(admission::scoped(d, "target head", || DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]], capacity as usize,
+                DistributedTargetHead::device_bytes(capacity as usize, 64640)?))?),
             admission::scoped(d, "target taps", || devices[1]
                 .own(|| TargetTapWave::new(&lib, decoder_capacity as usize, TargetTapWave::device_bytes(decoder_capacity as usize)?)))?,
             Duration::from_secs(120),
