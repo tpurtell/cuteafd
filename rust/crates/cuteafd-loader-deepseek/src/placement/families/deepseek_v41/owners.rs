@@ -6,7 +6,7 @@ use cuteafd_core::memory_layout::{Basis, Category, ItemLifetime};
 use serde_json::Value;
 use cuteafd_loader_placement::{placement::Demand, placement::ProgramSet};
 use super::resident::Fp8Head;
-use crate::serving_capacity::v41_routes::{self, Matrix};
+use crate::serving_capacity::v41_routes::{self, Matrix, Rows};
 use cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout;
 
 const BLAS: u64 = 4 << 20;
@@ -337,9 +337,9 @@ impl<'a> NativePrograms<'a> {
 
     /// Scratch of the owner that runs `matrices` one after another: the `fp8` kernels' own, or the one the EXL3 programs
     /// share and what they keep beside it.
-    fn owner_scratch(&self, rows: u64, matrices: &[(u64, u64)], fp8: impl FnOnce() -> Result<Vec<u64>>) -> Result<Vec<u64>> {
+    fn owner_scratch(&self, rows: Rows, matrices: &[(u64, u64)], fp8: impl FnOnce() -> Result<Vec<u64>>) -> Result<Vec<u64>> {
         let Some(exl3) = self.exl3(matrices)? else { return fp8() };
-        Ok(v41_routes::owner_bytes(&exl3, usize::try_from(rows)?, self.sms as usize)?.map(|bytes| bytes as u64).to_vec())
+        Ok(v41_routes::owner_bytes(&exl3, rows, self.sms as usize)?.map(|bytes| bytes as u64).to_vec())
     }
 
     pub fn is_exl3(&self, k: u64, n: u64) -> bool { self.trellis.contains_key(&(k, n)) }
@@ -360,9 +360,9 @@ impl<'a> NativePrograms<'a> {
     fn own_programs(&self) -> Result<std::collections::BTreeSet<String>> {
         let mut own = std::collections::BTreeSet::new();
         for layout in self.trellis.values().flatten() {
-            // The vocabulary never projects a prefill unit.
-            let rows = if layout.stem == "head" { cuteafd_core::V41_VOCAB_ROWS } else { v41_routes::MAX_ROWS };
-            own.extend(Matrix::of(layout)?.programs(rows, self.sms as usize));
+            // Of a prefill unit the vocabulary only projects the rows a slot's head holds.
+            let prefill = if layout.stem == "head" { cuteafd_core::V41_VERIFY_ROWS } else { v41_routes::MAX_ROWS };
+            own.extend(Matrix::of(layout)?.programs(Rows { decode: cuteafd_core::V41_VOCAB_ROWS, prefill }, self.sms as usize));
         }
         Ok(own)
     }
@@ -385,8 +385,8 @@ impl<'a> NativePrograms<'a> {
         Ok(())
     }
 
-    fn shared_ffn(&self, rows: u64) -> Result<Vec<u64>> {
-        let mut requests = self.owner_scratch(rows, &SHARED_FFN,
+    fn shared_ffn(&self, rows: u64, decode: bool) -> Result<Vec<u64>> {
+        let mut requests = self.owner_scratch(Rows::of(rows as usize, decode), &SHARED_FFN,
             || Ok(vec![self.scratch(rows, 5120, 2304)?, self.scratch(rows, 2304, 5120)?, 4]))?;
         requests.extend(self.shared_ffn_planes(rows)?);
         Ok(requests)
@@ -396,14 +396,14 @@ impl<'a> NativePrograms<'a> {
     }
 
     /// One card's shared-expert half at `rows`.
-    pub(super) fn shared_half(&self, rows: u64) -> Result<Vec<u64>> {
-        self.owner_scratch(rows, &[(5120, 1152), (1152, 5120)],
+    pub(super) fn shared_half(&self, rows: u64, decode: bool) -> Result<Vec<u64>> {
+        self.owner_scratch(Rows::of(rows as usize, decode), &[(5120, 1152), (1152, 5120)],
             || Ok(vec![self.scratch(rows, 5120, 1152)?, self.scratch(rows, 1152, 5120)?, 16]))
     }
 
     /// Attention query: both up projections and the planes around them. A decode lane's FP8 `wq_a` runs decode programs.
     fn attention_query(&self, rows: u64, decode: bool) -> Result<Vec<u64>> {
-        let mut requests = self.owner_scratch(rows, &[(5120, 1280), (1280, 32768)], || Ok(vec![4,
+        let mut requests = self.owner_scratch(Rows::of(rows as usize, decode), &[(5120, 1280), (1280, 32768)], || Ok(vec![4,
             if decode { self.decode_scratch(rows, 5120, 1280)? } else { self.scratch(rows, 5120, 1280)? },
             self.scratch(rows, 1280, 32768)?]))?;
         requests.extend([
@@ -418,8 +418,8 @@ impl<'a> NativePrograms<'a> {
     }
 
     /// Attention output: scratch at the `unit`, planes at the `reserve`.
-    fn attention_output(&self, reserve: u64, unit: u64) -> Result<Vec<u64>> {
-        let mut requests = self.owner_scratch(unit, &[(32768, 8192), (8192, 5120)],
+    fn attention_output(&self, reserve: u64, unit: u64, decode: bool) -> Result<Vec<u64>> {
+        let mut requests = self.owner_scratch(Rows::of(unit as usize, decode), &[(32768, 8192), (8192, 5120)],
             || Ok(vec![4, self.scratch(unit, 32768, 8192)?, self.scratch(unit, 8192, 5120)?]))?;
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 65536)?,
@@ -445,8 +445,8 @@ impl<'a> NativePrograms<'a> {
         requests
     }
 
-    fn index_query(&self, rows: u64) -> Result<Vec<u64>> {
-        let mut requests = self.owner_scratch(rows, &[(1280, 4096)], || Ok(vec![self.scratch(rows, 1280, 4096)?, 4]))?;
+    fn index_query(&self, rows: u64, decode: bool) -> Result<Vec<u64>> {
+        let mut requests = self.owner_scratch(Rows::of(rows as usize, decode), &[(1280, 4096)], || Ok(vec![self.scratch(rows, 1280, 4096)?, 4]))?;
         requests.push(COMPRESSOR_WORKSPACE);
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 2560)?,
@@ -477,13 +477,15 @@ impl<'a> NativePrograms<'a> {
         };
         let mut requests = vec![crate::serving_capacity::v41_workspace::window(reserve as usize, unit as usize,
             &(0..layers).collect::<Vec<_>>(), scratch)?.bytes() as u64];
-        requests.extend(self.owner_scratch(unit, &[(k, n)], || Ok(Vec::new()))?);
+        requests.extend(self.owner_scratch(Rows::of(unit as usize, decode), &[(k, n)], || Ok(Vec::new()))?);
         Ok(requests)
     }
 
-    fn main_context(&self, rows: u64) -> Result<Vec<u64>> {
+    /// One lane's main context: its commits of up to `decode` rows, and for the first lane the prefill units of `prefill`.
+    fn main_context(&self, lane: Rows) -> Result<Vec<u64>> {
+        let rows = lane.decode.max(lane.prefill) as u64;
         let mut requests = vec![self.projection(rows, 15360, 5120, true)?];
-        requests.extend(self.owner_scratch(rows, &[(15360, 5120), (5120, 512)], || Ok(Vec::new()))?);
+        requests.extend(self.owner_scratch(lane, &[(15360, 5120), (5120, 512)], || Ok(Vec::new()))?);
         requests.extend([cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES as u64; 3]);
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 10240)?,
@@ -523,9 +525,9 @@ impl<'a> NativePrograms<'a> {
     }
 
     /// Scratch of one projection through `mode`'s resident copy of the vocabulary.
-    pub fn head_scratch(&self, mode: Fp8Head, rows: u64, n: u64) -> Result<Vec<u64>> {
+    pub fn head_scratch(&self, mode: Fp8Head, rows: u64, n: u64, decode: bool) -> Result<Vec<u64>> {
         match mode {
-            Fp8Head::Exl3 => self.owner_scratch(rows, &[(5120, n)], || anyhow::bail!("missing EXL3 vocabulary module")),
+            Fp8Head::Exl3 => self.owner_scratch(Rows::of(rows as usize, decode), &[(5120, n)], || anyhow::bail!("missing EXL3 vocabulary module")),
             Fp8Head::Packed => Ok(vec![self.packed_vocabulary_scratch(rows, n)?]),
             _ => Ok(vec![self.vocabulary_scratch(rows, n)?]),
         }
@@ -554,9 +556,9 @@ impl<'a> NativePrograms<'a> {
             // LaneStorage (WP7): HC boundaries, query, output, shared, sparse, router.
             let mut lane = vec![crate::serving_capacity::v41_workspace::hc(r as usize)?.bytes() as u64; 2];
             lane.extend(self.attention_query(u, false)?);
-            lane.extend(self.attention_output(r, u)?);
+            lane.extend(self.attention_output(r, u, false)?);
             if !placed {
-                lane.extend(self.shared_ffn(u)?);
+                lane.extend(self.shared_ffn(u, false)?);
                 lane.extend([
                     cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(r * 10240)?,
                     r * 10240,
@@ -577,7 +579,7 @@ impl<'a> NativePrograms<'a> {
             // Index lane (query, source selection, reindex follower on source 20's GPU).
             let owns_index = !placed || [2usize, 8, 14, 20, 24, 28, 32, 36].iter().any(|&l| v41_attention_gpu(l) == rank);
             if owns_index {
-                let mut index = self.index_query(u)?;
+                let mut index = self.index_query(u, false)?;
                 index.extend(index_selection(r, u));
                 if !placed || v41_attention_gpu(20) == rank { index.extend(index_follower(r, u)); }
                 add(&mut out, "index", index);
@@ -594,7 +596,7 @@ impl<'a> NativePrograms<'a> {
                     u as usize, self.scratch(u, 6144, 25600)? as usize)?.bytes() as u64; gates]);
             }
             if rank == ranks - 1 { add(&mut out, "target taps", vec![r * 30720]); }
-            let head = self.head(ranks, rank, head_mode, cuteafd_core::V41_VERIFY_ROWS as u64)?;
+            let head = self.head(ranks, rank, head_mode, cuteafd_core::V41_VERIFY_ROWS as u64, false)?;
             add(&mut out, "target heads", head.repeat(slots));
         }
         Ok(out)
@@ -603,7 +605,7 @@ impl<'a> NativePrograms<'a> {
     /// One pass's target head on `rank` at `head_rows` rows, with the GEMV
     /// scratch of `head_mode`'s resident copy when target logits project
     /// through it.
-    fn head(&self, ranks: usize, rank: usize, head_mode: Fp8Head, head_rows: u64) -> Result<Vec<u64>> {
+    fn head(&self, ranks: usize, rank: usize, head_mode: Fp8Head, head_rows: u64, decode: bool) -> Result<Vec<u64>> {
         const NORMALIZATION: [u64; 4] = [40960, 16, 10240, 10240];
         // `TargetSamplingWave::allocate`: parameters, masks, scratch, histogram, then the per-row results.
         const MASK: u64 = VOCAB.div_ceil(32) * 4;
@@ -627,7 +629,7 @@ impl<'a> NativePrograms<'a> {
             }
             requests.extend(norm.into_iter().chain(planes(head_rows, &SAMPLER)));
         }
-        if head_mode.target() { requests.extend(self.head_scratch(head_mode, head_rows, VOCAB / ranks as u64)?); }
+        if head_mode.target() { requests.extend(self.head_scratch(head_mode, head_rows, VOCAB / ranks as u64, decode)?); }
         Ok(requests)
     }
 
@@ -655,11 +657,11 @@ impl<'a> NativePrograms<'a> {
                     rank as u8, Category::Workspace, format!("lane {lane} {group}"), requests, Basis::Formula));
                 let mut backbone = vec![crate::serving_capacity::v41_workspace::hc(rows as usize)?.bytes() as u64; 2];
                 backbone.extend(self.attention_query(rows, true)?);
-                backbone.extend(self.attention_output(rows, rows)?);
+                backbone.extend(self.attention_output(rows, rows, true)?);
                 backbone.extend(sparse64(rows, rows));
                 backbone.push(cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 17105)?);
                 if ranks == 1 {
-                    backbone.extend(self.shared_ffn(rows)?);
+                    backbone.extend(self.shared_ffn(rows, true)?);
                     backbone.extend([
                         cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 10240)?,
                         rows * 10240,
@@ -676,7 +678,7 @@ impl<'a> NativePrograms<'a> {
                 if window_batch {
                     add(&mut out, "window batch table", vec![window_batch_bytes(rows)?]);
                 }
-                let mut index = self.index_query(rows)?;
+                let mut index = self.index_query(rows, true)?;
                 index.extend(index_selection(rows, rows));
                 if rank == ranks - 1 { index.extend(index_follower(rows, rows)); }
                 add(&mut out, "index", index);
@@ -690,7 +692,7 @@ impl<'a> NativePrograms<'a> {
                         rows as usize, self.scratch(rows, 6144, 25600)? as usize)?.bytes() as u64; 2]);
                 }
                 if rank == ranks - 1 { add(&mut out, "target taps", vec![rows * 30720]); }
-                add(&mut out, "target head", self.head(ranks, rank, head_mode, rows)?);
+                add(&mut out, "target head", self.head(ranks, rank, head_mode, rows, true)?);
             }
         }
         Ok(out)
@@ -732,9 +734,9 @@ impl<'a> NativePrograms<'a> {
         // EXL3 stages of one lane run one after another over one scratch; FP8 kernels keep their own.
         let dense = [(5120, 1280), (1280, 32768), (5120, 512), (32768, 8192), (8192, 5120), SHARED_FFN[0], SHARED_FFN[1]];
         let shared = match self.exl3(&dense)? {
-            Some(_) => { stage.extend(self.shared_ffn_planes(capacity)?); self.owner_scratch(capacity, &dense, || Ok(Vec::new()))? }
+            Some(_) => { stage.extend(self.shared_ffn_planes(capacity)?); self.owner_scratch(Rows::of(capacity as usize, true), &dense, || Ok(Vec::new()))? }
             None => {
-                stage.extend(self.shared_ffn(capacity)?);
+                stage.extend(self.shared_ffn(capacity, true)?);
                 stage.extend([self.scratch(capacity, 32768, 8192)?, 4]);
                 Vec::new()
             }
@@ -763,7 +765,7 @@ impl<'a> NativePrograms<'a> {
                 ]);
                 if rank == decoder { lane.extend([live * 8; 2]); }
             }
-            if head_mode.draft() { lane.extend(self.head_scratch(head_mode, live, VOCAB / ranks as u64)?); }
+            if head_mode.draft() { lane.extend(self.head_scratch(head_mode, live, VOCAB / ranks as u64, true)?); }
             if rank == decoder {
                 lane.extend(stage.repeat(3));
                 lane.extend(&shared);
@@ -785,8 +787,9 @@ impl<'a> NativePrograms<'a> {
             }
             add(rank, "dSpark request lanes", lane.repeat(lanes as usize));
         }
-        let mut main = self.main_context(rows)?;
-        if lanes > 1 { main.extend(self.main_context(decode_rows)?); }
+        let commits = Rows::of(decode_rows as usize, true);
+        let mut main = self.main_context(Rows { prefill: rows as usize, ..commits })?;
+        if lanes > 1 { main.extend(self.main_context(commits)?); }
         add(decoder, "dSpark main context", main);
         add(decoder, "dSpark windows", [rows * 1024, requests * 128 * 528,
             cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES as u64].repeat(3));
@@ -1008,7 +1011,9 @@ pub(super) mod tests {
         let native = NativePrograms::new(&manifest, 188)?;
         let exl3 = NativePrograms::new(&manifest, 188)?.with_core(&exl3_core(), true)?;
         let dense = |k, n, bits, side| Matrix::Dense { k, n, bits, side, f32: false };
-        let shared = |matrices: &[Matrix], rows: u64| v41_routes::owner_bytes(matrices, rows as usize, 188).unwrap().iter().sum::<usize>() as i64;
+        let charged = |matrices: &[Matrix], rows| v41_routes::owner_bytes(matrices, rows, 188).unwrap().iter().sum::<usize>() as i64;
+        // Every owner here of up to 128 rows decodes, every wider one prefills.
+        let shared = |matrices: &[Matrix], rows: u64| charged(matrices, Rows::of(rows as usize, rows <= 128));
         let fp8 = |matrices: &[(u64, u64)], rows: u64| matrices.iter().map(|&(k, n)| native.scratch(rows, k, n).unwrap() as i64).sum::<i64>();
         let (query, output) = ([dense(5120, 1280, 5, 1), dense(1280, 32768, 5, 1)], [Matrix::WoA { bits: 5 }, dense(8192, 5120, 5, 1)]);
         let ffn = [dense(5120, 2304, 5, 1), dense(2304, 5120, 5, 1)];
@@ -1042,26 +1047,30 @@ pub(super) mod tests {
             let stage = fp8(&[(32768, 8192), (5120, 2304), (2304, 5120)], rows) + 8
                 + [(8192, 5120), (5120, 1280), (1280, 32768), (5120, 512)].map(|(k, n)| arena(rows, k, n, true)).iter().sum::<i64>();
             assert_eq!(grown(&draft, ranks as u8 - 1, "dSpark request lanes")?, shared(&lane, rows) - 3 * stage, "{ranks} RTX drafter");
-            assert_eq!(grown(&draft, ranks as u8 - 1, "dSpark main context")?, shared(&mtp(&[(15360, 5120), (5120, 512)]), 2048)
+            assert_eq!(grown(&draft, ranks as u8 - 1, "dSpark main context")?, charged(&mtp(&[(15360, 5120), (5120, 512)]),
+                Rows { decode: 64, prefill: 2048 })
                 - arena(2048, 15360, 5120, true) - 3 * arena(2048, 5120, 512, false), "{ranks} RTX main context");
         }
-        assert_eq!(total(&exl3.shared_half(2048)?) as i64, shared(&[dense(5120, 1152, 5, 1), dense(1152, 5120, 5, 2)], 2048));
-        assert_eq!(total(&native.shared_half(2048)?) as i64, fp8(&[(5120, 1152), (1152, 5120)], 2048) + 16);
+        assert_eq!(total(&exl3.shared_half(2048, false)?) as i64, shared(&[dense(5120, 1152, 5, 1), dense(1152, 5120, 5, 2)], 2048));
+        assert_eq!(total(&native.shared_half(2048, false)?) as i64, fp8(&[(5120, 1152), (1152, 5120)], 2048) + 16);
         // Both EXL3 heads, whole and halved, up to the widest verify step and draft lane.
         for n in [VOCAB, VOCAB / 2] {
             let head = Matrix::Dense { k: 5120, n: n as usize, bits: 6, side: 1, f32: true };
-            assert_eq!(total(&exl3.head_scratch(Fp8Head::Exl3, 224, n)?) as i64, shared(&[head], 224));
+            for (rows, decode) in [(224, true), (64, false)] {
+                assert_eq!(total(&exl3.head_scratch(Fp8Head::Exl3, rows, n, decode)?) as i64, charged(&[head], Rows::of(rows as usize, decode)));
+            }
         }
         let mut mixed = exl3_core();
         mixed.retain(|stem, _| !stem.contains("wo_b"));
-        assert!(NativePrograms::new(&manifest, 188)?.with_core(&mixed, true)?.attention_output(64, 64).is_err(), "half an owner in EXL3");
+        assert!(NativePrograms::new(&manifest, 188)?.with_core(&mixed, true)?.attention_output(64, 64, true).is_err(), "half an owner in EXL3");
         Ok(())
     }
 
-    /// A head launch above the exact programs' rows needs its own program: the target head verifies up to
-    /// `V41_VOCAB_ROWS`, the widest draft lane proposes 224. A package without it is refused, whole head or halves.
+    /// Heads decode more than 128 rows: the target head verifies up to `V41_VOCAB_ROWS`, the widest draft lane proposes 224.
+    /// Those run the exact programs piece by piece. A prefill slot's head runs V4.1's own, and a package without them is
+    /// refused, whole head or halves.
     #[test]
-    fn a_head_above_128_rows_has_a_program_or_the_package_is_refused() -> Result<()> {
+    fn every_head_step_has_a_program_or_the_package_is_refused() -> Result<()> {
         let draft = cuteafd_core::v41_draft_members(cuteafd_core::V41_MAX_REQUESTS, 7) * 7;
         assert!(v41_routes::DECODE_ROWS < draft && draft <= cuteafd_core::V41_VOCAB_ROWS);
         let manifest = manifest();
@@ -1070,7 +1079,12 @@ pub(super) mod tests {
             let own = exl3.own_programs()?;
             for n in [VOCAB, VOCAB / 2] {
                 let [head] = exl3.exl3(&[(5120, n)])?.context("head")?[..] else { anyhow::bail!("one head per width") };
-                for rows in v41_routes::DECODE_ROWS + 1..=cuteafd_core::V41_VOCAB_ROWS {
+                for rows in [1, v41_routes::DECODE_ROWS, draft, cuteafd_core::V41_VOCAB_ROWS] {
+                    let decode = Rows::of(rows, true);
+                    assert!(head.exact_scratch(decode)?.is_some() && head.programs(decode, sms as usize).is_empty());
+                    assert!(head.scratch_bytes(decode, sms as usize)? <= head.scratch_bytes(Rows::of(v41_routes::DECODE_ROWS, true), sms as usize)?);
+                }
+                for rows in 1..=cuteafd_core::V41_VERIFY_ROWS {
                     let launches = head.launches(rows, sms as usize);
                     assert!(!launches.is_empty() && launches.iter().all(|launch| own.contains(&launch.program)), "{n} {rows} rows");
                     assert!(launches.last().unwrap().program.ends_with("_f32"));
@@ -1289,7 +1303,7 @@ pub(super) mod tests {
                 }
                 // One slot set per GPU; four slot passes' heads in it (prefill slots stay at verify-width 64).
                 assert_eq!(owner(&target, rank, "prefill slots target heads"),
-                    4 * total(&programs.head(ranks, rank as usize, Fp8Head::Off, DECODE_LANE_ROWS)?));
+                    4 * total(&programs.head(ranks, rank as usize, Fp8Head::Off, DECODE_LANE_ROWS, true)?));
                 assert!(owner(&target, rank, "prefill slots lane") > owner(&target, rank, "lane 0 backbone"));
             }
             // The packed arena plus one prompt suffix per request slot.
@@ -1373,7 +1387,7 @@ pub(super) mod tests {
             let one = programs.dspark(&experts, 1024, DECODE_LANE_ROWS, 16, 1, 7, ranks, Fp8Head::Off)?;
             let two = programs.dspark(&experts, 1024, DECODE_LANE_ROWS, 16, 2, 7, ranks, Fp8Head::Off)?;
             assert_eq!(owner(&two, decoder, "dSpark main context") - owner(&one, decoder, "dSpark main context"),
-                total(&programs.main_context(DECODE_LANE_ROWS)?));
+                total(&programs.main_context(Rows::of(DECODE_LANE_ROWS as usize, true))?));
             assert_eq!(owner(&one, decoder, "dSpark windows"), owner(&two, decoder, "dSpark windows"));
             // A lane is capped at the member limit.
             assert!(programs.dspark(&experts, 1024, DECODE_LANE_ROWS, cuteafd_core::V41_MAX_REQUESTS as u64 + 1, 1, 7, ranks,
@@ -1381,7 +1395,7 @@ pub(super) mod tests {
             // Wider decode rows grow lane 1's main context and decode-lane owners.
             let wide_two = programs.dspark(&experts, 1024, 128, 16, 2, 7, ranks, Fp8Head::Off)?;
             assert_eq!(owner(&wide_two, decoder, "dSpark main context") - owner(&one, decoder, "dSpark main context"),
-                total(&programs.main_context(128)?));
+                total(&programs.main_context(Rows::of(128, true))?));
             let lane64 = programs.decode_lanes(64, 1, ranks, Fp8Head::Packed, ranks == 1)?;
             let lane128 = programs.decode_lanes(128, 1, ranks, Fp8Head::Packed, ranks == 1)?;
             let lane256 = programs.decode_lanes(256, 1, ranks, Fp8Head::Packed, ranks == 1)?;
@@ -1419,7 +1433,7 @@ pub(super) mod tests {
                     2 * owner(&one, rank, "dSpark request lanes"));
             }
             assert_eq!(owner(&two, decoder, "dSpark main context")
-                - owner(&one, decoder, "dSpark main context"), total(&programs.main_context(DECODE_LANE_ROWS)?));
+                - owner(&one, decoder, "dSpark main context"), total(&programs.main_context(Rows::of(DECODE_LANE_ROWS as usize, true))?));
             assert_eq!(owner(&two, decoder, "dSpark windows")
                 - owner(&one, decoder, "dSpark windows"), 3 * 128 * 528);
             let lanes_packed = programs.dspark(&experts, 1024, DECODE_LANE_ROWS, 2, 2, 5, ranks, Fp8Head::Packed)?;
@@ -1494,8 +1508,8 @@ pub(super) mod tests {
                 for n in [64640, VOCAB] {
                     assert_eq!(programs.vocabulary_scratch(rows, n)?, 512 + 5120 + 655360);
                     assert_eq!(programs.packed_vocabulary_scratch(rows, n)?, 655360);
-                    assert_eq!(programs.head_scratch(Fp8Head::Packed, rows, n)?, [655360]);
-                    assert_eq!(programs.head_scratch(Fp8Head::All, rows, n)?, [512 + 5120 + 655360]);
+                    assert_eq!(programs.head_scratch(Fp8Head::Packed, rows, n, true)?, [655360]);
+                    assert_eq!(programs.head_scratch(Fp8Head::All, rows, n, true)?, [512 + 5120 + 655360]);
                 }
             }
             assert!(programs.vocabulary_scratch(0, VOCAB).is_err());

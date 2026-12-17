@@ -6,7 +6,7 @@ use crate::families::deepseek_v41::v41_shared_ffn::SharedFfnStorage;
 use crate::families::deepseek_v41::v41_trellis_core::{self, DsparkDenseTrellisWeights};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader_deepseek::serving_capacity::{v41_routes::Matrix, v41_workspace};
+use cuteafd_loader_deepseek::serving_capacity::{v41_routes::{Matrix, Rows}, v41_workspace};
 use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::exl3::{core_layout, core_modules}, OfficialV41Catalog};
 
 struct Stage {
@@ -65,7 +65,7 @@ impl DenseLayouts {
                 sum.checked_add(self.projection_bytes(kind, capacity, false)?).context("dSpark projection wave budget overflow"))
     }
     pub fn chain_scratch_bytes(&self, library: &NativeLibrary, capacity: u32) -> Result<usize> {
-        CoreScratch::device_bytes(library, &self.chain_matrices(), capacity as usize)
+        CoreScratch::device_bytes(library, &self.chain_matrices(), Rows::of(capacity as usize, true))
     }
     pub fn attention_output_bytes(&self, capacity: u32) -> Result<usize> {
         let rows = capacity as usize;
@@ -80,9 +80,10 @@ impl DenseLayouts {
             sum.checked_add(self.projection_bytes(kind, capacity, false)?).context("dSpark attention wave overflow"))
     }
     pub fn shared_ffn_bytes(&self, capacity: u32) -> Result<usize> { SharedFfnStorage::trellis_plane_bytes(capacity) }
-    pub fn main_context_bytes(&self, library: &NativeLibrary, capacity: u32) -> Result<usize> {
-        let rows = capacity as usize;
-        Ok(CoreScratch::device_bytes(library, &self.main_context_matrices(), rows)?
+    pub fn main_context_bytes(&self, library: &NativeLibrary, lane: Rows) -> Result<usize> {
+        let rows = lane.decode.max(lane.prefill);
+        let capacity = u32::try_from(rows)?;
+        Ok(CoreScratch::device_bytes(library, &self.main_context_matrices(), lane)?
             + self.projection_bytes(ProjectionKind::Main, capacity, false)?
             + 3 * self.projection_bytes(ProjectionKind::Kv(0), capacity, true)?
             + 3 * cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES
@@ -100,10 +101,10 @@ impl HeadLayouts {
             halves: [Matrix::of(&core_layout(head, 0, 2)?)?, Matrix::of(&core_layout(head, 1, 2)?)?] })).transpose()
     }
     pub fn whole_scratch(&self, library: &NativeLibrary, rows: usize) -> Result<usize> {
-        CoreScratch::device_bytes(library, &[self.whole], rows)
+        CoreScratch::device_bytes(library, &[self.whole], Rows::of(rows, true))
     }
     pub fn half_scratch(&self, library: &NativeLibrary, rows: usize) -> Result<[usize; 2]> {
-        let [left, right] = self.halves.map(|half| CoreScratch::device_bytes(library, &[half], rows));
+        let [left, right] = self.halves.map(|half| CoreScratch::device_bytes(library, &[half], Rows::of(rows, true)));
         Ok([left?, right?])
     }
 }

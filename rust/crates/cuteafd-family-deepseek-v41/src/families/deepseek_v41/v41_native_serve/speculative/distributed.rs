@@ -23,8 +23,8 @@ impl<'w, 'a> DraftRuntime<'w, 'a, DistributedDsparkChain<'w, 'a>> {
         devices[1].own(|| {
             let lib = devices[1].library;
             let lane_bytes = DistributedDsparkChain::device_bytes(weights, lane_requests, shards[0].tokens().end)?;
-            let mut mains = vec![weights.main_context(capacity, weights.shape().main_context_bytes(capacity)?)?];
-            if lane_count > 1 { mains.push(weights.main_context(decode_rows, weights.shape().main_context_bytes(decode_rows)?)?); }
+            let mains = crate::families::deepseek_v41::v41_experts::dspark::main_context_rows(capacity, decode_rows, lane_count)
+                .into_iter().map(|rows| weights.main_context(rows, weights.shape().main_context_bytes(rows)?)).collect::<Result<Vec<_>>>()?;
             let chains = (0..lane_count).map(|_| DistributedDsparkChain::new(devices, weights, table,
                 shards, lane_requests, lane_bytes)).collect::<Result<Vec<_>>>()?;
             let window = || DsparkWindow::new(lib, requests as usize, capacity,

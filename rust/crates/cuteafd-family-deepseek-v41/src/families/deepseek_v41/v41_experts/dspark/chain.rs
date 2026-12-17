@@ -1,4 +1,5 @@
 //! Draft transformer chain with optional shared embedding and terminal heads.
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
 use crate::shared::decode_graph::{fatal_drain, GraphBank, GraphOwner};
 use super::{DsparkAttentionWave, DsparkStage, DsparkTerminal, DsparkWeights};
 use super::terminal::TerminalRecord;
@@ -175,7 +176,7 @@ impl<'library> DsparkWeights<'library> {
         let bytes = self.stage_bytes(requests)?;
         // The three stages run one after another on the chain's stream.
         let capacity = DsparkAttentionWave::projection_capacity_with_width(requests, self.draft_width)?;
-        let shared = self.dense.as_ref().map(|dense| CoreScratch::new(library, &dense.chain_matrices(), capacity as usize,
+        let shared = self.dense.as_ref().map(|dense| CoreScratch::new(library, &dense.chain_matrices(), Rows::of(capacity as usize, true),
             Tag::drafter_workspace("v41/draft-chain"))).transpose()?;
         let shared = shared.as_ref();
         Ok(DsparkChain {

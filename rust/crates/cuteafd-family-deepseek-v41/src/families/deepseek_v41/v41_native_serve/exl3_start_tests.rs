@@ -13,7 +13,7 @@ use crate::shared::memory::device::Device;
 use anyhow::{Context, Result};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, NativeLibrary};
 use cuteafd_loader_deepseek::{placement::families::deepseek_v41::{owners::{sparse64, NativePrograms}, resident::Fp8Head},
-    serving_capacity::{v41_routes::Matrix, v41_workspace}};
+    serving_capacity::{v41_routes::{Matrix, Rows}, v41_workspace}};
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::exl3::core_layout, formats::trellis_core::CoreSplit, placement::Demand, plan::testing::{write_v41_exl3_hub, V41Exl3Quant, V41_EXL3_MAX, V41_EXL3_MIN},
     read_official_v41_catalog, OfficialV41Catalog};
@@ -90,7 +90,7 @@ fn programs(catalog: &OfficialV41Catalog) -> Result<(Value, Vec<Value>)> {
         matrices.insert(Matrix::of(&core_layout(module, 0, 1)?)?);
         if module.split != CoreSplit::Whole || module.stem == "head" { matrices.insert(Matrix::of(&core_layout(module, 0, 2)?)?); }
     }
-    let own = core_entries(&matrices.into_iter().collect::<Vec<_>>(), 4096, 188);
+    let own = core_entries(&matrices.into_iter().collect::<Vec<_>>(), Rows { decode: 256, prefill: 4096 }, 188);
     let names = own.iter().map(|entry| entry["name"].as_str().unwrap().strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap().to_owned()).collect::<Vec<_>>();
     entries.extend(own);
     Ok((json!({"families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": policies, "v41_programs": names}}, "programs": entries}), entries))
@@ -136,8 +136,8 @@ fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
                 let slot = LocalExpertWave::exl3_device_bytes(&one, cuteafd_core::coordinator_programs::v41_aot_rows(unit).context("unit")?)?;
                 let lane = LocalExpertWave::exl3_device_bytes(&one, super::decode_expert_capacity(decode)?)?;
                 verify(1, slot * slots + lane * usize::from(lanes));
-                let arena = |rows, unit| tp2_ffn::Storage::exl3_storage_bytes(&library, &catalog, &two, rows, unit);
-                verify(2, arena(reserve, unit)? + usize::from(lanes) * arena(decode, decode)?);
+                let arena = |rows, unit, decode| tp2_ffn::Storage::exl3_storage_bytes(&library, &catalog, &two, rows, unit, decode);
+                verify(2, arena(reserve, unit, false)? + usize::from(lanes) * arena(decode, decode, true)?);
             }
         }
     }
@@ -180,9 +180,9 @@ impl<'a> Owners<'a> {
         Ok(if decode { self.query.wave_bytes(rows)? } else { self.query.storage_bytes(rows)? } - rows as usize * 65536)
     }
     fn lane(&self, rows: u32, unit: u32, ranks: usize, decode: bool) -> Result<usize> {
-        Ok(2 * v41_workspace::hc(rows as usize)?.bytes() + self.query(unit, decode)? + self.output.storage_bytes(rows, unit)?
+        Ok(2 * v41_workspace::hc(rows as usize)?.bytes() + self.query(unit, decode)? + self.output.storage_bytes(rows, unit, decode)?
             + SparseAttentionStorage::<'_, 64>::storage_bytes(unit as usize)? + BackboneRouterStorage::storage_bytes(rows, unit)?
-            + if ranks == 1 { self.shared.storage_bytes(rows, unit)? } else { 0 })
+            + if ranks == 1 { self.shared.storage_bytes(rows, unit, decode)? } else { 0 })
     }
 }
 
@@ -209,20 +209,31 @@ fn requested<T>(label: &'static str, build: impl FnOnce() -> Result<T>) -> Resul
 }
 
 impl<'a> Owners<'a> {
-    /// One step of the owners the mock library can run, decoding and prefilling. Their EXL3 matrices share a scratch, so a
-    /// matrix that moves to a stream of its own is refused here ([`CoreScratch::begin`]).
-    fn check_steps(&self) -> Result<()> {
-        for capacity in [64, 2048] {
-            let mut output = self.output.wave(capacity, 1 << 34)?;
-            let mut query = self.query.wave(capacity, 1 << 34)?;
-            let mut shared = self.shared.wave(capacity, 1 << 34)?;
-            for rows in [1, 64, capacity] {
+    /// Steps of the owners the mock library can run. Their EXL3 matrices share a scratch, so a matrix that moves to a stream of
+    /// its own is refused here ([`CoreScratch::begin`]). And each kind of step keeps to its programs: decode to those whose
+    /// rows do not depend on each other, in pieces of at most 128 rows, and prefill to V4.1's own.
+    fn check_steps(&self, fixture: &Fixture, library: &NativeLibrary, entries: &[serde_json::Value]) -> Result<()> {
+        for decode in [true, false] {
+            let capacity = if decode { 256 } else { 2048 };
+            let mut output = self.output.on_storage(self.output.storage(capacity, capacity, decode)?)?;
+            let mut query = if decode { self.query.wave(capacity, 1 << 34)? } else { self.query.on_storage(self.query.storage(capacity, &[0])?)? };
+            let mut shared = self.shared.on_storage(BackboneSharedStorage::new_for(&self.shared, capacity, capacity, decode)?)?;
+            for rows in [1, 64, 128, 129, capacity] {
+                fixture.record_program_launches(library)?;
                 // SAFETY: the mock library launches nothing.
                 unsafe {
                     output.execute(rows).with_context(|| format!("output at {rows} rows"))?;
                     query.execute(rows).with_context(|| format!("query at {rows} rows"))?;
                     shared.execute(rows).with_context(|| format!("shared FFN at {rows} rows"))?;
                 }
+                let mut kinds = BTreeSet::new();
+                for launch in fixture.program_launches(library)? {
+                    let name = entries[launch.index as usize]["name"].as_str().unwrap().strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap();
+                    let decodes = name.starts_with("v41_wo_a_decode_");
+                    anyhow::ensure!(!decodes || launch.scalars[0] <= 128, "{name} launched on {} rows", launch.scalars[0]);
+                    if !decodes { kinds.insert(name.starts_with("v41_")); }
+                }
+                anyhow::ensure!(kinds == BTreeSet::from([!decode]), "{rows} rows, decode {decode}: V4.1's prefill programs ran: {kinds:?}");
             }
         }
         Ok(())
@@ -241,14 +252,15 @@ impl<'a> Owners<'a> {
                     report.equal(format!("{name} at {rows} rows in units of {unit}: allocated against stated"), real, stated as u64);
                 };
                 check("query", if decode { query.wave_bytes(unit)? } else { query.storage_bytes(unit)? },
-                    allocated(&[0], || query.storage(unit, &[0]))?);
-                check("output", output.storage_bytes(rows, unit)?, allocated(&[0], || output.storage(rows, unit))?);
-                check("shared FFN", shared.storage_bytes(rows, unit)?, allocated(&[0], || BackboneSharedStorage::new_for(&shared, rows, unit))?);
-                check("index query", index.wave_bytes(unit)?, allocated(&[0], || index.storage(rows, unit, &[0]))?);
+                    if decode { allocated(&[0], || query.wave(unit, 1 << 34))? } else { allocated(&[0], || query.storage(unit, &[0]))? });
+                check("output", output.storage_bytes(rows, unit, decode)?, allocated(&[0], || output.storage(rows, unit, decode))?);
+                check("shared FFN", shared.storage_bytes(rows, unit, decode)?,
+                    allocated(&[0], || BackboneSharedStorage::new_for(&shared, rows, unit, decode))?);
+                check("index query", index.storage_bytes(unit, decode)?, allocated(&[0], || index.storage(rows, unit, &[0], decode))?);
                 check("window", window.storage_bytes(rows as usize, unit, 1, decode)?,
                     allocated(&[0], || window.build_storage(rows as usize, unit as usize, &[0], decode))?);
-                check("shared halves", tp2::Storage::storage_bytes_for(&halves[0][0], rows, unit)?,
-                    allocated(&[0, 1], || tp2::Storage::new(halves.clone(), rows, unit))?);
+                check("shared halves", tp2::Storage::storage_bytes_for(&halves[0][0], rows, unit, decode)?,
+                    allocated(&[0, 1], || tp2::Storage::new(halves.clone(), rows, unit, decode))?);
             }
         }
         Ok(())
@@ -280,17 +292,17 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                 "input_dim": 6144, "output_dim": 25600, "plan_sms": 0, "label": format!("engram_m{capacity}"),
                 "scratch_bytes": 256}))});
             let plan = NativePrograms::new(&fp8, 188)?.with_core(catalog.exl3_core(), dspark)?;
-            let head = |rank, ranks, rows: usize| CoreScratch::device_bytes(&library,
-                &[Matrix::of(&core_layout(&catalog.exl3_core()["head"], rank, ranks)?)?], rows);
+            let head = |rank, ranks, rows: usize, decode| CoreScratch::device_bytes(&library,
+                &[Matrix::of(&core_layout(&catalog.exl3_core()["head"], rank, ranks)?)?], Rows::of(rows, decode));
             let placement = crate::families::deepseek_v41::v41_backbone_cache::CachePlacement::encoder_decoder();
             for ranks in [1usize, 2] {
                 for (reserve, unit, slots, decode, lanes) in SHAPES {
                     let case = format!("{} drafter {dspark} {ranks} RTX reserve {reserve} unit {unit} decode {decode}", quant.name);
-                    let heads = |rows: usize| -> Result<Vec<usize>> { Ok(if ranks == 1 {
-                        vec![TargetHeadWave::device_bytes(rows)? + head(0, 1, rows)?]
+                    let heads = |rows: usize, decode| -> Result<Vec<usize>> { Ok(if ranks == 1 {
+                        vec![TargetHeadWave::device_bytes(rows)? + head(0, 1, rows, decode)?]
                     } else {
                         let [left, right] = DistributedTargetHead::device_bytes(rows, 64640)?;
-                        vec![left + head(0, 2, rows)?, right + head(1, 2, rows)?]
+                        vec![left + head(0, 2, rows, decode)?, right + head(1, 2, rows, decode)?]
                     }) };
                     let sources = |rank: usize| [2usize, 8, 14, 20].into_iter().filter(|&layer| ranks == 1
                         || placement.attention(layer).unwrap() == rank)
@@ -310,20 +322,20 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                         let follower = |rows: usize, unit| if rank + 1 == ranks { IndexSelectionWave::follower_storage_bytes(rows, unit) } else { Ok(0) };
                         lane("index", owners.index.wave_bytes(decode)? + IndexSelectionWave::storage_bytes(decode as usize, decode as usize)?
                             + follower(decode as usize, decode as usize)?);
-                        lane("target head", heads(decode as usize)?[rank]);
+                        lane("target head", heads(decode as usize, true)?[rank]);
 
                         let mut slot = |name: &str, runtime| report.equal(format!("{case} GPU{rank} prefill {name}"), runtime,
                             group(&slots_plan, rank, &format!("prefill slots {name}")));
                         slot("lane", owners.lane(reserve, unit, ranks, false)?);
                         slot("cache producers", owners.window.storage_bytes(reserve as usize, unit, windows(rank), false)?
                             + CompressorStorage::device_bytes(&sources(rank), reserve as usize, unit as usize)?);
-                        slot("index", owners.index.wave_bytes(unit)? + IndexSelectionWave::storage_bytes(reserve as usize, unit as usize)?
+                        slot("index", owners.index.storage_bytes(unit, false)? + IndexSelectionWave::storage_bytes(reserve as usize, unit as usize)?
                             + follower(reserve as usize, unit as usize)?);
-                        slot("target heads", slots * heads(cuteafd_core::V41_VERIFY_ROWS)?[rank]);
+                        slot("target heads", slots * heads(cuteafd_core::V41_VERIFY_ROWS, false)?[rank]);
                     }
                     // The shared halves are priced from headers before they are loaded.
-                    report.equal(format!("{case} shared halves"), tp2::Storage::storage_bytes_for(&owners.half, reserve, unit)?,
-                        tp2_ffn::Storage::shared_storage_bytes(&library, &catalog, reserve, unit)? as u64);
+                    report.equal(format!("{case} shared halves"), tp2::Storage::storage_bytes_for(&owners.half, reserve, unit, false)?,
+                        tp2_ffn::Storage::shared_storage_bytes(&library, &catalog, reserve, unit, false)? as u64);
                 }
             }
             if dspark {
@@ -335,8 +347,8 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                     let requests = &plan.iter().find(|demand| demand.group == "prefill slots lane").context("lane")?.requests;
                     let (count, bytes) = requested("exl3-start-test-lane", || Ok((
                         [(); 2].map(|()| crate::families::deepseek_v41::v41_hc::HcStorage::new(&library, reserve as usize)),
-                        owners.query.storage(unit, &[0])?, owners.output.storage(reserve, unit)?,
-                        BackboneSharedStorage::new_for(&owners.shared, reserve, unit)?, BackboneRouterStorage::new(&library, reserve, unit)?)))?;
+                        owners.query.storage(unit, &[0])?, owners.output.storage(reserve, unit, false)?,
+                        BackboneSharedStorage::new_for(&owners.shared, reserve, unit, false)?, BackboneRouterStorage::new(&library, reserve, unit)?)))?;
                     // The fixture has no sparse attention. Test builds keep one extra BF16 query-B plane per row.
                     let sparse = sparse64(unit.into(), decode.into());
                     let case = format!("{} lane at {reserve} rows in units of {unit}", quant.name);
@@ -344,7 +356,7 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                     report.equal(format!("{case}: bytes"), bytes as usize - unit as usize * 65536, requests.iter().sum::<u64>() - sparse.iter().sum::<u64>());
                 }
                 fixture.accept_program_launches(&library)?;
-                owners.check_steps()?;
+                owners.check_steps(&fixture, &library, &entries)?;
                 owners.check_allocations(&library, &catalog, &dense, &mut report)?;
             }
         }

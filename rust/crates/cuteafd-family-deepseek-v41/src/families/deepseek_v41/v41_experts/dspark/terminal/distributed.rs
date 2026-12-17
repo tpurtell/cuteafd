@@ -48,7 +48,7 @@ impl<'w, 'a> DistributedDsparkTerminal<'w, 'a> {
             "draft terminal weights must reside on rank 1");
         let head_bytes = DistributedVocabularyWave::device_bytes(capacity * weights.draft_width, shards[0].tokens().end)?;
         let head = DistributedVocabularyWave::new(devices, shards, capacity * weights.draft_width, head_bytes,
-            crate::families::deepseek_v41::v41_tensors::Fp8Head::Draft)?;
+            crate::families::deepseek_v41::v41_tensors::Fp8Head::Draft, true)?;
         Ok(Self {
             terminal: devices[1].own(|| weights.terminal_storage(None, capacity, required[1] - head_bytes[1]))?,
             head,

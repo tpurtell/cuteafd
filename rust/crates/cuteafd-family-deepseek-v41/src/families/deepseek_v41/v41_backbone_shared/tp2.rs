@@ -7,7 +7,7 @@ use crate::shared::memory::device::{Allocation, Device, Event, PeerTransfer, Str
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, Bf16Add, V41Fp8Plan, V41SharedSwiGlu};
-use cuteafd_loader_deepseek::serving_capacity::v41_routes;
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::{self, Rows};
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::rc::Rc;
@@ -44,22 +44,24 @@ impl<'a> Storage<'a> {
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid shared TP2 storage geometry");
         Ok(RankWave::device_bytes(library, unit)? + unit as usize * 10240 + rows as usize * 10240)
     }
-    pub fn storage_bytes_for(weights: &Weights<'_>, rows: u32, unit: u32) -> Result<usize> {
+    pub fn storage_bytes_for(weights: &Weights<'_>, rows: u32, unit: u32, decode: bool) -> Result<usize> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid shared TP2 storage geometry");
-        Ok(RankWave::device_bytes_for(weights, unit)? + unit as usize * 10240 + rows as usize * 10240)
+        Ok(RankWave::device_bytes_for(weights, unit, decode)? + unit as usize * 10240 + rows as usize * 10240)
     }
     /// [`Self::storage_bytes_for`] of EXL3 halves, known before their weights are loaded: one card's up and down matrix.
-    pub fn exl3_storage_bytes(library: &cuteafd_ffi::NativeLibrary, matrices: &[v41_routes::Matrix], rows: u32, unit: u32) -> Result<usize> {
+    pub fn exl3_storage_bytes(library: &cuteafd_ffi::NativeLibrary, matrices: &[v41_routes::Matrix], rows: u32, unit: u32,
+        decode: bool) -> Result<usize> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid shared TP2 storage geometry");
-        Ok(RankWave::exl3_device_bytes(library, matrices, unit)? + unit as usize * 10240 + rows as usize * 10240)
+        Ok(RankWave::exl3_device_bytes(library, matrices, unit, decode)? + unit as usize * 10240 + rows as usize * 10240)
     }
-    pub fn new(weights: [Rc<Vec<Weights<'a>>>; 2], rows: u32, unit: u32) -> Result<Rc<Self>> {
+    /// For units of up to `unit` rows, or with `decode` for decode steps.
+    pub fn new(weights: [Rc<Vec<Weights<'a>>>; 2], rows: u32, unit: u32, decode: bool) -> Result<Rc<Self>> {
         let first = weights[0].first().context("shared TP2 weights absent")?;
-        Self::storage_bytes_for(first, rows, unit)?;
+        Self::storage_bytes_for(first, rows, unit, decode)?;
         let layers = weights[0].len();
-        Ok(Rc::new(Self { execution: tokio::sync::Mutex::new(Execution::new(weights, rows, unit)?), rows, unit, layers }))
+        Ok(Rc::new(Self { execution: tokio::sync::Mutex::new(Execution::new(weights, rows, unit, decode)?), rows, unit, layers }))
     }
 }
 pub struct Wave<'a> {
@@ -71,7 +73,7 @@ impl<'a> Wave<'a> {
         Storage::storage_bytes(library, capacity, capacity)
     }
     pub fn new(weights: [Rc<Vec<Weights<'a>>>; 2], capacity: u32) -> Result<Self> {
-        Ok(Self::on_storage(Storage::new(weights, capacity, capacity)?))
+        Ok(Self::on_storage(Storage::new(weights, capacity, capacity, true)?))
     }
     pub fn on_storage(storage: Rc<Storage<'a>>) -> Self {
         Self { storage, window: crate::shared::memory::row_window::RowWindow::NONE }
@@ -128,12 +130,12 @@ impl<'a> Execution<'a> {
     pub fn contains(&self, layer: usize) -> bool {
         self.ranks.iter().all(|rank| rank.weights.get(layer).is_some_and(|w| w.layer == layer))
     }
-    fn new(weights: [Rc<Vec<Weights<'a>>>; 2], rows: u32, capacity: u32) -> Result<Self> {
+    fn new(weights: [Rc<Vec<Weights<'a>>>; 2], rows: u32, capacity: u32, decode: bool) -> Result<Self> {
         ensure!(!weights[0].is_empty() && weights[0].len() == weights[1].len(), "shared TP2 rank layers differ");
         let d0 = weights[0][0].device;
         let d1 = weights[1][0].device;
         ensure!(d0.id == 0 && d1.id == 1 && std::ptr::eq(d0.library, d1.library), "shared TP2 rank devices differ");
-        let ranks = [RankWave::new(weights[0].clone(), capacity)?, RankWave::new(weights[1].clone(), capacity)?];
+        let ranks = [RankWave::new(weights[0].clone(), capacity, decode)?, RankWave::new(weights[1].clone(), capacity, decode)?];
         let bytes = capacity as usize * 5120 * 2;
         Ok(Self {
             transfers: [PeerTransfer::new(d1,d0)?, PeerTransfer::new(d0,d1)?],
@@ -387,23 +389,23 @@ impl<'a> RankWave<'a> {
         Ok(Self::allocation_sizes(up.scratch_bytes as usize, down.scratch_bytes as usize, capacity).into_iter().sum::<usize>()
             + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2304))
     }
-    pub fn device_bytes_for(weights: &Weights<'_>, capacity: u32) -> Result<usize> {
+    pub fn device_bytes_for(weights: &Weights<'_>, capacity: u32, decode: bool) -> Result<usize> {
         ensure!((1..=4096).contains(&capacity), "invalid shared TP2 capacity");
         match &weights.matrices {
             [Matrix::Fp8 { .. }, Matrix::Fp8 { .. }, Matrix::Fp8 { .. }] => Self::device_bytes(weights.device.library, capacity),
             [Matrix::Trellis(w1), Matrix::Trellis(w3), Matrix::Trellis(w2)] =>
-                weights.device.run(|| Self::exl3_device_bytes(weights.device.library, &shared_ffn_matrices([w1, w3, w2])?, capacity)),
+                weights.device.run(|| Self::exl3_device_bytes(weights.device.library, &shared_ffn_matrices([w1, w3, w2])?, capacity, decode)),
             _ => anyhow::bail!("mixed FP8/EXL3 matrices in shared TP2 weights"),
         }
     }
     /// [`Self::device_bytes_for`] of EXL3 halves, known before their weights are loaded.
     pub fn exl3_device_bytes(library: &cuteafd_ffi::NativeLibrary, matrices: &[v41_routes::Matrix],
-        capacity: u32) -> Result<usize> {
+        capacity: u32, decode: bool) -> Result<usize> {
         ensure!((1..=4096).contains(&capacity), "invalid shared TP2 capacity");
-        Ok(CoreScratch::device_bytes(library, matrices, capacity as usize)? + capacity as usize * (2304 * 3 + 10240)
+        Ok(CoreScratch::device_bytes(library, matrices, Rows::of(capacity as usize, decode))? + capacity as usize * (2304 * 3 + 10240)
             + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2304))
     }
-    pub fn new(weights: Rc<Vec<Weights<'a>>>, capacity: u32) -> Result<Self> {
+    pub fn new(weights: Rc<Vec<Weights<'a>>>, capacity: u32, decode: bool) -> Result<Self> {
         ensure!(!weights.is_empty() && weights.len() <= 40, "shared TP2 needs resident layers");
         let device = weights[0].device;
         ensure!(weights.iter().enumerate().all(|(layer,w)| w.layer == layer && w.device.id == device.id
@@ -430,7 +432,7 @@ impl<'a> RankWave<'a> {
             [Matrix::Trellis(w1), Matrix::Trellis(w3), Matrix::Trellis(w2)] => {
                 let programs = weights[0].programs.context("EXL3 TP2 shared rank wave missing Programs")?;
                 device.run(|| {
-                    let shared = CoreScratch::new(device.library, &shared_ffn_matrices([w1, w3, w2])?, capacity as usize,
+                    let shared = CoreScratch::new(device.library, &shared_ffn_matrices([w1, w3, w2])?, Rows::of(capacity as usize, decode),
                         Tag::workspace("v41/shared-tp2"))?;
                     Ok(RankWaveBackend::Trellis { up: CoreMatrix::new(programs, "ffn.shared_experts.w1", w1, &shared)?,
                         down: CoreMatrix::new(programs, "ffn.shared_experts.w2", w2, &shared)? })
@@ -563,7 +565,7 @@ mod tests {
         for id in 0..2 {
             let device = Device { library: &lib, id };
             let weights = Rc::new(vec![Weights::load(device, &catalog, 0, Weights::load_peak_device_bytes())?]);
-            ranks.push((RankWave::new(weights.clone(), 16)?, RankWave::new(weights, 16)?,
+            ranks.push((RankWave::new(weights.clone(), 16, true)?, RankWave::new(weights, 16, true)?,
                 Allocation::new(device, 16*5120*2, crate::shared::memory::TEST)?, Stream::new(device)?));
         }
         for nonzero in [false, true] {
@@ -637,7 +639,7 @@ mod shared_storage_tests {
         runtime.block_on(unsafe {private.execute(0,16,0,inputs[0].each_ref().map(|a|a.buffer),[&producers[0],&producers[1]])})?;
         let private_rank=private.storage.execution.try_lock().unwrap().ranks[0].output.buffer;
         let mut want=vec![0;16*10240];lib.copy_d2h_quiescent(&mut want,private_rank)?;
-        let storage=Storage::new(weights,48,16)?;
+        let storage=Storage::new(weights,48,16,false)?;
         let mut slots=[Wave::on_storage(storage.clone()),Wave::on_storage(storage.clone())];
         for (i,slot) in slots.iter_mut().enumerate() {
             slot.select_window(RowWindow::within(i*16..i*16+16,48)?)?;
@@ -810,7 +812,9 @@ mod shared_storage_tests {
             // Headers alone price the same storage as the loaded halves.
             let matrices = ["w1", "w2"].map(|name| v41_routes::Matrix::of(&Weights::exl3_layout_for(&catalog, 0, name, rank).unwrap().shared_layout()).unwrap());
             for (rows, unit) in [(64, 64), (8192, 4096)] {
-                assert_eq!(Storage::exl3_storage_bytes(&library, &matrices, rows, unit)?, Storage::storage_bytes_for(&loaded, rows, unit)?);
+                for decode in [false, true] {
+                    assert_eq!(Storage::exl3_storage_bytes(&library, &matrices, rows, unit, decode)?, Storage::storage_bytes_for(&loaded, rows, unit, decode)?);
+                }
             }
         }
 

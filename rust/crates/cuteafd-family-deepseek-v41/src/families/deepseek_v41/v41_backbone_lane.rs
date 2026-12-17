@@ -754,8 +754,8 @@ impl<'a> LaneStorage<'a> {
         Ok(std::rc::Rc::new(Self {
             hc: [crate::families::deepseek_v41::v41_hc::HcStorage::new(weights.library, rows as usize)?,
                 crate::families::deepseek_v41::v41_hc::HcStorage::new(weights.library, rows as usize)?],
-            query: first.query.storage(unit, readers)?, projection: first.projection.storage(rows, unit)?,
-            shared: first.shared.as_ref().map(|w| crate::families::deepseek_v41::v41_backbone_shared::BackboneSharedStorage::new_for(w, rows, unit)).transpose()?,
+            query: first.query.storage(unit, readers)?, projection: first.projection.storage(rows, unit, false)?,
+            shared: first.shared.as_ref().map(|w| crate::families::deepseek_v41::v41_backbone_shared::BackboneSharedStorage::new_for(w, rows, unit, false)).transpose()?,
             router: crate::families::deepseek_v41::v41_backbone_router::BackboneRouterStorage::new(weights.library, rows, unit)?,
             sparse: crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionStorage::new(weights.library, unit as usize, readers)?,
             device: first.device, unit, first_layer,

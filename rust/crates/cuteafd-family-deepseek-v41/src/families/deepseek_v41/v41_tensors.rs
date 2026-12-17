@@ -3,6 +3,7 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, device::Device,
     weight_arena::{DeviceWeightArena, weight_allocation}};
 use super::v41_core_matrix::{matrix, CoreMatrix, CoreScratch};
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_placement::OfficialV41Catalog;
@@ -553,16 +554,17 @@ fn copy_site(mode: Fp8Head, site: Fp8Head) -> Option<bool> {
     enabled.then_some(site == Fp8Head::Draft)
 }
 
-/// GEMV scratch for `rows` rows of a head copy, when `site` uses one (see [`copy_site`]).
+/// GEMV scratch for `rows` rows of a head copy, when `site` uses one (see [`copy_site`]). An EXL3 head also asks whether
+/// it decodes ([`Rows`]): a prefill slot's only projects the last rows of its prompts.
 pub fn fp8_scratch<'a>(library: &'a NativeLibrary, copy: Option<HeadCopy<'_, 'a>>,
-    rows: usize, site: Fp8Head) -> Result<Option<HeadScratch<'a>>> {
+    rows: usize, site: Fp8Head, decode: bool) -> Result<Option<HeadScratch<'a>>> {
     if let Some(HeadCopy::Trellis(weights, programs)) = copy {
         let tag = if site == Fp8Head::Draft {
             Tag::drafter_workspace("v41/draft-head-projection")
         } else {
             Tag::workspace("v41/target-head-projection")
         };
-        let shared = CoreScratch::new(library, &[matrix("head", weights)?], rows, tag)?;
+        let shared = CoreScratch::new(library, &[matrix("head", weights)?], Rows::of(rows, decode), tag)?;
         return Ok(Some(HeadScratch { kind: HeadScratchKind::Trellis(CoreMatrix::new(programs, "head", weights, &shared)?) }));
     }
     let (Some(copy), Some(coarse)) = (copy, copy_site(fp8_head(), site)) else { return Ok(None) };

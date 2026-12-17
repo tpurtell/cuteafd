@@ -13,6 +13,7 @@ mod confidence;
 mod dense;
 #[cfg(test)]
 mod dense_tests;
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
 use dense::{DenseLayouts, HeadLayouts};
 mod projection;
 pub use projection::{DsparkProjection, ProjectionKind};
@@ -117,6 +118,11 @@ fn draft_package(library: &NativeLibrary, catalog: &OfficialV41Catalog, tp2_expe
         .transpose()
 }
 
+/// The main context of each draft lane: all commit decode steps, and the first also takes every prefill unit.
+pub fn main_context_rows(capacity: u32, decode_rows: u32, lanes: usize) -> Vec<Rows> {
+    (0..lanes).map(|lane| Rows { decode: decode_rows as usize, prefill: if lane == 0 { capacity as usize } else { 0 } }).collect()
+}
+
 /// Weight-free sizing of every dSpark owner. Loaded weights size through the
 /// same functions (`DsparkWeights::shape`), so pre-load admission and the
 /// allocations made after loading are the same numbers by construction.
@@ -166,8 +172,9 @@ impl DsparkShape<'_> {
     fn chain_scratch_bytes(&self, capacity: u32) -> Result<usize> {
         self.dense.map_or(Ok(0), |dense| dense.chain_scratch_bytes(self.library, capacity))
     }
-    pub fn main_context_bytes(&self, capacity: u32) -> Result<usize> {
-        match self.dense { Some(dense) => dense.main_context_bytes(self.library, capacity), None => DsparkMainContext::device_bytes(self.library, capacity) }
+    pub fn main_context_bytes(&self, rows: Rows) -> Result<usize> {
+        match self.dense { Some(dense) => dense.main_context_bytes(self.library, rows),
+            None => DsparkMainContext::device_bytes(self.library, rows.decode.max(rows.prefill) as u32) }
     }
     /// The scratch each vocabulary half binds for a distributed lane's `rows`.
     pub fn head_scratch_bytes(&self, rows: usize, split: usize) -> Result<[usize; 2]> {
@@ -337,7 +344,7 @@ impl<'library> DsparkWeights<'library> {
         let (dense_resident, scale_bytes, projection_bytes_per_wave, main_context_additional_bytes_per_wave,
             attention_output_additional_bytes_per_wave) = match &dense {
             Some(dense) => (dense.resident_bytes, [0; 3], dense.projection_wave_bytes(library, capacity)?,
-                dense.main_context_bytes(library, capacity)? - dense.projection_bytes(ProjectionKind::Main, capacity, false)?,
+                dense.main_context_bytes(library, Rows::of(capacity as usize, true))? - dense.projection_bytes(ProjectionKind::Main, capacity, false)?,
                 3 * (dense.attention_output_bytes(capacity)? - dense.projection_bytes(ProjectionKind::OutputB(0), capacity, false)?)),
             None => (0, [shared::packed_scale_bytes(library)?, projection::packed_bytes(library)?, 3 * 1048576],
                 projection::wave_bytes(library, capacity)?, DsparkMainContext::additional_bytes(library, capacity)?,
@@ -436,8 +443,8 @@ impl<'library> DsparkWeights<'library> {
         }
         lane[0] = lane[0].checked_add(shape.peer_chain_bytes(lane_requests)?).context("draft peer lane overflow")?;
         lane[1] = lane[1].checked_add(shape.chain_bytes(lane_requests)?).context("draft lane overflow")?;
-        let mut main = shape.main_context_bytes(context_capacity)?;
-        if lanes > 1 { main = main.checked_add(shape.main_context_bytes(decode_rows)?).context("draft main overflow")?; }
+        let main = main_context_rows(context_capacity, decode_rows, lanes as usize).into_iter().try_fold(0usize, |sum, rows|
+            sum.checked_add(shape.main_context_bytes(rows)?).context("draft main overflow"))?;
         let windows = DsparkWindow::device_bytes(requests as usize, context_capacity)?.checked_mul(3)
             .context("draft windows overflow")?;
         let demand = |gpu, group, bytes: usize| Demand::new(gpu, Category::Drafter, group, bytes as u64, Basis::Exact);
@@ -473,9 +480,10 @@ impl<'library> DsparkWeights<'library> {
                 library.packed_head_workspace(members as usize * width, 5120, 129280)?.max(256),
             _ => library.fp8_w8a16_workspace(members as usize * width, 5120, 129280)?.max(256),
         } };
-        let mut runtime = chain.checked_add(head_scratch).and_then(|n| n.checked_mul(lanes as usize)).context("draft lanes overflow")?
-            .checked_add(shape.main_context_bytes(context_capacity)?).context("draft main overflow")?;
-        if lanes > 1 { runtime = runtime.checked_add(shape.main_context_bytes(decode_rows)?).context("draft second main overflow")?; }
+        let mut runtime = chain.checked_add(head_scratch).and_then(|n| n.checked_mul(lanes as usize)).context("draft lanes overflow")?;
+        for rows in main_context_rows(context_capacity, decode_rows, lanes as usize) {
+            runtime = runtime.checked_add(shape.main_context_bytes(rows)?).context("draft main overflow")?;
+        }
         runtime = runtime.checked_add(DsparkWindow::device_bytes(requests as usize, context_capacity)? * 3)
             .context("draft windows overflow")?;
         Ok((budget.resident_bytes()?, runtime, budget.load_staging_bytes))

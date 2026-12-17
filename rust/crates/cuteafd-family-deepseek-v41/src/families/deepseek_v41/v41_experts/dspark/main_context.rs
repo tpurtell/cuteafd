@@ -1,4 +1,5 @@
 //! Shared main-hidden projection and three independent committed-KV producers.
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
 use crate::shared::decode_graph::{fatal_drain, BindingGraphs};
 use super::{DsparkProjection, DsparkWeights, ProjectionKind};
 use crate::families::deepseek_v41::v41_dspark_cache::{DsparkWindow, WindowChunk, WindowWrite};
@@ -35,15 +36,15 @@ pub struct DsparkMainContext<'weights, 'library> {
 impl<'library> DsparkWeights<'library> {
     pub fn main_context(
         &self,
-        capacity: u32,
+        rows: Rows,
         budget: usize,
     ) -> Result<DsparkMainContext<'_, 'library>> {
-        let library = self.library;
+        let (library, capacity) = (self.library, u32::try_from(rows.decode.max(rows.prefill))?);
         ensure!(
-            self.shape().main_context_bytes(capacity)? <= budget,
+            self.shape().main_context_bytes(rows)? <= budget,
             "dSpark main context exceeds budget"
         );
-        let shared = self.dense.as_ref().map(|dense| CoreScratch::new(library, &dense.main_context_matrices(), capacity as usize,
+        let shared = self.dense.as_ref().map(|dense| CoreScratch::new(library, &dense.main_context_matrices(), rows,
             Tag::drafter_workspace("v41/draft-context"))).transpose()?;
         let shared = shared.as_ref();
         let normalized = DeviceAllocation::aligned_64k(library, capacity as usize * 10240, Tag::drafter_workspace("v41/draft-context"))?;
@@ -175,9 +176,10 @@ impl DsparkMainContext<'_, '_> {
     fn synchronize(&self) -> Result<()> {
         unsafe { self.stream.library.cuda_stream_synchronize(self.stream.raw) }
     }
-    unsafe fn enqueue(&mut self, rows: u32) -> Result<()> {
+    /// The context of one prefill unit, or with `decode` of one decode step's accepted rows.
+    unsafe fn enqueue(&mut self, rows: u32, decode: bool) -> Result<()> {
         let stream = self.stream.raw;
-        self.main.begin(stream);
+        if decode { self.main.begin_decode(stream) } else { self.main.begin(stream) }
         unsafe {
             self.ops
                 .frequencies(self.positions.buffer, self.frequencies.buffer, rows, stream)?;
@@ -249,7 +251,7 @@ impl DsparkMainContext<'_, '_> {
     /// serialize writes and all borrowed outputs through completion/replay.
     pub unsafe fn execute(&mut self, rows: u32) -> Result<()> {
         self.prepare(rows)?;
-        let launched = unsafe { self.enqueue(rows) };
+        let launched = unsafe { self.enqueue(rows, false) };
         let drained = self.synchronize();
         launched.and(drained)?;
         self.ready = Some(rows);

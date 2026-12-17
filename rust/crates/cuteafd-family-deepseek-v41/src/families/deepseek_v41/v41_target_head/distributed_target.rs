@@ -126,7 +126,7 @@ impl<'w, 'a> DistributedTargetHead<'w, 'a> {
         Ok(bytes)
     }
     pub fn new(devices: [Device<'a>; 2], weights: &'w TargetHeadWeights<'a>,
-        vocabulary: [&'w VocabularyShard<'a>; 2], capacity: usize, budgets: [usize; 2]) -> Result<Self> {
+        vocabulary: [&'w VocabularyShard<'a>; 2], capacity: usize, budgets: [usize; 2], decode: bool) -> Result<Self> {
         let bytes = Self::device_bytes(capacity, vocabulary[0].tokens().end)?;
         ensure!(bytes.iter().zip(budgets).all(|(n, budget)| *n <= budget), "distributed target head exceeds budget");
         let rank_downloads = [
@@ -137,7 +137,7 @@ impl<'w, 'a> DistributedTargetHead<'w, 'a> {
         let sampler_bytes = capacity * 129280 * 4 + TargetSamplingWave::device_bytes(capacity, 129280);
         let vocabulary = DistributedVocabularyWave::new(devices, vocabulary, capacity,
             [budgets[0], budgets[1] - capacity * INPUT_STRIDES.iter().sum::<usize>() - sampler_bytes],
-            crate::families::deepseek_v41::v41_tensors::Fp8Head::All)?;
+            crate::families::deepseek_v41::v41_tensors::Fp8Head::All, decode)?;
         let sampler = HeadSampler {
             assembled: devices[1].own(|| DeviceAllocation::new(devices[1].library, capacity * 129280 * 4, Tag::workspace("v41/target-sampler")))?,
             wave: devices[1].own(|| TargetSamplingWave::new(devices[1].library, capacity, 129280))?,
@@ -307,9 +307,9 @@ mod tests {
         let a = devices[0].own(|| VocabularyShard::load(&lib, &catalog, 0..64640, 1 << 30, 16 << 20))?;
         let b = devices[1].own(|| VocabularyShard::load(&lib, &catalog, 64640..129280, 1 << 30, 16 << 20))?;
         let full = devices[1].own(|| VocabularyHead::load(&lib, &catalog, 2 << 30, 16 << 20))?;
-        let mut baseline = devices[1].own(|| norm.wave(&full, 6, TargetHeadWave::device_bytes(6)?))?;
+        let mut baseline = devices[1].own(|| norm.wave(&full, 6, TargetHeadWave::device_bytes(6)?, true))?;
         let mut head = DistributedTargetHead::new(devices, &norm, [&a, &b], 6,
-            DistributedTargetHead::device_bytes(6, 64640)?)?;
+            DistributedTargetHead::device_bytes(6, 64640)?, true)?;
         let residual = Allocation::new(devices[1], 6 * 40960, crate::shared::memory::TEST)?;
         let pre = Allocation::new(devices[1], 6 * 16, crate::shared::memory::TEST)?;
         let data: Vec<u8> = (0..6 * 20480).flat_map(|i| {

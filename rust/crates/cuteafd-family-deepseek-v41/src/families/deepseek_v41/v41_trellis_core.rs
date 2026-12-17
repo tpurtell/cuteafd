@@ -600,6 +600,7 @@ impl<'a> DsparkDenseTrellisWeights<'a> {
 mod tests {
     use super::*;
     use crate::families::deepseek_v41::v41_core_matrix::{CoreMatrix, CoreScratch};
+    use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
     use crate::shared::memory::{device::Allocation, Tag};
     use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 
@@ -1145,7 +1146,7 @@ mod tests {
         // Allocate GPU buffers, tables and one scratch for every route.
         let (widest, tag) = (*ROUTE_ROWS.iter().max().unwrap(), Tag::workspace("v41/test-wo-a"));
         let wo_a = WoAWeights::new(device, gpu_slices, Allocation::new(device, weight_layout::WO_A_TABLE_BYTES, tag)?)?;
-        let shared = CoreScratch::new(library, &[wo_a.matrix()?], widest, tag)?;
+        let shared = CoreScratch::new(library, &[wo_a.matrix()?], Rows { decode: widest, prefill: widest }, tag)?;
         library.copy_h2d(shared.scratch(), &vec![0xa5u8; shared.scratch().bytes])?;
         let matrix = CoreMatrix::wo_a(programs, &wo_a, &shared)?;
         let d_input = Allocation::new(device, widest * 65536, tag)?;
@@ -1168,16 +1169,23 @@ mod tests {
                 ensure!(read(counters, counters.bytes)?.iter().all(|&byte| byte == 0), "{rows} rows left counters behind");
                 Ok(())
             };
-            for rows in ROUTE_ROWS {
+            // Decode steps of more than 128 rows run in pieces, so their first rows are those of a narrower step.
+            let mut decoded = Vec::<u8>::new();
+            for (rows, decode) in ROUTE_ROWS.into_iter().flat_map(|rows| [(rows, true), (rows, false)]) {
                 // SAFETY: every buffer holds `widest` rows and outlives the drained stream.
                 let launch = || unsafe { matrix.launch_wo_a(rows, d_input.buffer, d_freq.buffer, &wo_a, d_out.buffer, stream) };
                 // 1. Eager launch.
-                matrix.begin(stream);
+                if decode { matrix.begin_decode(stream) } else { matrix.begin(stream) }
                 launch()?;
                 unsafe { library.cuda_stream_synchronize(stream)?; }
                 let eager = read(d_out.buffer, rows * 16384)?;
                 ensure!(read(d_input.buffer, input_bytes.len())? == input_bytes, "wo_a changed its input at {rows} rows");
                 zero_counters(rows)?;
+                if decode {
+                    let common = decoded.len().min(eager.len());
+                    ensure!(eager[..common] == decoded[..common], "a decoded row depends on the {rows} rows of its step");
+                    if eager.len() > decoded.len() { decoded = eager.clone(); }
+                }
 
                 // 2. CUDA graph capture + zero output + replay.
                 unsafe { library.cuda_graph_begin_capture(stream)?; }

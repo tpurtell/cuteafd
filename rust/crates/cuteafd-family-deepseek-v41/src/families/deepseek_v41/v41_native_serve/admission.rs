@@ -404,11 +404,11 @@ pub(super) fn admit_startup(
     let workspace = if ranks == 1 { local_workspace(lib, catalog, args, expert_rows)? } else {
         use crate::families::deepseek_v41::v41_experts::{exl3_package, tp2_ffn::Storage};
         let exl3 = catalog.exl3().map(|_| exl3_package(lib.artifact_root(), catalog, 2)).transpose()?;
-        let lane = |rows, unit| match &exl3 {
-            Some(package) => Storage::exl3_storage_bytes(lib, catalog, package, rows, unit),
+        let lane = |rows, unit, decode| match &exl3 {
+            Some(package) => Storage::exl3_storage_bytes(lib, catalog, package, rows, unit, decode),
             None => Storage::storage_bytes(lib, rows, unit, catalog.nvfp4().is_some()),
         };
-        (lane(shape.reserve_rows() as u32, capacity)? + usize::from(lanes) * lane(decode_rows, decode_rows)?) as u64
+        (lane(shape.reserve_rows() as u32, capacity, false)? + usize::from(lanes) * lane(decode_rows, decode_rows, true)?) as u64
     };
     let workspace = if workspace == 0 { Vec::new() } else {
         verify_expert_charges(catalog, &args.native_lib, sms, ranks, capacity, passes, shape.reserve_rows() as u64,

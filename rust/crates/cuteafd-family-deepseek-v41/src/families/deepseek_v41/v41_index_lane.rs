@@ -169,7 +169,7 @@ impl<'w, 'a> IndexLane<'w, 'a> {
             Some(IndexSelectionWave::follower_storage(&source)?)
         } else { None };
         Ok(Rc::new(IndexLaneStorage {
-            query: weights.weights[first].storage(rows, unit, readers)?, source, reindex, device,
+            query: weights.weights[first].storage(rows, unit, readers, false)?, source, reindex, device,
         }))
     }
     pub fn on_storage(weights: &'w IndexLaneWeights<'a>, storage: Rc<IndexLaneStorage<'a>>) -> Result<Self> {

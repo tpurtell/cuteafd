@@ -288,6 +288,9 @@ impl DsparkProjection<'_, '_> {
     pub(super) fn begin(&self, stream: *mut c_void) {
         if let ProjectionBackend::Trellis { matrix, .. } = &self.backend { matrix.begin(stream); }
     }
+    pub(super) fn begin_decode(&self, stream: *mut c_void) {
+        if let ProjectionBackend::Trellis { matrix, .. } = &self.backend { matrix.begin_decode(stream); }
+    }
     /// For a containing attention owner: supplied views must be distinct initialized
     /// buffers on the stream device; drain before releasing this exclusive borrow.
     pub(super) unsafe fn enqueue(

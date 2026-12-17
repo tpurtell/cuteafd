@@ -7,6 +7,7 @@ use crate::shared::memory::{DeviceAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use crate::families::deepseek_v41::v41_trellis_core;
 use crate::families::deepseek_v41::v41_core_matrix::{matrix, CoreMatrix, CoreScratch};
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
@@ -157,12 +158,14 @@ impl<'a> IndexQueryWeights<'a> {
             backend: IndexQueryWeightsBackend::Fp8 { scales },
         })
     }
-    pub fn wave_bytes(&self, capacity: u32) -> Result<usize> {
+    pub fn wave_bytes(&self, capacity: u32) -> Result<usize> { self.storage_bytes(capacity, true) }
+    /// Storage for units of up to `capacity` rows, or with `decode` for decode steps.
+    pub fn storage_bytes(&self, capacity: u32, decode: bool) -> Result<usize> {
         match &self.backend {
             IndexQueryWeightsBackend::Fp8 { .. } => IndexQueryWave::device_bytes(self.library, capacity),
             IndexQueryWeightsBackend::Trellis { wq_b, .. } => {
                 let device = Device { library: self.library, id: self.device_id()? };
-                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &[matrix(WQ_B, wq_b)?], capacity as usize))?;
+                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &[matrix(WQ_B, wq_b)?], Rows::of(capacity as usize, decode)))?;
                 Ok(V41Compressor::WORKSPACE_BYTES + scratch + capacity as usize * 23560
                     + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2560)
                     + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 10240))
@@ -174,9 +177,9 @@ impl<'a> IndexQueryWeights<'a> {
             self.wave_bytes(capacity)? <= budget,
             "index query wave exceeds budget"
         );
-        self.on_storage(self.storage(capacity, capacity, &[self.library.cuda_get_device()?])?)
+        self.on_storage(self.storage(capacity, capacity, &[self.library.cuda_get_device()?], true)?)
     }
-    pub fn storage(&self, rows: u32, unit: u32, readers: &[i32]) -> Result<Rc<IndexQueryStorage<'a>>> {
+    pub fn storage(&self, rows: u32, unit: u32, readers: &[i32], decode: bool) -> Result<Rc<IndexQueryStorage<'a>>> {
         ensure!(unit > 0 && unit <= rows, "index query unit outside reserve");
         let stream = LoadStream { library: self.library, raw: self.library.cuda_stream_create()? };
         let workspace = DeviceAllocation::new(self.library, V41Compressor::WORKSPACE_BYTES, Tag::workspace("v41/index-query"))?;
@@ -196,7 +199,7 @@ impl<'a> IndexQueryWeights<'a> {
                 IndexQueryStorageBackend::Fp8 { fp8, scratch, alpha }
             }
             IndexQueryWeightsBackend::Trellis { programs, wq_b } => {
-                let shared = CoreScratch::new(self.library, &[matrix(WQ_B, wq_b)?], unit as usize, Tag::workspace("v41/index-query"))?;
+                let shared = CoreScratch::new(self.library, &[matrix(WQ_B, wq_b)?], Rows::of(unit as usize, decode), Tag::workspace("v41/index-query"))?;
                 IndexQueryStorageBackend::Trellis(CoreMatrix::new(programs, WQ_B, wq_b, &shared)?)
             }
         };

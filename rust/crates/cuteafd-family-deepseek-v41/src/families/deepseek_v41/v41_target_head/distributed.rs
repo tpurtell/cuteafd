@@ -25,10 +25,11 @@ fn slice(buffer: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result<Cut
     Ok(CuteafdDeviceBuffer { ptr: unsafe { buffer.ptr.cast::<u8>().add(offset).cast() }, bytes, ..buffer })
 }
 impl<'w, 'a> Rank<'w, 'a> {
-    fn new(library: &'a NativeLibrary, weights: &'w VocabularyShard<'a>, capacity: usize, site: Fp8Head) -> Result<Self> {
+    fn new(library: &'a NativeLibrary, weights: &'w VocabularyShard<'a>, capacity: usize, site: Fp8Head,
+        decode: bool) -> Result<Self> {
         let workspace = DeviceAllocation::new(library, V41VocabularyProjection::WORKSPACE_BYTES, Tag::workspace("v41/blas/target-head"))?;
         let native = crate::families::deepseek_v41::v41_tensors::fp8_scratch(library, weights.copy(), capacity,
-            site)?;
+            site, decode)?;
         let projection = if native.is_some() { None } else {
             Some(unsafe { library.v41_vocabulary_shard(workspace.buffer, weights.tokens().len(),
                 crate::shared::target_head::TargetHead::configured().native_mode())? })
@@ -120,7 +121,7 @@ impl<'w, 'a> DistributedVocabularyWave<'w, 'a> {
             V41VocabularyProjection::WORKSPACE_BYTES + capacity * (10240 + (129280 - split) * 4 + 24) + pad])
     }
     pub fn new(devices: [Device<'a>; 2], weights: [&'w VocabularyShard<'a>; 2],
-        capacity: usize, budgets: [usize; 2], site: Fp8Head) -> Result<Self> {
+        capacity: usize, budgets: [usize; 2], site: Fp8Head, decode: bool) -> Result<Self> {
         let split = weights[0].tokens().end;
         ensure!(weights[0].tokens() == (0..split) && weights[1].tokens() == (split..129280),
             "vocabulary shards do not partition the full vocabulary");
@@ -132,8 +133,8 @@ impl<'w, 'a> DistributedVocabularyWave<'w, 'a> {
             devices[rank].run(|| devices[rank].library.cuda_enable_peer(devices[1-rank].id))?;
         }
         Ok(Self {
-            ranks: [devices[0].own(|| Rank::new(devices[0].library, weights[0], capacity, site))?,
-                devices[1].own(|| Rank::new(devices[1].library, weights[1], capacity, site))?],
+            ranks: [devices[0].own(|| Rank::new(devices[0].library, weights[0], capacity, site, decode))?,
+                devices[1].own(|| Rank::new(devices[1].library, weights[1], capacity, site, decode))?],
             merge_stream: Stream::new(devices[1])?,
             remote: Allocation::new(devices[1], capacity * 8, Tag::transport("v41/target-merge"))?,
             merged: Allocation::new(devices[1], capacity * 8, Tag::workspace("v41/target-merge"))?,
@@ -422,8 +423,8 @@ mod tests {
         }).collect();
         devices[1].run(|| lib.copy_h2d(other_input.buffer, &other_values))?;
         let budgets = DistributedVocabularyWave::device_bytes(80, 64640)?;
-        let mut first = DistributedVocabularyWave::new(devices, [&a, &b], 80, budgets, Fp8Head::All)?;
-        let mut second = DistributedVocabularyWave::new(devices, [&a, &b], 80, budgets, Fp8Head::All)?;
+        let mut first = DistributedVocabularyWave::new(devices, [&a, &b], 80, budgets, Fp8Head::All, true)?;
+        let mut second = DistributedVocabularyWave::new(devices, [&a, &b], 80, budgets, Fp8Head::All, true)?;
         let assembled = [Allocation::new(devices[1], 80 * 129280 * 4, crate::shared::memory::TEST)?,
             Allocation::new(devices[1], 80 * 129280 * 4, crate::shared::memory::TEST)?];
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;

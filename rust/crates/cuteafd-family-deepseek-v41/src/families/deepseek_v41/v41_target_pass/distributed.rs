@@ -1283,7 +1283,7 @@ mod tests {
                 )?,
                 PlacedEngram::new(&ew, 16, PlacedEngram::device_bytes(&lib, map, 16)?)?,
                 DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]], 16,
-                    DistributedTargetHead::device_bytes(16, 64640)?)?,
+                    DistributedTargetHead::device_bytes(16, 64640)?, true)?,
                 devices[1]
                     .own(|| TargetTapWave::new(&lib, 16, TargetTapWave::device_bytes(16)?))?,
                 Duration::from_secs(120),
@@ -1325,7 +1325,7 @@ mod tests {
                 DistributedExecution::on_storage(&producers, &producer_storage)?,
                 PlacedEngram::on_storage(&ew, &engram_storage)?,
                 DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]], 16,
-                    DistributedTargetHead::device_bytes(16, 64640)?)?,
+                    DistributedTargetHead::device_bytes(16, 64640)?, true)?,
                 devices[1].own(|| TargetTapWave::on_storage(tap_storage.get().clone()))?,
                 Duration::from_secs(120),
             )?;
@@ -1570,7 +1570,7 @@ mod tests {
         // The prefill slots: two passes on shared storage; slot 0's FFN owner
         // holds the one prefill link (execution lane 2), two return slots of
         // 16 rows; one TP2 FFN arena for both (reserve 32, unit 16).
-        let ffn_storage = tp2_ffn::Storage::new(routed, shared, 20, reserve_rows, unit_rows, [None, None])?;
+        let ffn_storage = tp2_ffn::Storage::new(routed, shared, 20, reserve_rows, unit_rows, false, [None, None])?;
         let link = devices[1].own(|| crate::families::deepseek_v41::v41_experts::coordinator::V41Link::prefill(&lib,
             SparkExperts::new_world(cuteafd_transport::expert::SparkWorld::canonical(peers.len())?, &peers, unit_rows,
                 crate::families::deepseek_v41::v41_native_serve::transport_config(crate::families::deepseek_v41::v41_native_serve::protocol_v2_timing()), 2)?, 2, unit_rows))?;

@@ -8,6 +8,7 @@ use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_shared_ffn::{shared_ffn_matrices, SharedFfn, SharedFfnStorage};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::Rows;
 use crate::families::deepseek_v41::v41_core_matrix::CoreScratch;
 use crate::families::deepseek_v41::v41_trellis_core;
 use crate::shared::dense_trellis::CoreWeights;
@@ -58,7 +59,7 @@ impl<'a> BackboneSharedStorage<'a> {
             result: DeviceAllocation::new(library, result, Tag::workspace("v41/backbone-shared"))?, rows, unit,
         }))
     }
-    pub fn new_for(weights: &BackboneSharedWeights<'a>, rows: u32, unit: u32) -> Result<Rc<Self>> {
+    pub fn new_for(weights: &BackboneSharedWeights<'a>, rows: u32, unit: u32, decode: bool) -> Result<Rc<Self>> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
             "invalid shared expert storage rows/unit");
@@ -68,7 +69,7 @@ impl<'a> BackboneSharedStorage<'a> {
             BackboneSharedBackend::Fp8 { .. } => SharedFfnStorage::new(library, unit)?,
             BackboneSharedBackend::Trellis { programs, weights } => {
                 let (weights, tag) = ([&weights[0], &weights[1], &weights[2]], Tag::workspace("v41/shared-ffn"));
-                let shared = CoreScratch::new(library, &shared_ffn_matrices(weights)?, unit as usize, tag)?;
+                let shared = CoreScratch::new(library, &shared_ffn_matrices(weights)?, Rows::of(unit as usize, decode), tag)?;
                 SharedFfnStorage::new_trellis(library, programs, weights, unit, &shared, tag)?
             }
         };
@@ -246,14 +247,14 @@ impl<'a> BackboneSharedWeights<'a> {
             backend: BackboneSharedBackend::Fp8 { tensors, scales },
         })
     }
-    pub fn storage_bytes(&self, rows: u32, unit: u32) -> Result<usize> {
+    pub fn storage_bytes(&self, rows: u32, unit: u32, decode: bool) -> Result<usize> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
             "invalid shared expert storage rows/unit");
         let inner = match &self.backend {
             BackboneSharedBackend::Fp8 { .. } => SharedFfnStorage::storage_bytes(self.library, unit)?,
             BackboneSharedBackend::Trellis { weights, .. } => SharedFfnStorage::trellis_plane_bytes(unit)?
-                + CoreScratch::device_bytes(self.library, &shared_ffn_matrices([&weights[0], &weights[1], &weights[2]])?, unit as usize)?,
+                + CoreScratch::device_bytes(self.library, &shared_ffn_matrices([&weights[0], &weights[1], &weights[2]])?, Rows::of(unit as usize, decode))?,
         };
         let [input, result] = BackboneSharedStorage::plane_sizes(rows);
         Ok(inner
@@ -261,7 +262,7 @@ impl<'a> BackboneSharedWeights<'a> {
             + result)
     }
     pub fn wave_bytes(&self, capacity: u32) -> Result<usize> {
-        self.storage_bytes(capacity, capacity)
+        self.storage_bytes(capacity, capacity, true)
     }
     /// The buffers a decode step reads, in order (L2 prefetch): w1, w3 (gate
     /// and up) and w2 (down), each followed by its packed scales or trellis planes.
@@ -283,7 +284,7 @@ impl<'a> BackboneSharedWeights<'a> {
             self.wave_bytes(capacity)? <= budget,
             "backbone shared wave exceeds budget"
         );
-        self.on_storage(BackboneSharedStorage::new_for(self, capacity, capacity)?)
+        self.on_storage(BackboneSharedStorage::new_for(self, capacity, capacity, true)?)
     }
     pub fn on_storage(&self, storage: Rc<BackboneSharedStorage<'a>>) -> Result<BackboneSharedWave<'_, 'a>> {
         ensure!(std::ptr::eq(storage.stream.library, self.library)

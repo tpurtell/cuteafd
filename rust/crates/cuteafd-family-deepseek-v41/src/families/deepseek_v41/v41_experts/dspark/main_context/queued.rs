@@ -26,7 +26,7 @@ impl DsparkMainContext<'_, '_> {
             lib.copy_d2d_async(self.input(), input, input.bytes, self.stream.raw)?;
             lib.copy_h2d_async(self.positions.buffer, &self.commit_staging.bytes_mut()[..positions.len()*8], self.stream.raw)?;
             let span = self.timing.begin("context", None, rows as usize, self.stream.raw)?;
-            self.enqueue(rows)?;
+            self.enqueue(rows, true)?;
             for stage in 0..3 {
                 let start = self.capacity as usize*8 + stage*cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES;
                 lib.copy_h2d_async(self.commit_descriptors[stage].buffer,

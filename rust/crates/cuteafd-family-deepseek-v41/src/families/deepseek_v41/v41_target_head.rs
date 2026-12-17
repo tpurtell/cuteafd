@@ -79,6 +79,7 @@ impl<'a> TargetHeadWeights<'a> {
         head: &'w VocabularyHead<'a>,
         capacity: usize,
         budget: usize,
+        decode: bool,
     ) -> Result<TargetHeadWave<'w, 'a>> {
         ensure!(
             TargetHeadWave::device_bytes(capacity)? <= budget,
@@ -87,7 +88,7 @@ impl<'a> TargetHeadWeights<'a> {
         let workspace =
             DeviceAllocation::new(self.library, V41VocabularyProjection::WORKSPACE_BYTES, Tag::workspace("v41/blas/target-head"))?;
         let native = crate::families::deepseek_v41::v41_tensors::fp8_scratch(self.library, head.copy(), capacity,
-            crate::families::deepseek_v41::v41_tensors::Fp8Head::All)?;
+            crate::families::deepseek_v41::v41_tensors::Fp8Head::All, decode)?;
         let projection = if native.is_some() { None } else {
             Some(unsafe { self.library.v41_vocabulary_head(workspace.buffer,
                 crate::shared::target_head::TargetHead::configured().native_mode())? })

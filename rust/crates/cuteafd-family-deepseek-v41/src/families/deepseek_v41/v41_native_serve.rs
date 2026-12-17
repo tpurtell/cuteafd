@@ -736,9 +736,9 @@ fn worker(
     use crate::families::deepseek_v41::v41_target_pass::TargetTapWave;
     let decode_rows_usize = decode_rows as usize;
     let decode_head = || head_weights.wave(&vocabulary, decode_rows_usize,
-        TargetHeadWave::device_bytes(decode_rows_usize)?);
+        TargetHeadWave::device_bytes(decode_rows_usize)?, true);
     let prefill_head = || head_weights.wave(&vocabulary, cuteafd_core::V41_VERIFY_ROWS,
-        TargetHeadWave::device_bytes(cuteafd_core::V41_VERIFY_ROWS)?);
+        TargetHeadWave::device_bytes(cuteafd_core::V41_VERIFY_ROWS)?, false);
     // A decode lane: every owner private at decode width.
     // Each component under its own ledger scope (the plan == runtime check
     // names the one that differs).

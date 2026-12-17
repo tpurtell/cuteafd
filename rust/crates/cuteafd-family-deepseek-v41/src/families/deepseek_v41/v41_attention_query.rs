@@ -12,7 +12,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan};
-use cuteafd_loader_deepseek::serving_capacity::v41_routes::Matrix;
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::{Matrix, Rows};
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
@@ -248,7 +248,7 @@ impl<'a> AttentionQueryWeights<'a> {
                         }
                     })
                     .sum();
-                bytes += device.run(|| CoreScratch::device_bytes(self.library, &query_matrices(wq_a, wq_b)?, unit as usize))?;
+                bytes += device.run(|| CoreScratch::device_bytes(self.library, &query_matrices(wq_a, wq_b)?, Rows::of(unit as usize, decode)))?;
                 Ok(bytes)
             }
         }
@@ -323,7 +323,7 @@ impl<'a> AttentionQueryWeights<'a> {
                 QueryStorageBackend::Fp8 { kernels, scratch, alpha }
             }
             QueryWeightsBackend::Trellis { programs, wq_a, wq_b } => {
-                let shared = CoreScratch::new(self.library, &query_matrices(wq_a, wq_b)?, unit as usize, Tag::workspace("v41/attention-query"))?;
+                let shared = CoreScratch::new(self.library, &query_matrices(wq_a, wq_b)?, Rows::of(unit as usize, decode), Tag::workspace("v41/attention-query"))?;
                 QueryStorageBackend::Trellis { up: CoreMatrix::new(programs, "attn.wq_a", wq_a, &shared)?,
                     down: wq_b.as_ref().map(|wq_b| CoreMatrix::new(programs, "attn.wq_b", wq_b, &shared)).transpose()? }
             }

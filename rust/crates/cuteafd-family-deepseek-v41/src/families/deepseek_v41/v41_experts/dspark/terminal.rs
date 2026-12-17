@@ -69,7 +69,7 @@ impl<'library> DsparkWeights<'library> {
             ensure!(weights.device_id() == library.cuda_get_device()?, "dSpark head device differs");
             let workspace = DeviceAllocation::new(library, V41VocabularyProjection::WORKSPACE_BYTES, Tag::drafter_workspace("v41/draft-terminal"))?;
             let fp8_scratch = crate::families::deepseek_v41::v41_tensors::fp8_scratch(library, weights.copy(),
-                capacity * self.draft_width, crate::families::deepseek_v41::v41_tensors::Fp8Head::Draft)?;
+                capacity * self.draft_width, crate::families::deepseek_v41::v41_tensors::Fp8Head::Draft, true)?;
             let kernel = if fp8_scratch.is_some() { None } else {
                 Some(unsafe { library.v41_vocabulary_head(workspace.buffer, cuteafd_ffi::programs::HeadMode::Gemm)? })
             };

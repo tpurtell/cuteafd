@@ -254,7 +254,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             ))?,
             admission::scoped(d, "engram", || PlacedEngram::new(&ew, capacity as usize, PlacedEngram::device_bytes(&lib, map, capacity as usize)?))?,
             admission::scoped(d, "target head", || DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]], capacity as usize,
-                DistributedTargetHead::device_bytes(capacity as usize, 64640)?))?,
+                DistributedTargetHead::device_bytes(capacity as usize, 64640)?, true))?,
             admission::scoped(d, "target taps", || devices[1]
                 .own(|| TargetTapWave::new(&lib, decoder_capacity as usize, TargetTapWave::device_bytes(decoder_capacity as usize)?)))?,
             Duration::from_secs(120),
@@ -323,7 +323,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             DistributedExecution::on_storage(&producers, &producer_storage)?,
             PlacedEngram::on_storage(&ew, &engram_storage)?,
             admission::scoped(p, "target heads", || DistributedTargetHead::new(devices, &hw, [&vocab[0], &vocab[1]],
-                cuteafd_core::V41_VERIFY_ROWS, DistributedTargetHead::device_bytes(cuteafd_core::V41_VERIFY_ROWS, 64640)?))?,
+                cuteafd_core::V41_VERIFY_ROWS, DistributedTargetHead::device_bytes(cuteafd_core::V41_VERIFY_ROWS, 64640)?, false))?,
             devices[1].own(|| TargetTapWave::on_storage(tap_storage.get().clone()))?,
             Duration::from_secs(120),
         )
@@ -380,13 +380,13 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // Routed EXL3 experts run their own package and always load through the mount (#887).
     let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
         lib.artifact_root(), &catalog, 2)).transpose()?;
-    let ffn_bytes = |rows: u32, unit: u32| -> Result<usize> { match format {
+    let ffn_bytes = |rows: u32, unit: u32, decode: bool| -> Result<usize> { match format {
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Exl3 => tp2_ffn::Storage::exl3_storage_bytes(&lib, &catalog,
-            exl3.as_deref().context("EXL3 package")?, rows, unit),
+            exl3.as_deref().context("EXL3 package")?, rows, unit, decode),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Nvfp4 => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, true),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Native => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, false),
     } };
-    let ffn_arenas = ffn_bytes(prefill_reserve as u32, capacity)? + usize::from(lanes) * ffn_bytes(decode_rows, decode_rows)?;
+    let ffn_arenas = ffn_bytes(prefill_reserve as u32, capacity, false)? + usize::from(lanes) * ffn_bytes(decode_rows, decode_rows, true)?;
     admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 2, capacity,
         slots, prefill_reserve, decode_rows, lanes, ffn_arenas as u64)?;
     // Both Spark transport lanes live on GPU1 and reserve one wave each, sized
@@ -529,7 +529,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // The prefill slots' TP2 FFN: one execution arena per GPU at the unit cap,
     // its planes at the reserve (WP7), every slot's wave on it.
     let ffn_storage = tp2_ffn::Storage::new(routed.clone(), shared.clone(), expert_layers, prefill_reserve as u32,
-        capacity, [None, None])?;
+        capacity, false, [None, None])?;
     // Decode lanes own a link each at decode width; prefill slot 0 holds the
     // one prefill link (endpoint after the lanes'), every slot's units send on it.
     let mut decode_transport = |lane: usize| -> Result<_> {
