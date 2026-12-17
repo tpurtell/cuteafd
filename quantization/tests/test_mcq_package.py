@@ -746,6 +746,25 @@ def test_the_gpu_memory_limit_is_in_the_provenance_and_not_in_the_identity(refer
     assert "gpu_memory" not in json.loads((reference[1] / "run.json").read_text())["provenance"]     # no GPU
 
 
+def test_attention_outputs_in_host_memory_give_the_same_package(reference, snapshot, tmp_path, monkeypatch):
+    """A discrete card's host keeps them in memory when it has room; the tiny runs otherwise take the unified profile."""
+    admit, scratch, memory = cli._admit, journaling.Journal.scratch, []
+    monkeypatch.setattr(cli, "_admit", lambda *arguments: (admit(*arguments)[0], True))
+    monkeypatch.setattr(journaling.Journal, "scratch", lambda self, unit, name, **options: (
+        memory.append((name, options)), scratch(self, unit, name, **options))[1])
+    root, output = tmp_path / "root", tmp_path / "output"
+    recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output))
+    tiny.prepare(root, monkeypatch.setattr)
+    cli.run(recipe, root, device="cpu", workers=2, witness=True, budgets=tiny.BUDGETS)
+    assert ("attention", dict(memory=True)) in memory
+    ours, theirs = package_files(output / NAME), package_files(reference[2])
+    assert ours.keys() == theirs.keys() and all(ours[name] == theirs[name] for name in ours if name.endswith(".safetensors"))
+    for path in sorted((root / "journal/layers").iterdir()):
+        ours, theirs = (json.loads((base / "journal/layers" / path.name).read_text())["evidence"]
+                        for base in (root, reference[1]))
+        assert all(ours[key] == theirs[key] for key in ours if key != "prefetch")
+
+
 def test_run_needs_an_admission_and_the_same_identity(reference, snapshot, tmp_path, monkeypatch):
     import shutil
     root, output = tmp_path / "root", tmp_path / "output"

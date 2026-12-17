@@ -51,7 +51,8 @@ is the smallest runnable one. Rules that every adapter keeps:
 - Use the pinned fork's or the vendor's own arithmetic for the block. Do not
   re-derive attention or activation math here.
 - Per-unit intermediates go to ``context.scratch(name)`` (layer-local, on
-  disk); delete a store when its last reader is done. Nothing of calibration
+  disk); delete a store when its last reader is done. A routed layer's MoE input (``normalized``)
+  and attention output (``attention``) go to ``context.routed_inputs()``, which keeps both off the disk. Nothing of calibration
   size stays in memory across captures except the routed layer's input bank.
 - Attention over a long record never builds a ``[T, T]`` tensor: split the query rows
   into blocks, bounded in bytes where the arithmetic does not depend on the block size
@@ -138,7 +139,9 @@ class Adapter:
     def working_set(self, workers) -> dict:
         """``dict(device={owner: bytes}, disk={owner: bytes})`` at the peak, from geometry: the
         routed layer's bank, sum, routes, weights, Hessians and workspaces; the two activation
-        boundaries and the largest scratch. Admission sums these before layer 0."""
+        boundaries and the largest scratch. Admission sums these before layer 0. An adapter that uses
+        ``context.routed_inputs()`` adds ``attention``, the bytes of one layer's attention outputs: they stay in host
+        memory when it has that much to spare."""
         raise NotImplementedError
 
     def read_plan(self, unit) -> list[sourcing.ReadUnit]:

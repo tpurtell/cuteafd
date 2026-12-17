@@ -761,9 +761,9 @@ class Adapter:
         c, tokens, width = self.config, self.tokens("embed"), self.width
         intermediate = c.moe_intermediate_size
         edge = tokens * c.hc_count * width * 2
-        # The pass keeps the routed phase's inputs (attention output, MoE input); its core Hessians are fed
-        # during the forward.
-        scratch = tokens * 2 * 2 * width
+        # The pass keeps the attention output, in host memory where that fits; the MoE input is the input bank, and the
+        # core Hessians are fed during the forward.
+        attention = tokens * 2 * width
         device = dict(input_bank=tokens * width * 2, output_sum=tokens * width * 4,
                       routes=tokens * 2 * c.num_experts_per_tok * (4 + 8 + 8 + 8 + 4 + 4),
                       # each record's routes from its recording forward (int64 ids, FP32 weights, int32
@@ -774,7 +774,7 @@ class Adapter:
         heads = (c.ngram_size - 1) * c.heads_per_ngram
         host = {} if self.ple is None else dict(
             ple_rows=tokens * heads * (c.ple_embed_dim // heads * 2 + 2 * 8))
-        return dict(device=device, disk=dict(edge=2 * edge, scratch=scratch), host=host)
+        return dict(device=device, disk=dict(edge=2 * edge, scratch=attention), host=host, attention=attention)
 
     # Reading.
     def read_plan(self, unit):
@@ -1083,7 +1083,7 @@ class Adapter:
         routed = ("attention", "normalized")
         if unit == DRAFTER:
             # Only the routed phase's inputs: the drafter's dense part is native.
-            self._recorded(module, context, dict(mlp=context.scratch("mlp")), dict(mlp=routed))
+            self._recorded(module, context, dict(mlp=context.routed_inputs()), dict(mlp=routed))
             return
         layer, prefix = module, self._prefix(module.index)
         block = layer.block
@@ -1098,13 +1098,13 @@ class Adapter:
             hessians = {tap: context.hessian(next(iter(weights.values())).shape[1])
                         for tap, weights in zip(taps, captures)}
             with calibrate.HessianFeed(hessians, device) as feed:
-                self._recorded(layer, context, dict(mlp=context.scratch("mlp")), dict(mlp=routed), feed)
+                self._recorded(layer, context, dict(mlp=context.routed_inputs()), dict(mlp=routed), feed)
             for tap, weights in zip(taps, captures):
                 yield calibrate.Capture(modules=weights, widths=self.core_widths, hessian=hessians.pop(tap))
             return
         if not core:
             # Without core widths only the routed phase's inputs are kept: no core capture reads the rest.
-            self._recorded(layer, context, dict(mlp=context.scratch("mlp")), dict(mlp=routed))
+            self._recorded(layer, context, dict(mlp=context.routed_inputs()), dict(mlp=routed))
             return
         # Verification: the core inputs are kept for ``rows()``.
         stores = dict(x=context.scratch("attention-input"), o=context.scratch("o-input"), mlp=context.scratch("mlp"))

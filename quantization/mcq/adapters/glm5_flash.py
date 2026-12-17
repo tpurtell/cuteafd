@@ -405,9 +405,10 @@ class Adapter:
                       routes=tokens * 2 * 8 * (4 + 8 + 8 + 8 + 4 + 4),
                       **encode.group_bytes(width, intermediate, workers=workers, group_size=GROUP_SIZE,
                                            chunk_rows=CHUNK_ROWS))
-        # The attention output and the MLP input of every record; the core Hessians are fed during the forward.
+        # A dense layer's attention output and MLP input of every record (a routed one's MLP input is the input bank, and its
+        # attention output waits in host memory where that fits); the core Hessians are fed during the forward.
         disk = dict(edge=2 * edge, scratch=2 * tokens * width * 2)
-        return dict(device=device, disk=disk)
+        return dict(device=device, disk=disk, attention=tokens * width * 2)
 
     # Reading.
     def read_plan(self, unit):
@@ -512,7 +513,7 @@ class Adapter:
         block, prefix = module, self._layer_prefix(self._index(unit))
         captures = {tap: {prefix + leaf: flash.module(block, leaf).weight for leaf in leaves}
                     for tap, leaves in self._taps(block.layer_idx).items()}
-        mlp = context.state["mlp"] = context.scratch("mlp")
+        mlp = context.state["mlp"] = context.routed_inputs()
         # Only what the routed phase and ``finish`` read again is kept: the attention output (not the mHC streams it
         # expands to, four times the bytes) and the MLP input.
         kept = ("attention", "normalized")
