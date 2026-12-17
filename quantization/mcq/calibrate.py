@@ -508,6 +508,42 @@ class UnitContext:
         return self.placed
 
 
+class Boundary:
+    """``write()`` on a thread of its own, or with ``beside`` False at once. A context manager: leaving it waits for the
+    thread and raises its error, unless the block failed first. ``failed`` is set on that error."""
+
+    def __init__(self, write, device, *, beside):
+        self._write, self._device, self._error, self._thread = write, torch.device(device), None, None
+        self.failed = threading.Event()
+        if beside:
+            self._thread = threading.Thread(target=self._run, name="mcq-boundary", daemon=True)
+            self._thread.start()
+        else:
+            self._run()
+            self.__exit__(None, None, None)
+
+    def _run(self):
+        try:
+            if self._device.type == "cuda":
+                torch.cuda.set_device(self._device)
+            with torch.inference_mode():
+                self._write()
+        except BaseException as error:  # noqa: BLE001 - raised on the caller's thread
+            self._error = error
+            self.failed.set()
+        finally:
+            self._write = None          # with the routed sum in it
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        if self._thread is not None:
+            self._thread.join()
+        if kind is None and self._error is not None:
+            raise self._error
+
+
 class RoutedInputs:
     """A record store whose ``normalized`` rows go straight into the expert bank's place on the device, in corpus order,
     and are handed back as views of it. The rest of each record goes to ``store``."""
@@ -782,16 +818,20 @@ class CausalPass:
 
     ``attention_in_memory``: the routed layers' attention outputs wait for ``finish`` in host memory, not on disk.
 
+    ``beside_encode``: the device has room to write a layer's next boundary while its experts encode. Only a layer whose
+    experts go by twice (``mix``) can: its first read already gives the routed sum. Without it, the boundary is written
+    between the two.
+
     ``mix`` (``allocate.Split``): the decoder's routed experts take widths chosen layer by layer (``predict.Mix``), with
     ``mix_room`` device bytes for Hessians that wait for their encode.
     """
 
     def __init__(self, adapter, prefetcher, journal, outputs, *, contract, profile, device,
                  workers=None, cache=None, witness=False, hooks=None, held_out=None, reply_ref=None, carried=None,
-                 mix=None, mix_room=0, attention_in_memory=False):
+                 mix=None, mix_room=0, attention_in_memory=False, beside_encode=False):
         self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
         self.outputs, self.mix, self.mix_room = tuple(outputs), mix, mix_room
-        self.attention_in_memory = attention_in_memory
+        self.attention_in_memory, self.beside_encode = attention_in_memory, beside_encode
         names = [output.key for output in self.outputs]
         if len(set(names)) != len(names):
             raise ValueError(f"one output per key; name outputs that share a codebook: {names}")
@@ -856,6 +896,24 @@ class CausalPass:
         from . import predict
         output, = self.outputs
         return predict.Mix(self.mix, layer, output.codec, self.mix_room)
+
+    def _boundary(self, unit, module, context, combined, bank, evidence):
+        """Writes the unit's output, the next unit's input. It becomes the edge when the unit seals."""
+        edge = self.journal.next_edge(unit)
+
+        def write():
+            state = xxhash.xxh3_128()
+            for record in self.adapter.finish(module, context, combined, bank):
+                for value in record.values():
+                    if value.is_floating_point() and not bool(torch.isfinite(value).all()):
+                        raise ValueError(f"{unit} produced nonfinite activations")
+                    if self.witness:
+                        state.update(tensor_digest(value).encode())
+                edge.append(record)
+            edge.drain()
+            if self.witness:
+                evidence["frontier"] = state.hexdigest()
+        return write
 
     def _record(self, evidence, codec, name, tensors):
         evidence["modules"][f"{codec}:{name}"] = self.journal.packed(f"{codec}:{name}", tensors)
@@ -965,7 +1023,7 @@ class CausalPass:
                                      {f"k{bits}.{key}": value for bits, tensors in packed.items()
                                       for key, value in tensors.items()})
                         output.sink.core(unit, name, packed, metrics)
-        combined = bank = None
+        combined = bank = boundary = None
         if core is not None and (spec is None or not core.parallel):
             commit_core()
             core = None
@@ -1025,12 +1083,22 @@ class CausalPass:
                 for output in self.outputs:
                     output.sink.original(unit, lease)
 
+            def routed_sum():
+                combined = reducer.finish()
+                if means is not None:
+                    evidence["reply_ref"] = self.reply_ref.save(unit, means)
+                if beside is not None:
+                    self.carried.finish(beside)
+                return combined
+
             fit = functools.partial(encoding.fit_groups, bank, spec, math, prefetcher=self.prefetcher,
                                     contract=self.contract, workers=self.workers, device=self.device, observer=mix)
             targets = self.targets
             if mix is not None:
-                fit(predict_reads, codecs=(), commit=lambda group, results: None, reducer=None,
-                    progress=lambda done: journal.progress(phase="predict", groups_done=done))
+                # The source experts' replay needs no encode: it goes with the first read, the next boundary after it.
+                fit(predict_reads, codecs=(), commit=lambda group, results: None, reducer=reducer, means=means,
+                    beside=beside, progress=lambda done: journal.progress(phase="predict", groups_done=done))
+                combined, reducer = routed_sum(), None
                 widths = mix.choose()
                 self.outputs[0].sink.plan.decide(widths)
                 targets = tuple(replace(target, widths=widths) for target in targets)
@@ -1038,27 +1106,22 @@ class CausalPass:
                 evidence["hessians_kept"], evidence["hessians_rebuilt"] = mix.kept, mix.rebuilt
                 timing.mark("predict_ns")
                 journal.progress(phase="experts", groups_done=0)
-            fit(groups, codecs=targets, commit=commit, reducer=reducer, witness=self.witness, progress=progress,
-                original=original, means=means, beside=beside)
-            journal.progress(phase="replay")
-            combined = reducer.finish()
-            if means is not None:
-                evidence["reply_ref"] = self.reply_ref.save(unit, means)
-            if beside is not None:
-                self.carried.finish(beside)
-                beside = None
-        edge = journal.next_edge(unit)
-        state = xxhash.xxh3_128()
-        for record in adapter.finish(module, context, combined, bank):
-            for value in record.values():
-                if value.is_floating_point() and not bool(torch.isfinite(value).all()):
-                    raise ValueError(f"{unit} produced nonfinite activations")
-                if self.witness:
-                    state.update(tensor_digest(value).encode())
-            edge.append(record)
-        if self.witness:
-            evidence["frontier"] = state.hexdigest()
-        del combined, bank, module
+                boundary = Boundary(self._boundary(unit, module, context, combined, bank, evidence), self.device,
+                                    beside=self.beside_encode)
+                del combined
+                with boundary:
+                    fit(groups, codecs=targets, commit=commit, reducer=None, witness=self.witness, progress=progress,
+                        original=original, stop=boundary.failed)
+                    journal.progress(phase="replay")
+            else:
+                fit(groups, codecs=targets, commit=commit, reducer=reducer, witness=self.witness, progress=progress,
+                    original=original, means=means, beside=beside)
+                journal.progress(phase="replay")
+                combined, reducer = routed_sum(), None
+        if boundary is None:
+            self._boundary(unit, module, context, combined, bank, evidence)()
+            del combined
+        del bank, module
         stats = self.prefetcher.stats()
         evidence["prefetch"] = {key: stats[key] for key in ("wait_seconds", "worst_wait_seconds", "bytes_copied")}
         journal.progress(phase="seal")
