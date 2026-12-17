@@ -925,6 +925,118 @@ def test_v41s_abi_tables_are_what_the_engines_tests_run_on(monkeypatch):
         assert _abi_names(kernels / f"{module}.py", function, arguments) == table[name], name
 
 
+def test_v41_fused_decode_source_abi_matches_engine_contract():
+    """Pin SparkInfer's `v41_mul1_decode.py` fused-decode export metadata (ordered operands,
+    scalars, `abi_version`, `codebook`, `counters_zero_on_create`, `exact_row_cap`, scratch
+    keys) directly against the Rust engine contract in `v41_core_matrix.rs` and `v41_routes.rs`."""
+    sparkinfer = Path(os.environ.get("CUTEAFD_SPARKINFER_SOURCE_DIR", ROOT / "third_party/sparkinfer"))
+    fused_src = sparkinfer / "b12x/integration/cuteafd/v41_mul1_decode.py"
+    if not fused_src.is_file():
+        pytest.skip("the pinned SparkInfer has no V4.1 fused-decode exporter yet")
+
+    tree = ast.parse(fused_src.read_text(encoding="utf-8"))
+    module_consts = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            try:
+                module_consts[node.targets[0].id] = ast.literal_eval(node.value)
+            except (ValueError, TypeError):
+                pass
+    fn = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "compile_v41_mul1_fused_aot"
+    )
+    assigned = {
+        node.targets[0].id: node.value
+        for node in fn.body
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+    }
+    call = next(
+        node for node in ast.walk(fn)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "compile_program"
+    )
+    kw = {k.arg: k.value for k in call.keywords}
+
+    def eval_const(node):
+        if isinstance(node, ast.Name) and node.id in module_consts:
+            return module_consts[node.id]
+        return ast.literal_eval(node)
+
+    # Extract ordered Operand names passed to compile_program(operands=...).
+    ops_node = kw["operands"]
+    if isinstance(ops_node, ast.Name):
+        ops_node = assigned[ops_node.id]
+    if isinstance(ops_node, ast.Call) and getattr(ops_node.func, "id", "") == "with_live_rows":
+        ops_node = ops_node.args[0]
+    assert isinstance(ops_node, (ast.Tuple, ast.List))
+    src_pointers = [
+        elt.args[0].value
+        for elt in ops_node.elts
+        if isinstance(elt, ast.Call) and getattr(elt.func, "id", "") == "Operand"
+    ]
+    assert len(src_pointers) == len(ops_node.elts)
+
+    # Extract ordered Scalar names passed to compile_program(scalars=...).
+    scalars_node = kw["scalars"]
+    if isinstance(scalars_node, ast.Call) and getattr(scalars_node.func, "id", "") == "tuple" and isinstance(scalars_node.args[0], ast.GeneratorExp):
+        gen = scalars_node.args[0]
+        assert isinstance(gen.elt, ast.Call) and getattr(gen.elt.func, "id", "") == "Scalar"
+        src_scalars = list(eval_const(gen.generators[0].iter))
+    else:
+        assert isinstance(scalars_node, (ast.Tuple, ast.List))
+        src_scalars = [elt.args[0].value for elt in scalars_node.elts]
+
+    # Extract geometry fields from compile_program(geometry={**g, ...}) for exact-row (live_rows=False) exports.
+    geom_dict = {}
+    assert isinstance(kw["geometry"], ast.Dict)
+    for key_node, val_node in zip(kw["geometry"].keys, kw["geometry"].values):
+        if key_node is None:
+            if isinstance(val_node, ast.Name):
+                g_call = assigned[val_node.id]
+                assert isinstance(g_call, ast.Call) and getattr(g_call.func, "id", "") == "dict"
+                for gk in g_call.keywords:
+                    geom_dict[gk.arg] = gk.value
+            elif isinstance(val_node, ast.IfExp) and isinstance(val_node.test, ast.Name) and val_node.test.id == "live_rows":
+                assert isinstance(val_node.orelse, ast.Dict) and not val_node.orelse.keys
+            else:
+                raise AssertionError(f"unexpected geometry unpack node: {ast.dump(val_node)}")
+        else:
+            geom_dict[ast.literal_eval(key_node)] = val_node
+
+    src_abi_version = eval_const(kw["version"])
+    assert eval_const(geom_dict["abi_version"]) == src_abi_version
+    src_codebook = eval_const(geom_dict["codebook"])
+    assert eval_const(geom_dict["v41_mul1_fused"]) is True
+    assert eval_const(geom_dict["counters_zero_on_create"]) is True
+    assert {"x_rot_dtype", "exact_row_cap", "splits", "k_granularity", "pre_rot_thresh", "par_red_thresh", "mma_mode"} <= geom_dict.keys()
+    assert isinstance(kw["scratch"], ast.Dict)
+    src_scratch_keys = {ast.literal_eval(k) for k in kw["scratch"].keys if k is not None}
+    assert src_scratch_keys == {"x_rot", "partial", "counters"}
+
+    # Compare directly against the Rust engine constants and contract assertions.
+    core_matrix_rs = (
+        ROOT / "rust/crates/cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_core_matrix.rs"
+    ).read_text(encoding="utf-8")
+    routes_rs = (
+        ROOT / "rust/crates/cuteafd-loader-deepseek/src/serving_capacity/v41_routes.rs"
+    ).read_text(encoding="utf-8")
+
+    rust_ptrs_match = re.search(r"pub const FUSED_DECODE_POINTERS:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]+)\]", core_matrix_rs)
+    rust_scalars_match = re.search(r"pub const FUSED_DECODE_SCALARS:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]+)\]", core_matrix_rs)
+    rust_abi_match = re.search(r'g\["abi_version"\]\.as_u64\(\)\s*==\s*Some\((\d+)\)', core_matrix_rs)
+    rust_codebook_match = re.search(r'g\["codebook"\]\.as_str\(\)\s*==\s*Some\("([^"]+)"\)', core_matrix_rs)
+    rust_max_rows_match = re.search(r"pub const FUSED_DECODE_ROWS:\s*usize\s*=\s*(\d+);", routes_rs)
+    assert rust_ptrs_match and rust_scalars_match and rust_abi_match and rust_codebook_match and rust_max_rows_match
+
+    rust_pointers = re.findall(r'"([^"]+)"', rust_ptrs_match.group(1))
+    rust_scalars = re.findall(r'"([^"]+)"', rust_scalars_match.group(1))
+    assert src_pointers == rust_pointers
+    assert src_scalars == rust_scalars
+    assert src_abi_version == int(rust_abi_match.group(1))
+    assert src_codebook == rust_codebook_match.group(1)
+    assert module_consts["V41_MUL1_DECODE_MAX_ROWS"] == int(rust_max_rows_match.group(1))
+
+
 def _v41_shared(module, monkeypatch):
     fakes = {"trellis_linear": ("compile_trellis_linear_aot", "compile_trellis_linear_fused_aot"),
              "trellis_transform": ("compile_trellis_input_aot", "compile_trellis_output_aot")}

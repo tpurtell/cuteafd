@@ -28,6 +28,10 @@ const CARD_SM_COUNTS: [usize; 2] = [170, 188];
 pub(crate) fn run(args: ProgramsCheckArgs) -> Result<()> {
     // SAFETY: loading a native library runs its initializers; the build output is ours.
     let library = unsafe { NativeLibrary::load(&args.native_lib)? };
+    run_with_library(&library, &args)
+}
+
+fn run_with_library(library: &NativeLibrary, args: &ProgramsCheckArgs) -> Result<()> {
     // A build-time check runs with no GPU, and must hold for every supported card:
     // resolve card plans for each card's SM count, never the (absent) current device.
     let manifest: serde_json::Value = serde_json::from_slice(
@@ -42,7 +46,7 @@ pub(crate) fn run(args: ProgramsCheckArgs) -> Result<()> {
                 |name| Ok(programs.spec_for_sms(name, sms)?.clone()))?;
         }
         cuteafd_family_deepseek_v41::families::deepseek_v41::v41_core_matrix::validate_loaded_v41_programs(
-            &manifest, &programs,
+            &manifest, &programs, sms,
         )?;
     }
     let programs = library.programs()?.with_manifest_for_sms(&args.manifest, CARD_SM_COUNTS[0])?;
@@ -517,6 +521,161 @@ mod tests {
             ]
         });
         validate_packed_inventories(&spark)?;
+        Ok(())
+    }
+
+    #[test]
+    fn v41_card_plans_validate_both_sm_variants_independently_without_gpu() -> Result<()> {
+        use cuteafd_family_deepseek_v41::families::deepseek_v41::v41_core_matrix::validate_loaded_v41_programs;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+
+        let mut base = build_full_v41_manifest()?;
+        let core_full = "dense_trellis_k6_v41_wo_a_ingress_bf16";
+        let fused_full = "dense_trellis_k6_v41_mul1_decode_k5_s1_i5120_o1280_bf16";
+
+        fn find_program<'a>(manifest: &'a mut serde_json::Value, full: &str) -> &'a mut serde_json::Value {
+            manifest["programs"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|p| p["name"].as_str() == Some(full))
+                .unwrap()
+        }
+
+        // Attach 170-SM (RTX 5090) and 188-SM (RTX PRO 6000) card_plans to both a Duel C core
+        // entry and a Duel B fused-decode entry.
+        for name in [core_full, fused_full] {
+            let entry = find_program(&mut base, name);
+            let geom = entry["geometry"].clone();
+            let scratch = entry
+                .get("scratch_bytes_at_capacity")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            entry["card_plans"] = serde_json::json!([
+                {"sm_count": 170, "geometry": geom.clone(), "scratch_bytes_at_capacity": scratch.clone()},
+                {"sm_count": 188, "geometry": geom, "scratch_bytes_at_capacity": scratch},
+            ]);
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.register_programs(&library, base["programs"].as_array().unwrap())?;
+        // Simulate a CPU-only packaging runner (CUDA_VISIBLE_DEVICES="", no GPU).
+        fixture.configure_device_identity(&library, 0, 12, 0, "")?;
+        assert!(library.sm_count().is_err(), "sm_count=0 must simulate absent GPU");
+
+        let dir = tempfile::tempdir()?;
+        let write_manifest = |name: &str, value: &serde_json::Value| -> Result<ProgramsCheckArgs> {
+            let path = dir.path().join(name);
+            std::fs::write(&path, serde_json::to_vec(value)?)?;
+            Ok(ProgramsCheckArgs {
+                native_lib: PathBuf::new(),
+                manifest: path,
+                exlr8_role: None,
+                exlr8_family: None,
+                pmul_role: None,
+            })
+        };
+
+        let valid_args = write_manifest("valid.json", &base)?;
+        // Confirm Programs::spec() would have failed without a GPU on both card_plans entries.
+        let attached_170 = library.programs()?.with_manifest_for_sms(&valid_args.manifest, 170)?;
+        assert!(attached_170.spec(core_full).is_err(), "spec() on card_plans entry queries GPU");
+        assert!(attached_170.spec(fused_full).is_err(), "spec() on card_plans entry queries GPU");
+        // programs-check validates both SM variants cleanly via spec_for_sms without any GPU.
+        run_with_library(&library, &valid_args)?;
+
+        // Corrupt ONLY ONE SM variant in card_plans (leaving top-level and the other SM valid):
+        // - The clean SM variant passes validate_loaded_v41_programs individually.
+        // - The corrupted SM variant fails validate_loaded_v41_programs individually.
+        // - run_with_library fails BOTH with sm_count=0 (CPU-only) AND when the host reports the
+        //   OTHER card's SM count (proving GPU hosts never skip the non-installed variant).
+        let per_card_cases: &[(usize, usize, &str, &str, fn(&mut serde_json::Value))] = &[
+            (170, 188, "sm170_bad_abi", "abi_version", |plan| {
+                plan["geometry"]["abi_version"] = serde_json::json!(15);
+            }),
+            (170, 188, "sm170_missing_codebook", "fused-decode geometry mismatch", |plan| {
+                assert!(plan["geometry"].as_object_mut().unwrap().remove("codebook").is_some());
+            }),
+            (170, 188, "sm170_bad_counters_scratch", "manifest counters", |plan| {
+                plan["scratch_bytes_at_capacity"]["counters"] = serde_json::json!(1024);
+            }),
+            (188, 170, "sm188_bad_splits", "splits=", |plan| {
+                plan["geometry"]["splits"] = serde_json::json!(99);
+            }),
+            (188, 170, "sm188_wrong_codebook", "fused-decode geometry mismatch", |plan| {
+                plan["geometry"]["codebook"] = serde_json::json!("mcg");
+            }),
+            (188, 170, "sm188_bad_partial_scratch", "manifest partial", |plan| {
+                plan["scratch_bytes_at_capacity"]["partial"] = serde_json::json!(64);
+            }),
+        ];
+        for &(bad_sms, good_sms, label, expected_err, mutate_plan) in per_card_cases {
+            let mut mutated = base.clone();
+            let plans = find_program(&mut mutated, fused_full)["card_plans"].as_array_mut().unwrap();
+            let target_plan = plans
+                .iter_mut()
+                .find(|p| p["sm_count"].as_u64() == Some(bad_sms as u64))
+                .unwrap();
+            mutate_plan(target_plan);
+
+            let args = write_manifest(&format!("{label}.json"), &mutated)?;
+            fixture.configure_device_identity(&library, 0, 12, 0, "")?;
+            let programs_good = library.programs()?.with_manifest_for_sms(&args.manifest, good_sms)?;
+            validate_loaded_v41_programs(&mutated, &programs_good, good_sms)
+                .with_context(|| format!("{label}: clean {good_sms}-SM variant must pass independently"))?;
+            let programs_bad = library.programs()?.with_manifest_for_sms(&args.manifest, bad_sms)?;
+            let err = format!("{:#}", validate_loaded_v41_programs(&mutated, &programs_bad, bad_sms).unwrap_err());
+            assert!(
+                err.contains(fused_full) && err.contains(expected_err),
+                "{label}: {bad_sms}-SM variant must fail with `{expected_err}`, got: {err}"
+            );
+
+            // Full programs-check loop must fail both on CPU-only (sm=0) and on a GPU host matching good_sms.
+            for host_sms in [0i32, good_sms as i32] {
+                fixture.configure_device_identity(&library, host_sms, 12, 0, "")?;
+                let err = format!("{:#}", run_with_library(&library, &args).unwrap_err());
+                assert!(
+                    err.contains(fused_full) && err.contains(expected_err),
+                    "{label} (host_sms={host_sms}): expected `{expected_err}`, got: {err}"
+                );
+            }
+        }
+
+        // Corrupting an operand or scalar on card_plans-bearing V4.1 entries must report the real
+        // ABI mismatch without a GPU (never failing with a GPU SM-count query error).
+        fixture.configure_device_identity(&library, 0, 12, 0, "")?;
+
+        let mut bad_operand = base.clone();
+        for ptr in find_program(&mut bad_operand, fused_full)["pointers"].as_array_mut().unwrap() {
+            if ptr["name"] == "x_rot" {
+                ptr["name"] = serde_json::json!("x_rot_chunk");
+            }
+        }
+        let args = write_manifest("card_plans_bad_operand.json", &bad_operand)?;
+        let err = format!("{:#}", run_with_library(&library, &args).unwrap_err());
+        assert!(err.contains(fused_full) && err.contains("x_rot_chunk") && err.contains("x_rot"), "{err}");
+
+        let mut bad_scalar_name = base.clone();
+        for scalar in find_program(&mut bad_scalar_name, core_full)["scalars"].as_array_mut().unwrap() {
+            if scalar["name"] == "cur_rows" {
+                scalar["name"] = serde_json::json!("chunk_rows");
+            }
+        }
+        let args = write_manifest("card_plans_bad_scalar_name.json", &bad_scalar_name)?;
+        let err = format!("{:#}", run_with_library(&library, &args).unwrap_err());
+        assert!(err.contains(core_full) && err.contains("chunk_rows") && err.contains("cur_rows"), "{err}");
+
+        // Mutate only the DSO's scalar signature (int64 instead of int32) on the card_plans-bearing
+        // core entry while the manifest stays valid -> caught via spec_for_sms with sm_count=0.
+        let mut stale_dso_entries = base["programs"].as_array().unwrap().clone();
+        stale_dso_entries
+            .iter_mut()
+            .find(|e| e["name"].as_str() == Some(core_full))
+            .unwrap()["scalars"][0]["type"] = serde_json::json!("int64");
+        fixture.register_programs(&library, &stale_dso_entries)?;
+        let err = format!("{:#}", run_with_library(&library, &valid_args).unwrap_err());
+        assert!(err.contains(core_full) && err.contains("int32 scalars"), "{err}");
         Ok(())
     }
 

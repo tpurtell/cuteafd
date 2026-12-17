@@ -407,13 +407,21 @@ pub fn validate_manifest_v41_programs(manifest: &serde_json::Value) -> Result<()
 }
 
 /// Like [`validate_manifest_v41_programs`], and additionally verifies every listed program's
-/// linked native [`cuteafd_ffi::programs::ProgramSpec`] (`pointers` and `scalar_kinds`) in
-/// `programs`.
-pub fn validate_loaded_v41_programs(manifest: &serde_json::Value, programs: &Programs<'_>) -> Result<()> {
-    validate_v41_programs_inner(manifest, Some(programs))
+/// linked native [`cuteafd_ffi::programs::ProgramSpec`] (`pointers`, `scalar_kinds`, `geometry`,
+/// `capacity_rows`, and `scratch`) in `programs` for explicit SM count `sms` via
+/// [`Programs::spec_for_sms`] (never querying the current GPU device).
+pub fn validate_loaded_v41_programs(
+    manifest: &serde_json::Value,
+    programs: &Programs<'_>,
+    sms: usize,
+) -> Result<()> {
+    validate_v41_programs_inner(manifest, Some((programs, sms)))
 }
 
-fn validate_v41_programs_inner(manifest: &serde_json::Value, loaded: Option<&Programs<'_>>) -> Result<()> {
+fn validate_v41_programs_inner(
+    manifest: &serde_json::Value,
+    loaded: Option<(&Programs<'_>, usize)>,
+) -> Result<()> {
     const V41_PROGRAM_PREFIX: &str = "dense_trellis_k6_v41_";
     let core = &manifest["families"]["dense_trellis_k6"];
     let stated = cuteafd_ffi::v41_core::only_v41(core)?;
@@ -463,8 +471,8 @@ fn validate_v41_programs_inner(manifest: &serde_json::Value, loaded: Option<&Pro
         let (pointers, scalar_names, scalar_kinds) = parse_manifest_entry_abi(full, entry)?;
         if core_abi().contains_key(stem) {
             validate_v41_core_contract(stem, full, &pointers, &scalar_kinds, Some(&scalar_names))?;
-            if let Some(programs) = loaded {
-                let spec = programs.spec(full)?;
+            if let Some((programs, sms)) = loaded {
+                let spec = programs.spec_for_sms(full, sms)?;
                 let spec_ptrs: Vec<&str> = spec.pointers.iter().map(String::as_str).collect();
                 validate_v41_core_contract(stem, full, &spec_ptrs, &spec.scalar_kinds, None)?;
             }
@@ -484,8 +492,8 @@ fn validate_v41_programs_inner(manifest: &serde_json::Value, loaded: Option<&Pro
                 Some(&scalar_names),
                 &scratch,
             )?;
-            if let Some(programs) = loaded {
-                let spec = programs.spec(full)?;
+            if let Some((programs, sms)) = loaded {
+                let spec = programs.spec_for_sms(full, sms)?;
                 let spec_ptrs: Vec<&str> = spec.pointers.iter().map(String::as_str).collect();
                 validate_fused_decode_contract(
                     matrix,
@@ -497,6 +505,32 @@ fn validate_v41_programs_inner(manifest: &serde_json::Value, loaded: Option<&Pro
                     None,
                     &spec.scratch,
                 )?;
+            } else if let Some(plans) = entry.get("card_plans") {
+                let plans = plans
+                    .as_array()
+                    .with_context(|| format!("{full}: card_plans must be an array"))?;
+                ensure!(
+                    plans.len() == 2,
+                    "{full}: expected 2 card_plans (170 and 188 SM), got {}",
+                    plans.len(),
+                );
+                for expected_sms in [170u64, 188] {
+                    let plan = plans
+                        .iter()
+                        .find(|p| p["sm_count"].as_u64() == Some(expected_sms))
+                        .with_context(|| format!("{full}: missing {expected_sms}-SM entry in card_plans"))?;
+                    let plan_scratch = parse_manifest_scratch(full, plan)?;
+                    validate_fused_decode_contract(
+                        matrix,
+                        full,
+                        &plan["geometry"],
+                        capacity_rows,
+                        &pointers,
+                        &scalar_kinds,
+                        Some(&scalar_names),
+                        &plan_scratch,
+                    )?;
+                }
             }
         } else {
             anyhow::bail!(
@@ -1329,15 +1363,212 @@ pub(crate) mod tests {
         let library = fixture.load()?;
         fixture.register_programs(&library, valid["programs"].as_array().unwrap())?;
         let programs = library.programs()?.with_manifest_value_for_sms(valid.clone(), 188)?;
-        validate_loaded_v41_programs(&valid, &programs)?;
+        validate_loaded_v41_programs(&valid, &programs, 188)?;
 
         // Mutate the registered DSO's scalar signature (int64 instead of int32) while keeping manifest valid.
         all_entries.iter_mut()
             .find(|e| e["name"] == "dense_trellis_k6_v41_wo_a_ingress_bf16").unwrap()["scalars"][0]["type"] = json!("int64");
         fixture.register_programs(&library, &all_entries)?;
         let stale_programs = library.programs()?.with_manifest_value_for_sms(valid.clone(), 188)?;
-        let err = format!("{:#}", validate_loaded_v41_programs(&valid, &stale_programs).unwrap_err());
+        let err = format!("{:#}", validate_loaded_v41_programs(&valid, &stale_programs, 188).unwrap_err());
         assert!(err.contains("v41_wo_a_ingress_bf16") && err.contains("int32 scalars"), "{err}");
+        Ok(())
+    }
+
+    /// Positive and negative validation of the bind-time fused-decode ABI contract
+    /// (`codebook`, pointer list order, scalar schema, `abi_version`, policy, scratch)
+    /// against **real exported metadata** from the installed placement manifest
+    /// (`CUTEAFD_DEPLOYMENT_TEST_PROGRAMS` / `PROGRAMS.json`), never a synthetic fixture
+    /// built from `FUSED_DECODE_POINTERS`.
+    #[test]
+    fn real_exported_v41_fused_decode_metadata_binds_and_rejects_codebook_pointer_scalar_and_abi_drift() -> Result<()> {
+        let path = cuteafd_core::paths::placement_inputs_manifest()
+            .context("CuteAFD builds root unavailable (set CUTEAFD_DEPLOYMENT_TEST_PROGRAMS)")?;
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&path)
+                .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?,
+        )?;
+
+        // Full real manifest passes manifest-level V4.1 validation verbatim.
+        validate_manifest_v41_programs(&manifest)?;
+
+        let stated = cuteafd_ffi::v41_core::only_v41(&manifest["families"]["dense_trellis_k6"])?;
+        ensure!(
+            stated.len() == 44,
+            "expected 44 real v41_programs in {}, got {}",
+            path.display(),
+            stated.len(),
+        );
+        let real_entries: Vec<serde_json::Value> = manifest["programs"]
+            .as_array()
+            .context("manifest programs")?
+            .iter()
+            .filter(|entry| entry["name"].as_str().is_some_and(|name| stated.contains(name)))
+            .cloned()
+            .collect();
+        ensure!(
+            real_entries.len() == 44,
+            "expected 44 real dense_trellis_k6_v41_* program entries in {}, got {}",
+            path.display(),
+            real_entries.len(),
+        );
+        let real_fused_entries: Vec<&serde_json::Value> = real_entries
+            .iter()
+            .filter(|entry| {
+                entry["name"]
+                    .as_str()
+                    .and_then(|n| n.strip_prefix(cuteafd_ffi::v41_core::PREFIX))
+                    .and_then(Matrix::from_fused_decode_program)
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(real_fused_entries.len(), 25, "expected 25 real exported fused-decode entries");
+        assert_eq!(real_entries.len() - real_fused_entries.len(), 19, "expected 19 real exported core entries");
+
+        let real_stems: Vec<String> = manifest["families"]["dense_trellis_k6"]["v41_programs"]
+            .as_array()
+            .context("v41_programs array")?
+            .iter()
+            .map(|s| Ok(s.as_str().context("v41_programs stem")?.to_owned()))
+            .collect::<Result<_>>()?;
+        let real_subset = json!({
+            "families": {
+                "dense_trellis_k6": {
+                    "abi_version": manifest["families"]["dense_trellis_k6"]["abi_version"].clone(),
+                    "v41_programs": real_stems,
+                }
+            },
+            "programs": &real_entries,
+        });
+
+        // Positive check 1: attach the real exported entries through Programs::attach and validate
+        // both SM counts without querying a GPU, then bind every one of the 25 real fused-decode
+        // entries through CoreMatrix::new.
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 2 << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.register_programs(&library, real_subset["programs"].as_array().unwrap())?;
+        fixture.configure_device_identity(&library, 0, 12, 0, "")?;
+        assert!(library.sm_count().is_err(), "CPU-only check must not query a GPU");
+        for sms in [170usize, 188] {
+            let programs = library.programs()?.with_manifest_value_for_sms(real_subset.clone(), sms)?;
+            validate_loaded_v41_programs(&real_subset, &programs, sms)?;
+        }
+
+        fixture.configure_device_identity(&library, 188, 12, 0, "fixture")?;
+        let device = Device { library: &library, id: library.cuda_get_device()? };
+        let programs = library.programs()?.with_manifest_value(real_subset.clone())?;
+        let decode_rows = Rows::lane(v41_routes::FUSED_DECODE_ROWS, Step::Decode);
+        for entry in &real_fused_entries {
+            let full = entry["name"].as_str().unwrap();
+            let stem = full.strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap();
+            let matrix = Matrix::from_fused_decode_program(stem).expect("real fused decode matrix");
+            let Matrix::Dense { k, n, bits, side, f32 } = matrix else { unreachable!() };
+            let trellis_side = if side == 2 { TrellisSide::Input } else { TrellisSide::Output };
+            let w = weights_with_side(device, [n, k], bits, trellis_side)?;
+            let shared = CoreScratch::new(&library, &[matrix], decode_rows, crate::shared::memory::TEST)?;
+            let cm = CoreMatrix::new(&programs, if f32 { "head" } else { stem }, &w, &shared)
+                .with_context(|| format!("real exported fused-decode entry {full} must bind cleanly"))?;
+            assert!(cm.exact.is_none(), "{full}: must bind fused decode");
+        }
+
+        // Negative checks on a real exported fused-decode entry taken verbatim from PROGRAMS.json.
+        let target_full = "dense_trellis_k6_v41_mul1_decode_k5_s1_i5120_o1280_bf16";
+        let target_stem = target_full.strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap();
+        let target_matrix = Matrix::from_fused_decode_program(target_stem).unwrap();
+        let target_entry = real_entries
+            .iter()
+            .find(|e| e["name"].as_str() == Some(target_full))
+            .with_context(|| format!("missing real entry {target_full}"))?
+            .clone();
+
+        // Mutations that must fail closed in BOTH validate_manifest_v41_programs AND CoreMatrix::new
+        // (through Programs::attach).
+        let bind_and_manifest_mutations: &[(&str, &[&str], fn(&mut serde_json::Value))] = &[
+            ("omit_codebook", &["v41_mul1_decode", "fused-decode geometry mismatch"], |e| {
+                assert!(e["geometry"].as_object_mut().unwrap().remove("codebook").is_some());
+            }),
+            ("wrong_codebook", &["v41_mul1_decode", "fused-decode geometry mismatch"], |e| {
+                e["geometry"]["codebook"] = json!("mcg");
+            }),
+            ("reordered_pointers", &["v41_mul1_decode", "operand order mismatch", "x_rot", "payload"], |e| {
+                e["pointers"].as_array_mut().unwrap().swap(2, 3);
+            }),
+            ("renamed_pointer", &["v41_mul1_decode", "x_rot_chunk", "x_rot"], |e| {
+                for ptr in e["pointers"].as_array_mut().unwrap() {
+                    if ptr["name"] == "x_rot" {
+                        ptr["name"] = json!("x_rot_chunk");
+                    }
+                }
+            }),
+            ("bad_abi_version", &["v41_mul1_decode", "abi_version"], |e| {
+                e["geometry"]["abi_version"] = json!(15);
+            }),
+            ("bad_scalar_type", &["v41_mul1_decode", "int32"], |e| {
+                e["scalars"][1]["type"] = json!("int64");
+            }),
+            ("extra_scalar", &["v41_mul1_decode"], |e| {
+                e["scalars"].as_array_mut().unwrap().push(json!({"name": "extra", "type": "int32"}));
+            }),
+        ];
+        for &(case, expected_parts, mutate) in bind_and_manifest_mutations {
+            let mut mutated_entry = target_entry.clone();
+            mutate(&mut mutated_entry);
+
+            let single_manifest = json!({
+                "families": {"dense_trellis_k6": {"abi_version": 1, "v41_programs": [target_stem]}},
+                "programs": [mutated_entry.clone()],
+            });
+            let manifest_err = format!(
+                "{:#}",
+                validate_manifest_v41_programs(&single_manifest)
+                    .err()
+                    .with_context(|| format!("expected manifest validation failure for {case}"))?
+            );
+            for part in expected_parts {
+                assert!(manifest_err.contains(part), "{case} manifest err missing `{part}`: {manifest_err}");
+            }
+
+            // Exercise the real Programs::attach -> CoreMatrix::new bind-time path on the mutated real entry.
+            let neg_fixture = Fixture::build_for_tests()?;
+            let neg_lib = neg_fixture.load()?;
+            neg_fixture.configure_memory(&neg_lib, 0, 1 << 30)?;
+            neg_fixture.immediate_copies(&neg_lib)?;
+            neg_fixture.configure_device_identity(&neg_lib, 188, 12, 0, "fixture")?;
+            neg_fixture.register_programs(&neg_lib, std::slice::from_ref(&mutated_entry))?;
+            let neg_programs = neg_lib.programs()?.with_manifest_value(single_manifest)?;
+            let neg_device = Device { library: &neg_lib, id: neg_lib.cuda_get_device()? };
+            let shared = CoreScratch::new(&neg_lib, &[target_matrix], decode_rows, crate::shared::memory::TEST)?;
+            let w = weights_with_side(neg_device, [1280, 5120], 5, TrellisSide::Output)?;
+            let bind_err = format!(
+                "{:#}",
+                CoreMatrix::new(&neg_programs, "wq_a", &w, &shared)
+                    .err()
+                    .with_context(|| format!("expected bind-time failure for {case}"))?
+            );
+            for part in expected_parts {
+                assert!(bind_err.contains(part), "{case} bind err missing `{part}`: {bind_err}");
+            }
+        }
+
+        // Scalar rename in a real exported entry fails closed in manifest and loaded validation.
+        let mut renamed_scalar = target_entry;
+        renamed_scalar["scalars"][1]["name"] = json!("max_ctas");
+        let renamed_manifest = json!({
+            "families": {"dense_trellis_k6": {"abi_version": 1, "v41_programs": [target_stem]}},
+            "programs": [renamed_scalar.clone()],
+        });
+        let err = format!("{:#}", validate_manifest_v41_programs(&renamed_manifest).unwrap_err());
+        assert!(err.contains(target_full) && err.contains("max_ctas") && err.contains("cta_limit"), "{err}");
+        let neg_fixture = Fixture::build_for_tests()?;
+        let neg_lib = neg_fixture.load()?;
+        neg_fixture.register_programs(&neg_lib, &[renamed_scalar])?;
+        let neg_programs = neg_lib.programs()?.with_manifest_value_for_sms(renamed_manifest.clone(), 188)?;
+        let err = format!("{:#}", validate_loaded_v41_programs(&renamed_manifest, &neg_programs, 188).unwrap_err());
+        assert!(err.contains(target_full) && err.contains("max_ctas") && err.contains("cta_limit"), "{err}");
+
         Ok(())
     }
 }
