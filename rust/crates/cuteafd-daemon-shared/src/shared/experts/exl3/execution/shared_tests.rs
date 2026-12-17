@@ -83,6 +83,7 @@ fn shared_capacity_scratch_matches_private_and_graph_replay() -> Result<()> {
     let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
     let catalog = cuteafd_loader::read_expert_catalog(Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
     let geometry = catalog.routed_experts().geometry()?;
+    cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("expert geometry already selected"))?;
     let h = geometry.hidden as usize;
     let k = geometry.topk as usize;
     let pitch = h + h / 32;

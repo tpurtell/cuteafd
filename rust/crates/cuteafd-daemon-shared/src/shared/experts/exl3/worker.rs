@@ -1283,7 +1283,10 @@ impl<'a> Exl3Worker<'a> {
             // `hidden_bytes`, retained by the transport until this request's
             // response is emitted, which follows the stream wait below.
             Some(view) => unsafe {
-                if let (true, Some(waves), Some(done)) = (shares_staged_plane, &self.waves, &self.singleton_input_done) {
+                if shares_staged_plane {
+                    let waves = self.waves.as_ref().context("EXL3 shared-plane worker missing wave staging")?;
+                    let done = self.singleton_input_done.as_ref()
+                        .context("EXL3 shared-plane worker missing singleton handoff event")?;
                     // Drain any prior cancelled copy on `copy_stream` before writing `inputs[0]`.
                     self.library.cuda_event_record(done.raw, waves.copy_stream())?;
                     self.library.cuda_stream_wait_event(self.stream.raw, done.raw)?;
@@ -1303,7 +1306,10 @@ impl<'a> Exl3Worker<'a> {
     /// Gate `waves.copy_stream()` on `self.stream.raw` via `singleton_input_done`
     /// whenever a deferred singleton read from aliased `inputs[0]`.
     fn release_shared_input_to_waves(&self, used_shared_input: bool) -> Result<()> {
-        if let (true, Some(waves), Some(done)) = (used_shared_input, &self.waves, &self.singleton_input_done) {
+        if used_shared_input {
+            let waves = self.waves.as_ref().context("EXL3 shared-plane worker missing wave staging")?;
+            let done = self.singleton_input_done.as_ref()
+                .context("EXL3 shared-plane worker missing singleton handoff event")?;
             // SAFETY: both streams and the event belong to this worker;
             // prevent `copy_stream` from overwriting `inputs[0]` before
             // this singleton finishes reading it on `self.stream.raw`.

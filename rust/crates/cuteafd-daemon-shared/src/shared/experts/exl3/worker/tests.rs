@@ -740,10 +740,11 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
         let slot = library.cuda_host_buffer_device_alias(replies[member].buffer)?;
         // Exercise the device-copy singleton path (`copy_stream -> self.stream`
         // `singleton_input_done` wait + `copy_d2d_async` into shared `inputs[0]`,
-        // followed by deferred `self.stream -> copy_stream` release). On FITQ
-        // (`decodes_wire_rows() == true`), `HostPath::Async` reads aligned mapped
+        // followed by deferred `self.stream -> copy_stream` release). Whenever a
+        // package decodes wire rows (`decodes_wire_rows() == true`, including
+        // shipped FITQ and MUL1 singletons), `HostPath::Async` reads aligned mapped
         // frames directly without touching `inputs[0]`, so temporarily switch to
-        // `HostPath::Blocking` only there; MUL1 families stay on `HostPath::Async`.
+        // `HostPath::Blocking` to force the `copy_d2d_async` path into `inputs[0]`.
         let saved_host_path = w.host_path;
         if w.executions.iter().any(Exl3Execution::decodes_wire_rows) {
             w.host_path = HostPath::Blocking;
@@ -800,12 +801,13 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     submit_staged(1, &mut shared_worker, &mut replies, &mut exchange)?;
     submit_staged(4, &mut shared_worker, &mut replies, &mut exchange)?;
     drain_and_verify("singleton->merged(slot0)", &[0, 1, 4], &mut shared_worker, &replies)?;
-    // 3. Merged wave ([0, 4], with member 4 in slot 0) -> device-copy singleton (2) overwriting
-    //    inputs[0][0..2487] via `copy_stream -> self.stream` `singleton_input_done` + `copy_d2d_async`.
-    submit_staged(0, &mut shared_worker, &mut replies, &mut exchange)?;
+    // 3. Merged wave ([4, 0], with full-unit member 0 in slot 0) -> host singleton (2)
+    //    overwriting inputs[0][0..2487] via synchronous `copy_h2d` (requires `synchronize()`
+    //    before overwriting slot 0 while the merged wave is still in flight).
     submit_staged(4, &mut shared_worker, &mut replies, &mut exchange)?;
-    submit_singleton_device(2, &mut shared_worker, &mut replies, &mut exchange)?;
-    drain_and_verify("merged->device-singleton", &[0, 4, 2], &mut shared_worker, &replies)?;
+    submit_staged(0, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_singleton_host(2, &mut shared_worker, &mut replies, &mut exchange)?;
+    drain_and_verify("merged->host-singleton", &[4, 0, 2], &mut shared_worker, &replies)?;
     // 4. Advance FIFO by one device-copy singleton so free = [0, 1, 2], stage a full-unit copy
     //    into slot 0, cancel it, then immediately run a full-unit device-copy singleton (0)
     //    followed by merged wave ([2, 3]) whose second member overwrites slot 0 behind singleton (0).
@@ -1091,11 +1093,12 @@ fn exl3_partial_reply_merged_waves_are_byte_identical_to_singleton_units() -> Re
     submit_staged(1, &mut shared_worker, &mut replies, &mut exchange)?;
     submit_staged(4, &mut shared_worker, &mut replies, &mut exchange)?;
     drain_and_verify("partial singleton->merged(slot0)", &[0, 1, 4], &mut shared_worker, &replies)?;
-    // 3. Merged Nvfp4 wave ([0, 4]) -> device-copy singleton (2) via `copy_stream -> self.stream` + `copy_d2d_async`.
-    submit_staged(0, &mut shared_worker, &mut replies, &mut exchange)?;
+    // 3. Merged Nvfp4 wave ([4, 0], full-unit member 0 in slot 0) -> host singleton (2)
+    //    via synchronous `copy_h2d` (requires `synchronize()` before overwriting slot 0).
     submit_staged(4, &mut shared_worker, &mut replies, &mut exchange)?;
-    submit_singleton_device(2, &mut shared_worker, &mut replies, &mut exchange)?;
-    drain_and_verify("partial merged->device-singleton", &[0, 4, 2], &mut shared_worker, &replies)?;
+    submit_staged(0, &mut shared_worker, &mut replies, &mut exchange)?;
+    submit_singleton_host(2, &mut shared_worker, &mut replies, &mut exchange)?;
+    drain_and_verify("partial merged->host-singleton", &[4, 0, 2], &mut shared_worker, &replies)?;
     // 4. Advance FIFO by one device-copy singleton so free = [0, 1, 2], stage full-unit (1) into
     //    slot 0, cancel it, then run full-unit device-copy singleton (0) -> merged Fp8 [2, 3] (3 in slot 0).
     submit_singleton_device(3, &mut shared_worker, &mut replies, &mut exchange)?;
@@ -2001,6 +2004,14 @@ fn shared_slab_worker_drop_order_and_event_handoff_invariants() -> Result<()> {
     assert!(used_blk && hidden_blk.ptr as usize == base);
     assert_eq!(&fixture.events()?[before_blk..], "RWCRW");
     worker.host_path = HostPath::Async;
+
+    // (d2) Missing handoff event on a shared-plane worker must fail closed instead of skipping.
+    let saved_done = worker.singleton_input_done.take();
+    assert!(worker.upload_singleton_hidden(&req_b, Some(src_b.buffer), false).is_err(),
+        "shared-plane device-copy singleton must fail closed without handoff event");
+    assert!(worker.release_shared_input_to_waves(true).is_err(),
+        "shared-plane release must fail closed without handoff event");
+    worker.singleton_input_done = saved_done;
 
     // (e) Negative control: when `staged_plane` is separate (`Some`), neither `synchronize()` nor
     //     `singleton_input_done` events run on host or device-copy singletons.
