@@ -38,11 +38,11 @@ IDENTITY_CONTRACT = "raw-XTX-missing-times-I-equivalent-to-normalized-2I"
 ACTIVATIONS = "original"
 
 
-def _k128(width, device):
+def _k128(width, device, **options):
     module = fork_module("utils.exl3_hessian")
     if module.HESSIAN_ACCUMULATION_CONTRACT != K128:
         raise ValueError("the pinned fork's Hessian accumulation contract differs from the recipe")
-    return module.BoundedHessianAccumulator(width, device=device, fail_stop=True)
+    return module.BoundedHessianAccumulator(width, device=device, fail_stop=True, **options)
 
 
 # Named covariance contracts. They do not produce the same bytes; a recipe pins one.
@@ -81,8 +81,9 @@ class NumericContract:
         torch.backends.cudnn.benchmark = self.cudnn_benchmark
         torch.set_float32_matmul_precision(self.matmul_precision)
 
-    def accumulator(self, width, device):
-        return COVARIANCE[self.covariance](width, device)
+    def accumulator(self, width, device, *, defer_status=False):
+        """``defer_status``: a nonfinite product fails at the snapshot, not at its ``add``, which then waits for nothing."""
+        return COVARIANCE[self.covariance](width, device, defer_status=defer_status)
 
 
 @torch.inference_mode()
