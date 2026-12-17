@@ -42,6 +42,11 @@ int32_t cuteafd_fp8moe_arithmetic_route(uint32_t capacity, uint32_t form, uint32
 // conservative_route_upper_bound (group_rows=1, one slice per routed occurrence).
 int32_t cuteafd_fp8moe_weight_read_group(uint32_t capacity, uint32_t form, uint32_t rows,
                                        uint32_t* group_rows, uint32_t* contract);
+// What decides the bits of a decode capacity (<= 128 rows): operands, order of the
+// FP32 sums, factors, activation and roundings, as the launched kernels state
+// them. JSON with sorted keys, so equal recipes are equal strings. An error for a
+// capacity without a recipe. Every decode capacity of a library must return one string.
+int32_t cuteafd_fp8moe_decode_recipe(uint32_t capacity, const char** recipe);
 // Loads every program on the current device.
 int32_t cuteafd_fp8moe_create(void** context);
 // pointers (11): x (wire rows [rows, H + H/32] or BF16 [rows, H]), ids i32 [rows, k], weights f32

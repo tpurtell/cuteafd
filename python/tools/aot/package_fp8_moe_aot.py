@@ -35,6 +35,8 @@ Library ABI (``native/shared/include/cuteafd_fp8_moe.h``)::
         [8] SwiGLU limit (FP32 bits, 0 = none), [9] capacities n, [10..18) capacities
         [18] alpha (FP32 bits), [19] beta (FP32 bits); neutral 1/0 for SiLU.
     int32_t cuteafd_fp8moe_scratch_bytes(uint32_t capacity, uint64_t* bytes);
+    int32_t cuteafd_fp8moe_decode_recipe(uint32_t capacity, const char** recipe);
+        // what decides the bits of a decode capacity (JSON), as its kernels state it
     int32_t cuteafd_fp8moe_create(void** context);           // loads every program on the current device
     int32_t cuteafd_fp8moe_launch(void* context, uint32_t capacity, void* const* pointers,
                                   int32_t rows, void* stream);  // pointers: the fp8_moe ABI (11)
@@ -64,6 +66,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -111,6 +114,7 @@ MAX_CAPACITIES = 8
 INFO_WORDS = 10 + MAX_CAPACITIES + 2
 # Large-row program forms, in cuteafd_fp8moe_set_options order.
 FORMS = ("auto", "w8a16", "w8a8")
+DECODE_ROWS = 128  # capacities up to this one decode: a row keeps its bits in all of them
 SEGMENT_MAX_ROWS = 2 * 4096  # two merged units (cuteafd_core::spark_executions::SEGMENT_MAX_ROWS)
 
 
@@ -154,6 +158,70 @@ def segment_scratch_bytes(g, rows: int, form: str, wire: bool, input_kind: str |
 
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def object_kernels(path: Path) -> set[str]:
+    """The kernel classes whose code an exported object holds (``<module><class>`` without dots)."""
+    names = set(re.findall(rb"\.nv\.info\.(\w+)", path.read_bytes()))
+    kernels = {match[1].decode() for name in names
+               if (match := re.fullmatch(rb"kernel_cutlass_\w*?_(b12x\w+?)_object_at_\w+", name))}
+    other = sorted(name.decode() for name in names if b"_b12x" not in name or b"_object_at_" not in name)
+    if not kernels or other:
+        raise ValueError(f"{path}: no kernel class for {other or 'any kernel'}")
+    return kernels
+
+
+def decode_recipe(stated: list[dict], launched: set[str]) -> dict:
+    """One recipe per stage from the statements of the kernels the program really contains.
+
+    ``stated`` is what each kernel object of the compiled route says about itself
+    (SparkInfer ``_decode_recipe``). A route may hold kernels it never launches; those
+    do not count. A kernel in the object without a statement, or two kernels that state
+    one stage differently (their choice depends on the rows of the wave), is an error."""
+    silent = sorted(launched - {kernel["kernel"] for kernel in stated if kernel["recipe"]})
+    if silent:
+        raise ValueError(f"no decode recipe from {silent}; state it in the kernel class")
+    recipe = {}
+    for kernel in stated:
+        if kernel["kernel"] not in launched:
+            continue
+        for stage, statement in kernel["recipe"].items():
+            if recipe.setdefault(stage, statement) != statement:
+                raise ValueError(f"{kernel['kernel']} computes {stage} as {statement}, "
+                                 f"another kernel of the same program as {recipe[stage]}")
+    missing = {stage for kernel in stated for stage in kernel["recipe"] or ()} - set(recipe)
+    if missing - {"combine"}:
+        raise ValueError(f"no launched kernel computes {sorted(missing)}")
+    return recipe
+
+
+def decode_recipes(programs: list[dict]) -> list[dict]:
+    """``[{"capacity", "recipe"}]`` of the decode capacities; every form and the
+    core-only variant (the same program without the combine) must agree."""
+    recipes = {}
+    decode = [p for p in programs if p["capacity"] <= DECODE_ROWS and not p.get("segmented", False)]
+    for p in sorted(decode, key=lambda p: (p["capacity"], p.get("core_only", False))):
+        recipe = p.get("decode_recipe")
+        if not recipe or ("combine" in recipe) == bool(p.get("core_only", False)):
+            raise ValueError(f"{p['stem']}: no complete decode recipe")
+        full = recipes.setdefault(p["capacity"], recipe)
+        if recipe != {stage: v for stage, v in full.items() if stage in recipe} or set(full) - set(recipe) - {"combine"}:
+            raise ValueError(f"{p['stem']}: decode recipe differs from the capacity's other programs")
+    return [{"capacity": capacity, "recipe": recipe} for capacity, recipe in recipes.items()]
+
+
+def check_decode_recipes(name: str, capacities: list[int], recipes: list[dict] | None) -> None:
+    """A row's bits must not depend on the rows beside it: one recipe for every decode capacity."""
+    stated = {entry["capacity"]: entry["recipe"] for entry in recipes or []}
+    missing = [c for c in capacities if c <= DECODE_ROWS and not stated.get(c)]
+    if missing:
+        raise ValueError(f"{name}: decode capacities {missing} have no decode recipe; export the package again")
+    first = min(stated, default=None)
+    for capacity, recipe in stated.items():
+        stages = [stage for stage in sorted(set(recipe) | set(stated[first])) if recipe.get(stage) != stated[first].get(stage)]
+        if stages:
+            raise ValueError(f"{name}: m{capacity} computes {stages} differently from m{first}: "
+                             f"{[recipe.get(s) for s in stages]} against {[stated[first].get(s) for s in stages]}")
 
 
 def capacity_scratch(programs: list[dict]) -> list[dict]:
@@ -223,6 +291,9 @@ def bridge_source(programs: list[dict], info: list[int]) -> str:
             previous = end
         if previous != p["capacity"]:
             raise ValueError("installed weight-read grouping does not cover capacity")
+    recipe_table = ",\n".join(
+        f'  {{{entry["capacity"]}u, {json.dumps(json.dumps(entry["recipe"], sort_keys=True, separators=(",", ":")))}}}'
+        for entry in decode_recipes(programs)) or "  {}"
     route_table = ",\n".join(route_rows)
     grouping_table = ",\n".join(grouping_rows)
     words = ", ".join(f"{w}u" for w in info)
@@ -257,6 +328,10 @@ const WeightReadGroup kWeightReadGroups[] = {{
 struct ArithmeticRoute {{ uint32_t capacity, form, end_rows, route_id; }};
 const ArithmeticRoute kArithmeticRoutes[] = {{
 {route_table}
+}};
+struct DecodeRecipe {{ uint32_t capacity; const char* recipe; }};
+const DecodeRecipe kDecodeRecipes[] = {{
+{recipe_table}
 }};
 struct ReplyLayout {{ uint32_t capacity, form, segmented, end_rows, route;
   uint64_t metadata_bytes; uint32_t act_row_bytes, a4_split; }};
@@ -324,6 +399,18 @@ extern "C" int32_t cuteafd_fp8moe_arithmetic_route(uint32_t capacity, uint32_t f
     if (route.capacity == capacity && route.form == program->form && rows <= route.end_rows) {{
       *route_id = route.route_id;
       *end_rows = route.end_rows;
+      return cudaSuccess;
+    }}
+  }}
+  return cudaErrorInvalidValue;
+}}
+
+// What decides the bits of a decode capacity, stated by the kernels it launches.
+extern "C" int32_t cuteafd_fp8moe_decode_recipe(uint32_t capacity, const char** recipe) {{
+  if (!capacity || !recipe) return cudaErrorInvalidValue;
+  for (const auto& entry : kDecodeRecipes) {{
+    if (entry.capacity == capacity) {{
+      *recipe = entry.recipe;
       return cudaSuccess;
     }}
   }}
@@ -660,6 +747,11 @@ def _compile_fp8_moe_program(raw: Path, stem: str, g, capacity: int, form: str,
                                else 2 * g.slice),
              "weight_read_grouping": program.geometry["weight_read_grouping"],
              "arithmetic_routes": program.geometry["arithmetic_routes"]}
+    if capacity <= DECODE_ROWS and not segmented:
+        stated = program.geometry.get("decode_recipes")
+        if not stated:
+            raise ValueError(f"{stem}: this SparkInfer source states no decode recipes")
+        entry["decode_recipe"] = decode_recipe(stated, object_kernels(raw / f"{stem}.o"))
     if core_only:
         reply_layouts = []
         ends = ([capacity] if segmented else
@@ -678,23 +770,8 @@ def _compile_fp8_moe_program(raw: Path, stem: str, g, capacity: int, form: str,
     return entry
 
 
-def build(args: argparse.Namespace) -> None:
-    import _pinned_sparkinfer
-    from b12x._lib.aot_target import describe_target
-
-    describe_target(ROLE_COMPUTE[args.role])
-    import torch
-    from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
-    from b12x.integration.cuteafd.fp8_moe import (
-        GEOMETRIES, compile_fp8_moe_aot, fp8_moe_scratch_bytes, prefill_forms,
-        auto_large_rows, fp8_moe_reply_layout, nvfp4_a4_fused,
-    )
-
-    props = torch.cuda.get_device_properties(0)
-    if (props.major, props.minor) != ROLE_COMPUTE[args.role]:
-        raise SystemExit(f"{args.role} packages need compute {ROLE_COMPUTE[args.role]}")
-    base = GEOMETRIES[args.geometry]
-    capacities = sorted({int(v) for v in args.capacities.split(",")})
+def package_layouts(base, args: argparse.Namespace) -> list[str]:
+    """The layout directories of one `build` command."""
     unit = 16 if base.weights == "nvfp4" else 32 if base.weights == "mxfp4" else 128
     if getattr(args, "all_spark_counts", False) and (args.role != "spark" or args.layouts):
         raise SystemExit("--all-spark-counts requires Spark role without --layouts")
@@ -732,6 +809,27 @@ def build(args: argparse.Namespace) -> None:
                 layouts += [f'tp{tp}-w{width}' for width in sorted(set(
                     exact_widths(base.intermediate, tp, layout_ownership_unit(policy, base.intermediate, tp))), reverse=True)
                     if f'tp{tp}-w{width}' not in layouts]
+    return layouts
+
+
+def build(args: argparse.Namespace) -> None:
+    import _pinned_sparkinfer
+    from b12x._lib.aot_target import describe_target
+
+    describe_target(ROLE_COMPUTE[args.role])
+    import torch
+    from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
+    from b12x.integration.cuteafd.fp8_moe import (
+        GEOMETRIES, compile_fp8_moe_aot, fp8_moe_scratch_bytes, prefill_forms,
+        auto_large_rows, fp8_moe_reply_layout, nvfp4_a4_fused,
+    )
+
+    props = torch.cuda.get_device_properties(0)
+    if (props.major, props.minor) != ROLE_COMPUTE[args.role]:
+        raise SystemExit(f"{args.role} packages need compute {ROLE_COMPUTE[args.role]}")
+    base = GEOMETRIES[args.geometry]
+    capacities = sorted({int(v) for v in args.capacities.split(",")})
+    layouts = package_layouts(base, args)
     kind = input_kind(args.role, base.weights, args.input)
     wire, nvfp4_input = kind == "wire", kind == "nvfp4"
     # Exact NVFP4 wire input (fp8_moe ``input_kind``); None keeps the legacy wire bool.
@@ -836,6 +934,7 @@ def build(args: argparse.Namespace) -> None:
                              for p in programs if p["segmented"] and not p.get("core_only", False)],
                 "reply_producers": [p["stem"] for p in programs if p.get("core_only", False)],
                 "capacities": capacity_scratch(programs),
+                "decode_recipe": decode_recipes(programs),
                 "prefill_forms": {form: [p["capacity"] for p in programs if p["form"] == form and not p["segmented"] and not p.get("core_only", False)]
                                   for form in FORMS[1:]}}
         manifest["files"] = {str(p.relative_to(stage)): {"bytes": p.stat().st_size, "sha256": digest(p)}
@@ -900,6 +999,7 @@ def verify(package: Path, *, revision: str | None = None, role: str | None = Non
                 raise ValueError(f"{package}/{name}: MXFP8 segments are one W8A8 stream program")
             if any(stem.endswith("_segments_core") for stem in info.get("reply_producers", [])):
                 raise ValueError(f"{package}/{name}: MXFP8 segments have no compressed-reply producer")
+        check_decode_recipes(f"{package}/{name}", [c["capacity"] for c in info["capacities"]], info.get("decode_recipe"))
         if min_capacity is not None and not any(c["capacity"] >= min_capacity for c in info["capacities"]):
             raise ValueError(f"{package}/{name}: no capacity for {min_capacity} rows")
     files = {str(p.relative_to(package)) for p in package.rglob("*") if p.is_file()} - {"manifest.json"}
@@ -915,7 +1015,7 @@ def verify(package: Path, *, revision: str | None = None, role: str | None = Non
     return manifest
 
 
-def main() -> None:
+def command_line() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("build")
@@ -949,7 +1049,11 @@ def main() -> None:
     check.add_argument("--input", choices=("wire", "bf16", "nvfp4"))
     check.add_argument("--layout")
     check.add_argument("--min-capacity", type=int)
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    args = command_line().parse_args()
     if args.command == "build":
         build(args)
     else:

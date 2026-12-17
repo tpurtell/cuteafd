@@ -1646,6 +1646,25 @@ def test_bridge_ordinary_scratch_excludes_a_segment_program_at_the_same_capacity
     assert value.value == 443_610_112
 
 
+def test_bridge_returns_the_recipe_of_each_decode_capacity_only(tmp_path):
+    import ctypes
+
+    package = compare_sm.load_file("bridge_decode_recipe", ROOT / "python/tools/aot/package_fp8_moe_aot.py")
+    recipe = {"gate_up": {"k": 4608}, "down": {"function": 'a "quoted" name'}, "combine": {"slots": 8}}
+    programs = [dict(stem=f"p{c}", entry=f"entry{c}", capacity=c, form="auto", scratch=64, segmented=False,
+                     arithmetic_routes=[{"end_rows": c, "route_id": 3}], act_row_bytes=400,
+                     weight_read_grouping={"contract": "exact_grouping", "segments": [{"end_rows": c, "group_rows": 128}]},
+                     **({"decode_recipe": recipe} if c <= 128 else {})) for c in (1, 128, 256)]
+    info = [6 << 8 | 1, 4608, 384, 384, 8, 2304, 6, 7, 0, 3, 1, 128, 256] + [0] * 5 + [0x3F800000, 0]
+    bridge = _compiled_bridge(tmp_path, package, programs, info)
+    value = ctypes.c_char_p()
+    for capacity in (1, 128):
+        assert bridge.cuteafd_fp8moe_decode_recipe(ctypes.c_uint32(capacity), ctypes.byref(value)) == 0
+        assert json.loads(value.value) == recipe
+    for capacity in (0, 16, 256):
+        assert bridge.cuteafd_fp8moe_decode_recipe(ctypes.c_uint32(capacity), ctypes.byref(value)) != 0
+
+
 def _fp8_package_dir(tmp_path, package, info):
     root = tmp_path / "pkg"
     (root / "tp6").mkdir(parents=True)

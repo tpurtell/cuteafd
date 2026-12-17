@@ -578,7 +578,7 @@ def check_ling_spark(share, contract):
             )
         else:
             required_libs = (
-                ('libcuteafd_fp8moe.so', 'cuteafd_fp8moe_', ('info', 'scratch_bytes', 'create', 'launch', 'destroy')),
+                ('libcuteafd_fp8moe.so', 'cuteafd_fp8moe_', ('info', 'scratch_bytes', 'decode_recipe', 'create', 'launch', 'destroy')),
             )
         for library, prefix, suffixes in required_libs:
             symbols = library_symbols(directory / library)

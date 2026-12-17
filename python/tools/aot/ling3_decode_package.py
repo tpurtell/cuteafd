@@ -252,7 +252,7 @@ def export_fp8_decode(identity: LingDecodeIdentity, output: Path):
     from b12x._lib.aot_target import describe_target
     props = describe_target(tuple(identity.compute))
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
-    from package_fp8_moe_aot import bridge_source, POINTERS
+    from package_fp8_moe_aot import bridge_source, decode_recipe, object_kernels, POINTERS
     import torch
     if [props.major, props.minor] != identity.compute:
         raise ValueError("Ling FP8 target does not match package role")
@@ -277,7 +277,9 @@ def export_fp8_decode(identity: LingDecodeIdentity, output: Path):
         programs = [dict(stem=stem, capacity=64, entry=checked["symbol"], form="auto",
                          scratch=scratch, segmented=False, core_only=False,
                          weight_read_grouping=program.geometry["weight_read_grouping"],
-                         arithmetic_routes=program.geometry["arithmetic_routes"])]
+                         arithmetic_routes=program.geometry["arithmetic_routes"],
+                         decode_recipe=decode_recipe(program.geometry["decode_recipes"],
+                                                     object_kernels(stage / f"{stem}.o")))]
         (stage / "fp8moe_bridge.cc").write_text(bridge_source(programs, words))
         manifest = dict(ling_class=identity.identity(), sparkinfer_revision=_pinned_sparkinfer.REVISION,
                         objects=[dict(label=stem, object_sha256=digest(stage / f"{stem}.o"))],

@@ -996,7 +996,7 @@ def test_ling_release_installed_spark(ling_release, tmp_path, monkeypatch):
         "class_info_v1", "info", "create", "core", "sum", "destroy",
         "routes_create", "routes_launch", "routes_destroy")}
     fp8_symbols = {"cuteafd_fp8moe_" + name for name in (
-        "info", "scratch_bytes", "create", "launch", "destroy")}
+        "info", "scratch_bytes", "decode_recipe", "create", "launch", "destroy")}
     monkeypatch.setattr(release, "library_symbols",
                         lambda path: fp8_symbols if path.name == "libcuteafd_fp8moe.so" else exl3_symbols)
     release.check_inventory(tmp_path, "expert", wanted, set())
