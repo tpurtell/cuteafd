@@ -380,7 +380,7 @@ fn packing_inventory(core: Option<&serde_json::Value>, native: &[String])
         }
     }
     for name in native { add(name.clone(), PackedRows)?; }
-    for name in core.map(cuteafd_ffi::v41_wo_a::only_v41).transpose()?.into_iter().flatten() { add(name, PackedRows)?; }
+    for name in core.map(cuteafd_ffi::v41_core::only_v41).transpose()?.into_iter().flatten() { add(name, PackedRows)?; }
     Ok(inventory.into_iter().collect())
 }
 

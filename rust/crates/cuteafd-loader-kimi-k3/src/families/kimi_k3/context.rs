@@ -23,7 +23,7 @@ impl DecodeBuckets {
     pub fn from_manifest_rows(manifest: &serde_json::Value, max_rows: usize) -> Result<Self> {
         ensure!((1..=128).contains(&max_rows), "Kimi context decode row capacity");
         let programs = manifest["programs"].as_array().context("Kimi context program inventory missing")?;
-        let foreign = cuteafd_ffi::v41_wo_a::only_v41(&manifest["families"]["dense_trellis_k6"])?;
+        let foreign = cuteafd_ffi::v41_core::only_v41(&manifest["families"]["dense_trellis_k6"])?;
         let mut thresholds = Vec::new();
         for (name, geometry) in programs.iter().filter_map(|p| {
             let name = p["name"].as_str()?;

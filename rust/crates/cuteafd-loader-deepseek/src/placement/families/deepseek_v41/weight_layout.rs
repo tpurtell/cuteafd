@@ -66,6 +66,7 @@ impl TargetLayout {
             for stem in matrices {
                 let modules = core_modules(core, &stem);
                 if modules.is_empty() { names.extend(["weight", "scale"].map(|suffix| format!("{stem}.{suffix}"))); }
+                if modules.len() == WO_A_SLICES { insert(&mut requests[rank], wo_a_tables_name(&stem), WO_A_TABLE_BYTES)?; }
                 for module in modules { insert_module(&mut requests[rank], module, 0, 1)?; }
             }
             for name in names {
@@ -136,6 +137,7 @@ pub fn draft_layout_from_headers<'a>(tensors: impl IntoIterator<Item = &'a Safet
     let mut requests = BTreeMap::new();
     for module in core.values().filter(|module| module.stem.starts_with("mtp.")) {
         insert_module(&mut requests, module, 0, 1)?;
+        if let Some(wo_a) = module.stem.strip_suffix(".slice.0") { insert(&mut requests, wo_a_tables_name(wo_a), WO_A_TABLE_BYTES)?; }
     }
     for meta in tensors {
         let name = &meta.name;
@@ -202,6 +204,10 @@ fn insert(requests: &mut BTreeMap<String, usize>, name: String, bytes: usize) ->
     ensure!(bytes > 0 && requests.insert(name.clone(), bytes).is_none(), "invalid or duplicate V4.1 weight {name}");
     Ok(())
 }
+const WO_A_SLICES: usize = crate::serving_capacity::v41_routes::SLICES;
+/// Device addresses of the eight EXL3 `wo_a` slices, beside them: I64 tables of their payloads, `suh` and `svh`.
+pub const WO_A_TABLE_BYTES: usize = 3 * WO_A_SLICES * 8;
+pub fn wo_a_tables_name(stem: &str) -> String { format!("{stem}.tables") }
 pub fn packed_scale_name(weight: &str) -> String { format!("{weight}.packed_scales") }
 pub fn head_requests(rows: usize, mode: Fp8Head) -> Result<Vec<(String, usize)>> {
     let mut requests = Vec::new();

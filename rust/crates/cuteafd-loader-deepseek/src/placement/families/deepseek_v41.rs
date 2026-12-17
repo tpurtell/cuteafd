@@ -400,15 +400,13 @@ pub fn shared_workspace(manifest: &serde_json::Value, rows: u64, sms: u32) -> an
 
 /// One card's shared-expert half at `rows`, whose sums are a plane at the `reserve`.
 fn shared_workspace_of(programs: &owners::NativePrograms, rows: u64, reserve: u64) -> anyhow::Result<Vec<u64>> {
-    let mut requests = vec![programs.scratch(rows, 5120, 1152)?, programs.scratch(rows, 1152, 5120)?];
+    let mut requests = programs.shared_half(rows)?;
     requests.extend([
         rows * 1152 * 2,
         rows * 1152 * 2,
         cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 1152 * 2)?,
     ]);
     requests.extend([rows * 10240, rows * 10240, reserve * 10240]);
-    // An EXL3 shared expert has no `alpha` scalars.
-    requests.extend(Some(programs.fp8_only(5120, 1152, 16)).filter(|&bytes| bytes > 0));
     Ok(requests)
 }
 
@@ -1026,15 +1024,7 @@ mod tests {
         }
         let fp8_manifest = serde_json::json!({"variants": variants});
 
-        let mut exl3_core: BTreeMap<String, CoreProjection> = BTreeMap::new();
-        for g in 0..8 {
-            let stem = format!("layers.0.attn.wo_a.slice.{g}");
-            exl3_core.insert(stem.clone(), CoreProjection {
-                stem, shape: [1024, 4096], stored_outputs: 1024, bits: 5,
-                codebook: cuteafd_loader_io::Exl3Codebook::Mul1, rotation: 128,
-                split: CoreSplit::Whole, source_bytes: 0,
-            });
-        }
+        let exl3_core = owners::tests::exl3_core();
         let native_programs = owners::NativePrograms::new(&fp8_manifest, 188)?;
         let exl3_programs = owners::NativePrograms::new(&fp8_manifest, 188)?.with_core(&exl3_core, true)?;
 
@@ -1099,14 +1089,14 @@ mod tests {
         }
         // Every exact-2-MiB buffer that `1c90bb9530` unconditionally padded by +64 KiB:
         // - lane {0,1} backbone: 64*65536 = 4 MiB (x1 each)
-        // - prefill slots lane: 2048*10240 (20 MiB), 2048*65536 (128 MiB), 2048*16384 (32 MiB), 2048*8192 (16 MiB)
+        // - prefill slots lane: 2048*10240 (20 MiB), 2048*65536 (128 MiB), 2048*16384 (32 MiB)
         // - prefill slots index: 2048*10240 (20 MiB)
         // - dSpark main context (gpu1): 2048*10240 (20 MiB)
         // - exl3 routed workspace: 5 shared (20/8/4/16/8 MiB) + m2048 wire (20 MiB) + PeerInputs values (20 MiB) = 7
         let exl3_padded = pad_exact_2m(&exl3_recovered, &[
             ("lane 0 backbone", &[64 * 65536]),
             ("lane 1 backbone", &[64 * 65536]),
-            ("prefill slots lane", &[2048 * 10240, 2048 * 65536, 2048 * 16384, 2048 * 8192]),
+            ("prefill slots lane", &[2048 * 10240, 2048 * 65536, 2048 * 16384]),
             ("prefill slots index", &[2048 * 10240]),
             ("dSpark main context", &[2048 * 10240]),
             ("exl3 routed workspace", &[
@@ -1116,8 +1106,8 @@ mod tests {
         ]);
         let exl3_phys_rec = physical_bytes_per_gpu(&exl3_recovered)?;
         let exl3_phys_pad = physical_bytes_per_gpu(&exl3_padded)?;
-        assert_eq!(exl3_phys_pad[0] - exl3_phys_rec[0], 14 * 2 * MIB, "EXL3 MAX gpu0 recovers 28 MiB");
-        assert_eq!(exl3_phys_pad[1] - exl3_phys_rec[1], 15 * 2 * MIB, "EXL3 MAX gpu1 recovers 30 MiB");
+        assert_eq!(exl3_phys_pad[0] - exl3_phys_rec[0], 13 * 2 * MIB, "EXL3 MAX gpu0 recovers 26 MiB");
+        assert_eq!(exl3_phys_pad[1] - exl3_phys_rec[1], 14 * 2 * MIB, "EXL3 MAX gpu1 recovers 28 MiB");
 
         let to_owners = |demands: &[Demand]| demands.iter().map(admission::Owner::from_demand).collect::<Vec<_>>();
         let exl3_free = exl3_phys_rec[0].max(exl3_phys_rec[1]) + (6 << 30);
