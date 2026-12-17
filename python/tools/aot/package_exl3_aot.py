@@ -260,9 +260,13 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError(f'EXL3 variant mul1_routed_decode mismatch: {directory}')
         if meta.get('mul1_routed_decode') and (
                 manifest['role'] != 'coordinator' or meta['compute'] != [12, 0]
-                or package_codebook != 'mul1' or meta['capacity'] > 128
-                or meta.get('warp_specialized') or meta.get('activations', 'a16') != 'a16'
-                or meta.get('row_addresses')):
+                or package_codebook != 'mul1' or compact or not 1 <= meta['capacity'] <= 128
+                or meta.get('direct') is not False or not meta.get('requires_route_preparation')
+                or meta.get('route_block', 8) != 8 or meta.get('warp_specialized')
+                or meta.get('activations', 'a16') != 'a16' or meta.get('row_addresses')
+                or meta.get('token_major_rotation') or meta.get('input_format', 'bf16') != 'bf16'
+                or meta.get('activation', 'silu') not in ('silu', 'silu_post_clamp', 'situ')
+                or meta.get('fc2_dtype', 'fp16') != 'fp16'):
             raise ValueError(f'EXL3 invalid mul1_routed_decode contract: {directory}')
         # The variant records its exact compiled schedule, including defaults.
         # Explicit schedule siblings must still carry a schedule and suffix.

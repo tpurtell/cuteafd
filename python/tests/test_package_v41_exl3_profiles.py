@@ -2744,13 +2744,45 @@ class PackageProfileTests(unittest.TestCase):
 
             # Verify fails closed if manifest variant disagrees with per-variant v41_exl3.json.
             pkg_manifest_path = out_on / 'manifest.json'
-            mutated = json.loads(pkg_manifest_path.read_text())
+            original_manifest = pkg_manifest_path.read_text()
+            mutated = json.loads(original_manifest)
             for v in mutated['variants']:
                 if v['directory'] == 'rtx-tp1/m1':
                     del v['mul1_routed_decode']
             pkg_manifest_path.write_text(json.dumps(mutated))
             with self.assertRaisesRegex(ValueError, 'mul1_routed_decode mismatch'):
                 package.verify(out_on)
+            pkg_manifest_path.write_text(original_manifest)
+
+            # Verify fails closed if a mul1_routed_decode variant violates exporter preconditions
+            # (e.g. direct routing, non-8 route_block, token_major_rotation, or missing route prep).
+            meta_path = out_on / 'rtx-tp1' / 'm1' / 'v41_exl3.json'
+            original_meta = meta_path.read_text()
+            for label, meta_patch, variant_patch in (
+                ('direct', {'direct': True, 'requires_route_preparation': False}, {}),
+                ('no-route-prep', {'requires_route_preparation': False}, {}),
+                ('route-block-16', {'route_block': 16}, {'route_block': 16}),
+                ('token-major-rot', {'token_major_rotation': True}, {}),
+                ('input-format', {'input_format': 'e4m3_k32'}, {'input_format': 'e4m3_k32'}),
+            ):
+                with self.subTest(bad_contract=label):
+                    bad_meta = {**json.loads(original_meta), **meta_patch}
+                    bad_meta_bytes = json.dumps(bad_meta).encode()
+                    meta_path.write_bytes(bad_meta_bytes)
+                    bad_manifest = json.loads(original_manifest)
+                    bad_manifest['files']['rtx-tp1/m1/v41_exl3.json'] = {
+                        'bytes': len(bad_meta_bytes),
+                        'sha256': hashlib.sha256(bad_meta_bytes).hexdigest(),
+                    }
+                    for v in bad_manifest['variants']:
+                        if v['directory'] == 'rtx-tp1/m1':
+                            v.update(variant_patch)
+                    pkg_manifest_path.write_text(json.dumps(bad_manifest))
+                    with self.assertRaisesRegex(ValueError, 'invalid mul1_routed_decode contract'):
+                        package.verify(out_on)
+            meta_path.write_text(original_meta)
+            pkg_manifest_path.write_text(original_manifest)
+            self.assertEqual(package.verify(out_on)['codebook'], 'mul1')
 
             # Non-v41_dspark MUL1 families (e.g. glmf, hy4f, v41 backbone) stay untouched in Stage 1.
             for geom, bits in (('v41', (25, 3)), ('hy4f', (4, 5)), ('glmf', (4, 6))):
