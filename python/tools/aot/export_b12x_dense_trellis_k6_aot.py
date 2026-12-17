@@ -438,7 +438,7 @@ class WideInput(NamedTuple):
 
 def wide_input(name, bits, book, wides):
     """The `WideInput` also exported for the geometry owner `name` with `book` (see `wide_inputs`), or None."""
-    return (wides or {}).get((name, bits)) if book.startswith("fitq") else None
+    return wides.get((name, bits)) if book.startswith("fitq") else None
 
 
 def wide_inputs(families):
@@ -491,7 +491,12 @@ def _fitq_dense(bits):
 def _probed(name):
     """The answer of the capability probe `name`. A probe that does not exist is an error: read as
     "unsupported", it would drop every program behind it without a word."""
-    return bool(getattr(_sparkinfer_capabilities_module(), name)())
+    module = _sparkinfer_capabilities_module()
+    probe = getattr(module, name, None)
+    if probe is None:
+        raise AttributeError(f"{module.__name__} ({getattr(module, '__file__', 'no file')}) has no capability probe {name}; "
+                             "if it was renamed or moved, ask for its new name here")
+    return bool(probe())
 
 
 def _fitq_fused():
@@ -701,11 +706,10 @@ def programs(*, families=("kimik3",), input_dtype="f16", arch=None):
     # Keep all Kimi compile calls in their original order. Other families append
     # only new geometry/transform entries, including in a multi-family build.
     result, seen_names, seen_shapes = [], set(), set()
-    shared, wides = shared_codebooks(families), wide_inputs(families)
     for family in (f for f in families if f != "ergo"):
         shapes = tuple(shape for shape in shapes_for((family,)) if _key(shape) not in seen_shapes)
         seen_shapes.update(_key(shape) for shape in shapes)
-        for item in programs_for_shapes(shapes, input_dtype=input_dtype, shared=shared, wides=wides):
+        for item in programs_for_shapes(shapes, input_dtype=input_dtype, families=families):
             if item[0] not in seen_names:
                 result.append(item)
                 seen_names.add(item[0])
@@ -732,8 +736,10 @@ def programs(*, families=("kimik3",), input_dtype="f16", arch=None):
 
 
 def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input_dtype="f16",
-                        shared=None, wides=None):
-    """Explicit-shape hook for small native fixture packages; production uses the table."""
+                        families=()):
+    """Explicit-shape hook for small native fixture packages; production uses the table. `families` is the build that
+    owns the shapes: it gives them the codebooks and the wide inputs its families need (`shared_codebooks`,
+    `wide_inputs`). Without it every shape has its own codebooks and only the 128 input."""
     from b12x.integration.cuteafd.trellis_linear import (
         compile_trellis_linear_aot, compile_trellis_linear_fused_aot,
     )
@@ -742,6 +748,7 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
     )
     if input_dtype not in ("f16", "bf16"):
         raise ValueError("trellis input dtype must be f16 or bf16")
+    shared, wides = shared_codebooks(families), wide_inputs(families)
     core_dtype = {"input_dtype": "bf16"} if input_dtype == "bf16" else {}
     ingress_dtype = {"output_dtype": "bf16"} if input_dtype == "bf16" else {}
     result = []
@@ -821,7 +828,7 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
     return list(unique.values())
 
 
-def fitq_a8_programs(shapes, shared=None, wides=None):
+def fitq_a8_programs(shapes, shared, wides):
     """The A8 prefill programs `_a8_policy` names for each FITQ projection."""
     pairs = [(item, _a8_books(item[0], _bits(item), shared)) for item in shapes]
     if not any(books for _, books in pairs):

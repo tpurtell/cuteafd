@@ -658,7 +658,7 @@ def test_a_missing_capability_probe_is_an_error_and_drops_no_program(monkeypatch
     module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True, wide=True)
     module["programs"](families=families, input_dtype="bf16", **kwargs)
     monkeypatch.delattr(sys.modules["_sparkinfer_capabilities"], probe)
-    with pytest.raises(AttributeError, match=probe):
+    with pytest.raises(AttributeError, match=f"_sparkinfer_capabilities .* has no capability probe {probe};"):
         module["programs"](families=families, input_dtype="bf16", **kwargs)
 
 
@@ -749,6 +749,22 @@ def test_wide_input_programs_stand_beside_the_128_ones(monkeypatch):
                  and (p["input_features"], p["output_features"], p["sharded_side"], p["bits"]) in own
                  for key in ("fused_program", *(("native_input", "input_mix_program") if "prerotated" in p["fused_program"] else ())) if key in p}
         assert twins == {f"{name}_live": {**added[name], "live_rows": True} for name in names}
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_the_shape_hook_takes_codebooks_and_wide_inputs_from_one_build(monkeypatch, wide):
+    """A caller of the explicit-shape hook names its build and gets every program of it. It cannot pass the codebooks
+    and leave the wide inputs out, which would drop their programs without a word (review #3272)."""
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True, wide=wide)
+    shapes, shared = module["shapes_for"](("glmf",)), module["shared_codebooks"](("glmf",))
+    programs = module["programs_for_shapes"](shapes, input_dtype="bf16", families=("glmf",))
+    assert [p[:3] for p in programs] == [p[:3] for p in module["programs"](families=("glmf",), input_dtype="bf16")]
+    assert any("rotation" in p[2] for p in programs) == wide
+    with pytest.raises(TypeError, match="shared"):
+        module["programs_for_shapes"](shapes, input_dtype="bf16", shared=shared)
+    with pytest.raises(TypeError, match="wides"):
+        module["fitq_a8_programs"](shapes, shared)
+    assert bool(module["fitq_a8_programs"](shapes, shared, {}))  # An empty map: a build without wide inputs.
 
 
 @pytest.mark.parametrize("fitq", [False, True])
