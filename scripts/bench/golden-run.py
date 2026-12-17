@@ -778,9 +778,9 @@ def worker_command(state, arm, rank, record):
 # --------------------------------------------------------------------------- one Spark GPU (SM121)
 
 # --sm121-host: the build seeds (off the fabric, approved for single-Spark kernel
-# work) and the pool Sparks. A seed's GPU is guarded by its counting build lease
-# umbrella (SEED.lock, shared by build leases and exclusive for seed-hosted GPU
-# runs). A pool Spark takes its serving lock, so no card runs beside it.
+# work) and the pool Sparks. A seed takes one of its counting build slots and its
+# one-slot GPU lock (SEED-gpu), so no second GPU run starts beside it. A pool
+# Spark takes its serving lock, so no card runs beside it.
 SM121_HOSTS = ('kakapo', 'cassowary', *HOST_LOCKS)
 DEFAULT_SM121_MEMORY = '16g'
 SM121_SCRATCH = 'golden-sm121'  # under the Spark's REMOTE_BUILDS/TASK/; removed after the turn
@@ -789,7 +789,7 @@ SM121_SCRATCH = 'golden-sm121'  # under the Spark's REMOTE_BUILDS/TASK/; removed
 def sm121_locks(host):
     if host not in SM121_HOSTS:
         raise ValueError(f'--sm121-host {host} is not a GB10 Spark ({", ".join(SM121_HOSTS)})')
-    return hwlock.canonical([host] if host in hwlock.LAN_SEEDS else [HOST_LOCKS[host]])
+    return hwlock.canonical([host, f'{host}-gpu'] if host in hwlock.LAN_SEEDS else [HOST_LOCKS[host]])
 
 
 def sm121_memory(memory_bytes):

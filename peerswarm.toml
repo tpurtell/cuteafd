@@ -271,7 +271,7 @@ premium = "gpt-6.2-astra"
 
 [resources]
 # Canonical lock order prevents AB/BA deadlocks across serving GPUs, Sparks, seeds, and host builds.
-order = ["sparks", "gpu0", "gpu1", "rhea", "moa", "kakapo", "cassowary", "maxq", "maxq-build", "build", "export-mem", "cpu-gate"]
+order = ["sparks", "gpu0", "gpu1", "rhea", "moa", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu", "maxq", "maxq-build", "build", "export-mem", "cpu-gate"]
 compat_env_prefix = "CUTEAFD_HW"
 
 [resources.definitions.sparks]
@@ -304,6 +304,16 @@ ssh_host = "kakapo"
 [resources.definitions.cassowary]
 capacity = 3
 description = "LAN-only GB10 build seed (3 counting build slots; --exclusive for umbrella)"
+ssh_host = "cassowary"
+
+[resources.definitions.kakapo-gpu]
+capacity = 1
+description = "kakapo GPU (one GPU run at a time; take it together with kakapo)"
+ssh_host = "kakapo"
+
+[resources.definitions.cassowary-gpu]
+capacity = 1
+description = "cassowary GPU (one GPU run at a time; take it together with cassowary)"
 ssh_host = "cassowary"
 
 [resources.definitions.maxq]

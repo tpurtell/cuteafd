@@ -24,6 +24,13 @@ def _load_ps_resource():
     return mod
 
 
+def _load_script(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name.replace('-', '_'), path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def test_peerswarm_binary_and_config_present():
     ps = _load_ps_resource()
     assert (REPO / 'peerswarm.toml').is_file()
@@ -37,6 +44,7 @@ def test_canonical_lock_order():
     ps = _load_ps_resource()
     assert ps.canonical(['gpu1.lock', 'sparks', 'gpu0']) == ['sparks', 'gpu0', 'gpu1']
     assert ps.canonical(['maxq', 'kakapo', 'rhea']) == ['rhea', 'kakapo', 'maxq']
+    assert ps.canonical(['kakapo-gpu', 'maxq', 'kakapo']) == ['kakapo', 'kakapo-gpu', 'maxq']
     assert ps.canonical(['cpu-gate', 'build', 'maxq-build', 'maxq']) == ['maxq', 'maxq-build', 'build', 'cpu-gate']
     assert ps.canonical(['cpu-gate', 'export-mem', 'build', 'maxq-build']) == ['maxq-build', 'build', 'export-mem', 'cpu-gate']
     with pytest.raises(ValueError, match='unknown hardware locks'):
@@ -122,3 +130,22 @@ def test_wip_cards_and_golden_run_and_cpu_gate_import_cleanly():
         path = REPO / rel
         res = subprocess.run([sys.executable, str(path), '--help'], capture_output=True, text=True)
         assert res.returncode == 0, f'{rel} --help failed: {res.stderr}'
+
+
+def test_seed_gpu_locks_match_peerswarm_toml():
+    """Each LAN seed has a one-slot GPU lock beside its counting build lock, in the same order everywhere."""
+    import tomllib
+    ps = _load_ps_resource()
+    config = tomllib.loads((REPO / 'peerswarm.toml').read_text())['resources']
+    assert tuple(config['order']) == ps.ORDER
+    for seed in ps.LAN_SEEDS:
+        assert config['definitions'][seed]['capacity'] == 3
+        gpu = config['definitions'][f'{seed}-gpu']
+        assert (gpu['capacity'], gpu['ssh_host']) == (1, seed)
+
+
+def test_golden_run_takes_a_seed_gpu_lock():
+    golden = _load_script('golden-run', REPO / 'scripts' / 'bench' / 'golden-run.py')
+    assert golden.sm121_locks('kakapo') == ['kakapo', 'kakapo-gpu']
+    assert golden.sm121_locks('cassowary') == ['cassowary', 'cassowary-gpu']
+    assert golden.sm121_locks('rhea') == ['rhea']
