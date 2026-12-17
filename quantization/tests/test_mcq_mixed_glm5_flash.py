@@ -27,15 +27,13 @@ class HostStream:
 @pytest.fixture
 def snapshot(tmp_path, monkeypatch):
     quantize = fork.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
-    fitq = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
     import reply_ref
     for bits, bar in encode.ERROR_BARS.items():
         monkeypatch.setitem(encode.ERROR_BARS, bits, 3 * bar)            # random weights on a few rows miss the real ones
     monkeypatch.setattr(quantize, "get_quant_stream", lambda device: HostStream())
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: HostStream())
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: stream)
-    for code in set(fitq.FITQP_CODES.values()):
-        monkeypatch.setattr(code if "default_keep" in vars(code) else type(code), "default_keep", 1)
+    monkeypatch.setattr(encode, "FITQ_BEAM", 1)
     monkeypatch.setattr(cli, "_records", tiny.records)
     monkeypatch.setattr(tiny, "WIDTH", 256)
     monkeypatch.setattr(tiny, "VISION", dict(tiny.VISION, out_hidden_size=256))
