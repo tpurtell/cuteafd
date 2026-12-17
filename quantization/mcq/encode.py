@@ -13,11 +13,13 @@ the packed bytes and the summed output do not depend on them.
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import functools
 import math
 import queue
 import threading
+import time
 from typing import Any, Protocol
 
 import torch
@@ -77,6 +79,20 @@ def always_refits(codebook):
     return codebook == "fitq"
 
 
+# Thread name -> what it is encoding now, for the report of a stalled run.
+open_encodes = {}
+
+
+@contextlib.contextmanager
+def _open_encode(names, bits):
+    thread = threading.current_thread().name
+    open_encodes[thread] = dict(modules=[name for name in names if name is not None], bits=bits, since=time.time())
+    try:
+        yield
+    finally:
+        open_encodes.pop(thread, None)
+
+
 class ForkCodec:
     """Any registered EXL3 codebook (``mcg``, ``mul1``, ``fitq``) through the pinned fork.
 
@@ -118,9 +134,10 @@ class ForkCodec:
         return self.rotation("" if name is None else name, inputs, (outputs + 127) // 128 * 128)
 
     def encode(self, weight, raw, bits, device, *, name=None, **options):
-        packed, metrics, evidence = fork.fork_module("utils.glm5_core").quantize_projection(
-            weight, raw, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name,
-            rotation=self.widths(name, weight), **self.options, **options)
+        with _open_encode([name], bits):
+            packed, metrics, evidence = fork.fork_module("utils.glm5_core").quantize_projection(
+                weight, raw, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name,
+                rotation=self.widths(name, weight), **self.options, **options)
         return packed, self._record(metrics, evidence, bits)
 
     def encode_gated(self, weight, raw, bits, device, rows, *, name=None):
@@ -147,10 +164,11 @@ class ForkCodec:
                   for index, (weight, _) in enumerate(items)}
         if len(widths) > 1:
             raise ValueError(f"one batched encode takes one rotation, not {sorted(widths)}")
-        results = fork.fork_module("utils.glm5_core").quantize_projections(
-            items, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name,
-            rotation=next(iter(widths), None), max_batch=EXPERT_BATCH, **self.options)
-        return [(packed, self._record(metrics, evidence, bits)) for packed, metrics, evidence in results]
+        with _open_encode(names or [], bits):
+            results = fork.fork_module("utils.glm5_core").quantize_projections(
+                items, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name,
+                rotation=next(iter(widths), None), max_batch=EXPERT_BATCH, **self.options)
+            return [(packed, self._record(metrics, evidence, bits)) for packed, metrics, evidence in results]
 
     def _record(self, metrics, evidence, bits):
         record = dict(evidence | metrics, side=1, codebook=self.name, code=self.codebook.code(bits))

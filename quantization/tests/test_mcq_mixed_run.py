@@ -377,3 +377,37 @@ def test_another_hessian_in_the_encode_stops_it(mixed, host, snapshot, tmp_path,
     monkeypatch.setattr(predict, "fingerprint", changed)
     with pytest.raises(predict.HessianMismatch, match="not the one its width was chosen from"):
         case.run()
+
+
+def test_a_hung_encode_stops_the_run_and_the_next_one_goes_on(snapshot, tmp_path, monkeypatch, capsys):
+    """One expert batch of the second layer never returns. The run names its matrices, leaves the stacks and the layer's input,
+    and ends; the same command then finishes with the bytes of a run that never hung."""
+    real, release, hung = encode.ForkCodec.encode_many, threading.Event(), []
+
+    def encode_many(self, items, bits, device, *, names=None):
+        if ".layers.1." in names[0] and not hung:
+            hung.append(list(names))
+            with encode._open_encode(names, bits):
+                release.wait(120)
+                raise RuntimeError("the hung kernel")
+        return real(self, items, bits, device, names=names)
+
+    class Watchdog(journal.Watchdog):
+        def __init__(self, *arguments):
+            super().__init__(*arguments, interval=0.05, grace=0.5, on_hung=lambda: (hung.append("ended"), release.set()))
+    case = Case(tmp_path, "hung", snapshot, widths=MIX, target=3.25)
+    with monkeypatch.context() as patch:
+        patch.setattr(encode.ForkCodec, "encode_many", encode_many)
+        patch.setattr(journal, "GROUP_STOP_SECONDS", 5)
+        patch.setattr(journal, "Watchdog", Watchdog)
+        with pytest.raises(BaseException):
+            case.run()
+    assert len(hung) == 2 and hung[1] == "ended"
+    place = case.root / "journal"
+    (stop,) = [row for row in map(json.loads, (place / "events.jsonl").read_text().splitlines()) if row["event"] == "stop"]
+    assert stop["unit"] == "layer-01" and hung[0] in [row["modules"] for row in stop["encodes"].values()]
+    assert hung[0][0] in capsys.readouterr().err and "encode_many" in (place / "stalled-stacks.txt").read_text()
+    assert any((place / "stalled-edge").rglob("segment-*.bin"))
+    assert json.loads((place / "frontier.json").read_text())["units"][-1] == "layer-00"
+    again, plain = tensors(case.run()), tensors(Case(tmp_path, "plain", snapshot, widths=MIX, target=3.25).run())
+    assert again.keys() == plain.keys() and all(torch.equal(again[name], plain[name]) for name in plain)
