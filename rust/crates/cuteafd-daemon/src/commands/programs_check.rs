@@ -586,8 +586,10 @@ mod tests {
         run_with_library(&library, &valid_args)?;
 
         // Corrupt ONLY ONE SM variant in card_plans (leaving top-level and the other SM valid):
-        // - The clean SM variant passes validate_loaded_v41_programs individually.
-        // - The corrupted SM variant fails validate_loaded_v41_programs individually.
+        // - With a clean manifest, the clean SM variant passes validate_loaded_v41_programs while
+        //   the corrupted SM variant fails via spec_for_sms.
+        // - With the mutated manifest, even a single-card caller for the clean SM rejects the
+        //   malformed card_plans entry for the other SM unconditionally.
         // - run_with_library fails BOTH with sm_count=0 (CPU-only) AND when the host reports the
         //   OTHER card's SM count (proving GPU hosts never skip the non-installed variant).
         let per_card_cases: &[(usize, usize, &str, &str, fn(&mut serde_json::Value))] = &[
@@ -622,8 +624,18 @@ mod tests {
             let args = write_manifest(&format!("{label}.json"), &mutated)?;
             fixture.configure_device_identity(&library, 0, 12, 0, "")?;
             let programs_good = library.programs()?.with_manifest_for_sms(&args.manifest, good_sms)?;
-            validate_loaded_v41_programs(&mutated, &programs_good, good_sms)
-                .with_context(|| format!("{label}: clean {good_sms}-SM variant must pass independently"))?;
+            validate_loaded_v41_programs(&base, &programs_good, good_sms)
+                .with_context(|| format!("{label}: clean {good_sms}-SM loaded spec must pass independently"))?;
+            let err = format!("{:#}", validate_loaded_v41_programs(&base, &programs_good, bad_sms).unwrap_err());
+            assert!(
+                err.contains(fused_full) && err.contains(expected_err),
+                "{label}: loaded {bad_sms}-SM spec must fail with `{expected_err}`, got: {err}"
+            );
+            let err = format!("{:#}", validate_loaded_v41_programs(&mutated, &programs_good, good_sms).unwrap_err());
+            assert!(
+                err.contains(fused_full) && err.contains(expected_err),
+                "{label}: single-card {good_sms}-SM caller must reject malformed {bad_sms}-SM card_plans with `{expected_err}`, got: {err}"
+            );
             let programs_bad = library.programs()?.with_manifest_for_sms(&args.manifest, bad_sms)?;
             let err = format!("{:#}", validate_loaded_v41_programs(&mutated, &programs_bad, bad_sms).unwrap_err());
             assert!(

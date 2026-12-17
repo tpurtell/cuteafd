@@ -492,20 +492,7 @@ fn validate_v41_programs_inner(
                 Some(&scalar_names),
                 &scratch,
             )?;
-            if let Some((programs, sms)) = loaded {
-                let spec = programs.spec_for_sms(full, sms)?;
-                let spec_ptrs: Vec<&str> = spec.pointers.iter().map(String::as_str).collect();
-                validate_fused_decode_contract(
-                    matrix,
-                    full,
-                    &spec.geometry,
-                    spec.capacity_rows,
-                    &spec_ptrs,
-                    &spec.scalar_kinds,
-                    None,
-                    &spec.scratch,
-                )?;
-            } else if let Some(plans) = entry.get("card_plans") {
+            if let Some(plans) = entry.get("card_plans") {
                 let plans = plans
                     .as_array()
                     .with_context(|| format!("{full}: card_plans must be an array"))?;
@@ -531,6 +518,20 @@ fn validate_v41_programs_inner(
                         &plan_scratch,
                     )?;
                 }
+            }
+            if let Some((programs, sms)) = loaded {
+                let spec = programs.spec_for_sms(full, sms)?;
+                let spec_ptrs: Vec<&str> = spec.pointers.iter().map(String::as_str).collect();
+                validate_fused_decode_contract(
+                    matrix,
+                    full,
+                    &spec.geometry,
+                    spec.capacity_rows,
+                    &spec_ptrs,
+                    &spec.scalar_kinds,
+                    None,
+                    &spec.scratch,
+                )?;
             }
         } else {
             anyhow::bail!(
@@ -1365,6 +1366,46 @@ pub(crate) mod tests {
         let programs = library.programs()?.with_manifest_value_for_sms(valid.clone(), 188)?;
         validate_loaded_v41_programs(&valid, &programs, 188)?;
 
+        // Single-card validate_loaded_v41_programs(..., sms) must still validate ALL declared
+        // card_plans in the manifest, rejecting a malformed plan for the other card too.
+        let mut with_card_plans = valid.clone();
+        let fused_entry = find_entry(&mut with_card_plans, fused_full);
+        let fused_geom = fused_entry["geometry"].clone();
+        let fused_scratch = fused_entry["scratch_bytes_at_capacity"].clone();
+        fused_entry["card_plans"] = json!([
+            {"sm_count": 170, "geometry": fused_geom.clone(), "scratch_bytes_at_capacity": fused_scratch.clone()},
+            {"sm_count": 188, "geometry": fused_geom, "scratch_bytes_at_capacity": fused_scratch},
+        ]);
+        validate_manifest_v41_programs(&with_card_plans)?;
+        for sms in [170usize, 188] {
+            let p = library.programs()?.with_manifest_value_for_sms(with_card_plans.clone(), sms)?;
+            validate_loaded_v41_programs(&with_card_plans, &p, sms)?;
+        }
+
+        let mut bad_sm170_plan = with_card_plans.clone();
+        let sm170_plan = find_entry(&mut bad_sm170_plan, fused_full)["card_plans"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["sm_count"] == 170)
+            .unwrap();
+        sm170_plan["geometry"]["abi_version"] = json!(15);
+        let p_188_with_bad_170 = library.programs()?.with_manifest_value_for_sms(bad_sm170_plan.clone(), 188)?;
+        let err = format!("{:#}", validate_loaded_v41_programs(&bad_sm170_plan, &p_188_with_bad_170, 188).unwrap_err());
+        assert!(err.contains(fused_full) && err.contains("abi_version"), "{err}");
+
+        let mut bad_sm188_plan = with_card_plans;
+        let sm188_plan = find_entry(&mut bad_sm188_plan, fused_full)["card_plans"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p["sm_count"] == 188)
+            .unwrap();
+        sm188_plan["geometry"]["splits"] = json!(99);
+        let p_170_with_bad_188 = library.programs()?.with_manifest_value_for_sms(bad_sm188_plan.clone(), 170)?;
+        let err = format!("{:#}", validate_loaded_v41_programs(&bad_sm188_plan, &p_170_with_bad_188, 170).unwrap_err());
+        assert!(err.contains(fused_full) && err.contains("splits="), "{err}");
+
         // Mutate the registered DSO's scalar signature (int64 instead of int32) while keeping manifest valid.
         all_entries.iter_mut()
             .find(|e| e["name"] == "dense_trellis_k6_v41_wo_a_ingress_bf16").unwrap()["scalars"][0]["type"] = json!("int64");
@@ -1378,12 +1419,21 @@ pub(crate) mod tests {
     /// Positive and negative validation of the bind-time fused-decode ABI contract
     /// (`codebook`, pointer list order, scalar schema, `abi_version`, policy, scratch)
     /// against **real exported metadata** from the installed placement manifest
-    /// (`CUTEAFD_DEPLOYMENT_TEST_PROGRAMS` / `PROGRAMS.json`), never a synthetic fixture
-    /// built from `FUSED_DECODE_POINTERS`.
+    /// (`CUTEAFD_DEPLOYMENT_TEST_PROGRAMS`), never a synthetic fixture built from
+    /// `FUSED_DECODE_POINTERS`. Skips cleanly when `CUTEAFD_DEPLOYMENT_TEST_PROGRAMS`
+    /// is unset so plain source-checkout `cargo test` passes without deployment
+    /// artifacts; `cpu-gate` / `cpu-gate --full` sets it and runs unconditionally.
     #[test]
     fn real_exported_v41_fused_decode_metadata_binds_and_rejects_codebook_pointer_scalar_and_abi_drift() -> Result<()> {
-        let path = cuteafd_core::paths::placement_inputs_manifest()
-            .context("CuteAFD builds root unavailable (set CUTEAFD_DEPLOYMENT_TEST_PROGRAMS)")?;
+        let Some(path) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+        else {
+            eprintln!(
+                "skip real_exported_v41_fused_decode_metadata_binds_and_rejects_codebook_pointer_scalar_and_abi_drift: CUTEAFD_DEPLOYMENT_TEST_PROGRAMS unset"
+            );
+            return Ok(());
+        };
         let manifest: serde_json::Value = serde_json::from_slice(
             &std::fs::read(&path)
                 .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?,
