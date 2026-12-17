@@ -482,3 +482,12 @@ extern "C" void* fixture_tracked_malloc_ptr(size_t bytes) {
 extern "C" void fixture_tracked_host_free_ptr(void* ptr) {
   CUTEAFD_HOST_FREE(ptr);
 }
+
+extern "C" void fixture_tracked_host_free_with_hook(
+    void* ptr, void (*during_free)(uintptr_t, void*), void* ctx) {
+  cuteafd_tracked_host_free_with(ptr, [&](void* p) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    ::free(p);
+    if (during_free && addr != 0) during_free(addr, ctx);
+  });
+}

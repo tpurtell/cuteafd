@@ -50,7 +50,7 @@ extern "C" void cuteafd_memory_failure(const cuteafd_memory_failure_t* failure) 
   if (const auto callback = memory_failure_callback.load(std::memory_order_acquire)) callback(failure);
 }
 
-extern "C" void cuteafd_set_memory_event_callback_v3(cuteafd_memory_event_callback_t callback) {
+extern "C" void cuteafd_set_memory_event_callback_v4(cuteafd_memory_event_callback_t callback) {
   memory_event_callback.store(callback, std::memory_order_release);
 }
 extern "C" void cuteafd_memory_event(int32_t space, uintptr_t ptr, size_t bytes, int32_t released, const char* file, int32_t line,

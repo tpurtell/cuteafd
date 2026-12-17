@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
   // libcuteafd_kernels.so must NEVER duplicate it.
   assert(dlsym(kernels, "cuteafd_set_memory_failure_callback") == nullptr);
   assert(dlsym(kernels, "cuteafd_memory_failure") == nullptr);
-  assert(dlsym(kernels, "cuteafd_set_memory_event_callback_v3") == nullptr);
+  assert(dlsym(kernels, "cuteafd_set_memory_event_callback_v4") == nullptr);
   assert(dlsym(kernels, "cuteafd_last_allocation_tag") == nullptr);
 
   // libcuteafd_native.so must NOT embed the program table anymore.

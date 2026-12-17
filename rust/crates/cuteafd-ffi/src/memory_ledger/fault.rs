@@ -256,7 +256,7 @@ pub(crate) fn install(library: &Arc<libloading::Library>) {
     let _ = cuda_queries();
     type Events = unsafe extern "C" fn(extern "C" fn(i32, usize, usize, i32, *const c_char, i32, u32, *const c_char));
     // SAFETY: bundled callback takes scalars and synchronously-copied strings, and stays process-live.
-    if let Ok(events) = unsafe { library.get::<Events>(b"cuteafd_set_memory_event_callback_v3") } {
+    if let Ok(events) = unsafe { library.get::<Events>(b"cuteafd_set_memory_event_callback_v4") } {
         unsafe { events(event_callback); }
     } else {
         tracing::warn!(target: "cuteafd::memory", "native private-backing events unavailable: tagged event ABI unsupported");
@@ -272,8 +272,77 @@ const NATIVE_EVENT_BEGIN_FREE: i32 = 2;
 const NATIVE_EVENT_COMMIT_FREE: i32 = 3;
 const NATIVE_EVENT_RESTORE_FREE: i32 = 4;
 
+const NATIVE_PENDING_SLOTS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct NativePendingSlots {
+    entries: [(usize, u64); NATIVE_PENDING_SLOTS],
+    len: usize,
+    overflow: usize,
+}
+
+impl NativePendingSlots {
+    const fn new() -> Self {
+        Self { entries: [(0, 0); NATIVE_PENDING_SLOTS], len: 0, overflow: 0 }
+    }
+
+    fn push(&mut self, entry: (usize, u64)) -> bool {
+        if self.overflow > 0 || self.len >= NATIVE_PENDING_SLOTS {
+            return false;
+        }
+        self.entries[self.len] = entry;
+        self.len += 1;
+        true
+    }
+
+    fn remove_last(&mut self, address: usize) -> Option<(usize, u64)> {
+        let idx = self.entries[..self.len].iter().rposition(|&(addr, _)| addr == address)?;
+        let entry = self.entries[idx];
+        self.entries.copy_within(idx + 1..self.len, idx);
+        self.len -= 1;
+        self.entries[self.len] = (0, 0);
+        Some(entry)
+    }
+}
+
 thread_local! {
-    static NATIVE_PENDING_FREES: RefCell<Vec<(usize, super::PendingFree)>> = const { RefCell::new(Vec::new()) };
+    /// In-flight native frees on this thread. Intentionally `const`-initialized
+    /// with a `Copy` type (no destructor) so C++ `thread_local` destructors
+    /// (e.g. `LinearBlas`) can safely emit `BEGIN_FREE`/`COMMIT_FREE`/`RESTORE_FREE`
+    /// during thread teardown on both Rust and raw pthreads.
+    static NATIVE_PENDING_FREES: Cell<NativePendingSlots> =
+        const { Cell::new(NativePendingSlots::new()) };
+}
+const _: () = assert!(!std::mem::needs_drop::<Cell<NativePendingSlots>>());
+
+fn current_tid() -> u64 {
+    // SAFETY: gettid reads the calling Linux thread's identity without allocation.
+    unsafe { libc::syscall(libc::SYS_gettid) as u64 }
+}
+
+fn push_native_pending_free(entry: (usize, u64)) {
+    let mut slots = NATIVE_PENDING_FREES.get();
+    if slots.push(entry) {
+        NATIVE_PENDING_FREES.set(slots);
+        return;
+    }
+    super::push_native_pending_overflow(current_tid(), entry.0, entry.1);
+    slots.overflow += 1;
+    NATIVE_PENDING_FREES.set(slots);
+}
+
+fn pop_native_pending_free(address: usize) -> Option<(usize, u64)> {
+    let mut slots = NATIVE_PENDING_FREES.get();
+    if slots.overflow > 0 {
+        if let Some(entry) = super::pop_native_pending_overflow(current_tid(), address) {
+            slots.overflow -= 1;
+            NATIVE_PENDING_FREES.set(slots);
+            return Some(entry);
+        }
+    }
+    let entry = slots.remove_last(address)?;
+    NATIVE_PENDING_FREES.set(slots);
+    Some(entry)
 }
 
 /// A native event names the tag native allocated under; the owner is copied
@@ -289,26 +358,23 @@ extern "C" fn event_callback(space: i32, address: usize, bytes: usize, released:
             }
             NATIVE_EVENT_BEGIN_FREE => {
                 if address == 0 { return; }
-                let pending = super::begin_free(address);
-                NATIVE_PENDING_FREES.with(|stack| stack.borrow_mut().push((address, pending)));
+                if let Some(entry) = super::begin_free_token(address) {
+                    push_native_pending_free(entry);
+                }
                 return;
             }
             NATIVE_EVENT_COMMIT_FREE => {
                 if address == 0 { return; }
-                let pending = NATIVE_PENDING_FREES.with(|stack| {
-                    let mut stack = stack.borrow_mut();
-                    stack.iter().rposition(|(addr, _)| *addr == address).map(|idx| stack.remove(idx).1)
-                });
-                if let Some(pending) = pending { pending.commit(); }
+                if let Some((ptr, token)) = pop_native_pending_free(address) {
+                    super::commit_free_token(ptr, token);
+                }
                 return;
             }
             NATIVE_EVENT_RESTORE_FREE => {
                 if address == 0 { return; }
-                let pending = NATIVE_PENDING_FREES.with(|stack| {
-                    let mut stack = stack.borrow_mut();
-                    stack.iter().rposition(|(addr, _)| *addr == address).map(|idx| stack.remove(idx).1)
-                });
-                if let Some(pending) = pending { pending.restore(); }
+                if let Some((ptr, token)) = pop_native_pending_free(address) {
+                    super::restore_free_token(ptr, token);
+                }
                 return;
             }
             _ => {
@@ -422,14 +488,14 @@ fn native_text<'a>(ptr: *const c_char) -> &'a str {
 struct LiveRows<'a>(&'a super::State);
 impl Serialize for LiveRows<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.0.live.len()))?;
-        for (address, live) in &self.0.live {
+        let mut seq = serializer.serialize_seq(Some(self.0.held_count()))?;
+        for (address, live) in self.0.held_allocations() {
             #[derive(Serialize)]
             struct Row<'a> { address: Hex, bytes: usize, device: i32, space: &'a str, scope: &'a str,
                 kind: MemoryKind, component: &'a str,
                 category: Category, owner: Option<&'a str>, tensor: Option<&'a str>, tensor_stem: Option<&'a str>,
                 format: Option<&'a str>, site: DisplayValue<&'a std::panic::Location<'static>>, native_site: Option<&'a str> }
-            seq.serialize_element(&Row { address: Hex(*address), bytes: live.bytes,
+            seq.serialize_element(&Row { address: Hex(address), bytes: live.bytes,
                 device: live.key.device, space: live.key.space.label(), scope: live.key.scope,
                 kind: live.key.tag.kind, component: live.key.tag.owner,
                 category: live.key.tag.kind.category(),
@@ -1154,5 +1220,68 @@ mod tests {
         let value = observe(0, true);
         assert!(value.free_bytes.is_none() && value.total_bytes.is_none());
         assert!(value.status.starts_with("unavailable:"));
+    }
+
+    #[test]
+    fn native_pending_free_slots_handle_nesting_overflow_and_in_flight_live_rows() {
+        let _guard = super::super::test_guard();
+        let base = 0x7d00_0000_0000usize;
+        let count = NATIVE_PENDING_SLOTS + 3;
+        let before = super::super::current_bytes(Space::Pinned, -1);
+
+        // Allocate `count` native pinned entries and start freeing all of them concurrently
+        // on the same thread (spilling past the fixed TLS array into overflow).
+        for idx in 0..count {
+            let addr = base + idx * 0x1000;
+            event_callback(1, addr, 256, NATIVE_EVENT_ALLOC, c"slot-test.cc".as_ptr(), 1,
+                MemoryKind::Workspace.as_raw(), c"test/native-slots".as_ptr());
+        }
+        assert_eq!(super::super::current_bytes(Space::Pinned, -1), before + count * 256);
+
+        for idx in 0..count {
+            let addr = base + idx * 0x1000;
+            event_callback(1, addr, 0, NATIVE_EVENT_BEGIN_FREE, std::ptr::null(), 0, 0, std::ptr::null());
+        }
+        assert_eq!(super::super::current_bytes(Space::Pinned, -1), before + count * 256);
+
+        // LiveRows (used by failure dumps) must include all in-flight pending frees.
+        let serialized = {
+            let ledger = state().lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::to_value(LiveRows(&ledger)).unwrap()
+        };
+        for idx in 0..count {
+            let hex = format!("0x{:x}", base + idx * 0x1000);
+            assert!(serialized.as_array().unwrap().iter().any(|row| row["address"] == hex && row["bytes"] == 256));
+        }
+
+        // Recycle one overflowed address mid-flight (innermost same-address reuse)
+        // and verify out-of-order restore/commit handles both TLS and overflow slots.
+        let reused = base + (count - 1) * 0x1000;
+        event_callback(1, reused, 512, NATIVE_EVENT_ALLOC, c"slot-test.cc".as_ptr(), 2,
+            MemoryKind::Workspace.as_raw(), c"test/native-slots-reused".as_ptr());
+        event_callback(1, reused, 0, NATIVE_EVENT_BEGIN_FREE, std::ptr::null(), 0, 0, std::ptr::null());
+        // Restoring the newer `reused` keeps the 512 B entry live; then committing the
+        // older stale token for `reused` must NOT disturb the restored 512 B entry.
+        event_callback(1, reused, 0, NATIVE_EVENT_RESTORE_FREE, std::ptr::null(), 0, 0, std::ptr::null());
+        event_callback(1, reused, 0, NATIVE_EVENT_COMMIT_FREE, std::ptr::null(), 0, 0, std::ptr::null());
+        assert_eq!(super::super::tag_of(reused), Some(super::super::Tag::workspace("test/native-slots-reused")));
+
+        // Restore slot 3 out of order, commit the rest, then clean up slot 3 and `reused`.
+        let restored = base + 3 * 0x1000;
+        event_callback(1, restored, 0, NATIVE_EVENT_RESTORE_FREE, std::ptr::null(), 0, 0, std::ptr::null());
+        assert_eq!(super::super::tag_of(restored), Some(super::super::Tag::workspace("test/native-slots")));
+        for idx in (0..count - 1).rev() {
+            if idx == 3 { continue; }
+            event_callback(1, base + idx * 0x1000, 0, NATIVE_EVENT_COMMIT_FREE, std::ptr::null(), 0, 0, std::ptr::null());
+        }
+        assert_eq!(super::super::current_bytes(Space::Pinned, -1), before + 256 + 512);
+
+        for addr in [restored, reused] {
+            event_callback(1, addr, 0, NATIVE_EVENT_BEGIN_FREE, std::ptr::null(), 0, 0, std::ptr::null());
+            event_callback(1, addr, 0, NATIVE_EVENT_COMMIT_FREE, std::ptr::null(), 0, 0, std::ptr::null());
+        }
+        assert_eq!(super::super::current_bytes(Space::Pinned, -1), before);
+        let slots = NATIVE_PENDING_FREES.get();
+        assert_eq!((slots.len, slots.overflow), (0, 0));
     }
 }

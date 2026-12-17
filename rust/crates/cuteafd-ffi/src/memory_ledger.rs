@@ -95,9 +95,15 @@ pub struct Key {
 struct State {
     live: HashMap<usize, Live>,
     /// Entries detached before a fallible native release, keyed by pointer with
-    /// a monotonic token so a late commit/rollback never touches a newer
-    /// allocation or pending free at the same address. Strictly disjoint from `live`.
+    /// a monotonic nonzero token so a late commit/rollback never touches a newer
+    /// allocation or pending free at the same address. Strictly disjoint from
+    /// `live`; their bytes stay counted in `totals`, `current`, `peak`, and
+    /// `carveout_pad` until committed or observed recycled.
     pending_frees: HashMap<usize, (u64, Live)>,
+    /// Overflow stack for threads with > `NATIVE_PENDING_SLOTS` simultaneously
+    /// nested native frees, keyed by `(tid, ptr, token)` so native TLS tracking
+    /// never needs a destructor-bearing heap container.
+    pending_free_overflow: Vec<(u64, usize, u64)>,
     next_free_token: u64,
     /// Non-scale formats each full tensor name was uploaded in, per device.
     formats: BTreeMap<(i32, &'static str), Vec<&'static str>>,
@@ -117,6 +123,21 @@ struct State {
     post_ready_bytes: usize,
     post_ready_sites: BTreeMap<&'static std::panic::Location<'static>, usize>,
     post_ready_native_sites: BTreeMap<&'static str, usize>,
+}
+
+impl State {
+    /// Every physically held backing: live entries plus in-flight frees not yet
+    /// committed or observed recycled. Disjoint by invariant.
+    fn held_allocations(&self) -> impl Iterator<Item = (usize, &Live)> {
+        self.live
+            .iter()
+            .map(|(&address, live)| (address, live))
+            .chain(self.pending_frees.iter().map(|(&address, (_, live))| (address, live)))
+    }
+
+    fn held_count(&self) -> usize {
+        self.live.len() + self.pending_frees.len()
+    }
 }
 
 /// An actual native allocation, before aggregation removes pointer identity.
@@ -194,7 +215,7 @@ impl AllocationAudit {
 }
 
 fn live_allocations(state: &State) -> Vec<AllocationRecord> {
-    let mut allocations = state.live.iter().map(|(&address, live)| AllocationRecord {
+    let mut allocations = state.held_allocations().map(|(address, live)| AllocationRecord {
         address, key: live.key, bytes: live.bytes, endpoint: live.endpoint,
     }).collect::<Vec<_>>();
     allocations.sort_unstable_by_key(|record| (record.key.space, record.key.device, record.address));
@@ -533,8 +554,10 @@ fn record_backing(space: Space, device: i32, ptr: usize, bytes: usize, carveout_
     } }
     if let Some((_, pending)) = state.pending_frees.remove(&ptr) {
         // The allocator already recycled `ptr`, proving the in-flight free has
-        // released `pending`. Emit `Freed` now so audit streams preserve causal
-        // order (`Freed(old)` before `Allocated(new)`), and retire that token.
+        // released `pending`. Subtract its bytes and emit `Freed` now so totals,
+        // peak, and audit streams preserve causal order (`Freed(old)` before
+        // `Allocated(new)`), and retire that token.
+        release(&mut state, pending);
         audit_event(&mut state, AllocationEvent::Freed(AllocationRecord {
             address: ptr, key: pending.key, bytes: pending.bytes, endpoint: pending.endpoint,
         }));
@@ -607,28 +630,55 @@ fn release(state: &mut State, live: Live) {
     }
 }
 
-fn reinsert(state: &mut State, ptr: usize, live: Live) {
-    let total = state.totals.entry(live.key).or_default();
-    total.0 += live.bytes;
-    total.1 += 1;
-    let current = state.current.entry((live.key.space, live.key.device)).or_default();
-    *current += live.bytes;
-    let now = *current;
-    let peak = state.peak.entry((live.key.space, live.key.device)).or_default();
-    *peak = (*peak).max(now);
-    if live.carveout_pad > 0 {
-        *state.carveout_pad.entry(live.key.device).or_default() += live.carveout_pad;
+fn next_free_token(state: &mut State) -> u64 {
+    state.next_free_token = state.next_free_token.wrapping_add(1);
+    if state.next_free_token == 0 {
+        state.next_free_token = 1;
     }
-    state.live.insert(ptr, live);
+    state.next_free_token
+}
+
+fn detach_live_entry(state: &mut State, ptr: usize) -> Option<(u64, Tag)> {
+    let live = state.live.remove(&ptr)?;
+    let tag = live.key.tag;
+    let token = next_free_token(state);
+    if let Some((_, displaced)) = state.pending_frees.insert(ptr, (token, live)) {
+        debug_assert!(false, "live and pending_frees must stay disjoint");
+        release(state, displaced);
+    }
+    Some((token, tag))
+}
+
+fn commit_pending_entry(state: &mut State, ptr: usize, token: u64) {
+    if state.pending_frees.get(&ptr).is_some_and(|&(t, _)| t == token) {
+        let (_, live) = state.pending_frees.remove(&ptr).expect("pending free verified under lock");
+        release(state, live);
+        audit_event(state, AllocationEvent::Freed(AllocationRecord {
+            address: ptr, key: live.key, bytes: live.bytes, endpoint: live.endpoint,
+        }));
+    }
+}
+
+fn restore_pending_entry(state: &mut State, ptr: usize, token: u64) {
+    if state.pending_frees.get(&ptr).is_some_and(|&(t, _)| t == token) {
+        let (_, live) = state.pending_frees.remove(&ptr).expect("pending free verified under lock");
+        debug_assert!(!state.live.contains_key(&ptr), "live and pending_frees must stay disjoint");
+        if !state.live.contains_key(&ptr) {
+            state.live.insert(ptr, live);
+        } else {
+            release(state, live);
+        }
+    }
 }
 
 /// Ledger entries detached before a fallible native release (`cudaFree`,
 /// `cudaFreeHost`, `munmap`, endpoint or media teardown).
 ///
 /// Detaching before the underlying release ensures a parallel allocation that
-/// receives the recycled address keeps its ledger entry. Call [`Self::commit`]
-/// once the release succeeds, or [`Self::restore`] (also automatic on [`Drop`])
-/// if the release fails.
+/// receives the recycled address keeps its ledger entry, while keeping the
+/// entry's bytes counted in totals, peak, and snapshots until [`Self::commit`]
+/// or observed address reuse. Call [`Self::commit`] once the release succeeds,
+/// or [`Self::restore`] (also automatic on [`Drop`]) if the release fails.
 #[must_use = "commit on release success or restore on release failure"]
 pub(crate) struct PendingFree {
     entries: Vec<(usize, u64)>,
@@ -652,12 +702,7 @@ impl PendingFree {
         }
         let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
         for (ptr, token) in entries {
-            if state.pending_frees.get(&ptr).is_some_and(|&(t, _)| t == token) {
-                let (_, live) = state.pending_frees.remove(&ptr).expect("pending free verified under lock");
-                audit_event(&mut state, AllocationEvent::Freed(AllocationRecord {
-                    address: ptr, key: live.key, bytes: live.bytes, endpoint: live.endpoint,
-                }));
-            }
+            commit_pending_entry(&mut state, ptr, token);
         }
     }
 
@@ -674,13 +719,7 @@ impl PendingFree {
         }
         let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
         for (ptr, token) in entries {
-            if state.pending_frees.get(&ptr).is_some_and(|&(t, _)| t == token) {
-                let (_, live) = state.pending_frees.remove(&ptr).expect("pending free verified under lock");
-                debug_assert!(!state.live.contains_key(&ptr), "live and pending_frees must stay disjoint");
-                if !state.live.contains_key(&ptr) {
-                    reinsert(&mut state, ptr, live);
-                }
-            }
+            restore_pending_entry(&mut state, ptr, token);
         }
     }
 }
@@ -697,16 +736,41 @@ pub(crate) fn begin_free(ptr: usize) -> PendingFree {
         return PendingFree::empty();
     }
     let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(live) = state.live.remove(&ptr) else {
+    let Some((token, tag)) = detach_live_entry(&mut state, ptr) else {
         return PendingFree::empty();
     };
-    let tag = Some(live.key.tag);
-    release(&mut state, live);
-    let token = state.next_free_token;
-    state.next_free_token = state.next_free_token.wrapping_add(1);
-    let displaced = state.pending_frees.insert(ptr, (token, live));
-    debug_assert!(displaced.is_none(), "live and pending_frees must stay disjoint");
-    PendingFree { entries: vec![(ptr, token)], tag }
+    PendingFree { entries: vec![(ptr, token)], tag: Some(tag) }
+}
+
+fn begin_free_token(ptr: usize) -> Option<(usize, u64)> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
+    detach_live_entry(&mut state, ptr).map(|(token, _)| (ptr, token))
+}
+
+fn commit_free_token(ptr: usize, token: u64) {
+    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
+    commit_pending_entry(&mut state, ptr, token);
+}
+
+fn restore_free_token(ptr: usize, token: u64) {
+    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
+    restore_pending_entry(&mut state, ptr, token);
+}
+
+fn push_native_pending_overflow(tid: u64, ptr: usize, token: u64) {
+    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
+    state.pending_free_overflow.push((tid, ptr, token));
+}
+
+fn pop_native_pending_overflow(tid: u64, address: usize) -> Option<(usize, u64)> {
+    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
+    let idx = state.pending_free_overflow.iter()
+        .rposition(|&(entry_tid, ptr, _)| entry_tid == tid && ptr == address)?;
+    let (_, ptr, token) = state.pending_free_overflow.remove(idx);
+    Some((ptr, token))
 }
 
 /// Detach all backing owned by `endpoint` before calling its native destroy.
@@ -724,13 +788,9 @@ pub(crate) fn begin_endpoint_free(endpoint: usize) -> PendingFree {
     let mut entries = Vec::with_capacity(addresses.len());
     let mut tag = None;
     for address in addresses {
-        let live = state.live.remove(&address).expect("endpoint backing retained under lock");
-        tag.get_or_insert(live.key.tag);
-        release(&mut state, live);
-        let token = state.next_free_token;
-        state.next_free_token = state.next_free_token.wrapping_add(1);
-        let displaced = state.pending_frees.insert(address, (token, live));
-        debug_assert!(displaced.is_none(), "live and pending_frees must stay disjoint");
+        let (token, entry_tag) = detach_live_entry(&mut state, address)
+            .expect("endpoint backing retained under lock");
+        tag.get_or_insert(entry_tag);
         entries.push((address, token));
     }
     PendingFree { entries, tag }
@@ -738,8 +798,8 @@ pub(crate) fn begin_endpoint_free(endpoint: usize) -> PendingFree {
 
 /// Read-only source locations keyed by live physical backing address.
 pub fn allocation_sites() -> BTreeMap<usize, &'static std::panic::Location<'static>> {
-    state().lock().unwrap_or_else(|e| e.into_inner()).live.iter()
-        .map(|(&address, live)| (address, live.site)).collect()
+    let state = state().lock().unwrap_or_else(|e| e.into_inner());
+    state.held_allocations().map(|(address, live)| (address, live.site)).collect()
 }
 
 /// The tag a live backing was recorded with (`None`: not live).
@@ -909,7 +969,7 @@ impl Snapshot {
 pub fn snapshot() -> Snapshot {
     let state = state().lock().unwrap_or_else(|e| e.into_inner());
     let mut granularity: BTreeMap<(Space, i32), Granularity> = BTreeMap::new();
-    for live in state.live.values() {
+    for (_, live) in state.held_allocations() {
         // Only discrete device memory carries the SM120 2 MiB granule; managed
         // pools and pinned/host backings are owned by their own rules.
         if live.key.space != Space::Device { continue; }
@@ -1417,16 +1477,23 @@ mod tests {
         assert_eq!(current_bytes(Space::Device, device), 512);
         let pending_a = begin_free(addr);
         assert_eq!(pending_a.tag(), Some(tag_a));
-        assert_eq!(current_bytes(Space::Device, device), 0);
+        // While the free is in flight, the backing stays counted in totals, peak,
+        // and pointer-level views, even though it is detached from `state.live`.
+        assert_eq!(current_bytes(Space::Device, device), 512);
+        assert_eq!(snapshot().total(Space::Device, device), 512);
+        assert_eq!(snapshot().peak[&(Space::Device, device)], 512);
+        assert!(allocations().iter().any(|r| r.address == addr && r.bytes == 512 && r.key.tag == tag_a));
         assert_eq!(tag_of(addr), None);
 
         // Simulate a parallel thread receiving the recycled address while the
-        // first thread's native free is still returning.
+        // first thread's native free is still returning. Same-address recycling
+        // releases the old 512 B before charging the new 1024 B, so peak is 1024.
         {
             let _owner = owner("test/owner-b");
             record_alloc(Space::Device, device, addr, 1024, tag_b);
         }
         assert_eq!(current_bytes(Space::Device, device), 1024);
+        assert_eq!(snapshot().peak[&(Space::Device, device)], 1024);
         assert_eq!(tag_of(addr), Some(tag_b));
 
         // Even if B itself starts freeing `addr` before A finishes committing,
@@ -1478,26 +1545,36 @@ mod tests {
         assert_eq!(current_bytes(Space::Carveout, device), 4096);
         assert_eq!(snapshot().carveout_pad(device), 1024);
 
-        // Explicit restore recovers entry, totals, and carveout pad with zero Freed events.
+        // While in flight, totals and carveout pad stay counted until commit or
+        // observed reuse; explicit restore re-attaches the live entry with zero Freed events.
         let pending = begin_free(addr);
-        assert_eq!(current_bytes(Space::Carveout, device), 0);
-        assert_eq!(snapshot().carveout_pad(device), 0);
+        assert_eq!(current_bytes(Space::Carveout, device), 4096);
+        assert_eq!(snapshot().carveout_pad(device), 1024);
+        assert_eq!(tag_of(addr), None);
         pending.restore();
         assert_eq!(current_bytes(Space::Carveout, device), 4096);
         assert_eq!(snapshot().carveout_pad(device), 1024);
         assert_eq!(tag_of(addr), Some(tag_a));
 
-        // Implicit drop without commit also restores cleanly.
+        // Implicit drop without commit keeps totals counted in flight and restores cleanly.
         {
             let _dropped_pending = begin_free(addr);
-            assert_eq!(current_bytes(Space::Carveout, device), 0);
+            assert_eq!(current_bytes(Space::Carveout, device), 4096);
+            assert_eq!(snapshot().carveout_pad(device), 1024);
+            assert_eq!(tag_of(addr), None);
         }
         assert_eq!(current_bytes(Space::Carveout, device), 4096);
         assert_eq!(snapshot().carveout_pad(device), 1024);
+        assert_eq!(tag_of(addr), Some(tag_a));
 
-        // If `addr` was already recycled while pending, restore must NOT clobber the new entry.
+        // If `addr` is recycled while pending, reuse releases the old carveout bytes
+        // and pad immediately, and stale restore must NOT clobber the new entry.
         let stale_pending = begin_free(addr);
+        assert_eq!(current_bytes(Space::Carveout, device), 4096);
+        assert_eq!(snapshot().carveout_pad(device), 1024);
         record_alloc(Space::Device, device, addr, 2048, tag_b);
+        assert_eq!(current_bytes(Space::Carveout, device), 0);
+        assert_eq!(snapshot().carveout_pad(device), 0);
         stale_pending.restore();
         assert_eq!(current_bytes(Space::Carveout, device), 0);
         assert_eq!(snapshot().carveout_pad(device), 0);
@@ -1506,6 +1583,16 @@ mod tests {
 
         begin_free(addr).commit();
         assert_eq!(current_bytes(Space::Device, device), 0);
+
+        // Verify carveout_pad also stays counted in flight and drops on commit().
+        let addr_commit = addr + 0x1000;
+        record_carveout_alloc(device, addr_commit, 8192, 512, tag_a);
+        let pending_commit = begin_free(addr_commit);
+        assert_eq!(current_bytes(Space::Carveout, device), 8192);
+        assert_eq!(snapshot().carveout_pad(device), 512);
+        pending_commit.commit();
+        assert_eq!(current_bytes(Space::Carveout, device), 0);
+        assert_eq!(snapshot().carveout_pad(device), 0);
 
         let history = audit.finish();
         let events = history.events.into_iter().filter(|event| match event {
@@ -1600,5 +1687,85 @@ mod tests {
         assert_eq!(alloc_count, THREADS * ITERS);
         assert_eq!(free_count, THREADS * ITERS);
         assert_eq!(alloc_bytes, free_bytes);
+    }
+
+    #[test]
+    fn pending_free_keeps_in_flight_bytes_in_totals_peak_and_granularity() {
+        let _ledger = test_guard();
+        let (a, b, device) = (0x7c00_0000_1000usize, 0x7c00_0000_2000usize, 99301);
+        let large = 3 << 20;
+        let small = 512 << 10;
+        record_alloc(Space::Device, device, a, large, TEST);
+        let pending = begin_free(a); // underlying free has not returned yet
+        record_alloc(Space::Device, device, b, small, TEST);
+
+        let snap = snapshot();
+        assert_eq!(current_bytes(Space::Device, device), large + small);
+        assert_eq!(snap.total(Space::Device, device), large + small);
+        assert_eq!(snap.peak[&(Space::Device, device)], large + small);
+        assert_eq!(snap.granularity[&(Space::Device, device)].large_requests, 1);
+        assert_eq!(snap.granularity[&(Space::Device, device)].small_bytes, small);
+
+        // Failed free restores live membership without changing totals or peak.
+        pending.restore();
+        assert_eq!(current_bytes(Space::Device, device), large + small);
+        assert_eq!(snapshot().peak[&(Space::Device, device)], large + small);
+        assert_eq!(tag_of(a), Some(TEST));
+
+        // Committing the free drops current/totals/granularity while preserving peak.
+        begin_free(a).commit();
+        let after = snapshot();
+        assert_eq!(current_bytes(Space::Device, device), small);
+        assert_eq!(after.total(Space::Device, device), small);
+        assert_eq!(after.peak[&(Space::Device, device)], large + small);
+        assert_eq!(after.granularity[&(Space::Device, device)].large_requests, 0);
+
+        begin_free(b).commit();
+        assert_eq!(current_bytes(Space::Device, device), 0);
+    }
+
+    #[test]
+    fn audit_replay_stays_consistent_while_free_is_in_flight() {
+        let _ledger = test_guard();
+        let (a, endpoint_addr, device, endpoint) = (
+            0x7c00_0000_3000usize,
+            0x7c00_0000_4000usize,
+            99302,
+            0x7c00_0000_9999usize,
+        );
+        let audit = AllocationAudit::begin();
+        record_alloc(Space::Device, device, a, 1000, TEST);
+        record_endpoint_alloc(Space::Host, endpoint_addr, 768, endpoint, Tag::transport("test/in-flight-ep"));
+
+        let pending = begin_free(a);
+        let pending_ep = begin_endpoint_free(endpoint);
+        let (position, records) = audit.checkpoint_allocations();
+        let late = AllocationAudit::begin();
+        assert!(allocation_sites().contains_key(&a));
+        assert!(allocation_sites().contains_key(&endpoint_addr));
+        assert_eq!(current_bytes(Space::Device, device), 1000);
+        assert!(records.iter().any(|r| r.address == endpoint_addr && r.bytes == 768));
+
+        pending.commit();
+        pending_ep.commit();
+        assert_eq!(current_bytes(Space::Device, device), 0);
+        assert!(!allocations().iter().any(|r| r.address == a || r.address == endpoint_addr));
+
+        let here = |r: &AllocationRecord| r.key.device == device;
+        let freed = |events: &[AllocationEvent]| events.iter()
+            .filter(|e| matches!(e, AllocationEvent::Freed(r) if here(r))).count();
+        let live = records.iter().filter(|r| here(r)).count();
+        let late = late.finish();
+        let history = audit.finish();
+
+        assert_eq!(live, 1 - freed(&history.events[..position]));
+        assert_eq!(late.initial.iter().filter(|r| here(r)).count(), freed(&late.events));
+        assert_eq!(freed(&late.events), 1);
+        assert!(late.final_allocations.iter().all(|r| !here(r)));
+        assert!(history.final_allocations.iter().all(|r| !here(r)));
+        assert_eq!(
+            late.initial.iter().filter(|r| r.address == endpoint_addr).count(),
+            late.events.iter().filter(|e| matches!(e, AllocationEvent::Freed(r) if r.address == endpoint_addr)).count()
+        );
     }
 }

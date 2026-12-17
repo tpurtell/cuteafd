@@ -157,6 +157,28 @@ impl<'a> RegisteredRing<'a> {
         })
     }
 }
+fn release_push_ring_mapping(
+    ptr: *mut c_void,
+    bytes: usize,
+    unmap: impl FnOnce(*mut c_void, usize) -> libc::c_int,
+) -> libc::c_int {
+    let addr = ptr as usize;
+    let pending = crate::memory_ledger::begin_free(addr);
+    let rc = unmap(ptr, bytes);
+    if rc != 0 {
+        pending.restore();
+        tracing::error!(
+            error = %std::io::Error::last_os_error(),
+            ptr = format_args!("{addr:#x}"),
+            bytes,
+            "munmap failed releasing push ring mapping"
+        );
+    } else {
+        pending.commit();
+    }
+    rc
+}
+
 impl Drop for RegisteredRing<'_> {
     fn drop(&mut self) {
         if self.library.is_quarantined_after_failed_drain() {
@@ -186,20 +208,10 @@ impl Drop for RegisteredRing<'_> {
                 tracing::error!(%error, "retaining registered push mapping");
                 return;
             }
-            let pending = crate::memory_ledger::begin_free(self.ptr as usize);
             // SAFETY: unique mapping owner, no registration or queued accesses remain.
-            let rc = unsafe { libc::munmap(self.ptr, self.bytes) };
-            if rc != 0 {
-                pending.restore();
-                tracing::error!(
-                    error = %std::io::Error::last_os_error(),
-                    ptr = format_args!("{:#x}", self.ptr as usize),
-                    bytes = self.bytes,
-                    "munmap failed releasing push ring mapping"
-                );
-            } else {
-                pending.commit();
-            }
+            let _ = release_push_ring_mapping(self.ptr, self.bytes, |ptr, bytes| unsafe {
+                libc::munmap(ptr, bytes)
+            });
             return;
         }
         // SAFETY: unique mapping owner, registration never succeeded so no ledger entry exists.
@@ -272,5 +284,89 @@ mod tests {
         drop(ring);
         assert_eq!(host(&memory_ledger::snapshot()), 0);
         Ok(())
+    }
+
+    #[test]
+    fn release_push_ring_mapping_preserves_recycled_address_allocated_during_unmap() {
+        use crate::memory_ledger::{self, AllocationAudit, AllocationEvent, Space, Tag};
+        let _ledger = memory_ledger::test_guard();
+        let addr = 0x7b00_3000_0000usize;
+        let old_tag = Tag::staging("test/push-ring-old");
+        let new_tag = Tag::staging("test/push-ring-recycled");
+        let old_bytes = 8192;
+        let new_bytes = 16384;
+        let before = memory_ledger::current_bytes(Space::Host, -1);
+        let audit = AllocationAudit::begin();
+        memory_ledger::record_tagged(Space::Host, -1, addr, old_bytes, old_tag);
+        assert_eq!(memory_ledger::current_bytes(Space::Host, -1), before + old_bytes);
+
+        let rc = release_push_ring_mapping(addr as *mut c_void, old_bytes, |_ptr, _len| {
+            // While `munmap` is in flight, the mapping stays counted in totals until
+            // commit or observed address reuse.
+            assert_eq!(memory_ledger::current_bytes(Space::Host, -1), before + old_bytes);
+            // Simulate a concurrent mapping receiving the exact recycled address before
+            // `RegisteredRing::drop` finishes.
+            memory_ledger::record_tagged(Space::Host, -1, addr, new_bytes, new_tag);
+            0
+        });
+        assert_eq!(rc, 0);
+        assert_eq!(memory_ledger::current_bytes(Space::Host, -1), before + new_bytes);
+        assert_eq!(memory_ledger::tag_of(addr), Some(new_tag));
+
+        memory_ledger::record_released(addr);
+        assert_eq!(memory_ledger::current_bytes(Space::Host, -1), before);
+
+        let history = audit.finish();
+        let events = history.events.into_iter().filter(|e| match e {
+            AllocationEvent::Allocated(r)
+            | AllocationEvent::Freed(r)
+            | AllocationEvent::Enriched(r)
+            | AllocationEvent::UnobservedRelease(r) => r.address == addr,
+        }).collect::<Vec<_>>();
+        assert!(!events.iter().any(|e| matches!(e, AllocationEvent::UnobservedRelease(_))));
+        let summary = events.iter().map(|e| match e {
+            AllocationEvent::Allocated(r) => ("alloc", r.bytes, r.key.tag),
+            AllocationEvent::Freed(r) => ("free", r.bytes, r.key.tag),
+            AllocationEvent::Enriched(r) => ("enrich", r.bytes, r.key.tag),
+            AllocationEvent::UnobservedRelease(r) => ("unobserved", r.bytes, r.key.tag),
+        }).collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            vec![
+                ("alloc", old_bytes, old_tag),
+                ("free", old_bytes, old_tag),
+                ("alloc", new_bytes, new_tag),
+                ("free", new_bytes, new_tag),
+            ]
+        );
+    }
+
+    #[test]
+    fn release_push_ring_mapping_restores_ledger_entry_when_munmap_fails() {
+        use crate::memory_ledger::{self, AllocationAudit, AllocationEvent, Space, Tag};
+        let _ledger = memory_ledger::test_guard();
+        let addr = 0x7b00_3010_0000usize;
+        let tag = Tag::staging("test/push-ring-fail-unmap");
+        let bytes = 8192;
+        let before = memory_ledger::current_bytes(Space::Host, -1);
+        let audit = AllocationAudit::begin();
+        memory_ledger::record_tagged(Space::Host, -1, addr, bytes, tag);
+
+        let rc = release_push_ring_mapping(addr as *mut c_void, bytes, |_ptr, _len| -1);
+        assert_eq!(rc, -1);
+        assert_eq!(memory_ledger::current_bytes(Space::Host, -1), before + bytes);
+        assert_eq!(memory_ledger::tag_of(addr), Some(tag));
+
+        // Succeeding retry commits the pending free cleanly.
+        let rc = release_push_ring_mapping(addr as *mut c_void, bytes, |_ptr, _len| 0);
+        assert_eq!(rc, 0);
+        assert_eq!(memory_ledger::current_bytes(Space::Host, -1), before);
+        assert_eq!(memory_ledger::tag_of(addr), None);
+
+        let history = audit.finish();
+        let freed_count = history.events.iter().filter(|e| {
+            matches!(e, AllocationEvent::Freed(r) if r.address == addr)
+        }).count();
+        assert_eq!(freed_count, 1);
     }
 }

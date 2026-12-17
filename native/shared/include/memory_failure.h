@@ -41,7 +41,7 @@ enum {
 // copies synchronously (never retained). Release events pass kind 0 and no owner.
 typedef void (*cuteafd_memory_event_callback_t)(int32_t space, uintptr_t ptr, size_t bytes, int32_t released,
     const char* file, int32_t line, uint32_t kind, const char* owner);
-void cuteafd_set_memory_event_callback_v3(cuteafd_memory_event_callback_t callback);
+void cuteafd_set_memory_event_callback_v4(cuteafd_memory_event_callback_t callback);
 void cuteafd_memory_event(int32_t space, uintptr_t ptr, size_t bytes, int32_t released, const char* file, int32_t line,
     uint32_t kind, const char* owner);
 // Validates a tag (kind 1..CUTEAFD_MEMORY_KIND_COUNT, nonempty owner) and
@@ -140,11 +140,15 @@ inline void* cuteafd_tracked_malloc(size_t bytes, uint32_t kind, const char* own
       file, line, kind, owner);
   return ptr;
 }
-inline void cuteafd_tracked_host_free(void* ptr) {
+template <typename FreeFn>
+inline void cuteafd_tracked_host_free_with(void* ptr, FreeFn free_fn) {
   const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
   if (address != 0)
     cuteafd_memory_event(3, address, 0, CUTEAFD_MEMORY_EVENT_RELEASED, nullptr, 0, 0, nullptr);
-  ::free(ptr);
+  free_fn(ptr);
+}
+inline void cuteafd_tracked_host_free(void* ptr) {
+  cuteafd_tracked_host_free_with(ptr, [](void* p) { ::free(p); });
 }
 #define CUTEAFD_TRACK_MALLOC(bytes, kind, owner) cuteafd_tracked_malloc(bytes, kind, owner, __FILE__, __LINE__)
 #define CUTEAFD_HOST_FREE(ptr) cuteafd_tracked_host_free(ptr)

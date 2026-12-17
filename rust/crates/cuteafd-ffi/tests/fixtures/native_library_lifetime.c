@@ -458,7 +458,7 @@ void cuteafd_memory_failure(const cuteafd_memory_failure_t *failure) {
     if (memory_failure_callback) memory_failure_callback(failure);
 }
 static cuteafd_memory_event_callback_t memory_event_callback;
-void cuteafd_set_memory_event_callback_v3(cuteafd_memory_event_callback_t callback) {
+void cuteafd_set_memory_event_callback_v4(cuteafd_memory_event_callback_t callback) {
     memory_event_callback = callback;
 }
 void cuteafd_memory_event(int32_t space, uintptr_t ptr, size_t bytes, int32_t released,
@@ -519,7 +519,7 @@ int cuteafd_free_host_buffer(struct host_buffer *buffer) {
     event('F');
     if (host_free_fail_once > 0) {
         --host_free_fail_once;
-        return 4;
+        return 6;
     }
     uintptr_t freed = (uintptr_t)buffer->ptr;
     free(buffer->ptr);
@@ -722,14 +722,14 @@ int cuteafd_free_device_buffer(struct device_buffer *buffer) {
     if (buffer->ptr && (buffer->flags & FIXTURE_CARVEOUT_FLAG)) {
         if (carveout_free_fail_once > 0) {
             --carveout_free_fail_once;
-            return 4;
+            return 6;
         }
         struct carveout_allocation **slot = &carveout_allocations;
         while (*slot && (*slot)->ptr != buffer->ptr) slot = &(*slot)->next;
         if (!*slot) return 1;
         struct carveout_allocation *record = *slot;
         uintptr_t freed = (uintptr_t)record->ptr;
-        if (munmap(record->ptr, record->range_bytes)) return 4;
+        if (munmap(record->ptr, record->range_bytes)) return 6;
         carveout_last_freed = record->range_bytes;
         memory_used[record->device_id] -= record->tail_bytes;
         *slot = record->next;
@@ -742,7 +742,7 @@ int cuteafd_free_device_buffer(struct device_buffer *buffer) {
     }
     if (device_free_fail_once > 0) {
         --device_free_fail_once;
-        return 4;
+        return 6;
     }
     event('d');
     uintptr_t freed = (uintptr_t)buffer->ptr;

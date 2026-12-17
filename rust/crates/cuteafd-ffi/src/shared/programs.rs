@@ -206,7 +206,7 @@ impl ProgramLibrary {
         for forbidden in [
             b"cuteafd_set_memory_failure_callback\0".as_slice(),
             b"cuteafd_memory_failure\0".as_slice(),
-            b"cuteafd_set_memory_event_callback_v3\0".as_slice(),
+            b"cuteafd_set_memory_event_callback_v4\0".as_slice(),
             b"cuteafd_last_allocation_tag\0".as_slice(),
         ] {
             // SAFETY: probing symbol absence on the locally opened kernel DSO handle.
