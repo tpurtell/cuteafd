@@ -10,8 +10,12 @@ use cuteafd_loader_placement::formats::trellis_core::{CoreWeightLayout, Projecti
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-/// The widest decode launch: `wo_a` runs its decode program, every other matrix the exact programs all families share.
+/// The widest exact decode launch: `wo_a` runs its decode program, every other matrix runs Duel B up to
+/// [`DUEL_B_DECODE_ROWS`] (when `rows.decode` is `1..=64`) or the shared exact programs in pieces of at most
+/// `DECODE_ROWS` rows (when `rows.decode > 64`).
 pub const DECODE_ROWS: usize = 128;
+/// Strict IEEE-754 bitwise invariance ceiling of Duel #898-B (`v41_mul1_decode`, ABI v16).
+pub const DUEL_B_DECODE_ROWS: usize = 64;
 pub const MAX_ROWS: usize = 4096;
 const WO_A_CHUNK_ROWS: usize = 768;
 const WO_A_UNPACKED_MIN_ROWS: usize = 2048;
@@ -19,9 +23,90 @@ const UNPACKED_MIN_ROWS: usize = 1024;
 /// Unpacked weights of one launch, to stay inside L2 with the input.
 const UNPACKED_BAND_BYTES: usize = 64 << 20;
 const ALIGN: usize = 256;
+/// Alignment of Duel B scratch planes (`x_rot` and `partial`) inside the 64 KiB-aligned shared scratch (`#727`).
+pub const DUEL_B_SCRATCH_ALIGN: usize = cuteafd_core::aligned_device::DEVICE_ALIGN_64K;
+/// Stride per output block in Duel B's `counters` buffer (`_COUNTER_STRIDE_INTS = 64` int32 words = 256 B).
+pub const DUEL_B_COUNTER_STRIDE_BYTES: usize = 256;
 /// The eight `[1024, 4096]` slices of `attn.wo_a`.
 pub const SLICES: usize = 8;
 pub const SLICE: [usize; 2] = [1024, 4096];
+
+/// Whether an owner with `rows` uses Duel B's SM120 MUL1 dense decode programs (`1..=64`, strictly bitwise
+/// `spec == decode`). Owners with `rows.decode == 0` (prefill-only) or `rows.decode > 64` (e.g. `DECODE_ROWS=128`)
+/// never select Duel B (`#29353`) and allocate zero Duel B counters.
+pub const fn uses_duel_b_decode(rows: Rows) -> bool {
+    rows.decode > 0 && rows.decode <= DUEL_B_DECODE_ROWS
+}
+
+/// Static SM120 Duel #898-B decode policy for one plain V4.1 MUL1 matrix.
+/// Mirrors `b12x/integration/cuteafd/v41_mul1_decode.py` (`V41_MUL1_DECODE_POLICY`, ABI v16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DuelBPolicy {
+    pub splits: usize,
+    pub k_granularity: usize,
+    pub pre_rot_thresh: usize,
+    pub par_red_thresh: usize,
+    /// `true` (`bfloat16`) only for `v41_head` (`bf16_f32`); `false` (`float16`) for all other shapes.
+    pub x_rot_bf16: bool,
+}
+
+impl DuelBPolicy {
+    /// Exact byte size of `x_rot` (`v41_fused_xrot_elems(rows, k, pre_rot_thresh) * 2`).
+    pub const fn x_rot_bytes(self, rows: usize, k: usize) -> usize {
+        if self.pre_rot_thresh >= rows { 2 } else { rows * k * 2 }
+    }
+    /// Exact byte size of `partial` (`v41_fused_partial_floats(rows, n, splits, 8, 8) * 4`).
+    pub const fn partial_bytes(self, rows: usize, n: usize) -> usize {
+        if self.splits <= 1 { 4 } else { (n / 128) * rows * self.splits * 128 * 4 }
+    }
+    /// Exact byte size of `counters` (`v41_fused_counter_ints(n, splits, 8, 8, 1) * 4`).
+    pub const fn counter_bytes(self, n: usize) -> usize {
+        if self.splits <= 1 { 4 } else { (n / 128) * DUEL_B_COUNTER_STRIDE_BYTES }
+    }
+    /// Expected `x_rot` dtype string recorded in the ABI v16 manifest geometry.
+    pub const fn x_rot_dtype(self) -> &'static str {
+        if self.x_rot_bf16 { "bfloat16" } else { "float16" }
+    }
+}
+
+/// Static Duel #898-B R2 winner policy lookup for the 25 plain V4.1 MUL1 dense matrices.
+pub const fn duel_b_policy(k: usize, n: usize, bits: usize, side: usize, f32: bool) -> Option<DuelBPolicy> {
+    const fn p(splits: usize, k_granularity: usize, pre_rot_thresh: usize, par_red_thresh: usize, x_rot_bf16: bool) -> Option<DuelBPolicy> {
+        Some(DuelBPolicy { splits, k_granularity, pre_rot_thresh, par_red_thresh, x_rot_bf16 })
+    }
+    match (k, n, bits, side, f32) {
+        // Backbone K6
+        (5120, 129280, 6, 1, true) => p(1, 128, 2, 64, true),
+        (5120, 64640, 6, 1, true) => p(2, 128, 0, 64, false),
+        (1280, 4096, 6, 1, false) => p(10, 128, 32, 4, false),
+        // Backbone K5
+        (5120, 1280, 5, 1, false) => p(16, 64, 16, 4, false),
+        (5120, 512, 5, 1, false) => p(40, 128, 64, 2, false),
+        (1280, 32768, 5, 1, false) => p(1, 128, 2, 64, false),
+        (8192, 5120, 5, 1, false) => p(8, 128, 2, 1, false),
+        (5120, 2304, 5, 1, false) => p(20, 128, 8, 1, false),
+        (5120, 1152, 5, 1, false) => p(40, 128, 32, 2, false),
+        (2304, 5120, 5, 1, false) => p(9, 128, 8, 2, false),
+        (1152, 5120, 5, 2, false) => p(9, 128, 32, 4, false),
+        // MTP K4 (MIN 2.9bpw)
+        (15360, 5120, 4, 1, false) => p(8, 128, 4, 1, false),
+        (5120, 1280, 4, 1, false) => p(16, 64, 16, 4, false),
+        (5120, 512, 4, 1, false) => p(40, 128, 64, 2, false),
+        (1280, 32768, 4, 1, false) => p(1, 128, 2, 64, false),
+        (8192, 5120, 4, 1, false) => p(8, 128, 2, 1, false),
+        (5120, 2304, 4, 1, false) => p(20, 128, 8, 1, false),
+        (2304, 5120, 4, 1, false) => p(9, 128, 8, 2, false),
+        // MTP K3 (MAX 2xRTX)
+        (15360, 5120, 3, 1, false) => p(8, 128, 4, 1, false),
+        (5120, 1280, 3, 1, false) => p(20, 128, 16, 2, false),
+        (5120, 512, 3, 1, false) => p(40, 128, 64, 2, false),
+        (1280, 32768, 3, 1, false) => p(1, 128, 2, 64, false),
+        (8192, 5120, 3, 1, false) => p(8, 128, 2, 1, false),
+        (5120, 2304, 3, 1, false) => p(20, 128, 8, 1, false),
+        (2304, 5120, 3, 1, false) => p(9, 128, 8, 2, false),
+        _ => None,
+    }
+}
 
 /// One program launch. `scratch` places its scratch operands: name, byte offset, bytes. `slice` names the `wo_a` slice
 /// whose payload it reads by itself.
@@ -127,6 +212,56 @@ impl Matrix {
         Ok(Self::Dense { k, n, bits, side: if side == TrellisSide::Input { 2 } else { 1 }, f32: stem == "head" })
     }
 
+    /// Duel #898-B decode policy for this matrix, if it is a supported plain dense V4.1 shape.
+    pub const fn duel_b_policy(self) -> Option<DuelBPolicy> {
+        match self {
+            Self::WoA { .. } => None,
+            Self::Dense { k, n, bits, side, f32 } => duel_b_policy(k, n, bits, side, f32),
+        }
+    }
+
+    /// Whether an owner with `rows` uses Duel B for this matrix's decode steps.
+    pub const fn uses_duel_b(self, rows: Rows) -> bool {
+        uses_duel_b_decode(rows) && self.duel_b_policy().is_some()
+    }
+
+    /// Stem of this matrix's Duel B decode program (without the `dense_trellis_k6_` prefix).
+    pub fn duel_b_program(self) -> Option<String> {
+        let Self::Dense { k, n, bits, side, f32 } = self else { return None };
+        self.duel_b_policy()?;
+        let dtype = if f32 { "f32" } else { "bf16" };
+        Some(format!("v41_mul1_decode_k{bits}_s{side}_i{k}_o{n}_{dtype}"))
+    }
+
+    /// Dedicated non-aliased `counters` bytes Duel B needs for this matrix (`0` when Duel B is inactive).
+    pub const fn duel_b_counter_bytes(self, rows: Rows) -> usize {
+        if !uses_duel_b_decode(rows) {
+            return 0;
+        }
+        match (self, self.duel_b_policy()) {
+            (Self::Dense { n, .. }, Some(policy)) => policy.counter_bytes(n),
+            _ => 0,
+        }
+    }
+
+    /// Single-launch Duel B decode plan at `rows` (`1..=64`), placing `x_rot` at offset `0` and
+    /// `partial` at `x_rot.next_multiple_of(64 KiB)` inside the owner's 64 KiB-aligned shared scratch.
+    pub fn duel_b_launch(self, rows: usize, sms: usize) -> Option<Launch> {
+        if !(1..=DUEL_B_DECODE_ROWS).contains(&rows) {
+            return None;
+        }
+        let Self::Dense { k, n, .. } = self else { return None };
+        let policy = self.duel_b_policy()?;
+        let x_rot = policy.x_rot_bytes(rows, k);
+        let partial_off = x_rot.next_multiple_of(DUEL_B_SCRATCH_ALIGN);
+        let partial = policy.partial_bytes(rows, n);
+        Some(launch(
+            self.duel_b_program()?,
+            &[rows, 4 * sms],
+            vec![("x_rot", 0, x_rot), ("partial", partial_off, partial)],
+        ))
+    }
+
     /// The launches of a prefill unit of `rows` rows, in order. Those of `wo_a` up to [`DECODE_ROWS`] also decode.
     pub fn launches(self, rows: usize, sms: usize) -> Vec<Launch> {
         match self {
@@ -134,22 +269,39 @@ impl Matrix {
             Self::Dense { k, n, bits, side, f32 } => dense_launches(k, n, bits, side, rows, sms, f32),
         }
     }
-    /// Every launch of an owner of `rows`, but those of the exact programs.
+    /// Every V4.1-own launch of an owner of `rows` (Duel B decode for `1..=rows.decode` when `rows.decode <= 64`,
+    /// `wo_a` decode for `1..=rows.piece()`, and Duel C prefill for `1..=rows.prefill`).
     pub fn all_launches(self, rows: Rows, sms: usize) -> impl Iterator<Item = Launch> {
-        let decode = if matches!(self, Self::WoA { .. }) { rows.piece() } else { 0 };
-        (1..=rows.prefill.max(decode)).flat_map(move |rows| self.launches(rows, sms))
+        let prefill_max = if matches!(self, Self::WoA { .. }) { rows.prefill.max(rows.piece()) } else { rows.prefill };
+        let duel_b_max = if self.uses_duel_b(rows) { rows.decode } else { 0 };
+        let prefill = (1..=prefill_max).flat_map(move |r| self.launches(r, sms));
+        let duel_b = (1..=duel_b_max).flat_map(move |r| self.duel_b_launch(r, sms));
+        prefill.chain(duel_b)
     }
 
-    /// Every program [`Self::all_launches`] names.
+    /// Every V4.1-own program an owner of `rows` binds.
     pub fn programs(self, rows: Rows, sms: usize) -> BTreeSet<String> {
         self.all_launches(rows, sms).map(|launch| launch.program).collect()
     }
 
+    /// Every V4.1-own program a package must carry for this matrix across BOTH default decode owners (`<= 64`, Duel B)
+    /// and prefill/wide owners (`rows`).
+    pub fn package_programs(self, rows: Rows, sms: usize) -> BTreeSet<String> {
+        let mut names = self.programs(rows, sms);
+        if rows.decode > 0 {
+            if let Some(program) = self.duel_b_program() {
+                names.insert(program);
+            }
+        }
+        names
+    }
+
     /// The exact programs' operands in the shared scratch: the rotated rows first, at offset 0. Their pointer table has to
-    /// survive other launches and lies outside ([`fixed_bytes`]). `None` for `wo_a` and without decode steps: those run none.
+    /// survive other launches and lies outside ([`fixed_bytes`]). `None` for `wo_a`, without decode steps, and for Duel B
+    /// decode owners (`rows.decode <= 64`), which run none of the shared exact programs.
     pub fn exact_scratch(self, rows: Rows) -> Result<Option<Vec<(&'static str, usize, usize)>>> {
         let Self::Dense { k, n, .. } = self else { return Ok(None) };
-        if rows.decode == 0 { return Ok(None); }
+        if rows.decode == 0 || self.uses_duel_b(rows) { return Ok(None); }
         let mut extents = ProjectionScratchLayout::new(k, n, rows.piece())?.extents;
         extents.remove("table");
         let mut at = 0;
@@ -179,16 +331,33 @@ pub fn scratch_bytes(matrices: &[Matrix], rows: Rows, sms: usize) -> Result<usiz
     matrices.iter().try_fold(0, |most, matrix| Ok(most.max(matrix.scratch_bytes(rows, sms)?)))
 }
 
-/// Int32 counters of one owner. They are zeroed once, and every launch list leaves them zero.
+/// Int32 counters of one owner for Duel C (`wo_a` / prefill). Zeroed once; every launch list leaves them zero.
 pub fn counter_words(sms: usize) -> usize { DECODE_ROWS.max(sms) }
-/// Where the exact programs' pointer table starts behind the counters.
+/// Where the exact programs' pointer table starts behind the Duel C counters.
 pub fn table_offset(sms: usize) -> usize { align(counter_words(sms) * 4) }
-/// What an owner keeps outside its scratch: the counters, and the pointer table with the address of the rotated rows.
-pub fn fixed_bytes(sms: usize) -> usize { table_offset(sms) + 8 }
+/// Where Duel B's dedicated `zero_on_create`, non-aliased `counters` region starts behind the pointer table.
+pub fn duel_b_counters_offset(sms: usize) -> usize { align(table_offset(sms) + 8) }
+/// Byte size of Duel B's dedicated `counters` region for `matrices` at `rows` (`0` when `rows.decode == 0` or `> 64`).
+pub fn duel_b_counter_bytes(matrices: &[Matrix], rows: Rows) -> usize {
+    matrices.iter().map(|matrix| matrix.duel_b_counter_bytes(rows)).max().unwrap_or(0)
+}
+/// What an owner keeps outside its scratch: Duel C counters, the exact pointer table, and (when Duel B is
+/// active at `1 <= rows.decode <= 64`) Duel B's separate `zero_on_create`, non-aliased `counters` region.
+pub fn fixed_bytes(matrices: &[Matrix], rows: Rows, sms: usize) -> usize {
+    let duel_b = duel_b_counter_bytes(matrices, rows);
+    if duel_b == 0 {
+        table_offset(sms) + 8
+    } else {
+        duel_b_counters_offset(sms) + duel_b
+    }
+}
 
 /// Device bytes of an owner's two allocations: its 64 KiB-aligned scratch and [`fixed_bytes`].
 pub fn owner_bytes(matrices: &[Matrix], rows: Rows, sms: usize) -> Result<[usize; 2]> {
-    Ok([cuteafd_core::aligned_device::aligned_64k_raw_bytes(scratch_bytes(matrices, rows, sms)?)?, fixed_bytes(sms)])
+    Ok([
+        cuteafd_core::aligned_device::aligned_64k_raw_bytes(scratch_bytes(matrices, rows, sms)?)?,
+        fixed_bytes(matrices, rows, sms),
+    ])
 }
 
 fn launch(program: impl Into<String>, scalars: &[usize], scratch: Vec<(&'static str, usize, usize)>) -> Launch {
@@ -317,17 +486,104 @@ mod tests {
         for rows in [128, 129, 256] { assert_eq!(query[1].scratch_bytes(Rows::of(rows, true), 188)?, exact); }
         assert!(query[1].exact_scratch(Rows::of(2048, false))?.is_none());
         assert!(query[1].scratch_bytes(Rows::of(2048, false), 188)? < exact);
-        assert_eq!((fixed_bytes(188), fixed_bytes(170)), (776, 776));
+        // Zero Duel B counters when decode == 0 (prefill-only) or decode > 64 (DECODE_ROWS=128) or wo_a-only.
+        assert_eq!((fixed_bytes(&query, Rows::of(128, true), 188), fixed_bytes(&query, Rows::of(128, true), 170)), (776, 776));
+        assert_eq!(fixed_bytes(&query, Rows::of(2048, false), 188), 776);
+        assert_eq!(fixed_bytes(&[Matrix::WoA { bits: 5 }], Rows::of(64, true), 188), 776);
+        assert_eq!(duel_b_counter_bytes(&query, Rows::of(128, true)), 0);
+        // At 1 <= decode <= 64, Duel B counters sit in their own non-aliased region behind the pointer table.
+        assert_eq!(duel_b_counter_bytes(&query, Rows::of(64, true)), 2560);
+        assert_eq!(fixed_bytes(&query, Rows::of(64, true), 188), duel_b_counters_offset(188) + 2560);
+        assert_eq!(fixed_bytes(&query, Rows { decode: 64, prefill: 2048 }, 188), duel_b_counters_offset(188) + 2560);
         assert!(output[0].scratch_bytes(Rows::of(4097, false), 188).is_err() && output[0].scratch_bytes(Rows::of(0, true), 188).is_err()
             && scratch_bytes(&[], Rows::of(64, true), 188).is_err());
         Ok(())
     }
 
     #[test]
+    fn the_duel_b_port_matches_sparkinfer_policy_and_scratch() -> Result<()> {
+        // Every one of the 25 plain dense V4.1 shapes (3 K6, 8 K5, 7 K4, 7 K3) matches SparkInfer's
+        // V41_MUL1_DECODE_POLICY and v41_mul1_decode_scratch_bytes across all rows 1..=64.
+        let mut all_shapes = vec![
+            (5120, 129280, 6, 1, true), (5120, 64640, 6, 1, true), (1280, 4096, 6, 1, false),
+            (5120, 1280, 5, 1, false), (5120, 512, 5, 1, false), (1280, 32768, 5, 1, false),
+            (8192, 5120, 5, 1, false), (5120, 2304, 5, 1, false), (5120, 1152, 5, 1, false),
+            (2304, 5120, 5, 1, false), (1152, 5120, 5, 2, false),
+            (15360, 5120, 4, 1, false), (5120, 1280, 4, 1, false), (5120, 512, 4, 1, false),
+            (1280, 32768, 4, 1, false), (8192, 5120, 4, 1, false), (5120, 2304, 4, 1, false),
+            (2304, 5120, 4, 1, false),
+            (15360, 5120, 3, 1, false), (5120, 1280, 3, 1, false), (5120, 512, 3, 1, false),
+            (1280, 32768, 3, 1, false), (8192, 5120, 3, 1, false), (5120, 2304, 3, 1, false),
+            (2304, 5120, 3, 1, false),
+        ];
+        all_shapes.sort();
+        let (mut digest, mut lines) = (0xcbf2_9ce4_8422_2325u64, 0usize);
+        for &(k, n, bits, side, f32) in &all_shapes {
+            let m = Matrix::Dense { k, n, bits, side, f32 };
+            let policy = m.duel_b_policy().expect("missing Duel B policy");
+            assert!(m.uses_duel_b(Rows::of(1, true)) && m.uses_duel_b(Rows::of(64, true)));
+            assert!(m.uses_duel_b(Rows { decode: 64, prefill: 2048 }));
+            assert!(!m.uses_duel_b(Rows::of(65, true)) && !m.uses_duel_b(Rows::of(128, true)));
+            assert!(!m.uses_duel_b(Rows::of(2048, false)));
+            assert_eq!(m.duel_b_counter_bytes(Rows::of(65, true)), 0);
+            assert_eq!(m.duel_b_counter_bytes(Rows::of(128, true)), 0);
+            assert_eq!(m.duel_b_counter_bytes(Rows::of(2048, false)), 0);
+            let cnt = m.duel_b_counter_bytes(Rows::of(64, true));
+            let name = m.duel_b_program().expect("Duel B program stem");
+            assert!(!name.contains("_trellis_"), "must stay distinct from Kimi DecodeBuckets filter: {name}");
+            assert!(format!("dense_trellis_k6_{name}_live").len() < 128);
+            for rows in 1..=DUEL_B_DECODE_ROWS {
+                let launch = m.duel_b_launch(rows, 188).expect("Duel B launch");
+                assert_eq!(launch.program, name);
+                assert_eq!(launch.scalars, vec![rows as i32, 4 * 188]);
+                assert_eq!(launch.scratch.len(), 2);
+                let (x_name, x_off, x_bytes) = launch.scratch[0];
+                let (p_name, p_off, p_bytes) = launch.scratch[1];
+                assert_eq!((x_name, x_off, p_name), ("x_rot", 0, "partial"));
+                assert_eq!(p_off % DUEL_B_SCRATCH_ALIGN, 0, "partial must be 64 KiB aligned");
+                assert!(x_off + x_bytes <= p_off, "x_rot and partial must not overlap");
+                let line = format!(
+                    "{name} {rows} {} {} {} {} {} {x_bytes} {p_bytes} {cnt}\n",
+                    policy.splits, policy.k_granularity, policy.pre_rot_thresh, policy.par_red_thresh,
+                    usize::from(policy.x_rot_bf16),
+                );
+                for byte in line.bytes() {
+                    digest = (digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+                }
+                lines += 1;
+            }
+            // At decode <= 64, Duel B replaces exact_scratch completely; at decode > 64, exact_scratch stays.
+            assert!(m.exact_scratch(Rows::of(64, true))?.is_none());
+            assert!(m.exact_scratch(Rows { decode: 64, prefill: 2048 })?.is_none());
+            assert!(m.exact_scratch(Rows::of(65, true))?.is_some());
+            assert!(m.exact_scratch(Rows::of(128, true))?.is_some());
+        }
+        assert_eq!((lines, digest), (1600, 0x4a5a_71a6_4df6_0865));
+        // Full head (`splits=1`, bf16_f32) drops scratch from ~199 MiB to ~640 KiB with 4 B counters;
+        // TP2 head (`splits=2`, f16_f16_k128) drops from ~100 MiB to ~33.75 MiB with 129,280 B counters.
+        let head = Matrix::Dense { k: 5120, n: 129280, bits: 6, side: 1, f32: true };
+        let head_tp2 = Matrix::Dense { k: 5120, n: 64640, bits: 6, side: 1, f32: true };
+        assert_eq!(head.scratch_bytes(Rows::of(64, true), 188)?, 655_616);
+        assert_eq!(head.duel_b_counter_bytes(Rows::of(64, true)), 4);
+        assert_eq!(head_tp2.scratch_bytes(Rows::of(64, true), 188)?, 33_751_040);
+        assert_eq!(head_tp2.duel_b_counter_bytes(Rows::of(64, true)), 129_280);
+        // Output owner (wo_a + wo_b) at decode 64 fits inside wo_a's exact 12 MiB (zero +64 KiB pad!).
+        let output = [Matrix::WoA { bits: 5 }, dense(8192, 5120, 5, 1)];
+        assert_eq!(scratch_bytes(&output, Rows::of(64, true), 188)?, 12 << 20);
+        assert_eq!(owner_bytes(&output, Rows::of(64, true), 188)?[0], 12 << 20);
+        Ok(())
+    }
+
+    #[test]
     fn a_matrix_names_its_programs_and_refuses_another_code() -> Result<()> {
         let names = |matrix: Matrix, rows| matrix.programs(rows, 188).into_iter().collect::<Vec<_>>();
+        assert_eq!(names(dense(5120, 1280, 5, 1), Rows::of(64, true)), ["v41_mul1_decode_k5_s1_i5120_o1280_bf16"]);
         assert!(names(dense(5120, 1280, 5, 1), Rows::of(256, true)).is_empty());
         assert_eq!(names(dense(5120, 64640, 6, 1), Rows::of(64, false)), ["v41_h128_ingress_bf16", "v41_prefill_a16_k6_s1_f32"]);
+        assert_eq!(
+            dense(5120, 64640, 6, 1).package_programs(Rows { decode: 256, prefill: 64 }, 188).into_iter().collect::<Vec<_>>(),
+            ["v41_h128_ingress_bf16", "v41_mul1_decode_k6_s1_i5120_o64640_f32", "v41_prefill_a16_k6_s1_f32"],
+        );
         assert_eq!(names(Matrix::WoA { bits: 3 }, Rows::of(256, true)), ["v41_wo_a_decode_k3_s8"]);
         assert_eq!(names(Matrix::WoA { bits: 5 }, Rows::of(4096, false)), ["v41_mul1_unpack_k5_s1", "v41_prefill_a16_k5_wo_a",
             "v41_prefill_unpacked_bf16", "v41_wo_a_decode_k5_s8", "v41_wo_a_ingress_bf16", "v41_wo_a_staged_ingress"]);

@@ -304,6 +304,61 @@ mod tests {
         dropped_v4["programs"].as_array_mut().unwrap()
             .retain(|p| p["name"].as_str() != Some("dsv4f_mhc_pre"));
         assert!(validate_packed_inventories(&dropped_v4).is_err());
+
+        // Injecting all 50 SM120 V4.1 Duel B programs (25 exact + 25 live) listed in
+        // families.dense_trellis_k6.v41_programs passes Kimi packing_inventory AND
+        // DecodeBuckets::from_manifest_rows cleanly; dropping an exact entry from
+        // v41_programs while leaving it in programs fails closed.
+        let duel_b_shapes: &[(usize, usize, usize, usize, bool)] = &[
+            (5120, 129280, 6, 1, true), (5120, 64640, 6, 1, true), (1280, 4096, 6, 1, false),
+            (5120, 1280, 5, 1, false), (5120, 512, 5, 1, false), (1280, 32768, 5, 1, false),
+            (8192, 5120, 5, 1, false), (5120, 2304, 5, 1, false), (5120, 1152, 5, 1, false),
+            (2304, 5120, 5, 1, false), (1152, 5120, 5, 2, false),
+            (15360, 5120, 4, 1, false), (5120, 1280, 4, 1, false), (5120, 512, 4, 1, false),
+            (1280, 32768, 4, 1, false), (8192, 5120, 4, 1, false), (5120, 2304, 4, 1, false),
+            (2304, 5120, 4, 1, false),
+            (15360, 5120, 3, 1, false), (5120, 1280, 3, 1, false), (5120, 512, 3, 1, false),
+            (1280, 32768, 3, 1, false), (8192, 5120, 3, 1, false), (5120, 2304, 3, 1, false),
+            (2304, 5120, 3, 1, false),
+        ];
+        let mut with_duel_b = union.clone();
+        let mut v41_stems = Vec::new();
+        for live in [false, true] {
+            for &(k, n, bits, side, f32_out) in duel_b_shapes {
+                let dtype = if f32_out { "f32" } else { "bf16" };
+                let stem = format!(
+                    "v41_mul1_decode_k{bits}_s{side}_i{k}_o{n}_{dtype}{}",
+                    if live { "_live" } else { "" }
+                );
+                v41_stems.push(stem.clone());
+                let mut geom = serde_json::json!({
+                    "abi_version": 16,
+                    "bits": bits,
+                    "codebook": "mul1",
+                    "exact_row_cap": 64,
+                    "decode_route_thresholds": [],
+                    "counters_zero_on_create": true,
+                });
+                if live {
+                    geom["live_rows"] = serde_json::json!(true);
+                }
+                with_duel_b["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                    "name": format!("dense_trellis_k6_{stem}"),
+                    "capacity_rows": 64,
+                    "geometry": geom,
+                }));
+            }
+        }
+        assert_eq!(v41_stems.len(), 50);
+        with_duel_b["families"]["dense_trellis_k6"]["v41_programs"] = serde_json::json!(v41_stems);
+        validate_packed_inventories(&with_duel_b)?;
+
+        let mut unlisted_duel_b = with_duel_b.clone();
+        unlisted_duel_b["families"]["dense_trellis_k6"]["v41_programs"].as_array_mut().unwrap().remove(0);
+        assert!(
+            validate_packed_inventories(&unlisted_duel_b).is_err(),
+            "unlisted exact Duel B program must fail Kimi packed inventory validation"
+        );
         Ok(())
     }
 

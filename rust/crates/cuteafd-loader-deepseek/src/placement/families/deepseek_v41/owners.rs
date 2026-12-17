@@ -308,8 +308,9 @@ impl<'a> NativePrograms<'a> {
             let mut add = |key, ranks| -> Result<()> {
                 let layout = core_layout(module, 0, ranks)?;
                 let layouts = self.trellis.entry(key).or_default();
-                if !layouts.iter().any(|seen| (seen.shape, seen.side, seen.bits, seen.codebook)
-                    == (layout.shape, layout.side, layout.bits, layout.codebook)) { layouts.push(layout); }
+                let is_draft = layout.stem.starts_with("mtp.");
+                if !layouts.iter().any(|seen| (seen.stem.starts_with("mtp."), seen.shape, seen.side, seen.bits, seen.codebook)
+                    == (is_draft, layout.shape, layout.side, layout.bits, layout.codebook)) { layouts.push(layout); }
                 Ok(())
             };
             // A grouped matrix runs its groups in turn over one scratch set.
@@ -326,9 +327,15 @@ impl<'a> NativePrograms<'a> {
         Ok(self)
     }
 
-    /// The EXL3 matrices an owner of these `(inputs, outputs)` runs; `None` when they are FP8.
-    fn exl3(&self, matrices: &[(u64, u64)]) -> Result<Option<Vec<Matrix>>> {
-        let found = matrices.iter().filter_map(|matrix| self.trellis.get(matrix)).collect::<Vec<_>>();
+    /// The EXL3 matrices an owner (`draft == true` for `mtp.*` drafter owners, `false` for backbone/head owners)
+    /// of these `(inputs, outputs)` runs; `None` when they are FP8.
+    fn exl3(&self, draft: bool, matrices: &[(u64, u64)]) -> Result<Option<Vec<Matrix>>> {
+        let mut found = Vec::new();
+        for matrix in matrices {
+            let Some(layouts) = self.trellis.get(matrix) else { continue };
+            let matching: Vec<_> = layouts.iter().filter(|layout| layout.stem.starts_with("mtp.") == draft).collect();
+            if !matching.is_empty() { found.push(matching); }
+        }
         ensure!(found.is_empty() || found.len() == matrices.len(), "one owner with FP8 and EXL3 matrices: {matrices:?}");
         Ok(if found.is_empty() { None } else {
             Some(found.into_iter().flatten().map(Matrix::of).collect::<Result<Vec<_>>>()?)
@@ -337,8 +344,8 @@ impl<'a> NativePrograms<'a> {
 
     /// Scratch of the owner that runs `matrices` one after another: the `fp8` kernels' own, or the one the EXL3 programs
     /// share and what they keep beside it.
-    fn owner_scratch(&self, rows: Rows, matrices: &[(u64, u64)], fp8: impl FnOnce() -> Result<Vec<u64>>) -> Result<Vec<u64>> {
-        let Some(exl3) = self.exl3(matrices)? else { return fp8() };
+    fn owner_scratch(&self, draft: bool, rows: Rows, matrices: &[(u64, u64)], fp8: impl FnOnce() -> Result<Vec<u64>>) -> Result<Vec<u64>> {
+        let Some(exl3) = self.exl3(draft, matrices)? else { return fp8() };
         Ok(v41_routes::owner_bytes(&exl3, rows, self.sms as usize)?.map(|bytes| bytes as u64).to_vec())
     }
 
@@ -356,13 +363,13 @@ impl<'a> NativePrograms<'a> {
                 .context("V4.1 decode projection arena overflow"))
     }
 
-    /// The programs only V4.1 has that its EXL3 matrices run on this GPU.
+    /// The programs only V4.1 has that its EXL3 matrices run on this GPU (both Duel B decode <= 64 and Duel C prefill/wo_a).
     fn own_programs(&self) -> Result<std::collections::BTreeSet<String>> {
         let mut own = std::collections::BTreeSet::new();
         for layout in self.trellis.values().flatten() {
             // Of a prefill unit the vocabulary only projects the rows a slot's head holds.
             let prefill = if layout.stem == "head" { cuteafd_core::V41_VERIFY_ROWS } else { v41_routes::MAX_ROWS };
-            own.extend(Matrix::of(layout)?.programs(Rows { decode: cuteafd_core::V41_VOCAB_ROWS, prefill }, self.sms as usize));
+            own.extend(Matrix::of(layout)?.package_programs(Rows { decode: cuteafd_core::V41_VOCAB_ROWS, prefill }, self.sms as usize));
         }
         Ok(own)
     }
@@ -386,7 +393,7 @@ impl<'a> NativePrograms<'a> {
     }
 
     fn shared_ffn(&self, rows: u64, decode: bool) -> Result<Vec<u64>> {
-        let mut requests = self.owner_scratch(Rows::of(rows as usize, decode), &SHARED_FFN,
+        let mut requests = self.owner_scratch(false, Rows::of(rows as usize, decode), &SHARED_FFN,
             || Ok(vec![self.scratch(rows, 5120, 2304)?, self.scratch(rows, 2304, 5120)?, 4]))?;
         requests.extend(self.shared_ffn_planes(rows)?);
         Ok(requests)
@@ -397,13 +404,13 @@ impl<'a> NativePrograms<'a> {
 
     /// One card's shared-expert half at `rows`.
     pub(super) fn shared_half(&self, rows: u64, decode: bool) -> Result<Vec<u64>> {
-        self.owner_scratch(Rows::of(rows as usize, decode), &[(5120, 1152), (1152, 5120)],
+        self.owner_scratch(false, Rows::of(rows as usize, decode), &[(5120, 1152), (1152, 5120)],
             || Ok(vec![self.scratch(rows, 5120, 1152)?, self.scratch(rows, 1152, 5120)?, 16]))
     }
 
     /// Attention query: both up projections and the planes around them. A decode lane's FP8 `wq_a` runs decode programs.
     fn attention_query(&self, rows: u64, decode: bool) -> Result<Vec<u64>> {
-        let mut requests = self.owner_scratch(Rows::of(rows as usize, decode), &[(5120, 1280), (1280, 32768)], || Ok(vec![4,
+        let mut requests = self.owner_scratch(false, Rows::of(rows as usize, decode), &[(5120, 1280), (1280, 32768)], || Ok(vec![4,
             if decode { self.decode_scratch(rows, 5120, 1280)? } else { self.scratch(rows, 5120, 1280)? },
             self.scratch(rows, 1280, 32768)?]))?;
         requests.extend([
@@ -419,7 +426,7 @@ impl<'a> NativePrograms<'a> {
 
     /// Attention output: scratch at the `unit`, planes at the `reserve`.
     fn attention_output(&self, reserve: u64, unit: u64, decode: bool) -> Result<Vec<u64>> {
-        let mut requests = self.owner_scratch(Rows::of(unit as usize, decode), &[(32768, 8192), (8192, 5120)],
+        let mut requests = self.owner_scratch(false, Rows::of(unit as usize, decode), &[(32768, 8192), (8192, 5120)],
             || Ok(vec![4, self.scratch(unit, 32768, 8192)?, self.scratch(unit, 8192, 5120)?]))?;
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 65536)?,
@@ -446,7 +453,7 @@ impl<'a> NativePrograms<'a> {
     }
 
     fn index_query(&self, rows: u64, decode: bool) -> Result<Vec<u64>> {
-        let mut requests = self.owner_scratch(Rows::of(rows as usize, decode), &[(1280, 4096)], || Ok(vec![self.scratch(rows, 1280, 4096)?, 4]))?;
+        let mut requests = self.owner_scratch(false, Rows::of(rows as usize, decode), &[(1280, 4096)], || Ok(vec![self.scratch(rows, 1280, 4096)?, 4]))?;
         requests.push(COMPRESSOR_WORKSPACE);
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 2560)?,
@@ -477,7 +484,7 @@ impl<'a> NativePrograms<'a> {
         };
         let mut requests = vec![crate::serving_capacity::v41_workspace::window(reserve as usize, unit as usize,
             &(0..layers).collect::<Vec<_>>(), scratch)?.bytes() as u64];
-        requests.extend(self.owner_scratch(Rows::of(unit as usize, decode), &[(k, n)], || Ok(Vec::new()))?);
+        requests.extend(self.owner_scratch(false, Rows::of(unit as usize, decode), &[(k, n)], || Ok(Vec::new()))?);
         Ok(requests)
     }
 
@@ -485,7 +492,7 @@ impl<'a> NativePrograms<'a> {
     fn main_context(&self, lane: Rows) -> Result<Vec<u64>> {
         let rows = lane.decode.max(lane.prefill) as u64;
         let mut requests = vec![self.projection(rows, 15360, 5120, true)?];
-        requests.extend(self.owner_scratch(lane, &[(15360, 5120), (5120, 512)], || Ok(Vec::new()))?);
+        requests.extend(self.owner_scratch(true, lane, &[(15360, 5120), (5120, 512)], || Ok(Vec::new()))?);
         requests.extend([cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES as u64; 3]);
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 10240)?,
@@ -527,7 +534,7 @@ impl<'a> NativePrograms<'a> {
     /// Scratch of one projection through `mode`'s resident copy of the vocabulary.
     pub fn head_scratch(&self, mode: Fp8Head, rows: u64, n: u64, decode: bool) -> Result<Vec<u64>> {
         match mode {
-            Fp8Head::Exl3 => self.owner_scratch(Rows::of(rows as usize, decode), &[(5120, n)], || anyhow::bail!("missing EXL3 vocabulary module")),
+            Fp8Head::Exl3 => self.owner_scratch(false, Rows::of(rows as usize, decode), &[(5120, n)], || anyhow::bail!("missing EXL3 vocabulary module")),
             Fp8Head::Packed => Ok(vec![self.packed_vocabulary_scratch(rows, n)?]),
             _ => Ok(vec![self.vocabulary_scratch(rows, n)?]),
         }
@@ -733,8 +740,8 @@ impl<'a> NativePrograms<'a> {
         let mut stage = experts[1].to_vec();
         // EXL3 stages of one lane run one after another over one scratch; FP8 kernels keep their own.
         let dense = [(5120, 1280), (1280, 32768), (5120, 512), (32768, 8192), (8192, 5120), SHARED_FFN[0], SHARED_FFN[1]];
-        let shared = match self.exl3(&dense)? {
-            Some(_) => { stage.extend(self.shared_ffn_planes(capacity)?); self.owner_scratch(Rows::of(capacity as usize, true), &dense, || Ok(Vec::new()))? }
+        let shared = match self.exl3(true, &dense)? {
+            Some(_) => { stage.extend(self.shared_ffn_planes(capacity)?); self.owner_scratch(true, Rows::of(capacity as usize, true), &dense, || Ok(Vec::new()))? }
             None => {
                 stage.extend(self.shared_ffn(capacity, true)?);
                 stage.extend([self.scratch(capacity, 32768, 8192)?, 4]);
@@ -1078,8 +1085,14 @@ pub(super) mod tests {
             let exl3 = NativePrograms::new(&manifest, sms)?.with_core(&exl3_core(), true)?;
             let own = exl3.own_programs()?;
             for n in [VOCAB, VOCAB / 2] {
-                let [head] = exl3.exl3(&[(5120, n)])?.context("head")?[..] else { anyhow::bail!("one head per width") };
-                for rows in [1, v41_routes::DECODE_ROWS, draft, cuteafd_core::V41_VOCAB_ROWS] {
+                let [head] = exl3.exl3(false, &[(5120, n)])?.context("head")?[..] else { anyhow::bail!("one head per width") };
+                for rows in [1, v41_routes::DUEL_B_DECODE_ROWS] {
+                    let decode = Rows::of(rows, true);
+                    let duel_b = head.duel_b_program().expect("Duel B head program");
+                    assert!(head.exact_scratch(decode)?.is_none() && head.programs(decode, sms as usize).contains(&duel_b));
+                    assert!(own.contains(&duel_b));
+                }
+                for rows in [v41_routes::DUEL_B_DECODE_ROWS + 1, v41_routes::DECODE_ROWS, draft, cuteafd_core::V41_VOCAB_ROWS] {
                     let decode = Rows::of(rows, true);
                     assert!(head.exact_scratch(decode)?.is_some() && head.programs(decode, sms as usize).is_empty());
                     assert!(head.scratch_bytes(decode, sms as usize)? <= head.scratch_bytes(Rows::of(v41_routes::DECODE_ROWS, true), sms as usize)?);
