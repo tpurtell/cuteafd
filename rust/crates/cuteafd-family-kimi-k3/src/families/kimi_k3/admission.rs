@@ -664,7 +664,7 @@ impl<'a> Admission<'a> {
             }).collect();
         }
         let rows = self.unit_rows;
-        let selection = RtxSelectionPolicy::FirstCapacity;
+        let selection = RtxSelectionPolicy::CanonicalDecode;
         let geometry = cuteafd_core::ExpertGeometry::KIMI_K3;
         let pushed = pushed.map(|ranks| ranks.into_iter().map(|r| r.exl3()).collect::<Result<Vec<_>>>()).transpose()?;
         if devices.len() == 1 {
@@ -1400,6 +1400,47 @@ fn request<const RANKS: usize>(mut i: Inputs<'_, RANKS>) -> Result<PlacementRequ
 pub(super) mod tests {
     use super::*;
 
+    /// The decode rows run on one reduction recipe (#951), and the runtime asks for exactly the
+    /// workspace the planner charged (`plan_rtx_for_ranks`), at every unit size.
+    #[test]
+    fn canonical_decode_keeps_the_planned_expert_workspace_and_refuses_another_recipe() -> Result<()> {
+        use crate::shared::experts::{exl3::execution::Exl3Prefill, rtx::{exl3::Exl3Tp2, RtxSelectionPolicy}};
+        use cuteafd_core::{ExpertGeometry, Exl3RowPolicy};
+        let root = tempfile::tempdir()?;
+        let policy = Exl3RowPolicy::for_geometry(ExpertGeometry::KIMI_K3);
+        for ranks in [1usize, 2] {
+            let package = root.path().join(format!("exl3/exl3-kimik3-k23/rtx-tp{ranks}"));
+            let write = |capacity: u32, tile: [u32; 4]| -> Result<()> {
+                let directory = package.join(format!("m{capacity}"));
+                std::fs::create_dir_all(&directory)?;
+                let decode = capacity <= 128;
+                let mut manifest = serde_json::json!({"hidden": 3584, "intermediate": 3072 / ranks, "experts": 896,
+                    "top_k": 16, "capacity": capacity, "output_dtype": "fp32", "activation": "situ", "bits": [2, 3],
+                    "input_format": "e4m3_k32", "tile": tile, "decode_capacity": decode,
+                    "trellis_lut": {"bytes": 32}, "buffers": {
+                        "scratch": {"allocation": "scratch", "bytes": u64::from(capacity) * 64 * ranks as u64,
+                            "dtype": "f32", "zero_on_create": false},
+                        "state": {"allocation": "state", "bytes": 16, "dtype": "i32", "zero_on_create": true}}});
+                if !decode { manifest["route_block"] = 64.into(); }
+                Ok(std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&manifest)?)?)
+            };
+            for capacity in policy.capacities(4096)? { write(capacity, [64, 256, 64, 256])?; }
+            let runtime = |rows: usize, selection: RtxSelectionPolicy| Exl3Tp2::allocation_sizes_for_selection(
+                &package, 3584, rows, policy, selection, Exl3Tp2::input_format_for(ExpertGeometry::KIMI_K3), Exl3Prefill::A16);
+            for rows in [1, 2, 16, 17, 64, 80, 81, 128, 129, 256, 1024, 2048, 2752, 4096] {
+                let canonical = runtime(rows, RtxSelectionPolicy::CanonicalDecode)?;
+                assert_eq!(canonical, runtime(rows, RtxSelectionPolicy::FirstCapacity)?, "{rows} rows, {ranks} ranks");
+                assert_eq!(canonical.iter().sum::<usize>() as u64,
+                    cuteafd_loader_kimi_k3::families::kimi_k3::allocation::expert_workspace_for_ranks(&package, rows, ranks)?,
+                    "{rows} rows, {ranks} ranks");
+            }
+            // FirstCapacity would launch these without a word.
+            for capacity in [80, 128] { write(capacity, [128, 128, 64, 256])?; }
+            assert!(runtime(128, RtxSelectionPolicy::FirstCapacity).is_ok());
+            assert!(runtime(128, RtxSelectionPolicy::CanonicalDecode).is_err());
+        }
+        Ok(())
+    }
 
     /// G9 candidate geometry only. The real checkpoint and immutable prompt
     /// boundaries drive the all-layer ContextSplit plan. The existing host

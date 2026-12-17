@@ -738,7 +738,7 @@ pub fn code_demand(rank: usize, pending: u64, ranks: usize) -> Result<Demand> {
     Ok(Demand::new(rank as u8, Category::Runtime, CODE_OWNER, pending, Basis::Estimated))
 }
 
-/// Exact FirstCapacity owner, using the shared EXL3 capacity arenas.
+/// The RTX owner's workspace: every capacity it loads, in the shared EXL3 capacity arenas.
 pub fn expert_workspace(package: &std::path::Path, rows: usize) -> Result<u64> {
     expert_workspace_for_ranks(package, rows, 2)
 }

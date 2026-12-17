@@ -416,9 +416,9 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     let expert_modules = devices.iter().map(|&device| rtx.as_ref().filter(|_| pmul.is_none()).map(|inventory| {
         use crate::shared::experts::rtx::{exl3::Exl3Tp2, RtxSelectionPolicy};
         if RANKS == 1 { Exl3Tp2::preload_whole_modules(device, &inventory.package, unit,
-            ExpertGeometry::KIMI_K3, RtxSelectionPolicy::FirstCapacity) }
+            ExpertGeometry::KIMI_K3, RtxSelectionPolicy::CanonicalDecode) }
         else { Exl3Tp2::preload_tp2_modules(device, &inventory.package, unit,
-            ExpertGeometry::KIMI_K3, RtxSelectionPolicy::FirstCapacity) }
+            ExpertGeometry::KIMI_K3, RtxSelectionPolicy::CanonicalDecode) }
     }).transpose()).collect::<Result<Vec<_>>>()?;
     let expert_modules: [_; RANKS] = expert_modules.try_into()
         .map_err(|_| anyhow::anyhow!("Kimi expert module physical rank inventory"))?;

@@ -1535,6 +1535,7 @@ mod tests {
             let before = ladder(policy.required_capacity(maximum));
             let after = selected_capacities(maximum, policy, RtxSelectionPolicy::FirstCapacity)?;
             assert_eq!(after, policy.capacities(maximum)?);
+            assert_eq!(after, selected_capacities(maximum, policy, RtxSelectionPolicy::CanonicalDecode)?);
             assert!(!after.contains(&16));
             for live in [1, maximum.min(16), maximum] {
                 let required = policy.required_capacity(live);
