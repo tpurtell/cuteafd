@@ -1192,6 +1192,9 @@ mod tests {
         use cuteafd_loader_kimi_k3::families::kimi_k3::allocation::graph_reserve_policies;
         use cuteafd_loader_placement::placement::graph_reserve::disabled;
         use cuteafd_loader_kimi_k3::{serving_capacity::kimi_prewarm::kimi_bootstrap, serving_capacity::kimi_prewarm::kimi_layout, serving_capacity::kimi_prewarm::KimiCoreFormat};
+        // Keep synthetic device IDs strictly within -950..=-980 (independent of KimiCoreFormat discriminants)
+        // so parallel graph tests never collide with -981..-997.
+        let mut next_device = -950;
         for (core, ranks) in [(KimiCoreFormat::K6, 2), (KimiCoreFormat::McK8, 1), (KimiCoreFormat::McK8, 2)] {
             let policies = graph_reserve_policies(core, ranks, false).unwrap();
             assert_eq!(policies.len(), ranks);
@@ -1208,7 +1211,8 @@ mod tests {
             assert!(fit_prewarm(candidates.clone(), kimi_layout(core, ranks), &bases, &bootstraps).is_empty());
             for rank in 0..ranks {
                 let mut graphs = Graphs::new();
-                let device = -950 - (ranks as i32) * 10 - (core as i32) * 2 - rank as i32;
+                let device = next_device;
+                next_device -= 1;
                 graphs.attach_for_test(device, ranks, rank, policies[rank].bytes, ranks == 2).unwrap();
                 assert!(graphs.attached());
                 for key in &candidates {
