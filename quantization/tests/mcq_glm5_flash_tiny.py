@@ -163,12 +163,14 @@ CALLS = collections.Counter()
 
 
 def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, refit_scales=0, plain_scales=False,
-                        fitq_input_scales=False, rotation=None):
+                        fitq_input_scales=False, rotation=None, fitq_keep=None):
     CALLS[codebook, bits] += 1
     if refit_scales and codebook == "fitq":
         raise ValueError("FITQ always refits its row scales")
     if (codebook == "fitq") != (rotation is not None):
         raise ValueError("FITQ states its rotation; the other codebooks take none")
+    if (codebook == "fitq") != (fitq_keep is not None):
+        raise ValueError("FITQ states its beam; the other codebooks take none")
     w = weight.float().cpu()
     outputs, inputs = w.shape
     stored, half = (outputs + 127) // 128 * 128, 2 ** (bits - 1)

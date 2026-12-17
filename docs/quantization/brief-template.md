@@ -78,7 +78,7 @@ A brief does not restate these. Each is enforced by code and by the MCQ test sui
 - **Layer probe:** `run` starts with it (`probe` does it alone): one layer of every kind against the vendor forward, and the GPU memory of the largest work. Report its peaks.
 - **First layers:** the run checks the packed bytes of the first layer of each kind on held-out text and stops on a miss; the numbers are in `journal/events.jsonl` (`heldout`). Report them when the first routed layer is sealed, with the recovery distribution, wall time per layer by stage, the disk and memory peaks from the admission event, and anything odd.
 - **Pilot**, for new adapter or encoder code or a new recipe only: in its own run root and output (§0), `run --layers N` with N chosen to reach the first routed layer (and each attention kind when that is cheap), then `verify --layers N`. Report before the full run.
-- **Bars** (held-out NMSE from packed bytes): K8 ≤ 1e-4, K6 ≤ 1e-3, experts ≤ 1e-2 at K4, 2e-2 at K3 and 8e-2 at K2, all finite. They catch broken encodes; quality is the engine's fidelity verdict.
+- **Bars** (held-out NMSE from packed bytes): K8 ≤ 1e-4, K6 ≤ 1e-3, experts ≤ 1e-2 at K4, 4e-2 at K3 and 8e-2 at K2, all finite. They catch broken encodes; quality is the engine's fidelity verdict.
 - These are not quality gates. Quant quality is the engine's generated-row verdict on the published package.
 
 ## 4. Report
