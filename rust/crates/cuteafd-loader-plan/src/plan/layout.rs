@@ -571,8 +571,8 @@ pub fn spark_slot_bytes(family: &str, unit_rows: u64) -> u64 {
         "glm5_flash" => 569 * MIB,
         "deepseek_v41" | "deepseek_v4" => 208 * MIB,
         "kimi_k3" => cuteafd_loader_placement::family_options::KIMI_SPARK_SLOT_BYTES,
-        // Qwen K4.5 TP1: nine retained capacity manifests plus wire/routes,
-        // 674,947,868 bytes; every TP2/3/4 rank is smaller (see census test).
+        // Qwen K4.5 TP1: nine retained capacity manifests plus shared wire/routes,
+        // 642,666,268 bytes; every TP2/3/4 rank is smaller (see census test).
         "qwen4" => 644 * MIB,
         // Step-5 EXL3 K4/K6 SM121/48, widest slice (TP2 width 768): nine
         // retained capacity manifests (including cooperative m128) with one

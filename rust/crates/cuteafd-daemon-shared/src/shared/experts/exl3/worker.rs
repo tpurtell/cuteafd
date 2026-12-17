@@ -1262,6 +1262,59 @@ impl<'a> Exl3Worker<'a> {
         Ok(())
     }
 
+    /// Populate `inputs[0]` (or return a direct zero-copy mapped device view) for
+    /// a singleton launch, synchronizing against `waves.copy_stream()` whenever
+    /// `inputs[0]` aliases `WaveStaging::plane`. Returns `(hidden, used_shared_input)`.
+    fn upload_singleton_hidden(
+        &self,
+        request: &BackboneRequest<'_>,
+        hidden_view: Option<CuteafdDeviceBuffer>,
+        decodes: bool,
+    ) -> Result<(CuteafdDeviceBuffer, bool)> {
+        let hidden_bytes = request.hidden().len();
+        ensure!(hidden_bytes <= self.inputs[0].buffer.bytes, "EXL3 request hidden rows exceed the input buffer");
+        let device = self.inputs[0].buffer.device_id;
+        let mut hidden = self.inputs[0].buffer;
+        let shares_staged_plane = self.waves.is_some() && self.staged_plane.is_none();
+        match hidden_view.filter(|view| view.bytes >= hidden_bytes) {
+            Some(view) if self.host_path == HostPath::Async && decodes && view.ptr as usize % 16 == 0
+                && view.device_id == device => hidden = CuteafdDeviceBuffer { bytes: hidden_bytes, ..view },
+            // SAFETY: the view is device-visible request storage of at least
+            // `hidden_bytes`, retained by the transport until this request's
+            // response is emitted, which follows the stream wait below.
+            Some(view) => unsafe {
+                if let (true, Some(waves), Some(done)) = (shares_staged_plane, &self.waves, &self.singleton_input_done) {
+                    // Drain any prior cancelled copy on `copy_stream` before writing `inputs[0]`.
+                    self.library.cuda_event_record(done.raw, waves.copy_stream())?;
+                    self.library.cuda_stream_wait_event(self.stream.raw, done.raw)?;
+                }
+                self.library.copy_d2d_async(self.inputs[0].buffer,
+                    CuteafdDeviceBuffer { bytes: hidden_bytes, ..view }, hidden_bytes, self.stream.raw)?
+            },
+            None => {
+                if shares_staged_plane { self.synchronize()?; }
+                self.library.copy_h2d(self.inputs[0].buffer, request.hidden())?;
+            }
+        }
+        let used_shared_input = shares_staged_plane && hidden.ptr == self.inputs[0].buffer.ptr;
+        Ok((hidden, used_shared_input))
+    }
+
+    /// Gate `waves.copy_stream()` on `self.stream.raw` via `singleton_input_done`
+    /// whenever a deferred singleton read from aliased `inputs[0]`.
+    fn release_shared_input_to_waves(&self, used_shared_input: bool) -> Result<()> {
+        if let (true, Some(waves), Some(done)) = (used_shared_input, &self.waves, &self.singleton_input_done) {
+            // SAFETY: both streams and the event belong to this worker;
+            // prevent `copy_stream` from overwriting `inputs[0]` before
+            // this singleton finishes reading it on `self.stream.raw`.
+            unsafe {
+                self.library.cuda_event_record(done.raw, self.stream.raw)?;
+                self.library.cuda_stream_wait_event(waves.copy_stream(), done.raw)?;
+            }
+        }
+        Ok(())
+    }
+
     fn execute(
         &mut self,
         request: &BackboneRequest<'_>,
@@ -1269,6 +1322,18 @@ impl<'a> Exl3Worker<'a> {
         exchange: &mut HostExpertExchange,
         destination: Option<CuteafdDeviceBuffer>,
         hidden_view: Option<CuteafdDeviceBuffer>,
+    ) -> Result<()> {
+        self.execute_inner(request, executor_id, exchange, destination, hidden_view, true)
+    }
+
+    fn execute_inner(
+        &mut self,
+        request: &BackboneRequest<'_>,
+        executor_id: u64,
+        exchange: &mut HostExpertExchange,
+        destination: Option<CuteafdDeviceBuffer>,
+        hidden_view: Option<CuteafdDeviceBuffer>,
+        allow_stage: bool,
     ) -> Result<()> {
         Self::validate_layer(&self.layer_ids, self.layer, request.layer() as usize)?;
         ensure!(
@@ -1289,7 +1354,7 @@ impl<'a> Exl3Worker<'a> {
                 Exl3BankError::Reply(request.output_dtype()));
         }
         RouteDump::capture(&mut self.route_dump, request, Self::topk());
-        if self.deferred {
+        if allow_stage && self.deferred {
             if let (Some(input), Some(output)) = (hidden_view, destination) {
                 if self.stage(request, input, output, executor_id)? { return Ok(()) }
             }
@@ -1341,32 +1406,9 @@ impl<'a> Exl3Worker<'a> {
             anyhow::bail!("Ergo checked rotated partial worker serves partial-reply requests only");
         }
         let decodes = self.executions[selected].decodes_wire_rows();
-        let device = self.inputs[0].buffer.device_id;
-        let mut hidden = self.inputs[0].buffer;
         // SAFETY: the owner stream outlives every queued unit (#762 pace).
         unsafe { self.pending.arrive(self.stream.raw)?; }
-        let shares_staged_plane = self.waves.is_some() && self.staged_plane.is_none();
-        match hidden_view.filter(|view| view.bytes >= hidden_bytes) {
-            Some(view) if self.host_path == HostPath::Async && decodes && view.ptr as usize % 16 == 0
-                && view.device_id == device => hidden = CuteafdDeviceBuffer { bytes: hidden_bytes, ..view },
-            // SAFETY: the view is device-visible request storage of at least
-            // `hidden_bytes`, retained by the transport until this request's
-            // response is emitted, which follows the stream wait below.
-            Some(view) => unsafe {
-                if let (true, Some(waves), Some(done)) = (shares_staged_plane, &self.waves, &self.singleton_input_done) {
-                    // Drain any prior cancelled copy on `copy_stream` before writing `inputs[0]`.
-                    self.library.cuda_event_record(done.raw, waves.copy_stream())?;
-                    self.library.cuda_stream_wait_event(self.stream.raw, done.raw)?;
-                }
-                self.library.copy_d2d_async(self.inputs[0].buffer,
-                    CuteafdDeviceBuffer { bytes: hidden_bytes, ..view }, hidden_bytes, self.stream.raw)?
-            },
-            None => {
-                if shares_staged_plane { self.synchronize()?; }
-                self.library.copy_h2d(self.inputs[0].buffer, request.hidden())?;
-            }
-        }
-        let used_shared_input = shares_staged_plane && hidden.ptr == self.inputs[0].buffer.ptr;
+        let (hidden, used_shared_input) = self.upload_singleton_hidden(request, hidden_view, decodes)?;
         let id_bytes = routes * 4;
         let staged = self.staging[slot].buffer;
         let id_source = CuteafdHostBuffer { bytes: id_bytes, ..staged };
@@ -1469,15 +1511,7 @@ impl<'a> Exl3Worker<'a> {
         // Retain this mapped request/reply until its unit fence completes;
         // later units may remain queued when its timing publishes at `complete`.
         if self.deferred && destination.is_some() {
-            if let (true, Some(waves), Some(done)) = (used_shared_input, &self.waves, &self.singleton_input_done) {
-                // SAFETY: both streams and the event belong to this worker;
-                // prevent `copy_stream` from overwriting `inputs[0]` before
-                // this singleton finishes reading it on `self.stream.raw`.
-                unsafe {
-                    self.library.cuda_event_record(done.raw, self.stream.raw)?;
-                    self.library.cuda_stream_wait_event(waves.copy_stream(), done.raw)?;
-                }
-            }
+            self.release_shared_input_to_waves(used_shared_input)?;
             // SAFETY: all input copies, math and output writes precede this unit fence.
             unsafe { self.pending.record((request.request_id(), request.layer(), request.rows(), executor_id), self.stream.raw)?; }
             if self.waves.is_some() { self.timing_units.push_back(true); }
@@ -1524,16 +1558,14 @@ impl<'a> Exl3Worker<'a> {
         Ok(())
     }
 
-    /// # Safety
-    /// The transport exclusively owns a GPU-accessible send slot on this device
-    /// and retains it through the response send completion.
-    pub unsafe fn execute_mapped_request(
+    unsafe fn execute_mapped_with_staging(
         &mut self,
         request: &BackboneRequest<'_>,
         executor_id: u64,
         exchange: &mut HostExpertExchange,
         slot: CuteafdDeviceBuffer,
         hidden: Option<CuteafdDeviceBuffer>,
+        allow_stage: bool,
     ) -> Result<Option<ExpertProtocolV2DeviceResponseRef<'static>>> {
         let prefix = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
         let bytes = request.plane_bytes()?;
@@ -1547,8 +1579,39 @@ impl<'a> Exl3Worker<'a> {
             ..slot
         };
         let response = request.response_device(executor_id, output)?;
-        self.execute(request, executor_id, exchange, Some(output), hidden)?;
+        self.execute_inner(request, executor_id, exchange, Some(output), hidden, allow_stage)?;
         Ok(Some(response))
+    }
+
+    /// # Safety
+    /// The transport exclusively owns a GPU-accessible send slot on this device
+    /// and retains it through the response send completion.
+    pub unsafe fn execute_mapped_request(
+        &mut self,
+        request: &BackboneRequest<'_>,
+        executor_id: u64,
+        exchange: &mut HostExpertExchange,
+        slot: CuteafdDeviceBuffer,
+        hidden: Option<CuteafdDeviceBuffer>,
+    ) -> Result<Option<ExpertProtocolV2DeviceResponseRef<'static>>> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.execute_mapped_with_staging(request, executor_id, exchange, slot, hidden, true) }
+    }
+
+    /// # Safety
+    /// Same safety contract as [`Self::execute_mapped_request`]; bypasses wave
+    /// staging so tests can exercise the device-copy singleton path directly.
+    #[cfg(test)]
+    unsafe fn execute_mapped_singleton(
+        &mut self,
+        request: &BackboneRequest<'_>,
+        executor_id: u64,
+        exchange: &mut HostExpertExchange,
+        slot: CuteafdDeviceBuffer,
+        hidden: Option<CuteafdDeviceBuffer>,
+    ) -> Result<Option<ExpertProtocolV2DeviceResponseRef<'static>>> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.execute_mapped_with_staging(request, executor_id, exchange, slot, hidden, false) }
     }
 
     /// # Safety
