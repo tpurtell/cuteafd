@@ -197,7 +197,7 @@ def packages(recipe, source, root):
             raise ValueError(f"input_scales = \"{recipe.input_scales}\" is for fitq; {codebook} has no input scales")
         paired = recipe.refit_scales and not encode.always_refits(codebook)
         for refit in (False, True) if paired else (None,):
-            name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=bool(refit))
+            name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=bool(refit), widths=recipe.expert_widths)
             rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, refit,
                                 policy, recipe.input_scales))
     return rows
@@ -504,8 +504,6 @@ def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, d
         free = free_bytes[path] if isinstance(free_bytes, dict) else free_bytes
         if sum(owners.values()) > free:
             raise sourcing.InsufficientDisk(f"{path} cannot hold {sum(owners.values())} bytes (free {free}): {owners}")
-    spare = {row["pool"]: row["available"] - row["required"] for row in memory["pools"]}
-    in_memory = 0 < working.get("attention", 0) <= spare.pop("host RAM", 0)
     spare = {row["pool"]: row["available"] - row["required"] for row in memory["pools"]}
     in_memory = 0 < working.get("attention", 0) <= spare.pop("host RAM", 0)
     room, boundary = max(0, min(spare.values()) - UNPLANNED_BYTES), BOUNDARY_RECORDS * _record_bytes(adapter, working)

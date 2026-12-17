@@ -123,12 +123,8 @@ def test_impossible_splits_are_refused():
     for widths, book_ in (((4, 5), book(3, 4, 6)), ((4, 3), WHOLE)):
         with pytest.raises(ValueError, match="no widths"):
             Split(widths, 4.5, rows(), book_)
-    halves = book(3, 3.5, 4, 5)
-    for widths, between in (((3, 4), "3.5"), ((3, 5), "3.5, 4"), ((3.5, 5), "4")):           # 3 + 4 at 3.5 and all at 3.5
-        with pytest.raises(ValueError, match=rf"fitq has \[{between}\] bits between .* two neighbouring widths"):
-            Split(widths, sum(widths) / 2, rows(), halves)
-    for widths in ((3, 3.5), (3.5, 4), (4, 5)):
-        Split(widths, sum(widths) / 2, rows(), halves)
+    for widths in ((3, 3.5), (3, 4), (3.5, 4), (3, 5)):                      # also with a width of the codebook between them
+        Split(widths, sum(widths) / 2, rows(), book(3, 3.5, 4, 5))
     for target in (3, 4, 4.5):
         with pytest.raises(ValueError, match="does not lie between"):
             Split((3, 4), target, rows(), WHOLE)
