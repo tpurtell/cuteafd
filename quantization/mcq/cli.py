@@ -488,8 +488,8 @@ def _admit_memory(adapter, read_plan, profile, workers, device, budgets, held_ou
 
 
 def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, device, budgets, held_out):
-    """Fail closed before the probe and layer 0: the memory and the disk peak. Returns the device bytes that nobody
-    planned for."""
+    """Fail closed before the probe and layer 0: the memory and the disk peak. Returns the device bytes that
+    Hessians may wait in (``calibrate.CausalPass``'s ``mix_room``)."""
     from . import source as sourcing
     memory = _admit_memory(adapter, read_plan, profile, workers, device, budgets, held_out)
     free_bytes = (budgets or {}).get("disk_free") or {str(path): shutil.disk_usage(path).free
@@ -504,7 +504,14 @@ def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, d
         if sum(owners.values()) > free:
             raise sourcing.InsufficientDisk(f"{path} cannot hold {sum(owners.values())} bytes (free {free}): {owners}")
     journal.event("admission", memory=memory, disk=disk)
-    return min(row["available"] - row["required"] for row in memory["pools"] if row["pool"] != "host RAM")
+    return max(0, min(row["available"] - row["required"] for row in memory["pools"] if row["pool"] != "host RAM")
+               - UNPLANNED_BYTES)
+
+
+# Twice the 5.8 GiB by which real Qwen4 layers peaked above the plan (30.2 GiB allocated, 24.4 planned; one width, 4 workers,
+# 2026-12-17): the plan counts the bank, the Hessians and the weights, not what an encode needs while it runs. The other half is
+# for a larger family and for free memory in pieces.
+UNPLANNED_BYTES = 12 << 30
 
 
 def _reply_ref(root, adapter, records, dataset, commit):
