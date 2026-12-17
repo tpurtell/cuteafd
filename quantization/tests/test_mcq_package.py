@@ -89,7 +89,7 @@ def test_plan_keeps_whole_layers_per_file_and_never_mixes_stacks(snapshot):
     order = {unit: index for index, unit in enumerate(adapter.units())}
     for filename in plan.files:
         rows = sorted((entry for entry in plan.entries.values() if entry.file == filename), key=lambda e: e.offset)
-        assert rows[0].offset == len(plan.headers[filename])
+        assert rows[0].offset == len(plan.header(filename))
         assert all(a.offset + a.nbytes == b.offset for a, b in zip(rows, rows[1:]))
         assert rows[-1].offset + rows[-1].nbytes == plan.sizes[filename]
         assert [order[entry.unit] for entry in rows] == sorted(order[entry.unit] for entry in rows)

@@ -1,0 +1,272 @@
+"""Whole tiny Qwen4 MoE runs with routed experts at two widths, chosen and encoded in one pass, with the real FITQ
+encoder on the CPU. Needs the vendor overlay first on PYTHONPATH (``test_mcq_qwen4_moe.py``); skips without it."""
+import csv
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import mcq_qwen4_moe_tiny as tiny
+    from transformers.models import qwen4_moe  # noqa: F401
+except ImportError:
+    pytest.skip("the vendor overlay is not on PYTHONPATH", allow_module_level=True)
+from safetensors import safe_open
+from mcq import cli, encode, fork, journal, predict
+
+VIEWS = ("model.safetensors.index.json", "model.k8.safetensors.index.json", "model.k6.safetensors.index.json")
+
+
+class HostStream:
+    def wait_stream(self, other):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        pass
+
+
+@pytest.fixture(scope="module")
+def host():
+    """The fork's FITQ encoder on the host with a small beam; random weights on a few rows miss the held-out bars. The
+    model is 256 wide, so the experts' gate and up inputs rotate over 256. Only ``mixed`` runs the layer probe."""
+    quantize = fork.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
+    fitq = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
+    import reply_ref
+    with pytest.MonkeyPatch.context() as patch:
+        for bits, bar in encode.ERROR_BARS.items():
+            patch.setitem(encode.ERROR_BARS, bits, 3 * bar)      # the worst matrix needs 2.5
+        patch.setattr(quantize, "get_quant_stream", lambda device: HostStream())
+        patch.setattr(torch.cuda, "current_stream", lambda device=None: HostStream())
+        patch.setattr(torch.cuda, "stream", lambda stream: stream)
+        for code in set(fitq.FITQP_CODES.values()):
+            patch.setattr(code if "default_keep" in vars(code) else type(code), "default_keep", 1)
+        patch.setattr(cli, "_records", tiny.records)
+        patch.setattr(cli, "_probe", lambda *arguments: None)
+        patch.setattr(tiny, "WIDTH", 256)
+        patch.setattr(tiny, "VISION", dict(tiny.VISION, out_hidden_size=256))
+        patch.setattr(reply_ref, "producer_commit", lambda commit=None: commit or "0" * 40)
+        yield
+
+
+class Case:
+    """One run root: ``cli`` commands with the tiny model's recipe."""
+
+    def __init__(self, base, name, snapshot, *, bits=4, widths=None, target=None):
+        self.root, self.output = base / name, base / f"{name}-output"
+        (self.root / "corpus").mkdir(parents=True)
+        (self.root / "corpus/manifest.json").write_text(json.dumps(tiny.MANIFEST, sort_keys=True))
+        path = base / f"{name}.toml"
+        text = tiny.write_recipe(path, snapshot, self.output, codebooks=("fitq",)).read_text()
+        text = text.replace("expert_bits = 4", f"expert_bits = {bits}")
+        text = 'rotation = "wide"\n' + text
+        if widths is not None:
+            text = f"expert_widths = {widths}\n" + (f"expert_target = {target}\n" if target else "") + text
+        path.write_text(text)
+        self.recipe = cli.Recipe.load(path)
+
+    def run(self, workers=1, **options):
+        result = cli.run(self.recipe, self.root, device="cpu", workers=workers, budgets=tiny.glm_tiny.BUDGETS, **options)
+        (package,) = result["packages"].values()
+        return Path(package["output"])
+
+
+def tensors(package):
+    out = {}
+    for view in VIEWS:
+        for name, file in json.loads((package / view).read_text())["weight_map"].items():
+            with safe_open(str(package / file), "pt") as handle:
+                value = handle.get_tensor(name)
+            out[view, name] = value.contiguous().reshape(-1).view(torch.uint8)
+    return out
+
+
+def widths(package):
+    storage = json.loads((package / "quantize_config.json").read_text())["tensor_storage"]
+    return {name: entry["bits_per_weight"] for name, entry in storage.items() if ".mlp.experts." in name}
+
+
+def errors(package):
+    with (package / "per-module-errors.csv").open() as file:
+        return {row["module"]: float(row["hessian_weighted_relative_error"]) for row in csv.DictReader(file)
+                if ".mlp.experts." in row["module"]}
+
+
+@pytest.fixture(scope="module")
+def snapshot(host, tmp_path_factory):
+    return tiny.write_snapshot(tiny.snapshot_path(tmp_path_factory.mktemp("hub")))
+
+
+@pytest.fixture(scope="module")
+def fixed(host, snapshot, tmp_path_factory):
+    base = tmp_path_factory.mktemp("fixed")
+    return {bits: Case(base, f"k{bits}", snapshot, bits=bits).run() for bits in (3, 4)}
+
+
+MIX = [3, 4]
+PROBE = cli._probe
+
+
+@pytest.fixture(scope="module")
+def mixed(host, snapshot, tmp_path_factory):
+    case = Case(tmp_path_factory.mktemp("mixed"), "mix", snapshot, widths=MIX)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(cli, "_probe", PROBE)
+        package = case.run()
+    assert json.loads((case.root / "probe.json").read_text())["status"] == "passed"
+    return case, package
+
+
+def layer(name):
+    return int(name.split(".layers.")[1].split(".")[0])
+
+
+def test_a_mix_is_the_fixed_packages_matrices_byte_for_byte(fixed, mixed):
+    _, package = mixed
+    got, bits = tensors(package), widths(package)
+    assert package.name.endswith("-FITQp-K3P5-MC") and len(bits) == 480 and set(bits.values()) == {3, 4}
+    assert all(sum(width for name, width in bits.items() if layer(name) == index) == 3.5 * 96 for index in range(5))
+    assert all(bits[name] == bits[name.replace("gate_proj", "up_proj")] for name in bits)
+    source, checked = {width: tensors(path) for width, path in fixed.items()}, 0
+    assert {name for _, name in got} == {name for _, name in source[4]}
+    for (view, name), value in got.items():
+        module = name.rpartition(".")[0]
+        assert torch.equal(value, source[bits.get(module, 4)][view, name]), name      # the drafter's stay at expert_bits
+        checked += module in bits
+    assert checked >= 3 * 4 * 480
+    recorded = {width: errors(path) for width, path in fixed.items()}
+    assert all(value == recorded[bits.get(name, 4)][name] for name, value in errors(package).items())
+
+
+def test_a_target_sets_the_share_of_every_layer_and_widths_may_be_half_steps(host, snapshot, tmp_path):
+    case = Case(tmp_path, "share", snapshot, widths=[2.5, 3], target=2.625)
+    case.run(layers=2)
+    (package,) = cli.packages(case.recipe, SimpleNamespace(repo="org/Model"), case.root)
+    assert package.name.endswith("-FITQp-K2P625-MC")
+    for unit in ("layer-00", "layer-01"):
+        rows = json.loads((case.root / "journal/metrics" / package.name / f"{unit}.json").read_text())
+        bits = [row["bits"] for row in rows if ".mlp.experts." in row["module"]]
+        assert (bits.count(2.5), bits.count(3), len(bits)) == (72, 24, 96)
+
+
+def test_a_recipe_takes_half_unless_it_states_a_target(snapshot, tmp_path):
+    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebooks=("fitq",))
+    plain = path.read_text()
+
+    def load(text):
+        path.write_text(text + "\n" + plain)
+        return cli.Recipe.load(path)
+    for text, target, name in (("expert_widths = [3, 4]", 3.5, "K3P5"), ("expert_widths = [3, 3.5]", 3.25, "K3P25"),
+                               ("expert_widths = [3, 5]", 4, "K4"), ("expert_widths = [4, 4.5]\nexpert_target = 4.125", 4.125, "K4P125")):
+        recipe = load(text)
+        assert (type(recipe.expert_target), recipe.expert_target) == (type(target), target)
+        assert recipe.identity()["expert_target"] == target
+        assert cli.packages(recipe, SimpleNamespace(repo="org/Model"), tmp_path)[0].name == f"Model-FITQp-{name}-MC"
+    assert "expert_target" not in load("").identity()
+    for text, message in (("expert_target = 3.5", "needs expert_widths"), ("expert_widths = [4, 3]", "two widths"),
+                          ("expert_widths = [3, 3.3]", "two widths"), ("expert_widths = [3, 4]\nexpert_target = 4", "between"),
+                          ("expert_widths = [3, 4]\nexpert_target = true", "between")):
+        with pytest.raises(ValueError, match=message):
+            load(text)
+
+
+def evidence(case, unit):
+    return next(row for row in (json.loads(path.read_text()) for path in (case.root / "journal/layers").iterdir())
+                if row["unit"] == unit)["evidence"]
+
+
+def test_the_prediction_ranks_the_matrices_as_their_encodes_do(fixed, mixed):
+    predicted = {name: error for index in range(5)
+                 for name, error in evidence(mixed[0], f"layer-{index:02d}")["predicted_errors"].items()}
+    real = errors(fixed[3])
+    names = list(predicted)
+    rank = [torch.tensor([row[name] for name in names], dtype=torch.float64).argsort().argsort().double()
+            for row in (predicted, real)]
+    assert len(names) == 480 and torch.corrcoef(torch.stack(rank))[0, 1] > 0.9
+    ratio = torch.tensor([predicted[name] / real[name] for name in names])
+    assert ratio.quantile(0.9) / ratio.quantile(0.1) < 1.5
+
+
+def test_verify_reads_the_widths_back_from_the_run(mixed):
+    case, package = mixed
+    report = cli.verify(case.recipe, case.root, device="cpu")
+    assert report["status"] == "loader-pending" and report["expert_bits"] == 3.5
+    rows = next((case.root / "journal/metrics" / package.name).glob("layer-01.json"))
+    stored = rows.read_text()
+    changed = json.loads(stored)
+    row = next(row for row in changed if row["module"].endswith("down_proj") and row["bits"] == 3)
+    row["bits"] = 4
+    rows.write_text(json.dumps(changed))
+    try:
+        with pytest.raises(ValueError, match="are not 48 of 96 matrices at 4"):
+            cli.verify(case.recipe, case.root, device="cpu")
+    finally:
+        rows.write_text(stored)
+
+
+def stop_at(unit, done):
+    def group(**fields):
+        if (fields["unit"], fields["done"]) == (unit, done):
+            raise RuntimeError("stopped here")
+    return dict(hooks=dict(group=group))
+
+
+def test_a_stopped_run_resumes_to_the_same_package(mixed, host, snapshot, tmp_path, workers=2):
+    case = Case(tmp_path, "parts", snapshot, widths=MIX)
+    for unit in ("layer-00", "layer-03"):
+        with pytest.raises(RuntimeError, match="stopped here"):
+            case.run(workers=workers, **stop_at(unit, 1))
+    package = case.run(workers=workers)
+    got, want = tensors(package), tensors(mixed[1])
+    assert got.keys() == want.keys() and all(torch.equal(got[key], want[key]) for key in got)
+    files = {path.name for path in package.iterdir() if path.suffix == ".safetensors"}
+    assert all((package / name).read_bytes() == (mixed[1] / name).read_bytes() for name in files)
+    again = case.run(workers=workers)                           # complete: nothing left but the metadata
+    assert all((again / name).read_bytes() == (mixed[1] / name).read_bytes() for name in files)
+
+
+def test_other_widths_are_another_run(mixed, host, snapshot, tmp_path):
+    case = Case(tmp_path, "other", snapshot, widths=MIX)
+    with pytest.raises(RuntimeError, match="stopped here"):
+        case.run(**stop_at("layer-01", 1))
+    recipe = tmp_path / "other.toml"
+    recipe.write_text(recipe.read_text().replace("[3, 4]", "[2, 4]"))
+    case.recipe = cli.Recipe.load(recipe)
+    assert case.recipe.expert_widths == (2, 4)
+    with pytest.raises(journal.IdentityMismatch):
+        case.run()
+
+
+def room(monkeypatch, size):
+    real = cli._admit
+    monkeypatch.setattr(cli, "_admit", lambda *arguments: min(size, real(*arguments)))
+
+
+def test_hessians_that_wait_and_those_built_again_give_the_same_bytes(mixed, host, snapshot, tmp_path, monkeypatch):
+    room(monkeypatch, 5 << 20)
+    case = Case(tmp_path, "room", snapshot, widths=MIX)
+    case.run(workers=2, layers=2)
+    for unit in ("layer-00", "layer-01"):
+        got, want = evidence(case, unit), evidence(mixed[0], unit)
+        assert (want["hessians_kept"], want["hessians_rebuilt"]) == (64, 0)
+        assert 0 < got["hessians_kept"] < 64 and got["hessians_kept"] + got["hessians_rebuilt"] == 64
+        assert got["modules"] == want["modules"] and got["predicted_errors"] == want["predicted_errors"]
+
+
+def test_another_hessian_in_the_encode_stops_it(mixed, host, snapshot, tmp_path, monkeypatch):
+    room(monkeypatch, 0)
+    case, real, calls = Case(tmp_path, "changed", snapshot, widths=MIX), predict.fingerprint, []
+
+    def changed(raw):
+        calls.append(1)
+        return [value + (len(calls) == 70) for value in real(raw)]          # layer 0: 64 to choose, then the encode
+    monkeypatch.setattr(predict, "fingerprint", changed)
+    with pytest.raises(predict.HessianMismatch, match="not the one its width was chosen from"):
+        case.run()

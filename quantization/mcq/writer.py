@@ -42,7 +42,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import io
 import json
@@ -163,7 +163,11 @@ class Plan:
     """
 
     def __init__(self, adapter, codebook, *, rotation=rotating.NARROW, min_bytes=file_layout.MIN_FILE_BYTES,
-                 max_bytes=file_layout.MAX_FILE_BYTES):
+                 max_bytes=file_layout.MAX_FILE_BYTES, mix=None):
+        """``mix`` (``allocate.Split``): the decoder's routed experts take the widths ``decide`` is told, one layer at
+        a time. Until then every layer stands at its final size, so no later offset moves."""
+        self.codebook, self.mix, self.undecided = codebook, mix, set() if mix is None else set(mix.layout())
+        own = {} if mix is None else mix.layout()
         widths = tuple(dict.fromkeys(bits for unit in adapter.units() for module in adapter.modules(unit)
                                      if not module.expert for bits in module.bits))
         self.plain = not widths
@@ -223,6 +227,10 @@ class Plan:
                     raise ValueError(f"module is planned twice or its source is never read: {module.name}")
                 if self.plain and not module.expert:
                     raise ValueError(f"a plain package quantizes routed experts only: {module.name}")
+                if module.name in own:
+                    if not module.expert or module.drafter:
+                        raise ValueError(f"only a decoder layer's routed expert takes a width of its own: {module.name}")
+                    module = replace(module, bits=(own.pop(module.name),))
                 if module.drafter and unit not in drafted:
                     raise ValueError(f"a drafter expert's unit keeps no drafter source in original: {module.name}")
                 self.modules[module.name] = module
@@ -231,6 +239,8 @@ class Plan:
                     for suffix, (dtype, shape) in packed_specs(codebook, module, bits, rotation).items():
                         entries.append(Entry(kind, f"{module.name}.{suffix}", dtype, tuple(shape),
                                              _nbytes(dtype, shape), unit))
+        if own:
+            raise ValueError(f"a mix of modules outside the plan: {sorted(own)[:4]}")
         # A drafter's source tensors are kept whole in original: every one of them, once any drafter
         # expert is planned or the pass is the whole checkpoint.
         drafter = {name for name in adapter.inventory if adapter.role(name) == "drafter"}
@@ -258,17 +268,15 @@ class Plan:
         members = {filename: [] for filename in files}
         for entry in entries:
             members[home[self._stack(entry), entry.name]].append(entry)
-        self.headers, self.sizes, self.entries, self.unit_lengths = {}, {}, {}, {}
+        self.sizes, self.entries, self.unit_lengths, self._rooms = {}, {}, {}, {}
         for filename, rows in members.items():
             header, cursor = {"__metadata__": {"format": "pt"}}, 0
             for entry in rows:
                 header[entry.name] = dict(dtype=entry.dtype, shape=list(entry.shape),
                                           data_offsets=[cursor, cursor + entry.nbytes])
                 cursor += entry.nbytes
-            text = json.dumps(header, separators=(",", ":")).encode()
-            text += b" " * (-len(text) % 8)
-            self.headers[filename] = struct.pack("<Q", len(text)) + text
-            base = len(self.headers[filename])
+            base = 8 + self._room(header, cursor)
+            self._rooms[filename] = base - 8
             for entry in rows:
                 start = base + header[entry.name]["data_offsets"][0]
                 placed = Entry(entry.kind, entry.name, entry.dtype, entry.shape, entry.nbytes, entry.unit,
@@ -278,6 +286,63 @@ class Plan:
             self.sizes[filename] = base + cursor
         self.files = sorted(files)
         self.units = adapter.units()
+        self.open_files = frozenset(self.entries["shared", name].file for name in self._names(self.undecided))
+
+    def _names(self, modules):
+        return [f"{name}.{suffix}" for name in modules
+                for suffix in packed_specs(self.codebook, self.modules[name], self.modules[name].bits[0], self.rotation)]
+
+    def _room(self, header, payload):
+        """The header's length: its own, or in a file with open widths the most any choice can need."""
+        size = len(json.dumps(header, separators=(",", ":")))
+        mixed = [name for name in header if name.rpartition(".")[0] in self.undecided]
+        if mixed:
+            # A choice moves offsets, whose digits grow up to the payload's, and swaps one width's shape for the other's.
+            for name in mixed:
+                module, suffix = self.modules[name.rpartition(".")[0]], name.rpartition(".")[2]
+                longest = max(len(json.dumps(packed_specs(self.codebook, module, bits, self.rotation)[suffix][1],
+                                             separators=(",", ":"))) for bits in (self.mix.lower, self.mix.upper))
+                row = header[name]
+                size += (longest - len(json.dumps(row["shape"], separators=(",", ":")))
+                         + sum(len(str(payload)) - len(str(offset)) for offset in row["data_offsets"]))
+        return size + -size % 8
+
+    def header(self, filename):
+        """The safetensors header of one file, once every width in it is decided."""
+        rows = sorted((entry for entry in self.entries.values() if entry.file == filename),
+                      key=lambda entry: entry.offset)
+        if self.undecided and any(entry.name.rpartition(".")[0] in self.undecided for entry in rows):
+            raise ValueError(f"{filename} still has matrices without a width")
+        base, header = 8 + self._rooms[filename], {"__metadata__": {"format": "pt"}}
+        for entry in rows:
+            header[entry.name] = dict(dtype=entry.dtype, shape=list(entry.shape),
+                                      data_offsets=[entry.offset - base, entry.offset - base + entry.nbytes])
+        text = json.dumps(header, separators=(",", ":")).encode()
+        if len(text) > self._rooms[filename]:
+            raise ValueError(f"{filename} needs a longer header than was reserved")
+        return struct.pack("<Q", self._rooms[filename]) + text.ljust(self._rooms[filename])
+
+    def decide(self, widths):
+        """The final widths of one layer's routed experts (``allocate.Split.choose``), laid where they stood."""
+        if not widths.keys() <= self.undecided:
+            raise ValueError(f"widths of their own for decided or unknown modules: {sorted(widths)[:4]}")
+        names = [name for name in self.modules if name in widths]
+        old = [self.entries["shared", name] for name in self._names(names)]
+        cursor, span = old[0].offset, sum(entry.nbytes for entry in old)
+        if len({entry.file for entry in old}) != 1 or old[-1].offset + old[-1].nbytes != cursor + span:
+            raise ValueError("a layer's routed experts do not lie together in one file")
+        placed = []
+        for name in names:
+            self.modules[name] = module = replace(self.modules[name], bits=(widths[name],))
+            for suffix, (dtype, shape) in packed_specs(self.codebook, module, widths[name], self.rotation).items():
+                entry = replace(old[0], name=f"{name}.{suffix}", dtype=dtype, shape=tuple(shape),
+                                nbytes=_nbytes(dtype, shape), offset=cursor)
+                placed.append(entry)
+                cursor += entry.nbytes
+        if cursor != old[0].offset + span or {entry.name for entry in placed} != {entry.name for entry in old}:
+            raise ValueError("the chosen widths change the size of their layer")
+        self.entries.update({("shared", entry.name): entry for entry in placed})
+        self.undecided -= widths.keys()
 
     def _stack(self, entry):
         """A drafter's packed experts lie in the first compact view's stack: the stack the layout
@@ -394,6 +459,18 @@ def plain_metadata(document, codebook, *, bits, tensor_storage, retained, proven
     return {filename: (canonical(document) + "\n").encode() for filename, document in documents.items()}
 
 
+def decide_stored(plan, metrics, units):
+    """The widths of sealed ``units`` from their metric rows."""
+    from .calibrate import mixed_layer
+    for unit in units:
+        layer = mixed_layer(plan.mix, unit)
+        if layer is None:
+            continue
+        bits = {row["module"]: row["bits"] for row in json.loads((Path(metrics) / f"{unit}.json").read_text())
+                if row["module"] in plan.undecided}
+        plan.decide(plan.mix.check(layer, bits))
+
+
 class Writer:
     """The causal pass's sink, and the package's metadata once every unit has sealed."""
 
@@ -417,6 +494,8 @@ class Writer:
         self.metrics_dir = journal.root / "metrics" / self.directory
         self.metrics_dir.mkdir(parents=True, exist_ok=True)
         self._rows = {}
+        if plan.mix is not None:               # a resumed run: the widths of the units it has sealed
+            decide_stored(plan, self.metrics_dir, journal.sealed)
         # Built now, from the plan alone: an unsupported codebook or feature stops before layer 0.
         self._metadata = {**self._build_metadata(), **fitq_codes(codebook, plan.modules.values())}
 
@@ -430,7 +509,10 @@ class Writer:
             raise ValueError(f"{entry.name} belongs to {entry.unit}, not {unit}")
         file = self.journal.file(self._file(entry.file))
         if file.length == 0:
-            file.append(self.plan.headers[entry.file])
+            if entry.file in self.plan.open_files:
+                file.reserve(entry.offset)
+            else:
+                file.append(self.plan.header(entry.file))
         view = memoryview(data).cast("B")
         if file.length != entry.offset or view.nbytes != entry.nbytes:
             raise ValueError(f"{entry.name} arrived out of the planned order or size "
@@ -507,7 +589,7 @@ class Writer:
         """The plain package's index, config and storage map: no manifest, no views."""
         plan, modules = self.plan, list(self.plan.modules.values())
         widths = sorted({module.bits[0] for module in modules})
-        if len(widths) > 1:
+        if len(widths) > 1 and plan.mix is None:
             raise ValueError(f"routed experts must share one width: {widths}")
         if self.adapter.complete and not modules:
             raise ValueError("a plain package quantizes routed experts, and none are planned")
@@ -540,7 +622,7 @@ class Writer:
                            if kind == "original" and name not in sources}
         multiplier = package.CODEBOOK_MULTIPLIERS.get(name)
         expert_bits = sorted({m.bits[0] for m in modules if m.expert})
-        if len(expert_bits) > 1:
+        if len(expert_bits) > 1 and plan.mix is None:
             raise ValueError(f"routed experts must share one width: {expert_bits}")
         files, variants, shared = {}, [], None
         for view in plan.views:
@@ -616,6 +698,11 @@ class Writer:
                             for key, value in row.items()})
         return text.getvalue().encode()
 
+    def fill_headers(self):
+        """The headers that waited for the last width, once every unit is sealed. Idempotent."""
+        for filename in sorted(self.plan.open_files):
+            self.journal.file(self._file(filename)).fill(self.plan.header(filename))
+
     def finalize(self, reply_ref=None):
         """Write indexes, configs, per-module errors, assets and the discovery file last: the MC
         manifest, or a plain package's ``config.json``. Idempotent. ``reply_ref`` is the pass's
@@ -626,6 +713,9 @@ class Writer:
         committed = journal.committed()
         if {filename: committed[self._file(filename)] for filename in plan.files} != plan.sizes:
             raise ValueError("committed file lengths differ from the plan")
+        if plan.mix is not None:
+            self.fill_headers()
+            self._metadata = {**self._build_metadata(), **fitq_codes(self.codebook, plan.modules.values())}
         documents = dict(self._metadata)
         last = PLAIN_CONFIG if plan.plain else MANIFEST
         discovery = documents.pop(last)

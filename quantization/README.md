@@ -59,6 +59,14 @@ storage entry (`"rotation": {"input": R, "output": R}`) and in the shape of its 
 `mcq verify` refuses a package where one of them is missing or disagrees, and the pinned fork decodes format 2 only. It
 does not read FITQ 1.0 packages. At 6 bits the codebook writes `fitq_q4k6` (marker 1046); `fitq_t6` was the code of 1.0.
 
+`expert_widths = [3, 4]` (optional; one codebook, no `refit_scales`) writes one package whose routed experts take two
+widths. In every decoder layer, the matrices with the larger predicted error take the upper one; gate and up share a width, down
+has its own. Every layer's experts are read twice: first each Hessian gives the error its matrix would leave
+(`mcq/predict.py`), then the layer's widths are chosen (`mcq/allocate.py`) and every matrix is encoded once. The bytes
+of each matrix are those of a package with one width. `expert_target = 4.125` sets the mean of every layer, by default
+half of the matrices at each width. A target that does not give every layer a whole number of matrices is refused, with the
+nearest valid ones. The package is named by the mean (`-FITQp-K3P5-MC`), and `expert_bits` is then the width of a drafter's experts.
+
 A pilot has its own recipe file, identical except `output = ".../<run>/pilot/output"`. `output` and `source` are locations and are not part of the numeric identity (`Recipe.identity` in `mcq/cli.py`).
 
 ## Commands

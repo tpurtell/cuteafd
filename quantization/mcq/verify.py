@@ -238,7 +238,7 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
 
 def _planned_files(output, plan, reader):
     for filename in plan.files:
-        header = plan.headers[filename]
+        header = plan.header(filename)
         if (output / filename).stat().st_size != plan.sizes[filename] \
                 or _pread(reader.fd(filename), 0, len(header)) != header:
             raise ValueError(f"{filename} differs from its planned header or length")
