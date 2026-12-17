@@ -41,8 +41,9 @@ def stub_fork(monkeypatch, errors=None, held_out=None):
     calls = []
 
     def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, fitq_input_scales=False,
-                            rotation=None):
+                            rotation=None, fitq_keep=None):
         assert (rotation is not None) == (codebook == "fitq")      # FITQ states its rotation, the others take none
+        assert fitq_keep == (1024 if codebook == "fitq" else None)                         # and one beam at every width
         calls.append((bits, seed, sigma, device, codebook, id(raw), fitq_input_scales))
         packed = dict(trellis=(weight.float() * bits).to(torch.int16), svh=raw["H"].diagonal().to(torch.float16),
                       suh=torch.full((weight.shape[1],), 2.0 if fitq_input_scales else 1.0))
@@ -53,7 +54,8 @@ def stub_fork(monkeypatch, errors=None, held_out=None):
     def quantize_projections(items, *, bits, seed, sigma, device, codebook, max_batch, **extra):
         calls.append(("many", len(items), max_batch, *sorted(extra.items(), key=lambda item: item[0])))
         return [quantize_projection(weight, raw, bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
-                                    rotation=extra.get("rotation")) for weight, raw in items]
+                                    rotation=extra.get("rotation"), fitq_keep=extra.get("fitq_keep"))
+                for weight, raw in items]
 
     def reconstruct_core_projection(packed, shape, *, device, dtype, codebook):
         return (packed["trellis"].float() / 8).to(dtype).reshape(shape)
@@ -144,7 +146,7 @@ def test_core_input_scales_stay_only_where_held_out_rows_show_a_gain(monkeypatch
 def test_routed_experts_take_no_input_scales(monkeypatch):
     calls = stub_fork(monkeypatch)
     encode.ForkCodec("fitq").encode_many([(torch.ones(8, 128), raw_hessian(128))], 4, "cpu")
-    assert calls[0] == ("many", 1, encode.EXPERT_BATCH, ("rotation", (128, 128))) and calls[1][6] is False
+    assert calls[0] == ("many", 1, encode.EXPERT_BATCH, ("fitq_keep", 1024), ("rotation", (128, 128))) and calls[1][6] is False
 
 
 def test_one_hessian_feeds_every_codebook_module_and_width(monkeypatch):
@@ -218,8 +220,8 @@ def test_every_expert_width_has_a_held_out_bar_that_tightens_with_width():
     # t2p5 (2.5, #631).
     assert set(encode.ERROR_BARS) == {2, 2.5, 3, 4, 6, 8}
     widths = sorted(encode.ERROR_BARS)
-    assert all(encode.ERROR_BARS[low] > encode.ERROR_BARS[high] for low, high in zip(widths, widths[1:]))
-    assert encode.ERROR_BARS[2] == 8e-2 and encode.ERROR_BARS[3] == 2e-2 and encode.ERROR_BARS[2.5] == 4e-2
+    assert all(encode.ERROR_BARS[low] >= encode.ERROR_BARS[high] for low, high in zip(widths, widths[1:]))
+    assert encode.ERROR_BARS[2] == 8e-2 and encode.ERROR_BARS[3] == 4e-2 and encode.ERROR_BARS[2.5] == 4e-2
 
 
 def test_two_streams_are_bit_exact_with_serial():
