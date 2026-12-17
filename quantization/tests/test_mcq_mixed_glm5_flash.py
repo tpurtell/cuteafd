@@ -42,22 +42,23 @@ def snapshot(tmp_path, monkeypatch):
     return tiny.write_snapshot(tiny.snapshot_path(tmp_path / "hub"))
 
 
-def run(base, name, snapshot, **options):
+def run(base, name, snapshot, widths, **options):
     root, output = base / name, base / f"{name}-output"
     (root / "corpus").mkdir(parents=True, exist_ok=True)
     (root / "corpus/manifest.json").write_text(json.dumps(tiny.MANIFEST, sort_keys=True))
     path = tiny.write_recipe(base / f"{name}.toml", snapshot, output, codebook="fitq", rotation="wide", input_scales="signs")
     text = path.read_text()
-    path.write_text("expert_widths = [3, 4]\nexpert_target = 3.25\n" + text)
+    path.write_text(f"expert_widths = {list(widths)}\nexpert_target = 3.25\n" + text)
     recipe = cli.Recipe.load(path)
     result = cli.run(recipe, root, device="cpu", workers=2, budgets=tiny.BUDGETS, **options)
     (package,) = result["packages"].values()
     return recipe, root, Path(package["output"])
 
 
-def test_a_mixed_glm_flash_package(snapshot, tmp_path):
-    recipe, root, package = run(tmp_path, "whole", snapshot)
-    assert package.name == "glm5-flash-tiny-FITQp-K3-4M3P25-MC"
+@pytest.mark.parametrize("widths,name,higher", [((3, 4), "K3-4M3P25", 24), ((3, 3.5), "K3-3P5M3P25", 48)])
+def test_a_mixed_glm_flash_package(snapshot, tmp_path, widths, name, higher):
+    recipe, root, package = run(tmp_path, "whole", snapshot, widths)
+    assert package.name == f"glm5-flash-tiny-FITQp-{name}-MC"
     storage = json.loads((package / "quantize_config.k8.json").read_text())["tensor_storage"]
     bits = {name: entry["bits_per_weight"] for name, entry in storage.items() if ".mlp.experts." in name}
     for layer in range(3, tiny.LAYERS + 1):
@@ -66,16 +67,18 @@ def test_a_mixed_glm_flash_package(snapshot, tmp_path):
         if layer == tiny.LAYERS:
             assert set(rows.values()) == {4}                             # the drafter's stay at expert_bits
         else:
-            assert list(rows.values()).count(4) == 24 and set(rows.values()) == {3, 4}
+            assert list(rows.values()).count(widths[1]) == higher and set(rows.values()) == set(widths)
             assert all(rows[name] == rows[name.replace("gate_proj", "up_proj")] for name in rows)
-    assert cli.verify(recipe, root, device="cpu")["status"] == "loader-pending"
+    report = cli.verify(recipe, root, device="cpu")
+    assert report["status"] == "loader-pending" and ("engine_decode_check" in report) == (3.5 in widths)
+    assert {row["bits"] for row in report["golden_decode"]} == {*widths, 4, 6, 8}
 
     def kill(unit, done):
         if (unit, done) == ("layer-04", 1):
             raise RuntimeError("stopped here")
     with pytest.raises(RuntimeError, match="stopped here"):
-        run(tmp_path, "parts", snapshot, hooks=dict(group=kill))
+        run(tmp_path, "parts", snapshot, widths, hooks=dict(group=kill))
     assert json.loads((tmp_path / "parts/journal/frontier.json").read_text())["units"][-1] == "layer-03"
-    _, _, again = run(tmp_path, "parts", snapshot)
+    _, _, again = run(tmp_path, "parts", snapshot, widths)
     files = [path.name for path in package.glob("*.safetensors")]
     assert files and all((again / name).read_bytes() == (package / name).read_bytes() for name in files)
