@@ -29,7 +29,7 @@
 use super::*;
 use crate::shared::dense_trellis::{codebook, CoreHead, CoreWeights, Projection, ProjectionLayout, ProjectionScratch};
 use crate::families::qwen4::weights::SplitWeights;
-use cuteafd_ffi::{dense_trellis::{InputStep, TrellisDType}, draft_projection::ProjectionOutput,
+use cuteafd_ffi::{dense_trellis::{DispatchStep, InputStep, TrellisDType}, draft_projection::ProjectionOutput,
     native_attention::Fp8Projections, CuteafdDeviceBuffer as Buffer};
 use cuteafd_loader_qwen4::{families::qwen4::core_admission::fp8_scratch, families::qwen4::core_admission::CoreCharges, families::qwen4::core_admission::CoreStageLayout, families::qwen4::core_admission::CoreWeight};
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
@@ -171,7 +171,7 @@ impl<'a> Qwen4Engine<'a> {
             let Some(rank) = self.compact.as_ref().and_then(|c| c.ranks.get(self.state_map.layers[index].owner)) else { continue };
             let Backend::Trellis(projections) = &rank.backend else { continue };
             let class = |name: &&str| layer.trellis_projections().find(|(n, _)| n == name)
-                .filter(|(_, weights)| projections.get(&key(weights)).is_some_and(|p| p.local_rotates_first(1, false)))
+                .filter(|(_, weights)| projections.get(&key(weights)).is_some_and(|p| p.local_rotates_first(1, false, DispatchStep::Decode)))
                 .and_then(|(_, weights)| rank.ingress.get(&(weights.suh.buffer.ptr as usize)).copied());
             for group in SAME_INPUT { reused += reused_rotations(&group.iter().map(class).collect::<Vec<_>>()); }
             premix_shared += usize::from(rank.premixed.contains(&index) && self.gate_mixes(rank, layer, true, 1));
@@ -406,7 +406,8 @@ impl<'a> Qwen4Engine<'a> {
     /// Whether the shared expert's gate rotates its rows in BF16 with an input program that can also store the mix.
     fn gate_mixes(&self, rank: &Rank<'_>, layer: &Qwen4Layer<'_>, decode: bool, rows: usize) -> bool {
         let (Backend::Trellis(projections), Ok(SplitWeights::Trellis(gate))) = (&rank.backend, layer.split("shared.gate")) else { return false };
-        projections.get(&key(gate)).is_some_and(|p| (decode || !p.has_a8()) && p.local_rotates_first(rows, false) && p.has_input_mix())
+        let dispatch = if decode { DispatchStep::Decode } else { DispatchStep::Prefill };
+        projections.get(&key(gate)).is_some_and(|p| (decode || !p.has_a8()) && p.local_rotates_first(rows, false, dispatch) && p.has_input_mix())
     }
 
     fn routed_premix(&self, owner: usize, index: usize, rows: usize) -> Result<Option<crate::shared::experts::exl3::Premix>> {
@@ -464,10 +465,11 @@ impl<'a> Qwen4Engine<'a> {
         let [n, k] = weights.shape;
         let (input, output) = (self.buffer(input, rows * k * 2), self.buffer(output, rows * n * 2));
         let policy = projection.program.policy();
+        let dispatch = if w.decode { DispatchStep::Decode } else { DispatchStep::Prefill };
         // FITQ A8 prefill: chosen by phase (the prefill slot), never by row count.
         let a8 = !w.decode && projection.has_a8();
         let program = if a8 { policy.a8_input_program.as_deref() }
-            else { Some(policy.native_input.as_str()).filter(|_| projection.local_rotates_first(rows, false)) };
+            else { Some(policy.native_input.as_str()).filter(|_| projection.local_rotates_first(rows, false, dispatch)) };
         let step = rank.ingress.get(&(weights.suh.buffer.ptr as usize)).copied().zip(program);
         let reuse = step.is_some() && step == held;
         if a8 {
@@ -479,7 +481,7 @@ impl<'a> Qwen4Engine<'a> {
                 None if reuse => InputStep::Reuse,
                 None => InputStep::Rotate,
             };
-            projection.local_from(rows, input, weights, &slot.projection, input_step, output, None, self.execution_stream())?;
+            projection.local_from(rows, input, weights, &slot.projection, input_step, dispatch, output, None, self.execution_stream())?;
         }
         Ok(step)
     }

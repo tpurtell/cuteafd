@@ -9,7 +9,7 @@ use cuteafd_loader_hy4::{families::hy4_flash::weight_layout::fp8_role, families:
 use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 
-pub use shared::{Hy4NativeCore, Hy4NativeScratch};
+pub use shared::{Hy4HeadScratchSpec, Hy4NativeCore, Hy4NativeScratch};
 
 pub fn load_native_core<'a>(
     device: Device<'a>,
@@ -37,9 +37,9 @@ pub fn load_native_core<'a>(
 pub fn allocate_native_scratch<'a>(
     device: Device<'a>,
     core_layout: Option<&ProjectionScratchLayout>,
-    head_layout: Option<&ProjectionScratchLayout>,
+    head_spec: Option<&Hy4HeadScratchSpec>,
 ) -> Result<Hy4NativeScratch<'a>> {
-    Hy4NativeScratch::allocate_with(device, shared::HY4_FLASH_NATIVE_TAGS, core_layout, head_layout)
+    Hy4NativeScratch::allocate_with(device, shared::HY4_FLASH_NATIVE_TAGS, core_layout, head_spec)
 }
 
 #[allow(clippy::too_many_arguments)]

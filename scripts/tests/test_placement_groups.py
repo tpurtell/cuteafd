@@ -884,6 +884,21 @@ def test_every_program_a_dense_policy_names_is_in_the_catalog():
     with pytest.raises(ValueError, match="V4.1's dense programs differ"):
         split(names, {key: value for key, value in dense.items() if key != "v41_programs"})
 
+    # Non-V4.1 fused MUL1 dense decode programs (`mul1_programs`) obey the exact same bijection.
+    dense_mul1 = dict(
+        architectures=["glmf"],
+        row_policies=[policy],
+        mul1_programs=["mul1_decode_k6_s1_i4096_o154880_f32", "mul1_decode_k8_s1_i4096_o154880_f32"],
+    )
+    mul1_names = ["core", "input", "output", *dense_mul1["mul1_programs"]]
+    split(mul1_names, dense_mul1, dense_mul1)
+    with pytest.raises(ValueError, match="MUL1 fused dense programs differ"):
+        split(mul1_names[:-1], dense_mul1, dense_mul1)
+    with pytest.raises(ValueError, match="MUL1 fused dense programs differ"):
+        split([*mul1_names, "mul1_unstated"], dense_mul1, dense_mul1)
+    with pytest.raises(ValueError, match="MUL1 fused dense programs differ"):
+        split(mul1_names, {key: value for key, value in dense_mul1.items() if key != "mul1_programs"}, dense_mul1)
+
 
 def test_pmul_lock_is_selected_by_checkout(tmp_path, pair):
     selection, _ = pair

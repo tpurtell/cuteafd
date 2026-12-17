@@ -82,4 +82,10 @@ def dense_recipe(dense, families):
             raise ValueError(f"incomplete shared codebooks for {name}")
     # This catalog is built for SM120 alone (`normalizer.split`).
     v41 = dense.v41_program_names(families, dense.V41_ARCH)
-    return {"architectures": families, "row_policies": policies, **({"v41_programs": v41} if v41 else {})}
+    mul1 = dense.mul1_program_names(families, dense.MUL1_DECODE_ARCH)
+    return {
+        "architectures": families,
+        "row_policies": policies,
+        **({"v41_programs": v41} if v41 else {}),
+        **({"mul1_programs": mul1} if mul1 else {}),
+    }

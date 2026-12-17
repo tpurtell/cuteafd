@@ -1,12 +1,14 @@
 //! Shared native K6 resident weights and serialized-lane projection owners.
+pub mod mul1;
+
 use crate::shared::memory::device::{Allocation, Device};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category};
 use cuteafd_loader_io::{LoadedTensor, formats::dense_trellis::LoadedDenseTrellis, formats::dense_trellis::TrellisSide, formats::exl3_storage::{core_width, exl3_module, tile_bytes, trellis_bytes, Exl3Codebook}};
 use cuteafd_loader_placement::{placement::Demand, formats::trellis_core::{ProjectionScratchLayout, ROTATED_ALIGN}};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::Programs, Bf16F32Add, F32Bf16Narrow,
-    dense_trellis::{DenseTrellisBuffers, DenseTrellisDispatch, DenseTrellisPolicy, InputStep,
-        TrellisDType, GroupedWorkspace, GROUPS}};
+    dense_trellis::{DenseTrellisBuffers, DenseTrellisDispatch, DenseTrellisPolicy, DispatchStep,
+        InputStep, TrellisDType, GroupedWorkspace, GROUPS}};
 use std::{collections::BTreeMap, ffi::c_void};
 use crate::shared::memory::Tag;
 use cuteafd_core::memory_layout::ArenaTag;
@@ -854,18 +856,29 @@ impl<'a> Projection<'a> {
     }
     /// Whether a chain launch can also store the routed experts' mix ([`InputStep::RotateAndMix`]).
     pub fn has_input_mix(&self)->bool { self.program.has_input_mix() }
-    /// Whether [`Self::local_from`] at `rows` has an input step of its own, which leaves the rotated rows in the scratch
-    /// for [`InputStep::Reuse`]. `live`: for a launch with a step header.
-    pub fn local_rotates_first(&self,rows:usize,live:bool)->bool { self.program.local_rotates_first(rows,live) }
+    /// Whether [`Self::local_from`] at `rows` and `dispatch` has an input step of its own, which
+    /// leaves the rotated rows in the scratch for [`InputStep::Reuse`]. `live`: for a launch with a
+    /// step header.
+    pub fn local_rotates_first(&self,rows:usize,live:bool,dispatch:DispatchStep)->bool {
+        self.program.local_rotates_first(rows,live,dispatch)
+    }
     pub fn local(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         output:Buffer,stream:*mut c_void)->Result<()> {
-        self.local_from(rows,input,weights,scratch,InputStep::Rotate,output,None,stream)
+        self.local_from(rows,input,weights,scratch,InputStep::Rotate,DispatchStep::Decode,output,None,stream)
     }
-    /// [`Self::local_live`] with its input step chosen by the caller. For [`InputStep::Reuse`], the preceding launch on this
-    /// scratch rotated the same `input` with the same signs, width and program, and nothing has written the scratch since.
+    /// Prefill-phase form of [`Self::local`]: keeps `<=128`-row prefill tails on the prefill/unfused
+    /// chain instead of colliding with fused decode.
+    pub fn local_prefill(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
+        output:Buffer,stream:*mut c_void)->Result<()> {
+        self.local_from(rows,input,weights,scratch,InputStep::Rotate,DispatchStep::Prefill,output,None,stream)
+    }
+    /// [`Self::local_live`] with its input step and decode-vs-prefill phase chosen explicitly by the
+    /// caller. For [`InputStep::Reuse`], the preceding launch on this scratch rotated the same `input`
+    /// with the same signs, width and program, and nothing has written the scratch since.
     #[allow(clippy::too_many_arguments)]
     pub fn local_from(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
-        step:InputStep,output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
+        step:InputStep,dispatch:DispatchStep,output:Buffer,
+        step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
         ensure!(rows>0 && rows<=scratch.rows,"K6 scratch live-row ceiling");
         let policy=self.program.policy();
         let side=match weights.side {cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output=>1,
@@ -875,7 +888,7 @@ impl<'a> Projection<'a> {
             && codebook(weights)==policy.codebook && weights.width()==policy.bits && weights.rotation==policy.rotation,
             "trellis projection and resident weight geometry/width/codebook differ");
         let b=scratch.buffers(input,weights);
-        self.program.local_from(rows,b,step,output,step_header,stream)?;Ok(())
+        self.program.local_from(rows,b,step,dispatch,output,step_header,stream)?;Ok(())
     }
     /// [`Self::core_into_live`] into the scratch accumulator, which it returns.
     pub fn core_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
@@ -909,7 +922,7 @@ impl<'a> Projection<'a> {
     }
     pub fn local_live(&self,rows:usize,input:Buffer,weights:&CoreWeights<'_>,scratch:&ProjectionScratch<'_>,
         output:Buffer,step_header:Option<cuteafd_ffi::DecodeStepHeaderDeviceRef>,stream:*mut c_void)->Result<()> {
-        self.local_from(rows,input,weights,scratch,InputStep::Rotate,output,step_header,stream)
+        self.local_from(rows,input,weights,scratch,InputStep::Rotate,DispatchStep::Decode,output,step_header,stream)
     }
     /// Rank-local core + `H128/svh` egress for an input-split projection whose
     /// caller sums each rank's BF16 partial through a later FFN exchange.
@@ -974,19 +987,71 @@ pub fn input_classes<'w, 'a: 'w>(library: &cuteafd_ffi::NativeLibrary,
     Ok(of)
 }
 
+enum CoreHeadBackend<'a> {
+    Legacy {
+        projection: Projection<'a>,
+        scratch: ProjectionScratch<'a>,
+    },
+    Mul1Fused {
+        program: mul1::Mul1FusedDecode<'a>,
+        scratch: mul1::Mul1DecodeScratch<'a>,
+    },
+}
+
 /// Target and drafter use independent scratch even though they share the head weights.
 pub struct CoreHead<'a> {
-    projection: Projection<'a>, scratch: ProjectionScratch<'a>, device: Device<'a>,
-    stream: *mut c_void, rows: usize,
+    backend: CoreHeadBackend<'a>,
+    device: Device<'a>,
+    stream: *mut c_void,
+    rows: usize,
 }
 impl<'a> CoreHead<'a> {
-    pub fn allocation_scratch(&self) -> &ProjectionScratch<'a> { &self.scratch }
+    pub fn allocation_scratch(&self) -> Option<&ProjectionScratch<'a>> {
+        match &self.backend {
+            CoreHeadBackend::Legacy { scratch, .. } => Some(scratch),
+            CoreHeadBackend::Mul1Fused { .. } => None,
+        }
+    }
+
+    pub fn mul1_scratch(&self) -> Option<&mul1::Mul1DecodeScratch<'a>> {
+        match &self.backend {
+            CoreHeadBackend::Mul1Fused { scratch, .. } => Some(scratch),
+            CoreHeadBackend::Legacy { .. } => None,
+        }
+    }
 
     pub fn new(programs: &'a Programs<'a>, weights: &CoreWeights<'a>, rows: usize,
         device: Device<'a>, stream: *mut c_void,
         admitted: &cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout, tag: Tag) -> Result<Self> {
         ensure!(weights.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output,
             "GLM K6 head must be whole on rank 0");
+        if admitted.is_mul1_fused() {
+            ensure!(
+                weights.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
+                    && weights.rotation == 128,
+                "fused MUL1 head admission requires MUL1 codebook with rotation 128"
+            );
+            let matrix = cuteafd_loader_placement::formats::mul1_routes::Mul1DenseMatrix {
+                k: weights.shape[1],
+                n: weights.shape[0],
+                bits: weights.width(),
+                side: 1,
+                output: cuteafd_ffi::mul1_dense::Mul1Output::F32,
+            };
+            let expected = matrix.fused_decode_head_layout(rows)?;
+            ensure!(
+                admitted.rows == expected.rows && admitted.extents == expected.extents,
+                "fused MUL1 head scratch differs from admission"
+            );
+            let program = device.run(|| mul1::Mul1FusedDecode::load(programs, matrix))?;
+            let scratch = mul1::Mul1DecodeScratch::allocate(device, matrix, rows, tag)?;
+            return Ok(Self {
+                backend: CoreHeadBackend::Mul1Fused { program, scratch },
+                device,
+                stream,
+                rows,
+            });
+        }
         let projection = device.run(|| {
             let policy = DenseTrellisPolicy::from_package_rotated(programs, weights.shape[1], weights.shape[0], 1,
                 weights.width(), codebook(weights), weights.rotation)?;
@@ -996,13 +1061,20 @@ impl<'a> CoreHead<'a> {
         ensure!(admitted.rows == layout.rows && admitted.extents == layout.extents,
             "GLM K6 head scratch differs from admission");
         let scratch = layout.allocate(device, tag)?;
-        Ok(Self { projection, scratch, device, stream, rows })
+        Ok(Self { backend: CoreHeadBackend::Legacy { projection, scratch }, device, stream, rows })
     }
 
     pub fn launch(&self, weights: &CoreWeights<'_>, input: Buffer, output: Buffer,
         rows: usize, stream: *mut c_void) -> Result<()> {
         head_launch(self.rows, self.stream, rows, stream, || {
-            self.device.run(|| self.projection.local(rows, input, weights, &self.scratch, output, stream))
+            self.device.run(|| match &self.backend {
+                CoreHeadBackend::Legacy { projection, scratch } => {
+                    projection.local(rows, input, weights, scratch, output, stream)
+                }
+                CoreHeadBackend::Mul1Fused { program, scratch } => {
+                    program.launch(rows, input, weights, scratch, output, stream)
+                }
+            })
         })
     }
 
@@ -1313,14 +1385,45 @@ mod upload_tests {
                 assert_eq!(got, expect, "side={side} out={out_dtype} fused={with_fused} rows={rows}");
                 // Rows rotated by an equal input step: the chain without `I`; refused wherever the chain does not run.
                 let chain = side == 1 && expect == "ICO";
-                assert_eq!(projection.local_rotates_first(rows, false), chain, "side={side} fused={with_fused} rows={rows}");
+                assert_eq!(projection.local_rotates_first(rows, false, DispatchStep::Decode), chain,
+                    "side={side} fused={with_fused} rows={rows}");
                 if side == 1 {
                     let before = fixture.events()?.len();
                     let dst = if dtype == TrellisDType::F32 { out_f32.buffer } else { out_bf16.buffer };
-                    let shared = projection.local_from(rows, clear(input.buffer), &weights, &scratch, InputStep::Reuse, clear(dst), None, std::ptr::null_mut());
+                    let shared = projection.local_from(rows, clear(input.buffer), &weights, &scratch,
+                        InputStep::Reuse, DispatchStep::Decode, clear(dst), None, std::ptr::null_mut());
                     let got: String = fixture.events()?[before..].chars().filter(|c| matches!(c, 'I'|'C'|'O'|'F')).collect();
-                    assert_eq!((shared.is_ok(), got.as_str()), (chain, if chain { "CO" } else { "" }), "fused={with_fused} rows={rows}");
+                    assert_eq!((shared.is_ok(), got.as_str()), (chain, if chain { "CO" } else { "" }),
+                        "decode reuse fused={with_fused} rows={rows}");
+
+                    // Prefill tails (including <=128 rows) must NEVER dispatch fused decode (#912 / #3279 [I-9]):
+                    // local_rotates_first is always true and local_from(..., Prefill) always runs the 3-program chain.
+                    assert!(projection.local_rotates_first(rows, false, DispatchStep::Prefill),
+                        "prefill always rotates first: fused={with_fused} rows={rows}");
+                    let before = fixture.events()?.len();
+                    projection.local_from(rows, clear(input.buffer), &weights, &scratch,
+                        InputStep::Rotate, DispatchStep::Prefill, clear(dst), None, std::ptr::null_mut())?;
+                    let got_prefill: String = fixture.events()?[before..].chars().filter(|c| matches!(c, 'I'|'C'|'O'|'F')).collect();
+                    assert_eq!(got_prefill, "ICO", "prefill must skip fused decode: fused={with_fused} rows={rows}");
+
+                    let before = fixture.events()?.len();
+                    projection.local_from(rows, clear(input.buffer), &weights, &scratch,
+                        InputStep::Reuse, DispatchStep::Prefill, clear(dst), None, std::ptr::null_mut())?;
+                    let got_prefill_reuse: String = fixture.events()?[before..].chars().filter(|c| matches!(c, 'I'|'C'|'O'|'F')).collect();
+                    assert_eq!(got_prefill_reuse, "CO", "prefill reuse must run CO: fused={with_fused} rows={rows}");
                 }
+            }
+            if side == 1 {
+                // Passing a decode step_header with DispatchStep::Prefill must fail closed without launching anything.
+                let header_alloc = Allocation::new(device, 16, crate::shared::memory::TEST)?;
+                let header = cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(clear(header_alloc.buffer))?;
+                let dst = if dtype == TrellisDType::F32 { out_f32.buffer } else { out_bf16.buffer };
+                let before = fixture.events()?.len();
+                let err = projection.local_from(8, clear(input.buffer), &weights, &scratch,
+                    InputStep::Rotate, DispatchStep::Prefill, clear(dst), Some(header), std::ptr::null_mut()).unwrap_err();
+                assert!(format!("{err:#}").contains("Decode dispatch step"), "{err:#}");
+                let launched: String = fixture.events()?[before..].chars().filter(|c| matches!(c, 'I'|'C'|'O'|'F')).collect();
+                assert!(launched.is_empty(), "Prefill + step_header must not enqueue any kernel: {launched}");
             }
             (weights.payload.buffer.flags, weights.suh.buffer.flags, weights.svh.buffer.flags) = saved_flags;
         }

@@ -48,6 +48,7 @@ fn run_with_library(library: &NativeLibrary, args: &ProgramsCheckArgs) -> Result
         cuteafd_family_deepseek_v41::families::deepseek_v41::v41_core_matrix::validate_loaded_v41_programs(
             &manifest, &programs, sms,
         )?;
+        cuteafd_ffi::mul1_dense::validate_loaded_mul1_programs(&manifest, &programs, sms)?;
     }
     let programs = library.programs()?.with_manifest_for_sms(&args.manifest, CARD_SM_COUNTS[0])?;
     let names: BTreeSet<&str> = programs.names().collect();
@@ -143,6 +144,7 @@ pub(crate) fn validate_packed_inventories(manifest: &serde_json::Value) -> Resul
     cuteafd_family_deepseek_v4::families::deepseek_v4::engine::validate_manifest_packing_inventory(manifest)?;
     cuteafd_family_qwen3_5::families::qwen3_5::engine::DenseEngine::validate_manifest_packing_inventory(manifest)?;
     cuteafd_family_deepseek_v41::families::deepseek_v41::v41_core_matrix::validate_manifest_v41_programs(manifest)?;
+    cuteafd_ffi::mul1_dense::validate_manifest_mul1_programs(manifest)?;
     Ok(())
 }
 
@@ -688,6 +690,84 @@ mod tests {
         fixture.register_programs(&library, &stale_dso_entries)?;
         let err = format!("{:#}", run_with_library(&library, &valid_args).unwrap_err());
         assert!(err.contains(core_full) && err.contains("int32 scalars"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn mul1_programs_abi_check_validates_all_12_heads_and_rejects_unlisted_or_drifted() -> Result<()> {
+        use cuteafd_ffi::mul1_dense::{
+            fused_decode_policy, mul1_decode_full_name, mul1_decode_stem, Mul1Output,
+            FUSED_DECODE_ABI_VERSION, FUSED_DECODE_POINTERS, FUSED_DECODE_ROWS,
+            FUSED_DECODE_SCALARS,
+        };
+        let dir = tempfile::tempdir()?;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_device_identity(&library, 0, 12, 0, "")?;
+
+        let heads = [
+            (4096usize, 154880usize),
+            (2048, 248320),
+            (3072, 120832),
+            (3072, 60416),
+            (6144, 120832),
+            (6144, 60416),
+        ];
+        let mut stems = Vec::new();
+        let mut entries = Vec::new();
+        for &(k, n) in &heads {
+            for bits in [6usize, 8] {
+                let pol = fused_decode_policy(k, n, bits, 1, Mul1Output::F32).unwrap();
+                stems.push(mul1_decode_stem(k, n, bits, 1, Mul1Output::F32));
+                entries.push(serde_json::json!({
+                    "name": mul1_decode_full_name(k, n, bits, 1, Mul1Output::F32),
+                    "capacity_rows": FUSED_DECODE_ROWS,
+                    "geometry": {
+                        "abi_version": FUSED_DECODE_ABI_VERSION, "v41_mul1_fused": true,
+                        "input_features": k, "output_features": n, "bits": bits, "codebook": "mul1",
+                        "sharded_side": 1, "output_dtype": "f32", "max_rows": FUSED_DECODE_ROWS,
+                        "exact_row_cap": FUSED_DECODE_ROWS, "splits": pol.splits,
+                        "k_granularity": pol.k_granularity, "pre_rot_thresh": pol.pre_rot_thresh,
+                        "par_red_thresh": pol.par_red_thresh, "mma_mode": pol.mma_mode,
+                        "x_rot_dtype": pol.x_rot_dtype(), "counters_zero_on_create": true,
+                    },
+                    "pointers": FUSED_DECODE_POINTERS.iter().map(|p| serde_json::json!({"name": p})).collect::<Vec<_>>(),
+                    "scalars": FUSED_DECODE_SCALARS.iter().map(|s| serde_json::json!({"name": s, "type": "int32"})).collect::<Vec<_>>(),
+                    "scratch_bytes_at_capacity": {
+                        "x_rot": pol.x_rot_bytes(FUSED_DECODE_ROWS, k),
+                        "partial": pol.partial_bytes(FUSED_DECODE_ROWS, n),
+                        "counters": pol.counter_bytes(FUSED_DECODE_ROWS, n),
+                    },
+                }));
+            }
+        }
+        assert_eq!(stems.len(), 12);
+        let manifest = serde_json::json!({
+            "families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": [], "mul1_programs": stems}},
+            "programs": entries,
+        });
+        fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
+        let path = dir.path().join("mul1_heads.json");
+        std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+        let args = ProgramsCheckArgs {
+            native_lib: dir.path().join("unused.so"),
+            manifest: path,
+            exlr8_role: None,
+            exlr8_family: None,
+            pmul_role: None,
+        };
+        // Validates Kimi packing_inventory + Kimi DecodeBuckets + validate_loaded_mul1_programs across 170/188 SM.
+        run_with_library(&library, &args)?;
+
+        // Unlisting an entry from mul1_programs while leaving it in programs fails closed.
+        let mut unlisted = manifest.clone();
+        unlisted["families"]["dense_trellis_k6"]["mul1_programs"].as_array_mut().unwrap().remove(0);
+        assert!(validate_packed_inventories(&unlisted).is_err());
+
+        // Drifting mma_mode fails closed.
+        let mut drifted = manifest.clone();
+        drifted["programs"][0]["geometry"]["mma_mode"] = serde_json::json!("f16_f16_k128");
+        assert!(validate_packed_inventories(&drifted).is_err());
         Ok(())
     }
 

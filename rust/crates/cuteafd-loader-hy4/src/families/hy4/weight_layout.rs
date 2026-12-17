@@ -177,11 +177,28 @@ impl CoordinatorWeights {
         Ok(combined)
     }
 
-    pub fn native_head_scratch(
+    pub fn native_head_scratch_with_mul1(
         &self,
         head_rows: usize,
+        fused_mul1: bool,
     ) -> Result<Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout>> {
         if let Some(layout) = self.core.get(HEAD_STEM) {
+            if fused_mul1
+                && layout.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output
+                && layout.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
+                && layout.rotation == 128
+            {
+                return Ok(Some(
+                    cuteafd_loader_placement::formats::mul1_routes::Mul1DenseMatrix {
+                        k: layout.shape[1],
+                        n: layout.shape[0],
+                        bits: layout.width(),
+                        side: 1,
+                        output: cuteafd_ffi::mul1_dense::Mul1Output::F32,
+                    }
+                    .fused_decode_head_layout(head_rows)?,
+                ));
+            }
             return Ok(Some(cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout::for_weight(
                 layout, head_rows,
             )?));
@@ -193,6 +210,13 @@ impl CoordinatorWeights {
             }));
         }
         Ok(None)
+    }
+
+    pub fn native_head_scratch(
+        &self,
+        head_rows: usize,
+    ) -> Result<Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout>> {
+        self.native_head_scratch_with_mul1(head_rows, false)
     }
 
     pub fn trellis_scratch(

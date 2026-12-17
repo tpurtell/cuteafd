@@ -518,7 +518,7 @@ impl<'a> SharedScratch<'a> {
         attn_scratch_bytes: usize,
         context_split: bool,
         native_layout: Option<&ProjectionScratchLayout>,
-        native_head_layout: Option<&ProjectionScratchLayout>,
+        native_head_layout: Option<&super::native::Hy4HeadScratchSpec>,
     ) -> Result<Self> {
         let layout = SharedScratchLayout::new_with_context(
             cfg,
@@ -810,7 +810,7 @@ fn launch_rank_lm_head(
             .as_ref()
             .and_then(|n| n.head_scratch.as_ref())
             .context("Hy4 native lm_head missing scratch")?;
-        return native_head.launch(count, StepPhase::Decode, x_buf, out_buf, head_scratch, r.stream.raw);
+        return native_head.launch_head(count, x_buf, out_buf, head_scratch, r.stream.raw);
     }
     let head = r.weights.head.as_ref().context("missing VocabularyHead")?;
     let lm_head_w = r.weights.weight("lm_head")?;
@@ -2400,7 +2400,7 @@ impl<'a> Hy4Engine<'a> {
                 decode_rows,
             )?);
             let native_layout = weights.native.scratch_layout(max_rows)?;
-            let native_head_layout = weights.native.head_scratch_layout(head_rows)?;
+            let native_head_layout = weights.native.head_scratch_spec(head_rows)?;
             let shared = SharedScratch::new(
                 device,
                 &cfg,

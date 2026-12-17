@@ -6,7 +6,9 @@
 //! directly by views inside the rank's packed `DeviceWeightArena`.
 use super::StepPhase;
 use crate::shared::dense_trellis::{
-    codebook, CoreWeightLayout, CoreWeights, Projection, ProjectionLayout, ProjectionScratch,
+    codebook,
+    mul1::{Mul1DecodeScratch, Mul1FusedDecode},
+    CoreWeightLayout, CoreWeights, Projection, ProjectionLayout, ProjectionScratch,
 };
 use crate::shared::experts::rtx::dense::DenseLoad;
 use crate::shared::fp8_linear::Fp8Scales;
@@ -17,13 +19,15 @@ use crate::shared::memory::Tag;
 use crate::shared::native_attention::{attention_records, AttentionRecord};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_ffi::dense_trellis::{TrellisDType, TrellisRoute};
+use cuteafd_ffi::dense_trellis::{DispatchStep, InputStep, TrellisDType, TrellisRoute};
 use cuteafd_ffi::draft_projection::ProjectionOutput;
+use cuteafd_ffi::mul1_dense::{programs_has_mul1_decode, Mul1Output};
 use cuteafd_ffi::native_attention::Fp8Projections;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, DecodeStepHeaderDeviceRef, NativeLibrary};
 use cuteafd_loader_hy4::families::hy4_common::HEAD_STEM;
-use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+use cuteafd_loader_placement::formats::mul1_routes::Mul1DenseMatrix;
 use cuteafd_loader_placement::{formats::native_attention::Fp8Role, formats::native_attention::NativeLayout};
 use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreSplit, formats::trellis_core::CoreWeightLayout as SharedCoreWeightLayout, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
@@ -68,6 +72,11 @@ pub enum Hy4NativeLinear<'a> {
         weights: CoreWeights<'a>,
         projection: Projection<'a>,
     },
+    /// SM120 ABI v16 fused MUL1 dense decode for `lm_head` (`bf16_f32`, F32 logits).
+    Mul1Fused {
+        weights: CoreWeights<'a>,
+        program: Mul1FusedDecode<'a>,
+    },
     Fp8 {
         payload: Allocation<'a>,
         scales: Allocation<'a>,
@@ -81,14 +90,14 @@ pub enum Hy4NativeLinear<'a> {
 impl<'a> Hy4NativeLinear<'a> {
     pub fn shape(&self) -> [usize; 2] {
         match self {
-            Self::Trellis { weights, .. } => weights.shape,
+            Self::Trellis { weights, .. } | Self::Mul1Fused { weights, .. } => weights.shape,
             Self::Fp8 { layout, .. } => layout.shape,
         }
     }
 
     pub fn side(&self) -> TrellisSide {
         match self {
-            Self::Trellis { weights, .. } => weights.side,
+            Self::Trellis { weights, .. } | Self::Mul1Fused { weights, .. } => weights.side,
             Self::Fp8 { layout, .. } => {
                 if layout.ranks > 1 && layout.split == CoreSplit::Input {
                     TrellisSide::Input
@@ -102,9 +111,11 @@ impl<'a> Hy4NativeLinear<'a> {
     /// Resident device ranges in read order for decode-exchange L2 prefetch.
     pub fn ranges(&self) -> Vec<crate::shared::l2_prefetch::Range> {
         match self {
-            Self::Trellis { weights, .. } => [weights.suh.buffer, weights.payload.buffer, weights.svh.buffer]
-                .map(|b| (b.ptr.cast_const(), b.bytes))
-                .to_vec(),
+            Self::Trellis { weights, .. } | Self::Mul1Fused { weights, .. } => {
+                [weights.suh.buffer, weights.payload.buffer, weights.svh.buffer]
+                    .map(|b| (b.ptr.cast_const(), b.bytes))
+                    .to_vec()
+            }
             Self::Fp8 { payload, scales, .. } => [payload.buffer, scales.buffer]
                 .map(|b| (b.ptr.cast_const(), b.bytes))
                 .to_vec(),
@@ -161,9 +172,36 @@ impl<'a> Hy4NativeLinear<'a> {
             self.side() == TrellisSide::Output,
             "K-split Hy4 native projection requires partial + TP2 reduction + egress"
         );
+        let dispatch = match phase {
+            StepPhase::Decode => DispatchStep::Decode,
+            StepPhase::Prefill => DispatchStep::Prefill,
+        };
         match self {
-            Self::Trellis { weights, projection } => projection.local(rows, input, weights, scratch, output, stream),
+            Self::Trellis { weights, projection } => {
+                projection.local_from(rows, input, weights, scratch, InputStep::Rotate, dispatch, output, None, stream)
+            }
+            Self::Mul1Fused { .. } => bail!("Hy4 fused MUL1 lm_head must launch via launch_head"),
             Self::Fp8 { .. } => self.fp8_launch(rows, phase, input, output, scratch, stream),
+        }
+    }
+
+    /// Launch the rank's `lm_head` over its typed head scratch (legacy trellis/FP8 or SM120 fused MUL1).
+    pub fn launch_head(
+        &self,
+        rows: usize,
+        input: Buffer,
+        output: Buffer,
+        scratch: &Hy4HeadScratch<'_>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        match (self, scratch) {
+            (Self::Mul1Fused { weights, program }, Hy4HeadScratch::Mul1(mul1)) => {
+                program.launch(rows, input, weights, mul1, output, stream)
+            }
+            (Self::Trellis { .. } | Self::Fp8 { .. }, Hy4HeadScratch::Legacy(legacy)) => {
+                self.launch(rows, StepPhase::Decode, input, output, legacy, stream)
+            }
+            _ => bail!("Hy4 native lm_head binding and head_scratch variant mismatch"),
         }
     }
 
@@ -185,6 +223,7 @@ impl<'a> Hy4NativeLinear<'a> {
             Self::Trellis { weights, projection } => {
                 projection.core_into(rows, input, weights, scratch, output_f32, stream)
             }
+            Self::Mul1Fused { .. } => bail!("Hy4 fused MUL1 lm_head is side-1 only"),
             Self::Fp8 { .. } => self.fp8_launch(rows, phase, input, output_f32, scratch, stream),
         }
     }
@@ -202,6 +241,7 @@ impl<'a> Hy4NativeLinear<'a> {
                 projection.program.output(rows, sum_f32, weights.svh.buffer, output_bf16, stream)?;
                 Ok(())
             }
+            Self::Mul1Fused { .. } => bail!("Hy4 fused MUL1 lm_head has fused egress"),
             Self::Fp8 { library, .. } => {
                 // SAFETY: caller orders TP2 reduction before narrowing disjoint admitted buffers.
                 unsafe { library.cuda_f32_to_bf16_async(sum_f32, output_bf16, rows * self.shape()[0], stream) }
@@ -215,7 +255,7 @@ impl<'a> Hy4NativeLinear<'a> {
                 StepPhase::Decode => decode_projection.as_ref().unwrap_or(projection),
                 StepPhase::Prefill => projection,
             }),
-            Self::Trellis { .. } => None,
+            Self::Trellis { .. } | Self::Mul1Fused { .. } => None,
         }
     }
 
@@ -264,6 +304,7 @@ impl<'a> Hy4NativeLinear<'a> {
             Self::Trellis { weights, projection } => {
                 projection.local_live(rows, input, weights, scratch, output, Some(header), stream)
             }
+            Self::Mul1Fused { .. } => bail!("Hy4 fused MUL1 lm_head runs outside bucketed target sections"),
             Self::Fp8 { .. } => self.fp8_launch_live(rows, input, output, scratch, header, stream),
         }
     }
@@ -289,6 +330,7 @@ impl<'a> Hy4NativeLinear<'a> {
             Self::Trellis { weights, projection } => {
                 projection.core_into_live(rows, input, weights, scratch, output_f32, Some(header), stream)
             }
+            Self::Mul1Fused { .. } => bail!("Hy4 fused MUL1 lm_head is side-1 only"),
             Self::Fp8 { .. } => self.fp8_launch_live(rows, input, output_f32, scratch, header, stream),
         }
     }
@@ -312,6 +354,7 @@ impl<'a> Hy4NativeLinear<'a> {
                 projection.program.output_live(rows, sum_f32, weights.svh.buffer, output_bf16, Some(header), stream)?;
                 Ok(())
             }
+            Self::Mul1Fused { .. } => bail!("Hy4 fused MUL1 lm_head has fused egress"),
             Self::Fp8 { .. } => {
                 ensure!(
                     sum_f32.bytes >= rows * self.shape()[0] * 4 && output_bf16.bytes >= rows * self.shape()[0] * 2,
@@ -336,6 +379,7 @@ impl<'a> Hy4NativeLinear<'a> {
             Self::Trellis { weights, projection } => ProjectionScratchLayout::new_with_fused(
                 weights.shape[1], weights.shape[0], rows, projection.program.has_fused(),
             ),
+            Self::Mul1Fused { program, .. } => program.matrix().fused_decode_head_layout(rows),
             Self::Fp8 { .. } => Ok(ProjectionScratchLayout {
                 rows,
                 extents: BTreeMap::from([("fp8", 256)]),
@@ -386,6 +430,7 @@ impl<'a> Hy4NativeCore<'a> {
                     missing.extend(projection.bind_live(programs, route, buckets, route == TrellisRoute::Core)
                         .into_iter().map(|name| format!("{name} ({stem})")));
                 }
+                Hy4NativeLinear::Mul1Fused { .. } => {}
                 Hy4NativeLinear::Fp8 { projection, decode_projection, .. } => {
                     let active = decode_projection.as_mut().unwrap_or(projection);
                     missing.extend(active.bind_live(programs).into_iter().map(|name| format!("{name} ({stem})")));
@@ -441,6 +486,31 @@ impl<'a> Hy4NativeCore<'a> {
                 TrellisDType::Bf16
             };
             let proj_rows = if stem == HEAD_STEM { rows.min(64) } else { rows };
+            if stem == HEAD_STEM
+                && side == 1
+                && core_layout.codebook == Exl3Codebook::Mul1
+                && core_layout.rotation == 128
+                && programs_has_mul1_decode(
+                    programs,
+                    core_layout.shape[1],
+                    core_layout.shape[0],
+                    core_layout.width(),
+                    1,
+                    Mul1Output::F32,
+                )?
+                .is_some()
+            {
+                let matrix = Mul1DenseMatrix {
+                    k: core_layout.shape[1],
+                    n: core_layout.shape[0],
+                    bits: core_layout.width(),
+                    side: 1,
+                    output: Mul1Output::F32,
+                };
+                let program = device.run(|| Mul1FusedDecode::load(programs, matrix))?;
+                linears.insert(stem.clone(), Hy4NativeLinear::Mul1Fused { weights, program });
+                continue;
+            }
             let projection = device.run(|| {
                 Projection::load_geometry_bits(
                     programs,
@@ -549,10 +619,21 @@ impl<'a> Hy4NativeCore<'a> {
             .transpose()
     }
 
+    pub fn head_scratch_spec(&self, head_rows: usize) -> Result<Option<Hy4HeadScratchSpec>> {
+        match self.linears.get(HEAD_STEM) {
+            None => Ok(None),
+            Some(Hy4NativeLinear::Mul1Fused { program, .. }) => Ok(Some(Hy4HeadScratchSpec::Mul1 {
+                matrix: program.matrix(),
+                rows: head_rows,
+            })),
+            Some(other) => Ok(Some(Hy4HeadScratchSpec::Legacy(other.scratch_layout(head_rows)?))),
+        }
+    }
+
     pub fn inventory(&self, inventory: &mut Inventory<'_>, rank: usize) -> Result<()> {
         for (stem, linear) in &self.linears {
             match linear {
-                Hy4NativeLinear::Trellis { weights, .. } => {
+                Hy4NativeLinear::Trellis { weights, .. } | Hy4NativeLinear::Mul1Fused { weights, .. } => {
                     weights.payload.inventory(inventory, &format!("rank{rank}.{stem}.trellis"))?;
                     weights.suh.inventory(inventory, &format!("rank{rank}.{stem}.suh"))?;
                     weights.svh.inventory(inventory, &format!("rank{rank}.{stem}.svh"))?;
@@ -567,11 +648,27 @@ impl<'a> Hy4NativeCore<'a> {
     }
 }
 
+/// Typed allocation spec for a rank's `lm_head` scratch (legacy packed trellis/FP8 or SM120 fused MUL1).
+#[derive(Debug, Clone)]
+pub enum Hy4HeadScratchSpec {
+    Legacy(ProjectionScratchLayout),
+    Mul1 {
+        matrix: Mul1DenseMatrix,
+        rows: usize,
+    },
+}
+
+/// Allocated per-rank `lm_head` scratch matching [`Hy4HeadScratchSpec`].
+pub enum Hy4HeadScratch<'a> {
+    Legacy(ProjectionScratch<'a>),
+    Mul1(Mul1DecodeScratch<'a>),
+}
+
 /// Per-rank serialized scratch shared by all compact-core native projections (and tiled `lm_head`).
 pub struct Hy4NativeScratch<'a> {
     pub tags: Hy4NativeTags,
     pub scratch: Option<ProjectionScratch<'a>>,
-    pub head_scratch: Option<ProjectionScratch<'a>>,
+    pub head_scratch: Option<Hy4HeadScratch<'a>>,
 }
 
 impl<'a> Hy4NativeScratch<'a> {
@@ -579,7 +676,7 @@ impl<'a> Hy4NativeScratch<'a> {
         device: Device<'a>,
         tags: Hy4NativeTags,
         core_layout: Option<&ProjectionScratchLayout>,
-        head_layout: Option<&ProjectionScratchLayout>,
+        head_spec: Option<&Hy4HeadScratchSpec>,
     ) -> Result<Self> {
         let alloc = |layout: &ProjectionScratchLayout, tag: &'static str| -> Result<ProjectionScratch<'a>> {
             let owned = ProjectionLayout {
@@ -588,10 +685,20 @@ impl<'a> Hy4NativeScratch<'a> {
             };
             owned.allocate_packed(device, Tag::workspace(tag))
         };
+        let head_scratch = head_spec
+            .map(|spec| -> Result<Hy4HeadScratch<'a>> {
+                match spec {
+                    Hy4HeadScratchSpec::Legacy(layout) => Ok(Hy4HeadScratch::Legacy(alloc(layout, tags.head_scratch)?)),
+                    Hy4HeadScratchSpec::Mul1 { matrix, rows } => Ok(Hy4HeadScratch::Mul1(
+                        Mul1DecodeScratch::allocate(device, *matrix, *rows, Tag::workspace(tags.head_scratch))?,
+                    )),
+                }
+            })
+            .transpose()?;
         Ok(Self {
             tags,
             scratch: core_layout.map(|l| alloc(l, tags.core_scratch)).transpose()?,
-            head_scratch: head_layout.map(|l| alloc(l, tags.head_scratch)).transpose()?,
+            head_scratch,
         })
     }
 
@@ -600,8 +707,14 @@ impl<'a> Hy4NativeScratch<'a> {
         if let Some(scratch) = &self.scratch {
             scratch.allocation_receipts(inventory, &format!("{family}.target.{gpu}.native_scratch"))?;
         }
-        if let Some(head_scratch) = &self.head_scratch {
-            head_scratch.allocation_receipts(inventory, &format!("{family}.target.{gpu}.native_head_scratch"))?;
+        match &self.head_scratch {
+            Some(Hy4HeadScratch::Legacy(head_scratch)) => {
+                head_scratch.allocation_receipts(inventory, &format!("{family}.target.{gpu}.native_head_scratch"))?;
+            }
+            Some(Hy4HeadScratch::Mul1(head_scratch)) => {
+                head_scratch.inventory(inventory, &format!("{family}.target.{gpu}.native_head_scratch"))?;
+            }
+            None => {}
         }
         Ok(())
     }
@@ -671,7 +784,7 @@ pub fn dequant_kv_b_trellis_absorbed_with(
     );
     let submitted = device.run(|| {
         device.library.copy_h2d(eye.buffer, &eye_bytes)?;
-        projection.local(local_k, eye.buffer, &weights, scratch.scratch.as_ref().unwrap(), out.buffer, stream.raw)?;
+        projection.local_prefill(local_k, eye.buffer, &weights, scratch.scratch.as_ref().unwrap(), out.buffer, stream.raw)?;
         // SAFETY: W^T is produced on this stream; the disjoint UK/UV views
         // exhaust the validated destination and the stream drains before return.
         unsafe {

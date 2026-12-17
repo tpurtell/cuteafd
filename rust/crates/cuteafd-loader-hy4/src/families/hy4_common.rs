@@ -21,6 +21,59 @@ pub const HEAD_WEIGHT: &str = "lm_head.weight";
 pub const SPARSE_ATTENTION: &str = "deepseek_sparse_attention";
 pub const PAGE_ROWS: usize = 64;
 
+/// Whether the installed `PROGRAMS.json` manifest (if supplied) exports SM120 fused MUL1 decode
+/// programs (`families.dense_trellis_k6.mul1_programs`) for every coordinator rank's MUL1 `lm_head`.
+///
+/// - Returns `Ok(false)` when `manifest_path` is `None` (no-manifest offline estimation), when no
+///   rank carries a MUL1 `lm_head` (`rotation == 128`, `side == Output`), or when the manifest omits
+///   the LM head stem (SM121 / pre-Stage-2 manifest).
+/// - Fails closed (`Err`) if the manifest cannot be read/parsed, if any rank's MUL1 `lm_head` stem
+///   fails ABI v16 validation (malformed or undeclared entry), or if ranks disagree on availability.
+pub fn manifest_supports_mul1_head<'a>(
+    manifest_path: Option<&std::path::Path>,
+    heads: impl IntoIterator<Item = &'a CoreWeightLayout>,
+) -> Result<bool> {
+    let mul1_heads: Vec<&CoreWeightLayout> = heads
+        .into_iter()
+        .filter(|w| {
+            w.stem == HEAD_STEM
+                && w.side == TrellisSide::Output
+                && w.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
+                && w.rotation == 128
+        })
+        .collect();
+    if mul1_heads.is_empty() {
+        return Ok(false);
+    }
+    let Some(path) = manifest_path else {
+        return Ok(false);
+    };
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", path.display()))?;
+    let mut found_any = false;
+    let mut missing_any = false;
+    for head in mul1_heads {
+        match cuteafd_ffi::mul1_dense::manifest_has_mul1_decode(
+            &manifest,
+            head.shape[1],
+            head.shape[0],
+            head.width(),
+            1,
+            cuteafd_ffi::mul1_dense::Mul1Output::F32,
+        )? {
+            Some(_) => found_any = true,
+            None => missing_any = true,
+        }
+    }
+    ensure!(
+        !(found_any && missing_any),
+        "Hy4 manifest exports fused MUL1 lm_head for only a subset of coordinator ranks"
+    );
+    Ok(found_any)
+}
+
 /// Routed-expert storage representation detected from checkpoint headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Hy4ExpertStorage {
@@ -651,5 +704,82 @@ mod bucket_census_tests {
                 assert_eq!(super::live_twins_proof(Some(&path), geometry), Ok(()), "{geometry}");
             }
         }
+    }
+
+    #[test]
+    fn manifest_supports_mul1_head_checks_sm120_abi_and_fails_closed_on_drift() -> anyhow::Result<()> {
+        use super::*;
+        use cuteafd_ffi::mul1_dense::{
+            fused_decode_policy, mul1_decode_full_name, mul1_decode_stem, Mul1Output,
+            FUSED_DECODE_ABI_VERSION, FUSED_DECODE_POINTERS, FUSED_DECODE_ROWS,
+            FUSED_DECODE_SCALARS,
+        };
+        use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir()?;
+        let head = |k: usize, n: usize, bits: usize, ranks: usize| -> Result<CoreWeightLayout> {
+            CoreWeightLayout::new(
+                &CoreProjection {
+                    stem: HEAD_STEM.to_owned(),
+                    bits,
+                    codebook: Exl3Codebook::Mul1,
+                    shape: [n, k],
+                    stored_outputs: n,
+                    split: CoreSplit::Output,
+                    source_bytes: 0,
+                    rotation: 128,
+                },
+                TrellisSide::Output,
+                0,
+                ranks,
+            )
+        };
+        let h_tp1 = head(3072, 120_832, 6, 1)?;
+        let h_tp2 = head(3072, 120_832, 6, 2)?;
+        assert!(!manifest_supports_mul1_head(None, [&h_tp1])?);
+
+        let legacy_path = dir.path().join("legacy.json");
+        std::fs::write(&legacy_path, serde_json::to_vec(&json!({"families": {"dense_trellis_k6": {}}, "programs": []}))?)?;
+        assert!(!manifest_supports_mul1_head(Some(&legacy_path), [&h_tp1])?);
+
+        let mut stems = Vec::new();
+        let mut progs = Vec::new();
+        for (k, n) in [(3072usize, 120_832usize), (3072, 60_416)] {
+            let pol = fused_decode_policy(k, n, 6, 1, Mul1Output::F32).unwrap();
+            stems.push(mul1_decode_stem(k, n, 6, 1, Mul1Output::F32));
+            progs.push(json!({
+                "name": mul1_decode_full_name(k, n, 6, 1, Mul1Output::F32),
+                "capacity_rows": FUSED_DECODE_ROWS,
+                "geometry": {
+                    "abi_version": FUSED_DECODE_ABI_VERSION, "v41_mul1_fused": true,
+                    "input_features": k, "output_features": n, "bits": 6, "codebook": "mul1",
+                    "sharded_side": 1, "output_dtype": "f32", "max_rows": FUSED_DECODE_ROWS,
+                    "exact_row_cap": FUSED_DECODE_ROWS, "splits": pol.splits,
+                    "k_granularity": pol.k_granularity, "pre_rot_thresh": pol.pre_rot_thresh,
+                    "par_red_thresh": pol.par_red_thresh, "mma_mode": pol.mma_mode,
+                    "x_rot_dtype": pol.x_rot_dtype(), "counters_zero_on_create": true,
+                },
+                "pointers": FUSED_DECODE_POINTERS.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": FUSED_DECODE_SCALARS.iter().map(|s| json!({"name": s, "type": "int32"})).collect::<Vec<_>>(),
+                "scratch_bytes_at_capacity": {
+                    "x_rot": pol.x_rot_bytes(FUSED_DECODE_ROWS, k),
+                    "partial": pol.partial_bytes(FUSED_DECODE_ROWS, n),
+                    "counters": pol.counter_bytes(FUSED_DECODE_ROWS, n),
+                },
+            }));
+        }
+        let ok_manifest = json!({"families": {"dense_trellis_k6": {"mul1_programs": stems}}, "programs": progs});
+        let ok_path = dir.path().join("sm120.json");
+        std::fs::write(&ok_path, serde_json::to_vec(&ok_manifest)?)?;
+        assert!(manifest_supports_mul1_head(Some(&ok_path), [&h_tp1])?);
+        assert!(manifest_supports_mul1_head(Some(&ok_path), [&h_tp2, &h_tp2])?);
+
+        let mut bad = ok_manifest.clone();
+        bad["programs"][0]["geometry"]["abi_version"] = json!(15);
+        let bad_path = dir.path().join("bad.json");
+        std::fs::write(&bad_path, serde_json::to_vec(&bad)?)?;
+        assert!(manifest_supports_mul1_head(Some(&bad_path), [&h_tp1]).is_err());
+        Ok(())
     }
 }

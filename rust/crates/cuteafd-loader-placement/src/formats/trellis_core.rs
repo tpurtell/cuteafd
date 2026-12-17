@@ -160,6 +160,11 @@ pub struct ProjectionStorageLayout {
 /// 64 KiB page. Their owner carries this much slack, since a device allocation is only 256-byte aligned.
 pub const ROTATED_ALIGN: usize = 64 << 10;
 
+/// Physical owner name for a fused MUL1 dense decode scratch backing (`x_rot` + `partial`, 64 KiB-aligned).
+pub const MUL1_SCRATCH_OWNER: &str = "mul1_scratch";
+/// Physical owner name for a fused MUL1 dense decode fixed backing (zero-initialized `counters`).
+pub const MUL1_FIXED_OWNER: &str = "mul1_fixed";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectionScratchLayout {
     pub extents: BTreeMap<&'static str, usize>,
@@ -224,6 +229,32 @@ impl ProjectionScratchLayout {
         Ok(layout)
     }
 
+    /// Physical scratch owners for an SM120 fused MUL1 dense decode projection (`ABI v16`):
+    /// - `mul1_scratch`: exact `aligned_64k_raw_bytes(scratch_logical)` physical bytes for `x_rot` + `partial`.
+    /// - `mul1_fixed`: exact non-aliased zero-initialized `counters` bytes.
+    pub fn for_mul1_fused(scratch_raw_bytes: usize, fixed_bytes: usize, rows: usize) -> Result<Self> {
+        ensure!(
+            (1..=4096).contains(&rows) && scratch_raw_bytes > 0 && fixed_bytes > 0,
+            "fused MUL1 decode scratch geometry"
+        );
+        let layout = Self {
+            extents: BTreeMap::from([
+                (MUL1_SCRATCH_OWNER, scratch_raw_bytes),
+                (MUL1_FIXED_OWNER, fixed_bytes),
+            ]),
+            rows,
+        };
+        layout.bytes()?;
+        Ok(layout)
+    }
+
+    /// Whether this layout charges the two-owner SM120 fused MUL1 dense decode scratch.
+    pub fn is_mul1_fused(&self) -> bool {
+        self.extents.len() == 2
+            && self.extents.contains_key(MUL1_SCRATCH_OWNER)
+            && self.extents.contains_key(MUL1_FIXED_OWNER)
+    }
+
     /// Scratch layout for a resident weight layout, charging `"fused"` only when
     /// its width and geometry run the fused K8 decode route.
     pub fn for_weight(weight: &CoreWeightLayout, rows: usize) -> Result<Self> {
@@ -261,6 +292,10 @@ impl ProjectionScratchLayout {
     }
     pub fn merge(&mut self, other: &Self) -> Result<()> {
         ensure!(self.rows == other.rows, "dense trellis scratch row capacities differ");
+        ensure!(
+            self.is_mul1_fused() == other.is_mul1_fused(),
+            "cannot merge fused MUL1 decode scratch with legacy dense trellis scratch"
+        );
         for (&name, &bytes) in &other.extents {
             self.extents.entry(name).and_modify(|v| *v = (*v).max(bytes)).or_insert(bytes);
         }
@@ -281,7 +316,10 @@ impl ProjectionScratchLayout {
             let static_chain = owners.len() == 4 && ["rotated", "table", "scales", "static accumulator"]
                 .iter().all(|name| owners.get(name).is_some_and(|bytes| *bytes > 0))
                 && owners.get("table") == Some(&8);
-            ensure!((static_chain || (owners.len() == 1 && owners.get("fp8").is_some_and(|bytes| *bytes == 256)))
+            let mul1_fused = owners.len() == 2
+                && owners.get(MUL1_SCRATCH_OWNER).is_some_and(|bytes| *bytes > 0)
+                && owners.get(MUL1_FIXED_OWNER).is_some_and(|bytes| *bytes > 0);
+            ensure!((static_chain || mul1_fused || (owners.len() == 1 && owners.get("fp8").is_some_and(|bytes| *bytes == 256)))
                 && (1..=4096).contains(&self.rows), "dense trellis native partial absent");
             return Ok(ProjectionStorageLayout { owners, route_offsets: BTreeMap::new() });
         }

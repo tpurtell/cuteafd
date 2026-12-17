@@ -412,7 +412,7 @@ impl<'a> CoreHead<'a> {
         }))
     }
     pub fn allocation_scratch(&self) -> Option<&ProjectionScratch<'a>> {
-        match self { Self::Trellis(head) => Some(head.allocation_scratch()),Self::Fp8 {..} => None }
+        match self { Self::Trellis(head) => head.allocation_scratch(), Self::Fp8 {..} => None }
     }
     pub fn fp8_scratch(&self) -> Option<Buffer> {
         match self { Self::Fp8 { scratch,..} => Some(scratch.buffer),_=>None }

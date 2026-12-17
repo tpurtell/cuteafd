@@ -556,6 +556,78 @@ def v41_mul1_decode_programs(families=("v41",), *, arch=None):
     return result
 
 
+# SM120 adaptive fused MUL1 dense decode programs for non-V4.1 families (ABI v16, #912):
+# Stage 2 exports strictly the LM heads (glmf, qwen4moe, hy4f, hy4; K6 + K8; side=1; f32;
+# mma_mode="bf16_f32", max_rows=128). Exported only on SM120 when the pinned SparkInfer tree
+# provides `b12x.integration.cuteafd.v41_mul1_decode`. Leaves SM121, untouched families, and
+# every existing MCG/FITQ/Kimi-grouped/transforms/FITQ-A8/V4.1 program definition unchanged.
+MUL1_DECODE_ARCH = 120
+MUL1_DECODE_MAX_ROWS = 128
+MUL1_LM_HEAD_FAMILIES = ("glmf", "qwen4moe", "hy4f", "hy4")
+
+
+def mul1_decode_stem(k, n, bits, side, dtype):
+    return f"mul1_decode_k{bits}_s{side}_i{k}_o{n}_{dtype}"
+
+
+def _mul1_lm_head_specs(families):
+    """Exact SM120 Stage 2 LM-head shapes (K6 + K8, side=1, f32) for selected families."""
+    seen, specs = set(), []
+    for family in families:
+        if family not in MUL1_LM_HEAD_FAMILIES:
+            continue
+        for item in FAMILY_SHAPES[family]:
+            name, k, n, side = item[:4]
+            if not (name.endswith("_lm_head") or name.endswith("_lm_head_tp2")):
+                continue
+            dtype = output_dtype(k, n, side)
+            if dtype != "f32" or side != 1:
+                raise ValueError(f"unexpected MUL1 LM-head geometry for {name}: {(k, n, side, dtype)}")
+            for bits in (6, 8):
+                key = (k, n, bits, side, dtype)
+                if key not in seen:
+                    seen.add(key)
+                    specs.append(key)
+    return tuple(specs)
+
+
+def mul1_program_names(families, arch):
+    """The stems `families.dense_trellis_k6.mul1_programs` states (SM120 only)."""
+    if arch != MUL1_DECODE_ARCH or not _v41_mul1_decode():
+        return []
+    return [mul1_decode_stem(*spec) for spec in _mul1_lm_head_specs(families)]
+
+
+def mul1_decode_programs(families=(), *, arch=None):
+    """SM120 adaptive fused MUL1 dense decode programs for non-V4.1 LM heads (ABI v16).
+
+    Uses `mma_mode="bf16_f32"` (matching `v41_head`) to prevent FP16 range saturation on
+    F32 vocabulary logits with zero weight-bandwidth penalty on memory-bound heads.
+    """
+    if arch != MUL1_DECODE_ARCH or not _v41_mul1_decode():
+        return []
+    specs = _mul1_lm_head_specs(families)
+    if not specs:
+        return []
+    from b12x.integration.cuteafd.v41_mul1_decode import compile_v41_mul1_fused_aot
+
+    result = []
+    for k, n, bits, side, dtype in specs:
+        stem = mul1_decode_stem(k, n, bits, side, dtype)
+        params = dict(
+            input_features=k,
+            output_features=n,
+            bits=bits,
+            sharded_side=side,
+            output_dtype=dtype,
+            max_rows=MUL1_DECODE_MAX_ROWS,
+            mma_mode="bf16_f32",
+        )
+        result.append((stem, "mul1_decode", params,
+                       partial(compile_v41_mul1_fused_aot, **params)))
+    return result
+
+
 # FITQ A8 (INT8 IMMA) prefill (#491): every FITQ core projection except the LM head gets one fused
 # H128 + A8 program. A8 scratch offsets are fixed by the compiled row capacity. Wide matrices that read
 # the same rows (all but `WIDE_ALONE`) take rows one input program rotated and quantized for all of them (#872).
@@ -718,6 +790,10 @@ def programs(*, families=("kimik3",), input_dtype="f16", arch=None):
                 result.append(item)
                 seen_names.add(item[0])
     for item in v41_mul1_decode_programs(families, arch=arch):
+        if item[0] not in seen_names:
+            result.append(item)
+            seen_names.add(item[0])
+    for item in mul1_decode_programs(families, arch=arch):
         if item[0] not in seen_names:
             result.append(item)
             seen_names.add(item[0])

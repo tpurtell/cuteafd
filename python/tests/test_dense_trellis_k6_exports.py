@@ -1248,3 +1248,164 @@ def test_v41_mul1_decode_sm120_exports_exact_shapes_and_leaves_sm121_and_other_f
         "v41_mul1_decode_k4_s1_i15360_o5120_bf16",
         "v41_mul1_decode_k3_s1_i15360_o5120_bf16",
     } <= exact_names
+
+
+def test_stage2_mul1_lm_heads_sm120_exact_inventory_and_zero_collateral_churn(monkeypatch):
+    """#912 Stage 2 exports strictly the 12 SM120 LM-head fused MUL1 decode programs
+    (glmf, qwen4moe, hy4f TP1/TP2, hy4 TP1/TP2; K6 & K8; side=1; f32; mma_mode=bf16_f32),
+    leaving SM121, untouched families, and all existing MCG/FITQ/grouped/A8/V4.1 programs untouched."""
+    caps_on = capability_stub(
+        supports_v41_mul1_decode=True,
+        supports_dense_fitq=True,
+        supports_dense_fitq_q4k6=True,
+        supports_fused_fitq=True,
+        supports_wide_rotation=True,
+        supports_fitq_a8=True,
+        supports_v41_core=True,
+    )
+    caps_off = capability_stub(
+        supports_v41_mul1_decode=False,
+        supports_dense_fitq=True,
+        supports_dense_fitq_q4k6=True,
+        supports_fused_fitq=True,
+        supports_wide_rotation=True,
+        supports_fitq_a8=True,
+        supports_v41_core=True,
+    )
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    fake_lin = ModuleType("b12x.integration.cuteafd.trellis_linear")
+    for fn in (
+        "compile_trellis_linear_aot",
+        "compile_trellis_linear_fused_aot",
+        "compile_trellis_linear_static_aot",
+        "compile_trellis_input_a8_aot",
+        "compile_trellis_linear_a8_prequant_aot",
+        "compile_trellis_linear_h128_a8_aot",
+    ):
+        setattr(fake_lin, fn, lambda **params: params)
+    monkeypatch.setitem(sys.modules, fake_lin.__name__, fake_lin)
+    fake_xf = ModuleType("b12x.integration.cuteafd.trellis_transform")
+    fake_xf.compile_trellis_input_aot = lambda **params: params
+    fake_xf.compile_trellis_output_aot = lambda **params: params
+    monkeypatch.setitem(sys.modules, fake_xf.__name__, fake_xf)
+    fake_fused = ModuleType("b12x.integration.cuteafd.v41_mul1_decode")
+    fake_fused.compile_v41_mul1_fused_aot = lambda **params: ("mul1_fused", params)
+    monkeypatch.setitem(sys.modules, fake_fused.__name__, fake_fused)
+
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps_off)
+    mod_off = runpy.run_path(str(EXPORTER))
+    mod_off["row_policies"].__globals__["_sparkinfer_capabilities_module"] = lambda: caps_off
+
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps_on)
+    mod_on = runpy.run_path(str(EXPORTER))
+    mod_on["row_policies"].__globals__["_sparkinfer_capabilities_module"] = lambda: caps_on
+
+    all_families = tuple(mod_on["FAMILY_SHAPES"])
+    untouched_families = tuple(f for f in all_families if f not in ("glmf", "qwen4moe", "hy4f", "hy4"))
+
+    # SM121, arch=None, capability off, and untouched families emit 0 mul1_programs.
+    assert mod_off["mul1_program_names"](all_families, arch=120) == []
+    assert mod_on["mul1_program_names"](all_families, arch=121) == []
+    assert mod_on["mul1_program_names"](all_families, arch=None) == []
+    assert mod_on["mul1_program_names"](untouched_families, arch=120) == []
+    assert mod_on["mul1_decode_programs"](all_families, arch=121) == []
+
+    # Exact 12 SM120 LM-head stems across glmf, qwen4moe, hy4f (TP1+TP2), hy4 (TP1+TP2).
+    expected_stems = [
+        "mul1_decode_k6_s1_i4096_o154880_f32",
+        "mul1_decode_k8_s1_i4096_o154880_f32",
+        "mul1_decode_k6_s1_i2048_o248320_f32",
+        "mul1_decode_k8_s1_i2048_o248320_f32",
+        "mul1_decode_k6_s1_i3072_o120832_f32",
+        "mul1_decode_k8_s1_i3072_o120832_f32",
+        "mul1_decode_k6_s1_i3072_o60416_f32",
+        "mul1_decode_k8_s1_i3072_o60416_f32",
+        "mul1_decode_k6_s1_i6144_o120832_f32",
+        "mul1_decode_k8_s1_i6144_o120832_f32",
+        "mul1_decode_k6_s1_i6144_o60416_f32",
+        "mul1_decode_k8_s1_i6144_o60416_f32",
+    ]
+    got_stems = mod_on["mul1_program_names"](("glmf", "qwen4moe", "hy4f", "hy4"), arch=120)
+    assert got_stems == expected_stems
+    assert mod_on["mul1_program_names"](all_families, arch=120) == sorted(expected_stems, key=lambda s: expected_stems.index(s)) or set(mod_on["mul1_program_names"](all_families, arch=120)) == set(expected_stems)
+    assert len(mod_on["mul1_program_names"](all_families, arch=120)) == 12
+
+    # Full union build preserves every pre-existing MCG/FITQ/grouped/A8/V4.1 program at identical indices & params.
+    base_all = mod_off["programs"](families=all_families, input_dtype="bf16", arch=120)
+    sm120_all = mod_on["programs"](families=all_families, input_dtype="bf16", arch=120)
+    assert [p[:3] for p in sm120_all[:len(base_all)]] == [p[:3] for p in base_all]
+    assert mod_on["row_policies"](all_families) == mod_off["row_policies"](all_families)
+    assert mod_on["static_row_policies"](all_families) == mod_off["static_row_policies"](all_families)
+
+    # After base_all come the 25 V4.1 fused decode programs, then strictly the 12 LM-head mul1 programs.
+    tail = sm120_all[len(base_all):]
+    v41_tail = [p for p in tail if p[0].startswith("v41_")]
+    mul1_tail = [p for p in tail if p[0].startswith("mul1_")]
+    assert len(v41_tail) == 25
+    assert len(mul1_tail) == 12
+    assert len(tail) == 37
+    assert [p[0] for p in mul1_tail] == mod_on["mul1_program_names"](all_families, arch=120)
+    for stem, op, params, make in mul1_tail:
+        assert op == "mul1_decode"
+        assert params["sharded_side"] == 1
+        assert params["output_dtype"] == "f32"
+        assert params["bits"] in (6, 8)
+        assert params["max_rows"] == 128
+        assert params["mma_mode"] == "bf16_f32"
+        assert "live_rows" not in params and not stem.endswith("_live")
+        assert make() == ("mul1_fused", params)
+        assert len(f"dense_trellis_k6_{stem}".encode("utf-8")) < 128
+
+    # Cross-check SparkInfer's pure-Python scratch formula against Rust `mul1_dense.rs` for all 12 heads
+    # (extracted via AST so this runs in CPU-only environments without `cutlass`).
+    mul1_rs = (ROOT / "rust/crates/cuteafd-ffi/src/shared/mul1_dense.rs").read_text(encoding="utf-8")
+    rust_abi = int(re.search(r"pub const FUSED_DECODE_ABI_VERSION:\s*u64\s*=\s*(\d+);", mul1_rs).group(1))
+    rust_cap = int(re.search(r"pub const FUSED_DECODE_ROWS:\s*usize\s*=\s*(\d+);", mul1_rs).group(1))
+    assert rust_abi == 16 and rust_cap == 128 == mod_on["MUL1_DECODE_MAX_ROWS"]
+    sparkinfer = Path(os.environ.get("CUTEAFD_SPARKINFER_SOURCE_DIR", ROOT / "third_party/sparkinfer"))
+    fused_src = sparkinfer / "b12x/integration/cuteafd/v41_mul1_decode.py"
+    kernel_src = sparkinfer / "b12x/gemm/trellis_linear/_v41_mul1_fused.py"
+    if fused_src.is_file() and kernel_src.is_file():
+        fused_tree = ast.parse(fused_src.read_text(encoding="utf-8"))
+        consts = {}
+        for node in fused_tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                try:
+                    consts[node.targets[0].id] = ast.literal_eval(node.value)
+                except (ValueError, TypeError):
+                    pass
+        assert consts["ABI_VERSION"] == rust_abi
+        assert consts["V41_MUL1_DECODE_MAX_ROWS"] == rust_cap
+        kernel_tree = ast.parse(kernel_src.read_text(encoding="utf-8"))
+        helpers_ns = {}
+        want_fns = {
+            "default_v41_splits",
+            "default_pre_rot_thresh",
+            "default_par_red_thresh",
+            "v41_fused_partial_floats",
+            "v41_fused_counter_ints",
+            "v41_fused_xrot_elems",
+        }
+        want_consts = {"_COUNTER_STRIDE_INTS"}
+        extracted = ast.Module(
+            body=[
+                n for n in kernel_tree.body
+                if (isinstance(n, ast.FunctionDef) and n.name in want_fns)
+                or (isinstance(n, ast.Assign) and len(n.targets) == 1
+                    and isinstance(n.targets[0], ast.Name) and n.targets[0].id in want_consts)
+            ],
+            type_ignores=[],
+        )
+        exec(compile(extracted, str(kernel_src), "exec"), helpers_ns)
+        for _, _, params, _ in mul1_tail:
+            k, n, b = params["input_features"], params["output_features"], params["bits"]
+            splits = helpers_ns["default_v41_splits"](k, n, b, 1)
+            prt = helpers_ns["default_pre_rot_thresh"](n)
+            rth = helpers_ns["default_par_red_thresh"](n, splits)
+            assert (splits, prt, rth) == (1, 2, 64)
+            assert helpers_ns["v41_fused_xrot_elems"](128, k, prt) * 2 == 128 * k * 2
+            assert helpers_ns["v41_fused_partial_floats"](128, n, splits, 8, 8) * 4 == 4
+            assert helpers_ns["v41_fused_counter_ints"](n, splits, 8, 8, 1) * 4 == 4
+

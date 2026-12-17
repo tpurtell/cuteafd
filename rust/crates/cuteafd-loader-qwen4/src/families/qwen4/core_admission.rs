@@ -204,9 +204,24 @@ impl CoreCharges {
         let mut programs = BTreeSet::new();
         let mut fused = BTreeSet::new();
         let mut a8 = BTreeMap::new();
+        let mut mul1_fused_head = false;
         for (weight, is_head) in bodies.iter().flatten().map(|w| (w, false)).chain(head.iter().map(|w| (w, true))) {
             let book = weight.codebook.native_name(weight.bits);
             let [n, k] = weight.shape;
+            if is_head && weight.codebook == Exl3Codebook::Mul1 && weight.rotation == 128 {
+                if let Some(full) = cuteafd_ffi::mul1_dense::manifest_has_mul1_decode(
+                    manifest,
+                    k,
+                    n,
+                    weight.width(),
+                    1,
+                    cuteafd_ffi::mul1_dense::Mul1Output::F32,
+                )? {
+                    programs.insert(full);
+                    mul1_fused_head = true;
+                    continue;
+                }
+            }
             let resolved = cuteafd_ffi::dense_trellis::validate_package_rotated(manifest, k, n, 1,
                 weight.width(), book, weight.rotation, if is_head { head_rows } else { body_rows },
                 if is_head { cuteafd_ffi::dense_trellis::TrellisDType::F32 }
@@ -245,10 +260,24 @@ impl CoreCharges {
             }
             result.context("Qwen4 MoE compact rank without projections")
         };
-        // The head's exact core at its capacity (FITQ splits every row at K > 1024).
+        // The head's exact core at its capacity (FITQ splits every row at K > 1024);
+        // SM120 MUL1 heads run fused ABI v16 decode over compact 64 KiB-aligned scratch.
         let head_scratch = |rows: usize| head.as_ref()
-            .map(|h| ProjectionScratchLayout::for_exact_core(h.shape[1], h.shape[0], rows, has_fused(h, true),
-                h.codebook.native_name(h.bits), h.width()))
+            .map(|h| {
+                if mul1_fused_head {
+                    cuteafd_loader_placement::formats::mul1_routes::Mul1DenseMatrix {
+                        k: h.shape[1],
+                        n: h.shape[0],
+                        bits: h.width(),
+                        side: 1,
+                        output: cuteafd_ffi::mul1_dense::Mul1Output::F32,
+                    }
+                    .fused_decode_head_layout(rows)
+                } else {
+                    ProjectionScratchLayout::for_exact_core(h.shape[1], h.shape[0], rows, has_fused(h, true),
+                        h.codebook.native_name(h.bits), h.width())
+                }
+            })
             .transpose();
         let ranks = bodies.into_iter().enumerate().map(|(rank, body)| -> Result<CoreRankLayout> {
             Ok(CoreRankLayout {
@@ -371,5 +400,154 @@ mod tests {
         assert!(names.contains(&"qwen4moe_gdn_projected_m64".to_owned())
             && names.contains(&"qwen4moe_gdn_projected_m4096".to_owned()) && names.len() == 6);
         assert!(stage_program_names(128).contains(&"qwen4moe_gdn_projected_m128".to_owned()));
+    }
+
+    #[test]
+    fn mul1_lm_head_uses_fused_decode_and_realizes_exact_vram_savings() -> Result<()> {
+        use cuteafd_ffi::mul1_dense::{
+            fused_decode_policy, mul1_decode_full_name, mul1_decode_stem, Mul1Output,
+            FUSED_DECODE_ABI_VERSION, FUSED_DECODE_POINTERS, FUSED_DECODE_ROWS,
+            FUSED_DECODE_SCALARS,
+        };
+        use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
+        use serde_json::json;
+
+        let cfg = cfg()?;
+        let (k, n) = (cfg.hidden, cfg.vocab_size);
+        assert_eq!((k, n), (2048, 248320));
+        let body_stem = "model.language_model.layers.0.mlp.shared_expert.down_proj";
+        let (bk, bn) = (cfg.shared_intermediate, cfg.hidden);
+
+        let build_core = |bits: usize, head_book: Exl3Codebook| {
+            BTreeMap::from([
+                (body_stem.to_owned(), CoreProjection {
+                    stem: body_stem.to_owned(), bits, codebook: Exl3Codebook::Mul1,
+                    shape: [bn, bk], stored_outputs: bn, split: CoreSplit::Whole,
+                    source_bytes: 0, rotation: 128,
+                }),
+                ("lm_head".to_owned(), CoreProjection {
+                    stem: "lm_head".to_owned(), bits, codebook: head_book,
+                    shape: [n, k], stored_outputs: n, split: CoreSplit::Whole,
+                    source_bytes: 0, rotation: 128,
+                }),
+            ])
+        };
+        let ptrs = |ps: &[&str]| ps.iter().map(|p| json!({"name": p})).collect::<Vec<_>>();
+        let shape_entries = |shape: &str, sk: usize, sn: usize, bits: usize, book: &str, out_dt: &str| {
+            let core_name = format!("trellis_{shape}_{book}{}", if bits == 8 { "_k8" } else { "" });
+            let in_name = format!("trellis_input_k{sk}_bf16");
+            let out_name = format!("trellis_output_n{sn}_{out_dt}");
+            let mut policy = json!({
+                "shape": shape, "input_features": sk, "output_features": sn,
+                "sharded_side": 1, "bits": bits, "codebook": book,
+                "native_program": core_name, "native_input": in_name, "output_program": out_name,
+            });
+            let mut progs = vec![
+                json!({"name": format!("dense_trellis_k6_{core_name}"), "capacity_rows": 4096,
+                    "geometry": {"abi_version": 1, "input_features": sk, "output_features": sn, "bits": bits,
+                        "codebook": book, "sharded_side": 1, "rotation_count": 1, "max_rows": 4096,
+                        "split_k_blocks": 8, "splits": sk.div_ceil(1024), "ctas_per_sm": 4},
+                    "pointers": ptrs(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"]),
+                    "scalars": [json!({"type": "int32"}), json!({"type": "int32"}), json!({"type": "int32"})],
+                    "scratch_bytes_at_capacity": {"partial": 4096 * sk.div_ceil(1024) * sn * 4}}),
+                json!({"name": format!("dense_trellis_k6_{in_name}"), "capacity_rows": 4096,
+                    "geometry": {"features": sk, "input_dtype": "bf16", "max_rows": 4096},
+                    "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]),
+                    "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
+                    "scratch_bytes_at_capacity": {}}),
+                json!({"name": format!("dense_trellis_k6_{out_name}"), "capacity_rows": 4096,
+                    "geometry": {"features": sn, "output_dtype": out_dt, "max_rows": 4096},
+                    "pointers": ptrs(&["input", "svh", "output"]),
+                    "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
+                    "scratch_bytes_at_capacity": {}}),
+            ];
+            if bits == 8 {
+                let fused = format!("trellis_{shape}_{book}_k8_fused");
+                policy["fused_program"] = json!(fused);
+                progs.push(json!({"name": format!("dense_trellis_k6_{fused}"), "capacity_rows": 129,
+                    "geometry": {"abi_version": 1, "fused_transform": true, "input_features": sk, "output_features": sn,
+                        "bits": 8, "codebook": book, "sharded_side": 1, "max_rows": 129, "split_k_blocks": 8,
+                        "splits": sk.div_ceil(1024), "input_dtype": "bf16", "output_dtype": out_dt, "ctas_per_sm": 4,
+                        "exact_row_cap": 129, "decode_route_thresholds": []},
+                    "pointers": ptrs(&["x", "payload", "suh", "svh", "scratch", "output"]),
+                    "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
+                    "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fused_scratch_bytes(129, sk, sn).unwrap()}}));
+            }
+            (policy, progs)
+        };
+        let build_manifest = |bits: usize, head_book: &str, with_mul1: bool| {
+            let (bp, mut progs) = shape_entries("qwen4moe_shared_down", bk, bn, bits, "mul1", "bf16");
+            let (hp, hprogs) = shape_entries("qwen4moe_lm_head", k, n, bits, head_book, "f32");
+            progs.extend(hprogs);
+            let mut core_meta = json!({"abi_version": 1, "row_policies": [bp, hp]});
+            if with_mul1 {
+                let pol = fused_decode_policy(k, n, bits, 1, Mul1Output::F32).unwrap();
+                let stem = mul1_decode_stem(k, n, bits, 1, Mul1Output::F32);
+                let full = mul1_decode_full_name(k, n, bits, 1, Mul1Output::F32);
+                core_meta["mul1_programs"] = json!([stem]);
+                progs.push(json!({
+                    "name": full, "capacity_rows": FUSED_DECODE_ROWS,
+                    "geometry": {
+                        "abi_version": FUSED_DECODE_ABI_VERSION, "v41_mul1_fused": true,
+                        "input_features": k, "output_features": n, "bits": bits, "codebook": "mul1",
+                        "sharded_side": 1, "output_dtype": "f32", "max_rows": FUSED_DECODE_ROWS,
+                        "exact_row_cap": FUSED_DECODE_ROWS, "splits": pol.splits,
+                        "k_granularity": pol.k_granularity, "pre_rot_thresh": pol.pre_rot_thresh,
+                        "par_red_thresh": pol.par_red_thresh, "mma_mode": pol.mma_mode,
+                        "x_rot_dtype": pol.x_rot_dtype(), "counters_zero_on_create": true,
+                    },
+                    "pointers": FUSED_DECODE_POINTERS.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
+                    "scalars": FUSED_DECODE_SCALARS.iter().map(|s| json!({"name": s, "type": "int32"})).collect::<Vec<_>>(),
+                    "scratch_bytes_at_capacity": {
+                        "x_rot": pol.x_rot_bytes(FUSED_DECODE_ROWS, k),
+                        "partial": pol.partial_bytes(FUSED_DECODE_ROWS, n),
+                        "counters": pol.counter_bytes(FUSED_DECODE_ROWS, n),
+                    },
+                }));
+            }
+            json!({"families": {"dense_trellis_k6": core_meta}, "programs": progs})
+        };
+
+        let exact = cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact;
+        let owners = [0usize];
+        for bits in [6usize, 8] {
+            let core = build_core(bits, Exl3Codebook::Mul1);
+            let legacy_m = build_manifest(bits, "mul1", false);
+            let fused_m = build_manifest(bits, "mul1", true);
+            for (decode_rows, min_saving_mib) in [(64usize, 181.8), (128, 363.7)] {
+                let before = CoreCharges::from_package(&cfg, SplitCore::Trellis(&core), &owners, 1,
+                    decode_rows, 2048, Some(decode_rows), exact, &legacy_m)?;
+                let after = CoreCharges::from_package(&cfg, SplitCore::Trellis(&core), &owners, 1,
+                    decode_rows, 2048, Some(decode_rows), exact, &fused_m)?;
+                assert!(after.ranks[0].target_head.as_ref().unwrap().is_mul1_fused());
+                assert!(after.draft_head.as_ref().unwrap().is_mul1_fused());
+                assert!(after.programs.contains(&mul1_decode_full_name(k, n, bits, 1, Mul1Output::F32)));
+                // Body projection scratch is 100% untouched.
+                assert_eq!(after.ranks[0].projections, before.ranks[0].projections);
+
+                let target_before = before.ranks[0].target_head.as_ref().unwrap().bytes()?;
+                let target_after = after.ranks[0].target_head.as_ref().unwrap().bytes()?;
+                let saving_mib = (target_before - target_after) as f64 / (1024.0 * 1024.0);
+                assert!(saving_mib >= min_saving_mib, "qwen4moe K{bits} r{decode_rows}: {saving_mib:.2} MiB");
+
+                let reqs = after.ranks[0].requests()?;
+                assert!(reqs.iter().any(|(id, _)| id == "target-head.mul1_scratch"));
+                assert!(reqs.iter().any(|(id, _)| id == "target-head.mul1_fixed"));
+                let draft_reqs = after.draft_requests()?;
+                assert!(draft_reqs.iter().any(|(id, _)| id == "draft-head.mul1_scratch"));
+                assert!(draft_reqs.iter().any(|(id, _)| id == "draft-head.mul1_fixed"));
+            }
+            // MCG head stays strictly on the legacy path even when mul1_programs is present.
+            let mcg_core = build_core(bits, Exl3Codebook::Mcg);
+            let mcg_m = build_manifest(bits, "mcg", true);
+            let mcg = CoreCharges::from_package(&cfg, SplitCore::Trellis(&mcg_core), &owners, 1, 64, 2048, None, exact, &mcg_m)?;
+            assert!(!mcg.ranks[0].target_head.as_ref().unwrap().is_mul1_fused());
+
+            // Drifted mul1_programs entry fails closed.
+            let mut bad = fused_m.clone();
+            bad["programs"].as_array_mut().unwrap().last_mut().unwrap()["scratch_bytes_at_capacity"]["x_rot"] = json!(0);
+            assert!(CoreCharges::from_package(&cfg, SplitCore::Trellis(&core), &owners, 1, 64, 2048, None, exact, &bad).is_err());
+        }
+        Ok(())
     }
 }

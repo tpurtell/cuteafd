@@ -1572,6 +1572,7 @@ mod tests {
             sequences: 16,
             prefix_mark_slots: 0,
             targets: vec![target],
+            fused_mul1_head: false,
             target_mount_load: Default::default(),
             draft: None,
             index_topk: IndexTopkScratch::from_manifest_value(None, 1, false, 262_144)?,
@@ -1743,6 +1744,105 @@ mod tests {
         for id in &bms_owners {
             let without: Vec<_> = bms_retained.iter().filter(|r| &r.allocation.id != id).cloned().collect();
             assert!(super::reconcile_runtime_inventory(&bms.solved, &bms_inputs, &bms_weights, &without).is_err());
+        }
+
+        // Fused MUL1 lm_head (TP1 & TP2): planner emits native_head_scratch.{mul1_scratch,mul1_fixed},
+        // realizes -206.5 MiB TP1 / -103.3 MiB/rank TP2 savings, and reconciles 1-to-1 with runtime inventory.
+        for (gpus, vocab_local, min_saving_mib_per_rank) in [(1usize, 120_832usize, 206.4), (2, 60_416, 103.2)] {
+            let head_proj = cuteafd_loader_placement::formats::trellis_core::CoreProjection {
+                stem: "lm_head".into(),
+                bits: 6,
+                codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1,
+                shape: [120_832, 6144],
+                stored_outputs: 120_832,
+                split: cuteafd_loader_placement::formats::trellis_core::CoreSplit::Output,
+                source_bytes: 0,
+                rotation: 128,
+            };
+            let mul1_targets = (0..gpus)
+                .map(|gpu| {
+                    let head_layout = cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout::new(
+                        &head_proj,
+                        cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output,
+                        gpu,
+                        gpus,
+                    )?;
+                    assert_eq!(head_layout.shape, [vocab_local, 6144]);
+                    Ok(CoordinatorWeights {
+                        rank: gpu,
+                        layers: (0..inputs.cfg.layers).collect(),
+                        arena: WeightArenaLayout::new(
+                            format!("hy4/target/gpu{gpu}"),
+                            head_layout.arena_tensors("lm_head")?,
+                        )?,
+                        core: BTreeMap::from([("lm_head".to_owned(), head_layout)]),
+                        fp8: BTreeMap::new(),
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut base_in = inputs.clone();
+            base_in.gpus = gpus;
+            base_in.targets = mul1_targets;
+            base_in.modes = hy4_place::layer_modes(&base_in.cfg, gpus, AttentionPlacement::Heads);
+            base_in.placement = AttentionPlacement::Heads;
+            base_in.index_topk = IndexTopkScratch::from_manifest_value(None, gpus, false, 262_144)?;
+            let mut budgets = (0..gpus)
+                .map(|gpu| hy4_place::planned_budget(gpu as u8, 96u64 << 30, 96u64 << 30, 1u64 << 30))
+                .collect::<Vec<_>>();
+            budgets.extend(inputs.budgets[1..].iter().cloned());
+            base_in.budgets = budgets;
+            base_in.code = vec![256u64 << 20; gpus];
+            base_in.graph_reserve = vec![0; gpus];
+            let mut pfacts = PoolFacts::new(context, None, 128);
+            pfacts.memory = vec![PoolMemory { available_bytes: 96u64 << 30, bytes_per_unit: 78 * 64 * 1024 }; gpus];
+            base_in.pool = cuteafd_loader_placement::placement::prepare_pool(pfacts)?;
+            base_in.fused_mul1_head = false;
+            let fused_in = Hy4Inputs { fused_mul1_head: true, ..base_in.clone() };
+            let legacy_admitted = base_in.admit(req.clone())?;
+            let fused_admitted = fused_in.admit(req.clone())?;
+            for gpu in 0..gpus {
+                let legacy_id = format!("hy4.target.{gpu}.native_head_scratch");
+                let scratch_id = format!("{legacy_id}.mul1_scratch");
+                let fixed_id = format!("{legacy_id}.mul1_fixed");
+                let legacy_bytes = legacy_admitted.solved.facts.allocations.iter()
+                    .find(|a| a.view.is_none() && a.id == legacy_id).unwrap().bytes;
+                assert!(fused_admitted.solved.facts.allocations.iter().all(|a| a.id != legacy_id));
+                let fused_bytes = fused_admitted.solved.facts.allocations.iter()
+                    .filter(|a| a.view.is_none() && (a.id == scratch_id || a.id == fixed_id))
+                    .map(|a| a.bytes)
+                    .sum::<u64>();
+                assert_eq!(
+                    fused_admitted.solved.facts.allocations.iter()
+                        .filter(|a| a.view.is_none() && (a.id == scratch_id || a.id == fixed_id))
+                        .count(),
+                    2
+                );
+                let saving_mib = (legacy_bytes - fused_bytes) as f64 / (1024.0 * 1024.0);
+                assert!(saving_mib >= min_saving_mib_per_rank, "hy4 TP{gpus} gpu{gpu}: {saving_mib:.2} MiB");
+            }
+            let fused_contract = fused_in.prepare(&fused_admitted.solved.request)?;
+            let fused_pages = fused_admitted.solved.pool_tokens.div_ceil(fused_admitted.solved.pool_page_rows);
+            let (mut fw, mut fr) = (Vec::new(), Vec::new());
+            for alloc in fused_admitted.solved.facts.allocations.iter().filter(|a| a.view.is_none()) {
+                if alloc.id.starts_with("hy4/target/gpu") {
+                    fw.push(Receipt { allocation: alloc.clone(), address: addr });
+                } else if super::retained_owner(&alloc.id)
+                    && alloc.lifetime.contains(cuteafd_loader_placement::placement::planner::Phase::Ready, fused_contract.phase_order)
+                {
+                    let curve = fused_contract.components.iter().find_map(|c| match &c.kind {
+                        ComponentKind::Allocation { template, .. } if template.id == alloc.id => Some(&c.bytes),
+                        _ => None,
+                    }).expect("contract curve");
+                    let piece = curve.0.iter().find(|p| (p.first..=p.last).contains(&fused_pages)).unwrap();
+                    let mut rec = alloc.clone();
+                    rec.bytes = piece.bytes_at_first + piece.bytes_per_page * (fused_pages - piece.first);
+                    fr.push(Receipt { allocation: rec, address: addr });
+                } else {
+                    continue;
+                }
+                addr += 0x1000;
+            }
+            super::reconcile_runtime_inventory(&fused_admitted.solved, &fused_in, &fw, &fr)?;
         }
         Ok(())
     }

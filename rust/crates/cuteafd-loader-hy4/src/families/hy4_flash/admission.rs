@@ -706,6 +706,17 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         .map_err(|error| refused(format!("Hy4-flash bundled vision inventory refused: {error:#}"),
             "Supply the bundled vit.* tower tensors or use VISION=off."))?;
 
+    let fused_mul1_head = crate::families::hy4_common::manifest_supports_mul1_head(
+        request.manifest_path,
+        targets.iter().filter_map(|target| target.core.get(crate::families::hy4_common::HEAD_STEM)),
+    )
+    .map_err(|error| {
+        refused(
+            format!("Hy4-flash fused MUL1 lm_head manifest check refused: {error:#}"),
+            "Rebuild or supply a valid PROGRAMS.json matching the runtime ABI v16 contract.",
+        )
+    })?;
+
     Ok(Hy4Inputs {
         cfg: cfg.clone(),
         vision,
@@ -720,6 +731,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         sequences: request.sequences,
         prefix_mark_slots,
         targets,
+        fused_mul1_head,
         target_mount_load,
         draft,
         placement: request.attention,

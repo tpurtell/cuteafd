@@ -105,19 +105,21 @@ fn dense_package_rows_match_an_independent_decode() -> Result<()> {
                     library.copy_h2d(header.buffer, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>())?;
                     anyhow::Ok(cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(header.buffer)?)
                 }).transpose()?;
-                program.local_from(rows, input.buffer, &weights, &decode, step, output.buffer, header, stream.raw)?;
+                program.local_from(rows, input.buffer, &weights, &decode, step,
+                    cuteafd_ffi::dense_trellis::DispatchStep::Decode, output.buffer, header, stream.raw)?;
                 stream.copy_d2h(&mut actual, Buffer { bytes: live.unwrap_or(rows) * n * bytes, ..output.buffer })
             })?;
             Ok(actual)
         };
-        for rows in [1, 4, 8, DECODE_ROWS].into_iter().filter(|&rows| rows <= total && program.local_rotates_first(rows, false)) {
+        for rows in [1, 4, 8, DECODE_ROWS].into_iter().filter(|&rows| rows <= total
+            && program.local_rotates_first(rows, false, cuteafd_ffi::dense_trellis::DispatchStep::Decode)) {
             let alone = launch(rows, InputStep::Rotate, None)?;
             ensure!(launch(rows, InputStep::Reuse, None)? == alone, "{stem}: reused rows at {rows}");
             if program.has_input_mix() {
                 ensure!(launch(rows, InputStep::RotateAndMix(mixed.buffer), None)? == alone, "{stem}: mixing launch at {rows}");
             }
             let bucket = DECODE_ROWS.min(total);
-            if program.local_rotates_first(bucket, true) {
+            if program.local_rotates_first(bucket, true, cuteafd_ffi::dense_trellis::DispatchStep::Decode) {
                 ensure!(launch(bucket, InputStep::Rotate, Some(rows))? == alone, "{stem}: live launch at {rows} of {bucket}");
                 ensure!(launch(bucket, InputStep::Reuse, Some(rows))? == alone, "{stem}: live reuse at {rows} of {bucket}");
             }

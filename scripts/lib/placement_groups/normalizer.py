@@ -124,6 +124,12 @@ def split(scope, manifest, revision, tree, dense=None):
         stated, present = dense.get("v41_programs", []), {name for name in names if name.startswith(prefix + "v41_")}
         if header.get("v41_programs", []) != stated or present != {prefix + name for name in stated}:
             raise ValueError("V4.1's dense programs differ from the shared recipe")
+        stated_mul1, present_mul1 = (
+            dense.get("mul1_programs", []),
+            {name for name in names if name.startswith(prefix + "mul1_")},
+        )
+        if header.get("mul1_programs", []) != stated_mul1 or present_mul1 != {prefix + name for name in stated_mul1}:
+            raise ValueError("MUL1 fused dense programs differ from the shared recipe")
         for row in dense["row_policies"]:
             for field in ("native_program", "native_input", "output_program", "input_mix_program", "a8_program",
                           "a8_input_program", "fused_program", "fused_f32_program"):

@@ -527,7 +527,7 @@ impl<'a> SharedScratch<'a> {
         context_split: bool,
         index_topk: IndexTopkScratch,
         native_layout: Option<&ProjectionScratchLayout>,
-        native_head_layout: Option<&ProjectionScratchLayout>,
+        native_head_layout: Option<&crate::families::hy4_common::native::Hy4HeadScratchSpec>,
     ) -> Result<Self> {
         let layout = SharedScratchLayout::new(
             cfg,
@@ -845,7 +845,7 @@ fn launch_rank_lm_head(
             .as_ref()
             .and_then(|n| n.head_scratch.as_ref())
             .context("Hy4 native head missing head_scratch")?;
-        return linear.launch(count, StepPhase::Decode, input, out_f32, scratch, r.stream.raw);
+        return linear.launch_head(count, input, out_f32, scratch, r.stream.raw);
     }
     let head = r.weights.head.as_ref().context("Hy4 rank missing BF16 VocabularyHead")?;
     let head_w = r.weights.weight("lm_head")?;
@@ -2273,7 +2273,7 @@ impl<'a> Hy4Engine<'a> {
                 bms_owners[rank].as_ref().map(|owners| (owners.staging, mark_slots)),
             )?);
             let native_layout = weights.native.scratch_layout(max_rows)?;
-            let native_head_layout = weights.native.head_scratch_layout(head_rows)?;
+            let native_head_layout = weights.native.head_scratch_spec(head_rows)?;
             let shared = SharedScratch::new(
                 device,
                 &stream,

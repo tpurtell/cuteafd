@@ -153,6 +153,8 @@ pub struct Hy4Inputs {
     pub sequences: u64,
     pub prefix_mark_slots: usize,
     pub targets: Vec<CoordinatorWeights>,
+    /// Whether the installed SM120 manifest exports fused MUL1 decode for the target `lm_head`.
+    pub fused_mul1_head: bool,
     pub target_mount_load: cuteafd_loader_placement::shared::dense_read::MountLoad,
     pub draft: Option<crate::families::hy4_flash::draft::Admission>,
     pub placement: AttentionPlacement,
@@ -550,18 +552,32 @@ impl Hy4Inputs {
             ));
         }
         if let Some(head_scratch) = target
-            .native_head_scratch(capacity_rows.min(DECODE_ROWS as usize))
+            .native_head_scratch_with_mul1(capacity_rows.min(DECODE_ROWS as usize), self.fused_mul1_head)
             .map_err(refusal)?
         {
-            out.extend(buffer(
-                format!("hy4_flash.target.{gpu}.native_head_scratch"),
-                location,
-                head_scratch.packed_bytes().map_err(refusal)? as u64,
-                Lifetime::TARGET,
-                Category::Workspace,
-                "Hy4-flash native compact-head scratch",
-                maximum,
-            ));
+            if head_scratch.is_mul1_fused() {
+                for (&owner, &bytes) in &head_scratch.extents {
+                    out.extend(buffer(
+                        format!("hy4_flash.target.{gpu}.native_head_scratch.{owner}"),
+                        location,
+                        bytes as u64,
+                        Lifetime::TARGET,
+                        Category::Workspace,
+                        "Hy4-flash native compact-head scratch",
+                        maximum,
+                    ));
+                }
+            } else {
+                out.extend(buffer(
+                    format!("hy4_flash.target.{gpu}.native_head_scratch"),
+                    location,
+                    head_scratch.packed_bytes().map_err(refusal)? as u64,
+                    Lifetime::TARGET,
+                    Category::Workspace,
+                    "Hy4-flash native compact-head scratch",
+                    maximum,
+                ));
+            }
         }
         if target.has_bf16_head() {
             out.extend(buffer(

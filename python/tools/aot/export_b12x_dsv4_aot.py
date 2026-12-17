@@ -3723,15 +3723,18 @@ def build_worklist(args, props):
             continue
         if name == "dense_trellis_k6":
             from export_b12x_dense_trellis_k6_aot import (
-                programs as dense_programs, row_policies, static_row_policies, v41_program_names, v41_programs)
+                mul1_program_names, programs as dense_programs, row_policies, static_row_policies,
+                v41_program_names, v41_programs)
             arch = props.major * 10 + props.minor
             v41_names = v41_program_names(dense_families, arch)
+            mul1_names = mul1_program_names(dense_families, arch)
             manifest["families"][name] = {
                 "abi_version": 1,
                 "architectures": dense_families,
                 "row_policies": row_policies(dense_families),
                 **({"static_row_policies": static_row_policies(dense_families)} if "ergo" in dense_families else {}),
                 **({"v41_programs": v41_names} if v41_names else {}),
+                **({"mul1_programs": mul1_names} if mul1_names else {}),
                 "measured_not_exported": ["tiled_mcg"],
             }
             work += [(name, *item) for item in dense_programs(families=dense_families, input_dtype="bf16", arch=arch)]
