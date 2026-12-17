@@ -160,6 +160,7 @@ class ReadUnit:
     layer: str = ""
     native: bool = False
     keep_original: bool = False  # Copy this expert group into original before fitting it.
+    predict: bool = False        # Another read of an expert group, for the choice of its widths only.
 
     @property
     def nbytes(self):

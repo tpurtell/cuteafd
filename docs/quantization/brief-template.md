@@ -22,7 +22,7 @@ Quants are made by **MCQ** (`quantization/mcq/`), one streaming pipeline for eve
 
 ## 1. Recipe file
 
-One TOML file decides the output. It has exactly these keys, plus the optional `refit_scales`, `long_context`, `rotation` and `input_scales` (`quantization/README.md`, `mcq/cli.py`); anything else is refused
+One TOML file decides the output. It has exactly these keys, plus the optional `refit_scales`, `long_context`, `rotation`, `input_scales`, `expert_widths` and `expert_target` (`quantization/README.md`, `mcq/cli.py`); anything else is refused
 (`cli.py` `Recipe`).
 
 | Key | Meaning |
@@ -31,6 +31,8 @@ One TOML file decides the output. It has exactly these keys, plus the optional `
 | `source` | Absolute path of the source snapshot directory |
 | `codebooks` | Registered EXL3 codebooks (`mcg`, `mul1`, `fitq`): one package each, all from one pass. An entry `{codebook = "fitq", expert_bits = 3}` adds a package whose routed experts take another width; packages of one codebook share every core encode. |
 | `expert_bits` | Width of the routed experts (K4 unless the addendum says otherwise) |
+| `expert_widths` | Optional, for a recipe with one codebook and no `refit_scales`: two widths of the codebook such as `[3, 4]` or `[3, 3.5]`, the lower one first. In every decoder layer, the routed-expert matrices with the larger predicted error take the upper width; gate and up share one. `expert_bits` then is only the width of a drafter's experts |
+| `expert_target` | Optional, with `expert_widths`: the mean width of every decoder layer, such as 4.125; default half of the matrices at each width. It must give every layer a whole number of matrices, and the package is named by it (`-K4P125-MC`) |
 | `core_widths` | `[8, 6]` for an MC package; `[]` for a plain package (below) |
 | `panel_revision` | The calibration panel revision; new quants use agentic-quant-panel-v3 `e3ac6ee6126f469e37ddf879a6cb2dccc10c6c99` |
 | `output` | The directory that holds the packages, one per codebook, each named by `mcq/naming.py`: `<Model>-<CODEBOOK>-K<bits>-MC` (MC) or `<Model>-<CODEBOOK>-K<bits>` (plain), the same name as its Hub repository |

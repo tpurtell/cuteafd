@@ -1,0 +1,149 @@
+"""Which of a layer's routed-expert matrices take the upper width (no model, no encoder)."""
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mcq import allocate
+from mcq.allocate import Matrix, Split
+
+PARTS = ("gate_proj", "up_proj", "down_proj")
+
+
+def book(*widths):
+    return SimpleNamespace(name="fitq", supports=lambda bits: bits in widths)
+
+
+WHOLE = book(1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8)
+
+
+def rows(layers=2, experts=16, parts=PARTS, size=64):
+    return [Matrix(f"model.layers.{layer}.mlp.experts.{expert}.{part}", layer, expert, part, size)
+            for layer in range(layers) for expert in range(experts) for part in parts]
+
+
+def raised(matrices, relative, energy=lambda layer, expert: 1.0, uses=lambda layer, expert: 10 ** 9, widths=(3, 4),
+           target=None):
+    """The matrices at the upper width, every layer chosen from its own numbers only."""
+    split, out = Split(widths, sum(widths) / 2 if target is None else target, matrices, WHOLE), {}
+    for layer, members in split.layers.items():
+        experts = {row.expert for row in members}
+        out |= split.check(layer, split.choose(layer, {row.name: relative(row) for row in members},
+                                                 {expert: energy(layer, expert) for expert in experts},
+                                                 {expert: uses(layer, expert) for expert in experts}))
+    assert out.keys() == {row.name for row in matrices} and set(out.values()) == set(widths)
+    return {name for name, bits in out.items() if bits == widths[1]}
+
+
+@pytest.mark.parametrize("experts", [16, 18, 64, 96])
+@pytest.mark.parametrize("widths", [(3, 4), (4, 6), (3, 3.5)])
+def test_half_of_every_layer_takes_the_upper_width(experts, widths):
+    matrices = rows(experts=experts)
+    got = raised(matrices, lambda row: 1.0 + (7 * row.expert + len(row.part)) % 97, widths=widths)
+    for layer in range(2):
+        assert sum(row.name in got for row in matrices if row.layer == layer) == 3 * experts // 2
+    assert all((row.name in got) == (row.name.replace("gate_proj", "up_proj") in got) for row in matrices)
+
+
+@pytest.mark.parametrize("widths, target, count", [((4, 4.5), 4.125, 192), ((4, 5), 4.125, 96), ((3, 3.5), 3.25, 384),
+                                                   ((3, 4), 3.25, 192), ((3.5, 4), 3.75, 384), ((3, 4), 3.75, 576)])
+def test_a_target_raises_the_same_whole_number_in_every_layer(widths, target, count):
+    matrices = rows(experts=256)
+    got = raised(matrices, lambda row: 1.0 + (7 * row.expert + len(row.part)) % 97, widths=widths, target=target)
+    for layer in range(2):
+        assert sum(row.name in got for row in matrices if row.layer == layer) == count
+    assert widths[0] + (widths[1] - widths[0]) * count / 768 == target
+
+
+def test_a_target_without_whole_numbers_is_refused_with_the_nearest_valid_ones():
+    for experts, parts, widths, target, near in (
+            (256, PARTS, (4, 4.5), 4.1, "4.099609375 and 4.1015625"),
+            (16, PARTS, (3, 4), 3.01, "3.0625"),                                  # nothing valid below it
+            (4, PARTS[:2], (3, 4), 3.4, "3.25 and 3.5"),                          # pairs only: whole pairs
+            (1, PARTS[:2], (3, 4), 3.5, "none")):
+        with pytest.raises(ValueError, match=f"nearest that do: {near}$"):
+            Split(widths, target, rows(experts=experts, parts=parts), WHOLE)
+        for valid in near.split(" and ") if near != "none" else ():
+            Split(widths, float(valid), rows(experts=experts, parts=parts), WHOLE)
+    uneven = [*rows(layers=1, experts=16), *[row for row in rows(experts=24) if row.layer == 1]]
+    with pytest.raises(ValueError, match="nearest that do: 3.125 and 3.25$"):     # 3.1875 is whole in the first layer only
+        Split((3, 4), 3.1875, uneven, WHOLE)
+
+
+def test_the_worst_units_of_each_layer_whatever_the_layers_scale():
+    matrices = rows()
+    bad = {row.name for row in matrices if row.part == "down_proj" or row.expert < 4}
+    assert raised(matrices, lambda row: 3.0 if row.name in bad else 1.0, lambda layer, expert: 10.0 ** layer) == bad
+
+
+def test_one_loud_expert_does_not_change_the_others_scores():
+    matrices = rows(layers=1)
+    score = allocate.scores(matrices, {row.name: 1.0 for row in matrices}, {e: 1000.0 if e == 2 else 1.0 for e in range(16)},
+                            dict.fromkeys(range(16), 10 ** 9))
+    assert score["model.layers.0.mlp.experts.0.up_proj"] == 1
+    assert score["model.layers.0.mlp.experts.2.up_proj"] == pytest.approx(1000)
+
+
+def test_a_rare_experts_error_is_pulled_to_its_layers_median():
+    matrices = rows(layers=1)
+    score = allocate.scores(matrices, {row.name: 5.0 if row.expert == 0 else 1.0 for row in matrices},
+                            dict.fromkeys(range(16), 1.0), {e: {0: 300, 1: 0}.get(e, 10 ** 9) for e in range(16)})
+    assert score["model.layers.0.mlp.experts.0.up_proj"] == pytest.approx(3, rel=1e-6)
+    assert score["model.layers.0.mlp.experts.1.up_proj"] == pytest.approx(1)
+
+
+def test_gate_and_up_rank_by_their_mean():
+    matrices, error = rows(layers=1), {"gate_proj": 4.0, "up_proj": 1.0, "down_proj": 2.0}
+    got = raised(matrices, lambda row: error[row.part] if row.expert < 12 else 0.5)
+    assert got == {row.name for row in matrices if row.expert < 12 and row.part != "down_proj"}             # (4 + 1) / 2
+    error["up_proj"] = -0.5 + 1e-9                                                                          # 1.75
+    got = raised(matrices, lambda row: error[row.part] + 1 if row.expert < 8 else 0.5)
+    assert got == {row.name for row in matrices if row.expert < 8}
+
+
+def test_a_last_single_matrix_goes_to_a_down():
+    matrices = rows(layers=1, experts=2)                       # six matrices, three to raise
+    names = lambda got: sorted(name.split("experts.")[1] for name in got)
+    assert names(raised(matrices, lambda row: 1.0 if row.part == "down_proj" else 2.0)) == [
+        "0.down_proj", "0.gate_proj", "0.up_proj"]
+    matrices = rows(layers=1, experts=2)
+    assert names(raised(matrices, lambda row: 3.0 + row.expert if row.part == "down_proj" else 1.0)) == [
+        "0.gate_proj", "0.up_proj", "1.down_proj"]             # both downs would leave half a pair
+
+
+def test_a_family_without_a_gate_has_two_single_units():
+    """Ergo's experts: up_proj and down_proj."""
+    matrices = rows(layers=1, parts=("up_proj", "down_proj"))
+    assert raised(matrices, lambda row: 2.0 if row.expert < 8 else 1.0) == {row.name for row in matrices if row.expert < 8}
+
+
+def test_impossible_splits_are_refused():
+    for widths, book_ in (((4, 5), book(3, 4, 6)), ((4, 3), WHOLE)):
+        with pytest.raises(ValueError, match="no widths"):
+            Split(widths, 4.5, rows(), book_)
+    for target in (3, 4, 4.5):
+        with pytest.raises(ValueError, match="does not lie between"):
+            Split((3, 4), target, rows(), WHOLE)
+    with pytest.raises(ValueError, match="no routed experts"):
+        Split((3, 4), 3.5, [], WHOLE)
+    with pytest.raises(ValueError, match="of one size"):
+        Split((3, 4), 3.5, [*rows()[:-1], Matrix("x", 1, 15, "down_proj", 65)], WHOLE)
+    with pytest.raises(ValueError, match="an expert's widths are for"):
+        Split((3, 4), 3.5, rows(parts=("gate_proj", "down_proj")), WHOLE)
+    with pytest.raises(ValueError, match="planned twice"):
+        Split((3, 4), 3.5, rows() + rows(), WHOLE)
+
+
+def test_stored_widths_are_held_to_the_split():
+    split = Split((3, 4), 3.5, rows(), WHOLE)
+    widths = {name: bits for name, bits in split.layout().items() if ".layers.1." in name}
+    assert split.check(1, widths) == widths
+    name = lambda expert, part: f"model.layers.1.mlp.experts.{expert}.{part}"
+    for changed in ({key: bits for key, bits in widths.items() if key != name(0, "gate_proj")},
+                    widths | {name(0, "down_proj"): 3},                                            # too few
+                    widths | {name(0, "gate_proj"): 3, name(15, "gate_proj"): 4},                  # split pairs
+                    widths | {name(0, "down_proj"): 5}):
+        with pytest.raises(ValueError, match="are not 24 of 48 matrices at 4"):
+            split.check(1, changed)

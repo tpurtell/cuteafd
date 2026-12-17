@@ -406,10 +406,12 @@ class GatherBuffers:
 
 @dataclass(frozen=True)
 class ExpertTarget:
-    """One package's routed-expert encode: its key, codebook and width (None: the layer's)."""
+    """One package's routed-expert encode: its key, codebook and width (None: the layer's). ``widths`` gives every module
+    its own instead (``allocate``)."""
     name: str
     codec: Any
     bits: int | None = None
+    widths: Any = None
 
 
 def expert_targets(codecs):
@@ -458,7 +460,7 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
 
 @torch.inference_mode()
 def encode_stage(experts, weights, raws, parts, fitted, *, spec, math, targets, device, stop=None):
-    """Encode one stage of a group for every target, one ``encode_many`` call per target, so same-shape
+    """Encode one stage of a group for every target, one ``encode_many`` call per target and width, so same-shape
     projections reach the fork together. Fills ``fitted`` and empties ``raws``. Returns False once
     ``stop`` is set (checked before each target and after the last)."""
     jobs = [(expert, part) for expert in experts for part in parts]
@@ -466,18 +468,24 @@ def encode_stage(experts, weights, raws, parts, fitted, *, spec, math, targets, 
         for target in targets:
             if _stopped(stop):
                 return False
-            bits = spec.bits if target.bits is None else target.bits
-            if not target.codec.supports(bits):
-                raise ValueError(f"codebook {target.codec.name} does not support K{bits}")
-            encoded = target.codec.encode_many([(weights[expert][part], raws[expert]) for expert, part in jobs],
-                                               bits, device, names=[math.name(expert, part) for expert, part in jobs])
-            if len(encoded) != len(jobs):
-                raise ValueError(f"codebook {target.codec.name} returned {len(encoded)} encodes for {len(jobs)}")
-            for (expert, part), (packed, record) in zip(jobs, encoded):
-                packed, record = _checked(math.name(expert, part), weights[expert][part], target.codec, bits,
-                                          packed, record)
-                fitted[expert][0][target.name][part], fitted[expert][1][target.name][part] = packed, record
-            del encoded
+            batches = {}
+            for expert, part in jobs:
+                bits = (spec.bits if target.bits is None else target.bits) if target.widths is None else \
+                    target.widths[math.name(expert, part)]
+                batches.setdefault(bits, []).append((expert, part))
+                fitted[expert][0][target.name][part] = fitted[expert][1][target.name][part] = None      # stage order
+            for bits, batch in sorted(batches.items()):
+                if not target.codec.supports(bits):
+                    raise ValueError(f"codebook {target.codec.name} does not support K{bits}")
+                encoded = target.codec.encode_many([(weights[expert][part], raws[expert]) for expert, part in batch],
+                                                   bits, device, names=[math.name(expert, part) for expert, part in batch])
+                if len(encoded) != len(batch):
+                    raise ValueError(f"codebook {target.codec.name} returned {len(encoded)} encodes for {len(batch)}")
+                for (expert, part), (packed, record) in zip(batch, encoded):
+                    packed, record = _checked(math.name(expert, part), weights[expert][part], target.codec, bits,
+                                              packed, record)
+                    fitted[expert][0][target.name][part], fitted[expert][1][target.name][part] = packed, record
+                del encoded
         return not _stopped(stop)
     finally:
         raws.clear()
@@ -548,7 +556,7 @@ def group_bytes(width, intermediate, *, workers, group_size, chunk_rows):
 
 
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,
-               witness=False, progress=None, stop=None, original=None, means=None, beside=None):
+               witness=False, progress=None, stop=None, original=None, means=None, beside=None, observer=None):
     """Fit expert groups on ``workers`` slot threads; commit and replay them strictly in order.
 
     ``units`` are the read units of the groups, in order (one unit per group of
@@ -558,8 +566,11 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
     receives ``[(expert, (packed, metrics, witnesses))]`` with packed and metrics by codebook;
     the committer then replays the group's source experts into ``reducer`` and, when given, ``means``
     (``replay_expert``), and each expert once more for ``beside`` (a ``heldout.SourceForward``), whose rows never
-    share a chunk with the bank's. With no codecs nothing is fit and the groups are only replayed. ``stop`` (an Event, also set by any failure)
+    share a chunk with the bank's. With no codecs nothing is fit and the groups are only replayed (``reducer`` None:
+    not even that). ``stop`` (an Event, also set by any failure)
     cancels the pass: once it is set no group is dispatched, published or committed.
+    ``observer`` (``predict.Mix``) sees every Hessian built here before its encode, and hands back those it kept from an
+    earlier call; with no codecs the Hessians are built for it alone.
     """
     groups = [list(range(start, min(start + spec.group_size, spec.count)))
               for start in range(0, spec.count, spec.group_size)]
@@ -596,6 +607,20 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
             stop.set()
             done.put(None)
 
+    def capture(index, stage, native, buffers, workspace):
+        """One stage's Hessians of a group, for an observer those it kept first; None once ``stop`` is set."""
+        experts, parts = groups[index], spec.stages[stage]
+        kept = {} if observer is None else observer.take(experts, stage)
+        raws = capture_stage(bank, [expert for expert in experts if expert not in kept], native, stage, parts, math=math,
+                             contract=contract, buffers=buffers, workspace=workspace, stop=stop)
+        if raws is None:
+            return None
+        if observer is not None:
+            for expert, raw in raws.items():
+                observer.seen(expert, stage, {part: math.name(expert, part) for part in parts}, native[expert], raw,
+                              uses=bank.selection(expert)[2], last=stage == len(spec.stages) - 1)
+        return raws | kept
+
     def fit(slot, index, lease):
         """A slot's capture thread. Each captured stage goes to the slot's encode thread, so the next
         stage, and once this group's last stage is queued the next group's first, is captured while
@@ -617,11 +642,13 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                 return
             fitted = _empty_fit(groups[index], targets)
             if not targets:
+                for stage in range(0 if observer is None else len(spec.stages)):
+                    if capture(index, stage, native, buffers, workspace) is None:
+                        return
                 done.put((index, [(expert, fitted[expert], native.pop(expert)) for expert in groups[index]]))
                 return
             for stage, parts in enumerate(spec.stages):
-                raws = capture_stage(bank, groups[index], native, stage, parts, math=math, contract=contract,
-                                     buffers=buffers, workspace=workspace, stop=stop)
+                raws = capture(index, stage, native, buffers, workspace)
                 if raws is None:
                     return
                 if witness:
@@ -664,7 +691,7 @@ def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers
                     commit(expected, [(expert, fitted) for expert, fitted, _ in results])
                     if buffers is None:
                         buffers, workspace = GatherBuffers.allocate(spec, device), math.workspace(device)
-                    for expert, _, weights in results:
+                    for expert, _, weights in results if reducer is not None else ():
                         reducer.add(expert, replay_expert(bank, expert, weights, math=math,
                                                           buffers=buffers, workspace=workspace, means=means))
                         if beside is not None:

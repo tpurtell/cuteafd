@@ -126,7 +126,25 @@ class OutputFile:
         self.path = path
         self.length = self.committed = committed
         self._fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
-        self._hash = xxhash.xxh3_128()
+        self._hash, self._start = xxhash.xxh3_128(), committed
+
+    def reserve(self, size):
+        """Room at the start of the file for bytes known only when every unit is sealed (``fill``). No digest covers it."""
+        if self.length:
+            raise ValueError(f"{self.path} already holds bytes")
+        done = 0
+        while done < size:
+            done += os.pwrite(self._fd, b" " * min(size - done, 8 << 20), done)
+        self.length = self._start = size
+
+    def fill(self, data):
+        """Write the reserved start of the file, durably. Idempotent."""
+        view, done = memoryview(data).cast("B"), 0
+        if len(view) > self.committed:
+            raise ValueError(f"{self.path} has not committed its reserved bytes")
+        while done < len(view):
+            done += os.pwrite(self._fd, view[done:], done)
+        os.fsync(self._fd)
 
     def append(self, data):
         """Append bytes; return the offset they start at."""
@@ -140,8 +158,8 @@ class OutputFile:
 
     def _commit(self):
         os.fsync(self._fd)
-        segment = dict(start=self.committed, committed=self.length, xxh3_128=self._hash.hexdigest())
-        self.committed = self.length
+        segment = dict(start=self._start, committed=self.length, xxh3_128=self._hash.hexdigest())
+        self.committed = self._start = self.length
         self._hash = xxhash.xxh3_128()
         return segment
 

@@ -9,7 +9,8 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+import functools
 import os
 from pathlib import Path
 import queue
@@ -689,6 +690,26 @@ def h2d_event(device):
     return event
 
 
+def mixed_layer(mix, unit):
+    """The decoder layer whose experts ``mix`` (``allocate.Split``) gives their widths, or None: no routed experts, or a
+    drafter's, which keep the recipe's width."""
+    layer = int(unit.removeprefix("layer-")) if unit.startswith("layer-") else None
+    return layer if mix is not None and layer in mix.layers else None
+
+
+def read_plan(adapter, unit, *, mix=None):
+    """The unit's reads in take order. In a layer of ``mix`` every expert group is read twice: once before any encode,
+    for the choice of their widths (``predict`` units), then as usual. Both reads go through the prefetcher, so the
+    plan and the pass must agree on it."""
+    plan = adapter.read_plan(unit)
+    if mixed_layer(mix, unit) is None:
+        return plan
+    groups = [read for read in plan[1:] if not read.native]
+    first = next((index for index, read in enumerate(plan) if index and not read.native), len(plan))
+    copies = [replace(read, id=f"{read.id}/predict", keep_original=False, predict=True) for read in groups]
+    return [*plan[:first], *copies, *plan[first:]]
+
+
 class CausalPass:
     """One unit at a time: core captures, routes, expert groups, replay, next edge, seal.
 
@@ -707,12 +728,16 @@ class CausalPass:
 
     ``carried`` (a ``heldout.Carried``) takes held-out records of its own through every unit beside the pass: its
     forwards, banks and expert chunks hold no calibration row.
+
+    ``mix`` (``allocate.Split``): the decoder's routed experts take widths chosen layer by layer (``predict.Mix``), with
+    ``mix_room`` device bytes for Hessians that wait for their encode.
     """
 
     def __init__(self, adapter, prefetcher, journal, outputs, *, contract, profile, device,
-                 workers=None, cache=None, witness=False, hooks=None, held_out=None, reply_ref=None, carried=None):
+                 workers=None, cache=None, witness=False, hooks=None, held_out=None, reply_ref=None, carried=None,
+                 mix=None, mix_room=0):
         self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
-        self.outputs = tuple(outputs)
+        self.outputs, self.mix, self.mix_room = tuple(outputs), mix, mix_room
         names = [output.key for output in self.outputs]
         if len(set(names)) != len(names):
             raise ValueError(f"one output per key; name outputs that share a codebook: {names}")
@@ -769,6 +794,15 @@ class CausalPass:
         finally:
             sys.setswitchinterval(interval)
 
+    def _mix(self, unit):
+        """The unit's chooser, for a decoder layer at two widths."""
+        layer = mixed_layer(self.mix, unit)
+        if layer is None:
+            return None
+        from . import predict
+        output, = self.outputs
+        return predict.Mix(self.mix, layer, output.codec, self.mix_room)
+
     def _record(self, evidence, codec, name, tensors):
         evidence["modules"][f"{codec}:{name}"] = self.journal.packed(f"{codec}:{name}", tensors)
 
@@ -807,9 +841,11 @@ class CausalPass:
     def unit(self, unit):
         journal, adapter = self.journal, self.adapter
         timing = journal.begin_unit_timing()
-        plan = adapter.read_plan(unit)
+        mix = self._mix(unit)
+        plan = read_plan(adapter, unit, mix=self.mix)
         natives = [read for read in plan[1:] if read.native]
-        groups = [read for read in plan[1:] if not read.native]
+        predict_reads = [read for read in plan[1:] if read.predict]
+        groups = [read for read in plan[1:] if not read.native and not read.predict]
         evidence = dict(hessians={}, modules={}, prefetch={})
         context = UnitContext(unit, self.device,
                               (lambda *keys, start=0: journal.edge().records(*keys, start=start, device=self.device)),
@@ -929,10 +965,21 @@ class CausalPass:
                 for output in self.outputs:
                     output.sink.original(unit, lease)
 
-            encoding.fit_groups(bank, spec, math, groups, self.prefetcher, codecs=self.targets,
-                                contract=self.contract, workers=self.workers, commit=commit, reducer=reducer,
-                                witness=self.witness, device=self.device,
-                                progress=progress, original=original, means=means, beside=beside)
+            fit = functools.partial(encoding.fit_groups, bank, spec, math, prefetcher=self.prefetcher,
+                                    contract=self.contract, workers=self.workers, device=self.device, observer=mix)
+            targets = self.targets
+            if mix is not None:
+                fit(predict_reads, codecs=(), commit=lambda group, results: None, reducer=None,
+                    progress=lambda done: journal.progress(phase="predict", groups_done=done))
+                widths = mix.choose()
+                self.outputs[0].sink.plan.decide(widths)
+                targets = tuple(replace(target, widths=widths) for target in targets)
+                evidence["predicted_errors"] = mix.predicted
+                evidence["hessians_kept"], evidence["hessians_rebuilt"] = mix.kept, mix.rebuilt
+                timing.mark("predict_ns")
+                journal.progress(phase="experts", groups_done=0)
+            fit(groups, codecs=targets, commit=commit, reducer=reducer, witness=self.witness, progress=progress,
+                original=original, means=means, beside=beside)
             journal.progress(phase="replay")
             combined = reducer.finish()
             if means is not None:

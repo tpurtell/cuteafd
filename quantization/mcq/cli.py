@@ -34,7 +34,7 @@ import sys
 import _thread
 import tomllib
 
-from . import naming, postpublish_inputs, profiles, publish as publishing, rotation as rotating, supervise
+from . import allocate, naming, postpublish_inputs, profiles, publish as publishing, rotation as rotating, supervise
 import hub_lfs
 from mc_postpublish import package_fence
 
@@ -51,6 +51,10 @@ RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "
 # And ``input_scales``, for FITQ alone: ``"gated"`` (the default) lets each core matrix keep its own input-channel scales in
 # ``suh`` where held-out rows show a gain (``encode.ForkCodec.encode_gated``); ``"signs"`` stores the input signs alone in
 # every matrix, replays no held-out records and is part of the identity.
+# And ``expert_widths``, two widths of the codebook such as [3, 4] or [4, 4.5]: the routed-expert matrices of the one
+# package take them, chosen inside the pass (``allocate``). ``expert_target`` is the mean of every decoder layer, such as
+# 4.125, and must give each layer a whole number of matrices; without it, half of them take each width. ``expert_bits``
+# stays the width of a drafter's experts.
 LONG_CONTEXT = ("full", "windowed")
 INPUT_SCALES = ("gated", "signs")
 
@@ -69,12 +73,15 @@ class Recipe:
     long_context: str = "full"
     rotation: str = "128"
     input_scales: str = "gated"
+    expert_widths: tuple | None = None
+    expert_target: int | float | None = None
 
     @classmethod
     def load(cls, path):
         from .calibrate import NumericContract
         document = tomllib.loads(Path(path).read_text())
-        refit = document.pop("refit_scales", 0)
+        refit, mix = document.pop("refit_scales", 0), document.pop("expert_widths", None)
+        target = document.pop("expert_target", None)
         if type(refit) is not int or refit < 0:
             raise ValueError("refit_scales is a number of rounds, 0 or more")
         long_context = document.pop("long_context", "full")
@@ -109,18 +116,30 @@ class Recipe:
         allowed = {field.name for field in fields(NumericContract)}
         if not isinstance(numerics, dict) or not {"covariance", "host_class"} <= numerics.keys() <= allowed:
             raise ValueError(f"[numerics] pins covariance and host_class, and may pin {sorted(allowed)}")
+        if mix is not None:
+            if (not isinstance(mix, list) or len(mix) != 2 or not all(map(naming.is_width, mix)) or not mix[0] < mix[1]
+                    or len(codebooks) != 1 or refit or variants[0][1] != bits):
+                raise ValueError("expert_widths is two widths, the lower one first, for a recipe with one codebook at "
+                                 "expert_bits and no scale refit")
+            target = sum(mix) / 2 if target is None else target
+            if type(target) not in (int, float) or not mix[0] < target < mix[1]:
+                raise ValueError(f"expert_target is a number between the two widths, not {target!r}")
+            target = int(target) if target == int(target) else target
+        elif target is not None:
+            raise ValueError("expert_target needs expert_widths")
         return cls(document["adapter"], Path(document["source"]),
                    tuple(entry if isinstance(entry, str) else dict(entry) for entry in codebooks), bits, tuple(widths),
                    document["panel_revision"], dict(numerics), Path(document["output"]),
-                   refit, long_context, rotation, input_scales)
+                   refit, long_context, rotation, input_scales, None if mix is None else tuple(mix), target)
 
     def contract(self):
         from .calibrate import NumericContract
         return NumericContract(**self.numerics)
 
     def variants(self):
-        """(codebook, expert width) of each package, in recipe order."""
-        return [_variant(entry, self.expert_bits) for entry in self.codebooks]
+        """(codebook, expert width) of each package, in recipe order; two widths count as their target."""
+        bits = self.expert_bits if self.expert_widths is None else self.expert_target
+        return [_variant(entry, bits) for entry in self.codebooks]
 
     def identity(self):
         """The recipe as the numeric identity sees it: no locations."""
@@ -130,7 +149,9 @@ class Recipe:
                     long_context=self.long_context,
                     **({"refit_scales": self.refit_scales} if self.refit_scales else {}),
                     **({"rotation": self.rotation} if self.rotation != "128" else {}),
-                    **({"input_scales": self.input_scales} if self.input_scales != "gated" else {}))
+                    **({"input_scales": self.input_scales} if self.input_scales != "gated" else {}),
+                    **({"expert_widths": list(self.expert_widths), "expert_target": self.expert_target}
+                       if self.expert_widths else {}))
 
 
 def _variant(entry, bits):
@@ -285,7 +306,7 @@ def _output_key(recipe, package):
 def _planned(adapter_class, source, recipe, adapter, units, bits):
     """The adapter a package's file plan comes from: the pass's own, or for a package whose experts
     take another width the same units at that width (the plan reads geometry only)."""
-    if bits == recipe.expert_bits:
+    if bits == recipe.expert_bits or recipe.expert_widths is not None:
         return adapter
     return adapter_class(source, [], units=units, **_options(recipe, bits))
 
@@ -294,7 +315,9 @@ def _plan(recipe, adapter, codebook):
     """The file plan at the recipe's rotation; a plain package exactly when the recipe asks for one."""
     from . import writer
     rotation = rotating.for_recipe(recipe.rotation, type(adapter)) if codebook.states_rotation else rotating.NARROW
-    plan = writer.Plan(adapter, codebook, rotation=rotation)
+    mix = None if recipe.expert_widths is None else allocate.Split(
+        recipe.expert_widths, recipe.expert_target, allocate.matrices(adapter), codebook)
+    plan = writer.Plan(adapter, codebook, rotation=rotation, mix=mix)
     if plan.plain != (not recipe.core_widths):
         raise ValueError(f"core widths {list(recipe.core_widths)} but the adapter plans "
                          f"{'no' if plan.plain else 'a'} quantized core")
@@ -304,11 +327,12 @@ def _plan(recipe, adapter, codebook):
 def _identity(recipe, root, source, adapter, **scope):
     """Everything that decides the numbers: source, corpus, recipe, contract, the fork and the
     adapter's vendor pins, and the numeric source files. ``scope`` adds a run's unit list."""
-    from . import calibrate, encode, fork, journal as journaling
+    from . import calibrate, encode, fork, journal as journaling, predict
     return journaling.numeric_identity(
         source=source.identity(), corpus=journaling.file_digest(Path(root) / "corpus/manifest.json"),
         recipe=dict(recipe.identity(), pins=adapter.pins(), **scope), fork_pin=fork.pin(),
-        numeric_files=[calibrate.__file__, encode.__file__, rotating.__file__, *adapter.numeric_files],
+        numeric_files=[calibrate.__file__, encode.__file__, rotating.__file__, *adapter.numeric_files,
+                       *([] if recipe.expert_widths is None else [allocate.__file__, predict.__file__])],
         contract=recipe.contract().identity())
 
 
@@ -382,7 +406,8 @@ def _pass(recipe, root, source, scope):
 
 def _outputs(recipe, rows, codecs, sinks):
     from . import calibrate
-    return [calibrate.Output(codecs[row.codebook], sinks.get(row.name), expert_bits=row.expert_bits,
+    return [calibrate.Output(codecs[row.codebook], sinks.get(row.name),
+                             expert_bits=row.expert_bits if recipe.expert_widths is None else recipe.expert_bits,
                              name=_output_key(recipe, row), scales={None: None, False: "plain", True: "refit"}[row.refit])
             for row in rows]
 
@@ -463,7 +488,8 @@ def _admit_memory(adapter, read_plan, profile, workers, device, budgets, held_ou
 
 
 def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, device, budgets, held_out):
-    """Fail closed before the probe and layer 0: the memory and the disk peak."""
+    """Fail closed before the probe and layer 0: the memory and the disk peak. Returns the device bytes that nobody
+    planned for."""
     from . import source as sourcing
     memory = _admit_memory(adapter, read_plan, profile, workers, device, budgets, held_out)
     free_bytes = (budgets or {}).get("disk_free") or {str(path): shutil.disk_usage(path).free
@@ -478,6 +504,7 @@ def _admit(journal, adapter, plans, read_plan, profile, workers, recipe, root, d
         if sum(owners.values()) > free:
             raise sourcing.InsufficientDisk(f"{path} cannot hold {sum(owners.values())} bytes (free {free}): {owners}")
     journal.event("admission", memory=memory, disk=disk)
+    return min(row["available"] - row["required"] for row in memory["pools"] if row["pool"] != "host RAM")
 
 
 def _reply_ref(root, adapter, records, dataset, commit):
@@ -559,8 +586,9 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                                      provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits,
                                                      **({} if row.refit is None else {"scale_refit": row.refit})))
              for row in rows}
+    mix = plans[rows[0].name].mix
     read_plan = [group for unit in adapter.units() if unit not in journal.sealed
-                 for group in adapter.read_plan(unit)]
+                 for group in calibrate.read_plan(adapter, unit, mix=mix)]
     workers = profile.workers if workers is None else workers
     watchdog = None
     # A few held-out records travel beside the pass, in forwards of their own.
@@ -581,8 +609,8 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
         if sums is not None:
             sums.check(journal)
         if read_plan:
-            _admit(journal, adapter, list(plans.values()), read_plan, profile, workers, recipe, root, device,
-                   budgets, held_out)
+            room = _admit(journal, adapter, list(plans.values()), read_plan, profile, workers, recipe, root, device,
+                          budgets, held_out)
             _probe(recipe, root, device, workers, budgets, gpu_memory, source, rows, codecs, held_out, adapter)
             watchdog = journaling.Watchdog(
                 journal, lambda progress: (journal.event("stall", **progress),
@@ -592,10 +620,12 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                 calibrate.CausalPass(adapter, prefetcher, journal, _outputs(recipe, rows, codecs, sinks),
                                      contract=contract, profile=profile, device=device, workers=workers,
                                      witness=witness, hooks=dict(hooks or {}, seal=seal), held_out=held_out,
-                                     reply_ref=sums, carried=carried).run()
+                                     reply_ref=sums, carried=carried, mix=mix, mix_room=room).run()
         result = dict(status="pilot", units=journal.sealed, output=str(recipe.output),
                       packages={row.name: dict(codebook=row.codebook, expert_bits=row.expert_bits,
                                                output=str(row.output)) for row in rows})
+        for sink in sinks.values():
+            sink.fill_headers()
         if adapter.complete:
             reply = None if sums is None else _reply_ref(root, adapter, records, manifest["dataset"], commit)
             result = dict(status="complete", output=str(recipe.output),
@@ -623,12 +653,12 @@ def verify(recipe, root, *, device, layers=None, codebook=None, planner=None, pl
 
 
 def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exhaustive, baseline, acquire):
-    from . import adapters, journal as journaling, verify as verifying
+    from . import adapters, journal as journaling, verify as verifying, writer
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     package = _package(recipe, source, root, codebook)
     codec = package.codec()
-    options = _options(recipe, package.expert_bits)
+    options = _options(recipe, None if recipe.expert_widths is not None else package.expert_bits)
     subject = adapter_class(source, [], units=_pilot(adapter_class, source, recipe, layers), **options)
     plan = _plan(recipe, subject, codec.codebook)
     done = json.loads((root / "run.json").read_text()) if (root / "run.json").exists() else {}
@@ -636,6 +666,8 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
         raise ValueError("this needs a finished run of the same source, recipe, numerics contract, pins, corpus, code "
                          "and layers in the run root")
     acquire()
+    if plan.mix is not None:
+        writer.decide_stored(plan, root / "journal/metrics" / package.name, subject.units())
     output = package.output
     report = dict(status="pilot-passed", output=str(output), codebook=package.codebook,
                   expert_bits=package.expert_bits, repo=package.repo,

@@ -67,15 +67,15 @@ def test_package_names_refuse_an_invalid_codebook(codebook):
         naming.package_name("org/Model", codebook, 4, mc=True)
 
 
-@pytest.mark.parametrize("bits", [0, -2, 2.0, 2.3, True, "2.5", None, float("nan")])
+@pytest.mark.parametrize("bits", [0, -2, 2.0, True, "2.5", None, float("nan"), float("inf")])
 def test_package_names_refuse_an_invalid_width(bits):
-    # A width is a positive integer or a non-integer rate with whole int16 tiles (16 * bits), like 2.5.
+    # A name states a positive integer or a non-integer number: a width like 2.5, or the mean of two widths.
     with pytest.raises(ValueError, match="invalid codebook"):
         naming.package_name("org/Model", "fitq", bits, mc=True)
 
 
 def test_width_tags_spell_a_non_integer_rate_with_p():
-    assert [naming.width_tag(bits) for bits in (2, 2.5, 3, 8)] == ["2", "2p5", "3", "8"]
+    assert [naming.width_tag(bits) for bits in (2, 2.5, 3, 4.125, 8)] == ["2", "2p5", "3", "4p125", "8"]
     assert naming.is_width(2.5) and naming.is_width(3.125) and not naming.is_width(2.3) and not naming.is_width(2.0)
 
 

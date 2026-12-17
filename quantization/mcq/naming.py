@@ -2,7 +2,8 @@
 
 The codebook takes the place of the old ``EXL3`` token: ``<Model>-<CODEBOOK>-K<bits>-MC`` for an MC
 package and ``<Model>-<CODEBOOK>-K<bits>`` for a plain one, for example
-``Qwen4-35B-A3B-MCG-K4-MC``; a non-integer width is spelled with ``P`` (``-FITQp-K2P5-MC``). The ``fitq``
+``Qwen4-35B-A3B-MCG-K4-MC``; a non-integer width, or the mean of routed experts at
+two widths, is spelled with ``P`` (``-FITQp-K2P5-MC``, ``-FITQp-K4P125-MC``). The ``fitq``
 codebook is FITQp, spelled ``FITQp`` (TJ, CuteAFD #797): ``Qwen4-35B-A3B-FITQp-K3-MC``.
 ``<Model>`` is the source repository's name without a ``-BF16`` suffix. A package whose scales were refitted to its
 codes (#780, a pass with ``refit_scales``) adds ``-REFIT`` after the width: ``Qwen4-35B-A3B-MUL1-K2-REFIT-MC``. FITQ
@@ -12,6 +13,7 @@ The same name is the package directory under the recipe's ``output`` and the rep
 """
 from __future__ import annotations
 
+import math
 import re
 
 ORGANIZATION = "wrldsuksgo2mars"
@@ -36,15 +38,21 @@ def is_width(bits):
     return type(bits) is float and bits > 0 and not bits.is_integer() and (16 * bits).is_integer()
 
 
+def is_mean(bits):
+    """A width, or the mean of routed experts at two widths, such as 4.125. Whether a model's layers can meet it is
+    ``allocate``'s call."""
+    return is_width(bits) or type(bits) is float and 1 < bits < math.inf and not bits.is_integer()
+
+
 def width_tag(bits):
     """``bits`` in names and keys: ``4`` -> ``"4"``, ``2.5`` -> ``"2p5"`` (no dot in a name or a path)."""
-    if not is_width(bits):
+    if not is_mean(bits):
         raise ValueError(f"invalid expert width {bits!r}")
     return str(bits) if type(bits) is int else str(bits).replace(".", "p")
 
 
 def package_name(source_repo, codebook, expert_bits, *, mc, refit=False):
-    if not re.fullmatch(r"[a-z0-9]+", codebook) or not is_width(expert_bits):
+    if not re.fullmatch(r"[a-z0-9]+", codebook) or not is_mean(expert_bits):
         raise ValueError(f"invalid codebook {codebook!r} or expert width {expert_bits!r}")
     token = _TOKENS.get(codebook, codebook.upper())
     return (f"{model_name(source_repo)}-{token}-K{width_tag(expert_bits).upper()}"
