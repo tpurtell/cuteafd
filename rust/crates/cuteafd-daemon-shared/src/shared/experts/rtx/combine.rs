@@ -56,6 +56,25 @@ impl<'a> FusedCombine<'a> {
         })
     }
 
+    /// Host-memory stand-ins matching `native/shared/cuda/route_reduce.cu` (`rtx_tp2_partial`
+    /// and `rtx_tp2_sum`), for CPU tests of wrappers built on [`FusedCombine`].
+    /// # Safety
+    /// Callers must pass live, disjoint host-memory pointers for every operand, as the CPU
+    /// lifetime fixture allocates.
+    #[cfg(any(test, feature = "test-support"))]
+    pub unsafe fn from_host_kernels_for_tests(library: &'a NativeLibrary, exchange: ExchangeDtype) -> Self {
+        Self {
+            kernels: RtxTp2Combine::from_host_kernels_for_tests(
+                library,
+                host_kernels::partial,
+                host_kernels::sum,
+                None,
+                None,
+            ),
+            exchange,
+        }
+    }
+
     /// Bytes of one rank's exchange payload for `rows` rows of `hidden`.
     pub fn payload_bytes(&self, rows: usize, hidden: usize) -> usize {
         rows * hidden * self.exchange.element_bytes()
@@ -954,5 +973,87 @@ mod fused_sum_live_tests {
             assert_eq!(CALLS.lock().unwrap().len(), 2, "a bucketed sum must never fall back to the exact-row sum");
         }
         Ok(())
+    }
+}
+
+/// Host stand-ins for `native/shared/cuda/route_reduce.cu` (`rtx_tp2_partial`, `rtx_tp2_sum`)
+/// used by CPU tests on host-memory device fixtures.
+#[cfg(any(test, feature = "test-support"))]
+pub mod host_kernels {
+    use std::ffi::c_void;
+
+    pub fn f32_of(bits: u16) -> f32 {
+        f32::from_bits(u32::from(bits) << 16)
+    }
+
+    /// Nearest BF16, ties to even, matching `__float2bfloat16_rn` on finite floats.
+    pub fn bf16_of(value: f32) -> u16 {
+        let bits = value.to_bits();
+        ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+    }
+
+    /// Host counterpart of `cuteafd_rtx_tp2_partial_async` (`route_reduce.cu:615-636`).
+    /// Either `routed` or `shared` may be null; `out` and `count > 0` are required.
+    /// # Safety
+    /// Non-null pointers must address `count` initialized (or writable) host elements.
+    pub unsafe extern "C" fn partial(
+        routed: *const f32,
+        shared: *const u16,
+        out: *mut c_void,
+        count: u64,
+        dtype: u32,
+        _stream: *mut c_void,
+    ) -> i32 {
+        if count == 0 || dtype > 1 || out.is_null() {
+            return 1;
+        }
+        for i in 0..count as usize {
+            // SAFETY: caller's host-memory fixture buffers cover `count` elements.
+            unsafe {
+                let mut value = if routed.is_null() { 0.0 } else { *routed.add(i) };
+                if !shared.is_null() {
+                    value += f32_of(*shared.add(i));
+                }
+                if dtype == 1 {
+                    *out.cast::<f32>().add(i) = value;
+                } else {
+                    *out.cast::<u16>().add(i) = bf16_of(value);
+                }
+            }
+        }
+        0
+    }
+
+    /// Host counterpart of `cuteafd_rtx_tp2_sum_async` (`route_reduce.cu:638-658`).
+    /// # Safety
+    /// All three pointers must address `count` host elements of the selected dtype.
+    pub unsafe extern "C" fn sum(
+        rank0: *const c_void,
+        rank1: *const c_void,
+        out: *mut u16,
+        count: u64,
+        dtype: u32,
+        _stream: *mut c_void,
+    ) -> i32 {
+        if count == 0 || dtype > 1 || rank0.is_null() || rank1.is_null() || out.is_null() {
+            return 1;
+        }
+        for i in 0..count as usize {
+            // SAFETY: caller's host-memory fixture buffers cover `count` elements.
+            unsafe {
+                let a = if dtype == 1 {
+                    *rank0.cast::<f32>().add(i)
+                } else {
+                    f32_of(*rank0.cast::<u16>().add(i))
+                };
+                let b = if dtype == 1 {
+                    *rank1.cast::<f32>().add(i)
+                } else {
+                    f32_of(*rank1.cast::<u16>().add(i))
+                };
+                *out.add(i) = bf16_of(a + b);
+            }
+        }
+        0
     }
 }

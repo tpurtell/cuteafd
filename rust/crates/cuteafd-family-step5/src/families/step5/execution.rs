@@ -645,8 +645,10 @@ fn scratch_layout(unit: usize) -> ScratchLayout {
 impl<'a> Tp2Onboard<'a> {
     /// #2544: resolve both ranks' lazy backend capacities and combine first use
     /// at startup, before any peer wait exists, on each rank's lane stream.
-    /// Lane 0's admitted scratch holds valid maximum-row routes and zero wire
-    /// rows; its partial plane takes the discarded output.
+    /// Lane 0's admitted scratch holds valid maximum-row routes and zero input
+    /// rows; its partial plane takes the discarded output. Passes the same null
+    /// shared half as `tp2_ffn` (Step-5 adds its shared expert in `finish_ffn`),
+    /// so startup exercises the real step combine path (#947).
     fn prime(&self, devices: &[Device<'a>], unit: usize, layout: &ScratchLayout) -> Result<()> {
         use crate::shared::experts::rtx::{ExpertInput, Routes};
         let ids = (0..unit * 8).map(|i| u32::try_from(i % super::routed::EXPERTS).map(u32::to_le_bytes))
@@ -657,17 +659,15 @@ impl<'a> Tp2Onboard<'a> {
             let at = |offset: usize| scratch.ptr.cast::<u8>().wrapping_add(offset).cast::<c_void>();
             device.run(|| {
                 device.library.cuda_zero_bytes(scratch, scratch.bytes)?;
-                device.library.copy_h2d(CuteafdDeviceBuffer { ptr: at(layout.ids), bytes: ids.len(), ..scratch }, &ids)?;
-                // Zero BF16 rows: the shared operand a BF16 combine adds.
-                device.library.cuda_zero_bytes(self.incoming[rank].buffer, self.incoming[rank].buffer.bytes)
+                device.library.copy_h2d(CuteafdDeviceBuffer { ptr: at(layout.ids), bytes: ids.len(), ..scratch }, &ids)
             })?;
             let input = if self.pair.uses_fp8_input() { ExpertInput::Fp8K32(at(layout.input)) }
                 else { ExpertInput::Bf16(at(layout.input)) };
             // SAFETY: initialized maximum-row routes/input in this rank's admitted
-            // scratch, a disjoint zero shared operand and partial output, all live
-            // on the drained startup stream with no peer wait queued.
+            // scratch and a disjoint partial output, all live on the drained
+            // startup stream with no peer wait queued.
             unsafe { self.pair.prime(rank, input, Routes { ids: at(layout.ids), weights: at(layout.weights) }, unit,
-                self.incoming[rank].buffer.ptr.cast(), self.partial[rank].buffer.ptr)?; }
+                std::ptr::null(), self.partial[rank].buffer.ptr)?; }
         }
         Ok(())
     }
@@ -2557,6 +2557,11 @@ mod admission_tests {
         assert!(primed < bind.find("Some(onboard)").unwrap() && primed < bind.find("let execution = Self {").unwrap());
         let prime = source.split("    fn prime(&self, devices: &[Device<'a>]").nth(1).unwrap().split("\n    }\n").next().unwrap();
         assert!(prime.contains("for rank in 0..2") && prime.contains("self.pair.prime(rank,"));
+        assert!(
+            prime.contains("std::ptr::null(), self.partial[rank].buffer.ptr")
+                && !prime.contains("self.incoming"),
+            "Tp2Onboard::prime must pass the same null shared half as tp2_ffn (#947)"
+        );
     }
 
     #[test]
@@ -3058,6 +3063,211 @@ mod decode_extent_tests {
         slot = Some(3);
         let stale = consume_prefused(&mut slot, 1, 7).unwrap_err().to_string();
         assert!(stale.contains("stale prefused FFN 3 on rank 1 at layer 7"), "got: {stale}");
+        Ok(())
+    }
+
+    /// #947: Step-5 TP2 onboarding passes a null shared half in both `Tp2Onboard::prime`
+    /// and `tp2_ffn` (the shared expert is added in `finish_ffn`). Exercise real `Tp2Onboard`
+    /// priming and steps on CPU for BF16 partials (FP8 / NVFP4, at both SM-copy decode and
+    /// D2D-copy prefill widths) and FP32 partials (EXL3) without `cuteafd_peer_add_bf16_async`.
+    #[test]
+    fn tp2_onboard_prime_and_steps_exercise_null_shared_for_fp8_and_exl3() -> Result<()> {
+        use crate::shared::{
+            experts::rtx::{
+                combine::host_kernels::{bf16_of, f32_of},
+                pair::Pair,
+                ExchangeDtype, ExpertInput, FusedCombine, PartialDtype, Routes, RtxExpertLayer, RtxShard,
+            },
+            memory::device::{Allocation, Device, Stream, DECODE_PEER_COPY_BYTES},
+            peer_split::RankDevice,
+        };
+        struct Step5HostHalf<'a> {
+            rank: u8,
+            partial: PartialDtype,
+            fp8_input: bool,
+            output: Allocation<'a>,
+        }
+        impl RtxExpertLayer for Step5HostHalf<'_> {
+            fn shard(&self) -> RtxShard { RtxShard::Tp2 { rank: self.rank } }
+            fn partial(&self) -> PartialDtype { self.partial }
+            fn uses_fp8_input(&self) -> bool { self.fp8_input }
+            fn layers(&self) -> &[usize] { &[3, 4] }
+            fn device(&self) -> i32 { self.output.device.id }
+            fn workspace_bytes(&self) -> usize { self.output.buffer.bytes }
+            fn output(&self) -> *mut c_void { self.output.buffer.ptr }
+            unsafe fn enqueue(&mut self, layer: usize, rows: usize, input: ExpertInput, routes: Routes,
+                stream: *mut c_void, _: &mut dyn FnMut()) -> Result<()> {
+                let ptr = match (self.fp8_input, input) {
+                    (true, ExpertInput::Fp8K32(ptr)) | (false, ExpertInput::Bf16(ptr)) => ptr,
+                    _ => anyhow::bail!("Step-5 host half input dtype mismatch"),
+                };
+                let stride = if self.fp8_input { H + H / 32 } else { H * 2 };
+                // SAFETY: fixture buffers are host memory; drain orders peer-broadcast input/routes.
+                unsafe {
+                    self.output.device.library.cuda_stream_synchronize(stream)?;
+                    let inp = std::slice::from_raw_parts(ptr.cast::<u8>(), rows * stride);
+                    let ids = std::slice::from_raw_parts(routes.ids.cast::<u32>(), rows * 8);
+                    for row in 0..rows {
+                        let head = if self.fp8_input {
+                            f32::from(inp[row * stride]) * 0.25
+                        } else {
+                            f32_of(u16::from_le_bytes([inp[row * stride], inp[row * stride + 1]]))
+                        };
+                        let val = head + (ids[row * 8] as usize + layer + usize::from(self.rank) * 5 + 1) as f32 * 0.125;
+                        match self.partial {
+                            PartialDtype::Bf16 => {
+                                let bits = bf16_of(val);
+                                let dst = std::slice::from_raw_parts_mut(
+                                    self.output.buffer.ptr.cast::<u16>().add(row * H), H);
+                                dst.fill(bits);
+                            }
+                            PartialDtype::F32 => {
+                                let dst = std::slice::from_raw_parts_mut(
+                                    self.output.buffer.ptr.cast::<f32>().add(row * H), H);
+                                dst.fill(val);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        fixture.peer_ordering_model(&library)?;
+        let devices = [0, 1].map(|id| Device { library: &library, id });
+        let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+        let rank_devices = [0, 1].map(|r| RankDevice { device: devices[r].id, stream: streams[r].raw });
+
+        // Test FP8/NVFP4 (BF16 partials, BF16 input) at both decode SM-copy width (unit=4)
+        // and prefill D2D-copy width (unit=128 > DECODE_PEER_COPY_BYTES), plus EXL3 (F32 partials).
+        for (partial, fp8_input, unit) in [
+            (PartialDtype::Bf16, false, 4usize),
+            (PartialDtype::Bf16, false, 128usize),
+            (PartialDtype::F32, true, 4usize),
+        ] {
+            let elem_bytes = if partial == PartialDtype::F32 { 4 } else { 2 };
+            let partial_bytes = unit * H * 2;
+            if unit == 128 {
+                assert!(partial_bytes > DECODE_PEER_COPY_BYTES);
+            } else {
+                assert!(partial_bytes <= DECODE_PEER_COPY_BYTES);
+            }
+            let input_row = if fp8_input { H + H / 32 } else { H * 2 };
+            let layout = scratch_layout(unit);
+            let scratch_bytes = layout.input + unit * input_row;
+            let ranks: [Box<dyn RtxExpertLayer>; 2] = [0, 1].map(|r| {
+                Box::new(Step5HostHalf {
+                    rank: r as u8,
+                    partial,
+                    fp8_input,
+                    output: Allocation::new(devices[r], unit * H * elem_bytes, crate::shared::memory::TEST).unwrap(),
+                }) as Box<dyn RtxExpertLayer>
+            });
+            let mut pair = Pair::new_with_wire(
+                &library,
+                rank_devices,
+                ranks,
+                H,
+                8,
+                unit,
+                unit.min(64),
+                1,
+                ExchangeDtype::Bf16,
+                true,
+            )?;
+            if partial == PartialDtype::F32 {
+                // SAFETY: host stand-ins operate on host-memory fixture buffers.
+                pair.combine = unsafe { FusedCombine::from_host_kernels_for_tests(&library, ExchangeDtype::Bf16) };
+            }
+            let onboard = Tp2Onboard {
+                pair,
+                partial: [0, 1].map(|r| Allocation::new(devices[r], partial_bytes, crate::shared::memory::TEST).unwrap()),
+                incoming: [0, 1].map(|r| Allocation::new(devices[r], partial_bytes, crate::shared::memory::TEST).unwrap()),
+                owner_incoming: [0, 1].map(|r| Allocation::new(devices[r], partial_bytes, crate::shared::memory::TEST).unwrap()),
+                scratch: [0, 1].map(|r| Allocation::new(devices[r], scratch_bytes, crate::shared::memory::TEST).unwrap()),
+                broadcast_logged: vec![Cell::new(false); 6],
+            };
+            // Canary `incoming` before `prime`: `Tp2Onboard::prime` must not zero or pass it as a fake shared half.
+            let canary = vec![0x5Au8; partial_bytes];
+            for r in 0..2 {
+                devices[r].run(|| library.copy_h2d(onboard.incoming[r].buffer, &canary))?;
+            }
+
+            onboard.prime(&devices, unit, &layout)?;
+
+            for r in 0..2 {
+                let mut got_incoming = vec![0u8; partial_bytes];
+                streams[r].copy_d2h(&mut got_incoming, onboard.incoming[r].buffer)?;
+                assert_eq!(got_incoming, canary, "prime must not overwrite incoming as a fake shared half");
+                let mut got_partial = vec![0u8; partial_bytes];
+                streams[r].copy_d2h(&mut got_partial, onboard.partial[r].buffer)?;
+                for row in 0..unit {
+                    let expected = bf16_of(((row * 8) % super::super::routed::EXPERTS + 3 + r * 5 + 1) as f32 * 0.125).to_le_bytes();
+                    assert_eq!(&got_partial[row * H * 2..row * H * 2 + 2], &expected,
+                        "prime partial mismatch partial={partial:?} unit={unit} rank={r} row={row}");
+                }
+            }
+
+            // Also run one head-split (`enqueue`) and one whole-layer broadcast (`enqueue_from`)
+            // step with `std::ptr::null()`, exactly as `tp2_ffn` does.
+            let step_rows = 2usize;
+            let step_bytes = step_rows * H * 2;
+            let ids: Vec<u32> = (0..step_rows * 8).map(|i| ((i + 7) % super::super::routed::EXPERTS) as u32).collect();
+            let id_bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let weight_bytes = vec![0u8; step_rows * 8 * 4];
+            let input_bytes = if fp8_input {
+                vec![8u8; step_rows * input_row]
+            } else {
+                bf16_of(1.5).to_le_bytes().repeat(step_rows * H)
+            };
+            let step_inputs = [0, 1].map(|r| Allocation::new(devices[r], input_bytes.len(), crate::shared::memory::TEST).unwrap());
+            let step_ids = [0, 1].map(|r| Allocation::new(devices[r], id_bytes.len(), crate::shared::memory::TEST).unwrap());
+            let step_weights = [0, 1].map(|r| Allocation::new(devices[r], weight_bytes.len(), crate::shared::memory::TEST).unwrap());
+            for r in 0..2 {
+                devices[r].run(|| {
+                    library.copy_h2d(step_inputs[r].buffer, &input_bytes)?;
+                    library.copy_h2d(step_ids[r].buffer, &id_bytes)?;
+                    library.copy_h2d(step_weights[r].buffer, &weight_bytes)
+                })?;
+            }
+            for source in [None, Some(0usize)] {
+                for r in 0..2 {
+                    devices[r].run(|| library.cuda_zero_bytes(onboard.partial[r].buffer, step_bytes))?;
+                }
+                for r in 0..2 {
+                    let (inp, rt) = if source.is_some_and(|owner| owner != r) {
+                        (ExpertInput::Fp8K32(std::ptr::null_mut()),
+                            Routes { ids: std::ptr::null_mut(), weights: std::ptr::null_mut() })
+                    } else {
+                        let inp = if fp8_input { ExpertInput::Fp8K32(step_inputs[r].buffer.ptr) }
+                            else { ExpertInput::Bf16(step_inputs[r].buffer.ptr) };
+                        (inp, Routes { ids: step_ids[r].buffer.ptr, weights: step_weights[r].buffer.ptr })
+                    };
+                    // SAFETY: live disjoint buffers on rank streams.
+                    unsafe {
+                        match source {
+                            None => onboard.pair.enqueue(r, 4, 0, step_rows, inp, rt,
+                                onboard.scratch[r].buffer, std::ptr::null(), onboard.partial[r].buffer.ptr, &mut || {})?,
+                            Some(owner) => onboard.pair.enqueue_from(r, owner, 4, 0, step_rows, inp, rt,
+                                onboard.scratch[r].buffer, std::ptr::null(), onboard.partial[r].buffer.ptr, &mut || {})?,
+                        }
+                    }
+                }
+                for stream in &streams { stream.drain()?; }
+                let head = if fp8_input { 8.0 * 0.25 } else { 1.5 };
+                for r in 0..2 {
+                    let mut got = vec![0u8; step_bytes];
+                    streams[r].copy_d2h(&mut got, onboard.partial[r].buffer)?;
+                    for row in 0..step_rows {
+                        let expected = bf16_of(head + (ids[row * 8] as usize + 4 + r * 5 + 1) as f32 * 0.125).to_le_bytes();
+                        assert_eq!(&got[row * H * 2..row * H * 2 + 2], &expected,
+                            "step partial mismatch partial={partial:?} unit={unit} source={source:?} rank={r} row={row}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
