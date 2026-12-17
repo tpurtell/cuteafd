@@ -313,7 +313,8 @@ impl Opened {
             let directories = cuteafd_core::Exl3RowPolicy::for_geometry(cuteafd_core::ExpertGeometry::QWEN4)
                 .capacities(rows)?.into_iter().map(|capacity| package.join(format!("m{capacity}"))).collect::<Vec<_>>();
             Some(devices[0].run(|| crate::shared::experts::exl3::execution::Exl3Workspace::serial(
-                &self.library, &directories, crate::shared::experts::exl3::execution::Exl3Epilogue::Sum,
+                &self.library, &directories, Exl3Tp2::input_format_for(cuteafd_core::ExpertGeometry::QWEN4),
+                crate::shared::experts::exl3::execution::Exl3Epilogue::Sum,
                 streams[0], rows * self.cfg.hidden * 4))?)
         } else { None };
         let local = if layers.is_empty() { None } else if gpus == 1 {

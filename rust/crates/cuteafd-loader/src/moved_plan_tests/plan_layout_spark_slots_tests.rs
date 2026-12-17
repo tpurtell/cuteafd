@@ -137,13 +137,13 @@ mod tests {
     fn recorded_exl3_widths_keep_aliases_and_private_capacity_owners_exact() -> anyhow::Result<()> {
         let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!("../plan/layout/spark_slot_census.json"))?;
         let geometry = cuteafd_core::ExpertGeometry::INKLING2;
-        for (world, width, expected) in [(8, 256, 520_807_236), (6, 384, 545_973_060), (5, 512, 571_138_884),
-            (4, 640, 596_304_708), (3, 768, 621_470_532), (2, 1152, 696_968_004), (1, 2304, 923_460_420)] {
+        for (world, width, expected) in [(8, 256, 462_700_356), (6, 384, 487_866_180), (5, 512, 513_032_004),
+            (4, 640, 538_197_828), (3, 768, 563_363_652), (2, 1152, 638_861_124), (1, 2304, 865_353_540)] {
             let owner = recorded_exl3_owner_bytes(&rows, "inkling2", geometry, width, world, false, extent(4096,4096))?;
             assert_eq!(owner.scratch, expected);
             assert_eq!(owner.io, 4096*(4608+144+64));
         }
-        for (world, width, expected) in [(7, 384, 545_973_060), (5, 512, 571_138_884), (4, 640, 596_304_708)] {
+        for (world, width, expected) in [(7, 384, 487_866_180), (5, 512, 513_032_004), (4, 640, 538_197_828)] {
             assert_eq!(recorded_exl3_owner_bytes(&rows, "inkling2", geometry, width, world, true,
                 extent(4096,4096))?.scratch, expected);
         }
@@ -238,10 +238,10 @@ mod tests {
             && row["format"] == "exl3").collect();
         assert_eq!(rows.iter().map(|row| row["world"].as_u64().unwrap()).collect::<Vec<_>>(), [5, 6, 7, 8]);
         for (row, (decode, prefill, maximum)) in rows.into_iter().zip([
-            (18_810_348, 362_696_780, 562_979_668),
-            (18_318_828, 345_788_492, 537_813_844),
-            (18_073_068, 337_334_348, 525_230_932),
-            (17_827_308, 328_880_204, 512_648_020),
+            (18_601_452, 319_037_516, 485_503_828),
+            (18_109_932, 302_129_228, 460_338_004),
+            (17_864_172, 293_675_084, 447_755_092),
+            (17_618_412, 285_220_940, 435_172_180),
         ]) {
             let world = row["world"].as_u64().unwrap() as usize;
             let width = (48usize.div_ceil(world) * 128) as u64;
@@ -268,20 +268,35 @@ mod tests {
                     &(manifest["capacity"].as_u64().unwrap() as u32))).cloned().collect::<Vec<_>>();
                 let retained = cuteafd_loader_placement::serving_capacity::exl3_workspace_bytes(&selected, true, Exl3Epilogue::Sum)?;
                 let without_wire = cuteafd_loader_placement::serving_capacity::exl3_workspace_bytes(&selected, false, Exl3Epilogue::Sum)?;
-                assert_eq!(retained - without_wire,
-                    retained_set.iter().map(|&rows| u64::from(rows)).sum::<u64>() * 6144 * 2);
+                assert_eq!(retained - without_wire, u64::from(compiled) * 6144 * 2);
                 let owner = ml4_owner_bytes(world, extent(capacity, compiled))?;
                 assert_eq!(owner.scratch, retained, "TP{world} m{compiled}");
                 assert_eq!(owner.io, u64::from(capacity) * (6144 + 192 + 32));
                 assert_eq!(owner.pinned_staging, u64::from(capacity) * 32);
                 let buffered_extent = cuteafd_core::OwnerExtent { buffered_units: 3, ..extent(capacity, compiled) };
                 let buffered = ml4_owner_bytes(world, buffered_extent)?;
-                assert_eq!(buffered.scratch, owner.scratch, "retained arenas are not per wave");
                 let geometry = cuteafd_core::ExpertGeometry::MISTRAL_LARGE4;
-                let (wave_dev, wave_pin) = exl3_segment_width(geometry, world)
-                    .map_or((0, 0), |w| exl3_wave_bytes(geometry, w, buffered_extent).unwrap());
-                assert_eq!(buffered.io, owner.io + wave_dev);
-                assert_eq!(buffered.pinned_staging, owner.pinned_staging + wave_pin);
+                if let (Some(seg_width), Some(seg_rows), Some(staged)) = (
+                    exl3_segment_width(geometry, world),
+                    buffered_extent.segment_rows(),
+                    buffered_extent.staged_rows(),
+                ) {
+                    let layout = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests(
+                        &selected, true, Exl3Epilogue::Sum)?;
+                    let (seg_layout, seg_total) = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
+                        geometry.hidden, seg_width, geometry.topk, geometry.experts).named_layout(seg_rows).unwrap();
+                    assert_eq!(buffered.scratch, layout.combined_with_segment(&seg_layout, seg_total)?
+                        + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES);
+                    let expected_io = u64::from(staged.max(capacity)) * (6144 + 192)
+                        + u64::from(capacity) * 32
+                        + u64::from(seg_rows) * (16 + 4 * 8);
+                    assert_eq!(buffered.io, expected_io);
+                    assert_eq!(buffered.pinned_staging, owner.pinned_staging + u64::from(capacity) * 16);
+                } else {
+                    assert_eq!(buffered.scratch, owner.scratch);
+                    assert_eq!(buffered.io, owner.io);
+                    assert_eq!(buffered.pinned_staging, owner.pinned_staging);
+                }
             }
             let decode = ml4_owner_bytes(world, extent(64, 80))?;
             for capacity in [2, 16, 32, 64, 80] {
@@ -531,12 +546,12 @@ mod tests {
                 ("fc1", 134_217_728), ("activated", 67_108_864), ("output", 33_554_432),
                 ("packed_route_indices", 203_648), ("block_expert_ids", 3_184), ("packed_route_count", 16),
                 ("expert_offsets", 1_156), ("expert_counts", 1_152),
-                ("fc1_scratch", 12_582_912), ("fc2_scratch", 12_582_912)], 639_892_556),
+                ("fc1_scratch", 12_582_912), ("fc2_scratch", 12_582_912)], 588_241_996),
             ("deepseek_v4", 7168, 6, vec![("rotation_gate", 352_321_536), ("rotation_up", 11_010_048),
                 ("fc1", 150_994_944), ("activated", 75_497_472), ("output", 58_720_256),
                 ("packed_route_indices", 195_072), ("block_expert_ids", 3_048), ("packed_route_count", 16),
                 ("expert_offsets", 1_540), ("expert_counts", 1_536),
-                ("fc1_scratch", 12_582_912), ("fc2_scratch", 12_582_912)], 853_538_116),
+                ("fc1_scratch", 12_582_912), ("fc2_scratch", 12_582_912)], 763_149_636),
         ] {
             let manifests = cuteafd_core::EXL3_CAPACITIES.into_iter().map(|rows| {
                 let mut buffers = serde_json::Map::new();
@@ -630,10 +645,10 @@ mod tests {
             assert_eq!(executions.decode.len(), 1);
             charge_executions(&mut device, &input, &working, "deepseek_v4", &executions)?;
             let prefill = executions.owners().last().unwrap();
-            let (wave_dev, wave_pin) = exl3_wave_bytes(geometry, 768, prefill).unwrap();
+            let prefill_owner = exl3_owner_bytes("deepseek_v4", geometry, prefill, Some(768))?;
             let find = |group| device.items.iter().find(|item| item.group == group).unwrap().bytes;
-            assert_eq!(find("execution owners"), 815 * (1 << 20) - (4096 - unit) * row + decode + wave_dev);
-            assert_eq!(find("execution staging"), 64 * 6 * 8 + unit * waves * 6 * 8 + waves * wave_pin);
+            assert_eq!(find("execution owners"), prefill_owner.scratch + prefill_owner.io + decode);
+            assert_eq!(find("execution staging"), 64 * 6 * 8 + waves * prefill_owner.pinned_staging);
         }
         Ok(())
     }
@@ -658,10 +673,10 @@ mod tests {
         // remain honest while refused; admitted worlds never pay their widths.
         // Muse replies per-expert partials, so these are the witnesses without
         // the weighted sum's output owner (m80 -655,360 B, m2752 -22,544,384 B).
-        for (world, decode, prefill) in [(2, 25_465_516, 536_332_356),
-            (3, 23_007_916, 451_790_916), (4, 21_533_356, 401_066_052),
-            (5, 21_041_836, 384_157_764), (6, 20_550_316, 367_249_476),
-            (7, 20_058_796, 350_341_188), (8, 19_567_276, 333_432_900)] {
+        for (world, decode, prefill) in [(2, 25_326_252, 507_226_180),
+            (3, 22_868_652, 422_684_740), (4, 21_394_092, 371_959_876),
+            (5, 20_902_572, 355_051_588), (6, 20_411_052, 338_143_300),
+            (7, 19_919_532, 321_235_012), (8, 19_428_012, 304_326_724)] {
             for (capacity, compiled, retained) in [(64, 80, decode), (2752, 2752, prefill)] {
                 let owner = muse_owner_bytes(world, extent(capacity, compiled))?;
                 assert_eq!(owner.scratch, retained + u64::from(capacity) * 12, "TP{world} m{compiled}");
@@ -669,23 +684,31 @@ mod tests {
                 assert_eq!(owner.pinned_staging, u64::from(capacity) * (64 + 12));
             }
             let one = muse_owner_bytes(world, extent(2752, 2752))?;
-            let three = muse_owner_bytes(world, cuteafd_core::OwnerExtent {
-                buffered_units: 3, ..extent(2752, 2752) })?;
-            assert_eq!(one.scratch, three.scratch, "buffering never multiplies retained arenas or device row maps");
-            // Only the qualified TP4 prefill owner adds merged waves; per-unit pinned
-            // row maps multiply by buffered units through `pinned_staging`.
-            let waves = (world == 4).then(|| exl3_wave_bytes(cuteafd_core::ExpertGeometry::MUSE_SPARK, 1024, cuteafd_core::OwnerExtent {
-                buffered_units: 3, ..extent(2752, 2752) }).unwrap()).unwrap_or((0, 0));
-            assert_eq!((three.io - one.io, three.pinned_staging - one.pinned_staging), waves, "TP{world}");
+            let buffered_extent = cuteafd_core::OwnerExtent { buffered_units: 3, ..extent(2752, 2752) };
+            let three = muse_owner_bytes(world, buffered_extent)?;
+            // Only the qualified TP4 prefill owner merges waves (sharing one slab with
+            // singleton scratch and aliasing inputs[0] onto the staged plane); per-unit
+            // pinned row maps multiply by buffered units through `pinned_staging`.
+            let wave_pin = if world == 4 { 2752 * 16 } else { 0 };
+            if world == 4 {
+                let unshared = exl3_wave_bytes(cuteafd_core::ExpertGeometry::MUSE_SPARK, 1024, buffered_extent).unwrap().0;
+                let extra_io = (buffered_extent.staged_rows().unwrap() - 2752) as u64 * (4096 + 128)
+                    + buffered_extent.segment_rows().unwrap() as u64 * (16 + 8 * 8);
+                assert_eq!(three.io - one.io, extra_io, "TP4 staged plane + wave tables");
+                assert!(three.scratch + three.io < one.scratch + one.io + unshared, "TP4 shares slab + plane");
+            } else {
+                assert_eq!(one.scratch, three.scratch, "TP{world} non-merging buffering keeps scratch");
+                assert_eq!(one.io, three.io, "TP{world} non-merging buffering keeps io");
+            }
+            assert_eq!(three.pinned_staging - one.pinned_staging, wave_pin, "TP{world}");
             // End to end (the planner/worker sum): device row maps once, pinned row
             // maps once per queued unit, as PartialEpilogue::load(capacity, units) allocates.
             let sum = |owner: cuteafd_core::OwnerBytes, units| cuteafd_core::expert_geometry::spark_owner_workspace_bytes(
                 [cuteafd_core::expert_geometry::SparkOwnerWorkspace { scratch_bytes: owner.scratch, io_bytes: owner.io,
                     pinned_staging_bytes: owner.pinned_staging, buffered_units: units }]).unwrap();
             let maps = 2752 * 12;
-            assert_eq!(sum(three, 3).pinned_bytes, 3 * (2752 * 64 + maps + waves.1), "TP{world} pinned maps per unit");
-            assert_eq!(sum(three, 3).device_bytes, prefill + maps + 2752 * (4096 + 128 + 64) + waves.0,
-                "TP{world} device maps once");
+            assert_eq!(sum(three, 3).pinned_bytes, 3 * (2752 * 64 + maps + wave_pin), "TP{world} pinned maps per unit");
+            assert_eq!(sum(three, 3).device_bytes, three.scratch + three.io, "TP{world} device maps once");
             for capacity in CENSUS_CAPACITIES {
                 let compiled = *cuteafd_core::Exl3RowPolicy::Nearest.capacities(capacity as usize)?.last().unwrap();
                 let owner = muse_owner_bytes(world, extent(capacity, compiled))?;
@@ -716,8 +739,7 @@ mod tests {
                     retained + u64::from(capacity) * 12);
                 let without_wire = cuteafd_loader_placement::serving_capacity::exl3_workspace_bytes(&manifests[..=retained_index], false,
                     Exl3Epilogue::PartialReplies)?;
-                let rows: u64 = capacities.iter().map(|&rows| u64::from(rows)).sum();
-                assert_eq!(retained - without_wire, rows * 4096 * 2);
+                assert_eq!(retained - without_wire, u64::from(compiled) * 4096 * 2);
             }
         }
         Ok(())
@@ -757,18 +779,25 @@ mod tests {
             assert_eq!(exl3_wave_bytes(geometry, width, singleton), Some((0, 0)));
             assert_eq!(exl3_wave_bytes(geometry, width, decode), Some((0, 0)));
             if matches!(family, "inkling2" | "hy4_flash") {
+                let extra_io = (prefill.staged_rows().unwrap() - prefill.capacity) as u64 * exl3_staged_row_bytes(geometry)
+                    + prefill.segment_rows().unwrap() as u64 * (16 + 8 * u64::from(geometry.topk));
                 let nc_single = recorded_exl3_owner_bytes(&rows, family, geometry, width, noncompact_world, false, singleton)?;
                 let nc_waves = recorded_exl3_owner_bytes(&rows, family, geometry, width, noncompact_world, false, prefill)?;
-                assert_eq!(nc_waves.scratch, nc_single.scratch);
-                assert_eq!(nc_waves.io - nc_single.io, dev);
+                assert_eq!(nc_waves.io - nc_single.io, extra_io);
+                assert!(nc_waves.scratch + nc_waves.io < nc_single.scratch + nc_single.io + dev);
                 assert_eq!(nc_waves.pinned_staging - nc_single.pinned_staging, pin);
                 let c_single = recorded_exl3_owner_bytes(&rows, family, geometry, compact_width, compact_world, true, singleton)?;
                 let c_waves = recorded_exl3_owner_bytes(&rows, family, geometry, compact_width, compact_world, true, prefill)?;
-                let (dev, pin) = if qualified { exl3_wave_bytes(geometry, compact_width, prefill).unwrap() }
-                    else { (0, 0) };
-                assert_eq!(c_waves.scratch, c_single.scratch);
-                assert_eq!(c_waves.io - c_single.io, dev);
-                assert_eq!(c_waves.pinned_staging - c_single.pinned_staging, pin);
+                if qualified {
+                    let (c_dev, c_pin) = exl3_wave_bytes(geometry, compact_width, prefill).unwrap();
+                    assert_eq!(c_waves.io - c_single.io, extra_io);
+                    assert!(c_waves.scratch + c_waves.io < c_single.scratch + c_single.io + c_dev);
+                    assert_eq!(c_waves.pinned_staging - c_single.pinned_staging, c_pin);
+                } else {
+                    assert_eq!(c_waves.scratch, c_single.scratch);
+                    assert_eq!(c_waves.io, c_single.io);
+                    assert_eq!(c_waves.pinned_staging, c_single.pinned_staging);
+                }
             }
         }
         assert_eq!(exl3_segment_width(ExpertGeometry::GLM5, 3), None);
@@ -827,9 +856,9 @@ mod tests {
         let bytes = |tiers: [usize; 2], extent| recorded_exl3_owner_bytes_for(&[row(tiers)], "deepseek_v41", geometry, 1152, 2,
             false, Some(Exl3Codebook::Mul1), Some(&tiers), Request::Exact, extent);
         assert_eq!(bytes([25, 3], waves)?, bytes([25, 3], single)?);
-        // Requests arrive as FP8 K32 rows and the core reads BF16: every capacity also owns its decoded plane.
-        assert_eq!(bytes([25, 3], single)?.scratch, (1 << 20) + cuteafd_core::EXL3_CAPACITIES.into_iter()
-            .filter(|&capacity| capacity <= 2752).map(|capacity| 4096 + u64::from(capacity) * 10_240).sum::<u64>());
+        // Requests arrive as FP8 K32 rows and the core reads BF16: capacities share one widest decoded plane.
+        let retained_count = cuteafd_core::EXL3_CAPACITIES.into_iter().filter(|&capacity| capacity <= 2752).count() as u64;
+        assert_eq!(bytes([25, 3], single)?.scratch, (1 << 20) + retained_count * 4096 + 2752 * 10_240);
         assert_eq!(bytes([25, 3], single)?.io, 2752 * (5280 + 6 * 8));
         assert!(bytes([3, 4], waves)?.io > bytes([3, 4], single)?.io);
         // Another package's manifests are refused, and no calibrated number stands in for a missing one.

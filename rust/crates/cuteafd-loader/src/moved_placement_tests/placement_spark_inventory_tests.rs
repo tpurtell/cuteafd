@@ -84,7 +84,7 @@ use serde_json::Value;
         assert_eq!(dev.iter().find(|i| i.group == "partial_nonfinite_zero").unwrap().bytes, partial.nonfinite_zero_bytes);
         assert_eq!(pin.iter().find(|i| i.group == "partial_row_map_staging").unwrap().bytes, partial.row_map_staging_total_bytes()?);
         assert_eq!(pin.iter().find(|i| i.group == "partial_nonfinite_status").unwrap().bytes, partial.nonfinite_status_total_bytes()?);
-        let expected_arena = 80 * 8 * 8192 * 2 + 3 * 16 + (1 + 16 + 80) * 8192 * 2;
+        let expected_arena = 80 * 8 * 8192 * 2 + 3 * 16 + 80 * 8192 * 2;
         assert_eq!(dev.iter().find(|i| i.group == "exl3_retained_capacity_arenas").unwrap().bytes, expected_arena);
 
         // Reject malformed Ergo manifests.

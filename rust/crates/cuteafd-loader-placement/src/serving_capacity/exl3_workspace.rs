@@ -125,7 +125,6 @@ impl Exl3WorkspaceLayout {
                 let index = capacities.iter().position(|&value| Some(value) == rows.parse().ok())
                     .ok_or_else(|| invalid(owner, "RTX capacity is not selected"))?;
                 match kind {
-                    "wire" => format!("execution.{index}.wire"),
                     "trellis_lut" => {
                         if lut_seen[index] {
                             return Err(invalid(owner, "duplicate RTX LUT allocation"));
@@ -189,6 +188,9 @@ impl Exl3WorkspaceLayout {
                 if name.is_empty() {
                     return Err(invalid("buffers", "empty buffer name"));
                 }
+                if name == "wire" {
+                    return Err(invalid(name, "reserved shared wire decode buffer name"));
+                }
                 let buffer = Buffer {
                     bytes: spec["bytes"]
                         .as_u64()
@@ -244,12 +246,14 @@ impl Exl3WorkspaceLayout {
                         .as_u64()
                         .filter(|&n| n > 0)
                         .ok_or_else(|| invalid("hidden", "missing or empty hidden extent"))?;
-                    let logical = product("EXL3 wire decode", &[rows, hidden, 2])?;
-                    owners.push(Exl3WorkspaceOwner {
-                        name: format!("{prefix}.wire"),
-                        bytes: align.physical_bytes("wire", logical)?,
-                        dtype: "bytes".into(),
-                    });
+                    let wire_bytes = product("EXL3 wire decode", &[rows, hidden, 2])?;
+                    let entry = shared
+                        .entry("wire".into())
+                        .or_insert((0, "bytes".into()));
+                    if entry.1 != "bytes" {
+                        return Err(invalid("wire", "shared wire arena has conflicting dtype"));
+                    }
+                    entry.0 = entry.0.max(wire_bytes);
                 }
                 None | Some("bf16") => (),
                 _ => return Err(invalid("input_format", "unknown wire representation")),
@@ -316,6 +320,50 @@ impl Exl3WorkspaceLayout {
                 .map(|owner| owner.bytes)
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// Mutually exclusive shared scratch owners (`shared.*`, including `shared.wire`)
+    /// in deterministic lexicographic order.
+    pub fn shared_owners(&self) -> impl Iterator<Item = (&str, u64, &str)> {
+        self.owners.iter().filter_map(|owner| {
+            owner
+                .name
+                .strip_prefix("shared.")
+                .map(|name| (name, owner.bytes, owner.dtype.as_str()))
+        })
+    }
+
+    /// Capacity-private device bytes (`zero_on_create` state and `trellis_lut` per
+    /// retained specialization) that can never alias shared scratch or segment arenas.
+    pub fn private_bytes(&self) -> Result<u64, CacheGeometryError> {
+        sum(
+            "EXL3 private capacity state",
+            &self
+                .owners
+                .iter()
+                .filter(|owner| !owner.name.starts_with("shared."))
+                .map(|owner| owner.bytes)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Total device scratch bytes when this owner's shared scratch (`shared.*`)
+    /// shares one backing slab with a serialized merged-wave segment arena
+    /// (`segment_layout`, `segment_total`): capacity-private state plus the packed
+    /// shared/segment slab.
+    pub fn combined_with_segment(
+        &self,
+        segment_layout: &[(&str, u64, u64)],
+        segment_total: u64,
+    ) -> Result<u64, CacheGeometryError> {
+        let shared_sizes: Vec<u64> = self.shared_owners().map(|(_, bytes, _)| bytes).collect();
+        let (_, slab_bytes) = cuteafd_core::spark_executions::pack_exl3_shared_with_segment(
+            segment_layout,
+            segment_total,
+            &shared_sizes,
+        )
+        .ok_or_else(|| invalid("segment_slab", "EXL3 shared scratch / segment arena packing overflow"))?;
+        sum("EXL3 combined workspace and segment slab", &[self.private_bytes()?, slab_bytes])
     }
 
     pub fn allocations(
@@ -543,6 +591,7 @@ pub fn exl3_workspace_bytes_from_refs_with_align<'a>(
         private.push(manifest["trellis_lut"]["bytes"].as_u64()
             .ok_or_else(|| invalid("trellis_lut", "missing asset extent"))?.max(16));
         for (name, spec) in buffers {
+            if name == "wire" { return Err(invalid(name, "reserved shared wire decode buffer name")); }
             let allocation = spec["allocation"].as_str().ok_or_else(|| invalid(name, "missing allocation owner"))?;
             if name != allocation || !epilogue.allocates(name) { continue; }
             let bytes = spec["bytes"].as_u64().ok_or_else(|| invalid(name, "missing byte extent"))?.max(16);
@@ -561,8 +610,10 @@ pub fn exl3_workspace_bytes_from_refs_with_align<'a>(
             None | Some("bf16") if fp8_k32 => {
                 let rows = manifest["capacity"].as_u64().ok_or_else(|| invalid("capacity", "missing row extent"))?;
                 let hidden = manifest["hidden"].as_u64().ok_or_else(|| invalid("hidden", "missing hidden extent"))?;
-                let logical = product("EXL3 wire decode", &[rows, hidden, 2])?;
-                private.push(align.physical_bytes("wire", logical)?);
+                let wire_bytes = product("EXL3 wire decode", &[rows, hidden, 2])?;
+                let entry = shared.entry("wire".into()).or_insert((0, "bytes".into()));
+                if entry.1 != "bytes" { return Err(invalid("wire", "shared wire arena has conflicting dtype")); }
+                entry.0 = entry.0.max(wire_bytes);
             }
             None | Some("bf16") => (),
             _ => return Err(invalid("input_format", "unknown wire representation")),
@@ -587,7 +638,7 @@ mod tests {
                 "state": {"bytes": 0, "allocation": "state", "dtype": "i32", "zero_on_create": true}}});
         let manifests = [manifest(1, 64), manifest(16, 1024)];
         let sum = |manifests, wire| exl3_workspace_bytes(manifests, wire, Exl3Epilogue::Sum);
-        assert_eq!(sum(&manifests, true).unwrap(), 1024 + 2 * (32 + 16) + 17 * 8 * 2);
+        assert_eq!(sum(&manifests, true).unwrap(), 1024 + 2 * (32 + 16) + 16 * 8 * 2);
         assert_eq!(sum(&manifests, false).unwrap(), 1024 + 2 * (32 + 16));
         // A partial-reply epilogue launches the core only: the weighted sum's
         // output owner is never allocated, and every core owner is unchanged.
@@ -597,9 +648,9 @@ mod tests {
         partial[1]["buffers"]["output"] = json!({"bytes": 1024, "allocation": "output",
             "dtype": "bf16", "zero_on_create": false});
         assert_eq!(exl3_workspace_bytes(&partial, true, Exl3Epilogue::PartialReplies).unwrap(),
-            1024 + 2 * (32 + 16) + 17 * 8 * 2);
+            1024 + 2 * (32 + 16) + 16 * 8 * 2);
         assert_eq!(exl3_workspace_bytes(&partial, true, Exl3Epilogue::Sum).unwrap(),
-            1024 + 2 * (32 + 16) + 17 * 8 * 2 + 1024);
+            1024 + 2 * (32 + 16) + 16 * 8 * 2 + 1024);
         let mut conflict = manifests.clone();
         conflict[1]["buffers"]["scratch"]["dtype"] = json!("f32");
         assert!(exl3_workspace_bytes(&conflict, true, Exl3Epilogue::Sum).is_err());
@@ -621,26 +672,26 @@ mod tests {
         let manifests = [manifest(1), manifest(64)];
         let std_layout = Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Standard).unwrap();
         let aligned_layout = Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K).unwrap();
-        // 3 aligned shared owners (rotation_gate, fc1_scratch, fc2_scratch)
-        // + 2 capacities * (workspace + wire) = 3 + 4 = 7 aligned owners;
+        // 4 aligned shared owners (rotation_gate, fc1_scratch, fc2_scratch, wire)
+        // + 2 capacities * workspace = 4 + 2 = 6 aligned owners;
         // none are exact 2 MiB multiples at rows=64; packed_route_indices and trellis_lut stay unpadded.
         assert_eq!(
             aligned_layout.bytes().unwrap() - std_layout.bytes().unwrap(),
-            7 * DEVICE_ALIGN_64K_PAD_U64
+            6 * DEVICE_ALIGN_64K_PAD_U64
         );
         assert_eq!(
             exl3_workspace_bytes_with_align(&manifests, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K).unwrap(),
             aligned_layout.bytes().unwrap()
         );
-        // At rows=512: fc1_scratch = 2 MiB (exact 2 MiB -> +0 pad), while rotation_gate (5 MiB)
-        // and fc2_scratch (1 MiB) and wire (5 MiB) keep +64 KiB pad.
+        // At rows=512: fc1_scratch = 2 MiB (exact 2 MiB -> +0 pad), while rotation_gate (5 MiB),
+        // fc2_scratch (1 MiB), shared wire (5 MiB), and 2x workspace keep +64 KiB pad.
         let manifests_2m = [manifest(1), manifest(512)];
         let std_2m = Exl3WorkspaceLayout::from_manifests_with_align(&manifests_2m, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Standard).unwrap();
         let aligned_2m = Exl3WorkspaceLayout::from_manifests_with_align(&manifests_2m, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K).unwrap();
         assert_eq!(aligned_64k_pad_u64(512 * 4096), 0);
         assert_eq!(
             aligned_2m.bytes().unwrap() - std_2m.bytes().unwrap(),
-            6 * DEVICE_ALIGN_64K_PAD_U64
+            5 * DEVICE_ALIGN_64K_PAD_U64
         );
         assert_eq!(
             exl3_workspace_bytes_with_align(&manifests_2m, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K).unwrap(),
@@ -681,15 +732,14 @@ mod layout_tests {
             ("execution.0.storage.0", 32), // a_state
             ("execution.0.storage.1", 16), // state
             ("execution.0.storage.2", 16), // trellis_lut
-            ("execution.0.wire", 16),
             ("execution.1.storage.0", 16),
             ("execution.1.storage.1", 16),
-            ("execution.1.wire", 256),
             ("execution.0.shared.scratch.backing", 1024),
+            ("execution.0.shared.wire.backing", 256),
             ("output", 512),
         ].map(|(name, bytes)| (name.to_owned(), bytes));
         assert_eq!(receipts, expected);
-        for bad in ["capacity.1.other", "capacity.4.storage.state", "capacity.1.storage."] {
+        for bad in ["capacity.1.other", "capacity.1.wire", "capacity.4.storage.state", "capacity.1.storage."] {
             assert!(Exl3WorkspaceLayout::rtx_receipts([(bad, 32)], &[1, 16]).is_err(), "{bad}");
         }
         for bad in [
@@ -702,15 +752,16 @@ mod layout_tests {
     }
 
     #[test]
-    fn aliases_share_scratch_but_capacity_state_and_wire_decode_stay_private() {
+    fn aliases_and_wire_decode_share_scratch_while_capacity_state_stays_private() {
         let manifests = [manifest(1, 64), manifest(16, 1024)];
         let layout = Exl3WorkspaceLayout::from_manifests(&manifests, true, Exl3Epilogue::Sum).unwrap();
-        assert_eq!(layout.bytes().unwrap(), 1024 + 2 * (16 + 16) + 17 * 8 * 2);
+        // Shared wire sizes to max capacity (16 * 8 * 2 = 256), not sum of capacities (17 * 16).
+        assert_eq!(layout.bytes().unwrap(), 1024 + 2 * (16 + 16) + 16 * 8 * 2);
         assert_eq!(
             exl3_workspace_bytes(&manifests, false, Exl3Epilogue::Sum).unwrap(),
             1024 + 2 * (16 + 16)
         );
-        assert_eq!(layout.owners.len(), 7);
+        assert_eq!(layout.owners.len(), 6);
         assert_eq!(layout.bindings.len(), 6);
         for binding in &layout.bindings {
             if binding.name.ends_with(".state_alias") {
@@ -730,14 +781,18 @@ mod layout_tests {
             layout
                 .owners
                 .iter()
-                .any(|owner| owner.name == "capacity.16.wire" && owner.bytes == 256)
+                .any(|owner| owner.name == "shared.wire" && owner.bytes == 256)
         );
         let mut native_wire = manifests.clone();
         native_wire[1]["input_format"] = json!("e4m3_k32");
+        // Capacity 1 still needs a 16-byte shared wire decode buffer; capacity 16 reads wire directly.
         assert_eq!(
             exl3_workspace_bytes(&native_wire, true, Exl3Epilogue::Sum).unwrap(),
-            layout.bytes().unwrap() - 256
+            layout.bytes().unwrap() - 256 + 16
         );
+        // Combined with a segment arena whose scratch prefix fits shared.scratch + shared.wire.
+        let seg_layout = [("rotation_gate", 0u64, 4096u64), ("workspace", 4096, 256)];
+        assert_eq!(layout.combined_with_segment(&seg_layout, 4352).unwrap(), 4 * 16 + 4352);
         // A binding can use the maximum physical backing shared by capacities,
         // exactly as the execution constructor's bounds check permits.
         let mut larger_alias = manifests.clone();
@@ -818,7 +873,7 @@ mod layout_tests {
             layout.bindings.iter().filter(|b| b.name.ends_with(".view.fc2") && b.backing == "shared.rotation_gate").count(),
             2
         );
-        let expected_bytes = 10_485_760 + 2 * (64 + 16) + (1 + 80) * 8192 * 2;
+        let expected_bytes = 10_485_760 + 2 * (64 + 16) + 80 * 8192 * 2;
         assert_eq!(layout.bytes().unwrap(), expected_bytes);
 
         // Owner dtype conflict across capacities still fails closed.

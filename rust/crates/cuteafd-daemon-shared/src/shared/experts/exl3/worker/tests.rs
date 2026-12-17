@@ -979,9 +979,12 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
     let make_worker = |units: usize, owner: ExecutionOwner| -> Result<Exl3Worker<'_>> {
         let mut worker = Exl3Worker {
             stream: LoadStream { library: &library, raw: library.cuda_stream_create()? },
+            waves: None,
+            singleton_input_done: None,
             timing: None,
             worker_timing: None,
             executions: Vec::new(),
+            segments: None,
             selection: Exl3Selection::Ladder { row_policy: Exl3RowPolicy::Nearest,
                 reduction_plan: Exl3ReductionPlan::new(std::slice::from_ref(&m1))? },
             input_format: Exl3InputFormat::Fp8K32,
@@ -991,6 +994,9 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
                 DeviceAllocation::new(&library, 64, crate::shared::memory::TEST)?,
                 DeviceAllocation::new(&library, 64, crate::shared::memory::TEST)?,
             ],
+            arena: Exl3Workspace::empty(),
+            segment_slab: None,
+            planned_budget: 0,
             staging: vec![HostAllocation::new(&library, 128, crate::shared::memory::TEST)?],
             weights_offset: 64,
             host_path: HostPath::Async,
@@ -1006,8 +1012,6 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
             reply_fused: None,
             weights: Rc::new(Vec::new()),
             segments_directory: None,
-            waves: None,
-            segments: None,
             staged_plane: None,
             timing_units: Default::default(),
         };
@@ -1069,7 +1073,10 @@ fn merged_waves_stage_only_the_programs_own_ingress_and_reply_precision() -> Res
     let prepare = &prepare[..prepare.find("\n    }\n").unwrap()];
     assert!(prepare.contains("Exl3Modules::load(self.library, &directory, self.input_format)?"));
     assert!(prepare.contains("let row = Self::wire_row_bytes(self.input_format);"));
-    assert!(prepare.contains("qualified_fp32("));
+    assert!(prepare.contains("Self::validate_segments_qualification("));
+    let validate = &source[source.find("fn validate_segments_qualification(").unwrap()..];
+    let validate = &validate[..validate.find("\n    }\n").unwrap()];
+    assert!(validate.contains("qualified_fp32("));
     Ok(())
 }
 
@@ -1341,5 +1348,65 @@ fn ling_tp4_prefill_and_decode_manifest_owners_match() -> Result<()> {
     owners.prefill.capacity = 2752;
     owners.prefill.unit_rows = 2752;
     assert_eq!(workspace::spark_k4_workspace(&banks, &owners)?.device_bytes, total);
+    Ok(())
+}
+
+/// Pure-CPU regression for #910: ML4 TP5 prefill (`m2752`, 3 waves) shares one
+/// backing slab between singleton scratch (+ `shared.wire`) and `m8192-segments`
+/// and aliases `inputs[0]` onto `staged_units`, matching `ml4_owner_bytes`
+/// byte-for-byte and reclaiming >380 MB/Spark vs additive allocation.
+#[test]
+fn plan_for_extent_shares_segment_slab_and_matches_ml4_tp5_planner_exact() -> Result<()> {
+    use cuteafd_core::{spark_executions::{Exl3SegmentGeometry, EXL3_SEGMENT_REGIONS}, ExecutionOwner, ExpertGeometry, OwnerExtent};
+    let rows = cuteafd_loader_plan::plan::layout::spark_slots::exl3_census();
+    let row = rows.iter().find(|r| r["family"] == "mistral_large4" && r["world"] == 5)
+        .context("ML4 TP5 census row")?;
+    let root = tempfile::tempdir()?;
+    let capacities = cuteafd_core::Exl3RowPolicy::Nearest.capacities(2752)?;
+    let mut dirs = Vec::new();
+    for &cap in &capacities {
+        let mut meta = row["manifests"].as_array().unwrap().iter()
+            .find(|m| m["capacity"].as_u64() == Some(u64::from(cap))).unwrap().clone();
+        meta["decode_capacity"] = serde_json::json!(cap <= 80);
+        meta["tile"] = serde_json::json!([64, 128, 64, 128]);
+        meta["direct"] = serde_json::json!(false);
+        let dir = root.path().join(format!("m{cap}"));
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
+        dirs.push(dir);
+    }
+    let ml4 = ExpertGeometry::MISTRAL_LARGE4;
+    let seg_spec = Exl3SegmentGeometry::for_spark(ml4.hidden, 1280, ml4.topk, ml4.experts);
+    let (offsets, _) = seg_spec.layout(seg_spec.maximum).unwrap();
+    let regions: Vec<_> = EXL3_SEGMENT_REGIONS.into_iter().zip(offsets)
+        .zip(seg_spec.regions(seg_spec.maximum).unwrap())
+        .map(|((name, offset), bytes)| serde_json::json!({"name": name, "offset": offset, "bytes": bytes}))
+        .collect();
+    let seg_dir = root.path().join(format!("m{}-segments", seg_spec.maximum));
+    std::fs::create_dir(&seg_dir)?;
+    std::fs::write(seg_dir.join("v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
+        "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
+        "hidden": ml4.hidden, "intermediate": 1280, "experts": ml4.experts, "capacity": seg_spec.maximum,
+        "top_k": ml4.topk, "bits": [3, 4], "swiglu_limit": null, "direct": false, "sms": 48, "blocks_per_sm": 1,
+        "buffers": {}, "objects": [], "route_block": seg_spec.block, "row_addresses": true,
+        "input_format": "e4m3_k32", "segment_geometry": seg_spec, "segment_scratch_regions": regions,
+        "trellis_lut": {"file": "lut", "bytes": Exl3SegmentGeometry::LUT_BYTES, "sha256": "test"}
+    }))?)?;
+
+    let prefill = OwnerExtent {
+        owner: ExecutionOwner::Prefill, capacity: 2752, compiled: 2752, staging_rows: 2752, buffered_units: 3,
+    };
+    let decode = OwnerExtent {
+        owner: ExecutionOwner::Decode(0), capacity: 64, compiled: 80, staging_rows: 64, buffered_units: 1,
+    };
+    let combined = Exl3Workspace::plan_with_segment(
+        &dirs, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum, &seg_dir, prefill.segment_rows().unwrap())?;
+    let planned_prefill = cuteafd_loader_plan::plan::layout::spark_slots::ml4_owner_bytes(5, prefill)?;
+    let planned_decode = cuteafd_loader_plan::plan::layout::spark_slots::ml4_owner_bytes(5, decode)?;
+    assert_eq!(combined as u64 + Exl3SegmentGeometry::LUT_BYTES, planned_prefill.scratch);
+    let total_device = planned_prefill.scratch + planned_prefill.io + planned_decode.scratch + planned_decode.io;
+    assert_eq!(total_device, 511_542_828, "exact ML4 TP5 3-wave Spark workspace bytes");
+    // Unshared baseline was 891,846,200 B; shared slab + shared wire + aliased plane saves 380.30 MB/Spark.
+    assert_eq!(891_846_200 - total_device, 380_303_372);
     Ok(())
 }

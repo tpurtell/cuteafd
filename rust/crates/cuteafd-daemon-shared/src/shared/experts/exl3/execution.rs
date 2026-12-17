@@ -833,30 +833,64 @@ pub enum SharedWorkspaceError {
     Buffer { name: String, bytes: usize, dtype: String },
 }
 
+enum WorkspaceBacking<'a> {
+    Separate(BTreeMap<String, DeviceAllocation<'a>>),
+    Slab {
+        slab: Rc<DeviceAllocation<'a>>,
+        views: BTreeMap<String, CuteafdDeviceBuffer>,
+    },
+}
+
 /// Mutually exclusive capacity specializations and opt-in weight sets reuse
 /// mutable scratch. Kernel counters and LUT bindings remain independently owned.
 pub struct Exl3Workspace<'a> {
-    allocations: BTreeMap<String, DeviceAllocation<'a>>,
+    backing: WorkspaceBacking<'a>,
     dtypes: BTreeMap<String, String>,
     align: Exl3WorkspaceAlign,
     serial: Option<(i32, *mut c_void)>,
     output: Option<Rc<crate::shared::memory::device::Allocation<'a>>>,
 }
 impl<'a> Exl3Workspace<'a> {
-    pub fn bytes(&self) -> usize {
-        self.allocations.values().map(|allocation| allocation.raw_buffer().bytes).sum()
-    }
     pub fn align(&self) -> Exl3WorkspaceAlign {
         self.align
     }
+
+    #[cfg(test)]
+    pub(super) fn empty() -> Rc<Self> {
+        Rc::new(Self {
+            backing: WorkspaceBacking::Separate(BTreeMap::new()),
+            dtypes: BTreeMap::new(),
+            align: Exl3WorkspaceAlign::Standard,
+            serial: None,
+            output: None,
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        match &self.backing {
+            WorkspaceBacking::Separate(allocations) => {
+                allocations.values().map(|allocation| allocation.raw_buffer().bytes).sum()
+            }
+            WorkspaceBacking::Slab { slab, .. } => slab.raw_buffer().bytes,
+        }
+    }
+
+    pub fn buffer(&self, name: &str) -> Option<CuteafdDeviceBuffer> {
+        match &self.backing {
+            WorkspaceBacking::Separate(allocations) => allocations.get(name).map(|allocation| allocation.buffer),
+            WorkspaceBacking::Slab { views, .. } => views.get(name).copied(),
+        }
+    }
+
     fn manifests(directories: &[PathBuf]) -> Result<Vec<serde_json::Value>> {
         directories.iter().map(|directory| -> Result<serde_json::Value> {
             Ok(serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?)
         }).collect()
     }
-    fn layout(manifests: &[serde_json::Value], epilogue: Exl3Epilogue) -> Result<BTreeMap<String, (usize, String)>> {
+    fn layout(manifests: &[serde_json::Value], format: Exl3InputFormat,
+        epilogue: Exl3Epilogue) -> Result<BTreeMap<String, (usize, String)>> {
         let physical = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests(
-            manifests, false, epilogue)?;
+            manifests, format == Exl3InputFormat::Fp8K32, epilogue)?;
         let layout = physical.owners.into_iter().filter_map(|owner| {
             owner.name.strip_prefix("shared.").map(|name| {
                 Ok((name.to_owned(), (usize::try_from(owner.bytes)?, owner.dtype.clone())))
@@ -877,6 +911,20 @@ impl<'a> Exl3Workspace<'a> {
         align: Exl3WorkspaceAlign,
     ) -> Result<usize> {
         Self::plan_manifests_with_align(&Self::manifests(directories)?, format, epilogue, align)
+    }
+
+    /// Total allocation payload for all singleton specializations when their
+    /// shared scratch (including `shared.wire`) shares one backing slab with a
+    /// serialized merged-wave segment arena at `segment_rows`.
+    pub fn plan_with_segment(directories: &[PathBuf], format: Exl3InputFormat,
+        epilogue: Exl3Epilogue, segment_directory: &Path, segment_rows: u32) -> Result<usize> {
+        let manifests = Self::manifests(directories)?;
+        let physical = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests(
+            &manifests, format == Exl3InputFormat::Fp8K32, epilogue)?;
+        let (geometry, _, _) = Exl3Execution::segment_program(segment_directory)?;
+        let (seg_layout, seg_total) = geometry.named_layout(segment_rows)
+            .context("EXL3 merged rows exceed the segments program")?;
+        Ok(usize::try_from(physical.combined_with_segment(&seg_layout, seg_total)?)?)
     }
 
     /// [`Self::plan`] over manifests already read (authenticated bank bytes).
@@ -907,7 +955,7 @@ impl<'a> Exl3Workspace<'a> {
     pub fn plan_banks(shared: &[serde_json::Value], banks: &[serde_json::Value], format: Exl3InputFormat,
         epilogue: Exl3Epilogue) -> Result<usize> {
         let scratch = |manifests: &[serde_json::Value]| -> Result<usize> {
-            Self::layout(manifests, epilogue)?.values().try_fold(0usize, |total, (bytes, _)|
+            Self::layout(manifests, format, epilogue)?.values().try_fold(0usize, |total, (bytes, _)|
                 total.checked_add(*bytes).context("EXL3 shared bank workspace overflow"))
         };
         banks.iter().try_fold(scratch(shared)?, |total, bank| {
@@ -919,34 +967,36 @@ impl<'a> Exl3Workspace<'a> {
     }
 
     pub fn new(library: &'a NativeLibrary, directories: &[PathBuf],
-        epilogue: Exl3Epilogue) -> Result<Rc<Self>> {
-        Self::new_aligned(library, directories, epilogue, Exl3WorkspaceAlign::Standard)
+        format: Exl3InputFormat, epilogue: Exl3Epilogue) -> Result<Rc<Self>> {
+        Self::new_aligned(library, directories, format, epilogue, Exl3WorkspaceAlign::Standard)
     }
 
     pub fn new_aligned(
         library: &'a NativeLibrary,
         directories: &[PathBuf],
+        format: Exl3InputFormat,
         epilogue: Exl3Epilogue,
         align: Exl3WorkspaceAlign,
     ) -> Result<Rc<Self>> {
-        Self::with_manifests_aligned(library, &Self::manifests(directories)?, epilogue, align)
+        Self::with_manifests_aligned(library, &Self::manifests(directories)?, format, epilogue, align)
     }
 
     /// [`Self::new`] over manifests already read (authenticated bank bytes).
     pub fn with_manifests(library: &'a NativeLibrary, manifests: &[serde_json::Value],
-        epilogue: Exl3Epilogue) -> Result<Rc<Self>> {
-        Self::with_manifests_aligned(library, manifests, epilogue, Exl3WorkspaceAlign::Standard)
+        format: Exl3InputFormat, epilogue: Exl3Epilogue) -> Result<Rc<Self>> {
+        Self::with_manifests_aligned(library, manifests, format, epilogue, Exl3WorkspaceAlign::Standard)
     }
 
     pub fn with_manifests_aligned(
         library: &'a NativeLibrary,
         manifests: &[serde_json::Value],
+        format: Exl3InputFormat,
         epilogue: Exl3Epilogue,
         align: Exl3WorkspaceAlign,
     ) -> Result<Rc<Self>> {
         let mut allocations = BTreeMap::new();
         let mut dtypes = BTreeMap::new();
-        for (name, (bytes, dtype)) in Self::layout(manifests, epilogue)? {
+        for (name, (bytes, dtype)) in Self::layout(manifests, format, epilogue)? {
             let tag = Tag::workspace("experts/exl3-shared-scratch");
             let alloc = if align.align_buffer(&name) {
                 DeviceAllocation::aligned_64k(library, bytes, tag)?
@@ -956,14 +1006,68 @@ impl<'a> Exl3Workspace<'a> {
             allocations.insert(name.clone(), alloc);
             dtypes.insert(name, dtype);
         }
-        Ok(Rc::new(Self { allocations, dtypes, align, serial: None, output: None }))
+        Ok(Rc::new(Self {
+            backing: WorkspaceBacking::Separate(allocations),
+            dtypes,
+            align,
+            serial: None,
+            output: None,
+        }))
+    }
+
+    /// Allocate ONE device slab shared by singleton shared scratch (including
+    /// `shared.wire`) and a serialized merged-wave segment arena at `segment_rows`.
+    /// Singleton views pack strictly outside the segment arena's `"workspace"`
+    /// (`zero_on_create`) region via `pack_exl3_shared_with_segment`.
+    pub fn with_segment_slab(
+        library: &'a NativeLibrary,
+        directories: &[PathBuf],
+        format: Exl3InputFormat,
+        epilogue: Exl3Epilogue,
+        segment_directory: &Path,
+        segment_rows: u32,
+    ) -> Result<(Rc<Self>, Rc<DeviceAllocation<'a>>)> {
+        let manifests = Self::manifests(directories)?;
+        let shared = Self::layout(&manifests, format, epilogue)?;
+        let (geometry, _, _) = Exl3Execution::segment_program(segment_directory)?;
+        let (seg_layout, seg_total) = geometry.named_layout(segment_rows)
+            .context("EXL3 merged rows exceed the segments program")?;
+        let sizes: Vec<u64> = shared.values().map(|&(bytes, _)| bytes as u64).collect();
+        let (offsets, slab_bytes) = cuteafd_core::spark_executions::pack_exl3_shared_with_segment(
+            &seg_layout, seg_total, &sizes)
+            .context("EXL3 shared scratch / segment arena packing overflow")?;
+        let slab = Rc::new(DeviceAllocation::new(library, usize::try_from(slab_bytes)?,
+            Tag::workspace("experts/exl3-segment-arena"))?);
+        ensure!(slab.buffer.ptr as usize % 256 == 0, "EXL3 segment arena must be 256-byte aligned");
+        let mut views = BTreeMap::new();
+        let mut dtypes = BTreeMap::new();
+        for ((name, (bytes, dtype)), offset) in shared.into_iter().zip(offsets) {
+            let offset = usize::try_from(offset)?;
+            ensure!(offset.checked_add(bytes).is_some_and(|end| end <= slab.buffer.bytes),
+                "EXL3 shared scratch view exceeds backing segment slab");
+            let view = CuteafdDeviceBuffer {
+                ptr: slab.buffer.ptr.cast::<u8>().wrapping_add(offset).cast(),
+                bytes,
+                ..slab.buffer
+            };
+            views.insert(name.clone(), view);
+            dtypes.insert(name, dtype);
+        }
+        let workspace = Rc::new(Self {
+            backing: WorkspaceBacking::Slab { slab: slab.clone(), views },
+            dtypes,
+            align: Exl3WorkspaceAlign::Standard,
+            serial: None,
+            output: None,
+        });
+        Ok((workspace, slab))
     }
 
     /// One opt-in target/draft execution owner. Weight sets stay independent;
     /// scratch and output are shared only on this device's serialized stream.
     pub fn serial(library: &'a NativeLibrary, directories: &[PathBuf],
-        epilogue: Exl3Epilogue, stream: *mut c_void, output_bytes: usize) -> Result<Rc<Self>> {
-        let mut arena = Self::new(library, directories, epilogue)?;
+        format: Exl3InputFormat, epilogue: Exl3Epilogue, stream: *mut c_void, output_bytes: usize) -> Result<Rc<Self>> {
+        let mut arena = Self::new(library, directories, format, epilogue)?;
         let unique = Rc::get_mut(&mut arena).context("unpublished EXL3 workspace")?;
         let device = library.cuda_get_device()?;
         ensure!(!stream.is_null() && output_bytes > 0, "shared EXL3 serial owner needs a stream and output");
@@ -1458,12 +1562,40 @@ impl<'a> Exl3Modules<'a> {
     }
 }
 
+enum SegmentArena<'a> {
+    Owned(DeviceAllocation<'a>),
+    Shared(Rc<DeviceAllocation<'a>>),
+}
+
+impl SegmentArena<'_> {
+    fn buffer(&self) -> CuteafdDeviceBuffer {
+        match self {
+            Self::Owned(allocation) => allocation.buffer,
+            Self::Shared(allocation) => allocation.buffer,
+        }
+    }
+}
+
+enum WireBuffer<'a> {
+    Owned(DeviceAllocation<'a>),
+    Shared(CuteafdDeviceBuffer),
+}
+
+impl WireBuffer<'_> {
+    fn buffer(&self) -> CuteafdDeviceBuffer {
+        match self {
+            Self::Owned(allocation) => allocation.buffer,
+            Self::Shared(buffer) => *buffer,
+        }
+    }
+}
+
 /// Where an execution's scratch comes from.
 enum Scratch<'a> {
     /// Per-execution allocations, or the lane's shared capacity arena.
     Owned(Option<Rc<Exl3Workspace<'a>>>),
     /// One live-row arena of a row-addressed program (region name → offset, live bytes).
-    Segment { arena: DeviceAllocation<'a>, regions: BTreeMap<String, (usize, usize)>, rows: usize },
+    Segment { arena: SegmentArena<'a>, regions: BTreeMap<String, (usize, usize)>, rows: usize },
 }
 
 pub struct Exl3Execution<'a> {
@@ -1472,13 +1604,14 @@ pub struct Exl3Execution<'a> {
     /// The core finalizes the top-k sum (no sum launch, no FC2 rows after it).
     fused_sum: bool,
     modules: Rc<Exl3Modules<'a>>,
-    wire: Option<DeviceAllocation<'a>>,
+    wire: Option<WireBuffer<'a>>,
     /// Present exactly when a bound layer has an input mix.
     mixer: Option<InputMixer<'a>>,
     /// Inputs arrive as wire rows (decoded by `wire`, or read by the core).
     wire_rows: bool,
     _storage: Vec<DeviceAllocation<'a>>,
     _shared_workspace: Option<Rc<Exl3Workspace<'a>>>,
+    _shared_segment_arena: Option<Rc<DeviceAllocation<'a>>>,
     // Keep every prebound pointer alive through the last graph replay.
     _weights: Rc<Vec<Exl3Weights<'a>>>,
     layers: Vec<LayerBinding>,
@@ -1507,13 +1640,22 @@ pub enum Exl3InputFormat {
 impl<'a> Exl3Execution<'a> {
     pub fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
         name: &str) -> Result<()> {
-        if let Some(wire) = &self.wire { inventory.device(&format!("{name}.wire"), wire.raw_buffer())?; }
+        if let Some(WireBuffer::Owned(wire)) = &self.wire { inventory.device(&format!("{name}.wire"), wire.raw_buffer())?; }
         for (index, owner) in self._storage.iter().enumerate() {
             inventory.device(&format!("{name}.storage.{index}"), owner.raw_buffer())?;
         }
         if let Some(shared) = &self._shared_workspace {
-            for (key, owner) in &shared.allocations {
-                inventory.backed_device(&format!("{name}.shared.{key}"), owner.buffer, owner.raw_buffer())?;
+            match &shared.backing {
+                WorkspaceBacking::Separate(allocations) => {
+                    for (key, owner) in allocations {
+                        inventory.backed_device(&format!("{name}.shared.{key}"), owner.buffer, owner.raw_buffer())?;
+                    }
+                }
+                WorkspaceBacking::Slab { slab, views } => {
+                    for (key, &view) in views {
+                        inventory.backed_device(&format!("{name}.shared.{key}"), view, slab.raw_buffer())?;
+                    }
+                }
             }
         }
         Ok(())
@@ -1657,7 +1799,29 @@ impl<'a> Exl3Execution<'a> {
             .collect::<Result<BTreeMap<_, _>>>()?;
         // SAFETY: forwarded caller contract; the arena outlives every binding.
         unsafe { Self::bind(library, weights, None, Rc::new(modules), Exl3Epilogue::Sum,
-            Scratch::Segment { arena, regions, rows }) }
+            Scratch::Segment { arena: SegmentArena::Owned(arena), regions, rows }) }
+    }
+
+    /// [`Self::with_segment_arena`] backed by an already-allocated shared slab
+    /// (`Exl3Workspace::with_segment_slab`). The caller serializes singleton
+    /// executions and merged waves on one stream and keeps the slab's
+    /// `"workspace"` region disjoint from singleton scratch.
+    ///
+    /// # Safety
+    /// As `with_segment_arena`, plus serialization with every singleton sharing `arena`.
+    pub unsafe fn with_shared_segment_arena(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>,
+        modules: Exl3Modules<'a>, rows: usize, arena: Rc<DeviceAllocation<'a>>) -> Result<Self> {
+        let geometry = modules.owner.meta.segment_geometry()?;
+        let (layout, bytes) = geometry.named_layout(u32::try_from(rows)?).context("EXL3 segment rows exceed the program")?;
+        ensure!(arena.buffer.device_id == library.cuda_get_device()?, "EXL3 shared segment arena device mismatch");
+        ensure!(arena.buffer.bytes >= usize::try_from(bytes)?, "EXL3 shared segment arena is smaller than segment layout");
+        ensure!(arena.buffer.ptr as usize % 256 == 0, "EXL3 segment arena must be 256-byte aligned");
+        let regions = layout.into_iter()
+            .map(|(name, offset, bytes)| Ok((name.to_owned(), (usize::try_from(offset)?, usize::try_from(bytes)?))))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        // SAFETY: forwarded caller contract; the shared slab outlives every binding.
+        unsafe { Self::bind(library, weights, None, Rc::new(modules), Exl3Epilogue::Sum,
+            Scratch::Segment { arena: SegmentArena::Shared(arena), regions, rows }) }
     }
 
     unsafe fn bind(
@@ -1731,11 +1895,12 @@ impl<'a> Exl3Execution<'a> {
         let align = shared
             .as_ref()
             .map_or(Exl3WorkspaceAlign::Standard, |arena| arena.align);
-        if let Some((arena, regions, rows)) = &segment {
+        if let Some((arena, regions, _rows)) = &segment {
+            let arena_buf = arena.buffer();
             for (name, offset, bytes, zero) in meta.segment_buffers(regions, fitq_ws_a8.as_ref())? {
-                ensure!(offset + bytes <= arena.buffer.bytes, "EXL3 segment region exceeds the arena");
-                let buffer = CuteafdDeviceBuffer { ptr: arena.buffer.ptr.cast::<u8>().wrapping_add(offset).cast(), bytes,
-                    ..arena.buffer };
+                ensure!(offset + bytes <= arena_buf.bytes, "EXL3 segment region exceeds the arena");
+                let buffer = CuteafdDeviceBuffer { ptr: arena_buf.ptr.cast::<u8>().wrapping_add(offset).cast(), bytes,
+                    ..arena_buf };
                 // The arena allocation is uninitialized: zero-on-create regions (the A8
                 // accumulator workspace) are zeroed before any launch reads them.
                 if zero { library.copy_h2d(buffer, &vec![0; bytes])?; }
@@ -1766,7 +1931,7 @@ impl<'a> Exl3Execution<'a> {
             }
             if let Some(arena) = shared.as_ref().filter(|_| !spec.zero_on_create) {
                 let invalid = || SharedWorkspaceError::Buffer { name: name.clone(), bytes: spec.bytes, dtype: spec.dtype.clone() };
-                let buffer = arena.allocations.get(name).ok_or_else(invalid)?.buffer;
+                let buffer = arena.buffer(name).ok_or_else(invalid)?;
                 if buffer.device_id != device || buffer.bytes < spec.bytes
                     || arena.dtypes.get(name) != Some(&spec.dtype) { return Err(invalid().into()); }
                 pointers.insert(name.clone(), buffer);
@@ -1946,16 +2111,32 @@ impl<'a> Exl3Execution<'a> {
             }
         }
         // A FITQ merged wave's BF16 plane holds every member's decoded rows at the
-        // admitted merged rows (#659); a singleton decodes at its own capacity.
+        // admitted merged rows (#659); a singleton shares `arena`'s wire decode
+        // buffer when backed by an `Exl3Workspace`, or owns its own when unshared.
         let decoded_rows = segment.as_ref().map_or(meta.capacity, |(_, _, rows)| *rows);
         let wire = if modules.owner.wire.is_some() {
-            let logical = decoded_rows * meta.hidden * 2;
-            let tag = Tag::workspace("experts/exl3-wire");
-            Some(if align.align_buffer("wire") {
-                DeviceAllocation::aligned_64k(library, logical, tag)?
+            let wire_bytes = decoded_rows * meta.hidden * 2;
+            if let Some(arena) = shared.as_ref() {
+                let invalid = || SharedWorkspaceError::Buffer {
+                    name: "wire".into(),
+                    bytes: wire_bytes,
+                    dtype: "bytes".into(),
+                };
+                let buffer = arena.buffer("wire").ok_or_else(invalid)?;
+                if buffer.device_id != device || buffer.bytes < wire_bytes
+                    || arena.dtypes.get("wire").map(String::as_str) != Some("bytes") {
+                    return Err(invalid().into());
+                }
+                Some(WireBuffer::Shared(CuteafdDeviceBuffer { bytes: wire_bytes, ..buffer }))
             } else {
-                DeviceAllocation::new(library, logical, tag)?
-            })
+                let tag = Tag::workspace("experts/exl3-wire");
+                let alloc = if align.align_buffer("wire") {
+                    DeviceAllocation::aligned_64k(library, wire_bytes, tag)?
+                } else {
+                    DeviceAllocation::new(library, wire_bytes, tag)?
+                };
+                Some(WireBuffer::Owned(alloc))
+            }
         } else { None };
         let merged_rows_cap = fitq_ws_a8.as_ref().and_then(super::fitq_ws_a8::Contract::merged_rows_cap);
         let mixer = if wide.is_empty() { None } else {
@@ -1970,10 +2151,17 @@ impl<'a> Exl3Execution<'a> {
             Some(InputMixer::load(library, meta.hidden, &wide, plane)?)
         };
         if let Some((arena, _, rows)) = segment {
-            storage.push(arena);
+            let shared_segment_arena = match arena {
+                SegmentArena::Owned(owned) => {
+                    storage.push(owned);
+                    None
+                }
+                SegmentArena::Shared(shared_slab) => Some(shared_slab),
+            };
             ensure!(!fused_sum, "EXL3 segment programs keep a separate top-k sum");
             return Ok(Self {
-                fused_sum, wire, mixer, wire_rows: format == Exl3InputFormat::Fp8K32, _storage: storage, _shared_workspace: None,
+                fused_sum, wire, mixer, wire_rows: format == Exl3InputFormat::Fp8K32, _storage: storage,
+                _shared_workspace: None, _shared_segment_arena: shared_segment_arena,
                 _weights: weights, layers,
                 route_pointers, route_bytes, output_element_bytes: info.output_element_bytes,
                 fc2_dtype,
@@ -1989,6 +2177,7 @@ impl<'a> Exl3Execution<'a> {
             wire_rows: format == Exl3InputFormat::Fp8K32,
             _storage: storage,
             _shared_workspace: shared,
+            _shared_segment_arena: None,
             _weights: weights,
             layers,
             route_pointers,
@@ -2042,7 +2231,7 @@ impl<'a> Exl3Execution<'a> {
     /// points here, at each member's rows in wave order, and
     /// `decode_member` fills it from the members' staged FP8 K32 rows.
     pub fn decoded_plane(&self) -> Option<CuteafdDeviceBuffer> {
-        self.wire.as_ref().filter(|_| self.row_addresses).map(|plane| plane.buffer)
+        self.wire.as_ref().filter(|_| self.row_addresses).map(WireBuffer::buffer)
     }
 
     /// The caller writes the BF16 rows of every launch for that launch alone, into a buffer of its own: a wide
@@ -2086,7 +2275,10 @@ impl<'a> Exl3Execution<'a> {
     /// Privately allocated payload; shared arenas are counted once by their planner.
     pub fn workspace_bytes(&self) -> usize {
         self._storage.iter().map(|b| b.raw_buffer().bytes).sum::<usize>()
-            + self.wire.as_ref().map_or(0, |b| b.raw_buffer().bytes)
+            + match &self.wire {
+                Some(WireBuffer::Owned(allocation)) => allocation.raw_buffer().bytes,
+                Some(WireBuffer::Shared(_)) | None => 0,
+            }
     }
 
     /// # Safety
@@ -2159,7 +2351,7 @@ impl<'a> Exl3Execution<'a> {
         let Some(mix) = self.layers.get(layer).context("EXL3 layer is not bound")?.mix else { return Ok(None) };
         if self.row_addresses { return Ok(None); }
         let mixer = self.mixer.as_ref().context("EXL3 input mix is not bound")?;
-        Ok(self.wire.as_ref().map(|plane| plane.buffer).or(mixer.plane).map(|rows| super::Premix { mix, rows }))
+        Ok(self.wire.as_ref().map(WireBuffer::buffer).or(mixer.plane).map(|rows| super::Premix { mix, rows }))
     }
 
     unsafe fn launch_rows_into(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3], mixed: bool, rows: usize,
@@ -2203,9 +2395,10 @@ impl<'a> Exl3Execution<'a> {
             inputs[0] = mixed_rows(None, inputs[0], rows * self.hidden * 2, core_output)?;
         } else {
             if let Some(decoded) = &self.wire {
+                let decoded_buf = decoded.buffer();
                 self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?
-                    .decode(inputs[0], decoded.buffer, rows, stream)?;
-                inputs[0] = decoded.buffer;
+                    .decode(inputs[0], decoded_buf, rows, stream)?;
+                inputs[0] = decoded_buf;
             }
             if let Some(mix) = binding.mix {
                 let mixer = self.mixer.as_ref().context("EXL3 input mix is not bound")?;
@@ -2349,8 +2542,9 @@ impl<'a> Exl3Execution<'a> {
         ensure!(binding.core_output_slot.is_none(),
             "FITQ WS A8 and fused top-k sum executions launch with their token sum");
         if let Some(decoded) = &self.wire {
-            self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?.decode(inputs[0], decoded.buffer, rows, stream)?;
-            inputs[0] = decoded.buffer;
+            let decoded_buf = decoded.buffer();
+            self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?.decode(inputs[0], decoded_buf, rows, stream)?;
+            inputs[0] = decoded_buf;
         }
         if let Some(mix) = binding.mix {
             let mixer = self.mixer.as_ref().context("EXL3 input mix is not bound")?;
@@ -2521,7 +2715,7 @@ mod tests {
     #[test]
     fn serial_workspace_refuses_different_stream_or_device_with_typed_error() {
         let stream = 16usize as *mut c_void;
-        let arena = Exl3Workspace { allocations: BTreeMap::new(), dtypes: BTreeMap::new(),
+        let arena = Exl3Workspace { backing: WorkspaceBacking::Separate(BTreeMap::new()), dtypes: BTreeMap::new(),
             align: Exl3WorkspaceAlign::Standard, serial: Some((1, stream)), output: None };
         assert!(arena.validate_stream(1, stream).is_ok());
         for (device, stream) in [(0, stream), (1, 32usize as *mut c_void)] {
@@ -2860,21 +3054,24 @@ mod tests {
             let ws = {
                 let _owner = memory_ledger::owner(OWNER);
                 Exl3Workspace::with_manifests_aligned(
-                    &library, &manifests, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K,
+                    &library, &manifests, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K,
                 )?
             };
             assert_eq!(ws.align(), Exl3WorkspaceAlign::Align64K);
             assert_eq!(ws.bytes(), expected_shared);
             assert_eq!(owner_bytes(), expected_shared);
-            for aligned in ["rotation_gate", "fc1_scratch", "fc2_scratch"] {
-                let alloc = &ws.allocations[aligned];
+            let WorkspaceBacking::Separate(ref allocations) = ws.backing else {
+                panic!("expected Separate backing for aligned workspace");
+            };
+            for aligned in ["rotation_gate", "fc1_scratch", "fc2_scratch", "wire"] {
+                let alloc = &allocations[aligned];
                 assert_eq!(alloc.buffer.ptr as usize % DEVICE_ALIGN_64K, 0, "{aligned}");
                 assert_eq!(alloc.raw_buffer().bytes, aligned_64k_raw_bytes(alloc.buffer.bytes)?, "{aligned}");
                 if aligned_64k_pad(alloc.buffer.bytes) == 0 {
                     assert_eq!(alloc.buffer.ptr, alloc.raw_buffer().ptr, "{aligned}");
                 }
             }
-            let routes = &ws.allocations["packed_route_indices"];
+            let routes = &allocations["packed_route_indices"];
             assert_eq!(routes.raw_buffer().bytes, routes.buffer.bytes);
             drop(ws);
             assert_eq!(owner_bytes(), 0);
@@ -2908,8 +3105,8 @@ mod tests {
             std::fs::write(directory.join("v41_exl3.json"), manifest(capacity, capacity * 64))?;
         }
         let directories = vec![root.path().join("m1"), root.path().join("m16")];
-        let sum = Exl3Workspace::layout(&Exl3Workspace::manifests(&directories)?, Exl3Epilogue::Sum)?;
-        let partial = Exl3Workspace::layout(&Exl3Workspace::manifests(&directories)?, Exl3Epilogue::PartialReplies)?;
+        let sum = Exl3Workspace::layout(&Exl3Workspace::manifests(&directories)?, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
+        let partial = Exl3Workspace::layout(&Exl3Workspace::manifests(&directories)?, Exl3InputFormat::Bf16, Exl3Epilogue::PartialReplies)?;
         assert_eq!(sum.get("output").map(|entry| entry.0), Some(16 * 64));
         assert!(!partial.contains_key("output"));
         assert_eq!(sum.get("scratch"), partial.get("scratch"));
@@ -3098,10 +3295,11 @@ mod tests {
             Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?;
         for maximum in [2, 4, 9, 16] {
             let planned = directories(Exl3RowPolicy::GlmFlashK64, maximum)?;
-            // Admission includes the shared arena and private state even though
-            // the transport/input limit stays at the real declared maximum.
-            assert_eq!(Exl3Workspace::plan(&planned, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?, 7776);
-            assert_eq!(ordinary, 8320);
+            // Admission includes the shared arena (with one shared wire buffer)
+            // and private state even though the transport/input limit stays at
+            // the real declared maximum.
+            assert_eq!(Exl3Workspace::plan(&planned, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?, 7744);
+            assert_eq!(ordinary, 7776);
         }
         std::fs::remove_file(root.path().join("m80/v41_exl3.json"))?;
         assert!(Exl3Workspace::plan(&directories(Exl3RowPolicy::GlmFlashK64, 16)?,

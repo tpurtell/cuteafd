@@ -22,10 +22,9 @@ pub fn owner_bytes(world: usize, extent: OwnerExtent) -> Result<OwnerBytes> {
         pinned_staging: u64::from(extent.staging_rows) * 16 * 8,
     };
     if let Some(width) = cuteafd_loader_plan::plan::layout::spark_slots::exl3_segment_width(geometry, world) {
-        let waves = cuteafd_loader_plan::plan::layout::spark_slots::exl3_wave_bytes(geometry, width, extent)
+        cuteafd_loader_plan::plan::layout::spark_slots::exl3_merge_calibrated_waves(
+            &mut bytes, geometry, width, extent, false)
             .context("Kimi EXL3 merged-wave extent overflow")?;
-        bytes.io += waves.0;
-        bytes.pinned_staging += waves.1;
     }
     Ok(bytes)
 }
@@ -71,26 +70,35 @@ mod tests {
         let geometry = cuteafd_core::ExpertGeometry::KIMI_K3;
         let executions = super::super::spark_executions(3, 1024)?;
         let prefill = executions.owners().last().unwrap();
-        let tp6_waves = cuteafd_loader_plan::plan::layout::spark_slots::exl3_wave_bytes(geometry, 512, prefill).unwrap();
+        let singleton_prefill = cuteafd_core::OwnerExtent { buffered_units: 1, ..prefill };
+        let tp6_single = owner_bytes(6, singleton_prefill)?;
+        let mut tp6_expected = tp6_single;
+        cuteafd_loader_plan::plan::layout::spark_slots::exl3_merge_calibrated_waves(
+            &mut tp6_expected, geometry, 512, prefill, false).unwrap();
+        let tp6_delta_dev = (tp6_expected.scratch + tp6_expected.io) - (tp6_single.scratch + tp6_single.io);
+        let tp6_delta_pin = tp6_expected.pinned_staging - tp6_single.pinned_staging;
         let retained = executions.workspace_bytes(|extent| owner_bytes(6, extent))?.unwrap();
-        assert_eq!(retained.device_bytes, 253_473_888 + tp6_waves.0);
-        assert_eq!(retained.pinned_bytes, 401_408 + 3 * tp6_waves.1);
+        assert_eq!(retained.device_bytes, 253_473_888 + tp6_delta_dev);
+        assert_eq!(retained.pinned_bytes, 401_408 + 3 * tp6_delta_pin);
+        assert!(tp6_delta_dev < cuteafd_loader_plan::plan::layout::spark_slots::exl3_wave_bytes(geometry, 512, prefill).unwrap().0);
         assert_eq!(reserve_bytes(6, 3, 1024)?.total()?, retained.total().unwrap()
             + cuteafd_core::memory_layout::SPARK_WORKER_PROCESS_RESIDENT_BYTES + 4096);
         for world in [1, 2, 3, 4, 5, 7, 8] {
-            let expected = super::super::spark_reserve_bytes(3, 1024)?
-                + cuteafd_loader_plan::plan::layout::spark_slots::exl3_segment_width(geometry, world)
-                    .map_or(0, |w| {
-                        let (dev, pin) = cuteafd_loader_plan::plan::layout::spark_slots::exl3_wave_bytes(geometry, w, prefill).unwrap();
-                        dev + 3 * pin
-                    });
+            let single = owner_bytes(world, singleton_prefill)?;
+            let merged = owner_bytes(world, prefill)?;
+            let delta = (merged.scratch + merged.io) - (single.scratch + single.io)
+                + 3 * (merged.pinned_staging - single.pinned_staging);
+            let expected = super::super::spark_reserve_bytes(3, 1024)? + delta;
             assert_eq!(reserve_bytes(world, 3, 1024)?.total()?, expected, "TP{world}");
         }
         let wide_exec = super::super::spark_executions(3, 2752)?;
-        let wide_waves = cuteafd_loader_plan::plan::layout::spark_slots::exl3_wave_bytes(geometry, 512,
-            wide_exec.owners().last().unwrap()).unwrap();
+        let wide_prefill = wide_exec.owners().last().unwrap();
+        let wide_single = owner_bytes(6, cuteafd_core::OwnerExtent { buffered_units: 1, ..wide_prefill })?;
+        let wide_merged = owner_bytes(6, wide_prefill)?;
+        let wide_delta = (wide_merged.scratch + wide_merged.io) - (wide_single.scratch + wide_single.io)
+            + 3 * (wide_merged.pinned_staging - wide_single.pinned_staging);
         assert_eq!(reserve_bytes(6, 3, 2752)?.total()?,
-            super::super::spark_reserve_bytes(3, 2752)? + wide_waves.0 + 3 * wide_waves.1);
+            super::super::spark_reserve_bytes(3, 2752)? + wide_delta);
         Ok(())
     }
 

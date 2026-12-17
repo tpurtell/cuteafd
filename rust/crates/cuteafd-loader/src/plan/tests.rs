@@ -6432,11 +6432,11 @@ fn qwen_small_card_one_spark_buffers_three_waves_with_one_compute_slot() {
     let row = u64::from(geometry.hidden) + u64::from(geometry.hidden) / 32 + 8 * u64::from(geometry.topk);
     let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
         capacity: 2752, compiled: 2752, staging_rows: 2752, buffered_units: 3 };
-    let (wave_dev, wave_pin) = layout::spark_slots::exl3_wave_bytes(geometry, 640, extent).unwrap();
-    let prefill = layout::spark_slot_bytes("qwen4", 2752) - (4096 - 2752) * row + wave_dev;
+    let prefill_owner = layout::spark_slots::exl3_owner_bytes("qwen4", geometry, extent, Some(640)).unwrap();
+    let prefill = prefill_owner.scratch + prefill_owner.io;
     let decode = 51 * (1 << 20) + 64 * row;
     assert_eq!(owners.bytes, prefill + decode - residual.min(prefill));
-    assert_eq!(staging.bytes, (64 + 3 * 2752) * 8 * u64::from(geometry.topk) + 3 * wave_pin);
+    assert_eq!(staging.bytes, 64 * 8 * u64::from(geometry.topk) + 3 * prefill_owner.pinned_staging);
     assert!(memory.devices.iter().all(|d| d.free_bytes() >= 0), "{}", memory.render());
 }
 
@@ -6480,11 +6480,13 @@ fn memory_constrained_spark_refuses_by_typed_owner_charge_not_waves() {
     // add a second prefill scratch; multi-wave noncompact layouts add only the
     // shared merged-wave segments arena and staged plane once.
     let one = spark(&plan_at(121 << 30, 1));
-    let two_extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
-        capacity: 4096, compiled: 4096, staging_rows: 4096, buffered_units: 2 };
-    let (wave_dev, _) = layout::spark_slots::exl3_wave_bytes(
-        cuteafd_core::ExpertGeometry::QWEN4, 640, two_extent).unwrap();
-    assert_eq!(one.items.iter().find(|item| item.group == "execution owners").unwrap().bytes + wave_dev, owners);
+    let one_extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
+        capacity: 4096, compiled: 4096, staging_rows: 4096, buffered_units: 1 };
+    let two_extent = cuteafd_core::OwnerExtent { buffered_units: 2, ..one_extent };
+    let one_owner = layout::spark_slots::exl3_owner_bytes("qwen4", cuteafd_core::ExpertGeometry::QWEN4, one_extent, Some(640)).unwrap();
+    let two_owner = layout::spark_slots::exl3_owner_bytes("qwen4", cuteafd_core::ExpertGeometry::QWEN4, two_extent, Some(640)).unwrap();
+    let wave_delta = (two_owner.scratch + two_owner.io) - (one_owner.scratch + one_owner.io);
+    assert_eq!(one.items.iter().find(|item| item.group == "execution owners").unwrap().bytes + wave_delta, owners);
     assert!(one.used_bytes() < used);
 }
 

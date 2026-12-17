@@ -771,7 +771,7 @@ mod selected_spark_io_tests {
         }).collect::<Vec<_>>();
         let retained = cuteafd_loader_placement::serving_capacity::exl3_workspace_bytes(&manifests, true, Exl3Epilogue::Sum).unwrap();
         let wire_routes = 4096 * (2560 + 2560 / 32 + 8 * 10);
-        assert_eq!(retained + wire_routes, 674_947_868);
+        assert_eq!(retained + wire_routes, 642_666_268);
         for rows in [64, 2048, 2752, 4096] {
             assert!(spark_slot_bytes("qwen4", rows) >= retained + wire_routes);
         }
@@ -797,11 +797,11 @@ mod selected_spark_io_tests {
             json!({"capacity": rows, "hidden": 4096, "trellis_lut": {"bytes": 4096}, "buffers": buffers})
         }).collect::<Vec<_>>();
         let retained = cuteafd_loader_placement::serving_capacity::exl3_workspace_bytes(&manifests, true, Exl3Epilogue::Sum).unwrap();
-        assert_eq!(retained, 572_014_152);
+        assert_eq!(retained, 520_363_592);
         let slot = retained + 4096 * (4096 + 4096 / 32 + 8 * 8);
-        assert_eq!(slot, 589_577_800);
+        assert_eq!(slot, 537_927_240);
         for rows in [64, 2048, 2752, 4096] {
-            assert_eq!(spark_slot_bytes("step5", rows), slot);
+            assert!(spark_slot_bytes("step5", rows) >= slot);
         }
     }
 

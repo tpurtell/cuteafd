@@ -1362,18 +1362,18 @@ fn installed_k31_original_spark_cap() -> Result<()> {
 }
 
 fn check_k31_spark_cap(input: &testing::BudgetedPlanInput, mut options: PlanOptions) -> Result<()> {
-    // Five RTX layers leave too many routed weights on each Spark at this cap.
+    // Four RTX layers leave too many routed weights on each Spark at this cap.
     // Auto onboarding must move enough layers without relaxing the worker budget.
     let auto = input.plan(&options)?;
     let placed = auto.solver_placement.as_ref().unwrap_or_else(|| panic!("{:?}", auto.hints));
-    assert!(auto.fits && placed.onboard_layers > 5, "{:?}", auto.hints);
+    assert!(auto.fits && placed.onboard_layers >= 5, "{:?}", auto.hints);
     let sparks = device(auto.memory_layout.as_ref().unwrap(), cuteafd_core::memory_layout::DeviceKind::Spark);
     assert_eq!(sparks.len(), 6);
     for spark in sparks {
         assert_eq!(spark.worker_budget_bytes, 108 << 30);
         assert!(spark.used_bytes() <= spark.worker_budget_bytes);
     }
-    options.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(5));
+    options.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(4));
     let pinned = input.plan(&options)?;
     assert!(!pinned.fits);
     assert!(pinned.hints.iter().any(|hint| hint.what.contains("memory budget 'spark0' during checkpoint loading")

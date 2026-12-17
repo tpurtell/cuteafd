@@ -106,10 +106,12 @@ impl<'a> GlmEngine<'a> {
     /// - Captured rank-local segments run with `graph_rows = bucket_rows` and an active
     ///   `DecodeStepHeader.live_rows` pointer (`enter_live_rows`), so padded rows execute zero
     ///   wasted compute or KV/index/route writes.
-    /// - All `PeerExchange` / `ContextExchange` pushes and waits, drafter taps, LM head
-    ///   (including ML4 `cuda_logits_softcap_f32_async`), greedy selection (`ExactRowOutsideGraph`),
-    ///   onboarded `Whole`/`TP2` routed experts, and Spark/skip reductions run outside capture at
-    ///   exact `actual_rows`.
+    /// - Single-GPU (`w1.is_none()`) captures both row-independent Spark reply reduction
+    ///   (`ReplyReduction::launch`, when `graph_rows <= reduction.capacity()`) and `drafter.tap`
+    ///   inside the layer's `sub = 0` graph, matching `bucketed == false` without eager splits.
+    /// - All `PeerExchange` / `ContextExchange` pushes and waits, LM head (including ML4
+    ///   `cuda_logits_softcap_f32_async`), greedy selection (`ExactRowOutsideGraph`), onboarded
+    ///   `Whole`/`TP2` routed experts, and `waves.consumed` run outside capture.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_layers_local(&self, w: &Workspace<'_>, w1: Option<&Workspace<'_>>,
         ranked: &RankedTables<'_>, actual_rows: usize, bucket_rows: usize, bucketed: bool,
@@ -141,22 +143,32 @@ impl<'a> GlmEngine<'a> {
                         RankDevice { device: self.device, stream: self.stream })?;
                 }
             }
-            let reduction = match (bucketed, experts.as_mut(), &self.skip) {
-                (true, _, _) | (_, _, Some(_)) => None,
-                (false, Some((transport, _)), None) => {
+            let reduction = match (experts.as_mut(), &self.skip) {
+                (_, Some(_)) | (None, None) => None,
+                (Some((transport, _)), None) => {
                     let waves = transport.exchange()?;
                     ensure!(waves.waves() == 1, "GLM decode graphs bake one return slot's planes");
-                    Some(waves.reduction(0)?)
+                    let r = waves.reduction(0)?;
+                    if !bucketed || graph_rows <= r.capacity() { Some(r) } else { None }
                 }
-                (false, None, None) => None,
             };
             let mut previous = Previous::First;
             for index in 0..=layers.len() {
                 let layer = layers.get(index);
                 if bucketed {
                     let Some(layer) = layer else {
-                        // ExactRowOutsideGraph: final norm, last tap, LM head (+ ML4 softcap),
-                        // and greedy selection run outside bucketed capture at exact `t` rows.
+                        // ExactRowOutsideGraph: reduce pending Spark planes (if any), final norm,
+                        // last tap, LM head (+ ML4 softcap), and greedy selection run outside
+                        // bucketed capture at exact `t` rows.
+                        if let Previous::Planes(_) = previous {
+                            let (transport, _) = experts.as_mut()
+                                .context("bucketed Spark tail reduction requires Spark transport")?;
+                            // SAFETY: slot 0 landed on GPU 0's stream; shared and delta are live views.
+                            unsafe {
+                                transport.exchange()?.reduce(0, w.shared.buffer.ptr.cast(),
+                                    w.delta.buffer.ptr.cast(), t, self.stream)?;
+                            }
+                        }
                         let deltas = if matches!(previous, Previous::First) { 0 } else { 1 };
                         self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
                             ("delta0", w.delta.buffer.ptr), ("delta1", w.delta.buffer.ptr),
@@ -171,24 +183,7 @@ impl<'a> GlmEngine<'a> {
                         }
                         break;
                     };
-                    // `w.h` is overwritten in place by `post_norm`; on the ~5 drafter-tapped
-                    // layers, run the 1-node `input_norm` + exact-row tap eagerly, then capture
-                    // `attention + post_norm + ffn/moe_front` as `sub = 1` at `graph_rows`.
-                    let tapped_prev = index.checked_sub(1).is_some_and(|prev| {
-                        self.drafter.as_ref().is_some_and(|d| d.cfg.taps.contains(&prev))
-                    });
-                    if tapped_prev {
-                        let deltas = if matches!(previous, Previous::First) { 0 } else { 1 };
-                        self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
-                            ("delta0", w.delta.buffer.ptr), ("delta1", w.delta.buffer.ptr),
-                            ("weight", layer.ptr("input_norm")?), ("out", w.x.buffer.ptr)],
-                            &[exact_rows, Scalar::I32(deltas)])?;
-                        if let Some(drafter) = &self.drafter {
-                            drafter.tap(index - 1, w.h.buffer.ptr, 0, t)?;
-                        }
-                    }
-                    let sub = u8::from(tapped_prev);
-                    let key = Self::local_key(index, sub, graph_rows, tables,
+                    let key = Self::local_key(index, 0, graph_rows, tables,
                         layer.full_indexer, previous, false);
                     {
                         let _range = crate::shared::probe::verify_timing::range(Some(self.library), || {
@@ -198,22 +193,34 @@ impl<'a> GlmEngine<'a> {
                         });
                         self.replay_on(0, key, || {
                             let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
-                            if !tapped_prev {
-                                if index == 0 && gather_in_graph {
-                                    // SAFETY: `ids` holds `t` ids, `h` holds `graph_rows` rows, and
-                                    // `header0` points to GPU 0's `DecodeStepHeader.live_rows`.
-                                    unsafe {
-                                        self.embedding.gather_live(w.ids.buffer.ptr, std::ptr::null(),
-                                            graph_rows, 1, std::ptr::null(), w.h.buffer.ptr,
-                                            header0.context("bucketed gather live_rows_ptr")?.live_rows_ptr(),
-                                            RankDevice { device: self.device, stream: self.stream })?;
-                                    }
+                            if let Previous::Planes(_) = previous {
+                                // SAFETY: landed decode slot 0 and workspace outlive graph replay;
+                                // `ReplyReduction::launch` is row-independent across `[0..graph_rows)`.
+                                unsafe {
+                                    reduction.as_ref().context("bucketed Spark reduction")?
+                                        .launch(self.library, w.shared.buffer.ptr.cast(),
+                                            w.delta.buffer.ptr.cast(), graph_rows, self.stream)?;
                                 }
-                                let deltas = if matches!(previous, Previous::First) { 0 } else { 1 };
-                                self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
-                                    ("delta0", w.delta.buffer.ptr), ("delta1", w.delta.buffer.ptr),
-                                    ("weight", layer.ptr("input_norm")?), ("out", w.x.buffer.ptr)],
-                                    &[graph_scalar, Scalar::I32(deltas)])?;
+                            }
+                            if index == 0 && gather_in_graph {
+                                // SAFETY: `ids` holds `t` ids, `h` holds `graph_rows` rows, and
+                                // `header0` points to GPU 0's `DecodeStepHeader.live_rows`.
+                                unsafe {
+                                    self.embedding.gather_live(w.ids.buffer.ptr, std::ptr::null(),
+                                        graph_rows, 1, std::ptr::null(), w.h.buffer.ptr,
+                                        header0.context("bucketed gather live_rows_ptr")?.live_rows_ptr(),
+                                        RankDevice { device: self.device, stream: self.stream })?;
+                                }
+                            }
+                            let deltas = if matches!(previous, Previous::First) { 0 } else { 1 };
+                            self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
+                                ("delta0", w.delta.buffer.ptr), ("delta1", w.delta.buffer.ptr),
+                                ("weight", layer.ptr("input_norm")?), ("out", w.x.buffer.ptr)],
+                                &[graph_scalar, Scalar::I32(deltas)])?;
+                            if let (Some(drafter), Some(prev)) = (&self.drafter, index.checked_sub(1)) {
+                                // `glm_dflash_tap` is row-independent and writes into `[0..graph_rows)`
+                                // of the 2048-row tap buffer; `drafter.update` reads only `[0..t)`.
+                                drafter.tap(prev, w.h.buffer.ptr, 0, graph_rows)?;
                             }
                             self.attention_unit(0, w, index, layer, graph_scalar, graph_cap, ranked, 0)?;
                             self.run(&self.family_program("norm"), &[("residual", w.h.buffer.ptr),
@@ -226,6 +233,9 @@ impl<'a> GlmEngine<'a> {
                                 self.moe_front(index, w, layer, graph_rows, graph_cap)
                             }
                         })?;
+                    }
+                    if let (Previous::Planes(_), None, Some((transport, _))) = (previous, &self.skip, experts.as_mut()) {
+                        transport.exchange()?.consumed(0, self.stream)?;
                     }
                     previous = if layer.dense {
                         Previous::Delta
@@ -243,17 +253,22 @@ impl<'a> GlmEngine<'a> {
                         let (transport, _) = experts.as_mut()
                             .with_context(|| format!("layer {index} is an MoE layer; pass Spark peers for its routed experts"))?;
                         let waves = transport.exchange()?;
-                        if t <= self.spark_decode_rows {
+                        if t <= self.spark_decode_rows && reduction.is_some() {
+                            let wave_slot = self.moe_exchange(w, index, layer, t, exact_cap, true, waves)?;
+                            ensure!(wave_slot == 0, "GLM decode graphs bake return slot 0");
+                            Previous::Planes(waves.ranks())
+                        } else if t <= self.spark_decode_rows {
                             let wave_slot = self.moe_exchange(w, index, layer, t, exact_cap, true, waves)?;
                             // SAFETY: the wave landed on GPU 0's stream; shared and delta are live views.
                             unsafe {
                                 waves.reduce(wave_slot, w.shared.buffer.ptr.cast(),
                                     w.delta.buffer.ptr.cast(), t, self.stream)?;
                             }
+                            Previous::Delta
                         } else {
                             self.moe_exchange_and_reduce(w, index, layer, t, exact_cap, true, waves)?;
+                            Previous::Delta
                         }
-                        Previous::Delta
                     };
                     crate::shared::console::layer_mark(index);
                     continue;
@@ -688,6 +703,27 @@ mod tests {
         assert!(count >= 10, "expected rank-local inline replay_on sites in local_graph.rs, found {count}");
         assert!(!body.contains("split_core_down"),
             "MoE local decode graph must keep each rank's shared partial in w.shared without split_core_down");
+    }
+
+    #[test]
+    fn single_gpu_bucketed_captures_spark_reduction_and_drafter_tap_in_sub0() {
+        let source = include_str!("local_graph.rs");
+        let body = source.split_once("#[cfg(test)]").unwrap().0;
+        let single_gpu = body.split_once("let Some(w1) = w1 else {").unwrap().1
+            .split_once("return Ok(());").unwrap().0;
+        let bucketed = single_gpu.split_once("if bucketed {").unwrap().1
+            .split_once("let segment = || -> Result<()>").unwrap().0;
+        assert!(!bucketed.contains("tapped_prev"), "single-GPU bucketed must not split sub=1 for drafter taps");
+        let closure = bucketed.split_once("self.replay_on(0, key, || {").unwrap().1
+            .split_once("\n                        })?;").unwrap().0;
+        assert!(closure.contains("reduction.as_ref()") && closure.contains(".launch("),
+            "single-GPU bucketed replay_on must capture Spark reply reduction");
+        assert!(closure.contains("drafter.tap(prev, w.h.buffer.ptr, 0, graph_rows)?"),
+            "single-GPU bucketed replay_on must capture row-independent drafter tap");
+        assert!(bucketed.contains("transport.exchange()?.consumed(0, self.stream)?"),
+            "single-GPU bucketed path must publish slot 0 consumption outside capture");
+        assert!(bucketed.contains("transport.exchange()?.reduce(0, w.shared.buffer.ptr.cast()"),
+            "single-GPU bucketed ExactRowOutsideGraph tail must reduce pending Spark planes");
     }
 
     #[test]

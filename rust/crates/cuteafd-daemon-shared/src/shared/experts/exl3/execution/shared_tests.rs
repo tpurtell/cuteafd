@@ -29,7 +29,7 @@ fn independently_backed_target_and_draft_share_serial_scratch_exactly() -> Resul
     let target = Rc::new(vec![Exl3Weights::load(&library, &catalog, ExpertLayer::BackboneFull { layer: 0 }, usize::MAX)?]);
     let draft = Rc::new(vec![Exl3Weights::load(&library, &catalog, ExpertLayer::Dspark { stage: 0 }, usize::MAX)?]);
     let output_bytes = rows * geometry.hidden as usize * 4;
-    let arena = Exl3Workspace::serial(&library, &paths, Exl3Epilogue::Sum, stream.raw, output_bytes)?;
+    let arena = Exl3Workspace::serial(&library, &paths, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum, stream.raw, output_bytes)?;
     let output = arena.serial_output(&library, stream.raw, output_bytes)?;
     let mut private = Vec::new();
     let mut shared = Vec::new();
@@ -95,12 +95,12 @@ fn shared_capacity_scratch_matches_private_and_graph_replay() -> Result<()> {
         library.cuda_set_device(device)?;
         let weights = Rc::new(vec![Exl3Weights::load(&library, &catalog,
             if tp1 { ExpertLayer::BackboneFull { layer: 0 } } else { ExpertLayer::BackboneTp2 { layer: 0, rank: device as usize } }, 7_000_000_000)?]);
-        let arena = Exl3Workspace::new(&library, &directories, Exl3Epilogue::Sum)?;
+        let arena = Exl3Workspace::new(&library, &directories, format, Exl3Epilogue::Sum)?;
         let mut states = directories.iter().map(|path| unsafe {
             Exl3Execution::with_shared_workspace(&library, weights.clone(), path, format,
                 Exl3Epilogue::Sum, Some(arena.clone()))
         }).collect::<Result<Vec<_>>>()?;
-        let actual_bytes = arena.allocations.values().map(|a| a.buffer.bytes).sum::<usize>()
+        let actual_bytes = arena.bytes()
             + states.iter().map(|s| s.workspace_bytes()).sum::<usize>();
         let planned = Exl3Workspace::plan(&directories, format, Exl3Epilogue::Sum)?;
         ensure!(actual_bytes == planned, "shared allocation budget mismatch");
@@ -177,7 +177,7 @@ fn wide_layers_mix_beside_the_callers_rows_or_in_place() -> Result<()> {
     let mut fused_cores = 0;
     for name in ["m1", "m80", "m256", "m256-a8", "m4096-a8"] {
         let path = root.join(name);
-        let arena = Exl3Workspace::new(&library, std::slice::from_ref(&path), Exl3Epilogue::Sum)?;
+        let arena = Exl3Workspace::new(&library, std::slice::from_ref(&path), Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
         // SAFETY: the trusted package; every launch below is serialized on one stream.
         let mut execution = unsafe { Exl3Execution::with_shared_workspace(&library, weights.clone(), &path,
             Exl3InputFormat::Bf16, Exl3Epilogue::Sum, Some(arena.clone()))? };

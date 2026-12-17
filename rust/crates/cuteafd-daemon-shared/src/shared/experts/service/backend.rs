@@ -325,7 +325,7 @@ impl<'a> Weights<'a> {
             Self::Exl3(weights) => {
                 let plan = &weights.first().context("EXL3 worker has no resident weights")?.layout;
                 let directory = config.exl3_directory_for(&plan.tiers, plan.codebook, &plan.aot_layout());
-                let execution = Exl3Worker::with_modules(
+                let execution = Exl3Worker::with_modules_and_extent(
                     library,
                     weights.clone(),
                     &directory,
@@ -335,6 +335,7 @@ impl<'a> Weights<'a> {
                     epilogue,
                     modules.take_exl3()?,
                     Exl3Worker::input_format(config.model_admission.as_ref())?,
+                    Some(extent),
                 )?;
                 Execution::Exl3(execution)
             }
@@ -965,14 +966,18 @@ pub(super) fn exl3_execution_workspace(catalog: &OfficialV41Catalog, config: &Na
     let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
     let segments = Exl3Worker::segments_directory_for_input(&exl3_directory, epilogue, input_format, exports.prefill);
     spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
-        let device = Exl3Worker::plan_for_input(&exl3_directory, capacity, exports, epilogue, input_format)
+        let device = Exl3Worker::plan_for_extent(&exl3_directory, capacity, exports, epilogue, input_format, Some(extent))
             .context("EXL3 checkpoint requires matching native AOT artifacts; set --exl3-aot-dir for a custom export")?;
         let staging = (staging_rows as usize).checked_mul(cuteafd_core::expert_geometry().topk as usize * 8)
             .context("EXL3 route staging overflow")?;
-        // A prefill owner's merged waves: segments arena, staged slices and
-        // tables (device) plus row-address descriptors per queued unit.
-        let waves = Exl3Worker::wave_bytes(segments.as_deref(), extent)?;
-        let descriptors = if waves > 0 { super::super::execution::waves::WaveStaging::pinned_bytes(extent) } else { 0 };
+        // A prefill owner's merged waves: segment arena shares backing storage
+        // with singleton scratch inside `device`; pinned row-address descriptors
+        // stay per queued unit.
+        let descriptors = if segments.is_some() && extent.segment_rows().is_some() && extent.staged_rows().is_some() {
+            super::super::execution::waves::WaveStaging::pinned_bytes(extent)
+        } else {
+            0
+        };
         let (partial_device, partial_pinned) = if ergo_grouped {
             let owners = cuteafd_loader_placement::serving_capacity::ErgoPartialOwners::new(capacity, extent.buffered_units)?;
             (
@@ -986,7 +991,7 @@ pub(super) fn exl3_execution_workspace(catalog: &OfficialV41Catalog, config: &Na
         } else {
             (0, 0)
         };
-        Ok((device, waves + partial_device, staging + descriptors + partial_pinned))
+        Ok((device, partial_device, staging + descriptors + partial_pinned))
     })
 }
 

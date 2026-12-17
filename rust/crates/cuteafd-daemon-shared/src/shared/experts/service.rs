@@ -1665,9 +1665,13 @@ mod tests {
             let prefill_extent = executions.owners().last().unwrap();
             let segment_arena = cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
                 geometry.hidden, 512, geometry.topk, geometry.experts).layout(prefill_extent.segment_rows().unwrap()).unwrap().1 as usize;
-            let expected_waves = segment_arena
+            let base_scratch = 219_531_260usize;
+            let scratch_delta = base_scratch.max(segment_arena + (64 << 10))
                 + cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES as usize
-                + prefill_extent.staged_rows().unwrap() as usize * (geometry.hidden as usize + geometry.hidden as usize / 32)
+                - base_scratch;
+            let expected_waves = scratch_delta
+                + (prefill_extent.staged_rows().unwrap() - prefill_extent.capacity) as usize
+                    * (geometry.hidden as usize + geometry.hidden as usize / 32)
                 + prefill_extent.segment_rows().unwrap() as usize * (16 + 8 * geometry.topk as usize)
                 + 3 * prefill_extent.staging_rows as usize * 16;
             assert_eq!(workspace, 253_875_296 + expected_waves);
@@ -1722,10 +1726,12 @@ mod tests {
             let directory = package.join(format!("tp6-rank{rank}"));
             let segments = Exl3Worker::segments_directory(&directory, Exl3Epilogue::Sum, Default::default());
             let workspace = spark_execution_workspace(&config, |capacity, _, rows, extent| {
-                let waves = Exl3Worker::wave_bytes(segments.as_deref(), extent)?;
-                let descriptors = if waves > 0 { crate::shared::experts::execution::waves::WaveStaging::pinned_bytes(extent) } else { 0 };
-                Ok((Exl3Worker::plan(&directory, capacity, Default::default(), Exl3Epilogue::Sum)?,
-                    waves, rows as usize * 16 * 8 + descriptors))
+                let device = Exl3Worker::plan_for_extent(&directory, capacity, Default::default(), Exl3Epilogue::Sum,
+                    crate::shared::experts::exl3::execution::Exl3InputFormat::Fp8K32, Some(extent))?;
+                let descriptors = if segments.is_some() && extent.segment_rows().is_some() && extent.staged_rows().is_some() {
+                    crate::shared::experts::execution::waves::WaveStaging::pinned_bytes(extent)
+                } else { 0 };
+                Ok((device, 0, rows as usize * 16 * 8 + descriptors))
             })?.total().context("workspace overflow")? as usize;
             let plans = (1..93).map(|layer| Exl3Weights::plan(&catalog, config.exl3_selection(layer)?))
                 .collect::<Result<Vec<_>>>()?;

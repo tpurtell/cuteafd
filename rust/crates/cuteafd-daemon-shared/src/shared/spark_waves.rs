@@ -282,6 +282,11 @@ pub struct ReplyReduction<'a> {
 }
 
 impl ReplyReduction<'_> {
+    /// Maximum row count bound to this return slot's planes.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Launches the same reduction used by `Waves::reduce`, without consuming
     /// the slot. Captured decode publishes consumption after each replay.
     ///

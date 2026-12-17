@@ -274,6 +274,7 @@ impl<'a> LingExl3<'a> {
             let workspace = Exl3Workspace::with_manifests(
                 device.library,
                 std::slice::from_ref(&shared_manifest),
+                Exl3InputFormat::Bf16,
                 Exl3Epilogue::Sum,
             )?;
             let mut bound_execs = Vec::with_capacity(groups.len());

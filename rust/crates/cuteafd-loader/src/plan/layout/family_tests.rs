@@ -28,14 +28,16 @@ use cuteafd_loader_placement::placement::SparkWorkingSet;
         }).collect::<Vec<_>>();
         let retained = cuteafd_loader_placement::serving_capacity::exl3_workspace_bytes(&manifests, true, Exl3Epilogue::Sum).unwrap();
         let slot = retained + 4096 * (3584 + 3584 / 32 + 8 * 16);
-        assert_eq!(slot, 845_619_228);
+        assert_eq!(slot, 800_539_676);
+        let calibrated = cuteafd_loader_placement::family_options::KIMI_SPARK_SLOT_BYTES;
+        assert!(calibrated >= slot);
         for (unit, waves) in [(4096, 1), (4096, 2), (2752, 3), (2048, 4)] {
-            assert_eq!(spark_slot_bytes("kimi_k3", unit), slot);
+            assert_eq!(spark_slot_bytes("kimi_k3", unit), calibrated);
             let reserve = cuteafd_loader_kimi_k3::families::kimi_k3::spark_reserve_bytes(waves, unit).unwrap();
             // The conservative census scratch plus selected-unit device I/O,
             // the m80 decode owner and per-unit route staging; never a slot per wave.
             let row_bytes = 3584 + 3584 / 32 + 8 * 16;
-            let prefill = slot - (4096 - unit) * row_bytes;
+            let prefill = calibrated - (4096 - unit) * row_bytes;
             let decode = 51 * (1 << 20) + 64 * row_bytes + 64 * 16 * 8;
             assert_eq!(reserve, prefill + decode + unit * waves * 16 * 8
                 + cuteafd_core::memory_layout::SPARK_WORKER_PROCESS_RESIDENT_BYTES);

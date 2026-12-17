@@ -1924,12 +1924,12 @@ mod tests {
             }
         }
         assert_eq!(dual_expert_workspace(&catalog, packages.each_ref().map(|p| p.as_path()), 16).unwrap(),
-            [80 * 384 + 3 * (32 + 16) + 97 * 2560 * 2 + 16 * 2560 * 4,
-             80 * 256 + 3 * (32 + 16) + 97 * 2560 * 2 + 16 * 2560 * 4]);
+            [80 * 384 + 3 * (32 + 16) + 80 * 2560 * 2 + 16 * 2560 * 4,
+             80 * 256 + 3 * (32 + 16) + 80 * 2560 * 2 + 16 * 2560 * 4]);
         assert!(dual_expert_workspace(&catalog, [packages[1].as_path(), packages[0].as_path()], 16).is_err());
         assert_eq!(dual_expert_workspace(&catalog, packages.each_ref().map(|p| p.as_path()), 17).unwrap(),
-            [80 * 384 + 3 * (32 + 16) + 97 * 2560 * 2 + 17 * 2560 * 4,
-             80 * 256 + 3 * (32 + 16) + 97 * 2560 * 2 + 17 * 2560 * 4]);
+            [80 * 384 + 3 * (32 + 16) + 80 * 2560 * 2 + 17 * 2560 * 4,
+             80 * 256 + 3 * (32 + 16) + 80 * 2560 * 2 + 17 * 2560 * 4]);
         assert!(dual_expert_workspace(&catalog, packages.each_ref().map(|p| p.as_path()), 81).is_err());
         assert!(dual_expert_workspace(&catalog, packages.each_ref().map(|p| p.as_path()), 4097).is_err());
         std::fs::remove_file(packages[1].join("m80/v41_exl3.json")).unwrap();

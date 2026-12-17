@@ -332,13 +332,8 @@ impl LocalPhysicalInventory {
             let capacity_prefix = format!("capacity.{capacity}.");
             let mut storage = 0;
             for owner in layout.owners.iter().filter(|owner| owner.name.starts_with(&capacity_prefix)) {
-                let suffix = owner.name.strip_prefix(&capacity_prefix).unwrap();
-                if suffix == "wire" {
-                    self.add(format!("{name}.wire"), location, usize::try_from(owner.bytes)?, Category::Experts)?;
-                } else {
-                    self.add(format!("{name}.storage.{storage}"), location, usize::try_from(owner.bytes)?, Category::Experts)?;
-                    storage += 1;
-                }
+                self.add(format!("{name}.storage.{storage}"), location, usize::try_from(owner.bytes)?, Category::Experts)?;
+                storage += 1;
             }
             for (key, (backing, bytes)) in &shared {
                 self.add_view(format!("{name}.{key}"), location, *bytes, backing.clone(), 0)?;

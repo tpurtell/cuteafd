@@ -1385,8 +1385,8 @@ mod tests {
         assert!(plan.wire);
         assert_eq!(plan.costs.len(), 1);
         assert!(plan.costs[0].unwrap().half[0].resident > plan.costs[0].unwrap().half[1].resident);
-        assert_eq!(plan.workspace, [80 * 384 + 3 * (32 + 16) + 97 * 2560 * 2 + 64 * 2560 * 4,
-            80 * 256 + 3 * (32 + 16) + 97 * 2560 * 2 + 64 * 2560 * 4]);
+        assert_eq!(plan.workspace, [80 * 384 + 3 * (32 + 16) + 80 * 2560 * 2 + 64 * 2560 * 4,
+            80 * 256 + 3 * (32 + 16) + 80 * 2560 * 2 + 64 * 2560 * 4]);
         std::fs::remove_file(plan.packages[1].join("m80/v41_exl3.json"))?;
         assert!(super::dual_experts(&args, &catalog, 1).is_err());
         Ok(())

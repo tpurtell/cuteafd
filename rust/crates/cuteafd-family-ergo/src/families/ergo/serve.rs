@@ -1842,7 +1842,7 @@ mod tests {
 
     /// Device and pinned owner bytes per Spark of grouped TP6 at 3 x 2752 prefill
     /// units and 64 decode rows, from the committed SM121 package census.
-    const ERGO_GROUPED_TP6_CENSUS_BYTES: (u64, u64) = (601_415_472, 632_336);
+    const ERGO_GROUPED_TP6_CENSUS_BYTES: (u64, u64) = (542_924_592, 632_336);
 
     #[test]
     fn grouped_exl3_admission_uses_the_tp6_census_and_fails_closed_without_one() -> Result<()> {

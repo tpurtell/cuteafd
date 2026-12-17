@@ -875,7 +875,7 @@ impl<'a> Exl3Tp2<'a> {
         self.executions = Some(self.device.own(|| {
             let arena = match &serial {
                 Some((arena, _)) => arena.clone(),
-                None => Exl3Workspace::new_aligned(self.device.library, &paths, Exl3Epilogue::Sum, align)?,
+                None => Exl3Workspace::new_aligned(self.device.library, &paths, Self::input_format_for(self.geometry), Exl3Epilogue::Sum, align)?,
             };
             let modules = match modules {
                 Some(modules) => modules,
@@ -1435,11 +1435,11 @@ mod tests {
             .is_err());
             assert_eq!(
                 Exl3Tp2::workspace_bytes_for_policy(root.path(), 8, rows, Exl3RowPolicy::Nearest, Exl3Prefill::A16)?,
-                2048 + 3 * (32 + 16) + (1 + 16 + 80) * 8 * 2 + rows * 8 * 4
+                2048 + 3 * (32 + 16) + 80 * 8 * 2 + rows * 8 * 4
             );
             assert_eq!(
                 Exl3Tp2::workspace_bytes_for_policy(root.path(), 8, rows, Exl3RowPolicy::GlmFlashK64, Exl3Prefill::A16)?,
-                2048 + 2 * (32 + 16) + (1 + 80) * 8 * 2 + rows * 8 * 4
+                2048 + 2 * (32 + 16) + 80 * 8 * 2 + rows * 8 * 4
             );
         }
         Ok(())
@@ -1472,14 +1472,14 @@ mod tests {
             if capacity > Exl3Prefill::DECODE_ROWS { write(&format!("m{capacity}-a8"), capacity, true, 100 * c, 40 * c)?; }
         }
         let size = |prefill| Exl3Tp2::workspace_bytes_for_policy(root.path(), hidden, rows, policy, prefill);
-        let (private, wire, output) = (|zeroed: usize| 32 + zeroed, |c: usize| c * hidden * 2, rows * hidden * 4);
-        let a16 = 1000 * 1024 + capacities.iter().map(|&c| private(64) + wire(c as usize)).sum::<usize>() + output;
+        let (private, wire, output) = (|zeroed: usize| 32 + zeroed, 1024 * hidden * 2, rows * hidden * 4);
+        let a16 = 1000 * 1024 + wire + capacities.iter().map(|_| private(64)).sum::<usize>() + output;
         assert_eq!(size(Exl3Prefill::A16)?, a16);
-        // A8: the shared scratch is the widest decode export's (128 * 1000 > 1024 * 100), plus every
-        // prefill capacity's private zeroed accumulator.
-        let a8 = 1000 * 128 + capacities.iter().map(|&c| {
+        // A8: the shared scratch is the widest decode export's (128 * 1000 > 1024 * 100), plus one
+        // shared wire decode buffer and every prefill capacity's private zeroed accumulator.
+        let a8 = 1000 * 128 + wire + capacities.iter().map(|&c| {
             let c = c as usize;
-            private(if c > 128 { 40 * c } else { 64 }) + wire(c)
+            private(if c > 128 { 40 * c } else { 64 })
         }).sum::<usize>() + output;
         assert_eq!(size(Exl3Prefill::A8)?, a8);
         let paths = directories(root.path(), rows, policy, Exl3Prefill::A8)?;

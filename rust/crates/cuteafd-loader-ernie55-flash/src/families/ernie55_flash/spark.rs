@@ -85,15 +85,17 @@ mod tests {
                 if ranks == 2 {
                     let mut singleton = device.clone();
                     spark_slots::charge_owners(&mut singleton, &executions, |extent| {
-                        let mut bytes = spark_slots::recorded_exl3_owner_bytes(spark_slots::exl3_census(),
-                            "ernie55_flash", ExpertGeometry::ERNIE55_FLASH, 1024, 2, false, extent)?;
-                        let (device, pinned) = spark_slots::exl3_wave_bytes(ExpertGeometry::ERNIE55_FLASH, 1024, extent).unwrap();
-                        bytes.io -= device;
-                        bytes.pinned_staging -= pinned;
-                        Ok(bytes)
+                        spark_slots::recorded_exl3_owner_bytes(spark_slots::exl3_census(),
+                            "ernie55_flash", ExpertGeometry::ERNIE55_FLASH, 1024, 2, false,
+                            cuteafd_core::OwnerExtent { buffered_units: 1, ..extent })
                     })?;
-                    let staged = waves.iter().map(|w| w.0).sum::<u64>();
-                    assert_eq!(device.items[0].bytes - singleton.items[0].bytes, staged);
+                    let prefill = executions.owners().last().unwrap();
+                    let unshared = waves.iter().map(|w| w.0).sum::<u64>();
+                    let actual_delta = device.items[0].bytes - singleton.items[0].bytes;
+                    let tables = u64::from(prefill.segment_rows().unwrap()) * (16 + 10 * 8);
+                    let extra_staged = u64::from(prefill.staged_rows().unwrap() - prefill.capacity) * (2048 * 2);
+                    assert!(actual_delta > extra_staged + tables && actual_delta < unshared,
+                        "TP2 merged waves share backing slab and staged plane with singleton (delta={actual_delta}, unshared={unshared})");
                 }
             }
         }

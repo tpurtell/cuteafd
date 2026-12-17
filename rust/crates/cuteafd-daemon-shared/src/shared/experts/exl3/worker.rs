@@ -123,16 +123,28 @@ impl Drop for RouteDump {
 }
 
 pub struct Exl3Worker<'a> {
-    // Drain the stream before dropping kernels, weights or input allocations.
+    // Drain compute and copy streams before dropping kernels, weights, arena, or input allocations.
     stream: LoadStream<'a>,
+    /// Merged-wave staging and its row-addressed program (prefill owner only).
+    /// Drops before `inputs`, `arena`, `segment_slab`, and `staged_plane` so
+    /// `copy_stream` finishes before any plane backing it is freed.
+    waves: Option<super::super::execution::waves::WaveStaging<'a>>,
+    singleton_input_done: Option<crate::shared::memory::device::Event<'a>>,
     // Opt-in diagnostics: allocate events once; the default path never records them.
     timing: Option<[crate::shared::memory::device::Event<'a>; 2]>,
     worker_timing: Option<super::super::execution::timing::WorkerTiming<'a>>,
     executions: Vec<Exl3Execution<'a>>,
+    segments: Option<Exl3Execution<'a>>,
     selection: Exl3Selection,
     input_format: Exl3InputFormat,
     capacity: usize,
     inputs: [DeviceAllocation<'a>; 3],
+    /// Shared singleton scratch (or shared singleton+segment slab when merged waves are prepared).
+    arena: Rc<Exl3Workspace<'a>>,
+    /// Pre-allocated shared slab handed to `Exl3Execution::with_shared_segment_arena` in `prepare_waves`.
+    segment_slab: Option<(Rc<DeviceAllocation<'a>>, u32)>,
+    /// Total planned device workspace bytes across startup and `prepare_waves`.
+    planned_budget: usize,
     /// Pinned staging of a call's routes, laid out as `inputs[1]` and
     /// `inputs[2]` receive them: int32 ids
     /// from the start, FP32 gate weights from `weights_offset`. Every
@@ -160,10 +172,8 @@ pub struct Exl3Worker<'a> {
     /// merged-wave program (`prepare_waves`).
     weights: Rc<Vec<Exl3Weights<'a>>>,
     segments_directory: Option<std::path::PathBuf>,
-    /// Merged-wave staging and its row-addressed program (prefill owner only).
-    waves: Option<super::super::execution::waves::WaveStaging<'a>>,
-    segments: Option<Exl3Execution<'a>>,
-    /// Staged wire rows of every buffered unit (owner of `waves`' plane).
+    /// Staged wire rows of every buffered unit (owner of `waves`' plane when
+    /// constructed without shared extent planning).
     staged_plane: Option<DeviceAllocation<'a>>,
     /// Per queued unit while waves are prepared: whether it publishes a
     /// worker timing span (a merged wave records one span for all members).
@@ -480,6 +490,79 @@ impl<'a> Exl3Worker<'a> {
             .context("EXL3 worker workspace budget overflow")
     }
 
+    /// Total device workspace bytes of one owner at `extent`, sharing one slab
+    /// between singleton scratch (including `shared.wire`) and the merged-wave
+    /// segment arena and aliasing `inputs[0]` onto the staged input plane when
+    /// merged waves are active.
+    pub fn plan_for_extent(directory: &Path, capacity: u32, exports: Exl3Exports,
+        epilogue: Exl3Epilogue, format: Exl3InputFormat, extent: Option<cuteafd_core::OwnerExtent>) -> Result<usize> {
+        let segments = extent
+            .and_then(|ext| Some((ext, ext.segment_rows()?, ext.staged_rows()?)))
+            .and_then(|(ext, seg_rows, staged)| {
+                Self::segments_directory_for_input(directory, epilogue, format, exports.prefill)
+                    .map(|dir| (dir, ext, seg_rows, staged))
+            });
+        let Some((seg_dir, ext, seg_rows, staged)) = segments else {
+            return Self::plan_for_input(directory, capacity, exports, epilogue, format);
+        };
+        let directories: Vec<_> = Self::capacities(capacity)?.into_iter()
+            .map(|c| exports.directory(directory, c)).collect();
+        Exl3ReductionPlan::new(&directories)?;
+        let combined = Exl3Workspace::plan_with_segment(&directories, format, epilogue, &seg_dir, seg_rows)?;
+        let (_, ingress, decoded_bf16) = Exl3Execution::segment_program(&seg_dir)?;
+        ensure!(ingress == format, "EXL3 segments ingress format mismatch");
+        let input_rows = staged.max(capacity) as usize;
+        let inputs = input_rows.checked_mul(Self::wire_row_bytes(format))
+            .and_then(|v| v.checked_add(capacity as usize * Self::topk() * 8))
+            .context("EXL3 worker input workspace overflow")?;
+        let tables = super::super::execution::waves::WaveStaging::table_bytes(ext, Self::topk())
+            .context("EXL3 wave table overflow")?;
+        let decoded = if decoded_bf16 {
+            (seg_rows as usize).checked_mul(Self::wire_row_bytes(Exl3InputFormat::Bf16))
+                .context("EXL3 decoded plane overflow")?
+        } else { 0 };
+        let lut = usize::try_from(cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES)?;
+        combined
+            .checked_add(lut)
+            .and_then(|v| v.checked_add(inputs))
+            .and_then(|v| v.checked_add(tables))
+            .and_then(|v| v.checked_add(decoded))
+            .context("EXL3 worker combined workspace budget overflow")
+    }
+
+    fn validate_segments_qualification(
+        layout: &cuteafd_loader_placement::V41Exl3Residency,
+        epilogue: Exl3Epilogue,
+        input_format: Exl3InputFormat,
+        has_segments: bool,
+    ) -> Result<()> {
+        let geometry = cuteafd_core::expert_geometry();
+        if epilogue == Exl3Epilogue::PartialReplies {
+            // Partial replies merge only on qualified noncompact FP8 K32 layouts.
+            let qualified = layout.unit_map.is_none() && input_format == Exl3InputFormat::Fp8K32
+                && cuteafd_core::spark_executions::Exl3SegmentGeometry::qualified_partial(
+                    geometry, layout.world, layout.intermediate);
+            ensure!(has_segments == qualified,
+                "partial-reply EXL3 TP{} width{} segments program disagrees with admission (expected={qualified}); rebuild the Spark package",
+                layout.world, layout.intermediate);
+        } else if geometry.fp32_combined_reply() {
+            // FP32 replies merge only on qualified noncompact BF16-ingress layouts.
+            let qualified = layout.unit_map.is_none() && input_format == Exl3InputFormat::Bf16
+                && cuteafd_core::spark_executions::Exl3SegmentGeometry::qualified_fp32(
+                    geometry, layout.world, layout.intermediate);
+            ensure!(has_segments == qualified,
+                "FP32-reply EXL3 TP{} width{} segments program disagrees with admission (expected={qualified}); rebuild the Spark package",
+                layout.world, layout.intermediate);
+        } else if input_format == Exl3InputFormat::Fp8K32 && layout.unit_map.is_some() {
+            let qualified = cuteafd_core::spark_executions::Exl3SegmentGeometry::qualified_compact(
+                geometry, layout.world, layout.intermediate);
+            ensure!(has_segments == qualified,
+                "compact EXL3 TP{} width{} segments program disagrees with admission (expected={qualified}); rebuild the Spark package",
+                layout.world, layout.intermediate);
+        }
+        Ok(())
+    }
+
     fn validate_rank(world: usize, rank: usize) -> Result<()> {
         ensure!((1..=8).contains(&world) && rank < world,
             "EXL3 worker requires declared Spark TP1..8 weights and rank below world");
@@ -558,8 +641,21 @@ impl<'a> Exl3Worker<'a> {
         modules: Option<Vec<Exl3Modules<'a>>>,
         input_format: Exl3InputFormat,
     ) -> Result<Self> {
+        Self::with_modules_and_extent(
+            library, weights, directory, capacity, available_bytes, exports, epilogue, modules, input_format, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_modules_and_extent(
+        library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>, directory: &Path,
+        capacity: u32, available_bytes: usize, exports: Exl3Exports, epilogue: Exl3Epilogue,
+        modules: Option<Vec<Exl3Modules<'a>>>,
+        input_format: Exl3InputFormat,
+        extent: Option<cuteafd_core::OwnerExtent>,
+    ) -> Result<Self> {
         let layer_ids = Self::resident_layers(weights.iter().map(|weight| &weight.layout))?;
-        let budget = Self::plan_for_input(directory, capacity, exports, epilogue, input_format)?;
+        let budget = Self::plan_for_extent(directory, capacity, exports, epilogue, input_format, extent)?;
         ensure!(
             budget <= available_bytes,
             "EXL3 worker workspace exceeds device budget"
@@ -569,7 +665,31 @@ impl<'a> Exl3Worker<'a> {
         let capacities = Self::capacities(capacity)?;
         let directories: Vec<_> = capacities.iter().map(|&c| exports.directory(directory, c)).collect();
         let reduction_plan = Exl3ReductionPlan::new(&directories)?;
-        let arena = Exl3Workspace::new(library, &directories, epilogue)?;
+        let segments_directory = Self::segments_directory_for_input(directory, epilogue, input_format, exports.prefill);
+        if extent.is_some_and(|ext| ext.segment_rows().is_some() && ext.staged_rows().is_some()) {
+            let layout = &weights.first().context("EXL3 worker has no layers")?.layout;
+            Self::validate_segments_qualification(layout, epilogue, input_format, segments_directory.is_some())?;
+        }
+        let shared_wave = extent
+            .and_then(|ext| Some((ext, ext.segment_rows()?, ext.staged_rows()?)))
+            .and_then(|(ext, seg_rows, staged)| segments_directory.as_ref().map(|dir| (dir, ext, seg_rows, staged)));
+        let (arena, segment_slab, input_rows, post_wave_bytes) = if let Some((seg_dir, ext, seg_rows, staged)) = shared_wave {
+            let (arena, slab) = Exl3Workspace::with_segment_slab(
+                library, &directories, input_format, epilogue, seg_dir, seg_rows)?;
+            let (_, ingress, decoded_bf16) = Exl3Execution::segment_program(seg_dir)?;
+            ensure!(ingress == input_format, "EXL3 segments ingress format mismatch");
+            let tables = super::super::execution::waves::WaveStaging::table_bytes(ext, Self::topk())
+                .context("EXL3 wave table overflow")?;
+            let decoded = if decoded_bf16 {
+                (seg_rows as usize).checked_mul(Self::wire_row_bytes(Exl3InputFormat::Bf16))
+                    .context("EXL3 decoded plane overflow")?
+            } else { 0 };
+            let lut = usize::try_from(cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES)?;
+            (arena, Some((slab, seg_rows)), staged.max(capacity), lut + tables + decoded)
+        } else {
+            let arena = Exl3Workspace::new(library, &directories, input_format, epilogue)?;
+            (arena, None, capacity, 0)
+        };
         let mut modules = modules.map(Vec::into_iter);
         if let Some(modules) = &modules {
             ensure!(modules.len() == capacities.len(), "EXL3 warmed capacity count mismatch");
@@ -593,9 +713,8 @@ impl<'a> Exl3Worker<'a> {
             executions.push(execution);
         }
         let fused_replies = epilogue == Exl3Epilogue::Sum && !cuteafd_core::expert_geometry().fp32_combined_reply();
-        let segments_directory = Self::segments_directory_for_input(directory, epilogue, input_format, exports.prefill);
         Self::assemble(library, weights, layer_ids, executions, Exl3Selection::Ladder { row_policy, reduction_plan },
-            arena, budget, capacity, input_format, epilogue, fused_replies, segments_directory)
+            arena, segment_slab, budget, post_wave_bytes, capacity, input_rows, input_format, epilogue, fused_replies, segments_directory)
     }
 
     /// Load once at rank inventory, before any execution workspace is charged.
@@ -632,7 +751,7 @@ impl<'a> Exl3Worker<'a> {
         let selection = Exl3Banks::new(capacities, layer_ids.len(), &groups)?;
         let (epilogue, input_format) = (Self::BANK_EPILOGUE, Self::BANK_INPUT);
         ensure!(budget <= available_bytes, "Ling EXL3 worker workspace exceeds device budget");
-        let arena = Exl3Workspace::with_manifests(library, &shared, epilogue)?;
+        let arena = Exl3Workspace::with_manifests(library, &shared, input_format, epilogue)?;
         ensure!(modules.len() == groups.len(), "Ling EXL3 warmed bank count mismatch");
         let mut executions = Vec::with_capacity(exports.len());
         // Capacity-major, as `plan_banks` lists the exports and `Exl3Banks` selects them.
@@ -649,7 +768,7 @@ impl<'a> Exl3Worker<'a> {
             executions.push(execution);
         }
         let mut worker = Self::assemble(library, weights, layer_ids, executions, Exl3Selection::Banks(selection), arena,
-            budget, compiled, input_format, epilogue, false, None)?;
+            None, budget, 0, compiled, compiled, input_format, epilogue, false, None)?;
         worker.capacity = rows;
         Ok(worker)
     }
@@ -741,8 +860,9 @@ impl<'a> Exl3Worker<'a> {
     /// stream and queue. Planned bytes must equal the allocated payload.
     #[allow(clippy::too_many_arguments)]
     fn assemble(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>, layer_ids: Vec<usize>,
-        executions: Vec<Exl3Execution<'a>>, selection: Exl3Selection, arena: Rc<Exl3Workspace<'a>>, budget: usize,
-        capacity: u32, input_format: Exl3InputFormat, epilogue: Exl3Epilogue, fused_replies: bool,
+        executions: Vec<Exl3Execution<'a>>, selection: Exl3Selection, arena: Rc<Exl3Workspace<'a>>,
+        segment_slab: Option<(Rc<DeviceAllocation<'a>>, u32)>, budget: usize, post_wave_bytes: usize,
+        capacity: u32, input_rows: u32, input_format: Exl3InputFormat, epilogue: Exl3Epilogue, fused_replies: bool,
         segments_directory: Option<std::path::PathBuf>) -> Result<Self> {
         let first = weights.first().context("EXL3 worker has no layers")?;
         let rank = first.layout.rank;
@@ -755,7 +875,7 @@ impl<'a> Exl3Worker<'a> {
         let executor_id = cuteafd_transport::expert::SparkWorld::canonical(first.layout.world)?.topology().executor_id(rank)?;
         let route_dump = RouteDump::from_env(executor_id)?;
         let inputs = [
-            DeviceAllocation::new(library, capacity as usize * Self::wire_row_bytes(input_format), crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/hidden"))?,
+            DeviceAllocation::new(library, input_rows as usize * Self::wire_row_bytes(input_format), crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/hidden"))?,
             DeviceAllocation::new(library, capacity as usize * topk * 4, crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/routes"))?,
             DeviceAllocation::new(library, capacity as usize * topk * 4, crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/routes"))?,
         ];
@@ -766,6 +886,7 @@ impl<'a> Exl3Worker<'a> {
                 .sum::<usize>()
                 + inputs.iter().map(|b| b.buffer.bytes).sum::<usize>()
                 + arena.bytes()
+                + post_wave_bytes
                 == budget,
             "EXL3 worker workspace plan mismatch"
         );
@@ -789,11 +910,17 @@ impl<'a> Exl3Worker<'a> {
             selection,
             input_format,
             stream,
+            waves: None,
+            singleton_input_done: None,
             timing,
             worker_timing: super::super::execution::timing::WorkerTiming::from_env(library, rank)?,
             executions,
+            segments: None,
             capacity: capacity as usize,
             inputs,
+            arena,
+            segment_slab,
+            planned_budget: budget,
             staging,
             weights_offset,
             host_path,
@@ -809,8 +936,6 @@ impl<'a> Exl3Worker<'a> {
             reply_fused: fused_replies.then(|| super::super::reply::Exl3Reply::load(library)).transpose()?,
             segments_directory,
             weights,
-            waves: None,
-            segments: None,
             staged_plane: None,
             timing_units: Default::default(),
         })
@@ -922,36 +1047,36 @@ impl<'a> Exl3Worker<'a> {
     pub fn prepare_waves(&mut self, extent: cuteafd_core::OwnerExtent) -> Result<()> {
         let (Some(rows), Some(staged)) = (extent.segment_rows(), extent.staged_rows()) else { return Ok(()) };
         let layout = &self.weights.first().context("EXL3 worker has no layers")?.layout;
-        let geometry = cuteafd_core::expert_geometry();
-        if self.epilogue == Exl3Epilogue::PartialReplies {
-            // Partial replies merge only on qualified noncompact FP8 K32 layouts.
-            let qualified = layout.unit_map.is_none() && self.input_format == Exl3InputFormat::Fp8K32
-                && cuteafd_core::spark_executions::Exl3SegmentGeometry::qualified_partial(
-                    geometry, layout.world, layout.intermediate);
-            ensure!(self.segments_directory.is_some() == qualified,
-                "partial-reply EXL3 TP{} width{} segments program disagrees with admission (expected={qualified}); rebuild the Spark package",
-                layout.world, layout.intermediate);
-        } else if geometry.fp32_combined_reply() {
-            // FP32 replies merge only on qualified noncompact BF16-ingress layouts.
-            let qualified = layout.unit_map.is_none() && self.input_format == Exl3InputFormat::Bf16
-                && cuteafd_core::spark_executions::Exl3SegmentGeometry::qualified_fp32(
-                    geometry, layout.world, layout.intermediate);
-            ensure!(self.segments_directory.is_some() == qualified,
-                "FP32-reply EXL3 TP{} width{} segments program disagrees with admission (expected={qualified}); rebuild the Spark package",
-                layout.world, layout.intermediate);
-        } else if self.input_format == Exl3InputFormat::Fp8K32 && layout.unit_map.is_some() {
-            let qualified = cuteafd_core::spark_executions::Exl3SegmentGeometry::qualified_compact(
-                geometry, layout.world, layout.intermediate);
-            ensure!(self.segments_directory.is_some() == qualified,
-                "compact EXL3 TP{} width{} segments program disagrees with admission (expected={qualified}); rebuild the Spark package",
-                layout.world, layout.intermediate);
-        }
+        Self::validate_segments_qualification(layout, self.epilogue, self.input_format, self.segments_directory.is_some())?;
         let Some(directory) = self.segments_directory.clone() else { return Ok(()) };
         // SAFETY: the trusted package sits beside the worker's ordinary exports on this device.
         let modules = unsafe { Exl3Modules::load(self.library, &directory, self.input_format)? };
-        // SAFETY: this worker serializes the segments program on its own stream.
-        let segments = unsafe { Exl3Execution::with_segment_arena(self.library, self.weights.clone(),
-            modules, rows as usize)? };
+        let row = Self::wire_row_bytes(self.input_format);
+        let (segments, owned_plane, plane_buf, shared_slab) = if let Some((slab, seg_rows)) = self.segment_slab.take() {
+            ensure!(seg_rows == rows,
+                "EXL3 prepared merged-wave rows ({rows}) differ from shared slab rows ({seg_rows})");
+            // SAFETY: this worker serializes singletons and merged waves on its own stream.
+            let segments = unsafe { Exl3Execution::with_shared_segment_arena(
+                self.library, self.weights.clone(), modules, rows as usize, slab)? };
+            let staged_bytes = (staged as usize).checked_mul(row).context("EXL3 staged plane overflow")?;
+            ensure!(self.inputs[0].buffer.bytes >= staged_bytes,
+                "EXL3 shared input buffer is smaller than the staged wave plane");
+            let plane_buf = CuteafdDeviceBuffer { bytes: staged_bytes, ..self.inputs[0].buffer };
+            let device = crate::shared::memory::device::Device {
+                library: self.library,
+                id: self.library.cuda_get_device()?,
+            };
+            self.singleton_input_done = Some(crate::shared::memory::device::Event::new(device)?);
+            (segments, None, plane_buf, true)
+        } else {
+            // SAFETY: this worker serializes the segments program on its own stream.
+            let segments = unsafe { Exl3Execution::with_segment_arena(self.library, self.weights.clone(),
+                modules, rows as usize)? };
+            let plane = DeviceAllocation::new(self.library, staged as usize * row,
+                crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/staged_units"))?;
+            let plane_buf = plane.buffer;
+            (segments, Some(plane), plane_buf, false)
+        };
         // A merged wave writes every member's reply rows at the singleton exports' precision.
         ensure!(self.executions.iter().all(|execution| execution.output_element_bytes() == segments.output_element_bytes()),
             "EXL3 segments reply precision differs from the singleton exports");
@@ -960,19 +1085,25 @@ impl<'a> Exl3Worker<'a> {
             || self.executions.iter().all(|execution| execution.fc2_dtype() == segments.fc2_dtype()),
             "partial-reply EXL3 segments FC2 dtype differs from the singleton exports");
         self.segments = Some(segments);
-        let row = Self::wire_row_bytes(self.input_format);
-        let plane = DeviceAllocation::new(self.library, staged as usize * row,
-            crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/staged_units"))?;
         // EXL3 has no recipe floor: any prefill unit may join a wave.
-        self.waves = super::super::execution::waves::WaveStaging::new(self.library, extent, plane.buffer, row, 1)?;
+        self.waves = super::super::execution::waves::WaveStaging::new(self.library, extent, plane_buf, row, 1)?;
         if let (Some(waves), Some(segments)) = (&mut self.waves, &self.segments) {
             // FITQ (#659): members' addresses name their decoded BF16 rows, and an A8
             // wave stays within its single FC2 pass.
             let decoded = segments.decoded_plane().map(|plane| super::super::execution::waves::DecodedPlane {
                 plane, row_bytes: Self::wire_row_bytes(Exl3InputFormat::Bf16) });
             waves.decode_into(decoded, segments.merged_rows().min(waves.rows()))?;
+            if shared_slab {
+                let total = self.executions.iter().map(|e| e.workspace_bytes()).sum::<usize>()
+                    + self.inputs.iter().map(|b| b.buffer.bytes).sum::<usize>()
+                    + self.arena.bytes()
+                    + segments.workspace_bytes()
+                    + waves.table_bytes_allocated();
+                ensure!(total == self.planned_budget,
+                    "EXL3 worker combined workspace mismatch: allocated {total}, planned {}", self.planned_budget);
+            }
         }
-        self.staged_plane = Some(plane);
+        self.staged_plane = owned_plane;
         self.timing_units = std::collections::VecDeque::with_capacity(extent.buffered_units as usize);
         Ok(())
     }
@@ -1232,6 +1363,7 @@ impl<'a> Exl3Worker<'a> {
         let mut hidden = self.inputs[0].buffer;
         // SAFETY: the owner stream outlives every queued unit (#762 pace).
         unsafe { self.pending.arrive(self.stream.raw)?; }
+        let shares_staged_plane = self.waves.is_some() && self.staged_plane.is_none();
         match hidden_view.filter(|view| view.bytes >= hidden_bytes) {
             Some(view) if self.host_path == HostPath::Async && decodes && view.ptr as usize % 16 == 0
                 && view.device_id == device => hidden = CuteafdDeviceBuffer { bytes: hidden_bytes, ..view },
@@ -1239,11 +1371,20 @@ impl<'a> Exl3Worker<'a> {
             // `hidden_bytes`, retained by the transport until this request's
             // response is emitted, which follows the stream wait below.
             Some(view) => unsafe {
+                if let (true, Some(waves), Some(done)) = (shares_staged_plane, &self.waves, &self.singleton_input_done) {
+                    // Drain any prior cancelled copy on `copy_stream` before writing `inputs[0]`.
+                    self.library.cuda_event_record(done.raw, waves.copy_stream())?;
+                    self.library.cuda_stream_wait_event(self.stream.raw, done.raw)?;
+                }
                 self.library.copy_d2d_async(self.inputs[0].buffer,
                     CuteafdDeviceBuffer { bytes: hidden_bytes, ..view }, hidden_bytes, self.stream.raw)?
             },
-            None => self.library.copy_h2d(self.inputs[0].buffer, request.hidden())?,
+            None => {
+                if shares_staged_plane { self.synchronize()?; }
+                self.library.copy_h2d(self.inputs[0].buffer, request.hidden())?;
+            }
         }
+        let used_shared_input = shares_staged_plane && hidden.ptr == self.inputs[0].buffer.ptr;
         let id_bytes = routes * 4;
         let staged = self.staging[slot].buffer;
         let id_source = CuteafdHostBuffer { bytes: id_bytes, ..staged };
@@ -1346,6 +1487,15 @@ impl<'a> Exl3Worker<'a> {
         // Retain this mapped request/reply until its unit fence completes;
         // later units may remain queued when its timing publishes at `complete`.
         if self.deferred && destination.is_some() {
+            if let (true, Some(waves), Some(done)) = (used_shared_input, &self.waves, &self.singleton_input_done) {
+                // SAFETY: both streams and the event belong to this worker;
+                // prevent `copy_stream` from overwriting `inputs[0]` before
+                // this singleton finishes reading it on `self.stream.raw`.
+                unsafe {
+                    self.library.cuda_event_record(done.raw, self.stream.raw)?;
+                    self.library.cuda_stream_wait_event(waves.copy_stream(), done.raw)?;
+                }
+            }
             // SAFETY: all input copies, math and output writes precede this unit fence.
             unsafe { self.pending.record((request.request_id(), request.layer(), request.rows(), executor_id), self.stream.raw)?; }
             if self.waves.is_some() { self.timing_units.push_back(true); }

@@ -331,6 +331,40 @@ impl Exl3SegmentGeometry {
     }
 }
 
+/// Pack mutually exclusive singleton shared-scratch buffers (`singleton_sizes`,
+/// each 256-byte aligned) into the non-`workspace` scratch regions of one EXL3
+/// segment arena (`segment_layout`, `segment_total` from
+/// [`Exl3SegmentGeometry::named_layout`]).
+///
+/// Every segment region keeps its exact `named_layout` offset, while
+/// `"workspace"` (the only `zero_on_create` segment region) is strictly
+/// untouched by every singleton buffer. Returns `(singleton_offsets, slab_bytes)`.
+pub fn pack_exl3_shared_with_segment(
+    segment_layout: &[(&str, u64, u64)],
+    segment_total: u64,
+    singleton_sizes: &[u64],
+) -> Option<(Vec<u64>, u64)> {
+    let &(_, ws_off, ws_bytes) = segment_layout.iter().find(|&&(name, _, _)| name == "workspace")?;
+    let ws_end = ws_off.checked_add(ws_bytes.div_ceil(256).checked_mul(256)?)?;
+    if ws_end > segment_total {
+        return None;
+    }
+    let mut before = 0u64;
+    let mut after = ws_end;
+    let mut offsets = Vec::with_capacity(singleton_sizes.len());
+    for &size in singleton_sizes {
+        let aligned = size.max(16).div_ceil(256).checked_mul(256)?;
+        if before.checked_add(aligned)? <= ws_off {
+            offsets.push(before);
+            before = before.checked_add(aligned)?;
+        } else {
+            offsets.push(after);
+            after = after.checked_add(aligned)?;
+        }
+    }
+    Some((offsets, segment_total.max(after)))
+}
+
 /// Exact streamed intermediate arena with the compiled tile-table offset.
 /// This does not include row descriptors, wire frames or singleton scratch.
 pub fn segment_scratch_bytes(hidden: u32, experts: u32, topk: u32, arithmetic: SegmentArithmetic,
@@ -844,5 +878,37 @@ mod wave_staging_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pack_exl3_shared_with_segment_fits_prefix_skips_workspace_and_extends_on_overflow() {
+        // ML4 TP5 merged-wave arena (m5504): singleton shared scratch + shared wire fits inside [0..ws_off).
+        let geom = Exl3SegmentGeometry::for_spark(6144, 1280, 4, 128);
+        let (layout, total) = geom.named_layout(5504).unwrap();
+        let ws = layout.iter().find(|&&(name, _, _)| name == "workspace").unwrap();
+        let singleton = [135_266_304u64, 56_360_960, 33_816_576, 33_816_576, 28_180_480, 12_582_912, 12_582_912, 6_291_456, 97_792];
+        let (offsets, slab) = pack_exl3_shared_with_segment(&layout, total, &singleton).unwrap();
+        assert_eq!(slab, total);
+        assert_eq!(offsets.len(), singleton.len());
+        for (&off, &sz) in offsets.iter().zip(&singleton) {
+            assert_eq!(off % 256, 0);
+            assert!(off + sz <= ws.1, "singleton buffer must not touch workspace");
+        }
+        for pair in offsets.iter().zip(&singleton).collect::<Vec<_>>().windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= *pair[1].0);
+        }
+
+        // FITQ A8 layout with `fc2` after `workspace`: a buffer that crosses `ws_off` jumps past `ws_end`,
+        // smaller subsequent buffers still fill the remaining prefix before `ws_off`, and `slab` extends
+        // past `total` only when overflow exceeds `fc2`.
+        let a8_layout = [("rotation_gate", 0u64, 4096u64), ("workspace", 4096, 512), ("fc2", 4608, 2048)];
+        let (offsets, slab) = pack_exl3_shared_with_segment(&a8_layout, 6656, &[3072, 2048, 1024, 256]).unwrap();
+        assert_eq!(offsets, [0, 4608, 3072, 6656]);
+        assert_eq!(slab, 6912);
+        for (&off, &sz) in offsets.iter().zip(&[3072u64, 2048, 1024, 256]) {
+            assert!(off + sz <= 4096 || off >= 4608, "must remain disjoint from workspace [4096..4608)");
+        }
+        // Missing workspace fails closed.
+        assert!(pack_exl3_shared_with_segment(&[("fc1", 0, 256)], 256, &[256]).is_none());
     }
 }

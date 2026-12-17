@@ -489,7 +489,7 @@ impl<'a> LocalExperts<'a> {
         let resident_weights = weights.iter().try_fold(0usize, |sum, weight|
             sum.checked_add(weight.resident_bytes()).context("EXL3 resident weights overflow"))?;
         let weights = Rc::new(weights);
-        let arena = Exl3Workspace::new(library, &directories, Exl3Epilogue::Sum)?;
+        let arena = Exl3Workspace::new(library, &directories, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?;
         let mut executions = Vec::with_capacity(capacities.len());
         for (&capacity, directory) in capacities.iter().zip(&directories) {
             // SAFETY: the package is the image's own verified artifact; every
