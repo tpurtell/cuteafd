@@ -36,18 +36,40 @@ impl RowLanding for SparkEngramLanding {
 
 /// One Engram layer as a look-ahead table.
 struct EngramLayer(Arc<EngramTable>);
+impl EngramLayer {
+    fn mapped_placement(&self) -> Placement {
+        let weights = self.0.weights().placement();
+        let scales = self.0.scales().map_or(Placement::Local, |scales| scales.placement());
+        if weights == Placement::Local && scales == Placement::Local { Placement::Local } else { Placement::Remote }
+    }
+}
+
 impl LookaheadTable for EngramLayer {
     fn cache(&self) -> &Arc<RowCache> { self.0.cache() }
     fn start_read(&self, rows: &[u64], slots: &[u32], pins: &mut Pins, priority: ReadPriority) -> Result<Box<dyn RowLanding>> {
+        self.start_read_checked(rows, slots, pins, priority, true)?
+            .ok_or_else(|| anyhow::anyhow!("unexpected remote fallback refusal when allowed"))
+    }
+    fn start_read_checked(
+        &self,
+        rows: &[u64],
+        slots: &[u32],
+        pins: &mut Pins,
+        priority: ReadPriority,
+        allow_remote_fallback: bool,
+    ) -> Result<Option<Box<dyn RowLanding>>> {
         if let Some(reader) = self.0.spark_reader() {
             if reader.is_active() {
                 let hold = pins.hold_for_dma(slots)?;
                 let read = reader.start_read(rows, slots, Some(hold), &[], priority)?;
-                return Ok(Box::new(SparkEngramLanding { read }));
+                return Ok(Some(Box::new(SparkEngramLanding { read })));
             }
         }
+        if !allow_remote_fallback && self.mapped_placement() == Placement::Remote {
+            return Ok(None);
+        }
         let read = self.0.start_read_window(rows, priority, 1, GatherMode { no_wait: true })?;
-        Ok(Box::new(EngramLanding { read, table: Arc::clone(&self.0) }))
+        Ok(Some(Box::new(EngramLanding { read, table: Arc::clone(&self.0) })))
     }
     fn stats(&self) -> &TableStats { self.0.weights().stats() }
     fn rows_per_token(&self) -> usize { 24 }
@@ -55,9 +77,7 @@ impl LookaheadTable for EngramLayer {
         if self.0.is_spark_active() {
             return Placement::Spark;
         }
-        let weights = self.0.weights().placement();
-        let scales = self.0.scales().map_or(Placement::Local, |scales| scales.placement());
-        if weights == Placement::Local && scales == Placement::Local { Placement::Local } else { Placement::Remote }
+        self.mapped_placement()
     }
 }
 

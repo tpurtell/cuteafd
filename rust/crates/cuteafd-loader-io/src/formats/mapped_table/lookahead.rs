@@ -85,6 +85,23 @@ pub trait LookaheadTable: Send + Sync + 'static {
     /// landings, RFC #425 R2 §4c), holding at most one reactor buffer per plane and
     /// never waiting for one (the planner polls).
     fn start_read(&self, rows: &[u64], slots: &[u32], pins: &mut Pins, priority: ReadPriority) -> Result<Box<dyn RowLanding>>;
+    /// Like [`Self::start_read`], except when `allow_remote_fallback` is `false`
+    /// (a running-call batch that must not contend with demand gathers on FUSE),
+    /// backend selection returns `Ok(None)` instead of falling through to a
+    /// [`Placement::Remote`] mapped file if Spark went inactive concurrently.
+    fn start_read_checked(
+        &self,
+        rows: &[u64],
+        slots: &[u32],
+        pins: &mut Pins,
+        priority: ReadPriority,
+        allow_remote_fallback: bool,
+    ) -> Result<Option<Box<dyn RowLanding>>> {
+        if !allow_remote_fallback && self.placement() == super::placement::Placement::Remote {
+            return Ok(None);
+        }
+        self.start_read(rows, slots, pins, priority).map(Some)
+    }
     /// Where look-ahead rows are counted.
     fn stats(&self) -> &TableStats;
     /// Rows a prompt token reads from this table (an upper bound).
@@ -497,6 +514,15 @@ fn distinct(mut rows: Vec<u64>) -> Vec<u64> {
 impl Plan {
     /// Index of the unit holding absolute position `position`.
     fn unit_of(&self, position: u64) -> usize { self.units.ends.partition_point(|&end| end <= position) }
+    /// Exclusive absolute end of the currently running call (or `start` when none).
+    fn running_call_end_abs(&self) -> u64 {
+        let committed = self.committed.load(Ordering::Acquire).max(self.start);
+        let first = self.units.next_call(self.unit_of(committed));
+        if first == 0 { self.start } else { self.units.ends[first - 1] }
+    }
+    fn is_running_call_piece(&self, piece_end: u64) -> bool {
+        self.running.load(Ordering::Acquire) && piece_end <= self.running_call_end_abs()
+    }
     fn tally(&mut self, table: usize, [needed, cached, joined]: [u64; 3]) {
         self.needed[table] += needed;
         self.cached[table] += cached;
@@ -555,9 +581,15 @@ fn batch_rows(table: &dyn LookaheadTable) -> usize {
 
 /// Reserve rows from the front of `step`'s queue until one reactor batch needs
 /// reading (or the queue empties), and start that read. Rows already cached or
-/// being filled by another reader are pinned, not read. Returns (rows taken,
-/// already cached, being filled elsewhere).
-fn reserve_batch(step: &mut Step, table: &dyn LookaheadTable) -> Result<[u64; 3]> {
+/// being filled by another reader are pinned, not read. Returns `Some([taken,
+/// already_cached, being_filled_elsewhere])`, or `None` when a running-call
+/// batch was deferred because Spark failed over to a remote mapped file before
+/// submission (reserved slots are released cleanly by dropping `held`).
+fn reserve_batch(
+    step: &mut Step,
+    table: &dyn LookaheadTable,
+    allow_remote_fallback: bool,
+) -> Result<Option<[u64; 3]>> {
     // One acquire per batch (its read publishes through these pins): at most a
     // batch of rows, fewer read when some are cached or filled elsewhere.
     let take = batch_rows(table).min(step.queue.len());
@@ -575,11 +607,16 @@ fn reserve_batch(step: &mut Step, table: &dyn LookaheadTable) -> Result<[u64; 3]
     // Look-ahead reads are never due before a demand gather (which reads its
     // first table at PrefillFirst): every table's batches queue at Prefill.
     if !ids.is_empty() {
-        let landing = table.start_read(&ids, &slots, &mut held, ReadPriority::Prefill)?;
+        let Some(landing) = table.start_read_checked(&ids, &slots, &mut held, ReadPriority::Prefill, allow_remote_fallback)? else {
+            // Spark went inactive concurrently on a FUSE table for a running call:
+            // drop `held` so reserved Fill slots fail cleanly without submitting a FUSE read.
+            drop(held);
+            return Ok(None);
+        };
         step.read = Some((landing, slots));
     }
     step.pins.push(held);
-    Ok(counts)
+    Ok(Some(counts))
 }
 
 fn refresh_remote_policy(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) -> Result<bool> {
@@ -597,9 +634,7 @@ fn refresh_remote_policy(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) ->
         // unsubmitted batches / unstarted later-table steps on existing pieces of
         // the running call (while letting already in-flight reads settle in poll),
         // advance past its remaining tokens, and open its gate immediately.
-        let committed = plan.committed.load(Ordering::Acquire).max(plan.start);
-        let first = plan.units.next_call(plan.unit_of(committed));
-        let running_end_abs = if first == 0 { plan.start } else { plan.units.ends[first - 1] };
+        let running_end_abs = plan.running_call_end_abs();
         let mut gate_dirty = false;
         for piece in &mut plan.pieces {
             if piece.end > running_end_abs {
@@ -662,8 +697,14 @@ fn start_table(plan: &mut Plan, index: usize, table: usize, tables: &[Arc<dyn Lo
 
 /// Reserve and read the next batch of a started step.
 fn next_batch(plan: &mut Plan, index: usize, table: usize, tables: &[Arc<dyn LookaheadTable>]) -> Result<()> {
+    let allow_remote_fallback = !plan.is_running_call_piece(plan.pieces[index].end);
     let step = &mut plan.pieces[index].steps[table];
-    let counts = reserve_batch(step, tables[table].as_ref())?;
+    let Some(counts) = reserve_batch(step, tables[table].as_ref(), allow_remote_fallback)? else {
+        // Concurrent failover turned this running-call piece remote at submission:
+        // drop remaining unsubmitted running-call rows and open the gate now.
+        refresh_remote_policy(plan, tables)?;
+        return Ok(());
+    };
     // A piece whose last batch needed no read is complete now.
     if step.queue.is_empty() && step.read.is_none() { tables[table].stats().record_lookahead(0, true); }
     plan.tally(table, counts);

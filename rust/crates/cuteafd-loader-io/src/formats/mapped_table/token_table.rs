@@ -66,14 +66,25 @@ impl RowLanding for SparkRowLanding {
 impl LookaheadTable for TokenTable {
     fn cache(&self) -> &Arc<RowCache> { &self.cache }
     fn start_read(&self, rows: &[u64], slots: &[u32], pins: &mut super::row_cache::Pins, priority: ReadPriority) -> Result<Box<dyn RowLanding>> {
+        self.start_read_checked(rows, slots, pins, priority, true)?
+            .ok_or_else(|| anyhow::anyhow!("unexpected remote fallback refusal when allowed"))
+    }
+    fn start_read_checked(
+        &self,
+        rows: &[u64],
+        slots: &[u32],
+        pins: &mut super::row_cache::Pins,
+        priority: ReadPriority,
+        allow_remote_fallback: bool,
+    ) -> Result<Option<Box<dyn RowLanding>>> {
         if let Some(reader) = self.spark_reader().filter(|r| r.is_active()) {
             let hold = pins.hold_for_dma(slots)?;
             match reader.start_read(rows, slots, Some(hold), &[], priority) {
                 Ok(read) => {
-                    return Ok(Box::new(SparkRowLanding {
+                    return Ok(Some(Box::new(SparkRowLanding {
                         read: Some(read),
                         reader: Arc::clone(reader),
-                    }));
+                    })));
                 }
                 Err(err) => {
                     reader.fail_and_drain("TokenTable look-ahead Spark RDMA start_read failed");
@@ -81,10 +92,13 @@ impl LookaheadTable for TokenTable {
                 }
             }
         }
+        if !allow_remote_fallback && self.mapped_placement() == super::placement::Placement::Remote {
+            return Ok(None);
+        }
         let mut bytes = vec![0; rows.len() * self.table.row_bytes()];
         let slots: Vec<usize> = (0..rows.len()).collect();
         let gather = self.table.prepare_gather(rows, &slots, &mut bytes, priority, 1, GatherMode { no_wait: true })?;
-        Ok(Box::new(TableLanding { gather, table: Arc::clone(&self.table), bytes }))
+        Ok(Some(Box::new(TableLanding { gather, table: Arc::clone(&self.table), bytes })))
     }
     fn stats(&self) -> &TableStats { self.table.stats() }
     fn rows_per_token(&self) -> usize { self.rows_per_token }
@@ -92,13 +106,16 @@ impl LookaheadTable for TokenTable {
         if self.is_spark_active() {
             return super::placement::Placement::Spark;
         }
-        #[cfg(test)]
-        if let Some(placement) = self.placement { return placement; }
-        self.table.placement()
+        self.mapped_placement()
     }
 }
 
 impl TokenTable {
+    fn mapped_placement(&self) -> super::placement::Placement {
+        #[cfg(test)]
+        if let Some(placement) = self.placement { return placement; }
+        self.table.placement()
+    }
     /// `shares` are the cache's (prefill, decode) rows; `rows_per_token` bounds
     /// a prompt token's rows.
     pub fn new(table: MappedTable, shares: [usize; 2], rows_per_token: usize) -> Result<Arc<Self>> {
@@ -1452,21 +1469,33 @@ mod tests {
             "gate must stay closed while piece 0 still has unsubmitted rows in step.queue"
         );
 
-        // Trigger terminal Spark failover WHILE `handle` is still alive and batch 1 is in flight,
-        // then let the already in-flight Spark batch settle cleanly.
+        // Trigger terminal Spark failover WHILE `handle` is still alive and batch 1 is STILL HELD.
         table.fail_and_drain_spark_reader("live mid-piece Spark failover");
-        release.store(true, Ordering::Release);
 
-        // Wait until the already in-flight 128-row Spark batch settles AND the running-call gate opens.
+        // 1. Gate MUST reopen immediately BEFORE releasing the held Spark batch!
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while table.stats().snapshot().lookahead_rows < 128
-            || handle.last_table_gate().load(Ordering::Acquire) < 64
-        {
+        while handle.last_table_gate().load(Ordering::Acquire) < 64 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "live request did not settle batch 1 or open gate after failover (rows={}, gate={})",
-                table.stats().snapshot().lookahead_rows,
+                "running-call gate did not reopen immediately while batch 1 was still held (gate={})",
                 handle.last_table_gate().load(Ordering::Acquire),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            table.stats().snapshot().lookahead_rows,
+            0,
+            "gate must open before the held Spark batch completes"
+        );
+
+        // 2. Now release the held Spark batch and wait separately for its 128 in-flight rows to land.
+        release.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while table.stats().snapshot().lookahead_rows < 128 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "in-flight Spark batch 1 did not settle after release (rows={})",
+                table.stats().snapshot().lookahead_rows,
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
@@ -1481,7 +1510,7 @@ mod tests {
         );
         assert!(
             handle.last_table_gate().load(Ordering::Acquire) >= 64,
-            "running-call gate must open immediately after dropping unsubmitted piece-0 rows"
+            "running-call gate must remain open past call 0 after failover"
         );
 
         // Verify the 128 in-flight Spark rows landed with Spark bytes while unsubmitted rows 128..256 stayed uncached.
@@ -1502,6 +1531,42 @@ mod tests {
             .count();
         assert_eq!(leaked, 0, "unsubmitted piece-0 rows must not be read speculatively from FUSE");
         drop(pins);
+
+        // 3. Direct submission-time TOCTOU guard check: after Spark drains on a FUSE table,
+        //    running-call submission (`allow_remote_fallback = false`) refuses FUSE fallback
+        //    and releases reserved Fill slots cleanly; non-running (`true`) still submits.
+        let probe_rows = [500u64, 501, 502, 503];
+        let (mut pins, lookups) = table.cache().acquire(&probe_rows, RowClass::Prefill);
+        let slots: Vec<u32> = lookups.iter().map(|l| match *l {
+            Lookup::Fill(slot) => slot,
+            other => panic!("expected Fill for fresh probe row, got {other:?}"),
+        }).collect();
+        let refused = LookaheadTable::start_read_checked(
+            &*table,
+            &probe_rows,
+            &slots,
+            &mut pins,
+            ReadPriority::Prefill,
+            false,
+        )?;
+        assert!(refused.is_none(), "running-call submission must never fall back to FUSE after Spark drain");
+        drop(pins);
+        let (mut pins2, lookups2) = table.cache().acquire(&probe_rows, RowClass::Prefill);
+        let slots2: Vec<u32> = lookups2.iter().map(|l| match *l {
+            Lookup::Fill(slot) => slot,
+            other => panic!("refused submission must cleanly release Fill slots, got {other:?}"),
+        }).collect();
+        let allowed = LookaheadTable::start_read_checked(
+            &*table,
+            &probe_rows,
+            &slots2,
+            &mut pins2,
+            ReadPriority::Prefill,
+            true,
+        )?;
+        assert!(allowed.is_some(), "non-running submission must still fall back to MappedTable");
+        drop(allowed);
+        drop(pins2);
 
         drop(handle);
         drop(ahead);
