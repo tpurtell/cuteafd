@@ -23,6 +23,7 @@ crash (``supervise.py``). Publishing (``publish``; its environment and run recip
 from __future__ import annotations
 
 import argparse
+import faulthandler
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, fields
 import json
@@ -32,6 +33,7 @@ import shlex
 import shutil
 import sys
 import _thread
+import time
 import tomllib
 
 from . import allocate, naming, postpublish_inputs, profiles, publish as publishing, rotation as rotating, supervise
@@ -572,6 +574,26 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
         return _run(recipe, root, _indexed(device), layers, workers, witness, budgets, hooks, gpu_memory, acquire)
 
 
+def _stop_stalled(journal, progress):
+    """A run without progress: say what every thread was encoding, write all stacks beside the journal, keep the open layer's
+    input (hard links, the last stall only), then stop."""
+    from . import encode
+    encodes = dict(encode.open_encodes)
+    journal.event("stop", **progress, encodes=encodes)
+    with (journal.root / "stalled-stacks.txt").open("a") as file:
+        file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {json.dumps(progress)}\n")
+        file.flush()
+        faulthandler.dump_traceback(file, all_threads=True)
+    print(f"mcq: stopped, no progress in {progress}; encoding: {json.dumps(encodes) if encodes else 'nothing'}; "
+          f"stacks in {journal.root / 'stalled-stacks.txt'}", file=sys.stderr, flush=True)
+    try:
+        shutil.rmtree(journal.root / "stalled-edge", ignore_errors=True)
+        shutil.copytree(journal.root / "edge", journal.root / "stalled-edge", copy_function=os.link)
+    except OSError as error:
+        print(f"mcq: the open layer's input is not kept: {error}", file=sys.stderr, flush=True)
+    _thread.interrupt_main()
+
+
 def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_memory, acquire):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import reply_ref
@@ -634,7 +656,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
             watchdog = journaling.Watchdog(
                 journal, lambda progress: (journal.event("stall", **progress),
                                            print(f"mcq: no progress in {progress}", file=sys.stderr, flush=True)),
-                lambda progress: (journal.event("stop", **progress), _thread.interrupt_main()))
+                lambda progress: _stop_stalled(journal, progress))
             with source.open(read_plan, root / "prefetch", pin=profile.pin) as prefetcher:
                 calibrate.CausalPass(adapter, prefetcher, journal, _outputs(recipe, rows, codecs, sinks),
                                      contract=contract, profile=profile, device=device, workers=workers,

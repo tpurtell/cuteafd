@@ -3,7 +3,9 @@ import gc
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import textwrap
 
 import pytest
 import torch
@@ -196,10 +198,23 @@ def test_stall_is_phase_aware_and_the_watchdog_alerts_then_stops(tmp_path):
     journal = open_journal(tmp_path)
     journal.progress(phase="experts", unit="a")
     beat = journal._beat
-    assert journal.stall(beat + 599) is None and journal.stall(beat + 600) == "alert"
-    assert journal.stall(beat + 1800) == "stop"
+    assert journal.stall(beat + 449) is None and journal.stall(beat + 451) == "alert"      # no group of this run yet
+    assert journal.stall(beat + 900) == "stop"
+    journal._beat -= 12
+    journal.progress(groups_done=1)
+    assert journal.stall(journal._beat + 149) is None and journal.stall(journal._beat + 151) == "alert"
+    assert journal.stall(journal._beat + 299) == "alert" and journal.stall(journal._beat + 300) == "stop"
+    journal._beat -= 100                                                                   # a model with slow groups
+    journal.progress(groups_done=2)
+    assert journal.stall(journal._beat + 399) == "alert" and journal.stall(journal._beat + 401) == "stop"
+    journal.progress(phase="predict", groups_done=1)                                       # every phase has its own pace
+    assert journal.stall(journal._beat + 299) == "alert" and journal.stall(journal._beat + 300) == "stop"
+    journal.progress(phase="experts", groups_done=0)
+    assert journal.stall(journal._beat + 399) == "alert" and journal.stall(journal._beat + 401) == "stop"
+    journal.progress(phase="replay")                                                       # only groups have a pace
+    assert journal.stall(journal._beat + 899) is None and journal.stall(journal._beat + 901) == "stop"
     journal.progress(phase="core")
-    assert journal.stall(journal._beat + 700) is None and journal.stall(journal._beat + 1200) == "alert"
+    assert journal.stall(journal._beat + 599) is None and journal.stall(journal._beat + 601) == "alert"
     assert json.loads((tmp_path / "journal/progress.json").read_text())["phase"] == "core"
     journal.event("group", seconds=1.5)
     assert json.loads((tmp_path / "journal/events.jsonl").read_text().splitlines()[-1])["seconds"] == 1.5
@@ -207,10 +222,34 @@ def test_stall_is_phase_aware_and_the_watchdog_alerts_then_stops(tmp_path):
     calls = []
     states = iter(["alert", "alert", "stop"])
     journal.stall = lambda now=None: next(states)
-    watchdog = j.Watchdog(journal, lambda p: calls.append("alert"), lambda p: calls.append("stop"), interval=0.01)
+    watchdog = j.Watchdog(journal, lambda p: calls.append("alert"), lambda p: calls.append("stop"), interval=0.01, grace=60,
+                          on_hung=lambda: calls.append("hung"))
+    watchdog.close()                        # a run that does stop is not ended a second time
+    watchdog._thread.join(5)
+    assert "hung" not in calls
+
+    calls.clear()
+    states = iter(["alert", "alert", "stop"])
+    watchdog = j.Watchdog(journal, lambda p: calls.append("alert"), lambda p: calls.append("stop"), interval=0.01, grace=0.01,
+                          on_hung=lambda: calls.append("hung"))
     watchdog._thread.join(5)
     watchdog.close()
-    assert calls == ["alert", "stop"]
+    assert calls == ["alert", "stop", "hung"]
+
+
+def test_a_run_that_waits_for_a_hung_kernel_ends():
+    """The main thread waits for a lock that nobody releases: an interrupt does not reach it, the watchdog ends the process."""
+    child = subprocess.run([sys.executable, "-c", textwrap.dedent(f"""
+        import sys, threading, _thread
+        sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
+        from mcq import journal
+        class Stalled:
+            _progress, _beat = dict(phase="experts"), 0
+            def stall(self): return "stop"
+        journal.Watchdog(Stalled(), None, lambda progress: None, interval=0.01, grace=0.2)
+        lock = threading.Lock(); lock.acquire(); lock.acquire()
+    """)], timeout=120)
+    assert child.returncode == 75
 
 
 def test_record_store_aligns_every_tensor_and_streams_in_order(tmp_path):

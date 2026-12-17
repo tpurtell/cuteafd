@@ -30,8 +30,12 @@ SEGMENT_BYTES = 256 << 20
 IO_ALIGNMENT = 4096          # direct I/O offsets, lengths and buffers
 STAGE_BYTES = 64 << 20       # smallest record staging buffer
 STAGE_DEPTH = 3              # staging buffers per record stream: read-ahead or write-behind depth
-STALL_SECONDS = {"experts": 600, "core": 1200}
-STOP_SECONDS = 1800
+STALL_SECONDS = {"core": 600}  # alert, by phase
+STOP_SECONDS = 900
+# Expert groups finish at a steady pace, so a hung kernel shows early there: stop after four times the run's longest group of
+# the phase, at least this. A dense layer or the head gives no sign for minutes (GLM Flash: 334 and 268 s) and keeps the long limit.
+GROUP_PHASES = ("predict", "experts")
+GROUP_STOP_SECONDS = 300
 _DTYPES = ("bool", "uint8", "int8", "int16", "int32", "int64", "bfloat16", "float16", "float32", "float64")
 
 
@@ -600,6 +604,7 @@ class Journal:
         self._seal_clock = None
         self._progress = dict(phase="audit", unit=None, groups_done=0, groups=0)
         self._beat = time.monotonic()
+        self._longest_group = {}        # seconds by phase, once this run has finished a group in it
         self._recover()
         self._open_chain = self.chain
 
@@ -801,27 +806,39 @@ class Journal:
 
     def progress(self, **fields):
         """Update progress.json (phase, unit, groups done, ETA) and tell the watchdog work advanced."""
+        now = time.monotonic()
+        phase = fields.get("phase", self._progress["phase"])
+        if phase in GROUP_PHASES and fields.get("groups_done"):
+            self._longest_group[phase] = max(self._longest_group.get(phase, 0), now - self._beat)
         self._progress.update(fields)
-        self._beat = time.monotonic()
+        self._beat = now
         started_at = time.time()
         timing = dict(started_at=started_at)
         atomic_json(self.root / "progress.json", dict(self._progress, time=started_at), timing=timing)
         return timing
 
     def stall(self, now=None):
-        """``None``, ``"alert"`` (phase-aware stall) or ``"stop"`` (30 minutes without progress)."""
+        """``None``, ``"alert"`` or ``"stop"``, by phase: expert groups are held to this run's own pace in their phase,
+        everything else (a run's first group of a phase, core encodes, replay, seal) to 15 minutes."""
         idle = (time.monotonic() if now is None else now) - self._beat
-        if idle >= STOP_SECONDS:
+        phase, stop = self._progress["phase"], STOP_SECONDS
+        limit = STALL_SECONDS.get(phase)
+        if phase in GROUP_PHASES:
+            if phase in self._longest_group:
+                stop = min(stop, max(GROUP_STOP_SECONDS, 4 * self._longest_group[phase]))
+            limit = stop / 2
+        if idle >= stop:
             return "stop"
-        limit = STALL_SECONDS.get(self._progress["phase"])
         return "alert" if limit is not None and idle >= limit else None
 
 
 class Watchdog:
-    """Polls ``Journal.stall``: alerts once per stall, then asks the run to stop cleanly."""
+    """Polls ``Journal.stall``: alerts once per stall, then asks the run to stop cleanly. A run that waits for a hung kernel
+    cannot: ``grace`` seconds later ``on_hung`` ends the process. The sealed layers are safe and a restart goes on after them."""
 
-    def __init__(self, journal, on_alert, on_stop, *, interval=30.0):
+    def __init__(self, journal, on_alert, on_stop, *, interval=30.0, grace=60.0, on_hung=lambda: os._exit(75)):
         self._journal, self._on_alert, self._on_stop = journal, on_alert, on_stop
+        self._grace, self._on_hung = grace, on_hung
         self._interval, self._done = interval, threading.Event()
         self._thread = threading.Thread(target=self._run, name="mcq-watchdog", daemon=True)
         self._thread.start()
@@ -832,6 +849,8 @@ class Watchdog:
             state = self._journal.stall()
             if state == "stop":
                 self._on_stop(dict(self._journal._progress))
+                if not self._done.wait(self._grace):
+                    self._on_hung()
                 return
             if state == "alert" and alerted != self._journal._beat:
                 alerted = self._journal._beat
