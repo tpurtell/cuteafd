@@ -986,10 +986,12 @@ pub mod host_kernels {
         f32::from_bits(u32::from(bits) << 16)
     }
 
-    /// Nearest BF16, ties to even, matching `__float2bfloat16_rn` on finite floats.
+    /// Nearest BF16, ties to even, matching `__float2bfloat16_rn` (both CUDA
+    /// `cuda_bf16.hpp` `__internal_float2bfloat16` and SM120 `cvt.rn.bf16.f32`
+    /// canonicalize every NaN, regardless of sign or payload, to `0x7fff`).
     pub fn bf16_of(value: f32) -> u16 {
         if value.is_nan() {
-            return 0x7fc0;
+            return 0x7fff;
         }
         let bits = value.to_bits();
         ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
@@ -1077,7 +1079,7 @@ mod host_kernel_tests {
             0xffc0_0000,
         ] {
             let out = bf16_of(f32::from_bits(bits));
-            assert_eq!(out, 0x7fc0, "expected canonical BF16 NaN for {bits:#010x}");
+            assert_eq!(out, 0x7fff, "expected NVIDIA canonical BF16 NaN 0x7fff for {bits:#010x}");
             assert!(f32_of(out).is_nan());
         }
         assert_eq!(bf16_of(f32::INFINITY), 0x7f80);
@@ -1115,7 +1117,7 @@ mod host_kernel_tests {
                 0
             );
         }
-        assert_eq!(out_partial, 0x7fc0);
-        assert_eq!(out_sum, 0x7fc0);
+        assert_eq!(out_partial, 0x7fff);
+        assert_eq!(out_sum, 0x7fff);
     }
 }
