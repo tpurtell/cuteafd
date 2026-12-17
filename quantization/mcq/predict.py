@@ -8,6 +8,7 @@ error per unit of distortion needs a factorization and no search, and ranks matr
 """
 from __future__ import annotations
 
+import collections
 import math
 import threading
 
@@ -80,9 +81,11 @@ class Mix:
     encoded. A Hessian waits on the device for its encode while ``room`` bytes hold; the others leave a fingerprint, are
     built again, and must come out the same."""
 
-    def __init__(self, split, layer, codec, room):
-        """``split``: ``allocate.Split``."""
-        self.split, self.layer, self.codec, self.room = split, layer, codec, room
+    def __init__(self, splits, layer, codec, room):
+        """``splits``: every package's ``allocate.Split`` by its key. They all choose from the same predictions, which do
+        not depend on a width."""
+        self.splits, self.layer, self.codec, self.room = splits, layer, codec, room
+        self._bits = min(split.lower for split in splits.values())
         self.predicted, self.widths, self.kept, self.rebuilt = {}, None, 0, 0
         self._held, self._marks, self._energy, self._uses, self._lock = {}, {}, {}, {}, threading.Lock()
 
@@ -98,7 +101,7 @@ class Mix:
                 raise HessianMismatch(f"{next(iter(names.values()))}: the Hessian of the encode is not the one its width "
                                       "was chosen from. Stopped before its encode.")
             return
-        relative = {name: predict(self.codec, weights[part], raw, self.split.lower, raw["H"].device, name=name)
+        relative = {name: predict(self.codec, weights[part], raw, self._bits, raw["H"].device, name=name)
                     for part, name in names.items()}
         if last:
             part, = names
@@ -116,7 +119,13 @@ class Mix:
             self._marks[expert, stage] = fingerprint(raw)
 
     def choose(self):
-        """``{module: bits}`` of the layer."""
-        self.widths = self.split.choose(self.layer, self.predicted, self._energy, self._uses)
-        self.predicted = {name: self.predicted[name] for name in self.widths}
+        """``{package key: {module: bits}}`` of the layer."""
+        self.widths = {key: split.choose(self.layer, self.predicted, self._energy, self._uses)
+                       for key, split in self.splits.items()}
+        self.predicted = {name: self.predicted[name] for name in next(iter(self.widths.values()))}
         return self.widths
+
+    def encodes(self):
+        """How many matrices of the layer are encoded at each width: one at every width that any package gives it."""
+        distinct = {(name, bits) for widths in self.widths.values() for name, bits in widths.items()}
+        return {str(bits): count for bits, count in sorted(collections.Counter(bits for _, bits in distinct).items())}

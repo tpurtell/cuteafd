@@ -488,32 +488,34 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
 
 @torch.inference_mode()
 def encode_stage(experts, weights, raws, parts, fitted, *, spec, math, targets, device, stop=None):
-    """Encode one stage of a group for every target, one ``encode_many`` call per target and width, so same-shape
-    projections reach the fork together. Fills ``fitted`` and empties ``raws``. Returns False once
-    ``stop`` is set (checked before each target and after the last)."""
+    """Encode one stage of a group for every target, one ``encode_many`` call per codebook and width, so same-shape
+    projections reach the fork together and targets that give a matrix the same width share its encode. Fills ``fitted`` and
+    empties ``raws``. Returns False once ``stop`` is set (checked before each call and after the last)."""
     jobs = [(expert, part) for expert in experts for part in parts]
     try:
-        for target in targets:
-            if _stopped(stop):
-                return False
-            batches = {}
-            for expert, part in jobs:
+        codecs, batches = {target.codec.name: target.codec for target in targets}, {}
+        for expert, part in jobs:
+            for target in targets:
                 bits = (spec.bits if target.bits is None else target.bits) if target.widths is None else \
                     target.widths[math.name(expert, part)]
-                batches.setdefault(bits, []).append((expert, part))
+                batches.setdefault((target.codec.name, bits), {}).setdefault((expert, part), []).append(target.name)
                 fitted[expert][0][target.name][part] = fitted[expert][1][target.name][part] = None      # stage order
-            for bits, batch in sorted(batches.items()):
-                if not target.codec.supports(bits):
-                    raise ValueError(f"codebook {target.codec.name} does not support K{bits}")
-                encoded = target.codec.encode_many([(weights[expert][part], raws[expert]) for expert, part in batch],
-                                                   bits, device, names=[math.name(expert, part) for expert, part in batch])
-                if len(encoded) != len(batch):
-                    raise ValueError(f"codebook {target.codec.name} returned {len(encoded)} encodes for {len(batch)}")
-                for (expert, part), (packed, record) in zip(batch, encoded):
-                    packed, record = _checked(math.name(expert, part), weights[expert][part], target.codec, bits,
-                                              packed, record)
-                    fitted[expert][0][target.name][part], fitted[expert][1][target.name][part] = packed, record
-                del encoded
+        order = list(codecs)
+        for (codebook, bits), batch in sorted(batches.items(), key=lambda row: (order.index(row[0][0]), row[0][1])):
+            if _stopped(stop):
+                return False
+            codec = codecs[codebook]
+            if not codec.supports(bits):
+                raise ValueError(f"codebook {codebook} does not support K{bits}")
+            encoded = codec.encode_many([(weights[expert][part], raws[expert]) for expert, part in batch],
+                                        bits, device, names=[math.name(expert, part) for expert, part in batch])
+            if len(encoded) != len(batch):
+                raise ValueError(f"codebook {codebook} returned {len(encoded)} encodes for {len(batch)}")
+            for ((expert, part), names), (packed, record) in zip(batch.items(), encoded):
+                packed, record = _checked(math.name(expert, part), weights[expert][part], codec, bits, packed, record)
+                for name in names:
+                    fitted[expert][0][name][part], fitted[expert][1][name][part] = packed, record
+            del encoded
         return not _stopped(stop)
     finally:
         raws.clear()

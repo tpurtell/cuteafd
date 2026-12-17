@@ -755,12 +755,14 @@ class Output:
     the adapter's) and its key in the unit evidence (None: the codebook's name). Packages of one
     codebook share every core encode; only their experts differ. ``scales`` ("refit" or "plain") picks one
     of the two packages an encode with the scale refit yields (``encode.package_tensors``); packages that differ only
-    there share every encode, the experts' too."""
+    there share every encode, the experts' too. ``mix`` (``allocate.Split``): the decoder's routed experts take two widths,
+    chosen layer by layer; ``expert_bits`` is then the drafter's."""
     codec: Any
     sink: Sink
     expert_bits: int | None = None
     name: str | None = None
     scales: str | None = None
+    mix: Any = None
 
     @property
     def key(self):
@@ -822,15 +824,20 @@ class CausalPass:
     experts go by twice (``mix``) can: its first read already gives the routed sum. Without it, the boundary is written
     between the two.
 
-    ``mix`` (``allocate.Split``): the decoder's routed experts take widths chosen layer by layer (``predict.Mix``), with
-    ``mix_room`` device bytes for Hessians that wait for their encode.
+    Either every output is a mix (``Output.mix``) or none. The mixes of one pass share each layer's Hessians and predicted
+    errors (``predict.Mix``), and every encode at a width that several of them give a matrix. ``mix_room``: device bytes for
+    Hessians that wait for their encode.
     """
 
     def __init__(self, adapter, prefetcher, journal, outputs, *, contract, profile, device,
                  workers=None, cache=None, witness=False, hooks=None, held_out=None, reply_ref=None, carried=None,
-                 mix=None, mix_room=0, attention_in_memory=False, beside_encode=False):
+                 mix_room=0, attention_in_memory=False, beside_encode=False):
         self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
-        self.outputs, self.mix, self.mix_room = tuple(outputs), mix, mix_room
+        self.outputs, self.mix_room = tuple(outputs), mix_room
+        self.mixes = {output.key: output.mix for output in self.outputs if output.mix is not None}
+        self.mix = next(iter(self.mixes.values()), None)                  # every mix has the same layers
+        if self.mixes and (len(self.mixes) != len(self.outputs) or len({output.codec.name for output in self.outputs}) != 1):
+            raise ValueError("the packages of one pass are all mixes of one codebook, or none is")
         self.attention_in_memory, self.beside_encode = attention_in_memory, beside_encode
         names = [output.key for output in self.outputs]
         if len(set(names)) != len(names):
@@ -847,7 +854,7 @@ class CausalPass:
         self.encodes = {output.key: first[experts(output)].key for output in self.outputs}
         for key in set(self.encodes.values()):
             group = sorted(str(output.scales) for output in self.outputs if self.encodes[output.key] == key)
-            if group not in (["None"], ["refit"], ["plain"], ["plain", "refit"]):
+            if not self.mixes and group not in (["None"], ["refit"], ["plain"], ["plain", "refit"]):
                 raise ValueError(f"packages of one codebook and width must differ in their scales: {group}")
         self.targets = tuple(encoding.ExpertTarget(output.key, output.codec, output.expert_bits)
                              for output in self.outputs if self.encodes[output.key] == output.key)
@@ -894,8 +901,7 @@ class CausalPass:
         if layer is None:
             return None
         from . import predict
-        output, = self.outputs
-        return predict.Mix(self.mix, layer, output.codec, self.mix_room)
+        return predict.Mix(self.mixes, layer, self.outputs[0].codec, self.mix_room)
 
     def _boundary(self, unit, module, context, combined, bank, evidence):
         """Writes the unit's output, the next unit's input. It becomes the edge when the unit seals."""
@@ -1059,7 +1065,7 @@ class CausalPass:
 
             def commit(group, results):
                 for output in self.outputs:
-                    encoded = self.encodes[output.key]
+                    encoded = self.encodes[output.key] if mix is None else output.key
                     packed = {math.name(expert, part): encoding.package_tensors(tensors, output.scales)
                               for expert, (parts, _, _) in results for part, tensors in parts[encoded].items()}
                     for name, tensors in packed.items():
@@ -1100,8 +1106,12 @@ class CausalPass:
                     beside=beside, progress=lambda done: journal.progress(phase="predict", groups_done=done))
                 combined, reducer = routed_sum(), None
                 widths = mix.choose()
-                self.outputs[0].sink.plan.decide(widths)
-                targets = tuple(replace(target, widths=widths) for target in targets)
+                for output in self.outputs:
+                    output.sink.plan.decide(widths[output.key])
+                targets = tuple(encoding.ExpertTarget(output.key, output.codec, widths=widths[output.key])
+                                for output in self.outputs)
+                evidence["expert_encodes"] = encodes = mix.encodes()
+                journal.event("widths", unit=unit, encodes=encodes, kept=mix.kept, rebuilt=mix.rebuilt)
                 evidence["predicted_errors"] = mix.predicted
                 evidence["hessians_kept"], evidence["hessians_rebuilt"] = mix.kept, mix.rebuilt
                 timing.mark("predict_ns")

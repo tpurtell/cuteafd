@@ -171,9 +171,17 @@ def test_a_recipe_takes_half_unless_it_states_a_target(snapshot, tmp_path):
         assert recipe.identity()["expert_target"] == target
         assert cli.packages(recipe, SimpleNamespace(repo="org/Model"), tmp_path)[0].name == f"Model-FITQp-{name}-MC"
     assert "expert_target" not in load("").identity()
+    recipe = load("expert_widths = [[3, 3.5], [3, 4]]\nexpert_target = 3.25")
+    rows = cli.packages(recipe, SimpleNamespace(repo="org/Model"), tmp_path)
+    assert [(row.name, row.widths, cli._output_key(recipe, row)) for row in rows] == [
+        ("Model-FITQp-K3-3P5M3P25-MC", (3, 3.5), "fitq-k3-3p5"), ("Model-FITQp-K3-4M3P25-MC", (3, 4), "fitq-k3-4")]
+    assert recipe.identity()["expert_widths"] == [[3, 3.5], [3, 4]]
     for text, message in (("expert_target = 3.5", "needs expert_widths"), ("expert_widths = [4, 3]", "two widths"),
                           ("expert_widths = [3, 3.3]", "two widths"), ("expert_widths = [3, 4]\nexpert_target = 4", "between"),
-                          ("expert_widths = [3, 4]\nexpert_target = true", "between")):
+                          ("expert_widths = [3, 4]\nexpert_target = true", "between"),
+                          ("expert_widths = [[3, 3.5], [3, 4]]", "need an expert_target"),
+                          ("expert_widths = [[3, 4], [3, 4]]\nexpert_target = 3.5", "two widths"),
+                          ("expert_widths = [[3, 3.5], [3, 4]]\nexpert_target = 3.5", "between")):
         with pytest.raises(ValueError, match=message):
             load(text)
 
@@ -334,7 +342,7 @@ def test_another_target_is_another_run(mixed, host, snapshot, tmp_path):
     recipe = tmp_path / "other.toml"
     recipe.write_text("expert_target = 3.25\n" + recipe.read_text())
     case.recipe = cli.Recipe.load(recipe)
-    assert (case.recipe.expert_widths, case.recipe.expert_target) == (tuple(MIX), 3.25)
+    assert (case.recipe.expert_widths, case.recipe.expert_target) == ((tuple(MIX),), 3.25)
     with pytest.raises(journal.IdentityMismatch):
         case.run()
 
