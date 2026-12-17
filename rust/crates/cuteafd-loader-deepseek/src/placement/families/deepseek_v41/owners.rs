@@ -1160,6 +1160,35 @@ pub(super) mod tests {
                 }
             }
             assert_eq!(own.iter().filter(|name| name.ends_with("_f32")).count(), 2, "the vocabulary only decodes: {own:?}");
+            let mut base_policies = Vec::new();
+            let mut base_entries = Vec::new();
+            let mut seen_shapes = std::collections::BTreeSet::new();
+            let int = |count: usize| vec![json!({"type": "int32"}); count];
+            let ptrs = |names: &[&str]| names.iter().map(|name| json!({"name": name})).collect::<Vec<_>>();
+            for layout in exl3.trellis.values().flatten() {
+                let Matrix::Dense { k, n, bits, side, f32 } = Matrix::of(layout)? else { continue };
+                let codebook = layout.codebook.marker();
+                if !seen_shapes.insert((k, n, side, bits, codebook, f32)) { continue; }
+                let idx = seen_shapes.len();
+                let dtype = if f32 { "f32" } else { "bf16" };
+                let stem = |step: &str| format!("{step}_{idx}_{dtype}");
+                base_entries.push(json!({"name": format!("dense_trellis_k6_{}", stem("in")), "capacity_rows": 4096,
+                    "pointers": ptrs(&["input", "suh", "rotated", "input_block_scales"]), "scalars": int(2),
+                    "scratch_bytes_at_capacity": {},
+                    "geometry": {"features": k, "input_dtype": "bf16", "output_dtype": "bf16", "max_rows": 4096}}));
+                base_entries.push(json!({"name": format!("dense_trellis_k6_{}", stem("core")), "capacity_rows": 4096,
+                    "pointers": ptrs(&["rotated_inputs", "payload", "input_block_scales", "partial", "output"]), "scalars": int(3),
+                    "scratch_bytes_at_capacity": {"partial": 4096 * k.div_ceil(1024) * n * 4},
+                    "geometry": {"abi_version": 1, "input_features": k, "output_features": n, "bits": bits, "codebook": codebook,
+                        "sharded_side": side, "rotation_count": 1, "max_rows": 4096, "split_k_blocks": 8,
+                        "splits": k.div_ceil(1024), "input_dtype": "bf16", "ctas_per_sm": 4}}));
+                base_entries.push(json!({"name": format!("dense_trellis_k6_{}", stem("out")), "capacity_rows": 4096,
+                    "pointers": ptrs(&["input", "svh", "output"]), "scalars": int(2), "scratch_bytes_at_capacity": {},
+                    "geometry": {"features": n, "output_dtype": dtype, "max_rows": 4096}}));
+                base_policies.push(json!({"shape": format!("g{idx}"), "input_features": k, "output_features": n,
+                    "sharded_side": side, "bits": bits, "codebook": codebook,
+                    "native_input": stem("in"), "native_program": stem("core"), "output_program": stem("out")}));
+            }
             let entry_for = |name: &str, cap: Option<u64>, exact_cap: Option<u64>| {
                 let mut entry = json!({"name": format!("dense_trellis_k6_{name}")});
                 if name.starts_with("v41_mul1_decode_") {
@@ -1169,26 +1198,31 @@ pub(super) mod tests {
                 entry
             };
             let cap = v41_routes::FUSED_DECODE_ROWS as u64;
-            let package = |without: &str| json!({"families": {"dense_trellis_k6": {"v41_programs": own, "row_policies": []}},
-                "programs": own.iter().filter(|name| *name != without).map(|name| entry_for(name, Some(cap), Some(cap))).collect::<Vec<_>>()});
-            assert!(cuteafd_ffi::v41_core::missing(&package(""), &own)?.is_empty());
-            let valid_caps_err = format!("{:#}", exl3.require_trellis_programs(&package("")).unwrap_err());
-            assert!(!valid_caps_err.contains("capacity_rows=128"), "{valid_caps_err}");
+            let build_pkg = |without: &str, override_name: Option<&str>, bad_cap: Option<u64>, bad_exact: Option<u64>| {
+                let mut programs = base_entries.clone();
+                programs.extend(own.iter().filter(|name| *name != without).map(|name| {
+                    if override_name == Some(name.as_str()) {
+                        entry_for(name, bad_cap, bad_exact)
+                    } else {
+                        entry_for(name, Some(cap), Some(cap))
+                    }
+                }));
+                json!({"families": {"dense_trellis_k6": {"abi_version": 1, "v41_programs": own, "row_policies": base_policies}},
+                    "programs": programs})
+            };
+            let complete = build_pkg("", None, None, None);
+            assert!(cuteafd_ffi::v41_core::missing(&complete, &own)?.is_empty());
+            exl3.require_trellis_programs(&complete)?;
             for name in &own {
-                let error = format!("{:#}", exl3.require_trellis_programs(&package(name)).unwrap_err());
+                let error = format!("{:#}", exl3.require_trellis_programs(&build_pkg(name, None, None, None)).unwrap_err());
                 assert!(error.contains(name), "{error}");
             }
-            // Keeping every program name but supplying legacy 64-row fused metadata must still fail placement.
+            // Keeping every program name but supplying legacy 64-row fused metadata on the complete fixture must fail placement.
             let fused_head = exl3.exl3(false, &[(5120, VOCAB)])?.context("head")?[0]
                 .fused_decode_program()
                 .expect("fused decode head program");
             for (bad_cap, bad_exact) in [(Some(64), Some(64)), (Some(64), Some(cap)), (Some(cap), Some(64)), (None, None)] {
-                let stale = json!({
-                    "families": {"dense_trellis_k6": {"v41_programs": own, "row_policies": []}},
-                    "programs": own.iter().map(|name| {
-                        if name == &fused_head { entry_for(name, bad_cap, bad_exact) } else { entry_for(name, Some(cap), Some(cap)) }
-                    }).collect::<Vec<_>>()
-                });
+                let stale = build_pkg("", Some(&fused_head), bad_cap, bad_exact);
                 let error = format!("{:#}", exl3.require_trellis_programs(&stale).unwrap_err());
                 assert!(error.contains(&fused_head) && error.contains("capacity_rows=128"), "{error}");
             }

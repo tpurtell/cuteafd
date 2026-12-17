@@ -1238,14 +1238,27 @@ pub(crate) mod tests {
                             let entry = &all_entries[launch.index as usize];
                             assert_eq!(entry["name"], "dense_trellis_k6_v41_wo_a_decode_k5_s8");
                             assert_eq!(launch.scalars[0], count as u64, "wo_a cap={cap} first={first}");
-                            for (ptr_meta, &addr) in entry["pointers"].as_array().unwrap().iter().zip(&launch.ptrs) {
+                            let manifest_ptrs = entry["pointers"].as_array().unwrap();
+                            assert_eq!(launch.ptrs.len(), manifest_ptrs.len(), "wo_a cap={cap} first={first} ptr count");
+                            let (mut seen_x, mut seen_freq, mut seen_out) = (false, false, false);
+                            for (ptr_meta, &addr) in manifest_ptrs.iter().zip(&launch.ptrs) {
                                 match ptr_meta["name"].as_str().unwrap() {
-                                    "x" => assert_eq!(addr, inp.buffer.ptr as usize + first * 65536, "wo_a cap={cap} first={first} x"),
-                                    "frequencies" => assert_eq!(addr, freq.buffer.ptr as usize + first * 256, "wo_a cap={cap} first={first} frequencies"),
-                                    "output" => assert_eq!(addr, out.buffer.ptr as usize + first * 16384, "wo_a cap={cap} first={first} output"),
+                                    "x" => {
+                                        assert_eq!(addr, inp.buffer.ptr as usize + first * 65536, "wo_a cap={cap} first={first} x");
+                                        seen_x = true;
+                                    }
+                                    "frequencies" => {
+                                        assert_eq!(addr, freq.buffer.ptr as usize + first * 256, "wo_a cap={cap} first={first} frequencies");
+                                        seen_freq = true;
+                                    }
+                                    "output" => {
+                                        assert_eq!(addr, out.buffer.ptr as usize + first * 16384, "wo_a cap={cap} first={first} output");
+                                        seen_out = true;
+                                    }
                                     _ => {}
                                 }
                             }
+                            assert!(seen_x && seen_freq && seen_out, "wo_a cap={cap} first={first} missing required pointer");
                         }
                         continue;
                     };
