@@ -226,20 +226,33 @@ impl Mul1FusedDecodePolicy {
     }
 
     /// Exact `x_rot` plane bytes at capacity `cap` (`v41_fused_xrot_elems(cap, k, pre_rot_thresh) * 2`).
-    pub fn x_rot_bytes(&self, cap: usize, k: usize) -> usize {
+    pub fn x_rot_bytes(&self, cap: usize, k: usize) -> Result<usize> {
+        ensure!(k > 0 && k % 128 == 0, "MUL1 fused decode k={k} must be a positive multiple of 128");
         if self.pre_rot_thresh >= cap {
-            2
+            Ok(2)
         } else {
-            cap * k * 2
+            cap.checked_mul(k)
+                .and_then(|elems| elems.checked_mul(2))
+                .with_context(|| format!("MUL1 fused decode x_rot_bytes overflow for cap={cap}, k={k}"))
         }
     }
 
     /// Exact `partial` plane bytes at capacity `cap` (`v41_fused_partial_floats(cap, n, splits, 8, 8) * 4`).
-    pub fn partial_bytes(&self, cap: usize, n: usize) -> usize {
+    pub fn partial_bytes(&self, cap: usize, n: usize) -> Result<usize> {
+        ensure!(n > 0 && n % 128 == 0, "MUL1 fused decode n={n} must be a positive multiple of 128");
         if self.splits <= 1 {
-            4
+            Ok(4)
         } else {
-            (n / 128) * cap * self.splits * 128 * 4
+            (n / 128)
+                .checked_mul(cap)
+                .and_then(|v| v.checked_mul(self.splits))
+                .and_then(|v| v.checked_mul(128 * 4))
+                .with_context(|| {
+                    format!(
+                        "MUL1 fused decode partial_bytes overflow for cap={cap}, n={n}, splits={}",
+                        self.splits
+                    )
+                })
         }
     }
 
@@ -254,11 +267,20 @@ impl Mul1FusedDecodePolicy {
 
     /// Exact `counters` plane bytes at capacity `cap` (`v41_fused_counter_ints(n, splits, 8, 8, max_ms) * 4`).
     /// Strictly non-aliased and zero-initialized on creation (`counters_zero_on_create=true`).
-    pub fn counter_bytes(&self, cap: usize, n: usize) -> usize {
+    pub fn counter_bytes(&self, cap: usize, n: usize) -> Result<usize> {
+        ensure!(n > 0 && n % 128 == 0, "MUL1 fused decode n={n} must be a positive multiple of 128");
         if self.splits <= 1 {
-            4
+            Ok(4)
         } else {
-            (n / 128) * self.max_m_split(cap) * FUSED_DECODE_COUNTER_STRIDE_BYTES
+            (n / 128)
+                .checked_mul(self.max_m_split(cap))
+                .and_then(|v| v.checked_mul(FUSED_DECODE_COUNTER_STRIDE_BYTES))
+                .with_context(|| {
+                    format!(
+                        "MUL1 fused decode counter_bytes overflow for cap={cap}, n={n}, splits={}",
+                        self.splits
+                    )
+                })
         }
     }
 }
@@ -267,12 +289,13 @@ impl Mul1FusedDecodePolicy {
 pub fn default_splits(k: usize, n: usize) -> usize {
     let k128 = k / 128;
     let n128 = n / 128;
-    if n128 >= 200 {
+    if k128 == 0 || n128 == 0 || n128 >= 200 {
         return 1;
     }
+    let max_s = k128.min(376 / n128);
     let mut best_s = 1;
-    for s in 1..=k128 {
-        if k128 % s == 0 && n128 * s <= 376 {
+    for s in 1..=max_s {
+        if k128 % s == 0 {
             best_s = s;
         }
     }
@@ -549,7 +572,7 @@ pub fn validate_fused_decode_contract(
     );
     validate_operands(full, key.output.pointers(key.live), pointers)?;
     validate_scalars(full, &FUSED_DECODE_SCALARS, scalar_kinds, scalar_names)?;
-    let need_counters = policy.counter_bytes(FUSED_DECODE_ROWS, key.n);
+    let need_counters = policy.counter_bytes(FUSED_DECODE_ROWS, key.n)?;
     let manifest_counters = scratch
         .get("counters")
         .copied()
@@ -562,7 +585,7 @@ pub fn validate_fused_decode_contract(
         .get("x_rot")
         .copied()
         .with_context(|| format!("{full}: fused-decode ABI v16 missing scratch_bytes_at_capacity.x_rot"))?;
-    let planned_xrot = policy.x_rot_bytes(FUSED_DECODE_ROWS, key.k) as u64;
+    let planned_xrot = policy.x_rot_bytes(FUSED_DECODE_ROWS, key.k)? as u64;
     ensure!(
         manifest_xrot == planned_xrot,
         "{full}: manifest x_rot ({manifest_xrot} B) differs from planned {planned_xrot} B"
@@ -571,7 +594,7 @@ pub fn validate_fused_decode_contract(
         .get("partial")
         .copied()
         .with_context(|| format!("{full}: fused-decode ABI v16 missing scratch_bytes_at_capacity.partial"))?;
-    let planned_partial = policy.partial_bytes(FUSED_DECODE_ROWS, key.n) as u64;
+    let planned_partial = policy.partial_bytes(FUSED_DECODE_ROWS, key.n)? as u64;
     ensure!(
         manifest_partial == planned_partial,
         "{full}: manifest partial ({manifest_partial} B) differs from planned {planned_partial} B"
@@ -894,9 +917,9 @@ mod tests {
             g["live_rows"] = json!(true);
         }
         let scratch = json!({
-            "x_rot": policy.x_rot_bytes(FUSED_DECODE_ROWS, key.k),
-            "partial": policy.partial_bytes(FUSED_DECODE_ROWS, key.n),
-            "counters": policy.counter_bytes(FUSED_DECODE_ROWS, key.n),
+            "x_rot": policy.x_rot_bytes(FUSED_DECODE_ROWS, key.k).unwrap(),
+            "partial": policy.partial_bytes(FUSED_DECODE_ROWS, key.n).unwrap(),
+            "counters": policy.counter_bytes(FUSED_DECODE_ROWS, key.n).unwrap(),
         });
         json!({
             "name": key.full_name(),
@@ -956,10 +979,10 @@ mod tests {
                     "K={k} N={n} bits={bits}"
                 );
                 assert_eq!(policy.x_rot_dtype(), "bfloat16");
-                assert_eq!(policy.x_rot_bytes(64, k), 64 * k * 2);
-                assert_eq!(policy.x_rot_bytes(128, k), 128 * k * 2);
-                assert_eq!(policy.partial_bytes(128, n), 4);
-                assert_eq!(policy.counter_bytes(128, n), 4);
+                assert_eq!(policy.x_rot_bytes(64, k).unwrap(), 64 * k * 2);
+                assert_eq!(policy.x_rot_bytes(128, k).unwrap(), 128 * k * 2);
+                assert_eq!(policy.partial_bytes(128, n).unwrap(), 4);
+                assert_eq!(policy.counter_bytes(128, n).unwrap(), 4);
             }
         }
         // Small-N BF16 body shapes use split-K + f16_f16_k128 + padded counters.
@@ -967,7 +990,22 @@ mod tests {
         assert_eq!(body.splits, 32);
         assert_eq!(body.mma_mode, "f16_f16_k128");
         assert_eq!(body.x_rot_dtype(), "float16");
-        assert_eq!(body.counter_bytes(128, 1024), (1024 / 128) * FUSED_DECODE_COUNTER_STRIDE_BYTES);
+        assert_eq!(
+            body.counter_bytes(128, 1024).unwrap(),
+            (1024 / 128) * FUSED_DECODE_COUNTER_STRIDE_BYTES
+        );
+        // Huge package-provided dimensions fail closed on overflow instead of wrapping,
+        // and default_splits stays O(1) without overflowing even near usize::MAX
+        // (for 64-bit usize, (usize::MAX & !127) / 128 = 2^57 - 1, divisible by 7).
+        let huge = usize::MAX & !127;
+        assert!((1..=376).contains(&default_splits(huge, 128)));
+        assert_eq!(default_splits(huge, huge), 1);
+        assert!(body.x_rot_bytes(128, huge).is_err());
+        assert!(body.partial_bytes(128, huge).is_err());
+        assert!(body.counter_bytes(128, huge).is_err());
+        assert!(body.x_rot_bytes(128, 129).is_err());
+        assert!(body.partial_bytes(128, 129).is_err());
+        assert!(body.counter_bytes(128, 129).is_err());
     }
 
     #[test]

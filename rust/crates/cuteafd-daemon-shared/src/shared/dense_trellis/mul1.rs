@@ -181,8 +181,14 @@ impl<'a> Mul1FusedDecode<'a> {
                 && (!m.output.has_svh() || weights.svh.buffer.device_id == device_id),
             "fused MUL1 decode operands lie on different GPUs"
         );
-        let in_row_bytes = m.k * 2;
-        let out_row_bytes = m.n * m.output.elem_bytes();
+        let in_row_bytes = m
+            .k
+            .checked_mul(2)
+            .context("fused MUL1 input row extent overflow")?;
+        let out_row_bytes = m
+            .n
+            .checked_mul(m.output.elem_bytes())
+            .context("fused MUL1 output row extent overflow")?;
         let need_in = rows
             .checked_mul(in_row_bytes)
             .context("fused MUL1 input extent overflow")?;
@@ -203,7 +209,7 @@ impl<'a> Mul1FusedDecode<'a> {
         ensure!(piece_cap > 0, "fused MUL1 decode scratch capacity must be positive");
         let counters = scratch.counters();
         ensure!(
-            counters.bytes >= policy.counter_bytes(cuteafd_ffi::mul1_dense::FUSED_DECODE_ROWS, m.n),
+            counters.bytes >= policy.counter_bytes(cuteafd_ffi::mul1_dense::FUSED_DECODE_ROWS, m.n)?,
             "fused MUL1 counters buffer smaller than policy requirement"
         );
 
@@ -211,8 +217,8 @@ impl<'a> Mul1FusedDecode<'a> {
             let count = piece_cap.min(rows - first);
             let x_piece = prefix::view(input, first * in_row_bytes, count * in_row_bytes)?;
             let out_piece = prefix::view(output, first * out_row_bytes, count * out_row_bytes)?;
-            let x_rot = scratch.x_rot_view(policy.x_rot_bytes(count, m.k))?;
-            let partial = scratch.partial_view(policy.partial_bytes(count, m.n))?;
+            let x_rot = scratch.x_rot_view(policy.x_rot_bytes(count, m.k)?)?;
+            let partial = scratch.partial_view(policy.partial_bytes(count, m.n)?)?;
             ensure!(
                 x_rot.ptr as usize % FUSED_DECODE_SCRATCH_ALIGN == 0
                     && partial.ptr as usize % FUSED_DECODE_SCRATCH_ALIGN == 0,
@@ -311,9 +317,9 @@ mod tests {
             "pointers": FUSED_DECODE_POINTERS.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
             "scalars": FUSED_DECODE_SCALARS.iter().map(|s| json!({"name": s, "type": "int32"})).collect::<Vec<_>>(),
             "scratch_bytes_at_capacity": {
-                "x_rot": policy.x_rot_bytes(FUSED_DECODE_ROWS, k),
-                "partial": policy.partial_bytes(FUSED_DECODE_ROWS, n),
-                "counters": policy.counter_bytes(FUSED_DECODE_ROWS, n),
+                "x_rot": policy.x_rot_bytes(FUSED_DECODE_ROWS, k).unwrap(),
+                "partial": policy.partial_bytes(FUSED_DECODE_ROWS, n).unwrap(),
+                "counters": policy.counter_bytes(FUSED_DECODE_ROWS, n).unwrap(),
             },
         });
         let manifest = json!({

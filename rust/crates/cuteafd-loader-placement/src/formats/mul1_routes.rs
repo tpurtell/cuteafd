@@ -74,11 +74,11 @@ impl Mul1DenseMatrix {
         );
         let policy = self.policy()?;
         let scratch_rows = rows.min(FUSED_DECODE_ROWS);
-        let x_rot_bytes = policy.x_rot_bytes(scratch_rows, self.k);
+        let x_rot_bytes = policy.x_rot_bytes(scratch_rows, self.k)?;
         let partial_offset = x_rot_bytes
             .checked_next_multiple_of(FUSED_DECODE_SCRATCH_ALIGN)
             .context("fused MUL1 decode partial offset overflow")?;
-        let partial_bytes = policy.partial_bytes(scratch_rows, self.n);
+        let partial_bytes = policy.partial_bytes(scratch_rows, self.n)?;
         let partial_aligned = partial_bytes
             .checked_next_multiple_of(FUSED_DECODE_PARTIAL_ALIGN)
             .context("fused MUL1 decode partial extent overflow")?;
@@ -87,7 +87,7 @@ impl Mul1DenseMatrix {
             .context("fused MUL1 decode logical scratch overflow")?;
         let scratch_raw_bytes = aligned_64k_raw_bytes(scratch_logical_bytes)
             .context("fused MUL1 decode raw 64 KiB scratch overflow")?;
-        let fixed_bytes = policy.counter_bytes(FUSED_DECODE_ROWS, self.n);
+        let fixed_bytes = policy.counter_bytes(FUSED_DECODE_ROWS, self.n)?;
         Ok(FusedDecodeScratchPlan {
             scratch_rows,
             x_rot_offset: 0,

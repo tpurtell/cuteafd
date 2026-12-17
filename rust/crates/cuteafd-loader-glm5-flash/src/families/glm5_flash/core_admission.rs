@@ -516,9 +516,9 @@ mod tests {
                 "pointers": FUSED_DECODE_POINTERS.iter().map(|p| json!({"name": p})).collect::<Vec<_>>(),
                 "scalars": FUSED_DECODE_SCALARS.iter().map(|s| json!({"name": s, "type": "int32"})).collect::<Vec<_>>(),
                 "scratch_bytes_at_capacity": {
-                    "x_rot": pol.x_rot_bytes(FUSED_DECODE_ROWS, k),
-                    "partial": pol.partial_bytes(FUSED_DECODE_ROWS, n),
-                    "counters": pol.counter_bytes(FUSED_DECODE_ROWS, n),
+                    "x_rot": pol.x_rot_bytes(FUSED_DECODE_ROWS, k).unwrap(),
+                    "partial": pol.partial_bytes(FUSED_DECODE_ROWS, n).unwrap(),
+                    "counters": pol.counter_bytes(FUSED_DECODE_ROWS, n).unwrap(),
                 },
             }));
             manifest
