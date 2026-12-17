@@ -41,7 +41,6 @@ def host():
     """The fork's FITQ encoder on the host with a small beam; random weights on a few rows miss the held-out bars. The
     model is 256 wide, so the experts' gate and up inputs rotate over 256. Only ``mixed`` runs the layer probe."""
     quantize = fork.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
-    fitq = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq")
     import reply_ref
     with pytest.MonkeyPatch.context() as patch:
         for bits, bar in encode.ERROR_BARS.items():
@@ -49,8 +48,7 @@ def host():
         patch.setattr(quantize, "get_quant_stream", lambda device: HostStream())
         patch.setattr(torch.cuda, "current_stream", lambda device=None: HostStream())
         patch.setattr(torch.cuda, "stream", lambda stream: stream)
-        for code in set(fitq.FITQP_CODES.values()):
-            patch.setattr(code if "default_keep" in vars(code) else type(code), "default_keep", 1)
+        patch.setattr(encode, "FITQ_BEAM", 1)
         patch.setattr(cli, "_records", tiny.records)
         patch.setattr(cli, "_probe", lambda *arguments: None)
         patch.setattr(tiny, "WIDTH", 256)

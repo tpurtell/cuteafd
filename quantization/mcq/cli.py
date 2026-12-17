@@ -625,7 +625,9 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
     sinks = {row.name: writer.Writer(journal, plans[row.name], adapter,
                                      codecs[row.codebook].codebook, directory=row.name,
                                      provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits,
-                                                     **({} if row.refit is None else {"scale_refit": row.refit})))
+                                                     **({} if row.refit is None else {"scale_refit": row.refit}),
+                                                     **({k: v for k, v in codecs[row.codebook].options.items()
+                                                         if k == "fitq_keep"})))
              for row in rows}
     mix = plans[rows[0].name].mix
     read_plan = [group for unit in adapter.units() if unit not in journal.sealed

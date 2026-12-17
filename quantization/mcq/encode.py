@@ -30,8 +30,9 @@ from . import fork, profiles, rotation as rotating
 # the engine's fidelity verdict. K3 and K2 are about 2x the worst held-out error the Qwen4-35B-A3B pilot
 # measured (#607 second pass, job #11632: K3 1.01e-2; K2 3.66-3.76e-2 across MCG, MUL1 and FITQ).
 # FITQ t2p5 (2.5, #631) is about 2x the worst of the same pilot run with FITQ at 2.5 (raptor job #12162: 1.92e-2,
-# layer 1 expert 174 down_proj; the other five sampled projections 4.8e-3 .. 8.7e-3).
-ERROR_BARS = {8: 1e-4, 6: 1e-3, 4: 1e-2, 3: 2e-2, 2.5: 4e-2, 2: 8e-2}
+# layer 1 expert 174 down_proj; the other five sampled projections 4.8e-3 .. 8.7e-3). K3 is raised for GLM Flash, which reaches
+# 2.1e-2: four times FITQ's 5.3e-3 at K4 there (layer 4 expert 56 down_proj, #861).
+ERROR_BARS = {8: 1e-4, 6: 1e-3, 4: 1e-2, 3: 4e-2, 2.5: 4e-2, 2: 8e-2}
 SEED, SIGMA = 787, .025
 EXPERT_BATCH = 32          # routed projections per batched encode: one two-part stage of a 16-expert group
 
@@ -79,6 +80,8 @@ def always_refits(codebook):
     return codebook == "fitq"
 
 
+# FITQ's beam at every width. Twice as wide costs 70% more time at 2 and 3 bits for 0.6 to 0.7% less error. ``fitq_plain8`` has none.
+FITQ_BEAM = 1024
 # Thread name -> what it is encoding now, for the report of a stalled run.
 open_encodes = {}
 
@@ -114,6 +117,8 @@ class ForkCodec:
         self.codebook = fork.codebook(name)
         self.gates_input_scales = self.codebook.marker_suffix == "fitq" and input_scales == "gated"
         self.options = {"refit_scales": refit_scales, "plain_scales": True} if refit_scales else {}
+        if self.codebook.marker_suffix == "fitq":
+            self.options["fitq_keep"] = FITQ_BEAM
         if refit_scales and always_refits(name):
             raise ValueError(f"codebook {name} always refits its scales and takes no refit_scales")
         if rotation != rotating.NARROW and not self.codebook.states_rotation:
