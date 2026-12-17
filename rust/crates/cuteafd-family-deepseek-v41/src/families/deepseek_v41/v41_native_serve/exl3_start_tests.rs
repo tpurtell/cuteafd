@@ -209,6 +209,24 @@ fn requested<T>(label: &'static str, build: impl FnOnce() -> Result<T>) -> Resul
 }
 
 impl<'a> Owners<'a> {
+    /// One step of the owners the mock library can run, decoding and prefilling. Their EXL3 matrices share a scratch, so a
+    /// matrix that moves to a stream of its own is refused here ([`CoreScratch::begin`]).
+    fn check_steps(&self) -> Result<()> {
+        for capacity in [64, 2048] {
+            let mut output = self.output.wave(capacity, 1 << 34)?;
+            let mut query = self.query.wave(capacity, 1 << 34)?;
+            let mut shared = self.shared.wave(capacity, 1 << 34)?;
+            for rows in [1, 64, capacity] {
+                // SAFETY: the mock library launches nothing.
+                unsafe {
+                    output.execute(rows).with_context(|| format!("output at {rows} rows"))?;
+                    query.execute(rows).with_context(|| format!("query at {rows} rows"))?;
+                    shared.execute(rows).with_context(|| format!("shared FFN at {rows} rows"))?;
+                }
+            }
+        }
+        Ok(())
+    }
     /// The sizes the start checks compare are the bytes the owners then allocate.
     fn check_allocations(self, library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         programs: &'a cuteafd_ffi::programs::Programs<'a>, report: &mut Report) -> Result<()> {
@@ -245,6 +263,7 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
             let fixture = Fixture::build_for_tests()?;
             let library = fixture.load()?;
             fixture.configure_device_identity(&library, 188, 12, 0, "fixture")?;
+            fixture.configure_device_flags(&library, 0)?;
             fixture.configure_memory(&library, 0, 8 << 30)?;
             fixture.immediate_copies(&library)?;
             let home = tempfile::tempdir()?;
@@ -324,6 +343,8 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                     report.equal(format!("{case}: allocations"), count - 1, (requests.len() - sparse.len()) as u64);
                     report.equal(format!("{case}: bytes"), bytes as usize - unit as usize * 65536, requests.iter().sum::<u64>() - sparse.iter().sum::<u64>());
                 }
+                fixture.accept_program_launches(&library)?;
+                owners.check_steps()?;
                 owners.check_allocations(&library, &catalog, &dense, &mut report)?;
             }
         }
