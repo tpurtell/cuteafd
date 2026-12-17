@@ -11,9 +11,10 @@ use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::WO_A_TABLE_BYTES;
 use cuteafd_loader_deepseek::serving_capacity::v41_routes::{self, DecodePrograms, Matrix, Rows};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 /// The matrix that `weights`, stored as `stem`, are.
 pub fn matrix(stem: &str, weights: &CoreWeights<'_>) -> Result<Matrix> {
@@ -154,6 +155,358 @@ const OPERANDS: [&str; 11] = [
     "x", "output", "counter", "counters", "frequencies", "payload", "suh", "svh", "payload_ptrs", "suh_ptrs", "svh_ptrs",
 ];
 
+/// Expected ordered operand (pointer) names for every V4.1 fused-decode program (ABI v16).
+pub const FUSED_DECODE_POINTERS: [&str; 8] = [
+    "x", "suh", "x_rot", "payload", "svh", "partial", "counters", "output",
+];
+/// Expected ordered scalar names for every V4.1 fused-decode program (ABI v16, all `int32`).
+pub const FUSED_DECODE_SCALARS: [&str; 2] = ["rows", "cta_limit"];
+
+#[derive(Debug, serde::Deserialize)]
+struct CoreProgramAbi {
+    pointers: Vec<String>,
+    scalars: Vec<String>,
+}
+
+/// Operands and scalars of every exported V4.1 core program (`v41_core`, Duel C) as the SparkInfer
+/// kernels declare them. `python/tests/test_dense_trellis_k6_exports.py::test_v41s_abi_tables_are_what_the_engines_tests_run_on`
+/// pins `testdata/v41_core_abi.json` directly to SparkInfer's source, and
+/// `tests::every_launch_names_the_operands_the_kernels_declare` pins it to `v41_routes`.
+fn core_abi() -> &'static BTreeMap<String, CoreProgramAbi> {
+    static ABI: OnceLock<BTreeMap<String, CoreProgramAbi>> = OnceLock::new();
+    ABI.get_or_init(|| {
+        serde_json::from_str(include_str!("testdata/v41_core_abi.json"))
+            .expect("embedded v41_core_abi.json must be valid JSON")
+    })
+}
+
+fn scalar_kind_name(kind: u8) -> &'static str {
+    match kind {
+        b'i' => "int32",
+        b'l' => "int64",
+        b'f' => "float32",
+        _ => "unknown",
+    }
+}
+
+fn validate_operands(full: &str, expected: &[&str], actual: &[&str]) -> Result<()> {
+    let missing: Vec<&str> = expected.iter().copied().filter(|name| !actual.contains(name)).collect();
+    let unexpected: Vec<&str> = actual.iter().copied().filter(|name| !expected.contains(name)).collect();
+    match (missing.is_empty(), unexpected.is_empty()) {
+        (false, false) => anyhow::bail!(
+            "{full}: operand mismatch: unknown operand(s) {} (missing pointer(s) {}; expected {expected:?}, got {actual:?})",
+            unexpected.join(", "),
+            missing.join(", "),
+        ),
+        (false, true) => anyhow::bail!(
+            "{full}: missing required pointer {} (expected {expected:?}, got {actual:?})",
+            missing.join(", "),
+        ),
+        (true, false) => anyhow::bail!(
+            "{full}: unknown operand {} (expected {expected:?}, got {actual:?})",
+            unexpected.join(", "),
+        ),
+        (true, true) => {}
+    }
+    ensure!(
+        actual.len() == expected.len(),
+        "{full}: duplicate operands: expected {expected:?}, got {actual:?}",
+    );
+    if let Some((idx, (&exp, &got))) = expected.iter().zip(actual).enumerate().find(|(_, (e, g))| e != g) {
+        anyhow::bail!(
+            "{full}: operand order mismatch at #{idx}: expected {exp}, got {got} (expected {expected:?}, got {actual:?})",
+        );
+    }
+    Ok(())
+}
+
+fn validate_scalars(
+    full: &str,
+    expected: &[&str],
+    scalar_kinds: &[u8],
+    scalar_names: Option<&[&str]>,
+) -> Result<()> {
+    if let Some(actual_names) = scalar_names {
+        ensure!(
+            actual_names.len() == scalar_kinds.len(),
+            "{full}: scalar names ({}) and types ({}) length mismatch",
+            actual_names.len(),
+            scalar_kinds.len(),
+        );
+        for (&name, &kind) in actual_names.iter().zip(scalar_kinds) {
+            ensure!(
+                kind == b'i',
+                "{full}: scalar {name} has type {}, expected int32",
+                scalar_kind_name(kind),
+            );
+        }
+        if actual_names.len() == expected.len() {
+            if let Some((idx, (&exp, &got))) = expected.iter().zip(actual_names).enumerate().find(|(_, (e, g))| e != g) {
+                anyhow::bail!(
+                    "{full}: scalar #{idx} mismatch: expected {exp}, got {got} (expected {expected:?}, got {actual_names:?})",
+                );
+            }
+        } else {
+            let missing: Vec<&str> = expected.iter().copied().filter(|name| !actual_names.contains(name)).collect();
+            let unexpected: Vec<&str> = actual_names.iter().copied().filter(|name| !expected.contains(name)).collect();
+            anyhow::bail!(
+                "{full}: scalar count/name mismatch: expected {expected:?}, got {actual_names:?} (missing {missing:?}, unexpected {unexpected:?})",
+            );
+        }
+    }
+    ensure!(
+        scalar_kinds.len() == expected.len() && scalar_kinds.iter().all(|&k| k == b'i'),
+        "{full}: expected {} int32 scalars ({}), got {:?}",
+        expected.len(),
+        expected.join(", "),
+        scalar_kinds,
+    );
+    Ok(())
+}
+
+fn validate_v41_core_contract(
+    stem: &str,
+    full: &str,
+    pointers: &[&str],
+    scalar_kinds: &[u8],
+    scalar_names: Option<&[&str]>,
+) -> Result<()> {
+    let abi = core_abi()
+        .get(stem)
+        .with_context(|| format!("{full}: unknown V4.1 core program `{stem}`"))?;
+    let expected_ptrs: Vec<&str> = abi.pointers.iter().map(String::as_str).collect();
+    let expected_scalars: Vec<&str> = abi.scalars.iter().map(String::as_str).collect();
+    validate_operands(full, &expected_ptrs, pointers)?;
+    validate_scalars(full, &expected_scalars, scalar_kinds, scalar_names)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_fused_decode_contract(
+    matrix: Matrix,
+    full: &str,
+    geometry: &serde_json::Value,
+    capacity_rows: u32,
+    pointers: &[&str],
+    scalar_kinds: &[u8],
+    scalar_names: Option<&[&str]>,
+    scratch: &HashMap<String, u64>,
+) -> Result<usize> {
+    let Matrix::Dense { k, n, bits, side, f32 } = matrix else {
+        anyhow::bail!("{full}: fused decode applies only to plain dense matrices");
+    };
+    let policy = matrix.fused_decode_policy()
+        .with_context(|| format!("{full}: missing fused-decode policy for {matrix:?}"))?;
+    let g = geometry;
+    ensure!(g["abi_version"].as_u64() == Some(16),
+        "{full}: expected fused-decode abi_version=16, got {}", g["abi_version"]);
+    ensure!(capacity_rows == v41_routes::FUSED_DECODE_ROWS as u32,
+        "{full}: expected fused-decode capacity_rows={}, got {capacity_rows}", v41_routes::FUSED_DECODE_ROWS);
+    ensure!(g["exact_row_cap"].as_u64() == Some(v41_routes::FUSED_DECODE_ROWS as u64),
+        "{full}: expected exact_row_cap={}, got {}", v41_routes::FUSED_DECODE_ROWS, g["exact_row_cap"]);
+    ensure!(g["input_features"].as_u64() == Some(k as u64)
+        && g["output_features"].as_u64() == Some(n as u64)
+        && g["bits"].as_u64() == Some(bits as u64)
+        && g["sharded_side"].as_u64() == Some(side as u64)
+        && g["codebook"].as_str() == Some("mul1")
+        && g["output_dtype"].as_str() == Some(if f32 { "f32" } else { "bf16" }),
+        "{full}: fused-decode geometry mismatch for {matrix:?}: {g}");
+    ensure!(g["splits"].as_u64() == Some(policy.splits as u64),
+        "{full}: expected splits={}, got {}", policy.splits, g["splits"]);
+    ensure!(g["k_granularity"].as_u64() == Some(policy.k_granularity as u64),
+        "{full}: expected k_granularity={}, got {}", policy.k_granularity, g["k_granularity"]);
+    ensure!(g["pre_rot_thresh"].as_u64() == Some(policy.pre_rot_thresh as u64),
+        "{full}: expected pre_rot_thresh={}, got {}", policy.pre_rot_thresh, g["pre_rot_thresh"]);
+    ensure!(g["par_red_thresh"].as_u64() == Some(policy.par_red_thresh as u64),
+        "{full}: expected par_red_thresh={}, got {}", policy.par_red_thresh, g["par_red_thresh"]);
+    ensure!(g["mma_mode"].as_str() == Some(policy.mma_mode),
+        "{full}: expected mma_mode={}, got {}", policy.mma_mode, g["mma_mode"]);
+    ensure!(g["x_rot_dtype"].as_str() == Some(policy.x_rot_dtype()),
+        "{full}: expected x_rot_dtype={}, got {}", policy.x_rot_dtype(), g["x_rot_dtype"]);
+    ensure!(g["counters_zero_on_create"].as_bool() == Some(true),
+        "{full}: fused decode requires counters_zero_on_create=true, got {}", g["counters_zero_on_create"]);
+    validate_operands(full, &FUSED_DECODE_POINTERS, pointers)?;
+    validate_scalars(full, &FUSED_DECODE_SCALARS, scalar_kinds, scalar_names)?;
+    let need_counters = policy.counter_bytes(n);
+    let manifest_counters = scratch.get("counters").copied()
+        .with_context(|| format!("{full}: fused-decode ABI v16 missing scratch_bytes_at_capacity.counters"))?;
+    ensure!(manifest_counters == need_counters as u64,
+        "{full}: manifest counters ({manifest_counters} B) disagrees with planned {need_counters} B");
+    let manifest_xrot = scratch.get("x_rot").copied()
+        .with_context(|| format!("{full}: fused-decode ABI v16 missing scratch_bytes_at_capacity.x_rot"))?;
+    let planned_xrot = policy.x_rot_bytes(v41_routes::FUSED_DECODE_ROWS, k) as u64;
+    ensure!(manifest_xrot == planned_xrot,
+        "{full}: manifest x_rot ({manifest_xrot} B) differs from planned {planned_xrot} B");
+    let manifest_partial = scratch.get("partial").copied()
+        .with_context(|| format!("{full}: fused-decode ABI v16 missing scratch_bytes_at_capacity.partial"))?;
+    let planned_partial = policy.partial_bytes(v41_routes::FUSED_DECODE_ROWS, n) as u64;
+    ensure!(manifest_partial == planned_partial,
+        "{full}: manifest partial ({manifest_partial} B) differs from planned {planned_partial} B");
+    Ok(need_counters)
+}
+
+fn parse_manifest_entry_abi<'a>(
+    full: &str,
+    entry: &'a serde_json::Value,
+) -> Result<(Vec<&'a str>, Vec<&'a str>, Vec<u8>)> {
+    let pointers = entry["pointers"]
+        .as_array()
+        .with_context(|| format!("{full}: missing or non-array pointers"))?
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            p["name"]
+                .as_str()
+                .with_context(|| format!("{full}: pointer #{i} missing string name"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let scalars_arr = entry["scalars"]
+        .as_array()
+        .with_context(|| format!("{full}: missing or non-array scalars"))?;
+    let mut scalar_names = Vec::with_capacity(scalars_arr.len());
+    let mut scalar_kinds = Vec::with_capacity(scalars_arr.len());
+    for (i, s) in scalars_arr.iter().enumerate() {
+        let name = s["name"]
+            .as_str()
+            .with_context(|| format!("{full}: scalar #{i} missing string name"))?;
+        let kind = match s["type"].as_str() {
+            Some("int32") => b'i',
+            Some("int64") => b'l',
+            Some("float32") => b'f',
+            other => anyhow::bail!("{full}: scalar {name} has unsupported type {other:?}"),
+        };
+        scalar_names.push(name);
+        scalar_kinds.push(kind);
+    }
+    Ok((pointers, scalar_names, scalar_kinds))
+}
+
+fn parse_manifest_scratch(full: &str, entry: &serde_json::Value) -> Result<HashMap<String, u64>> {
+    let map = entry["scratch_bytes_at_capacity"]
+        .as_object()
+        .with_context(|| format!("{full}: missing or non-object scratch_bytes_at_capacity"))?;
+    map.iter()
+        .map(|(k, v)| {
+            let bytes = v.as_u64()
+                .with_context(|| format!("{full}: scratch_bytes_at_capacity.{k} must be an unsigned integer"))?;
+            Ok((k.clone(), bytes))
+        })
+        .collect()
+}
+
+/// Validate every V4.1 dense EXL3 program (`families.dense_trellis_k6.v41_programs`) in a
+/// packaged `PROGRAMS.json` against the engine's own ABI contracts (both `v41_core` Duel C
+/// programs from `testdata/v41_core_abi.json` and `v41_mul1_decode` Duel B fused-decode
+/// programs from `v41_routes::fused_decode_policy`).
+///
+/// Manifests without `v41_programs` (and with no `dense_trellis_k6_v41_*` entries) pass through
+/// cleanly; any present V4.1 entry fails closed on missing entries, unknown stems, mismatched
+/// operand/scalar names or types, or fused-decode ABI/policy/scratch drift.
+pub fn validate_manifest_v41_programs(manifest: &serde_json::Value) -> Result<()> {
+    validate_v41_programs_inner(manifest, None)
+}
+
+/// Like [`validate_manifest_v41_programs`], and additionally verifies every listed program's
+/// linked native [`cuteafd_ffi::programs::ProgramSpec`] (`pointers` and `scalar_kinds`) in
+/// `programs`.
+pub fn validate_loaded_v41_programs(manifest: &serde_json::Value, programs: &Programs<'_>) -> Result<()> {
+    validate_v41_programs_inner(manifest, Some(programs))
+}
+
+fn validate_v41_programs_inner(manifest: &serde_json::Value, loaded: Option<&Programs<'_>>) -> Result<()> {
+    const V41_PROGRAM_PREFIX: &str = "dense_trellis_k6_v41_";
+    let core = &manifest["families"]["dense_trellis_k6"];
+    let stated = cuteafd_ffi::v41_core::only_v41(core)?;
+    if let Some(raw_list) = core.get("v41_programs").and_then(|v| v.as_array()) {
+        if raw_list.len() != stated.len() {
+            let mut seen = BTreeSet::new();
+            for item in raw_list {
+                let stem = item.as_str().context("v41_programs name")?;
+                ensure!(seen.insert(stem), "duplicate v41_programs entry {stem}");
+            }
+        }
+    }
+    if stated.is_empty() {
+        if let Some(entries) = manifest.get("programs").and_then(|v| v.as_array()) {
+            for entry in entries {
+                if let Some(name) = entry["name"].as_str() {
+                    ensure!(
+                        !name.starts_with(V41_PROGRAM_PREFIX),
+                        "{name}: V4.1 dense program present in manifest programs but missing from families.dense_trellis_k6.v41_programs",
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+    let entries = manifest["programs"].as_array().context("manifest programs")?;
+    let mut by_name: BTreeMap<&str, &serde_json::Value> = BTreeMap::new();
+    for entry in entries {
+        let Some(name) = entry["name"].as_str() else { continue };
+        if name.starts_with(V41_PROGRAM_PREFIX) && !stated.contains(name) {
+            anyhow::bail!(
+                "{name}: V4.1 dense program present in manifest programs but missing from families.dense_trellis_k6.v41_programs",
+            );
+        }
+        if stated.contains(name) {
+            ensure!(by_name.insert(name, entry).is_none(), "{name}: duplicate manifest program entry");
+        }
+    }
+    for full in &stated {
+        let stem = full
+            .strip_prefix(cuteafd_ffi::v41_core::PREFIX)
+            .with_context(|| format!("{full}: missing {} prefix", cuteafd_ffi::v41_core::PREFIX))?;
+        let entry = by_name
+            .get(full.as_str())
+            .copied()
+            .with_context(|| format!("{full}: listed in families.dense_trellis_k6.v41_programs but missing from manifest programs"))?;
+        let (pointers, scalar_names, scalar_kinds) = parse_manifest_entry_abi(full, entry)?;
+        if core_abi().contains_key(stem) {
+            validate_v41_core_contract(stem, full, &pointers, &scalar_kinds, Some(&scalar_names))?;
+            if let Some(programs) = loaded {
+                let spec = programs.spec(full)?;
+                let spec_ptrs: Vec<&str> = spec.pointers.iter().map(String::as_str).collect();
+                validate_v41_core_contract(stem, full, &spec_ptrs, &spec.scalar_kinds, None)?;
+            }
+        } else if let Some(matrix) = Matrix::from_fused_decode_program(stem) {
+            let capacity_rows = entry["capacity_rows"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .with_context(|| format!("{full}: missing or invalid capacity_rows"))?;
+            let scratch = parse_manifest_scratch(full, entry)?;
+            validate_fused_decode_contract(
+                matrix,
+                full,
+                &entry["geometry"],
+                capacity_rows,
+                &pointers,
+                &scalar_kinds,
+                Some(&scalar_names),
+                &scratch,
+            )?;
+            if let Some(programs) = loaded {
+                let spec = programs.spec(full)?;
+                let spec_ptrs: Vec<&str> = spec.pointers.iter().map(String::as_str).collect();
+                validate_fused_decode_contract(
+                    matrix,
+                    full,
+                    &spec.geometry,
+                    spec.capacity_rows,
+                    &spec_ptrs,
+                    &spec.scalar_kinds,
+                    None,
+                    &spec.scratch,
+                )?;
+            }
+        } else {
+            anyhow::bail!(
+                "{full}: unknown v41_programs entry `{stem}` (not in V4.1 core ABI table or fused-decode policy)",
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A decode step in launches of at most `widest` rows, over planes of so many bytes a row.
 fn pieces<const N: usize>(rows: usize, widest: usize, planes: [(CuteafdDeviceBuffer, usize); N],
     mut launch: impl FnMut(usize, [CuteafdDeviceBuffer; N]) -> Result<()>) -> Result<()> {
@@ -214,57 +567,19 @@ impl<'a> CoreMatrix<'a> {
         Self::bind(programs, weights.matrix()?, None, shared)
     }
     fn validate_fused_decode_spec(matrix: Matrix, full: &str, spec: &cuteafd_ffi::programs::ProgramSpec, shared: &CoreScratch<'_>) -> Result<()> {
-        let Matrix::Dense { k, n, bits, side, f32 } = matrix else {
-            anyhow::bail!("{full}: fused decode applies only to plain dense matrices");
-        };
-        let policy = matrix.fused_decode_policy().with_context(|| format!("{full}: missing fused-decode policy for {matrix:?}"))?;
-        let g = &spec.geometry;
-        ensure!(g["abi_version"].as_u64() == Some(16),
-            "{full}: expected fused-decode abi_version=16, got {}", g["abi_version"]);
-        ensure!(g["exact_row_cap"].as_u64() == Some(v41_routes::FUSED_DECODE_ROWS as u64),
-            "{full}: expected exact_row_cap={}, got {}", v41_routes::FUSED_DECODE_ROWS, g["exact_row_cap"]);
-        ensure!(g["input_features"].as_u64() == Some(k as u64)
-            && g["output_features"].as_u64() == Some(n as u64)
-            && g["bits"].as_u64() == Some(bits as u64)
-            && g["sharded_side"].as_u64() == Some(side as u64)
-            && g["output_dtype"].as_str() == Some(if f32 { "f32" } else { "bf16" }),
-            "{full}: fused-decode geometry mismatch for {matrix:?}: {g}");
-        ensure!(g["splits"].as_u64() == Some(policy.splits as u64),
-            "{full}: expected splits={}, got {}", policy.splits, g["splits"]);
-        ensure!(g["k_granularity"].as_u64() == Some(policy.k_granularity as u64),
-            "{full}: expected k_granularity={}, got {}", policy.k_granularity, g["k_granularity"]);
-        ensure!(g["pre_rot_thresh"].as_u64() == Some(policy.pre_rot_thresh as u64),
-            "{full}: expected pre_rot_thresh={}, got {}", policy.pre_rot_thresh, g["pre_rot_thresh"]);
-        ensure!(g["mma_mode"].as_str() == Some(policy.mma_mode),
-            "{full}: expected mma_mode={}, got {}", policy.mma_mode, g["mma_mode"]);
-        ensure!(g["x_rot_dtype"].as_str() == Some(policy.x_rot_dtype()),
-            "{full}: expected x_rot_dtype={}, got {}", policy.x_rot_dtype(), g["x_rot_dtype"]);
-        ensure!(g["counters_zero_on_create"].as_bool() == Some(true),
-            "{full}: fused decode requires counters_zero_on_create=true, got {}", g["counters_zero_on_create"]);
-        for required in ["x", "suh", "x_rot", "payload", "svh", "partial", "counters", "output"] {
-            ensure!(spec.pointers.iter().any(|p| p == required),
-                "{full}: fused-decode ABI v16 missing required pointer {required}");
-        }
-        ensure!(spec.scalar_kinds == b"ii",
-            "{full}: fused-decode ABI v16 expects 2 int32 scalars (rows, cta_limit), got {:?}", spec.scalar_kinds);
-        let need_counters = policy.counter_bytes(n);
+        let pointers: Vec<&str> = spec.pointers.iter().map(String::as_str).collect();
+        let need_counters = validate_fused_decode_contract(
+            matrix,
+            full,
+            &spec.geometry,
+            spec.capacity_rows,
+            &pointers,
+            &spec.scalar_kinds,
+            None,
+            &spec.scratch,
+        )?;
         ensure!(shared.fused_decode_counters_bytes >= need_counters,
             "{full}: owner fused-decode counters ({} B) smaller than required {need_counters} B", shared.fused_decode_counters_bytes);
-        let manifest_counters = spec.scratch.get("counters").copied()
-            .with_context(|| format!("{full}: fused-decode ABI v16 missing scratch_bytes_at_capacity.counters"))?;
-        ensure!(manifest_counters == need_counters as u64 && manifest_counters <= shared.fused_decode_counters_bytes as u64,
-            "{full}: manifest counters ({manifest_counters} B) disagrees with planned {need_counters} B / owner {} B",
-            shared.fused_decode_counters_bytes);
-        let manifest_xrot = spec.scratch.get("x_rot").copied()
-            .with_context(|| format!("{full}: fused-decode ABI v16 missing scratch_bytes_at_capacity.x_rot"))?;
-        let planned_xrot = policy.x_rot_bytes(v41_routes::FUSED_DECODE_ROWS, k) as u64;
-        ensure!(manifest_xrot == planned_xrot,
-            "{full}: manifest x_rot ({manifest_xrot} B) differs from planned {planned_xrot} B");
-        let manifest_partial = spec.scratch.get("partial").copied()
-            .with_context(|| format!("{full}: fused-decode ABI v16 missing scratch_bytes_at_capacity.partial"))?;
-        let planned_partial = policy.partial_bytes(v41_routes::FUSED_DECODE_ROWS, n) as u64;
-        ensure!(manifest_partial == planned_partial,
-            "{full}: manifest partial ({manifest_partial} B) differs from planned {planned_partial} B");
         Ok(())
     }
     fn bind(programs: &'a Programs<'a>, matrix: Matrix, exact: Option<(Projection<'a>, ProjectionScratch<'a>)>,
@@ -279,6 +594,9 @@ impl<'a> CoreMatrix<'a> {
             let spec = programs.spec(&full)?;
             if fused_name.as_deref() == Some(name.as_str()) {
                 Self::validate_fused_decode_spec(matrix, &full, spec, shared)?;
+            } else {
+                let ptrs: Vec<&str> = spec.pointers.iter().map(String::as_str).collect();
+                validate_v41_core_contract(&name, &full, &ptrs, &spec.scalar_kinds, None)?;
             }
             let pointers = spec.pointers.clone();
             for pointer in &pointers {
@@ -396,32 +714,26 @@ pub(crate) mod tests {
     use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
     use serde_json::json;
 
-    /// Operands and scalars of every exported program as the SparkInfer kernels declare them, not as this engine thinks they
-    /// are: `test_v41s_abi_tables_are_what_the_engines_tests_run_on` holds the file to SparkInfer's source.
-    fn abi() -> BTreeMap<String, serde_json::Value> {
-        serde_json::from_str(include_str!("testdata/v41_core_abi.json")).unwrap()
-    }
-
     /// The package entries of V4.1's own programs for `matrices`. What the kernels do not export is missing here too.
     pub(crate) fn entries(matrices: &[Matrix], rows: Rows, sms: usize) -> Vec<serde_json::Value> {
-        let programs = matrices.iter().flat_map(|matrix| matrix.programs(rows, sms)).collect::<std::collections::BTreeSet<_>>();
+        let programs = matrices.iter().flat_map(|matrix| matrix.programs(rows, sms)).collect::<BTreeSet<_>>();
         let fused = matrices.iter().filter(|_| rows.decode > 0)
             .filter_map(|&matrix| Some((matrix.fused_decode_launch(v41_routes::FUSED_DECODE_ROWS, sms)?.program, matrix))).collect::<BTreeMap<_, _>>();
-        abi().into_iter().filter(|(name, _)| programs.contains(name)).map(|(name, abi)| {
-            let [pointers, scalars] = ["pointers", "scalars"].map(|kind| abi[kind].as_array().unwrap());
+        core_abi().iter().filter(|(name, _)| programs.contains(*name)).map(|(name, abi)| {
             json!({"name": format!("dense_trellis_k6_{name}"),
-                "pointers": pointers.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
-                "scalars": scalars.iter().map(|name| json!({"name": name, "type": "int32"})).collect::<Vec<_>>()})
+                "pointers": abi.pointers.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+                "scalars": abi.scalars.iter().map(|name| json!({"name": name, "type": "int32"})).collect::<Vec<_>>()})
         }).chain(fused.into_iter().map(|(name, matrix)| {
             let Matrix::Dense { k, n, bits, side, f32 } = matrix else { unreachable!("wo_a has no fused decode program") };
             let policy = v41_routes::fused_decode_policy(k, n, bits, side, f32).expect("fused-decode policy");
             let cap = v41_routes::FUSED_DECODE_ROWS;
-            let pointers = ["x", "suh", "x_rot", "payload", "svh", "partial", "counters", "output"].map(|name| json!({"name": name}));
+            let pointers = FUSED_DECODE_POINTERS.map(|name| json!({"name": name}));
+            let scalars = FUSED_DECODE_SCALARS.map(|name| json!({"name": name, "type": "int32"}));
             json!({
                 "name": format!("dense_trellis_k6_{name}"),
                 "capacity_rows": cap,
                 "pointers": pointers,
-                "scalars": vec![json!({"type": "int32"}); 2],
+                "scalars": scalars,
                 "scratch_bytes_at_capacity": {
                     "x_rot": policy.x_rot_bytes(cap, k),
                     "partial": policy.partial_bytes(cap, n),
@@ -459,15 +771,14 @@ pub(crate) mod tests {
         let matrices = [Matrix::WoA { bits: 5 }, dense(1280, 4096, 6, 1), dense(5120, 1280, 5, 1), dense(5120, 512, 5, 1),
             dense(1280, 32768, 5, 1), dense(8192, 5120, 5, 1), dense(5120, 2304, 5, 1), dense(5120, 1152, 5, 1), dense(2304, 5120, 5, 1),
             dense(1152, 5120, 5, 2), dense(15360, 5120, 4, 1), dense(15360, 5120, 3, 1), dense(5120, 512, 4, 1), dense(5120, 512, 3, 1)];
-        let (abi, both) = (abi(), Rows { prefill: 4096, ..Rows::lane(128, Step::Decode) });
+        let (abi, both) = (core_abi(), Rows { prefill: 4096, ..Rows::lane(128, Step::Decode) });
         let drafts = [3, 4].map(|bits| (Matrix::WoA { bits }, Rows { prefill: 0, ..Rows::lane(128, Step::Decode) }));
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for (matrix, rows) in matrices.map(|matrix| (matrix, both)).into_iter().chain(drafts) {
             for launch in [170, 188].into_iter().flat_map(|sms| matrix.all_launches(rows, sms)) {
                 let program = abi.get(&launch.program).unwrap_or_else(|| panic!("{} is not exported", launch.program));
-                let [pointers, scalars] = ["pointers", "scalars"].map(|kind| program[kind].as_array().unwrap()
-                    .iter().map(|name| name.as_str().unwrap()).collect::<Vec<_>>());
-                assert_eq!(launch.scalars.len(), scalars.len(), "{}", launch.program);
+                let pointers: Vec<&str> = program.pointers.iter().map(String::as_str).collect();
+                assert_eq!(launch.scalars.len(), program.scalars.len(), "{}", launch.program);
                 for pointer in pointers.iter().filter(|pointer| !OPERANDS.contains(pointer)) {
                     assert!(launch.scratch.iter().any(|plane| plane.0 == *pointer), "{}: nothing to pass as {pointer}", launch.program);
                 }
@@ -475,7 +786,18 @@ pub(crate) mod tests {
                 seen.insert(launch.program);
             }
         }
-        assert_eq!(seen.into_iter().collect::<Vec<_>>(), abi.into_keys().collect::<Vec<_>>());
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), abi.keys().cloned().collect::<Vec<_>>());
+        // Verify fused-decode launches match FUSED_DECODE_POINTERS and FUSED_DECODE_SCALARS as well.
+        for matrix in matrices.into_iter().filter(|m| m.fused_decode_policy().is_some()) {
+            let launch = matrix.fused_decode_launch(v41_routes::FUSED_DECODE_ROWS, 188).expect("fused decode launch");
+            assert_eq!(launch.scalars.len(), FUSED_DECODE_SCALARS.len(), "{}", launch.program);
+            for pointer in FUSED_DECODE_POINTERS.iter().filter(|pointer| !OPERANDS.contains(pointer)) {
+                assert!(launch.scratch.iter().any(|plane| plane.0 == *pointer), "{}: nothing to pass as {pointer}", launch.program);
+            }
+            for plane in &launch.scratch {
+                assert!(FUSED_DECODE_POINTERS.contains(&plane.0), "{} takes no {}", launch.program, plane.0);
+            }
+        }
     }
 
     fn weights<'a>(device: Device<'a>, [n, k]: [usize; 2], bits: usize) -> Result<CoreWeights<'a>> {
@@ -888,6 +1210,134 @@ pub(crate) mod tests {
                 .with_context(|| format!("expected fail-closed error for {case}"))?;
             assert!(["v41_mul1_decode", field].iter().all(|part| err.to_string().contains(part)), "{case}: {err:#}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_and_loaded_v41_programs_validation_catches_operand_scalar_and_abi_drift() -> Result<()> {
+        let all_matrices = [
+            Matrix::WoA { bits: 3 }, Matrix::WoA { bits: 4 }, Matrix::WoA { bits: 5 },
+            Matrix::Dense { k: 5120, n: 129280, bits: 6, side: 1, f32: true },
+            Matrix::Dense { k: 5120, n: 64640, bits: 6, side: 1, f32: true },
+            Matrix::Dense { k: 1280, n: 4096, bits: 6, side: 1, f32: false },
+            Matrix::Dense { k: 5120, n: 1280, bits: 5, side: 1, f32: false },
+            Matrix::Dense { k: 5120, n: 512, bits: 5, side: 1, f32: false },
+            Matrix::Dense { k: 1280, n: 32768, bits: 5, side: 1, f32: false },
+            Matrix::Dense { k: 8192, n: 5120, bits: 5, side: 1, f32: false },
+            Matrix::Dense { k: 5120, n: 2304, bits: 5, side: 1, f32: false },
+            Matrix::Dense { k: 5120, n: 1152, bits: 5, side: 1, f32: false },
+            Matrix::Dense { k: 2304, n: 5120, bits: 5, side: 1, f32: false },
+            Matrix::Dense { k: 1152, n: 5120, bits: 5, side: 2, f32: false },
+            Matrix::Dense { k: 15360, n: 5120, bits: 4, side: 1, f32: false },
+            Matrix::Dense { k: 5120, n: 1280, bits: 4, side: 1, f32: false },
+            Matrix::Dense { k: 5120, n: 512, bits: 4, side: 1, f32: false },
+            Matrix::Dense { k: 1280, n: 32768, bits: 4, side: 1, f32: false },
+            Matrix::Dense { k: 8192, n: 5120, bits: 4, side: 1, f32: false },
+            Matrix::Dense { k: 5120, n: 2304, bits: 4, side: 1, f32: false },
+            Matrix::Dense { k: 2304, n: 5120, bits: 4, side: 1, f32: false },
+            Matrix::Dense { k: 15360, n: 5120, bits: 3, side: 1, f32: false },
+            Matrix::Dense { k: 5120, n: 1280, bits: 3, side: 1, f32: false },
+            Matrix::Dense { k: 5120, n: 512, bits: 3, side: 1, f32: false },
+            Matrix::Dense { k: 1280, n: 32768, bits: 3, side: 1, f32: false },
+            Matrix::Dense { k: 8192, n: 5120, bits: 3, side: 1, f32: false },
+            Matrix::Dense { k: 5120, n: 2304, bits: 3, side: 1, f32: false },
+            Matrix::Dense { k: 2304, n: 5120, bits: 3, side: 1, f32: false },
+        ];
+        let mut all_entries = entries(&all_matrices, Rows { prefill: 4096, ..Rows::lane(64, Step::Decode) }, 188);
+        assert_eq!(all_entries.len(), 44, "expected 19 Duel C + 25 Duel B V4.1 entries");
+        let stems: Vec<String> = all_entries.iter()
+            .map(|e| e["name"].as_str().unwrap().strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap().to_owned())
+            .collect();
+        let valid = json!({
+            "families": {"dense_trellis_k6": {"abi_version": 1, "v41_programs": stems}},
+            "programs": all_entries,
+        });
+        validate_manifest_v41_programs(&valid)?;
+
+        // Non-V4.1 / Spark manifests without v41_programs pass cleanly.
+        validate_manifest_v41_programs(&json!({
+            "families": {"ergo_exl3": {}, "qwen4moe": {}},
+            "programs": [{"name": "ergo_exl3_grouped_4096", "geometry": {}}],
+        }))?;
+
+        fn find_entry<'a>(manifest: &'a mut serde_json::Value, full: &str) -> &'a mut serde_json::Value {
+            manifest["programs"].as_array_mut().unwrap().iter_mut()
+                .find(|p| p["name"].as_str() == Some(full)).unwrap()
+        }
+
+        // Duel C operand rename: rot -> rot_chunk on v41_wo_a_ingress_bf16 (#913 repro).
+        let mut bad_core_op = valid.clone();
+        let entry = find_entry(&mut bad_core_op, "dense_trellis_k6_v41_wo_a_ingress_bf16");
+        for ptr in entry["pointers"].as_array_mut().unwrap() {
+            if ptr["name"] == "rot" { ptr["name"] = json!("rot_chunk"); }
+        }
+        let err = format!("{:#}", validate_manifest_v41_programs(&bad_core_op).unwrap_err());
+        assert!(err.contains("v41_wo_a_ingress_bf16") && err.contains("rot_chunk") && err.contains("rot"), "{err}");
+
+        // Duel B fused decode operand rename: x_rot -> x_rot_chunk.
+        let fused_full = "dense_trellis_k6_v41_mul1_decode_k5_s1_i5120_o1280_bf16";
+        let mut bad_fused_op = valid.clone();
+        let entry = find_entry(&mut bad_fused_op, fused_full);
+        for ptr in entry["pointers"].as_array_mut().unwrap() {
+            if ptr["name"] == "x_rot" { ptr["name"] = json!("x_rot_chunk"); }
+        }
+        let err = format!("{:#}", validate_manifest_v41_programs(&bad_fused_op).unwrap_err());
+        assert!(err.contains(fused_full) && err.contains("x_rot_chunk") && err.contains("x_rot"), "{err}");
+
+        // Duel C scalar rename: cur_rows -> chunk_rows on v41_wo_a_ingress_bf16.
+        let mut bad_core_scalar = valid.clone();
+        let entry = find_entry(&mut bad_core_scalar, "dense_trellis_k6_v41_wo_a_ingress_bf16");
+        for s in entry["scalars"].as_array_mut().unwrap() {
+            if s["name"] == "cur_rows" { s["name"] = json!("chunk_rows"); }
+        }
+        let err = format!("{:#}", validate_manifest_v41_programs(&bad_core_scalar).unwrap_err());
+        assert!(err.contains("v41_wo_a_ingress_bf16") && err.contains("chunk_rows") && err.contains("cur_rows"), "{err}");
+
+        // Duel B scalar rename: cta_limit -> max_ctas.
+        let mut bad_fused_scalar = valid.clone();
+        let entry = find_entry(&mut bad_fused_scalar, fused_full);
+        for s in entry["scalars"].as_array_mut().unwrap() {
+            if s["name"] == "cta_limit" { s["name"] = json!("max_ctas"); }
+        }
+        let err = format!("{:#}", validate_manifest_v41_programs(&bad_fused_scalar).unwrap_err());
+        assert!(err.contains(fused_full) && err.contains("max_ctas") && err.contains("cta_limit"), "{err}");
+
+        // Non-int32 scalar type fails closed.
+        let mut bad_scalar_type = valid.clone();
+        find_entry(&mut bad_scalar_type, "dense_trellis_k6_v41_wo_a_ingress_bf16")["scalars"][0]["type"] = json!("int64");
+        let err = format!("{:#}", validate_manifest_v41_programs(&bad_scalar_type).unwrap_err());
+        assert!(err.contains("v41_wo_a_ingress_bf16") && err.contains("m_off") && err.contains("int64"), "{err}");
+
+        // Swapped operand order fails closed.
+        let mut swapped_op = valid.clone();
+        let ptrs = find_entry(&mut swapped_op, "dense_trellis_k6_v41_h128_ingress_bf16")["pointers"].as_array_mut().unwrap();
+        ptrs.swap(1, 2);
+        let err = format!("{:#}", validate_manifest_v41_programs(&swapped_op).unwrap_err());
+        assert!(err.contains("v41_h128_ingress_bf16") && err.contains("suh") && err.contains("rot"), "{err}");
+
+        // Unknown v41_programs stem fails closed.
+        let mut unknown_stem = valid.clone();
+        unknown_stem["families"]["dense_trellis_k6"]["v41_programs"].as_array_mut().unwrap().push(json!("v41_nonexistent"));
+        unknown_stem["programs"].as_array_mut().unwrap().push(json!({
+            "name": "dense_trellis_k6_v41_nonexistent", "pointers": [], "scalars": [],
+        }));
+        let err = format!("{:#}", validate_manifest_v41_programs(&unknown_stem).unwrap_err());
+        assert!(err.contains("v41_nonexistent") && err.contains("unknown v41_programs"), "{err}");
+
+        // Loaded DSO validation passes on matching table and fails closed when DSO scalar ABI drifts.
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.register_programs(&library, valid["programs"].as_array().unwrap())?;
+        let programs = library.programs()?.with_manifest_value_for_sms(valid.clone(), 188)?;
+        validate_loaded_v41_programs(&valid, &programs)?;
+
+        // Mutate the registered DSO's scalar signature (int64 instead of int32) while keeping manifest valid.
+        all_entries.iter_mut()
+            .find(|e| e["name"] == "dense_trellis_k6_v41_wo_a_ingress_bf16").unwrap()["scalars"][0]["type"] = json!("int64");
+        fixture.register_programs(&library, &all_entries)?;
+        let stale_programs = library.programs()?.with_manifest_value_for_sms(valid.clone(), 188)?;
+        let err = format!("{:#}", validate_loaded_v41_programs(&valid, &stale_programs).unwrap_err());
+        assert!(err.contains("v41_wo_a_ingress_bf16") && err.contains("int32 scalars"), "{err}");
         Ok(())
     }
 }

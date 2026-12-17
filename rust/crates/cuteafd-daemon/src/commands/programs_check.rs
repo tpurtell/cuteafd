@@ -41,6 +41,9 @@ pub(crate) fn run(args: ProgramsCheckArgs) -> Result<()> {
                 .context("EXLR8 requires explicit checkpoint family scope")?,
                 |name| Ok(programs.spec_for_sms(name, sms)?.clone()))?;
         }
+        cuteafd_family_deepseek_v41::families::deepseek_v41::v41_core_matrix::validate_loaded_v41_programs(
+            &manifest, &programs,
+        )?;
     }
     let programs = library.programs()?.with_manifest_for_sms(&args.manifest, CARD_SM_COUNTS[0])?;
     let names: BTreeSet<&str> = programs.names().collect();
@@ -119,12 +122,14 @@ fn expert_programs<'a>(names: impl Iterator<Item = &'a str>) -> BTreeSet<&'a str
     names.filter(|n| n.starts_with("exlr8_") && !n.starts_with("exlr8_dense_")).collect()
 }
 
-/// Validate every coordinator family's packed-program inventory and Kimi
-/// decode-bucket manifest contract present in a packaged `PROGRAMS.json`.
+/// Validate every coordinator family's packed-program inventory, Kimi
+/// decode-bucket manifest contract, and DeepSeek V4.1 `v41_programs` ABI
+/// contract present in a packaged `PROGRAMS.json`.
 /// Families absent from a single-family WIP or Spark manifest are skipped;
 /// any present family fails closed on unclassified or missing packed-path
 /// programs (e.g., cross-family `dense_trellis_k6` union mismatches caught
-/// on `v9.0.0-rc1`) or missing/malformed K4/K6/K8 `decode_route_thresholds`.
+/// on `v9.0.0-rc1`), missing/malformed K4/K6/K8 `decode_route_thresholds`,
+/// or V4.1 `v41_programs` operand/scalar/ABI mismatches (`#913`).
 pub(crate) fn validate_packed_inventories(manifest: &serde_json::Value) -> Result<()> {
     cuteafd_family_kimi_k3::families::kimi_k3::device::validate_manifest_packing_inventory(manifest)?;
     cuteafd_family_kimi_k3::families::kimi_k3::context::validate_manifest_decode_buckets(manifest)?;
@@ -133,6 +138,7 @@ pub(crate) fn validate_packed_inventories(manifest: &serde_json::Value) -> Resul
     cuteafd_family_qwen4::families::qwen4::validate_manifest_packing_inventory(manifest)?;
     cuteafd_family_deepseek_v4::families::deepseek_v4::engine::validate_manifest_packing_inventory(manifest)?;
     cuteafd_family_qwen3_5::families::qwen3_5::engine::DenseEngine::validate_manifest_packing_inventory(manifest)?;
+    cuteafd_family_deepseek_v41::families::deepseek_v41::v41_core_matrix::validate_manifest_v41_programs(manifest)?;
     Ok(())
 }
 
@@ -306,9 +312,34 @@ mod tests {
         assert!(validate_packed_inventories(&dropped_v4).is_err());
 
         // Injecting all 25 exact SM120 V4.1 fused-decode programs listed in
-        // families.dense_trellis_k6.v41_programs passes Kimi packing_inventory AND
-        // DecodeBuckets::from_manifest_rows cleanly; dropping an entry from
-        // v41_programs while leaving it in programs fails closed.
+        // families.dense_trellis_k6.v41_programs passes Kimi packing_inventory,
+        // DecodeBuckets::from_manifest_rows, AND V4.1 ABI validation cleanly; dropping
+        // an entry from v41_programs while leaving it in programs fails closed.
+        let mut with_fused_decode = union.clone();
+        with_fused_decode["programs"].as_array_mut().unwrap().retain(|entry| {
+            !entry["name"].as_str().unwrap_or("").starts_with("dense_trellis_k6_v41_")
+        });
+        let (v41_stems, fused_entries) = build_v41_fused_decode_entries();
+        assert_eq!(v41_stems.len(), 25);
+        with_fused_decode["programs"].as_array_mut().unwrap().extend(fused_entries);
+        with_fused_decode["families"]["dense_trellis_k6"]["v41_programs"] = serde_json::json!(v41_stems);
+        validate_packed_inventories(&with_fused_decode)?;
+
+        let mut unlisted_fused_decode = with_fused_decode.clone();
+        unlisted_fused_decode["families"]["dense_trellis_k6"]["v41_programs"].as_array_mut().unwrap().remove(0);
+        assert!(
+            validate_packed_inventories(&unlisted_fused_decode).is_err(),
+            "unlisted fused-decode program must fail Kimi packed inventory validation"
+        );
+        Ok(())
+    }
+
+    fn build_v41_fused_decode_entries() -> (Vec<String>, Vec<serde_json::Value>) {
+        use cuteafd_family_deepseek_v41::families::deepseek_v41::v41_core_matrix::{
+            FUSED_DECODE_POINTERS, FUSED_DECODE_SCALARS,
+        };
+        use cuteafd_loader_deepseek::serving_capacity::v41_routes::{self, Matrix};
+
         let fused_decode_shapes: &[(usize, usize, usize, usize, bool)] = &[
             (5120, 129280, 6, 1, true), (5120, 64640, 6, 1, true), (1280, 4096, 6, 1, false),
             (5120, 1280, 5, 1, false), (5120, 512, 5, 1, false), (1280, 32768, 5, 1, false),
@@ -321,38 +352,171 @@ mod tests {
             (1280, 32768, 3, 1, false), (8192, 5120, 3, 1, false), (5120, 2304, 3, 1, false),
             (2304, 5120, 3, 1, false),
         ];
-        let mut with_fused_decode = union.clone();
-        with_fused_decode["programs"].as_array_mut().unwrap().retain(|entry| {
-            !entry["name"].as_str().unwrap_or("").starts_with("dense_trellis_k6_v41_")
-        });
-        let mut v41_stems = Vec::new();
+        let cap = v41_routes::FUSED_DECODE_ROWS;
+        let mut stems = Vec::with_capacity(fused_decode_shapes.len());
+        let mut entries = Vec::with_capacity(fused_decode_shapes.len());
         for &(k, n, bits, side, f32_out) in fused_decode_shapes {
-            let dtype = if f32_out { "f32" } else { "bf16" };
-            let stem = format!("v41_mul1_decode_k{bits}_s{side}_i{k}_o{n}_{dtype}");
-            v41_stems.push(stem.clone());
-            with_fused_decode["programs"].as_array_mut().unwrap().push(serde_json::json!({
+            let m = Matrix::Dense { k, n, bits, side, f32: f32_out };
+            let policy = m.fused_decode_policy().expect("fused decode policy");
+            let stem = m.fused_decode_program().expect("fused decode program");
+            stems.push(stem.clone());
+            entries.push(serde_json::json!({
                 "name": format!("dense_trellis_k6_{stem}"),
-                "capacity_rows": 64,
+                "capacity_rows": cap,
+                "pointers": FUSED_DECODE_POINTERS.map(|name| serde_json::json!({"name": name})),
+                "scalars": FUSED_DECODE_SCALARS.map(|name| serde_json::json!({"name": name, "type": "int32"})),
+                "scratch_bytes_at_capacity": {
+                    "x_rot": policy.x_rot_bytes(cap, k),
+                    "partial": policy.partial_bytes(cap, n),
+                    "counters": policy.counter_bytes(n),
+                },
                 "geometry": {
                     "abi_version": 16,
+                    "v41_mul1_fused": true,
+                    "input_features": k,
+                    "output_features": n,
                     "bits": bits,
                     "codebook": "mul1",
-                    "exact_row_cap": 64,
+                    "sharded_side": side,
+                    "output_dtype": if f32_out { "f32" } else { "bf16" },
+                    "max_rows": cap,
+                    "exact_row_cap": cap,
                     "decode_route_thresholds": [],
+                    "splits": policy.splits,
+                    "k_granularity": policy.k_granularity,
+                    "pre_rot_thresh": policy.pre_rot_thresh,
+                    "par_red_thresh": policy.par_red_thresh,
+                    "mma_mode": policy.mma_mode,
+                    "x_rot_dtype": policy.x_rot_dtype(),
                     "counters_zero_on_create": true,
+                    "neighbour_fusion": null,
                 },
             }));
         }
-        assert_eq!(v41_stems.len(), 25);
-        with_fused_decode["families"]["dense_trellis_k6"]["v41_programs"] = serde_json::json!(v41_stems);
-        validate_packed_inventories(&with_fused_decode)?;
+        (stems, entries)
+    }
 
-        let mut unlisted_fused_decode = with_fused_decode.clone();
-        unlisted_fused_decode["families"]["dense_trellis_k6"]["v41_programs"].as_array_mut().unwrap().remove(0);
+    fn build_full_v41_manifest() -> Result<serde_json::Value> {
+        let abi: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../cuteafd-family-deepseek-v41/src/families/deepseek_v41/testdata/v41_core_abi.json"
+        ))?;
+        let mut stems = Vec::new();
+        let mut programs = Vec::new();
+        for (stem, spec) in abi {
+            let pointers = spec["pointers"].as_array().context("abi pointers")?;
+            let scalars = spec["scalars"].as_array().context("abi scalars")?;
+            stems.push(stem.clone());
+            programs.push(serde_json::json!({
+                "name": format!("dense_trellis_k6_{stem}"),
+                "pointers": pointers.iter().map(|p| serde_json::json!({"name": p})).collect::<Vec<_>>(),
+                "scalars": scalars.iter().map(|s| serde_json::json!({"name": s, "type": "int32"})).collect::<Vec<_>>(),
+                "geometry": {},
+            }));
+        }
+        let (fused_stems, fused_entries) = build_v41_fused_decode_entries();
+        stems.extend(fused_stems);
+        programs.extend(fused_entries);
+        assert_eq!(stems.len(), 44);
+        Ok(serde_json::json!({
+            "families": {
+                "dense_trellis_k6": {
+                    "abi_version": 1,
+                    "v41_programs": stems,
+                }
+            },
+            "programs": programs,
+        }))
+    }
+
+    #[test]
+    fn v41_programs_abi_check_validates_operands_scalars_and_skips_non_v41_manifests() -> Result<()> {
+        let valid = build_full_v41_manifest()?;
+        validate_packed_inventories(&valid)?;
+
+        fn find_program<'a>(manifest: &'a mut serde_json::Value, full: &str) -> &'a mut serde_json::Value {
+            manifest["programs"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|p| p["name"].as_str() == Some(full))
+                .unwrap()
+        }
+
+        // Duel C operand rename (`rot` -> `rot_chunk` on `v41_wo_a_ingress_bf16`, exact #913 repro).
+        let mut bad_duel_c_operand = valid.clone();
+        let entry = find_program(&mut bad_duel_c_operand, "dense_trellis_k6_v41_wo_a_ingress_bf16");
+        for ptr in entry["pointers"].as_array_mut().unwrap() {
+            if ptr["name"] == "rot" {
+                ptr["name"] = serde_json::json!("rot_chunk");
+            }
+        }
+        let err = format!("{:#}", validate_packed_inventories(&bad_duel_c_operand).unwrap_err());
         assert!(
-            validate_packed_inventories(&unlisted_fused_decode).is_err(),
-            "unlisted fused-decode program must fail Kimi packed inventory validation"
+            err.contains("v41_wo_a_ingress_bf16") && err.contains("rot_chunk") && err.contains("rot"),
+            "Duel C operand rename must name program and mismatched operand, got: {err}"
         );
+
+        // Duel B fused-decode operand rename (`x_rot` -> `x_rot_chunk`).
+        let fused_full = "dense_trellis_k6_v41_mul1_decode_k5_s1_i5120_o1280_bf16";
+        let mut bad_duel_b_operand = valid.clone();
+        let entry = find_program(&mut bad_duel_b_operand, fused_full);
+        for ptr in entry["pointers"].as_array_mut().unwrap() {
+            if ptr["name"] == "x_rot" {
+                ptr["name"] = serde_json::json!("x_rot_chunk");
+            }
+        }
+        let err = format!("{:#}", validate_packed_inventories(&bad_duel_b_operand).unwrap_err());
+        assert!(
+            err.contains(fused_full) && err.contains("x_rot_chunk") && err.contains("x_rot"),
+            "Duel B operand rename must name program and mismatched operand, got: {err}"
+        );
+
+        // Duel C scalar rename (`cur_rows` -> `chunk_rows` on `v41_wo_a_ingress_bf16`).
+        let mut bad_duel_c_scalar = valid.clone();
+        let entry = find_program(&mut bad_duel_c_scalar, "dense_trellis_k6_v41_wo_a_ingress_bf16");
+        for scalar in entry["scalars"].as_array_mut().unwrap() {
+            if scalar["name"] == "cur_rows" {
+                scalar["name"] = serde_json::json!("chunk_rows");
+            }
+        }
+        let err = format!("{:#}", validate_packed_inventories(&bad_duel_c_scalar).unwrap_err());
+        assert!(
+            err.contains("v41_wo_a_ingress_bf16") && err.contains("chunk_rows") && err.contains("cur_rows"),
+            "Duel C scalar rename must name program and mismatched scalar, got: {err}"
+        );
+
+        // Duel B scalar rename (`cta_limit` -> `max_ctas`).
+        let mut bad_duel_b_scalar = valid.clone();
+        let entry = find_program(&mut bad_duel_b_scalar, fused_full);
+        for scalar in entry["scalars"].as_array_mut().unwrap() {
+            if scalar["name"] == "cta_limit" {
+                scalar["name"] = serde_json::json!("max_ctas");
+            }
+        }
+        let err = format!("{:#}", validate_packed_inventories(&bad_duel_b_scalar).unwrap_err());
+        assert!(
+            err.contains(fused_full) && err.contains("max_ctas") && err.contains("cta_limit"),
+            "Duel B scalar rename must name program and mismatched scalar, got: {err}"
+        );
+
+        // Duel B ABI version mismatch fails closed.
+        let mut bad_abi = valid.clone();
+        find_program(&mut bad_abi, fused_full)["geometry"]["abi_version"] = serde_json::json!(15);
+        let err = format!("{:#}", validate_packed_inventories(&bad_abi).unwrap_err());
+        assert!(
+            err.contains(fused_full) && err.contains("abi_version"),
+            "Duel B abi_version drift must fail closed, got: {err}"
+        );
+
+        // Non-V4.1 / Spark manifest without `v41_programs` passes cleanly.
+        let spark = serde_json::json!({
+            "families": {"ergo_exl3": {}, "qwen4moe": {}},
+            "programs": [
+                {"name": "ergo_exl3_grouped_4096", "geometry": {}},
+                {"name": "qwen4moe_fp8_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "geometry": {}}
+            ]
+        });
+        validate_packed_inventories(&spark)?;
         Ok(())
     }
 

@@ -256,6 +256,28 @@ impl Matrix {
         Some(format!("v41_mul1_decode_k{bits}_s{side}_i{k}_o{n}_{dtype}"))
     }
 
+    /// Parse a fused-decode program stem (`v41_mul1_decode_k{bits}_s{side}_i{k}_o{n}_{dtype}`)
+    /// back into the supported [`Matrix::Dense`] it belongs to, verifying round-trip identity
+    /// against [`fused_decode_policy`].
+    pub fn from_fused_decode_program(stem: &str) -> Option<Self> {
+        let rest = stem.strip_prefix("v41_mul1_decode_k")?;
+        let mut parts = rest.split('_');
+        let bits = parts.next()?.parse::<usize>().ok()?;
+        let side = parts.next()?.strip_prefix('s')?.parse::<usize>().ok()?;
+        let k = parts.next()?.strip_prefix('i')?.parse::<usize>().ok()?;
+        let n = parts.next()?.strip_prefix('o')?.parse::<usize>().ok()?;
+        let f32 = match parts.next()? {
+            "f32" => true,
+            "bf16" => false,
+            _ => return None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        let matrix = Self::Dense { k, n, bits, side, f32 };
+        (matrix.fused_decode_program().as_deref() == Some(stem)).then_some(matrix)
+    }
+
     /// Dedicated non-aliased `counters` bytes fused decode needs for this matrix (`0` when fused decode is inactive).
     pub const fn fused_decode_counter_bytes(self, rows: Rows) -> usize {
         if !uses_fused_decode(rows) {
@@ -575,6 +597,7 @@ mod tests {
             assert_eq!(m.fused_decode_counter_bytes(Rows::lane(2048, Step::Prefill)), 0);
             let cnt = m.fused_decode_counter_bytes(Rows::lane(64, Step::Decode));
             let name = m.fused_decode_program().expect("fused decode program stem");
+            assert_eq!(Matrix::from_fused_decode_program(&name), Some(m), "round-trip parse {name}");
             assert!(!name.contains("_trellis_"), "must stay distinct from Kimi DecodeBuckets filter: {name}");
             assert!(format!("dense_trellis_k6_{name}").len() < 128);
             let x64 = policy.x_rot_bytes(FUSED_DECODE_ROWS, k);
@@ -614,6 +637,15 @@ mod tests {
         }
         assert_eq!(cap64_digest, 0xf480_78cf_cebe_fa7d);
         assert_eq!((lines, digest), (1600, 0x3f06_963c_af96_5035));
+        for bad in [
+            "v41_wo_a_ingress_bf16",
+            "v41_mul1_decode_k05_s1_i5120_o1280_bf16",
+            "v41_mul1_decode_k5_s1_i5120_o1280_f32",
+            "v41_mul1_decode_k5_s1_i5120_o1280_bf16_extra",
+            "v41_mul1_decode_k7_s1_i5120_o1280_bf16",
+        ] {
+            assert_eq!(Matrix::from_fused_decode_program(bad), None, "must reject {bad}");
+        }
         // Full head (`splits=1`, bf16_f32) drops scratch from ~199 MB (190 MiB) to ~640 KiB with 4 B counters;
         // TP2 head (`splits=2`, f16_f16_k128) drops from ~100 MB (95 MiB) to ~32.2 MiB with 129,280 B counters.
         let head = Matrix::Dense { k: 5120, n: 129280, bits: 6, side: 1, f32: true };
