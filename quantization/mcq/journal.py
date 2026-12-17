@@ -832,13 +832,20 @@ class Journal:
         return "alert" if limit is not None and idle >= limit else None
 
 
+# Exit statuses of a process the watchdog ends.
+STALLED, BATCH_OVERDUE = 75, 76
+
+
 class Watchdog:
     """Polls ``Journal.stall``: alerts once per stall, then asks the run to stop cleanly. A run that waits for a hung kernel
-    cannot: ``grace`` seconds later ``on_hung`` ends the process. The sealed layers are safe and a restart goes on after them."""
+    cannot: ``grace`` seconds later ``on_hung`` ends the process with ``STALLED``. A batch that ``overdue`` returns is such a
+    kernel: after ``on_overdue`` the process ends at once, with ``BATCH_OVERDUE``. The sealed layers are safe and a restart goes
+    on after them."""
 
-    def __init__(self, journal, on_alert, on_stop, *, interval=30.0, grace=60.0, on_hung=lambda: os._exit(75)):
+    def __init__(self, journal, on_alert, on_stop, *, interval=10.0, grace=60.0, on_hung=os._exit, overdue=dict,
+                 on_overdue=lambda progress, late: None):
         self._journal, self._on_alert, self._on_stop = journal, on_alert, on_stop
-        self._grace, self._on_hung = grace, on_hung
+        self._grace, self._on_hung, self._overdue, self._on_overdue = grace, on_hung, overdue, on_overdue
         self._interval, self._done = interval, threading.Event()
         self._thread = threading.Thread(target=self._run, name="mcq-watchdog", daemon=True)
         self._thread.start()
@@ -846,11 +853,18 @@ class Watchdog:
     def _run(self):
         alerted = None
         while not self._done.wait(self._interval):
+            late = self._overdue()
+            if late:
+                try:
+                    self._on_overdue(dict(self._journal._progress), late)
+                finally:
+                    self._on_hung(BATCH_OVERDUE)
+                return
             state = self._journal.stall()
             if state == "stop":
                 self._on_stop(dict(self._journal._progress))
                 if not self._done.wait(self._grace):
-                    self._on_hung()
+                    self._on_hung(STALLED)
                 return
             if state == "alert" and alerted != self._journal._beat:
                 alerted = self._journal._beat

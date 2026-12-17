@@ -66,7 +66,7 @@ A brief does not restate these. Each is enforced by code and by the MCQ test sui
 | Recovery | Sealed-layer granularity: a crash loses at most the open layer; restart truncates each file to its committed length and replays from the rolling two-boundary activation edge. A changed identity refuses the resume [5] | `journal.py` |
 | Hashing | XXH3 only (edge boundaries, sealed segments). No SHA-256 over weights locally; the MC format's digests cover names and small metadata files | `journal.py`, `writer.py` |
 | File layout | Every file planned before the first byte and appended in place: at most one file per layer per stack, 2 to 5 GB files of whole layers, stacks never mixed [6] | `writer.py`, `file_layout.py` |
-| Progress | `progress.json`, `events.jsonl`, a stall alert and a clean stop after 30 minutes without progress | `journal.py` `Watchdog` |
+| Progress | `progress.json`, `events.jsonl`, a stall alert and a clean stop without progress (5 to 15 minutes, by phase); a batch over four times its usual time per matrix (at least 60 s) ends the process with status 76 | `journal.py` `Watchdog`, `encode.py` `overdue` |
 | Verification | Held-out bars from packed bytes, format and index checks, native bytes against the source, golden decode against the engine's reference, the real loader on every view | `verify.py` |
 | Publishing | Verified, resumable HTTP LFS with a receipt; refuses an unverified package or one that changed after its verification; then the hard-link stage and no-copy SparkNest import. Loader readiness gates serving, not publishing (§0) | `publish.py`, `postpublish_inputs.py`, `mc_postpublish.py` |
 

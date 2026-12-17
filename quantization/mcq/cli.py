@@ -592,24 +592,37 @@ def run(recipe, root, *, device, layers=None, workers=None, witness=False, budge
         return _run(recipe, root, _indexed(device), layers, workers, witness, budgets, hooks, gpu_memory, acquire)
 
 
-def _stop_stalled(journal, progress):
-    """A run without progress: say what every thread was encoding, write all stacks beside the journal, keep the open layer's
-    input (hard links, the last stall only), then stop."""
+def _report_hung(journal, progress, reason, **fields):
+    """A run that goes no further: say what every thread was encoding, write all stacks beside the journal and keep the open
+    layer's input (hard links, the last one only)."""
     from . import encode
     encodes = dict(encode.open_encodes)
-    journal.event("stop", **progress, encodes=encodes)
+    journal.event("stop", **progress, encodes=encodes, **fields)
     with (journal.root / "stalled-stacks.txt").open("a") as file:
-        file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {json.dumps(progress)}\n")
+        file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {json.dumps(dict(progress, **fields))}\n")
         file.flush()
         faulthandler.dump_traceback(file, all_threads=True)
-    print(f"mcq: stopped, no progress in {progress}; encoding: {json.dumps(encodes) if encodes else 'nothing'}; "
+    print(f"mcq: stopped, {reason}; encoding: {json.dumps(encodes) if encodes else 'nothing'}; "
           f"stacks in {journal.root / 'stalled-stacks.txt'}", file=sys.stderr, flush=True)
     try:
         shutil.rmtree(journal.root / "stalled-edge", ignore_errors=True)
         shutil.copytree(journal.root / "edge", journal.root / "stalled-edge", copy_function=os.link)
     except OSError as error:
         print(f"mcq: the open layer's input is not kept: {error}", file=sys.stderr, flush=True)
+
+
+def _stop_stalled(journal, progress):
+    """A run without progress: report it, then stop."""
+    _report_hung(journal, progress, f"no progress in {progress}")
     _thread.interrupt_main()
+
+
+def _stop_overdue(journal, progress, late):
+    """A batch far over its usual time: report it. The watchdog then ends the process, since a hung kernel cannot be stopped."""
+    batches = "; ".join(f"{row['matrices']} matrices at {row['bits']} bits run for {row['seconds']:.0f} s (limit {row['limit']:.0f} s)"
+                        for row in late.values())
+    _report_hung(journal, progress, f"a batch does not end in {progress}: {batches}. Run the same command again: it goes on "
+                                    "after the last sealed layer", overdue=late)
 
 
 def _stored_widths(plan):
@@ -633,7 +646,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import reply_ref
     import torch
-    from . import adapters, calibrate, heldout, journal as journaling, verify as verifying, writer
+    from . import adapters, calibrate, encode, heldout, journal as journaling, verify as verifying, writer
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     scope = _pilot(adapter_class, source, recipe, layers)
@@ -694,7 +707,8 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
             watchdog = journaling.Watchdog(
                 journal, lambda progress: (journal.event("stall", **progress),
                                            print(f"mcq: no progress in {progress}", file=sys.stderr, flush=True)),
-                lambda progress: _stop_stalled(journal, progress))
+                lambda progress: _stop_stalled(journal, progress), overdue=encode.overdue,
+                on_overdue=lambda progress, late: _stop_overdue(journal, progress, late))
             with source.open(read_plan, root / "prefetch", pin=profile.pin) as prefetcher:
                 calibrate.CausalPass(adapter, prefetcher, journal, _outputs(recipe, rows, codecs, sinks),
                                      contract=contract, profile=profile, device=device, workers=workers,

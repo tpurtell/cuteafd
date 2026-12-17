@@ -406,8 +406,8 @@ else:
             return real(self, items, bits, device, names=names)
 
         class Watchdog(journal.Watchdog):
-            def __init__(self, *arguments):
-                super().__init__(*arguments, interval=0.05, grace=0.5, on_hung=lambda: (hung.append("ended"), release.set()))
+            def __init__(self, *arguments, **keywords):
+                super().__init__(*arguments, interval=0.05, grace=0.5, **keywords, on_hung=lambda status: (hung.append(status), release.set()))
         case = Case(tmp_path, "hung", snapshot, widths=MIX, target=3.25)
         with monkeypatch.context() as patch:
             patch.setattr(encode.ForkCodec, "encode_many", encode_many)
@@ -415,7 +415,7 @@ else:
             patch.setattr(journal, "Watchdog", Watchdog)
             with pytest.raises(BaseException):
                 case.run()
-        assert len(hung) == 2 and hung[1] == "ended"
+        assert len(hung) == 2 and hung[1] == journal.STALLED
         place = case.root / "journal"
         (stop,) = [row for row in map(json.loads, (place / "events.jsonl").read_text().splitlines()) if row["event"] == "stop"]
         assert stop["unit"] == "layer-01" and hung[0] in [row["modules"] for row in stop["encodes"].values()]

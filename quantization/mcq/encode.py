@@ -13,11 +13,13 @@ the packed bytes and the summed output do not depend on them.
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 from dataclasses import dataclass
 import functools
 import math
 import queue
+import statistics
 import threading
 import time
 from typing import Any, Protocol
@@ -85,16 +87,40 @@ def always_refits(codebook):
 FITQ_BEAM = 1024
 # Thread name -> what it is encoding now, for the report of a stalled run.
 open_encodes = {}
+# A kernel that never ends blocks its batch for good. A batch may take this many times the usual time per matrix of its width,
+# at least BATCH_SECONDS (a GLM Flash batch of 30 matrices takes about 40 s).
+BATCH_FACTOR, BATCH_SECONDS = 4, 60
+_open_batches = {}           # thread name -> (width, matrices, monotonic start)
+_batch_pace = {}             # width -> seconds per matrix of this process's last batches
 
 
 @contextlib.contextmanager
-def _open_encode(names, bits):
-    thread = threading.current_thread().name
+def _open_encode(names, bits, batch=None):
+    """``batch``: the number of matrices of a batched encode, which ``overdue`` then holds to the usual time."""
+    thread, begun = threading.current_thread().name, time.monotonic()
     open_encodes[thread] = dict(modules=[name for name in names if name is not None], bits=bits, since=time.time())
+    if batch:
+        _open_batches[thread] = bits, batch, begun
     try:
         yield
+        if batch:
+            _batch_pace.setdefault(bits, collections.deque(maxlen=64)).append((time.monotonic() - begun) / batch)
     finally:
         open_encodes.pop(thread, None)
+        _open_batches.pop(thread, None)
+
+
+def overdue():
+    """The open batches over their limit: thread name -> width, matrices, seconds so far and the limit. The median keeps a slow
+    first batch, which also loads the kernels, from raising the limit for good. The first batch of a width has none."""
+    late = {}
+    for thread, (bits, matrices, begun) in dict(_open_batches).items():
+        pace, seconds = _batch_pace.get(bits), time.monotonic() - begun
+        if pace:
+            limit = max(BATCH_SECONDS, BATCH_FACTOR * matrices * statistics.median_high(list(pace)))
+            if seconds > limit:
+                late[thread] = dict(bits=bits, matrices=matrices, seconds=round(seconds, 1), limit=round(limit, 1))
+    return late
 
 
 class ForkCodec:
@@ -170,7 +196,7 @@ class ForkCodec:
                   for index, (weight, _) in enumerate(items)}
         if len(widths) > 1:
             raise ValueError(f"one batched encode takes one rotation, not {sorted(widths)}")
-        with _open_encode(names or [], bits):
+        with _open_encode(names or [], bits, batch=len(items)):
             results = fork.fork_module("utils.glm5_core").quantize_projections(
                 items, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name,
                 rotation=next(iter(widths), None), max_batch=EXPERT_BATCH, **self.options)

@@ -6,6 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 
 import pytest
 import torch
@@ -223,18 +225,18 @@ def test_stall_is_phase_aware_and_the_watchdog_alerts_then_stops(tmp_path):
     states = iter(["alert", "alert", "stop"])
     journal.stall = lambda now=None: next(states)
     watchdog = j.Watchdog(journal, lambda p: calls.append("alert"), lambda p: calls.append("stop"), interval=0.01, grace=60,
-                          on_hung=lambda: calls.append("hung"))
+                          on_hung=calls.append)
     watchdog.close()                        # a run that does stop is not ended a second time
     watchdog._thread.join(5)
-    assert "hung" not in calls
+    assert j.STALLED not in calls
 
     calls.clear()
     states = iter(["alert", "alert", "stop"])
     watchdog = j.Watchdog(journal, lambda p: calls.append("alert"), lambda p: calls.append("stop"), interval=0.01, grace=0.01,
-                          on_hung=lambda: calls.append("hung"))
+                          on_hung=calls.append)
     watchdog._thread.join(5)
     watchdog.close()
-    assert calls == ["alert", "stop", "hung"]
+    assert calls == ["alert", "stop", j.STALLED]
 
 
 def test_a_run_that_waits_for_a_hung_kernel_ends():
@@ -250,6 +252,63 @@ def test_a_run_that_waits_for_a_hung_kernel_ends():
         lock = threading.Lock(); lock.acquire(); lock.acquire()
     """)], timeout=120)
     assert child.returncode == 75
+
+
+BATCHES = """
+import json, sys, threading, time
+sys.path.insert(0, {tool!r})
+from pathlib import Path
+from mcq import cli, encode, journal
+encode.BATCH_SECONDS = 1
+root = Path({root!r}); (root / "edge").mkdir(parents=True)
+class Journal:
+    _progress, _beat = dict(phase="experts", unit="layer-07", groups_done=3), 0
+    def stall(self): return None
+    def event(self, kind, **fields): (root / "event.json").write_text(json.dumps(dict(fields, event=kind)))
+book = Journal(); book.root = root
+def batch(matrices, work):
+    with encode._open_encode([f"expert.{{n}}" for n in range(matrices)], 3.5, batch=matrices): work()
+for _ in range(3): batch(2, lambda: time.sleep(.2))                             # 0.1 s per matrix
+dog = journal.Watchdog(book, None, None, interval=.05, overdue=encode.overdue, on_overdue=lambda p, late: cli._stop_overdue(book, p, late))
+forever = threading.Lock(); forever.acquire()
+{what}
+dog.close(); print("finished")
+"""
+
+
+def batches(tmp_path, what):
+    tool = str(Path(__file__).resolve().parents[1])
+    return subprocess.run([sys.executable, "-c", BATCHES.format(tool=tool, root=str(tmp_path / "journal"), what=what)], timeout=120,
+                          capture_output=True, text=True)
+
+
+def test_a_batch_that_never_ends_ends_the_process(tmp_path):
+    """The batch hangs on a thread of its own and the main thread waits for it, as in a run."""
+    begun = time.monotonic()
+    child = batches(tmp_path, "thread = threading.Thread(target=batch, args=(2, forever.acquire)); thread.start(); thread.join()")
+    assert child.returncode == j.BATCH_OVERDUE == 76 and "finished" not in child.stdout, child
+    assert time.monotonic() - begun < 60
+    assert "a batch does not end in" in child.stderr and "2 matrices at 3.5 bits run for" in child.stderr, child.stderr
+    assert "limit 1 s" in child.stderr and "Run the same command again" in child.stderr
+    event = json.loads((tmp_path / "journal/event.json").read_text())
+    assert event["event"] == "stop" and event["unit"] == "layer-07"
+    assert [(row["bits"], row["matrices"]) for row in event["overdue"].values()] == [(3.5, 2)]
+    assert "forever.acquire" in child.stderr or "in batch" in (tmp_path / "journal/stalled-stacks.txt").read_text()
+
+
+def test_a_slow_batch_that_ends_does_not_end_the_process(tmp_path):
+    """Three times the usual time per matrix, and longer than the shortest limit: 8 matrices may take 3.2 s. The first batch of
+    another width has no limit yet."""
+    child = batches(tmp_path, "batch(8, lambda: time.sleep(2.4)); exec('with encode._open_encode([], 3, batch=1): time.sleep(1.5)')")
+    assert child.returncode == 0 and "finished" in child.stdout and "mcq: stopped" not in child.stderr, child
+
+
+def test_a_failed_batch_leaves_no_time_behind(monkeypatch):
+    from mcq import encode
+    monkeypatch.setattr(encode, "_batch_pace", {})
+    with pytest.raises(RuntimeError, match="broken"), encode._open_encode(["a"], 4, batch=1):
+        raise RuntimeError("broken")
+    assert not encode._batch_pace and not encode._open_batches and not encode.overdue()
 
 
 def test_record_store_aligns_every_tensor_and_streams_in_order(tmp_path):
