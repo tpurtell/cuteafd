@@ -443,7 +443,7 @@ def capture_stage(bank, experts, weights, stage, parts, *, math, contract, buffe
         if not set(parts) <= weights[expert].keys():
             raise ValueError("expert source weights differ from the declared stages")
         rows, gamma, _, identity = bank.selection(expert)
-        accumulator = contract.accumulator(weights[expert][parts[0]].shape[1], device)
+        accumulator = contract.accumulator(weights[expert][parts[0]].shape[1], device, defer_status=True)
         offset = 0
         for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
             count = len(chunk)
