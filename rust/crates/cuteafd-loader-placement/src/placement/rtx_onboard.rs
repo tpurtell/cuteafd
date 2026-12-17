@@ -111,9 +111,10 @@ const INSTALLED_MANIFEST: &str = "/opt/cuteafd/share/PROGRAMS.json";
 
 /// The owners of routed layers with a wide input rotation, RTX or Spark, mix the rows with a program of their kit:
 /// refuse a kit without it when planning, not when an engine loads. [`exl3_layout_package`] asks this for every
-/// package it looks up; a planner that charges Sparks without looking theirs up asks it once itself. A `manifest`
-/// that cannot be read is an error. Without one the installed image's counts, and only that one may be missing:
-/// such an image is left to the callers that read it.
+/// package it looks up; a planner that charges Sparks without looking theirs up, and an engine's admission that
+/// takes its package from beside the native library, ask it once themselves. A `manifest` that cannot be read is an
+/// error. Without one the installed image's counts, and only that one may be missing: such an image is left to the
+/// callers that read it.
 pub fn require_input_mixes(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>) -> Result<()> {
     input_mixes_in(catalog, manifest, std::path::Path::new(INSTALLED_MANIFEST))
 }

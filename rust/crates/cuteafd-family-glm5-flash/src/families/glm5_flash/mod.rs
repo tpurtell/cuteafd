@@ -1931,6 +1931,85 @@ mod prefill_plan_tests {
         Ok(())
     }
 
+    /// Admission on two RTX refuses a kit without the routed experts' input mix by the program's name, before any upload
+    /// (#879), whatever `EXL3_PREFILL` asks for and the package ships; format 1.0 does not ask for the program. A kit
+    /// that lists it is charged for what the launch runs: int8 under `auto` where the package has the programs, else 16 bits.
+    #[test]
+    fn two_rtx_admission_refuses_a_kit_without_the_input_mix() -> Result<()> {
+        use crate::shared::experts::exl3::aot_layout_directory_for;
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
+        cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::GLM5_FLASH).map_err(|g| anyhow::anyhow!("{g:?}"))?;
+        let mix = cuteafd_loader_placement::input_mix_program(4096, 4096);
+        for wide in [false, true] {
+            let mut cfg = testing::glm5_flash_config(2);
+            cfg["quantization_config"] = json!({"quant_method": "exl3", "version": "0.0.43", "bits": 4, "head_bits": 16,
+                "codebook": "fitq", "scope": "glm53_routed_experts_only", "non_routed_dtype_policy": "official_source_native",
+                "serving_reader_qualified": false});
+            if wide { cfg["quantization_config"][FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION); }
+            let mut tensors = cuteafd_loader_glm5_flash::plan::testing::glm5_flash_tensors(&cfg);
+            tensors.retain(|(name, ..)| !name.contains(".mlp.experts."));
+            for expert in 0..288 { for (proj, n, k, rotation) in [("gate_proj", 2048, 4096, 4096), ("up_proj", 2048, 4096, 4096),
+                ("down_proj", 4096, 2048, 128)] {
+                let stem = format!("model.language_model.layers.1.mlp.experts.{expert}.{proj}");
+                for mut tensor in testing::exl3_codebook(&stem, n, k, 4, "fitq") {
+                    if wide && tensor.0.ends_with(".suh") { tensor.2 = vec![k / rotation, rotation]; }
+                    if wide && tensor.0.ends_with(".svh") { tensor.2 = vec![n / 128, 128]; }
+                    tensors.push(tensor);
+                }
+            } }
+            let dir = tempfile::tempdir()?;
+            testing::write_snapshot(dir.path(), &cfg, &tensors, None);
+            let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(
+                dir.path(), cuteafd_loader_glm5_flash::FAMILIES)?;
+            let exl3 = catalog.exl3().unwrap();
+            for a8 in [false, true] {
+                let share = dir.path().join(format!("kit-{a8}"));
+                let (native, kit) = (share.join("libcuteafd.so"), share.join("PROGRAMS.json"));
+                let package = aot_layout_directory_for(&native, exl3.decoder_tiers(), exl3.codebook(), "rtx-tp2");
+                for capacity in placement::inventory::exl3_capacities(4096) { for int8 in [false, true] {
+                    if int8 && (!a8 || capacity <= 128) { continue; }
+                    let export = package.join(format!("m{capacity}{}", if int8 { "-a8" } else { "" }));
+                    std::fs::create_dir_all(&export)?;
+                    let mut value = json!({"codebook": "fitq", "hidden": 4096, "intermediate": 1024, "experts": 288,
+                        "capacity": capacity, "decode_capacity": capacity <= 128, "input_format": "e4m3_k32",
+                        "tile": [64, 128, 64, 128], "trellis_lut": {"bytes": 32}, "buffers": {
+                            "scratch": {"bytes": capacity * if int8 { 4096 } else { 16384 }, "allocation": "scratch",
+                                "dtype": "f32", "zero_on_create": false},
+                            "state": {"bytes": 256, "allocation": "state", "dtype": "i32", "zero_on_create": true}}});
+                    if int8 { value["activations"] = json!("a8"); }
+                    std::fs::write(export.join("v41_exl3.json"), value.to_string())?;
+                } }
+                for listed in [false, true] {
+                    let programs = if listed { vec![json!({"name": mix})] } else { vec![] };
+                    std::fs::write(&kit, json!({"programs": programs}).to_string())?;
+                    let workspace = |mode: &str| -> Result<u64> {
+                        let args = Parse::try_parse_from(["test", "--snapshot", "/checkpoint", "--native-lib", native.to_str().unwrap(),
+                            "--manifest", kit.to_str().unwrap(), "--split-device", "1", "--prefill-rows", "4096",
+                            "--exl3-prefill", mode])?.engine;
+                        super::exl3_tp2_workspace(&args, &catalog, 4096)
+                    };
+                    let label = format!("wide {wide}, a8 {a8}, listed {listed}");
+                    if wide && !listed {
+                        for mode in ["auto", "int8", "exact"] {
+                            let error = format!("{:#}", workspace(mode).unwrap_err());
+                            assert!(error.contains(&mix) && error.contains("does not list"), "{label}, {mode}: {error}");
+                        }
+                        continue;
+                    }
+                    let (auto, exact) = (workspace("auto")?, workspace("exact")?);
+                    if a8 {
+                        assert!(auto < exact, "{label}: {auto} and {exact}");
+                        assert_eq!(auto, workspace("int8")?, "{label}");
+                    } else {
+                        assert_eq!(auto, exact, "{label}");
+                        assert!(format!("{:#}", workspace("int8").unwrap_err()).contains("EXL3_PREFILL"), "{label}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn run_engine_prefill(deployment: &DeploymentSpec<'_>, onboard_arg: Option<&str>) -> Result<EngineArgs> {
         let mut argv = vec![
             "test".to_string(),
@@ -2554,6 +2633,17 @@ fn parse_onboard(text: &str) -> std::result::Result<cuteafd_loader_placement::pl
     text.parse()
 }
 
+/// The workspace one RTX of a TP2 pair needs for the EXL3 routed experts of `catalog`, at the prefill [`rtx_prefill`]
+/// resolves. Both prefills run the input mix of wide inputs, but that lookup reads no kit for `exact`, so the mix is
+/// asked for here: admission refuses a program kit without it before the upload, not the expert binding after it.
+fn exl3_tp2_workspace(args: &EngineArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog, hidden: usize) -> Result<u64> {
+    use crate::shared::experts::{exl3::aot_layout_directory_for, rtx::exl3::Exl3Tp2};
+    cuteafd_loader_placement::placement::rtx_onboard::require_input_mixes(catalog, Some(&args.manifest))?;
+    let exl3 = catalog.exl3().context("EXL3 inventory")?;
+    let package = aot_layout_directory_for(&args.native_lib, exl3.decoder_tiers(), exl3.codebook(), "rtx-tp2");
+    Ok(Exl3Tp2::workspace_bytes_for(&package, hidden, args.expert_rows(), rtx_prefill(args, catalog, 2)?.into())? as u64)
+}
+
 /// Build the shared `GlmfInputs` contract directly from resolved runtime `EngineArgs` and
 /// measured/planned device inventories. Shared by `admit_candidate` and CPU parity tests.
 #[allow(clippy::too_many_arguments)]
@@ -3123,10 +3213,7 @@ impl Opened {
                     for rank in 0..2 { tp2_workspace[rank] = crate::shared::experts::rtx::fp8moe::Fp8MoeTp2::plan(
                         tensors, &package, &[tensors.shape().first_layer], rank, args.expert_rows())?.workspace_bytes as u64; }
                 } else {
-                    let exl3 = catalog.exl3().context("EXL3 inventory")?;
-                    let package = crate::shared::experts::exl3::aot_layout_directory_for(&args.native_lib, exl3.decoder_tiers(), exl3.codebook(), "rtx-tp2");
-                    tp2_workspace = [crate::shared::experts::rtx::exl3::Exl3Tp2::workspace_bytes_for(&package,
-                        self.cfg.hidden, args.expert_rows(), rtx_prefill(args, catalog, 2)?.into())? as u64; 2];
+                    tp2_workspace = [exl3_tp2_workspace(args, catalog, self.cfg.hidden)?; 2];
                 }
             } else { expert_workspace = admission::expert_workspace_for(catalog, Some(&args.manifest), args.expert_rows() as u64, 1,
                 args.fitq_prefill)?; }
