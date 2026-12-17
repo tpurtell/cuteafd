@@ -55,6 +55,12 @@ def test_package_names_put_the_codebook_where_exl3_was(repo, codebook, bits, mc,
     assert naming.repo_id(repo, codebook, bits, mc=mc) == f"{naming.ORGANIZATION}/{name}" == f"wrldsuksgo2mars/{name}"
 
 
+def test_a_mix_names_both_widths_and_the_mean():
+    for widths, mean, tag in (((3, 4), 3.25, "K3-4M3P25"), ((3, 3.5), 3.25, "K3-3P5M3P25"), ((3, 5), 4, "K3-5M4")):
+        name = naming.package_name("zai-org/GLM-5.3-Flash-BF16", "fitq", mean, mc=True, widths=widths)
+        assert name == f"GLM-5.3-Flash-FITQp-{tag}-MC"
+
+
 @pytest.mark.parametrize("mc,name", [(True, "Qwen4-35B-A3B-MUL1-K2-REFIT-MC"), (False, "Qwen4-35B-A3B-MUL1-K2-REFIT")])
 def test_a_refitted_package_says_so_after_its_width(mc, name):
     assert naming.package_name("Qwen/Qwen4-35B-A3B", "mul1", 2, mc=mc, refit=True) == name

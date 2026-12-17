@@ -134,7 +134,7 @@ def layer(name):
 def test_a_mix_is_the_fixed_packages_matrices_byte_for_byte(fixed, mixed):
     _, package = mixed
     got, bits = tensors(package), widths(package)
-    assert package.name.endswith("-FITQp-K3P5-MC") and len(bits) == 480 and set(bits.values()) == {3, 4}
+    assert package.name.endswith("-FITQp-K3-4M3P5-MC") and len(bits) == 480 and set(bits.values()) == {3, 4}
     assert all(sum(width for name, width in bits.items() if layer(name) == index) == 3.5 * 96 for index in range(5))
     assert all(bits[name] == bits[name.replace("gate_proj", "up_proj")] for name in bits)
     source, checked = {width: tensors(path) for width, path in fixed.items()}, 0
@@ -152,7 +152,7 @@ def test_a_target_sets_the_share_of_every_layer(host, snapshot, tmp_path):
     case = Case(tmp_path, "share", snapshot, widths=MIX, target=3.25)
     case.run(layers=2)
     (package,) = case.output.iterdir()
-    assert package.name.endswith("-FITQp-K3P25-MC")
+    assert package.name.endswith("-FITQp-K3-4M3P25-MC")
     for unit in ("layer-00", "layer-01"):
         rows = json.loads((case.root / "journal/metrics" / package.name / f"{unit}.json").read_text())
         bits = [row["bits"] for row in rows if ".mlp.experts." in row["module"]]
@@ -166,8 +166,8 @@ def test_a_recipe_takes_half_unless_it_states_a_target(snapshot, tmp_path):
     def load(text):
         path.write_text(text + "\n" + plain)
         return cli.Recipe.load(path)
-    for text, target, name in (("expert_widths = [3, 4]", 3.5, "K3P5"), ("expert_widths = [3, 3.5]", 3.25, "K3P25"),
-                               ("expert_widths = [3, 5]", 4, "K4"), ("expert_widths = [4, 4.5]\nexpert_target = 4.125", 4.125, "K4P125")):
+    for text, target, name in (("expert_widths = [3, 4]", 3.5, "K3-4M3P5"), ("expert_widths = [3, 3.5]", 3.25, "K3-3P5M3P25"),
+                               ("expert_widths = [3, 5]", 4, "K3-5M4"), ("expert_widths = [4, 4.5]\nexpert_target = 4.125", 4.125, "K4-4P5M4P125")):
         recipe = load(text)
         assert (type(recipe.expert_target), recipe.expert_target) == (type(target), target)
         assert recipe.identity()["expert_target"] == target

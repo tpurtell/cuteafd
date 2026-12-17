@@ -2,8 +2,9 @@
 
 The codebook takes the place of the old ``EXL3`` token: ``<Model>-<CODEBOOK>-K<bits>-MC`` for an MC
 package and ``<Model>-<CODEBOOK>-K<bits>`` for a plain one, for example
-``Qwen4-35B-A3B-MCG-K4-MC``; a non-integer width, or the mean of routed experts at
-two widths, is spelled with ``P`` (``-FITQp-K2P5-MC``, ``-FITQp-K4P125-MC``). The ``fitq``
+``Qwen4-35B-A3B-MCG-K4-MC``; a non-integer width is spelled with ``P``
+(``-FITQp-K2P5-MC``). Routed experts at two widths name both and then their mean:
+``-FITQp-K3-4M3P25-MC`` is 3 and 4 bits with a mean of 3.25. The ``fitq``
 codebook is FITQp, spelled ``FITQp`` (TJ, CuteAFD #797): ``Qwen4-35B-A3B-FITQp-K3-MC``.
 ``<Model>`` is the source repository's name without a ``-BF16`` suffix. A package whose scales were refitted to its
 codes (#780, a pass with ``refit_scales``) adds ``-REFIT`` after the width: ``Qwen4-35B-A3B-MUL1-K2-REFIT-MC``. FITQ
@@ -51,13 +52,15 @@ def width_tag(bits):
     return str(bits) if type(bits) is int else str(bits).replace(".", "p")
 
 
-def package_name(source_repo, codebook, expert_bits, *, mc, refit=False):
+def package_name(source_repo, codebook, expert_bits, *, mc, refit=False, widths=None):
+    """``expert_bits``: the width, or with ``widths`` (the lower, the upper) the mean."""
     if not re.fullmatch(r"[a-z0-9]+", codebook) or not is_mean(expert_bits):
         raise ValueError(f"invalid codebook {codebook!r} or expert width {expert_bits!r}")
     token = _TOKENS.get(codebook, codebook.upper())
-    return (f"{model_name(source_repo)}-{token}-K{width_tag(expert_bits).upper()}"
+    tag = width_tag(expert_bits) if widths is None else "-".join(map(width_tag, widths)) + f"m{width_tag(expert_bits)}"
+    return (f"{model_name(source_repo)}-{token}-K{tag.upper()}"
             + ("-REFIT" if refit else "") + ("-MC" if mc else ""))
 
 
-def repo_id(source_repo, codebook, expert_bits, *, mc, refit=False):
-    return f"{ORGANIZATION}/{package_name(source_repo, codebook, expert_bits, mc=mc, refit=refit)}"
+def repo_id(source_repo, codebook, expert_bits, **options):
+    return f"{ORGANIZATION}/{package_name(source_repo, codebook, expert_bits, **options)}"
