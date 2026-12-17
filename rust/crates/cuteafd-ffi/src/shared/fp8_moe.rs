@@ -11,6 +11,8 @@ pub const FP8_MOE_POINTERS: usize = 11;
 pub const FP8_MOE_ABI: u8 = 7;
 pub const FP8_MOE_MAX_CAPACITIES: usize = 8;
 pub const FP8_MOE_INFO_WORDS: usize = 10 + FP8_MOE_MAX_CAPACITIES + 2;
+/// Capacities up to this one decode (the packager's `DECODE_ROWS`).
+pub const FP8_MOE_DECODE_ROWS: usize = 128;
 pub const FP8_MOE_LIBRARY: &str = "libcuteafd_fp8moe.so";
 
 /// The expert weight format a package reads (ABI word 0).
@@ -276,6 +278,7 @@ type LaunchSegments = unsafe extern "C" fn(*mut c_void, *const *mut c_void, i32,
 type ReplyLayout = unsafe extern "C" fn(u32, u32, u32, u32, *mut u64, u32) -> i32;
 type SegmentInfo = unsafe extern "C" fn(u32, *mut u32, *mut u32, *mut u32) -> i32;
 type Destroy = unsafe extern "C" fn(*mut c_void);
+type DecodeRecipe = unsafe extern "C" fn(u32, *mut *const std::ffi::c_char) -> i32;
 type Scratch = unsafe extern "C" fn(u32, *mut u64) -> i32;
 type SetOptions = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type WeightReadGroup = unsafe extern "C" fn(u32, u32, u32, *mut u32, *mut u32) -> i32;
@@ -447,6 +450,18 @@ pub fn fp8_slot_io_bytes_for_input(hidden: usize, topk: usize, input: usize, cap
         .and_then(|bytes| bytes.checked_mul(capacity)).context("native slot I/O size overflow")
 }
 
+/// Launch takes the first capacity that fits, so a row may run in any decode
+/// capacity: all of them must compute it the same way. A package with a single
+/// one (Ling's fixed m64) has nothing to compare, but must still state it.
+fn check_decode_recipes(capacities: &[usize], mut query: impl FnMut(usize) -> Result<String>) -> Result<()> {
+    let recipes = capacities.iter().filter(|&&capacity| capacity <= FP8_MOE_DECODE_ROWS)
+        .map(|&capacity| Ok((capacity, query(capacity)?))).collect::<Result<Vec<_>>>()?;
+    if recipes.len() > 1 {
+        crate::ExpertReductionPlan::uniform(&recipes, FP8_MOE_DECODE_ROWS).context("FP8 expert package")?;
+    }
+    Ok(())
+}
+
 impl Fp8MoeMetadata {
     /// Read the same geometry and workspace contract used by `load`, before
     /// any CUDA state, weights or workspaces are allocated.
@@ -492,6 +507,17 @@ impl Fp8MoeMetadata {
             ensure!(unsafe { scratch_bytes(capacity as u32, &mut bytes) } == 0,
                 "FP8 expert scratch query failed");
             Ok(bytes)
+        })?;
+        // SAFETY: the query returns one static string of this live library.
+        let decode_recipe = unsafe { library.get::<DecodeRecipe>(b"cuteafd_fp8moe_decode_recipe") }
+            .context("FP8 expert package states no decode recipes; export it again")?;
+        check_decode_recipes(&metadata.info.capacities, |capacity| {
+            let mut recipe = std::ptr::null();
+            // SAFETY: the query writes one pointer; the string lives as long as `library`.
+            ensure!(unsafe { decode_recipe(capacity as u32, &mut recipe) } == 0 && !recipe.is_null(),
+                "FP8 expert package states no decode recipe for m{capacity}");
+            // SAFETY: as above, NUL-terminated by the generated bridge.
+            Ok(unsafe { std::ffi::CStr::from_ptr(recipe) }.to_str()?.to_owned())
         })?;
         // SAFETY: static queries from the trusted library write only supplied scalars.
         let (segment_info, segment_bytes) = unsafe {
@@ -1076,6 +1102,27 @@ mod metadata_tests {
         assert_eq!(metadata.scratch_for(17).unwrap(), 4096 * 1024);
         assert_eq!(metadata.scratch_for(4096).unwrap(), 4096 * 1024);
         assert!(metadata.scratch_for(4097).is_err());
+    }
+
+    #[test]
+    fn every_decode_capacity_must_state_the_recipe_of_m1() {
+        let capacities = [1, 16, 80, 128, 256, 4096];
+        let mut queried = Vec::new();
+        check_decode_recipes(&capacities, |capacity| { queried.push(capacity); Ok("one".into()) }).unwrap();
+        assert_eq!(queried, [1, 16, 80, 128], "wide capacities have no decode recipe");
+        for bad in [16, 80, 128] {
+            let error = format!("{:#}", check_decode_recipes(&capacities, |capacity|
+                Ok(if capacity == bad { "other" } else { "one" }.into())).unwrap_err());
+            assert!(error.contains(&format!("m{bad} computes")), "{error}");
+        }
+        let error = check_decode_recipes(&capacities, |capacity| {
+            ensure!(capacity != 80, "no recipe for m80");
+            Ok("one".into())
+        }).unwrap_err();
+        assert!(error.to_string().contains("m80"));
+        check_decode_recipes(&[64], |_| Ok("fixed".into())).unwrap();
+        assert!(check_decode_recipes(&[64], |_| anyhow::bail!("silent")).is_err());
+        assert!(check_decode_recipes(&[16, 64], |_| Ok("one".into())).is_err(), "no m1");
     }
 
     #[test]

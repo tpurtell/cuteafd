@@ -145,6 +145,16 @@ impl Fixture {
         Ok(())
     }
 
+    /// Make one decode capacity of the stand-in package state another recipe than m1 (0: none).
+    pub fn configure_fp8_odd_recipe(&self, library: &NativeLibrary, capacity: u32) -> Result<()> {
+        // SAFETY: this CPU-only fixture export sets one static scalar.
+        unsafe {
+            let configure: Symbol<unsafe extern "C" fn(u32)> = library.lib.get(b"fixture_configure_fp8_odd_recipe")?;
+            configure(capacity);
+        }
+        Ok(())
+    }
+
     /// Whether the row-addressed program has a compressed-reply producer (MXFP8 has none).
     pub fn configure_fp8_segment_replies(&self, library: &NativeLibrary, enabled: bool) -> Result<()> {
         // SAFETY: this CPU-only fixture export toggles one static flag.

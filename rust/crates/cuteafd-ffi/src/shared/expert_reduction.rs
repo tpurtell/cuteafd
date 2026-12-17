@@ -41,6 +41,20 @@ impl ExpertReductionPlan {
         Ok(Self { decode, decode_rows, stream_capacities: Vec::new() })
     }
 
+    /// [`Self::new`] for a package that launches its first fitting capacity: there a
+    /// decode capacity with another recipe would run, so it is an error, not skipped.
+    pub fn uniform<S: Eq + std::fmt::Debug>(variants: &[(usize, S)], decode_rows: usize) -> anyhow::Result<Self> {
+        use anyhow::{bail, Context};
+        let canonical = &variants.iter().find(|(capacity, _)| *capacity == 1)
+            .context("expert package needs canonical m1 reduction")?.1;
+        if let Some((capacity, recipe)) = variants.iter()
+            .find(|(capacity, recipe)| *capacity <= decode_rows && recipe != canonical) {
+            bail!("decode capacity m{capacity} computes {recipe:?}, m1 computes {canonical:?}; \
+                a row would change its bits with the rows beside it");
+        }
+        Self::new(variants, decode_rows)
+    }
+
     /// One compiled-recipe check for all native families and routed-expert owners.
     pub fn native(
         library: &crate::NativeLibrary,
@@ -69,12 +83,7 @@ impl ExpertReductionPlan {
     }
 
     pub fn native_recipes(variants: &[(usize, crate::V41ExpertReduction)], decode_rows: usize) -> anyhow::Result<Self> {
-        use anyhow::{ensure, Context};
-        let canonical = &variants.iter().find(|(capacity, _)| *capacity == 1)
-            .context("native package needs canonical m1 reduction")?.1;
-        ensure!(variants.iter().all(|(capacity, recipe)| *capacity > decode_rows || recipe == canonical),
-            "native decode capacities must share one slice/fold recipe");
-        let mut plan = Self::new(variants, decode_rows)?;
+        let mut plan = Self::uniform(variants, decode_rows)?;
         plan.stream_capacities = variants.iter().filter_map(|(capacity, recipe)|
             recipe.is_native_stream().then_some((*capacity, *recipe))).collect();
         Ok(plan)
@@ -113,5 +122,25 @@ impl ExpertReductionPlan {
             .find(|&(_, capacity)| capacity >= required)
             .map(|(index, _)| index)
             .context("no expert execution for admitted rows")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExpertReductionPlan;
+
+    #[test]
+    fn one_different_decode_capacity_is_an_error_and_a_wide_one_is_not() {
+        let same = [(1, "a"), (16, "a"), (80, "a"), (128, "a"), (4096, "b")];
+        ExpertReductionPlan::uniform(&same, 128).unwrap();
+        for index in 1..4 {
+            let mut other = same;
+            other[index].1 = "b";
+            let error = ExpertReductionPlan::uniform(&other, 128).unwrap_err().to_string();
+            assert!(error.contains(&format!("m{} computes", other[index].0)), "{error}");
+        }
+        assert!(ExpertReductionPlan::uniform(&same[1..], 128).is_err(), "m1 is missing");
+        // `new` alone skips the middle capacity, which a first-fit package would still launch.
+        assert!(ExpertReductionPlan::new(&[(1, "a"), (16, "b"), (128, "a")], 128).is_ok());
     }
 }

@@ -1587,6 +1587,29 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_package_whose_decode_capacities_compute_differently_does_not_load() -> anyhow::Result<()> {
+        use super::*;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        std::fs::hard_link(fixture.module_path(), fixture.directory().join("libcuteafd_fp8moe.so"))?;
+        let root = tempfile::tempdir()?;
+        let catalog = crate::shared::memory::push_fp8::tests::fixture(root.path(), ExpertFormat::Fp8Block128, false)?;
+        let tensors = catalog.fp8().unwrap();
+        let words = [7 | 1 << 8 | 1 << 16 | 1 << 24, 128, 1024, 64, 2, 1024, 1, 7, 0,
+            4, 1, 16, 128, 256, 0, 0, 0, 0, 1.0f32.to_bits(), 0];
+        fixture.configure_fp8(&library, &words, &[256, 256, 256, 256, 0, 0, 0, 0])?;
+        let load = || Fp8Weights::load(&library, tensors, fixture.directory(), &[], 1, 0, 1, 256).map(drop);
+        load()?;
+        for odd in [1, 16, 128] {
+            fixture.configure_fp8_odd_recipe(&library, odd)?;
+            let error = format!("{:#}", load().err().context("a differing decode capacity must not load")?);
+            assert!(error.contains("decode capacity") && error.contains("m1 computes"), "m{odd}: {error}");
+        }
+        fixture.configure_fp8_odd_recipe(&library, 0)?;
+        load()
+    }
+
     use super::{resident_admission, validate_bf16_package};
     use clap::Parser;
     use cuteafd_ffi::fp8_moe::{Fp8MoeInfo, Fp8MoeWeights};

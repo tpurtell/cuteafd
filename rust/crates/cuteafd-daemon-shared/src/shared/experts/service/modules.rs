@@ -765,19 +765,19 @@ mod tests {
         std::fs::hard_link(post10_fixture.module_path(), post10_dir.join("libcuteafd_fp8moe.so"))?;
 
         // ABI7 | format=1 (Fp8) | activation=6 (SiluFp32Once, limit 0) / activation=2 (SiluPostClampFp32Product, limit 10)
-        // | projection=1 (Bf16) | wire_input=7 (FP8-K32) | capacities=[16, 64]
+        // | projection=1 (Bf16) | wire_input=7 (FP8-K32) | capacities=[1, 16, 64]
         let once0_words = [
             7 | (1 << 8) | (6 << 16) | (1 << 24),
             geometry.hidden, 640, geometry.experts, geometry.topk, geometry.intermediate,
-            2, 7, 0, 2, 16, BRICK as u32, 0, 0, 0, 0, 0, 0, 1.0f32.to_bits(), 0,
+            2, 7, 0, 3, 1, 16, BRICK as u32, 0, 0, 0, 0, 0, 1.0f32.to_bits(), 0,
         ];
         let post10_words = [
             7 | (1 << 8) | (2 << 16) | (1 << 24),
             geometry.hidden, 640, geometry.experts, geometry.topk, geometry.intermediate,
-            2, 7, 10.0f32.to_bits(), 2, 16, BRICK as u32, 0, 0, 0, 0, 0, 0, 1.0f32.to_bits(), 0,
+            2, 7, 10.0f32.to_bits(), 3, 1, 16, BRICK as u32, 0, 0, 0, 0, 0, 1.0f32.to_bits(), 0,
         ];
-        once0_fixture.configure_fp8(&once0_lib, &once0_words, &[ONCE0_SCRATCH_M16, ONCE0_SCRATCH_M64, 0, 0, 0, 0, 0, 0])?;
-        post10_fixture.configure_fp8(&post10_lib, &post10_words, &[POST10_SCRATCH_M16, POST10_SCRATCH_M64, 0, 0, 0, 0, 0, 0])?;
+        once0_fixture.configure_fp8(&once0_lib, &once0_words, &[ONCE0_SCRATCH_M16, ONCE0_SCRATCH_M16, ONCE0_SCRATCH_M64, 0, 0, 0, 0, 0])?;
+        post10_fixture.configure_fp8(&post10_lib, &post10_words, &[POST10_SCRATCH_M16, POST10_SCRATCH_M16, POST10_SCRATCH_M64, 0, 0, 0, 0, 0])?;
 
         // Plan with a small worker capacity (16 < 64): scratch MUST still be sized for the explicit m64 brick!
         let mut config = crate::shared::experts::service::NativeExpertServiceConfig {

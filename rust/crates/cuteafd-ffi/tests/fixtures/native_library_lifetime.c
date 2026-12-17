@@ -387,6 +387,15 @@ int cuteafd_fp8moe_scratch_bytes(uint32_t capacity, uint64_t *bytes) {
     }
     return 1;
 }
+/* Which capacity computes differently (0: none); every other one states the same recipe. */
+static uint32_t fp8_odd_recipe = 0;
+void fixture_configure_fp8_odd_recipe(uint32_t capacity) { fp8_odd_recipe = capacity; }
+int cuteafd_fp8moe_decode_recipe(uint32_t capacity, const char **recipe) {
+    uint64_t ignored;
+    if (capacity > 128 || cuteafd_fp8moe_scratch_bytes(capacity, &ignored)) return 1;
+    *recipe = capacity == fp8_odd_recipe ? "{\"down\":2}" : "{\"down\":1}";
+    return 0;
+}
 int cuteafd_fp8moe_create(void **out) { *out = malloc(1); return *out ? 0 : 1; }
 int cuteafd_fp8moe_launch(void *ctx, uint32_t capacity, void **ptrs, int rows, void *stream) {
     (void)ctx;
