@@ -308,3 +308,27 @@ def supports_v41_mul1_decode(source: Path | None = None) -> bool:
     resolved = _default_source(source)
     abi = resolved / "b12x" / "integration" / "cuteafd" / "v41_mul1_decode.py"
     return abi.is_file() and "def compile_v41_mul1_fused_aot(" in abi.read_text(encoding="utf-8")
+
+
+def supports_routed_mul1_sm120_decode(source: Path | None = None) -> bool:
+    """True when the verified SparkInfer tree supports opt-in SM120 persistent MUL1 routed decode
+    (`W4A16MixedTrellisV41Mul1SM120Decode` across K in {2, 2.5, 3, 4, 5} via `_mul1_routed_decode_override`)."""
+    resolved = _default_source(source)
+    kernels = resolved / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
+    mixed = kernels / "mixed_trellis.py"
+    decode = kernels / "v41_mul1_n128_k64.py"
+    return (
+        supports_routed_mul1(resolved)
+        and mixed.is_file()
+        and decode.is_file()
+        and "_mul1_routed_decode_override" in mixed.read_text(encoding="utf-8")
+        and "SM120_MUL1_DECODE_SUPPORTED_BITS" in decode.read_text(encoding="utf-8")
+    )
+
+
+def require_routed_mul1_sm120_decode(source: Path | None = None, revision: str | None = None) -> None:
+    if not supports_routed_mul1_sm120_decode(source):
+        raise ValueError(
+            "EXL3 SM120 persistent MUL1 routed decode requires a newer SparkInfer pin "
+            f"(current revision {_default_revision(revision)} has no _mul1_routed_decode_override)"
+        )

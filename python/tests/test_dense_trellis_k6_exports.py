@@ -1227,10 +1227,16 @@ def test_v41_mul1_decode_sm120_exports_exact_shapes_and_leaves_sm121_and_other_f
     assert {p[2]["bits"] for p in added} == {3, 4, 5, 6}
     assert {p[2]["sharded_side"] for p in added} == {1, 2}
     assert {p[2]["output_dtype"] for p in added} == {"bf16", "f32"}
-    assert all(p[1] == "v41_mul1_decode" and p[2]["max_rows"] == 64 for p in added)
+    assert all(p[1] == "v41_mul1_decode" and p[2]["max_rows"] == 128 for p in added)
     assert all(p[3]() == ("v41_mul1_fused", p[2]) for p in added)
     assert all("_trellis_" not in p[0] for p in added)
     assert all(len(f"dense_trellis_k6_{p[0]}".encode("utf-8")) < 128 for p in added)
+    # Stage 1 (#912): exporter cap, Rust FUSED_DECODE_ROWS, and SparkInfer cap all agree at 128,
+    # while all 28 exact V4.1 dense exports stay intact through bounded-piece hardware verification.
+    routes_rs = (ROOT / "rust/crates/cuteafd-loader-deepseek/src/serving_capacity/v41_routes.rs").read_text(encoding="utf-8")
+    rust_cap = int(re.search(r"pub const FUSED_DECODE_ROWS:\s*usize\s*=\s*(\d+);", routes_rs).group(1))
+    assert mod_on["V41_MUL1_DECODE_MAX_ROWS"] == rust_cap == 128
+    assert len(mod_on["row_policies"](("v41",))) == 28
     # wo_a_slice shapes use their own grouped wo_a decode program, never plain dense fused decode.
     assert not any((p[2]["input_features"], p[2]["output_features"]) == (4096, 1024) for p in added)
     # Key representative shapes present: F32 heads, side=2 shared_down_tp2, K3/K4 MTP.

@@ -22,13 +22,13 @@ use serde_json::{json, Value};
 use cuteafd_transport::ExpertV2SourceKind;
 use std::collections::BTreeSet;
 
-/// Prefill reserve, unit, slots, decode rows and lanes. The decode rows are the server's ([`server_rows_for_test`]): up to 64
-/// its EXL3 matrices decode with the fused programs, above with the exact ones.
+/// Prefill reserve, unit, slots, decode rows and lanes. The decode rows are the server's ([`server_rows_for_test`]):
+/// every server up to 256 rows decodes with the fused programs in bounded `<=128`-row pieces.
 const SHAPES: [(u32, u32, usize, u32, u8); 6] = [(4096, 4096, 1, 64, 1), (8192, 2752, 2, 64, 2), (8192, 4096, 4, 64, 2),
     (4096, 4096, 1, 8, 1), (8192, 2752, 2, 65, 1), (8192, 2752, 2, 128, 2)];
 
-/// `--decode-rows` of servers on both sides of the fused programs' 64 rows, and one whose widest step is two exact pieces.
-const SERVERS: [u32; 5] = [8, 64, 65, 128, 256];
+/// `--decode-rows` of servers across cap=128 and wide bounded-piece decode (`129`, `255`, `256`).
+const SERVERS: [u32; 7] = [8, 64, 65, 128, 129, 255, 256];
 
 /// The catalog a start opens: without `--dspark` the drafter's modules are dropped.
 fn catalog(home: &std::path::Path, quant: V41Exl3Quant, dspark: bool) -> Result<OfficialV41Catalog> {
@@ -237,16 +237,16 @@ fn requested<T>(label: &'static str, build: impl FnOnce() -> Result<T>) -> Resul
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind { Prefill, Fused, Exact }
 
-fn decodes_of(server: u32) -> Kind { if server <= 64 { Kind::Fused } else { Kind::Exact } }
+fn decodes_of(_server: u32) -> Kind { Kind::Fused }
 
-/// The kinds launched since [`Fixture::record_program_launches`]. `wo_a`'s decode program serves every kind of step, at most
-/// 128 rows at a time.
+/// The kinds launched since [`Fixture::record_program_launches`]. `wo_a`'s decode program and fused dense decode
+/// each run in bounded `<=128`-row pieces.
 fn kinds(fixture: &Fixture, library: &NativeLibrary, entries: &[Value]) -> Result<BTreeSet<Kind>> {
     let mut kinds = BTreeSet::new();
     for launch in fixture.program_launches(library)? {
         let name = entries[launch.index as usize]["name"].as_str().unwrap().strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap();
         let (kind, widest) = if name.starts_with("v41_wo_a_decode_") { (None, 128) }
-            else if name.starts_with("v41_mul1_decode_") { (Some(Kind::Fused), 64) }
+            else if name.starts_with("v41_mul1_decode_") { (Some(Kind::Fused), 128) }
             else if name.starts_with("v41_") { (Some(Kind::Prefill), u64::MAX) } else { (Some(Kind::Exact), u64::MAX) };
         anyhow::ensure!(launch.scalars[0] <= widest, "{name} launched on {} rows", launch.scalars[0]);
         kinds.extend(kind);
@@ -265,7 +265,7 @@ impl<'a> Owners<'a> {
             let mut output = self.output.on_storage(self.output.storage(capacity, capacity, step)?)?;
             let mut query = if step == Step::Decode { self.query.wave(capacity, 1 << 34)? } else { self.query.on_storage(self.query.storage(capacity, &[0])?)? };
             let mut shared = self.shared.on_storage(BackboneSharedStorage::new_for(&self.shared, capacity, capacity, step)?)?;
-            for rows in [1, 64, 128, 129, capacity].into_iter().filter(|&rows| rows <= capacity) {
+            for rows in [1, 64, 65, 128, 129, 255, capacity].into_iter().filter(|&rows| rows <= capacity) {
                 fixture.record_program_launches(library)?;
                 // SAFETY: the mock library launches nothing.
                 unsafe {
@@ -414,31 +414,25 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
     Ok(())
 }
 
-/// The programs a step of `rows` rows runs for `matrices`, in names: prefill V4.1's own route of that row count, and decode the
-/// one route of the server, up to 64 decode rows the fused programs and above the three exact ones of the published package.
-fn route(matrices: &[Matrix], step: Step, server: u32, rows: u32, manifest: &Value) -> BTreeSet<String> {
-    let policies = manifest["families"]["dense_trellis_k6"]["row_policies"].as_array().unwrap();
+/// The programs a step of `rows` rows runs for `matrices`, in names: prefill V4.1's own route of that row count,
+/// and decode the fused dense programs (in bounded `<=128`-row pieces up to 256 rows).
+fn route(matrices: &[Matrix], step: Step, _server: u32, rows: u32, _manifest: &Value) -> BTreeSet<String> {
     matrices.iter().flat_map(|&matrix| match (step, matrix) {
         (Step::Prefill, _) => matrix.launches(rows as usize, 188).into_iter().map(|launch| launch.program).collect::<Vec<_>>(),
         (Step::Decode, Matrix::WoA { bits }) => vec![format!("v41_wo_a_decode_k{bits}_s8")],
-        (Step::Decode, _) if server <= 64 => vec![matrix.fused_decode_program().unwrap()],
-        (Step::Decode, Matrix::Dense { k, n, bits, side, .. }) => {
-            let policy = policies.iter().find(|policy| policy["input_features"] == k && policy["output_features"] == n
-                && policy["bits"] == bits && policy["sharded_side"] == side).unwrap();
-            ["native_input", "native_program", "output_program"].map(|name| policy[name].as_str().unwrap().to_owned()).into()
-        }
+        (Step::Decode, _) => vec![matrix.fused_decode_program().unwrap()],
     }).collect()
 }
 
 /// Exact program stems (without `dense_trellis_k6_`) launched since [`Fixture::record_program_launches`],
-/// enforcing each decode program's piece-width ceiling (`<= 64` for fused decode, `<= 128` for `wo_a`).
+/// enforcing each decode program's piece-width ceiling (`<= 128` for fused decode and `wo_a`).
 fn launched(fixture: &Fixture, library: &NativeLibrary, entries: &[Value]) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for launch in fixture.program_launches(library)? {
         let name = entries[launch.index as usize]["name"].as_str().unwrap()
             .strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap();
         let widest = if name.starts_with("v41_wo_a_decode_") { 128 }
-            else if name.starts_with("v41_mul1_decode_") { 64 }
+            else if name.starts_with("v41_mul1_decode_") { 128 }
             else { u64::MAX };
         anyhow::ensure!(launch.scalars[0] <= widest, "{name} launched on {} rows", launch.scalars[0]);
         names.insert(name.to_owned());
@@ -459,7 +453,7 @@ impl Server<'_> {
         let bytes = allocated(&[device.id], || { built = Some(device.run(build)?); Ok(()) }).with_context(|| case.clone())?;
         report.equal(format!("{case}: allocated"), bytes[0], charge + spare as u64);
         let mut built = built.unwrap();
-        for rows in [1, 64, 65, 128, 200, widest].into_iter().filter(|&rows| rows <= widest) {
+        for rows in [1, 64, 65, 128, 129, 200, 255, widest].into_iter().filter(|&rows| rows <= widest) {
             self.fixture.record_program_launches(self.library)?;
             device.run(|| run(&mut built, rows)).with_context(|| format!("{case} on {rows} rows"))?;
             let ran = launched(self.fixture, self.library, self.entries)?;
@@ -846,7 +840,7 @@ fn the_drafter_owners_run_their_step_in_the_memory_of_the_plan() -> Result<()> {
 /// The steps lane `lane` of a server of `server` decode rows commits to the drafter: decode steps up to the server's rows and,
 /// on lane 0, prefill units of any size.
 fn main_context_steps(server: u32, lane: usize) -> Vec<(Step, u32)> {
-    [1, 8, 64, 65, 128, 256, 2048].into_iter().flat_map(|rows| [(Step::Prefill, rows), (Step::Decode, rows)])
+    [1, 8, 64, 65, 128, 129, 255, 256, 2048].into_iter().flat_map(|rows| [(Step::Prefill, rows), (Step::Decode, rows)])
         .filter(|&(step, rows)| match step { Step::Prefill => lane == 0, Step::Decode => rows <= server }).collect()
 }
 

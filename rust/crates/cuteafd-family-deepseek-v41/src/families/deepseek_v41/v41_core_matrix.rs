@@ -806,8 +806,8 @@ pub(crate) mod tests {
         let matrices = [Matrix::WoA { bits: 5 }, dense(1280, 4096, 6, 1), dense(5120, 1280, 5, 1), dense(5120, 512, 5, 1),
             dense(1280, 32768, 5, 1), dense(8192, 5120, 5, 1), dense(5120, 2304, 5, 1), dense(5120, 1152, 5, 1), dense(2304, 5120, 5, 1),
             dense(1152, 5120, 5, 2), dense(15360, 5120, 4, 1), dense(15360, 5120, 3, 1), dense(5120, 512, 4, 1), dense(5120, 512, 3, 1)];
-        let (abi, both) = (core_abi(), Rows { prefill: 4096, ..Rows::lane(128, Step::Decode) });
-        let drafts = [3, 4].map(|bits| (Matrix::WoA { bits }, Rows { prefill: 0, ..Rows::lane(128, Step::Decode) }));
+        let (abi, both) = (core_abi(), Rows { prefill: 4096, ..Rows::of(128, Step::Decode, DecodePrograms::Exact) });
+        let drafts = [3, 4].map(|bits| (Matrix::WoA { bits }, Rows { prefill: 0, ..Rows::of(128, Step::Decode, DecodePrograms::Exact) }));
         let mut seen = BTreeSet::new();
         for (matrix, rows) in matrices.map(|matrix| (matrix, both)).into_iter().chain(drafts) {
             for launch in [170, 188].into_iter().flat_map(|sms| matrix.all_launches(rows, sms)) {
@@ -822,15 +822,17 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), abi.keys().cloned().collect::<Vec<_>>());
-        // Verify fused-decode launches match FUSED_DECODE_POINTERS and FUSED_DECODE_SCALARS as well.
+        // Verify fused-decode launches across 1..=FUSED_DECODE_ROWS match FUSED_DECODE_POINTERS and FUSED_DECODE_SCALARS.
         for matrix in matrices.into_iter().filter(|m| m.fused_decode_policy().is_some()) {
-            let launch = matrix.fused_decode_launch(v41_routes::FUSED_DECODE_ROWS, 188).expect("fused decode launch");
-            assert_eq!(launch.scalars.len(), FUSED_DECODE_SCALARS.len(), "{}", launch.program);
-            for pointer in FUSED_DECODE_POINTERS.iter().filter(|pointer| !OPERANDS.contains(pointer)) {
-                assert!(launch.scratch.iter().any(|plane| plane.0 == *pointer), "{}: nothing to pass as {pointer}", launch.program);
-            }
-            for plane in &launch.scratch {
-                assert!(FUSED_DECODE_POINTERS.contains(&plane.0), "{} takes no {}", launch.program, plane.0);
+            for rows in [1, 64, 65, v41_routes::FUSED_DECODE_ROWS] {
+                let launch = matrix.fused_decode_launch(rows, 188).expect("fused decode launch");
+                assert_eq!(launch.scalars.len(), FUSED_DECODE_SCALARS.len(), "{}", launch.program);
+                for pointer in FUSED_DECODE_POINTERS.iter().filter(|pointer| !OPERANDS.contains(pointer)) {
+                    assert!(launch.scratch.iter().any(|plane| plane.0 == *pointer), "{}: nothing to pass as {pointer}", launch.program);
+                }
+                for plane in &launch.scratch {
+                    assert!(FUSED_DECODE_POINTERS.contains(&plane.0), "{} takes no {}", launch.program, plane.0);
+                }
             }
         }
     }
@@ -927,7 +929,7 @@ pub(crate) mod tests {
             [0, 100, 200].into_iter().flat_map(|first| first..first + 8).collect::<Vec<_>>());
     }
 
-    /// Build a manifest covering both the exact 3-program chain (used when decode > 64) and V4.1's own fused-decode and prefill programs.
+    /// Build a manifest covering both the retained exact 3-program chain and V4.1's own fused-decode and prefill programs.
     fn dense_manifest(matrices: &[Matrix], rows: Rows, sms: usize) -> (serde_json::Value, Vec<serde_json::Value>) {
         let mut policies = Vec::new();
         let mut all_entries = Vec::new();
@@ -966,15 +968,17 @@ pub(crate) mod tests {
         (manifest, all_entries)
     }
 
-    /// Capacity-gated fused-decode dispatch:
-    /// - `decode_rows <= 64`: binds fused decode (K=3/4/5/6, side=1/2, bf16/f32, both exact widths and bucketed
-    ///   `DECODE_GRAPH_BUCKETS=on` widths), places `x_rot` + 64 KiB-aligned `partial` in `shared.scratch`, and
-    ///   allocates `counters` in a separate, non-aliased, zero-initialized region of `shared.fixed`.
-    /// - Mixed `{decode: 64, prefill: 2048}`: [`Step::Decode`] runs fused decode, [`Step::Prefill`] prefill programs.
-    /// - `decode_rows > 64` (e.g. `DECODE_ROWS=128`): keeps existing exact 3-program decode for ALL rows `1..=128`
-    ///   (never mixing fused decode and exact across 64/65, never routing decode to prefill), with zero fused counters.
+    /// Fused-decode dispatch across 1..=128 single-launch decode and 129..=256 bounded `<=128`-row pieces:
+    /// - `decode_rows <= 128`: binds fused decode (K=3/4/5/6, side=1/2, bf16/f32, both exact widths and bucketed
+    ///   widths up to 128), places `x_rot` + 64 KiB-aligned `partial` in `shared.scratch`, and allocates `counters`
+    ///   in a separate, non-aliased, zero-initialized region of `shared.fixed`.
+    /// - Mixed `{decode: 128, prefill: 2048}`: [`Step::Decode`] runs fused decode, [`Step::Prefill`] prefill programs.
+    /// - Wide servers (`129`, `255`, `256`): bind fused decode with cap-128 scratch/counters, launch short replays
+    ///   (`rows <= 128`) as 1 fused launch, and split `129`, `255`, `256` into 2 bounded fused pieces
+    ///   (`128 + 1`, `128 + 127`, `128 + 128`) with exact input/output row-stride offsets and non-aliased counters.
+    /// - Explicit `DecodePrograms::Exact` stays functional with `0 B` fused counters while the 28 exact exports remain.
     #[test]
-    fn fused_decode_dispatches_for_decode_capacity_le_64_and_keeps_exact_above_64() -> Result<()> {
+    fn fused_decode_dispatches_up_to_128_and_splits_129_255_256_into_bounded_pieces() -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 2 << 30)?;
@@ -994,7 +998,7 @@ pub(crate) mod tests {
         let matrices: Vec<Matrix> = cases.iter().map(|&(_, k, n, bits, side, f32)| Matrix::Dense {
             k, n, bits, side: if side == TrellisSide::Input { 2 } else { 1 }, f32,
         }).collect();
-        let (manifest, all_entries) = dense_manifest(&matrices, Rows { prefill: 2048, ..Rows::lane(128, Step::Decode) }, sms);
+        let (manifest, all_entries) = dense_manifest(&matrices, Rows { prefill: 2048, ..Rows::lane(256, Step::Decode) }, sms);
         fixture.register_programs(&library, &all_entries)?;
         let home = tempfile::tempdir()?;
         let path = home.path().join("PROGRAMS.json");
@@ -1002,13 +1006,13 @@ pub(crate) mod tests {
         let programs = library.programs()?.with_manifest(&path)?;
         let stream = library.cuda_stream_create()?;
 
-        // 1. decode <= 64 (and mixed decode=64 / prefill=2048): fused decode active for decode, separate zero_on_create counters.
+        // 1. decode <= 128 (and mixed decode=128 / prefill=2048): fused decode active for decode, separate zero_on_create counters.
         for (&(stem, k, n, bits, side, f32), &matrix) in cases.iter().zip(&matrices) {
             let w = weights_with_side(device, [n, k], bits, side)?;
-            let mixed = Rows { prefill: if f32 { 0 } else { 2048 }, ..Rows::lane(64, Step::Decode) };
+            let mixed = Rows { prefill: if f32 { 0 } else { 2048 }, ..Rows::lane(128, Step::Decode) };
             let shared = CoreScratch::new(&library, &[matrix], mixed, crate::shared::memory::TEST)?;
             let cm = CoreMatrix::new(&programs, if f32 { "head" } else { stem }, &w, &shared)?;
-            assert!(cm.exact.is_none(), "{stem}: decode <= 64 must bind fused decode instead of exact");
+            assert!(cm.exact.is_none(), "{stem}: decode <= 128 must bind fused decode instead of exact");
 
             // Counters must be strictly separate from scratch, prefill counter, and exact table, and zero-initialized.
             let fused_counters = shared.fused_decode_counters()?;
@@ -1028,11 +1032,11 @@ pub(crate) mod tests {
             assert!(zero_check.iter().all(|&b| b == 0), "{stem}: fused-decode counters must be zero_on_create");
 
             let out_elem = if f32 { 4 } else { 2 };
-            let input = Allocation::new(device, 64 * k * 2, crate::shared::memory::TEST)?;
-            let output = Allocation::new(device, 64 * n * out_elem, crate::shared::memory::TEST)?;
+            let input = Allocation::new(device, 128 * k * 2, crate::shared::memory::TEST)?;
+            let output = Allocation::new(device, 128 * n * out_elem, crate::shared::memory::TEST)?;
             let expected_prog = format!("dense_trellis_k6_{}", matrix.fused_decode_program().unwrap());
-            // Exercise both unbucketed exact widths (1, 2, 7, 40) and bucketed graph widths (1, 4, 8, 16, 32, 48, 64).
-            for rows in [1, 2, 4, 7, 8, 16, 32, 40, 48, 64] {
+            // Exercise both unbucketed exact widths and bucketed graph widths across 1..=128.
+            for rows in [1, 2, 4, 7, 8, 16, 32, 40, 48, 64, 65, 96, 127, 128] {
                 fixture.record_program_launches(&library)?;
                 cm.begin_step(stream, Step::Decode);
                 unsafe { cm.launch(rows, input.buffer, &w, output.buffer, stream)?; }
@@ -1075,16 +1079,75 @@ pub(crate) mod tests {
             }
         }
 
-        // 2. decode > 64 (DECODE_ROWS=128): ZERO fused-decode counters allocated; ALL rows 1..=128 use exact 3-program chain.
-        let wide_matrix = Matrix::Dense { k: 5120, n: 1280, bits: 5, side: 1, f32: false };
-        let wide_rows = Rows::lane(128, Step::Decode);
-        let wide_shared = CoreScratch::new(&library, &[wide_matrix], wide_rows, crate::shared::memory::TEST)?;
-        assert_eq!(wide_shared.fixed().bytes, v41_routes::table_offset(sms) + 8,
-            "decode > 64 must allocate ZERO fused-decode counters");
-        assert!(wide_shared.fused_decode_counters().is_err());
+        // 2. Wide decode servers (129, 255, 256): bounded <=128-row fused pieces with cap-128 scratch/counters,
+        //    single-launch short replays (rows <= 128), and exact row-offset splitting on partial final pieces.
+        for (&(stem, k, n, bits, side, f32), &matrix) in cases.iter().zip(&matrices) {
+            let w = weights_with_side(device, [n, k], bits, side)?;
+            let out_elem = if f32 { 4 } else { 2 };
+            let cap128_planned = v41_routes::owner_bytes(&[matrix], Rows::lane(128, Step::Decode), sms)?;
+            let expected_prog = format!("dense_trellis_k6_{}", matrix.fused_decode_program().unwrap());
+            for server_cap in [129usize, 255, 256] {
+                let wide_rows = Rows::lane(server_cap, Step::Decode);
+                assert_eq!(v41_routes::owner_bytes(&[matrix], wide_rows, sms)?, cap128_planned, "{stem} cap={server_cap}");
+                let shared = CoreScratch::new(&library, &[matrix], wide_rows, crate::shared::memory::TEST)?;
+                let cm = CoreMatrix::new(&programs, if f32 { "head" } else { stem }, &w, &shared)?;
+                assert!(cm.exact.is_none(), "{stem} cap={server_cap}: wide decode must bind fused decode");
+                let cnt_addr = shared.fused_decode_counters()?.ptr as usize;
+                let scratch_lo = shared.scratch().ptr as usize;
+                let input = Allocation::new(device, server_cap * k * 2, crate::shared::memory::TEST)?;
+                let output = Allocation::new(device, server_cap * n * out_elem, crate::shared::memory::TEST)?;
+
+                // Test short replays (rows <= 128) plus wide steps up to server_cap (129, 255, 256).
+                let test_rows: Vec<usize> = [1, 7, 64, 65, 128, 129, 255, 256]
+                    .into_iter()
+                    .filter(|&r| r <= server_cap)
+                    .collect();
+                for rows in test_rows {
+                    fixture.record_program_launches(&library)?;
+                    cm.begin_step(stream, Step::Decode);
+                    unsafe { cm.launch(rows, input.buffer, &w, output.buffer, stream)?; }
+                    let launches = fixture.program_launches(&library)?;
+                    let expected_pieces: Vec<(usize, usize)> = if rows <= 128 {
+                        vec![(0, rows)]
+                    } else {
+                        vec![(0, 128), (128, rows - 128)]
+                    };
+                    assert_eq!(launches.len(), expected_pieces.len(), "{stem} cap={server_cap} rows={rows}");
+                    for (launch, (first, count)) in launches.iter().zip(expected_pieces) {
+                        let entry = &all_entries[launch.index as usize];
+                        assert_eq!(entry["name"], expected_prog, "{stem} cap={server_cap} rows={rows}");
+                        assert_eq!(launch.scalars, vec![count as u64, (4 * sms) as u64], "{stem} cap={server_cap} rows={rows} first={first}");
+                        let wanted = matrix.fused_decode_launch(count, sms).unwrap();
+                        for (ptr_meta, &addr) in entry["pointers"].as_array().unwrap().iter().zip(&launch.ptrs) {
+                            let expected_addr = match ptr_meta["name"].as_str().unwrap() {
+                                "x" => input.buffer.ptr as usize + first * k * 2,
+                                "suh" => w.suh.buffer.ptr as usize,
+                                "payload" => w.payload.buffer.ptr as usize,
+                                "svh" => w.svh.buffer.ptr as usize,
+                                "output" => output.buffer.ptr as usize + first * n * out_elem,
+                                "counters" => cnt_addr,
+                                plane => {
+                                    let &(_, off, _) = wanted.scratch.iter().find(|s| s.0 == plane).unwrap();
+                                    scratch_lo + off
+                                }
+                            };
+                            assert_eq!(addr, expected_addr, "{stem} cap={server_cap} rows={rows} first={first} ptr {}", ptr_meta["name"]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Explicit `DecodePrograms::Exact` still binds the retained 3-program exact chain with ZERO fused counters.
+        let exact_matrix = Matrix::Dense { k: 5120, n: 1280, bits: 5, side: 1, f32: false };
+        let exact_rows = Rows::of(128, Step::Decode, DecodePrograms::Exact);
+        let exact_shared = CoreScratch::new(&library, &[exact_matrix], exact_rows, crate::shared::memory::TEST)?;
+        assert_eq!(exact_shared.fixed().bytes, v41_routes::table_offset(sms) + 8,
+            "explicit Exact decode must allocate ZERO fused-decode counters");
+        assert!(exact_shared.fused_decode_counters().is_err());
         let w = weights_with_side(device, [1280, 5120], 5, TrellisSide::Output)?;
-        let cm = CoreMatrix::new(&programs, "backbone_k5_s1", &w, &wide_shared)?;
-        assert!(cm.exact.is_some(), "decode > 64 must bind exact dense decode for the entire range");
+        let cm = CoreMatrix::new(&programs, "backbone_k5_s1", &w, &exact_shared)?;
+        assert!(cm.exact.is_some(), "explicit Exact decode must bind exact 3-program chain");
         let input = Allocation::new(device, 128 * 5120 * 2, crate::shared::memory::TEST)?;
         let output = Allocation::new(device, 128 * 1280 * 2, crate::shared::memory::TEST)?;
         for rows in [1, 64, 65, 128] {
@@ -1092,11 +1155,11 @@ pub(crate) mod tests {
             cm.begin_step(stream, Step::Decode);
             unsafe { cm.launch(rows, input.buffer, &w, output.buffer, stream)?; }
             let launches = fixture.program_launches(&library)?;
-            assert_eq!(launches.len(), 3, "decode_rows=128 rows={rows} must run exact 3-program chain");
+            assert_eq!(launches.len(), 3, "explicit Exact rows={rows} must run exact 3-program chain");
             for launch in &launches {
                 let name = all_entries[launch.index as usize]["name"].as_str().unwrap();
                 assert!(!name.contains("v41_mul1_decode") && !name.contains("v41_prefill"),
-                    "decode_rows=128 rows={rows} must never launch fused decode or prefill, got {name}");
+                    "explicit Exact rows={rows} must never launch fused decode or prefill, got {name}");
             }
         }
         unsafe { library.cuda_stream_destroy(stream)?; }
@@ -1104,10 +1167,11 @@ pub(crate) mod tests {
     }
 
     /// Real V4.1 owner matrix groups exercised through CoreScratch + CoreMatrix at decode capacities
-    /// `8, 64, 65, and 128`: `8` and `64` run fused decode with exact scratch/counters (including safe
-    /// `x_rot` reservation at `8` rows), while `65` and `128` run exact 3-program decode with `0 B` fused counters.
+    /// `8, 64, 65, 128, 129, 255, and 256`: all capacities run fused decode with exact planner == runtime
+    /// scratch/counters; capacities `<= 128` run 1 fused launch and `129/255/256` run 2 bounded `<=128`-row
+    /// fused pieces (`128 + 1`, `128 + 127`, `128 + 128`) plus 1-piece short replays.
     #[test]
-    fn real_v41_owners_run_fused_decode_at_8_and_64_and_exact_at_65_and_128() -> Result<()> {
+    fn real_v41_owners_run_fused_decode_across_8_to_256_in_bounded_128_row_pieces() -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 2 << 30)?;
@@ -1129,7 +1193,7 @@ pub(crate) mod tests {
             ("main_context", &[dense(15360, 5120, 4, 1, false), dense(5120, 512, 4, 1, false)]),
         ];
         let all_matrices: Vec<Matrix> = owners.iter().flat_map(|(_, ms)| ms.iter().copied()).collect();
-        let (manifest, all_entries) = dense_manifest(&all_matrices, Rows::lane(128, Step::Decode), sms);
+        let (manifest, all_entries) = dense_manifest(&all_matrices, Rows::lane(256, Step::Decode), sms);
         fixture.register_programs(&library, &all_entries)?;
         let home = tempfile::tempdir()?;
         let path = home.path().join("PROGRAMS.json");
@@ -1137,20 +1201,19 @@ pub(crate) mod tests {
         let programs = library.programs()?.with_manifest(&path)?;
         let stream = library.cuda_stream_create()?;
 
-        for cap in [8usize, 64, 65, 128] {
+        for cap in [8usize, 64, 65, 128, 129, 255, 256] {
             let rows = Rows::lane(cap, Step::Decode);
-            let expect_fused = cap <= v41_routes::FUSED_DECODE_ROWS;
+            let expected_pieces = if cap <= v41_routes::FUSED_DECODE_ROWS { 1 } else { 2 };
             for &(owner_name, mats) in owners {
                 let shared = CoreScratch::new(&library, mats, rows, crate::shared::memory::TEST)?;
                 let planned = v41_routes::owner_bytes(mats, rows, sms)?;
                 assert_eq!(CoreScratch::device_bytes(&library, mats, rows)?, planned[0] + planned[1]);
                 assert_eq!(shared.fixed().bytes, planned[1], "{owner_name} cap={cap}");
-                if expect_fused {
-                    let expected_cnt = v41_routes::fused_decode_counter_bytes(mats, rows);
-                    assert_eq!(shared.fused_decode_counters()?.bytes, expected_cnt, "{owner_name} cap={cap}");
-                } else {
-                    assert_eq!(shared.fixed().bytes, v41_routes::table_offset(sms) + 8, "{owner_name} cap={cap}");
-                    assert!(shared.fused_decode_counters().is_err(), "{owner_name} cap={cap} must have 0 B fused counters");
+                let expected_cnt = v41_routes::fused_decode_counter_bytes(mats, rows);
+                assert_eq!(shared.fused_decode_counters()?.bytes, expected_cnt, "{owner_name} cap={cap}");
+                if cap > v41_routes::FUSED_DECODE_ROWS {
+                    assert_eq!(planned, v41_routes::owner_bytes(mats, Rows::lane(128, Step::Decode), sms)?,
+                        "{owner_name} cap={cap} must match cap=128 planner bytes");
                 }
                 for &m in mats {
                     let Matrix::Dense { k, n, bits, side, f32 } = m else {
@@ -1165,29 +1228,42 @@ pub(crate) mod tests {
                         cm.begin_step(stream, Step::Decode);
                         unsafe { cm.launch_wo_a(cap, inp.buffer, freq.buffer, &wo_a, out.buffer, stream)?; }
                         let launches = fixture.program_launches(&library)?;
-                        assert_eq!(launches.len(), 1);
-                        assert_eq!(all_entries[launches[0].index as usize]["name"], "dense_trellis_k6_v41_wo_a_decode_k5_s8");
+                        assert_eq!(launches.len(), expected_pieces, "wo_a cap={cap}");
+                        for launch in &launches {
+                            assert_eq!(all_entries[launch.index as usize]["name"], "dense_trellis_k6_v41_wo_a_decode_k5_s8");
+                            assert!(launch.scalars[0] <= v41_routes::DECODE_ROWS as u64);
+                        }
                         continue;
                     };
                     let trellis_side = if side == 2 { TrellisSide::Input } else { TrellisSide::Output };
                     let w = weights_with_side(device, [n, k], bits, trellis_side)?;
                     let cm = CoreMatrix::new(&programs, if f32 { "head" } else { owner_name }, &w, &shared)?;
-                    assert_eq!(cm.exact.is_none(), expect_fused, "{owner_name} {m:?} cap={cap}");
+                    assert!(cm.exact.is_none(), "{owner_name} {m:?} cap={cap}");
                     let inp = Allocation::new(device, cap * k * 2, crate::shared::memory::TEST)?;
                     let out = Allocation::new(device, cap * n * if f32 { 4 } else { 2 }, crate::shared::memory::TEST)?;
+                    let expected_name = format!("dense_trellis_k6_{}", m.fused_decode_program().unwrap());
+                    // Full-cap launch: 1 piece for <=128, 2 pieces (128 + remainder) for 129/255/256.
                     fixture.record_program_launches(&library)?;
                     cm.begin_step(stream, Step::Decode);
                     unsafe { cm.launch(cap, inp.buffer, &w, out.buffer, stream)?; }
                     let launches = fixture.program_launches(&library)?;
-                    if expect_fused {
-                        assert_eq!(launches.len(), 1, "{owner_name} {m:?} cap={cap}");
-                        let expected_name = format!("dense_trellis_k6_{}", m.fused_decode_program().unwrap());
-                        assert_eq!(all_entries[launches[0].index as usize]["name"], expected_name);
-                    } else {
-                        assert_eq!(launches.len(), 3, "{owner_name} {m:?} cap={cap} must run exact 3-program decode");
-                        for launch in &launches {
-                            let name = all_entries[launch.index as usize]["name"].as_str().unwrap();
-                            assert!(!name.contains("v41_mul1_decode"), "{owner_name} cap={cap}: unexpected {name}");
+                    assert_eq!(launches.len(), expected_pieces, "{owner_name} {m:?} cap={cap}");
+                    let launched_rows: Vec<u64> = launches.iter().map(|l| l.scalars[0]).collect();
+                    let expected_rows: Vec<u64> = if cap <= 128 { vec![cap as u64] } else { vec![128, (cap - 128) as u64] };
+                    assert_eq!(launched_rows, expected_rows, "{owner_name} {m:?} cap={cap}");
+                    for launch in &launches {
+                        assert_eq!(all_entries[launch.index as usize]["name"], expected_name);
+                    }
+                    // Short replay on wide servers runs as a single <=128-row fused launch.
+                    if cap > v41_routes::FUSED_DECODE_ROWS {
+                        for short in [1usize, 64, 128] {
+                            fixture.record_program_launches(&library)?;
+                            cm.begin_step(stream, Step::Decode);
+                            unsafe { cm.launch(short, inp.buffer, &w, out.buffer, stream)?; }
+                            let short_launches = fixture.program_launches(&library)?;
+                            assert_eq!(short_launches.len(), 1, "{owner_name} cap={cap} short={short}");
+                            assert_eq!(short_launches[0].scalars[0], short as u64);
+                            assert_eq!(all_entries[short_launches[0].index as usize]["name"], expected_name);
                         }
                     }
                 }
@@ -1203,10 +1279,11 @@ pub(crate) mod tests {
     #[test]
     fn fused_decode_fails_closed_on_bad_abi_or_policy_drift() -> Result<()> {
         let matrix = Matrix::Dense { k: 5120, n: 1280, bits: 5, side: 1, f32: false };
-        let rows = Rows::lane(64, Step::Decode);
+        let rows = Rows::lane(128, Step::Decode);
         let mutations: &[(&str, &str, fn(&mut serde_json::Value))] = &[
             ("bad_abi", "abi_version", |e| { e["geometry"]["abi_version"] = json!(15); }),
-            ("bad_cap", "exact_row_cap", |e| { e["geometry"]["exact_row_cap"] = json!(128); }),
+            ("bad_capacity_rows", "capacity_rows=128", |e| { e["capacity_rows"] = json!(64); }),
+            ("bad_cap", "exact_row_cap", |e| { e["geometry"]["exact_row_cap"] = json!(64); }),
             ("bad_splits", "splits=", |e| { e["geometry"]["splits"] = json!(20); }),
             ("missing_splits", "splits=", |e| { e["geometry"].as_object_mut().unwrap().remove("splits"); }),
             ("bad_k_granularity", "k_granularity=", |e| { e["geometry"]["k_granularity"] = json!(128); }),

@@ -501,9 +501,9 @@ def _fitq_a8():
 
 
 # SM120 adaptive fused V4.1 MUL1 decode programs (ABI v16):
-# exact 1..64 row cap, exported only for SM120 when `"v41" in families` and the pinned
+# exact 1..128 row cap, exported only for SM120 when `"v41" in families` and the pinned
 # SparkInfer tree provides `b12x.integration.cuteafd.v41_mul1_decode`.
-V41_MUL1_DECODE_MAX_ROWS = 64
+V41_MUL1_DECODE_MAX_ROWS = 128
 V41_MUL1_DECODE_ARCH = 120
 
 

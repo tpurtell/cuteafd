@@ -148,7 +148,7 @@ class PackageProfileTests(unittest.TestCase):
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
                       codebook='mcg', loopback=False, t2p5_pin=True, fitq_q_a8=False,
-                      mul1_k2p5_pin=True):
+                      mul1_k2p5_pin=True, mul1_sm120_decode_pin=True):
         args = argparse.Namespace(
             fitq_q_a8=fitq_q_a8, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
@@ -180,6 +180,7 @@ class PackageProfileTests(unittest.TestCase):
         caps.supports_routed_fitq_ws_a8 = Mock(return_value=True)
         caps.supports_routed_fitq_ws_a8_shared_rotation = Mock(return_value=True)
         caps.supports_routed_fitq_segments = Mock(return_value=True)
+        caps.supports_routed_mul1_sm120_decode = Mock(return_value=mul1_sm120_decode_pin)
         exporter = ModuleType('export_b12x_exl3_aot')
         torch = ModuleType('torch')
         compute = [12, 1 if role == 'spark' and not loopback else 0]
@@ -219,7 +220,7 @@ class PackageProfileTests(unittest.TestCase):
                        'compact_weights', 'token_major_rotation', 'warp_specialized',
                        'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
                        'row_addresses', 'codebook', 'activations',
-                       'shared_fc1_rotation', 'broadcast_suh'}
+                       'shared_fc1_rotation', 'broadcast_suh', 'mul1_routed_decode'}
             if geometry == 'ergo':
                 allowed.add('fc2_dtype')
             self.assertLessEqual(set(options), allowed,
@@ -270,6 +271,8 @@ class PackageProfileTests(unittest.TestCase):
                 # Pure schedules are already canonical; retain the alias sentinel.
                 schedule = options['decode_schedule']
                 meta['decode_schedule'] = schedule if schedule.startswith('l2=') else f'canonical:{schedule}'
+            if options.get('mul1_routed_decode'):
+                meta['mul1_routed_decode'] = True
             if options.get('hidden') is not None:
                 meta['hidden'] = options['hidden']
                 self.assertEqual(options['hidden'], package.GEOMETRIES[geometry][0])
@@ -2653,14 +2656,18 @@ class PackageProfileTests(unittest.TestCase):
                 width, cap = call.args[1], call.args[3]
                 if cap <= 128:
                     self.assertNotIn('warp_specialized', call.kwargs)
+                    self.assertTrue(call.kwargs.get('mul1_routed_decode'), (width, cap))
                     self.assertEqual(call.kwargs.get('route_block', 8), 8)
                     expected_tile = (64, 256 if width % 256 == 0 else 128, 64, 256 if width % 256 == 0 else 128) if cap == 16 else None
                     self.assertEqual(call.kwargs.get('tile'), expected_tile, (width, cap))
                 else:
+                    self.assertNotIn('mul1_routed_decode', call.kwargs)
                     self.assertTrue(call.kwargs.get('warp_specialized'))
                     self.assertTrue(call.kwargs.get('ws_dynamic_tiles'))
                     self.assertEqual(call.kwargs.get('tile'), package.TILE_RTX_MIXED)
                     self.assertEqual(call.kwargs.get('route_block'), 32 if cap == 256 else 64)
+            for v in manifest['variants']:
+                self.assertEqual(v.get('mul1_routed_decode', False), v['capacity'] <= 128, v['directory'])
             self.assertFalse(any('tile_requested' in v for v in manifest['variants']))
             self.assertEqual(package.verify(out)['codebook'], 'mul1')
         with tempfile.TemporaryDirectory() as root:
@@ -2704,6 +2711,55 @@ class PackageProfileTests(unittest.TestCase):
             self.assertEqual(by_dir['rtx-tp2/m16']['tile'], [64, 128, 64, 128])
             self.assertNotIn('tile_requested', by_dir['rtx-tp2/m16'])
             self.assertEqual(package.verify(out)['codebook'], 'mul1')
+
+    def test_v41_dspark_k34_sm120_persistent_decode_admission_and_verify_contract(self):
+        # Stage 1 (#912): admit SM120 persistent MUL1 routed decode strictly for v41_dspark (3, 4)
+        # coordinator decode capacities (<=128, rtx-tp1 & rtx-tp2) when SparkInfer supports it;
+        # leave all other families, prefill capacities (>128), SM121, and older pins untouched.
+        from _sparkinfer_capabilities import supports_routed_mul1_sm120_decode
+        self.assertTrue(supports_routed_mul1_sm120_decode())
+
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            off_dir, on_dir = root_path / 'off', root_path / 'on'
+            off_dir.mkdir()
+            on_dir.mkdir()
+            # Older pin without _mul1_routed_decode_override omits mul1_routed_decode cleanly.
+            out_off, manifest_off, calls_off, _ = self.build_fixture(
+                off_dir, 'coordinator', (3, 4), geometry='v41_dspark',
+                capacities=(1, 16, 80, 128, 256), codebook='mul1', mul1_sm120_decode_pin=False)
+            self.assertFalse(any('mul1_routed_decode' in c.kwargs for c in calls_off))
+            self.assertFalse(any('mul1_routed_decode' in v for v in manifest_off['variants']))
+            self.assertEqual(package.verify(out_off)['codebook'], 'mul1')
+
+            # Capable pin opts in ONLY for v41_dspark (3, 4) decode capacities <= 128.
+            out_on, manifest_on, calls_on, _ = self.build_fixture(
+                on_dir, 'coordinator', (3, 4), geometry='v41_dspark',
+                capacities=(1, 16, 80, 128, 256), codebook='mul1', mul1_sm120_decode_pin=True)
+            self.assertEqual(
+                {v['directory'] for v in manifest_on['variants'] if v.get('mul1_routed_decode')},
+                {f'{layout}/m{cap}' for layout in ('rtx-tp1', 'rtx-tp2') for cap in (1, 16, 80, 128)},
+            )
+            self.assertEqual(package.verify(out_on)['codebook'], 'mul1')
+
+            # Verify fails closed if manifest variant disagrees with per-variant v41_exl3.json.
+            pkg_manifest_path = out_on / 'manifest.json'
+            mutated = json.loads(pkg_manifest_path.read_text())
+            for v in mutated['variants']:
+                if v['directory'] == 'rtx-tp1/m1':
+                    del v['mul1_routed_decode']
+            pkg_manifest_path.write_text(json.dumps(mutated))
+            with self.assertRaisesRegex(ValueError, 'mul1_routed_decode mismatch'):
+                package.verify(out_on)
+
+            # Non-v41_dspark MUL1 families (e.g. glmf, hy4f, v41 backbone) stay untouched in Stage 1.
+            for geom, bits in (('v41', (25, 3)), ('hy4f', (4, 5)), ('glmf', (4, 6))):
+                other_dir = root_path / f'other-{geom}'
+                other_dir.mkdir()
+                _, _, other_calls, _ = self.build_fixture(
+                    other_dir, 'coordinator', bits, geometry=geom,
+                    capacities=(1, 80, 128, 256), codebook='mul1', mul1_sm120_decode_pin=True)
+                self.assertFalse(any('mul1_routed_decode' in c.kwargs for c in other_calls), geom)
 
 
 if __name__ == '__main__':

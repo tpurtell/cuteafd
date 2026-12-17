@@ -17,8 +17,8 @@ const SHAPES: [(usize, usize, usize, usize, bool); 25] = [
     (5120, 512, 3, 1, false), (1280, 32768, 3, 1, false), (8192, 5120, 3, 1, false), (5120, 2304, 3, 1, false),
     (2304, 5120, 3, 1, false),
 ];
-/// The widest step: what the drafter of 32 requests proposes.
-const DECODE: usize = 224;
+/// The widest step: `V41_VOCAB_ROWS` (256), covering 129/224/255/256 bounded `<=128`-row pieces.
+const DECODE: usize = 256;
 const PREFILL: usize = 2048;
 
 /// Repeatable pseudo-random words, a block of them repeated to `bytes`.
@@ -118,7 +118,7 @@ impl Bench<'_> {
     }
 }
 
-/// Every row alone, then every step from 1 to 64 rows and wider ones in pieces: the same bits. So a verified row equals the
+/// Every row alone, then every step from 1 to 128 rows and wider ones (129, 224, 255, 256) in pieces: the same bits. So a verified row equals the
 /// decoded one whatever runs beside it, also in a captured graph of a bucket's width whose other rows are stale. The exact
 /// programs of wider servers hold the same among themselves. Prefill units of any width agree with both within rounding, over
 /// the same scratch.
@@ -161,7 +161,7 @@ fn check_shape<'a>(card: &'a Card<'a>, programs: &'a Programs<'a>, shape: (usize
         let alone = card.read(bench.output.buffer, 0, DECODE * output_row)?;
         ensure!(values(&alone[..output_row], f32).iter().all(|value| value.is_finite()), "a row is not finite");
         let widest = kind.widest();
-        for rows in (1..=64).chain([65, 127, 128, 129, DECODE]) {
+        for rows in (1..=128).chain([129, 224, 255, DECODE]) {
             ensure!(bench.step(rows, Step::Decode)? == alone[..rows * output_row], "{kind:?}: a decoded row depends on the {rows} rows of its step");
         }
         for rows in if prefill == 0 { vec![] } else { vec![1, 2, 17, 64, 128, 129, 767, 1023, 1024, PREFILL] } {

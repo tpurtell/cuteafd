@@ -75,6 +75,49 @@ class FitqQExportTests(unittest.TestCase):
                 self.assertEqual(compile_core.call_count, 5)
                 self.assertFalse(args['output'].exists())
 
+    def test_mul1_routed_decode_override_validates_bounds_and_checks_compiler_binding(self):
+        # Exercise export(..., mul1_routed_decode=True) at the compiler boundary without a GPU.
+        tool = exporter()
+        props = SimpleNamespace(major=12, minor=0, multi_processor_count=1, shared_memory_per_block_optin=1)
+        compile_core = Mock()
+        caps = Mock()
+        modules = {
+            '_sparkinfer_capabilities': caps,
+            'torch': SimpleNamespace(cuda=SimpleNamespace(get_device_properties=lambda _: props), int32='int32'),
+            'b12x.moe._shared.kernels.w4a16.host': SimpleNamespace(route_pack_capacity=lambda *a, **kw: (0, a[0])),
+            'b12x.moe._shared.kernels.w4a16.mixed_trellis': SimpleNamespace(
+                EXL3_AOT_MAX_SMS={(12, 0): 1, (12, 1): 1}, compile_mixed_trellis=compile_core, make_mixed_trellis_buffers=None),
+            'b12x.moe.fused_moe._impl': SimpleNamespace(
+                _projection_mixed_direct_topk_routes=lambda *a, **kw: False,
+                _projection_mixed_tile_config=lambda *a, **kw: (64, 256, 64, 256)),
+        }
+        with tempfile.TemporaryDirectory() as root, patch.dict(sys.modules, modules), patch.dict(os.environ):
+            base = dict(output=Path(root) / 'out', bits=(3, 4), codebook='mul1', activations='a16',
+                        intermediate=2304, experts=128, hidden=5120, topk=3, output_dtype='fp32',
+                        capacity=80, route_block=8, routing='auto', swiglu_limit=10.0,
+                        mul1_routed_decode=True)
+            for change, error in [
+                (dict(codebook='mcg'), 'requires non-compact gated A16'),
+                (dict(capacity=256), 'requires non-compact gated A16'),
+                (dict(warp_specialized=True, route_block=64), 'requires non-compact gated A16'),
+                (dict(compact_weights=True), 'requires non-compact gated A16'),
+                (dict(activation='relu2', swiglu_limit=None), 'requires non-compact gated A16'),
+                (dict(routing='direct'), 'requires packed routing'),
+            ]:
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, error):
+                    tool.export(**{**base, **change})
+            with patch.object(props, 'minor', 1), self.assertRaisesRegex(ValueError, 'requires SM120'):
+                tool.export(**base)
+            compile_core.assert_not_called()
+            # When compile_mixed_trellis is invoked, it receives _mul1_routed_decode_override=True
+            # and fails closed if the compiled launch did not bind W4A16MixedTrellisV41Mul1SM120Decode.
+            compile_core.return_value = SimpleNamespace(v41_mul1_inline_route_pack=False)
+            with self.assertRaisesRegex(ValueError, 'did not bind W4A16MixedTrellisV41Mul1SM120Decode'):
+                tool.export(**base)
+            compile_core.assert_called_once()
+            self.assertTrue(compile_core.call_args.kwargs['_mul1_routed_decode_override'])
+            caps.require_routed_mul1_sm120_decode.assert_called()
+
 
 @unittest.skipUnless(shutil.which('c++'), 'requires a host C++ compiler')
 class Exl3BridgeGridTests(unittest.TestCase):

@@ -375,7 +375,7 @@ impl<'a> NativePrograms<'a> {
                 .context("V4.1 decode projection arena overflow"))
     }
 
-    /// The programs only V4.1 has that its EXL3 matrices run on this GPU (fused decode <= 64 and prefill/`wo_a` programs).
+    /// The programs only V4.1 has that its EXL3 matrices run on this GPU (fused decode in <= 128-row pieces and prefill/`wo_a` programs).
     fn own_programs(&self) -> Result<std::collections::BTreeSet<String>> {
         let mut own = std::collections::BTreeSet::new();
         for layout in self.trellis.values().flatten() {
@@ -1108,29 +1108,30 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Heads decode more than 128 rows: the target head verifies up to `V41_VOCAB_ROWS`, the widest draft lane proposes 224.
-    /// Those run the exact programs piece by piece; a head of up to 64 rows runs its fused decode program. A package without
-    /// one that a matrix needs is refused.
+    /// Heads decode up to `V41_VOCAB_ROWS` (256) rows; the widest draft lane proposes 224. All decode widths 1..=256 run
+    /// fused decode in bounded <=128-row pieces (while explicit `DecodePrograms::Exact` stays available for PR 1 comparison).
+    /// A package without a program that a matrix needs is refused.
     #[test]
     fn heads_decode_every_row_and_a_package_without_a_program_is_refused() -> Result<()> {
         let draft = cuteafd_core::v41_draft_members(cuteafd_core::V41_MAX_REQUESTS, 7) * 7;
         assert!(v41_routes::DECODE_ROWS < draft && draft <= cuteafd_core::V41_VOCAB_ROWS);
         let manifest = manifest();
         for sms in [170, 188] {
-            let exl3 = NativePrograms::new(&manifest, sms)?.with_core(&exl3_core(), true, 64)?;
+            let exl3 = NativePrograms::new(&manifest, sms)?.with_core(&exl3_core(), true, 128)?;
             let own = exl3.own_programs()?;
             for n in [VOCAB, VOCAB / 2] {
                 let [head] = exl3.exl3(false, &[(5120, n)])?.context("head")?[..] else { anyhow::bail!("one head per width") };
-                for rows in [1, v41_routes::FUSED_DECODE_ROWS] {
+                let fused = head.fused_decode_program().expect("fused decode head program");
+                assert!(own.contains(&fused));
+                for rows in [1, 64, v41_routes::FUSED_DECODE_ROWS, 129, draft, 255, cuteafd_core::V41_VOCAB_ROWS] {
                     let decode = Rows::lane(rows, Step::Decode);
-                    let fused = head.fused_decode_program().expect("fused decode head program");
                     assert!(head.exact_scratch(decode)?.is_none() && head.programs(decode, sms as usize).contains(&fused));
-                    assert!(own.contains(&fused));
-                }
-                for rows in [v41_routes::FUSED_DECODE_ROWS + 1, v41_routes::DECODE_ROWS, draft, cuteafd_core::V41_VOCAB_ROWS] {
-                    let decode = Rows::lane(rows, Step::Decode);
-                    assert!(head.exact_scratch(decode)?.is_some() && head.programs(decode, sms as usize).is_empty());
-                    assert!(head.scratch_bytes(decode, sms as usize)? <= head.scratch_bytes(Rows::lane(v41_routes::DECODE_ROWS, Step::Decode), sms as usize)?);
+                    assert!(head.scratch_bytes(decode, sms as usize)? <= head.scratch_bytes(Rows::lane(v41_routes::FUSED_DECODE_ROWS, Step::Decode), sms as usize)?);
+                    if rows >= v41_routes::FUSED_DECODE_ROWS {
+                        assert_eq!(head.scratch_bytes(decode, sms as usize)?, head.scratch_bytes(Rows::lane(v41_routes::FUSED_DECODE_ROWS, Step::Decode), sms as usize)?);
+                    }
+                    let exact = Rows::of(rows, Step::Decode, DecodePrograms::Exact);
+                    assert!(head.exact_scratch(exact)?.is_some() && head.programs(exact, sms as usize).is_empty());
                 }
             }
             assert_eq!(own.iter().filter(|name| name.ends_with("_f32")).count(), 2, "the vocabulary only decodes: {own:?}");
@@ -1174,10 +1175,11 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Real V4.1 EXL3 owners across decode row budgets `8, 64, 65, 128`: `8` and `64` select fused decode with
-    /// exact scratch and non-zero dedicated counters; `65` and `128` keep exact 3-program decode with `0 B` fused counters.
+    /// Real V4.1 EXL3 owners across decode row budgets `8, 64, 65, 128, 129, 255, 256`: all select fused decode in
+    /// bounded `<=128`-row pieces with exact scratch, non-zero dedicated counters, and cap-128 scratch ceiling on wide
+    /// `129/255/256` servers.
     #[test]
-    fn fused_decode_owners_switch_cleanly_at_8_64_65_and_128_decode_rows() -> Result<()> {
+    fn fused_decode_owners_cover_8_to_256_decode_rows_in_bounded_128_row_pieces() -> Result<()> {
         let manifest = manifest();
         let sms = 188usize;
         let native = NativePrograms::new(&manifest, sms as u32)?;
@@ -1194,28 +1196,22 @@ pub(super) mod tests {
             Ok(v41_routes::owner_bytes(mats, Rows::lane(rows as usize, Step::Decode), sms)?.into_iter().sum::<usize>() as u64)
         };
 
-        for rows in [8u64, 64, 65, 128] {
+        for rows in [8u64, 64, 65, 128, 129, 255, 256] {
             let exl3 = NativePrograms::new(&manifest, sms as u32)?.with_core(&exl3_core(), true, rows)?;
             let decode = Rows::lane(rows as usize, Step::Decode);
-            let expect_fused = rows <= v41_routes::FUSED_DECODE_ROWS as u64;
             for mats in [&query[..], &output[..], &ffn[..], &ffn_half[..], &window_m[..], &index_m[..], &main_ctx_m[..]] {
                 let cnt = v41_routes::fused_decode_counter_bytes(mats, decode);
-                if expect_fused {
-                    assert!(cnt > 0, "rows={rows} {mats:?} must allocate fused-decode counters");
-                    assert_eq!(v41_routes::fixed_bytes(mats, decode, sms), v41_routes::fused_decode_counters_offset(sms) + cnt);
-                    for &m in mats {
-                        if matches!(m, Matrix::Dense { .. }) {
-                            assert!(m.uses_fused_decode(decode) && m.exact_scratch(decode)?.is_none());
-                        }
+                assert!(cnt > 0, "rows={rows} {mats:?} must allocate fused-decode counters");
+                assert_eq!(v41_routes::fixed_bytes(mats, decode, sms), v41_routes::fused_decode_counters_offset(sms) + cnt);
+                for &m in mats {
+                    if matches!(m, Matrix::Dense { .. }) {
+                        assert!(m.uses_fused_decode(decode) && m.exact_scratch(decode)?.is_none());
+                        assert_eq!(m.piece(decode), (rows as usize).min(v41_routes::FUSED_DECODE_ROWS));
                     }
-                } else {
-                    assert_eq!(cnt, 0, "rows={rows} {mats:?} must allocate 0 B fused-decode counters");
-                    assert_eq!(v41_routes::fixed_bytes(mats, decode, sms), v41_routes::table_offset(sms) + 8);
-                    for &m in mats {
-                        if matches!(m, Matrix::Dense { .. }) {
-                            assert!(!m.uses_fused_decode(decode) && m.exact_scratch(decode)?.is_some());
-                        }
-                    }
+                }
+                if rows > v41_routes::FUSED_DECODE_ROWS as u64 {
+                    assert_eq!(owner_sum(mats, rows)?, owner_sum(mats, v41_routes::FUSED_DECODE_ROWS as u64)?,
+                        "rows={rows} {mats:?} wide decode must reuse cap=128 scratch+counters");
                 }
             }
             for ranks in [1usize, 2] {
@@ -1269,6 +1265,20 @@ pub(super) mod tests {
             let arena_delta = (native.projection(rows, 15360, 5120, true)? as i64 - exl3.projection(rows, 15360, 5120, true)? as i64)
                 + 3 * (native.projection(rows, 5120, 512, false)? as i64 - exl3.projection(rows, 5120, 512, false)? as i64);
             assert_eq!(exl3_main as i64 - native_main as i64, owner_sum(&main_ctx_m, rows)? as i64 - arena_delta, "rows={rows} main_context");
+        }
+        // Verify exact head owner savings at DECODE_ROWS=128 vs explicit Exact decode:
+        // TP1 head: 398,524,672 + 776 -> 1,376,512 + 1,028 (-397,147,908 B = -378.75 MiB);
+        // TP2 head: 199,950,592 + 776 -> 67,567,616 + 130,304 (-132,253,448 B = -126.13 MiB/rank).
+        for (ranks, expected_fused_scratch, expected_exact_scratch) in [
+            (1usize, 1_310_976usize, 398_459_136usize),
+            (2usize, 67_502_080usize, 199_885_056usize),
+        ] {
+            let head = head_m(ranks);
+            let fused = v41_routes::owner_bytes(&head, Rows::lane(128, Step::Decode), sms)?;
+            let exact = v41_routes::owner_bytes(&head, Rows::of(128, Step::Decode, DecodePrograms::Exact), sms)?;
+            assert_eq!(v41_routes::scratch_bytes(&head, Rows::lane(128, Step::Decode), sms)?, expected_fused_scratch);
+            assert_eq!(v41_routes::scratch_bytes(&head, Rows::of(128, Step::Decode, DecodePrograms::Exact), sms)?, expected_exact_scratch);
+            assert!(fused[0] < exact[0], "TP{ranks} head fused scratch must be smaller than exact");
         }
         Ok(())
     }

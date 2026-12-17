@@ -248,7 +248,7 @@ impl Exl3ReductionPlan {
                 meta.get("activation").and_then(|v| v.as_str()).unwrap_or("silu").into(),
                 meta.get("fc2_dtype").and_then(|v| v.as_str()).unwrap_or("fp16").into(),
                 meta.get("descriptor_rows").and_then(|v| v.as_u64()).unwrap_or(3).into()];
-            for key in ["direct", "warp_specialized", "fused_input_rotation", "token_major_rotation"] {
+            for key in ["direct", "warp_specialized", "fused_input_rotation", "token_major_rotation", "mul1_routed_decode"] {
                 result.push(meta[key].as_bool().unwrap_or(false).into());
             }
             for key in ["bits", "swiglu_limit", "output_dtype",
@@ -2878,6 +2878,147 @@ mod tests {
             assert_eq!(routes.raw_buffer().bytes, routes.buffer.bytes);
             drop(ws);
             assert_eq!(owner_bytes(), 0);
+        }
+        Ok(())
+    }
+
+    /// Stage 1 (#912): admitting `v41_dspark (3, 4)` SM120 persistent decode (`mul1_routed_decode=true`)
+    /// preserves exact `Exl3WorkspaceLayout` == runtime `Exl3Workspace` parity (with `Align64K`, `0 B`
+    /// workspace delta vs cooperative decode under the shipping prefill envelope) across both `rtx-tp1`
+    /// (`I=2304`) and `rtx-tp2` (`I=1152`), and keeps `Exl3ReductionPlan` fail-closed against mixed
+    /// persistent/cooperative decode packages.
+    #[test]
+    fn v41_dspark_k34_sm120_mul1_routed_decode_matches_plan_with_zero_workspace_delta_and_reduction_contract() -> Result<()> {
+        use cuteafd_ffi::memory_ledger::{self, Space};
+        use cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout;
+
+        const OWNER: &str = "test-v41-dspark-mul1-decode";
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = fixture.load()?;
+        let owner_bytes = || {
+            memory_ledger::snapshot()
+                .by_owner(Space::Device, 0)
+                .get(OWNER)
+                .copied()
+                .unwrap_or(0)
+        };
+        let make_manifest = |cap: u64, width: u64, persistent: bool| -> serde_json::Value {
+            let routes = cap * 3;
+            let fc1_split_k = if persistent && cap <= 128 && width <= 1152 { 2 } else { 1 };
+            let fc1_bytes = fc1_split_k * routes * (2 * width) * 2;
+            let (fc1_scratch, fc2_scratch) = if persistent && cap <= 128 {
+                let rot_nblk = 5120 / 128;
+                let align256 = |b: u64| b.next_multiple_of(256);
+                let fc2_min = align256(
+                    align256(routes * 4)
+                        + align256(routes * 4)
+                        + align256(routes * 16 * 4)
+                        + routes * (2 * fc1_split_k + 1 + 2 * rot_nblk) * 4,
+                );
+                (16u64, fc2_min.max(16))
+            } else {
+                // Cooperative decode / WS prefill scratch extents dominated by m4096 prefill.
+                (routes * width * 4, routes * 5120 * 2)
+            };
+            let tile_n = if width % 256 == 0 { 256 } else { 128 };
+            let mut m = serde_json::json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "sparkinfer_revision": "bab54c892ccc91464de6cc1b25a818a2d9ee8e54",
+                "compute": [12, 0],
+                "sms": 188,
+                "hidden": 5120,
+                "intermediate": width,
+                "experts": 128,
+                "top_k": 3,
+                "capacity": cap,
+                "decode_capacity": cap <= 128,
+                "output_dtype": "fp32",
+                "bits": [3, 4],
+                "codebook": "mul1",
+                "swiglu_limit": 10.0,
+                "direct": false,
+                "warp_specialized": cap > 128,
+                "route_block": if cap <= 128 { 8 } else { 64 },
+                "tile": if cap <= 128 { serde_json::json!([64, tile_n, 64, tile_n]) } else { serde_json::json!([64, 128, 64, 256]) },
+                "trellis_lut": {"bytes": 32},
+                "buffers": {
+                    "rotation_gate": {"bytes": routes * 5120 * 2, "allocation": "rotation_gate", "dtype": "torch.float16", "zero_on_create": false},
+                    "rotation_up": {"bytes": routes * 5120 * 2, "allocation": "rotation_up", "dtype": "torch.float16", "zero_on_create": false},
+                    "fc1": {"bytes": fc1_bytes, "allocation": "fc1", "dtype": "torch.float16", "zero_on_create": false},
+                    "activated": {"bytes": routes * width * 2, "allocation": "activated", "dtype": "torch.float16", "zero_on_create": false},
+                    "fc2": {"bytes": routes * 5120 * 2, "allocation": "rotation_gate", "dtype": "torch.float16", "zero_on_create": false},
+                    "output": {"bytes": cap * 5120 * 4, "allocation": "output", "dtype": "torch.float32", "zero_on_create": false},
+                    "packed_route_indices": {"bytes": routes * 4, "allocation": "packed_route_indices", "dtype": "torch.int32", "zero_on_create": false},
+                    "block_expert_ids": {"bytes": routes * 4, "allocation": "block_expert_ids", "dtype": "torch.int32", "zero_on_create": false},
+                    "packed_route_count": {"bytes": 4, "allocation": "packed_route_count", "dtype": "torch.int32", "zero_on_create": false},
+                    "expert_offsets": {"bytes": 129 * 4, "allocation": "expert_offsets", "dtype": "torch.int32", "zero_on_create": false},
+                    "expert_counts": {"bytes": 128 * 4, "allocation": "expert_counts", "dtype": "torch.int32", "zero_on_create": false},
+                    "fc1_scratch": {"bytes": fc1_scratch, "allocation": "fc1_scratch", "dtype": "torch.float32", "zero_on_create": false},
+                    "fc2_scratch": {"bytes": fc2_scratch, "allocation": "fc2_scratch", "dtype": "torch.float32", "zero_on_create": false},
+                    "workspace": {"bytes": (188 * 4 + 2) * 4, "allocation": "workspace", "dtype": "torch.int32", "zero_on_create": true}
+                }
+            });
+            if persistent && cap <= 128 {
+                m["mul1_routed_decode"] = serde_json::json!(true);
+            }
+            m
+        };
+
+        for width in [2304u64, 1152] {
+            let caps = [1u64, 16, 80, 128, 256, 1024, 4096];
+            let coop: Vec<_> = caps.iter().map(|&c| make_manifest(c, width, false)).collect();
+            let pers: Vec<_> = caps.iter().map(|&c| make_manifest(c, width, true)).collect();
+            let coop_plan = Exl3WorkspaceLayout::from_manifests_with_align(
+                &coop, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K,
+            )?;
+            let pers_plan = Exl3WorkspaceLayout::from_manifests_with_align(
+                &pers, true, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K,
+            )?;
+            // 0 B workspace delta across the shipping dSpark capacity envelope (rtx-tp1 and rtx-tp2).
+            assert_eq!(pers_plan.owners, coop_plan.owners, "width={width}: persistent decode must have 0 B workspace delta");
+            let expected_shared: usize = pers_plan.owners.iter()
+                .filter(|o| o.name.starts_with("shared."))
+                .map(|o| o.bytes as usize)
+                .sum();
+            let ws = {
+                let _owner = memory_ledger::owner(OWNER);
+                Exl3Workspace::with_manifests_aligned(&library, &pers, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Align64K)?
+            };
+            assert_eq!(ws.bytes(), expected_shared, "width={width}: planner == runtime workspace bytes");
+            assert_eq!(owner_bytes(), expected_shared, "width={width}: ledger == planned workspace bytes");
+            drop(ws);
+            assert_eq!(owner_bytes(), 0);
+
+            // Exl3ReductionPlan accepts uniform persistent decode capacities and rejects mixed persistent/cooperative.
+            let dir = tempfile::tempdir()?;
+            let mut dirs = Vec::new();
+            for m in &pers {
+                let cap = m["capacity"].as_u64().unwrap();
+                let sub = dir.path().join(format!("m{cap}"));
+                std::fs::create_dir_all(&sub)?;
+                std::fs::write(sub.join("v41_exl3.json"), serde_json::to_vec(m)?)?;
+                dirs.push(sub);
+            }
+            let plan = Exl3ReductionPlan::new(&dirs)?;
+            let cap_list: Vec<usize> = caps.iter().map(|&c| c as usize).collect();
+            assert_eq!(plan.execution_index(80, 1, cap_list.iter().copied())?, 2, "width={width}: uniform m80 selected");
+            assert_eq!(plan.execution_index(128, 1, cap_list.iter().copied())?, 3, "width={width}: uniform m128 selected");
+            // Corrupt m80 to drop mul1_routed_decode: Exl3ReductionPlan must never select mismatched m80
+            // (it skips m80 to matching m128).
+            let m80 = dir.path().join("m80/v41_exl3.json");
+            let mut mixed80 = make_manifest(80, width, false);
+            mixed80["mul1_routed_decode"] = serde_json::json!(false);
+            std::fs::write(&m80, serde_json::to_vec(&mixed80)?)?;
+            let skipped = Exl3ReductionPlan::new(&dirs)?;
+            assert_eq!(skipped.execution_index(80, 1, cap_list.iter().copied())?, 3,
+                "width={width}: mismatched m80 must be excluded from decode reduction plan");
+            // Corrupt top decode capacity m128 to drop mul1_routed_decode: must fail closed.
+            let m128 = dir.path().join("m128/v41_exl3.json");
+            let mut mixed128 = make_manifest(128, width, false);
+            mixed128["mul1_routed_decode"] = serde_json::json!(false);
+            std::fs::write(&m128, serde_json::to_vec(&mixed128)?)?;
+            assert!(Exl3ReductionPlan::new(&dirs).is_err(),
+                "width={width}: mixed persistent m1 / coop m128 decode must fail closed");
         }
         Ok(())
     }

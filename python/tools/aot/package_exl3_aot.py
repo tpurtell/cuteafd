@@ -256,6 +256,14 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError(f'EXL3 variant input stage mismatch: {directory}')
         if variant.get('input_format', 'bf16') != meta.get('input_format', 'bf16'):
             raise ValueError(f'EXL3 variant input format mismatch: {directory}')
+        if variant.get('mul1_routed_decode', False) != meta.get('mul1_routed_decode', False):
+            raise ValueError(f'EXL3 variant mul1_routed_decode mismatch: {directory}')
+        if meta.get('mul1_routed_decode') and (
+                manifest['role'] != 'coordinator' or meta['compute'] != [12, 0]
+                or package_codebook != 'mul1' or meta['capacity'] > 128
+                or meta.get('warp_specialized') or meta.get('activations', 'a16') != 'a16'
+                or meta.get('row_addresses')):
+            raise ValueError(f'EXL3 invalid mul1_routed_decode contract: {directory}')
         # The variant records its exact compiled schedule, including defaults.
         # Explicit schedule siblings must still carry a schedule and suffix.
         if variant.get('row_addresses', False) != segments:
@@ -1163,6 +1171,30 @@ def decode_tile(geometry: str, width: int, capacity: int) -> tuple[int, ...] | N
         return None
     tile_n = 256 if width % 256 == 0 and GEOMETRIES[geometry][0] % 256 == 0 else 128
     return (64, tile_n, 64, tile_n)
+
+
+# SM120 persistent MUL1 routed decode (#912 Stage 1): V4.1 backbone (25, 3) already
+# auto-dispatches to W4A16MixedTrellisV41Mul1SM120Decode in SparkInfer; Stage 1 admits
+# V4.1 dSpark MTP (3, 4) across SM120 coordinator decode capacities (<=128, rtx-tp1 & rtx-tp2).
+SM120_MUL1_ROUTED_DECODE_GEOMETRIES = frozenset({('v41_dspark', (3, 4))})
+
+
+def mul1_routed_decode_export(
+    geometry: str,
+    role: str,
+    codebook: str,
+    bits,
+    compact: bool,
+    capacity: int,
+    compute: tuple[int, int] | None,
+) -> bool:
+    """Whether a decode capacity opts into SM120 persistent MUL1 routed decode (#912)."""
+    if (role != 'coordinator' or codebook != 'mul1' or compact
+            or capacity > 128 or compute != (12, 0)):
+        return False
+    if (geometry, tuple(bits)) not in SM120_MUL1_ROUTED_DECODE_GEOMETRIES:
+        return False
+    return _sparkinfer_capabilities_module().supports_routed_mul1_sm120_decode()
 
 
 # Decode-schedule variants: a capacity directory m<capacity>-<name> beside the
@@ -2084,6 +2116,9 @@ def build(args: argparse.Namespace) -> None:
                     options['token_major_rotation'] = True
                 if (limit := swiglu_limit(geometry)) != 10.0:
                     options['swiglu_limit'] = limit
+                if (not ws and mul1_routed_decode_export(
+                        geometry, args.role, codebook, args.bits, compact, capacity, expected_compute)):
+                    options['mul1_routed_decode'] = True
                 default_options = options
                 if (cell := spark_decode_cell(geometry, args.role, profile, capacity,
                                               args.bits)) is not None:
@@ -2222,6 +2257,8 @@ def build(args: argparse.Namespace) -> None:
                     variant['activations'] = meta['activations']
                 if meta.get('decode_schedule') is not None:
                     variant['decode_schedule'] = meta['decode_schedule']
+                if meta.get('mul1_routed_decode'):
+                    variant['mul1_routed_decode'] = True
                 variants.append(variant)
         files = {str(p.relative_to(stage)): {'bytes': p.stat().st_size, 'sha256': digest(p)}
                  for p in sorted(stage.rglob('*')) if p.is_file()}

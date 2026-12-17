@@ -368,7 +368,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            compact_weights: bool = False, row_addresses: bool = False,
            codebook: str = "mcg", activations: str = "a16",
            ling_identity=None, fc2_dtype: str = "fp16",
-           shared_fc1_rotation: bool = False, broadcast_suh: bool = False) -> dict:
+           shared_fc1_rotation: bool = False, broadcast_suh: bool = False,
+           mul1_routed_decode: bool = False) -> dict:
     if ling_identity is not None:
         from ling3_decode_package import LingDecodeIdentity
         if not isinstance(ling_identity, LingDecodeIdentity):
@@ -379,7 +380,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                       swiglu_limit=swiglu_limit, codebook=codebook,
                       warp_specialized=warp_specialized, ws_dynamic_tiles=ws_dynamic_tiles)
         if (actual != ling_identity.exl3_options() or activations != "a16" or fc2_dtype != "fp16" or any((token_major_rotation,
-                wire_input, compact_weights, row_addresses, shared_fc1_rotation, broadcast_suh))
+                wire_input, compact_weights, row_addresses, shared_fc1_rotation, broadcast_suh, mul1_routed_decode))
                 or ws_input_stages is not None or decode_schedule is not None
                 or blocks_per_sm is not None):
             raise ValueError("Ling EXL3 options differ from explicit class")
@@ -390,7 +391,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if activations not in ("a16", "a8"):
         raise ValueError("EXL3 activations must be a16 or a8")
     caps = None
-    if activations == "a8" or shared_fc1_rotation or codebook in ("mul1", "fitq"):
+    if activations == "a8" or shared_fc1_rotation or mul1_routed_decode or codebook in ("mul1", "fitq"):
         import _sparkinfer_capabilities as caps
     if activations == "a8":
         if codebook not in ("fitq", "mul1") or not warp_specialized or routing == "direct" or wire_input:
@@ -413,6 +414,16 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # its own INT8 row per token (the SM120 producer), rotated with row 0 of its table.
     if broadcast_suh and activations != "a8":
         raise ValueError("the broadcast SUH is a FITQ WS A8 export option")
+    if mul1_routed_decode:
+        if (codebook != "mul1" or activations != "a16" or warp_specialized or compact_weights
+                or row_addresses or token_major_rotation or wire_input or shared_fc1_rotation
+                or broadcast_suh or activation not in ("silu", "silu_post_clamp", "situ")
+                or fc2_dtype != "fp16" or route_block != 8 or not 1 <= capacity <= 128):
+            raise ValueError(
+                "SM120 persistent MUL1 routed decode requires non-compact gated A16 BF16-input "
+                "MUL1 decode (capacity 1..128, route_block 8, fp16 fc2)"
+            )
+        caps.require_routed_mul1_sm120_decode()
     if codebook == "mul1" and hasattr(caps, "require_routed_mul1"):
         caps.require_routed_mul1()
     mul1_k2p5 = codebook == "mul1" and list(bits) == MUL1_K2P5_BITS
@@ -575,6 +586,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise ValueError("V4.1 export requires native SM120 or SM121")
     if fitq_q and activations == "a8" and not shared_fc1_rotation and (props.major, props.minor) != (12, 0):
         raise ValueError("FITQ Q WS A8 with separate FC1 rows requires SM120")
+    if mul1_routed_decode and (props.major, props.minor) != (12, 0):
+        raise ValueError("SM120 persistent MUL1 routed decode requires SM120")
     if ling_identity is not None and [props.major, props.minor] != ling_identity.compute:
         raise ValueError("Ling EXL3 target does not match package role")
     workspace_sms = EXL3_AOT_MAX_SMS[(props.major, props.minor)]
@@ -587,6 +600,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         direct = False
     if activation == "relu2" and direct:
         raise ValueError("relu2 EXL3 exports forbid direct top-k routing; use packed routing")
+    if mul1_routed_decode and direct:
+        raise ValueError("SM120 persistent MUL1 routed decode requires packed routing")
     block_m = 8 if direct else route_block
     route_slots = capacity * topk if direct else route_pack_capacity(capacity * topk, block_m, experts, topk=topk)[1]
     route_blocks = route_slots if direct else (route_slots + block_m - 1) // block_m
@@ -631,8 +646,14 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         elif broadcast_suh:
             rotation.update(broadcast_suh=True)
     schedule = {} if decode_schedule is None else {"decode_schedule": decode_schedule}
+    if mul1_routed_decode:
+        schedule["_mul1_routed_decode_override"] = True
     launch = compile_mixed_trellis(**options, direct_topk_routes=direct,
                                   force_blocks_per_sm=blocks_per_sm, **rotation, **schedule)
+    if mul1_routed_decode and not getattr(launch, "v41_mul1_inline_route_pack", False):
+        raise ValueError(
+            "SM120 persistent MUL1 routed decode compiler did not bind W4A16MixedTrellisV41Mul1SM120Decode"
+        )
     if fitq_q and activations == "a8":
         expected = tuple(f"fitq_q{(key - 1000) // 10}k{key % 10}" for key in bits)
         if (getattr(launch, "fitq_q_codes", None) != expected or not launch.broadcast_suh
@@ -764,6 +785,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest["token_major_rotation"] = True
     if getattr(launch, "decode_schedule", None) is not None:
         manifest["decode_schedule"] = launch.decode_schedule
+    if mul1_routed_decode:
+        manifest["mul1_routed_decode"] = True
     if ling_identity is not None:
         manifest["ling_class"] = ling_identity.identity()
     write_bridge(output, manifest)
@@ -833,6 +856,8 @@ def main() -> None:
                         help="A8: one INT8 row per token for both FC1 projections (needs one SUH for every expert)")
     parser.add_argument("--broadcast-suh", action="store_true",
                         help="A8: one INT8 row per token and FC1 projection (needs one SUH for every expert)")
+    parser.add_argument("--mul1-routed-decode", action="store_true",
+                        help="Opt in to SM120 persistent MUL1 routed decode (W4A16MixedTrellisV41Mul1SM120Decode)")
     parser.add_argument("--capability", type=int, choices=(120, 121), default=120,
                         help="Target CUDA compute capability (default: 120)")
     args = parser.parse_args()
@@ -850,7 +875,8 @@ def main() -> None:
            decode_schedule=args.decode_schedule, compact_weights=args.compact_weights,
            row_addresses=args.row_addresses, codebook=args.codebook,
            activations=args.activations, fc2_dtype=args.fc2_dtype,
-           shared_fc1_rotation=args.shared_fc1_rotation, broadcast_suh=args.broadcast_suh)
+           shared_fc1_rotation=args.shared_fc1_rotation, broadcast_suh=args.broadcast_suh,
+           mul1_routed_decode=args.mul1_routed_decode)
     if torch.cuda.is_initialized():
         raise RuntimeError("offline EXL3 export initialized CUDA")
 

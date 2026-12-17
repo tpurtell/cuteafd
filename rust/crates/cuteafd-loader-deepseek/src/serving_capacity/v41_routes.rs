@@ -13,8 +13,8 @@ use std::sync::Mutex;
 /// The widest launch of `wo_a`'s decode program and of the exact programs; a wider step runs in pieces.
 pub const DECODE_ROWS: usize = 128;
 /// The widest launch of a fused decode program (`v41_mul1_decode`, ABI v16): up to here a row does not depend on the rows
-/// beside it.
-pub const FUSED_DECODE_ROWS: usize = 64;
+/// beside it; wider decode steps (`129..=256`) run in bounded `<=128`-row pieces.
+pub const FUSED_DECODE_ROWS: usize = 128;
 pub const MAX_ROWS: usize = 4096;
 const WO_A_CHUNK_ROWS: usize = 768;
 const WO_A_UNPACKED_MIN_ROWS: usize = 2048;
@@ -31,14 +31,15 @@ pub const SLICES: usize = 8;
 pub const SLICE: [usize; 2] = [1024, 4096];
 
 /// What every matrix of a server but `wo_a` decodes with. The fused and the exact programs agree only within rounding, so one
-/// server takes one kind for all its owners: its lanes, the first prefill slot's head and the drafter. Its own decode rows
-/// decide ([`Self::of_server`]), never those of an owner.
+/// server takes one kind for all its owners: its lanes, the first prefill slot's head and the drafter.
+///
+/// Since Stage 1 (`#912`), every server decode width (`1..=256`, including `129..=256` wide lanes) selects [`Self::Fused`]
+/// and runs steps wider than [`FUSED_DECODE_ROWS`] (`128`) in bounded `<=128`-row fused pieces. [`Self::Exact`] is kept
+/// through PR 1 hardware verification so comparative tests can still bind the retained 28 exact exports explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DecodePrograms { Fused, Exact }
 impl DecodePrograms {
-    pub const fn of_server(decode_rows: usize) -> Self {
-        if decode_rows <= FUSED_DECODE_ROWS { Self::Fused } else { Self::Exact }
-    }
+    pub const fn of_server(_decode_rows: usize) -> Self { Self::Fused }
     /// The widest launch. A step of more rows runs in pieces.
     pub const fn widest(self) -> usize { match self { Self::Fused => FUSED_DECODE_ROWS, Self::Exact => DECODE_ROWS } }
 }
@@ -65,7 +66,7 @@ impl FusedDecodePolicy {
     }
     /// Byte size reserved for `x_rot`: `2` B only when pre-rotation is disabled across the entire
     /// `1..=FUSED_DECODE_ROWS` decode range (`pre_rot_thresh >= FUSED_DECODE_ROWS`), otherwise `rows * k * 2`.
-    /// At capacity 64 this matches `v41_fused_xrot_elems(64, k, pre_rot_thresh) * 2` identically (`0 B` delta),
+    /// At capacity 128 this matches `v41_fused_xrot_elems(128, k, pre_rot_thresh) * 2` identically (`0 B` delta),
     /// while eliminating any sub-capacity `x_rot`/`partial` overlap hazard.
     pub const fn x_rot_bytes(self, rows: usize, k: usize) -> usize {
         if self.pre_rot_thresh >= FUSED_DECODE_ROWS { 2 } else { rows * k * 2 }
@@ -74,9 +75,14 @@ impl FusedDecodePolicy {
     pub const fn partial_bytes(self, rows: usize, n: usize) -> usize {
         if self.splits <= 1 { 4 } else { (n / 128) * rows * self.splits * 128 * 4 }
     }
-    /// Exact byte size of `counters` (`v41_fused_counter_ints(n, splits, 8, 8, 1) * 4`).
+    /// Exact byte size of `counters` (`v41_fused_counter_ints(n, splits, 8, 8, max_ms) * 4`).
     pub const fn counter_bytes(self, n: usize) -> usize {
-        if self.splits <= 1 { 4 } else { (n / 128) * FUSED_DECODE_COUNTER_STRIDE_BYTES }
+        if self.splits <= 1 {
+            4
+        } else {
+            let max_ms = if FUSED_DECODE_ROWS > 64 && self.par_red_thresh >= 65 { 2 } else { 1 };
+            (n / 128) * max_ms * FUSED_DECODE_COUNTER_STRIDE_BYTES
+        }
     }
     /// Expected `x_rot` dtype string recorded in the ABI v16 manifest geometry.
     pub const fn x_rot_dtype(self) -> &'static str {
@@ -178,8 +184,7 @@ fn swizzle(blocks: usize, tiles: usize, sms: usize) -> usize {
 
 /// Tile mode (0: 256 rows a tile, 1: 128), swizzle and split-K bytes of the 16-bit prefill GEMM.
 ///
-/// SparkInfer's rule also picks tile mode 2, 64 rows a tile, below 128 rows and for narrow matrices. This engine never
-/// does: it is no faster here, neither to the first token of 64 to 127 tokens nor over long prompts.
+/// Matches SparkInfer's `_v41_routes._prefill_tiles` verbatim (tile mode 2 was removed in `#938`).
 fn prefill_tiles(k: usize, blocks: usize, rows: usize, sms: usize, wo_a: bool) -> (usize, i64, usize) {
     let (wide, narrow) = (rows.div_ceil(256), rows.div_ceil(128));
     let partial = partial_bytes(k, blocks, rows, 256, sms);
@@ -286,8 +291,8 @@ impl Matrix {
         }
     }
 
-    /// Single-launch fused-decode plan at `rows` (`1..=64`), placing `x_rot` at offset `0` and
-    /// `partial` at `x_rot.next_multiple_of(64 KiB)` inside the owner's 64 KiB-aligned shared scratch.
+    /// Single-launch fused-decode plan at `rows` (`1..=FUSED_DECODE_ROWS`, i.e. `1..=128`), placing `x_rot` at
+    /// offset `0` and `partial` at `x_rot.next_multiple_of(64 KiB)` inside the owner's 64 KiB-aligned shared scratch.
     pub fn fused_decode_launch(self, rows: usize, sms: usize) -> Option<Launch> {
         if !(1..=FUSED_DECODE_ROWS).contains(&rows) {
             return None;
@@ -357,7 +362,9 @@ impl Matrix {
     /// Scratch that serves every step of an owner of `rows`.
     pub fn scratch_bytes(self, rows: Rows, sms: usize) -> Result<usize> {
         ensure!((1..=MAX_ROWS).contains(&rows.decode.max(rows.prefill)) && sms > 0, "{self:?}: scratch for {rows:?} on {sms} SMs");
-        // Plans ask for the same few owners over and over.
+        // Plans ask for the same few owners over and over. Key includes every parameter that alters
+        // the launch list (`Matrix`, `Rows` including `DecodePrograms`, `sms`; extend with resolved
+        // prefill precision if dense INT8 changes the launch list in later stages, `#3280`).
         static SEEN: Mutex<BTreeMap<(Matrix, Rows, usize), usize>> = Mutex::new(BTreeMap::new());
         let key = (self, rows, sms);
         if let Some(&bytes) = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) { return Ok(bytes); }
@@ -482,8 +489,8 @@ mod tests {
         [5120, 512, 5, 1], [1280, 32768, 5, 1], [8192, 5120, 5, 1], [5120, 2304, 5, 1], [5120, 1152, 5, 1],
         [2304, 5120, 5, 1], [1152, 5120, 5, 2], [15360, 5120, 4, 1], [15360, 5120, 3, 1]];
 
-    /// Programs, scalars and scratch of every launch at every row count: one digest, computed from SparkInfer's Python rule
-    /// (`_v41_routes.py`) with the two `return 2, ...` branches of its `_prefill_tiles` left out, as [`prefill_tiles`] does.
+    /// Programs, scalars and scratch of every launch at every row count: one digest, matching SparkInfer's Python rule
+    /// (`_v41_routes.py`) verbatim (`#938` removed tile mode 2 from `_prefill_tiles`).
     #[test]
     fn the_port_launches_what_sparkinfer_does() {
         let (mut digest, mut lines) = (0xcbf2_9ce4_8422_2325u64, 0);
@@ -543,20 +550,32 @@ mod tests {
                 }
             }
         }
-        // Decode steps above 128 rows run in pieces, so they take no more than 128. Prefill owes the exact programs nothing.
+        // Explicit Exact decode steps above 128 rows run in pieces, so they take no more than 128. Prefill owes exact nothing.
         let exact = align(128 * 1280 * 2) + align(20) + 128 * 2 * 32768 * 4 + 128 * 32768 * 4;
-        for rows in [128, 129, 256] { assert_eq!(query[1].scratch_bytes(Rows::lane(rows, Step::Decode), 188)?, exact); }
+        for rows in [128, 129, 255, 256] {
+            assert_eq!(query[1].scratch_bytes(Rows::of(rows, Step::Decode, DecodePrograms::Exact), 188)?, exact);
+        }
+        // Fused decode steps above 128 rows also run in bounded <=128-row pieces and stay capped at 128 rows of scratch.
+        let fused_q_b = query[1].scratch_bytes(Rows::lane(128, Step::Decode), 188)?;
+        for rows in [128, 129, 255, 256] {
+            assert_eq!(query[1].scratch_bytes(Rows::lane(rows, Step::Decode), 188)?, fused_q_b);
+        }
+        assert!(fused_q_b < exact, "fused decode scratch ({fused_q_b}) must beat exact ({exact})");
         assert!(query[1].exact_scratch(Rows::lane(2048, Step::Prefill))?.is_none());
         assert!(query[1].scratch_bytes(Rows::lane(2048, Step::Prefill), 188)? < exact);
-        // Zero fused-decode counters when decode == 0 (prefill-only) or decode > 64 (DECODE_ROWS=128) or wo_a-only.
-        assert_eq!((fixed_bytes(&query, Rows::lane(128, Step::Decode), 188), fixed_bytes(&query, Rows::lane(128, Step::Decode), 170)), (776, 776));
+        // Zero fused-decode counters when decode == 0 (prefill-only), Explicit Exact, or wo_a-only.
+        let exact_128 = Rows::of(128, Step::Decode, DecodePrograms::Exact);
+        assert_eq!((fixed_bytes(&query, exact_128, 188), fixed_bytes(&query, exact_128, 170)), (776, 776));
         assert_eq!(fixed_bytes(&query, Rows::lane(2048, Step::Prefill), 188), 776);
-        assert_eq!(fixed_bytes(&[Matrix::WoA { bits: 5 }], Rows::lane(64, Step::Decode), 188), 776);
-        assert_eq!(fused_decode_counter_bytes(&query, Rows::lane(128, Step::Decode)), 0);
-        // At 1 <= decode <= 64, fused-decode counters sit in their own non-aliased region behind the pointer table.
-        assert_eq!(fused_decode_counter_bytes(&query, Rows::lane(64, Step::Decode)), 2560);
-        assert_eq!(fixed_bytes(&query, Rows::lane(64, Step::Decode), 188), fused_decode_counters_offset(188) + 2560);
-        assert_eq!(fixed_bytes(&query, Rows { prefill: 2048, ..Rows::lane(64, Step::Decode) }, 188), fused_decode_counters_offset(188) + 2560);
+        assert_eq!(fixed_bytes(&[Matrix::WoA { bits: 5 }], Rows::lane(128, Step::Decode), 188), 776);
+        assert_eq!(fused_decode_counter_bytes(&query, exact_128), 0);
+        // Across 1..=256 decode rows (including bounded-piece 129/255/256), fused-decode counters sit in their own
+        // non-aliased region behind the pointer table.
+        for decode_rows in [64, 128, 129, 255, 256] {
+            assert_eq!(fused_decode_counter_bytes(&query, Rows::lane(decode_rows, Step::Decode)), 2560);
+            assert_eq!(fixed_bytes(&query, Rows::lane(decode_rows, Step::Decode), 188), fused_decode_counters_offset(188) + 2560);
+        }
+        assert_eq!(fixed_bytes(&query, Rows { prefill: 2048, ..Rows::lane(128, Step::Decode) }, 188), fused_decode_counters_offset(188) + 2560);
         assert!(output[0].scratch_bytes(Rows::lane(4097, Step::Prefill), 188).is_err() && output[0].scratch_bytes(Rows::lane(0, Step::Decode), 188).is_err()
             && scratch_bytes(&[], Rows::lane(64, Step::Decode), 188).is_err());
         Ok(())
@@ -565,8 +584,8 @@ mod tests {
     #[test]
     fn the_fused_decode_port_matches_sparkinfer_policy_and_scratch() -> Result<()> {
         // Every one of the 25 plain dense V4.1 shapes (3 K6, 8 K5, 7 K4, 7 K3) matches SparkInfer's
-        // V41_MUL1_DECODE_POLICY and capacity-64 v41_mul1_decode_scratch_bytes, and reserves safe
-        // x_rot bytes across all rows 1..=64.
+        // V41_MUL1_DECODE_POLICY and capacity-128 v41_mul1_decode_scratch_bytes, and reserves safe
+        // x_rot bytes across all rows 1..=128.
         let mut all_shapes = vec![
             (5120, 129280, 6, 1, true), (5120, 64640, 6, 1, true), (1280, 4096, 6, 1, false),
             (5120, 1280, 5, 1, false), (5120, 512, 5, 1, false), (1280, 32768, 5, 1, false),
@@ -581,30 +600,33 @@ mod tests {
         ];
         all_shapes.sort();
         let (mut digest, mut lines) = (0xcbf2_9ce4_8422_2325u64, 0usize);
-        let mut cap64_digest = 0xcbf2_9ce4_8422_2325u64;
+        let mut cap128_digest = 0xcbf2_9ce4_8422_2325u64;
         for &(k, n, bits, side, f32) in &all_shapes {
             let m = Matrix::Dense { k, n, bits, side, f32 };
             let policy = m.fused_decode_policy().expect("missing fused decode policy");
-            assert!(m.uses_fused_decode(Rows::lane(1, Step::Decode)) && m.uses_fused_decode(Rows::lane(64, Step::Decode)));
-            assert!(m.uses_fused_decode(Rows { prefill: 2048, ..Rows::lane(64, Step::Decode) }));
-            assert!(!m.uses_fused_decode(Rows::lane(65, Step::Decode)) && !m.uses_fused_decode(Rows::lane(128, Step::Decode)));
+            for decode_rows in [1, 64, 65, 128, 129, 255, 256] {
+                assert!(m.uses_fused_decode(Rows::lane(decode_rows, Step::Decode)));
+                assert!(m.exact_scratch(Rows::lane(decode_rows, Step::Decode))?.is_none());
+            }
+            assert!(m.uses_fused_decode(Rows { prefill: 2048, ..Rows::lane(128, Step::Decode) }));
             assert!(!m.uses_fused_decode(Rows::lane(2048, Step::Prefill)));
-            assert_eq!(m.fused_decode_counter_bytes(Rows::lane(65, Step::Decode)), 0);
-            assert_eq!(m.fused_decode_counter_bytes(Rows::lane(128, Step::Decode)), 0);
+            assert!(!m.uses_fused_decode(Rows::of(128, Step::Decode, DecodePrograms::Exact)));
             assert_eq!(m.fused_decode_counter_bytes(Rows::lane(2048, Step::Prefill)), 0);
-            let cnt = m.fused_decode_counter_bytes(Rows::lane(64, Step::Decode));
+            assert_eq!(m.fused_decode_counter_bytes(Rows::of(128, Step::Decode, DecodePrograms::Exact)), 0);
+            let cnt = m.fused_decode_counter_bytes(Rows::lane(128, Step::Decode));
+            assert_eq!(m.fused_decode_counter_bytes(Rows::lane(256, Step::Decode)), cnt);
             let name = m.fused_decode_program().expect("fused decode program stem");
             assert_eq!(Matrix::from_fused_decode_program(&name), Some(m), "round-trip parse {name}");
             assert!(!name.contains("_trellis_"), "must stay distinct from Kimi DecodeBuckets filter: {name}");
             assert!(format!("dense_trellis_k6_{name}").len() < 128);
-            let x64 = policy.x_rot_bytes(FUSED_DECODE_ROWS, k);
-            let p64 = policy.partial_bytes(FUSED_DECODE_ROWS, n);
-            let cap64_line = format!(
-                "{name} {} {} {} {} {} {x64} {p64} {cnt}\n",
+            let x128 = policy.x_rot_bytes(FUSED_DECODE_ROWS, k);
+            let p128 = policy.partial_bytes(FUSED_DECODE_ROWS, n);
+            let cap128_line = format!(
+                "{name} {} {} {} {} {} {x128} {p128} {cnt}\n",
                 policy.splits, policy.k_granularity, policy.pre_rot_thresh, policy.par_red_thresh, policy.mma_mode,
             );
-            for byte in cap64_line.bytes() {
-                cap64_digest = (cap64_digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            for byte in cap128_line.bytes() {
+                cap128_digest = (cap128_digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
             }
             for rows in 1..=FUSED_DECODE_ROWS {
                 let launch = m.fused_decode_launch(rows, 188).expect("fused decode launch");
@@ -626,14 +648,13 @@ mod tests {
                 }
                 lines += 1;
             }
-            // At decode <= 64, fused decode replaces exact_scratch completely; at decode > 64, exact_scratch stays.
-            assert!(m.exact_scratch(Rows::lane(64, Step::Decode))?.is_none());
-            assert!(m.exact_scratch(Rows { prefill: 2048, ..Rows::lane(64, Step::Decode) })?.is_none());
-            assert!(m.exact_scratch(Rows::lane(65, Step::Decode))?.is_some());
-            assert!(m.exact_scratch(Rows::lane(128, Step::Decode))?.is_some());
+            assert!(m.fused_decode_launch(0, 188).is_none());
+            assert!(m.fused_decode_launch(FUSED_DECODE_ROWS + 1, 188).is_none());
+            assert!(m.exact_scratch(Rows { prefill: 2048, ..Rows::lane(128, Step::Decode) })?.is_none());
+            assert!(m.exact_scratch(Rows::of(128, Step::Decode, DecodePrograms::Exact))?.is_some());
         }
-        assert_eq!(cap64_digest, 0xf480_78cf_cebe_fa7d);
-        assert_eq!((lines, digest), (1600, 0x3f06_963c_af96_5035));
+        assert_eq!(cap128_digest, 0x437f_885f_5b85_3e3d);
+        assert_eq!((lines, digest), (3200, 0xf38c_371a_c1c0_befb));
         for bad in [
             "v41_wo_a_ingress_bf16",
             "v41_mul1_decode_k05_s1_i5120_o1280_bf16",
@@ -643,52 +664,100 @@ mod tests {
         ] {
             assert_eq!(Matrix::from_fused_decode_program(bad), None, "must reject {bad}");
         }
-        // Full head (`splits=1`, bf16_f32) drops scratch from ~199 MB (190 MiB) to ~640 KiB with 4 B counters;
-        // TP2 head (`splits=2`, f16_f16_k128) drops from ~100 MB (95 MiB) to ~32.2 MiB with 129,280 B counters.
+        // At DECODE_ROWS=128:
+        // - TP1 head (`splits=1`, bf16_f32) drops scratch from 398,459,136 B (380.00 MiB) to 1,310,976 B (1.25 MiB)
+        //   (-397,148,160 B = -378.75 MiB), with 4 B counters;
+        // - TP2 head (`splits=2`, f16_f16_k128) drops from 199,885,056 B (190.63 MiB) to 67,502,080 B (64.38 MiB)
+        //   (-132,382,976 B = -126.25 MiB/rank, -252.50 MiB total across TP2), with 129,280 B counters.
         let head = Matrix::Dense { k: 5120, n: 129280, bits: 6, side: 1, f32: true };
         let head_tp2 = Matrix::Dense { k: 5120, n: 64640, bits: 6, side: 1, f32: true };
-        assert_eq!(head.scratch_bytes(Rows::lane(64, Step::Decode), 188)?, 655_616);
-        assert_eq!(head.fused_decode_counter_bytes(Rows::lane(64, Step::Decode)), 4);
-        assert_eq!(head_tp2.scratch_bytes(Rows::lane(64, Step::Decode), 188)?, 33_751_040);
-        assert_eq!(head_tp2.fused_decode_counter_bytes(Rows::lane(64, Step::Decode)), 129_280);
-        // Output owner (wo_a + wo_b) at decode 64 fits inside wo_a's exact 12 MiB (zero +64 KiB pad!).
+        assert_eq!(head.scratch_bytes(Rows::of(128, Step::Decode, DecodePrograms::Exact), 188)?, 398_459_136);
+        assert_eq!(head.scratch_bytes(Rows::lane(128, Step::Decode), 188)?, 1_310_976);
+        assert_eq!(head.fused_decode_counter_bytes(Rows::lane(128, Step::Decode)), 4);
+        assert_eq!(head_tp2.scratch_bytes(Rows::of(128, Step::Decode, DecodePrograms::Exact), 188)?, 199_885_056);
+        assert_eq!(head_tp2.scratch_bytes(Rows::lane(128, Step::Decode), 188)?, 67_502_080);
+        assert_eq!(head_tp2.fused_decode_counter_bytes(Rows::lane(128, Step::Decode)), 129_280);
+        // Output owner (wo_a + wo_b) at decode 128 fits inside wo_a's exact 24 MiB (zero +64 KiB pad!).
         let output = [Matrix::WoA { bits: 5 }, dense(8192, 5120, 5, 1)];
-        assert_eq!(scratch_bytes(&output, Rows::lane(64, Step::Decode), 188)?, 12 << 20);
-        assert_eq!(owner_bytes(&output, Rows::lane(64, Step::Decode), 188)?[0], 12 << 20);
+        assert_eq!(scratch_bytes(&output, Rows::lane(128, Step::Decode), 188)?, 24 << 20);
+        assert_eq!(owner_bytes(&output, Rows::lane(128, Step::Decode), 188)?[0], 24 << 20);
         Ok(())
     }
 
     /// Owners wider or narrower than their server's decode steps decode with its programs: the drafter's chain and head, and
-    /// the 64-row head of the first prefill slot.
+    /// the 64-row head of the first prefill slot. All server caps 1..=256 use fused decode in bounded <=128-row pieces,
+    /// while explicit `Exact` stays distinct in `SEEN`.
     #[test]
     fn an_owner_decodes_with_the_programs_of_its_server() -> Result<()> {
         use DecodePrograms::{Exact, Fused};
-        assert_eq!([1, 8, 64, 65, 128, 256].map(DecodePrograms::of_server), [Fused, Fused, Fused, Exact, Exact, Exact]);
+        assert_eq!(
+            [1, 8, 64, 65, 128, 129, 224, 255, 256].map(DecodePrograms::of_server),
+            [Fused; 9],
+        );
         let (head, chain, wo_a) = (Matrix::Dense { k: 5120, n: 129280, bits: 6, side: 1, f32: true }, dense(8192, 5120, 4, 1), Matrix::WoA { bits: 4 });
         for matrix in [head, chain] {
-            for rows in [1, 64, 65, 224] {
+            for rows in [1, 64, 65, 128, 129, 224, 255, 256] {
                 let (fused, exact) = (Rows::of(rows, Step::Decode, Fused), Rows::of(rows, Step::Decode, Exact));
-                assert_eq!((matrix.piece(fused), matrix.piece(exact)), (rows.min(64), rows.min(128)));
+                assert_eq!((matrix.piece(fused), matrix.piece(exact)), (rows.min(128), rows.min(128)));
                 assert!(matrix.exact_scratch(fused)?.is_none() && matrix.exact_scratch(exact)?.is_some());
                 assert_eq!(matrix.programs(fused, 188), BTreeSet::from([matrix.fused_decode_program().unwrap()]));
                 assert!(matrix.programs(exact, 188).is_empty() && matrix.fused_decode_counter_bytes(exact) == 0);
-                assert_eq!(matrix.scratch_bytes(fused, 188)?, matrix.scratch_bytes(Rows::of(rows.min(64), Step::Decode, Fused), 188)?);
+                assert_eq!(matrix.scratch_bytes(fused, 188)?, matrix.scratch_bytes(Rows::of(rows.min(128), Step::Decode, Fused), 188)?);
+                // `SEEN` cache must keep Fused and Exact scratch sizes distinct for identical (matrix, rows, sms).
+                assert_ne!(matrix.scratch_bytes(fused, 188)?, matrix.scratch_bytes(exact, 188)?);
             }
         }
         // `wo_a` has one decode program for both, in pieces of up to 128 rows.
-        for rows in [64, 224] {
+        for rows in [64, 128, 129, 224, 255, 256] {
             assert_eq!(wo_a.scratch_bytes(Rows::of(rows, Step::Decode, Fused), 188)?, wo_a.scratch_bytes(Rows::of(rows, Step::Decode, Exact), 188)?);
         }
         Ok(())
     }
 
     #[test]
+    fn wide_decode_129_255_256_uses_bounded_128_row_fused_pieces_and_keeps_a8_guard() -> Result<()> {
+        use cuteafd_loader_placement::plan::fitq_prefill::Request;
+        let head = Matrix::Dense { k: 5120, n: 129280, bits: 6, side: 1, f32: true };
+        let head_tp2 = Matrix::Dense { k: 5120, n: 64640, bits: 6, side: 1, f32: true };
+        let shared_down_tp2 = Matrix::Dense { k: 1152, n: 5120, bits: 5, side: 2, f32: false };
+        let wkv = dense(5120, 512, 5, 1);
+        let mtp_main = dense(15360, 5120, 4, 1);
+        for cap in [129usize, 255, 256] {
+            let rows = Rows::lane(cap, Step::Decode);
+            assert_eq!(DecodePrograms::of_server(cap), DecodePrograms::Fused);
+            for m in [head, head_tp2, shared_down_tp2, wkv, mtp_main] {
+                assert_eq!(m.piece(rows), FUSED_DECODE_ROWS);
+                assert!(m.uses_fused_decode(rows));
+                assert!(m.exact_scratch(rows)?.is_none());
+                assert_eq!(m.scratch_bytes(rows, 188)?, m.scratch_bytes(Rows::lane(128, Step::Decode), 188)?);
+                assert_eq!(m.fused_decode_counter_bytes(rows), m.fused_decode_counter_bytes(Rows::lane(128, Step::Decode)));
+                assert_eq!(m.programs(rows, 188), BTreeSet::from([m.fused_decode_program().unwrap()]));
+                assert_eq!(owner_bytes(&[m], rows, 188)?, owner_bytes(&[m], Rows::lane(128, Step::Decode), 188)?);
+            }
+            // Wide-lane routed A8 guard (`fitq_prefill.rs:49-57`) stays strictly enforced above 128 rows.
+            assert_eq!(Request::Auto.for_decode_rows(cap as u32)?, Request::Exact);
+            assert_eq!(Request::Exact.for_decode_rows(cap as u32)?, Request::Exact);
+            assert!(Request::Int8.for_decode_rows(cap as u32).is_err());
+        }
+        // Up to 128 decode rows, routed A8 requests pass through unchanged.
+        for cap in [64u32, 128] {
+            for req in [Request::Auto, Request::Int8, Request::Exact] {
+                assert_eq!(req.for_decode_rows(cap)?, req);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn x_rot_bytes_reserves_full_rows_whenever_pre_rot_thresh_below_cap() {
-        // Shapes with pre_rot_thresh < 64 reserve rows * k * 2 even when rows <= pre_rot_thresh,
-        // preventing any sub-capacity x_rot/partial overlap at 0 B cost at capacity 64.
+        // Every V4.1 shape now has pre_rot_thresh < 128 (including wkv with pre_rot_thresh=64),
+        // reserving rows * k * 2 across 1..=128 (at cap 128, wkv x_rot rises from 2 B to 1.25 MiB).
         for (k, n, bits, side, f32, expected_prt) in [
-            (5120, 1280, 5, 1, false, 16),   // wq_a K5 (rows 8, 12, 16 <= pre_rot_thresh=16)
-            (1280, 4096, 6, 1, false, 32),   // indexer_q_b K6 (rows 8, 12, 16 <= pre_rot_thresh=32)
+            (5120, 1280, 5, 1, false, 16),   // wq_a K5
+            (5120, 512, 5, 1, false, 64),    // wkv K5 (pre_rot_thresh=64 < cap=128)
+            (5120, 512, 4, 1, false, 64),    // wkv K4
+            (5120, 512, 3, 1, false, 64),    // wkv K3
+            (1280, 4096, 6, 1, false, 32),   // indexer_q_b K6
             (1152, 5120, 5, 2, false, 32),   // shared_down_tp2 K5
             (5120, 2304, 5, 1, false, 8),    // shared_gate_up K5
             (5120, 129280, 6, 1, true, 2),   // head K6
@@ -698,7 +767,7 @@ mod tests {
             let policy = m.fused_decode_policy().expect("fused decode policy");
             assert_eq!(policy.pre_rot_thresh, expected_prt);
             assert!(policy.pre_rot_thresh < FUSED_DECODE_ROWS);
-            for rows in [8, 12, 16, 64] {
+            for rows in [8, 12, 16, 64, 65, 128] {
                 assert_eq!(policy.x_rot_bytes(rows, k), rows * k * 2, "{m:?} rows={rows}");
                 let launch = m.fused_decode_launch(rows, 188).expect("launch");
                 let (_, x_off, x_bytes) = launch.scratch[0];
@@ -707,22 +776,21 @@ mod tests {
                 assert!(p_off >= rows * k * 2 && p_off % FUSED_DECODE_SCRATCH_ALIGN == 0);
             }
         }
-        // Only shapes with pre_rot_thresh >= 64 (wkv K3/K4/K5) use the 2 B dummy x_rot buffer.
-        for bits in [3, 4, 5] {
-            let m = Matrix::Dense { k: 5120, n: 512, bits, side: 1, f32: false };
-            let policy = m.fused_decode_policy().expect("wkv policy");
-            assert_eq!(policy.pre_rot_thresh, FUSED_DECODE_ROWS);
-            for rows in [8, 12, 16, 64] {
-                assert_eq!(policy.x_rot_bytes(rows, 5120), 2, "wkv K{bits} rows={rows}");
-            }
-        }
+        // Only a policy with pre_rot_thresh >= FUSED_DECODE_ROWS (128) uses the 2 B dummy x_rot buffer.
+        let no_prerot = FusedDecodePolicy { splits: 40, k_granularity: 128, pre_rot_thresh: FUSED_DECODE_ROWS, par_red_thresh: 2, mma_mode: "f16_f16_k128" };
+        assert_eq!(no_prerot.x_rot_bytes(128, 5120), 2);
+        // counter_bytes mirrors v41_mul1_decode.py max_ms=2 whenever cap > 64 and par_red_thresh >= 65.
+        let wide_par_red = FusedDecodePolicy { splits: 2, k_granularity: 128, pre_rot_thresh: 0, par_red_thresh: 65, mma_mode: "f16_f16_k128" };
+        assert_eq!(wide_par_red.counter_bytes(512), (512 / 128) * 2 * FUSED_DECODE_COUNTER_STRIDE_BYTES);
     }
 
     #[test]
     fn a_matrix_names_its_programs_and_refuses_another_code() -> Result<()> {
         let names = |matrix: Matrix, rows| matrix.programs(rows, 188).into_iter().collect::<Vec<_>>();
         assert_eq!(names(dense(5120, 1280, 5, 1), Rows::lane(64, Step::Decode)), ["v41_mul1_decode_k5_s1_i5120_o1280_bf16"]);
-        assert!(names(dense(5120, 1280, 5, 1), Rows::lane(256, Step::Decode)).is_empty());
+        assert_eq!(names(dense(5120, 1280, 5, 1), Rows::lane(128, Step::Decode)), ["v41_mul1_decode_k5_s1_i5120_o1280_bf16"]);
+        assert_eq!(names(dense(5120, 1280, 5, 1), Rows::lane(256, Step::Decode)), ["v41_mul1_decode_k5_s1_i5120_o1280_bf16"]);
+        assert!(names(dense(5120, 1280, 5, 1), Rows::of(256, Step::Decode, DecodePrograms::Exact)).is_empty());
         assert_eq!(names(dense(5120, 64640, 6, 1), Rows::lane(64, Step::Prefill)), ["v41_h128_ingress_bf16", "v41_prefill_a16_k6_s1_f32"]);
         assert_eq!(
             dense(5120, 64640, 6, 1).package_programs(Rows { prefill: 64, ..Rows::lane(256, Step::Decode) }, 188).into_iter().collect::<Vec<_>>(),
