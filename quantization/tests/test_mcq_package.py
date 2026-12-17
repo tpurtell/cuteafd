@@ -707,7 +707,7 @@ def test_every_command_resolves_a_bare_cuda_to_an_indexed_device(tmp_path, monke
     that device's memory before anything else."""
     from mcq import probe
     seen = []
-    recipe = SimpleNamespace(output=tmp_path / "out", adapter="x", contract=lambda: SimpleNamespace(host_class="rtx"))
+    recipe = SimpleNamespace(output=tmp_path / "out", adapter="x", expert_widths=None, contract=lambda: SimpleNamespace(host_class="rtx"))
     monkeypatch.setattr(cli, "_run", lambda recipe, root, device, *rest: seen.append(device))
     monkeypatch.setattr(cli, "_verify", lambda recipe, root, device, *rest: seen.append(device))
     monkeypatch.setattr(probe, "run", lambda *args, device, **rest: seen.append(device))
