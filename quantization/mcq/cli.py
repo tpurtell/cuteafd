@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import faulthandler
+import itertools
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, fields
 import json
@@ -56,7 +57,8 @@ RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "
 # And ``expert_widths``, two widths of the codebook such as [3, 4] or [4, 4.5]: the routed-expert matrices of the one
 # package take them, chosen inside the pass (``allocate``). ``expert_target`` is the mean of every decoder layer, such as
 # 4.125, and must give each layer a whole number of matrices; without it, half of them take each width. ``expert_bits``
-# stays the width of a drafter's experts.
+# stays the width of a drafter's experts. Several pairs, such as [[3, 3.5], [3, 4]], make one package each with the same
+# mean; a matrix is encoded once per width that any of them gives it.
 LONG_CONTEXT = ("full", "windowed")
 INPUT_SCALES = ("gated", "signs")
 
@@ -119,20 +121,25 @@ class Recipe:
         if not isinstance(numerics, dict) or not {"covariance", "host_class"} <= numerics.keys() <= allowed:
             raise ValueError(f"[numerics] pins covariance and host_class, and may pin {sorted(allowed)}")
         if mix is not None:
-            if (not isinstance(mix, list) or len(mix) != 2 or not all(map(naming.is_width, mix)) or not mix[0] < mix[1]
+            pairs = mix if isinstance(mix, list) and mix and all(isinstance(pair, list) for pair in mix) else [mix]
+            if (not all(isinstance(pair, list) and len(pair) == 2 and all(map(naming.is_width, pair))
+                        and pair[0] < pair[1] for pair in pairs) or len({tuple(pair) for pair in pairs}) != len(pairs)
                     or len(codebooks) != 1 or refit or variants[0][1] != bits):
-                raise ValueError("expert_widths is two widths, the lower one first, for a recipe with one codebook at "
-                                 "expert_bits and no scale refit")
-            target = sum(mix) / 2 if target is None else target
-            if type(target) not in (int, float) or not mix[0] < target < mix[1]:
+                raise ValueError("expert_widths is two widths, the lower one first, or a list of such pairs, for a recipe "
+                                 "with one codebook at expert_bits and no scale refit")
+            if target is None and len(pairs) > 1:
+                raise ValueError("several pairs of expert_widths need an expert_target")
+            target = sum(pairs[0]) / 2 if target is None else target
+            if type(target) not in (int, float) or not all(low < target < high for low, high in pairs):
                 raise ValueError(f"expert_target is a number between the two widths, not {target!r}")
+            mix = tuple(map(tuple, pairs))
             target = int(target) if target == int(target) else target
         elif target is not None:
             raise ValueError("expert_target needs expert_widths")
         return cls(document["adapter"], Path(document["source"]),
                    tuple(entry if isinstance(entry, str) else dict(entry) for entry in codebooks), bits, tuple(widths),
                    document["panel_revision"], dict(numerics), Path(document["output"]),
-                   refit, long_context, rotation, input_scales, None if mix is None else tuple(mix), target)
+                   refit, long_context, rotation, input_scales, mix, target)
 
     def contract(self):
         from .calibrate import NumericContract
@@ -152,7 +159,7 @@ class Recipe:
                     **({"refit_scales": self.refit_scales} if self.refit_scales else {}),
                     **({"rotation": self.rotation} if self.rotation != "128" else {}),
                     **({"input_scales": self.input_scales} if self.input_scales != "gated" else {}),
-                    **({"expert_widths": list(self.expert_widths), "expert_target": self.expert_target}
+                    **({"expert_widths": list(map(list, self.expert_widths)), "expert_target": self.expert_target}
                        if self.expert_widths else {}))
 
 
@@ -163,8 +170,8 @@ def _variant(entry, bits):
 @dataclass(frozen=True)
 class Package:
     """One package of a pass: its codebook, routed-expert width, name, directory and receipt root, whether it is
-    the refitted one of a pair (``refit_scales``; None for a package that has no pair), its rotation policy
-    and whether its core matrices may keep their own input scales."""
+    the refitted one of a pair (``refit_scales``; None for a package that has no pair), its rotation policy,
+    whether its core matrices may keep their own input scales, and the two widths of a mix."""
     codebook: str
     expert_bits: int
     name: str
@@ -173,6 +180,7 @@ class Package:
     refit: bool | None = None
     rotation: rotating.Rotation = rotating.NARROW
     input_scales: str = "gated"
+    widths: tuple | None = None
 
     def codec(self, refit_scales=0):
         from . import encode
@@ -198,10 +206,10 @@ def packages(recipe, source, root):
         if recipe.input_scales != "gated" and codebook != "fitq":
             raise ValueError(f"input_scales = \"{recipe.input_scales}\" is for fitq; {codebook} has no input scales")
         paired = recipe.refit_scales and not encode.always_refits(codebook)
-        for refit in (False, True) if paired else (None,):
-            name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=bool(refit), widths=recipe.expert_widths)
+        for refit, widths in itertools.product((False, True) if paired else (None,), recipe.expert_widths or (None,)):
+            name = naming.package_name(source.repo, codebook, bits, mc=mc, refit=bool(refit), widths=widths)
             rows.append(Package(codebook, bits, name, recipe.output / name, Path(root) / "packages" / name, refit,
-                                policy, recipe.input_scales))
+                                policy, recipe.input_scales, widths))
     return rows
 
 
@@ -297,10 +305,12 @@ def _pilot(adapter_class, source, recipe, layers):
 
 def _output_key(recipe, package):
     """The package's key in the journal's per-unit evidence: its codebook, with the expert width
-    when that differs from the recipe's (two packages of one codebook), and ``-refit`` for the refitted one of a
-    pair."""
+    when that differs from the recipe's (two packages of one codebook) or the widths of a mix, and ``-refit`` for the
+    refitted one of a pair."""
     key = package.codebook
-    if package.expert_bits != recipe.expert_bits:
+    if package.widths is not None:
+        key += f"-k{'-'.join(map(naming.width_tag, package.widths))}"
+    elif package.expert_bits != recipe.expert_bits:
         key += f"-k{naming.width_tag(package.expert_bits)}"
     return key + ("-refit" if package.refit else "")
 
@@ -313,12 +323,13 @@ def _planned(adapter_class, source, recipe, adapter, units, bits):
     return adapter_class(source, [], units=units, **_options(recipe, bits))
 
 
-def _plan(recipe, adapter, codebook):
-    """The file plan at the recipe's rotation; a plain package exactly when the recipe asks for one."""
+def _plan(recipe, adapter, codebook, widths=None):
+    """The file plan at the recipe's rotation; a plain package exactly when the recipe asks for one. ``widths``: the
+    package's, when it is a mix."""
     from . import writer
     rotation = rotating.for_recipe(recipe.rotation, type(adapter)) if codebook.states_rotation else rotating.NARROW
-    mix = None if recipe.expert_widths is None else allocate.Split(
-        recipe.expert_widths, recipe.expert_target, allocate.matrices(adapter), codebook)
+    mix = None if widths is None else allocate.Split(
+        widths, recipe.expert_target, allocate.matrices(adapter), codebook)
     plan = writer.Plan(adapter, codebook, rotation=rotation, mix=mix)
     if plan.plain != (not recipe.core_widths):
         raise ValueError(f"core widths {list(recipe.core_widths)} but the adapter plans "
@@ -369,7 +380,7 @@ def audit(recipe, root, *, layers=None):
     rows = {}
     for package in packages(recipe, source, root):
         plan = _plan(recipe, _planned(adapter_class, source, recipe, adapter, scope, package.expert_bits),
-                     package.codec().codebook)
+                     package.codec().codebook, package.widths)
         stacks = {}
         for filename in plan.files:
             row = stacks.setdefault(plan.stacks[filename], dict(files=0, bytes=0))
@@ -407,10 +418,14 @@ def _pass(recipe, root, source, scope):
 
 
 def _outputs(recipe, rows, codecs, sinks):
+    """The pass's outputs. Only one with a sink is a mix: the probe writes nothing and runs every layer at one width."""
     from . import calibrate
+    if not sinks and recipe.expert_widths is not None:
+        rows = rows[:1]
     return [calibrate.Output(codecs[row.codebook], sinks.get(row.name),
                              expert_bits=row.expert_bits if recipe.expert_widths is None else recipe.expert_bits,
-                             name=_output_key(recipe, row), scales={None: None, False: "plain", True: "refit"}[row.refit])
+                             name=_output_key(recipe, row), scales={None: None, False: "plain", True: "refit"}[row.refit],
+                             mix=sinks[row.name].plan.mix if row.name in sinks else None)
             for row in rows]
 
 
@@ -595,7 +610,7 @@ def _stop_stalled(journal, progress):
 
 
 def _stored_widths(recipe, row):
-    return (row.expert_bits,) if recipe.expert_widths is None else tuple(sorted({*recipe.expert_widths, recipe.expert_bits}))
+    return (row.expert_bits,) if row.widths is None else tuple(sorted({*row.widths, recipe.expert_bits}))
 
 
 def _code_record(recipe, codec, row):
@@ -623,7 +638,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
     contract = recipe.contract()
     profile = profiles.profile(contract.host_class)
     plans = {row.name: _plan(recipe, _planned(adapter_class, source, recipe, adapter, scope, row.expert_bits),
-                             codecs[row.codebook].codebook) for row in rows}
+                             codecs[row.codebook].codebook, row.widths) for row in rows}
     identity = _identity(recipe, root, source, adapter, units=adapter.units())
     provenance = dict(schema="cuteafd-mcq-v1", identity=journaling.digest(identity),
                       source=dict(repo=source.repo, revision=source.revision), fork=identity["fork"],
@@ -680,7 +695,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                 calibrate.CausalPass(adapter, prefetcher, journal, _outputs(recipe, rows, codecs, sinks),
                                      contract=contract, profile=profile, device=device, workers=workers,
                                      witness=witness, hooks=dict(hooks or {}, seal=seal), held_out=held_out,
-                                     reply_ref=sums, carried=carried, mix=mix, mix_room=room,
+                                     reply_ref=sums, carried=carried, mix_room=room,
                                      attention_in_memory=in_memory, beside_encode=beside).run()
         result = dict(status="pilot", units=journal.sealed, output=str(recipe.output),
                       packages={row.name: dict(codebook=row.codebook, expert_bits=row.expert_bits,
@@ -721,7 +736,7 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
     codec = package.codec()
     options = _options(recipe, None if recipe.expert_widths is not None else package.expert_bits)
     subject = adapter_class(source, [], units=_pilot(adapter_class, source, recipe, layers), **options)
-    plan = _plan(recipe, subject, codec.codebook)
+    plan = _plan(recipe, subject, codec.codebook, package.widths)
     done = json.loads((root / "run.json").read_text()) if (root / "run.json").exists() else {}
     if done.get("identity") != journaling.digest(_identity(recipe, root, source, subject, units=subject.units())):
         raise ValueError("this needs a finished run of the same source, recipe, numerics contract, pins, corpus, code "

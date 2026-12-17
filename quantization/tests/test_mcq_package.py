@@ -976,7 +976,7 @@ def test_a_mix_records_both_codes_and_checks_each_width(widths, names):
     from quantization.mcq import cli
     codec = encode.ForkCodec("fitq")
     reference = verify.engine_reference(codec.codebook)
-    record = cli._code_record(SimpleNamespace(core_widths=(6, 8), expert_widths=widths, expert_bits=4), codec, SimpleNamespace(expert_bits=3.25))
+    record = cli._code_record(SimpleNamespace(core_widths=(6, 8), expert_bits=4), codec, SimpleNamespace(expert_bits=3.25, widths=widths))
     assert record["expert_code"] == [dict(name=name, beam=1024) for name in names]
     assert ("engine_decode_check" in record) == (3.5 in widths)
     for bits in widths:
