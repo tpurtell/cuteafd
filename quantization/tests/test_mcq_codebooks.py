@@ -37,6 +37,11 @@ PROVENANCE_FILES = {"cuteafd-mc.json", "quantize_config.json", "quantize_config.
 TOOL_COMMIT = "c0ffee" + "0" * 34
 
 
+def beam(codebook):
+    """What only a FITQ package's provenance says besides: the beam of its encodes."""
+    return {"fitq_keep": 1024} if codebook == "fitq" else {}
+
+
 # Package and repository names.
 
 @pytest.mark.parametrize("repo,codebook,bits,mc,name", [
@@ -218,7 +223,7 @@ def test_one_pass_writes_one_named_package_per_codebook(triple, snapshot):
         directory = output / NAMES[codebook]
         for view in mc_package.mc_manifest.FILES.values():
             metadata = json.loads((directory / view[2]).read_text())
-            assert metadata["meta"]["provenance"] == dict(provenance, codebook=codebook, expert_bits=4)
+            assert metadata["meta"]["provenance"] == dict(provenance, codebook=codebook, expert_bits=4, **beam(codebook))
 
 
 def test_every_package_is_a_complete_valid_mc_package(triple, snapshot):
@@ -406,8 +411,8 @@ def test_each_package_is_what_a_single_codebook_run_writes(triple, singles):
         for name in PROVENANCE_FILES:
             single, both = json.loads(ours[name]), json.loads(theirs[name])
             if name != "cuteafd-mc.json":
-                assert single["meta"]["provenance"] == dict(single_provenance, codebook=codebook, expert_bits=4)
-                assert both["meta"]["provenance"] == dict(joint_provenance, codebook=codebook, expert_bits=4)
+                assert single["meta"]["provenance"] == dict(single_provenance, codebook=codebook, expert_bits=4, **beam(codebook))
+                assert both["meta"]["provenance"] == dict(joint_provenance, codebook=codebook, expert_bits=4, **beam(codebook))
             assert normalized(single, files=differing) == normalized(both, files=differing), name
         # One calibration: the same Hessians and routes; this codebook's encodes alone. The boundaries agree where
         # both runs replay the held-out records, which only a FITQ run does.
@@ -659,7 +664,7 @@ def test_one_encode_writes_the_package_without_and_with_the_refit(refitted, snap
         assert differing <= PROVENANCE_FILES and "per-module-errors.csv" not in differing
         if codebook not in REFIT:
             metadata = json.loads((output / NAMES[codebook] / mc_package.mc_manifest.FILES["original"][2]).read_text())
-            assert metadata["meta"]["provenance"] == dict(run["provenance"], codebook=codebook, expert_bits=4)
+            assert metadata["meta"]["provenance"] == dict(run["provenance"], codebook=codebook, expert_bits=4, **beam(codebook))
             continue
         # With the refit: the same codes and every other byte; only the refitted scale tensors differ.
         adapter, plan = plan_of(snapshot, codebook)
