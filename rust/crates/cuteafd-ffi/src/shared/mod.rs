@@ -5,6 +5,7 @@
 pub(crate) mod fp8_gemv;
 pub(crate) mod packed_head;
 pub mod fp8_moe;
+pub(crate) mod expert_reduction;
 pub(crate) mod ling_class_attestation;
 pub(crate) mod sealed_library;
 pub mod expert_usage;

@@ -12,6 +12,7 @@ pub use families::kimi_k3::{KimiMla, KimiMlaProjection, KimiMlaBatch, KimiMlaErr
     KimiRouter, KimiRoutes, KimiExpertInput, MLA_PAGE_ROWS, MLA_RECORD_BYTES};
 pub use families::kimi_k3_split::{KimiSplitError, KimiMlaSplit, KimiMlaRankBatch,
     KimiKdaCore, KimiKdaCoreWeights, KimiKdaCoreBatch};
+pub use shared::expert_reduction::ExpertReductionPlan;
 pub use shared::decode_step::{
     live_program_name, validate_live_twin, validate_live_twin_with_scratch, DecodeStepHeader,
     DecodeStepHeaderDeviceRef, LiveDecodeAbiRequirements, LiveDecodeAbiSymbol, LiveTwinScratch,
