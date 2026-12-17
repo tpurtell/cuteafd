@@ -283,16 +283,25 @@ struct Plan {
     skipped: u64,
 }
 
+/// True when any table currently reads from a FUSE/remote backing (so the
+/// running call belongs to its capped demand path rather than speculative
+/// look-ahead). Evaluated dynamically so Spark RemoteArena failover switches
+/// FUSE-backed tables to the remote policy immediately.
+fn any_remote(tables: &[Arc<dyn LookaheadTable>]) -> bool {
+    tables
+        .iter()
+        .any(|table| table.placement() == super::placement::Placement::Remote)
+}
+
 /// The planner thread; dropping it stops the look-ahead and releases every row.
 pub struct Lookahead {
     send: mpsc::Sender<Command>,
     ids: AtomicU64,
     decode_lanes: usize,
     decode_hint_tokens: usize,
-    /// Some table has every copy on other hosts: prompts are read ahead only
-    /// from the call after the one running (the demand gathers own the current
-    /// call's rows on the capped remote read path).
-    remote: bool,
+    /// Shared table handles so [`Self::remote`] re-evaluates effective
+    /// [`LookaheadTable::placement`] dynamically across Spark failover.
+    tables: Vec<Arc<dyn LookaheadTable>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -306,16 +315,19 @@ impl Lookahead {
         let decode_hint_tokens = tables.iter().map(|table|
             batch_rows(table.as_ref()).min(table.cache().share(RowClass::Decode) / 2)
                 / table.rows_per_token().max(1)).min().unwrap_or(0);
-        let remote = tables.iter().any(|table| table.placement() == super::placement::Placement::Remote);
+        let remote = any_remote(&tables);
         tracing::info!(name, remote, decode_lanes, prefill_inflight, placements = ?tables.iter().map(|table| table.placement()).collect::<Vec<_>>(),
             "token-table look-ahead");
         let (send, receive) = mpsc::channel();
+        let planner_tables = tables.clone();
         let thread = std::thread::Builder::new().name(format!("{name}-lookahead"))
-            .spawn(move || run(tables, receive, remote, decode_lanes, prefill_inflight)).context("starting a token-table look-ahead")?;
-        Ok(Self { send, ids: AtomicU64::new(1), decode_lanes, decode_hint_tokens, remote, thread: Some(thread) })
+            .spawn(move || run(planner_tables, receive, decode_lanes, prefill_inflight)).context("starting a token-table look-ahead")?;
+        Ok(Self { send, ids: AtomicU64::new(1), decode_lanes, decode_hint_tokens, tables, thread: Some(thread) })
     }
-    /// Whether prompts are read ahead only from the next call (a remote table).
-    pub fn remote(&self) -> bool { self.remote }
+    /// Whether prompts are currently read ahead only from the next call (any
+    /// table has effective [`Placement::Remote`]). Re-evaluated dynamically so
+    /// Spark failover on a FUSE-backed table flips this immediately.
+    pub fn remote(&self) -> bool { any_remote(&self.tables) }
     /// Maximum tokens in one bounded complete round hint.
     pub fn decode_hint_tokens(&self) -> usize { self.decode_hint_tokens }
 
@@ -351,7 +363,7 @@ impl Drop for Lookahead {
     }
 }
 
-fn run(tables: Vec<Arc<dyn LookaheadTable>>, receive: mpsc::Receiver<Command>, remote: bool,
+fn run(tables: Vec<Arc<dyn LookaheadTable>>, receive: mpsc::Receiver<Command>,
     decode_lanes: usize, prefill_inflight: usize) {
     let mut plans: Vec<Plan> = Vec::new();
     let mut decode: Vec<_> = (0..decode_lanes).map(|_| DecodeSlot::default()).collect();
@@ -359,7 +371,7 @@ fn run(tables: Vec<Arc<dyn LookaheadTable>>, receive: mpsc::Receiver<Command>, r
         loop {
             match receive.try_recv() {
                 Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => return,
-                Ok(command) => apply(&mut plans, &mut decode, command, &tables, remote),
+                Ok(command) => apply(&mut plans, &mut decode, command, &tables),
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
@@ -432,13 +444,13 @@ fn run(tables: Vec<Arc<dyn LookaheadTable>>, receive: mpsc::Receiver<Command>, r
         };
         match command {
             Some(Command::Stop) => return,
-            Some(command) => apply(&mut plans, &mut decode, command, &tables, remote),
+            Some(command) => apply(&mut plans, &mut decode, command, &tables),
             None => {}
         }
     }
 }
 
-fn apply(plans: &mut Vec<Plan>, decode: &mut [DecodeSlot], command: Command, tables: &[Arc<dyn LookaheadTable>], remote: bool) {
+fn apply(plans: &mut Vec<Plan>, decode: &mut [DecodeSlot], command: Command, tables: &[Arc<dyn LookaheadTable>]) {
     match command {
         Command::Start { id, tag, start, source, mut units, committed, reserved, running } => {
             let end = start + source.tokens() as u64;
@@ -447,6 +459,7 @@ fn apply(plans: &mut Vec<Plan>, decode: &mut [DecodeSlot], command: Command, tab
             units.ends.push(end);
             units.depth = units.depth.max(1);
             units.calls.retain(|&first| first < units.ends.len());
+            let remote = any_remote(tables);
             plans.push(Plan { id, tag, admitted: std::time::Instant::now(), source, start, next: 0, units, remote, running,
                 committed, reserved, pieces: VecDeque::new(), needed: vec![0; tables.len()], cached: vec![0; tables.len()],
                 joined: vec![0; tables.len()], read: vec![0; tables.len()], read_waiting: vec![0; tables.len()], skipped: 0, skipped_tokens: 0 });
@@ -566,7 +579,15 @@ fn reserve_batch(step: &mut Step, table: &dyn LookaheadTable) -> Result<[u64; 3]
 }
 
 fn start_piece(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) -> Result<()> {
-    if plan.remote && plan.running.load(Ordering::Acquire) {
+    let remote = any_remote(tables);
+    if remote && !plan.remote {
+        tracing::info!(
+            request_id = plan.tag,
+            "token-table look-ahead switched to remote policy after placement failover"
+        );
+    }
+    plan.remote = remote;
+    if remote && plan.running.load(Ordering::Acquire) {
         // A remote table's running call belongs to its demand gathers: pass its
         // tokens (the source hashes them, nothing is read) and its gate opens.
         // A queued request's call 0 is read like any other.
@@ -765,7 +786,7 @@ mod tests {
         post(0, 3);
         let planner = {
             let tables = tables.clone();
-            std::thread::spawn(move || run(tables, receive, false, lanes, PREFILL_INFLIGHT))
+            std::thread::spawn(move || run(tables, receive, lanes, PREFILL_INFLIGHT))
         };
         let check_started = |row, priority| {
             let (actual, actual_priority, release) = reads.recv_timeout(std::time::Duration::from_secs(5)).unwrap();

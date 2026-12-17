@@ -323,11 +323,12 @@ pub(crate) fn prepare_remote_engram_sources(
 /// `Frame::Completed` and before `ModelAdmissionResponse` ack (Decision #163, Item #570,
 /// Review `#1714 (1)`).
 ///
-/// Checkpoint family / row-width validation via [`prepare_remote_engram_sources`] fails closed
-/// (`Err`) BEFORE opening the push offer or allocating any host arena. Any subsequent SparkNest
-/// namespace/planning/THP allocation error, sibling decline, pass abort, delivered-byte mismatch,
-/// interleave error, or THP conversion failure settles the push group cleanly, unmaps every rank's
-/// arena immediately, and returns `Ok(RemoteEngramPushOutcome::Declined { reason })`.
+/// Any pre-offer checkpoint preparation/family/width error (`prepare_remote_engram_sources`),
+/// SparkNest namespace/planning/THP allocation error, sibling decline, pass abort, delivered-byte
+/// mismatch, interleave error, or THP conversion failure settles the push group cleanly via
+/// `decline_before_offer` / whole-group abort, allocates or retains 0 arena bytes, and returns
+/// `Ok(RemoteEngramPushOutcome::Declined { reason })`. Returns `Err` only for unrecoverable
+/// control-stream framing/transport or failed-drain errors.
 pub(super) fn load_remote_engram_host_arena(
     library: &NativeLibrary,
     config: &NativeExpertServiceConfig,
@@ -339,7 +340,13 @@ pub(super) fn load_remote_engram_host_arena(
         "load_remote_engram_host_arena called when push_host_arena is false"
     );
     let (layers, column_map) =
-        prepare_remote_engram_sources(&config.snapshot, remote_engram, config.world)?;
+        match prepare_remote_engram_sources(&config.snapshot, remote_engram, config.world) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let cause = decline_before_offer(stream, error)?;
+                return Ok(RemoteEngramPushOutcome::Declined { reason: cause });
+            }
+        };
     receive_remote_engram_host_arena_passes_with(
         library,
         &config.snapshot,
@@ -961,9 +968,10 @@ fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
 #[cfg(test)]
 mod engram_dispatch_tests {
     use super::*;
+    use cuteafd_core::push_outcome::Outcome;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_ffi::thp_arena::unregistered_thp_bytes;
     use cuteafd_transport::worker_selection::RemoteEngramSelection;
-    use std::io::Read;
     use std::net::TcpListener;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -1001,15 +1009,51 @@ mod engram_dispatch_tests {
         let addr = listener.local_addr()?;
         let client = TcpStream::connect(addr)?;
         let (server, _) = listener.accept()?;
-        server.set_read_timeout(Some(Duration::from_millis(200)))?;
+        client.set_read_timeout(Some(Duration::from_secs(5)))?;
+        server.set_read_timeout(Some(Duration::from_secs(5)))?;
         Ok((client, server))
     }
 
+    fn run_single_rank_push_decline(
+        library: &NativeLibrary,
+        config: &NativeExpertServiceConfig,
+        row_bytes: u32,
+    ) -> Result<(String, Outcome)> {
+        let (mut worker_stream, coord_stream) = loopback_pair()?;
+        let mut coord_streams = [coord_stream];
+        std::thread::scope(|scope| -> Result<_> {
+            let worker = scope.spawn(|| {
+                load_remote_engram_host_arena(
+                    library,
+                    config,
+                    RemoteEngramSelection {
+                        row_bytes,
+                        push_host_arena: true,
+                    },
+                    &mut worker_stream,
+                )
+            });
+            let coord_outcome = push::coordinate_outcome(&mut coord_streams, |_offers| {
+                unreachable!("coordinator must not open push group when worker declines before offer")
+            })?;
+            let worker_outcome = worker.join().expect("worker panicked")?;
+            let reason = match worker_outcome {
+                RemoteEngramPushOutcome::Declined { reason } => reason,
+                RemoteEngramPushOutcome::Accepted { .. } => {
+                    anyhow::bail!("expected pre-offer push decline, got Accepted")
+                }
+            };
+            Ok((reason, coord_outcome))
+        })
+    }
+
     #[test]
-    fn worker_engram_push_and_local_mount_reject_valid_width_paired_with_wrong_checkpoint_before_allocation()
+    fn worker_engram_push_declines_before_offer_and_local_mount_fails_closed_before_allocation()
     -> Result<()> {
+        let _lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
+        let thp_before = unregistered_thp_bytes();
 
         // Official V4.1 FP8 checkpoint (264 B rows across 2 layers).
         let v41_dir = tempfile::tempdir()?;
@@ -1029,32 +1073,27 @@ mod engram_dispatch_tests {
         assert!(layers.iter().all(|l| l.row_bytes() == 264));
         assert_eq!(column_map.row_bytes(), 264);
 
-        // Every other valid protocol width paired with the 264 B V4.1 FP8 checkpoint MUST fail
-        // closed BEFORE allocation on BOTH `load_remote_engram_host_arena` and
-        // `load_remote_engram_local_mount`!
+        // 1. Valid protocol width != checkpoint width:
+        //    - host-arena push executes `decline_before_offer` cleanly (0 bytes allocated,
+        //      group settles with Fallback/Declined so `auto` can fall back cleanly);
+        //    - local-mount fails closed (`Err`) before allocation.
         for mismatched_width in [100u32, 128, 144, 160, 320] {
-            let (mut worker_stream, mut peer_stream) = loopback_pair()?;
-            let push_err = load_remote_engram_host_arena(
-                &library,
-                &config,
-                RemoteEngramSelection {
-                    row_bytes: mismatched_width,
-                    push_host_arena: true,
-                },
-                &mut worker_stream,
-            )
-            .err()
-            .expect("host-arena push must fail closed on valid width != checkpoint width");
-            let push_msg = format!("{push_err:#}");
+            let (reason, coord_outcome) =
+                run_single_rank_push_decline(&library, &config, mismatched_width)?;
             assert!(
-                push_msg.contains("row width (264 B) differs from coordinator selection")
-                    && push_msg.contains(&format!("({mismatched_width} B)")),
-                "push mismatch width={mismatched_width}: {push_msg}"
+                reason.contains("row width (264 B) differs from coordinator selection")
+                    && reason.contains(&format!("({mismatched_width} B)")),
+                "push decline mismatch width={mismatched_width}: {reason}"
             );
-            // Nothing was sent on the push stream (refused before offer & before allocation).
-            drop(worker_stream);
-            let mut buf = [0u8; 16];
-            assert_eq!(peer_stream.read(&mut buf)?, 0);
+            assert!(
+                matches!(coord_outcome, Outcome::Fallback { group: None, .. }),
+                "expected pre-offer Fallback outcome, got {coord_outcome:?}"
+            );
+            assert_eq!(
+                unregistered_thp_bytes(),
+                thp_before,
+                "push decline on width mismatch must allocate 0 THP arena bytes"
+            );
 
             let local_err = load_remote_engram_local_mount(
                 &config,
@@ -1071,9 +1110,37 @@ mod engram_dispatch_tests {
                     && local_msg.contains(&format!("({mismatched_width} B)")),
                 "local mismatch width={mismatched_width}: {local_msg}"
             );
+            assert_eq!(unregistered_thp_bytes(), thp_before);
         }
 
-        // Unimplemented or unknown families also fail closed cleanly on both paths before allocation.
+        // 2. Unreadable / missing checkpoint config.json:
+        //    push executes `decline_before_offer`, local mount fails closed (`Err`).
+        let missing_dir = tempfile::tempdir()?;
+        let missing_cfg = test_service_config(missing_dir.path().to_path_buf(), 4);
+        let (reason, coord_outcome) = run_single_rank_push_decline(&library, &missing_cfg, 264)?;
+        assert!(
+            reason.contains("read checkpoint config"),
+            "missing config push decline: {reason}"
+        );
+        assert!(matches!(coord_outcome, Outcome::Fallback { group: None, .. }));
+        assert_eq!(unregistered_thp_bytes(), thp_before);
+
+        let local_missing = load_remote_engram_local_mount(
+            &missing_cfg,
+            RemoteEngramSelection {
+                row_bytes: 264,
+                push_host_arena: false,
+            },
+        )
+        .err()
+        .expect("local-mount load must fail closed on unreadable checkpoint");
+        assert!(
+            format!("{local_missing:#}").contains("read checkpoint config"),
+            "{local_missing:#}"
+        );
+        assert_eq!(unregistered_thp_bytes(), thp_before);
+
+        // 3. Unimplemented or unknown families: push declines cleanly before offer; local mount fails closed.
         for (label, cfg_json, expected_substr) in [
             (
                 "unimplemented_qwen4_moe",
@@ -1095,22 +1162,13 @@ mod engram_dispatch_tests {
             std::fs::write(dir.path().join("config.json"), cfg_json)?;
             let fam_cfg = test_service_config(dir.path().to_path_buf(), 4);
 
-            let (mut worker_stream, _) = loopback_pair()?;
-            let push_err = load_remote_engram_host_arena(
-                &library,
-                &fam_cfg,
-                RemoteEngramSelection {
-                    row_bytes: 128,
-                    push_host_arena: true,
-                },
-                &mut worker_stream,
-            )
-            .err()
-            .expect("host-arena push must fail closed on unimplemented/unknown family");
+            let (reason, coord_outcome) = run_single_rank_push_decline(&library, &fam_cfg, 128)?;
             assert!(
-                format!("{push_err:#}").contains(expected_substr),
-                "{label} push: {push_err:#}"
+                reason.contains(expected_substr),
+                "{label} push decline: {reason}"
             );
+            assert!(matches!(coord_outcome, Outcome::Fallback { group: None, .. }));
+            assert_eq!(unregistered_thp_bytes(), thp_before);
 
             let local_err = load_remote_engram_local_mount(
                 &fam_cfg,
@@ -1125,7 +1183,76 @@ mod engram_dispatch_tests {
                 format!("{local_err:#}").contains(expected_substr),
                 "{label} local: {local_err:#}"
             );
+            assert_eq!(unregistered_thp_bytes(), thp_before);
         }
+
+        // 4. Multi-rank push group: rank 0 fails preparation (mismatched row width) while rank 1
+        //    offers normally. Both ranks and the coordinator must settle cleanly with Declined /
+        //    Fallback and 0 allocated THP bytes.
+        let (mut rank0_worker, rank0_coord) = loopback_pair()?;
+        let (mut rank1_worker, rank1_coord) = loopback_pair()?;
+        let mut group_coords = [rank0_coord, rank1_coord];
+        let rank0_cfg = test_service_config(v41_dir.path().to_path_buf(), 2);
+        std::thread::scope(|scope| -> Result<()> {
+            let w0 = scope.spawn(|| {
+                load_remote_engram_host_arena(
+                    &library,
+                    &rank0_cfg,
+                    RemoteEngramSelection {
+                        row_bytes: 160,
+                        push_host_arena: true,
+                    },
+                    &mut rank0_worker,
+                )
+            });
+            let w1 = scope.spawn(|| {
+                push::offer_with(
+                    &mut rank1_worker,
+                    Ok(Offer {
+                        rank: 1,
+                        host: "spark1".into(),
+                        arena_bytes: 2 << 20,
+                        placement: Vec::new(),
+                    }),
+                )
+            });
+            let coord_outcome = push::coordinate_outcome(&mut group_coords, |_offers| {
+                unreachable!("group must decline before prepare when rank 0 fails preparation")
+            })?;
+            let r0 = w0.join().expect("rank 0 panicked")?;
+            let r1 = w1.join().expect("rank 1 panicked")?;
+            assert!(matches!(coord_outcome, Outcome::Fallback { group: None, .. }));
+            match r0 {
+                RemoteEngramPushOutcome::Declined { reason } => {
+                    assert!(
+                        reason.contains("rank 0")
+                            && reason.contains("row width (264 B) differs from coordinator selection (160 B)"),
+                        "rank 0 decline reason: {reason}"
+                    );
+                }
+                RemoteEngramPushOutcome::Accepted { .. } => {
+                    anyhow::bail!("rank 0 must decline cleanly on preparation failure");
+                }
+            }
+            match r1 {
+                push::Begin::Declined(cause) => {
+                    assert!(
+                        cause.contains("rank 0")
+                            && cause.contains("row width (264 B) differs from coordinator selection (160 B)"),
+                        "rank 1 sibling decline cause: {cause}"
+                    );
+                }
+                push::Begin::Join(_) => {
+                    anyhow::bail!("rank 1 must receive Begin::Declined when rank 0 declines before offer");
+                }
+            }
+            Ok(())
+        })?;
+        assert_eq!(
+            unregistered_thp_bytes(),
+            thp_before,
+            "multi-rank pre-offer preparation decline must allocate 0 THP arena bytes"
+        );
         Ok(())
     }
 }

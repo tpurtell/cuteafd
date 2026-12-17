@@ -171,6 +171,9 @@ impl EngramTable {
     pub fn is_spark_backed(&self) -> bool {
         self.spark_reader.is_some()
     }
+    pub fn is_spark_active(&self) -> bool {
+        self.spark_reader.as_ref().is_some_and(|r| r.is_active())
+    }
     pub fn cache(&self) -> &Arc<RowCache> { &self.cache }
     /// Bytes of one cached row: weight then scale.
     pub fn row_width(&self) -> usize { self.cache.width() }

@@ -220,7 +220,7 @@ pub fn plan_and_resolve_engram_placement(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_core::remote_arena::ENGRAM_QWEN4_MOE_FP8_ROW_BYTES;
+    use cuteafd_core::remote_arena::{ENGRAM_QWEN4_MOE_FP8_ROW_BYTES, REMOTE_ARENA_THP_BYTES};
 
     #[test]
     fn shared_engram_placement_enforces_order_warm_conflict_and_kv_first_budget() -> Result<()> {
@@ -304,34 +304,76 @@ mod tests {
         assert!(plan.expect("spark plan").engram_granted());
         assert_eq!(auto_spark.resolved, ResolvedEngramPlacement::Spark);
 
-        // 6. Insufficient after KV quota: auto falls back local, explicit spark fails closed.
-        let tight = [engram_cost.saturating_sub(1); 4];
-        let (plan, tight_auto) = plan_and_resolve_engram_placement(
+        // 6. HostCache-first budget enforcement: each rank has strictly enough room for Engram
+        //    alone (> engram_cost), but a nonzero KV quota reserves 1 stripe per rank FIRST,
+        //    leaving < engram_cost for Engram. Assert that:
+        //    - without KV quota, Engram alone is granted;
+        //    - with nonzero KV quota, the KV grant survives intact while Auto falls back to Local
+        //      and explicit Spark rejects even when passed a stale Commit.
+        let kv_stripe = REMOTE_ARENA_THP_BYTES as u64;
+        let kv_quota_bytes = 4 * kv_stripe; // 1 stripe (2 MiB) per rank across 4 ranks
+        let per_rank_with_headroom = [engram_cost + (kv_stripe / 2); 4];
+
+        let (engram_only_plan, engram_only_auto) = plan_and_resolve_engram_placement(
             EngramPlacementMode::Auto,
             false,
             false,
-            &tight,
-            0,
-            &map,
-            4096,
-            Some(&commit), // stale commit must be ignored when plan is Insufficient
-            None,
-        )?;
-        assert!(!plan.expect("spark plan").engram_granted());
-        assert_eq!(tight_auto.resolved, ResolvedEngramPlacement::Local);
-
-        assert!(plan_and_resolve_engram_placement(
-            EngramPlacementMode::Spark,
-            false,
-            false,
-            &tight,
+            &per_rank_with_headroom,
             0,
             &map,
             4096,
             Some(&commit),
             None,
+        )?;
+        assert!(engram_only_plan.expect("engram-only plan").engram_granted());
+        assert_eq!(engram_only_auto.resolved, ResolvedEngramPlacement::Spark);
+
+        let (plan, tight_auto) = plan_and_resolve_engram_placement(
+            EngramPlacementMode::Auto,
+            false,
+            false,
+            &per_rank_with_headroom,
+            kv_quota_bytes,
+            &map,
+            4096,
+            Some(&commit), // stale commit must be ignored when plan is Insufficient after KV
+            None,
+        )?;
+        let plan = plan.expect("spark plan");
+        assert_eq!(plan.kv.granted_cluster_bytes, kv_quota_bytes);
+        assert!(plan.kv.per_rank_grant.is_some());
+        assert!(plan.kv.per_rank_accounting.total_bytes() > 0);
+        assert!(!plan.engram_granted());
+        assert!(matches!(
+            plan.engram,
+            SparkEngramPlan::Insufficient {
+                required_bytes,
+                remaining_after_kv_bytes,
+                ..
+            } if required_bytes == engram_cost && remaining_after_kv_bytes < engram_cost
+        ));
+        assert_eq!(tight_auto.resolved, ResolvedEngramPlacement::Local);
+        assert_eq!(
+            Some(tight_auto.reason.as_str()),
+            plan.engram_unavailable_reason().as_deref()
+        );
+
+        let spark_err = plan_and_resolve_engram_placement(
+            EngramPlacementMode::Spark,
+            false,
+            false,
+            &per_rank_with_headroom,
+            kv_quota_bytes,
+            &map,
+            4096,
+            Some(&commit), // stale commit must still fail closed under explicit Spark
+            None,
         )
-        .is_err());
+        .expect_err("explicit Spark must reject when HostCache quota leaves insufficient room for Engram");
+        assert!(
+            spark_err.to_string().contains("ENGRAM_PLACEMENT=spark refused"),
+            "{spark_err:#}"
+        );
 
         Ok(())
     }

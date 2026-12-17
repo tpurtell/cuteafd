@@ -1204,7 +1204,9 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           cuda_total_bytes: int | None = None,
                           container_pids: tuple[int, ...] = (),
                           gpu_allocations: tuple[tuple[int, int], ...] = (),
-                          previous_peers: str | None = None, encoder_plan: dict | None = None,
+                          previous_peers: str | None = None,
+                          previous_cmd: list[str] | None = None,
+                          encoder_plan: dict | None = None,
                           extra_args: tuple[str, ...] = (), with_nest: bool = True,
                           extra_env: dict[str, str] | None = None,
                           program_manifest: dict | None = None,
@@ -1358,7 +1360,16 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                                      " ".join(map(str, container_pids)) + " ;; esac\n"
                                      if tool == "docker" and container_pids else '') +
                                     (f"case \"$*\" in inspect*) echo '[\"serve-qwen4\",\"--peers\",\"{previous_peers}\"]' ;; esac\n"
-                                     if tool == "docker" and previous_peers is not None else ''))
+                                     if tool == "docker" and previous_peers is not None else '') +
+                                    ((f"coord_removed={shlex.quote(str(tmp_path / 'coord-removed'))}\n"
+                                      f"coord_events={shlex.quote(str(tmp_path / 'coord-events.log'))}\n"
+                                      'case "$*" in\n'
+                                      '  rm\\ *cuteafd-coordinator*) echo rm >> "$coord_events"; touch "$coord_removed" ;;\n'
+                                      '  inspect\\ *Config.Cmd*) echo inspect >> "$coord_events"; '
+                                      'if [[ -f "$coord_removed" ]]; then exit 1; fi; '
+                                      f'printf \'%s\\n\' {shlex.quote(json.dumps(previous_cmd))} ;;\n'
+                                      'esac\n')
+                                     if tool == "docker" and previous_cmd is not None else ''))
         if tool == "ssh" and execute_workers:
             with (bin_dir / tool).open("a") as stream:
                 stream.write('if [[ "$*" == *"release_hub_mounts ()"* ]]; then while [[ "$1" == -* ]]; do shift 2; done; shift; command="$*"; '
@@ -1941,7 +1952,13 @@ print(json.dumps(deployment))
 
     # V4.1 launches its experts through a heredoc (the command line is stdin, so
     # it prints no worker argv); every other family prints one per host.
-    active_count = len(encoder_plan.get("spark_roles", range(exact_count))) if encoder_plan else exact_count
+    roles_override = (deployment_overrides or {}).get("spark_roles")
+    if roles_override is not None:
+        active_count = len(roles_override)
+    elif encoder_plan is not None:
+        active_count = len(encoder_plan.get("spark_roles", range(exact_count)))
+    else:
+        active_count = exact_count
     expected = 0 if native_v41 or completed.returncode else active_count
     deadline = time.monotonic() + 10
     while True:
@@ -5457,10 +5474,14 @@ def test_spark_ring_profile_rejects_unsupported_qwen_format(tmp_path):
 
 
 def test_release_deployment_spark_roles_handles_engram_table_only_and_hybrid(tmp_path):
-    """Item #954 PR 1: family-keys.sh recognizes SparkRankRoles.engram cleanly."""
+    """Item #954 PR 1: family-keys.sh recognizes SparkRankRoles.engram cleanly and keeps generic --engram-peers gated."""
     source = (ROOT / "scripts/lib/family-keys.sh").read_text()
     fns = []
+    match_arr = re.search(r"^ENGRAM_PEERS_SUPPORTED_FAMILIES=\(.*?\)$", source, re.MULTILINE)
+    assert match_arr, "missing ENGRAM_PEERS_SUPPORTED_FAMILIES declaration"
+    fns.append(match_arr.group())
     for name in (
+        "family_supports_engram_peers",
         "release_deployment_spark_roles",
         "release_spark_role_has_experts",
         "release_spark_role_has_engram",
@@ -5471,6 +5492,18 @@ def test_release_deployment_spark_roles_handles_engram_table_only_and_hybrid(tmp
         match = re.search(rf"^{name}\(\) \{{\n.*?^\}}$", source, re.MULTILINE | re.DOTALL)
         assert match, f"missing function {name}"
         fns.append(match.group())
+
+    # Verify family_supports_engram_peers returns false for all generic families in PR 1.
+    gate_script = "\n".join(fns[:2]) + r'''
+for fam in qwen4 qwen4_moe hy4_flash glm5_flash mimo_v2 ernie55_flash deepseek_v4; do
+  if family_supports_engram_peers "$fam"; then
+    printf 'unexpectedly supported: %s\n' "$fam" >&2
+    exit 1
+  fi
+done
+'''
+    gate_res = subprocess.run(["bash", "-euc", gate_script], capture_output=True, text=True)
+    assert gate_res.returncode == 0, gate_res.stderr
 
     def run_check(deployment: dict, inventory: int) -> subprocess.CompletedProcess[str]:
         plan_path = tmp_path / "deployment.json"
@@ -5576,37 +5609,119 @@ done
     assert run_check(bad_noncontig, 2).returncode != 0
 
 
-def test_run_family_launches_table_only_engram_workers_and_emits_engram_peers(tmp_path):
-    """Item #954 PR 1: table-only .engram ranks start expertd-native and pass --engram-peers without --peers."""
-    engram_plan = {
-        "spark_ranks": 2,
-        "spark_expert_world": 0,
-        "peers": [],
-        "spark_roles": [
-            {"rank": 0, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
-            {"rank": 1, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
-        ],
-    }
+@pytest.mark.parametrize(
+    "label,engram_plan",
+    [
+        (
+            "table-only",
+            {
+                "spark_ranks": 2,
+                "spark_expert_world": 0,
+                "peers": [],
+                "spark_roles": [
+                    {"rank": 0, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
+                    {"rank": 1, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
+                ],
+            },
+        ),
+        (
+            "hybrid",
+            {
+                "spark_ranks": 2,
+                "spark_expert_world": 2,
+                "peers": ["10.0.0.1:19441", "10.0.0.2:19441"],
+                "spark_roles": [
+                    {"rank": 0, "experts": True, "engram": True, "layers": [1], "encoder": None, "audio_encoder": None, "drafter": None},
+                    {"rank": 1, "experts": True, "engram": True, "layers": [1], "encoder": None, "audio_encoder": None, "drafter": None},
+                ],
+            },
+        ),
+    ],
+)
+def test_run_family_rejects_engram_roles_before_launching_workers_until_cli_wired(tmp_path, label, engram_plan):
+    """Item #954 PR 1: generic plans with .engram roles fail closed BEFORE starting any Spark workers."""
     result = _family_launch_result(
-        tmp_path,
+        tmp_path / label,
         _qwen4_moe_config(),
         "Qwen/Qwen4-35B-A3B-FP8",
         "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\n",
         encoder_plan=engram_plan,
         extra_env={"STUB_WORKER_READY": "worker bootstrap ready"},
     )
-    assert result.returncode == 0, result.stderr
-    worker_lines = [line for line in result.stderr.splitlines() if "expertd-native --snapshot" in line]
-    assert len(worker_lines) == 2, result.stderr
-    for rank, line in enumerate(worker_lines):
-        assert f"--rank {rank} --world 2 " in line, line
-        assert "--listen 0.0.0.0:" in line, line
-        assert "--encoder-only" not in line, line
-    coord = _coordinator_launches(result.stderr)
-    assert len(coord) == 1, result.stderr
-    cmd = coord[0]
-    assert "--local-experts" in cmd, cmd
-    assert "--peers" not in cmd, cmd
-    assert "--engram-peers" in cmd, cmd
-    engram_peers = cmd[cmd.index("--engram-peers") + 1].split(",")
-    assert len(engram_peers) == 2, engram_peers
+    assert result.returncode != 0, result.stderr
+    assert "does not accept --engram-peers in this build" in result.stderr, result.stderr
+    assert "expertd-native --snapshot" not in result.stderr, result.stderr
+    assert not _coordinator_launches(result.stderr), result.stderr
+
+
+def test_restart_cleans_up_previous_engram_peers_when_new_plan_selects_zero_ranks(tmp_path):
+    """Item #954 PR 1: --restart captures old --peers/--engram-peers BEFORE removing the coordinator container."""
+    # Case 1: switching from a table-only --engram-peers deployment to EXPERT_BACKEND=local (ranks=0).
+    case1 = tmp_path / "local-switch"
+    case1.mkdir()
+    res1 = _family_launch_result(
+        case1,
+        _qwen4_moe_config(),
+        "Qwen/Qwen4-35B-A3B-FP8",
+        "RTX_GPUS=1\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n",
+        restart=True,
+        previous_cmd=[
+            "cuteafd", "serve-qwen4-moe", "--local-experts",
+            "--engram-peers", "10.0.0.1:19441,10.0.0.2:19441",
+        ],
+    )
+    assert res1.returncode == 0, res1.stderr
+    events1 = (case1 / "coord-events.log").read_text().splitlines()
+    assert "inspect" in events1 and "rm" in events1, events1
+    assert events1.index("inspect") < events1.index("rm"), f"docker inspect must run before first docker rm -f: {events1}"
+    assert "cuteafd-spark-expert-h0-19441" in res1.stderr, res1.stderr
+    assert "cuteafd-spark-expert-h1-19441" in res1.stderr, res1.stderr
+    assert "docker rm -f cuteafd-spark-expert-h0-19441" in res1.stderr, res1.stderr
+    assert "docker rm -f cuteafd-spark-expert-h1-19441" in res1.stderr, res1.stderr
+    assert "cuteafd-spark-expert-h2-" not in res1.stderr, res1.stderr
+
+    # Case 2: restarting with SPARK_COUNT=2 and a different EXPERT_PORT=19555 where the new plan
+    # selects 0 Spark ranks — old table-only Engram workers on port 19441 must still be cleaned up.
+    case2 = tmp_path / "zero-selected-ranks"
+    case2.mkdir()
+    res2 = _family_launch_result(
+        case2,
+        _qwen4_moe_config(),
+        "Qwen/Qwen4-35B-A3B-FP8",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_PORT=19555\nSPECULATOR=off\nVISION=off\nAUDIO=off\n",
+        restart=True,
+        previous_cmd=[
+            "cuteafd", "serve-qwen4-moe", "--local-experts",
+            "--engram-peers", "10.0.0.1:19441,10.0.0.2:19441",
+        ],
+        deployment_overrides={
+            "spark_ranks": 0,
+            "spark_expert_world": 0,
+            "spark_roles": [],
+            "peers": [],
+        },
+    )
+    assert res2.returncode == 0, res2.stderr
+    assert "docker rm -f cuteafd-spark-expert-h0-19441" in res2.stderr, res2.stderr
+    assert "docker rm -f cuteafd-spark-expert-h1-19441" in res2.stderr, res2.stderr
+    assert "cuteafd-spark-expert-h2-" not in res2.stderr, res2.stderr
+
+    # Case 3: hybrid previous coordinator carrying both --peers and --engram-peers deduplicates and cleans all.
+    case3 = tmp_path / "hybrid-prev"
+    case3.mkdir()
+    res3 = _family_launch_result(
+        case3,
+        _qwen4_moe_config(),
+        "Qwen/Qwen4-35B-A3B-FP8",
+        "RTX_GPUS=1\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n",
+        restart=True,
+        previous_cmd=[
+            "cuteafd", "serve-qwen4-moe",
+            "--peers", "10.0.0.1:19441",
+            "--engram-peers", "10.0.0.1:19441,10.0.0.2:19441",
+        ],
+    )
+    assert res3.returncode == 0, res3.stderr
+    assert res3.stderr.count("docker rm -f cuteafd-spark-expert-h0-19441") == 1, res3.stderr
+    assert res3.stderr.count("docker rm -f cuteafd-spark-expert-h1-19441") == 1, res3.stderr
+    assert "cuteafd-spark-expert-h2-" not in res3.stderr, res3.stderr

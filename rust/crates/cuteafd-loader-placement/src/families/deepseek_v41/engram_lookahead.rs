@@ -52,7 +52,7 @@ impl LookaheadTable for EngramLayer {
     fn stats(&self) -> &TableStats { self.0.weights().stats() }
     fn rows_per_token(&self) -> usize { 24 }
     fn placement(&self) -> Placement {
-        if self.0.is_spark_backed() {
+        if self.0.is_spark_active() {
             return Placement::Spark;
         }
         let weights = self.0.weights().placement();

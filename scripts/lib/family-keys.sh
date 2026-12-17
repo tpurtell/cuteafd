@@ -611,6 +611,17 @@ release_validate_deployment() {
     release_die "invalid deployment specification"
   fi
 }
+# Generic serve families whose Rust CLI accepts `--engram-peers` and wires
+# coordinator Remote Engram admission (PR 2: qwen4/qwen4_moe; PR 3: hy4_flash).
+# DeepSeek V4.1 uses its own launch path and never emits `--engram-peers`.
+ENGRAM_PEERS_SUPPORTED_FAMILIES=()
+family_supports_engram_peers() {
+  local family
+  for family in ${ENGRAM_PEERS_SUPPORTED_FAMILIES[@]+"${ENGRAM_PEERS_SUPPORTED_FAMILIES[@]}"}; do
+    [[ "$family" != "$1" ]] || return 0
+  done
+  return 1
+}
 # Physical ranks can own Remote Engram tables or media without joining the expert transport world.
 release_deployment_spark_roles() {
   local deployment="$1" inventory="$2"

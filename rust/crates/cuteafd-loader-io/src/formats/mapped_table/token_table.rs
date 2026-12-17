@@ -89,7 +89,7 @@ impl LookaheadTable for TokenTable {
     fn stats(&self) -> &TableStats { self.table.stats() }
     fn rows_per_token(&self) -> usize { self.rows_per_token }
     fn placement(&self) -> super::placement::Placement {
-        if self.is_spark_backed() {
+        if self.is_spark_active() {
             return super::placement::Placement::Spark;
         }
         #[cfg(test)]
@@ -1153,6 +1153,163 @@ mod tests {
             None,
             "THP host charge must release once table and reader drop"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fuse_token_table_failover_switches_placement_and_lookahead_to_remote_policy() -> Result<()> {
+        use super::super::placement::Placement;
+
+        let tag = cuteafd_ffi::memory_ledger::Tag::new(
+            cuteafd_ffi::memory_ledger::MemoryKind::Workspace,
+            "test/token-table-failover-remote-policy",
+        );
+        let (_file, table) = fixture_thp(4096, 160, [4 * 512, 64], tag)?;
+        // Underlying checkpoint is FUSE-remote.
+        let mut owned = Arc::try_unwrap(table).ok().expect("sole owner");
+        owned.placement = Some(Placement::Remote);
+        let table = Arc::new(owned);
+        assert_eq!(LookaheadTable::placement(&*table), Placement::Remote);
+
+        // Attach active Spark reader (xor_mask 0x5A distinguishes Spark bytes from local file bytes).
+        let reader = MockSparkReader::new(
+            Arc::clone(table.cache()),
+            160,
+            1024 * 160,
+            MockSparkMode::Healthy { xor_mask: 0x5A },
+        );
+        table.attach_spark_reader(Arc::clone(&reader) as Arc<dyn SparkTableReader>)?;
+        assert_eq!(LookaheadTable::placement(&*table), Placement::Spark);
+
+        // Construct ONE live Lookahead planner while Spark is active.
+        let ahead = TokenTableLookahead::new("test-spark-failover-remote", Arc::clone(&table))?;
+        assert!(!ahead.planner.remote(), "active Spark reader must preserve full look-ahead");
+
+        struct RunningSource {
+            inner: Box<dyn RowSource>,
+            caller: std::thread::ThreadId,
+            gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl RowSource for RunningSource {
+            fn tokens(&self) -> usize {
+                if std::thread::current().id() != self.caller {
+                    if let Some(gate) = self.gate.lock().unwrap().take() {
+                        gate.recv_timeout(std::time::Duration::from_secs(30))
+                            .expect("test did not mark the request running");
+                    }
+                }
+                self.inner.tokens()
+            }
+            fn rows(&mut self, tokens: std::ops::Range<usize>) -> Result<Vec<Vec<u64>>> {
+                self.inner.rows(tokens)
+            }
+        }
+        let make_hash = |base_row: u64| {
+            move |t: &[u32], rows: &mut Vec<u64>| -> Result<()> {
+                rows.extend(t.iter().flat_map(|&tok| (0..4u64).map(move |h| base_row + u64::from(tok) * 4 + h)));
+                Ok(())
+            }
+        };
+
+        // Phase 1 (Spark active): running call 0 (0..128) AND next call 1 (128..256) BOTH land via Spark.
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let source1 = RunningSource {
+            inner: Box::new(HashedSource { tokens: (0..256).collect(), hash: make_hash(0) }),
+            caller: std::thread::current().id(),
+            gate: std::sync::Mutex::new(Some(rx1)),
+        };
+        let handle1 = ahead.start(
+            1,
+            0,
+            Box::new(source1),
+            UnitPlan { ends: vec![128, 256], depth: 1, calls: vec![0, 1] },
+        );
+        handle1.running();
+        tx1.send(())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while table.stats().snapshot().lookahead_rows < 1024 {
+            assert!(std::time::Instant::now() < deadline, "active Spark look-ahead did not land both calls");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(table.stats().snapshot().lookahead_rows, 1024);
+        let (pins, call0) = table.cache().acquire(&(0..512).collect::<Vec<_>>(), RowClass::Decode);
+        assert!(call0.iter().all(|l| matches!(l, Lookup::Ready(_))), "running call must be read ahead while Spark is active");
+        drop(pins);
+        drop(handle1);
+
+        // Phase 2 (Terminal Spark drain/failover on the SAME live table & planner):
+        // placement() and Lookahead::remote() must flip immediately to Placement::Remote!
+        let spark_starts_before_drain = reader.starts.load(std::sync::atomic::Ordering::SeqCst);
+        table.fail_and_drain_spark_reader("test terminal Spark failover on FUSE checkpoint");
+        assert!(table.is_spark_backed(), "reader registration/THP stays retained until drop");
+        assert!(!table.is_spark_active());
+        assert_eq!(
+            LookaheadTable::placement(&*table),
+            Placement::Remote,
+            "drained Spark reader must fall back to underlying FUSE Placement::Remote"
+        );
+        assert!(
+            ahead.planner.remote(),
+            "existing Lookahead planner must dynamically switch to remote policy after failover"
+        );
+
+        // Phase 3: a new running prompt on the SAME live Lookahead planner skips its running call
+        // (rows 2048..2560) and speculatively reads ONLY call 1 (rows 2560..3072) from local MappedTable.
+        let before = table.stats().snapshot().lookahead_rows;
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let source2 = RunningSource {
+            inner: Box::new(HashedSource { tokens: (0..256).collect(), hash: make_hash(2048) }),
+            caller: std::thread::current().id(),
+            gate: std::sync::Mutex::new(Some(rx2)),
+        };
+        let handle2 = ahead.start(
+            2,
+            0,
+            Box::new(source2),
+            UnitPlan { ends: vec![128, 256], depth: 1, calls: vec![0, 1] },
+        );
+        handle2.running();
+        tx2.send(())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while table.stats().snapshot().lookahead_rows < before + 512 {
+            assert!(std::time::Instant::now() < deadline, "post-failover next call was not read ahead");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            table.stats().snapshot().lookahead_rows - before,
+            512,
+            "post-failover FUSE look-ahead must read only the next call, not the running call"
+        );
+        assert_eq!(
+            reader.starts.load(std::sync::atomic::Ordering::SeqCst),
+            spark_starts_before_drain,
+            "drained Spark reader must receive zero further reads"
+        );
+        let (pins, running_rows) = table.cache().acquire(&(2048..2560).collect::<Vec<_>>(), RowClass::Decode);
+        let cached_running = running_rows
+            .iter()
+            .filter(|l| matches!(l, Lookup::Ready(_) | Lookup::Wait(_)))
+            .count();
+        assert_eq!(cached_running, 0, "post-failover running call rows must not be speculatively read");
+        drop(pins);
+        let (pins, next_rows) = table.cache().acquire(&(2560..3072).collect::<Vec<_>>(), RowClass::Decode);
+        for (idx, lookup) in next_rows.iter().enumerate() {
+            let Lookup::Ready(slot) = *lookup else {
+                panic!("post-failover next-call row {} missing: {lookup:?}", 2560 + idx);
+            };
+            let expected = ((2560 + idx) % 251) as u8;
+            assert!(
+                pins.row(slot).iter().all(|&b| b == expected),
+                "post-failover next-call row must carry local MappedTable bytes, not Spark xor bytes"
+            );
+        }
+        drop(pins);
+        assert!(
+            handle2.last_table_gate().load(std::sync::atomic::Ordering::Acquire) >= 128,
+            "the skipped running call's gate must open immediately"
+        );
+        drop(handle2);
+        drop(ahead);
         Ok(())
     }
 }

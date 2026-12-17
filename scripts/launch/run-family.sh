@@ -3607,15 +3607,35 @@ audio_encoder_hash=""
   done
   ((${#deployment_peers[@]} == 0)) || deployment_args+=(--deployment-peers "$(IFS=,; printf '%s' "${deployment_peers[*]}")")
   restart_stopped=""
+  previous_csv=""
   # A checkpoint without int8 prefill is refused before --restart stops anything. The full plan below, which needs
   # the old workers gone, refuses a package without the programs.
   if ((restart)) && [[ "$fitq_prefill" == int8 ]]; then release_kv_record_check "EXL3_PREFILL=int8"; fi
   if ((restart && !dry_run)); then
+    if ((configured_ranks > 0)); then
+      # Capture the previous coordinator's --peers and --engram-peers BEFORE removing the
+      # container so switching to local experts or a 0-selected-rank plan can still discover
+      # and stop this instance's old Spark workers without touching another instance.
+      previous_csv="$(docker inspect --format '{{json .Config.Cmd}}' "$coordinator_name" 2>/dev/null \
+        | python3 -c 'import json,sys; c=json.load(sys.stdin); out=[]; [out.extend(c[i+1].split(",")) for i,a in enumerate(c[:-1]) if a in ("--peers","--engram-peers")]; print(",".join(dict.fromkeys(p for p in out if p)))' 2>/dev/null || true)"
+    fi
     docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
     for ((rank = 0; rank < ranks; rank++)); do
       host="$(get "SPARK_${rank}_HOST")"
       release_stop_remote_containers "$host" "cuteafd-spark-expert-$host-$port" "cuteafd-phase0-tcp-expertd-$host-$port"
     done
+    if [[ -n "$previous_csv" ]]; then
+      IFS=, read -r -a previous_peers <<<"$previous_csv"
+      for ((rank = 0; rank < configured_ranks; rank++)); do
+        host="$(get "SPARK_${rank}_HOST")"; lane="$(get "SPARK_${rank}_LANE_A")"
+        for peer in "${previous_peers[@]}"; do
+          old_port="${peer##*:}"
+          if [[ "${peer%:*}" == "$lane" && "$old_port" =~ ^[0-9]+$ ]] && ! { ((rank < ranks)) && [[ "$old_port" == "$port" ]]; }; then
+            release_stop_remote_containers "$host" "cuteafd-spark-expert-$host-$old_port" "cuteafd-phase0-tcp-expertd-$host-$old_port"
+          fi
+        done
+      done
+    fi
     restart_stopped=1
   fi
   if ((dry_run == 0 && ranks > 0)) && [[ "$backend" != local && ( -z "$(get SPARK_MEMORY_CAP)" || "$family" == ernie55_flash ) ]]; then
@@ -3699,6 +3719,9 @@ audio_encoder_hash=""
   # admission policy and endpoints come from the typed deployment above.
   deployment_json="$plan_json"
   release_deployment_spark_roles "$deployment_json" "$ranks"
+  if ((spark_engram_world > 0)) && ! family_supports_engram_peers "$family"; then
+    release_die "deployment plan requested Spark Remote Engram roles for $family, but its serve CLI does not accept --engram-peers in this build"
+  fi
   if [[ "$family:$speculator" == qwen4:auto || "$family:$speculator" == qwen4_moe:auto ]]; then
     speculator="$(jq -er '.speculator | select(. == "mtp" or . == "off")' <<<"$deployment_json")" ||
       release_die "Qwen deployment does not name a resolved speculator"
@@ -3996,8 +4019,7 @@ fi
 # --restart removes only this coordinator and its host-port workers. Broad
 # cleanup is opt-in (--all); shared hosts may hold another instance's workers.
 if [[ "$restart" == 1 ]]; then
-  previous_csv=""
-  if [[ "$ranks" == 0 && "$configured_ranks" != 0 ]]; then
+  if [[ -z "$previous_csv" && -z "${restart_stopped:-}" && "$configured_ranks" != 0 ]]; then
     # Switching to local experts must release this coordinator's old workers.
     # A new local launch must not stop another instance's Spark workers.
     previous_csv="$(docker inspect --format '{{json .Config.Cmd}}' "$coordinator_name" 2>/dev/null \
@@ -4208,9 +4230,11 @@ peer_csv="$(IFS=,; echo "${peers[*]}")"
 peer_args=()
 [[ -z "$peer_csv" ]] || peer_args=(--peers "$peer_csv")
 engram_peers=()
-for engram_rank in ${spark_engram_ranks[@]+"${spark_engram_ranks[@]}"}; do
-  engram_peers+=("$(get "SPARK_${engram_rank}_LANE_A"):$port")
-done
+if family_supports_engram_peers "$family"; then
+  for engram_rank in ${spark_engram_ranks[@]+"${spark_engram_ranks[@]}"}; do
+    engram_peers+=("$(get "SPARK_${engram_rank}_LANE_A"):$port")
+  done
+fi
 engram_peer_csv="$(IFS=,; echo "${engram_peers[*]}")"
 engram_peer_args=()
 [[ -z "$engram_peer_csv" ]] || engram_peer_args=(--engram-peers "$engram_peer_csv")
