@@ -168,16 +168,15 @@ impl<'a> Storage<'a> {
     /// One card's shared-expert half (`v41_backbone_shared::tp2::Storage`), known before its weights are.
     pub fn shared_storage_bytes(library: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         rows: u32, unit: u32) -> Result<usize> {
-        use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::exl3::core_layout, formats::trellis_core::ProjectionScratchLayout};
+        use cuteafd_loader_deepseek::serving_capacity::v41_routes::Matrix;
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::core_layout;
         let module = |name: &str| catalog.exl3_core().get(&format!("layers.0.ffn.shared_experts.{name}"));
         let (Some(up), Some(down)) = (module("w1"), module("w2")) else {
             return crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::storage_bytes(library, rows, unit);
         };
-        let scratch = |module| ProjectionScratchLayout::for_weight(&core_layout(module, 0, 2)?, unit as usize)?.packed_aligned_64k_bytes();
-        // Both up projections run the w1 program; gate, up and product are 1152 wide, and the sums leave in BF16.
-        Ok(scratch(up)? + scratch(down)?
-            + unit as usize * (3 * 2304 + 2 * 10240) + rows as usize * 10240
-            + cuteafd_core::aligned_device::aligned_64k_pad(unit as usize * 2304))
+        // Both up projections run the w1 programs.
+        crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::exl3_storage_bytes(library,
+            &[Matrix::of(&core_layout(up, 0, 2)?)?, Matrix::of(&core_layout(down, 0, 2)?)?], rows, unit)
     }
     fn storage_bytes_over(library: &cuteafd_ffi::NativeLibrary, rows: u32, unit: u32,
         policy: OwnerPolicy<'_>, shared: usize) -> Result<usize> {

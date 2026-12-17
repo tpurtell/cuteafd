@@ -120,11 +120,15 @@ impl Matrix {
             Self::Dense { k, n, bits, side, f32 } => dense_launches(k, n, bits, side, rows, sms, f32),
         }
     }
-    fn first_row(self) -> usize { if matches!(self, Self::WoA { .. }) { 1 } else { DECODE_ROWS + 1 } }
+    /// The launches of every row count up to `capacity` that has any.
+    pub fn all_launches(self, capacity: usize, sms: usize) -> impl Iterator<Item = Launch> {
+        let first = if matches!(self, Self::WoA { .. }) { 1 } else { DECODE_ROWS + 1 };
+        (first..=capacity).flat_map(move |rows| self.launches(rows, sms))
+    }
 
     /// Every program [`Self::launches`] names up to `capacity` rows.
     pub fn programs(self, capacity: usize, sms: usize) -> BTreeSet<String> {
-        (self.first_row()..=capacity).flat_map(|rows| self.launches(rows, sms)).map(|launch| launch.program).collect()
+        self.all_launches(capacity, sms).map(|launch| launch.program).collect()
     }
 
     /// The exact programs' operands in the shared scratch: the rotated rows first, at offset 0. Their pointer table has to
@@ -148,8 +152,7 @@ impl Matrix {
         if let Some(&bytes) = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) { return Ok(bytes); }
         let end = |operands: &[(&str, usize, usize)]| operands.iter().map(|&(_, at, bytes)| at + align(bytes)).max().unwrap_or(0);
         let exact = self.exact_scratch(capacity)?.map_or(0, |operands| end(&operands));
-        let bytes = (self.first_row()..=capacity).flat_map(|rows| self.launches(rows, sms))
-            .map(|launch| end(&launch.scratch)).fold(exact, usize::max);
+        let bytes = self.all_launches(capacity, sms).map(|launch| end(&launch.scratch)).fold(exact, usize::max);
         SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, bytes);
         Ok(bytes)
     }

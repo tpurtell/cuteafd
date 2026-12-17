@@ -2,14 +2,14 @@
 use crate::shared::decode_graph::{fatal_drain, BindingGraphs};
 use super::DsparkWeights;
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use crate::families::deepseek_v41::v41_trellis_core::{self, DsparkDenseTrellisWeights};
-use crate::shared::dense_trellis::{CoreWeights, Projection, ProjectionLayout, ProjectionScratch};
-use crate::shared::memory::device::Device;
+use crate::families::deepseek_v41::v41_core_matrix::{CoreMatrix, CoreScratch};
+use crate::families::deepseek_v41::v41_trellis_core::DsparkDenseTrellisWeights;
+use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Fp8Plan};
 use std::ffi::c_void;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
 pub enum ProjectionKind {
@@ -20,7 +20,7 @@ pub enum ProjectionKind {
     OutputB(usize),
 }
 impl ProjectionKind {
-    fn binding(self) -> Result<(usize, String, u32, u32)> {
+    pub(super) fn binding(self) -> Result<(usize, String, u32, u32)> {
         let (stage, offset, suffix, k, n) = match self {
             Self::Main => return Ok((0, "mtp.0.main_proj".into(), 15360, 5120)),
             Self::QueryA(s) => (s, 0, "wq_a", 5120, 1280),
@@ -115,10 +115,8 @@ enum ProjectionBackend<'weights, 'library> {
         alpha: DeviceAllocation<'library>,
     },
     Trellis {
-        proj: Projection<'library>,
+        matrix: CoreMatrix<'library>,
         weights: &'weights CoreWeights<'library>,
-        scratch: ProjectionScratch<'library>,
-        _alpha: DeviceAllocation<'library>,
     },
 }
 
@@ -137,25 +135,28 @@ impl<'library> DsparkWeights<'library> {
         &self,
         kind: ProjectionKind,
         capacity: u32,
+        shared: Option<&Rc<CoreScratch<'library>>>,
         budget: usize,
     ) -> Result<DsparkProjection<'_, 'library>> {
-        unsafe { self.projection_input(kind, capacity, None, budget) }
+        unsafe { self.projection_input(kind, capacity, None, shared, budget) }
     }
     /// Borrow an existing producer buffer instead of allocating unused private input.
     /// # Safety
     /// Input remains on this device and live through this projection's destruction;
     /// the containing owner serializes producer writes and projection reads.
     pub unsafe fn projection_from(
-        &self, kind: ProjectionKind, capacity: u32, input: CuteafdDeviceBuffer, budget: usize,
+        &self, kind: ProjectionKind, capacity: u32, input: CuteafdDeviceBuffer, shared: Option<&Rc<CoreScratch<'library>>>, budget: usize,
     ) -> Result<DsparkProjection<'_, 'library>> {
-        unsafe { self.projection_input(kind, capacity, Some(input), budget) }
+        unsafe { self.projection_input(kind, capacity, Some(input), shared, budget) }
     }
     unsafe fn projection_input(
-        &self, kind: ProjectionKind, capacity: u32, external: Option<CuteafdDeviceBuffer>, budget: usize,
+        &self, kind: ProjectionKind, capacity: u32, external: Option<CuteafdDeviceBuffer>,
+        shared: Option<&Rc<CoreScratch<'library>>>, budget: usize,
     ) -> Result<DsparkProjection<'_, 'library>> {
         if let Some(trellis) = &self.trellis {
             // SAFETY: the caller's contract for `external` is the trellis owner's.
-            return unsafe { DsparkProjection::new_trellis(self, trellis, kind, capacity, external, budget) };
+            let shared = shared.context("EXL3 dSpark projection without its owner's scratch")?;
+            return unsafe { DsparkProjection::new_trellis(self, trellis, kind, capacity, external, shared, budget) };
         }
         let library = self.library;
         ensure!(
@@ -167,7 +168,7 @@ impl<'library> DsparkWeights<'library> {
         let kernel = library.v41_fp8_matrix_plan(capacity, k, n)?;
         let arena = crate::shared::memory::weight_arena::workspace_arena(library,
             cuteafd_loader_deepseek::serving_capacity::v41_workspace::projection(capacity as usize, k as usize,
-                n as usize, kernel.info().scratch_bytes as usize, external.is_none())?,
+                n as usize, Some(kernel.info().scratch_bytes as usize), external.is_none())?,
             cuteafd_core::memory_layout::ArenaTag::drafter_workspace("v41/draft-projection"))?;
         let plane = |name| -> Result<_> {
             let bytes = arena.layout().view(name).context("draft projection plane")?.bytes();
@@ -210,69 +211,28 @@ impl<'library> DsparkWeights<'library> {
     }
 }
 impl<'weights, 'library> DsparkProjection<'weights, 'library> {
-    pub fn trellis_device_bytes(
-        library: &NativeLibrary,
-        trellis: &DsparkDenseTrellisWeights<'_>,
-        kind: ProjectionKind,
-        capacity: u32,
-        external_input: bool,
-    ) -> Result<usize> {
-        let (_, _, k, n) = kind.binding()?;
-        let core = trellis.projection(kind)?;
-        let device = Device { library, id: core.payload.buffer.device_id };
-        let scratch = v41_trellis_core::arena_scratch_bytes_for_weights(
-            device,
-            trellis.programs,
-            core,
-            capacity as usize,
-            TrellisDType::Bf16,
-        )?;
-        Ok(cuteafd_loader_deepseek::serving_capacity::v41_workspace::projection(
-            capacity as usize,
-            k as usize,
-            n as usize,
-            scratch,
-            !external_input,
-        )?.bytes())
-    }
-
-    /// Construct a dSpark projection backed by EXL3 dense-trellis weights, binding
-    /// packed scratch directly inside the `v41_workspace::projection` arena.
+    /// A projection of an EXL3 drafter, over the scratch `shared` of the owner that runs it.
     ///
     /// # Safety
     /// If `external` is `Some`, it remains on this device and live through this
     /// projection's destruction; the containing owner serializes producer writes and reads.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn new_trellis(
+    unsafe fn new_trellis(
         weights: &'weights DsparkWeights<'library>,
         trellis: &'weights DsparkDenseTrellisWeights<'library>,
         kind: ProjectionKind,
         capacity: u32,
         external: Option<CuteafdDeviceBuffer>,
+        shared: &Rc<CoreScratch<'library>>,
         budget: usize,
     ) -> Result<Self> {
         let library = weights.library;
-        ensure!(
-            Self::trellis_device_bytes(library, trellis, kind, capacity, external.is_some())? <= budget,
-            "EXL3 dSpark projection exceeds budget"
-        );
-        let (_, _, k, n) = kind.binding()?;
+        let (_, name, k, n) = kind.binding()?;
+        let layout = cuteafd_loader_deepseek::serving_capacity::v41_workspace::projection(
+            capacity as usize, k as usize, n as usize, None, external.is_none())?;
+        ensure!(layout.bytes() <= budget, "EXL3 dSpark projection exceeds budget");
         let core = trellis.projection(kind)?;
-        let device = Device { library, id: library.cuda_get_device()? };
-        let proj = v41_trellis_core::load_projection(device, trellis.programs, core, capacity as usize, TrellisDType::Bf16)?;
-        let layout = ProjectionLayout::new(&proj.program, capacity as usize)?;
-        let packed_bytes = v41_trellis_core::arena_packed_scratch_bytes(&proj, capacity as usize)?;
-        let arena = crate::shared::memory::weight_arena::workspace_arena(
-            library,
-            cuteafd_loader_deepseek::serving_capacity::v41_workspace::projection(
-                capacity as usize,
-                k as usize,
-                n as usize,
-                packed_bytes,
-                external.is_none(),
-            )?,
-            cuteafd_core::memory_layout::ArenaTag::drafter_workspace("v41/draft-projection"),
-        )?;
+        let arena = crate::shared::memory::weight_arena::workspace_arena(library, layout,
+            cuteafd_core::memory_layout::ArenaTag::drafter_workspace("v41/draft-projection"))?;
         let plane = |name| -> Result<_> {
             let bytes = arena.layout().view(name).context("draft projection plane")?.bytes();
             Ok(DeviceAllocation::from_allocation(arena.view(name, bytes)?))
@@ -285,15 +245,9 @@ impl<'weights, 'library> DsparkProjection<'weights, 'library> {
                 && input.device_id == core.payload.buffer.device_id,
             "EXL3 projection input extent or device differs"
         );
-        let scratch = v41_trellis_core::bind_packed_scratch(
-            device,
-            &layout,
-            arena.view("scratch", packed_bytes)?,
-        )?;
-        let alpha = plane("alpha")?;
         Ok(Self {
             standalone: &weights.standalone,
-            backend: ProjectionBackend::Trellis { proj, weights: core, scratch, _alpha: alpha },
+            backend: ProjectionBackend::Trellis { matrix: CoreMatrix::new(trellis.programs, &name, core, shared)?, weights: core },
             _weights: weights,
             input,
             _owned_input: owned_input,
@@ -312,13 +266,13 @@ impl DsparkProjection<'_, '_> {
         let (_, _, k, n) = kind.binding()?;
         let info = library.v41_fp8_matrix_plan_info(capacity, k, n)?;
         Ok(cuteafd_loader_deepseek::serving_capacity::v41_workspace::projection(capacity as usize,
-            k as usize, n as usize, info.scratch_bytes as usize, true)?.bytes())
+            k as usize, n as usize, Some(info.scratch_bytes as usize), true)?.bytes())
     }
     pub fn external_input_bytes(library: &NativeLibrary, kind: ProjectionKind, capacity: u32) -> Result<usize> {
         let (_, _, k, n) = kind.binding()?;
         let info = library.v41_fp8_matrix_plan_info(capacity, k, n)?;
         Ok(cuteafd_loader_deepseek::serving_capacity::v41_workspace::projection(capacity as usize,
-            k as usize, n as usize, info.scratch_bytes as usize, false)?.bytes())
+            k as usize, n as usize, Some(info.scratch_bytes as usize), false)?.bytes())
     }
     // Storage access for an exclusive containing owner that tracks completion itself.
     pub(super) fn output_storage(&self) -> CuteafdDeviceBuffer {
@@ -329,6 +283,10 @@ impl DsparkProjection<'_, '_> {
     }
     fn synchronize(&self) -> Result<()> {
         self.standalone.drain()
+    }
+    /// A step of the owner of this projection's scratch starts on `stream` ([`CoreScratch::begin`]); FP8 kernels need none.
+    pub(super) fn begin(&self, stream: *mut c_void) {
+        if let ProjectionBackend::Trellis { matrix, .. } = &self.backend { matrix.begin(stream); }
     }
     /// For a containing attention owner: supplied views must be distinct initialized
     /// buffers on the stream device; drain before releasing this exclusive borrow.
@@ -353,16 +311,15 @@ impl DsparkProjection<'_, '_> {
                     stream,
                 )
             },
-            ProjectionBackend::Trellis { proj, weights, scratch, .. } => {
-                proj.local(rows as usize, input, weights, scratch, output, stream)
-            }
+            ProjectionBackend::Trellis { matrix, weights } => unsafe { matrix.launch(rows as usize, input, weights, output, stream) },
         }
     }
     /// # Safety
     /// Initialize finite BF16 input rows and finish producer writes; serialize view reuse.
     pub unsafe fn execute(&mut self, rows: u32) -> Result<CuteafdDeviceBuffer> {
-        let launched =
-            unsafe { self.enqueue(self.input, self.output.buffer, rows, self.standalone.get()?.raw) };
+        let stream = self.standalone.get()?.raw;
+        self.begin(stream);
+        let launched = unsafe { self.enqueue(self.input, self.output.buffer, rows, stream) };
         let drained = self.synchronize();
         launched.and(drained)?;
         self.ready = Some(rows);

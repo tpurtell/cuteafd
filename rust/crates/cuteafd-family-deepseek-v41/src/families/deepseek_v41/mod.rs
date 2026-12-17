@@ -31,6 +31,7 @@ pub mod v41_target_embedding;
 pub mod v41_target_head;
 pub mod v41_target_pass;
 pub mod v41_tensors;
+pub mod v41_core_matrix;
 pub mod v41_trellis_core;
 mod weight_layout;
 pub mod v41_vision;

@@ -2,13 +2,13 @@
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
+use crate::families::deepseek_v41::v41_core_matrix::{matrix, CoreMatrix, CoreScratch};
 use crate::families::deepseek_v41::v41_trellis_core;
-use crate::shared::dense_trellis::{CoreWeights, Projection, ProjectionScratch};
-use crate::shared::memory::device::Device;
+use crate::shared::dense_trellis::CoreWeights;
 use anyhow::{ensure, Result};
-use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Fp8Plan, V41SharedSwiGlu};
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::Matrix;
 use std::ffi::c_void;
 use std::rc::Rc;
 
@@ -34,12 +34,14 @@ enum SharedFfnStorageBackend<'library> {
         down_scratch: DeviceAllocation<'library>,
         alpha: DeviceAllocation<'library>,
     },
-    Trellis {
-        up_proj: Projection<'library>,
-        down_proj: Projection<'library>,
-        up_scratch: ProjectionScratch<'library>,
-        down_scratch: ProjectionScratch<'library>,
-    },
+    Trellis { up: CoreMatrix<'library>, down: CoreMatrix<'library> },
+}
+
+/// The EXL3 matrices of one shared expert: w1 and w3 (one program set), then w2.
+pub fn shared_ffn_matrices(weights: [&CoreWeights<'_>; 3]) -> Result<[Matrix; 2]> {
+    let [w1, w3, w2] = weights;
+    ensure!(matrix("w1", w1)? == matrix("w3", w3)?, "shared expert w1 and w3 differ in geometry or bits");
+    Ok([matrix("w1", w1)?, matrix("w2", w2)?])
 }
 
 /// Plain unit-cap scratch, used entirely on the containing shared wave's
@@ -65,18 +67,11 @@ impl<'library> SharedFfnStorage<'library> {
             .into_iter().sum::<usize>()
             + cuteafd_core::aligned_device::aligned_64k_pad(unit as usize * 4608))
     }
-    pub fn trellis_storage_bytes(
-        library: &NativeLibrary,
-        programs: &Programs<'_>,
-        weights: [&CoreWeights<'_>; 3],
-        unit: u32,
-    ) -> Result<usize> {
+    /// Gate, up and their product in EXL3's storage; its matrices' scratch is the owner's ([`CoreScratch`]).
+    pub fn trellis_plane_bytes(unit: u32) -> Result<usize> {
         ensure!((1..=4096).contains(&unit), "invalid shared FFN unit");
-        let device = Device { library, id: weights[0].payload.buffer.device_id };
-        let up = v41_trellis_core::scratch_bytes_for_weights(device, programs, weights[0], unit as usize, TrellisDType::Bf16)?;
-        let down = v41_trellis_core::scratch_bytes_for_weights(device, programs, weights[2], unit as usize, TrellisDType::Bf16)?;
-        Ok(up + down + unit as usize * 4608 * 3
-            + cuteafd_core::aligned_device::aligned_64k_pad(unit as usize * 4608))
+        let plane = unit as usize * 4608;
+        Ok(2 * plane + cuteafd_core::aligned_device::aligned_64k_raw_bytes(plane)?)
     }
     pub fn new(library: &'library NativeLibrary, unit: u32) -> Result<Rc<Self>> {
         Self::storage_bytes(library, unit)?;
@@ -109,26 +104,22 @@ impl<'library> SharedFfnStorage<'library> {
             capacity: unit,
         }))
     }
+    /// `shared` is the scratch of the owner that runs this expert, for at least `unit` rows.
     pub fn new_trellis(
         library: &'library NativeLibrary,
         programs: &'library Programs<'library>,
         weights: [&CoreWeights<'_>; 3],
         unit: u32,
+        shared: &Rc<CoreScratch<'library>>,
         tag: Tag,
     ) -> Result<Rc<Self>> {
         ensure!((1..=4096).contains(&unit), "invalid shared FFN unit");
-        let device = Device { library, id: library.cuda_get_device()? };
-        let up_proj = v41_trellis_core::load_projection(device, programs, weights[0], unit as usize, TrellisDType::Bf16)?;
-        let down_proj = v41_trellis_core::load_projection(device, programs, weights[2], unit as usize, TrellisDType::Bf16)?;
-        let up_scratch = v41_trellis_core::allocate_packed_scratch(device, &up_proj, unit as usize, tag)?;
-        let down_scratch = v41_trellis_core::allocate_packed_scratch(device, &down_proj, unit as usize, tag)?;
+        shared_ffn_matrices(weights)?;
         let plane = unit as usize * 4608;
         Ok(Rc::new(Self {
             backend: SharedFfnStorageBackend::Trellis {
-                up_proj,
-                down_proj,
-                up_scratch,
-                down_scratch,
+                up: CoreMatrix::new(programs, "ffn.shared_experts.w1", weights[0], shared)?,
+                down: CoreMatrix::new(programs, "ffn.shared_experts.w2", weights[2], shared)?,
             },
             activation: library.v41_shared_swiglu()?,
             gate: DeviceAllocation::new(library, plane, tag)?,
@@ -200,23 +191,6 @@ impl<'weights, 'library> SharedFfn<'weights, 'library> {
         );
         Self::on_storage(library, weights, prefix, scales, SharedFfnStorage::new(library, capacity)?)
     }
-    pub fn new_trellis(
-        library: &'library NativeLibrary,
-        programs: &'library Programs<'library>,
-        weights: [&'weights CoreWeights<'library>; 3],
-        capacity: u32,
-        budget: usize,
-        tag: Tag,
-    ) -> Result<Self> {
-        ensure!(
-            SharedFfnStorage::trellis_storage_bytes(library, programs, weights, capacity)? <= budget,
-            "EXL3 shared FFN exceeds budget"
-        );
-        Self::on_storage_trellis(
-            weights,
-            SharedFfnStorage::new_trellis(library, programs, weights, capacity, tag)?,
-        )
-    }
     pub fn on_storage(
         _library: &'library NativeLibrary,
         weights: &'weights NativeRtxTensors<'library>,
@@ -269,6 +243,10 @@ impl SharedFfn<'_, '_> {
     pub fn intermediates(&self) -> [CuteafdDeviceBuffer; 3] {
         [self.storage.gate.buffer, self.storage.up.buffer, self.storage.intermediate.buffer]
     }
+    /// A step of the owner of this expert's scratch starts on `stream` ([`CoreScratch::begin`]); FP8 kernels need none.
+    pub fn begin(&self, stream: *mut c_void) {
+        if let SharedFfnStorageBackend::Trellis { up, .. } = &self.storage.backend { up.begin(stream); }
+    }
     /// Enqueue on the owning expert wave stream; the caller must drain even on
     /// failure before releasing this exclusive borrow of scratch.
     pub unsafe fn enqueue(
@@ -313,12 +291,12 @@ impl SharedFfn<'_, '_> {
                 )?;
             },
             (
-                SharedFfnStorageBackend::Trellis { up_proj, up_scratch, .. },
+                SharedFfnStorageBackend::Trellis { up, .. },
                 SharedFfnWeights::Trellis(weights),
-            ) => {
-                up_proj.local(rows as usize, input, weights[0], up_scratch, self.storage.gate.buffer, stream)?;
-                up_proj.local(rows as usize, input, weights[1], up_scratch, self.storage.up.buffer, stream)?;
-            }
+            ) => unsafe {
+                up.launch(rows as usize, input, weights[0], self.storage.gate.buffer, stream)?;
+                up.launch(rows as usize, input, weights[1], self.storage.up.buffer, stream)?;
+            },
             _ => anyhow::bail!("shared FFN storage and weight backends differ"),
         }
         unsafe {
@@ -350,16 +328,9 @@ impl SharedFfn<'_, '_> {
                 )
             },
             (
-                SharedFfnStorageBackend::Trellis { down_proj, down_scratch, .. },
+                SharedFfnStorageBackend::Trellis { down, .. },
                 SharedFfnWeights::Trellis(weights),
-            ) => down_proj.local(
-                rows as usize,
-                self.storage.intermediate.buffer,
-                weights[2],
-                down_scratch,
-                output,
-                stream,
-            ),
+            ) => unsafe { down.launch(rows as usize, self.storage.intermediate.buffer, weights[2], output, stream) },
             _ => anyhow::bail!("shared FFN storage and weight backends differ"),
         }
     }

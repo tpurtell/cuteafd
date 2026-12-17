@@ -1,7 +1,8 @@
 //! Draft transformer chain with optional shared embedding and terminal heads.
 use crate::shared::decode_graph::{fatal_drain, GraphBank, GraphOwner};
-use super::{DsparkStage, DsparkTerminal, DsparkWeights};
+use super::{DsparkAttentionWave, DsparkStage, DsparkTerminal, DsparkWeights};
 use super::terminal::TerminalRecord;
+use crate::families::deepseek_v41::v41_core_matrix::CoreScratch;
 use crate::families::deepseek_v41::v41_dspark_cache::{DsparkWindow, WindowGeometry, WindowLease, WindowRead};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
@@ -172,6 +173,11 @@ impl<'library> DsparkWeights<'library> {
         );
         let library = self.library;
         let bytes = self.stage_bytes(requests)?;
+        // The three stages run one after another on the chain's stream.
+        let capacity = DsparkAttentionWave::projection_capacity_with_width(requests, self.draft_width)?;
+        let shared = self.dense.as_ref().map(|dense| CoreScratch::new(library, &dense.chain_matrices(), capacity as usize,
+            Tag::drafter_workspace("v41/draft-chain"))).transpose()?;
+        let shared = shared.as_ref();
         Ok(DsparkChain {
             timing: crate::shared::draft::timing::DraftTiming::from_env(library, "v41-dspark")?,
             width: self.draft_width,
@@ -181,9 +187,9 @@ impl<'library> DsparkWeights<'library> {
                 raw: library.cuda_stream_create()?,
             },
             stages: [
-                self.stage(0, requests, bytes)?,
-                self.stage(1, requests, bytes)?,
-                self.stage(2, requests, bytes)?,
+                self.stage(0, requests, shared, bytes)?,
+                self.stage(1, requests, shared, bytes)?,
+                self.stage(2, requests, shared, bytes)?,
             ],
             graphs: GraphBank::new(),
             ready: None,
@@ -410,6 +416,8 @@ impl DsparkChain<'_, '_> {
     /// prewarm included) records commands only and needs no admitted request.
     unsafe fn enqueue_geometry(&mut self, reads: &[WindowGeometry; 3], requests: usize,
         record: TerminalRecord) -> Result<()> {
+        // All three stages share one EXL3 scratch.
+        self.stages[0].begin(self.stream.raw);
         let forward = self.timing.begin_retained("forward", "forward", None, requests * self.width, self.stream.raw)?;
         if let Some(embedding) = self.embedding {
             let output = self.inputs();

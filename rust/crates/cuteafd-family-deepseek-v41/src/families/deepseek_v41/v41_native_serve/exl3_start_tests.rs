@@ -4,7 +4,7 @@ use super::admission;
 use crate::families::deepseek_v41::{
     v41_attention_output::AttentionOutputWeights, v41_attention_query::AttentionQueryWeights,
     v41_backbone_router::BackboneRouterStorage, v41_backbone_shared::{tp2, BackboneSharedStorage, BackboneSharedWeights},
-    v41_compressor::{CompressorStorage, CompressorWave}, v41_experts::{exl3_draft_package, exl3_package, exl3_tests::write_package,
+    v41_core_matrix::{tests::entries as core_entries, CoreScratch}, v41_compressor::{CompressorStorage, CompressorWave}, v41_experts::{exl3_draft_package, exl3_package, exl3_tests::write_package,
         local::LocalExpertWave, tp2_ffn},
     v41_index_query::IndexQueryWeights, v41_index_selection::IndexSelectionWave, v41_sparse_attention::SparseAttentionStorage,
     v41_target_head::{distributed_target::DistributedTargetHead, TargetHeadWave}, v41_window::WindowWeights,
@@ -13,10 +13,9 @@ use crate::shared::memory::device::Device;
 use anyhow::{Context, Result};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, NativeLibrary};
 use cuteafd_loader_deepseek::{placement::families::deepseek_v41::{owners::{sparse64, NativePrograms}, resident::Fp8Head},
-    serving_capacity::v41_workspace};
+    serving_capacity::{v41_routes::Matrix, v41_workspace}};
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
-use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::exl3::core_layout, formats::trellis_core::{CoreSplit,
-    ProjectionScratchLayout}, placement::Demand, plan::testing::{write_v41_exl3_hub, V41Exl3Quant, V41_EXL3_MAX, V41_EXL3_MIN},
+use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::exl3::core_layout, formats::trellis_core::CoreSplit, placement::Demand, plan::testing::{write_v41_exl3_hub, V41Exl3Quant, V41_EXL3_MAX, V41_EXL3_MIN},
     read_official_v41_catalog, OfficialV41Catalog};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,7 +84,16 @@ fn programs(catalog: &OfficialV41Catalog) -> Result<(Value, Vec<Value>)> {
             }
         }
     }
-    Ok((json!({"families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": policies}}, "programs": entries}), entries))
+    // Beside them V4.1's own, which the same package states in a list.
+    let mut matrices = BTreeSet::new();
+    for module in catalog.exl3_core().values() {
+        matrices.insert(Matrix::of(&core_layout(module, 0, 1)?)?);
+        if module.split != CoreSplit::Whole || module.stem == "head" { matrices.insert(Matrix::of(&core_layout(module, 0, 2)?)?); }
+    }
+    let own = core_entries(&matrices.into_iter().collect::<Vec<_>>(), 4096, 188);
+    let names = own.iter().map(|entry| entry["name"].as_str().unwrap().strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap().to_owned()).collect::<Vec<_>>();
+    entries.extend(own);
+    Ok((json!({"families": {"dense_trellis_k6": {"abi_version": 1, "row_policies": policies, "v41_programs": names}}, "programs": entries}), entries))
 }
 
 struct Report(Vec<String>);
@@ -106,6 +114,7 @@ fn group(demands: &[Demand], rank: usize, name: &str) -> u64 {
 fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
     let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
     let library = fixture.load()?;
+    fixture.configure_device_identity(&library, 188, 12, 0, "fixture")?;
     let root = library.artifact_root();
     for (file, value) in [("PROGRAMS.json", json!({"programs": []})), ("V41_FP8_AOT.json", json!({}))] {
         std::fs::write(root.join(file), serde_json::to_vec(&value)?)?;
@@ -235,6 +244,7 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
         for dspark in [false, true] {
             let fixture = Fixture::build_for_tests()?;
             let library = fixture.load()?;
+            fixture.configure_device_identity(&library, 188, 12, 0, "fixture")?;
             fixture.configure_memory(&library, 0, 8 << 30)?;
             fixture.immediate_copies(&library)?;
             let home = tempfile::tempdir()?;
@@ -251,8 +261,8 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                 "input_dim": 6144, "output_dim": 25600, "plan_sms": 0, "label": format!("engram_m{capacity}"),
                 "scratch_bytes": 256}))});
             let plan = NativePrograms::new(&fp8, 188)?.with_core(catalog.exl3_core(), dspark)?;
-            let head = |rank, ranks, rows: usize| ProjectionScratchLayout::for_weight(
-                &core_layout(&catalog.exl3_core()["head"], rank, ranks)?, rows)?.packed_aligned_64k_bytes();
+            let head = |rank, ranks, rows: usize| CoreScratch::device_bytes(&library,
+                &[Matrix::of(&core_layout(&catalog.exl3_core()["head"], rank, ranks)?)?], rows);
             let placement = crate::families::deepseek_v41::v41_backbone_cache::CachePlacement::encoder_decoder();
             for ranks in [1usize, 2] {
                 for (reserve, unit, slots, decode, lanes) in SHAPES {
@@ -566,10 +576,10 @@ fn v41_workspace_arenas_expose_64k_hot_views_and_exact_ledger_accounting() -> Re
     let window_layers: Vec<usize> = (0..20).collect();
     let cases = [
         ("v41-hc-64", v41_workspace::hc(64)?, &["normalized"][..]),
-        ("v41-window-64", v41_workspace::window(64, 64, &window_layers, 128 * 1024)?, &["input", "scratch"][..]),
+        ("v41-window-64", v41_workspace::window(64, 64, &window_layers, Some(128 * 1024))?, &["input", "scratch"][..]),
         ("v41-engram-64", v41_workspace::engram(64, 128 * 1024)?,
             &["embeddings", "output", "residual", "projected", "scratch"][..]),
-        ("v41-proj-64", v41_workspace::projection(64, 5120, 5120, 128 * 1024, true)?,
+        ("v41-proj-64", v41_workspace::projection(64, 5120, 5120, Some(128 * 1024), true)?,
             &["input", "scratch"][..]),
     ];
     for (name, layout, hot_views) in cases {

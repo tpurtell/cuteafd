@@ -2,12 +2,13 @@
 use super::DsparkWeights;
 use crate::families::deepseek_v41::v41_shared_ffn::{SharedFfn, SharedFfnStorage};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
-use crate::families::deepseek_v41::v41_trellis_core::DsparkDenseTrellisWeights;
+use crate::families::deepseek_v41::v41_core_matrix::CoreScratch;
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use std::ffi::c_void;
+use std::rc::Rc;
 
 pub(super) fn packed_scale_bytes(library: &NativeLibrary) -> Result<usize> {
     let up = library.v41_fp8_matrix_info(16, 5120, 2304)?;
@@ -64,10 +65,18 @@ impl<'library> DsparkWeights<'library> {
         &self,
         stage: usize,
         capacity: u32,
+        shared: Option<&Rc<CoreScratch<'library>>>,
         budget: usize,
     ) -> Result<DsparkSharedFfn<'_, 'library>> {
-        if let Some(trellis) = &self.trellis { return DsparkSharedFfn::new_trellis(self, trellis, stage, capacity, budget); }
         ensure!(stage < 3, "invalid shared FFN stage");
+        if let Some(trellis) = &self.trellis {
+            let shared = shared.context("EXL3 dSpark shared FFN without its owner's scratch")?;
+            ensure!(self.shape().shared_ffn_bytes(capacity)? <= budget, "EXL3 dSpark shared FFN exceeds budget");
+            let [w1, w3, w2] = &trellis.stage(stage)?.shared;
+            let storage = SharedFfnStorage::new_trellis(self.library, trellis.programs, [w1, w3, w2], capacity, shared,
+                Tag::drafter_workspace("v41/draft-shared-ffn"))?;
+            return Ok(DsparkSharedFfn { weights: self, stage, inner: SharedFfn::on_storage_trellis([w1, w3, w2], storage)? });
+        }
         Ok(DsparkSharedFfn {
             weights: self,
             stage,
@@ -78,45 +87,6 @@ impl<'library> DsparkWeights<'library> {
                 &self.shared_scales[stage * 3..stage * 3 + 3],
                 capacity,
                 budget,
-            )?,
-        })
-    }
-}
-impl<'weights, 'library> DsparkSharedFfn<'weights, 'library> {
-    pub fn trellis_device_bytes(
-        library: &NativeLibrary,
-        trellis: &DsparkDenseTrellisWeights<'_>,
-        stage: usize,
-        capacity: u32,
-    ) -> Result<usize> {
-        let s = trellis.stage(stage)?;
-        SharedFfnStorage::trellis_storage_bytes(
-            library,
-            trellis.programs,
-            [&s.shared[0], &s.shared[1], &s.shared[2]],
-            capacity,
-        )
-    }
-
-    pub fn new_trellis(
-        weights: &'weights DsparkWeights<'library>,
-        trellis: &'weights DsparkDenseTrellisWeights<'library>,
-        stage: usize,
-        capacity: u32,
-        budget: usize,
-    ) -> Result<Self> {
-        ensure!(stage < 3, "invalid shared FFN stage");
-        let s = trellis.stage(stage)?;
-        Ok(Self {
-            weights,
-            stage,
-            inner: SharedFfn::new_trellis(
-                weights.library,
-                trellis.programs,
-                [&s.shared[0], &s.shared[1], &s.shared[2]],
-                capacity,
-                budget,
-                Tag::drafter_workspace("v41/draft-shared-ffn"),
             )?,
         })
     }
@@ -134,6 +104,8 @@ impl DsparkSharedFfn<'_, '_> {
     ) -> bool {
         self.weights.full_expert(self.stage).is_some_and(|stage| std::ptr::eq(stage, weights))
     }
+    /// [`CoreScratch::begin`] of the scratch this expert runs over.
+    pub(super) fn begin(&self, stream: *mut c_void) { self.inner.begin(stream); }
     /// Caller drains the stream before releasing the exclusive scratch borrow.
     pub(in crate::families::deepseek_v41::v41_experts) unsafe fn enqueue(
         &mut self,

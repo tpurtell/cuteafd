@@ -13,6 +13,7 @@ fn by_card(inventory: &DraftInventory) -> [u64; 2] {
 fn exl3_drafter_owns_what_the_planner_charges() -> Result<()> {
     let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
     let library = fixture.load()?;
+    fixture.configure_device_identity(&library, 188, 12, 0, "fixture")?;
     let root = library.artifact_root();
     for (layout, intermediate) in [("rtx-tp1", 2304), ("rtx-tp2", 1152)] {
         super::super::exl3_tests::write_package(&root.join("exl3/exl3-v41_dspark-k34-mul1").join(layout), [3, 4], 128, 3, intermediate)?;

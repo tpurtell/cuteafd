@@ -4,11 +4,11 @@ use crate::shared::memory::row_window::RowWindow;
 use crate::shared::decode_graph::{fatal_drain, GraphBank, GraphOwner};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
 use crate::families::deepseek_v41::v41_trellis_core;
-use crate::shared::dense_trellis::{CoreWeights, Projection, ProjectionLayout, ProjectionScratch};
+use crate::families::deepseek_v41::v41_core_matrix::{matrix, CoreMatrix, CoreScratch};
+use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan, V41Kv};
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
@@ -367,14 +367,12 @@ impl<'a> WindowWeights<'a> {
             WindowWeightsBackend::Fp8 { .. } => {
                 WindowStorage::device_bytes_with_mode(self.library, rows, unit, layers, decode)
             }
-            WindowWeightsBackend::Trellis { programs, wkv } => {
+            WindowWeightsBackend::Trellis { wkv, .. } => {
                 ensure!(unit >= 1 && unit as usize <= rows, "window unit {unit} outside {rows} rows");
                 let device = Device { library: self.library, id: self.device_id()? };
-                let scratch = v41_trellis_core::arena_scratch_bytes_for_weights(
-                    device, programs, wkv, unit as usize, TrellisDType::Bf16,
-                )?;
-                Ok(cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(
-                    rows, unit as usize, &(0..layers).collect::<Vec<_>>(), scratch,
+                let scratch = device.run(|| CoreScratch::device_bytes(self.library, &[matrix(WKV, wkv)?], unit as usize))?;
+                Ok(scratch + cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(
+                    rows, unit as usize, &(0..layers).collect::<Vec<_>>(), None,
                 )?.bytes())
             }
         }
@@ -410,7 +408,7 @@ impl<'a> WindowWeights<'a> {
             matches!(
                 (&storage.backend, &self.backend),
                 (WindowStorageBackend::Fp8 { .. }, WindowWeightsBackend::Fp8 { .. })
-                    | (WindowStorageBackend::Trellis { .. }, WindowWeightsBackend::Trellis { .. })
+                    | (WindowStorageBackend::Trellis(_), WindowWeightsBackend::Trellis { .. })
             ),
             "window storage backend differs from weights"
         );
@@ -537,17 +535,15 @@ pub struct WindowPlanes<'a> {
 /// A separate persistent commit stream stores each layer's proposal after its
 /// producer event; a completion event orders that layer's next plane reuse.
 /// Independent passes retain separate producer/commit stream pairs.
+const WKV: &str = "attn.wkv";
+
 enum WindowStorageBackend<'a> {
     Fp8 {
         fp8: V41Fp8Plan<'a>,
         scratch: DeviceAllocation<'a>,
         alpha: DeviceAllocation<'a>,
     },
-    Trellis {
-        proj: Projection<'a>,
-        scratch: ProjectionScratch<'a>,
-        _alpha: DeviceAllocation<'a>,
-    },
+    Trellis(CoreMatrix<'a>),
 }
 
 pub struct WindowStorage<'a> {
@@ -568,7 +564,7 @@ impl<'a> WindowStorage<'a> {
     /// Plain scratch bytes for units of up to `unit` rows.
     pub fn scratch_bytes(library: &NativeLibrary, unit: u32) -> Result<usize> {
         let scratch = library.v41_fp8_decode_matrix_plan_info(unit, 5120, 512)?.scratch_bytes as usize;
-        let layout = cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(unit as usize, unit as usize, &[0], scratch)?;
+        let layout = cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(unit as usize, unit as usize, &[0], Some(scratch))?;
         Ok(layout.view("layer0.values").context("window proposal boundary")?.offset())
     }
     /// One layer's planes over `rows` rows.
@@ -587,7 +583,7 @@ impl<'a> WindowStorage<'a> {
             library.v41_fp8_matrix_plan_info(unit, 5120, 512)?.scratch_bytes as usize
         };
         Ok(cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(rows, unit as usize,
-            &(0..layers).collect::<Vec<_>>(), scratch)?.bytes())
+            &(0..layers).collect::<Vec<_>>(), Some(scratch))?.bytes())
     }
     /// Planes for `layers` over `rows` reserve rows, scratch for units of up to
     /// `unit` rows. Prefill slots use the unsplit prefill FP8 plan.
@@ -610,7 +606,7 @@ impl<'a> WindowStorage<'a> {
             library.v41_fp8_matrix_plan(unit as u32, 5120, 512)?
         };
         let arena = crate::shared::memory::weight_arena::workspace_arena(library,
-            cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(rows, unit, layers, fp8.info().scratch_bytes as usize)?,
+            cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(rows, unit, layers, Some(fp8.info().scratch_bytes as usize))?,
             cuteafd_core::memory_layout::ArenaTag::workspace("v41/window-proposal"))?;
         let plane = |name: &str| -> Result<_> {
             let bytes = arena.layout().view(name).context("window plane")?.bytes();
@@ -642,8 +638,7 @@ impl<'a> WindowStorage<'a> {
         };
         Ok(std::rc::Rc::new(value))
     }
-    /// EXL3 window storage binding packed dense-trellis scratch directly inside the
-    /// shared `v41_workspace::window` arena with zero extra allocations.
+    /// EXL3 window storage: the `v41_workspace::window` arena, and the matrix's own scratch beside it.
     pub fn new_trellis(
         library: &'a NativeLibrary,
         rows: usize,
@@ -654,26 +649,20 @@ impl<'a> WindowStorage<'a> {
     ) -> Result<std::rc::Rc<Self>> {
         ensure!(unit >= 1 && unit <= rows && rows <= crate::shared::memory::row_window::MAX_RESERVE_ROWS.max(4096)
             && layers.iter().all(|&l| l < 40), "invalid window storage of {rows} rows, {unit}-row units, layers {layers:?}");
-        let device = Device { library, id: library.cuda_get_device()? };
-        let proj = v41_trellis_core::load_projection(device, programs, wkv, unit, TrellisDType::Bf16)?;
-        let layout = ProjectionLayout::new(&proj.program, unit)?;
-        let packed_bytes = v41_trellis_core::arena_packed_scratch_bytes(&proj, unit)?;
+        let shared = CoreScratch::new(library, &[matrix(WKV, wkv)?], unit, Tag::workspace("v41/window-proposal"))?;
         let arena = crate::shared::memory::weight_arena::workspace_arena(
             library,
-            cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(rows, unit, layers, packed_bytes)?,
+            cuteafd_loader_deepseek::serving_capacity::v41_workspace::window(rows, unit, layers, None)?,
             ArenaTag::workspace("v41/window-proposal"),
         )?;
         let plane = |name: &str| -> Result<_> {
             let bytes = arena.layout().view(name).context("window plane")?.bytes();
             Ok(DeviceAllocation::from_allocation(arena.view(name, bytes)?))
         };
-        let scratch_view = arena.view("scratch", packed_bytes)?;
-        let scratch = v41_trellis_core::bind_packed_scratch(device, &layout, scratch_view)?;
-        let alpha = plane("alpha")?;
         Ok(std::rc::Rc::new(Self {
             stream: LoadStream { library, raw: library.cuda_stream_create()? },
             commit_stream: LoadStream { library, raw: library.cuda_stream_create()? },
-            backend: WindowStorageBackend::Trellis { proj, scratch, _alpha: alpha },
+            backend: WindowStorageBackend::Trellis(CoreMatrix::new(programs, WKV, wkv, &shared)?),
             input: plane("input")?,
             projected: plane("projected")?,
             normalized: plane("normalized")?,
@@ -867,17 +856,11 @@ impl WindowWave<'_, '_> {
                     )?;
                 }
                 (
-                    WindowStorageBackend::Trellis { proj, scratch, .. },
+                    WindowStorageBackend::Trellis(matrix),
                     WindowWeightsBackend::Trellis { wkv, .. },
                 ) => {
-                    proj.local(
-                        rows,
-                        self.storage.input.buffer,
-                        wkv,
-                        scratch,
-                        self.storage.projected.buffer,
-                        self.stream().raw,
-                    )?;
+                    matrix.begin(self.stream().raw);
+                    matrix.launch(rows, self.storage.input.buffer, wkv, self.storage.projected.buffer, self.stream().raw)?;
                 }
                 _ => anyhow::bail!("window storage and weight backends differ"),
             }

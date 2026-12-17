@@ -2,9 +2,11 @@
 use crate::shared::decode_graph::{fatal_drain, BindingGraphs};
 use super::{DsparkRouter, DsparkSharedFfn, DsparkWeights, HcSublayer};
 use super::expert_backend::DraftExperts;
+use crate::families::deepseek_v41::v41_core_matrix::CoreScratch;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use std::ffi::c_void;
+use std::rc::Rc;
 
 pub struct DsparkFfn<'weights, 'library> {
     // Drop drains this stream before any sibling workspace can be released.
@@ -25,6 +27,7 @@ impl<'library> DsparkWeights<'library> {
         &self,
         stage: usize,
         capacity: u32,
+        shared: Option<&Rc<CoreScratch<'library>>>,
         budget: usize,
     ) -> Result<DsparkFfn<'_, 'library>> {
         ensure!(stage < 3, "invalid dSpark FFN stage");
@@ -47,6 +50,7 @@ impl<'library> DsparkWeights<'library> {
             shared: self.shared_ffn(
                 stage,
                 capacity,
+                shared,
                 self.shape().shared_ffn_bytes(capacity)?,
             )?,
             standalone: &self.standalone,
@@ -102,7 +106,9 @@ impl<'a> DsparkFfn<'_, 'a> {
     }
     /// Scratch owners and borrowed weights must live through stream completion.
     pub(super) unsafe fn enqueue(&mut self, rows: u32) -> Result<()> {
-        unsafe { self.enqueue_on(rows, self.stream()?) }
+        let stream = self.stream()?;
+        self.shared.begin(stream);
+        unsafe { self.enqueue_on(rows, stream) }
     }
     pub(super) fn output_storage(&self) -> [CuteafdDeviceBuffer; 2] {
         self.boundary.output_storage()

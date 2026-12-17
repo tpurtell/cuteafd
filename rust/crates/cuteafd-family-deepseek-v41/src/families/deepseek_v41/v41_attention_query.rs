@@ -4,14 +4,15 @@ use crate::shared::decode_graph::{CacheAttached, LayerGraphs};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
+use crate::families::deepseek_v41::v41_core_matrix::{matrix, CoreMatrix, CoreScratch};
 use crate::families::deepseek_v41::v41_trellis_core;
-use crate::shared::dense_trellis::{CoreWeights, Projection, ProjectionScratch};
+use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan};
+use cuteafd_loader_deepseek::serving_capacity::v41_routes::Matrix;
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::marker::PhantomData;
@@ -27,6 +28,10 @@ fn part(mut b: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> CuteafdDevic
     b.ptr = unsafe { b.ptr.cast::<u8>().add(offset).cast() };
     b.bytes = bytes;
     b
+}
+/// The EXL3 matrices of one query projection; they share its scratch.
+fn query_matrices(wq_a: &CoreWeights<'_>, wq_b: &Option<CoreWeights<'_>>) -> Result<Vec<Matrix>> {
+    std::iter::once(matrix("attn.wq_a", wq_a)).chain(wq_b.iter().map(|wq_b| matrix("attn.wq_b", wq_b))).collect()
 }
 enum QueryWeightsBackend<'a> {
     Fp8 {
@@ -228,7 +233,7 @@ impl<'a> AttentionQueryWeights<'a> {
             QueryWeightsBackend::Fp8 { .. } => {
                 AttentionQueryWave::bytes_with_mode(self.library, unit, self.split_query_b, decode)
             }
-            QueryWeightsBackend::Trellis { programs, wq_a, wq_b } => {
+            QueryWeightsBackend::Trellis { wq_a, wq_b, .. } => {
                 let device = Device { library: self.library, id: self.device_id()? };
                 let mut bytes: usize = ROW_BYTES
                     .iter()
@@ -243,10 +248,7 @@ impl<'a> AttentionQueryWeights<'a> {
                         }
                     })
                     .sum();
-                bytes += v41_trellis_core::scratch_bytes_for_weights(device, programs, wq_a, unit as usize, TrellisDType::Bf16)?;
-                if let Some(wq_b) = wq_b {
-                    bytes += v41_trellis_core::scratch_bytes_for_weights(device, programs, wq_b, unit as usize, TrellisDType::Bf16)?;
-                }
+                bytes += device.run(|| CoreScratch::device_bytes(self.library, &query_matrices(wq_a, wq_b)?, unit as usize))?;
                 Ok(bytes)
             }
         }
@@ -321,18 +323,9 @@ impl<'a> AttentionQueryWeights<'a> {
                 QueryStorageBackend::Fp8 { kernels, scratch, alpha }
             }
             QueryWeightsBackend::Trellis { programs, wq_a, wq_b } => {
-                let device = Device { library: self.library, id: self.library.cuda_get_device()? };
-                let mut projs = Vec::with_capacity(if wq_b.is_some() { 2 } else { 1 });
-                let mut scratches = Vec::with_capacity(if wq_b.is_some() { 2 } else { 1 });
-                for weights in std::iter::once(wq_a).chain(wq_b.as_ref()) {
-                    let proj = v41_trellis_core::load_projection(device, programs, weights, unit as usize, TrellisDType::Bf16)?;
-                    let scratch = v41_trellis_core::allocate_packed_scratch(
-                        device, &proj, unit as usize, Tag::workspace("v41/attention-query"),
-                    )?;
-                    projs.push(proj);
-                    scratches.push(scratch);
-                }
-                QueryStorageBackend::Trellis { projs, scratches }
+                let shared = CoreScratch::new(self.library, &query_matrices(wq_a, wq_b)?, unit as usize, Tag::workspace("v41/attention-query"))?;
+                QueryStorageBackend::Trellis { up: CoreMatrix::new(programs, "attn.wq_a", wq_a, &shared)?,
+                    down: wq_b.as_ref().map(|wq_b| CoreMatrix::new(programs, "attn.wq_b", wq_b, &shared)).transpose()? }
             }
         };
         let storage = AttentionQueryStorage {
@@ -361,9 +354,7 @@ impl<'a> AttentionQueryWeights<'a> {
             (QueryStorageBackend::Fp8 { kernels, .. }, QueryWeightsBackend::Fp8 { scales }) => {
                 kernels.len() == scales.len()
             }
-            (QueryStorageBackend::Trellis { projs, .. }, QueryWeightsBackend::Trellis { wq_b, .. }) => {
-                projs.len() == if wq_b.is_some() { 2 } else { 1 }
-            }
+            (QueryStorageBackend::Trellis { down, .. }, QueryWeightsBackend::Trellis { wq_b, .. }) => down.is_some() == wq_b.is_some(),
             _ => false,
         };
         ensure!(compatible, "attention query storage plans differ from the weights");
@@ -447,10 +438,7 @@ enum QueryStorageBackend<'a> {
         scratch: Vec<DeviceAllocation<'a>>,
         alpha: DeviceAllocation<'a>,
     },
-    Trellis {
-        projs: Vec<Projection<'a>>,
-        scratches: Vec<ProjectionScratch<'a>>,
-    },
+    Trellis { up: CoreMatrix<'a>, down: Option<CoreMatrix<'a>> },
 }
 
 pub struct AttentionQueryStorage<'a> {
@@ -509,11 +497,11 @@ impl<'w, 'a> AttentionQueryWave<'w, 'a> {
                 QueryWeightsBackend::Fp8 { scales },
             ) => ensure!(kernels.len() == scales.len(), "attention rebound weight split differs"),
             (
-                QueryStorageBackend::Trellis { projs, .. },
+                QueryStorageBackend::Trellis { down, .. },
                 QueryWeightsBackend::Trellis { wq_a: old_a, wq_b: old_b, .. },
                 QueryWeightsBackend::Trellis { wq_a, wq_b, .. },
             ) => {
-                ensure!(projs.len() == if wq_b.is_some() { 2 } else { 1 }, "attention rebound trellis split differs");
+                ensure!(down.is_some() == wq_b.is_some(), "attention rebound trellis split differs");
                 v41_trellis_core::ensure_compatible_weights(old_a, wq_a, "attention wq_a")?;
                 if let (Some(a), Some(b)) = (old_b, wq_b) {
                     v41_trellis_core::ensure_compatible_weights(a, b, "attention wq_b")?;
@@ -631,17 +619,11 @@ impl AttentionQueryWave<'_, '_> {
                     )?;
                 }
                 (
-                    QueryStorageBackend::Trellis { projs, scratches },
+                    QueryStorageBackend::Trellis { up, .. },
                     QueryWeightsBackend::Trellis { wq_a, .. },
                 ) => {
-                    projs[0].local(
-                        rows as usize,
-                        self.b(0),
-                        wq_a,
-                        &scratches[0],
-                        self.b(1),
-                        self.storage.stream.raw,
-                    )?;
+                    up.begin(self.storage.stream.raw);
+                    up.launch(rows as usize, self.b(0), wq_a, self.b(1), self.storage.stream.raw)?;
                 }
                 _ => anyhow::bail!("attention query storage and weight backends differ"),
             }
@@ -678,18 +660,9 @@ impl AttentionQueryWave<'_, '_> {
                     )?;
                 }
                 (
-                    QueryStorageBackend::Trellis { projs, scratches },
+                    QueryStorageBackend::Trellis { down: Some(down), .. },
                     QueryWeightsBackend::Trellis { wq_b: Some(wq_b), .. },
-                ) => {
-                    projs[1].local(
-                        rows as usize,
-                        self.b(2),
-                        wq_b,
-                        &scratches[1],
-                        self.b(3),
-                        self.storage.stream.raw,
-                    )?;
-                }
+                ) => down.launch(rows as usize, self.b(2), wq_b, self.b(3), self.storage.stream.raw)?,
                 _ => anyhow::bail!("attention query-B storage and weight backends differ"),
             }
             // Preserve the pre-RoPE tensor only for numerical trace fixtures.

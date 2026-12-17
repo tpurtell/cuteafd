@@ -1,16 +1,16 @@
 //! Inverse RoPE -> grouped FP8 wo_a -> native FP8 wo_b in caller stream order.
 use crate::shared::decode_graph::{fatal_drain, BindingGraphs};
 use super::{DsparkProjection, DsparkWeights, ProjectionKind};
-use crate::families::deepseek_v41::v41_trellis_core::{self, DsparkDenseTrellisWeights, GroupedWoA};
-use crate::shared::dense_trellis::CoreWeights;
-use crate::shared::memory::device::Device;
+use crate::families::deepseek_v41::v41_core_matrix::{CoreMatrix, CoreScratch, WoAWeights};
+use crate::families::deepseek_v41::v41_trellis_core::DsparkDenseTrellisWeights;
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
-    CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41Fp8Plan,
+    CuteafdDeviceBuffer, NativeLibrary, V41Fp8Plan,
 };
 use std::ffi::c_void;
+use std::rc::Rc;
 
 enum GroupedOutputBackend<'weights, 'library> {
     Fp8 {
@@ -21,9 +21,8 @@ enum GroupedOutputBackend<'weights, 'library> {
         weight: CuteafdDeviceBuffer,
     },
     Trellis {
-        grouped: GroupedWoA<'library>,
-        wo_a: &'weights [CoreWeights<'library>; v41_trellis_core::WO_A_SLICES],
-        norm: V41AttentionOps<'library>,
+        matrix: CoreMatrix<'library>,
+        wo_a: &'weights WoAWeights<'library>,
     },
 }
 
@@ -42,9 +41,13 @@ impl<'library> DsparkWeights<'library> {
         &self,
         stage: usize,
         capacity: u32,
+        shared: Option<&Rc<CoreScratch<'library>>>,
         budget: usize,
     ) -> Result<DsparkAttentionOutput<'_, 'library>> {
-        if let Some(trellis) = &self.trellis { return DsparkAttentionOutput::new_trellis(self, trellis, stage, capacity, budget); }
+        if let Some(trellis) = &self.trellis {
+            let shared = shared.context("EXL3 dSpark attention output without its owner's scratch")?;
+            return DsparkAttentionOutput::new_trellis(self, trellis, stage, capacity, shared, budget);
+        }
         ensure!(stage < 3, "invalid dSpark attention output stage");
         let library = self.library;
         ensure!(
@@ -60,6 +63,7 @@ impl<'library> DsparkWeights<'library> {
         let projection = self.projection(
             ProjectionKind::OutputB(stage),
             capacity,
+            shared,
             DsparkProjection::device_bytes(library, ProjectionKind::OutputB(stage), capacity)?,
         )?;
         Ok(DsparkAttentionOutput {
@@ -81,62 +85,25 @@ impl<'library> DsparkWeights<'library> {
     }
 }
 impl<'weights, 'library> DsparkAttentionOutput<'weights, 'library> {
-    pub fn trellis_additional_bytes(
-        library: &NativeLibrary,
-        trellis: &DsparkDenseTrellisWeights<'_>,
-        stage: usize,
-        capacity: u32,
-    ) -> Result<usize> {
-        ensure!((1..=4096).contains(&capacity), "invalid dSpark attention output capacity");
-        let wo_a = &trellis.stage(stage)?.wo_a;
-        let device = Device { library, id: wo_a[0].payload.buffer.device_id };
-        Ok(GroupedWoA::device_bytes(device, trellis.programs, wo_a, capacity as usize)? + capacity as usize * 256
-            + cuteafd_core::aligned_device::aligned_64k_backing_bytes(capacity as usize * 65536))
-    }
-
-    pub fn trellis_device_bytes(
-        library: &NativeLibrary,
-        trellis: &DsparkDenseTrellisWeights<'_>,
-        stage: usize,
-        capacity: u32,
-    ) -> Result<usize> {
-        DsparkProjection::trellis_device_bytes(library, trellis, ProjectionKind::OutputB(stage), capacity, false)?
-            .checked_add(Self::trellis_additional_bytes(library, trellis, stage, capacity)?)
-            .context("EXL3 dSpark attention output storage overflow")
-    }
-
-    pub fn new_trellis(
+    /// The output step of an EXL3 drafter, over the scratch `shared` of the owner that runs it.
+    fn new_trellis(
         weights: &'weights DsparkWeights<'library>,
         trellis: &'weights DsparkDenseTrellisWeights<'library>,
         stage: usize,
         capacity: u32,
+        shared: &Rc<CoreScratch<'library>>,
         budget: usize,
     ) -> Result<Self> {
-        ensure!(stage < 3, "invalid dSpark attention output stage");
         let library = weights.library;
-        ensure!(
-            Self::trellis_device_bytes(library, trellis, stage, capacity)? <= budget,
-            "EXL3 dSpark attention output exceeds budget"
-        );
-        let stage_weights = trellis.stage(stage)?;
-        let device = Device { library, id: library.cuda_get_device()? };
+        let dense = weights.dense.as_ref().context("EXL3 dSpark layouts")?;
+        ensure!(dense.attention_output_bytes(capacity)? <= budget, "EXL3 dSpark attention output exceeds budget");
+        let wo_a = &trellis.stage(stage)?.wo_a;
         let tag = Tag::drafter_workspace("v41/draft-attention-output");
-        let grouped = GroupedWoA::new(device, trellis.programs, &stage_weights.wo_a, capacity as usize, tag)?;
-        let wo_b_budget = DsparkProjection::trellis_device_bytes(
-            library, trellis, ProjectionKind::OutputB(stage), capacity, false,
-        )?;
-        // SAFETY: `external` is `None`; projection owns its input buffer.
-        let projection = unsafe {
-            DsparkProjection::new_trellis(weights, trellis, ProjectionKind::OutputB(stage), capacity, None, wo_b_budget)?
-        };
         Ok(Self {
             standalone: &weights.standalone,
-            backend: GroupedOutputBackend::Trellis {
-                grouped,
-                wo_a: &stage_weights.wo_a,
-                norm: library.v41_attention_ops()?,
-            },
-            projection,
+            backend: GroupedOutputBackend::Trellis { matrix: CoreMatrix::wo_a(trellis.programs, wo_a, shared)?, wo_a },
+            projection: weights.projection(ProjectionKind::OutputB(stage), capacity, Some(shared),
+                dense.projection_bytes(ProjectionKind::OutputB(stage), capacity, false)?)?,
             input: DeviceAllocation::aligned_64k(library, capacity as usize * 65536, tag)?,
             frequencies: DeviceAllocation::new(library, capacity as usize * 256, tag)?,
             capacity,
@@ -196,8 +163,8 @@ impl DsparkAttentionOutput<'_, '_> {
                         stream,
                     )?;
                 }
-                GroupedOutputBackend::Trellis { grouped, wo_a, norm } => grouped.enqueue(norm, wo_a, self.input.buffer,
-                    self.frequencies.buffer, self.projection.input(), rows, stream)?,
+                GroupedOutputBackend::Trellis { matrix, wo_a } => matrix.launch_wo_a(rows as usize, self.input.buffer,
+                    self.frequencies.buffer, wo_a, self.projection.input(), stream)?,
             }
             self.projection.enqueue(
                 self.projection.input(),
@@ -211,7 +178,9 @@ impl DsparkAttentionOutput<'_, '_> {
     /// Initialize finite BF16 attention outputs and per-row FP32 complex frequencies,
     /// finish producer writes, and serialize raw view reuse through completion.
     pub unsafe fn execute(&mut self, rows: u32) -> Result<CuteafdDeviceBuffer> {
-        let launched = unsafe { self.enqueue(rows, self.standalone.get()?.raw) };
+        let stream = self.standalone.get()?.raw;
+        self.projection.begin(stream);
+        let launched = unsafe { self.enqueue(rows, stream) };
         let drained = self.synchronize();
         launched.and(drained)?;
         self.ready = Some(rows);

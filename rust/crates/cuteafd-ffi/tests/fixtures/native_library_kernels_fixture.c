@@ -126,7 +126,7 @@ int fixture_fill_on_launch(uint32_t index, uint32_t pointer, uint32_t floats) {
     return 0;
 }
 
-/* From here on every registered program launches, whatever its input holds. */
+/* From here on every registered program launches, whatever its input and scalars hold. */
 static int accept_program_launches;
 void fixture_accept_program_launches(void) { accept_program_launches = 1; }
 
@@ -159,8 +159,8 @@ int32_t cuteafd_kernels_program_launch(uint32_t index, void *const *ptrs,
         for (uint32_t i = 0; i < program_fills[index].floats; ++i) out[i] = 1.0f;
         return 0;
     }
-    if (index >= draft_program_count || !ptrs || !ptrs[0] || !scalars || !scalars[0]) return 1;
-    if (!accept_program_launches && (!program_replies[index].ready
+    if (index >= draft_program_count || !ptrs || !ptrs[0] || !scalars) return 1;
+    if (!accept_program_launches && (!scalars[0] || !program_replies[index].ready
             || *(uint32_t *)ptrs[0] != program_replies[index].ready)) return 1;
     if (record_program_launches && recorded_launch_count < FIXTURE_LAUNCH_CAPACITY) {
         struct fixture_launch_record *rec = &recorded_launches[recorded_launch_count++];

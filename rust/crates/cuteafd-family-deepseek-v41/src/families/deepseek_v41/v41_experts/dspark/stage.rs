@@ -1,10 +1,12 @@
 //! One complete attention/mHC/FFN draft stage, captured on its expert stream.
 use crate::shared::decode_graph::{fatal_drain, BindingGraphs};
 use super::{DsparkAttentionWave, DsparkFfn, DsparkWeights, HcSublayer};
+use crate::families::deepseek_v41::v41_core_matrix::CoreScratch;
 use crate::families::deepseek_v41::v41_dspark_cache::{DsparkWindow, WindowGeometry, WindowLease, WindowRead};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use std::ffi::c_void;
+use std::rc::Rc;
 
 pub struct DsparkStage<'weights, 'library> {
     ffn: DsparkFfn<'weights, 'library>,
@@ -23,6 +25,7 @@ impl<'library> DsparkWeights<'library> {
         &self,
         stage: usize,
         requests: u32,
+        shared: Option<&Rc<CoreScratch<'library>>>,
         budget: usize,
     ) -> Result<DsparkStage<'_, 'library>> {
         ensure!(stage < 3, "invalid dSpark stage");
@@ -33,7 +36,7 @@ impl<'library> DsparkWeights<'library> {
         let capacity = DsparkAttentionWave::projection_capacity_with_width(requests, self.draft_width)?;
         let library = self.library;
         Ok(DsparkStage {
-            ffn: self.ffn(stage, capacity, self.ffn_bytes(capacity)?)?,
+            ffn: self.ffn(stage, capacity, shared, self.ffn_bytes(capacity)?)?,
             boundary: self.hc_sublayer(
                 stage,
                 true,
@@ -43,6 +46,7 @@ impl<'library> DsparkWeights<'library> {
             attention: self.attention_wave(
                 stage,
                 requests,
+                shared,
                 self.shape().attention_wave_bytes(requests)?,
             )?,
             library,
@@ -92,8 +96,12 @@ impl<'a> DsparkStage<'_, 'a> {
         self.attention.prepare(window, requests)
     }
     unsafe fn enqueue(&mut self, read: &WindowRead, requests: usize) -> Result<()> {
-        unsafe { self.enqueue_on(read, requests, self.ffn.stream()?) }
+        let stream = self.ffn.stream()?;
+        self.begin(stream);
+        unsafe { self.enqueue_on(read, requests, stream) }
     }
+    /// [`CoreScratch::begin`] of the scratch this stage runs over.
+    pub(super) fn begin(&self, stream: *mut c_void) { self.attention.begin(stream); }
     pub(super) fn output_storage(&self) -> [CuteafdDeviceBuffer; 2] {
         self.ffn.output_storage()
     }

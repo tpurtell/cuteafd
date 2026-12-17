@@ -2,6 +2,7 @@
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, device::Device,
     weight_arena::{DeviceWeightArena, weight_allocation}};
+use super::v41_core_matrix::{matrix, CoreMatrix, CoreScratch};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_placement::OfficialV41Catalog;
@@ -436,10 +437,7 @@ enum HeadScratchKind<'a> {
         /// The dSpark drafter's site: a packed head is read through its coarse plane.
         coarse: bool,
     },
-    Trellis {
-        projection: crate::shared::dense_trellis::Projection<'a>,
-        scratch: crate::shared::dense_trellis::ProjectionScratch<'a>,
-    },
+    Trellis(CoreMatrix<'a>),
 }
 
 /// GEMV scratch of a head copy at one projection site.
@@ -517,8 +515,9 @@ pub unsafe fn project_vocabulary(library: &NativeLibrary, projection: Option<&cu
         (HeadCopy::Packed(head), HeadScratchKind::Copy { allocation, coarse }) => unsafe {
             head.apply(library, input.ptr, logits.ptr, true, rows, *coarse, allocation.buffer, stream)
         },
-        (HeadCopy::Trellis(weights, _), HeadScratchKind::Trellis { projection, scratch }) => {
-            projection.local(rows, input, weights, scratch, logits, stream)
+        (HeadCopy::Trellis(weights, _), HeadScratchKind::Trellis(matrix)) => {
+            matrix.begin(stream);
+            unsafe { matrix.launch(rows, input, weights, logits, stream) }
         }
         _ => anyhow::bail!("vocabulary head copy and scratch backend differ"),
     }
@@ -558,23 +557,13 @@ fn copy_site(mode: Fp8Head, site: Fp8Head) -> Option<bool> {
 pub fn fp8_scratch<'a>(library: &'a NativeLibrary, copy: Option<HeadCopy<'_, 'a>>,
     rows: usize, site: Fp8Head) -> Result<Option<HeadScratch<'a>>> {
     if let Some(HeadCopy::Trellis(weights, programs)) = copy {
-        let device = Device { library, id: library.cuda_get_device()? };
-        let projection = super::v41_trellis_core::load_projection(
-            device,
-            programs,
-            weights,
-            rows,
-            cuteafd_ffi::dense_trellis::TrellisDType::F32,
-        )?;
         let tag = if site == Fp8Head::Draft {
             Tag::drafter_workspace("v41/draft-head-projection")
         } else {
             Tag::workspace("v41/target-head-projection")
         };
-        let scratch = super::v41_trellis_core::allocate_packed_scratch(device, &projection, rows, tag)?;
-        return Ok(Some(HeadScratch {
-            kind: HeadScratchKind::Trellis { projection, scratch },
-        }));
+        let shared = CoreScratch::new(library, &[matrix("head", weights)?], rows, tag)?;
+        return Ok(Some(HeadScratch { kind: HeadScratchKind::Trellis(CoreMatrix::new(programs, "head", weights, &shared)?) }));
     }
     let (Some(copy), Some(coarse)) = (copy, copy_site(fp8_head(), site)) else { return Ok(None) };
     let (n, k) = copy.shape();

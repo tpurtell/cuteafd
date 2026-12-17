@@ -2,12 +2,13 @@
 use crate::shared::decode_graph::{fatal_drain, BindingGraphs};
 use super::{DsparkAttentionOutput, DsparkProjection, DsparkWeights, ProjectionKind};
 use crate::families::deepseek_v41::v41_dspark_cache::{DsparkWindow, WindowGeometry, WindowLease, WindowRead};
-use crate::families::deepseek_v41::v41_trellis_core::DsparkDenseTrellisWeights;
+use crate::families::deepseek_v41::v41_core_matrix::CoreScratch;
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41AttentionOps, V41DsparkAttention};
 use std::ffi::c_void;
+use std::rc::Rc;
 pub struct DsparkAttentionWave<'weights, 'library> {
     standalone: &'weights crate::shared::memory::StandaloneStream<'library>,
     qa: DsparkProjection<'weights, 'library>,
@@ -33,13 +34,13 @@ impl<'library> DsparkWeights<'library> {
         &self,
         stage: usize,
         requests: u32,
+        shared: Option<&Rc<CoreScratch<'library>>>,
         budget: usize,
     ) -> Result<DsparkAttentionWave<'_, 'library>> {
-        if let Some(trellis) = &self.trellis { return DsparkAttentionWave::new_trellis(self, trellis, stage, requests, budget); }
         ensure!(stage < 3, "invalid dSpark attention stage");
         let library = self.library;
         ensure!(
-            DsparkAttentionWave::device_bytes_with_width(library, requests, self.draft_width)? <= budget,
+            self.shape().attention_wave_bytes(requests)? <= budget,
             "dSpark attention wave exceeds budget"
         );
         let rows = requests * self.draft_width as u32;
@@ -48,7 +49,8 @@ impl<'library> DsparkWeights<'library> {
             self.projection(
                 kind,
                 capacity,
-                DsparkProjection::device_bytes(library, kind, capacity)?,
+                shared,
+                self.shape().projection_bytes(kind, capacity)?,
             )
         };
         Ok(DsparkAttentionWave {
@@ -59,7 +61,8 @@ impl<'library> DsparkWeights<'library> {
             output: self.attention_output(
                 stage,
                 capacity,
-                DsparkAttentionOutput::device_bytes(library, capacity)?,
+                shared,
+                self.shape().attention_output_bytes(capacity)?,
             )?,
             ops: library.v41_attention_ops_width(self.draft_width)?,
             attention: library.v41_dspark_attention_width(self.draft_width)?,
@@ -72,79 +75,6 @@ impl<'library> DsparkWeights<'library> {
             staging: HostAllocation::new(library, cuteafd_core::V41_READ_DESCRIPTOR_BYTES + rows as usize * 8, Tag::staging("v41/draft-attention"))?,
             requests,
             width: self.draft_width,
-            graph: BindingGraphs::new(library, "dspark_attention_wave")?,
-            ready: None,
-        })
-    }
-}
-impl<'weights, 'library> DsparkAttentionWave<'weights, 'library> {
-    pub fn trellis_device_bytes_with_width(
-        library: &NativeLibrary,
-        trellis: &DsparkDenseTrellisWeights<'_>,
-        stage: usize,
-        requests: u32,
-        width: usize,
-    ) -> Result<usize> {
-        ensure!(
-            (1..=cuteafd_core::V41_MAX_DRAFT_MEMBERS as u32).contains(&requests),
-            "invalid attention wave request capacity"
-        );
-        let rows = requests * width as u32;
-        let capacity = Self::projection_capacity_with_width(requests, width)?;
-        let mut bytes = Self::additional_bytes(rows)?
-            + DsparkAttentionOutput::trellis_device_bytes(library, trellis, stage, capacity)?;
-        for kind in [
-            ProjectionKind::QueryA(stage),
-            ProjectionKind::QueryB(stage),
-            ProjectionKind::Kv(stage),
-        ] {
-            bytes = bytes
-                .checked_add(DsparkProjection::trellis_device_bytes(
-                    library, trellis, kind, capacity, false,
-                )?)
-                .context("EXL3 attention wave storage overflow")?;
-        }
-        Ok(bytes)
-    }
-
-    pub fn new_trellis(
-        weights: &'weights DsparkWeights<'library>,
-        trellis: &'weights DsparkDenseTrellisWeights<'library>,
-        stage: usize,
-        requests: u32,
-        budget: usize,
-    ) -> Result<Self> {
-        ensure!(stage < 3, "invalid dSpark attention stage");
-        let library = weights.library;
-        ensure!(
-            Self::trellis_device_bytes_with_width(library, trellis, stage, requests, weights.draft_width)? <= budget,
-            "EXL3 dSpark attention wave exceeds budget"
-        );
-        let rows = requests * weights.draft_width as u32;
-        let capacity = Self::projection_capacity_with_width(requests, weights.draft_width)?;
-        let projection = |kind| -> Result<_> {
-            let b = DsparkProjection::trellis_device_bytes(library, trellis, kind, capacity, false)?;
-            // SAFETY: `external` is `None`; projection owns its input buffer.
-            unsafe { DsparkProjection::new_trellis(weights, trellis, kind, capacity, None, b) }
-        };
-        let output_budget = DsparkAttentionOutput::trellis_device_bytes(library, trellis, stage, capacity)?;
-        Ok(Self {
-            standalone: &weights.standalone,
-            qa: projection(ProjectionKind::QueryA(stage))?,
-            qb: projection(ProjectionKind::QueryB(stage))?,
-            kv: projection(ProjectionKind::Kv(stage))?,
-            output: DsparkAttentionOutput::new_trellis(weights, trellis, stage, capacity, output_budget)?,
-            ops: library.v41_attention_ops_width(weights.draft_width)?,
-            attention: library.v41_dspark_attention_width(weights.draft_width)?,
-            q_norm: weights.tensor(&format!("mtp.{stage}.attn.q_norm.weight"))?,
-            kv_norm: weights.tensor(&format!("mtp.{stage}.attn.kv_norm.weight"))?,
-            sink: weights.tensor(&format!("mtp.{stage}.attn.attn_sink"))?,
-            draft: DeviceAllocation::new(library, rows as usize * 1024, Tag::drafter_workspace("v41/draft-attention"))?,
-            positions: DeviceAllocation::new(library, rows as usize * 8, Tag::drafter_workspace("v41/draft-attention"))?,
-            descriptors: DeviceAllocation::new(library, cuteafd_core::V41_READ_DESCRIPTOR_BYTES, Tag::drafter_workspace("v41/draft-attention"))?,
-            staging: HostAllocation::new(library, cuteafd_core::V41_READ_DESCRIPTOR_BYTES + rows as usize * 8, Tag::staging("v41/draft-attention"))?,
-            requests,
-            width: weights.draft_width,
             graph: BindingGraphs::new(library, "dspark_attention_wave")?,
             ready: None,
         })
@@ -257,6 +187,8 @@ impl DsparkAttentionWave<'_, '_> {
             }
         }
     }
+    /// [`CoreScratch::begin`] of the scratch this wave runs over.
+    pub(super) fn begin(&self, stream: *mut c_void) { self.qa.begin(stream); }
     pub(super) fn output_storage(&self) -> CuteafdDeviceBuffer {
         self.output.output_storage()
     }
@@ -336,7 +268,9 @@ impl DsparkAttentionWave<'_, '_> {
     ) -> Result<CuteafdDeviceBuffer> {
         let read = self.prepare(window, requests)?;
         self.upload(&read, requests)?;
-        let launched = unsafe { self.enqueue_on(&read, requests.len() as u32, self.standalone.get()?.raw) };
+        let stream = self.standalone.get()?.raw;
+        self.begin(stream);
+        let launched = unsafe { self.enqueue_on(&read, requests.len() as u32, stream) };
         let drained = self.synchronize();
         launched.and(drained)?;
         self.ready = Some(requests.len() as u32);

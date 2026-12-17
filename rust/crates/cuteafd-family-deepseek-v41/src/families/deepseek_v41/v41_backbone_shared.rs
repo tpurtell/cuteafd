@@ -6,8 +6,9 @@ use crate::families::deepseek_v41::v41_block::FfnInput;
 use crate::shared::decode_graph::{CacheAttached, LayerGraphs};
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, LoadStream};
-use crate::families::deepseek_v41::v41_shared_ffn::{SharedFfn, SharedFfnStorage};
+use crate::families::deepseek_v41::v41_shared_ffn::{shared_ffn_matrices, SharedFfn, SharedFfnStorage};
 use crate::families::deepseek_v41::v41_tensors::NativeRtxTensors;
+use crate::families::deepseek_v41::v41_core_matrix::CoreScratch;
 use crate::families::deepseek_v41::v41_trellis_core;
 use crate::shared::dense_trellis::CoreWeights;
 use crate::shared::memory::device::Device;
@@ -65,13 +66,11 @@ impl<'a> BackboneSharedStorage<'a> {
         let [input, result] = Self::plane_sizes(rows);
         let inner = match &weights.backend {
             BackboneSharedBackend::Fp8 { .. } => SharedFfnStorage::new(library, unit)?,
-            BackboneSharedBackend::Trellis { programs, weights } => SharedFfnStorage::new_trellis(
-                library,
-                programs,
-                [&weights[0], &weights[1], &weights[2]],
-                unit,
-                Tag::workspace("v41/shared-ffn"),
-            )?,
+            BackboneSharedBackend::Trellis { programs, weights } => {
+                let (weights, tag) = ([&weights[0], &weights[1], &weights[2]], Tag::workspace("v41/shared-ffn"));
+                let shared = CoreScratch::new(library, &shared_ffn_matrices(weights)?, unit as usize, tag)?;
+                SharedFfnStorage::new_trellis(library, programs, weights, unit, &shared, tag)?
+            }
         };
         Ok(Rc::new(Self {
             stream: LoadStream { library, raw: library.cuda_stream_create()? },
@@ -253,9 +252,8 @@ impl<'a> BackboneSharedWeights<'a> {
             "invalid shared expert storage rows/unit");
         let inner = match &self.backend {
             BackboneSharedBackend::Fp8 { .. } => SharedFfnStorage::storage_bytes(self.library, unit)?,
-            BackboneSharedBackend::Trellis { programs, weights } => SharedFfnStorage::trellis_storage_bytes(
-                self.library, programs, [&weights[0], &weights[1], &weights[2]], unit,
-            )?,
+            BackboneSharedBackend::Trellis { weights, .. } => SharedFfnStorage::trellis_plane_bytes(unit)?
+                + CoreScratch::device_bytes(self.library, &shared_ffn_matrices([&weights[0], &weights[1], &weights[2]])?, unit as usize)?,
         };
         let [input, result] = BackboneSharedStorage::plane_sizes(rows);
         Ok(inner
@@ -415,6 +413,7 @@ impl<'a> BackboneSharedWave<'_, 'a> {
         Ok(())
     }
     unsafe fn enqueue(&mut self, rows: u32) -> Result<()> {
+        self.inner.begin(self.stream().raw);
         unsafe {
             self.inner
                 .enqueue(self.input(), self.result(), rows, self.stream().raw)
