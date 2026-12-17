@@ -458,7 +458,7 @@ mod tests {
         let lane = include_str!("v41_backbone_lane.rs");
         let at = lane.find("pub fn capture_startup_prefill").unwrap();
         let end = lane[at..].find("pub fn startup_prefill_rows").unwrap() + at;
-        assert!(lane[at..end].contains("capture_startup_kind(&[], &[], false, None, local)"));
+        assert!(lane[at..end].contains("capture_startup_kind(Step::Prefill, &[], &[], false, &prewarm, local)"));
     }
 
     #[test]

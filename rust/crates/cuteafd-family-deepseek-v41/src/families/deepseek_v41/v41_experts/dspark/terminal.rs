@@ -118,6 +118,21 @@ impl DsparkTerminal<'_, '_> {
         Ok(())
     }
     pub(super) fn width(&self) -> usize { self.width }
+    /// As `BackboneLane::run_matrices`, projecting the live draft rows of `requests`.
+    #[cfg(test)]
+    pub fn run_matrices(&self, requests: usize) -> Result<()> {
+        validate_geometry(self.capacity, requests)?;
+        let head = self.local_head.as_ref().context("terminal requires external vocabulary projection")?;
+        // SAFETY: for the mock library, which launches nothing.
+        unsafe {
+            crate::families::deepseek_v41::v41_tensors::project_vocabulary(
+                self.stream.library, head.kernel.as_ref(), head.weights.weight(),
+                head.weights.copy().zip(head.fp8_scratch.as_ref()),
+                self.normalized.buffer, self.shared_logits.buffer,
+                requests * self.width, self.stream.raw,
+            )
+        }
+    }
     pub fn additional_bytes(capacity: usize) -> Result<usize> {
         Self::additional_bytes_with_width(capacity, 5)
     }

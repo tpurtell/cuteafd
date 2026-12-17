@@ -133,10 +133,7 @@ pub struct Launch {
     pub slice: Option<usize>,
 }
 
-/// What an owner's matrices run for: a decode or verify step, or a prefill unit. It decides their programs, and no row count
-/// tells: a short prompt is a prefill unit too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Step { Decode, Prefill }
+pub use cuteafd_loader_placement::families::deepseek_v41::Step;
 
 /// What an owner runs: decode steps of up to `decode` rows with the server's `programs`, and prefill units of up to `prefill`
 /// rows, 0 for none.

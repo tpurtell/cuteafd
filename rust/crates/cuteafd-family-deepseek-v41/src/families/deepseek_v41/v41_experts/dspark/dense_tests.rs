@@ -1,6 +1,6 @@
 //! What an EXL3 drafter allocates is what the planner charges, for both published quants.
-use super::{DsparkAttentionWave, DsparkWeights, ProjectionKind};
-use crate::shared::memory::{DeviceAllocation, LoadStream, TEST};
+use super::{DsparkAttentionWave, DsparkRouter, DsparkSharedFfn, DsparkWeights, HcSublayer};
+use crate::shared::memory::{DeviceAllocation, Tag};
 use anyhow::Result;
 use cuteafd_loader_deepseek::placement::families::deepseek_v41::{self, owners::{draft_capacity, NativePrograms},
     resident::{exl3_draft_expert_bytes, Fp8Head}, DraftInventory};
@@ -61,27 +61,56 @@ fn exl3_drafter_owns_what_the_planner_charges() -> Result<()> {
     Ok(())
 }
 
-impl DsparkWeights<'_> {
-    /// Every EXL3 matrix of a chain of `requests` at full width, in the chain's own owners and scratch. A whole chain needs the
-    /// draft experts' and attention's kernels, which the mock library has not. Returns the rows it ran.
-    pub(in crate::families::deepseek_v41) fn run_chain_matrices(&self, requests: u32) -> Result<u32> {
-        let shared = self.chain_scratch(requests)?;
-        let rows = requests * self.draft_width as u32;
-        let capacity = DsparkAttentionWave::projection_capacity_with_width(requests, self.draft_width)?;
-        let stream = LoadStream { library: self.library, raw: self.library.cuda_stream_create()? };
-        let planes = [(); 2].map(|()| DeviceAllocation::new(self.library, capacity as usize * 10240, TEST).unwrap());
-        for stage in 0..3 {
-            for kind in [ProjectionKind::QueryA(stage), ProjectionKind::QueryB(stage), ProjectionKind::Kv(stage)] {
-                // SAFETY: for the mock library, which launches nothing.
-                unsafe { self.projection(kind, capacity, shared.as_ref(), usize::MAX)?.execute(rows)?; }
-            }
-            // SAFETY: as above.
-            unsafe { self.attention_output(stage, capacity, shared.as_ref(), usize::MAX)?.execute(rows)?; }
-            let mut ffn = self.shared_ffn(stage, capacity, shared.as_ref(), usize::MAX)?;
-            ffn.begin(stream.raw);
-            // SAFETY: as above.
-            unsafe { ffn.enqueue(planes[0].buffer, planes[1].buffer, rows, stream.raw)?; }
+/// Every non-routed-expert owner of a [`super::DsparkChain`]: shared EXL3 scratch, three stages'
+/// attention waves, mHC sublayers, routers, and shared FFNs, plus the seed-token buffer.
+/// Paired with a [`super::DsparkTerminal`] or [`super::DistributedDsparkTerminal`], its live ledger
+/// bytes equal `NativePrograms::dspark_over(&[], ...)` (`"dSpark request lanes"`) exactly.
+pub(in crate::families::deepseek_v41) struct ChainDense<'w, 'a> {
+    weights: &'w DsparkWeights<'a>,
+    _shared: Option<std::rc::Rc<crate::families::deepseek_v41::v41_core_matrix::CoreScratch<'a>>>,
+    stages: Vec<(
+        DsparkAttentionWave<'w, 'a>,
+        HcSublayer<'w, 'a>,
+        HcSublayer<'w, 'a>,
+        DsparkRouter<'w, 'a>,
+        DsparkSharedFfn<'w, 'a>,
+    )>,
+    _tokens: DeviceAllocation<'a>,
+}
+
+impl ChainDense<'_, '_> {
+    /// Run every EXL3 matrix of all three stages at `requests * width` rows over the chain's shared
+    /// scratch and stream. Returns the rows launched.
+    pub(in crate::families::deepseek_v41) fn run_matrices(&mut self, requests: u32) -> Result<u32> {
+        let rows = requests * self.weights.draft_width as u32;
+        let stream = self.weights.standalone.get()?.raw;
+        self.stages[0].0.begin(stream);
+        for (attention, _, _, _, ffn) in &mut self.stages {
+            attention.run_matrices(rows, stream)?;
+            // SAFETY: for the mock library, which launches nothing.
+            unsafe { ffn.enqueue(attention.input(), attention.output_storage(), rows, stream)?; }
         }
         Ok(rows)
+    }
+}
+
+impl<'library> DsparkWeights<'library> {
+    /// Build every non-routed-expert owner of a draft chain of `requests` members through the
+    /// production constructors, sharing one [`CoreScratch`].
+    pub(in crate::families::deepseek_v41) fn chain_dense(&self, requests: u32) -> Result<ChainDense<'_, 'library>> {
+        let shared = self.chain_scratch(requests)?;
+        let capacity = DsparkAttentionWave::projection_capacity_with_width(requests, self.draft_width)?;
+        let mut stages = Vec::with_capacity(3);
+        for stage in 0..3 {
+            stages.push((
+                self.attention_wave(stage, requests, shared.as_ref(), self.shape().attention_wave_bytes(requests)?)?,
+                self.hc_sublayer(stage, true, capacity as usize, HcSublayer::device_bytes(capacity as usize)?)?,
+                self.hc_sublayer(stage, false, capacity as usize, HcSublayer::device_bytes(capacity as usize)?)?,
+                self.router(stage, capacity as usize, DsparkRouter::device_bytes(capacity as usize)?)?,
+                self.shared_ffn(stage, capacity, shared.as_ref(), self.shape().shared_ffn_bytes(capacity)?)?,
+            ));
+        }
+        let tokens = DeviceAllocation::new(self.library, requests as usize * 4, Tag::drafter_workspace("v41/draft-chain"))?;
+        Ok(ChainDense { weights: self, _shared: shared, stages, _tokens: tokens })
     }
 }

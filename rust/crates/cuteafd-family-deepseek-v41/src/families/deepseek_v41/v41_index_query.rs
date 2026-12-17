@@ -158,7 +158,7 @@ impl<'a> IndexQueryWeights<'a> {
         })
     }
     pub fn wave_bytes(&self, capacity: u32) -> Result<usize> { self.storage_bytes(capacity, Step::Decode) }
-    /// Storage for units of up to `capacity` rows, or with `decode` for decode steps.
+    /// Storage for `step` over up to `capacity` rows.
     pub fn storage_bytes(&self, capacity: u32, step: Step) -> Result<usize> {
         match &self.backend {
             IndexQueryWeightsBackend::Fp8 { .. } => IndexQueryWave::device_bytes(self.library, capacity),

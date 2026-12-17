@@ -189,6 +189,17 @@ impl DsparkAttentionWave<'_, '_> {
     }
     /// [`CoreScratch::begin`] of the scratch this wave runs over.
     pub(super) fn begin(&self, stream: *mut c_void) { self.qa.begin(stream); }
+    /// As `BackboneLane::run_matrices`, on `stream` (shared with the enclosing chain's scratch).
+    #[cfg(test)]
+    pub(super) fn run_matrices(&mut self, rows: u32, stream: *mut c_void) -> Result<()> {
+        // SAFETY: for the mock library, which launches nothing.
+        unsafe {
+            self.qa.enqueue(self.qa.input(), self.qa.output_storage(), rows, stream)?;
+            self.qb.enqueue(self.qb.input(), self.qb.output_storage(), rows, stream)?;
+            self.kv.enqueue(self.kv.input(), self.kv.output_storage(), rows, stream)?;
+            self.output.enqueue(rows, stream)
+        }
+    }
     pub(super) fn output_storage(&self) -> CuteafdDeviceBuffer {
         self.output.output_storage()
     }

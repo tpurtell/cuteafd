@@ -285,7 +285,7 @@ impl<'a> AttentionQueryWeights<'a> {
     /// Shared storage for units of up to `unit` rows; `readers` are the
     /// devices whose streams read the outputs (fork readers; both GPUs on two
     /// RTX), where a joined chain head may sit. Prefill slots use the unsplit
-    /// prefill FP8 plan (`decode = false`).
+    /// prefill plan ([`Step::Prefill`]).
     pub fn storage(&self, unit: u32, readers: &[i32]) -> Result<std::rc::Rc<AttentionQueryStorage<'a>>> {
         self.storage_with_mode(unit, readers, Step::Prefill)
     }

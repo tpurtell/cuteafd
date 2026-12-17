@@ -279,7 +279,7 @@ impl<'a> AttentionOutputWeights<'a> {
         self.on_storage(self.storage(capacity, capacity, Step::Decode)?)
     }
     /// Shared storage: row planes over `rows` reserve rows, GEMM plans and
-    /// scratch for units of up to `unit` rows, or with `decode` for decode steps.
+    /// scratch for `step` over up to `unit` rows.
     pub fn storage(&self, rows: u32, unit: u32, step: Step) -> Result<std::rc::Rc<AttentionOutputStorage<'a>>> {
         ensure!(unit >= 1 && unit <= rows, "attention output unit {unit} outside {rows} rows");
         let stream = LoadStream {

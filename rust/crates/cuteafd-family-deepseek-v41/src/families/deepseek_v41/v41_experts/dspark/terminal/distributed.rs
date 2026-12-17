@@ -77,6 +77,12 @@ impl<'w, 'a> DistributedDsparkTerminal<'w, 'a> {
     }
     /// GPU1 residual/pre-mix and anchor storage, with the ordinary terminal layout.
     pub fn inputs(&self) -> [CuteafdDeviceBuffer; 3] { self.terminal.inputs() }
+    /// As `BackboneLane::run_matrices`, on both vocabulary shards.
+    #[cfg(test)]
+    pub fn run_matrices(&mut self, requests: usize) -> Result<()> {
+        validate_geometry(self.terminal.capacity, requests)?;
+        self.head.run_matrices(requests * self.terminal.width())
+    }
     pub fn validate_sampling(&self, requests: usize) -> Result<()> { self.terminal.validate_sampling(requests) }
     pub fn set_width(&mut self, width: usize) -> Result<()> {
         ensure!(self.pending.is_none(), "distributed terminal still pending");

@@ -214,8 +214,8 @@ pub fn expert_inventory(
     Ok((experts, workspace))
 }
 
-/// Per-layer costs, and one expert workspace at `rows` (TP2: planes at `reserve`), of a `decode` lane or the prefill slots of a
-/// server of `decode_rows`.
+/// Per-layer costs, and one expert workspace at `rows` (TP2: planes at `reserve`), for `step` on a server of
+/// `decode_rows` decode rows.
 #[allow(clippy::too_many_arguments)]
 fn expert_workspace(
     catalog: &cuteafd_loader_placement::OfficialV41Catalog,
@@ -292,7 +292,7 @@ fn expert_workspace(
         // and final output planes at the reserve (WP7 `tp2_ffn::Storage`).
         let programs = owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), false, decode_rows)?;
         let mut routed = routed;
-        routed.extend(shared_workspace_of(&programs, rows, reserve, step)?);
+        routed.extend(programs.shared_half_workspace(reserve, rows, step)?);
         routed.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 10240)?,
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 5280)?,
@@ -404,19 +404,7 @@ pub fn owner_workspace(rows: u64, hidden: u64, topk: u64) -> anyhow::Result<[u64
 /// The two TP2 FP8 projection plans keep each capacity's aligned arena, while
 /// routed experts share a maximum-sized scratch arena across capacities.
 pub fn shared_workspace(manifest: &serde_json::Value, rows: u64, sms: u32) -> anyhow::Result<u64> {
-    Ok(shared_workspace_of(&owners::NativePrograms::new(manifest, sms)?, rows, rows, Step::Decode)?.into_iter().sum())
-}
-
-/// One card's shared-expert half at `rows`, whose sums are a plane at the `reserve`.
-fn shared_workspace_of(programs: &owners::NativePrograms, rows: u64, reserve: u64, step: Step) -> anyhow::Result<Vec<u64>> {
-    let mut requests = programs.shared_half(rows, step)?;
-    requests.extend([
-        rows * 1152 * 2,
-        rows * 1152 * 2,
-        cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 1152 * 2)?,
-    ]);
-    requests.extend([rows * 10240, rows * 10240, reserve * 10240]);
-    Ok(requests)
+    Ok(owners::NativePrograms::new(manifest, sms)?.shared_half_workspace(rows, rows, Step::Decode)?.into_iter().sum())
 }
 
 /// Growth beyond the calibrated 48-row serving lanes. Keep verifier storage

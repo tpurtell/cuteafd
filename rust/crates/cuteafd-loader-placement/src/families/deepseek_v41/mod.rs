@@ -12,3 +12,8 @@ pub mod v41_exl3_staging;
 pub mod v41_expert_staging;
 pub mod v41_nvfp4;
 pub mod v41_nvfp4_staging;
+
+/// What a V4.1 owner or gather runs for: a decode or verify step, or a prefill unit.
+/// No row count tells them apart: a short prompt is a prefill unit too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Step { Decode, Prefill }

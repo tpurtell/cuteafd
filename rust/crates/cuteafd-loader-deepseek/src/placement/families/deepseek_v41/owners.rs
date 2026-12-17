@@ -419,10 +419,25 @@ impl<'a> NativePrograms<'a> {
         Ok([rows * 2304 * 2, rows * 2304 * 2, cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 2304 * 2)?])
     }
 
-    /// One card's shared-expert half at `rows`.
+    /// One card's shared-expert half scratch at `rows`.
     pub(super) fn shared_half(&self, rows: u64, step: Step) -> Result<Vec<u64>> {
         self.owner_scratch(false, self.rows(rows as usize, step), &[(5120, 1152), (1152, 5120)],
             || Ok(vec![self.scratch(rows, 5120, 1152)?, self.scratch(rows, 1152, 5120)?, 16]))
+    }
+
+    /// One card's shared-expert half workspace (`v41_backbone_shared::tp2::Storage`): rank scratch
+    /// and intermediates at `unit` rows, final sums at `reserve` rows.
+    pub fn shared_half_workspace(&self, reserve: u64, unit: u64, step: Step) -> Result<Vec<u64>> {
+        ensure!((1..=4096).contains(&unit) && unit <= reserve && reserve <= 8256,
+            "invalid V4.1 shared-expert half geometry");
+        let mut requests = self.shared_half(unit, step)?;
+        requests.extend([
+            unit * 1152 * 2,
+            unit * 1152 * 2,
+            cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(unit * 1152 * 2)?,
+        ]);
+        requests.extend([unit * 10240, unit * 10240, reserve * 10240]);
+        Ok(requests)
     }
 
     /// Attention query: both up projections and the planes around them. A decode lane's FP8 `wq_a` runs decode programs.

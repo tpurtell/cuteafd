@@ -339,10 +339,20 @@ int cuteafd_vocabulary_head_launch_width(void *opaque, const uint16_t *input,
     output[0] = (float)input[0];
     return 0;
 }
+int cuteafd_v41_vocabulary_head_create(void *workspace, uint64_t bytes, int mode, void **out) {
+    return cuteafd_vocabulary_head_create_vocab(workspace, bytes, 5120, 128, 129280, mode, out);
+}
 int cuteafd_v41_vocabulary_shard_create(void *workspace, uint64_t bytes, int vocab, int mode, void **out) {
     return cuteafd_vocabulary_head_create_vocab(workspace, bytes, 5120, 128, vocab, mode, out);
 }
 int cuteafd_v41_vocabulary_head_launch(void *head, const uint16_t *input,
+        const uint16_t *weight, float *output, int rows, void *stream) {
+    return cuteafd_vocabulary_head_launch_width(head, input, weight, output, rows, stream);
+}
+int cuteafd_v41_markov_create(void *workspace, uint64_t bytes, void **out) {
+    return cuteafd_vocabulary_head_create_vocab(workspace, bytes, 256, 64, 129280, 0, out);
+}
+int cuteafd_v41_markov_launch(void *head, const uint16_t *input,
         const uint16_t *weight, float *output, int rows, void *stream) {
     return cuteafd_vocabulary_head_launch_width(head, input, weight, output, rows, stream);
 }
@@ -1734,6 +1744,15 @@ int cuteafd_v41_candidate_block_max(void) { return 0; }
 int cuteafd_v41_candidate_tile(void) { return 0; }
 int cuteafd_v41_router_initialize(void) { return 0; }
 int cuteafd_v41_router(void) { return 0; }
+/* V4.1 dSpark entry points looked up when chain/terminal owners construct; compute stubs fail closed. */
+int cuteafd_v41_dspark_attention_initialize(void) { return 0; }
+int cuteafd_v41_dspark_attention_initialize_width(int width) { (void)width; return 0; }
+int cuteafd_v41_dspark_attention_fp8(void) { return 1; }
+int cuteafd_v41_dspark_attention_fp8_width(void) { return 1; }
+int cuteafd_v41_dspark_embed_width(void) { return 1; }
+int cuteafd_v41_dspark_terminal_layout_width(void) { return 1; }
+int cuteafd_v41_dspark_confidence(void) { return 1; }
+int cuteafd_v41_draft_step_rng(void) { return 1; }
 /* Deterministic CPU stand-ins for V4.1 compressor eager/capture tests. */
 int cuteafd_v41_compressor_create(void *w, uint64_t b, void **o) { (void)w; (void)b; compressor_fixture = 1; *o = (void *)(uintptr_t)0xC047; return 0; }
 int cuteafd_v41_compressor_destroy(void *h) { (void)h; return 0; }

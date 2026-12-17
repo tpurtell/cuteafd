@@ -1,5 +1,6 @@
 //! Bounded background engram gathers on the shared [`TablePipeline`]: reusable
 //! staging slots and request-owned cancellation.
+use super::Step;
 use cuteafd_loader_io::{GatherFailure, GatherLease, GatherPoll, GatherTicket, shared::token_table::{TablePipeline, TableShape}};
 use crate::{EngramBatchStaging, EngramGatherView, EngramTable};
 use anyhow::{ensure, Context, Result};
@@ -195,27 +196,30 @@ impl EngramGatherer {
             "engram gather pool exceeds host staging budget"
         );
         let staging = (0..slots).map(|_| EngramBatchStaging::new(capacity)).collect::<Result<Vec<_>>>()?;
-        Self::with_staging(capacity, staging, false)
+        Self::with_staging(capacity, staging, Step::Prefill)
     }
     pub fn new_pinned(library: &cuteafd_ffi::NativeLibrary, shape: EngramStagingShape) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("v41/engram-prefill");
         let staging = (0..shape.host_slots()).map(|_| EngramBatchStaging::new_pinned(library, shape.rows))
             .collect::<Result<Vec<_>>>()?;
         shape.validate_slots(staging.len())?;
-        Self::with_staging(shape.rows, staging, false)
+        Self::with_staging(shape.rows, staging, Step::Prefill)
     }
     pub fn new_decode(library: &cuteafd_ffi::NativeLibrary, shape: EngramStagingShape) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("v41/engram-decode");
         let staging = (0..shape.decode_slots()).map(|_| EngramBatchStaging::new_pinned(library, shape.decode_rows()))
             .collect::<Result<Vec<_>>>()?;
-        Self::with_staging(shape.decode_rows(), staging, true)
+        Self::with_staging(shape.decode_rows(), staging, Step::Decode)
     }
     pub fn copy_capacity_stalled(&self) -> Result<bool> {
         self.worker.copy_capacity_stalled()
     }
-    fn with_staging(capacity: usize, staging: Vec<EngramBatchStaging>, decode: bool) -> Result<Self> {
+    fn with_staging(capacity: usize, staging: Vec<EngramBatchStaging>, step: Step) -> Result<Self> {
         use cuteafd_loader_io::formats::mapped_table::ReadPriority;
-        let priority = if decode { ReadPriority::Decode } else { ReadPriority::Prefill };
+        let priority = match step {
+            Step::Decode => ReadPriority::Decode,
+            Step::Prefill => ReadPriority::Prefill,
+        };
         let worker = TablePipeline::split("engram-gather", staging,
             move |staging: &mut EngramBatchStaging, job: &EngramGatherJob| {
                 let started = Instant::now();

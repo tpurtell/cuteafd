@@ -94,7 +94,7 @@ impl<'a> BackboneRouterStorage<'a> {
 }
 
 /// Constructs the optional in-place [`crate::shared::spark_waves::RequestPlane`] for a
-/// [`BackboneRouterWave`]. Decode lanes (`prefill == false`) stay strictly staged and
+/// [`BackboneRouterWave`]. Decode lanes ([`Step::Decode`]) stay strictly staged and
 /// never construct a `RequestPlane` so `< 62`-row NVFP4 arenas (e.g. `--decode-rows 32`,
 /// `< 1 MiB` CUDA small block with potentially non-4K base) cannot fail startup (I1).
 /// Serving prefill slots (`Step::Prefill` and `storage.rows >= 64`) require a valid plane and fail closed.
@@ -1667,7 +1667,7 @@ mod storage_bytes_tests {
         };
 
         // 1) Decode lane (`rows = 32 < 62`, NVFP4, non-4K base): `storage.request_plane(true)`
-        //    would fail, but `build_router_request_plane(..., prefill=false)` returns `Ok(None)`.
+        //    would fail, but `build_router_request_plane(..., Step::Decode)` returns `Ok(None)`.
         let mut decode_storage = Rc::try_unwrap(BackboneRouterStorage::new(&lib, 32, 32)?)
             .map_err(|_| anyhow::anyhow!("unique storage"))?;
         let decode_orig_bytes = decode_storage.arena.buffer.bytes;
@@ -1699,7 +1699,7 @@ mod storage_bytes_tests {
         restore_arena(&mut prefill_storage, prefill_orig_ptr, prefill_orig_bytes);
         drop(prefill_storage);
 
-        // Verify `wave()` passes `prefill = false` and `on_storage()` passes `prefill = true`.
+        // Verify `wave()` passes `Step::Decode` and `on_storage()` passes `Step::Prefill`.
         let src = include_str!("v41_backbone_router.rs");
         let wave_fn = &src[src.find("pub fn wave(").unwrap()..src.find("pub fn on_storage(").unwrap()];
         assert!(wave_fn.contains("self.on_storage_inner(") && wave_fn.contains(", Step::Decode)"));

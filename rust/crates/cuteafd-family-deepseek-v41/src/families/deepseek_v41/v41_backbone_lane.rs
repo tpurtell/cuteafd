@@ -836,7 +836,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         &mut self, sinks: &[CuteafdDeviceBuffer], selections: &[Option<CuteafdDeviceBuffer>],
         aligned: bool, local: &[bool; 40], rows: &[usize],
     ) -> Result<()> {
-        self.capture_startup_kind(sinks, selections, aligned, Some(rows), local)
+        self.capture_startup_kind(Step::Decode, sinks, selections, aligned, rows, local)
     }
     /// This lane's device, the graph cache its startup captures charge.
     pub fn startup_device(&self) -> i32 { self.block.inputs()[0].device_id }
@@ -846,36 +846,33 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         // Only a successful window selection on an idle lane may be rearmed.
         // Invalid also represents failed execution and must never be revived.
         rearm_startup_prefill(&mut self.phase)?;
-        self.capture_startup_kind(&[], &[], false, None, local)
+        let prewarm = self.startup_prefill_rows();
+        self.capture_startup_kind(Step::Prefill, &[], &[], false, &prewarm, local)
     }
     pub fn startup_prefill_rows(&self) -> Vec<usize> {
         super::graph_policy::prefill_prewarm_rows(self.block.inputs()[0].device_id as usize, self.capacity)
     }
     fn capture_startup_kind(
-        &mut self, sinks: &[CuteafdDeviceBuffer], selections: &[Option<CuteafdDeviceBuffer>],
-        aligned: bool, decode_rows: Option<&[usize]>, local: &[bool; 40],
+        &mut self, step: Step, sinks: &[CuteafdDeviceBuffer], selections: &[Option<CuteafdDeviceBuffer>],
+        aligned: bool, prewarm: &[usize], local: &[bool; 40],
     ) -> Result<()> {
-        let decode = decode_rows.is_some();
         ensure!(self.phase == Phase::Idle && !self.window.is_windowed()
             && self.dual_sparse.is_none() && self.tp2_query.is_none() && self.tp2_output.is_none()
             && !self.weights.split_query_b && !self.weights.split_output_b,
             "startup prototype requires idle unsplit target lanes");
-        let prewarm: Vec<_> = match decode_rows {
-            Some(rows) => rows.to_vec(),
-            None => super::graph_policy::prefill_prewarm_rows(self.block.inputs()[0].device_id as usize, self.capacity),
-        };
-        ensure!(prewarm.iter().all(|&row| row <= self.capacity) && (!decode || (sinks.len() == 40 && selections.len() == 40)),
+        ensure!(prewarm.iter().all(|&row| row <= self.capacity)
+            && (step == Step::Prefill || (sinks.len() == 40 && selections.len() == 40)),
             "startup target capacity or bindings differ");
         let device = self.block.inputs()[0].device_id;
         let layers: Vec<usize> = self.weights.layers.iter().enumerate()
             .filter_map(|(layer, weights)| (weights.device.id == device).then_some(layer)).collect();
         let original = self.layer;
-        self.set_step(if decode { Step::Decode } else { Step::Prefill });
+        self.set_step(step);
         let result = (|| -> Result<()> {
             for &layer in &layers {
                 self.rebind_startup(layer)?;
                 self.router.set_local_mode(local[layer])?;
-                for &rows in &prewarm {
+                for &rows in prewarm {
                     self.query.capture_startup(rows as u32)?;
                     crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
                     self.router.capture_startup(rows as u32)?;
@@ -884,7 +881,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
                         shared.capture_startup(rows as u32)?;
                         crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
                     }
-                    if !decode { continue; }
+                    if step == Step::Prefill { continue; }
                     // SAFETY: only host phase is armed; sparse capture records
                     // stable geometry and never executes its descriptor storage.
                     unsafe { self.block.prepare_startup_ffn(rows)?; }
@@ -1678,8 +1675,8 @@ mod tests {
         let lane = include_str!("v41_backbone_lane.rs");
         let startup = lane.split("fn capture_startup_kind(").nth(1).unwrap()
             .split("pub fn workspace_bytes(").next().unwrap();
-        let per_width = startup.split("for &rows in &prewarm {").nth(1).unwrap()
-            .split("if !decode { continue; }").next().unwrap();
+        let per_width = startup.split("for &rows in prewarm {").nth(1).unwrap()
+            .split("if step == Step::Prefill { continue; }").next().unwrap();
         assert!(per_width.contains("self.router.capture_startup(rows as u32)?"));
         assert!(per_width.contains("shared.capture_startup(rows as u32)?"),
             "startup warms router/query widths without the backbone.shared graph");

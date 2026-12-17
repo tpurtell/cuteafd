@@ -1,4 +1,5 @@
 //! Request-owned early engram I/O and accepted-prefix history transactions.
+use super::Step;
 use cuteafd_loader_io::EngramTokenMap;
 use crate::{EngramGatherLease, EngramGatherPoll, EngramGatherTicket, EngramGatherer, EngramTable, OfficialV41Catalog};
 use anyhow::{ensure, Context, Result};
@@ -28,7 +29,7 @@ pub struct EngramWave {
     layers: [LayerIo; 2],
     finished: bool,
     waiting: [Option<std::time::Instant>; 2],
-    decode: bool,
+    step: Step,
     /// Per batch with a look-ahead: its frontier and the batch's end position.
     l14_gates: Vec<(Arc<std::sync::atomic::AtomicU64>, u64)>,
 }
@@ -438,14 +439,18 @@ impl EngramPipeline {
     /// Call as soon as decode, prefill or verification token IDs and image spans are known.
     /// Prepare all hashes before starting I/O, preserving committed request histories.
     pub fn prepare(&self, requests: &[EngramRequestTokens<'_>]) -> Result<EngramWave> {
-        self.prepare_on(requests, false)
+        self.prepare_on(requests, Step::Prefill)
     }
     pub fn prepare_decode(&self, requests: &[EngramRequestTokens<'_>]) -> Result<EngramWave> {
-        self.prepare_on(requests, true)
+        self.prepare_on(requests, Step::Decode)
     }
-    fn prepare_on(&self, requests: &[EngramRequestTokens<'_>], decode: bool) -> Result<EngramWave> {
+    fn prepare_on(&self, requests: &[EngramRequestTokens<'_>], step: Step) -> Result<EngramWave> {
         self.reclaim_copies()?;
-        validate_wave(requests, if decode { self.shape.decode_rows() } else { self.capacity })?;
+        let (capacity, gatherer) = match step {
+            Step::Decode => (self.shape.decode_rows(), &self.decode_gatherer),
+            Step::Prefill => (self.capacity, &self.gatherer),
+        };
+        validate_wave(requests, capacity)?;
         let batches: Result<Vec<_>> = requests
             .iter()
             .map(|request| {
@@ -465,13 +470,13 @@ impl EngramPipeline {
             .map(|gate| (Arc::clone(gate), request.history.position() + batch.hashes().len() as u64))).collect();
         let mut wave = EngramWave {
             pipeline: Arc::clone(&self.identity),
-            gatherer: Arc::clone(if decode { &self.decode_gatherer } else { &self.gatherer }),
+            gatherer: Arc::clone(gatherer),
             tables: self.tables.clone(),
             batches,
             layers: [LayerIo::AwaitingAdmission, LayerIo::AwaitingAdmission],
             finished: false,
             waiting: [None; 2],
-            decode,
+            step,
             l14_gates,
         };
         // Both layers' host gathers start now (L14 right after L1, for prefill
@@ -543,7 +548,7 @@ impl EngramWave {
                 wave.waiting[layer].get_or_insert_with(std::time::Instant::now);
             } else if matches!(result, EngramGatherPoll::Ready(_)) {
                 let elapsed = wave.waiting[layer].take().map_or(std::time::Duration::ZERO, |t| t.elapsed());
-                record_layer_wait(&wave.tables[layer], elapsed, wave.decode);
+                record_layer_wait(&wave.tables[layer], elapsed, wave.step);
             }
             if !matches!(result, EngramGatherPoll::Pending) {
                 wave.layers[layer] = LayerIo::Consumed;
@@ -573,8 +578,9 @@ fn preload_tables(tables: &mut [EngramTable], include_rows: bool) -> Result<()> 
 
 // A lease contains both weight and scale rows. Its consumer wait belongs to
 // the layer/pair, not each tensor; store it on weights so totals never double.
-fn record_layer_wait(table: &EngramTable, elapsed: std::time::Duration, decode: bool) {
+fn record_layer_wait(table: &EngramTable, elapsed: std::time::Duration, step: Step) {
     table.weights().stats().record_stall(elapsed);
+    let decode = step == Step::Decode;
     if decode { table.weights().stats().record_decode_stall(elapsed); }
     // An await of rows already landed costs microseconds; a stall is a real wait.
     if elapsed >= std::time::Duration::from_micros(100) { table.weights().stats().record_consumer_stall(decode, elapsed); }
@@ -703,7 +709,7 @@ mod wait_tests {
         EngramWave { pipeline: Arc::new(()), gatherer, tables: [table.clone(), table],
             batches: vec![batch],
             layers: [LayerIo::AwaitingAdmission, LayerIo::Consumed], finished: false,
-            waiting: [None; 2], decode: false, l14_gates: Vec::new() }
+            waiting: [None; 2], step: Step::Prefill, l14_gates: Vec::new() }
     }
 
     #[test]
@@ -824,8 +830,8 @@ mod wait_tests {
                 cuteafd_loader_io::RowFormat { dtype: cuteafd_core::DType::U8, width, row_bytes: width })
         };
         let table = EngramTable::new(map(&weights, 256)?, map(&scales, 8)?)?;
-        record_layer_wait(&table, std::time::Duration::from_micros(7), true);
-        record_layer_wait(&table, std::time::Duration::from_micros(3), false);
+        record_layer_wait(&table, std::time::Duration::from_micros(7), Step::Decode);
+        record_layer_wait(&table, std::time::Duration::from_micros(3), Step::Prefill);
         let weight = table.weights().stats().snapshot();
         let scale = table.scales().unwrap().stats().snapshot();
         assert_eq!((weight.consumer_steps, weight.stall_ns), (2, 10_000));

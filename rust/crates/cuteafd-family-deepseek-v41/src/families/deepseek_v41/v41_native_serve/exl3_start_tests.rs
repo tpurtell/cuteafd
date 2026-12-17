@@ -273,7 +273,7 @@ impl<'a> Owners<'a> {
                     query.execute(rows).with_context(|| format!("query at {rows} rows"))?;
                     shared.execute(rows).with_context(|| format!("shared FFN at {rows} rows"))?;
                 }
-                                let kinds = kinds(fixture, library, entries)?;
+                let kinds = kinds(fixture, library, entries)?;
                 anyhow::ensure!(kinds == programs_of(step, server), "{step:?} of {rows} rows on a server of {server}: {kinds:?} ran");
             }
         }
@@ -377,9 +377,14 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
                         slot("target heads", slots * heads(cuteafd_core::V41_VERIFY_ROWS)?[rank]
                             - (slots - 1) * head(rank, ranks, cuteafd_core::V41_VERIFY_ROWS)?);
                     }
-                    // The shared halves are priced from headers before they are loaded.
-                    report.equal(format!("{case} shared halves"), tp2::Storage::storage_bytes_for(&owners.half, reserve, unit, Step::Prefill)?,
-                        tp2_ffn::Storage::shared_storage_bytes(&library, &catalog, reserve, unit, Step::Prefill)? as u64);
+                    // The shared halves are priced from headers before they are loaded, and match `owners.rs` directly.
+                    for (rows, unit, step) in [(reserve, unit, Step::Prefill), (decode, decode, Step::Decode)] {
+                        let planned: u64 = plan.shared_half_workspace(rows.into(), unit.into(), step)?.into_iter().sum();
+                        report.equal(format!("{case} {step:?} shared halves (loaded vs owners)"),
+                            tp2::Storage::storage_bytes_for(&owners.half, rows, unit, step)?, planned);
+                        report.equal(format!("{case} {step:?} shared halves (tp2_ffn vs owners)"),
+                            tp2_ffn::Storage::shared_storage_bytes(&library, &catalog, rows, unit, step)?, planned);
+                    }
                 }
             }
             if dspark {
@@ -426,6 +431,22 @@ fn route(matrices: &[Matrix], step: Step, server: u32, rows: u32, manifest: &Val
     }).collect()
 }
 
+/// Exact program stems (without `dense_trellis_k6_`) launched since [`Fixture::record_program_launches`],
+/// enforcing each decode program's piece-width ceiling (`<= 64` for fused decode, `<= 128` for `wo_a`).
+fn launched(fixture: &Fixture, library: &NativeLibrary, entries: &[Value]) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for launch in fixture.program_launches(library)? {
+        let name = entries[launch.index as usize]["name"].as_str().unwrap()
+            .strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap();
+        let widest = if name.starts_with("v41_wo_a_decode_") { 128 }
+            else if name.starts_with("v41_mul1_decode_") { 64 }
+            else { u64::MAX };
+        anyhow::ensure!(launch.scalars[0] <= widest, "{name} launched on {} rows", launch.scalars[0]);
+        names.insert(name.to_owned());
+    }
+    Ok(names)
+}
+
 /// One server under test: what its plan charges, and where its launches are recorded.
 struct Server<'t> { fixture: &'t Fixture, library: &'t NativeLibrary, entries: &'t [Value], manifest: &'t Value, rows: u32, case: String }
 impl Server<'_> {
@@ -442,8 +463,7 @@ impl Server<'_> {
         for rows in [1, 64, 65, 128, 200, widest].into_iter().filter(|&rows| rows <= widest) {
             self.fixture.record_program_launches(self.library)?;
             device.run(|| run(&mut built, rows)).with_context(|| format!("{case} on {rows} rows"))?;
-            let ran = self.fixture.program_launches(self.library)?.into_iter().map(|launch| self.entries[launch.index as usize]["name"].as_str().unwrap()
-                .strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap().to_owned()).collect::<BTreeSet<_>>();
+            let ran = launched(self.fixture, self.library, self.entries)?;
             let wanted = route(matrices, step, self.rows, rows, self.manifest);
             if ran != wanted { report.0.push(format!("{case} on {rows} rows: ran {ran:?}, not {wanted:?}")); }
         }
@@ -454,7 +474,7 @@ impl Server<'_> {
 /// The decode lanes and prefill storage of a server, from the constructors its start calls. Each owner allocates what the plan
 /// charges for it and launches the programs of its step, by name: two routes can need the same memory. The other start
 /// checks name the step themselves; here the start's own code does.
-fn check_lanes(quant: V41Exl3Quant, ranks: usize, reserve: u32, unit: u32) -> Result<()> {
+fn check_lanes(quant: V41Exl3Quant, ranks: usize, reserve: u32, unit: u32, slot_count: usize) -> Result<()> {
     use crate::families::deepseek_v41::{v41_backbone_cache::CachePlacement, v41_tensors::{VocabularyHead, VocabularyShard},
         v41_backbone_execution::{BackboneExecution, CacheProducerWeights, DistributedExecution, PlacedProducerStorage, PlacedProducerWaves, ProducerStorage},
         v41_backbone_lane::{BackboneLane, BackboneLaneWeights, LaneStorage}, v41_index_lane::{IndexLane, IndexLaneWeights}, v41_target_head::TargetHeadWeights};
@@ -503,9 +523,9 @@ fn check_lanes(quant: V41Exl3Quant, ranks: usize, reserve: u32, unit: u32) -> Re
         let plan = NativePrograms::new(&fp8, 188)?.with_core(catalog.exl3_core(), true, server.into())?;
         let batch = ranks == 1 && BackboneExecution::window_batch_enabled();
         let lanes = plan.decode_lanes(server.into(), 1, ranks, Fp8Head::Exl3, batch)?;
-        let slots = plan.prefill_slots(reserve.into(), unit.into(), server.into(), ranks, 1, 16, Fp8Head::Exl3, batch)?;
+        let slots = plan.prefill_slots(reserve.into(), unit.into(), server.into(), ranks, slot_count, 16, Fp8Head::Exl3, batch)?;
         let on = Server { fixture: &fixture, library, entries: &entries, manifest: &manifest, rows: server,
-            case: format!("{} on {ranks} RTX, a server of {server} decode rows", quant.name) };
+            case: format!("{} on {ranks} RTX ({slot_count}x{unit}/{reserve}), a server of {server} decode rows", quant.name) };
         let report = &mut report;
         let verify = cuteafd_core::V41_VERIFY_ROWS;
         for (gpu, &device) in devices.iter().enumerate().take(ranks) {
@@ -532,14 +552,25 @@ fn check_lanes(quant: V41Exl3Quant, ranks: usize, reserve: u32, unit: u32) -> Re
             if ranks == 1 {
                 on.owner(report, "cache producers", device, Step::Decode, server, (decode("cache producers") + decode("window batch table"), 0), &window,
                     || BackboneExecution::new(&producers, server, BackboneExecution::workspace_bytes_for(&producers, server)?), |pass, rows| pass.run_matrices(rows as usize))?;
-                on.owner(report, "cache producers", device, Step::Prefill, unit, (prefill("cache producers"), 0), &window,
-                    || BackboneExecution::on_storage(&producers, ProducerStorage::new_for(&producers, reserve as usize, unit as usize)?), |pass, rows| pass.run_matrices(rows as usize))?;
+                on.owner(report, "cache producers", device, Step::Prefill, unit, (prefill("cache producers"), 0), &window, || {
+                    let storage = ProducerStorage::new_for(&producers, reserve as usize, unit as usize)?;
+                    (0..slot_count).map(|_| BackboneExecution::on_storage(&producers, storage.clone())).collect::<Result<Vec<_>>>()
+                }, |passes, rows| passes[0].run_matrices(rows as usize))?;
                 let (norm, vocabulary) = (norm.get(), vocabulary.as_ref().unwrap());
                 on.owner(report, "target head", device, Step::Decode, server, (decode("target head"), 0), &head,
                     || norm.wave(vocabulary, wide, TargetHeadWave::device_bytes(wide)?), |head, rows| head.run_matrices(rows as usize))?;
-                // A prefill slot's head projects the verify rows of a prompt's end: a decode step.
+                // All prefill slots' heads allocate together: only slot 0 holds EXL3 head scratch and projects
+                // the verify rows of a prompt's end (a decode step); slots 1..slot_count refuse projection.
                 on.owner(report, "prefill slot's target head", device, Step::Decode, verify as u32, (prefill("target heads"), 0), &head,
-                    || norm.slot_wave(vocabulary, verify, TargetHeadWave::device_bytes(verify)?, 0), |head, rows| head.run_matrices(rows as usize))?;
+                    || (0..slot_count).map(|slot| norm.slot_wave(vocabulary, verify, TargetHeadWave::device_bytes(verify)?, slot)).collect::<Result<Vec<_>>>(),
+                    |heads, rows| {
+                        for slot in 1..heads.len() {
+                            let error = heads[slot].run_matrices(rows as usize).unwrap_err();
+                            anyhow::ensure!(format!("{error:#}").contains("only prefill slot 0 runs its EXL3 head"),
+                                "prefill slot {slot} head error: {error:#}");
+                        }
+                        heads[0].run_matrices(rows as usize)
+                    })?;
             } else {
                 // Both GPUs' at once; each GPU's own bytes.
                 let windows = |pass: &mut DistributedExecution<'_, '_>, rows: u32| { for window in &pass.producers.windows {
@@ -551,13 +582,30 @@ fn check_lanes(quant: V41Exl3Quant, ranks: usize, reserve: u32, unit: u32) -> Re
                 let shards = [shards[0].get(), shards[1].get()];
                 on.owner(report, "target head", device, Step::Decode, server, (decode("target head"), 0), &head, || DistributedTargetHead::new(devices, norm.get(), shards, wide,
                     DistributedTargetHead::device_bytes(wide, 64640)?), |head, rows| head.run_matrices(rows as usize))?;
-                on.owner(report, "prefill slot's target head", device, Step::Decode, verify as u32, (prefill("target heads"), 0), &head, || DistributedTargetHead::for_slot(devices,
-                    norm.get(), shards, verify, DistributedTargetHead::device_bytes(verify, 64640)?, 0), |head, rows| head.run_matrices(rows as usize))?;
+                on.owner(report, "prefill slot's target head", device, Step::Decode, verify as u32, (prefill("target heads"), 0), &head,
+                    || (0..slot_count).map(|slot| DistributedTargetHead::for_slot(devices, norm.get(), shards, verify,
+                        DistributedTargetHead::device_bytes(verify, 64640)?, slot)).collect::<Result<Vec<_>>>(),
+                    |heads, rows| {
+                        for slot in 1..heads.len() {
+                            let error = heads[slot].run_matrices(rows as usize).unwrap_err();
+                            anyhow::ensure!(format!("{error:#}").contains("only prefill slot 0 runs its EXL3 head"),
+                                "prefill slot {slot} distributed head error: {error:#}");
+                        }
+                        heads[0].run_matrices(rows as usize)
+                    })?;
                 let pair = || [halves[0].clone(), halves[1].clone()];
-                let stated = |rows, unit, step| Ok::<_, anyhow::Error>((tp2::Storage::storage_bytes_for(&halves[0][0], rows, unit, step)? as u64, 0));
-                on.owner(report, "shared halves", device, Step::Decode, server, stated(server, server, Step::Decode)?, &half,
+                let (decode_charge, prefill_charge) = {
+                    let mut shared_planned = |rows: u32, unit: u32, step| -> Result<(u64, usize)> {
+                        let planned: u64 = plan.shared_half_workspace(rows.into(), unit.into(), step)?.into_iter().sum();
+                        report.equal(format!("{}: GPU{gpu} {step:?} shared halves (tp2_ffn vs owners)", on.case),
+                            tp2_ffn::Storage::shared_storage_bytes(library, catalog, rows, unit, step)?, planned);
+                        Ok((planned, 0))
+                    };
+                    (shared_planned(server, server, Step::Decode)?, shared_planned(reserve, unit, Step::Prefill)?)
+                };
+                on.owner(report, "shared halves", device, Step::Decode, server, decode_charge, &half,
                     || tp2::Storage::new(pair(), server, server, Step::Decode), |halves, rows| halves.run_matrices(rows))?;
-                on.owner(report, "shared halves", device, Step::Prefill, unit, stated(reserve, unit, Step::Prefill)?, &half,
+                on.owner(report, "shared halves", device, Step::Prefill, unit, prefill_charge, &half,
                     || tp2::Storage::new(pair(), reserve, unit, Step::Prefill), |halves, rows| halves.run_matrices(rows))?;
             }
         }
@@ -567,14 +615,21 @@ fn check_lanes(quant: V41Exl3Quant, ranks: usize, reserve: u32, unit: u32) -> Re
 }
 
 #[test]
-fn the_lanes_of_max_on_two_rtx_run_their_step_in_the_memory_of_the_plan() -> Result<()> { check_lanes(V41_EXL3_MAX, 2, 2048, 2048) }
+fn the_lanes_of_max_on_two_rtx_run_their_step_in_the_memory_of_the_plan() -> Result<()> { check_lanes(V41_EXL3_MAX, 2, 2048, 2048, 1) }
 #[test]
-fn the_lane_of_min_on_one_rtx_runs_its_step_in_the_memory_of_the_plan() -> Result<()> { check_lanes(V41_EXL3_MIN, 1, 2752, 2752) }
+fn the_lane_of_min_on_one_rtx_runs_its_step_in_the_memory_of_the_plan() -> Result<()> { check_lanes(V41_EXL3_MIN, 1, 2752, 2752, 1) }
+#[test]
+fn two_prefill_slots_with_double_reserve_match_the_plan() -> Result<()> {
+    check_lanes(V41_EXL3_MAX, 2, 4096, 2048, 2)?;
+    check_lanes(V41_EXL3_MIN, 1, 5504, 2752, 2)
+}
 
 /// The drafter's main contexts of servers of every kind, over the mock library: `check` gets each lane's, its windows and
-/// their leases, the server's decode rows and the lane.
-fn for_each_main_context(check: impl Fn(&Fixture, &NativeLibrary, &[Value], &mut DsparkMainContext<'_, '_>, &mut [DsparkWindow<'_>; 3],
-    [WindowLease; 3], u32, usize) -> Result<()>) -> Result<()> {
+/// their leases, the server's decode rows, the lane, the manifest, and the exact main-context matrices.
+fn for_each_main_context(check: impl Fn(&Fixture, &NativeLibrary, &[Value], &Value, &[Matrix], &mut DsparkMainContext<'_, '_>,
+    &mut [DsparkWindow<'_>; 3], [WindowLease; 3], u32, usize) -> Result<()>) -> Result<()> {
+    let fp8 = json!({"variants": cuteafd_core::V41_TARGET_CAPACITIES.map(|capacity| json!({"capacity": capacity,
+        "input_dim": 6144, "output_dim": 25600, "plan_sms": 0, "label": format!("engram_m{capacity}"), "scratch_bytes": 256}))});
     for quant in [V41_EXL3_MIN, V41_EXL3_MAX] {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -592,22 +647,198 @@ fn for_each_main_context(check: impl Fn(&Fixture, &NativeLibrary, &[Value], &mut
         let dense = library.programs()?.with_manifest(&path)?;
         write_package(&library.artifact_root().join("exl3/exl3-v41_dspark-k34-mul1/rtx-tp1"), [3, 4], 128, 3, 2304)?;
         let weights = DsparkWeights::load_serving_with_programs(&library, &catalog, 2048, 16, 2, 8 << 30, 1 << 20, 7, Some(&dense))?;
+        let main_matrices = [
+            Matrix::of(&core_layout(&catalog.exl3_core()["mtp.0.main_proj"], 0, 1)?)?,
+            Matrix::of(&core_layout(&catalog.exl3_core()["mtp.0.attn.wkv"], 0, 1)?)?,
+        ];
         fixture.accept_program_launches(&library)?;
         for server in SERVERS {
             let _server = server_rows_for_test(server);
-            for (lane, rows) in main_context_rows(2048, server, 2).into_iter().enumerate() {
+            let plan = NativePrograms::new(&fp8, 188)?.with_core(catalog.exl3_core(), true, server.into())?;
+            let lane_rows = main_context_rows(2048, server, 2);
+            let both_bytes = allocated(&[0], || Ok((
+                weights.main_context(lane_rows[0], 8 << 30)?,
+                weights.main_context(lane_rows[1], 8 << 30)?,
+            )))?;
+            let planned_two = group(&plan.dspark_over(&[], 2048, server.into(), 16, 2, 7, 1, Fp8Head::Exl3)?, 0, "dSpark main context");
+            assert_eq!(both_bytes[0] as u64, planned_two, "{} server {server}: two-lane main context ledger bytes", quant.name);
+            let planned_one = group(&plan.dspark_over(&[], 2048, server.into(), 16, 1, 7, 1, Fp8Head::Exl3)?, 0, "dSpark main context");
+            let single_bytes = allocated(&[0], || weights.main_context(lane_rows[0], 8 << 30))?;
+            assert_eq!(single_bytes[0] as u64, planned_one, "{} server {server}: single-lane main context ledger bytes", quant.name);
+            for (lane, rows) in lane_rows.into_iter().enumerate() {
                 let mut context = weights.main_context(rows, 8 << 30)?;
                 let mut windows = [(); 3].map(|()| DsparkWindow::new(&library, 1, 2048, 1 << 30).unwrap());
                 let leases = [0, 1, 2].map(|stage| windows[stage].begin_request(0, 1).unwrap());
-                check(&fixture, &library, &entries, &mut context, &mut windows, leases, server, lane)?;
+                check(&fixture, &library, &entries, &manifest, &main_matrices, &mut context, &mut windows, leases, server, lane)?;
             }
-            // Sixteen requests draft 112 rows on every server, in pieces where the fused programs take 64. The head has its own
-            // test, `only_the_first_prefill_slot_runs_its_head`.
-            fixture.record_program_launches(&library)?;
-            let rows = weights.run_chain_matrices(16)?;
-            assert_eq!((rows, kinds(&fixture, &library, &entries)?), (112, BTreeSet::from([decodes_of(server)])), "the drafter of a server of {server}");
         }
     }
+    Ok(())
+}
+
+/// Every dSpark dense owner (`DsparkMainContext`, `Chain`, and `Terminal`) on both 1 RTX and 2 RTX,
+/// for both published quants and every server decode width: exact ledger bytes against `owners.rs`
+/// (`dspark_over`) and exact program names against `route()`.
+#[test]
+fn the_drafter_owners_run_their_step_in_the_memory_of_the_plan() -> Result<()> {
+    use crate::families::deepseek_v41::{
+        v41_experts::dspark::{DistributedDsparkTerminal, DsparkTerminal},
+        v41_tensors::{VocabularyHead, VocabularyShard},
+    };
+    let fp8 = json!({"variants": cuteafd_core::V41_TARGET_CAPACITIES.map(|capacity| json!({"capacity": capacity,
+        "input_dim": 6144, "output_dim": 25600, "plan_sms": 0, "label": format!("engram_m{capacity}"), "scratch_bytes": 256}))});
+    let mut report = Report(Vec::new());
+    for quant in [V41_EXL3_MIN, V41_EXL3_MAX] {
+        for ranks in [1usize, 2] {
+            let fixture = Fixture::build_for_tests()?;
+            let library = &fixture.load()?;
+            fixture.configure_device_identity(library, 188, 12, 0, "fixture")?;
+            fixture.configure_device_flags(library, 0)?;
+            for gpu in 0..ranks { fixture.configure_memory(library, gpu as i32, 64 << 30)?; }
+            fixture.immediate_copies(library)?;
+            let home = tempfile::tempdir()?;
+            let catalog = &catalog(home.path(), quant, true)?;
+            write_markers(catalog)?;
+            let (manifest, entries) = programs(catalog)?;
+            fixture.register_programs(library, &entries)?;
+            let path = home.path().join("PROGRAMS.json");
+            std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+            let dense = &library.programs()?.with_manifest(&path)?;
+            write_package(&library.artifact_root().join("exl3/exl3-v41_dspark-k34-mul1/rtx-tp1"), [3, 4], 128, 3, 2304)?;
+            let (staging, devices) = (16 << 20, [0, 1].map(|id| Device { library, id }));
+            let decoder = ranks - 1;
+            let weights = devices[decoder].own(||
+                DsparkWeights::load_serving_with_programs(library, catalog, 2048, 16, 1, 8 << 30, 1 << 20, 7, Some(dense)))?;
+            let vocabulary = if ranks == 1 {
+                Some(VocabularyHead::load_in_with_programs(library, catalog, 2 << 30, staging, None, Some(dense))?)
+            } else { None };
+            let shards = if ranks == 2 {
+                (0..2usize).map(|rank| {
+                    let tokens = rank * 64640..(rank + 1) * 64640;
+                    devices[rank].own(|| VocabularyShard::load_in_with_programs(library, catalog, tokens.clone(),
+                        VocabularyShard::load_bytes(catalog, tokens.clone())?, staging, None, Some(dense)))
+                }).collect::<Result<Vec<_>>>()?
+            } else { Vec::new() };
+            fixture.extent_only(library)?;
+            fixture.accept_program_launches(library)?;
+            library.cuda_set_device(0)?;
+
+            let core = catalog.exl3_core();
+            let matrix = |stem: &str, split: usize| Matrix::of(&core_layout(&core[stem], 0, split)?);
+            let chain_matrices = [
+                matrix("mtp.0.attn.wq_a", 1)?, matrix("mtp.0.attn.wq_b", 1)?, matrix("mtp.0.attn.wkv", 1)?,
+                matrix("mtp.0.attn.wo_a.slice.0", 1)?, matrix("mtp.0.attn.wo_b", 1)?,
+                matrix("mtp.0.ffn.shared_experts.w1", 1)?, matrix("mtp.0.ffn.shared_experts.w2", 1)?,
+            ];
+            let head_matrix = [matrix("head", ranks)?];
+            let gpus: &[i32] = &[0, 1][..ranks];
+            let members = 16usize;
+            let width = 7usize;
+            let live = (members * width) as u64;
+
+            for server in SERVERS {
+                let _server = server_rows_for_test(server);
+                let plan = NativePrograms::new(&fp8, 188)?.with_core(core, true, server.into())?;
+                let dspark_1 = plan.dspark_over(&[], 2048, server.into(), members as u64, 1, width as u64, ranks, Fp8Head::Exl3)?;
+                let dspark_2 = plan.dspark_over(&[], 2048, server.into(), (members * 2) as u64, 2, width as u64, ranks, Fp8Head::Exl3)?;
+                let case = format!("{} on {ranks} RTX, server {server}", quant.name);
+
+                // 1. DsparkMainContext: 1-lane and 2-lane exact ledger bytes on the decoder GPU.
+                let lane_rows = main_context_rows(2048, server, 2);
+                let one_main = allocated(&[decoder as i32], || devices[decoder].own(|| weights.main_context(lane_rows[0], 8 << 30)))?;
+                report.equal(format!("{case}: DsparkMainContext (1 lane)"), one_main[0],
+                    group(&dspark_1, decoder, "dSpark main context"));
+                let two_main = allocated(&[decoder as i32], || devices[decoder].own(|| Ok((
+                    weights.main_context(lane_rows[0], 8 << 30)?,
+                    weights.main_context(lane_rows[1], 8 << 30)?,
+                ))))?;
+                report.equal(format!("{case}: DsparkMainContext (2 lanes)"), two_main[0],
+                    group(&dspark_2, decoder, "dSpark main context"));
+
+                // 2. Standalone Terminal ledger bytes and exact `route()` across the 64-row boundary.
+                let head_scratch: u64 = plan.head_scratch(Fp8Head::Exl3, live, 129280 / ranks as u64)?.into_iter().sum();
+                if ranks == 1 {
+                    let vocabulary = vocabulary.as_ref().unwrap();
+                    let mut terminal = None;
+                    let bytes = allocated(gpus, || {
+                        terminal = Some(weights.terminal(vocabulary, members, DsparkTerminal::device_bytes_with_width(members, width)?)?);
+                        Ok(())
+                    })?;
+                    report.equal(format!("{case}: DsparkTerminal"), bytes[0],
+                        DsparkTerminal::device_bytes_with_width(members, width)? as u64 + head_scratch);
+                    let terminal = terminal.unwrap();
+                    for req in [1usize, 9, 10, members] {
+                        fixture.record_program_launches(library)?;
+                        terminal.run_matrices(req)?;
+                        let ran = launched(&fixture, library, &entries)?;
+                        let wanted = route(&head_matrix, Step::Decode, server, (req * width) as u32, &manifest);
+                        if ran != wanted { report.0.push(format!("{case}: DsparkTerminal on {} rows: ran {ran:?}, not {wanted:?}", req * width)); }
+                    }
+                    // 3. Chain + Terminal combined ledger bytes == `owners.rs` `"dSpark request lanes"`,
+                    //    plus exact Chain `route()` across the 64-row boundary.
+                    let mut chain = None;
+                    let lane_bytes = allocated(gpus, || {
+                        let c = weights.chain_dense(members as u32)?;
+                        let t = weights.terminal(vocabulary, members, DsparkTerminal::device_bytes_with_width(members, width)?)?;
+                        chain = Some((c, t));
+                        Ok(())
+                    })?;
+                    report.equal(format!("{case}: Chain + Terminal GPU0"), lane_bytes[0],
+                        group(&dspark_1, 0, "dSpark request lanes"));
+                    let (mut chain, _) = chain.unwrap();
+                    for req in [1u32, 9, 10, members as u32] {
+                        fixture.record_program_launches(library)?;
+                        let rows = chain.run_matrices(req)?;
+                        assert_eq!(rows, req * width as u32);
+                        let ran = launched(&fixture, library, &entries)?;
+                        let wanted = route(&chain_matrices, Step::Decode, server, rows, &manifest);
+                        if ran != wanted { report.0.push(format!("{case}: Chain on {rows} rows: ran {ran:?}, not {wanted:?}")); }
+                    }
+                } else {
+                    let shards = [shards[0].get(), shards[1].get()];
+                    let term_budget = DistributedDsparkTerminal::device_bytes_with_width(members, 64640, width)?;
+                    let mut terminal = None;
+                    let bytes = allocated(gpus, || {
+                        terminal = Some(DistributedDsparkTerminal::new(devices, weights.get(), shards, members, term_budget)?);
+                        Ok(())
+                    })?;
+                    for rank in 0..2 {
+                        report.equal(format!("{case}: DistributedDsparkTerminal GPU{rank}"), bytes[rank],
+                            term_budget[rank] as u64 + head_scratch);
+                    }
+                    let mut terminal = terminal.unwrap();
+                    for req in [1usize, 9, 10, members] {
+                        fixture.record_program_launches(library)?;
+                        terminal.run_matrices(req)?;
+                        let ran = launched(&fixture, library, &entries)?;
+                        let wanted = route(&head_matrix, Step::Decode, server, (req * width) as u32, &manifest);
+                        if ran != wanted { report.0.push(format!("{case}: DistributedDsparkTerminal on {} rows: ran {ran:?}, not {wanted:?}", req * width)); }
+                    }
+                    let mut chain = None;
+                    let lane_bytes = allocated(gpus, || {
+                        let c = devices[decoder].own(|| weights.chain_dense(members as u32))?;
+                        let t = DistributedDsparkTerminal::new(devices, weights.get(), shards, members, term_budget)?;
+                        chain = Some((c, t));
+                        Ok(())
+                    })?;
+                    for rank in 0..2 {
+                        report.equal(format!("{case}: Chain + DistributedDsparkTerminal GPU{rank}"), lane_bytes[rank],
+                            group(&dspark_1, rank, "dSpark request lanes"));
+                    }
+                    let (mut chain, _) = chain.unwrap();
+                    for req in [1u32, 9, 10, members as u32] {
+                        fixture.record_program_launches(library)?;
+                        let rows = devices[decoder].run(|| chain.get_mut().run_matrices(req))?;
+                        assert_eq!(rows, req * width as u32);
+                        let ran = launched(&fixture, library, &entries)?;
+                        let wanted = route(&chain_matrices, Step::Decode, server, rows, &manifest);
+                        if ran != wanted { report.0.push(format!("{case}: Chain on {rows} rows: ran {ran:?}, not {wanted:?}")); }
+                    }
+                }
+            }
+        }
+    }
+    report.check();
     Ok(())
 }
 
@@ -626,7 +857,7 @@ fn programs_of(step: Step, server: u32) -> BTreeSet<Kind> {
 /// A unit may have more rows than a decode step ever has.
 #[test]
 fn a_queued_draft_commit_runs_the_programs_of_its_step() -> Result<()> {
-    for_each_main_context(|fixture, library, entries, context, windows, leases, server, lane| {
+    for_each_main_context(|fixture, library, entries, manifest, main_matrices, context, windows, leases, server, lane| {
         let input = crate::shared::memory::DeviceAllocation::new(library, 2048 * 30720, crate::shared::memory::TEST)?;
         let mut end = 0;
         for (step, rows) in main_context_steps(server, lane) {
@@ -638,7 +869,8 @@ fn a_queued_draft_commit_runs_the_programs_of_its_step() -> Result<()> {
             // SAFETY: the mock library launches nothing.
             unsafe { context.enqueue_commit(step, taps, &positions, windows.each_ref(), writes) }
                 .with_context(|| format!("a server of {server}, lane {lane}: {step:?} of {rows} rows"))?;
-            assert_eq!(kinds(fixture, library, entries)?, programs_of(step, server), "a server of {server}, lane {lane}: {step:?} of {rows} rows");
+            assert_eq!(launched(fixture, library, entries)?, route(main_matrices, step, server, rows, manifest),
+                "a server of {server}, lane {lane}: {step:?} of {rows} rows");
             context.publish_commit(windows)?;
             end += u64::from(rows);
         }
@@ -649,7 +881,7 @@ fn a_queued_draft_commit_runs_the_programs_of_its_step() -> Result<()> {
 /// Drained commits: what one RTX runs after a serial decode round and after a prefill unit.
 #[test]
 fn a_serial_draft_commit_runs_the_programs_of_its_step() -> Result<()> {
-    for_each_main_context(|fixture, library, entries, context, windows, leases, server, lane| {
+    for_each_main_context(|fixture, library, entries, manifest, main_matrices, context, windows, leases, server, lane| {
         let input = crate::shared::memory::DeviceAllocation::new(library, 2048 * 30720, crate::shared::memory::TEST)?;
         let mut end = 0;
         for (batch, (step, rows)) in main_context_steps(server, lane).into_iter().enumerate() {
@@ -660,7 +892,8 @@ fn a_serial_draft_commit_runs_the_programs_of_its_step() -> Result<()> {
             // SAFETY: the mock library launches nothing.
             let mut proposal = unsafe { context.execute_rows(taps, batch as u64, &taken, step) }
                 .with_context(|| format!("a server of {server}, lane {lane}: {step:?} of {rows} rows"))?;
-            assert_eq!(kinds(fixture, library, entries)?, programs_of(step, server), "a server of {server}, lane {lane}: {step:?} of {rows} rows");
+            assert_eq!(launched(fixture, library, entries)?, route(main_matrices, step, server, rows, manifest),
+                "a server of {server}, lane {lane}: {step:?} of {rows} rows");
             let [a, b, c] = &mut *windows;
             unsafe { proposal.commit(batch as u64, &mut [a, b, c], leases.each_ref().map(std::slice::from_ref), &[rows])?; }
             end += u64::from(rows);

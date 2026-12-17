@@ -56,7 +56,7 @@ impl<'a> Storage<'a> {
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid shared TP2 storage geometry");
         Ok(RankWave::exl3_device_bytes(library, matrices, unit, step)? + unit as usize * 10240 + rows as usize * 10240)
     }
-    /// For units of up to `unit` rows, or with `decode` for decode steps.
+    /// Shared TP2 storage for `step`: row planes over `rows` reserve rows, scratch for up to `unit` rows.
     pub fn new(weights: [Rc<Vec<Weights<'a>>>; 2], rows: u32, unit: u32, step: Step) -> Result<Rc<Self>> {
         let first = weights[0].first().context("shared TP2 weights absent")?;
         Self::storage_bytes_for(first, rows, unit, step)?;
