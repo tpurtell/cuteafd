@@ -1446,12 +1446,18 @@ fn validate_release_matrix_snapshot_recipes(
                 "{}: MC-hybrid PMUL1x must not select an EXLR8 manifest", snapshot.display());
             exlr8::pmul1x::Pmul1xSourceLayout::McHybrid
         };
+        let catalog = view.pmul1x_catalog().unwrap_or_else(|error| {
+            panic!("{}: PMUL1x catalog ({layout:?}): {error:#}", snapshot.display())
+        });
+        assert_eq!(catalog.layout(), layout, "{}: PMUL1x catalog layout mismatch", snapshot.display());
+        assert!(!catalog.identity().is_empty(), "{}: empty PMUL1x catalog identity", snapshot.display());
         let first_layer = *expected_moe_layers.first().unwrap();
         let last_layer = *expected_moe_layers.last().unwrap();
-        for layer in [first_layer, last_layer] {
-            exlr8::pmul1x::Pmul1xLayer::open_with_layout(snapshot, layer, layout)
-                .unwrap_or_else(|error| panic!("{}: PMUL1x layer {layer} ({layout:?}): {error:#}", snapshot.display()));
-        }
+        assert!(
+            catalog.layer(last_layer).is_ok() && catalog.layer(last_layer + 1).is_err(),
+            "{}: PMUL1x catalog layer range disagrees with expected MoE layers {first_layer}..={last_layer}",
+            snapshot.display()
+        );
         for (entry_name, ranks) in cells {
             let world = if *ranks == 0 { 1 } else { *ranks };
             assert!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world),
