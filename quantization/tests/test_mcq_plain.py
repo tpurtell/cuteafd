@@ -18,7 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import cli, journal as journaling, naming, plain, source as sourcing, verify, writer
+from mcq import allocate, cli, journal as journaling, naming, plain, source as sourcing, verify, writer
 from mcq.adapters import Module, glm5_flash
 import file_layout
 import mcq_glm5_flash_tiny as tiny
@@ -150,10 +150,12 @@ def dequantized(lease, name):
             .repeat_interleave(128, 1)[:, :weight.shape[1]]).to(torch.bfloat16)
 
 
-def build(adapter, output, root, codebook):
+def build(adapter, output, root, codebook, mix=None):
     """Write the whole package through the writer, as the causal pass does, into its named
-    directory under ``output``."""
-    plan = writer.Plan(adapter, codebook)
+    directory under ``output``. ``mix`` (``allocate.Split``): each layer's experts take its layout's widths."""
+    plan = writer.Plan(adapter, codebook, mix=mix)
+    for layer, rows in ({} if mix is None else mix.layers).items():
+        plan.decide(mix.check(layer, {row.name: mix.layout()[row.name] for row in rows}))
     name = naming.package_name(adapter.source.repo, codebook.name, 4, mc=False)
     journal = journaling.Journal(root / "journal", output, dict(test="plain"),
                                  [f"{name}/{filename}" for filename in plan.files])
@@ -169,11 +171,11 @@ def build(adapter, output, root, codebook):
                     packed, metrics = {}, []
                     for module in adapter.modules(unit):
                         if any(extent.name == module.name + ".weight" for extent in group.extents):
-                            weight = dequantized(lease, module.name)
+                            weight, bits = dequantized(lease, module.name), plan.modules[module.name].bits[0]
                             packed[module.name] = tiny.quantize_projection(
-                                weight, dict(H=torch.eye(HIDDEN), count=1), bits=4, seed=0, sigma=0, device="cpu",
+                                weight, dict(H=torch.eye(HIDDEN), count=1), bits=bits, seed=0, sigma=0, device="cpu",
                                 codebook=codebook.name)[0]
-                            metrics.append(dict(module=module.name, bits=4))
+                            metrics.append(dict(module=module.name, bits=bits))
                     sink.experts(unit, index - 1, packed, metrics)
                 lease.release()
             sink.seal(unit)
@@ -294,6 +296,19 @@ def test_verify_checks_every_native_byte_and_agrees_with_the_writer(made, tmp_pa
     assert commands == [["plan", str(output), "--layout", "--rtx", "2", "--json", "--require-ready"]]
     with pytest.raises(ValueError, match="plain package is not ready"):
         verify.loader_plain(output, planner(tmp_path / "refusing", ready=False))
+
+
+def test_a_mixed_width_plain_package_passes_verify(made, tmp_path):
+    """Routed experts at two widths: the writer declares the lower one, and verify agrees with every record."""
+    adapter, codebook = made[0], tiny.Codebook("mul1")
+    mix = allocate.Split((4, 6), 5, allocate.matrices(adapter), codebook)
+    plan, result = build(adapter, tmp_path / "output", tmp_path / "root", codebook, mix=mix)
+    widths = [module.bits[0] for module in plan.modules.values()]
+    assert widths.count(6) == widths.count(4) == len(widths) // 2
+    checked = verify.plain_package(adapter, plan, codebook, Path(result["output"]))
+    assert checked["writer"]["storage_records"] == len(plan.modules)
+    declared = json.loads((Path(result["output"]) / plain.PLAIN_QUANTIZE).read_text())
+    assert {entry["bits_per_weight"] for entry in declared["tensor_storage"].values()} == {4, 6}
 
 
 def test_the_pilot_check_reads_any_plain_package_with_its_source(made, tmp_path, monkeypatch):

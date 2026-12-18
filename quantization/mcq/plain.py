@@ -225,9 +225,10 @@ def writer_agreement(discovered, document, codebook, view_config=lambda config: 
         if loader_view(storage[name]) != loader_view(entry):
             raise ValueError(f"{name}: the writer's storage record {loader_view(storage[name])} differs from "
                              f"the package's {loader_view(entry)}")
+    # A mix declares its lower width, as the writer does; verify binds each record to the plan's width.
     widths = sorted({module.bits[0] for module in modules.values()})
-    if len(widths) != 1:
-        raise ValueError(f"routed experts must share one width: {widths}")
+    if not widths:
+        raise ValueError("a plain package quantizes routed experts, and none are stored")
     files = plain_metadata(
         document, codebook, bits=widths[0], tensor_storage=storage,
         retained={name: dict(dtype=e.dtype, shape=list(e.shape)) for name, e in discovered.native.items()},
