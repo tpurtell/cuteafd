@@ -337,6 +337,15 @@ impl Hy4EngramHost {
         // spot-check + `drop_cached` + 4 independent `RegisteredScratchPool`s + retained
         // `RemoteArenaTelemetryGuard`) BEFORE constructing `Hy4EngramLookahead` so look-ahead
         // observes `Placement::Spark` on every layer.
+        //
+        // Rollback discipline:
+        // - If any check fails BEFORE or INSIDE `factory(&spot_tables)` (`attach_tables`),
+        //   `SparkEngramServingSession` itself releases every committed Spark arena once.
+        // - Once `factory(&spot_tables)` succeeds, `post_attach_guard` stays armed until
+        //   `Hy4EngramHost::load` finishes completely, draining any attached layer readers
+        //   and releasing all committed Spark arenas if any later attach/lookahead/pipeline
+        //   step fails.
+        let mut post_attach_guard: Option<crate::shared::remote_arena_session::SparkEngramCommitRollbackGuard> = None;
         if let Some(session) = spark_session {
             let (scratch_lanes, scratch_slot_bytes) =
                 shape.spark_scratch_geometry(HY4_ENGRAM_DECODE_LANES)?;
@@ -349,78 +358,112 @@ impl Hy4EngramHost {
                 expected_scratch as u64 == engram_scratch_bytes,
                 "Hy4 Engram Spark scratch extent ({expected_scratch} B) disagrees with admitted {engram_scratch_bytes} B"
             );
+            let rollback_peers = session.control_peers().to_vec();
+            let rollback_timeout = session.rollback_timeout();
             let factory = session.into_table_reader_factory(scratch_lanes, scratch_slot_bytes);
             let spot_tables: Vec<&dyn cuteafd_loader_io::SpotCheckTable> = tables
                 .iter()
                 .map(|t| t.token_table().as_ref() as &dyn cuteafd_loader_io::SpotCheckTable)
                 .collect();
             let readers = factory(&spot_tables)?;
-            ensure!(
-                readers.len() == tables.len(),
-                "expected {} Hy4 Engram Spark readers, got {}",
-                tables.len(),
-                readers.len()
+            let mut guard = crate::shared::remote_arena_session::SparkEngramCommitRollbackGuard::new(
+                rollback_peers,
+                rollback_timeout,
+                "Hy4 Engram post-attach startup failed after Spark commit",
             );
-            for (table, reader) in tables.iter().zip(readers) {
-                table.attach_spark_reader(reader)?;
+            if let Err(err) = (|| -> Result<()> {
+                ensure!(
+                    readers.len() == tables.len(),
+                    "expected {} Hy4 Engram Spark readers, got {}",
+                    tables.len(),
+                    readers.len()
+                );
+                for (table, reader) in tables.iter().zip(readers) {
+                    table.attach_spark_reader(reader)?;
+                }
+                Ok(())
+            })() {
+                for table in &tables {
+                    table.fail_and_drain_spark_reader("Hy4 Engram post-attach startup failed");
+                }
+                drop(tables);
+                guard.release_now(&format!("Hy4 Engram post-attach startup failed: {err:#}"));
+                return Err(err);
+            }
+            post_attach_guard = Some(guard);
+        }
+
+        let build_host = (|| -> Result<Self> {
+            let lookahead = Hy4EngramLookahead::new(token_tables, hashers.clone())?;
+            let tables = Arc::new(tables);
+
+            let make_pipeline = |name: &str, slots: usize, slot_bytes: usize| -> Result<Arc<EngramPipeline>> {
+                let worker_tables = Arc::clone(&tables);
+                let storage = (0..slots)
+                    .map(|_| {
+                        Ok(Hy4EngramSlot {
+                            bytes: library.pinned_bytes(slot_bytes, Tag::staging("hy4_flash/engram-staging"))?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Arc::new(TablePipeline::new(
+                    name,
+                    storage,
+                    move |slot: &mut Hy4EngramSlot, job: &Hy4EngramJob| {
+                        let rows = job.masked.len();
+                        let raw_bytes = rows * ENGRAM_DECODED_TOKEN_BYTES;
+                        let total = raw_bytes + rows;
+                        let dst = slot.bytes.bytes_mut();
+                        ensure!(total <= dst.len(), "Hy4 Engram staging slot overflow ({total} > {})", dst.len());
+                        worker_tables[job.layer_idx].gather_decoded_bf16_into(
+                            &job.row_ids,
+                            job.priority,
+                            job.layer_idx == 0,
+                            &mut dst[..raw_bytes],
+                        )?;
+                        dst[raw_bytes..total].copy_from_slice(&job.masked);
+                        Ok(())
+                    },
+                    |slot| Ok(slot.bytes.copy_ready()?),
+                )?))
+            };
+
+            let prefill = make_pipeline("hy4-engram-prefill", shape.prefill_slots(), shape.prefill_slot_bytes())?;
+            let decode = make_pipeline("hy4-engram-decode", shape.decode_slots(), shape.decode_slot_bytes())?;
+
+            cuteafd_bench::context::set_mapped_placement(placement);
+
+            let mut host = Self {
+                shape,
+                layer_ids,
+                hashers,
+                tables,
+                lookahead,
+                prefill,
+                decode,
+                logged,
+                warm: None,
+                engram_scratch_bytes,
+            };
+            if engram_warm {
+                host.start_warm_with_ready(|| cuteafd_bench::context::readiness_s().is_some())?;
+            }
+            Ok(host)
+        })();
+        match build_host {
+            Ok(host) => {
+                if let Some(mut guard) = post_attach_guard {
+                    guard.disarm();
+                }
+                Ok(host)
+            }
+            Err(err) => {
+                if let Some(mut guard) = post_attach_guard {
+                    guard.release_now(&format!("Hy4 Engram host init failed after Spark attach: {err:#}"));
+                }
+                Err(err)
             }
         }
-
-        let lookahead = Hy4EngramLookahead::new(token_tables, hashers.clone())?;
-        let tables = Arc::new(tables);
-
-        let make_pipeline = |name: &str, slots: usize, slot_bytes: usize| -> Result<Arc<EngramPipeline>> {
-            let worker_tables = Arc::clone(&tables);
-            let storage = (0..slots)
-                .map(|_| {
-                    Ok(Hy4EngramSlot {
-                        bytes: library.pinned_bytes(slot_bytes, Tag::staging("hy4_flash/engram-staging"))?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(TablePipeline::new(
-                name,
-                storage,
-                move |slot: &mut Hy4EngramSlot, job: &Hy4EngramJob| {
-                    let rows = job.masked.len();
-                    let raw_bytes = rows * ENGRAM_DECODED_TOKEN_BYTES;
-                    let total = raw_bytes + rows;
-                    let dst = slot.bytes.bytes_mut();
-                    ensure!(total <= dst.len(), "Hy4 Engram staging slot overflow ({total} > {})", dst.len());
-                    worker_tables[job.layer_idx].gather_decoded_bf16_into(
-                        &job.row_ids,
-                        job.priority,
-                        job.layer_idx == 0,
-                        &mut dst[..raw_bytes],
-                    )?;
-                    dst[raw_bytes..total].copy_from_slice(&job.masked);
-                    Ok(())
-                },
-                |slot| Ok(slot.bytes.copy_ready()?),
-            )?))
-        };
-
-        let prefill = make_pipeline("hy4-engram-prefill", shape.prefill_slots(), shape.prefill_slot_bytes())?;
-        let decode = make_pipeline("hy4-engram-decode", shape.decode_slots(), shape.decode_slot_bytes())?;
-
-        cuteafd_bench::context::set_mapped_placement(placement);
-
-        let mut host = Self {
-            shape,
-            layer_ids,
-            hashers,
-            tables,
-            lookahead,
-            prefill,
-            decode,
-            logged,
-            warm: None,
-            engram_scratch_bytes,
-        };
-        if engram_warm {
-            host.start_warm_with_ready(|| cuteafd_bench::context::readiness_s().is_some())?;
-        }
-        Ok(host)
     }
 
     /// Start earliest-possible prompt look-ahead across all 4 Engram layers from admission.

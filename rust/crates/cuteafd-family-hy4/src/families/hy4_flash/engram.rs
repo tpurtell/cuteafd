@@ -1165,6 +1165,97 @@ mod tests {
             outcome,
             SparkEngramAttachOutcome::DeclinedAndReleased { .. }
         ));
+
+        // 6. Post-commit rollback protection (Review #3308 Finding #2):
+        //    (a) If `attach_tables` fails (e.g., layer-count / spot-check mismatch after Spark
+        //        commit), `SparkEngramServingSession` MUST release every committed Spark arena
+        //        before returning `Err` so no Spark leaks 61.5 GiB across admissions.
+        //    (b) If a session is dropped before `attach_tables`, its `Drop` guard MUST likewise
+        //        release every committed Spark arena.
+        {
+            let fabric_rb = MockControlFabric::new();
+            let s0_rb = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+                0,
+                7300,
+                fabric_rb.responder_driver(0, false),
+                Some(populate_rank(0)?),
+            )));
+            let s1_rb = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+                1,
+                7301,
+                fabric_rb.responder_driver(1, false),
+                Some(populate_rank(1)?),
+            )));
+            let init_rb = fabric_rb.initiator_driver();
+            let peers_rb = [
+                SparkControlPeer { rank: 0, addr: s0_rb.addr, worker_session_id: 7300 },
+                SparkControlPeer { rank: 1, addr: s1_rb.addr, worker_session_id: 7301 },
+            ];
+            let session_rb = match SparkEngramServingSession::attach_with_driver_outcome(
+                Arc::clone(&init_rb),
+                Arc::clone(&init_rb),
+                None,
+                &peers_rb,
+                CompletedEngramAdmission::SparkPrepopulated {
+                    column_map: column_map.clone(),
+                },
+                Duration::from_secs(5),
+            ) {
+                SparkEngramAttachOutcome::Attached(s) => s,
+                _ => anyhow::bail!("expected Attached session for rollback test"),
+            };
+            assert!(s0_rb.host.has_committed_engram());
+            assert!(s1_rb.host.has_committed_engram());
+            let (lanes, slot_bytes) = shape.spark_scratch_geometry(HY4_ENGRAM_DECODE_LANES)?;
+            let factory_rb = session_rb.into_table_reader_factory(lanes, slot_bytes);
+            // Pass empty slice -> fails layer-count check inside `attach_tables` after commit!
+            let attach_err = factory_rb(&[])
+                .err()
+                .expect("mismatched table slice must fail attach_tables");
+            assert!(attach_err.to_string().contains("differs from column map layers"), "{attach_err:#}");
+            assert!(!s0_rb.host.has_committed_engram(), "rank 0 committed arena leaked after attach_tables error");
+            assert!(!s0_rb.host.has_prepopulated_engram(), "rank 0 prepopulated arena leaked after attach_tables error");
+            assert!(!s1_rb.host.has_committed_engram(), "rank 1 committed arena leaked after attach_tables error");
+            assert!(!s1_rb.host.has_prepopulated_engram(), "rank 1 prepopulated arena leaked after attach_tables error");
+        }
+        {
+            let fabric_drop = MockControlFabric::new();
+            let s0_drop = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+                0,
+                7400,
+                fabric_drop.responder_driver(0, false),
+                Some(populate_rank(0)?),
+            )));
+            let s1_drop = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+                1,
+                7401,
+                fabric_drop.responder_driver(1, false),
+                Some(populate_rank(1)?),
+            )));
+            let init_drop = fabric_drop.initiator_driver();
+            let peers_drop = [
+                SparkControlPeer { rank: 0, addr: s0_drop.addr, worker_session_id: 7400 },
+                SparkControlPeer { rank: 1, addr: s1_drop.addr, worker_session_id: 7401 },
+            ];
+            let session_drop = match SparkEngramServingSession::attach_with_driver_outcome(
+                Arc::clone(&init_drop),
+                Arc::clone(&init_drop),
+                None,
+                &peers_drop,
+                CompletedEngramAdmission::SparkPrepopulated {
+                    column_map: column_map.clone(),
+                },
+                Duration::from_secs(5),
+            ) {
+                SparkEngramAttachOutcome::Attached(s) => s,
+                _ => anyhow::bail!("expected Attached session for drop rollback test"),
+            };
+            assert!(s0_drop.host.has_committed_engram());
+            assert!(s1_drop.host.has_committed_engram());
+            drop(session_drop);
+            assert!(!s0_drop.host.has_committed_engram(), "rank 0 leaked on unattached session drop");
+            assert!(!s1_drop.host.has_committed_engram(), "rank 1 leaked on unattached session drop");
+        }
         Ok(())
     }
 }

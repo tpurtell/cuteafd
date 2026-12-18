@@ -54,6 +54,7 @@ impl PlannedHy4Engram {
         debug_assert_eq!(self.decision.requested, EngramPlacementMode::Auto);
         self.decision.resolved = ResolvedEngramPlacement::Local;
         self.decision.reason = reason;
+        self.spark_plan = None;
         self.warning = None;
     }
 }
@@ -704,5 +705,59 @@ fn layout_for_experts(
         pool_tokens: report.solver_placement.as_ref().map_or(0, |p| p.pool_tokens),
         waste: Vec::new(),
         notes,
+    }
+}
+
+#[cfg(test)]
+mod engram_demotion_tests {
+    use super::*;
+    use cuteafd_core::remote_arena::{
+        EngramColumnMap, ENGRAM_HY4_FLASH_FP8_ROW_BYTES, plan_spark_remote_arenas,
+    };
+
+    #[test]
+    fn demote_auto_to_local_clears_spark_remote_arena_plan_and_warning() {
+        let cols = [16u64; 16];
+        let layer_cols: [&[u64]; 4] = [&cols, &cols, &cols, &cols];
+        let map = EngramColumnMap::from_layer_columns(
+            &layer_cols,
+            ENGRAM_HY4_FLASH_FP8_ROW_BYTES,
+            2,
+        )
+        .expect("column map");
+        let leftovers = vec![8 << 30, 8 << 30];
+        let spark_plan = plan_spark_remote_arenas(&leftovers, 0, &map, 4096)
+            .expect("spark remote arena plan");
+        assert!(spark_plan.engram_granted());
+
+        let mut planned = PlannedHy4Engram {
+            decision: EngramPlacementDecision {
+                requested: EngramPlacementMode::Auto,
+                resolved: ResolvedEngramPlacement::Spark,
+                reason: "fits on 2 Sparks".into(),
+            },
+            spark_plan: Some(spark_plan),
+            spark_leftovers: leftovers.clone(),
+            warning: Some(engram_unqualified_warning(1, 2, false)),
+        };
+
+        let mut devices_before = Vec::new();
+        let opts = LayoutOptions::default();
+        attach_spark_engram_items(&mut devices_before, &opts, &planned);
+        assert_eq!(devices_before.len(), 2);
+
+        planned.demote_auto_to_local("coordinator host admission declined".into());
+        assert!(!planned.is_spark());
+        assert_eq!(planned.decision.resolved, ResolvedEngramPlacement::Local);
+        assert!(
+            planned.spark_plan.is_none(),
+            "demoted auto plan must clear spark_plan so PlanReport never advertises unused Spark arenas"
+        );
+        assert!(planned.warning.is_none());
+        assert_eq!(planned.spark_leftovers, leftovers);
+
+        let mut devices_after = Vec::new();
+        attach_spark_engram_items(&mut devices_after, &opts, &planned);
+        assert!(devices_after.is_empty());
     }
 }

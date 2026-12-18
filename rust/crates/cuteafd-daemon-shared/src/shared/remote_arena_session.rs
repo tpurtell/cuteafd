@@ -196,13 +196,107 @@ pub fn preflight_spark_kv_rdma_and_gpu_landing(
 pub struct SparkEngramServingSession<B: RemoteArenaBackend + 'static = NativeRemoteArenaBackend>
 {
     column_map: Arc<EngramColumnMap>,
-    registrar: Arc<dyn ArenaRegistrar>,
+    registrar: Option<Arc<dyn ArenaRegistrar>>,
     native_ctx: Option<Arc<NativeArenaContext>>,
+    control_peers: Vec<SparkControlPeer>,
+    rollback_timeout: Duration,
     serving_rkeys: Vec<u32>,
     decode_engines: Vec<Arc<Mutex<RemoteArenaEngine<B>>>>,
     prefill_engines: Vec<Arc<Mutex<RemoteArenaEngine<B>>>>,
     wait_timeout: Duration,
-    telemetry_guard: Arc<crate::shared::memory_report::reconcile::RemoteArenaTelemetryGuard>,
+    telemetry_guard: Option<Arc<crate::shared::memory_report::reconcile::RemoteArenaTelemetryGuard>>,
+    release_on_drop: bool,
+}
+
+impl<B: RemoteArenaBackend + 'static> Drop for SparkEngramServingSession<B> {
+    fn drop(&mut self) {
+        if !self.release_on_drop {
+            return;
+        }
+        self.release_on_drop = false;
+        // Release local RDMA handles/registrations and telemetry guard before sending
+        // `RemoteArenaRelease` (`discard_prepopulated=true`) to every committed Spark peer.
+        self.decode_engines.clear();
+        self.prefill_engines.clear();
+        self.registrar = None;
+        self.native_ctx = None;
+        self.telemetry_guard = None;
+        if self.control_peers.is_empty() {
+            return;
+        }
+        if let Err(err) = release_remote_arena_peers_with_deadline(
+            &self.control_peers,
+            RemoteArenaOwner::Engram,
+            "SparkEngramServingSession dropped before serving attach completed",
+            true,
+            self.rollback_timeout,
+        ) {
+            tracing::warn!(
+                error = %err,
+                "SparkEngramServingSession drop rollback release did not cleanly settle on all Spark peers"
+            );
+        }
+    }
+}
+
+/// RAII rollback guard that releases committed `ENGRAM_SERVING` arenas across every Spark peer
+/// (`discard_prepopulated=true`) if post-commit startup steps fail before serving begins.
+pub struct SparkEngramCommitRollbackGuard {
+    control_peers: Vec<SparkControlPeer>,
+    rollback_timeout: Duration,
+    reason: String,
+    armed: bool,
+}
+
+impl SparkEngramCommitRollbackGuard {
+    pub fn new(
+        control_peers: Vec<SparkControlPeer>,
+        rollback_timeout: Duration,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            control_peers,
+            rollback_timeout,
+            reason: reason.into(),
+            armed: true,
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub fn release_now(&mut self, reason: &str) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if self.control_peers.is_empty() {
+            return;
+        }
+        if let Err(err) = release_remote_arena_peers_with_deadline(
+            &self.control_peers,
+            RemoteArenaOwner::Engram,
+            reason,
+            true,
+            self.rollback_timeout,
+        ) {
+            tracing::warn!(
+                error = %err,
+                reason,
+                "post-commit Remote Engram rollback release did not cleanly settle on all Spark peers"
+            );
+        }
+    }
+}
+
+impl Drop for SparkEngramCommitRollbackGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let reason = self.reason.clone();
+            self.release_now(&reason);
+        }
+    }
 }
 
 /// Thin [`SparkEngramReader`] wrapper retaining the committed post-`RACT` Spark
@@ -590,13 +684,16 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
 
         SparkEngramAttachOutcome::Attached(Self {
             column_map: Arc::new(column_map),
-            registrar: registrar as Arc<dyn ArenaRegistrar>,
+            registrar: Some(registrar as Arc<dyn ArenaRegistrar>),
             native_ctx,
+            control_peers: control_peers.to_vec(),
+            rollback_timeout,
             serving_rkeys,
             decode_engines,
             prefill_engines,
             wait_timeout: ENGRAM_RUNTIME_READ_TIMEOUT,
-            telemetry_guard,
+            telemetry_guard: Some(telemetry_guard),
+            release_on_drop: true,
         })
     }
 
@@ -638,113 +735,170 @@ impl<B: RemoteArenaBackend + 'static> SparkEngramServingSession<B> {
         self.native_ctx.clone()
     }
 
+    /// Returns the committed Spark control peers for post-attach rollback protection.
+    pub fn control_peers(&self) -> &[SparkControlPeer] {
+        &self.control_peers
+    }
+
+    /// Returns the post-commit rollback release deadline configured on this session.
+    pub fn rollback_timeout(&self) -> Duration {
+        self.rollback_timeout
+    }
+
+    /// Returns a rollback guard that issues `RemoteArenaRelease` (`discard_prepopulated=true`)
+    /// across all committed Spark peers if post-commit table attachment fails before serving begins.
+    pub fn commit_rollback_guard(
+        &self,
+        reason: impl Into<String>,
+    ) -> SparkEngramCommitRollbackGuard {
+        SparkEngramCommitRollbackGuard::new(
+            self.control_peers.clone(),
+            self.rollback_timeout,
+            reason,
+        )
+    }
+
     /// Runs the mandatory 1,024-row per-column byte-exact spot-check + `drop_cached` over the
     /// `REMOTE_READ`-only `ENGRAM_SERVING` MRs and returns one attached
     /// [`cuteafd_loader_io::SparkTableReader`] per layer backed by its registered `RowCache` MR
     /// and a per-layer registered scratch pool of `(scratch_lanes x scratch_slot_bytes)`
     /// (RFC #425 R2 §§ 4b-4c, Item #954).
     pub fn attach_tables(
-        self,
+        mut self,
         tables: &[&dyn cuteafd_loader_io::SpotCheckTable],
         scratch_lanes: usize,
         scratch_slot_bytes: usize,
     ) -> Result<Vec<Arc<dyn cuteafd_loader_io::SparkTableReader>>> {
-        let Self {
-            column_map,
-            registrar,
-            native_ctx: _native_ctx,
-            serving_rkeys,
-            decode_engines,
-            prefill_engines,
-            wait_timeout,
-            telemetry_guard,
-        } = self;
+        // Transfer rollback responsibility from `self`'s Drop impl to `release_guard` so we can
+        // take ownership of the inner fields while still guaranteeing one `RemoteArenaRelease`
+        // across all Spark peers if any step below fails.
+        self.release_on_drop = false;
+        let column_map = Arc::clone(&self.column_map);
+        let registrar = self
+            .registrar
+            .take()
+            .context("SparkEngramServingSession missing ArenaRegistrar")?;
+        let control_peers = std::mem::take(&mut self.control_peers);
+        let rollback_timeout = self.rollback_timeout;
+        let serving_rkeys = std::mem::take(&mut self.serving_rkeys);
+        let decode_engines = std::mem::take(&mut self.decode_engines);
+        let prefill_engines = std::mem::take(&mut self.prefill_engines);
+        let wait_timeout = self.wait_timeout;
+        let telemetry_guard = self
+            .telemetry_guard
+            .take()
+            .context("SparkEngramServingSession missing telemetry guard")?;
+        drop(self);
 
-        ensure!(
-            tables.len() == column_map.num_layers(),
-            "Spark Remote Engram table count ({}) differs from column map layers ({})",
-            tables.len(),
-            column_map.num_layers()
+        let mut release_guard = SparkEngramCommitRollbackGuard::new(
+            control_peers,
+            rollback_timeout,
+            "Remote Engram table attach failed after Spark commit",
         );
-        let row_bytes = column_map.row_bytes();
-        // Step 1: Mandatory 1,024-row per-column byte-exact spot-check + `drop_cached`.
-        let mut readback = RegisteredHostBuffer::allocate_and_register_dyn(
-            ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN * row_bytes,
-            Arc::clone(&registrar),
-        )
-        .context("allocating registered readback buffer for Remote Engram spot-check")?;
-        {
-            let mut guards: Vec<std::sync::MutexGuard<'_, RemoteArenaEngine<B>>> = prefill_engines
-                .iter()
-                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
-                .collect();
-            let mut targets: Vec<SparkRankServingTarget<'_, B>> = guards
-                .iter_mut()
-                .zip(&serving_rkeys)
-                .map(|(guard, &serving_rkey)| SparkRankServingTarget {
-                    engine: &mut **guard,
-                    serving_rkey,
-                })
-                .collect();
-            let spot = spot_check_spark_engram(
-                tables,
-                &column_map,
-                &mut targets,
-                &mut readback,
-                DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
-            )
-            .context("Remote Engram 1,024-row per-column spot-check failed")?;
-            tracing::info!(
-                columns_checked = spot.columns_checked,
-                rows_checked = spot.rows_checked,
-                bytes_checked = spot.bytes_checked,
-                tables_dropped_cached = spot.tables_dropped_cached,
-                "Remote Engram byte-exact spot-check passed and local page cache dropped"
+        let result = (|| -> Result<Vec<Arc<dyn cuteafd_loader_io::SparkTableReader>>> {
+            ensure!(
+                tables.len() == column_map.num_layers(),
+                "Spark Remote Engram table count ({}) differs from column map layers ({})",
+                tables.len(),
+                column_map.num_layers()
             );
-        }
-        drop(readback);
+            let row_bytes = column_map.row_bytes();
+            // Step 1: Mandatory 1,024-row per-column byte-exact spot-check + `drop_cached`.
+            let mut readback = RegisteredHostBuffer::allocate_and_register_dyn(
+                ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN * row_bytes,
+                Arc::clone(&registrar),
+            )
+            .context("allocating registered readback buffer for Remote Engram spot-check")?;
+            {
+                let mut guards: Vec<std::sync::MutexGuard<'_, RemoteArenaEngine<B>>> =
+                    prefill_engines
+                        .iter()
+                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+                        .collect();
+                let mut targets: Vec<SparkRankServingTarget<'_, B>> = guards
+                    .iter_mut()
+                    .zip(&serving_rkeys)
+                    .map(|(guard, &serving_rkey)| SparkRankServingTarget {
+                        engine: &mut **guard,
+                        serving_rkey,
+                    })
+                    .collect();
+                let spot = spot_check_spark_engram(
+                    tables,
+                    &column_map,
+                    &mut targets,
+                    &mut readback,
+                    DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
+                )
+                .context("Remote Engram 1,024-row per-column spot-check failed")?;
+                tracing::info!(
+                    columns_checked = spot.columns_checked,
+                    rows_checked = spot.rows_checked,
+                    bytes_checked = spot.bytes_checked,
+                    tables_dropped_cached = spot.tables_dropped_cached,
+                    "Remote Engram byte-exact spot-check passed and local page cache dropped"
+                );
+            }
+            drop(readback);
 
-        // Step 2: Register each layer's 2 MiB THP RowCache landing MR and allocate its admitted
-        // per-lane Uncached scratch pool (`1 prefill + decode_lanes`).
-        let mut readers: Vec<Arc<dyn cuteafd_loader_io::SparkTableReader>> =
-            Vec::with_capacity(tables.len());
-        for (layer, table) in tables.iter().enumerate() {
-            let cache_mr = Arc::new(
-                RegisteredRowCacheMr::register_dyn(
-                    Arc::clone(table.cache()),
+            // Step 2: Register each layer's 2 MiB THP RowCache landing MR and allocate its admitted
+            // per-lane Uncached scratch pool (`1 prefill + decode_lanes`).
+            let mut readers: Vec<Arc<dyn cuteafd_loader_io::SparkTableReader>> =
+                Vec::with_capacity(tables.len());
+            for (layer, table) in tables.iter().enumerate() {
+                let cache_mr = Arc::new(
+                    RegisteredRowCacheMr::register_dyn(
+                        Arc::clone(table.cache()),
+                        Arc::clone(&registrar),
+                    )
+                    .with_context(|| {
+                        format!("registering Remote Engram RowCache MR for layer {layer}")
+                    })?,
+                );
+                let scratch_pool = RegisteredScratchPool::new_dyn(
+                    scratch_lanes,
+                    scratch_slot_bytes,
                     Arc::clone(&registrar),
                 )
                 .with_context(|| {
-                    format!("registering Remote Engram RowCache MR for layer {layer}")
-                })?,
-            );
-            let scratch_pool = RegisteredScratchPool::new_dyn(
-                scratch_lanes,
-                scratch_slot_bytes,
-                Arc::clone(&registrar),
-            )
-            .with_context(|| {
-                format!(
-                    "allocating Remote Engram scratch pool ({scratch_lanes} lanes x {scratch_slot_bytes} B) for layer {layer}"
+                    format!(
+                        "allocating Remote Engram scratch pool ({scratch_lanes} lanes x {scratch_slot_bytes} B) for layer {layer}"
+                    )
+                })?;
+                let reader = RemoteEngramLayerReader::new(
+                    layer,
+                    Arc::clone(&column_map),
+                    cache_mr,
+                    serving_rkeys.clone(),
+                    decode_engines.clone(),
+                    prefill_engines.clone(),
+                    scratch_pool,
+                    wait_timeout,
                 )
-            })?;
-            let reader = RemoteEngramLayerReader::new(
-                layer,
-                Arc::clone(&column_map),
-                cache_mr,
-                serving_rkeys.clone(),
-                decode_engines.clone(),
-                prefill_engines.clone(),
-                scratch_pool,
-                wait_timeout,
-            )
-            .with_context(|| format!("building RemoteEngramLayerReader for layer {layer}"))?;
-            readers.push(Arc::new(TrackedSparkEngramReader {
-                inner: reader as Arc<dyn cuteafd_loader_io::SparkTableReader>,
-                _telemetry: Arc::clone(&telemetry_guard),
-            }));
+                .with_context(|| format!("building RemoteEngramLayerReader for layer {layer}"))?;
+                readers.push(Arc::new(TrackedSparkEngramReader {
+                    inner: reader as Arc<dyn cuteafd_loader_io::SparkTableReader>,
+                    _telemetry: Arc::clone(&telemetry_guard),
+                }));
+            }
+            Ok(readers)
+        })();
+        match result {
+            Ok(readers) => {
+                release_guard.disarm();
+                Ok(readers)
+            }
+            Err(err) => {
+                // Drop local RDMA engines/registrations and telemetry guard before releasing
+                // the committed Spark arenas across every peer.
+                drop(decode_engines);
+                drop(prefill_engines);
+                drop(registrar);
+                drop(telemetry_guard);
+                release_guard.release_now(&format!("Remote Engram attach_tables failed: {err:#}"));
+                Err(err)
+            }
         }
-        Ok(readers)
     }
 
     /// Builds a generic N-layer [`SparkTableReaderFactory`] consuming `&[&dyn SpotCheckTable]`
