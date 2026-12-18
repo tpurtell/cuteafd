@@ -15,13 +15,14 @@ use super::{
     execution::NemoChonkExecution,
     mtp::{Catchup, Propose},
     prefix::{NemoChonkPrefix, Placement},
-    scheduler::{self, Kept},
+    scheduler::{self, Kept, NemoChonkDraft},
     serve::{self, ServeArgs},
     startup,
 };
 use crate::shared::{
+    prefill_packing::PackingMode,
     prefix::HostCopyEngine,
-    qwen::scheduler::Backend,
+    qwen::scheduler::{Backend, PrefillSeq},
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::{After, PrefixCache, PrefixFamily, SnapshotKind};
@@ -91,6 +92,11 @@ pub struct GoldenArgs {
     /// Prove byte-identical prefix-cache restore (incl. unaligned, `T > 2048`, markless, and forced 0..=3 accepts).
     #[arg(long)]
     pub cache_exact: bool,
+    /// Prove segmented packed prefill correctness vs singleton prefill (mixed short/medium/sparse `>2048`,
+    /// prefix-hit continuations, shared-prefix double-hit, 1-token boundary, multi-wave straddling,
+    /// exact prefix-cache capture after packed prefill, and `PREFILL_PACKING=exact` fail-closed + bitwise check).
+    #[arg(long)]
+    pub packed_check: bool,
     /// Optional JSON report output path.
     #[arg(long)]
     pub report: Option<PathBuf>,
@@ -176,6 +182,49 @@ struct CacheExactReport {
     all_passed: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct LogitCompare {
+    top1_ref: u32,
+    top1_test: u32,
+    top1_match: bool,
+    cosine: f64,
+    max_abs: f32,
+    kl_nats: f64,
+    bitwise_equal: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct PackedMemberReport {
+    label: String,
+    start: usize,
+    chunk_len: usize,
+    total_len: usize,
+    prefill_logits: LogitCompare,
+    decode1_logits: LogitCompare,
+    mtp_tokens_match: Option<bool>,
+    mtp_min_cosine: Option<f64>,
+    mtp_max_abs: Option<f32>,
+}
+
+#[derive(Debug, Serialize)]
+struct PackedCaseReport {
+    name: String,
+    total_rows: usize,
+    unit_rows: usize,
+    waves: usize,
+    members: Vec<PackedMemberReport>,
+    prefix_capture_exact: Option<bool>,
+    passed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct PackedCheckReport {
+    mode: String,
+    exact_refused_packed: Option<bool>,
+    cases: Vec<PackedCaseReport>,
+    all_passed: bool,
+}
+
 #[derive(Debug, Serialize)]
 struct MemoryReportSummary {
     usage_checked: bool,
@@ -192,10 +241,12 @@ struct GoldenReport {
     draft_kv: String,
     mtp_depth: usize,
     context: usize,
+    prefill_packing: String,
     memory: MemoryReportSummary,
     prompts: Vec<PromptResult>,
     spec_lossless: Option<SpecLosslessReport>,
     cache_exact: Option<CacheExactReport>,
+    packed_check: Option<PackedCheckReport>,
 }
 
 fn page_rows(len: usize, page: usize) -> usize {
@@ -245,6 +296,64 @@ fn logits_bitwise_equal(a: &[f32], b: &[f32]) -> Option<(usize, f32, f32)> {
         }
     }
     None
+}
+
+fn compare_logits(reference: &[f32], test: &[f32]) -> Result<LogitCompare> {
+    ensure!(
+        !reference.is_empty() && reference.len() == test.len(),
+        "logits length mismatch: ref={} vs test={}",
+        reference.len(),
+        test.len()
+    );
+    let (top1_ref, max_ref_f32) = argmax_f32(reference)?;
+    let (top1_test, max_test_f32) = argmax_f32(test)?;
+    let max_ref = f64::from(max_ref_f32);
+    let max_test = f64::from(max_test_f32);
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    let mut max_abs = 0.0f32;
+    let mut sum_exp_ref = 0.0f64;
+    let mut sum_exp_test = 0.0f64;
+    let mut bitwise_equal = true;
+    for (&a, &b) in reference.iter().zip(test) {
+        if a.to_bits() != b.to_bits() {
+            bitwise_equal = false;
+        }
+        let af = f64::from(a);
+        let bf = f64::from(b);
+        dot += af * bf;
+        na += af * af;
+        nb += bf * bf;
+        max_abs = max_abs.max((a - b).abs());
+        sum_exp_ref += (af - max_ref).exp();
+        sum_exp_test += (bf - max_test).exp();
+    }
+    let cosine = if na > 0.0 && nb > 0.0 {
+        dot / (na.sqrt() * nb.sqrt())
+    } else {
+        0.0
+    };
+    let lse_ref = max_ref + sum_exp_ref.ln();
+    let lse_test = max_test + sum_exp_test.ln();
+    let mut kl_nats = 0.0f64;
+    for (&a, &b) in reference.iter().zip(test) {
+        let log_p = f64::from(a) - lse_ref;
+        let log_q = f64::from(b) - lse_test;
+        let p = log_p.exp();
+        if p > 0.0 {
+            kl_nats += p * (log_p - log_q);
+        }
+    }
+    Ok(LogitCompare {
+        top1_ref,
+        top1_test,
+        top1_match: top1_ref == top1_test,
+        cosine,
+        max_abs,
+        kl_nats: kl_nats.max(0.0),
+        bitwise_equal,
+    })
 }
 
 fn hex_digest(hash: Sha256) -> String {
@@ -1671,6 +1780,676 @@ fn run_cache_exact(
     })
 }
 
+fn extend_tokens(source: &[u32], len: usize, salt: u32, vocab: u32) -> Vec<u32> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let base = source[i % source.len()];
+        let tok = if i < source.len() && salt == 0 {
+            base
+        } else {
+            (base.wrapping_add(salt).wrapping_add((i / source.len()) as u32)) % vocab.max(1)
+        };
+        out.push(tok);
+    }
+    out
+}
+
+struct PackedMemberSpec {
+    label: String,
+    prefix_len: usize,
+    tokens: Vec<u32>,
+    next_decode_token: u32,
+}
+
+fn verify_packed_case(
+    harness: &mut Harness<'_, '_, '_>,
+    name: &str,
+    specs: &[PackedMemberSpec],
+    capture_member_idx: Option<usize>,
+    seed_prefixes: &[&[u32]],
+) -> Result<PackedCaseReport> {
+    let shape = harness.adapter.shape();
+    let mtp_depth = shape.mtp;
+    let has_mtp = mtp_depth > 0;
+    let total_rows: usize = specs.iter().map(|s| s.tokens.len() - s.prefix_len).sum();
+    let lib = harness.adapter.library();
+
+    // 1. Run singleton references (cold full-prompt prefill for every member, so even prefix-hit
+    //    packed members are compared against the true full-prompt cold singleton oracle!).
+    let mut ref_prefill = Vec::with_capacity(specs.len());
+    let mut ref_mtp: Vec<Option<DraftProposal>> = Vec::with_capacity(specs.len());
+    let mut ref_decode1 = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let cap = spec.tokens.len() + 8 + PAGE_ROWS;
+        let mut p = harness.open_cold(0, cap)?;
+        let l0 = harness.prefill_last_host(&mut p, &spec.tokens)?;
+        let (tok0, _) = argmax_f32(&l0)?;
+        let draft = if has_mtp {
+            Some(harness.propose_with_logits(&p, tok0, mtp_depth)?)
+        } else {
+            None
+        };
+        let d1 = harness
+            .decode_host(&mut [(&mut p, &[spec.next_decode_token])], false, true)?
+            .pop()
+            .unwrap();
+        harness.close(p)?;
+        ref_prefill.push(l0);
+        ref_mtp.push(draft);
+        ref_decode1.push(d1);
+    }
+
+    // 2. Seed any shared/warm prefixes into the prefix cache via singleton prefill.
+    harness.cache.clear(&harness.family)?;
+    for prefix_toks in seed_prefixes {
+        let cap = prefix_toks.len() + PAGE_ROWS;
+        let mut p = harness.open_cold(0, cap)?;
+        let l = harness.prefill_last_host(&mut p, prefix_toks)?;
+        ensure!(
+            harness.cache.capture(
+                &harness.family,
+                SnapshotKind::Prompt,
+                prefix_toks,
+                &p,
+                After::from_logits(&l, true),
+            )?,
+            "{name}: failed to seed prefix snapshot of {} tokens",
+            prefix_toks.len()
+        );
+        harness.close(p)?;
+    }
+
+    // 3. Admit all members concurrently on distinct slots (`0..specs.len()`).
+    let mut placements = Vec::with_capacity(specs.len());
+    for (slot, spec) in specs.iter().enumerate() {
+        let cap = spec.tokens.len() + 8 + PAGE_ROWS;
+        let p = if spec.prefix_len > 0 {
+            let admitted = harness.cache.admit(
+                &harness.family,
+                &spec.tokens,
+                cap,
+                true,
+                |pages| Placement {
+                    slot,
+                    pages,
+                    ..Default::default()
+                },
+            )?;
+            ensure!(
+                admitted.resume == spec.prefix_len,
+                "{name}: member {} expected prefix hit of {} tokens, got {}",
+                spec.label,
+                spec.prefix_len,
+                admitted.resume
+            );
+            admitted.placement
+        } else {
+            harness.open_cold(slot, cap)?
+        };
+        placements.push(p);
+    }
+
+    // 4. Execute ONE `prefill_packed` pass covering all members!
+    let mut drafts = vec![NemoChonkDraft::default(); specs.len()];
+    let mut packed_prefill: Vec<Option<Vec<f32>>> = vec![None; specs.len()];
+    {
+        let mut seqs: Vec<PrefillSeq<'_, Placement, NemoChonkDraft>> = placements
+            .iter_mut()
+            .zip(drafts.iter_mut())
+            .zip(specs.iter())
+            .map(|((p, d), spec)| PrefillSeq {
+                placement: p,
+                tokens: &spec.tokens[spec.prefix_len..],
+                start: spec.prefix_len,
+                next: None,
+                draft: d,
+                neural: has_mtp,
+            })
+            .collect();
+        let outcomes = harness
+            .adapter
+            .prefill_packed(&mut seqs, harness.cache.pool(), &mut |i, logits| {
+                ensure!(
+                    logits.rows == 1,
+                    "{name}: packed member {i} returned {} logit rows (expected 1)",
+                    logits.rows
+                );
+                let host = logits.to_host(lib)?;
+                crate::shared::spark_waves::healthy()?;
+                packed_prefill[i] = Some(host);
+                Ok(Ok(()))
+            })?;
+        for (i, outcome) in outcomes.into_iter().enumerate() {
+            outcome.with_context(|| format!("{name}: packed member {i} failed"))?;
+        }
+    }
+
+    // 5. Optionally verify exact prefix-cache capture & restore AFTER packed prefill!
+    let prefix_capture_exact = if let Some(idx) = capture_member_idx {
+        let spec = &specs[idx];
+        let p_packed = &placements[idx];
+        let l_packed = packed_prefill[idx]
+            .as_deref()
+            .context("missing packed logits for prefix capture")?;
+        let state_before = harness.state_digest(p_packed)?;
+        let mtp_before = if has_mtp {
+            let (anchor, _) = argmax_f32(l_packed)?;
+            Some(harness.propose_with_logits(p_packed, anchor, mtp_depth)?)
+        } else {
+            None
+        };
+        ensure!(
+            harness.cache.capture(
+                &harness.family,
+                SnapshotKind::Prompt,
+                &spec.tokens,
+                p_packed,
+                After::from_logits(l_packed, true),
+            )?,
+            "{name}: prefix cache failed to capture post-packed member {}",
+            spec.label
+        );
+        // Restore into a fresh slot (`specs.len()`) and verify byte-identical device state + bitwise MTP + decode!
+        let cap = spec.tokens.len() + 8 + PAGE_ROWS;
+        let mut full_probe = spec.tokens.clone();
+        full_probe.push(spec.next_decode_token);
+        let admitted = harness.cache.admit(
+            &harness.family,
+            &full_probe,
+            cap,
+            true,
+            |pages| Placement {
+                slot: specs.len(),
+                pages,
+                ..Default::default()
+            },
+        )?;
+        ensure!(
+            admitted.resume == spec.tokens.len(),
+            "{name}: post-packed capture restore resumed {} != {}",
+            admitted.resume,
+            spec.tokens.len()
+        );
+        let mut restored = admitted.placement;
+        let state_restored = harness.state_digest(&restored)?;
+        verify_state_digests_equal(
+            name,
+            "post-packed-capture-restore",
+            has_mtp,
+            &state_before,
+            &state_restored,
+        )?;
+        if let Some(ref before_draft) = mtp_before {
+            let (anchor, _) = argmax_f32(l_packed)?;
+            let restored_draft = harness.propose_with_logits(&restored, anchor, mtp_depth)?;
+            verify_draft_proposals_bitwise(
+                name,
+                mtp_depth,
+                before_draft,
+                &restored_draft,
+            )?;
+        }
+        let restored_d1 = harness
+            .decode_host(&mut [(&mut restored, &[spec.next_decode_token])], false, true)?
+            .pop()
+            .unwrap();
+        let packed_d1 = harness
+            .decode_host(&mut [(&mut placements[idx], &[spec.next_decode_token])], false, true)?
+            .pop()
+            .unwrap();
+        if let Some((v, x, y)) = logits_bitwise_equal(&packed_d1, &restored_d1) {
+            anyhow::bail!(
+                "{name}: post-packed capture restore decode1 vocab {v} bitwise mismatch: packed={x} vs restored={y}"
+            );
+        }
+        harness.close(restored)?;
+        // Note: `placements[idx]` already advanced by 1 decode step (`packed_d1`), so record it below!
+        // We store it in a map keyed by idx for member verification below.
+        let mut d1_precomputed = BTreeMap::new();
+        d1_precomputed.insert(idx, packed_d1);
+
+        // Verify all members (using `d1_precomputed` for `idx`, fresh decode1 for others).
+        let mut members = Vec::with_capacity(specs.len());
+        let mut all_ok = true;
+        for (i, spec) in specs.iter().enumerate() {
+            let l_packed = packed_prefill[i].as_deref().context("missing packed logits")?;
+            let cmp0 = compare_logits(&ref_prefill[i], l_packed)?;
+            let (mtp_tokens_match, mtp_min_cosine, mtp_max_abs) = if has_mtp {
+                let packed_draft = if i == idx {
+                    mtp_before.clone().unwrap()
+                } else {
+                    let (anchor, _) = argmax_f32(l_packed)?;
+                    harness.propose_with_logits(&placements[i], anchor, mtp_depth)?
+                };
+                let ref_d = ref_mtp[i].as_ref().unwrap();
+                let tok_ok = packed_draft.tokens == ref_d.tokens;
+                let mut min_cos = 1.0f64;
+                let mut max_a = 0.0f32;
+                for (a, b) in ref_d.logits.iter().zip(&packed_draft.logits) {
+                    let c = compare_logits(a, b)?;
+                    min_cos = min_cos.min(c.cosine);
+                    max_a = max_a.max(c.max_abs);
+                }
+                (Some(tok_ok), Some(min_cos), Some(max_a))
+            } else {
+                (None, None, None)
+            };
+            let d1_packed = if let Some(d1) = d1_precomputed.remove(&i) {
+                d1
+            } else {
+                harness
+                    .decode_host(&mut [(&mut placements[i], &[spec.next_decode_token])], false, true)?
+                    .pop()
+                    .unwrap()
+            };
+            let cmp1 = compare_logits(&ref_decode1[i], &d1_packed)?;
+            let member_ok = cmp0.cosine >= 0.9995
+                && cmp0.kl_nats <= 1e-2
+                && cmp1.cosine >= 0.9995
+                && cmp1.kl_nats <= 1e-2
+                && mtp_min_cosine.is_none_or(|c| c >= 0.9995);
+            if !member_ok {
+                all_ok = false;
+            }
+            println!(
+                "nemochonk-golden packed-check [{}] {name}/{}: start={} chunk={} total={} | prefill: top1={} cos={:.6} max_abs={:.4} kl={:.2e} | dec1: top1={} cos={:.6} max_abs={:.4} | mtp_tok={:?} mtp_cos={:?}",
+                if member_ok { "PASS" } else { "FAIL" },
+                spec.label,
+                spec.prefix_len,
+                spec.tokens.len() - spec.prefix_len,
+                spec.tokens.len(),
+                cmp0.top1_match,
+                cmp0.cosine,
+                cmp0.max_abs,
+                cmp0.kl_nats,
+                cmp1.top1_match,
+                cmp1.cosine,
+                cmp1.max_abs,
+                mtp_tokens_match,
+                mtp_min_cosine.map(|c| format!("{c:.6}")),
+            );
+            members.push(PackedMemberReport {
+                label: spec.label.clone(),
+                start: spec.prefix_len,
+                chunk_len: spec.tokens.len() - spec.prefix_len,
+                total_len: spec.tokens.len(),
+                prefill_logits: cmp0,
+                decode1_logits: cmp1,
+                mtp_tokens_match,
+                mtp_min_cosine,
+                mtp_max_abs,
+            });
+        }
+        for p in placements {
+            harness.close(p)?;
+        }
+        ensure!(all_ok, "nemochonk-golden packed-check failed on case {name}");
+        println!(
+            "nemochonk-golden packed-check [PASS] {name}: total_rows={total_rows}, post-packed prefix capture/restore SHA256+MTP+decode1=BITWISE_EXACT"
+        );
+        return Ok(PackedCaseReport {
+            name: name.to_owned(),
+            total_rows,
+            unit_rows: shape.unit_rows,
+            waves: shape.waves,
+            members,
+            prefix_capture_exact: Some(true),
+            passed: true,
+        });
+    } else {
+        None
+    };
+
+    // Non-capture path: verify all members cleanly.
+    let mut members = Vec::with_capacity(specs.len());
+    let mut all_ok = true;
+    for (i, spec) in specs.iter().enumerate() {
+        let l_packed = packed_prefill[i].as_deref().context("missing packed logits")?;
+        let cmp0 = compare_logits(&ref_prefill[i], l_packed)?;
+        let (mtp_tokens_match, mtp_min_cosine, mtp_max_abs) = if has_mtp {
+            let (anchor, _) = argmax_f32(l_packed)?;
+            let packed_draft = harness.propose_with_logits(&placements[i], anchor, mtp_depth)?;
+            let ref_d = ref_mtp[i].as_ref().unwrap();
+            let tok_ok = packed_draft.tokens == ref_d.tokens;
+            let mut min_cos = 1.0f64;
+            let mut max_a = 0.0f32;
+            for (a, b) in ref_d.logits.iter().zip(&packed_draft.logits) {
+                let c = compare_logits(a, b)?;
+                min_cos = min_cos.min(c.cosine);
+                max_a = max_a.max(c.max_abs);
+            }
+            (Some(tok_ok), Some(min_cos), Some(max_a))
+        } else {
+            (None, None, None)
+        };
+        let d1_packed = harness
+            .decode_host(&mut [(&mut placements[i], &[spec.next_decode_token])], false, true)?
+            .pop()
+            .unwrap();
+        let cmp1 = compare_logits(&ref_decode1[i], &d1_packed)?;
+        let member_ok = cmp0.cosine >= 0.9995
+            && cmp0.kl_nats <= 1e-2
+            && cmp1.cosine >= 0.9995
+            && cmp1.kl_nats <= 1e-2
+            && mtp_min_cosine.is_none_or(|c| c >= 0.9995);
+        if !member_ok {
+            all_ok = false;
+        }
+        println!(
+            "nemochonk-golden packed-check [{}] {name}/{}: start={} chunk={} total={} | prefill: top1={} cos={:.6} max_abs={:.4} kl={:.2e} | dec1: top1={} cos={:.6} max_abs={:.4} | mtp_tok={:?} mtp_cos={:?}",
+            if member_ok { "PASS" } else { "FAIL" },
+            spec.label,
+            spec.prefix_len,
+            spec.tokens.len() - spec.prefix_len,
+            spec.tokens.len(),
+            cmp0.top1_match,
+            cmp0.cosine,
+            cmp0.max_abs,
+            cmp0.kl_nats,
+            cmp1.top1_match,
+            cmp1.cosine,
+            cmp1.max_abs,
+            mtp_tokens_match,
+            mtp_min_cosine.map(|c| format!("{c:.6}")),
+        );
+        members.push(PackedMemberReport {
+            label: spec.label.clone(),
+            start: spec.prefix_len,
+            chunk_len: spec.tokens.len() - spec.prefix_len,
+            total_len: spec.tokens.len(),
+            prefill_logits: cmp0,
+            decode1_logits: cmp1,
+            mtp_tokens_match,
+            mtp_min_cosine,
+            mtp_max_abs,
+        });
+    }
+    for p in placements {
+        harness.close(p)?;
+    }
+    ensure!(all_ok, "nemochonk-golden packed-check failed on case {name}");
+    Ok(PackedCaseReport {
+        name: name.to_owned(),
+        total_rows,
+        unit_rows: shape.unit_rows,
+        waves: shape.waves,
+        members,
+        prefix_capture_exact,
+        passed: true,
+    })
+}
+
+fn run_packed_check(
+    harness: &mut Harness<'_, '_, '_>,
+    prompts: &[PromptEntry],
+) -> Result<PackedCheckReport> {
+    let long_prompt = prompts
+        .iter()
+        .max_by_key(|p| p.input_ids.len())
+        .context("--packed-check requires at least one prompt")?;
+    ensure!(
+        long_prompt.input_ids.len() >= 2200,
+        "--packed-check needs a long prompt >= 2200 tokens to test T>2048 active sparse DSA (got {})",
+        long_prompt.input_ids.len()
+    );
+    let shape = harness.adapter.shape();
+    let vocab = harness.adapter.config().vocab_size as u32;
+    let long = &long_prompt.input_ids;
+    let p0 = prompts.first().map_or(long.as_slice(), |p| p.input_ids.as_slice());
+    let p1 = prompts.get(1).map_or(long.as_slice(), |p| p.input_ids.as_slice());
+
+    if shape.packing == PackingMode::Exact {
+        // Under PREFILL_PACKING=exact, checked_packed_limits MUST cap rows to 0 and refuse prefill_packed,
+        // and repeated singleton prefills (including >2048 sparse DSA) MUST be bitwise identical!
+        let limits = harness
+            .adapter
+            .checked_packed_limits()?
+            .context("expected packed_limits under exact mode")?;
+        ensure!(
+            limits.rows == 0,
+            "PREFILL_PACKING=exact must cap checked_packed_limits.rows to 0 (got {})",
+            limits.rows
+        );
+        let mut q0 = harness.open_cold(0, 128)?;
+        let mut q1 = harness.open_cold(1, 128)?;
+        let (mut d0, mut d1) = (NemoChonkDraft::default(), NemoChonkDraft::default());
+        let mut seqs = [
+            PrefillSeq {
+                placement: &mut q0,
+                tokens: &p0[..8.min(p0.len())],
+                start: 0,
+                next: None,
+                draft: &mut d0,
+                neural: shape.mtp > 0,
+            },
+            PrefillSeq {
+                placement: &mut q1,
+                tokens: &p1[..8.min(p1.len())],
+                start: 0,
+                next: None,
+                draft: &mut d1,
+                neural: shape.mtp > 0,
+            },
+        ];
+        let refused = harness
+            .adapter
+            .prefill_packed(&mut seqs, harness.cache.pool(), &mut |_, _| Ok(Ok(())))
+            .is_err();
+        ensure!(refused, "PREFILL_PACKING=exact must refuse prefill_packed fail-closed");
+        ensure!(
+            q0.len == 0 && q1.len == 0,
+            "refused prefill_packed must not advance placement frontiers"
+        );
+        harness.close(q0)?;
+        harness.close(q1)?;
+
+        // Verify singleton bitwise determinism on short (37) and sparse (>2048) prompts.
+        let mut members = Vec::new();
+        for (label, toks) in [
+            ("exact_singleton_short_37", extend_tokens(p0, 37, 0, vocab)),
+            ("exact_singleton_sparse_2150", long[..2150].to_vec()),
+        ] {
+            let cap = toks.len() + 8 + PAGE_ROWS;
+            let next_tok = long[2160];
+            let mut a = harness.open_cold(0, cap)?;
+            let la = harness.prefill_last_host(&mut a, &toks)?;
+            let (ta, _) = argmax_f32(&la)?;
+            let ma = (shape.mtp > 0)
+                .then(|| harness.propose_with_logits(&a, ta, shape.mtp))
+                .transpose()?;
+            let da = harness
+                .decode_host(&mut [(&mut a, &[next_tok])], false, true)?
+                .pop()
+                .unwrap();
+            harness.close(a)?;
+
+            let mut b = harness.open_cold(1, cap)?;
+            let lb = harness.prefill_last_host(&mut b, &toks)?;
+            let (tb, _) = argmax_f32(&lb)?;
+            let mb = (shape.mtp > 0)
+                .then(|| harness.propose_with_logits(&b, tb, shape.mtp))
+                .transpose()?;
+            let db = harness
+                .decode_host(&mut [(&mut b, &[next_tok])], false, true)?
+                .pop()
+                .unwrap();
+            harness.close(b)?;
+
+            let cmp0 = compare_logits(&la, &lb)?;
+            let cmp1 = compare_logits(&da, &db)?;
+            ensure!(
+                cmp0.bitwise_equal && cmp1.bitwise_equal,
+                "PREFILL_PACKING=exact singleton bitwise mismatch on {label}"
+            );
+            if let (Some(da_m), Some(db_m)) = (&ma, &mb) {
+                verify_draft_proposals_bitwise(label, shape.mtp, da_m, db_m)?;
+            }
+            println!(
+                "nemochonk-golden packed-check [PASS] exact/{label}: refused_packed=true, singleton_prefill=BITWISE_EXACT, mtp=BITWISE_EXACT, decode1=BITWISE_EXACT"
+            );
+            members.push(PackedMemberReport {
+                label: label.to_owned(),
+                start: 0,
+                chunk_len: toks.len(),
+                total_len: toks.len(),
+                prefill_logits: cmp0,
+                decode1_logits: cmp1,
+                mtp_tokens_match: (shape.mtp > 0).then_some(true),
+                mtp_min_cosine: (shape.mtp > 0).then_some(1.0),
+                mtp_max_abs: (shape.mtp > 0).then_some(0.0),
+            });
+        }
+        return Ok(PackedCheckReport {
+            mode: "exact".to_owned(),
+            exact_refused_packed: Some(true),
+            cases: vec![PackedCaseReport {
+                name: "exact_mode_refusal_and_singleton_bitwise".to_owned(),
+                total_rows: 0,
+                unit_rows: shape.unit_rows,
+                waves: shape.waves,
+                members,
+                prefix_capture_exact: None,
+                passed: true,
+            }],
+            all_passed: true,
+        });
+    }
+
+    let span = shape.unit_rows * shape.waves;
+    let mut cases = Vec::new();
+
+    // Case 1: 4-sequence mixed pack: short cold (37) + medium cold (311) + >2048 sparse DSA +
+    // unaligned prefix-hit continuation (500 + 130), plus post-packed exact prefix-cache capture!
+    {
+        let prefix500 = extend_tokens(long, 500, 17, vocab);
+        let mut hit_full = prefix500.clone();
+        hit_full.extend_from_slice(&extend_tokens(p1, 130, 29, vocab));
+
+        let (sparse_prefix_len, sparse_full, extra_seed): (usize, Vec<u32>, Option<Vec<u32>>) =
+            if span >= 37 + 311 + 2150 + 130 {
+                (0, long[..2150].to_vec(), None)
+            } else {
+                // Narrow span fallback: still exercises >2048 active sparse DSA inside the pack!
+                let seed = long[..2000].to_vec();
+                (2000, long[..2150].to_vec(), Some(seed))
+            };
+        let mut seeds: Vec<&[u32]> = vec![prefix500.as_slice()];
+        if let Some(ref s) = extra_seed {
+            seeds.push(s.as_slice());
+        }
+        let specs = vec![
+            PackedMemberSpec {
+                label: "short_cold_37".to_owned(),
+                prefix_len: 0,
+                tokens: extend_tokens(p0, 37, 0, vocab),
+                next_decode_token: long[5],
+            },
+            PackedMemberSpec {
+                label: "medium_cold_311".to_owned(),
+                prefix_len: 0,
+                tokens: extend_tokens(p1, 311, 3, vocab),
+                next_decode_token: long[19],
+            },
+            PackedMemberSpec {
+                label: "long_sparse_2150".to_owned(),
+                prefix_len: sparse_prefix_len,
+                tokens: sparse_full,
+                next_decode_token: long[2151],
+            },
+            PackedMemberSpec {
+                label: "unaligned_prefix_hit_500_plus_130".to_owned(),
+                prefix_len: 500,
+                tokens: hit_full,
+                next_decode_token: long[631],
+            },
+        ];
+        cases.push(verify_packed_case(
+            harness,
+            "mixed_cold_sparse_and_prefix_hit_4seq",
+            &specs,
+            Some(2), // capture & exact-restore the >2048 sparse DSA member post-packed!
+            &seeds,
+        )?);
+    }
+
+    // Case 2: Shared sparse (>2048) prefix double-hit (sharing read-only pages across 2 packed
+    // members!) + 1-token cold boundary packed together!
+    {
+        let shared_prefix = long[..2100].to_vec();
+        let mut hit_a = shared_prefix.clone();
+        hit_a.extend_from_slice(&long[2100..2173]);
+        let mut hit_b = shared_prefix.clone();
+        hit_b.extend_from_slice(&extend_tokens(p0, 19, 71, vocab));
+        let specs = vec![
+            PackedMemberSpec {
+                label: "shared_sparse_hit_a_2100_plus_73".to_owned(),
+                prefix_len: 2100,
+                tokens: hit_a,
+                next_decode_token: long[2174],
+            },
+            PackedMemberSpec {
+                label: "shared_sparse_hit_b_2100_plus_19".to_owned(),
+                prefix_len: 2100,
+                tokens: hit_b,
+                next_decode_token: long[2180],
+            },
+            PackedMemberSpec {
+                label: "one_token_cold_1".to_owned(),
+                prefix_len: 0,
+                tokens: vec![p0[0]],
+                next_decode_token: long[11],
+            },
+        ];
+        cases.push(verify_packed_case(
+            harness,
+            "shared_sparse_prefix_double_hit_and_1tok_cold",
+            &specs,
+            Some(0),
+            &[shared_prefix.as_slice()],
+        )?);
+    }
+
+    // Case 3: Multi-wave packed batch with a sequence straddling Unit 0 -> Unit 1 whenever waves >= 2!
+    if shape.waves >= 2 && span >= shape.unit_rows + 256 && shape.unit_rows + 256 < shape.context {
+        let mid_len = shape.unit_rows;
+        let specs = vec![
+            PackedMemberSpec {
+                label: "wave0_cold_128".to_owned(),
+                prefix_len: 0,
+                tokens: extend_tokens(p0, 128, 11, vocab),
+                next_decode_token: long[33],
+            },
+            PackedMemberSpec {
+                label: format!("straddling_w0_w1_{mid_len}"),
+                prefix_len: 0,
+                tokens: extend_tokens(long, mid_len, 0, vocab),
+                next_decode_token: long[44],
+            },
+            PackedMemberSpec {
+                label: "wave1_cold_128".to_owned(),
+                prefix_len: 0,
+                tokens: extend_tokens(p1, 128, 23, vocab),
+                next_decode_token: long[55],
+            },
+        ];
+        cases.push(verify_packed_case(
+            harness,
+            "multi_wave_straddling_pack",
+            &specs,
+            Some(1), // capture & exact-restore the straddling multi-wave member!
+            &[],
+        )?);
+    }
+
+    let all_passed = cases.iter().all(|c| c.passed);
+    Ok(PackedCheckReport {
+        mode: "unrestricted".to_owned(),
+        exact_refused_packed: None,
+        cases,
+        all_passed,
+    })
+}
+
 pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     tokio::task::spawn_blocking(move || run(&args)).await?
 }
@@ -1681,8 +2460,9 @@ fn run(args: &GoldenArgs) -> Result<()> {
             || args.check_memory
             || args.prompts_json.is_some()
             || args.spec_lossless
-            || args.cache_exact,
-        "nemochonk-golden requires at least one of --check-headers, --check-memory, --prompts-json, --spec-lossless, --cache-exact"
+            || args.cache_exact
+            || args.packed_check,
+        "nemochonk-golden requires at least one of --check-headers, --check-memory, --prompts-json, --spec-lossless, --cache-exact, --packed-check"
     );
     cuteafd_bench::context::set_family("nemochonk");
     let input = PlanInput::open_with_families(&args.serve.snapshot, cuteafd_loader_nemochonk::FAMILIES)?;
@@ -1761,7 +2541,10 @@ fn run(args: &GoldenArgs) -> Result<()> {
             memory.devices,
         );
 
-        let prompt_results = if !prompts.is_empty() && (args.dump_dir.is_some() || (!args.spec_lossless && !args.cache_exact)) {
+        let prompt_results = if !prompts.is_empty()
+            && (args.dump_dir.is_some()
+                || (!args.spec_lossless && !args.cache_exact && !args.packed_check))
+        {
             run_prompts(
                 &mut harness,
                 &prompts,
@@ -1788,6 +2571,13 @@ fn run(args: &GoldenArgs) -> Result<()> {
             None
         };
 
+        let packed_report = if args.packed_check {
+            ensure!(!prompts.is_empty(), "--packed-check requires --prompts-json");
+            Some(run_packed_check(&mut harness, &prompts)?)
+        } else {
+            None
+        };
+
         Ok(GoldenReport {
             ranks: runtime.resolved.ranks(),
             onboard_layers: runtime.onboard_layers,
@@ -1797,10 +2587,16 @@ fn run(args: &GoldenArgs) -> Result<()> {
             draft_kv: runtime.resolved.kv.draft.label().to_owned(),
             mtp_depth: runtime.resolved.mtp,
             context: runtime.resolved.context,
+            prefill_packing: match runtime.resolved.prefill_packing {
+                PackingMode::Unrestricted => "unrestricted",
+                PackingMode::Exact => "exact",
+            }
+            .to_owned(),
             memory,
             prompts: prompt_results,
             spec_lossless: spec_report,
             cache_exact: cache_report,
+            packed_check: packed_report,
         })
     })?;
 
@@ -2335,6 +3131,30 @@ mod tests {
         assert_ne!(cold.logits[0][3].to_bits(), signed_zero.logits[0][3].to_bits());
         assert!(verify_draft_proposals_bitwise("signed_zero", 3, &cold, &signed_zero).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn compare_logits_reports_exact_match_and_detects_drift() -> Result<()> {
+        let a = vec![-2.0f32, 0.5, 4.25, 1.0];
+        let same = compare_logits(&a, &a)?;
+        assert!(same.top1_match);
+        assert!(same.bitwise_equal);
+        assert!((same.cosine - 1.0).abs() < 1e-12);
+        assert_eq!(same.max_abs, 0.0);
+        assert!(same.kl_nats < 1e-12);
+
+        let b = vec![-2.0f32, 0.5, 4.20, 1.05];
+        let close = compare_logits(&a, &b)?;
+        assert!(close.top1_match);
+        assert!(!close.bitwise_equal);
+        assert!(close.cosine > 0.9999);
+        assert!(close.kl_nats < 1e-3);
+
+        let flipped = vec![5.0f32, 0.5, -1.0, 1.0];
+        let bad = compare_logits(&a, &flipped)?;
+        assert!(!bad.top1_match);
+        assert!(bad.kl_nats > 1.0);
         Ok(())
     }
 }

@@ -9,8 +9,8 @@ use super::{
 };
 use crate::shared::{
     decode_graph::census::LaunchCoverage,
-    prefill_packing::{Limits, MemberOutcome, TableBudget},
-    prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit},
+    prefill_packing::{self, Limits, MemberOutcome, PackingMode, TableBudget},
+    prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit, UnitSegment},
     prefix::{HostCopyEngine, PrefixArgs, Reader},
     probe,
     qwen::{scheduler as common, Encoder},
@@ -56,6 +56,17 @@ pub struct Kept {
     pub kept: Option<usize>,
 }
 
+/// One sequence segment inside a packed prefill unit, referencing its page table slice
+/// staged in `decode_ws.plane("page_table")` before `run_prefill_units`.
+#[derive(Clone, Copy, Debug)]
+pub struct PackedSegmentRef<'p> {
+    pub slot: usize,
+    pub start: usize,
+    pub pages: &'p [u32],
+    pub rows: usize,
+    pub page_table_offset: usize,
+}
+
 pub trait Execution<'a> {
     type Ticket;
     fn library(&self) -> &'a NativeLibrary;
@@ -66,13 +77,21 @@ pub trait Execution<'a> {
     fn verify_bucket_rows(&self, rows: usize) -> usize;
     fn verify_explore_bucket(&self, rows: usize) -> Option<usize>;
     fn coverage(&self) -> Option<Rc<LaunchCoverage>>;
+    fn prepare_packed_tables(&mut self, placements: &[(&Placement, usize)]) -> Result<Vec<usize>>;
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()>;
+    fn begin_packed_unit(
+        &mut self,
+        unit: &Unit,
+        segments: &[PackedSegmentRef<'_>],
+        tokens: &[u32],
+    ) -> Result<()>;
     fn attention(&mut self, block_idx: usize, unit: &Unit) -> Result<()>;
     fn local_ffn(&mut self, block_idx: usize, unit: &Unit) -> Result<()>;
     fn send_experts(&mut self, block_idx: usize, unit: &Unit) -> Result<Self::Ticket>;
     fn land_experts(&mut self, block_idx: usize, unit: &Unit, ticket: Self::Ticket) -> Result<()>;
     fn end_unit(&mut self, unit: &Unit) -> Result<()>;
     fn head(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits>;
+    fn head_retained(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits>;
     fn commit_unit(&mut self, unit: &Unit) -> Result<()>;
     fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits>;
     fn accept(&mut self, kept: &[Kept]) -> Result<()>;
@@ -97,7 +116,7 @@ pub trait Execution<'a> {
 }
 
 /// Per-request native MTP anchor state.
-#[derive(Default)]
+#[derive(Default, Debug, Clone, Copy)]
 pub struct NemoChonkDraft {
     pub anchor: Option<u32>,
 }
@@ -122,6 +141,7 @@ pub struct Shape {
     pub core_mode: CoreNumericsMode,
     pub kv: NemoChonkKvFormats,
     pub mtp: usize,
+    pub packing: PackingMode,
 }
 
 impl Shape {
@@ -136,6 +156,7 @@ impl Shape {
             core_mode: resolved.core_mode,
             kv: resolved.kv,
             mtp: resolved.mtp,
+            packing: resolved.prefill_packing,
         };
         shape.validate()?;
         Ok(shape)
@@ -264,15 +285,188 @@ fn kept_rows(
         .collect()
 }
 
+/// NemoChonk attests no coordinator or MXFP4 expert packed-route cap, so `exact`
+/// takes the shared fail-closed cap of zero rows: the common scheduler forms
+/// singleton groups and each request prefills alone through `prefill_device`,
+/// preserving strict `C1 == C4` bitwise invariance. `unrestricted` keeps the full
+/// admitted multi-wave prefill span (`unit_rows * waves`).
+pub(super) fn exact_packed_cap(mode: PackingMode) -> Option<usize> {
+    mode.unattested_route_cap()
+}
+
+/// Fail-closed validation of packed prefill sequences before submitting GPU work:
+/// distinct GDP slots, valid frontiers & exclusive COW write pages, no write-write or
+/// read-write page aliasing across members (shared read-only prefix pages are allowed!),
+/// and conformity with admitted row/context `limits`.
+pub(super) fn validate_packed_sequences(
+    sequences: &[common::PrefillSeq<'_, Placement, NemoChonkDraft>],
+    pool: &RefPagePool,
+    shape: Shape,
+    limits: &Limits,
+    drafted: bool,
+) -> Result<Vec<prefill_packing::Segment>> {
+    ensure!(
+        !sequences.is_empty()
+            && sequences.len() <= shape.slots
+            && sequences.len() <= shape.decode_rows,
+        "NemoChonk packed submission of {} sequences exceeds admitted slots ({})",
+        sequences.len(),
+        shape.slots
+    );
+    let mut unique_slots = std::collections::BTreeSet::new();
+    let mut reads = std::collections::HashSet::new();
+    let mut writes = std::collections::HashSet::new();
+    let mut chunks = Vec::with_capacity(sequences.len());
+    for s in sequences {
+        let p = &*s.placement;
+        ensure!(
+            p.media_spans.is_empty(),
+            "NemoChonk packed prefill supports text-only sequences"
+        );
+        ensure!(
+            (drafted || !s.neural) && p.len == s.start,
+            "NemoChonk packed submission frontier or neural state invalid"
+        );
+        let end = s
+            .start
+            .checked_add(s.tokens.len())
+            .context("NemoChonk packed frontier overflow")?;
+        ensure!(
+            s.next.is_none() || end < limits.max_context,
+            "NemoChonk packed continuation exceeds max context"
+        );
+        ensure!(
+            p.slot < shape.slots && unique_slots.insert(p.slot),
+            "NemoChonk packed members alias or exceed GDP slot {}",
+            p.slot
+        );
+        validate_append(pool, p, s.tokens.len())?;
+        let first_write = s.start / PAGE_ROWS;
+        reads.extend(p.pages[..first_write].iter().copied());
+        ensure!(
+            p.pages[first_write..end.div_ceil(PAGE_ROWS)]
+                .iter()
+                .all(|id| writes.insert(*id)),
+            "NemoChonk packed DSA writes share a physical page"
+        );
+        chunks.push((s.start, s.tokens.len()));
+    }
+    ensure!(
+        reads.is_disjoint(&writes),
+        "NemoChonk packed DSA writes alias another member's read prefix page"
+    );
+    prefill_packing::plan(&chunks, limits)
+}
+
+/// Slice a validated packed sequence layout into `1..=waves` multi-wave `Unit`s
+/// (each with unique `unit.slot = unit.index` and contiguous `UnitSegment`s),
+/// returning `(units, head_locations)` where each terminal member maps to its
+/// retained `(unit_index, last_row_in_unit)` head coordinate.
+pub(super) fn plan_packed_units(
+    segments: &[prefill_packing::Segment],
+    terminal: &[bool],
+    unit_rows: usize,
+    waves: usize,
+    blocks: usize,
+) -> Result<(Vec<Unit>, Vec<Option<(usize, usize)>>)> {
+    ensure!(
+        !segments.is_empty() && segments.len() == terminal.len(),
+        "NemoChonk packed unit planner segment/terminal mismatch"
+    );
+    let total_rows = segments.last().context("empty packed plan")?.end_row();
+    let max_span = unit_rows
+        .checked_mul(waves)
+        .context("NemoChonk packed span overflow")?;
+    ensure!(
+        total_rows > 0 && total_rows <= max_span,
+        "NemoChonk packed rows {total_rows} exceed admitted span {max_span}"
+    );
+    let ranges = prefill_pipeline::prefill_units(total_rows, unit_rows, waves, PAGE_ROWS)?;
+    ensure!(
+        !ranges.is_empty() && ranges.len() <= waves,
+        "NemoChonk packed units {} exceed admitted waves {waves}",
+        ranges.len()
+    );
+    let mut head_locations = vec![None; segments.len()];
+    let mut units = Vec::with_capacity(ranges.len());
+    for (index, unit_range) in ranges.into_iter().enumerate() {
+        let mut unit_segments = Vec::new();
+        for (seq_idx, seg) in segments.iter().enumerate() {
+            let seg_start = seg.first;
+            let seg_end = seg.end_row();
+            let ov_start = seg_start.max(unit_range.start);
+            let ov_end = seg_end.min(unit_range.end);
+            if ov_start >= ov_end {
+                continue;
+            }
+            let local_offset = ov_start - seg_start;
+            let local_rows = ov_end - ov_start;
+            let tok_start = seg.start + local_offset;
+            let tok_end = tok_start + local_rows;
+            let is_final_piece = ov_end == seg_end;
+            let prompt_end = is_final_piece && terminal[seq_idx];
+            let row_start = ov_start - unit_range.start;
+            let row_end = ov_end - unit_range.start;
+            if prompt_end {
+                ensure!(
+                    head_locations[seq_idx].is_none(),
+                    "duplicate terminal head for packed sequence {seq_idx}"
+                );
+                head_locations[seq_idx] = Some((index, row_end - 1));
+            }
+            unit_segments.push(UnitSegment {
+                sequence: seq_idx,
+                rows: row_start..row_end,
+                tokens: tok_start..tok_end,
+                prompt_end,
+                snapshot: false,
+                head: prompt_end,
+            });
+        }
+        ensure!(
+            !unit_segments.is_empty(),
+            "NemoChonk packed unit {index} has no segments"
+        );
+        units.push(Unit {
+            index,
+            sequence: 0,
+            segments: unit_segments,
+            rows: unit_range,
+            layers: 0..blocks,
+            slot: index,
+            barrier: false,
+        });
+    }
+    for (i, &needs_head) in terminal.iter().enumerate() {
+        ensure!(
+            head_locations[i].is_some() == needs_head,
+            "NemoChonk packed head location mismatch for sequence {i}"
+        );
+    }
+    Ok((units, head_locations))
+}
+
 enum PrefillSink<'s> {
     Last,
     Scoring(probe::ScoringRows<'s>),
+    Packed,
+}
+
+enum HooksInput<'p> {
+    Single {
+        placement: &'p Placement,
+        tokens: &'p [u32],
+    },
+    Packed {
+        placements: &'p [&'p Placement],
+        page_offsets: &'p [usize],
+        tokens: &'p [u32],
+    },
 }
 
 struct Hooks<'a, 'e, 'p, 's, E: Execution<'a>> {
     execution: &'e mut E,
-    placement: &'p Placement,
-    tokens: &'p [u32],
+    input: HooksInput<'p>,
     unit_rows: usize,
     logit_rows: usize,
     head_rows: usize,
@@ -287,8 +481,34 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
         self.execution.route(layer)
     }
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
-        self.execution
-            .begin_prefill_unit(unit, self.placement, &self.tokens[unit.rows.clone()])
+        match &self.input {
+            HooksInput::Single { placement, tokens } => {
+                self.execution
+                    .begin_prefill_unit(unit, placement, &tokens[unit.rows.clone()])
+            }
+            HooksInput::Packed {
+                placements,
+                page_offsets,
+                tokens,
+            } => {
+                let segs: Vec<PackedSegmentRef<'_>> = unit
+                    .segments
+                    .iter()
+                    .map(|seg| {
+                        let p = placements[seg.sequence];
+                        PackedSegmentRef {
+                            slot: p.slot,
+                            start: seg.tokens.start,
+                            pages: &p.pages,
+                            rows: seg.rows.len(),
+                            page_table_offset: page_offsets[seg.sequence],
+                        }
+                    })
+                    .collect();
+                self.execution
+                    .begin_packed_unit(unit, &segs, &tokens[unit.rows.clone()])
+            }
+        }
     }
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
         self.execution.attention(layer, unit)
@@ -304,18 +524,25 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
     }
     fn end_unit(&mut self, unit: &Unit) -> Result<()> {
         self.execution.end_unit(unit)?;
+        let (placement, tokens) = match &self.input {
+            HooksInput::Single { placement, tokens } => (*placement, *tokens),
+            // Packed units retain all slots (`units.len() <= waves`) and run per-unit MTP
+            // catch-up + terminal heads right after `run_prefill_units`, avoiding host syncs
+            // while Spark waves are in flight.
+            HooksInput::Packed { .. } => return Ok(()),
+        };
         if self.execution.drafter() > 0 {
             self.execution.mtp_update(
                 Source::Prefill,
                 &[Catchup {
-                    slot: self.placement.slot,
-                    start: self.placement.len + unit.rows.start,
-                    tokens: self.tokens[unit.rows.clone()].to_vec(),
+                    slot: placement.slot,
+                    start: placement.len + unit.rows.start,
+                    tokens: tokens[unit.rows.clone()].to_vec(),
                     first: unit.slot * self.unit_rows,
                 }],
             )?;
         }
-        let first = (self.tokens.len() - self.logit_rows).max(unit.rows.start);
+        let first = (tokens.len() - self.logit_rows).max(unit.rows.start);
         let end = unit.rows.end;
         if first >= end {
             return Ok(());
@@ -329,7 +556,7 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
                     ensure!(logits.rows == tail - at, "NemoChonk scored head extent differs");
                     scoring.record(
                         self.library,
-                        at - (self.tokens.len() - self.logit_rows),
+                        at - (tokens.len() - self.logit_rows),
                         &logits,
                     )?;
                 }
@@ -341,6 +568,7 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
                 );
                 self.logits = Some(self.execution.head(unit, local(first)..local(end))?);
             }
+            PrefillSink::Packed => unreachable!("singleton input never uses Packed sink"),
         }
         Ok(())
     }
@@ -385,6 +613,10 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         for (gdp, dsa) in owners.gdp.iter().zip(&owners.dsa) {
             shape.check_rank(gdp.layout(), dsa.layout())?;
         }
+        prefill_packing::log_mode(
+            shape.packing,
+            exact_packed_cap(shape.packing).unwrap_or(shape.unit_rows * shape.waves),
+        );
         Ok(Self {
             cfg,
             owners,
@@ -469,8 +701,10 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         let logits = self.submit(|execution| {
             let mut hooks = Hooks {
                 execution,
-                placement: p,
-                tokens,
+                input: HooksInput::Single {
+                    placement: p,
+                    tokens,
+                },
                 unit_rows: self.shape.unit_rows,
                 logit_rows,
                 head_rows: self.shape.decode_rows,
@@ -736,21 +970,125 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     }
 
     fn packed_limits(&self) -> Option<Limits> {
-        None
+        if self.shape.slots < 2 {
+            return None;
+        }
+        let span = self.shape.unit_rows * self.shape.waves;
+        Some(Limits {
+            rows: span,
+            chunk_rows: span,
+            max_context: self.shape.context,
+            taps: None,
+        })
+    }
+    fn coordinator_packed_cap(&self) -> Result<Option<usize>> {
+        Ok(exact_packed_cap(self.shape.packing))
     }
     fn packed_table_budget(&self) -> Option<TableBudget> {
-        None
+        self.packed_limits()?;
+        Some(TableBudget([
+            self.shape.decode_rows * self.shape.context.div_ceil(PAGE_ROWS),
+            0,
+        ]))
     }
-    fn packed_table_entries(&self, _: &Placement) -> [usize; 2] {
-        [0, 0]
+    fn packed_table_entries(&self, p: &Placement) -> [usize; 2] {
+        [p.pages.len().min(self.shape.context.div_ceil(PAGE_ROWS)), 0]
     }
     fn prefill_packed(
         &self,
-        _: &mut [common::PrefillSeq<'_, Placement, NemoChonkDraft>],
-        _: &RefPagePool,
-        _: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
+        sequences: &mut [common::PrefillSeq<'_, Placement, NemoChonkDraft>],
+        pool: &RefPagePool,
+        on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
     ) -> Result<Vec<Result<()>>> {
-        bail!("NemoChonk executes single-sequence prefill units")
+        // Capped limits: under `PREFILL_PACKING=exact`, `rows == 0` refuses every pack fail-closed.
+        let limits = self
+            .checked_packed_limits()?
+            .context("NemoChonk packed prefill is not admitted")?;
+        let budget = self
+            .packed_table_budget()
+            .context("NemoChonk packed tables are not admitted")?;
+        ensure!(
+            budget.fits(sequences.iter().map(|s| self.packed_table_entries(s.placement))),
+            "NemoChonk packed member count exceeds admitted table budget"
+        );
+        let drafter = self.execution.borrow().drafter();
+        let segments = validate_packed_sequences(sequences, pool, self.shape, &limits, drafter > 0)?;
+        let terminal: Vec<bool> = sequences.iter().map(|s| s.next.is_none()).collect();
+        let (units, head_locations) = plan_packed_units(
+            &segments,
+            &terminal,
+            self.shape.unit_rows,
+            self.shape.waves,
+            self.cfg.blocks.len(),
+        )?;
+        let total_rows = segments.last().context("empty packed plan")?.end_row();
+        let mut tokens = Vec::with_capacity(total_rows);
+        for s in sequences.iter() {
+            tokens.extend_from_slice(s.tokens);
+        }
+        let placements: Vec<&Placement> = sequences.iter().map(|s| &*s.placement).collect();
+        let placements_with_ends: Vec<(&Placement, usize)> = sequences
+            .iter()
+            .map(|s| (&*s.placement, s.start + s.tokens.len()))
+            .collect();
+
+        let outcomes = self.submit(|execution| {
+            let page_offsets = execution.prepare_packed_tables(&placements_with_ends)?;
+            let mut hooks = Hooks {
+                execution,
+                input: HooksInput::Packed {
+                    placements: &placements,
+                    page_offsets: &page_offsets,
+                    tokens: &tokens,
+                },
+                unit_rows: self.shape.unit_rows,
+                logit_rows: 0,
+                head_rows: self.shape.decode_rows,
+                sink: PrefillSink::Packed,
+                logits: None,
+                library: self.library,
+            };
+            prefill_pipeline::run_prefill_units(&mut hooks, &units, self.shape.waves)?;
+            drop(hooks);
+            if execution.drafter() > 0 {
+                // Run MTP catch-up per unit in ascending unit order: each unit has distinct
+                // member slots and any sequence straddling unit k -> k+1 advances cleanly in order.
+                for unit in &units {
+                    let catchups: Vec<Catchup> = unit
+                        .segments
+                        .iter()
+                        .map(|seg| Catchup {
+                            slot: placements[seg.sequence].slot,
+                            start: seg.tokens.start,
+                            tokens: tokens[unit.rows.start + seg.rows.start
+                                ..unit.rows.start + seg.rows.end]
+                                .to_vec(),
+                            first: unit.slot * self.shape.unit_rows + seg.rows.start,
+                        })
+                        .collect();
+                    execution.mtp_update(Source::Prefill, &catchups)?;
+                }
+            }
+            let outcomes = prefill_packing::finish_members_selected(
+                sequences.len(),
+                |i| head_locations[i].is_some(),
+                |i| {
+                    let (unit_idx, row) = head_locations[i]
+                        .with_context(|| format!("missing packed head location for member {i}"))?;
+                    execution.head_retained(&units[unit_idx], row..row + 1)
+                },
+                on_logits,
+            )?;
+            execution.complete()?;
+            Ok(outcomes)
+        })?;
+        for s in sequences.iter_mut() {
+            s.placement.len += s.tokens.len();
+            if s.neural {
+                s.draft.anchor = s.next;
+            }
+        }
+        Ok(outcomes)
     }
 
     fn streamed_prefill_scoring(&self) -> bool {
@@ -947,4 +1285,710 @@ pub fn schedule<'a, E: Execution<'a>>(
         None,
         initialized,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::speculation::nextn::{host as nextn_host, NextnPages};
+    use common::Backend;
+    use cuteafd_loader_nemochonk::families::nemochonk::config::CoreNumericsMode;
+    use std::ptr::null_mut;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Call {
+        PrepareTables(Vec<(usize, usize)>),
+        BeginSingle { unit: usize, slot: usize, rows: Range<usize> },
+        BeginPacked { unit: usize, slot: usize, segs: Vec<(usize, usize, usize, usize)> },
+        Attention(usize, usize),
+        Local(usize, usize),
+        Send(usize, usize),
+        Land(usize, usize),
+        End(usize),
+        Head(usize, Range<usize>),
+        HeadRetained(usize, Range<usize>),
+        Commit(usize),
+        MtpUpdate(Source, Vec<(usize, usize, usize, usize)>),
+        Complete,
+    }
+
+    struct HostMtp {
+        pages: NextnPages,
+        model: nextn_host::Model,
+    }
+
+    struct Recorder<'a> {
+        library: &'a NativeLibrary,
+        spark_from: usize,
+        unit_rows: usize,
+        calls: Vec<Call>,
+        mtp: Option<HostMtp>,
+        /// Captured `(slot, position)` rows in `capture[slot * unit_rows + local_row]`.
+        capture: Vec<Option<(usize, usize)>>,
+        /// Retained `(slot, position)` rows per unit slot (`units[slot].x`).
+        unit_x: Vec<Vec<(usize, usize)>>,
+        fail_on_attention: Option<(usize, usize)>,
+    }
+
+    fn dummy_logits(rows: usize) -> DeviceLogits {
+        DeviceLogits {
+            ptr: null_mut(),
+            rows,
+            vocab: 128,
+            stride: 128,
+            stream: null_mut(),
+            greedy: None,
+        }
+    }
+
+    impl<'a> Execution<'a> for Recorder<'a> {
+        type Ticket = (usize, usize);
+        fn library(&self) -> &'a NativeLibrary {
+            self.library
+        }
+        fn require_live(&self) -> Result<()> {
+            Ok(())
+        }
+        fn shutdown(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn selector_ready(&mut self, _: &mut TokenSelector<'a>) -> Result<()> {
+            Ok(())
+        }
+        fn route(&self, block_idx: usize) -> FfnRoute {
+            if block_idx >= self.spark_from {
+                FfnRoute::Spark
+            } else {
+                FfnRoute::Local
+            }
+        }
+        fn verify_bucket_rows(&self, rows: usize) -> usize {
+            rows
+        }
+        fn verify_explore_bucket(&self, _: usize) -> Option<usize> {
+            None
+        }
+        fn coverage(&self) -> Option<Rc<LaunchCoverage>> {
+            None
+        }
+        fn prepare_packed_tables(&mut self, placements: &[(&Placement, usize)]) -> Result<Vec<usize>> {
+            self.calls.push(Call::PrepareTables(
+                placements.iter().map(|(p, end)| (p.slot, *end)).collect(),
+            ));
+            let mut offsets = Vec::with_capacity(placements.len());
+            let mut off = 0usize;
+            for &(_, end) in placements {
+                offsets.push(off);
+                off += end.div_ceil(PAGE_ROWS);
+            }
+            Ok(offsets)
+        }
+        fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
+            self.calls.push(Call::BeginSingle {
+                unit: unit.index,
+                slot: unit.slot,
+                rows: unit.rows.clone(),
+            });
+            let rows: Vec<(usize, usize)> = (0..tokens.len())
+                .map(|j| (p.slot, p.len + unit.rows.start + j))
+                .collect();
+            if self.unit_x.len() <= unit.slot {
+                self.unit_x.resize_with(unit.slot + 1, Vec::new);
+            }
+            self.unit_x[unit.slot] = rows;
+            Ok(())
+        }
+        fn begin_packed_unit(
+            &mut self,
+            unit: &Unit,
+            segments: &[PackedSegmentRef<'_>],
+            _tokens: &[u32],
+        ) -> Result<()> {
+            self.calls.push(Call::BeginPacked {
+                unit: unit.index,
+                slot: unit.slot,
+                segs: segments
+                    .iter()
+                    .map(|s| (s.slot, s.start, s.rows, s.page_table_offset))
+                    .collect(),
+            });
+            let mut rows = Vec::new();
+            for s in segments {
+                for j in 0..s.rows {
+                    rows.push((s.slot, s.start + j));
+                }
+            }
+            if self.unit_x.len() <= unit.slot {
+                self.unit_x.resize_with(unit.slot + 1, Vec::new);
+            }
+            self.unit_x[unit.slot] = rows;
+            Ok(())
+        }
+        fn attention(&mut self, block_idx: usize, unit: &Unit) -> Result<()> {
+            if self.fail_on_attention == Some((block_idx, unit.index)) {
+                bail!("injected attention error at block {block_idx} unit {}", unit.index);
+            }
+            self.calls.push(Call::Attention(block_idx, unit.index));
+            Ok(())
+        }
+        fn local_ffn(&mut self, block_idx: usize, unit: &Unit) -> Result<()> {
+            self.calls.push(Call::Local(block_idx, unit.index));
+            Ok(())
+        }
+        fn send_experts(&mut self, block_idx: usize, unit: &Unit) -> Result<(usize, usize)> {
+            let _ = unit.reply_origins()?;
+            self.calls.push(Call::Send(block_idx, unit.index));
+            Ok((block_idx, unit.index))
+        }
+        fn land_experts(
+            &mut self,
+            block_idx: usize,
+            unit: &Unit,
+            ticket: (usize, usize),
+        ) -> Result<()> {
+            ensure!(ticket == (block_idx, unit.index), "ticket mismatch");
+            self.calls.push(Call::Land(block_idx, unit.index));
+            Ok(())
+        }
+        fn end_unit(&mut self, unit: &Unit) -> Result<()> {
+            self.calls.push(Call::End(unit.index));
+            let base = unit.slot * self.unit_rows;
+            if self.capture.len() < base + self.unit_rows {
+                self.capture.resize(base + self.unit_rows, None);
+            }
+            for (j, &item) in self.unit_x[unit.slot].iter().enumerate() {
+                self.capture[base + j] = Some(item);
+            }
+            Ok(())
+        }
+        fn head(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits> {
+            self.calls.push(Call::Head(unit.index, rows.clone()));
+            Ok(dummy_logits(rows.len()))
+        }
+        fn head_retained(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits> {
+            self.calls.push(Call::HeadRetained(unit.index, rows.clone()));
+            ensure!(
+                rows.end <= self.unit_x[unit.slot].len(),
+                "head_retained out of bounds"
+            );
+            Ok(dummy_logits(rows.len()))
+        }
+        fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
+            self.calls.push(Call::Commit(unit.index));
+            Ok(())
+        }
+        fn verify(&mut self, _: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
+            Ok(dummy_logits(step.rows))
+        }
+        fn accept(&mut self, _: &[Kept]) -> Result<()> {
+            Ok(())
+        }
+        fn cancel(&mut self, _: &Placement) -> Result<()> {
+            Ok(())
+        }
+        fn complete(&mut self) -> Result<()> {
+            self.calls.push(Call::Complete);
+            Ok(())
+        }
+        fn drafter(&self) -> usize {
+            if self.mtp.is_some() {
+                super::super::mtp::DRAFTS
+            } else {
+                0
+            }
+        }
+        fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
+            self.calls.push(Call::MtpUpdate(
+                source,
+                catchups
+                    .iter()
+                    .map(|c| (c.slot, c.start, c.tokens.len(), c.first))
+                    .collect(),
+            ));
+            let HostMtp { pages, model } = self.mtp.as_mut().context("no drafter")?;
+            for c in catchups {
+                if c.start == 0 {
+                    pages.reset(c.slot)?;
+                }
+                for offset in (0..c.tokens.len()).step_by(pages.step_rows()) {
+                    let end = (offset + pages.step_rows()).min(c.tokens.len());
+                    let hidden = |n: usize| -> Result<nextn_host::Source> {
+                        let (slot, pos) = self
+                            .capture
+                            .get(c.first + offset + n)
+                            .copied()
+                            .flatten()
+                            .context("MTP catch-up row outside capture plane")?;
+                        ensure!(
+                            slot == c.slot,
+                            "MTP catch-up for slot {} read slot {slot} at {}",
+                            c.slot,
+                            c.first + offset + n
+                        );
+                        Ok(nextn_host::Source::Target(pos))
+                    };
+                    model.update_from(
+                        pages,
+                        c.slot,
+                        c.start + offset,
+                        &c.tokens[offset..end],
+                        hidden,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        fn mtp_draft(
+            &mut self,
+            proposals: &[Propose],
+            _: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>,
+        ) -> Result<Vec<Vec<u32>>> {
+            let HostMtp { pages, model } = self.mtp.as_mut().context("no drafter")?;
+            proposals
+                .iter()
+                .map(|p| {
+                    if p.depth == 0 {
+                        Ok(vec![])
+                    } else {
+                        model.draft(pages, p.slot, p.frontier, p.anchor, p.depth)
+                    }
+                })
+                .collect()
+        }
+        fn mtp_discard(&mut self, slot: usize) -> Result<()> {
+            if let Some(HostMtp { pages, .. }) = self.mtp.as_mut() {
+                pages.discard(slot)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn test_shape(unit_rows: usize, waves: usize, packing: PackingMode, mtp: usize) -> Shape {
+        Shape {
+            unit_rows,
+            waves,
+            context: 8192,
+            slots: 16,
+            decode_rows: 64,
+            host_prefix_bytes: 0,
+            mtp,
+            kv: NemoChonkKvFormats::default(),
+            core_mode: CoreNumericsMode::Bf16,
+            packing,
+        }
+    }
+
+    fn with_adapter(
+        shape: Shape,
+        blocks: usize,
+        spark_from: usize,
+        test: impl for<'r, 'a> FnOnce(&Adapter<'r, 'a, Recorder<'a>>) -> Result<()>,
+    ) -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let mut cfg = super::super::options::tests::nano_config();
+        cfg.blocks.truncate(blocks);
+        shape.validate()?;
+        let mtp = (shape.mtp > 0)
+            .then(|| -> Result<HostMtp> {
+                Ok(HostMtp {
+                    pages: NextnPages::new(
+                        256 * PAGE_ROWS,
+                        shape.slots,
+                        shape.context,
+                        1,
+                        super::super::mtp::DRAFTS,
+                        shape.decode_rows,
+                    )?,
+                    model: Default::default(),
+                })
+            })
+            .transpose()?;
+        let adapter = Adapter {
+            cfg: &cfg,
+            owners: Owners {
+                gdp: vec![],
+                dsa: vec![],
+                readers: vec![],
+                mtp: None,
+            },
+            execution: RefCell::new(Recorder {
+                library: &library,
+                spark_from,
+                unit_rows: shape.unit_rows,
+                calls: vec![],
+                mtp,
+                capture: vec![],
+                unit_x: vec![],
+                fail_on_attention: None,
+            }),
+            library: &library,
+            shape,
+            profile: RefCell::new([0.; 2]),
+        };
+        test(&adapter)
+    }
+
+    fn alloc_placement(pool: &mut RefPagePool, slot: usize, pages: usize) -> Result<Placement> {
+        Ok(Placement {
+            slot,
+            pages: pool.alloc(pages)?,
+            len: 0,
+            media_spans: vec![],
+        })
+    }
+
+    #[test]
+    fn exact_mode_caps_packed_limits_to_zero_and_refuses_prefill_packed() -> Result<()> {
+        let shape = test_shape(256, 3, PackingMode::Exact, 0);
+        with_adapter(shape, 4, 2, |adapter| {
+            let limits = adapter.checked_packed_limits()?.unwrap();
+            assert_eq!(limits.rows, 0);
+            assert_eq!(adapter.coordinator_packed_cap()?, Some(0));
+
+            let mut pool = RefPagePool::new(64, PAGE_ROWS);
+            let mut p0 = alloc_placement(&mut pool, 0, 2)?;
+            let mut p1 = alloc_placement(&mut pool, 1, 2)?;
+            let (mut d0, mut d1) = (NemoChonkDraft::default(), NemoChonkDraft::default());
+            let (t0, t1) = (vec![1u32; 10], vec![2u32; 12]);
+            let mut seqs = [
+                common::PrefillSeq {
+                    placement: &mut p0,
+                    tokens: &t0,
+                    start: 0,
+                    next: None,
+                    draft: &mut d0,
+                    neural: false,
+                },
+                common::PrefillSeq {
+                    placement: &mut p1,
+                    tokens: &t1,
+                    start: 0,
+                    next: None,
+                    draft: &mut d1,
+                    neural: false,
+                },
+            ];
+            assert!(
+                adapter
+                    .prefill_packed(&mut seqs, &pool, &mut |_, _| Ok(Ok(())))
+                    .is_err(),
+                "PREFILL_PACKING=exact must refuse prefill_packed fail-closed"
+            );
+            assert_eq!((p0.len, p1.len), (0, 0));
+
+            // Singleton multi-wave prefill still runs cleanly under PREFILL_PACKING=exact!
+            let big_tokens = vec![7u32; 600];
+            let mut p_big = alloc_placement(&mut pool, 2, 12)?;
+            assert!(adapter.prefill_last(&mut p_big, &big_tokens, &pool)?.is_some());
+            assert_eq!(p_big.len, 600);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn plan_packed_units_splits_straddling_sequences_with_valid_causal_schedule() -> Result<()> {
+        // 3 sequences packed across unit_rows=256, waves=3 (total 640 rows -> 3 units: 256, 256, 128).
+        // Seq 0 (0..100, terminal) sits inside Unit 0.
+        // Seq 1 (100..520, non-terminal) straddles Unit 0 -> Unit 1 -> Unit 2!
+        // Seq 2 (520..640, terminal) sits inside Unit 2.
+        let limits = Limits {
+            rows: 768,
+            chunk_rows: 768,
+            max_context: 8192,
+            taps: None,
+        };
+        let segments = prefill_packing::plan(&[(0, 100), (64, 420), (0, 120)], &limits)?;
+        let (units, heads) = plan_packed_units(&segments, &[true, false, true], 256, 3, 6)?;
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[0].rows, 0..256);
+        assert_eq!(units[1].rows, 256..512);
+        assert_eq!(units[2].rows, 512..640);
+        // Unit 0 has seq 0 (0..100) and seq 1 first part (100..256 -> tokens 64..220).
+        assert_eq!(units[0].segments.len(), 2);
+        assert_eq!(units[0].segments[0].sequence, 0);
+        assert_eq!(units[0].segments[0].rows, 0..100);
+        assert_eq!(units[0].segments[0].tokens, 0..100);
+        assert_eq!(units[0].segments[1].sequence, 1);
+        assert_eq!(units[0].segments[1].rows, 100..256);
+        assert_eq!(units[0].segments[1].tokens, 64..220);
+        // Unit 1 has seq 1 middle part (0..256 -> tokens 220..476).
+        assert_eq!(units[1].segments.len(), 1);
+        assert_eq!(units[1].segments[0].sequence, 1);
+        assert_eq!(units[1].segments[0].tokens, 220..476);
+        // Unit 2 has seq 1 tail (0..8 -> tokens 476..484) and seq 2 (8..128 -> tokens 0..120).
+        assert_eq!(units[2].segments.len(), 2);
+        assert_eq!(units[2].segments[0].sequence, 1);
+        assert_eq!(units[2].segments[0].rows, 0..8);
+        assert_eq!(units[2].segments[0].tokens, 476..484);
+        assert_eq!(units[2].segments[1].sequence, 2);
+        assert_eq!(units[2].segments[1].rows, 8..128);
+        assert_eq!(units[2].segments[1].tokens, 0..120);
+
+        // Head locations: seq 0 at (unit 0, row 99), seq 1 None (intermediate), seq 2 at (unit 2, row 127).
+        assert_eq!(heads, vec![Some((0, 99)), None, Some((2, 127))]);
+
+        // Verify shared prefill_schedule builds a valid causal schedule with Spark reply origins!
+        let routes = vec![
+            FfnRoute::Local,
+            FfnRoute::Local,
+            FfnRoute::Spark,
+            FfnRoute::Spark,
+            FfnRoute::Spark,
+            FfnRoute::Local,
+        ];
+        let schedule = prefill_pipeline::prefill_schedule(&routes, &units, 3)?;
+        assert!(!schedule.is_empty());
+        for u in &units {
+            assert_eq!(u.reply_origins()?.is_some(), u.segments.len() > 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_multi_wave_matches_singleton_mtp_and_isolates_shared_prefix_pages() -> Result<()> {
+        let shape = test_shape(128, 3, PackingMode::Unrestricted, super::super::mtp::DRAFTS);
+        with_adapter(shape, 4, 2, |adapter| {
+            let mut pool = RefPagePool::new(128, PAGE_ROWS);
+
+            // Reference: run each sequence via singleton prefill and record MTP draft chains.
+            let tok0: Vec<u32> = (10..210).collect(); // 200 tokens starting at pos 64 (straddles unit 0 -> 1!)
+            let tok1: Vec<u32> = (500..550).collect(); // 50 tokens starting at pos 0 (cold)
+            let tok2: Vec<u32> = (800..870).collect(); // 70 tokens starting at pos 64 (shared prefix + straddles unit 1 -> 2!)
+
+            let prefix_toks: Vec<u32> = (1..=64).collect();
+            let mut singleton_drafts = Vec::new();
+            for (idx, (start, suffix)) in [(64usize, &tok0), (0, &tok1), (64, &tok2)].iter().enumerate() {
+                let mut p = alloc_placement(&mut pool, 8 + idx, 5)?;
+                if *start > 0 {
+                    // Populate slot MTP frontier to 64 via singleton prefill of prefix_toks.
+                    let _ = adapter.prefill_last(&mut p, &prefix_toks, &pool)?;
+                }
+                let _ = adapter.prefill_last(&mut p, suffix, &pool)?;
+                let drafts = adapter.propose_raw(
+                    &[Propose {
+                        slot: p.slot,
+                        frontier: p.len,
+                        anchor: 42 + idx as u32,
+                        depth: super::super::mtp::DRAFTS,
+                    }],
+                    &mut |_, _| Ok(vec![]),
+                )?;
+                singleton_drafts.push(drafts[0].clone());
+            }
+
+            // Now run all 3 packed together across 3 waves (200 + 50 + 70 = 320 rows -> 3 units: 128, 128, 64)!
+            // Seq 0 is intermediate (`next = Some(999)`), seq 1 and seq 2 are terminal (`next = None`).
+            // Both seq 0 and seq 2 share ONE read-only prefix page (refcount == 2) at logical index 0!
+            let shared_prefix_page = pool.alloc(1)?[0];
+            let mut p0_pages = vec![shared_prefix_page];
+            p0_pages.extend(pool.alloc(4)?);
+            let mut p0 = Placement {
+                slot: 0,
+                pages: p0_pages,
+                len: 0,
+                media_spans: vec![],
+            };
+            // Populate seq 0's prefix (page 0 exclusively owned while writing, refcount == 1).
+            let _ = adapter.prefill_last(&mut p0, &prefix_toks, &pool)?;
+
+            let mut p1 = alloc_placement(&mut pool, 1, 4)?;
+
+            // Populate seq 2's MTP state to frontier 64, then bind page 0 to `shared_prefix_page`
+            // (refcount == 2), modeling `PrefixCache::admit` sharing the immutable prefix page!
+            let mut p2 = alloc_placement(&mut pool, 2, 5)?;
+            let _ = adapter.prefill_last(&mut p2, &prefix_toks, &pool)?;
+            pool.release(&[p2.pages[0]]);
+            pool.share(&[shared_prefix_page]);
+            p2.pages[0] = shared_prefix_page;
+
+            adapter.execution.borrow_mut().calls.clear();
+            let (mut d0, mut d1, mut d2) = (
+                NemoChonkDraft::default(),
+                NemoChonkDraft::default(),
+                NemoChonkDraft::default(),
+            );
+            let mut seqs = [
+                common::PrefillSeq {
+                    placement: &mut p0,
+                    tokens: &tok0,
+                    start: 64,
+                    next: Some(999),
+                    draft: &mut d0,
+                    neural: true,
+                },
+                common::PrefillSeq {
+                    placement: &mut p1,
+                    tokens: &tok1,
+                    start: 0,
+                    next: None,
+                    draft: &mut d1,
+                    neural: true,
+                },
+                common::PrefillSeq {
+                    placement: &mut p2,
+                    tokens: &tok2,
+                    start: 64,
+                    next: None,
+                    draft: &mut d2,
+                    neural: true,
+                },
+            ];
+            let mut head_seen = Vec::new();
+            let outcomes = adapter.prefill_packed(&mut seqs, &pool, &mut |i, logits| {
+                assert_eq!(logits.rows, 1);
+                head_seen.push(i);
+                if i == 1 {
+                    // Inject a member-local error on member 1 — member 2 must still finish!
+                    Ok(Err(anyhow::anyhow!("member 1 grammar mismatch")))
+                } else {
+                    Ok(Ok(()))
+                }
+            })?;
+            assert_eq!(outcomes.len(), 3);
+            assert!(outcomes[0].is_ok());
+            assert!(outcomes[1].is_err());
+            assert!(outcomes[2].is_ok());
+            // Member 0 was intermediate (`next = Some(999)`), so head ran only for members 1 and 2!
+            assert_eq!(head_seen, vec![1, 2]);
+            assert_eq!((p0.len, p1.len, p2.len), (264, 50, 134));
+            assert_eq!((d0.anchor, d1.anchor, d2.anchor), (Some(999), None, None));
+
+            // Verify multi-wave execution happened (3 BeginPacked + Spark Send/Land + 3 per-unit MtpUpdate + 2 HeadRetained).
+            let calls = std::mem::take(&mut adapter.execution.borrow_mut().calls);
+            assert_eq!(
+                calls.iter().filter(|c| matches!(c, Call::BeginPacked { .. })).count(),
+                3
+            );
+            assert!(calls.iter().any(|c| matches!(c, Call::Send(2, _))));
+            assert!(calls.iter().any(|c| matches!(c, Call::Land(2, _))));
+            assert_eq!(
+                calls.iter().filter(|c| matches!(c, Call::MtpUpdate(Source::Prefill, _))).count(),
+                3
+            );
+            assert_eq!(
+                calls.iter().filter(|c| matches!(c, Call::HeadRetained(_, _))).count(),
+                2
+            );
+
+            // Prove packed MTP catch-up state matches singleton MTP draft chains BIT-FOR-BIT!
+            for (idx, p) in [&p0, &p1, &p2].iter().enumerate() {
+                let packed_draft = adapter.propose_raw(
+                    &[Propose {
+                        slot: p.slot,
+                        frontier: p.len,
+                        anchor: 42 + idx as u32,
+                        depth: super::super::mtp::DRAFTS,
+                    }],
+                    &mut |_, _| Ok(vec![]),
+                )?;
+                assert_eq!(
+                    packed_draft[0], singleton_drafts[idx],
+                    "packed MTP draft chain diverged from singleton for member {idx}"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn validate_packed_sequences_rejects_aliased_write_pages_and_outer_error_leaves_len_unchanged()
+    -> Result<()> {
+        let shape = test_shape(128, 2, PackingMode::Unrestricted, 0);
+        with_adapter(shape, 2, 2, |adapter| {
+            let mut pool = RefPagePool::new(32, PAGE_ROWS);
+            let shared_write = pool.alloc(1)?[0];
+            pool.share(&[shared_write]);
+
+            // 1. Two members sharing a WRITE page (refcount == 2 on written page) -> refused!
+            let mut p0 = Placement {
+                slot: 0,
+                pages: vec![shared_write],
+                len: 0,
+                media_spans: vec![],
+            };
+            let mut p1 = Placement {
+                slot: 1,
+                pages: vec![shared_write],
+                len: 0,
+                media_spans: vec![],
+            };
+            let (mut d0, mut d1) = (NemoChonkDraft::default(), NemoChonkDraft::default());
+            let (t0, t1) = (vec![1u32; 8], vec![2u32; 8]);
+            let mut seqs = [
+                common::PrefillSeq {
+                    placement: &mut p0,
+                    tokens: &t0,
+                    start: 0,
+                    next: None,
+                    draft: &mut d0,
+                    neural: false,
+                },
+                common::PrefillSeq {
+                    placement: &mut p1,
+                    tokens: &t1,
+                    start: 0,
+                    next: None,
+                    draft: &mut d1,
+                    neural: false,
+                },
+            ];
+            assert!(adapter
+                .prefill_packed(&mut seqs, &pool, &mut |_, _| Ok(Ok(())))
+                .is_err());
+
+            // 2. Duplicate GDP slot -> refused!
+            let mut q0 = alloc_placement(&mut pool, 3, 2)?;
+            let mut q1 = alloc_placement(&mut pool, 3, 2)?;
+            let mut seqs_dup = [
+                common::PrefillSeq {
+                    placement: &mut q0,
+                    tokens: &t0,
+                    start: 0,
+                    next: None,
+                    draft: &mut d0,
+                    neural: false,
+                },
+                common::PrefillSeq {
+                    placement: &mut q1,
+                    tokens: &t1,
+                    start: 0,
+                    next: None,
+                    draft: &mut d1,
+                    neural: false,
+                },
+            ];
+            assert!(adapter
+                .prefill_packed(&mut seqs_dup, &pool, &mut |_, _| Ok(Ok(())))
+                .is_err());
+
+            // 3. Outer device error does NOT advance placement.len!
+            let mut r0 = alloc_placement(&mut pool, 4, 2)?;
+            let mut r1 = alloc_placement(&mut pool, 5, 2)?;
+            adapter.execution.borrow_mut().fail_on_attention = Some((1, 0));
+            let mut seqs_fail = [
+                common::PrefillSeq {
+                    placement: &mut r0,
+                    tokens: &t0,
+                    start: 0,
+                    next: None,
+                    draft: &mut d0,
+                    neural: false,
+                },
+                common::PrefillSeq {
+                    placement: &mut r1,
+                    tokens: &t1,
+                    start: 0,
+                    next: None,
+                    draft: &mut d1,
+                    neural: false,
+                },
+            ];
+            assert!(adapter
+                .prefill_packed(&mut seqs_fail, &pool, &mut |_, _| Ok(Ok(())))
+                .is_err());
+            assert_eq!((r0.len, r1.len), (0, 0));
+            Ok(())
+        })
+    }
 }

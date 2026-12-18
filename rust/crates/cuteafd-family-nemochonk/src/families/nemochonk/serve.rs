@@ -136,6 +136,10 @@ fn console_layout(
         "gdp_blocks": cfg.gdp_blocks().len(),
         "dsa_blocks": cfg.dsa_blocks().len(),
         "max_context_tokens": resolved.context,
+        "prefill_packing": match resolved.prefill_packing {
+            crate::shared::prefill_packing::PackingMode::Unrestricted => "unrestricted",
+            crate::shared::prefill_packing::PackingMode::Exact => "exact",
+        },
         "dsa_kv_cache": resolved.kv.dsa.label(),
         "draft_kv_cache": resolved.kv.draft.label(),
     });

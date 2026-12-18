@@ -12,6 +12,7 @@ use crate::shared::{
     latent_moe::{
         run_latent_moe_layer, LatentCoordinator, LatentExpertRoute, LatentNormMode,
     },
+    prefill_pipeline::ReplyOrigins,
     prefix::view,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -50,9 +51,22 @@ pub struct GdpBatch {
     pub speculative: bool,
 }
 
+/// One contiguous sequence segment inside a packed prefill DSA step.
+#[derive(Debug, Clone, Copy)]
+pub struct DsaSegment {
+    /// First row of this segment inside the unit workspace (`0..unit_rows`).
+    pub first: usize,
+    /// Number of rows in this segment (`1..=unit_rows`).
+    pub rows: usize,
+    /// 1D page table slice (`[table_width]` i32) for this segment.
+    pub page_table: Buffer,
+    /// Number of active pages (`end.div_ceil(PAGE_ROWS)`).
+    pub table_width: usize,
+}
+
 /// Per-layer DSA KV + FP8 indexer operands passed into `run_mixer` or MTP DSA.
 #[derive(Debug, Clone, Copy)]
-pub struct DsaBatch {
+pub struct DsaBatch<'s> {
     pub kv_cache: Buffer,
     pub indexer_cache: Option<Buffer>,
     pub pool_pages: usize,
@@ -61,6 +75,37 @@ pub struct DsaBatch {
     pub table_width: usize,
     /// `0` for 1D prefill page table, `table_width` for 2D decode/verify/MTP page table.
     pub table_stride: usize,
+    /// Per-sequence segments for packed prefill units; empty runs a single launch over all `rows`.
+    pub segments: &'s [DsaSegment],
+}
+
+/// Fail-closed validation that packed DSA segments contiguously tile `0..rows`
+/// with valid positive 1D page-table slices.
+pub fn validate_dsa_segments(segments: &[DsaSegment], rows: usize) -> Result<()> {
+    ensure!(!segments.is_empty(), "NemoChonk packed DSA segments must not be empty");
+    let mut cursor = 0usize;
+    for (idx, seg) in segments.iter().enumerate() {
+        ensure!(
+            seg.first == cursor && seg.rows > 0,
+            "NemoChonk packed DSA segment {idx} ({:?}..+{}) does not continue from row {cursor}",
+            seg.first,
+            seg.rows
+        );
+        ensure!(
+            seg.table_width > 0 && seg.page_table.bytes == seg.table_width * 4,
+            "NemoChonk packed DSA segment {idx} page_table bytes {} != {} * 4",
+            seg.page_table.bytes,
+            seg.table_width
+        );
+        cursor = cursor
+            .checked_add(seg.rows)
+            .context("NemoChonk packed DSA segment rows overflow")?;
+    }
+    ensure!(
+        cursor == rows,
+        "NemoChonk packed DSA segments cover {cursor} rows != unit {rows}"
+    );
+    Ok(())
 }
 
 /// Immutable per-step execution context for one coordinator rank.
@@ -374,7 +419,7 @@ pub unsafe fn run_dsa_records_only(
     kv_write: &NemoChonkKvCacheWrite<'_>,
     ws: &Workspace<'_>,
     dsa_w: &DsaWeights,
-    dsa_batch: DsaBatch,
+    dsa_batch: DsaBatch<'_>,
     idx_heads: usize,
     index_norm_eps: f32,
     rows: usize,
@@ -464,7 +509,7 @@ pub unsafe fn run_dsa_attention(
     sparse_mqa: &NemoChonkSparseMqa<'_>,
     ws: &Workspace<'_>,
     dsa_w: &DsaWeights,
-    dsa_batch: DsaBatch,
+    dsa_batch: DsaBatch<'_>,
     block_idx: usize,
     indexer_source_block: usize,
     idx_heads: usize,
@@ -482,11 +527,16 @@ pub unsafe fn run_dsa_attention(
         st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9],
     );
     let slots = ws.rows("dsa.slots", 0, rows, 1, 8)?;
-    let page_table = view(
-        ws.plane("page_table")?,
-        0,
-        dsa_batch.table_batch * dsa_batch.table_width * 4,
-    )?;
+    let page_table = if dsa_batch.segments.is_empty() {
+        Some(view(
+            ws.plane("page_table")?,
+            0,
+            dsa_batch.table_batch * dsa_batch.table_width * 4,
+        )?)
+    } else {
+        validate_dsa_segments(dsa_batch.segments, rows)?;
+        None
+    };
     let request_ids = ws.rows("request_ids", 0, rows, 1, 4)?;
     let seqlens = ws.rows("seqlens", 0, rows, 1, 4)?;
     let topk_indices = ws.rows("topk_indices", 0, rows, topk, 4)?;
@@ -553,49 +603,116 @@ pub unsafe fn run_dsa_attention(
                 slots,
                 stream,
             )?;
-            phase.index_topk.launch(
-                IndexTopKBatch {
-                    rows,
-                    pool_pages: dsa_batch.pool_pages,
-                    table_width: dsa_batch.table_width,
-                    table_stride: dsa_batch.table_stride,
-                    device_sm_count: Some(sm_count),
-                    q_fp8: idx_q_fp8,
-                    weights: idx_w_f32,
-                    index_k_cache: idx_cache,
-                    page_table,
-                    cache_lengths: seqlens,
-                    output_indices: topk_indices,
-                    scratch,
-                },
-                stream,
-            )?;
+            if dsa_batch.segments.is_empty() {
+                phase.index_topk.launch(
+                    IndexTopKBatch {
+                        rows,
+                        pool_pages: dsa_batch.pool_pages,
+                        table_width: dsa_batch.table_width,
+                        table_stride: dsa_batch.table_stride,
+                        device_sm_count: Some(sm_count),
+                        q_fp8: idx_q_fp8,
+                        weights: idx_w_f32,
+                        index_k_cache: idx_cache,
+                        page_table: page_table.expect("singleton page_table"),
+                        cache_lengths: seqlens,
+                        output_indices: topk_indices,
+                        scratch,
+                    },
+                    stream,
+                )?;
+            } else {
+                let idx_q_row_bytes = idx_heads * cfg.dsa.head_dim;
+                let idx_w_row_bytes = idx_heads * 4;
+                for seg in dsa_batch.segments {
+                    let seg_q_fp8 = view(
+                        idx_q_fp8,
+                        seg.first * idx_q_row_bytes,
+                        seg.rows * idx_q_row_bytes,
+                    )?;
+                    let seg_w_f32 = view(
+                        idx_w_f32,
+                        seg.first * idx_w_row_bytes,
+                        seg.rows * idx_w_row_bytes,
+                    )?;
+                    let seg_seqlens = ws.rows("seqlens", seg.first, seg.rows, 1, 4)?;
+                    let seg_topk = ws.rows("topk_indices", seg.first, seg.rows, topk, 4)?;
+                    phase.index_topk.launch(
+                        IndexTopKBatch {
+                            rows: seg.rows,
+                            pool_pages: dsa_batch.pool_pages,
+                            table_width: seg.table_width,
+                            table_stride: 0,
+                            device_sm_count: Some(sm_count),
+                            q_fp8: seg_q_fp8,
+                            weights: seg_w_f32,
+                            index_k_cache: idx_cache,
+                            page_table: seg.page_table,
+                            cache_lengths: seg_seqlens,
+                            output_indices: seg_topk,
+                            scratch,
+                        },
+                        stream,
+                    )?;
+                }
+            }
             if let Some(owner) = next_owner {
                 ws.set_last_indexer_block(owner);
             }
         } else {
             check_dsa_indexer_reuse(ws.last_indexer_block(), block_idx, false, indexer_source_block)?;
         }
-        sparse_mqa.launch(
-            SparseMqaBatch {
-                rows,
-                num_cache_pages: dsa_batch.pool_pages,
-                table_batch: dsa_batch.table_batch,
-                table_width: dsa_batch.table_width,
-                topk_width: topk,
-                sm_scale: NemoChonkSparseMqa::default_sm_scale(),
-                query: q,
-                kv_cache: dsa_batch.kv_cache,
-                block_table: page_table,
-                request_ids,
-                topk_indices: Some(topk_indices),
-                cache_seqlens: seqlens,
-                output: o,
-                lse_out: None,
-                scratch,
-            },
-            stream,
-        )?;
+        if dsa_batch.segments.is_empty() {
+            sparse_mqa.launch(
+                SparseMqaBatch {
+                    rows,
+                    num_cache_pages: dsa_batch.pool_pages,
+                    table_batch: dsa_batch.table_batch,
+                    table_width: dsa_batch.table_width,
+                    topk_width: topk,
+                    sm_scale: NemoChonkSparseMqa::default_sm_scale(),
+                    query: q,
+                    kv_cache: dsa_batch.kv_cache,
+                    block_table: page_table.expect("singleton page_table"),
+                    request_ids,
+                    topk_indices: Some(topk_indices),
+                    cache_seqlens: seqlens,
+                    output: o,
+                    lse_out: None,
+                    scratch,
+                },
+                stream,
+            )?;
+        } else {
+            let q_row_bytes = cfg.n_heads * cfg.head_dim * 2;
+            for seg in dsa_batch.segments {
+                let seg_q = view(q, seg.first * q_row_bytes, seg.rows * q_row_bytes)?;
+                let seg_o = view(o, seg.first * q_row_bytes, seg.rows * q_row_bytes)?;
+                let seg_request_ids = ws.rows("request_ids", seg.first, seg.rows, 1, 4)?;
+                let seg_topk = ws.rows("topk_indices", seg.first, seg.rows, topk, 4)?;
+                let seg_seqlens = ws.rows("seqlens", seg.first, seg.rows, 1, 4)?;
+                sparse_mqa.launch(
+                    SparseMqaBatch {
+                        rows: seg.rows,
+                        num_cache_pages: dsa_batch.pool_pages,
+                        table_batch: 1,
+                        table_width: seg.table_width,
+                        topk_width: topk,
+                        sm_scale: NemoChonkSparseMqa::default_sm_scale(),
+                        query: seg_q,
+                        kv_cache: dsa_batch.kv_cache,
+                        block_table: seg.page_table,
+                        request_ids: seg_request_ids,
+                        topk_indices: Some(seg_topk),
+                        cache_seqlens: seg_seqlens,
+                        output: seg_o,
+                        lse_out: None,
+                        scratch,
+                    },
+                    stream,
+                )?;
+            }
+        }
         project_linear(phase, ws, rows, sm_count, dsa_w.wo, o, SLOT_DSA_O, out, false, stream)?;
     }
     Ok(())
@@ -1079,7 +1196,7 @@ impl<'a> StepCtx<'_, 'a> {
     ///
     /// # Safety
     /// All workspace, weight, and DSA cache operands are live on `self.stream`.
-    pub unsafe fn run_dsa_body(&self, block_idx: usize, b: DsaBatch, out: Buffer) -> Result<()> {
+    pub unsafe fn run_dsa_body(&self, block_idx: usize, b: DsaBatch<'_>, out: Buffer) -> Result<()> {
         let block = self
             .cfg
             .blocks
@@ -1154,7 +1271,7 @@ impl<'a> StepCtx<'_, 'a> {
         &self,
         block_idx: usize,
         gdp: Option<GdpBatch>,
-        dsa: Option<DsaBatch>,
+        dsa: Option<DsaBatch<'_>>,
     ) -> Result<()> {
         let block = self
             .cfg
@@ -1581,6 +1698,7 @@ impl<'a> StepCtx<'_, 'a> {
         &self,
         block_idx: usize,
         slot: usize,
+        origins: Option<ReplyOrigins>,
         experts: &mut RoutedExperts<'a>,
     ) -> Result<SparkWave> {
         let block = self
@@ -1612,6 +1730,7 @@ impl<'a> StepCtx<'_, 'a> {
                 latent_down,
                 (topk_ids, topk_weights),
                 wire_quant,
+                origins,
                 self.stream,
             )
         }
@@ -1728,17 +1847,23 @@ impl<'a> StepCtx<'_, 'a> {
 }
 
 /// Verify that `mode` matches `table_batch`/`table_stride` invariants before DSA launch.
-pub fn validate_dsa_mode(mode: NemoChonkMqaMode, batch: DsaBatch, rows: usize) -> Result<()> {
+pub fn validate_dsa_mode(mode: NemoChonkMqaMode, batch: DsaBatch<'_>, rows: usize) -> Result<()> {
     match mode {
         NemoChonkMqaMode::Prefill => {
-            ensure!(
-                batch.table_batch == 1 && batch.table_stride == 0,
-                "NemoChonk prefill DSA requires 1D page table (table_batch=1, table_stride=0)"
-            );
+            if batch.segments.is_empty() {
+                ensure!(
+                    batch.table_batch == 1 && batch.table_stride == 0 && batch.table_width > 0,
+                    "NemoChonk prefill DSA requires 1D page table (table_batch=1, table_stride=0)"
+                );
+            } else {
+                validate_dsa_segments(batch.segments, rows)?;
+            }
         }
         NemoChonkMqaMode::Decode => {
             ensure!(
-                batch.table_batch == rows && batch.table_stride >= batch.table_width,
+                batch.segments.is_empty()
+                    && batch.table_batch == rows
+                    && batch.table_stride >= batch.table_width,
                 "NemoChonk decode DSA requires per-row 2D page table"
             );
         }
@@ -1765,6 +1890,31 @@ mod tests {
         assert!(check_dsa_indexer_reuse(later, 13, false, 5).is_err());
         // Full DSA block pointing to another block fails closed.
         assert!(check_dsa_indexer_reuse(None, 5, true, 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn packed_dsa_segments_validate_contiguous_coverage_and_table_bytes() -> Result<()> {
+        let buf = |entries: usize| Buffer {
+            ptr: 0x1000 as *mut _,
+            bytes: entries * 4,
+            device_id: 0,
+            flags: 0,
+        };
+        let valid = [
+            DsaSegment { first: 0, rows: 37, page_table: buf(1), table_width: 1 },
+            DsaSegment { first: 37, rows: 2200, page_table: buf(35), table_width: 35 },
+            DsaSegment { first: 2237, rows: 1, page_table: buf(9), table_width: 9 },
+        ];
+        validate_dsa_segments(&valid, 2238)?;
+        assert!(validate_dsa_segments(&[], 10).is_err());
+        assert!(validate_dsa_segments(&valid, 2237).is_err());
+        let mut gap = valid;
+        gap[1].first = 38;
+        assert!(validate_dsa_segments(&gap, 2238).is_err());
+        let mut bad_bytes = valid;
+        bad_bytes[1].page_table.bytes = 34 * 4;
+        assert!(validate_dsa_segments(&bad_bytes, 2238).is_err());
         Ok(())
     }
 }

@@ -15,13 +15,13 @@ use super::{
     experts::{RoutedExperts, SparkWave},
     layers::{
         carve_ffn_stage, init_wide_residual, reduce_f32_to_bf16, upload_rotated_inputs, DsaBatch,
-        GdpBatch, StepCtx,
+        DsaSegment, GdpBatch, StepCtx,
     },
     mtp::{Catchup, MtpPages, NemoChonkMtp, Propose, Source, Target, TargetEmbed},
     options::Resolved,
     prefix::Placement,
     programs::{self, MtpPrograms, PhasePrograms},
-    scheduler::{Execution, Kept, Step, VerifyMode},
+    scheduler::{Execution, Kept, PackedSegmentRef, Step, VerifyMode},
     state::{DsaBank, GdpBank},
     weights::RankWeights,
     workspace::{self, Workspace},
@@ -65,10 +65,52 @@ pub struct Mount<'a> {
     pub stream: Rc<Stream<'a>>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnitSegmentLayout {
+    first: usize,
+    rows: usize,
+    page_table_offset: usize,
+    table_width: usize,
+}
+
+#[derive(Debug, Clone)]
 struct UnitState {
     rows: usize,
     pages: usize,
+    /// Empty for singleton prefill units (uses `ws.plane("page_table")`);
+    /// non-empty for packed prefill units (each segment reads from `decode_ws.plane("page_table")`).
+    segments: Vec<UnitSegmentLayout>,
+}
+
+/// Pack multiple sequences' 1D page tables contiguously into a flat `i32` array,
+/// returning `(packed_entries, per_sequence_entry_offsets)`.
+pub fn encode_packed_page_tables(
+    sequences: &[(&[u32], usize)],
+    max_entries: usize,
+) -> Result<(Vec<i32>, Vec<usize>)> {
+    ensure!(!sequences.is_empty(), "NemoChonk packed page tables without sequences");
+    let mut table = Vec::new();
+    let mut offsets = Vec::with_capacity(sequences.len());
+    for &(pages, end) in sequences {
+        let used = end.div_ceil(PAGE);
+        ensure!(
+            used > 0 && used <= pages.len(),
+            "NemoChonk packed page table end {end} ({used} pages) exceeds {} admitted pages",
+            pages.len()
+        );
+        let offset = table.len();
+        ensure!(
+            offset
+                .checked_add(used)
+                .is_some_and(|total| total <= max_entries),
+            "NemoChonk packed page tables ({offset} + {used}) exceed admitted capacity {max_entries}"
+        );
+        offsets.push(offset);
+        for &p in &pages[..used] {
+            table.push(i32::try_from(p)?);
+        }
+    }
+    Ok((table, offsets))
 }
 
 /// Host step tables encoded and uploaded into `Workspace` before each prefill unit or decode step.
@@ -118,6 +160,49 @@ impl Tables {
         }
         if start == 0 {
             t.fresh.push(slot);
+        }
+        Ok(t)
+    }
+
+    /// Packed multi-sequence prefill unit tables: each segment gets its own contiguous
+    /// `gdp_slots` & `gdp_first` (starting row inside the unit), per-row 64-bit `dsa_slots`,
+    /// zero `request_ids` (each segment runs `sparse_mqa` with `table_batch = 1`), and
+    /// per-row causal `seqlens = pos + 1`. Per-sequence 1D page tables live in
+    /// `decode_ws.plane("page_table")` uploaded once before `run_prefill_units`.
+    pub fn prefill_packed(segments: &[PackedSegmentRef<'_>]) -> Result<Self> {
+        ensure!(!segments.is_empty(), "NemoChonk packed prefill unit without segments");
+        let mut t = Self {
+            table_batch: 1,
+            table_width: 0,
+            table_stride: 0,
+            ..Self::default()
+        };
+        for seg in segments {
+            ensure!(seg.rows > 0, "NemoChonk packed prefill segment without rows");
+            let end = seg
+                .start
+                .checked_add(seg.rows)
+                .context("NemoChonk packed prefill frontier overflow")?;
+            let used = end.div_ceil(PAGE);
+            ensure!(
+                used <= seg.pages.len(),
+                "NemoChonk packed prefill {}..{end} exceeds {} admitted pages",
+                seg.start,
+                seg.pages.len()
+            );
+            let first = i32::try_from(t.gdp_slots.len())?;
+            let slot_i32 = i32::try_from(seg.slot)?;
+            for pos in seg.start..end {
+                t.gdp_slots.push(slot_i32);
+                t.gdp_first.push(first);
+                t.dsa_slots
+                    .push(i64::from(seg.pages[pos / PAGE]) * PAGE as i64 + (pos % PAGE) as i64);
+                t.request_ids.push(0);
+                t.seqlens.push(i32::try_from(pos + 1)?);
+            }
+            if seg.start == 0 {
+                t.fresh.push(seg.slot);
+            }
         }
         Ok(t)
     }
@@ -611,8 +696,10 @@ impl<'a> NemoChonkExecution<'a> {
             let stream = rank.stream.raw;
             rank.stream.device.run(|| {
                 for (plane, data) in tables.encoded() {
-                    // SAFETY: workspace plane ordered on rank's lane stream.
-                    unsafe { ws.upload(lib, plane, &data, stream)? };
+                    if !data.is_empty() {
+                        // SAFETY: workspace plane ordered on rank's lane stream.
+                        unsafe { ws.upload(lib, plane, &data, stream)? };
+                    }
                 }
                 if mxfp8 {
                     unsafe {
@@ -718,7 +805,7 @@ impl<'a> NemoChonkExecution<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dsa_batch(
+    fn dsa_batch<'s>(
         &self,
         rank_idx: usize,
         block_idx: usize,
@@ -726,7 +813,8 @@ impl<'a> NemoChonkExecution<'a> {
         table_batch: usize,
         table_width: usize,
         table_stride: usize,
-    ) -> Result<DsaBatch> {
+        segments: &'s [DsaSegment],
+    ) -> Result<DsaBatch<'s>> {
         let rank = &self.ranks[rank_idx];
         let layer = rank.dsa.layer(block_idx)?;
         Ok(DsaBatch {
@@ -736,7 +824,31 @@ impl<'a> NemoChonkExecution<'a> {
             table_batch,
             table_width,
             table_stride,
+            segments,
         })
+    }
+
+    fn dsa_segments_for_rank(
+        &self,
+        rank_idx: usize,
+        layouts: &[UnitSegmentLayout],
+    ) -> Result<Vec<DsaSegment>> {
+        if layouts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let plane = self.ranks[rank_idx].decode_ws.plane("page_table")?;
+        layouts
+            .iter()
+            .map(|seg| {
+                let page_table = view(plane, seg.page_table_offset * 4, seg.table_width * 4)?;
+                Ok(DsaSegment {
+                    first: seg.first,
+                    rows: seg.rows,
+                    page_table,
+                    table_width: seg.table_width,
+                })
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -750,6 +862,7 @@ impl<'a> NemoChonkExecution<'a> {
         table_batch: usize,
         table_width: usize,
         table_stride: usize,
+        segments: &[UnitSegmentLayout],
         speculative: bool,
     ) -> Result<()> {
         let block = self
@@ -758,6 +871,10 @@ impl<'a> NemoChonkExecution<'a> {
             .get(block_idx)
             .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
         if self.ranks.len() == 1 {
+            let dsa_segs = match block.mixer {
+                BlockMixer::Dsa { .. } => self.dsa_segments_for_rank(0, segments)?,
+                BlockMixer::Gdp => Vec::new(),
+            };
             let (gdp, dsa) = match block.mixer {
                 BlockMixer::Gdp => (
                     Some(self.gdp_batch(0, block_idx, decode, unit_slot, speculative)?),
@@ -772,6 +889,7 @@ impl<'a> NemoChonkExecution<'a> {
                         table_batch,
                         table_width,
                         table_stride,
+                        &dsa_segs,
                     )?),
                 ),
             };
@@ -840,6 +958,7 @@ impl<'a> NemoChonkExecution<'a> {
                 }
                 peer.signal(other, attn)?;
 
+                let dsa_segs = self.dsa_segments_for_rank(owner, segments)?;
                 let dsa = self.dsa_batch(
                     owner,
                     block_idx,
@@ -847,6 +966,7 @@ impl<'a> NemoChonkExecution<'a> {
                     table_batch,
                     table_width,
                     table_stride,
+                    &dsa_segs,
                 )?;
                 let owner_ctx = self.step_ctx(owner, decode, unit_slot, rows);
                 let owner_delta = owner_ctx.ws.rows("delta", 0, rows, d, 2)?;
@@ -1241,12 +1361,11 @@ impl<'a> NemoChonkExecution<'a> {
         }
     }
 
-    fn unit_info(&self, unit: &Unit) -> Result<UnitState> {
+    fn unit_info(&self, unit: &Unit) -> Result<&UnitState> {
         let st = self
             .unit_state
             .get(unit.slot)
-            .copied()
-            .flatten()
+            .and_then(Option::as_ref)
             .with_context(|| {
                 format!("NemoChonk unit {} slot {} was not begun", unit.index, unit.slot)
             })?;
@@ -1256,6 +1375,40 @@ impl<'a> NemoChonkExecution<'a> {
             unit.index
         );
         Ok(st)
+    }
+
+    fn head_in_slot(
+        &mut self,
+        slot: usize,
+        unit_rows: usize,
+        rows: Range<usize>,
+    ) -> Result<DeviceLogits> {
+        let count = rows.len();
+        ensure!(
+            slot < self.ranks[0].units.len()
+                && count > 0
+                && rows.end <= unit_rows
+                && unit_rows <= self.ranks[0].units[slot].rows
+                && count <= self.resolved.decode_rows,
+            "NemoChonk head rows {rows:?} out of bounds (slot={slot}, unit={unit_rows}, decode_rows={})",
+            self.resolved.decode_rows
+        );
+        let head = self.head_rank();
+        let ctx = self.step_ctx(head, false, slot, unit_rows);
+        let x_rows = ctx.ws.rows("x", rows.start, count, self.cfg.dim, 2)?;
+        let out_logits = view(self.logits.buffer, 0, count * self.cfg.vocab_size * 4)?;
+        self.ranks[head]
+            .stream
+            .device
+            .run(|| unsafe { ctx.lm_head(count, x_rows, out_logits) })?;
+        Ok(DeviceLogits {
+            ptr: out_logits.ptr,
+            rows: count,
+            vocab: self.cfg.vocab_size,
+            stride: self.cfg.vocab_size,
+            stream: self.ranks[head].stream.raw,
+            greedy: None,
+        })
     }
 
     fn target(&self) -> Result<Target<'_, 'a>> {
@@ -1289,7 +1442,7 @@ impl<'a> NemoChonkExecution<'a> {
         let head = self.head_rank();
 
         for block_idx in 0..self.cfg.blocks.len() {
-            self.run_mixer_all(block_idx, false, 0, 0, rows, 1, tables.table_width, 0, false)?;
+            self.run_mixer_all(block_idx, false, 0, 0, rows, 1, tables.table_width, 0, &[], false)?;
             self.run_ffn_all(block_idx, false, 0, 0, rows, ExpertV2SourceKind::Prefill)?;
             if let Some(hook) = on_block.as_deref_mut() {
                 self.drain_and_check_spark()?;
@@ -1450,6 +1603,24 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         None
     }
 
+    fn prepare_packed_tables(&mut self, placements: &[(&Placement, usize)]) -> Result<Vec<usize>> {
+        let capacity_entries = self.ranks[0].decode_ws.plane("page_table")?.bytes / 4;
+        let specs: Vec<(&[u32], usize)> = placements
+            .iter()
+            .map(|(p, end)| (p.pages.as_slice(), *end))
+            .collect();
+        let (table, offsets) = encode_packed_page_tables(&specs, capacity_entries)?;
+        let bytes = le_bytes(&table, i32::to_le_bytes);
+        let lib = self.library;
+        for rank in &self.ranks {
+            let stream = rank.stream.raw;
+            rank.stream
+                .device
+                .run(|| unsafe { rank.decode_ws.upload(lib, "page_table", &bytes, stream) })?;
+        }
+        Ok(offsets)
+    }
+
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
         ensure!(
             unit.slot < self.ranks[0].units.len(),
@@ -1465,29 +1636,79 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         self.unit_state[unit.slot] = Some(UnitState {
             rows,
             pages: tables.table_width,
+            segments: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn begin_packed_unit(
+        &mut self,
+        unit: &Unit,
+        segments: &[PackedSegmentRef<'_>],
+        tokens: &[u32],
+    ) -> Result<()> {
+        ensure!(
+            unit.slot < self.ranks[0].units.len(),
+            "NemoChonk unit slot {} outside admitted waves",
+            unit.slot
+        );
+        let rows = tokens.len();
+        ensure!(rows == unit.rows.len(), "NemoChonk packed unit token count mismatch");
+        let tables = Tables::prefill_packed(segments)?;
+        ensure!(tables.rows() == rows, "NemoChonk packed unit row count mismatch");
+        let mut layouts = Vec::with_capacity(segments.len());
+        let mut cursor = 0usize;
+        for seg in segments {
+            let end = seg.start + seg.rows;
+            layouts.push(UnitSegmentLayout {
+                first: cursor,
+                rows: seg.rows,
+                page_table_offset: seg.page_table_offset,
+                table_width: end.div_ceil(PAGE),
+            });
+            cursor += seg.rows;
+        }
+        self.upload_tables(false, unit.slot, &tables)?;
+        self.embed_wide(false, unit.slot, unit.slot, tokens)?;
+        self.unit_state[unit.slot] = Some(UnitState {
+            rows,
+            pages: 0,
+            segments: layouts,
         });
         Ok(())
     }
 
     fn attention(&mut self, block_idx: usize, unit: &Unit) -> Result<()> {
         let st = self.unit_info(unit)?;
-        self.run_mixer_all(block_idx, false, unit.slot, unit.slot, st.rows, 1, st.pages, 0, false)
-    }
-
-    fn local_ffn(&mut self, block_idx: usize, unit: &Unit) -> Result<()> {
-        let st = self.unit_info(unit)?;
-        self.run_ffn_all(
+        self.run_mixer_all(
             block_idx,
             false,
             unit.slot,
             unit.slot,
             st.rows,
+            1,
+            st.pages,
+            0,
+            &st.segments,
+            false,
+        )
+    }
+
+    fn local_ffn(&mut self, block_idx: usize, unit: &Unit) -> Result<()> {
+        let rows = self.unit_info(unit)?.rows;
+        self.run_ffn_all(
+            block_idx,
+            false,
+            unit.slot,
+            unit.slot,
+            rows,
             ExpertV2SourceKind::Prefill,
         )
     }
 
     fn send_experts(&mut self, block_idx: usize, unit: &Unit) -> Result<Ticket> {
-        let st = self.unit_info(unit)?;
+        let rows = self.unit_info(unit)?.rows;
+        let origins = unit.reply_origins()?;
         let ctx0 = StepCtx {
             cfg: &self.cfg,
             phase: &self.ranks[0].prefill,
@@ -1495,13 +1716,12 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             ws: &self.ranks[0].units[unit.slot],
             library: self.library,
             stream: self.ranks[0].stream.raw,
-            rows: st.rows,
+            rows,
             sm_count: self.ranks[0].sm_count,
         };
-        let wave = self.ranks[0]
-            .stream
-            .device
-            .run(|| unsafe { ctx0.send_spark_ffn(block_idx, unit.slot, &mut self.experts) })?;
+        let wave = self.ranks[0].stream.device.run(|| unsafe {
+            ctx0.send_spark_ffn(block_idx, unit.slot, origins, &mut self.experts)
+        })?;
         if self.ranks.len() == 2 {
             let BlockFfn::Moe { sublayer } = self.cfg.blocks[block_idx].ffn else {
                 self.experts.abort_spark(wave);
@@ -1515,7 +1735,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
                 false,
                 unit.slot,
                 unit.slot,
-                st.rows,
+                rows,
                 skip_r0_wide_read,
             ) {
                 self.experts.abort_spark(wave);
@@ -1539,7 +1759,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
                 unit.slot
             );
         }
-        let st = self.unit_info(unit)?;
+        let rows = self.unit_info(unit)?.rows;
         if self.ranks.len() == 1 {
             let ctx = StepCtx {
                 cfg: &self.cfg,
@@ -1548,7 +1768,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
                 ws: &self.ranks[0].units[unit.slot],
                 library: self.library,
                 stream: self.ranks[0].stream.raw,
-                rows: st.rows,
+                rows,
                 sm_count: self.ranks[0].sm_count,
             };
             return self.ranks[0].stream.device.run(|| unsafe {
@@ -1565,15 +1785,15 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             false,
             unit.slot,
             unit.slot,
-            st.rows,
+            rows,
             ticket.wave,
         )
     }
 
     fn end_unit(&mut self, unit: &Unit) -> Result<()> {
-        let st = self.unit_info(unit)?;
+        let rows = self.unit_info(unit)?.rows;
         let head = self.head_rank();
-        let ctx = self.step_ctx(head, false, unit.slot, st.rows);
+        let ctx = self.step_ctx(head, false, unit.slot, rows);
         self.ranks[head]
             .stream
             .device
@@ -1582,13 +1802,13 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             let unit_rows = usize::try_from(self.resolved.prefill.unit_rows)?;
             let offset = unit.slot * unit_rows;
             ensure!(
-                offset + st.rows <= mtp.capture_capacity()?,
+                offset + rows <= mtp.capture_capacity()?,
                 "NemoChonk prefill capture {} exceeds MTP capture capacity {}",
-                offset + st.rows,
+                offset + rows,
                 mtp.capture_capacity()?
             );
-            let src = ctx.ws.rows("x", 0, st.rows, self.cfg.dim, 2)?;
-            let dst = mtp.capture_rows(offset, st.rows)?;
+            let src = ctx.ws.rows("x", 0, rows, self.cfg.dim, 2)?;
+            let dst = mtp.capture_rows(offset, rows)?;
             self.ranks[head].stream.device.run(|| unsafe {
                 copy_device_ordered(self.library, dst, src, src.bytes, self.ranks[head].stream.raw)
             })?;
@@ -1604,30 +1824,12 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
     }
 
     fn head(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits> {
-        let st = self.unit_info(unit)?;
-        let count = rows.len();
-        ensure!(
-            count > 0 && rows.end <= st.rows && count <= self.resolved.decode_rows,
-            "NemoChonk head rows {rows:?} out of bounds (unit={}, decode_rows={})",
-            st.rows,
-            self.resolved.decode_rows
-        );
-        let head = self.head_rank();
-        let ctx = self.step_ctx(head, false, unit.slot, st.rows);
-        let x_rows = ctx.ws.rows("x", rows.start, count, self.cfg.dim, 2)?;
-        let out_logits = view(self.logits.buffer, 0, count * self.cfg.vocab_size * 4)?;
-        self.ranks[head]
-            .stream
-            .device
-            .run(|| unsafe { ctx.lm_head(count, x_rows, out_logits) })?;
-        Ok(DeviceLogits {
-            ptr: out_logits.ptr,
-            rows: count,
-            vocab: self.cfg.vocab_size,
-            stride: self.cfg.vocab_size,
-            stream: self.ranks[head].stream.raw,
-            greedy: None,
-        })
+        let unit_rows = self.unit_info(unit)?.rows;
+        self.head_in_slot(unit.slot, unit_rows, rows)
+    }
+
+    fn head_retained(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits> {
+        self.head_in_slot(unit.slot, unit.rows.len(), rows)
     }
 
     fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
@@ -1683,6 +1885,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
                 tables.table_batch,
                 tables.table_width,
                 tables.table_stride,
+                &[],
                 speculative,
             )?;
             self.run_ffn_all(block_idx, true, 0, lane, step.rows, expert_kind)?;
@@ -2373,5 +2576,165 @@ mod tests {
             }
         }
         sim.verify();
+    }
+
+    #[test]
+    fn encode_packed_page_tables_packs_contiguously_and_rejects_overflow() -> Result<()> {
+        let p0 = [10u32, 11, 12, 13];
+        let p1 = [20u32, 21];
+        let p2 = [10u32, 30, 31]; // shares page 10 as read-only prefix with p0!
+        let (table, offsets) = encode_packed_page_tables(
+            &[(&p0, 130), (&p1, 1), (&p2, 129)],
+            16,
+        )?;
+        // p0 needs ceil(130/64)=3 pages, p1 needs 1 page, p2 needs 3 pages -> 7 entries total.
+        assert_eq!(offsets, vec![0, 3, 4]);
+        assert_eq!(table, vec![10, 11, 12, 20, 10, 30, 31]);
+
+        // Capacity overflow -> fail closed!
+        assert!(encode_packed_page_tables(&[(&p0, 130), (&p1, 1), (&p2, 129)], 6).is_err());
+        // End exceeding admitted pages -> fail closed!
+        assert!(encode_packed_page_tables(&[(&p1, 129)], 16).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tables_prefill_packed_isolates_gdp_first_dsa_slots_seqlens_and_fresh_across_split_units()
+    -> Result<()> {
+        let p0: Vec<u32> = (100..140).collect(); // 40 pages (>= 2560 tokens)
+        let p1 = [7u32, 8];
+        let p2 = [50u32, 51, 52];
+
+        // Unit 0: seq 0 cold (0..10), seq 1 prefix-hit (64..65, 1 token!), seq 2 cold part 1 (0..70)
+        let unit0 = Tables::prefill_packed(&[
+            PackedSegmentRef { slot: 2, start: 0, pages: &p0, rows: 10, page_table_offset: 0 },
+            PackedSegmentRef { slot: 5, start: 64, pages: &p1, rows: 1, page_table_offset: 40 },
+            PackedSegmentRef { slot: 1, start: 0, pages: &p2, rows: 70, page_table_offset: 42 },
+        ])?;
+        assert_eq!(unit0.rows(), 81);
+        assert!(unit0.page_table.is_empty());
+        // Fresh slots: only start == 0 (slot 2 and slot 1; NOT slot 5 which is a prefix hit!).
+        assert_eq!(unit0.fresh, vec![2, 1]);
+        // GDP first row boundaries: 0 for rows 0..10, 10 for row 10, 11 for rows 11..81.
+        assert!(unit0.gdp_slots[0..10].iter().all(|&s| s == 2));
+        assert!(unit0.gdp_first[0..10].iter().all(|&f| f == 0));
+        assert_eq!(unit0.gdp_slots[10], 5);
+        assert_eq!(unit0.gdp_first[10], 10);
+        assert!(unit0.gdp_slots[11..81].iter().all(|&s| s == 1));
+        assert!(unit0.gdp_first[11..81].iter().all(|&f| f == 11));
+        // DSA 64-bit slots & causal seqlens:
+        assert_eq!(unit0.dsa_slots[0], 100 * 64);
+        assert_eq!(unit0.seqlens[0], 1);
+        assert_eq!(unit0.dsa_slots[10], 8 * 64); // pos 64 -> p1[1] = 8, offset 0
+        assert_eq!(unit0.seqlens[10], 65);
+        assert_eq!(unit0.dsa_slots[11 + 64], 51 * 64); // seq 2 crosses page 0 -> page 1 at pos 64!
+        assert_eq!(unit0.seqlens[11 + 64], 65);
+        assert!(unit0.request_ids.iter().all(|&r| r == 0));
+
+        // Unit 1: seq 2 continuation (start = 70 > 0) -> MUST NOT zero slot 1 again!
+        let unit1 = Tables::prefill_packed(&[
+            PackedSegmentRef { slot: 1, start: 70, pages: &p2, rows: 30, page_table_offset: 42 },
+        ])?;
+        assert_eq!(unit1.rows(), 30);
+        assert!(unit1.fresh.is_empty(), "straddling continuation unit must not zero GDP slot");
+        assert_eq!(unit1.seqlens[0], 71);
+        assert_eq!(unit1.seqlens[29], 100);
+        assert_eq!(unit1.dsa_slots[0], 51 * 64 + 6);
+        Ok(())
+    }
+
+    #[test]
+    fn tp2_protocol_sim_accepts_real_multi_wave_packed_schedule_on_flash_and_nano() -> Result<()> {
+        use crate::families::nemochonk::options::tests::{flash_config, nano_config};
+        use crate::shared::{
+            prefill_packing::{self, Limits},
+            prefill_pipeline::{self, FfnRoute, Step as PipeStep},
+        };
+
+        let drive = |cfg: &NemoChonkConfig, onboard: usize, waves: usize, shapes: &[(usize, usize)], unit_rows: usize| -> Result<()> {
+            let limits = Limits {
+                rows: unit_rows * waves,
+                chunk_rows: unit_rows * waves,
+                max_context: 1 << 20,
+                taps: None,
+            };
+            let segs = prefill_packing::plan(shapes, &limits)?;
+            let terminal = vec![true; shapes.len()];
+            let (units, _) = crate::families::nemochonk::scheduler::plan_packed_units(
+                &segs,
+                &terminal,
+                unit_rows,
+                waves,
+                cfg.blocks.len(),
+            )?;
+            let routes: Vec<FfnRoute> = (0..cfg.blocks.len())
+                .map(|b| match cfg.blocks[b].ffn {
+                    BlockFfn::Moe { sublayer } => {
+                        let ord = cfg
+                            .moe_blocks()
+                            .iter()
+                            .position(|&mb| cfg.blocks[mb].mixer_sublayer == sublayer)
+                            .unwrap();
+                        if ord >= onboard {
+                            FfnRoute::Spark
+                        } else {
+                            FfnRoute::Local
+                        }
+                    }
+                    BlockFfn::Dense { .. } | BlockFfn::None => FfnRoute::Local,
+                })
+                .collect();
+            let steps = prefill_pipeline::prefill_schedule(&routes, &units, waves)?;
+            let mut sim = Tp2ProtocolSim::new(waves);
+            for _ in 0..2 {
+                for step in &steps {
+                    match *step {
+                        PipeStep::Begin { unit } => sim.emit_entry(units[unit].slot),
+                        PipeStep::Attention { layer, unit } => {
+                            sim.emit_mixer(cfg, layer, units[unit].slot);
+                        }
+                        PipeStep::Local { layer, unit } => {
+                            sim.emit_ffn(cfg, layer, units[unit].slot, onboard);
+                        }
+                        PipeStep::Send { layer: _, unit } => {
+                            let ffn = NemoChonkExecution::ffn_slot(units[unit].slot);
+                            sim.push(0, ffn);
+                            sim.push(1, ffn);
+                            sim.wait_read(0, ffn);
+                            sim.wait_read(1, ffn);
+                        }
+                        PipeStep::Land { layer: _, unit } => {
+                            let attn = NemoChonkExecution::attn_slot(units[unit].slot);
+                            let ffn = NemoChonkExecution::ffn_slot(units[unit].slot);
+                            sim.push(0, attn);
+                            sim.wait_read(1, attn);
+                            sim.signal(1, ffn);
+                            sim.wait_ack(0, ffn);
+                        }
+                        PipeStep::End { unit } => sim.emit_exit(units[unit].slot),
+                        PipeStep::Commit { .. } => {}
+                    }
+                }
+                // Post-pipeline per-unit MTP catch-up embeds + decode on decode lane `waves`.
+                for _ in 0..units.len() {
+                    sim.emit_mtp_embed(waves);
+                }
+                sim.emit_entry(waves);
+                for b in 0..cfg.blocks.len() {
+                    sim.emit_mixer(cfg, b, waves);
+                    sim.emit_ffn(cfg, b, waves, onboard);
+                }
+                sim.emit_exit(waves);
+            }
+            sim.verify();
+            Ok(())
+        };
+
+        // Nano 2-wave packed (straddling + disjoint)
+        drive(&nano_config(), 28, 2, &[(0, 100), (64, 300), (0, 80)], 256)?;
+        // Flash 2-wave & 3-wave hybrid Spark packed (straddling + disjoint)
+        drive(&flash_config(), 22, 2, &[(0, 120), (0, 320), (128, 60)], 256)?;
+        drive(&flash_config(), 22, 3, &[(0, 90), (0, 420), (64, 150), (0, 40)], 256)?;
+        Ok(())
     }
 }

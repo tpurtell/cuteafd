@@ -24,6 +24,7 @@ use crate::shared::{
         device::{copy_device_ordered, Allocation, Device, DeviceOwner},
         Tag,
     },
+    prefill_pipeline::ReplyOrigins,
     spark_intake::SparkLink,
     spark_waves::{RequestPlane, WaveTicket, IN_PLACE_MIN_BYTES},
 };
@@ -397,6 +398,7 @@ impl<'a> SparkExperts<'a> {
         latent_in: Buffer,
         (ids, weights): (Buffer, Buffer),
         wire_scratch: Buffer,
+        origins: Option<ReplyOrigins>,
         stream: *mut c_void,
     ) -> Result<SparkWave> {
         let dtype = self.geometry.wire_dtype(rows, kind)?;
@@ -445,7 +447,7 @@ impl<'a> SparkExperts<'a> {
             self.decode_rows
         };
         let build = Box::new(move |routes, wire| {
-            geom.build_request_with_dtype(
+            let mut request = geom.build_request_with_dtype(
                 version,
                 layer,
                 range.clone(),
@@ -458,7 +460,11 @@ impl<'a> SparkExperts<'a> {
                 routes,
                 wire,
                 true,
-            )
+            )?;
+            if let Some(origins) = origins {
+                origins.apply(&mut request)?;
+            }
+            Ok(request)
         });
         let exchange = self.link.exchange()?;
         let link_in_place = exchange.in_place_requests();
@@ -802,6 +808,7 @@ impl<'a> RoutedExperts<'a> {
                     latent_in,
                     routes,
                     wire_scratch,
+                    None,
                     stream,
                 )?
             };
@@ -829,6 +836,7 @@ impl<'a> RoutedExperts<'a> {
         latent_in: Buffer,
         routes: (Buffer, Buffer),
         wire_scratch: Buffer,
+        origins: Option<ReplyOrigins>,
         stream: *mut c_void,
     ) -> Result<SparkWave> {
         let spark = self
@@ -852,6 +860,7 @@ impl<'a> RoutedExperts<'a> {
                 latent_in,
                 routes,
                 wire_scratch,
+                origins,
                 stream,
             )
         }

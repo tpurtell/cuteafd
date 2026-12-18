@@ -6240,3 +6240,21 @@ def test_nemochonk_tp2_2x_rtx_nano_and_flash_plus_sparks_dispatch(tmp_path):
 
     bad_ctx = _nemochonk_launch(tmp_path / "bad_ctx", "ATTENTION_PLACEMENT=context\n")
     assert bad_ctx.returncode == 2 and "context is not implemented" in bad_ctx.stderr, bad_ctx.stderr
+
+
+def test_nemochonk_prefill_packing_dispatch(tmp_path):
+    """NemoChonk forwards PREFILL_PACKING=unrestricted|exact to serve-nemochonk and refuses invalid values."""
+    default_res = _nemochonk_launch(tmp_path / "default")
+    assert default_res.returncode == 0, default_res.stderr
+    default_serve = next(line for line in default_res.stderr.splitlines() if "serve-nemochonk --snapshot" in line)
+    assert "--prefill-packing" not in default_serve, default_serve
+
+    for mode in ("unrestricted", "exact"):
+        res = _nemochonk_launch(tmp_path / f"mode_{mode}", f"PREFILL_PACKING={mode}\n")
+        assert res.returncode == 0, res.stderr
+        serve = next(line for line in res.stderr.splitlines() if "serve-nemochonk --snapshot" in line)
+        assert _kv_flag(serve.split("serve-nemochonk", 1)[1], "--prefill-packing") == mode, serve
+
+    bad = _nemochonk_launch(tmp_path / "bad_mode", "PREFILL_PACKING=auto\n")
+    assert bad.returncode == 2 and "PREFILL_PACKING must be unrestricted or exact" in bad.stderr, bad.stderr
+    assert "serve-nemochonk --snapshot" not in bad.stderr

@@ -1,5 +1,8 @@
 //! NemoChonk engine launch options and pure CPU option resolution.
-use crate::shared::prefix::{HostBudget, PrefixArgs, Toggle};
+use crate::shared::{
+    prefill_packing::PackingMode,
+    prefix::{HostBudget, PrefixArgs, Toggle},
+};
 use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
 use cuteafd_loader_nemochonk::{
     families::nemochonk::config::{CoreNumericsMode, NemoChonkConfig},
@@ -57,6 +60,9 @@ pub struct Args {
     /// Prefill wave slots in flight (1..=3).
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
     pub prefill_waves: Option<u8>,
+    /// `PREFILL_PACKING`: `unrestricted` (default multi-wave segmented packing) or `exact` (singletons for strict `C1 == C4`).
+    #[arg(long, value_enum, default_value_t = PackingMode::Unrestricted)]
+    pub prefill_packing: PackingMode,
     /// Decode/verify CUDA graphs (defaults to eager `false` until bucketed graphs land).
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
@@ -110,6 +116,7 @@ pub struct Resolved {
     pub kv: NemoChonkKvFormats,
     pub context: usize,
     pub prefill: PrefillPlan,
+    pub prefill_packing: PackingMode,
     pub decode_graphs: bool,
     pub host_prefix_enabled: bool,
     pub mtp: usize,
@@ -121,6 +128,10 @@ impl Resolved {
     }
 
     pub fn publish(&self) {
+        let packing = match self.prefill_packing {
+            PackingMode::Unrestricted => "unrestricted",
+            PackingMode::Exact => "exact",
+        };
         cuteafd_bench::context::ResolvedSettings::prefill(self.prefill)
             .value("ranks", self.ranks())
             .value("core-view", self.core_view.name())
@@ -130,6 +141,7 @@ impl Resolved {
             .value("max-sequences", self.concurrency)
             .value("gqa-kv-cache", self.kv.dsa.label())
             .value("draft-kv-cache", self.kv.draft.label())
+            .value("prefill-packing", packing)
             .value("decode-graphs", self.decode_graphs)
             .value("mtp", self.mtp)
             .publish();
@@ -226,6 +238,7 @@ pub fn resolve(
         kv,
         context,
         prefill,
+        prefill_packing: args.prefill_packing,
         decode_graphs: args.decode_graphs,
         host_prefix_enabled: host_prefix,
         mtp,
@@ -273,7 +286,23 @@ pub(super) mod tests {
         assert_eq!(r.kv, NemoChonkKvFormats::DEFAULT);
         assert!(!r.decode_graphs);
         assert!(!r.host_prefix_enabled);
+        assert_eq!(r.prefill_packing, PackingMode::Unrestricted);
         assert_eq!((r.prefill.waves, r.prefill.unit_rows), (1, 4096));
+
+        // `--prefill-packing exact` resolves cleanly while preserving default multi-wave prefill shape.
+        let flash = flash_config();
+        let flash_unrestricted = resolve(&parse(&["--host-cache-bytes", "0"]), &flash, true, 2).unwrap();
+        let flash_exact = resolve(
+            &parse(&["--host-cache-bytes", "0", "--prefill-packing", "exact"]),
+            &flash,
+            true,
+            2,
+        )
+        .unwrap();
+        assert_eq!(flash_unrestricted.prefill_packing, PackingMode::Unrestricted);
+        assert_eq!(flash_exact.prefill_packing, PackingMode::Exact);
+        assert_eq!(flash_exact.prefill, flash_unrestricted.prefill);
+        assert!(try_parse(&["--prefill-packing", "bogus"]).is_err());
 
         let compact = resolve(
             &parse(&[

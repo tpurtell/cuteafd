@@ -687,7 +687,7 @@ impl<'a> NemoChonkMtp<'a> {
         Ok(())
     }
 
-    fn dsa_batch(&self, rows: usize, width: usize) -> Result<DsaBatch> {
+    fn dsa_batch(&self, rows: usize, width: usize) -> Result<DsaBatch<'static>> {
         Ok(DsaBatch {
             kv_cache: self.pages.kv_cache()?,
             indexer_cache: Some(self.pages.indexer_cache()?),
@@ -695,6 +695,7 @@ impl<'a> NemoChonkMtp<'a> {
             table_batch: rows,
             table_width: width,
             table_stride: width,
+            segments: &[],
         })
     }
 
