@@ -1,0 +1,677 @@
+"""``python -m quantization.mcq release --recipe RECIPE --root RUN_ROOT --package NAME --repo ORG/NAME --card CARD.md
+[--baseline FILE] [--discard OTHER ...] [--dry-run]``
+
+A finished MCQ package to a public, verified, imported, pinned release, and the removal of what its run owns, in
+one command. Each step checks its own receipt first and runs only when that check fails, so the same command
+resumes after a crash at any point:
+
+1. ``card``: the approved card becomes the package's ``README.md`` (front matter: ``library_name: cuteafd``,
+   ``base_model``, ``license``, tags ``exl3`` and ``mixture-of-experts``; the source ``LICENSE`` is in the package).
+   A different ``README.md`` already there is refused.
+2. ``baseline``: ``sha256sum`` of every package file, niced, one file at a time, into
+   ``RUN_ROOT/packages/NAME/NAME.sha256`` (or ``--baseline``), the LFS ids ``publish`` uses.
+3. ``verify``: ``mcq verify --baseline`` in the dev container under this host's GPU lock (held for this step
+   alone), until the verification of exactly this package passes (``publish.require_verified``).
+4. ``publish``: public HTTP LFS with its receipt; an interrupted upload never sends a committed file again.
+5. ``inputs``: ``postpublish-inputs``, the token-free Hub audit.
+6. ``stage``: hard links into an HF cache under ``RUN_ROOT/packages/NAME/stage`` with ``refs/keep/cuteafd-<sha8>``.
+7. ``import``: ``nest hf import --offline --no-copy``; a rerun waits on the job it started.
+8. ``hub``: every SparkNest snapshot file's size and sha256 through the mount, every blob sealed on a host, and
+   the keep ref naming the published commit. A keep ref the import did not carry is refused (a nest fix).
+9. ``cleanup``: exact paths the run owns, each logged in the release record before it is renamed to
+   ``.<name>.release-removing`` beside itself and removed; a crash finishes only that logged path. In order: the
+   package (after a fresh hash check of the SparkNest snapshot in this same run), the stage, the outputs of
+   packages named with ``--discard``, the run root (once every package of the run is released or discarded, after
+   its receipts and logs are copied into the record), and the output directory when it is empty. Nothing outside
+   ``peerswarm.state/work/scratch`` and nothing else is removed. A failed check stops the release with nothing
+   removed by that step.
+
+The record (``peerswarm.state/work/data/mcq-releases/NAME``) holds ``release.json`` (each step, each removal and
+its plan) and the copied evidence; it outlives the run root. ``--dry-run`` prints the steps' states, the upload
+plan and every removal with its files and bytes, and changes nothing.
+
+Environment: as ``publish`` (the gate venv with the pinned hub, network, ``HF_HUB_OFFLINE`` unset, the token in
+``~/.cache/huggingface/token``), on the host that holds the package and is a SparkNest node, as one
+``peerswarm job run`` without locks.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+import tomllib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import hub_lfs
+import mc_postpublish as post
+
+from . import postpublish_inputs, publish as publishing
+
+SCHEMA = "cuteafd-mcq-release-v1"
+STEPS = ("card", "baseline", "verify", "publish", "inputs", "stage", "import", "hub")
+CARD_TAGS = ("exl3", "mixture-of-experts")
+FORK_LOADER_LIBRARIES = ("pypcre==0.6.6", "logbar==0.4.16")   # The fork's extension loader; not in the dev images.
+VERIFY_MAX_RUN = 4 * 3600
+# What the record keeps of a run root before it is removed: the run result, the probe, the attempts and the
+# journal's identity, frontier, progress and events. Every receipt under ``packages/`` is kept as well.
+RUN_EVIDENCE = ("run.json", "probe.json", "attempts.jsonl", "journal/identity.json", "journal/frontier.json",
+                "journal/progress.json", "journal/events.jsonl")
+PACKAGE_EVIDENCE = ("per-module-errors.csv", "README.md")
+
+
+class Refused(ValueError):
+    """A check failed: the release stops and removes nothing more."""
+
+
+def state_root():
+    return Path.home() / "Developer/cuteafd/peerswarm.state"
+
+
+def records_root():
+    return state_root() / "work/data/mcq-releases"
+
+
+def scratch_root():
+    return state_root() / "work/scratch"
+
+
+def log(message):
+    print(f"[mcq release {time.strftime('%H:%M:%S')}] {message}", file=sys.stderr, flush=True)
+
+
+def front_matter(text):
+    """The card's YAML front matter as {key: value or [items]}; only the flat form cards use."""
+    lines = text.splitlines()
+    if not lines or lines[0] != "---" or "---" not in lines[1:]:
+        raise Refused("the card has no front matter")
+    keys, current = {}, None
+    for line in lines[1:lines.index("---", 1)]:
+        if line.startswith("- ") and current is not None:
+            keys.setdefault(current, []).append(line[2:].strip())
+        elif line.strip():
+            key, _, value = line.partition(":")
+            current = key.strip()
+            if value.strip():
+                keys[current] = value.strip()
+    return keys
+
+
+def check_card(card):
+    keys = front_matter(Path(card).read_text())
+    tags = keys.get("tags") if isinstance(keys.get("tags"), list) else []
+    missing = [key for key in ("base_model", "license") if not isinstance(keys.get(key), str)]
+    if keys.get("library_name") != "cuteafd" or missing or not set(CARD_TAGS) <= set(tags):
+        raise Refused(f"the card's front matter needs library_name: cuteafd, base_model, license and the tags "
+                      f"{', '.join(CARD_TAGS)} (missing {missing or 'library_name or tags'})")
+
+
+def tree(path):
+    """{(device, inode): (bytes, links)} of the regular files below ``path`` and its entry count (links included)."""
+    inodes, entries = {}, 0
+    for base, names, leaves in os.walk(path, followlinks=False):
+        for name in leaves + [n for n in names if (Path(base) / n).is_symlink()]:
+            md = os.lstat(Path(base) / name)
+            entries += 1
+            if stat.S_ISREG(md.st_mode):
+                key = (md.st_dev, md.st_ino)
+                size, links, seen = inodes.get(key, (md.st_size, md.st_nlink, 0))
+                inodes[key] = (size, links, seen + 1)
+    return inodes, entries
+
+
+def measure(paths):
+    """Entries and apparent bytes of each path, and the bytes whose every link lies inside the paths."""
+    rows, inodes = [], {}
+    for path in paths:
+        found, entries = tree(path) if path.is_dir() else ({}, 0)
+        rows.append(dict(entries=entries, bytes=sum(size * seen for size, _, seen in found.values())))
+        for key, (size, links, seen) in found.items():
+            inodes[key] = (size, links, inodes.get(key, (0, 0, 0))[2] + seen)
+    last = sum(size for size, links, seen in inodes.values() if seen >= links)
+    return rows, last
+
+
+class Release:
+    """One package's release. ``api`` (the Hub client, for publish and the token-free audit), ``fetch`` (the Hub's
+    attributes file), ``run_verify``, ``nest``, ``hub`` and ``options`` are injected by tests."""
+
+    def __init__(self, recipe, root, name, repo, card, *, baseline=None, discard=(), api=None, fetch=None,
+                 run_verify=None, nest="nest", hub=None, options=None):
+        self.recipe, self.root, self.name, self.repo = Path(recipe).resolve(), Path(root).resolve(), name, repo
+        self.card, self.discard = Path(card).resolve(), sorted(set(discard))
+        self.api, self.fetch, self.nest = api, fetch, nest
+        self.run_verify = run_verify or container_verify
+        self.hub = Path(hub) if hub is not None else post.SPARKNEST_HUB
+        self.options = options or hub_lfs.UploadOptions()
+        self.record_dir = records_root() / name
+        self.record_path = self.record_dir / "release.json"
+        self.proved = False
+        if self.record_path.exists():
+            self.record = post.load(self.record_path)
+            mine = dict(package=name, repo=repo, root=str(self.root))
+            if any(self.record.get(key) != value for key, value in mine.items()):
+                raise Refused(f"the release record {self.record_path} is of another release: "
+                              f"{ {key: self.record.get(key) for key in mine} }")
+        else:
+            self.record = self._new_record(baseline)
+        self.output, self.output_dir = Path(self.record["output"]), Path(self.record["output_dir"])
+        self.receipts, self.baseline = Path(self.record["receipts"]), Path(self.record["baseline"])
+        self.post = self.receipts / "postpublish"
+        unknown = sorted(set(self.discard) - set(self.record["run_packages"]) | ({name} & set(self.discard)))
+        if unknown:
+            raise Refused(f"--discard names a package that is not another package of this run: {unknown}")
+
+    def _new_record(self, baseline):
+        path = self.root / "run.json"
+        run = json.loads(path.read_text()) if path.is_file() else {}
+        packages = run.get("packages") or {}
+        if run.get("status") != "complete" or self.name not in packages:
+            raise Refused(f"release needs a complete run with the package {self.name} ({path}: status "
+                          f"{run.get('status')!r}, packages {sorted(packages)})")
+        row = packages[self.name]
+        receipts = Path(row["receipts"])
+        return dict(schema=SCHEMA, status="running", package=self.name, repo=self.repo, root=str(self.root),
+                    recipe=str(self.recipe), card=str(self.card), output=row["output"], output_dir=run["output"],
+                    receipts=str(receipts),
+                    baseline=str(Path(baseline).resolve() if baseline else receipts / f"{self.name}.sha256"),
+                    run_packages={key: dict(output=value["output"], receipts=value["receipts"])
+                                  for key, value in packages.items()},
+                    steps={}, removals=[])
+
+    def save(self):
+        post.atomic_json(self.record_path, self.record)
+
+    # ---- the steps: ``check_<step>`` returns None when its receipt is valid, else why not; ``do_<step>`` runs it.
+
+    def check_card(self):
+        check_card(self.card)
+        if not (self.output / "LICENSE").is_file():
+            raise Refused(f"the package has no LICENSE: {self.output}")
+        readme = self.output / "README.md"
+        if not readme.is_file():
+            return "README.md is not in the package"
+        if readme.read_bytes() != self.card.read_bytes():
+            raise Refused(f"another README.md is in the package: {readme}")
+        return None
+
+    def do_card(self):
+        partial = self.output / ".README.md.partial"
+        shutil.copyfile(self.card, partial)
+        os.replace(partial, self.output / "README.md")
+
+    def check_baseline(self):
+        if not self.baseline.is_file():
+            return "no baseline"
+        names, files = set(publishing.read_baseline(self.baseline)), set(publishing.package_files(self.output))
+        if names != files:
+            raise Refused(f"the baseline {self.baseline} names other files than the package: "
+                          f"{sorted(names ^ files)[:4]}")
+        return None
+
+    def do_baseline(self):
+        lines = []
+        for name in sorted(publishing.package_files(self.output)):
+            result = subprocess.run(["nice", "-n", "19", "ionice", "-c3", "sha256sum", "-b", "--", name],
+                                    cwd=self.output, capture_output=True, text=True, check=True)
+            lines.append(result.stdout.splitlines()[0] + "\n")
+        self.baseline.parent.mkdir(parents=True, exist_ok=True)
+        partial = self.baseline.with_name("." + self.baseline.name + ".partial")
+        partial.write_text("".join(lines))
+        os.replace(partial, self.baseline)
+
+    def check_verify(self):
+        try:
+            publishing.require_verified(self.receipts, self.output, self.baseline)
+        except ValueError as error:
+            return str(error)
+        return None
+
+    def do_verify(self):
+        self.run_verify(self)
+
+    def check_publish(self):
+        path = self.receipts / "publish-receipt.json"
+        if not path.is_file():
+            return "no publish receipt"
+        receipt = post.load(path)
+        if (receipt.get("schema") != publishing.SCHEMA or receipt.get("status") != "passed"
+                or receipt.get("repo") != self.repo or receipt.get("private") is not False
+                or receipt.get("baseline_sha256") != post.sha256_file(self.baseline)):
+            return f"the publish receipt is not a passed public publication of {self.repo} with this baseline"
+        return None
+
+    def do_publish(self):
+        if os.environ.get("HF_HUB_OFFLINE"):
+            raise Refused("publishing needs the network: unset HF_HUB_OFFLINE")
+        publishing.publish(self.output, self.repo, self.baseline, self.receipts, options=self.options, api=self.api)
+
+    def check_inputs(self):
+        packet, audit = self.post / "packet.json", self.post / "audit.json"
+        if not (packet.is_file() and audit.is_file() and (self.post / "gitattributes").is_file()):
+            return "no packet and audit"
+        post.verified_inputs(packet, audit)
+        receipt = self.receipts / "publish-receipt.json"
+        if (post.load(packet).get("receipt_sha256") != post.sha256_file(receipt)
+                or post.load(audit)["commit"] != post.load(receipt)["revision"]):
+            return "the packet is of another publication"
+        return None
+
+    def do_inputs(self):
+        postpublish_inputs.build(self.receipts, api=self.api, fetch=self.fetch)
+
+    @property
+    def stage_receipt(self):
+        return self.post / "stage-receipt.json"
+
+    def stage_dir(self):
+        """The stage of this release: where its receipt says, else ``packages/NAME/stage``."""
+        if self.stage_receipt.is_file():
+            return Path(post.load(self.stage_receipt)["repo"]).parent
+        return self.receipts / "stage"
+
+    def check_stage(self):
+        if not self.stage_receipt.is_file():
+            return "no stage receipt"
+        staged = post.load(self.stage_receipt)
+        if (staged.get("status") != "hardlinks-staged"
+                or staged.get("packet_sha256") != post.sha256_file(self.post / "packet.json")
+                or staged.get("audit_sha256") != post.sha256_file(self.post / "audit.json")
+                or staged.get("package") != str(self.output.resolve())):
+            return "the stage receipt is of another publication or package"
+        return None
+
+    def do_stage(self):
+        post.stage(self.output, self.stage_dir(), self.post / "packet.json", self.post / "audit.json",
+                   self.post / "gitattributes", self.stage_receipt)
+
+    @property
+    def import_receipt(self):
+        return self.post / "import-receipt.json"
+
+    def check_import(self):
+        if not self.import_receipt.is_file():
+            return "no import receipt"
+        imported = post.load(self.import_receipt)
+        if imported.get("stage_sha256") != post.sha256_file(self.stage_receipt):
+            return "the import receipt is of another stage"
+        if imported.get("status") != "offline-no-copy-imported":
+            return f"import {imported.get('status')}"
+        return None
+
+    def do_import(self):
+        post.import_staged(self.stage_receipt, self.import_receipt, nest=self.nest)
+
+    @property
+    def verify_receipt(self):
+        return self.post / "verify-receipt.json"
+
+    def snapshot(self):
+        staged = post.load(self.stage_receipt)
+        return self.hub / ("models--" + staged["repo_id"].replace("/", "--")) / "snapshots" / staged["commit"]
+
+    def check_hub(self):
+        if not self.verify_receipt.is_file():
+            return "no SparkNest verification"
+        verified = post.load(self.verify_receipt)
+        if (verified.get("status") not in post.VERIFIED
+                or verified.get("stage_sha256") != post.sha256_file(self.stage_receipt)
+                or verified.get("import_sha256") != post.sha256_file(self.import_receipt)
+                or verified.get("snapshot") != str(self.snapshot())):
+            return "the SparkNest verification is of another import"
+        post.verified_loader(verified)
+        self.check_pinned_and_sealed()
+        return None
+
+    def do_hub(self):
+        post.verify(self.stage_receipt, self.import_receipt, self.hub, receipt_path=self.verify_receipt)
+
+    def check_pinned_and_sealed(self):
+        """The keep ref names the published commit, and every snapshot file's blob is sealed on a host with its size."""
+        snapshot = self.snapshot()
+        commit, repo = snapshot.name, snapshot.parent.parent
+        ref = repo / "refs" / post.keep_ref(commit)
+        if not ref.is_file() or ref.read_text() != commit:
+            raise Refused(f"SparkNest has no {post.keep_ref(commit)} naming {commit} ({ref}): the import did not "
+                          f"carry the stage's keep ref, which is a nest fix")
+        files = post.load(self.stage_receipt)["files"]
+        for name, row in sorted(files.items()):
+            blob = os.path.realpath(snapshot / name)
+            listing = json.loads(subprocess.run([self.nest, "--json", "ls", blob], capture_output=True, text=True,
+                                                check=True, timeout=120).stdout)
+            entry = (listing.get("entries") or [{}])[0]
+            if (entry.get("kind") != "regular" or entry.get("sealed") is not True or not entry.get("hosts")
+                    or entry.get("size") != row["bytes"]):
+                raise Refused(f"SparkNest blob of {name} is not sealed on a host with its size: {entry}")
+
+    # ---- the run.
+
+    def states(self):
+        """Each step's state, in order, checked now; a step after a pending one is not checked."""
+        rows = {}
+        for step in STEPS:
+            if any(state != "done" for state in rows.values()):
+                rows[step] = "after an earlier step"
+                continue
+            reason = getattr(self, "check_" + step)()
+            rows[step] = "done" if reason is None else f"pending: {reason}"
+        return rows
+
+    def run(self):
+        if self.record.get("status") != "released" or self.cleanup_candidates(planned=False):
+            self.record_dir.mkdir(parents=True, exist_ok=True)
+            self.save()
+            if not self.record["removals"]:
+                for step in STEPS:
+                    reason = getattr(self, "check_" + step)()
+                    if reason is not None:
+                        log(f"{step}: {reason}; running it")
+                        getattr(self, "do_" + step)()
+                        reason = getattr(self, "check_" + step)()
+                        if reason is not None:
+                            raise Refused(f"{step} ran and its check still fails: {reason}")
+                    self.record["steps"][step] = dict(status="done", at=time.time())
+                    self.save()
+                    log(f"{step}: done")
+            self.cleanup()
+        return self.summary()
+
+    def summary(self):
+        return dict(status=self.record["status"], package=self.name, repo=self.repo,
+                    removed=[row["path"] for row in self.record["removals"] if row["status"] == "removed"],
+                    kept=self.record.get("kept", []), record=str(self.record_path))
+
+    def dry_run(self):
+        if self.record.get("status") == "released" and not self.cleanup_candidates(planned=False):
+            return dict(self.summary(), status="dry-run: released")
+        steps = self.states() if not self.record["removals"] else {step: "done" for step in STEPS}
+        result = dict(status="dry-run", package=self.name, repo=self.repo, output=str(self.output),
+                      record=str(self.record_path), steps=steps)
+        if steps["publish"] != "done" and steps["baseline"] == "done":
+            plan = publishing.plan(self.output, self.baseline, self.options)[0]
+            result["upload"] = dict(files=len(plan["files"]), total_bytes=plan["total_bytes"],
+                                    batches=len(plan["batches"]), workers=plan["workers"])
+        logged = [dict(row, state="logged") for row in self.record["removals"] if row["status"] != "removed"]
+        planned = self.cleanup_candidates(planned=True)
+        rows, last = measure([Path(row["path"]) for row in planned])
+        removals = logged + [dict(kind=row["kind"], path=row["path"], **size) for row, size in zip(planned, rows)]
+        result.update(removals=removals, bytes=sum(row.get("bytes", 0) for row in removals),
+                      last_link_bytes=last, kept=self.kept(planned))
+        return result
+
+    # ---- cleanup.
+
+    def other_released(self, name):
+        path = records_root() / name / "release.json"
+        return path.is_file() and post.load(path).get("status") == "released"
+
+    def kept(self, planned):
+        kinds = {row["kind"] for row in planned} | {row["kind"] for row in self.record["removals"]}
+        if "run-root" in kinds or not self.root.exists():
+            return []
+        pending = [name for name in self.record["run_packages"]
+                   if name != self.name and name not in self.discard and not self.other_released(name)]
+        return [dict(path=str(self.root), reason=f"packages of the run not released or discarded: {pending}")]
+
+    def cleanup_candidates(self, *, planned):
+        """The removals still to plan, in order, as {kind, path}: each one an exact path the run owns that exists
+        and is not in the record yet. With ``planned`` the paths a removal before it takes away count as gone."""
+        logged = {row["path"] for row in self.record["removals"]}
+        rows = []
+        stage = self.stage_dir() if self.stage_receipt.is_file() else None
+
+        def add(kind, path):
+            if path is not None and str(path) not in logged and (path.exists() or path.is_symlink()):
+                rows.append(dict(kind=kind, path=str(path)))
+
+        add("package", self.output)
+        add("stage", stage)
+        for name in self.discard:
+            add("discarded", Path(self.record["run_packages"][name]["output"]))
+        others = [name for name in self.record["run_packages"] if name != self.name and name not in self.discard]
+        if all(self.other_released(name) for name in others):
+            add("run-root", self.root)
+        if self.output_dir.is_dir() and str(self.output_dir) not in logged:
+            entries = set(self.output_dir.iterdir())
+            if planned:
+                entries -= {Path(row["path"]) for row in rows}
+                entries -= {Path(row[key]) for row in self.record["removals"] for key in ("path", "trash")}
+            if not entries:
+                rows.append(dict(kind="empty-dir", path=str(self.output_dir)))
+        return rows
+
+    def owned(self, path):
+        """A removal path must be canonical, inside the scratch root and not the scratch root itself."""
+        scratch = scratch_root()
+        if (path.is_symlink() or path.resolve() != path or path == scratch or not post.contained(path, scratch)
+                or post.contained(self.record_dir, path)):
+            raise Refused(f"not a path this run owns inside {scratch}: {path}")
+
+    def prove_published(self):
+        """Steps 1-8 hold now (from ``publish`` on once the package's removal is logged), and the SparkNest snapshot
+        hashes again equal the publication, in this run."""
+        if self.proved:
+            return
+        package_logged = any(row["kind"] == "package" for row in self.record["removals"])
+        for step in STEPS[STEPS.index("publish"):] if package_logged else STEPS:
+            reason = getattr(self, "check_" + step)()
+            if reason is not None:
+                raise Refused(f"cleanup needs every step done: {step}: {reason}")
+        fresh = post.verify(self.stage_receipt, self.import_receipt, self.hub,
+                            receipt_path=self.post / "release-verify-receipt.json")
+        if fresh["verified_files"] != len(post.load(self.stage_receipt)["files"]):
+            raise Refused("the SparkNest snapshot differs from the stage")
+        self.proved = True
+
+    def check_package(self, path):
+        self.prove_published()
+        published = {name: row["bytes"] for name, row in post.load(self.post / "audit.json")["files"].items()
+                     if name != ".gitattributes"}
+        found = {}
+        for base, names, leaves in os.walk(path, followlinks=False):
+            for name in leaves + [n for n in names if (Path(base) / n).is_symlink()]:
+                entry = Path(base) / name
+                found[entry.relative_to(path).as_posix()] = entry.lstat().st_size if entry.is_file() else None
+        if found != published:
+            raise Refused(f"the package holds other files than the publication: "
+                          f"{sorted(set(found) ^ set(published))[:4] or 'sizes differ'}")
+
+    def check_stage_dir(self, path):
+        self.prove_published()
+        staged = post.load(self.stage_receipt)
+        repo = Path(staged["repo"])
+        snapshot = Path("snapshots") / staged["commit"]
+        allowed = ({Path("blobs") / row["oid"] for row in staged["files"].values()}
+                   | {snapshot / name for name in staged["files"]}
+                   | {Path("refs/main"), Path("refs") / post.keep_ref(staged["commit"])})
+        for base, names, leaves in os.walk(path, followlinks=False):
+            for name in leaves + [n for n in names if (Path(base) / n).is_symlink()]:
+                entry = Path(base) / name
+                if not post.contained(entry, repo) or entry.relative_to(repo) not in allowed:
+                    raise Refused(f"the stage holds something it did not create: {entry}")
+
+    def copy_evidence(self, root, names, target):
+        """Copy files into the record and check their bytes; returns what was copied."""
+        copied = []
+        for name in names:
+            source = root / name
+            if not source.is_file() or source.is_symlink():
+                continue
+            destination = target / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+            if post.sha256_file(destination) != post.sha256_file(source):
+                raise Refused(f"the evidence copy differs: {destination}")
+            copied.append(name)
+        return copied
+
+    def check_run_root(self, path):
+        others = [name for name in self.record["run_packages"] if name != self.name and name not in self.discard]
+        pending = [name for name in others if not self.other_released(name)]
+        if pending:
+            raise Refused(f"packages of the run are neither released nor discarded: {pending}")
+        stage = self.stage_dir()
+        receipts = [entry.relative_to(path).as_posix() for entry in sorted((path / "packages").rglob("*"))
+                    if entry.is_file() and not entry.is_symlink() and not post.contained(entry, stage)]
+        copied = self.copy_evidence(path, (*RUN_EVIDENCE, *receipts), self.record_dir / "evidence/run")
+        self.record["evidence_run"] = copied
+
+    def check_discarded(self, path):
+        pass
+
+    def checks(self, kind):
+        return dict(package=self.check_package, stage=self.check_stage_dir, discarded=self.check_discarded,
+                    **{"run-root": self.check_run_root})[kind]
+
+    def no_users(self, path):
+        """No active job and no visible process references the path, and none holds one of its files open."""
+        post.check_jobs(path, scratch_root())
+        inodes = set(tree(path)[0]) if path.is_dir() else set()
+        post.check_processes([path], inodes)
+
+    def remove(self, row):
+        path, trash = Path(row["path"]), Path(row["trash"])
+        if row["status"] == "planned":
+            if path.exists() or path.is_symlink():
+                self.owned(path)
+                if row["kind"] == "empty-dir":
+                    try:
+                        path.rmdir()
+                    except OSError as error:
+                        raise Refused(f"the output directory is not empty: {path}") from error
+                    row.update(status="removed", at=time.time())
+                    self.save()
+                    log(f"removed the empty directory {path}")
+                    return
+                self.checks(row["kind"])(path)
+                self.no_users(path)
+                if trash.exists() or trash.is_symlink():
+                    raise Refused(f"the removal name is taken: {trash}")
+                fence = (post.package_fence(path.parent, cleanup=True) if row["kind"] in ("package", "discarded")
+                         else _nothing())
+                with fence as check_fence:
+                    if check_fence is not None:
+                        check_fence()
+                    self.save()
+                    log(f"removing {row['kind']} {path}: {row['entries']} entries, {row['bytes']} bytes")
+                    os.rename(path, trash)
+                row["status"] = "renamed"
+                self.save()
+            elif trash.exists():
+                row["status"] = "renamed"
+            else:
+                row.update(status="removed", at=time.time())
+                self.save()
+                return
+        if row["status"] == "renamed":
+            if trash.exists() or trash.is_symlink():
+                shutil.rmtree(trash)
+            row.update(status="removed", at=time.time())
+            self.save()
+            log(f"removed {path}")
+
+    def cleanup(self):
+        for row in self.record["removals"]:
+            self.remove(row)
+        if not self.record["removals"]:
+            self.prove_published()
+            self.record_dir.mkdir(parents=True, exist_ok=True)
+            self.record["evidence_package"] = self.copy_evidence(
+                self.output, PACKAGE_EVIDENCE, self.record_dir / "evidence/package")
+            self.copy_evidence(self.baseline.parent, (self.baseline.name,), self.record_dir / "evidence")
+            self.copy_evidence(self.card.parent, (self.card.name,), self.record_dir / "evidence/card")
+        # Every path's own checks pass before the first one goes; each is checked again right before its removal.
+        for candidate in self.cleanup_candidates(planned=True):
+            path = Path(candidate["path"])
+            self.owned(path)
+            if candidate["kind"] != "empty-dir":
+                self.checks(candidate["kind"])(path)
+                self.no_users(path)
+        while candidates := self.cleanup_candidates(planned=False):
+            candidate = candidates[0]
+            path = Path(candidate["path"])
+            size = measure([path])[0][0] if candidate["kind"] != "empty-dir" else dict(entries=0, bytes=0)
+            row = dict(candidate, trash=str(path.with_name(f".{path.name}.release-removing")), status="planned",
+                       **size)
+            self.record["removals"].append(row)
+            self.save()
+            self.remove(row)
+        done = {row["kind"] for row in self.record["removals"] if row["status"] == "removed"}
+        stage = self.stage_dir() if self.stage_receipt.is_file() else None
+        if "package" in done and not self.output.exists() and not (stage and stage.exists()):
+            self.record["status"] = "released"
+        self.record["kept"] = self.kept([])
+        self.save()
+
+
+class _nothing:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
+def peerswarm_binary():
+    for candidate in (shutil.which("peerswarm"), Path.home() / "Developer/cuteafd/peerswarm/target/release/peerswarm"):
+        if candidate and Path(candidate).is_file():
+            return str(candidate)
+    raise Refused("no peerswarm binary for the GPU lock")
+
+
+def container_verify(release):
+    """``mcq verify --baseline`` in the dev container under this host's GPU lock, with the container environment of
+    the operator page: TF32 off, the pinned Transformers, the fork's build directory and its loader libraries under
+    ``RUN_ROOT/.release``, and a named container that is stopped when the step ends."""
+    checkout = Path(__file__).resolve().parents[2]
+    host_class = tomllib.loads(release.recipe.read_text())["numerics"]["host_class"]
+    role = {"rtx": "dev", "gb10": "expert"}[host_class]
+    work = release.root / ".release"
+    pylib, build, home = work / "pylib", work / "build", work / "home"
+    for directory in (pylib, build, home):
+        directory.mkdir(parents=True, exist_ok=True)
+    commit = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"], capture_output=True, text=True,
+                            check=True).stdout.strip()
+    exports = dict(NVIDIA_TF32_OVERRIDE="0", TORCH_ALLOW_TF32_CUBLAS_OVERRIDE="0", TOKENIZERS_PARALLELISM="false",
+                   PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1", HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+                   MAX_JOBS="8", GPTQMODEL_EXLLAMAV3_BUILD_ROOT=str(build), MCQ_TOOL_COMMIT=commit)
+    if host_class == "rtx":
+        exports["TORCH_CUDA_ARCH_LIST"] = "12.0"
+    verify = ["python3", "-m", "quantization.mcq", "verify", "--recipe", str(release.recipe), "--root",
+              str(release.root), "--codebook", release.name, "--baseline", str(release.baseline)]
+    script = "; ".join((
+        "set -euo pipefail", "cd /workspace/cuteafd",
+        "unset NVCC_APPEND_FLAGS RUSTC_WRAPPER CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER "
+        "CMAKE_CUDA_COMPILER_LAUNCHER",
+        "export " + " ".join(f"{key}={shlex.quote(value)}" for key, value in exports.items()),
+        f"export PYTHONPATH=$PWD/third_party/transformers/src:{shlex.quote(str(pylib))}",
+        f"[ -d {shlex.quote(str(pylib / 'logbar'))} ] || python3 -m pip install --no-deps --target "
+        f"{shlex.quote(str(pylib))} {' '.join(FORK_LOADER_LIBRARIES)}",
+        shlex.join(verify)))
+    name = f"mcq-release-{os.environ.get('PEERSWARM_JOB_ID', os.getpid())}-verify"
+    command = [peerswarm_binary(), "resource", "exec", "--locks", socket.gethostname(), "--max-run",
+               str(VERIFY_MAX_RUN), "--", str(checkout / "scripts/build/cuteafd-dev.sh"), role, "--", "bash", "-c",
+               script]
+    env = dict(os.environ, CUTEAFD_DEV_CONTAINER_HOME=str(home), CUTEAFD_DEV_CONTAINER_NAME=name,
+               HF_HOME="/mnt/sparknest/hf-home", CUTEAFD_DEV_MEMORY="60g")
+    log(f"verify in the dev container {name} under the {socket.gethostname()} lock")
+    try:
+        subprocess.run(command, cwd=checkout, env=env, check=True)
+    finally:
+        subprocess.run(["docker", "stop", "-t", "30", name], capture_output=True)
+
+
+def main(args):
+    options = hub_lfs.UploadOptions(args.upload_workers, args.upload_batch_files)
+    if not publishing.MIN_BATCH_FILES <= options.batch_files <= publishing.MAX_BATCH_FILES:
+        raise ValueError(f"publish batches hold {publishing.MIN_BATCH_FILES} to {publishing.MAX_BATCH_FILES} files")
+    release = Release(args.recipe, args.root, args.package, args.repo, args.card, baseline=args.baseline,
+                      discard=args.discard, options=options)
+    return release.dry_run() if args.dry_run else release.run()
+

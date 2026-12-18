@@ -150,23 +150,26 @@ def test_hub_side_oid_mismatch_fails_verification(package):
 
 
 @needs_sdk
-def test_private_flag_reaches_repo_creation_and_is_enforced(package):
+def test_repositories_are_created_public_and_a_private_one_is_refused(package):
     hub = FakeHub()
-    assert run(package, hub, private=True)["private"] is True
-    assert hub.created == [(REPO, True)] and hub.private is True
-    public = FakeHub()
-    public.private = True  # A pre-existing private repo cannot be filled as public.
+    assert run(package, hub)["private"] is False
+    assert hub.created == [(REPO, False)] and hub.private is False
+    private = FakeHub()
+    private.private = True  # A pre-existing private repo cannot be filled.
     with pytest.raises(ValueError, match="not public"):
-        run(package, public)
-    assert public.batches == []
+        run(package, private)
+    assert private.batches == []
+    with pytest.raises(SystemExit):
+        cli.main(["publish", str(package.output), "--repo", REPO, "--baseline", str(package.baseline),
+                  "--root", str(package.root), "--private"])
 
 
 def test_dry_run_prints_plan_and_touches_nothing(package, capsys, monkeypatch):
     monkeypatch.setattr(publish, "publish", lambda *a, **k: pytest.fail("dry run uploaded"))
     cli.main(["publish", str(package.output), "--repo", REPO, "--baseline", str(package.baseline),
-              "--root", str(package.root), "--private", "--dry-run", "--upload-batch-files", "32"])
+              "--root", str(package.root), "--dry-run", "--upload-batch-files", "32"])
     plan = json.loads(capsys.readouterr().out)
-    assert plan["status"] == "dry-run" and plan["private"] is True and plan["workers"] == 16
+    assert plan["status"] == "dry-run" and plan["workers"] == 16
     assert [f["name"] for f in plan["files"]][:5] == [f"experts-{i:05d}.safetensors" for i in (4, 3, 2, 1, 0)]
     assert [b["files"] for b in plan["batches"]] == [7]
     small = publish.plan(package.output, package.baseline, hub_lfs.UploadOptions(batch_files=4))[0]
@@ -182,7 +185,7 @@ def test_cli_defaults_pin_http_lfs_16_workers_and_batch_range(package, monkeypat
     monkeypatch.setattr(publish, "publish", lambda *a, **k: seen.update(k) or dict(status="passed"))
     cli.main(["publish", str(package.output), "--repo", REPO, "--baseline", str(package.baseline),
               "--root", str(package.root)])
-    assert (seen["options"].workers, seen["options"].batch_files, seen["private"]) == (16, 48, False)
+    assert (seen["options"].workers, seen["options"].batch_files) == (16, 48) and "private" not in seen
     with pytest.raises(ValueError, match="32 to 64"):
         cli.main(["publish", str(package.output), "--repo", REPO, "--baseline", str(package.baseline),
                   "--root", str(package.root), "--upload-batch-files", "8"])
@@ -232,10 +235,9 @@ def test_loader_pending_verification_is_accepted_and_recorded(package):
 def test_loader_pending_dry_run_is_accepted_without_the_hub(package):
     loader_pending(package)
     args = SimpleNamespace(dry_run=True, root=package.root, output=package.output, baseline=package.baseline,
-                           repo=REPO, private=False, upload_workers=16, upload_batch_files=32)
+                           repo=REPO, upload_workers=16, upload_batch_files=32)
     result = publish.main(args)
     assert result["status"] == "dry-run" and result["verification"]["loader"] == "not run"
-    assert result["private"] is False
 
 
 @pytest.mark.parametrize("changes", [dict(package=None), dict(golden_decode=None), dict(heldout=None),

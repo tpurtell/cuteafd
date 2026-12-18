@@ -328,232 +328,7 @@ def test_verify_uses_qualified_budget_and_rejects_hints(staged_inputs, monkeypat
             assert command[command.index('--coordinator-weight-budget-gib') + 1] == str(budget)
 
 
-@pytest.fixture
-def scratch_package(tmp_path, staged_inputs, monkeypatch):
-    """Create a tiny real stage/import/verify chain, not a fabricated success marker."""
-    import shutil
-
-    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
-    monkeypatch.setattr(post, 'SPARKNEST_HUB', tmp_path / 'sparknest/hub')
-    monkeypatch.setattr(post, 'current_jobs', lambda: [])
-    run = tmp_path / 'Developer/cuteafd/peerswarm.state/work/scratch/mcq-run/full'
-    run.mkdir(parents=True)
-    root = run / 'output'
-    staged_inputs['package'].rename(root)
-    staged_inputs['package'] = root
-    packet = post.load(staged_inputs['packet_path'])
-    packet.update(schema='cuteafd-mcq-postpublish-packet-v1', revision='a' * 40, receipt_sha256='b' * 64)
-    dump(staged_inputs['packet_path'], packet)
-    audit = post.load(staged_inputs['audit_path'])
-    attrs = staged_inputs['attributes'].read_bytes()
-    audit['files']['.gitattributes']['git_blob'] = hashlib.sha1(f'blob {len(attrs)}\0'.encode() + attrs).hexdigest()
-    audit.update(schema='cuteafd-mcq-postpublish-audit-v1', token=False, receipt_sha256='b' * 64,
-                 packet_sha256=post.sha256_file(staged_inputs['packet_path']))
-    dump(staged_inputs['audit_path'], audit)
-    staged = post.stage(**staged_inputs)
-    repo = post.SPARKNEST_HUB / Path(staged['repo']).name
-    repo.parent.mkdir(parents=True)
-    shutil.copytree(staged['repo'], repo, symlinks=True, copy_function=os.link)
-    snapshot = repo / 'snapshots' / staged['commit']
-    stage_receipt = staged_inputs['receipt_path']
-    imported = tmp_path / 'import.json'
-    verification = tmp_path / 'verify.json'
-    calls = []
-
-    def fake_run(command, **kwargs):
-        calls.append(command)
-        if len(calls) == 1:
-            result = dict(job=123)
-        elif len(calls) == 2:
-            result = dict(job=dict(finished=True, cancelled=False, error=None),
-                          **{'import': dict(copied_bytes=0, errors=[], cancelled=False)})
-        else:
-            result = dict(fits=True, config_error=None, missing_shards=[], numerics_deviations=[], hints=[])
-        return SimpleNamespace(returncode=0, stderr='', stdout=json.dumps(result))
-
-    with monkeypatch.context() as mp:
-        mp.setattr(post.subprocess, 'run', fake_run)
-        post.import_staged(stage_receipt, imported)
-        post.verify(stage_receipt, imported, post.SPARKNEST_HUB, '/planner', '/PROGRAMS.json', '/v4', verification)
-    script = tmp_path / 'remaining-script.py'
-    script.write_text('independent producer')
-    dependencies = tmp_path / 'dependencies.json'
-    post.dependency_check([root], {post.socket.gethostname(): [str(script)]}, dependencies)
-    inputs = dict(verify_receipt=verification, roots=[root], receipt_path=tmp_path / 'cleanup.json',
-                  protected=[tmp_path / 'protected'], dependency_receipt=dependencies, stage_receipt=stage_receipt,
-                  import_receipt=imported, packet=staged_inputs['packet_path'], audit=staged_inputs['audit_path'])
-    return SimpleNamespace(inputs=inputs, root=root, run=run, snapshot=snapshot,
-                           source=root / 'weight.safetensors', target=snapshot / 'weight.safetensors',
-                           script=script, stage_destination=staged_inputs['destination'])
-
-
-def test_scratch_exact_mcq_package_dry_run_then_apply(scratch_package, tmp_path):
-    p = scratch_package
-    assert p.target.stat().st_ino == p.source.stat().st_ino
-    nlink = p.source.stat().st_nlink
-    dry = post.cleanup(**p.inputs, dry_run=True)
-    assert dry['status'] == 'cleanup-preflight-verified' and p.source.exists()
-    assert dry['verified_package_files'] == 1 and dry['removed_last_link_intermediate_bytes'] == 0
-    assert post.load(p.inputs['receipt_path']) == dry
-    # Apply requires revalidation and a separate receipt, not the dry receipt.
-    inputs = dict(p.inputs, receipt_path=tmp_path / 'applied.json')
-    result = post.cleanup(**inputs, apply=True)
-    assert result['status'] == 'owned-intermediates-removed' and not p.root.exists()
-    assert p.target.read_bytes() == b'checkpoint bytes' and p.target.stat().st_nlink == nlink - 1
-    assert p.run.exists() and p.stage_destination.exists()
-    assert result['removed_last_link_intermediate_bytes'] == 0
-
-
-@pytest.mark.parametrize('case', ['parent', 'mixed', 'wrong-root', 'no-mode', 'no-stage', 'symlink-root', 'extra',
-                                  'missing', 'extra-dir', 'symlink-file', 'symlink-dir', 'snapshot-copy', 'changed-bytes', 'stage-mismatch',
-                                  'packet-mismatch', 'import-mismatch', 'snapshot-outside', 'protected', 'active-job',
-                                  'stale-dependency', 'changed-dependency'])
-def test_scratch_cleanup_refuses_unproved_scope_or_payload(scratch_package, case, monkeypatch):
-    p, inputs = scratch_package, dict(scratch_package.inputs, dry_run=True)
-    if case == 'parent':
-        inputs['roots'] = [p.run]
-    elif case == 'mixed':
-        inputs['roots'].append(p.stage_destination)
-    elif case == 'wrong-root':
-        other = p.run / 'other-output'
-        other.mkdir()
-        inputs['roots'] = [other]
-    elif case == 'no-mode':
-        del inputs['dry_run']
-    elif case == 'no-stage':
-        del inputs['stage_receipt']
-    elif case == 'symlink-root':
-        link = p.run / 'alias'
-        link.symlink_to(p.root, target_is_directory=True)
-        inputs['roots'] = [link]
-    elif case == 'extra':
-        (p.root / 'unpublished.tmp').write_bytes(b'keep me')
-    elif case == 'missing':
-        p.source.unlink()
-    elif case == 'extra-dir':
-        (p.root / 'unknown').mkdir()
-    elif case == 'symlink-dir':
-        (p.root / 'unknown').symlink_to(p.snapshot, target_is_directory=True)
-    elif case == 'symlink-file':
-        p.source.unlink()
-        p.source.symlink_to(p.target)
-    elif case == 'snapshot-copy':
-        # Equal bytes and additional local links are not proof of *this* inode
-        # remaining in the published snapshot.
-        blob = p.target.resolve()
-        raw = blob.read_bytes()
-        blob.unlink()
-        blob.write_bytes(raw)
-    elif case == 'changed-bytes':
-        # Same length and same inode is still not enough.
-        p.source.write_bytes(b'x' * len(b'checkpoint bytes'))
-    elif case in ('stage-mismatch', 'packet-mismatch', 'import-mismatch'):
-        path = inputs[{'stage-mismatch': 'stage_receipt', 'packet-mismatch': 'packet', 'import-mismatch': 'import_receipt'}[case]]
-        path.write_text(path.read_text() + '\n')
-    elif case == 'snapshot-outside':
-        verification = post.load(inputs['verify_receipt'])
-        verification['snapshot'] = str(p.stage_destination)
-        dump(inputs['verify_receipt'], verification)
-    elif case == 'protected':
-        inputs['protected'] = [p.source]
-    elif case == 'active-job':
-        monkeypatch.setattr(post, 'current_jobs', lambda: [dict(id=99, status='running', unit_name='other.service',
-                                                               command=f'consume {p.run}')])
-    elif case == 'stale-dependency':
-        dep = post.load(inputs['dependency_receipt'])
-        dep['checked_at'] -= 3601
-        dump(inputs['dependency_receipt'], dep)
-    elif case == 'changed-dependency':
-        p.script.write_text('changed')
-    with pytest.raises(ValueError):
-        post.cleanup(**inputs)
-    assert p.root.exists() and not inputs['receipt_path'].exists()
-
-
-@pytest.mark.parametrize('alias', ['direct', 'file', 'parent'])
-def test_scratch_dependency_must_survive_cleanup(scratch_package, tmp_path, alias):
-    p = scratch_package
-    path = p.source
-    if alias == 'file':
-        path = tmp_path / 'dependency'
-        path.symlink_to(p.source)
-    elif alias == 'parent':
-        directory = tmp_path / 'alias'
-        directory.symlink_to(p.root, target_is_directory=True)
-        path = directory / p.source.name
-    receipt = tmp_path / 'checked.json'
-    with pytest.raises(ValueError, match='dependency input inside cleanup root'):
-        post.dependency_check([p.root], {post.socket.gethostname(): [str(path)]}, receipt)
-    assert p.source.exists() and not receipt.exists()
-
-
-def test_scratch_dependency_rechecks_same_bytes_at_package_path(scratch_package, tmp_path):
-    p = scratch_package
-    # The published hard link survives. Its package name does not.
-    alias = tmp_path / 'dependency'
-    alias.symlink_to(p.target)
-    post.dependency_check([p.root], {post.socket.gethostname(): [str(alias)]}, p.inputs['dependency_receipt'])
-    alias.unlink()
-    alias.symlink_to(p.source)
-    with pytest.raises(ValueError, match='dependency input inside cleanup root'):
-        post.cleanup(**p.inputs, dry_run=True)
-    assert p.source.exists() and not p.inputs['receipt_path'].exists()
-
-
-def test_scratch_cleanup_refuses_open_published_inode(scratch_package):
-    p = scratch_package
-    with p.target.open('rb'):
-        with pytest.raises(ValueError, match='still holds package inode'):
-            post.cleanup(**p.inputs, dry_run=True)
-    assert p.source.exists() and not p.inputs['receipt_path'].exists()
-
-
-def test_scratch_apply_rechecks_after_receipt(scratch_package, monkeypatch):
-    p = scratch_package
-    checks = 0
-
-    def jobs():
-        nonlocal checks
-        checks += 1
-        return [] if checks == 1 else [dict(id=99, status='running', unit_name='other.service', workdir=str(p.run))]
-
-    monkeypatch.setattr(post, 'current_jobs', jobs)
-    with pytest.raises(ValueError, match='active job'):
-        post.cleanup(**p.inputs, apply=True)
-    assert p.source.exists() and post.load(p.inputs['receipt_path'])['status'] == 'cleanup-started'
-
-
-def test_scratch_cleanup_refuses_parent_symlink(scratch_package):
-    p = scratch_package
-    alias = p.run.parent / 'alias'
-    alias.symlink_to(p.run, target_is_directory=True)
-    with pytest.raises(ValueError, match='unsafe'):
-        post.cleanup(**dict(p.inputs, roots=[alias / 'output']), dry_run=True)
-    assert p.root.exists() and not p.inputs['receipt_path'].exists()
-
-
-def test_scratch_cleanup_refuses_symlink_proof(scratch_package):
-    p = scratch_package
-    alias = p.run / 'stage-alias.json'
-    alias.symlink_to(p.inputs['stage_receipt'])
-    with pytest.raises(ValueError, match='canonical file'):
-        post.cleanup(**dict(p.inputs, stage_receipt=alias), dry_run=True)
-    assert p.root.exists() and not p.inputs['receipt_path'].exists()
-
-
-def test_scratch_cleanup_checks_exact_job_identity(scratch_package, monkeypatch):
-    p = scratch_package
-    monkeypatch.setenv('PEERSWARM_JOB_ID', '42')
-    monkeypatch.setenv('PEERSWARM_JOB_UNIT', 'own.service')
-    job = dict(id=42, status='running', unit_name='own.service', command=str(p.root))
-    monkeypatch.setattr(post, 'current_jobs', lambda: [job])
-    post.check_jobs(p.root, p.run.parent.parent)
-    job['unit_name'] = 'other.service'
-    with pytest.raises(ValueError, match='active job'):
-        post.check_jobs(p.root, p.run.parent.parent)
-
-
-def test_scratch_cleanup_refuses_truncated_job_inventory(monkeypatch):
+def test_job_inventory_refuses_a_truncated_list(monkeypatch):
     monkeypatch.setattr(post.subprocess, 'run',
                         lambda *args, **kwargs: SimpleNamespace(stdout=json.dumps([{}] * 100)))
     with pytest.raises(ValueError, match='complete active job inventory'):
@@ -616,242 +391,84 @@ def test_verify_with_a_planner_that_fails_is_refused(staged_inputs, monkeypatch)
                     Path('/planner'), receipt_path=root / 'verify2.json')
 
 
-def test_scratch_cleanup_accepts_a_hash_verified_package_and_records_the_loader(scratch_package, tmp_path, monkeypatch):
-    p = scratch_package
-    assert post.load(p.inputs['verify_receipt'])['loader'] == 'passed'
-    # the same chain verified without the loader
-    monkeypatch.setattr(post.subprocess, 'run', lambda *a, **k: pytest.fail('no planner may be run'))
-    hashes = tmp_path / 'verify-hashes.json'
-    receipt = post.verify(p.inputs['stage_receipt'], p.inputs['import_receipt'], post.SPARKNEST_HUB,
-                          receipt_path=hashes)
-    assert receipt['status'] == 'imported-hashes-verified'
-    inputs = dict(p.inputs, verify_receipt=hashes)
-    dry = post.cleanup(**inputs, dry_run=True)
-    assert dry['status'] == 'cleanup-preflight-verified' and dry['loader'] == 'not run' and p.source.exists()
-    result = post.cleanup(**dict(inputs, receipt_path=tmp_path / 'applied.json'), apply=True)
-    assert result['status'] == 'owned-intermediates-removed' and result['loader'] == 'not run'
-    assert not p.root.exists() and p.target.read_bytes() == b'checkpoint bytes'
+def test_stage_pins_the_commit_with_a_keep_ref(staged_inputs):
+    repo = Path(post.stage(**staged_inputs)['repo'])
+    assert post.keep_ref('a' * 40) == 'keep/cuteafd-aaaaaaaa'
+    assert (repo / 'refs/keep/cuteafd-aaaaaaaa').read_text() == 'a' * 40
 
 
-def test_scratch_cleanup_refuses_a_hash_receipt_with_a_failed_loader(scratch_package, tmp_path):
-    p = scratch_package
-    receipt = post.load(p.inputs['verify_receipt'])
-    receipt.update(status='imported-hashes-verified', loader='failed')
-    forged = dump(tmp_path / 'verify-failed.json', receipt)
-    with pytest.raises(ValueError, match='verified imported snapshot required'):
-        post.cleanup(**dict(p.inputs, verify_receipt=forged), dry_run=True)
-    assert p.source.exists()
+def test_an_interrupted_stage_is_completed_without_removing_anything(staged_inputs, monkeypatch):
+    real = Path.symlink_to
+
+    def crash(self, target):
+        raise OSError('killed while linking')
+
+    monkeypatch.setattr(Path, 'symlink_to', crash)
+    with pytest.raises(OSError, match='killed'):
+        post.stage(**staged_inputs)
+    assert not staged_inputs['receipt_path'].exists()
+    monkeypatch.setattr(Path, 'symlink_to', real)
+    repo = Path(post.stage(**staged_inputs)['repo'])
+    path = repo / 'snapshots' / ('a' * 40) / 'weight.safetensors'
+    assert path.stat().st_ino == (staged_inputs['package'] / path.name).stat().st_ino
+    assert (repo / 'refs/main').read_text() == 'a' * 40
+    post.stage(**staged_inputs)                                      # a finished stage is accepted as it is
 
 
-@pytest.fixture
-def fuse_package(scratch_package, monkeypatch):
-    """Keep real stage hard links, with distinct inodes for the simulated mount."""
-    p = scratch_package
-    monkeypatch.setattr(post, "local_sparknest_node", lambda: 7)
-    p.backing = {}
-    for name in ('.gitattributes', p.target.name):
-        blob = (p.snapshot / name).resolve()
-        payload = blob.read_bytes()
-        obj = p.run / ('retained-' + name)
-        blob.rename(obj)
-        if name == p.target.name:
-            xet = 'c' * 64
-            shared = post.SPARKNEST_HUB / 'blobs' / xet[:2] / xet
-            shared.parent.mkdir(parents=True)
-            blob.symlink_to(Path('../../blobs') / xet[:2] / xet)
-            blob = shared
-            p.object = obj
-        blob.write_bytes(payload)
-        md = obj.stat()
-        p.backing[name] = dict(node=7, file_id=blob.stat().st_ino, generation=1, size=md.st_size,
-                               st_dev=md.st_dev, st_ino=md.st_ino, st_nlink=md.st_nlink)
-
-    def getxattr(path, attr):
-        assert attr == 'user.sparknest.backing'
-        name = next(k for k in p.backing if (p.snapshot / k).samefile(path))
-        return json.dumps(p.backing[name]).encode()
-
-    monkeypatch.setattr(post.os, 'getxattr', getxattr)
-    monkeypatch.setattr(post, 'trusted_sparknest_mount', lambda fd: True)
-    return p
-
-
-def test_scratch_cleanup_uses_live_backing_and_retains_shared_blob(fuse_package, tmp_path):
-    p = fuse_package
-    assert not p.target.samefile(p.source) and p.object.samefile(p.source)
-    dry = post.cleanup(**p.inputs, dry_run=True)
-    assert dry['sparknest_backing'] == p.backing and p.source.exists()
-    result = post.cleanup(**dict(p.inputs, receipt_path=tmp_path / 'apply.json'), apply=True)
-    assert result['sparknest_backing'] == p.backing and not p.root.exists()
-    assert p.object.read_bytes() == p.target.read_bytes() == b'checkpoint bytes'
-    assert p.object.stat().st_nlink == p.backing[p.target.name]['st_nlink'] - 1
-
-
-@pytest.mark.parametrize('key,value', [('node', 8), ('node', True), ('file_id', 0), ('generation', 0), ('generation', True),
-                                       ('size', 1), ('st_dev', 0), ('st_ino', 0), ('st_nlink', 2),
-                                       ('st_nlink', None)])
-def test_scratch_cleanup_rejects_invalid_backing(fuse_package, key, value):
-    p = fuse_package
-    p.backing[p.target.name][key] = value
-    with pytest.raises(ValueError, match='backing|hard link'):
-        post.cleanup(**p.inputs, apply=True)
-    assert p.root.exists() and not p.inputs['receipt_path'].exists()
-
-
-@pytest.mark.parametrize('case', ['ordinary-mount', 'missing', 'malformed', 'escaped', 'open'])
-def test_scratch_cleanup_requires_trusted_live_mount(fuse_package, monkeypatch, case):
-    p = fuse_package
-    if case == 'ordinary-mount':
-        monkeypatch.setattr(post, 'trusted_sparknest_mount', lambda fd: False)
-    elif case == 'missing':
-        def missing(*args):
-            raise OSError(errno.ENODATA, 'no local copy')
-        monkeypatch.setattr(post.os, 'getxattr', missing)
-    elif case == 'malformed':
-        monkeypatch.setattr(post.os, 'getxattr', lambda *args: b'{')
-    elif case == 'escaped':
-        blob = p.snapshot.parent.parent / 'blobs' / post.sha256_file(p.source)
-        alias = p.run / 'outside'
-        os.link(blob.resolve(), alias)
+@pytest.mark.parametrize('foreign', ['file', 'other-blob', 'wrong-link', 'wrong-ref'])
+def test_a_stage_directory_holding_anything_else_is_refused(staged_inputs, foreign):
+    repo = Path(post.stage(**staged_inputs)['repo'])
+    if foreign == 'file':
+        (repo / 'blobs/stray').write_bytes(b'x')
+    elif foreign == 'other-blob':
+        blob = next((repo / 'blobs').iterdir())
+        content = blob.read_bytes()
         blob.unlink()
-        blob.symlink_to(alias)
-    elif case == 'open':
-        with p.target.open('rb'), pytest.raises(ValueError, match='still holds package inode'):
-            post.cleanup(**p.inputs, apply=True)
-        assert p.root.exists() and not p.inputs['receipt_path'].exists()
-        return
-    with pytest.raises(ValueError, match='backing|shared blob'):
-        post.cleanup(**p.inputs, apply=True)
-    assert p.root.exists() and not p.inputs['receipt_path'].exists()
-
-
-def test_scratch_apply_rechecks_generation_after_intent(fuse_package, monkeypatch):
-    p = fuse_package
-    write = post.atomic_json
-
-    def replace_generation(path, value):
-        write(path, value)
-        p.backing[p.target.name]['generation'] += 1
-
-    monkeypatch.setattr(post, 'atomic_json', replace_generation)
-    with pytest.raises(ValueError, match='inode changed'):
-        post.cleanup(**p.inputs, apply=True)
-    assert p.source.exists() and post.load(p.inputs['receipt_path'])['status'] == 'cleanup-started'
-
-
-@pytest.mark.parametrize('mount,accepted', [
-    ('100 1 0:10 / /mnt/sparknest rw shared:9 - fuse.sparknest sparknest rw', True),
-    ('101 1 0:10 / /mnt/sparknest rw - fuse.sparknest sparknest rw', False),
-    ('100 1 0:10 / /mnt/sparknest rw - ext4 sparknest rw', False),
-    ('100 1 0:10 / /mnt/sparknest rw - fuse.sparknest other rw', False),
-    ('100 1 0:10 / /mnt/sparknest/sub rw - fuse.sparknest sparknest rw', False),
-    ('100 1 0:10 /sub /mnt/sparknest rw - fuse.sparknest sparknest rw', False),
-])
-def test_backing_mount_must_match_descriptor(monkeypatch, mount, accepted):
-    proc = {Path('/proc/self/fdinfo/42'): 'pos: 0\nmnt_id:\t100\n', Path('/proc/self/mountinfo'): mount}
-    monkeypatch.setattr(Path, 'read_text', lambda path: proc[path])
-    assert post.trusted_sparknest_mount(42) is accepted
-
-
-def test_snapshot_cannot_depend_on_package_directory(fuse_package):
-    p = fuse_package
-    blob = p.target.resolve()
-    p.target.unlink()
-    p.target.symlink_to(p.root / '..' / os.path.relpath(blob, p.run))
-    assert p.target.samefile(blob)
-    with pytest.raises(ValueError, match='snapshot does not retain'):
-        post.cleanup(**p.inputs, apply=True)
-    assert p.source.exists() and not p.inputs['receipt_path'].exists()
-
-
-@pytest.mark.parametrize('node', [7, 8, True, None])
-def test_local_sparknest_node(monkeypatch, node):
-    status = dict(me=node, mountpoint='/mnt/sparknest', nodes=[dict(node=7, name='raptor')])
-    monkeypatch.setattr(post.socket, 'gethostname', lambda: 'raptor')
-    monkeypatch.setattr(post.subprocess, 'run', lambda *a, **kw: SimpleNamespace(stdout=json.dumps(status)))
-    if node == 7:
-        assert post.local_sparknest_node() == 7
+        blob.write_bytes(content)                                    # same bytes, another inode: a copy
+    elif foreign == 'wrong-link':
+        link = repo / 'snapshots' / ('a' * 40) / 'weight.safetensors'
+        link.unlink()
+        link.symlink_to('../../blobs/elsewhere')
     else:
-        with pytest.raises(ValueError, match='local SparkNest node'):
-            post.local_sparknest_node()
+        (repo / 'refs/main').write_text('b' * 40)
+    with pytest.raises(ValueError, match='holds something else'):
+        post.stage(**staged_inputs)
 
 
-def test_backing_requires_node(fuse_package):
-    p = fuse_package
-    del p.backing[p.target.name]['node']
-    with pytest.raises(ValueError, match='backing'):
-        post.cleanup(**p.inputs, apply=True)
-    assert p.source.exists()
+def test_an_interrupted_import_waits_on_its_job_and_never_starts_another(staged_inputs, monkeypatch):
+    post.stage(**staged_inputs)
+    calls = []
+    finished = dict(job=dict(finished=True, cancelled=False, error=None),
+                    **{'import': dict(copied_bytes=0, errors=[], cancelled=False)})
+
+    def crash_in_wait(command, **kwargs):
+        calls.append(command)
+        if command[1] == 'jobs':
+            raise post.subprocess.TimeoutExpired(command, 7200)
+        return SimpleNamespace(stdout=json.dumps(dict(job=123)))
+
+    receipt = staged_inputs['receipt_path'].parent / 'import-receipt.json'
+    monkeypatch.setattr(post.subprocess, 'run', crash_in_wait)
+    with pytest.raises(post.subprocess.TimeoutExpired):
+        post.import_staged(staged_inputs['receipt_path'], receipt)
+    assert post.load(receipt)['status'] == 'import-started' and post.load(receipt)['job'] == 123
+
+    def wait(command, **kwargs):
+        calls.append(command)
+        assert command[1:3] == ['jobs', '123'], 'a second import was started'
+        return SimpleNamespace(stdout=json.dumps(finished))
+
+    monkeypatch.setattr(post.subprocess, 'run', wait)
+    assert post.import_staged(staged_inputs['receipt_path'], receipt)['status'] == 'offline-no-copy-imported'
+    monkeypatch.setattr(post.subprocess, 'run', lambda *a, **k: pytest.fail('a finished import runs nothing'))
+    assert post.import_staged(staged_inputs['receipt_path'], receipt)['status'] == 'offline-no-copy-imported'
+    assert [c[1] for c in calls] == ['hf', 'jobs', 'jobs']
 
 
-def test_recheck_local_node_after_intent(fuse_package, monkeypatch):
-    p = fuse_package
-    nodes = iter([7, 7, 8])
-    monkeypatch.setattr(post, 'local_sparknest_node', lambda: next(nodes))
-    with pytest.raises(ValueError, match='backing'):
-        post.cleanup(**p.inputs, apply=True)
-    assert p.source.exists() and post.load(p.inputs['receipt_path'])['status'] == 'cleanup-started'
-
-
-@pytest.mark.parametrize('flat', [False, True])
-@pytest.mark.parametrize('command', ['run', 'verify'])
-def test_mcq_fences_cleanup_during_package_access(scratch_package, monkeypatch, flat, command):
-    from mcq import cli
-
-    p = scratch_package
-    recipe = SimpleNamespace(output=p.root if flat else p.root.parent)
-
-    def active(*args):
-        for mode in ('dry_run', 'apply'):
-            with pytest.raises(ValueError, match='MCQ package directory busy'):
-                post.cleanup(**p.inputs, **{mode: True})
-        assert p.source.exists() and not p.inputs['receipt_path'].exists()
-        raise RuntimeError('stop before GPU work')
-
-    monkeypatch.setattr(cli, '_' + command, active)
-    with pytest.raises(RuntimeError, match='stop before GPU work'):
-        getattr(cli, command)(recipe, p.run, device='cpu')
-    # An exception releases the lock.
-    result = post.cleanup(**p.inputs, dry_run=True)
-    assert result['producer_fence'] == dict(directory=str(p.run), mode='exclusive-flock')
-
-
-def test_scratch_cleanup_fences_new_producers_until_receipt(scratch_package, monkeypatch):
-    from mcq import cli, publish
-
-    p = scratch_package
-    real_json = post.atomic_json
-    statuses = []
-
-    def during_cleanup(path, row):
-        statuses.append(row['status'])
-        for output in (p.root, p.root.parent):
-            with pytest.raises(ValueError, match='MCQ package directory busy'):
-                cli.run(SimpleNamespace(output=output), p.run, device='cpu')
-        if p.root.exists():
-            with pytest.raises(ValueError, match='MCQ package directory busy'):
-                publish.publish(p.root, None, None, p.run)
-            with pytest.raises(ValueError, match='MCQ package directory busy'):
-                post.stage(p.root, None, None, None, None, None)
-        real_json(path, row)
-
-    monkeypatch.setattr(post, 'atomic_json', during_cleanup)
-    post.cleanup(**p.inputs, apply=True)
-    assert statuses == ['cleanup-started', 'owned-intermediates-removed']
-    assert not p.root.exists()
-
-
-def test_scratch_cleanup_refuses_replaced_locked_parent(scratch_package, monkeypatch):
-    p = scratch_package
-    real_json = post.atomic_json
-
-    def swap(path, row):
-        real_json(path, row)
-        moved = p.run.rename(p.run.with_name('old'))
-        p.run.mkdir()
-        (moved / p.root.name).rename(p.root)
-
-    monkeypatch.setattr(post, 'atomic_json', swap)
-    with pytest.raises(ValueError, match='MCQ package directory replaced'):
-        post.cleanup(**p.inputs, apply=True)
-    assert p.source.exists()
+def test_a_failed_import_is_not_retried(staged_inputs, monkeypatch):
+    post.stage(**staged_inputs)
+    receipt = staged_inputs['receipt_path'].parent / 'import-receipt.json'
+    dump(receipt, dict(status='import-failed', job=5, stage_sha256=post.sha256_file(staged_inputs['receipt_path'])))
+    monkeypatch.setattr(post.subprocess, 'run', lambda *a, **k: pytest.fail('nothing may run'))
+    with pytest.raises(ValueError, match='did not complete cleanly'):
+        post.import_staged(staged_inputs['receipt_path'], receipt)

@@ -17,7 +17,10 @@ with the gate venv, which has the pinned hub::
     PEERSWARM_STATE=<root>/peerswarm.state
     $PEERSWARM_STATE/caches/gate-venv/bin/python -m quantization.mcq publish \
         <package-dir> --repo ORG/NAME --baseline <package>.sha256 --root <run-root> --dry-run
-    # then the same without --dry-run (add --private for a private repository)
+    # then the same without --dry-run
+
+Repositories are public: a repository that exists and is private is refused.
+``python -m quantization.mcq release`` runs this step with the rest of the release.
 
 --root is the MCQ run root: it must hold the verification.json of this package with every package check passed; the loader check (``verify --planner``) is not required, and the receipt records whether it ran (run verify with --baseline FILE: it records every file's size and sha256, weights from the baseline; publish recomputes them and refuses any added, missing or changed file; a report without an inventory needs verify re-run) (publish state and receipt go under root/publish). Run it detached (``peerswarm job run --host maxq``), and repeat the same command
 to resume; ``HF_HUB_OFFLINE`` must be unset.
@@ -152,14 +155,14 @@ def require_verified(root, output, baseline, ignore=IGNORE_PATTERNS):
     return dict(status=status, loader="passed" if status == "passed" else "not run")
 
 
-def publish(output, repo, baseline, root, *, private=False, options=None, api=None, ignore=IGNORE_PATTERNS):
-    """Create the repository if needed, upload every batch, verify on the Hub, write the receipt."""
+def publish(output, repo, baseline, root, *, options=None, api=None, ignore=IGNORE_PATTERNS):
+    """Create the public repository if needed, upload every batch, verify on the Hub, write the receipt."""
     output = Path(output).resolve(strict=True)
     with package_fence(output.parent):
-        return _publish(output, repo, baseline, root, private, options, api, ignore)
+        return _publish(output, repo, baseline, root, options, api, ignore)
 
 
-def _publish(output, repo, baseline, root, private, options, api, ignore):
+def _publish(output, repo, baseline, root, options, api, ignore):
     from hub_requirements import use_http_lfs
     use_http_lfs()  # HF_HUB_DISABLE_XET=1 before the SDK is imported or used.
     options = options or hub_lfs.UploadOptions()
@@ -174,15 +177,15 @@ def _publish(output, repo, baseline, root, private, options, api, ignore):
     if api is None:
         from huggingface_hub import HfApi
         api = HfApi()
-    api.create_repo(repo, repo_type="model", exist_ok=True, private=private)
+    api.create_repo(repo, repo_type="model", exist_ok=True, private=False)
     weights = {name: digest for name, digest in digests.items() if name.endswith(".safetensors")}
     hub_lfs.upload_folder(api, repo, output, ignore_patterns=list(ignore), state=state, digests=weights,
-                          commit_message=COMMIT_MESSAGE, options=options, private=private)
+                          commit_message=COMMIT_MESSAGE, options=options, private=False)
     info = api.repo_info(repo, repo_type="model")
-    if bool(info.private) != private:
-        raise ValueError("the repository's visibility differs from the request")
+    if info.private:
+        raise ValueError("the repository is private; quant repositories are public")
     verified = verify_remote(api, repo, info.sha, paths, digests, small)
-    receipt = dict(schema=SCHEMA, status="passed", repo=repo, private=private, revision=info.sha,
+    receipt = dict(schema=SCHEMA, status="passed", repo=repo, private=False, revision=info.sha,
                    workers=options.workers, batch_files=options.batch_files, xet=False,
                    files=len(verified), total_bytes=summary["total_bytes"], verification=verification,
                    baseline=str(Path(baseline).resolve()),
@@ -204,7 +207,6 @@ def main(args):
         with package_fence(Path(args.output).resolve().parent):
             verification = require_verified(args.root, args.output, args.baseline)
             summary = plan(args.output, args.baseline, options)[0]
-        return dict(status="dry-run", repo=args.repo, private=args.private, xet=False, verification=verification,
-                    **summary)
-    receipt = publish(args.output, args.repo, args.baseline, args.root, private=args.private, options=options)
+        return dict(status="dry-run", repo=args.repo, xet=False, verification=verification, **summary)
+    receipt = publish(args.output, args.repo, args.baseline, args.root, options=options)
     return {key: value for key, value in receipt.items() if key != "manifest"}

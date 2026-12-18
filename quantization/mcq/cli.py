@@ -2,6 +2,8 @@
 and ``python -m quantization.mcq publish OUTPUT --repo ORG/NAME --baseline FILE --root RUN_ROOT/packages/NAME [--dry-run]``
 and ``python -m quantization.mcq postpublish-inputs --root RUN_ROOT/packages/NAME`` (the packet and the token-free Hub audit
 that ``mc_postpublish.py stage`` takes; see ``postpublish_inputs.py``)
+and ``python -m quantization.mcq release --recipe RECIPE --root RUN_ROOT --package NAME --repo ORG/NAME --card CARD``
+(a finished package to a public, verified, imported, pinned and cleaned-up release in one resumable command; ``release.py``)
 
 One recipe file names everything that decides the output: the adapter, the
 source snapshot path, the codebooks, the expert width, the core widths, the
@@ -18,7 +20,8 @@ orchestration. Each package's verification and publication receipts live under
 Order: ``corpus`` (render the panel), ``audit``, ``run`` (``--layers N`` for a pilot over the leading
 layers), then ``verify --codebook NAME`` per package. A run starts with the layer probe (``probe.py``; the
 ``probe`` command does it alone) unless the run root holds its receipt, and goes on from its journal after a
-crash (``supervise.py``). Publishing (``publish``; its environment and run recipe are in ``publish.py``) is a separate step after a verification whose package checks all passed (the loader check is optional).
+crash (``supervise.py``). ``release`` then does the rest: card, baseline, ``verify --baseline``, ``publish``,
+``postpublish-inputs``, the SparkNest stage, import and checks, and the removal of what the run owns.
 """
 from __future__ import annotations
 
@@ -37,7 +40,7 @@ import _thread
 import time
 import tomllib
 
-from . import allocate, naming, postpublish_inputs, profiles, publish as publishing, rotation as rotating, supervise
+from . import allocate, naming, postpublish_inputs, profiles, publish as publishing, release, rotation as rotating, supervise
 import hub_lfs
 from mc_postpublish import package_fence
 
@@ -772,8 +775,8 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m quantization.mcq", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("audit", "corpus", "postpublish-inputs", "probe", "publish", "run",
-                                            "verify"))
+    parser.add_argument("command", choices=("audit", "corpus", "postpublish-inputs", "probe", "publish", "release",
+                                            "run", "verify"))
     parser.add_argument("--recipe", type=Path, help="every command but publish and postpublish-inputs")
     parser.add_argument("--root", required=True, type=Path, help="this run's journal, scratch, corpus and receipts")
     parser.add_argument("--device", default="cuda:0")
@@ -796,10 +799,19 @@ def main(argv=None):
     publication.add_argument("output", nargs="?", type=Path, help="publish: the finished package directory")
     publication.add_argument("--repo", help="publish: target Hub repository, ORG/NAME")
     publication.add_argument("--baseline", type=Path, help="publish: the package's sha256sum baseline file; verify: record the package inventory from it")
-    publication.add_argument("--private", action="store_true", help="publish: create or require a private repository")
-    publication.add_argument("--dry-run", action="store_true", help="publish: print files, sizes and batches only")
+    publication.add_argument("--dry-run", action="store_true",
+                             help="publish: print files, sizes and batches only; release: print the plan only")
     hub_lfs.add_arguments(publication)
+    publication.add_argument("--package", help="release: the package to release, by name (run.json)")
+    publication.add_argument("--card", type=Path, help="release: the approved model card, installed as README.md")
+    publication.add_argument("--discard", action="append", default=[],
+                             help="release: another package of the run that is removed unpublished (repeat)")
     args = parser.parse_args(argv)
+    if args.command == "release":
+        if not (args.recipe and args.package and args.repo and args.card):
+            parser.error("release needs --recipe, --package, --repo and --card")
+        print(json.dumps(release.main(args), sort_keys=True), flush=True)
+        return
     if args.command == "publish":
         if not (args.output and args.repo and args.baseline):
             parser.error("publish needs OUTPUT, --repo and --baseline")
