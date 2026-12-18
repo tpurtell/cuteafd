@@ -447,7 +447,7 @@ def test_fitq_golden_decode_of_the_six_bit_code():
         assert not np.array_equal(t6, expected)
 
 
-@pytest.mark.parametrize("bits,code", [(2, "fitq_q3k2"), (3, "fitq_q3k3"), (2.5, "fitq_t2p5")])
+@pytest.mark.parametrize("bits,code", [(2, "fitq_q3k2"), (3, "fitq_q3k3"), (2.5, "fitq_q3k2p5")])
 def test_fitq_q_golden_decode_takes_the_codebooks_code_not_the_tile_width(bits, code):
     """The FITQ Q codes share the t2 / t3 tile widths (#796): the engine oracle decodes the code
     FITQp writes at that width (Q3), bit for bit with the pinned fork's decode, never the SyAv
@@ -466,6 +466,42 @@ def test_fitq_q_golden_decode_takes_the_codebooks_code_not_the_tile_width(bits, 
             reference.oracle.tile_matrix(reference.oracle.decode_codes(raw, f"fitq_t{bits}")),
             torch.ones((), dtype=torch.float32), f"fitq_t{bits}").numpy()
         assert not np.array_equal(syav, expected)
+
+
+@pytest.mark.parametrize("bits,code", [(2.5, "fitq_q3k2p5"), (3.5, "fitq_q2k3p5"), (4.5, "fitq_q3k4p5"), (5, "fitq_q3k5"),
+                                       (5.5, "fitq_q3k5p5")])
+def test_the_tool_reference_decodes_every_stream_code_as_the_pinned_fork_does(bits, code):
+    """The stream codes of the pinned fork's ``fitq`` codebook, decoded from the format document (``fitq_reference``) and
+    by the fork, bit for bit: random tiles with an all-zero and an all-ones tile among them."""
+    import numpy as np
+    from mcq import fitq_reference
+    codebook = encode.fork.codebook("fitq")
+    assert codebook.code(bits) == code and code in fitq_reference.CODES
+    size = int(32 * bits)
+    raw = bytearray(np.random.default_rng(int(10 * bits)).integers(0, 256, 8 * size, dtype=np.uint8).tobytes())
+    raw[:size], raw[size:2 * size] = bytes(size), b"\xff" * size
+    expected = fitq_reference.decode_tiles(bytes(raw), code)
+    assert expected.dtype == np.float32 and expected.shape == (8, 16, 16)
+    assert np.array_equal(verify.plugin_tiles(codebook, bytes(raw), bits, "cpu").view(np.uint32), expected.view(np.uint32))
+    assert np.array_equal(verify.engine_reference(codebook).decode_tiles(bytes(raw), bits).view(np.uint32),
+                          expected.view(np.uint32))
+
+
+def test_a_q3k2p5_package_never_decodes_as_t2p5():
+    """2.5 bits shares its 40-int16 tile with the SyAv ``fitq_t2p5``: the storage record and the marker name the Q code,
+    and every decoder is chosen by that name, never by the tile size."""
+    import numpy as np
+    from mcq import fitq_reference
+    codebook = encode.fork.codebook("fitq")
+    assert codebook.code(2.5) == "fitq_q3k2p5" and writer.codebook_fields(codebook, 2.5) == {"codebook": "fitq_q3k2p5"}
+    assert int(codebook.marker_tensors(2.5)["fitq"]) == 10325
+    raw = np.random.default_rng(25).integers(0, 256, 8 * 80, dtype=np.uint8).tobytes()
+    q3 = fitq_reference.decode_tiles(raw, "fitq_q3k2p5")
+    reference = verify.engine_reference(codebook)
+    assert np.array_equal(reference.decode_tiles(raw, 2.5).view(np.uint32), q3.view(np.uint32))
+    syav = reference.oracle.format_weight(reference.oracle.tile_matrix(reference.oracle.decode_codes(raw, "fitq_t2p5")),
+                                          torch.ones((), dtype=torch.float32), "fitq_t2p5").numpy()
+    assert not np.array_equal(syav, q3)
 
 
 @pytest.mark.parametrize("bits,code", [(2, "fitq_q3k2"), (3, "fitq_q3k3")])
