@@ -840,6 +840,16 @@ pub struct Bindings<'e, 'a, 's> {
     packed: Option<Vec<super::device::AttentionRows>>,
 }
 
+impl Drop for Bindings<'_, '_, '_> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.pending.take() {
+            if let Some(&spark) = ticket.spark() {
+                self.routed.abort_wave(spark);
+            }
+        }
+    }
+}
+
 pub type FfnTicket = crate::shared::latent_moe::LatentWaveTicket<Spark>;
 
 /// The Spark wave of one FFN, on the routed link's exchange.
@@ -922,8 +932,8 @@ impl crate::shared::latent_moe::LatentCoordinator for LocalLatent<'_, '_, '_, '_
         Ok(())
     }
 
-    fn land_spark(&mut self, _layer: usize, spark: Self::SparkTicket) -> Result<()> {
-        self.binding.routed.finish(&self.binding.local[0], spark)
+    fn land_spark(&mut self, _layer: usize, spark: &Self::SparkTicket) -> Result<()> {
+        self.binding.routed.finish(&self.binding.local[0], *spark)
     }
 
     fn abort_spark(&mut self, _layer: usize, spark: Self::SparkTicket) -> Result<()> {
@@ -1043,8 +1053,8 @@ impl crate::shared::latent_moe::LatentCoordinator for Tp2Latent<'_, '_, '_, '_> 
         }
     }
 
-    fn land_spark(&mut self, _layer: usize, spark: Self::SparkTicket) -> Result<()> {
-        self.binding.routed.finish(&self.binding.local[1], spark)?;
+    fn land_spark(&mut self, _layer: usize, spark: &Self::SparkTicket) -> Result<()> {
+        self.binding.routed.finish(&self.binding.local[1], *spark)?;
         if self.owner == 0 {
             self.binding.transfer(1, "expert combined", self.binding.rows * 3584 * 2)?;
         }
@@ -1126,17 +1136,17 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
         ensure!(owner == Some(0) && self.pending.is_none(), "Kimi single-owner FFN binding");
         let dense = self.local[0].config().dense[layer];
         if !dense { self.local[0].residual(MixSite::Ffn(layer), self.rows)?; }
-        let ticket = crate::shared::latent_moe::begin_latent_routed(
-            &mut LocalLatent { binding: self, shared: None },
-            layer,
-        )?;
-        if let Err(err) = self.local[0].ffn(layer, self.rows, self.speculative) {
-            let _ = crate::shared::latent_moe::abort_latent_routed(
-                &mut LocalLatent { binding: self, shared: None },
-                ticket,
-            );
-            return Err(err);
+        let mut coord = LocalLatent { binding: self, shared: None };
+        let ticket = crate::shared::latent_moe::begin_latent_routed(&mut coord, layer)?;
+        let mut guard = crate::shared::latent_moe::LatentWaveGuard::new(&mut coord, ticket);
+        let overlap = {
+            let binding = &mut *guard.coord_mut().binding;
+            binding.local[0].ffn(layer, binding.rows, binding.speculative)
+        };
+        if let Err(err) = overlap {
+            return Err(guard.abort_with_cause(err));
         }
+        let ticket = guard.disarm();
         self.pending = Some(ticket);
         Ok(ticket)
     }
@@ -1445,27 +1455,25 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
             for local in self.local.iter_mut() { local.residual(MixSite::Ffn(layer), self.rows)?; }
         }
         let owner = if dense { 0 } else { super::weights::routed_owner(self.local[0].config(), layer)? };
-        let ticket = crate::shared::latent_moe::begin_latent_routed(
-            &mut Tp2Latent { binding: self, owner },
-            layer,
-        )?;
+        let mut coord = Tp2Latent { binding: self, owner };
+        let ticket = crate::shared::latent_moe::begin_latent_routed(&mut coord, layer)?;
+        let mut guard = crate::shared::latent_moe::LatentWaveGuard::new(&mut coord, ticket);
         let overlap = (|| -> Result<()> {
-            if ticket.spark().is_some() {
-                self.local[1].ffn(layer, self.rows, self.speculative)?;
-                self.local[0].ffn(layer, self.rows, self.speculative)?;
+            let has_spark = guard.ticket().spark().is_some();
+            let binding = &mut *guard.coord_mut().binding;
+            if has_spark {
+                binding.local[1].ffn(layer, binding.rows, binding.speculative)?;
+                binding.local[0].ffn(layer, binding.rows, binding.speculative)?;
             } else {
-                for local in self.local.iter_mut() { local.ffn(layer, self.rows, self.speculative)?; }
+                for local in binding.local.iter_mut() { local.ffn(layer, binding.rows, binding.speculative)?; }
             }
-            if !self.defer_publication { self.publish_ffn(layer)?; }
+            if !binding.defer_publication { binding.publish_ffn(layer)?; }
             Ok(())
         })();
         if let Err(err) = overlap {
-            let _ = crate::shared::latent_moe::abort_latent_routed(
-                &mut Tp2Latent { binding: self, owner },
-                ticket,
-            );
-            return Err(err);
+            return Err(guard.abort_with_cause(err));
         }
+        let ticket = guard.disarm();
         self.pending = Some(ticket);
         Ok(ticket)
     }
@@ -1477,38 +1485,32 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
             self.pending = None;
             anyhow::bail!("Kimi FFN ticket differs from pending layer");
         }
+        self.pending = None;
         if self.local.len() == 1 { return self.finish_local_ffn(layer, ticket); }
-        if self.defer_publication {
-            if let Err(err) = self.publish_ffn(layer) {
-                if let Some(&spark) = ticket.spark() {
-                    self.routed.abort_wave(spark);
-                }
-                return Err(err);
+        let mut coord = Tp2Latent { binding: self, owner: 0 };
+        let mut guard = crate::shared::latent_moe::LatentWaveGuard::new(&mut coord, ticket);
+        let owner = (|| -> Result<usize> {
+            let binding = &mut *guard.coord_mut().binding;
+            if binding.defer_publication {
+                binding.publish_ffn(layer)?;
             }
-        }
-        let owner = match if self.local[0].config().dense[layer] {
-            Ok(0)
-        } else {
-            super::weights::routed_owner(self.local[0].config(), layer)
-        } {
+            if binding.local[0].config().dense[layer] {
+                Ok(0)
+            } else {
+                super::weights::routed_owner(binding.local[0].config(), layer)
+            }
+        })();
+        let owner = match owner {
             Ok(owner) => owner,
-            Err(err) => {
-                if let Some(&spark) = ticket.spark() {
-                    self.routed.abort_wave(spark);
-                }
-                return Err(err);
-            }
+            Err(err) => return Err(guard.abort_with_cause(err)),
         };
-        crate::shared::latent_moe::finish_latent_routed(
-            &mut Tp2Latent { binding: self, owner },
-            layer,
-            ticket,
-        )?;
+        guard.coord_mut().owner = owner;
+        let ticket = guard.disarm();
+        crate::shared::latent_moe::finish_latent_routed(&mut coord, layer, ticket)?;
         self.local[0].capture_post_ffn(layer, self.rows)?;
         // Checkpoint taps are the completed decoder prefix plus final FFN
         // delta, before the following residual mixer or final output norm.
         if let Some(draft) = self.draft { draft.tap_at(layer, &mut self.local[0], self.rows, self.tap_first)?; }
-        self.pending = None;
         self.completed += 1;
         Ok(())
     }
@@ -1579,8 +1581,8 @@ impl crate::shared::prefill_pipeline::PrefillHooks for UnitHooks<'_, '_, '_, '_>
     }
     fn land_experts(&mut self, layer: usize, unit: &crate::shared::prefill_pipeline::Unit, ticket: FfnTicket)
         -> Result<()> {
-        self.select(unit)?;
         self.binding.pending = Some(ticket);
+        self.select(unit)?;
         self.binding.finish_ffn(layer, ticket)?;
         self.state[unit.index].completed += 1;
         Ok(())

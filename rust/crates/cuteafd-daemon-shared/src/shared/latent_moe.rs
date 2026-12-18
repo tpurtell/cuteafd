@@ -19,14 +19,14 @@
 //!    and `shared_in` is post-attention) blocks.
 //! 2. **Two-phase GPU coordinator driver** ([`LatentCoordinator`],
 //!    [`begin_latent_routed`], [`finish_latent_routed`], [`abort_latent_routed`],
-//!    [`run_latent_moe_layer`]):
+//!    [`LatentWaveGuard`], [`run_latent_moe_layer`]):
 //!    splits dispatch (`route -> latent_down -> onboarded or Spark wave`) from
 //!    completion (`land_spark -> optional routed_expert_norm -> latent_up ->
 //!    combine`) so the coordinator overlaps `shared_ffn` (Kimi K3) or block
 //!    `L`'s mixer + `shared_ffn` (NemoChonk `shortcut_moe_pos1`) with in-flight
 //!    Spark RDMA waves, while enforcing that `routed_expert_norm` NEVER executes
 //!    on a partial before complete reduction and that any error/unwind before
-//!    `land_spark` explicitly aborts/cancels the in-flight Spark wave.
+//!    `land_spark` completes explicitly aborts/cancels the in-flight Spark wave.
 //!
 //! Wire sizing and Spark request/wave helpers ([`LatentMoeGeometry`],
 //! [`LatentSparkSource`], [`send_latent_wave`], [`land_and_reduce_latent_wave`],
@@ -421,17 +421,24 @@ pub unsafe fn land_and_reduce_latent_wave(
     output: CuteafdDeviceBuffer,
     stream: *mut c_void,
 ) -> Result<()> {
-    let (slot, rows) = (wave.slot(), wave.rows());
-    if let Err(err) = exchange.land(wave, stream) {
-        exchange.release_waits();
-        return Err(err);
+    struct ReleaseWaitsOnDrop<'a, 'b> {
+        exchange: &'a mut Waves<'b>,
+        armed: bool,
     }
+    impl Drop for ReleaseWaitsOnDrop<'_, '_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.exchange.release_waits();
+            }
+        }
+    }
+    let (slot, rows) = (wave.slot(), wave.rows());
+    let mut guard = ReleaseWaitsOnDrop { exchange, armed: true };
+    guard.exchange.land(wave, stream)?;
     // SAFETY: `land` ordered every rank plane before `stream`; `output` is a
     // disjoint admitted latent allocation and residual is null (no hidden add).
-    if let Err(err) = unsafe { exchange.reduce(slot, std::ptr::null(), output.ptr.cast(), rows, stream) } {
-        exchange.release_waits();
-        return Err(err);
-    }
+    unsafe { guard.exchange.reduce(slot, std::ptr::null(), output.ptr.cast(), rows, stream) }?;
+    guard.armed = false;
     Ok(())
 }
 
@@ -586,7 +593,8 @@ pub trait LatentCoordinator {
     type Routes;
     /// Latent activation output (e.g. BF16 latent plane or quantized FP8 K32 wire buffer).
     type LatentInput;
-    /// Ticket returned by [`Self::dispatch_spark`] and consumed by [`Self::land_spark`].
+    /// Ticket returned by [`Self::dispatch_spark`], borrowed by
+    /// [`Self::land_spark`], and consumed by [`Self::abort_spark`].
     type SparkTicket;
 
     /// Whether `routed_expert_norm` runs separately, fused in `latent_up`, or not at all.
@@ -631,17 +639,23 @@ pub trait LatentCoordinator {
 
     /// Land the Spark wave and reduce all rank partials into the complete
     /// latent sum buffer.
-    fn land_spark(&mut self, layer: usize, ticket: Self::SparkTicket) -> Result<()>;
+    ///
+    /// Borrows `&Self::SparkTicket` so callers (including [`finish_latent_routed`])
+    /// keep an unwind-safe [`LatentWaveGuard`] armed across landing and disarm
+    /// it only once landing completes.
+    fn land_spark(&mut self, layer: usize, ticket: &Self::SparkTicket) -> Result<()>;
 
     /// Abort/cancel an in-flight Spark wave (or poison the coordinator until
     /// link reset / terminal teardown) when an error or unwind prevents
-    /// [`Self::land_spark`] from running (e.g. a failure in the
+    /// [`Self::land_spark`] from completing (e.g. a failure or panic in the
     /// [`run_latent_moe_layer`] overlap callback, [`Self::prepare_shared`],
-    /// or a mismatched finish layer).
+    /// [`Self::land_spark`], or a mismatched finish layer).
     ///
     /// Implementations must release any queued Spark device waits (e.g.
     /// [`abort_latent_wave`] / [`Waves::release_waits`]) or drain the wave,
-    /// and refuse subsequent dispatches while the exchange is aborted.
+    /// refuse subsequent dispatches while the exchange is aborted, and be
+    /// idempotent (safe to call even if `land_spark` already aborted/poisoned
+    /// the lane before returning `Err` or unwinding).
     fn abort_spark(&mut self, layer: usize, ticket: Self::SparkTicket) -> Result<()>;
 
     /// Standalone `routed_expert_norm` over the complete reduced latent sum.
@@ -706,30 +720,72 @@ pub fn abort_latent_routed<C: LatentCoordinator>(
     Ok(())
 }
 
-fn abort_with_cause<C: LatentCoordinator>(
+fn abort_with_cause_err<C: LatentCoordinator>(
     coord: &mut C,
     ticket: LatentWaveTicket<C::SparkTicket>,
     cause: anyhow::Error,
-) -> Result<()> {
+) -> anyhow::Error {
     if let Err(abort_err) = abort_latent_routed(coord, ticket) {
         tracing::error!(
             cause = %format!("{cause:#}"),
             abort_error = %format!("{abort_err:#}"),
             "latent MoE Spark abort failed after layer error"
         );
-        return Err(cause.context(format!(
+        return cause.context(format!(
             "latent MoE Spark abort failed while unwinding error: {abort_err:#}"
-        )));
+        ));
     }
-    Err(cause)
+    cause
 }
 
-struct AbortGuard<'a, C: LatentCoordinator> {
+/// Unwind-safe RAII abort guard for a dispatched [`LatentWaveTicket`].
+///
+/// While armed, dropping this guard (including during panic unwinding) aborts
+/// any in-flight Spark wave via [`abort_latent_routed`]. Disarm it with
+/// [`Self::disarm`] only after overlap work completes or [`LatentCoordinator::land_spark`]
+/// succeeds; use [`Self::abort_with_cause`] on error paths so any abort failure
+/// is attached to the primary error.
+#[must_use = "disarm LatentWaveGuard after overlap/landing completes or abort with cause"]
+pub struct LatentWaveGuard<'a, C: LatentCoordinator> {
     coord: &'a mut C,
     ticket: Option<LatentWaveTicket<C::SparkTicket>>,
 }
 
-impl<C: LatentCoordinator> Drop for AbortGuard<'_, C> {
+impl<'a, C: LatentCoordinator> LatentWaveGuard<'a, C> {
+    /// Arm an unwind-safe abort guard over `ticket` bound to `coord`.
+    pub fn new(coord: &'a mut C, ticket: LatentWaveTicket<C::SparkTicket>) -> Self {
+        Self { coord, ticket: Some(ticket) }
+    }
+
+    /// Borrow the guarded coordinator while the abort guard remains armed.
+    pub fn coord(&self) -> &C {
+        self.coord
+    }
+
+    /// Mutably borrow the guarded coordinator while the abort guard remains armed.
+    pub fn coord_mut(&mut self) -> &mut C {
+        self.coord
+    }
+
+    /// Inspect the guarded ticket without disarming the guard.
+    pub fn ticket(&self) -> &LatentWaveTicket<C::SparkTicket> {
+        self.ticket.as_ref().expect("latent MoE wave guard already disarmed")
+    }
+
+    /// Disarm the guard and return the owned [`LatentWaveTicket`] without aborting.
+    pub fn disarm(mut self) -> LatentWaveTicket<C::SparkTicket> {
+        self.ticket.take().expect("latent MoE wave guard already disarmed")
+    }
+
+    /// Disarm the guard, explicitly abort any in-flight Spark wave, and return
+    /// `cause` (with any abort failure attached as context).
+    pub fn abort_with_cause(mut self, cause: anyhow::Error) -> anyhow::Error {
+        let ticket = self.ticket.take().expect("latent MoE wave guard already disarmed");
+        abort_with_cause_err(self.coord, ticket, cause)
+    }
+}
+
+impl<C: LatentCoordinator> Drop for LatentWaveGuard<'_, C> {
     fn drop(&mut self) {
         if let Some(ticket) = self.ticket.take() {
             if let Err(abort_err) = abort_latent_routed(self.coord, ticket) {
@@ -745,10 +801,11 @@ impl<C: LatentCoordinator> Drop for AbortGuard<'_, C> {
 /// Phase 2 of a latent-MoE coordinator layer:
 /// `prepare_shared -> [land_spark] -> [optional routed_expert_norm over complete sum] -> latent_up -> combine`.
 ///
-/// If `ticket.layer != layer` or [`LatentCoordinator::prepare_shared`] fails
-/// (or unwinds) while a Spark wave is in flight, [`LatentCoordinator::abort_spark`]
-/// runs before returning so no unlanded Spark wave is dropped silently or leaves
-/// the coordinator reusable in an inconsistent state.
+/// If `ticket.layer != layer`, [`LatentCoordinator::prepare_shared`], or
+/// [`LatentCoordinator::land_spark`] fails (or unwinds) while a Spark wave is in
+/// flight, [`LatentCoordinator::abort_spark`] runs before returning so no
+/// unlanded Spark wave is dropped silently or leaves the coordinator reusable in
+/// an inconsistent state.
 pub fn finish_latent_routed<C: LatentCoordinator>(
     coord: &mut C,
     layer: usize,
@@ -756,37 +813,36 @@ pub fn finish_latent_routed<C: LatentCoordinator>(
 ) -> Result<()> {
     if ticket.layer != layer {
         let ticket_layer = ticket.layer;
-        return abort_with_cause(
+        return Err(abort_with_cause_err(
             coord,
             ticket,
             anyhow::anyhow!(
                 "latent MoE finish layer {layer} differs from dispatched ticket layer {ticket_layer}"
             ),
-        );
+        ));
     }
     let has_routed = ticket.has_routed();
-    let mut guard = AbortGuard { coord, ticket: Some(ticket) };
+    let guard = LatentWaveGuard::new(coord, ticket);
     if let Err(err) = guard.coord.prepare_shared(layer, has_routed) {
-        let ticket = guard.ticket.take().expect("latent MoE ticket armed");
-        return abort_with_cause(guard.coord, ticket, err);
+        return Err(guard.abort_with_cause(err));
     }
-    let ticket = guard.ticket.take().expect("latent MoE ticket armed");
+    let land_result = if let Some(spark) = guard.ticket.as_ref().and_then(LatentWaveTicket::spark) {
+        guard.coord.land_spark(layer, spark)
+    } else {
+        Ok(())
+    };
+    if let Err(err) = land_result {
+        return Err(guard.abort_with_cause(err));
+    }
+    let ticket = guard.disarm();
     match ticket.kind {
-        LatentWaveKind::SharedOnly => guard.coord.finalize_shared_only(layer),
-        LatentWaveKind::Onboarded => {
-            if guard.coord.norm_mode() == LatentNormMode::Separate {
-                guard.coord.routed_expert_norm(layer)?;
+        LatentWaveKind::SharedOnly => coord.finalize_shared_only(layer),
+        LatentWaveKind::Onboarded | LatentWaveKind::Spark(_) => {
+            if coord.norm_mode() == LatentNormMode::Separate {
+                coord.routed_expert_norm(layer)?;
             }
-            guard.coord.latent_up(layer)?;
-            guard.coord.combine_routed_and_shared(layer)
-        }
-        LatentWaveKind::Spark(spark) => {
-            guard.coord.land_spark(layer, spark)?;
-            if guard.coord.norm_mode() == LatentNormMode::Separate {
-                guard.coord.routed_expert_norm(layer)?;
-            }
-            guard.coord.latent_up(layer)?;
-            guard.coord.combine_routed_and_shared(layer)
+            coord.latent_up(layer)?;
+            coord.combine_routed_and_shared(layer)
         }
     }
 }
@@ -804,13 +860,12 @@ pub fn run_latent_moe_layer<C: LatentCoordinator>(
     between: impl FnOnce(&mut C) -> Result<()>,
 ) -> Result<()> {
     let ticket = begin_latent_routed(coord, layer)?;
-    let mut guard = AbortGuard { coord, ticket: Some(ticket) };
+    let guard = LatentWaveGuard::new(coord, ticket);
     if let Err(err) = between(guard.coord) {
-        let ticket = guard.ticket.take().expect("latent MoE ticket armed");
-        return abort_with_cause(guard.coord, ticket, err);
+        return Err(guard.abort_with_cause(err));
     }
-    let ticket = guard.ticket.take().expect("latent MoE ticket armed");
-    finish_latent_routed(guard.coord, layer, ticket)
+    let ticket = guard.disarm();
+    finish_latent_routed(coord, layer, ticket)
 }
 
 #[cfg(test)]
@@ -992,6 +1047,9 @@ mod tests {
         poisoned: bool,
         fail_prepare_shared: bool,
         panic_prepare_shared: bool,
+        fail_land_spark: bool,
+        panic_land_spark: bool,
+        land_aborts_internally: bool,
         fail_abort: bool,
     }
 
@@ -1006,6 +1064,9 @@ mod tests {
                 poisoned: false,
                 fail_prepare_shared: false,
                 panic_prepare_shared: false,
+                fail_land_spark: false,
+                panic_land_spark: false,
+                land_aborts_internally: false,
                 fail_abort: false,
             }
         }
@@ -1052,14 +1113,37 @@ mod tests {
             ensure!(!self.fail_prepare_shared, "injected prepare_shared failure");
             Ok(())
         }
-        fn land_spark(&mut self, layer: usize, ticket: usize) -> Result<()> {
+        fn land_spark(&mut self, layer: usize, ticket: &usize) -> Result<()> {
             ensure!(!self.poisoned, "mock coordinator poisoned after aborted Spark wave");
-            ensure!(self.in_flight.first() == Some(&ticket), "unexpected Spark ticket order");
-            self.in_flight.remove(0);
+            ensure!(self.in_flight.first() == Some(ticket), "unexpected Spark ticket order");
             self.calls.push(format!("land_spark({layer},{ticket})"));
+            if self.panic_land_spark {
+                if self.land_aborts_internally {
+                    self.poisoned = true;
+                    self.in_flight.retain(|t| t != ticket);
+                    self.aborted.push((layer, *ticket));
+                    self.calls.push(format!("internal_abort({layer},{ticket})"));
+                }
+                panic!("injected land_spark panic");
+            }
+            if self.fail_land_spark {
+                if self.land_aborts_internally {
+                    self.poisoned = true;
+                    self.in_flight.retain(|t| t != ticket);
+                    self.aborted.push((layer, *ticket));
+                    self.calls.push(format!("internal_abort({layer},{ticket})"));
+                }
+                bail!("injected land_spark failure");
+            }
+            self.in_flight.remove(0);
             Ok(())
         }
         fn abort_spark(&mut self, layer: usize, ticket: usize) -> Result<()> {
+            if self.poisoned && self.in_flight.is_empty() {
+                // Idempotent no-op when already aborted/poisoned (e.g. lane-level landing guard).
+                self.calls.push(format!("abort_spark_noop({layer},{ticket})"));
+                return Ok(());
+            }
             self.poisoned = true;
             self.in_flight.retain(|&t| t != ticket);
             self.aborted.push((layer, ticket));
@@ -1285,6 +1369,155 @@ mod tests {
         let ticket = begin_latent_routed(&mut onboard_abort, 6)?;
         abort_latent_routed(&mut onboard_abort, ticket)?;
         assert!(onboard_abort.aborted.is_empty() && !onboard_abort.poisoned);
+        Ok(())
+    }
+
+    #[test]
+    fn land_spark_errors_and_panics_abort_wave_and_poison_coordinator() -> Result<()> {
+        // 1. Panic unwind inside land_spark runs abort_spark via the armed LatentWaveGuard and poisons reuse.
+        let mut land_panic = MockCoordinator::new(LatentNormMode::Separate, LatentExpertRoute::Spark);
+        land_panic.panic_land_spark = true;
+        let ticket = begin_latent_routed(&mut land_panic, 7)?;
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = finish_latent_routed(&mut land_panic, 7, ticket);
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(land_panic.aborted, [(7, 71)]);
+        assert!(land_panic.in_flight.is_empty() && land_panic.poisoned);
+        assert_eq!(
+            land_panic.calls,
+            [
+                "route(7)",
+                "latent_down(7)",
+                "send_spark(7)",
+                "prepare_shared(7,true)",
+                "land_spark(7,71)",
+                "abort_spark(7,71)",
+            ]
+        );
+        assert!(begin_latent_routed(&mut land_panic, 7).is_err());
+
+        // 2. Panic unwind inside land_spark through run_latent_moe_layer also aborts and poisons.
+        let mut layer_land_panic = MockCoordinator::new(LatentNormMode::FusedInUp, LatentExpertRoute::Spark);
+        layer_land_panic.panic_land_spark = true;
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_latent_moe_layer(&mut layer_land_panic, 3, |c| {
+                c.calls.push("shared_ffn(3)".into());
+                Ok(())
+            });
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(layer_land_panic.aborted, [(3, 31)]);
+        assert!(layer_land_panic.in_flight.is_empty() && layer_land_panic.poisoned);
+        assert!(begin_latent_routed(&mut layer_land_panic, 4).is_err());
+
+        // 3. Returned Err from land_spark aborts the wave, poisons reuse, and never invokes norm/up/combine.
+        let mut land_err = MockCoordinator::new(LatentNormMode::Separate, LatentExpertRoute::Spark);
+        land_err.fail_land_spark = true;
+        let ticket = begin_latent_routed(&mut land_err, 5)?;
+        let err = finish_latent_routed(&mut land_err, 5, ticket).unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(chain.contains("injected land_spark failure"), "missing primary land error: {chain}");
+        assert!(!chain.contains("abort failed"), "unexpected secondary abort error: {chain}");
+        assert_eq!(land_err.aborted, [(5, 51)]);
+        assert!(land_err.in_flight.is_empty() && land_err.poisoned);
+        assert_eq!(
+            land_err.calls,
+            [
+                "route(5)",
+                "latent_down(5)",
+                "send_spark(5)",
+                "prepare_shared(5,true)",
+                "land_spark(5,51)",
+                "abort_spark(5,51)",
+            ]
+        );
+        assert!(begin_latent_routed(&mut land_err, 5).is_err());
+
+        // 4. When land_spark already aborts/poisons internally (like RoutedLane::finish),
+        //    idempotent abort_spark succeeds cleanly with no double-abort or double-failure corruption.
+        let mut internal_err = MockCoordinator::new(LatentNormMode::FusedInUp, LatentExpertRoute::Spark);
+        internal_err.fail_land_spark = true;
+        internal_err.land_aborts_internally = true;
+        let ticket = begin_latent_routed(&mut internal_err, 6)?;
+        let err = finish_latent_routed(&mut internal_err, 6, ticket).unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(chain.contains("injected land_spark failure"), "missing primary land error: {chain}");
+        assert!(!chain.contains("abort failed"), "idempotent abort must not cause double-failure: {chain}");
+        assert_eq!(internal_err.aborted, [(6, 61)]);
+        assert!(internal_err.in_flight.is_empty() && internal_err.poisoned);
+        assert_eq!(
+            internal_err.calls,
+            [
+                "route(6)",
+                "latent_down(6)",
+                "send_spark(6)",
+                "prepare_shared(6,true)",
+                "land_spark(6,61)",
+                "internal_abort(6,61)",
+                "abort_spark_noop(6,61)",
+            ]
+        );
+
+        // 5. Same idempotence when land_spark aborts internally via its own Drop guard while panicking.
+        let mut internal_panic = MockCoordinator::new(LatentNormMode::FusedInUp, LatentExpertRoute::Spark);
+        internal_panic.panic_land_spark = true;
+        internal_panic.land_aborts_internally = true;
+        let ticket = begin_latent_routed(&mut internal_panic, 8)?;
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = finish_latent_routed(&mut internal_panic, 8, ticket);
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(internal_panic.aborted, [(8, 81)]);
+        assert!(internal_panic.in_flight.is_empty() && internal_panic.poisoned);
+        assert_eq!(
+            internal_panic.calls,
+            [
+                "route(8)",
+                "latent_down(8)",
+                "send_spark(8)",
+                "prepare_shared(8,true)",
+                "land_spark(8,81)",
+                "internal_abort(8,81)",
+                "abort_spark_noop(8,81)",
+            ]
+        );
+
+        // 6. If both land_spark and abort_spark fail, both causes are preserved.
+        let mut land_double_fail = MockCoordinator::new(LatentNormMode::Separate, LatentExpertRoute::Spark);
+        land_double_fail.fail_land_spark = true;
+        land_double_fail.fail_abort = true;
+        let ticket = begin_latent_routed(&mut land_double_fail, 4)?;
+        let err = finish_latent_routed(&mut land_double_fail, 4, ticket).unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(chain.contains("injected land_spark failure"), "missing primary land error: {chain}");
+        assert!(chain.contains("injected abort_spark failure"), "missing abort error: {chain}");
+        assert_eq!(land_double_fail.aborted, [(4, 41)]);
+        assert!(land_double_fail.poisoned);
+
+        // 7. LatentWaveGuard protects split-phase overlap (like Kimi begin_ffn/begin_local_ffn) on both Err and panic.
+        let mut split_panic = MockCoordinator::new(LatentNormMode::FusedInUp, LatentExpertRoute::Spark);
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ticket = begin_latent_routed(&mut split_panic, 2).unwrap();
+            let mut guard = LatentWaveGuard::new(&mut split_panic, ticket);
+            guard.coord_mut().calls.push("split_ffn(2)".into());
+            panic!("split overlap panic");
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(split_panic.aborted, [(2, 21)]);
+        assert!(split_panic.in_flight.is_empty() && split_panic.poisoned);
+
+        let mut split_err = MockCoordinator::new(LatentNormMode::FusedInUp, LatentExpertRoute::Spark);
+        let err = (|| -> Result<()> {
+            let ticket = begin_latent_routed(&mut split_err, 9)?;
+            let mut guard = LatentWaveGuard::new(&mut split_err, ticket);
+            guard.coord_mut().calls.push("split_ffn(9)".into());
+            Err(guard.abort_with_cause(anyhow::anyhow!("split overlap err")))
+        })()
+        .unwrap_err();
+        assert!(err.to_string().contains("split overlap err"));
+        assert_eq!(split_err.aborted, [(9, 91)]);
+        assert!(split_err.in_flight.is_empty() && split_err.poisoned);
         Ok(())
     }
 
