@@ -9,64 +9,96 @@ pub mod families {
 mod safety_audit_tests {
     use std::path::{Path, PathBuf};
 
-    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            paths.push(entry?.path());
+        }
         paths.sort();
         for path in paths {
-            if path.is_dir() {
-                collect_rs_files(&path, out);
-            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            let meta = std::fs::metadata(&path)?;
+            if meta.is_dir() {
+                collect_rs_files(&path, out)?;
+            } else if meta.is_file() && path.extension().and_then(|s| s.to_str()) == Some("rs") {
                 out.push(path);
             }
         }
+        Ok(())
+    }
+
+    fn is_ident_char(ch: char) -> bool {
+        ch.is_alphanumeric() || ch == '_'
     }
 
     fn has_word_pair(code: &str, first: &str, second: &str) -> bool {
         let bytes = code.as_bytes();
+        let first_bytes = first.as_bytes();
+        let second_bytes = second.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'"' {
                 i += 1;
                 while i < bytes.len() {
                     if bytes[i] == b'\\' {
-                        i += 2;
+                        i += 1;
+                        if i < bytes.len() {
+                            i += code[i..].chars().next().map_or(1, char::len_utf8);
+                        }
                         continue;
                     }
                     if bytes[i] == b'"' {
                         i += 1;
                         break;
                     }
-                    i += 1;
+                    i += code[i..].chars().next().map_or(1, char::len_utf8);
                 }
                 continue;
             }
-            if code[i..].starts_with(first)
-                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            if bytes[i..].starts_with(first_bytes)
+                && !code[..i].chars().next_back().is_some_and(is_ident_char)
             {
-                let mut j = i + first.len();
-                if j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                    i += 1;
-                    continue;
-                }
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if code[j..].starts_with(second) {
-                    let end = j + second.len();
-                    if second == "{"
-                        || end == bytes.len()
-                        || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_')
-                    {
-                        return true;
+                let mut j = i + first_bytes.len();
+                if !code[j..].chars().next().is_some_and(is_ident_char) {
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes[j..].starts_with(second_bytes) {
+                        let end = j + second_bytes.len();
+                        if second == "{"
+                            || !code[end..].chars().next().is_some_and(is_ident_char)
+                        {
+                            return true;
+                        }
                     }
                 }
             }
-            i += 1;
+            i += code[i..].chars().next().map_or(1, char::len_utf8);
         }
         false
+    }
+
+    #[test]
+    fn scanner_handles_non_ascii_identifiers_and_fails_on_unreadable_trees() {
+        // Non-ASCII text before/inside/after `unsafe` must never panic on UTF-8 boundaries.
+        assert!(has_word_pair("let naïve = 1; unsafe { foo() }", "unsafe", "{"));
+        assert!(has_word_pair("let s = \"café\"; unsafe { bar() }", "unsafe", "{"));
+        assert!(has_word_pair("let s = \"\\é\"; unsafe { baz() }", "unsafe", "{"));
+        assert!(has_word_pair("pub unsafe fn café() {}", "unsafe", "fn"));
+        assert!(has_word_pair("/* — */ unsafe { qux() }", "unsafe", "{"));
+        assert!(!has_word_pair("let café = \"日本語\";", "unsafe", "{"));
+        assert!(!has_word_pair("let s = \"café unsafe {\";", "unsafe", "{"));
+        assert!(!has_word_pair("let αunsafe = 1; αunsafe { foo() }", "unsafe", "{"));
+        assert!(!has_word_pair("unsafeβ { foo() }", "unsafe", "{"));
+        assert!(!has_word_pair("unsafe fné() {}", "unsafe", "fn"));
+
+        // Traversal must fail closed instead of silently skipping unreadable/missing trees.
+        let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/__nonexistent_safety_dir__");
+        let mut files = Vec::new();
+        assert!(
+            collect_rs_files(&missing, &mut files).is_err(),
+            "expected traversal error for missing path {}",
+            missing.display()
+        );
     }
 
     #[test]
@@ -75,8 +107,10 @@ mod safety_audit_tests {
         let loader_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../cuteafd-loader-nemochonk/src");
         let mut files = Vec::new();
-        collect_rs_files(&family_root, &mut files);
-        collect_rs_files(&loader_root, &mut files);
+        collect_rs_files(&family_root, &mut files)
+            .unwrap_or_else(|err| panic!("failed to traverse {}: {err}", family_root.display()));
+        collect_rs_files(&loader_root, &mut files)
+            .unwrap_or_else(|err| panic!("failed to traverse {}: {err}", loader_root.display()));
         assert!(!files.is_empty(), "expected NemoChonk Rust source files");
 
         let mut missing_blocks = Vec::new();

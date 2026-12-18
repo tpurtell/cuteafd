@@ -666,9 +666,41 @@ where
     /// latent norm -> up_proj -> `combine`) on `stream`.
     ///
     /// # Safety
-    /// `routed_in`, `shared_in`, `routed_out`, optional `shared_out_override`, `ws`, `moe`, and
-    /// `experts` must hold live, appropriately sized, disjoint device buffers on `stream`'s active
-    /// device and outlive all work enqueued on `stream`.
+    /// - **Liveness, device, and sizing**: `routed_in`, `shared_in`, `routed_out`, optional
+    ///   `shared_out_override`, `ws`, `moe`, and `experts` must hold live, appropriately sized
+    ///   device buffers on `stream`'s active CUDA device (`[rows, cfg.dim]` BF16 for the four
+    ///   hidden-dim buffers; `ws` carrying `stage`, `scratch`, and `rotated_inputs` planes sized
+    ///   for at least `rows`), and must outlive all work enqueued on `stream`. When
+    ///   `moe.shared.w1` is `LinearWeight::Mxfp8`, `ws.plane("rotated_inputs")` must already be
+    ///   populated on `stream` via [`upload_rotated_inputs`] with `SLOT_X` pointing at
+    ///   `shared_in` (the `rows`-row prefix of `ws.plane("x")`).
+    /// - **Permitted workspace views and read-only aliasing**: `routed_in`, `shared_in`,
+    ///   `routed_out`, and `shared_out_override` may be non-overlapping views carved from named
+    ///   planes of `ws` (outside `stage`, `scratch`, and `rotated_inputs`). `routed_in` and
+    ///   `shared_in` are read-only for the duration of this call and **may alias each other**
+    ///   (for example, both passing `ws.rows("x", ...)` when shortcut MoE is disabled).
+    /// - **Required disjointness within `stream`**:
+    ///   - Live read inputs (`routed_in`, `shared_in`, `ws.plane("rotated_inputs")`, `moe`, and
+    ///     `experts`'s resident weights) must be disjoint from every written destination:
+    ///     `routed_out`, `shared_out` (`shared_out_override` if `Some`, otherwise `st[1]` of
+    ///     `ws.plane("stage")`), all 8 carved sub-planes of `ws.plane("stage")` (`act`/
+    ///     `SLOT_STAGE0`, default `shared_out`, `latent_down`, `latent_sum`, `router_logits`,
+    ///     `topk_ids`, `topk_weights`, `wire_quant`), `ws.plane("scratch")` (MXFP8 quant/FP32
+    ///     scratch), and `experts`'s internal scratch/output/Spark request planes.
+    ///   - `routed_out` and `shared_out` must be mutually disjoint, and any caller-supplied
+    ///     `routed_out` or `shared_out_override` must be disjoint from `ws.plane("stage")`,
+    ///     `ws.plane("scratch")`, `ws.plane("rotated_inputs")`, and `experts`'s internal buffers.
+    ///   - `combine(routed_out, shared_out)` runs on `stream` strictly after `routed_in` and
+    ///     `shared_in` are last read and after `routed_out` and `shared_out` are populated; it
+    ///     may therefore write into a plane that previously backed `routed_in`/`shared_in` so
+    ///     long as `combine`'s own outputs remain disjoint from its live reads (`routed_out`,
+    ///     `shared_out`, and any other inputs except permitted in-place operands).
+    /// - **Disjointness across concurrent streams / async transfers**: No other CUDA stream or
+    ///   asynchronous host/RDMA transfer may concurrently write any live read input (`routed_in`,
+    ///   `shared_in`, `ws.plane("rotated_inputs")`, `moe`, `experts` weights) or concurrently
+    ///   read/write `routed_out`, `shared_out`, `ws.plane("stage")`, `ws.plane("scratch")`, or
+    ///   `experts`'s scratch/output/in-flight Spark request-plane slot until all work enqueued on
+    ///   `stream` (including `combine`) is ordered or drained.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn run(
         cfg: &'r NemoChonkConfig,
@@ -1565,7 +1597,10 @@ impl<'a> StepCtx<'_, 'a> {
     /// routed to either onboarded RTX experts or Spark W4A8 MXFP4 servers) on 1 GPU.
     ///
     /// # Safety
-    /// All workspace, weight, and expert operands are valid on `self.stream`.
+    /// All workspace, weight, and expert operands are live on `self.stream`'s active device and
+    /// outlive queued work; `self.ws` is exclusively ordered on `self.stream` (no concurrent
+    /// stream touching its planes), and `upload_rotated_inputs` ran earlier on `self.stream` when
+    /// MXFP8 projections are active.
     pub unsafe fn run_ffn(
         &self,
         block_idx: usize,
@@ -1605,8 +1640,39 @@ impl<'a> StepCtx<'_, 'a> {
                 let stream = self.stream;
                 let rows = self.rows;
                 let shared_w = self.ffn_act_width(false)?;
-                // SAFETY: `routed_in`, `x`, and `delta` are bounds-checked views of `self.ws`;
-                // caller guarantees `self.ws`, `moe_w`, `experts`, and `self.stream` live on this device.
+                let combine = |routed_out, shared_out| {
+                    // M0-GPU bisect invariant: FP32 `routed_out + shared_out` inside
+                    // `wide_residual_write(has_extra_update=true)` -> single final BF16 cast!
+                    // SAFETY: `streams` (`"wide_residual"`), `routed_out` (`"delta"`), and
+                    // `shared_out` (`st[1]` in `"stage"`) are disjoint live views on
+                    // distinct planes of `self.ws` populated earlier on `stream`
+                    // (`wide_write_extra` permits in-place `streams` -> `new_streams`),
+                    // and `ffn_conn` is resident on this device.
+                    unsafe {
+                        phase.wide_write_extra.launch(
+                            WideResidualWriteBatch {
+                                rows,
+                                max_forget,
+                                streams,
+                                update: routed_out,
+                                extra_update: Some(shared_out),
+                                write_logit: ffn_conn.write_logit,
+                                retention_logit: ffn_conn.retention_logit,
+                                new_streams: streams,
+                            },
+                            stream,
+                        )?;
+                    }
+                    Ok(())
+                };
+                // SAFETY: `routed_in` (`"update"` when `shortcut_moe_pos1`, else read-only alias
+                // of `x`), `shared_in` (`x`, matching `SLOT_X` in `rotated_inputs`), and
+                // `routed_out` (`delta`) are bounds-checked `[rows, d]` BF16 views on distinct
+                // named planes of `self.ws`, all disjoint from `self.ws`'s `"stage"` (which holds
+                // the carved scratch sub-planes and default `shared_out` at `st[1]`), `"scratch"`,
+                // and `"rotated_inputs"` planes; caller guarantees `self.ws`, `moe_w`, and
+                // `experts` live on `self.stream`'s active device, outlive queued work, and have
+                // no concurrent stream writing live reads or sharing `self.ws`'s outputs/scratch.
                 unsafe {
                     LocalLatentCoord::run(
                         self.cfg,
@@ -1627,28 +1693,7 @@ impl<'a> StepCtx<'_, 'a> {
                         self.rows,
                         self.sm_count,
                         self.stream,
-                        |routed_out, shared_out| {
-                            // M0-GPU bisect invariant: FP32 `routed_out + shared_out` inside
-                            // `wide_residual_write(has_extra_update=true)` -> single final BF16 cast!
-                            // SAFETY: `streams`, `routed_out`, and `shared_out` are live views in
-                            // `self.ws` produced earlier on `stream`; `ffn_conn` is resident on this device.
-                            unsafe {
-                                phase.wide_write_extra.launch(
-                                    WideResidualWriteBatch {
-                                        rows,
-                                        max_forget,
-                                        streams,
-                                        update: routed_out,
-                                        extra_update: Some(shared_out),
-                                        write_logit: ffn_conn.write_logit,
-                                        retention_logit: ffn_conn.retention_logit,
-                                        new_streams: streams,
-                                    },
-                                    stream,
-                                )?;
-                            }
-                            Ok(())
-                        },
+                        combine,
                     )
                 }
             }

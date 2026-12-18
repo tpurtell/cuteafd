@@ -813,9 +813,39 @@ impl<'a> NemoChonkMtp<'a> {
         let add_extra = &self.progs.add_rmsnorm_extra;
         let mtp_norm = self.core.final_norm;
         let shared_w = self.cfg.moe.expert_hidden_dim * self.cfg.moe.num_shared_experts;
-        // SAFETY: `routed_in`, `x`, `delta`, `extra`, and `residual` are bounds-checked `[rows, d]`
-        // BF16 views of `self.ws` on `stream`'s active device; `self.core.moe` and `experts` own
-        // resident MTP weights on the same device and outlive queued work on `stream`.
+        let combine = |routed_out, shared_out| {
+            // Single FP32 residual + routed + shared combine -> mtp_norm into `x`
+            // (`x` feeds BOTH the target FP32 lm_head AND next draft step feedback!).
+            // SAFETY: `residual`, `routed_out` (`"delta"`), `shared_out` (`"extra"`), and
+            // `x` (`normed`) are disjoint `[rows, d]` BF16 views on distinct named planes
+            // of `self.ws`; `LocalLatentCoord::run` invokes `combine` on `stream` strictly
+            // after `routed_in`/`shared_in` are last read and after `routed_out`/
+            // `shared_out` are populated (so overwriting `x` and in-place `residual` is
+            // ordered on `stream`), and `mtp_norm` is resident on this device.
+            unsafe {
+                add_extra.launch(
+                    AddRmsNormBatch {
+                        rows,
+                        eps,
+                        residual,
+                        delta: routed_out,
+                        extra_delta: Some(shared_out),
+                        weight: mtp_norm,
+                        normed: x,
+                    },
+                    stream,
+                )?;
+            }
+            Ok(())
+        };
+        // SAFETY: `routed_in` (`"shortcut"` when `mtp_cfg.shortcut_moe`, else read-only alias of
+        // `x`), `shared_in` (`x`, matching `SLOT_X` in `rotated_inputs` populated by `self.stage`),
+        // `routed_out` (`delta`), and `shared_out_override` (`Some(extra)`) are bounds-checked
+        // `[rows, d]` BF16 views on distinct named planes of `self.ws`, all disjoint from
+        // `self.ws`'s `"stage"`, `"scratch"`, and `"rotated_inputs"` planes; `self.ws` is
+        // exclusively ordered on MTP `stream` (no concurrent stream writing live reads or touching
+        // its outputs/scratch), and `self.core.moe` and `experts` own resident MTP weights on
+        // `stream`'s active device and outlive queued work.
         unsafe {
             LocalLatentCoord::run(
                 &self.cfg,
@@ -836,27 +866,7 @@ impl<'a> NemoChonkMtp<'a> {
                 rows,
                 t.sm_count,
                 stream,
-                |routed_out, shared_out| {
-                    // Single FP32 residual + routed + shared combine -> mtp_norm into `x`
-                    // (`x` feeds BOTH the target FP32 lm_head AND next draft step feedback!).
-                    // SAFETY: `residual`, `routed_out`, `shared_out`, and `x` are live `[rows, d]`
-                    // BF16 views on `self.ws` produced earlier on `stream`; `mtp_norm` is resident.
-                    unsafe {
-                        add_extra.launch(
-                            AddRmsNormBatch {
-                                rows,
-                                eps,
-                                residual,
-                                delta: routed_out,
-                                extra_delta: Some(shared_out),
-                                weight: mtp_norm,
-                                normed: x,
-                            },
-                            stream,
-                        )?;
-                    }
-                    Ok(())
-                },
+                combine,
             )?;
         }
 

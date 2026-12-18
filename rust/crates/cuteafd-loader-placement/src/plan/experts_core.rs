@@ -285,6 +285,24 @@ pub fn spark_serving_recipe(package: &str, intermediate: usize, world: usize) ->
     Ok(recipe)
 }
 
+/// Whether `(family, format)` selects an admitted MXFP4 Spark package: derived from
+/// [`cuteafd_core::ExpertGeometry::by_package_family`]'s declared MXFP4 package family
+/// and [`cuteafd_core::Mxfp4SparkPackage::recipe_format`], gated by exported coverage in
+/// `scripts/build/spark-package-ranges.json` (plus Ergo's provisional pre-export policy).
+fn is_mxfp4_spark_package(family: &str, format: &str) -> bool {
+    let Some(geometry) = cuteafd_core::ExpertGeometry::by_package_family(family) else {
+        return false;
+    };
+    if geometry.spark_package_family(true) != Some(family)
+        || geometry.mxfp4_spark_package().recipe_format() != format
+    {
+        return false;
+    }
+    family == "ergo"
+        || !cuteafd_core::tp_units::spark_package_entry(&format!("{family}:{format}"))["native_layout"]
+            .is_null()
+}
+
 /// Registered recipes only: optional installation checks cannot widen this set.
 /// Step-5 TP6 geometry is registered for qualification; its hardware gate is pending.
 /// Package availability is separate from the CPU-qualified transport range.
@@ -341,8 +359,7 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         || (family == "step5" && format == "nvfp4");
     // Inkling 2 MXFP8 experts (E4M3 + UE8M0 K32, W8A8) are an FP8-family package with a K32 wire.
     let mxfp8 = format == "mxfp8" && family == "inkling2";
-    let mxfp4 = (format == "mxfp4" && (native || matches!(family, "ergo" | "nemochonk_nano" | "nemochonk_flash")))
-        || (format == "fp8" && matches!(family, "mimof" | "mimop"));
+    let mxfp4 = is_mxfp4_spark_package(family, format);
     let fp8 = format == "fp8" && matches!(family, "mimo" | "glm" | "glmf" | "qwen4" | "step5");
     let bf16 = family == "step5" && format == "bf16";
     if !(exl3 || nvfp4 || mxfp4 || fp8 || bf16 || mxfp8) {
@@ -433,3 +450,91 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     Ok(SparkRecipe { slicing: if exact { Slicing::Blocks(block) } else { Slicing::Padded }, widths, stored_widths, rule, required_layouts, native_artifacts, exported })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::fp8_experts::Slicing;
+
+    #[test]
+    fn mxfp4_spark_package_eligibility_tracks_declared_contract_and_coverage() {
+        // Exported MXFP4 packages (including W4A8 stream and legacy `:fp8` MXFP4) resolve
+        // from ExpertGeometry + Mxfp4SparkPackage + spark-package-ranges.json coverage.
+        for (package, intermediate, expected_worlds) in [
+            ("v41:mxfp4", 2304, &[2usize, 3, 4, 5, 6, 7, 8][..]),
+            ("dsv4f:mxfp4", 2048, &[2, 3, 4, 5, 6, 7, 8][..]),
+            ("dsv4p:mxfp4", 3072, &[2, 3, 4, 5, 6, 7, 8][..]),
+            ("nemochonk_nano:mxfp4", 4096, &[1, 2, 3, 4, 5, 6, 7, 8][..]),
+            ("nemochonk_flash:mxfp4", 7168, &[2, 3, 4, 5, 6, 7, 8][..]),
+            ("mimof:fp8", 2048, &[2, 3, 4, 5, 6, 7, 8][..]),
+            ("mimop:fp8", 2048, &[2, 6, 7, 8][..]),
+        ] {
+            let (family, format) = package.split_once(':').unwrap();
+            assert!(is_mxfp4_spark_package(family, format), "{package}");
+            assert_eq!(spark_worlds(package, intermediate), expected_worlds, "{package}");
+            for &world in expected_worlds {
+                let recipe = spark_serving_recipe(package, intermediate, world)
+                    .unwrap_or_else(|err| panic!("{package} TP{world} should admit: {err}"));
+                assert!(recipe.exported, "{package} TP{world}");
+            }
+        }
+        // Unexported world on an exported MXFP4 package still fails closed with MissingPackage.
+        assert!(matches!(
+            spark_recipe("nemochonk_flash:mxfp4", 7168, 1),
+            Err(SparkRecipeRefusal::MissingPackage { .. })
+        ));
+        // Pre-export Ergo MXFP4 stays admitted in planner recipes and refused for serving until exported.
+        assert!(is_mxfp4_spark_package("ergo", "mxfp4"));
+        let ergo = spark_recipe("ergo:mxfp4", 4096, 6).unwrap();
+        assert!(!ergo.exported);
+        assert!(matches!(
+            spark_serving_recipe("ergo:mxfp4", 4096, 6),
+            Err(SparkRecipeRefusal::MissingPackage { .. })
+        ));
+        // Plain FP8 MiMo V2 Flash (`mimo:fp8`) must NOT be misclassified as MXFP4 (`mimof:fp8`).
+        assert!(!is_mxfp4_spark_package("mimo", "fp8"));
+        let mimo_fp8 = spark_recipe("mimo:fp8", 2048, 4).unwrap();
+        assert_eq!(mimo_fp8.slicing, Slicing::Blocks(128));
+        // Unsupported families/formats must stay rejected as UnknownPackage.
+        for unsupported in [
+            "glm:mxfp4",
+            "glmf:mxfp4",
+            "qwen4:mxfp4",
+            "qwen4moe:mxfp4",
+            "step5:mxfp4",
+            "kimik3:mxfp4",
+            "inkling2:mxfp4",
+            "mimo:mxfp4",
+            "mimof:mxfp4",
+            "mimop:mxfp4",
+            "nemochonk_nano:fp8",
+            "nemochonk_flash:fp8",
+            "nemochonk_nano:nvfp4",
+            "ergo:fp8",
+            "v41:fp8",
+            "unknown:mxfp4",
+            "nemochonk_unknown:mxfp4",
+        ] {
+            let (family, format) = unsupported.split_once(':').unwrap();
+            assert!(!is_mxfp4_spark_package(family, format), "{unsupported}");
+            assert!(
+                matches!(spark_recipe(unsupported, 4096, 4), Err(SparkRecipeRefusal::UnknownPackage(_))),
+                "{unsupported} should be rejected as UnknownPackage"
+            );
+        }
+        // Exhaustive contract/coverage cross-check over every declared geometry.
+        for (geometry, family) in cuteafd_core::ExpertGeometry::FAMILIES {
+            let mxfp4_family = geometry.spark_package_family(true).unwrap();
+            let mxfp4_format = geometry.mxfp4_spark_package().recipe_format();
+            let has_coverage = mxfp4_family == "ergo"
+                || !cuteafd_core::tp_units::spark_package_entry(&format!(
+                    "{mxfp4_family}:{mxfp4_format}"
+                ))["native_layout"]
+                .is_null();
+            assert_eq!(
+                is_mxfp4_spark_package(mxfp4_family, mxfp4_format),
+                has_coverage,
+                "{family} -> {mxfp4_family}:{mxfp4_format}"
+            );
+        }
+    }
+}
