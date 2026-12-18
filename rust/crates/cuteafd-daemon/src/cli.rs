@@ -238,6 +238,12 @@ pub(crate) enum Commands {
     /// Qualify a served Ling launch: byte identity of its shapes and prefix restores, and the fidelity verdict.
     #[command(name = "ling3-golden", hide = true)]
     Ling3Golden(crate::families::ling3::golden::GoldenArgs),
+    /// Serve Mistral 5 NemoChonk text + native 3-step MoE MTP through the shared scheduler.
+    #[command(name = "serve-nemochonk", hide = true)]
+    ServeNemoChonk(crate::families::nemochonk::serve::ServeArgs),
+    /// Qualify a NemoChonk launch: memory reconciliation, M0-GPU fidelity, bitwise MTP speculation, and exact prefix restore.
+    #[command(name = "nemochonk-golden", hide = true)]
+    NemoChonkGolden(crate::families::nemochonk::golden::GoldenArgs),
     /// Serve ERNIE 5.5 Flash text through the shared scheduler.
     #[command(name = "serve-ernie55f")]
     ServeErnie55f(crate::families::ernie55_flash::serve::ServeArgs),

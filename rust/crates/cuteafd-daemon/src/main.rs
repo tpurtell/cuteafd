@@ -212,6 +212,8 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         Commands::ServeErgo(args) => Some(("ergo", &args.prefix)),
         Commands::ServeLing3(args) => Some(("ling3", &args.engine.prefix)),
         Commands::Ling3Golden(args) => Some(("ling3", &args.serve.engine.prefix)),
+        Commands::ServeNemoChonk(args) => Some(("nemochonk", &args.engine.prefix)),
+        Commands::NemoChonkGolden(args) => Some(("nemochonk", &args.serve.engine.prefix)),
         Commands::ServeErnie55f(args) => Some(("ernie55_flash", &args.prefix)),
         Commands::ServeInkling2(args) => Some(("inkling2", &args.prefix)),
         Commands::Inkling2Golden(args) => Some(("inkling2", &args.prefix)),
@@ -612,6 +614,8 @@ mod media_defaults_tests {
             ("serve-hy4f", "hy4_flash", vec![]),
             ("serve-hy4", "hy4", vec![]),
             ("serve-lfm3", "lfm3", vec![]),
+            ("serve-nemochonk", "nemochonk", vec![]),
+            ("nemochonk-golden", "nemochonk", vec!["--check-headers"]),
         ];
         for (sub, expected_family, extra) in local_only_cases {
             let mut spark_argv = vec![
@@ -839,9 +843,9 @@ async fn run() -> Result<()> {
         args.memory = memory;
     } else if let Some(cap) = policy.gpu_cap {
         anyhow::ensure!(matches!(&command, Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_)
-            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm(_)
+            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm(_)
             | Commands::ServeDsv4(_) | Commands::V41Golden(_) | Commands::Dsv4Golden(_) | Commands::GlmGolden(_)
-            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::Ling3Golden(_) | Commands::MuseGolden(_)),
+            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::Ling3Golden(_) | Commands::NemoChonkGolden(_) | Commands::MuseGolden(_)),
             "--gpu-memory-cap applies only to coordinator serve/golden and plan commands");
         cuteafd_ffi::set_coordinator_gpu_budget(cap)?;
         tracing::info!(bytes = cap, "installed per-GPU memory cap; SM count and L2 unchanged");
@@ -867,7 +871,7 @@ async fn run() -> Result<()> {
             shared::memory_report::monitor("expertd", std::time::Duration::from_secs(10));
             shared::thermal::monitor("expertd");
         }
-        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_)
+        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_)
         | Commands::ServeGlm(_) | Commands::ServeDsv4(_) => {
             shared::host_heap::start();
             tracing::info!(target: "cuteafd::fabric", source = "sparknest", status = cuteafd_transport::traffic::storage_status(), "local storage traffic source");
@@ -905,6 +909,8 @@ async fn run() -> Result<()> {
         Commands::ServeErgo(args) => families::ergo::serve::run(args).await,
         Commands::ServeLing3(args) => families::ling3::serve::run(args).await,
         Commands::Ling3Golden(args) => families::ling3::golden::run_golden(args).await,
+        Commands::ServeNemoChonk(args) => families::nemochonk::serve::run(args).await,
+        Commands::NemoChonkGolden(args) => families::nemochonk::golden::run_golden(args).await,
         Commands::ErgoGolden(args) => families::ergo::golden::run_golden(args).await,
         Commands::ServeErnie55f(args) => families::ernie55_flash::serve::run(args).await,
         Commands::ServeInkling2(args) => families::inkling2::serve::run(args).await,

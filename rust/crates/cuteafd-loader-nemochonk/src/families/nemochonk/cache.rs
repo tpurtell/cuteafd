@@ -394,11 +394,13 @@ impl DsaPages {
     }
 }
 
-/// Pool bytes of the 1-layer native MTP drafter per [`PAGE_ROWS`]-token page (on head GPU).
+/// Pool bytes of the 1-layer native MTP drafter per [`PAGE_ROWS`]-token page (on head GPU),
+/// including the per-page pending-hidden sidecar (`dim * 2` BF16 bytes) for `NextnPages`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MtpPages {
     pub kv_record_bytes: u64,
     pub indexer_record_bytes: u64,
+    pub sidecar_bytes: u64,
 }
 
 impl MtpPages {
@@ -408,13 +410,19 @@ impl MtpPages {
         };
         let kv_record_bytes = mtp_kv_record_bytes(draft_kv, cfg.n_kv_heads, cfg.head_dim)?;
         let indexer_record_bytes = indexer_record_bytes(&mtp.dsa)?;
+        let sidecar_bytes = u64::try_from(cfg.dim)
+            .context("NemoChonk MTP sidecar dim overflows u64")?
+            .checked_mul(2)
+            .context("NemoChonk MTP sidecar bytes overflow")?;
         kv_record_bytes
             .checked_add(indexer_record_bytes)
             .and_then(|bpt| bpt.checked_mul(PAGE_ROWS))
+            .and_then(|bytes| bytes.checked_add(sidecar_bytes))
             .context("NemoChonk MTP page bytes overflow")?;
         Ok(Some(Self {
             kv_record_bytes,
             indexer_record_bytes,
+            sidecar_bytes,
         }))
     }
 
@@ -422,12 +430,20 @@ impl MtpPages {
         self.kv_record_bytes + self.indexer_record_bytes
     }
 
+    pub const fn kv_page_bytes(&self) -> u64 {
+        self.kv_record_bytes * PAGE_ROWS
+    }
+
+    pub const fn indexer_page_bytes(&self) -> u64 {
+        self.indexer_record_bytes * PAGE_ROWS
+    }
+
     pub const fn page_bytes(&self) -> u64 {
-        self.bytes_per_token() * PAGE_ROWS
+        self.bytes_per_token() * PAGE_ROWS + self.sidecar_bytes
     }
 
     pub const fn backings(&self) -> u64 {
-        2
+        1
     }
 }
 

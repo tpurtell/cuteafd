@@ -1,0 +1,564 @@
+//! Exact Rank-3 GDP frontiers, DSA KV + planar FP8 indexer pages, and native MTP pages
+//! on the shared prefix cache (`ReuseRule::EXACT`).
+use super::{
+    mtp::MtpPages,
+    state::{DsaBank, DsaPageLayout, GdpBank, GdpStateLayout},
+};
+use crate::shared::{
+    memory::device::Allocation,
+    prefix::{cuda_copy::range, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle},
+    qwen::scheduler,
+};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::{
+    prefix::OpenPageRows, GqaRowKvLayout, GqaRowServingLayout, KvRecords, KvSplit, PrefixIdentity,
+};
+use cuteafd_engine::prefix::{
+    BoxError, DraftPageAttachment, DraftPageId, FamilyLayout, MarkSlot, MarkStore, PrefixCache,
+    PrefixConfig, PrefixFamily, ReuseRule, TailCopy,
+};
+use cuteafd_ffi::CuteafdDeviceBuffer;
+use cuteafd_hostcache::copy::DeviceRange;
+use cuteafd_loader_nemochonk::families::nemochonk::{
+    cache,
+    config::{CoreNumericsMode, NemoChonkConfig},
+};
+use cuteafd_loader_placement::family_options::NemoChonkKvFormats;
+use std::rc::Rc;
+
+const PAGE_ROWS: usize = cache::PAGE_ROWS as usize;
+
+/// One request's admitted pages, committed frontier length, and GDP state slot.
+#[derive(Debug, Clone, Default)]
+pub struct Placement {
+    pub slot: usize,
+    pub pages: Vec<u32>,
+    pub len: usize,
+    pub media_spans: Vec<cuteafd_core::MediaSpan>,
+}
+
+impl scheduler::Placement for Placement {
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn set_len(&mut self, len: usize) {
+        self.len = len;
+    }
+    fn units(&self) -> &[u32] {
+        &self.pages
+    }
+    fn slot(&self) -> i32 {
+        self.slot as i32
+    }
+    fn spans(&self) -> &[cuteafd_core::MediaSpan] {
+        &self.media_spans
+    }
+}
+
+fn dsa_kv_record(layout: GqaRowServingLayout) -> Result<GqaRowKvLayout> {
+    match layout {
+        GqaRowServingLayout::Fp8 => Ok(GqaRowKvLayout::Fp8),
+        GqaRowServingLayout::Bf16 => Ok(GqaRowKvLayout::Bf16),
+        other => bail!("NemoChonk M4a DSA KV layout {} unsupported in prefix identity", other.label()),
+    }
+}
+
+/// Snapshot geometry checked against `cuteafd_loader_nemochonk::cache::rank_geometry`.
+pub fn family_layout(
+    cfg: &NemoChonkConfig,
+    core_mode: CoreNumericsMode,
+    kv: NemoChonkKvFormats,
+    ranks: &[(&GdpStateLayout, &DsaPageLayout)],
+) -> Result<(FamilyLayout, PrefixIdentity)> {
+    let (first_state, first_pages) = *ranks
+        .first()
+        .context("NemoChonk prefix requires at least one rank owner")?;
+    let (dsa_kv, pages, marks) = (
+        first_pages.dsa_kv(),
+        first_pages.pages(),
+        first_state.marks(),
+    );
+    ensure!(
+        matches!(ranks.len(), 1 | 2)
+            && dsa_kv == kv.dsa
+            && ranks.iter().all(|(s, p)| {
+                p.dsa_kv() == dsa_kv
+                    && p.pages() == pages
+                    && s.marks() == marks
+                    && s.slots() == first_state.slots()
+            }),
+        "NemoChonk prefix rank owners disagree on KV format, pages, marks, or slots"
+    );
+    let (mut page_bytes, mut mark_bytes) = (0usize, 0usize);
+    for (rank, (gdp, dsa)) in ranks.iter().enumerate() {
+        let planned = cache::rank_geometry(
+            cfg,
+            rank,
+            ranks.len(),
+            kv,
+            false,
+            gdp.decode_rows() as u64,
+        )?;
+        ensure!(
+            dsa.page_bytes() as u64 == planned.persistent_unit_bytes
+                && gdp.mark_bytes()? as u64 == planned.retained_mark_bytes,
+            "NemoChonk rank {rank} prefix owners differ from planned cache geometry"
+        );
+        page_bytes += dsa.page_bytes();
+        mark_bytes += gdp.mark_bytes()?;
+    }
+    let layout = FamilyLayout {
+        open_page: OpenPageRows::of(false, false),
+        page_rows: PAGE_ROWS,
+        pages,
+        page_bytes,
+        mark_bytes,
+        draft_bytes: 0,
+        draft_page_bytes: 0,
+        rule: ReuseRule::EXACT,
+        mark_store: MarkStore::Arena,
+        page_owners: Default::default(),
+    };
+    let split = if ranks.len() == 1 {
+        KvSplit::Whole
+    } else {
+        KvSplit::Layers { ranks: ranks.len() }
+    };
+    let mode_tag = match core_mode {
+        CoreNumericsMode::Bf16 => 0u64,
+        CoreNumericsMode::Mxfp8W8A8 => 1u64,
+    };
+    let identity = PrefixIdentity::new(
+        "nemochonk_gdp_f32_v1",
+        KvRecords::GqaRows {
+            layout: dsa_kv_record(dsa_kv)?,
+            kv_heads: cfg.n_kv_heads,
+            head_dim: cfg.head_dim,
+        },
+    )
+    .with_split(split)
+    .with_geometry(&[mode_tag, cfg.dsa.topk as u64]);
+    Ok((layout, identity))
+}
+
+struct PrefixPlan {
+    layout: FamilyLayout,
+    identity: PrefixIdentity,
+    config: PrefixConfig,
+}
+
+impl PrefixPlan {
+    fn new(
+        cfg: &NemoChonkConfig,
+        core_mode: CoreNumericsMode,
+        kv: NemoChonkKvFormats,
+        context: usize,
+        ranks: &[(&GdpStateLayout, &DsaPageLayout)],
+        readers: usize,
+        args: &PrefixArgs,
+    ) -> Result<Self> {
+        ensure!(
+            args.prefix_partial == Toggle::Off,
+            "NemoChonk restores exact GDP frontiers only (--prefix-partial off)"
+        );
+        ensure!(
+            readers == ranks.len() && context > 0,
+            "NemoChonk prefix rank owners and readers differ"
+        );
+        let state = ranks
+            .first()
+            .context("NemoChonk prefix has no rank owners")?
+            .0;
+        let (layout, identity) = family_layout(cfg, core_mode, kv, ranks)?;
+        let entries = args.prefix_cache_entries;
+        let mark_slots = state.marks();
+        ensure!(
+            entries == 0 || (layout.mark_bytes > 0 && mark_slots > 0),
+            "NemoChonk prefix retention requires retained GDP marks"
+        );
+        let config = PrefixConfig {
+            entries,
+            mark_slots,
+            keep_logits: true,
+            min_tokens: args.prefix_cache_min_tokens,
+        };
+        Ok(Self {
+            layout,
+            identity,
+            config,
+        })
+    }
+}
+
+/// Shared-cache prefix family over NemoChonk GDP state banks, DSA KV+indexer banks, and MTP pages.
+pub struct NemoChonkPrefix<'a> {
+    gdp_blocks: Vec<usize>,
+    mtp: Option<Rc<MtpPages<'a>>>,
+    gdp: Vec<Rc<GdpBank<'a>>>,
+    dsa: Vec<Rc<DsaBank<'a>>>,
+    context: usize,
+    layout: FamilyLayout,
+    identity: PrefixIdentity,
+    copies: PrefixCopies<'a>,
+}
+
+impl<'a> NemoChonkPrefix<'a> {
+    fn mtp(&self) -> Result<&MtpPages<'a>, BoxError> {
+        Ok(self
+            .mtp
+            .as_deref()
+            .ok_or("NemoChonk prefix has no MTP drafter")?)
+    }
+
+    pub fn mark_slots(&self) -> usize {
+        self.gdp[0].layout().marks()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_cache(
+        cfg: &NemoChonkConfig,
+        core_mode: CoreNumericsMode,
+        kv: NemoChonkKvFormats,
+        context: usize,
+        gdp: Vec<Rc<GdpBank<'a>>>,
+        dsa: Vec<Rc<DsaBank<'a>>>,
+        readers: Vec<Vec<Reader>>,
+        mtp: Option<Rc<MtpPages<'a>>>,
+        args: &PrefixArgs,
+        lanes: usize,
+        admitted_host_bytes: u64,
+    ) -> Result<(Self, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        ensure!(
+            gdp.len() == dsa.len(),
+            "NemoChonk prefix GDP and DSA rank counts differ"
+        );
+        let layouts: Vec<_> = gdp
+            .iter()
+            .zip(&dsa)
+            .map(|(g, d)| (g.layout(), d.layout()))
+            .collect();
+        let PrefixPlan {
+            mut layout,
+            mut identity,
+            config,
+        } = PrefixPlan::new(cfg, core_mode, kv, context, &layouts, readers.len(), args)?;
+        if let Some(mtp) = &mtp {
+            ensure!(
+                mtp.pages() == layout.pages,
+                "NemoChonk MTP pages differ from target DSA pool"
+            );
+            layout.draft_page_bytes = mtp.page_bytes();
+            identity = identity.with_draft(Some(mtp.draft_records(cfg)));
+        }
+        let library = gdp[0].stream.device.library;
+        let copies = PrefixCopies::new(library, readers)?;
+        let family = Self {
+            gdp_blocks: cfg.gdp_blocks(),
+            mtp,
+            gdp,
+            dsa,
+            context,
+            layout,
+            identity,
+            copies,
+        };
+        let mut admitted = args.clone();
+        admitted.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(admitted_host_bytes);
+        let host = admitted
+            .resolve_host_config(family.layout, context, lanes)?
+            .map(|cfg| {
+                HostCopyEngine::registered_owned(library, family.snapshot_owners())
+                    .map(|copy| (cfg, copy))
+            })
+            .transpose()?;
+        let host_bytes = host.as_ref().map_or(0, |(c, _)| c.bytes);
+        let cache = PrefixCache::new(family.layout, config, host)?;
+        let tokens = (family.layout.pages * family.layout.page_rows) as u64;
+        cuteafd_bench::context::set_kv(
+            tokens,
+            Some(tokens),
+            family.layout.pages as u64,
+            &family.identity.to_string(),
+            host_bytes,
+        );
+        Ok((family, cache))
+    }
+
+    fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.dsa
+            .iter()
+            .flat_map(|bank| bank.owners())
+            .chain(self.gdp.iter().filter_map(|bank| bank.mark_owner()))
+            .chain(self.mtp.iter().map(|mtp| mtp.owner()))
+            .collect()
+    }
+
+    fn validate(&self, placement: &Placement, len: usize) -> Result<()> {
+        ensure!(
+            placement.slot < self.gdp[0].layout().slots()
+                && len <= self.context
+                && len.div_ceil(PAGE_ROWS) <= placement.pages.len(),
+            "NemoChonk prefix slot, context, or pages invalid"
+        );
+        let mut unique = std::collections::BTreeSet::new();
+        ensure!(
+            placement
+                .pages
+                .iter()
+                .all(|&page| (page as usize) < self.layout.pages && unique.insert(page)),
+            "NemoChonk prefix pages outside pool or repeated"
+        );
+        Ok(())
+    }
+
+    fn state_buffers(&self, rank: usize, slot: usize) -> Result<Vec<CuteafdDeviceBuffer>> {
+        let mut buffers = Vec::with_capacity(2 * self.gdp_blocks.len());
+        for &block in &self.gdp_blocks {
+            buffers.extend(self.gdp[rank].slot(block, slot)?);
+        }
+        Ok(buffers)
+    }
+
+    fn mark_buffers(&self, rank: usize, mark: MarkSlot) -> Result<Vec<CuteafdDeviceBuffer>> {
+        let mut buffers = Vec::with_capacity(2 * self.gdp_blocks.len());
+        for &block in &self.gdp_blocks {
+            buffers.extend(self.gdp[rank].mark(block, mark.0 as usize)?);
+        }
+        Ok(buffers)
+    }
+
+    fn move_mark(&self, mark: MarkSlot, slot: usize, capture: bool) -> Result<()> {
+        ensure!(
+            (mark.0 as usize) < self.mark_slots(),
+            "NemoChonk prefix mark outside arena"
+        );
+        let mut copies = Vec::new();
+        for rank in 0..self.gdp.len() {
+            for (live, saved) in self
+                .state_buffers(rank, slot)?
+                .into_iter()
+                .zip(self.mark_buffers(rank, mark)?)
+            {
+                copies.push(if capture {
+                    (rank, saved, live)
+                } else {
+                    (rank, live, saved)
+                });
+            }
+        }
+        // SAFETY: live and mark views are retained by `GdpBank` through drain; copy stream
+        // fences every reader on each rank.
+        unsafe { self.copies.copy_d2d(&copies) }
+    }
+}
+
+impl PrefixFamily for NemoChonkPrefix<'_> {
+    type Placement = Placement;
+    fn record_format(&self) -> PrefixIdentity {
+        self.identity
+    }
+    fn layout(&self) -> FamilyLayout {
+        self.layout
+    }
+    fn draft_demand(&self, placement: &Placement) -> Option<cuteafd_engine::reserve::DraftDemand> {
+        self.mtp.as_ref()?.table().reservation(placement.slot)
+    }
+    fn draft_reservable(&self) -> Option<usize> {
+        self.mtp.as_ref().map(|mtp| mtp.table().reservable())
+    }
+    fn draft_lifetime_rows(&self) -> Option<usize> {
+        self.mtp.as_ref().map(|mtp| mtp.table().lifetime_rows())
+    }
+    fn draft_admission(&self, origin: usize) -> Option<cuteafd_engine::reserve::DraftDemand> {
+        self.mtp.as_ref().map(|mtp| mtp.table().admission(origin))
+    }
+    fn quarantine_draft_pages(&self, placement: &Placement) {
+        if let Some(mtp) = &self.mtp {
+            let _ = mtp.table().quarantine(placement.slot);
+        }
+    }
+    fn admit_draft_pages(&self, placement: &mut Placement, capacity: usize) -> Result<(), BoxError> {
+        if let Some(mtp) = &self.mtp {
+            mtp.table().admit(placement.slot, capacity)?;
+        }
+        Ok(())
+    }
+    fn draft_pages_valid(&self, attachment: &DraftPageAttachment) -> bool {
+        self.mtp
+            .as_ref()
+            .is_some_and(|mtp| mtp.table().valid(attachment))
+    }
+    fn draft_pages_revocable(&self, attachment: &DraftPageAttachment) -> bool {
+        self.mtp
+            .as_ref()
+            .is_some_and(|mtp| mtp.table().revocable(attachment))
+    }
+    fn retain_draft_pages(&self, attachment: &DraftPageAttachment) -> Result<(), BoxError> {
+        Ok(self.mtp()?.table().retain(attachment)?)
+    }
+    fn capture_draft_pages(
+        &self,
+        placement: &Placement,
+        len: usize,
+    ) -> Result<Option<DraftPageAttachment>, BoxError> {
+        match &self.mtp {
+            Some(mtp) => Ok(Some(mtp.capture(placement.slot, len)?)),
+            None => Ok(None),
+        }
+    }
+    fn release_draft_pages(&self, attachment: &DraftPageAttachment) -> Result<(), BoxError> {
+        Ok(self.mtp()?.release(attachment)?)
+    }
+    fn restore_draft_pages(
+        &self,
+        attachment: Option<&DraftPageAttachment>,
+        placement: &mut Placement,
+        frontier: usize,
+    ) -> Result<(), BoxError> {
+        let Some(mtp) = &self.mtp else {
+            return if attachment.is_some() {
+                Err("NemoChonk prefix has no MTP drafter".into())
+            } else {
+                Ok(())
+            };
+        };
+        match attachment {
+            Some(saved) => mtp.restore(placement.slot, saved, frontier)?,
+            None if frontier == 0 => mtp.reset(placement.slot)?,
+            None => return Err("NemoChonk native MTP restores exact attachments only".into()),
+        }
+        Ok(())
+    }
+    fn promote_draft_pages(&self, saved: &DraftPageAttachment) -> Result<DraftPageAttachment, BoxError> {
+        Ok(self.mtp()?.table().promote(saved)?)
+    }
+    fn draft_page_segments(&self, page: DraftPageId) -> Vec<DeviceRange> {
+        self.mtp
+            .as_ref()
+            .and_then(|mtp| mtp.segments(page).ok())
+            .unwrap_or_default()
+    }
+    fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] {
+        &placement.pages
+    }
+    fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {
+        let mut grown = placement.clone();
+        grown.pages.extend_from_slice(pages);
+        self.validate(&grown, placement.len)?;
+        placement.pages = grown.pages;
+        Ok(())
+    }
+    fn commit_point(&self, placement: &Placement) -> usize {
+        placement.len
+    }
+    fn placement_slot(&self, placement: &Placement) -> Option<usize> {
+        Some(placement.slot)
+    }
+    fn bind(&self, placement: &mut Placement) -> Result<(), BoxError> {
+        self.validate(placement, 0)?;
+        if let Some(mtp) = &self.mtp {
+            mtp.reset(placement.slot)?;
+        }
+        for rank in 0..self.gdp.len() {
+            let regions = self.state_buffers(rank, placement.slot)?;
+            let library = self.gdp[rank].stream.device.library;
+            self.copies.ordered(rank, |stream| {
+                for region in regions {
+                    // SAFETY: slot is private to this placement; lane stream fences copy stream.
+                    unsafe { library.cuda_zero_bytes_async(region, region.bytes, stream)? };
+                }
+                Ok(())
+            })?;
+        }
+        placement.len = 0;
+        Ok(())
+    }
+    fn discard(&self, placement: &mut Placement) -> Result<(), BoxError> {
+        if let Some(mtp) = &self.mtp {
+            mtp.discard(placement.slot)?;
+        }
+        placement.len = 0;
+        Ok(())
+    }
+    fn capture(&self, mark: MarkSlot, placement: &Placement, len: usize) -> Result<(), BoxError> {
+        self.validate(placement, len)?;
+        if len == 0 || len != placement.len {
+            return Err("NemoChonk prefix capture requires exact committed frontier".into());
+        }
+        Ok(self.move_mark(mark, placement.slot, true)?)
+    }
+    fn restore(
+        &self,
+        mark: Option<MarkSlot>,
+        placement: &mut Placement,
+        len: usize,
+    ) -> Result<(), BoxError> {
+        self.validate(placement, len)?;
+        match mark {
+            Some(mark) => self.move_mark(mark, placement.slot, false)?,
+            None if len == 0 => {}
+            None => return Err("NemoChonk prefix restores exact GDP marks only".into()),
+        }
+        placement.len = len;
+        Ok(())
+    }
+    fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
+        if copy.from == copy.to || copy.owner.is_some() {
+            return Err("NemoChonk prefix copies rows between distinct uniform pages".into());
+        }
+        let mut copies = Vec::new();
+        for rank in 0..self.dsa.len() {
+            let src = self.dsa[rank].page_copy_views(copy.from as usize, copy.rows)?;
+            let dst = self.dsa[rank].page_copy_views(copy.to as usize, copy.rows)?;
+            copies.extend(src.into_iter().zip(dst).map(|(s, d)| (rank, d, s)));
+        }
+        // SAFETY: shared pool retains source and destination pages through drain.
+        Ok(unsafe { self.copies.copy_d2d(&copies) }?)
+    }
+    fn drain(&self) -> Result<(), BoxError> {
+        Ok(self.copies.drain()?)
+    }
+    fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
+        (0..self.dsa.len())
+            .flat_map(|rank| {
+                self.dsa[rank]
+                    .page_copy_views(page as usize, PAGE_ROWS)
+                    .unwrap_or_default()
+            })
+            .map(range)
+            .collect()
+    }
+    fn mark_segments(&self, mark: MarkSlot) -> Vec<DeviceRange> {
+        (0..self.gdp.len())
+            .flat_map(|rank| self.mark_buffers(rank, mark).unwrap_or_default())
+            .map(range)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::families::nemochonk::options::tests::nano_config;
+    use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
+
+    #[test]
+    fn family_layout_matches_planned_rank_geometry() -> Result<()> {
+        let cfg = nano_config();
+        for dsa_kv in [GqaRowServingLayout::Fp8, GqaRowServingLayout::Bf16] {
+            let kv = NemoChonkKvFormats {
+                dsa: dsa_kv,
+                draft: GqaPlaneKvLayout::Bf16,
+            };
+            let gdp = GdpStateLayout::new(&cfg, 1, 16, 4, 64, true)?;
+            let dsa = DsaPageLayout::new(&cfg, 0, 1, dsa_kv, 64)?;
+            let (layout, id_orig) = family_layout(&cfg, CoreNumericsMode::Bf16, kv, &[(&gdp, &dsa)])?;
+            let (_, id_fp8) = family_layout(&cfg, CoreNumericsMode::Mxfp8W8A8, kv, &[(&gdp, &dsa)])?;
+            assert_eq!(layout.rule, ReuseRule::EXACT);
+            assert_eq!(layout.page_rows, 64);
+            assert_eq!(layout.pages, 64);
+            assert_ne!(id_orig, id_fp8, "original vs fp8-compact snapshots must never alias");
+        }
+        Ok(())
+    }
+}

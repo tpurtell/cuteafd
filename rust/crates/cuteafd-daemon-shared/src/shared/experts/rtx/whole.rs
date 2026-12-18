@@ -1,7 +1,7 @@
 //! Geometry-generic whole routed layers over checkpoint-native FP8-family packages.
 use super::native::RankCompletion;
 use super::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard};
-use crate::shared::{experts::fp8::{self, Fp8Experts, Fp8Layer},
+use crate::shared::{experts::fp8::{self, Fp8Experts, Fp8Layer, Fp8Modules},
     memory::{device::{Allocation, Device, DeviceOwner, Event}, receipts::Inventory, Tag}};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::fp8_moe::Fp8MoeInfo;
@@ -64,17 +64,23 @@ impl<'a> Whole<'a> {
 
     pub fn load(device: Device<'a>, tensors: &Fp8ExpertTensors, directory: &Path,
         layers: Vec<usize>, max_rows: usize, budget: usize) -> Result<Self> {
-        Self::bind(device, tensors, directory, layers, max_rows, budget, None)
+        Self::bind(device, tensors, directory, layers, max_rows, budget, None, None)
+    }
+
+    pub fn load_with_modules(device: Device<'a>, tensors: &Fp8ExpertTensors, directory: &Path,
+        layers: Vec<usize>, max_rows: usize, budget: usize, modules: Option<Fp8Modules>) -> Result<Self> {
+        Self::bind(device, tensors, directory, layers, max_rows, budget, None, modules)
     }
 
     pub fn from_pushed(device: Device<'a>, tensors: &Fp8ExpertTensors, directory: &Path,
         layers: Vec<usize>, max_rows: usize, budget: usize, pushed: Vec<Fp8Layer<'a>>) -> Result<Self> {
-        Self::bind(device, tensors, directory, layers, max_rows, budget, Some(pushed))
+        Self::bind(device, tensors, directory, layers, max_rows, budget, Some(pushed), None)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn bind(device: Device<'a>, tensors: &Fp8ExpertTensors, directory: &Path,
-        layers: Vec<usize>, max_rows: usize, budget: usize, pushed: Option<Vec<Fp8Layer<'a>>>) -> Result<Self> {
+        layers: Vec<usize>, max_rows: usize, budget: usize, pushed: Option<Vec<Fp8Layer<'a>>>,
+        modules: Option<Fp8Modules>) -> Result<Self> {
         let plan = Self::plan(device.id, tensors, directory, &layers, max_rows)?;
         crate::shared::experts::weight_layout::admit(&plan.arena, 0, plan.workspace_bytes, budget)?;
         if let Some(pushed) = &pushed {
@@ -86,8 +92,8 @@ impl<'a> Whole<'a> {
         let experts = device.own(|| match pushed {
             Some(pushed) => Fp8Experts::from_pushed(device.library, &tensors, &plan.directory,
                 &layers, 1, 0, max_rows, budget - plan.output_bytes, pushed),
-            None => Fp8Experts::load(device.library, &tensors, &plan.directory,
-                &layers, 1, 0, max_rows, budget - plan.output_bytes),
+            None => Fp8Experts::load_with_modules(device.library, &tensors, &plan.directory,
+                &layers, 1, 0, max_rows, budget - plan.output_bytes, modules),
         })?;
         ensure!(experts.layers.iter().map(|layer| layer.layer).eq(layers.iter().copied())
             && experts.resident_bytes() == plan.arena.payload_bytes()

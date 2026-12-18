@@ -97,7 +97,46 @@ def _step5_routed(text: dict) -> list[int]:
     return sorted(routed)
 
 
+def _is_nemochonk_config(config: dict) -> bool:
+    pat = config.get("hybrid_layer_pattern")
+    residual = config.get("residual")
+    moe = config.get("moe")
+    return (
+        isinstance(pat, str) and len(pat) > 0
+        and isinstance(config.get("gdp"), dict)
+        and isinstance(residual, dict) and isinstance(residual.get("wide_residual"), dict)
+        and isinstance(moe, dict) and type(moe.get("expert_latent_dim")) is int and moe["expert_latent_dim"] > 0
+    )
+
+
+def _nemochonk_moe_blocks(config: dict) -> tuple[int, list[int]]:
+    pat = config.get("hybrid_layer_pattern")
+    n_layers = config.get("n_layers")
+    if not isinstance(pat, str) or type(n_layers) is not int or len(pat) != n_layers:
+        raise SystemExit("nemochonk requires hybrid_layer_pattern length == n_layers")
+    blocks = 0
+    moe_blocks: list[int] = []
+    i = 0
+    while i < len(pat):
+        ch = pat[i]
+        if ch not in ("M", "*"):
+            raise SystemExit(f"nemochonk unexpected sublayer {ch!r} at {i}")
+        i += 1
+        if i < len(pat) and pat[i] in ("-", "E"):
+            if pat[i] == "E":
+                moe_blocks.append(blocks)
+            i += 1
+        blocks += 1
+    return blocks, moe_blocks
+
+
 def describe(config: dict) -> tuple[str, str, int, int]:
+    if _is_nemochonk_config(config):
+        blocks, moe = _nemochonk_moe_blocks(config)
+        first = moe[0] if moe else blocks
+        last = moe[-1] if moe else -1
+        kind = config.get("model_type") if isinstance(config.get("model_type"), str) else "nemochonk"
+        return "nemochonk", kind, first, last
     text = config.get("text_config", config)
     kind = config.get("model_type", "?")
     family = FAMILIES.get(kind)
@@ -225,6 +264,9 @@ def describe(config: dict) -> tuple[str, str, int, int]:
 
 def routed_layers(config: dict) -> int | None:
     """Count actual sparse layers, not the decoder extent or its first index."""
+    if _is_nemochonk_config(config):
+        _, moe = _nemochonk_moe_blocks(config)
+        return len(moe)
     text = config.get("text_config", config)
     layers = text.get("num_hidden_layers", text.get("n_layers"))
     if layers is None:

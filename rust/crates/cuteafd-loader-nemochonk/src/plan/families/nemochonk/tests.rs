@@ -816,7 +816,8 @@ fn exact_rfc_42b_kv_indexer_and_gdp_state_math() {
     }
     let mtp_nano = MtpPages::new(&nano, GqaPlaneKvLayout::Bf16).unwrap().unwrap();
     assert_eq!(mtp_nano.bytes_per_token(), 1_156);
-    assert_eq!(mtp_nano.page_bytes(), 1_156 * PAGE_ROWS);
+    assert_eq!(mtp_nano.sidecar_bytes, 6_144);
+    assert_eq!(mtp_nano.page_bytes(), 1_156 * PAGE_ROWS + 6_144);
 
     // Rank-3 GDP recurrent + conv + verify replay scratch (RFC §4.2B).
     let gdp_nano_1 = GdpLayout::new(&nano, 1).unwrap();
@@ -892,7 +893,8 @@ fn ask_301_core_view_bf16_default_and_fp8_compact_opt_in_fail_closed_on_flash() 
         .sum();
 
     // Ask #301: BF16 default ignores all 112 qscale_weight tensors (0 B resident).
-    assert_eq!(trunk_bf16, 9_996_280_254);
+    // GDP conv_w + decay.{A_log, dt_bias} widen BF16->FP32 (+4,328,448 B across 32 GDP layers).
+    assert_eq!(trunk_bf16, 9_996_280_254 + 4_328_448);
     assert_eq!(mtp_bf16, 158_150_656);
     // Opt-in fp8-compact saves exact 1,264,680,960 B (~1.178 GiB) across trunk + MTP!
     let saved = (trunk_bf16 + mtp_bf16) - (trunk_fp8 + mtp_fp8);

@@ -31,7 +31,7 @@ mod placement;
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests;
 
-pub use placement::header_inventory;
+pub use placement::{header_inventory, header_inventory_for};
 
 pub struct NemoChonk;
 pub static NEMOCHONK: NemoChonk = NemoChonk;
@@ -893,5 +893,53 @@ impl Family for NemoChonk {
             component,
             Component::Speculator | Component::SpeculatorExpert | Component::Vision
         )
+    }
+
+    fn matches_expert_catalog_config(&self, config: &serde_json::Value) -> bool {
+        is_nemochonk_config(config)
+    }
+
+    fn read_expert_catalog(
+        &self,
+        snapshot: &std::path::Path,
+        config: &serde_json::Value,
+        checkpoint: Option<&Checkpoint>,
+    ) -> Option<anyhow::Result<cuteafd_loader_placement::OfficialV41Catalog>> {
+        use anyhow::Context;
+        Some((|| {
+            let cfg = NemoChonkConfig::from_params(config)?;
+            let first_sublayer = cfg
+                .moe_blocks()
+                .first()
+                .map(|&b| cfg.blocks[b].mixer_sublayer)
+                .context("NemoChonk config has no routed MoE blocks")?;
+            let has_mtp = cfg.mtp.is_some()
+                && checkpoint.map_or(true, |cp| cp.contains_tensor("mtp_layers.0.experts.0.w1.weight"));
+            let shape = cuteafd_loader_io::RoutedExpertShape {
+                layers: cfg.n_layers,
+                first_layer: first_sublayer,
+                experts: cfg.moe.num_experts,
+                topk: cfg.moe.num_experts_per_tok,
+                hidden: cfg.moe.expert_latent_dim,
+                intermediate: cfg.moe.expert_hidden_dim,
+                draft_stages: usize::from(has_mtp),
+                draft_experts: if has_mtp { cfg.moe.num_experts } else { 0 },
+                activation: cuteafd_core::ExpertActivation::ClampedRelu2,
+            };
+            let catalog = cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fp8_catalog_with_checkpoint(
+                snapshot,
+                shape,
+                checkpoint,
+            )?;
+            let experts = catalog.fp8().context("missing NemoChonk MXFP4 expert catalog")?;
+            ensure!(
+                experts.format() == cuteafd_loader_placement::formats::fp8_experts::ExpertFormat::Mxfp4
+                    && !experts.is_gated(),
+                "NemoChonk routed experts must be ungated OCP MXFP4 (found {:?}, gated={})",
+                experts.format(),
+                experts.is_gated()
+            );
+            Ok(catalog)
+        })())
     }
 }

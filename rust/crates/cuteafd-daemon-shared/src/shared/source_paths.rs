@@ -23,6 +23,7 @@ pub const FAMILY_CRATES: &[(&str, &str)] = &[
     ("mimo_v2", "cuteafd-family-mimo-v2"),
     ("minimax_m3", "cuteafd-family-minimax-m3"),
     ("muse_spark", "cuteafd-family-muse-spark"),
+    ("nemochonk", "cuteafd-family-nemochonk"),
     ("qwen3_5", "cuteafd-family-qwen3-5"),
     ("qwen4", "cuteafd-family-qwen4"),
     ("step5", "cuteafd-family-step5"),

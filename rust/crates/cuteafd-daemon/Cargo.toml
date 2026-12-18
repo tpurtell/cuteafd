@@ -50,6 +50,7 @@ cuteafd-family-ling3 = { path = "../cuteafd-family-ling3" }
 cuteafd-family-mimo-v2 = { path = "../cuteafd-family-mimo-v2" }
 cuteafd-family-minimax-m3 = { path = "../cuteafd-family-minimax-m3" }
 cuteafd-family-muse-spark = { path = "../cuteafd-family-muse-spark" }
+cuteafd-family-nemochonk = { path = "../cuteafd-family-nemochonk" }
 cuteafd-family-qwen3-5 = { path = "../cuteafd-family-qwen3-5" }
 cuteafd-family-qwen4 = { path = "../cuteafd-family-qwen4" }
 cuteafd-family-step5 = { path = "../cuteafd-family-step5" }
@@ -69,6 +70,7 @@ cuteafd-loader-kimi-k3 = { path = "../cuteafd-loader-kimi-k3" }
 cuteafd-loader-lfm3 = { path = "../cuteafd-loader-lfm3" }
 cuteafd-loader-mimo-v2 = { path = "../cuteafd-loader-mimo-v2" }
 cuteafd-loader-muse-spark = { path = "../cuteafd-loader-muse-spark" }
+cuteafd-loader-nemochonk = { path = "../cuteafd-loader-nemochonk" }
 cuteafd-loader-placement = { path = "../cuteafd-loader-placement" }
 cuteafd-loader-plan = { path = "../cuteafd-loader-plan" }
 cuteafd-loader-qwen3-5 = { path = "../cuteafd-loader-qwen3-5" }
@@ -105,6 +107,7 @@ cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"]
 cuteafd-loader-kimi-k3 = { path = "../cuteafd-loader-kimi-k3", features = ["test-support"] }
 cuteafd-loader-lfm3 = { path = "../cuteafd-loader-lfm3", features = ["test-support"] }
 cuteafd-loader-mimo-v2 = { path = "../cuteafd-loader-mimo-v2" }
+cuteafd-loader-nemochonk = { path = "../cuteafd-loader-nemochonk", features = ["test-support"] }
 cuteafd-loader-placement = { path = "../cuteafd-loader-placement", features = ["test-support"] }
 cuteafd-loader-plan = { path = "../cuteafd-loader-plan", features = ["test-support"] }
 cuteafd-loader-qwen3-5 = { path = "../cuteafd-loader-qwen3-5", features = ["test-support"] }

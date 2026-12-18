@@ -99,6 +99,7 @@ mod readiness_tests {
             ("hy4", "serve.rs"),
             ("lfm3", "serve.rs"),
             ("ling3", "serve.rs"),
+            ("nemochonk", "serve.rs"),
             ("deepseek_v41", "v41_native_serve.rs"),
             ("deepseek_v41", "v41_vision_encoder.rs"),
         ] {

@@ -92,6 +92,10 @@ pub struct Settings {
     pub replies: cuteafd_core::spark_reply::SparkReplyFormats,
     pub weight_limit: Option<placement::ResidentWeights>,
     pub peer_diagnostics: bool,
+    /// Exact manifest-measured trunk RTX MXFP4 expert workspace (`scratch + output`).
+    pub rtx_expert_workspace: Option<u64>,
+    /// Exact manifest-measured MTP MXFP4 expert workspace (`scratch + output`).
+    pub mtp_expert_workspace: Option<u64>,
 }
 
 fn invalid(what: impl Into<String>) -> Refusal {
@@ -323,11 +327,21 @@ pub fn contract(
             components.extend(fixed(id, location, bytes, live, category, group, maximum));
         }
         if dsa.layers > 0 {
-            let id = at("dsa.pages");
-            let bytes = dsa.page_bytes();
+            let kv_id = at("dsa.kv");
+            let kv_bytes = dsa.kv_page_bytes();
             components.push(Component::allocation(
-                Allocation::buffer(&id, location, bytes, live, Category::Kv, "DSA KV and FP8 indexer records"),
-                dsa_curve(bytes, dsa.backings(), maximum),
+                Allocation::buffer(&kv_id, location, kv_bytes, live, Category::Kv, "DSA KV records"),
+                dsa_curve(kv_bytes, dsa.layers, maximum),
+                false,
+                maximum,
+            ));
+        }
+        if dsa.indexer_layers > 0 {
+            let idx_id = at("dsa.indexer");
+            let idx_bytes = dsa.indexer_page_bytes();
+            components.push(Component::allocation(
+                Allocation::buffer(&idx_id, location, idx_bytes, live, Category::Kv, "DSA FP8 indexer records"),
+                dsa_curve(idx_bytes, dsa.indexer_layers, maximum),
                 false,
                 maximum,
             ));
@@ -488,10 +502,14 @@ pub fn contract(
             maximum,
             MemoryKind::DrafterWeights,
         )?);
+        let mtp_ws = match s.mtp_expert_workspace {
+            Some(bytes) => bytes,
+            None => workspace::mtp_mxfp4_workspace(cfg, s.decode_rows).map_err(refusal)?,
+        };
         components.extend(fixed(
             "nemochonk.mtp.experts.workspace",
             location,
-            workspace::mtp_mxfp4_workspace(cfg, s.decode_rows).map_err(refusal)?,
+            mtp_ws,
             draft,
             Category::Drafter,
             "MTP MXFP4 routed expert workspace",
@@ -585,8 +603,11 @@ pub fn contract(
         }
         if count > 0 {
             let expert_width = (cfg.moe.expert_hidden_dim / gpus) as u64;
-            let rtx_ws = workspace::rtx_mxfp4_workspace(cfg, expert_width, rows.max(s.decode_rows))
-                .map_err(refusal)?;
+            let rtx_ws = match s.rtx_expert_workspace {
+                Some(bytes) => bytes,
+                None => workspace::rtx_mxfp4_workspace(cfg, expert_width, rows.max(s.decode_rows))
+                    .map_err(refusal)?,
+            };
             for gpu in 0..gpus {
                 let mut packed = Packed::default();
                 for layer in &inv.routed[..count] {
@@ -738,7 +759,8 @@ pub fn contract(
         maximum,
         &[
             "weight arena",
-            "DSA KV and FP8 indexer records",
+            "DSA KV records",
+            "DSA FP8 indexer records",
             "MTP DSA KV and FP8 indexer records",
         ],
     )?;
@@ -933,16 +955,16 @@ pub fn execution(
 }
 
 /// Wire & Spark transport geometry for NemoChonk LatentMoE:
-/// wire hidden dim is `expert_latent_dim` (768 Nano / 1536 Flash), ungated 2-matrix MXFP4.
+/// wire hidden dim is `expert_latent_dim` (768 Nano / 1536 Flash), ungated 2-matrix MXFP4
+/// with `clamped_relu2` (`limit = 16.0`) over `cfg.n_layers` consolidated sublayers.
 pub fn geometry(cfg: &NemoChonkConfig) -> cuteafd_core::ExpertGeometry {
     cuteafd_core::ExpertGeometry {
         hidden: cfg.moe.expert_latent_dim as u32,
         experts: cfg.moe.num_experts as u32,
         topk: cfg.moe.num_experts_per_tok as u32,
         intermediate: cfg.moe.expert_hidden_dim as u32,
-        layers: cfg.blocks.len() as u32,
-        // Ungated 2-matrix geometry (w1, w2); exact clamped-ReLU^2 ABI lands with #965.
-        activation: cuteafd_core::ExpertActivation::Relu2,
+        layers: cfg.n_layers as u32,
+        activation: cuteafd_core::ExpertActivation::ClampedRelu2,
     }
 }
 

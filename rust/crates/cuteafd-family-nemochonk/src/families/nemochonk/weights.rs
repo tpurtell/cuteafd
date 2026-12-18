@@ -1,0 +1,802 @@
+//! NemoChonk per-rank trunk core & MTP core weight arenas (`DeviceWeightArena`),
+//! matching `cuteafd-loader-nemochonk`'s `trunk_core_regions` / `mtp_core_regions`
+//! byte-for-byte (`other_bytes == 0`).
+//!
+//! Ask #301 Core Views:
+//! - `CoreNumericsMode::Bf16` (`CORE_VIEW=original`, default): loads BF16 core
+//!   weights as stored, ignoring `*.qscale_weight` (`0 B` resident).
+//! - `CoreNumericsMode::Mxfp8W8A8` (`CORE_VIEW=fp8-compact`, opt-in on Nano):
+//!   quantizes each `qscale_weight`-paired BF16 linear `[N, K]` on load into
+//!   persistent row-major OCP FP8 E4M3FN (`[N, K]` u8) + UE8M0 (`[N, K/32]` u8),
+//!   matching `ops.py:quantize_weight_to_mxfp8` bitwise and NEVER retaining any
+//!   dense BF16 weight copy!
+use crate::shared::{
+    experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step, STEP_BYTES},
+    memory::{
+        device::{Allocation, Device},
+        weight_arena::DeviceWeightArena,
+    },
+    token_io::{EmbedPlacement, EmbedSource, TokenEmbedding},
+};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
+use cuteafd_loader_nemochonk::families::nemochonk::{
+    config::{BlockFfn, BlockMixer, CoreNumericsMode, NemoChonkConfig},
+    weights,
+};
+use cuteafd_loader_placement::{
+    plan::checkpoint::{Checkpoint, CheckpointTensor},
+    serving_capacity::WeightArenaLayout,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+const TAG: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> =
+    ArenaTag::weights("nemochonk/target");
+pub(super) const MTP_TAG: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> =
+    ArenaTag::drafter_weights("nemochonk/mtp");
+
+pub fn headers(checkpoint: &Checkpoint) -> Vec<(String, Vec<usize>, u64)> {
+    checkpoint
+        .tensors
+        .iter()
+        .map(|t| (t.meta.name.clone(), t.meta.shape.clone(), t.meta.byte_length))
+        .collect()
+}
+
+/// Core linear weight representation: plain BF16 (`original` or unquantized linears)
+/// or persistent OCP MXFP8 E4M3FN + UE8M0 (`fp8-compact` on Nano, zero BF16 copy).
+#[derive(Debug, Clone, Copy)]
+pub enum LinearWeight {
+    Bf16 {
+        weight: Buffer,
+        k: usize,
+        n: usize,
+    },
+    Mxfp8 {
+        payload: Buffer,
+        scales: Buffer,
+        k: usize,
+        n: usize,
+    },
+}
+
+impl LinearWeight {
+    pub const fn dims(self) -> (usize, usize) {
+        match self {
+            Self::Bf16 { k, n, .. } | Self::Mxfp8 { k, n, .. } => (k, n),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WideConnWeights {
+    pub read_logit: Buffer,
+    pub write_logit: Buffer,
+    pub retention_logit: Buffer,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GdpWeights {
+    pub wqkv: Buffer,
+    pub wo_gate: Buffer,
+    pub w_decay: Buffer,
+    pub w_beta: Buffer,
+    pub wo: Buffer,
+    pub conv_w: Buffer,
+    pub a_log: Buffer,
+    pub dt_bias: Buffer,
+    pub o_norm: Buffer,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IndexerWeights {
+    pub q_input_norm_w: Buffer,
+    pub q_input_norm_b: Buffer,
+    pub wq_b: LinearWeight,
+    pub wk: Buffer,
+    pub k_norm_w: Buffer,
+    pub k_norm_b: Buffer,
+    pub weights_proj: Buffer,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DsaWeights {
+    pub wq: LinearWeight,
+    pub wk: LinearWeight,
+    pub wv: LinearWeight,
+    pub wo: LinearWeight,
+    pub indexer: Option<IndexerWeights>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClampedFfnWeights {
+    pub w1: LinearWeight,
+    pub w2: LinearWeight,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MoeCoreWeights {
+    pub gate: Buffer,
+    pub router_biases: Buffer,
+    pub down_proj: Buffer,
+    pub latent_norm: Buffer,
+    pub up_proj: Buffer,
+    pub shortcut_reader: Option<Buffer>,
+    pub shortcut_norm: Option<Buffer>,
+    pub shared: ClampedFfnWeights,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MtpCoreWeights {
+    pub norm_e: Buffer,
+    pub norm_h: Buffer,
+    pub linear: LinearWeight,
+    pub attention_norm: Buffer,
+    pub dsa: DsaWeights,
+    pub ffn_norm: Buffer,
+    pub moe: MoeCoreWeights,
+    pub final_norm: Buffer,
+}
+
+pub struct RankWeights<'a> {
+    pub rank: usize,
+    pub core_mode: CoreNumericsMode,
+    arena: DeviceWeightArena<'a>,
+    views: BTreeMap<String, Allocation<'a>>,
+    pub embedding: Option<TokenEmbedding<'a>>,
+}
+
+impl<'a> RankWeights<'a> {
+    pub fn load(
+        device: Device<'a>,
+        checkpoint: &Checkpoint,
+        cfg: &NemoChonkConfig,
+        core_mode: CoreNumericsMode,
+        rank: usize,
+        ranks: usize,
+    ) -> Result<Self> {
+        ensure!(ranks == 1 && rank == 0, "NemoChonk M4a mounts 1 coordinator rank");
+        let hdrs = headers(checkpoint);
+        let regions = weights::trunk_core_regions(cfg, &hdrs, core_mode, rank, ranks)?;
+        let layout = WeightArenaLayout::new(format!("nemochonk.r{rank}.weights"), regions.clone())?;
+        Self::mount(device, checkpoint, cfg, core_mode, rank, regions, layout, TAG)
+    }
+
+    pub fn load_mtp(
+        device: Device<'a>,
+        checkpoint: &Checkpoint,
+        cfg: &NemoChonkConfig,
+        core_mode: CoreNumericsMode,
+    ) -> Result<Self> {
+        let hdrs = headers(checkpoint);
+        let regions = weights::mtp_core_regions(cfg, &hdrs, core_mode)?;
+        ensure!(!regions.is_empty(), "NemoChonk checkpoint has no MTP core weights");
+        let layout = WeightArenaLayout::new("nemochonk.mtp.weights", regions.clone())?;
+        Self::mount(device, checkpoint, cfg, core_mode, 0, regions, layout, MTP_TAG)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mount(
+        device: Device<'a>,
+        checkpoint: &Checkpoint,
+        cfg: &NemoChonkConfig,
+        core_mode: CoreNumericsMode,
+        rank: usize,
+        regions: Vec<(String, usize)>,
+        layout: WeightArenaLayout,
+        tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
+    ) -> Result<Self> {
+        let hdrs = headers(checkpoint);
+        let qscale_stems: BTreeSet<String> = weights::qscale_stems(&hdrs)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let by_name: BTreeMap<&str, &CheckpointTensor> = checkpoint
+            .tensors
+            .iter()
+            .map(|t| (t.meta.name.as_str(), t))
+            .collect();
+
+        let embedding = regions
+            .iter()
+            .find(|(name, _)| name == "tok_embeddings.weight")
+            .map(|(name, _)| {
+                let tensor = *by_name.get(name.as_str()).context("NemoChonk tok_embeddings header")?;
+                EmbedSource::new(&checkpoint.snapshot, &tensor.shard, &tensor.meta, cfg.dim)
+            })
+            .transpose()?;
+
+        let arena = DeviceWeightArena::new(device, layout, tag)?;
+        device.run(|| {
+            let mount_views = |dense: &DenseLoad<'a>| -> Result<BTreeMap<String, Allocation<'a>>> {
+                let mut views = BTreeMap::new();
+                for (name, bytes) in &regions {
+                    if name == "tok_embeddings.weight" {
+                        continue;
+                    }
+                    let view = arena.view(name, *bytes)?;
+                    views.insert(name.clone(), view);
+                }
+                let mut handled = BTreeSet::new();
+
+                // 1. Handle fused GDP `wqkv.weight`, widened `conv_w`, widened `decay.{A_log,dt_bias}`.
+                for block in &cfg.blocks {
+                    if !block.is_gdp() {
+                        continue;
+                    }
+                    let sub = block.mixer_sublayer;
+                    let wqkv_name = format!("layers.{sub}.attention.wqkv.weight");
+                    if let Some(view) = views.get(&wqkv_name) {
+                        let rq = Rect::tensor(checkpoint, &format!("layers.{sub}.attention.wq.weight"), None, None)?;
+                        let rk = Rect::tensor(checkpoint, &format!("layers.{sub}.attention.wk.weight"), None, None)?;
+                        let rv = Rect::tensor(checkpoint, &format!("layers.{sub}.attention.wv.weight"), None, None)?;
+                        let q_b = rq.bytes();
+                        let k_b = rk.bytes();
+                        let total = q_b + k_b + rv.bytes();
+                        ensure!(total == view.buffer.bytes, "{wqkv_name}: fused size mismatch");
+                        dense.operand(Operand {
+                            device: device.id,
+                            buffer: view.buffer,
+                            lands: vec![(rq, 0), (rk, q_b), (rv, q_b + k_b)],
+                            bytes: total,
+                        })?;
+                        handled.insert(wqkv_name);
+                    }
+                    let conv_name = format!("layers.{sub}.attention.conv_w");
+                    if let Some(view) = views.get(&conv_name) {
+                        let members = [
+                            format!("layers.{sub}.attention.q_conv1d.weight"),
+                            format!("layers.{sub}.attention.k_conv1d.weight"),
+                            format!("layers.{sub}.attention.v_conv1d.weight"),
+                        ];
+                        let rects: Vec<Rect> = members
+                            .iter()
+                            .map(|m| Rect::tensor(checkpoint, m, None, None))
+                            .collect::<Result<_>>()?;
+                        widen_rects_to_f32(dense, device, &rects, view.buffer, &conv_name)?;
+                        handled.insert(conv_name);
+                    }
+                    for tail in ["decay.A_log", "decay.dt_bias"] {
+                        let dname = format!("layers.{sub}.attention.{tail}");
+                        if let Some(view) = views.get(&dname) {
+                            let r = Rect::tensor(checkpoint, &dname, None, None)?;
+                            widen_rects_to_f32(dense, device, &[r], view.buffer, &dname)?;
+                            handled.insert(dname);
+                        }
+                    }
+                }
+
+                // 2. Under Ask #301 `fp8-compact`, quantize every `qscale_weight`-paired linear
+                //    into persistent row-major E4M3FN + UE8M0 (never retaining BF16 weight).
+                if core_mode == CoreNumericsMode::Mxfp8W8A8 {
+                    for stem in &qscale_stems {
+                        let w_name = format!("{stem}.weight");
+                        let s_name = format!("{stem}.qscale_weight");
+                        let (Some(w_view), Some(s_view)) = (views.get(&w_name), views.get(&s_name)) else {
+                            continue;
+                        };
+                        let w_entry = *by_name.get(w_name.as_str()).with_context(|| format!("missing {w_name}"))?;
+                        let s_entry = *by_name.get(s_name.as_str()).with_context(|| format!("missing {s_name}"))?;
+                        let raw_w = read_tensor_bytes(checkpoint, &w_name)?;
+                        let raw_s = read_tensor_bytes(checkpoint, &s_name)?;
+                        let (q_e4m3, e8m0) = quantize_bf16_weight_to_mxfp8(
+                            &raw_w,
+                            &w_entry.meta.shape,
+                            &raw_s,
+                            &s_entry.meta.shape,
+                            stem,
+                        )?;
+                        ensure!(
+                            q_e4m3.len() == w_view.buffer.bytes && e8m0.len() == s_view.buffer.bytes,
+                            "{stem}: MXFP8 quantized extent mismatch"
+                        );
+                        device.library.copy_h2d(w_view.buffer, &q_e4m3)?;
+                        device.library.copy_h2d(s_view.buffer, &e8m0)?;
+                        handled.insert(w_name);
+                        handled.insert(s_name);
+                    }
+                }
+
+                // 3. Remaining plain BF16 / F32 tensors load verbatim through `DenseLoad`.
+                for (name, view) in &views {
+                    if handled.contains(name) {
+                        continue;
+                    }
+                    let rect = Rect::tensor(checkpoint, name, None, None)?;
+                    ensure!(
+                        rect.bytes() == view.buffer.bytes,
+                        "{name}: checkpoint bytes {} != arena view {}",
+                        rect.bytes(),
+                        view.buffer.bytes
+                    );
+                    let bytes = rect.bytes();
+                    dense.operand(Operand {
+                        device: device.id,
+                        buffer: view.buffer,
+                        lands: vec![(rect, 0)],
+                        bytes,
+                    })?;
+                }
+                Ok(views)
+            };
+
+            let dense = DenseLoad::mount(device.library);
+            let (embedding, views) = match embedding {
+                Some(source) => {
+                    let (table, views) = TokenEmbedding::load_with(
+                        device.library,
+                        source,
+                        EmbedPlacement::Gpu,
+                        || mount_views(&dense),
+                        |_, bytes| arena.view("tok_embeddings.weight", bytes),
+                    )?;
+                    (Some(table), views)
+                }
+                None => (None, mount_views(&dense)?),
+            };
+            Ok(Self {
+                rank,
+                core_mode,
+                arena,
+                views,
+                embedding,
+            })
+        })
+    }
+
+    pub fn layout(&self) -> &WeightArenaLayout {
+        self.arena.layout()
+    }
+
+    pub fn get(&self, name: &str) -> Result<Buffer> {
+        Ok(self
+            .views
+            .get(name)
+            .with_context(|| format!("NemoChonk rank {} lacks weight {name}", self.rank))?
+            .buffer)
+    }
+
+    fn linear(&self, stem: &str, k: usize, n: usize) -> Result<LinearWeight> {
+        let w = self.get(&format!("{stem}.weight"))?;
+        let s_name = format!("{stem}.qscale_weight");
+        if self.core_mode == CoreNumericsMode::Mxfp8W8A8 {
+            if let Some(s) = self.views.get(&s_name) {
+                return Ok(LinearWeight::Mxfp8 {
+                    payload: w,
+                    scales: s.buffer,
+                    k,
+                    n,
+                });
+            }
+        }
+        Ok(LinearWeight::Bf16 { weight: w, k, n })
+    }
+
+    pub fn head(&self) -> Result<Buffer> {
+        self.get("output.weight")
+    }
+
+    pub fn final_norm(&self) -> Result<Buffer> {
+        self.get("norm.weight")
+    }
+
+    pub fn wide_readout(&self) -> Result<Buffer> {
+        self.get("wide_residual_readout.read_logit")
+    }
+
+    pub fn attention_norm(&self, sublayer: usize) -> Result<Buffer> {
+        self.get(&format!("layers.{sublayer}.attention_norm.weight"))
+    }
+
+    pub fn attention_conn(&self, sublayer: usize) -> Result<WideConnWeights> {
+        self.wide_conn(&format!("layers.{sublayer}.attention_connection"))
+    }
+
+    pub fn ffn_norm(&self, sublayer: usize) -> Result<Buffer> {
+        self.get(&format!("layers.{sublayer}.ffn_norm.weight"))
+    }
+
+    pub fn ffn_conn(&self, sublayer: usize) -> Result<WideConnWeights> {
+        self.wide_conn(&format!("layers.{sublayer}.ffn_connection"))
+    }
+
+    fn wide_conn(&self, prefix: &str) -> Result<WideConnWeights> {
+        Ok(WideConnWeights {
+            read_logit: self.get(&format!("{prefix}.reader.read_logit"))?,
+            write_logit: self.get(&format!("{prefix}.writer.write_logit"))?,
+            retention_logit: self.get(&format!("{prefix}.writer.discount.retention_logit"))?,
+        })
+    }
+
+    pub fn gdp(&self, sublayer: usize) -> Result<GdpWeights> {
+        let a = format!("layers.{sublayer}.attention");
+        Ok(GdpWeights {
+            wqkv: self.get(&format!("{a}.wqkv.weight"))?,
+            wo_gate: self.get(&format!("{a}.wo_gate.weight"))?,
+            w_decay: self.get(&format!("{a}.w_decay.weight"))?,
+            w_beta: self.get(&format!("{a}.w_beta.weight"))?,
+            wo: self.get(&format!("{a}.wo.weight"))?,
+            conv_w: self.get(&format!("{a}.conv_w"))?,
+            a_log: self.get(&format!("{a}.decay.A_log"))?,
+            dt_bias: self.get(&format!("{a}.decay.dt_bias"))?,
+            o_norm: self.get(&format!("{a}.o_norm.weight"))?,
+        })
+    }
+
+    pub fn dsa(&self, cfg: &NemoChonkConfig, sublayer: usize, has_indexer: bool) -> Result<DsaWeights> {
+        let d = cfg.dim;
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let a = format!("layers.{sublayer}.attention");
+        let indexer = if has_indexer {
+            Some(self.indexer(&format!("{a}.indexer"), d, cfg.dsa.n_heads, cfg.dsa.head_dim)?)
+        } else {
+            None
+        };
+        Ok(DsaWeights {
+            wq: self.linear(&format!("{a}.wq"), d, q_dim)?,
+            wk: self.linear(&format!("{a}.wk"), d, kv_dim)?,
+            wv: self.linear(&format!("{a}.wv"), d, kv_dim)?,
+            wo: self.linear(&format!("{a}.wo"), q_dim, d)?,
+            indexer,
+        })
+    }
+
+    fn indexer(
+        &self,
+        prefix: &str,
+        dim: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> Result<IndexerWeights> {
+        Ok(IndexerWeights {
+            q_input_norm_w: self.get(&format!("{prefix}.q_input_norm.weight"))?,
+            q_input_norm_b: self.get(&format!("{prefix}.q_input_norm.bias"))?,
+            wq_b: self.linear(&format!("{prefix}.wq_b"), dim, n_heads * head_dim)?,
+            wk: self.get(&format!("{prefix}.wk.weight"))?,
+            k_norm_w: self.get(&format!("{prefix}.k_norm.weight"))?,
+            k_norm_b: self.get(&format!("{prefix}.k_norm.bias"))?,
+            weights_proj: self.get(&format!("{prefix}.weights_proj.weight"))?,
+        })
+    }
+
+    pub fn dense_ffn(&self, cfg: &NemoChonkConfig, sublayer: usize) -> Result<ClampedFfnWeights> {
+        let p = format!("layers.{sublayer}.ffn.ffn");
+        Ok(ClampedFfnWeights {
+            w1: self.linear(&format!("{p}.w1"), cfg.dim, cfg.hidden_dim)?,
+            w2: self.linear(&format!("{p}.w2"), cfg.hidden_dim, cfg.dim)?,
+        })
+    }
+
+    pub fn moe_core(&self, cfg: &NemoChonkConfig, sublayer: usize) -> Result<MoeCoreWeights> {
+        let p = format!("layers.{sublayer}");
+        let shared_w = cfg.moe.expert_hidden_dim * cfg.moe.num_shared_experts;
+        Ok(MoeCoreWeights {
+            gate: self.get(&format!("{p}.gate.weight"))?,
+            router_biases: self.get(&format!("{p}.router_biases"))?,
+            down_proj: self.get(&format!("{p}.routed_expert_down_proj.weight"))?,
+            latent_norm: self.get(&format!("{p}.routed_expert_norm.weight"))?,
+            up_proj: self.get(&format!("{p}.routed_expert_up_proj.weight"))?,
+            shortcut_reader: cfg
+                .moe
+                .shortcut_moe_pos1
+                .then(|| self.get(&format!("{p}.shortcut_moe_reader.read_logit")))
+                .transpose()?,
+            shortcut_norm: cfg
+                .moe
+                .shortcut_moe_pos1
+                .then(|| self.get(&format!("{p}.shortcut_moe_pre_norm.weight")))
+                .transpose()?,
+            shared: ClampedFfnWeights {
+                w1: self.linear(&format!("{p}.shared_experts.w1"), cfg.dim, shared_w)?,
+                w2: self.linear(&format!("{p}.shared_experts.w2"), shared_w, cfg.dim)?,
+            },
+        })
+    }
+
+    pub fn mtp_core(&self, cfg: &NemoChonkConfig) -> Result<MtpCoreWeights> {
+        let mtp = cfg.mtp.as_ref().context("NemoChonk config lacks mtp")?;
+        let d = cfg.dim;
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let shared_w = cfg.moe.expert_hidden_dim * cfg.moe.num_shared_experts;
+        let p = "mtp_layers.0";
+        let a = "mtp_layers.0.attention";
+        Ok(MtpCoreWeights {
+            norm_e: self.get("mtp_norm_e.weight")?,
+            norm_h: self.get("mtp_norm_h.weight")?,
+            linear: self.linear("mtp_linear", 2 * d, d)?,
+            attention_norm: self.get(&format!("{p}.attention_norm.weight"))?,
+            dsa: DsaWeights {
+                wq: self.linear(&format!("{a}.wq"), d, q_dim)?,
+                wk: self.linear(&format!("{a}.wk"), d, kv_dim)?,
+                wv: self.linear(&format!("{a}.wv"), d, kv_dim)?,
+                wo: self.linear(&format!("{a}.wo"), q_dim, d)?,
+                indexer: Some(self.indexer(
+                    &format!("{a}.indexer"),
+                    d,
+                    mtp.dsa.n_heads,
+                    mtp.dsa.head_dim,
+                )?),
+            },
+            ffn_norm: self.get(&format!("{p}.ffn_norm.weight"))?,
+            moe: MoeCoreWeights {
+                gate: self.get(&format!("{p}.gate.weight"))?,
+                router_biases: self.get(&format!("{p}.router_biases"))?,
+                down_proj: self.get(&format!("{p}.routed_expert_down_proj.weight"))?,
+                latent_norm: self.get(&format!("{p}.routed_expert_norm.weight"))?,
+                up_proj: self.get(&format!("{p}.routed_expert_up_proj.weight"))?,
+                shortcut_reader: None,
+                shortcut_norm: mtp
+                    .shortcut_moe
+                    .then(|| self.get(&format!("{p}.shortcut_moe_pre_norm.weight")))
+                    .transpose()?,
+                shared: ClampedFfnWeights {
+                    w1: self.linear(&format!("{p}.shared_experts.w1"), d, shared_w)?,
+                    w2: self.linear(&format!("{p}.shared_experts.w2"), shared_w, d)?,
+                },
+            },
+            final_norm: self.get("mtp_norm.weight")?,
+        })
+    }
+
+    /// Validate that every block operand resolves cleanly in this arena.
+    pub fn validate_trunk(&self, cfg: &NemoChonkConfig) -> Result<()> {
+        let _ = (self.final_norm()?, self.wide_readout()?, self.head()?);
+        for block in &cfg.blocks {
+            let m = block.mixer_sublayer;
+            let _ = (self.attention_norm(m)?, self.attention_conn(m)?);
+            match block.mixer {
+                BlockMixer::Gdp => {
+                    let _ = self.gdp(m)?;
+                }
+                BlockMixer::Dsa { has_indexer, .. } => {
+                    let _ = self.dsa(cfg, m, has_indexer)?;
+                }
+            }
+            match block.ffn {
+                BlockFfn::None => {}
+                BlockFfn::Dense { sublayer } => {
+                    let _ = (self.ffn_norm(sublayer)?, self.ffn_conn(sublayer)?, self.dense_ffn(cfg, sublayer)?);
+                }
+                BlockFfn::Moe { sublayer } => {
+                    let _ = (self.ffn_norm(sublayer)?, self.ffn_conn(sublayer)?, self.moe_core(cfg, sublayer)?);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn widen_rects_to_f32(
+    dense: &DenseLoad<'_>,
+    device: Device<'_>,
+    rects: &[Rect],
+    dst: Buffer,
+    label: &str,
+) -> Result<()> {
+    let mut jobs = Vec::with_capacity(rects.len());
+    let (mut at, mut out) = (0usize, 0usize);
+    for rect in rects {
+        let widened = rect.bytes() * 2;
+        jobs.push(Job::Widen {
+            at,
+            bytes: rect.bytes(),
+            dst: crate::shared::prefix::view(dst, out, widened)?,
+        });
+        at += rect.bytes();
+        out += widened;
+    }
+    ensure!(
+        out == dst.bytes && at <= STEP_BYTES,
+        "{label}: widened extent {out} != {} or staging {at} > {STEP_BYTES}",
+        dst.bytes
+    );
+    dense.step(
+        Step {
+            device: device.id,
+            rects: rects.to_vec(),
+            jobs,
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+fn read_tensor_bytes(checkpoint: &Checkpoint, name: &str) -> Result<Vec<u8>> {
+    let rect = Rect::tensor(checkpoint, name, None, None)?;
+    let mut out = vec![0u8; rect.bytes()];
+    rect.read(&mut out)?;
+    Ok(out)
+}
+
+#[inline]
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+/// Exact IEEE-754 F32 -> OCP Float8 E4M3FN conversion (round-to-nearest-even,
+/// saturating to `[-448.0, 448.0]`), matching `torch.float8_e4m3fn` bitwise.
+#[inline]
+pub fn f32_to_e4m3fn(val: f32) -> u8 {
+    const E4M3_MAX: f32 = 448.0;
+    if val.is_nan() {
+        return 0x7F;
+    }
+    let clamped = val.clamp(-E4M3_MAX, E4M3_MAX);
+    let bits = clamped.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let abs_bits = bits & 0x7FFF_FFFF;
+    if abs_bits == 0 {
+        return sign;
+    }
+    let f32_exp = ((abs_bits >> 23) & 0xFF) as i32;
+    let f32_mant = abs_bits & 0x007F_FFFF;
+    // Unbiased exponent = f32_exp - 127; E4M3 bias = 7 => biased E4M3 exp = f32_exp - 120.
+    let e4_exp = f32_exp - 120;
+    if e4_exp >= 1 {
+        // Normal E4M3 value: keep top 3 of 23 mantissa bits, round-to-nearest-even on lower 20 bits.
+        let top = f32_mant >> 20;
+        let rem = f32_mant & 0x000F_FFFF;
+        let half = 0x0008_0000;
+        let round_up = rem > half || (rem == half && (top & 1) == 1);
+        let mut exp_u = e4_exp as u32;
+        let mut mant_u = top + u32::from(round_up);
+        if mant_u == 8 {
+            mant_u = 0;
+            exp_u += 1;
+        }
+        // Saturate finite max 448.0 (`exp=15, mant=6`).
+        if exp_u > 15 || (exp_u == 15 && mant_u > 6) {
+            return sign | 0x7E;
+        }
+        return sign | (((exp_u << 3) | mant_u) as u8);
+    }
+    // Subnormal E4M3 value: magnitude = sig * 2^(f32_exp - 127 - 23), unit = 2^-9.
+    // Shift right by (1 - e4_exp) + 20 = 21 - e4_exp from 24-bit significand `(1 << 23) | f32_mant`.
+    let shift = 21 - e4_exp;
+    if shift >= 26 {
+        return sign;
+    }
+    let sig = 0x0080_0000u32 | f32_mant;
+    let q = sig >> shift;
+    let mask = (1u32 << shift) - 1;
+    let rem = sig & mask;
+    let half = 1u32 << (shift - 1);
+    let round_up = rem > half || (rem == half && (q & 1) == 1);
+    let mag = q + u32::from(round_up);
+    if mag >= 8 {
+        // Rounds up into smallest normal `exp=1, mant=0` (`0x08`).
+        return sign | 0x08;
+    }
+    sign | (mag as u8)
+}
+
+/// Ask #301 load-time BF16 + FP32 `qscale_weight` -> OCP MXFP8 E4M3FN `[N, K]` + UE8M0 `[N, K/32]`,
+/// matching `python/reference/families/nemochonk/ops.py:quantize_weight_to_mxfp8` bitwise.
+pub fn quantize_bf16_weight_to_mxfp8(
+    raw_weight_bf16: &[u8],
+    weight_shape: &[usize],
+    raw_scale_f32: &[u8],
+    scale_shape: &[usize],
+    stem: &str,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    ensure!(
+        weight_shape.len() == 2 && scale_shape.len() == 2,
+        "{stem}: expected 2D weight & qscale_weight, got {weight_shape:?} and {scale_shape:?}"
+    );
+    let (n, k) = (weight_shape[0], weight_shape[1]);
+    let (sn, sk) = (scale_shape[0], scale_shape[1]);
+    ensure!(
+        sn == n && k % 32 == 0 && sk == k / 32,
+        "{stem}: weight {weight_shape:?} incompatible with block-32 qscale_weight {scale_shape:?}"
+    );
+    ensure!(
+        raw_weight_bf16.len() == n * k * 2 && raw_scale_f32.len() == sn * sk * 4,
+        "{stem}: raw weight/scale byte extents mismatch shape"
+    );
+
+    let mut payload = vec![0u8; n * k];
+    let mut scales = vec![0u8; sn * sk];
+
+    for row in 0..n {
+        for blk in 0..sk {
+            let s_idx = row * sk + blk;
+            let s_bits = u32::from_le_bytes(
+                raw_scale_f32[s_idx * 4..s_idx * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            ensure!(
+                (s_bits & 0x807F_FFFF) == 0,
+                "{stem}: qscale_weight[{row},{blk}] (0x{s_bits:08x}) is not a positive power of 2"
+            );
+            let exp = (s_bits >> 23) & 0xFF;
+            ensure!(
+                (1..=254).contains(&exp),
+                "{stem}: qscale_weight[{row},{blk}] exponent {exp} outside UE8M0 [1, 254]"
+            );
+            scales[s_idx] = exp as u8;
+            let scale_f32 = f32::from_bits(s_bits);
+            let base = (row * k + blk * 32) * 2;
+            let out_base = row * k + blk * 32;
+            for j in 0..32 {
+                let w_bits = u16::from_le_bytes([raw_weight_bf16[base + j * 2], raw_weight_bf16[base + j * 2 + 1]]);
+                let val = bf16_to_f32(w_bits) / scale_f32;
+                payload[out_base + j] = f32_to_e4m3fn(val);
+            }
+        }
+    }
+    Ok((payload, scales))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn e4m3fn_to_f32(code: u8) -> f32 {
+        let sign = if (code & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = ((code >> 3) & 0x0F) as i32;
+        let mant = (code & 0x07) as f32;
+        if exp == 0 {
+            sign * mant * 2.0f32.powi(-9)
+        } else {
+            sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
+        }
+    }
+
+    #[test]
+    fn e4m3fn_conversion_matches_ocp_round_to_nearest_even_and_clamping() {
+        // Exact round-trip for every finite E4M3FN code (0x00..=0x7E and 0x80..=0xFE).
+        for sign in [0u8, 0x80u8] {
+            for mag in 0u8..=0x7Eu8 {
+                let code = sign | mag;
+                let f = e4m3fn_to_f32(code);
+                if mag == 0 {
+                    assert_eq!(f32_to_e4m3fn(f) & 0x7F, 0);
+                } else {
+                    assert_eq!(f32_to_e4m3fn(f), code, "code=0x{code:02x} f={f}");
+                }
+            }
+        }
+        // Overflow saturation to +-448.0 (`0x7E` / `0xFE`).
+        assert_eq!(f32_to_e4m3fn(500.0), 0x7E);
+        assert_eq!(f32_to_e4m3fn(-9999.0), 0xFE);
+        assert_eq!(f32_to_e4m3fn(f32::INFINITY), 0x7E);
+        assert_eq!(f32_to_e4m3fn(f32::NEG_INFINITY), 0xFE);
+        // Ties to even: halfway between 1.0 (0x38) and 1.125 (0x39) is 1.0625 -> rounds to even 0x38.
+        assert_eq!(f32_to_e4m3fn(1.0625), 0x38);
+        // Halfway between 1.125 (0x39) and 1.25 (0x3A) is 1.1875 -> rounds to even 0x3A.
+        assert_eq!(f32_to_e4m3fn(1.1875), 0x3A);
+        // Subnormal tie-to-even: halfway between 0 and 2^-9 is 2^-10 -> rounds to even 0x00.
+        assert_eq!(f32_to_e4m3fn(2.0f32.powi(-10)), 0x00);
+        // Halfway between 1*2^-9 (0x01) and 2*2^-9 (0x02) -> rounds to even 0x02.
+        assert_eq!(f32_to_e4m3fn(1.5 * 2.0f32.powi(-9)), 0x02);
+        // Subnormal rounding up into smallest normal 0x08 (2^-6 = 8*2^-9).
+        assert_eq!(f32_to_e4m3fn(7.5 * 2.0f32.powi(-9)), 0x08);
+    }
+
+    #[test]
+    fn mxfp8_weight_quantizer_packs_e4m3_and_ue8m0_and_rejects_bad_scales() -> Result<()> {
+        let mut raw_w = Vec::new();
+        for j in 0..32usize {
+            let v = (j as f32 - 16.0) * 0.25;
+            let bf16 = (v.to_bits() >> 16) as u16;
+            raw_w.extend_from_slice(&bf16.to_le_bytes());
+        }
+        let scale = 0.5f32; // 2^-1 -> exp = 126
+        let raw_s = scale.to_le_bytes();
+        let (q, s) = quantize_bf16_weight_to_mxfp8(&raw_w, &[1, 32], &raw_s, &[1, 1], "test")?;
+        assert_eq!(s, vec![126u8]);
+        assert_eq!(q.len(), 32);
+        for j in 0..32usize {
+            let expected = (j as f32 - 16.0) * 0.25;
+            let reconstructed = e4m3fn_to_f32(q[j]) * 0.5;
+            assert!((reconstructed - expected).abs() < 1e-6, "j={j}");
+        }
+        // Non-power-of-two scale is rejected fail-closed.
+        let bad_s = 0.75f32.to_le_bytes();
+        assert!(quantize_bf16_weight_to_mxfp8(&raw_w, &[1, 32], &bad_s, &[1, 1], "bad").is_err());
+        Ok(())
+    }
+}

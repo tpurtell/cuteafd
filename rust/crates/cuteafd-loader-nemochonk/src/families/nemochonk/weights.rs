@@ -411,6 +411,11 @@ pub fn qscale_stems<'a>(tensors: &'a [(String, Vec<usize>, u64)]) -> BTreeSet<&'
 }
 
 /// Exact resident regions for one coordinator rank's trunk core arena.
+///
+/// GDP `wq`/`wk`/`wv` pack into one contiguous `layers.{m}.attention.wqkv.weight`
+/// BF16 region (matching `NemoChonkBf16Projection`), `q_conv1d`/`k_conv1d`/`v_conv1d`
+/// pack and widen BF16->FP32 into `layers.{m}.attention.conv_w`, and `decay.A_log` /
+/// `decay.dt_bias` widen BF16->FP32 (matching `NemoChonkGdpCore`).
 pub fn trunk_core_regions(
     cfg: &NemoChonkConfig,
     tensors: &[(String, Vec<usize>, u64)],
@@ -425,6 +430,8 @@ pub fn trunk_core_regions(
             "NemoChonk CORE_VIEW=fp8-compact requires qscale_weight tensors; none present in checkpoint"
         );
     }
+    let mut gdp_wqkv: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut gdp_conv: BTreeMap<usize, u64> = BTreeMap::new();
     let mut regions = Vec::new();
     for (name, _, raw_bytes) in tensors {
         let Some(p) = part(cfg, name) else { continue };
@@ -432,6 +439,47 @@ pub fn trunk_core_regions(
             continue;
         }
         let Some(sh) = share(cfg, p, ranks) else { continue };
+        if let Part::Gdp { block } = p {
+            let sub = cfg.blocks[block].mixer_sublayer;
+            if let Some(tail) = name.strip_prefix(&format!("layers.{sub}.attention.")) {
+                match tail {
+                    "wq.weight" | "wk.weight" | "wv.weight" => {
+                        let per_rank = rank_bytes(sh, *raw_bytes, rank, ranks, name)?;
+                        let entry = gdp_wqkv.entry(sub).or_insert(0);
+                        *entry = entry
+                            .checked_add(per_rank)
+                            .context("NemoChonk fused GDP wqkv size overflow")?;
+                        continue;
+                    }
+                    "q_conv1d.weight" | "k_conv1d.weight" | "v_conv1d.weight" => {
+                        // BF16 checkpoint weights widen to FP32 for NemoChonkGdpCore.
+                        let widened = raw_bytes
+                            .checked_mul(2)
+                            .context("NemoChonk widened GDP conv_w overflow")?;
+                        let per_rank = rank_bytes(sh, widened, rank, ranks, name)?;
+                        let entry = gdp_conv.entry(sub).or_insert(0);
+                        *entry = entry
+                            .checked_add(per_rank)
+                            .context("NemoChonk fused GDP conv_w size overflow")?;
+                        continue;
+                    }
+                    "decay.A_log" | "decay.dt_bias" => {
+                        let widened = raw_bytes
+                            .checked_mul(2)
+                            .context("NemoChonk widened GDP decay param overflow")?;
+                        let per_rank = rank_bytes(sh, widened, rank, ranks, name)?;
+                        if per_rank > 0 {
+                            regions.push((
+                                name.clone(),
+                                usize::try_from(per_rank).context("NemoChonk GDP decay tensor size")?,
+                            ));
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let resident = core_resident_bytes(name, *raw_bytes, mode, &stems)?;
         if resident == 0 {
             continue;
@@ -439,6 +487,22 @@ pub fn trunk_core_regions(
         let per_rank = rank_bytes(sh, resident, rank, ranks, name)?;
         if per_rank > 0 {
             regions.push((name.clone(), usize::try_from(per_rank).context("NemoChonk core tensor size")?));
+        }
+    }
+    for (sub, bytes) in gdp_wqkv {
+        if bytes > 0 {
+            regions.push((
+                format!("layers.{sub}.attention.wqkv.weight"),
+                usize::try_from(bytes).context("NemoChonk fused GDP wqkv size")?,
+            ));
+        }
+    }
+    for (sub, bytes) in gdp_conv {
+        if bytes > 0 {
+            regions.push((
+                format!("layers.{sub}.attention.conv_w"),
+                usize::try_from(bytes).context("NemoChonk fused GDP conv_w size")?,
+            ));
         }
     }
     ensure!(

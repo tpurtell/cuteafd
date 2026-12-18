@@ -12,6 +12,7 @@ pub(crate) use cuteafd_family_lfm3::families::lfm3;
 pub(crate) use cuteafd_family_mimo_v2::families::mimo_v2;
 pub(crate) use cuteafd_family_minimax_m3::families::minimax_m3;
 pub(crate) use cuteafd_family_muse_spark::families::muse_spark;
+pub(crate) use cuteafd_family_nemochonk::families::nemochonk;
 pub(crate) use cuteafd_family_qwen4::families::qwen4;
 
 #[cfg(not(test))]

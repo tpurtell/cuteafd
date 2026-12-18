@@ -1090,15 +1090,31 @@ impl<'a> Fp8Experts<'a> {
 
     pub fn load(library: &'a NativeLibrary, tensors: &Fp8ExpertTensors, directory: &Path,
         layers: &[usize], tp: usize, rank: usize, capacity: usize, budget: usize) -> Result<Self> {
-        Self::load_policy(library,tensors,directory,layers,tp,rank,capacity,budget,
-            &cuteafd_loader_plan::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)
+        Self::load_with_modules(library, tensors, directory, layers, tp, rank, capacity, budget, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_modules(library: &'a NativeLibrary, tensors: &Fp8ExpertTensors, directory: &Path,
+        layers: &[usize], tp: usize, rank: usize, capacity: usize, budget: usize,
+        modules: Option<Fp8Modules>) -> Result<Self> {
+        let policy = cuteafd_loader_plan::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?;
+        Self::load_policy_with_modules(library, tensors, directory, layers, tp, rank, capacity, budget, &policy, modules)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn load_policy(library: &'a NativeLibrary,tensors:&Fp8ExpertTensors,directory:&Path,
         layers:&[usize],tp:usize,rank:usize,capacity:usize,budget:usize,
         policy:&cuteafd_loader_plan::plan::fp8_prefill::Policy) -> Result<Self> {
+        Self::load_policy_with_modules(library, tensors, directory, layers, tp, rank, capacity, budget, policy, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn load_policy_with_modules(library: &'a NativeLibrary,tensors:&Fp8ExpertTensors,directory:&Path,
+        layers:&[usize],tp:usize,rank:usize,capacity:usize,budget:usize,
+        policy:&cuteafd_loader_plan::plan::fp8_prefill::Policy,
+        modules: Option<Fp8Modules>) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
-        let modules=Fp8Modules::load(directory,None,policy)?;
+        let modules = match modules {
+            Some(modules) => modules,
+            None => Fp8Modules::load(directory, None, policy)?,
+        };
         let mut weights = Fp8Weights::prepare_with_modules(library, tensors, directory, None, layers,
             tp, rank, capacity, budget,Some(modules))?;
         let bytes = weights.slot_scratch_bytes(capacity)?;

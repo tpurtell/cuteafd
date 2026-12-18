@@ -92,12 +92,12 @@ impl RankStep<'_> {
         }
     }
 
-    /// Quantized activation staging for MXFP8 core / MXFP4 latent inputs at prefill capacity.
+    /// Quantized activation staging and FP32 GEMM output for Ask #301 `fp8-compact` MXFP8 W8A8
+    /// (`dense_mxfp8_quant` records + FP32 GEMM output before `f32_narrow_pack`).
     pub fn projection_scratch(&self, phase: Phase) -> Result<u64> {
-        if phase == Phase::Decode {
-            return Ok(256);
-        }
+        let rows = Self::capacity(phase, super::cache::WIDE_DECODE_ROWS);
         let c = self.cfg;
+        let d = u64::try_from(c.dim).context("NemoChonk dim overflows u64")?;
         let dsa_q = product(
             "DSA Q projection width",
             &[
@@ -105,76 +105,87 @@ impl RankStep<'_> {
                 u64::try_from(c.head_dim).context("NemoChonk head_dim overflows u64")?,
             ],
         )?;
-        let widest = [
-            u64::try_from(c.dim).context("NemoChonk dim overflows u64")?,
-            self.gdp.conv_dim_checked()?,
-            self.ffn_width()?,
-            dsa_q,
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(0);
-        // E4M3 activations + UE8M0 block-32 scales.
-        let act = checked_align(product("projection activation scratch", &[PREFILL_CAPACITY, widest])?)?;
-        let scales = checked_align(product(
-            "projection scale scratch",
-            &[PREFILL_CAPACITY, widest.div_ceil(32)],
+        let max_k = [d, self.ffn_width()?, dsa_q]
+            .into_iter()
+            .max()
+            .unwrap_or(d);
+        let max_n = [d, self.ffn_width()?, dsa_q]
+            .into_iter()
+            .max()
+            .unwrap_or(d);
+        // `dense_mxfp8` records (`ceil(rows/16) * ceil(K/32) * 528`) + FP32 output `[rows, max_n]`.
+        let records = checked_align(product(
+            "MXFP8 activation records",
+            &[rows.div_ceil(16), max_k.div_ceil(32), 528],
         )?)?;
-        Ok(act
-            .checked_add(scales)
+        let f32_out = checked_align(product("MXFP8 FP32 output", &[rows, max_n, 4])?)?;
+        Ok(records
+            .checked_add(f32_out)
             .context("NemoChonk projection scratch overflows")?
             .max(256))
     }
 
-    /// DSA decode split-K output/LSE + FP8 top-k indexer score buffer (`rows * context` logits).
+    /// DSA decode/prefill attention & FP8 indexer top-k scratch, matching
+    /// `cuteafd_ffi::nemochonk::{index_topk_scratch_bytes, sparse_mqa_scratch_bytes}` verbatim.
     pub fn attention_scratch(&self, phase: Phase, rows: u64) -> Result<u64> {
         let heads = self.dsa_heads();
         if heads == 0 {
             return Ok(0);
         }
-        let topk = u64::try_from(self.cfg.dsa.topk).context("NemoChonk dsa.topk overflows u64")?;
-        let topk_indices = checked_align_1024(product("DSA top-k indices", &[rows, topk, 4])?)?;
-        if phase == Phase::Prefill {
-            // Prefill indexer scores chunked per 64-row tile + selected top-k indices.
-            let idx_tile = checked_align_1024(product(
-                "DSA prefill indexer tile",
-                &[64, self.context.min(131_072), 4],
-            )?)?;
-            return topk_indices
-                .checked_add(idx_tile)
-                .context("NemoChonk DSA prefill attention scratch overflows");
-        }
-        let d = u64::try_from(self.cfg.head_dim).context("NemoChonk head_dim overflows u64")?;
-        let split_out = checked_align_1024(product(
-            "DSA decode split-K output",
-            &[rows, heads, DSA_DECODE_SPLITS, d, 2],
-        )?)?;
-        let split_lse = checked_align_1024(product(
-            "DSA decode split-K LSE",
-            &[rows, heads, DSA_DECODE_SPLITS, 4],
-        )?)?;
-        let idx_scores = checked_align_1024(product(
-            "DSA decode indexer scores",
-            &[rows, self.context.min(131_072), 4],
-        )?)?;
-        topk_indices
-            .checked_add(split_out)
-            .and_then(|n| n.checked_add(split_lse))
-            .and_then(|n| n.checked_add(idx_scores))
-            .context("NemoChonk DSA decode attention scratch overflows")
+        let max_rows = usize::try_from(rows).context("NemoChonk attention scratch rows overflow")?;
+        let max_pages = usize::try_from(
+            self.context
+                .max(cuteafd_ffi::nemochonk::DEFAULT_MAX_CONTEXT as u64)
+                .div_ceil(PAGE_ROWS),
+        )
+        .context("NemoChonk attention max_pages overflow")?;
+        let topk = self.cfg.dsa.topk;
+        let mode = match phase {
+            Phase::Decode => cuteafd_ffi::nemochonk::NemoChonkMqaMode::Decode,
+            Phase::Prefill => cuteafd_ffi::nemochonk::NemoChonkMqaMode::Prefill,
+        };
+        let topk_scratch = if matches!(topk, 512 | 1024 | 2048) {
+            u64::try_from(
+                cuteafd_ffi::nemochonk::index_topk_scratch_bytes(max_rows, max_pages, mode, topk)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            )?
+        } else {
+            let base = u64::try_from(
+                cuteafd_ffi::nemochonk::index_topk_scratch_bytes(max_rows, max_pages, mode, 2048)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            )?;
+            base.max(checked_align_1024(product(
+                "DSA synthetic top-k scratch",
+                &[rows, topk as u64, 4],
+            )?)?)
+        };
+        let mqa_scratch = if heads <= 128 {
+            u64::try_from(
+                cuteafd_ffi::nemochonk::sparse_mqa_scratch_bytes(
+                    heads as usize,
+                    max_rows,
+                    mode,
+                    None,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            )?
+        } else {
+            0
+        };
+        Ok(topk_scratch.max(mqa_scratch))
     }
 
-    /// Chunked prefill GDP WY-form scratch: decode scratch at capacity plus one `[v_dim, qk_dim]`
-    /// FP32 state window per head per 64-row chunk.
+    /// Chunked/prefill GDP core scratch (`gdp_core_scratch_bytes` at prefill capacity).
     pub fn gdp_prefill_scratch(&self) -> Result<u64> {
-        let chunks = PREFILL_CAPACITY / GDP_CHUNK_ROWS;
-        let windows = product(
-            "GDP chunk windows",
-            &[self.gdp.heads, chunks, self.gdp.v_dim, self.gdp.qk_dim, 4],
-        )?;
-        self.gdp
-            .decode_scratch_bytes(PREFILL_CAPACITY)?
-            .checked_add(windows)
+        let conv = checked_align_1024(product(
+            "GDP prefill conv scratch",
+            &[PREFILL_CAPACITY, self.gdp.conv_dim_checked()?, 2],
+        )?)?;
+        let val = checked_align_1024(product(
+            "GDP prefill value scratch",
+            &[PREFILL_CAPACITY, self.gdp.out_dim_checked()?, 2],
+        )?)?;
+        conv.checked_add(val)
             .context("NemoChonk GDP prefill scratch overflows")
     }
 
@@ -213,9 +224,12 @@ impl RankStep<'_> {
                     product("DSA K stage", &[rows, kv_dim, 2])?,
                     product("DSA V stage", &[rows, kv_dim, 2])?,
                     product("DSA O stage", &[rows, q_dim, 2])?,
+                    product("DSA indexer q_normed stage", &[rows, h, 2])?,
                     product("DSA indexer Q stage", &[rows, idx_q, 2])?,
+                    product("DSA indexer Q fp8 stage", &[rows, idx_q])?,
                     product("DSA indexer K stage", &[rows, idx_k, 2])?,
-                    product("DSA indexer weights stage", &[rows, idx_heads, 4])?,
+                    product("DSA indexer weights bf16 stage", &[rows, idx_heads, 2])?,
+                    product("DSA indexer weights f32 stage", &[rows, idx_heads, 4])?,
                 ],
             )?
         } else {
@@ -247,6 +261,7 @@ impl RankStep<'_> {
         let capacity = Self::capacity(phase, rows);
         let batch = if phase == Phase::Decode { rows } else { 1 };
         let pages = self.context.div_ceil(PAGE_ROWS);
+        let dsa_topk = u64::try_from(self.cfg.dsa.topk).context("NemoChonk dsa.topk overflows u64")?;
         let plane = |name, bytes| Plane { name, bytes };
         let mut planes = vec![
             // Wide residual stream buffer: num_residuals (3) streams of [rows, dim] BF16.
@@ -259,8 +274,10 @@ impl RankStep<'_> {
             plane("gdp.slots", product("gdp.slots plane", &[rows, 4])?),
             plane("gdp.first", product("gdp.first plane", &[rows, 4])?),
             plane("dsa.slots", product("dsa.slots plane", &[rows, 8])?),
+            plane("request_ids", product("request_ids plane", &[rows, 4])?),
             plane("page_table", product("page_table plane", &[batch, pages, 4])?),
-            plane("seqlens", product("seqlens plane", &[batch, 4])?),
+            // Per-row causal cache lengths (used by both prefill & decode DSA indexer + sparse MQA).
+            plane("seqlens", product("seqlens plane", &[rows, 4])?),
             plane(
                 "cu_seqlens",
                 product(
@@ -268,7 +285,14 @@ impl RankStep<'_> {
                     &[batch.checked_add(1).context("NemoChonk batch + 1 overflows")?, 4],
                 )?,
             ),
+            plane("rotated_inputs", 256),
         ];
+        if self.has_dsa {
+            planes.push(plane(
+                "topk_indices",
+                product("topk_indices plane", &[rows, dsa_topk, 4])?,
+            ));
+        }
         if phase == Phase::Decode {
             planes.push(plane("gdp.tables", product("gdp.tables plane", &[3, rows, 4])?));
             planes.push(plane("step_header", STEP_HEADER_BYTES));
@@ -323,8 +347,23 @@ impl RankStep<'_> {
     }
 }
 
-/// MTP 1-layer DSA + LatentMoE step workspace on the head GPU.
-pub fn mtp_bytes(cfg: &NemoChonkConfig, decode_rows: u64, prefill_span: u64, context: u64) -> Result<u64> {
+/// Host-written planes reserved for ordered H2D uploads in an MTP step.
+pub const MTP_UPLOADS: [&str; 6] = [
+    "tokens",
+    "dsa.slots",
+    "request_ids",
+    "page_table",
+    "seqlens",
+    "rotated_inputs",
+];
+
+/// Carved planes of the MTP 1-layer DSA + LatentMoE step workspace (`nemochonk.mtp.scratch`).
+pub fn mtp_planes(
+    cfg: &NemoChonkConfig,
+    decode_rows: u64,
+    prefill_span: u64,
+    context: u64,
+) -> Result<Vec<Plane>> {
     let mtp = cfg
         .mtp
         .as_ref()
@@ -335,6 +374,9 @@ pub fn mtp_bytes(cfg: &NemoChonkConfig, decode_rows: u64, prefill_span: u64, con
     let head_dim = u64::try_from(cfg.head_dim).context("NemoChonk head_dim overflows u64")?;
     let q_dim = product("MTP q_dim", &[n_heads, head_dim])?;
     let kv_dim = product("MTP kv_dim", &[n_kv_heads, head_dim])?;
+    let idx_heads = u64::try_from(mtp.dsa.n_heads).context("MTP dsa.n_heads overflows u64")?;
+    let idx_k = u64::try_from(mtp.dsa.head_dim).context("MTP dsa.head_dim overflows u64")?;
+    let idx_q = product("MTP indexer q_dim", &[idx_heads, idx_k])?;
     let shared_w = product(
         "MTP shared expert width",
         &[
@@ -344,68 +386,168 @@ pub fn mtp_bytes(cfg: &NemoChonkConfig, decode_rows: u64, prefill_span: u64, con
     )?;
     let latent = u64::try_from(cfg.moe.expert_latent_dim).context("expert_latent_dim overflows u64")?;
     let experts = u64::try_from(cfg.moe.num_experts).context("num_experts overflows u64")?;
+    let moe_topk = u64::try_from(cfg.moe.num_experts_per_tok).context("num_experts_per_tok overflows u64")?;
     let mtp_topk = u64::try_from(mtp.dsa.topk).context("mtp.dsa.topk overflows u64")?;
     let pages = context.div_ceil(PAGE_ROWS);
-    let parts = [
-        // Prefill hidden capture buffer (`mtp_norm_h` / `mtp_norm_e` -> `mtp_linear`).
-        product("MTP prefill hidden capture", &[prefill_span.max(decode_rows), h, 2])?,
-        product("MTP linear input", &[decode_rows, 2, h, 2])?,
-        product("MTP linear output", &[decode_rows, h, 2])?,
-        product("MTP Q buffer", &[decode_rows, q_dim, 2])?,
-        product("MTP K buffer", &[decode_rows, kv_dim, 2])?,
-        product("MTP V buffer", &[decode_rows, kv_dim, 2])?,
-        product("MTP shared expert buffer", &[decode_rows, shared_w, 2])?,
-        product("MTP latent buffer", &[decode_rows, latent, 2])?,
-        product("MTP router logits", &[decode_rows, experts, 4])?,
-        product("MTP page table", &[decode_rows, pages, 4])?,
-        product("MTP DSA top-k selector", &[decode_rows, mtp_topk, 4])?,
-        product("MTP DSA decode splits", &[decode_rows, n_heads, DSA_DECODE_SPLITS, head_dim, 2])?,
-    ];
-    sum_aligned("MTP workspace", &parts)
+
+    let dsa_stage = sum_aligned(
+        "MTP DSA stage",
+        &[
+            product("MTP Q stage", &[decode_rows, q_dim, 2])?,
+            product("MTP K stage", &[decode_rows, kv_dim, 2])?,
+            product("MTP V stage", &[decode_rows, kv_dim, 2])?,
+            product("MTP O stage", &[decode_rows, q_dim, 2])?,
+            product("MTP indexer q_normed stage", &[decode_rows, h, 2])?,
+            product("MTP indexer Q stage", &[decode_rows, idx_q, 2])?,
+            product("MTP indexer Q fp8 stage", &[decode_rows, idx_q])?,
+            product("MTP indexer K stage", &[decode_rows, idx_k, 2])?,
+            product("MTP indexer weights bf16 stage", &[decode_rows, idx_heads, 2])?,
+            product("MTP indexer weights f32 stage", &[decode_rows, idx_heads, 4])?,
+        ],
+    )?;
+    let ffn_stage = sum_aligned(
+        "MTP FFN stage",
+        &[
+            product("MTP shared act stage", &[decode_rows, shared_w, 2])?,
+            product("MTP shared out stage", &[decode_rows, h, 2])?,
+            product("MTP latent down stage", &[decode_rows, latent, 2])?,
+            product("MTP latent sum stage", &[decode_rows, latent, 2])?,
+            product("MTP router logits stage", &[decode_rows, experts, 4])?,
+            product("MTP topk ids stage", &[decode_rows, moe_topk, 4])?,
+            product("MTP topk weights stage", &[decode_rows, moe_topk, 4])?,
+        ],
+    )?;
+
+    let max_rows_u = usize::try_from(decode_rows).context("MTP decode_rows overflow")?;
+    let max_pages_u = usize::try_from(
+        context
+            .max(cuteafd_ffi::nemochonk::DEFAULT_MAX_CONTEXT as u64)
+            .div_ceil(PAGE_ROWS),
+    )
+    .context("MTP max_pages overflow")?;
+    let topk_scratch = if matches!(mtp.dsa.topk, 512 | 1024 | 2048) {
+        u64::try_from(
+            cuteafd_ffi::nemochonk::index_topk_scratch_bytes(
+                max_rows_u,
+                max_pages_u,
+                cuteafd_ffi::nemochonk::NemoChonkMqaMode::Decode,
+                mtp.dsa.topk,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        )?
+    } else {
+        let base = u64::try_from(
+            cuteafd_ffi::nemochonk::index_topk_scratch_bytes(
+                max_rows_u,
+                max_pages_u,
+                cuteafd_ffi::nemochonk::NemoChonkMqaMode::Decode,
+                2048,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        )?;
+        base.max(checked_align_1024(product(
+            "MTP synthetic top-k scratch",
+            &[decode_rows, mtp_topk, 4],
+        )?)?)
+    };
+    let mqa_scratch = if n_heads <= 128 {
+        u64::try_from(
+            cuteafd_ffi::nemochonk::sparse_mqa_scratch_bytes(
+                n_heads as usize,
+                max_rows_u,
+                cuteafd_ffi::nemochonk::NemoChonkMqaMode::Decode,
+                None,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        )?
+    } else {
+        0
+    };
+    let max_k = [h.checked_mul(2).context("MTP 2*dim overflow")?, q_dim, shared_w]
+        .into_iter()
+        .max()
+        .unwrap_or(h);
+    let max_n = [h, q_dim, shared_w].into_iter().max().unwrap_or(h);
+    let mxfp8_records = checked_align(product(
+        "MTP MXFP8 records",
+        &[decode_rows.div_ceil(16), max_k.div_ceil(32), 528],
+    )?)?;
+    let mxfp8_f32 = checked_align(product("MTP MXFP8 f32 output", &[decode_rows, max_n, 4])?)?;
+    let mxfp8_scratch = mxfp8_records
+        .checked_add(mxfp8_f32)
+        .context("MTP MXFP8 scratch overflow")?;
+    let scratch = topk_scratch.max(mqa_scratch).max(mxfp8_scratch);
+
+    let plane = |name, bytes| Plane { name, bytes };
+    Ok(vec![
+        plane("capture", product("MTP prefill hidden capture", &[prefill_span.max(decode_rows), h, 2])?),
+        plane("eh_in", product("MTP linear input", &[decode_rows, 2, h, 2])?),
+        plane("residual", product("MTP residual", &[decode_rows, h, 2])?),
+        plane("shortcut", product("MTP shortcut_in", &[decode_rows, h, 2])?),
+        plane("x", product("MTP x", &[decode_rows, h, 2])?),
+        plane("delta", product("MTP delta", &[decode_rows, h, 2])?),
+        plane("extra", product("MTP extra", &[decode_rows, h, 2])?),
+        plane("stage", dsa_stage.max(ffn_stage)),
+        plane("topk_indices", product("MTP DSA top-k indices", &[decode_rows, mtp_topk, 4])?),
+        plane("tokens", product("MTP tokens", &[decode_rows, 4])?),
+        plane("dsa.slots", product("MTP slots", &[decode_rows, 8])?),
+        plane("request_ids", product("MTP request_ids", &[decode_rows, 4])?),
+        plane("page_table", product("MTP page_table", &[decode_rows, pages, 4])?),
+        plane("seqlens", product("MTP seqlens", &[decode_rows, 4])?),
+        plane("rotated_inputs", 256),
+        plane("scratch", scratch),
+    ])
+}
+
+/// MTP 1-layer DSA + LatentMoE step workspace on the head GPU.
+pub fn mtp_bytes(cfg: &NemoChonkConfig, decode_rows: u64, prefill_span: u64, context: u64) -> Result<u64> {
+    mtp_planes(cfg, decode_rows, prefill_span, context)?
+        .into_iter()
+        .try_fold(0u64, |sum, p| {
+            sum.checked_add(checked_align(p.bytes)?)
+                .context("NemoChonk MTP workspace overflows")
+        })
 }
 
 /// Pinned host upload planes for MTP decode steps.
 pub fn mtp_uploads(cfg: &NemoChonkConfig, decode_rows: u64, context: u64) -> Result<Vec<(&'static str, u64)>> {
-    let pages = context.div_ceil(PAGE_ROWS);
-    Ok(vec![
-        ("tokens", checked_align(product("MTP upload tokens", &[decode_rows, 4])?)?),
-        ("slots", checked_align(product("MTP upload slots", &[decode_rows, 8])?)?),
-        ("page_table", checked_align(product("MTP upload page_table", &[decode_rows, pages, 4])?)?),
-        ("seqlens", checked_align(product("MTP upload seqlens", &[decode_rows, 4])?)?),
-        (
-            "cu_seqlens",
-            checked_align(product(
-                "MTP upload cu_seqlens",
-                &[decode_rows.checked_add(1).context("NemoChonk decode_rows + 1 overflows")?, 4],
-            )?)?,
-        ),
-        ("header", checked_align(product("MTP upload header", &[cfg.dim.min(256) as u64, 4])?)?),
-    ])
+    let planes = mtp_planes(cfg, decode_rows, decode_rows, context)?;
+    MTP_UPLOADS
+        .iter()
+        .map(|&name| {
+            let p = planes
+                .iter()
+                .find(|p| p.name == name)
+                .with_context(|| format!("missing MTP upload plane {name}"))?;
+            Ok((name, checked_align(p.bytes)?))
+        })
+        .collect()
 }
 
 /// Onboarded RTX W4A8 MXFP4×MXFP8 ungated LatentMoE workspace (for `expert_width` per GPU).
-/// Sized for up to `PREFILL_CAPACITY` routed rows: MXFP8 latent input + UE8M0 scales,
-/// permuted activations, FC1 intermediate (`expert_width` BF16), routed output, and routing indices.
+/// Sized for up to `PREFILL_CAPACITY` routed rows: 128-row per-expert grouped-GEMM MXFP8
+/// intermediate + UE8M0 scales (`experts * 128` grouped tiles), permuted activations,
+/// routed outputs, scatter indices, and `Whole` output buffer. Runtime startup overrides this
+/// offline bound with the exact `manifest.json` `scratch_bytes + output_bytes` via `Whole::plan`.
 pub fn rtx_mxfp4_workspace(cfg: &NemoChonkConfig, expert_width: u64, max_rows: u64) -> Result<u64> {
     let rows = max_rows.max(64);
     let latent = u64::try_from(cfg.moe.expert_latent_dim).context("expert_latent_dim overflows u64")?;
     let topk = u64::try_from(cfg.moe.num_experts_per_tok).context("num_experts_per_tok overflows u64")?;
     let experts = u64::try_from(cfg.moe.num_experts).context("num_experts overflows u64")?;
     let routed_rows = product("RTX MXFP4 routed rows", &[rows, topk])?;
-    let tile_cap = product("RTX MXFP4 tile cap", &[1024, topk])?;
+    let grouped_rows = product("RTX MXFP4 grouped rows", &[experts, 128])?;
     let parts = [
-        // MXFP8 quantized latent input + UE8M0 block-32 scales.
-        product("RTX MXFP4 latent input", &[rows, latent])?,
-        product("RTX MXFP4 latent scales", &[rows, latent.div_ceil(32)])?,
-        // Permuted latent inputs & scales for active expert tokens.
+        // 128-row grouped-GEMM MXFP8 FC1 intermediate + UE8M0 block-32 scales across all experts.
+        product("RTX MXFP4 grouped FC1 intermediate", &[grouped_rows, expert_width])?,
+        product("RTX MXFP4 grouped FC1 scales", &[grouped_rows, expert_width.div_ceil(32)])?,
+        // Routed-row MXFP8 FC1 intermediate + scales + permuted latent inputs & scales.
+        product("RTX MXFP4 routed FC1 intermediate", &[routed_rows, expert_width])?,
+        product("RTX MXFP4 routed FC1 scales", &[routed_rows, expert_width.div_ceil(32)])?,
         product("RTX MXFP4 permuted input", &[routed_rows, latent])?,
         product("RTX MXFP4 permuted scales", &[routed_rows, latent.div_ceil(32)])?,
-        // Ungated FC1 clamped-ReLU^2 output (single matrix w1, no gate/up doubling).
-        // Streamed in 1024-row tiles at prefill so peak stays bounded.
-        product("RTX MXFP4 FC1 intermediate", &[routed_rows.min(tile_cap), expert_width, 2])?,
-        // Per-token routed output in latent space + scatter indices.
+        // Per-token routed output in latent space + Whole BF16 output + scatter/offset metadata.
         product("RTX MXFP4 routed output", &[routed_rows, latent, 2])?,
-        product("RTX MXFP4 reduced output", &[rows, latent, 2])?,
+        product("RTX MXFP4 Whole output", &[rows, latent, 2])?,
         product("RTX MXFP4 scatter indices", &[routed_rows, 4, 4])?,
         product(
             "RTX MXFP4 expert offsets",

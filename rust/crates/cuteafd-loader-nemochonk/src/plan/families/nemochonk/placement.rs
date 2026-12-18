@@ -51,6 +51,18 @@ pub fn header_inventory(
     gpus: usize,
     sparks: usize,
 ) -> Result<recipe::Inventory> {
+    let core_mode = CoreNumericsMode::from_core_view(cfg, input.checkpoint().core_view())?;
+    header_inventory_for(cfg, input, core_mode, mtp, gpus, sparks)
+}
+
+pub fn header_inventory_for(
+    cfg: &NemoChonkConfig,
+    input: &PlanInput,
+    core_mode: CoreNumericsMode,
+    mtp: bool,
+    gpus: usize,
+    sparks: usize,
+) -> Result<recipe::Inventory> {
     let checkpoint = input.checkpoint();
     ensure!(
         checkpoint.missing_shards.is_empty(),
@@ -58,7 +70,6 @@ pub fn header_inventory(
         checkpoint.missing_shards.len(),
         checkpoint.missing_shards[0]
     );
-    let core_mode = CoreNumericsMode::from_core_view(cfg, checkpoint.core_view())?;
     let tensors: Vec<(String, Vec<usize>, u64)> = checkpoint
         .tensors
         .iter()
@@ -287,6 +298,8 @@ fn solve(
         weight_limit: (opts.weight_budget_bytes > 0)
             .then_some(placement::ResidentWeights(opts.weight_budget_bytes)),
         peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
+        rtx_expert_workspace: None,
+        mtp_expert_workspace: None,
     };
     let (plan, no_onboard) =
         recipe::solve(cfg, &inv, &settings, budgets).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
