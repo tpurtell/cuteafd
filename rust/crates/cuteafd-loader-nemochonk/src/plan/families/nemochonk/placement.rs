@@ -193,12 +193,16 @@ fn solve(
     };
 
     let gdp = GdpLayout::new(cfg, gpus)?;
-    let slot_bytes = gdp.slot_bytes()? * gpus as u64;
+    let slot_bytes = gdp
+        .slot_bytes()?
+        .checked_mul(gpus as u64)
+        .context("NemoChonk aggregate GDP slot bytes overflow")?;
     let total_dsa_page_bytes: u64 = (0..gpus)
         .map(|gpu| DsaPages::new(cfg, gpu, gpus, kv.dsa).map(|p| p.page_bytes()))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
-        .sum();
+        .try_fold(0u64, |sum, b| sum.checked_add(b))
+        .context("NemoChonk total DSA page bytes overflow")?;
     let draft_page_bytes = if mtp {
         MtpPages::new(cfg, kv.draft)?.map_or(0, |p| p.page_bytes())
     } else {
@@ -361,7 +365,7 @@ fn solve(
             scratch: workspace::pixtral_vision_scratch_bytes(
                 vis_cfg.max_merged_tokens() as u64,
                 cfg.dim,
-            ),
+            )?,
             replicas: vec![],
             reason: reason.into(),
             shortfall: 0,

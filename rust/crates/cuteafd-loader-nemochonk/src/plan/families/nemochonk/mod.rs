@@ -60,10 +60,16 @@ enum Storage {
     VisionBf16,
 }
 
+struct ContractEntry {
+    shape: Vec<usize>,
+    storage: Storage,
+    companions: &'static [&'static str],
+}
+
 pub(super) struct Model {
     cfg: NemoChonkConfig,
     spec: ModelSpec,
-    contract: BTreeMap<String, (Vec<usize>, Storage)>,
+    contract: BTreeMap<String, ContractEntry>,
     mtp: bool,
 }
 
@@ -88,7 +94,7 @@ fn is_bf16_with_qscale_block32(operand: &QuantOperand) -> bool {
         })
 }
 
-fn build_contract(cfg: &NemoChonkConfig, mtp: bool, vision: bool) -> BTreeMap<String, (Vec<usize>, Storage)> {
+fn build_contract(cfg: &NemoChonkConfig, mtp: bool, vision: bool) -> BTreeMap<String, ContractEntry> {
     let mut c = BTreeMap::new();
     let d = cfg.dim;
     let v = cfg.vocab_size;
@@ -96,61 +102,78 @@ fn build_contract(cfg: &NemoChonkConfig, mtp: bool, vision: bool) -> BTreeMap<St
     let q_dim = cfg.n_heads * cfg.head_dim;
     let kv_dim = cfg.n_kv_heads * cfg.head_dim;
 
-    c.insert("tok_embeddings".into(), (vec![v, d], Storage::PlainBf16));
-    c.insert("output".into(), (vec![v, d], Storage::PlainBf16));
-    c.insert("norm".into(), (vec![d], Storage::PlainBf16));
+    let entry = |shape: Vec<usize>, storage: Storage| ContractEntry {
+        shape,
+        storage,
+        companions: &[],
+    };
+    let entry_with_bias = |shape: Vec<usize>, storage: Storage| ContractEntry {
+        shape,
+        storage,
+        companions: &["bias"],
+    };
+
+    c.insert("tok_embeddings".into(), entry(vec![v, d], Storage::PlainBf16));
+    c.insert("output".into(), entry(vec![v, d], Storage::PlainBf16));
+    c.insert("norm".into(), entry(vec![d], Storage::PlainBf16));
     c.insert(
         "wide_residual_readout.read_logit".into(),
-        (vec![wr], Storage::PlainBf16),
+        entry(vec![wr], Storage::PlainBf16),
     );
 
-    let add_conn = |c: &mut BTreeMap<String, (Vec<usize>, Storage)>, prefix: &str| {
-        c.insert(format!("{prefix}.reader.read_logit"), (vec![wr], Storage::PlainBf16));
-        c.insert(format!("{prefix}.writer.write_logit"), (vec![wr], Storage::PlainBf16));
+    let add_conn = |c: &mut BTreeMap<String, ContractEntry>, prefix: &str| {
+        c.insert(format!("{prefix}.reader.read_logit"), entry(vec![wr], Storage::PlainBf16));
+        c.insert(format!("{prefix}.writer.write_logit"), entry(vec![wr], Storage::PlainBf16));
         c.insert(
             format!("{prefix}.writer.discount.retention_logit"),
-            (vec![wr], Storage::PlainBf16),
+            entry(vec![wr], Storage::PlainBf16),
         );
     };
 
     for block in &cfg.blocks {
         let m = block.mixer_sublayer;
-        c.insert(format!("layers.{m}.attention_norm"), (vec![d], Storage::PlainBf16));
+        c.insert(format!("layers.{m}.attention_norm"), entry(vec![d], Storage::PlainBf16));
         add_conn(&mut c, &format!("layers.{m}.attention_connection"));
         match block.mixer {
             BlockMixer::Gdp => {
                 let g = &cfg.gdp;
-                c.insert(format!("layers.{m}.attention.decay.A_log"), (vec![g.n_qk_heads], Storage::PlainBf16));
-                c.insert(format!("layers.{m}.attention.decay.dt_bias"), (vec![g.n_qk_heads], Storage::PlainBf16));
-                c.insert(format!("layers.{m}.attention.q_conv1d"), (vec![g.q_dim(), g.conv_kernel_size], Storage::PlainBf16));
-                c.insert(format!("layers.{m}.attention.k_conv1d"), (vec![g.k_dim(), g.conv_kernel_size], Storage::PlainBf16));
-                c.insert(format!("layers.{m}.attention.v_conv1d"), (vec![g.v_dim(), g.conv_kernel_size], Storage::PlainBf16));
-                c.insert(format!("layers.{m}.attention.o_norm"), (vec![g.out_dim()], Storage::PlainBf16));
+                c.insert(format!("layers.{m}.attention.decay.A_log"), entry(vec![g.n_qk_heads], Storage::PlainBf16));
+                c.insert(format!("layers.{m}.attention.decay.dt_bias"), entry(vec![g.n_qk_heads], Storage::PlainBf16));
+                c.insert(format!("layers.{m}.attention.q_conv1d"), entry(vec![g.q_dim(), g.conv_kernel_size], Storage::PlainBf16));
+                c.insert(format!("layers.{m}.attention.k_conv1d"), entry(vec![g.k_dim(), g.conv_kernel_size], Storage::PlainBf16));
+                c.insert(format!("layers.{m}.attention.v_conv1d"), entry(vec![g.v_dim(), g.conv_kernel_size], Storage::PlainBf16));
+                c.insert(format!("layers.{m}.attention.o_norm"), entry(vec![g.out_dim()], Storage::PlainBf16));
                 c.insert(
                     format!("layers.{m}.attention.w_beta"),
-                    (vec![g.num_householder * g.n_qk_heads, d], Storage::PlainBf16),
+                    entry(vec![g.num_householder * g.n_qk_heads, d], Storage::PlainBf16),
                 );
-                c.insert(format!("layers.{m}.attention.w_decay"), (vec![g.n_qk_heads, d], Storage::PlainBf16));
-                c.insert(format!("layers.{m}.attention.wq"), (vec![g.q_dim(), d], Storage::PlainBf16));
-                c.insert(format!("layers.{m}.attention.wk"), (vec![g.k_dim(), d], Storage::PlainBf16));
-                c.insert(format!("layers.{m}.attention.wv"), (vec![g.v_dim(), d], Storage::PlainBf16));
-                c.insert(format!("layers.{m}.attention.wo"), (vec![d, g.out_dim()], Storage::PlainBf16));
-                c.insert(format!("layers.{m}.attention.wo_gate"), (vec![g.out_dim(), d], Storage::PlainBf16));
+                c.insert(format!("layers.{m}.attention.w_decay"), entry(vec![g.n_qk_heads, d], Storage::PlainBf16));
+                c.insert(format!("layers.{m}.attention.wq"), entry(vec![g.q_dim(), d], Storage::PlainBf16));
+                c.insert(format!("layers.{m}.attention.wk"), entry(vec![g.k_dim(), d], Storage::PlainBf16));
+                c.insert(format!("layers.{m}.attention.wv"), entry(vec![g.v_dim(), d], Storage::PlainBf16));
+                c.insert(format!("layers.{m}.attention.wo"), entry(vec![d, g.out_dim()], Storage::PlainBf16));
+                c.insert(format!("layers.{m}.attention.wo_gate"), entry(vec![g.out_dim(), d], Storage::PlainBf16));
             }
             BlockMixer::Dsa { has_indexer, .. } => {
-                c.insert(format!("layers.{m}.attention.wq"), (vec![q_dim, d], Storage::CoreLinear));
-                c.insert(format!("layers.{m}.attention.wk"), (vec![kv_dim, d], Storage::CoreLinear));
-                c.insert(format!("layers.{m}.attention.wv"), (vec![kv_dim, d], Storage::CoreLinear));
-                c.insert(format!("layers.{m}.attention.wo"), (vec![d, q_dim], Storage::CoreLinear));
+                c.insert(format!("layers.{m}.attention.wq"), entry(vec![q_dim, d], Storage::CoreLinear));
+                c.insert(format!("layers.{m}.attention.wk"), entry(vec![kv_dim, d], Storage::CoreLinear));
+                c.insert(format!("layers.{m}.attention.wv"), entry(vec![kv_dim, d], Storage::CoreLinear));
+                c.insert(format!("layers.{m}.attention.wo"), entry(vec![d, q_dim], Storage::CoreLinear));
                 if has_indexer {
                     let idx = &cfg.dsa;
-                    c.insert(format!("layers.{m}.attention.indexer.k_norm"), (vec![idx.head_dim], Storage::PlainBf16));
-                    c.insert(format!("layers.{m}.attention.indexer.q_input_norm"), (vec![d], Storage::PlainBf16));
-                    c.insert(format!("layers.{m}.attention.indexer.weights_proj"), (vec![idx.n_heads, d], Storage::PlainBf16));
-                    c.insert(format!("layers.{m}.attention.indexer.wk"), (vec![idx.head_dim, d], Storage::PlainBf16));
+                    c.insert(
+                        format!("layers.{m}.attention.indexer.k_norm"),
+                        entry_with_bias(vec![idx.head_dim], Storage::PlainBf16),
+                    );
+                    c.insert(
+                        format!("layers.{m}.attention.indexer.q_input_norm"),
+                        entry_with_bias(vec![d], Storage::PlainBf16),
+                    );
+                    c.insert(format!("layers.{m}.attention.indexer.weights_proj"), entry(vec![idx.n_heads, d], Storage::PlainBf16));
+                    c.insert(format!("layers.{m}.attention.indexer.wk"), entry(vec![idx.head_dim, d], Storage::PlainBf16));
                     c.insert(
                         format!("layers.{m}.attention.indexer.wq_b"),
-                        (vec![idx.n_heads * idx.head_dim, d], Storage::CoreLinear),
+                        entry(vec![idx.n_heads * idx.head_dim, d], Storage::CoreLinear),
                     );
                 }
             }
@@ -158,66 +181,66 @@ fn build_contract(cfg: &NemoChonkConfig, mtp: bool, vision: bool) -> BTreeMap<St
         match block.ffn {
             BlockFfn::None => {}
             BlockFfn::Dense { sublayer } => {
-                c.insert(format!("layers.{sublayer}.ffn_norm"), (vec![d], Storage::PlainBf16));
+                c.insert(format!("layers.{sublayer}.ffn_norm"), entry(vec![d], Storage::PlainBf16));
                 add_conn(&mut c, &format!("layers.{sublayer}.ffn_connection"));
                 c.insert(
                     format!("layers.{sublayer}.ffn.ffn.w1"),
-                    (vec![cfg.hidden_dim, d], Storage::CoreLinear),
+                    entry(vec![cfg.hidden_dim, d], Storage::CoreLinear),
                 );
                 c.insert(
                     format!("layers.{sublayer}.ffn.ffn.w2"),
-                    (vec![d, cfg.hidden_dim], Storage::CoreLinear),
+                    entry(vec![d, cfg.hidden_dim], Storage::CoreLinear),
                 );
             }
             BlockFfn::Moe { sublayer } => {
                 let moe = &cfg.moe;
-                c.insert(format!("layers.{sublayer}.ffn_norm"), (vec![d], Storage::PlainBf16));
+                c.insert(format!("layers.{sublayer}.ffn_norm"), entry(vec![d], Storage::PlainBf16));
                 add_conn(&mut c, &format!("layers.{sublayer}.ffn_connection"));
-                c.insert(format!("layers.{sublayer}.gate"), (vec![moe.num_experts, d], Storage::PlainBf16));
+                c.insert(format!("layers.{sublayer}.gate"), entry(vec![moe.num_experts, d], Storage::PlainBf16));
                 if moe.use_load_balancing_bias {
-                    c.insert(format!("layers.{sublayer}.router_biases"), (vec![moe.num_experts], Storage::PlainF32));
+                    c.insert(format!("layers.{sublayer}.router_biases"), entry(vec![moe.num_experts], Storage::PlainF32));
                 }
                 c.insert(
                     format!("layers.{sublayer}.routed_expert_down_proj"),
-                    (vec![moe.expert_latent_dim, d], Storage::PlainBf16),
+                    entry(vec![moe.expert_latent_dim, d], Storage::PlainBf16),
                 );
                 if moe.expert_latent_rms_norm {
                     c.insert(
                         format!("layers.{sublayer}.routed_expert_norm"),
-                        (vec![moe.expert_latent_dim], Storage::PlainBf16),
+                        entry(vec![moe.expert_latent_dim], Storage::PlainBf16),
                     );
                 }
                 c.insert(
                     format!("layers.{sublayer}.routed_expert_up_proj"),
-                    (vec![d, moe.expert_latent_dim], Storage::PlainBf16),
+                    entry(vec![d, moe.expert_latent_dim], Storage::PlainBf16),
                 );
                 if moe.shortcut_moe_pos1 {
                     c.insert(
                         format!("layers.{sublayer}.shortcut_moe_pre_norm"),
-                        (vec![d], Storage::PlainBf16),
+                        entry(vec![d], Storage::PlainBf16),
                     );
                     c.insert(
                         format!("layers.{sublayer}.shortcut_moe_reader.read_logit"),
-                        (vec![wr], Storage::PlainBf16),
+                        entry(vec![wr], Storage::PlainBf16),
                     );
                 }
                 let shared_w = moe.expert_hidden_dim * moe.num_shared_experts;
                 c.insert(
                     format!("layers.{sublayer}.shared_experts.w1"),
-                    (vec![shared_w, d], Storage::CoreLinear),
+                    entry(vec![shared_w, d], Storage::CoreLinear),
                 );
                 c.insert(
                     format!("layers.{sublayer}.shared_experts.w2"),
-                    (vec![d, shared_w], Storage::CoreLinear),
+                    entry(vec![d, shared_w], Storage::CoreLinear),
                 );
                 for e in 0..moe.num_experts {
                     c.insert(
                         format!("layers.{sublayer}.experts.{e}.w1"),
-                        (vec![moe.expert_hidden_dim, moe.expert_latent_dim], Storage::RoutedMxfp4),
+                        entry(vec![moe.expert_hidden_dim, moe.expert_latent_dim], Storage::RoutedMxfp4),
                     );
                     c.insert(
                         format!("layers.{sublayer}.experts.{e}.w2"),
-                        (vec![moe.expert_latent_dim, moe.expert_hidden_dim], Storage::RoutedMxfp4),
+                        entry(vec![moe.expert_latent_dim, moe.expert_hidden_dim], Storage::RoutedMxfp4),
                     );
                 }
             }
@@ -227,58 +250,64 @@ fn build_contract(cfg: &NemoChonkConfig, mtp: bool, vision: bool) -> BTreeMap<St
     if mtp {
         if let Some(mtp_cfg) = &cfg.mtp {
             let idx = &mtp_cfg.dsa;
-            c.insert("mtp_linear".into(), (vec![d, 2 * d], Storage::CoreLinear));
-            c.insert("mtp_norm".into(), (vec![d], Storage::PlainBf16));
-            c.insert("mtp_norm_e".into(), (vec![d], Storage::PlainBf16));
-            c.insert("mtp_norm_h".into(), (vec![d], Storage::PlainBf16));
-            c.insert("mtp_layers.0.attention_norm".into(), (vec![d], Storage::PlainBf16));
-            c.insert("mtp_layers.0.attention.wq".into(), (vec![q_dim, d], Storage::CoreLinear));
-            c.insert("mtp_layers.0.attention.wk".into(), (vec![kv_dim, d], Storage::CoreLinear));
-            c.insert("mtp_layers.0.attention.wv".into(), (vec![kv_dim, d], Storage::CoreLinear));
-            c.insert("mtp_layers.0.attention.wo".into(), (vec![d, q_dim], Storage::CoreLinear));
-            c.insert("mtp_layers.0.attention.indexer.k_norm".into(), (vec![idx.head_dim], Storage::PlainBf16));
-            c.insert("mtp_layers.0.attention.indexer.q_input_norm".into(), (vec![d], Storage::PlainBf16));
-            c.insert("mtp_layers.0.attention.indexer.weights_proj".into(), (vec![idx.n_heads, d], Storage::PlainBf16));
-            c.insert("mtp_layers.0.attention.indexer.wk".into(), (vec![idx.head_dim, d], Storage::PlainBf16));
+            c.insert("mtp_linear".into(), entry(vec![d, 2 * d], Storage::CoreLinear));
+            c.insert("mtp_norm".into(), entry(vec![d], Storage::PlainBf16));
+            c.insert("mtp_norm_e".into(), entry(vec![d], Storage::PlainBf16));
+            c.insert("mtp_norm_h".into(), entry(vec![d], Storage::PlainBf16));
+            c.insert("mtp_layers.0.attention_norm".into(), entry(vec![d], Storage::PlainBf16));
+            c.insert("mtp_layers.0.attention.wq".into(), entry(vec![q_dim, d], Storage::CoreLinear));
+            c.insert("mtp_layers.0.attention.wk".into(), entry(vec![kv_dim, d], Storage::CoreLinear));
+            c.insert("mtp_layers.0.attention.wv".into(), entry(vec![kv_dim, d], Storage::CoreLinear));
+            c.insert("mtp_layers.0.attention.wo".into(), entry(vec![d, q_dim], Storage::CoreLinear));
+            c.insert(
+                "mtp_layers.0.attention.indexer.k_norm".into(),
+                entry_with_bias(vec![idx.head_dim], Storage::PlainBf16),
+            );
+            c.insert(
+                "mtp_layers.0.attention.indexer.q_input_norm".into(),
+                entry_with_bias(vec![d], Storage::PlainBf16),
+            );
+            c.insert("mtp_layers.0.attention.indexer.weights_proj".into(), entry(vec![idx.n_heads, d], Storage::PlainBf16));
+            c.insert("mtp_layers.0.attention.indexer.wk".into(), entry(vec![idx.head_dim, d], Storage::PlainBf16));
             c.insert(
                 "mtp_layers.0.attention.indexer.wq_b".into(),
-                (vec![idx.n_heads * idx.head_dim, d], Storage::CoreLinear),
+                entry(vec![idx.n_heads * idx.head_dim, d], Storage::CoreLinear),
             );
-            c.insert("mtp_layers.0.ffn_norm".into(), (vec![d], Storage::PlainBf16));
+            c.insert("mtp_layers.0.ffn_norm".into(), entry(vec![d], Storage::PlainBf16));
             if mtp_cfg.is_moe {
                 let moe = &cfg.moe;
-                c.insert("mtp_layers.0.gate".into(), (vec![moe.num_experts, d], Storage::PlainBf16));
+                c.insert("mtp_layers.0.gate".into(), entry(vec![moe.num_experts, d], Storage::PlainBf16));
                 if moe.use_load_balancing_bias {
-                    c.insert("mtp_layers.0.router_biases".into(), (vec![moe.num_experts], Storage::PlainF32));
+                    c.insert("mtp_layers.0.router_biases".into(), entry(vec![moe.num_experts], Storage::PlainF32));
                 }
                 c.insert(
                     "mtp_layers.0.routed_expert_down_proj".into(),
-                    (vec![moe.expert_latent_dim, d], Storage::PlainBf16),
+                    entry(vec![moe.expert_latent_dim, d], Storage::PlainBf16),
                 );
                 if moe.expert_latent_rms_norm {
                     c.insert(
                         "mtp_layers.0.routed_expert_norm".into(),
-                        (vec![moe.expert_latent_dim], Storage::PlainBf16),
+                        entry(vec![moe.expert_latent_dim], Storage::PlainBf16),
                     );
                 }
                 c.insert(
                     "mtp_layers.0.routed_expert_up_proj".into(),
-                    (vec![d, moe.expert_latent_dim], Storage::PlainBf16),
+                    entry(vec![d, moe.expert_latent_dim], Storage::PlainBf16),
                 );
                 if mtp_cfg.shortcut_moe {
-                    c.insert("mtp_layers.0.shortcut_moe_pre_norm".into(), (vec![d], Storage::PlainBf16));
+                    c.insert("mtp_layers.0.shortcut_moe_pre_norm".into(), entry(vec![d], Storage::PlainBf16));
                 }
                 let shared_w = moe.expert_hidden_dim * moe.num_shared_experts;
-                c.insert("mtp_layers.0.shared_experts.w1".into(), (vec![shared_w, d], Storage::CoreLinear));
-                c.insert("mtp_layers.0.shared_experts.w2".into(), (vec![d, shared_w], Storage::CoreLinear));
+                c.insert("mtp_layers.0.shared_experts.w1".into(), entry(vec![shared_w, d], Storage::CoreLinear));
+                c.insert("mtp_layers.0.shared_experts.w2".into(), entry(vec![d, shared_w], Storage::CoreLinear));
                 for e in 0..moe.num_experts {
                     c.insert(
                         format!("mtp_layers.0.experts.{e}.w1"),
-                        (vec![moe.expert_hidden_dim, moe.expert_latent_dim], Storage::RoutedMxfp4),
+                        entry(vec![moe.expert_hidden_dim, moe.expert_latent_dim], Storage::RoutedMxfp4),
                     );
                     c.insert(
                         format!("mtp_layers.0.experts.{e}.w2"),
-                        (vec![moe.expert_latent_dim, moe.expert_hidden_dim], Storage::RoutedMxfp4),
+                        entry(vec![moe.expert_latent_dim, moe.expert_hidden_dim], Storage::RoutedMxfp4),
                     );
                 }
             }
@@ -292,26 +321,26 @@ fn build_contract(cfg: &NemoChonkConfig, mtp: bool, vision: bool) -> BTreeMap<St
             let merged = vh * vis.spatial_merge_size * vis.spatial_merge_size;
             c.insert(
                 "vision_encoder.patch_conv".into(),
-                (vec![vh, vis.num_channels, vis.patch_size, vis.patch_size], Storage::VisionBf16),
+                entry(vec![vh, vis.num_channels, vis.patch_size, vis.patch_size], Storage::VisionBf16),
             );
-            c.insert("vision_encoder.ln_pre".into(), (vec![vh], Storage::VisionBf16));
+            c.insert("vision_encoder.ln_pre".into(), entry(vec![vh], Storage::VisionBf16));
             for i in 0..vis.num_hidden_layers {
                 let p = format!("vision_encoder.transformer.layers.{i}");
                 for proj in ["wq", "wk", "wv", "wo"] {
-                    c.insert(format!("{p}.attention.{proj}"), (vec![vh, vh], Storage::VisionBf16));
+                    c.insert(format!("{p}.attention.{proj}"), entry(vec![vh, vh], Storage::VisionBf16));
                 }
-                c.insert(format!("{p}.attention_norm"), (vec![vh], Storage::VisionBf16));
-                c.insert(format!("{p}.ffn_norm"), (vec![vh], Storage::VisionBf16));
-                c.insert(format!("{p}.feed_forward.w1"), (vec![vi, vh], Storage::VisionBf16));
-                c.insert(format!("{p}.feed_forward.w2"), (vec![vh, vi], Storage::VisionBf16));
-                c.insert(format!("{p}.feed_forward.w3"), (vec![vi, vh], Storage::VisionBf16));
+                c.insert(format!("{p}.attention_norm"), entry(vec![vh], Storage::VisionBf16));
+                c.insert(format!("{p}.ffn_norm"), entry(vec![vh], Storage::VisionBf16));
+                c.insert(format!("{p}.feed_forward.w1"), entry(vec![vi, vh], Storage::VisionBf16));
+                c.insert(format!("{p}.feed_forward.w2"), entry(vec![vh, vi], Storage::VisionBf16));
+                c.insert(format!("{p}.feed_forward.w3"), entry(vec![vi, vh], Storage::VisionBf16));
             }
             if vis.add_pre_mm_projector_layer_norm {
-                c.insert("pre_mm_projector_norm".into(), (vec![vh], Storage::VisionBf16));
+                c.insert("pre_mm_projector_norm".into(), entry(vec![vh], Storage::VisionBf16));
             }
-            c.insert("patch_merger.merging_layer".into(), (vec![vh, merged], Storage::VisionBf16));
-            c.insert("vision_language_adapter.w_in".into(), (vec![d, vh], Storage::VisionBf16));
-            c.insert("vision_language_adapter.w_out".into(), (vec![d, d], Storage::VisionBf16));
+            c.insert("patch_merger.merging_layer".into(), entry(vec![vh, merged], Storage::VisionBf16));
+            c.insert("vision_language_adapter.w_in".into(), entry(vec![d, vh], Storage::VisionBf16));
+            c.insert("vision_language_adapter.w_out".into(), entry(vec![d, d], Storage::VisionBf16));
         }
     }
     c
@@ -427,12 +456,26 @@ impl Model {
         let vision = cfg.vision.is_some()
             && checkpoint.contains_tensor("vision_encoder.patch_conv.weight");
         let contract = build_contract(&cfg, mtp, vision);
-        // Structural contract verification: every stem implied by params.json must exist in the checkpoint.
+        // Structural contract verification: every stem (and required companion such as
+        // indexer `k_norm.bias` / `q_input_norm.bias`) implied by params.json must exist.
         if !checkpoint.weight_map.is_empty() || !checkpoint.tensors.is_empty() {
-            for stem in contract.keys() {
+            for (stem, entry) in &contract {
                 let present = checkpoint.contains_tensor(&format!("{stem}.weight"))
                     || checkpoint.contains_tensor(stem);
                 ensure!(present, "NemoChonk checkpoint lacks {stem}");
+                for companion in entry.companions {
+                    let name = format!("{stem}.{companion}");
+                    ensure!(checkpoint.contains_tensor(&name), "NemoChonk checkpoint lacks {name}");
+                    if let Some(header) = checkpoint.header(&name) {
+                        ensure!(
+                            header.dtype == cuteafd_core::DType::Bf16 && header.shape == entry.shape,
+                            "{name}: expected BF16 {:?}, found {:?} {:?}",
+                            entry.shape,
+                            header.dtype,
+                            header.shape
+                        );
+                    }
+                }
             }
         }
         let spec = build_spec(&cfg, mtp, vision, core_mode);
@@ -452,10 +495,21 @@ impl Model {
         self.mtp
     }
 
-    fn expected(&self, stem: &str) -> Option<&(Vec<usize>, Storage)> {
-        self.contract
-            .get(stem)
-            .or_else(|| stem.strip_suffix(".weight").and_then(|s| self.contract.get(s)))
+    fn expected(&self, stem: &str) -> Option<(&ContractEntry, bool)> {
+        if let Some(entry) = self.contract.get(stem) {
+            return Some((entry, false));
+        }
+        if let Some(base) = stem.strip_suffix(".weight") {
+            return self.contract.get(base).map(|entry| (entry, false));
+        }
+        if let Some(base) = stem.strip_suffix(".bias") {
+            return self
+                .contract
+                .get(base)
+                .filter(|entry| entry.companions.contains(&"bias"))
+                .map(|entry| (entry, true));
+        }
+        None
     }
 }
 
@@ -465,28 +519,48 @@ impl FamilyModel for Model {
     }
 
     fn accepts(&self, _role: &TensorRole, stem: &str, operand: &mut QuantOperand) -> Result<(), String> {
-        let Some((expected_shape, storage)) = self.expected(stem) else {
+        let Some((entry, is_bias)) = self.expected(stem) else {
             return Err(format!("NemoChonk contract has no stem {stem}"));
         };
-        if &operand.logical != expected_shape {
+        if operand.logical != entry.shape {
             return Err(format!(
-                "{stem}: expected logical shape {expected_shape:?}, found {:?}",
-                operand.logical
+                "{stem}: expected logical shape {:?}, found {:?}",
+                entry.shape, operand.logical
             ));
         }
-        let ok = match storage {
-            Storage::CoreLinear => {
-                operand.is_plain(&[Encoding::Bf16])
-                    || (self.cfg.supports_mxfp8_core() && is_bf16_with_qscale_block32(operand))
+        if operand.input_scale.is_some() {
+            return Err(format!("{stem}: unexpected input_scale on NemoChonk tensor"));
+        }
+        let expected_companions: &[&str] = if is_bias { &[] } else { entry.companions };
+        if !operand
+            .companions
+            .iter()
+            .map(String::as_str)
+            .eq(expected_companions.iter().copied())
+        {
+            return Err(format!(
+                "{stem}: expected companions {expected_companions:?}, found {:?}",
+                operand.companions
+            ));
+        }
+        let ok = if is_bias {
+            operand.is_plain(&[Encoding::Bf16])
+        } else {
+            match entry.storage {
+                Storage::CoreLinear => {
+                    operand.is_plain(&[Encoding::Bf16])
+                        || (self.cfg.supports_mxfp8_core() && is_bf16_with_qscale_block32(operand))
+                }
+                Storage::PlainBf16 | Storage::VisionBf16 => operand.is_plain(&[Encoding::Bf16]),
+                Storage::PlainF32 => operand.is_plain(&[Encoding::F32]),
+                Storage::RoutedMxfp4 => is_mxfp4_block32(operand),
             }
-            Storage::PlainBf16 | Storage::VisionBf16 => operand.is_plain(&[Encoding::Bf16]),
-            Storage::PlainF32 => operand.is_plain(&[Encoding::F32]),
-            Storage::RoutedMxfp4 => is_mxfp4_block32(operand),
         };
         if !ok {
             return Err(format!(
-                "{stem}: unsupported encoding {} for NemoChonk {storage:?}",
-                operand.label()
+                "{stem}: unsupported encoding {} for NemoChonk {:?}",
+                operand.label(),
+                entry.storage
             ));
         }
         Ok(())
@@ -531,9 +605,15 @@ impl FamilyModel for Model {
                     mtp,
                     options.decode_rows,
                 )
-                .map_err(|_| CacheGeometryError::Unsupported {
-                    family: "nemochonk",
-                    what: "invalid NemoChonk cache geometry",
+                .map_err(|err| {
+                    if err.to_string().contains("overflow") {
+                        CacheGeometryError::Overflow("NemoChonk cache geometry")
+                    } else {
+                        CacheGeometryError::Unsupported {
+                            family: "nemochonk",
+                            what: "invalid NemoChonk cache geometry",
+                        }
+                    }
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;

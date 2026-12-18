@@ -28,11 +28,59 @@ pub const fn align(bytes: u64) -> u64 {
     bytes.div_ceil(256) * 256
 }
 
-fn product(what: &str, factors: &[u64]) -> Result<u64> {
+/// Checked 256-byte alignment returning an error instead of wrapping near `u64::MAX`.
+pub fn checked_align(bytes: u64) -> Result<u64> {
+    bytes
+        .div_ceil(256)
+        .checked_mul(256)
+        .context("NemoChonk 256-byte alignment overflows")
+}
+
+pub(crate) fn product(what: &str, factors: &[u64]) -> Result<u64> {
     factors
         .iter()
         .try_fold(1u64, |acc, &f| acc.checked_mul(f))
         .with_context(|| format!("NemoChonk {what} overflows"))
+}
+
+fn checked_align_up_usize(value: usize, align: usize) -> Option<usize> {
+    value.div_ceil(align).checked_mul(align)
+}
+
+fn checked_gqa_row_int_record_bytes(
+    int_layout: GqaRowIntKvLayout,
+    kv_heads: usize,
+    head_dim: usize,
+) -> Result<u64> {
+    ensure!(kv_heads > 0, "NemoChonk DSA kv_heads must be positive");
+    ensure!(
+        head_dim > 0 && head_dim % cuteafd_core::KV_INT_GROUP == 0,
+        "NemoChonk integer DSA KV head_dim ({head_dim}) must be a positive multiple of {}",
+        cuteafd_core::KV_INT_GROUP
+    );
+    let groups = head_dim / cuteafd_core::KV_INT_GROUP;
+    let k_payload_per_head = int_layout.k().payload_bytes(head_dim);
+    let v_payload_per_head = int_layout.v().payload_bytes(head_dim);
+    let k_zp_per_head = int_layout.k().zp_bytes(groups);
+    let v_zp_per_head = int_layout.v().zp_bytes(groups);
+    let checked = (|| -> Option<usize> {
+        let k_payload = kv_heads.checked_mul(k_payload_per_head)?;
+        let v_payload = kv_heads.checked_mul(v_payload_per_head)?;
+        let v_end = k_payload.checked_add(v_payload)?;
+        let scales_bytes = kv_heads.checked_mul(groups)?.checked_mul(2)?;
+        let k_scales_end = checked_align_up_usize(v_end, 2)?.checked_add(scales_bytes)?;
+        let v_scales_end = checked_align_up_usize(k_scales_end, 2)?.checked_add(scales_bytes)?;
+        let k_zps = kv_heads.checked_mul(k_zp_per_head)?;
+        let v_zps = kv_heads.checked_mul(v_zp_per_head)?;
+        let unaligned = v_scales_end.checked_add(k_zps)?.checked_add(v_zps)?;
+        checked_align_up_usize(unaligned, cuteafd_core::KV_INT_RECORD_ALIGN)
+    })()
+    .context("NemoChonk integer DSA KV record overflows")?;
+    // Every intermediate offset and size above succeeded without overflowing `usize`, so
+    // `GqaRowIntKvLayout::record_bytes` cannot overflow.
+    let bytes = int_layout.record_bytes(kv_heads, head_dim, head_dim);
+    debug_assert_eq!(bytes, checked);
+    u64::try_from(bytes).context("NemoChonk integer DSA KV record overflows u64")
 }
 
 /// Whole DSA owner of logical block `block_idx` on `ranks` coordinator GPUs:
@@ -67,23 +115,30 @@ pub fn dsa_kv_record_bytes(
         "NemoChonk DSA KV does not support BMS layout {} yet; use bf16, fp8, i8, i8:i4, or i4",
         layout.label()
     );
+    ensure!(kv_heads > 0, "NemoChonk DSA kv_heads must be positive");
     ensure!(
         head_dim > 0 && head_dim % 128 == 0,
         "NemoChonk DSA head_dim ({head_dim}) must be a positive multiple of 128"
     );
-    let bytes = match layout {
-        GqaRowServingLayout::Bf16 => 2 * kv_heads * head_dim * 2,
+    let kv_heads_u64 = u64::try_from(kv_heads).context("NemoChonk DSA kv_heads overflows u64")?;
+    let head_dim_u64 = u64::try_from(head_dim).context("NemoChonk DSA head_dim overflows u64")?;
+    match layout {
+        GqaRowServingLayout::Bf16 => {
+            product("DSA BF16 KV record", &[2, kv_heads_u64, head_dim_u64, 2])
+        }
         GqaRowServingLayout::Fp8 => {
-            let payload = 2 * kv_heads * head_dim;
-            let scales = 2 * kv_heads * (head_dim / 128) * 4;
-            payload + scales
+            let payload = product("DSA FP8 KV payload", &[2, kv_heads_u64, head_dim_u64])?;
+            let scales = product("DSA FP8 KV scales", &[2, kv_heads_u64, head_dim_u64 / 128, 4])?;
+            payload
+                .checked_add(scales)
+                .context("NemoChonk DSA FP8 KV record overflows")
         }
         GqaRowServingLayout::I8 | GqaRowServingLayout::I8I4 | GqaRowServingLayout::I4 => {
-            layout.record_bytes(kv_heads, head_dim)
+            let int_layout = layout.integer().expect("integer GQA layout");
+            checked_gqa_row_int_record_bytes(int_layout, kv_heads, head_dim)
         }
         _ => unreachable!("BMS layouts rejected above"),
-    };
-    Ok(bytes as u64)
+    }
 }
 
 /// Bytes per token of one MTP drafter DSA KV row (excluding the FP8 indexer key):
@@ -96,16 +151,17 @@ pub fn mtp_kv_record_bytes(
     let row_layout = match layout {
         GqaPlaneKvLayout::Bf16 => GqaRowServingLayout::Bf16,
         GqaPlaneKvLayout::Fp8 => GqaRowServingLayout::Fp8,
-        GqaPlaneKvLayout::I8 => {
-            return Ok(GqaRowIntKvLayout::I8.record_bytes(kv_heads, head_dim, head_dim) as u64);
-        }
+        GqaPlaneKvLayout::I8 => GqaRowServingLayout::I8,
     };
     dsa_kv_record_bytes(row_layout, kv_heads, head_dim)
 }
 
 /// Bytes per token of one FP8 DSA indexer key record: `head_dim` E4M3 bytes + 4 B FP32 scale (= 132 B).
-pub fn indexer_record_bytes(dsa: &DsaConfig) -> u64 {
-    dsa.head_dim as u64 + 4
+pub fn indexer_record_bytes(dsa: &DsaConfig) -> Result<u64> {
+    u64::try_from(dsa.head_dim)
+        .context("NemoChonk DSA indexer head_dim overflows u64")?
+        .checked_add(4)
+        .context("NemoChonk DSA indexer record overflows")
 }
 
 /// Rank-R Householder Gated Delta Product state & replay geometry for one coordinator rank.
@@ -128,14 +184,53 @@ impl GdpLayout {
             "NemoChonk GDP splits {} heads over 1 or 2 coordinator GPUs, not {ranks}",
             cfg.gdp.n_qk_heads
         );
-        Ok(Self {
-            layers: cfg.gdp_blocks().len() as u64,
-            heads: (cfg.gdp.n_qk_heads / ranks) as u64,
-            qk_dim: cfg.gdp.qk_head_dim as u64,
-            v_dim: cfg.gdp.v_head_dim as u64,
-            householder: cfg.gdp.num_householder as u64,
-            conv_taps: cfg.gdp.conv_kernel_size as u64 - 1,
-        })
+        let conv_taps = u64::try_from(cfg.gdp.conv_kernel_size)
+            .context("NemoChonk GDP conv_kernel_size overflows u64")?
+            .checked_sub(1)
+            .context("NemoChonk GDP conv_kernel_size must be positive")?;
+        let layout = Self {
+            layers: u64::try_from(cfg.gdp_blocks().len()).context("NemoChonk GDP layers overflow u64")?,
+            heads: u64::try_from(cfg.gdp.n_qk_heads / ranks).context("NemoChonk GDP heads overflow u64")?,
+            qk_dim: u64::try_from(cfg.gdp.qk_head_dim).context("NemoChonk GDP qk_head_dim overflows u64")?,
+            v_dim: u64::try_from(cfg.gdp.v_head_dim).context("NemoChonk GDP v_head_dim overflows u64")?,
+            householder: u64::try_from(cfg.gdp.num_householder).context("NemoChonk GDP num_householder overflows u64")?,
+            conv_taps,
+        };
+        // Validate every derived channel product once so const accessors never overflow.
+        layout.conv_dim_checked()?;
+        layout.out_dim_checked()?;
+        layout
+            .heads
+            .checked_mul(layout.householder)
+            .context("NemoChonk GDP heads * householder overflows")?;
+        Ok(layout)
+    }
+
+    pub fn conv_dim_per_head_checked(&self) -> Result<u64> {
+        let k_ch = self
+            .householder
+            .checked_mul(self.qk_dim)
+            .context("NemoChonk GDP k conv channels overflow")?;
+        let v_ch = self
+            .householder
+            .checked_mul(self.v_dim)
+            .context("NemoChonk GDP v conv channels overflow")?;
+        self.qk_dim
+            .checked_add(k_ch)
+            .and_then(|n| n.checked_add(v_ch))
+            .context("NemoChonk GDP conv_dim_per_head overflows")
+    }
+
+    pub fn conv_dim_checked(&self) -> Result<u64> {
+        self.heads
+            .checked_mul(self.conv_dim_per_head_checked()?)
+            .context("NemoChonk GDP conv_dim overflows")
+    }
+
+    pub fn out_dim_checked(&self) -> Result<u64> {
+        self.heads
+            .checked_mul(self.v_dim)
+            .context("NemoChonk GDP out_dim overflows")
     }
 
     /// Convolution channels per head: `qk_dim + R * qk_dim + R * v_dim` (= 704 for R=3, 128, 64).
@@ -162,7 +257,7 @@ impl GdpLayout {
     /// BF16 short-conv history of one request slot across all GDP layers:
     /// `layers * conv_dim * conv_taps * 2`.
     pub fn conv_slot_bytes(&self) -> Result<u64> {
-        product("GDP conv state", &[self.layers, self.conv_dim(), self.conv_taps, 2])
+        product("GDP conv state", &[self.layers, self.conv_dim_checked()?, self.conv_taps, 2])
     }
 
     /// Total live state of one request slot (and one retained prefix mark):
@@ -187,10 +282,14 @@ impl GdpLayout {
                 a.checked_add(b)?.checked_add(c)
             })
             .context("NemoChonk GDP replay per-head overflows")?;
+        let conv_bytes = self
+            .conv_dim_checked()?
+            .checked_mul(2)
+            .context("NemoChonk GDP replay conv bytes overflow")?;
         let per_row = self
             .heads
             .checked_mul(per_head_fp32)
-            .and_then(|a| a.checked_add(self.conv_dim().checked_mul(2)?))
+            .and_then(|a| a.checked_add(conv_bytes))
             .context("NemoChonk GDP replay per-row overflows")?;
         product("GDP replay", &[self.layers, rows, per_row])
     }
@@ -198,21 +297,23 @@ impl GdpLayout {
     /// Per-step GDP core scratch at `rows` rows (in-projections q|k|v, conv output,
     /// decay/beta, output gate, normalized output), each 256-byte aligned.
     pub fn decode_scratch_bytes(&self, rows: u64) -> Result<u64> {
-        let conv = self.conv_dim();
-        let out = self.out_dim();
-        let beta = self.heads * self.householder;
+        let conv = self.conv_dim_checked()?;
+        let out = self.out_dim_checked()?;
+        let beta = self
+            .heads
+            .checked_mul(self.householder)
+            .context("NemoChonk GDP beta channels overflow")?;
         let terms = [
-            rows * conv * 2,           // q|k|v pre-conv BF16
-            rows * conv * 2,           // q|k|v post-conv BF16
-            rows * self.heads * 4,     // decay FP32
-            rows * beta * 4,           // betas FP32
-            rows * out * 2,            // o_gate BF16
-            rows * out * 2,            // y output BF16
+            product("GDP pre-conv scratch", &[rows, conv, 2])?,
+            product("GDP post-conv scratch", &[rows, conv, 2])?,
+            product("GDP decay scratch", &[rows, self.heads, 4])?,
+            product("GDP beta scratch", &[rows, beta, 4])?,
+            product("GDP o_gate scratch", &[rows, out, 2])?,
+            product("GDP y scratch", &[rows, out, 2])?,
         ];
         terms
             .iter()
-            .try_fold(0u64, |sum, &b| sum.checked_add(align(b)))
-            .context("NemoChonk GDP decode scratch overflows")
+            .try_fold(0u64, |sum, &b| sum.checked_add(checked_align(b)?).context("NemoChonk GDP decode scratch overflows"))
     }
 }
 
@@ -231,17 +332,35 @@ impl DsaPages {
         let mut indexer_layers = 0u64;
         for block in &cfg.blocks {
             if dsa_owner(cfg, block.block_idx, ranks) == Some(rank) {
-                layers += 1;
+                layers = layers.checked_add(1).context("NemoChonk DSA layer count overflows")?;
                 if block.has_indexer() {
-                    indexer_layers += 1;
+                    indexer_layers = indexer_layers
+                        .checked_add(1)
+                        .context("NemoChonk DSA indexer layer count overflows")?;
                 }
             }
         }
+        let kv_record_bytes = dsa_kv_record_bytes(kv, cfg.n_kv_heads, cfg.head_dim)?;
+        let indexer_record_bytes = indexer_record_bytes(&cfg.dsa)?;
+        let kv_bpt = layers
+            .checked_mul(kv_record_bytes)
+            .context("NemoChonk DSA KV bytes/token overflows")?;
+        let idx_bpt = indexer_layers
+            .checked_mul(indexer_record_bytes)
+            .context("NemoChonk DSA indexer bytes/token overflows")?;
+        let bpt = kv_bpt
+            .checked_add(idx_bpt)
+            .context("NemoChonk DSA total bytes/token overflows")?;
+        bpt.checked_mul(PAGE_ROWS)
+            .context("NemoChonk DSA page bytes overflow")?;
+        layers
+            .checked_add(indexer_layers)
+            .context("NemoChonk DSA backing count overflows")?;
         Ok(Self {
             layers,
             indexer_layers,
-            kv_record_bytes: dsa_kv_record_bytes(kv, cfg.n_kv_heads, cfg.head_dim)?,
-            indexer_record_bytes: indexer_record_bytes(&cfg.dsa),
+            kv_record_bytes,
+            indexer_record_bytes,
         })
     }
 
@@ -287,9 +406,15 @@ impl MtpPages {
         let Some(mtp) = &cfg.mtp else {
             return Ok(None);
         };
+        let kv_record_bytes = mtp_kv_record_bytes(draft_kv, cfg.n_kv_heads, cfg.head_dim)?;
+        let indexer_record_bytes = indexer_record_bytes(&mtp.dsa)?;
+        kv_record_bytes
+            .checked_add(indexer_record_bytes)
+            .and_then(|bpt| bpt.checked_mul(PAGE_ROWS))
+            .context("NemoChonk MTP page bytes overflow")?;
         Ok(Some(Self {
-            kv_record_bytes: mtp_kv_record_bytes(draft_kv, cfg.n_kv_heads, cfg.head_dim)?,
-            indexer_record_bytes: indexer_record_bytes(&mtp.dsa),
+            kv_record_bytes,
+            indexer_record_bytes,
         }))
     }
 
@@ -318,7 +443,9 @@ pub fn total_kv_bytes_per_token(
     } else {
         0
     };
-    Ok(trunk + draft)
+    trunk
+        .checked_add(draft)
+        .context("NemoChonk total KV bytes/token overflows")
 }
 
 /// Validate verify-row budget for NemoChonk (`1..=128`).
@@ -347,8 +474,12 @@ pub fn rank_geometry(
         0
     };
     let slot = gdp.slot_bytes()?;
+    let persistent_unit_bytes = dsa
+        .page_bytes()
+        .checked_add(mtp_page)
+        .context("NemoChonk rank persistent unit bytes overflow")?;
     Ok(RankCacheGeometry {
-        persistent_unit_bytes: dsa.page_bytes() + mtp_page,
+        persistent_unit_bytes,
         pool_metadata_unit_bytes: 0,
         active_state_per_sequence_bytes: slot,
         retained_mark_bytes: slot,

@@ -151,7 +151,9 @@ pub fn page_bytes(cfg: &NemoChonkConfig, s: &Settings, gpu: usize, gpus: usize) 
     } else {
         0
     };
-    Ok(dsa.page_bytes() + mtp)
+    dsa.page_bytes()
+        .checked_add(mtp)
+        .ok_or(Refusal::Overflow("nemochonk page bytes"))
 }
 
 /// Peak live CUDA streams per coordinator GPU.
@@ -418,6 +420,11 @@ pub fn contract(
     // Native 1-layer MTP drafter: core arena, MXFP4 experts arena, DSA KV+indexer pages,
     // step scratch, expert workspace, and pinned uploads on head GPU.
     if let Some((arena, experts)) = inv.mtp.as_ref().filter(|_| s.mtp) {
+        if cfg.mtp.is_none() {
+            return Err(invalid(
+                "nemochonk MTP drafter requested, but params.json lacks mtp config",
+            ));
+        }
         variables.push(Variable::DraftHome(vec![head as u8]));
         let location = Location::coordinator(head as u8);
         let draft = Lifetime {
@@ -447,10 +454,13 @@ pub fn contract(
                 maximum,
             ));
         }
+        let prefill_span = rows
+            .checked_mul(s.prefill.waves)
+            .ok_or(Refusal::Overflow("nemochonk MTP prefill span"))?;
         components.extend(fixed(
             "nemochonk.mtp.scratch",
             location,
-            workspace::mtp_bytes(cfg, s.decode_rows, rows * s.prefill.waves, s.context.maximum)
+            workspace::mtp_bytes(cfg, s.decode_rows, prefill_span, s.context.maximum)
                 .map_err(refusal)?,
             draft,
             Category::Drafter,
@@ -481,7 +491,7 @@ pub fn contract(
         components.extend(fixed(
             "nemochonk.mtp.experts.workspace",
             location,
-            workspace::mtp_mxfp4_workspace(cfg, s.decode_rows),
+            workspace::mtp_mxfp4_workspace(cfg, s.decode_rows).map_err(refusal)?,
             draft,
             Category::Drafter,
             "MTP MXFP4 routed expert workspace",
@@ -500,7 +510,8 @@ pub fn contract(
         let scratch = workspace::pixtral_vision_scratch_bytes(
             vis_cfg.max_merged_tokens() as u64,
             cfg.dim,
-        );
+        )
+        .map_err(refusal)?;
         if matches!(location.device, Device::Spark(_)) {
             components.extend(fixed(
                 "nemochonk.vision.weights",
@@ -574,7 +585,8 @@ pub fn contract(
         }
         if count > 0 {
             let expert_width = (cfg.moe.expert_hidden_dim / gpus) as u64;
-            let rtx_ws = workspace::rtx_mxfp4_workspace(cfg, expert_width, rows.max(s.decode_rows));
+            let rtx_ws = workspace::rtx_mxfp4_workspace(cfg, expert_width, rows.max(s.decode_rows))
+                .map_err(refusal)?;
             for gpu in 0..gpus {
                 let mut packed = Packed::default();
                 for layer in &inv.routed[..count] {
@@ -655,7 +667,8 @@ pub fn contract(
                 .max()
                 .unwrap_or(0);
             let exec_bytes =
-                workspace::spark_execution_bytes(cfg, rows, s.prefill.waves, s.decode_rows, widest);
+                workspace::spark_execution_bytes(cfg, rows, s.prefill.waves, s.decode_rows, widest)
+                    .map_err(refusal)?;
             components.push(Component {
                 activation: Activation::always(),
                 bytes: ByteCurve::fixed(exec_bytes, maximum),

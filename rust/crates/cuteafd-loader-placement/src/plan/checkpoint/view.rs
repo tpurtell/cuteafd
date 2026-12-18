@@ -47,6 +47,29 @@ pub(super) fn metadata_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn discover_qscale_fp8_weights<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Vec<String>> {
+    let all: std::collections::BTreeSet<&'a str> = names.into_iter().collect();
+    let mut weights = Vec::new();
+    for name in &all {
+        if let Some(stem) = name.strip_suffix(".qscale_weight") {
+            let weight = format!("{stem}.weight");
+            ensure!(
+                all.contains(weight.as_str()),
+                "CORE_VIEW=fp8-compact: {name} lacks companion weight {weight}"
+            );
+            weights.push(weight);
+        }
+    }
+    ensure!(
+        !weights.is_empty(),
+        "CORE_VIEW=fp8-compact requires qscale_weight tensors in the checkpoint; \
+         none found (use CORE_VIEW=original)"
+    );
+    weights.sort();
+    weights.dedup();
+    Ok(weights)
+}
+
 fn check_references(value: &Value, quant_names: &[String], index: &str) -> Result<()> {
     match value {
         Value::Object(object) => for (key, value) in object {
@@ -301,23 +324,25 @@ impl CheckpointView {
             None
         };
         if mode == CoreView::Fp8Compact && variant.is_none() {
-            if let Some(map) = &weight_map {
-                for name in map.keys() {
-                    if let Some(stem) = name.strip_suffix(".qscale_weight") {
-                        let weight = format!("{stem}.weight");
-                        ensure!(
-                            map.contains_key(&weight),
-                            "CORE_VIEW=fp8-compact: {name} lacks companion weight {weight}"
-                        );
-                        fp8_tensors.push(weight);
-                    }
-                }
-                ensure!(
-                    !fp8_tensors.is_empty(),
-                    "CORE_VIEW=fp8-compact requires qscale_weight tensors in the checkpoint index; \
-                     none found (use CORE_VIEW=original)"
-                );
-            }
+            fp8_tensors = if let Some(map) = &weight_map {
+                discover_qscale_fp8_weights(map.keys().map(String::as_str))?
+            } else {
+                let single = ["model.safetensors", "consolidated.safetensors"]
+                    .into_iter()
+                    .map(|name| (name, snapshot.join(name)))
+                    .find(|(_, path)| path.is_file());
+                let (single_name, single_path) = single.with_context(|| {
+                    format!(
+                        "CORE_VIEW=fp8-compact requires {index_name}, model.safetensors, or \
+                         consolidated.safetensors to discover qscale_weight tensors (use CORE_VIEW=original)"
+                    )
+                })?;
+                let headers = cuteafd_loader_io::read_safetensors_metadata(&single_path)
+                    .with_context(|| format!("reading {single_name} headers for CORE_VIEW=fp8-compact"))?;
+                let discovered = discover_qscale_fp8_weights(headers.iter().map(|m| m.name.as_str()))?;
+                bind(single_name, discovered.join("\n").as_bytes());
+                discovered
+            };
             bind("nemochonk-mxfp8-core", b"e4m3-ue8m0-block1x32");
         }
         // A package's FITQ Q code units live in its codes.json; every view that stores a Q code reads and
@@ -689,6 +714,96 @@ mod tests {
                 "select_config_with_codec must fail closed for mode={mode}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn plain_nemochonk_single_file_consolidated_discovers_qscale_and_fails_closed() -> Result<()> {
+        use crate::plan::testing::{t, write_safetensors};
+        let params = serde_json::json!({
+            "dim": 512,
+            "n_layers": 2,
+            "hybrid_layer_pattern": "M*",
+            "gdp": { "n_qk_heads": 4, "n_v_heads": 4, "qk_head_dim": 128, "v_head_dim": 64, "num_householder": 3 },
+            "residual": { "wide_residual": { "num_residuals": 3 } },
+            "moe": { "expert_latent_dim": 256 },
+            "quantization": {
+                "qformat_weight": "fp8_e4m3",
+                "qscheme_weight": "BLOCK",
+                "block_size_out": 1,
+                "block_size_in": 32,
+                "use_ue8m0_for_qscales": true
+            }
+        });
+
+        // 1. Single-file `consolidated.safetensors` WITH qscale_weight pairs succeeds and populates sorted fp8_tensors.
+        let with_pairs = tempfile::tempdir()?;
+        std::fs::write(with_pairs.path().join("params.json"), serde_json::to_vec(&params)?)?;
+        write_safetensors(
+            &with_pairs.path().join("consolidated.safetensors"),
+            &[
+                t("layers.1.attention.wq.weight", "BF16", &[256, 512]),
+                t("layers.1.attention.wq.qscale_weight", "F32", &[256, 16]),
+                t("layers.1.attention.wq.t.weight", "BF16", &[256, 512]),
+                t("layers.1.attention.wq.t.qscale_weight", "F32", &[256, 16]),
+                t("norm.weight", "BF16", &[512]),
+            ],
+        );
+        let orig = CheckpointView::select(with_pairs.path(), CoreView::Original)?;
+        let fp8 = CheckpointView::select(with_pairs.path(), CoreView::Fp8Compact)?;
+        assert_ne!(orig.fingerprint(), fp8.fingerprint());
+        assert_eq!(
+            fp8.fp8_tensors(),
+            &[
+                "layers.1.attention.wq.t.weight".to_owned(),
+                "layers.1.attention.wq.weight".to_owned(),
+            ]
+        );
+        assert!(fp8.converts_to_fp8("layers.1.attention.wq.weight"));
+        assert!(fp8.converts_to_fp8("layers.1.attention.wq.t.weight"));
+        assert!(!fp8.converts_to_fp8("norm.weight"));
+        let opened = super::super::Checkpoint::open_view(&fp8)?;
+        assert_eq!(opened.tensors.len(), 5);
+
+        // 2. Single-file `consolidated.safetensors` WITHOUT qscale_weight pairs fails closed under fp8-compact.
+        let without_pairs = tempfile::tempdir()?;
+        std::fs::write(without_pairs.path().join("params.json"), serde_json::to_vec(&params)?)?;
+        write_safetensors(
+            &without_pairs.path().join("consolidated.safetensors"),
+            &[
+                t("layers.1.attention.wq.weight", "BF16", &[256, 512]),
+                t("norm.weight", "BF16", &[512]),
+            ],
+        );
+        assert!(CheckpointView::select(without_pairs.path(), CoreView::Original).is_ok());
+        let err = CheckpointView::select(without_pairs.path(), CoreView::Fp8Compact).unwrap_err();
+        assert!(
+            err.to_string().contains("qscale_weight") && err.to_string().contains("none found"),
+            "unexpected error for single-file without qscale_weight: {err:#}"
+        );
+
+        // 3. Orphan `qscale_weight` without companion `.weight` fails closed.
+        let orphan = tempfile::tempdir()?;
+        std::fs::write(orphan.path().join("params.json"), serde_json::to_vec(&params)?)?;
+        write_safetensors(
+            &orphan.path().join("consolidated.safetensors"),
+            &[t("layers.1.attention.wq.qscale_weight", "F32", &[256, 16])],
+        );
+        let err = CheckpointView::select(orphan.path(), CoreView::Fp8Compact).unwrap_err();
+        assert!(
+            err.to_string().contains("lacks companion weight"),
+            "unexpected error for orphan qscale_weight: {err:#}"
+        );
+
+        // 4. Config-only directory with no index and no single safetensors file fails closed under fp8-compact.
+        let config_only = tempfile::tempdir()?;
+        std::fs::write(config_only.path().join("params.json"), serde_json::to_vec(&params)?)?;
+        assert!(CheckpointView::select(config_only.path(), CoreView::Original).is_ok());
+        let err = CheckpointView::select(config_only.path(), CoreView::Fp8Compact).unwrap_err();
+        assert!(
+            err.to_string().contains("consolidated.safetensors"),
+            "unexpected error for config-only fp8-compact: {err:#}"
+        );
         Ok(())
     }
 }

@@ -1294,8 +1294,16 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
         }
         // NemoChonk native MTP DSA K/V: bf16 (default), fp8, or i8.
         "nemochonk" => {
-            resolve_draft_kv_config(args, family, cfg)?;
-            args.kv.nemochonk.draft = if draft { args.draft_kv_cache } else { cuteafd_core::GqaPlaneKvLayout::Bf16 };
+            let precision = draft_choice
+                .map(str::parse::<KvPrecision>)
+                .transpose()
+                .with_context(|| format!("{family} {DRAFT_KV_CACHE}={}", draft_choice.unwrap_or_default()))?;
+            let resolved = cuteafd_loader_placement::family_options::NemoChonkKvFormats::resolve(None, precision)
+                .with_context(|| format!("{family} {DRAFT_KV_CACHE}={}", draft_choice.unwrap_or_default()))?;
+            args.kv.nemochonk.draft = resolved.draft;
+            if draft {
+                args.draft_kv_cache = resolved.draft;
+            }
         }
         _ if keys.contains(&DRAFT_KV_CACHE) => resolve_draft_kv_config(args, family, cfg)?,
         _ => {}
@@ -3135,6 +3143,49 @@ mod tests {
                 (Err(err), Err(want)) => assert!(err.to_string().contains(want), "{selected}: {err}"),
                 (got, want) => panic!("{selected} {cfg:?}: {got:?} vs {want:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn nemochonk_kv_cache_resolution_accepts_supported_and_refuses_bms_and_draft_i4() {
+        use cuteafd_core::{GqaPlaneKvLayout as Plane, GqaRowServingLayout as ServingRow};
+        let default = resolved_kv("nemochonk", &[]).unwrap().nemochonk;
+        assert_eq!(default.dsa, ServingRow::Fp8);
+        assert_eq!(default.draft, Plane::Bf16);
+
+        for (raw, expected) in [
+            ("bf16", ServingRow::Bf16),
+            ("fp8", ServingRow::Fp8),
+            ("i8", ServingRow::I8),
+            ("i8:i4", ServingRow::I8I4),
+            ("i4", ServingRow::I4),
+        ] {
+            let kv = resolved_kv("nemochonk", &[("GQA_KV_CACHE", raw)]).unwrap().nemochonk;
+            assert_eq!(kv.dsa, expected, "GQA_KV_CACHE={raw}");
+        }
+        for (raw, expected) in [("bf16", Plane::Bf16), ("fp8", Plane::Fp8), ("i8", Plane::I8)] {
+            let kv = resolved_kv("nemochonk", &[("DRAFT_KV_CACHE", raw)]).unwrap().nemochonk;
+            assert_eq!(kv.draft, expected, "DRAFT_KV_CACHE={raw}");
+        }
+
+        // BMS layouts and unsupported splits must fail closed at option resolution.
+        for bad_gqa in ["i4m", "i8:i4m", "i4mr", "i8:i4mr", "fp8:bf16", "i4:i8", "int8"] {
+            assert!(
+                resolved_kv("nemochonk", &[("GQA_KV_CACHE", bad_gqa)]).is_err(),
+                "GQA_KV_CACHE={bad_gqa} must fail closed"
+            );
+        }
+        for bad_draft in ["i4", "i4m", "i4mr", "i8:i4", "int8"] {
+            assert!(
+                resolved_kv("nemochonk", &[("DRAFT_KV_CACHE", bad_draft)]).is_err(),
+                "DRAFT_KV_CACHE={bad_draft} must fail closed"
+            );
+        }
+        for wrong_key in ["MLA_KV_CACHE", "SWA_KV_CACHE"] {
+            assert!(
+                resolved_kv("nemochonk", &[(wrong_key, "fp8")]).is_err(),
+                "{wrong_key} must fail closed for nemochonk"
+            );
         }
     }
 

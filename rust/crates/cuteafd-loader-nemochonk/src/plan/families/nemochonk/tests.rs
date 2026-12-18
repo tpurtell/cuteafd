@@ -796,7 +796,7 @@ fn exact_rfc_42b_kv_indexer_and_gdp_state_math() {
     assert_eq!(cache::mtp_kv_record_bytes(GqaPlaneKvLayout::Bf16, 1, 256).unwrap(), 1024);
     assert_eq!(cache::mtp_kv_record_bytes(GqaPlaneKvLayout::Fp8, 1, 256).unwrap(), 528);
     assert_eq!(cache::mtp_kv_record_bytes(GqaPlaneKvLayout::I8, 1, 256).unwrap(), 544);
-    assert_eq!(cache::indexer_record_bytes(&nano.dsa), 132);
+    assert_eq!(cache::indexer_record_bytes(&nano.dsa).unwrap(), 132);
 
     // Default FP8 trunk + BF16 MTP total bytes/tok and 2M pool totals (RFC §4.2B).
     let default_kv = NemoChonkKvFormats::DEFAULT;
@@ -1088,5 +1088,283 @@ fn real_snapshot_audit_nano_and_flash_100_percent_keys_and_exact_bytes() {
                 "{name}: Flash must fail closed on CORE_VIEW=fp8-compact"
             );
         }
+    }
+}
+
+#[test]
+fn mtp_workspace_uses_mtp_dsa_topk_and_fails_closed_without_mtp_config() {
+    use crate::families::nemochonk::workspace;
+    let mut base = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+    let mut larger_mtp_topk = base.clone();
+    larger_mtp_topk.mtp.as_mut().unwrap().dsa.topk = 8192;
+    let mut larger_trunk_topk = base.clone();
+    larger_trunk_topk.dsa.topk = 16384;
+
+    let decode_rows = 64u64;
+    let prefill_span = 4096u64;
+    let context = 65_536u64;
+
+    let ws_base = workspace::mtp_bytes(&base, decode_rows, prefill_span, context).unwrap();
+    let ws_mtp_bigger = workspace::mtp_bytes(&larger_mtp_topk, decode_rows, prefill_span, context).unwrap();
+    let ws_trunk_bigger = workspace::mtp_bytes(&larger_trunk_topk, decode_rows, prefill_span, context).unwrap();
+
+    // Changing trunk dsa.topk must NOT change MTP scratch; changing mtp.dsa.topk must scale it exactly.
+    assert_eq!(ws_trunk_bigger, ws_base);
+    let expected_delta = cache::checked_align(decode_rows * 8192 * 4).unwrap()
+        - cache::checked_align(decode_rows * 2048 * 4).unwrap();
+    assert_eq!(ws_mtp_bigger - ws_base, expected_delta);
+
+    // Absent MTP config must fail closed instead of falling back to trunk dsa.topk.
+    base.mtp = None;
+    let err = workspace::mtp_bytes(&base, decode_rows, prefill_span, context).unwrap_err();
+    assert!(
+        err.to_string().contains("mtp config"),
+        "missing mtp config should fail closed cleanly: {err:#}"
+    );
+}
+
+#[test]
+fn cache_and_workspace_geometry_return_err_on_oversized_config_overflow() {
+    use crate::families::nemochonk::workspace::{self, Phase, RankStep};
+
+    // Oversized kv_heads / head_dim must return Err (never panic or wrap) across BF16, FP8, and integer layouts.
+    let huge_heads = usize::MAX / 16;
+    let huge_dim = (usize::MAX / 4) & !127usize;
+    for layout in [
+        GqaRowServingLayout::Bf16,
+        GqaRowServingLayout::Fp8,
+        GqaRowServingLayout::I8,
+        GqaRowServingLayout::I8I4,
+        GqaRowServingLayout::I4,
+    ] {
+        assert!(
+            cache::dsa_kv_record_bytes(layout, huge_heads, 256).is_err(),
+            "{layout:?} huge kv_heads must fail closed"
+        );
+        assert!(
+            cache::dsa_kv_record_bytes(layout, 256, huge_dim).is_err(),
+            "{layout:?} huge head_dim must fail closed"
+        );
+        assert!(
+            cache::dsa_kv_record_bytes(layout, 0, 256).is_err(),
+            "{layout:?} zero kv_heads must fail closed"
+        );
+    }
+    for draft in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::I8] {
+        assert!(
+            cache::mtp_kv_record_bytes(draft, huge_heads, 256).is_err(),
+            "MTP {draft:?} huge kv_heads must fail closed"
+        );
+        assert!(
+            cache::mtp_kv_record_bytes(draft, 1, 64).is_err(),
+            "MTP {draft:?} non-128-multiple head_dim must fail closed"
+        );
+    }
+
+    // Oversized config passed into DsaPages, MtpPages, GdpLayout, rank_geometry, and workspace.
+    let mut huge_dsa_cfg = NemoChonkConfig::from_params(&tiny_params_json()).unwrap();
+    huge_dsa_cfg.n_kv_heads = huge_heads;
+    huge_dsa_cfg.head_dim = 256;
+    assert!(DsaPages::new(&huge_dsa_cfg, 0, 1, GqaRowServingLayout::Fp8).is_err());
+    assert!(DsaPages::new(&huge_dsa_cfg, 0, 1, GqaRowServingLayout::I8).is_err());
+    assert!(MtpPages::new(&huge_dsa_cfg, GqaPlaneKvLayout::I8).is_err());
+    assert!(
+        cache::rank_geometry(&huge_dsa_cfg, 0, 1, NemoChonkKvFormats::DEFAULT, true, 64).is_err()
+    );
+
+    // Oversized DsaPages product across layers * record_bytes * PAGE_ROWS.
+    let mut huge_page_cfg = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+    huge_page_cfg.n_kv_heads = (u64::MAX / (8 * 528 * 4)) as usize;
+    assert!(DsaPages::new(&huge_page_cfg, 0, 1, GqaRowServingLayout::Fp8).is_err());
+
+    // Oversized indexer head_dim.
+    let mut huge_idx_cfg = NemoChonkConfig::from_params(&tiny_params_json()).unwrap();
+    huge_idx_cfg.dsa.head_dim = usize::MAX;
+    assert!(cache::indexer_record_bytes(&huge_idx_cfg.dsa).is_err());
+    assert!(DsaPages::new(&huge_idx_cfg, 0, 1, GqaRowServingLayout::Fp8).is_err());
+
+    // Oversized GDP dimensions must fail closed in GdpLayout::new.
+    let mut huge_gdp_cfg = NemoChonkConfig::from_params(&tiny_params_json()).unwrap();
+    huge_gdp_cfg.gdp.n_qk_heads = usize::MAX / 4;
+    huge_gdp_cfg.gdp.n_v_heads = usize::MAX / 4;
+    assert!(GdpLayout::new(&huge_gdp_cfg, 1).is_err());
+
+    // Oversized workspace dimensions must return Err cleanly.
+    let mut huge_ws_cfg = NemoChonkConfig::from_params(&tiny_params_json()).unwrap();
+    let valid_gdp = GdpLayout::new(&huge_ws_cfg, 1).unwrap();
+    huge_ws_cfg.dim = usize::MAX / 2;
+    let step = RankStep {
+        cfg: &huge_ws_cfg,
+        gdp: valid_gdp,
+        ranks: 1,
+        has_dsa: true,
+        context: 65_536,
+        drafter: true,
+    };
+    assert!(step.decode_bytes(64).is_err());
+    assert!(step.unit_bytes(4096).is_err());
+    assert!(step.projection_scratch(Phase::Prefill).is_err());
+    assert!(workspace::mtp_bytes(&huge_ws_cfg, 64, 4096, 65_536).is_err());
+    assert!(workspace::pixtral_vision_scratch_bytes(u64::MAX, 3072).is_err());
+    huge_ws_cfg.moe.expert_latent_dim = usize::MAX / 2;
+    assert!(workspace::rtx_mxfp4_workspace(&huge_ws_cfg, 4096, 64).is_err());
+    assert!(workspace::spark_execution_bytes(&huge_ws_cfg, 4096, 2, 64, 4096).is_err());
+}
+
+#[test]
+fn indexer_bias_contract_and_full_classify_accepts_census_on_real_nano_and_flash() {
+    use cuteafd_loader_placement::plan::format::{self, Encoding, QuantOperand};
+    use cuteafd_loader_plan::plan::{Component, TensorRole};
+    use std::collections::{BTreeMap, HashMap};
+
+    let run_full_census = |label: &str, cp: &Checkpoint, expected_dsa_blocks: usize| {
+        let model = NEMOCHONK.open(cp).unwrap_or_else(|e| panic!("{label}: open failed: {e:#}"));
+        let spec = model.spec();
+
+        let mut unclassified = Vec::new();
+        let mut by_component: BTreeMap<Component, Vec<&cuteafd_loader_placement::plan::checkpoint::CheckpointTensor>> =
+            BTreeMap::new();
+        let mut roles: HashMap<String, TensorRole> = HashMap::new();
+        for tensor in &cp.tensors {
+            match NEMOCHONK.classify(spec, &tensor.meta.name) {
+                Some(role) => {
+                    let (stem, _) = format::split_stem(&tensor.meta.name);
+                    roles.insert(stem.to_owned(), role.clone());
+                    by_component.entry(role.component).or_default().push(tensor);
+                }
+                None => unclassified.push(tensor.meta.name.clone()),
+            }
+        }
+        assert!(
+            unclassified.is_empty(),
+            "{label}: unclassified tensors: {:?}",
+            &unclassified[..unclassified.len().min(10)]
+        );
+
+        let mut indexer_bias_seen = 0usize;
+        let mut mtp_indexer_bias_seen = 0usize;
+        for tensor in &cp.tensors {
+            if tensor.meta.name.ends_with(".attention.indexer.k_norm.bias")
+                || tensor.meta.name.ends_with(".attention.indexer.q_input_norm.bias")
+            {
+                if tensor.meta.name.starts_with("mtp_layers.0.") {
+                    mtp_indexer_bias_seen += 1;
+                } else {
+                    indexer_bias_seen += 1;
+                }
+            }
+        }
+        assert_eq!(
+            indexer_bias_seen,
+            expected_dsa_blocks * 2,
+            "{label}: expected 2 indexer biases per DSA block"
+        );
+        assert_eq!(mtp_indexer_bias_seen, 2, "{label}: expected 2 MTP indexer biases");
+
+        for (component, tensors) in &by_component {
+            let groups = format::group_tensor_refs(tensors.iter().copied());
+            for (stem, members) in &groups {
+                let role = roles
+                    .get(stem)
+                    .cloned()
+                    .unwrap_or_else(|| TensorRole::new(*component));
+                let mut operand = format::detect(members)
+                    .unwrap_or_else(|e| panic!("{label} {component:?} {stem}: malformed: {e}"));
+                model
+                    .accepts(&role, stem, &mut operand)
+                    .unwrap_or_else(|e| panic!("{label} {component:?} {stem}: rejected: {e}"));
+            }
+        }
+        model
+    };
+
+    // 1. Direct bias contract checks on synthetic fixture (including missing/wrong bias fail-closed checks).
+    let tiny_dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(tiny_dir.path(), &tiny_params_json());
+    let tiny_cp = Checkpoint::open(tiny_dir.path()).unwrap();
+    let tiny_model = run_full_census("tiny", &tiny_cp, 1);
+
+    let plain_bf16 = |shape: Vec<usize>, companions: Vec<String>| QuantOperand {
+        encoding: Encoding::Bf16,
+        container: "bf16".into(),
+        logical: shape.clone(),
+        stored: shape,
+        scale: None,
+        global_scale: None,
+        input_scale: None,
+        companions,
+        expert_scale: None,
+    };
+    let idx_role = TensorRole::layer(Component::Indexer, 2);
+    let mtp_role = TensorRole::layer(Component::Speculator, 4);
+
+    // Direct .bias stems for trunk & MTP indexer norms must be accepted with exact BF16 shapes.
+    assert!(tiny_model
+        .accepts(&idx_role, "layers.3.attention.indexer.k_norm.bias", &mut plain_bf16(vec![128], vec![]))
+        .is_ok());
+    assert!(tiny_model
+        .accepts(&idx_role, "layers.3.attention.indexer.q_input_norm.bias", &mut plain_bf16(vec![512], vec![]))
+        .is_ok());
+    assert!(tiny_model
+        .accepts(&mtp_role, "mtp_layers.0.attention.indexer.k_norm.bias", &mut plain_bf16(vec![128], vec![]))
+        .is_ok());
+    assert!(tiny_model
+        .accepts(&mtp_role, "mtp_layers.0.attention.indexer.q_input_norm.bias", &mut plain_bf16(vec![512], vec![]))
+        .is_ok());
+
+    // Wrong shape, wrong dtype, missing bias companion, or stray bias on non-indexer norm must be rejected.
+    assert!(tiny_model
+        .accepts(&idx_role, "layers.3.attention.indexer.k_norm.bias", &mut plain_bf16(vec![64], vec![]))
+        .is_err());
+    let mut f32_bias = plain_bf16(vec![128], vec![]);
+    f32_bias.encoding = Encoding::F32;
+    assert!(tiny_model
+        .accepts(&idx_role, "layers.3.attention.indexer.k_norm.bias", &mut f32_bias)
+        .is_err());
+    assert!(tiny_model
+        .accepts(&idx_role, "layers.3.attention.indexer.k_norm", &mut plain_bf16(vec![128], vec![]))
+        .is_err());
+    assert!(tiny_model
+        .accepts(&TensorRole::layer(Component::Norm, 0), "layers.0.attention_norm.bias", &mut plain_bf16(vec![512], vec![]))
+        .is_err());
+    assert!(tiny_model
+        .accepts(&TensorRole::layer(Component::Norm, 0), "layers.0.attention_norm", &mut plain_bf16(vec![512], vec!["bias".into()]))
+        .is_err());
+
+    // Omitting k_norm.bias or giving it F32 dtype must fail closed in NEMOCHONK.open.
+    let cfg = NemoChonkConfig::from_params(&tiny_params_json()).unwrap();
+    for (label, mutate) in [
+        ("missing k_norm.bias", Box::new(|ts: &mut Vec<Tensor>| ts.retain(|(n, ..)| n != "layers.3.attention.indexer.k_norm.bias")) as Box<dyn Fn(&mut Vec<Tensor>)>),
+        ("missing q_input_norm.bias", Box::new(|ts: &mut Vec<Tensor>| ts.retain(|(n, ..)| n != "layers.3.attention.indexer.q_input_norm.bias"))),
+        ("wrong dtype k_norm.bias", Box::new(|ts: &mut Vec<Tensor>| {
+            for (n, dtype, ..) in ts.iter_mut() {
+                if n == "layers.3.attention.indexer.k_norm.bias" {
+                    *dtype = "F32";
+                }
+            }
+        })),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tensors = tensors_for_config(&cfg);
+        mutate(&mut tensors);
+        std::fs::write(dir.path().join("params.json"), serde_json::to_vec(&tiny_params_json()).unwrap()).unwrap();
+        write_safetensors(&dir.path().join("consolidated.safetensors"), &tensors);
+        let cp = Checkpoint::open(dir.path()).unwrap();
+        assert!(NEMOCHONK.open(&cp).is_err(), "{label}: open must fail closed");
+    }
+
+    // 2. Full classify + detect + accepts zero-rejection audit on real Nano (60,861 keys) and Flash (77,432 keys).
+    for (name, path, expected_keys, expected_dsa_blocks) in [
+        ("Nano@734979ee", REAL_NANO_SNAPSHOT, 60_861usize, 8usize),
+        ("Flash@418b84aa", REAL_FLASH_SNAPSHOT, 77_432usize, 12usize),
+    ] {
+        let snap = PathBuf::from(path);
+        if !snap.join("params.json").is_file() {
+            eprintln!("skipping real-snapshot classify+accepts audit for {name}: {} not mounted", snap.display());
+            continue;
+        }
+        let cp = Checkpoint::open(&snap).unwrap();
+        assert_eq!(cp.tensors.len(), expected_keys, "{name}: key count mismatch");
+        run_full_census(name, &cp, expected_dsa_blocks);
     }
 }

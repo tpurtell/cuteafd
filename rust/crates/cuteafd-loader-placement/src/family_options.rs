@@ -83,16 +83,45 @@ impl NemoChonkKvFormats {
 
     pub fn resolve(
         dsa: Option<GqaKvFormat>,
-        draft: Option<GqaPlaneKvLayout>,
+        draft: Option<KvPrecision>,
     ) -> Result<Self, KvFormatError> {
-        let dsa = dsa
-            .map(GqaRowServingLayout::resolve)
-            .transpose()?
-            .unwrap_or(Self::DEFAULT.dsa);
-        Ok(Self {
-            dsa,
-            draft: draft.unwrap_or(Self::DEFAULT.draft),
-        })
+        let dsa = match dsa {
+            Some(format) => {
+                // `DsaPages::new` rejects every BMS layout; refuse them explicitly
+                // at option resolution rather than deferring to planning/serving.
+                if format.k.bms() || format.v.bms() {
+                    return Err(KvFormatError::Unsupported {
+                        cache: "NemoChonk DSA",
+                        choice: format.to_string(),
+                        supported: "bf16, fp8, i8, i8:i4, i4",
+                    });
+                }
+                let layout = GqaRowServingLayout::resolve(format)?;
+                if layout.bms_layout().is_some() {
+                    return Err(KvFormatError::Unsupported {
+                        cache: "NemoChonk DSA",
+                        choice: format.to_string(),
+                        supported: "bf16, fp8, i8, i8:i4, i4",
+                    });
+                }
+                layout
+            }
+            None => Self::DEFAULT.dsa,
+        };
+        let draft = match draft {
+            Some(KvPrecision::Bf16) => GqaPlaneKvLayout::Bf16,
+            Some(KvPrecision::Fp8) => GqaPlaneKvLayout::Fp8,
+            Some(KvPrecision::I8) => GqaPlaneKvLayout::I8,
+            Some(other @ (KvPrecision::I4 | KvPrecision::I4m | KvPrecision::I4mr)) => {
+                return Err(KvFormatError::Unsupported {
+                    cache: "NemoChonk DRAFT_KV_CACHE",
+                    choice: other.to_string(),
+                    supported: "bf16, fp8, i8",
+                });
+            }
+            None => Self::DEFAULT.draft,
+        };
+        Ok(Self { dsa, draft })
     }
 }
 
@@ -1272,3 +1301,73 @@ impl LingBankKey {
 
 /// Maximum simultaneous decode lanes supported by the engine.
 pub const MAX_DECODE_LANES: u8 = 2;
+
+#[cfg(test)]
+mod nemochonk_kv_tests {
+    use super::*;
+
+    #[test]
+    fn nemochonk_kv_resolver_matches_dsa_and_draft_contracts() {
+        assert_eq!(
+            NemoChonkKvFormats::resolve(None, None).unwrap(),
+            NemoChonkKvFormats::DEFAULT
+        );
+
+        for (raw, expected) in [
+            ("bf16", GqaRowServingLayout::Bf16),
+            ("bf16:bf16", GqaRowServingLayout::Bf16),
+            ("fp8", GqaRowServingLayout::Fp8),
+            ("fp8:fp8", GqaRowServingLayout::Fp8),
+            ("i8", GqaRowServingLayout::I8),
+            ("i8:i8", GqaRowServingLayout::I8),
+            ("i8:i4", GqaRowServingLayout::I8I4),
+            ("i4", GqaRowServingLayout::I4),
+            ("i4:i4", GqaRowServingLayout::I4),
+        ] {
+            let fmt: GqaKvFormat = raw.parse().unwrap();
+            let resolved = NemoChonkKvFormats::resolve(Some(fmt), None).unwrap();
+            assert_eq!(resolved.dsa, expected, "DSA {raw}");
+            assert_eq!(resolved.draft, GqaPlaneKvLayout::Bf16, "DSA {raw} default draft");
+        }
+
+        // Every BMS variant (unrotated and rotated) and unsupported split pair must fail
+        // closed at option resolution, matching `DsaPages::new`.
+        for rejected in [
+            "i4m",
+            "i4m:i4m",
+            "i8:i4m",
+            "i4mr",
+            "i4mr:i4mr",
+            "i8:i4mr",
+            "bf16:i4m",
+            "i4m:bf16",
+            "fp8:bf16",
+            "i4:i8",
+            "bf16:i8",
+        ] {
+            let fmt: GqaKvFormat = rejected.parse().unwrap();
+            let err = NemoChonkKvFormats::resolve(Some(fmt), None).unwrap_err();
+            assert!(
+                matches!(err, KvFormatError::Unsupported { .. }),
+                "DSA {rejected} should fail closed with Unsupported, got {err:?}"
+            );
+        }
+
+        // Native MTP drafter KV supports bf16, fp8, i8 and rejects i4 / BMS.
+        for (precision, expected) in [
+            (KvPrecision::Bf16, GqaPlaneKvLayout::Bf16),
+            (KvPrecision::Fp8, GqaPlaneKvLayout::Fp8),
+            (KvPrecision::I8, GqaPlaneKvLayout::I8),
+        ] {
+            let resolved = NemoChonkKvFormats::resolve(None, Some(precision)).unwrap();
+            assert_eq!(resolved.draft, expected, "draft {precision}");
+        }
+        for rejected in [KvPrecision::I4, KvPrecision::I4m, KvPrecision::I4mr] {
+            let err = NemoChonkKvFormats::resolve(None, Some(rejected)).unwrap_err();
+            assert!(
+                matches!(err, KvFormatError::Unsupported { .. }),
+                "draft {rejected} should fail closed with Unsupported, got {err:?}"
+            );
+        }
+    }
+}
