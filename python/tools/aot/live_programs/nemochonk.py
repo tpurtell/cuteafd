@@ -3,21 +3,29 @@
 Twins every SM120 coordinator program a bucketed NemoChonk decode/verify graph
 launches, already in the worklist from ``export_b12x_nemochonk_aot``:
 
-- ``nemochonk_{nano,flash}_gdp_{core,full}_h{24,12,40,20}_m{64,128}`` (decode only;
-  ``m4096`` prefill and verify-by-replay ``gdp_commit`` stay exact-row);
+Capacity-bound live twins (compiler binds ``max_rows`` and emits ``geometry["max_rows"]``):
+- Decode-bucketed (preserves exact decode ``max_rows`` in ``{64, 128}``):
+  ``nemochonk_{nano,flash}_gdp_{core,full}_h{24,12,40,20}_m{64,128}`` (prefill ``m4096``
+  and verify-by-replay ``gdp_commit`` stay exact-row),
+  ``nemochonk_index_topk_decode_h{4,8}_m{64,128}`` (prefill stays exact-row), and
+  ``nemochonk_{sparse,dense}_mqa_{bf16,fp8}_decode_h{8,16,32}_m{64,128}`` (prefill stays
+  exact-row);
+- Wide decode-capped (narrows both descriptor and compiler ``max_rows`` to
+  ``wide_decode_rows=128``):
+  ``nemochonk_router_{score,logit}``, plus Ask #301 Nano-only ``nemochonk_mxfp8_*`` and
+  ``nemochonk_mxfp8_quant_*``.
+
+Capacity-independent live twins (dynamic-row builders with NO compile-time ``max_rows``
+parameter; live twins preserve the exact entry's params unchanged plus ``live_rows: true``
+so the descriptor never fabricates a mismatched narrower capacity):
 - ``nemochonk_wide_residual_{write,read_norm,write_read_norm}_s3_h{3072,5632}*``
   and ``nemochonk_add_rmsnorm_h{3072,5632}*``;
 - ``nemochonk_layernorm_bf16_h{3072,5632}``, ``nemochonk_index_q_quant_h{4,8}``,
-  ``nemochonk_index_k_write_p64[_i64]``, and ``nemochonk_index_topk_decode_h{4,8}_m{64,128}``
-  (prefill ``index_topk`` stays exact-row);
-- ``nemochonk_kv_cache_write_{bf16,fp8}_p64[_i64]`` and
-  ``nemochonk_{sparse,dense}_mqa_{bf16,fp8}_decode_h{8,16,32}_m{64,128}``
-  (prefill MQA stays exact-row);
-- ``nemochonk_router_{score,logit}``, ``nemochonk_rmsnorm_h{768,1536,3072,5632}``,
-  ``nemochonk_expert_input_quant_h{768,1536}``, and ``nemochonk_clamped_relu2_w*``;
+  ``nemochonk_index_k_write_p64[_i64]``, and ``nemochonk_kv_cache_write_{bf16,fp8}_p64[_i64]``;
+- ``nemochonk_rmsnorm_h{768,1536,3072,5632}``, ``nemochonk_expert_input_quant_h{768,1536}``,
+  and ``nemochonk_clamped_relu2_w*``;
 - ``nemochonk_bf16_projection_k*_n*[_f32]`` (excluding ``lm_head`` ``output_features=262144``,
-  which runs eager outside bucketed decode graphs), plus Ask #301 Nano-only
-  ``nemochonk_mxfp8_*``, ``nemochonk_mxfp8_quant_*``, and ``nemochonk_f32_narrow_pack_w*``.
+  which runs eager outside bucketed decode graphs) and ``nemochonk_f32_narrow_pack_w*``.
 
 A twin preserves the exact program's operands plus a trailing ``live_rows_ptr``,
 its scalars, and geometry plus ``live_rows: true`` without mutating any existing
@@ -27,6 +35,7 @@ family's worklist.
 from __future__ import annotations
 
 from functools import partial
+import inspect
 from typing import Any
 
 from live_programs import LiveExportContext
@@ -42,7 +51,30 @@ GEOMETRY_TOKENS = frozenset({
 WIDE_DECODE_ROWS = 128
 VOCAB_SIZE = 262_144
 
-ROW_AGNOSTIC_LIVE_OPS = frozenset({
+# Decode-bucketed ops whose SparkInfer builder binds ``max_rows`` at compile time
+# and already carries the decode capacity (64 or 128) in the exact entry.
+DECODE_CAPACITY_BOUND_LIVE_OPS = frozenset({
+    "gdp_core",
+    "gdp_full",
+    "index_topk",
+    "sparse_mqa",
+})
+
+# Shared (prefill+decode) ops whose SparkInfer builder binds ``max_rows`` at compile
+# time and narrows its ``*_live`` twin to ``wide_decode_rows`` (default 128).
+WIDE_CAPACITY_BOUND_LIVE_OPS = frozenset({
+    "router",
+    "dense_mxfp8",
+    "dense_mxfp8_quant",
+})
+
+CAPACITY_BOUND_LIVE_OPS = DECODE_CAPACITY_BOUND_LIVE_OPS | WIDE_CAPACITY_BOUND_LIVE_OPS
+
+# Dynamic-row ops whose SparkInfer builder has NO compile-time ``max_rows`` parameter
+# (grid/loop bounds come strictly from the runtime ``rows`` scalar + ``*live_rows_ptr``).
+# Their ``*_live`` twins preserve the exact entry's params unchanged plus ``live_rows: true``
+# so the descriptor and manifest always match the compiled program.
+CAPACITY_INDEPENDENT_LIVE_OPS = frozenset({
     "wide_residual_write",
     "wide_residual_read_norm",
     "wide_residual_write_read_norm",
@@ -51,12 +83,10 @@ ROW_AGNOSTIC_LIVE_OPS = frozenset({
     "index_q_quant",
     "index_k_write",
     "kv_cache_write",
-    "router",
     "rmsnorm",
     "expert_input_quant",
     "clamped_relu2",
-    "dense_mxfp8",
-    "dense_mxfp8_quant",
+    "bf16_projection",
     "f32_narrow_pack",
 })
 
@@ -65,38 +95,92 @@ EXACT_ONLY_OPS = frozenset({
 })
 
 
+def _func_param_support(func, param_name: str) -> tuple[bool, bool]:
+    """Return ``(explicitly_named, can_accept_kwarg)`` for ``param_name`` on ``func``."""
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return (False, True)
+    params = sig.parameters
+    explicit = (
+        param_name in params
+        and params[param_name].kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    )
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return (explicit, explicit or has_var_kw)
+
+
 def _native_live_eligible(family: str, suffix: str, op: str, params: dict[str, Any]) -> bool:
     """Return True if a NemoChonk worklist entry should receive a ``*_live`` twin."""
     if family not in FAMILIES or params.get("live_rows") or suffix.endswith("_live"):
         return False
     if op in EXACT_ONLY_OPS:
         return False
-    if op in ROW_AGNOSTIC_LIVE_OPS:
+    if op in WIDE_CAPACITY_BOUND_LIVE_OPS:
+        return True
+    if op in CAPACITY_INDEPENDENT_LIVE_OPS:
+        if op == "bf16_projection":
+            return int(params.get("output_features", 0)) != VOCAB_SIZE
         return True
     if op in ("gdp_core", "gdp_full"):
         return bool(params.get("decode"))
     if op in ("index_topk", "sparse_mqa"):
         return params.get("mode") == "decode"
-    if op == "bf16_projection":
-        return int(params.get("output_features", 0)) != VOCAB_SIZE
     return False
 
 
-def _live_capacity(op: str, params: dict[str, Any], wide_decode_rows: int = WIDE_DECODE_ROWS) -> int:
-    if op in ("gdp_core", "gdp_full", "index_topk", "sparse_mqa"):
-        return int(params["max_rows"])
-    return wide_decode_rows
+def _live_capacity(
+    name: str,
+    op: str,
+    params: dict[str, Any],
+    *,
+    wide_decode_rows: int = WIDE_DECODE_ROWS,
+) -> int | None:
+    """Return compile-time ``max_rows`` to bind on the live twin, or ``None`` if capacity-independent."""
+    if op in DECODE_CAPACITY_BOUND_LIVE_OPS:
+        if "max_rows" not in params:
+            raise ValueError(f"{name}: capacity-bound NemoChonk op {op!r} missing params['max_rows']")
+        cap = params["max_rows"]
+        if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+            raise ValueError(f"{name}: invalid max_rows {cap!r} for {op!r}")
+        return cap
+    if op in WIDE_CAPACITY_BOUND_LIVE_OPS:
+        if isinstance(wide_decode_rows, bool) or not isinstance(wide_decode_rows, int) or wide_decode_rows <= 0:
+            raise ValueError(f"{name}: invalid wide_decode_rows {wide_decode_rows!r}")
+        return wide_decode_rows
+    if op in CAPACITY_INDEPENDENT_LIVE_OPS:
+        return None
+    raise ValueError(f"{name}: unclassified NemoChonk live op {op!r}")
 
 
-def _twin_factory(name: str, factory, *, live_cap: int):
+def _twin_factory(name: str, op: str, factory, *, live_cap: int | None):
     if not isinstance(factory, partial):
         raise ValueError(f"{name}: exact NemoChonk factory is not a functools.partial")
     kw = dict(factory.keywords)
     if kw.get("live_rows") is True:
         raise ValueError(f"{name}: exact NemoChonk factory already enables live_rows")
+    _, accepts_live_rows = _func_param_support(factory.func, "live_rows")
+    if not accepts_live_rows:
+        raise ValueError(f"{name}: NemoChonk factory {factory.func!r} does not accept live_rows")
     kw["live_rows"] = True
-    if "max_rows" in kw:
+
+    explicit_max_rows, accepts_max_rows = _func_param_support(factory.func, "max_rows")
+    if live_cap is not None:
+        if "max_rows" not in kw:
+            raise ValueError(
+                f"{name}: capacity-bound NemoChonk factory ({op}) must bind max_rows explicitly"
+            )
+        if not accepts_max_rows:
+            raise ValueError(
+                f"{name}: capacity-bound NemoChonk factory ({op}) {factory.func!r} does not accept max_rows"
+            )
         kw["max_rows"] = live_cap
+    else:
+        if "max_rows" in kw or explicit_max_rows:
+            raise ValueError(
+                f"{name}: capacity-independent NemoChonk factory ({op}) unexpectedly binds or accepts max_rows"
+            )
     return partial(factory.func, *factory.args, **kw)
 
 
@@ -112,19 +196,18 @@ def nemochonk_live_twins(work, *, wide_decode_rows: int = WIDE_DECODE_ROWS) -> l
         if twin in existing:
             continue
         existing.add(twin)
-        live_cap = _live_capacity(op, params, wide_decode_rows=wide_decode_rows)
-        live_params = {
-            **params,
-            "max_rows": live_cap,
-            "live_rows": True,
-        }
+        full_name = f"{family}_{suffix}"
+        live_cap = _live_capacity(full_name, op, params, wide_decode_rows=wide_decode_rows)
+        live_params = {**params, "live_rows": True}
+        if live_cap is not None:
+            live_params["max_rows"] = live_cap
         out.append(
             (
                 family,
                 twin[1],
                 op,
                 live_params,
-                _twin_factory(f"{family}_{suffix}", factory, live_cap=live_cap),
+                _twin_factory(full_name, op, factory, live_cap=live_cap),
             )
         )
     return out

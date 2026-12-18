@@ -30,6 +30,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
 import hashlib
+import importlib
 import json
 import math
 from pathlib import Path
@@ -685,11 +686,13 @@ def _add_with_live(
     params: dict[str, Any],
     *,
     include_live: bool,
-    live_max_rows: int,
+    live_max_rows: int | None = None,
 ) -> None:
     _add_descriptor(by_name, suffix, op, params)
     if include_live:
-        live_params = {**params, "max_rows": live_max_rows, "live_rows": True}
+        live_params = {**params, "live_rows": True}
+        if live_max_rows is not None:
+            live_params["max_rows"] = live_max_rows
         _add_descriptor(by_name, f"{suffix}_live", op, live_params)
 
 
@@ -798,7 +801,7 @@ def plan_programs(
                 gdp_prefill_params,
             )
 
-        # 2. 3-Stream Wide Residual + MTP Add+RMSNorm
+        # 2. 3-Stream Wide Residual + MTP Add+RMSNorm (dynamic-row / capacity-independent)
         for has_extra in (False, True):
             _add_with_live(
                 by_name,
@@ -811,7 +814,6 @@ def plan_programs(
                     "has_extra_update": has_extra,
                 },
                 include_live=include_live,
-                live_max_rows=wide_live_cap,
             )
 
         quant_modes = (False, True) if has_fp8_compact else (False,)
@@ -832,7 +834,6 @@ def plan_programs(
                         "store_scale_mma": quantize,
                     },
                     include_live=include_live,
-                    live_max_rows=wide_live_cap,
                 )
                 for has_extra in (False, True):
                     _add_with_live(
@@ -853,7 +854,6 @@ def plan_programs(
                             "store_scale_mma": quantize,
                         },
                         include_live=include_live,
-                        live_max_rows=wide_live_cap,
                     )
 
         for has_extra_delta in (False, True):
@@ -867,7 +867,6 @@ def plan_programs(
                     "has_extra_delta": has_extra_delta,
                 },
                 include_live=include_live,
-                live_max_rows=wide_live_cap,
             )
 
         # 3. DSA FP8 Indexer
@@ -877,7 +876,6 @@ def plan_programs(
             "layernorm_bf16",
             {"max_rows": prefill_rows, "hidden": d},
             include_live=include_live,
-            live_max_rows=wide_live_cap,
         )
         _add_with_live(
             by_name,
@@ -885,7 +883,6 @@ def plan_programs(
             "index_q_quant",
             {"max_rows": prefill_rows, "num_heads": spec.index_heads, "weights_dtype": "bfloat16"},
             include_live=include_live,
-            live_max_rows=wide_live_cap,
         )
         for slot_dtype in SUPPORTED_SLOT_DTYPES:
             _add_with_live(
@@ -894,7 +891,6 @@ def plan_programs(
                 "index_k_write",
                 {"max_rows": prefill_rows, "page_size": PAGE_SIZE, "slot_dtype": slot_dtype},
                 include_live=include_live,
-                live_max_rows=wide_live_cap,
             )
         for cap in caps:
             _add_with_live(
@@ -941,7 +937,6 @@ def plan_programs(
                         "slot_dtype": slot_dtype,
                     },
                     include_live=include_live,
-                    live_max_rows=wide_live_cap,
                 )
             for h_q in spec.dsa_q_heads:
                 for sel in selection_modes:
@@ -1001,7 +996,6 @@ def plan_programs(
                 "rmsnorm",
                 {"max_rows": prefill_rows, "hidden": norm_h},
                 include_live=include_live,
-                live_max_rows=wide_live_cap,
             )
         _add_with_live(
             by_name,
@@ -1014,7 +1008,6 @@ def plan_programs(
                 "amax_floor": 0.0,
             },
             include_live=include_live,
-            live_max_rows=wide_live_cap,
         )
 
         # 6. Dense & Shared FFN clamped_relu2
@@ -1030,7 +1023,6 @@ def plan_programs(
                     "round_before_relu": False,
                 },
                 include_live=include_live,
-                live_max_rows=wide_live_cap,
             )
 
         # 7. Core Projections (BF16 original + Ask #301 Nano-only MXFP8 fp8-compact + f32_narrow_pack)
@@ -1049,7 +1041,6 @@ def plan_programs(
                         "output": output,
                     },
                     include_live=(include_live and not is_lm_head),
-                    live_max_rows=wide_live_cap,
                 )
 
             if has_fp8_compact:
@@ -1094,7 +1085,6 @@ def plan_programs(
                     "f32_narrow_pack",
                     {"max_rows": prefill_rows, "width": width, "pitch": width},
                     include_live=include_live,
-                    live_max_rows=wide_live_cap,
                 )
 
     return [by_name[name] for name in sorted(by_name)]
@@ -1104,33 +1094,157 @@ def plan_programs(
 # SparkInfer factory binding (lazy b12x / torch imports)
 # ---------------------------------------------------------------------------
 
+GDP_OPS: frozenset[str] = frozenset({"gdp_core", "gdp_full", "gdp_commit"})
 
-def supports_nemochonk_kernels() -> bool:
-    """Return True when the importable SparkInfer tree ships all 3 NemoChonk AOT modules."""
-    try:
-        from b12x.integration.cuteafd import nemochonk_attn, nemochonk_gdp, nemochonk_router
-    except ImportError:
-        return False
-    return (
-        callable(getattr(nemochonk_gdp, "compile_nemochonk_gdp_core_aot", None))
-        and callable(getattr(nemochonk_gdp, "compile_nemochonk_gdp_commit_aot", None))
-        and callable(getattr(nemochonk_router, "compile_nemochonk_router_aot", None))
-        and callable(getattr(nemochonk_router, "compile_nemochonk_latent_rmsnorm_aot", None))
-        and callable(getattr(nemochonk_router, "compile_nemochonk_expert_input_quant_aot", None))
-        and callable(getattr(nemochonk_attn, "compile_nemochonk_wide_residual_write_aot", None))
-        and callable(getattr(nemochonk_attn, "compile_nemochonk_index_topk_aot", None))
-        and callable(getattr(nemochonk_attn, "compile_nemochonk_sparse_mqa_aot", None))
-        and callable(getattr(nemochonk_attn, "compile_nemochonk_clamped_relu2_aot", None))
-    )
+CAPACITY_BOUND_OPS: frozenset[str] = frozenset({
+    "gdp_core",
+    "gdp_full",
+    "index_topk",
+    "sparse_mqa",
+    "router",
+    "dense_mxfp8",
+    "dense_mxfp8_quant",
+})
+
+# Authoritative 1:1 op -> (module, callable_name) map shared by preflight and dispatch.
+OP_BUILDER_SYMBOLS: dict[str, tuple[str, str]] = {
+    "gdp_core": ("b12x.integration.cuteafd.nemochonk_gdp", "compile_nemochonk_gdp_core_aot"),
+    "gdp_full": ("b12x.integration.cuteafd.nemochonk_gdp", "compile_nemochonk_gdp_aot"),
+    "gdp_commit": ("b12x.integration.cuteafd.nemochonk_gdp", "compile_nemochonk_gdp_commit_aot"),
+    "wide_residual_write": (
+        "b12x.integration.cuteafd.nemochonk_attn",
+        "compile_nemochonk_wide_residual_write_aot",
+    ),
+    "wide_residual_read_norm": (
+        "b12x.integration.cuteafd.nemochonk_attn",
+        "compile_nemochonk_wide_residual_read_norm_aot",
+    ),
+    "wide_residual_write_read_norm": (
+        "b12x.integration.cuteafd.nemochonk_attn",
+        "compile_nemochonk_wide_residual_write_read_norm_aot",
+    ),
+    "add_rmsnorm": (
+        "b12x.integration.cuteafd.nemochonk_attn",
+        "compile_nemochonk_add_rmsnorm_aot",
+    ),
+    "layernorm_bf16": (
+        "b12x.integration.cuteafd.nemochonk_attn",
+        "compile_nemochonk_layernorm_bf16_aot",
+    ),
+    "index_q_quant": (
+        "b12x.integration.cuteafd.nemochonk_attn",
+        "compile_nemochonk_index_q_quant_aot",
+    ),
+    "index_k_write": (
+        "b12x.integration.cuteafd.nemochonk_attn",
+        "compile_nemochonk_index_k_write_aot",
+    ),
+    "index_topk": (
+        "b12x.integration.cuteafd.nemochonk_attn",
+        "compile_nemochonk_index_topk_aot",
+    ),
+    "kv_cache_write": (
+        "b12x.integration.cuteafd.nemochonk_attn",
+        "compile_nemochonk_kv_cache_write_aot",
+    ),
+    "sparse_mqa": (
+        "b12x.integration.cuteafd.nemochonk_attn",
+        "compile_nemochonk_sparse_mqa_aot",
+    ),
+    "router": (
+        "b12x.integration.cuteafd.nemochonk_router",
+        "compile_nemochonk_router_aot",
+    ),
+    "rmsnorm": (
+        "b12x.integration.cuteafd.nemochonk_router",
+        "compile_nemochonk_latent_rmsnorm_aot",
+    ),
+    "expert_input_quant": (
+        "b12x.integration.cuteafd.nemochonk_router",
+        "compile_nemochonk_expert_input_quant_aot",
+    ),
+    "clamped_relu2": (
+        "b12x.integration.cuteafd.nemochonk_attn",
+        "compile_nemochonk_clamped_relu2_aot",
+    ),
+    "bf16_projection": (
+        "b12x.integration.cuteafd.native_projection",
+        "compile_bf16_projection_aot",
+    ),
+    "dense_mxfp8": (
+        "b12x.integration.cuteafd.dense_mxfp8",
+        "compile_dense_mxfp8_aot",
+    ),
+    "dense_mxfp8_quant": (
+        "b12x.integration.cuteafd.dense_mxfp8",
+        "compile_dense_mxfp8_quant_aot",
+    ),
+    "f32_narrow_pack": (
+        "b12x.integration.cuteafd.native_dense",
+        "compile_f32_narrow_pack_aot",
+    ),
+}
 
 
-def require_nemochonk_kernels() -> None:
-    if not supports_nemochonk_kernels():
+def required_builder_symbols(
+    plan: Sequence[ProgramDescriptor] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Return sorted unique ``(module, attr)`` builder symbols required by ``plan`` (or all 21 ops)."""
+    symbols: set[tuple[str, str]] = set()
+    if plan is None:
+        symbols.update(OP_BUILDER_SYMBOLS.values())
+        symbols.add(("b12x.integration.cuteafd", "NemoChonkGeometry"))
+    else:
+        for desc in plan:
+            if desc.op not in OP_BUILDER_SYMBOLS:
+                raise ValueError(f"unrecognized NemoChonk op {desc.op!r} for {desc.name!r}")
+            symbols.add(OP_BUILDER_SYMBOLS[desc.op])
+            if desc.op in GDP_OPS:
+                symbols.add(("b12x.integration.cuteafd", "NemoChonkGeometry"))
+    return tuple(sorted(symbols))
+
+
+def missing_nemochonk_builders(plan: Sequence[ProgramDescriptor] | None = None) -> list[str]:
+    """Return sorted ``module.attr`` strings missing or non-callable for ``plan`` (or all 21 ops)."""
+    missing: list[str] = []
+    cached_mods: dict[str, Any] = {}
+    for mod_name, attr_name in required_builder_symbols(plan):
+        if mod_name not in cached_mods:
+            try:
+                cached_mods[mod_name] = importlib.import_module(mod_name)
+            except ImportError:
+                cached_mods[mod_name] = None
+        mod = cached_mods[mod_name]
+        if mod is None or not callable(getattr(mod, attr_name, None)):
+            missing.append(f"{mod_name}.{attr_name}")
+    return missing
+
+
+def supports_nemochonk_kernels(plan: Sequence[ProgramDescriptor] | None = None) -> bool:
+    """Return True when the importable SparkInfer tree ships every builder required by ``plan``."""
+    return not missing_nemochonk_builders(plan)
+
+
+def require_nemochonk_kernels(plan: Sequence[ProgramDescriptor] | None = None) -> None:
+    """Fail closed before writing any artifacts if any required SparkInfer builder is missing."""
+    missing = missing_nemochonk_builders(plan)
+    if missing:
         raise RuntimeError(
-            "NemoChonk AOT exports require SparkInfer's "
-            "b12x.integration.cuteafd.{nemochonk_gdp,nemochonk_router,nemochonk_attn} modules (#972); "
+            "NemoChonk AOT export preflight failed; missing SparkInfer builder(s): "
+            f"{', '.join(missing)} (#972); "
             "pass CUTEAFD_SPARKINFER_SOURCE_DIR + CUTEAFD_SPARKINFER_LOCK_FILE or bump the SparkInfer pin"
         )
+
+
+def _resolve_builder(op: str):
+    if op not in OP_BUILDER_SYMBOLS:
+        raise ValueError(f"unrecognized NemoChonk op {op!r}")
+    mod_name, attr_name = OP_BUILDER_SYMBOLS[op]
+    mod = importlib.import_module(mod_name)
+    fn = getattr(mod, attr_name, None)
+    if not callable(fn):
+        raise RuntimeError(f"missing SparkInfer builder {mod_name}.{attr_name}")
+    return fn
 
 
 def _torch_dtype(name: str):
@@ -1166,9 +1280,11 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
     p = desc.params
     live = bool(p.get("live_rows", False))
 
-    if op == "gdp_core":
-        from b12x.integration.cuteafd.nemochonk_gdp import compile_nemochonk_gdp_core_aot
+    if op not in OP_BUILDER_SYMBOLS:
+        raise ValueError(f"unrecognized NemoChonk op {op!r} for {desc.name!r}")
+    builder = _resolve_builder(op)
 
+    if op == "gdp_core":
         g = _make_gdp_geometry(p)
         kw: dict[str, Any] = {
             "max_rows": int(p["max_rows"]),
@@ -1177,11 +1293,9 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         }
         if p["decode"]:
             kw["replay_rows"] = int(p["replay_rows"])
-        return partial(compile_nemochonk_gdp_core_aot, g, **kw)
+        return partial(builder, g, **kw)
 
     if op == "gdp_full":
-        from b12x.integration.cuteafd.nemochonk_gdp import compile_nemochonk_gdp_aot
-
         g = _make_gdp_geometry(p)
         kw = {
             "max_rows": int(p["max_rows"]),
@@ -1190,19 +1304,15 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         }
         if p["decode"]:
             kw["replay_rows"] = int(p["replay_rows"])
-        return partial(compile_nemochonk_gdp_aot, g, **kw)
+        return partial(builder, g, **kw)
 
     if op == "gdp_commit":
-        from b12x.integration.cuteafd.nemochonk_gdp import compile_nemochonk_gdp_commit_aot
-
         g = _make_gdp_geometry(p)
-        return partial(compile_nemochonk_gdp_commit_aot, g, replay_rows=int(p["replay_rows"]))
+        return partial(builder, g, replay_rows=int(p["replay_rows"]))
 
     if op == "wide_residual_write":
-        from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_wide_residual_write_aot
-
         return partial(
-            compile_nemochonk_wide_residual_write_aot,
+            builder,
             hidden=int(p["hidden"]),
             streams=int(p["streams"]),
             has_extra_update=bool(p["has_extra_update"]),
@@ -1211,12 +1321,8 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         )
 
     if op == "wide_residual_read_norm":
-        from b12x.integration.cuteafd.nemochonk_attn import (
-            compile_nemochonk_wide_residual_read_norm_aot,
-        )
-
         return partial(
-            compile_nemochonk_wide_residual_read_norm_aot,
+            builder,
             hidden=int(p["hidden"]),
             streams=int(p["streams"]),
             dual_read=bool(p["dual_read"]),
@@ -1229,12 +1335,8 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         )
 
     if op == "wide_residual_write_read_norm":
-        from b12x.integration.cuteafd.nemochonk_attn import (
-            compile_nemochonk_wide_residual_write_read_norm_aot,
-        )
-
         return partial(
-            compile_nemochonk_wide_residual_write_read_norm_aot,
+            builder,
             hidden=int(p["hidden"]),
             streams=int(p["streams"]),
             has_extra_update=bool(p["has_extra_update"]),
@@ -1248,49 +1350,39 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         )
 
     if op == "add_rmsnorm":
-        from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_add_rmsnorm_aot
-
         return partial(
-            compile_nemochonk_add_rmsnorm_aot,
+            builder,
             hidden=int(p["hidden"]),
             has_extra_delta=bool(p["has_extra_delta"]),
             live_rows=live,
         )
 
     if op == "layernorm_bf16":
-        from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_layernorm_bf16_aot
-
         return partial(
-            compile_nemochonk_layernorm_bf16_aot,
+            builder,
             hidden=int(p["hidden"]),
             live_rows=live,
         )
 
     if op == "index_q_quant":
-        from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_index_q_quant_aot
-
         return partial(
-            compile_nemochonk_index_q_quant_aot,
+            builder,
             num_heads=int(p["num_heads"]),
             weights_dtype=_torch_dtype(str(p["weights_dtype"])),
             live_rows=live,
         )
 
     if op == "index_k_write":
-        from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_index_k_write_aot
-
         return partial(
-            compile_nemochonk_index_k_write_aot,
+            builder,
             page_size=int(p["page_size"]),
             slot_dtype=_torch_dtype(str(p["slot_dtype"])),
             live_rows=live,
         )
 
     if op == "index_topk":
-        from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_index_topk_aot
-
         return partial(
-            compile_nemochonk_index_topk_aot,
+            builder,
             num_heads=int(p["num_heads"]),
             max_rows=int(p["max_rows"]),
             max_pages=int(p["max_pages"]),
@@ -1301,10 +1393,8 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         )
 
     if op == "kv_cache_write":
-        from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_kv_cache_write_aot
-
         return partial(
-            compile_nemochonk_kv_cache_write_aot,
+            builder,
             kv_format=str(p["kv_format"]),
             page_size=int(p["page_size"]),
             slot_dtype=_torch_dtype(str(p["slot_dtype"])),
@@ -1312,10 +1402,8 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         )
 
     if op == "sparse_mqa":
-        from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_sparse_mqa_aot
-
         return partial(
-            compile_nemochonk_sparse_mqa_aot,
+            builder,
             num_q_heads=int(p["num_q_heads"]),
             max_rows=int(p["max_rows"]),
             kv_format=str(p["kv_format"]),
@@ -1328,10 +1416,8 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         )
 
     if op == "router":
-        from b12x.integration.cuteafd.nemochonk_router import compile_nemochonk_router_aot
-
         return partial(
-            compile_nemochonk_router_aot,
+            builder,
             experts=int(p["experts"]),
             topk=int(p["topk"]),
             routed_scale=float(p["routed_scale"]),
@@ -1341,31 +1427,23 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         )
 
     if op == "rmsnorm":
-        from b12x.integration.cuteafd.nemochonk_router import compile_nemochonk_latent_rmsnorm_aot
-
         return partial(
-            compile_nemochonk_latent_rmsnorm_aot,
+            builder,
             hidden=int(p["hidden"]),
             live_rows=live,
         )
 
     if op == "expert_input_quant":
-        from b12x.integration.cuteafd.nemochonk_router import (
-            compile_nemochonk_expert_input_quant_aot,
-        )
-
         return partial(
-            compile_nemochonk_expert_input_quant_aot,
+            builder,
             hidden=int(p["hidden"]),
             amax_floor=float(p["amax_floor"]),
             live_rows=live,
         )
 
     if op == "clamped_relu2":
-        from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_clamped_relu2_aot
-
         return partial(
-            compile_nemochonk_clamped_relu2_aot,
+            builder,
             width=int(p["width"]),
             clamp_scale=float(p["clamp_scale"]),
             round_before_relu=bool(p["round_before_relu"]),
@@ -1373,10 +1451,8 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         )
 
     if op == "bf16_projection":
-        from b12x.integration.cuteafd.native_projection import compile_bf16_projection_aot
-
         return partial(
-            compile_bf16_projection_aot,
+            builder,
             input_features=int(p["input_features"]),
             output_features=int(p["output_features"]),
             output=str(p["output"]),
@@ -1384,10 +1460,8 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         )
 
     if op == "dense_mxfp8":
-        from b12x.integration.cuteafd.dense_mxfp8 import compile_dense_mxfp8_aot
-
         return partial(
-            compile_dense_mxfp8_aot,
+            builder,
             input_features=int(p["input_features"]),
             output_features=int(p["output_features"]),
             encoding=str(p["encoding"]),
@@ -1400,10 +1474,8 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         )
 
     if op == "dense_mxfp8_quant":
-        from b12x.integration.cuteafd.dense_mxfp8 import compile_dense_mxfp8_quant_aot
-
         return partial(
-            compile_dense_mxfp8_quant_aot,
+            builder,
             input_features=int(p["input_features"]),
             input_dtype=str(p["input_dtype"]),
             rotation_count=int(p["rotation_count"]),
@@ -1412,10 +1484,8 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
         )
 
     if op == "f32_narrow_pack":
-        from b12x.integration.cuteafd.native_dense import compile_f32_narrow_pack_aot
-
         return partial(
-            compile_f32_narrow_pack_aot,
+            builder,
             width=int(p["width"]),
             pitch=int(p["pitch"]),
             live_rows=live,
@@ -1698,7 +1768,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise SystemExit("--output-dir is required unless --list or --dry-run is specified")
 
     pinned = _bootstrap_pinned_sparkinfer()
-    require_nemochonk_kernels()
+    require_nemochonk_kernels(plan)
 
     from b12x._lib.aot_target import describe_target
     import torch

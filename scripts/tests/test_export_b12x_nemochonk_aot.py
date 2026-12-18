@@ -501,6 +501,7 @@ def test_factory_dispatch_and_live_programs_exact_parity(stubbed_sparkinfer):
     assert len(combined_by_name) == len(combined), "twins must be deduplicated"
 
     # Every single entry (exact + live) must have identical op, params, AND compiled call args/kwargs!
+    exact_by_name = {f"{f}_{s}": (op, params, fn) for f, s, op, params, fn in exact_work}
     seen_symbols = set()
     for name, (op, params, fn) in direct_by_name.items():
         c_op, c_params, c_fn = combined_by_name[name]
@@ -512,13 +513,196 @@ def test_factory_dispatch_and_live_programs_exact_parity(stubbed_sparkinfer):
         assert twin_call == direct_call, (name, twin_call, direct_call)
         seen_symbols.add(direct_call[0])
 
-        # Verify max_rows=128 on live router / dense_mxfp8 / dense_mxfp8_quant twins!
-        if params.get("live_rows") and op in ("router", "dense_mxfp8", "dense_mxfp8_quant"):
-            assert direct_call[2]["max_rows"] == 128, (name, direct_call)
-            assert twin_call[2]["max_rows"] == 128, (name, twin_call)
+        if op in live_nemochonk.CAPACITY_BOUND_LIVE_OPS:
+            assert direct_call[2]["max_rows"] == params["max_rows"], (name, direct_call, params)
+            assert twin_call[2]["max_rows"] == params["max_rows"], (name, twin_call, params)
+            if params.get("live_rows") and op in live_nemochonk.WIDE_CAPACITY_BOUND_LIVE_OPS:
+                assert params["max_rows"] == 128, (name, params)
+        elif op in live_nemochonk.CAPACITY_INDEPENDENT_LIVE_OPS:
+            assert "max_rows" not in direct_call[2], (name, direct_call)
+            assert "max_rows" not in twin_call[2], (name, twin_call)
+            if params.get("live_rows"):
+                base_name = name.removesuffix("_live")
+                _, base_params, _ = exact_by_name[base_name]
+                assert params["max_rows"] == base_params["max_rows"] == exporter.PREFILL_ROWS, (
+                    name,
+                    params,
+                    base_params,
+                )
 
     # All 21 distinct SparkInfer compile_*_aot symbols must be exercised.
     assert len(seen_symbols) == 21
+    assert (
+        live_nemochonk.CAPACITY_BOUND_LIVE_OPS
+        | live_nemochonk.CAPACITY_INDEPENDENT_LIVE_OPS
+        | live_nemochonk.EXACT_ONLY_OPS
+    ) == set(exporter.OP_BUILDER_SYMBOLS)
+    assert not (live_nemochonk.CAPACITY_BOUND_LIVE_OPS & live_nemochonk.CAPACITY_INDEPENDENT_LIVE_OPS)
+
+
+def test_live_programs_capacity_contract_fails_closed():
+    def cap_bound_builder(*, experts: int, max_rows: int = 4096, live_rows: bool = False):
+        return (experts, max_rows, live_rows)
+
+    def no_max_rows_builder(*, hidden: int, live_rows: bool = False):
+        return (hidden, live_rows)
+
+    def no_live_rows_builder(*, hidden: int):
+        return hidden
+
+    def unexpected_max_rows_builder(*, hidden: int, max_rows: int = 4096, live_rows: bool = False):
+        return (hidden, max_rows, live_rows)
+
+    # Capacity-bound op with missing max_rows in exact partial MUST fail closed.
+    for op, suffix, params in (
+        ("router", "router_score", {"max_rows": 4096, "bias_space": "score"}),
+        ("dense_mxfp8", "mxfp8_k3072_n4096", {"max_rows": 4096}),
+        ("dense_mxfp8_quant", "mxfp8_quant_k3072", {"max_rows": 4096}),
+        ("gdp_core", "nano_gdp_core_h24_m64", {"max_rows": 64, "decode": True}),
+        ("index_topk", "index_topk_decode_h4_m64", {"max_rows": 64, "mode": "decode"}),
+        ("sparse_mqa", "sparse_mqa_fp8_decode_h16_m64", {"max_rows": 64, "mode": "decode"}),
+    ):
+        missing_kw = [("nemochonk", suffix, op, params, partial(cap_bound_builder, experts=512, live_rows=False))]
+        with pytest.raises(ValueError, match="must bind max_rows"):
+            live_nemochonk.nemochonk_live_twins(missing_kw)
+
+        wrong_sig = [
+            ("nemochonk", suffix, op, params, partial(no_max_rows_builder, hidden=3072, max_rows=4096, live_rows=False))
+        ]
+        with pytest.raises(ValueError, match="does not accept max_rows"):
+            live_nemochonk.nemochonk_live_twins(wrong_sig)
+
+    # Capacity-bound op properly narrows max_rows to wide_decode_rows when bound.
+    good_router = [
+        (
+            "nemochonk",
+            "router_score",
+            "router",
+            {"max_rows": 4096, "bias_space": "score"},
+            partial(cap_bound_builder, experts=512, max_rows=4096, live_rows=False),
+        )
+    ]
+    [(_f, suffix, _op, live_params, live_fn)] = live_nemochonk.nemochonk_live_twins(good_router, wide_decode_rows=64)
+    assert suffix == "router_score_live"
+    assert live_params["max_rows"] == 64 and live_params["live_rows"] is True
+    assert live_fn() == (512, 64, True)
+
+    # Capacity-independent ops preserve exact params without fabricating max_rows=128 and reject max_rows kwargs/sigs.
+    for op, suffix in (
+        ("wide_residual_write", "wide_residual_write_s3_h3072"),
+        ("bf16_projection", "bf16_projection_k3072_n4"),
+        ("f32_narrow_pack", "f32_narrow_pack_w3072"),
+        ("rmsnorm", "rmsnorm_h3072"),
+    ):
+        good_entry = [
+            (
+                "nemochonk",
+                suffix,
+                op,
+                {"max_rows": 4096, "hidden": 3072, "output_features": 4},
+                partial(no_max_rows_builder, hidden=3072, live_rows=False),
+            )
+        ]
+        [(_f, live_suffix, _op, live_params, live_fn)] = live_nemochonk.nemochonk_live_twins(good_entry)
+        assert live_suffix == f"{suffix}_live"
+        assert live_params["max_rows"] == 4096 and live_params["live_rows"] is True
+        assert live_fn() == (3072, True)
+
+        bad_kw = [
+            (
+                "nemochonk",
+                suffix,
+                op,
+                {"max_rows": 4096, "hidden": 3072, "output_features": 4},
+                partial(no_max_rows_builder, hidden=3072, max_rows=4096, live_rows=False),
+            )
+        ]
+        with pytest.raises(ValueError, match="unexpectedly binds or accepts max_rows"):
+            live_nemochonk.nemochonk_live_twins(bad_kw)
+
+        bad_sig = [
+            (
+                "nemochonk",
+                suffix,
+                op,
+                {"max_rows": 4096, "hidden": 3072, "output_features": 4},
+                partial(unexpected_max_rows_builder, hidden=3072, live_rows=False),
+            )
+        ]
+        with pytest.raises(ValueError, match="unexpectedly binds or accepts max_rows"):
+            live_nemochonk.nemochonk_live_twins(bad_sig)
+
+    # Non-partial, already-live, or builder without live_rows fail closed.
+    with pytest.raises(ValueError, match="functools.partial"):
+        live_nemochonk.nemochonk_live_twins([("nemochonk", "rmsnorm_h3072", "rmsnorm", {"max_rows": 4096}, no_max_rows_builder)])
+    with pytest.raises(ValueError, match="already enables live_rows"):
+        live_nemochonk.nemochonk_live_twins(
+            [("nemochonk", "rmsnorm_h3072", "rmsnorm", {"max_rows": 4096}, partial(no_max_rows_builder, hidden=3072, live_rows=True))]
+        )
+    with pytest.raises(ValueError, match="does not accept live_rows"):
+        live_nemochonk.nemochonk_live_twins(
+            [("nemochonk", "rmsnorm_h3072", "rmsnorm", {"max_rows": 4096}, partial(no_live_rows_builder, hidden=3072))]
+        )
+
+
+def test_preflight_verifies_every_selected_builder_and_fails_fast(stubbed_sparkinfer, monkeypatch, tmp_path: Path):
+    full_plan = exporter.plan_programs(
+        geometries=exporter.SUPPORTED_GEOMETRIES,
+        core_view="all",
+        include_live=True,
+        include_projections=True,
+        include_gdp_full=True,
+        include_dense_mqa=True,
+    )
+    assert len(exporter.OP_BUILDER_SYMBOLS) == 21
+    assert exporter.supports_nemochonk_kernels()
+    assert exporter.missing_nemochonk_builders(full_plan) == []
+    exporter.require_nemochonk_kernels(full_plan)
+
+    # Removing ANY single one of the 21 builders (or NemoChonkGeometry) must fail preflight for a plan using it.
+    by_op: dict[str, exporter.ProgramDescriptor] = {}
+    for desc in full_plan:
+        by_op.setdefault(desc.op, desc)
+    assert set(by_op) == set(exporter.OP_BUILDER_SYMBOLS)
+
+    for op, (mod_name, attr_name) in exporter.OP_BUILDER_SYMBOLS.items():
+        single_plan = [by_op[op]]
+        with monkeypatch.context() as mp:
+            mp.delattr(sys.modules[mod_name], attr_name)
+            assert not exporter.supports_nemochonk_kernels(single_plan)
+            assert not exporter.supports_nemochonk_kernels()
+            assert exporter.missing_nemochonk_builders(single_plan) == [f"{mod_name}.{attr_name}"]
+            with pytest.raises(RuntimeError, match=re.escape(f"{mod_name}.{attr_name}")):
+                exporter.require_nemochonk_kernels(single_plan)
+
+    # Missing NemoChonkGeometry fails preflight for GDP plans, not unrelated plans.
+    with monkeypatch.context() as mp:
+        mp.delattr(sys.modules["b12x.integration.cuteafd"], "NemoChonkGeometry")
+        assert exporter.supports_nemochonk_kernels([by_op["router"]])
+        assert not exporter.supports_nemochonk_kernels([by_op["gdp_core"]])
+        with pytest.raises(RuntimeError, match=r"b12x\.integration\.cuteafd\.NemoChonkGeometry"):
+            exporter.require_nemochonk_kernels([by_op["gdp_core"]])
+
+    # Plan-scoped preflight: missing unrelated builder doesn't break a router-only plan,
+    # while missing the selected builder fails fast BEFORE creating --output-dir.
+    out_dir = tmp_path / "should_not_be_created"
+    with monkeypatch.context() as mp:
+        mp.setattr(exporter, "_bootstrap_pinned_sparkinfer", lambda: SimpleNamespace(REVISION="stub", LOCK_DATA={"source_tree_sha256": "0" * 64}))
+        mp.delattr(sys.modules["b12x.integration.cuteafd.dense_mxfp8"], "compile_dense_mxfp8_aot")
+        assert exporter.supports_nemochonk_kernels([by_op["router"]])
+        mp.delattr(sys.modules["b12x.integration.cuteafd.nemochonk_router"], "compile_nemochonk_router_aot")
+        with pytest.raises(RuntimeError, match="compile_nemochonk_router_aot"):
+            exporter.main(
+                [
+                    "--geometry",
+                    "nano",
+                    "--only",
+                    "nemochonk_router_score",
+                    "--output-dir",
+                    str(out_dir),
+                ]
+            )
+    assert not out_dir.exists(), "preflight failure must not create output directory or write artifacts"
 
 
 def test_live_programs_namespace_scoping_idempotence_and_opt_in_zero_regression(stubbed_sparkinfer):
@@ -911,6 +1095,21 @@ def test_live_sparkinfer_offline_aot_compile_and_rust_abi_parity(tmp_path: Path)
             expected_scratch,
         )
         assert bool(prog.geometry.get("live_rows", False)) == desc.live_rows, name
+        if desc.op in live_nemochonk.CAPACITY_BOUND_LIVE_OPS:
+            assert prog.geometry["max_rows"] == desc.max_rows, (name, prog.geometry, desc.params)
+        elif desc.op in live_nemochonk.CAPACITY_INDEPENDENT_LIVE_OPS:
+            assert "max_rows" not in prog.geometry, (name, prog.geometry)
         assert (tmp_path / f"{name}.o").stat().st_size > 0
+
+    # Verify live_programs.nemochonk signature checks accept all real SparkInfer builders!
+    exact_real = exporter.programs(
+        geometries=("nano", "flash"),
+        core_view="all",
+        include_live=False,
+        include_gdp_full=True,
+        include_dense_mqa=True,
+    )
+    twins_real = live_nemochonk.nemochonk_live_twins(exact_real)
+    assert len(twins_real) > 0
 
     assert not torch.cuda.is_initialized(), "offline SM120 AOT export must never initialize CUDA"

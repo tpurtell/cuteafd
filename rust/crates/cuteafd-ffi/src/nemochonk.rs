@@ -250,8 +250,11 @@ impl NemoChonkKvFormat {
         }
     }
 
-    pub const fn page_bytes(self, page_size: usize) -> usize {
-        page_size * self.row_bytes()
+    pub fn page_bytes(self, page_size: usize) -> Result<usize> {
+        if page_size == 0 {
+            return Err(NemoChonkError::Invalid("KV page_size must be positive"));
+        }
+        checked_mul(page_size, self.row_bytes(), "KV page_bytes")
     }
 }
 
@@ -402,8 +405,8 @@ impl NemoChonkProjectionOutput {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NemoChonkGeometry {
-    pub variant: NemoChonkVariant,
-    pub tp: usize,
+    variant: NemoChonkVariant,
+    tp: usize,
 }
 
 impl NemoChonkGeometry {
@@ -430,6 +433,14 @@ impl NemoChonkGeometry {
             return Err(NemoChonkError::Invalid("NemoChonk tp must be 1 or 2"));
         }
         Ok(Self { variant, tp })
+    }
+
+    pub const fn variant(&self) -> NemoChonkVariant {
+        self.variant
+    }
+
+    pub const fn tp(&self) -> usize {
+        self.tp
     }
 
     pub fn from_name(raw: &str) -> Result<Self> {
@@ -825,7 +836,7 @@ pub fn inventory_program_names(
                         PAGE_SIZE,
                         slot_dtype,
                         false,
-                    ),
+                    )?,
                     include_live,
                 );
             }
@@ -1195,18 +1206,44 @@ pub fn expert_input_quant_grid_x(hidden: usize, rows: usize, sm_count: usize) ->
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NemoChonkGdpDescriptor {
-    pub variant: NemoChonkVariant,
-    pub heads: usize,
-    pub hidden: usize,
+    variant: NemoChonkVariant,
+    heads: usize,
+    hidden: usize,
 }
 
 impl NemoChonkGdpDescriptor {
+    pub fn new(variant: NemoChonkVariant, heads: usize, hidden: usize) -> Result<Self> {
+        if heads == 0 || hidden == 0 {
+            return Err(NemoChonkError::Invalid(
+                "GDP descriptor requires positive heads and hidden",
+            ));
+        }
+        checked_mul(heads, GDP_IN_PER_HEAD, "GDP in_width")?;
+        Ok(Self {
+            variant,
+            heads,
+            hidden,
+        })
+    }
+
     pub const fn from_geometry(geom: NemoChonkGeometry) -> Self {
         Self {
             variant: geom.variant,
             heads: geom.gdp_heads(),
             hidden: geom.hidden(),
         }
+    }
+
+    pub const fn variant(&self) -> NemoChonkVariant {
+        self.variant
+    }
+
+    pub const fn heads(&self) -> usize {
+        self.heads
+    }
+
+    pub const fn hidden(&self) -> usize {
+        self.hidden
     }
 
     pub fn core_program_name(self, max_rows: usize, live_rows: bool) -> Result<String> {
@@ -1263,18 +1300,49 @@ impl NemoChonkGdpDescriptor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NemoChonkWideResidualDescriptor {
-    pub hidden: usize,
-    pub streams: usize,
-    pub supports_mxfp8_core: bool,
+    hidden: usize,
+    streams: usize,
+    supports_mxfp8_core: bool,
 }
 
 impl NemoChonkWideResidualDescriptor {
+    pub fn new(hidden: usize, streams: usize, supports_mxfp8_core: bool) -> Result<Self> {
+        if hidden == 0 || !matches!(streams, 1..=16) {
+            return Err(NemoChonkError::Invalid(
+                "wide_residual descriptor requires positive hidden and streams in 1..=16",
+            ));
+        }
+        if supports_mxfp8_core && !hidden.is_multiple_of(32) {
+            return Err(NemoChonkError::Invalid(
+                "wide_residual MXFP8 core requires 32-aligned hidden",
+            ));
+        }
+        checked_mul(streams, hidden, "wide_residual width")?;
+        Ok(Self {
+            hidden,
+            streams,
+            supports_mxfp8_core,
+        })
+    }
+
     pub const fn from_geometry(geom: NemoChonkGeometry) -> Self {
         Self {
             hidden: geom.hidden(),
             streams: WIDE_STREAMS,
             supports_mxfp8_core: geom.supports_mxfp8_core(),
         }
+    }
+
+    pub const fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    pub const fn streams(&self) -> usize {
+        self.streams
+    }
+
+    pub const fn supports_mxfp8_core(&self) -> bool {
+        self.supports_mxfp8_core
     }
 
     pub fn write_program_name(self, has_extra_update: bool, live_rows: bool) -> String {
@@ -1339,13 +1407,28 @@ impl NemoChonkWideResidualDescriptor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NemoChonkIndexerDescriptor {
-    pub hidden: usize,
-    pub index_heads: usize,
-    pub page_size: usize,
-    pub topk: usize,
+    hidden: usize,
+    index_heads: usize,
+    page_size: usize,
+    topk: usize,
 }
 
 impl NemoChonkIndexerDescriptor {
+    pub fn new(hidden: usize, index_heads: usize, page_size: usize, topk: usize) -> Result<Self> {
+        if hidden == 0 || index_heads == 0 || page_size == 0 || !matches!(topk, 512 | 1024 | 2048) {
+            return Err(NemoChonkError::Invalid(
+                "invalid NemoChonk indexer descriptor parameters",
+            ));
+        }
+        checked_mul(page_size, INDEX_RECORD_BYTES, "index_k_write page_bytes")?;
+        Ok(Self {
+            hidden,
+            index_heads,
+            page_size,
+            topk,
+        })
+    }
+
     pub const fn from_geometry(geom: NemoChonkGeometry) -> Self {
         Self {
             hidden: geom.hidden(),
@@ -1353,6 +1436,22 @@ impl NemoChonkIndexerDescriptor {
             page_size: PAGE_SIZE,
             topk: INDEX_TOPK,
         }
+    }
+
+    pub const fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    pub const fn index_heads(&self) -> usize {
+        self.index_heads
+    }
+
+    pub const fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    pub const fn topk(&self) -> usize {
+        self.topk
     }
 
     pub fn layernorm_program_name(self, live_rows: bool) -> String {
@@ -1411,10 +1510,10 @@ impl NemoChonkIndexerDescriptor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NemoChonkMqaDescriptor {
-    pub num_q_heads: usize,
-    pub kv_format: NemoChonkKvFormat,
-    pub page_size: usize,
-    pub topk: usize,
+    num_q_heads: usize,
+    kv_format: NemoChonkKvFormat,
+    page_size: usize,
+    topk: usize,
 }
 
 impl NemoChonkMqaDescriptor {
@@ -1429,6 +1528,7 @@ impl NemoChonkMqaDescriptor {
                 "invalid NemoChonk MQA descriptor parameters",
             ));
         }
+        kv_format.page_bytes(page_size)?;
         Ok(Self {
             num_q_heads,
             kv_format,
@@ -1437,18 +1537,35 @@ impl NemoChonkMqaDescriptor {
         })
     }
 
+    pub const fn num_q_heads(&self) -> usize {
+        self.num_q_heads
+    }
+
+    pub const fn kv_format(&self) -> NemoChonkKvFormat {
+        self.kv_format
+    }
+
+    pub const fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    pub const fn topk(&self) -> usize {
+        self.topk
+    }
+
     pub fn kv_write_program_name(
         kv_format: NemoChonkKvFormat,
         page_size: usize,
         slot_dtype: NemoChonkSlotDtype,
         live_rows: bool,
-    ) -> String {
+    ) -> Result<String> {
+        kv_format.page_bytes(page_size)?;
         let live = if live_rows { "_live" } else { "" };
-        format!(
+        Ok(format!(
             "{FAMILY}_kv_cache_write_{}_p{page_size}{}{live}",
             kv_format.as_str(),
             slot_dtype.name_suffix()
-        )
+        ))
     }
 
     pub fn attention_program_name(
@@ -1485,18 +1602,51 @@ impl NemoChonkMqaDescriptor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NemoChonkRouterDescriptor {
-    pub bias_space: NemoChonkRouterBiasSpace,
-    pub latent_dim: usize,
-    pub hidden: usize,
+    bias_space: NemoChonkRouterBiasSpace,
+    latent_dim: usize,
+    hidden: usize,
 }
 
 impl NemoChonkRouterDescriptor {
+    pub fn new(
+        bias_space: NemoChonkRouterBiasSpace,
+        latent_dim: usize,
+        hidden: usize,
+    ) -> Result<Self> {
+        if latent_dim == 0
+            || !latent_dim.is_multiple_of(128)
+            || hidden == 0
+            || !hidden.is_multiple_of(64)
+        {
+            return Err(NemoChonkError::Invalid(
+                "invalid NemoChonk router descriptor dimensions",
+            ));
+        }
+        Ok(Self {
+            bias_space,
+            latent_dim,
+            hidden,
+        })
+    }
+
     pub const fn from_geometry(geom: NemoChonkGeometry) -> Self {
         Self {
             bias_space: geom.router_bias_space(),
             latent_dim: geom.latent_dim(),
             hidden: geom.hidden(),
         }
+    }
+
+    pub const fn bias_space(&self) -> NemoChonkRouterBiasSpace {
+        self.bias_space
+    }
+
+    pub const fn latent_dim(&self) -> usize {
+        self.latent_dim
+    }
+
+    pub const fn hidden(&self) -> usize {
+        self.hidden
     }
 
     pub fn router_program_name(self, live_rows: bool) -> String {
@@ -1531,7 +1681,7 @@ impl NemoChonkRouterDescriptor {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NemoChonkClampedRelu2Descriptor {
-    pub width: usize,
+    width: usize,
 }
 
 impl NemoChonkClampedRelu2Descriptor {
@@ -1542,6 +1692,10 @@ impl NemoChonkClampedRelu2Descriptor {
             ));
         }
         Ok(Self { width })
+    }
+
+    pub const fn width(&self) -> usize {
+        self.width
     }
 
     pub fn program_name(self, live_rows: bool) -> String {
@@ -2853,6 +3007,11 @@ impl<'a> NemoChonkWideResidualReadNorm<'a> {
         let mut aligns = vec![va, 2, va, va];
         let mut writable = vec![3usize];
         if self.layout.quantize {
+            if d == 0 || !d.is_multiple_of(32) {
+                return Err(NemoChonkError::Invalid(
+                    "wide_residual_read_norm quantize requires positive 32-aligned hidden",
+                ));
+            }
             let q = b
                 .quant
                 .ok_or(NemoChonkError::Invalid("quantize=true requires Mxfp8QuantOutputs"))?;
@@ -3110,6 +3269,11 @@ impl<'a> NemoChonkWideResidualWriteReadNorm<'a> {
 
         let mut writable = vec![new_streams_idx, out_idx];
         if self.layout.quantize {
+            if d == 0 || !d.is_multiple_of(32) {
+                return Err(NemoChonkError::Invalid(
+                    "wide_residual_write_read_norm quantize requires positive 32-aligned hidden",
+                ));
+            }
             let q = b
                 .quant
                 .ok_or(NemoChonkError::Invalid("quantize=true requires Mxfp8QuantOutputs"))?;
@@ -3492,8 +3656,14 @@ impl<'a> NemoChonkIndexQQuant<'a> {
         b"iff"
     }
 
-    pub fn default_weights_scale(num_heads: usize) -> f32 {
-        ((INDEX_HEAD_DIM * num_heads) as f64).powf(-0.5) as f32
+    pub fn default_weights_scale(num_heads: usize) -> Result<f32> {
+        if num_heads == 0 {
+            return Err(NemoChonkError::Invalid(
+                "index_q_quant num_heads must be positive",
+            ));
+        }
+        let dim = checked_mul(INDEX_HEAD_DIM, num_heads, "index_q_quant weights_scale dim")?;
+        Ok((dim as f64).powf(-0.5) as f32)
     }
 
     pub fn validate_spec(
@@ -4171,7 +4341,7 @@ impl<'a> NemoChonkKvCacheWrite<'a> {
     ) -> Result<KvCacheWriteLayout> {
         let name = NemoChonkMqaDescriptor::kv_write_program_name(
             kv_format, page_size, slot_dtype, live_rows,
-        );
+        )?;
         if spec.name != name || spec.capacity_rows == 0 || page_size == 0 {
             return Err(NemoChonkError::Invalid("kv_cache_write name/capacity"));
         }
@@ -4183,7 +4353,7 @@ impl<'a> NemoChonkKvCacheWrite<'a> {
             live_rows,
         )?;
         let row_bytes = kv_format.row_bytes();
-        let page_bytes = checked_mul(page_size, row_bytes, "kv_cache_write page_bytes")?;
+        let page_bytes = kv_format.page_bytes(page_size)?;
         let g = &spec.geometry;
         if g["kv_format"].as_str() != Some(kv_format.as_str())
             || g["page_size"].as_u64() != Some(page_size as u64)
@@ -4215,7 +4385,7 @@ impl<'a> NemoChonkKvCacheWrite<'a> {
     ) -> Result<Self> {
         let name = NemoChonkMqaDescriptor::kv_write_program_name(
             kv_format, page_size, slot_dtype, live_rows,
-        );
+        )?;
         let layout =
             Self::validate_spec(programs.spec(&name)?, kv_format, page_size, slot_dtype, live_rows)?;
         let ptrs = Self::expected_pointers(live_rows);
@@ -4402,7 +4572,7 @@ impl<'a> NemoChonkSparseMqa<'a> {
             ));
         }
         let row_bytes = desc.kv_format.row_bytes();
-        let page_bytes = checked_mul(desc.page_size, row_bytes, "sparse_mqa page_bytes")?;
+        let page_bytes = desc.kv_format.page_bytes(desc.page_size)?;
         if g["num_q_heads"].as_u64() != Some(desc.num_q_heads as u64)
             || g["num_kv_heads"].as_u64() != Some(MQA_KV_HEADS as u64)
             || g["head_dim"].as_u64() != Some(MQA_HEAD_DIM as u64)
@@ -5782,6 +5952,88 @@ mod tests {
         assert_eq!(NemoChonkGeometry::from_name("flash2").unwrap(), NemoChonkGeometry::FLASH_TP2);
         assert!(NemoChonkGeometry::from_name("pro").is_err());
 
+        // Accessors & TP invariant enforcement (tp must be 1 or 2; tp=0 rejected fail-closed).
+        assert_eq!(NemoChonkGeometry::NANO.variant(), NemoChonkVariant::Nano);
+        assert_eq!(NemoChonkGeometry::NANO.tp(), 1);
+        assert_eq!(NemoChonkGeometry::NANO_TP2.tp(), 2);
+        assert_eq!(NemoChonkGeometry::FLASH.variant(), NemoChonkVariant::Flash);
+        assert_eq!(NemoChonkGeometry::FLASH_TP2.tp(), 2);
+        assert_eq!(
+            NemoChonkGeometry::new(NemoChonkVariant::Nano, 1).unwrap(),
+            NemoChonkGeometry::NANO
+        );
+        assert_eq!(
+            NemoChonkGeometry::new(NemoChonkVariant::Flash, 2).unwrap(),
+            NemoChonkGeometry::FLASH_TP2
+        );
+        assert!(NemoChonkGeometry::new(NemoChonkVariant::Nano, 0).is_err());
+        assert!(NemoChonkGeometry::new(NemoChonkVariant::Flash, 0).is_err());
+        assert!(NemoChonkGeometry::new(NemoChonkVariant::Nano, 3).is_err());
+        assert!(NemoChonkGeometry::new(NemoChonkVariant::Flash, usize::MAX).is_err());
+
+        // Descriptor constructors reject zero/out-of-range/overflowing parameters.
+        let gdp = NemoChonkGdpDescriptor::from_geometry(NemoChonkGeometry::NANO);
+        assert_eq!(gdp.variant(), NemoChonkVariant::Nano);
+        assert_eq!(gdp.heads(), 24);
+        assert_eq!(gdp.hidden(), 3072);
+        assert!(NemoChonkGdpDescriptor::new(NemoChonkVariant::Nano, 0, 3072).is_err());
+        assert!(NemoChonkGdpDescriptor::new(NemoChonkVariant::Nano, 24, 0).is_err());
+        assert!(matches!(
+            NemoChonkGdpDescriptor::new(NemoChonkVariant::Nano, usize::MAX, 3072),
+            Err(NemoChonkError::Overflow(_))
+        ));
+
+        let wr = NemoChonkWideResidualDescriptor::from_geometry(NemoChonkGeometry::NANO);
+        assert_eq!(wr.hidden(), 3072);
+        assert_eq!(wr.streams(), 3);
+        assert!(wr.supports_mxfp8_core());
+        assert!(NemoChonkWideResidualDescriptor::new(0, 3, false).is_err());
+        assert!(NemoChonkWideResidualDescriptor::new(3072, 0, false).is_err());
+        assert!(NemoChonkWideResidualDescriptor::new(3072, 17, false).is_err());
+        assert!(NemoChonkWideResidualDescriptor::new(3070, 3, true).is_err());
+        assert!(matches!(
+            NemoChonkWideResidualDescriptor::new(usize::MAX, 3, false),
+            Err(NemoChonkError::Overflow(_))
+        ));
+
+        let idx = NemoChonkIndexerDescriptor::from_geometry(NemoChonkGeometry::FLASH);
+        assert_eq!(idx.hidden(), 5632);
+        assert_eq!(idx.index_heads(), 8);
+        assert_eq!(idx.page_size(), PAGE_SIZE);
+        assert_eq!(idx.topk(), INDEX_TOPK);
+        assert!(NemoChonkIndexerDescriptor::new(0, 8, 64, 2048).is_err());
+        assert!(NemoChonkIndexerDescriptor::new(5632, 0, 64, 2048).is_err());
+        assert!(NemoChonkIndexerDescriptor::new(5632, 8, 0, 2048).is_err());
+        assert!(NemoChonkIndexerDescriptor::new(5632, 8, 64, 777).is_err());
+        assert!(matches!(
+            NemoChonkIndexerDescriptor::new(5632, 8, usize::MAX, 2048),
+            Err(NemoChonkError::Overflow(_))
+        ));
+
+        let mqa = NemoChonkMqaDescriptor::new(16, NemoChonkKvFormat::Fp8, 64, 2048).unwrap();
+        assert_eq!(mqa.num_q_heads(), 16);
+        assert_eq!(mqa.kv_format(), NemoChonkKvFormat::Fp8);
+        assert_eq!(mqa.page_size(), 64);
+        assert_eq!(mqa.topk(), 2048);
+        assert!(NemoChonkMqaDescriptor::new(0, NemoChonkKvFormat::Fp8, 64, 2048).is_err());
+        assert!(NemoChonkMqaDescriptor::new(16, NemoChonkKvFormat::Fp8, 0, 2048).is_err());
+        assert!(matches!(
+            NemoChonkMqaDescriptor::new(16, NemoChonkKvFormat::Fp8, usize::MAX, 2048),
+            Err(NemoChonkError::Overflow(_))
+        ));
+
+        let rdesc = NemoChonkRouterDescriptor::from_geometry(NemoChonkGeometry::NANO);
+        assert_eq!(rdesc.bias_space(), NemoChonkRouterBiasSpace::Score);
+        assert_eq!(rdesc.latent_dim(), 768);
+        assert_eq!(rdesc.hidden(), 3072);
+        assert!(NemoChonkRouterDescriptor::new(NemoChonkRouterBiasSpace::Score, 0, 3072).is_err());
+        assert!(NemoChonkRouterDescriptor::new(NemoChonkRouterBiasSpace::Score, 700, 3072).is_err());
+        assert!(NemoChonkRouterDescriptor::new(NemoChonkRouterBiasSpace::Score, 768, 0).is_err());
+
+        let act = NemoChonkClampedRelu2Descriptor::new(4096).unwrap();
+        assert_eq!(act.width(), 4096);
+        assert!(NemoChonkClampedRelu2Descriptor::new(0).is_err());
+
         assert_eq!(NemoChonkGeometry::NANO.hidden(), 3072);
         assert_eq!(NemoChonkGeometry::NANO.gdp_heads(), 24);
         assert_eq!(NemoChonkGeometry::NANO.gdp_conv_width(), 16_896);
@@ -5938,8 +6190,87 @@ mod tests {
         assert!(sparse_mqa_scratch_bytes(129, 64, NemoChonkMqaMode::Decode, None).is_err());
         assert!(sparse_mqa_scratch_bytes(16, 64, NemoChonkMqaMode::Decode, Some(65_536)).is_err());
         assert!(dense_mxfp8_record_bytes(64, 100).is_err());
+        assert!(matches!(
+            dense_mxfp8_record_bytes(usize::MAX, 3072),
+            Err(NemoChonkError::Overflow(_))
+        ));
         assert!(expert_input_quant_row_bytes(100).is_err());
+        assert!(matches!(
+            expert_input_quant_row_bytes(usize::MAX - 127),
+            Err(NemoChonkError::Overflow(_))
+        ));
         assert!(expert_input_quant_grid_x(768, 0, 188).is_err());
+        assert!(matches!(
+            expert_input_quant_grid_x(768, usize::MAX, 188),
+            Err(NemoChonkError::Overflow(_))
+        ));
+        assert!(matches!(
+            expert_input_quant_grid_x(768, 64, usize::MAX),
+            Err(NemoChonkError::Overflow(_))
+        ));
+        assert!(checked_align_up(1, 0).is_err());
+        assert!(matches!(
+            checked_align_up(usize::MAX, SCRATCH_ALIGN_BYTES),
+            Err(NemoChonkError::Overflow(_))
+        ));
+
+        // Checked KV page_bytes & indexer weights_scale helpers (zero panic/wrap on usize::MAX).
+        assert_eq!(NemoChonkKvFormat::Bf16.page_bytes(64).unwrap(), 65_536);
+        assert_eq!(NemoChonkKvFormat::Fp8.page_bytes(64).unwrap(), 33_792);
+        assert!(matches!(
+            NemoChonkKvFormat::Bf16.page_bytes(0),
+            Err(NemoChonkError::Invalid(_))
+        ));
+        assert!(matches!(
+            NemoChonkKvFormat::Fp8.page_bytes(0),
+            Err(NemoChonkError::Invalid(_))
+        ));
+        for fmt in NemoChonkKvFormat::ALL {
+            assert!(matches!(
+                fmt.page_bytes(usize::MAX),
+                Err(NemoChonkError::Overflow(_))
+            ));
+            let boundary = usize::MAX / fmt.row_bytes() + 1;
+            assert!(matches!(
+                fmt.page_bytes(boundary),
+                Err(NemoChonkError::Overflow(_))
+            ));
+            assert!(NemoChonkMqaDescriptor::kv_write_program_name(
+                fmt,
+                0,
+                NemoChonkSlotDtype::Int32,
+                false,
+            )
+            .is_err());
+            assert!(matches!(
+                NemoChonkMqaDescriptor::kv_write_program_name(
+                    fmt,
+                    usize::MAX,
+                    NemoChonkSlotDtype::Int64,
+                    true,
+                ),
+                Err(NemoChonkError::Overflow(_))
+            ));
+        }
+        assert!(
+            (NemoChonkIndexQQuant::default_weights_scale(4).unwrap() - (512.0_f64.powf(-0.5) as f32))
+                .abs()
+                < 1e-7
+        );
+        assert!(
+            (NemoChonkIndexQQuant::default_weights_scale(8).unwrap()
+                - (1024.0_f64.powf(-0.5) as f32))
+                .abs()
+                < 1e-7
+        );
+        assert!(matches!(
+            NemoChonkIndexQQuant::default_weights_scale(0),
+            Err(NemoChonkError::Invalid(_))
+        ));
+        assert!(matches!(
+            NemoChonkIndexQQuant::default_weights_scale(usize::MAX),
+            Err(NemoChonkError::Overflow(_))
+        ));
 
         // Scalar & pointer guards
         for bad_eps in [0.0f32, -1e-5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -6162,13 +6493,31 @@ mod tests {
         mismatched_commit.replay_rows = 64;
         assert!(validate_gdp_commit_pairing(core_layout, mismatched_commit).is_err());
 
-        // 2. Wide Residual write_read_norm (extra + dual + mxfp8 + live)
+        // 2. Wide Residual write_read_norm (extra + dual + mxfp8 + exact/live twin parity)
         let wr = NemoChonkWideResidualDescriptor::from_geometry(NemoChonkGeometry::NANO);
+        let wr_exact_spec = make_spec(
+            wr.write_read_norm_program_name(true, true, true, false).unwrap(),
+            NemoChonkWideResidualWriteReadNorm::expected_pointers(true, true, true, false),
+            b"ifff",
+            4096,
+            None,
+            json!({
+                "streams": 3,
+                "hidden": 3072,
+                "has_extra_update": true,
+                "dual_read": true,
+                "store_normed": true,
+                "quantize": true,
+                "store_scale_rows": true,
+                "store_scale_mma": true,
+                "logit_dtype": "bfloat16",
+            }),
+        );
         let wr_spec = make_spec(
             wr.write_read_norm_program_name(true, true, true, true).unwrap(),
             NemoChonkWideResidualWriteReadNorm::expected_pointers(true, true, true, true),
             b"ifff",
-            128,
+            4096,
             None,
             json!({
                 "streams": 3,
@@ -6183,8 +6532,18 @@ mod tests {
                 "live_rows": true,
             }),
         );
+        NemoChonkWideResidualWriteReadNorm::validate_spec(
+            &wr_exact_spec,
+            wr,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
         NemoChonkWideResidualWriteReadNorm::validate_spec(&wr_spec, wr, true, true, true, true)
             .unwrap();
+        crate::validate_live_twin(&wr_exact_spec, &wr_spec, &[]).unwrap();
         let mut bad_wr = wr_spec.clone();
         bad_wr.scalar_kinds = b"iff".to_vec();
         assert!(
@@ -6302,6 +6661,25 @@ mod tests {
         .is_err());
 
         // 5. BF16 projection with N=4 (Nano weights_proj) and F32 lm_head N=262144
+        let wproj_exact_spec = make_spec(
+            NemoChonkProjectionDescriptor::bf16_program_name(
+                3072,
+                4,
+                NemoChonkProjectionOutput::Bf16,
+                false,
+            )
+            .unwrap(),
+            NemoChonkBf16Projection::expected_pointers(false),
+            b"i",
+            4096,
+            None,
+            json!({
+                "width": 3072,
+                "outputs": 4,
+                "output_dtype": "torch.bfloat16",
+                "reduction": "ordered_k16",
+            }),
+        );
         let wproj_spec = make_spec(
             NemoChonkProjectionDescriptor::bf16_program_name(
                 3072,
@@ -6312,7 +6690,7 @@ mod tests {
             .unwrap(),
             NemoChonkBf16Projection::expected_pointers(true),
             b"i",
-            128,
+            4096,
             None,
             json!({
                 "width": 3072,
@@ -6323,6 +6701,14 @@ mod tests {
             }),
         );
         NemoChonkBf16Projection::validate_spec(
+            &wproj_exact_spec,
+            3072,
+            4,
+            NemoChonkProjectionOutput::Bf16,
+            false,
+        )
+        .unwrap();
+        NemoChonkBf16Projection::validate_spec(
             &wproj_spec,
             3072,
             4,
@@ -6330,6 +6716,7 @@ mod tests {
             true,
         )
         .unwrap();
+        crate::validate_live_twin(&wproj_exact_spec, &wproj_spec, &[]).unwrap();
 
         let lm_spec = make_spec(
             NemoChonkProjectionDescriptor::bf16_program_name(
@@ -6361,6 +6748,20 @@ mod tests {
 
         // 6. Router, RMSNorm, ExpertInputQuant, ClampedRelu2, MXFP8, F32NarrowPack
         let rdesc = NemoChonkRouterDescriptor::from_geometry(NemoChonkGeometry::FLASH);
+        let r_exact_spec = make_spec(
+            rdesc.router_program_name(false),
+            NemoChonkRouter::expected_pointers(false),
+            b"i",
+            4096,
+            None,
+            json!({
+                "experts": 512,
+                "topk": 10,
+                "routed_scale": 3.16,
+                "bias_space": "logit",
+                "max_rows": 4096,
+            }),
+        );
         let r_spec = make_spec(
             rdesc.router_program_name(true),
             NemoChonkRouter::expected_pointers(true),
@@ -6372,10 +6773,13 @@ mod tests {
                 "topk": 10,
                 "routed_scale": 3.16,
                 "bias_space": "logit",
+                "max_rows": 128,
                 "live_rows": true,
             }),
         );
+        NemoChonkRouter::validate_spec(&r_exact_spec, rdesc, false).unwrap();
         NemoChonkRouter::validate_spec(&r_spec, rdesc, true).unwrap();
+        crate::validate_live_twin(&r_exact_spec, &r_spec, &["max_rows"]).unwrap();
 
         let quant_spec = make_spec(
             rdesc.expert_input_quant_program_name(false).unwrap(),
@@ -6397,7 +6801,7 @@ mod tests {
             act_desc.program_name(true),
             NemoChonkClampedRelu2::expected_pointers(true),
             b"i",
-            128,
+            4096,
             None,
             json!({
                 "width": 12288,
