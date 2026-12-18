@@ -1483,3 +1483,83 @@ def test_mtp_fp8_kv_cache_default_and_override():
         assert cos > 0.999
 
 
+
+
+# ---------------------------------------------------------------------------
+# Split points for a layer-by-layer causal pass (MCQ #983)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("fp8_indexer", [True, False])
+def test_sparse_mqa_prefill_in_query_blocks_matches_one_call(fp8_indexer: bool):
+    """Chunked prefill: query blocks of any size, threading `SparseMQAState`, give the one-call bits."""
+    from dataclasses import replace
+
+    torch.manual_seed(983)
+    cfg = NemoChonkConfig.from_dict(_tiny_params(variant="flash", pattern="*E", sharing="full,off"))
+    dsa = replace(cfg.dsa, fp8_indexer=fp8_indexer)
+    attention = SparseMQAAttention(cfg.dim, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, dsa, has_indexer=True)
+    with torch.no_grad():
+        for name, p in attention.named_parameters():
+            p.copy_(1.0 + 0.05 * torch.randn_like(p) if "norm" in name and "bias" not in name
+                    else 0.08 * torch.randn_like(p))
+        x = (torch.randn(45, cfg.dim) * 0.5).to(torch.bfloat16)
+        whole, whole_state, whole_topk = attention(x)
+        assert (whole_topk[-1] >= 0).sum() == cfg.dsa.topk < x.shape[0]
+        for block in (1, 7, 16, 32):
+            outputs, topks, state = [], [], None
+            for start in range(0, x.shape[0], block):
+                out, state, topk = attention(x[start:start + block], state=state)
+                outputs.append(out)
+                topks.append(topk)
+            assert torch.equal(torch.cat(topks), whole_topk), block
+            assert torch.equal(torch.cat(outputs), whole), block
+            for key in ("kv_fp8", "idx_k_fp8", "idx_k_scale", "idx_k_bf16"):
+                ours, theirs = getattr(state, key), getattr(whole_state, key)
+                assert (ours is None and theirs is None) or torch.equal(ours, theirs), (block, key)
+
+
+@pytest.mark.parametrize("variant", ["nano", "flash"])
+def test_routed_branch_pieces_compose_forward_routed_in_any_row_split(variant: str):
+    """`route`, `latent_input`, `expert_forward` on any split of an expert's rows, and `finish_routed`
+    give `forward_routed`'s bits; `forward_mixer` + `forward_ffn` give the block's."""
+    from families.nemochonk import NemoChonkDecoderLayer, sigmoid_bias_keys
+
+    cfg = NemoChonkConfig.from_dict(_tiny_params(variant=variant))
+    model = NemoChonkForConditionalGeneration(cfg, include_mtp=True, include_vision=False)
+    _init_random_model(model, seed=983)
+    block = next(layer for layer in model.language_model.model.layers if isinstance(layer.mlp, LatentShortcutMoE))
+    assert isinstance(block, NemoChonkDecoderLayer)
+    moe = block.mlp
+    torch.manual_seed(3)
+    with torch.no_grad():
+        streams = (torch.randn(29, cfg.dim * cfg.wide_residual.num_residuals) * 0.5).to(torch.bfloat16)
+        routed_in = block.shortcut_input(streams)
+        for mode in ("mxfp8", "bf16"):
+            logits, key, weights, ids = moe.route(routed_in)
+            scores, expected_key = sigmoid_bias_keys(logits, moe.router_biases, cfg.moe.router_bias_space)
+            assert torch.equal(key, expected_key) and logits.dtype == torch.float32
+            assert torch.equal(ids, key.topk(cfg.moe.num_experts_per_tok, dim=-1).indices.to(ids.dtype))
+            latent_in, latent_eff = moe.latent_input(routed_in, routed_act_quant=mode)
+            combined = torch.zeros((routed_in.shape[0], cfg.moe.expert_latent_dim), dtype=torch.float32)
+            for eid in sorted(set(ids.flatten().tolist())):
+                rows, slots = torch.where(ids == eid)
+                w1, w2 = moe._expert_w1_w2(eid)
+                # Rows in chunks of 2, as a calibration pass streams them.
+                y = torch.cat([moe.expert_forward(latent_eff[part], w1, w2, dtype=latent_in.dtype, routed_act_quant=mode)
+                               for part in rows.split(2)])
+                h = moe.expert_activation(latent_eff[rows], w1, dtype=latent_in.dtype, routed_act_quant=mode)
+                assert torch.equal(y, moe.expert_output(h, w2, dtype=latent_in.dtype))
+                combined.index_add_(0, rows, y.float() * weights[rows, slots].unsqueeze(-1))
+            routed = moe.finish_routed(combined, dtype=latent_in.dtype)
+            assert torch.equal(routed, moe.forward_routed(routed_in, routed_act_quant=mode)), mode
+
+            whole, _ = block(streams, routed_act_quant=mode)
+            after, _ = block.forward_mixer(streams)
+            assert torch.equal(block.forward_ffn(after, block.ffn_input(after), routed), whole), mode
+
+        mtp_layer = model.mtp.layers[0]
+        hidden = (torch.randn(11, cfg.dim) * 0.5).to(torch.bfloat16)
+        ffn_out, residual, _ = mtp_layer(hidden)
+        mixed, mtp_routed_in, _ = mtp_layer.forward_mixer(hidden)
+        assert torch.equal(mixed, residual)
+        assert torch.equal(mtp_layer.forward_ffn(mixed, mtp_layer.mlp.forward_routed(mtp_routed_in)), ffn_out)
