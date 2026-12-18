@@ -238,8 +238,8 @@ def _make_rust_env(tmp_path, *, channel='1.98.1', installed=(), default_ver='1.9
 
 
 def test_resolve_rust_toolchain_selects_installed_pinned_channel_over_older_default(tmp_path, monkeypatch):
-    """When rustup is installed with older default (1.95.0) plus pinned 1.98.1, set RUSTUP_TOOLCHAIN=1.98.1
-    and ensure resolved_child_tools puts the 1.98.1 toolchain bin first on PATH."""
+    """When rustup is installed with older default (1.95.0) plus pinned 1.98.1, set RUSTUP_TOOLCHAIN=1.98.1,
+    return matching provenance, and ensure resolved_child_tools puts the 1.98.1 toolchain bin first on PATH."""
     monkeypatch.setattr(gate, 'RUSTUP_HOME', tmp_path / 'no-opt-rustup')
     monkeypatch.setattr(gate, 'HOMEBREW_BIN', tmp_path / 'no-homebrew')
     source, home, env = _make_rust_env(
@@ -249,9 +249,14 @@ def test_resolve_rust_toolchain_selects_installed_pinned_channel_over_older_defa
         default_ver='1.95.0',
         with_rustup=True,
     )
-    resolved_env, note = gate.resolve_rust_toolchain(source, env)
+    resolved_env, note, provenance = gate.resolve_rust_toolchain(source, env)
     assert resolved_env['RUSTUP_TOOLCHAIN'] == '1.98.1'
     assert 'RUSTUP_TOOLCHAIN=1.98.1' in (note or '')
+    assert provenance == {
+        'pinned_rustc': '1.98.1',
+        'used_rustc': '1.98.1 (deadbeef)',
+        'matches_pin': True,
+    }
     path, receipt = gate.resolved_child_tools(resolved_env)
     expected_bin = home / '.rustup/toolchains/1.98.1-x86_64-unknown-linux-gnu/bin'
     assert receipt['toolchain_bin'] == str(expected_bin)
@@ -261,26 +266,41 @@ def test_resolve_rust_toolchain_selects_installed_pinned_channel_over_older_defa
     assert 'rustc 1.98.1' in out.stdout
 
 
-def test_resolve_rust_toolchain_allows_homebrew_without_rustup(tmp_path, monkeypatch):
-    """Hosts without rustup (e.g. Homebrew rustc 1.100.1 on raptor) succeed without setting RUSTUP_TOOLCHAIN."""
-    monkeypatch.setattr(gate, 'RUSTUP_HOME', tmp_path / 'no-opt-rustup')
-    monkeypatch.setattr(gate, 'HOMEBREW_BIN', tmp_path / 'no-homebrew')
-    source, _, env = _make_rust_env(tmp_path, channel='1.98.1', with_rustup=False, homebrew_ver='1.100.1')
-    resolved_env, note = gate.resolve_rust_toolchain(source, env)
-    assert 'RUSTUP_TOOLCHAIN' not in resolved_env
-    assert note is None
-    path, receipt = gate.resolved_child_tools(resolved_env)
-    assert receipt['toolchain_bin'] is None
-    out = subprocess.run(['rustc', '--version'], env={'HOME': env['HOME'], 'PATH': path},
-                         text=True, capture_output=True, check=True)
-    assert 'rustc 1.100.1' in out.stdout
-
-
-def test_resolve_rust_toolchain_preserves_explicit_caller_override(tmp_path, monkeypatch):
-    """Explicit caller RUSTUP_TOOLCHAIN is never overwritten by rust/rust-toolchain.toml."""
-    monkeypatch.setattr(gate, 'RUSTUP_HOME', tmp_path / 'no-opt-rustup')
-    monkeypatch.setattr(gate, 'HOMEBREW_BIN', tmp_path / 'no-homebrew')
+def test_resolve_rust_toolchain_selects_from_opt_rustup(tmp_path, monkeypatch):
+    """When ~/.rustup is absent and /opt/rustup carries the pinned channel, select both RUSTUP_TOOLCHAIN and RUSTUP_HOME."""
     source, home, env = _make_rust_env(
+        tmp_path,
+        channel='1.98.1',
+        installed=['1.98.1-x86_64-unknown-linux-gnu'],
+        default_ver='1.98.1',
+        with_rustup=True,
+    )
+    opt_rustup = tmp_path / 'opt-rustup'
+    (home / '.rustup').rename(opt_rustup)
+    # Rewire fake rustup/proxies to use opt_rustup toolchains.
+    old_tc = str(home / '.rustup/toolchains')
+    new_tc = str(opt_rustup / 'toolchains')
+    for tool in ('rustup', 'cargo', 'rustc'):
+        p = home / '.cargo/bin' / tool
+        p.write_text(p.read_text().replace(old_tc, new_tc))
+    monkeypatch.setattr(gate, 'RUSTUP_HOME', opt_rustup)
+    monkeypatch.setattr(gate, 'HOMEBREW_BIN', tmp_path / 'no-homebrew')
+    resolved_env, note, provenance = gate.resolve_rust_toolchain(source, env)
+    assert resolved_env['RUSTUP_TOOLCHAIN'] == '1.98.1'
+    assert resolved_env['RUSTUP_HOME'] == str(opt_rustup)
+    assert provenance == {
+        'pinned_rustc': '1.98.1',
+        'used_rustc': '1.98.1 (deadbeef)',
+        'matches_pin': True,
+    }
+
+
+@pytest.mark.parametrize('override', ['stable', '1.99.0', '1.95.0', '1.98.1-beta.1'])
+def test_resolve_rust_toolchain_fails_closed_on_mismatched_override(tmp_path, monkeypatch, override):
+    """Inherited RUSTUP_TOOLCHAIN that does not match rust/rust-toolchain.toml always fails closed."""
+    monkeypatch.setattr(gate, 'RUSTUP_HOME', tmp_path / 'no-opt-rustup')
+    monkeypatch.setattr(gate, 'HOMEBREW_BIN', tmp_path / 'no-homebrew')
+    source, _, env = _make_rust_env(
         tmp_path,
         channel='1.98.1',
         installed=['stable-x86_64-unknown-linux-gnu', '1.98.1-x86_64-unknown-linux-gnu',
@@ -288,23 +308,61 @@ def test_resolve_rust_toolchain_preserves_explicit_caller_override(tmp_path, mon
         default_ver='1.95.0',
         with_rustup=True,
     )
-    env['RUSTUP_TOOLCHAIN'] = '1.99.0'
-    resolved_env, note = gate.resolve_rust_toolchain(source, env)
-    assert resolved_env['RUSTUP_TOOLCHAIN'] == '1.99.0'
-    assert 'preserving explicit' in (note or '')
-    _, receipt = gate.resolved_child_tools(resolved_env)
-    assert receipt['toolchain_bin'] == str(home / '.rustup/toolchains/1.99.0-x86_64-unknown-linux-gnu/bin')
+    env['RUSTUP_TOOLCHAIN'] = override
+    with pytest.raises(SystemExit) as refused:
+        gate.resolve_rust_toolchain(source, env)
+    msg = str(refused.value)
+    assert 'rust-toolchain-mismatch' in msg
+    assert '1.98.1' in msg
+    assert 'value withheld' in msg
+    if override != '1.98.1':
+        assert override not in msg
 
 
-def test_resolve_rust_toolchain_fails_fast_when_pinned_missing_and_active_older(tmp_path, monkeypatch):
-    """When rustup is installed, pinned channel is missing, and active rustc is older, fail fast with action."""
+@pytest.mark.parametrize('override', ['1.98.1', '1.98.1-x86_64-unknown-linux-gnu'])
+def test_resolve_rust_toolchain_accepts_matching_override_only_when_installed(tmp_path, monkeypatch, override):
+    """Matching inherited RUSTUP_TOOLCHAIN succeeds if installed in rustup and fails closed if missing."""
+    monkeypatch.setattr(gate, 'RUSTUP_HOME', tmp_path / 'no-opt-rustup')
+    monkeypatch.setattr(gate, 'HOMEBREW_BIN', tmp_path / 'no-homebrew')
+    source, _, env = _make_rust_env(
+        tmp_path / 'present',
+        channel='1.98.1',
+        installed=['stable-x86_64-unknown-linux-gnu', '1.98.1-x86_64-unknown-linux-gnu'],
+        default_ver='1.95.0',
+        with_rustup=True,
+    )
+    env['RUSTUP_TOOLCHAIN'] = override
+    resolved_env, _, provenance = gate.resolve_rust_toolchain(source, env)
+    assert resolved_env['RUSTUP_TOOLCHAIN'] == override
+    assert provenance == {
+        'pinned_rustc': '1.98.1',
+        'used_rustc': '1.98.1 (deadbeef)',
+        'matches_pin': True,
+    }
+
+    missing_src, _, missing_env = _make_rust_env(
+        tmp_path / 'missing',
+        channel='1.98.1',
+        installed=['stable-x86_64-unknown-linux-gnu'],
+        default_ver='1.100.1',
+        with_rustup=True,
+    )
+    missing_env['RUSTUP_TOOLCHAIN'] = override
+    with pytest.raises(SystemExit, match='rust-toolchain-missing'):
+        gate.resolve_rust_toolchain(missing_src, missing_env)
+
+
+@pytest.mark.parametrize('default_ver', ['1.95.0', '1.99.0', '1.100.1'])
+def test_resolve_rust_toolchain_fails_closed_when_rustup_missing_pin_regardless_of_active_version(
+        tmp_path, monkeypatch, default_ver):
+    """When rustup is installed and the pinned channel is missing, fail closed even if active rustc is newer."""
     monkeypatch.setattr(gate, 'RUSTUP_HOME', tmp_path / 'no-opt-rustup')
     monkeypatch.setattr(gate, 'HOMEBREW_BIN', tmp_path / 'no-homebrew')
     source, _, env = _make_rust_env(
         tmp_path,
         channel='1.98.1',
         installed=['stable-x86_64-unknown-linux-gnu'],
-        default_ver='1.95.0',
+        default_ver=default_ver,
         with_rustup=True,
     )
     with pytest.raises(SystemExit) as refused:
@@ -312,35 +370,84 @@ def test_resolve_rust_toolchain_fails_fast_when_pinned_missing_and_active_older(
     msg = str(refused.value)
     assert 'rust-toolchain-missing' in msg
     assert '1.98.1' in msg
-    assert '1.95.0' in msg
+    assert default_ver in msg
     assert 'rustup toolchain install 1.98.1' in msg
 
 
-def test_resolve_rust_toolchain_allows_missing_pin_when_active_rustc_is_newer(tmp_path, monkeypatch):
-    """When rustup is installed without the exact pin, active rustc >= pinned channel still proceeds cleanly."""
+def test_resolve_rust_toolchain_no_rustup_fails_closed_when_older_or_unreadable(tmp_path, monkeypatch):
+    """On hosts without rustup, active rustc < pinned channel (or unreadable) fails closed."""
     monkeypatch.setattr(gate, 'RUSTUP_HOME', tmp_path / 'no-opt-rustup')
     monkeypatch.setattr(gate, 'HOMEBREW_BIN', tmp_path / 'no-homebrew')
-    source, _, env = _make_rust_env(
-        tmp_path,
-        channel='1.98.1',
-        installed=['stable-x86_64-unknown-linux-gnu'],
-        default_ver='1.100.1',
-        with_rustup=True,
+    source, _, env = _make_rust_env(tmp_path / 'older', channel='1.98.1', with_rustup=False, homebrew_ver='1.95.0')
+    with pytest.raises(SystemExit) as refused:
+        gate.resolve_rust_toolchain(source, env)
+    msg = str(refused.value)
+    assert 'rust-toolchain-too-old' in msg
+    assert '1.95.0' in msg and '1.98.1' in msg
+
+    unreadable_src, _, unreadable_env = _make_rust_env(
+        tmp_path / 'unreadable', channel='1.98.1', with_rustup=False, homebrew_ver='1.100.1'
     )
-    resolved_env, note = gate.resolve_rust_toolchain(source, env)
+    rustc_path = Path(unreadable_env['PATH']) / 'rustc'
+    rustc_path.write_text('#!/bin/sh\necho "broken output"\n')
+    with pytest.raises(SystemExit, match='rust-toolchain-unreadable'):
+        gate.resolve_rust_toolchain(unreadable_src, unreadable_env)
+
+
+@pytest.mark.parametrize('homebrew_ver, expected_match', [
+    ('1.100.1', False),
+    ('1.98.1', True),
+])
+def test_resolve_rust_toolchain_no_rustup_allows_ge_pin_and_records_receipt_provenance(
+        tmp_path, monkeypatch, homebrew_ver, expected_match):
+    """Hosts without rustup (e.g. Homebrew rustc 1.100.1 on raptor) allow >= pin with a visible log note
+    and record pinned_rustc, used_rustc, and matches_pin in the published receipt."""
+    monkeypatch.setattr(gate, 'RUSTUP_HOME', tmp_path / 'no-opt-rustup')
+    monkeypatch.setattr(gate, 'HOMEBREW_BIN', tmp_path / 'no-homebrew')
+    source, _, env = _make_rust_env(tmp_path, channel='1.98.1', with_rustup=False, homebrew_ver=homebrew_ver)
+    resolved_env, note, provenance = gate.resolve_rust_toolchain(source, env)
     assert 'RUSTUP_TOOLCHAIN' not in resolved_env
-    assert '1.100.1' in (note or '') and '>= 1.98.1' in (note or '')
+    assert note and homebrew_ver in note and '1.98.1' in note
+    if not expected_match:
+        assert 'warning:' in note and 'matches_pin=false' in note
+    assert provenance == {
+        'pinned_rustc': '1.98.1',
+        'used_rustc': f'{homebrew_ver} (20ddd0171)',
+        'matches_pin': expected_match,
+    }
+    path, receipt = gate.resolved_child_tools(resolved_env)
+    assert receipt['toolchain_bin'] is None
+    out = subprocess.run(['rustc', '--version'], env={'HOME': env['HOME'], 'PATH': path},
+                         text=True, capture_output=True, check=True)
+    assert f'rustc {homebrew_ver}' in out.stdout
+
+    # Verify publishable() and render() carry the exact provenance into cpu-gate.json and cpu-gate.md.
+    record = dict(
+        task='tc-prov', verdict='pass', status='pass', head='a' * 40, dirty=False,
+        source=str(ROOT), rust_toolchain=provenance, suites=[],
+    )
+    verdict, md = gate.publish(record, tmp_path)
+    assert verdict == 'pass'
+    published = json.loads((tmp_path / 'cpu-gate.json').read_text())
+    assert published['rust_toolchain'] == {
+        'pinned_rustc': '1.98.1',
+        'used_rustc': f'{homebrew_ver} (20ddd0171)',
+        'matches_pin': expected_match,
+    }
+    assert f'used {homebrew_ver} (20ddd0171) (pinned 1.98.1,' in md
+    assert ('matches pin' if expected_match else 'differs from pin') in md
 
 
 def test_resolve_rust_toolchain_noop_when_toolchain_file_absent(tmp_path, monkeypatch):
     monkeypatch.setattr(gate, 'RUSTUP_HOME', tmp_path / 'no-opt-rustup')
     source, _, env = _make_rust_env(tmp_path, channel=None, with_rustup=True)
-    resolved_env, note = gate.resolve_rust_toolchain(source, env)
-    assert resolved_env == env and note is None
+    resolved_env, note, provenance = gate.resolve_rust_toolchain(source, env)
+    assert resolved_env == env and note is None and provenance is None
 
 
-def test_main_honors_rust_toolchain_before_resolving_tools_and_fails_fast_when_missing(tmp_path, monkeypatch):
-    """main() pins RUSTUP_TOOLCHAIN before resolved_child_tools() and refuses missing pins before builds/."""
+def test_main_honors_rust_toolchain_before_resolving_tools_and_records_receipt(tmp_path, monkeypatch):
+    """main() pins RUSTUP_TOOLCHAIN before resolved_child_tools(), fails fast on missing/mismatched pins
+    before builds/, and records rust_toolchain provenance on args (and into published receipts)."""
     monkeypatch.setattr(gate, 'BUILDS', tmp_path / 'builds')
     monkeypatch.setattr(gate, 'RUSTUP_HOME', tmp_path / 'no-opt-rustup')
     monkeypatch.setattr(gate, 'HOMEBREW_BIN', tmp_path / 'no-homebrew')
@@ -348,12 +455,12 @@ def test_main_honors_rust_toolchain_before_resolving_tools_and_fails_fast_when_m
     monkeypatch.delenv('RUSTUP_HOME', raising=False)
     monkeypatch.delenv('CARGO_HOME', raising=False)
 
-    # 1. Missing pinned channel with older default rustc fails fast before touching builds/.
+    # 1. Missing pinned channel fails fast even when rustup's default rustc is newer, before touching builds/.
     bad_source, _, bad_env = _make_rust_env(
         tmp_path / 'missing-pin',
         channel='1.98.1',
         installed=['stable-x86_64-unknown-linux-gnu'],
-        default_ver='1.95.0',
+        default_ver='1.100.1',
         with_rustup=True,
     )
     monkeypatch.setenv('HOME', bad_env['HOME'])
@@ -365,7 +472,7 @@ def test_main_honors_rust_toolchain_before_resolving_tools_and_fails_fast_when_m
     assert 'rustup toolchain install 1.98.1' in str(refused.value)
     assert not (tmp_path / 'builds/tc-fail').exists()
 
-    # 2. Installed pinned channel sets RUSTUP_TOOLCHAIN before resolved_child_tools() resolves tools.
+    # 2. Mismatched inherited RUSTUP_TOOLCHAIN fails closed before builds/.
     ok_source, ok_home, ok_env = _make_rust_env(
         tmp_path / 'ok-pin',
         channel='1.98.1',
@@ -375,12 +482,20 @@ def test_main_honors_rust_toolchain_before_resolving_tools_and_fails_fast_when_m
     )
     monkeypatch.setenv('HOME', ok_env['HOME'])
     monkeypatch.setenv('PATH', ok_env['PATH'])
+    monkeypatch.setenv('RUSTUP_TOOLCHAIN', 'stable')
+    monkeypatch.setattr(sys, 'argv', ['cpu-gate', '--task', 'tc-mismatch', '--source', str(ok_source), '--cargo', 'x'])
+    with pytest.raises(SystemExit, match='rust-toolchain-mismatch'):
+        gate.main()
+    assert not (tmp_path / 'builds/tc-mismatch').exists()
+
+    # 3. Installed pinned channel sets RUSTUP_TOOLCHAIN before resolved_child_tools() and records matches_pin=True.
     monkeypatch.delenv('RUSTUP_TOOLCHAIN', raising=False)
     seen = {}
 
     def stop_at_run_gate(args, root):
         seen['toolchain'] = os.environ.get('RUSTUP_TOOLCHAIN')
         seen['resolved'] = args.resolved_tools
+        seen['rust_toolchain'] = args.rust_toolchain
         return 0
 
     monkeypatch.setattr(gate, 'assert_build_filesystem', lambda path: None)
@@ -389,6 +504,31 @@ def test_main_honors_rust_toolchain_before_resolving_tools_and_fails_fast_when_m
     assert gate.main() == 0
     assert seen['toolchain'] == '1.98.1'
     assert seen['resolved']['toolchain_bin'] == str(ok_home / '.rustup/toolchains/1.98.1-x86_64-unknown-linux-gnu/bin')
+    assert seen['rust_toolchain'] == {
+        'pinned_rustc': '1.98.1',
+        'used_rustc': '1.98.1 (deadbeef)',
+        'matches_pin': True,
+    }
+
+    # 4. Host without rustup (Homebrew 1.100.1 >= 1.98.1) succeeds and records matches_pin=False on args.
+    brew_source, _, brew_env = _make_rust_env(
+        tmp_path / 'brew-host',
+        channel='1.98.1',
+        with_rustup=False,
+        homebrew_ver='1.100.1',
+    )
+    monkeypatch.setenv('HOME', brew_env['HOME'])
+    monkeypatch.setenv('PATH', brew_env['PATH'])
+    monkeypatch.delenv('RUSTUP_TOOLCHAIN', raising=False)
+    seen.clear()
+    monkeypatch.setattr(sys, 'argv', ['cpu-gate', '--task', 'tc-brew', '--source', str(brew_source), '--cargo', 'x'])
+    assert gate.main() == 0
+    assert seen['toolchain'] is None
+    assert seen['rust_toolchain'] == {
+        'pinned_rustc': '1.98.1',
+        'used_rustc': '1.100.1 (20ddd0171)',
+        'matches_pin': False,
+    }
 
 
 def test_cargo_passes_only_with_parsed_tests_and_no_failures(tmp_path, monkeypatch):
@@ -3784,7 +3924,8 @@ def test_mcq_reports_independent_suite_and_cleans_own_container(tmp_path, monkey
         assert 'NVIDIA_VISIBLE_DEVICES=void' in cmd
         assert 'HOME=/gate-home' in cmd
         assert f'MCQ_QWEN4_MOE_OVERLAY={gate.MCQ_VENDOR_OVERLAY}' in cmd
-        assert f'PYTHONPATH={gate._mcq_pythonpath(sources, vendor_overlay=False)}' in cmd
+        assert 'HF_MODULES_CACHE=/tmp/hf-modules' in cmd
+        assert f'PYTHONPATH={gate._mcq_pythonpath(sources)}' in cmd
         assert image in cmd
         assert cmd[-3:] == [
             'quantization/tests/test_mcq_first.py',
@@ -3812,21 +3953,19 @@ def test_mcq_reports_independent_suite_and_cleans_own_container(tmp_path, monkey
             task='mcq', verdict='pass', head='a' * 40, dirty=False, suites=[result]))
 
 
-def test_mcq_wires_vendor_overlay_leg_and_honors_mcq_timeout(tmp_path, monkeypatch):
-    """Direct vendor-overlay modules (like test_mcq_mixed_run.py) run with the overlay first on PYTHONPATH
-    and third_party/transformers/src removed, while self-reexecing and fork modules keep the fork path."""
+def test_mcq_single_pass_wires_overlay_env_and_validates_mcq_timeout(tmp_path, monkeypatch):
+    """MCQ runs all quantization/tests/test_*.py modules in a single container pass with
+    MCQ_QWEN4_MOE_OVERLAY and HF_MODULES_CACHE set, honors positive --mcq-timeout, and rejects <= 0."""
     source = tmp_path / 'source'
     tests = source / 'quantization/tests'
     tests.mkdir(parents=True)
     (tests / 'test_mcq_fork.py').write_text('def test_fork(): pass\n')
     (tests / 'test_mcq_qwen4_moe.py').write_text(
-        'OVERLAY = "MCQ_QWEN4_MOE_OVERLAY"\nimport mcq_qwen4_moe_tiny\ndef test_qwen(): pass\n'
+        'OVERLAY = "MCQ_QWEN4_MOE_OVERLAY"\ndef test_qwen(): pass\n'
     )
     (tests / 'test_mcq_mixed_run.py').write_text(
-        'import mcq_qwen4_moe_tiny as tiny\nfrom transformers.models import qwen4_moe\ndef test_mixed(): pass\n'
+        'from transformers.models import qwen4_moe\ndef test_mixed(): pass\n'
     )
-    subprocess.run(['git', 'init', '-q', str(source)], check=True)
-    subprocess.run(['git', '-C', str(source), 'add', '.'], check=True)
     image, toolchain = 'sha256:' + 'c' * 64, 'd' * 16
     monkeypatch.setattr(gate, 'mcq_image', lambda *a: (image, toolchain))
     root = tmp_path / 'gate'
@@ -3835,16 +3974,8 @@ def test_mcq_wires_vendor_overlay_leg_and_honors_mcq_timeout(tmp_path, monkeypat
 
     def run(cmd, log, env, cwd, timeout, **kw):
         calls.append((cmd, timeout))
-        if '--collect-only' in cmd:
-            target = cmd[-1]
-            node = f'{target}::test_mixed' if 'mixed' in target else f'{target}::test_fork'
-            log.write_text(f'{node}\n\n1 test collected in 0.10s\n')
-            return 0, 0.1
-        if 'quantization/tests/test_mcq_mixed_run.py' in cmd:
-            log.write_text('4 passed, 1 skipped in 3.00s\n')
-            return 0, 3.0
-        log.write_text('10 passed, 2 skipped in 2.00s\n')
-        return 0, 2.0
+        log.write_text('14 passed, 3 skipped in 3.00s\n')
+        return 0, 3.0
 
     real_run = subprocess.run
     monkeypatch.setattr(gate, 'run_logged', run)
@@ -3855,49 +3986,63 @@ def test_mcq_wires_vendor_overlay_leg_and_honors_mcq_timeout(tmp_path, monkeypat
     result = gate.mcq(source, root, mcq_args, {})
     assert result['status'] == 'pass'
     assert (result['passed'], result['failed'], result['skipped']) == (14, 0, 3)
-    assert len(calls) == 2
-    assert all(timeout == 4200 for _, timeout in calls)
-    main_cmd, overlay_cmd = calls[0][0], calls[1][0]
-    assert main_cmd[-2:] == ['quantization/tests/test_mcq_fork.py', 'quantization/tests/test_mcq_qwen4_moe.py']
-    assert overlay_cmd[-1:] == ['quantization/tests/test_mcq_mixed_run.py']
-    main_pp = next(part.split('=', 1)[1] for part in main_cmd if part.startswith('PYTHONPATH='))
-    overlay_pp = next(part.split('=', 1)[1] for part in overlay_cmd if part.startswith('PYTHONPATH='))
-    assert gate.MCQ_VENDOR_OVERLAY not in main_pp.split(os.pathsep)
-    assert str(source / 'third_party/transformers/src') in main_pp.split(os.pathsep)
-    assert f'MCQ_QWEN4_MOE_OVERLAY={gate.MCQ_VENDOR_OVERLAY}' in main_cmd
-    assert overlay_pp.split(os.pathsep)[0] == gate.MCQ_VENDOR_OVERLAY
-    assert str(source / 'third_party/transformers/src') not in overlay_pp.split(os.pathsep)
-    assert len(result['logs']) == 2
-
-    # Failing tests in both legs independently recollect with distinct private log files and matching PYTHONPATH.
-    calls.clear()
-    root2 = tmp_path / 'gate-fail'
-    root2.mkdir()
-
-    def run_both_fail(cmd, log, env, cwd, timeout, **kw):
-        calls.append((cmd, timeout))
-        if '--collect-only' in cmd:
-            target = cmd[-1]
-            node = f'{target}::test_mixed' if 'mixed' in target else f'{target}::test_fork'
-            log.write_text(f'{node}\n\n1 test collected in 0.10s\n')
-            return 0, 0.1
-        if 'quantization/tests/test_mcq_mixed_run.py' in cmd:
-            log.write_text('FAILED quantization/tests/test_mcq_mixed_run.py::test_mixed\n1 failed, 1 passed in 1.00s\n')
-            return 1, 1.0
-        log.write_text('FAILED quantization/tests/test_mcq_fork.py::test_fork\n1 failed, 1 passed in 1.00s\n')
-        return 1, 1.0
-
-    monkeypatch.setattr(gate, 'run_logged', run_both_fail)
-    failed = gate.mcq(source, root2, mcq_args, {})
-    assert failed['status'] == 'failed' and failed['ids_certain'] is True
-    assert failed['failing'] == [
-        'quantization/tests/test_mcq_fork.py::test_fork',
-        'quantization/tests/test_mcq_mixed_run.py::test_mixed',
+    assert len(calls) == 1
+    cmd, timeout = calls[0]
+    assert timeout == 4200
+    assert cmd[-3:] == [
+        'quantization/tests/test_mcq_fork.py',
+        'quantization/tests/test_mcq_mixed_run.py',
+        'quantization/tests/test_mcq_qwen4_moe.py',
     ]
-    collect_cmds = [cmd for cmd, _ in calls if '--collect-only' in cmd]
-    assert len(collect_cmds) == 2
-    assert gate.MCQ_VENDOR_OVERLAY not in next(p for p in collect_cmds[0] if p.startswith('PYTHONPATH='))
-    assert gate.MCQ_VENDOR_OVERLAY in next(p for p in collect_cmds[1] if p.startswith('PYTHONPATH='))
+    pp = next(part.split('=', 1)[1] for part in cmd if part.startswith('PYTHONPATH='))
+    assert gate.MCQ_VENDOR_OVERLAY not in pp.split(os.pathsep)
+    assert str(source / 'third_party/transformers/src') in pp.split(os.pathsep)
+    assert f'MCQ_QWEN4_MOE_OVERLAY={gate.MCQ_VENDOR_OVERLAY}' in cmd
+    assert 'HF_MODULES_CACHE=/tmp/hf-modules' in cmd
+
+    # Zero or negative mcq_timeout must fail explicitly instead of silently falling back to scripts_timeout.
+    for bad in (0, -10):
+        with pytest.raises(ValueError, match='mcq_timeout must be positive'):
+            gate.mcq(source, root, SimpleNamespace(**vars(ARGS), mcq_timeout=bad), {})
+        monkeypatch.setattr(sys, 'argv', ['cpu-gate', '--task', 't', '--mcq', '--mcq-timeout', str(bad)])
+        with pytest.raises(SystemExit) as refused:
+            gate.main()
+        assert refused.value.code == 2
+
+
+def test_dev_image_overlay_and_sdist_reproducibility_contract():
+    """qwen4_moe.requirements.txt is tracked in dev-toolchain.py INPUTS, copied directly by Dockerfile.dev
+    with --require-hashes on amd64 (zero hand-copied overlay list), rsynced for arm64 builds, and
+    sdist installs pin --exclude-newer."""
+    spec = importlib.util.spec_from_file_location('dev_toolchain_test', ROOT / 'scripts/build/dev-toolchain.py')
+    dev_tc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dev_tc)
+    req_rel = 'quantization/mcq/adapters/qwen4_moe.requirements.txt'
+    assert req_rel in dev_tc.INPUTS
+    for entry in dev_tc.INPUTS:
+        assert (ROOT / entry).is_file(), f'missing dev-toolchain INPUT: {entry}'
+
+    dockerfile = (ROOT / 'docker/Dockerfile.dev').read_text(encoding='utf-8')
+    assert f'COPY {req_rel} /tmp/qwen4_moe.requirements.txt' in dockerfile
+    assert '--require-hashes' in dockerfile
+    assert '-r /tmp/qwen4_moe.requirements.txt' in dockerfile
+    assert 'rm -f /tmp/qwen4_moe.requirements.txt' in dockerfile
+    assert '--exclude-newer' in dockerfile
+
+    # Every pinned pkg==ver in qwen4_moe.requirements.txt must come from the file, never hand-copied in Dockerfile.dev.
+    req_text = (ROOT / req_rel).read_text(encoding='utf-8')
+    pins = []
+    for line in req_text.splitlines():
+        clean = line.split('#', 1)[0].strip()
+        if clean:
+            pins.append(clean.split()[0])
+    assert len(pins) >= 10
+    for pin in pins:
+        assert pin not in dockerfile, f'hand-copied overlay pin {pin!r} found in docker/Dockerfile.dev'
+
+    # Spark arm64 builds rsync build context explicitly; they must include qwen4_moe.requirements.txt.
+    build_sh = (ROOT / 'scripts/build/build-dev-images.sh').read_text(encoding='utf-8')
+    assert req_rel in build_sh
 
 
 def test_mcq_fails_closed_with_no_test_inventory_or_matching_image(tmp_path, monkeypatch):

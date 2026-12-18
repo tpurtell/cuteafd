@@ -16,7 +16,8 @@ BASE_DIGESTS = {
 
 INPUTS = ('docker/Dockerfile.dev', 'docker/entrypoint.sh',
           'scripts/build/install-dev-cache-tools.sh', 'scripts/build/install-nsys.sh',
-          'scripts/build/dev-toolchain.py')
+          'scripts/build/dev-toolchain.py',
+          'quantization/mcq/adapters/qwen4_moe.requirements.txt')
 
 
 def identity(source):

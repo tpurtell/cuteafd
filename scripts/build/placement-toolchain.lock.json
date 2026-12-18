@@ -46,11 +46,12 @@
   "source": {
     "arch": "amd64",
     "base": "nvcr.io/nvidia/pytorch:26.05-py3@sha256:ca73b4795f0d3ae27e9cd81b1b1f1b7fc6c0a129f7d51a359d2326e95af48a3d",
-    "dev_toolchain": "b8ef1907863b7419",
+    "dev_toolchain": "e924c1049d11a587",
     "inputs_sha256": {
-      "docker/Dockerfile.dev": "a750bbf417eb2c186e8f1a4055c945f0fd4b07a6993e55be8d22d80b56a0ca4c",
+      "docker/Dockerfile.dev": "cf7a423f3eda61a47b037d7fe581ba0c3ed75f1ccd2336dad8d263752bf9e63a",
       "docker/entrypoint.sh": "3fd18cc8f77d77cdda0c40e2c2a3bab6e99dfe625e58286e196244729f53bcef",
-      "scripts/build/dev-toolchain.py": "506b0c4e3ad4d10dc72151138e032c26f6f232908ff3f0f0feab825da7b2e0f2",
+      "quantization/mcq/adapters/qwen4_moe.requirements.txt": "8ad73c5908d509cd689b41bc5383f1568883eac12945e0ed57bf490317d0ff84",
+      "scripts/build/dev-toolchain.py": "f0f01f1c90c0fdabcb52cb4504bb7d8209224d8104ec9e500586cb87343e7bfb",
       "scripts/build/install-dev-cache-tools.sh": "0054723c263d7229704e961fd5deb92e30632f0c68ac1c2ae0b2ea8348ef2fc1",
       "scripts/build/install-nsys.sh": "582a51e20bab7b115600a8331107266325ad53b81711e21da76319e843a8d71b"
     }

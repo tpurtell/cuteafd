@@ -254,7 +254,7 @@ def test_orchestration_cannot_authorize_worker_closure():
 
 def test_reviewed_seed_compiler_lock():
     lock = identity.parse((ROOT / "scripts/build/placement-toolchain.lock.json").read_bytes())
-    assert toolchain.host_identity(ROOT, lock, "development") == "ea8fb14dc237dd68ed29bff4315ea240"
+    assert toolchain.host_identity(ROOT, lock, "development") == "24ea72f529e23899c11d096a8cf24a6e"
 
 
 def test_batch19_git_evidence_and_clean_contract_discovery(tmp_path, monkeypatch):

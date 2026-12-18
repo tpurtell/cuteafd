@@ -41,6 +41,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,id=cuteafd-pip-${TARGETARCH},shar
     --mount=type=cache,target=/root/.cache/uv,id=cuteafd-uv-${TARGETARCH},sharing=locked \
     python3 -m pip install "uv==0.12.23" && \
     uv pip install --system --break-system-packages \
+      --exclude-newer "2026-12-18T00:00:00Z" \
       "pytest==9.1.1" \
       "safetensors==0.8.0" \
       "huggingface-hub==1.33.0" \
@@ -66,22 +67,25 @@ RUN uv pip check
 
 # Isolated vendor Transformers 5.26.0 overlay for qwen4_moe MCQ CPU tests
 # (kept outside system site-packages so bare `import transformers` still fails
-# and system huggingface-hub stays pinned at 1.33.0). Matches
-# quantization/mcq/adapters/qwen4_moe.requirements.txt on amd64 and arm64.
+# and system huggingface-hub stays pinned at 1.33.0).
+# quantization/mcq/adapters/qwen4_moe.requirements.txt carries x86-64 wheel
+# hashes (enforced with --require-hashes on amd64); arm64 derives the exact
+# same pkg==ver pins from that file and installs their arm64 wheels.
+COPY quantization/mcq/adapters/qwen4_moe.requirements.txt /tmp/qwen4_moe.requirements.txt
 RUN --mount=type=cache,target=/root/.cache/uv,id=cuteafd-uv-${TARGETARCH},sharing=locked \
-    uv pip install --no-deps --no-compile --target /opt/cuteafd/qwen4-moe-overlay \
-      "transformers==5.26.0" \
-      "huggingface-hub==2.7.0" \
-      "click==8.5.1" \
-      "hf-xet==1.8.2" \
-      "httpx2==2.18.1" \
-      "httpcore2==2.18.1" \
-      "truststore==0.10.5" \
-      "idna==3.22" \
-      "kernels==0.19.1" \
-      "tomlkit==0.15.3" \
-      "tiktoken==0.14.0" \
-      "xgrammar==0.2.6"
+    set -eu && \
+    arch="${TARGETARCH:-$(uname -m)}" && \
+    if [ "$arch" = "amd64" ] || [ "$arch" = "x86_64" ]; then \
+      uv pip install --require-hashes --no-deps --no-compile \
+        --target /opt/cuteafd/qwen4-moe-overlay \
+        -r /tmp/qwen4_moe.requirements.txt; \
+    else \
+      python3 -c 'import pathlib, re; text = re.sub(r"\\\r?\n", " ", pathlib.Path("/tmp/qwen4_moe.requirements.txt").read_text()); lines = [re.sub(r"\s+--hash=\S+", "", line.split("#", 1)[0]).strip() for line in text.splitlines()]; pins = [line for line in lines if line]; assert pins, "empty overlay requirements"; pathlib.Path("/tmp/qwen4_moe.arm64.requirements.txt").write_text("\n".join(pins) + "\n")' && \
+      uv pip install --no-deps --no-compile --only-binary :all: \
+        --target /opt/cuteafd/qwen4-moe-overlay \
+        -r /tmp/qwen4_moe.arm64.requirements.txt; \
+    fi && \
+    rm -f /tmp/qwen4_moe.requirements.txt /tmp/qwen4_moe.arm64.requirements.txt
 
 ARG NSYS_VERSION=2026.6.1.251-266139333969v0
 COPY scripts/build/install-nsys.sh /opt/cuteafd/install-nsys.sh

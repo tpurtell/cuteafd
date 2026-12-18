@@ -51,11 +51,13 @@ When cargo or rustc is not on PATH (a systemd user unit), the gate prepends the
 existing standard Cargo bin directories ($CARGO_HOME/bin, ~/.cargo/bin, the
 persistent architecture Cargo home, Homebrew's bin, and the toolchain rustup
 resolves when /opt/rustup exists) for itself and every child before refusing.
-When rust/rust-toolchain.toml pins a channel, rustup is installed, and the
-caller did not set RUSTUP_TOOLCHAIN, the gate selects that installed channel
-via RUSTUP_TOOLCHAIN before resolving child tools (failing fast if missing and
-active rustc is older than the pin; hosts without rustup such as Homebrew rustc
-proceed cleanly).
+When rust/rust-toolchain.toml pins a channel, the gate enforces it before
+resolving child tools: an inherited RUSTUP_TOOLCHAIN that does not match the
+pin is refused; when rustup is installed, the pinned channel must be installed
+(even if rustup's default toolchain is newer) and is selected via
+RUSTUP_TOOLCHAIN; on hosts without rustup (such as Homebrew rustc), an active
+rustc older than the pin is refused, while >= the pin logs a warning and
+records pinned_rustc, used_rustc, and matches_pin in the published receipt.
 Systemd user units inherit the user manager's groups, so Docker-socket tests
 such as test_cleanup_foreign_root_refused reach /var/run/docker.sock when the
 user is in the docker group. Don't pass -p SupplementaryGroups=docker: a user
@@ -157,7 +159,9 @@ and uses only letters, digits and `. _ + - /`.
   PEERSWARM_ROOT, RUSTUP_HOME, HF_HOME, CUTEAFD_DEPLOYMENT_TEST_HF_HOME,
   CUTEAFD_V4_PLACEMENT_INPUTS       a plain folder that exists
   RUSTUP_TOOLCHAIN                  a plain rustup toolchain name (letters, digits
-                                    and . _ + -, no .. or slashes)
+                                    and . _ + -, no .. or slashes); when
+                                    rust/rust-toolchain.toml pins a channel, any
+                                    inherited value must match that pin
   CUTEAFD_DEPLOYMENT_TEST_PROGRAMS  a plain file that exists
   PEERSWARM_CACHES, PEERSWARM_STATE_DIR, CUTEAFD_CACHE_ROOT, CUTEAFD_BUILD_ROOT,
   CARGO_HOME, SCCACHE_DIR, CUTEAFD_KACHE_CACHE_DIR
@@ -424,11 +428,17 @@ DEFAULT_PYTEST_TARGETS = ('scripts/tests', 'python/tests')
 MCQ_SCOPE = 'quantization/tests/test_*.py'
 MCQ_TEST_RE = re.compile(r'quantization/tests/(?:[^./][^/]*/)*test_[^/]*\.py')
 MCQ_VENDOR_OVERLAY = '/opt/cuteafd/qwen4-moe-overlay'
-MCQ_DIRECT_OVERLAY_RE = re.compile(
-    r'(?:from\s+transformers\.models(?:\.qwen4_moe)?\s+import\s+[^\n]*\bqwen4_moe\b'
-    r'|\bimport\s+mcq_qwen4_moe_tiny\b|\bfrom\s+mcq_qwen4_moe_tiny\s+import\b)'
-)
 RUST_SEMVER = re.compile(r'\b(\d+)\.(\d+)\.(\d+)\b')
+RUSTC_VERSION_LINE = re.compile(
+    r'^rustc (\d+\.\d+\.\d+(?:-[a-z]{1,8}(?:\.\d{1,3})?)?)(?: \(([0-9a-f]{7,12}) )?',
+    re.M,
+)
+RUSTC_VERSION_SAFE = re.compile(
+    r'\d+\.\d+\.\d+(?:-[a-z]{1,8}(?:\.\d{1,3})?)?(?: \([0-9a-f]{7,12}\))?\Z'
+)
+PINNED_CHANNEL_VERSION = re.compile(
+    r'(\d+\.\d+\.\d+(?:-[a-z]{1,8}(?:\.\d{1,3})?)?)(?:-[a-z0-9_]+-[a-z0-9_]+-[a-z0-9_-]+)?\Z'
+)
 # Script tests need these, besides a checked peerswarm (script_tools). Without one, they
 # fail while pytest collects (ldconfig) or are skipped (node, cmake, bwrap, cc, c++, nm).
 SCRIPT_TOOLS = ('ldconfig', 'node', 'cmake', 'bwrap', 'cc', 'c++', 'nm', 'tmux', 'curl', 'jq', 'findmnt')
@@ -1559,8 +1569,30 @@ def _parse_rust_semver(text):
     return tuple(int(part) for part in match.groups()) if match else None
 
 
-def _toolchain_matches(installed_name, channel):
-    return installed_name == channel or installed_name.startswith(channel + '-')
+def _pinned_channel_version(channel):
+    """Extract numeric version (e.g. '1.98.1' or '1.98.1-beta.1') from a toolchain channel, or None."""
+    match = PINNED_CHANNEL_VERSION.fullmatch(channel or '')
+    return match.group(1) if match else None
+
+
+def _explicit_matches_channel(explicit, channel):
+    """True iff an explicit RUSTUP_TOOLCHAIN value matches the pinned channel from rust-toolchain.toml."""
+    if explicit == channel:
+        return True
+    pinned_ver = _pinned_channel_version(channel)
+    if pinned_ver is not None:
+        return _pinned_channel_version(explicit) == pinned_ver
+    return explicit.startswith(channel + '-')
+
+
+def _toolchain_matches(installed_name, want):
+    """True iff an installed rustup toolchain entry satisfies the requested channel/name."""
+    if installed_name == want:
+        return True
+    want_ver = _pinned_channel_version(want)
+    if want_ver is not None and want == want_ver:
+        return _pinned_channel_version(installed_name) == want_ver
+    return installed_name.startswith(want + '-')
 
 
 def _rustup_installed_toolchains(rustup, root, given):
@@ -1589,50 +1621,85 @@ def _rustup_installed_toolchains(rustup, root, given):
     return []
 
 
-def _active_rustc_version(given, rustup_roots=()):
-    """Parse active rustc X.Y.Z, matching the rustc resolved_child_tools will invoke."""
+def _probe_active_rustc(given, rustup_roots=(), rustup_bin=None):
+    """Probe the active rustc that resolved_child_tools will invoke.
+
+    Returns (semver_tuple, version_str, formatted_str) with only regex-validated
+    version/commit fields (never raw tool stdout).
+    """
     rustc = None
+    matched_root = None
     for root in rustup_roots:
         bin_dir = rustup_toolchain_bin(root=root, env=given)
         if bin_dir is not None:
             candidate = bin_dir / 'rustc'
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 rustc = str(candidate)
+                matched_root = root
                 break
+    if rustc is None and rustup_bin is not None:
+        try:
+            which = subprocess.run([str(rustup_bin), 'which', 'rustc'], capture_output=True,
+                                   encoding='utf-8', errors='replace', timeout=10,
+                                   env=_rustup_env(given), stdin=subprocess.DEVNULL)
+            candidate = Path(which.stdout.strip()) if which.returncode == 0 and which.stdout.strip() else None
+            if candidate is not None and candidate.is_file() and os.access(candidate, os.X_OK):
+                rustc = str(candidate)
+        except (OSError, subprocess.SubprocessError):
+            pass
     if rustc is None:
         rustc = shutil.which('rustc', path=given.get('PATH'))
     if not rustc:
-        return None
+        return None, None, None
     try:
         result = subprocess.run([rustc, '--version'], capture_output=True, encoding='utf-8',
-                                errors='replace', timeout=10, env=_rustup_env(given),
+                                errors='replace', timeout=10,
+                                env=_rustup_env(given, root=matched_root),
                                 stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
-        return None
+        return None, None, None
     if result.returncode != 0:
-        return None
-    match = re.search(r'^rustc (\d+\.\d+\.\d+)', result.stdout, re.M)
-    return _parse_rust_semver(match.group(1)) if match else None
+        return None, None, None
+    match = RUSTC_VERSION_LINE.search(result.stdout)
+    if not match:
+        return None, None, None
+    version_str = match.group(1)
+    commit = match.group(2)
+    formatted = f'{version_str} ({commit})' if commit else version_str
+    return _parse_rust_semver(version_str), version_str, formatted
 
 
 def resolve_rust_toolchain(source, env):
-    """Honor source/rust/rust-toolchain.toml when rustup is installed and RUSTUP_TOOLCHAIN is unset.
+    """Enforce source/rust/rust-toolchain.toml and return (updated_env, log_note, provenance).
 
-    Returns (updated_env, log_note). Preserves an explicit caller RUSTUP_TOOLCHAIN.
-    Allows hosts without rustup (e.g. Homebrew rustc) and hosts whose active rustc is
-    already >= the pinned channel. Fails fast when rustup is installed, the pinned
-    channel is not installed, and active rustc is older than the pin (or unreadable).
+    - Inherited RUSTUP_TOOLCHAIN that does not match the pinned channel fails closed.
+    - When rustup is installed on the host, the pinned channel must be installed
+      (even if rustup's active/default toolchain is newer); selects it via RUSTUP_TOOLCHAIN
+      and verifies active rustc matches the pin.
+    - When rustup is NOT installed on the host (e.g. Homebrew rustc), active rustc < pin
+      (or unreadable) fails closed; active rustc >= pin is allowed with a visible log note
+      and receipt provenance (pinned_rustc, used_rustc, matches_pin).
     """
     updated = dict(env)
     channel = pinned_rust_toolchain(source)
     if not channel:
-        return updated, None
-    if updated.get('RUSTUP_TOOLCHAIN'):
-        return updated, f"preserving explicit RUSTUP_TOOLCHAIN={updated['RUSTUP_TOOLCHAIN']}"
+        return updated, None, None
+    pinned_ver_str = _pinned_channel_version(channel)
+    pinned_ver = _parse_rust_semver(pinned_ver_str) if pinned_ver_str else None
+    explicit = (updated.get('RUSTUP_TOOLCHAIN') or '').strip()
+    if explicit and not _explicit_matches_channel(explicit, channel):
+        raise SystemExit(
+            f'cpu-gate: rust-toolchain-mismatch: RUSTUP_TOOLCHAIN does not match '
+            f'rust/rust-toolchain.toml pin {channel} (value withheld); '
+            f'unset RUSTUP_TOOLCHAIN or set it to {channel}'
+        )
+    want = explicit or channel
     default_home = Path(updated.get('HOME') or Path.home()) / '.rustup'
     roots = [Path(updated['RUSTUP_HOME'])] if updated.get('RUSTUP_HOME') else [default_home, RUSTUP_HOME]
     rustup_found = False
     existing_roots = []
+    matched_root = None
+    matched_rustup = None
     for root in roots:
         if not root.is_dir():
             continue
@@ -1642,32 +1709,69 @@ def resolve_rust_toolchain(source, env):
             continue
         rustup_found = True
         installed = _rustup_installed_toolchains(rustup, root, updated)
-        if any(_toolchain_matches(name, channel) for name in installed):
-            updated['RUSTUP_TOOLCHAIN'] = channel
+        if any(_toolchain_matches(name, want) for name in installed):
+            updated['RUSTUP_TOOLCHAIN'] = want
             if not updated.get('RUSTUP_HOME') and root != default_home:
                 updated['RUSTUP_HOME'] = str(root)
-            return updated, f'RUSTUP_TOOLCHAIN={channel} (from rust/rust-toolchain.toml)'
-    if not rustup_found:
+            matched_root = root
+            matched_rustup = rustup
+            break
+    if matched_rustup is None and not rustup_found:
         path_rustup = shutil.which('rustup', path=updated.get('PATH'))
         if path_rustup:
             rustup_found = True
             installed = _rustup_installed_toolchains(Path(path_rustup), None, updated)
-            if any(_toolchain_matches(name, channel) for name in installed):
-                updated['RUSTUP_TOOLCHAIN'] = channel
-                return updated, f'RUSTUP_TOOLCHAIN={channel} (from rust/rust-toolchain.toml)'
-    if not rustup_found:
-        return updated, None
-    pinned_ver = _parse_rust_semver(channel)
-    active_ver = _active_rustc_version(updated, existing_roots)
-    if pinned_ver is not None and active_ver is not None and active_ver >= pinned_ver:
-        active_str = '.'.join(map(str, active_ver))
-        return updated, f'pinned {channel} not installed in rustup; active rustc {active_str} satisfies >= {channel}'
-    active_desc = '.'.join(map(str, active_ver)) if active_ver is not None else 'unknown'
-    raise SystemExit(
-        f'cpu-gate: rust-toolchain-missing: rust/rust-toolchain.toml pins Rust {channel}, '
-        f'which is not installed in rustup (active rustc is {active_desc}); '
-        f'install it with: rustup toolchain install {channel}'
-    )
+            if any(_toolchain_matches(name, want) for name in installed):
+                updated['RUSTUP_TOOLCHAIN'] = want
+                matched_rustup = Path(path_rustup)
+    if matched_rustup is not None:
+        probe_roots = [matched_root] if matched_root is not None else []
+        _, used_ver_str, used_rustc = _probe_active_rustc(updated, probe_roots, rustup_bin=matched_rustup)
+        if used_rustc is None:
+            raise SystemExit(
+                f'cpu-gate: rust-toolchain-unreadable: selected rustup toolchain {want} '
+                f'for rust/rust-toolchain.toml pin {channel}, but rustc --version could not be read'
+            )
+        matches_pin = (used_ver_str == pinned_ver_str) if pinned_ver_str is not None else True
+        if not matches_pin:
+            raise SystemExit(
+                f'cpu-gate: rust-toolchain-mismatch: rustup toolchain {want} resolved to '
+                f'rustc {used_rustc}, which does not match rust/rust-toolchain.toml pin {channel}'
+            )
+        provenance = dict(pinned_rustc=channel, used_rustc=used_rustc, matches_pin=True)
+        note = f'RUSTUP_TOOLCHAIN={want} (from rust/rust-toolchain.toml; rustc {used_rustc})'
+        return updated, note, provenance
+    if rustup_found:
+        diag_env = {k: v for k, v in updated.items() if k != 'RUSTUP_TOOLCHAIN'}
+        active_ver, active_ver_str, _ = _probe_active_rustc(diag_env, existing_roots)
+        active_desc = active_ver_str or ('.'.join(map(str, active_ver)) if active_ver is not None else 'unknown')
+        raise SystemExit(
+            f'cpu-gate: rust-toolchain-missing: rust/rust-toolchain.toml pins Rust {channel}, '
+            f'which is not installed in rustup (active rustc is {active_desc}); '
+            f'install it with: rustup toolchain install {channel}'
+        )
+    active_ver, active_ver_str, active_rustc = _probe_active_rustc(updated, existing_roots)
+    if pinned_ver is None or active_ver is None or active_rustc is None:
+        raise SystemExit(
+            f'cpu-gate: rust-toolchain-unreadable: rust/rust-toolchain.toml pins Rust {channel}, '
+            f'rustup is not installed, and active rustc version could not be verified'
+        )
+    if active_ver < pinned_ver:
+        raise SystemExit(
+            f'cpu-gate: rust-toolchain-too-old: rust/rust-toolchain.toml pins Rust {channel}, '
+            f'rustup is not installed, and active rustc is {active_ver_str} (< {channel}); '
+            f'install Rust {channel}'
+        )
+    matches_pin = (active_ver_str == pinned_ver_str)
+    provenance = dict(pinned_rustc=channel, used_rustc=active_rustc, matches_pin=matches_pin)
+    if matches_pin:
+        note = f'no rustup on host; active rustc {active_rustc} matches rust/rust-toolchain.toml pin {channel}'
+    else:
+        note = (
+            f'warning: no rustup on host; using non-pinned rustc {active_rustc} '
+            f'(rust/rust-toolchain.toml pins {channel}; matches_pin=false)'
+        )
+    return updated, note, provenance
 
 
 def rustup_toolchain_bin(root=RUSTUP_HOME, env=None):
@@ -3320,66 +3424,12 @@ def mcq_base_inputs(source, head, env):
     return tests, None
 
 
-def _mcq_requires_vendor_overlay(path):
-    """True when a quantization test imports the Qwen4 vendor Transformers overlay directly
-    on PYTHONPATH rather than self-reexecing via MCQ_QWEN4_MOE_OVERLAY."""
-    try:
-        text = Path(path).read_text(encoding='utf-8', errors='replace')
-    except OSError:
-        return False
-    return 'MCQ_QWEN4_MOE_OVERLAY' not in text and MCQ_DIRECT_OVERLAY_RE.search(text) is not None
-
-
-def _mcq_pythonpath(source, *, vendor_overlay=False):
-    """PYTHONPATH for an MCQ container pass: fork Transformers or isolated vendor overlay first."""
-    if vendor_overlay:
-        entries = [
-            MCQ_VENDOR_OVERLAY,
-            *(str(source / path) for path in ('.', 'third_party/gptqmodel', 'quantization')),
-        ]
-    else:
-        entries = [
-            str(source / path)
-            for path in ('.', 'third_party/gptqmodel', 'third_party/transformers/src', 'quantization')
-        ]
-    return os.pathsep.join(entries)
-
-
-def _merge_mcq_legs(legs):
-    """Combine main and vendor-overlay MCQ pytest passes into one suite record."""
-    if len(legs) == 1:
-        return legs[0]
-    passed = sum(leg['passed'] for leg in legs)
-    failed = sum(leg['failed'] for leg in legs)
-    skipped = sum(leg['skipped'] for leg in legs)
-    test_s = sum(leg['test_s'] for leg in legs)
-    failing = sorted(set().union(*(leg['failing'] for leg in legs)))
-    cases = {k: v for leg in legs for k, v in (leg.get('cases') or {}).items()}
-    ids_certain = all(leg.get('ids_certain', True) for leg in legs)
-    exit_code = next((leg['exit'] for leg in legs if leg['exit']), 0)
-    logs = [leg['log'] for leg in legs]
-    subtests = {
-        k: sum((leg.get('subtests') or {}).get(k, 0) for leg in legs)
-        for k in ('passed', 'failed', 'skipped')
-    }
-    subtests = {k: v for k, v in subtests.items() if v}
-    summary_parts = [f'{passed} passed']
-    if failed:
-        summary_parts.append(f'{failed} failed')
-    if skipped:
-        summary_parts.append(f'{skipped} skipped')
-    errors = [leg['error'] for leg in legs if leg.get('error')]
-    status = 'pass' if all(leg['status'] == 'pass' for leg in legs) and passed > 0 else 'failed'
-    merged = dict(
-        suite='mcq', status=status, exit=exit_code, test_s=test_s, log=logs[0], logs=logs,
-        python='python3 (dev image)', passed=passed, failed=failed, skipped=skipped,
-        failing=failing, cases=cases, ids_certain=ids_certain,
-        summary=', '.join(summary_parts), scrubbed_env=[],
-        **({'subtests': subtests} if subtests else {}),
+def _mcq_pythonpath(source):
+    """PYTHONPATH for the MCQ container pass (pinned fork Transformers; overlay stays opt-in via env)."""
+    return os.pathsep.join(
+        str(source / path)
+        for path in ('.', 'third_party/gptqmodel', 'third_party/transformers/src', 'quantization')
     )
-    if status == 'failed':
-        merged['error'] = '; '.join(errors) if errors else f'{failed} failed'
-    return merged
 
 
 def mcq(source, root, args, env, *, legacy_base_head=None):
@@ -3412,27 +3462,26 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
     # Docker's --mount value is comma-separated; refuse ambiguous bind paths.
     if any(not re.fullmatch(r'/[A-Za-z0-9._/+\-]+', str(path)) for path in (source, home, tmp)):
         return {**result, 'error': 'MCQ bind paths must be plain absolute paths'}
-    mcq_timeout = getattr(args, 'mcq_timeout', None) or args.scripts_timeout
-    base_container_env = dict(
+    raw_timeout = getattr(args, 'mcq_timeout', None)
+    mcq_timeout = args.scripts_timeout if raw_timeout is None else raw_timeout
+    if isinstance(mcq_timeout, bool) or not isinstance(mcq_timeout, (int, float)) or mcq_timeout <= 0:
+        raise ValueError('mcq_timeout must be positive')
+    container_env = dict(
         NVIDIA_VISIBLE_DEVICES='void', CUDA_VISIBLE_DEVICES='', HOME='/gate-home', TMPDIR='/tmp',
         HF_HOME='/gate-home/hf', HF_MODULES_CACHE='/tmp/hf-modules',
         HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
         HF_HUB_DISABLE_IMPLICIT_TOKEN='1', HF_TOKEN_PATH='/dev/null', HF_TOKEN='', HF_HUB_DISABLE_XET='1',
         MCQ_QWEN4_MOE_OVERLAY=MCQ_VENDOR_OVERLAY,
+        PYTHONPATH=_mcq_pythonpath(source),
         USER='gate', LOGNAME='gate',
         GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0',
         PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1',
         OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
     )
 
-    def run_container(targets, path, *, collecting=False, vendor_overlay=False):
+    def run_container(targets, path, *, collecting=False):
         name = 'cuteafd-cpu-mcq-' + uuid.uuid4().hex
-        run_env = {**base_container_env, 'PYTHONPATH': _mcq_pythonpath(source, vendor_overlay=vendor_overlay)}
-        basetemp = (
-            ('/tmp/pytest-overlay-collect' if collecting else '/tmp/pytest-overlay')
-            if vendor_overlay else
-            ('/tmp/pytest-collect' if collecting else '/tmp/pytest')
-        )
+        basetemp = '/tmp/pytest-collect' if collecting else '/tmp/pytest'
         cmd = [*docker, 'run', '--rm', '--init', '--name', name, '--pull', 'never',
                '--runtime', 'runc', '--network', 'none', '--read-only',
                '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
@@ -3440,7 +3489,7 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
                '--mount', f'type=bind,src={source},dst={source},readonly',
                '--mount', f'type=bind,src={home},dst=/gate-home',
                '--mount', f'type=bind,src={tmp},dst=/tmp', '--workdir', str(source),
-               *(part for key, value in run_env.items() for part in ('--env', f'{key}={value}')),
+               *(part for key, value in container_env.items() for part in ('--env', f'{key}={value}')),
                '--entrypoint', 'python3', image, '-m', 'pytest', '-q',
                '-p', 'no:cacheprovider', '-p', 'no:randomly', '-o', 'addopts=', '--basetemp',
                basetemp,
@@ -3455,33 +3504,20 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
             if cleanup.returncode and 'No such container' not in cleanup.stderr:
                 raise RuntimeError('MCQ container cleanup failed')
 
-    overlay_tests = [rel for rel in tests if _mcq_requires_vendor_overlay(source / rel)]
-    overlay_set = set(overlay_tests)
-    main_tests = [rel for rel in tests if rel not in overlay_set]
-    legs_spec = []
-    if main_tests:
-        legs_spec.append((main_tests, False, private_logs(root) / 'mcq-pytest.log', 'mcq'))
-    if overlay_tests:
-        legs_spec.append((overlay_tests, True, private_logs(root) / 'mcq-overlay-pytest.log', 'mcq-overlay'))
-    parsed_legs = []
-    current_log = legs_spec[0][2]
+    test_log = private_logs(root) / 'mcq-pytest.log'
     try:
-        for targets, use_overlay, leg_log, collect_suite in legs_spec:
-            current_log = leg_log
-            label = 'vendor overlay, serial CPU pytest' if use_overlay else 'serial CPU pytest'
-            log(f'MCQ: {len(targets)} modules in {image} ({label})')
-            code, seconds = run_container(targets, leg_log, vendor_overlay=use_overlay)
-            parsed_legs.append(pytest_result(
-                source, root, args, env, 'python3 (dev image)', 'mcq', code, seconds,
-                leg_log, [],
-                collect=lambda t, p, ov=use_overlay: run_container(t, p, collecting=True, vendor_overlay=ov),
-                collect_suite=collect_suite,
-                timeout=mcq_timeout,
-            ))
+        log(f'MCQ: {len(tests)} modules in {image} (serial CPU pytest)')
+        code, seconds = run_container(tests, test_log)
+        parsed = pytest_result(
+            source, root, args, env, 'python3 (dev image)', 'mcq', code, seconds,
+            test_log, [],
+            collect=lambda t, p: run_container(t, p, collecting=True),
+            timeout=mcq_timeout,
+        )
     except (OSError, subprocess.SubprocessError, RuntimeError) as error:
         return {**result, 'error': f'MCQ container execution failed ({error_kind(error)})',
-                'log': str(current_log)}
-    return {**result, **_merge_mcq_legs(parsed_legs)}
+                'log': str(test_log)}
+    return {**result, **parsed}
 
 
 
@@ -3732,6 +3768,16 @@ def publishable(record):
             return shown
 
         safe = {key: part[key] for key in RECORD_FIELDS if key in part}
+        if isinstance(part.get('rust_toolchain'), dict):
+            tc = part['rust_toolchain']
+            pinned = tc.get('pinned_rustc')
+            used = tc.get('used_rustc')
+            matched = tc.get('matches_pin')
+            safe['rust_toolchain'] = dict(
+                pinned_rustc=pinned if isinstance(pinned, str) and privacy.toolchain_name(pinned) else None,
+                used_rustc=used if isinstance(used, str) and RUSTC_VERSION_SAFE.fullmatch(used) else None,
+                matches_pin=matched if isinstance(matched, bool) else None,
+            )
         if part.get('placement_parity') in ('verified on raptor', 'advisory, pending raptor check'):
             safe['placement_parity'] = part['placement_parity']
         safe['head'] = commit(part.get('head'))
@@ -3788,6 +3834,14 @@ def render(record):
              '| Suite | Status | Passed | Failed | Seconds | Note |', '| --- | --- | ---: | ---: | ---: | --- |']
     if record.get('placement_parity'):
         lines[3:3] = [f"Placement archive replay {record['placement_parity']}", '']
+    tc = record.get('rust_toolchain')
+    if isinstance(tc, dict) and (tc.get('pinned_rustc') or tc.get('used_rustc')):
+        pin_status = 'matches pin' if tc.get('matches_pin') else 'differs from pin'
+        lines[3:3] = [
+            f"Rust toolchain: used {tc.get('used_rustc') or 'unknown'} "
+            f"(pinned {tc.get('pinned_rustc') or 'none'}, {pin_status})",
+            '',
+        ]
     for suite in record['suites']:
         note = suite.get('error', '')
         if suite.get('note'):
@@ -3858,6 +3912,16 @@ def configure_suites(args):
     args.mcq = args.mcq or (args.scripts and args.pytest_target == DEFAULT_PYTEST_TARGET)
 
 
+def _positive_int(value):
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'invalid int value: {value!r}') from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError('must be a positive integer')
+    return parsed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--jobs', type=int, default=default_test_jobs(),
@@ -3881,7 +3945,7 @@ def main():
     parser.add_argument('--cargo-build-timeout', type=int, default=7200)
     parser.add_argument('--cargo-timeout', type=int, default=5400)
     parser.add_argument('--scripts-timeout', type=int, default=3600)
-    parser.add_argument('--mcq-timeout', type=int, default=3600)
+    parser.add_argument('--mcq-timeout', type=_positive_int, default=3600)
     args = parser.parse_args()
     if not NAME.fullmatch(args.task):
         parser.error('--task must be a plain name')
@@ -3903,8 +3967,9 @@ def main():
     if missing and (args.cargo or args.benches or args.scripts):
         parser.error(f'{", ".join(missing)} not on PATH; pass PATH including ~/.cargo/bin '
                      '(systemd-run --setenv=PATH=...)')
+    args.rust_toolchain = None
     if args.cargo or args.benches or args.scripts:
-        tc_env, tc_note = resolve_rust_toolchain(args.source.resolve(), os.environ)
+        tc_env, tc_note, args.rust_toolchain = resolve_rust_toolchain(args.source.resolve(), os.environ)
         for key in ('RUSTUP_TOOLCHAIN', 'RUSTUP_HOME'):
             if key in tc_env and os.environ.get(key) != tc_env[key]:
                 os.environ[key] = tc_env[key]
@@ -3948,7 +4013,8 @@ def main():
                 failed_suites.sort(key=lambda suite: SUITE_ORDER.index(suite['suite']))
                 record = dict(task=args.task, verdict='failed', status='failed', exit=1, error=f'placement inputs: {error}',
                               head=checked(['git', '-C', str(args.source), 'rev-parse', 'HEAD']).strip(),
-                              dirty=False, suites=failed_suites)
+                              dirty=False, suites=failed_suites,
+                              **({'rust_toolchain': args.rust_toolchain} if args.rust_toolchain is not None else {}))
                 publish(record, root)
                 log(f'verdict failed before compiling: placement inputs: {error}')
                 return 1
@@ -3983,7 +4049,8 @@ def main():
                 head = 'unknown'
             verdict = 'terminated' if stopped else 'failed'
             publish(dict(task=args.task, verdict=verdict, status=verdict, exit=code, error=reason, head=head,
-                         dirty=False, suites=[]), root)
+                         dirty=False, suites=[],
+                         **({'rust_toolchain': args.rust_toolchain} if args.rust_toolchain is not None else {})), root)
             log(f'{verdict}: {reason} (exit {code})')
             return code
         finally:
@@ -4073,6 +4140,7 @@ def run_gate(args, root):
     record = {'task': args.task, 'started': started,
               'gate_lease': getattr(args, 'gate_lease', None),
               'resolved_tools': getattr(args, 'resolved_tools', None),
+              **({'rust_toolchain': args.rust_toolchain} if getattr(args, 'rust_toolchain', None) is not None else {}),
               'full': getattr(args, 'full', False),
               'skip_live_planners': args.skip_live_planners,
               **head_record}

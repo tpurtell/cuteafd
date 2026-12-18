@@ -1088,9 +1088,13 @@ def test_the_rustup_probe_gets_only_the_settings_it_needs(tmp_path, monkeypatch)
     record.write_text('')
     assert probe(root=home / '.rustup', env=env) == cargo.parent
     assert record.read_text().count('RUSTUP_HOME=') == 1 and 'RUSTUP_TOOLCHAIN' not in record.read_text()
-    # resolve_rust_toolchain probes rustup with the same privacy-filtered environment.
+    # resolve_rust_toolchain probes rustup and rustc with the same privacy-filtered environment
+    # and never copies raw rustc stdout or mismatched RUSTUP_TOOLCHAIN values into shared output.
     tc_source = tmp_path / 'tc-source'
     _write(tc_source / 'rust/rust-toolchain.toml', '[toolchain]\nchannel = "1.99.1"\n')
+    _write(cargo.parent / 'rustc',
+           f'#!/bin/sh\nenv >>"{record}"\n'
+           f'echo "rustc 1.99.1 (deadbeef 2026-01-01) {FAKE_SETTINGS["AAA_FIRST_TOKEN"]}"\n', 0o755)
     for root in (tmp_path / 'opt-rustup', home / '.rustup'):
         _write(root / 'bin/rustup',
                f'#!/bin/sh\nenv >>"{record}"\n'
@@ -1098,12 +1102,38 @@ def test_the_rustup_probe_gets_only_the_settings_it_needs(tmp_path, monkeypatch)
                f'if [ "$1" = which ]; then echo "{cargo}"; exit 0; fi\n'
                f'exit 1\n', 0o755)
     record.write_text('')
-    resolved_env, _ = gate.resolve_rust_toolchain(tc_source, env)
+    resolved_env, _, provenance = gate.resolve_rust_toolchain(tc_source, env)
     seen = record.read_text()
     assert seen and resolved_env['RUSTUP_TOOLCHAIN'] == '1.99.1'
+    assert provenance == {
+        'pinned_rustc': '1.99.1',
+        'used_rustc': '1.99.1 (deadbeef)',
+        'matches_pin': True,
+    }
     assert not found_in({'resolve_rust_toolchain': seen.encode()}, needles)
+    assert not found_in({'provenance': json.dumps(provenance).encode()}, needles)
     names = {line.split('=', 1)[0] for line in seen.splitlines() if '=' in line}
-    assert names <= allowed
+    assert names <= (allowed | {'RUSTUP_TOOLCHAIN'})
+
+    # Mismatched RUSTUP_TOOLCHAIN fails closed without echoing the caller's value.
+    with pytest.raises(SystemExit) as refused:
+        gate.resolve_rust_toolchain(tc_source, {**env, 'RUSTUP_TOOLCHAIN': 'fakeharmless122'})
+    assert 'rust-toolchain-mismatch' in str(refused.value)
+    assert 'fakeharmless122' not in str(refused.value)
+
+    # publishable() sanitizes rust_toolchain provenance fields against untrusted text.
+    dirty_record = dict(
+        task='t', verdict='pass', status='pass', head='a' * 40, dirty=False, source=str(ROOT), suites=[],
+        rust_toolchain={
+            'pinned_rustc': '../fakeharmless122',
+            'used_rustc': f'1.100.1 (20ddd0171) {FAKE_SETTINGS["AAA_FIRST_TOKEN"]}',
+            'matches_pin': 'not-a-bool',
+            'extra': FAKE_SETTINGS['AAA_FIRST_TOKEN'],
+        },
+    )
+    sanitized = gate.publishable(dirty_record)
+    assert sanitized['rust_toolchain'] == {'pinned_rustc': None, 'used_rustc': None, 'matches_pin': None}
+    assert not found_in({'receipt': json.dumps(sanitized).encode()}, needles)
 
 
 CHECKOUT_PEERSWARM = '#!/bin/sh\necho started >>"{started}"\n[ "$1" = --version ] && echo "peerswarm checkout"\nexit 0\n'
