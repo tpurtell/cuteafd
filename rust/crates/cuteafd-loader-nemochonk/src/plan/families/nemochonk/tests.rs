@@ -1673,18 +1673,32 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         );
     }
 
-    // Direct check_serving_capabilities coverage for >8 Sparks and >3 waves.
+    // Direct check_serving_capabilities coverage for >8 Sparks, >3 waves, and decode_rows != 64|128.
     let base = recipe::ServingRequest {
         gpus: 1,
         sparks: 2,
         has_vision: false,
         kv: NemoChonkKvFormats::DEFAULT,
+        decode_rows: 64,
         decode_graphs: false,
         host_prefix_enabled: false,
         spark_replies: SparkReplyFormats::default(),
         prefill_waves: 3,
     };
     assert_eq!(recipe::check_serving_capabilities(&base), Ok(()));
+    assert_eq!(
+        recipe::check_serving_capabilities(&recipe::ServingRequest { decode_rows: 128, ..base }),
+        Ok(())
+    );
+    for bad_rows in [0u64, 16, 32, 96, 256] {
+        assert_eq!(
+            recipe::check_serving_capabilities(&recipe::ServingRequest {
+                decode_rows: bad_rows,
+                ..base
+            }),
+            Err(recipe::ServingRefusal::UnsupportedDecodeRows { decode_rows: bad_rows })
+        );
+    }
     assert_eq!(
         recipe::check_serving_capabilities(&recipe::ServingRequest { sparks: 9, ..base }),
         Err(recipe::ServingRefusal::TooManySparks { sparks: 9 })
@@ -1697,6 +1711,78 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
     assert!(!recipe::host_prefix_enabled(None, 0));
     assert!(!recipe::host_prefix_enabled(Some(0), 16));
     assert!(recipe::host_prefix_enabled(Some(1), 0));
+}
+
+#[test]
+fn planner_refuses_unsupported_decode_rows_on_fitting_nano_single_rtx_plan() {
+    use cuteafd_core::spark_reply::SparkReplyFormats;
+    use cuteafd_loader_plan::plan::PlanError;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir.path(), &nano_params_json());
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+
+    let nano_serveable_opts = |concurrency: u64, decode_rows: u32| {
+        let mut opts = plan_options(1, 0, concurrency, decode_rows);
+        opts.vision = MediaMode::Off;
+        let layout = opts.layout.as_mut().unwrap();
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.spark_reply_formats = SparkReplyFormats::default();
+        layout.nemochonk_kv = NemoChonkKvFormats::DEFAULT;
+        opts
+    };
+
+    // Baseline fitting Nano 1x RTX plans at supported DECODE_ROWS=64 and DECODE_ROWS=128 are launchable.
+    for (concurrency, decode_rows) in [(16u64, 64u32), (32, 128)] {
+        let ok = input
+            .plan_with_cpu_limit(&nano_serveable_opts(concurrency, decode_rows), CPU_30S)
+            .unwrap();
+        assert!(
+            ok.fits && ok.placement_supported && ok.sizing_admitted && ok.native_serving_admitted && ok.wip_launchable(),
+            "Nano 1x RTX C{concurrency} R{decode_rows} must be launchable: hints={:?}",
+            ok.hints
+        );
+        assert_eq!(ok.decode_rows, decode_rows);
+    }
+
+    // Unsupported DECODE_ROWS values (including Review #3383 DECODE_ROWS=32 CONCURRENCY=16) fit
+    // sizing on 1x RTX Nano yet MUST fail native serving admission via the shared capability check.
+    for (concurrency, decode_rows) in [(16u64, 32u32), (16, 16), (32, 96)] {
+        let report = input
+            .plan_with_cpu_limit(&nano_serveable_opts(concurrency, decode_rows), CPU_30S)
+            .unwrap();
+        assert_eq!(report.decode_rows, decode_rows);
+        assert!(
+            report.fits && report.placement_supported && report.sizing_admitted,
+            "Nano 1x RTX C{concurrency} R{decode_rows} should fit sizing before capability refusal: hints={:?}",
+            report.hints
+        );
+        assert!(
+            !report.native_serving_admitted && !report.wip_launchable(),
+            "Nano 1x RTX C{concurrency} R{decode_rows} must refuse native serving (native={}, wip={})",
+            report.native_serving_admitted,
+            report.wip_launchable()
+        );
+        let expected_fragment = format!("DECODE_ROWS 64 and 128, not {decode_rows}");
+        assert!(
+            report.hints.iter().any(|h| {
+                h.what.contains("NemoChonk serving capability refusal")
+                    && h.what.contains(&expected_fragment)
+            }),
+            "Nano 1x RTX C{concurrency} R{decode_rows}: expected refusal hint containing {expected_fragment:?}, got {:?}",
+            report.hints
+        );
+    }
+
+    // Above compiled capacity (DECODE_ROWS=256) fails closed in shared decode_rows resolution.
+    let err = input
+        .plan_with_cpu_limit(&nano_serveable_opts(64, 256), CPU_30S)
+        .unwrap_err();
+    assert!(
+        matches!(err, PlanError::UnsupportedDecodeRows { value: 256, capacity: 128, .. }),
+        "expected UnsupportedDecodeRows(256, capacity=128), got {err:?}"
+    );
 }
 
 #[test]

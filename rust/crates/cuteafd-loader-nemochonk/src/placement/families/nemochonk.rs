@@ -57,6 +57,7 @@ pub struct ServingRequest {
     pub sparks: usize,
     pub has_vision: bool,
     pub kv: NemoChonkKvFormats,
+    pub decode_rows: u64,
     pub decode_graphs: bool,
     pub host_prefix_enabled: bool,
     pub spark_replies: cuteafd_core::spark_reply::SparkReplyFormats,
@@ -75,6 +76,8 @@ pub enum ServingRefusal {
     UnsupportedDsaKv(cuteafd_core::GqaRowServingLayout),
     #[error("NemoChonk --draft-kv-cache supports bf16 (1024 B) or fp8 (528 B), not {}", .0.label())]
     UnsupportedDraftKv(cuteafd_core::GqaPlaneKvLayout),
+    #[error("NemoChonk decode programs are exported at DECODE_ROWS 64 and 128, not {decode_rows}")]
+    UnsupportedDecodeRows { decode_rows: u64 },
     #[error("NemoChonk serves eager decode only; full bucketed DECODE_GRAPHS follows in M5-B (#962)")]
     DecodeGraphsDeferred,
     #[error("NemoChonk does not serve host prefix cache yet (pass --host-cache-bytes 0 / HOST_CACHE_BYTES=0 until #990)")]
@@ -119,6 +122,11 @@ pub fn check_serving_capabilities(req: &ServingRequest) -> Result<(), ServingRef
         cuteafd_core::GqaPlaneKvLayout::Bf16 | cuteafd_core::GqaPlaneKvLayout::Fp8
     ) {
         return Err(ServingRefusal::UnsupportedDraftKv(req.kv.draft));
+    }
+    if !matches!(req.decode_rows, cache::DECODE_ROWS | cache::WIDE_DECODE_ROWS) {
+        return Err(ServingRefusal::UnsupportedDecodeRows {
+            decode_rows: req.decode_rows,
+        });
     }
     if req.decode_graphs {
         return Err(ServingRefusal::DecodeGraphsDeferred);

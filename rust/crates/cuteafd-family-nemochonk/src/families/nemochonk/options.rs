@@ -2,10 +2,7 @@
 use crate::shared::prefix::{HostBudget, PrefixArgs, Toggle};
 use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
 use cuteafd_loader_nemochonk::{
-    families::nemochonk::{
-        cache,
-        config::{CoreNumericsMode, NemoChonkConfig},
-    },
+    families::nemochonk::config::{CoreNumericsMode, NemoChonkConfig},
     plan::families::nemochonk::{
         check_serving_capabilities, host_prefix_enabled, prefill_limits, ServingRefusal,
         ServingRequest, NEMOCHONK,
@@ -88,8 +85,6 @@ pub enum OptionError {
     Plan(#[from] PlanError),
     #[error(transparent)]
     Capability(#[from] ServingRefusal),
-    #[error("NemoChonk decode programs are exported at DECODE_ROWS 64 and 128, not {0}")]
-    DecodeRows(u32),
     #[error("--split-device {0} must name a second coordinator GPU, not --device")]
     SplitDevice(i32),
     #[error("--max-context-tokens {requested} exceeds max_position_embeddings {maximum}")]
@@ -174,18 +169,6 @@ pub fn resolve(
             reserve_rows: None,
         },
     )?;
-    check_serving_capabilities(&ServingRequest {
-        gpus: devices.len(),
-        sparks: spark_ranks,
-        has_vision: false,
-        kv,
-        decode_graphs: args.decode_graphs,
-        host_prefix_enabled: host_prefix,
-        spark_replies: cuteafd_core::spark_reply::SparkReplyFormats::default(),
-        prefill_waves: prefill.waves,
-    })?;
-    let core_mode =
-        CoreNumericsMode::from_core_view(cfg, args.core_view).map_err(OptionError::CoreView)?;
     let mtp = match args.mtp {
         Some(0) => 0,
         Some(depth) => {
@@ -212,9 +195,19 @@ pub fn resolve(
             draft_length: (mtp > 0).then_some(mtp as u32),
         },
     )?;
-    if !matches!(u64::from(requested), cache::DECODE_ROWS | cache::WIDE_DECODE_ROWS) {
-        return Err(OptionError::DecodeRows(requested));
-    }
+    check_serving_capabilities(&ServingRequest {
+        gpus: devices.len(),
+        sparks: spark_ranks,
+        has_vision: false,
+        kv,
+        decode_rows: u64::from(requested),
+        decode_graphs: args.decode_graphs,
+        host_prefix_enabled: host_prefix,
+        spark_replies: cuteafd_core::spark_reply::SparkReplyFormats::default(),
+        prefill_waves: prefill.waves,
+    })?;
+    let core_mode =
+        CoreNumericsMode::from_core_view(cfg, args.core_view).map_err(OptionError::CoreView)?;
     let maximum = cfg.max_position_embeddings;
     let context = args.max_context.filter(|&tokens| tokens > 0).unwrap_or(maximum);
     if context > maximum {
@@ -366,5 +359,51 @@ pub(super) mod tests {
             resolve(&parse(&["--host-cache-bytes", "0", "--mtp", "2"]), &nano, false, 0),
             Err(OptionError::MissingMtp(2))
         ));
+        // Unsupported DECODE_ROWS values (including 32 at CONCURRENCY=16) fail via shared capability check.
+        assert!(matches!(
+            resolve(
+                &parse(&["--host-cache-bytes", "0", "--max-sequences", "16", "--decode-rows", "32"]),
+                &nano,
+                true,
+                0,
+            ),
+            Err(OptionError::Capability(ServingRefusal::UnsupportedDecodeRows { decode_rows: 32 }))
+        ));
+        assert!(matches!(
+            resolve(
+                &parse(&["--host-cache-bytes", "0", "--max-sequences", "16", "--decode-rows", "16"]),
+                &nano,
+                true,
+                0,
+            ),
+            Err(OptionError::Capability(ServingRefusal::UnsupportedDecodeRows { decode_rows: 16 }))
+        ));
+        assert!(matches!(
+            resolve(
+                &parse(&["--host-cache-bytes", "0", "--max-sequences", "32", "--decode-rows", "96"]),
+                &nano,
+                true,
+                0,
+            ),
+            Err(OptionError::Capability(ServingRefusal::UnsupportedDecodeRows { decode_rows: 96 }))
+        ));
+        assert!(matches!(
+            resolve(
+                &parse(&["--host-cache-bytes", "0", "--max-sequences", "64", "--decode-rows", "256"]),
+                &nano,
+                true,
+                0,
+            ),
+            Err(OptionError::Plan(PlanError::UnsupportedDecodeRows { value: 256, capacity: 128, .. }))
+        ));
+        // Supported DECODE_ROWS=128 at CONCURRENCY=32 resolves cleanly.
+        let wide = resolve(
+            &parse(&["--host-cache-bytes", "0", "--max-sequences", "32", "--decode-rows", "128"]),
+            &nano,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!((wide.decode_rows, wide.concurrency), (128, 32));
     }
 }

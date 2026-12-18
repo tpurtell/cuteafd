@@ -83,6 +83,7 @@ pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), Layo
         sparks: layout.peers.len(),
         has_vision: false,
         kv: resolved.kv,
+        decode_rows: resolved.decode_rows as u64,
         decode_graphs: resolved.decode_graphs,
         host_prefix_enabled: resolved.host_prefix_enabled,
         spark_replies: layout.replies,
@@ -864,6 +865,21 @@ mod tests {
                 cuteafd_core::GqaRowServingLayout::I8
             )))
         );
+        for bad_rows in [16usize, 32, 96, 256] {
+            let mut with_bad_rows = resolved.clone();
+            with_bad_rows.decode_rows = bad_rows;
+            assert_eq!(
+                check(&with_bad_rows, &base),
+                Err(LayoutError::Capability(
+                    plan::ServingRefusal::UnsupportedDecodeRows {
+                        decode_rows: bad_rows as u64,
+                    }
+                ))
+            );
+        }
+        let mut with_wide_rows = resolved.clone();
+        with_wide_rows.decode_rows = 128;
+        assert_eq!(check(&with_wide_rows, &base), Ok(()));
     }
 
     #[test]
