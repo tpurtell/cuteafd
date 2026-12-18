@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import sys
 
 import pytest
 
-from cuteafd_runtime.native_experts import (
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from cuteafd_runtime.native_experts import (  # noqa: E402
     EXPERT_TP_WORLD_SIZE,
     checkpoint_tensor_names,
     load_native_expert_tp_layer,
