@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -120,8 +121,8 @@ def main(argv=None):
         parser.error('--plan-in requires --apply')
     if args.keep_newest < 0:
         parser.error('--keep-newest must be non-negative')
-    if args.plan_max_age_minutes <= 0:
-        parser.error('--plan-max-age-minutes must be positive')
+    if not math.isfinite(args.plan_max_age_minutes) or args.plan_max_age_minutes <= 0:
+        parser.error('--plan-max-age-minutes must be finite and positive')
     if args.ssh_connect_timeout <= 0:
         parser.error('--ssh-connect-timeout must be positive')
     if args.remote_timeout <= 0:
@@ -180,8 +181,8 @@ def main(argv=None):
             older_hours = args.days * 24.0
         else:
             older_hours = _agent.DEFAULT_DAYS * 24.0
-        if older_hours <= 0:
-            parser.error('idle age threshold must be positive')
+        if not math.isfinite(older_hours) or older_hours <= 0:
+            parser.error('idle age threshold must be finite and positive')
 
         hosts_spec = 'all' if args.all_build_hosts else (args.hosts if args.hosts is not None else 'local')
         swarm_root = cuteafd_paths.swarm_root(_REPO_ROOT) or _REPO_ROOT
@@ -225,8 +226,8 @@ def main(argv=None):
 
     if args.days is None:
         args.days = _agent.DEFAULT_DAYS
-    if args.days <= 0:
-        parser.error('--days must be positive')
+    if not math.isfinite(args.days) or args.days <= 0:
+        parser.error('--days must be finite and positive')
     if not root.is_dir():
         _agent.log(f'{root} does not exist; nothing to do')
         return 0

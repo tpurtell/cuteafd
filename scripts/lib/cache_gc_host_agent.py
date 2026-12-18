@@ -4750,11 +4750,17 @@ def _extract_wip_tokens_and_paths_from_job(
             merge_refs(i_toks, i_paths)
             if inline_depth < 3:
                 if inline_kind == 'shell':
+                    inline_vars = {
+                        k: v for k, v in cmd_vars.items()
+                        if k not in _POSITIONAL_KEYS and k not in _POSITIONAL_LIT_KEYS
+                    }
+                    if trailing_args:
+                        inline_vars.update(_bind_positional_args(trailing_args, cmd_vars))
                     _process_shell_body(
                         inline_body,
                         base_dir=(cd_dir if isinstance(cd_dir, Path) else (base_dir or wd_path)),
                         child_hop=child_hop,
-                        inherited_dir_vars=cmd_vars,
+                        inherited_dir_vars=inline_vars,
                         is_command=is_command,
                         inline_depth=inline_depth + 1,
                         initial_cd_dir=_cd_sentinel(cd_dir),
@@ -8366,7 +8372,26 @@ def collect(
     root = Path(root)
     start_dt = utc_now(now_utc)
     now = start_dt.timestamp()
-    cutoff = now - args.days * 86400
+    raw_days = getattr(args, 'days', None)
+    try:
+        if isinstance(raw_days, bool) or raw_days is None:
+            raise ValueError('days must be a finite positive number')
+        days_val = float(raw_days)
+    except (TypeError, ValueError):
+        return abort_run(
+            root,
+            f'invalid --days: {raw_days!r} (must be finite and positive)',
+            dry_run=bool(getattr(args, 'dry_run', False)),
+            now_utc=start_dt,
+        )
+    if not math.isfinite(days_val) or days_val <= 0:
+        return abort_run(
+            root,
+            f'invalid --days: {raw_days!r} (must be finite and positive)',
+            dry_run=bool(getattr(args, 'dry_run', False)),
+            now_utc=start_dt,
+        )
+    cutoff = now - days_val * 86400
     real.cache_clear()
     use_custom_remove = remove is not _DEFAULT_REMOVE
     inspect_docker = _gather_single_host_docker if docker_inspector is None else docker_inspector
@@ -11409,6 +11434,40 @@ def _image_matches_active_refs(
     return reasons
 
 
+def _is_managed_cuteafd_digest_repo(repo: str) -> bool:
+    """Return True only when a RepoDigests repository is in the managed CuteAFD allowlist."""
+    r = repo.strip()
+    if not r or _PROTECTED_IMAGE_REPO_RE.search(r):
+        return False
+    return bool(
+        r in _CUTEAFD_RELEASE_REPOS
+        or r in _CUTEAFD_DEV_REPOS
+        or _CUTEAFD_ANY_REPO_RE.fullmatch(r)
+        or _CUTEAFD_ERGO_REPO_RE.fullmatch(r)
+    )
+
+
+def _classify_docker_image_rm_conflict(stderr_text: str) -> str | None:
+    """Classify non-forced ``docker image rm --no-prune <id>`` daemon conflict errors as skip reasons."""
+    low = (stderr_text or '').strip().lower()
+    if not low:
+        return None
+    if 'multiple repositories' in low or 'multiple tags' in low:
+        return 'docker_image_rm_conflict:multiple_references'
+    if ('being used by' in low or 'used by' in low) and 'container' in low:
+        return 'docker_image_rm_conflict:used_by_container'
+    if 'dependent child image' in low or 'child image' in low:
+        return 'docker_image_rm_conflict:dependent_child_image'
+    if 'conflict' in low and (
+        'unable to delete' in low
+        or 'must be forced' in low
+        or 'cannot be forced' in low
+        or 'referenced' in low
+    ):
+        return 'docker_image_rm_conflict:daemon_conflict'
+    return None
+
+
 def _classify_docker_image_tags(
     img_id: str,
     repo_tags: list[str],
@@ -11421,9 +11480,9 @@ def _classify_docker_image_tags(
 ) -> tuple[str | None, list[str]]:
     """Classify a Docker image into ``(stale_reason_or_None, protect_reasons)``.
 
-    Fail-closed allowlist: an image is targetable ONLY when EVERY tag/digest is explicitly a
-    managed stale CuteAFD artifact or true dangling ``<none>:<none>`` image, with zero protected
-    base/release/latest/current-toolchain tags.
+    Fail-closed allowlist: an image is targetable ONLY when EVERY tag AND EVERY digest
+    repository is explicitly a managed stale CuteAFD artifact or true dangling ``<none>:<none>``
+    image, with zero protected base/release/latest/current-toolchain/unmanaged references.
     """
     protect: list[str] = []
     stale_reasons: list[str] = []
@@ -11432,28 +11491,26 @@ def _classify_docker_image_tags(
         protect.append('protected_base_image_digest')
 
     for rd in repo_digests:
-        if '@' in rd:
-            d_repo, d_dig = rd.split('@', 1)
-            if _normalize_image_id(d_dig) in current_base_digests:
-                protect.append('protected_base_image_digest')
-            if _PROTECTED_IMAGE_REPO_RE.search(d_repo):
-                protect.append(f'protected_base_image:{d_repo}')
+        rd_s = rd.strip()
+        if not rd_s or rd_s == '<none>@<none>':
+            continue
+        if '@' not in rd_s:
+            protect.append(f'unmanaged_digest_pinned_image:{rd_s}')
+            continue
+        d_repo, d_dig = rd_s.split('@', 1)
+        d_repo = d_repo.strip()
+        if _normalize_image_id(d_dig) in current_base_digests:
+            protect.append('protected_base_image_digest')
+        if _PROTECTED_IMAGE_REPO_RE.search(d_repo):
+            protect.append(f'protected_base_image:{d_repo}')
+        elif not _is_managed_cuteafd_digest_repo(d_repo):
+            protect.append(f'unmanaged_digest_pinned_image:{d_repo}')
 
     clean_tags = [t for t in repo_tags if t and t != '<none>:<none>']
     if not clean_tags:
         if protect:
             return None, list(dict.fromkeys(protect))
-        if not repo_digests:
-            return 'dangling_unused_image', []
-        all_cuteafd = True
-        for rd in repo_digests:
-            d_repo = rd.split('@', 1)[0]
-            if not (_CUTEAFD_ANY_REPO_RE.fullmatch(d_repo) or _CUTEAFD_ERGO_REPO_RE.fullmatch(d_repo)):
-                all_cuteafd = False
-                break
-        if all_cuteafd:
-            return 'dangling_unused_image', []
-        return None, ['unmanaged_digest_pinned_image']
+        return 'dangling_unused_image', []
 
     cur_rel_ver = _parse_semver_tag(current_release_tag) if current_release_tag else None
     for full_tag in clean_tags:
@@ -11527,9 +11584,16 @@ def _plan_host_docker_gc(
     current_base_digests: tuple[str, ...] | list[str] = (),
     current_release_tag: str = '',
     active_build_pids: list[str] | None = None,
+    wip_liveness_block_reasons: list[str] | None = None,
+    wip_liveness_blocks: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict], list[str]]:
     """Plan safe, age-gated (>=48h) unused Docker image and Docker build-cache GC."""
-    docker_older_hours = max(float(older_hours), DOCKER_GC_MIN_AGE_HOURS)
+    if isinstance(older_hours, bool) or not isinstance(older_hours, (int, float)):
+        raise ValueError(f'older_hours must be finite and positive (got {older_hours!r})')
+    older_hours_f = float(older_hours)
+    if not math.isfinite(older_hours_f) or older_hours_f <= 0:
+        raise ValueError(f'older_hours must be finite and positive (got {older_hours!r})')
+    docker_older_hours = max(older_hours_f, DOCKER_GC_MIN_AGE_HOURS)
     docker_cutoff = now - docker_older_hours * 3600.0
     reclaimable: list[dict] = []
     kept: list[dict] = []
@@ -11539,6 +11603,19 @@ def _plan_host_docker_gc(
     if unknown_partial_procs:
         sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_partial_procs[:4])
         partial_reason = f'unreadable_user_procs_fail_closed:{sample}'
+
+    liveness_block_reasons: list[str] = []
+    seen_liveness_reasons: set[str] = set()
+    for blk in (wip_liveness_blocks or ()):
+        r = blk if isinstance(blk, str) else (str(blk.get('reason') or '') if isinstance(blk, dict) else '')
+        if r and r not in seen_liveness_reasons:
+            seen_liveness_reasons.add(r)
+            liveness_block_reasons.append(r)
+    for r in (wip_liveness_block_reasons or ()):
+        rs = str(r or '')
+        if rs and rs not in seen_liveness_reasons:
+            seen_liveness_reasons.add(rs)
+            liveness_block_reasons.append(rs)
 
     # Build container -> image maps for surviving vs reclaimable containers.
     surv_by_img_id: dict[str, list[str]] = {}
@@ -11608,6 +11685,8 @@ def _plan_host_docker_gc(
         reasons: list[str] = []
         if partial_reason:
             reasons.append(partial_reason)
+        if liveness_block_reasons:
+            reasons.extend(liveness_block_reasons)
 
         # 1. Surviving container references (running OR kept Exited!).
         using_cnames: set[str] = set(surv_by_img_id.get(img_id) or ())
@@ -11712,6 +11791,8 @@ def _plan_host_docker_gc(
     bc_reasons: list[str] = list(build_cache_block_reasons)
     if partial_reason:
         bc_reasons.append(partial_reason)
+    if liveness_block_reasons:
+        bc_reasons.extend(liveness_block_reasons)
     build_procs = active_build_pids if active_build_pids is not None else _active_docker_build_pids()
     if build_procs:
         bc_reasons.append(f'active_docker_build_process:{",".join(build_procs[:4])}')
@@ -11805,12 +11886,53 @@ def run_host_agent(payload: dict) -> dict:
 
     now_dt = _parse_utc(payload.get('now_utc'))
     now = now_dt.timestamp()
-    older_hours = float(payload.get('older_than_hours', 24.0))
+    raw_older_hours = payload.get('older_than_hours', 24.0)
+    try:
+        if isinstance(raw_older_hours, bool) or raw_older_hours is None:
+            raise ValueError('older_than_hours must be finite and positive')
+        older_hours = float(raw_older_hours)
+    except (TypeError, ValueError):
+        return {
+            'host': host,
+            'role': role,
+            'status': 'error',
+            'exit_code': 2,
+            'error': f'invalid older_than_hours: {raw_older_hours!r} (must be finite and positive)',
+        }
+    if not math.isfinite(older_hours) or older_hours <= 0:
+        return {
+            'host': host,
+            'role': role,
+            'status': 'error',
+            'exit_code': 2,
+            'error': f'invalid older_than_hours: {raw_older_hours!r} (must be finite and positive)',
+        }
     cutoff = now - older_hours * 3600.0
     raw_trash_age = payload.get('gc_trash_max_age_secs')
-    gc_trash_max_age_secs = (
-        float(raw_trash_age) if raw_trash_age is not None and float(raw_trash_age) > 0 else GC_TRASH_SWEEP_AGE_SECS
-    )
+    if raw_trash_age is not None:
+        try:
+            if isinstance(raw_trash_age, bool):
+                raise ValueError('gc_trash_max_age_secs must be finite')
+            parsed_trash_age = float(raw_trash_age)
+        except (TypeError, ValueError):
+            return {
+                'host': host,
+                'role': role,
+                'status': 'error',
+                'exit_code': 2,
+                'error': f'invalid gc_trash_max_age_secs: {raw_trash_age!r} (must be finite)',
+            }
+        if not math.isfinite(parsed_trash_age):
+            return {
+                'host': host,
+                'role': role,
+                'status': 'error',
+                'exit_code': 2,
+                'error': f'invalid gc_trash_max_age_secs: {raw_trash_age!r} (must be finite)',
+            }
+        gc_trash_max_age_secs = parsed_trash_age if parsed_trash_age > 0 else GC_TRASH_SWEEP_AGE_SECS
+    else:
+        gc_trash_max_age_secs = GC_TRASH_SWEEP_AGE_SECS
     trash_cutoff = now - gc_trash_max_age_secs
     keep_newest = int(payload.get('keep_newest_placements', 10))
     no_placement_prune = bool(payload.get('no_placement_prune', False))
@@ -12309,6 +12431,8 @@ def run_host_agent(payload: dict) -> dict:
                 current_dev_toolchain=current_dev_toolchain,
                 current_base_digests=current_base_digests,
                 current_release_tag=current_release_tag,
+                wip_liveness_block_reasons=wip_liveness_block_reasons,
+                wip_liveness_blocks=wip_liveness_blocks,
             )
             warnings.extend(dk_warnings)
 
@@ -14104,6 +14228,8 @@ def run_host_agent(payload: dict) -> dict:
                 current_dev_toolchain=current_dev_toolchain,
                 current_base_digests=current_base_digests,
                 current_release_tag=current_release_tag,
+                wip_liveness_block_reasons=wip_liveness_block_reasons,
+                wip_liveness_blocks=wip_liveness_blocks,
             )
             warnings.extend(dk_warnings)
             kept_out.extend(docker_kept)
@@ -14242,7 +14368,10 @@ def run_host_agent(payload: dict) -> dict:
                         })
                         continue
 
-                    rm_targets = live_tags if live_tags else [img_id]
+                    # NEVER pass `-f` and NEVER delete by mutable tag name: always delete by the
+                    # approved immutable image ID with `--no-prune` so concurrent re-tags cannot hit
+                    # a different image and unapproved untagged parents are never implicitly pruned.
+                    rm_cmd = [docker_bin, 'image', 'rm', '--no-prune', img_id]
                     intent_row = {
                         'timestamp_utc': utc_stamp(),
                         'run_id': run_id,
@@ -14253,6 +14382,8 @@ def run_host_agent(payload: dict) -> dict:
                         'host': host,
                         'kind': 'docker_image',
                         'image_id': img_id,
+                        'rm_target': img_id,
+                        'no_prune': True,
                         'repo_tags': live_tags,
                         'target': d_item['target'],
                         'bytes': int(d_item.get('bytes', 0)),
@@ -14265,18 +14396,30 @@ def run_host_agent(payload: dict) -> dict:
 
                     dk_status = 'removed'
                     dk_err = ''
+                    dk_skip_reason = ''
+                    dk_detail = ''
                     try:
-                        # NEVER pass `-f` to `docker image rm` so Docker daemon enforces container safety!
                         rm_res = subprocess.run(
-                            [docker_bin, 'image', 'rm', *rm_targets],
+                            rm_cmd,
                             capture_output=True, text=True, timeout=120,
                         )
                         if rm_res.returncode != 0:
-                            dk_status = 'error'
-                            dk_err = f'docker image rm {d_item["target"]} ({img_id[:19]}) failed: {rm_res.stderr.strip()}'
+                            stderr_clean = (rm_res.stderr or '').strip()
+                            conflict_reason = _classify_docker_image_rm_conflict(stderr_clean)
+                            if conflict_reason is not None:
+                                dk_status = 'skipped'
+                                dk_skip_reason = conflict_reason
+                                dk_detail = stderr_clean
+                            elif 'no such image' in stderr_clean.lower():
+                                dk_status = 'skipped'
+                                dk_skip_reason = 'docker_image_already_gone'
+                                dk_detail = stderr_clean
+                            else:
+                                dk_status = 'error'
+                                dk_err = f'docker image rm --no-prune {d_item["target"]} ({img_id[:19]}) failed: {stderr_clean}'
                     except (OSError, subprocess.SubprocessError) as error:
                         dk_status = 'error'
-                        dk_err = f'docker image rm {d_item["target"]} failed: {error}'
+                        dk_err = f'docker image rm --no-prune {d_item["target"]} failed: {error}'
 
                     est_b = int(d_item.get('bytes', 0))
                     result_row = {
@@ -14289,12 +14432,18 @@ def run_host_agent(payload: dict) -> dict:
                         'host': host,
                         'kind': 'docker_image',
                         'image_id': img_id,
+                        'rm_target': img_id,
+                        'no_prune': True,
                         'repo_tags': live_tags,
                         'target': d_item['target'],
                         'bytes': est_b if dk_status == 'removed' else 0,
                         'reason': d_item.get('reason', ''),
                         'result': dk_status,
                     }
+                    if dk_skip_reason:
+                        result_row['skip_reason'] = dk_skip_reason
+                    if dk_detail:
+                        result_row['detail'] = dk_detail
                     if dk_err:
                         result_row['error'] = dk_err
                     try:
@@ -14310,6 +14459,12 @@ def run_host_agent(payload: dict) -> dict:
                         if req_img_deps:
                             out_meta['unlocked_by_container_ids'] = req_img_deps
                         removed.append({**d_item, 'meta': out_meta, 'result': 'removed'})
+                    elif dk_status == 'skipped':
+                        if dk_skip_reason != 'docker_image_already_gone':
+                            kept_out.append({
+                                **d_item,
+                                'reasons': [dk_skip_reason],
+                            })
                     else:
                         errors.append(dk_err)
 
@@ -14440,7 +14595,7 @@ def run_host_agent(payload: dict) -> dict:
                 ),
                 'kept_containers': len(kept_containers),
                 'kept_paths': len(fs_kept) + len(bc_kept) + trash_kept_count,
-                'kept_docker_images': sum(1 for d in docker_kept if d.get('kind') == 'docker_image'),
+                'kept_docker_images': sum(1 for d in kept_out if d.get('kind') == 'docker_image'),
                 'removed_containers': removed_containers,
                 'removed_paths': removed_paths,
                 'removed_build_caches': removed_build_caches,

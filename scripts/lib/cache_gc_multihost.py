@@ -35,6 +35,7 @@ import datetime as dt
 import getpass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -809,6 +810,44 @@ _MULTIHOST_UNSCOPED_CUE_RE = re.compile(
 )
 _REMOTE_EXEC_CMD_RE = re.compile(r'(?:^|[\s;|&(])(?:ssh|scp|rsync)\b')
 _REMOTE_EXEC_VAR_LINE_RE = re.compile(r'(?:^|[\s;|&(])(?:ssh|scp|rsync)\b[^\n;]*\$')
+_UNINSPECTED_EXEC_SCAN_REASONS = frozenset({
+    'missing',
+    'unreadable',
+    'non_regular',
+    'truncated',
+    'outside_allowed_roots',
+    'realpath_error',
+    'unresolved_relative',
+    'max_depth_exceeded',
+    'file_cap_exceeded',
+})
+
+
+def _scan_failure_leaves_exec_uninspected(
+    failures: list[dict] | None,
+    scan_meta: dict | None = None,
+) -> bool:
+    """Return True whenever a script-scan failure left executable content uninspected."""
+    if isinstance(scan_meta, dict) and scan_meta.get('top_level_failure'):
+        return True
+    if not failures:
+        return False
+    for sf in failures:
+        if not isinstance(sf, dict):
+            return True
+        reason = str(sf.get('reason') or '').strip()
+        if not reason or reason in _UNINSPECTED_EXEC_SCAN_REASONS:
+            return True
+    return False
+
+
+def _validate_finite_positive_float(val: object, flag_name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ConfigError(f'{flag_name} must be finite and positive')
+    fval = float(val)
+    if not math.isfinite(fval) or fval <= 0:
+        raise ConfigError(f'{flag_name} must be finite and positive')
+    return fval
 
 
 def _extract_top_level_resource_exec_locks(command: str) -> list[str] | None:
@@ -895,13 +934,24 @@ def _infer_coordinator_job_scope_hosts(
     command: str,
     workdir: str,
     scan_meta: dict | None = None,
+    failures: list[dict] | None = None,
 ) -> list[str] | None:
     """Scope coordinator-side script-scan failures by host & job relevance, failing closed when uncertain.
 
-    Returns a sorted list of host names (always including ``inventory.coordinator_host``) when the
-    job/ticket has explicit, mappable PeerSwarm locks and zero unscoped multi-host/remote cues;
-    otherwise returns ``None`` so all cluster hosts fail closed conservatively.
+    Fail-closed contract:
+    - Any scan failure that leaves executable content uninspected (missing, unreadable, non-regular,
+      truncated, outside allowed roots, unresolved, or depth/file-capped script/sourced file) MUST
+      stay cluster-wide (``None``). An advisory PeerSwarm resource lock does not restrict where an
+      unread wrapper can execute work, and the unread script itself may be the only place that
+      names a remote host.
+    - Narrowing to a host subset is permitted ONLY when trustworthy non-script job metadata
+      establishes the execution scope (handled separately for validated ``peerswarm gc|disk --host``
+      drivers and non-coordinator ``jobs.host`` workers) or when no executable content was left
+      uninspected AND explicit mappable locks + zero remote/multi-host cues hold.
     """
+    if _scan_failure_leaves_exec_uninspected(failures, scan_meta):
+        return None
+
     explicit_locks: list[str] = [str(x).strip() for x in jlocks if str(x).strip()]
     cmd_locks = _extract_top_level_resource_exec_locks(command)
     if cmd_locks:
@@ -932,10 +982,8 @@ def _infer_coordinator_job_scope_hosts(
     if _MULTIHOST_UNSCOPED_CUE_RE.search(combined):
         return None
 
-    top_level_failure = bool(isinstance(scan_meta, dict) and scan_meta.get('top_level_failure'))
-    if _REMOTE_EXEC_CMD_RE.search(combined):
-        if top_level_failure or _REMOTE_EXEC_VAR_LINE_RE.search(combined):
-            return None
+    if _REMOTE_EXEC_CMD_RE.search(combined) and _REMOTE_EXEC_VAR_LINE_RE.search(combined):
+        return None
 
     mentioned_remote: set[str] = set()
     for h in inventory.hosts:
@@ -1336,6 +1384,7 @@ def load_peerswarm_liveness(
                         command=jcmd,
                         workdir=jworkdir,
                         scan_meta=job_scan_meta,
+                        failures=script_failures,
                     )
                 record_liveness_scan_failures(
                     script_failures,
@@ -1548,6 +1597,7 @@ def load_peerswarm_liveness(
                     command=command,
                     workdir=effective_ticket_workdir,
                     scan_meta=t_scan_meta,
+                    failures=t_script_failures,
                 )
                 record_liveness_scan_failures(
                     t_script_failures,
@@ -1610,6 +1660,7 @@ def load_peerswarm_liveness(
                                 command=linked['command'],
                                 workdir=linked['workdir'],
                                 scan_meta=l_scan_meta,
+                                failures=l_failures,
                             )
                             record_liveness_scan_failures(
                                 l_failures,
@@ -2698,8 +2749,7 @@ def load_and_validate_plan_in(
     allow_busy: bool = False,
 ) -> dict[str, dict]:
     """Load & strictly validate a reviewed --plan JSON artifact for --apply --plan-in FILE (I8)."""
-    if max_age_minutes <= 0:
-        raise ConfigError('--plan-max-age-minutes must be positive')
+    max_age_minutes = _validate_finite_positive_float(max_age_minutes, '--plan-max-age-minutes')
     if not plan_path.is_file():
         raise ConfigError(f'--plan-in file not found: {plan_path}')
     try:
@@ -3505,7 +3555,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
     if scan_failures:
         lines.append(
             f"WARNING: active script scan incomplete ({len(scan_failures)} failure(s); "
-            f"scoped WIP containers, wip_root, and wip_run removal BLOCKED fail-closed):"
+            f"scoped WIP containers, wip_root, wip_run, and Docker image/build-cache removal BLOCKED fail-closed):"
         )
         for sf in scan_failures[:12]:
             scope_parts: list[str] = []
@@ -3643,6 +3693,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'locked by active wip-cards',
                             'used_by_container', 'protected_base_image', 'protected_latest_tag',
                             'protected_current_release_tag', 'protected_current_dev_toolchain',
+                            'unmanaged_digest_pinned_image', 'docker_image_rm_conflict',
                             'active_docker_build_process', 'dependent_container_not_removed',
                         ))
                         for r in rs
@@ -3732,8 +3783,8 @@ def run_multihost_gc(
     kache_bin: str | None = None,
 ) -> tuple[int, dict]:
     """Run read-only --plan (default) or explicit --apply across selected CuteAFD build hosts."""
-    if older_than_hours <= 0:
-        raise ConfigError('--older-than-hours must be positive')
+    older_than_hours = _validate_finite_positive_float(older_than_hours, '--older-than-hours')
+    plan_max_age_minutes = _validate_finite_positive_float(plan_max_age_minutes, '--plan-max-age-minutes')
     if keep_newest_placements < 0:
         raise ConfigError('--keep-newest must be non-negative')
     if plan_in is not None and not apply:
@@ -3980,7 +4031,7 @@ def run_multihost_gc(
     if liveness.script_scan_failures:
         host_agent.log(
             f'active script scan incomplete ({len(liveness.script_scan_failures)} failure(s)); '
-            f'blocking scoped WIP container/wip_root/wip_run removal fail-closed'
+            f'blocking scoped WIP container/wip_root/wip_run and Docker image/build-cache removal fail-closed'
         )
 
     # Validate coordinator evidence-pins.json BEFORE touching any host!
