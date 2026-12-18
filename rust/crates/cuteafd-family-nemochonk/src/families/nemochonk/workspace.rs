@@ -6,7 +6,7 @@ use crate::shared::memory::{
     device::{Allocation, Device},
     HostAllocation, Tag,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_nemochonk::families::nemochonk::{
     cache::align,
@@ -15,6 +15,7 @@ use cuteafd_loader_nemochonk::families::nemochonk::{
 };
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::mem::ManuallyDrop;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceError {
@@ -261,14 +262,36 @@ impl Stage {
     }
 }
 
+/// Lifecycle state of [`MtpDraftStaging`]'s pinned host storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftStagingState {
+    /// Quiescent: no async H2D copies from this staging are in flight; safe to reuse and free.
+    Idle,
+    /// At least one async H2D copy was enqueued (or attempted) in the active round and consumer
+    /// stream(s) have not yet proven quiescent. Each `(step, plane)` slice is single-use, new
+    /// rounds fail closed, and dropping in this state retains/quarantines the pinned storage.
+    InFlight,
+    /// A previous draft round failed or unwound before consumer streams drained; NO slice may be
+    /// written or reused until ordered recovery drains cleanly, and dropping retains/quarantines
+    /// the pinned storage rather than freeing host memory behind live GPU DMA.
+    Dirty,
+    /// Ordered recovery drain failed (or staging was dropped while unreleased); permanently
+    /// unavailable for reuse and permanently retained (never freed).
+    Retained,
+}
+
 /// Per-step pinned host staging (`nemochonk.mtp.draft.staging`) for device-side MTP
 /// drafting (`step = 0..MTP_MAX_DRAFTS`): each step owns disjoint pinned slices for
 /// every host-written MTP plane so depth-3 enqueue issues asynchronous H2D copies into
 /// the fixed graphed device operands with zero inter-step `cudaEventSynchronize` waits.
 pub struct MtpDraftStaging<'a> {
-    allocation: HostAllocation<'a>,
+    /// Wrapped in [`ManuallyDrop`] so [`Drop`] never frees host memory while GPU DMA may still
+    /// read it (`state != Idle` or library quarantined after failed drain).
+    allocation: ManuallyDrop<HostAllocation<'a>>,
     step_stride: usize,
-    planes: BTreeMap<&'static str, (usize, usize)>,
+    planes: BTreeMap<&'static str, (usize, usize, u8)>,
+    state: Cell<DraftStagingState>,
+    used_slices: Cell<u32>,
 }
 
 impl<'a> MtpDraftStaging<'a> {
@@ -288,6 +311,13 @@ impl<'a> MtpDraftStaging<'a> {
             "NemoChonk MTP draft staging step carves {step_stride} B of a {expected_step} B charge"
         );
         let steps = usize::try_from(workspace::MTP_MAX_DRAFTS)?;
+        ensure!(
+            steps
+                .checked_mul(carved.len())
+                .is_some_and(|bits| bits <= u32::BITS as usize),
+            "NemoChonk MTP draft staging slice count ({steps} x {}) exceeds tracking bitmask",
+            carved.len()
+        );
         let total = step_stride
             .checked_mul(steps)
             .context("NemoChonk MTP draft staging total overflows")?;
@@ -296,15 +326,19 @@ impl<'a> MtpDraftStaging<'a> {
             total as u64 == charged,
             "NemoChonk MTP draft staging carves {total} B of a {charged} B charge"
         );
-        let allocation = HostAllocation::new(library, total, Tag::staging("nemochonk.mtp.draft.staging"))?;
+        let allocation =
+            HostAllocation::new(library, total, Tag::staging("nemochonk.mtp.draft.staging"))?;
         let planes = carved
             .into_iter()
-            .map(|(name, offset, bytes)| (name, (offset, bytes)))
+            .enumerate()
+            .map(|(plane_idx, (name, offset, bytes))| (name, (offset, bytes, plane_idx as u8)))
             .collect();
         Ok(Self {
-            allocation,
+            allocation: ManuallyDrop::new(allocation),
             step_stride,
             planes,
+            state: Cell::new(DraftStagingState::Idle),
+            used_slices: Cell::new(0),
         })
     }
 
@@ -312,13 +346,44 @@ impl<'a> MtpDraftStaging<'a> {
         self.allocation.buffer.bytes
     }
 
-    pub fn step_range(&self, step: usize, plane: &'static str) -> Result<(usize, usize)> {
+    pub fn state(&self) -> DraftStagingState {
+        self.state.get()
+    }
+
+    /// Fail closed unless this staging buffer is quiescent (`Idle`) and its native library has not
+    /// been quarantined after a failed drain.
+    pub fn ensure_idle(&self) -> Result<()> {
+        ensure!(
+            !self.allocation.library.is_quarantined_after_failed_drain(),
+            "NemoChonk MTP draft staging unavailable: native library is quarantined after failed drain"
+        );
+        match self.state.get() {
+            DraftStagingState::Idle => {
+                ensure!(
+                    self.used_slices.get() == 0,
+                    "NemoChonk MTP draft staging has unreleased slices while Idle"
+                );
+                Ok(())
+            }
+            DraftStagingState::InFlight => bail!(
+                "NemoChonk MTP draft staging is in flight and cannot be reused before consumer streams drain"
+            ),
+            DraftStagingState::Dirty => bail!(
+                "NemoChonk MTP draft staging is unreleased after an earlier error and cannot be reused before ordered recovery drains"
+            ),
+            DraftStagingState::Retained => bail!(
+                "NemoChonk MTP draft staging is permanently retained/quarantined after a failed drain"
+            ),
+        }
+    }
+
+    fn step_slot(&self, step: usize, plane: &'static str) -> Result<(usize, usize, u32)> {
         let steps = usize::try_from(workspace::MTP_MAX_DRAFTS)?;
         ensure!(
             step < steps,
             "NemoChonk MTP draft staging step {step} outside 0..{steps}"
         );
-        let &(offset, bytes) = self.planes.get(plane).ok_or(WorkspaceError::Plane {
+        let &(offset, bytes, plane_idx) = self.planes.get(plane).ok_or(WorkspaceError::Plane {
             owner: "nemochonk.mtp.draft.staging",
             plane,
         })?;
@@ -332,11 +397,21 @@ impl<'a> MtpDraftStaging<'a> {
                 .is_some_and(|end| end <= self.allocation.buffer.bytes),
             "NemoChonk MTP draft staging range exceeds allocation"
         );
+        let bit = step * self.planes.len() + usize::from(plane_idx);
+        Ok((start, bytes, 1u32 << bit))
+    }
+
+    pub fn step_range(&self, step: usize, plane: &'static str) -> Result<(usize, usize)> {
+        let (start, bytes, _) = self.step_slot(step, plane)?;
         Ok((start, bytes))
     }
 
     /// Copy `data` into step `step`'s disjoint pinned slice for `plane` and enqueue an
     /// asynchronous H2D copy into `dst` on `stream` without host synchronization.
+    ///
+    /// Marks this staging buffer [`DraftStagingState::InFlight`] and claims `(step, plane)` before
+    /// issuing the async copy; reusing a claimed slice before drain or writing into `Dirty` /
+    /// `Retained` staging fails closed.
     ///
     /// # Safety
     /// - `dst` and `stream` belong to the current device and remain live through stream drain.
@@ -352,10 +427,28 @@ impl<'a> MtpDraftStaging<'a> {
         data: &[u8],
         stream: *mut std::ffi::c_void,
     ) -> Result<()> {
+        ensure!(
+            !library.is_quarantined_after_failed_drain()
+                && !self.allocation.library.is_quarantined_after_failed_drain(),
+            "NemoChonk MTP draft staging upload refused: native library is quarantined after failed drain"
+        );
+        match self.state.get() {
+            DraftStagingState::Idle | DraftStagingState::InFlight => {}
+            DraftStagingState::Dirty => bail!(
+                "NemoChonk MTP draft staging upload refused: staging is unreleased after an earlier error"
+            ),
+            DraftStagingState::Retained => bail!(
+                "NemoChonk MTP draft staging upload refused: staging is permanently retained after failed drain"
+            ),
+        }
+        let (start, capacity, mask) = self.step_slot(step, plane)?;
+        ensure!(
+            self.used_slices.get() & mask == 0,
+            "NemoChonk MTP draft staging step {step} plane {plane} slice is already in flight before drain"
+        );
         if data.is_empty() {
             return Ok(());
         }
-        let (start, capacity) = self.step_range(step, plane)?;
         ensure!(
             data.len() <= capacity && data.len() <= dst.bytes,
             "NemoChonk MTP draft staging step {step} plane {plane} upload of {} B exceeds {capacity}/{} B",
@@ -373,9 +466,61 @@ impl<'a> MtpDraftStaging<'a> {
             bytes: data.len(),
             ..self.allocation.buffer
         };
-        // SAFETY: pinned `src` survives until the round drains consumer streams; `dst` is ordered on `stream`.
+        // Mark the slice and buffer in-flight BEFORE issuing the async H2D copy so any enqueue
+        // error or unwind keeps this pinned storage unreleased until ordered recovery drains.
+        self.used_slices.set(self.used_slices.get() | mask);
+        self.state.set(DraftStagingState::InFlight);
+        // SAFETY: pinned `src` survives until the round (or ordered recovery) drains all consumer
+        // streams; `dst` is ordered on `stream`.
         unsafe { library.copy_host_buffer_h2d_async(dst, src, data.len(), stream) }
             .with_context(|| format!("NemoChonk MTP draft step {step} staging upload of {plane}"))
+    }
+
+    /// Seal an in-flight round as `Dirty` on error/unwind so no slice may be written until
+    /// ordered recovery completes cleanly. Leaves `Idle`, `Dirty`, and `Retained` unchanged.
+    pub fn mark_unreleased_on_error(&self) {
+        if self.state.get() == DraftStagingState::InFlight {
+            self.state.set(DraftStagingState::Dirty);
+        }
+    }
+
+    /// Release this staging back to [`DraftStagingState::Idle`] ONLY after all consumer GPU
+    /// streams (`head` and, on TP2, `rank 0`) have drained cleanly. Refuses to clear `Retained`.
+    pub fn mark_drained(&self) -> Result<()> {
+        ensure!(
+            !self.allocation.library.is_quarantined_after_failed_drain(),
+            "NemoChonk MTP draft staging cannot be marked drained: native library is quarantined"
+        );
+        ensure!(
+            self.state.get() != DraftStagingState::Retained,
+            "NemoChonk MTP draft staging is permanently retained after failed drain"
+        );
+        self.used_slices.set(0);
+        self.state.set(DraftStagingState::Idle);
+        Ok(())
+    }
+
+    /// Permanently quarantine/retain this pinned staging storage after a failed drain or
+    /// un-drained drop so host memory backing live GPU DMA is never freed or reused.
+    pub fn retain(&self) {
+        self.state.set(DraftStagingState::Retained);
+        self.allocation.library.quarantine_module_after_failed_drain();
+    }
+
+    /// Finalize staging state at the end of ordered terminal teardown:
+    /// - `drained == true` releases `InFlight` / `Dirty` staging back to `Idle` (never clearing a
+    ///   previously `Retained` / quarantined buffer).
+    /// - `drained == false` permanently retains/quarantines the pinned storage.
+    pub fn finish_terminal(&self, drained: bool) {
+        if drained
+            && self.state.get() != DraftStagingState::Retained
+            && !self.allocation.library.is_quarantined_after_failed_drain()
+        {
+            self.used_slices.set(0);
+            self.state.set(DraftStagingState::Idle);
+        } else {
+            self.retain();
+        }
     }
 
     #[cfg(test)]
@@ -383,6 +528,28 @@ impl<'a> MtpDraftStaging<'a> {
         let (start, capacity) = self.step_range(step, plane)?;
         ensure!(len <= capacity, "slice {len} exceeds {capacity}");
         Ok(&self.allocation.bytes()[start..start + len])
+    }
+}
+
+impl Drop for MtpDraftStaging<'_> {
+    fn drop(&mut self) {
+        if self.state.get() != DraftStagingState::Idle
+            || self.allocation.library.is_quarantined_after_failed_drain()
+        {
+            // Pinned staging may still feed queued async H2D copies on GPU streams.
+            // Retain/quarantine it irreversibly instead of freeing host memory backing live DMA.
+            self.retain();
+            tracing::error!(
+                bytes = self.allocation.buffer.bytes,
+                "retaining unreleased NemoChonk MTP pinned draft staging instead of freeing"
+            );
+            return;
+        }
+        // SAFETY: `state == Idle` and the native library is not quarantined; no GPU copy can
+        // still read this pinned allocation.
+        unsafe {
+            ManuallyDrop::drop(&mut self.allocation);
+        }
     }
 }
 
@@ -441,6 +608,89 @@ mod tests {
             workspace::mtp_draft_staging_bytes(&cfg, 64, 1_048_576)?
         );
         assert!(step_carved.windows(2).all(|w| w[0].1 + w[0].2 <= w[1].1 && w[1].1 % 256 == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn mtp_draft_staging_drop_while_in_flight_or_dirty_retains_without_freeing() -> Result<()> {
+        use crate::shared::memory::device::Stream;
+
+        let cfg = nano_config();
+        let context = 4 * 64;
+        let decode_rows = 8usize;
+
+        // 1. Dropping directly while `InFlight` (e.g. unexpected unwind) MUST retain/quarantine
+        //    pinned host memory without calling `free_host_buffer`.
+        for mark_dirty in [false, true] {
+            let fixture =
+                cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            let device = Device { library: &library, id: 0 };
+            let stream = Stream::new(device)?;
+            let ws = Workspace::mtp(device, &cfg, context, decode_rows, decode_rows)?;
+            let staging = MtpDraftStaging::allocate(&library, &cfg, context, decode_rows)?;
+            assert_eq!(staging.state(), DraftStagingState::Idle);
+            unsafe {
+                staging.upload(
+                    &library,
+                    0,
+                    "seqlens",
+                    ws.plane("seqlens")?,
+                    &1i32.to_le_bytes(),
+                    stream.raw,
+                )?;
+            }
+            assert_eq!(staging.state(), DraftStagingState::InFlight);
+            if mark_dirty {
+                staging.mark_unreleased_on_error();
+                assert_eq!(staging.state(), DraftStagingState::Dirty);
+            }
+            assert!(!library.is_quarantined_after_failed_drain());
+            let frees_before = fixture.events()?.matches('F').count();
+            drop(staging);
+            assert_eq!(
+                fixture.events()?.matches('F').count(),
+                frees_before,
+                "dropping unreleased staging (dirty={mark_dirty}) must not free pinned host storage"
+            );
+            assert!(
+                library.is_quarantined_after_failed_drain(),
+                "dropping unreleased staging (dirty={mark_dirty}) must quarantine the library"
+            );
+        }
+
+        // 2. Positive control: dropping after stream drain + `mark_drained()` frees cleanly.
+        {
+            let fixture =
+                cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            let device = Device { library: &library, id: 0 };
+            let stream = Stream::new(device)?;
+            let ws = Workspace::mtp(device, &cfg, context, decode_rows, decode_rows)?;
+            let staging = MtpDraftStaging::allocate(&library, &cfg, context, decode_rows)?;
+            unsafe {
+                staging.upload(
+                    &library,
+                    0,
+                    "seqlens",
+                    ws.plane("seqlens")?,
+                    &1i32.to_le_bytes(),
+                    stream.raw,
+                )?;
+            }
+            stream.drain()?;
+            staging.mark_drained()?;
+            assert_eq!(staging.state(), DraftStagingState::Idle);
+            let frees_before = fixture.events()?.matches('F').count();
+            drop(staging);
+            assert_eq!(
+                fixture.events()?.matches('F').count(),
+                frees_before + 1,
+                "dropping cleanly drained Idle staging must free pinned host storage"
+            );
+            assert!(!library.is_quarantined_after_failed_drain());
+        }
+
         Ok(())
     }
 }

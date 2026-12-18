@@ -34,7 +34,7 @@ use crate::shared::{
         device::{copy_device_ordered, Allocation, Stream},
         Tag,
     },
-    peer_split::{PeerExchange, RankDevice},
+    peer_split::{drain_all, finish_all, publish_all, PeerExchange, RankDevice, TerminalOwner},
     prefill_pipeline::{FfnRoute, Unit},
     prefix::view,
     qwen::validate_commit_table,
@@ -2042,36 +2042,51 @@ impl<'a> NemoChonkExecution<'a> {
             graphs.abandon();
         }
         self.graph_active = false;
-        if let Some(peer) = &self.peer {
-            peer.publish_abort()?;
+        struct LiveHooks<'r, 'a> {
+            device0: crate::shared::memory::device::Device<'a>,
+            ranks: &'r [Rank<'a>],
+            spark: &'r mut Option<super::experts::SparkExperts<'a>>,
+            graphs: &'r mut Option<JoinedGraphs<'a>>,
         }
-        let drain_result = (|| -> Result<()> {
-            let device0 = self.ranks[0].stream.device;
-            if let Some(spark) = self.experts.spark.as_mut() {
-                device0.run(|| spark.link().terminal_quiesce())?;
+        impl TerminalHooks for LiveHooks<'_, '_> {
+            fn quiesce_spark(&mut self) -> Result<()> {
+                if let Some(spark) = self.spark.as_mut() {
+                    self.device0.run(|| spark.link().terminal_quiesce())?;
+                }
+                Ok(())
             }
-            if let Some(peer) = &self.peer {
-                peer.drain_compute()?;
-            } else {
-                self.drain()?;
+            fn drain_local(&mut self) -> Result<()> {
+                for rank in self.ranks {
+                    rank.stream.drain()?;
+                }
+                Ok(())
             }
-            if let Some(spark) = self.experts.spark.as_mut() {
-                let link = spark.link();
-                device0.run(|| {
-                    link.terminal_drain_copies()?;
-                    link.terminal_release()
-                })?;
+            fn finish_post_compute(&mut self) -> Result<()> {
+                if let Some(spark) = self.spark.as_mut() {
+                    let link = spark.link();
+                    self.device0.run(|| {
+                        link.terminal_drain_copies()?;
+                        link.terminal_release()
+                    })?;
+                }
+                if let Some(graphs) = self.graphs.as_mut() {
+                    // SAFETY: every lane stream and Spark consumer drained above.
+                    unsafe { graphs.clear_drained()? };
+                }
+                Ok(())
             }
-            if let Some(graphs) = &mut self.graphs {
-                // SAFETY: every lane stream and Spark consumer drained above.
-                unsafe { graphs.clear_drained()? };
-            }
-            Ok(())
-        })();
-        if let Some(peer) = &self.peer {
-            peer.finish_terminal(drain_result.is_ok());
         }
-        drain_result
+        let mut hooks = LiveHooks {
+            device0: self.ranks[0].stream.device,
+            ranks: &self.ranks,
+            spark: &mut self.experts.spark,
+            graphs: &mut self.graphs,
+        };
+        run_terminal_teardown(
+            self.peer.as_ref(),
+            &mut hooks,
+            self.mtp.as_ref().map(NemoChonkMtp::draft_staging),
+        )
     }
 
     fn drain(&self) -> Result<()> {
@@ -2080,6 +2095,46 @@ impl<'a> NemoChonkExecution<'a> {
         }
         Ok(())
     }
+}
+
+pub(super) trait TerminalHooks {
+    fn quiesce_spark(&mut self) -> Result<()>;
+    fn drain_local(&mut self) -> Result<()>;
+    fn finish_post_compute(&mut self) -> Result<()>;
+}
+
+/// Ordered terminal teardown obeying [`crate::shared::peer_split::TerminalOwner`]:
+/// 1. Publish peer abort words (so any blocked TP2 wait unblocks before any compute drain).
+/// 2. Quiesce Spark RDMA links before draining compute streams.
+/// 3. Drain compute streams (`peer.drain_compute()` on TP2: both `rank 0` and `head`; otherwise
+///    `hooks.drain_local()` on 1×RTX).
+/// 4. Drain external Spark copies / release registrations and clear drained graphs.
+/// 5. Finish peer terminal state and finalize `MtpDraftStaging` (`Idle` after clean drain;
+///    permanently `Retained` + library quarantine on any teardown failure so `Drop` never frees
+///    pinned host memory backing potentially live GPU DMA).
+pub(super) fn run_terminal_teardown(
+    peer: Option<&PeerExchange<'_>>,
+    hooks: &mut impl TerminalHooks,
+    draft_staging: Option<&workspace::MtpDraftStaging<'_>>,
+) -> Result<()> {
+    let owners: Vec<&dyn TerminalOwner> = peer
+        .into_iter()
+        .map(|p| p as &dyn TerminalOwner)
+        .collect();
+    let result = (|| {
+        publish_all(&owners)?;
+        hooks.quiesce_spark()?;
+        drain_all(&owners)?;
+        if peer.is_none() {
+            hooks.drain_local()?;
+        }
+        hooks.finish_post_compute()
+    })();
+    finish_all(&owners, result.is_ok());
+    if let Some(staging) = draft_staging {
+        staging.finish_terminal(result.is_ok());
+    }
+    result
 }
 
 impl Drop for NemoChonkExecution<'_> {
@@ -2549,6 +2604,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
     }
 
     fn mtp_draft_device(&mut self, proposals: &[Propose]) -> Result<Vec<Vec<u32>>> {
+        self.require_live()?;
         ensure!(
             !self.graph_active && self.verified.is_none(),
             "NemoChonk MTP draft inside an open step"
@@ -3270,5 +3326,622 @@ pub(super) mod tests {
             }
         }
         sim.verify();
+    }
+
+    #[test]
+    fn mtp_draft_failure_publishes_peer_abort_and_quiesces_spark_before_draining_streams_and_blocks_reuse(
+    ) -> Result<()> {
+        use crate::families::nemochonk::{
+            mtp::{run_device_draft_round, MtpTables, Propose, DRAFTS},
+            workspace::{DraftStagingState, MtpDraftStaging},
+        };
+        use crate::shared::{
+            experts::rtx::pair::{submit, StepFailure},
+            memory::device::Device,
+            peer_split::TerminalState,
+            speculation::nextn::{NextnCache, NextnPages, PageOrder},
+        };
+        use cuteafd_engine::prefix::TailCopy;
+
+        struct NoopOrder;
+        impl PageOrder for NoopOrder {
+            fn enqueue(&self, _: &[TailCopy]) -> Result<()> {
+                Ok(())
+            }
+            fn drain(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let cfg = crate::families::nemochonk::options::tests::nano_config();
+        let context = 4 * PAGE;
+        let decode_rows = 8usize;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.peer_ordering_model(&library)?;
+        fixture.peer_wait_timeouts(&library)?;
+
+        let dev0 = Device { library: &library, id: 0 };
+        let dev1 = Device { library: &library, id: 1 };
+        let stream0 = Stream::new(dev0)?;
+        let stream1 = Stream::new(dev1)?;
+        let ws0 = Workspace::mtp(dev0, &cfg, context, decode_rows, decode_rows)?;
+        let ws1 = Workspace::mtp(dev1, &cfg, context, decode_rows, decode_rows)?;
+        let peer = dev0.run(|| {
+            PeerExchange::new_abortable_sized(
+                &library,
+                [
+                    RankDevice { device: 0, stream: stream0.raw },
+                    RankDevice { device: 1, stream: stream1.raw },
+                ],
+                &[4096, 4096],
+                4096,
+            )
+        })?;
+        let draft_staging = MtpDraftStaging::allocate(&library, &cfg, context, decode_rows)?;
+
+        let table = NextnPages::new(16 * PAGE, 2, context, 0x9988, DRAFTS, decode_rows)?;
+        let cache = NextnCache::new(table, NoopOrder);
+        cache.table().reset(0)?;
+        cache.table().admit(0, 64)?;
+        let update = cache.table().update(0, 0, &[10, 11, 12, 13])?;
+        cache.table().finish(update, true)?;
+
+        let proposals = [Propose {
+            slot: 0,
+            frontier: 4,
+            anchor: 100,
+            depth: 3,
+        }];
+        let draft_in_use = std::cell::Cell::new(false);
+        let terminal = std::cell::RefCell::new(Terminal::Live);
+        let trace = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let before_draft = fixture.events()?;
+        let teardown_start = std::cell::Cell::new(0usize);
+
+        let err = submit(
+            || {
+                ensure!(*terminal.borrow() == Terminal::Live, "not live");
+                peer.require_live()
+            },
+            || {
+                // Capture pre-teardown state BEFORE `run_terminal_teardown` runs:
+                // 1) `mtp.rs` MUST NOT have drained either compute stream or published abort.
+                let during_failed_draft = &fixture.events()?[before_draft.len()..];
+                assert_eq!(
+                    during_failed_draft.matches('s').count(),
+                    0,
+                    "mtp draft failure must not drain head or rank 0 directly: {during_failed_draft}"
+                );
+                assert_eq!(
+                    during_failed_draft.matches('a').count(),
+                    0,
+                    "mtp draft failure must leave abort publication to execution teardown: {during_failed_draft}"
+                );
+                assert_eq!(
+                    during_failed_draft.matches('t').count(),
+                    0,
+                    "no peer wait timeout should occur before teardown: {during_failed_draft}"
+                );
+                // 2) Staging MUST be marked unreleased (`Dirty`) and refuse reuse BEFORE recovery.
+                assert_eq!(draft_staging.state(), DraftStagingState::Dirty);
+                let reuse_idle = draft_staging.ensure_idle().unwrap_err();
+                assert!(
+                    reuse_idle.to_string().contains("unreleased after an earlier error"),
+                    "unexpected reuse error: {reuse_idle:#}"
+                );
+                let reuse_used = dev1
+                    .run(|| unsafe {
+                        draft_staging.upload(
+                            &library,
+                            0,
+                            "seqlens",
+                            ws1.plane("seqlens")?,
+                            &1i32.to_le_bytes(),
+                            stream1.raw,
+                        )
+                    })
+                    .unwrap_err();
+                assert!(
+                    reuse_used.to_string().contains("unreleased after an earlier error"),
+                    "dirty staging must refuse step-0 reuse: {reuse_used:#}"
+                );
+                let reuse_untouched = dev1
+                    .run(|| unsafe {
+                        draft_staging.upload(
+                            &library,
+                            2,
+                            "seqlens",
+                            ws1.plane("seqlens")?,
+                            &2i32.to_le_bytes(),
+                            stream1.raw,
+                        )
+                    })
+                    .unwrap_err();
+                assert!(
+                    reuse_untouched.to_string().contains("unreleased after an earlier error"),
+                    "dirty staging must refuse untouched step-2 reuse: {reuse_untouched:#}"
+                );
+                let reenter = run_device_draft_round(
+                    &cache,
+                    &draft_staging,
+                    &draft_in_use,
+                    &stream1,
+                    true,
+                    &proposals,
+                    |_, _, _, _, _, _| unreachable!("dirty staging must fail before step 0"),
+                    |_| unreachable!(),
+                )
+                .unwrap_err();
+                assert!(
+                    reenter.to_string().contains("unreleased after an earlier error"),
+                    "second draft round before recovery must fail closed: {reenter:#}"
+                );
+
+                // 3) Now run ordered terminal teardown (`publish_abort -> quiesce_spark -> drain_compute -> post_compute`).
+                if let Some(outcome) = terminal.borrow_mut().retire() {
+                    return outcome;
+                }
+                let start_len = fixture.events()?.len();
+                teardown_start.set(start_len);
+                struct TraceHooks<'f, 'a> {
+                    fixture: &'f cuteafd_ffi::native_library_lifetime_fixture::Fixture,
+                    peer: &'f PeerExchange<'a>,
+                    start_len: usize,
+                    trace: &'f std::cell::RefCell<Vec<&'static str>>,
+                }
+                impl TerminalHooks for TraceHooks<'_, '_> {
+                    fn quiesce_spark(&mut self) -> Result<()> {
+                        self.trace.borrow_mut().push("quiesce_spark");
+                        // Peer abort MUST already be published on both ranks BEFORE Spark quiesce,
+                        // and NEITHER compute stream may have drained yet (only the 2 independent
+                        // abort-publisher stream syncs ran during `publish_abort`).
+                        assert_eq!(self.peer.terminal_state(), TerminalState::Aborting);
+                        let ev = &self.fixture.events()?[self.start_len..];
+                        assert_eq!(
+                            ev.matches('a').count(),
+                            2,
+                            "both peer abort words must be published before Spark quiesce: {ev}"
+                        );
+                        assert_eq!(
+                            ev.matches('s').count(),
+                            2,
+                            "compute streams must not drain before Spark quiesce: {ev}"
+                        );
+                        assert_eq!(ev.matches('t').count(), 0, "unexpected timeout: {ev}");
+                        Ok(())
+                    }
+                    fn drain_local(&mut self) -> Result<()> {
+                        unreachable!("TP2 teardown drains compute streams via peer.drain_compute()")
+                    }
+                    fn finish_post_compute(&mut self) -> Result<()> {
+                        self.trace.borrow_mut().push("post_compute");
+                        // Both rank 0 and head rank 1 compute streams MUST now have drained
+                        // cleanly (2 abort-stream syncs + 2 compute-stream syncs = 4 's', 0 't').
+                        let ev = &self.fixture.events()?[self.start_len..];
+                        assert_eq!(
+                            ev.matches('s').count(),
+                            4,
+                            "both rank 0 and head compute streams must drain after Spark quiesce: {ev}"
+                        );
+                        assert_eq!(
+                            ev.matches('t').count(),
+                            0,
+                            "peer abort must unblock stranded peer wait without timeout: {ev}"
+                        );
+                        Ok(())
+                    }
+                }
+                let mut hooks = TraceHooks {
+                    fixture: &fixture,
+                    peer: &peer,
+                    start_len,
+                    trace: &trace,
+                };
+                let r = run_terminal_teardown(Some(&peer), &mut hooks, Some(&draft_staging));
+                terminal.borrow_mut().finish(r)
+            },
+            || {
+                run_device_draft_round(
+                    &cache,
+                    &draft_staging,
+                    &draft_in_use,
+                    &stream1,
+                    true,
+                    &proposals,
+                    |step, _off, rows, _inputs, prev_rows, _gather_index| {
+                        if step == 0 {
+                            let tables = MtpTables::build(rows, 16, context / PAGE)?;
+                            dev1.run(|| unsafe {
+                                draft_staging.upload(
+                                    &library,
+                                    step,
+                                    "seqlens",
+                                    ws1.plane("seqlens")?,
+                                    &tables.seqlens[0].to_le_bytes(),
+                                    stream1.raw,
+                                )
+                            })?;
+                            assert!(prev_rows.is_none());
+                            dev0.run(|| unsafe {
+                                draft_staging.upload(
+                                    &library,
+                                    step,
+                                    "tokens",
+                                    ws0.plane("tokens")?,
+                                    &tables.tokens[0].to_le_bytes(),
+                                    stream0.raw,
+                                )
+                            })?;
+                            // Queue an unmatched peer wait on head rank 1 (simulating step-0 rank 0
+                            // failing before publishing `ffn_slot`); draining head before
+                            // `peer.publish_abort()` would stall / time out!
+                            peer.wait(1, 0)?;
+                            Ok(())
+                        } else {
+                            bail!("injected step-1 TP2 MTP failure")
+                        }
+                    },
+                    |_| unreachable!("failed step-1 enqueue must not reach download_all"),
+                )
+            },
+        )
+        .unwrap_err();
+
+        assert!(StepFailure::is_terminal(&err), "expected terminal failure: {err:#}");
+        assert!(err.to_string().contains("injected step-1 TP2 MTP failure"), "{err:#}");
+        assert_eq!(*trace.borrow(), ["quiesce_spark", "post_compute"]);
+        assert_eq!(*terminal.borrow(), Terminal::Drained);
+        assert_eq!(peer.terminal_state(), TerminalState::Drained);
+        assert_eq!(draft_staging.state(), DraftStagingState::Idle);
+        assert!(!library.is_quarantined_after_failed_drain());
+
+        let teardown_events = &fixture.events()?[teardown_start.get()..];
+        assert_eq!(teardown_events, "aassss", "expected 2 abort publishes + 2 abort syncs + 2 compute syncs: {teardown_events}");
+
+        // Cleanly drained staging MUST free its pinned host buffer on drop.
+        let frees_before = fixture.events()?.matches('F').count();
+        drop(draft_staging);
+        assert_eq!(
+            fixture.events()?.matches('F').count(),
+            frees_before + 1,
+            "cleanly drained staging must free pinned host buffer on drop"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mtp_draft_teardown_drain_failure_retains_and_quarantines_pinned_staging_without_freeing(
+    ) -> Result<()> {
+        use crate::families::nemochonk::{
+            mtp::{run_device_draft_round, MtpTables, Propose, DRAFTS},
+            workspace::{DraftStagingState, MtpDraftStaging},
+        };
+        use crate::shared::{
+            memory::device::Device,
+            peer_split::TerminalState,
+            speculation::nextn::{NextnCache, NextnPages, PageOrder},
+        };
+        use cuteafd_engine::prefix::TailCopy;
+
+        struct NoopOrder;
+        impl PageOrder for NoopOrder {
+            fn enqueue(&self, _: &[TailCopy]) -> Result<()> {
+                Ok(())
+            }
+            fn drain(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let cfg = crate::families::nemochonk::options::tests::nano_config();
+        let context = 4 * PAGE;
+        let decode_rows = 8usize;
+
+        // Case 1: TP2 `peer.drain_compute()` fails after `publish_abort` + `quiesce_spark`.
+        {
+            let fixture =
+                cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.peer_ordering_model(&library)?;
+            let dev0 = Device { library: &library, id: 0 };
+            let dev1 = Device { library: &library, id: 1 };
+            let stream0 = Stream::new(dev0)?;
+            let stream1 = Stream::new(dev1)?;
+            let ws0 = Workspace::mtp(dev0, &cfg, context, decode_rows, decode_rows)?;
+            let ws1 = Workspace::mtp(dev1, &cfg, context, decode_rows, decode_rows)?;
+            let peer = dev0.run(|| {
+                PeerExchange::new_abortable_sized(
+                    &library,
+                    [
+                        RankDevice { device: 0, stream: stream0.raw },
+                        RankDevice { device: 1, stream: stream1.raw },
+                    ],
+                    &[4096, 4096],
+                    4096,
+                )
+            })?;
+            let draft_staging = MtpDraftStaging::allocate(&library, &cfg, context, decode_rows)?;
+            let table = NextnPages::new(16 * PAGE, 2, context, 0x9989, DRAFTS, decode_rows)?;
+            let cache = NextnCache::new(table, NoopOrder);
+            cache.table().reset(0)?;
+            cache.table().admit(0, 64)?;
+            let update = cache.table().update(0, 0, &[10, 11, 12, 13])?;
+            cache.table().finish(update, true)?;
+            let proposals = [Propose { slot: 0, frontier: 4, anchor: 100, depth: 2 }];
+            let in_use = std::cell::Cell::new(false);
+
+            let draft_err = run_device_draft_round(
+                &cache,
+                &draft_staging,
+                &in_use,
+                &stream1,
+                true,
+                &proposals,
+                |step, _off, rows, _, _, _| {
+                    if step == 0 {
+                        let tables = MtpTables::build(rows, 16, context / PAGE)?;
+                        dev1.run(|| unsafe {
+                            draft_staging.upload(
+                                &library,
+                                step,
+                                "seqlens",
+                                ws1.plane("seqlens")?,
+                                &tables.seqlens[0].to_le_bytes(),
+                                stream1.raw,
+                            )
+                        })?;
+                        dev0.run(|| unsafe {
+                            draft_staging.upload(
+                                &library,
+                                step,
+                                "tokens",
+                                ws0.plane("tokens")?,
+                                &tables.tokens[0].to_le_bytes(),
+                                stream0.raw,
+                            )
+                        })?;
+                        Ok(())
+                    } else {
+                        bail!("injected step-1 error before TP2 drain failure")
+                    }
+                },
+                |_| unreachable!(),
+            )
+            .unwrap_err();
+            assert!(draft_err.to_string().contains("injected step-1 error"), "{draft_err:#}");
+            assert_eq!(draft_staging.state(), DraftStagingState::Dirty);
+
+            // Fail `peer.drain_compute()` right after `publish_abort` and `quiesce_spark` succeed.
+            struct FailComputeHooks<'f, 'a> {
+                fixture: &'f cuteafd_ffi::native_library_lifetime_fixture::Fixture,
+                library: &'a NativeLibrary,
+                quiesced: bool,
+                post_ran: bool,
+            }
+            impl TerminalHooks for FailComputeHooks<'_, '_> {
+                fn quiesce_spark(&mut self) -> Result<()> {
+                    self.quiesced = true;
+                    // Force `cuda_set_device` failure inside `PeerExchange::drain_compute`.
+                    self.fixture.configure_bind_after(self.library, 0)?;
+                    Ok(())
+                }
+                fn drain_local(&mut self) -> Result<()> {
+                    unreachable!()
+                }
+                fn finish_post_compute(&mut self) -> Result<()> {
+                    self.post_ran = true;
+                    Ok(())
+                }
+            }
+            let mut hooks = FailComputeHooks {
+                fixture: &fixture,
+                library: &library,
+                quiesced: false,
+                post_ran: false,
+            };
+            let teardown_err =
+                run_terminal_teardown(Some(&peer), &mut hooks, Some(&draft_staging)).unwrap_err();
+            fixture.configure_bind_after(&library, -1)?;
+            assert!(hooks.quiesced);
+            assert!(!hooks.post_ran, "post-compute cleanup must not run after failed drain");
+            assert!(
+                teardown_err.to_string().contains("terminal compute drainage failed"),
+                "unexpected teardown err: {teardown_err:#}"
+            );
+
+            assert_eq!(peer.terminal_state(), TerminalState::Retained);
+            assert_eq!(draft_staging.state(), DraftStagingState::Retained);
+            assert!(library.is_quarantined_after_failed_drain());
+            // Permanently refuses reuse and cannot be resurrected by `mark_drained` / `finish_terminal(true)`.
+            assert!(draft_staging.ensure_idle().is_err());
+            assert!(draft_staging.mark_drained().is_err());
+            draft_staging.finish_terminal(true);
+            assert_eq!(draft_staging.state(), DraftStagingState::Retained);
+            assert!(dev1
+                .run(|| unsafe {
+                    draft_staging.upload(
+                        &library,
+                        1,
+                        "seqlens",
+                        ws1.plane("seqlens")?,
+                        &1i32.to_le_bytes(),
+                        stream1.raw,
+                    )
+                })
+                .is_err());
+
+            // Dropping quarantined staging MUST NOT free pinned host storage.
+            let frees_before = fixture.events()?.matches('F').count();
+            drop(draft_staging);
+            assert_eq!(
+                fixture.events()?.matches('F').count(),
+                frees_before,
+                "failed TP2 drain must retain/quarantine pinned staging instead of calling free_host_buffer"
+            );
+        }
+
+        // Case 2: 1×RTX local `drain_local()` fails after `quiesce_spark` succeeds.
+        {
+            let fixture =
+                cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            let dev0 = Device { library: &library, id: 0 };
+            let stream0 = Stream::new(dev0)?;
+            let ws0 = Workspace::mtp(dev0, &cfg, context, decode_rows, decode_rows)?;
+            let draft_staging = MtpDraftStaging::allocate(&library, &cfg, context, decode_rows)?;
+            let table = NextnPages::new(16 * PAGE, 2, context, 0x998a, DRAFTS, decode_rows)?;
+            let cache = NextnCache::new(table, NoopOrder);
+            cache.table().reset(0)?;
+            cache.table().admit(0, 64)?;
+            let update = cache.table().update(0, 0, &[10, 11, 12, 13])?;
+            cache.table().finish(update, true)?;
+            let proposals = [Propose { slot: 0, frontier: 4, anchor: 100, depth: 2 }];
+            let in_use = std::cell::Cell::new(false);
+
+            assert!(run_device_draft_round(
+                &cache,
+                &draft_staging,
+                &in_use,
+                &stream0,
+                false,
+                &proposals,
+                |step, _off, rows, _, _, _| {
+                    if step == 0 {
+                        let tables = MtpTables::build(rows, 16, context / PAGE)?;
+                        unsafe {
+                            draft_staging.upload(
+                                &library,
+                                step,
+                                "seqlens",
+                                ws0.plane("seqlens")?,
+                                &tables.seqlens[0].to_le_bytes(),
+                                stream0.raw,
+                            )
+                        }
+                    } else {
+                        bail!("injected step-1 local failure")
+                    }
+                },
+                |_| unreachable!(),
+            )
+            .is_err());
+            assert_eq!(draft_staging.state(), DraftStagingState::Dirty);
+
+            // Inject `cuda_stream_synchronize` failure on 1×RTX local drain.
+            fixture.configure_pack(&library, 0, 1)?;
+            struct LocalFailHooks<'s, 'a> {
+                stream: &'s Stream<'a>,
+                trace: Vec<&'static str>,
+            }
+            impl TerminalHooks for LocalFailHooks<'_, '_> {
+                fn quiesce_spark(&mut self) -> Result<()> {
+                    self.trace.push("quiesce_spark");
+                    Ok(())
+                }
+                fn drain_local(&mut self) -> Result<()> {
+                    self.trace.push("drain_local");
+                    self.stream.drain()
+                }
+                fn finish_post_compute(&mut self) -> Result<()> {
+                    self.trace.push("post_compute");
+                    Ok(())
+                }
+            }
+            let mut hooks = LocalFailHooks {
+                stream: &stream0,
+                trace: Vec::new(),
+            };
+            assert!(run_terminal_teardown(None, &mut hooks, Some(&draft_staging)).is_err());
+            assert_eq!(hooks.trace, ["quiesce_spark", "drain_local"]);
+            assert_eq!(draft_staging.state(), DraftStagingState::Retained);
+            assert!(library.is_quarantined_after_failed_drain());
+            assert!(draft_staging.ensure_idle().is_err());
+
+            let frees_before = fixture.events()?.matches('F').count();
+            drop(draft_staging);
+            assert_eq!(
+                fixture.events()?.matches('F').count(),
+                frees_before,
+                "failed 1×RTX drain must retain/quarantine pinned staging instead of calling free_host_buffer"
+            );
+            // Disarm the injected stream-sync fault so `stream0`'s test-scope drop can finish cleanly.
+            fixture.configure_pack(&library, 0, 0)?;
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn mtp_terminal_error_ordering_structural_contract() {
+        let mtp_src = include_str!("mtp.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        let draft_device_body = mtp_src
+            .split("pub fn draft_device(")
+            .nth(1)
+            .unwrap()
+            .split("pub fn draft(")
+            .next()
+            .unwrap();
+        assert!(
+            !draft_device_body.contains(".drain(")
+                && !draft_device_body.contains("cuda_stream_synchronize")
+                && !draft_device_body.contains("quarantine_module_after_failed_drain"),
+            "draft_device must delegate round lifecycle without error-path stream drains"
+        );
+        let round_body = mtp_src
+            .split("pub(super) fn run_device_draft_round<")
+            .nth(1)
+            .unwrap()
+            .split("/// Upload MTP table planes")
+            .next()
+            .unwrap();
+        assert_eq!(
+            round_body.matches(".drain()").count(),
+            1,
+            "run_device_draft_round may only drain on the happy path"
+        );
+        assert!(
+            !round_body.contains("cuda_stream_synchronize")
+                && !round_body.contains("quarantine_module_after_failed_drain"),
+            "run_device_draft_round must propagate errors without draining rank 0 or quarantining directly"
+        );
+
+        let exec_src = include_str!("execution.rs")
+            .split("\n#[cfg(test)]\npub(super) mod tests")
+            .next()
+            .unwrap();
+        let teardown_body = exec_src
+            .split("pub(super) fn run_terminal_teardown(")
+            .nth(1)
+            .unwrap()
+            .split("impl Drop for NemoChonkExecution")
+            .next()
+            .unwrap();
+        let at = |needle: &str| {
+            teardown_body
+                .find(needle)
+                .unwrap_or_else(|| panic!("run_terminal_teardown missing {needle}"))
+        };
+        assert!(at("publish_all(") < at("quiesce_spark()"));
+        assert!(at("quiesce_spark()") < at("drain_all("));
+        assert!(at("drain_all(") < at("drain_local()"));
+        assert!(at("drain_local()") < at("finish_post_compute()"));
+        assert!(at("finish_post_compute()") < at("finish_all("));
+        assert!(at("finish_all(") < at("staging.finish_terminal("));
+
+        let drop_body = exec_src
+            .split("impl Drop for NemoChonkExecution")
+            .nth(1)
+            .unwrap()
+            .split("fn drain_then_check_spark(")
+            .next()
+            .unwrap();
+        assert!(
+            drop_body.contains("fatal_drain(") && drop_body.contains("self.shutdown()"),
+            "Drop must route through shutdown under fatal_drain"
+        );
     }
 }
