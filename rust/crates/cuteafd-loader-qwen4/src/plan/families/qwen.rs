@@ -14,6 +14,17 @@ pub struct Qwen;
 pub static QWEN4: Qwen = Qwen;
 
 impl Family for Qwen {
+    /// The head split's two halves together are larger than one whole cache: index keys are on both GPUs.
+    fn placed_cache_geometry(&self, checkpoint: &cuteafd_loader_plan::plan::Checkpoint, options: &cuteafd_loader_plan::plan::layout::LayoutOptions,
+        attention: cuteafd_loader_placement::placement::AttentionPlacement, ranks: usize)
+        -> Option<anyhow::Result<cuteafd_loader_placement::serving_capacity::FamilyCacheGeometry>> {
+        (ranks == 2 && attention == cuteafd_loader_placement::placement::AttentionPlacement::Heads).then(|| {
+            let cfg = crate::families::qwen4::Qwen4Config::from_hf(&checkpoint.config)?;
+            Ok(crate::serving_capacity::qwen_cache_geometry_heads_rows(&cfg, cfg.layers, options.native_mtp_layers == 1,
+                options.qwen_kv, options.decode_rows as usize)?)
+        })
+    }
+
     fn launch_description(&self, config: &serde_json::Value) -> anyhow::Result<cuteafd_loader_plan::plan::spec::LaunchDescription> {
         let model_type = config.get("model_type").and_then(serde_json::Value::as_str).unwrap_or("?");
         if model_type != "qwen4_exp" { anyhow::bail!("not qwen4"); }

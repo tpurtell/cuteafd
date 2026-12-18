@@ -85,7 +85,8 @@ struct peer_model_op {
     const uint32_t *aborted;
     int kind, done;
 };
-static struct peer_model_op peer_model_ops[4096];
+#define PEER_MODEL_OPS 16384
+static struct peer_model_op peer_model_ops[PEER_MODEL_OPS];
 static size_t peer_model_count;
 void fixture_peer_model(void) { peer_model = 1; immediate_copies = 1; }
 void fixture_peer_model_fault(void *stream) {
@@ -93,11 +94,18 @@ void fixture_peer_model_fault(void *stream) {
     peer_model_cancelled = 0;
 }
 static int peer_model_enqueue(struct peer_model_op op) {
-    if (!peer_model || peer_model_count == 4096) return 1;
+    if (!peer_model || peer_model_count == PEER_MODEL_OPS) return 1;
     peer_model_ops[peer_model_count++] = op;
     return 0;
 }
 static int peer_model_drain(void *stream);
+/* Operation `at` in queue order; each one is also one event: a push 'p', a wait 'w', a bare copy 'c'. */
+int fixture_peer_operation(size_t at, void **stream, const void **dst, const void **src, size_t *bytes, const void **flag) {
+    if (at >= peer_model_count) return 1;
+    const struct peer_model_op *op = &peer_model_ops[at];
+    *stream = op->stream; *dst = op->dst; *src = op->src; *bytes = op->bytes; *flag = op->flag;
+    return 0;
+}
 /* Opt-in model of the device's abortable-wait timeout record (per DSO, never
  * the process's real one): an armed blocked abortable wait at a drain records
  * it, publishes its abort word and exits without advancing its receive state;
@@ -604,9 +612,20 @@ struct device_allocation {
     void *backing_ptr;
     size_t bytes;
     int kind; /* 0: heap, 1: mapped extent, 2: reusable static storage, 3: lazy mapping, 4: forced-unaligned mmap */
+    int device;
     struct device_allocation *next;
 };
 static struct device_allocation *device_allocations;
+/* The device whose live allocation holds `ptr`, and the bytes from `ptr` to its end; -1 outside every allocation. */
+int fixture_device_extent(const void *ptr, size_t *bytes) {
+    for (struct device_allocation *record = device_allocations; record; record = record->next) {
+        uintptr_t at = (uintptr_t)ptr, base = (uintptr_t)record->ptr;
+        if (at < base || at - base >= record->bytes) continue;
+        *bytes = record->bytes - (at - base);
+        return record->device;
+    }
+    return -1;
+}
 
 int cuteafd_alloc_device_buffer(size_t bytes, struct device_buffer *out, uint32_t kind, const char *owner) {
     if (!valid_tag(kind, owner)) return 1;
@@ -662,7 +681,7 @@ int cuteafd_alloc_device_buffer(size_t bytes, struct device_buffer *out, uint32_
         else free(out->ptr);
         return 1;
     }
-    *record = (struct device_allocation){out->ptr, backing_ptr, record_bytes, backing, device_allocations};
+    *record = (struct device_allocation){out->ptr, backing_ptr, record_bytes, backing, current_device, device_allocations};
     device_allocations = record;
     out->flags = device_flags;
     memory_used[current_device] += bytes;
@@ -820,6 +839,13 @@ static int hc_is_recording(void *stream) {
  * instantiated or uploaded, 16 at the end with the stream still recording. Any other nonzero
  * value is the status of the end. */
 static int capture_status;
+/* From here on a capture is also the events '[' and ']' around what it records, and a graph launch is '!'. */
+static int trace_graphs;
+void fixture_trace_graphs(void) { trace_graphs = 1; }
+/* Which graph, counted in capture order from 1, each '!' launched. */
+static int graphs_captured, graph_launches[8192];
+static size_t graph_launch_count;
+int fixture_graph_launch(size_t at) { return at < graph_launch_count ? graph_launches[at] : 0; }
 void fixture_configure_capture(int status) { capture_status = status; }
 /* Operations that ran, so that a test can tell running once from twice. */
 static int ran_operations;
@@ -832,13 +858,14 @@ int fixture_ran_operations(void) { return ran_operations; }
  * graphs of two or more nodes need 2 to replay). */
 static size_t capture_nodes = 1;
 void fixture_configure_capture_nodes(size_t nodes) { capture_nodes = nodes; }
-struct graph_exec { int device; size_t bytes; int invalid; int uploaded; void *uploaded_stream; };
+struct graph_exec { int id; int device; size_t bytes; int invalid; int uploaded; void *uploaded_stream; };
 int cuteafd_cuda_graph_end_capture(void *stream, void **out) {
     if (hc_is_recording(stream)) hc_recording = 0;
     if (capture_status == 15) return 4;
     if (capture_status) return capture_status;
     struct graph_exec *graph = malloc(sizeof(*graph));
     if (!graph) return 1;
+    graph->id = ++graphs_captured;
     graph->device = current_device;
     graph->invalid = 0;
     graph->uploaded = 0;
@@ -872,6 +899,7 @@ int cuteafd_cuda_graph_capture_source(void *stream, void **out, size_t *nodes,
     if (hc_is_recording(stream)) hc_recording = 0;
     if (capture_status == 10) { *nodes = 2; return capture_status; }
     if (capture_status && (capture_status < 11 || capture_status == 12 || capture_status > 15)) return capture_status;
+    if (trace_graphs) event(']');
     struct fixture_graph_source *source = malloc(sizeof(*source));
     if (!source) return 1;
     source->device = current_device;
@@ -935,6 +963,11 @@ int cuteafd_cuda_graph_launch(void *handle, void *stream) {
     struct graph_exec *graph = handle;
     if (!graph || graph->invalid || graph->device != current_device) return 1;
     event('L');
+    if (trace_graphs) {
+        if (graph_launch_count == sizeof(graph_launches) / sizeof(*graph_launches)) return 1;
+        graph_launches[graph_launch_count++] = graph->id;
+        event('!');
+    }
     return 0;
 }
 int cuteafd_cuda_graph_exec_destroy(void *handle) {
@@ -1107,7 +1140,7 @@ int cuteafd_expert_usage_snapshot(uint64_t *source, uint64_t *target,
     return 0;
 }
 
-#define UPLOAD_EVENT_CAPACITY 4096
+#define UPLOAD_EVENT_CAPACITY 16384
 static void *upload_events[UPLOAD_EVENT_CAPACITY];
 static size_t upload_event_count;
 
@@ -1777,6 +1810,7 @@ int cuteafd_cuda_graph_begin_capture(void *stream) {
     if ((hc_fixture || compressor_fixture) && capture_status == 12) return 1;
     if (capture_status == 13) return 4;
     if (hc_fixture || compressor_fixture) { hc_recording = 1; hc_capture_stream = stream; }
+    if (trace_graphs) event('[');
     return 0;
 }
 int cuteafd_cuda_graph_capture_stopped(void *stream, int *stopped) {
@@ -1800,6 +1834,29 @@ int cuteafd_v41_candidate_expand(void) { return 0; }
 int cuteafd_v41_candidate_block_max(void) { return 0; }
 int cuteafd_v41_candidate_tile(void) { return 0; }
 int cuteafd_v41_router_initialize(void) { return 0; }
+/* The peer ordering model launches no math: these outputs keep whatever the test left there. */
+int cuteafd_router_select_softmax(const void *logits, void *ids, void *routing, int32_t rows, int32_t experts,
+    int32_t topk, float route_scale, int32_t round_bf16, void *stream) {
+    (void)experts; (void)topk; (void)route_scale; (void)round_bf16; (void)stream;
+    return peer_model && logits && ids && routing && rows > 0 ? 0 : 1;
+}
+int cuteafd_cuda_logits_argmax_checked_f32_async(const float *logits, uint32_t *indices, float *scores, size_t rows, size_t vocab, void *stream) {
+    (void)logits; (void)vocab; (void)stream;
+    if (extent_only) return 0;
+    fixture_zero(indices, rows * sizeof(*indices));
+    fixture_zero(scores, rows * sizeof(*scores));
+    return 0;
+}
+int cuteafd_cuda_embed_gather_bf16_async(const uint16_t *table, size_t vocab, size_t hidden, const uint32_t *ids,
+    const uint32_t *index, size_t rows, size_t copies, const uint16_t *fallback, uint16_t *out, void *stream) {
+    (void)vocab; (void)hidden; (void)index; (void)copies; (void)fallback; (void)stream;
+    return peer_model && table && ids && out && rows > 0 ? 0 : 1;
+}
+int cuteafd_cuda_logits_greedy_f32_async(const float *logits, size_t rows, size_t vocab, size_t stride,
+    uint32_t *ids, float *logprob, uint32_t *status, void *stream) {
+    (void)logprob; (void)stream;
+    return peer_model && logits && ids && status && rows > 0 && stride >= vocab ? 0 : 1;
+}
 int cuteafd_v41_router(void) { return 0; }
 /* V4.1 dSpark entry points looked up when chain/terminal owners construct; compute stubs fail closed. */
 int cuteafd_v41_dspark_attention_initialize(void) { return 0; }

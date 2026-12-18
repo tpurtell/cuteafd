@@ -1,18 +1,26 @@
-//! Qwen whole-layer attention owners with admitted TP2/Spark expert homes.
+//! Qwen on two RTX: whole-layer attention owners with admitted TP2/Spark expert homes, or Flash Next's head split.
 use super::{admission, attention_plan, engine, ple, required_fp8_programs, weights, EngineArgs, Opened};
 use anyhow::{ensure, Context, Result};
 use crate::shared::memory::device::{Device, Stream};
 use cuteafd_loader_placement::{placement::GpuBudget, placement::LayerMode, placement::Onboard};
-use cuteafd_loader_qwen4::placement::families::qwen4;
+use cuteafd_loader_qwen4::{families::qwen4::head_split, placement::families::qwen4};
+
+/// Every layer at its owner, or without owners the head split's halves on both GPUs.
+fn load_model<'a>(loader: &weights::Qwen4Loader<'a>, cfg: &cuteafd_loader_qwen4::families::qwen4::Qwen4Config, layers: usize,
+    owners: &[usize], ranks: [(Device<'a>, *mut std::ffi::c_void); 2], mtp: bool, fp8_head: bool) -> Result<weights::Qwen4Weights<'a>> {
+    if owners.is_empty() { loader.model_heads(cfg, layers, ranks, mtp, fp8_head) }
+    else { loader.model_placed(cfg, owners, &ranks, mtp, fp8_head) }
+}
 
 impl Opened {
     pub(super) fn with_dual_engine<T>(&self, args: &EngineArgs, local_fallback_args: Option<EngineArgs>,
-        peer: i32, context: cuteafd_loader_placement::placement::planner::Context,
+        peer: i32, attention: cuteafd_loader_placement::placement::AttentionPlacement, context: cuteafd_loader_placement::placement::planner::Context,
         media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         ensure!(!args.shared_only && args.expert_window.is_none(), "Qwen dual needs resident admitted experts");
         ensure!(peer != args.device, "Qwen dual devices must differ");
         let layers = args.layers.unwrap_or(self.cfg.layers).min(self.cfg.layers);
+        let heads = attention == cuteafd_loader_placement::placement::AttentionPlacement::Heads;
         let mtp = args.mtp > 0 && layers == self.cfg.layers;
         let decode_rows = args.resolved_decode_rows(args.slots as u64)?;
         if args.kv_format.bms_layout().is_some() {
@@ -29,21 +37,24 @@ impl Opened {
         for rank in 0..2 { devices[rank].run(|| self.library.cuda_enable_peer(devices[1-rank].id))?; }
         let live = args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On;
         let selected = |name: &str| cuteafd_loader_qwen4::families::qwen4::selected_program(name, args.kv_format, live);
+        let halves = if heads { head_split::programs(args.kv_format) } else { Vec::new() };
+        let launched = |name: &str| selected(name) || halves.iter().any(|half| half == name);
         let plan = attention_plan(args, mtp)?;
         let mut programs = Vec::with_capacity(2);
         for device in devices {
             programs.push(device.run(|| self.library.programs()?.with_manifest(&args.manifest)?
-                .with_attention_plan(plan, selected))?);
+                .with_attention_plan(plan, launched))?);
         }
         for program in &programs {
             program.capacities().require_context("qwen4", args.max_context)?;
             super::programs::validate_selected(&self.cfg, program, args.max_context, args.kv_format, selected)?;
             for name in required_fp8_programs(args, decode_rows) { program.spec(&name)?; }
+            if heads { head_split::check_programs(args.kv_format, |name| program.contains(name))?; }
         }
         let inventory = crate::shared::inventory::RuntimeInventory::measure(&self.library,
             &[args.device, peer], crate::shared::inventory::InventoryPhase::PreWeight, |id| {
                 let rank = usize::from(id == peer);
-                programs[rank].load_matching(|name| selected(name))?;
+                programs[rank].load_matching(|name| launched(name))?;
                 self.library.peer_exchange_initialize()?;
                 self.library.peer_abort_initialize()?;
                 if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
@@ -56,8 +67,8 @@ impl Opened {
         let manifests = qwen4::dual_program_manifests(&manifest,
             [u32::try_from(sms[0])?, u32::try_from(sms[1])?], plan, args.kv_format, live)?;
         let catalog = self.experts.as_ref().context("Qwen TP2 needs the selected expert catalog")?;
-        let costs = qwen4::dual_expert_costs(catalog, layers)?;
-        let weights = admission::dual_weights(args, &self.checkpoint, &self.cfg, layers, mtp)?;
+        let costs = qwen4::dual_expert_costs(catalog, layers, attention)?;
+        let weights = admission::dual_weights(args, &self.checkpoint, &self.cfg, layers, mtp, attention)?;
         let mut base_fixed = weights.fixed;
         let local_rtx_encoder = args.serving_encoder.as_ref()
             .filter(|enc| matches!(enc.kind, cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { .. }));
@@ -66,14 +77,19 @@ impl Opened {
         }
         let ple_info = self.checkpoint.tensors.iter().find(|t| t.meta.name.contains("ngram_embedding.shard_"))
             .map(|t| (weights.resident.ple_row_bytes, t.meta.dtype == cuteafd_core::DType::F8E4M3));
-        let geometry = cuteafd_loader_qwen4::serving_capacity::qwen_cache_geometry_rows(&self.cfg, layers, mtp, args.kv_format, decode_rows)?;
-        let mark_bytes = geometry.ranks[0].retained_mark_bytes;
+        // One mark over both GPUs, as Qwen4Prefix stores it: the head split's halves also repeat the index tails.
+        let [_, mark_bytes] = cuteafd_loader_qwen4::serving_capacity::qwen_prefix_strides(&self.cfg, layers, mtp, args.kv_format,
+            decode_rows, heads)?;
         let code = if catalog.exl3().is_some() { "exl3" } else { "fp8" };
         let mut pending = [0; 2];
+        // The planner's program set: the half programs of the selected KV format only (plan/layout/qwen.rs).
+        let halves = cuteafd_loader_qwen4::families::qwen4::head_split::programs(args.kv_format);
         for rank in 0..2 {
             pending[rank] = crate::shared::inventory::pending_code(&self.library, devices[rank].id,
                 rank, true, "qwen4", code,
-                &cuteafd_loader_placement::placement::ProgramSet::from_manifest(&manifests[rank], &["qwen4"]))?;
+                &cuteafd_loader_placement::placement::ProgramSet::from_manifest_filtered(&manifests[rank],
+                    if heads { &["qwen4", "qwen42"] } else { &["qwen4"] },
+                    |name| !name.starts_with("qwen42_") || halves.iter().any(|half| half == name)))?;
         }
         let baselines = inventory.baselines(&[]);
         // Namespace identity alone selects push: both GPUs' dense records (and a
@@ -105,16 +121,16 @@ impl Opened {
             |cand| -> Result<DualCandidate> {
                 let rows = cand.prefill_wave_rows().max(decode_rows);
                 let sparks = cand.peers.as_ref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
-                let mut experts = qwen4::QwenExperts::read(catalog, &cand.native_lib, layers, 2, rows as u64)?;
+                let mut experts = qwen4::QwenExperts::read(catalog, &cand.native_lib, layers, 2, attention, rows as u64)?;
                 experts.remap_devices(&[cand.device, peer])?;
                 let mut fixed = base_fixed.clone();
                 let draft = if mtp { qwen4::dual_draft_demands(catalog, &cand.native_lib, rows as u64)? }
                     else { Vec::new() };
                 let draft_budget = usize::try_from(draft.iter().map(|d| d.bytes).sum::<u64>())?;
                 fixed.extend(draft);
-                let inputs = admission::inputs(cand, &self.cfg, layers, mtp, Some(&manifests[0]), ple_info, 0)?;
+                let inputs = admission::inputs(cand, &self.cfg, layers, mtp, heads, Some(&manifests[0]), ple_info, 0)?;
                 ensure!(mark_bytes > 0 && inputs.mark_bytes % mark_bytes == 0, "Qwen prefix reservation must name complete marks");
-                let host = admission::host_owners(cand, &self.cfg, layers, mtp, 2, sparks, self.spark_bf16(),
+                let host = admission::host_owners(cand, &self.cfg, layers, mtp, 2, heads, sparks, self.spark_bf16(),
                     ple_info.map(|(row_bytes, _)| row_bytes), host_embedding)?;
                 let encoders = if let Some(encoder) = local_rtx_encoder {
                     cuteafd_loader_qwen4::placement::families::qwen4::encoder::QwenEncoders {
@@ -126,6 +142,7 @@ impl Opened {
                     Default::default()
                 };
                 let (placement, solved) = qwen4::dual_admitted(&qwen4::QwenDualInputs {
+                    attention,
                     decode_graphs: cand.decode_graphs, target_pool: None,
                     experts: Some(experts.clone()), blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!cand.mtp_fp8_head),
                     resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), context,
@@ -170,26 +187,30 @@ impl Opened {
             "Qwen dual shared solver admission before allocation");
         let media = media()?;
         let owners = placement.layers.iter().map(|layer| match layer.mode {
-            LayerMode::Whole { gpu, .. } => Ok(gpu as usize), _ => anyhow::bail!("Qwen dual owner mode")
-        }).collect::<Result<Vec<_>>>()?;
-        qwen4::check_dual_layer_owners(&owners)?;
-        // The admitted arenas were planned at the fixed cut; allocate exactly those.
-        ensure!(owners == qwen4::dual_owners(layers),
-            "Qwen dual solved owners differ from the planned arena cut");
+            LayerMode::Whole { gpu, .. } if !heads => Ok(Some(gpu as usize)),
+            LayerMode::HeadSplit if heads => Ok(None),
+            _ => anyhow::bail!("Qwen dual owner mode")
+        }).collect::<Result<Option<Vec<_>>>>()?.unwrap_or_default();
+        // The admitted arenas were planned at the fixed cut; allocate exactly those. The head split has no owners.
+        if !heads {
+            qwen4::check_dual_layer_owners(&owners)?;
+            ensure!(owners == qwen4::dual_owners(layers), "Qwen dual solved owners differ from the planned arena cut");
+        }
         let streams = [std::rc::Rc::new(Stream::new(devices[0])?), std::rc::Rc::new(Stream::new(devices[1])?)];
         let loader = weights::Qwen4Loader { library: &self.library, checkpoint: &self.checkpoint,
             fp8_decode: args.fp8_decode, fp8_scales: args.fp8_scales, stream: streams[0].raw,
-            dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library)), arenas: None };
+            dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library)), arenas: None, half: None };
         let ranks = [(devices[0], streams[0].raw), (devices[1], streams[1].raw)];
-        let loader = loader.with_arenas(&self.cfg, &owners, &ranks, mtp, args.mtp_fp8_head,
-            args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu)?;
+        let embedding_on_gpu = args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu;
+        let loader = if heads { loader.with_head_split_arenas(&self.cfg, layers, &ranks, mtp, args.mtp_fp8_head, embedding_on_gpu)? }
+            else { loader.with_arenas(&self.cfg, &owners, &ranks, mtp, args.mtp_fp8_head, embedding_on_gpu)? };
         let (embedding, model) = match push_policy {
             PushPolicy::Required => {
                 let load = std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::push(&self.library));
                 let planning = weights::Qwen4Loader { dense: load.clone(), ..loader.clone() };
                 let model = {
                     let _scope = cuteafd_ffi::memory_ledger::scope("weights");
-                    planning.model_placed(&self.cfg, &owners, &ranks, mtp, args.mtp_fp8_head)?
+                    load_model(&planning, &self.cfg, layers, &owners, ranks, mtp, args.mtp_fp8_head)?
                 };
                 let ((embedding, ()), mut records) = crate::shared::experts::rtx::dense::recording(||
                     crate::shared::token_io::TokenEmbedding::load_with(&self.library, self.embed_source()?,
@@ -215,7 +236,7 @@ impl Opened {
                 crate::shared::token_io::TokenEmbedding::load_with(&self.library, self.embed_source()?,
                     args.token_io.embed_placement, || {
                         let _scope = cuteafd_ffi::memory_ledger::scope("weights");
-                        loader.model_placed(&self.cfg, &owners, &ranks, mtp, args.mtp_fp8_head)
+                        load_model(&loader, &self.cfg, layers, &owners, ranks, mtp, args.mtp_fp8_head)
                     }, |name, bytes| loader.embedding_allocation(name, bytes))?
             }
         };
@@ -223,7 +244,13 @@ impl Opened {
         let expected = cuteafd_loader_qwen4::families::qwen4::resident::resident_bytes(&self.cfg, layers, mtp,
             cuteafd_loader_qwen4::families::qwen4::resident::Qwen4Representation {
                 fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head });
-        ensure!(projections == expected.projections && head == expected.head,
+        let expected_projections = if heads {
+            // Both halves of every layer, each with the whole indexer projection, and the whole MTP layer.
+            use cuteafd_loader_qwen4::families::qwen4::resident::resident_bytes;
+            let projections = |cfg: &_, mtp| resident_bytes(cfg, layers, mtp, Default::default()).projections;
+            2 * projections(&self.cfg.tp2_half()?, false) + projections(&self.cfg, mtp) - projections(&self.cfg, false)
+        } else { expected.projections };
+        ensure!(projections == expected_projections && head == expected.head,
             "Qwen dual selectable weight residency disagrees with admission");
         weights::arena::probe(&self.library, &[devices[0].id, devices[1].id], &model, &embedding)?;
         let admitted = admission::ExpertAdmission { placement: placement.clone(),
@@ -245,7 +272,7 @@ impl Opened {
         )?;
         let ple_warm = args.engram_warm && spark_session.is_none();
         let ple = match self.cfg.ple_layers.first().copied().filter(|&layer| layer < layers) {
-            Some(layer) => Some(devices[owners[layer]].run(|| ple::PleTable::load_with_options(&self.library, &self.checkpoint,
+            Some(layer) => Some(devices[owners.get(layer).copied().unwrap_or(0)].run(|| ple::PleTable::load_with_options(&self.library, &self.checkpoint,
                 &self.cfg, layer, args.prefill_wave_rows(), args.resolved_prefill()?.waves as usize,
                 decode_rows, None, spark_session, ple_warm))?), None => None,
         };
@@ -262,7 +289,8 @@ impl Opened {
         engine.w8a8_prefill = args.fp8_prefill_w8a8;
         engine.install_hybrid(hybrid, &placement, cuteafd_loader_placement::placement::HopSpec { storage: cuteafd_loader_placement::placement::HopStorage::ReceiveSlots,
             row_bytes: self.cfg.hc_width() as u64 * 2, rows: rows as u64, lanes: 1, entry_gpu: 0, head_gpu: 0, terminal: cuteafd_loader_placement::placement::TerminalHome::AttentionOwner })?;
-        if let Some(budget) = args.l2.budget(&self.library, crate::shared::l2_prefetch::OTHER_DEFAULT)? {
+        // The head split's sums leave no Spark-like wait to prefetch in.
+        if let Some(budget) = if heads { None } else { args.l2.budget(&self.library, crate::shared::l2_prefetch::OTHER_DEFAULT)? } {
             engine.l2 = Some(crate::shared::l2_prefetch::L2Prefetch::new(&self.library, budget, &engine.decode_read_order())?);
         }
         engine.configure_packing(args.prefill_packing)?;

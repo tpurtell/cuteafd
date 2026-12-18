@@ -67,6 +67,50 @@ pub fn qwen_cache_geometry_rows_bms_candidate(
     qwen_cache_geometry_rows_inner(cfg, layers, mtp, kv_format, decode_rows, true)
 }
 
+/// Both GPUs' cache of the head split (`ATTENTION_PLACEMENT=heads`): each holds half the KV heads and
+/// half the GDN state of every layer and the whole index (pooled keys and tails). GPU 0 alone holds the PLE state and the
+/// MTP layer, whose records keep both KV heads. Pool units are shared: one unit id names both halves.
+pub fn qwen_cache_geometry_heads_rows(
+    cfg: &Qwen4Config,
+    layers: usize,
+    mtp: bool,
+    kv_format: GqaRowServingLayout,
+    decode_rows: usize,
+) -> Result<FamilyCacheGeometry, CacheGeometryError> {
+    let unsupported = |what| CacheGeometryError::Unsupported { family: "qwen4", what };
+    if !matches!(kv_format, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8) {
+        return Err(unsupported("integer or BMS KV cache with ATTENTION_PLACEMENT=heads (use fp8 or bf16)"));
+    }
+    if decode_rows > crate::families::qwen4::VERIFY_ROWS {
+        return Err(unsupported("ATTENTION_PLACEMENT=heads with DECODE_ROWS above 64"));
+    }
+    let entry = cfg.tp2_half().map_err(|_| unsupported("ATTENTION_PLACEMENT=heads on this architecture"))?;
+    let peer = Qwen4Config { ple_layers: Vec::new(), ..entry.clone() };
+    let one = |cfg: &Qwen4Config, mtp| qwen_cache_geometry_rows(cfg, layers, mtp, kv_format, decode_rows).map(|g| g.ranks[0]);
+    let (mut entry, peer) = (one(&entry, false)?, one(&peer, false)?);
+    if mtp {
+        let (with, without) = (one(cfg, true)?, one(cfg, false)?);
+        entry.persistent_unit_bytes += with.persistent_unit_bytes - without.persistent_unit_bytes;
+        entry.active_state_per_sequence_bytes += with.active_state_per_sequence_bytes - without.active_state_per_sequence_bytes;
+        entry.retained_mark_bytes += with.retained_mark_bytes - without.retained_mark_bytes;
+        entry.fixed_state_bytes += with.fixed_state_bytes - without.fixed_state_bytes;
+    }
+    Ok(FamilyCacheGeometry { logical_unit_rows: 256, placement: KvPlacement::PartitionedHeads, ranks: vec![entry, peer] })
+}
+
+/// One prefix unit and one retained mark `[unit, mark]` as the host tier and the mark arenas store them:
+/// one owner's whole cache, or with `heads` (`ATTENTION_PLACEMENT=heads`) both GPUs' halves together,
+/// whose snapshots also hold each GPU's copy of the index keys and tails.
+pub fn qwen_prefix_strides(cfg: &Qwen4Config, layers: usize, mtp: bool, kv_format: GqaRowServingLayout,
+    decode_rows: usize, heads: bool) -> Result<[u64; 2], CacheGeometryError> {
+    let geometry = if heads { qwen_cache_geometry_heads_rows(cfg, layers, mtp, kv_format, decode_rows)? }
+        else { qwen_cache_geometry_rows(cfg, layers, mtp, kv_format, decode_rows)? };
+    let ranks = if heads { &geometry.ranks[..] } else { &geometry.ranks[..1] };
+    let total = |of: fn(&RankCacheGeometry) -> u64| ranks.iter().map(of).try_fold(0u64, u64::checked_add)
+        .ok_or(CacheGeometryError::Overflow("Qwen prefix stride"));
+    Ok([total(|rank| rank.persistent_unit_bytes)?, total(|rank| rank.retained_mark_bytes)?])
+}
+
 fn qwen_cache_geometry_rows_inner(
     cfg: &Qwen4Config,
     layers: usize,
@@ -104,7 +148,7 @@ fn qwen_cache_geometry_rows_inner(
         }
     }
     let cap = crate::families::qwen4::decode_capacity(decode_rows) as u64;
-    if cfg.kv_heads != 2
+    if cfg.kv_heads != 2 && !cfg.is_tp2_half()
         || cfg.head_dim != 256
         || cfg.index_head_dim != 128
         || cfg.index_block != 4
@@ -215,7 +259,7 @@ fn qwen_cache_geometry_rows_inner(
     // plus 64 pooled block-key rows (256 B). The open block's raw keys are per-sequence state.
     let kv_unit_bytes = product(
         "Qwen KV unit",
-        &[4, kv_format.page_bytes(cfg.kv_heads, cfg.head_dim, cuteafd_core::KV_BMS_SEAL_ROWS) as u64],
+        &[4, cfg.kv_page_bytes(kv_format) as u64],
     )?;
     let pool_unit_bytes = sum("Qwen pool unit", &[kv_unit_bytes, 64 * 256])?;
     Ok(FamilyCacheGeometry {
@@ -328,6 +372,47 @@ mod tests {
                 "expected RFC #402 C2 refusal for GDN-only BMS + MTP, got {err_gdn:?}"
             );
         }
+    }
+
+    #[test]
+    fn head_split_halves_records_and_state_and_repeats_the_index() {
+        let mut config = qwen4_config(48);
+        config["text_config"]["mtp_num_hidden_layers"] = json!(1);
+        config["text_config"]["ple_layer_ids"] = json!([2]);
+        config["text_config"]["ple_embed_dim"] = json!(2560);
+        let cfg = Qwen4Config::from_hf(&config).unwrap();
+        assert_eq!(cfg.ple_layers, [1]);
+        // Both GPUs keep every pooled block key, 64 per unit, and an index tail per full layer and sequence.
+        let (index, tails) = (12 * 64 * 256, 12 * QWEN_INDEX_TAIL_BYTES);
+        // (format, one GPU's record, the MTP layer's whole record)
+        for (format, half, whole) in [(GqaRowServingLayout::Fp8, 528, 1040), (GqaRowServingLayout::Bf16, 1024, 2048)] {
+            let one = qwen_cache_geometry(&cfg, 48, false, format).unwrap().ranks[0];
+            let split = qwen_cache_geometry_heads_rows(&cfg, 48, false, format, 64).unwrap();
+            assert_eq!(split.placement, KvPlacement::PartitionedHeads);
+            let [entry, peer] = split.ranks[..] else { panic!("two ranks") };
+            assert_eq!([entry, peer].map(|r| r.persistent_unit_bytes), [12 * 256 * half + index; 2]);
+            // GDN state, conv state and replay halve; only GPU 0 has the PLE state.
+            let ple = 9 * cfg.hc_width() as u64 * 2;
+            assert_eq!(entry.active_state_per_sequence_bytes, peer.active_state_per_sequence_bytes + ple);
+            assert_eq!(2 * peer.active_state_per_sequence_bytes + ple, one.active_state_per_sequence_bytes + tails);
+            assert_eq!((entry.retained_mark_bytes, peer.retained_mark_bytes),
+                (entry.active_state_per_sequence_bytes, peer.active_state_per_sequence_bytes));
+            assert_eq!(entry.speculative_replay_bytes - peer.speculative_replay_bytes, 64 * cfg.hc_width() as u64 * 2);
+            assert_eq!((entry.fixed_state_bytes, peer.fixed_state_bytes), (3 * 64 * 4, 3 * 64 * 4));
+
+            let mtp = qwen_cache_geometry_heads_rows(&cfg, 48, true, format, 64).unwrap();
+            assert_eq!(mtp.ranks[1], peer, "the MTP layer is GPU 0's");
+            assert_eq!(mtp.ranks[0].persistent_unit_bytes - entry.persistent_unit_bytes, 256 * (whole + 64));
+            assert_eq!(mtp.ranks[0].active_state_per_sequence_bytes - entry.active_state_per_sequence_bytes,
+                64 * cfg.hc_width() as u64 * 2 + QWEN_MTP_INDEX_TAIL_BYTES);
+            assert_eq!(mtp.ranks[0].retained_mark_bytes - entry.retained_mark_bytes, cfg.hc_width() as u64 * 2 + QWEN_INDEX_TAIL_BYTES);
+            assert_eq!(mtp.ranks[0].fixed_state_bytes - entry.fixed_state_bytes, 64 * 64 * 4);
+        }
+        for format in [GqaRowServingLayout::I8, GqaRowServingLayout::I8I4, GqaRowServingLayout::I4, GqaRowServingLayout::I4m] {
+            assert!(qwen_cache_geometry_heads_rows(&cfg, 48, false, format, 64).unwrap_err().to_string().contains("fp8 or bf16"));
+        }
+        assert!(qwen_cache_geometry_heads_rows(&cfg, 48, false, GqaRowServingLayout::Fp8, 128).unwrap_err()
+            .to_string().contains("DECODE_ROWS above 64"));
     }
 
     #[test]

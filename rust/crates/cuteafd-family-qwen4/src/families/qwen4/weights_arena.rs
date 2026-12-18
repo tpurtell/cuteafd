@@ -25,16 +25,30 @@ impl<'a> Qwen4Loader<'a> {
     pub fn with_arenas(&self, cfg: &Qwen4Config, owners: &[usize],
         ranks: &[(Device<'a>, *mut c_void)], mtp: bool, fp8_head: bool,
         embedding: bool) -> Result<Self> {
+        let layouts = cuteafd_loader_qwen4::families::qwen4::weight_layout::coordinator_arenas(
+            self.checkpoint, cfg, owners, ranks.len(), mtp,
+            resident::Qwen4Representation { fp8_projections: self.fp8_decode, fp8_head }, self.embedding_bytes(embedding)?)?;
+        self.open_arenas(layouts, ranks)
+    }
+
+    /// [`Self::with_arenas`] for the head split: every layer's half on both GPUs.
+    pub fn with_head_split_arenas(&self, cfg: &Qwen4Config, layers: usize, ranks: &[(Device<'a>, *mut c_void); 2], mtp: bool,
+        fp8_head: bool, embedding: bool) -> Result<Self> {
+        let layouts = cuteafd_loader_qwen4::families::qwen4::weight_layout::head_split_arenas(self.checkpoint, cfg, layers, mtp,
+            resident::Qwen4Representation { fp8_projections: self.fp8_decode, fp8_head }, self.embedding_bytes(embedding)?)?;
+        self.open_arenas(layouts, ranks)
+    }
+
+    fn embedding_bytes(&self, device: bool) -> Result<usize> {
+        if device { cuteafd_loader_qwen4::families::qwen4::weight_layout::embedding_table_bytes(self.checkpoint) } else { Ok(0) }
+    }
+
+    fn open_arenas(&self, layouts: Vec<(usize, cuteafd_loader_placement::serving_capacity::WeightArenaLayout)>,
+        ranks: &[(Device<'a>, *mut c_void)]) -> Result<Self> {
         ensure!(self.arenas.is_none(), "Qwen arenas already planned");
         ensure!(!ranks.is_empty() && ranks.iter().all(|(device, _)| std::ptr::eq(device.library, self.library))
             && ranks.iter().map(|(d, _)| d.id).collect::<std::collections::BTreeSet<_>>().len() == ranks.len(),
             "Qwen arena needs distinct devices in one native library");
-        let embedding_bytes = if embedding {
-            cuteafd_loader_qwen4::families::qwen4::weight_layout::embedding_table_bytes(self.checkpoint)?
-        } else { 0 };
-        let layouts = cuteafd_loader_qwen4::families::qwen4::weight_layout::coordinator_arenas(
-            self.checkpoint, cfg, owners, ranks.len(), mtp,
-            resident::Qwen4Representation { fp8_projections: self.fp8_decode, fp8_head }, embedding_bytes)?;
         // Sample every rank and admit all simultaneously live owners before the
         // first backing allocates. Widening/head jobs use mapped host staging;
         // projection RowQuant alone retains a STEP_BYTES device scratch.
@@ -47,7 +61,8 @@ impl<'a> Qwen4Loader<'a> {
             available.push(free);
             sm120.push(info.compute_capability_major == 12 && info.compute_capability_minor == 0
                 && info.integrated == 0);
-            if self.fp8_decode && (owners.contains(&rank) || rank == 0 && mtp) {
+            if self.fp8_decode && layouts.iter().any(|(owner, layout)| *owner == rank
+                && layout.views().keys().any(|name| name.ends_with(".fp8") && !name.starts_with("lm_head."))) {
                 staging[rank] = cuteafd_loader_placement::shared::dense_read::STEP_BYTES;
             }
         }
@@ -169,6 +184,9 @@ impl Qwen4Weights<'_> {
         use cuteafd_loader_placement::placement::planner::Lifetime;
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "qwen4.weights",
             Lifetime::RESIDENT, Category::Weights, "coordinator weights");
+        for (layer, part) in self.peer_layers.iter().enumerate() {
+            for (name, owner) in &part.operands { owner.inventory(&mut inventory, &format!("peer_layers.{layer}.{name}"))?; }
+        }
         for (layer, part) in self.layers.iter().enumerate() {
             for (name, owner) in &part.operands {
                 owner.inventory(&mut inventory, &format!("layers.{layer}.{name}"))?;

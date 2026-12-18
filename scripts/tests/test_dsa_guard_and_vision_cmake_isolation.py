@@ -1091,6 +1091,7 @@ class _StubModule(types.ModuleType):
             return _Geom(name=attr.lower())
         if attr in ("rope_attention", "nope_attention", "mhc_geometry"):
             return lambda g: g
+        if attr == "qwen4_tp2_half": return lambda: _Geom(name="qwen38_flash_next_tp2")
         if attr == "sparse_mla_partial_split_plan": return lambda *a, **kw: 4
         if attr == "record_bytes": return lambda *a, **kw: 128
         if attr == "kimi_context_heads_per_tile": return lambda *a, **kw: 8

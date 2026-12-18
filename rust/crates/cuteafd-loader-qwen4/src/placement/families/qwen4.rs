@@ -208,13 +208,20 @@ fn allowance(source: &str, location: Location, bytes: u64, lifetime: PlanLifetim
             source: source.to_string(), assumed: false }) }
 }
 
+/// Which census prices a GPU's decode graphs.
+enum GraphReserve { Shape(QwenGraphShapeKey), Heads }
+
 /// The graph reserve as one named owner, charged before KV sizing: the exact-row
 /// W1 soft cap plus `2x` largest-capture hard margin, which `GPU_GRAPH_RESERVE`
 /// overrides per device.
-fn graph_reserve_owner(decode_graphs: bool, shape: QwenGraphShapeKey, rank: usize, location: Location,
+fn graph_reserve_owner(decode_graphs: bool, graphs: GraphReserve, rank: usize, location: Location,
     maximum: u64) -> Result<Component, Refusal> {
-    let reserve = if decode_graphs { qwen_resolve_reserve(shape, rank).map_err(Refusal::InvalidFact)? }
-        else { cuteafd_loader_placement::placement::graph_reserve::disabled(rank) };
+    let reserve = if !decode_graphs { cuteafd_loader_placement::placement::graph_reserve::disabled(rank) } else {
+        match graphs {
+            GraphReserve::Shape(shape) => qwen_resolve_reserve(shape, rank),
+            GraphReserve::Heads => crate::serving_capacity::qwen_graphs::qwen_heads_resolve_reserve(rank),
+        }.map_err(Refusal::InvalidFact)?
+    };
     Ok(allowance(&cuteafd_loader_placement::placement::graph_reserve::source(&format!("qwen4.graphs.{rank}")),
         location, reserve.bytes, PlanLifetime { first: Phase::Warmup, last: Phase::Growth }, maximum))
 }
@@ -539,7 +546,7 @@ impl Recipe for QwenSingle<'_> {
         }
         // The graph reserve is one owner, charged before KV sizing: the family's
         // measured bootstrap high-water plus one in-flight capture's headroom.
-        components.push(graph_reserve_owner(inputs.decode_graphs, QwenGraphShapeKey::resolve(1, inputs.spark_ranks > 0), 0, gpu,
+        components.push(graph_reserve_owner(inputs.decode_graphs, GraphReserve::Shape(QwenGraphShapeKey::resolve(1, inputs.spark_ranks > 0)), 0, gpu,
             self.maximum_pages)?);
         // Everything the free sample already saw is one measured owner, so the
         // Ready capture reconciles against named bytes rather than a silent
@@ -681,10 +688,16 @@ pub fn single_expert_weights(catalog: &cuteafd_loader_placement::OfficialV41Cata
     })
 }
 
-/// Header-only exact expert costs. Qwen TP2 owns complete H128 blocks: at
+/// The TP2 half of the routed experts that coordinator `gpu` holds: half 0 is 384 of the 640 inner units, half 1 is 256.
+/// With the head split, GPU 0 also runs the embedding, PLE, the last mixer, the head and MTP, so GPU 1 takes the wider half.
+pub fn expert_half(attention: AttentionPlacement, gpu: usize) -> usize {
+    if attention == AttentionPlacement::Heads { 1 - gpu } else { gpu }
+}
+
+/// Header-only exact expert costs, `half` by GPU. Qwen TP2 owns complete H128 blocks: at
 /// intermediate640 the halves are384/256. Callers must validate packages with
 /// those widths before admitting this request; padded320/320 is not this ABI.
-pub fn dual_expert_costs(catalog: &cuteafd_loader_placement::OfficialV41Catalog, layers: usize)
+pub fn dual_expert_costs(catalog: &cuteafd_loader_placement::OfficialV41Catalog, layers: usize, attention: AttentionPlacement)
     -> anyhow::Result<Vec<Option<ExpertCost>>> {
     let shape = catalog.routed_experts();
     anyhow::ensure!(shape.first_layer == 0 && layers <= shape.layers,
@@ -711,7 +724,7 @@ pub fn dual_expert_costs(catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         };
         let supported = catalog.fp8().map(|tensors| tensors.layer_format(layer)
             .map(|format| format == tensors.format())).transpose()?.unwrap_or(true);
-        Ok(Some(ExpertCost { whole: bytes(1, 0)?, half: [bytes(2, 0)?, bytes(2, 1)?],
+        Ok(Some(ExpertCost { whole: bytes(1, 0)?, half: [bytes(2, expert_half(attention, 0))?, bytes(2, expert_half(attention, 1))?],
             tp2: supported, whole_supported: supported, spark_ok: true }))
     }).collect()
 }
@@ -908,7 +921,8 @@ pub fn dual_ple_demands(cfg: &crate::families::qwen4::Qwen4Config, layers: usize
 pub fn dual_program_manifests(manifest: &serde_json::Value, sms: [u32; 2],
     plan: cuteafd_core::coordinator_programs::AttentionReductionPlan,
     layout: cuteafd_core::GqaRowServingLayout, live: bool) -> anyhow::Result<[serde_json::Value; 2]> {
-    let selected = |name: &str| crate::families::qwen4::selected_program(name, layout, live);
+    let halves = crate::families::qwen4::head_split::programs(layout);
+    let selected = |name: &str| crate::families::qwen4::selected_program(name, layout, live) || halves.iter().any(|half| half == name);
     let mut manifests = [manifest.clone(), manifest.clone()];
     for (owner, manifest) in manifests.iter_mut().enumerate() {
         cuteafd_core::coordinator_programs::select_card_plans(manifest, sms[owner])?;
@@ -932,6 +946,9 @@ pub fn dual_peer_diagnostics(enabled: bool) -> Vec<Demand> {
         "expert peer diagnostics", 256, Basis::Exact)).to_vec()
 }
 pub struct QwenDualInputs<'a> {
+    /// `Layers`: whole layers on one GPU each. `Heads`: every layer on both GPUs, each with half its
+    /// heads and half the shared expert; `arenas` are then `weight_layout::head_split_arenas`.
+    pub attention: AttentionPlacement,
     /// `--decode-graphs` (default on): off charges no graph reserve.
     pub decode_graphs: bool,
     pub target_pool: Option<u64>,
@@ -974,6 +991,12 @@ pub fn dual_cut(layers: usize) -> usize { layers / 2 }
 pub fn dual_owners(layers: usize) -> Vec<usize> {
     let cut = dual_cut(layers);
     (0..layers).map(|layer| usize::from(layer >= cut)).collect()
+}
+
+/// Each layer's mode: its whole owner, or the head split when there are no owners.
+fn dual_modes(owners: &[usize], layers: usize) -> Vec<LayerMode> {
+    if owners.is_empty() { return vec![LayerMode::HeadSplit; layers]; }
+    owners.iter().map(|&gpu| LayerMode::Whole { gpu: gpu as u8, ffn: FfnMode::Owner }).collect()
 }
 
 /// TP2 arenas follow the executor's load chronology: one workspace opened once,
@@ -1028,6 +1051,72 @@ fn check_dual_arenas(arenas: &[(usize, cuteafd_loader_placement::serving_capacit
     Ok(())
 }
 
+/// The head split's arenas: a target arena per GPU that holds every layer, the MTP arena on GPU 0 iff
+/// MTP, and the entry tensors on GPU 0 alone.
+fn check_head_split_arenas(arenas: &[(usize, cuteafd_loader_placement::serving_capacity::WeightArenaLayout)], layers: usize,
+    mtp: bool) -> Result<(), Refusal> {
+    let invalid = |what: String| Refusal::InvalidFact(format!("Qwen head split arenas: {what}"));
+    let expected: Vec<_> = [(0, "qwen4/target/rank0"), (1, "qwen4/target/rank1")].into_iter()
+        .chain(mtp.then_some((0, "qwen4/mtp/rank0"))).collect();
+    let found: Vec<_> = arenas.iter().map(|(rank, layout)| (*rank, layout.id())).collect();
+    if found != expected { return Err(invalid(format!("expected {expected:?}, found {found:?}"))); }
+    for (rank, layout) in &arenas[..2] {
+        let held: std::collections::BTreeSet<usize> = layout.views().keys()
+            .filter_map(|name| name.strip_prefix("model.language_model.layers.")?.split('.').next()?.parse().ok()).collect();
+        if !held.iter().copied().eq(0..layers) { return Err(invalid(format!("GPU {rank} does not hold every layer"))); }
+        if *rank == 1 {
+            if let Some(name) = layout.views().keys().find(|name| !name.contains(".layers.") || name.contains(".ple.")) {
+                return Err(invalid(format!("{name} belongs to GPU 0 only")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cache bytes by GPU for either attention placement, from one set of admission inputs.
+struct DualCache<'a> {
+    admission: &'a QwenAdmissionInputs<'a>,
+    /// The layer owners, or `None` with the head split.
+    owners: Option<&'a [usize]>,
+    allow_rotated_i4mr: bool,
+}
+
+impl DualCache<'_> {
+    /// `layers` backbone layers as `gpu` prices them. With whole layers this counts all of them, so
+    /// callers take differences for the layers a GPU owns.
+    fn cumulative(&self, layers: usize, mtp: bool, gpu: usize) -> Result<cuteafd_loader_placement::serving_capacity::RankCacheGeometry, Refusal> {
+        use crate::serving_capacity::{qwen_cache_geometry_heads_rows, qwen_cache_geometry_rows, qwen_cache_geometry_rows_bms_candidate};
+        let a = self.admission;
+        let rows = a.decode_capacity();
+        let (geometry, rank) = if self.owners.is_none() {
+            (qwen_cache_geometry_heads_rows(a.cfg, layers, mtp, a.kv_format, rows), gpu)
+        } else if self.allow_rotated_i4mr {
+            (qwen_cache_geometry_rows_bms_candidate(a.cfg, layers, mtp, a.kv_format, rows), 0)
+        } else {
+            (qwen_cache_geometry_rows(a.cfg, layers, mtp, a.kv_format, rows), 0)
+        };
+        geometry.map(|geometry| geometry.ranks[rank])
+            .map_err(|error| Refusal::InvalidFact(format!("Qwen cache geometry: {error}")))
+    }
+
+    /// What `layer` adds on each GPU that holds it.
+    fn layer(&self, layer: usize) -> Result<Vec<(usize, cuteafd_loader_placement::serving_capacity::RankCacheGeometry)>, Refusal> {
+        use cuteafd_loader_placement::serving_capacity::RankCacheGeometry;
+        let homes = self.owners.map_or_else(|| vec![0, 1], |owners| vec![owners[layer]]);
+        homes.into_iter().map(|gpu| {
+            let current = self.cumulative(layer + 1, false, gpu)?;
+            let previous = if layer == 0 { RankCacheGeometry::default() } else { self.cumulative(layer, false, gpu)? };
+            let less = |a: u64, b: u64| a.checked_sub(b).ok_or_else(|| Refusal::InvalidFact("Qwen per-layer records shrink".into()));
+            Ok((gpu, RankCacheGeometry {
+                persistent_unit_bytes: less(current.persistent_unit_bytes, previous.persistent_unit_bytes)?,
+                active_state_per_sequence_bytes: less(current.active_state_per_sequence_bytes, previous.active_state_per_sequence_bytes)?,
+                retained_mark_bytes: less(current.retained_mark_bytes, previous.retained_mark_bytes)?,
+                speculative_replay_bytes: less(current.speculative_replay_bytes, previous.speculative_replay_bytes)?,
+                ..Default::default() }))
+        }).collect()
+    }
+}
+
 /// The dual route prepared once: the balanced cut, per-owner pool units, both
 /// TP2 arenas and each owner chain's graph reserve.
 pub struct QwenDual<'a> {
@@ -1039,7 +1128,8 @@ pub struct QwenDual<'a> {
     arena: [u64; 2],
     resident: [u64; 2],
     hop_spec: HopSpec,
-    hop_layout: HopLinkLayout,
+    /// The layer split's residual receive slots; the head split has none.
+    hop_layout: Option<HopLinkLayout>,
     allow_rotated_i4mr: bool,
 }
 
@@ -1104,18 +1194,30 @@ impl<'a> QwenDual<'a> {
                     "Qwen dual needs declared prefix owners for {count} of {} layers", a.layers))),
             }
         }
-        let owners = dual_owners(a.layers);
-        check_dual_layer_owners(&owners).map_err(|error| Refusal::InvalidFact(error.to_string()))?;
-        check_dual_arenas(inputs.arenas, &owners, a.mtp)?;
-        let modes: Vec<_> = owners.iter().map(|&gpu|
-            LayerMode::Whole { gpu: gpu as u8, ffn: FfnMode::Owner }).collect();
-        let hop_spec = HopSpec { storage: HopStorage::ReceiveSlots,
+        let heads = match inputs.attention {
+            AttentionPlacement::Layers => false,
+            AttentionPlacement::Heads => true,
+            AttentionPlacement::Context => return Err(Refusal::InvalidFact("Qwen has no context-split attention".into())),
+        };
+        if heads && inputs.spark_ranks != 0 {
+            return Err(Refusal::InvalidFact("the Qwen head split keeps every routed expert on the two RTX GPUs".into()));
+        }
+        // With the head split both GPUs hold every layer and `owners` is empty.
+        let owners = if heads { Vec::new() } else { dual_owners(a.layers) };
+        if heads { check_head_split_arenas(inputs.arenas, a.layers, a.mtp)?; } else {
+            check_dual_layer_owners(&owners).map_err(|error| Refusal::InvalidFact(error.to_string()))?;
+            check_dual_arenas(inputs.arenas, &owners, a.mtp)?;
+        }
+        let modes = dual_modes(&owners, a.layers);
+        // The head split's stream copies land in GPU 1's own step inputs; its partials have their own exchange.
+        let hop_spec = HopSpec { storage: if heads { HopStorage::DirectInput } else { HopStorage::ReceiveSlots },
             row_bytes: a.cfg.hc_width() as u64 * 2, rows: a.prefill_rows.max(64), lanes: 1,
-            entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::AttentionOwner };
+            entry_gpu: 0, head_gpu: 0, terminal: if heads { TerminalHome::Replicated } else { TerminalHome::AttentionOwner } };
         let hops = plan_hops(&modes, &hop_spec)
             .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
-        let hop_layout = HopLinkLayout::new(&hops, &hop_spec)
-            .ok_or(Refusal::Overflow("Qwen residual hop buffers"))?;
+        let hop_layout = if heads { None } else {
+            Some(HopLinkLayout::new(&hops, &hop_spec).ok_or(Refusal::Overflow("Qwen residual hop buffers"))?)
+        };
         let (arena, resident) = tp2_arena(inputs)?;
         if let Some(tokens) = inputs.requested_pool.filter(|&tokens| tokens > 0 && tokens < inputs.context.required()) {
             return Err(Refusal::PoolBelowContext { tokens, context: inputs.context.required() });
@@ -1124,39 +1226,25 @@ impl<'a> QwenDual<'a> {
         let cards = inputs.gpus.map(|gpu| gpu.capacity_bytes);
         let mut facts = PoolFacts::new(inputs.context, requested, page);
         let decode_cap = a.decode_capacity() as u64;
-        let compute = |layers, mtp| {
-            let res = if allow_rotated_i4mr {
-                crate::serving_capacity::qwen_cache_geometry_rows_bms_candidate(
-                    a.cfg, layers, mtp, a.kv_format, a.decode_capacity(),
-                )
-            } else {
-                crate::serving_capacity::qwen_cache_geometry_rows(
-                    a.cfg, layers, mtp, a.kv_format, a.decode_capacity(),
-                )
-            };
-            res.map_err(|error| Refusal::InvalidFact(format!("Qwen cache geometry: {error}")))
-        };
-        // Records are owned by the layer's rank; the probe accumulates each
-        // owner's full-attention layers exactly as the contract prices them.
+        let cache = DualCache { admission: a, owners: (!heads).then_some(&owners[..]), allow_rotated_i4mr };
+        // Each GPU's records: what its layers add, and GPU 0's MTP layer.
         let mut records = [0u64; 2];
-        let mut previous = 0u64;
-        for (layer, &gpu) in owners.iter().enumerate() {
-            let current = compute(layer + 1, false)?.ranks[0].persistent_unit_bytes;
-            records[gpu] = records[gpu].checked_add(current.checked_sub(previous)
-                .ok_or_else(|| Refusal::InvalidFact("Qwen per-layer records shrink".into()))?)
-                .ok_or(Refusal::Overflow("Qwen per-rank records"))?;
-            previous = current;
+        for layer in 0..a.layers {
+            for (gpu, added) in cache.layer(layer)? {
+                records[gpu] = records[gpu].checked_add(added.persistent_unit_bytes)
+                    .ok_or(Refusal::Overflow("Qwen per-rank records"))?;
+            }
         }
+        let complete = cache.cumulative(a.layers, a.mtp, 0)?;
         if a.mtp {
-            let complete = compute(a.layers, true)?.ranks[0].persistent_unit_bytes;
-            records[0] = records[0].checked_add(complete.checked_sub(previous)
+            let target = cache.cumulative(a.layers, false, 0)?.persistent_unit_bytes;
+            records[0] = records[0].checked_add(complete.persistent_unit_bytes.checked_sub(target)
                 .ok_or_else(|| Refusal::InvalidFact("Qwen MTP records shrink".into()))?)
                 .ok_or(Refusal::Overflow("Qwen per-rank records"))?;
         }
         // Each rank also owns its pool page map and metadata for the whole
         // pool, so a model with no full-attention records still pays a
         // nonzero slope and keeps a finite domain. Mirrors `prepare`.
-        let complete = compute(a.layers, a.mtp)?.ranks[0];
         let tables = (1 + decode_cap) * 5 * 4;
         let mut slopes = [0u64; 2];
         for (gpu, slope) in slopes.iter_mut().enumerate() {
@@ -1208,9 +1296,7 @@ impl<'a> QwenDual<'a> {
     pub fn execution(&self, solved: &ResolvedPlan) -> Result<Placement, Refusal> {
         let a = &self.inputs.admission;
         let modes = &solved.decisions.attention;
-        if modes.len() != a.layers || modes.iter().zip(&self.owners).any(|(mode, &owner)|
-            *mode != LayerMode::Whole { gpu: owner as u8, ffn: FfnMode::Owner })
-        {
+        if *modes != dual_modes(&self.owners, a.layers) {
             return Err(Refusal::InvalidFact(
                 "resolved Qwen owner modes differ from the prepared cut".into()));
         }
@@ -1239,9 +1325,6 @@ impl<'a> QwenDual<'a> {
             }
             self.arena
         };
-        if self.hop_spec.storage != HopStorage::ReceiveSlots {
-            return Err(Refusal::InvalidFact("Qwen dual hops require receive slots".into()));
-        }
         let residual = residual_homes(modes, &self.hop_spec)
             .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
         let hops = plan_hops(modes, &self.hop_spec)
@@ -1249,10 +1332,10 @@ impl<'a> QwenDual<'a> {
         let mut by_kind = BTreeMap::new();
         for &kind in &a.cfg.attention[..a.layers] {
             by_kind.insert(if kind == Qwen4Attention::Full { AttentionClass::Gqa }
-                else { AttentionClass::Gdn }, AttentionPlacement::Layers);
+                else { AttentionClass::Gdn }, self.inputs.attention);
         }
         Ok(Placement { pool_tokens: solved.pool_tokens, pool_limits: PoolLimits(vec![]),
-            attention_placement: AttentionPlacement::Layers,
+            attention_placement: self.inputs.attention,
             attention_by_kind: by_kind.into_iter().collect(),
             peer_row_bytes: 0, onboard_layers: local.len(), max_pool_tokens_no_onboard: None,
             layers: modes.iter().enumerate().map(|(layer, &mode)| LayerAssignment { mode,
@@ -1279,41 +1362,25 @@ impl Recipe for QwenDual<'_> {
             return Err(Refusal::InvalidFact("invalid Qwen dual extent".into()));
         }
         let decode_cap = a.decode_capacity() as u64;
-        let compute = |layers, mtp| {
-            let res = if self.allow_rotated_i4mr {
-                crate::serving_capacity::qwen_cache_geometry_rows_bms_candidate(
-                    cfg, layers, mtp, a.kv_format, a.decode_capacity(),
-                )
-            } else {
-                crate::serving_capacity::qwen_cache_geometry_rows(
-                    cfg, layers, mtp, a.kv_format, a.decode_capacity(),
-                )
-            };
-            res.map_err(|error| Refusal::InvalidFact(format!("Qwen cache geometry: {error}")))
-        };
+        let heads = self.owners.is_empty();
+        let cache = DualCache { admission: a, owners: (!heads).then_some(&self.owners[..]), allow_rotated_i4mr: self.allow_rotated_i4mr };
         let mut components = Vec::new();
-        let mut previous = cuteafd_loader_placement::serving_capacity::RankCacheGeometry::default();
-        for (layer, &gpu) in self.owners.iter().enumerate() {
-            let current = compute(layer + 1, false)?.ranks[0];
-            let state = current.active_state_per_sequence_bytes
-                .checked_sub(previous.active_state_per_sequence_bytes)
-                .and_then(|bytes| bytes.checked_mul(a.slots))
-                .and_then(|bytes| bytes.checked_add(current.speculative_replay_bytes
-                    .checked_sub(previous.speculative_replay_bytes)?))
-                .and_then(|bytes| current.retained_mark_bytes
-                    .checked_sub(previous.retained_mark_bytes)?
-                    .checked_mul(inputs.mark_slots)
-                    .and_then(|marks| bytes.checked_add(marks)))
-                .ok_or(Refusal::Overflow("Qwen owner state"))?;
-            let kv = current.persistent_unit_bytes
-                .checked_sub(previous.persistent_unit_bytes)
-                .ok_or_else(|| Refusal::InvalidFact("Qwen per-layer records shrink".into()))?;
-            previous = current;
-            let location = Location::coordinator(gpu as u8);
-            components.push(owner(format!("qwen.layer.{layer}.state"), location, state,
-                Category::Kv, "layer state and marks", PlanLifetime::RESIDENT, self.maximum_pages));
-            components.push(pooled_backing(format!("qwen.layer.{layer}.records"), location, kv,
-                Category::Kv, "records", self.maximum_pages)?);
+        for layer in 0..a.layers {
+            let homes = cache.layer(layer)?;
+            for &(gpu, added) in &homes {
+                let state = added.active_state_per_sequence_bytes.checked_mul(a.slots)
+                    .and_then(|bytes| bytes.checked_add(added.speculative_replay_bytes))
+                    .and_then(|bytes| bytes.checked_add(added.retained_mark_bytes.checked_mul(inputs.mark_slots)?))
+                    .ok_or(Refusal::Overflow("Qwen owner state"))?;
+                let location = Location::coordinator(gpu as u8);
+                let id = if heads { format!("qwen.layer.{layer}.half{gpu}") } else { format!("qwen.layer.{layer}") };
+                components.push(owner(format!("{id}.state"), location, state,
+                    Category::Kv, "layer state and marks", PlanLifetime::RESIDENT, self.maximum_pages));
+                components.push(pooled_backing(format!("{id}.records"), location, added.persistent_unit_bytes,
+                    Category::Kv, "records", self.maximum_pages)?);
+            }
+            // PLE, the only layer extra, is GPU 0's with the head split.
+            let location = Location::coordinator(homes[0].0 as u8);
             for (index, demand) in inputs.layer_extra[layer].iter().enumerate() {
                 let id = format!("qwen.layer.{layer}.extra.{index}");
                 components.push(owner(id.clone(), location, demand.bytes, demand.category,
@@ -1331,12 +1398,15 @@ impl Recipe for QwenDual<'_> {
             components.extend(weight_arena_components(layout, Location::coordinator(*rank as u8),
                 PlanLifetime::RESIDENT, self.maximum_pages, if layout.id().contains("/mtp/") { cuteafd_core::memory_layout::MemoryKind::DrafterWeights } else { cuteafd_core::memory_layout::MemoryKind::Weights })?);
         }
-        let complete = compute(a.layers, a.mtp)?.ranks[0];
+        let previous = cache.cumulative(a.layers, false, 0)?;
+        let complete = cache.cumulative(a.layers, a.mtp, 0)?;
         // Both ranks allocate full-width page tables; owner0 alone owns pool
         // metadata, the MTP record arena and pending rows, and the deferred MTP
         // id buffer. The MTP arena is priced as its own physical backing.
         let tables = (1 + decode_cap) * 5 * 4;
-        components.extend(self.hop_layout.control_components("qwen.hops", PlanLifetime::RESIDENT, self.maximum_pages));
+        if let Some(hops) = &self.hop_layout {
+            components.extend(hops.control_components("qwen.hops", PlanLifetime::RESIDENT, self.maximum_pages));
+        }
         let mut overhead = [tables, tables];
         let mtp_records = if a.mtp {
             complete.persistent_unit_bytes
@@ -1366,16 +1436,26 @@ impl Recipe for QwenDual<'_> {
             components.push(owner(format!("qwen.owner{gpu}.code"), location,
                 inputs.pending_code_bytes[gpu], Category::Runtime, "loaded code",
                 PlanLifetime::RESIDENT, self.maximum_pages));
-            let hops_id = format!("qwen.owner{gpu}.hops");
-            let hop_bytes: u64 = self.hop_layout.receive[gpu].iter().copied().sum();
-            components.push(owner(hops_id.clone(), location, hop_bytes,
-                Category::Transport, "residual hops", PlanLifetime::RESIDENT, self.maximum_pages));
-            components.extend(request_list_tail(&hops_id, location, PlanLifetime::RESIDENT,
-                self.hop_layout.receive[gpu].clone(), self.maximum_pages)?);
+            let (transport_id, group, requests) = match &self.hop_layout {
+                Some(hops) => (format!("qwen.owner{gpu}.hops"), "residual hops", hops.receive[gpu].clone()),
+                None => {
+                    let shape = prefill_of(a);
+                    let requests = crate::families::qwen4::head_split::exchange_requests(cfg.hidden as u64,
+                        shape.rows.max(decode_cap), shape.waves).ok_or(Refusal::Overflow("Qwen partial exchange"))?;
+                    (format!("qwen.owner{gpu}.partials"), "partial exchange", requests)
+                }
+            };
+            components.push(owner(transport_id.clone(), location, requests.iter().sum(),
+                Category::Transport, group, PlanLifetime::RESIDENT, self.maximum_pages));
+            components.extend(request_list_tail(&transport_id, location, PlanLifetime::RESIDENT,
+                requests, self.maximum_pages)?);
             let unit_rows = crate::families::qwen4::bms_launch_rows(a.prefill_rows as usize, a.prefill_shape);
-            if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::for_owners(
-                cfg, &self.owners, gpu, a.slots as usize, unit_rows, a.prefill_rows as usize, a.decode_rows, a.kv_format,
-            ).map_err(|e| Refusal::InvalidFact(e.to_string()))? {
+            let bms = if heads { None } else {
+                crate::families::qwen4::Qwen4BmsRank::for_owners(
+                    cfg, &self.owners, gpu, a.slots as usize, unit_rows, a.prefill_rows as usize, a.decode_rows, a.kv_format,
+                ).map_err(|e| Refusal::InvalidFact(e.to_string()))?
+            };
+            if let Some(bms) = bms {
                 let staging = bms.staging_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
                 let launch_rows = bms.launch_rows_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
                 let seal_list = bms.seal_list_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
@@ -1413,28 +1493,21 @@ impl Recipe for QwenDual<'_> {
                         Category::Staging, group, PlanLifetime::RESIDENT, self.maximum_pages));
                 }
             }
-            let rank_ple = cfg.ple_layers.iter().any(|&layer| layer < a.layers && self.owners[layer] == gpu);
+            let rank_ple = cfg.ple_layers.iter().any(|&layer| layer < a.layers && self.owners.get(layer).copied().unwrap_or(0) == gpu);
             let owner_admission = QwenAdmissionInputs { prefill_shape: a.prefill_shape, cfg,
                 layers: a.layers, mtp: gpu == 0 && a.mtp, kv_format: a.kv_format,
                 manifest: inputs.owner_manifests[gpu].or(a.manifest), prefill_rows: a.prefill_rows,
                 slots: a.slots, mark_bytes: a.mark_bytes,
                 ple: rank_ple.then_some(a.ple).flatten(), future_expert_bytes: 0, headroom: a.headroom, decode_rows: a.decode_rows };
-            let admitted = if self.allow_rotated_i4mr {
-                qwen_admission_bms_candidate(&owner_admission)
-            } else {
-                qwen_admission(&owner_admission)
-            }
-                .map_err(|error| Refusal::InvalidFact(format!("Qwen owner admission: {error}")))?;
-            let steps = qwen_admission_step_requests(&owner_admission);
-            for (index, &(category, group, bytes)) in admitted.items.iter().enumerate() {
-                if !matches!(group, "decode step" | "prefill step" | "prefill MTP step") { continue; }
+            let steps = if heads { crate::serving_capacity::qwen_graphs::qwen_heads_step_requests(&owner_admission)
+                .map_err(|error| Refusal::InvalidFact(format!("Qwen head split step: {error:#}")))? }
+                else { qwen_admission_step_requests(&owner_admission) };
+            for (index, (group, step)) in steps.iter().enumerate() {
                 let id = format!("qwen.owner{gpu}.step.{index}");
-                components.push(owner(id.clone(), location, bytes,
-                    category, group, PlanLifetime::RESIDENT, self.maximum_pages));
+                components.push(owner(id.clone(), location, step.bytes(),
+                    Category::Workspace, group, PlanLifetime::RESIDENT, self.maximum_pages));
                 // Each retained workspace buffer is its own cudaMalloc: the owner's
                 // payload is their sum, and its SM120 tail rounds each one above 1 MiB.
-                let (_, step) = steps.iter().find(|(name, _)| *name == group)
-                    .ok_or_else(|| Refusal::InvalidFact(format!("Qwen {group} has no request list")))?;
                 components.extend(request_list_tail(&id, location,
                     PlanLifetime::RESIDENT, step.requests(), self.maximum_pages)?);
             }
@@ -1457,9 +1530,8 @@ impl Recipe for QwenDual<'_> {
                 components.extend(request_list_tail(&intake_id, location, PlanLifetime::RESIDENT,
                     requests, self.maximum_pages)?);
             }
-            components.push(graph_reserve_owner(inputs.decode_graphs,
-                QwenGraphShapeKey::resolve(2, inputs.spark_ranks > 0), gpu, location,
-                self.maximum_pages)?);
+            let reserve = if heads { GraphReserve::Heads } else { GraphReserve::Shape(QwenGraphShapeKey::resolve(2, inputs.spark_ranks > 0)) };
+            components.push(graph_reserve_owner(inputs.decode_graphs, reserve, gpu, location, self.maximum_pages)?);
             // The measured pre-admission occupancy of this rank is one owner.
             // TP2 maps the host embedding after this sample, so its mapping is
             // not part of the sample and no credit is taken for it.
@@ -1507,9 +1579,8 @@ impl Recipe for QwenDual<'_> {
         }
         components.extend(inputs.host.components(self.maximum_pages)?);
         let mut variables = Vec::with_capacity(a.layers + 3);
-        for (layer, &owner) in self.owners.iter().enumerate() {
-            variables.push(Variable::Attention { layer,
-                values: vec![LayerMode::Whole { gpu: owner as u8, ffn: FfnMode::Owner }] });
+        for (layer, mode) in dual_modes(&self.owners, a.layers).into_iter().enumerate() {
+            variables.push(Variable::Attention { layer, values: vec![mode] });
         }
         variables.push(Variable::Prefill(vec![prefill_of(a)]));
         variables.push(Variable::Lanes(vec![1]));
@@ -1579,7 +1650,7 @@ mod tests {
         write_snapshot(dir.path(), &config, &tensors, None);
         crate::plan::testing::write_quantize_config(dir.path(), &manifest);
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), crate::FAMILIES).unwrap();
-        let cost = dual_expert_costs(&catalog, 1).unwrap()[0].unwrap();
+        let cost = dual_expert_costs(&catalog, 1, AttentionPlacement::Layers).unwrap()[0].unwrap();
         assert_eq!(single_expert_weights(&catalog, 1, true, false).unwrap(), ResidentWeights(cost.whole.resident));
         assert_eq!(single_expert_weights(&catalog, 1, false, false).unwrap(), ResidentWeights(0));
         assert_ne!(cost.whole.resident, cost.half[0].resident);
@@ -1602,7 +1673,7 @@ mod tests {
         write_quantize_config(dir.path(), &metadata);
         write_qwen4_exl3_capacities(dir.path(), "45");
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), crate::FAMILIES).unwrap();
-        let mut experts = QwenExperts::read(&catalog, &dir.path().join("lib/libcuteafd_native.so"), 1, 1, 4096).unwrap();
+        let mut experts = QwenExperts::read(&catalog, &dir.path().join("lib/libcuteafd_native.so"), 1, 1, AttentionPlacement::Layers, 4096).unwrap();
         let original = experts.candidates[1].workspace.iter().filter(|owner| owner.view.is_none())
             .map(|owner| owner.bytes).sum::<u64>();
         let (draft, fixed) = experts.serial_draft(&catalog, 3).unwrap();
@@ -1661,7 +1732,7 @@ mod tests {
         write_snapshot(dir.path(), &qwen4_config(1), &tensors, None);
         write_quantize_config(dir.path(), &metadata);
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), crate::FAMILIES).unwrap();
-        let experts = QwenExperts::headers(&catalog, 1, 2).unwrap();
+        let experts = QwenExperts::headers(&catalog, 1, 2, AttentionPlacement::Layers, 64).unwrap();
         let enabled = cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics();
         for (count, candidate) in experts.candidates.iter().enumerate() {
             let diagnostics = candidate.workspace.iter().filter(|owner|
@@ -1677,6 +1748,58 @@ mod tests {
         }
     }
 
+    /// The head split's experts charge the route link its `Pair` allocates, without the layer split's row transport;
+    /// a plan without installed packages charges the same exchange as one with them.
+    #[test]
+    fn expert_exchange_follows_the_placement_and_the_prefill_rows() {
+        use crate::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot, plan::testing::write_quantize_config};
+        let dir = tempfile::tempdir().unwrap();
+        let (tensors, metadata) = qwen4_exl3(1, 4);
+        write_snapshot(dir.path(), &qwen4_config(1), &tensors, None);
+        write_quantize_config(dir.path(), &metadata);
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), crate::FAMILIES).unwrap();
+        let lib = dir.path().join("lib/libcuteafd_native.so");
+        for (package, width) in dual_packages(&catalog, &lib).unwrap().into_iter().zip([384, 256]) {
+            for capacity in cuteafd_core::expert_geometry::EXL3_CAPACITIES {
+                let path = package.join(format!("m{capacity}"));
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(path.join("v41_exl3.json"), serde_json::json!({"hidden": 2560, "intermediate": width, "experts": 512,
+                    "top_k": 10, "capacity": capacity, "decode_capacity": true, "output_dtype": "fp32",
+                    "tile": [64, 128, 64, 128], "trellis_lut": {"bytes": 32}, "buffers": {"scratch": {"allocation": "scratch",
+                        "bytes": u64::from(capacity) * width, "dtype": "f16", "zero_on_create": false}}}).to_string()).unwrap();
+            }
+        }
+        // The head split puts the wider half on GPU 1, the layer split on GPU 0: package, arena and cost alike.
+        // `read` checks each GPU's package width against its half.
+        for (attention, widths) in [(AttentionPlacement::Heads, [256, 384]), (AttentionPlacement::Layers, [384, 256])] {
+            let cost = dual_expert_costs(&catalog, 1, attention).unwrap()[0].unwrap();
+            let experts = QwenExperts::read(&catalog, &lib, 1, 2, attention, 64).unwrap();
+            for (gpu, width) in widths.into_iter().enumerate() {
+                let half = expert_half(attention, gpu);
+                let residency = catalog.exl3().unwrap().residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(0), 2, half).unwrap();
+                assert_eq!(residency.intermediate, width, "{attention:?}, GPU {gpu}");
+                let bytes = residency.device_arena_layout().unwrap().1;
+                let (owner, arena) = &experts.candidates[1].arenas[gpu];
+                let name = format!("BackboneTp2 {{ layer: 0, rank: {half} }}.0");
+                assert_eq!((*owner, arena.views().len(), arena.view(&name).unwrap().bytes()), (gpu, 1, bytes));
+                assert_eq!(cost.half[gpu].resident, bytes as u64);
+            }
+        }
+        let exchange = |experts: QwenExperts| [0u8, 1].map(|gpu| experts.candidates[1].workspace.iter()
+            .filter(|owner| owner.category == Category::Transport && owner.location == Location::coordinator(gpu))
+            .map(|owner| owner.bytes).collect::<Vec<_>>());
+        for rows in [64, 2752, 4096] {
+            for attention in [AttentionPlacement::Heads, AttentionPlacement::Layers] {
+                let installed = exchange(QwenExperts::read(&catalog, &lib, 1, 2, attention, rows).unwrap());
+                assert_eq!(exchange(QwenExperts::headers(&catalog, 1, 2, attention, rows).unwrap()), installed, "{attention:?}, {rows} rows");
+                let bytes = installed[0].iter().sum::<u64>();
+                if attention == AttentionPlacement::Heads {
+                    assert_eq!(installed, [0; 2].map(|_: i32| crate::families::qwen4::head_split::route_requests(10, rows as usize)));
+                } else { assert!(bytes > rows * 2560 * 8, "two receive slots of FP32 rows"); }
+            }
+        }
+    }
+
     #[test]
     fn qwen_hybrid_dual_pins_route_exact_prefixes_and_zero_keeps_only_terminal() {
         let config = crate::plan::testing::qwen4_config(4);
@@ -1685,7 +1808,7 @@ mod tests {
         let costs = vec![Some(tp2_cost()); 4];
         let extra = vec![vec![]; 4];
         for count in 0..=4 {
-            let inputs = QwenDualInputs { decode_graphs: true, target_pool: None, experts: Some(hybrid_fixture(2, 4)),
+            let inputs = QwenDualInputs { attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers, decode_graphs: true, target_pool: None, experts: Some(hybrid_fixture(2, 4)),
                 blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native,
                 resident_weight_limit: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(131072),
                 admission: QwenAdmissionInputs { prefill_shape: None, cfg: &cfg, layers: 4, mtp: false,
@@ -1810,7 +1933,7 @@ mod tests {
         let extra = dual_ple_demands(&cfg, 4, &resident).unwrap();
         let experts = vec![Some(tp2_cost()); 4];
         let gib = 1u64 << 30;
-        let inputs = QwenDualInputs { decode_graphs: true, target_pool: None,
+        let inputs = QwenDualInputs { attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers, decode_graphs: true, target_pool: None,
         experts: None,            blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native, resident_weight_limit: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(131_072),
             admission: QwenAdmissionInputs { prefill_shape: None, cfg: &cfg, layers: 4, mtp: false,
                 kv_format: GqaRowServingLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 16,
@@ -1909,7 +2032,7 @@ mod tests {
         write_snapshot(dir.path(), &config, &tensors, None);
         crate::plan::testing::write_quantize_config(dir.path(), &manifest);
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), crate::FAMILIES).unwrap();
-        let costs = dual_expert_costs(&catalog, 1).unwrap();
+        let costs = dual_expert_costs(&catalog, 1, AttentionPlacement::Layers).unwrap();
         let cost = costs[0].unwrap();
         assert!(cost.half[0].resident > cost.half[1].resident);
         for rank in 0..2 {
@@ -1954,7 +2077,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_snapshot(dir.path(), &config, &tensors, None);
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), crate::FAMILIES).unwrap();
-        let cost = dual_expert_costs(&catalog, 1).unwrap()[0].unwrap();
+        let cost = dual_expert_costs(&catalog, 1, AttentionPlacement::Layers).unwrap()[0].unwrap();
         // Three projection value+scale grids, plus alpha and input scale per expert.
         for (rank, width) in [384_u64, 256].into_iter().enumerate() {
             assert_eq!(cost.half[rank], Bytes2 { resident: 512 * (3 * width * 2560 * 9 / 16 + 3 * 8), staging: 0 });
@@ -2210,7 +2333,7 @@ mod tests {
         let experts = vec![Some(tp2_cost()); cfg.layers];
         let extra = vec![vec![]; cfg.layers];
         check_spark_encoder_budgets(|encoders| {
-            let inputs = QwenDualInputs { decode_graphs: true, target_pool: None,
+            let inputs = QwenDualInputs { attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers, decode_graphs: true, target_pool: None,
         experts: None,                blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native,
                 resident_weight_limit: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(131072),
                 admission: QwenAdmissionInputs { prefill_shape: None, cfg: &cfg, layers: cfg.layers, mtp: false,
@@ -2527,7 +2650,7 @@ mod tests {
             let build = |bytes| {
                 let mut host = QwenHost::ample(&cfg, 2, 4096).unwrap();
                 host.host_embedding = bytes;
-                let inputs = QwenDualInputs { decode_graphs: true, target_pool: None,
+                let inputs = QwenDualInputs { attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers, decode_graphs: true, target_pool: None,
         experts: None,                    blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native,
                     resident_weight_limit: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(131072),
                     admission: single_inputs(&cfg, Baseline::Planned { context_bytes: 0, loaded_bytes: 0 },
@@ -2607,7 +2730,7 @@ mod tests {
         let experts: Vec<_> = (0..4).map(|_| Some(ExpertCost { whole: Bytes2 { resident: 0, staging: 0 },
             half: costs, tp2: true, whole_supported: true, spark_ok: true })).collect();
         let gib = 1u64 << 30;
-        let build = || QwenDualInputs { decode_graphs: true, target_pool: None,
+        let build = || QwenDualInputs { attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers, decode_graphs: true, target_pool: None,
         experts: None,            blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native, resident_weight_limit: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(131_072),
             admission: QwenAdmissionInputs { prefill_shape: None, cfg: &cfg, layers: 4, mtp: false,
                 kv_format: GqaRowServingLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 16,
@@ -2670,7 +2793,7 @@ mod tests {
         let admission = || QwenAdmissionInputs { prefill_shape: None, cfg: &cfg, layers: 4, mtp: false,
             kv_format: GqaRowServingLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 16,
             mark_bytes: 0, ple: None, future_expert_bytes: 0, headroom: 0, decode_rows: 64 };
-        let inputs = QwenDualInputs { decode_graphs: true, target_pool: None, experts: None,
+        let inputs = QwenDualInputs { attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers, decode_graphs: true, target_pool: None, experts: None,
             blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native, resident_weight_limit: None,
             context: cuteafd_loader_placement::placement::planner::Context::pinned(131_072),
             admission: admission(),
@@ -2716,6 +2839,105 @@ mod tests {
             let bytes = cuteafd_loader_placement::placement::planner::assert_tails_bind(&solved, &ids, location);
             assert!(bytes >= 1_572_864, "rank {gpu}: {bytes}");
         }
+    }
+
+    /// `ATTENTION_PLACEMENT=heads`: every owner the recipe declares per GPU, against the loader's arenas, the cache
+    /// geometry and the request lists the engine allocates from.
+    #[test]
+    fn head_split_admits_half_of_every_layer_on_both_gpus() {
+        use crate::families::qwen4::{head_split, resident::Qwen4Representation, weight_layout::head_split_arenas};
+        use crate::serving_capacity::{qwen_cache_geometry_heads_rows, qwen_graphs::qwen_heads_step_requests};
+        let mut config = crate::plan::testing::qwen4_config(4);
+        config["text_config"]["mtp_num_hidden_layers"] = 1.into();
+        config["text_config"]["ple_layer_ids"] = serde_json::json!([2]);
+        config["text_config"]["ple_embed_dim"] = 2560.into();
+        let cfg = Qwen4Config::from_hf(&config).unwrap();
+        assert_eq!(cfg.ple_layers, [1]);
+        let (extra, experts, gib) = (vec![Vec::new(); 4], vec![None; 4], 1u64 << 30);
+        for mtp in [false, true] {
+            let (dir, layer_arenas) = dual_fixture(&config, mtp);
+            let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(dir.path()).unwrap();
+            let arenas = head_split_arenas(&checkpoint, &cfg, 4, mtp, Qwen4Representation::default(), 0).unwrap();
+            for shape in [None, Some(cuteafd_loader_placement::serving_capacity::PrefillShape { unit_rows: 2048, waves: 2 })] {
+                let admission = |gpu: usize| QwenAdmissionInputs { prefill_shape: shape, cfg: &cfg, layers: 4, mtp: mtp && gpu == 0,
+                    kv_format: GqaRowServingLayout::Fp8, manifest: None, prefill_rows: 4096, slots: 16, mark_bytes: 0,
+                    ple: (gpu == 0).then_some((160, true)), future_expert_bytes: 0, headroom: 0, decode_rows: 64 };
+                let inputs = || QwenDualInputs { attention: AttentionPlacement::Heads, decode_graphs: true, target_pool: None, experts: None,
+                    blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native, resident_weight_limit: None,
+                    context: cuteafd_loader_placement::placement::planner::Context::pinned(131_072), admission: admission(0),
+                    owner_manifests: [None; 2], gpus: [GpuBudget { capacity_bytes: 96 * gib, reserve_bytes: 0,
+                        baseline: Baseline::Measured { free_bytes: 96 * gib } }; 2],
+                    arenas: &arenas, layer_experts: &experts, layer_extra: &extra, fixed: Vec::new(),
+                    tp2_workspace: [1 << 20; 2], pending_code_bytes: [0; 2], mark_slots: 18, max_context: 131072,
+                    requested_pool: Some(131072), spark_ranks: 0, onboard: Onboard::Auto,
+                    host: QwenHost::ample(&cfg, 2, 4096).unwrap(), encoders: Default::default() };
+                let (placement, solved) = dual_admitted(&inputs()).unwrap();
+                assert!(placement.layers.iter().all(|layer| layer.mode == LayerMode::HeadSplit && layer.experts == ExpertHome::RtxTp2));
+                assert_eq!(placement.attention_placement, AttentionPlacement::Heads);
+                assert!(placement.attention_by_kind.iter().all(|(_, mode)| *mode == AttentionPlacement::Heads));
+                // The embedded streams reach GPU 1 in its own step input.
+                assert_eq!(placement.hops.iter().map(|hop| (hop.at, hop.to, hop.charged())).collect::<Vec<_>>(), [(HopPoint::Entry, 1, false)]);
+                let geometry = qwen_cache_geometry_heads_rows(&cfg, 4, mtp, GqaRowServingLayout::Fp8, 64).unwrap();
+                let pages = placement.pool_tokens / QWEN_UNIT_ROWS as u64;
+                for gpu in 0..2usize {
+                    let bytes = |id: &str| solved.facts.allocations.iter().filter(|a| a.location == Location::coordinator(gpu as u8)
+                        && a.id.starts_with(id)).map(|a| a.bytes).sum::<u64>();
+                    // Each arena is one backing, rounded up to the driver's blocks by its own tail owner.
+                    let arena: u64 = arenas.iter().filter(|(rank, _)| *rank == gpu).map(|(_, layout)| { let bytes = layout.bytes() as u64;
+                        bytes + cuteafd_loader_placement::placement::planner::independent_backing_slack([bytes]).unwrap() }).sum();
+                    assert_eq!(placement.items[gpu].iter().filter(|item| item.category == Category::Weights || item.category == Category::Drafter)
+                        .map(|item| item.bytes).sum::<u64>(), arena, "GPU {gpu} weights");
+                    let rank = geometry.ranks[gpu];
+                    let records: u64 = (0..4).map(|layer| bytes(&format!("qwen.layer.{layer}.half{gpu}.records"))).sum::<u64>()
+                        + bytes("qwen.owner0.mtp.records");
+                    assert_eq!(records, rank.persistent_unit_bytes * pages, "GPU {gpu} records");
+                    // MTP's pending rows and its mark tail have their own owners.
+                    let target = qwen_cache_geometry_heads_rows(&cfg, 4, false, GqaRowServingLayout::Fp8, 64).unwrap().ranks[gpu];
+                    let state: u64 = (0..4).map(|layer| bytes(&format!("qwen.layer.{layer}.half{gpu}.state"))).sum();
+                    assert_eq!(state, target.active_state_per_sequence_bytes * 16 + target.speculative_replay_bytes
+                        + target.retained_mark_bytes * 18, "GPU {gpu} state and marks");
+                    let exchange = shape.map_or_else(|| head_split::exchange_requests(2560, 4096, 1), |s| head_split::exchange_requests(2560, s.unit_rows, s.waves)).unwrap();
+                    assert_eq!(bytes(&format!("qwen.owner{gpu}.partials")), exchange.iter().sum::<u64>());
+                    assert_eq!(bytes(&format!("qwen.owner{gpu}.hops")) + bytes("qwen.hops"), 0, "no residual hop link");
+                    let steps = qwen_heads_step_requests(&admission(gpu)).unwrap();
+                    assert_eq!(bytes(&format!("qwen.owner{gpu}.step.")), steps.iter().map(|(_, step)| step.bytes()).sum::<u64>());
+                    let reserve = canonical_graph_reserve(&placement.items[gpu], gpu as u8);
+                    assert_eq!(reserve, crate::serving_capacity::qwen_graphs::qwen_heads_resolve_reserve(gpu).unwrap().bytes);
+                }
+                // The layer split's arenas, Sparks and context shards are refused.
+                for (refused, words) in [(QwenDualInputs { arenas: &layer_arenas, ..inputs() }, "does not hold every layer"),
+                    (QwenDualInputs { attention: AttentionPlacement::Context, ..inputs() }, "no context-split"),
+                    (QwenDualInputs { attention: AttentionPlacement::Layers, ..inputs() }, "outside its owner's target arena")] {
+                    let error = dual_admitted(&refused).unwrap_err().to_string();
+                    assert!(error.contains(words), "{error}");
+                }
+            }
+        }
+    }
+
+    /// Half attention planes, FP32 partials and whole planes only where the MTP layer shares a workspace.
+    #[test]
+    fn head_split_steps_size_the_partials_and_the_mtp_layers_whole_width() {
+        use crate::serving_capacity::qwen_graphs::{qwen_heads_step_requests, qwen_admission_step_requests};
+        let cfg = Qwen4Config::from_hf(&crate::plan::testing::qwen4_config(4)).unwrap();
+        let program = |name: &str, scratch: u64| serde_json::json!({"name": name, "scratch_bytes_at_capacity": {"scratch": scratch}});
+        let manifest = serde_json::json!({"programs": [program("qwen4_sparse_gqa_kv_fp8_m64", 5000), program("qwen42_sparse_gqa_kv_fp8_m64", 3000),
+            program("qwen42_gdn_m64", 2000), program("qwen4_sparse_gqa_kv_fp8_m4096", 50_000), program("qwen42_sparse_gqa_kv_fp8_m4096", 30_000),
+            program("qwen4_index_topk_m64", 700)]});
+        let inputs = |mtp| QwenAdmissionInputs { prefill_shape: None, cfg: &cfg, layers: 4, mtp, kv_format: GqaRowServingLayout::Fp8,
+            manifest: Some(&manifest), prefill_rows: 4096, slots: 16, mark_bytes: 0, ple: None, future_expert_bytes: 0, headroom: 0, decode_rows: 64 };
+        let decode = |steps: Vec<(&'static str, crate::serving_capacity::qwen_graphs::QwenWorkspaceRequests)>| steps.into_iter()
+            .find(|(group, _)| *group == "decode step").unwrap().1;
+        let whole = decode(qwen_admission_step_requests(&inputs(false)));
+        let half = decode(qwen_heads_step_requests(&inputs(false)).unwrap());
+        let with_mtp = decode(qwen_heads_step_requests(&inputs(true)).unwrap());
+        // Query, query gate and attention output halve; `shared` widens to FP32; the attention partial
+        // (FP32) and the MoE payload (BF16) are new.
+        let sum = |step: &crate::serving_capacity::qwen_graphs::QwenWorkspaceRequests| step.activation.iter().sum::<u64>();
+        let (h, width) = (64 * 2560u64, 64 * 24 * 256 * 2u64);
+        assert_eq!(sum(&half), sum(&whole) - 3 * width / 2 + 2 * h + 4 * h + 2 * h);
+        assert_eq!(sum(&with_mtp), sum(&whole) + 8 * h, "the MTP layer's planes are whole");
+        assert_eq!([&whole, &half, &with_mtp].map(|step| (step.program_scratch, step.index_scratch)), [(5000, 700), (3000, 700), (5000, 700)]);
     }
 
     /// FlashNext on one RTX, 64-row decode at H2560: the single-owner step
@@ -2822,6 +3044,7 @@ mod tests {
         });
         let build = |ple: Option<(u64, bool)>| {
             let inputs = QwenDualInputs {
+                attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers,
                 decode_graphs: true, target_pool: None, experts: None,
                 blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native,
                 resident_weight_limit: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(131_072),
@@ -2865,6 +3088,7 @@ mod tests {
         let experts = vec![None; 4];
         let gib = 1u64 << 30;
         let make_inputs = |kv_format: GqaRowServingLayout, mtp: bool, decode_rows: usize| QwenDualInputs {
+                attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers,
             decode_graphs: true, target_pool: None, experts: None,
             blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native,
             resident_weight_limit: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(131_072),
@@ -3002,6 +3226,7 @@ mod tests {
             host: QwenHost::ample(&cfg, 1, 4096).unwrap(), encoders: Default::default(),
         };
         let make_dual = |kv_format: GqaRowServingLayout, mtp: bool, decode_rows: usize| QwenDualInputs {
+                attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers,
             decode_graphs: true, target_pool: None, experts: None,
             blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native,
             resident_weight_limit: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(131_072),
@@ -3178,6 +3403,7 @@ mod tests {
         let experts = vec![None; 4];
         let gib = 1u64 << 30;
         let d_inputs = QwenDualInputs {
+                attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers,
             decode_graphs: true, target_pool: None, experts: Some(hybrid_fixture(2, 4)),
             blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native,
             resident_weight_limit: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(131_072),
@@ -3242,6 +3468,7 @@ mod tests {
 
         let (_mtp_dir, mtp_arenas) = dual_fixture(&mtp_config, true);
         let d128_mtp = QwenDualInputs {
+                attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers,
             decode_graphs: true, target_pool: None, experts: Some(hybrid_fixture(2, 4)),
             blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native,
             resident_weight_limit: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(131_072),

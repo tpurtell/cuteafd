@@ -10,6 +10,7 @@ pub mod resident;
 pub mod weight_layout;
 pub mod rope;
 pub mod draft_prefix;
+pub mod head_split;
 pub use rope::{ImageSpan, RopeError, RopePositions};
 pub use config::{Qwen4Attention, Qwen4Config};
 pub use ngram::{NgramHasher, NgramHistory};

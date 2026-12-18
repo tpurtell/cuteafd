@@ -2,14 +2,14 @@
 use crate::shared::experts::exl3::execution::Exl3Modules;
 use super::{
     ExchangeDtype, ExpertInput, FusedCombine, PartialDtype, RouteCheck, RouteIdentity, RouteSource,
-    Routes, RtxExpertLayer, RtxShard, routes::SlotRouteChecks,
+    Routes, RtxExpertLayer, RtxShard, SharedHalf, routes::SlotRouteChecks,
 };
 use crate::shared::{
     memory::HostAllocation,
     peer_split::{PeerExchange, RankDevice},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::{expert_usage::UsagePhase, CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
+use cuteafd_ffi::{expert_usage::UsagePhase, CuteafdDeviceBuffer, CuteafdHostBuffer, F32Add, NativeLibrary};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -302,7 +302,7 @@ fn run_submission<T>(
     Err(StepFailure::Terminal { cause, drain }.into())
 }
 
-pub use cuteafd_loader_glm5::placement::families::glm5::local_physical::PackedRoutes;
+pub use cuteafd_loader_placement::serving_capacity::PackedRoutes;
 
 /// Who publishes a layer's canonical routes (and, for a source-only router,
 /// its FP8 K32 wire rows) to the peer.
@@ -344,6 +344,15 @@ impl<'a> Whole<'a> {
             (PartialDtype::F32, WholeExpertCombine::SumThenRound) => WholeCombine::F32(library.rtx_tp2_combine()?),
             (PartialDtype::F32, WholeExpertCombine::RoundRoutedThenAdd) => WholeCombine::Compact(library.v41_local_expert_reducer()?),
         }))
+    }
+
+    /// FP32 routed sums, added to the shared output by the host functions of [`super::combine::host_kernels`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn on_host(library: &'a NativeLibrary, device: i32, backend: Box<dyn RtxExpertLayer + 'a>, hidden: usize, max_rows: usize) -> Result<Self> {
+        use super::combine::host_kernels::{partial, sum};
+        // SAFETY: each function touches exactly the elements its kernel would.
+        Self::bind(device, backend, hidden, max_rows, |_| Ok(WholeCombine::F32(unsafe {
+            cuteafd_ffi::RtxTp2Combine::from_host_kernels_for_tests(library, partial, sum, None, None) })))
     }
 
     pub fn uses_fp8_input(&self) -> bool { self.backend.borrow().uses_fp8_input() }
@@ -507,6 +516,7 @@ pub struct Pair<'a> {
     wire_row_bytes: usize,
     ranks: [RefCell<Box<dyn RtxExpertLayer + 'a>>; 2],
     pub combine: FusedCombine<'a>,
+    add: F32Add<'a>,
     pub routes: PeerExchange<'a>,
     source: Cell<RouteSource>,
     /// Per-slot max-row pinned route copies per layer, allocated before a
@@ -595,9 +605,11 @@ impl<'a> Pair<'a> {
                 && layers == ranks[1].layers(),
             "TP2 ordered layer inventories differ"
         );
+        // Either GPU may hold either half; the caller places them, and the sums stay in GPU order.
+        let first = u8::from(ranks[0].shard() == RtxShard::Tp2 { rank: 1 });
         for (rank, backend) in ranks.iter().enumerate() {
             ensure!(
-                backend.shard() == RtxShard::Tp2 { rank: rank as u8 }
+                backend.shard() == RtxShard::Tp2 { rank: first ^ rank as u8 }
                     && backend.device() == devices[rank].device
                     && backend.partial() == ranks[0].partial()
                     && backend.uses_fp8_input() == ranks[0].uses_fp8_input()
@@ -633,6 +645,7 @@ impl<'a> Pair<'a> {
             wire_row_bytes,
             ranks: ranks.map(RefCell::new),
             combine: FusedCombine::new(library, exchange)?,
+            add: library.f32_add()?,
             routes,
             source: Cell::new(RouteSource::Replicated),
             checks: RefCell::new(None),
@@ -650,6 +663,14 @@ impl<'a> Pair<'a> {
             peer_add_bf16: None,
         })
     }
+
+    /// Check every `steps`-th call's routes, as `CUTEAFD_ROUTE_CHECK` does for a whole process.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn check_routes_every(&mut self, steps: usize) { self.interval = steps; }
+
+    /// Sum partials with the host functions of [`super::combine::host_kernels`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sum_on_host(&mut self) { (self.combine, self.add) = super::combine::host_kernels::load(self.library, self.combine.exchange); }
 
     pub fn partial(&self) -> PartialDtype {
         self.ranks[0].borrow().partial()
@@ -784,18 +805,18 @@ impl<'a> Pair<'a> {
 
     /// Resolve all lazy backend capacities before either rank queues a peer wait.
     /// Required for both ranks: [`Self::enqueue`] refuses an unprimed pair.
-    /// `shared` must match the kind of shared half the steps pass (null when the
-    /// family adds its shared expert outside the pair, non-null when the pair
-    /// fuses the add) so startup priming exercises the same combine path.
+    /// `shared` must be the kind of shared half the steps pass (a null BF16 one when the family adds its
+    /// shared expert outside the pair), so startup priming loads the same kernels and exercises the same path.
     /// # Safety
-    /// Initialized maximum-capacity input/routes are live on rank's drained startup stream.
+    /// Initialized maximum-capacity input/routes are live on rank's drained startup stream; `shared`,
+    /// its `sum` and `out` as in [`Self::enqueue`].
     pub unsafe fn prime(
         &self,
         rank: usize,
         input: ExpertInput,
         routes: Routes,
         rows: usize,
-        shared: *const u16,
+        shared: SharedHalf,
         out: *mut c_void,
     ) -> Result<()> {
         self.routes.on(rank, || {
@@ -827,7 +848,7 @@ impl<'a> Pair<'a> {
     unsafe fn combine_output(
         &self,
         backend: &dyn RtxExpertLayer,
-        shared: *const u16,
+        shared: SharedHalf,
         out: *mut c_void,
         rows: usize,
         stream: *mut c_void,
@@ -838,8 +859,8 @@ impl<'a> Pair<'a> {
         ensure!(count > 0, "empty TP2 combine output");
         // SAFETY: backend output and caller's shared/output buffers are disjoint and stream-ordered.
         unsafe {
-            match backend.partial() {
-                PartialDtype::F32 => self.combine.partial(
+            match (backend.partial(), shared) {
+                (PartialDtype::F32, SharedHalf::Bf16(shared)) => self.combine.partial(
                     backend.output().cast(),
                     shared,
                     out,
@@ -847,7 +868,7 @@ impl<'a> Pair<'a> {
                     self.hidden,
                     stream,
                 ),
-                PartialDtype::Bf16 if shared.is_null() => {
+                (PartialDtype::Bf16, SharedHalf::Bf16(shared)) if shared.is_null() => {
                     ensure!(
                         self.combine.exchange == ExchangeDtype::Bf16,
                         "BF16 routed partials require BF16 exchange"
@@ -881,12 +902,24 @@ impl<'a> Pair<'a> {
                         stream,
                     )
                 }
-                PartialDtype::Bf16 => {
+                (PartialDtype::Bf16, SharedHalf::Bf16(shared)) => {
                     ensure!(
                         self.combine.exchange == ExchangeDtype::Bf16,
                         "BF16 routed partials require BF16 exchange"
                     );
                     self.peer_add_bf16(backend.output(), shared.cast(), out, count, stream)
+                }
+                (PartialDtype::F32, SharedHalf::F32 { half, sum }) => {
+                    let routed = CuteafdDeviceBuffer {
+                        ptr: backend.output(),
+                        bytes: rows * self.hidden * 4,
+                        device_id: backend.device(),
+                        flags: 0,
+                    };
+                    self.combine.partial_f32(&self.add, routed, half, sum, out, rows, self.hidden, stream)
+                }
+                (PartialDtype::Bf16, SharedHalf::F32 { .. }) => {
+                    anyhow::bail!("an FP32 shared half needs FP32 routed partials")
                 }
             }
         }
@@ -916,6 +949,9 @@ impl<'a> Pair<'a> {
     /// Enqueue -> combine consumes shared backend scratch before another lane can reuse it.
     /// # Safety
     /// Inputs/routes/shared/payload are live on rank's stream, sized for rows, with disjoint output.
+    /// An FP32 half's `sum` ([`SharedHalf::F32`]) doesn't overlap the payload, the inputs or anything
+    /// else in use, stays at its address across graph replays, and may be used again only after the
+    /// payload's rounding to BF16 in stream order.
     /// abort publishes all family exchanges; the caller drains on failure before releasing owners.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn enqueue(
@@ -927,7 +963,7 @@ impl<'a> Pair<'a> {
         input: ExpertInput,
         routes: Routes,
         scratch: CuteafdDeviceBuffer,
-        shared: *const u16,
+        shared: SharedHalf,
         out: *mut c_void,
         abort: &mut dyn FnMut(),
     ) -> Result<()> {
@@ -956,7 +992,7 @@ impl<'a> Pair<'a> {
         input: ExpertInput,
         routes: Routes,
         scratch: CuteafdDeviceBuffer,
-        shared: *const u16,
+        shared: SharedHalf,
         out: *mut c_void,
         abort: &mut dyn FnMut(),
     ) -> Result<()> {
@@ -976,7 +1012,7 @@ impl<'a> Pair<'a> {
         mut input: ExpertInput,
         mut routes: Routes,
         scratch: CuteafdDeviceBuffer,
-        shared: *const u16,
+        shared: SharedHalf,
         out: *mut c_void,
         broadcast: Option<Broadcast>,
         abort: &mut dyn FnMut(),
@@ -1635,6 +1671,153 @@ mod tests {
         }
         let prime = source.split("    pub unsafe fn prime(").nth(1).unwrap().split("\n    }\n").next().unwrap();
         assert!(prime.contains("self.primed.mark(rank)"));
+    }
+
+    /// One routed half on host memory. It drains its stream first, as a kernel there reads only what
+    /// earlier work left, so routes another rank pushed have landed.
+    struct HostHalf<'a> { rank: u8, output: crate::shared::memory::device::Allocation<'a> }
+    const HIDDEN: usize = 32;
+    const TOPK: usize = 2;
+    const ROWS: usize = 64;
+
+    /// `rows x HIDDEN` routed values of one rank from its input rows, expert ids and weights.
+    fn routed(rank: usize, layer: usize, input: &[f32], ids: &[u32], weights: &[f32]) -> Vec<f32> {
+        input.iter().enumerate().map(|(i, x)| (0..TOPK).map(|k| {
+            let route = i / HIDDEN * TOPK + k;
+            weights[route] * x * (ids[route] as usize + layer + 3 * rank + 1) as f32
+        }).sum()).collect()
+    }
+
+    /// # Safety
+    /// `pointer` holds `count` initialized values.
+    unsafe fn read<T: Copy>(pointer: *const std::ffi::c_void, count: usize) -> Vec<T> {
+        unsafe { std::slice::from_raw_parts(pointer.cast(), count) }.to_vec()
+    }
+
+    impl super::RtxExpertLayer for HostHalf<'_> {
+        fn shard(&self) -> super::RtxShard { super::RtxShard::Tp2 { rank: self.rank } }
+        fn partial(&self) -> super::PartialDtype { super::PartialDtype::F32 }
+        fn uses_fp8_input(&self) -> bool { false }
+        fn layers(&self) -> &[usize] { &[4, 5] }
+        fn device(&self) -> i32 { self.output.device.id }
+        fn workspace_bytes(&self) -> usize { self.output.buffer.bytes }
+        fn output(&self) -> *mut std::ffi::c_void { self.output.buffer.ptr }
+        unsafe fn enqueue(&mut self, layer: usize, rows: usize, input: super::ExpertInput, routes: super::Routes,
+            stream: *mut std::ffi::c_void, _: &mut dyn FnMut()) -> anyhow::Result<()> {
+            let super::ExpertInput::Bf16(input) = input else { anyhow::bail!("the host half reads BF16 rows") };
+            // SAFETY: the fixture's device memory is host memory; the caller's planes hold `rows` rows.
+            let out = unsafe {
+                self.output.device.library.cuda_stream_synchronize(stream)?;
+                let input: Vec<f32> = read::<u16>(input, rows * HIDDEN).into_iter().map(super::super::combine::host_kernels::f32_of).collect();
+                routed(usize::from(self.rank), layer, &input, &read(routes.ids, rows * TOPK), &read(routes.weights, rows * TOPK))
+            };
+            // SAFETY: the output holds ROWS rows.
+            unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), self.output.buffer.ptr.cast(), out.len()) };
+            Ok(())
+        }
+    }
+
+    /// A pair's real route checks, broadcast, payloads and sums over both links, with host memory for both
+    /// GPUs and host functions for the experts and the three sum kernels. A strict check refuses different
+    /// routes; a startup check moves both ranks to rank 0's.
+    #[test]
+    fn different_routes_are_refused_by_a_strict_check_and_replaced_by_a_startup_check() -> anyhow::Result<()> {
+        use super::*;
+        use super::super::combine::host_kernels::{bf16_of, f32_of};
+        use crate::shared::memory::device::{Allocation, Device, Stream};
+        let bytes = |values: &[u32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let x: Vec<u16> = (0..ROWS * HIDDEN).map(|i| bf16_of((i % 13) as f32 / 8.0 - 0.7)).collect();
+        let values: Vec<f32> = x.iter().map(|&bits| f32_of(bits)).collect();
+        let ids: Vec<u32> = (0..ROWS * TOPK).map(|i| (i * 7 % 11) as u32).collect();
+        let weights: Vec<f32> = (0..ROWS * TOPK).map(|i| 0.1 + (i % 5) as f32 / 7.0).collect();
+        let shared = [0.3f32, 1.7].map(|scale| (0..ROWS * HIDDEN).map(|i| (i % 17) as f32 * scale / 9.0).collect::<Vec<_>>());
+        for link in [ExchangeDtype::F32, ExchangeDtype::Bf16] {
+            let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            for id in 0..2 { fixture.configure_memory(&library, id, 1 << 28)?; }
+            fixture.configure_device_flags(&library, 0)?; // As the native allocator.
+            fixture.peer_ordering_model(&library)?;
+            let devices = [0, 1].map(|id| Device { library: &library, id });
+            let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+            let peers = [0, 1].map(|rank| RankDevice { device: devices[rank].id, stream: streams[rank].raw });
+            let plane = |rank: usize, bytes| Allocation::new(devices[rank], bytes, crate::shared::memory::TEST);
+            let half = |rank: usize| -> Result<Box<dyn RtxExpertLayer + '_>> {
+                Ok(Box::new(HostHalf { rank: rank as u8, output: plane(rank, ROWS * HIDDEN * 4)? })) };
+            let mut pair = devices[0].run(|| Pair::new(&library, peers, [half(0)?, half(1)?], HIDDEN, TOPK, ROWS, ROWS, 1, link))?;
+            pair.sum_on_host();
+            pair.check_routes_every(1);
+            let exchange = devices[0].run(|| PeerExchange::new_abortable(&library, peers, 1, ROWS * HIDDEN * 4, ROWS * HIDDEN * 4))?;
+            // Per rank: input, ids, weights, shared half, sum scratch, payload, route scratch, final sum.
+            let planes = [0, 1].map(|rank| [HIDDEN * 2, TOPK * 4, TOPK * 4, HIDDEN * 4, HIDDEN * 4, HIDDEN * 4, TOPK * 8 + 32, HIDDEN * 2]
+                .map(|row| plane(rank, ROWS * row).unwrap()));
+            let write = |rank: usize, at: usize, bytes: &[u8]| devices[rank].run(|| library.copy_h2d(planes[rank][at].buffer, bytes));
+            for rank in 0..2 {
+                write(rank, 0, &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+                write(rank, 1, &bytes(&ids))?;
+                write(rank, 2, &bytes(&weights.iter().map(|v| v.to_bits()).collect::<Vec<_>>()))?;
+                write(rank, 3, &bytes(&shared[rank].iter().map(|v| v.to_bits()).collect::<Vec<_>>()))?;
+            }
+            let at = |rank: usize, plane: usize| planes[rank][plane].buffer.ptr;
+            let half = |rank: usize| SharedHalf::F32 { half: planes[rank][3].buffer, sum: planes[rank][4].buffer };
+            let routes = |rank: usize| Routes { ids: at(rank, 1), weights: at(rank, 2) };
+            for rank in 0..2 {
+                // SAFETY: initialized maximum-row planes on idle streams.
+                unsafe { pair.prime(rank, ExpertInput::Bf16(at(rank, 0)), routes(rank), ROWS, half(rank), at(rank, 5))?; }
+            }
+            // Both ranks' halves, then both pushes, waits and sums: each rank's payload and sum as bytes.
+            let step = |layer: usize, rows: usize| -> Result<[[Vec<u8>; 2]; 2]> {
+                for rank in 0..2 {
+                    // SAFETY: live disjoint planes; the streams drain before they are read or rewritten.
+                    unsafe { pair.enqueue(rank, layer, 0, rows, ExpertInput::Bf16(at(rank, 0)), routes(rank), planes[rank][6].buffer,
+                        half(rank), at(rank, 5), &mut || ())?; }
+                }
+                let sent = pair.combine.payload_bytes(rows, HIDDEN);
+                for rank in 0..2 { exchange.push(rank, 0, at(rank, 5), sent)?; }
+                for rank in 0..2 { exchange.wait(rank, 0)?; }
+                for stream in &streams { stream.drain()?; }
+                let mut out = [(); 2].map(|_| [vec![0; sent], vec![0; rows * HIDDEN * 2]]);
+                for rank in 0..2 {
+                    let received = exchange.recv(rank, 0)?;
+                    let (first, second) = if rank == 0 { (at(0, 5), received) } else { (received, at(1, 5)) };
+                    // SAFETY: both payloads have landed.
+                    unsafe { pair.combine.sum(first, second, at(rank, 7).cast(), rows, HIDDEN, streams[rank].raw)?; }
+                    for (bytes, plane) in out[rank].iter_mut().zip([5, 7]) { streams[rank].copy_d2h(bytes, planes[rank][plane].buffer)?; }
+                }
+                Ok(out)
+            };
+            // What both GPUs must send and hold with rank 0's routes.
+            let expected = |layer: usize, rows: usize| {
+                let exact = [0, 1].map(|rank| routed(rank, layer, &values[..rows * HIDDEN], &ids, &weights).into_iter()
+                    .zip(&shared[rank]).map(|(r, s)| r + s).collect::<Vec<f32>>());
+                let sent = exact.map(|half| half.into_iter().map(|v| if link == ExchangeDtype::F32 { v } else { f32_of(bf16_of(v)) }).collect::<Vec<_>>());
+                let total: Vec<u8> = sent[0].iter().zip(&sent[1]).flat_map(|(a, b)| bf16_of(a + b).to_le_bytes()).collect();
+                sent.map(|half| [half.iter().flat_map(|v| if link == ExchangeDtype::F32 { v.to_le_bytes().to_vec() }
+                    else { bf16_of(*v).to_le_bytes().to_vec() }).collect::<Vec<u8>>(), total.clone()])
+            };
+            for rows in 1..=ROWS {
+                pair.begin_checks(&[rows], true)?;
+                let got = step(4 + rows % 2, rows)?;
+                pair.finish_checks()?;
+                assert!(got == expected(4 + rows % 2, rows), "{link:?}, {rows} rows");
+            }
+            // Other routes on rank 1: the checked step still ran on them; every later one runs on rank 0's.
+            write(1, 1, &bytes(&ids.iter().map(|id| id + 1).collect::<Vec<_>>()))?;
+            pair.begin_checks(&[ROWS], false)?;
+            assert!(pair.checking() && pair.source.get() == RouteSource::Replicated);
+            let differing = step(4, ROWS)?;
+            pair.finish_checks()?;
+            assert!(differing[1][0] != expected(4, ROWS)[1][0], "{link:?}: rank 1 ran on its own routes");
+            assert!(!pair.checking() && pair.source.get() == RouteSource::Broadcast);
+            for rows in [1, 7, ROWS] { for layer in [4, 5] {
+                assert!(step(layer, rows)? == expected(layer, rows), "{link:?}, {rows} rows after the fallback");
+            } }
+            // A strict check compares the ranks' own routes and ends the run.
+            pair.begin_checks(&[ROWS], true)?;
+            step(4, ROWS)?;
+            let refused = pair.finish_checks().unwrap_err().to_string();
+            assert!(refused.contains("route mismatch in unit 0, slot 0, layer 4, row 0"), "{refused}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -2539,7 +2722,7 @@ mod tests {
                                 weights: route_weights[r].buffer.ptr,
                             },
                             ROWS,
-                            std::ptr::null(),
+                            SharedHalf::Bf16(std::ptr::null()),
                             payload[r].buffer.ptr,
                         )?;
                     }
@@ -2604,7 +2787,7 @@ mod tests {
                                         inp,
                                         rt,
                                         scratch[r].buffer,
-                                        std::ptr::null(),
+                                        SharedHalf::Bf16(std::ptr::null()),
                                         payload[r].buffer.ptr,
                                         &mut || {},
                                     )?,
@@ -2617,7 +2800,7 @@ mod tests {
                                         inp,
                                         rt,
                                         scratch[r].buffer,
-                                        std::ptr::null(),
+                                        SharedHalf::Bf16(std::ptr::null()),
                                         payload[r].buffer.ptr,
                                         &mut || {},
                                     )?,
@@ -2746,7 +2929,7 @@ mod tests {
                             weights: wide_route_weights[r].buffer.ptr,
                         },
                         WIDE_ROWS,
-                        std::ptr::null(),
+                        SharedHalf::Bf16(std::ptr::null()),
                         wide_payload[r].buffer.ptr,
                     )?;
                 }
@@ -2766,7 +2949,7 @@ mod tests {
                             weights: wide_route_weights[r].buffer.ptr,
                         },
                         wide_scratch[r].buffer,
-                        std::ptr::null(),
+                        SharedHalf::Bf16(std::ptr::null()),
                         wide_payload[r].buffer.ptr,
                         &mut || {},
                     )?;
@@ -2873,7 +3056,7 @@ mod tests {
                             weights: route_weights[r].buffer.ptr,
                         },
                         ROWS,
-                        shared[r].buffer.ptr.cast(),
+                        SharedHalf::Bf16(shared[r].buffer.ptr.cast()),
                         payload[r].buffer.ptr,
                     )?;
                 }
@@ -2897,7 +3080,7 @@ mod tests {
                                 weights: route_weights[r].buffer.ptr,
                             },
                             scratch[r].buffer,
-                            shared[r].buffer.ptr.cast(),
+                            SharedHalf::Bf16(shared[r].buffer.ptr.cast()),
                             payload[r].buffer.ptr,
                             &mut || {},
                         )?;
@@ -3048,7 +3231,7 @@ mod tests {
                                     weights: route_weights[r].buffer.ptr,
                                 },
                                 ROWS,
-                                shared_ptr(r),
+                                SharedHalf::Bf16(shared_ptr(r)),
                                 payload[r].buffer.ptr,
                             )?;
                         }
@@ -3069,7 +3252,7 @@ mod tests {
                                         weights: route_weights[r].buffer.ptr,
                                     },
                                     scratch[r].buffer,
-                                    shared_ptr(r),
+                                    SharedHalf::Bf16(shared_ptr(r)),
                                     payload[r].buffer.ptr,
                                     &mut || {},
                                 )?;
@@ -3202,7 +3385,7 @@ mod tests {
                         weights: route_weights.buffer.ptr,
                     },
                     ROWS,
-                    shared.buffer.ptr.cast(),
+                    SharedHalf::Bf16(shared.buffer.ptr.cast()),
                     payload.buffer.ptr,
                 )
             }
@@ -3225,7 +3408,7 @@ mod tests {
                         weights: route_weights.buffer.ptr,
                     },
                     ROWS,
-                    std::ptr::null(),
+                    SharedHalf::Bf16(std::ptr::null()),
                     payload.buffer.ptr,
                 )?;
             }
@@ -3239,7 +3422,7 @@ mod tests {
                         weights: route_weights.buffer.ptr,
                     },
                     ROWS,
-                    shared.buffer.ptr.cast(),
+                    SharedHalf::Bf16(shared.buffer.ptr.cast()),
                     payload.buffer.ptr,
                 )?;
             }
@@ -3260,17 +3443,17 @@ mod tests {
             }
             let rank0 = pair.ranks[0].borrow();
             let err_zero = unsafe {
-                pair.combine_output(&**rank0, std::ptr::null(), payload.buffer.ptr, 0, streams[0].raw)
+                pair.combine_output(&**rank0, SharedHalf::Bf16(std::ptr::null()), payload.buffer.ptr, 0, streams[0].raw)
             }
             .unwrap_err();
             assert!(err_zero.to_string().contains("empty TP2 combine output"), "{err_zero:#}");
             let err_null_out = unsafe {
-                pair.combine_output(&**rank0, std::ptr::null(), std::ptr::null_mut(), 1, streams[0].raw)
+                pair.combine_output(&**rank0, SharedHalf::Bf16(std::ptr::null()), std::ptr::null_mut(), 1, streams[0].raw)
             }
             .unwrap_err();
             assert!(err_null_out.to_string().contains("buffer is null"), "{err_null_out:#}");
             let err_both_null = unsafe {
-                pair.combine_output(&NullOutBackend, std::ptr::null(), std::ptr::null_mut(), 1, streams[0].raw)
+                pair.combine_output(&NullOutBackend, SharedHalf::Bf16(std::ptr::null()), std::ptr::null_mut(), 1, streams[0].raw)
             }
             .unwrap_err();
             assert!(err_both_null.to_string().contains("buffer is null"), "{err_both_null:#}");

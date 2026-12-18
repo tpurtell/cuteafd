@@ -76,14 +76,17 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
         "qwen4_gdn.py": ("fixed = isinstance(g, Qwen4MoeGeometry)",
                          ("self.in_proj = projection(p, g.hidden, self.fp8, fixed_bf16=fixed,\n"
                           "                                      fixed_tiles=qwen4moe_decode_tiles(p, g.hidden) if fixed else ())"),
-                         ("self.o_proj = projection(g.hidden, v, self.fp8, fixed_bf16=fixed,\n"
-                          "                                     fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ())")),
+                         # The head split (#863) keeps the FP32 accumulators of one GPU's half.
+                         ("self.o_proj = Fp32Projection(g.hidden, v) if fp32_out else projection(\n"
+                          "                g.hidden, v, self.fp8, fixed_bf16=fixed,\n"
+                          "                fixed_tiles=qwen4moe_decode_tiles(g.hidden, v) if fixed else ())")),
         "qwen4_attention.py": ("self.proj = projection(g.attn_in_width, g.hidden, self.fp8)",
                                "moe = isinstance(g, Qwen4MoeGeometry)",
                                ("self.proj = projection(g.attn_in_width, g.hidden, fp8, fixed_bf16=moe,\n"
                                 "                               fixed_tiles=qwen4moe_decode_tiles(g.attn_in_width, g.hidden) if moe else ())"),
-                               ("self.o_proj = projection(g.hidden, g.heads * g.head_dim, self.fp8, fixed_bf16=moe,\n"
-                                "                                 fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim) if moe else ())")),
+                               ("self.o_proj = Fp32Projection(g.hidden, g.heads * g.head_dim) if fp32_out else projection(\n"
+                                "            g.hidden, g.heads * g.head_dim, self.fp8, fixed_bf16=moe,\n"
+                                "            fixed_tiles=qwen4moe_decode_tiles(g.hidden, g.heads * g.head_dim) if moe else ())")),
         "glmf.py": ("self.proj = RoutedBf16Projection(e, h, out_dtype=cutlass.Float32)",),
     }.items():
         source = (fork / "integration/cuteafd" / filename).read_text()
@@ -113,6 +116,8 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
     # Qwen's row-tiled shapes are pinned exactly; other families' keys (Step-5's, fork #71)
     # must not alias a Qwen [N, K].
     qwen_tiles = {(2560, 6144), (16480, 2560), (13952, 2560), (2560, 640), (10240, 320)}
+    # One GPU of Flash Next's head split (#863): GDN and attention in-projections, both out-projections.
+    qwen_half_tiles = {(8240, 2560), (7296, 2560), (2560, 3072)}
     step5_tiles = {(4096, 12288), (4096, 6144), (384, 4096), (3072, 4096)}
     native_hqa_tiles = {(16384, 2048), (8192, 2048), (6144, 16384), (6144, 8192),
                         (18432, 1536), (9216, 1536), (7168, 12288), (7168, 6144),
@@ -121,10 +126,10 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
     # Kimi K3's BF16 core: the dense projections at decode and verify widths.
     kimi_tiles = {(2112, 7168), (3584, 7168), (6144, 7168), (24752, 7168),
                   (7168, 3072), (7168, 3584)}
-    assert (native_hqa_tiles | flash_hqa_tiles).isdisjoint(qwen_tiles)
-    assert kimi_tiles.isdisjoint(qwen_tiles)
+    assert (native_hqa_tiles | flash_hqa_tiles).isdisjoint(qwen_tiles | qwen_half_tiles)
+    assert kimi_tiles.isdisjoint(qwen_tiles | qwen_half_tiles)
     assert set(tables["DECODE_TMA_TILES"]) == \
-        qwen_tiles | step5_tiles | native_hqa_tiles | flash_hqa_tiles | kimi_tiles
+        qwen_tiles | qwen_half_tiles | step5_tiles | native_hqa_tiles | flash_hqa_tiles | kimi_tiles
     for (n, k), entries in tables["SKINNY_TILES_BY_ROWS"].items():
         assert len({t for _, _, _, t in entries}) == 1
         assert entries[-1][0] == scalar_rule(n, k)

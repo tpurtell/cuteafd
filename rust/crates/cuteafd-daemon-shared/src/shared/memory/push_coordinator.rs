@@ -79,6 +79,14 @@ impl CoordinatorExpertPlan {
         Self::exl3(residencies, layers, 0, admitted)
     }
 
+    /// The EXL3 residencies of one TP2 half, on whichever coordinator GPU the caller placed it.
+    pub fn half(residencies: Vec<V41Exl3Residency>, admitted: usize) -> Result<Self> {
+        ensure!(residencies.iter().all(|r| r.world == 2 && r.rank == residencies[0].rank), "a TP2 half takes the residencies of one half");
+        let layers = residencies.iter().filter_map(|r| match r.layer { V41Exl3Layer::Backbone(layer) => Some(layer),
+            _ => None }).collect();
+        Self::exl3(residencies, layers, 0, admitted)
+    }
+
     pub fn whole_native(catalog: &OfficialV41Catalog, layers: &[usize], admitted: usize) -> Result<Self> {
         Self::native(catalog, layers, 1, 0, admitted)
     }

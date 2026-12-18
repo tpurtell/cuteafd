@@ -5,7 +5,8 @@ use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Ite
 use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
 use anyhow::{Context, Result};
 use cuteafd_loader_placement::{placement::Baseline, placement::GpuBudget, placement::Onboard, placement::Placement};
-use crate::placement::families::qwen4;
+use crate::{families::qwen4::head_split, placement::families::qwen4};
+use cuteafd_loader_placement::placement::AttentionPlacement;
 use crate::{families::qwen4::resident::checkpoint_resident_bytes, families::qwen4::Qwen4Config};
 use crate::serving_capacity::qwen_graphs::QwenAdmissionInputs;
 
@@ -392,8 +393,8 @@ fn placement(input: &cuteafd_loader_plan::plan::PlanInput, report: &mut PlanRepo
     let catalog = input.expert_catalog()?;
     let lib = qwen4::metadata_library(catalog, options.workspace_manifest.as_deref());
     let mut experts = if manifest.is_some() {
-        qwen4::QwenExperts::read(catalog, &lib, cfg.layers, 1, shape.prefill_rows.max(64))?
-    } else { qwen4::QwenExperts::headers(catalog, cfg.layers, 1)? };
+        qwen4::QwenExperts::read(catalog, &lib, cfg.layers, 1, AttentionPlacement::Layers, shape.prefill_rows.max(64))?
+    } else { qwen4::QwenExperts::headers(catalog, cfg.layers, 1, AttentionPlacement::Layers, shape.prefill_rows.max(64))? };
     let embedding = if host_embedding { 0 } else { crate::families::qwen4::weight_layout::embedding_table_bytes(checkpoint)? };
     let arenas = crate::families::qwen4::weight_layout::coordinator_arenas(checkpoint, &cfg,
         &vec![0; cfg.layers], 1, mtp, options.qwen_representation, embedding)?
@@ -668,25 +669,32 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
     context: u64, mtp: bool, manifest: Option<&serde_json::Value>,
     expert_world: usize, available_spark_ranks: usize) -> MemoryLayout {
     let pkg = if report.experts.as_ref().is_some_and(|e| e.package.contains("exl3")) { "exl3" } else { "fp8" };
+    let attention = report.requested_attention.unwrap_or(AttentionPlacement::Layers);
+    // The head split loads its half programs next to the whole ones (MTP, HC, indexer, PLE, head).
+    let halves = head_split::programs(options.qwen_kv);
+    let families: &[&str] = if attention == AttentionPlacement::Heads { &["qwen4", "qwen42"] } else { &["qwen4"] };
     let mut devices = options.rtx_bytes.iter().enumerate().map(|(rank, &capacity)| {
         let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", capacity);
-        let programs = manifest.map(|m| cuteafd_loader_placement::placement::ProgramSet::from_manifest(m, &["qwen4"]))
-            .unwrap_or_else(|| cuteafd_loader_placement::placement::ProgramSet::from_names(&["qwen4"], []));
+        let programs = manifest.map(|m| cuteafd_loader_placement::placement::ProgramSet::from_manifest_filtered(m, families, |name|
+                !name.starts_with("qwen42_") || halves.iter().any(|half| half == name)))
+            .unwrap_or_else(|| cuteafd_loader_placement::placement::ProgramSet::from_names(families, []));
         let allowance = cuteafd_loader_placement::placement::inventory::loaded_code_allowance("qwen4", pkg,
             true, rank as u8, arch, Some(&programs));
         DeviceLayout { kind: DeviceKind::Rtx, index: rank as u32, capacity_bytes: capacity, worker_budget_bytes: 0,
             items: vec![Item::new(Category::Runtime, "context+modules", "SM120",
                 arch.context_bytes + allowance.bytes, allowance.basis)], kv_tokens: 0 }
     }).collect::<Vec<_>>();
-    let mut notes = vec![format!("resolved context {context} tokens"),
-        "Qwen whole-layer attention ranges; all routed experts native TP2; head and MTP on rtx0".into()];
-    if report.requested_attention.is_some_and(|mode| mode != cuteafd_loader_placement::placement::AttentionPlacement::Layers) {
-        let reason = "Qwen dual supports whole-layer attention only, not head or context shards".to_string();
-        report.refuse_placement(reason.clone(), "Use whole-layer attention placement.");
+    let mut notes = vec![format!("resolved context {context} tokens"), match attention {
+        AttentionPlacement::Heads => "Qwen attention, GDN and shared expert split by heads; all routed experts native TP2; PLE, head and MTP on rtx0",
+        _ => "Qwen whole-layer attention ranges; all routed experts native TP2; head and MTP on rtx0",
+    }.into()];
+    if attention == AttentionPlacement::Context {
+        let reason = "Qwen dual supports whole-layer or head-split attention, not context shards".to_string();
+        report.refuse_placement(reason.clone(), "Use ATTENTION_PLACEMENT=layers.");
         notes.push(reason);
         return MemoryLayout { devices, pool_tokens: 0, waste: Vec::new(), notes };
     }
-    report.attention_placement = cuteafd_loader_placement::placement::AttentionPlacement::Layers;
+    report.attention_placement = attention;
     let cfg = match Qwen4Config::from_hf(&input.checkpoint().config) {
         Ok(cfg) => cfg,
         Err(error) => {
@@ -694,6 +702,20 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
             return MemoryLayout { devices, pool_tokens: 0, waste: Vec::new(), notes };
         }
     };
+    if attention == AttentionPlacement::Heads {
+        let checked = head_split::Launch { cfg: &cfg, gpus: devices.len(), kv_format: options.qwen_kv, decode_rows: options.decode_rows as usize,
+            graph_buckets: options.decode_graph_buckets == cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::On,
+            exl3_on_rtx: expert_world == 0 && pkg == "exl3", representation: options.qwen_representation,
+            original_core: input.checkpoint().core_view() == cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
+            dflash: options.drafter_bytes > 0 }.check()
+            .and_then(|()| manifest.map_or(Ok(()), |manifest| head_split::check_programs(options.qwen_kv, |name|
+                manifest["programs"].as_array().is_some_and(|rows| rows.iter().any(|row| row["name"].as_str() == Some(name))))));
+        if let Err(error) = checked {
+            report.refuse_placement(error.to_string(), "Change the named setting, or use ATTENTION_PLACEMENT=layers.");
+            notes.push(error.to_string());
+            return MemoryLayout { devices, pool_tokens: 0, waste: Vec::new(), notes };
+        }
+    }
     let mut sparks = Vec::new();
     for rank in 0..report.placement.spark_ranks() {
         ensure_tower_spark(&mut sparks, rank, options);
@@ -715,7 +737,7 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
     let base_devices_before_solve = devices.clone();
     let base_sparks_before_solve = sparks.clone();
     let (refused, encoders_refused) = (host.clone(), encoders.clone());
-    let mut pool_tokens = match apply(input, options, &mut devices, rows, concurrency, context, mtp, manifest, host, expert_world, encoders.clone()) {
+    let mut pool_tokens = match apply(input, options, &mut devices, attention, rows, concurrency, context, mtp, manifest, host, expert_world, encoders.clone()) {
         Ok((placement, solved, host, encoders)) => {
             if let Err(error) = publish_host(report, options, &host, &solved) {
                 report.refuse_placement(format!("Qwen host ledger: {error:#}"), "Report the host owner geometry.");
@@ -767,7 +789,7 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
                     let mut retry_notes = Vec::new();
                     let retry_result = host_owners(&mut retry_report, options, input, &cfg, 2, rows, mtp, expert_world, true)
                         .and_then(|host_spark| apply(
-                            input, options, &mut retry_devices, rows, concurrency, context, mtp, manifest,
+                            input, options, &mut retry_devices, attention, rows, concurrency, context, mtp, manifest,
                             host_spark, expert_world, encoders,
                         ));
                     match retry_result {
@@ -831,7 +853,7 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply(input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions, devices: &mut [DeviceLayout],
+fn apply(input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions, devices: &mut [DeviceLayout], attention: AttentionPlacement,
     rows: u64, concurrency: u64, context: u64, mtp: bool, manifest: Option<&serde_json::Value>, host_owners: qwen4::QwenHost, spark_ranks: usize,
     encoders: qwen4::QwenEncoders)
     -> Result<(Placement, cuteafd_loader_placement::placement::planner::ResolvedPlan, qwen4::QwenHost, qwen4::QwenEncoders)> {
@@ -848,20 +870,22 @@ fn apply(input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions, 
     let manifest = owner_manifests[0];
     let resident = checkpoint_resident_bytes(checkpoint, &cfg, cfg.layers, mtp, selected)?;
     let catalog = input.expert_catalog()?;
-    let costs = qwen4::dual_expert_costs(&catalog, cfg.layers)?;
+    let costs = qwen4::dual_expert_costs(&catalog, cfg.layers, attention)?;
     let lib = qwen4::metadata_library(&catalog, options.workspace_manifest.as_deref());
     let unit_rows = options.prefill_unit_rows.unwrap_or(rows);
     let prefill_shape = (options.prefill_waves > 1).then_some(cuteafd_loader_placement::serving_capacity::PrefillShape {
         unit_rows, waves: options.prefill_waves }).map(|shape| shape.validate()).transpose()?;
     let experts = if manifest.is_some() {
-        qwen4::QwenExperts::read(&catalog, &lib, cfg.layers, 2, unit_rows.max(64))?
-    } else { qwen4::QwenExperts::headers(&catalog, cfg.layers, 2)? };
+        qwen4::QwenExperts::read(&catalog, &lib, cfg.layers, 2, attention, unit_rows.max(64))?
+    } else { qwen4::QwenExperts::headers(&catalog, cfg.layers, 2, attention, unit_rows.max(64))? };
     let host = options.host_embedding;
     // The loader's own arenas at the fixed cut; the head, entry mixer, MTP and
     // a device embedding are views in them, not separate owner0 demands.
     let embedding = if host { 0 } else { crate::families::qwen4::weight_layout::embedding_table_bytes(checkpoint)? };
-    let arenas = crate::families::qwen4::weight_layout::dual_arenas(checkpoint, &cfg,
-        &qwen4::dual_owners(cfg.layers), mtp, selected, embedding)?;
+    let arenas = match attention {
+        AttentionPlacement::Heads => crate::families::qwen4::weight_layout::head_split_arenas(checkpoint, &cfg, cfg.layers, mtp, selected, embedding)?,
+        _ => crate::families::qwen4::weight_layout::dual_arenas(checkpoint, &cfg, &qwen4::dual_owners(cfg.layers), mtp, selected, embedding)?,
+    };
     let mut fixed = Vec::new();
     if options.drafter_bytes > 0 {
         fixed.push(cuteafd_loader_placement::placement::Demand::new(0, Category::Drafter, "drafter", options.drafter_bytes, Basis::Exact)
@@ -871,19 +895,22 @@ fn apply(input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions, 
     if mtp { fixed.extend(qwen4::dual_draft_demands(&catalog, &lib, unit_rows.max(64))?); }
     let extra = qwen4::dual_ple_demands(&cfg, cfg.layers, &resident)?;
     let decode_rows = options.decode_rows as usize;
-    let geometry = crate::serving_capacity::qwen_cache_geometry_rows(&cfg, cfg.layers, mtp, options.qwen_kv, decode_rows)?;
+    // One mark's bytes over both GPUs: whole layers' halves of every layer's state add up to one whole mark;
+    // the head split's also repeat the index tails on each GPU.
+    let [_, mark_bytes] = crate::serving_capacity::qwen_prefix_strides(&cfg, cfg.layers, mtp, options.qwen_kv, decode_rows,
+        attention == AttentionPlacement::Heads)?;
     let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(concurrency,
-        options.prefix_entries("qwen4"), geometry.ranks[0].retained_mark_bytes, options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
+        options.prefix_entries("qwen4"), mark_bytes, options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
     let ple = checkpoint.tensors.iter().find(|t| t.meta.name.contains("ngram_embedding.shard_"))
         .map(|t| (resident.ple_row_bytes, t.meta.dtype == cuteafd_core::DType::F8E4M3));
     let headroom = cuteafd_loader_placement::placement::reserve::gpu("qwen4");
-    let inputs = qwen4::QwenDualInputs { decode_graphs: options.decode_graphs, target_pool: options.target_pool_tokens,
+    let inputs = qwen4::QwenDualInputs { attention, decode_graphs: options.decode_graphs, target_pool: options.target_pool_tokens,
         experts: Some(experts), blas_head: if options.qwen_representation.fp8_head { cuteafd_loader_placement::placement::planner::serving::BlasHead::Native } else { options.bf16_target_head },
         resident_weight_limit: Some(cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes)), context: cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)),
         owner_manifests,
         admission: QwenAdmissionInputs { prefill_shape, cfg: &cfg, layers: cfg.layers, mtp, kv_format: options.qwen_kv,
             manifest, prefill_rows: rows, slots: options.resolved_state_slots("qwen4"),
-            mark_bytes: marks * geometry.ranks[0].retained_mark_bytes,
+            mark_bytes: marks * mark_bytes,
             ple, future_expert_bytes: 0, headroom, decode_rows },
         gpus: [0, 1].map(|rank| GpuBudget { capacity_bytes: options.rtx_bytes[rank], reserve_bytes: headroom,
             baseline: Baseline::Planned { context_bytes: 0, loaded_bytes: devices[rank].used_bytes() } }),

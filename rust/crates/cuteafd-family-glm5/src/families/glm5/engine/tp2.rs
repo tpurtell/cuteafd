@@ -314,7 +314,7 @@ impl<'a> GlmEngine<'a> {
                             weights: w.route_weights.buffer.ptr,
                         },
                         w.rows,
-                        w.shared.buffer.ptr.cast(),
+                        SharedHalf::Bf16(w.shared.buffer.ptr.cast()),
                         w.payload.as_ref().context("TP2 payload")?.buffer.ptr,
                     )
                 }
@@ -376,7 +376,7 @@ impl<'a> GlmEngine<'a> {
                     weights: w.route_weights.buffer.ptr,
                 },
                 w.router_logits.buffer,
-                w.shared.buffer.ptr.cast(),
+                SharedHalf::Bf16(w.shared.buffer.ptr.cast()),
                 out,
                 &mut || {
                     crate::shared::decode_graph::fatal_drain(

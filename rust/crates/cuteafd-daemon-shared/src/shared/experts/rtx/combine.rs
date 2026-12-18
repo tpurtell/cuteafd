@@ -6,11 +6,14 @@
 //! in rank order, so both hold the same bits. Spark reduction instead sums
 //! routed planes first and adds shared after; this is a numerics change with
 //! its own fidelity gate per format.
+//!
+//! A shared half that is itself FP32 ([`SharedHalf::F32`]) is added before anything is rounded, so
+//! a BF16 link rounds `p_r` once and an FP32 link not at all.
 use super::{PartialDtype, PartialLayout};
 use crate::shared::memory::device::{Allocation, Device, Event, PeerTransfer, Stream};
 use anyhow::{ensure, Result};
 use cuteafd_ffi::{
-    CuteafdDeviceBuffer, NativeLibrary, RtxPartialDtype, RtxTp2Combine, V41Tp2ExpertReducer,
+    CuteafdDeviceBuffer, F32Add, NativeLibrary, RtxPartialDtype, RtxTp2Combine, V41Tp2ExpertReducer,
 };
 use std::ffi::c_void;
 use crate::shared::memory::Tag;
@@ -40,6 +43,18 @@ impl Combine {
         };
         Ok(Self::FusedAllReduce { exchange })
     }
+}
+
+/// One rank's shared or dense half, the operand its routed partial is added to.
+#[derive(Debug, Clone, Copy)]
+pub enum SharedHalf {
+    /// BF16 rows, or null for a layer without a shared half: its routed partials go out as they are.
+    Bf16(*const u16),
+    /// FP32 rows, for a backend with FP32 routed partials. `sum` is scratch of the same extent; only a
+    /// BF16 link uses it, between this rank's addition and its rounding to BF16. It overlaps neither
+    /// the payload, the inputs nor anything else in use, keeps its address for every graph replay,
+    /// and is free again once the rounding has run in stream order.
+    F32 { half: CuteafdDeviceBuffer, sum: CuteafdDeviceBuffer },
 }
 
 /// The fused all-reduce's two kernels on one rank.
@@ -128,6 +143,36 @@ impl<'a> FusedCombine<'a> {
                 live_rows_ptr,
                 stream,
             )
+        }
+    }
+
+    /// As [`Self::partial`] for an FP32 shared half: `out = dtype(routed + shared)`, rounded at most
+    /// once. A BF16 link keeps the FP32 sum in `sum`; an FP32 link writes it straight to `out`.
+    /// # Safety
+    /// As [`F32Add::launch`] and [`RtxTp2Combine::partial`], on the current device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn partial_f32(
+        &self,
+        add: &F32Add<'_>,
+        routed: CuteafdDeviceBuffer,
+        shared: CuteafdDeviceBuffer,
+        sum: CuteafdDeviceBuffer,
+        out: *mut c_void,
+        rows: usize,
+        hidden: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        unsafe {
+            match self.exchange {
+                ExchangeDtype::F32 => {
+                    let out = CuteafdDeviceBuffer { ptr: out, bytes: self.payload_bytes(rows, hidden), ..routed };
+                    add.launch(routed, shared, out, rows * hidden, stream)
+                }
+                ExchangeDtype::Bf16 => {
+                    add.launch(routed, shared, sum, rows * hidden, stream)?;
+                    self.partial(sum.ptr.cast(), std::ptr::null(), out, rows, hidden, stream)
+                }
+            }
         }
     }
 
@@ -944,8 +989,9 @@ mod fused_sum_live_tests {
         let live: *const u32 = &live_word;
         for exchange in [ExchangeDtype::Bf16, ExchangeDtype::F32] {
             CALLS.lock().unwrap().clear();
-            let combine = FusedCombine { kernels: RtxTp2Combine::from_host_kernels_for_tests(
-                &library, partial, sum, None, Some(sum_live)), exchange };
+            // SAFETY: the functions only record their arguments.
+            let combine = FusedCombine { kernels: unsafe { RtxTp2Combine::from_host_kernels_for_tests(
+                &library, partial, sum, None, Some(sum_live)) }, exchange };
             // SAFETY: host functions only record their arguments; no pointer is dereferenced.
             unsafe {
                 combine.sum_live(rank0, rank1, out, 8, 6144, std::ptr::null(), std::ptr::null_mut())?;
@@ -964,8 +1010,9 @@ mod fused_sum_live_tests {
                 .unwrap_err();
             assert!(err.to_string().contains("unaligned"), "{err:#}");
 
-            let without_live = FusedCombine { kernels: RtxTp2Combine::from_host_kernels_for_tests(
-                &library, partial, sum, None, None), exchange };
+            // SAFETY: as above.
+            let without_live = FusedCombine { kernels: unsafe { RtxTp2Combine::from_host_kernels_for_tests(
+                &library, partial, sum, None, None) }, exchange };
             // SAFETY: rejected before any host function runs.
             let err = unsafe { without_live.sum_live(rank0, rank1, out, 8, 6144, live, std::ptr::null_mut()) }
                 .unwrap_err();
@@ -980,6 +1027,8 @@ mod fused_sum_live_tests {
 /// used by CPU tests on host-memory device fixtures.
 #[cfg(any(test, feature = "test-support"))]
 pub mod host_kernels {
+    use super::{ExchangeDtype, FusedCombine};
+    use cuteafd_ffi::{F32Add, NativeLibrary, RtxTp2Combine};
     use std::ffi::c_void;
 
     pub fn f32_of(bits: u16) -> f32 {
@@ -995,6 +1044,23 @@ pub mod host_kernels {
         }
         let bits = value.to_bits();
         ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+    }
+
+    /// The planes of one [`sum`]: its stream, both inputs and the output, each as (address, bytes).
+    #[derive(Debug, Clone, Copy)]
+    pub struct Sum { pub stream: usize, pub inputs: [(usize, usize); 2], pub output: (usize, usize) }
+    type Emitter = unsafe extern "C" fn(std::ffi::c_char);
+    thread_local! { static TRACE: std::cell::RefCell<(Option<Emitter>, Vec<Sum>)> = const { std::cell::RefCell::new((None, Vec::new())) }; }
+    /// From here on every [`sum`] of this thread is kept for [`take_sums`] and is the event `+`. `None` ends that.
+    pub fn trace_sums(emit: Option<Emitter>) { TRACE.set((emit, Vec::new())); }
+    pub fn take_sums() -> Vec<Sum> { TRACE.with_borrow_mut(|(_, sums)| std::mem::take(sums)) }
+
+    /// Host counterpart of `cuteafd_f32_add_async` (`residual.cu`).
+    /// # Safety
+    /// All three pointers must address `count` host elements.
+    pub unsafe extern "C" fn add(a: *const f32, b: *const f32, out: *mut f32, count: usize, _: *mut c_void) -> i32 {
+        for i in 0..count { unsafe { *out.add(i) = *a.add(i) + *b.add(i) }; }
+        0
     }
 
     /// Host counterpart of `cuteafd_rtx_tp2_partial_async` (`route_reduce.cu:615-636`).
@@ -1038,11 +1104,21 @@ pub mod host_kernels {
         out: *mut u16,
         count: u64,
         dtype: u32,
-        _stream: *mut c_void,
+        stream: *mut c_void,
     ) -> i32 {
         if count == 0 || dtype > 1 || rank0.is_null() || rank1.is_null() || out.is_null() {
             return 1;
         }
+        let input = count as usize * if dtype == 1 { 4 } else { 2 };
+        // Called outside the borrow: a panic in here would abort the process.
+        let emit = TRACE.with_borrow_mut(|(emit, sums)| {
+            if emit.is_some() {
+                sums.push(Sum { stream: stream as usize, inputs: [(rank0 as usize, input), (rank1 as usize, input)], output: (out as usize, count as usize * 2) });
+            }
+            *emit
+        });
+        // SAFETY: the test keeps the emitter's library loaded until it ends the trace.
+        if let Some(emit) = emit { unsafe { emit(b'+' as _) }; }
         for i in 0..count as usize {
             // SAFETY: caller's host-memory fixture buffers cover `count` elements.
             unsafe {
@@ -1060,6 +1136,14 @@ pub mod host_kernels {
             }
         }
         0
+    }
+
+    pub fn load(library: &NativeLibrary, exchange: ExchangeDtype) -> (FusedCombine<'_>, F32Add<'_>) {
+        // SAFETY: each function touches exactly the elements its kernel would.
+        unsafe {
+            (FusedCombine { kernels: RtxTp2Combine::from_host_kernels_for_tests(library, partial, sum, None, None), exchange },
+                F32Add::from_host_kernel_for_tests(library, add))
+        }
     }
 }
 
@@ -1119,5 +1203,75 @@ mod host_kernel_tests {
         }
         assert_eq!(out_partial, 0x7fff);
         assert_eq!(out_sum, 0x7fff);
+    }
+}
+
+#[cfg(test)]
+mod shared_half_tests {
+    use super::{host_kernels::{bf16_of, f32_of}, *};
+
+    fn buffer(values: &mut [f32]) -> CuteafdDeviceBuffer {
+        CuteafdDeviceBuffer { ptr: values.as_mut_ptr().cast(), bytes: values.len() * 4, device_id: 0, flags: 0 }
+    }
+
+    /// One rank's payload as bits (BF16 payloads in the low half); `sum` comes back too.
+    fn payload(combine: &FusedCombine<'_>, add: &F32Add<'_>, routed: &[f32], shared: &[f32], hidden: usize)
+        -> Result<(Vec<u32>, Vec<f32>)> {
+        let (mut routed, mut shared) = (routed.to_vec(), shared.to_vec());
+        let (mut sum, mut out) = (vec![f32::NAN; routed.len()], vec![0u32; routed.len()]);
+        let rows = routed.len() / hidden;
+        // SAFETY: the host kernels read and write the four live, disjoint vectors.
+        unsafe { combine.partial_f32(add, buffer(&mut routed), buffer(&mut shared), buffer(&mut sum),
+            out.as_mut_ptr().cast(), rows, hidden, std::ptr::null_mut())?; }
+        Ok((out, sum))
+    }
+
+    #[test]
+    fn an_fp32_shared_half_is_rounded_once_for_a_bf16_link_and_never_for_an_fp32_link() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        const HIDDEN: usize = 8;
+        // 1 + 2^-8 + 2^-20 lies just above a BF16 tie; a shared half rounded first lands on the tie.
+        let edge = 2f32.powi(-8) + 2f32.powi(-20);
+        assert_eq!((bf16_of(1.0 + edge), bf16_of(1.0 + f32_of(bf16_of(edge)))), (0x3f81, 0x3f80));
+        let mut state = 0x863u64;
+        let mut plane = |scale: f32| (0..64 * HIDDEN).map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * scale
+        }).collect::<Vec<f32>>();
+        let mut halves = [(plane(1.0), plane(3.0)), (plane(1.0), plane(0.3))];
+        (halves[0].0[0], halves[0].1[0]) = (1.0, edge);
+        for exchange in [ExchangeDtype::Bf16, ExchangeDtype::F32] {
+            let (combine, add) = host_kernels::load(&library, exchange);
+            let mut whole = Vec::new();
+            for (routed, shared) in &halves {
+                let (out, scratch) = payload(&combine, &add, routed, shared, HIDDEN)?;
+                for i in 0..routed.len() {
+                    let exact = routed[i] + shared[i];
+                    let sent = if exchange == ExchangeDtype::F32 { out[i] } else {
+                        u32::from((out[i / 2] >> (16 * (i % 2))) as u16) };
+                    assert_eq!(sent, if exchange == ExchangeDtype::F32 { exact.to_bits() } else { bf16_of(exact).into() });
+                    // An FP32 link leaves the scratch alone, so a caller need not have any.
+                    assert!(if exchange == ExchangeDtype::F32 { scratch[i].is_nan() } else { scratch[i] == exact });
+                }
+                whole.push(out);
+            }
+            // Each row count gives the first rows of the 64-row payloads and of their rank-order sum.
+            let total = |a: &[u32], b: &[u32], rows: usize| -> Result<Vec<u16>> {
+                let mut out = vec![0u16; rows * HIDDEN];
+                // SAFETY: host kernels over live vectors.
+                unsafe { combine.sum(a.as_ptr().cast(), b.as_ptr().cast(), out.as_mut_ptr(), rows, HIDDEN, std::ptr::null_mut())?; }
+                Ok(out)
+            };
+            let full = total(&whole[0], &whole[1], 64)?;
+            for rows in 1..=64 {
+                let parts = halves.iter().map(|(routed, shared)| payload(&combine, &add, &routed[..rows * HIDDEN],
+                    &shared[..rows * HIDDEN], HIDDEN).map(|p| p.0)).collect::<Result<Vec<_>>>()?;
+                let words = combine.payload_bytes(rows, HIDDEN) / 4;
+                assert!((0..2).all(|rank| parts[rank][..words] == whole[rank][..words]), "{exchange:?} {rows} rows");
+                assert_eq!(total(&parts[0], &parts[1], rows)?, full[..rows * HIDDEN], "{exchange:?} {rows} rows");
+            }
+        }
+        Ok(())
     }
 }

@@ -10,8 +10,8 @@ use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_loader_qwen4::{placement::families::qwen4::moe_experts::mount::ExpertSources, placement::families::qwen4::moe_experts::ExpertArena};
 use cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::AdmittedMoeExperts;
-use cuteafd_loader_placement::OfficialV41Catalog;
-use cuteafd_loader_qwen4::placement::families::qwen4::ExpertCandidate;
+use cuteafd_loader_placement::{placement::AttentionPlacement, OfficialV41Catalog};
+use cuteafd_loader_qwen4::placement::families::qwen4::{expert_half, ExpertCandidate};
 use std::{cell::RefCell, path::Path};
 
 /// One rank's first_unit lookup (i16 per expert), generated beside each delivered arena.
@@ -22,12 +22,16 @@ pub(super) fn backend_budget(candidate: &ExpertCandidate, rank: usize) -> Result
         .context("Qwen backend budget overflow")
 }
 
-pub(super) fn push_plan(catalog: &OfficialV41Catalog, layers: &[usize], gpus: usize,
+pub(super) fn push_plan(catalog: &OfficialV41Catalog, layers: &[usize], gpus: usize, attention: AttentionPlacement,
     _rows: usize, _args: &EngineArgs, candidate: Option<&ExpertCandidate>) -> Result<Option<CoordinatorExperts>> {
     if layers.is_empty() { return Ok(None); }
     let budgets = (0..gpus).map(|rank| candidate.map_or(Ok(usize::MAX),
         |candidate| backend_budget(candidate, rank))).collect::<Result<Vec<_>>>()?;
-    Ok(Some(if gpus == 2 { CoordinatorExperts::Tp2 { layers: layers.to_vec(), budgets } }
+    Ok(Some(if gpus == 2 && attention == AttentionPlacement::Heads {
+        CoordinatorExperts::Whole { owners: budgets.into_iter().enumerate().map(|(gpu, budget)| WholeOwner { rank: gpu,
+            selections: layers.iter().map(|&layer| ExpertLayer::BackboneTp2 { layer, rank: expert_half(attention, gpu) }).collect(),
+            budget }).collect() }
+    } else if gpus == 2 { CoordinatorExperts::Tp2 { layers: layers.to_vec(), budgets } }
         else { CoordinatorExperts::Whole { owners: vec![WholeOwner { rank: 0,
             selections: layers.iter().map(|&layer| ExpertLayer::BackboneFull { layer }).collect(),
             budget: budgets[0] }] } }))
@@ -266,6 +270,7 @@ impl Opened {
         let catalog = self.experts.as_ref().context("Qwen routed expert catalog missing")?;
         let candidate = admitted.candidate.as_ref().context("Qwen expert prefix was not admitted")?;
         let layers = candidate.layers.clone();
+        let attention = admitted.placement.attention_placement;
         admitted.validate_layers(&layers)?;
         // Qwen4 MoE MC quants (#610) run the same shared EXL3 executor as Flash Next, over
         // the exl3-qwen4moe packages: BF16 token rows in (no FP8 wire), one static bind
@@ -310,7 +315,7 @@ impl Opened {
                 PushPolicy::Mount => MountMode::DirectMount,
             }.check_exl3_mtp()?;
         }
-        let pushed = if let Some(experts) = push_plan(catalog, &layers, gpus, rows, args, Some(candidate))? {
+        let pushed = if let Some(experts) = push_plan(catalog, &layers, gpus, attention, rows, args, Some(candidate))? {
             match policy.plan(|| CoordinatorPush::prepare_alone(source, Some(catalog), gpus, Some(experts)))? {
                 Some(push) => {
                     let (pushed, ()) = push.receive_with::<rtx::push::NoDense, _>(devices.to_vec(), Some(catalog), 0, None, || ());
@@ -360,8 +365,11 @@ impl Opened {
             Some(engine::LocalRouted::Whole(rtx::pair::Whole::with_combine(&self.library, devices[0].id, backend,
                 self.cfg.hidden, rows, combine)?))
         } else {
-            let pair_devices = [devices[0], devices[1]];
-            let budgets = [backend_budget(candidate, 0)?, backend_budget(candidate, 1)?];
+            // Each half loads on the GPU that holds it, so everything up to `pair` is in half order.
+            let holders = [0, 1].map(|half| expert_half(attention, half));
+            let pair_devices = holders.map(|gpu| devices[gpu]);
+            let budgets = [backend_budget(candidate, holders[0])?, backend_budget(candidate, holders[1])?];
+            let pushed = pushed.map(|mut ranks| { if holders[0] == 1 && ranks.len() == 2 { ranks.swap(0, 1); } ranks });
             let pair: [Box<dyn RtxExpertLayer + 'a>; 2] = if catalog.exl3().is_some() {
                 // Qwen4 MoE halves I512 evenly: both ranks bind the one rtx-tp2 package.
                 let packages = if moe {
@@ -400,11 +408,17 @@ impl Opened {
                     None => Fp8MoeTp2::load_pair(pair_devices, tensors, &directory, layers.clone(), rows, budgets)?,
                 }.map(|rank| Box::new(rank) as Box<dyn RtxExpertLayer>)
             };
+            let [first, second] = pair;
+            let pair = if holders[0] == 0 { [first, second] } else { [second, first] };
             let ranks = [0, 1].map(|rank| crate::shared::peer_split::RankDevice {
                 device: devices[rank].id, stream: streams[rank] });
-            Some(engine::LocalRouted::Tp2(RefCell::new(rtx::owner_tp2::OwnerTp2::new(&self.library,
+            if attention == AttentionPlacement::Heads {
+                let lanes = args.prefill_shape()?.map_or(1, |shape| shape.waves as usize);
+                Some(engine::LocalRouted::Heads(engine::HeadSplit::new(&self.library, ranks, pair, self.cfg.hidden, self.cfg.topk,
+                    rows, decode_rows, lanes)?))
+            } else { Some(engine::LocalRouted::Tp2(RefCell::new(rtx::owner_tp2::OwnerTp2::new(&self.library,
                 ranks, pair, self.cfg.hidden, self.cfg.topk, rows, decode_rows,
-                catalog.exl3().is_some() && !geometry.exl3_bf16_input(), if moe { "qwen4moe" } else { "qwen4" })?)))
+                catalog.exl3().is_some() && !geometry.exl3_bf16_input(), if moe { "qwen4moe" } else { "qwen4" })?))) }
         };
         let mtp = if moe && admitted.draft_budget > 0 {
             // The MTP layer's EXL3 experts (draft stage 0) run whole on rank 0 at every topology,

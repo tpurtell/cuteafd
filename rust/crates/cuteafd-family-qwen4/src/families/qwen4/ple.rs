@@ -122,7 +122,7 @@ impl<'a> PleTable<'a> {
         let _operation = cuteafd_ffi::memory_ledger::load_diagnostic::operation("ple-mapping");
         let loader = super::weights::Qwen4Loader { library, checkpoint, fp8_decode: false,
             fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(),
-            dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(library)), arenas: None };
+            dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(library)), arenas: None, half: None };
         let prefix = format!("{}layers.{layer}.ple.ple_embedding.", super::weights::PREFIX);
         let hasher = NgramHasher::from_checkpoint(checkpoint, cfg, layer)?;
         // The shards, in row order.
@@ -357,3 +357,19 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+impl<'a> PleTable<'a> {
+    /// A 16-row FP8 table of zeros at `path`, one row per head.
+    pub(super) fn stand_in(library: &'a NativeLibrary, path: std::path::PathBuf, cfg: &Qwen4Config, prefill_rows: usize, prefill_slots: usize,
+        decode_rows: usize) -> Result<Self> {
+        let (heads, row_bytes) = (cfg.ple_rows(), cfg.ple_dim / cfg.ple_rows());
+        std::fs::write(&path, vec![0; heads * row_bytes])?;
+        let part = cuteafd_loader_io::formats::mapped_table::TablePart { path, offset: 0, rows: heads as u64 };
+        // SAFETY: the test keeps the file unchanged while the table is mapped.
+        let table = unsafe { cuteafd_loader_io::MappedTable::open(&[part], cuteafd_loader_io::formats::mapped_table::RowFormat::of(DType::F8E4M3, row_bytes)?)? };
+        Ok(Self { mapped: MappedTableDevice::new(library, "ple", table, prefill_rows * heads, prefill_slots, decode_rows * heads, heads)?,
+            warm: None, device: library.cuda_get_device()?, fp8: true, rows: heads, row_bytes,
+            hasher: NgramHasher { multipliers: vec![1; cfg.ngram_size], sizes: vec![1; heads], offsets: (0..heads as i64).collect(),
+                heads_per_ngram: cfg.heads_per_ngram, eos: cfg.eos }, engram_scratch_bytes: 0 })
+    }
+}

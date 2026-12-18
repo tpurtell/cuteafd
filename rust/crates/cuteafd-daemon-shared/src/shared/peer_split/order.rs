@@ -318,6 +318,59 @@ pub fn check_submission_faults(schedule: &Schedule) -> Result<(), Deadlock> {
     Ok(())
 }
 
+/// One operation of a recorded run, for [`check_reuse`]. Planes are host-unique address ranges on either GPU.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// `gpu`'s stream reads or writes its own plane.
+    Use { gpu: usize, plane: std::ops::Range<usize>, what: String },
+    /// `gpu`'s stream writes the plane on the other GPU.
+    Write { gpu: usize, plane: std::ops::Range<usize> },
+    Signal { gpu: usize, flag: usize },
+    Wait { gpu: usize, flag: usize },
+}
+
+/// Whether every plane that the GPUs write for each other is safe to reuse, at any relative speed. `steps` are in the
+/// order the host queued them. Only two things order the GPUs' work: each GPU runs its own steps in order, and a wait
+/// follows its signal. By those alone, a write must follow every earlier use of the plane, and a use every earlier write.
+/// A wait whose signal isn't queued yet is an error too.
+#[cfg(any(test, feature = "test-support"))]
+pub fn check_reuse(steps: &[Step]) -> Result<(), String> {
+    let overlap = |a: &std::ops::Range<usize>, b: &std::ops::Range<usize>| a.start < b.end && b.start < a.end;
+    let written: Vec<_> = steps.iter().filter_map(|step| match step { Step::Write { plane, .. } => Some(plane), _ => None }).collect();
+    // `seen[g]`: how many steps of each GPU are certainly done when `g` gets here, its own included.
+    let mut seen = [[0usize; 2]; 2];
+    let mut signals: HashMap<usize, VecDeque<[usize; 2]>> = HashMap::new();
+    let mut uses: Vec<(usize, usize, &std::ops::Range<usize>, &String)> = Vec::new();
+    let mut writes: Vec<(usize, usize, &std::ops::Range<usize>)> = Vec::new();
+    for step in steps {
+        let (Step::Use { gpu, .. } | Step::Write { gpu, .. } | Step::Signal { gpu, .. } | Step::Wait { gpu, .. }) = *step;
+        seen[gpu][gpu] += 1;
+        let (now, peer) = (seen[gpu][gpu], seen[gpu][1 - gpu]);
+        match step {
+            Step::Use { plane, what, .. } => {
+                if !written.iter().any(|other| overlap(other, plane)) { continue; }
+                if writes.iter().any(|(by, at, other)| *by != gpu && *at > peer && overlap(other, plane)) {
+                    return Err(format!("gpu{gpu} may run {what} before the other GPU's write has landed"));
+                }
+                uses.push((gpu, now, plane, what));
+            }
+            Step::Write { plane, .. } => {
+                if let Some((.., what)) = uses.iter().find(|(by, at, other, _)| *by != gpu && *at > peer && overlap(other, plane)) {
+                    return Err(format!("gpu{gpu} may overwrite a plane that gpu{} still uses in {what}", 1 - gpu));
+                }
+                writes.push((gpu, now, plane));
+            }
+            Step::Signal { flag, .. } => signals.entry(*flag).or_default().push_back(seen[gpu]),
+            Step::Wait { flag, .. } => {
+                let signal = signals.get_mut(flag).and_then(VecDeque::pop_front).ok_or(format!("gpu{gpu} waits before the signal is queued"))?;
+                seen[gpu][1 - gpu] = seen[gpu][1 - gpu].max(signal[1 - gpu]);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// GLM Flash layer-major TP2/Spark exchange fixture, including route broadcast.
 #[cfg(any(test, feature = "test-support"))]
 pub fn glmf_tp2_fixture(layers: usize, local: std::ops::Range<usize>, lanes: usize, broadcast: bool,
@@ -384,6 +437,23 @@ mod tests {
         s.wait(1, "main", 0, "request two stale input");
         s.end_request();
         assert!(check(&s).is_err());
+    }
+
+    #[test]
+    fn a_plane_is_reused_only_after_a_signal_that_follows_its_last_use() {
+        let read = |gpu| Step::Use { gpu, plane: 8..16, what: "the sum".into() };
+        let (write, signal, wait) = (|gpu| Step::Write { gpu, plane: 0..64 }, |gpu, flag| Step::Signal { gpu, flag }, |gpu, flag| Step::Wait { gpu, flag });
+        let round = [write(0), signal(0, 0), wait(1, 0), read(1)];
+        assert_eq!(check_reuse(&round), Ok(()));
+        // A second write needs to know that the read is done; a signal from before the read doesn't say so.
+        let again = |between: &[Step]| check_reuse(&[&round[..], between, &round[..]].concat());
+        assert_eq!(again(&[signal(1, 1), wait(0, 1)]), Ok(()));
+        assert!(again(&[]).unwrap_err().contains("gpu0 may overwrite"));
+        let early = [write(0), signal(0, 0), wait(1, 0), signal(1, 1), read(1), wait(0, 1), write(0)];
+        assert!(check_reuse(&early).unwrap_err().contains("still uses in the sum"));
+        // A read without its wait, and a wait that is queued first.
+        assert!(check_reuse(&[write(0), signal(0, 0), read(1)]).unwrap_err().contains("has landed"));
+        assert!(check_reuse(&[wait(1, 0), write(0), signal(0, 0)]).unwrap_err().contains("before the signal is queued"));
     }
 
     #[test]

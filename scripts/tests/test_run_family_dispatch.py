@@ -3375,6 +3375,17 @@ def test_rdma_bond_balance_rejects_unknown_modes_before_launch(tmp_path):
                    for line in result.stderr.splitlines())
 
 
+@pytest.mark.parametrize("placement,served", [("auto", "layers"), ("heads", "heads")])
+def test_flash_next_pair_serves_whole_layers_unless_heads_is_asked_for(tmp_path, placement, served):
+    result = _family_launch_result(tmp_path, SPLIT_CONFIGS["qwen4"], "test/qwen",
+                                   f"RTX_GPUS=2\nSPECULATOR=off\nVISION=off\nATTENTION_PLACEMENT={placement}\n", physical_gpus=(0, 1))
+    assert result.returncode == 0, result.stderr
+    launch = next(line for line in result.stderr.splitlines() if "docker run -d" in line and " serve-qwen4 " in line)
+    assert f"CUTEAFD_ATTENTION_PLACEMENT={served}" in launch and "--split-device 1" in launch
+    assert ("splits every layer across both GPUs" in result.stderr) == (served == "heads")
+    assert "not yet measured" not in result.stderr
+
+
 @pytest.mark.parametrize("wip", [False, True])
 def test_deepseek_v4_layers_is_unsupported_in_release_and_wip(tmp_path, wip):
     result = _family_launch_result(tmp_path, {"model_type": "deepseek_v4"}, "test/dsv4",

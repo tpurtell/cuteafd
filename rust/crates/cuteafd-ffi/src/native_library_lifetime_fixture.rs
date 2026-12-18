@@ -20,9 +20,16 @@ pub struct Fixture {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedProgramLaunch {
     pub index: u32,
+    /// Current device at the launch.
+    pub device: i32,
     pub ptrs: Vec<usize>,
     pub scalars: Vec<u64>,
 }
+
+/// One queued peer operation of [`Fixture::peer_ordering_model`]: a push (`p`), a wait (`w`) or a copy without a
+/// signal (`c`). Fields that the kind doesn't have are 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerOperation { pub stream: usize, pub dst: usize, pub src: usize, pub bytes: usize, pub flag: usize }
 
 impl Fixture {
     pub fn directory(&self) -> &std::path::Path {
@@ -445,6 +452,52 @@ impl Fixture {
         Ok(())
     }
 
+    /// The device whose live allocation holds `ptr`, and the bytes from `ptr` to that allocation's end.
+    pub fn device_extent(&self, library: &NativeLibrary, ptr: usize) -> Result<Option<(i32, usize)>> {
+        let mut bytes = 0;
+        // SAFETY: the export compares the address with its own allocation records and never reads it.
+        let device = unsafe { library.lib.get::<unsafe extern "C" fn(*const c_void, *mut usize) -> i32>(b"fixture_device_extent")?(
+            ptr as *const c_void, &mut bytes) };
+        Ok((device >= 0).then_some((device, bytes)))
+    }
+
+    /// From here on every recorded launch is also the event `k`, a graph capture is `[` and `]` around what it records,
+    /// and a graph launch is `!`.
+    pub fn trace_program_launches(&self, library: &NativeLibrary) -> Result<()> {
+        let kernels = self.kernels_lib(library)?;
+        // SAFETY: this private fixture export only sets a flag.
+        unsafe { kernels.raw_library().get::<unsafe extern "C" fn()>(b"fixture_trace_program_launches")?(); }
+        // SAFETY: as above.
+        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_trace_graphs")?(); }
+        Ok(())
+    }
+
+    /// Adds `event` to [`Self::events`] when called.
+    pub fn event_emitter(library: &NativeLibrary) -> Result<unsafe extern "C" fn(c_char)> {
+        // SAFETY: the fixture's export has this signature.
+        Ok(unsafe { *library.lib.get::<unsafe extern "C" fn(c_char)>(b"fixture_emit_event")? })
+    }
+
+    /// Every peer operation queued so far, in order: one for each `p`, `w` and `c` of [`Self::events`].
+    pub fn peer_operations(&self, library: &NativeLibrary) -> Result<Vec<PeerOperation>> {
+        type Fetch = unsafe extern "C" fn(usize, *mut *mut c_void, *mut *const c_void, *mut *const c_void, *mut usize, *mut *const c_void) -> i32;
+        // SAFETY: the fixture's export has this signature and writes the five outputs when it returns 0.
+        let fetch = unsafe { library.lib.get::<Fetch>(b"fixture_peer_operation")? };
+        let mut operations = Vec::new();
+        loop {
+            let (mut stream, mut dst, mut src, mut bytes, mut flag) = (std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), 0, std::ptr::null());
+            if unsafe { fetch(operations.len(), &mut stream, &mut dst, &mut src, &mut bytes, &mut flag) } != 0 { return Ok(operations); }
+            operations.push(PeerOperation { stream: stream as usize, dst: dst as usize, src: src as usize, bytes, flag: flag as usize });
+        }
+    }
+
+    /// The graph behind every `!` of [`Self::events`], counted in capture order from 1.
+    pub fn graph_launches(&self, library: &NativeLibrary) -> Result<Vec<i32>> {
+        // SAFETY: the fixture's export has this signature.
+        let fetch = unsafe { library.lib.get::<unsafe extern "C" fn(usize) -> i32>(b"fixture_graph_launch")? };
+        Ok((0..).map(|at| unsafe { fetch(at) }).take_while(|&graph| graph > 0).collect())
+    }
+
     /// Let every registered program launch (computing nothing), without a registered reply.
     pub fn accept_program_launches(&self, library: &NativeLibrary) -> Result<()> {
         let kernels = self.kernels_lib(library)?;
@@ -462,7 +515,7 @@ impl Fixture {
             index: u32,
             nptrs: u32,
             nscalars: u32,
-            _pad: u32,
+            device: i32,
             ptrs: [u64; 24],
             scalars: [u64; 8],
         }
@@ -472,11 +525,12 @@ impl Fixture {
             unsafe { kernels.raw_library().get(b"fixture_program_launch_record")? };
         let mut out = Vec::with_capacity(count as usize);
         for at in 0..count {
-            let mut raw = RawRecord { index: 0, nptrs: 0, nscalars: 0, _pad: 0, ptrs: [0; 24], scalars: [0; 8] };
+            let mut raw = RawRecord { index: 0, nptrs: 0, nscalars: 0, device: 0, ptrs: [0; 24], scalars: [0; 8] };
             let rc = unsafe { fetch(at, &mut raw) };
             anyhow::ensure!(rc == 0, "fixture rejected launch record query at {at}");
             out.push(RecordedProgramLaunch {
                 index: raw.index,
+                device: raw.device,
                 ptrs: raw.ptrs[..raw.nptrs as usize].iter().map(|&p| p as usize).collect(),
                 scalars: raw.scalars[..raw.nscalars as usize].to_vec(),
             });
@@ -903,7 +957,7 @@ mod device_free_tests {
 
     #[test]
     fn upload_event_capacity_refuses_overflow_and_reuses_retired_slot() -> Result<()> {
-        const CAPACITY: usize = 4096;
+        const CAPACITY: usize = 16384;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let mut events = (0..CAPACITY).map(|_| library.cuda_event_create_ordering())

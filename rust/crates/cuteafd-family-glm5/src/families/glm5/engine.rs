@@ -33,7 +33,7 @@ use std::rc::Rc;
 use cuteafd_loader_placement::serving_capacity::glm_decode_table_width;
 use cuteafd_loader_glm5::{serving_capacity::glm_graphs::GlmGraphKey as GraphKey, serving_capacity::glm_graphs::GlmGraphPrevious as Previous};
 use std::ffi::c_void;
-use crate::shared::experts::rtx::{pair::Pair, ExpertInput, Routes, ExchangeDtype, RtxExpertLayer};
+use crate::shared::experts::rtx::{pair::Pair, ExpertInput, Routes, ExchangeDtype, RtxExpertLayer, SharedHalf};
 use crate::shared::decode_graph::{
     BucketedTailCapturePolicy, DecodeGraphBuckets, LiveDecodeRequirements,
     check_bucket_thresholds, resolve_live_program,

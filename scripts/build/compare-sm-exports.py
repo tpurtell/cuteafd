@@ -101,7 +101,7 @@ class ProgramRecords:
     def active(self):
         return PROGRAM_RECORDER is not None
 GEOMETRIES = ("flash", "pro", "flash2", "pro2", "glm", "glm2", "glmf", "glmf2",
-              "mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2", "qwen4", "qwen35", "qwen38", "step5", "step52")
+              "mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2", "qwen4", "qwen42", "qwen35", "qwen38", "step5", "step52")
 CAPACITIES = "1,16,80,256,1024,4096"
 FP8_MOE_CAPACITIES = "1,16,80,128,256,1024,4096"
 _spec = importlib.util.spec_from_file_location("v41_capacities", ROOT / "python/tools/lib/v41_capacities.py")

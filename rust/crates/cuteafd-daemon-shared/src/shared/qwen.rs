@@ -161,6 +161,13 @@ impl LayerStateMap {
     pub fn total_recurrent_layers(&self) -> usize {
         self.gdn_layers.iter().sum()
     }
+
+    /// Every layer on every device (a head split): the same ordinal in each bank. `owner` is the entry device.
+    pub fn replicated(kinds: &[HybridAttention], devices: usize) -> Result<Self> {
+        ensure!(devices > 0, "invalid Qwen layer ownership map");
+        let entry = Self::new(kinds, &vec![0; kinds.len()], 1)?;
+        Ok(Self { gdn_layers: vec![entry.gdn_layers[0]; devices], layers: entry.layers })
+    }
 }
 
 /// Geometry of a rank-`H` GDN/GDP recurrent linear-attention layer.
@@ -1064,6 +1071,7 @@ mod tests {
             assert_eq!(counts.iter().sum::<usize>(), 5);
         }
         assert!(LayerStateMap::new(&kinds, &[0], 2).is_err());
+        assert!(LayerStateMap::replicated(&kinds, 0).is_err());
         assert!(LayerStateMap::new(&[Gdn], &[2], 2).is_err());
         Ok(())
     }

@@ -259,7 +259,7 @@ impl LocalPhysicalSource {
         out.owners.extend(self.backend.owners.iter().cloned());
         out.views.extend(self.backend.views.iter().cloned());
         if self.world == 1 { return Ok(out); }
-        let routes = PackedRoutes::new(input.max_rows, self.topk);
+        let routes = cuteafd_loader_placement::serving_capacity::PackedRoutes::new(input.max_rows, self.topk);
         let peer = cuteafd_loader_placement::serving_capacity::PeerStorageLayout::new(2 * input.lanes, routes.bytes, input.peer_diagnostics)?;
         for rank in 0..2 {
             let location = Location::coordinator(rank);
@@ -368,18 +368,4 @@ fn product(a: usize, b: usize, c: usize) -> Result<usize> {
 pub fn route_check_bytes(rows: usize, topk: usize) -> Result<usize> {
     ensure!(rows > 0 && topk > 0, "empty route check shape");
     product(rows, topk, 8)
-}
-
-/// Shared packed-route ABI used by the actual pair allocation and its planner.
-#[derive(Debug, Clone, Copy)]
-pub struct PackedRoutes { pub section: usize, pub weights: usize, pub bytes: usize }
-impl PackedRoutes {
-    pub fn new(rows: usize, topk: usize) -> Self {
-        let section = rows * topk * 4;
-        let weights = section.next_multiple_of(16);
-        Self { section, weights, bytes: (weights + section).next_multiple_of(16) }
-    }
-    pub fn with_input_bytes(rows: usize, topk: usize, input_row_bytes: usize) -> usize {
-        Self::new(rows, topk).bytes + rows * input_row_bytes
-    }
 }

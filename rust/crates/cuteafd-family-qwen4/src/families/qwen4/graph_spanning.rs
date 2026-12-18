@@ -15,7 +15,7 @@ use cuteafd_loader_qwen4::{serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_BYTES_
 
 // (visitor site, scope, capture/dependency evidence).
 pub(super) const SITES: &Table = &[
-    ("qwen4.segment", Scope::Local, "engine.rs:2917 local embedding/enter/attention/post_pre; :2961 local head; :3118 TP1 local segment; hops and experts outside replay at :2905,:2942,:2953"),
+    ("qwen4.segment", Scope::Local, "engine.rs:2917 local embedding/enter/attention/post_pre; :2961 local head; :3118 TP1 local segment; hops and experts outside replay at :2905,:2942,:2953; head split: engine_heads.rs heads_layers, each GPU's parts alone, every push and wait outside replay"),
     ("qwen4_moe.segment.live", Scope::Local, "engine.rs:3638 rank-local bucketed replay_layer; :3665 routed experts and :3690 live head execute outside replay"),
     ("qwen4_moe.segment", Scope::Local, "engine.rs:1589 Qwen4 MoE local segment; TP2 hops and routed experts execute outside replay"),
 ];

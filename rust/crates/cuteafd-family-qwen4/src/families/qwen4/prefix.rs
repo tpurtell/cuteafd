@@ -20,7 +20,7 @@
 //!
 //! Each logical mark preserves global-layer ordering across owner-local arenas. Copies enqueue
 //! on the owning execution stream; drain retires work on every owner.
-use super::engine::{history_of, Allocator, Qwen4Engine, Qwen4Placement, BLOCK, INDEX_DIM, PAGE_ROWS,
+use super::engine::{history_of, Allocator, PagedCache, Qwen4Engine, Qwen4Placement, BLOCK, INDEX_DIM, PAGE_ROWS,
     UNIT_PAGES, UNIT_ROWS};
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
@@ -38,9 +38,11 @@ const POOL_PAGE_BYTES: usize = PAGE_ROWS * BLOCK_KEY_BYTES;
 
 /// One unit's device ranges, per paged layer in global order (the MTP layer last): its records,
 /// then its pooled block keys.
-fn unit_ranges_of(paged: &[[CuteafdDeviceBuffer; 2]], unit: usize, unit_kv_bytes: usize) -> Result<Vec<[CuteafdDeviceBuffer; 2]>> {
-    paged.iter().map(|&[records, pools]| Ok([view(records, unit * unit_kv_bytes, unit_kv_bytes)?,
-        view(pools, unit * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?])).collect()
+fn unit_ranges_of(paged: &[PagedCache], unit: usize) -> Result<Vec<[CuteafdDeviceBuffer; 2]>> {
+    paged.iter().map(|&PagedCache { width, planes: [records, pools] }| {
+        let unit_kv_bytes = UNIT_PAGES * width.page;
+        Ok([view(records, unit * unit_kv_bytes, unit_kv_bytes)?, view(pools, unit * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?])
+    }).collect()
 }
 
 /// The last paged layer's (with `--mtp`, the MTP layer's) records and pooled block keys of one unit.
@@ -53,7 +55,7 @@ use crate::shared::qwen::MarkLayout;
 pub struct Qwen4Prefix<'e, 'a> {
     engine: &'e Qwen4Engine<'a>,
     /// Per paged layer: records, pooled block keys.
-    paged: Vec<[CuteafdDeviceBuffer; 2]>,
+    paged: Vec<PagedCache>,
     mark_bytes: usize,
     mark_layout: MarkLayout,
     record: cuteafd_core::PrefixIdentity,
@@ -117,6 +119,11 @@ fn append_warm_regions(mut regions: Vec<(i32, usize)>, target: MarkLayout, plane
 /// Device copies `(owner, destination, source)` queued as one batch.
 type Copies = Vec<(usize, CuteafdDeviceBuffer, CuteafdDeviceBuffer)>;
 
+/// One allocation unit of every paged cache.
+fn unit_bytes(paged: &[PagedCache]) -> usize {
+    paged.iter().map(|cache| UNIT_PAGES * cache.width.page + POOL_PAGE_BYTES).sum()
+}
+
 impl<'e, 'a> Qwen4Prefix<'e, 'a> {
     fn label(engine: &Qwen4Engine<'_>) -> &'static str {
         match engine.cfg.architecture {
@@ -129,8 +136,9 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
     /// additional typed draft record format; its full identity lives in Meta.
     fn target_record(engine: &Qwen4Engine<'_>, owners: usize) -> cuteafd_core::PrefixIdentity {
         let cfg = &engine.cfg;
-        identity(cfg.architecture, engine.kv_format, cfg.kv_heads, cfg.head_dim, engine.weights.mtp.is_some(), owners)
-            .with_rht128_digest(engine.rht128_digest())
+        let target = identity(cfg.architecture, engine.kv_format, cfg.kv_heads, cfg.head_dim, engine.weights.mtp.is_some(), owners)
+            .with_rht128_digest(engine.rht128_digest());
+        if engine.head_split_kv() { target.with_split(cuteafd_core::KvSplit::Heads { ranks: owners }) } else { target }
     }
 
     /// One existing positional arena owner, target regions followed by the
@@ -160,9 +168,8 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
             .chain(bms_regions.iter().map(|(r, _)| (r.device_id, r.bytes))).collect();
         let mark = Self::combined_mark_layout(engine, all_regions)?;
         ensure!(mark.bytes > 0, "{label} without GDN state");
-        let unit_kv_bytes = UNIT_PAGES * engine.kv_page_bytes;
         Ok(FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(engine.kv_format.bms_layout().is_some(), true), page_rows: UNIT_ROWS, pages: engine.pool_pages,
-            page_bytes: paged.len() * (unit_kv_bytes + POOL_PAGE_BYTES),
+            page_bytes: unit_bytes(&paged),
             mark_bytes: mark.bytes, draft_bytes: 0, rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 })
     }
@@ -175,11 +182,11 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         ensure!(!paged.is_empty(), "{label} without a full-attention layer");
         let state_regions = engine.snapshot_regions(0);
         let bms_regions = engine.bms_mark_regions(0)?;
-        for buffer in paged.iter().flatten().chain(&state_regions).chain(bms_regions.iter().map(|(b, _)| b)) {
+        for buffer in paged.iter().flat_map(|cache| &cache.planes).chain(&state_regions).chain(bms_regions.iter().map(|(b, _)| b)) {
             engine.state_stream(buffer.device_id)?;
         }
-        for [records, pools] in &paged {
-            ensure!(records.bytes >= engine.pages * engine.kv_page_bytes
+        for PagedCache { width, planes: [records, pools] } in &paged {
+            ensure!(records.bytes >= engine.pages * width.page
                 && pools.bytes >= engine.pool_pages * POOL_PAGE_BYTES, "attention cache buffers smaller than the units");
         }
         let all_regions: Vec<_> = state_regions.iter().map(|r| (r.device_id, r.bytes))
@@ -213,8 +220,7 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
     }
 
     pub fn page_bytes(&self) -> usize {
-        let unit_kv_bytes = UNIT_PAGES * self.engine.kv_page_bytes;
-        self.paged.len() * (unit_kv_bytes + POOL_PAGE_BYTES)
+        unit_bytes(&self.paged)
     }
 
     pub fn slots(&self) -> usize {
@@ -239,7 +245,7 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
 
     /// The device ranges of one unit, per paged layer: records, pooled keys.
     fn unit_ranges(&self, unit: u32) -> Result<Vec<[CuteafdDeviceBuffer; 2]>> {
-        unit_ranges_of(&self.paged, unit as usize, UNIT_PAGES * self.engine.kv_page_bytes)
+        unit_ranges_of(&self.paged, unit as usize)
     }
 
     pub fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
@@ -455,32 +461,32 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
     fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
         let blocks = copy.rows / BLOCK;
         let bms = self.engine.kv_format.bms_layout().is_some();
-        let unit_kv_bytes = UNIT_PAGES * self.engine.kv_page_bytes;
         let mut copies = Copies::new();
-        for &[records, pools] in &self.paged {
+        for &PagedCache { width, planes: [records, pools] } in &self.paged {
+            let unit_kv_bytes = UNIT_PAGES * width.page;
             if bms {
                 let full_pages = copy.rows / PAGE_ROWS;
                 let rem = copy.rows % PAGE_ROWS;
                 let from_base = copy.from as usize * unit_kv_bytes;
                 let to_base = copy.to as usize * unit_kv_bytes;
                 if full_pages > 0 {
-                    let bytes = full_pages * self.engine.kv_page_bytes;
+                    let bytes = full_pages * width.page;
                     self.copy(&mut copies, view(records, to_base, bytes)?, view(records, from_base, bytes)?)?;
                 }
                 if rem > 0 {
-                    let sub_offset = full_pages * self.engine.kv_page_bytes;
-                    let rec_bytes = rem * self.engine.kv_record_bytes;
+                    let sub_offset = full_pages * width.page;
+                    let rec_bytes = rem * width.record;
                     self.copy(&mut copies, view(records, to_base + sub_offset, rec_bytes)?,
                         view(records, from_base + sub_offset, rec_bytes)?)?;
-                    let hdr_offset = PAGE_ROWS * self.engine.kv_record_bytes;
-                    let hdr_bytes = self.engine.kv_page_bytes - hdr_offset;
+                    let hdr_offset = PAGE_ROWS * width.record;
+                    let hdr_bytes = width.page - hdr_offset;
                     if hdr_bytes > 0 {
                         self.copy(&mut copies, view(records, to_base + sub_offset + hdr_offset, hdr_bytes)?,
                             view(records, from_base + sub_offset + hdr_offset, hdr_bytes)?)?;
                     }
                 }
             } else {
-                let row = self.engine.kv_record_bytes;
+                let row = width.record;
                 self.copy(&mut copies, view(records, copy.to as usize * UNIT_ROWS * row, copy.rows * row)?,
                     view(records, copy.from as usize * UNIT_ROWS * row, copy.rows * row)?)?;
             }
@@ -583,21 +589,21 @@ fn paged_rows(family: &Qwen4Prefix<'_, '_>, placement: &Qwen4Placement, len: usi
     for (u, &unit) in placement.units.iter().enumerate().take(len.div_ceil(UNIT_ROWS)) {
         let rows = (len - u * UNIT_ROWS).min(UNIT_ROWS);
         let unit_blocks = (blocks.saturating_sub(u * PAGE_ROWS)).min(PAGE_ROWS);
-        for ranges in family.unit_ranges(unit)?.iter().take(layers) {
+        for (ranges, cache) in family.unit_ranges(unit)?.iter().zip(&family.paged).take(layers) {
             if family.engine.kv_format.bms_layout().is_some() {
                 let raw = download(family.engine, ranges[0])?;
                 let full_pages = rows / PAGE_ROWS;
                 let rem = rows % PAGE_ROWS;
-                let page_bytes = family.engine.kv_page_bytes;
+                let page_bytes = cache.width.page;
                 out.extend_from_slice(&raw[..full_pages * page_bytes]);
                 if rem > 0 {
                     let sub = full_pages * page_bytes;
-                    out.extend_from_slice(&raw[sub..sub + rem * family.engine.kv_record_bytes]);
-                    let hdr = sub + PAGE_ROWS * family.engine.kv_record_bytes;
+                    out.extend_from_slice(&raw[sub..sub + rem * cache.width.record]);
+                    let hdr = sub + PAGE_ROWS * cache.width.record;
                     out.extend_from_slice(&raw[hdr..sub + page_bytes]);
                 }
             } else {
-                out.extend_from_slice(&download(family.engine, ranges[0])?[..rows * family.engine.kv_record_bytes]);
+                out.extend_from_slice(&download(family.engine, ranges[0])?[..rows * cache.width.record]);
             }
             out.extend_from_slice(&download(family.engine, ranges[1])?[..unit_blocks * BLOCK_KEY_BYTES]);
         }
@@ -623,7 +629,7 @@ pub fn packed_state(engine: &Qwen4Engine<'_>, placement: &Qwen4Placement) -> Res
             let rows = (frontier - u * UNIT_ROWS).min(UNIT_ROWS);
             let blocks = (frontier / BLOCK).saturating_sub(u * PAGE_ROWS).min(PAGE_ROWS);
             let mtp = last_layer(&family.unit_ranges(unit)?)?;
-            bytes.extend_from_slice(&download(engine, mtp[0])?[..rows * engine.kv_record_bytes]);
+            bytes.extend_from_slice(&download(engine, mtp[0])?[..rows * engine.mtp_kv_width.record]);
             bytes.extend_from_slice(&download(engine, mtp[1])?[..blocks * BLOCK_KEY_BYTES]);
         }
     }
@@ -716,7 +722,7 @@ fn drafting_resume_check(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>,
             let rows = (at - 1).saturating_sub(index * UNIT_ROWS).min(UNIT_ROWS);
             let blocks = ((at - 1) / BLOCK).saturating_sub(index * PAGE_ROWS).min(PAGE_ROWS);
             let mtp = last_layer(&family.unit_ranges(unit)?)?;
-            for (range, len) in [(mtp[0], rows * engine.kv_record_bytes), (mtp[1], blocks * BLOCK_KEY_BYTES)] {
+            for (range, len) in [(mtp[0], rows * engine.mtp_kv_width.record), (mtp[1], blocks * BLOCK_KEY_BYTES)] {
                 out.extend_from_slice(&download(engine, range)?[..len]);
             }
         }
@@ -772,8 +778,8 @@ fn drafting_resume_check(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>,
     ensure!(canonical(&restored.placement)? == expected, "Qwen shared drafting cache hit differs from cold MTP state");
     let pending_row = |placement: &Qwen4Placement| -> Result<Vec<u8>> {
         let [records, _] = last_layer(&family.unit_ranges(placement.units[(at - 1) / UNIT_ROWS])?)?;
-        let offset = (at - 1) % UNIT_ROWS * engine.kv_record_bytes;
-        download(engine, view(records, offset, engine.kv_record_bytes)?)
+        let offset = (at - 1) % UNIT_ROWS * engine.mtp_kv_width.record;
+        download(engine, view(records, offset, engine.mtp_kv_width.record)?)
     };
     let retained_pending = pending_row(&restored.placement)?;
     let mut hit_seq = MtpSeq::default();
@@ -993,22 +999,24 @@ mod tests {
     /// per-layer ranges (fn-b1 of #945 took the layer before it, a 16 KiB pool page, at P = 2048).
     #[test]
     fn last_layer_is_the_mtp_layers_records_and_pooled_keys() -> anyhow::Result<()> {
-        use super::{last_layer, unit_ranges_of, view, CuteafdDeviceBuffer, POOL_PAGE_BYTES, UNIT_ROWS};
+        use super::{last_layer, unit_ranges_of, view, CuteafdDeviceBuffer, PagedCache, PAGE_ROWS, POOL_PAGE_BYTES, UNIT_ROWS};
+        use super::super::engine::KvWidth;
         // Flash Next fp8 rows (2 x 256 K|V + scales), 12 target layers and the MTP layer, 2752-row
         // prefill chunks over a 32768-token pool.
         let (record, layers, units) = (1040, 13, 32768 / UNIT_ROWS);
         let unit_kv_bytes = UNIT_ROWS * record;
-        let paged: Vec<[CuteafdDeviceBuffer; 2]> = (0..layers).map(|layer| {
+        let paged: Vec<PagedCache> = (0..layers).map(|layer| {
             let at = |base: usize, bytes: usize| CuteafdDeviceBuffer {
                 ptr: ((layer + 1) << 40 | base << 36) as *mut std::ffi::c_void, bytes, device_id: 0, ..Default::default() };
-            [at(1, units * unit_kv_bytes), at(2, units * POOL_PAGE_BYTES)]
+            PagedCache { width: KvWidth { record, page: PAGE_ROWS * record },
+                planes: [at(1, units * unit_kv_bytes), at(2, units * POOL_PAGE_BYTES)] }
         }).collect();
         for frontier in [2048, 2049, 2050, 2051, 2752, 2753, 3263, 4096, 5504, 8192, 32768] {
             let unit = (frontier - 1) / UNIT_ROWS;
-            let ranges = unit_ranges_of(&paged, unit, unit_kv_bytes)?;
+            let ranges = unit_ranges_of(&paged, unit)?;
             assert_eq!(ranges.len(), layers);
             let [records, pools] = last_layer(&ranges)?;
-            let mtp = paged[layers - 1];
+            let mtp = paged[layers - 1].planes;
             assert_eq!((records.ptr as usize, records.bytes), (mtp[0].ptr as usize + unit * unit_kv_bytes, unit_kv_bytes));
             assert_eq!((pools.ptr as usize, pools.bytes), (mtp[1].ptr as usize + unit * POOL_PAGE_BYTES, POOL_PAGE_BYTES));
             let row = view(records, (frontier - 1) % UNIT_ROWS * record, record)?;
