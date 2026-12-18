@@ -1,5 +1,5 @@
 //! Final coordinator operands, planned from headers before any device allocation.
-use super::{resident, Qwen4Attention, Qwen4Config};
+use super::{head_split, head_split::Cut, resident, Qwen4Attention, Qwen4Config};
 use cuteafd_loader_placement::{plan::checkpoint::CheckpointTensor, plan::Checkpoint, serving_capacity::WeightArenaLayout};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
@@ -21,7 +21,9 @@ impl SharedGateUpLayout {
         let live = cfg.shared_intermediate.checked_mul(2).and_then(|n| n.checked_add(1))
             .context("Qwen shared gate/up row count overflow")?;
         let rows = match cfg.architecture {
-            Qwen4Architecture::FlashNext => 1296, // compiled Flash Next operand
+            // The operands the Flash Next programs were compiled for.
+            Qwen4Architecture::FlashNext if cfg.is_tp2_half() => super::head_split::SHARED_GATE_UP_ROWS,
+            Qwen4Architecture::FlashNext => 1296,
             Qwen4Architecture::Moe => live,
         };
         let padding_rows = rows.checked_sub(live).context("Qwen shared expert exceeds packed rows")?;
@@ -121,6 +123,8 @@ struct Requests<'a> {
     by_name: &'a HashMap<&'a str, &'a CheckpointTensor>,
     core: &'a BTreeMap<String, CoreProjection>,
     fp8: &'a BTreeMap<String, [usize; 2]>,
+    /// One GPU's half of every split site ([`head_split`]): the whole geometry and the rank.
+    half: Option<(&'a Qwen4Config, usize)>,
     tensors: Vec<(String, usize)>,
 }
 impl<'a> Requests<'a> {
@@ -128,11 +132,15 @@ impl<'a> Requests<'a> {
         self.by_name.get(name).copied()
             .with_context(|| format!("Qwen arena lacks checkpoint tensor {name}"))
     }
+    fn cut(&self, tensor: &CheckpointTensor) -> Result<Cut> {
+        let shape = &tensor.meta.shape;
+        self.half.map_or_else(|| Ok(Cut::whole(shape)), |(cfg, rank)| head_split::cut(cfg, &tensor.meta.name, shape, rank))
+    }
     fn one(&mut self, name: String, widen: bool) -> Result<()> {
         let tensor = self.tensor(&name)?;
         ensure!(tensor.meta.dtype == DType::Bf16 || widen && tensor.meta.dtype == DType::F32,
             "{name}: unsupported Qwen arena dtype {:?}", tensor.meta.dtype);
-        let bytes = usize::try_from(tensor.meta.byte_length)?;
+        let bytes = head_split::cut_bytes(&self.cut(tensor)?, &tensor.meta.shape, usize::try_from(tensor.meta.byte_length)?)?;
         let bytes = if widen && tensor.meta.dtype == DType::Bf16 {
             bytes.checked_mul(2).context("Qwen widened extent overflow")?
         } else { bytes };
@@ -141,16 +149,18 @@ impl<'a> Requests<'a> {
     }
     fn rows(&mut self, names: Vec<String>, pad: usize, fp8: bool) -> Result<()> {
         let mut rows = pad;
-        let mut cols = None;
+        let (mut cols, mut packed) = (None, None);
         for name in &names {
             let tensor = self.tensor(name)?;
             let shape = &tensor.meta.shape;
             ensure!(tensor.meta.dtype == DType::Bf16 && shape.len() == 2 && shape[0] > 0
                 && cols.is_none_or(|c| c == shape[1]), "invalid Qwen packed matrix {name}");
-            rows = rows.checked_add(shape[0]).context("Qwen packed rows overflow")?;
+            let cut = self.cut(tensor)?;
+            rows = rows.checked_add(cut.row_count()).context("Qwen packed rows overflow")?;
+            packed = Some(cut.cols.len());
             cols = Some(shape[1]);
         }
-        let cols = cols.context("empty Qwen row concatenation")?;
+        let cols = packed.context("empty Qwen row concatenation")?;
         let elements = rows.checked_mul(cols).context("Qwen packed extent overflow")?;
         let key = rows_key(&names);
         if fp8 {
@@ -261,6 +271,19 @@ impl<'a> Requests<'a> {
     }
 }
 
+impl Requests<'_> {
+    /// The native MTP layer's own arena, whole on rank 0.
+    fn mtp(&mut self, cfg: &Qwen4Config, fp8: bool) -> Result<WeightArenaLayout> {
+        ensure!(cfg.mtp_layers == 1, "Qwen arena requires one MTP layer");
+        self.layer(cfg, "mtp.layers.0", Qwen4Attention::Full, false, fp8)?;
+        for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding", "fc_hidden", "fc_embedding"] {
+            self.one(format!("mtp.{name}.weight"), false)?;
+        }
+        self.hc("mtp.hyper_connection_mixer", false)?;
+        WeightArenaLayout::new("qwen4/mtp/rank0", std::mem::take(&mut self.tensors))
+    }
+}
+
 /// Precomputed per-layer and fixed coordinator tensor requests shared across
 /// attention-cut profiles for a single checkpoint, representation, and MTP choice.
 pub struct CoordinatorArenaPlan {
@@ -281,26 +304,20 @@ impl CoordinatorArenaPlan {
             checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
         let core = compact_core(checkpoint, cfg)?;
         let fp8 = fp8_core(checkpoint, cfg)?;
-        let mut prefix = Requests { by_name: &by_name, core: &core, fp8: &fp8, tensors: Vec::new() };
+        let mut prefix = Requests { by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
         prefix.head(cfg, selected.fp8_head)?;
         prefix.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?;
         if embedding_bytes > 0 { prefix.tensors.push(("embedding.table".into(), embedding_bytes)); }
         let mut layers = Vec::with_capacity(cfg.layers);
         for layer in 0..cfg.layers {
-            let mut req = Requests { by_name: &by_name, core: &core, fp8: &fp8, tensors: Vec::new() };
+            let mut req = Requests { by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
             req.layer(cfg, &format!("{PREFIX}layers.{layer}"), cfg.attention[layer],
                 cfg.ple_layers.contains(&layer), selected.fp8_projections)?;
             layers.push(req.tensors);
         }
         let mtp = if mtp {
-            ensure!(cfg.mtp_layers == 1, "Qwen arena requires one MTP layer");
-            let mut req = Requests { by_name: &by_name, core: &core, fp8: &fp8, tensors: Vec::new() };
-            req.layer(cfg, "mtp.layers.0", Qwen4Attention::Full, false, selected.fp8_projections)?;
-            for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding", "fc_hidden", "fc_embedding"] {
-                req.one(format!("mtp.{name}.weight"), false)?;
-            }
-            req.hc("mtp.hyper_connection_mixer", false)?;
-            Some(WeightArenaLayout::new("qwen4/mtp/rank0", req.tensors)?)
+            let mut req = Requests { by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
+            Some(req.mtp(cfg, selected.fp8_projections)?)
         } else { None };
         Ok(Self { rank0_prefix: prefix.tensors, layers, mtp })
     }
@@ -340,7 +357,7 @@ pub fn coordinator_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, owners: &[
     let fp8 = fp8_core(checkpoint, cfg)?;
     let mut out = Vec::new();
     for rank in 0..ranks {
-        let mut requests = Requests { by_name: &by_name, core: &core, fp8: &fp8, tensors: Vec::new() };
+        let mut requests = Requests { by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
         if rank == 0 {
             requests.head(cfg, selected.fp8_head)?;
             requests.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?;
@@ -355,15 +372,41 @@ pub fn coordinator_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, owners: &[
         }
     }
     if mtp {
-        ensure!(cfg.mtp_layers == 1, "Qwen arena requires one MTP layer");
-        let mut requests = Requests { by_name: &by_name, core: &core, fp8: &fp8, tensors: Vec::new() };
-        requests.layer(cfg, "mtp.layers.0", Qwen4Attention::Full, false, selected.fp8_projections)?;
-        for name in ["pre_fc_norm_hidden", "pre_fc_norm_embedding", "fc_hidden", "fc_embedding"] {
-            requests.one(format!("mtp.{name}.weight"), false)?;
-        }
-        requests.hc("mtp.hyper_connection_mixer", false)?;
-        out.push((0, WeightArenaLayout::new("qwen4/mtp/rank0", requests.tensors)?));
+        let mut requests = Requests { by_name: &by_name, core: &core, fp8: &fp8, half: None, tensors: Vec::new() };
+        out.push((0, requests.mtp(cfg, selected.fp8_projections)?));
     }
+    Ok(out)
+}
+
+/// The head split's arenas (`ATTENTION_PLACEMENT=heads`): every layer on both GPUs, its split
+/// sites cut by [`head_split::cut`]; PLE, the head, the final mixer, a device embedding and the
+/// MTP arena on GPU 0 only.
+pub fn head_split_arenas(checkpoint: &Checkpoint, cfg: &Qwen4Config, layers: usize, mtp: bool, selected: resident::Qwen4Representation,
+    embedding_bytes: usize) -> Result<Vec<(usize, WeightArenaLayout)>> {
+    ensure!(layers > 0 && layers <= cfg.layers, "invalid Qwen head split backbone");
+    ensure!(!selected.fp8_projections, "the Qwen head split holds BF16 projections only");
+    let half = cfg.tp2_half()?;
+    let by_name: HashMap<&str, &CheckpointTensor> = checkpoint.tensors.iter().map(|t| (t.meta.name.as_str(), t)).collect();
+    let (core, fp8) = (BTreeMap::new(), BTreeMap::new());
+    let requests = |rank: Option<usize>| Requests { by_name: &by_name, core: &core, fp8: &fp8, half: rank.map(|rank| (cfg, rank)),
+        tensors: Vec::new() };
+    let mut out = Vec::new();
+    for rank in 0..head_split::RANKS {
+        let mut entry = requests(None);
+        if rank == 0 {
+            entry.head(cfg, selected.fp8_head)?;
+            entry.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?;
+            if embedding_bytes > 0 { entry.tensors.push(("embedding.table".into(), embedding_bytes)); }
+        }
+        let mut split = requests(Some(rank));
+        for layer in 0..layers {
+            split.layer(&half, &format!("{PREFIX}layers.{layer}"), cfg.attention[layer],
+                rank == 0 && cfg.ple_layers.contains(&layer), false)?;
+        }
+        entry.tensors.append(&mut split.tensors);
+        out.push((rank, WeightArenaLayout::new(format!("qwen4/target/rank{rank}"), entry.tensors)?));
+    }
+    if mtp { out.push((0, requests(None).mtp(cfg, false)?)); }
     Ok(out)
 }
 
@@ -564,6 +607,61 @@ mod tests {
                 }
             }
         }}
+        Ok(())
+    }
+
+    /// Both GPUs of the head split: half of each split site, everything else whole, entry tensors on GPU 0 only.
+    #[test]
+    fn head_split_arenas_hold_half_of_each_split_site() -> Result<()> {
+        let (dir, cfg, config) = (tempfile::tempdir()?, Qwen4Config::from_hf(&qwen4_config(4))?, qwen4_config(4));
+        let h = cfg.hidden;
+        let mut tensors = vec![t("lm_head.weight", "BF16", &[cfg.vocab_size, h])];
+        let hc = |p: &str, inject: bool| {
+            let mut out = vec![t(format!("{p}.hc_norm.weight"), "BF16", &[4 * h]), t(format!("{p}.input_mix_weight_down.weight"), "BF16", &[4, h]),
+                t(format!("{p}.input_mix_weight_up.weight"), "BF16", &[h, 4])];
+            if inject { out.push(t(format!("{p}.block_inject_weight.weight"), "BF16", &[4, h])); }
+            out
+        };
+        tensors.extend(hc(&format!("{PREFIX}hyper_connection_mixer"), false));
+        for layer in 0..4 {
+            let p = format!("{PREFIX}layers.{layer}");
+            tensors.extend(hc(&format!("{p}.attn_hyper_connection"), true));
+            tensors.extend(hc(&format!("{p}.mlp_hyper_connection"), true));
+            let shapes: Vec<(&str, Vec<usize>)> = if cfg.attention[layer] == Qwen4Attention::Gdn {
+                vec![("linear_attn.in_proj_qkv.weight", vec![10240, h]), ("linear_attn.in_proj_z.weight", vec![6144, h]),
+                    ("linear_attn.in_proj_b.weight", vec![48, h]), ("linear_attn.in_proj_a.weight", vec![48, h]),
+                    ("linear_attn.out_proj.weight", vec![h, 6144]), ("linear_attn.conv1d.weight", vec![10240, 1, 4]),
+                    ("linear_attn.A_log", vec![48]), ("linear_attn.dt_bias", vec![48]), ("linear_attn.norm.weight", vec![128])]
+            } else {
+                vec![("self_attn.q_proj.weight", vec![12288, h]), ("self_attn.k_proj.weight", vec![512, h]),
+                    ("self_attn.v_proj.weight", vec![512, h]), ("self_attn.indexer.index_qk_proj.weight", vec![640, h]),
+                    ("self_attn.o_proj.weight", vec![h, 6144]), ("self_attn.q_norm.weight", vec![256]), ("self_attn.k_norm.weight", vec![256]),
+                    ("self_attn.indexer.q_layernorm.weight", vec![128]), ("self_attn.indexer.k_layernorm.weight", vec![128])]
+            };
+            tensors.extend(shapes.into_iter().chain([("mlp.gate.weight", vec![512, h]), ("mlp.shared_expert.gate_proj.weight", vec![640, h]),
+                ("mlp.shared_expert.up_proj.weight", vec![640, h]), ("mlp.shared_expert_gate.weight", vec![1, h]),
+                ("mlp.shared_expert.down_proj.weight", vec![h, 640])]).map(|(n, shape)| t(format!("{p}.{n}"), "BF16", &shape)));
+        }
+        let no_ple = Qwen4Config { ple_layers: Vec::new(), ..cfg.clone() };
+        write_snapshot(dir.path(), &config, &tensors, None);
+        let checkpoint = Checkpoint::open(dir.path())?;
+        let whole = coordinator_arenas(&checkpoint, &no_ple, &[0; 4], 1, false, Default::default(), 4096)?.remove(0).1;
+        let split = head_split_arenas(&checkpoint, &no_ple, 4, false, Default::default(), 4096)?;
+        assert_eq!(split.iter().map(|(rank, l)| (*rank, l.id())).collect::<Vec<_>>(),
+            [(0, "qwen4/target/rank0"), (1, "qwen4/target/rank1")]);
+        for (name, view) in whole.views() {
+            let parts: Vec<_> = split.iter().filter_map(|(_, layout)| layout.view(name)).map(|v| v.bytes()).collect();
+            let expected = if !name.contains(".layers.") { vec![view.bytes()] }
+                else if name.contains("index_qk_proj") { vec![7296 * h * 2; 2] }
+                else if name.contains("shared_expert_gate") { vec![head_split::SHARED_GATE_UP_ROWS * h * 2; 2] }
+                else if name.ends_with("A_log") || name.ends_with("dt_bias") { vec![256; 2] } // the native minimum
+                else if ["in_proj_qkv", "conv1d", "out_proj", "o_proj", "shared_expert.down_proj"].iter().any(|n| name.contains(n)) {
+                    vec![view.bytes() / 2; 2]
+                } else { vec![view.bytes(); 2] };
+            assert_eq!(parts, expected, "{name}");
+        }
+        assert!(head_split_arenas(&checkpoint, &no_ple, 4, false, resident::Qwen4Representation { fp8_projections: true,
+            fp8_head: false }, 0).unwrap_err().to_string().contains("BF16 projections only"));
         Ok(())
     }
 

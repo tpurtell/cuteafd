@@ -107,6 +107,20 @@ const DUAL_WORKING_SET: [cuteafd_loader_placement::placement::graph_reserve::Wor
     },
 ];
 
+/// The head split's working set, calculated until its own census: 98 graphs per GPU and row shape
+/// against the layer split's 25 and 24, each shape's bytes scaled by that count.
+pub fn qwen_heads_working_set(rank: usize) -> Option<cuteafd_loader_placement::placement::graph_reserve::WorkingSet> {
+    let (measured, graphs) = (*DUAL_WORKING_SET.get(rank)?, [25, 24][rank]);
+    let scale = |bytes: u64| (bytes * 98).div_ceil(graphs);
+    Some(cuteafd_loader_placement::placement::graph_reserve::WorkingSet { w1: scale(measured.w1),
+        step_growth: scale(measured.step_growth), capture_growth: 4 << 20 })
+}
+
+pub fn qwen_heads_resolve_reserve(rank: usize) -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved, String> {
+    let calculated = qwen_heads_working_set(rank).ok_or_else(|| format!("Qwen head split graph reserve has no rank {rank}"))?;
+    cuteafd_loader_placement::placement::graph_reserve::current_working_set(rank, calculated).map_err(|error| error.to_string())
+}
+
 /// Measured exact-row C1 working-set census inputs of `rank` on `key`.
 pub fn qwen_working_set(key: QwenGraphShapeKey, rank: usize)
     -> Option<cuteafd_loader_placement::placement::graph_reserve::WorkingSet> {
@@ -901,7 +915,7 @@ impl QwenWorkspaceRequests {
 #[allow(clippy::too_many_arguments)]
 pub fn qwen_workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, t: u64, decode: bool, logit_rows: u64,
     pages: u64, mapped_ple_row_bytes: Option<u64>, scratch: u64, topk_scratch: u64) -> QwenWorkspaceRequests {
-    workspace_requests(cfg, t, t, decode, logit_rows, pages, mapped_ple_row_bytes, scratch, topk_scratch)
+    workspace_requests(cfg, t, t, decode, logit_rows, pages, mapped_ple_row_bytes, scratch, topk_scratch, false)
 }
 
 /// The slot-owned planes of one step workspace at `rows`: the two hyper-connection streams,
@@ -931,13 +945,16 @@ impl QwenSlotPlanes {
     }
 }
 
-/// `qwen_workspace_requests` with its slot-owned planes sized at `slot_rows`.
+/// `qwen_workspace_requests` with its slot-owned planes sized at `slot_rows`. `heads`: the workspace also
+/// holds this GPU's FP32 attention partial and its MoE payload, and `shared` is an FP32 partial.
 #[allow(clippy::too_many_arguments)]
 fn workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, t: u64, slot_rows: u64, decode: bool,
-    logit_rows: u64, pages: u64, mapped_ple_row_bytes: Option<u64>, scratch: u64, topk_scratch: u64)
+    logit_rows: u64, pages: u64, mapped_ple_row_bytes: Option<u64>, scratch: u64, topk_scratch: u64, heads_split: bool)
     -> QwenWorkspaceRequests {
+    use crate::families::qwen4::head_split::{ATTENTION_LINK_BYTES, MOE_LINK_BYTES};
     let a = |bytes: u64| bytes.max(256);
-    let slot = QwenSlotPlanes::new(cfg, slot_rows, mapped_ple_row_bytes);
+    let mut slot = QwenSlotPlanes::new(cfg, slot_rows, mapped_ple_row_bytes);
+    if heads_split { slot.shared = a(slot_rows * cfg.hidden as u64 * 4); }
     let h = cfg.hidden as u64;
     let table_rows = if decode { t } else { 1 };
     let pool_pages = pages / QWEN_UNIT_PAGES as u64;
@@ -959,6 +976,7 @@ fn workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, t: u64, slot_ro
     if let Some(ring) = slot.ple_ring {
         activation.extend([a(t * ple_rows * 8), ring]);
     }
+    if heads_split { activation.extend([ATTENTION_LINK_BYTES, MOE_LINK_BYTES].map(|width| a(slot_rows * h * width))); }
     QwenWorkspaceRequests {
         activation,
         router_sampler: vec![a(logit_rows * cfg.vocab_size as u64 * 4), a(t * cfg.experts as u64 * 4),
@@ -999,12 +1017,18 @@ pub fn qwen_unit_workspace_bytes(cfg: &crate::families::qwen4::Qwen4Config, shap
 #[allow(clippy::too_many_arguments)]
 pub fn qwen_step_workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, rows: u64, waves: u64,
     decode: bool, terminal_rows: u64, mapped: Option<u64>, scratch: u64, topk: u64) -> QwenWorkspaceRequests {
+    step_workspace_requests(cfg, rows, waves, decode, terminal_rows, mapped, scratch, topk, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, rows: u64, waves: u64, decode: bool, terminal_rows: u64,
+    mapped: Option<u64>, scratch: u64, topk: u64, heads_split: bool) -> QwenWorkspaceRequests {
     let h = cfg.hidden as u64;
     let slot_rows = if !decode && (waves > 1 || terminal_rows > 0) {
         cuteafd_loader_placement::serving_capacity::PrefillShape { unit_rows: rows, waves }.slot_rows()
     } else { rows };
     let mut requests = workspace_requests(cfg, rows, slot_rows, decode, if decode { rows } else { 1 }, 0, mapped,
-        scratch, topk);
+        scratch, topk, heads_split);
     if terminal_rows > 0 {
         requests.activation.push(terminal_rows * 4 * h * 2);
     }
@@ -1020,20 +1044,32 @@ pub fn qwen_step_scratch(manifest: &serde_json::Value, decode: bool, ple_fp8: bo
 
 pub fn qwen_step_scratch_rows(manifest: &serde_json::Value, decode: bool, decode_rows: usize, ple_fp8: bool,
     kv_format: cuteafd_core::GqaRowServingLayout) -> (u64, u64) {
-    qwen_step_scratch_for_ple(manifest, decode, decode_rows, Some(ple_fp8), kv_format)
+    qwen_step_scratch_for_ple(manifest, decode, decode_rows, Some(ple_fp8), kv_format, StepPrograms::Whole)
+}
+
+/// Which attention, GDN and shared-expert programs one step workspace's scratch serves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepPrograms {
+    Whole,
+    Half,
+    /// GPU 0's halves and the whole MTP layer.
+    HalfAndMtp,
 }
 
 fn qwen_step_scratch_for_ple(manifest: &serde_json::Value, decode: bool, decode_rows: usize, ple_fp8: Option<bool>,
-    kv_format: cuteafd_core::GqaRowServingLayout) -> (u64, u64) {
+    kv_format: cuteafd_core::GqaRowServingLayout, programs: StepPrograms) -> (u64, u64) {
     let cap = if !decode { "m4096" } else if decode_rows <= QWEN_DECODE_ROWS { "m64" } else { "m128" };
     let suffix = kv_format.program_suffix();
     let scratch = |name: &str| manifest["programs"].as_array().into_iter().flatten()
         .find(|p| p["name"] == name).and_then(|p| p["scratch_bytes_at_capacity"]["scratch"].as_u64()).unwrap_or(0);
-    let mut names = vec!["qwen4_hc_pre".to_string(), "qwen4_hc_post_pre".into(), "qwen4_head".into(), "qwen4_shared".into(),
-        "qwen4_mtp_feedback".into(),
-        format!("qwen4_gdn_{cap}"), format!("qwen4_attn_projection_{cap}"), format!("qwen4_gdn_w8_{cap}"),
-        format!("qwen4_attn_projection_w8_{cap}"), format!("qwen4_attn_o_w8_{cap}"), format!("qwen4_sparse_gqa{suffix}_{cap}"),
-        format!("qwen4_attn_o_{cap}")];
+    let mut names: Vec<String> = ["qwen4_hc_pre", "qwen4_hc_post_pre", "qwen4_head", "qwen4_mtp_feedback"].map(Into::into).to_vec();
+    if programs != StepPrograms::Half {
+        names.extend(["qwen4_shared".into(), format!("qwen4_gdn_{cap}"), format!("qwen4_attn_projection_{cap}"),
+            format!("qwen4_gdn_w8_{cap}"), format!("qwen4_attn_projection_w8_{cap}"), format!("qwen4_attn_o_w8_{cap}"),
+            format!("qwen4_sparse_gqa{suffix}_{cap}"), format!("qwen4_attn_o_{cap}")]);
+    }
+    if programs != StepPrograms::Whole { names.extend(crate::families::qwen4::head_split::programs(kv_format)
+        .into_iter().filter(|name| !name.ends_with(if decode { "_m4096" } else { "_m64" }))); }
     if let Some(fp8) = ple_fp8 {
         names.push(crate::families::qwen4::flash_ple_program(fp8, decode).into());
     }
@@ -1090,7 +1126,7 @@ pub fn qwen_admission_step_requests(inputs: &QwenAdmissionInputs<'_>) -> Vec<(&'
     let mapped = inputs.ple.map(|p| p.0);
     let ple_fp8 = inputs.ple.is_some_and(|p| p.1);
     let scratch = |decode: bool, ple: Option<bool>| inputs.manifest
-        .map_or((0, 0), |m| qwen_step_scratch_for_ple(m, decode, decode_rows, ple, inputs.kv_format));
+        .map_or((0, 0), |m| qwen_step_scratch_for_ple(m, decode, decode_rows, ple, inputs.kv_format, StepPrograms::Whole));
     let step = |rows: u64, waves: u64, decode: bool, terminal: u64, mapped: Option<u64>, ple_fp8: bool| {
         let (scratch, topk) = scratch(decode, mapped.map(|_| ple_fp8));
         qwen_step_workspace_requests(inputs.cfg, rows, waves, decode, terminal, mapped, scratch, topk)
@@ -1109,6 +1145,33 @@ pub fn qwen_admission_step_requests(inputs: &QwenAdmissionInputs<'_>) -> Vec<(&'
         None => steps.push(("prefill step", step(inputs.prefill_rows.max(1), 1, false, 0, mapped, ple_fp8))),
     }
     steps
+}
+
+/// [`qwen_admission_step_requests`] of one GPU of the head split; `inputs` carry that GPU's MTP, PLE and
+/// manifest and the whole model's geometry. The MTP layer keeps its whole width, so a workspace it shares
+/// with the target (decode, and prefill without units) has whole attention planes.
+pub fn qwen_heads_step_requests(inputs: &QwenAdmissionInputs<'_>) -> anyhow::Result<Vec<(&'static str, QwenWorkspaceRequests)>> {
+    let (whole, half) = (inputs.cfg, inputs.cfg.tp2_half()?);
+    let decode_rows = inputs.decode_capacity();
+    let scratch = |decode: bool, ple: Option<bool>, programs| inputs.manifest
+        .map_or((0, 0), |m| qwen_step_scratch_for_ple(m, decode, decode_rows, ple, inputs.kv_format, programs));
+    let target = |rows: u64, waves: u64, decode: bool, terminal: u64, with_mtp: bool| {
+        let (cfg, programs) = if with_mtp { (whole, StepPrograms::HalfAndMtp) } else { (&half, StepPrograms::Half) };
+        let (bytes, topk) = scratch(decode, inputs.ple.map(|p| p.1), programs);
+        step_workspace_requests(cfg, rows, waves, decode, terminal, inputs.ple.map(|p| p.0), bytes, topk, true)
+    };
+    let mut steps = vec![("decode step", target(decode_rows as u64, 1, true, 0, inputs.mtp))];
+    match inputs.prefill_shape {
+        Some(shape) => {
+            steps.push(("prefill step", target(shape.unit_rows, shape.waves, false, if inputs.mtp { inputs.prefill_rows } else { 0 }, false)));
+            if inputs.mtp {
+                let (bytes, topk) = scratch(false, None, StepPrograms::Whole);
+                steps.push(("prefill MTP step", qwen_step_workspace_requests(whole, shape.unit_rows, 1, false, 0, None, bytes, topk)));
+            }
+        }
+        None => steps.push(("prefill step", target(inputs.prefill_rows.max(1), 1, false, 0, inputs.mtp))),
+    }
+    Ok(steps)
 }
 
 pub fn qwen_admission(inputs: &QwenAdmissionInputs<'_>) -> Result<QwenAdmission, cuteafd_loader_placement::serving_capacity::CacheGeometryError> {

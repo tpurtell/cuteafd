@@ -50,6 +50,20 @@ impl PeerStorageLayout {
     }
 }
 
+/// Shared packed-route ABI used by the actual pair allocation and its planner.
+#[derive(Debug, Clone, Copy)]
+pub struct PackedRoutes { pub section: usize, pub weights: usize, pub bytes: usize }
+impl PackedRoutes {
+    pub fn new(rows: usize, topk: usize) -> Self {
+        let section = rows * topk * 4;
+        let weights = section.next_multiple_of(16);
+        Self { section, weights, bytes: (weights + section).next_multiple_of(16) }
+    }
+    pub fn with_input_bytes(rows: usize, topk: usize, input_row_bytes: usize) -> usize {
+        Self::new(rows, topk).bytes + rows * input_row_bytes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

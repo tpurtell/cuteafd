@@ -58,7 +58,7 @@ impl Bf16Add<'_> {
     }
 }
 
-type F32AddFn = unsafe extern "C" fn(*const f32, *const f32, *mut f32, usize, *mut c_void) -> i32;
+pub type F32AddFn = unsafe extern "C" fn(*const f32, *const f32, *mut f32, usize, *mut c_void) -> i32;
 type F32AddLiveFn = unsafe extern "C" fn(*const f32, *const f32, *mut f32, u32, u32, *const u32, *mut c_void) -> i32;
 pub struct F32Add<'a> { _library: &'a NativeLibrary, launch: F32AddFn, launch_live: Option<F32AddLiveFn> }
 impl NativeLibrary {
@@ -67,6 +67,15 @@ impl NativeLibrary {
         Ok(F32Add { _library: self,
             launch: unsafe { *self.lib.get(b"cuteafd_cuda_residual_add_f32_async")? },
             launch_live: unsafe { self.lib.get::<F32AddLiveFn>(b"cuteafd_cuda_residual_add_f32_live_async").ok().map(|s| *s) } })
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+impl<'a> F32Add<'a> {
+    /// A host function in place of the CUDA kernel, for CPU tests.
+    /// # Safety
+    /// `launch` must be sound for every call [`F32Add::launch`]'s own contract allows.
+    pub unsafe fn from_host_kernel_for_tests(library: &'a NativeLibrary, launch: F32AddFn) -> Self {
+        Self { _library: library, launch, launch_live: None }
     }
 }
 impl F32Add<'_> {

@@ -3098,7 +3098,7 @@ split_opt_in=""
 case "$family:$model_type" in
   deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|ergo:*|nemochonk:*) ;;
   ling3:*) split_opt_in="TP2 is not yet hardware-qualified (#768); pass RTX_GPUS=2 to opt in" ;;
-  qwen4:*|qwen4_moe:*|qwen3_5:*) ;; # Shared admission selects contiguous whole-layer owners.
+  qwen4:*|qwen4_moe:*|qwen3_5:*) ;; # Shared admission selects contiguous whole-layer owners, or Flash Next's halves.
   mimo_v2:*) split_hint="add MiMo head-split attention/projection kernels for $model_type" ;;
   *) split_hint="add coordinator head-split kernels for $model_type" ;;
 esac
@@ -3119,8 +3119,10 @@ if [[ -n "$second" && "$split" != off ]]; then
     if [[ "$family" == qwen3_5 ]]; then
       attention_placement=layers
     fi
-    if [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
-      [[ "$attention_placement" != heads ]] || release_die "Qwen dual owns whole layers; head-split attention is not implemented"
+    if [[ "$family" == qwen4 && "$attention_placement" == heads ]]; then
+      # Opt-in head split (qwen4_moe + heads is refused by release_check_attention_placement before here).
+      echo "note: Qwen 3.8 Flash Next ATTENTION_PLACEMENT=heads splits every layer across both GPUs (measured faster than whole layers, #863); auto keeps whole layers" >&2
+    elif [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
       attention_placement=layers
     fi
     if [[ "$family" == ling3 ]]; then

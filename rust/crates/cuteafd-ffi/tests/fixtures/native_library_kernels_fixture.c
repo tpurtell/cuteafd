@@ -45,7 +45,7 @@ struct fixture_launch_record {
     uint32_t index;
     uint32_t nptrs;
     uint32_t nscalars;
-    uint32_t _pad;
+    int32_t device;
     uint64_t ptrs[FIXTURE_LAUNCH_MAX_PTRS];
     uint64_t scalars[FIXTURE_LAUNCH_MAX_SCALARS];
 };
@@ -57,6 +57,10 @@ void fixture_record_program_launches(void) {
     record_program_launches = 1;
     recorded_launch_count = 0;
 }
+
+/* From here on every recorded launch is also the event 'k', in order with the peer operations. */
+static int trace_program_launches;
+void fixture_trace_program_launches(void) { trace_program_launches = 1; }
 
 uint32_t fixture_program_launch_count(void) { return recorded_launch_count; }
 
@@ -153,19 +157,21 @@ int32_t cuteafd_kernels_program_load(uint32_t index) {
 int32_t cuteafd_kernels_program_launch(uint32_t index, void *const *ptrs,
                                        const uint64_t *scalars, void *stream) {
     (void)stream;
-    if (index < draft_program_count && program_fills[index].floats) {
+    uint32_t fill = index < draft_program_count ? program_fills[index].floats : 0;
+    if (fill) {
         if (!ptrs || !ptrs[program_fills[index].pointer]) return 1;
         float *out = ptrs[program_fills[index].pointer];
-        for (uint32_t i = 0; i < program_fills[index].floats; ++i) out[i] = 1.0f;
-        return 0;
+        for (uint32_t i = 0; i < fill; ++i) out[i] = 1.0f;
+        if (!record_program_launches) return 0;
     }
     if (index >= draft_program_count || !ptrs || !ptrs[0] || !scalars) return 1;
-    if (!accept_program_launches && (!scalars[0] || !program_replies[index].ready
+    if (!fill && !accept_program_launches && (!scalars[0] || !program_replies[index].ready
             || *(uint32_t *)ptrs[0] != program_replies[index].ready)) return 1;
     if (record_program_launches && recorded_launch_count < FIXTURE_LAUNCH_CAPACITY) {
         struct fixture_launch_record *rec = &recorded_launches[recorded_launch_count++];
         memset(rec, 0, sizeof(*rec));
         rec->index = index;
+        if (host_get_device) (void)host_get_device(&rec->device);
         uint32_t np = draft_programs[index].pointers;
         if (np > FIXTURE_LAUNCH_MAX_PTRS) np = FIXTURE_LAUNCH_MAX_PTRS;
         uint32_t ns = draft_programs[index].scalars;
@@ -174,6 +180,7 @@ int32_t cuteafd_kernels_program_launch(uint32_t index, void *const *ptrs,
         rec->nscalars = ns;
         for (uint32_t i = 0; i < np; ++i) rec->ptrs[i] = (uint64_t)(uintptr_t)ptrs[i];
         for (uint32_t i = 0; i < ns; ++i) rec->scalars[i] = scalars[i];
+        if (trace_program_launches && host_emit_event) host_emit_event('k');
     }
     if (host_emit_event && program_replies[index].event) host_emit_event(program_replies[index].event);
     return 0;

@@ -21,18 +21,20 @@ pub struct QwenExperts {
 
 impl QwenExperts {
     pub fn read(catalog: &cuteafd_loader_placement::OfficialV41Catalog, native_lib: &std::path::Path,
-        layers: usize, gpus: usize, rows: u64) -> anyhow::Result<Self> {
-        Self::read_with_packages(catalog, native_lib, layers, gpus, rows, true)
+        layers: usize, gpus: usize, attention: AttentionPlacement, rows: u64) -> anyhow::Result<Self> {
+        Self::read_with_packages(catalog, native_lib, layers, gpus, attention, rows, true)
     }
 
     /// Header-only inventories remain useful before exports exist. They do not
-    /// claim to have priced an executable backend; runtime always uses `read`.
-    pub fn headers(catalog: &cuteafd_loader_placement::OfficialV41Catalog, layers: usize, gpus: usize) -> anyhow::Result<Self> {
-        Self::read_with_packages(catalog, std::path::Path::new("/uninstalled/lib.so"), layers, gpus, 64, false)
+    /// claim to have priced an executable backend, only the exchange between two
+    /// GPUs; runtime always uses `read`.
+    pub fn headers(catalog: &cuteafd_loader_placement::OfficialV41Catalog, layers: usize, gpus: usize,
+        attention: AttentionPlacement, rows: u64) -> anyhow::Result<Self> {
+        Self::read_with_packages(catalog, std::path::Path::new("/uninstalled/lib.so"), layers, gpus, attention, rows, false)
     }
 
     fn read_with_packages(catalog: &cuteafd_loader_placement::OfficialV41Catalog, native_lib: &std::path::Path,
-        layers: usize, gpus: usize, rows: u64, installed: bool) -> anyhow::Result<Self> {
+        layers: usize, gpus: usize, attention: AttentionPlacement, rows: u64, installed: bool) -> anyhow::Result<Self> {
         use anyhow::{ensure, Context};
         use cuteafd_loader_placement::formats::fp8_experts::Slicing;
         use cuteafd_loader_placement::{serving_capacity::expert_weight_arena_id, serving_capacity::fp8_expert_regions};
@@ -54,6 +56,8 @@ impl QwenExperts {
         let mut regions = Vec::new();
         for rank in 0..gpus {
             let location = Location::coordinator(rank as u8);
+            // The checkpoint half this GPU holds; a single GPU holds the whole experts.
+            let half = if gpus == 2 { expert_half(attention, rank) } else { 0 };
             let prefix = format!("qwen.experts.rank{rank}");
             let mut allocations = Vec::new();
             let layer_regions = if let Some(exl3) = catalog.exl3() {
@@ -62,13 +66,13 @@ impl QwenExperts {
                         .capacities(usize::try_from(rows)?)?
                 } else { Vec::new() };
                 let manifests = capacities.iter().map(|capacity| -> anyhow::Result<serde_json::Value> {
-                    let path = packages[rank].join(format!("m{capacity}/v41_exl3.json"));
+                    let path = packages[half].join(format!("m{capacity}/v41_exl3.json"));
                     let raw = match std::fs::read(&path) {
                         Ok(bytes) => bytes,
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound
                             && exl3.codebook() == cuteafd_loader_io::Exl3Codebook::Mul1 =>
                         {
-                            let layout = packages[rank].file_name().and_then(|s| s.to_str()).unwrap_or("rtx");
+                            let layout = packages[half].file_name().and_then(|s| s.to_str()).unwrap_or("rtx");
                             anyhow::bail!(
                                 "{}",
                                 exl3.codebook().missing_package_detail(
@@ -83,7 +87,7 @@ impl QwenExperts {
                     };
                     let manifest: serde_json::Value = serde_json::from_slice(&raw)?;
                     exl3.codebook().check_aot_manifest(&manifest)?;
-                    let width = exl3.residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(0), gpus, rank)?.intermediate;
+                    let width = exl3.residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(0), gpus, half)?.intermediate;
                     ensure!(manifest["hidden"].as_u64() == Some(shape.hidden as u64)
                         && manifest["intermediate"].as_u64() == Some(width as u64)
                         && manifest["experts"].as_u64() == Some(shape.experts as u64)
@@ -101,16 +105,16 @@ impl QwenExperts {
                 }
                 (0..layers).map(|layer| {
                     let name = if gpus == 1 { format!("BackboneFull {{ layer: {layer} }}.0") }
-                        else { format!("BackboneTp2 {{ layer: {layer}, rank: {rank} }}.0") };
-                    Ok(vec![(name, exl3.residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), gpus, rank)?
+                        else { format!("BackboneTp2 {{ layer: {layer}, rank: {half} }}.0") };
+                    Ok(vec![(name, exl3.residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), gpus, half)?
                         .device_arena_layout()?.1)])
                 }).collect::<anyhow::Result<Vec<_>>>()?
             } else {
                 let tensors = catalog.fp8().context("Qwen native experts unavailable")?.for_coordinator();
                 if installed {
                 let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(
-                    packages[rank].parent().context("Qwen package parent")?.join("manifest.json"))?)?;
-                let layout = packages[rank].file_name().and_then(|name| name.to_str()).context("Qwen package layout")?;
+                    packages[half].parent().context("Qwen package parent")?.join("manifest.json"))?)?;
+                let layout = packages[half].file_name().and_then(|name| name.to_str()).context("Qwen package layout")?;
                 let scratch = cuteafd_loader_placement::placement::inventory::fp8moe_scratch_bytes(&manifest, layout, rows)?
                     .context("Qwen native expert capacity unavailable")?.max(256);
                 for (name, bytes) in [("scratch", scratch), ("output", rows * shape.hidden as u64 * 2)] {
@@ -122,15 +126,23 @@ impl QwenExperts {
                 // of the selected prefix. Resolve it once, before expanding
                 // the distinct candidate arena layouts and their canonical IDs.
                 let slicing = if gpus == 1 { Slicing::Padded } else { Slicing::Blocks(128) };
-                (0..layers).map(|layer| fp8_expert_regions(&tensors, &[layer], gpus, rank, slicing))
+                (0..layers).map(|layer| fp8_expert_regions(&tensors, &[layer], gpus, half, slicing))
                     .collect::<anyhow::Result<Vec<_>>>()?
             };
             regions.push(layer_regions);
             workspace.extend(allocations);
         }
         if gpus == 2 {
-            let demands = cuteafd_loader_placement::serving_capacity::OwnerTp2Rows::new(shape.hidden as u64,
-                shape.topk as u64, rows, catalog.exl3().is_some())?.demands()?;
+            // With the head split both GPUs run the router, so only their routes cross; the partials' links are step owners.
+            let demands = if attention == AttentionPlacement::Heads {
+                let requests = crate::families::qwen4::head_split::route_requests(shape.topk, usize::try_from(rows)?);
+                let [live, checked, control, abort] = requests[..] else { unreachable!("one lane's route link") };
+                (0..2).flat_map(|gpu| [("expert receive", live + checked), ("expert peer control", control), ("expert abort word", abort)]
+                    .map(|(group, bytes)| Demand::new(gpu, Category::Transport, group, bytes, Basis::Formula))).collect()
+            } else {
+                cuteafd_loader_placement::serving_capacity::OwnerTp2Rows::new(shape.hidden as u64,
+                    shape.topk as u64, rows, catalog.exl3().is_some())?.demands()?
+            };
             let demands = demands.into_iter().chain(super::dual_peer_diagnostics(
                 cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics()));
             // The receive demand represents two independent driver requests.
@@ -299,7 +311,7 @@ mod tests {
         let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), crate::FAMILIES)?;
         let tensors = catalog.fp8().unwrap().for_coordinator();
         for gpus in 1..=2 {
-            let experts = QwenExperts::headers(&catalog, layers, gpus)?;
+            let experts = QwenExperts::headers(&catalog, layers, gpus, AttentionPlacement::Layers, 64)?;
             assert_eq!(experts.candidates.len(), layers + 1);
             assert!(experts.candidates[0].arenas.is_empty());
             for count in 1..=layers {

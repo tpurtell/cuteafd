@@ -55,7 +55,7 @@ mod expert_weight_arena_id_tests {
 
 pub mod peer_storage;
 pub use peer_storage::{
-    drop_peer_push_fault_armed, peer_graph_host_hooks, peer_wait_diagnostics, PeerStorageLayout,
+    drop_peer_push_fault_armed, peer_graph_host_hooks, peer_wait_diagnostics, PackedRoutes, PeerStorageLayout,
     DROP_PEER_PUSH_FAULT, PEER_WAIT_DIAGNOSTIC,
 };
 pub use spark_intake::{prefill_return_bytes, prefill_return_bytes_with_format,

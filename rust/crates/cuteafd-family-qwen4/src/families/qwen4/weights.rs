@@ -36,6 +36,24 @@ pub struct Qwen4Layer<'a> {
     /// ([`COMPACT_PROJECTIONS`]): all trellis (k8/k6-compact) or all block FP8 (fp8-compact);
     /// empty for a fused BF16 (or Flash Next FP8) layer.
     core: BTreeMap<&'static str, SplitWeights<'a>>,
+    /// One GPU's half of the head split: it runs the `qwen42_*` programs, whose attention and shared-expert
+    /// outputs are FP32 partials.
+    pub(super) half: bool,
+}
+
+#[cfg(test)]
+impl<'a> Qwen4Layer<'a> {
+    /// A whole layer or one GPU's half, with room for every operand's planes on `device` and no values.
+    pub(super) fn stand_in(device: Device<'a>, attention: Qwen4Attention, half: bool) -> Result<Self> {
+        let sites: &[&str] = match attention {
+            Qwen4Attention::Gdn => &["w_in", "conv_w", "a_log", "dt_bias", "norm_w", "w_out"],
+            Qwen4Attention::Full => &["w_in", "q_norm", "k_norm", "iq_norm", "ik_norm", "w_o"],
+        };
+        let operands = ["attn.norm", "attn.w_di", "attn.w_up", "mlp.norm", "mlp.w_di", "mlp.w_up", "gate", "shared.w_gate_up", "shared.w_down",
+            "ple.scale", "ple.w_kv", "ple.norm_key", "ple.norm_query", "ple.norm_conv", "ple.conv_w"]
+            .iter().chain(sites).map(|&name| Ok((name, Allocation::new(device, 72 << 20, crate::shared::memory::TEST)?))).collect::<Result<_>>()?;
+        Ok(Self { attention, operands, core: BTreeMap::new(), half })
+    }
 }
 
 /// One whole keep-list projection of a split layer.
@@ -232,7 +250,10 @@ impl Qwen4Head<'_> {
 }
 
 pub struct Qwen4Weights<'a> {
+    /// Every layer once, or with the head split GPU 0's half of each.
     pub layers: Vec<Qwen4Layer<'a>>,
+    /// GPU 1's half of every layer with the head split, otherwise empty.
+    pub peer_layers: Vec<Qwen4Layer<'a>>,
     /// The final hyper-connection mixer: norm, w_down, w_up.
     pub mixer: [Allocation<'a>; 3],
     pub head: Qwen4Head<'a>,
@@ -242,7 +263,7 @@ pub struct Qwen4Weights<'a> {
 
 impl Qwen4Weights<'_> {
     pub fn bytes(&self) -> usize {
-        self.layers.iter().map(Qwen4Layer::bytes).sum::<usize>()
+        self.layers.iter().chain(&self.peer_layers).map(Qwen4Layer::bytes).sum::<usize>()
             + self.mtp.as_ref().map_or(0, MtpWeights::bytes)
             + self.mixer.iter().map(|a| a.buffer.bytes).sum::<usize>() + self.head.bytes()
     }
@@ -252,8 +273,12 @@ impl Qwen4Weights<'_> {
     /// selectable weights as loaded (projections, head).
     pub fn check_single_residency(&self, fp8_projections: bool, fp8_head: bool) -> Result<(usize, usize)> {
         let mut projections = 0;
-        for (index, layer) in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).enumerate() {
-            let which = if index < self.layers.len() { format!("layer {index}") } else { "the MTP layer".into() };
+        for (index, layer) in self.layers.iter().chain(&self.peer_layers).chain(self.mtp.as_ref().map(|m| &m.layer)).enumerate() {
+            let which = match index.checked_sub(self.layers.len()) {
+                None => format!("layer {index}"),
+                Some(peer) if peer < self.peer_layers.len() => format!("GPU 1's half of layer {peer}"),
+                Some(_) => "the MTP layer".into(),
+            };
             projections += layer.check_single_residency(fp8_projections).context(which)?;
         }
         ensure!(!self.head.split(), "a split view's LM head is trellis or block FP8");
@@ -321,6 +346,8 @@ pub struct Qwen4Loader<'a> {
     /// recorded for a push group (every transform runs on the GPU either way).
     pub dense: std::rc::Rc<crate::shared::experts::rtx::dense::DenseLoad<'a>>,
     pub(super) arenas: Option<std::rc::Rc<arena::Arenas<'a>>>,
+    /// Load only this GPU's half of each layer's split sites (`ATTENTION_PLACEMENT=heads`).
+    pub(super) half: Option<(std::rc::Rc<Qwen4Config>, usize)>,
 }
 
 impl<'a> Qwen4Loader<'a> {
@@ -343,6 +370,25 @@ impl<'a> Qwen4Loader<'a> {
         let row_bytes = usize::try_from(tensor.meta.byte_length)? / total;
         Ok(crate::shared::experts::rtx::dense::Rect { name: name.into(), path: self.checkpoint.snapshot.join(&tensor.shard),
             base: tensor.meta.byte_offset, row_bytes, rows: rows.unwrap_or(0..total), cols: 0..row_bytes })
+    }
+
+    /// The whole tensor, or this GPU's half of a split site, as landing rectangles in storage order.
+    fn parts(&self, name: &str) -> Result<Vec<crate::shared::experts::rtx::dense::Rect>> {
+        let whole = self.rect(name, None)?;
+        let Some((cfg, rank)) = &self.half else { return Ok(vec![whole]) };
+        let shape = &self.tensor(name)?.meta.shape;
+        let cut = cuteafd_loader_qwen4::families::qwen4::head_split::cut(cfg, name, shape, *rank)?;
+        let elements: usize = shape.iter().product();
+        let width = whole.bytes() / elements;
+        Ok(cut.rows.into_iter().map(|rows| crate::shared::experts::rtx::dense::Rect { rows,
+            cols: cut.cols.start * width..cut.cols.end * width, ..whole.clone() }).collect())
+    }
+
+    /// `rects` one after the other from byte `at`, and the byte after them.
+    fn packed(rects: Vec<crate::shared::experts::rtx::dense::Rect>, mut at: usize)
+        -> (Vec<(crate::shared::experts::rtx::dense::Rect, usize)>, usize) {
+        let lands = rects.into_iter().map(|rect| { let start = at; at += rect.bytes(); (rect, start) }).collect();
+        (lands, at)
     }
 
     /// An allocation of `size` bytes (zeroed with `zero`) whose `lands` fill
@@ -376,42 +422,46 @@ impl<'a> Qwen4Loader<'a> {
     fn row_lands(&self, names: &[String], pad_rows: usize)
         -> Result<(Vec<(crate::shared::experts::rtx::dense::Rect, usize)>, usize)> {
         let mut lands = Vec::new();
-        let (mut at, mut cols) = (0usize, None);
+        let (mut at, mut cols, mut row_bytes) = (0usize, None, 0);
         for name in names {
             let tensor = self.tensor(name)?;
             let shape = &tensor.meta.shape;
             ensure!(tensor.meta.dtype == DType::Bf16 && shape.len() == 2 && shape[0] > 0
                 && cols.is_none_or(|c| c == shape[1]), "Qwen packed rows require BF16 matrices sharing columns ({name})");
             cols = Some(shape[1]);
-            let rect = self.rect(name, None)?;
-            let bytes = rect.bytes();
-            lands.push((rect, at));
-            at += bytes;
+            let (parts, end) = Self::packed(self.parts(name)?, at);
+            row_bytes = parts[0].0.width();
+            lands.extend(parts);
+            at = end;
         }
-        let cols = cols.context("empty Qwen row concatenation")?;
-        Ok((lands, at + pad_rows * cols * 2))
+        ensure!(cols.is_some(), "empty Qwen row concatenation");
+        Ok((lands, at + pad_rows * row_bytes))
     }
 
     fn one(&self, name: &str) -> Result<Allocation<'a>> {
         let _memory_format = cuteafd_ffi::memory_ledger::format("bf16");
         let tensor = self.tensor(name)?;
         ensure!(tensor.meta.dtype == DType::Bf16, "{name}: expected BF16, found {:?}", tensor.meta.dtype);
-        let rect = self.rect(name, None)?;
-        let bytes = rect.bytes();
-        self.landed(name, vec![(rect, 0)], bytes, resident::native_operand_bytes(bytes), false)
+        self.unchanged(name)
+    }
+
+    /// The checkpoint bytes of `name` as stored.
+    fn unchanged(&self, name: &str) -> Result<Allocation<'a>> {
+        let (lands, bytes) = Self::packed(self.parts(name)?, 0);
+        self.landed(name, lands, bytes, resident::native_operand_bytes(bytes), false)
     }
 
     /// Native FP32 values land unchanged; BF16 values widen exactly on the GPU.
     fn f32(&self, name: &str) -> Result<Allocation<'a>> {
         let _memory_format = cuteafd_ffi::memory_ledger::format("f32");
         let tensor = self.tensor(name)?;
-        let rect = self.rect(name, None)?;
         match tensor.meta.dtype {
-            DType::F32 => { let bytes = rect.bytes(); self.landed(name, vec![(rect, 0)], bytes, resident::native_operand_bytes(bytes), false) }
+            DType::F32 => self.unchanged(name),
             DType::Bf16 => {
-                let width = rect.width();
-                let out = self.allocate(name, resident::native_operand_bytes(rect.bytes() * 2))?;
-                for (parts, window) in crate::shared::experts::rtx::dense::windows(&[rect], 1)? {
+                let rects = self.parts(name)?;
+                let width = rects[0].width();
+                let out = self.allocate(name, resident::native_operand_bytes(rects.iter().map(|r| r.bytes()).sum::<usize>() * 2))?;
+                for (parts, window) in crate::shared::experts::rtx::dense::windows(&rects, 1)? {
                     let dst = cuteafd_ffi::CuteafdDeviceBuffer {
                         // SAFETY: these rows' FP32 values lie inside `out` (twice the BF16 bytes).
                         ptr: unsafe { out.buffer.ptr.cast::<u8>().add(window.start * width * 2) }.cast(),
@@ -584,7 +634,7 @@ impl<'a> Qwen4Loader<'a> {
         load(&["shared.gate", "shared.up", "shared.down"])?;
         ops.insert("shared.w_gate", self.one(&m("shared_expert_gate.weight"))?);
         if ple { self.ple_operands(p, &mut ops)?; }
-        Ok(Qwen4Layer { attention, operands: ops, core: split })
+        Ok(Qwen4Layer { attention, operands: ops, core: split, half: false })
     }
 
     fn ple_operands(&self, p: &str, ops: &mut HashMap<&'static str, Allocation<'a>>) -> Result<()> {
@@ -655,7 +705,7 @@ impl<'a> Qwen4Loader<'a> {
         ops.insert("shared.w_gate_up", self.rows(&shared, layout.padding_rows)?);
         ops.insert("shared.w_down", self.one(&m("shared_expert.down_proj.weight"))?);
         if ple { self.ple_operands(p, &mut ops)?; }
-        Ok(Qwen4Layer { attention, operands: ops, core: BTreeMap::new() })
+        Ok(Qwen4Layer { attention, operands: ops, core: BTreeMap::new(), half: self.half.is_some() })
     }
 
     /// Layers `0..layers` (all of them unless the caller stops early), the MTP
@@ -667,25 +717,11 @@ impl<'a> Qwen4Loader<'a> {
         self.model_placed(cfg, &vec![0; layers], &[(self.device()?, self.stream)], mtp, fp8_head)
     }
 
-    /// Whole-width layers follow the global owner map; head and draft stay on the entry owner.
-    pub fn model_placed(&self, cfg: &Qwen4Config, owners: &[usize],
-        ranks: &[(Device<'a>, *mut c_void)], mtp: bool, fp8_head: bool) -> Result<Qwen4Weights<'a>> {
-        ensure!(!ranks.is_empty() && owners.len() <= cfg.layers && owners.iter().all(|&owner| owner < ranks.len()),
-            "invalid Qwen weight placement");
-        ensure!(ranks.iter().all(|(device, _)| std::ptr::eq(device.library, self.library)),
-            "Qwen weight placement crosses native libraries");
-        if self.arenas.is_none() {
-            let loader = self.with_arenas(cfg, owners, ranks, mtp, fp8_head, false)?;
-            return loader.model_placed(cfg, owners, ranks, mtp, fp8_head);
-        }
-        let _entry = ranks[0].0.enter()?;
-        let core = SplitKeep {
-            trellis: cuteafd_loader_qwen4::families::qwen4::weight_layout::compact_core(self.checkpoint, cfg)?,
-            fp8: cuteafd_loader_qwen4::families::qwen4::weight_layout::fp8_core(self.checkpoint, cfg)?,
-        };
-        let head = if core.contains("lm_head") {
+    /// The target's LM head: a split view's, an E4M3 copy with `fp8_head`, or the checkpoint's BF16.
+    fn head(&self, cfg: &Qwen4Config, core: &SplitKeep, fp8_head: bool) -> Result<Qwen4Head<'a>> {
+        Ok(if core.contains("lm_head") {
             ensure!(!fp8_head, "a split view's LM head has no separate E4M3 copy");
-            match self.split(&core, "lm_head")? {
+            match self.split(core, "lm_head")? {
                 SplitWeights::Trellis(weights) => Qwen4Head::Trellis(weights),
                 SplitWeights::Fp8 { values, scales, shape } => {
                     ensure!(shape == [cfg.vocab_size, cfg.hidden], "the fp8-compact LM head is [vocab, hidden]");
@@ -722,15 +758,61 @@ impl<'a> Qwen4Loader<'a> {
             ensure!(tensor.meta.dtype == DType::Bf16 && tensor.meta.shape == [cfg.vocab_size, cfg.hidden],
                 "lm_head must be BF16 [vocab, hidden]");
             Qwen4Head::Bf16(self.one("lm_head.weight")?)
+        })
+    }
+
+    /// The head split (`ATTENTION_PLACEMENT=heads`): layers `0..layers` on both GPUs, each holding its half of
+    /// the split sites; PLE, head, final mixer and MTP on the entry GPU.
+    pub fn model_heads(&self, cfg: &Qwen4Config, layers: usize, ranks: [(Device<'a>, *mut c_void); 2], mtp: bool,
+        fp8_head: bool) -> Result<Qwen4Weights<'a>> {
+        use cuteafd_loader_qwen4::families::qwen4::head_split;
+        ensure!(layers > 0 && layers <= cfg.layers && !self.fp8_decode, "invalid Qwen head split weights");
+        if self.arenas.is_none() {
+            return self.with_head_split_arenas(cfg, layers, &ranks, mtp, fp8_head, false)?
+                .model_heads(cfg, layers, ranks, mtp, fp8_head);
+        }
+        let (half, whole) = (cfg.tp2_half()?, std::rc::Rc::new(cfg.clone()));
+        let _entry = ranks[0].0.enter()?;
+        let core = SplitKeep { trellis: BTreeMap::new(), fp8: BTreeMap::new() };
+        let head = self.head(cfg, &core, fp8_head)?;
+        let mtp = if mtp { Some(self.mtp(cfg)?) } else { None };
+        let load = |rank: usize| -> Result<Vec<Qwen4Layer<'a>>> {
+            let (device, stream) = ranks[rank];
+            let loader = Qwen4Loader { stream, half: Some((whole.clone(), rank)), ..self.clone() };
+            device.run(|| (0..layers).map(|layer| loader.layer_at(&half, &format!("{PREFIX}layers.{layer}"),
+                cfg.attention[layer], rank == 0 && cfg.ple_layers.contains(&layer))).collect())
         };
+        let mut halves = (0..head_split::RANKS).map(load).collect::<Result<Vec<_>>>()?.into_iter();
+        Ok(Qwen4Weights { layers: halves.next().context("head split rank 0")?, peer_layers: halves.next().context("head split rank 1")?,
+            mixer: self.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?, head, mtp })
+    }
+
+    /// Whole-width layers follow the global owner map; head and draft stay on the entry owner.
+    pub fn model_placed(&self, cfg: &Qwen4Config, owners: &[usize],
+        ranks: &[(Device<'a>, *mut c_void)], mtp: bool, fp8_head: bool) -> Result<Qwen4Weights<'a>> {
+        ensure!(!ranks.is_empty() && owners.len() <= cfg.layers && owners.iter().all(|&owner| owner < ranks.len()),
+            "invalid Qwen weight placement");
+        ensure!(ranks.iter().all(|(device, _)| std::ptr::eq(device.library, self.library)),
+            "Qwen weight placement crosses native libraries");
+        if self.arenas.is_none() {
+            let loader = self.with_arenas(cfg, owners, ranks, mtp, fp8_head, false)?;
+            return loader.model_placed(cfg, owners, ranks, mtp, fp8_head);
+        }
+        let _entry = ranks[0].0.enter()?;
+        let core = SplitKeep {
+            trellis: cuteafd_loader_qwen4::families::qwen4::weight_layout::compact_core(self.checkpoint, cfg)?,
+            fp8: cuteafd_loader_qwen4::families::qwen4::weight_layout::fp8_core(self.checkpoint, cfg)?,
+        };
+        let head = self.head(cfg, &core, fp8_head)?;
         let mtp = if mtp { Some(self.mtp(cfg)?) } else { None };
         Ok(Qwen4Weights {
             layers: owners.iter().enumerate().map(|(layer, &owner)| {
                 let (device, stream) = ranks[owner];
                 let loader = Qwen4Loader { library: self.library, checkpoint: self.checkpoint,
-                    fp8_decode: self.fp8_decode, fp8_scales: self.fp8_scales, stream, dense: self.dense.clone(), arenas: self.arenas.clone() };
+                    fp8_decode: self.fp8_decode, fp8_scales: self.fp8_scales, stream, dense: self.dense.clone(), arenas: self.arenas.clone(), half: None };
                 device.run(|| loader.layer_in(cfg, &core, layer))
             }).collect::<Result<_>>()?,
+            peer_layers: Vec::new(),
             mixer: self.hc(&format!("{PREFIX}hyper_connection_mixer"), false)?,
             head,
             mtp,
@@ -838,6 +920,125 @@ mod tests {
         Ok(())
     }
 
+    /// Every byte both GPUs hold after a head-split load, against a whole load of the same checkpoint cut the
+    /// way SparkInfer's `bench_cuteafd_qwen_tp2_halves` cuts the packed operands.
+    #[test]
+    #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
+    fn head_split_holds_the_halves_the_programs_compute_over() -> Result<()> {
+        use crate::shared::experts::rtx::dense::DenseLoad;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::t, plan::testing::write_snapshot};
+        use std::os::unix::fs::FileExt;
+        let fixture = Fixture::build()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        for device in [0, 1] { fixture.configure_memory(&library, device, 1 << 30)?; }
+        let mut config = qwen4_config(4);
+        config["text_config"]["hidden_size"] = 128.into();
+        config["text_config"]["ple_layer_ids"] = serde_json::json!([]);
+        let cfg = Qwen4Config::from_hf(&config)?;
+        let h = cfg.hidden;
+        let mut tensors = vec![t("lm_head.weight", "BF16", &[cfg.vocab_size, h])];
+        let hc = |p: String, inject: bool| [("hc_norm", vec![4 * h]), ("input_mix_weight_down", vec![4, h]), ("input_mix_weight_up", vec![h, 4]),
+            ("block_inject_weight", vec![4, h])].into_iter().take(3 + usize::from(inject))
+            .map(move |(n, shape)| t(format!("{p}.{n}.weight"), "BF16", &shape));
+        tensors.extend(hc(format!("{PREFIX}hyper_connection_mixer"), false));
+        for layer in 0..4 {
+            let p = format!("{PREFIX}layers.{layer}");
+            tensors.extend(hc(format!("{p}.attn_hyper_connection"), true).chain(hc(format!("{p}.mlp_hyper_connection"), true)));
+            let shapes = if cfg.attention[layer] == Qwen4Attention::Gdn {
+                vec![("linear_attn.in_proj_qkv.weight", vec![10240, h]), ("linear_attn.in_proj_z.weight", vec![6144, h]),
+                    ("linear_attn.in_proj_b.weight", vec![48, h]), ("linear_attn.in_proj_a.weight", vec![48, h]),
+                    ("linear_attn.out_proj.weight", vec![h, 6144]), ("linear_attn.norm.weight", vec![128])]
+            } else {
+                vec![("self_attn.q_proj.weight", vec![12288, h]), ("self_attn.k_proj.weight", vec![512, h]),
+                    ("self_attn.v_proj.weight", vec![512, h]), ("self_attn.indexer.index_qk_proj.weight", vec![640, h]),
+                    ("self_attn.o_proj.weight", vec![h, 6144]), ("self_attn.q_norm.weight", vec![256]), ("self_attn.k_norm.weight", vec![256]),
+                    ("self_attn.indexer.q_layernorm.weight", vec![128]), ("self_attn.indexer.k_layernorm.weight", vec![128])]
+            };
+            tensors.extend(shapes.into_iter().chain([("mlp.gate.weight", vec![512, h]), ("mlp.shared_expert.gate_proj.weight", vec![640, h]),
+                ("mlp.shared_expert.up_proj.weight", vec![640, h]), ("mlp.shared_expert_gate.weight", vec![1, h]),
+                ("mlp.shared_expert.down_proj.weight", vec![h, 640])]).map(|(n, shape)| t(format!("{p}.{n}"), "BF16", &shape)));
+        }
+        for dtype in ["F32", "BF16"] {
+            let mut tensors = tensors.clone();
+            for layer in (0..4).filter(|&l| cfg.attention[l] == Qwen4Attention::Gdn) {
+                let a = format!("{PREFIX}layers.{layer}.linear_attn");
+                tensors.extend([t(format!("{a}.conv1d.weight"), dtype, &[10240, 1, 4]), t(format!("{a}.A_log"), dtype, &[48]),
+                    t(format!("{a}.dt_bias"), dtype, &[48])]);
+            }
+            write_snapshot(fixture.directory(), &config, &tensors, None);
+            let checkpoint = Checkpoint::open(fixture.directory())?;
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            for tensor in &checkpoint.tensors {
+                let bytes: Vec<u8> = (0..tensor.meta.byte_length).map(|_| {
+                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                    (seed >> 32) as u8
+                }).collect();
+                std::fs::File::options().write(true).open(checkpoint.snapshot.join(&tensor.shard))?
+                    .write_all_at(&bytes, tensor.meta.byte_offset)?;
+            }
+            let loader = Qwen4Loader { library: &library, checkpoint: &checkpoint, fp8_decode: false,
+                fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(),
+                dense: std::rc::Rc::new(DenseLoad::mount(&library)), arenas: None, half: None };
+            let read = |a: &Allocation<'_>, bytes: usize| -> Result<Vec<u8>> {
+                let mut out = vec![0; bytes];
+                library.copy_d2h_quiescent(&mut out, cuteafd_ffi::CuteafdDeviceBuffer { bytes, ..a.buffer })?;
+                Ok(out)
+            };
+            let whole = loader.model(&cfg, 4, false, false)?;
+            let ranks = [0, 1].map(|id| (Device { library: &library, id }, std::ptr::null_mut()));
+            let split = loader.model_heads(&cfg, 4, ranks, false, false)?;
+            assert_eq!((split.layers.len(), split.peer_layers.len()), (4, 4));
+            assert_eq!(read(split.head.allocations()[0], 4096)?, read(whole.head.allocations()[0], 4096)?);
+            let admitted: usize = cuteafd_loader_qwen4::families::qwen4::weight_layout::head_split_arenas(&checkpoint, &cfg, 4, false,
+                Default::default(), 0)?.iter().map(|(_, layout)| layout.payload_bytes()).sum();
+            assert_eq!(split.bytes(), admitted);
+            // Half of every block of rows (a negative block stays whole).
+            let blocks = |sizes: &[isize], rank: usize| {
+                let mut at = 0;
+                sizes.iter().flat_map(|&size| {
+                    let (start, n) = (at, size.unsigned_abs());
+                    at += n;
+                    if size < 0 { start..start + n } else { start + rank * n / 2..start + (rank + 1) * n / 2 }
+                }).collect::<Vec<_>>()
+            };
+            for (rank, layers) in [&split.layers, &split.peer_layers].into_iter().enumerate() {
+                for (layer, part) in layers.iter().enumerate() {
+                    for (name, allocation) in part.operands() {
+                        // (row or column blocks, bytes of one, values per row when columns are cut)
+                        let (sizes, width, cols): (&[isize], usize, Option<usize>) = match name {
+                            "w_in" if part.attention == Qwen4Attention::Gdn => (&[2048, 2048, 6144, 6144, 48, 48], 2 * h, None),
+                            "w_in" => (&[12288, 512, 512, -640], 2 * h, None),
+                            "conv_w" => (&[2048, 2048, 6144], 16, None),
+                            "a_log" | "dt_bias" => (&[48], 4, None),
+                            "shared.w_gate_up" => (&[640, 640, -1], 2 * h, None),
+                            "w_out" | "w_o" => (&[6144], 2, Some(6144)),
+                            "shared.w_down" => (&[640], 2, Some(640)),
+                            _ => (&[], 1, None),
+                        };
+                        let source = whole.layers[layer].operands().find(|(n, _)| *n == name).unwrap().1;
+                        let source = read(source, source.buffer.bytes)?;
+                        let keep = blocks(sizes, rank);
+                        let expected: Vec<u8> = match (sizes.is_empty(), cols) {
+                            (true, _) => source,
+                            (false, None) => keep.iter().flat_map(|&i| source[i * width..(i + 1) * width].iter().copied()).collect(),
+                            (false, Some(cols)) => source.chunks_exact(cols * width).flat_map(|row|
+                                keep.iter().flat_map(|&i| row[i * width..(i + 1) * width].iter().copied())).collect(),
+                        };
+                        assert!(expected.iter().any(|&b| b != 0));
+                        assert_eq!(read(allocation, expected.len())?, expected, "{dtype} GPU {rank} layer {layer} {name}");
+                        if name == "shared.w_gate_up" {
+                            assert_eq!(allocation.buffer.bytes, 656 * 2 * h);
+                            assert!(read(allocation, 656 * 2 * h)?[expected.len()..].iter().all(|&b| b == 0), "padding rows");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
     fn gdn_small_owners_match_admission_and_replay_payloads() -> Result<()> {
@@ -895,7 +1096,7 @@ mod tests {
             }
             let loader = Qwen4Loader { library: &library, checkpoint: &checkpoint, fp8_decode: false,
                 fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(),
-                dense: std::rc::Rc::new(DenseLoad::mount(&library)), arenas: None };
+                dense: std::rc::Rc::new(DenseLoad::mount(&library)), arenas: None, half: None };
             let fp8_loader = Qwen4Loader { fp8_decode: true, ..loader.clone() };
             let layouts = cuteafd_loader_qwen4::families::qwen4::weight_layout::coordinator_arenas(
                 &checkpoint, &cfg, &[0], 1, false,
@@ -1003,7 +1204,7 @@ mod tests {
                 let load = std::rc::Rc::new(DenseLoad::push(&library));
                 let loader = Qwen4Loader { library: &library, checkpoint: &checkpoint, fp8_decode: false,
                     fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(),
-                    dense: std::rc::Rc::new(DenseLoad::mount(&library)), arenas: None };
+                    dense: std::rc::Rc::new(DenseLoad::mount(&library)), arenas: None, half: None };
                 let mounted = device.run(|| loader.with_arenas(&cfg, &[gpu as usize, 1 - gpu as usize],
                     &ranks, false, false, false)?.ple_scale(p))?;
                 let planning = Qwen4Loader { dense: load.clone(), ..loader }

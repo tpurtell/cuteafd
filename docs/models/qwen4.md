@@ -158,9 +158,18 @@ readiness field measures only the coordinator process.
 - Tool calls parse, reasoning is retained, and short reasoning-on code-agent
   sessions succeed. Chat-template tool-result re-render still differs from
   the original token prefix and is informational, not byte-exact.
-- There is no two-GPU coordinator head split: the supported Spark-free pair
-  owns whole layers instead. Spark expert placement is slower than qualified
-  local EXL3 at the reference configurations.
+- The supported Spark-free pair owns whole layers. `ATTENTION_PLACEMENT=heads`
+  opts into a head split of attention and the shared expert over two RTX, with
+  EXL3 experts, the BF16 core and FP8 or BF16 KV; the MTP layer stays whole on
+  the first one, and the second one holds the wider half of the routed experts
+  (384 of 640 units). Against whole layers on the same pair (#863, EXL3-K4.25,
+  FP8 KV, MTP3, 2× RTX PRO 6000) decode was 22.5%, 17.8%, 8.1% and 23.7% faster
+  at 1, 8, 16 and 64 requests and 8K / 12K prefill 13.7% / 11.1% faster;
+  speculative decode matched plain decode bit for bit over 79 steps, and the
+  KL increase against one RTX had upper 95% bounds of 0.00120 (decode) and
+  0.00101 (prefill). It stays opt-in.
+  Spark expert placement is slower than qualified local EXL3 at the reference
+  configurations.
 - One-RTX NVFP4 local experts must fit resident weight and serving
   reservations. Implicit paging was removed; `--expert-window` explicitly
   enables the slower paging fallback. The local automatic MTP default covers

@@ -36,7 +36,7 @@ pub mod qwen4_moe;
 pub mod routes;
 pub mod whole;
 
-pub use combine::{Combine, ExchangeDtype, FusedCombine};
+pub use combine::{Combine, ExchangeDtype, FusedCombine, SharedHalf};
 pub use landed::Tp2Weights;
 pub use routes::{RouteCheck, RouteIdentity, RouteSource};
 

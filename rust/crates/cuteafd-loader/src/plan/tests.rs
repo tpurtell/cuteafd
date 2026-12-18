@@ -7758,6 +7758,65 @@ fn qwen_explicit_live_decode_plan_refuses_graphs_off() {
     }
 }
 
+/// `ATTENTION_PLACEMENT=heads` launches without MTP; with native MTP it is priced in full and refused (#863).
+#[test]
+fn qwen_head_split_launches_without_mtp_and_names_what_it_refuses() {
+    use cuteafd_loader_placement::placement::{AttentionPlacement, LayerMode};
+    use cuteafd_loader_qwen4::families::qwen4::head_split;
+    let (dir, manifest) = qwen4_matrix_snapshot();
+    let input = BudgetedPlanInput::open(dir.path()).unwrap();
+    // Manifests are cached by path, so the image without the half programs is a file of its own.
+    let mut programs: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    programs["programs"] = json!([]);
+    let without = manifest.with_file_name("PROGRAMS-without-halves.json");
+    std::fs::write(&without, programs.to_string()).unwrap();
+    programs["programs"] = head_split::programs(cuteafd_core::GqaRowServingLayout::Fp8).into_iter()
+        .map(|name| json!({"name": name, "scratch_bytes_at_capacity": {"scratch": 4096}})).collect();
+    std::fs::write(&manifest, programs.to_string()).unwrap();
+    let options = |attention| PlanOptions { attention_placement: attention, layout: Some(layout::LayoutOptions {
+        rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2], context_tokens: 8192, prefix_slots: Some(4),
+        host_cache_bytes: Some(0), host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
+        workspace_manifest: Some(manifest.clone()), head_split: true, ..Default::default()
+    }), placement: ExpertPlacement::Local, ..Default::default() };
+    let heads = || options(Some(AttentionPlacement::Heads));
+    let refusal = |options: &PlanOptions, expected: &str| {
+        let report = input.plan(options).unwrap();
+        assert!(!report.wip_launchable(), "{expected} launches: {}", render(&report));
+        (report.hints.iter().map(|hint| hint.what.clone()).collect::<Vec<_>>().join("\n"), report)
+    };
+    // `auto` stays whole layers and keeps running.
+    let auto = input.plan(&options(None)).unwrap();
+    assert!(auto.placement_supported && auto.attention_placement == AttentionPlacement::Layers, "{}", render(&auto));
+
+    let mut old_image = heads();
+    old_image.layout.as_mut().unwrap().workspace_manifest = Some(without);
+    assert!(refusal(&old_image, "an old image").0.contains("qwen42_gdn_commit"));
+
+    let report = input.plan(&heads()).unwrap();
+    assert!(report.wip_launchable() && report.placement_supported, "{}", render(&report));
+    let placement = report.solver_placement.as_ref().expect("the head split is priced");
+    assert!(placement.pool_tokens > 0 && placement.layers.iter().all(|layer| layer.mode == LayerMode::HeadSplit), "{}", render(&report));
+    assert_eq!(report.attention_placement, AttentionPlacement::Heads);
+
+    // With Sparks offered, every routed layer still fits the two RTX and the launch leaves the Sparks out.
+    let mut sparks = heads();
+    sparks.placement = ExpertPlacement::Sparks { ranks: 4 };
+    let offered = input.plan(&sparks).unwrap();
+    assert!(offered.wip_launchable() && offered.spark_expert_world() == 0, "{}", render(&offered));
+    sparks.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(1));
+    let mut rows = heads();
+    rows.layout.as_mut().unwrap().decode_rows = 128;
+    rows.layout.as_mut().unwrap().concurrency = 32;
+    let mut decoded = heads();
+    decoded.layout.as_mut().unwrap().qwen_representation.fp8_projections = true;
+    for (options, words) in [(sparks, "EXL3 experts with all routed layers"),
+        (rows, "DECODE_ROWS up to 64"), (decoded, "BF16 core only"), (options(Some(AttentionPlacement::Context)), "context")] {
+        let (what, report) = refusal(&options, words);
+        let what = format!("{what}\n{}", report.config_error.unwrap_or_default());
+        assert!(what.contains(words), "{words}: {what}");
+    }
+}
+
 #[test]
 fn qwen_auto_pool_is_one_recipe_and_keeps_its_typed_refusal() {
     let (dir, manifest) = qwen4_matrix_snapshot();

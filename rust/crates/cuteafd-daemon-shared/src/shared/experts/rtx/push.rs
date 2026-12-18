@@ -426,8 +426,8 @@ fn rank_bytes(base: u64, tp2: u64, host: u64) -> (u64, u64) {
 
 type DenseSlot = std::sync::Arc<std::sync::Mutex<Option<Vec<DensePlan>>>>;
 
-/// Whole experts on one placement-selected coordinator rank. The checkpoint
-/// shard remains world 1/rank 0, independently of the owning coordinator rank.
+/// Whole experts, or one EXL3 TP2 half of them, on one placement-selected coordinator rank. The
+/// checkpoint shard (world 1/rank 0, or the half) is independent of the owning coordinator rank.
 #[derive(Clone, Debug)]
 pub struct WholeOwner {
     pub rank: usize,
@@ -527,8 +527,10 @@ impl CoordinatorExperts {
                     return CoordinatorExpertPlan::native_selected(catalog, selections, gpu, *budget).map(Some);
                 }
                 use crate::shared::experts::layer::ExpertLayer;
-                ensure!(selections.iter().all(|s| matches!(s, ExpertLayer::BackboneFull { .. } | ExpertLayer::Dspark { .. })),
-                    "a whole-layer coordinator plan takes full backbone layers and draft stages");
+                let half = selections.iter().any(|s| matches!(s, ExpertLayer::BackboneTp2 { .. }));
+                ensure!(if half { catalog.exl3().is_some() && selections.iter().all(|s| matches!(s, ExpertLayer::BackboneTp2 { .. })) }
+                    else { selections.iter().all(|s| matches!(s, ExpertLayer::BackboneFull { .. } | ExpertLayer::Dspark { .. })) },
+                    "an owner's coordinator plan takes full backbone layers and draft stages, or EXL3 TP2 halves alone");
                 if catalog.exl3().is_none() {
                     let layers = selections.iter().map(|s| match s {
                         ExpertLayer::BackboneFull { layer } => Ok(*layer),
@@ -538,7 +540,7 @@ impl CoordinatorExperts {
                 } else {
                     let residencies = selections.iter().map(|&s| crate::shared::experts::exl3::planned_residency(catalog, s))
                         .collect::<Result<Vec<_>>>()?;
-                    CoordinatorExpertPlan::whole(residencies, *budget)?
+                    if half { CoordinatorExpertPlan::half(residencies, *budget)? } else { CoordinatorExpertPlan::whole(residencies, *budget)? }
                 }
             }
         };

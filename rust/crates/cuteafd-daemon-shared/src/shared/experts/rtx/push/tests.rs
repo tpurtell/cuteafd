@@ -77,7 +77,7 @@ fn whole_binding_requires_exact_selected_inventory_and_admission() -> Result<()>
 #[cfg(test)]
 #[test]
 fn whole_owners_preserve_checkpoint_shards_on_either_dense_rank() -> Result<()> {
-    use crate::shared::experts::layer::ExpertLayer::BackboneFull;
+    use crate::shared::experts::layer::ExpertLayer::{BackboneFull, BackboneTp2};
     let root = tempfile::tempdir()?;
     let (tensors, _) = qwen4_exl3(1, 4);
     let tensors = tensors.into_iter().filter(|t| !t.0.contains(".experts.") || t.0.contains(".experts.0."))
@@ -87,6 +87,22 @@ fn whole_owners_preserve_checkpoint_shards_on_either_dense_rank() -> Result<()> 
     config["text_config"]["num_experts_per_tok"] = serde_json::json!(1);
     write_snapshot(root.path(), &config, &tensors, None);
     let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+    // Halves too may sit on either GPU.
+    let half = |rank, selections| WholeOwner { rank, selections, budget: usize::MAX };
+    for halves in [[0, 1], [1, 0]] {
+        let experts = CoordinatorExperts::Whole { owners: halves.into_iter().enumerate()
+            .map(|(gpu, rank)| half(gpu, vec![BackboneTp2 { layer: 0, rank }])).collect() };
+        experts.validate_ranks(2)?;
+        for (gpu, rank) in halves.into_iter().enumerate() {
+            let plan = experts.plan(&catalog, gpu)?.context("every GPU has a half")?;
+            let residency = &plan.residencies[0];
+            assert_eq!((plan.layers.as_slice(), residency.world, residency.rank, residency.intermediate), (&[0][..], 2, rank, [384, 256][rank]));
+            assert!(plan.checked(Some(&catalog), root.path(), 2, gpu)?.plan.entries.iter().all(|entry| entry.rank as usize == gpu));
+        }
+    }
+    for mixed in [vec![BackboneTp2 { layer: 0, rank: 0 }, BackboneTp2 { layer: 0, rank: 1 }], vec![BackboneFull { layer: 0 }, BackboneTp2 { layer: 0, rank: 0 }]] {
+        assert!(CoordinatorExperts::Whole { owners: vec![half(0, mixed)] }.plan(&catalog, 0).is_err());
+    }
     let owner = |rank| WholeOwner { rank, selections: vec![BackboneFull { layer: 0 }], budget: usize::MAX };
     for (gpus, rank) in [(1, 0), (2, 0), (2, 1)] {
         let experts = CoordinatorExperts::Whole { owners: vec![owner(rank)] };
@@ -1486,6 +1502,9 @@ fn coordinator_exl3_layers_push_byte_exact_at_world_one_and_two() -> Result<()> 
             .collect::<Result<Vec<_>>>()?, usize::MAX)?, 0),
         (CoordinatorExpertPlan::new(&catalog, &[0, 1], 0, usize::MAX)?, 0),
         (CoordinatorExpertPlan::new(&catalog, &[0, 1], 1, usize::MAX)?, 1),
+        // The wider half on GPU 1.
+        (CoordinatorExpertPlan::half((0..2).map(|layer| crate::shared::experts::exl3::planned_residency(&catalog,
+            ExpertLayer::BackboneTp2 { layer, rank: 0 })).collect::<Result<Vec<_>>>()?, usize::MAX)?, 1),
     ];
     for (plan, gpu) in plans {
         let world = plan.residencies[0].world;

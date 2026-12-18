@@ -650,7 +650,7 @@ impl<'a> Tp2Onboard<'a> {
     /// shared half as `tp2_ffn` (Step-5 adds its shared expert in `finish_ffn`),
     /// so startup exercises the real step combine path (#947).
     fn prime(&self, devices: &[Device<'a>], unit: usize, layout: &ScratchLayout) -> Result<()> {
-        use crate::shared::experts::rtx::{ExpertInput, Routes};
+        use crate::shared::experts::rtx::{ExpertInput, Routes, SharedHalf};
         let ids = (0..unit * 8).map(|i| u32::try_from(i % super::routed::EXPERTS).map(u32::to_le_bytes))
             .collect::<Result<Vec<_>, _>>()?.concat();
         for rank in 0..2 {
@@ -667,7 +667,7 @@ impl<'a> Tp2Onboard<'a> {
             // scratch and a disjoint partial output, all live on the drained
             // startup stream with no peer wait queued.
             unsafe { self.pair.prime(rank, input, Routes { ids: at(layout.ids), weights: at(layout.weights) }, unit,
-                std::ptr::null(), self.partial[rank].buffer.ptr)?; }
+                SharedHalf::Bf16(std::ptr::null()), self.partial[rank].buffer.ptr)?; }
         }
         Ok(())
     }
@@ -1645,10 +1645,10 @@ impl<'s, 'a, E: CopyEngine> Bindings<'s, '_, '_, 'a, '_, E> {
                 unsafe {
                     match source {
                         None => onboard.pair.enqueue(rank, layer, lane, rows, input, routes, scratch,
-                            std::ptr::null(), partial.ptr, &mut abort),
+                            crate::shared::experts::rtx::SharedHalf::Bf16(std::ptr::null()), partial.ptr, &mut abort),
                         Some(owner) => {
                             onboard.pair.enqueue_from(rank, owner, layer, lane, rows, input, routes,
-                                scratch, std::ptr::null(), partial.ptr, &mut abort)?;
+                                scratch, crate::shared::experts::rtx::SharedHalf::Bf16(std::ptr::null()), partial.ptr, &mut abort)?;
                             if rank == owner && !onboard.broadcast_logged[layer].replace(true) {
                                 tracing::info!(layer, owner, rows, source = "Broadcast", "Step-5 TP2 route source executed");
                             }
@@ -2558,7 +2558,7 @@ mod admission_tests {
         let prime = source.split("    fn prime(&self, devices: &[Device<'a>]").nth(1).unwrap().split("\n    }\n").next().unwrap();
         assert!(prime.contains("for rank in 0..2") && prime.contains("self.pair.prime(rank,"));
         assert!(
-            prime.contains("std::ptr::null(), self.partial[rank].buffer.ptr")
+            prime.contains("SharedHalf::Bf16(std::ptr::null()), self.partial[rank].buffer.ptr")
                 && !prime.contains("self.incoming"),
             "Tp2Onboard::prime must pass the same null shared half as tp2_ffn (#947)"
         );
@@ -3255,9 +3255,9 @@ mod decode_extent_tests {
                     unsafe {
                         match source {
                             None => onboard.pair.enqueue(r, 4, 0, step_rows, inp, rt,
-                                onboard.scratch[r].buffer, std::ptr::null(), onboard.partial[r].buffer.ptr, &mut || {})?,
+                                onboard.scratch[r].buffer, crate::shared::experts::rtx::SharedHalf::Bf16(std::ptr::null()), onboard.partial[r].buffer.ptr, &mut || {})?,
                             Some(owner) => onboard.pair.enqueue_from(r, owner, 4, 0, step_rows, inp, rt,
-                                onboard.scratch[r].buffer, std::ptr::null(), onboard.partial[r].buffer.ptr, &mut || {})?,
+                                onboard.scratch[r].buffer, crate::shared::experts::rtx::SharedHalf::Bf16(std::ptr::null()), onboard.partial[r].buffer.ptr, &mut || {})?,
                         }
                     }
                 }

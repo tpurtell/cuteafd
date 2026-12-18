@@ -5,6 +5,8 @@ mod media;
 mod bms;
 mod graph_census;
 #[cfg(test)]
+mod head_split_pair_tests;
+#[cfg(test)]
 mod host_embedding_qualification;
 mod graph_spanning;
 pub mod engine;
@@ -219,6 +221,10 @@ pub struct GoldenArgs {
     /// for byte against ungraphed eager execution across short and long contexts.
     #[arg(long)]
     pub replay_check: bool,
+    /// Compare speculative decode with plain decode of the same tokens bit for bit: logits and every committed plane, with
+    /// 0 to 3 accepted drafts, 1 to 64 rows per step, without and with graphs.
+    #[arg(long, conflicts_with = "replay_check")]
+    pub spec_check: bool,
     /// Compare real packed and singleton target state/logits on 2..=8 members.
     #[arg(long)]
     pub packed_check: Option<usize>,
@@ -1048,7 +1054,7 @@ mod weight_representation_tests {
                     "decode-graph-buckets"], || {
                     crate::commands::bench::fixture_prefix().resolve_entries(16);
                     let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
-                    let inputs = admission::inputs(&parsed, &cfg, 48, false, None, Some((160, true)), 0)?;
+                    let inputs = admission::inputs(&parsed, &cfg, 48, false, false, None, Some((160, true)), 0)?;
                     Ok(inputs.prefill_shape)
                 })?.unwrap();
             assert_eq!((shape.unit_rows, shape.waves), (rows, waves));
@@ -1071,7 +1077,7 @@ mod weight_representation_tests {
         let shape = diagnostic.prefill_shape()?.unwrap();
         assert_eq!((shape.unit_rows, shape.waves, diagnostic.prefill_rows), (2752, 2, 5504));
         let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
-        let admitted = admission::inputs(&diagnostic, &cfg, 48, false, None, Some((160, true)), 0)?;
+        let admitted = admission::inputs(&diagnostic, &cfg, 48, false, false, None, Some((160, true)), 0)?;
         assert_eq!((admitted.prefill_shape, admitted.prefill_rows), (Some(shape), 5504));
         let shape = args(&["--peers", "localhost:9870", "--prefill-rows", "2048", "--prefill-waves", "2"])?.prefill_shape()?.unwrap();
         assert_eq!((shape.unit_rows, shape.slot_rows()), (2048, 4096));
@@ -1086,7 +1092,7 @@ mod weight_representation_tests {
             parsed.prefill_wave_rows(), shape.waves, engine::DECODE_ROWS, false)?;
         assert_eq!((worker.capacity(), worker.compiled_capacity()), (4096, 4096));
         let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
-        let admission = admission::inputs(&parsed, &cfg, 48, false, None, Some((160, true)), 0)?;
+        let admission = admission::inputs(&parsed, &cfg, 48, false, false, None, Some((160, true)), 0)?;
         assert_eq!(admission.prefill_rows, 8192);
         assert_eq!(admission.prefill_shape, Some(shape));
         assert!(required_fp8_programs(&EngineArgs { fp8_decode: true, ..parsed }, engine::DECODE_ROWS)
@@ -1102,7 +1108,7 @@ mod weight_representation_tests {
         parsed.prefill_rows = shape.span_rows as usize;
         parsed.prefill_units = Some(shape.unit_rows as usize);
         let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
-        let inputs = admission::inputs(&parsed, &cfg, 48, false, None, Some((160, true)), 0)?;
+        let inputs = admission::inputs(&parsed, &cfg, 48, false, false, None, Some((160, true)), 0)?;
         assert_eq!(inputs.prefill_shape, Some(shape.units()));
         assert_eq!(inputs.prefill_rows, 8256);
         let staging = cuteafd_loader_io::formats::mapped_table::MappedStaging::new(
@@ -1570,6 +1576,17 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
 }
 
 impl Opened {
+    /// `ATTENTION_PLACEMENT=heads`: the first reason this launch can't run it, in `cuteafd plan`'s words.
+    fn check_head_split(&self, args: &EngineArgs) -> Result<()> {
+        use cuteafd_loader_qwen4::families::qwen4::head_split;
+        head_split::Launch { cfg: &self.cfg, gpus: 2, kv_format: args.kv_format, decode_rows: args.resolved_decode_rows(args.slots.max(1) as u64)?,
+            graph_buckets: args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On,
+            exl3_on_rtx: args.peers.is_none() && self.experts.as_ref().is_some_and(|catalog| catalog.exl3().is_some()),
+            representation: cuteafd_loader_qwen4::families::qwen4::resident::Qwen4Representation { fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head },
+            original_core: self.checkpoint.core_view() == cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
+            dflash: args.draft.is_some() }.check()
+    }
+
     /// Builds the engine and hands it to `body`.
     pub fn with_engine<T>(&self, args: &EngineArgs, body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>)
         -> Result<T> {
@@ -1586,13 +1603,19 @@ impl Opened {
         // FlashNext has no int8 prefill, on one RTX or two: auto and exact are the same launch.
         cuteafd_bench::context::set_resolved_with_default("exl3-prefill", "exact", "exact");
         let requested = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
-        let selected = if args.split_device.is_some() {
-            ensure!(requested.is_none() || requested == Some(cuteafd_loader_placement::placement::AttentionPlacement::Layers),
-                "Qwen dual supports whole-layer attention only");
-            Some(cuteafd_loader_placement::placement::AttentionPlacement::Layers)
-        } else { requested };
-        cuteafd_loader_placement::placement::executor_modes::QWEN4.check_attention(selected,
-            1 + usize::from(args.split_device.is_some()), args.split_device.is_some())?;
+        use cuteafd_loader_placement::placement::AttentionPlacement;
+        // `auto` keeps whole layers.
+        let heads = args.split_device.is_some() && requested == Some(AttentionPlacement::Heads);
+        // The head split is checked below, on the launch it actually runs (with Sparks offered, the local fallback).
+        if !heads {
+            let selected = if args.split_device.is_some() {
+                ensure!(requested.is_none() || requested == Some(AttentionPlacement::Layers),
+                    "Qwen dual supports whole layers (layers) or the head split (heads)");
+                Some(AttentionPlacement::Layers)
+            } else { requested };
+            cuteafd_loader_placement::placement::executor_modes::QWEN4.check_attention(selected,
+                1 + usize::from(args.split_device.is_some()), args.split_device.is_some())?;
+        }
         let requested_context = (args.max_context > 0).then_some(args.max_context as u64);
         let raw_args = args.clone();
         let mut context_args = args.clone();
@@ -1623,6 +1646,8 @@ impl Opened {
                 Ok(local)
             })
             .transpose()?;
+        let (context_args, local_fallback_args) = head_split_launch(heads, context_args, local_fallback_args);
+        if heads { self.check_head_split(&context_args)?; }
         let args = &context_args;
         let context = cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context);
         if args.pool_tokens > 0 && (args.pool_tokens as u64) < context.required() {
@@ -1631,7 +1656,8 @@ impl Opened {
             }.into());
         }
         if let Some(peer) = args.split_device {
-            return self.with_dual_engine(args, local_fallback_args, peer, cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context), media, body);
+            return self.with_dual_engine(args, local_fallback_args, peer,
+                if heads { AttentionPlacement::Heads } else { AttentionPlacement::Layers }, cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context), media, body);
         }
         let decode_rows = args.resolved_decode_rows(args.slots.max(1) as u64)?;
         if args.kv_format.bms_layout().is_some() {
@@ -1703,7 +1729,7 @@ impl Opened {
         let started = Instant::now();
         let loader = weights::Qwen4Loader { library: &self.library, checkpoint: &self.checkpoint,
             fp8_decode: args.fp8_decode, fp8_scales: args.fp8_scales, stream,
-            dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library)), arenas: None };
+            dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library)), arenas: None, half: None };
         let source = self.embed_source()?;
         cuteafd_bench::context::set_resolved("mtp", &if with_mtp { args.mtp.min(engine::DECODE_ROWS - 1) } else { 0 }.to_string());
         cuteafd_bench::context::set_rtx_expert_layers(admitted_experts.placement.onboard_layers);
@@ -2581,7 +2607,7 @@ impl Opened {
             fp8_scales: args.fp8_scales,
             stream: streams[0].raw,
             dense: std::rc::Rc::new(crate::shared::experts::rtx::dense::DenseLoad::mount(&self.library)),
-            arenas: None,
+            arenas: None, half: None,
         };
         let loader = loader.with_arenas(&self.cfg, owners, &rank_pairs, plan.mtp, false, gpu_embedding)?;
         let started = Instant::now();
@@ -2952,7 +2978,7 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
     ensure!(architecture != Qwen4Architecture::Moe || args.spec_decode.is_none() || moe_pilot,
         "Qwen4 MoE spec-decode requires the sealed official target reference.json");
     if moe_pilot {
-        ensure!(args.packed_check.is_none() && !args.wide_batch && !args.replay_check
+        ensure!(args.packed_check.is_none() && !args.wide_batch && !args.replay_check && !args.spec_check
             && args.prefill.is_none() && !args.teacher_force && args.spec_keep.is_none() && args.token_check.is_none()
             && args.resume_at.is_empty() && args.bench_prefill == 0 && args.bench_decode == 0,
             "the Qwen4 MoE pilot supports generated target scoring or spec-decode");
@@ -2989,15 +3015,15 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
     let opened = open(&args.engine)?;
     opened.with_engine(&args.engine, |engine| {
         crate::shared::golden_kv::emit(&engine.golden_kv_records(), opened.cfg.vocab_size)?;
-        if args.replay_check {
+        if args.replay_check || args.spec_check {
             let bytes = std::fs::read(args.golden.join("tokens.bin"))?;
-            ensure!(!bytes.is_empty() && bytes.len() % 4 == 0, "invalid replay-check token payload");
+            ensure!(!bytes.is_empty() && bytes.len() % 4 == 0, "invalid token payload");
             let tokens: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
             engine.prepare_serving_workspaces()?;
             let reserves = engine.configure_graph_cache()?;
-            ensure!(reserves.iter().any(|&bytes| bytes > 0), "replay-check needs a nonzero graph reserve");
+            ensure!(args.spec_check || reserves.iter().any(|&bytes| bytes > 0), "replay-check needs a nonzero graph reserve");
             engine.warm_decode_graphs(args.engine.slots, args.engine.mtp > 0)?;
-            engine.check_decode_graphs(&tokens)?;
+            if args.spec_check { engine.check_speculation(&tokens, true)?; } else { engine.check_decode_graphs(&tokens)?; }
             return Ok(());
         }
         if let Some(members) = args.packed_check {
@@ -3755,6 +3781,16 @@ fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<'
     Ok(())
 }
 
+
+/// The launch `ATTENTION_PLACEMENT=heads` runs, and its fallback. The head split keeps every routed expert on the two
+/// RTX: with Sparks offered and `ONBOARD=auto` the planner prices exactly the local fallback (its remote pass refuses the
+/// split), so serve runs that launch and keeps no other; anything else is checked as given and refused as the planner does.
+fn head_split_launch(heads: bool, launch: EngineArgs, local_fallback: Option<EngineArgs>) -> (EngineArgs, Option<EngineArgs>) {
+    match local_fallback {
+        Some(local) if heads => (local, None),
+        other => (launch, other),
+    }
+}
 #[cfg(test)]
 mod resolved_settings_tests {
     use super::*;
@@ -3889,4 +3925,41 @@ fn token_check(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<
     });
     allocator.release(placement);
     result
+}
+
+#[cfg(test)]
+mod head_split_launch_tests {
+    use super::{head_split_launch, EngineArgs};
+    use cuteafd_loader_qwen4::families::qwen4::{head_split::Launch, resident::Qwen4Representation, Qwen4Config};
+
+    #[derive(clap::Parser)]
+    struct Cli { #[command(flatten)] engine: EngineArgs }
+
+    /// Review #3387: with Sparks offered and `ONBOARD=auto` the planner prices the head split's local fallback, so serve
+    /// must check and run that launch, not refuse the raw one with Sparks.
+    #[test]
+    fn the_head_split_with_sparks_offered_runs_the_local_fallback_the_planner_prices() -> anyhow::Result<()> {
+        use clap::Parser;
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
+        let raw = Cli::try_parse_from(["serve", "--snapshot", "/absent", "--native-lib", "/absent/native.so", "--split-device", "1",
+            "--attention-placement", "heads", "--peers", "10.0.0.1:9870,10.0.0.2:9870"])?.engine;
+        // What serve builds as the local fallback: no Sparks, every routed expert on the RTX.
+        let mut local = raw.clone();
+        (local.peers, local.local_experts) = (None, true);
+        let check = |args: &EngineArgs| Launch { cfg: &cfg, gpus: 2, kv_format: args.kv_format, decode_rows: 64, graph_buckets: false,
+            exl3_on_rtx: args.peers.is_none(), representation: Qwen4Representation { fp8_projections: false, fp8_head: true },
+            original_core: true, dflash: false }.check();
+        // The raw launch (what serve checked before) is refused; the one the planner prices is admitted.
+        assert!(check(&raw).is_err());
+        let (launch, fallback) = head_split_launch(true, raw.clone(), Some(local));
+        assert!(launch.peers.is_none() && launch.local_experts && fallback.is_none());
+        check(&launch)?;
+        // Without a local fallback (explicit ONBOARD, fixed waves, ...) the raw launch is checked, and refused, as planned.
+        let (launch, fallback) = head_split_launch(true, raw.clone(), None);
+        assert!(launch.peers.is_some() && fallback.is_none() && check(&launch).is_err());
+        // Whole layers keep the Spark launch and its fallback.
+        let (launch, fallback) = head_split_launch(false, raw.clone(), Some(raw.clone()));
+        assert!(launch.peers.is_some() && fallback.is_some());
+        Ok(())
+    }
 }

@@ -11,7 +11,7 @@ FAMILIES = {
     "glm": ("glm", "glm2", "glm_stage", "glm2_stage", "exlr8"),
     "glmf": ("glmf", "glmf2", "glmf_stage", "glmf2_stage", "exlr8_glmf"),
     "mimo": ("mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2"),
-    "qwen": ("qwen4", "qwen35", "qwen38", "qwen4moe"),
+    "qwen": ("qwen4", "qwen42", "qwen35", "qwen38", "qwen4moe"),
     "step5": ("step5", "step52"),
     "kimi": ("kimik3", "kimik31", "kimi_split", "kimi_pmul1x_k2_shared", "kimi_bms_candidate"),
     "muse": ("muse", "muse2"),

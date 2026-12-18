@@ -409,6 +409,19 @@ pub fn prefix_geometry(cfg: &Qwen4Config, layers: usize, mtp: bool,
     prefix_geometry_for_moe_rht128(cfg, layers, mtp, kv, false)
 }
 
+/// Header-only host prefix geometry of the head split (`ATTENTION_PLACEMENT=heads`): a snapshot holds both
+/// GPUs' halves, each with its own index keys and tails, so it is larger than one whole owner's.
+pub fn prefix_geometry_heads(cfg: &Qwen4Config, layers: usize, mtp: bool,
+    kv: cuteafd_core::GqaRowServingLayout, decode_rows: usize) -> Result<cuteafd_core::prefix::HostCacheGeometry, Refusal> {
+    let invalid = |error: cuteafd_loader_placement::serving_capacity::CacheGeometryError|
+        Refusal::InvalidFact(format!("Qwen head-split host prefix geometry: {error:#}"));
+    let unit_rows = crate::serving_capacity::qwen_cache_geometry_heads_rows(cfg, layers, mtp, kv, decode_rows)
+        .map_err(invalid)?.logical_unit_rows;
+    let [page_bytes, mark_bytes] = crate::serving_capacity::qwen_prefix_strides(cfg, layers, mtp, kv, decode_rows, true)
+        .map_err(invalid)?;
+    Ok(cuteafd_core::prefix::HostCacheGeometry { unit_rows, page_bytes, mark_bytes, draft_bytes: 0, draft_page_bytes: 0 })
+}
+
 /// Header-only host prefix geometry allowing rotated BMS `i4mr` when the caller
 /// has already admitted a qualified Qwen4 MoE topology (`is_public_rht128_i4mr`).
 pub fn prefix_geometry_for_moe_rht128(

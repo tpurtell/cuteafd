@@ -75,12 +75,12 @@ fn family_spark_model(family: &str, exports: &[u32], rows: usize, waves: u64, de
 
 /// The shared admission inputs (`serving_capacity::qwen_graphs::qwen_admission`) at serve's arguments.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn inputs<'a>(args: &EngineArgs, cfg: &'a Qwen4Config, layers: usize, mtp: bool,
+pub(super) fn inputs<'a>(args: &EngineArgs, cfg: &'a Qwen4Config, layers: usize, mtp: bool, heads: bool,
     manifest: Option<&'a serde_json::Value>, ple: Option<(u64, bool)>, future_expert_bytes: u64) -> Result<QwenAdmissionInputs<'a>> {
     let decode_rows = args.resolved_decode_rows(args.slots.max(1) as u64)?;
-    let geometry = cuteafd_loader_qwen4::serving_capacity::qwen_cache_geometry_rows(cfg, layers, mtp, args.kv_format, decode_rows)?;
+    // One mark over every owner: whole layers' halves add up to one whole mark; the head split's also repeat the index tails.
+    let [_, stride] = cuteafd_loader_qwen4::serving_capacity::qwen_prefix_strides(cfg, layers, mtp, args.kv_format, decode_rows, heads)?;
     let shape = args.resolved_prefill()?;
-    let stride = geometry.ranks[0].retained_mark_bytes;
     let marks = stride.checked_mul(args.planned_mark_slots(stride)?).context("Qwen prefix mark arena extent overflow")?;
     Ok(QwenAdmissionInputs { prefill_shape: args.prefill_shape()?, cfg, layers, mtp, kv_format: args.kv_format, manifest, prefill_rows: shape.span_rows,
         slots: args.slots as u64, mark_bytes: marks, ple, future_expert_bytes,
@@ -204,7 +204,7 @@ pub(super) fn preallocate(library: &NativeLibrary, args: &EngineArgs,
             let rows = cand.prefill_wave_rows().max(decode_rows);
             let sparks = cand.peers.as_ref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
             let mut experts = if cand.shared_only || catalog.is_none() { None }
-                else { Some(qwen4::QwenExperts::read(catalog.unwrap(), &cand.native_lib, layers, 1, rows as u64)?) };
+                else { Some(qwen4::QwenExperts::read(catalog.unwrap(), &cand.native_lib, layers, 1, cuteafd_loader_placement::placement::AttentionPlacement::Layers, rows as u64)?) };
             let mut future = Vec::new();
             if cand.fp8_decode {
                 future.push(Demand::new(0, Category::Staging, "FP8 projection load staging",
@@ -221,9 +221,9 @@ pub(super) fn preallocate(library: &NativeLibrary, args: &EngineArgs,
                 future.extend(shared);
             } else { future.extend(draft); }
             if let Some(experts) = &mut experts { experts.remap_devices(&[cand.device])?; }
-            let host = host_owners(cand, cfg, layers, mtp, 1, sparks,
+            let host = host_owners(cand, cfg, layers, mtp, 1, false, sparks,
                 checkpoint.spark_input_is_bf16(), ple.map(|p| p.0), host_embedding)?;
-            let admission = inputs(cand, cfg, layers, mtp, manifest, ple, 0)?;
+            let admission = inputs(cand, cfg, layers, mtp, false, manifest, ple, 0)?;
             let mut placed_inputs = placement_inputs(cand, admission, sparks, (sample.free_bytes, sample.total_bytes), pending, context, host);
             placed_inputs.experts = experts;
             placed_inputs.onboard = cand.onboard.map(|setting| setting.resolve(layers)).unwrap_or_default();
@@ -511,14 +511,17 @@ fn placement_inputs<'a>(args: &EngineArgs, admission: QwenAdmissionInputs<'a>, s
 /// the same formulas the offline plan uses, against one host sample that
 /// credits this process's own anonymous memory (every host owner it already
 /// holds is charged once by the recipe).
-pub(super) fn host_owners(args: &EngineArgs, cfg: &Qwen4Config, layers: usize, mtp: bool, owners: usize,
+/// `heads`: Flash Next's head split (`ATTENTION_PLACEMENT=heads`), whose prefix snapshots hold both GPUs' halves.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn host_owners(args: &EngineArgs, cfg: &Qwen4Config, layers: usize, mtp: bool, owners: usize, heads: bool,
     spark_ranks: usize, spark_bf16: bool, ple_row_bytes: Option<u64>, host_embedding: u64)
     -> Result<qwen4::QwenHost> {
-    host_owners_with_memory(args, cfg, layers, mtp, owners, spark_ranks, spark_bf16, ple_row_bytes,
+    host_owners_with_memory(args, cfg, layers, mtp, owners, heads, spark_ranks, spark_bf16, ple_row_bytes,
         host_embedding, cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?)
 }
 
-fn host_owners_with_memory(args: &EngineArgs, cfg: &Qwen4Config, layers: usize, mtp: bool, owners: usize,
+#[allow(clippy::too_many_arguments)]
+fn host_owners_with_memory(args: &EngineArgs, cfg: &Qwen4Config, layers: usize, mtp: bool, owners: usize, heads: bool,
     spark_ranks: usize, spark_bf16: bool, ple_row_bytes: Option<u64>, host_embedding: u64, memory: (u64, u64))
     -> Result<qwen4::QwenHost> {
     use qwen4::host::{HostMemory, PleHost, QwenHost, UploadInputs, mtp_pinned_logits_bytes, pinned_logits_bytes_rows, scoring_logits_bytes_rows};
@@ -542,7 +545,9 @@ fn host_owners_with_memory(args: &EngineArgs, cfg: &Qwen4Config, layers: usize, 
         .bounds_for_unit_prefill(cfg, decode_rows, unit_prefill)?;
     let (prefix_quota, prefix_chunk) = match &args.planner_host_prefix {
         Some((prefix, concurrency)) if prefix.prefix_cache_entries != 0 && prefix.host_cache_bytes.enabled() =>
-            qwen4::host::prefix_quota(qwen4::host::prefix_geometry(cfg, layers, mtp, args.kv_format)?,
+            qwen4::host::prefix_quota(if heads {
+                    qwen4::host::prefix_geometry_heads(cfg, layers, mtp, args.kv_format, decode_rows)?
+                } else { qwen4::host::prefix_geometry(cfg, layers, mtp, args.kv_format)? },
                 match prefix.host_cache_bytes { crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
                     crate::shared::prefix::HostBudget::Auto => None },
                 args.max_context as u64, *concurrency as u64, total)?,
@@ -597,7 +602,7 @@ pub(super) fn dual_experts(args: &EngineArgs, catalog: &cuteafd_loader_placement
     use cuteafd_loader_placement::formats::fp8_experts::Slicing;
     let decode_rows = args.resolved_decode_rows(args.slots.max(1) as u64)?;
     let rows = args.prefill_wave_rows().max(decode_rows);
-    let costs = qwen4::dual_expert_costs(catalog, layers)?;
+    let costs = qwen4::dual_expert_costs(catalog, layers, cuteafd_loader_placement::placement::AttentionPlacement::Layers)?;
     let wire = catalog.exl3().is_some();
     let (packages, backend_workspace) = if let Some(exl3) = catalog.exl3() {
         let name = exl3.package_name("qwen4");
@@ -649,13 +654,15 @@ pub(super) struct DualWeightPlan {
 }
 
 pub(super) fn dual_weights(args: &EngineArgs, checkpoint: &cuteafd_loader_placement::plan::Checkpoint,
-    cfg: &Qwen4Config, layers: usize, mtp: bool) -> Result<DualWeightPlan> {
-    use cuteafd_loader_qwen4::{families::qwen4::resident::checkpoint_resident_bytes, families::qwen4::resident::Qwen4Representation, families::qwen4::weight_layout::dual_arenas, families::qwen4::weight_layout::embedding_table_bytes};
+    cfg: &Qwen4Config, layers: usize, mtp: bool, attention: cuteafd_loader_placement::placement::AttentionPlacement) -> Result<DualWeightPlan> {
+    use cuteafd_loader_qwen4::{families::qwen4::resident::checkpoint_resident_bytes, families::qwen4::resident::Qwen4Representation, families::qwen4::weight_layout::dual_arenas, families::qwen4::weight_layout::embedding_table_bytes, families::qwen4::weight_layout::head_split_arenas};
     let selected = Qwen4Representation { fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head };
     let resident = checkpoint_resident_bytes(checkpoint, cfg, layers, mtp, selected)?;
     let embedding = if args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu {
         embedding_table_bytes(checkpoint)? } else { 0 };
-    let arenas = dual_arenas(checkpoint, cfg, &qwen4::dual_owners(layers), mtp, selected, embedding)?;
+    let arenas = if attention == cuteafd_loader_placement::placement::AttentionPlacement::Heads {
+        head_split_arenas(checkpoint, cfg, layers, mtp, selected, embedding)?
+    } else { dual_arenas(checkpoint, cfg, &qwen4::dual_owners(layers), mtp, selected, embedding)? };
     let fixed = qwen4::dual_projection_load_staging(selected);
     let layer_extra = qwen4::dual_ple_demands(cfg, layers, &resident)?;
     Ok(DualWeightPlan { resident, arenas, fixed, layer_extra })
@@ -1268,7 +1275,7 @@ mod tests {
             args.prefill_waves = waves as u8;
             args.local_experts = false;
             args.peers = Some("host0:9000".into());
-            let live = super::host_owners_with_memory(&args, &cfg, 1, false, 1, 1, false, None, 0, memory)?;
+            let live = super::host_owners_with_memory(&args, &cfg, 1, false, 1, false, 1, false, None, 0, memory)?;
             let report = testing::plan(dir.path(), &PlanOptions {
                 placement: ExpertPlacement::from_spark_ranks(1), decode_rows: Some(decode),
                 inventory_host_memory: Some(memory), mapped_scale_host_budget_bytes: Some(64 << 30),
@@ -1435,7 +1442,7 @@ mod tests {
         for capacity in [96u64 << 30, 192u64 << 30] {
             let onboard = Onboard::Auto;
             {
-                let mut inputs = qwen4::QwenDualInputs { decode_graphs: true, target_pool: None,
+                let mut inputs = qwen4::QwenDualInputs { attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers, decode_graphs: true, target_pool: None,
         experts: None,        blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native,
         resident_weight_limit: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(131_072),
                     owner_manifests: [None; 2],
@@ -1508,7 +1515,8 @@ mod tests {
                 args.fp8_decode = projections;
                 args.token_io.embed_placement = if host { crate::shared::token_io::EmbedPlacement::Host }
                     else { crate::shared::token_io::EmbedPlacement::Gpu };
-                let plan = super::dual_weights(&args, &checkpoint, &cfg, 2, false)?;
+                let plan = super::dual_weights(&args, &checkpoint, &cfg, 2, false,
+                    cuteafd_loader_placement::placement::AttentionPlacement::Layers)?;
                 assert_eq!(plan.resident.layer_bytes.len(), 2);
                 assert_eq!(plan.resident.target_bytes, plan.resident.entry_bytes
                     + plan.resident.layer_bytes.iter().sum::<u64>());
@@ -1532,7 +1540,8 @@ mod tests {
                 }
                 assert!(plan.fixed.iter().filter(|d| d.category != cuteafd_core::memory_layout::Category::Staging)
                     .all(|d| d.gpu == 0));
-                let plan = super::dual_weights(&args, &checkpoint, &cfg, 2, false)?;
+                let plan = super::dual_weights(&args, &checkpoint, &cfg, 2, false,
+                    cuteafd_loader_placement::placement::AttentionPlacement::Layers)?;
                 assert_eq!(plan.layer_extra.len(), 2);
                 assert!(plan.layer_extra.iter().all(Vec::is_empty));
                 let scales = plan.arenas.iter().flat_map(|(owner, arena)| arena.views().iter()
@@ -1670,16 +1679,17 @@ mod tests {
             assert!(report.placement_supported, "{:?}", report.hints);
             assert_eq!(report.attention_placement, cuteafd_loader_placement::placement::AttentionPlacement::Layers);
             let layout = report.memory_layout.unwrap();
-            let weights = super::dual_weights(&args, &checkpoint, &cfg, 4, mtp)?;
+            let weights = super::dual_weights(&args, &checkpoint, &cfg, 4, mtp,
+                cuteafd_loader_placement::placement::AttentionPlacement::Layers)?;
             let experts = super::dual_experts(&args, &catalog, 4)?;
             let mut fixed = weights.fixed;
             if mtp { fixed.extend(qwen4::dual_draft_demands(&catalog, &lib, args.prefill_rows as u64)?); }
-            let admission = super::inputs(&args, &cfg, 4, mtp, Some(&manifests[0]), None, 0)?;
+            let admission = super::inputs(&args, &cfg, 4, mtp, false, Some(&manifests[0]), None, 0)?;
             let host_embedding = if host {
                 u64::try_from(cuteafd_loader_qwen4::families::qwen4::weight_layout::embedding_table_bytes(&checkpoint)?)?
             } else { 0 };
-            let (runtime, solved) = qwen4::dual_admitted(&qwen4::QwenDualInputs { decode_graphs: true, target_pool: None,
-        experts: Some(qwen4::QwenExperts::read(&catalog, &lib, 4, 2, args.prefill_rows.max(64) as u64)?), blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!args.mtp_fp8_head),
+            let (runtime, solved) = qwen4::dual_admitted(&qwen4::QwenDualInputs { attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers, decode_graphs: true, target_pool: None,
+        experts: Some(qwen4::QwenExperts::read(&catalog, &lib, 4, 2, cuteafd_loader_placement::placement::AttentionPlacement::Layers, args.prefill_rows.max(64) as u64)?), blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!args.mtp_fp8_head),
         resident_weight_limit: None, context: cuteafd_loader_placement::placement::planner::Context::pinned(131_072), owner_manifests: manifests.each_ref().map(Some), admission,
                 gpus: [0, 1].map(|rank| GpuBudget { capacity_bytes: capacities[rank],
                     reserve_bytes: cuteafd_loader_placement::placement::reserve::gpu("qwen4"), baseline: Baseline::Measured { free_bytes: capacities[rank]
@@ -1689,7 +1699,7 @@ mod tests {
                 layer_extra: &weights.layer_extra, fixed, tp2_workspace: [0; 2],
                 pending_code_bytes: [0; 2], mark_slots: 0, max_context: 131072, requested_pool: None,
                 spark_ranks: 0, onboard: Onboard::Auto,
-                host: super::host_owners_with_memory(&args, &cfg, 4, mtp, 2, 0, false, None,
+                host: super::host_owners_with_memory(&args, &cfg, 4, mtp, 2, false, 0, false, None,
                     host_embedding, cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram)?, encoders: Default::default() })?;
             assert_eq!(solved.pool_policy, report.phase_ledger.as_ref().unwrap().pool_policy);
             // The layout target is uniform; an automatic pool then grows into memory.
@@ -1777,13 +1787,13 @@ mod tests {
                     "--prefill-waves", "1",
                     "--pool-tokens", &pool.unwrap_or(0).to_string(), "--gqa-kv-cache", &kv_format.to_string()])?.engine;
                 args.planner_mark_rule = Some(crate::shared::prefix::MarkRule { lanes: 1, entries: 0, budget_bytes: 0, host: false });
-                let inputs = super::inputs(&args, &cfg, cfg.layers, false, None, None, 0)?;
+                let inputs = super::inputs(&args, &cfg, cfg.layers, false, false, None, None, 0)?;
                 let arenas = cuteafd_loader_qwen4::families::qwen4::weight_layout::coordinator_arenas(&checkpoint,
                     &cfg, &vec![0; cfg.layers], 1, false, Default::default(),
                     cuteafd_loader_qwen4::families::qwen4::weight_layout::embedding_table_bytes(&checkpoint)?)?
                     .into_iter().map(|(_, arena)| arena).collect();
                 let planned = qwen4::QwenInputs { decode_graphs: true, target_pool: None,
-                    experts: Some(qwen4::QwenExperts::headers(&catalog, cfg.layers, 1)?),
+                    experts: Some(qwen4::QwenExperts::headers(&catalog, cfg.layers, 1, cuteafd_loader_placement::placement::AttentionPlacement::Layers, inputs.prefill_rows)?),
                     onboard: Default::default(), arenas, expert_arenas: vec![], preallocation: true, future: vec![],
                     blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!args.mtp_fp8_head),
                     loaded_weights: ResidentWeights(0), resident_weight_limit: Some(ResidentWeights::DEFAULT_LIMIT),
@@ -1795,7 +1805,7 @@ mod tests {
                     // placement, so both contracts charge the same pinned upload
                     // owners and their mapped-buffer page tables.
                     host: {
-                        let mut host = super::host_owners_with_memory(&args, &cfg, cfg.layers, false, 1, 0,
+                        let mut host = super::host_owners_with_memory(&args, &cfg, cfg.layers, false, 1, false, 0,
                             false, None, 0,
                             cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram)?;
                         host.table_reactor = cuteafd_loader_io::formats::mapped_table::table_reactor_workspace_bytes(
@@ -1854,7 +1864,7 @@ mod tests {
             assert_eq!(units, usize::from(explicit));
             for mtp in [false, true] {
                 let host = super::host_owners_with_memory(&args, &cfg, 4, mtp,
-                    1, 0, false, None, 0, (1 << 40, 1 << 40))?;
+                    1, false, 0, false, None, 0, (1 << 40, 1 << 40))?;
                 let flags = HostUploadFlags::new(cfg.architecture, 1, false, mtp, true);
                 let prefill = flags.workspace(&cfg, 4096, false, pages, pools, units, 1)?;
                 let mut tables = vec![("qwen4/owner-0/prefill/staging".into(), prefill.staging)];
@@ -1893,7 +1903,7 @@ mod tests {
                     args.peers = (sparks > 0).then(|| (0..sparks).map(|rank| format!("host{rank}:9000")).collect::<Vec<_>>().join(","));
                     let owners = if sparks == 0 { requested_gpus } else { 1 };
                     let host = super::host_owners_with_memory(&args, &cfg, 4, mtp,
-                        owners, sparks, false, None, 0, (1 << 40, 1 << 40))?;
+                        owners, false, sparks, false, None, 0, (1 << 40, 1 << 40))?;
                     let expected = if sparks > 0 && mtp { cfg.vocab_size as u64 * 4 } else { 0 };
                     assert_eq!(host.mtp_pinned_logits, expected);
                     assert_eq!(host.pinned_logits, owners as u64 * 65 * cfg.vocab_size as u64 * 4);
@@ -2116,7 +2126,7 @@ mod dual_push_tests {
         for (fp8_decode, fp8_head) in [(false, false), (true, false), (false, true), (true, true)] {
             let load = std::rc::Rc::new(DenseLoad::push(&library));
             let loader = super::super::weights::Qwen4Loader { library: &library, checkpoint: &checkpoint, fp8_decode,
-                fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(), dense: load.clone(), arenas: None };
+                fp8_scales: crate::shared::fp8_linear::Fp8Scales::Amax, stream: std::ptr::null_mut(), dense: load.clone(), arenas: None, half: None };
             let ranks: Vec<_> = (0..2).map(|id| (Device { library: &library, id }, std::ptr::null_mut())).collect();
             let model = loader.model_placed(&cfg, &owners, &ranks, true, fp8_head)?;
             let mut records = load.sink.as_ref().context("push sink")?.take_all();
@@ -2163,7 +2173,7 @@ mod dual_push_tests {
             &checkpoint, &cfg, &vec![0; cfg.layers], 1, false, rep, embedding,
         )?.into_iter().map(|(_, a)| a).collect();
         let make_single = |onboard: Onboard, spark_ranks: usize| -> anyhow::Result<_> {
-            let experts = q4::QwenExperts::headers(&catalog, cfg.layers, 1)?;
+            let experts = q4::QwenExperts::headers(&catalog, cfg.layers, 1, cuteafd_loader_placement::placement::AttentionPlacement::Layers, shape.unit_rows)?;
             let inputs = q4::QwenInputs {
                 decode_graphs: true, target_pool: None, experts: Some(experts), onboard,
                 arenas: arenas.clone(), expert_arenas: vec![], preallocation: true, future: vec![],
@@ -2205,13 +2215,14 @@ mod dual_push_tests {
         let dual_arenas = cuteafd_loader_qwen4::families::qwen4::weight_layout::dual_arenas(
             &checkpoint, &cfg, &q4::dual_owners(cfg.layers), false, rep, embedding,
         )?;
-        let costs = q4::dual_expert_costs(&catalog, cfg.layers)?;
+        let costs = q4::dual_expert_costs(&catalog, cfg.layers, cuteafd_loader_placement::placement::AttentionPlacement::Layers)?;
         let resident = cuteafd_loader_qwen4::families::qwen4::resident::checkpoint_resident_bytes(&checkpoint, &cfg, cfg.layers, false, rep)?;
         let extra = q4::dual_ple_demands(&cfg, cfg.layers, &resident)?;
         let make_dual = |onboard: Onboard, spark_ranks: usize| -> anyhow::Result<_> {
-            let experts = q4::QwenExperts::headers(&catalog, cfg.layers, 2)?;
+            let experts = q4::QwenExperts::headers(&catalog, cfg.layers, 2, cuteafd_loader_placement::placement::AttentionPlacement::Layers, shape.unit_rows)?;
             let headroom = cuteafd_loader_placement::placement::reserve::gpu("qwen4");
             let inputs = q4::QwenDualInputs {
+                attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers,
                 decode_graphs: true, target_pool: None, experts: Some(experts),
                 blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
                 resident_weight_limit: None,
@@ -2261,7 +2272,7 @@ mod dual_push_tests {
         local_args.local_experts = true;
         let local_shape = PrefillShape { unit_rows: 4096, waves: 1 }.validate()?;
         let make_single_local = || -> anyhow::Result<_> {
-            let experts = q4::QwenExperts::headers(&catalog, cfg.layers, 1)?;
+            let experts = q4::QwenExperts::headers(&catalog, cfg.layers, 1, cuteafd_loader_placement::placement::AttentionPlacement::Layers, local_shape.unit_rows)?;
             let inputs = q4::QwenInputs {
                 decode_graphs: true, target_pool: None, experts: Some(experts), onboard: Onboard::Auto,
                 arenas: arenas.clone(), expert_arenas: vec![], preallocation: true, future: vec![],
@@ -2381,4 +2392,68 @@ mod dual_push_tests {
         Ok(())
     }
 
+}
+
+#[cfg(test)]
+mod head_split_host_prefix_tests {
+    use cuteafd_core::GqaRowServingLayout;
+    use cuteafd_engine::prefix::{FamilyLayout, MarkStore, ReuseRule};
+    use cuteafd_loader_qwen4::{families::qwen4::Qwen4Config, placement::families::qwen4::host};
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)] prefix: crate::shared::prefix::PrefixArgs,
+        #[command(flatten)] engine: super::super::EngineArgs,
+    }
+
+    /// Review #3387: the head split's snapshots hold both GPUs' halves, each with its own index keys and tails.
+    /// Admission must charge the host tier at those strides, or the runtime's automatic quota (whenever it
+    /// stays below the 32 GiB cap) exceeds the admitted one and `validate_admitted_host` refuses the launch.
+    #[test]
+    fn head_split_host_prefix_admits_what_the_runtime_resolves() -> anyhow::Result<()> {
+        use clap::Parser;
+        let mut config = cuteafd_loader_placement::plan::testing::qwen4_config(48);
+        config["text_config"]["mtp_num_hidden_layers"] = serde_json::json!(1);
+        let cfg = Qwen4Config::from_hf(&config)?;
+        anyhow::ensure!(cfg.mtp_layers == 1, "the test model has its MTP layer");
+        let memory = cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram;
+        let mut below_cap = 0;
+        for kv in [GqaRowServingLayout::Fp8, GqaRowServingLayout::Bf16] {
+            for (concurrency, context) in [(1usize, 32_768usize), (1, 131_072), (4, 131_072), (16, 131_072)] {
+                let cli = Cli::try_parse_from(["serve", "--snapshot", "/absent", "--native-lib", "/absent/native.so",
+                    "--slots", &concurrency.to_string(), "--max-context-tokens", &context.to_string(),
+                    "--gqa-kv-cache", &kv.to_string(), "--host-cache-bytes", "auto"])?;
+                let (mut args, mut prefix) = (cli.engine, cli.prefix);
+                prefix.resolve_entries(concurrency);
+                args.planner_host_prefix = Some((prefix.clone(), concurrency));
+                let decode_rows = args.resolved_decode_rows(args.slots.max(1) as u64)?;
+                // What the runtime resolves over the head split's own layout (Qwen4Prefix::geometry, pinned to
+                // prefix_geometry_heads by the engine_heads fixture test).
+                let geometry = host::prefix_geometry_heads(&cfg, cfg.layers, true, kv, decode_rows)
+                    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+                let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(false, true),
+                    page_rows: usize::try_from(geometry.unit_rows)?, pages: 1, page_bytes: usize::try_from(geometry.page_bytes)?,
+                    mark_bytes: usize::try_from(geometry.mark_bytes)?, draft_bytes: 0, rule: ReuseRule::EXACT,
+                    mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 };
+                let runtime = prefix.resolve_host_config_with(layout, context, concurrency,
+                    || Ok(crate::shared::prefix::budget::HostMemory { total: memory.0, available: memory.1 }))?
+                    .expect("an automatic host tier").bytes;
+                let quota = |heads| super::host_owners_with_memory(&args, &cfg, cfg.layers, true, 2, heads, 0, false, None, 0, memory)
+                    .map(|host| host.prefix_quota);
+                let (split, whole) = (quota(true)?, quota(false)?);
+                assert!(runtime <= split, "{kv} C{concurrency}/{context}: runtime {runtime} above admitted {split}");
+                assert_eq!(split, runtime, "{kv} C{concurrency}/{context}");
+                if runtime < cuteafd_core::prefix::default_host_cache_bytes(memory.0) {
+                    // Below the cap the whole-layer price was too small: the old admission refused at startup.
+                    assert!(whole < runtime, "{kv} C{concurrency}/{context}: whole {whole}, runtime {runtime}");
+                    below_cap += 1;
+                }
+                // Marks: one stride over both GPUs, as Qwen4Prefix stores it.
+                let slots = args.planned_mark_slots(geometry.mark_bytes)?;
+                assert_eq!(super::inputs(&args, &cfg, cfg.layers, true, true, None, None, 0)?.mark_bytes, slots * geometry.mark_bytes);
+            }
+        }
+        assert!(below_cap >= 6, "the cases below the 32 GiB cap: {below_cap}");
+        Ok(())
+    }
 }

@@ -3177,6 +3177,31 @@ def qwen4_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
     return out
 
 
+def qwen4_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
+    """One GPU's share of a two-GPU Flash Next head split (``g`` the half geometry: half the attention
+    and GDN heads, half the shared-expert intermediate): GDN (a partial over its value heads) and its
+    verify-by-replay commit, the attention in-projection, the compact-index KV writer (its K/V records
+    hold the GPU's one KV head; the indexer, its pooled keys and tails stay whole), sparse GQA and
+    o_proj (a partial over its heads), and the shared expert (a partial over its intermediate). The
+    partials are FP32. Hyper-connections, the indexer, the index tails' commit, router, expert input,
+    PLE, head and MTP feedback stay the whole model's programs. BF16 projections, BF16 and FP8 KV, up
+    to ``decode_rows`` rows in a decode step."""
+    from b12x.integration.cuteafd import qwen4, qwen4_attention, qwen4_gdn
+
+    keep = {"gdn_commit", "attn_post_c", "attn_post_c_kv_fp8",
+            *(f"{op}_m{rows}" for rows in (decode_rows, prefill_rows)
+              for op in ("attn_projection", "sparse_gqa", "sparse_gqa_kv_fp8"))}
+    programs = [item for item in qwen4_programs(g, decode_rows, prefill_rows, max_context) if item[0] in keep]
+    partials = [("shared", "shared", {}, qwen4.compile_qwen4_shared_aot)]
+    for rows in (decode_rows, prefill_rows):
+        partials += [(f"gdn_m{rows}", "gdn", {"max_rows": rows}, qwen4_gdn.compile_qwen4_gdn_aot),
+                     (f"attn_o_m{rows}", "attn_o", {"max_rows": rows}, qwen4_attention.compile_qwen4_attn_o_aot)]
+    for suffix, op, params, compile_fn in partials:
+        params["output_dtype"] = "float32"
+        programs.append((suffix, op, params, functools.partial(compile_fn, g, **params)))
+    return programs
+
+
 def qwen_dense_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, norm_dtype):
     """Ordinary residual, native checkpoint projections and unrestricted full attention."""
     from b12x.integration.cuteafd import qwen_dense as dense
@@ -3346,7 +3371,7 @@ def dense_family_scopes(families, exlr8_family):
 
 VALID_GEOMETRIES = frozenset((
     "flash", "flash2", "pro", "pro2", "glm", "glm2", "mimo", "mimo2", "mimop",
-    "mimop2", "mimof", "mimof2", "glmf", "glmf2", "qwen4", "qwen35", "qwen38",
+    "mimop2", "mimof", "mimof2", "glmf", "glmf2", "qwen4", "qwen42", "qwen35", "qwen38",
     "step5", "step52", "muse", "muse2", "ml4", "expert_partial", "expert_reply", *ERGO_AOT_FAMILIES,
     "native_experts", "exlr8", "exlr8_dense", "minimax", "inkling2", "inkling2_mini",
     "qwen4moe", "qwen4moe_fp8",
@@ -3811,6 +3836,14 @@ def build_worklist(args, props):
             manifest["family_capacities"][name] = {"max_context": extent}
             work += [(name, *item) for item in step5_programs(heads, args.prefill_rows, extent, p3c_k3_kv=getattr(args, "p3c_k3_kv", False))]
             continue
+        if name == "qwen42":
+            # One GPU of Flash Next's two-GPU head split; needs a pin with the half geometry.
+            from b12x.integration.cuteafd._common import qwen4_tp2_half
+            half, extent = qwen4_tp2_half(), geometry_context(name, args.max_context)
+            manifest["families"][name] = dict(vars(half))
+            manifest["family_capacities"][name] = {"max_context": extent}
+            work += [(name, *item) for item in qwen4_head_split_programs(half, args.decode_rows, args.prefill_rows, extent)]
+            continue
         # mimop2: V2.6 Pro split over two GPUs by heads (64 query / 4 KV heads each, the
         # dense MLP by intermediate).
         mimo2 = dataclasses.replace(MIMO_V2_FLASH, name="mimo_v2_flash_tp2", heads=MIMO_V2_FLASH.heads // 2,
@@ -4011,7 +4044,7 @@ def build_worklist(args, props):
             work += [(family, *item) for item in segments]
             manifest["families"][family]["programs"] += [f"{family}_{item[0]}" for item in segments]
     # Append shared drafter exports after all existing objects: table indices stay stable.
-    if any(name in geometries for name in ("glm", "glm2", "glmf", "glmf2", "mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2", "qwen4", "qwen35", "qwen38", "kimik3", "kimik31", "ml4", "muse", "muse2", "step5", "step52")):
+    if any(name in geometries for name in ("glm", "glm2", "glmf", "glmf2", "mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2", "qwen4", "qwen42", "qwen35", "qwen38", "kimik3", "kimik31", "ml4", "muse", "muse2", "step5", "step52")):
         work += shared_draft_bf16_work()
         work += [("draft_bf16", f"k{k}_n{n}_f32", "bf16_projection", {"max_rows": 4096},
                   lambda k=k, n=n: compile_draft_bf16_projection(k, n, "f32"))
@@ -4555,7 +4588,7 @@ def parse_args(argv=None):
                              "glm2 (GLM 5.x, one GPU of a two-GPU head split), mimo (MiMo V2 Flash), mimop (MiMo V2.6 Pro), "
                              "mimop2 (V2.6 Pro, one GPU of a two-GPU head split), mimof/mimof2 (V2.6 Flash MOPD), "
                              "glmf (GLM 5.3 Flash), glmf2 (GLM 5.3 Flash, one GPU of a two-GPU head split), "
-                             "qwen4 (Qwen 3.8 Flash Next), qwen35 (Qwen 3.5 9B), qwen38 (Qwen 3.8 27B), "
+                             "qwen4 (Qwen 3.8 Flash Next), qwen42 (Flash Next, one GPU of a two-GPU head split), qwen35 (Qwen 3.5 9B), qwen38 (Qwen 3.8 27B), "
                              "kimik3 (Kimi K3 KDA, 48 heads per TP2 rank), "
                              "step5/step52 (Step-5 full/two-GPU head split), exlr8 (the fork's EXLR8 programs "
                              "for --exlr8-role, after every other family), exlr8_dense (shared native dense operands), minimax (vendor MXFP8 A8), "
@@ -4629,7 +4662,7 @@ def main() -> None:
         raise SystemExit("EXLR8 requires explicit --exlr8-family glm and/or glmf")
     if not geometries or any(name not in VALID_GEOMETRIES for name in geometries):
         raise SystemExit("--geometry takes flash, flash2, pro, pro2, glm, glm2, mimo, mimo2, mimop, mimop2, mimof, mimof2, "
-                         "glmf, glmf2, qwen4, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, ernie55f, lfm3, ling3, ling32, qwen4moe and/or qwen4moe_fp8")
+                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, ernie55f, lfm3, ling3, ling32, qwen4moe and/or qwen4moe_fp8")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
     if args.allow_nondeterministic_dsa_topk:
