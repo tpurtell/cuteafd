@@ -18,9 +18,9 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::{
     nemochonk::{
         self, GdpCoreBatch, GdpCoreWeights, IndexTopKBatch, KvCacheWriteBatch,
-        Mxfp8ProjectionBatch, NemoChonkIndexQQuant, NemoChonkKvCacheWrite, NemoChonkMqaMode,
-        NemoChonkProjectionOutput, NemoChonkSparseMqa, SparseMqaBatch, WideResidualReadNormBatch,
-        WideResidualSecondRead, WideResidualWriteBatch,
+        Mxfp8ProjectionBatch, NemoChonkClampedRelu2, NemoChonkIndexQQuant, NemoChonkKvCacheWrite,
+        NemoChonkMqaMode, NemoChonkProjectionOutput, NemoChonkSparseMqa, SparseMqaBatch,
+        WideResidualReadNormBatch, WideResidualSecondRead, WideResidualWriteBatch,
     },
     CuteafdDeviceBuffer as Buffer, NativeLibrary,
 };
@@ -225,6 +225,111 @@ pub unsafe fn project_linear(
             Ok(())
         }
     }
+}
+
+/// Project `input -> out_f32` (`F32 [rows, n]`) for TP2 split-output projections
+/// (`dense_ffn.w2`, `shared_experts.w2`) so rank partials reduce in FP32 with a single
+/// final BF16 narrow under both `original` (BF16) and Ask #301 `fp8-compact` (MXFP8).
+///
+/// # Safety
+/// All operand buffers are live on `stream`'s device and retained until stream drain.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn project_linear_f32(
+    phase: &PhasePrograms<'_>,
+    ws: &Workspace<'_>,
+    rows: usize,
+    sm_count: usize,
+    linear: LinearWeight,
+    input: Buffer,
+    input_slot: usize,
+    out_f32: Buffer,
+    reuse_quantized_records: bool,
+    stream: *mut c_void,
+) -> Result<()> {
+    match linear {
+        LinearWeight::Bf16 { weight, k, n } => {
+            let prog = phase.bf16(k, n, NemoChonkProjectionOutput::F32)?;
+            unsafe { prog.launch(rows, input, weight, out_f32, stream)? };
+            Ok(())
+        }
+        LinearWeight::Mxfp8 { payload, scales, k, n } => {
+            let mxfp8 = phase
+                .mxfp8
+                .as_ref()
+                .context("MXFP8 linear weight mounted without bound MXFP8 programs")?;
+            let cta_limit = i32::try_from(sm_count.saturating_mul(4).max(1))
+                .context("MXFP8 cta_limit overflow")?;
+            let rot_ptr = view(ws.plane("rotated_inputs")?, input_slot * 8, 8)?;
+            let scratch = ws.plane("scratch")?;
+            let rec_bytes = nemochonk::dense_mxfp8_record_bytes(rows, k)?;
+            let records = view(scratch, 0, rec_bytes)?;
+            if !reuse_quantized_records {
+                let quant = mxfp8
+                    .quant
+                    .get(&k)
+                    .with_context(|| format!("missing MXFP8 quantizer for K={k}"))?;
+                unsafe { quant.launch(rows, cta_limit, rot_ptr, records, stream)? };
+            }
+            let proj = mxfp8
+                .proj
+                .get(&(k, n))
+                .with_context(|| format!("missing MXFP8 projection for K={k}, N={n}"))?;
+            unsafe {
+                proj.launch(
+                    Mxfp8ProjectionBatch {
+                        rows,
+                        cta_limit,
+                        rotated_inputs: rot_ptr,
+                        payload,
+                        scales,
+                        records,
+                        output: out_f32,
+                    },
+                    stream,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Deterministically sum rank-0 and rank-1 F32 partials (`rank0 + rank1`) into `ws.plane("sum")`
+/// and narrow once to BF16 in `out_bf16`. Strictly elementwise (batch-row-count invariant).
+///
+/// # Safety
+/// All operand buffers are live, disjoint where required, and ordered on `stream`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn reduce_f32_to_bf16(
+    phase: &PhasePrograms<'_>,
+    ws: &Workspace<'_>,
+    rank: usize,
+    local_f32: Buffer,
+    peer_f32: Buffer,
+    out_bf16: Buffer,
+    count: usize,
+    stream: *mut c_void,
+) -> Result<()> {
+    let (add, narrow) = phase
+        .reduce
+        .as_ref()
+        .context("TP2 F32 partial reduction requires bound f32_add and f32_bf16_narrow")?;
+    let f32_bytes = count.checked_mul(4).context("TP2 F32 partial extent overflow")?;
+    let bf16_bytes = count.checked_mul(2).context("TP2 BF16 narrow extent overflow")?;
+    ensure!(
+        local_f32.bytes >= f32_bytes && peer_f32.bytes >= f32_bytes && out_bf16.bytes >= bf16_bytes,
+        "TP2 F32 reduction buffer smaller than {count} elements"
+    );
+    let sum = view(ws.plane("sum")?, 0, f32_bytes)?;
+    let (rank0, rank1) = if rank == 0 {
+        (local_f32, peer_f32)
+    } else {
+        (peer_f32, local_f32)
+    };
+    unsafe {
+        add.launch(rank0, rank1, sum, count, stream)?;
+        narrow.launch(sum.ptr, out_bf16.ptr, count, stream)?;
+    }
+    Ok(())
 }
 
 /// Broadcast `[rows, dim]` BF16 embeddings into `[rows, 3, dim]` `wide_residual` streams.
@@ -502,6 +607,7 @@ pub unsafe fn run_dsa_attention(
 pub struct LocalLatentCoord<'r, 'a, FCombine> {
     pub cfg: &'r NemoChonkConfig,
     pub phase: &'r PhasePrograms<'a>,
+    pub clamped_relu2_shared: &'r NemoChonkClampedRelu2<'a>,
     pub ws: &'r Workspace<'a>,
     pub moe: MoeCoreWeights,
     pub experts: &'r mut RoutedExperts<'a>,
@@ -534,6 +640,8 @@ where
     pub fn run(
         cfg: &'r NemoChonkConfig,
         phase: &'r PhasePrograms<'a>,
+        clamped_relu2_shared: &'r NemoChonkClampedRelu2<'a>,
+        shared_w: usize,
         ws: &'r Workspace<'a>,
         moe: MoeCoreWeights,
         experts: &'r mut RoutedExperts<'a>,
@@ -550,12 +658,12 @@ where
         stream: *mut c_void,
         combine: FCombine,
     ) -> Result<()> {
-        let shared_w = cfg.moe.expert_hidden_dim * cfg.moe.num_shared_experts;
         let st = carve_ffn_stage(ws, cfg, shared_w, rows)?;
         let shared_out = shared_out_override.unwrap_or(st[1]);
         let mut coord = Self {
             cfg,
             phase,
+            clamped_relu2_shared,
             ws,
             moe,
             experts,
@@ -659,7 +767,7 @@ where
         routes: Self::Routes,
         latent: Self::LatentInput,
     ) -> Result<Self::SparkTicket> {
-        ensure!(!self.is_mtp, "NemoChonk MTP routed experts stay on RTX GPU 0");
+        ensure!(!self.is_mtp, "NemoChonk MTP routed experts stay on the head RTX GPU");
         let wave = unsafe {
             self.experts.dispatch_spark(
                 &self.phase.expert_input_quant,
@@ -692,8 +800,7 @@ where
                 false,
                 self.stream,
             )?;
-            self.phase
-                .clamped_relu2_shared
+            self.clamped_relu2_shared
                 .launch(self.rows, self.act, self.act, self.stream)?;
             project_linear(
                 self.phase,
@@ -780,17 +887,28 @@ impl<'a> StepCtx<'_, 'a> {
         self.cfg.wide_residual.retention_max_forget as f32
     }
 
-    /// Run one trunk block's mixer (`GDP` or `DSA Sparse MQA`), preserving pre-attention
-    /// `shortcut_in` inside `ws.plane("update")` when the block has `shortcut_moe_pos1`.
+    /// Per-rank FFN intermediate width (`hidden_dim / ranks` for dense, `(expert_hidden_dim *
+    /// num_shared_experts) / ranks` for trunk shared experts).
+    pub fn ffn_act_width(&self, dense: bool) -> Result<usize> {
+        let full = if dense {
+            self.cfg.hidden_dim
+        } else {
+            self.cfg.moe.expert_hidden_dim * self.cfg.moe.num_shared_experts
+        };
+        let ranks = self.phase.ranks;
+        ensure!(
+            ranks > 0 && full % ranks == 0,
+            "NemoChonk FFN width {full} not divisible by ranks {ranks}"
+        );
+        Ok(full / ranks)
+    }
+
+    /// Pre-mixer wide-residual read into `x` (plus pre-attention shortcut MoE read into `update`
+    /// when the block has `shortcut_moe_pos1`).
     ///
     /// # Safety
-    /// All workspace, weight, state, and cache operands are valid on `self.stream`.
-    pub unsafe fn run_mixer(
-        &self,
-        block_idx: usize,
-        gdp: Option<GdpBatch>,
-        dsa: Option<DsaBatch>,
-    ) -> Result<()> {
+    /// All workspace and weight operands are live on `self.stream`.
+    pub unsafe fn wide_read_mixer(&self, block_idx: usize) -> Result<()> {
         let block = self
             .cfg
             .blocks
@@ -800,12 +918,10 @@ impl<'a> StepCtx<'_, 'a> {
         let sub = block.mixer_sublayer;
         let streams = self.wide_residual()?;
         let x = self.ws.rows("x", 0, self.rows, d, 2)?;
-        let delta = self.ws.rows("delta", 0, self.rows, d, 2)?;
         let update = self.ws.rows("update", 0, self.rows, d, 2)?;
         let attn_conn = self.weights.attention_conn(sub)?;
         let attn_norm = self.weights.attention_norm(sub)?;
 
-        // 1. Pre-mixer wide-residual read (+ simultaneous shortcut MoE pre-attention read!).
         let has_shortcut = matches!(block.ffn, BlockFfn::Moe { .. }) && self.cfg.moe.shortcut_moe_pos1;
         if has_shortcut {
             let BlockFfn::Moe { sublayer: moe_sub } = block.ffn else {
@@ -855,111 +971,169 @@ impl<'a> StepCtx<'_, 'a> {
                 )?;
             }
         }
+        Ok(())
+    }
 
-        // 2. Mixer forward into `delta`.
-        match block.mixer {
-            BlockMixer::Gdp => {
-                let b = gdp.context("GDP block missing GdpBatch")?;
-                let gw = self.weights.gdp(sub)?;
-                let g = &self.cfg.gdp;
-                let conv_w = g.conv_dim();
-                let out_w = g.out_dim();
-                let heads = g.n_qk_heads;
-                let beta_w = heads * g.num_householder;
-                let st = self.ws.stage(
-                    self.rows,
-                    &[
-                        conv_w * 2, // 0: mixed_qkv
-                        out_w * 2,  // 1: gate
-                        out_w * 2,  // 2: gdp_out
-                        beta_w * 2, // 3: beta_logits
-                        heads * 2,  // 4: decay
-                    ],
-                )?;
-                let (mixed_qkv, gate, gdp_out, beta_logits, decay) =
-                    (st[0], st[1], st[2], st[3], st[4]);
-                let slots = self.ws.rows("gdp.slots", 0, self.rows, 1, 4)?;
-                let seq_first = self.ws.rows("gdp.first", 0, self.rows, 1, 4)?;
-                unsafe {
-                    self.phase
-                        .bf16(d, conv_w, NemoChonkProjectionOutput::Bf16)?
-                        .launch(self.rows, x, gw.wqkv, mixed_qkv, self.stream)?;
-                    self.phase
-                        .bf16(d, out_w, NemoChonkProjectionOutput::Bf16)?
-                        .launch(self.rows, x, gw.wo_gate, gate, self.stream)?;
-                    self.phase
-                        .bf16(d, heads, NemoChonkProjectionOutput::Bf16)?
-                        .launch(self.rows, x, gw.w_decay, decay, self.stream)?;
-                    self.phase
-                        .bf16(d, beta_w, NemoChonkProjectionOutput::Bf16)?
-                        .launch(self.rows, x, gw.w_beta, beta_logits, self.stream)?;
-                    self.phase.gdp_core.launch(
-                        GdpCoreWeights {
-                            conv_w: gw.conv_w,
-                            a_log: gw.a_log,
-                            dt_bias: gw.dt_bias,
-                            norm_w: gw.o_norm,
-                        },
-                        GdpCoreBatch {
-                            rows: self.rows,
-                            state_slots: b.state_slots,
-                            speculative: b.speculative,
-                            mixed_qkv,
-                            gate,
-                            decay,
-                            beta_logits,
-                            conv_state: b.conv_state,
-                            state: b.state,
-                            slots,
-                            seq_first,
-                            out: gdp_out,
-                            replay: b.replay,
-                            scratch: b.scratch,
-                        },
-                        self.stream,
-                    )?;
-                    self.phase
-                        .bf16(out_w, d, NemoChonkProjectionOutput::Bf16)?
-                        .launch(self.rows, gdp_out, gw.wo, delta, self.stream)?;
-                }
-            }
-            BlockMixer::Dsa {
-                has_indexer,
-                indexer_source_block,
-            } => {
-                let b = dsa.context("DSA block missing DsaBatch")?;
-                let dsa_w = self.weights.dsa(self.cfg, sub, has_indexer)?;
-                unsafe {
-                    run_dsa_attention(
-                        self.cfg,
-                        self.phase,
-                        &self.phase.kv_write,
-                        &self.phase.sparse_mqa,
-                        self.ws,
-                        &dsa_w,
-                        b,
-                        block_idx,
-                        indexer_source_block,
-                        self.cfg.dsa.n_heads,
-                        self.cfg.dsa.norm_eps as f32,
-                        self.cfg.dsa.topk,
-                        self.rows,
-                        self.sm_count,
-                        delta,
-                        self.stream,
-                    )?;
-                }
-            }
+    /// Execute one rank's GDP mixer body (`[n_qk_heads/ranks, n_v_heads/ranks]`) from `x` into
+    /// `out` (`BF16 [rows, D]` when `!f32_out`, `F32 [rows, D]` partial when `f32_out`).
+    ///
+    /// # Safety
+    /// All workspace, weight, and GDP state operands are live on `self.stream`.
+    pub unsafe fn run_gdp_body(
+        &self,
+        block_idx: usize,
+        b: GdpBatch,
+        out: Buffer,
+        f32_out: bool,
+    ) -> Result<()> {
+        let block = self
+            .cfg
+            .blocks
+            .get(block_idx)
+            .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
+        ensure!(
+            matches!(block.mixer, BlockMixer::Gdp),
+            "NemoChonk run_gdp_body called on non-GDP block {block_idx}"
+        );
+        let d = self.cfg.dim;
+        let sub = block.mixer_sublayer;
+        let ranks = self.phase.ranks;
+        let x = self.ws.rows("x", 0, self.rows, d, 2)?;
+        let gw = self.weights.gdp(sub)?;
+        let g = &self.cfg.gdp;
+        ensure!(
+            ranks > 0
+                && g.n_qk_heads % ranks == 0
+                && g.conv_dim() % ranks == 0
+                && g.out_dim() % ranks == 0,
+            "NemoChonk GDP head geometry not divisible by ranks {ranks}"
+        );
+        let heads = g.n_qk_heads / ranks;
+        let conv_w = g.conv_dim() / ranks;
+        let out_w = g.out_dim() / ranks;
+        let beta_w = heads * g.num_householder;
+        let st = self.ws.stage(
+            self.rows,
+            &[
+                conv_w * 2, // 0: mixed_qkv
+                out_w * 2,  // 1: gate
+                out_w * 2,  // 2: gdp_out
+                beta_w * 2, // 3: beta_logits
+                heads * 2,  // 4: decay
+            ],
+        )?;
+        let (mixed_qkv, gate, gdp_out, beta_logits, decay) = (st[0], st[1], st[2], st[3], st[4]);
+        let slots = self.ws.rows("gdp.slots", 0, self.rows, 1, 4)?;
+        let seq_first = self.ws.rows("gdp.first", 0, self.rows, 1, 4)?;
+        let wo_out = if f32_out {
+            NemoChonkProjectionOutput::F32
+        } else {
+            NemoChonkProjectionOutput::Bf16
+        };
+        unsafe {
+            self.phase
+                .bf16(d, conv_w, NemoChonkProjectionOutput::Bf16)?
+                .launch(self.rows, x, gw.wqkv, mixed_qkv, self.stream)?;
+            self.phase
+                .bf16(d, out_w, NemoChonkProjectionOutput::Bf16)?
+                .launch(self.rows, x, gw.wo_gate, gate, self.stream)?;
+            self.phase
+                .bf16(d, heads, NemoChonkProjectionOutput::Bf16)?
+                .launch(self.rows, x, gw.w_decay, decay, self.stream)?;
+            self.phase
+                .bf16(d, beta_w, NemoChonkProjectionOutput::Bf16)?
+                .launch(self.rows, x, gw.w_beta, beta_logits, self.stream)?;
+            self.phase.gdp_core.launch(
+                GdpCoreWeights {
+                    conv_w: gw.conv_w,
+                    a_log: gw.a_log,
+                    dt_bias: gw.dt_bias,
+                    norm_w: gw.o_norm,
+                },
+                GdpCoreBatch {
+                    rows: self.rows,
+                    state_slots: b.state_slots,
+                    speculative: b.speculative,
+                    mixed_qkv,
+                    gate,
+                    decay,
+                    beta_logits,
+                    conv_state: b.conv_state,
+                    state: b.state,
+                    slots,
+                    seq_first,
+                    out: gdp_out,
+                    replay: b.replay,
+                    scratch: b.scratch,
+                },
+                self.stream,
+            )?;
+            self.phase
+                .bf16(out_w, d, wo_out)?
+                .launch(self.rows, gdp_out, gw.wo, out, self.stream)?;
         }
+        Ok(())
+    }
 
-        // 3. Post-mixer wide-residual write (in-place on `wide_residual`).
+    /// Execute one whole-layer DSA Sparse MQA + FP8 Indexer mixer body from `x` into `out` (`BF16 [rows, D]`).
+    ///
+    /// # Safety
+    /// All workspace, weight, and DSA cache operands are live on `self.stream`.
+    pub unsafe fn run_dsa_body(&self, block_idx: usize, b: DsaBatch, out: Buffer) -> Result<()> {
+        let block = self
+            .cfg
+            .blocks
+            .get(block_idx)
+            .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
+        let BlockMixer::Dsa {
+            has_indexer,
+            indexer_source_block,
+        } = block.mixer
+        else {
+            bail!("NemoChonk run_dsa_body called on non-DSA block {block_idx}");
+        };
+        let dsa_w = self.weights.dsa(self.cfg, block.mixer_sublayer, has_indexer)?;
+        unsafe {
+            run_dsa_attention(
+                self.cfg,
+                self.phase,
+                &self.phase.kv_write,
+                &self.phase.sparse_mqa,
+                self.ws,
+                &dsa_w,
+                b,
+                block_idx,
+                indexer_source_block,
+                self.cfg.dsa.n_heads,
+                self.cfg.dsa.norm_eps as f32,
+                self.cfg.dsa.topk,
+                self.rows,
+                self.sm_count,
+                out,
+                self.stream,
+            )
+        }
+    }
+
+    /// Post-mixer wide-residual write (in-place on `wide_residual`) from `update` (`BF16 [rows, D]`).
+    ///
+    /// # Safety
+    /// All operands are live on `self.stream`.
+    pub unsafe fn wide_write_mixer(&self, block_idx: usize, update: Buffer) -> Result<()> {
+        let block = self
+            .cfg
+            .blocks
+            .get(block_idx)
+            .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
+        let streams = self.wide_residual()?;
+        let attn_conn = self.weights.attention_conn(block.mixer_sublayer)?;
         unsafe {
             self.phase.wide_write.launch(
                 WideResidualWriteBatch {
                     rows: self.rows,
                     max_forget: self.max_forget(),
                     streams,
-                    update: delta,
+                    update,
                     extra_update: None,
                     write_logit: attn_conn.write_logit,
                     retention_logit: attn_conn.retention_logit,
@@ -971,8 +1145,346 @@ impl<'a> StepCtx<'_, 'a> {
         Ok(())
     }
 
+    /// Run one trunk block's mixer (`GDP` or `DSA Sparse MQA`) on 1 GPU, preserving pre-attention
+    /// `shortcut_in` inside `ws.plane("update")` when the block has `shortcut_moe_pos1`.
+    ///
+    /// # Safety
+    /// All workspace, weight, state, and cache operands are valid on `self.stream`.
+    pub unsafe fn run_mixer(
+        &self,
+        block_idx: usize,
+        gdp: Option<GdpBatch>,
+        dsa: Option<DsaBatch>,
+    ) -> Result<()> {
+        let block = self
+            .cfg
+            .blocks
+            .get(block_idx)
+            .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
+        let delta = self.ws.rows("delta", 0, self.rows, self.cfg.dim, 2)?;
+        unsafe {
+            self.wide_read_mixer(block_idx)?;
+            match block.mixer {
+                BlockMixer::Gdp => {
+                    let b = gdp.context("GDP block missing GdpBatch")?;
+                    self.run_gdp_body(block_idx, b, delta, false)?;
+                }
+                BlockMixer::Dsa { .. } => {
+                    let b = dsa.context("DSA block missing DsaBatch")?;
+                    self.run_dsa_body(block_idx, b, delta)?;
+                }
+            }
+            self.wide_write_mixer(block_idx, delta)
+        }
+    }
+
+    /// Execute one rank's Dense ClampedReLU2 FFN body (`wide_read -> w1 -> clamped_relu2 -> w2`)
+    /// into `out` (`BF16 [rows, D]` when `!f32_out`, `F32 [rows, D]` partial when `f32_out`).
+    ///
+    /// # Safety
+    /// All workspace and weight operands are live on `self.stream`.
+    pub unsafe fn run_dense_body(&self, block_idx: usize, out: Buffer, f32_out: bool) -> Result<()> {
+        let block = self
+            .cfg
+            .blocks
+            .get(block_idx)
+            .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
+        let BlockFfn::Dense { sublayer } = block.ffn else {
+            bail!("NemoChonk run_dense_body called on non-dense block {block_idx}");
+        };
+        let d = self.cfg.dim;
+        let streams = self.wide_residual()?;
+        let x = self.ws.rows("x", 0, self.rows, d, 2)?;
+        let ffn_conn = self.weights.ffn_conn(sublayer)?;
+        let ffn_norm = self.weights.ffn_norm(sublayer)?;
+        let ClampedFfnWeights { w1, w2 } = self.weights.dense_ffn(self.cfg, sublayer)?;
+        let st = carve_ffn_stage(self.ws, self.cfg, self.ffn_act_width(true)?, self.rows)?;
+        let act = st[0];
+        unsafe {
+            self.phase.wide_read.launch(
+                WideResidualReadNormBatch {
+                    rows: self.rows,
+                    eps: self.eps(),
+                    streams,
+                    read_logit: ffn_conn.read_logit,
+                    weight: ffn_norm,
+                    out: x,
+                    quant: None,
+                    second: None,
+                },
+                self.stream,
+            )?;
+            project_linear(
+                self.phase,
+                self.ws,
+                self.rows,
+                self.sm_count,
+                w1,
+                x,
+                SLOT_X,
+                act,
+                false,
+                self.stream,
+            )?;
+            self.phase
+                .clamped_relu2_dense
+                .launch(self.rows, act, act, self.stream)?;
+            if f32_out {
+                project_linear_f32(
+                    self.phase,
+                    self.ws,
+                    self.rows,
+                    self.sm_count,
+                    w2,
+                    act,
+                    SLOT_STAGE0,
+                    out,
+                    false,
+                    self.stream,
+                )?;
+            } else {
+                project_linear(
+                    self.phase,
+                    self.ws,
+                    self.rows,
+                    self.sm_count,
+                    w2,
+                    act,
+                    SLOT_STAGE0,
+                    out,
+                    false,
+                    self.stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Post-FFN wide-residual write (Dense single update or MoE FP32 `routed + shared` combine).
+    ///
+    /// # Safety
+    /// All operands are live on `self.stream`.
+    pub unsafe fn wide_write_ffn(
+        &self,
+        block_idx: usize,
+        update: Buffer,
+        extra_update: Option<Buffer>,
+    ) -> Result<()> {
+        let block = self
+            .cfg
+            .blocks
+            .get(block_idx)
+            .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
+        let sublayer = match block.ffn {
+            BlockFfn::Dense { sublayer } | BlockFfn::Moe { sublayer } => sublayer,
+            BlockFfn::None => bail!("NemoChonk wide_write_ffn called on BlockFfn::None block {block_idx}"),
+        };
+        let streams = self.wide_residual()?;
+        let ffn_conn = self.weights.ffn_conn(sublayer)?;
+        let prog = if extra_update.is_some() {
+            &self.phase.wide_write_extra
+        } else {
+            &self.phase.wide_write
+        };
+        unsafe {
+            prog.launch(
+                WideResidualWriteBatch {
+                    rows: self.rows,
+                    max_forget: self.max_forget(),
+                    streams,
+                    update,
+                    extra_update,
+                    write_logit: ffn_conn.write_logit,
+                    retention_logit: ffn_conn.retention_logit,
+                    new_streams: streams,
+                },
+                self.stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Read post-mixer wide residual into `x` for MoE `shared_experts` (and `routed_in` when
+    /// `!shortcut_moe_pos1`).
+    ///
+    /// # Safety
+    /// All operands are live on `self.stream`.
+    pub unsafe fn run_moe_wide_read(&self, sublayer: usize) -> Result<Buffer> {
+        let streams = self.wide_residual()?;
+        let x = self.ws.rows("x", 0, self.rows, self.cfg.dim, 2)?;
+        let ffn_conn = self.weights.ffn_conn(sublayer)?;
+        let ffn_norm = self.weights.ffn_norm(sublayer)?;
+        unsafe {
+            self.phase.wide_read.launch(
+                WideResidualReadNormBatch {
+                    rows: self.rows,
+                    eps: self.eps(),
+                    streams,
+                    read_logit: ffn_conn.read_logit,
+                    weight: ffn_norm,
+                    out: x,
+                    quant: None,
+                    second: None,
+                },
+                self.stream,
+            )?;
+        }
+        Ok(x)
+    }
+
+    /// Execute one rank's MoE shared expert (`w1 -> clamped_relu2_shared -> w2`) from `shared_in`
+    /// (`SLOT_X`) into `out` (`BF16 [rows, D]` when `!f32_out`, `F32 [rows, D]` partial when `f32_out`).
+    ///
+    /// # Safety
+    /// All workspace and weight operands are live on `self.stream`.
+    pub unsafe fn run_shared_body(
+        &self,
+        sublayer: usize,
+        shared_in: Buffer,
+        out: Buffer,
+        f32_out: bool,
+    ) -> Result<()> {
+        let moe = self.weights.moe_core(self.cfg, sublayer)?;
+        let st = carve_ffn_stage(self.ws, self.cfg, self.ffn_act_width(false)?, self.rows)?;
+        let act = st[0];
+        unsafe {
+            project_linear(
+                self.phase,
+                self.ws,
+                self.rows,
+                self.sm_count,
+                moe.shared.w1,
+                shared_in,
+                SLOT_X,
+                act,
+                false,
+                self.stream,
+            )?;
+            self.phase
+                .clamped_relu2_shared
+                .launch(self.rows, act, act, self.stream)?;
+            if f32_out {
+                project_linear_f32(
+                    self.phase,
+                    self.ws,
+                    self.rows,
+                    self.sm_count,
+                    moe.shared.w2,
+                    act,
+                    SLOT_STAGE0,
+                    out,
+                    false,
+                    self.stream,
+                )?;
+            } else {
+                project_linear(
+                    self.phase,
+                    self.ws,
+                    self.rows,
+                    self.sm_count,
+                    moe.shared.w2,
+                    act,
+                    SLOT_STAGE0,
+                    out,
+                    false,
+                    self.stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run replicated MoE router + `down_proj` on `routed_in`, returning
+    /// `(latent_down, topk_ids, topk_weights, wire_quant)` inside `ws.plane("stage")`.
+    ///
+    /// # Safety
+    /// All workspace and weight operands are live on `self.stream`.
+    pub unsafe fn run_moe_route_and_down(
+        &self,
+        sublayer: usize,
+        routed_in: Buffer,
+    ) -> Result<(Buffer, Buffer, Buffer, Buffer)> {
+        let d = self.cfg.dim;
+        let moe = self.weights.moe_core(self.cfg, sublayer)?;
+        let st = carve_ffn_stage(self.ws, self.cfg, self.ffn_act_width(false)?, self.rows)?;
+        let (latent_down, router_logits, topk_ids, topk_weights, wire_quant) =
+            (st[2], st[4], st[5], st[6], st[7]);
+        let gate = self
+            .phase
+            .bf16(d, self.cfg.moe.num_experts, NemoChonkProjectionOutput::F32)?;
+        let down = self.phase.bf16(
+            d,
+            self.cfg.moe.expert_latent_dim,
+            NemoChonkProjectionOutput::Bf16,
+        )?;
+        unsafe {
+            gate.launch(self.rows, routed_in, moe.gate, router_logits, self.stream)?;
+            self.phase.router.launch(
+                self.rows,
+                router_logits,
+                moe.router_biases,
+                topk_ids,
+                topk_weights,
+                self.stream,
+            )?;
+            down.launch(self.rows, routed_in, moe.down_proj, latent_down, self.stream)?;
+        }
+        Ok((latent_down, topk_ids, topk_weights, wire_quant))
+    }
+
+    /// Run optional `routed_expert_norm` from `latent_in` into `latent_normed` (may alias
+    /// `latent_in`). Returns the buffer holding the post-norm latent vector (`latent_normed` when
+    /// `expert_latent_rms_norm == true`, else `latent_in`).
+    ///
+    /// # Safety
+    /// All operands are live on `self.stream`.
+    pub unsafe fn run_moe_latent_norm(
+        &self,
+        sublayer: usize,
+        latent_in: Buffer,
+        latent_normed: Buffer,
+    ) -> Result<Buffer> {
+        if !self.cfg.moe.expert_latent_rms_norm {
+            return Ok(latent_in);
+        }
+        let moe = self.weights.moe_core(self.cfg, sublayer)?;
+        unsafe {
+            self.phase.rmsnorm_latent.launch(
+                self.rows,
+                self.eps(),
+                latent_in,
+                moe.latent_norm,
+                latent_normed,
+                self.stream,
+            )?;
+        }
+        Ok(latent_normed)
+    }
+
+    /// Project latent vector `latent` (`BF16 [rows, latent]`) up to hidden dim in `routed_out`.
+    ///
+    /// # Safety
+    /// All operands are live on `self.stream`.
+    pub unsafe fn run_moe_up_proj(
+        &self,
+        sublayer: usize,
+        latent: Buffer,
+        routed_out: Buffer,
+    ) -> Result<()> {
+        let moe = self.weights.moe_core(self.cfg, sublayer)?;
+        let up = self.phase.bf16(
+            self.cfg.moe.expert_latent_dim,
+            self.cfg.dim,
+            NemoChonkProjectionOutput::Bf16,
+        )?;
+        unsafe {
+            up.launch(self.rows, latent, moe.up_proj, routed_out, self.stream)?;
+        }
+        Ok(())
+    }
+
     /// Run one trunk block's FFN (`None`, `Dense ClampedReLU2`, or `Shortcut LatentMoE`
-    /// routed to either onboarded RTX experts or Spark W4A8 MXFP4 servers).
+    /// routed to either onboarded RTX experts or Spark W4A8 MXFP4 servers) on 1 GPU.
     ///
     /// # Safety
     /// All workspace, weight, and expert operands are valid on `self.stream`.
@@ -990,105 +1502,33 @@ impl<'a> StepCtx<'_, 'a> {
             .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
         let d = self.cfg.dim;
         let streams = self.wide_residual()?;
-        let x = self.ws.rows("x", 0, self.rows, d, 2)?;
         let delta = self.ws.rows("delta", 0, self.rows, d, 2)?;
 
         match block.ffn {
             BlockFfn::None => Ok(()),
-            BlockFfn::Dense { sublayer } => {
-                let ffn_conn = self.weights.ffn_conn(sublayer)?;
-                let ffn_norm = self.weights.ffn_norm(sublayer)?;
-                let ClampedFfnWeights { w1, w2 } = self.weights.dense_ffn(self.cfg, sublayer)?;
-                let st = carve_ffn_stage(self.ws, self.cfg, self.cfg.hidden_dim, self.rows)?;
-                let act = st[0];
-                unsafe {
-                    self.phase.wide_read.launch(
-                        WideResidualReadNormBatch {
-                            rows: self.rows,
-                            eps: self.eps(),
-                            streams,
-                            read_logit: ffn_conn.read_logit,
-                            weight: ffn_norm,
-                            out: x,
-                            quant: None,
-                            second: None,
-                        },
-                        self.stream,
-                    )?;
-                    project_linear(
-                        self.phase,
-                        self.ws,
-                        self.rows,
-                        self.sm_count,
-                        w1,
-                        x,
-                        SLOT_X,
-                        act,
-                        false,
-                        self.stream,
-                    )?;
-                    self.phase
-                        .clamped_relu2_dense
-                        .launch(self.rows, act, act, self.stream)?;
-                    project_linear(
-                        self.phase,
-                        self.ws,
-                        self.rows,
-                        self.sm_count,
-                        w2,
-                        act,
-                        SLOT_STAGE0,
-                        delta,
-                        false,
-                        self.stream,
-                    )?;
-                    self.phase.wide_write.launch(
-                        WideResidualWriteBatch {
-                            rows: self.rows,
-                            max_forget: self.max_forget(),
-                            streams,
-                            update: delta,
-                            extra_update: None,
-                            write_logit: ffn_conn.write_logit,
-                            retention_logit: ffn_conn.retention_logit,
-                            new_streams: streams,
-                        },
-                        self.stream,
-                    )?;
-                }
-                Ok(())
-            }
+            BlockFfn::Dense { .. } => unsafe {
+                self.run_dense_body(block_idx, delta, false)?;
+                self.wide_write_ffn(block_idx, delta, None)
+            },
             BlockFfn::Moe { sublayer } => {
                 let ffn_conn = self.weights.ffn_conn(sublayer)?;
-                let ffn_norm = self.weights.ffn_norm(sublayer)?;
                 let moe_w = self.weights.moe_core(self.cfg, sublayer)?;
+                let x = unsafe { self.run_moe_wide_read(sublayer)? };
                 let routed_in = if self.cfg.moe.shortcut_moe_pos1 {
                     self.ws.rows("update", 0, self.rows, d, 2)?
                 } else {
                     x
                 };
-                unsafe {
-                    self.phase.wide_read.launch(
-                        WideResidualReadNormBatch {
-                            rows: self.rows,
-                            eps: self.eps(),
-                            streams,
-                            read_logit: ffn_conn.read_logit,
-                            weight: ffn_norm,
-                            out: x,
-                            quant: None,
-                            second: None,
-                        },
-                        self.stream,
-                    )?;
-                }
                 let max_forget = self.max_forget();
                 let phase = self.phase;
                 let stream = self.stream;
                 let rows = self.rows;
+                let shared_w = self.ffn_act_width(false)?;
                 LocalLatentCoord::run(
                     self.cfg,
                     self.phase,
+                    &self.phase.clamped_relu2_shared,
+                    shared_w,
                     self.ws,
                     moe_w,
                     experts,
@@ -1128,11 +1568,12 @@ impl<'a> StepCtx<'_, 'a> {
         }
     }
 
-    /// Split-phase prefill phase 1 (`PrefillHooks::send_experts`): run router + `down_proj` +
-    /// `expert_input_quant` and dispatch a non-blocking latent Spark wave (`SparkIngress::Fp8K32`).
+    /// Split-phase prefill phase 1 (`PrefillHooks::send_experts`) on 1 GPU or rank 0 of TP2:
+    /// run router + `down_proj` + `expert_input_quant` and dispatch a non-blocking latent Spark
+    /// wave (`SparkIngress::Fp8K32`).
     ///
     /// When `shortcut_moe_pos1` is enabled, `routed_in` is already live in `ws.plane("update")`
-    /// from `run_mixer`, so the RDMA wave departs immediately before `wide_read` / `shared_experts`.
+    /// from `wide_read_mixer`, so the RDMA wave departs immediately before `wide_read` / `shared`.
     ///
     /// # Safety
     /// All workspace, weight, and Spark exchange operands are valid on `self.stream`.
@@ -1154,55 +1595,14 @@ impl<'a> StepCtx<'_, 'a> {
             !experts.has_trunk(sublayer),
             "NemoChonk send_spark_ffn called on RTX-onboarded sublayer {sublayer}"
         );
-        let d = self.cfg.dim;
-        let moe = self.weights.moe_core(self.cfg, sublayer)?;
         let routed_in = if self.cfg.moe.shortcut_moe_pos1 {
-            self.ws.rows("update", 0, self.rows, d, 2)?
+            self.ws.rows("update", 0, self.rows, self.cfg.dim, 2)?
         } else {
-            let streams = self.wide_residual()?;
-            let x = self.ws.rows("x", 0, self.rows, d, 2)?;
-            let ffn_conn = self.weights.ffn_conn(sublayer)?;
-            let ffn_norm = self.weights.ffn_norm(sublayer)?;
-            unsafe {
-                self.phase.wide_read.launch(
-                    WideResidualReadNormBatch {
-                        rows: self.rows,
-                        eps: self.eps(),
-                        streams,
-                        read_logit: ffn_conn.read_logit,
-                        weight: ffn_norm,
-                        out: x,
-                        quant: None,
-                        second: None,
-                    },
-                    self.stream,
-                )?;
-            }
-            x
+            unsafe { self.run_moe_wide_read(sublayer)? }
         };
-        let shared_w = self.cfg.moe.expert_hidden_dim * self.cfg.moe.num_shared_experts;
-        let st = carve_ffn_stage(self.ws, self.cfg, shared_w, self.rows)?;
-        let (latent_down, router_logits, topk_ids, topk_weights, wire_quant) =
-            (st[2], st[4], st[5], st[6], st[7]);
-        let gate = self
-            .phase
-            .bf16(d, self.cfg.moe.num_experts, NemoChonkProjectionOutput::F32)?;
-        let down = self.phase.bf16(
-            d,
-            self.cfg.moe.expert_latent_dim,
-            NemoChonkProjectionOutput::Bf16,
-        )?;
+        let (latent_down, topk_ids, topk_weights, wire_quant) =
+            unsafe { self.run_moe_route_and_down(sublayer, routed_in)? };
         unsafe {
-            gate.launch(self.rows, routed_in, moe.gate, router_logits, self.stream)?;
-            self.phase.router.launch(
-                self.rows,
-                router_logits,
-                moe.router_biases,
-                topk_ids,
-                topk_weights,
-                self.stream,
-            )?;
-            down.launch(self.rows, routed_in, moe.down_proj, latent_down, self.stream)?;
             experts.send_spark_prefill(
                 &self.phase.expert_input_quant,
                 self.sm_count,
@@ -1217,7 +1617,7 @@ impl<'a> StepCtx<'_, 'a> {
         }
     }
 
-    /// Split-phase prefill phase 2 (`PrefillHooks::land_experts`): overlap `wide_read` +
+    /// Split-phase prefill phase 2 (`PrefillHooks::land_experts`) on 1 GPU: overlap `wide_read` +
     /// `shared_experts` with the in-flight Spark wave, land & FP32-reduce all Spark rank partials
     /// into `latent_sum`, run `routed_expert_norm` + `up_proj`, and write the combined FP32
     /// `routed + shared` update into the 3-stream wide residual.
@@ -1252,99 +1652,27 @@ impl<'a> StepCtx<'_, 'a> {
                 );
             }
             let d = self.cfg.dim;
-            let streams = self.wide_residual()?;
-            let x = self.ws.rows("x", 0, self.rows, d, 2)?;
+            let x = if self.cfg.moe.shortcut_moe_pos1 {
+                unsafe { self.run_moe_wide_read(sublayer)? }
+            } else {
+                self.ws.rows("x", 0, self.rows, d, 2)?
+            };
             let delta = self.ws.rows("delta", 0, self.rows, d, 2)?;
-            let ffn_conn = self.weights.ffn_conn(sublayer)?;
-            let ffn_norm = self.weights.ffn_norm(sublayer)?;
-            let moe = self.weights.moe_core(self.cfg, sublayer)?;
-            let shared_w = self.cfg.moe.expert_hidden_dim * self.cfg.moe.num_shared_experts;
-            let st = carve_ffn_stage(self.ws, self.cfg, shared_w, self.rows)?;
-            let (act, shared_out, latent_sum) = (st[0], st[1], st[3]);
+            let st = carve_ffn_stage(self.ws, self.cfg, self.ffn_act_width(false)?, self.rows)?;
+            let (shared_out, latent_sum) = (st[1], st[3]);
 
             // Overlap shared FFN with in-flight Spark wave.
-            if self.cfg.moe.shortcut_moe_pos1 {
-                unsafe {
-                    self.phase.wide_read.launch(
-                        WideResidualReadNormBatch {
-                            rows: self.rows,
-                            eps: self.eps(),
-                            streams,
-                            read_logit: ffn_conn.read_logit,
-                            weight: ffn_norm,
-                            out: x,
-                            quant: None,
-                            second: None,
-                        },
-                        self.stream,
-                    )?;
-                }
-            }
-            unsafe {
-                project_linear(
-                    self.phase,
-                    self.ws,
-                    self.rows,
-                    self.sm_count,
-                    moe.shared.w1,
-                    x,
-                    SLOT_X,
-                    act,
-                    false,
-                    self.stream,
-                )?;
-                self.phase
-                    .clamped_relu2_shared
-                    .launch(self.rows, act, act, self.stream)?;
-                project_linear(
-                    self.phase,
-                    self.ws,
-                    self.rows,
-                    self.sm_count,
-                    moe.shared.w2,
-                    act,
-                    SLOT_STAGE0,
-                    shared_out,
-                    false,
-                    self.stream,
-                )?;
-            }
+            unsafe { self.run_shared_body(sublayer, x, shared_out, false)? };
 
             // Land Spark wave and FP32-reduce all rank partials into `latent_sum` (null residual).
             let wave = pending.take().expect("pending wave");
             unsafe { experts.land_spark(wave, latent_sum, self.stream)? };
 
             // Post-reduce latent RMSNorm -> up_proj -> FP32 wide-residual combine.
-            let up = self.phase.bf16(
-                self.cfg.moe.expert_latent_dim,
-                d,
-                NemoChonkProjectionOutput::Bf16,
-            )?;
             unsafe {
-                if self.cfg.moe.expert_latent_rms_norm {
-                    self.phase.rmsnorm_latent.launch(
-                        self.rows,
-                        self.eps(),
-                        latent_sum,
-                        moe.latent_norm,
-                        latent_sum,
-                        self.stream,
-                    )?;
-                }
-                up.launch(self.rows, latent_sum, moe.up_proj, delta, self.stream)?;
-                self.phase.wide_write_extra.launch(
-                    WideResidualWriteBatch {
-                        rows: self.rows,
-                        max_forget: self.max_forget(),
-                        streams,
-                        update: delta,
-                        extra_update: Some(shared_out),
-                        write_logit: ffn_conn.write_logit,
-                        retention_logit: ffn_conn.retention_logit,
-                        new_streams: streams,
-                    },
-                    self.stream,
-                )?;
+                let normed = self.run_moe_latent_norm(sublayer, latent_sum, latent_sum)?;
+                self.run_moe_up_proj(sublayer, normed, delta)?;
+                self.wide_write_ffn(block_idx, delta, Some(shared_out))?;
             }
             Ok(())
         })();

@@ -182,6 +182,9 @@ pub fn required_program_names(cfg: &NemoChonkConfig, resolved: &Resolved) -> Res
     names.insert(NemoChonkRouterDescriptor::rmsnorm_program_name(d, false)?);
     names.insert(NemoChonkClampedRelu2Descriptor::new(geom.dense_inter())?.program_name(false));
     names.insert(NemoChonkClampedRelu2Descriptor::new(geom.shared_inter())?.program_name(false));
+    if resolved.mtp > 0 && geom.full_shared_inter() != geom.shared_inter() {
+        names.insert(NemoChonkClampedRelu2Descriptor::new(geom.full_shared_inter())?.program_name(false));
+    }
 
     // BF16 + F32 core projections (always needed for GDP, latent, router, lm_head, indexer wk/weights_proj).
     for (k, n, out) in geom.bf16_projection_shapes() {
@@ -237,6 +240,7 @@ impl<'a> Mxfp8Programs<'a> {
 
 /// Bound programs for one execution phase (Decode at `DECODE_ROWS` or Prefill at `4096`).
 pub struct PhasePrograms<'a> {
+    pub ranks: usize,
     pub mode: NemoChonkMqaMode,
     pub capacity: usize,
     pub gdp_core: NemoChonkGdpCore<'a>,
@@ -258,6 +262,7 @@ pub struct PhasePrograms<'a> {
     pub clamped_relu2_shared: NemoChonkClampedRelu2<'a>,
     pub bf16_proj: BTreeMap<(usize, usize, NemoChonkProjectionOutput), NemoChonkBf16Projection<'a>>,
     pub mxfp8: Option<Mxfp8Programs<'a>>,
+    pub reduce: Option<(cuteafd_ffi::F32Add<'a>, cuteafd_ffi::F32Bf16Narrow<'a>)>,
 }
 
 impl<'a> PhasePrograms<'a> {
@@ -342,8 +347,15 @@ impl<'a> PhasePrograms<'a> {
         let mxfp8 = (resolved.core_mode == CoreNumericsMode::Mxfp8W8A8)
             .then(|| Mxfp8Programs::bind(programs, geom))
             .transpose()?;
+        let library = programs.library();
+        let reduce = if geom.tp() == 2 {
+            Some((library.f32_add()?, library.f32_bf16_narrow()?))
+        } else {
+            None
+        };
 
         Ok(Self {
+            ranks: geom.tp(),
             mode,
             capacity,
             gdp_core,
@@ -365,6 +377,7 @@ impl<'a> PhasePrograms<'a> {
             clamped_relu2_shared,
             bf16_proj,
             mxfp8,
+            reduce,
         })
     }
 
@@ -392,12 +405,14 @@ impl<'a> PhasePrograms<'a> {
     }
 }
 
-/// Bound MTP-specific programs (add+rmsnorm + draft KV format writer & sparse MQA).
+/// Bound MTP-specific programs (add+rmsnorm + draft KV format writer & sparse MQA +
+/// full-width shared-expert clamped_relu2 for whole MTP execution on `head_rank`).
 pub struct MtpPrograms<'a> {
     pub add_rmsnorm: NemoChonkAddRmsNorm<'a>,
     pub add_rmsnorm_extra: NemoChonkAddRmsNorm<'a>,
     pub kv_write: NemoChonkKvCacheWrite<'a>,
     pub sparse_mqa: NemoChonkSparseMqa<'a>,
+    pub clamped_relu2_shared: NemoChonkClampedRelu2<'a>,
 }
 
 impl<'a> MtpPrograms<'a> {
@@ -427,6 +442,11 @@ impl<'a> MtpPrograms<'a> {
                 NemoChonkMqaMode::Decode,
                 NemoChonkSelectionMode::Sparse,
                 resolved.decode_rows,
+                false,
+            )?,
+            clamped_relu2_shared: NemoChonkClampedRelu2::bind(
+                programs,
+                NemoChonkClampedRelu2Descriptor::new(geom.full_shared_inter())?,
                 false,
             )?,
         })
@@ -504,6 +524,40 @@ mod tests {
         assert!(fp8_names.contains("nemochonk_mxfp8_quant_k3072"));
         assert!(fp8_names.contains("nemochonk_mxfp8_k3072_n4096"));
         assert!(fp8_names.contains("nemochonk_f32_narrow_pack_w4096"));
+
+        let tp2_args = Cli::try_parse_from([
+            "nemochonk",
+            "--host-cache-bytes",
+            "0",
+            "--device",
+            "0",
+            "--split-device",
+            "1",
+        ])?
+        .args;
+        let nano_tp2 = options::resolve(&tp2_args, &cfg, true, 0)?;
+        let nano_tp2_names = required_program_names(&cfg, &nano_tp2)?;
+        assert!(nano_tp2_names.contains("nemochonk_nano_gdp_core_h12_m64"));
+        assert!(nano_tp2_names.contains("nemochonk_nano_gdp_core_h12_m4096"));
+        assert!(nano_tp2_names.contains("nemochonk_nano_gdp_commit_h12_m64"));
+        assert!(nano_tp2_names.contains("nemochonk_bf16_projection_k768_n3072_f32"));
+        assert!(nano_tp2_names.contains("nemochonk_bf16_projection_k6144_n3072_f32"));
+        assert!(nano_tp2_names.contains("nemochonk_bf16_projection_k2048_n3072_f32"));
+        assert!(nano_tp2_names.contains("nemochonk_clamped_relu2_w6144"));
+        assert!(nano_tp2_names.contains("nemochonk_clamped_relu2_w2048"));
+        assert!(nano_tp2_names.contains("nemochonk_clamped_relu2_w4096"));
+
+        let flash_tp2 = options::resolve(&tp2_args, &flash_cfg, true, 2)?;
+        let flash_tp2_names = required_program_names(&flash_cfg, &flash_tp2)?;
+        assert!(flash_tp2_names.contains("nemochonk_flash_gdp_core_h20_m64"));
+        assert!(flash_tp2_names.contains("nemochonk_flash_gdp_core_h20_m4096"));
+        assert!(flash_tp2_names.contains("nemochonk_flash_gdp_commit_h20_m64"));
+        assert!(flash_tp2_names.contains("nemochonk_bf16_projection_k1280_n5632_f32"));
+        assert!(flash_tp2_names.contains("nemochonk_bf16_projection_k11264_n5632_f32"));
+        assert!(flash_tp2_names.contains("nemochonk_bf16_projection_k3584_n5632_f32"));
+        assert!(flash_tp2_names.contains("nemochonk_clamped_relu2_w11264"));
+        assert!(flash_tp2_names.contains("nemochonk_clamped_relu2_w3584"));
+        assert!(flash_tp2_names.contains("nemochonk_clamped_relu2_w7168"));
         Ok(())
     }
 }

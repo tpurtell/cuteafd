@@ -6166,3 +6166,77 @@ def test_nemochonk_host_cache_bytes_defaults_zero_and_forwards_explicit_override
     eserve = next(line for line in elines if "serve-nemochonk --snapshot" in line)
     assert _kv_flag(eplan, "--host-cache-bytes") == "1GiB", eplan
     assert _kv_flag(eserve, "--host-cache-bytes") == "1GiB", eserve
+
+
+def test_nemochonk_tp2_2x_rtx_nano_and_flash_plus_sparks_dispatch(tmp_path):
+    """M4b PR 2: 2x RTX TP2 NemoChonk launches forward --device 0 --split-device 1, keep native
+    MTP enabled, force alternating whole-layer DSA (layers), and refuse unsupported placement modes."""
+    # Nano-95B on 2x RTX + 0 Sparks
+    nano_cfg = _nemochonk_config(with_mtp=True)
+    nano_ckpt = tmp_path / "nano_tp2"
+    nano_ckpt.mkdir(parents=True)
+    (nano_ckpt / "config.json").write_text(json.dumps(nano_cfg))
+    (nano_ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    nano_res = _family_launch_result(
+        tmp_path / "run_nano_tp2", nano_cfg, NEMOCHONK_MODEL,
+        "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n",
+        extra_args=("--wip", "nemochonk-tp2-test"), checkpoint_source=nano_ckpt,
+    )
+    assert nano_res.returncode == 0, nano_res.stderr
+    lines = nano_res.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in lines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(plan, "--attention-placement") == "layers", plan
+    serve_cmd = serve.split("serve-nemochonk", 1)[1]
+    assert _kv_flag(serve_cmd, "--device") == "0", serve
+    assert _kv_flag(serve_cmd, "--split-device") == "1", serve
+    assert _kv_flag(serve_cmd, "--mtp") == "3", serve
+
+    # Flash-422B on 2x RTX + 2 Sparks
+    flash_cfg = _nemochonk_config(with_mtp=True)
+    flash_cfg["dim"] = 5632
+    flash_cfg["hidden_dim"] = 22528
+    flash_cfg["n_heads"] = 32
+    flash_cfg["gdp"]["n_qk_heads"] = 40
+    flash_cfg["gdp"]["n_v_heads"] = 40
+    flash_cfg["moe"]["expert_latent_dim"] = 1536
+    flash_cfg["moe"]["expert_hidden_dim"] = 7168
+    flash_ckpt = tmp_path / "flash_tp2"
+    flash_ckpt.mkdir(parents=True)
+    (flash_ckpt / "config.json").write_text(json.dumps(flash_cfg))
+    (flash_ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    flash_res = _family_launch_result(
+        tmp_path / "run_flash_tp2", flash_cfg, "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+        "RTX_GPUS=2\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\nRTX_EXPERT_LAYERS=auto\nPREFILL_WAVES=2\n",
+        extra_args=("--wip", "nemochonk-tp2-test"), checkpoint_source=flash_ckpt,
+    )
+    assert flash_res.returncode == 0, flash_res.stderr
+    flines = flash_res.stderr.splitlines()
+    fserve = next(line for line in flines if "serve-nemochonk --snapshot" in line)
+    fserve_cmd = fserve.split("serve-nemochonk", 1)[1]
+    assert _kv_flag(fserve_cmd, "--device") == "0", fserve
+    assert _kv_flag(fserve_cmd, "--split-device") == "1", fserve
+    assert _kv_flag(fserve_cmd, "--mtp") == "3", fserve
+    assert _kv_flag(fserve_cmd, "--rtx-expert-layers") == "auto", fserve
+    peers = _kv_flag(fserve_cmd, "--peers")
+    assert peers is not None and len(peers.split(",")) == 2, fserve
+    assert "cuteafd-spark-expert-h0-" in flash_res.stderr, flash_res.stderr
+    assert "cuteafd-spark-expert-h1-" in flash_res.stderr, flash_res.stderr
+
+    # Refusals: ATTENTION_PLACEMENT=heads on 2x RTX, layers on 1x RTX, context anywhere.
+    bad_heads = _family_launch_result(
+        tmp_path / "bad_heads", nano_cfg, NEMOCHONK_MODEL,
+        "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nATTENTION_PLACEMENT=heads\n",
+        extra_args=("--wip", "nemochonk-tp2-test"), checkpoint_source=nano_ckpt,
+    )
+    assert bad_heads.returncode == 2 and "ATTENTION_PLACEMENT=heads is unsupported" in bad_heads.stderr, bad_heads.stderr
+
+    bad_layers = _nemochonk_launch(tmp_path / "bad_layers", "ATTENTION_PLACEMENT=layers\n")
+    assert bad_layers.returncode == 2 and "ATTENTION_PLACEMENT=layers requires two RTX" in bad_layers.stderr, bad_layers.stderr
+
+    bad_ctx = _nemochonk_launch(tmp_path / "bad_ctx", "ATTENTION_PLACEMENT=context\n")
+    assert bad_ctx.returncode == 2 and "context is not implemented" in bad_ctx.stderr, bad_ctx.stderr

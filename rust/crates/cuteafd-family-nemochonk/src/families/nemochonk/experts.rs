@@ -14,7 +14,7 @@
 use crate::shared::{
     experts::{
         fp8::{self, Fp8Experts, Fp8Modules, Fp8Weights},
-        rtx::{whole::Whole, ExpertInput, Routes, RtxExpertLayer},
+        rtx::{fp8moe::Fp8MoeTp2, whole::Whole, ExpertInput, Routes, RtxExpertLayer},
     },
     latent_moe::{
         abort_latent_wave, handoff_chunks, land_and_reduce_latent_wave, row_view, send_latent_wave,
@@ -44,10 +44,18 @@ pub fn package_directory(native_lib: &Path, tp: usize) -> PathBuf {
     fp8::package_directory(native_lib, tp, ExpertFormat::Mxfp4)
 }
 
-/// Preload the compiled MXFP4 expert package inside `InventoryPhase::PreWeight` so
-/// its CUDA module footprint is captured in the pre-weight sample.
-pub fn preload_modules(native_lib: &Path, tp: usize) -> Result<Fp8Modules> {
-    let dir = package_directory(native_lib, tp);
+/// Preload the exact compiled MXFP4 expert package for `(layer, tp, rank)` inside
+/// `InventoryPhase::PreWeight` so its CUDA module footprint is captured in the pre-weight sample.
+pub fn preload_modules(
+    native_lib: &Path,
+    tensors: &Fp8ExpertTensors,
+    layer: usize,
+    tp: usize,
+    rank: usize,
+) -> Result<Fp8Modules> {
+    let base = package_directory(native_lib, tp);
+    let layer_tensors = tensors.for_coordinator().for_layer_metadata(layer)?;
+    let (dir, _slicing) = fp8::exact_layout(&base, &layer_tensors, tp, rank);
     let policy = cuteafd_loader_plan::plan::fp8_prefill::Policy::from_env()
         .map_err(anyhow::Error::msg)?;
     Fp8Modules::load(&dir, None, &policy)
@@ -66,14 +74,14 @@ pub struct MtpExperts<'a> {
 }
 
 impl<'a> MtpExperts<'a> {
-    /// Static package metadata query returning exact `scratch_bytes + output_bytes`
+    /// Static package metadata query returning exact `(scratch_bytes, output_bytes)`
     /// with zero CUDA allocations, for exact placement admission before weight loading.
-    pub fn plan_workspace_bytes(
+    pub fn plan_workspace(
         tensors: &Fp8ExpertTensors,
         native_lib: &Path,
         layer: usize,
         max_rows: usize,
-    ) -> Result<u64> {
+    ) -> Result<cuteafd_loader_nemochonk::families::nemochonk::workspace::RtxExpertWorkspace> {
         ensure!(max_rows > 0, "NemoChonk MTP experts require positive max_rows");
         ensure!(tensors.has_layer(layer), "NemoChonk checkpoint lacks MTP expert layer {layer}");
         let dir = package_directory(native_lib, 1);
@@ -82,12 +90,15 @@ impl<'a> MtpExperts<'a> {
         // SAFETY: only trusted generated native packages are accepted by the service.
         let metadata = unsafe { cuteafd_ffi::fp8_moe::Fp8MoeMetadata::read(&dir) }
             .with_context(|| format!("reading NemoChonk MTP MXFP4 metadata {}", dir.display()))?;
-        let (_, _, workspace_bytes) = cuteafd_loader_placement::serving_capacity::fp8moe_tp2_workspace(
+        let (scratch_bytes, output_bytes, _) = cuteafd_loader_placement::serving_capacity::fp8moe_tp2_workspace(
             metadata.scratch_for(max_rows)?,
             tensors.shape().hidden,
             max_rows,
         )?;
-        Ok(u64::try_from(workspace_bytes)?)
+        Ok(cuteafd_loader_nemochonk::families::nemochonk::workspace::RtxExpertWorkspace {
+            scratch: u64::try_from(scratch_bytes)?,
+            output: u64::try_from(output_bytes)?,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -541,46 +552,169 @@ impl<'a> SparkExperts<'a> {
     }
 }
 
-/// Routed MXFP4 expert owners: optional onboarded RTX trunk prefix (`Whole`),
-/// optional Spark-hosted trunk suffix (`SparkExperts`), and optional RTX MTP layer 0 (`MtpExperts`).
+/// Onboarded RTX trunk MXFP4 expert owner: whole layers on 1 GPU or balanced TP2 halves on 2 GPUs.
+pub enum TrunkExperts<'a> {
+    Whole(Whole<'a>),
+    Tp2(Box<[Fp8MoeTp2<'a>; 2]>),
+}
+
+impl<'a> TrunkExperts<'a> {
+    pub fn layers(&self) -> &[usize] {
+        match self {
+            Self::Whole(w) => w.layers(),
+            Self::Tp2(pair) => pair[0].layers(),
+        }
+    }
+
+    pub fn workspace_bytes(&self) -> usize {
+        match self {
+            Self::Whole(w) => w.workspace_bytes(),
+            Self::Tp2(pair) => pair[0].workspace_bytes(),
+        }
+    }
+}
+
+/// Routed MXFP4 expert owners: optional onboarded RTX trunk prefix (`Whole` on 1 GPU or
+/// balanced `Fp8MoeTp2` pair on 2 GPUs), optional Spark-hosted trunk suffix (`SparkExperts`),
+/// and optional RTX MTP layer 0 (`MtpExperts`) on `head_rank`.
 pub struct RoutedExperts<'a> {
-    pub trunk: Option<Whole<'a>>,
+    pub trunk: Option<TrunkExperts<'a>>,
     pub spark: Option<SparkExperts<'a>>,
     pub mtp: Option<MtpExperts<'a>>,
 }
 
 impl<'a> RoutedExperts<'a> {
-    /// Static package metadata query returning exact `scratch_bytes + output_bytes`
-    /// for onboarded trunk routed layers (`Whole::plan`), with zero CUDA allocations.
-    pub fn plan_trunk_workspace_bytes(
-        device: i32,
+    /// Static package metadata query returning exact per-rank `scratch_bytes + output_bytes`
+    /// for onboarded trunk routed layers (`Whole::plan` on 1 GPU, `Fp8MoeTp2::plan` on 2 GPUs),
+    /// with zero CUDA allocations.
+    pub fn plan_trunk_workspace(
+        devices: &[i32],
         tensors: &Fp8ExpertTensors,
         native_lib: &Path,
         sublayers: &[usize],
         max_rows: usize,
-    ) -> Result<u64> {
-        let dir = package_directory(native_lib, 1);
-        let plan = Whole::plan(device, tensors, &dir, sublayers, max_rows)?;
-        Ok(u64::try_from(plan.workspace_bytes)?)
+    ) -> Result<cuteafd_loader_nemochonk::families::nemochonk::workspace::RtxExpertWorkspace> {
+        match devices.len() {
+            1 => {
+                let dir = package_directory(native_lib, 1);
+                let plan = Whole::plan(devices[0], tensors, &dir, sublayers, max_rows)?;
+                Ok(cuteafd_loader_nemochonk::families::nemochonk::workspace::RtxExpertWorkspace {
+                    scratch: u64::try_from(plan.scratch_bytes)?,
+                    output: u64::try_from(plan.output_bytes)?,
+                })
+            }
+            2 => {
+                let dir = package_directory(native_lib, 2);
+                let p0 = Fp8MoeTp2::plan(tensors, &dir, sublayers, 0, max_rows)?;
+                let p1 = Fp8MoeTp2::plan(tensors, &dir, sublayers, 1, max_rows)?;
+                ensure!(
+                    p0.scratch_bytes == p1.scratch_bytes
+                        && p0.output_bytes == p1.output_bytes
+                        && p0.resident_layer_bytes == p1.resident_layer_bytes,
+                    "NemoChonk TP2 RTX MXFP4 halves disagree on workspace ({}+{} vs {}+{}) or resident ({} vs {}) bytes",
+                    p0.scratch_bytes,
+                    p0.output_bytes,
+                    p1.scratch_bytes,
+                    p1.output_bytes,
+                    p0.resident_layer_bytes,
+                    p1.resident_layer_bytes
+                );
+                Ok(cuteafd_loader_nemochonk::families::nemochonk::workspace::RtxExpertWorkspace {
+                    scratch: u64::try_from(p0.scratch_bytes)?,
+                    output: u64::try_from(p0.output_bytes)?,
+                })
+            }
+            ranks => bail!("NemoChonk RTX MXFP4 onboarding supports 1 or 2 GPUs, not {ranks}"),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn load_trunk(
-        device: Device<'a>,
+        devices: &[Device<'a>],
         tensors: &Fp8ExpertTensors,
         native_lib: &Path,
         sublayers: Vec<usize>,
         max_rows: usize,
-        budget: usize,
-        preloaded: Option<Fp8Modules>,
-    ) -> Result<Whole<'a>> {
-        let dir = package_directory(native_lib, 1);
-        let whole = Whole::load_with_modules(device, tensors, &dir, sublayers, max_rows, budget, preloaded)?;
+        budgets: &[usize],
+        mut preloaded: Vec<Option<Fp8Modules>>,
+    ) -> Result<TrunkExperts<'a>> {
         ensure!(
-            !whole.uses_fp8_input(),
-            "NemoChonk coordinator RTX MXFP4 package must accept BF16 latent activations"
+            devices.len() == budgets.len() && devices.len() == preloaded.len(),
+            "NemoChonk trunk expert load device/budget/module count mismatch"
         );
-        Ok(whole)
+        match devices.len() {
+            1 => {
+                let dir = package_directory(native_lib, 1);
+                let whole = Whole::load_with_modules(
+                    devices[0],
+                    tensors,
+                    &dir,
+                    sublayers,
+                    max_rows,
+                    budgets[0],
+                    preloaded.pop().flatten(),
+                )?;
+                ensure!(
+                    !whole.uses_fp8_input(),
+                    "NemoChonk coordinator RTX MXFP4 package must accept BF16 latent activations"
+                );
+                Ok(TrunkExperts::Whole(whole))
+            }
+            2 => {
+                let dir = package_directory(native_lib, 2);
+                let mod1 = preloaded.pop().flatten();
+                let mod0 = preloaded.pop().flatten();
+                let pair = Fp8MoeTp2::load_pair_with_modules(
+                    [devices[0], devices[1]],
+                    tensors,
+                    &dir,
+                    sublayers,
+                    max_rows,
+                    [budgets[0], budgets[1]],
+                    [mod0, mod1],
+                )?;
+                ensure!(
+                    !pair[0].uses_fp8_input() && !pair[1].uses_fp8_input(),
+                    "NemoChonk coordinator TP2 RTX MXFP4 package must accept BF16 latent activations"
+                );
+                ensure!(
+                    pair[0].workspace_bytes() == pair[1].workspace_bytes(),
+                    "NemoChonk TP2 RTX MXFP4 ranks disagree on workspace bytes ({} vs {})",
+                    pair[0].workspace_bytes(),
+                    pair[1].workspace_bytes()
+                );
+                Ok(TrunkExperts::Tp2(Box::new(pair)))
+            }
+            ranks => bail!("NemoChonk RTX MXFP4 onboarding supports 1 or 2 GPUs, not {ranks}"),
+        }
+    }
+
+    /// Prime TP2 `Fp8MoeTp2` modules on both ranks BEFORE any peer wait exists so CUDA lazy
+    /// initialization cannot synchronize behind an unmatched peer wait.
+    ///
+    /// # Safety
+    /// Each `(latent, ids, weights, stream)` tuple holds zeroed admitted startup buffers on its
+    /// rank's device covering `max_rows`, with no pending peer waits on `stream`.
+    pub unsafe fn prime_trunk_tp2(
+        &mut self,
+        ranks: [(Buffer, Buffer, Buffer, *mut c_void); 2],
+    ) -> Result<()> {
+        let Some(TrunkExperts::Tp2(pair)) = self.trunk.as_mut() else {
+            return Ok(());
+        };
+        for (rank, (latent, ids, weights, stream)) in ranks.into_iter().enumerate() {
+            unsafe {
+                pair[rank].prime(
+                    ExpertInput::Bf16(latent.ptr),
+                    Routes {
+                        ids: ids.ptr,
+                        weights: weights.ptr,
+                    },
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn has_trunk(&self, sublayer: usize) -> bool {
@@ -747,7 +881,7 @@ impl<'a> RoutedExperts<'a> {
         }
     }
 
-    /// Execute onboarded trunk routed MXFP4 experts for consolidated `sublayer`.
+    /// Execute onboarded trunk routed MXFP4 experts for consolidated `sublayer` on 1 GPU (`Whole`).
     ///
     /// # Safety
     /// All operand buffers are live on `stream`'s device and retained until stream drain.
@@ -762,10 +896,9 @@ impl<'a> RoutedExperts<'a> {
         latent_out: Buffer,
         stream: *mut c_void,
     ) -> Result<()> {
-        let whole = self
-            .trunk
-            .as_mut()
-            .with_context(|| format!("NemoChonk trunk routed sublayer {sublayer} not onboarded"))?;
+        let Some(TrunkExperts::Whole(whole)) = self.trunk.as_mut() else {
+            bail!("NemoChonk TP1 trunk routed sublayer {sublayer} not onboarded as Whole");
+        };
         unsafe {
             whole.enqueue_routed(
                 sublayer,
@@ -780,6 +913,54 @@ impl<'a> RoutedExperts<'a> {
                 &mut || {},
             )
         }
+    }
+
+    /// Execute one rank's balanced TP2 half of onboarded trunk routed MXFP4 experts for
+    /// consolidated `sublayer`, returning its BF16 partial `[rows, latent]` buffer on `rank`.
+    ///
+    /// # Safety
+    /// All operand buffers are live on `rank`'s device and ordered on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_trunk_tp2_rank(
+        &mut self,
+        rank: usize,
+        sublayer: usize,
+        rows: usize,
+        latent_dim: usize,
+        latent_in: Buffer,
+        ids: Buffer,
+        weights: Buffer,
+        stream: *mut c_void,
+        abort: &mut dyn FnMut(),
+    ) -> Result<Buffer> {
+        ensure!(rank < 2, "NemoChonk TP2 trunk expert rank {rank} out of bounds");
+        let Some(TrunkExperts::Tp2(pair)) = self.trunk.as_mut() else {
+            bail!("NemoChonk TP2 trunk routed sublayer {sublayer} not onboarded as Fp8MoeTp2");
+        };
+        let bytes = rows
+            .checked_mul(latent_dim)
+            .and_then(|n| n.checked_mul(2))
+            .context("NemoChonk TP2 latent partial extent overflow")?;
+        let owner = &mut pair[rank];
+        unsafe {
+            owner.enqueue(
+                sublayer,
+                rows,
+                ExpertInput::Bf16(latent_in.ptr),
+                Routes {
+                    ids: ids.ptr,
+                    weights: weights.ptr,
+                },
+                stream,
+                abort,
+            )?;
+        }
+        Ok(Buffer {
+            ptr: owner.output(),
+            bytes,
+            device_id: owner.device(),
+            flags: 0,
+        })
     }
 
     /// Execute onboarded MTP routed MXFP4 experts (`mtp_layers.0`).

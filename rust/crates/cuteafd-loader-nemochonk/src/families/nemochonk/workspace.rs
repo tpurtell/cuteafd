@@ -526,19 +526,39 @@ pub fn mtp_uploads(cfg: &NemoChonkConfig, decode_rows: u64, context: u64) -> Res
         .collect()
 }
 
-/// Onboarded RTX W4A8 MXFP4×MXFP8 ungated LatentMoE workspace (for `expert_width` per GPU).
-/// Sized for up to `PREFILL_CAPACITY` routed rows: 128-row per-expert grouped-GEMM MXFP8
-/// intermediate + UE8M0 scales (`experts * 128` grouped tiles), permuted activations,
-/// routed outputs, scatter indices, and `Whole` output buffer. Runtime startup overrides this
-/// offline bound with the exact `manifest.json` `scratch_bytes + output_bytes` via `Whole::plan`.
-pub fn rtx_mxfp4_workspace(cfg: &NemoChonkConfig, expert_width: u64, max_rows: u64) -> Result<u64> {
+/// Physical RTX W4A8 MXFP4 routed-expert workspace allocations (`scratch` and `output`).
+/// Both `Whole` (1× RTX), `Fp8MoeTp2` (2× RTX), and `MtpExperts` allocate `scratch` and
+/// `output` as two separate device buffers; charging them separately gives exact SM120
+/// 2 MiB allocation granularity and sub-MiB pool rounding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtxExpertWorkspace {
+    pub scratch: u64,
+    pub output: u64,
+}
+
+impl RtxExpertWorkspace {
+    pub fn total(self) -> Result<u64> {
+        self.scratch
+            .checked_add(self.output)
+            .context("RTX MXFP4 workspace total overflows")
+    }
+}
+
+/// Onboarded RTX W4A8 MXFP4×MXFP8 ungated LatentMoE workspace parts (`scratch`, `output`)
+/// for `expert_width` per GPU. Runtime startup overrides this offline bound with the exact
+/// `manifest.json` `(scratch_bytes, output_bytes)` from `Whole::plan` / `Fp8MoeTp2::plan`.
+pub fn rtx_mxfp4_workspace_parts(
+    cfg: &NemoChonkConfig,
+    expert_width: u64,
+    max_rows: u64,
+) -> Result<RtxExpertWorkspace> {
     let rows = max_rows.max(64);
     let latent = u64::try_from(cfg.moe.expert_latent_dim).context("expert_latent_dim overflows u64")?;
     let topk = u64::try_from(cfg.moe.num_experts_per_tok).context("num_experts_per_tok overflows u64")?;
     let experts = u64::try_from(cfg.moe.num_experts).context("num_experts overflows u64")?;
     let routed_rows = product("RTX MXFP4 routed rows", &[rows, topk])?;
     let grouped_rows = product("RTX MXFP4 grouped rows", &[experts, 128])?;
-    let parts = [
+    let scratch_parts = [
         // 128-row grouped-GEMM MXFP8 FC1 intermediate + UE8M0 block-32 scales across all experts.
         product("RTX MXFP4 grouped FC1 intermediate", &[grouped_rows, expert_width])?,
         product("RTX MXFP4 grouped FC1 scales", &[grouped_rows, expert_width.div_ceil(32)])?,
@@ -547,23 +567,37 @@ pub fn rtx_mxfp4_workspace(cfg: &NemoChonkConfig, expert_width: u64, max_rows: u
         product("RTX MXFP4 routed FC1 scales", &[routed_rows, expert_width.div_ceil(32)])?,
         product("RTX MXFP4 permuted input", &[routed_rows, latent])?,
         product("RTX MXFP4 permuted scales", &[routed_rows, latent.div_ceil(32)])?,
-        // Per-token routed output in latent space + Whole BF16 output + scatter/offset metadata.
+        // Per-token routed output in latent space + scatter/offset metadata.
         product("RTX MXFP4 routed output", &[routed_rows, latent, 2])?,
-        product("RTX MXFP4 Whole output", &[rows, latent, 2])?,
         product("RTX MXFP4 scatter indices", &[routed_rows, 4, 4])?,
         product(
             "RTX MXFP4 expert offsets",
             &[experts.checked_add(1).context("num_experts + 1 overflows")?, 4, 2],
         )?,
     ];
-    sum_aligned("RTX MXFP4 workspace", &parts)
+    let scratch = sum_aligned("RTX MXFP4 scratch", &scratch_parts)?;
+    let output = product("RTX MXFP4 output", &[rows, latent, 2])?;
+    Ok(RtxExpertWorkspace { scratch, output })
+}
+
+/// Combined offline RTX MXFP4 routed-expert workspace bound (`scratch + output`).
+pub fn rtx_mxfp4_workspace(cfg: &NemoChonkConfig, expert_width: u64, max_rows: u64) -> Result<u64> {
+    rtx_mxfp4_workspace_parts(cfg, expert_width, max_rows)?.total()
+}
+
+/// MTP local MXFP4 expert workspace parts (`scratch`, `output`) on the head GPU.
+pub fn mtp_mxfp4_workspace_parts(
+    cfg: &NemoChonkConfig,
+    decode_rows: u64,
+) -> Result<RtxExpertWorkspace> {
+    let expert_width =
+        u64::try_from(cfg.moe.expert_hidden_dim).context("expert_hidden_dim overflows u64")?;
+    rtx_mxfp4_workspace_parts(cfg, expert_width, decode_rows.max(64))
 }
 
 /// MTP local MXFP4 expert workspace on the head GPU (sized for `DECODE_ROWS` verify/draft steps).
 pub fn mtp_mxfp4_workspace(cfg: &NemoChonkConfig, decode_rows: u64) -> Result<u64> {
-    let expert_width =
-        u64::try_from(cfg.moe.expert_hidden_dim).context("expert_hidden_dim overflows u64")?;
-    rtx_mxfp4_workspace(cfg, expert_width, decode_rows.max(64))
+    mtp_mxfp4_workspace_parts(cfg, decode_rows)?.total()
 }
 
 /// Exact SM121 Spark W4A8 MXFP4×MXFP8 execution & pinned route/address staging workspace

@@ -118,6 +118,17 @@ impl<'a> Fp8MoeTp2<'a> {
         layers: Vec<usize>, rank: usize, max_rows: usize, budget: usize, pushed: Option<Vec<Fp8Layer<'a>>>, policy:Option<&cuteafd_loader_plan::plan::fp8_prefill::Policy>) -> Result<Self> {
         validate_layers(&layers, tensors.shape(), rank)?;
         let coordinator = tensors.for_coordinator().for_layer_metadata(layers[0])?;
+        let plan = Self::plan(&coordinator, directory, &layers, rank, max_rows)?;
+        let modules = policy.map(|policy| device.run(|| crate::shared::experts::fp8::Fp8Modules::load(&plan.directory, None, policy))).transpose()?;
+        Self::bind_rank_with_modules(device, tensors, directory, layers, rank, max_rows, budget, pushed, modules)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_rank_with_modules(device: Device<'a>, tensors: &Fp8ExpertTensors, directory: &Path,
+        layers: Vec<usize>, rank: usize, max_rows: usize, budget: usize, pushed: Option<Vec<Fp8Layer<'a>>>,
+        modules: Option<crate::shared::experts::fp8::Fp8Modules>) -> Result<Self> {
+        validate_layers(&layers, tensors.shape(), rank)?;
+        let coordinator = tensors.for_coordinator().for_layer_metadata(layers[0])?;
         let tensors = &coordinator;
         let plan = Self::plan(tensors, directory, &layers, rank, max_rows)?;
         let resident = plan.resident_layer_bytes.checked_mul(layers.len())
@@ -132,7 +143,6 @@ impl<'a> Fp8MoeTp2<'a> {
         }
         let _scope = cuteafd_ffi::memory_ledger::scope("experts/TP2 FP8 expert layer halves");
         let completion = RankCompletion::new(Event::new(device)?);
-        let modules = policy.map(|policy| device.run(|| crate::shared::experts::fp8::Fp8Modules::load(&plan.directory,None,policy))).transpose()?;
         let experts = device.own(|| match pushed {
             Some(pushed) => Fp8Weights::from_pushed_with_modules(device.library, tensors, &plan.directory, &layers,
                 2, rank, max_rows, budget - plan.output_bytes, pushed,modules),
@@ -166,6 +176,30 @@ impl<'a> Fp8MoeTp2<'a> {
         validate_layers(&layers, tensors.shape(), 0)?;
         let coordinator = tensors.for_coordinator().for_layer_metadata(layers[0])?;
         let tensors = &coordinator;
+        let plans = [Self::plan(tensors, directory, &layers, 0, max_rows)?, Self::plan(tensors, directory, &layers, 1, max_rows)?];
+        let modules: [Option<crate::shared::experts::fp8::Fp8Modules>; 2] = (0..2)
+            .map(|rank| policy.map(|policy| devices[rank].run(||
+                crate::shared::experts::fp8::Fp8Modules::load(&plans[rank].directory, None, policy))).transpose())
+            .collect::<Result<Vec<_>>>()?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("two code owners"))?;
+        Self::load_pair_with_modules(devices, tensors, directory, layers, max_rows, budgets, modules)
+    }
+
+    pub fn load_pair_with_modules(
+        devices: [Device<'a>; 2],
+        tensors: &Fp8ExpertTensors,
+        directory: &Path,
+        layers: Vec<usize>,
+        max_rows: usize,
+        budgets: [usize; 2],
+        modules: [Option<crate::shared::experts::fp8::Fp8Modules>; 2],
+    ) -> Result<[Self; 2]> {
+        ensure!(devices[0].id != devices[1].id && std::ptr::eq(devices[0].library, devices[1].library),
+            "invalid FP8 MoE TP2 device pair");
+        validate_layers(&layers, tensors.shape(), 0)?;
+        let coordinator = tensors.for_coordinator().for_layer_metadata(layers[0])?;
+        let tensors = &coordinator;
         let started = std::time::Instant::now();
         let _scope = cuteafd_ffi::memory_ledger::scope("experts/TP2 FP8 expert layer halves");
         let plans = [Self::plan(tensors, directory, &layers, 0, max_rows)?, Self::plan(tensors, directory, &layers, 1, max_rows)?];
@@ -176,17 +210,15 @@ impl<'a> Fp8MoeTp2<'a> {
                 plans[rank].workspace_bytes, budgets[rank])?;
         }
         if std::env::var("CUTEAFD_TP2_SHARED_READ").as_deref() == Ok("0") {
+            let [mod0, mod1] = modules;
             let ranks = [
-                Self::bind_rank(devices[0], tensors, directory, layers.clone(), 0, max_rows, budgets[0],None,policy)?,
-                Self::bind_rank(devices[1], tensors, directory, layers, 1, max_rows, budgets[1],None,policy)?,
+                Self::bind_rank_with_modules(devices[0], tensors, directory, layers.clone(), 0, max_rows, budgets[0], None, mod0)?,
+                Self::bind_rank_with_modules(devices[1], tensors, directory, layers, 1, max_rows, budgets[1], None, mod1)?,
             ];
             Self::log_pair_load(&ranks, started.elapsed().as_secs_f64());
             return Ok(ranks);
         }
         let completions = [RankCompletion::new(Event::new(devices[0])?), RankCompletion::new(Event::new(devices[1])?)];
-        let modules = (0..2).map(|rank| policy.map(|policy| devices[rank].run(||
-            crate::shared::experts::fp8::Fp8Modules::load(&plans[rank].directory,None,policy))).transpose())
-            .collect::<Result<Vec<_>>>()?.try_into().map_err(|_|anyhow::anyhow!("two code owners"))?;
         let experts = Fp8Weights::load_pair_with_modules(devices, tensors, [&plans[0].directory, &plans[1].directory],
             plans.each_ref().map(|p| p.slicing), &layers, max_rows,
             [budgets[0] - plans[0].output_bytes, budgets[1] - plans[1].output_bytes], modules)?;

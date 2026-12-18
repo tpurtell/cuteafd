@@ -41,7 +41,7 @@ pub(super) fn publish_inputs(
     use cuteafd_ffi::memory_ledger::fault;
     let ranks = resolved.ranks();
     ensure!(
-        ranks == 1 && inventory.gpus.len() == ranks && reserves.len() == ranks,
+        matches!(ranks, 1 | 2) && inventory.gpus.len() == ranks && reserves.len() == ranks,
         "NemoChonk preweight sample count ({}) or reserve count ({}) differs from ranks ({ranks})",
         inventory.gpus.len(),
         reserves.len()

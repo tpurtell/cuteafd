@@ -3087,9 +3087,8 @@ fi
 split_hint=""
 split_opt_in=""
 case "$family:$model_type" in
-  deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|ergo:*) ;;
+  deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|ergo:*|nemochonk:*) ;;
   ling3:*) split_opt_in="TP2 is not yet hardware-qualified (#768); pass RTX_GPUS=2 to opt in" ;;
-  nemochonk:*) split_hint="NemoChonk TP2 lands in M5-D" ;;
   qwen4:*|qwen4_moe:*|qwen3_5:*) ;; # Shared admission selects contiguous whole-layer owners.
   mimo_v2:*) split_hint="add MiMo head-split attention/projection kernels for $model_type" ;;
   *) split_hint="add coordinator head-split kernels for $model_type" ;;
@@ -3119,6 +3118,10 @@ if [[ -n "$second" && "$split" != off ]]; then
       [[ "$attention_placement" != heads ]] || release_die "Ling on two RTX places MLA in alternating whole layers; ATTENTION_PLACEMENT=heads is unsupported (leave auto or use layers)"
       attention_placement=layers
     fi
+    if [[ "$family" == nemochonk ]]; then
+      [[ "$attention_placement" != heads ]] || release_die "NemoChonk on two RTX places DSA in alternating whole layers; ATTENTION_PLACEMENT=heads is unsupported (leave auto or use layers)"
+      attention_placement=layers
+    fi
     coordinator_uuids=("${RELEASE_COORDINATOR_GPU_UUIDS[@]:0:2}")
     head_split=1
     family_args+=(--device 0 --split-device 1)
@@ -3145,6 +3148,8 @@ if [[ "$family" == ling3 ]]; then
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "Ling supports one decode lane"
 fi
 if [[ "$family" == nemochonk ]]; then
+  [[ "$attention_placement" != layers || "$head_split" == 1 ]] ||
+    release_die "NemoChonk ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs (use auto or heads on one RTX)"
   if [[ "$speculator" == mtp ]]; then
     [[ "$(get SPECULATOR_DEPTH "$mtp_depth")" =~ ^[1-3]$ ]] || release_die "NemoChonk SPECULATOR_DEPTH must be 1 to 3"
   elif [[ "$speculator" == auto && -n "$(get SPECULATOR_DEPTH)" ]]; then

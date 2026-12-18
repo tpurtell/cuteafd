@@ -66,7 +66,7 @@ pub struct ServingRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ServingRefusal {
-    #[error("NemoChonk serves on 1 RTX coordinator GPU (TP2 follows in M5-D, #962); requested {gpus}")]
+    #[error("NemoChonk serves on 1 or 2 RTX coordinator GPUs; requested {gpus}")]
     SplitDevice { gpus: usize },
     #[error("NemoChonk supports at most 8 Spark ranks (requested {sparks})")]
     TooManySparks { sparks: usize },
@@ -102,7 +102,7 @@ pub const fn host_prefix_enabled(host_cache_bytes: Option<u64>, prefix_entries: 
 /// Single shared serving capability admission check consumed verbatim by both
 /// `plan::families::nemochonk::placement` and `cuteafd-family-nemochonk` (`options` + `startup`).
 pub fn check_serving_capabilities(req: &ServingRequest) -> Result<(), ServingRefusal> {
-    if req.gpus != 1 {
+    if !matches!(req.gpus, 1 | 2) {
         return Err(ServingRefusal::SplitDevice { gpus: req.gpus });
     }
     if req.sparks > 8 {
@@ -246,10 +246,10 @@ pub struct Settings {
     pub replies: cuteafd_core::spark_reply::SparkReplyFormats,
     pub weight_limit: Option<placement::ResidentWeights>,
     pub peer_diagnostics: bool,
-    /// Exact manifest-measured trunk RTX MXFP4 expert workspace (`scratch + output`).
-    pub rtx_expert_workspace: Option<u64>,
-    /// Exact manifest-measured MTP MXFP4 expert workspace (`scratch + output`).
-    pub mtp_expert_workspace: Option<u64>,
+    /// Exact manifest-measured trunk RTX MXFP4 expert workspace (`scratch`, `output`).
+    pub rtx_expert_workspace: Option<workspace::RtxExpertWorkspace>,
+    /// Exact manifest-measured MTP MXFP4 expert workspace (`scratch`, `output`).
+    pub mtp_expert_workspace: Option<workspace::RtxExpertWorkspace>,
 }
 
 fn invalid(what: impl Into<String>) -> Refusal {
@@ -455,10 +455,18 @@ pub fn contract(
                 s.peer_diagnostics,
             )
             .map_err(refusal)?;
+            for slot in 0..slots {
+                owners.push((
+                    at(&format!("peer.recv.{slot}")),
+                    peer.receive_bytes as u64,
+                    Category::Transport,
+                    "TP2 peer exchange",
+                ));
+            }
             for (name, bytes) in [
-                ("peer.recv", peer.receive_bytes * slots),
                 ("peer.control", peer.control_bytes),
                 ("peer.progress", peer.progress_bytes),
+                ("peer.abort", 256),
             ] {
                 owners.push((at(name), bytes as u64, Category::Transport, "TP2 peer exchange"));
             }
@@ -657,18 +665,23 @@ pub fn contract(
             MemoryKind::DrafterWeights,
         )?);
         let mtp_ws = match s.mtp_expert_workspace {
-            Some(bytes) => bytes,
-            None => workspace::mtp_mxfp4_workspace(cfg, s.decode_rows).map_err(refusal)?,
+            Some(ws) => ws,
+            None => workspace::mtp_mxfp4_workspace_parts(cfg, s.decode_rows).map_err(refusal)?,
         };
-        components.extend(fixed(
-            "nemochonk.mtp.experts.workspace",
-            location,
-            mtp_ws,
-            draft,
-            Category::Drafter,
-            "MTP MXFP4 routed expert workspace",
-            maximum,
-        ));
+        for (suffix, bytes, group) in [
+            ("scratch", mtp_ws.scratch, "MTP MXFP4 routed expert scratch"),
+            ("output", mtp_ws.output, "MTP MXFP4 routed expert output"),
+        ] {
+            components.extend(fixed(
+                format!("nemochonk.mtp.experts.{suffix}"),
+                location,
+                bytes,
+                draft,
+                Category::Drafter,
+                group,
+                maximum,
+            ));
+        }
     }
 
     // Pixtral 30L bundled vision tower: VISION=auto places Spark-0-first when Sparks serve,
@@ -757,8 +770,8 @@ pub fn contract(
         if count > 0 {
             let expert_width = (cfg.moe.expert_hidden_dim / gpus) as u64;
             let rtx_ws = match s.rtx_expert_workspace {
-                Some(bytes) => bytes,
-                None => workspace::rtx_mxfp4_workspace(cfg, expert_width, rows.max(s.decode_rows))
+                Some(ws) => ws,
+                None => workspace::rtx_mxfp4_workspace_parts(cfg, expert_width, rows.max(s.decode_rows))
                     .map_err(refusal)?,
             };
             for gpu in 0..gpus {
@@ -778,20 +791,25 @@ pub fn contract(
                     )?,
                     &activation,
                 ));
-                components.extend(when(
-                    fixed(
-                        format!("nemochonk.r{gpu}.experts.{count}.workspace"),
-                        location,
-                        rtx_ws,
-                        live,
-                        Category::Workspace,
-                        "onboarded RTX MXFP4 routed-expert workspace",
-                        maximum,
-                    )
-                    .into_iter()
-                    .collect(),
-                    &activation,
-                ));
+                for (suffix, bytes, group) in [
+                    ("scratch", rtx_ws.scratch, "onboarded RTX MXFP4 routed-expert scratch"),
+                    ("output", rtx_ws.output, "onboarded RTX MXFP4 routed-expert output"),
+                ] {
+                    components.extend(when(
+                        fixed(
+                            format!("nemochonk.r{gpu}.experts.{count}.{suffix}"),
+                            location,
+                            bytes,
+                            live,
+                            Category::Workspace,
+                            group,
+                            maximum,
+                        )
+                        .into_iter()
+                        .collect(),
+                        &activation,
+                    ));
+                }
             }
         }
         if remote {

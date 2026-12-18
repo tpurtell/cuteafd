@@ -12,7 +12,7 @@ use super::{
     weights::RankWeights,
 };
 use crate::shared::{
-    experts::rtx::RtxExpertLayer,
+    experts::fp8::Fp8Modules,
     inventory::{InventoryPhase, RuntimeInventory},
     memory::{
         device::{Allocation, Device, Stream},
@@ -32,6 +32,7 @@ use cuteafd_loader_nemochonk::{
     families::nemochonk::{
         cache::{self, GdpLayout},
         config::NemoChonkConfig,
+        weights::head_rank,
         workspace,
     },
     placement::families::nemochonk as recipe,
@@ -130,7 +131,7 @@ fn check_device(info: &cuteafd_ffi::CuteafdCudaDeviceInfo) -> Result<()> {
         info.cuda_available != 0
             && info.integrated == 0
             && (info.compute_capability_major, info.compute_capability_minor) == (12, 0),
-        "NemoChonk requires a discrete SM120 RTX GPU"
+        "NemoChonk requires discrete SM120 RTX GPUs"
     );
     Ok(())
 }
@@ -178,8 +179,8 @@ fn settings(
     cfg: &NemoChonkConfig,
     resolved: &Resolved,
     marks: u64,
-    rtx_expert_workspace: Option<u64>,
-    mtp_expert_workspace: Option<u64>,
+    rtx_expert_workspace: Option<workspace::RtxExpertWorkspace>,
+    mtp_expert_workspace: Option<workspace::RtxExpertWorkspace>,
 ) -> recipe::Settings {
     let context = resolved.context as u64;
     let pinned = args.engine.max_context.is_some_and(|t| t > 0);
@@ -287,18 +288,31 @@ pub(super) fn with_runtime<T>(
     // SAFETY: `library` outlives every owner below; process expert geometry was fixed above.
     let library = Arc::new(unsafe { NativeLibrary::load_for_experts(&args.native_lib, geom)? });
     let physical = resolved.devices.clone();
-    ensure!(physical.len() == 1, "NemoChonk M4b expects 1 coordinator GPU");
-    check_device(&library.cuda_device_info(physical[0])?)?;
+    let ranks = physical.len();
+    ensure!(
+        matches!(ranks, 1 | 2),
+        "NemoChonk expects 1 or 2 coordinator GPUs (got {ranks})"
+    );
+    for &id in &physical {
+        check_device(&library.cuda_device_info(id)?)?;
+    }
 
-    let device0 = Device {
-        library: &library,
-        id: physical[0],
-    };
-    let progs = device0.run(|| library.programs()?.with_manifest(&args.manifest))?;
+    let devices: Vec<Device<'_>> = physical
+        .iter()
+        .map(|&id| Device {
+            library: &library,
+            id,
+        })
+        .collect();
+    let head = head_rank(ranks);
+    let progs: Vec<cuteafd_ffi::programs::Programs<'_>> = devices
+        .iter()
+        .map(|device| device.run(|| library.programs()?.with_manifest(&args.manifest)))
+        .collect::<Result<_>>()?;
     let missing: Vec<&str> = names
         .iter()
         .map(String::as_str)
-        .filter(|name| !progs.contains(name))
+        .filter(|name| !progs[0].contains(name))
         .collect();
     ensure!(
         missing.is_empty(),
@@ -333,8 +347,8 @@ pub(super) fn with_runtime<T>(
         peers.is_empty() || !matches!(args.rtx_expert_layers, OnboardSetting::Layers(0));
     let rtx_expert_ws = onboard_may_run
         .then(|| {
-            RoutedExperts::plan_trunk_workspace_bytes(
-                device0.id,
+            RoutedExperts::plan_trunk_workspace(
+                &physical,
                 fp8_tensors,
                 &args.native_lib,
                 &trunk_sublayers,
@@ -344,7 +358,7 @@ pub(super) fn with_runtime<T>(
         .transpose()?;
     let mtp_expert_ws = drafting
         .then(|| {
-            MtpExperts::plan_workspace_bytes(
+            MtpExperts::plan_workspace(
                 fp8_tensors,
                 &args.native_lib,
                 cfg.n_layers,
@@ -354,27 +368,61 @@ pub(super) fn with_runtime<T>(
         .transpose()?;
     let settings = settings(args, cfg, &resolved, marks, rtx_expert_ws, mtp_expert_ws);
 
-    let mut preloaded_trunk_fp8 = None;
+    let mut preloaded_trunk_fp8: Vec<Option<Fp8Modules>> = (0..ranks).map(|_| None).collect();
     let mut preloaded_mtp_fp8 = None;
+    let first_trunk_sublayer = *trunk_sublayers
+        .first()
+        .context("NemoChonk checkpoint has no trunk MoE sublayers")?;
     let inventory =
-        RuntimeInventory::measure(&library, &physical, InventoryPhase::PreWeight, |_| {
-            progs.load_matching(|name| names.contains(name))?;
-            if !peers.is_empty() {
+        RuntimeInventory::measure(&library, &physical, InventoryPhase::PreWeight, |id| {
+            let rank = physical
+                .iter()
+                .position(|&d| d == id)
+                .context("NemoChonk PreWeight sample device missing")?;
+            progs[rank].load_matching(|name| names.contains(name))?;
+            if ranks == 2 {
+                let other = physical[1 - rank];
+                library.cuda_enable_peer(other)?;
+                library.peer_exchange_initialize()?;
+                library.peer_abort_initialize()?;
+                if cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics() {
+                    library.peer_diagnostic_initialize()?;
+                }
+            }
+            if rank == 0 && !peers.is_empty() {
                 library
                     .v41_compact_reducer()?
                     .require_plane_reduction(u32::try_from(peers.len())?)?;
             }
             if onboard_may_run {
-                preloaded_trunk_fp8 = Some(experts::preload_modules(&args.native_lib, 1)?);
+                preloaded_trunk_fp8[rank] = Some(experts::preload_modules(
+                    &args.native_lib,
+                    fp8_tensors,
+                    first_trunk_sublayer,
+                    ranks,
+                    rank,
+                )?);
             }
-            if drafting {
-                preloaded_mtp_fp8 = Some(experts::preload_modules(&args.native_lib, 1)?);
+            if drafting && rank == head {
+                preloaded_mtp_fp8 = Some(experts::preload_modules(
+                    &args.native_lib,
+                    fp8_tensors,
+                    cfg.n_layers,
+                    1,
+                    0,
+                )?);
             }
             Ok(())
         })?;
 
-    let inv =
-        plan::header_inventory_for(cfg, input, resolved.core_mode, settings.mtp, 1, peers.len())?;
+    let inv = plan::header_inventory_for(
+        cfg,
+        input,
+        resolved.core_mode,
+        settings.mtp,
+        ranks,
+        peers.len(),
+    )?;
     let refused = |r: p::Refusal| anyhow::anyhow!("NemoChonk placement refused: {r}");
     let (solved, no_onboard) = recipe::solve(
         cfg,
@@ -395,14 +443,18 @@ pub(super) fn with_runtime<T>(
     let pages = usize::try_from(solved.pool_tokens / cache::PAGE_ROWS)?;
     let gdp_layout = GdpStateLayout::new(
         cfg,
-        1,
+        ranks,
         resolved.concurrency,
         usize::try_from(marks)?,
         resolved.decode_rows,
         drafting,
     )?;
-    let dsa_layout = DsaPageLayout::new(cfg, 0, 1, resolved.kv.dsa, pages)?;
-    shape.check_rank(&gdp_layout, &dsa_layout)?;
+    let dsa_layouts: Vec<DsaPageLayout> = (0..ranks)
+        .map(|rank| DsaPageLayout::new(cfg, rank, ranks, resolved.kv.dsa, pages))
+        .collect::<Result<_>>()?;
+    for dsa_layout in &dsa_layouts {
+        shape.check_rank(&gdp_layout, dsa_layout)?;
+    }
 
     cuteafd_bench::context::ResolvedSettings::placement(&placed)
         .value("core-view", resolved.core_mode.label())
@@ -426,7 +478,7 @@ pub(super) fn with_runtime<T>(
         spark_ranks: peers.len(),
         prefill_lanes: 1,
     };
-    let reserves = vec![graph_reserve::disabled(0)];
+    let reserves: Vec<_> = (0..ranks).map(graph_reserve::disabled).collect();
     ready::publish_inputs(
         args,
         library.loaded_path(),
@@ -488,42 +540,53 @@ pub(super) fn with_runtime<T>(
         None
     };
 
-    // Mount trunk core arena concurrently while Sparks admit & load their MXFP4 shards.
-    let rank_weights = load_while_admitting(pending, || {
-        RankWeights::load(device0, checkpoint, cfg, resolved.core_mode, 0, 1)
+    // Mount trunk core arenas on all coordinator GPUs concurrently while Sparks admit & load MXFP4 shards.
+    let rank_weights: Vec<RankWeights<'_>> = load_while_admitting(pending, || {
+        (0..ranks)
+            .map(|rank| {
+                RankWeights::load(devices[rank], checkpoint, cfg, resolved.core_mode, rank, ranks)
+            })
+            .collect::<Result<Vec<_>>>()
     })?;
 
-    // Mount optional onboarded RTX MXFP4 trunk prefix (`0 <= onboard <= routed_layers`).
-    let trunk_whole = if rtx_sublayers.is_empty() {
+    // Mount optional onboarded RTX MXFP4 trunk prefix (`Whole` on 1×RTX, balanced `Fp8MoeTp2` on 2×RTX).
+    let trunk_experts = if rtx_sublayers.is_empty() {
         drop(preloaded_trunk_fp8);
         None
     } else {
-        let trunk_budget = device0.run(|| library.cuda_allocatable_memory_info())?.0;
-        let whole = RoutedExperts::load_trunk(
-            device0,
+        let trunk_budgets: Vec<usize> = devices
+            .iter()
+            .map(|d| Ok(d.run(|| library.cuda_allocatable_memory_info())?.0))
+            .collect::<Result<_>>()?;
+        let loaded = RoutedExperts::load_trunk(
+            &devices,
             fp8_tensors,
             &args.native_lib,
             rtx_sublayers,
             max_expert_rows,
-            trunk_budget,
-            preloaded_trunk_fp8.take(),
+            &trunk_budgets,
+            preloaded_trunk_fp8,
         )?;
         if let Some(charged) = rtx_expert_ws {
+            let charged_total = charged.total()?;
             ensure!(
-                whole.workspace_bytes() as u64 == charged,
-                "NemoChonk onboarded RTX MXFP4 workspace {} B differs from charged {charged} B",
-                whole.workspace_bytes()
+                loaded.workspace_bytes() as u64 == charged_total,
+                "NemoChonk onboarded RTX MXFP4 workspace {} B differs from charged {charged_total} B (scratch={}, output={})",
+                loaded.workspace_bytes(),
+                charged.scratch,
+                charged.output
             );
         }
-        Some(whole)
+        Some(loaded)
     };
 
+    let head_device = devices[head];
     let (mtp_weights, mtp_experts) = if drafting {
-        let mtp_w = RankWeights::load_mtp(device0, checkpoint, cfg, resolved.core_mode)?;
-        let mtp_budget = device0.run(|| library.cuda_allocatable_memory_info())?.0;
+        let mtp_w = RankWeights::load_mtp(head_device, checkpoint, cfg, resolved.core_mode, ranks)?;
+        let mtp_budget = head_device.run(|| library.cuda_allocatable_memory_info())?.0;
         let dir = experts::package_directory(&args.native_lib, 1);
         let mtp_exp = MtpExperts::load(
-            device0,
+            head_device,
             fp8_tensors,
             &dir,
             cfg.n_layers,
@@ -537,14 +600,32 @@ pub(super) fn with_runtime<T>(
         (None, None)
     };
 
-    let stream0 = Rc::new(Stream::new(device0)?);
-    let gdp_bank = Rc::new(gdp_layout.allocate(0, device0, vec![Rc::clone(&stream0)])?);
-    let dsa_bank = Rc::new(dsa_layout.allocate(0, device0)?);
-    let readers = vec![vec![Reader {
-        device: device0.id,
-        stream: stream0.raw,
-    }]];
+    let streams: Vec<Rc<Stream<'_>>> = devices
+        .iter()
+        .map(|&device| Ok(Rc::new(Stream::new(device)?)))
+        .collect::<Result<_>>()?;
+    let gdp_banks: Vec<Rc<super::state::GdpBank<'_>>> = (0..ranks)
+        .map(|rank| {
+            Ok(Rc::new(gdp_layout.allocate(
+                rank,
+                devices[rank],
+                vec![Rc::clone(&streams[rank])],
+            )?))
+        })
+        .collect::<Result<_>>()?;
+    let dsa_banks: Vec<Rc<super::state::DsaBank<'_>>> = (0..ranks)
+        .map(|rank| Ok(Rc::new(dsa_layouts[rank].allocate(rank, devices[rank])?)))
+        .collect::<Result<_>>()?;
+    let readers: Vec<Vec<Reader>> = (0..ranks)
+        .map(|rank| {
+            vec![Reader {
+                device: devices[rank].id,
+                stream: streams[rank].raw,
+            }]
+        })
+        .collect();
 
+    let device0 = devices[0];
     let spark_experts = if let Some(layout) = spark_link_layout {
         let mut link = device0.run(|| {
             SparkLink::prepared(
@@ -623,26 +704,28 @@ pub(super) fn with_runtime<T>(
         .filter(|a| a.id.starts_with("selector."))
         .cloned()
         .collect();
-    let mount = Mount {
-        programs: &progs,
-        weights: rank_weights,
-        gdp: Rc::clone(&gdp_bank),
-        dsa: Rc::clone(&dsa_bank),
-        stream: Rc::clone(&stream0),
-    };
-    let mut execution = device0.run(|| {
-        NemoChonkExecution::new(
-            cfg,
-            &resolved,
-            mount,
-            RoutedExperts {
-                trunk: trunk_whole,
-                spark: spark_experts,
-                mtp: mtp_experts,
-            },
-            selector_owners,
-        )
-    })?;
+    let mounts: Vec<Mount<'_>> = rank_weights
+        .into_iter()
+        .enumerate()
+        .map(|(rank, weights)| Mount {
+            programs: &progs[rank],
+            weights,
+            gdp: Rc::clone(&gdp_banks[rank]),
+            dsa: Rc::clone(&dsa_banks[rank]),
+            stream: Rc::clone(&streams[rank]),
+        })
+        .collect();
+    let mut execution = NemoChonkExecution::new(
+        cfg,
+        &resolved,
+        mounts,
+        RoutedExperts {
+            trunk: trunk_experts,
+            spark: spark_experts,
+            mtp: mtp_experts,
+        },
+        selector_owners,
+    )?;
 
     let mtp_pages = mtp_weights
         .map(|w| -> Result<_> {
@@ -653,9 +736,9 @@ pub(super) fn with_runtime<T>(
                 resolved.concurrency,
                 resolved.context,
                 resolved.decode_rows,
-                Rc::clone(&stream0),
+                Rc::clone(&streams[head]),
             )?);
-            execution.mount_mtp(&progs, w, Rc::clone(&draft_pages))?;
+            execution.mount_mtp(&progs[head], w, Rc::clone(&draft_pages))?;
             Ok(draft_pages)
         })
         .transpose()?;
@@ -663,14 +746,14 @@ pub(super) fn with_runtime<T>(
     crate::shared::memory_report::release_load_staging(&library)?;
 
     let owners = scheduler::Owners {
-        gdp: vec![gdp_bank],
-        dsa: vec![dsa_bank],
+        gdp: gdp_banks,
+        dsa: dsa_banks,
         readers,
         mtp: mtp_pages,
     };
     let adapter = scheduler::Adapter::new(cfg, owners, execution, shape)?;
-    library.cuda_set_device(device0.id)?;
-    let _keep_stream = stream0;
+    library.cuda_set_device(head_device.id)?;
+    let _keep_streams = streams;
     run(Runtime {
         adapter: &adapter,
         resolved: &resolved,
@@ -880,6 +963,34 @@ mod tests {
         let mut with_wide_rows = resolved.clone();
         with_wide_rows.decode_rows = 128;
         assert_eq!(check(&with_wide_rows, &base), Ok(()));
+
+        let tp2_args = Cli::try_parse_from([
+            "nemochonk",
+            "--host-cache-bytes",
+            "0",
+            "--device",
+            "0",
+            "--split-device",
+            "1",
+        ])
+        .unwrap()
+        .args;
+        let nano_tp2 = options::resolve(&tp2_args, &nano_config(), true, 0).unwrap();
+        assert_eq!(
+            check(
+                &nano_tp2,
+                &Layout {
+                    peers: &[],
+                    onboard: OnboardSetting::Auto,
+                    routed_layers: nano_config().moe_blocks().len(),
+                    has_mxfp4_experts: true,
+                    replies: Default::default(),
+                }
+            ),
+            Ok(())
+        );
+        let flash_tp2 = options::resolve(&tp2_args, &options::tests::flash_config(), true, 2).unwrap();
+        assert_eq!(check(&flash_tp2, &base), Ok(()));
     }
 
     #[test]

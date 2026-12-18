@@ -379,8 +379,8 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         );
         let ranks = owners.gdp.len();
         ensure!(
-            ranks == 1 && owners.dsa.len() == ranks && owners.readers.len() == ranks,
-            "NemoChonk adapter requires 1 coordinator rank"
+            matches!(ranks, 1 | 2) && owners.dsa.len() == ranks && owners.readers.len() == ranks,
+            "NemoChonk adapter requires 1 or 2 coordinator ranks (got {ranks})"
         );
         for (gdp, dsa) in owners.gdp.iter().zip(&owners.dsa) {
             shape.check_rank(gdp.layout(), dsa.layout())?;

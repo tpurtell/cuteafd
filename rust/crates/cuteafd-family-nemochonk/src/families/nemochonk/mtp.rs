@@ -28,9 +28,10 @@ use super::{
 };
 use crate::shared::{
     memory::{
-        device::{copy_device_ordered, copy_device_ordered_batch, Allocation, Stream},
+        device::{copy_device_ordered, copy_device_ordered_batch, Allocation, Device, Stream},
         Tag,
     },
+    peer_split::PeerExchange,
     prefix::view,
     speculation::nextn::{Chain, Hidden, NextnCache, NextnPages, PageOrder, Row, Update},
     token_io::{DeviceLogits, TokenEmbedding},
@@ -45,7 +46,7 @@ use cuteafd_ffi::{
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_nemochonk::families::nemochonk::{cache, config::NemoChonkConfig};
 use cuteafd_loader_placement::serving_capacity::decode_graph_key::decode_page_stride;
-use std::rc::Rc;
+use std::{ffi::c_void, rc::Rc};
 
 /// Maximum native MTP chain depth (`params.json: mtp.depth = 3`).
 pub const DRAFTS: usize = 3;
@@ -446,11 +447,26 @@ fn layout_identity(cfg: &NemoChonkConfig, draft_row: GqaRowKvLayout, pool_pages:
     hasher.finish()
 }
 
-/// Target resources borrowed by one MTP call on GPU 0.
+/// Where MTP fetches token embeddings: locally on 1×RTX (`head_rank == 0`), or via
+/// device-driven P2P from rank 0's `tok_embeddings` onto `head_rank` (rank 1) on 2×RTX.
+pub enum TargetEmbed<'r, 'a> {
+    Local(&'r TokenEmbedding<'a>),
+    Peer {
+        rank0_device: Device<'a>,
+        rank0_stream: *mut c_void,
+        rank0_tokens: Buffer,
+        rank0_embed: Buffer,
+        embedding: &'r TokenEmbedding<'a>,
+        peer: &'r PeerExchange<'a>,
+        slot: usize,
+    },
+}
+
+/// Target resources borrowed by one MTP call on the head GPU (`0` on 1×RTX, `1` on 2×RTX).
 pub struct Target<'r, 'a> {
     pub library: &'a NativeLibrary,
     pub decode_phase: &'r PhasePrograms<'a>,
-    pub embedding: &'r TokenEmbedding<'a>,
+    pub embedding: TargetEmbed<'r, 'a>,
     pub head_weight: Buffer,
     pub logits: Buffer,
     pub vocab: usize,
@@ -562,13 +578,41 @@ impl<'a> NemoChonkMtp<'a> {
                 upload_rotated_inputs(lib, &self.ws, &self.cfg, mtp_cfg.dsa.n_heads, rows, stream)?;
             }
         }
-        t.embedding.embed(
-            &tables.tokens,
-            self.ws.rows("tokens", 0, rows, 1, 4)?,
-            1,
-            self.ws.rows("residual", 0, rows, d, 2)?,
-            stream,
-        )?;
+        let dst_embed = self.ws.rows("residual", 0, rows, d, 2)?;
+        match &t.embedding {
+            TargetEmbed::Local(embedding) => {
+                embedding.embed(
+                    &tables.tokens,
+                    self.ws.rows("tokens", 0, rows, 1, 4)?,
+                    1,
+                    dst_embed,
+                    stream,
+                )?;
+            }
+            TargetEmbed::Peer {
+                rank0_device,
+                rank0_stream,
+                rank0_tokens,
+                rank0_embed,
+                embedding,
+                peer,
+                slot,
+            } => {
+                let bytes = rows * d * 2;
+                let r0_tokens = view(*rank0_tokens, 0, rows * 4)?;
+                let r0_embed = view(*rank0_embed, 0, bytes)?;
+                rank0_device.run(|| {
+                    embedding.embed(&tables.tokens, r0_tokens, 1, r0_embed, *rank0_stream)
+                })?;
+                peer.push(0, *slot, r0_embed.ptr, bytes)?;
+                peer.wait(1, *slot)?;
+                let recv = view(peer.recv_buffer(1, *slot)?, 0, bytes)?;
+                // SAFETY: peer wait ordered `recv` on head rank's stream; `dst_embed` is disjoint.
+                unsafe { copy_device_ordered(lib, dst_embed, recv, bytes, stream)? };
+                peer.signal(1, *slot)?;
+                peer.wait(0, *slot)?;
+            }
+        }
         let (row_b, x, delta) = (d * 2, self.ws.plane("x")?, self.ws.plane("delta")?);
         let copies = gather(inputs)
             .into_iter()
@@ -758,9 +802,12 @@ impl<'a> NemoChonkMtp<'a> {
 
         let add_extra = &self.progs.add_rmsnorm_extra;
         let mtp_norm = self.core.final_norm;
+        let shared_w = self.cfg.moe.expert_hidden_dim * self.cfg.moe.num_shared_experts;
         LocalLatentCoord::run(
             &self.cfg,
             t.decode_phase,
+            &self.progs.clamped_relu2_shared,
+            shared_w,
             &self.ws,
             self.core.moe,
             experts,

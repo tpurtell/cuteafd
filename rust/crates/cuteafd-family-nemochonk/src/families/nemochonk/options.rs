@@ -45,7 +45,7 @@ pub struct Args {
     /// Coordinator GPU ordinal.
     #[arg(long, default_value_t = 0)]
     pub device: i32,
-    /// Optional second coordinator GPU (reserved for M5-D TP2).
+    /// Optional second coordinator GPU for balanced TP2 serving.
     #[arg(long)]
     pub split_device: Option<i32>,
     /// Per-request context cap; unset or `auto` serves `max_position_embeddings`.
@@ -122,6 +122,7 @@ impl Resolved {
 
     pub fn publish(&self) {
         cuteafd_bench::context::ResolvedSettings::prefill(self.prefill)
+            .value("ranks", self.ranks())
             .value("core-view", self.core_view.name())
             .value("core-numerics", self.core_mode.label())
             .value("decode-rows", self.decode_rows)
@@ -319,11 +320,21 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn deferred_options_and_host_prefix_cache_refuse_via_shared_capability_check() {
+    fn tp2_and_deferred_options_resolve_and_refuse_via_shared_capability_check() {
         let nano = nano_config();
+        let tp2 = resolve(
+            &parse(&["--host-cache-bytes", "0", "--device", "0", "--split-device", "1"]),
+            &nano,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(tp2.devices, vec![0, 1]);
+        assert_eq!(tp2.ranks(), 2);
+        assert_eq!(tp2.mtp, 3);
         assert!(matches!(
-            resolve(&parse(&["--host-cache-bytes", "0", "--split-device", "1"]), &nano, true, 0),
-            Err(OptionError::Capability(ServingRefusal::SplitDevice { gpus: 2 }))
+            resolve(&parse(&["--host-cache-bytes", "0", "--device", "0", "--split-device", "0"]), &nano, true, 0),
+            Err(OptionError::SplitDevice(0))
         ));
         assert!(matches!(
             resolve(&parse(&["--host-cache-bytes", "0", "--decode-graphs", "true"]), &nano, true, 0),

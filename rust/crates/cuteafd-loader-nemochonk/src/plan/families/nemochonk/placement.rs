@@ -472,7 +472,7 @@ fn solve(
     if let Err(refusal) = capability {
         report.hints.push(cuteafd_loader_plan::plan::Hint {
             what: format!("NemoChonk serving capability refusal: {refusal}"),
-            how: "adjust launch options to the admitted NemoChonk serving surface (1x RTX text, fp8/bf16 KV, DECODE_ROWS=64|128, DECODE_GRAPHS=off, HOST_CACHE_BYTES=0, uncompressed BF16 Spark replies, 1..=3 prefill waves)".into(),
+            how: "adjust launch options to the admitted NemoChonk serving surface (1x/2x RTX text, fp8/bf16 KV, DECODE_ROWS=64|128, DECODE_GRAPHS=off, HOST_CACHE_BYTES=0, uncompressed BF16 Spark replies, 1..=3 prefill waves)".into(),
         });
     }
 

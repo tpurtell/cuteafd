@@ -35,6 +35,8 @@ release_check_attention_placement() {
     *:minimax_m3) release_die "MiniMax attention placement is auto or heads on one RTX and auto, layers or heads on two RTX" ;;
     auto:ling3|heads:ling3|layers:ling3) ;;
     *:ling3) release_die "Ling attention placement is auto or heads on one RTX and auto or layers on two RTX; context is not implemented" ;;
+    auto:nemochonk|heads:nemochonk|layers:nemochonk) ;;
+    *:nemochonk) release_die "NemoChonk attention placement is auto or heads on one RTX and auto or layers on two RTX; context is not implemented" ;;
     auto:step5|heads:step5|auto:muse_spark|heads:muse_spark|auto:inkling2|heads:inkling2|auto:inkling2_mini|heads:inkling2_mini|auto:lfm3|heads:lfm3) ;;
     *:step5) release_die "Step-5 has no context/layers attention executor: SWA splits heads and CSA uses whole owners" ;;
     *:muse_spark) release_die "Muse has no context/layers attention executor: native attention splits heads" ;;

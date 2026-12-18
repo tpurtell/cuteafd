@@ -22,8 +22,9 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, DType};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader_nemochonk::families::nemochonk::{
+    cache,
     config::{BlockFfn, BlockMixer, CoreNumericsMode, NemoChonkConfig},
-    weights,
+    weights::{self, Part, Share},
 };
 use cuteafd_loader_placement::{
     plan::checkpoint::{Checkpoint, CheckpointTensor},
@@ -139,8 +140,111 @@ pub struct MtpCoreWeights {
     pub final_norm: Buffer,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    Whole,
+    Rows { rank: usize, ranks: usize },
+    Cols { rank: usize, ranks: usize },
+}
+
+fn cut_for(
+    cfg: &NemoChonkConfig,
+    name: &str,
+    shape: &[usize],
+    rank: usize,
+    ranks: usize,
+) -> Cut {
+    if ranks <= 1 {
+        return Cut::Whole;
+    }
+    let Some(part) = weights::part(cfg, name) else {
+        return Cut::Whole;
+    };
+    if weights::share(cfg, part, ranks) != Some(Share::Split) {
+        return Cut::Whole;
+    }
+    // `Rect::tensor` stores 1D tensors as 1 row of `total_bytes`, so 1D split tensors
+    // (`decay.A_log`, `decay.dt_bias`, `o_norm.weight`) slice along columns.
+    if shape.len() <= 1 {
+        return Cut::Cols { rank, ranks };
+    }
+    match part {
+        Part::Gdp { .. } if name.ends_with(".attention.wo.weight") => Cut::Cols { rank, ranks },
+        Part::DenseFfn { .. }
+            if name.ends_with(".ffn.ffn.w2.weight")
+                || name.ends_with(".ffn.ffn.w2.qscale_weight") =>
+        {
+            Cut::Cols { rank, ranks }
+        }
+        Part::SharedExpert { .. }
+            if name.ends_with(".shared_experts.w2.weight")
+                || name.ends_with(".shared_experts.w2.qscale_weight") =>
+        {
+            Cut::Cols { rank, ranks }
+        }
+        Part::Gdp { .. } | Part::DenseFfn { .. } | Part::SharedExpert { .. } => {
+            Cut::Rows { rank, ranks }
+        }
+        _ => Cut::Whole,
+    }
+}
+
+fn rect_with_cut(checkpoint: &Checkpoint, name: &str, cut: Cut) -> Result<Rect> {
+    let whole = Rect::tensor(checkpoint, name, None, None)?;
+    let total = whole.rows.end;
+    Ok(match cut {
+        Cut::Whole => whole,
+        Cut::Rows { rank, ranks } => {
+            ensure!(
+                total % ranks == 0,
+                "{name}: {total} rows do not split evenly across {ranks} ranks"
+            );
+            whole.sub(rank * total / ranks..(rank + 1) * total / ranks)
+        }
+        Cut::Cols { rank, ranks } => {
+            ensure!(
+                whole.row_bytes % ranks == 0,
+                "{name}: {} row bytes do not split evenly across {ranks} ranks",
+                whole.row_bytes
+            );
+            let width = whole.row_bytes / ranks;
+            Rect {
+                cols: rank * width..(rank + 1) * width,
+                ..whole
+            }
+        }
+    })
+}
+
+fn sliced_2d_shape(shape: &[usize], cut: Cut, name: &str) -> Result<[usize; 2]> {
+    ensure!(
+        shape.len() == 2,
+        "{name}: expected 2D shape for MXFP8 slice, got {shape:?}"
+    );
+    Ok(match cut {
+        Cut::Whole => [shape[0], shape[1]],
+        Cut::Rows { ranks, .. } => {
+            ensure!(
+                shape[0] % ranks == 0,
+                "{name}: {} rows do not split across {ranks} ranks",
+                shape[0]
+            );
+            [shape[0] / ranks, shape[1]]
+        }
+        Cut::Cols { ranks, .. } => {
+            ensure!(
+                shape[1] % ranks == 0,
+                "{name}: {} cols do not split across {ranks} ranks",
+                shape[1]
+            );
+            [shape[0], shape[1] / ranks]
+        }
+    })
+}
+
 pub struct RankWeights<'a> {
     pub rank: usize,
+    pub ranks: usize,
     pub core_mode: CoreNumericsMode,
     arena: DeviceWeightArena<'a>,
     views: BTreeMap<String, Allocation<'a>>,
@@ -156,11 +260,14 @@ impl<'a> RankWeights<'a> {
         rank: usize,
         ranks: usize,
     ) -> Result<Self> {
-        ensure!(ranks == 1 && rank == 0, "NemoChonk mounts 1 coordinator rank");
+        ensure!(
+            matches!(ranks, 1 | 2) && rank < ranks,
+            "NemoChonk mounts 1 or 2 coordinator ranks (got rank {rank} of {ranks})"
+        );
         let hdrs = headers(checkpoint);
         let regions = weights::trunk_core_regions(cfg, &hdrs, core_mode, rank, ranks)?;
         let layout = WeightArenaLayout::new(format!("nemochonk.r{rank}.weights"), regions.clone())?;
-        Self::mount(device, checkpoint, cfg, core_mode, rank, regions, layout, TAG)
+        Self::mount(device, checkpoint, cfg, core_mode, rank, ranks, regions, layout, TAG)
     }
 
     pub fn load_mtp(
@@ -168,12 +275,24 @@ impl<'a> RankWeights<'a> {
         checkpoint: &Checkpoint,
         cfg: &NemoChonkConfig,
         core_mode: CoreNumericsMode,
+        ranks: usize,
     ) -> Result<Self> {
         let hdrs = headers(checkpoint);
         let regions = weights::mtp_core_regions(cfg, &hdrs, core_mode)?;
         ensure!(!regions.is_empty(), "NemoChonk checkpoint has no MTP core weights");
         let layout = WeightArenaLayout::new("nemochonk.mtp.weights", regions.clone())?;
-        Self::mount(device, checkpoint, cfg, core_mode, 0, regions, layout, MTP_TAG)
+        // MTP runs whole on `head_rank(ranks)`, so its own weights are never TP-split (`slice_ranks = 1`).
+        Self::mount(
+            device,
+            checkpoint,
+            cfg,
+            core_mode,
+            weights::head_rank(ranks),
+            1,
+            regions,
+            layout,
+            MTP_TAG,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,6 +302,7 @@ impl<'a> RankWeights<'a> {
         cfg: &NemoChonkConfig,
         core_mode: CoreNumericsMode,
         rank: usize,
+        ranks: usize,
         regions: Vec<(String, usize)>,
         layout: WeightArenaLayout,
         tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
@@ -231,12 +351,24 @@ impl<'a> RankWeights<'a> {
                         let q_name = format!("layers.{sub}.attention.wq.weight");
                         let k_name = format!("layers.{sub}.attention.wk.weight");
                         let v_name = format!("layers.{sub}.attention.wv.weight");
-                        require_dtype(&by_name, &q_name, DType::Bf16)?;
-                        require_dtype(&by_name, &k_name, DType::Bf16)?;
-                        require_dtype(&by_name, &v_name, DType::Bf16)?;
-                        let rq = Rect::tensor(checkpoint, &q_name, None, None)?;
-                        let rk = Rect::tensor(checkpoint, &k_name, None, None)?;
-                        let rv = Rect::tensor(checkpoint, &v_name, None, None)?;
+                        let qt = require_dtype(&by_name, &q_name, DType::Bf16)?;
+                        let kt = require_dtype(&by_name, &k_name, DType::Bf16)?;
+                        let vt = require_dtype(&by_name, &v_name, DType::Bf16)?;
+                        let rq = rect_with_cut(
+                            checkpoint,
+                            &q_name,
+                            cut_for(cfg, &q_name, &qt.meta.shape, rank, ranks),
+                        )?;
+                        let rk = rect_with_cut(
+                            checkpoint,
+                            &k_name,
+                            cut_for(cfg, &k_name, &kt.meta.shape, rank, ranks),
+                        )?;
+                        let rv = rect_with_cut(
+                            checkpoint,
+                            &v_name,
+                            cut_for(cfg, &v_name, &vt.meta.shape, rank, ranks),
+                        )?;
                         let q_b = rq.bytes();
                         let k_b = rk.bytes();
                         let total = q_b + k_b + rv.bytes();
@@ -257,14 +389,28 @@ impl<'a> RankWeights<'a> {
                             format!("layers.{sub}.attention.v_conv1d.weight"),
                         ];
                         let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
-                        let rects = bf16_widen_rects(checkpoint, &by_name, &member_refs)?;
+                        let rects = bf16_widen_rects_for(
+                            checkpoint,
+                            &by_name,
+                            cfg,
+                            &member_refs,
+                            rank,
+                            ranks,
+                        )?;
                         widen_rects_to_f32(dense, device, &rects, view.buffer, &conv_name)?;
                         handled.insert(conv_name);
                     }
                     for tail in ["decay.A_log", "decay.dt_bias"] {
                         let dname = format!("layers.{sub}.attention.{tail}");
                         if let Some(view) = views.get(&dname) {
-                            let rects = bf16_widen_rects(checkpoint, &by_name, &[dname.as_str()])?;
+                            let rects = bf16_widen_rects_for(
+                                checkpoint,
+                                &by_name,
+                                cfg,
+                                &[dname.as_str()],
+                                rank,
+                                ranks,
+                            )?;
                             widen_rects_to_f32(dense, device, &rects, view.buffer, &dname)?;
                             handled.insert(dname);
                         }
@@ -282,13 +428,21 @@ impl<'a> RankWeights<'a> {
                         };
                         let w_entry = require_dtype(&by_name, &w_name, DType::Bf16)?;
                         let s_entry = require_dtype(&by_name, &s_name, DType::F32)?;
-                        let raw_w = read_tensor_bytes(checkpoint, &w_name)?;
-                        let raw_s = read_tensor_bytes(checkpoint, &s_name)?;
+                        let w_cut = cut_for(cfg, &w_name, &w_entry.meta.shape, rank, ranks);
+                        let s_cut = cut_for(cfg, &s_name, &s_entry.meta.shape, rank, ranks);
+                        ensure!(
+                            w_cut == s_cut,
+                            "{stem}: MXFP8 weight cut {w_cut:?} differs from qscale_weight cut {s_cut:?}"
+                        );
+                        let raw_w = read_rect_bytes(checkpoint, &w_name, w_cut)?;
+                        let raw_s = read_rect_bytes(checkpoint, &s_name, s_cut)?;
+                        let w_shape = sliced_2d_shape(&w_entry.meta.shape, w_cut, &w_name)?;
+                        let s_shape = sliced_2d_shape(&s_entry.meta.shape, s_cut, &s_name)?;
                         let (q_e4m3, e8m0) = quantize_bf16_weight_to_mxfp8(
                             &raw_w,
-                            &w_entry.meta.shape,
+                            &w_shape,
                             &raw_s,
-                            &s_entry.meta.shape,
+                            &s_shape,
                             stem,
                         )?;
                         ensure!(
@@ -302,13 +456,14 @@ impl<'a> RankWeights<'a> {
                     }
                 }
 
-                // 3. Remaining plain BF16 / F32 tensors load verbatim through `DenseLoad`.
+                // 3. Remaining plain BF16 / F32 tensors load verbatim (with TP2 cut when split).
                 for (name, view) in &views {
                     if handled.contains(name) {
                         continue;
                     }
-                    require_dtype(&by_name, name, expected_plain_dtype(name))?;
-                    let rect = Rect::tensor(checkpoint, name, None, None)?;
+                    let entry = require_dtype(&by_name, name, expected_plain_dtype(name))?;
+                    let cut = cut_for(cfg, name, &entry.meta.shape, rank, ranks);
+                    let rect = rect_with_cut(checkpoint, name, cut)?;
                     ensure!(
                         rect.bytes() == view.buffer.bytes,
                         "{name}: checkpoint bytes {} != arena view {}",
@@ -342,6 +497,7 @@ impl<'a> RankWeights<'a> {
             };
             Ok(Self {
                 rank,
+                ranks,
                 core_mode,
                 arena,
                 views,
@@ -468,15 +624,16 @@ impl<'a> RankWeights<'a> {
 
     pub fn dense_ffn(&self, cfg: &NemoChonkConfig, sublayer: usize) -> Result<ClampedFfnWeights> {
         let p = format!("layers.{sublayer}.ffn.ffn");
+        let inter = cfg.hidden_dim / self.ranks;
         Ok(ClampedFfnWeights {
-            w1: self.linear(&format!("{p}.w1"), cfg.dim, cfg.hidden_dim)?,
-            w2: self.linear(&format!("{p}.w2"), cfg.hidden_dim, cfg.dim)?,
+            w1: self.linear(&format!("{p}.w1"), cfg.dim, inter)?,
+            w2: self.linear(&format!("{p}.w2"), inter, cfg.dim)?,
         })
     }
 
     pub fn moe_core(&self, cfg: &NemoChonkConfig, sublayer: usize) -> Result<MoeCoreWeights> {
         let p = format!("layers.{sublayer}");
-        let shared_w = cfg.moe.expert_hidden_dim * cfg.moe.num_shared_experts;
+        let shared_w = (cfg.moe.expert_hidden_dim * cfg.moe.num_shared_experts) / self.ranks;
         Ok(MoeCoreWeights {
             gate: self.get(&format!("{p}.gate.weight"))?,
             router_biases: self.get(&format!("{p}.router_biases"))?,
@@ -546,9 +703,21 @@ impl<'a> RankWeights<'a> {
         })
     }
 
-    /// Validate that every block operand resolves cleanly in this arena.
-    pub fn validate_trunk(&self, cfg: &NemoChonkConfig) -> Result<()> {
-        let _ = (self.final_norm()?, self.wide_readout()?, self.head()?);
+    /// Validate that every rank-owned block operand resolves cleanly in this arena.
+    pub fn validate_trunk(&self, cfg: &NemoChonkConfig, ranks: usize) -> Result<()> {
+        ensure!(
+            self.ranks == ranks && self.rank < ranks,
+            "NemoChonk trunk weights rank/ranks ({}/{}) differs from {ranks}",
+            self.rank,
+            self.ranks
+        );
+        let _ = (self.final_norm()?, self.wide_readout()?);
+        if self.rank == 0 {
+            ensure!(self.embedding.is_some(), "NemoChonk rank 0 lacks tok_embeddings");
+        }
+        if self.rank == weights::head_rank(ranks) {
+            let _ = self.head()?;
+        }
         for block in &cfg.blocks {
             let m = block.mixer_sublayer;
             let _ = (self.attention_norm(m)?, self.attention_conn(m)?);
@@ -557,7 +726,9 @@ impl<'a> RankWeights<'a> {
                     let _ = self.gdp(m)?;
                 }
                 BlockMixer::Dsa { has_indexer, .. } => {
-                    let _ = self.dsa(cfg, m, has_indexer)?;
+                    if cache::dsa_owner(cfg, block.block_idx, ranks) == Some(self.rank) {
+                        let _ = self.dsa(cfg, m, has_indexer)?;
+                    }
                 }
             }
             match block.ffn {
@@ -600,6 +771,7 @@ fn require_dtype<'c>(
 
 /// Validate that every source tensor for BF16->FP32 widening (`Job::Widen`) has a strict
 /// `DType::Bf16` safetensors header before constructing any `Rect` or issuing any widening job.
+#[cfg(test)]
 fn bf16_widen_rects(
     checkpoint: &Checkpoint,
     by_name: &BTreeMap<&str, &CheckpointTensor>,
@@ -609,6 +781,23 @@ fn bf16_widen_rects(
     for &name in members {
         require_dtype(by_name, name, DType::Bf16)?;
         rects.push(Rect::tensor(checkpoint, name, None, None)?);
+    }
+    Ok(rects)
+}
+
+fn bf16_widen_rects_for(
+    checkpoint: &Checkpoint,
+    by_name: &BTreeMap<&str, &CheckpointTensor>,
+    cfg: &NemoChonkConfig,
+    members: &[&str],
+    rank: usize,
+    ranks: usize,
+) -> Result<Vec<Rect>> {
+    let mut rects = Vec::with_capacity(members.len());
+    for &name in members {
+        let entry = require_dtype(by_name, name, DType::Bf16)?;
+        let cut = cut_for(cfg, name, &entry.meta.shape, rank, ranks);
+        rects.push(rect_with_cut(checkpoint, name, cut)?);
     }
     Ok(rects)
 }
@@ -647,8 +836,8 @@ fn widen_rects_to_f32(
     )
 }
 
-fn read_tensor_bytes(checkpoint: &Checkpoint, name: &str) -> Result<Vec<u8>> {
-    let rect = Rect::tensor(checkpoint, name, None, None)?;
+fn read_rect_bytes(checkpoint: &Checkpoint, name: &str, cut: Cut) -> Result<Vec<u8>> {
+    let rect = rect_with_cut(checkpoint, name, cut)?;
     let mut out = vec![0u8; rect.bytes()];
     rect.read(&mut out)?;
     Ok(out)
@@ -923,6 +1112,80 @@ mod tests {
         assert_eq!(expected_plain_dtype("layers.0.gate.weight"), DType::Bf16);
         assert!(require_dtype(&by_name, "layers.0.router_biases", DType::F32).is_ok());
         assert!(require_dtype(&by_name, "layers.0.router_biases", DType::Bf16).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tp2_cut_classification_covers_gdp_1d_and_2d_dense_shared_dsa_and_mtp() -> Result<()> {
+        let cfg = crate::families::nemochonk::options::tests::nano_config();
+        // GDP 2D row-splits vs wo col-split vs 1D col-splits
+        assert_eq!(
+            cut_for(&cfg, "layers.0.attention.wq.weight", &[3072, 3072], 1, 2),
+            Cut::Rows { rank: 1, ranks: 2 }
+        );
+        assert_eq!(
+            cut_for(&cfg, "layers.0.attention.wk.weight", &[9216, 3072], 0, 2),
+            Cut::Rows { rank: 0, ranks: 2 }
+        );
+        assert_eq!(
+            cut_for(&cfg, "layers.0.attention.wo.weight", &[3072, 1536], 1, 2),
+            Cut::Cols { rank: 1, ranks: 2 }
+        );
+        assert_eq!(
+            cut_for(&cfg, "layers.0.attention.decay.A_log", &[24], 1, 2),
+            Cut::Cols { rank: 1, ranks: 2 }
+        );
+        assert_eq!(
+            cut_for(&cfg, "layers.0.attention.o_norm.weight", &[1536], 0, 2),
+            Cut::Cols { rank: 0, ranks: 2 }
+        );
+        // Dense FFN (sublayer 1) w1 rows, w2 cols (both weight & qscale_weight)
+        assert_eq!(
+            cut_for(&cfg, "layers.1.ffn.ffn.w1.weight", &[12288, 3072], 0, 2),
+            Cut::Rows { rank: 0, ranks: 2 }
+        );
+        assert_eq!(
+            cut_for(&cfg, "layers.1.ffn.ffn.w1.qscale_weight", &[12288, 96], 1, 2),
+            Cut::Rows { rank: 1, ranks: 2 }
+        );
+        assert_eq!(
+            cut_for(&cfg, "layers.1.ffn.ffn.w2.weight", &[3072, 12288], 1, 2),
+            Cut::Cols { rank: 1, ranks: 2 }
+        );
+        assert_eq!(
+            cut_for(&cfg, "layers.1.ffn.ffn.w2.qscale_weight", &[3072, 384], 0, 2),
+            Cut::Cols { rank: 0, ranks: 2 }
+        );
+        // Shared expert (sublayer 5) w1 rows, w2 cols
+        assert_eq!(
+            cut_for(&cfg, "layers.5.shared_experts.w1.weight", &[4096, 3072], 0, 2),
+            Cut::Rows { rank: 0, ranks: 2 }
+        );
+        assert_eq!(
+            cut_for(&cfg, "layers.5.shared_experts.w2.weight", &[3072, 4096], 1, 2),
+            Cut::Cols { rank: 1, ranks: 2 }
+        );
+        // Whole-owned DSA, replicated latent/router, and whole MTP are never split
+        assert_eq!(
+            cut_for(&cfg, "layers.5.attention.wq.weight", &[4096, 3072], 0, 2),
+            Cut::Whole
+        );
+        assert_eq!(
+            cut_for(&cfg, "layers.5.routed_expert_down_proj.weight", &[768, 3072], 1, 2),
+            Cut::Whole
+        );
+        assert_eq!(
+            cut_for(&cfg, "mtp_layers.0.shared_experts.w1.weight", &[4096, 3072], 1, 2),
+            Cut::Whole
+        );
+        assert_eq!(
+            sliced_2d_shape(&[3072, 12288], Cut::Cols { rank: 1, ranks: 2 }, "w2")?,
+            [3072, 6144]
+        );
+        assert_eq!(
+            sliced_2d_shape(&[12288, 3072], Cut::Rows { rank: 0, ranks: 2 }, "w1")?,
+            [6144, 3072]
+        );
         Ok(())
     }
 }

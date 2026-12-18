@@ -184,6 +184,8 @@ struct MemoryReportSummary {
 
 #[derive(Debug, Serialize)]
 struct GoldenReport {
+    ranks: usize,
+    onboard_layers: usize,
     core_view: String,
     core_mode: String,
     dsa_kv: String,
@@ -570,7 +572,10 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
 
     fn read_hash(&mut self, buf: CuteafdDeviceBuffer, hash: &mut Sha256) -> Result<()> {
         self.scratch.resize(buf.bytes, 0);
-        let device = self.adapter.owners().gdp[0].stream.device;
+        let device = crate::shared::memory::device::Device {
+            library: self.adapter.library(),
+            id: buf.device_id,
+        };
         let scratch = &mut self.scratch;
         device.run(|| device.library.copy_d2h_quiescent(scratch, buf))?;
         hash.update(&self.scratch);
@@ -623,20 +628,22 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
         })
     }
 
-    /// SHA-256 over ALL 32 GDP `(S, conv)` buffers, ALL 8 trunk DSA KV + planar FP8 indexer pages
-    /// for `p` up to `p.len`, AND (when native MTP is active) all canonical logical draft KV rows
-    /// (`0..p.len-1`), planar FP8 draft indexer rows (`0..p.len-1`), draft frontier, and the
-    /// pending-hidden sidecar (`(p.len-1)/64`).
+    /// SHA-256 over ALL GDP `(S, conv)` buffers and ALL trunk DSA KV + planar FP8 indexer pages
+    /// across EVERY coordinator rank (`0..ranks`) for `p` up to `p.len`, AND (when native MTP is
+    /// active on `head_rank`) all canonical logical draft KV rows (`0..p.len-1`), planar FP8 draft
+    /// indexer rows (`0..p.len-1`), draft frontier, and the pending-hidden sidecar (`(p.len-1)/64`).
     fn state_digest(&mut self, p: &Placement) -> Result<BTreeMap<String, String>> {
         self.family
             .drain()
             .map_err(anyhow::Error::from_boxed)?;
-        let gdp = self.adapter.owners().gdp[0].clone();
-        let dsa = self.adapter.owners().dsa[0].clone();
+        let gdps = self.adapter.owners().gdp.clone();
+        let dsas = self.adapter.owners().dsa.clone();
         let mtp = self.adapter.owners().mtp.clone();
-        gdp.stream.drain()?;
-        for reader in gdp.readers() {
-            reader.drain()?;
+        for gdp in &gdps {
+            gdp.stream.drain()?;
+            for reader in gdp.readers() {
+                reader.drain()?;
+            }
         }
         if let Some(mtp) = &mtp {
             mtp.stream().drain()?;
@@ -645,26 +652,28 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
 
         let mut digests = BTreeMap::new();
         let gdp_blocks = self.adapter.config().gdp_blocks();
-        for &block in &gdp_blocks {
-            let [state_buf, conv_buf] = gdp.slot(block, p.slot)?;
-            let mut h_s = Sha256::new();
-            self.read_hash(state_buf, &mut h_s)?;
-            digests.insert(format!("gdp_b{block:02}_state"), hex_digest(h_s));
-
-            let mut h_c = Sha256::new();
-            self.read_hash(conv_buf, &mut h_c)?;
-            digests.insert(format!("gdp_b{block:02}_conv"), hex_digest(h_c));
-        }
-
         let used_pages = p.len.div_ceil(PAGE_ROWS);
-        let mut h_dsa = Sha256::new();
-        for (page_idx, &page) in p.pages[..used_pages].iter().enumerate() {
-            let rows = page_rows(p.len, page_idx);
-            for view in dsa.page_copy_views(page as usize, rows)? {
-                self.read_hash(view, &mut h_dsa)?;
+        for (rank, (gdp, dsa)) in gdps.iter().zip(&dsas).enumerate() {
+            for &block in &gdp_blocks {
+                let [state_buf, conv_buf] = gdp.slot(block, p.slot)?;
+                let mut h_s = Sha256::new();
+                self.read_hash(state_buf, &mut h_s)?;
+                digests.insert(format!("r{rank}_gdp_b{block:02}_state"), hex_digest(h_s));
+
+                let mut h_c = Sha256::new();
+                self.read_hash(conv_buf, &mut h_c)?;
+                digests.insert(format!("r{rank}_gdp_b{block:02}_conv"), hex_digest(h_c));
             }
+
+            let mut h_dsa = Sha256::new();
+            for (page_idx, &page) in p.pages[..used_pages].iter().enumerate() {
+                let rows = page_rows(p.len, page_idx);
+                for view in dsa.page_copy_views(page as usize, rows)? {
+                    self.read_hash(view, &mut h_dsa)?;
+                }
+            }
+            digests.insert(format!("r{rank}_dsa_kv_and_indexer"), hex_digest(h_dsa));
         }
-        digests.insert("dsa_kv_and_indexer".to_owned(), hex_digest(h_dsa));
 
         if let Some(mtp) = mtp {
             let (draft_frontier, draft_pages) = {
@@ -994,7 +1003,6 @@ fn run_prompts(
             let num_res = harness.adapter.config().wide_residual.num_residuals;
             let dim = harness.adapter.config().dim;
             let row_bytes = num_res * dim * 2;
-            let device = harness.adapter.owners().gdp[0].stream.device;
             let lib = harness.adapter.library();
             let id = entry.id.clone();
             let mut block_dump = |block_idx: usize, wr: CuteafdDeviceBuffer, rows: usize| -> Result<()> {
@@ -1002,6 +1010,10 @@ fn run_prompts(
                 let last_offset = (rows - 1) * row_bytes;
                 let last_view = crate::shared::prefix::view(wr, last_offset, row_bytes)?;
                 let mut host = vec![0u8; row_bytes];
+                let device = crate::shared::memory::device::Device {
+                    library: lib,
+                    id: wr.device_id,
+                };
                 device.run(|| lib.copy_d2h_quiescent(&mut host, last_view))?;
                 let (_, path) = dump_file_path(dir, &id, &format!("_bisect_block_{block_idx:02}.bin"))?;
                 fs::write(&path, &host)?;
@@ -1724,12 +1736,23 @@ fn run(args: &GoldenArgs) -> Result<()> {
         (runtime.check_usage)()?;
         let mem_inputs = cuteafd_ffi::memory_ledger::fault::inputs();
         let mut harness = Harness::new(runtime.adapter, runtime.prefix, runtime.resolved.concurrency)?;
+        let mut dev_map = serde_json::Map::new();
+        for rank in 0..runtime.resolved.ranks() {
+            let key = format!("rtx{rank}");
+            dev_map.insert(key.clone(), mem_inputs[format!("device.{key}")].clone());
+        }
+        for rank in 0..args.serve.peers.len() {
+            let key = format!("spark{rank}");
+            dev_map.insert(key.clone(), mem_inputs[format!("device.{key}")].clone());
+        }
         let memory = MemoryReportSummary {
             usage_checked: true,
-            devices: mem_inputs["device.rtx0"].clone(),
+            devices: serde_json::Value::Object(dev_map),
         };
         println!(
-            "nemochonk-golden memory-reconcile [PASS]: core_view={} ({}) dsa_kv={} draft_kv={} mtp={} rtx0={}",
+            "nemochonk-golden memory-reconcile [PASS]: ranks={} onboard={} core_view={} ({}) dsa_kv={} draft_kv={} mtp={} devices={}",
+            runtime.resolved.ranks(),
+            runtime.onboard_layers,
             runtime.resolved.core_view.name(),
             runtime.resolved.core_mode.label(),
             runtime.resolved.kv.dsa.label(),
@@ -1766,6 +1789,8 @@ fn run(args: &GoldenArgs) -> Result<()> {
         };
 
         Ok(GoldenReport {
+            ranks: runtime.resolved.ranks(),
+            onboard_layers: runtime.onboard_layers,
             core_view: runtime.resolved.core_view.name().to_owned(),
             core_mode: runtime.resolved.core_mode.label().to_owned(),
             dsa_kv: runtime.resolved.kv.dsa.label().to_owned(),

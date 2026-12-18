@@ -976,6 +976,17 @@ fn budgeted_plan_input_nano_1x_and_2x_rtx_c16_c64_rows64_128_bf16_and_fp8() {
                     rtx_used.join(" ")
                 );
             }
+            let mut served_opts = plan_options(gpus, 0, 16, 64);
+            served_opts.vision = MediaMode::Off;
+            served_opts.layout.as_mut().unwrap().host_cache_bytes = Some(0);
+            served_opts.layout.as_mut().unwrap().decode_graphs = false;
+            let served_report = input.plan_with_cpu_limit(&served_opts, CPU_30S).unwrap();
+            assert!(
+                served_report.native_serving_admitted,
+                "Nano {} {gpus}xRTX (vision off, HOST_CACHE_BYTES=0) must be native_serving_admitted: {:?}",
+                view_mode.name(),
+                served_report.hints
+            );
         }
     }
 }
@@ -1038,6 +1049,27 @@ fn budgeted_plan_input_flash_1x_2s_1x_3s_2x_4s_c16_c64_rows64_128() {
                 "PLAN {label}: pool={pool} onboard={onboard}/36 no_onboard={:?} {}",
                 report.max_pool_tokens_no_onboard,
                 devs.join(" ")
+            );
+        }
+    }
+
+    // Verify native_serving_admitted enables both 1x RTX + 2 Sparks and 2x RTX + 2 Sparks (with vision off).
+    for gpus in [1usize, 2] {
+        let mut opts = plan_options(gpus, 2, 16, 64);
+        opts.vision = MediaMode::Off;
+        opts.layout.as_mut().unwrap().host_cache_bytes = Some(0);
+        opts.layout.as_mut().unwrap().decode_graphs = false;
+        let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+        assert!(
+            report.native_serving_admitted,
+            "Flash {gpus}xRTX+2Sparks (vision off, HOST_CACHE_BYTES=0) must be native_serving_admitted: {:?}",
+            report.hints
+        );
+        if gpus == 2 {
+            assert!(
+                report.onboard_layers.unwrap_or(0) >= 18,
+                "Flash 2xRTX+2Sparks should onboard >=18 routed layers across 2xRTX, got {:?}",
+                report.onboard_layers
             );
         }
     }
@@ -1645,13 +1677,34 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
                 o.vision = MediaMode::Auto;
             }),
         ),
-        (
-            "2x RTX TP2",
-            Box::new(|o| {
-                o.layout.as_mut().unwrap().rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
-            }),
-        ),
     ];
+
+    // 2x RTX TP2 + 2 Sparks text with HOST_CACHE_BYTES=0 is admitted and wip-launchable.
+    let mut tp2_opts = serveable_opts();
+    tp2_opts.layout.as_mut().unwrap().rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
+    let tp2_ok = input.plan_with_cpu_limit(&tp2_opts, CPU_30S).unwrap();
+    assert!(
+        tp2_ok.sizing_admitted && tp2_ok.native_serving_admitted && tp2_ok.wip_launchable(),
+        "Flash 2x RTX + 2 Sparks must be launchable: hints={:?}",
+        tp2_ok.hints
+    );
+    // Out-of-range coordinator GPU counts (0 or >2) still fail closed via shared capability check.
+    for bad_gpus in [0usize, 3] {
+        assert_eq!(
+            recipe::check_serving_capabilities(&recipe::ServingRequest {
+                gpus: bad_gpus,
+                sparks: 0,
+                has_vision: false,
+                kv: NemoChonkKvFormats::DEFAULT,
+                decode_rows: 64,
+                decode_graphs: false,
+                host_prefix_enabled: false,
+                spark_replies: Default::default(),
+                prefill_waves: 1,
+            }),
+            Err(recipe::ServingRefusal::SplitDevice { gpus: bad_gpus })
+        );
+    }
 
     for (label, mutate) in cases {
         let mut opts = serveable_opts();
@@ -1835,4 +1888,96 @@ fn unknown_spark_expert_geometry_fails_closed() {
         recipe::spark_rank_widths(&tiny, &[0], 2, 0).is_err(),
         "unknown NemoChonk geometry must fail closed in spark_rank_widths"
     );
+}
+
+#[test]
+fn rtx_and_mtp_expert_workspaces_charge_separate_scratch_and_output_granularity() {
+    use super::header_inventory_for;
+    use crate::families::nemochonk::workspace::RtxExpertWorkspace;
+    use crate::placement::families::nemochonk as recipe;
+    use cuteafd_loader_placement::placement::planner as p;
+    use cuteafd_loader_plan::plan::PlanInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir.path(), &flash_params_json());
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let cfg = NemoChonkConfig::from_params(&input.checkpoint().config).unwrap();
+    let inv = header_inventory_for(&cfg, &input, CoreNumericsMode::Bf16, true, 2, 2).unwrap();
+
+    // Exact Flash TP2 Fp8MoeTp2::plan(max_rows=2752): scratch=526,264,320 B (tail=178,176 B)
+    // and output=8,454,144 B (tail=2,031,616 B). Separate owners charge 2,209,792 B of SM120
+    // 2 MiB granularity tail (+2 MiB vs merging into 1x 534,718,464 B owner with 112,640 B tail).
+    let settings = recipe::Settings {
+        context: p::Context::resolve(262_144, Some(262_144)),
+        pool: Some(262_144),
+        target: None,
+        slots: 8,
+        marks: 2,
+        decode_rows: 64,
+        device_sampling: true,
+        prefill: p::PrefillShape { rows: 2752, waves: 3 },
+        kv: NemoChonkKvFormats::DEFAULT,
+        onboard: p::Pin::Exact(19),
+        mtp: true,
+        vision: MediaMode::Off,
+        graphs: false,
+        host_prefix: None,
+        replies: Default::default(),
+        weight_limit: None,
+        peer_diagnostics: false,
+        rtx_expert_workspace: Some(RtxExpertWorkspace {
+            scratch: 526_264_320,
+            output: 8_454_144,
+        }),
+        mtp_expert_workspace: Some(RtxExpertWorkspace {
+            scratch: 50_000_000,
+            output: 196_608,
+        }),
+    };
+    let budgets = vec![
+        recipe::planned_budget(0, PRO_TOTAL_BYTES),
+        recipe::planned_budget(1, PRO_TOTAL_BYTES),
+        recipe::spark_budget(0, 115u64 << 30),
+        recipe::spark_budget(1, 115u64 << 30),
+        p::Budget {
+            id: "host".into(),
+            locations: vec![p::Location::HOST, p::Location::PINNED],
+            physical_bytes: 256u64 << 30,
+            logical_bytes: 256u64 << 30,
+            headroom: 26u64 << 30,
+            baseline: p::Baseline::Sampled {
+                free: 200u64 << 30,
+                phase: p::Phase::Load,
+                source: "test".into(),
+            },
+        },
+    ];
+    let (solved, _) = recipe::solve(&cfg, &inv, &settings, budgets).unwrap();
+    for gpu in 0..2 {
+        let scratch = solved
+            .facts
+            .allocations
+            .iter()
+            .find(|a| a.id == format!("nemochonk.r{gpu}.experts.19.scratch"))
+            .expect("missing trunk expert scratch owner");
+        let output = solved
+            .facts
+            .allocations
+            .iter()
+            .find(|a| a.id == format!("nemochonk.r{gpu}.experts.19.output"))
+            .expect("missing trunk expert output owner");
+        assert_eq!(scratch.bytes, 526_264_320);
+        assert_eq!(output.bytes, 8_454_144);
+        // Both large backings appear individually in SM120 granularity accounting.
+        let gran_ids: Vec<&str> = solved
+            .facts
+            .allocation_granularity
+            .iter()
+            .flat_map(|g| g.backings.iter().map(|b| b.backing.as_str()))
+            .collect();
+        assert!(gran_ids.contains(&format!("nemochonk.r{gpu}.experts.19.scratch").as_str()));
+        assert!(gran_ids.contains(&format!("nemochonk.r{gpu}.experts.19.output").as_str()));
+    }
+    assert!(solved.facts.allocations.iter().any(|a| a.id == "nemochonk.mtp.experts.scratch" && a.bytes == 50_000_000));
+    assert!(solved.facts.allocations.iter().any(|a| a.id == "nemochonk.mtp.experts.output" && a.bytes == 196_608));
 }
