@@ -926,6 +926,11 @@ impl crate::shared::latent_moe::LatentCoordinator for LocalLatent<'_, '_, '_, '_
         self.binding.routed.finish(&self.binding.local[0], spark)
     }
 
+    fn abort_spark(&mut self, _layer: usize, spark: Self::SparkTicket) -> Result<()> {
+        self.binding.routed.abort_wave(spark);
+        Ok(())
+    }
+
     fn latent_up(&mut self, layer: usize) -> Result<()> {
         self.binding.local[0].latent_up(layer, self.binding.rows)?;
         Ok(())
@@ -1046,6 +1051,11 @@ impl crate::shared::latent_moe::LatentCoordinator for Tp2Latent<'_, '_, '_, '_> 
         Ok(())
     }
 
+    fn abort_spark(&mut self, _layer: usize, spark: Self::SparkTicket) -> Result<()> {
+        self.binding.routed.abort_wave(spark);
+        Ok(())
+    }
+
     fn latent_up(&mut self, layer: usize) -> Result<()> {
         let rank = self.owner;
         let output = self.binding.local[rank].latent_up(layer, self.binding.rows)?;
@@ -1120,7 +1130,13 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
             &mut LocalLatent { binding: self, shared: None },
             layer,
         )?;
-        self.local[0].ffn(layer, self.rows, self.speculative)?;
+        if let Err(err) = self.local[0].ffn(layer, self.rows, self.speculative) {
+            let _ = crate::shared::latent_moe::abort_latent_routed(
+                &mut LocalLatent { binding: self, shared: None },
+                ticket,
+            );
+            return Err(err);
+        }
         self.pending = Some(ticket);
         Ok(ticket)
     }
@@ -1433,24 +1449,55 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
             &mut Tp2Latent { binding: self, owner },
             layer,
         )?;
-        if ticket.spark().is_some() {
-            self.local[1].ffn(layer, self.rows, self.speculative)?;
-            self.local[0].ffn(layer, self.rows, self.speculative)?;
-        } else {
-            for local in self.local.iter_mut() { local.ffn(layer, self.rows, self.speculative)?; }
+        let overlap = (|| -> Result<()> {
+            if ticket.spark().is_some() {
+                self.local[1].ffn(layer, self.rows, self.speculative)?;
+                self.local[0].ffn(layer, self.rows, self.speculative)?;
+            } else {
+                for local in self.local.iter_mut() { local.ffn(layer, self.rows, self.speculative)?; }
+            }
+            if !self.defer_publication { self.publish_ffn(layer)?; }
+            Ok(())
+        })();
+        if let Err(err) = overlap {
+            let _ = crate::shared::latent_moe::abort_latent_routed(
+                &mut Tp2Latent { binding: self, owner },
+                ticket,
+            );
+            return Err(err);
         }
-        if !self.defer_publication { self.publish_ffn(layer)?; }
         self.pending = Some(ticket);
         Ok(ticket)
     }
     fn finish_ffn(&mut self, layer: usize, ticket: FfnTicket) -> Result<()> {
-        ensure!(self.pending == Some(ticket) && ticket.layer == layer, "Kimi FFN ticket differs from pending layer");
+        if self.pending != Some(ticket) || ticket.layer != layer {
+            if let Some(&spark) = ticket.spark().or_else(|| self.pending.as_ref().and_then(FfnTicket::spark)) {
+                self.routed.abort_wave(spark);
+            }
+            self.pending = None;
+            anyhow::bail!("Kimi FFN ticket differs from pending layer");
+        }
         if self.local.len() == 1 { return self.finish_local_ffn(layer, ticket); }
-        if self.defer_publication { self.publish_ffn(layer)?; }
-        let owner = if self.local[0].config().dense[layer] {
-            0
+        if self.defer_publication {
+            if let Err(err) = self.publish_ffn(layer) {
+                if let Some(&spark) = ticket.spark() {
+                    self.routed.abort_wave(spark);
+                }
+                return Err(err);
+            }
+        }
+        let owner = match if self.local[0].config().dense[layer] {
+            Ok(0)
         } else {
-            super::weights::routed_owner(self.local[0].config(), layer)?
+            super::weights::routed_owner(self.local[0].config(), layer)
+        } {
+            Ok(owner) => owner,
+            Err(err) => {
+                if let Some(&spark) = ticket.spark() {
+                    self.routed.abort_wave(spark);
+                }
+                return Err(err);
+            }
         };
         crate::shared::latent_moe::finish_latent_routed(
             &mut Tp2Latent { binding: self, owner },

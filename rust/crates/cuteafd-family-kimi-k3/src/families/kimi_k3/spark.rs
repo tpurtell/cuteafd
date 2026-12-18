@@ -53,6 +53,7 @@ pub struct RoutedLane<'a> {
     link: Option<SparkLink<'a>>,
     library_owner: Arc<cuteafd_ffi::NativeLibrary>,
     terminal: bool,
+    aborted: bool,
     capacity: usize,
     /// Most outstanding waves; each holds one intake return slot of `unit` rows.
     waves: usize,
@@ -78,7 +79,7 @@ impl<'a> RoutedLane<'a> {
         ensure!(std::ptr::eq(library.as_ref(), local.stream().device.library) && waves > 0 && unit > 0,
             "Kimi skipped-routed lane binding differs");
         Ok(Self { stream: local.stream().clone(), link: None, library_owner: Arc::clone(library),
-            terminal: false, capacity: unit, waves, unit, decode_handoff: unit, sequence: std::cell::Cell::new(0),
+            terminal: false, aborted: false, capacity: unit, waves, unit, decode_handoff: unit, sequence: std::cell::Cell::new(0),
             outstanding: std::collections::VecDeque::new() })
     }
 
@@ -118,7 +119,7 @@ impl<'a> RoutedLane<'a> {
                 "Kimi bootstrap requires installed grouping from all admitted ranks");
         }
         Ok(Self { stream, link: Some(link), library_owner: Arc::clone(library_owner),
-            terminal: false, capacity: unit, waves, unit, decode_handoff, sequence: std::cell::Cell::new(0),
+            terminal: false, aborted: false, capacity: unit, waves, unit, decode_handoff, sequence: std::cell::Cell::new(0),
             outstanding: std::collections::VecDeque::new() })
     }
 
@@ -161,6 +162,7 @@ impl<'a> RoutedLane<'a> {
     }
 
     fn check(&self, local: &LocalLane<'_>, rows: usize) -> Result<()> {
+        ensure!(!self.aborted, "Kimi Spark lane was aborted and requires terminal teardown");
         ensure!(self.link.is_some() && !self.terminal && Rc::ptr_eq(&self.stream, local.stream())
             && std::ptr::eq(self.library_owner.as_ref(), self.stream.device.library)
             && (1..=self.capacity).contains(&rows),
@@ -223,26 +225,46 @@ impl<'a> RoutedLane<'a> {
 
     pub fn has_link(&self) -> bool { self.link.is_some() }
 
+    /// Abort an unlanded Spark wave, release queued exchange device waits, and
+    /// poison this lane against any further wave dispatch or completion until
+    /// terminal teardown (`quiesce_links` / `release_payloads`).
+    pub fn abort_wave(&mut self, _ticket: Ticket) {
+        self.aborted = true;
+        if let Some(link) = self.link.as_mut() {
+            link.release_waits();
+        }
+        self.outstanding.clear();
+    }
+
     /// All admitted latent partials are reduced once with FP32 accumulation and one
     /// BF16 rounding. No hidden-space shared FFN participates in this reduction.
     /// The lane stream waits (on the device) for the wave's planes.
     pub fn finish(&mut self, local: &LocalLane<'a>, ticket: Ticket) -> Result<()> {
-        self.check(local, ticket.rows)?;
-        ensure!(self.outstanding.front().is_some_and(|front| front.ticket == ticket),
-            "Kimi Spark completion differs from the oldest dispatched wave");
-        let Outstanding { wave, output, .. } = self.outstanding.pop_front().expect("front wave present");
-        let landing = row_view(local.buffer("expert combined")?, ticket.first, ticket.rows, LATENT * 2)?;
-        ensure!(output.ptr == landing.ptr && output.bytes == landing.bytes,
-            "Kimi Spark wave lands into other rows than it was sent for");
-        let (slot, rows, stream) = (wave.slot(), wave.rows(), self.stream.raw);
-        let link = self.link.as_mut().context("Kimi Spark lane retired")?;
-        self.stream.device.run(|| {
-            let exchange = link.exchange()?;
-            exchange.land(wave, stream)?;
-            // SAFETY: `land` orders all live rank planes before this exact lane
-            // stream; the output is a disjoint admitted latent allocation.
-            unsafe { exchange.reduce(slot, std::ptr::null(), output.ptr.cast(), rows, stream) }
-        })
+        let result = (|| -> Result<()> {
+            self.check(local, ticket.rows)?;
+            ensure!(self.outstanding.front().is_some_and(|front| front.ticket == ticket),
+                "Kimi Spark completion differs from the oldest dispatched wave");
+            let landing = row_view(local.buffer("expert combined")?, ticket.first, ticket.rows, LATENT * 2)?;
+            {
+                let front = self.outstanding.front().expect("front wave present");
+                ensure!(front.output.ptr == landing.ptr && front.output.bytes == landing.bytes,
+                    "Kimi Spark wave lands into other rows than it was sent for");
+            }
+            let Outstanding { wave, output, .. } = self.outstanding.pop_front().expect("front wave present");
+            let (slot, rows, stream) = (wave.slot(), wave.rows(), self.stream.raw);
+            let link = self.link.as_mut().context("Kimi Spark lane retired")?;
+            self.stream.device.run(|| {
+                let exchange = link.exchange()?;
+                exchange.land(wave, stream)?;
+                // SAFETY: `land` orders all live rank planes before this exact lane
+                // stream; the output is a disjoint admitted latent allocation.
+                unsafe { exchange.reduce(slot, std::ptr::null(), output.ptr.cast(), rows, stream) }
+            })
+        })();
+        if result.is_err() {
+            self.abort_wave(ticket);
+        }
+        result
     }
 }
 

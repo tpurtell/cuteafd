@@ -687,24 +687,26 @@ pub fn validate_commit_table(
     replay_rows: usize,
 ) -> Result<()> {
     ensure!(
-        sequences <= replay_rows && table.len() == 3 * sequences,
+        sequences <= replay_rows && sequences.checked_mul(3) == Some(table.len()),
         "invalid recurrent commit table: sequences={sequences}, len={}, replay_rows={replay_rows}",
         table.len()
     );
+    let (slot_ids, rest) = table.split_at(sequences);
+    let (first_rows, keep_counts) = rest.split_at(sequences);
     for i in 0..sequences {
-        let slot = usize::try_from(table[i])
-            .with_context(|| format!("recurrent commit sequence {i} has negative slot {}", table[i]))?;
-        let first = usize::try_from(table[sequences + i])
-            .with_context(|| format!("recurrent commit sequence {i} has negative first row {}", table[sequences + i]))?;
-        let keep = usize::try_from(table[2 * sequences + i])
-            .with_context(|| format!("recurrent commit sequence {i} has negative keep count {}", table[2 * sequences + i]))?;
+        let slot = usize::try_from(slot_ids[i])
+            .with_context(|| format!("recurrent commit sequence {i} has negative slot {}", slot_ids[i]))?;
+        let first = usize::try_from(first_rows[i])
+            .with_context(|| format!("recurrent commit sequence {i} has negative first row {}", first_rows[i]))?;
+        let keep = usize::try_from(keep_counts[i])
+            .with_context(|| format!("recurrent commit sequence {i} has negative keep count {}", keep_counts[i]))?;
         ensure!(
             slot < slots && first.checked_add(keep).is_some_and(|end| end <= replay_rows),
             "recurrent commit outside replay or state pool: seq={i}, slot={slot}/{slots}, rows={first}..+{keep} (replay_rows={replay_rows})"
         );
         if keep > 0 {
             for prev in 0..i {
-                if table[2 * sequences + prev] > 0 && table[prev] == table[i] {
+                if keep_counts[prev] > 0 && slot_ids[prev] == slot_ids[i] {
                     bail!(
                         "recurrent commit aliases active slot {slot} at sequences {prev} and {i}"
                     );
@@ -756,7 +758,16 @@ impl MarkLayout {
             owner_devices.len(),
             state_map.gdn_layers.len()
         );
-        let mut regions = Vec::with_capacity(state_map.total_recurrent_layers() * 2 + extra_regions.len());
+        let recurrent_layers = state_map
+            .layers
+            .iter()
+            .filter(|home| home.gdn_ordinal.is_some())
+            .count();
+        let region_count = recurrent_layers
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(extra_regions.len()))
+            .context("recurrent mark region count overflow")?;
+        let mut regions = Vec::with_capacity(region_count);
         for home in &state_map.layers {
             if home.gdn_ordinal.is_some() {
                 let device = *owner_devices
@@ -1336,6 +1347,29 @@ mod tests {
         assert!(validate_commit_table(&[0, -1, 1], 1, 16, 128).is_err());
         assert!(validate_commit_table(&[0, 0, -1], 1, 16, 128).is_err());
         assert!(validate_commit_table(&[0, 0], 1, 16, 128).is_err());
+
+        // Oversized `sequences` whose `3 * sequences` would overflow (and wrap in release)
+        // must be rejected cleanly with Err, never panic.
+        let overflow_seq = (usize::MAX / 3) + 1;
+        let wrapped_len = overflow_seq.wrapping_mul(3);
+        let wrapped_table = vec![0i32; wrapped_len];
+        assert!(validate_commit_table(&wrapped_table, overflow_seq, 16, usize::MAX).is_err());
+        assert!(validate_commit_table(&[], overflow_seq, 16, usize::MAX).is_err());
+        let overflow_seq_2 = (usize::MAX / 3) + 2;
+        let wrapped_table_2 = vec![0i32; overflow_seq_2.wrapping_mul(3)];
+        assert!(validate_commit_table(&wrapped_table_2, overflow_seq_2, 16, usize::MAX).is_err());
+        assert!(validate_commit_table(&[], usize::MAX, 16, usize::MAX).is_err());
+        assert!(validate_commit_table(&[], usize::MAX / 2, 16, usize::MAX).is_err());
+        assert!(validate_commit_table(&[0, i32::MAX, 1], 1, 16, i32::MAX as usize).is_err());
+
+        // MarkLayout::for_recurrent_layers must not panic if gdn_layers carries an oversized count.
+        let skewed_map = LayerStateMap {
+            layers: vec![LayerStateHome { owner: 0, gdn_ordinal: Some(0) }],
+            gdn_layers: vec![usize::MAX],
+        };
+        let nano_l64 = GdnLayout::for_geometry(nemochonk_nano_gdp(), 64)?;
+        let mark = MarkLayout::for_recurrent_layers(&skewed_map, &[0], nano_l64, &[])?;
+        assert_eq!(mark.regions.len(), 2);
         Ok(())
     }
 }
