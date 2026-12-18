@@ -270,22 +270,29 @@ impl SparkEngramCommitRollbackGuard {
         if !self.armed {
             return;
         }
-        self.armed = false;
         if self.control_peers.is_empty() {
+            self.armed = false;
             return;
         }
-        if let Err(err) = release_remote_arena_peers_with_deadline(
+        match release_remote_arena_peers_with_deadline(
             &self.control_peers,
             RemoteArenaOwner::Engram,
             reason,
             true,
             self.rollback_timeout,
         ) {
-            tracing::warn!(
-                error = %err,
-                reason,
-                "post-commit Remote Engram rollback release did not cleanly settle on all Spark peers"
-            );
+            Ok(()) => {
+                // Only disarm once all Spark peers confirmed release; a transient RPC/timeout
+                // failure leaves the guard armed so `Drop` gets one final idempotent retry.
+                self.armed = false;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    reason,
+                    "post-commit Remote Engram rollback release did not cleanly settle on all Spark peers; keeping guard armed for drop retry"
+                );
+            }
         }
     }
 }
@@ -295,6 +302,7 @@ impl Drop for SparkEngramCommitRollbackGuard {
         if self.armed {
             let reason = self.reason.clone();
             self.release_now(&reason);
+            self.armed = false;
         }
     }
 }
