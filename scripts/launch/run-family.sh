@@ -2797,9 +2797,6 @@ if [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
     release_die "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
   [[ "$qwen4_engram_placement" != spark || "$ranks" -gt 0 ]] ||
     release_die "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
-  qwen4_preload_gib="$(get MAPPED_SCALE_PRELOAD_GIB 0)"
-  [[ "$qwen4_engram_placement" != spark || "$qwen4_preload_gib" =~ ^(0+([.]0*)?|[.]0+)$ ]] ||
-    release_die "ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB ($qwen4_preload_gib); set MAPPED_SCALE_PRELOAD_GIB=0"
   [[ "$qwen4_engram_placement" == auto ]] || family_args+=(--engram-placement "$qwen4_engram_placement")
   [[ "$qwen4_engram_warm" != on ]] || family_args+=(--engram-warm)
 fi

@@ -2320,9 +2320,11 @@ impl Opened {
             engram_sessions,
             engram_probe_err.as_deref(),
         )?;
+        let mut local_solved_fallback = None;
         if engram_plan.is_spark() {
             match build_and_admit_with_engram(args, true) {
                 Ok((spark_engram_plan, spark_engram_solved, spark_engram_exec)) => {
+                    local_solved_fallback = Some(solved);
                     plan = spark_engram_plan;
                     solved = spark_engram_solved;
                     exec = spark_engram_exec;
@@ -2416,9 +2418,30 @@ impl Opened {
         // Allocate the admitted local RTX vision tower (or bind the remote Spark handshake)
         // strictly AFTER whole-engine admission succeeds.
         let media = media()?;
+        let was_spark_engram = engram_plan.is_spark();
         let MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader } =
             self.load_moe_owners(args, &plan, push_policy, media, &devices, &programs,
                 &mut exec, spark_sessions.as_deref(), &mut engram_plan)?;
+        if was_spark_engram && !engram_plan.is_spark() {
+            if let Some(local_solved) = local_solved_fallback.take() {
+                solved = local_solved;
+                tracing::info!(
+                    ledger = %serde_json::to_string(&cuteafd_loader_plan::plan::SolvedPhaseLedger::from(&solved))?,
+                    "Qwen4 MoE reconciled phase ledger after pre-commit Spark Remote Engram fallback to local"
+                );
+                cuteafd_loader_placement::placement::reserve::log_plan(&solved, self.cfg.family_id());
+                admission::publish_reconciliation_for_family_with_witness(
+                    self.cfg.family_id(),
+                    args,
+                    &inventory.gpus,
+                    &solved,
+                    plan.shape.sparks,
+                    spark_sessions.as_deref(),
+                    &spark_witnesses,
+                    plan.encoder.as_ref(),
+                )?;
+            }
+        }
         let pool = usize::try_from(exec.placement.pool_tokens)?;
         let max_context = crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
         // The engine keeps its own stream clones; scope the constructor's rank list so

@@ -356,12 +356,18 @@ pub fn qwen4_ple_column_map_for_plan(
         );
         let mut raw = vec![0u8; bytes];
         let path = checkpoint.snapshot.join(&tensor.shard);
-        if let Ok(file) = File::open(&path) {
-            if file.read_exact_at(&mut raw, tensor.meta.byte_offset).is_ok()
-                && raw.iter().any(|&b| b != 0)
-            {
-                all_zero = false;
-            }
+        let file = File::open(&path)
+            .with_context(|| format!("opening PLE hash buffer shard {} for {name}", path.display()))?;
+        file.read_exact_at(&mut raw, tensor.meta.byte_offset)
+            .with_context(|| {
+                format!(
+                    "reading {bytes} bytes of PLE hash buffer {name} from {} at offset {}",
+                    path.display(),
+                    tensor.meta.byte_offset
+                )
+            })?;
+        if raw.iter().any(|&b| b != 0) {
+            all_zero = false;
         }
     }
     let hasher = if all_zero {
@@ -825,6 +831,47 @@ mod tests {
             None,
         )?;
         assert!(prepare_qwen4_ple_engram_from_snapshot(&snap_dtype, 2).is_err());
+
+        // 4. Truncated or missing hash-buffer shard fails closed on offline planner path
+        //    (never silently treated as an all-zero synthetic buffer).
+        let dir_trunc = tempfile::tempdir()?;
+        let (snap_trunc, _, _, _) = write_real_ple_snapshot(
+            dir_trunc.path(),
+            Qwen4Architecture::Moe,
+            "F8_E4M3",
+            128,
+            100,
+            7,
+            8,
+            None,
+        )?;
+        let ckpt_trunc =
+            Checkpoint::open_for_role(&snap_trunc, "test", |n| n.contains(".ple.ple_embedding."))?;
+        let cfg_trunc = Qwen4Config::from_config(&ckpt_trunc.config)?;
+        let hash_shard_name = ckpt_trunc
+            .tensors
+            .iter()
+            .find(|t| t.meta.name.ends_with(".ple.ple_embedding.layer_multipliers"))
+            .expect("hash buffer tensor")
+            .shard
+            .clone();
+        let hash_shard_path = snap_trunc.join(&hash_shard_name);
+        // Truncate shard to 0 bytes -> read_exact_at must fail closed.
+        File::create(&hash_shard_path)?.set_len(0)?;
+        let err_trunc = qwen4_ple_column_map_for_plan(&ckpt_trunc, &cfg_trunc, 2)
+            .expect_err("truncated hash shard must fail closed");
+        assert!(
+            format!("{err_trunc:#}").contains("reading") && format!("{err_trunc:#}").contains("layer_multipliers"),
+            "unexpected error: {err_trunc:#}"
+        );
+        // Remove shard completely -> File::open must fail closed.
+        std::fs::remove_file(&hash_shard_path)?;
+        let err_missing = qwen4_ple_column_map_for_plan(&ckpt_trunc, &cfg_trunc, 2)
+            .expect_err("missing hash shard must fail closed");
+        assert!(
+            format!("{err_missing:#}").contains("opening PLE hash buffer shard"),
+            "unexpected error: {err_missing:#}"
+        );
         Ok(())
     }
 }

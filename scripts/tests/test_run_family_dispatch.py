@@ -5764,7 +5764,6 @@ def test_qwen4_engram_warm_and_fail_closed_conflicts(tmp_path, family_label, cfg
     for case_name, extra_keys, expected_err in [
         ("spark-warm", "SPARK_COUNT=2\nEXPERT_BACKEND=spark\nENGRAM_PLACEMENT=spark\nENGRAM_WARM=on\n", "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"),
         ("spark-no-ranks", "SPARK_COUNT=0\nEXPERT_BACKEND=local\nENGRAM_PLACEMENT=spark\n", "ENGRAM_PLACEMENT=spark requires at least one Spark rank"),
-        ("spark-preload", "SPARK_COUNT=2\nEXPERT_BACKEND=spark\nENGRAM_PLACEMENT=spark\nMAPPED_SCALE_PRELOAD_GIB=4\n", "ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB"),
     ]:
         bad = _family_launch_result(
             tmp_path / f"{family_label}-{case_name}",
@@ -5775,6 +5774,17 @@ def test_qwen4_engram_warm_and_fail_closed_conflicts(tmp_path, family_label, cfg
         assert bad.returncode != 0, bad.stderr
         assert expected_err in bad.stderr, bad.stderr
         assert not _coordinator_launches(bad.stderr), bad.stderr
+
+    # MAPPED_SCALE_PRELOAD_GIB is V4.1-only and must NOT block Qwen ENGRAM_PLACEMENT=spark.
+    preload_ok = _family_launch_result(
+        tmp_path / f"{family_label}-spark-preload-ignored",
+        cfg,
+        model,
+        "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\nENGRAM_PLACEMENT=spark\nMAPPED_SCALE_PRELOAD_GIB=4\n",
+    )
+    assert preload_ok.returncode == 0, preload_ok.stderr
+    preload_serve = shlex.join(_coordinator_launches(preload_ok.stderr)[0])
+    assert _kv_flag(preload_serve, "--engram-placement") == "spark", preload_serve
 
 
 def test_restart_cleans_up_previous_engram_peers_when_new_plan_selects_zero_ranks(tmp_path):
