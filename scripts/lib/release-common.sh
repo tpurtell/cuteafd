@@ -1465,6 +1465,9 @@ release_config_family() {
   local snapshot="$dir/snapshots/$revision"
   [[ -d "$snapshot" ]] ||
     release_die "model snapshot is missing: $model@$revision is not in the cache (looked for $snapshot); fetch it with: nest hf download $model --revision $revision"
+  if [[ "$selected_config" == config.json && ! -f "$snapshot/config.json" && -f "$snapshot/params.json" ]]; then
+    selected_config=params.json
+  fi
   [[ -f "$snapshot/$selected_config" ]] ||
     release_die "$model@$revision has no $selected_config for CORE_VIEW=$attention (looked for $snapshot/$selected_config); the snapshot is incomplete or the checkpoint has no such view: re-fetch it with nest hf download $model --revision $revision, or choose another CORE_VIEW"
   local described
@@ -1525,7 +1528,11 @@ release_resolve_audio_mode() {
   [[ "$mode" == auto ]] || { printf '%s' "$mode"; return; }
   python3 -I - "$snapshot" <<'PY'
 import json, pathlib, sys
-c = json.loads((pathlib.Path(sys.argv[1]) / "config.json").read_text())
+snap = pathlib.Path(sys.argv[1])
+cfg = snap / "config.json"
+if not cfg.is_file() and (snap / "params.json").is_file():
+    cfg = snap / "params.json"
+c = json.loads(cfg.read_text())
 print("auto" if c.get("audio_config") is not None else "off")
 PY
 }
@@ -1537,6 +1544,7 @@ release_onboard() {
   hub="$hf_home/hub/models--${model//\//--}"
   [[ -n "$revision" ]] || revision="$(release_resolve_model_revision "$model" "" "$hf_home")" || revision=""
   snapshot="$hub/snapshots/$revision/config.json"
+  [[ -f "$snapshot" || ! -f "$hub/snapshots/$revision/params.json" ]] || snapshot="$hub/snapshots/$revision/params.json"
   local -a args=(--onboard "$value")
   [[ ! -f "$snapshot" ]] || args+=("$snapshot")
   python3 "$(dirname "${BASH_SOURCE[0]}")/checkpoint-family.py" "${args[@]}"

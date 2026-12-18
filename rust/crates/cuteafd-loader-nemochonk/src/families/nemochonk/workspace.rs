@@ -713,35 +713,8 @@ pub fn spark_wire_request_bytes(
 }
 
 /// Exact Pixtral 30L vision scratch bytes for `merged` tokens (`55 x 55 = 3025` max)
-/// and LM hidden width `lm_dim` (3072 Nano / 5632 Flash), generalizing `layout::mistral_scratch_bytes`.
+/// and LM hidden width `lm_dim` (3072 Nano / 5632 Flash), delegating to the shared
+/// Layer-1 Pixtral contract (`vision_contracts::pixtral::scratch_bytes`).
 pub fn pixtral_vision_scratch_bytes(merged: u64, lm_dim: usize) -> Result<u64> {
-    const MIB: u64 = 1 << 20;
-    let n = product("Pixtral vision patches", &[merged, 4])?;
-    let span = merged.checked_add(55).context("Pixtral vision span overflows")?;
-    let d = u64::try_from(lm_dim).context("Pixtral lm_dim overflows u64")?;
-    let parts = [
-        product("Pixtral scratch 0", &[n, 2048, 4])?,
-        product("Pixtral scratch 1", &[n, 2048, 4])?,
-        product("Pixtral scratch 2", &[n, 2048, 2])?,
-        product("Pixtral scratch 3", &[n, 588, 2])?,
-        product("Pixtral scratch 4", &[n, 2048, 2])?,
-        product("Pixtral scratch 5", &[n, 2048, 2])?,
-        product("Pixtral scratch 6", &[n, 2048, 2])?,
-        product("Pixtral scratch 7", &[n, 2048, 2])?,
-        product("Pixtral scratch 8", &[span, d, 2])?,
-        4096 * 6144 * 4,
-        4096 * 2048 * 4,
-        4096 * 12288 * 4,
-        4096 * 6144 * 2,
-        product("Pixtral scratch 13", &[4096, d, 4])?,
-        product("Pixtral scratch 14", &[4096, d, 2])?,
-        product("Pixtral scratch 15", &[4096, d, 4])?,
-        product("Pixtral scratch 16", &[n, 588])?,
-        3 * 256 * 4,
-        product("Pixtral scratch 18", &[n, 2, 4])?,
-        16384 * 16 * 4,
-        2 * 4,
-        4 * MIB,
-    ];
-    sum_aligned("Pixtral vision scratch", &parts)
+    cuteafd_loader_io::media::vision_contracts::pixtral::scratch_bytes(merged, lm_dim)
 }

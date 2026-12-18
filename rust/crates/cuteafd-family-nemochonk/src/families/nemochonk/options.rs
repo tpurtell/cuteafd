@@ -17,7 +17,7 @@ use cuteafd_loader_placement::{
 };
 use cuteafd_loader_plan::plan::{
     decode_rows::{self, DecodeRowsRequest, DecodeRowsSetting},
-    PlanError,
+    MediaMode, PlanError,
 };
 
 /// Maximum native MTP chain depth (`mtp_layers.0` sequential drafting).
@@ -66,6 +66,8 @@ pub struct Args {
     #[command(flatten)]
     pub draft_length: crate::shared::draft::length::DraftLength,
     #[command(flatten)]
+    pub media: crate::shared::vision::still::Options,
+    #[command(flatten)]
     pub prefix: PrefixArgs,
 }
 
@@ -93,6 +95,12 @@ pub enum OptionError {
     PartialPrefix,
     #[error("NemoChonk --mtp {0} requested, but checkpoint has no MTP layer")]
     MissingMtp(usize),
+    #[error("NemoChonk explicit --vision requested, but checkpoint has no bundled Pixtral vision tower")]
+    MissingVision,
+    #[error("NemoChonk --vision-replicas {0} must be in 1..=8")]
+    VisionReplicas(usize),
+    #[error("{0}")]
+    VisionPlacement(String),
     #[error("{0:#}")]
     CoreView(anyhow::Error),
     #[error(transparent)]
@@ -113,11 +121,18 @@ pub struct Resolved {
     pub decode_graphs: bool,
     pub host_prefix_enabled: bool,
     pub mtp: usize,
+    pub vision: MediaMode,
+    pub vision_replicas: usize,
+    pub media_cache_bytes: Option<u64>,
 }
 
 impl Resolved {
     pub fn ranks(&self) -> usize {
         self.devices.len()
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.vision != MediaMode::Off
     }
 
     pub fn publish(&self) {
@@ -131,7 +146,19 @@ impl Resolved {
             .value("draft-kv-cache", self.kv.draft.label())
             .value("decode-graphs", self.decode_graphs)
             .value("mtp", self.mtp)
+            .value("vision", vision_mode_label(self.vision))
             .publish();
+    }
+}
+
+fn vision_mode_label(mode: MediaMode) -> String {
+    match mode {
+        MediaMode::Auto => "auto".into(),
+        MediaMode::Off => "off".into(),
+        MediaMode::Rtx(None) => "rtx".into(),
+        MediaMode::Rtx(Some(gpu)) => format!("rtx:{gpu}"),
+        MediaMode::Spark(None) => "spark".into(),
+        MediaMode::Spark(Some(rank)) => format!("spark:{rank}"),
     }
 }
 
@@ -195,10 +222,80 @@ pub fn resolve(
             draft_length: (mtp > 0).then_some(mtp as u32),
         },
     )?;
+    let vision = match args.media.vision {
+        MediaMode::Off => MediaMode::Off,
+        MediaMode::Auto => {
+            if cfg.vision.is_some() {
+                MediaMode::Auto
+            } else {
+                MediaMode::Off
+            }
+        }
+        explicit @ (MediaMode::Rtx(_) | MediaMode::Spark(_)) => {
+            if cfg.vision.is_none() {
+                return Err(OptionError::MissingVision);
+            }
+            explicit
+        }
+    };
+    if !(1..=8).contains(&args.media.vision_replicas) {
+        return Err(OptionError::VisionReplicas(args.media.vision_replicas));
+    }
+    match vision {
+        MediaMode::Off => {
+            if !args.media.vision_peers.is_empty() {
+                return Err(OptionError::VisionPlacement(
+                    "NemoChonk --vision off cannot be combined with --vision-peers".into(),
+                ));
+            }
+        }
+        MediaMode::Rtx(gpu) => {
+            if !args.media.vision_peers.is_empty() {
+                return Err(OptionError::VisionPlacement(
+                    "NemoChonk local --vision rtx cannot be combined with --vision-peers".into(),
+                ));
+            }
+            if args.media.vision_replicas > 1 {
+                return Err(OptionError::VisionPlacement(
+                    "NemoChonk --vision rtx supports a single coordinator replica".into(),
+                ));
+            }
+            if let Some(g) = gpu {
+                if g >= devices.len() {
+                    return Err(OptionError::VisionPlacement(format!(
+                        "NemoChonk --vision rtx:{g} outside {} coordinator GPU(s)",
+                        devices.len()
+                    )));
+                }
+            }
+        }
+        MediaMode::Spark(rank) => {
+            if spark_ranks == 0 {
+                return Err(OptionError::VisionPlacement(
+                    "NemoChonk --vision spark requires Spark --peers".into(),
+                ));
+            }
+            if let Some(r) = rank {
+                if r >= spark_ranks {
+                    return Err(OptionError::VisionPlacement(format!(
+                        "NemoChonk --vision spark:{r} outside {spark_ranks} Spark rank(s)"
+                    )));
+                }
+            }
+            if args.media.vision_replicas > spark_ranks {
+                return Err(OptionError::VisionPlacement(format!(
+                    "NemoChonk --vision-replicas {} exceeds {spark_ranks} Spark rank(s)",
+                    args.media.vision_replicas
+                )));
+            }
+        }
+        MediaMode::Auto => {}
+    }
+    let has_vision = vision != MediaMode::Off;
     check_serving_capabilities(&ServingRequest {
         gpus: devices.len(),
         sparks: spark_ranks,
-        has_vision: false,
+        has_vision,
         kv,
         decode_rows: u64::from(requested),
         decode_graphs: args.decode_graphs,
@@ -228,6 +325,9 @@ pub fn resolve(
         decode_graphs: args.decode_graphs,
         host_prefix_enabled: host_prefix,
         mtp,
+        vision,
+        vision_replicas: args.media.vision_replicas,
+        media_cache_bytes: args.media.media_cache_bytes,
     })
 }
 
@@ -405,5 +505,68 @@ pub(super) mod tests {
         )
         .unwrap();
         assert_eq!((wide.decode_rows, wide.concurrency), (128, 32));
+        assert_eq!(wide.vision, MediaMode::Auto);
+        assert!(wide.has_vision());
+    }
+
+    #[test]
+    fn vision_options_resolve_auto_rtx_spark_off_and_validate_bounds() {
+        let nano = nano_config();
+        let flash = flash_config();
+        let auto_nano = resolve(&parse(&["--host-cache-bytes", "0"]), &nano, true, 0).unwrap();
+        assert_eq!(auto_nano.vision, MediaMode::Auto);
+        assert_eq!(auto_nano.vision_replicas, 1);
+
+        let rtx_nano = resolve(
+            &parse(&["--host-cache-bytes", "0", "--vision", "rtx:0", "--media-cache-bytes", "512MiB"]),
+            &nano,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(rtx_nano.vision, MediaMode::Rtx(Some(0)));
+        assert_eq!(rtx_nano.media_cache_bytes, Some(512 << 20));
+
+        let spark_flash = resolve(
+            &parse(&["--host-cache-bytes", "0", "--vision", "spark:0", "--vision-replicas", "2"]),
+            &flash,
+            true,
+            2,
+        )
+        .unwrap();
+        assert_eq!(spark_flash.vision, MediaMode::Spark(Some(0)));
+        assert_eq!(spark_flash.vision_replicas, 2);
+
+        let off = resolve(&parse(&["--host-cache-bytes", "0", "--vision", "off"]), &nano, true, 0).unwrap();
+        assert_eq!(off.vision, MediaMode::Off);
+        assert!(!off.has_vision());
+
+        // Invalid placements fail closed.
+        assert!(matches!(
+            resolve(&parse(&["--host-cache-bytes", "0", "--vision", "spark:0"]), &nano, true, 0),
+            Err(OptionError::VisionPlacement(_))
+        ));
+        assert!(matches!(
+            resolve(&parse(&["--host-cache-bytes", "0", "--vision", "rtx:1"]), &nano, true, 0),
+            Err(OptionError::VisionPlacement(_))
+        ));
+        assert!(matches!(
+            resolve(&parse(&["--host-cache-bytes", "0", "--vision", "off", "--vision-peers", "10.0.0.1:9100"]), &nano, true, 0),
+            Err(OptionError::VisionPlacement(_))
+        ));
+        assert!(matches!(
+            resolve(&parse(&["--host-cache-bytes", "0", "--vision-replicas", "0"]), &nano, true, 0),
+            Err(OptionError::VisionReplicas(0))
+        ));
+
+        // Checkpoint without vision_encoder degrades Auto->Off and refuses explicit placement.
+        let mut text_only = nano.clone();
+        text_only.vision = None;
+        let auto_text = resolve(&parse(&["--host-cache-bytes", "0"]), &text_only, true, 0).unwrap();
+        assert_eq!(auto_text.vision, MediaMode::Off);
+        assert!(matches!(
+            resolve(&parse(&["--host-cache-bytes", "0", "--vision", "rtx:0"]), &text_only, true, 0),
+            Err(OptionError::MissingVision)
+        ));
     }
 }

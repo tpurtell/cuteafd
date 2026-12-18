@@ -1795,6 +1795,8 @@ config_path = os.environ["STUB_CONFIG_PATH"]
 if value("--core-view") in ("k6-compact", "k8-compact"):
     bits = value("--core-view")[1]
     config_path = os.path.join(os.path.dirname(config_path), f"config.k{bits}.json")
+elif not os.path.isfile(config_path) and os.path.isfile(os.path.join(os.path.dirname(config_path), "params.json")):
+    config_path = os.path.join(os.path.dirname(config_path), "params.json")
 described = subprocess.check_output([sys.executable, os.environ["STUB_FAMILY_READER"], config_path], text=True).split()
 family, _, first, last = described
 ranks = int(os.environ["STUB_PREFERRED_RANKS"] if os.environ["STUB_FORCE_PREFERRED"] else value("--spark-ranks", os.environ["STUB_PREFERRED_RANKS"]))
@@ -6166,3 +6168,114 @@ def test_nemochonk_host_cache_bytes_defaults_zero_and_forwards_explicit_override
     eserve = next(line for line in elines if "serve-nemochonk --snapshot" in line)
     assert _kv_flag(eplan, "--host-cache-bytes") == "1GiB", eplan
     assert _kv_flag(eserve, "--host-cache-bytes") == "1GiB", eserve
+
+
+def test_nemochonk_pixtral_vision_auto_rtx_spark_first_and_params_json_dispatch(tmp_path):
+    """#991: NemoChonk bundled Pixtral 30L vision supports params.json checkpoints,
+    VISION=auto RTX fallback on Nano, Spark-first placement on Flash with --vision-peers
+    and --encoder-max-tokens 3080, VISION_REPLICAS / MEDIA_CACHE_BYTES, VISION=off, and
+    AUDIO refusal."""
+    vision_cfg = {
+        "hidden_size": 1024,
+        "num_channels": 3,
+        "image_size": 1540,
+        "patch_size": 14,
+        "intermediate_size": 4096,
+        "num_hidden_layers": 30,
+        "num_attention_heads": 16,
+        "rope_theta": 10000.0,
+        "spatial_merge_size": 2,
+        "max_image_size": 1540,
+    }
+
+    # 1. Nano 1xRTX (0 Sparks) with real params.json layout (no config.json!) -> VISION=auto selects rtx:0.
+    nano_cfg = _nemochonk_config(with_mtp=True)
+    nano_cfg["vision_encoder"] = vision_cfg
+    nano_ckpt = tmp_path / "nano_params_ckpt"
+    nano_ckpt.mkdir(parents=True)
+    (nano_ckpt / "params.json").write_text(json.dumps(nano_cfg))
+    (nano_ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    nano_plan = {
+        "placement_supported": True,
+        "fits": True,
+        "spark_ranks": 0,
+        "max_image_tokens": 3080,
+        "encoder_plan_hash": "cd" * 32,
+        "encoder": {"kind": {"kind": "rtx", "gpu": 0}, "replicas": []},
+    }
+    nano_res = _family_launch_result(
+        tmp_path / "nano", nano_cfg, NEMOCHONK_MODEL,
+        NEMOCHONK_KEYS + "VISION=auto\nMEDIA_CACHE_BYTES=512MiB\n",
+        extra_args=("--wip", "nemochonk-v991"),
+        checkpoint_source=nano_ckpt,
+        encoder_plan=nano_plan,
+    )
+    assert nano_res.returncode == 0, nano_res.stderr
+    nano_lines = nano_res.stderr.splitlines()
+    nano_serve = next(line for line in nano_lines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(nano_serve, "--vision") == "rtx:0", nano_serve
+    assert _kv_flag(nano_serve, "--vision-replicas") == "1", nano_serve
+    assert _kv_flag(nano_serve, "--media-cache-bytes") == "512MiB", nano_serve
+    assert "--vision-peers" not in shlex.split(nano_serve), nano_serve
+
+    # 2. Flash 1xRTX + 2 Sparks -> VISION=auto places Pixtral on Spark 0 first with --vision-peers and --encoder-max-tokens 3080!
+    flash_cfg = _nemochonk_config(with_mtp=True)
+    flash_cfg["dim"] = 5632
+    flash_cfg["hidden_dim"] = 22528
+    flash_cfg["n_heads"] = 32
+    flash_cfg["gdp"]["n_qk_heads"] = 40
+    flash_cfg["gdp"]["n_v_heads"] = 40
+    flash_cfg["moe"]["expert_latent_dim"] = 1536
+    flash_cfg["moe"]["expert_hidden_dim"] = 7168
+    flash_cfg["vision_encoder"] = vision_cfg
+    flash_ckpt = tmp_path / "flash_params_ckpt"
+    flash_ckpt.mkdir(parents=True)
+    (flash_ckpt / "params.json").write_text(json.dumps(flash_cfg))
+    (flash_ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    flash_plan = {
+        "placement_supported": True,
+        "fits": True,
+        "spark_ranks": 2,
+        "max_image_tokens": 3080,
+        "encoder_plan_hash": "ef" * 32,
+        "encoder": {"kind": {"kind": "spark", "rank": 0}, "replicas": []},
+    }
+    flash_keys = "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\nVISION=auto\nMEDIA_CACHE_BYTES=1GiB\n"
+    flash_res = _family_launch_result(
+        tmp_path / "flash", flash_cfg, "mistralai/NemoChonk-Flash-422B-A24B-Preview", flash_keys,
+        extra_args=("--wip", "nemochonk-v991"),
+        checkpoint_source=flash_ckpt,
+        encoder_plan=flash_plan,
+    )
+    assert flash_res.returncode == 0, flash_res.stderr
+    flash_lines = flash_res.stderr.splitlines()
+    flash_serve = next(line for line in flash_lines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(flash_serve, "--vision") == "spark:0", flash_serve
+    assert _kv_flag(flash_serve, "--vision-peers") == "10.0.0.1:19442", flash_serve
+    assert _kv_flag(flash_serve, "--encoder-plan-hash") == "ef" * 32, flash_serve
+    assert _kv_flag(flash_serve, "--encoder-revision") is not None, flash_serve
+    assert _kv_flag(flash_serve, "--media-cache-bytes") == "1GiB", flash_serve
+    # Spark 0 launches with --encoder and --encoder-max-tokens 3080!
+    assert "--encoder --encoder-listen 0.0.0.0:19442" in flash_res.stderr, flash_res.stderr
+    assert "--encoder-max-tokens 3080" in flash_res.stderr, flash_res.stderr
+
+    # 3. VISION=off disables media cleanly; AUDIO=rtx fails closed.
+    off_res = _family_launch_result(
+        tmp_path / "off", nano_cfg, NEMOCHONK_MODEL, NEMOCHONK_KEYS + "VISION=off\n",
+        extra_args=("--wip", "nemochonk-v991"), checkpoint_source=nano_ckpt,
+    )
+    assert off_res.returncode == 0, off_res.stderr
+    off_serve = next(line for line in off_res.stderr.splitlines() if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(off_serve, "--vision") == "off", off_serve
+    assert "--vision-peers" not in shlex.split(off_serve), off_serve
+
+    bad_audio = _family_launch_result(
+        tmp_path / "audio", nano_cfg, NEMOCHONK_MODEL, NEMOCHONK_KEYS + "AUDIO=rtx\n",
+        extra_args=("--wip", "nemochonk-v991"), checkpoint_source=nano_ckpt,
+    )
+    assert bad_audio.returncode == 2 and "NemoChonk has no bundled audio tower" in bad_audio.stderr, bad_audio.stderr
+    assert "serve-nemochonk --snapshot" not in bad_audio.stderr

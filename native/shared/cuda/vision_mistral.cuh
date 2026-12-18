@@ -1,7 +1,11 @@
-// Mistral Large 4's bundled Pixtral tower, official BF16 arithmetic
-// (transformers pixtral + mistral_large4): every Linear is BF16 x BF16 with F32
+// Mistral Large 4 and NemoChonk's bundled Pixtral 30L tower, official BF16 arithmetic
+// (transformers pixtral + mistral_large4 / nemochonk): every Linear is BF16 x BF16 with F32
 // accumulation and one BF16 store; the residual stream is BF16; RMS norms,
 // axial rotary and attention are the #936 AOT programs (head 128, h2048).
+// `s.output_width` selects the LM projection width (6144 ML4, 3072 Nano, 5632 Flash);
+// `s.geometry_reserved` bit 0 selects adapter GELU (0 = exact erf, 1 = tanh approximation);
+// `s.geometry_reserved` bit 1 selects consolidated interleaved complex-pair 2D RoPE on Q/K
+// (0 = HF half-split ML4, 1 = consolidated interleaved NemoChonk).
 // Included after the shared Owner/toolkit.
 //
 // Layout: patches are row-major over the image grid (HF flattens [d,h,w]);
@@ -10,10 +14,10 @@
 // [IMG_BREAK], the last [IMG_END]: merged rows land in the [IMG] slots and the
 // checkpoint's own marker embedding rows (merger_extra[4], [5]) in the others.
 constexpr int MI_HIDDEN=2048, MI_HEADS=16, MI_HEAD=128, MI_INTER=6144;
-constexpr int MI_PATCH=588, MI_MERGED=8192, MI_LM=6144, MI_MAX_SIDE=55;
+constexpr int MI_PATCH=588, MI_MERGED=8192, MI_MAX_SIDE=55;
 
 size_t scratch_mistral(Owner* o, size_t max_merged, int output_width) {
-  size_t cursor=0,n=max_merged*4,span=max_merged+MI_MAX_SIDE;
+  size_t cursor=0,n=max_merged*4,span=max_merged+MI_MAX_SIDE,lm=size_t(output_width);
   auto take=[&](auto& ptr,size_t bytes) {
     using P=typename std::remove_reference<decltype(ptr)>::type;
     ptr=o->arena ? reinterpret_cast<P>(o->arena+cursor) : nullptr;
@@ -23,11 +27,11 @@ size_t scratch_mistral(Owner* o, size_t max_merged, int output_width) {
   take(o->x,n*MI_HIDDEN*4);take(o->xt,n*MI_HIDDEN*4);take(o->norm,n*MI_HIDDEN*2);
   take(o->patches,n*MI_PATCH*2);
   take(o->q,n*MI_HIDDEN*2);take(o->k,n*MI_HIDDEN*2);take(o->v,n*MI_HIDDEN*2);
-  take(o->attn,n*MI_HIDDEN*2);take(o->output,span*size_t(output_width)*2);
+  take(o->attn,n*MI_HIDDEN*2);take(o->output,span*lm*2);
   take(o->qkv,size_t(CHUNK)*3*MI_HIDDEN*4);take(o->proj,size_t(CHUNK)*MI_HIDDEN*4);
   take(o->gu,size_t(CHUNK)*2*MI_INTER*4);take(o->mlp,size_t(CHUNK)*MI_INTER*2);
-  take(o->fc1,size_t(CHUNK)*MI_LM*4);take(o->gelu,size_t(CHUNK)*MI_LM*2);
-  take(o->fc2,size_t(CHUNK)*output_width*4);
+  take(o->fc1,size_t(CHUNK)*lm*4);take(o->gelu,size_t(CHUNK)*lm*2);
+  take(o->fc2,size_t(CHUNK)*lm*4);
   take(o->rgb,n*MI_PATCH);take(o->lut,3*256*4);
   // Axial positions (h, w) per patch; the rotary tables reuse proj/qkv per chunk.
   take(o->hw_row,n*2*4);
@@ -37,15 +41,17 @@ size_t scratch_mistral(Owner* o, size_t max_merged, int output_width) {
 }
 
 bool valid_mistral(const cuteafd_vision_spec& s) {
-  if(s.abi_version!=2 || s.reserved!=4 || s.geometry_reserved || !s.max_tokens ||
+  const bool valid_lm=(s.output_width==3072 || s.output_width==5632 || s.output_width==6144);
+  if(s.abi_version!=2 || s.reserved!=4 || s.geometry_reserved>3 || !s.max_tokens ||
      s.max_tokens>uint32_t(MI_MAX_SIDE*MI_MAX_SIDE) || s.hidden!=2048 || s.depth!=30 || s.heads!=16 ||
      s.kv_heads!=16 || s.head_dim!=128 || s.intermediate!=6144 || s.patch_size!=14 ||
-     s.merger_width!=8192 || s.output_width!=6144 || s.norm_eps!=1e-5f || !s.weight_bytes ||
+     s.merger_width!=8192 || !valid_lm || s.norm_eps!=1e-5f || !s.weight_bytes ||
      s.weight_bytes>(4ULL<<30))return false;
+  const size_t lm=size_t(s.output_width);
   if(!extent(s,s.patch,size_t(2048)*588*2) || !extent(s,s.inv_freq,64*4) ||
-     !extent(s,s.merger_norm,2048*2) || !extent(s,s.merger_fc1,size_t(6144)*2048*2) ||
-     !extent(s,s.merger_fc2,size_t(6144)*6144*2))return false;
-  const size_t mb[]={2048*2,size_t(2048)*8192*2,0,0,6144*2,6144*2,0,0};
+     !extent(s,s.merger_norm,2048*2) || !extent(s,s.merger_fc1,lm*2048*2) ||
+     !extent(s,s.merger_fc2,lm*lm*2))return false;
+  const size_t mb[]={2048*2,size_t(2048)*8192*2,0,0,lm*2,lm*2,0,0};
   for(int i=0;i<8;++i)if(mb[i] && !extent(s,s.merger_extra[i],mb[i]))return false;
   for(int i=0;i<30;++i) {
     const auto& b=s.blocks[i];
@@ -76,11 +82,15 @@ __global__ void mi_cast(const float* x,uint16_t* y,size_t n) {
   for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=size_t(gridDim.x)*blockDim.x)y[i]=bf16_bits(x[i]);
 }
 // [q | k | v] F32 GEMM rows -> BF16 q, k, v at global rows.
-__global__ void mi_split_qkv(const float* qkv,uint16_t* q,uint16_t* k,uint16_t* v,int r0,size_t count) {
+// When interleaved_rope!=0 (Mistral consolidated wq/wk), deinterleaves each 128-wide head
+// [re_0, im_0, ..., re_63, im_63] -> [re_0..63, im_0..63] so half-split axial RoPE matches
+// complex-pair 2D RoPE with identical Q·K dot products while leaving V untouched.
+__global__ void mi_split_qkv(const float* qkv,uint16_t* q,uint16_t* k,uint16_t* v,int r0,size_t count,int interleaved_rope) {
   for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=size_t(gridDim.x)*blockDim.x) {
     size_t row=i/MI_HIDDEN,c=i%MI_HIDDEN,at=(size_t(r0)+row)*MI_HIDDEN+c;
     const float* src=qkv+row*3*MI_HIDDEN;
-    q[at]=bf16_bits(src[c]);k[at]=bf16_bits(src[MI_HIDDEN+c]);v[at]=bf16_bits(src[2*MI_HIDDEN+c]);
+    size_t sc=interleaved_rope ? ((c&~size_t(127))|((c&size_t(63))<<1)|((c>>6)&size_t(1))) : c;
+    q[at]=bf16_bits(src[sc]);k[at]=bf16_bits(src[MI_HIDDEN+sc]);v[at]=bf16_bits(src[2*MI_HIDDEN+c]);
   }
 }
 // Row-major positions and Pixtral's full BF16 cos/sin rows: angle j < 32 uses h,
@@ -122,20 +132,23 @@ __global__ void mi_unfold(const uint16_t* norm,uint16_t* out,int gh,int gw) {
     out[i]=norm[p*MI_HIDDEN+d];
   }
 }
-// Exact-erf GELU of a BF16 linear output, one BF16 store.
-__global__ void mi_gelu(const float* x,uint16_t* y,size_t n) {
+// GELU of a BF16 linear output, one BF16 store (exact erf for ML4, tanh approx for NemoChonk).
+__global__ void mi_gelu(const float* x,uint16_t* y,size_t n,int tanh_mode) {
   for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<n;i+=size_t(gridDim.x)*blockDim.x) {
     float a=mi_bf16(bf16_bits(x[i]));
-    y[i]=bf16_bits(0.5f*a*(1.f+erff(a*0.7071067811865475f)));
+    float g=tanh_mode
+      ? 0.5f*a*(1.f+tanhf(0.7978845608028654f*(a+0.044715f*a*a*a)))
+      : 0.5f*a*(1.f+erff(a*0.7071067811865475f));
+    y[i]=bf16_bits(g);
   }
 }
 // Merged rows (row-major) into the span's [IMG] slots; marker rows elsewhere.
 __global__ void mi_span(const uint16_t* merged,const uint16_t* row_break,const uint16_t* end,
-  uint16_t* out,int uh,int uw) {
-  size_t total=size_t(uh)*(uw+1)*MI_LM;
+  uint16_t* out,int uh,int uw,int lm) {
+  size_t total=size_t(uh)*(uw+1)*size_t(lm);
   for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<total;i+=size_t(gridDim.x)*blockDim.x) {
-    size_t slot=i/MI_LM;int c=i%MI_LM,row=slot/(uw+1),col=slot%(uw+1);
-    out[i]=col<uw ? merged[(size_t(row)*uw+col)*MI_LM+c] : (row==uh-1 ? end[c] : row_break[c]);
+    size_t slot=i/size_t(lm);int c=int(i%size_t(lm)),row=int(slot/(uw+1)),col=int(slot%(uw+1));
+    out[i]=col<uw ? merged[(size_t(row)*uw+col)*size_t(lm)+c] : (row==uh-1 ? end[c] : row_break[c]);
   }
 }
 
@@ -143,10 +156,13 @@ int encode_mistral(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* l
   uint16_t* output,uint64_t output_bytes,cuteafd_vision_observer cb,void* ctx) {
   const auto& s=o->spec;int64_t count=int64_t(gh)*gw;
   int uh=gh/2,uw=gw/2;
+  const int lm=int(s.output_width);
+  const int tanh_gelu=int((s.geometry_reserved&1u)!=0u);
+  const int interleaved_rope=int((s.geometry_reserved&2u)!=0u);
   if(!o->uploaded || !rgb || !lut || !output || gh<2 || gw<2 || gh%2 || gw%2 ||
      uh>MI_MAX_SIDE || uw>MI_MAX_SIDE || count>int64_t(s.max_tokens)*4 ||
      rgb_bytes!=uint64_t(count)*MI_PATCH ||
-     output_bytes!=uint64_t(uh)*(uw+1)*MI_LM*2)return cudaErrorInvalidValue;
+     output_bytes!=uint64_t(uh)*(uw+1)*uint64_t(lm)*2)return cudaErrorInvalidValue;
   int e=device_ok(o);if(e)return e;
   int n=int(count),units=uh*uw;auto stream=o->stream;
 #define MI_RUN(expr) do { int rc=int(expr);if(rc)return drain(o,rc); } while(0)
@@ -174,7 +190,7 @@ int encode_mistral(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* l
     for(int r0=0;r0<n;r0+=CHUNK) {
       int rows=std::min(CHUNK,n-r0);
       MI_RUN(gemm(o,o->norm+size_t(r0)*MI_HIDDEN,b.qkv,rows,3*MI_HIDDEN,MI_HIDDEN,o->qkv));
-      MI_LAUNCH((mi_split_qkv<<<grid_for(long(rows)*MI_HIDDEN),256,0,stream>>>(o->qkv,o->attn,o->k,o->v,r0,size_t(rows)*MI_HIDDEN)));
+      MI_LAUNCH((mi_split_qkv<<<grid_for(long(rows)*MI_HIDDEN),256,0,stream>>>(o->qkv,o->attn,o->k,o->v,r0,size_t(rows)*MI_HIDDEN,interleaved_rope)));
       // q is staged in attn and rotated into q; k rotates through gu (outputs must not alias).
       uint16_t* cos_t=reinterpret_cast<uint16_t*>(o->proj);
       uint16_t* sin_t=cos_t+size_t(rows)*MI_HEAD;
@@ -211,14 +227,14 @@ int encode_mistral(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* l
     int rows=std::min(CHUNK,units-u0);
     MI_RUN(gemm(o,h+size_t(u0)*MI_MERGED,s.merger_extra[1],rows,MI_HIDDEN,MI_MERGED,o->proj));
     MI_LAUNCH((mi_cast<<<grid_for(long(rows)*MI_HIDDEN),256,0,stream>>>(o->proj,o->mlp,size_t(rows)*MI_HIDDEN)));
-    MI_RUN(gemm(o,o->mlp,s.merger_fc1,rows,MI_LM,MI_HIDDEN,o->fc1));
-    MI_LAUNCH((mi_gelu<<<grid_for(long(rows)*MI_LM),256,0,stream>>>(o->fc1,o->gelu,size_t(rows)*MI_LM)));
-    MI_RUN(gemm(o,o->gelu,s.merger_fc2,rows,MI_LM,MI_LM,o->fc2));
-    MI_LAUNCH((mi_cast<<<grid_for(long(rows)*MI_LM),256,0,stream>>>(o->fc2,staged+size_t(u0)*MI_LM,size_t(rows)*MI_LM)));
+    MI_RUN(gemm(o,o->mlp,s.merger_fc1,rows,lm,MI_HIDDEN,o->fc1));
+    MI_LAUNCH((mi_gelu<<<grid_for(long(rows)*lm),256,0,stream>>>(o->fc1,o->gelu,size_t(rows)*size_t(lm),tanh_gelu)));
+    MI_RUN(gemm(o,o->gelu,s.merger_fc2,rows,lm,lm,o->fc2));
+    MI_LAUNCH((mi_cast<<<grid_for(long(rows)*lm),256,0,stream>>>(o->fc2,staged+size_t(u0)*size_t(lm),size_t(rows)*size_t(lm))));
   }
-  MI_LAUNCH((mi_span<<<grid_for(long(uh)*(uw+1)*MI_LM),256,0,stream>>>(staged,bf(s.merger_extra[4]),
-    bf(s.merger_extra[5]),o->output,uh,uw)));
-  MI_RUN(observe(o,cb,ctx,31,o->output,uh*(uw+1),MI_LM,false));
+  MI_LAUNCH((mi_span<<<grid_for(long(uh)*(uw+1)*lm),256,0,stream>>>(staged,bf(s.merger_extra[4]),
+    bf(s.merger_extra[5]),o->output,uh,uw,lm)));
+  MI_RUN(observe(o,cb,ctx,31,o->output,uh*(uw+1),lm,false));
   MI_RUN(cudaMemcpyAsync(output,o->output,output_bytes,cudaMemcpyDeviceToHost,stream));
   MI_RUN(cudaStreamSynchronize(stream));++o->ledger.encodes;
 #undef MI_LAUNCH

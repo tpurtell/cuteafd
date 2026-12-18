@@ -13,7 +13,10 @@ pub struct StillEncoder {
 impl StillEncoder {
     pub fn planned(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, mode: MediaMode,
         replicas: usize, budgets: &[Budget], media_cache: u64) -> anyhow::Result<Option<Self>> {
-        if mode == MediaMode::Off || checkpoint.config.get("vision_config").is_none() {
+        if mode == MediaMode::Off
+            || (checkpoint.config.get("vision_config").is_none()
+                && checkpoint.config.get("vision_encoder").is_none())
+        {
             return Ok(None);
         }
         let rows = match checkpoint.model_type() {
@@ -22,6 +25,12 @@ impl StillEncoder {
             Some("inkling2" | "inkling2_loop" | "step5_vl") => 4096,
             Some("hy_v4_flash") => cuteafd_loader_io::media::vision_contracts::hy4_flash::MAX_MERGED_ROWS,
             Some("hy_v4_vl") => cuteafd_loader_io::media::vision_contracts::hy4::MAX_MERGED_ROWS,
+            None if checkpoint.config.get("vision_encoder").is_some() => {
+                cuteafd_loader_io::media::vision_contracts::pixtral::NemoChonkPixtralContract::from_params(
+                    &checkpoint.config,
+                )?
+                .max_merged_tokens()
+            }
             _ => anyhow::bail!("unsupported independent still tower"),
         };
         let inventory = StillTowerInventory::from_checkpoint(checkpoint, rows)?;

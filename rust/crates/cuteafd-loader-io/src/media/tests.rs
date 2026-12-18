@@ -376,6 +376,36 @@ fn mistral_processor_reads_the_checkpoint_pixtral_config() {
     assert!(image.tokens <= 256);
 }
 
+#[test]
+fn mistral_processor_reads_consolidated_nemochonk_params_without_processor_config() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("params.json"),
+        serde_json::json!({
+            "dim": 3072,
+            "vision_encoder": {
+                "patch_size": 14,
+                "spatial_merge_size": 2,
+                "image_size": 1540,
+                "max_image_size": 1540
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let from_params = ProcessorConfig::from_snapshot(dir.path(), ImageFamily::Mistral).unwrap();
+    let official = mistral_processor();
+    assert_eq!(from_params.family, official.family);
+    assert_eq!(from_params.patch, official.patch);
+    assert_eq!(from_params.merge, official.merge);
+    assert_eq!(from_params.max_pixels, official.max_pixels);
+    assert_eq!(from_params.max_image_tokens, official.max_image_tokens);
+    assert_eq!(from_params.resample, official.resample);
+    assert_eq!(from_params.mean, official.mean);
+    assert_eq!(from_params.std, official.std);
+    assert_eq!(from_params.id(), official.id());
+}
+
 /// Token layout against mistral_common 1.13.0's ImageEncoder (`([img] * w +
 /// [img_break]) * h`, last -> img_end) for 264 sizes; grids follow HF's
 /// Pixtral resize (floor on downscale), which differs from mistral_common's

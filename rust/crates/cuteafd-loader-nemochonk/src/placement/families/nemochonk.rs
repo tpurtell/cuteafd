@@ -28,8 +28,15 @@ use cuteafd_loader_placement::placement::{
     },
     FfnMode, LayerMode,
 };
+use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
-use cuteafd_loader_plan::plan::MediaMode;
+use cuteafd_loader_plan::{
+    plan::{
+        encoder::{self, EncoderGpuBudget, EncoderHardware, EncoderPlacement, EncoderSparkBudget},
+        MediaMode,
+    },
+    placement::still_encoder::StillEncoder,
+};
 
 use crate::families::nemochonk::{
     cache::{self, DsaPages, GdpLayout, MtpPages},
@@ -70,8 +77,6 @@ pub enum ServingRefusal {
     SplitDevice { gpus: usize },
     #[error("NemoChonk supports at most 8 Spark ranks (requested {sparks})")]
     TooManySparks { sparks: usize },
-    #[error("NemoChonk serves text only (Pixtral 30L vision tower follows in M5-E)")]
-    VisionDeferred,
     #[error("NemoChonk --gqa-kv-cache supports fp8 (528 B) or bf16 (1024 B), not {}", .0.label())]
     UnsupportedDsaKv(cuteafd_core::GqaRowServingLayout),
     #[error("NemoChonk --draft-kv-cache supports bf16 (1024 B) or fp8 (528 B), not {}", .0.label())]
@@ -108,9 +113,7 @@ pub fn check_serving_capabilities(req: &ServingRequest) -> Result<(), ServingRef
     if req.sparks > 8 {
         return Err(ServingRefusal::TooManySparks { sparks: req.sparks });
     }
-    if req.has_vision {
-        return Err(ServingRefusal::VisionDeferred);
-    }
+    let _ = req.has_vision;
     if !matches!(
         req.kv.dsa,
         cuteafd_core::GqaRowServingLayout::Fp8 | cuteafd_core::GqaRowServingLayout::Bf16
@@ -216,8 +219,8 @@ pub struct Inventory {
     pub routed: Vec<RoutedLayer>,
     /// Native 1-layer MTP core arena and its MXFP4 routed-experts arena (both on head GPU).
     pub mtp: Option<(WeightArenaLayout, WeightArenaLayout)>,
-    /// Pixtral 30L vision encoder + patch merger + adapter arena.
-    pub vision: Option<WeightArenaLayout>,
+    /// Pixtral 30L vision encoder + patch merger + adapter header-exact still tower inventory.
+    pub vision: Option<StillTowerInventory>,
 }
 
 /// Admission request settings for one NemoChonk solve.
@@ -238,8 +241,12 @@ pub struct Settings {
     pub onboard: p::Pin<u64>,
     /// Native 1-layer MTP drafting (enables MTP arenas, MTP KV pages, and Rank-3 GDP replay scratch).
     pub mtp: bool,
-    /// Vision placement policy (`VISION=auto`: Spark-0-first when `sparks > 0`, else GPU 0).
+    /// Vision placement policy (`VISION=auto`: Spark-first via shared `StillEncoder` with RTX fallback).
     pub vision: MediaMode,
+    /// Number of Spark vision replicas (`VISION_REPLICAS`, default 1).
+    pub vision_replicas: usize,
+    /// Host media embedding cache bytes (`MEDIA_CACHE_BYTES`).
+    pub media_cache_bytes: u64,
     pub graphs: bool,
     /// Host-tier prefix quota and chunk bytes.
     pub host_prefix: Option<(u64, u64)>,
@@ -319,38 +326,68 @@ pub fn live_streams(gpus: usize, gpu: usize, sparks: usize, host_prefix: bool) -
     3 + u64::from(gpus == 2) + u64::from(gpu == 0 && sparks > 0) + 2 * u64::from(host_prefix)
 }
 
-/// Resolve the vision tower's physical location (`VISION=auto`: Spark-0-first when Sparks exist, else GPU 0).
-pub fn vision_location(mode: MediaMode, gpus: usize, sparks: usize) -> Result<Option<Location>, Refusal> {
-    let spark = |rank: usize| Location {
-        device: Device::Spark(rank as u8),
-        domain: Domain::Managed,
-    };
-    match mode {
-        MediaMode::Off => Ok(None),
-        MediaMode::Auto => Ok(Some(if sparks > 0 {
-            spark(0)
+/// Construct the shared `StillEncoder` candidate set from `Inventory::vision` and solved budgets.
+fn build_still_encoder(
+    inventory: Option<&StillTowerInventory>,
+    mode: MediaMode,
+    replicas: usize,
+    budgets: &[p::Budget],
+    media_cache_bytes: u64,
+) -> Result<Option<StillEncoder>, Refusal> {
+    if mode == MediaMode::Off {
+        return Ok(None);
+    }
+    let Some(inventory) = inventory else {
+        return if mode == MediaMode::Auto {
+            Ok(None)
         } else {
-            Location::coordinator(0)
-        })),
-        MediaMode::Spark(rank) => {
-            let rank = rank.unwrap_or(0);
-            if rank >= sparks {
-                return Err(invalid(format!(
-                    "nemochonk VISION=spark:{rank} requested, but only {sparks} Spark ranks are configured"
-                )));
+            Err(invalid("explicit VISION placement requires a bundled Pixtral vision tower"))
+        };
+    };
+    let mut hardware = EncoderHardware {
+        v41: false,
+        gpus: Vec::new(),
+        sparks: Vec::new(),
+    };
+    for budget in budgets {
+        for location in &budget.locations {
+            match *location {
+                Location {
+                    device: Device::Coordinator(rank),
+                    domain: Domain::Device,
+                } => {
+                    if usize::from(rank) != hardware.gpus.len() {
+                        return Err(invalid("still encoder coordinator budgets are not rank ordered"));
+                    }
+                    hardware.gpus.push(EncoderGpuBudget {
+                        free_bytes: budget.available()?,
+                        kv_target_bytes: 0,
+                    });
+                }
+                Location {
+                    device: Device::Spark(rank),
+                    domain: Domain::Managed,
+                } => {
+                    hardware.sparks.push(EncoderSparkBudget {
+                        rank: usize::from(rank),
+                        host: format!("spark{rank}"),
+                        idle: false,
+                        expert_bytes: 0,
+                        free_bytes: budget.available()?,
+                    });
+                }
+                _ => {}
             }
-            Ok(Some(spark(rank)))
-        }
-        MediaMode::Rtx(gpu) => {
-            let gpu = gpu.unwrap_or(0);
-            if gpu >= gpus {
-                return Err(invalid(format!(
-                    "nemochonk VISION=rtx:{gpu} requested, but only {gpus} RTX GPUs are configured"
-                )));
-            }
-            Ok(Some(Location::coordinator(gpu as u8)))
         }
     }
+    let _ = encoder::V41_SPARK_CUDA_OVERHEAD_BYTES;
+    Ok(Some(StillEncoder::new(
+        inventory.clone(),
+        mode,
+        replicas.max(1),
+        &hardware,
+        media_cache_bytes,
+    )?))
 }
 
 /// Build the full NemoChonk contract over coordinator GPUs, Spark ranks, and host memory.
@@ -358,6 +395,7 @@ pub fn contract(
     cfg: &NemoChonkConfig,
     inv: &Inventory,
     s: &Settings,
+    vision: Option<&StillEncoder>,
     maximum: u64,
 ) -> Result<p::Contract, Refusal> {
     let gpus = inv.gpus;
@@ -671,49 +709,6 @@ pub fn contract(
         ));
     }
 
-    // Pixtral 30L bundled vision tower: VISION=auto places Spark-0-first when Sparks serve,
-    // else GPU 0 (0-Spark Nano).
-    if let (Some(arena), Some(vis_cfg), Some(location)) = (
-        inv.vision.as_ref(),
-        cfg.vision.as_ref(),
-        vision_location(s.vision, gpus, inv.sparks)?,
-    ) {
-        let bytes = arena.bytes() as u64;
-        let scratch = workspace::pixtral_vision_scratch_bytes(
-            vis_cfg.max_merged_tokens() as u64,
-            cfg.dim,
-        )
-        .map_err(refusal)?;
-        if matches!(location.device, Device::Spark(_)) {
-            components.extend(fixed(
-                "nemochonk.vision.weights",
-                location,
-                bytes,
-                Lifetime::RESIDENT,
-                Category::Weights,
-                "Pixtral 30L vision tower and projector",
-                maximum,
-            ));
-        } else {
-            components.extend(p::weight_arena_components(
-                arena,
-                location,
-                Lifetime::RESIDENT,
-                maximum,
-                MemoryKind::Weights,
-            )?);
-        }
-        components.extend(fixed(
-            "nemochonk.vision.scratch",
-            location,
-            scratch,
-            live,
-            Category::Workspace,
-            "Pixtral 30L vision encoder scratch",
-            maximum,
-        ));
-    }
-
     // Routed MXFP4 experts: ordered prefix onboards onto RTX (whole on 1 RTX, TP2 halves
     // on 2 RTX); remaining routed layers stay on Sparks via balanced LayerShard slices.
     let counts = counts(inv);
@@ -915,6 +910,47 @@ pub fn contract(
             components.extend(link.components(maximum)?);
         }
     }
+
+    // Bundled Pixtral 30L still tower joins the shared contract solve (Spark-first with RTX fallback).
+    // Local RTX Pixtral borrows a cuBLAS GEMM handle on `shared/blas/media` (64 MiB + 2 MiB shared BLAS init
+    // on SM120); target vocabulary head borrows cuBLASLt (`nemochonk/blas/serve`).
+    let mut blas = vec![p::serving::BlasOwners {
+        name: "NemoChonk target vocabulary".into(),
+        process: "coordinator".into(),
+        thread: "nemochonk/blas/serve".into(),
+        location: Location::coordinator(head as u8),
+        gemm: false,
+        lt: true,
+        lifetime: Lifetime::TARGET,
+        activation: Activation::always(),
+    }];
+    if let Some(vision) = vision {
+        let variable = variables.len();
+        vision.extend(&mut variables, &mut components, maximum)?;
+        vision.require_spark_worker(&variables, &mut requires);
+        for (option, candidate) in vision.candidates.iter().enumerate() {
+            if let cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { gpu } = candidate.kind {
+                blas.push(p::serving::BlasOwners {
+                    name: format!("NemoChonk Pixtral vision {option}"),
+                    process: "coordinator".into(),
+                    thread: "shared/blas/media".into(),
+                    location: Location::coordinator(
+                        u8::try_from(gpu).map_err(|_| Refusal::Overflow("encoder GPU rank"))?,
+                    ),
+                    gemm: true,
+                    lt: false,
+                    lifetime: Lifetime::RESIDENT,
+                    activation: Activation::choice(variable, option),
+                });
+            }
+        }
+    }
+    components.extend(p::serving::blas_components(
+        "sm_120",
+        &blas,
+        maximum,
+        p::PhaseOrder::TARGET_THEN_DRAFT,
+    )?);
 
     for component in &mut components {
         if let ComponentKind::Allowance(allowance) | ComponentKind::PhysicalAllowance(allowance) =
@@ -1277,15 +1313,16 @@ impl p::Recipe for Prepared {
 
 /// Joint solve via the shared contract planner (`solve_prepared`):
 /// 1. Maximizes KV pool up to target (2M default) first.
-/// 2. Under `Onboard::Auto`, automatically maximizes onboarded RTX expert layers
+/// 2. Places the bundled Pixtral 30L vision tower via shared `StillEncoder` (Spark-first with RTX fallback).
+/// 3. Under `Onboard::Auto`, automatically maximizes onboarded RTX expert layers
 ///    inside remaining RTX headroom so Sparks fit without hardcoded onboard counts.
-/// 3. Grows automatic KV pool with any slack left after onboarding.
+/// 4. Grows automatic KV pool with any slack left after onboarding.
 pub fn solve(
     cfg: &NemoChonkConfig,
     inv: &Inventory,
     s: &Settings,
     mut budgets: Vec<p::Budget>,
-) -> Result<(p::ResolvedPlan, Option<u64>), Refusal> {
+) -> Result<(p::ResolvedPlan, Option<u64>, Option<EncoderPlacement>), Refusal> {
     let mut facts = placement::PoolFacts::new(s.context, s.pool.filter(|&n| n > 0), cache::PAGE_ROWS);
     facts.encoding_limit = Some(u32::MAX as u64);
     facts.target = s.target;
@@ -1302,7 +1339,14 @@ pub fn solve(
     let pool = placement::prepare_pool(facts)
         .map_err(|error| invalid(format!("nemochonk pool: {error}")))?;
     let maximum = (pool.maximum_tokens() / cache::PAGE_ROWS).max(1);
-    let mut contract = contract(cfg, inv, s, maximum)?;
+    let vision = build_still_encoder(
+        inv.vision.as_ref(),
+        s.vision,
+        s.vision_replicas,
+        &budgets,
+        s.media_cache_bytes,
+    )?;
+    let mut contract = contract(cfg, inv, s, vision.as_ref(), maximum)?;
     placement::sampled_baseline::charge_once(&mut budgets, &mut contract, "nemochonk")?;
     let request = p::Request {
         context: s.context,
@@ -1317,6 +1361,7 @@ pub fn solve(
     let prepared = Prepared(contract);
     let plan = p::solve_prepared(request.clone(), budgets.clone(), &prepared, &pool)
         .map_err(|refusal| with_owners(refusal, &budgets, &named))?;
+    let admitted_encoder = vision.as_ref().and_then(|v| v.admitted(&plan));
     // When Sparks serve and onboarding was chosen automatically, also probe onboard=0
     // for the informational `max_pool_tokens_no_onboard` field if Sparks hold all layers.
     let no_onboard = if inv.sparks > 0 && s.onboard == p::Pin::Auto {
@@ -1328,7 +1373,7 @@ pub fn solve(
     } else {
         None
     };
-    Ok((plan, no_onboard))
+    Ok((plan, no_onboard, admitted_encoder))
 }
 
 struct Owner {

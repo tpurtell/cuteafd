@@ -30,6 +30,7 @@ use crate::shared::{
     token_io::{DeviceLogits, TokenSelector},
 };
 use anyhow::{bail, ensure, Context, Result};
+use cuteafd_engine::media::{MediaChunk, RequestMedia};
 use cuteafd_ffi::{
     nemochonk::{GdpCommitBatch, NemoChonkGdpCommit, NemoChonkMqaMode},
     programs::Programs,
@@ -449,7 +450,7 @@ impl<'a> NemoChonkExecution<'a> {
         })
     }
 
-    fn embed_wide(&self, ws: &Workspace<'a>, tokens: &[u32]) -> Result<()> {
+    fn embed_wide(&self, ws: &Workspace<'a>, tokens: &[u32], media: &MediaChunk) -> Result<()> {
         let lib = self.library;
         let stream = self.rank.stream.raw;
         let embedding = self
@@ -470,6 +471,20 @@ impl<'a> NemoChonkExecution<'a> {
         )?;
         self.rank.stream.device.run(|| {
             embedding.embed(tokens, ids, 1, embed, stream)?;
+            if !media.indices.is_empty() {
+                // `x` (`[rows, dim]` BF16) and `stage` are unused until block 0.
+                let features = ws.rows("x", 0, rows, self.cfg.dim, 2)?;
+                let indices = view(ws.plane("stage")?, 0, rows * 4)?;
+                crate::shared::vision::still::inject(
+                    &self.rank.stream,
+                    media,
+                    features,
+                    indices,
+                    embed,
+                    rows,
+                    self.cfg.dim,
+                )?;
+            }
             // SAFETY: `embed` (`delta`) and `wide_residual` are disjoint step planes.
             unsafe { init_wide_residual(lib, &self.cfg, embed, wide, rows, stream) }
         })
@@ -570,7 +585,7 @@ impl<'a> NemoChonkExecution<'a> {
         let tables = Tables::prefill(p.slot, p.len, &p.pages, rows)?;
         let ws = &self.rank.units[0];
         self.upload_tables(ws, &tables, self.rank.prefill.mxfp8.is_some())?;
-        self.embed_wide(ws, tokens)?;
+        self.embed_wide(ws, tokens, &MediaChunk::default())?;
         let unit_scratch = ws.plane("scratch")?;
         for block_idx in 0..self.cfg.blocks.len() {
             let block = self.cfg.blocks[block_idx];
@@ -744,7 +759,13 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         None
     }
 
-    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
+    fn begin_prefill_unit(
+        &mut self,
+        unit: &Unit,
+        p: &Placement,
+        tokens: &[u32],
+        media: &MediaChunk,
+    ) -> Result<()> {
         ensure!(
             unit.slot < self.rank.units.len(),
             "NemoChonk unit slot {} outside admitted waves",
@@ -756,7 +777,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         let tables = Tables::prefill(p.slot, start, &p.pages, rows)?;
         let ws = &self.rank.units[unit.slot];
         self.upload_tables(ws, &tables, self.rank.prefill.mxfp8.is_some())?;
-        self.embed_wide(ws, tokens)?;
+        self.embed_wide(ws, tokens, media)?;
         self.unit_state[unit.slot] = Some(UnitState {
             rows,
             pages: tables.table_width,
@@ -941,7 +962,12 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         Ok(())
     }
 
-    fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
+    fn verify(
+        &mut self,
+        sequences: &[(&mut Placement, &[u32])],
+        step: Step,
+        media: &MediaChunk,
+    ) -> Result<DeviceLogits> {
         ensure!(
             self.verified.is_none(),
             "NemoChonk speculative verify started before previous verify accepted"
@@ -967,7 +993,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             .flat_map(|(_, toks)| toks.iter().copied())
             .collect();
         self.upload_tables(&self.rank.decode_ws, &tables, self.rank.decode.mxfp8.is_some())?;
-        self.embed_wide(&self.rank.decode_ws, &tokens)?;
+        self.embed_wide(&self.rank.decode_ws, &tokens, media)?;
 
         let expert_kind = if speculative {
             ExpertV2SourceKind::MtpVerify
@@ -1114,7 +1140,12 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         }
     }
 
-    fn mtp_update(&mut self, source: Source, catchups: &[Catchup]) -> Result<()> {
+    fn mtp_update(
+        &mut self,
+        source: Source,
+        catchups: &[Catchup],
+        slot_media: &[Option<RequestMedia>],
+    ) -> Result<()> {
         let target = self.target()?;
         let mtp = self
             .mtp
@@ -1123,7 +1154,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         self.rank
             .stream
             .device
-            .run(|| mtp.update(&target, source, catchups))
+            .run(|| mtp.update(&target, source, catchups, slot_media))
     }
 
     fn mtp_draft(

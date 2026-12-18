@@ -268,7 +268,8 @@ impl TowerSpec {
     }
 
     pub fn from_snapshot(snapshot: &Path, max_tokens: usize) -> Result<Self> {
-        let cfg: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
+        let name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(snapshot);
+        let cfg: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join(name))?;
         match cfg["model_type"].as_str() {
             Some("mimo_v2") => Self::mimo(snapshot, max_tokens),
             Some("qwen4_exp" | "qwen4_moe") => Self::qwen_from_config(snapshot, &cfg, max_tokens.min(cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS)),
@@ -286,6 +287,9 @@ impl TowerSpec {
                 .map_err(|error| VisionError::Unsupported(error.to_string())),
             // `max_tokens` counts the LM span; the tower's capacity is its merged [IMG] rows.
             Some("mistral_large4") => Self::mistral_large4(snapshot, mistral::merged_capacity(max_tokens)),
+            None if cfg.get("vision_encoder").is_some() && cfg.get("hybrid_layer_pattern").is_some() => {
+                Self::nemochonk_pixtral(snapshot, mistral::merged_capacity(max_tokens))
+            }
             kind => Err(VisionError::Unsupported(format!("tower model_type {kind:?}; add a tower exporter/kernel"))),
         }
     }
@@ -425,6 +429,10 @@ impl TowerSpec {
             cuteafd_loader_io::media::ImageFamily::Qwen => "qwen4",
             cuteafd_loader_io::media::ImageFamily::GlmFlash => "glm5_flash",
             cuteafd_loader_io::media::ImageFamily::Muse => "muse_spark",
+            cuteafd_loader_io::media::ImageFamily::Mistral if self.native.geometry_reserved != 0 => {
+                headers.insert("projector_gelu_tanh_approximate".into(), serde_json::json!(true));
+                "nemochonk"
+            }
             cuteafd_loader_io::media::ImageFamily::Mistral => "mistral_large4",
             cuteafd_loader_io::media::ImageFamily::Inkling2 => "inkling2",
             cuteafd_loader_io::media::ImageFamily::Step5 => "step5",

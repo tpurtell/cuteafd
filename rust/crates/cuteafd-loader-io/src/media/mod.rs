@@ -332,6 +332,17 @@ impl ProcessorConfig {
             }
             let config=Self::for_family(family);config.validate()?;return Ok(config);
         }
+        // Consolidated Mistral checkpoints (NemoChonk) ship `params.json` (`vision_encoder`)
+        // without `processor_config.json`; derive the exact Pixtral CLIP/bicubic contract.
+        if family == ImageFamily::Mistral && !snapshot.join("processor_config.json").is_file() {
+            let params_path = snapshot.join("params.json");
+            if params_path.is_file() {
+                let document: serde_json::Value = crate::read_json_file(&params_path)
+                    .map_err(|e| MediaError::Config(e.to_string()))?;
+                let config = Self::for_family(family);
+                return Self::mistral_from_params(&document, config);
+            }
+        }
         // GLM's standard HF snapshot embeds image/video processors in this file.
         // MiMo/Qwen keep their existing AutoProcessor precedence unchanged.
         let file = if matches!(family, ImageFamily::GlmFlash | ImageFamily::Muse | ImageFamily::Mistral) {
@@ -443,6 +454,33 @@ impl ProcessorConfig {
             return Err(MediaError::Config("Pixtral processor must rescale 1/255, normalize and resize bicubic".into()));
         }
         // The token cap follows the checkpoint's own longest edge.
+        let cells = config.max_pixels.div_ceil(u64::from(config.patch * config.merge)) as usize;
+        config.max_image_tokens = cells * (cells + 1);
+        config.validate()?;
+        Ok(config)
+    }
+    /// Consolidated Mistral `params.json` (`vision_encoder`, e.g. NemoChonk) without a
+    /// separate `processor_config.json`: Pixtral patch/merge/longest-edge with CLIP/bicubic.
+    fn mistral_from_params(document: &serde_json::Value, mut config: Self) -> Result<Self> {
+        let vis = document
+            .get("vision_encoder")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| MediaError::Config("params.json requires vision_encoder object".into()))?;
+        let int = |v: &serde_json::Value, name: &str| {
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| MediaError::Config(format!("vision_encoder.{name} must be a positive integer")))
+        };
+        config.patch = int(&vis["patch_size"], "patch_size")?;
+        config.merge = int(&vis["spatial_merge_size"], "spatial_merge_size")?;
+        let edge = vis
+            .get("max_image_size")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| vis.get("image_size").and_then(serde_json::Value::as_u64))
+            .filter(|&n| n > 0)
+            .ok_or_else(|| MediaError::Config("vision_encoder.max_image_size must be a positive integer".into()))?;
+        config.max_pixels = edge;
         let cells = config.max_pixels.div_ceil(u64::from(config.patch * config.merge)) as usize;
         config.max_image_tokens = cells * (cells + 1);
         config.validate()?;

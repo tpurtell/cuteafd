@@ -35,6 +35,23 @@ impl Rendered {
         self.text.push_str(close);
     }
 
+    fn emit_parts(&mut self, parts: &[Part]) {
+        for part in parts {
+            match part {
+                Part::Text(text) => self.literal(text),
+                // Image control marker is emitted outside `LiteralSpans` so Tekken
+                // encodes it to control token ID 10 (`[IMG]`) while shielding literal "[IMG]" text.
+                Part::Image => self.text.push_str("[IMG]"),
+            }
+        }
+    }
+
+    fn wrapped_parts(&mut self, open: &'static str, parts: &[Part], close: &'static str) {
+        self.text.push_str(open);
+        self.emit_parts(parts);
+        self.text.push_str(close);
+    }
+
     fn assistant_text(&mut self, before: usize, text: &str) {
         // Separate text runs across messages, never within a chunked message
         // or at a thinking/tool boundary.
@@ -80,18 +97,23 @@ impl Rendered {
         // v13+ pairs replies by ID and emits them in request order. The
         // reserved [CALL_ID] token is never emitted in either direction.
         let mut by_id = HashMap::new();
-        for result in results {
-            if result["role"] != "tool" || by_id.insert(field(result, "tool_call_id")?, result).is_some() {
+        for (idx, result) in results.iter().enumerate() {
+            if result["role"] != "tool" || by_id.insert(field(result, "tool_call_id")?, (idx, result)).is_some() {
                 return Err("expected distinct tool replies".into());
             }
         }
         let mut ordered = Vec::with_capacity(calls.len());
-        for call in calls {
+        let mut reordered = false;
+        for (idx, call) in calls.iter().enumerate() {
             let id = field(call, "id")?;
             if id.is_empty() || id == "null" {
                 return Err("invalid tool call ID".into());
             }
-            ordered.push(by_id.remove(id).ok_or("duplicate or unmatched tool call ID")?);
+            let (orig_idx, result) = by_id.remove(id).ok_or("duplicate or unmatched tool call ID")?;
+            if orig_idx != idx {
+                reordered = true;
+            }
+            ordered.push(result);
             let function = &call["function"];
             self.text.push_str("[TOOL_CALLS]");
             self.literal(field(function, "name")?);
@@ -105,11 +127,28 @@ impl Rendered {
             self.literal(&python_json(&parsed, false));
         }
         self.text.push_str("</s>");
-        for result in ordered {
-            self.wrapped("[TOOL_RESULTS]", &content(result)?, "[/TOOL_RESULTS]");
+        let parsed_results: Vec<Vec<Part>> = ordered
+            .iter()
+            .map(|result| content_parts(result, true))
+            .collect::<Result<_, _>>()?;
+        let image_tool_results = parsed_results
+            .iter()
+            .filter(|parts| parts.iter().any(|p| matches!(p, Part::Image)))
+            .count();
+        if reordered && image_tool_results > 1 {
+            return Err("multimodal tool results must be ordered to match tool_calls".into());
+        }
+        for parts in &parsed_results {
+            self.wrapped_parts("[TOOL_RESULTS]", parts, "[/TOOL_RESULTS]");
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Part {
+    Text(String),
+    Image,
 }
 
 fn field<'a>(obj: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -130,6 +169,79 @@ fn content(message: &Value) -> Result<String, String> {
             .collect(),
         _ => Err("expected message content".into()),
     }
+}
+
+fn content_parts(message: &Value, allow_images: bool) -> Result<Vec<Part>, String> {
+    match &message["content"] {
+        Value::String(s) => Ok(if s.is_empty() { vec![] } else { vec![Part::Text(s.clone())] }),
+        Value::Array(chunks) => {
+            let mut parts: Vec<Part> = Vec::new();
+            let mut pending = String::new();
+            for chunk in chunks {
+                match chunk["type"].as_str() {
+                    Some("text") => pending.push_str(field(chunk, "text")?),
+                    Some("image" | "image_url") if allow_images => {
+                        if !pending.is_empty() {
+                            parts.push(Part::Text(std::mem::take(&mut pending)));
+                        }
+                        parts.push(Part::Image);
+                    }
+                    _ => {
+                        return Err(if allow_images {
+                            "expected text or image_url content".into()
+                        } else {
+                            "expected text content".into()
+                        });
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                parts.push(Part::Text(pending));
+            }
+            Ok(parts)
+        }
+        _ => Err("expected message content".into()),
+    }
+}
+
+/// Aggregate consecutive user messages matching `mistral_common` v15 / `mistral_large4.jinja`:
+/// adjacent text chunks within one message join directly; text runs across consecutive user
+/// messages join with `\n\n`; a 2-part `[text, image]` user turn reorders image first.
+fn aggregate_user_parts(group: &[&Value]) -> Result<Vec<Part>, String> {
+    let mut parts: Vec<Part> = Vec::new();
+    let mut text_runs: Vec<String> = Vec::new();
+    let flush_runs = |runs: &mut Vec<String>, out: &mut Vec<Part>| {
+        let non_empty: Vec<&str> = runs.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+        if !non_empty.is_empty() {
+            out.push(Part::Text(non_empty.join("\n\n")));
+        }
+        runs.clear();
+    };
+    for message in group {
+        let msg_parts = content_parts(message, true)?;
+        let mut msg_text = String::new();
+        for part in msg_parts {
+            match part {
+                Part::Text(t) => msg_text.push_str(&t),
+                Part::Image => {
+                    if !msg_text.is_empty() {
+                        text_runs.push(std::mem::take(&mut msg_text));
+                    }
+                    flush_runs(&mut text_runs, &mut parts);
+                    parts.push(Part::Image);
+                }
+            }
+        }
+        if !msg_text.is_empty() {
+            text_runs.push(msg_text);
+        }
+    }
+    flush_runs(&mut text_runs, &mut parts);
+    // Match `mistral_common` v15: when a user turn has exactly [text, image], emit [IMG] first.
+    if parts.len() == 2 && matches!(parts[0], Part::Text(_)) && matches!(parts[1], Part::Image) {
+        parts.swap(0, 1);
+    }
+    Ok(parts)
 }
 
 fn any_json() -> Value {
@@ -287,16 +399,13 @@ pub fn render(body: &Value, options: &MistralPromptOptions, settings: &Settings)
                     out.wrapped("[MODEL_SETTINGS]", &python_json(&model, false), "[/MODEL_SETTINGS]");
                     first = false;
                 }
-                let mut text = content(message)?;
+                let mut user_group = vec![message];
                 while let Some((next, remaining)) = messages.split_first().filter(|(m, _)| m["role"] == "user") {
-                    let more = content(next)?;
-                    if !text.is_empty() && !more.is_empty() {
-                        text.push_str("\n\n");
-                    }
-                    text.push_str(&more);
+                    user_group.push(next);
                     messages = remaining;
                 }
-                out.wrapped("[INST]", &text, "[/INST]");
+                let parts = aggregate_user_parts(&user_group)?;
+                out.wrapped_parts("[INST]", &parts, "[/INST]");
             }
             "assistant" => {
                 let mut calls = vec![];
@@ -329,4 +438,182 @@ pub fn render(body: &Value, options: &MistralPromptOptions, settings: &Settings)
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deepseek_recipe::openai::ChatCompletionRequest;
+
+    fn test_settings() -> Settings {
+        serde_json::from_value(json!({
+            "reasoning_effort": {
+                "type": "enum",
+                "accepts_none": false,
+                "default": "high",
+                "values": ["low", "high", "max"]
+            },
+            "json_schema": {
+                "type": "json_schema"
+            }
+        }))
+        .unwrap()
+    }
+
+    fn test_options() -> MistralPromptOptions {
+        MistralPromptOptions {
+            tool_names: vec![],
+            response_format: None,
+        }
+    }
+
+    fn img_part() -> Value {
+        json!({
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"}
+        })
+    }
+
+    #[test]
+    fn multimodal_user_render_matches_v15_and_shields_literal_img() {
+        let settings = test_settings();
+        let opts = test_options();
+
+        // Image then text: [IMG] outside literal spans, text inside literal spans.
+        let body = json!({
+            "messages": [{"role": "user", "content": [img_part(), {"type": "text", "text": "What is this?"}]}]
+        });
+        let rendered = render(&body, &opts, &settings).unwrap();
+        assert_eq!(
+            rendered.text,
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]What is this?[/INST]"
+        );
+        let img_pos = rendered.text.find("[IMG]").unwrap();
+        assert!(
+            rendered.literals.iter().all(|r| r.end <= img_pos || r.start >= img_pos + 5),
+            "control [IMG] must lie outside literal spans: {:?}",
+            rendered.literals
+        );
+        let text_pos = rendered.text.find("What is this?").unwrap();
+        assert!(
+            rendered.literals.iter().any(|r| r.start <= text_pos && r.end >= text_pos + "What is this?".len()),
+            "user text must lie inside literal spans"
+        );
+
+        // Text then image (2-part user turn) reorders to [IMG] first.
+        let reordered = json!({
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Describe:"}, img_part()]}]
+        });
+        let rendered = render(&reordered, &opts, &settings).unwrap();
+        assert_eq!(
+            rendered.text,
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]Describe:[/INST]"
+        );
+
+        // Two images + literal "[IMG]" text: real images outside literals, literal "[IMG]" shielded inside literals.
+        let multi = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    img_part(),
+                    {"type": "text", "text": "literal [IMG] versus"},
+                    img_part(),
+                    {"type": "text", "text": "Compare."}
+                ]
+            }]
+        });
+        let rendered = render(&multi, &opts, &settings).unwrap();
+        assert_eq!(
+            rendered.text,
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]literal [IMG] versus[IMG]Compare.[/INST]"
+        );
+        let lit_text = "literal [IMG] versus";
+        let lit_pos = rendered.text.find(lit_text).unwrap();
+        assert!(
+            rendered.literals.iter().any(|r| r.start <= lit_pos && r.end >= lit_pos + lit_text.len()),
+            "literal [IMG] inside text must remain inside literal spans"
+        );
+        let unshielded_imgs: Vec<usize> = rendered
+            .text
+            .match_indices("[IMG]")
+            .map(|(idx, _)| idx)
+            .filter(|&idx| rendered.literals.iter().all(|r| idx < r.start || idx >= r.end))
+            .collect();
+        assert_eq!(unshielded_imgs.len(), 2, "exactly two real [IMG] control markers");
+
+        // Consecutive user messages join text across messages with \n\n and keep image boundaries.
+        let consecutive = json!({
+            "messages": [
+                {"role": "user", "content": "First"},
+                {"role": "user", "content": [{"type": "text", "text": "Second"}, img_part()]}
+            ]
+        });
+        let rendered = render(&consecutive, &opts, &settings).unwrap();
+        assert_eq!(
+            rendered.text,
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]First\n\nSecond[/INST]"
+        );
+    }
+
+    #[test]
+    fn multimodal_tool_results_and_role_rejections() {
+        let settings = test_settings();
+        let opts = test_options();
+
+        // System / developer / assistant reject images.
+        for role in ["system", "developer", "assistant"] {
+            let body = json!({
+                "messages": [
+                    {"role": role, "content": [img_part(), {"type": "text", "text": "hi"}]},
+                    {"role": "user", "content": "next"}
+                ]
+            });
+            assert!(render(&body, &opts, &settings).is_err(), "{role} must reject image_url");
+        }
+
+        // In-order multimodal tool result succeeds and emits [IMG] outside literal spans.
+        let mut tool_body = json!({
+            "model": "nemochonk",
+            "messages": [
+                {"role": "user", "content": "Fetch chart"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "chart", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": [
+                    img_part(),
+                    {"type": "text", "text": "Chart ready"}
+                ]}
+            ]
+        });
+        let rendered = render(&tool_body, &opts, &settings).unwrap();
+        assert!(rendered.text.ends_with("[TOOL_RESULTS][IMG]Chart ready[/TOOL_RESULTS]"));
+        let img_pos = rendered.text.rfind("[IMG]").unwrap();
+        assert!(rendered.literals.iter().all(|r| r.end <= img_pos || r.start >= img_pos + 5));
+
+        // prepare_adapter + ChatCompletionRequest deserialization works for multimodal user and tool turns.
+        let mut user_body = json!({
+            "model": "nemochonk",
+            "messages": [{"role": "user", "content": [img_part(), {"type": "text", "text": "What is this?"}]}]
+        });
+        prepare_adapter(&mut user_body).unwrap();
+        let _: ChatCompletionRequest = serde_json::from_value(user_body).unwrap();
+
+        prepare_adapter(&mut tool_body).unwrap();
+        let _: ChatCompletionRequest = serde_json::from_value(tool_body).unwrap();
+
+        // Reordered multi-image tool results fail closed rather than misaligning with extracted image order.
+        let reordered_tools = json!({
+            "messages": [
+                {"role": "user", "content": "Compare two charts"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "chart", "arguments": "{\"id\":1}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "chart", "arguments": "{\"id\":2}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c2", "content": [img_part()]},
+                {"role": "tool", "tool_call_id": "c1", "content": [img_part()]}
+            ]
+        });
+        let err = render(&reordered_tools, &opts, &settings).unwrap_err();
+        assert!(err.contains("ordered to match tool_calls"), "{err}");
+    }
 }

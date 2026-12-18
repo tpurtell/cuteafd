@@ -1509,6 +1509,8 @@ fn sm121_spark_mxfp4_workspace_matches_manifest_capacities_and_live_tp2_receipts
         onboard: cuteafd_loader_placement::placement::planner::Pin::Exact(8),
         mtp: true,
         vision: MediaMode::Off,
+        vision_replicas: 1,
+        media_cache_bytes: 0,
         graphs: false,
         host_prefix: None,
         replies: Default::default(),
@@ -1537,7 +1539,8 @@ fn sm121_spark_mxfp4_workspace_matches_manifest_capacities_and_live_tp2_receipts
             },
         },
     ];
-    let (solved, _) = recipe::solve(&flash, &inv, &settings, budgets).unwrap();
+    let (solved, _, encoder) = recipe::solve(&flash, &inv, &settings, budgets).unwrap();
+    assert!(encoder.is_none());
     let owners = recipe::spark_execution_owners(&solved, 2, 8).unwrap();
     assert_eq!(owners.len(), 2);
     for ws in &owners {
@@ -1637,12 +1640,6 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
             "host prefix cache explicit > 0",
             Box::new(|o| {
                 o.layout.as_mut().unwrap().host_cache_bytes = Some(1 << 30);
-            }),
-        ),
-        (
-            "vision enabled",
-            Box::new(|o| {
-                o.vision = MediaMode::Auto;
             }),
         ),
         (
@@ -1834,5 +1831,98 @@ fn unknown_spark_expert_geometry_fails_closed() {
     assert!(
         recipe::spark_rank_widths(&tiny, &[0], 2, 0).is_err(),
         "unknown NemoChonk geometry must fail closed in spark_rank_widths"
+    );
+}
+
+#[test]
+fn pixtral_vision_places_spark_first_on_flash_and_rtx_on_nano_with_zero_other_bytes() {
+    use cuteafd_core::spark_reply::SparkReplyFormats;
+    use cuteafd_loader_io::media::vision_contracts::pixtral;
+    use cuteafd_loader_plan::plan::encoder::EncoderKind;
+
+    let nano_dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(nano_dir.path(), &nano_params_json());
+    let nano_input = BudgetedPlanInput::open_with_families(nano_dir.path(), crate::FAMILIES).unwrap();
+    let nano_contract = pixtral::NemoChonkPixtralContract::from_params(&nano_params_json()).unwrap();
+
+    let mut nano_opts = plan_options(1, 0, 16, 64);
+    nano_opts.vision = MediaMode::Auto;
+    {
+        let layout = nano_opts.layout.as_mut().unwrap();
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.spark_reply_formats = SparkReplyFormats::default();
+        layout.nemochonk_kv = NemoChonkKvFormats::DEFAULT;
+    }
+    let nano_report = nano_input.plan_with_cpu_limit(&nano_opts, CPU_30S).unwrap();
+    assert!(
+        nano_report.fits && nano_report.native_serving_admitted && nano_report.wip_launchable(),
+        "Nano 1xRTX VISION=auto must be launchable: hints={:?}",
+        nano_report.hints
+    );
+    assert_eq!(nano_report.max_image_tokens, Some(3080));
+    let nano_enc = nano_report.encoder.as_ref().expect("Nano encoder placed");
+    assert_eq!(nano_enc.kind, EncoderKind::Rtx { gpu: 0 });
+    assert_eq!(nano_enc.weights, nano_contract.resident_weight_bytes());
+    assert_eq!(nano_enc.scratch, pixtral::scratch_bytes(3025, 3072).unwrap());
+    for dev in &nano_report.memory_layout.as_ref().unwrap().devices {
+        assert!(
+            dev.items.iter().all(|i| !i.group.is_empty() && i.group != "other"),
+            "Nano device {} has unnamed/other item: {:?}",
+            dev.name(),
+            dev.items
+        );
+    }
+
+    // Explicit VISION=off removes the vision arena and scratch cleanly.
+    let mut nano_off = nano_opts.clone();
+    nano_off.vision = MediaMode::Off;
+    let nano_off_report = nano_input.plan_with_cpu_limit(&nano_off, CPU_30S).unwrap();
+    assert!(nano_off_report.encoder.is_none());
+    assert!(nano_off_report.native_serving_admitted);
+
+    // Flash 1xRTX + 2 Sparks: VISION=auto places Pixtral 30L on Spark 0 first!
+    let flash_dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(flash_dir.path(), &flash_params_json());
+    let flash_input = BudgetedPlanInput::open_with_families(flash_dir.path(), crate::FAMILIES).unwrap();
+    let flash_contract = pixtral::NemoChonkPixtralContract::from_params(&flash_params_json()).unwrap();
+
+    let mut flash_opts = plan_options(1, 2, 16, 64);
+    flash_opts.vision = MediaMode::Auto;
+    {
+        let layout = flash_opts.layout.as_mut().unwrap();
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.spark_reply_formats = SparkReplyFormats::default();
+        layout.nemochonk_kv = NemoChonkKvFormats::DEFAULT;
+    }
+    let flash_report = flash_input.plan_with_cpu_limit(&flash_opts, CPU_30S).unwrap();
+    assert!(
+        flash_report.fits && flash_report.native_serving_admitted && flash_report.wip_launchable(),
+        "Flash 1xRTX+2Sparks VISION=auto must be launchable: hints={:?}",
+        flash_report.hints
+    );
+    assert_eq!(flash_report.max_image_tokens, Some(3080));
+    let flash_enc = flash_report.encoder.as_ref().expect("Flash encoder placed");
+    assert_eq!(flash_enc.kind, EncoderKind::Spark { rank: 0 });
+    assert_eq!(flash_enc.weights, flash_contract.resident_weight_bytes());
+    assert_eq!(flash_enc.scratch, pixtral::scratch_bytes(3025, 5632).unwrap());
+    for dev in &flash_report.memory_layout.as_ref().unwrap().devices {
+        assert!(
+            dev.items.iter().all(|i| !i.group.is_empty() && i.group != "other"),
+            "Flash device {} has unnamed/other item: {:?}",
+            dev.name(),
+            dev.items
+        );
+    }
+
+    // Flash explicit VISION=rtx:0 overrides Spark-first and places Pixtral on GPU 0.
+    let mut flash_rtx = flash_opts.clone();
+    flash_rtx.vision = MediaMode::Rtx(Some(0));
+    let flash_rtx_report = flash_input.plan_with_cpu_limit(&flash_rtx, CPU_30S).unwrap();
+    assert!(flash_rtx_report.fits && flash_rtx_report.native_serving_admitted);
+    assert_eq!(
+        flash_rtx_report.encoder.as_ref().unwrap().kind,
+        EncoderKind::Rtx { gpu: 0 }
     );
 }

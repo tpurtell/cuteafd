@@ -7,10 +7,11 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{
     Basis, Category, DeviceKind, DeviceLayout, HostLayout, Item, ItemLifetime, MemoryLayout,
 };
+use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
 use cuteafd_loader_placement::placement::{self, planner as p, AttentionPlacement};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use cuteafd_loader_plan::plan::{
-    encoder::{EncoderKind, EncoderPlacement},
+    encoder::EncoderPlacement,
     layout::LayoutOptions,
     ExpertPlacement, MediaMode, PlanInput, PlanReport, SolvedPhaseLedger,
 };
@@ -19,7 +20,7 @@ use super::{measured::ServingCell, Model};
 use crate::families::nemochonk::{
     cache::{self, DsaPages, GdpLayout, MtpPages},
     config::{CoreNumericsMode, NemoChonkConfig},
-    weights, workspace,
+    weights,
 };
 use crate::placement::families::nemochonk as recipe;
 
@@ -89,7 +90,12 @@ pub fn header_inventory_for(
     } else {
         None
     };
-    let vision = weights::vision_arena(cfg, &tensors)?;
+    let vision = cfg
+        .vision
+        .as_ref()
+        .filter(|_| checkpoint.contains_tensor("vision_encoder.patch_conv.weight"))
+        .map(|vis| StillTowerInventory::from_checkpoint(checkpoint, vis.max_merged_tokens()))
+        .transpose()?;
     Ok(recipe::Inventory {
         gpus,
         sparks,
@@ -277,9 +283,12 @@ fn solve(
     };
     let vision_mode = if inv.vision.is_some() {
         report.vision
-    } else {
+    } else if report.vision == MediaMode::Auto {
         MediaMode::Off
+    } else {
+        report.vision
     };
+    let media_cache_bytes = opts.media_cache_bytes.unwrap_or((8u64 << 30).min(total / 20));
     let settings = recipe::Settings {
         device_sampling: true,
         context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
@@ -293,6 +302,8 @@ fn solve(
         onboard,
         mtp,
         vision: vision_mode,
+        vision_replicas: opts.vision_replicas.max(1),
+        media_cache_bytes,
         graphs: opts.decode_graphs,
         host_prefix,
         replies: opts.spark_reply_formats,
@@ -302,7 +313,7 @@ fn solve(
         rtx_expert_workspace: None,
         mtp_expert_workspace: None,
     };
-    let (plan, no_onboard) =
+    let (plan, no_onboard, encoder) =
         recipe::solve(cfg, &inv, &settings, budgets).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
 
     let onboarded = plan
@@ -356,35 +367,7 @@ fn solve(
         });
     }
 
-    if let (Some(arena), Some(vis_cfg), Some(loc)) = (
-        inv.vision.as_ref(),
-        cfg.vision.as_ref(),
-        recipe::vision_location(vision_mode, gpus, sparks)
-            .map_err(|r| anyhow::anyhow!("{r}"))?,
-    ) {
-        let (kind, reason) = match loc.device {
-            p::Device::Spark(rank) => (
-                EncoderKind::Spark { rank: usize::from(rank) },
-                "Pixtral 30L placed on Spark 0 first (VISION=auto)",
-            ),
-            p::Device::Coordinator(gpu) => (
-                EncoderKind::Rtx { gpu: usize::from(gpu) },
-                "Pixtral 30L placed on coordinator RTX (0-Spark layout)",
-            ),
-            p::Device::Host => unreachable!(),
-        };
-        report.encoder = Some(EncoderPlacement {
-            kind,
-            weights: arena.bytes() as u64,
-            scratch: workspace::pixtral_vision_scratch_bytes(
-                vis_cfg.max_merged_tokens() as u64,
-                cfg.dim,
-            )?,
-            replicas: vec![],
-            reason: reason.into(),
-            shortfall: 0,
-        });
-    }
+    report.encoder = encoder;
 
     let mut host_items = Vec::new();
     for location in [p::Location::HOST, p::Location::PINNED] {
@@ -440,6 +423,10 @@ fn solve(
     );
     report.speculator = Some(if mtp { "mtp" } else { "off" });
 
+    let vision_active = report
+        .encoder
+        .as_ref()
+        .is_some_and(EncoderPlacement::vision_on);
     // Emit structured [UNQUALIFIED_WORK] warnings for feasible unmeasured cells (zero topology allowlists).
     let cell = ServingCell {
         cfg,
@@ -449,7 +436,7 @@ fn solve(
         concurrency: slots,
         decode_rows,
         drafted: mtp,
-        vision: report.encoder.is_some(),
+        vision: vision_active,
         kv,
     };
     report.unqualified_work_warnings.extend(cell.unmeasured());
@@ -459,7 +446,7 @@ fn solve(
     let capability = recipe::check_serving_capabilities(&recipe::ServingRequest {
         gpus,
         sparks,
-        has_vision: report.encoder.is_some(),
+        has_vision: vision_active,
         kv,
         decode_rows,
         decode_graphs: opts.decode_graphs,
@@ -472,7 +459,7 @@ fn solve(
     if let Err(refusal) = capability {
         report.hints.push(cuteafd_loader_plan::plan::Hint {
             what: format!("NemoChonk serving capability refusal: {refusal}"),
-            how: "adjust launch options to the admitted NemoChonk serving surface (1x RTX text, fp8/bf16 KV, DECODE_ROWS=64|128, DECODE_GRAPHS=off, HOST_CACHE_BYTES=0, uncompressed BF16 Spark replies, 1..=3 prefill waves)".into(),
+            how: "adjust launch options to the admitted NemoChonk serving surface (1x RTX, fp8/bf16 KV, DECODE_ROWS=64|128, DECODE_GRAPHS=off, HOST_CACHE_BYTES=0, uncompressed BF16 Spark replies, 1..=3 prefill waves)".into(),
         });
     }
 

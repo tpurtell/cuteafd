@@ -1597,9 +1597,11 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     if matches!(family.id(), "qwen4" | "qwen4_moe") && checkpoint.config.get("vision_config").is_some() {
         report.max_image_tokens = Some(cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS);
     }
-    // Mistral Large 4: its processor's span cap (merged rows plus one marker row each),
-    // which the coordinator's preparer and every Spark replica's tower are built to.
-    if family.id() == "mistral_large4" && checkpoint.config.get("vision_config").is_some() {
+    // Mistral Large 4 & NemoChonk: their processor's span cap (merged rows plus one marker row
+    // each), which the coordinator's preparer and every Spark replica's tower are built to.
+    if (family.id() == "mistral_large4" && checkpoint.config.get("vision_config").is_some())
+        || (family.id() == "nemochonk" && checkpoint.config.get("vision_encoder").is_some())
+    {
         report.max_image_tokens = cuteafd_loader_io::media::ProcessorConfig::from_snapshot(&checkpoint.snapshot,
             cuteafd_loader_io::media::ImageFamily::Mistral).ok().map(|config| config.max_image_tokens);
     }

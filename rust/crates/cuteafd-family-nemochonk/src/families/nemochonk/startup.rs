@@ -23,7 +23,7 @@ use crate::shared::{
     spark_intake::SparkLink,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_api::openai::NativeRequest;
+use cuteafd_api::openai::{media::MediaPreparer, NativeRequest};
 use cuteafd_core::{
     memory_policy::MemoryPolicy, prefix::mark_slots_with_host, spark_reply, ExpertGeometry,
 };
@@ -41,14 +41,17 @@ use cuteafd_loader_placement::{
     placement::{self, graph_reserve, planner as p, OnboardSetting, SparkWorkingSet},
     OfficialV41Catalog,
 };
-use cuteafd_loader_plan::plan::{MediaMode, PlanInput};
 use cuteafd_transport::{
     expert::SparkWorld, worker_selection::ModelAdmission, ExpertV2Dtype, TcpTransportConfig,
+};
+use cuteafd_loader_plan::plan::{
+    encoder::{EncoderKind, EncoderPlacement},
+    MediaMode, PlanInput,
 };
 use std::{
     collections::BTreeSet,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc, Mutex},
 };
 
 /// Single static placement version for a launch: NemoChonk never relocates experts while serving.
@@ -81,7 +84,7 @@ pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), Layo
     plan::check_serving_capabilities(&plan::ServingRequest {
         gpus: resolved.ranks(),
         sparks: layout.peers.len(),
-        has_vision: false,
+        has_vision: resolved.has_vision(),
         kv: resolved.kv,
         decode_rows: resolved.decode_rows as u64,
         decode_graphs: resolved.decode_graphs,
@@ -122,6 +125,10 @@ pub(super) struct Runtime<'r, 'a> {
     pub resolved: &'r Resolved,
     pub prefix: &'r PrefixArgs,
     pub onboard_layers: usize,
+    pub vision_placement: Option<EncoderPlacement>,
+    pub media_encoder: crate::shared::qwen::Encoder,
+    pub media_preparer: Option<Arc<MediaPreparer>>,
+    pub media_cache_bytes: usize,
     pub check_usage: &'r dyn Fn() -> Result<()>,
 }
 
@@ -178,11 +185,15 @@ fn settings(
     cfg: &NemoChonkConfig,
     resolved: &Resolved,
     marks: u64,
+    host_total: u64,
     rtx_expert_workspace: Option<u64>,
     mtp_expert_workspace: Option<u64>,
 ) -> recipe::Settings {
     let context = resolved.context as u64;
     let pinned = args.engine.max_context.is_some_and(|t| t > 0);
+    let media_cache_bytes = resolved
+        .media_cache_bytes
+        .unwrap_or((8u64 << 30).min(host_total / 20));
     recipe::Settings {
         context: p::Context::resolve(context, pinned.then_some(context)),
         pool: args.pool_tokens,
@@ -202,7 +213,9 @@ fn settings(
             !args.peers.is_empty(),
         ),
         mtp: resolved.mtp > 0,
-        vision: MediaMode::Off,
+        vision: resolved.vision,
+        vision_replicas: resolved.vision_replicas,
+        media_cache_bytes,
         graphs: false,
         host_prefix: None,
         replies: spark_reply::requested(),
@@ -352,7 +365,15 @@ pub(super) fn with_runtime<T>(
             )
         })
         .transpose()?;
-    let settings = settings(args, cfg, &resolved, marks, rtx_expert_ws, mtp_expert_ws);
+    let settings = settings(
+        args,
+        cfg,
+        &resolved,
+        marks,
+        host.0,
+        rtx_expert_ws,
+        mtp_expert_ws,
+    );
 
     let mut preloaded_trunk_fp8 = None;
     let mut preloaded_mtp_fp8 = None;
@@ -376,7 +397,7 @@ pub(super) fn with_runtime<T>(
     let inv =
         plan::header_inventory_for(cfg, input, resolved.core_mode, settings.mtp, 1, peers.len())?;
     let refused = |r: p::Refusal| anyhow::anyhow!("NemoChonk placement refused: {r}");
-    let (solved, no_onboard) = recipe::solve(
+    let (solved, no_onboard, vision_placement) = recipe::solve(
         cfg,
         &inv,
         &settings,
@@ -436,6 +457,7 @@ pub(super) fn with_runtime<T>(
         &working,
         0,
         &reserves,
+        vision_placement.as_ref(),
     )?;
 
     let transport_config = TcpTransportConfig::default();
@@ -492,6 +514,49 @@ pub(super) fn with_runtime<T>(
     let rank_weights = load_while_admitting(pending, || {
         RankWeights::load(device0, checkpoint, cfg, resolved.core_mode, 0, 1)
     })?;
+
+    // Mount bundled Pixtral 30L still tower (Spark-first when Sparks are admitted, RTX fallback
+    // when local, Off when disabled/unadmitted) before measuring remaining local expert budget.
+    let media_cache = if vision_placement
+        .as_ref()
+        .is_some_and(EncoderPlacement::vision_on)
+    {
+        settings.media_cache_bytes
+    } else {
+        0
+    };
+    let mut media = crate::shared::vision::still::Ready::load(
+        &args.engine.media,
+        &args.snapshot,
+        &args.native_lib,
+        &library,
+        &physical,
+        vision_placement.clone(),
+        cuteafd_loader_io::media::ImageFamily::Mistral,
+        media_cache,
+    )?;
+    let media_push = std::mem::take(&mut media.push);
+    if !media_push.records().operands.is_empty() || !media_push.records().steps.is_empty() {
+        crate::shared::experts::rtx::push::load_alone_with_media(
+            &args.snapshot,
+            &[device0],
+            media_push,
+            || Ok(()),
+        )?;
+    } else {
+        media_push.commit()?;
+    }
+    library.cuda_set_device(device0.id)?;
+    if let Some(vp) = vision_placement.as_ref().filter(|p| p.kind != EncoderKind::Off) {
+        tracing::info!(
+            placement = ?vp.kind,
+            weights = vp.weights,
+            scratch = vp.scratch,
+            replicas = ?vp.replicas,
+            media_cache_bytes = media.cache_bytes,
+            "NemoChonk Pixtral 30L vision tower ready"
+        );
+    }
 
     // Mount optional onboarded RTX MXFP4 trunk prefix (`0 <= onboard <= routed_layers`).
     let trunk_whole = if rtx_sublayers.is_empty() {
@@ -662,13 +727,29 @@ pub(super) fn with_runtime<T>(
 
     crate::shared::memory_report::release_load_staging(&library)?;
 
+    let vision_expander = if media.preparer.is_some() {
+        let vision = cfg
+            .vision
+            .as_ref()
+            .context("NemoChonk active vision requires vision_encoder in params.json")?;
+        Some(cuteafd_loader_io::media::MistralSpanExpander {
+            image: vision.image_token_id,
+            row_break: vision.image_break_token_id,
+            end: vision.image_end_token_id,
+            merge: u32::try_from(vision.spatial_merge_size)?,
+            vocabulary: u32::try_from(cfg.vocab_size)?,
+        })
+    } else {
+        None
+    };
+
     let owners = scheduler::Owners {
         gdp: vec![gdp_bank],
         dsa: vec![dsa_bank],
         readers,
         mtp: mtp_pages,
     };
-    let adapter = scheduler::Adapter::new(cfg, owners, execution, shape)?;
+    let adapter = scheduler::Adapter::new(cfg, owners, execution, shape, vision_expander)?;
     library.cuda_set_device(device0.id)?;
     let _keep_stream = stream0;
     run(Runtime {
@@ -676,8 +757,18 @@ pub(super) fn with_runtime<T>(
         resolved: &resolved,
         prefix: &prefix,
         onboard_layers: placed.onboard_layers,
+        vision_placement,
+        media_encoder: media.encoder,
+        media_preparer: media.preparer,
+        media_cache_bytes: media.cache_bytes,
         check_usage: &|| ready::check_usage(&library, &physical, &solved),
     })
+}
+
+pub(super) struct ReadyMedia {
+    pub placement: Option<EncoderPlacement>,
+    pub preparer: Option<Arc<MediaPreparer>>,
+    pub health: Option<Arc<AtomicBool>>,
 }
 
 pub(super) fn serve(
@@ -685,10 +776,16 @@ pub(super) fn serve(
     eos: Vec<u32>,
     receive: &mut tokio::sync::mpsc::Receiver<NativeRequest>,
     stats: &Mutex<serde_json::Value>,
-    initialized: impl FnOnce(&Resolved, usize) -> Result<()>,
+    initialized: impl FnOnce(&Resolved, usize, ReadyMedia) -> Result<()>,
 ) -> Result<()> {
     let args = request.args;
     with_runtime(request, |runtime| {
+        let ready_media = ReadyMedia {
+            placement: runtime.vision_placement,
+            preparer: runtime.media_preparer,
+            health: runtime.media_encoder.health_handle(),
+        };
+        let mut ready_media = Some(ready_media);
         scheduler::schedule(
             runtime.adapter,
             &args.snapshot,
@@ -701,9 +798,15 @@ pub(super) fn serve(
             args.decode_share,
             args.loop_abort.config(),
             args.token_select,
+            runtime.media_encoder,
+            runtime.media_cache_bytes,
             || {
                 (runtime.check_usage)()?;
-                initialized(runtime.resolved, runtime.onboard_layers)
+                initialized(
+                    runtime.resolved,
+                    runtime.onboard_layers,
+                    ready_media.take().context("NemoChonk duplicate readiness")?,
+                )
             },
         )
     })
@@ -919,6 +1022,8 @@ mod tests {
             onboard: p::Pin::Exact(onboard as u64),
             mtp: true,
             vision: MediaMode::Off,
+            vision_replicas: 1,
+            media_cache_bytes: 0,
             graphs: false,
             host_prefix: None,
             replies: Default::default(),
@@ -944,7 +1049,7 @@ mod tests {
                 },
             },
         ];
-        let (solved, _) = recipe::solve(&cfg, &inv, &settings, budgets)
+        let (solved, _, _) = recipe::solve(&cfg, &inv, &settings, budgets)
             .map_err(|r| anyhow::anyhow!("{r}"))?;
         let owners = recipe::spark_execution_owners(&solved, 2, onboard)?;
         assert_eq!(owners.len(), 2);

@@ -1701,6 +1701,9 @@ snapshot_rel="hub/models--${model//\//--}/snapshots/$revision"
 # Resolves and checks the snapshot under the SparkNest deadline (#692).
 release_hub_mounts "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"
 snapshot="$RELEASE_HUB_SNAPSHOT"
+if [[ "$selected_config" == config.json && ! -f "$snapshot/config.json" && -f "$snapshot/params.json" ]]; then
+  selected_config=params.json
+fi
 generic_worker_mounts=("${RELEASE_HUB_MOUNTS[@]}")
 # Family, the serving command and the layers with routed experts (a checkpoint
 # file read, bounded like the resolution above).
@@ -1883,9 +1886,9 @@ if [[ "$family" == ling3 ]]; then
     release_die "Ling RTX_EXPERT_LAYERS is auto, all or a fixed routed-layer count, not $ling_local_layers"
 fi
 if [[ "$family" == nemochonk ]]; then
-  case "$vision:$audio" in
-    auto:auto|auto:off|off:auto|off:off) vision=off; audio=off ;;
-    *) release_die "NemoChonk serves text only (Pixtral vision lands in M5-E)" ;;
+  case "$audio" in
+    auto|off) audio=off ;;
+    *) release_die "NemoChonk has no bundled audio tower" ;;
   esac
   [[ -z "$attention_precision" || "$attention_precision" == bf16 ]] ||
     release_die "NemoChonk DSA attention has a BF16 tier only (ATTENTION_PRECISION=bf16)"
@@ -2503,7 +2506,7 @@ if [[ -n "$chat_template_from" && "$vision" != off ]]; then
 fi
 # Still towers use the shared media options and the admitted encoder owner.
 family_args+=(--vision "$vision" --audio "$audio")
-if [[ "$family" == inkling2 || "$family" == inkling2_mini || "$family" == step5 || "$family" == kimi_k3 || "$family" == minimax_m3 || "$family" == hy4_flash || "$family" == hy4 ]]; then
+if [[ "$family" == inkling2 || "$family" == inkling2_mini || "$family" == step5 || "$family" == kimi_k3 || "$family" == minimax_m3 || "$family" == hy4_flash || "$family" == hy4 || "$family" == nemochonk ]]; then
   family_args+=(--vision-replicas "$vision_replicas")
 fi
 
@@ -2703,7 +2706,7 @@ fi
 if [[ -n "$decode_graph_buckets" ]] && family_wires_decode_graph_buckets "$family"; then
   family_args+=(--decode-graph-buckets "$decode_graph_buckets")
 fi
-if [[ ( $family == mimo_v2 || $family == qwen4 || $family == qwen4_moe || $family == glm5_flash || $family == inkling2 || $family == inkling2_mini || $family == step5 || $family == kimi_k3 || $family == muse_spark || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $checkpoint_family == mistral_large4 ) && $vision != off ]]; then
+if [[ ( $family == mimo_v2 || $family == qwen4 || $family == qwen4_moe || $family == glm5_flash || $family == inkling2 || $family == inkling2_mini || $family == step5 || $family == kimi_k3 || $family == muse_spark || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $family == nemochonk || $checkpoint_family == mistral_large4 ) && $vision != off ]]; then
   # Text-only frozen daemons can predate the optional media-cache flag.
   [[ -z "$(get MEDIA_CACHE_BYTES)" ]] || family_args+=(--media-cache-bytes "$(get MEDIA_CACHE_BYTES)")
 fi
@@ -3958,8 +3961,8 @@ if [[ -n "$expert_input" && "$expert_input" != fp8 ]]; then
   done
 fi
 if { [[ ( "$family" == mimo_v2 || "$family" == qwen4 || "$family" == qwen4_moe || "$family" == glm5_flash
-          || "$family" == muse_spark || "$family" == minimax_m3 || "$family" == kimi_k3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == step5 || "$family" == hy4_flash || "$family" == hy4 || "$checkpoint_family" == mistral_large4 ) && "$vision" != off ]] &&
-   python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("vision_config") else 1)' "$root/snapshots/$revision/$selected_config"; } ||
+          || "$family" == muse_spark || "$family" == minimax_m3 || "$family" == kimi_k3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == step5 || "$family" == hy4_flash || "$family" == hy4 || "$family" == nemochonk || "$checkpoint_family" == mistral_large4 ) && "$vision" != off ]] &&
+   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if (d.get("vision_config") or d.get("vision_encoder")) else 1)' "$root/snapshots/$revision/$selected_config"; } ||
    [[ "$audio" != off ]]; then
   selected="$(python3 -c '
 import json,sys
@@ -3975,7 +3978,7 @@ if sys.argv[1]=="qwen4_moe":
     cap=p.get("max_image_tokens")
     assert cap==1024, f"qwen4_moe encoder plan requires exact max_image_tokens=1024, got {cap!r}"
 else:
-    cap=p.get("max_image_tokens") or ({"qwen4":1024,"minimax_m3":576,"kimi_k3":16698,"inkling2":4096,"inkling2_mini":4096,"step5":4096,"hy4_flash":4160,"hy4":4160}.get(sys.argv[1],4096))
+    cap=p.get("max_image_tokens") or ({"qwen4":1024,"minimax_m3":576,"kimi_k3":16698,"inkling2":4096,"inkling2_mini":4096,"step5":4096,"hy4_flash":4160,"hy4":4160,"nemochonk":3080}.get(sys.argv[1],4096))
 assert type(cap) is int and 1<=cap<=16698, "invalid encoder image cap"
 assert len(h)==64 and all(c in "0123456789abcdef" for c in h), "invalid encoder plan hash"
 if kind=="spark":
@@ -4070,7 +4073,7 @@ media_capabilities() {
   media_caps=()
   if [[ "$wants_vision" == true ]]; then
     case "$checkpoint_family" in
-      qwen4|qwen4_moe|glm5_flash|muse_spark|mistral_large4|minimax_m3|kimi_k3|inkling2|inkling2_mini|step5|hy4_flash|hy4) media_caps+=(vision) ;;
+      qwen4|qwen4_moe|glm5_flash|muse_spark|mistral_large4|minimax_m3|kimi_k3|inkling2|inkling2_mini|step5|hy4_flash|hy4|nemochonk) media_caps+=(vision) ;;
     esac
   fi
   if [[ "$wants_audio" == true ]]; then

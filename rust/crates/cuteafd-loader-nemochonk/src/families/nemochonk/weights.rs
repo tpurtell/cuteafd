@@ -546,17 +546,35 @@ pub fn mtp_expert_regions(
     Ok(regions)
 }
 
-/// Exact resident regions for the Pixtral 30L vision encoder + merger + adapter arena.
+/// Exact resident regions for the Pixtral 30L vision encoder + merger + adapter arena,
+/// including the two BF16 marker embedding rows (`[IMG_BREAK]`, `[IMG_END]`) and 64 FP32
+/// axial rotary frequencies, matching `NativeVision::required` byte-for-byte.
 pub fn vision_regions(
     cfg: &NemoChonkConfig,
     tensors: &[(String, Vec<usize>, u64)],
 ) -> Result<Vec<(String, usize)>> {
+    let Some(vis) = &cfg.vision else {
+        return Ok(Vec::new());
+    };
     let mut regions = Vec::new();
     for (name, _, bytes) in tensors {
         if part(cfg, name) == Some(Part::Vision) {
             regions.push((name.clone(), usize::try_from(*bytes).context("NemoChonk vision tensor size")?));
         }
     }
+    if regions.is_empty() {
+        return Ok(regions);
+    }
+    let row_bytes = cfg
+        .dim
+        .checked_mul(2)
+        .context("NemoChonk vision marker row overflow")?;
+    regions.push((format!("tok_embeddings.weight[{}]", vis.image_break_token_id), row_bytes));
+    regions.push((format!("tok_embeddings.weight[{}]", vis.image_end_token_id), row_bytes));
+    regions.push((
+        "rotary.inv_freq".to_owned(),
+        (cuteafd_loader_io::media::vision_contracts::pixtral::HEAD_DIM / 2) * 4,
+    ));
     Ok(regions)
 }
 

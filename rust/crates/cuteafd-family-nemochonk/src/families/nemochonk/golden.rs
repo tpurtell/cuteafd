@@ -1673,9 +1673,19 @@ fn run(args: &GoldenArgs) -> Result<()> {
         "nemochonk-golden requires at least one of --check-headers, --check-memory, --prompts-json, --spec-lossless, --cache-exact"
     );
     cuteafd_bench::context::set_family("nemochonk");
-    let input = PlanInput::open_with_families(&args.serve.snapshot, cuteafd_loader_nemochonk::FAMILIES)?;
+    let mut serve_args = args.serve.clone();
+    // Text-only `nemochonk-golden` runs over Flash Spark peers without `--vision-peers`
+    // default automatic vision to off so existing golden invocations keep working;
+    // explicit `--vision rtx:0` or `--vision spark:0 --vision-peers ...` still mounts Pixtral.
+    if serve_args.engine.media.vision == cuteafd_loader_plan::plan::MediaMode::Auto
+        && !serve_args.peers.is_empty()
+        && serve_args.engine.media.vision_peers.is_empty()
+    {
+        serve_args.engine.media.vision = cuteafd_loader_plan::plan::MediaMode::Off;
+    }
+    let input = PlanInput::open_with_families(&serve_args.snapshot, cuteafd_loader_nemochonk::FAMILIES)?;
     let cfg = NemoChonkConfig::from_params(&input.checkpoint().config)?;
-    let (resolved, prefix) = serve::checked(&args.serve, &input, &cfg)?;
+    let (resolved, prefix) = serve::checked(&serve_args, &input, &cfg)?;
 
     let prompts = args
         .prompts_json
@@ -1712,7 +1722,7 @@ fn run(args: &GoldenArgs) -> Result<()> {
     }
 
     let request = startup::Request {
-        args: &args.serve,
+        args: &serve_args,
         input: &input,
         cfg: &cfg,
         resolved: resolved.clone(),

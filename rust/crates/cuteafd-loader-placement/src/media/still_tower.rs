@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 pub const fn vision_weight_arena_label() -> &'static str { "vision packed weight arena" }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StillTowerKind { Kimi, MiniMax, Inkling2, Step5, Hy4Flash, Hy4 }
+pub enum StillTowerKind { Kimi, MiniMax, Inkling2, Step5, Hy4Flash, Hy4, Pixtral }
 
 #[derive(Clone, Debug)]
 pub struct StillTowerInventory {
@@ -19,6 +19,18 @@ pub struct StillTowerInventory {
 
 impl StillTowerInventory {
     pub fn from_checkpoint(checkpoint: &Checkpoint, max_output_rows: usize) -> Result<Self> {
+        if checkpoint.model_type().is_none() && checkpoint.config.get("vision_encoder").is_some() {
+            use cuteafd_loader_io::media::vision_contracts::pixtral;
+            let contract = pixtral::NemoChonkPixtralContract::from_params(&checkpoint.config)?;
+            contract.validate_tensors(checkpoint.tensors.iter().map(|t| &t.meta))?;
+            let limit = contract.max_merged_tokens();
+            ensure!((1..=limit).contains(&max_output_rows), "Pixtral still tower merged rows outside 1..={limit}");
+            let arena = WeightArenaLayout::new("nemochonk/vision", contract.resident_regions())?;
+            ensure!(arena.bytes() as u64 == contract.resident_weight_bytes(),
+                "Pixtral packed vision arena differs from contract");
+            let scratch = pixtral::scratch_bytes(max_output_rows as u64, contract.lm_hidden)?;
+            return Ok(Self { kind: StillTowerKind::Pixtral, arena, scratch, max_output_rows });
+        }
         if matches!(checkpoint.model_type(), Some("inkling2" | "inkling2_loop" | "step5_vl")) {
             use cuteafd_loader_io::media::perception_vision::{PerceptionGeometry, PerceptionKind};
             let geometry = PerceptionGeometry::from_config(&checkpoint.config).map_err(anyhow::Error::msg)?;
@@ -93,8 +105,8 @@ impl StillTowerInventory {
 /// Mirror the production phase liveness in scratch_generic_tower, with every
 /// individually aligned request and the same peak union (not a payload sum).
 pub fn scratch_bytes(kind: StillTowerKind, rows: usize) -> Result<u64> {
-    ensure!(!matches!(kind, StillTowerKind::Inkling2 | StillTowerKind::Step5),
-        "PE scratch requires checkpoint-native PerceptionGeometry");
+    ensure!(!matches!(kind, StillTowerKind::Inkling2 | StillTowerKind::Step5 | StillTowerKind::Pixtral),
+        "PE and Pixtral scratch require checkpoint-native geometry");
     if matches!(kind, StillTowerKind::Hy4Flash | StillTowerKind::Hy4) {
         return hy4_scratch_bytes(kind, rows);
     }

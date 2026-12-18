@@ -69,6 +69,8 @@ fn serve_media(command: &mut Commands) -> Option<ServeMedia<'_>> {
             vision: &mut args.media.vision, audio: None }),
         Commands::ServeHy4f(args) => Some(ServeMedia { snapshot: &args.snapshot,
             vision: &mut args.media.vision, audio: None }),
+        Commands::ServeNemoChonk(args) => Some(ServeMedia { snapshot: &args.snapshot,
+            vision: &mut args.engine.media.vision, audio: None }),
         Commands::ServeMuse(args) => Some(ServeMedia { snapshot: &args.snapshot,
             vision: &mut args.vision, audio: Some(&mut args.audio) }),
         Commands::ServeQwen4(args) => Some(ServeMedia { snapshot: &args.engine.snapshot,
@@ -289,14 +291,20 @@ fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader_plan::plan
     };
     let config = match selected {
         Some(config) => config,
-        None if vision != MediaMode::Off || audio != MediaMode::Off =>
-            cuteafd_loader_io::read_json_file(&options.snapshot.join("config.json"))?,
+        None if vision != MediaMode::Off || audio != MediaMode::Off => {
+            let name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(options.snapshot);
+            cuteafd_loader_io::read_json_file(&options.snapshot.join(name))?
+        }
         None => serde_json::Value::Null,
     };
     let vision = if vision == MediaMode::Off { vision } else {
-        match config.get("vision_config").filter(|value| !value.is_null()) {
+        match config
+            .get("vision_config")
+            .or_else(|| config.get("vision_encoder"))
+            .filter(|value| !value.is_null())
+        {
             Some(config) => {
-                anyhow::ensure!(config.is_object(), "vision_config must be an object");
+                anyhow::ensure!(config.is_object(), "vision config must be an object");
                 vision
             }
             None if vision == MediaMode::Auto => MediaMode::Off,
@@ -470,6 +478,40 @@ mod media_defaults_tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn nemochonk_media_resolution_reads_params_json_vision_encoder() -> anyhow::Result<()> {
+        let with_vision = tempfile::tempdir()?;
+        std::fs::write(
+            with_vision.path().join("params.json"),
+            r#"{"dim":3072,"vision_encoder":{"hidden_size":1024}}"#,
+        )?;
+        let text_only = tempfile::tempdir()?;
+        std::fs::write(text_only.path().join("params.json"), r#"{"dim":3072}"#)?;
+
+        for mode in [MediaMode::Auto, MediaMode::Rtx(Some(0)), MediaMode::Spark(Some(0)), MediaMode::Off] {
+            let mut cmd = media_command("serve-nemochonk", with_vision.path());
+            assert_eq!(
+                super::resolve_serve_media(&mut cmd, mode, MediaMode::Auto)?,
+                (mode, MediaMode::Off)
+            );
+            let super::cli::Commands::ServeNemoChonk(args) = cmd else { unreachable!() };
+            assert_eq!(args.engine.media.vision, mode);
+        }
+        // Explicit audio fails closed on NemoChonk.
+        let mut audio_cmd = media_command("serve-nemochonk", with_vision.path());
+        assert!(super::resolve_serve_media(&mut audio_cmd, MediaMode::Auto, MediaMode::Rtx(Some(0))).is_err());
+
+        // Checkpoint without vision_encoder degrades Auto->Off and refuses explicit vision.
+        let mut cmd = media_command("serve-nemochonk", text_only.path());
+        assert_eq!(
+            super::resolve_serve_media(&mut cmd, MediaMode::Auto, MediaMode::Off)?,
+            (MediaMode::Off, MediaMode::Off)
+        );
+        let mut cmd = media_command("serve-nemochonk", text_only.path());
+        assert!(super::resolve_serve_media(&mut cmd, MediaMode::Rtx(Some(0)), MediaMode::Off).is_err());
         Ok(())
     }
 

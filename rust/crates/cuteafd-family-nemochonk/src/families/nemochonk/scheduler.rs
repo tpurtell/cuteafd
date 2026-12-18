@@ -19,10 +19,11 @@ use crate::shared::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{
-    media::{EmbeddingCache, EncodeJob, MediaAdmission, MediaKeys, RequestMedia},
+    media::{EmbeddingCache, EncodeJob, MediaAdmission, MediaChunk, MediaKeys, RequestMedia},
     prefix::{PrefixCache, RefPagePool},
 };
 use cuteafd_ffi::NativeLibrary;
+use cuteafd_loader_io::media::MistralSpanExpander;
 use cuteafd_loader_nemochonk::families::nemochonk::{
     cache,
     config::{CoreNumericsMode, NemoChonkConfig},
@@ -66,7 +67,13 @@ pub trait Execution<'a> {
     fn verify_bucket_rows(&self, rows: usize) -> usize;
     fn verify_explore_bucket(&self, rows: usize) -> Option<usize>;
     fn coverage(&self) -> Option<Rc<LaunchCoverage>>;
-    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()>;
+    fn begin_prefill_unit(
+        &mut self,
+        unit: &Unit,
+        p: &Placement,
+        tokens: &[u32],
+        media: &MediaChunk,
+    ) -> Result<()>;
     fn attention(&mut self, block_idx: usize, unit: &Unit) -> Result<()>;
     fn local_ffn(&mut self, block_idx: usize, unit: &Unit) -> Result<()>;
     fn send_experts(&mut self, block_idx: usize, unit: &Unit) -> Result<Self::Ticket>;
@@ -74,14 +81,19 @@ pub trait Execution<'a> {
     fn end_unit(&mut self, unit: &Unit) -> Result<()>;
     fn head(&mut self, unit: &Unit, rows: Range<usize>) -> Result<DeviceLogits>;
     fn commit_unit(&mut self, unit: &Unit) -> Result<()>;
-    fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits>;
+    fn verify(
+        &mut self,
+        sequences: &[(&mut Placement, &[u32])],
+        step: Step,
+        media: &MediaChunk,
+    ) -> Result<DeviceLogits>;
     fn accept(&mut self, kept: &[Kept]) -> Result<()>;
     fn cancel(&mut self, p: &Placement) -> Result<()>;
     fn complete(&mut self) -> Result<()>;
     fn drafter(&self) -> usize {
         0
     }
-    fn mtp_update(&mut self, _: Source, _: &[Catchup]) -> Result<()> {
+    fn mtp_update(&mut self, _: Source, _: &[Catchup], _: &[Option<RequestMedia>]) -> Result<()> {
         bail!("NemoChonk has no admitted MTP drafter")
     }
     fn mtp_draft(
@@ -273,6 +285,7 @@ struct Hooks<'a, 'e, 'p, 's, E: Execution<'a>> {
     execution: &'e mut E,
     placement: &'p Placement,
     tokens: &'p [u32],
+    slot_media: &'p [Option<RequestMedia>],
     unit_rows: usize,
     logit_rows: usize,
     head_rows: usize,
@@ -281,14 +294,56 @@ struct Hooks<'a, 'e, 'p, 's, E: Execution<'a>> {
     library: &'a NativeLibrary,
 }
 
+fn slot_media_chunk(
+    slot_media: &[Option<RequestMedia>],
+    slot: usize,
+    start: usize,
+    len: usize,
+) -> Result<MediaChunk> {
+    let mut chunk = MediaChunk::default();
+    let Some(media) = slot_media.get(slot).and_then(Option::as_ref) else {
+        return Ok(chunk);
+    };
+    if media.spans().is_empty() || start >= media.prompt_len() {
+        return Ok(chunk);
+    }
+    let end = start.saturating_add(len).min(media.prompt_len());
+    media.write_chunk(start, end, &mut chunk)?;
+    Ok(chunk)
+}
+
+fn verify_media_chunk(
+    sequences: &[(&mut Placement, &[u32])],
+    slot_media: &[Option<RequestMedia>],
+) -> Result<MediaChunk> {
+    let mut out = MediaChunk::default();
+    let mut offset = 0usize;
+    for (p, tokens) in sequences {
+        let chunk = slot_media_chunk(slot_media, p.slot, p.len, tokens.len())?;
+        if !chunk.indices.is_empty() {
+            let base = u32::try_from(offset)?;
+            out.indices.extend(chunk.indices.into_iter().map(|i| base + i));
+            out.features.extend_from_slice(&chunk.features);
+        }
+        offset += tokens.len();
+    }
+    Ok(out)
+}
+
 impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
     type Ticket = E::Ticket;
     fn route(&self, layer: usize) -> FfnRoute {
         self.execution.route(layer)
     }
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
-        self.execution
-            .begin_prefill_unit(unit, self.placement, &self.tokens[unit.rows.clone()])
+        let start = self.placement.len + unit.rows.start;
+        let chunk = slot_media_chunk(self.slot_media, self.placement.slot, start, unit.rows.len())?;
+        self.execution.begin_prefill_unit(
+            unit,
+            self.placement,
+            &self.tokens[unit.rows.clone()],
+            &chunk,
+        )
     }
     fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
         self.execution.attention(layer, unit)
@@ -313,6 +368,7 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
                     tokens: self.tokens[unit.rows.clone()].to_vec(),
                     first: unit.slot * self.unit_rows,
                 }],
+                self.slot_media,
             )?;
         }
         let first = (self.tokens.len() - self.logit_rows).max(unit.rows.start);
@@ -362,6 +418,8 @@ pub struct Adapter<'r, 'a, E: Execution<'a>> {
     execution: RefCell<E>,
     library: &'a NativeLibrary,
     shape: Shape,
+    vision: Option<MistralSpanExpander>,
+    slot_media: RefCell<Vec<Option<RequestMedia>>>,
     profile: RefCell<[f64; 2]>,
 }
 
@@ -371,6 +429,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         owners: Owners<'a>,
         execution: E,
         shape: Shape,
+        vision: Option<MistralSpanExpander>,
     ) -> Result<Self> {
         shape.validate()?;
         ensure!(
@@ -385,12 +444,15 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         for (gdp, dsa) in owners.gdp.iter().zip(&owners.dsa) {
             shape.check_rank(gdp.layout(), dsa.layout())?;
         }
+        let slot_media = (0..shape.slots).map(|_| None).collect();
         Ok(Self {
             cfg,
             owners,
             library: execution.library(),
             execution: RefCell::new(execution),
             shape,
+            vision,
+            slot_media: RefCell::new(slot_media),
             profile: RefCell::new([0.; 2]),
         })
     }
@@ -466,11 +528,13 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             self.shape.waves
         );
         let units = Shape { waves, ..self.shape }.units(tokens.len(), self.cfg.blocks.len())?;
+        let slot_media = self.slot_media.borrow();
         let logits = self.submit(|execution| {
             let mut hooks = Hooks {
                 execution,
                 placement: p,
                 tokens,
+                slot_media: &slot_media,
                 unit_rows: self.shape.unit_rows,
                 logit_rows,
                 head_rows: self.shape.decode_rows,
@@ -540,17 +604,20 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             rows,
             capacity: self.shape.decode_rows,
         };
+        let slot_media = self.slot_media.borrow();
+        let media = verify_media_chunk(sequences, &slot_media)?;
         let logits = self.submit(|e| {
-            let logits = e.verify(sequences, step)?;
+            let logits = e.verify(sequences, step, &media)?;
             ensure!(logits.rows == rows, "NemoChonk verify head row count differs");
             if !speculative {
                 if e.drafter() > 0 {
-                    e.mtp_update(Source::Verify, &catchups(sequences))?;
+                    e.mtp_update(Source::Verify, &catchups(sequences), &slot_media)?;
                 }
                 e.complete()?;
             }
             Ok(logits)
         })?;
+        drop(slot_media);
         if !speculative {
             for (p, tokens) in sequences.iter_mut() {
                 p.len += tokens.len();
@@ -564,9 +631,10 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         kept: &[Kept],
         catchups: &[Catchup],
     ) -> Result<()> {
+        let slot_media = self.slot_media.borrow();
         self.submit(|e| {
             if e.drafter() > 0 && !catchups.is_empty() {
-                e.mtp_update(Source::Verify, catchups)?;
+                e.mtp_update(Source::Verify, catchups, &slot_media)?;
             }
             e.accept(kept)?;
             e.complete()
@@ -663,13 +731,14 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         job: NativeRequest,
         tokens: Vec<u32>,
     ) -> Result<(common::Prompt, RequestMedia, Vec<EncodeJob>)> {
-        ensure!(
-            job.media.is_empty() && job.image_groups.is_empty() && job.audio.is_empty(),
-            "NemoChonk serves text only (Pixtral 30L vision tower lands in M5-E)"
-        );
-        let keys = MediaKeys::new(&tokens, u32::try_from(self.cfg.vocab_size)?, &[])?;
-        let media = RequestMedia::new(vec![], self.cfg.dim, tokens.len())?;
-        Ok((common::Prompt { job, tokens, keys }, media, vec![]))
+        prepare_prompt(
+            job,
+            tokens,
+            self.vision.as_ref(),
+            self.cfg.vocab_size,
+            self.cfg.dim,
+            self.shape.context,
+        )
     }
 
     fn probe_features(
@@ -686,10 +755,12 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         Ok(())
     }
 
-    fn coordinates(&self, _: &[u32], _: &NativeRequest, media: &RequestMedia) -> Result<()> {
+    fn coordinates(&self, tokens: &[u32], _: &NativeRequest, media: &RequestMedia) -> Result<()> {
         ensure!(
-            media.spans().is_empty(),
-            "NemoChonk text coordinates cannot contain media"
+            media.prompt_len() == tokens.len(),
+            "NemoChonk media prompt length {} differs from {} tokens",
+            media.prompt_len(),
+            tokens.len()
         );
         Ok(())
     }
@@ -712,9 +783,14 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         resume: usize,
     ) -> Result<()> {
         ensure!(
-            media.spans().is_empty() && p.len == resume && resume <= tokens.len(),
+            p.len == resume
+                && resume <= tokens.len()
+                && media.prompt_len() == tokens.len()
+                && p.slot < self.shape.slots,
             "NemoChonk prefix bind frontier or media mismatch"
         );
+        p.media_spans = media.spans().to_vec();
+        self.slot_media.borrow_mut()[p.slot] = (!media.spans().is_empty()).then_some(media);
         Ok(())
     }
 
@@ -894,11 +970,84 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     }
 
     fn cancel(&self, p: &Placement) -> Result<()> {
+        if let Some(slot) = self.slot_media.borrow_mut().get_mut(p.slot) {
+            *slot = None;
+        }
         self.submit(|e| {
             e.cancel(p)?;
             e.mtp_discard(p.slot)
         })
     }
+}
+
+/// Expand Tekken `[IMG]` placeholders into Pixtral merged row spans (`[IMG]*w + [IMG_BREAK]/[IMG_END]`),
+/// build exact media-bound prefix-cache keys, and emit encoder jobs.
+pub(super) fn prepare_prompt(
+    job: NativeRequest,
+    tokens: Vec<u32>,
+    vision: Option<&MistralSpanExpander>,
+    vocab_size: usize,
+    hidden: usize,
+    max_context: usize,
+) -> Result<(common::Prompt, RequestMedia, Vec<EncodeJob>)> {
+    ensure!(job.audio.is_empty(), "NemoChonk has no bundled audio tower");
+    ensure!(
+        job.image_groups.is_empty(),
+        "NemoChonk serves flat Pixtral images, not grouped crops"
+    );
+    let (tokens, spans) = match vision {
+        Some(expander) => {
+            let images: Vec<_> = job.media.iter().map(|img| img.as_ref().clone()).collect();
+            if let Some(probe) = job
+                .probe
+                .as_ref()
+                .filter(|p| p.spec.prompt_ids.is_some() && !images.is_empty())
+            {
+                let spans = probe::image_spans(
+                    &probe.spec,
+                    &tokens,
+                    &images,
+                    probe::ImageMarkers::Rows(probe::RowMarkers {
+                        image: expander.image,
+                        row_break: expander.row_break,
+                        end: expander.end,
+                        merge: expander.merge,
+                        vocabulary: expander.vocabulary,
+                    }),
+                    max_context,
+                )?;
+                (tokens, spans)
+            } else {
+                let expanded = expander.expand(&tokens, &images, max_context)?;
+                (expanded.tokens, expanded.media)
+            }
+        }
+        None => {
+            ensure!(
+                job.media.is_empty(),
+                "NemoChonk vision is off or checkpoint has no bundled Pixtral tower"
+            );
+            (tokens, Vec::new())
+        }
+    };
+    probe::image_echo(&job, &spans)?;
+    let keys = MediaKeys::new(&tokens, u32::try_from(vocab_size)?, &spans)?;
+    let media = RequestMedia::new(spans, hidden, tokens.len())?;
+    let jobs = job
+        .media
+        .iter()
+        .map(|i| {
+            EncodeJob::image_with_pixels(
+                i.key,
+                [i.grid.t, i.grid.h, i.grid.w],
+                i.rgb8.clone(),
+                i.pixels,
+                i.tokens,
+                hidden,
+            )
+        })
+        .collect();
+    Ok((common::Prompt { job, tokens, keys }, media, jobs))
 }
 
 impl<'a, E: Execution<'a>> Drop for Adapter<'_, 'a, E> {
@@ -923,9 +1072,11 @@ pub fn schedule<'a, E: Execution<'a>>(
     decode_share: crate::shared::prefill_share::DecodeShareArgs,
     loop_abort: crate::shared::loop_abort::LoopAbortConfig,
     select: SelectPlacement,
+    encoder: Encoder,
+    media_cache_bytes: usize,
     initialized: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, max_sequences);
+    let mut media = MediaAdmission::new(EmbeddingCache::new(media_cache_bytes), encoder, max_sequences);
     let drafts = match adapter.execution.borrow().drafter() {
         0 => common::Drafts::None,
         depth => common::Drafts::Neural { depth },
@@ -947,4 +1098,160 @@ pub fn schedule<'a, E: Execution<'a>>(
         None,
         initialized,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_io::media::{EncoderId, ImageGrid, ImageKey, PreparedImage, PreprocessId};
+    use std::sync::Arc;
+
+    fn image_with_key(byte: u8) -> Arc<PreparedImage> {
+        // 4x4 patches with merge=2 -> 2x2 merged rows -> 2 * (2 + 1) = 6 span tokens
+        // (`[IMG, IMG, IMG_BREAK, IMG, IMG, IMG_END]`).
+        Arc::new(PreparedImage {
+            key: ImageKey([byte; 32]),
+            encoder: EncoderId([1; 32]),
+            processor: PreprocessId([2; 32]),
+            grid: ImageGrid { t: 1, h: 4, w: 4 },
+            rgb8: Arc::from(vec![byte; 4 * 4 * 14 * 14 * 3]),
+            pixels: cuteafd_core::media::ImagePixels::full(56, 56),
+            tokens: 6,
+        })
+    }
+
+    fn request_with_media(media: Vec<Arc<PreparedImage>>) -> NativeRequest {
+        NativeRequest {
+            prefill_timing: None,
+            image_groups: Vec::new(),
+            prefix_cache_source: Default::default(),
+            finish_detail: Default::default(),
+            literal_spans: Vec::new(),
+            prompt: String::new(),
+            constraint: None,
+            images: Vec::new(),
+            media,
+            audio: Vec::new(),
+            max_tokens: 16,
+            sampling: cuteafd_core::TargetSamplingParams::default(),
+            stop_token_ids: Vec::new(),
+            events: tokio::sync::mpsc::unbounded_channel().0,
+            usage: None,
+            probe: None,
+        }
+    }
+
+    #[test]
+    fn prepare_prompt_expands_pixtral_spans_and_binds_exact_media_prefix_keys() -> Result<()> {
+        let expander = MistralSpanExpander {
+            image: 10,
+            row_break: 12,
+            end: 13,
+            merge: 2,
+            vocabulary: 262_144,
+        };
+        let raw_tokens = vec![1, 3, 10, 1234, 4];
+        let (p_a, media_a, jobs_a) = prepare_prompt(
+            request_with_media(vec![image_with_key(0xAA)]),
+            raw_tokens.clone(),
+            Some(&expander),
+            262_144,
+            3072,
+            1024,
+        )?;
+        assert_eq!(p_a.tokens, vec![1, 3, 10, 10, 12, 10, 10, 13, 1234, 4]);
+        assert_eq!(jobs_a.len(), 1);
+        assert_eq!(jobs_a[0].tokens, 6);
+        assert_eq!(jobs_a[0].hidden_width, 3072);
+        assert_eq!(media_a.spans().len(), 1);
+        assert_eq!((media_a.spans()[0].start, media_a.spans()[0].len), (2, 6));
+
+        // Identical image + identical text produces identical prefix-cache keys.
+        let (p_a2, _, _) = prepare_prompt(
+            request_with_media(vec![image_with_key(0xAA)]),
+            raw_tokens.clone(),
+            Some(&expander),
+            262_144,
+            3072,
+            1024,
+        )?;
+        assert_eq!(p_a.keys.tokens(), p_a2.keys.tokens());
+
+        // Different image + identical text diverges at the image span, preventing false prefix reuse!
+        let (p_b, _, _) = prepare_prompt(
+            request_with_media(vec![image_with_key(0xBB)]),
+            raw_tokens.clone(),
+            Some(&expander),
+            262_144,
+            3072,
+            1024,
+        )?;
+        assert_eq!(p_a.tokens, p_b.tokens);
+        assert_eq!(&p_a.keys.tokens()[..2], &p_b.keys.tokens()[..2]);
+        assert_ne!(p_a.keys.tokens()[2], p_b.keys.tokens()[2]);
+
+        // Disabled vision refuses multimodal requests fail-closed while admitting text-only.
+        assert!(prepare_prompt(
+            request_with_media(vec![image_with_key(0xAA)]),
+            raw_tokens,
+            None,
+            262_144,
+            3072,
+            1024,
+        )
+        .is_err());
+        let (text_only, text_media, text_jobs) = prepare_prompt(
+            request_with_media(vec![]),
+            vec![1, 3, 1234, 4],
+            None,
+            262_144,
+            3072,
+            1024,
+        )?;
+        assert_eq!(text_only.tokens, vec![1, 3, 1234, 4]);
+        assert!(text_media.spans().is_empty() && text_jobs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_media_chunk_combines_multisequence_slices() -> Result<()> {
+        use cuteafd_core::{MediaKey, MediaSpan};
+        let hidden = 4;
+        let key = MediaKey::Image(ImageKey([3u8; 32]));
+        let mut m0 = RequestMedia::new(
+            vec![MediaSpan {
+                start: 1,
+                len: 2,
+                key,
+            }],
+            hidden,
+            5,
+        )?;
+        let feat: Vec<u8> = (10u8..26).collect();
+        let mut cache = EmbeddingCache::new(4096);
+        let _reserved = cache.reserve(key, feat.len())?;
+        cache.complete(key, Arc::from(feat.clone()))?;
+        let lease = cache.get(key).context("completed media lease")?;
+        m0.attach(lease)?;
+        let slot_media = vec![Some(m0), None];
+
+        let mut p0 = Placement {
+            slot: 0,
+            pages: vec![0],
+            len: 0,
+            media_spans: vec![],
+        };
+        let mut p1 = Placement {
+            slot: 1,
+            pages: vec![1],
+            len: 0,
+            media_spans: vec![],
+        };
+        let t0 = [1u32, 10, 10];
+        let t1 = [9u32, 8];
+        let chunk = verify_media_chunk(&[(&mut p0, &t0[..]), (&mut p1, &t1[..])], &slot_media)?;
+        assert_eq!(chunk.indices, vec![1, 2]);
+        assert_eq!(chunk.features, feat);
+        Ok(())
+    }
 }

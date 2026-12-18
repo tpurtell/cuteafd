@@ -6,14 +6,20 @@ use crate::shared::{
     token_io::SelectPlacement,
 };
 use anyhow::{Context, Result};
-use cuteafd_api::openai::{chat::mistral::MistralEncoding, ModelEncoding, ModelProfile, NativeRequest};
+use cuteafd_api::openai::{
+    chat::mistral::MistralEncoding, media::MediaPreparer, ModelEncoding, ModelProfile,
+    NativeRequest,
+};
 use cuteafd_loader_nemochonk::families::nemochonk::config::NemoChonkConfig;
 use cuteafd_loader_placement::placement::OnboardSetting;
-use cuteafd_loader_plan::plan::PlanInput;
+use cuteafd_loader_plan::plan::{
+    encoder::{EncoderKind, EncoderPlacement},
+    PlanInput,
+};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc, Mutex},
 };
 
 #[derive(Debug, Clone, clap::Args)]
@@ -96,7 +102,7 @@ fn start(
     eos: Vec<u32>,
     receive: &mut tokio::sync::mpsc::Receiver<NativeRequest>,
     stats: &Mutex<serde_json::Value>,
-    initialized: impl FnOnce(&NemoChonkConfig, &options::Resolved, usize) -> Result<()>,
+    initialized: impl FnOnce(&NemoChonkConfig, &options::Resolved, usize, startup::ReadyMedia) -> Result<()>,
 ) -> Result<()> {
     let cfg = NemoChonkConfig::from_params(&input.checkpoint().config)?;
     let (resolved, prefix) = checked(args, input, &cfg)?;
@@ -111,8 +117,24 @@ fn start(
         eos,
         receive,
         stats,
-        |resolved, onboard| initialized(&cfg, resolved, onboard),
+        |resolved, onboard, media| initialized(&cfg, resolved, onboard, media),
     )
+}
+
+fn vision_label(placement: Option<&EncoderPlacement>) -> String {
+    match placement.map(|p| &p.kind) {
+        Some(EncoderKind::Rtx { gpu }) => format!("rtx:{gpu}"),
+        Some(EncoderKind::Spark { rank }) => {
+            let replicas = placement.map_or(0, |p| p.replicas.len());
+            if replicas > 0 {
+                format!("spark:{rank} (+{replicas} replica)")
+            } else {
+                format!("spark:{rank}")
+            }
+        }
+        Some(EncoderKind::SparkIdle { host }) => format!("spark-idle:{host}"),
+        Some(EncoderKind::Off) | None => "off".into(),
+    }
 }
 
 fn console_layout(
@@ -122,6 +144,7 @@ fn console_layout(
     cfg: &NemoChonkConfig,
     resolved: &options::Resolved,
     onboard: usize,
+    vision: Option<&EncoderPlacement>,
 ) -> crate::shared::console::Layout {
     use crate::shared::console::{self, Color, StepGroup};
     let mut layout = console::Layout::new("nemochonk", model, args.snapshot.clone());
@@ -138,6 +161,7 @@ fn console_layout(
         "max_context_tokens": resolved.context,
         "dsa_kv_cache": resolved.kv.dsa.label(),
         "draft_kv_cache": resolved.kv.draft.label(),
+        "vision": vision_label(vision),
     });
     layout.lanes = 1;
     layout.concurrency = resolved.concurrency;
@@ -184,8 +208,13 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         cuteafd_core::concurrency::queue_depth(u64::from(args.engine.max_sequences)) as usize,
     );
     let stats = Arc::new(Mutex::new(serde_json::Value::Null));
-    let (ready_tx, ready_rx) =
-        tokio::sync::oneshot::channel::<Result<(usize, crate::shared::console::Layout)>>();
+    type ReadySignal = (
+        usize,
+        crate::shared::console::Layout,
+        Option<Arc<MediaPreparer>>,
+        Option<Arc<AtomicBool>>,
+    );
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<ReadySignal>>();
     let (worker_args, worker_stats, worker_eos) = (args.clone(), Arc::clone(&stats), eos.clone());
     let worker = tokio::task::spawn_blocking(move || {
         let mut ready = Some(ready_tx);
@@ -201,12 +230,20 @@ pub async fn run(args: ServeArgs) -> Result<()> {
                 worker_eos,
                 &mut receive,
                 &worker_stats,
-                |cfg, resolved, onboard| {
-                    let layout = console_layout(&worker_args, model, eos, cfg, resolved, onboard);
+                |cfg, resolved, onboard, media| {
+                    let layout = console_layout(
+                        &worker_args,
+                        model,
+                        eos,
+                        cfg,
+                        resolved,
+                        onboard,
+                        media.placement.as_ref(),
+                    );
                     let _ = ready
                         .take()
                         .context("NemoChonk duplicate readiness")?
-                        .send(Ok((resolved.context, layout)));
+                        .send(Ok((resolved.context, layout, media.preparer, media.health)));
                     Ok(())
                 },
             )
@@ -227,9 +264,18 @@ pub async fn run(args: ServeArgs) -> Result<()> {
             },
         )
     });
-    let (context, layout) = ready_rx
+    let (context, layout, vision_preparer, vision_health) = ready_rx
         .await
         .context("NemoChonk worker exited before readiness")??;
+    // Advertise bundled Pixtral 30L vision only after its owner (Spark or RTX) reported ready.
+    let profile = match vision_preparer {
+        Some(preparer) => {
+            let mut profile = profile.with_loaded_vision(preparer);
+            profile.vision_health = vision_health;
+            profile
+        }
+        None => profile,
+    };
     let limits = args.engine.prefix.reserve.limits(context)?;
     let hub = crate::shared::console::hub(args.console.console_text, || Ok(layout));
     let router = cuteafd_api::openai::router_for_model(

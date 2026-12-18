@@ -1627,7 +1627,7 @@ checkpoint and setting, so a reply after a cache hit can still differ there ([Qw
 
 | Key | Default | Values | Notes |
 | --- | --- | --- | --- |
-| `VISION` | `auto` | `auto`, `off`, `rtx[:gpu]`, `spark[:rank]` | Vision tower placement; `auto` enables the family's bundled tower unless it would drop the KV pool below `KV_MIN_TOKENS`. `spark[:rank]` may use a media-only Spark when every expert layer is on RTX (include it in `SPARK_COUNT`); that rank starts only the tower, not expert transport. GLM Flash passes physical tower ranks independently of expert peers, including sparse ranks and replicas. |
+| `VISION` | `auto` | `auto`, `off`, `rtx[:gpu]`, `spark[:rank]` | Vision tower placement; `auto` enables the family's bundled tower (including NemoChonk's bundled Pixtral 30L tower, Spark-first with RTX fallback) unless it would drop the KV pool below `KV_MIN_TOKENS`. `spark[:rank]` may use a media-only Spark when every expert layer is on RTX (include it in `SPARK_COUNT`); that rank starts only the tower, not expert transport. GLM Flash passes physical tower ranks independently of expert peers, including sparse ranks and replicas. |
 | `AUDIO` | `auto` (V4.1: `off`) | `auto`, `off` (V4.1: `off` only) | Bundled audio tower. V4.1 has no audio encoder. |
 | `VISION_REPLICAS` | `1` | 1–8 | Vision replicas. |
 | `MEDIA_CACHE_BYTES` | engine | byte size | Host embedding-cache quota for an enabled media tower (`0` encodes without retaining embeddings across requests, bounding live in-flight and active request embeddings to 512 MiB). On the GLM engine this applies to ML4 vision only (default min(8 GiB, 5% of host RAM)); the same quota goes to plan and serve. |
@@ -2192,8 +2192,8 @@ marks stay FP32. Tail copies include the scales byte-exactly.
 
 Media:
 
-For Kimi K3 / K3.1, Step-5, Inkling and MiniMax, `VISION=auto` admits the
-checkpoint's bundled still tower when present and supported by joint placement
+For Kimi K3 / K3.1, Step-5, Inkling, MiniMax, and NemoChonk, `VISION=auto` admits
+the checkpoint's bundled still tower when present and supported by joint placement
 without reducing the KV pool below `KV_MIN_TOKENS` (Spark-first with RTX
 fallback). If the tower is absent or cannot be admitted, auto leaves it unloaded;
 explicit `VISION=off` always selects text-only operation.

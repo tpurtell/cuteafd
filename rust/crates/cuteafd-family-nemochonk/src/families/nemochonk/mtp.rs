@@ -37,7 +37,10 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{DraftRecords, DraftSpecies, GqaPlaneKvLayout, GqaRowKvLayout, KvRecords};
-use cuteafd_engine::prefix::{DraftPageAttachment, DraftPageId, TailCopy};
+use cuteafd_engine::{
+    media::{MediaChunk, RequestMedia},
+    prefix::{DraftPageAttachment, DraftPageId, TailCopy},
+};
 use cuteafd_ffi::{
     nemochonk::{AddRmsNormBatch, NemoChonkProjectionOutput},
     CuteafdDeviceBuffer as Buffer, NativeLibrary,
@@ -485,6 +488,37 @@ fn gather(inputs: &[Input]) -> Vec<(Input, usize, usize)> {
     copies
 }
 
+/// Slice shifted prompt vision embeddings (`position + 1`) for an MTP catch-up batch.
+///
+/// Each MTP catch-up row at `position` pairs target hidden state `h[position]` with the
+/// input embedding of prompt token `position + 1`. Rows past `media.prompt_len()` (decode
+/// tokens) or text-only slots contribute no vision rows.
+pub(super) fn shifted_media_chunk(
+    rows: &[(Row, &[i32])],
+    slot_media: &[Option<RequestMedia>],
+) -> Result<MediaChunk> {
+    let mut out = MediaChunk::default();
+    let mut single = MediaChunk::default();
+    for (idx, (row, _)) in rows.iter().enumerate() {
+        let Some(media) = slot_media.get(row.slot).and_then(Option::as_ref) else {
+            continue;
+        };
+        if media.spans().is_empty() {
+            continue;
+        }
+        let pos = row.position + 1;
+        if pos >= media.prompt_len() {
+            continue;
+        }
+        media.write_chunk(pos, pos + 1, &mut single)?;
+        if !single.indices.is_empty() {
+            out.indices.push(u32::try_from(idx)?);
+            out.features.extend_from_slice(&single.features);
+        }
+    }
+    Ok(out)
+}
+
 /// Native 1-layer MoE MTP executor mounted on GPU 0.
 pub struct NemoChonkMtp<'a> {
     pub pages: Rc<MtpPages<'a>>,
@@ -543,6 +577,7 @@ impl<'a> NemoChonkMtp<'a> {
         tables: &MtpTables,
         inputs: &[Input],
         source: Option<Buffer>,
+        media: &MediaChunk,
     ) -> Result<()> {
         let (lib, stream, d) = (t.library, self.pages.stream().raw, self.cfg.dim);
         let rows = tables.tokens.len();
@@ -562,13 +597,28 @@ impl<'a> NemoChonkMtp<'a> {
                 upload_rotated_inputs(lib, &self.ws, &self.cfg, mtp_cfg.dsa.n_heads, rows, stream)?;
             }
         }
+        let residual = self.ws.rows("residual", 0, rows, d, 2)?;
         t.embedding.embed(
             &tables.tokens,
             self.ws.rows("tokens", 0, rows, 1, 4)?,
             1,
-            self.ws.rows("residual", 0, rows, d, 2)?,
+            residual,
             stream,
         )?;
+        if !media.indices.is_empty() {
+            // `eh_in` (`[rows, 2*d]` BF16) and `stage` are unused until `glue` / DSA records.
+            let features = view(self.ws.plane("eh_in")?, 0, rows * d * 2)?;
+            let indices = view(self.ws.plane("stage")?, 0, rows * 4)?;
+            crate::shared::vision::still::inject(
+                self.pages.stream(),
+                media,
+                features,
+                indices,
+                residual,
+                rows,
+                d,
+            )?;
+        }
         let (row_b, x, delta) = (d * 2, self.ws.plane("x")?, self.ws.plane("delta")?);
         let copies = gather(inputs)
             .into_iter()
@@ -660,8 +710,9 @@ impl<'a> NemoChonkMtp<'a> {
         tables: &MtpTables,
         inputs: &[Input],
         source: Option<Buffer>,
+        media: &MediaChunk,
     ) -> Result<()> {
-        self.stage(t, tables, inputs, source)?;
+        self.stage(t, tables, inputs, source, media)?;
         let rows = tables.tokens.len();
         self.glue(t, rows)?;
         let mtp_cfg = self.cfg.mtp.as_ref().context("missing mtp config")?;
@@ -691,7 +742,7 @@ impl<'a> NemoChonkMtp<'a> {
         inputs: &[Input],
     ) -> Result<DeviceLogits> {
         self.ws.reset_step_state();
-        self.stage(t, tables, inputs, None)?;
+        self.stage(t, tables, inputs, None, &MediaChunk::default())?;
         let rows = tables.tokens.len();
         let stream = self.pages.stream().raw;
         let d = self.cfg.dim;
@@ -815,7 +866,13 @@ impl<'a> NemoChonkMtp<'a> {
         })
     }
 
-    pub fn update(&self, t: &Target<'_, 'a>, source: Source, catchups: &[Catchup]) -> Result<()> {
+    pub fn update(
+        &self,
+        t: &Target<'_, 'a>,
+        source: Source,
+        catchups: &[Catchup],
+        slot_media: &[Option<RequestMedia>],
+    ) -> Result<()> {
         let plane = match source {
             Source::Prefill => self.ws.plane("capture")?,
             Source::Verify => t.verify,
@@ -829,7 +886,8 @@ impl<'a> NemoChonkMtp<'a> {
                 if !rows.is_empty() {
                     let tables =
                         MtpTables::build(rows, self.pages.pages(), self.context.div_ceil(PAGE))?;
-                    self.records(t, &tables, inputs, Some(plane))?;
+                    let media = shifted_media_chunk(rows, slot_media)?;
+                    self.records(t, &tables, inputs, Some(plane), &media)?;
                 }
                 let copies = pending
                     .iter()
@@ -1050,6 +1108,44 @@ mod tests {
             draft_records_for(&cfg, GqaPlaneKvLayout::I8).is_err(),
             "unsupported i8 draft KV must fail closed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shifted_media_chunk_maps_mtp_positions_to_next_prompt_token() -> Result<()> {
+        use cuteafd_core::{ImageKey, MediaKey, MediaSpan};
+        use cuteafd_engine::media::EmbeddingCache;
+        let hidden = 4;
+        let key = MediaKey::Image(ImageKey([9u8; 32]));
+        // Prompt length 6: text[0..2], image span[2..4] (2 rows of 8 bytes), text[4..6].
+        let mut media = RequestMedia::new(
+            vec![MediaSpan {
+                start: 2,
+                len: 2,
+                key,
+            }],
+            hidden,
+            6,
+        )?;
+        let feat: Vec<u8> = (0u8..16).collect();
+        let mut cache = EmbeddingCache::new(4096);
+        let _reserved = cache.reserve(key, feat.len())?;
+        cache.complete(key, std::sync::Arc::from(feat.clone()))?;
+        let lease = cache.get(key).context("completed media lease")?;
+        media.attach(lease)?;
+        let slot_media = vec![Some(media), None];
+        let pages = [0i32];
+        // MTP rows at positions 0, 1, 2, 3, 5 (pos+1 = 1, 2, 3, 4, 6 -> only batch indices 1 and 2 hit span 2..4).
+        let rows = vec![
+            (row(0, 0), pages.as_slice()),
+            (row(1, 1), pages.as_slice()),
+            (row(2, 2), pages.as_slice()),
+            (row(3, 3), pages.as_slice()),
+            (row(5, 5), pages.as_slice()),
+        ];
+        let chunk = shifted_media_chunk(&rows, &slot_media)?;
+        assert_eq!(chunk.indices, vec![1, 2]);
+        assert_eq!(chunk.features, feat);
         Ok(())
     }
 }

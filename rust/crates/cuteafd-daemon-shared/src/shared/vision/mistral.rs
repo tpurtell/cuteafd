@@ -57,6 +57,42 @@ impl TowerSpec {
         let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         validate(&config, max_tokens).map_err(VisionError::Unsupported)?;
         let markers = Markers::from_snapshot(snapshot).map_err(VisionError::Unsupported)?;
+        let spec = Self::pack_pixtral(snapshot, max_tokens, LM_HIDDEN, markers, false, false)?;
+        debug_assert_eq!(spec.native.weight_bytes, resident_weight_bytes());
+        Ok(spec)
+    }
+
+    /// NemoChonk's officially bundled Pixtral 30L tower (consolidated `params.json` naming,
+    /// LM width 3072 Nano / 5632 Flash, GELU-tanh adapter).
+    pub fn nemochonk_pixtral(snapshot: &Path, max_tokens: usize) -> Result<Self> {
+        use cuteafd_loader_io::media::vision_contracts::pixtral::NemoChonkPixtralContract;
+        let params: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("params.json"))?;
+        let contract = NemoChonkPixtralContract::from_params(&params)
+            .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
+        if max_tokens == 0 || max_tokens > contract.max_merged_tokens() {
+            return Err(VisionError::Unsupported(format!(
+                "NemoChonk Pixtral merged capacity {max_tokens} outside 1..={}",
+                contract.max_merged_tokens()
+            )));
+        }
+        let markers = Markers {
+            image: contract.image_token_id,
+            row_break: contract.image_break_token_id,
+            end: contract.image_end_token_id,
+        };
+        let spec = Self::pack_pixtral(snapshot, max_tokens, contract.lm_hidden, markers, contract.tanh_gelu, true)?;
+        debug_assert_eq!(spec.native.weight_bytes, contract.resident_weight_bytes());
+        Ok(spec)
+    }
+
+    fn pack_pixtral(
+        snapshot: &Path,
+        max_tokens: usize,
+        lm_hidden: usize,
+        markers: Markers,
+        tanh_gelu: bool,
+        interleaved_rope: bool,
+    ) -> Result<Self> {
         let tensors = catalog(snapshot)?;
         let mut reads = Vec::new();
         let mut cursor = 0usize;
@@ -75,9 +111,10 @@ impl TowerSpec {
             Ok(destination as u64)
         };
         let mut native = VisionSpec {
-            abi_version: 2, reserved: RESERVED, max_tokens: max_tokens as u32, output_width: LM_HIDDEN as u32,
+            abi_version: 2, reserved: RESERVED, max_tokens: max_tokens as u32, output_width: lm_hidden as u32,
             hidden: HIDDEN as u32, heads: HEADS as u32, kv_heads: HEADS as u32, head_dim: HEAD_DIM as u32,
             intermediate: INTERMEDIATE as u32, patch_size: PATCH as u32, merger_width: MERGED as u32, norm_eps: 1e-5,
+            geometry_reserved: u32::from(tanh_gelu) | (u32::from(interleaved_rope) << 1),
             patch_bias: NO_VISION_OFFSET, pos_embed: NO_VISION_OFFSET, merger_norm_bias: NO_VISION_OFFSET,
             merger_fc1_bias: NO_VISION_OFFSET, merger_fc2_bias: NO_VISION_OFFSET,
             merger_extra: [NO_VISION_OFFSET; 8],
@@ -110,8 +147,8 @@ impl TowerSpec {
         }
         native.merger_norm = put("pre_mm_projector_norm.weight", &[HIDDEN], false)?;
         native.merger_extra[1] = put("patch_merger.merging_layer.weight", &[HIDDEN, MERGED], false)?;
-        native.merger_fc1 = put("vision_language_adapter.w_in.weight", &[LM_HIDDEN, HIDDEN], false)?;
-        native.merger_fc2 = put("vision_language_adapter.w_out.weight", &[LM_HIDDEN, LM_HIDDEN], false)?;
+        native.merger_fc1 = put("vision_language_adapter.w_in.weight", &[lm_hidden, HIDDEN], false)?;
+        native.merger_fc2 = put("vision_language_adapter.w_out.weight", &[lm_hidden, lm_hidden], false)?;
         drop(put);
         let tower = reads.len();
         if tower != tower_tensors().len()
@@ -122,18 +159,20 @@ impl TowerSpec {
         let (path, embedding) = tensors.get("tok_embeddings.weight")
             .ok_or_else(|| VisionError::Unsupported("missing tok_embeddings.weight".into()))?;
         let vocab = *embedding.shape.first().unwrap_or(&0);
-        if embedding.dtype != DType::Bf16 || embedding.shape != [vocab, LM_HIDDEN]
+        if embedding.dtype != DType::Bf16 || embedding.shape != [vocab, lm_hidden]
             || markers.row_break as usize >= vocab || markers.end as usize >= vocab {
-            return Err(VisionError::Unsupported("tok_embeddings must be BF16 [vocab, 6144] holding the markers".into()));
+            return Err(VisionError::Unsupported(format!(
+                "tok_embeddings must be BF16 [vocab, {lm_hidden}] holding the markers"
+            )));
         }
-        let row = (LM_HIDDEN * 2) as u64;
+        let row = (lm_hidden * 2) as u64;
         for (slot, id) in [(4, markers.row_break), (5, markers.end)] {
             cursor = (cursor + 255) & !255;
             let mut metadata = embedding.clone();
             metadata.name = format!("tok_embeddings.weight[{id}]");
             metadata.byte_offset += u64::from(id) * row;
             metadata.byte_length = row;
-            metadata.shape = vec![LM_HIDDEN];
+            metadata.shape = vec![lm_hidden];
             native.merger_extra[slot] = cursor as u64;
             reads.push(TensorRead { path: path.clone(), metadata, destination: cursor, transform: ReadTransform::Direct });
             cursor += row as usize;
@@ -141,7 +180,6 @@ impl TowerSpec {
         cursor = (cursor + 255) & !255;
         native.inv_freq = cursor as u64;
         native.weight_bytes = (cursor + (HEAD_DIM / 2) * 4) as u64;
-        debug_assert_eq!(native.weight_bytes, resident_weight_bytes());
         let constant=ConstantRegion::fp32("rotary.inv_freq",native.inv_freq,axial_inv_freq(),
             "Pixtral vendor axial FP32 frequency recipe","PixtralRotaryEmbedding axial interleave (theta=10000)");
         Self::from_parts_with_constants(native,reads,vec![constant])
@@ -206,5 +244,81 @@ mod tests {
         assert_eq!(ledger.weights, resident_weight_bytes());
         assert_eq!(ledger.scratch + ledger.blas_workspace,
             cuteafd_loader_plan::plan::layout::mistral_scratch_bytes(MAX_MERGED_TOKENS as u64));
+    }
+
+    #[test]
+    fn nemochonk_pixtral_header_plan_supports_nano_and_flash_and_validates_handshake() {
+        use cuteafd_loader::plan::testing::{t, write_safetensors};
+        use cuteafd_loader_io::media::{vision_contracts::pixtral, ImageFamily, ProcessorConfig};
+
+        let mut ids = Vec::new();
+        for dim in [3072usize, 5632usize] {
+            let dir = tempfile::tempdir().unwrap();
+            let params = serde_json::json!({
+                "dim": dim,
+                "norm_eps": 1e-5,
+                "hybrid_layer_pattern": "M-M*",
+                "vision_encoder": {
+                    "hidden_size": 2048,
+                    "intermediate_size": 6144,
+                    "num_hidden_layers": 30,
+                    "num_attention_heads": 16,
+                    "patch_size": 14,
+                    "spatial_merge_size": 2,
+                    "num_channels": 3,
+                    "image_size": 1540,
+                    "max_image_size": 1540,
+                    "rope_theta": 10000.0,
+                    "add_pre_mm_projector_layer_norm": true,
+                    "adapter_bias": false,
+                    "projector_gelu_tanh_approximate": true,
+                    "image_token_id": 10,
+                    "image_break_token_id": 12,
+                    "image_end_token_id": 13
+                }
+            });
+            std::fs::write(dir.path().join("params.json"), params.to_string()).unwrap();
+            let contract = pixtral::NemoChonkPixtralContract::from_params(&params).unwrap();
+            let mut tensors: Vec<_> = contract
+                .tower_tensors()
+                .into_iter()
+                .map(|(name, shape)| t(&name, "BF16", &shape))
+                .collect();
+            tensors.push(t("tok_embeddings.weight", "BF16", &[64, dim]));
+            write_safetensors(&dir.path().join("consolidated-00001-of-00001.safetensors"), &tensors);
+            let weight_map: serde_json::Map<String, serde_json::Value> = tensors
+                .iter()
+                .map(|(name, _, _)| (name.clone(), serde_json::json!("consolidated-00001-of-00001.safetensors")))
+                .collect();
+            std::fs::write(
+                dir.path().join("consolidated.safetensors.index.json"),
+                serde_json::json!({ "weight_map": weight_map }).to_string(),
+            )
+            .unwrap();
+
+            let processor = ProcessorConfig::from_snapshot(dir.path(), ImageFamily::Mistral).unwrap();
+            assert_eq!(processor.max_image_tokens, 55 * 56);
+            let spec = TowerSpec::from_snapshot(dir.path(), processor.max_image_tokens).unwrap();
+            super::super::constants::assert_original_table(&spec);
+            assert_eq!(spec.native.reserved, RESERVED);
+            assert_eq!(spec.native.output_width, dim as u32);
+            assert_eq!(spec.native.geometry_reserved, 3);
+            assert_eq!(spec.native.max_tokens as usize, MAX_MERGED_TOKENS);
+            assert_eq!(spec.native.weight_bytes, contract.resident_weight_bytes());
+            assert_eq!(spec.reads.len(), 278);
+            assert_eq!(spec.row_markers(), 1);
+            assert_eq!(spec.image_family(), ImageFamily::Mistral);
+
+            let id = spec.encoder_id("rev0", 121);
+            ids.push(id);
+            let handshake = super::super::worker::image_handshake(&spec, &processor, id, [0x11; 32]);
+            assert_eq!(handshake.output_width, dim as u32);
+            assert_eq!(handshake.max_patches, 3025 * 4);
+            assert_eq!(handshake.max_output_rows, 3080);
+            assert_eq!(handshake.patch_size, 14);
+            assert_eq!(handshake.merge_size, 2);
+            assert_eq!(handshake.row_markers, 1);
+        }
+        assert_ne!(ids[0], ids[1]);
     }
 }

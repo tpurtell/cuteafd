@@ -7,6 +7,7 @@ use cuteafd_loader_placement::placement::{
     planner::{Location, ResolvedPlan},
     reserve, sampled_baseline, SparkWorkingSet,
 };
+use cuteafd_loader_plan::plan::encoder::EncoderPlacement;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -37,6 +38,7 @@ pub(super) fn publish_inputs(
     working: &SparkWorkingSet,
     quota: u64,
     reserves: &[graph_reserve::Resolved],
+    vision: Option<&EncoderPlacement>,
 ) -> Result<()> {
     use cuteafd_ffi::memory_ledger::fault;
     let ranks = resolved.ranks();
@@ -71,6 +73,7 @@ pub(super) fn publish_inputs(
         working,
         quota,
         reserves,
+        vision,
     )?);
     Ok(())
 }
@@ -85,6 +88,7 @@ fn inputs(
     working: &SparkWorkingSet,
     quota: u64,
     reserves: &[graph_reserve::Resolved],
+    vision: Option<&EncoderPlacement>,
 ) -> Result<Value> {
     let prefill = resolved.prefill;
     Ok(json!({
@@ -121,6 +125,7 @@ fn inputs(
             "context_tokens": resolved.context,
             "pool_tokens": pool_tokens,
             "host_cache_bytes": quota,
+            "vision": vision,
             "graph_basis": {
                 "basis": "bytes",
                 "enabled": resolved.decode_graphs,
