@@ -609,19 +609,20 @@ def _stop_stalled(journal, progress):
     _thread.interrupt_main()
 
 
-def _stored_widths(recipe, row):
-    return (row.expert_bits,) if row.widths is None else tuple(sorted({*row.widths, recipe.expert_bits}))
+def _stored_widths(plan):
+    """The widths the plan's routed experts are stored at (a drafter's experts too), as the writer records their codes."""
+    return tuple(sorted({bits for module in plan.modules.values() if module.expert for bits in module.bits}))
 
 
-def _code_record(recipe, codec, row):
-    """What a FITQ package says about its routed experts' codes: name and encoder beam of each width (a mix also stores
-    ``expert_bits``, the drafter's), and the engine check where it is missing."""
+def _code_record(recipe, codec, plan):
+    """What a FITQ package says about its routed experts' codes: name and encoder beam of each stored width, and the
+    engine check where it is missing."""
     from . import verify as verifying
-    codebook, widths = codec.codebook, _stored_widths(recipe, row)
+    codebook, widths = codec.codebook, _stored_widths(plan)
     if codebook.marker_suffix != "fitq" or not isinstance(getattr(codebook, "codes", None), dict):
         return {}
     codes = [dict(name=codebook.code(bits), beam=codec.options["fitq_keep"]) for bits in widths]
-    return dict(expert_code=codes[0] if len(codes) == 1 else codes,
+    return dict(**({"expert_code": codes[0] if len(codes) == 1 else codes} if codes else {}),
                 **verifying.engine_gaps(codebook, (*recipe.core_widths, *widths)))
 
 
@@ -656,7 +657,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
     sinks = {row.name: writer.Writer(journal, plans[row.name], adapter,
                                      codecs[row.codebook].codebook, directory=row.name,
                                      provenance=dict(provenance, codebook=row.codebook, expert_bits=row.expert_bits,
-                                                     **_code_record(recipe, codecs[row.codebook], row),
+                                                     **_code_record(recipe, codecs[row.codebook], plans[row.name]),
                                                      **({} if row.refit is None else {"scale_refit": row.refit}),
                                                      **({k: v for k, v in codecs[row.codebook].options.items()
                                                          if k == "fitq_keep"})))
@@ -748,7 +749,7 @@ def _verify(recipe, root, device, layers, codebook, planner, plan_arguments, exh
     report = dict(status="pilot-passed", output=str(output), codebook=package.codebook,
                   expert_bits=package.expert_bits, repo=package.repo,
                   source=source.identity(), loader="not run",
-                  **verifying.engine_gaps(codec.codebook, (*recipe.core_widths, *_stored_widths(recipe, package))),
+                  **verifying.engine_gaps(codec.codebook, (*recipe.core_widths, *_stored_widths(plan))),
                   heldout=verifying.heldout(subject, plan, codec, output, root / "heldout", device=device))
     if subject.complete:
         report["package"] = (verifying.plain_package(subject, plan, codec.codebook, output) if plan.plain

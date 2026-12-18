@@ -1007,9 +1007,15 @@ def test_a_mix_records_both_codes_and_checks_each_width(widths, names):
     import numpy as np
     codec = encode.ForkCodec("fitq")
     reference = verify.engine_reference(codec.codebook)
-    record = cli._code_record(SimpleNamespace(core_widths=(6, 8), expert_bits=4), codec, SimpleNamespace(expert_bits=3.25, widths=widths))
+    recipe = SimpleNamespace(core_widths=(6, 8), expert_bits=4)
+    stored = lambda *bits: SimpleNamespace(modules={str(i): SimpleNamespace(expert=True, bits=(b,)) for i, b in enumerate(bits)})
+    record = cli._code_record(recipe, codec, stored(*widths, 4))      # the drafter's experts at expert_bits
     assert record["expert_code"] == [dict(name=name, beam=1024) for name in names]
     assert ("engine_decode_check" in record) == (3.5 in widths)
+    # Without experts at expert_bits (no drafter, or a pilot before it) the record names only the mix's widths.
+    alone = cli._code_record(recipe, codec, stored(*widths))
+    assert alone["expert_code"] == [dict(name=codec.codebook.code(bits), beam=1024) for bits in widths]
+    assert "expert_code" not in cli._code_record(recipe, codec, SimpleNamespace(modules={}))
     for bits in widths:
         raw = np.random.default_rng(35).integers(0, 256, 8 * int(32 * bits), dtype=np.uint8).tobytes()
         expected = reference.decode_tiles(raw, bits)
