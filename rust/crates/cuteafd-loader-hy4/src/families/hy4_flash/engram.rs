@@ -539,6 +539,35 @@ impl Hy4EngramTable {
         shares: [usize; 2],
         thp_tag: Option<cuteafd_ffi::memory_ledger::Tag>,
     ) -> Result<Self> {
+        // SAFETY: forwarded from caller.
+        unsafe { Self::open_with_thp_inner(checkpoint, cfg, layer, shares, thp_tag, None) }
+    }
+
+    /// Open a Hy4-flash FP8 Engram layer backed by a 2 MiB THP [`RowCache`] using an injectable
+    /// [`ThpSystem`] probe for deterministic CPU tests (mirroring `TokenTable::new_with_thp_system`).
+    ///
+    /// # Safety
+    /// Checkpoint shard files must remain immutable while this table is mapped.
+    pub unsafe fn open_with_thp_system(
+        checkpoint: &Checkpoint,
+        cfg: &Hy4FlashConfig,
+        layer: usize,
+        shares: [usize; 2],
+        thp_tag: cuteafd_ffi::memory_ledger::Tag,
+        sys: &dyn cuteafd_ffi::thp_arena::ThpSystem,
+    ) -> Result<Self> {
+        // SAFETY: forwarded from caller.
+        unsafe { Self::open_with_thp_inner(checkpoint, cfg, layer, shares, Some(thp_tag), Some(sys)) }
+    }
+
+    unsafe fn open_with_thp_inner(
+        checkpoint: &Checkpoint,
+        cfg: &Hy4FlashConfig,
+        layer: usize,
+        shares: [usize; 2],
+        thp_tag: Option<cuteafd_ffi::memory_ledger::Tag>,
+        thp_sys: Option<&dyn cuteafd_ffi::thp_arena::ThpSystem>,
+    ) -> Result<Self> {
         ensure!(
             cfg.engram_head_width() == ENGRAM_EMBED_WIDTH,
             "Hy4-flash Engram head width {} differs from expected {ENGRAM_EMBED_WIDTH}",
@@ -561,7 +590,17 @@ impl Hy4EngramTable {
             )
         })?;
         // SAFETY: forwarded from caller.
-        unsafe { Self::open_fp8_parts_with_thp(&checkpoint.snapshot, layer, entry, expected_rows, shares, thp_tag) }
+        unsafe {
+            Self::open_fp8_parts_with_thp_inner(
+                &checkpoint.snapshot,
+                layer,
+                entry,
+                expected_rows,
+                shares,
+                thp_tag,
+                thp_sys,
+            )
+        }
     }
 
     /// Open strictly the `engram_fp8` strided parts for `layer` backed by [`TokenTable`].
@@ -592,6 +631,19 @@ impl Hy4EngramTable {
         shares: [usize; 2],
         thp_tag: Option<cuteafd_ffi::memory_ledger::Tag>,
     ) -> Result<Self> {
+        // SAFETY: forwarded from caller.
+        unsafe { Self::open_fp8_parts_with_thp_inner(snapshot, layer, entry, expected_rows, shares, thp_tag, None) }
+    }
+
+    unsafe fn open_fp8_parts_with_thp_inner(
+        snapshot: &Path,
+        layer: usize,
+        entry: &EngramFp8Layer,
+        expected_rows: u64,
+        shares: [usize; 2],
+        thp_tag: Option<cuteafd_ffi::memory_ledger::Tag>,
+        thp_sys: Option<&dyn cuteafd_ffi::thp_arena::ThpSystem>,
+    ) -> Result<Self> {
         let total = entry.total_rows()?;
         ensure!(total == expected_rows,
             "Hy4 Engram FP8 layer {layer} has {total} rows, config expects {expected_rows}");
@@ -610,9 +662,10 @@ impl Hy4EngramTable {
         let mapped = unsafe { MappedTable::open(&parts, RowFormat::of(DType::U8, ENGRAM_FP8_ROW_BYTES)?)? };
         mapped.prepare_reads();
         mapped.name_stats(format!("hy4_engram.{layer}.fp8_strided"));
-        let table = match thp_tag {
-            Some(tag) => TokenTable::new_with_thp(mapped, shares, ENGRAM_HEADS, tag)?,
-            None => TokenTable::new(mapped, shares, ENGRAM_HEADS)?,
+        let table = match (thp_tag, thp_sys) {
+            (Some(tag), Some(sys)) => TokenTable::new_with_thp_system(mapped, shares, ENGRAM_HEADS, tag, sys)?,
+            (Some(tag), None) => TokenTable::new_with_thp(mapped, shares, ENGRAM_HEADS, tag)?,
+            (None, _) => TokenTable::new(mapped, shares, ENGRAM_HEADS)?,
         };
         Ok(Self { layer, table })
     }

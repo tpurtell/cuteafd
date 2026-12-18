@@ -875,12 +875,21 @@ mod tests {
             Ok(arena)
         };
 
-        let prefill = PrefillShape { rows: 2048, waves: 1 };
+        // Keep the unit-test prefill fixture compact (`256` unit rows -> 1.37 MiB raw -> single
+        // 2 MiB THP RowCache backing per layer, down from 10 MiB/layer) and inject
+        // `SyntheticThpSystem` so the test never depends on live host `RLIMIT_MEMLOCK` while still
+        // exercising 2 MiB THP rounding, 4-layer spot-check/gather, and `Auto` decline fallback.
+        const TEST_PREFILL_ROWS: u64 = 256;
+        let prefill = PrefillShape { rows: TEST_PREFILL_ROWS, waves: 1 };
         let decode_rows = 64u32;
         let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
-        let shape = Hy4EngramShape::new(2048, 1, decode_rows as usize, 4)?;
+        let shape = Hy4EngramShape::new(TEST_PREFILL_ROWS as usize, 1, decode_rows as usize, 4)?;
         let expected_local_cache = shape.cache_bytes() as u64;
         let expected_thp_cache = shape.cache_bytes_thp() as u64;
+        assert!(
+            expected_thp_cache > expected_local_cache,
+            "fixture shares must still exercise 2 MiB THP rounding over plain RowCache bytes"
+        );
         let expected_scratch = shape.spark_scratch_total_bytes(HY4_ENGRAM_DECODE_LANES)? as u64;
 
         let local_inputs = build_synthetic_hy4_inputs(&cfg, prefill, decode_rows)?;
@@ -967,14 +976,20 @@ mod tests {
             let lookup = read_lookup_table(&ckpt, layer, cfg.engram_lookup_table_size)?;
             hashers.push(Arc::new(Hy4EngramHasher::new(&cfg, layer, lookup)?));
             let spark_t = Arc::new(unsafe {
-                Hy4EngramTable::open_with_thp(
+                Hy4EngramTable::open_with_thp_system(
                     &ckpt,
                     &cfg,
                     layer,
                     shares,
-                    Some(cuteafd_core::memory_layout::Tag::staging("mapped-table/row-cache")),
+                    cuteafd_core::memory_layout::Tag::staging("mapped-table/row-cache"),
+                    &SyntheticThpSystem,
                 )?
             });
+            assert_eq!(
+                spark_t.token_table().cache().backing_bytes(),
+                cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES,
+            );
+            assert!(spark_t.token_table().cache().is_rdma_arena_backed());
             let local_t = Arc::new(unsafe { Hy4EngramTable::open(&ckpt, &cfg, layer, shares)? });
             spark_tables.push(spark_t);
             local_tables.push(local_t);

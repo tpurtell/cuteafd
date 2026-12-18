@@ -1101,10 +1101,15 @@ mod tests {
             },
             Duration::from_secs(5),
         );
-        let mut host_committed = QwenHost::ample(&cfg, 1, 2048)?;
+        // Keep the unit-test prefill fixture compact (`256` unit rows -> 1.75 MiB raw -> single
+        // 2 MiB THP RowCache backing, well under Docker's default 8 MiB `RLIMIT_MEMLOCK`) while
+        // still exercising non-trivial 2 MiB THP rounding (`thp_cache_bytes > local_cache_bytes`),
+        // nonzero scratch sizing, 1,024-row spot-checking, and `Auto` decline fallback.
+        const TEST_UNIT_ROWS: usize = 256;
+        let mut host_committed = QwenHost::ample(&cfg, 1, TEST_UNIT_ROWS)?;
         host_committed.ple = Some(PleHost::new_for_placement(
             &cfg,
-            2048,
+            TEST_UNIT_ROWS as u64,
             1,
             ENGRAM_QWEN4_MOE_FP8_ROW_BYTES as u64,
             64,
@@ -1118,7 +1123,7 @@ mod tests {
             &mut plan,
             &mut host_committed,
             &cfg,
-            2048,
+            TEST_UNIT_ROWS as u64,
             1,
             ENGRAM_QWEN4_MOE_FP8_ROW_BYTES as u64,
             64,
@@ -1133,7 +1138,7 @@ mod tests {
         // exercising the mandatory 1,024-row per-column byte-exact spot-check!
         let (scratch_lanes, scratch_slot_bytes) = PleHost::spark_scratch_geometry(
             &cfg,
-            2048,
+            TEST_UNIT_ROWS as u64,
             width as u64,
             64,
             QWEN4_ENGRAM_DECODE_LANES,
@@ -1150,13 +1155,23 @@ mod tests {
                 &[(ple_tensor.shard.as_str(), &ple_tensor.meta)],
             )?
         };
-        let shares = TokenTable::shares(2048, 1, 64, cfg.ple_rows());
-        let token_table = TokenTable::new_with_thp(
+        let shares = TokenTable::shares(TEST_UNIT_ROWS, 1, 64, cfg.ple_rows());
+        assert!(
+            thp_cache_bytes > TokenTable::cache_bytes(ENGRAM_QWEN4_MOE_FP8_ROW_BYTES, shares) as u64,
+            "fixture shares must still exercise 2 MiB THP rounding over plain RowCache bytes"
+        );
+        let token_table = TokenTable::new_with_thp_system(
             mapped,
             shares,
             cfg.ple_rows(),
             cuteafd_core::memory_layout::Tag::staging("mapped-table/row-cache"),
+            &SyntheticThpSystem,
         )?;
+        assert_eq!(
+            token_table.cache().backing_bytes(),
+            cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES,
+        );
+        assert!(token_table.cache().is_rdma_arena_backed());
         let readers = factory(&[&*token_table])?;
         assert_eq!(readers.len(), 1);
         drop(readers);
@@ -1211,10 +1226,10 @@ mod tests {
             None,
             |_| Ok(()),
         )?;
-        let mut host_fallback = QwenHost::ample(&cfg, 1, 2048)?;
+        let mut host_fallback = QwenHost::ample(&cfg, 1, TEST_UNIT_ROWS)?;
         host_fallback.ple = Some(PleHost::new_for_placement(
             &cfg,
-            2048,
+            TEST_UNIT_ROWS as u64,
             1,
             ENGRAM_QWEN4_MOE_FP8_ROW_BYTES as u64,
             64,
@@ -1225,7 +1240,7 @@ mod tests {
             &mut plan_auto,
             &mut host_fallback,
             &cfg,
-            2048,
+            TEST_UNIT_ROWS as u64,
             1,
             ENGRAM_QWEN4_MOE_FP8_ROW_BYTES as u64,
             64,
@@ -1236,7 +1251,7 @@ mod tests {
         assert!(plan_auto.warning.is_none());
         let expected_local_ple = PleHost::new_for_placement(
             &cfg,
-            2048,
+            TEST_UNIT_ROWS as u64,
             1,
             ENGRAM_QWEN4_MOE_FP8_ROW_BYTES as u64,
             64,
@@ -1277,7 +1292,7 @@ mod tests {
             &mut plan_spark,
             &mut host_spark,
             &cfg,
-            2048,
+            TEST_UNIT_ROWS as u64,
             1,
             ENGRAM_QWEN4_MOE_FP8_ROW_BYTES as u64,
             64,
