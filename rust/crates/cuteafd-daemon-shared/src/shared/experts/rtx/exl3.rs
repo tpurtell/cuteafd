@@ -296,6 +296,7 @@ fn validate_shard_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
             cuteafd_core::FfnActivation::Situ { .. } => "situ",
             cuteafd_core::FfnActivation::SwigluOai { .. } => "swigluoai",
             cuteafd_core::FfnActivation::Relu2 => "relu2",
+            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => anyhow::bail!("clamped_relu2 is not supported by EXL3 expert packages"),
             cuteafd_core::FfnActivation::SiluFp32Once => anyhow::bail!("per-layer EXL3 activation bank is not yet installed"),
         };
         // The exporter omits the activation key only for its ordinary SiLU default.

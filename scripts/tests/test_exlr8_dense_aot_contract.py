@@ -825,9 +825,9 @@ def test_inkling2_dispatch_package_codes_cmake_and_placement_scopes_agree(monkey
     spec = importlib.util.spec_from_file_location("inkling2_fp8_package", ROOT / "python/tools/aot/package_fp8_moe_aot.py")
     packager = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(packager)
-    assert packager.STORAGE == {"fp8": 1, "mxfp4": 2, "nvfp4a4": 4, "bf16": 5, "mxfp8": 6, "nvfp4dyn": 7}
+    assert packager.STORAGE == {"fp8": 1, "mxfp4": 2, "mxfp4a8": 2, "nvfp4a4": 4, "bf16": 5, "mxfp8": 6, "nvfp4dyn": 7}
     assert packager.ACTIVATION == {"silu_bf16_product": 1, "silu_post_clamp_fp32_product": 2, "swigluoai": 3, "situ": 4,
-                                  "silu_fp32_once": 6}
+                                  "silu_fp32_once": 6, "clamped_relu2": 7}
     # W8A8: FP8 K32 wire rows on every role, including the coordinator.
     assert packager.input_kind("coordinator", "mxfp8") == packager.input_kind("spark", "mxfp8") == "wire"
     with pytest.raises(ValueError, match="wire"):

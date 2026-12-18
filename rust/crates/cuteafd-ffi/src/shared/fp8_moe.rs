@@ -83,6 +83,19 @@ pub enum Fp8MoeActivation {
     Relu2 = 5,
     /// Unclamped FP32 SiLU/product; one final BF16 rounding (Ling native FP8).
     SiluFp32Once = 6,
+    /// Ungated two-projection tanh-clamped squared ReLU (`clamped_relu2`,
+    /// positive finite `swiglu_limit`, MXFP4 W4A8, null-safe `w1`/`s1`).
+    ClampedRelu2 = 7,
+}
+
+impl Fp8MoeActivation {
+    pub const fn is_gated(self) -> bool {
+        !matches!(self, Self::Relu2 | Self::ClampedRelu2)
+    }
+
+    pub const fn projection_count(self) -> usize {
+        if self.is_gated() { 3 } else { 2 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,9 +136,10 @@ impl Fp8MoeInfo {
         ensure!(version == FP8_MOE_ABI,
             "unsupported FP8 expert package ABI {version}; expected ABI{FP8_MOE_ABI} (re-export package)");
         ensure!(matches!(format, 1 | 2 | 4 | 5 | 6 | 7 | 8)
-            && matches!(activation, 1 | 2 | 3 | 4 | 5 | 6)
+            && matches!(activation, 1 | 2 | 3 | 4 | 5 | 6 | 7)
             && (activation != 6 || (format == 1 && words[8] == 0))
-            && !(format == 2 && !matches!(activation, 1 | 5))
+            && (activation != 7 || format == 2)
+            && !(format == 2 && !matches!(activation, 1 | 5 | 7))
             && (activation != 3 || matches!(format, 4 | 8))
             && (matches!(format, 6 | 7) == (activation == 4)) && projection == 1
             && matches!(words[7], 1 | 7 | 8) && (1..=FP8_MOE_MAX_CAPACITIES).contains(&count),
@@ -149,6 +163,7 @@ impl Fp8MoeInfo {
                 4 => Fp8MoeActivation::Situ,
                 5 => Fp8MoeActivation::Relu2,
                 6 => Fp8MoeActivation::SiluFp32Once,
+                7 => Fp8MoeActivation::ClampedRelu2,
                 _ => anyhow::bail!("unsupported FP8 expert activation {activation}"),
             },
             projection: Fp8MoeProjection::Bf16,
@@ -187,6 +202,8 @@ impl Fp8MoeInfo {
         ensure!(info.swiglu_alpha.is_finite() && info.swiglu_beta.is_finite()
             && if info.activation == Fp8MoeActivation::SwigluOai {
                 info.swiglu_alpha > 0.0 && info.swiglu_limit > 0.0
+            } else if info.activation == Fp8MoeActivation::ClampedRelu2 {
+                info.swiglu_alpha == 1.0 && info.swiglu_beta == 0.0 && info.swiglu_limit > 0.0
             } else {
                 info.swiglu_alpha == 1.0 && info.swiglu_beta == 0.0
                     && (info.activation != Fp8MoeActivation::Relu2 || info.swiglu_limit == 0.0)
@@ -220,6 +237,7 @@ impl Fp8MoeInfo {
                 (Fp8MoeActivation::Situ, 0.0, 1.0, 0.0),
             FfnActivation::Situ { .. } => anyhow::bail!("native SiTU packages require gate/up softcaps 4/25"),
             FfnActivation::Relu2 => (Fp8MoeActivation::Relu2, 0.0, 1.0, 0.0),
+            FfnActivation::ClampedRelu2 { limit } => (Fp8MoeActivation::ClampedRelu2, limit, 1.0, 0.0),
         };
         ensure!(self.activation == activation && self.swiglu_limit == limit
             && self.swiglu_alpha == alpha && self.swiglu_beta == beta && self.projection == projection,
@@ -242,6 +260,18 @@ impl Fp8MoeInfo {
     pub fn input_row_bytes(&self) -> usize {
         if self.nvfp4_input { cuteafd_core::nvfp4_wire_row_bytes(self.hidden) }
         else if self.wire_input { self.wire_row_bytes() } else { self.hidden * 2 }
+    }
+
+    /// Required byte alignment of each input row (`8` for 8-byte-aligned
+    /// `ClampedRelu2` FP8 K32 wire rows such as Nano `792 B`, else `16`).
+    pub fn input_row_align(&self) -> usize {
+        if self.wire_input && self.activation == Fp8MoeActivation::ClampedRelu2
+            && self.input_row_bytes() % 16 != 0
+        {
+            8
+        } else {
+            16
+        }
     }
 
     /// Smallest compiled capacity that holds `rows`.
@@ -1193,5 +1223,57 @@ mod inkling_tests {
         assert_eq!(Fp8MoeInfo::from_words(w).unwrap().capacities.len(), 8);
         w[9] = 9;
         assert!(Fp8MoeInfo::from_words(w).is_err());
+    }
+
+    #[test]
+    fn mxfp4_clamped_relu2_contract_is_explicit_ungated_and_fail_closed() {
+        use cuteafd_core::FfnActivation;
+        // Nano (H=768, I=4096, TP1/TP2) and Flash (H=1536, I=7168, TP1/TP2/TP4).
+        for (hidden, inter, tp, wire, expected_row, expected_align) in [
+            (768u32, 4096u32, 1u32, false, 1536usize, 16usize),
+            (768, 4096, 2, true, 792, 8),
+            (1536, 7168, 1, false, 3072, 16),
+            (1536, 7168, 4, true, 1584, 16),
+        ] {
+            let w = [
+                u32::from(FP8_MOE_ABI) | 2 << 8 | 7 << 16 | 1 << 24,
+                hidden, inter / tp, 512, 10, inter, tp, if wire { 7 } else { 1 },
+                16.0f32.to_bits(), 7, 1, 16, 80, 128, 256, 1024, 4096, 0,
+                1.0f32.to_bits(), 0,
+            ];
+            let info = Fp8MoeInfo::from_words(w).unwrap();
+            assert_eq!(info.weights, Fp8MoeWeights::Mxfp4);
+            assert_eq!(info.activation, Fp8MoeActivation::ClampedRelu2);
+            assert!(!info.activation.is_gated());
+            assert_eq!(info.activation.projection_count(), 2);
+            assert_eq!(info.swiglu_limit, 16.0);
+            assert_eq!(info.input_row_bytes(), expected_row);
+            assert_eq!(info.input_row_align(), expected_align);
+            info.validate_activation(FfnActivation::ClampedRelu2 { limit: 16.0 }, Fp8MoeProjection::Bf16).unwrap();
+            assert!(info.validate_activation(FfnActivation::ClampedRelu2 { limit: 12.0 }, Fp8MoeProjection::Bf16).is_err());
+            assert!(info.validate_activation(FfnActivation::Relu2, Fp8MoeProjection::Bf16).is_err());
+            assert!(info.validate_activation(FfnActivation::SiluBf16Product { limit: Some(16.0) }, Fp8MoeProjection::Bf16).is_err());
+        }
+        // Fail closed on non-MXFP4 storage, non-positive/non-finite limit, or non-neutral alpha/beta.
+        let base = [
+            u32::from(FP8_MOE_ABI) | 2 << 8 | 7 << 16 | 1 << 24,
+            768, 4096, 512, 10, 4096, 1, 7, 16.0f32.to_bits(), 2,
+            1, 128, 0, 0, 0, 0, 0, 0, 1.0f32.to_bits(), 0,
+        ];
+        for storage in [1u32, 4, 5, 6, 7, 8] {
+            let mut bad = base;
+            bad[0] = u32::from(FP8_MOE_ABI) | storage << 8 | 7 << 16 | 1 << 24;
+            assert!(Fp8MoeInfo::from_words(bad).is_err(), "storage {storage} must fail closed");
+        }
+        for limit in [0.0f32, -16.0, f32::NAN, f32::INFINITY] {
+            let mut bad = base;
+            bad[8] = limit.to_bits();
+            assert!(Fp8MoeInfo::from_words(bad).is_err(), "limit {limit} must fail closed");
+        }
+        for (field, value) in [(18usize, 2.0f32), (19, 1.0)] {
+            let mut bad = base;
+            bad[field] = value.to_bits();
+            assert!(Fp8MoeInfo::from_words(bad).is_err());
+        }
     }
 }

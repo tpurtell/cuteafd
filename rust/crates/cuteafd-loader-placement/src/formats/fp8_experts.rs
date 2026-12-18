@@ -174,6 +174,11 @@ pub struct Fp8ExpertTensors {
     mtp_layers: bool,
     /// Compressed-tensors names and divisor globals, attested by config and headers.
     compressed_nvfp4: bool,
+    /// Mistral/NemoChonk consolidated ungated MXFP4 expert naming:
+    /// `layers.{l}.experts.{e}.w1.weight[_scale]` (`Up`),
+    /// `layers.{l}.experts.{e}.w2.weight[_scale]` (`Down`), and
+    /// `mtp_layers.{s}.experts.{e}.w{1,2}.weight[_scale]` at `shape.layers + s`.
+    consolidated_ungated_mxfp4: bool,
     dynamic_nvfp4: bool,
     format: ExpertFormat,
     /// Config-declared package identity, used only for exported storage policy.
@@ -302,6 +307,39 @@ fn fused_native_projection<'a>(name: &'a str, prefix: &str) -> Option<(usize, &'
         .then_some((layer.parse().ok()?, stem, suffix))
 }
 
+/// Any consolidated routed-expert tensor key (`layers.{l}.experts.*` or
+/// `mtp_layers.{s}.experts.*`), mapped to its logical layer ID.
+fn consolidated_expert_layer_any(name: &str, backbone_layers: usize) -> Option<usize> {
+    let (layer, rest) = if let Some(rest) = name.strip_prefix("layers.") {
+        let (l, rest) = rest.split_once('.')?;
+        (l.parse::<usize>().ok()?, rest)
+    } else if let Some(rest) = name.strip_prefix("mtp_layers.") {
+        let (s, rest) = rest.split_once('.')?;
+        (backbone_layers.checked_add(s.parse::<usize>().ok()?)?, rest)
+    } else {
+        return None;
+    };
+    rest.starts_with("experts.").then_some(layer)
+}
+
+/// Consolidated ungated MXFP4 expert key (`layers.{l}.experts.{e}.w{1,2}.weight[_scale]`
+/// or `mtp_layers.{s}.experts.{e}.w{1,2}.weight[_scale]`). `w1` is `Up`, `w2` is `Down`.
+fn consolidated_ungated_expert_layer(name: &str, backbone_layers: usize) -> Option<usize> {
+    let (layer, rest) = if let Some(rest) = name.strip_prefix("layers.") {
+        let (l, rest) = rest.split_once('.')?;
+        (l.parse::<usize>().ok()?, rest)
+    } else if let Some(rest) = name.strip_prefix("mtp_layers.") {
+        let (s, rest) = rest.split_once('.')?;
+        (backbone_layers.checked_add(s.parse::<usize>().ok()?)?, rest)
+    } else {
+        return None;
+    };
+    let (expert, leaf) = rest.strip_prefix("experts.")?.split_once('.')?;
+    expert.parse::<usize>().ok()?;
+    matches!(leaf, "w1.weight" | "w1.weight_scale" | "w2.weight" | "w2.weight_scale")
+        .then_some(layer)
+}
+
 impl Fp8ExpertTensors {
     pub fn shard_file(&self, shard: &str) -> std::io::Result<cuteafd_loader_io::expert_reader::ShardFile> {
         self.reader.open(&self.snapshot.join(shard))
@@ -326,6 +364,18 @@ impl Fp8ExpertTensors {
     }
 
     pub fn name(&self, layer: usize, expert: usize, projection: Fp8Projection) -> String {
+        if self.consolidated_ungated_mxfp4 {
+            let stem = match projection {
+                Fp8Projection::Up => "w1",
+                Fp8Projection::Down => "w2",
+                Fp8Projection::Gate => unreachable!("consolidated ungated MXFP4 has no Gate projection"),
+            };
+            if self.mtp_layers && layer >= self.shape.layers {
+                let stage = layer - self.shape.layers;
+                return format!("mtp_layers.{stage}.experts.{expert}.{stem}.weight");
+            }
+            return format!("layers.{layer}.experts.{expert}.{stem}.weight");
+        }
         if self.compressed_nvfp4 {
             let stem = match projection { Fp8Projection::Gate => "w1", Fp8Projection::Up => "w3", Fp8Projection::Down => "w2" };
             return format!("{}layers.{layer}.block_sparse_moe.experts.{expert}.{stem}.weight_packed", self.prefix);
@@ -443,7 +493,29 @@ impl Fp8ExpertTensors {
     }
 
     fn read_selected(snapshot: &Path, shape: RoutedExpertShape, layers: Option<&std::collections::BTreeSet<usize>>) -> Result<Self> {
-        let index = crate::families::deepseek_v41::v41_exl3::read_json(&snapshot.join("model.safetensors.index.json"), 64 * 1024 * 1024)?;
+        let hf_index = snapshot.join("model.safetensors.index.json");
+        if !hf_index.is_file() {
+            let consolidated_index = snapshot.join("consolidated.safetensors.index.json");
+            let params_path = snapshot.join("params.json");
+            if consolidated_index.is_file() && params_path.is_file() && !snapshot.join("config.json").is_file() {
+                let index = crate::families::deepseek_v41::v41_exl3::read_json(&consolidated_index, 64 * 1024 * 1024)?;
+                let weight_map: BTreeMap<String, String> = serde_json::from_value(
+                    index.get("weight_map").cloned().context("consolidated index has no weight_map")?)?;
+                let config = crate::families::deepseek_v41::v41_exl3::read_json(&params_path, 64 * 1024 * 1024)?;
+                let checkpoint = crate::plan::checkpoint::Checkpoint {
+                    view: None,
+                    snapshot: snapshot.to_path_buf(),
+                    config,
+                    quantize_config: None,
+                    weight_map: weight_map.clone(),
+                    tensors: Vec::new(),
+                    missing_shards: Vec::new(),
+                    shard_bytes: 0,
+                };
+                return Self::read_selected_with_checkpoint(snapshot, shape, layers, weight_map, &checkpoint);
+            }
+        }
+        let index = crate::families::deepseek_v41::v41_exl3::read_json(&hf_index, 64 * 1024 * 1024)?;
         let weight_map: BTreeMap<String, String> = serde_json::from_value(
             index.get("weight_map").cloned().context("index has no weight_map")?)?;
         let checkpoint = crate::plan::checkpoint::Checkpoint::inventory(snapshot)?;
@@ -467,7 +539,27 @@ impl Fp8ExpertTensors {
                 && q.get("group_size").and_then(serde_json::Value::as_u64) == Some(16),
                 "compressed expert format requires NVFP4 with group_size=16");
         }
-        let prefix = if weight_map.keys().any(|name| name.starts_with("model.llm.layers.")) {
+        let consolidated_ungated_mxfp4 = !compressed_nvfp4
+            && weight_map.keys().any(|name| consolidated_ungated_expert_layer(name, shape.layers).is_some());
+        if consolidated_ungated_mxfp4 {
+            ensure!(
+                !shape.activation.is_gated(),
+                "consolidated ungated w1/w2 expert tensors require an ungated activation geometry"
+            );
+            for name in weight_map.keys() {
+                if let Some(layer) = consolidated_expert_layer_any(name, shape.layers) {
+                    if layers.is_none_or(|selected| selected.contains(&layer)) {
+                        ensure!(
+                            consolidated_ungated_expert_layer(name, shape.layers) == Some(layer),
+                            "{name}: unexpected or unmapped consolidated expert tensor (expected ungated w1/w2 MXFP4 only)"
+                        );
+                    }
+                }
+            }
+        }
+        let prefix = if consolidated_ungated_mxfp4 {
+            ""
+        } else if weight_map.keys().any(|name| name.starts_with("model.llm.layers.")) {
             "model.llm."
         } else if weight_map.keys().any(|name| name.starts_with("language_model.model.layers.")) {
             "language_model.model."
@@ -478,8 +570,17 @@ impl Fp8ExpertTensors {
         } else {
             "model."
         };
-        let mtp_layers = weight_map.keys().any(|name| name.starts_with("mtp.layers.") && name.contains(".mlp.experts."));
+        let mtp_layers = if consolidated_ungated_mxfp4 {
+            weight_map.keys().any(|name| name.starts_with("mtp_layers.")
+                && consolidated_ungated_expert_layer(name, shape.layers).is_some())
+        } else {
+            weight_map.keys().any(|name| name.starts_with("mtp.layers.") && name.contains(".mlp.experts."))
+        };
         let routed = |name: &str| {
+            if consolidated_ungated_mxfp4 {
+                return consolidated_ungated_expert_layer(name, shape.layers)
+                    .is_some_and(|layer| layers.is_none_or(|selected| selected.contains(&layer)));
+            }
             let layer = name.strip_prefix(prefix).and_then(|n| n.strip_prefix("layers."))
                 .and_then(|n| n.split('.').next()).and_then(|n| n.parse::<usize>().ok())
                 .or_else(|| name.strip_prefix("mtp.layers.").and_then(|n| n.split('.').next())
@@ -582,7 +683,7 @@ impl Fp8ExpertTensors {
         }
         let activations = crate::plan::checkpoint::header_policy::fp8_routed_activations(&checkpoint)?;
         let ling3 = crate::plan::checkpoint::header_policy::ling3_routed_meta(&checkpoint.config)?;
-        let mut catalog = Self { reader: Default::default(), snapshot: snapshot.to_path_buf(), shape, prefix: prefix.to_string(), mtp_layers, compressed_nvfp4, dynamic_nvfp4: false,
+        let mut catalog = Self { reader: Default::default(), snapshot: snapshot.to_path_buf(), shape, prefix: prefix.to_string(), mtp_layers, compressed_nvfp4, consolidated_ungated_mxfp4, dynamic_nvfp4: false,
             format: ExpertFormat::Fp8Block128, package_family: crate::plan::checkpoint::header_policy::detect_family_id(&checkpoint.config),
             tensors: Arc::new(tensors), source_pitches: Arc::new(source_pitches), activations, ling3,
             slice_layer: first_selected_layer(shape, layers), coordinator: false };
@@ -601,6 +702,13 @@ impl Fp8ExpertTensors {
             let nvfp4 = catalog.tensors.get(&catalog.scale_name(&first)).is_some_and(|s| s.dtype == DType::F8E4M3)
                 && (catalog.dynamic_nvfp4 || catalog.tensors.contains_key(&catalog.alpha_name(&first)));
             catalog.format = if nvfp4 { ExpertFormat::Nvfp4 } else { ExpertFormat::Mxfp4 };
+        }
+        if consolidated_ungated_mxfp4 {
+            ensure!(
+                catalog.format == ExpertFormat::Mxfp4,
+                "{first}: consolidated ungated w1/w2 experts require MXFP4 weights, found {:?}",
+                catalog.format
+            );
         }
         for name in catalog.tensors.keys().filter(|name| name.ends_with(".weight") || name.ends_with(".weight_packed")) {
             use crate::plan::checkpoint::ModuleNumerics;
@@ -665,6 +773,11 @@ impl Fp8ExpertTensors {
 
     pub fn format(&self) -> ExpertFormat {
         self.format
+    }
+
+    /// Total number of routed-expert tensors indexed in this catalog.
+    pub fn tensor_count(&self) -> usize {
+        self.tensors.len()
     }
 
     pub fn ling3(&self) -> Option<&crate::family_options::LingRoutedMeta> {
@@ -875,11 +988,16 @@ impl Fp8ExpertTensors {
             return Ok(());
         }
         if self.format == ExpertFormat::Mxfp4 {
-            ensure!(matches!(weight.dtype, DType::U8 | DType::I8) && weight.shape == [rows, cols / 2] && cols % 32 == 0,
-                "{name}: expected packed E2M1 U8 [{rows}, {}], found {:?} {:?}", cols / 2, weight.dtype, weight.shape);
+            ensure!(matches!(weight.dtype, DType::U8 | DType::I8)
+                && weight.shape == [rows, cols / 2]
+                && weight.bytes == (rows * cols / 2) as u64
+                && cols % 32 == 0,
+                "{name}: expected packed E2M1 U8 [{rows}, {}], found {:?} {:?} ({} B)", cols / 2, weight.dtype, weight.shape, weight.bytes);
             let scale = self.located(&self.scale_name(&name))?;
-            ensure!(matches!(scale.dtype, DType::U8 | DType::F8E8M0) && scale.shape == [rows, cols / 32],
-                "{name}_scale: expected UE8M0 [{rows}, {}], found {:?} {:?}", cols / 32, scale.dtype, scale.shape);
+            ensure!(matches!(scale.dtype, DType::U8 | DType::F8E8M0)
+                && scale.shape == [rows, cols / 32]
+                && scale.bytes == (rows * cols / 32) as u64,
+                "{name}_scale: expected UE8M0 [{rows}, {}], found {:?} {:?} ({} B)", cols / 32, scale.dtype, scale.shape, scale.bytes);
             return Ok(());
         }
         ensure!(weight.dtype == DType::F8E4M3 && weight.shape == [rows, cols],
@@ -1744,7 +1862,7 @@ mod tests {
     fn catalog(format: ExpertFormat, intermediate: usize) -> Fp8ExpertTensors {
         let shape = RoutedExpertShape { layers: 78, first_layer: 3, experts: 256, topk: 8, hidden: 6144, intermediate,
             draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped };
-        Fp8ExpertTensors { reader: Default::default(), snapshot: PathBuf::new(), shape, prefix: "model.".into(), mtp_layers: false, compressed_nvfp4: false, dynamic_nvfp4: false, format, package_family: None, ling3: None,
+        Fp8ExpertTensors { reader: Default::default(), snapshot: PathBuf::new(), shape, prefix: "model.".into(), mtp_layers: false, compressed_nvfp4: false, consolidated_ungated_mxfp4: false, dynamic_nvfp4: false, format, package_family: None, ling3: None,
             tensors: Arc::new(HashMap::new()), source_pitches: Default::default(), activations: Vec::new(), slice_layer: 0, coordinator: false }
     }
 
@@ -2729,5 +2847,281 @@ mod tests {
         assert!(tensors.has_layer(1));
         tensors.validate_layer(1)?;
         Ok(())
+    }
+
+    fn write_consolidated_snapshot(
+        dir: &Path,
+        params: &serde_json::Value,
+        shards: &[(&str, Vec<(String, String, Vec<usize>)>)],
+    ) {
+        std::fs::write(dir.join("params.json"), serde_json::to_vec(params).unwrap()).unwrap();
+        let mut weight_map = serde_json::Map::new();
+        for (shard_name, entries) in shards {
+            let mut header = serde_json::Map::new();
+            let mut offset = 0usize;
+            for (name, dtype, shape) in entries {
+                let elem = match dtype.as_str() {
+                    "U8" | "I8" | "F8_E4M3" => 1usize,
+                    "BF16" => 2,
+                    "F32" => 4,
+                    other => panic!("unsupported fixture dtype {other}"),
+                };
+                let bytes: usize = shape.iter().product::<usize>() * elem;
+                header.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [offset, offset + bytes],
+                    }),
+                );
+                offset += bytes;
+                weight_map.insert(name.clone(), serde_json::Value::String((*shard_name).to_owned()));
+            }
+            let header_bytes = serde_json::to_vec(&header).unwrap();
+            let mut file = std::fs::File::create(dir.join(shard_name)).unwrap();
+            std::io::Write::write_all(&mut file, &(header_bytes.len() as u64).to_le_bytes()).unwrap();
+            std::io::Write::write_all(&mut file, &header_bytes).unwrap();
+            file.set_len(8 + header_bytes.len() as u64 + offset as u64).unwrap();
+        }
+        std::fs::write(
+            dir.join("consolidated.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn consolidated_ungated_mxfp4_binds_w1_up_w2_down_and_mtp_layers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (h, i, experts) = (256usize, 512usize, 2usize);
+        let params = serde_json::json!({
+            "dim": 512,
+            "n_layers": 10,
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "moe": {
+                "num_experts": experts,
+                "num_experts_per_tok": 2,
+                "expert_hidden_dim": i,
+                "expert_latent_dim": h,
+                "experts_fake_quant": "mxfp4",
+            },
+            "mtp": { "n_layers": 1, "is_moe": true },
+        });
+        let mut trunk = Vec::new();
+        for layer in [5usize, 7] {
+            for e in 0..experts {
+                trunk.push((format!("layers.{layer}.experts.{e}.w1.weight"), "U8".into(), vec![i, h / 2]));
+                trunk.push((format!("layers.{layer}.experts.{e}.w1.weight_scale"), "U8".into(), vec![i, h / 32]));
+                trunk.push((format!("layers.{layer}.experts.{e}.w2.weight"), "U8".into(), vec![h, i / 2]));
+                trunk.push((format!("layers.{layer}.experts.{e}.w2.weight_scale"), "U8".into(), vec![h, i / 32]));
+            }
+        }
+        let mut mtp = Vec::new();
+        for e in 0..experts {
+            mtp.push((format!("mtp_layers.0.experts.{e}.w1.weight"), "U8".into(), vec![i, h / 2]));
+            mtp.push((format!("mtp_layers.0.experts.{e}.w1.weight_scale"), "U8".into(), vec![i, h / 32]));
+            mtp.push((format!("mtp_layers.0.experts.{e}.w2.weight"), "U8".into(), vec![h, i / 2]));
+            mtp.push((format!("mtp_layers.0.experts.{e}.w2.weight_scale"), "U8".into(), vec![h, i / 32]));
+        }
+        write_consolidated_snapshot(
+            dir.path(),
+            &params,
+            &[("consolidated-00001-of-00002.safetensors", trunk), ("consolidated-00002-of-00002.safetensors", mtp)],
+        );
+        let shape = RoutedExpertShape {
+            layers: 10, first_layer: 5, experts, topk: 2, hidden: h, intermediate: i,
+            draft_stages: 1, draft_experts: experts, activation: cuteafd_core::ExpertActivation::ClampedRelu2,
+        };
+        let mut tensors = Fp8ExpertTensors::read(dir.path(), shape)?;
+        assert_eq!(tensors.format(), ExpertFormat::Mxfp4);
+        assert!(!tensors.is_gated());
+        assert_eq!(tensors.projections(), Fp8Projection::UNGATED);
+        assert_eq!(tensors.tensor_count(), 3 * experts * 4);
+        assert_eq!(tensors.name(5, 0, Fp8Projection::Up), "layers.5.experts.0.w1.weight");
+        assert_eq!(tensors.name(5, 0, Fp8Projection::Down), "layers.5.experts.0.w2.weight");
+        assert_eq!(tensors.name(10, 1, Fp8Projection::Up), "mtp_layers.0.experts.1.w1.weight");
+        assert_eq!(tensors.name(10, 1, Fp8Projection::Down), "mtp_layers.0.experts.1.w2.weight");
+        assert_eq!(
+            tensors.projection_source_names(10, 0, Fp8Projection::Up),
+            vec!["mtp_layers.0.experts.0.w1.weight", "mtp_layers.0.experts.0.w1.weight_scale"]
+        );
+        for layer in [5usize, 7, 10] {
+            assert!(tensors.has_layer(layer));
+            tensors.validate_layer(layer)?;
+            assert_eq!(tensors.activation(layer), Some(cuteafd_core::FfnActivation::ClampedRelu2 { limit: 16.0 }));
+        }
+        assert!(!tensors.has_layer(0) && !tensors.has_layer(6));
+
+        // MTP-only read must open only the MTP layer without probing trunk shards.
+        let mtp_only = Fp8ExpertTensors::read_layers(dir.path(), shape, &std::collections::BTreeSet::from([10]))?;
+        assert_eq!(mtp_only.tensor_count(), experts * 4);
+        assert!(mtp_only.has_layer(10) && !mtp_only.has_layer(5));
+        mtp_only.validate_layer(10)?;
+
+        // retain_backbone drops mtp_layers.* while keeping trunk layers intact.
+        tensors.retain_backbone();
+        assert!(tensors.has_layer(5) && tensors.has_layer(7) && !tensors.has_layer(10));
+        assert_eq!(tensors.tensor_count(), 2 * experts * 4);
+
+        // Fail closed if a gated geometry is requested against consolidated w1/w2 keys.
+        let gated_shape = RoutedExpertShape { activation: cuteafd_core::ExpertActivation::SiluUnclamped, ..shape };
+        assert!(Fp8ExpertTensors::read(dir.path(), gated_shape).is_err());
+
+        // Fail closed on an unexpected w3 tensor in consolidated experts.
+        let bad_dir = tempfile::tempdir()?;
+        write_consolidated_snapshot(
+            bad_dir.path(),
+            &params,
+            &[(
+                "consolidated-00001-of-00001.safetensors",
+                vec![
+                    ("layers.5.experts.0.w1.weight".into(), "U8".into(), vec![i, h / 2]),
+                    ("layers.5.experts.0.w1.weight_scale".into(), "U8".into(), vec![i, h / 32]),
+                    ("layers.5.experts.0.w2.weight".into(), "U8".into(), vec![h, i / 2]),
+                    ("layers.5.experts.0.w2.weight_scale".into(), "U8".into(), vec![h, i / 32]),
+                    ("layers.5.experts.0.w3.weight".into(), "U8".into(), vec![i, h / 2]),
+                ],
+            )],
+        );
+        let one_expert = RoutedExpertShape { experts: 1, ..shape };
+        assert!(Fp8ExpertTensors::read(bad_dir.path(), one_expert).is_err());
+        Ok(())
+    }
+
+    fn real_nemochonk_snapshot(repo_dir: &str, rev: &str) -> Result<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Some(home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") {
+            candidates.push(PathBuf::from(home).join("hub").join(repo_dir).join("snapshots").join(rev));
+        }
+        if let Some(home) = std::env::var_os("HF_HOME") {
+            candidates.push(PathBuf::from(home).join("hub").join(repo_dir).join("snapshots").join(rev));
+        }
+        candidates.push(PathBuf::from("/mnt/sparknest/hf-home/hub").join(repo_dir).join("snapshots").join(rev));
+        for path in &candidates {
+            if path.is_dir() {
+                return Ok(path.clone());
+            }
+        }
+        anyhow::bail!(
+            "required NemoChonk snapshot {repo_dir}@{rev} not found in any HF cache (checked {:?})",
+            candidates
+        )
+    }
+
+    fn verify_real_nemochonk_snapshot(
+        repo_dir: &str,
+        rev: &str,
+        geometry: cuteafd_core::ExpertGeometry,
+        expected_trunk_layers: &[usize],
+    ) -> Result<()> {
+        let snapshot = real_nemochonk_snapshot(repo_dir, rev)?;
+        let shape = RoutedExpertShape {
+            layers: geometry.layers as usize,
+            first_layer: expected_trunk_layers[0],
+            experts: geometry.experts as usize,
+            topk: geometry.topk as usize,
+            hidden: geometry.hidden as usize,
+            intermediate: geometry.intermediate as usize,
+            draft_stages: 1,
+            draft_experts: geometry.experts as usize,
+            activation: geometry.activation,
+        };
+        let index = crate::families::deepseek_v41::v41_exl3::read_json(
+            &snapshot.join("consolidated.safetensors.index.json"),
+            64 * 1024 * 1024,
+        )?;
+        let weight_map: BTreeMap<String, String> = serde_json::from_value(
+            index.get("weight_map").cloned().context("missing weight_map")?,
+        )?;
+        let total_expert_keys = weight_map.keys().filter(|k| k.contains(".experts.")).count();
+        let tensors = Fp8ExpertTensors::read(&snapshot, shape)?;
+        assert_eq!(tensors.format(), ExpertFormat::Mxfp4);
+        assert!(!tensors.is_gated());
+        assert_eq!(tensors.projections(), Fp8Projection::UNGATED);
+
+        let mtp_layer = geometry.layers as usize;
+        let expected_layers = expected_trunk_layers.len() + 1;
+        let expected_tensors = expected_layers * shape.experts * 4;
+        assert_eq!(total_expert_keys, expected_tensors, "unexpected/unmapped expert keys in {repo_dir}@{rev}");
+        assert_eq!(tensors.tensor_count(), expected_tensors, "missing or extra bound tensors in {repo_dir}@{rev}");
+
+        let (h, i) = (shape.hidden, shape.intermediate);
+        let up_w_bytes = (i * (h / 2)) as u64;
+        let up_s_bytes = (i * (h / 32)) as u64;
+        let down_w_bytes = (h * (i / 2)) as u64;
+        let down_s_bytes = (h * (i / 32)) as u64;
+
+        for layer in 0..=mtp_layer {
+            let expected = expected_trunk_layers.contains(&layer) || layer == mtp_layer;
+            assert_eq!(tensors.has_layer(layer), expected, "{repo_dir}@{rev} layer {layer} presence mismatch");
+            if !expected {
+                continue;
+            }
+            tensors.validate_layer(layer)?;
+            assert_eq!(
+                tensors.activation(layer),
+                Some(cuteafd_core::FfnActivation::ClampedRelu2 { limit: 16.0 })
+            );
+            for expert in 0..shape.experts {
+                let up_w = tensors.name(layer, expert, Fp8Projection::Up);
+                let up_s = tensors.scale_name(&up_w);
+                let down_w = tensors.name(layer, expert, Fp8Projection::Down);
+                let down_s = tensors.scale_name(&down_w);
+                if layer == mtp_layer {
+                    assert_eq!(up_w, format!("mtp_layers.0.experts.{expert}.w1.weight"));
+                    assert_eq!(down_w, format!("mtp_layers.0.experts.{expert}.w2.weight"));
+                } else {
+                    assert_eq!(up_w, format!("layers.{layer}.experts.{expert}.w1.weight"));
+                    assert_eq!(down_w, format!("layers.{layer}.experts.{expert}.w2.weight"));
+                }
+                let uw = tensors.located(&up_w)?;
+                let us = tensors.located(&up_s)?;
+                let dw = tensors.located(&down_w)?;
+                let ds = tensors.located(&down_s)?;
+                assert_eq!((uw.dtype.clone(), uw.shape.as_slice(), uw.bytes), (DType::U8, [i, h / 2].as_slice(), up_w_bytes));
+                assert_eq!((us.dtype.clone(), us.shape.as_slice(), us.bytes), (DType::U8, [i, h / 32].as_slice(), up_s_bytes));
+                assert_eq!((dw.dtype.clone(), dw.shape.as_slice(), dw.bytes), (DType::U8, [h, i / 2].as_slice(), down_w_bytes));
+                assert_eq!((ds.dtype.clone(), ds.shape.as_slice(), ds.bytes), (DType::U8, [h, i / 32].as_slice(), down_s_bytes));
+            }
+        }
+        // Verify exact TP slicing bytes for TP1, TP2, TP4 (Up + Down, 2 projections only).
+        for tp in [1usize, 2, 4] {
+            let slicing = Slicing::Blocks(32);
+            let slice = i / tp;
+            assert_eq!(tensors.rank_width(tp, 0, slicing)?, slice);
+            assert_eq!(tensors.slice_bytes_with(Fp8Projection::Up, tp, 0, slicing)?, (slice * h / 2, slice * (h / 32)));
+            assert_eq!(tensors.slice_bytes_with(Fp8Projection::Down, tp, 0, slicing)?, (h * slice / 2, h * (slice / 32)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nemochonk_nano_real_snapshot_header_binding() -> Result<()> {
+        const NANO_TRUNK_MOE_LAYERS: [usize; 28] = [
+            5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52,
+            54, 57, 59, 61, 64, 66,
+        ];
+        verify_real_nemochonk_snapshot(
+            "models--mistralai--NemoChonk-Nano-95B-A7B-Preview",
+            "734979ee6f2e51b194a223139ce58b00f7a6dde2",
+            cuteafd_core::ExpertGeometry::NEMOCHONK_NANO,
+            &NANO_TRUNK_MOE_LAYERS,
+        )
+    }
+
+    #[test]
+    fn nemochonk_flash_real_snapshot_header_binding() -> Result<()> {
+        const FLASH_TRUNK_MOE_LAYERS: [usize; 36] = [
+            5, 7, 9, 12, 14, 16, 19, 21, 23, 26, 28, 30, 33, 35, 37, 40, 42, 44, 47, 49, 51, 53,
+            56, 58, 60, 63, 65, 67, 70, 72, 74, 77, 79, 81, 84, 86,
+        ];
+        verify_real_nemochonk_snapshot(
+            "models--mistralai--NemoChonk-Flash-422B-A24B-Preview",
+            "418b84aa0a1f4c912fe220f544f515a44b259389",
+            cuteafd_core::ExpertGeometry::NEMOCHONK_FLASH,
+            &FLASH_TRUNK_MOE_LAYERS,
+        )
     }
 }

@@ -1005,6 +1005,12 @@ impl<'a> Fp8Weights<'a> {
         rows: usize, input: *mut c_void, ids: *mut c_void, weights: *mut c_void, out: *mut c_void,
         stream: *mut c_void) -> Result<()> {
         let layer = self.layers.get(index).context("FP8 expert layer index out of range")?;
+        let expected_regions = module.info().activation.projection_count() * 2;
+        ensure!(
+            layer.regions.len() == expected_regions,
+            "FP8 expert layer {} owns {} regions, expected {expected_regions} for {:?}",
+            layer.layer, layer.regions.len(), module.info().activation
+        );
         let [w1, s1, w3, s3, w2, s2] = layer.pointers();
         let pointers: [*mut c_void; FP8_MOE_POINTERS] =
             [input, ids, weights, w1, s1, w3, s3, w2, s2, out, scratch.ptr];
@@ -1139,7 +1145,14 @@ impl<'a, W: std::borrow::Borrow<Fp8Weights<'a>>> Fp8Experts<'a, W> {
         ensure!(self.scratch.buffer.bytes >= self.module.segment_scratch_bytes(rows.try_into()?)?,
             "segmented launch exceeds admitted scratch");
         let [input, ids, weights, output] = pointers;
-        let [w1, s1, w3, s3, w2, s2] = self.layers.get(index).context("segmented layer outside weights")?.pointers();
+        let layer = self.layers.get(index).context("segmented layer outside weights")?;
+        let expected_regions = self.module.info().activation.projection_count() * 2;
+        ensure!(
+            layer.regions.len() == expected_regions,
+            "segmented expert layer {} owns {} regions, expected {expected_regions} for {:?}",
+            layer.layer, layer.regions.len(), self.module.info().activation
+        );
+        let [w1, s1, w3, s3, w2, s2] = layer.pointers();
         // SAFETY: caller retains all operands and the owner retains scratch/weights.
         unsafe { self.module.launch_segments(&[input, ids, weights, w1, s1, w3, s3, w2, s2, output,
             self.scratch.buffer.ptr], rows, stream) }
@@ -1157,7 +1170,14 @@ impl<'a, W: std::borrow::Borrow<Fp8Weights<'a>>> Fp8Experts<'a, W> {
         } else { &self.module };
         let sources = module.reply_sources(self.scratch.buffer, rows, segmented)?;
         let [input, ids, weights, output] = pointers;
-        let [w1, s1, w3, s3, w2, s2] = self.layers.get(index).context("reply layer outside weights")?.pointers();
+        let layer = self.layers.get(index).context("reply layer outside weights")?;
+        let expected_regions = module.info().activation.projection_count() * 2;
+        ensure!(
+            layer.regions.len() == expected_regions,
+            "reply expert layer {} owns {} regions, expected {expected_regions} for {:?}",
+            layer.layer, layer.regions.len(), module.info().activation
+        );
+        let [w1, s1, w3, s3, w2, s2] = layer.pointers();
         // SAFETY: same retained scratch/weights as run; the consuming epilogue
         // immediately follows the core on this owner stream, before scratch reuse.
         unsafe {
@@ -1825,6 +1845,191 @@ mod tests {
             }
             assert!(validate_bf16_package(&primary, &incompatible, 64).is_err(), "{incompatible:?}");
         }
+    }
+
+    #[test]
+    fn clamped_relu2_mxfp4_validates_contract_mounts_four_planes_and_dispatches_null_gate() -> anyhow::Result<()> {
+        use super::*;
+        use crate::shared::memory::device::Device;
+        use cuteafd_core::{ExpertActivation, ExpertGeometry};
+        use cuteafd_ffi::{
+            fp8_moe::{Fp8MoeModule, FP8_MOE_ABI},
+            native_library_lifetime_fixture::Fixture,
+        };
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::RoutedExpertShape;
+        use std::io::Write;
+
+        let native = Fixture::build_for_tests()?;
+        let library = native.load()?;
+        native.immediate_copies(&library)?;
+        native.queued_experts(&library)?;
+        native.strict_device_free(&library, true)?;
+        let device = Device { library: &library, id: 1 };
+        std::fs::hard_link(
+            native.directory().join("liblifetime_fixture.so"),
+            native.directory().join("libcuteafd_fp8moe.so"),
+        )?;
+
+        // Build a synthetic consolidated NemoChonk-shaped MXFP4 snapshot (H=768, I=256, E=2, K=10).
+        let root = tempfile::tempdir()?;
+        let (h, i, experts) = (768usize, 256usize, 2usize);
+        let params = serde_json::json!({
+            "dim": 3072,
+            "n_layers": 10,
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "moe": {
+                "num_experts": experts,
+                "num_experts_per_tok": 10,
+                "expert_hidden_dim": i,
+                "expert_latent_dim": h,
+                "experts_fake_quant": "mxfp4",
+            },
+            "mtp": { "n_layers": 1, "is_moe": true },
+        });
+        std::fs::write(root.path().join("params.json"), serde_json::to_vec(&params)?)?;
+        let mut header = serde_json::Map::new();
+        let mut weight_map = serde_json::Map::new();
+        let mut offset = 0usize;
+        let shard = "consolidated-00001-of-00001.safetensors";
+        for layer_prefix in ["layers.5", "mtp_layers.0"] {
+            for e in 0..experts {
+                for (name, shape) in [
+                    (format!("{layer_prefix}.experts.{e}.w1.weight"), [i, h / 2]),
+                    (format!("{layer_prefix}.experts.{e}.w1.weight_scale"), [i, h / 32]),
+                    (format!("{layer_prefix}.experts.{e}.w2.weight"), [h, i / 2]),
+                    (format!("{layer_prefix}.experts.{e}.w2.weight_scale"), [h, i / 32]),
+                ] {
+                    let bytes = shape[0] * shape[1];
+                    header.insert(
+                        name.clone(),
+                        serde_json::json!({ "dtype": "U8", "shape": shape, "data_offsets": [offset, offset + bytes] }),
+                    );
+                    weight_map.insert(name, serde_json::Value::String(shard.into()));
+                    offset += bytes;
+                }
+            }
+        }
+        let header_bytes = serde_json::to_vec(&header)?;
+        let mut file = std::fs::File::create(root.path().join(shard))?;
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes())?;
+        file.write_all(&header_bytes)?;
+        file.set_len(8 + header_bytes.len() as u64 + offset as u64)?;
+        std::fs::write(
+            root.path().join("consolidated.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map }))?,
+        )?;
+
+        let shape = RoutedExpertShape {
+            layers: 10, first_layer: 5, experts, topk: 10, hidden: h, intermediate: i,
+            draft_stages: 1, draft_experts: experts, activation: ExpertActivation::ClampedRelu2,
+        };
+        let tensors = Fp8ExpertTensors::read(root.path(), shape)?;
+        assert_eq!(tensors.format(), ExpertFormat::Mxfp4);
+        assert!(!tensors.is_gated());
+        assert_eq!(tensors.projections(), Fp8Projection::UNGATED);
+
+        // Validate both coordinator (BF16 input, TP1) and Spark (Fp8K32 wire input, TP2) contracts.
+        for (wire, tp) in [(false, 1usize), (true, 2usize)] {
+            let slice = i / tp;
+            let info = Fp8MoeInfo {
+                hidden: h, slice, experts, topk: 10, intermediate: i, tp,
+                wire_input: wire, nvfp4_input: false, swiglu_limit: 16.0,
+                swiglu_alpha: 1.0, swiglu_beta: 0.0,
+                activation: Fp8MoeActivation::ClampedRelu2,
+                projection: Fp8MoeProjection::Bf16,
+                capacities: vec![1, 16, 128],
+                weights: Fp8MoeWeights::Mxfp4,
+                scale_convention: cuteafd_ffi::fp8_moe::Fp8MoeScaleConvention::Multiplier,
+            };
+            validate_checkpoint_contract(&info, &tensors, &[5, 10], tp, 0, Slicing::Blocks(32))?;
+            // Wrong limit or activation fails closed.
+            let mut bad_limit = info.clone();
+            bad_limit.swiglu_limit = 12.0;
+            assert!(validate_checkpoint_contract(&bad_limit, &tensors, &[5], tp, 0, Slicing::Blocks(32)).is_err());
+            let mut bad_act = info.clone();
+            bad_act.activation = Fp8MoeActivation::Relu2;
+            bad_act.swiglu_limit = 0.0;
+            assert!(validate_checkpoint_contract(&bad_act, &tensors, &[5], tp, 0, Slicing::Blocks(32)).is_err());
+        }
+
+        // Mount both trunk (5) and MTP (10) layers and dispatch via Fp8Experts (coordinator & Spark wire)
+        // proving exact [x, ids, weights, NULL, NULL, w3, s3, w2, s2, out, scratch] FFI pointers.
+        for (wire, tp) in [(false, 1usize), (true, 2usize)] {
+            let slice = i / tp;
+            let words = [
+                u32::from(FP8_MOE_ABI) | 2 << 8 | 7 << 16 | 1 << 24,
+                h as u32, slice as u32, experts as u32, 10, i as u32, tp as u32,
+                if wire { 7 } else { 1 }, 16.0f32.to_bits(), 3, 1, 16, 128, 0, 0, 0, 0, 0,
+                1.0f32.to_bits(), 0,
+            ];
+            native.configure_fp8(&library, &words, &[4096, 8192, 16384, 0, 0, 0, 0, 0])?;
+            // SAFETY: CPU-only native ABI configured above.
+            let module = unsafe { Fp8MoeModule::load(native.directory())? };
+            assert_eq!(module.info().activation, Fp8MoeActivation::ClampedRelu2);
+            assert_eq!(module.info().input_row_align(), if wire { 8 } else { 16 });
+            let slicing = Slicing::Blocks(32);
+            let regions_spec = cuteafd_loader_placement::serving_capacity::fp8_expert_regions(
+                &tensors, &[5, 10], tp, 0, slicing,
+            )?;
+            assert_eq!(regions_spec.len(), 8);
+            let arena = super::super::weight_layout::arena(device, "fp8", regions_spec)?;
+            let layers = device.run(|| [5usize, 10].into_iter().map(|layer| {
+                Fp8Layer::load_into(&library, &tensors.for_layer(layer)?, layer, tp, 0, slicing, &arena)
+            }).collect::<Result<Vec<_>>>())?;
+            for layer in &layers {
+                assert_eq!(layer.regions.len(), 4);
+                let [w1, s1, w3, s3, w2, s2] = layer.pointers();
+                assert!(w1.is_null() && s1.is_null());
+                assert!(!w3.is_null() && !s3.is_null() && !w2.is_null() && !s2.is_null());
+            }
+            let expected_ptrs = layers[1].pointers();
+            let weights = Fp8Weights {
+                layers, bf16_module: None, module, tp, rank: 0,
+                weight_read_bytes: tensors.weight_read_bytes_with(tp, 0, slicing)?,
+                explicit_capacity: None,
+            };
+            let experts_exec = device.run(|| Fp8Experts::from_shared(&library, weights, 128))?;
+            let x = device.run(|| DeviceAllocation::new(&library, 2 * if wire { h + h / 32 } else { h * 2 }, crate::shared::memory::TEST))?;
+            let ids = device.run(|| DeviceAllocation::new(&library, 2 * 10 * 4, crate::shared::memory::TEST))?;
+            let gw = device.run(|| DeviceAllocation::new(&library, 2 * 10 * 4, crate::shared::memory::TEST))?;
+            let out = device.run(|| DeviceAllocation::new(&library, 2 * h * 2, crate::shared::memory::TEST))?;
+            let stream = device.run(|| library.cuda_stream_create())?;
+            // SAFETY: all fixture device allocations stay live through stream synchronize below.
+            unsafe {
+                experts_exec.run(1, 2, x.buffer.ptr, ids.buffer.ptr, gw.buffer.ptr, out.buffer.ptr, stream)?;
+                library.cuda_stream_synchronize(stream)?;
+                library.cuda_stream_destroy(stream)?;
+            }
+            let observed = native.last_fp8_launch_pointers(&library)?;
+            assert_eq!(observed[0], x.buffer.ptr as usize);
+            assert_eq!(observed[1], ids.buffer.ptr as usize);
+            assert_eq!(observed[2], gw.buffer.ptr as usize);
+            assert_eq!(observed[3], 0, "ungated clamped_relu2 must pass NULL w1");
+            assert_eq!(observed[4], 0, "ungated clamped_relu2 must pass NULL s1");
+            assert_eq!(observed[5], expected_ptrs[2] as usize, "w3 mismatch");
+            assert_eq!(observed[6], expected_ptrs[3] as usize, "s3 mismatch");
+            assert_eq!(observed[7], expected_ptrs[4] as usize, "w2 mismatch");
+            assert_eq!(observed[8], expected_ptrs[5] as usize, "s2 mismatch");
+            assert_eq!(observed[9], out.buffer.ptr as usize);
+            assert_ne!(observed[10], 0);
+            device.run(|| {
+                drop((x, ids, gw, out, experts_exec, arena));
+                Ok(())
+            })?;
+        }
+
+        // Verify Nano and Flash package_directory names match package_fp8_moe_aot.py geometry IDs.
+        assert_eq!(
+            package_directory_for(Path::new("/opt/lib/libcuteafd.so"), 1, ExpertFormat::Mxfp4, ExpertGeometry::NEMOCHONK_NANO.family()),
+            PathBuf::from("/opt/lib/fp8/fp8-nemochonk_nano/tp1")
+        );
+        assert_eq!(
+            package_directory_for(Path::new("/opt/lib/libcuteafd.so"), 4, ExpertFormat::Mxfp4, ExpertGeometry::NEMOCHONK_FLASH.family()),
+            PathBuf::from("/opt/lib/fp8/fp8-nemochonk_flash/tp4")
+        );
+        assert_eq!(native.device_free_mismatch(&library)?.0, 0);
+        Ok(())
     }
 }
 

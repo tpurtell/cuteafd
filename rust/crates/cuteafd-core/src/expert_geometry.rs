@@ -359,6 +359,8 @@ pub enum ExpertActivation {
     Situ4_25,
     /// Ungated squared ReLU (`Relu2`, two-projection `up` -> `down`).
     Relu2,
+    /// Ungated tanh-clamped squared ReLU (`ClampedRelu2 { limit: 16.0 }`, two-projection `up` -> `down`).
+    ClampedRelu2,
     /// Ling `once0-v1`: unclamped FP32 SiLU/product rounded once (`SiluFp32Once`).
     SiluFp32Once,
     /// Ling `post10-v1`: post-SiLU clamp 10 in FP32 (`SiluPostClampFp32Product { limit: 10.0 }`).
@@ -367,7 +369,7 @@ pub enum ExpertActivation {
 
 impl ExpertActivation {
     pub const fn is_gated(self) -> bool {
-        !matches!(self, Self::Relu2)
+        !matches!(self, Self::Relu2 | Self::ClampedRelu2)
     }
 
     pub const fn projection_count(self) -> usize {
@@ -445,6 +447,16 @@ impl ExpertGeometry {
     /// Ergo (`ergo`): 64 layers (layer 0 dense, layers 1..63 routed), 256 experts top-8,
     /// intermediate 4096, two-projection ReLU^2, per-expert output RMS norm before weights.
     pub const ERGO: Self = Self { hidden: 8192, experts: 256, topk: 8, intermediate: 4096, layers: 64, activation: ExpertActivation::Relu2 };
+    /// NemoChonk Nano (Mistral Large 5 Nano): latent MoE experts see the 768-wide
+    /// `routed_expert_down_proj` stream (not the 3072 residual); 72 backbone layers
+    /// (28 trunk MoE layers + 1 MTP MoE layer at id 72), 512 experts top-10,
+    /// intermediate 4096, ungated MXFP4 W4A8 `clamped_relu2` (`limit = 16.0`).
+    pub const NEMOCHONK_NANO: Self = Self { hidden: 768, experts: 512, topk: 10, intermediate: 4096, layers: 72, activation: ExpertActivation::ClampedRelu2 };
+    /// NemoChonk Flash (Mistral Large 5 Flash): latent MoE experts see the 1536-wide
+    /// `routed_expert_down_proj` stream (not the 5632 residual); 92 backbone layers
+    /// (36 trunk MoE layers + 1 MTP MoE layer at id 92), 512 experts top-10,
+    /// intermediate 7168, ungated MXFP4 W4A8 `clamped_relu2` (`limit = 16.0`).
+    pub const NEMOCHONK_FLASH: Self = Self { hidden: 1536, experts: 512, topk: 10, intermediate: 7168, layers: 92, activation: ExpertActivation::ClampedRelu2 };
 
     /// Ling-3.2-flash routed geometry for one decode activation class:
     /// `once0-v1` (FP32-once SiLU, layers before 64) or `post10-v1` (post-SiLU
@@ -478,6 +490,7 @@ impl ExpertGeometry {
             (6144, 128, 4, 3072) => ExpertActivation::SwigluOai7,
             (3584, 896, 16, 3072) | (4608, 384, 8, 2304) | (2304, 128, 8, 1152) | (2048, 512, 10, 2048) => ExpertActivation::Situ4_25,
             (8192, 256, 8, 4096) => ExpertActivation::Relu2,
+            (768, 512, 10, 4096) | (1536, 512, 10, 7168) => ExpertActivation::ClampedRelu2,
             _ => ExpertActivation::SiluClamp10,
         };
         Self { hidden, experts, topk, intermediate, layers, activation }
@@ -591,7 +604,7 @@ impl ExpertGeometry {
     }
 
     /// Every family kernel shape and its native kernel family name.
-    pub const FAMILIES: [(Self, &'static str); 20] = [
+    pub const FAMILIES: [(Self, &'static str); 22] = [
         (Self::DEEPSEEK_V41, "v41"),
         (Self::DEEPSEEK_V4_FLASH, "dsv4f"),
         (Self::DEEPSEEK_V4_PRO, "dsv4p"),
@@ -612,6 +625,8 @@ impl ExpertGeometry {
         (Self::HY4, "hy4"),
         (Self::ERNIE55_FLASH, "ernie55f"),
         (Self::ERGO, "ergo"),
+        (Self::NEMOCHONK_NANO, "nemochonk_nano"),
+        (Self::NEMOCHONK_FLASH, "nemochonk_flash"),
     ];
 
     /// Whether each routed expert's output is RMS-normalized before the routing weight.
@@ -640,6 +655,7 @@ impl ExpertGeometry {
             ExpertActivation::SiluClamp10 => Some(10.0),
             ExpertActivation::SiluPostClamp7 | ExpertActivation::SwigluOai7 => Some(7.0),
             ExpertActivation::SiluPostClamp10 => Some(10.0),
+            ExpertActivation::ClampedRelu2 => Some(16.0),
             ExpertActivation::SiluUnclamped | ExpertActivation::Situ4_25 | ExpertActivation::Relu2
                 | ExpertActivation::SiluFp32Once => None,
         }
@@ -654,6 +670,7 @@ impl ExpertGeometry {
             ExpertActivation::SwigluOai7 => crate::FfnActivation::SwigluOai { alpha: 1.702, beta: 1.0, limit: 7.0 },
             ExpertActivation::Situ4_25 => crate::FfnActivation::Situ { beta: 4.0, linear_beta: Some(25.0) },
             ExpertActivation::Relu2 => crate::FfnActivation::Relu2,
+            ExpertActivation::ClampedRelu2 => crate::FfnActivation::ClampedRelu2 { limit: 16.0 },
             ExpertActivation::SiluFp32Once => crate::FfnActivation::SiluFp32Once,
             ExpertActivation::SiluPostClamp10 => crate::FfnActivation::SiluPostClampFp32Product { limit: 10.0 },
         }
@@ -695,7 +712,7 @@ impl ExpertGeometry {
 /// Routed-row widths the native expert helpers instantiate, ascending: the
 /// `CUTEAFD_WITH_HIDDEN` cases in native/shared/cuda/expert_hidden.cuh. Every
 /// [`ExpertGeometry::FAMILIES`] width must be listed (tests check both).
-pub const NATIVE_EXPERT_HIDDEN_SIZES: [u32; 12] = [1536, 2048, 2304, 2560, 3072, 3584, 4096, 4608, 5120, 6144, 7168, 8192];
+pub const NATIVE_EXPERT_HIDDEN_SIZES: [u32; 13] = [768, 1536, 2048, 2304, 2560, 3072, 3584, 4096, 4608, 5120, 6144, 7168, 8192];
 
 /// Every EXL3 package's capacity ladder (native/cmake/shared/exl3.cmake):
 /// decode and verify (1/16/80/128), tails (256/1024), and the prefill wave units
@@ -1336,6 +1353,8 @@ mod tests {
             (ExpertGeometry::HY4, "hy4", Some(10.0), FfnActivation::SiluBf16Product { limit: Some(10.0) }, false),
             (ExpertGeometry::ERNIE55_FLASH, "ernie55f", None, FfnActivation::Situ { beta: 4.0, linear_beta: Some(25.0) }, false),
             (ExpertGeometry::ERGO, "ergo", None, FfnActivation::Relu2, true),
+            (ExpertGeometry::NEMOCHONK_NANO, "nemochonk_nano", Some(16.0), FfnActivation::ClampedRelu2 { limit: 16.0 }, false),
+            (ExpertGeometry::NEMOCHONK_FLASH, "nemochonk_flash", Some(16.0), FfnActivation::ClampedRelu2 { limit: 16.0 }, false),
         ];
         for (i, &(g, fam, limit, act, partial)) in expected.iter().enumerate() {
             assert_eq!(g.family(), Some(fam), "family mismatch for {fam}");
@@ -1343,8 +1362,9 @@ mod tests {
             assert_eq!(g.activation(), act, "activation mismatch for {fam}");
             assert_eq!(g.partial_replies(), partial, "partial_replies mismatch for {fam}");
             assert_eq!(g.per_expert_output_norm(), partial, "per_expert_output_norm mismatch for {fam}");
-            assert_eq!(g.activation.is_gated(), fam != "ergo");
-            assert_eq!(g.activation.projection_count(), if fam == "ergo" { 2 } else { 3 });
+            let ungated = matches!(fam, "ergo" | "nemochonk_nano" | "nemochonk_flash");
+            assert_eq!(g.activation.is_gated(), !ungated);
+            assert_eq!(g.activation.projection_count(), if ungated { 2 } else { 3 });
             assert!(g.same_shape(&g), "self same_shape failed for {fam}");
             for (j, &(other, other_fam, ..)) in expected.iter().enumerate() {
                 if i != j {
@@ -1353,6 +1373,10 @@ mod tests {
             }
         }
         assert_eq!(ExpertGeometry::from_wire_dims(8192, 256, 8, 4096, 64), ExpertGeometry::ERGO);
+        assert_eq!(ExpertGeometry::from_wire_dims(768, 512, 10, 4096, 72), ExpertGeometry::NEMOCHONK_NANO);
+        assert_eq!(ExpertGeometry::from_wire_dims(1536, 512, 10, 7168, 92), ExpertGeometry::NEMOCHONK_FLASH);
+        assert_eq!(SparkIngress::Fp8K32.request_row_bytes(ExpertGeometry::NEMOCHONK_NANO.hidden as usize), 792);
+        assert_eq!(SparkIngress::Fp8K32.request_row_bytes(ExpertGeometry::NEMOCHONK_FLASH.hidden as usize), 1584);
         assert_eq!(ExpertGeometry::from_wire_dims(2048, 256, 8, 512, 40), ExpertGeometry::QWEN4_MOE);
         assert_eq!(ExpertGeometry::ERGO.partial_reply_bound(1), Some(8 * 8192 * 2));
     }

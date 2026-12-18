@@ -27,7 +27,10 @@ Library ABI (``native/shared/include/cuteafd_fp8_moe.h``)::
         words: [0] bytes [version=7, storage, activation, projection]. Storage:
         1 FP8 block128, 2 MXFP4, 4 NVFP4 W4A4, 5 BF16 (no scales).
         Activation: 1 pre-SiLU clamp/BF16 intermediate, 2 post-SiLU clamp/FP32
-        product, 6 unclamped FP32-once product (native FP8, exact +0.0 limit).
+        product, 3 SwiGLU-OAI, 4 SiTU, 5 ungated ReLU squared, 6 unclamped
+        FP32-once product (native FP8, exact +0.0 limit), 7 ungated tanh-clamped
+        squared ReLU (MXFP4 W4A8, positive finite clamp scale in word[8],
+        neutral alpha=1/beta=0, null-safe w1/s1).
         Projection: 1 BF16 gate/up and down. All bytes are mandatory.
         [1] hidden, [2] slice, [3] experts, [4] top-k,
         [5] intermediate, [6] tp, [7] input dtype (7 = FP8 K32 wire rows, 1 = BF16 rows,
@@ -76,10 +79,10 @@ os.environ.setdefault("B12X_COMPILE_MEMORY_CACHE", "0")
 SCHEMA = "cuteafd.fp8moe-package.v1"
 ROLE_LAYOUTS = {"coordinator": ("tp1", "tp2")}
 ABI_VERSION = 7
-STORAGE = {"fp8": 1, "mxfp4": 2, "nvfp4a4": 4, "bf16": 5, "mxfp8": 6, "nvfp4dyn": 7}
+STORAGE = {"fp8": 1, "mxfp4": 2, "mxfp4a8": 2, "nvfp4a4": 4, "bf16": 5, "mxfp8": 6, "nvfp4dyn": 7}
 REPLY_LAYOUT_STORAGES = (1, 2, 4, 5, 6)
 ACTIVATION = {"silu_bf16_product": 1, "silu_post_clamp_fp32_product": 2, "swigluoai": 3, "situ": 4,
-              "silu_fp32_once": 6}
+              "silu_fp32_once": 6, "clamped_relu2": 7}
 PROJECTION = {"bf16": 1}
 ROLE_COMPUTE = {"spark": (12, 1), "coordinator": (12, 0)}
 # Spark ranks take the FP8 K32 wire rows of the expert protocol; coordinator
@@ -120,6 +123,10 @@ def segmented_forms(g, wire: bool, fused: bool) -> tuple[str, ...]:
     streams and for calibrated NVFP4 W4A4 over BF16 rows, whose arithmetic has
     no forms (the bridge answers every form with it). Fused gate/up only: the
     engine's segment scratch formula is the fused region list."""
+    if getattr(g, "kind", None) == "mxfp4a8" or (
+        g.weights == "mxfp4" and getattr(g, "activations", None) == "a8"
+    ):
+        return ("auto",) if wire else ()
     if g.weights in ("fp8", "mxfp4"):
         return FORMS if wire else ()
     if g.weights == "mxfp8":
@@ -463,9 +470,12 @@ static int32_t launch(void* context, uint32_t capacity, void* const* pointers, i
   if (!program || !pointers || rows < 1 || uint32_t(rows) > capacity) return cudaErrorInvalidValue;
   void* values[{POINTERS}];
   void* arguments[{POINTERS} + 3];
+  const uint32_t storage = (kInfo[0] >> 8) & 0xffu;
+  const uint32_t activation = (kInfo[0] >> 16) & 0xffu;
   for (uint32_t i = 0; i < {POINTERS}; ++i) {{
-    const bool unused_scale = ((kInfo[0] >> 8) & 0xffu) == 5u && (i == 4u || i == 6u || i == 8u);
-    if (!pointers[i] && !unused_scale) return cudaErrorInvalidValue;
+    const bool unused_scale = storage == 5u && (i == 4u || i == 6u || i == 8u);
+    const bool unused_gate = (activation == 5u || activation == 7u) && (i == 3u || i == 4u);
+    if (!pointers[i] && !unused_scale && !unused_gate) return cudaErrorInvalidValue;
     values[i] = pointers[i];
     arguments[i] = &values[i];
   }}
@@ -575,13 +585,16 @@ def activation_params(activation, weights, alpha, beta, limit) -> tuple[float, f
     # SiTU is the Inkling contract: MXFP8 W8A8 always, NVFP4 only as its dynamic-amax W4A4.
     if (activation == "situ" and weights not in ("mxfp8", "nvfp4")) or (weights == "mxfp8" and activation != "situ"):
         raise ValueError("SiTU is the Inkling expert activation: MXFP8 W8A8 or dynamic-amax NVFP4 W4A4")
+    if activation == "clamped_relu2":
+        if weights != "mxfp4" or not math.isfinite(limit) or limit <= 0:
+            raise ValueError("clamped_relu2 requires MXFP4 weights and a positive finite clamp scale")
     if activation == "swigluoai":
         if (weights != "nvfp4" or alpha is None or beta is None
                 or not math.isfinite(alpha) or alpha <= 0 or not math.isfinite(beta) or limit <= 0):
             raise ValueError("SwiGLU-OAI requires native NVFP4, positive finite alpha/limit and finite beta")
         return float(alpha), float(beta)
     if alpha not in (None, 1.0) or beta not in (None, 0.0):
-        raise ValueError("SiLU and SiTU require neutral alpha=1 and beta=0")
+        raise ValueError("SiLU, SiTU and clamped_relu2 require neutral alpha=1 and beta=0")
     return 1.0, 0.0
 
 
@@ -604,7 +617,11 @@ def info_words(g, capacities: list[int], wire: bool, nvfp4_input: bool = False) 
     if g.activation == "silu_fp32_once" and (g.kind != "fp8" or limit != 0):
         raise ValueError("FP32-once ABI7 requires native FP8 storage and raw +0.0 limit")
     if g.kind == "mxfp4" and g.activation != "silu_bf16_product":
-        raise ValueError("MXFP4 supports only the pre-SiLU activation contract")
+        raise ValueError("MXFP4 A16 supports only the pre-SiLU activation contract")
+    if g.kind == "mxfp4a8" and g.activation != "clamped_relu2":
+        raise ValueError("MXFP4 W4A8 supports only the clamped_relu2 activation contract")
+    if g.activation == "clamped_relu2" and g.kind != "mxfp4a8":
+        raise ValueError("clamped_relu2 requires MXFP4 W4A8 (kind='mxfp4a8')")
     if wire and g.weights in ("nvfp4", "bf16"):
         raise ValueError("NVFP4/BF16 packages require BF16 input")
     if not capacities or any(c <= 0 or c > 0x7fffffff for c in capacities) or capacities != sorted(set(capacities)):
@@ -698,13 +715,16 @@ def build(args: argparse.Namespace) -> None:
     unit = 16 if base.weights == "nvfp4" else 32 if base.weights == "mxfp4" else 128
     if getattr(args, "all_spark_counts", False) and (args.role != "spark" or args.layouts):
         raise SystemExit("--all-spark-counts requires Spark role without --layouts")
-    from spark_packages import geometry_worlds
-    worlds = (range(1, 9) if getattr(args, "all_spark_counts", False)
-              else geometry_worlds(args.geometry)) if args.role == "spark" else ()
-    layouts = (args.layouts.split(",") if args.layouts else
-               [f"tp{world}" for world in worlds if exact_widths(base.intermediate, world, unit)]
-               if args.role == "spark" else list(ROLE_LAYOUTS[args.role]))
+    if args.layouts:
+        layouts = args.layouts.split(",")
+    elif args.role == "spark":
+        from spark_packages import geometry_worlds
+        worlds = range(1, 9) if getattr(args, "all_spark_counts", False) else geometry_worlds(args.geometry)
+        layouts = [f"tp{world}" for world in worlds if exact_widths(base.intermediate, world, unit)]
+    else:
+        layouts = list(ROLE_LAYOUTS[args.role])
     if args.role == "spark" and base.weights == "nvfp4":
+        from spark_packages import geometry_worlds
         allowed = geometry_worlds(args.geometry)
         if any(int(layout.partition("-w")[0][2:]) not in allowed for layout in layouts):
             raise SystemExit(f"NVFP4 is deprecated; worlds {allowed}")
@@ -880,8 +900,12 @@ def verify(package: Path, *, revision: str | None = None, role: str | None = Non
             raise ValueError(f"{package}/{name}: missing explicit activation parameters")
         activation_params(info["activation"], info.get("weights"), info["swiglu_alpha"],
                           info["swiglu_beta"], info["swiglu_limit"])
-        if info.get("weights") == "mxfp4" and info["activation"] != "silu_bf16_product":
-            raise ValueError(f"{package}/{name}: MXFP4 supports only the pre-SiLU activation contract")
+        if info.get("weights") == "mxfp4" and info["activation"] not in ("silu_bf16_product", "clamped_relu2"):
+            raise ValueError(f"{package}/{name}: MXFP4 supports only silu_bf16_product or clamped_relu2")
+        if info["activation"] == "clamped_relu2" and info.get("weights") != "mxfp4":
+            raise ValueError(f"{package}/{name}: clamped_relu2 requires MXFP4 weights")
+        if info.get("weights") == "mxfp4" and info.get("input") not in ("wire", "bf16"):
+            raise ValueError(f"{package}/{name}: MXFP4 requires wire or bf16 input")
         if info.get("weights") == "mxfp8" and info.get("input") != "wire":
             raise ValueError(f"{package}/{name}: MXFP8 W8A8 requires FP8 K32 wire input")
         if info.get("weights") == "bf16" and info.get("input") != "bf16":
@@ -900,6 +924,10 @@ def verify(package: Path, *, revision: str | None = None, role: str | None = Non
                 raise ValueError(f"{package}/{name}: MXFP8 segments are one W8A8 stream program")
             if any(stem.endswith("_segments_core") for stem in info.get("reply_producers", [])):
                 raise ValueError(f"{package}/{name}: MXFP8 segments have no compressed-reply producer")
+        if info["activation"] == "clamped_relu2" and segments:
+            act = (info["slice"] + info["slice"] // 32 + 15) // 16 * 16
+            if [(s["form"], s["act_row_bytes"]) for s in segments] != [("auto", act)]:
+                raise ValueError(f"{package}/{name}: MXFP4 clamped_relu2 segments are one W4A8 stream program")
         if min_capacity is not None and not any(c["capacity"] >= min_capacity for c in info["capacities"]):
             raise ValueError(f"{package}/{name}: no capacity for {min_capacity} rows")
     files = {str(p.relative_to(package)) for p in package.rglob("*") if p.is_file()} - {"manifest.json"}
@@ -923,7 +951,8 @@ def main() -> None:
     create.add_argument("--geometry", choices=("mimo", "mimop", "mimof", "glm", "glmf", "qwen4", "glm_nvfp4", "glmf_nvfp4",
                                                "qwen4_nvfp4", "glm_nvfp4a4", "glmf_nvfp4a4", "qwen4_nvfp4a4",
                                                "glmfdense_nvfp4", "glmfdense_nvfp4a4", "step5", "step5_bf16", "step5_nvfp4", "minimax_nvfp4a4",
-                                               "inkling2_mxfp8", "inkling2_nvfp4", "inkling2_mini_mxfp8", "inkling2_mini_nvfp4"),
+                                               "inkling2_mxfp8", "inkling2_nvfp4", "inkling2_mini_mxfp8", "inkling2_mini_nvfp4",
+                                               "nemochonk_nano", "nemochonk_flash"),
                         required=True)
     create.add_argument("--layouts", help="comma list (default: tp4,tp2,tp6 where they split for spark, "
                         "tp1 for coordinator)")

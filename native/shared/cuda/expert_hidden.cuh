@@ -9,6 +9,7 @@
 #define CUTEAFD_HIDDEN_CASE(value, ...) \
   case value: { constexpr uint64_t kHidden = value; (void)kHidden; __VA_ARGS__; } break;
 #define CUTEAFD_WITH_HIDDEN(hidden, ...) do { switch (hidden) { \
+  CUTEAFD_HIDDEN_CASE(768, __VA_ARGS__) \
   CUTEAFD_HIDDEN_CASE(1536, __VA_ARGS__) \
   CUTEAFD_HIDDEN_CASE(2048, __VA_ARGS__) \
   CUTEAFD_HIDDEN_CASE(2304, __VA_ARGS__) \

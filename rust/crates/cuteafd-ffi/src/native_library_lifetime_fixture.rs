@@ -168,6 +168,18 @@ impl Fixture {
         Ok((capacity, rows))
     }
 
+    /// The 11 raw pointer addresses passed to the most recent FP8 MoE launch.
+    pub fn last_fp8_launch_pointers(&self, library: &NativeLibrary) -> Result<[usize; 11]> {
+        let mut pointers = [0usize; 11];
+        // SAFETY: this CPU-only fixture export writes exactly 11 usize addresses synchronously.
+        unsafe {
+            let read: Symbol<unsafe extern "C" fn(*mut usize)> =
+                library.lib.get(b"fixture_last_fp8_launch_pointers")?;
+            read(pointers.as_mut_ptr());
+        }
+        Ok(pointers)
+    }
+
     pub fn load(&self) -> Result<NativeLibrary> {
         // SAFETY: this test just compiled the fixture with the native ABI.
         let library = unsafe { NativeLibrary::load(&self.module)? };

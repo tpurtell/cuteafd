@@ -139,6 +139,9 @@ pub struct WaveStaging<'a> {
     /// Per-slot device slices, `unit_rows * row_bytes` apart.
     plane: CuteafdDeviceBuffer,
     row_bytes: usize,
+    /// Minimum row-stride alignment (`16` for existing families, `8` for
+    /// 8-byte-aligned `ClampedRelu2` MXFP4 W4A8 wire rows such as Nano `792 B`).
+    row_align: usize,
     unit_rows: usize,
     /// Rows of the widest merged wave (the address/route table extent).
     rows: usize,
@@ -267,17 +270,30 @@ impl<'a> WaveStaging<'a> {
     /// `plane` holds every buffered unit's slice of `row_bytes`-wide rows.
     pub fn new(library: &'a NativeLibrary, extent: cuteafd_core::OwnerExtent, plane: CuteafdDeviceBuffer,
         row_bytes: usize, minimum_rows: usize) -> Result<Option<Self>> {
-        Self::with_max_units(library, extent, plane, row_bytes, minimum_rows, MAX_MERGED_UNITS)
+        Self::with_max_units_aligned(library, extent, plane, row_bytes, minimum_rows, MAX_MERGED_UNITS, 16)
+    }
+
+    pub fn new_aligned(library: &'a NativeLibrary, extent: cuteafd_core::OwnerExtent, plane: CuteafdDeviceBuffer,
+        row_bytes: usize, minimum_rows: usize, row_align: usize) -> Result<Option<Self>> {
+        Self::with_max_units_aligned(library, extent, plane, row_bytes, minimum_rows, MAX_MERGED_UNITS, row_align)
     }
 
     pub fn with_max_units(library: &'a NativeLibrary, extent: cuteafd_core::OwnerExtent,
         plane: CuteafdDeviceBuffer, row_bytes: usize, minimum_rows: usize, max_units: u32) -> Result<Option<Self>> {
+        Self::with_max_units_aligned(library, extent, plane, row_bytes, minimum_rows, max_units, 16)
+    }
+
+    pub fn with_max_units_aligned(library: &'a NativeLibrary, extent: cuteafd_core::OwnerExtent,
+        plane: CuteafdDeviceBuffer, row_bytes: usize, minimum_rows: usize, max_units: u32,
+        row_align: usize) -> Result<Option<Self>> {
+        ensure!(matches!(row_align, 8 | 16), "staged row alignment must be 8 or 16 bytes");
         let topk = cuteafd_core::expert_geometry().topk as usize;
         let layout = cuteafd_core::spark_executions::wave_staging_layout(extent, row_bytes.try_into()?,
             topk.try_into()?, max_units).context("invalid wave staging layout")?;
         if layout.rows == 0 { return Ok(None); }
         let (rows, unit_rows) = (layout.rows as usize, extent.staging_rows as usize);
-        ensure!(row_bytes > 0 && row_bytes % 16 == 0, "staged rows must be a nonzero multiple of 16 bytes");
+        ensure!(row_bytes > 0 && row_bytes % row_align == 0,
+            "staged rows must be a nonzero multiple of {row_align} bytes");
         ensure!(usize::try_from(layout.plane_bytes).is_ok_and(|bytes| bytes <= plane.bytes),
             "staged input plane is smaller than every buffered unit");
         let device = device::Device { library, id: library.cuda_get_device()? };
@@ -290,7 +306,7 @@ impl<'a> WaveStaging<'a> {
             library,
             copy_stream: Rc::new(LoadStream { library, raw: library.cuda_stream_create()? }),
             copied: (0..units).map(|_| device::Event::new(device)).collect::<Result<_>>()?,
-            plane, row_bytes, unit_rows, rows, merge_rows: rows, decoded: None,
+            plane, row_bytes, row_align, unit_rows, rows, merge_rows: rows, decoded: None,
             minimum_rows: minimum_rows.max(1), max_units: max_units as usize, topk,
             row_addressed_partials: false, descriptors,
             device: [table(rows * 8)?, table(rows * topk * 4)?, table(rows * topk * 4)?, table(rows * 8)?],
@@ -359,12 +375,12 @@ impl<'a> WaveStaging<'a> {
     }
 
     /// The request's ingress row stride when it can stage here: its rows fit
-    /// one unit slice at a 16-byte-aligned stride. The backend has already
-    /// matched its dtype to a row-addressed program.
+    /// one unit slice at an aligned stride (`self.row_align`). The backend has
+    /// already matched its dtype to a row-addressed program.
     fn stride(&self, request: &BackboneRequest<'_>) -> Option<usize> {
         let rows = request.rows() as usize;
         let stride = request.input_dtype().row_bytes(cuteafd_core::expert_geometry().hidden as usize).ok()?;
-        (rows > 0 && rows <= self.unit_rows && stride <= self.row_bytes && stride % 16 == 0
+        (rows > 0 && rows <= self.unit_rows && stride <= self.row_bytes && stride % self.row_align == 0
             && request.hidden().len() >= rows * stride).then_some(stride)
     }
 

@@ -20,8 +20,12 @@ extern "C" {
 //                          2=post-SiLU clamp + FP32 product/final BF16 rounding,
 //                          3=SwiGLU-OAI FP32 gate*sigmoid(alpha*gate)*(up+beta),
 //                          4=SiTU (storage 6 and 7 only; route weight before FC2),
-//                          5=ReLU squared, 6=unclamped FP32-once SiLU/product
-//                          (storage 1 only, raw limit word must be +0.0)
+//                          5=ReLU squared (ungated, null-safe w1/s1),
+//                          6=unclamped FP32-once SiLU/product
+//                          (storage 1 only, raw limit word must be +0.0),
+//                          7=ungated tanh-clamped ReLU squared (storage 2 MXFP4 W4A8 only,
+//                          positive finite clamp scale in word[8], neutral alpha=1/beta=0,
+//                          null-safe w1/s1)
 //   bits 24..31: projection 1=BF16 gate/up and down outputs
 // Both activations clamp up to [-limit, limit]; limit zero disables clamping.
 // [1] hidden, [2] slice, [3] experts, [4] top-k,
@@ -48,7 +52,9 @@ int32_t cuteafd_fp8moe_create(void** context);
 // [rows, k], w1 e4m3 [E, I, H], s1 f32 [E, I/128, H/128], w3, s3 (same),
 // w2 e4m3 [E, H, I], s2 f32 [E, H/128, I/128], out bf16 [rows, H], scratch.
 // Native BF16: w1/w3 [E,I,H] and w2 [E,H,I] are contiguous BF16 matrices;
-// s1/s3/s2 are unused (may be null), with zero scale storage. BF16/NVFP4
+// s1/s3/s2 are unused (may be null), with zero scale storage. Ungated
+// activations (5=ReLU squared, 7=clamped ReLU squared) omit gate weights and
+// scales (w1/s1 may be null) and pass [NULL, NULL, w3, s3, w2, s2]. BF16/NVFP4
 // require BF16 input. Validate the static contract before device allocation.
 int32_t cuteafd_fp8moe_launch(void* context, uint32_t capacity, void* const* pointers, int32_t rows,
                               void* stream);

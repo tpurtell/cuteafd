@@ -467,6 +467,18 @@ pub fn fp8_routed_activations(checkpoint: &super::Checkpoint) -> anyhow::Result<
             let layers = text["num_hidden_layers"].as_u64().context("Ergo lacks num_hidden_layers")? as usize;
             Ok(vec![FfnActivation::Relu2; layers])
         }
+        _ if text.get("ffn_type").and_then(Value::as_str) == Some("squared_relu")
+            && text.get("squared_relu_tanh_clamp_scale").is_some()
+            && text.get("moe").and_then(Value::as_object).is_some() =>
+        {
+            let layers = text.get("n_layers").and_then(Value::as_u64)
+                .context("consolidated squared_relu MoE config lacks n_layers")? as usize;
+            let mtp = text.pointer("/mtp/n_layers").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = text["squared_relu_tanh_clamp_scale"].as_f64()
+                .context("invalid squared_relu_tanh_clamp_scale")? as f32;
+            let activation = FfnActivation::ClampedRelu2 { limit }.validate().map_err(anyhow::Error::msg)?;
+            Ok(vec![activation; layers.checked_add(mtp).context("layer count overflow")?])
+        }
         _ => Ok(Vec::new()),
     }
 }

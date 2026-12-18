@@ -366,6 +366,7 @@ static uint64_t fp8_scratch[8];
 static int fp8_segments, fp8_segment_replies = 1;
 static uint32_t last_fp8_launch_capacity;
 static int32_t last_fp8_launch_rows;
+static uintptr_t last_fp8_launch_pointers[11];
 void fixture_configure_fp8_segments(void) { fp8_segments = 1; }
 /* MXFP8 packages: row-addressed programs without a segmented reply producer. */
 void fixture_configure_fp8_segment_replies(int enabled) { fp8_segment_replies = enabled; }
@@ -376,6 +377,9 @@ void fixture_configure_fp8(const uint32_t *words, const uint64_t *scratch) {
 void fixture_last_fp8_launch(uint32_t *capacity, int32_t *rows) {
     if (capacity) *capacity = last_fp8_launch_capacity;
     if (rows) *rows = last_fp8_launch_rows;
+}
+void fixture_last_fp8_launch_pointers(uintptr_t *pointers) {
+    if (pointers) memcpy(pointers, last_fp8_launch_pointers, sizeof(last_fp8_launch_pointers));
 }
 int cuteafd_fp8moe_info(uint32_t *words, uint32_t count) {
     if (count != 20) return 1;
@@ -392,6 +396,7 @@ int cuteafd_fp8moe_launch(void *ctx, uint32_t capacity, void **ptrs, int rows, v
     (void)ctx;
     last_fp8_launch_capacity = capacity;
     last_fp8_launch_rows = (int32_t)rows;
+    for (size_t i = 0; i < 11; ++i) last_fp8_launch_pointers[i] = ptrs ? (uintptr_t)ptrs[i] : 0;
     if (queued_experts) return queue_expert(ptrs, rows, stream);
     return 1; /* Ordinary lifetime tests never launch expert math. */
 }
@@ -415,6 +420,9 @@ int cuteafd_fp8moe_segment_scratch_bytes(uint32_t rows, uint64_t *bytes) {
 }
 int cuteafd_fp8moe_launch_segments(void *ctx, void **ptrs, int rows, void *stream) {
     (void)ctx;
+    last_fp8_launch_capacity = 8192;
+    last_fp8_launch_rows = (int32_t)rows;
+    for (size_t i = 0; i < 11; ++i) last_fp8_launch_pointers[i] = ptrs ? (uintptr_t)ptrs[i] : 0;
     return queued_experts && fp8_segments ? queue_segment_expert(ptrs, rows, stream) : 1;
 }
 void cuteafd_fp8moe_destroy(void *ctx) { free(ctx); }

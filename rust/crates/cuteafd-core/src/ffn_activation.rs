@@ -18,6 +18,10 @@ pub enum FfnActivation {
     Situ { beta: f32, linear_beta: Option<f32> },
     /// Ergo: ungated two-projection squared ReLU (`bf16(max(bf16(up), 0)^2)`).
     Relu2,
+    /// NemoChonk (Mistral Large 5): ungated two-projection tanh-clamped squared
+    /// ReLU (`max(bf16(limit * tanh(bf16(up) / limit)), 0)^2`, `limit = 16.0`),
+    /// producing the FP32 square directly before downstream MXFP8 quantization.
+    ClampedRelu2 { limit: f32 },
     /// Unclamped FP32 SiLU/product, rounded once at the BF16 activation store.
     /// This is a distinct arithmetic contract from the plain BF16 intermediate.
     SiluFp32Once,
@@ -25,7 +29,7 @@ pub enum FfnActivation {
 
 impl FfnActivation {
     pub const fn is_gated(self) -> bool {
-        !matches!(self, Self::Relu2)
+        !matches!(self, Self::Relu2 | Self::ClampedRelu2 { .. })
     }
 
     pub fn validate(self) -> Result<Self, &'static str> {
@@ -39,6 +43,8 @@ impl FfnActivation {
                 Err("SwiGLU-OAI requires finite beta and positive finite alpha/limit"),
             Self::Situ { beta, linear_beta } if bad(beta) || linear_beta.is_some_and(bad) =>
                 Err("Situ beta values must be finite and positive"),
+            Self::ClampedRelu2 { limit } if bad(limit) =>
+                Err("ClampedRelu2 limit must be finite and positive"),
             _ => Ok(self),
         }
     }
@@ -65,7 +71,7 @@ impl FfnActivation {
                 let up = linear_beta.map_or(up, |b| b * (up / b).tanh());
                 bf16(gate * up)
             }
-            Self::Relu2 => self.evaluate_ungated(up),
+            Self::Relu2 | Self::ClampedRelu2 { .. } => self.evaluate_ungated(up),
         }
     }
 
@@ -75,6 +81,12 @@ impl FfnActivation {
             Self::Relu2 => {
                 let r = bf16(up).max(0.0);
                 bf16(r * r)
+            }
+            Self::ClampedRelu2 { limit } => {
+                let x = bf16(up);
+                let clamped = bf16(limit * (x / limit).tanh());
+                let r = if clamped.is_nan() { clamped } else { clamped.max(0.0) };
+                r * r
             }
             _ => self.evaluate(up, up),
         }
@@ -209,5 +221,28 @@ mod tests {
         }
         assert_eq!(act.evaluate_ungated(-3.0), 0.0);
         assert_eq!(act.evaluate_ungated(3.0), 9.0);
+    }
+
+    #[test]
+    fn clamped_relu2_is_ungated_validates_limit_and_matches_formula() {
+        let act = FfnActivation::ClampedRelu2 { limit: 16.0 };
+        assert!(!act.is_gated());
+        assert_eq!(act.validate(), Ok(act));
+        for bad in [0.0, -16.0, f32::NAN, f32::INFINITY] {
+            assert!(FfnActivation::ClampedRelu2 { limit: bad }.validate().is_err());
+        }
+        for up in [-100.0f32, -3.5, -0.001, 0.0, 0.25, 1.5, 8.0, 16.0, 64.0, 1000.0] {
+            let x = bf16(up);
+            let clamped = bf16(16.0 * (x / 16.0).tanh());
+            let r = clamped.max(0.0);
+            let expected = r * r;
+            assert_eq!(act.evaluate_ungated(up).to_bits(), expected.to_bits(), "up={up}");
+            assert_eq!(act.evaluate(-99.0, up).to_bits(), expected.to_bits(), "up={up}");
+        }
+        assert_eq!(act.evaluate_ungated(-10.0), 0.0);
+        assert_eq!(act.evaluate_ungated(1000.0), 256.0);
+        assert!(act.evaluate_ungated(f32::NAN).is_nan());
+        let encoded = serde_json::to_string(&act).unwrap();
+        assert_eq!(serde_json::from_str::<FfnActivation>(&encoded).unwrap(), act);
     }
 }

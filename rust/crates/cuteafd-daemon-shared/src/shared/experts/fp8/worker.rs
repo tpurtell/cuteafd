@@ -122,11 +122,12 @@ impl<'a> Fp8Worker<'a> {
         }
         let info = self.experts.module.info();
         let row = input_row_bytes(info);
+        let row_align = info.input_row_align();
         let offset = if self.experts.bf16_module.is_some() { self.capacity * info.hidden * 2 } else { 0 };
         let staged = extent.staged_rows().context("segmented owner has no staged rows")? as usize;
         let plane = device_part(self.inputs[0].buffer, offset, staged * row)?;
         let minimum = self.experts.module.segment_recipe().map_or(1, |recipe| recipe.minimum_rows as usize);
-        self.waves = WaveStaging::new(self.library, extent, plane, row, minimum)?;
+        self.waves = WaveStaging::new_aligned(self.library, extent, plane, row, minimum, row_align)?;
         self.timing_units = std::collections::VecDeque::with_capacity(extent.buffered_units as usize);
         Ok(())
     }
@@ -1135,6 +1136,189 @@ mod tests {
         }
 
         drop(worker);
+        Ok(())
+    }
+
+    #[test]
+    fn nemochonk_nano_clamped_relu2_spark_worker_stages_792b_wire_and_dispatches_null_gate() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_TEST_NEMOCHONK_NANO_FP8_WORKER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test_name = format!(
+                "{}::nemochonk_nano_clamped_relu2_spark_worker_stages_792b_wire_and_dispatches_null_gate",
+                module_path!().split_once("::").expect("crate-qualified module path").1
+            );
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "NemoChonk Nano FP8 worker child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        use crate::shared::memory::HostAllocation;
+        use cuteafd_ffi::{fp8_moe::{Fp8MoeActivation, Fp8MoeModule, FP8_MOE_ABI}, native_library_lifetime_fixture::Fixture};
+        use cuteafd_transport::{
+            expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16,
+            ExpertProtocolV2Request, ExpertProtocolV2RequestView, ExpertProtocolV2RouteEntry,
+            ExpertProtocolV2RowDescriptor, ExpertV2SourceKind, ProtocolV2RequestDevicePayload,
+        };
+        cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::NEMOCHONK_NANO)
+            .map_err(|prev| anyhow::anyhow!("NemoChonk Nano worker test requires clean geometry, found {prev:?}"))?;
+        let _ledger = FIXTURE_LEDGER.lock().unwrap_or_else(|error| error.into_inner());
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.quiet_events(&library, true)?;
+        library.cuda_set_device(7)?;
+        fixture.configure_memory(&library, 7, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.queued_experts(&library)?;
+        std::fs::hard_link(
+            fixture.directory().join("liblifetime_fixture.so"),
+            fixture.directory().join("libcuteafd_fp8moe.so"),
+        )?;
+
+        let geometry = cuteafd_core::expert_geometry();
+        let hidden = geometry.hidden as usize;
+        let topk = geometry.topk as usize;
+        assert_eq!(hidden, 768);
+        assert_eq!(hidden + hidden / 32, 792);
+
+        let words = [
+            u32::from(FP8_MOE_ABI) | (2 << 8) | (7 << 16) | (1 << 24),
+            geometry.hidden, 2048, geometry.experts, geometry.topk, geometry.intermediate,
+            2, 7, 16.0f32.to_bits(), 3, 1, 128, 4096, 0, 0, 0, 0, 0,
+            1.0f32.to_bits(), 0,
+        ];
+        fixture.configure_fp8(&library, &words, &[4096, 16384, 65536, 0, 0, 0, 0, 0])?;
+        fixture.configure_fp8_segments(&library)?;
+        // SAFETY: CPU-only fixture ABI configured immediately above.
+        let module = unsafe { Fp8MoeModule::load(fixture.directory())? };
+        assert_eq!(module.info().activation, Fp8MoeActivation::ClampedRelu2);
+        assert_eq!(module.info().input_row_bytes(), 792);
+        assert_eq!(module.info().input_row_align(), 8);
+
+        let planes = [
+            DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?,
+            DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?,
+            DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?,
+            DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?,
+        ];
+        let layer = super::super::Fp8Layer::from_test_up_down(5, 2048, planes);
+        let expected_weight_ptrs = layer.pointers();
+        assert!(expected_weight_ptrs[0].is_null() && expected_weight_ptrs[1].is_null());
+        assert!(!expected_weight_ptrs[2].is_null() && !expected_weight_ptrs[5].is_null());
+
+        let weights = Rc::new(Fp8Weights {
+            layers: vec![layer],
+            module,
+            bf16_module: None,
+            tp: 2,
+            rank: 0,
+            weight_read_bytes: 256,
+            explicit_capacity: None,
+        });
+        let extent = cuteafd_core::OwnerExtent {
+            owner: cuteafd_core::ExecutionOwner::Prefill,
+            capacity: 4096,
+            compiled: 4096,
+            staging_rows: 769,
+            buffered_units: 3,
+        };
+        let scratch = Rc::new(DeviceAllocation::new(
+            &library,
+            weights.owner_scratch_bytes(extent)?,
+            crate::shared::memory::TEST,
+        )?);
+        let mut worker = Fp8Worker::with_extent(&library, weights, 4096, Some(scratch), Some(extent))?;
+        worker.prepare_waves(extent)?;
+        worker.defer(3, 769, cuteafd_core::ExecutionOwner::Prefill)?;
+        assert!(worker.waves.is_some(), "792B align-8 Fp8K32 wire rows must initialize WaveStaging");
+
+        let mut exchange = HostExpertExchange::new(4096)?;
+        let prefix = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
+        let make_unit = |req_id: u64, rows: u32, fill: u8| -> Result<(HostAllocation<'_>, HostAllocation<'_>)> {
+            let mut owned = ExpertProtocolV2Request::new(
+                req_id, 17, 5, geometry.hidden, ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+                (0..rows).map(|row| ExpertProtocolV2RowDescriptor {
+                    row_id: row as u64, source_kind: ExpertV2SourceKind::Prefill,
+                    source_request_id: req_id, token_position: row as u64,
+                    route_offset: row * geometry.topk, route_count: geometry.topk,
+                }).collect(),
+                (0..rows as usize * topk).map(|route| ExpertProtocolV2RouteEntry {
+                    row_index: (route / topk) as u32, expert_id: (route % geometry.experts as usize) as u32,
+                    gate_weight: 1.0,
+                }).collect(),
+                vec![fill; rows as usize * 792],
+            )?;
+            owned.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+            let encoded = owned.encode()?;
+            let mut frame = HostAllocation::new(&library, encoded.len(), crate::shared::memory::TEST)?;
+            frame.bytes_mut().copy_from_slice(&encoded);
+            let reply = HostAllocation::new(&library, prefix + rows as usize * hidden * 2 + 32, crate::shared::memory::TEST)?;
+            Ok((frame, reply))
+        };
+
+        // 1) Direct singleton decode launch (2 rows < 769): executes via cuteafd_fp8moe_launch.
+        let (f_decode, r_decode) = make_unit(101, 2, 5)?;
+        {
+            let view = ExpertProtocolV2RequestView::parse(f_decode.bytes())?;
+            let request = BackboneRequest::parse(f_decode.bytes(), 4096)?;
+            let alias = library.cuda_host_buffer_device_alias(f_decode.buffer)?;
+            let mapped = ProtocolV2RequestDevicePayload {
+                hidden_payload: CuteafdDeviceBuffer {
+                    ptr: view.hidden_payload().as_ptr().cast_mut().cast(),
+                    bytes: view.hidden_payload().len(), ..alias
+                },
+                execution_lane: 0,
+                response_slot: Some(library.cuda_host_buffer_device_alias(r_decode.buffer)?),
+            };
+            // SAFETY: frame & reply stay alive through synchronize below.
+            unsafe { worker.execute_mapped_payload(&request, worker.executor_id, &mut exchange, mapped)?; }
+            worker.synchronize()?;
+            while !worker.pending.is_empty() { worker.complete()?; }
+            let ptrs = fixture.last_fp8_launch_pointers(&library)?;
+            assert_eq!((ptrs[3], ptrs[4]), (0, 0), "direct ClampedRelu2 Spark launch must pass NULL w1/s1");
+            assert_eq!(ptrs[5..9], [
+                expected_weight_ptrs[2] as usize, expected_weight_ptrs[3] as usize,
+                expected_weight_ptrs[4] as usize, expected_weight_ptrs[5] as usize,
+            ]);
+        }
+
+        // 2) Staged merged wave (2 x 769 rows @ 792 B/row): executes via cuteafd_fp8moe_launch_segments.
+        let (f0, r0) = make_unit(201, 769, 9)?;
+        let (f1, r1) = make_unit(202, 769, 11)?;
+        for (f, r) in [(&f0, &r0), (&f1, &r1)] {
+            let view = ExpertProtocolV2RequestView::parse(f.bytes())?;
+            let request = BackboneRequest::parse(f.bytes(), 4096)?;
+            let alias = library.cuda_host_buffer_device_alias(f.buffer)?;
+            let mapped = ProtocolV2RequestDevicePayload {
+                hidden_payload: CuteafdDeviceBuffer {
+                    ptr: view.hidden_payload().as_ptr().cast_mut().cast(),
+                    bytes: view.hidden_payload().len(), ..alias
+                },
+                execution_lane: 0,
+                response_slot: Some(library.cuda_host_buffer_device_alias(r.buffer)?),
+            };
+            // SAFETY: frames & replies stay alive through synchronize below.
+            unsafe { worker.execute_mapped_payload(&request, worker.executor_id, &mut exchange, mapped)?; }
+        }
+        worker.flush_staged()?;
+        worker.synchronize()?;
+        while !worker.pending.is_empty() { worker.complete()?; }
+        assert_eq!(worker.merged_waves(), 1, "two 792B Fp8K32 prefill units must merge into one wave");
+        let seg_ptrs = fixture.last_fp8_launch_pointers(&library)?;
+        assert_eq!((seg_ptrs[3], seg_ptrs[4]), (0, 0), "segmented ClampedRelu2 Spark launch must pass NULL w1/s1");
+        assert_eq!(seg_ptrs[5..9], [
+            expected_weight_ptrs[2] as usize, expected_weight_ptrs[3] as usize,
+            expected_weight_ptrs[4] as usize, expected_weight_ptrs[5] as usize,
+        ]);
+        drop((f_decode, r_decode, f0, r0, f1, r1, worker));
         Ok(())
     }
 

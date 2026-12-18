@@ -107,7 +107,7 @@ pub struct WaveStagingLayout {
 /// eligibility and byte extents exactly. Decode never stages.
 pub fn wave_staging_layout(extent: OwnerExtent, row_bytes: u32, topk: u32,
     max_units: u32) -> Option<WaveStagingLayout> {
-    if max_units == 0 || max_units > MAX_MERGED_UNITS || row_bytes == 0 || row_bytes % 16 != 0 {
+    if max_units == 0 || max_units > MAX_MERGED_UNITS || row_bytes == 0 || row_bytes % 8 != 0 {
         return None;
     }
     let rows = if max_units == 1 {
@@ -826,7 +826,7 @@ mod wave_staging_tests {
             for unit in [128, 2048, 2752, 4096] {
                 let extent = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: unit,
                     compiled: 4096, staging_rows: unit, buffered_units: units };
-                for (row, topk) in [(5280, 6), (8448, 8), (8192, 8), (2304, 8)] {
+                for (row, topk) in [(5280, 6), (8448, 8), (8192, 8), (2304, 8), (792, 10), (1584, 10)] {
                     let single = wave_staging_layout(extent, row, topk, 1).unwrap();
                     assert_eq!(single.rows, unit);
                     assert_eq!(single.plane_bytes, u64::from(unit) * u64::from(units) * u64::from(row));
