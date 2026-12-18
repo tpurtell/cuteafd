@@ -104,6 +104,7 @@ What each command does:
 | `verify --baseline SHA256FILE --planner CUTEAFD --plan-args '...'` | The same plus the real loader on every view (status `passed`). Required before serving, optional for publishing (see Publishing) | GPU |
 | `publish OUTPUT/NAME --repo ORG/NAME --baseline SHA256FILE --root RUN_ROOT/packages/NAME [--dry-run]` | Verified, resumable HTTP LFS upload with a receipt | network, no GPU |
 | `postpublish-inputs --root RUN_ROOT/packages/NAME` | The packet and the token-free Hub audit that `mc_postpublish.py stage` takes | network, no GPU |
+| `release --package NAME --repo ORG/NAME --card CARD [--discard OTHER] [--dry-run]` | Everything from the card to the SparkNest import and the removal of what the run owns, resumable (see Publishing). Runs `verify`, `publish` and `postpublish-inputs` itself | network, the host's GPU for the verify step |
 
 `probe`, `run` and `verify` take `--gpu-share S` (default 0.80; see GPU memory). Other `run` options: `--workers N` (expert slot workers; the default is the host class's: 1 on `gb10`, 4 on `rtx`; it does not change the output), `--witness` (records raw Hessian, route and boundary digests per layer, for determinism comparisons). `verify --exhaustive` compares every native byte with the source.
 
@@ -172,7 +173,8 @@ At the probe's 8,192 tokens all heads still fit one call, so its last row covers
 | `prefetch/` | The next layer's source bytes, staged on local disk |
 | `reply-ref/` | The reply reference of an MC run: each sealed routed layer's sums and, once the run is complete, the sidecar and its receipt |
 | `run.json` | The run result with its provenance (tool commit, codebook, recipe, `activations = "original"`) per package |
-| `packages/NAME/` | One package's receipts: `verification.json`, `publish/`, `publish-receipt.json`, `postpublish/` (the `--root` of `publish` and `postpublish-inputs`) |
+| `packages/NAME/` | One package's receipts: `verification.json`, `NAME.sha256`, `publish/`, `publish-receipt.json`, `postpublish/` (the `--root` of `publish` and `postpublish-inputs`), and `stage/` during a release |
+| `.release/` | The release's verify container: home, the fork's build directory and its loader libraries |
 
 **Disk.** Admission before the probe and layer 0 checks the output plus the edge, the largest scratch and the prefetch window against free space. For GLM-5.3-Flash the edge alone is 112 GiB (two 56 GiB BF16 boundaries) and the full run peaks near 390 GiB with the 177 GiB package on the same disk.
 
@@ -229,23 +231,51 @@ Compare the next-token loss at the last boundary instead, and the activations on
 
 ## Publishing
 
-Publishing needs a complete package verification (held-out bars, format and source-byte checks, golden decode, and the recorded inventory). The loader check (`verify --planner`) is optional for publishing and mandatory only before the package is served (TJ ask #204). That rule arrives with merges #332 (`mcq publish`) and #333 (`mc_postpublish`); until both land, `publish` still refuses any status but `passed` (`mcq/publish.py:129`) and `mc_postpublish.py verify` still requires planner readiness (`mc_postpublish.py:270-286`).
+One command takes a finished package to a public, verified, imported and pinned release and removes what the run owns.
+It needs the approved model card (brief template §4) and the coordinator's authorization for the repository and the
+removal; nothing else is done by hand.
 
-1. Write the model card as `README.md` in the package (brief template §4) and check that the source `LICENSE` is there. Do this before the baseline: the verification binds the inventory, and `publish` refuses any added, missing or changed file.
-2. `sha256sum` every file of the finished package once, into a baseline file outside the package (sorted relative names, as in the command block above). These are the LFS object ids; nothing rereads the weights for hashing afterwards.
-3. `verify --baseline FILE`, with `--planner` when the engine can load the package.
-4. Publish from the host with the gate venv (`huggingface-hub==1.33.0`), `HF_HUB_OFFLINE` unset, Xet off, the token at `~/.cache/huggingface/token`; details are in `mcq/publish.py`. First with `--dry-run`, then without; repeat the command to resume. Uploads are public: never pass `--private`.
+```bash
+peerswarm job run --name <slug>-release --peer <peer> --host maxq --sync -- \
+    peerswarm.state/caches/gate-venv/bin/python -m quantization.mcq release --recipe $S/full/recipe.toml \
+    --root $S/full --package NAME --repo wrldsuksgo2mars/REPO --card CARD.md [--discard OTHER ...] [--dry-run]
+```
 
-   ```bash
-   peerswarm.state/caches/gate-venv/bin/python -m quantization.mcq publish $S/full/output \
-       --repo wrldsuksgo2mars/NAME --baseline $S/full/NAME.sha256 --root $S/full/packages/NAME \
-       --upload-workers 16 --upload-batch-files 48 --dry-run
-   ```
-5. `postpublish-inputs --root RUN_ROOT`, then `mc_postpublish.py stage` (hard links only), `import` (`nest hf import --offline --no-copy`) and `verify` against the SparkNest hub.
-6. Place with a `nest plan`.
-7. Clean up only with authorization that covers these paths (the brief's, or the coordinator's for this run) and only with the complete proof: the stage, import and verify receipts, the packet and the audit, and a fresh `mc_postpublish.py check-dependencies` receipt for the roots. `cleanup --dry-run` first; `cleanup --apply` is the explicit authorization mode and refuses without those inputs. Nothing is deleted by hand, and nothing before the SparkNest verify has passed. Keep receipts, logs and `per-module-errors.csv`.
+Run `--dry-run` first: it prints each step's state, the upload plan and every path it would remove with its entries
+and bytes, and changes nothing. The job takes no lock: the verify step takes the host's GPU lock for itself alone.
+Run it on the host that holds the package and is a SparkNest node, with the gate venv (`huggingface-hub==1.33.0`),
+`HF_HUB_OFFLINE` unset and the token at `~/.cache/huggingface/token`. Each step checks its receipt and runs only
+when that fails, so the same command resumes after a crash at any point (`mcq/release.py`):
 
-Scratch cleanup takes an exclusive advisory lock on the package's parent directory through the final receipt. MCQ run, verify, publish and stage share this lock and refuse concurrent cleanup. Before cleanup, stop older tools and external writers that do not participate in this protocol. Keep the package and its parent at stable paths visible to every participant on the same filesystem.
+| Step | What it does | Done when |
+|---|---|---|
+| `card` | Writes the card as the package's `README.md`; checks its front matter and the source `LICENSE` | `README.md` is the card; another one is refused |
+| `baseline` | `sha256sum` of every package file, niced, one at a time, into `packages/NAME/NAME.sha256` (`--baseline` names another file). These are the LFS ids; nothing rereads the weights for hashing afterwards | The baseline names exactly the package's files |
+| `verify` | `verify --baseline` in the dev container under the host's GPU lock | A verification of exactly this package with every package check passed |
+| `publish` | Public HTTP LFS, Xet off, 16 workers, 48 files per verified commit; resumes without resending a committed file. A private repository is refused | A passed public receipt for this repository and baseline |
+| `inputs` | `postpublish-inputs`: the token-free Hub audit, packet and attributes | The packet names this receipt |
+| `stage` | Hard links into an HF cache under `packages/NAME/stage`, with `refs/main` and `refs/keep/cuteafd-<sha8>`; an interrupted stage is completed | A stage receipt for this packet and package |
+| `import` | `nest hf import --offline --no-copy`; a rerun waits on the job it started | An import receipt with no copied bytes |
+| `hub` | Every snapshot file's size and sha256 through the mount, every blob sealed on a host, the keep ref on the published commit | The SparkNest verification of this import |
+| cleanup | The removals below | The record says `released` |
+
+The loader check is not a step: publishing does not wait for it (TJ ask #204). `verify --planner` is still required
+before the package is served; a `passed` verification of the same inventory also satisfies the `verify` step.
+
+**Removal.** Only after every step's check holds and the SparkNest snapshot is hashed again in the same run, and only
+exact paths the run owns inside `peerswarm.state/work/scratch`: the package, the stage, the outputs of packages named
+with `--discard`, the run root once every package of the run is released or discarded, then the output directory
+if it is empty. Every path's checks pass before the first one goes (its inventory, no active job and no visible
+process referencing it), and again right before its own removal. Each is logged in the record, renamed to
+`.<name>.release-removing` beside itself and removed, so a crash finishes only that path. The package's
+`per-module-errors.csv` and `README.md`, the baseline, the card, and the run's receipts and logs (`run.json`,
+`probe.json`, `attempts.jsonl`, the journal's identity, frontier, progress and events, everything under `packages/`)
+are copied first into the record, `peerswarm.state/work/data/mcq-releases/NAME/`, which also holds `release.json`.
+A run whose other packages are neither released nor discarded keeps its run root, and the record says why.
+
+The release holds the exclusive advisory lock on the package's parent directory while it renames a package; MCQ run,
+verify, publish and stage share this lock and refuse to start meanwhile. Stop older tools and external writers that
+do not take it before a release removes anything.
 
 ## Output file layout (every quant)
 

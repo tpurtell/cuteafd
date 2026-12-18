@@ -38,7 +38,7 @@ Rules:
 | Loader | `Exl3Codebook` and its marker (`rust/crates/cuteafd-loader/src/formats/exl3_storage.rs`), the companion tensors and storage derivation (`plan/format.rs`), and the required-feature check (`plan/checkpoint/mc.rs`) |
 | Engine | The decode for routed experts and for the dense core, on SM120 and SM121, with its oracle tests |
 
-A codebook the base decode does not cover changes how weights are read, so its packages declare `required_features: ["exl3-codebook-<name>"]` (`writer.py` `required_features`) and an engine without the feature refuses them. Serving needs the engine side and a passed loader check. Publishing needs the complete package verification and not the loader check (TJ ask #204), once merges #332 and #333 land; see the operator page's Publishing section.
+A codebook the base decode does not cover changes how weights are read, so its packages declare `required_features: ["exl3-codebook-<name>"]` (`writer.py` `required_features`) and an engine without the feature refuses them. Serving needs the engine side and a passed loader check. Publishing needs the complete package verification and not the loader check (TJ ask #204); see the operator page's Publishing section.
 
 ## 3. The pilot
 
