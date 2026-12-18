@@ -984,7 +984,6 @@ def test_whole_documents_need_an_adapter_that_declares_them(tmp_path):
 def test_a_mix_records_both_codes_and_checks_each_width(widths, names):
     """The 3.5-bit code's own reference agrees bit for bit with the pinned fork's decoder; the engine does not know it yet."""
     import numpy as np
-    from quantization.mcq import cli
     codec = encode.ForkCodec("fitq")
     reference = verify.engine_reference(codec.codebook)
     record = cli._code_record(SimpleNamespace(core_widths=(6, 8), expert_bits=4), codec, SimpleNamespace(expert_bits=3.25, widths=widths))
