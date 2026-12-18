@@ -9,7 +9,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import cli, encode, fork
+from mcq import calibrate, cli, encode, fork, journal
 import mcq_glm5_flash_tiny as tiny
 
 
@@ -71,6 +71,35 @@ def weights(package):
 PAIR = [[3, 3.5], [3, 4]]
 
 
+def record_phases(monkeypatch):
+    """The phase and groups done of every progress write, and ("boundary", None) where a layer's next boundary is
+    written. The boundary is written at once, as on a device without room to write it beside the encodes."""
+    seen, progress, boundary = [], journal.Journal.progress, calibrate.Boundary
+
+    def recorded(self, **fields):
+        seen.append((fields.get("phase", self._progress["phase"]), fields.get("groups_done")))
+        return progress(self, **fields)
+
+    class Recorded(boundary):
+        def __init__(self, write, device, *, beside):
+            super().__init__(lambda: (seen.append(("boundary", None)), write())[1], device, beside=False)
+    monkeypatch.setattr(journal.Journal, "progress", recorded)
+    monkeypatch.setattr(calibrate, "Boundary", Recorded)
+    return seen
+
+
+def assert_groups_timed_apart(seen, layers):
+    """Each phase of groups starts at zero groups, so the watchdog times a group from its own start; the boundary
+    written in between is replay."""
+    at = [index for index, row in enumerate(seen) if row == ("boundary", None)]
+    assert len(at) == layers
+    for index in at:
+        assert seen[index - 1] == ("replay", None) and seen[index + 1] == ("experts", 0)
+    for index, (phase, done) in enumerate(seen):
+        if phase == "predict" and done == 1:
+            assert seen[index - 1] == ("predict", 0)
+
+
 def expert_bits(package):
     storage = json.loads((package / "quantize_config.k8.json").read_text())["tensor_storage"]
     return {name: entry["bits_per_weight"] for name, entry in storage.items() if ".mlp.experts." in name}
@@ -128,8 +157,10 @@ def test_each_of_two_mixes_is_what_its_own_run_writes(snapshot, tmp_path):
 
 
 @pytest.mark.parametrize("widths,name,higher", [((3, 4), "K3-4M3P25", 24), ((3, 3.5), "K3-3P5M3P25", 48)])
-def test_a_mixed_glm_flash_package(snapshot, tmp_path, widths, name, higher):
+def test_a_mixed_glm_flash_package(snapshot, tmp_path, monkeypatch, widths, name, higher):
+    seen = record_phases(monkeypatch)
     recipe, root, package = run(tmp_path, "whole", snapshot, widths)
+    assert_groups_timed_apart(seen, layers=2)
     assert package.name == f"glm5-flash-tiny-FITQp-{name}-MC"
     storage = json.loads((package / "quantize_config.k8.json").read_text())["tensor_storage"]
     bits = {name: entry["bits_per_weight"] for name, entry in storage.items() if ".mlp.experts." in name}

@@ -1102,6 +1102,7 @@ class CausalPass:
             targets = self.targets
             if mix is not None:
                 # The source experts' replay needs no encode: it goes with the first read, the next boundary after it.
+                journal.progress(phase="predict", groups_done=0)
                 fit(predict_reads, codecs=(), commit=lambda group, results: None, reducer=reducer, means=means,
                     beside=beside, progress=lambda done: journal.progress(phase="predict", groups_done=done))
                 combined, reducer = routed_sum(), None
@@ -1115,10 +1116,12 @@ class CausalPass:
                 evidence["predicted_errors"] = mix.predicted
                 evidence["hessians_kept"], evidence["hessians_rebuilt"] = mix.kept, mix.rebuilt
                 timing.mark("predict_ns")
-                journal.progress(phase="experts", groups_done=0)
+                if not self.beside_encode:      # written at once: the watchdog times it as replay, not as a group
+                    journal.progress(phase="replay")
                 boundary = Boundary(self._boundary(unit, module, context, combined, bank, evidence), self.device,
                                     beside=self.beside_encode)
                 del combined
+                journal.progress(phase="experts", groups_done=0)
                 with boundary:
                     fit(groups, codecs=targets, commit=commit, reducer=None, witness=self.witness, progress=progress,
                         original=original, stop=boundary.failed)
