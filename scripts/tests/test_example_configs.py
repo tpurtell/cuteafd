@@ -37,14 +37,10 @@ QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "ergo-exl3-k4-mc-min.config", "ergo-exl3-k4-mc-max.config",
                  "qwen4-35b-a3b-fp8-min.config", "qwen4-35b-a3b-fp8-max.config",
                  "qwen4-35b-a3b-fp8-1rtx-1spark.config", "qwen4-35b-a3b-fp8-1rtx-6spark.config",
-                 *(f"qwen4-35b-a3b-exl3-k4-mc{codebook}-{size}.config"
-                   for codebook in ("", "-mul1") for size in ("min", "max", "1rtx-2spark", "2rtx-4spark")),
+                 *(f"qwen4-35b-a3b-exl3-k4-mc-mul1-{size}.config" for size in ("min", "max", "1rtx-2spark", "2rtx-4spark")),
                  *(f"qwen4-35b-a3b-fitqp-k4-mc-{size}.config" for size in ("min", "max", "1rtx-2spark", "2rtx-4spark")),
                  "qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config",
                  "qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config",
-                 "qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark.config",
-                 *(f"qwen4-35b-a3b-{quant}-mc-{size}.config"
-                   for quant in ("mcg-k2", "mul1-k2", "fitqp-k2", "fitqp-k3", "fitq-k2p5") for size in ("min", "max")),
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
                  "inkling2-nvfp4-min.config", "inkling2-exl3-min.config", "inkling2-exl3-max.config",
                  "inkling2-mini-1x-rtx.config", "inkling2-mini-bms-qual.config",
@@ -827,8 +823,6 @@ ERGO_MC = "wrldsuksgo2mars/Ergo-EXL3-K4-MC"
 LFM3_NVFP4 = "LiquidAI/LFM3-1.7B-NVFP4"
 QWEN4_MOE_FP8 = "Qwen/Qwen4-35B-A3B-FP8"
 QWEN4_MOE_MUL1_K4 = "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC"
-QWEN4_MOE_FITQP_K2 = "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K2-MC"
-QWEN4_MOE_FITQP_K3 = "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC"
 QWEN4_MOE_FITQP_K4 = "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC"
 KIMI_K31_EXLR8_K1P5 = "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5"
 KIMI_K31_MC_K1P5 = "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16"
@@ -857,7 +851,7 @@ POST_V7 = {
     ("ernie55_flash", ERNIE_MC), ("lfm3", LFM3_NVFP4),
     ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC),
     ("qwen4_moe", QWEN4_MOE_FP8), ("qwen4_moe", QWEN4_MOE_MUL1_K4),
-    ("qwen4_moe", QWEN4_MOE_FITQP_K4), ("qwen4_moe", QWEN4_MOE_FITQP_K3),
+    ("qwen4_moe", QWEN4_MOE_FITQP_K4),
     ("kimi_k3", KIMI_K31_EXLR8_K1P5), ("kimi_k3", KIMI_K31_MC_K1P5),
     ("glm5_flash", GLMF_FITQP),
 }
@@ -1661,12 +1655,13 @@ def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, 
 
 
 def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
-    # #658 (FP8) + #719/#855/#869 (MUL1-K4, FITQp-K4, FITQp-K3 current K6 + MUL1 1rtx mc_views);
+    # #658 (FP8) + #719/#855/#869 (MUL1-K4, FITQp-K4 current K6 + MUL1 1rtx mc_views);
     # #735 retired the 4 one-time v9 rtx_vs_spark comparison pairs from the active matrix.
+    # The FITQp-K3 cards left with their checkpoint (TJ 2026-12-18).
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     rows = [row for row in matrix["cells"] if row["family"] == "qwen4_moe"]
     assert [row["checkpoint"] for row in rows] == [
-        QWEN4_MOE_FP8, QWEN4_MOE_MUL1_K4, QWEN4_MOE_FITQP_K4, QWEN4_MOE_FITQP_K3,
+        QWEN4_MOE_FP8, QWEN4_MOE_MUL1_K4, QWEN4_MOE_FITQP_K4,
     ]
     for column, suffix in (("1rtx", "1rtx-qwen4-35b-a3b-fp8-min"), ("2rtx", "2rtx-qwen4-35b-a3b-fp8-max")):
         assert rows[0][column]["status"] == "current"
@@ -1720,7 +1715,7 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
 
 
 def qwen4_moe_k4_config(codebook: str, size: str) -> str:
-    stem = {"MCG": "exl3-k4-mc", "MUL1": "exl3-k4-mc-mul1", "FITQp": "fitqp-k4-mc"}[codebook]
+    stem = {"MUL1": "exl3-k4-mc-mul1", "FITQp": "fitqp-k4-mc"}[codebook]
     return f"qwen4-35b-a3b-{stem}-{size}.config"
 
 
@@ -1731,16 +1726,16 @@ def pinned_revision(model: str) -> str:
     return revision
 
 
-@pytest.mark.parametrize("model", [QWEN4_MOE_FITQP_K2, QWEN4_MOE_FITQP_K3, QWEN4_MOE_FITQP_K4, GLMF_FITQP])
+@pytest.mark.parametrize("model", [QWEN4_MOE_FITQP_K4, GLMF_FITQP])
 def test_fitqp_configs_pin_one_published_commit(model: str) -> None:
     # #875: the revision of the public upload, in place of the REPLACE-ME revision.
     assert re.fullmatch("[0-9a-f]{40}", pinned_revision(model)), model
 
 
-@pytest.mark.parametrize("codebook", ["MCG", "MUL1", "FITQp"])
+@pytest.mark.parametrize("codebook", ["MUL1", "FITQp"])
 @pytest.mark.parametrize("size,rtx,gpus", [("min", "1", "0"), ("max", "2", "0,1")])
 def test_qwen4_moe_mc_draft_configs_serve_the_original_core_locally(codebook, size, rtx, gpus) -> None:
-    # #610 milestone 1: MCG and MUL1 have no revision pin; FAMILY lets build scopes resolve
+    # #610 milestone 1: MUL1 has no revision pin; FAMILY lets build scopes resolve
     # without checkpoint metadata. FITQp (#875) pins its published revision.
     name = qwen4_moe_k4_config(codebook, size)
     path = EXAMPLES / name
@@ -1779,35 +1774,7 @@ def test_qwen4_moe_mc_draft_configs_serve_the_original_core_locally(codebook, si
     assert keys(path) == expected
 
 
-@pytest.mark.parametrize("codebook,bits,family", [("MCG", 2, "qwen4moe:exl3-k23"),
-    ("MUL1", 2, "qwen4moe:exl3-k23-mul1"), ("FITQp", 2, "qwen4moe:exl3-k23q3-fitq"), ("FITQp", 3, "qwen4moe:exl3-k23q3-fitq"),
-    ("FITQ", "2p5", "qwen4moe:exl3-k2p53-fitq")])
-@pytest.mark.parametrize("size", ["min", "max"])
-def test_qwen4_moe_mc_k2_k3_draft_configs_match_the_k4_drafts(codebook, bits, family, size) -> None:
-    # #619: the K2/K3 MC quants (named Model-<CODEBOOK>-K<n>-MC) serve exactly like the
-    # #610 K4 drafts, from their own routed package.
-    # #631: FITQ t2p5 (K2P5) likewise, from the cooperative-only k2p53 package.
-    # #875: FITQp K2/K3 from the Q3 pair's package, at their published revisions.
-    name = f"qwen4-35b-a3b-{codebook.lower()}-k{bits}-mc-{size}.config"
-    path = EXAMPLES / name
-    text = path.read_text()
-    assert name in QUALIFICATION
-    readme = (EXAMPLES / "README.md").read_text()
-    assert f"({name})" in readme.split("## Families under qualification", 1)[1]
-    assert f"../../examples/configs/{name}" in (ROOT / "docs/models/qwen4_moe.md").read_text()
-    for token in PRIVATE:
-        assert token not in text.lower(), (name, token)
-    assert f"CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES='{family}'" in text
-    expected = keys(EXAMPLES / qwen4_moe_k4_config("FITQp" if codebook == "FITQp" else "MCG", size))
-    # MCQ spells a non-integer width with P in the repository name (quantization/mcq/naming.py).
-    expected["MODEL_ID"] = f"wrldsuksgo2mars/Qwen4-35B-A3B-{codebook}-K{str(bits).upper()}-MC"
-    if codebook == "FITQp":
-        expected["MODEL_REVISION"] = pinned_revision(expected["MODEL_ID"])
-    assert keys(path) == expected
-
-
-@pytest.mark.parametrize("codebook,revision", [("MCG", "f86f1377ddc8a1c36a42da29f93126f7bd1867aa"),
-                                               ("MUL1", "037120cc1c8e7da51d4e30f6d0073008990ee775"),
+@pytest.mark.parametrize("codebook,revision", [("MUL1", "037120cc1c8e7da51d4e30f6d0073008990ee775"),
                                                ("FITQp", None)])
 @pytest.mark.parametrize("rtx,gpus,sparks", [("1", "0", 2), ("2", "0,1", 4)])
 def test_qwen4_moe_mc_spark_configs_put_every_routed_layer_on_an_even_spark_world(codebook, revision, rtx, gpus,
@@ -2165,15 +2132,15 @@ def test_kimi_k31_mc_cards_keep_original_primary_and_k6_supplementary() -> None:
 
 def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
-    assert len(published["cells"]) == 29
+    assert len(published["cells"]) == 28
     active_main = sum(
         row[col]["status"] != "na"
         for row in published["cells"] for col in ("1rtx", "2rtx")
     )
-    # 29 rows, 49 active main cards:
+    # 28 rows, 47 active main cards (the Qwen4 FITQp-K3 pair left with its checkpoint, TJ 2026-12-18):
     # - official kindlingai Kimi K1.5 is 2x RTX only (86.4 GiB BF16+K2 core exceeds 1x RTX);
     # - Mia DS4.1 EXL3 v3-2.9bpw is 1x RTX simulated 32 GiB min only; 2xRTX-PRO-6000 is 2x RTX max only.
-    assert active_main == 49
+    assert active_main == 47
     assert [row["checkpoint"] for row in published["cells"] if row["family"] == "deepseek_v41"] == [
         V41_FLASH_1214, V41_FLASH_1214_EXL3_MIN, V41_FLASH_1214_EXL3_MAX,
     ]
@@ -2245,7 +2212,6 @@ def test_kimi_k31_k1p5_configs_pin_revisions_and_spark_counts(
      "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC",
      "037120cc1c8e7da51d4e30f6d0073008990ee775"),
     ("qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config", QWEN4_MOE_FITQP_K4, None),
-    ("qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark.config", QWEN4_MOE_FITQP_K3, None),
 ])
 def test_qwen4_moe_k6_1rtx_1spark_comparison_configs(name: str, model_id: str, revision: str | None) -> None:
     path = EXAMPLES / name

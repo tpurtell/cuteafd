@@ -2,8 +2,8 @@
 
 The codebook takes the place of the old ``EXL3`` token: ``<Model>-<CODEBOOK>-K<bits>-MC`` for an MC
 package and ``<Model>-<CODEBOOK>-K<bits>`` for a plain one, for example
-``Qwen4-35B-A3B-MCG-K4-MC``; a non-integer width is spelled with ``P`` (``-FITQp-K2P5-MC``). The ``fitq``
-codebook is FITQp, spelled ``FITQp`` (TJ, CuteAFD #797): ``Qwen4-35B-A3B-FITQp-K3-MC``.
+``Qwen4-35B-A3B-MUL1-K4-MC``; a non-integer width is spelled with ``P`` (``-FITQp-K2P5-MC``). The ``fitq``
+codebook is FITQp, spelled ``FITQp`` (TJ, CuteAFD #797): ``Qwen4-35B-A3B-FITQp-K4-MC``.
 ``<Model>`` is the source repository's name without a ``-BF16`` suffix. A package whose scales were refitted to its
 codes (#780, a pass with ``refit_scales``) adds ``-REFIT`` after the width: ``Qwen4-35B-A3B-MUL1-K2-REFIT-MC``. FITQ
 always refits and says nothing.

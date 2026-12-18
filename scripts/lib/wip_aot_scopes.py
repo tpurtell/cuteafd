@@ -40,23 +40,11 @@ LFM3_RELEASES = ('LiquidAI/LFM3-1.7B-NVFP4',)
 # Official and draft Ergo checkpoints, for offline scope derivation without local config.json.
 ERGO_RELEASES = ('Amazon-FMR/Ergo', 'wrldsuksgo2mars/Ergo-EXL3-K4-MC')
 # Official Qwen4-35B-A3B releases, for offline scope derivation without local config.json.
-QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8', 'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC',
-                      'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC',
-                      'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K2-MC',
-                      'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC', 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC')
+QWEN4_MOE_RELEASES = ('Qwen/Qwen4-35B-A3B-FP8', 'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC',
+                      'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC')
 QWEN4_MOE_RELEASE_BITS = {
-    'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC': 4,
     'wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC': 4,
-    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K4-MC': 4,
-    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC': 3,
-    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K2-MC': 2,
-    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC': 3,
     'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC': 4,
-}
-# The FITQ Q value function of the releases whose routed experts store a Q code.
-QWEN4_MOE_RELEASE_FITQ_Q = {
-    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K2-MC': 3,
-    'wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC': 3,
 }
 PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_v2='MIMO', qwen4='QWEN4',
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
@@ -659,14 +647,12 @@ def qwen4_moe_fitq_q(values):
     """The FITQ Q value function (3 or 2) a Qwen4 MoE MC checkpoint's routed experts store, from the
     storage codes in its quantize_config.json (FITQp writes fitq_q3k2 / fitq_q3k3 at K2 / K3, the
     Q2 codebook fitq_q2k2 / fitq_q2k3), or None (SyAv codes). The width alone cannot tell Q from SyAv,
-    so a local snapshot must hold its storage map; without one the recorded release names its code."""
+    so a local snapshot must hold its storage map."""
     snapshot = checkpoint_snapshot(values, default_model='')
     path = snapshot / 'quantize_config.json' if snapshot is not None else None
     if path is None or not path.is_file():
-        if snapshot is not None and (snapshot / 'config.json').is_file():
-            raise ValueError(f'cannot tell the FITQ K2/K3 code of {snapshot}: quantize_config.json is missing; '
-                             "download the checkpoint's metadata")
-        return QWEN4_MOE_RELEASE_FITQ_Q.get(str(values.get('MODEL_ID') or values.get('MODEL') or '').strip())
+        raise ValueError(f'cannot tell the FITQ K2/K3 code of {snapshot or "the checkpoint"}: '
+                         "quantize_config.json is missing; download the checkpoint's metadata")
     storage = json.loads(path.read_text()).get('tensor_storage') or {}
     codes = {entry.get('codebook') for name, entry in storage.items()
              if '.mlp.experts.' in name and not name.startswith('mtp.') and isinstance(entry, dict)}

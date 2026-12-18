@@ -485,7 +485,7 @@ def test_fitq_golden_decode_uses_the_encoding_codebooks_unit(bits, code, monkeyp
     assert np.array_equal(changed.view(np.uint32), verify.plugin_tiles(codebook, raw, bits, "cpu").view(np.uint32))
 
 
-# codes.json of the Qwen4-35B-A3B-FITQp-K2-MC and -K3-MC packages written before fitq_q4k6; the K4 package has none.
+# codes.json as MCQ wrote it for the FITQp K2 and K3 (Q3 pair) packages before fitq_q4k6; a K4 package has none.
 FITQP_CODES_JSON = b"""{
  "codes": [
   {

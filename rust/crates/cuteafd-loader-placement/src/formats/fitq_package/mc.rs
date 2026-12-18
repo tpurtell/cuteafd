@@ -447,17 +447,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the published FITQp K3 and K4 metadata"]
+    #[ignore = "requires the published FITQp K4 metadata"]
     fn wide_published_rotations() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::{
-            check_fitq_format, parse_storage_map, FITQ_Q3K3,
-        };
+        use cuteafd_loader_io::formats::exl3_storage::{check_fitq_format, parse_storage_map};
         let hub =
             std::path::PathBuf::from(std::env::var_os("HF_HOME").context("HF_HOME")?).join("hub");
-        for (k, revision, key) in [
-            (3, "a89437df8bdaef4d3525be1c33019e5ac1d32293", FITQ_Q3K3),
-            (4, "7a2c9992eb056754df4e73177d2b74fa3ebc054f", 4),
-        ] {
+        for (k, revision, key) in [(4, "7a2c9992eb056754df4e73177d2b74fa3ebc054f", 4)] {
             let root = hub.join(format!(
                 "models--wrldsuksgo2mars--Qwen4-35B-A3B-FITQp-K{k}-MC/snapshots/{revision}"
             ));

@@ -9,11 +9,11 @@ experts:
 
 - `Qwen/Qwen4-35B-A3B-FP8`, the official release: BF16 core, native FP8 experts (W8A8), DFlash2 drafts by
   default without Sparks;
-- MUL1-K4, FITQ-K4 and FITQp K2 to K4 multi-core quants with four core views (`original`, `k8-compact`,
-  `k6-compact`, `fp8-compact`). The experts of FITQ and FITQp prefill in INT8 by default.
+- MUL1-K4 and FITQp-K4 multi-core quants with four core views (`original`, `k8-compact`,
+  `k6-compact`, `fp8-compact`). The FITQp experts prefill in INT8 by default.
 
-The other quants below (MCG, MUL1 K2/K3, FITQ K2, K2.5 and K3) need a `./wip.sh` build with their expert
-package; a release image refuses them and names the package.
+Other MC quants of the same layout (MCG, K2/K3, K2.5) need a `./wip.sh` build with their expert package; a
+release image refuses them and names the package.
 
 Every layout that fits in memory and has its programs in the image runs. Where a result is missing, the launch
 prints an `[UNQUALIFIED_WORK]` line that names it; [What has been measured](#what-has-been-measured) has the list.
@@ -84,13 +84,8 @@ All of it is with FP8 KV unless the table says otherwise. "Sparks" means every r
 | Checkpoint | Core view | Fidelity | Drafts equal plain decoding | Prefix cache |
 |---|---|---|---|---|
 | FP8 | original | 1 and 2 RTX; `i4m` and `i4mr` KV on 1 RTX | DFlash2 on 1 and 2 RTX (also `i4mr`), and 1 RTX with 1 or 6 Sparks; native MTP on 1 and 2 RTX, and 1 RTX with 1 to 6 Sparks | 1 and 2 RTX |
-| MUL1-K4, FITQ-K4 | all four | 1 RTX; `original` and `k6-compact` on 2 RTX | 1 RTX; `original` on 2 RTX | 1 RTX; `original` and `k6-compact` on 2 RTX |
-| FITQ-K4 with Sparks | `k6-compact`, `original` | `k6-compact` with exact prefill on 1 RTX with 1, 2 or 4 Sparks; `original` with INT8 prefill on 1 RTX with 2 Sparks | not measured | not measured |
+| MUL1-K4 | all four | 1 RTX; `original` and `k6-compact` on 2 RTX | 1 RTX; `original` on 2 RTX | 1 RTX; `original` and `k6-compact` on 2 RTX |
 | FITQp K4 | `k6-compact` | 1 RTX (also `k8-compact`) and 2 RTX; 1 RTX with 4 Sparks; with exact prefill also 1 RTX with 1 or 2 Sparks | 1 and 2 RTX | 1 and 2 RTX |
-| FITQp K3 | `k6-compact` | 1 RTX (also `k8-compact`) and 2 RTX | 1 and 2 RTX | 1 and 2 RTX |
-| FITQp K2 | `k6-compact` | 1 RTX (also `k8-compact`) and 2 RTX; 1 RTX with 2 or 4 Sparks; with exact prefill also 1 RTX with 1 Spark | not measured | not measured |
-| MCG-K4 | all four | 1 RTX; `original` and `k6-compact` on 2 RTX; `original` on 1 RTX with 1, 2 or 4 Sparks | 1 RTX; `original` on 2 RTX | 1 RTX; `original` on 2 RTX |
-| FITQ K2, K3, MUL1 K2 | `k6-compact` | 1 and 2 RTX | not measured | 1 and 2 RTX |
 
 Everything else lacks at least one of the three and runs with a warning. That includes image input, the other KV
 formats and every Spark layout not named here.
@@ -102,22 +97,20 @@ default, FITQp K4 does not always: a small step rounds differently in the K6 cor
 (512 scored rows), going from 4096 to 2752 `PREFILL_ROWS` moved the output by a mean KL of 0.0054; INT8 against
 exact prefill is 0.0088 there. Other checkpoints, 2 RTX and Sparks have not been checked.
 
-The cache column compares the restored state, not the reply after it. With FITQp K3 and K4 on 1 RTX, the second turn
-of all four test conversations got a different reply than without a cache, with K4 also under `EXL3_PREFILL=exact`.
+The cache column compares the restored state, not the reply after it. With FITQp K4 on 1 RTX, the second turn
+of all four test conversations got a different reply than without a cache, also under `EXL3_PREFILL=exact`.
 Only 27 to 29 tokens of it were not cached, so they prefilled in a short step. The recurrent layers round
 differently in steps that short ([why](#engineering-summary)), which is the likely reason; how much INT8 prefill
 adds is not known.
 
-Measured is not the same as within the limit: all three K2 quants are over the KL limit for their size. MUL1 K2 and
-FITQ K2 reach 0.135 to 0.146 in the quick check, FITQp K2 0.092 to 0.094 on the larger Standard set, against 0.08. The
-README shows quality and speed of the release cards.
+The README shows quality and speed of the release cards.
 
 **Release card matrix (#327, #719, #735, #875):** 1× RTX and 2× RTX, both with zero Sparks,
-across official FP8 (`Qwen/Qwen4-35B-A3B-FP8`) and three `CORE_VIEW=k6-compact`
-multi-core EXL3 checkpoints (`MUL1-K4-MC`, `FITQp-K4-MC` and `FITQp-K3-MC`), plus
+across official FP8 (`Qwen/Qwen4-35B-A3B-FP8`) and two `CORE_VIEW=k6-compact`
+multi-core EXL3 checkpoints (`MUL1-K4-MC` and `FITQp-K4-MC`), plus
 a 4-view `1× RTX` multi-core comparison on `MUL1-K4-MC`. The one-time v9
 RTX-vs-Spark expert quality comparison (`1× RTX` local vs `1× RTX + 1 Spark`,
-`RTX_EXPERT_LAYERS=0`) across all four checkpoints was published in v9.0.0 and
+`RTX_EXPERT_LAYERS=0`) was published in v9.0.0 and
 retired from the current matrix (#735); `1× RTX + 1 Spark` serving support,
 starting configs, and archived v9.0.0 reports remain.
 The [min](../../examples/configs/qwen4-35b-a3b-fp8-min.config) and
@@ -184,19 +177,15 @@ blocks reuse a bounded set of captured graphs.
 
 ## MC quants (#610)
 
-Three multi-core quants of the BF16 original:
-`wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K4-MC`, `-MUL1-K4-MC` and `-FITQp-K4-MC`.
-The FITQ cards and starting configs use the FITQp checkpoints (#875); the earlier
-`-FITQ-K4-MC`, `-FITQ-K3-MC` and `-FITQ-K2-MC` (FITQ format 1.0) still load.
-Routed experts are uniform K4 EXL3 (MCG, MUL1 or FITQ codebook); the BF16
+Two multi-core quants of the BF16 original:
+`wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC` and `-FITQp-K4-MC`.
+Routed experts are uniform K4 EXL3 (MUL1 or FITQ codebook); the BF16
 core serves at `CORE_VIEW=original`. The routed packages are
-`exl3-qwen4moe-k45`, `exl3-qwen4moe-k45-mul1` and `exl3-qwen4moe-k46-fitq`
+`exl3-qwen4moe-k45-mul1` and `exl3-qwen4moe-k46-fitq`, and `exl3-qwen4moe-k45` for MCG
 (BF16-input RTX exports; FITQ adds the `m<capacity>-a8` prefill siblings that
-`EXL3_PREFILL=auto`, the default, selects). Layouts: min = 1 RTX, max = 2 RTX
+`EXL3_PREFILL=auto`, the default, selects). FITQ format 1.0 packages still load. Layouts: min = 1 RTX, max = 2 RTX
 with `ATTENTION_PLACEMENT=layers`, all experts local, no Sparks
-([MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-min.config) /
-[max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-max.config),
-[MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-min.config) /
+([MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-max.config),
 [FITQp](../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-min.config) /
 [max](../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-max.config)).
@@ -240,53 +229,34 @@ Sparks (`RTX_EXPERT_LAYERS=0`), since the experts fit one RTX and automatic
 onboarding would leave the Sparks idle: 1 RTX + 1 Spark (`k6-compact`, from the
 retired one-time v9 RTX-vs-Spark comparison; serving support remains:
 [MUL1-K4](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config),
-[FITQp-K4](../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config),
-[FITQp-K3](../../examples/configs/qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark.config)),
+[FITQp-K4](../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config)),
 1 RTX + 2 Sparks (`original`:
-[MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-1rtx-2spark.config),
 [MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-2spark.config),
 [FITQp](../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-1rtx-2spark.config))
 and 2 RTX + 4 Sparks (`original`:
-[MCG](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-2rtx-4spark.config),
 [MUL1](../../examples/configs/qwen4-35b-a3b-exl3-k4-mc-mul1-2rtx-4spark.config),
 [FITQp](../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-2rtx-4spark.config)).
 Speculation is off there: native MTP has no EXL3 experts yet and the external
 DFlash2 drafter has not been measured with EXL3 experts on Sparks. 1 RTX + 1 Spark (TP1, width
 512) matches 1 RTX local 10/10 byte-exact on greedy C1 prompts and identically on
-standard-v2 generated-row fidelity (MCG decode KL 0.017124 / top-1 95.54%,
-prefill KL 0.016732 / top-1 95.95%). Multi-rank TP2/TP4 Spark layouts round each
-rank's partial reply to BF16 before coordinator reduction, so greedy outputs are
-not byte-exact with TP1 RTX-only, while generated-row fidelity passes within
-noise (MCG TP2 decode KL 0.016743 / top-1 95.40%, prefill KL 0.017118 / top-1
-95.76%; MCG TP4 decode KL 0.017383 / top-1 95.45%, prefill KL 0.017182 / top-1
-95.84%; `FITQ-K4-MC` `EXL3_PREFILL=int8` TP2 decode KL 0.017060 / top-1 95.37%, prefill
-KL 0.016961 / top-1 95.88%; #691). MCG/MUL1 K2 and FITQ t2p5 stay RTX-only:
+standard-v2 generated-row fidelity (#691, measured on an MCG K4 quant). Multi-rank
+TP2/TP4 Spark layouts round each rank's partial reply to BF16 before coordinator
+reduction, so greedy outputs are not byte-exact with TP1 RTX-only, while
+generated-row fidelity passes within noise (#691). MCG/MUL1 K2 and FITQ t2p5 stay RTX-only:
 their packages have no Spark layouts yet (#630, #631), and the planner and WIP
 build scope refuse Spark ranks for them by name.
 
-The second MCQ pass (#619) adds 2-bit quants of every codebook and one 3-bit
-FITQ point: `wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K2-MC`, `-MUL1-K2-MC`,
-`-FITQ-K2-MC` and `-FITQ-K3-MC`. Their target layers' routed experts are K2
-(MCG, MUL1) or FITQ SyAv t2/t3; the MTP layer's experts stay BF16 as above. The
+K2 and K3 quants (#619) of every codebook load too. Their target layers' routed experts are K2/K3
+(MCG, MUL1) or FITQ t2/t3 codes; the MTP layer's experts stay BF16 as above. The
 routed packages are `exl3-qwen4moe-k23`, `exl3-qwen4moe-k23-mul1` and
-`exl3-qwen4moe-k23-fitq` (one package for FITQ K2 and K3). FITQ SyAv decodes in
+`exl3-qwen4moe-k23-fitq` (one package for FITQ SyAv K2 and K3). FITQ SyAv decodes in
 the cooperative kernel and prefills on the warp-specialized kernel, with the
 same `m<capacity>-a8` siblings as FITQ K4, so `EXL3_PREFILL=auto` (default) runs
 routed prefill units above 128 rows on the FITQ WS A8 exports (#629). Core views
-(original, k8-compact, k6-compact) and RTX layouts as above
-([MCG-K2](../../examples/configs/qwen4-35b-a3b-mcg-k2-mc-min.config) /
-[max](../../examples/configs/qwen4-35b-a3b-mcg-k2-mc-max.config),
-[MUL1-K2](../../examples/configs/qwen4-35b-a3b-mul1-k2-mc-min.config) /
-[max](../../examples/configs/qwen4-35b-a3b-mul1-k2-mc-max.config),
-[FITQp-K2](../../examples/configs/qwen4-35b-a3b-fitqp-k2-mc-min.config) /
-[max](../../examples/configs/qwen4-35b-a3b-fitqp-k2-mc-max.config),
-[FITQp-K3](../../examples/configs/qwen4-35b-a3b-fitqp-k3-mc-min.config) /
-[max](../../examples/configs/qwen4-35b-a3b-fitqp-k3-mc-max.config) /
-[1 RTX + 1 Spark](../../examples/configs/qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark.config)). The FITQp configs run
+(original, k8-compact, k6-compact) and RTX layouts are as above. FITQp K2/K3 quants run
 the `exl3-qwen4moe-k23q3-fitq` package described below.
 
-FITQ t2p5 (2.5 bits per weight, #631) is the third SyAv code:
-`wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K2P5-MC`. Its `.fitq` marker holds the code
+FITQ t2p5 (2.5 bits per weight, #631) is the third SyAv code. Its `.fitq` marker holds the code
 id 25 (10 x the rate; integer codes keep K) and its trellis tiles are 40 int16
 (80 bytes); the storage map names `fitq_t2p5` with `bits_per_weight` 2.5. Routed
 widths that include t2p5 resolve the decoder tiers [25, 3] (t2p5, then an
@@ -294,12 +264,10 @@ empty or used t3 tier) and the package `exl3-qwen4moe-k2p53-fitq`; t2 beside
 t2p5, or SyAv beside t4/t6, is refused. The package runs the cooperative kernel
 only (no warp-specialized prefill and no A8 siblings), so routed prefill is A16
 and `EXL3_PREFILL=int8` is refused. Building it needs a SparkInfer pin that
-registers the t2p5 code; the packager refuses older pins. Layouts as above
-([FITQ-K2P5](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-min.config) /
-[max](../../examples/configs/qwen4-35b-a3b-fitq-k2p5-mc-max.config)).
+registers the t2p5 code; the packager refuses older pins. Layouts as above.
 
 FITQp (#796, #797) is the FITQ quantizer default at 2 and 3 bits: its routed experts store
-the Q3 codes `fitq_q3k2` / `fitq_q3k3` (repositories named `Qwen4-35B-A3B-FITQp-K<bits>-MC`),
+the Q3 codes `fitq_q3k2` / `fitq_q3k3` (repositories named `<Model>-FITQp-K<bits>-MC`),
 and the Q2 codes `fitq_q2k2` / `fitq_q2k3` are written only for experiments (the GPTQModel quantizer's
 `codes` argument); the one `fitq` codebook reads every code by its marker. A Q tile is
 16 x K int16, the t2 / t3 width, so the headers cannot tell a Q module from a SyAv one: the
@@ -318,24 +286,19 @@ Sparks (#830), where they take the FITQ SyAv K2/K3 recipe: cooperative decode an
 warp-specialized prefill above 128 rows. They have no row-addressed segments. The k23q3 package
 ships the INT8 prefill siblings for every RTX and Spark layout, so `EXL3_PREFILL=auto` (default)
 runs FITQp K2/K3 routed prefill above 128 rows on them, and `EXL3_PREFILL=exact` keeps A16
-([what INT8 prefill changes between runs](../options.md#fitq-int8-prefill)). Int8
-against exact on FITQp K2 and K3 (`k6-compact`, Standard-v2 generated rows, 2,752-row units): KL
-increase at most 0.0010 (upper 95% 0.0022) and top-1 loss at most 0.0020 on 1 RTX and on 1 RTX +
-1 Spark (#830). On 2 RTX, K3 with int8 has a KL of 0.047 in the quick check; on 2 or 4 Sparks it is not
-measured with int8. Int8 on the other layouts, for K2 and K4 (`k6-compact`, FP8 KV, no drafter, Standard-v2, 16,384
-rows each for decode and prefill, 2026-12-16):
+([what INT8 prefill changes between runs](../options.md#fitq-int8-prefill)). Int8 against exact on
+the Q3 pair (#830, `k6-compact`, Standard-v2 generated rows, 2,752-row units): KL increase at most
+0.0010 (upper 95% 0.0022) and top-1 loss at most 0.0020 on 1 RTX and on 1 RTX + 1 Spark. Int8 on
+FITQp K4 (`k6-compact`, FP8 KV, no drafter, Standard-v2, 16,384 rows each for decode and prefill,
+2026-12-16):
 
-| Quant and layout | KL, decode / prefill | Top-1, decode / prefill | KL change against exact (upper 95%), decode / prefill |
+| Layout | KL, decode / prefill | Top-1, decode / prefill | KL change against exact (upper 95%), decode / prefill |
 |---|---|---|---|
-| K2, 2 RTX | 0.0937 / 0.0892 | 89.6% / 90.4% | +0.0007 (0.0016) / +0.0003 (0.0020) |
-| K2, 1 RTX + 2 Sparks | 0.0938 / 0.0885 | 89.5% / 90.2% | +0.0008 (0.0026) / −0.0004 (0.0009) |
-| K2, 1 RTX + 4 Sparks | 0.0927 / 0.0874 | 89.5% / 90.4% | −0.0003 (0.0008) / −0.0015 (0.0003) |
-| K4, 2 RTX | 0.0176 / 0.0171 | 95.5% / 95.6% | +0.0002 (0.0009) / −0.0002 (0.0004) |
-| K4, 1 RTX + 4 Sparks | 0.0173 / 0.0176 | 95.7% / 95.8% | −0.0001 (0.0004) / +0.0003 (0.0008) |
+| 2 RTX | 0.0176 / 0.0171 | 95.5% / 95.6% | +0.0002 (0.0009) / −0.0002 (0.0004) |
+| 1 RTX + 4 Sparks | 0.0173 / 0.0176 | 95.7% / 95.8% | −0.0001 (0.0004) / +0.0003 (0.0008) |
 
-The 2 RTX rows compare with exact prefill on 1 RTX, the Spark rows with exact prefill on 1 RTX + 1 Spark in the same
-step size. All five are within the limit for the change, 0.005 at K2 and 0.0025 at K4. K2 itself misses its own limits
-(KL 0.08, top-1 90%) on every layout, as it does with exact prefill.
+The 2 RTX row compares with exact prefill on 1 RTX, the Spark row with exact prefill on 1 RTX + 1 Spark in the same
+step size. Both are within the 0.0025 limit for the change.
 
 The k23q2 package has no
 INT8 siblings and always prefills A16 (`package_exl3_aot.py build --fitq-q-a8` adds them for private
@@ -403,4 +366,4 @@ by name.
 
 | Engine version | Date | Change | Published benchmarks |
 | --- | --- | --- | --- |
-| v9 | 2026-12-17 | Published benchmarks | <a href="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/card.svg" width="360" alt="Qwen4-35B-A3B-FP8 (fp8-block128x128/f32) (1× RTX)"></a> <a href="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/card.svg" width="360" alt="Qwen4-35B-A3B-FP8 (fp8-block128x128/f32) (2× RTX)"></a> <a href="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min/card.svg" width="360" alt="Qwen4-35B-A3B-MUL1-K4-MC (exl3-k4) (1× RTX)"></a> <a href="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-2rtx-qwen4-35b-a3b-mul1-k4-mc-max/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-2rtx-qwen4-35b-a3b-mul1-k4-mc-max/card.svg" width="360" alt="Qwen4-35B-A3B-MUL1-K4-MC (exl3-k4) (2× RTX)"></a> <a href="../../benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min/card.svg" width="360" alt="Qwen4-35B-A3B-FITQp-K4-MC (exl3-k4) (1× RTX)"></a> <a href="../../benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max/card.svg" width="360" alt="Qwen4-35B-A3B-FITQp-K4-MC (exl3-k4) (2× RTX)"></a> <a href="../../benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-1rtx-qwen4-35b-a3b-fitqp-k3-mc-min/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-1rtx-qwen4-35b-a3b-fitqp-k3-mc-min/card.svg" width="360" alt="Qwen4-35B-A3B-FITQp-K3-MC (exl3-k3) (1× RTX)"></a> <a href="../../benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-2rtx-qwen4-35b-a3b-fitqp-k3-mc-max/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-2rtx-qwen4-35b-a3b-fitqp-k3-mc-max/card.svg" width="360" alt="Qwen4-35B-A3B-FITQp-K3-MC (exl3-k3) (2× RTX)"></a> |
+| v9 | 2026-12-17 | Published benchmarks | <a href="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-1rtx-qwen4-35b-a3b-fp8-min/card.svg" width="360" alt="Qwen4-35B-A3B-FP8 (fp8-block128x128/f32) (1× RTX)"></a> <a href="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/card.svg" width="360" alt="Qwen4-35B-A3B-FP8 (fp8-block128x128/f32) (2× RTX)"></a> <a href="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min/card.svg" width="360" alt="Qwen4-35B-A3B-MUL1-K4-MC (exl3-k4) (1× RTX)"></a> <a href="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-2rtx-qwen4-35b-a3b-mul1-k4-mc-max/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-2rtx-qwen4-35b-a3b-mul1-k4-mc-max/card.svg" width="360" alt="Qwen4-35B-A3B-MUL1-K4-MC (exl3-k4) (2× RTX)"></a> <a href="../../benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min/card.svg" width="360" alt="Qwen4-35B-A3B-FITQp-K4-MC (exl3-k4) (1× RTX)"></a> <a href="../../benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max/report.svg"><img src="../../benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max/card.svg" width="360" alt="Qwen4-35B-A3B-FITQp-K4-MC (exl3-k4) (2× RTX)"></a> |

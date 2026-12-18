@@ -1,13 +1,13 @@
 //! Join the offline MC plan to the actual decode inputs. Use raw JSON here
 //! so the oracle does not duplicate the loader's selection or offset parser.
-use super::{Tensor, check_flat, check_q325, projection, reference};
+use super::{Tensor, projection};
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_placement::formats::fitq_package::{Layer, visit_view};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -62,102 +62,20 @@ impl Shard {
 #[ignore = "requires verified FITQ_3P5_SAMPLES flat MC package"]
 fn decode_planned_views() -> Result<()> {
     let root = PathBuf::from(std::env::var_os("FITQ_3P5_SAMPLES").unwrap()).join("pkg-flat-3p5");
-    check_views(&root, false, FLAT)
-}
-
-#[test]
-#[ignore = "published K3P5 Qwen4 MC snapshot"]
-fn published_views() -> Result<()> {
-    let root = PathBuf::from(std::env::var_os("HF_HOME").unwrap())
-        .join("hub/models--wrldsuksgo2mars--Qwen4-35B-A3B-FITQp-K3P5-MC/snapshots/f3ab23f16b3c336c9de4d44f30f1c3ba5c35d4d1");
-    check_views(&root, true, FLAT)
-}
-
-// Check the first and last stored tiles and corresponding scale lanes of
-// every published projection, including those outside the full matrix panel.
-fn boundary_tiles(code: usize, file: &mut File, trellis: &Tensor, scales: &Tensor) -> Result<()> {
-    let mut raw = vec![0; if code == 10325 { 80 } else { 112 }];
-    let mut lanes = [0; 32];
-    for last in [false, true] {
-        let mut read = |t: &Tensor, buf: &mut [u8]| -> Result<()> {
-            let offset = if last {
-                t.byte_length
-                    .checked_sub(buf.len() as u64)
-                    .context("short field")?
-            } else {
-                0
-            };
-            file.seek(SeekFrom::Start(t.byte_offset + offset))?;
-            file.read_exact(buf)?;
-            Ok(())
-        };
-        read(trellis, &mut raw)?;
-        read(scales, &mut lanes)?;
-        let scales = reference::halves(&lanes);
-        let wr = reference::decode(code as i32, &raw, 16, &scales);
-        if code == 10325 {
-            check_q325(&raw, &scales, &wr);
-            let legacy = reference::decode(25, &raw, 16, &scales);
-            assert_ne!(legacy, wr);
-        } else {
-            check_flat(&raw, &scales, &wr);
-        }
-    }
-    Ok(())
-}
-
-// Frozen layer boundaries from the published shard headers.
-const Q3_BANKS: [(&str, usize, usize); 3] = [
-    ("experts-00001-of-00003.safetensors", 0, 13),
-    ("experts-00002-of-00003.safetensors", 14, 27),
-    ("experts-00003-of-00003.safetensors", 28, 39),
-];
-
-#[test]
-#[ignore = "requires Qwen4 K2P5 Q3 MC snapshot"]
-fn q3_snapshot_views() -> Result<()> {
-    let root = PathBuf::from(std::env::var_os("HF_HOME").unwrap())
-        .join("hub/models--wrldsuksgo2mars--Qwen4-35B-A3B-FITQp-K2P5-MC/snapshots/42b3b3c41c70c0eb020454554a82367d8947b451");
-    check_views(&root, true, 10325)
-}
-
-const BANKS: [(&str, usize, usize); 4] = [
-    ("experts-00001-of-00004.safetensors", 0, 12),
-    ("experts-00002-of-00004.safetensors", 13, 25),
-    ("experts-00003-of-00004.safetensors", 26, 32),
-    ("experts-00004-of-00004.safetensors", 33, 39),
-];
-
-// The released encoder declares the same geometry for backbone and MTP.
-// Pin these shapes independently of inferred storage and block widths.
-fn published_geometry(stem: &str) -> Result<(usize, usize, usize)> {
-    match stem.rsplit_once('.').context("missing projection")?.1 {
-        "down_proj" => Ok((512, 2048, 128)),
-        "gate_proj" | "up_proj" => Ok((2048, 512, 2048)),
-        _ => anyhow::bail!("unexpected published projection {stem}"),
-    }
+    check_views(&root, FLAT)
 }
 
 #[test]
 #[ignore = "requires tiny FITQ Q3 2.5 MC package"]
 fn tiny_q3_half_views() -> Result<()> {
     let root = PathBuf::from(std::env::var_os("FITQ_3P5_SAMPLES").unwrap()).join("pkg-flat-2p5");
-    check_views(&root, false, 10325)
+    check_views(&root, 10325)
 }
 
-fn check_views(root: &Path, published: bool, code: usize) -> Result<()> {
+fn check_views(root: &Path, code: usize) -> Result<()> {
     let mut shards = BTreeMap::new();
-    let backbone = if published { 40 * 256 * 3 } else { 480 };
-    let compact = if published { 256 * 3 } else { 96 };
-    let tile_bytes = if code == 10325 { 80 } else { 112 };
-    let banks = if published && code == 10325 {
-        Q3_BANKS.as_slice()
-    } else if published {
-        BANKS.as_slice()
-    } else {
-        &[(BACKBONE, 0, 4)]
-    };
-    for name in banks.iter().map(|b| b.0).chain([DRAFT]) {
+    let (backbone, compact) = (480, 96);
+    for name in [BACKBONE, DRAFT] {
         shards.insert(name, Shard::open(&root.join(name))?);
     }
     for (view, suffix, draft) in [
@@ -177,11 +95,7 @@ fn check_views(root: &Path, published: bool, code: usize) -> Result<()> {
                 let key = format!("mtp.layers.0.mlp.experts.{field}");
                 assert_eq!(
                     remaining.remove(&key).unwrap(),
-                    if published {
-                        "original-00002-of-00002.safetensors"
-                    } else {
-                        "original-00001-of-00001.safetensors"
-                    }
+                    "original-00001-of-00001.safetensors"
                 );
             }
         }
@@ -196,18 +110,6 @@ fn check_views(root: &Path, published: bool, code: usize) -> Result<()> {
             );
             let expected = if h.name.starts_with("mtp.") {
                 DRAFT
-            } else if published {
-                let layer = h
-                    .name
-                    .split('.')
-                    .nth(3)
-                    .context("missing layer")?
-                    .parse::<usize>()?;
-                banks
-                    .iter()
-                    .find(|(_, lo, hi)| (*lo..=*hi).contains(&layer))
-                    .context("unknown backbone layer")?
-                    .0
             } else {
                 BACKBONE
             };
@@ -215,19 +117,7 @@ fn check_views(root: &Path, published: bool, code: usize) -> Result<()> {
             shards[shard].check(index, shard, h, id, code)?;
             let (layer, _) = h.name.split_once(".experts.").unwrap();
             let entry = actual.entry(layer.to_owned()).or_default();
-            let (stem, suffix) = h.name.rsplit_once('.').unwrap();
-            if published {
-                let (n, m, rin) = published_geometry(stem)?;
-                let shape: &[usize] = match suffix {
-                    "trellis" => &[n / 16, m / 16, tile_bytes / 2],
-                    "suh" => &[n / rin, rin],
-                    "svh" => &[m / 128, 128],
-                    "fitq_srow" => &[m],
-                    "fitq" => &[],
-                    _ => anyhow::bail!("unexpected field {}", h.name),
-                };
-                ensure!(h.shape == shape, "wrong published shape for {}", h.name);
-            }
+            let suffix = h.name.rsplit_once('.').unwrap().1;
             let counter = match suffix {
                 "trellis" => &mut entry.trellis,
                 "suh" | "svh" => &mut entry.signs,
@@ -250,9 +140,7 @@ fn check_views(root: &Path, published: bool, code: usize) -> Result<()> {
         if code == 10325 {
             for layer in planned.values() {
                 assert_eq!(layer.codes, [10325]);
-                if !published {
-                    assert_eq!(layer.stored_bytes, 96 * (64 * 80 + 128 * 6 + 4));
-                }
+                assert_eq!(layer.stored_bytes, 96 * (64 * 80 + 128 * 6 + 4));
                 assert_eq!(layer.occupied_tiers([10325, 1033])?, [true, false]);
                 assert_eq!(layer.occupied_tiers([1032, 10325])?, [false, true]);
                 for pair in [
@@ -288,71 +176,19 @@ fn check_views(root: &Path, published: bool, code: usize) -> Result<()> {
         let mut counts = [0; 2];
         let mut worst = 0f64;
         let mut decoded = 0;
-        let mut boundary = 0;
         for name in fields.keys() {
             if let Some(stem) = name.strip_suffix(".fitq") {
                 let shard = index[name].as_str().unwrap();
                 let file = &mut shards.get_mut(shard).unwrap().file;
                 counts[usize::from(shard == DRAFT)] += 1;
-                let geometry = if published {
-                    // Shared backbone and compact draft each need one numerical pass.
-                    if view == "k8-compact" || (view == "k6-compact" && shard != DRAFT) {
-                        continue;
-                    }
-                    boundary_tiles(
-                        code,
-                        file,
-                        &fields[&format!("{stem}.trellis")],
-                        &fields[&format!("{stem}.fitq_srow")],
-                    )?;
-                    boundary += 2;
-                    let (prefix, tail) = stem.split_once(".mlp.experts.").unwrap();
-                    let layer = prefix.rsplit_once('.').unwrap().1.parse::<usize>()?;
-                    let expert = tail.split_once('.').unwrap().0.parse::<usize>()?;
-                    let (lo, hi) = if shard == DRAFT {
-                        (0, 0)
-                    } else {
-                        let (_, lo, hi) = banks.iter().find(|b| b.0 == shard).unwrap();
-                        (*lo, *hi)
-                    };
-                    if (layer, expert) != (lo, 0) && (layer, expert) != (hi, 255) {
-                        continue;
-                    }
-                    published_geometry(stem)?
-                } else {
-                    (128, 128, 128)
-                };
-                worst = worst.max(projection(file, &refs, stem, code as i32, geometry)?);
+                worst = worst.max(projection(file, &refs, stem, code as i32, (128, 128, 128))?);
                 decoded += 1;
             }
         }
         assert_eq!(counts, [backbone, draft]);
         let bytes = actual.values().map(|layer| layer.stored_bytes).sum::<u64>();
-        if published {
-            assert_eq!(
-                decoded,
-                match view {
-                    "original" => 6 * banks.len(),
-                    "k6-compact" => 6,
-                    _ => 0,
-                }
-            );
-            // 4,096 tiles, 2,560 signs, output scales and one i32 per projection.
-            let layer_bytes =
-                256 * (3 * (4096 * tile_bytes as u64 + 2560 * 2 + 4) + (512 + 512 + 2048) * 2);
-            assert!(
-                actual
-                    .values()
-                    .all(|layer| layer.stored_bytes == layer_bytes)
-            );
-        }
-        let rotation = if decoded == 0 {
-            "shared".to_owned()
-        } else {
-            format!("{worst:e}")
-        };
         println!(
-            "{view} fields={} bytes={bytes} backbone={backbone} draft={draft} boundary_tiles={boundary} full_matrices={decoded} max_abs={rotation}",
+            "{view} fields={} bytes={bytes} backbone={backbone} draft={draft} full_matrices={decoded} max_abs={worst:e}",
             fields.len()
         );
     }

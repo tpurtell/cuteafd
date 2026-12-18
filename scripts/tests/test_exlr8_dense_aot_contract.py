@@ -1078,27 +1078,28 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
 
 def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_path, monkeypatch):
     """Without a local config.json (only model.safetensors.index.json present), known Qwen4 MoE
-    MC releases use their recorded routed width and FITQ code (so FITQp-K3-MC scopes k23q3-fitq
-    and FITQ-K3-MC k23-fitq, never k46-fitq),
-    while unknown MC checkpoints fail closed."""
+    MC releases use their recorded routed width and codebook, while unknown MC checkpoints fail closed."""
     import json
     import pytest
     monkeypatch.setenv('HF_HOME', str(tmp_path))
     monkeypatch.setenv('CUTEAFD_NAMESPACE_ROOT', str(tmp_path / 'empty-ns'))
     routed = 'model.language_model.layers.1.mlp.experts.0.gate_proj'
 
-    def load_cfg_index_only(name, **changes):
+    def load_cfg_index_only(name, markers):
         raw = (ROOT / 'examples/configs' / name).read_text().splitlines()
-        values = dict(line.split('=', 1) for line in raw if line and not line.startswith('#') and '=' in line) | changes
+        values = dict(line.split('=', 1) for line in raw if line and not line.startswith('#') and '=' in line)
         snap = tmp_path / ('hub/models--' + values['MODEL_ID'].replace('/', '--') + '/snapshots/' + values['MODEL_REVISION'])
         snap.mkdir(parents=True, exist_ok=True)
         (snap / 'model.safetensors.index.json').write_text(json.dumps(
-            {'weight_map': {f'{routed}.{s}': 's1.safetensors' for s in ('trellis', 'fitq', 'fitq_srow')}}))
+            {'weight_map': {f'{routed}.{s}': 's1.safetensors' for s in markers}}))
         return values
 
-    for release, package in (('FITQ-K3', 'k23-fitq'), ('FITQp-K3', 'k23q3-fitq'), ('FITQp-K2', 'k23q3-fitq'),
-                             ('FITQ-K4', 'k46-fitq'), ('FITQp-K4', 'k46-fitq')):
-        values = load_cfg_index_only('qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark.config', MODEL_ID=f'wrldsuksgo2mars/Qwen4-35B-A3B-{release}-MC')
+    for config, markers, package in (
+            ('qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config', ('trellis', 'fitq', 'fitq_srow'), 'k46-fitq'),
+            ('qwen4-35b-a3b-exl3-k4-mc-mul1-1rtx-1spark.config', ('trellis', 'mul1'), 'k45-mul1')):
+        values = load_cfg_index_only(config, markers)
+        release = values['MODEL_ID']
+        assert release in aot.QWEN4_MOE_RELEASES
         family, scopes = aot.config_scopes(values)
         assert family == 'qwen4_moe'
         assert scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == f'qwen4moe:exl3-{package}', release

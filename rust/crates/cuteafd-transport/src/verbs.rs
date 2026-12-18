@@ -6673,7 +6673,7 @@ mod installed_ring_receipts {
             ("glm5_flash", G::GLM5_FLASH, 2, CoreView::Original, include_str!("../../../../examples/configs/glm53-flash-exl3-k4-mc-min.config")),
             ("mimo_v2", G::MIMO_V2_FLASH, 2, CoreView::Original, include_str!("../../../../examples/configs/mimo-v26-flash-mxfp4-min.config")),
             ("step5", G::STEP5, 3, CoreView::Original, include_str!("../../../../examples/configs/step5-exl3-k4-mc-min.config")),
-            ("qwen4_moe", G::QWEN4_MOE, 1, CoreView::K6Compact, include_str!("../../../../examples/configs/qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark.config")),
+            ("qwen4_moe", G::QWEN4_MOE, 1, CoreView::K6Compact, include_str!("../../../../examples/configs/qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config")),
         ] {
             let setting = |prefix: &str| config.lines().find_map(|s| s.strip_prefix(prefix)).unwrap();
             let snapshot = hub.join(format!("models--{}", setting("MODEL_ID=").replace('/', "--")))

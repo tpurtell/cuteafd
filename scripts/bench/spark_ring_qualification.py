@@ -24,8 +24,8 @@ CARDS = {
                 "a5ade9d7468df360b73204a1eaa581e0fee8cfeeffbb4b9770f98c50fde1fdc1"),
     "step5": ("step5-mc-original-min", 3, 19871, [4096, 352, 8, 1536, 91],
               "1e7748a55ba36be8d374a001b7bc7c4829f315e17120c3bfc257ac41cdf2da89"),
-    "qwen4_moe": ("qwen4-fitqp-k3", 1, 19873, [2048, 256, 8, 512, 40],
-                  "b0850ffae2c26f89bb679941e106da03312b3edd906f36de037a3f4d7b141383"),
+    "qwen4_moe": ("qwen4-fitqp-k4", 1, 19873, [2048, 256, 8, 512, 40],
+                  "75e4d3144194b8cb585191340d977a30388cf2d9e9178bdd4322c56f2bce8f4e"),
 }
 
 # Bind each CheckpointIdentity above to its selected release before any WIP
@@ -35,7 +35,7 @@ PINS = {
     "glm5": ("wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC", "2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e", "original"),
     "mimo_v2": ("XiaomiMiMo/MiMo-V2.6-Flash-MOPD", "2479e2d0029eca9a34cc7e7f55a121925f81908e", "original"),
     "step5": ("wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC", "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4", "original"),
-    "qwen4_moe": ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC", "a89437df8bdaef4d3525be1c33019e5ac1d32293", "k6-compact"),
+    "qwen4_moe": ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC", "7a2c9992eb056754df4e73177d2b74fa3ebc054f", "k6-compact"),
 }
 
 
@@ -135,7 +135,7 @@ def card(family):
     name, world, port, _, _ = CARDS[family]
     if family == "qwen4_moe":
         entry = dict(name=name, family=family, gpus=[1], sparks=["ostrich"],
-                     config="examples/configs/qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark.config",
+                     config="examples/configs/qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config",
                      set=dict(ADDR="0.0.0.0:8773", EXPERT_PORT=str(port), COORDINATOR_GPUS="1",
                               SPARK_COUNT="1", SPARK_0_HOST="ostrich", SPARK_0_LANE_A="10.55.0.1"))
     else:

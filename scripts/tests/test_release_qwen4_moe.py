@@ -104,16 +104,15 @@ def test_release_scope_adds_only_the_fitq_packages(release, grown):
     changed, wanted = _added(release, *grown[:2])
     assert changed == {
         "QWEN4_MOE_AOT": ({"ON"}, {"OFF"}),
-        "EXPERT_FAMILIES": ({"glmf:exl3-k46-fitq", "qwen4moe:exl3-k23q3-fitq", "qwen4moe:exl3-k46-fitq"}, set()),
+        "EXPERT_FAMILIES": ({"glmf:exl3-k46-fitq", "qwen4moe:exl3-k46-fitq"}, set()),
         "GENERIC_SPARK_COUNTS": ({"glmf:fitq=2", "glmf:fitq=4", "glmf:fitq=8", "qwen4moe=1",
                                   "qwen4moe:fitq=1", "qwen4moe:fitq=2", "qwen4moe:fitq=4"}, set()),
     }
-    assert len(wanted) == 6
-    for pair in ("k23q3", "k46"):
-        package = f"qwen4moe:exl3-{pair}-fitq"
-        spark, dual = (wanted[f"qwen4-moe-{pair}-fitq-export-{layout}"] for layout in ("1rtx-1spark", "2rtx"))
-        assert spark["experts"] == spark["spark_experts"] == dual["experts"] == [package] and dual["dual"]
-        assert spark["spark_layouts"] == {package: ["tp1-rank0"]}
+    assert len(wanted) == 4
+    package = "qwen4moe:exl3-k46-fitq"
+    spark, dual = (wanted[f"qwen4-moe-k46-fitq-export-{layout}"] for layout in ("1rtx-1spark", "2rtx"))
+    assert spark["experts"] == spark["spark_experts"] == dual["experts"] == [package] and dual["dual"]
+    assert spark["spark_layouts"] == {package: ["tp1-rank0"]}
     assert wanted["glmf-fitq-k4-export-min"]["spark_layouts"] == {"glmf:exl3-k46-fitq": ["tp2-rank0", "tp2-rank1"]}
 
 

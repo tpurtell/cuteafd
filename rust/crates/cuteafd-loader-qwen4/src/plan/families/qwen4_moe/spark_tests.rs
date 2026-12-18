@@ -508,11 +508,10 @@ fn mc_spark_layouts_use_each_quants_own_package() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The `FITQ-K3-MC` 1× RTX + 1 Spark layout (`CORE_VIEW=k8-compact` & `original`,
+/// A synthetic FITQ SyAv K3 MC snapshot on 1× RTX + 1 Spark (`CORE_VIEW=k8-compact` & `original`,
 /// `RTX_EXPERT_LAYERS=0`, `SPECULATOR=off`, `DECODE_GRAPHS=off`, #726): plans cleanly with
 /// `fits && native_serving_admitted`, zero `"other"` items, exact Spark weight arena + SM121
-/// A8/Exact prefill workspace + RDMA owners. Also exercises the pinned real snapshot when
-/// `CUTEAFD_DEPLOYMENT_TEST_HF_HOME` is present.
+/// A8/Exact prefill workspace + RDMA owners.
 #[test]
 fn fitq_k3_mc_k8_1rtx_1spark_card_plans_cleanly_with_exact_spark_owners() -> anyhow::Result<()> {
     use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit_with, placement::families::qwen4::moe_plan::Model};
@@ -632,13 +631,5 @@ fn fitq_k3_mc_k8_1rtx_1spark_card_plans_cleanly_with_exact_spark_owners() -> any
     let synth = tempfile::tempdir()?;
     testing::write_qwen4_moe_mc_snapshot(synth.path(), "fitq", 3);
     check_snapshot(synth.path(), "synthetic")?;
-
-    if let Some(hf_home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") {
-        let real = std::path::PathBuf::from(hf_home)
-            .join("hub/models--wrldsuksgo2mars--Qwen4-35B-A3B-FITQ-K3-MC/snapshots/2d68fa3fd0121564a6088a4d7509b4aa888bc577");
-        if real.is_dir() {
-            check_snapshot(&real, "real-hf-snapshot")?;
-        }
-    }
     Ok(())
 }

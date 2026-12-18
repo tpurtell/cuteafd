@@ -2218,8 +2218,8 @@ def test_build_arms_qwen4_moe_1spark_repro_18790_and_real_wip_sh_dry_run(monkeyp
     import subprocess
 
     hf_home = tmp_path / 'hf'
-    rev = '2d68fa3fd0121564a6088a4d7509b4aa888bc577'
-    model_id = 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC'
+    rev = '3' * 40
+    model_id = 'example/Qwen4-35B-A3B-FITQ-K3-MC'
     _make_qwen4_moe_snapshot(hf_home, model_id, rev, bits=3, codebook='fitq', storage_code='fitq_t3')
     monkeypatch.setenv('HF_HOME', str(hf_home))
     monkeypatch.setenv('HF_HUB_OFFLINE', '1')
@@ -2345,8 +2345,8 @@ def test_wip_sh_explicit_card_scopes_allow_multi_card_union_and_multi_family_sta
     import subprocess
 
     hf_home = tmp_path / 'hf'
-    rev = '2d68fa3fd0121564a6088a4d7509b4aa888bc577'
-    model_id = 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC'
+    rev = '3' * 40
+    model_id = 'example/Qwen4-35B-A3B-FITQ-K3-MC'
     _make_qwen4_moe_snapshot(hf_home, model_id, rev, bits=3, codebook='fitq', storage_code='fitq_t3')
     monkeypatch.setenv('HF_HOME', str(hf_home))
     monkeypatch.setenv('HF_HUB_OFFLINE', '1')
@@ -2489,9 +2489,9 @@ def test_wip_sh_direct_invalid_scopes_fail_closed_with_safe_actionable_diagnosti
     import subprocess
 
     hf_home = tmp_path / 'hf'
-    rev = '2d68fa3fd0121564a6088a4d7509b4aa888bc577'
-    _make_qwen4_moe_snapshot(hf_home, 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC', rev, bits=3, codebook='fitq', storage_code='fitq_t3')
-    _make_qwen4_moe_snapshot(hf_home, 'wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K2-MC', '1' * 40, bits=2, codebook='mcg')
+    rev = '3' * 40
+    _make_qwen4_moe_snapshot(hf_home, 'example/Qwen4-35B-A3B-FITQ-K3-MC', rev, bits=3, codebook='fitq', storage_code='fitq_t3')
+    _make_qwen4_moe_snapshot(hf_home, 'example/Qwen4-35B-A3B-MCG-K2-MC', '1' * 40, bits=2, codebook='mcg')
 
     def write_cfg(name: str, extra: str, spark_count: int) -> Path:
         p = tmp_path / f'{name}.config'
@@ -2502,19 +2502,19 @@ def test_wip_sh_direct_invalid_scopes_fail_closed_with_safe_actionable_diagnosti
     cases = [
         (
             'qwen4-fitq-6spark',
-            f'FAMILY=qwen4_moe\nMODEL_ID=wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}',
+            f'FAMILY=qwen4_moe\nMODEL_ID=example/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}',
             6,
             'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks (got SPARK_COUNT=6)',
         ),
         (
             'qwen4-fitq-3spark',
-            f'FAMILY=qwen4_moe\nMODEL_ID=wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}',
+            f'FAMILY=qwen4_moe\nMODEL_ID=example/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}',
             3,
             'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks (got SPARK_COUNT=3)',
         ),
         (
             'qwen4-mcg-k2-1spark',
-            f'FAMILY=qwen4_moe\nMODEL_ID=wrldsuksgo2mars/Qwen4-35B-A3B-MCG-K2-MC\nMODEL_REVISION={"1" * 40}',
+            f'FAMILY=qwen4_moe\nMODEL_ID=example/Qwen4-35B-A3B-MCG-K2-MC\nMODEL_REVISION={"1" * 40}',
             1,
             'Qwen4 MoE MC routed experts have no Spark layout yet',
         ),
@@ -2562,7 +2562,7 @@ def test_wip_sh_direct_invalid_scopes_fail_closed_with_safe_actionable_diagnosti
     # Privacy check under bash -x: neither matched wildcards nor unknown Hub/proxy stderr may leak private tokens.
     cfg_priv = write_cfg(
         'qwen4-priv',
-        f'FAMILY=qwen4_moe\nMODEL_ID=wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}',
+        f'FAMILY=qwen4_moe\nMODEL_ID=example/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}',
         6,
     )
     secret = 'fake-private-proxy-token-845'
@@ -2598,8 +2598,8 @@ def test_wip_sh_direct_1spark_and_multispark_across_families(tmp_path):
     import subprocess
 
     hf_home = tmp_path / 'hf'
-    rev = '2d68fa3fd0121564a6088a4d7509b4aa888bc577'
-    _make_qwen4_moe_snapshot(hf_home, 'wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC', rev, bits=3, codebook='fitq', storage_code='fitq_t3')
+    rev = '3' * 40
+    _make_qwen4_moe_snapshot(hf_home, 'example/Qwen4-35B-A3B-FITQ-K3-MC', rev, bits=3, codebook='fitq', storage_code='fitq_t3')
 
     def run_direct(label: str, extra: str, spark_count: int, expected_substrs: tuple[str, ...]):
         cfg = tmp_path / f'{label}.config'
@@ -2619,11 +2619,11 @@ def test_wip_sh_direct_1spark_and_multispark_across_families(tmp_path):
         ('WIP AOT scopes (qwen4_moe):', 'CUTEAFD_WIP_QWEN4_MOE_AOT=ON', 'Spark hosts (1): ostrich'),
     )
     run_direct(
-        'qwen4-exl3-2s', f'FAMILY=qwen4_moe\nMODEL_ID=wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}', 2,
+        'qwen4-exl3-2s', f'FAMILY=qwen4_moe\nMODEL_ID=example/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}', 2,
         ('WIP AOT scopes (qwen4_moe):', 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=qwen4moe=2', 'Spark hosts (2): ostrich,dodo'),
     )
     run_direct(
-        'qwen4-exl3-4s', f'FAMILY=qwen4_moe\nMODEL_ID=wrldsuksgo2mars/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}', 4,
+        'qwen4-exl3-4s', f'FAMILY=qwen4_moe\nMODEL_ID=example/Qwen4-35B-A3B-FITQ-K3-MC\nMODEL_REVISION={rev}', 4,
         ('WIP AOT scopes (qwen4_moe):', 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=qwen4moe=4', 'Spark hosts (4): ostrich,dodo,emu,kiwi'),
     )
     run_direct(

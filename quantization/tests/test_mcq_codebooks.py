@@ -48,7 +48,7 @@ TOOL_COMMIT = "c0ffee" + "0" * 34
     ("org/Model-BF16-Base", "mcg", 4, True, "Model-BF16-Base-MCG-K4-MC"),   # only a trailing suffix
     ("org/Model-BF16-BF16", "mcg", 4, False, "Model-BF16-MCG-K4"),    # and only once
     ("test/glm5-flash-tiny", "fitq", 4, True, NAMES["fitq"]),
-    ("Qwen/Qwen4-35B-A3B", "fitq", 2.5, True, "Qwen4-35B-A3B-FITQp-K2P5-MC"),   # FITQ t2p5 (#631)
+    ("org/Model", "fitq", 2.5, True, "Model-FITQp-K2P5-MC"),          # FITQ t2p5 (#631)
 ])
 def test_package_names_put_the_codebook_where_exl3_was(repo, codebook, bits, mc, name):
     assert naming.package_name(repo, codebook, bits, mc=mc) == name

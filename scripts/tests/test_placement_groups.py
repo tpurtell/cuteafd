@@ -57,12 +57,7 @@ def test_dense_union_and_package_owners():
     assert widened["fitq_plain8"]["a8_program"] == "trellis_glm_q_b_tp2_fitq_plain8_k8_a8"
     assert not dense.shared_codebooks(families[:-1]).get(("glm_q_b_tp2", 8))
     assigned = {j[0]: catalog.package_owner(j) for j in JOBS["all"][1:]}
-    k23 = "exl3/exl3-qwen4moe-k23"
-    packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45", "k45-mul1", "k46-fitq")}
-    if k23 in assigned:
-        packages.update({k23, k23 + "-fitq", k23 + "-mul1"})
-    if (q3 := "exl3/exl3-qwen4moe-k23q3-fitq") in assigned:
-        packages.add(q3)
+    packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45-mul1", "k46-fitq", "k23-fitq", "k23q3-fitq")}
     assert len(assigned) == 29 + len(packages)
     assert {k: v for k, v in assigned.items() if "exl3-qwen4moe-" in k} == dict.fromkeys(packages, "qwen")
     assert assigned["exl3/exl3-v41-k2p53-mul1"] == "v41"

@@ -194,18 +194,6 @@
       }
     },
     {
-      "family": "qwen4_moe",
-      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC",
-      "1rtx": {
-        "status": "current",
-        "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-1rtx-qwen4-35b-a3b-fitqp-k3-mc-min"
-      },
-      "2rtx": {
-        "status": "current",
-        "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-2rtx-qwen4-35b-a3b-fitqp-k3-mc-max"
-      }
-    },
-    {
       "family": "mistral_large4",
       "checkpoint": "wrldsuksgo2mars/Mistral-Large-4-EXL3-K4",
       "1rtx": {

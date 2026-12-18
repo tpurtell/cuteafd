@@ -239,12 +239,9 @@ fn flat_experts() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires published Qwen4 FITQp K3 and K4 model shards"]
+#[ignore = "requires published Qwen4 FITQp K4 model shards"]
 fn published_wide_rotations() -> Result<()> {
-    for (tier, revision, shards, code) in [
-        (3, "a89437df8bdaef4d3525be1c33019e5ac1d32293", 3, 1033),
-        (4, "7a2c9992eb056754df4e73177d2b74fa3ebc054f", 4, 4),
-    ] {
+    for (tier, revision, shards, code) in [(4, "7a2c9992eb056754df4e73177d2b74fa3ebc054f", 4, 4)] {
         let path=PathBuf::from(std::env::var_os("HF_HOME").unwrap()).join(format!(
             "hub/models--wrldsuksgo2mars--Qwen4-35B-A3B-FITQp-K{tier}-MC/snapshots/{revision}/experts-00001-of-{shards:05}.safetensors"));
         let headers = read_safetensors_metadata(&path)?;

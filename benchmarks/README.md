@@ -766,10 +766,7 @@ historical recipe; new release launches use the v7 matrix.
 
 ## Qwen4 MoE
 
-- 2026-12-17 · Release smoke · wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC · 1× RTX PRO 6000 @ gpu-powerd 425 W + 1× DGX Spark · build v9.0.0-rc2 · [report](qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark-qwen4-35b-a3b-fitqp-k3-mc-1rtx-1spark/report.svg)
 - 2026-12-17 · Release smoke · wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 425 W + 1× DGX Spark · build v9.0.0-rc2 · [report](qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark-qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark/report.svg)
-- 2026-12-17 · Release smoke · wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC · 2× RTX PRO 6000 @ gpu-powerd 425/425 W · build v9.0.0-rc2 · [report](qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-2rtx-qwen4-35b-a3b-fitqp-k3-mc-max/report.svg)
-- 2026-12-17 · Release smoke · wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K3-MC · 1× RTX PRO 6000 @ gpu-powerd 425 W (425–520) · build v9.0.0-rc2 · [report](qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k3-mc-1rtx-qwen4-35b-a3b-fitqp-k3-mc-min/report.svg)
 - 2026-12-17 · Release smoke · wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 425/425 W · build v9.0.0-rc2 · [report](qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max/report.svg)
 - 2026-12-17 · Release smoke · wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 430 W (425–580) · build v9.0.0-rc2 · [report](qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-1rtx-qwen4-35b-a3b-fitqp-k4-mc-min/report.svg)
 - 2026-12-16 · Release smoke · wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 415 W (250–425) + 1× DGX Spark · build v9.0.0-rc1 · [report](qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-1spark-qwen4-35b-a3b-mul1-1rtx-1spark/report.svg)
