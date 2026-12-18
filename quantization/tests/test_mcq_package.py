@@ -671,6 +671,17 @@ def test_verify_fails_closed_on_changed_bytes(reference, snapshot, tmp_path, stu
     assert exhaustive["source_comparison"] == "exhaustive"
 
 
+def test_a_mix_names_its_codebook_without_a_table_of_its_own_width(snapshot, tmp_path):
+    """A table entry states a width of its own, which the mix's target would replace in the name and provenance."""
+    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebook="fitq")
+    text, mixed = path.read_text(), "expert_widths = [3, 4]\nexpert_target = 3.25\n"
+    path.write_text(mixed + text)
+    assert cli.Recipe.load(path).variants() == [("fitq", 3.25)]
+    path.write_text(mixed + text.replace('codebooks = ["fitq"]', 'codebooks = [{codebook = "fitq", expert_bits = 4}]'))
+    with pytest.raises(ValueError, match="named without a table of its own width"):
+        cli.Recipe.load(path)
+
+
 def test_recipe_is_exactly_the_documented_fields(snapshot, tmp_path):
     path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output")
     recipe = cli.Recipe.load(path)

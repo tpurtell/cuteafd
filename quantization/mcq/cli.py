@@ -124,9 +124,9 @@ class Recipe:
             pairs = mix if isinstance(mix, list) and mix and all(isinstance(pair, list) for pair in mix) else [mix]
             if (not all(isinstance(pair, list) and len(pair) == 2 and all(map(naming.is_width, pair))
                         and pair[0] < pair[1] for pair in pairs) or len({tuple(pair) for pair in pairs}) != len(pairs)
-                    or len(codebooks) != 1 or refit or variants[0][1] != bits):
+                    or len(codebooks) != 1 or not isinstance(codebooks[0], str) or refit):
                 raise ValueError("expert_widths is two widths, the lower one first, or a list of such pairs, for a recipe "
-                                 "with one codebook at expert_bits and no scale refit")
+                                 "with one codebook, named without a table of its own width, and no scale refit")
             if target is None and len(pairs) > 1:
                 raise ValueError("several pairs of expert_widths need an expert_target")
             target = sum(pairs[0]) / 2 if target is None else target
