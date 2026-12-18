@@ -26,7 +26,19 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from .config import BlockSpec, DSAConfig, GDPConfig, MTPConfig, MoEConfig, NemoChonkConfig, VisionConfig
+from .config import (
+    BlockSpec,
+    CoreNumerics,
+    DSAConfig,
+    GDPConfig,
+    MTPConfig,
+    MoEConfig,
+    NemoChonkConfig,
+    RoutedActQuant,
+    VisionConfig,
+    validate_core_numerics,
+    validate_routed_act_quant,
+)
 from .ops import (
     FP8_KV_ROW_BYTES,
     _linear,
@@ -133,6 +145,41 @@ class Checkpoint:
             raise EOFError(f"Short read for {name} in {shard}: {len(buf)} != {nbytes}")
         t = torch.frombuffer(buf, dtype=dtype).reshape(shape).clone()
         return t.to(device) if str(device) != "cpu" else t
+
+    def load_into_bindings(
+        self,
+        bindings: dict[str, torch.Tensor],
+    ) -> None:
+        """Load all bound tensors grouped by shard in ascending byte-offset order."""
+        by_shard: dict[str, list[tuple[int, str, torch.Tensor]]] = {}
+        for name, target in bindings.items():
+            shard = self._weight_map[name]
+            _, hdr = self._read_shard_header(shard)
+            start = int(hdr[name]["data_offsets"][0])
+            by_shard.setdefault(shard, []).append((start, name, target))
+
+        with torch.no_grad():
+            for shard, entries in by_shard.items():
+                data_offset, hdr = self._read_shard_header(shard)
+                entries.sort(key=lambda item: item[0])
+                with (self.snapshot / shard).open("rb") as fp:
+                    for start, name, target in entries:
+                        info = hdr[name]
+                        dtype = _SAFETENSORS_DTYPES[info["dtype"]]
+                        shape = tuple(int(d) for d in info["shape"])
+                        if shape != tuple(target.shape) or dtype != target.dtype:
+                            raise ValueError(
+                                f"Tensor mismatch for {name}: ckpt=({dtype}, {shape}) "
+                                f"vs model=({target.dtype}, {tuple(target.shape)})"
+                            )
+                        end = int(info["data_offsets"][1])
+                        nbytes = end - start
+                        fp.seek(data_offset + start)
+                        buf = bytearray(fp.read(nbytes))
+                        if len(buf) != nbytes:
+                            raise EOFError(f"Short read for {name} in {shard}: {len(buf)} != {nbytes}")
+                        src = torch.frombuffer(buf, dtype=dtype).reshape(shape)
+                        target.copy_(src)
 
 
 def verify_checkpoint_headers(
@@ -266,6 +313,27 @@ class MTPState:
 # Building-Block Modules
 # ---------------------------------------------------------------------------
 
+def _resolve_core_numerics(
+    config: NemoChonkConfig,
+    default_core_numerics: CoreNumerics,
+    core_numerics: CoreNumerics | None,
+    quantize_act: bool | None,
+) -> tuple[CoreNumerics, bool]:
+    """Resolve fail-closed `(core_numerics, use_quantize_act)` for a forward pass.
+
+    - In `'bf16'` mode: completely suppresses `qscale_weight` weight rounding AND
+      MXFP8 dynamic activation quantization (`use_quantize_act=False`).
+    - In `'mxfp8_w8a8'` mode: applies `qscale_weight` MXFP8 weight conversion +
+      dynamic MXFP8 activation quantization (`config.quantization_qdynamic_act`
+      by default when `quantize_act is None`) on `qscale_weight`-paired layers.
+    """
+    mode = validate_core_numerics(default_core_numerics if core_numerics is None else core_numerics)
+    if mode == "bf16":
+        return mode, False
+    use_quantize_act = config.quantization_qdynamic_act if quantize_act is None else bool(quantize_act)
+    return mode, use_quantize_act
+
+
 class ScaledLinear(nn.Module):
     """Unbiased linear projection supporting optional Nano MXFP8 `qscale_weight`."""
 
@@ -290,8 +358,20 @@ class ScaledLinear(nn.Module):
         else:
             self.qscale_weight: torch.Tensor | None = None
 
-    def forward(self, x: torch.Tensor, *, quantize_act: bool = False) -> torch.Tensor:
-        return mxfp8_linear(x, self.weight, self.qscale_weight, quantize_act=quantize_act)
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        core_numerics: CoreNumerics = "bf16",
+        quantize_act: bool | None = None,
+    ) -> torch.Tensor:
+        return mxfp8_linear(
+            x,
+            self.weight,
+            self.qscale_weight,
+            core_numerics=core_numerics,
+            quantize_act=quantize_act,
+        )
 
 
 class WideResidualReadout(nn.Module):
@@ -436,7 +516,8 @@ class DSAIndexer(nn.Module):
         normed: torch.Tensor,
         *,
         state: SparseMQAState | None = None,
-        quantize_act: bool = False,
+        core_numerics: CoreNumerics = "bf16",
+        quantize_act: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         scores, k_fp8, k_scale, k_bf16 = dsa_indexer_scores(
             normed,
@@ -454,6 +535,7 @@ class DSAIndexer(nn.Module):
             q_amax_floor=self.dsa.fp8_indexer_q_amax_floor,
             k_amax_floor=self.dsa.fp8_indexer_k_amax_floor,
             wq_b_qscale=self.wq_b.qscale_weight,
+            core_numerics=core_numerics,
             quantize_act=quantize_act,
             past_k_fp8=None if state is None else state.idx_k_fp8,
             past_k_scale=None if state is None else state.idx_k_scale,
@@ -506,19 +588,22 @@ class SparseMQAAttention(nn.Module):
         *,
         state: SparseMQAState | None = None,
         shared_topk_indices: torch.Tensor | None = None,
-        quantize_act: bool = False,
+        core_numerics: CoreNumerics = "bf16",
+        quantize_act: bool | None = None,
+        fp8_kv_cache: bool | None = None,
     ) -> tuple[torch.Tensor, SparseMQAState, torch.Tensor | None]:
+        mode = validate_core_numerics(core_numerics)
         t_q = normed.shape[0]
-        q = self.wq(normed, quantize_act=quantize_act).reshape(t_q, self.n_heads, self.head_dim)
-        k_new = self.wk(normed, quantize_act=quantize_act).reshape(t_q, self.head_dim)
-        v_new = self.wv(normed, quantize_act=quantize_act).reshape(t_q, self.head_dim)
+        q = self.wq(normed, core_numerics=mode, quantize_act=quantize_act).reshape(t_q, self.n_heads, self.head_dim)
+        k_new = self.wk(normed, core_numerics=mode, quantize_act=quantize_act).reshape(t_q, self.head_dim)
+        v_new = self.wv(normed, core_numerics=mode, quantize_act=quantize_act).reshape(t_q, self.head_dim)
 
         # Compute or reuse top-k indices (`sharing="full"` vs `"shared"`), or run dense causal MQA (`"off"`).
         topk_indices: torch.Tensor | None
         if self.use_sparse:
             if self.indexer is not None:
                 topk_indices, idx_k_fp8, idx_k_scale, idx_k_bf16 = self.indexer(
-                    normed, state=state, quantize_act=quantize_act
+                    normed, state=state, core_numerics=mode, quantize_act=quantize_act
                 )
             else:
                 if shared_topk_indices is None:
@@ -531,8 +616,9 @@ class SparseMQAAttention(nn.Module):
             topk_indices = None
             idx_k_fp8 = idx_k_scale = idx_k_bf16 = None
 
-        # Update KV cache (528-byte FP8 rows on trunk, BF16 on MTP).
-        if self.dsa.fp8_kv_cache:
+        # Update KV cache (528-byte FP8 rows when enabled, else BF16).
+        use_fp8_kv = self.dsa.fp8_kv_cache if fp8_kv_cache is None else bool(fp8_kv_cache)
+        if use_fp8_kv:
             packed_new = quantize_fp8_kv_rows(k_new, v_new, scale_floor=self.dsa.fp8_kv_cache_scale_floor)
             if state is not None and state.kv_fp8 is not None and state.kv_fp8.shape[0] > 0:
                 kv_fp8_all = torch.cat([state.kv_fp8, packed_new], dim=0)
@@ -566,7 +652,11 @@ class SparseMQAAttention(nn.Module):
             attn_out = sparse_mqa_attention(q, k_all, v_all, topk_indices, sm_scale=self.head_dim ** -0.5)
         else:
             attn_out = dense_mqa_attention(q, k_all, v_all, sm_scale=self.head_dim ** -0.5)
-        out = self.wo(attn_out.reshape(t_q, self.n_heads * self.head_dim), quantize_act=quantize_act)
+        out = self.wo(
+            attn_out.reshape(t_q, self.n_heads * self.head_dim),
+            core_numerics=mode,
+            quantize_act=quantize_act,
+        )
         return out, new_state, topk_indices
 
 
@@ -587,10 +677,18 @@ class ClampedReLU2FeedForward(nn.Module):
         self.w1 = ScaledLinear(hidden_size, intermediate_size, has_qscale=has_qscale, dtype=dtype)
         self.w2 = ScaledLinear(intermediate_size, hidden_size, has_qscale=has_qscale, dtype=dtype)
 
-    def forward(self, x: torch.Tensor, *, quantize_act: bool = False) -> torch.Tensor:
-        h = self.w1(x, quantize_act=quantize_act)
-        h = clamped_relu2(h, self.clamp_scale, round_before_relu=True)
-        return self.w2(h, quantize_act=quantize_act)
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        core_numerics: CoreNumerics = "bf16",
+        quantize_act: bool | None = None,
+    ) -> torch.Tensor:
+        mode = validate_core_numerics(core_numerics)
+        h = self.w1(x, core_numerics=mode, quantize_act=quantize_act)
+        # Matches `mlp.py:33-35` (`_clamped_relu2_kernel`): square in FP32, then cast to x.dtype.
+        h = clamped_relu2(h, self.clamp_scale, round_before_relu=False)
+        return self.w2(h, core_numerics=mode, quantize_act=quantize_act)
 
 
 class LatentShortcutMoE(nn.Module):
@@ -680,16 +778,15 @@ class LatentShortcutMoE(nn.Module):
         self,
         routed_input_normed: torch.Tensor,
         *,
-        routed_act_quant: Literal["bf16", "mxfp8"] = "bf16",
+        routed_act_quant: RoutedActQuant = "mxfp8",
     ) -> torch.Tensor:
         """Execute routed branch independently (can legally launch in parallel with attention/GDP).
 
+        `routed_act_quant="mxfp8"` (default, Ask #301 W4A8 baseline) dynamically quantizes
+        both FC1 input and post-`clamped_relu2` FC2 input via block-32 MXFP8 E4M3 + UE8M0.
         `routed_act_quant="bf16"` executes W4A16 (BF16 activations into MXFP4 expert weights).
-        `routed_act_quant="mxfp8"` dynamically quantizes both FC1 input and post-`clamped_relu2`
-        FC2 input via block-32 MXFP8 E4M3 + UE8M0 for Blackwell W4A8 kernel oracle parity.
         """
-        if routed_act_quant not in ("bf16", "mxfp8"):
-            raise ValueError(f"Unsupported routed_act_quant={routed_act_quant!r}")
+        routed_mode = validate_routed_act_quant(routed_act_quant)
         t_len = routed_input_normed.shape[0]
         # Router computes in FP32 (`moe.py:307-313`: GateLinear force_fp32_compute=True).
         router_logits = _linear(routed_input_normed.float(), self.gate.weight.float())
@@ -703,7 +800,7 @@ class LatentShortcutMoE(nn.Module):
         # Down-project into latent space (768 on Nano, 1536 on Flash).
         latent_in = self.routed_expert_down_proj(routed_input_normed)  # [T, latent]
         latent_in_eff = (
-            dequantize_mxfp8_activations(latent_in) if routed_act_quant == "mxfp8" else latent_in.float()
+            dequantize_mxfp8_activations(latent_in) if routed_mode == "mxfp8" else latent_in.float()
         )
 
         # Sparse dispatch only over active experts in this batch.
@@ -716,9 +813,16 @@ class LatentShortcutMoE(nn.Module):
             x_e_eff = latent_in_eff[tok_idx]  # [M_e, latent] FP32
             w1, w2 = self._expert_w1_w2(eid)
             h = _linear(x_e_eff, w1).to(latent_in.dtype)
-            h = clamped_relu2(h, self.clamp_scale, round_before_relu=True)
-            h_eff = dequantize_mxfp8_activations(h) if routed_act_quant == "mxfp8" else h.float()
-            y_e = _linear(h_eff, w2)  # [M_e, latent] FP32
+            # Matches `humming/activation.py:101-105` & `moe.py:197-199`: round tanh-clamped
+            # output to BF16 before ReLU, then square in FP32 directly into MXFP8 activation quant.
+            h_act = clamped_relu2(
+                h,
+                self.clamp_scale,
+                round_before_relu=True,
+                out_dtype=torch.float32 if routed_mode == "mxfp8" else latent_in.dtype,
+            )
+            h_eff = dequantize_mxfp8_activations(h_act) if routed_mode == "mxfp8" else h_act.float()
+            y_e = _linear(h_eff, w2).to(latent_in.dtype).float()  # [M_e, latent]
             w_tok = topk_weights[tok_idx, slot_idx].unsqueeze(-1)
             combined.index_add_(0, tok_idx, y_e * w_tok)
 
@@ -726,20 +830,27 @@ class LatentShortcutMoE(nn.Module):
         routed_latent = rms_norm(combined.to(latent_in.dtype), self.routed_expert_norm_weight, self.norm_eps)
         return self.routed_expert_up_proj(routed_latent)
 
-    def forward_shared(self, ffn_input: torch.Tensor, *, quantize_act: bool = False) -> torch.Tensor:
-        return self.shared_experts(ffn_input, quantize_act=quantize_act)
+    def forward_shared(
+        self,
+        ffn_input: torch.Tensor,
+        *,
+        core_numerics: CoreNumerics = "bf16",
+        quantize_act: bool | None = None,
+    ) -> torch.Tensor:
+        return self.shared_experts(ffn_input, core_numerics=core_numerics, quantize_act=quantize_act)
 
     def forward(
         self,
         ffn_input: torch.Tensor,
         routed_input_normed: torch.Tensor,
         *,
-        quantize_act: bool = False,
-        routed_act_quant: Literal["bf16", "mxfp8"] = "bf16",
+        core_numerics: CoreNumerics = "bf16",
+        quantize_act: bool | None = None,
+        routed_act_quant: RoutedActQuant = "mxfp8",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return (
             self.forward_routed(routed_input_normed, routed_act_quant=routed_act_quant),
-            self.forward_shared(ffn_input, quantize_act=quantize_act),
+            self.forward_shared(ffn_input, core_numerics=core_numerics, quantize_act=quantize_act),
         )
 
 
@@ -751,10 +862,15 @@ class NemoChonkDecoderLayer(nn.Module):
         config: NemoChonkConfig,
         spec: BlockSpec,
         dtype: torch.dtype = torch.bfloat16,
+        *,
+        core_numerics: CoreNumerics | None = None,
     ) -> None:
         super().__init__()
         self.config = config
         self.spec = spec
+        self.core_numerics: CoreNumerics = validate_core_numerics(
+            config.core_numerics if core_numerics is None else core_numerics
+        )
         d = config.dim
         s = config.wide_residual.num_residuals
         mf = config.wide_residual.max_forget
@@ -817,9 +933,10 @@ class NemoChonkDecoderLayer(nn.Module):
         shared_topk_indices: torch.Tensor | None = None,
         gdp_mode: Literal["recurrent", "chunked"] = "recurrent",
         gdp_chunk_size: int = 64,
+        core_numerics: CoreNumerics | None = None,
         quantize_act: bool | None = None,
         routed_first: bool = False,
-        routed_act_quant: Literal["bf16", "mxfp8"] = "bf16",
+        routed_act_quant: RoutedActQuant = "mxfp8",
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run one decoder block.
 
@@ -827,7 +944,10 @@ class NemoChonkDecoderLayer(nn.Module):
         pre-attention `residual_streams`, proving mathematical equivalence to sequential order.
         """
         eps = self.config.norm_eps
-        use_quantize_act = self.config.quantization_qdynamic_act if quantize_act is None else quantize_act
+        core_mode, use_quantize_act = _resolve_core_numerics(
+            self.config, self.core_numerics, core_numerics, quantize_act
+        )
+        routed_mode = validate_routed_act_quant(routed_act_quant)
 
         # Both mixer and shortcut MoE read pre-attention residual_streams!
         attn_in = self.attention_wide_residual.read_normed(residual_streams, self.attention_norm_weight, eps)
@@ -843,7 +963,7 @@ class NemoChonkDecoderLayer(nn.Module):
         if routed_first and isinstance(self.mlp, LatentShortcutMoE):
             assert shortcut_in is not None
             precomputed_routed = self.mlp.forward_routed(
-                shortcut_in, routed_act_quant=routed_act_quant
+                shortcut_in, routed_act_quant=routed_mode
             )
 
         # Mixer (GDP or DSA Sparse / Dense MQA)
@@ -861,6 +981,7 @@ class NemoChonkDecoderLayer(nn.Module):
                 attn_in,
                 state=prev_mqa,
                 shared_topk_indices=shared_topk_indices,
+                core_numerics=core_mode,
                 quantize_act=use_quantize_act,
             )
             if cache is not None:
@@ -878,17 +999,21 @@ class NemoChonkDecoderLayer(nn.Module):
                 assert shortcut_in is not None
                 if precomputed_routed is not None:
                     routed_out = precomputed_routed
-                    shared_out = self.mlp.forward_shared(ffn_in, quantize_act=use_quantize_act)
+                    shared_out = self.mlp.forward_shared(
+                        ffn_in, core_numerics=core_mode, quantize_act=use_quantize_act
+                    )
                 else:
                     routed_out, shared_out = self.mlp(
                         ffn_in,
                         shortcut_in,
+                        core_numerics=core_mode,
                         quantize_act=use_quantize_act,
-                        routed_act_quant=routed_act_quant,
+                        routed_act_quant=routed_mode,
                     )
-                ffn_out = (routed_out.float() + shared_out.float()).to(ffn_in.dtype)
+                # Match `wide_residual.py:165-173`: accumulate routed + shared in FP32 before write.
+                ffn_out = routed_out.float() + shared_out.float()
             else:
-                ffn_out = self.mlp(ffn_in, quantize_act=use_quantize_act)
+                ffn_out = self.mlp(ffn_in, core_numerics=core_mode, quantize_act=use_quantize_act)
             residual_streams = self.ffn_wide_residual.write(residual_streams, ffn_out)
 
         return residual_streams, next_topk
@@ -897,11 +1022,25 @@ class NemoChonkDecoderLayer(nn.Module):
 class NemoChonkModel(nn.Module):
     """NemoChonk decoder trunk (embeddings -> 3-stream wide residual blocks -> readout + norm)."""
 
-    def __init__(self, config: NemoChonkConfig, dtype: torch.dtype = torch.bfloat16) -> None:
+    def __init__(
+        self,
+        config: NemoChonkConfig,
+        dtype: torch.dtype = torch.bfloat16,
+        *,
+        core_numerics: CoreNumerics | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
+        self.core_numerics: CoreNumerics = validate_core_numerics(
+            config.core_numerics if core_numerics is None else core_numerics
+        )
         self.embed_tokens = nn.Parameter(torch.empty((config.vocab_size, config.dim), dtype=dtype), requires_grad=False)
-        self.layers = nn.ModuleList([NemoChonkDecoderLayer(config, spec, dtype=dtype) for spec in config.blocks])
+        self.layers = nn.ModuleList(
+            [
+                NemoChonkDecoderLayer(config, spec, dtype=dtype, core_numerics=self.core_numerics)
+                for spec in config.blocks
+            ]
+        )
         self.wide_residual_readout = WideResidualReadout(config.wide_residual.num_residuals, dtype=dtype)
         self.norm_weight = nn.Parameter(torch.ones(config.dim, dtype=dtype), requires_grad=False)
 
@@ -916,19 +1055,25 @@ class NemoChonkModel(nn.Module):
         cache: NemoChonkKVCache | None = None,
         gdp_mode: Literal["recurrent", "chunked"] = "recurrent",
         gdp_chunk_size: int = 64,
+        core_numerics: CoreNumerics | None = None,
         quantize_act: bool | None = None,
         routed_first: bool = False,
-        routed_act_quant: Literal["bf16", "mxfp8"] = "bf16",
-    ) -> torch.Tensor:
+        routed_act_quant: RoutedActQuant = "mxfp8",
+        return_block_outputs: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if inputs_embeds is None:
             if input_ids is None:
                 raise ValueError("Provide either input_ids or inputs_embeds")
             hidden = self.embed(input_ids)
         else:
             hidden = inputs_embeds
-        use_quantize_act = self.config.quantization_qdynamic_act if quantize_act is None else quantize_act
+        core_mode, use_quantize_act = _resolve_core_numerics(
+            self.config, self.core_numerics, core_numerics, quantize_act
+        )
+        routed_mode = validate_routed_act_quant(routed_act_quant)
         streams = hidden.repeat(1, self.config.wide_residual.num_residuals)
         shared_topk: torch.Tensor | None = None
+        block_outputs: list[torch.Tensor] | None = [] if return_block_outputs else None
         for layer in self.layers:
             streams, shared_topk = layer(
                 streams,
@@ -936,20 +1081,35 @@ class NemoChonkModel(nn.Module):
                 shared_topk_indices=shared_topk,
                 gdp_mode=gdp_mode,
                 gdp_chunk_size=gdp_chunk_size,
+                core_numerics=core_mode,
                 quantize_act=use_quantize_act,
                 routed_first=routed_first,
-                routed_act_quant=routed_act_quant,
+                routed_act_quant=routed_mode,
             )
-        return self.wide_residual_readout.read_normed(streams, self.norm_weight, self.config.norm_eps)
+            if block_outputs is not None:
+                block_outputs.append(streams.detach().clone())
+        out = self.wide_residual_readout.read_normed(streams, self.norm_weight, self.config.norm_eps)
+        if block_outputs is not None:
+            return out, block_outputs
+        return out
 
 
 class NemoChonkForCausalLM(nn.Module):
     """Text-only NemoChonk CausalLM with exact FP32 unembedding (`unemb_logits_in_fp32`)."""
 
-    def __init__(self, config: NemoChonkConfig, dtype: torch.dtype = torch.bfloat16) -> None:
+    def __init__(
+        self,
+        config: NemoChonkConfig,
+        dtype: torch.dtype = torch.bfloat16,
+        *,
+        core_numerics: CoreNumerics | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
-        self.model = NemoChonkModel(config, dtype=dtype)
+        self.core_numerics: CoreNumerics = validate_core_numerics(
+            config.core_numerics if core_numerics is None else core_numerics
+        )
+        self.model = NemoChonkModel(config, dtype=dtype, core_numerics=self.core_numerics)
         if config.tied_embeddings:
             self.lm_head_weight = self.model.embed_tokens
         else:
@@ -970,25 +1130,48 @@ class NemoChonkForCausalLM(nn.Module):
         cache: NemoChonkKVCache | None = None,
         gdp_mode: Literal["recurrent", "chunked"] = "recurrent",
         gdp_chunk_size: int = 64,
+        core_numerics: CoreNumerics | None = None,
         quantize_act: bool | None = None,
         routed_first: bool = False,
-        routed_act_quant: Literal["bf16", "mxfp8"] = "bf16",
+        routed_act_quant: RoutedActQuant = "mxfp8",
         return_hidden_states: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        use_quantize_act = self.config.quantization_qdynamic_act if quantize_act is None else quantize_act
-        hidden = self.model(
+        return_block_outputs: bool = False,
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, list[torch.Tensor]]
+        | tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]
+    ):
+        core_mode, use_quantize_act = _resolve_core_numerics(
+            self.config, self.core_numerics, core_numerics, quantize_act
+        )
+        routed_mode = validate_routed_act_quant(routed_act_quant)
+        model_out = self.model(
             input_ids,
             inputs_embeds=inputs_embeds,
             cache=cache,
             gdp_mode=gdp_mode,
             gdp_chunk_size=gdp_chunk_size,
+            core_numerics=core_mode,
             quantize_act=use_quantize_act,
             routed_first=routed_first,
-            routed_act_quant=routed_act_quant,
+            routed_act_quant=routed_mode,
+            return_block_outputs=return_block_outputs,
         )
+        if return_block_outputs:
+            assert isinstance(model_out, tuple)
+            hidden, block_outputs = model_out
+        else:
+            assert isinstance(model_out, torch.Tensor)
+            hidden = model_out
+            block_outputs = None
         logits = self.compute_logits(hidden)
+        if return_hidden_states and block_outputs is not None:
+            return logits, hidden, block_outputs
         if return_hidden_states:
             return logits, hidden
+        if block_outputs is not None:
+            return logits, block_outputs
         return logits
 
     @classmethod
@@ -997,6 +1180,7 @@ class NemoChonkForCausalLM(nn.Module):
         snapshot: str | Path,
         *,
         device: torch.device | str = "cpu",
+        core_numerics: CoreNumerics = "bf16",
     ) -> "NemoChonkForCausalLM":
         """Load the text CausalLM trunk directly from `params.json` + consolidated safetensors."""
         return NemoChonkForConditionalGeneration.from_checkpoint(
@@ -1004,6 +1188,7 @@ class NemoChonkForCausalLM(nn.Module):
             include_mtp=False,
             include_vision=False,
             device=device,
+            core_numerics=core_numerics,
         ).language_model
 
 
@@ -1019,10 +1204,15 @@ class NemoChonkMTPDecoderLayer(nn.Module):
         config: NemoChonkConfig,
         mtp: MTPConfig,
         dtype: torch.dtype = torch.bfloat16,
+        *,
+        core_numerics: CoreNumerics | None = None,
     ) -> None:
         super().__init__()
         self.config = config
         self.mtp = mtp
+        self.core_numerics: CoreNumerics = validate_core_numerics(
+            config.core_numerics if core_numerics is None else core_numerics
+        )
         d = config.dim
         mxfp8 = config.has_mxfp8_core
         scale_attn = mxfp8 and bool(config.quantization and config.quantization.quantize_attn_projections)
@@ -1072,11 +1262,16 @@ class NemoChonkMTPDecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         *,
         state: SparseMQAState | None = None,
+        core_numerics: CoreNumerics | None = None,
         quantize_act: bool | None = None,
-        routed_act_quant: Literal["bf16", "mxfp8"] = "bf16",
+        routed_act_quant: RoutedActQuant = "mxfp8",
+        fp8_kv_cache: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, SparseMQAState]:
         eps = self.config.norm_eps
-        use_quantize_act = self.config.quantization_qdynamic_act if quantize_act is None else quantize_act
+        core_mode, use_quantize_act = _resolve_core_numerics(
+            self.config, self.core_numerics, core_numerics, quantize_act
+        )
+        routed_mode = validate_routed_act_quant(routed_act_quant)
         if residual is None:
             residual = hidden_states
             normed_attn = rms_norm(hidden_states, self.attention_norm_weight, eps)
@@ -1085,7 +1280,13 @@ class NemoChonkMTPDecoderLayer(nn.Module):
             normed_attn = rms_norm(residual, self.attention_norm_weight, eps)
 
         shortcut_in = residual if self.has_shortcut else None
-        attn_out, new_state, _ = self.self_attn(normed_attn, state=state, quantize_act=use_quantize_act)
+        attn_out, new_state, _ = self.self_attn(
+            normed_attn,
+            state=state,
+            core_numerics=core_mode,
+            quantize_act=use_quantize_act,
+            fp8_kv_cache=fp8_kv_cache,
+        )
 
         residual = (attn_out.float() + residual.float()).to(hidden_states.dtype)
         normed_ffn = rms_norm(residual, self.ffn_norm_weight, eps)
@@ -1099,24 +1300,34 @@ class NemoChonkMTPDecoderLayer(nn.Module):
             routed_out, shared_out = self.mlp(
                 normed_ffn,
                 routed_in,
+                core_numerics=core_mode,
                 quantize_act=use_quantize_act,
-                routed_act_quant=routed_act_quant,
+                routed_act_quant=routed_mode,
             )
             ffn_out = (routed_out.float() + shared_out.float()).to(hidden_states.dtype)
         else:
-            ffn_out = self.mlp(normed_ffn, quantize_act=use_quantize_act)
+            ffn_out = self.mlp(normed_ffn, core_numerics=core_mode, quantize_act=use_quantize_act)
         return ffn_out, residual, new_state
 
 
 class NemoChonkMTP(nn.Module):
     """Native sequential MTP drafter (`n_layers=1`, `depth=3`, shared embed/lm_head)."""
 
-    def __init__(self, config: NemoChonkConfig, dtype: torch.dtype = torch.bfloat16) -> None:
+    def __init__(
+        self,
+        config: NemoChonkConfig,
+        dtype: torch.dtype = torch.bfloat16,
+        *,
+        core_numerics: CoreNumerics | None = None,
+    ) -> None:
         super().__init__()
         if config.mtp is None:
             raise ValueError("Config has no mtp block")
         self.config = config
         self.mtp = config.mtp
+        self.core_numerics: CoreNumerics = validate_core_numerics(
+            config.core_numerics if core_numerics is None else core_numerics
+        )
         d = config.dim
 
         if self.mtp.norm_strategy == "megatron":
@@ -1128,7 +1339,10 @@ class NemoChonkMTP(nn.Module):
 
         self.mtp_linear = ScaledLinear(2 * d, d, has_qscale=config.has_mxfp8_core, dtype=dtype)
         self.layers = nn.ModuleList(
-            [NemoChonkMTPDecoderLayer(config, self.mtp, dtype=dtype) for _ in range(self.mtp.n_layers)]
+            [
+                NemoChonkMTPDecoderLayer(config, self.mtp, dtype=dtype, core_numerics=self.core_numerics)
+                for _ in range(self.mtp.n_layers)
+            ]
         )
         self.mtp_norm_weight = nn.Parameter(torch.ones(d, dtype=dtype), requires_grad=False)
 
@@ -1138,19 +1352,26 @@ class NemoChonkMTP(nn.Module):
         hidden_states: torch.Tensor,
         *,
         state: MTPState | None = None,
+        core_numerics: CoreNumerics | None = None,
         quantize_act: bool | None = None,
-        routed_act_quant: Literal["bf16", "mxfp8"] = "bf16",
+        routed_act_quant: RoutedActQuant = "mxfp8",
+        fp8_kv_cache: bool | None = None,
     ) -> torch.Tensor:
         """One sequential MTP pass producing the next hidden state `[T, D]`."""
         eps = self.config.norm_eps
-        use_quantize_act = self.config.quantization_qdynamic_act if quantize_act is None else quantize_act
+        core_mode, use_quantize_act = _resolve_core_numerics(
+            self.config, self.core_numerics, core_numerics, quantize_act
+        )
+        routed_mode = validate_routed_act_quant(routed_act_quant)
         e = inputs_embeds
         h = hidden_states
         if self.norm_e_weight is not None:
             assert self.norm_h_weight is not None
             e = rms_norm(e, self.norm_e_weight, eps)
             h = rms_norm(h, self.norm_h_weight, eps)
-        x = self.mtp_linear(torch.cat([e, h], dim=-1), quantize_act=use_quantize_act)
+        x = self.mtp_linear(
+            torch.cat([e, h], dim=-1), core_numerics=core_mode, quantize_act=use_quantize_act
+        )
         residual: torch.Tensor | None = None
         for idx, layer in enumerate(self.layers):
             prev = None if state is None else state.layer_states.get(idx)
@@ -1158,8 +1379,10 @@ class NemoChonkMTP(nn.Module):
                 x,
                 residual,
                 state=prev,
+                core_numerics=core_mode,
                 quantize_act=use_quantize_act,
-                routed_act_quant=routed_act_quant,
+                routed_act_quant=routed_mode,
+                fp8_kv_cache=fp8_kv_cache,
             )
             if state is not None:
                 state.layer_states[idx] = new_layer_state
@@ -1175,8 +1398,10 @@ class NemoChonkMTP(nn.Module):
         *,
         steps: int | None = None,
         state: MTPState | None = None,
+        core_numerics: CoreNumerics | None = None,
         quantize_act: bool | None = None,
-        routed_act_quant: Literal["bf16", "mxfp8"] = "bf16",
+        routed_act_quant: RoutedActQuant = "mxfp8",
+        fp8_kv_cache: bool | None = None,
     ) -> tuple[list[int], list[torch.Tensor]]:
         """Greedy sequential rollout of `steps` (default `mtp.depth = 3`) draft tokens."""
         n_steps = self.mtp.depth if steps is None else steps
@@ -1191,8 +1416,10 @@ class NemoChonkMTP(nn.Module):
                 emb,
                 cur_h,
                 state=rollout_state,
+                core_numerics=core_numerics,
                 quantize_act=quantize_act,
                 routed_act_quant=routed_act_quant,
+                fp8_kv_cache=fp8_kv_cache,
             )
             logits = lm.compute_logits(cur_h)
             tok = int(logits.argmax(dim=-1).item())
@@ -1348,12 +1575,20 @@ class NemoChonkForConditionalGeneration(nn.Module):
         include_mtp: bool = True,
         include_vision: bool = True,
         dtype: torch.dtype = torch.bfloat16,
+        core_numerics: CoreNumerics | None = None,
     ) -> None:
         super().__init__()
         self.config = config
-        self.language_model = NemoChonkForCausalLM(config, dtype=dtype)
+        self.core_numerics: CoreNumerics = validate_core_numerics(
+            config.core_numerics if core_numerics is None else core_numerics
+        )
+        self.language_model = NemoChonkForCausalLM(
+            config, dtype=dtype, core_numerics=self.core_numerics
+        )
         self.mtp: NemoChonkMTP | None = (
-            NemoChonkMTP(config, dtype=dtype) if include_mtp and config.mtp is not None else None
+            NemoChonkMTP(config, dtype=dtype, core_numerics=self.core_numerics)
+            if include_mtp and config.mtp is not None
+            else None
         )
         self.vision_encoder: PixtralVisionEncoder | None = (
             PixtralVisionEncoder(config.vision, config.dim, config.norm_eps, dtype=dtype)
@@ -1381,11 +1616,18 @@ class NemoChonkForConditionalGeneration(nn.Module):
         cache: NemoChonkKVCache | None = None,
         gdp_mode: Literal["recurrent", "chunked"] = "recurrent",
         gdp_chunk_size: int = 64,
+        core_numerics: CoreNumerics | None = None,
         quantize_act: bool | None = None,
         routed_first: bool = False,
-        routed_act_quant: Literal["bf16", "mxfp8"] = "bf16",
+        routed_act_quant: RoutedActQuant = "mxfp8",
         return_hidden_states: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return_block_outputs: bool = False,
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, list[torch.Tensor]]
+        | tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]
+    ):
         """Run text-only or multimodal conditional generation forward pass.
 
         When `images` is `None`, delegates directly to `self.language_model`.
@@ -1393,6 +1635,9 @@ class NemoChonkForConditionalGeneration(nn.Module):
         and splices the resulting embeddings into token embeddings at validated
         `config.vision.image_token_id` placeholder positions.
         """
+        effective_core_numerics = validate_core_numerics(
+            self.core_numerics if core_numerics is None else core_numerics
+        )
         if images is None:
             return self.language_model(
                 input_ids,
@@ -1400,10 +1645,12 @@ class NemoChonkForConditionalGeneration(nn.Module):
                 cache=cache,
                 gdp_mode=gdp_mode,
                 gdp_chunk_size=gdp_chunk_size,
+                core_numerics=effective_core_numerics,
                 quantize_act=quantize_act,
                 routed_first=routed_first,
                 routed_act_quant=routed_act_quant,
                 return_hidden_states=return_hidden_states,
+                return_block_outputs=return_block_outputs,
             )
 
         if isinstance(images, torch.Tensor):
@@ -1424,10 +1671,12 @@ class NemoChonkForConditionalGeneration(nn.Module):
                 cache=cache,
                 gdp_mode=gdp_mode,
                 gdp_chunk_size=gdp_chunk_size,
+                core_numerics=effective_core_numerics,
                 quantize_act=quantize_act,
                 routed_first=routed_first,
                 routed_act_quant=routed_act_quant,
                 return_hidden_states=return_hidden_states,
+                return_block_outputs=return_block_outputs,
             )
 
         if self.vision_encoder is None or self.config.vision is None:
@@ -1469,10 +1718,12 @@ class NemoChonkForConditionalGeneration(nn.Module):
             cache=cache,
             gdp_mode=gdp_mode,
             gdp_chunk_size=gdp_chunk_size,
+            core_numerics=effective_core_numerics,
             quantize_act=quantize_act,
             routed_first=routed_first,
             routed_act_quant=routed_act_quant,
             return_hidden_states=return_hidden_states,
+            return_block_outputs=return_block_outputs,
         )
 
     def checkpoint_tensor_bindings(self) -> dict[str, torch.Tensor]:
@@ -1636,23 +1887,24 @@ class NemoChonkForConditionalGeneration(nn.Module):
         include_mtp: bool = True,
         include_vision: bool = True,
         device: torch.device | str = "cpu",
+        core_numerics: CoreNumerics = "bf16",
     ) -> "NemoChonkForConditionalGeneration":
         """Load a full NemoChonk checkpoint directly from `params.json` + consolidated safetensors."""
+        validated_mode = validate_core_numerics(core_numerics)
         ckpt = Checkpoint(snapshot)
-        model = cls(ckpt.config, include_mtp=include_mtp, include_vision=include_vision).to(device)
+        cfg = NemoChonkConfig.from_file(Path(snapshot) / "params.json", core_numerics=validated_mode)
+        with torch.device(device):
+            model = cls(
+                cfg,
+                include_mtp=include_mtp,
+                include_vision=include_vision,
+                core_numerics=validated_mode,
+            )
         bindings = model.checkpoint_tensor_bindings()
         actual_keys = ckpt.keys()
         expected_keys = set(bindings.keys())
         missing = sorted(expected_keys - actual_keys)
         if missing:
             raise KeyError(f"Checkpoint {snapshot} missing {len(missing)} expected keys: {missing[:8]}")
-        with torch.no_grad():
-            for name, target in bindings.items():
-                src = ckpt.read_tensor(name, device=device)
-                if src.shape != target.shape or src.dtype != target.dtype:
-                    raise ValueError(
-                        f"Tensor mismatch for {name}: ckpt=({src.dtype}, {tuple(src.shape)}) "
-                        f"vs model=({target.dtype}, {tuple(target.shape)})"
-                    )
-                target.copy_(src)
+        ckpt.load_into_bindings(bindings)
         return model

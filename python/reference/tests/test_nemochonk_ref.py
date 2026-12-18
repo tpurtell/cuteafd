@@ -46,6 +46,7 @@ from families.nemochonk import (  # noqa: E402
     dequantize_mxfp8_weight,
     gdp_chunked,
     gdp_recurrent,
+    mxfp8_linear,
     mxfp8_scale_exponents,
     parse_hybrid_layer_pattern,
     quantize_activations_mxfp8,
@@ -529,9 +530,10 @@ def test_end_to_end_tiny_nano_and_flash_models_with_mtp_and_vision(variant: str)
 
     tokens = torch.tensor([2, 11, 23, 7, 45, 61, 19, 88, 5], dtype=torch.long)
     with torch.no_grad():
-        # Full prefill
+        # Full prefill under both default "bf16" and opt-in "mxfp8_w8a8"
+        cmode = "mxfp8_w8a8" if variant == "nano" else "bf16"
         logits_full, hidden_full = model.language_model(
-            tokens, return_hidden_states=True, quantize_act=(variant == "nano")
+            tokens, return_hidden_states=True, core_numerics=cmode
         )
         assert logits_full.dtype == torch.float32
         assert logits_full.shape == (tokens.shape[0], cfg.vocab_size)
@@ -539,17 +541,17 @@ def test_end_to_end_tiny_nano_and_flash_models_with_mtp_and_vision(variant: str)
         # Prefill prefix (5 tokens) -> clone cache -> decode suffix one token at a time
         cache = NemoChonkKVCache()
         logits_pre, _ = model.language_model(
-            tokens[:5], cache=cache, return_hidden_states=True, quantize_act=(variant == "nano")
+            tokens[:5], cache=cache, return_hidden_states=True, core_numerics=cmode
         )
         snap = cache.clone()
         # Corrupt live cache to verify snapshot restore independence
-        model.language_model(torch.tensor([99, 100]), cache=cache, quantize_act=(variant == "nano"))
+        model.language_model(torch.tensor([99, 100]), cache=cache, core_numerics=cmode)
 
         restored = snap.clone()
         step_logits = [logits_pre]
         for t in range(5, tokens.shape[0]):
             lt, _ = model.language_model(
-                tokens[t : t + 1], cache=restored, return_hidden_states=True, quantize_act=(variant == "nano")
+                tokens[t : t + 1], cache=restored, return_hidden_states=True, core_numerics=cmode
             )
             step_logits.append(lt)
         logits_inc = torch.cat(step_logits, dim=0)
@@ -565,7 +567,7 @@ def test_end_to_end_tiny_nano_and_flash_models_with_mtp_and_vision(variant: str)
             model.language_model.model.embed(tokens[1:]),
             hidden_full[:-1],
             state=mtp_state,
-            quantize_act=(variant == "nano"),
+            core_numerics=cmode,
         )
         first_tok = logits_full[-1].argmax()
         draft_ids, draft_logits = model.mtp.draft_rollout(
@@ -573,7 +575,7 @@ def test_end_to_end_tiny_nano_and_flash_models_with_mtp_and_vision(variant: str)
             hidden_full[-1],
             first_tok,
             state=mtp_state,
-            quantize_act=(variant == "nano"),
+            core_numerics=cmode,
         )
         assert len(draft_ids) == 3 and len(draft_logits) == 3
         assert all(dl.dtype == torch.float32 and dl.shape == (cfg.vocab_size,) for dl in draft_logits)
@@ -698,11 +700,18 @@ def test_consolidated_safetensors_disk_load_roundtrip(tmp_path: Path, variant: s
 
     loaded = NemoChonkForConditionalGeneration.from_checkpoint(snap, include_mtp=True, include_vision=True)
     loaded_lm = NemoChonkForCausalLM.from_checkpoint(snap)
+    loaded_fp8 = NemoChonkForCausalLM.from_checkpoint(snap, core_numerics="mxfp8_w8a8")
+    with pytest.raises(ValueError, match="Unsupported core_numerics"):
+        NemoChonkForCausalLM.from_checkpoint(snap, core_numerics="invalid")  # type: ignore[arg-type]
     tokens = torch.tensor([1, 4, 15, 29, 7], dtype=torch.long)
     with torch.no_grad():
         assert torch.equal(
-            src.language_model(tokens, quantize_act=(variant == "nano")),
-            loaded.language_model(tokens, quantize_act=(variant == "nano")),
+            src.language_model(tokens, core_numerics="mxfp8_w8a8"),
+            loaded.language_model(tokens, core_numerics="mxfp8_w8a8"),
+        )
+        assert torch.equal(
+            src.language_model(tokens, core_numerics="mxfp8_w8a8"),
+            loaded_fp8(tokens),
         )
         assert torch.equal(src(tokens), loaded(tokens))
         assert torch.equal(src.language_model(tokens), loaded_lm(tokens))
@@ -1089,32 +1098,136 @@ def test_causal_conv1d_silu_and_gdp_one_tap_kernel_cached_multistep():
         assert torch.equal(torch.cat(ys, dim=0), full_y)
 
 
-def test_default_quantize_act_and_routed_moe_mxfp8_w4a8_mode():
-    # 1. Default `quantize_act` follows `cfg.quantization_qdynamic_act` (True on Nano, False on Flash)
+def test_default_core_numerics_bf16_opt_in_mxfp8_w8a8_and_routed_mxfp8_default():
+    import inspect
+
+    # 1. Defaults match Ask #301 Option B: core_numerics="bf16" and routed_act_quant="mxfp8".
     nano_cfg = NemoChonkConfig.from_dict(_tiny_params(variant="nano"))
     flash_cfg = NemoChonkConfig.from_dict(_tiny_params(variant="flash"))
+    assert nano_cfg.core_numerics == "bf16"
+    assert flash_cfg.core_numerics == "bf16"
     assert nano_cfg.quantization_qdynamic_act is True
     assert flash_cfg.quantization_qdynamic_act is False
 
-    nano_model = NemoChonkForConditionalGeneration(nano_cfg, include_mtp=False, include_vision=False)
-    flash_model = NemoChonkForConditionalGeneration(flash_cfg, include_mtp=False, include_vision=False)
+    for fn in (
+        LatentShortcutMoE.forward_routed,
+        LatentShortcutMoE.forward,
+        NemoChonkForCausalLM.forward,
+        NemoChonkForConditionalGeneration.forward,
+    ):
+        assert inspect.signature(fn).parameters["routed_act_quant"].default == "mxfp8"
+
+    nano_model = NemoChonkForConditionalGeneration(nano_cfg, include_mtp=True, include_vision=False)
+    flash_model = NemoChonkForConditionalGeneration(flash_cfg, include_mtp=True, include_vision=False)
     _init_random_model(nano_model, seed=1001)
     _init_random_model(flash_model, seed=1002)
 
     tokens = torch.tensor([1, 9, 22, 5, 31], dtype=torch.long)
     with torch.no_grad():
-        assert torch.equal(nano_model(tokens), nano_model(tokens, quantize_act=True))
-        assert not torch.equal(nano_model(tokens), nano_model(tokens, quantize_act=False))
-        assert torch.equal(flash_model(tokens), flash_model(tokens, quantize_act=False))
+        # 2. Default forward equals explicit core_numerics="bf16" + routed_act_quant="mxfp8".
+        out_default, hidden_default = nano_model(tokens, return_hidden_states=True)
+        out_explicit_bf16 = nano_model(tokens, core_numerics="bf16", routed_act_quant="mxfp8")
+        assert torch.equal(out_default, out_explicit_bf16)
+        # In "bf16" mode, even passing quantize_act=True must suppress activation quantization.
+        assert torch.equal(out_default, nano_model(tokens, core_numerics="bf16", quantize_act=True))
 
-        # 2. LatentShortcutMoE `routed_act_quant="mxfp8"` exact W4A8 oracle parity
+        # 3. Bitwise-identical outputs in "bf16" mode WITH vs WITHOUT qscale_weight — even with
+        # wildly scaled qscale_weight tensors (proving ZERO weight rounding in mxfp8_linear and full model!).
+        torch.manual_seed(1010)
+        x_lin = (torch.randn(5, 64) * 0.7).to(torch.bfloat16)
+        w_lin = (torch.randn(32, 64) * 0.4).to(torch.bfloat16)
+        wild_qscale = torch.full((32, 2), float(2.0 ** 40), dtype=torch.float32)
+        y_lin_no_scale = mxfp8_linear(x_lin, w_lin, None, core_numerics="bf16")
+        y_lin_wild_scale = mxfp8_linear(x_lin, w_lin, wild_qscale, core_numerics="bf16")
+        y_lin_wild_scale_qact = mxfp8_linear(
+            x_lin, w_lin, wild_qscale, core_numerics="bf16", quantize_act=True
+        )
+        assert torch.equal(y_lin_no_scale, y_lin_wild_scale)
+        assert torch.equal(y_lin_no_scale, y_lin_wild_scale_qact)
+
+        # Mutate EVERY qscale_weight buffer on Nano to extreme 2^40 / 2^-40 values -> "bf16" is bitwise identical!
+        saved_qscales: dict[str, torch.Tensor] = {}
+        for name, buf in nano_model.named_buffers():
+            if name.endswith("qscale_weight"):
+                saved_qscales[name] = buf.clone()
+                buf.fill_(float(2.0 ** 40))
+        assert len(saved_qscales) > 0
+        out_bf16_wild_scales = nano_model(tokens, core_numerics="bf16")
+        assert torch.equal(out_default, out_bf16_wild_scales)
+
+        # Also verify MTP in "bf16" mode ignores wild qscale_weight bitwise-identically.
+        assert nano_model.mtp is not None
+        first_tok = out_default[-1].argmax()
+        mtp_ids_wild, mtp_logits_wild = nano_model.mtp.draft_rollout(
+            nano_model.language_model, hidden_default[-1], first_tok, core_numerics="bf16"
+        )
+        # Restore valid qscales and verify bitwise identity in "bf16" mode.
+        for name, buf in nano_model.named_buffers():
+            if name in saved_qscales:
+                buf.copy_(saved_qscales[name])
+        mtp_ids_orig, mtp_logits_orig = nano_model.mtp.draft_rollout(
+            nano_model.language_model, hidden_default[-1], first_tok, core_numerics="bf16"
+        )
+        assert mtp_ids_wild == mtp_ids_orig
+        for lw, lo in zip(mtp_logits_wild, mtp_logits_orig, strict=True):
+            assert torch.equal(lw, lo)
+
+        # Clone Nano without any qscale_weight buffers (all None) -> bitwise identical in "bf16" mode!
+        nano_no_qscales = NemoChonkForConditionalGeneration(nano_cfg, include_mtp=True, include_vision=False)
+        nano_no_qscales.load_state_dict(nano_model.state_dict())
+        for mod in nano_no_qscales.modules():
+            if hasattr(mod, "qscale_weight") and mod.qscale_weight is not None:
+                delattr(mod, "qscale_weight")
+                mod.qscale_weight = None
+        assert torch.equal(out_default, nano_no_qscales(tokens, core_numerics="bf16"))
+
+        # 4. Opt-in "mxfp8_w8a8" mode applies MXFP8 weights + dynamic MXFP8 act quant ONLY on
+        # qscale_weight-paired layers (differs from bf16 on Nano; matches bf16 on Flash which has no qscales).
+        out_w8a8 = nano_model(tokens, core_numerics="mxfp8_w8a8")
+        out_w8a8_explicit = nano_model(tokens, core_numerics="mxfp8_w8a8", quantize_act=True)
+        out_w8a16 = nano_model(tokens, core_numerics="mxfp8_w8a8", quantize_act=False)
+        assert torch.equal(out_w8a8, out_w8a8_explicit)
+        assert not torch.equal(out_w8a8, out_default)
+        assert not torch.equal(out_w8a8, out_w8a16)
+        assert not torch.equal(out_w8a16, out_default)
+
+        # Config-level opt-in core_numerics="mxfp8_w8a8" matches per-call core_numerics="mxfp8_w8a8".
+        nano_cfg_fp8 = NemoChonkConfig.from_dict(_tiny_params(variant="nano"), core_numerics="mxfp8_w8a8")
+        nano_model_fp8 = NemoChonkForConditionalGeneration(nano_cfg_fp8, include_mtp=True, include_vision=False)
+        nano_model_fp8.load_state_dict(nano_model.state_dict())
+        assert torch.equal(nano_model_fp8(tokens), out_w8a8)
+
+        # Flash has no qscale_weight tensors -> "mxfp8_w8a8" keeps all core linears in BF16.
+        assert torch.equal(
+            flash_model(tokens, core_numerics="bf16"),
+            flash_model(tokens, core_numerics="mxfp8_w8a8"),
+        )
+
+        # 5. Fail-closed validation on invalid core_numerics strings everywhere.
+        for bad_mode in ("fp8", "mxfp8", "w8a8", "BF16", ""):
+            with pytest.raises(ValueError, match="Unsupported core_numerics"):
+                NemoChonkConfig.from_dict(_tiny_params(variant="nano"), core_numerics=bad_mode)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="Unsupported core_numerics"):
+                mxfp8_linear(x_lin, w_lin, None, core_numerics=bad_mode)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="Unsupported core_numerics"):
+                nano_model(tokens, core_numerics=bad_mode)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="Unsupported core_numerics"):
+                nano_model.language_model(tokens, core_numerics=bad_mode)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="Unsupported core_numerics"):
+                nano_model.mtp.draft_rollout(
+                    nano_model.language_model, hidden_default[-1], first_tok, core_numerics=bad_mode  # type: ignore[arg-type]
+                )
+
+        # 6. LatentShortcutMoE defaults to routed_act_quant="mxfp8" (W4A8) while keeping "bf16" (W4A16).
         moe = next(
             layer.mlp for layer in nano_model.language_model.model.layers if isinstance(layer.mlp, LatentShortcutMoE)
         )
         torch.manual_seed(1003)
         routed_in = (torch.randn(7, nano_cfg.dim) * 0.8).to(torch.bfloat16)
-        y_bf16 = moe.forward_routed(routed_in, routed_act_quant="bf16")
+        y_default = moe.forward_routed(routed_in)
         y_mxfp8 = moe.forward_routed(routed_in, routed_act_quant="mxfp8")
+        y_bf16 = moe.forward_routed(routed_in, routed_act_quant="bf16")
+        assert torch.equal(y_default, y_mxfp8)
         assert not torch.equal(y_bf16, y_mxfp8)
         torch.testing.assert_close(y_mxfp8.float(), y_bf16.float(), atol=0.15, rtol=0.15)
 
@@ -1133,20 +1246,31 @@ def test_default_quantize_act_and_routed_moe_mxfp8_w4a8_mode():
                 _ref_linear(fc1_in, w1).to(latent_in.dtype),
                 moe.clamp_scale,
                 round_before_relu=True,
+                out_dtype=torch.float32,
             )
             fc2_in = dequantize_mxfp8_activations(h)
-            y_e = _ref_linear(fc2_in, w2)
+            y_e = _ref_linear(fc2_in, w2).to(latent_in.dtype).float()
             combined.index_add_(0, tok_idx, y_e * topk_w[tok_idx, slot_idx].unsqueeze(-1))
         expected_w4a8 = moe.routed_expert_up_proj(
             rms_norm(combined.to(latent_in.dtype), moe.routed_expert_norm_weight, moe.norm_eps)
         )
         assert torch.equal(y_mxfp8, expected_w4a8)
 
-        # End-to-end routed_first equivalence holds under W4A8 too
-        assert torch.equal(
-            nano_model(tokens, routed_act_quant="mxfp8", routed_first=False),
-            nano_model(tokens, routed_act_quant="mxfp8", routed_first=True),
+        # End-to-end routed_first equivalence holds under default W4A8 + both core_numerics modes
+        for cmode in ("bf16", "mxfp8_w8a8"):
+            assert torch.equal(
+                nano_model(tokens, core_numerics=cmode, routed_act_quant="mxfp8", routed_first=False),
+                nano_model(tokens, core_numerics=cmode, routed_act_quant="mxfp8", routed_first=True),
+            )
+
+        # 7. return_block_outputs=True returns per-block streams for layer bisect
+        logits_bo, hidden_bo, block_outs = nano_model(
+            tokens, return_hidden_states=True, return_block_outputs=True
         )
+        assert torch.equal(logits_bo, out_default)
+        assert torch.equal(hidden_bo, hidden_default)
+        assert len(block_outs) == nano_cfg.num_blocks
+        assert all(b.shape == (tokens.shape[0], nano_cfg.dim * nano_cfg.wide_residual.num_residuals) for b in block_outs)
 
         with pytest.raises(ValueError, match="Unsupported routed_act_quant"):
             moe.forward_routed(routed_in, routed_act_quant="fp4")  # type: ignore[arg-type]
@@ -1181,5 +1305,181 @@ def test_dense_mqa_attention_tiled_online_softmax_matches_exact():
             rtol=1e-2,
         )
 
+    # Sparse MQA row-chunking is bitwise-identical across q_block sizes (independent query rows).
+    from families.nemochonk import sparse_mqa_attention
+
+    torch.manual_seed(1102)
+    qs = torch.randn(11, 4, 32, dtype=torch.bfloat16)
+    ks = torch.randn(20, 32, dtype=torch.bfloat16)
+    vs = torch.randn(20, 32, dtype=torch.bfloat16)
+    idx = torch.randint(-1, 20, (11, 6), dtype=torch.int32)
+    idx[4] = -1  # all-masked row edge case
+    assert torch.equal(
+        sparse_mqa_attention(qs, ks, vs, idx, q_block=3),
+        sparse_mqa_attention(qs, ks, vs, idx, q_block=256),
+    )
+
+
+def test_wide_residual_write_keeps_fp32_retention_and_write():
+    """Bisect Fix #1: retention, write, and FMA stay FP32 before final cast (`wide_residual.py:179-183`)."""
+    from families.nemochonk import wide_residual_write
+
+    torch.manual_seed(1201)
+    t_len, dim, n_res = 7, 16, 3
+    streams = (torch.randn(t_len, n_res * dim) * 2.5).to(torch.bfloat16)
+    update = (torch.randn(t_len, dim) * 1.3).to(torch.bfloat16)
+    write_logit = torch.tensor([-0.37, 0.19, 1.13], dtype=torch.bfloat16)
+    retention_logit = torch.tensor([-1.7, 0.23, 2.41], dtype=torch.bfloat16)
+    max_forget = 0.9
+
+    got = wide_residual_write(streams, update, write_logit, retention_logit, max_forget, n_res)
+
+    write_f32 = (2.0 * torch.sigmoid(write_logit.float())).view(1, n_res, 1)
+    ret_f32 = (1.0 - max_forget * torch.sigmoid(-retention_logit.float())).view(1, n_res, 1)
+    expected_fp32_fma = (
+        streams.view(t_len, n_res, dim).float() * ret_f32 + update.view(t_len, 1, dim).float() * write_f32
+    ).to(torch.bfloat16).reshape(t_len, n_res * dim)
+    assert torch.equal(got, expected_fp32_fma)
+
+    # Confirm BF16-truncated retention/write differs on the same inputs (so the regression guard has teeth).
+    bf16_truncated = (
+        streams.view(t_len, n_res, dim).float() * ret_f32.to(torch.bfloat16).float()
+        + update.view(t_len, 1, dim).float() * write_f32.to(torch.bfloat16).float()
+    ).to(torch.bfloat16).reshape(t_len, n_res * dim)
+    assert not torch.equal(got, bf16_truncated)
+
+    # FP32 `update` (e.g. routed_out.float() + shared_out.float()) must not be prematurely rounded to BF16.
+    update_f32 = update.float() + 3.125e-3
+    got_f32_upd = wide_residual_write(streams, update_f32, write_logit, retention_logit, max_forget, n_res)
+    expected_f32_upd = (
+        streams.view(t_len, n_res, dim).float() * ret_f32 + update_f32.view(t_len, 1, dim) * write_f32
+    ).to(torch.bfloat16).reshape(t_len, n_res * dim)
+    assert torch.equal(got_f32_upd, expected_f32_upd)
+
+
+def test_clamped_relu2_dense_vs_routed_precision_contracts():
+    """Bisect Fixes #2 & #3: dense FFN/shared use FP32 tanh+square (`mlp.py:33-35`); routed uses BF16 tanh + FP32 square (`humming/activation.py:101-105`)."""
+    from families.nemochonk import ClampedReLU2FeedForward, clamped_relu2
+
+    # 1. `clamped_relu2(..., round_before_relu=True, out_dtype=torch.float32)` keeps exact FP32 square.
+    x_bf16 = torch.tensor([1.0078125, 3.140625, 16.5, -2.0], dtype=torch.bfloat16)
+    sq_f32 = clamped_relu2(x_bf16, 16.0, round_before_relu=True, out_dtype=torch.float32)
+    sq_bf16 = clamped_relu2(x_bf16, 16.0, round_before_relu=True)
+    assert sq_f32.dtype == torch.float32
+    assert sq_bf16.dtype == torch.bfloat16
+    clamped_bf16 = (16.0 * torch.tanh(x_bf16.float() / 16.0)).to(torch.bfloat16).float()
+    assert torch.equal(sq_f32, torch.relu(clamped_bf16).square())
+    # Exact FP32 square cannot be represented identically in BF16.
+    assert not torch.equal(sq_f32, sq_bf16.float())
+
+    # 2. `ClampedReLU2FeedForward` applies `round_before_relu=False` matching `_clamped_relu2_kernel`.
+    torch.manual_seed(1202)
+    ffn = ClampedReLU2FeedForward(hidden_size=32, intermediate_size=64, clamp_scale=16.0)
+    with torch.no_grad():
+        ffn.w1.weight.copy_((torch.randn(64, 32) * 0.25).to(torch.bfloat16))
+        ffn.w2.weight.copy_((torch.randn(32, 64) * 0.25).to(torch.bfloat16))
+    x = (torch.randn(5, 32) * 1.2).to(torch.bfloat16)
+    got = ffn(x)
+    h_ref = clamped_relu2(ffn.w1(x), 16.0, round_before_relu=False)
+    expected = ffn.w2(h_ref)
+    assert torch.equal(got, expected)
+
+
+def test_moe_decoder_layer_writes_fp32_routed_plus_shared_without_bf16_round():
+    """Bisect Fix #4: MoE block accumulates `routed_out.float() + shared_out.float()` directly into wide_residual_write (`wide_residual.py:165-173`)."""
+    from families.nemochonk import LatentShortcutMoE, NemoChonkConfig, NemoChonkForConditionalGeneration
+
+    cfg = NemoChonkConfig.from_dict(_tiny_params(variant="nano"))
+    model = NemoChonkForConditionalGeneration(cfg, include_mtp=False, include_vision=False)
+    _init_random_model(model, seed=1203)
+    moe_layer = next(
+        layer for layer in model.language_model.model.layers if isinstance(layer.mlp, LatentShortcutMoE)
+    )
+
+    torch.manual_seed(1204)
+    streams = (torch.randn(6, cfg.dim * cfg.wide_residual.num_residuals) * 1.5).to(torch.bfloat16)
+    with torch.no_grad():
+        out_streams, _ = moe_layer(streams, core_numerics="bf16", routed_act_quant="mxfp8")
+
+        # Reproduce exact block path manually using FP32 routed+shared sum into `ffn_wide_residual.write`.
+        attn_in = moe_layer.attention_wide_residual.read_normed(streams, moe_layer.attention_norm_weight, cfg.norm_eps)
+        if moe_layer.spec.is_gdp:
+            attn_out, _ = moe_layer.mixer(attn_in, core_numerics="bf16")
+        else:
+            attn_out, _, _ = moe_layer.mixer(attn_in, core_numerics="bf16")
+        mid = moe_layer.attention_wide_residual.write(streams, attn_out)
+        assert moe_layer.ffn_wide_residual is not None and moe_layer.ffn_norm_weight is not None
+        ffn_in = moe_layer.ffn_wide_residual.read_normed(mid, moe_layer.ffn_norm_weight, cfg.norm_eps)
+        assert moe_layer.mlp is not None and isinstance(moe_layer.mlp, LatentShortcutMoE)
+        assert moe_layer.mlp.shortcut_wide_residual is not None and moe_layer.mlp.shortcut_norm_weight is not None
+        routed_in = moe_layer.mlp.shortcut_wide_residual.read_normed(
+            streams, moe_layer.mlp.shortcut_norm_weight, cfg.norm_eps
+        )
+        routed_out = moe_layer.mlp.forward_routed(routed_in, routed_act_quant="mxfp8")
+        shared_out = moe_layer.mlp.forward_shared(ffn_in, core_numerics="bf16")
+        expected = moe_layer.ffn_wide_residual.write(mid, routed_out.float() + shared_out.float())
+        assert torch.equal(out_streams, expected)
+        # Confirm intermediate BF16 rounding of `routed_out + shared_out` differs on these inputs.
+        bf16_sum_streams = moe_layer.ffn_wide_residual.write(
+            mid, (routed_out.float() + shared_out.float()).to(streams.dtype)
+        )
+        assert not torch.equal(out_streams, bf16_sum_streams)
+
+
+def test_gdp_chunked_fp64_cumsum_handles_extreme_a_log():
+    """Bisect Fix #5: FP64 per-chunk cumulative decay prevents catastrophic cancellation for Nano A_log ~ 7.84."""
+    from families.nemochonk import gdp_chunked, gdp_recurrent
+
+    torch.manual_seed(1205)
+    t_len, h_heads, d_k, d_v, r_steps = 80, 4, 16, 16, 2
+    q = torch.randn(t_len, h_heads, d_k, dtype=torch.float32) * 0.5
+    k = torch.randn(t_len, h_heads, r_steps, d_k, dtype=torch.float32)
+    k = k / k.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    v = torch.randn(t_len, h_heads, r_steps, d_v, dtype=torch.float32) * 0.5
+    beta = torch.sigmoid(torch.randn(t_len, h_heads, r_steps, dtype=torch.float32))
+
+    # Head 0 has Nano's observed extreme decay (~ -39,400/tok from A_log=7.844); heads 1..3 span moderate-to-mild.
+    decay_rates = torch.tensor([-39401.0, -50.0, -0.35, -0.02], dtype=torch.float32)
+    log_decay = decay_rates.view(1, h_heads) * (0.8 + 0.4 * torch.rand(t_len, h_heads, dtype=torch.float32))
+
+    out_rec, state_rec = gdp_recurrent(q, k, v, log_decay, beta)
+    out_chk, state_chk = gdp_chunked(q, k, v, log_decay, beta, chunk_size=32)
+
+    assert torch.isfinite(out_chk).all() and torch.isfinite(state_chk).all()
+    torch.testing.assert_close(out_chk, out_rec, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(state_chk, state_rec, atol=1e-4, rtol=1e-4)
+
+
+def test_mtp_fp8_kv_cache_default_and_override():
+    """Bisect Fix #6: `fp8_kv_cache=None` honors params.json (`mtp.dsa.fp8_kv_cache`), while explicit override selects FP8/BF16 KV."""
+    from families.nemochonk import MTPState, NemoChonkConfig, NemoChonkForConditionalGeneration
+
+    params = _tiny_params(variant="nano")
+    assert params["mtp"]["dsa"]["fp8_kv_cache"] is False
+    cfg = NemoChonkConfig.from_dict(params)
+    model = NemoChonkForConditionalGeneration(cfg, include_mtp=True, include_vision=False)
+    _init_random_model(model, seed=1206)
+
+    torch.manual_seed(1207)
+    hidden = (torch.randn(5, cfg.dim) * 0.6).to(torch.bfloat16)
+    toks = torch.tensor([1, 2, 3, 4, 5], dtype=torch.long)
+    embeds = model.language_model.model.embed_tokens[toks]
+
+    with torch.no_grad():
+        assert model.mtp is not None
+        # Default (`fp8_kv_cache=None`): honors `mtp.dsa.fp8_kv_cache=False` -> BF16 KV cache.
+        state_bf16 = MTPState()
+        out_bf16 = model.mtp(embeds, hidden, state=state_bf16)
+        assert state_bf16.layer_states[0].kv_fp8 is None
+        assert state_bf16.layer_states[0].k_bf16 is not None
+
+        # Explicit `fp8_kv_cache=True` (matching vLLM global `kv_cache_dtype="fp8_ds_mla"`): packs 528B FP8 KV rows.
+        state_fp8 = MTPState()
+        out_fp8 = model.mtp(embeds, hidden, state=state_fp8, fp8_kv_cache=True)
+        assert state_fp8.layer_states[0].kv_fp8 is not None
+        assert state_fp8.layer_states[0].k_bf16 is None
+        assert not torch.equal(out_bf16, out_fp8)
+        cos = torch.nn.functional.cosine_similarity(out_bf16.float().reshape(1, -1), out_fp8.float().reshape(1, -1)).item()
+        assert cos > 0.999
 
 

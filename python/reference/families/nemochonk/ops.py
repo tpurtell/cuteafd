@@ -20,6 +20,8 @@ from typing import Literal
 import torch
 import torch.nn.functional as F
 
+from .config import CoreNumerics, validate_core_numerics
+
 try:
     from shape_invariant import linear as _linear
 except ImportError:
@@ -252,21 +254,28 @@ def mxfp8_linear(
     weight: torch.Tensor,
     qscale_weight: torch.Tensor | None,
     *,
-    quantize_act: bool = False,
+    core_numerics: CoreNumerics = "bf16",
+    quantize_act: bool | None = None,
 ) -> torch.Tensor:
-    """Linear `x @ weight.T` honoring Nano MXFP8 `qscale_weight` when present.
+    """Linear `x @ weight.T` with explicit `core_numerics` (`'bf16'` or `'mxfp8_w8a8'`).
 
-    When `qscale_weight` is provided, quantizes BF16 `weight` to MXFP8 E4M3 + E8M0
-    using `qscale_weight` and dequantizes back to FP32 for exact matmul; optionally
-    applies dynamic MXFP8 block-32 activation quantization to `x` first.
+    - In `'bf16'` mode (default, Ask #301 Option B): completely ignores `qscale_weight`
+      (zero load-time or runtime weight rounding) and suppresses MXFP8 activation
+      quantization, matching Mistral vLLM's `mistral_bf16_mxfp4_mxfp8_routed_experts`.
+    - In `'mxfp8_w8a8'` mode (opt-in, Ask #301 FP8 mode): on layers with `qscale_weight`,
+      quantizes BF16 `weight` to MXFP8 E4M3 + UE8M0 using `qscale_weight`, dequantizes to
+      FP32 for exact matmul, and applies dynamic block-32 MXFP8 activation quantization
+      (`quantize_act=True` by default), matching `mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts`.
     """
+    mode = validate_core_numerics(core_numerics)
     out_dtype = x.dtype
-    if qscale_weight is not None:
-        qw, e8m0 = quantize_weight_to_mxfp8(weight, qscale_weight)
-        w_eff = dequantize_mxfp8_weight(qw, e8m0, out_dtype=torch.float32)
-        x_eff = dequantize_mxfp8_activations(x) if quantize_act else x.float()
-        return _linear(x_eff, w_eff).to(out_dtype)
-    return _linear(x.float(), weight.float()).to(out_dtype)
+    if mode == "bf16" or qscale_weight is None:
+        return _linear(x.float(), weight.float()).to(out_dtype)
+    use_act_quant = True if quantize_act is None else bool(quantize_act)
+    qw, e8m0 = quantize_weight_to_mxfp8(weight, qscale_weight)
+    w_eff = dequantize_mxfp8_weight(qw, e8m0, out_dtype=torch.float32)
+    x_eff = dequantize_mxfp8_activations(x) if use_act_quant else x.float()
+    return _linear(x_eff, w_eff).to(out_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -327,19 +336,23 @@ def clamped_relu2(
     clamp_scale: float = 16.0,
     *,
     round_before_relu: bool = True,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """ML5 tanh-clamped squared ReLU.
 
-    Matches `moe.py:195-199`:
-        clamped = clamp_scale * tanh(x.float() / clamp_scale)
-        clamped = clamped.to(x.dtype)   # BF16 rounding point before relu^2
-        return relu(clamped).square()
+    - Dense FFN & MoE shared experts (`mlp.py:33-35`): `round_before_relu=False` ->
+      `(relu(clamp_scale * tanh(x.float() / clamp_scale)))^2` cast to `out_dtype`.
+    - MoE routed experts (`humming/activation.py:101-105`, `moe.py:197-199`):
+      `round_before_relu=True` rounds `clamped` to `x.dtype` before ReLU, then
+      squares in FP32 and casts to `out_dtype` (default `x.dtype`; pass
+      `torch.float32` before MXFP8 activation quantization to avoid double BF16 rounding).
     """
+    target_dtype = x.dtype if out_dtype is None else out_dtype
     clamped = clamp_scale * torch.tanh(x.float() / clamp_scale)
     if round_before_relu:
-        clamped = clamped.to(x.dtype)
-        return torch.relu(clamped).square()
-    return torch.relu(clamped).square().to(x.dtype)
+        clamped = clamped.to(x.dtype).float()
+        return torch.relu(clamped).square().to(target_dtype)
+    return torch.relu(clamped).square().to(target_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -386,17 +399,16 @@ def wide_residual_write(
 
     Where `write_s = 2 * sigmoid(write_logit_s)` and
     `retention_s = 1 - max_forget * sigmoid(-retention_logit_s)`.
-    Matches `wide_residual.py:WideResidualConnection.write`.
+    Keeps `write`, `retention`, and the FMA in FP32 before casting to `streams.dtype`,
+    matching Mistral vLLM's CUDA kernel (`wide_residual.py:179-183`).
     """
     residuals = streams.unflatten(-1, (num_streams, -1))
     shape = (1,) * (residuals.ndim - 2) + (num_streams, 1)
-    write = (2.0 * torch.sigmoid(write_logit.float())).to(residuals.dtype).view(shape)
-    retention = (1.0 - max_forget * torch.sigmoid(-retention_logit.float())).to(residuals.dtype).view(shape)
-    updated = torch.addcmul(
-        residuals * retention,
-        update.to(residuals.dtype).unsqueeze(-2),
-        write,
-    )
+    write = (2.0 * torch.sigmoid(write_logit.float())).view(shape)
+    retention = (1.0 - max_forget * torch.sigmoid(-retention_logit.float())).view(shape)
+    updated = (
+        residuals.float() * retention + update.float().unsqueeze(-2) * write
+    ).to(residuals.dtype)
     return updated.flatten(-2)
 
 
@@ -594,10 +606,13 @@ def gdp_chunked(
         gc = g_exp[start:end].transpose(0, 1)      # [H, C]
         bc = beta_exp[start:end].transpose(0, 1)   # [H, C]
 
-        g_cum = torch.cumsum(gc, dim=-1)           # [H, C]
+        # Accumulate log-decay in FP64 inside each chunk to prevent catastrophic
+        # cancellation when heads have large A_log (e.g. exp(7.84) ~ 2550 -> -40k/tok).
+        g_cum_f64 = torch.cumsum(gc.double(), dim=-1)                       # [H, C] FP64
+        g_cum = g_cum_f64.float()
         # Build strictly lower-triangular M[i, j] = beta_i * exp(g_cum[i] - g_cum[j]) * (k_i . k_j) for j < i
         kkt = torch.matmul(kc, kc.transpose(-1, -2))  # [H, C, C]
-        g_diff = g_cum[:, :, None] - g_cum[:, None, :]
+        g_diff = (g_cum_f64[:, :, None] - g_cum_f64[:, None, :]).float()
         tril_strict = torch.tril(torch.ones((c_len, c_len), dtype=torch.bool, device=q.device), diagonal=-1)
         g_diff_masked = torch.where(tril_strict, g_diff, torch.zeros_like(g_diff))
         m_mat = torch.where(tril_strict, bc[:, :, None] * torch.exp(g_diff_masked) * kkt, torch.zeros_like(kkt))
@@ -629,9 +644,9 @@ def gdp_chunked(
         out_exp[start:end] = (inter_out + intra_out).transpose(0, 1)
 
         # Advance inter-chunk state: S_next = S * exp(g_last) + v_new^T @ (k * exp(g_last - g_cum))
-        g_last = g_cum[:, -1:]                                              # [H, 1]
-        k_decay = kc * torch.exp(g_last - g_cum)[:, :, None]                # [H, C, D_k]
-        state = state * torch.exp(g_last)[:, :, None] + torch.matmul(v_new.transpose(-1, -2), k_decay)
+        g_last_f64 = g_cum_f64[:, -1:]                                      # [H, 1] FP64
+        k_decay = kc * torch.exp((g_last_f64 - g_cum_f64).float())[:, :, None]  # [H, C, D_k]
+        state = state * torch.exp(g_last_f64.float())[:, :, None] + torch.matmul(v_new.transpose(-1, -2), k_decay)
 
     out_tokens = out_exp.reshape(t_len, r_steps, h_v, d_v)[:, -1]
     return out_tokens.to(q.dtype), state
@@ -736,7 +751,8 @@ def dsa_indexer_scores(
     q_amax_floor: float = 0.0,
     k_amax_floor: float = 0.0,
     wq_b_qscale: torch.Tensor | None = None,
-    quantize_act: bool = False,
+    core_numerics: CoreNumerics = "bf16",
+    quantize_act: bool | None = None,
     past_k_fp8: torch.Tensor | None = None,
     past_k_scale: torch.Tensor | None = None,
     past_k_bf16: torch.Tensor | None = None,
@@ -752,7 +768,13 @@ def dsa_indexer_scores(
     """
     t_q = normed.shape[0]
     q_in = layer_norm(normed, q_norm_w, q_norm_b, eps)
-    q = mxfp8_linear(q_in, wq_b, wq_b_qscale, quantize_act=quantize_act).reshape(t_q, n_heads, head_dim)
+    q = mxfp8_linear(
+        q_in,
+        wq_b,
+        wq_b_qscale,
+        core_numerics=core_numerics,
+        quantize_act=quantize_act,
+    ).reshape(t_q, n_heads, head_dim)
     k_new = layer_norm(_linear(normed.float(), wk.float()).to(normed.dtype), k_norm_w, k_norm_b, eps)
     w_raw = _linear(normed.float(), weights_proj.float()).to(normed.dtype).float()  # [T_q, n_heads]
     weights_scale = (head_dim ** -0.5) * (n_heads ** -0.5)
@@ -905,8 +927,13 @@ def sparse_mqa_attention(
     topk_indices: torch.Tensor,
     *,
     sm_scale: float | None = None,
+    q_block: int = 256,
 ) -> torch.Tensor:
     """Sparse MQA attention over selected `topk_indices` (`-1` padded).
+
+    Processes queries in bounded `q_block` row chunks (bitwise identical across chunk
+    sizes since query rows are independent) so long-context prefills with `topk=2048`
+    do not materialize a multi-gigabyte `[T_q, topk, D]` gather tensor all at once.
 
     Args:
         q: `[T_q, H_q, D]` (D = 256)
@@ -921,26 +948,36 @@ def sparse_mqa_attention(
     scale = (head_dim ** -0.5) if sm_scale is None else float(sm_scale)
     if t_q == 0:
         return q.new_empty((0, h_q, head_dim))
+    if q_block <= 0:
+        raise ValueError(f"sparse_mqa_attention requires positive q_block, got {q_block}")
 
     t_k = k_all.shape[0]
-    valid = (topk_indices >= 0) & (topk_indices < t_k)  # [T_q, K]
-    safe_idx = topk_indices.clamp(min=0, max=max(t_k - 1, 0)).long()
+    k_clamp_max = max(t_k - 1, 0)
+    out = q.new_empty((t_q, h_q, head_dim))
+    k_f32 = k_all.float()
+    v_f32 = v_all.float()
 
-    # Gather selected K/V: [T_q, K, D]
-    k_sel = k_all[safe_idx].float()
-    v_sel = v_all[safe_idx].float()
-    qk = torch.einsum("qhd,qkd->qhk", q.float(), k_sel) * scale
-    qk = qk.masked_fill(~valid[:, None, :], float("-inf"))
+    for start in range(0, t_q, q_block):
+        end = min(t_q, start + q_block)
+        idx_blk = topk_indices[start:end]
+        valid = (idx_blk >= 0) & (idx_blk < t_k)  # [B_q, K]
+        safe_idx = idx_blk.clamp(min=0, max=k_clamp_max).long()
 
-    has_any = valid.any(dim=-1, keepdim=True)  # [T_q, 1]
-    max_l = qk.amax(dim=-1, keepdim=True)
-    safe_max = torch.where(torch.isfinite(max_l), max_l, torch.zeros_like(max_l))
-    exp_scores = torch.where(valid[:, None, :], torch.exp(qk - safe_max), torch.zeros_like(qk))
-    denom = exp_scores.sum(dim=-1, keepdim=True).clamp_min(1e-38)
-    probs = torch.where(has_any[:, :, None], exp_scores / denom, torch.zeros_like(exp_scores))
-    # Match `sparse_mqa_triton.py:118`: weights rounded to q.dtype or FP32; reference stays exact FP32 -> q.dtype.
-    out = torch.einsum("qhk,qkd->qhd", probs, v_sel)
-    return out.to(q.dtype)
+        k_sel = k_f32[safe_idx]  # [B_q, K, D]
+        v_sel = v_f32[safe_idx]  # [B_q, K, D]
+        qk = torch.einsum("qhd,qkd->qhk", q[start:end].float(), k_sel) * scale
+        qk = qk.masked_fill(~valid[:, None, :], float("-inf"))
+
+        has_any = valid.any(dim=-1, keepdim=True)  # [B_q, 1]
+        max_l = qk.amax(dim=-1, keepdim=True)
+        safe_max = torch.where(torch.isfinite(max_l), max_l, torch.zeros_like(max_l))
+        exp_scores = torch.where(valid[:, None, :], torch.exp(qk - safe_max), torch.zeros_like(qk))
+        denom = exp_scores.sum(dim=-1, keepdim=True).clamp_min(1e-38)
+        probs = torch.where(has_any[:, :, None], exp_scores / denom, torch.zeros_like(exp_scores))
+        # Match `sparse_mqa_triton.py:118`: reference stays exact FP32 -> q.dtype.
+        out[start:end] = torch.einsum("qhk,qkd->qhd", probs, v_sel).to(q.dtype)
+
+    return out
 
 
 # ---------------------------------------------------------------------------

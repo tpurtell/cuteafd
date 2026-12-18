@@ -10,6 +10,28 @@ import json
 from pathlib import Path
 from typing import Any, Literal
 
+CoreNumerics = Literal["bf16", "mxfp8_w8a8"]
+RoutedActQuant = Literal["bf16", "mxfp8"]
+
+
+def validate_core_numerics(core_numerics: str) -> CoreNumerics:
+    """Validate `core_numerics` fail-closed (`'bf16'` or `'mxfp8_w8a8'`)."""
+    if core_numerics not in ("bf16", "mxfp8_w8a8"):
+        raise ValueError(
+            f"Unsupported core_numerics={core_numerics!r}; expected 'bf16' or 'mxfp8_w8a8'"
+        )
+    return core_numerics  # type: ignore[return-value]
+
+
+def validate_routed_act_quant(routed_act_quant: str) -> RoutedActQuant:
+    """Validate `routed_act_quant` fail-closed (`'mxfp8'` or `'bf16'`)."""
+    if routed_act_quant not in ("bf16", "mxfp8"):
+        raise ValueError(
+            f"Unsupported routed_act_quant={routed_act_quant!r}; expected 'mxfp8' or 'bf16'"
+        )
+    return routed_act_quant  # type: ignore[return-value]
+
+
 _MIXER_SYMBOLS: dict[str, Literal["linear_attention", "full_attention"]] = {
     "M": "linear_attention",
     "*": "full_attention",
@@ -264,16 +286,25 @@ class NemoChonkConfig:
     quantization: QuantizationConfig | None
     packed_mxfp4_routed_experts: bool
     blocks: tuple[BlockSpec, ...]
+    core_numerics: CoreNumerics = "bf16"
+
+    def __post_init__(self) -> None:
+        validate_core_numerics(self.core_numerics)
 
     @classmethod
-    def from_file(cls, path: str | Path) -> "NemoChonkConfig":
+    def from_file(
+        cls, path: str | Path, *, core_numerics: CoreNumerics = "bf16"
+    ) -> "NemoChonkConfig":
         p = Path(path)
         if p.is_dir():
             p = p / "params.json"
-        return cls.from_dict(json.loads(p.read_text()))
+        return cls.from_dict(json.loads(p.read_text()), core_numerics=core_numerics)
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "NemoChonkConfig":
+    def from_dict(
+        cls, raw: dict[str, Any], *, core_numerics: CoreNumerics = "bf16"
+    ) -> "NemoChonkConfig":
+        validated_core_numerics = validate_core_numerics(core_numerics)
         pattern = str(raw["hybrid_layer_pattern"])
         n_sublayers = int(raw["n_layers"])
         if len(pattern) != n_sublayers:
@@ -487,6 +518,7 @@ class NemoChonkConfig:
             quantization=quantization,
             packed_mxfp4_routed_experts=packed_mxfp4,
             blocks=tuple(blocks),
+            core_numerics=validated_core_numerics,
         )
 
     @property
