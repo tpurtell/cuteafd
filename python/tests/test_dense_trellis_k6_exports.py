@@ -1429,7 +1429,7 @@ def test_stage2_mul1_lm_heads_sm120_exact_inventory_and_zero_collateral_churn(mo
             assert helpers_ns["v41_fused_counter_ints"](n, splits, 8, 8, 1) * 4 == 4
 
 
-def test_nemochonk_dense_trellis_fitq_wide_mix_and_zero_collateral_drift(monkeypatch):
+def test_nemochonk_dense_trellis_fitq_wide_mix_and_zero_collateral_drift(monkeypatch, tmp_path):
     """#993 NemoChonk MC dense trellis K6/K8 shapes cover Nano + Flash TP1/TP2 with F32 vocab
     heads (262144), FITQ t6/plain8/q4k6, wide rotations + shared-expert input_mix programs,
     A8 prefill (excluding heads), and zero drift on existing families."""
@@ -1492,4 +1492,44 @@ def test_nemochonk_dense_trellis_fitq_wide_mix_and_zero_collateral_drift(monkeyp
     base_all_by_name = {p[0]: p[:3] for p in base_all}
     assert {p[0]: p[:3] for p in combo_all if p[0] in base_all_by_name} == base_all_by_name
 
-
+    # Review #3397: NemoChonk native FP8 compact core emits both m64 and m128 head (F32) and
+    # body (BF16) stages plus m4096 prefill under the shipped DSV4 decode_rows=64 recipe.
+    from types import SimpleNamespace
+    sys.modules["_pinned_sparkinfer"].REVISION = "0" * 40
+    fake_torch = ModuleType("torch")
+    fake_torch.bfloat16, fake_torch.float32, fake_torch.uint32, fake_torch.uint8 = "bf16", "f32", "u32", "u8"
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    fake_b12x = ModuleType("b12x")
+    fake_b12x.__path__ = []
+    fake_int = ModuleType("b12x.integration")
+    fake_int.__path__ = []
+    fake_cute = ModuleType("b12x.integration.cuteafd")
+    fake_cute.__path__ = []
+    for sym in ("FLASH", "GLM53", "GLM53_FLASH", "MIMO_V2_FLASH", "MIMO_V26_FLASH", "MIMO_V26_PRO",
+                "PRO", "QWEN35_9B", "QWEN38_27B", "QWEN38_FLASH_NEXT"):
+        setattr(fake_cute, sym, SimpleNamespace(name=sym.lower()))
+    for name, mod in (
+        ("b12x", fake_b12x),
+        ("b12x.integration", fake_int),
+        ("b12x.integration.cuteafd", fake_cute),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delitem(sys.modules, "export_b12x_dense_trellis_k6_aot", raising=False)
+    dsv4 = runpy.run_path(str(EXPORTER.parent / "export_b12x_dsv4_aot.py"))
+    props = SimpleNamespace(major=12, minor=0, multi_processor_count=188)
+    args = dsv4["parse_args"]([
+        "--output-dir", str(tmp_path / "nemochonk-fp8-check"),
+        "--geometry", "dense_trellis_k6",
+        "--dense-trellis-families", "nemochonk",
+        "--decode-rows", "64",
+        "--prefill-rows", "4096",
+    ])
+    _, work64 = dsv4["build_worklist"](args, props)
+    fp8_items64 = {suffix: (op, params) for fam, suffix, op, params, _ in work64 if fam == "native_attention"}
+    for n, k in dsv4["NEMOCHONK_FP8_HEAD_SHAPES"]:
+        assert fp8_items64[f"n{n}_k{k}_m64_f32"] == ("attention_projection", {"max_rows": 64})
+        assert fp8_items64[f"n{n}_k{k}_m128_f32"] == ("attention_projection", {"max_rows": 128, "decode_rows": 128})
+    for n, k in dsv4["NEMOCHONK_FP8_CORE_SHAPES"]:
+        assert fp8_items64[f"n{n}_k{k}_m64"] == ("attention_projection", {"max_rows": 64})
+        assert fp8_items64[f"n{n}_k{k}_m128"] == ("attention_projection", {"max_rows": 128, "decode_rows": 128})
+        assert fp8_items64[f"n{n}_k{k}_m4096"] == ("attention_projection", {"max_rows": 4096})

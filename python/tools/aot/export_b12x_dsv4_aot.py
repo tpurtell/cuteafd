@@ -514,10 +514,14 @@ NEMOCHONK_FP8_CORE_SHAPES = (
 NEMOCHONK_FP8_HEAD_SHAPES = ((262144, 5632), (262144, 3072))
 
 
-def nemochonk_native_fp8_work(decode_rows, existing=()):
-    """The shared block-128 W8A16 projections an fp8-compact NemoChonk MC core binds (#993)."""
+def nemochonk_native_fp8_work(existing=()):
+    """The shared block-128 W8A16 projections an fp8-compact NemoChonk MC core binds (#993).
+
+    Always exports both m64 and m128 decode stages (plus m4096 prefill for body shapes)
+    independently of DSV4 decode_rows, matching NemoChonk's 1..=128 decode capacity.
+    """
     from functools import partial
-    decode = (64, 128) if decode_rows > 64 else (64,)
+    decode = (64, 128)
     wanted = [(n, k, rows, "bf16") for n, k in NEMOCHONK_FP8_CORE_SHAPES for rows in (*decode, 4096)]
     wanted += [(n, k, rows, "f32") for n, k in NEMOCHONK_FP8_HEAD_SHAPES for rows in decode]
     seen = set(existing)
@@ -4338,10 +4342,10 @@ def build_worklist(args, props):
             prefill_rows=args.prefill_rows,
         )
     if not args.context_split_only and props.minor == 0 and "dense_trellis_k6" in geometries and "nemochonk" in dense_families:
-        # fp8-compact (#993): append NemoChonk block-128 FP8 projections after existing families
-        # without duplicating any suffix already exported by another family.
+        # fp8-compact (#993): append NemoChonk block-128 FP8 projections (both m64 and m128 decode
+        # stages + m4096 prefill, independent of DSV4 decode_rows) after existing families without
+        # duplicating any suffix already exported by another family.
         work += nemochonk_native_fp8_work(
-            args.decode_rows,
             {suffix for family, suffix, *_ in work if family == "native_attention"},
         )
     if not args.context_split_only:

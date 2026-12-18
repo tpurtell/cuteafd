@@ -585,18 +585,6 @@ impl<'a> RankWeights<'a> {
         self.trellis_index.get("output").copied()
     }
 
-    pub fn fp8_body_shapes(&self) -> Vec<(usize, usize)> {
-        let mut shapes: Vec<(usize, usize)> = self
-            .fp8_shapes
-            .iter()
-            .filter(|(stem, _)| stem.as_str() != "output")
-            .map(|(_, &[n, k])| (k, n))
-            .collect();
-        shapes.sort_unstable();
-        shapes.dedup();
-        shapes
-    }
-
     pub fn fp8_trunk_body_shapes(&self) -> Vec<(usize, usize)> {
         let mut shapes: Vec<(usize, usize)> = self
             .fp8_shapes

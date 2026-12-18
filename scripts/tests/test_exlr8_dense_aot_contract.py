@@ -1249,18 +1249,24 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
         args = dsv4.parse_args(argv)
         return args, dsv4.build_worklist(args, props)
 
-    # Actual emitted NemoChonk worklist at decode_rows=64 and 128.
+    # Actual emitted NemoChonk worklist at the shipped decode_rows=64 recipe:
+    # both m64 and m128 head (F32) and body (BF16) stages plus m4096 prefill are emitted
+    # independently of DSV4 decode_rows=64 so 128-row NemoChonk decode always binds cleanly.
     _, (manifest64, work64) = build_for("nemochonk", decode_rows=64)
     assert manifest64["families"]["dense_trellis_k6"]["architectures"] == ("nemochonk",)
     dense_suffixes = {suffix for fam, suffix, *_ in work64 if fam == "dense_trellis_k6"}
     fp8_items64 = {suffix: (op, params) for fam, suffix, op, params, _ in work64 if fam == "native_attention"}
+    for n, k in dsv4.NEMOCHONK_FP8_HEAD_SHAPES:
+        assert fp8_items64[f"n{n}_k{k}_m64_f32"] == ("attention_projection", {"max_rows": 64})
+        assert fp8_items64[f"n{n}_k{k}_m128_f32"] == ("attention_projection", {"max_rows": 128, "decode_rows": 128})
     assert "n262144_k5632_m64_f32" in fp8_items64
     assert "n262144_k3072_m64_f32" in fp8_items64
-    assert fp8_items64["n262144_k5632_m64_f32"] == ("attention_projection", {"max_rows": 64})
-    assert "n262144_k5632_m128_f32" not in fp8_items64
+    assert "n262144_k5632_m128_f32" in fp8_items64
+    assert "n262144_k3072_m128_f32" in fp8_items64
     for n, k in dsv4.NEMOCHONK_FP8_CORE_SHAPES:
-        assert f"n{n}_k{k}_m64" in fp8_items64
-        assert f"n{n}_k{k}_m4096" in fp8_items64
+        assert fp8_items64[f"n{n}_k{k}_m64"] == ("attention_projection", {"max_rows": 64})
+        assert fp8_items64[f"n{n}_k{k}_m128"] == ("attention_projection", {"max_rows": 128, "decode_rows": 128})
+        assert fp8_items64[f"n{n}_k{k}_m4096"] == ("attention_projection", {"max_rows": 4096})
     assert {
         "trellis_nemochonk_flash_lm_head_fitq_t6",
         "trellis_nemochonk_flash_lm_head_fitq_plain8_k8",
@@ -1269,27 +1275,32 @@ def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_p
         "trellis_input_k3072_r1024_bf16",
     } <= dense_suffixes
 
-    # Filtered --only worklist matches exact suffix n262144_k5632_m64_f32.
-    args_only, (_, work_only) = build_for("nemochonk", decode_rows=64, only="n262144_k5632_m64_f32")
+    # Filtered --only worklist matches exact m64 and m128 F32 head suffixes under decode_rows=64.
+    args_only, (_, work_only) = build_for(
+        "nemochonk", decode_rows=64, only="n262144_k5632_m64_f32,n262144_k5632_m128_f32"
+    )
     selected = set(args_only.only.split(","))
     filtered = [(fam, suffix, dsv4.program_stem(fam, suffix, op))
                 for fam, suffix, op, _, _ in work_only if suffix in selected]
-    assert filtered == [("native_attention", "n262144_k5632_m64_f32", "native_attention_n262144_k5632_m64_f32")]
+    assert filtered == [
+        ("native_attention", "n262144_k5632_m64_f32", "native_attention_n262144_k5632_m64_f32"),
+        ("native_attention", "n262144_k5632_m128_f32", "native_attention_n262144_k5632_m128_f32"),
+    ]
 
-    # decode_rows=128 adds canonical m128 decode stages including n262144_k5632_m128_f32.
+    # decode_rows=128 emits the exact same m64 + m128 + m4096 NemoChonk native FP8 inventory.
     _, (_, work128) = build_for("nemochonk", decode_rows=128)
-    fp8_items128 = {suffix: params for fam, suffix, _, params, _ in work128 if fam == "native_attention"}
-    assert fp8_items128["n262144_k5632_m128_f32"] == {"max_rows": 128, "decode_rows": 128}
-    assert fp8_items128["n262144_k3072_m128_f32"] == {"max_rows": 128, "decode_rows": 128}
+    fp8_items128 = {suffix: (op, params) for fam, suffix, op, params, _ in work128 if fam == "native_attention"}
+    assert fp8_items128 == fp8_items64
 
     # Zero unintended diff on non-NemoChonk dense worklists.
     _, (_, work_glm) = build_for("glm,glmf", decode_rows=64)
     assert not any(fam == "native_attention" for fam, *_ in work_glm)
     assert not any("nemochonk" in suffix for _, suffix, *_ in work_glm)
 
-    # Combined worklist appends nemochonk native FP8 without duplicating earlier native_attention suffixes.
+    # Combined worklist appends nemochonk native FP8 (m64 + m128) without duplicating earlier suffixes.
     _, (_, work_combo) = build_for("glm,glmf,nemochonk", decode_rows=64)
     stems_combo = [dsv4.program_stem(fam, suffix, op) for fam, suffix, op, _, _ in work_combo]
     assert len(stems_combo) == len(set(stems_combo))
     assert "native_attention_n262144_k5632_m64_f32" in stems_combo
-
+    assert "native_attention_n262144_k5632_m128_f32" in stems_combo
+    assert "native_attention_n262144_k3072_m128_f32" in stems_combo
