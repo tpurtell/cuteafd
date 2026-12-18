@@ -299,7 +299,6 @@ python/tools/qualify_v41_tp2_reduction.py	python/tools/qualify/deepseek_v41/qual
 python/tools/relink_v41_expert_candidate.py	python/tools/aot/relink_v41_expert_candidate.py
 python/tools/summarize_openai_metrics_capture.py	python/tools/bench/summarize_openai_metrics_capture.py
 python/tools/v41_spark_tp3_launch_geometry.py	python/tools/lib/v41_spark_tp3_launch_geometry.py
-python/tools/validate_ds4_flash_generation_ab.py	python/tools/qualify/deepseek_v4/validate_ds4_flash_generation_ab.py
 python/tools/validate_ds4_flash_router.py	python/tools/qualify/deepseek_v4/validate_ds4_flash_router.py
 python/tools/validate_ds4_runtime_snapshot_identity.py	python/tools/qualify/deepseek_v4/validate_ds4_runtime_snapshot_identity.py
 python/tools/validate_ds4_staged_snapshot.py	python/tools/qualify/deepseek_v4/validate_ds4_staged_snapshot.py
