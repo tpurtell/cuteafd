@@ -189,10 +189,13 @@ unsafe fn load_module(directory: &Path, policy: &cuteafd_loader_plan::plan::fp8_
 }
 
 pub(super) fn package_family(family: Option<&'static str>, format: ExpertFormat) -> &'static str {
-    match (family, format) {
-        (Some("mimo"), ExpertFormat::Mxfp4) => "mimof",
-        (family, _) => family.unwrap_or("unknown"),
-    }
+    family
+        .and_then(|name| {
+            cuteafd_core::ExpertGeometry::by_package_family(name)
+                .and_then(|geom| geom.spark_package_family(format == ExpertFormat::Mxfp4))
+                .or(Some(name))
+        })
+        .unwrap_or("unknown")
 }
 
 /// Planner recipe format suffix matching [`package_family`] for `spark_recipe`.
@@ -201,8 +204,9 @@ pub(super) fn recipe_format(family: &str, format: ExpertFormat) -> &'static str 
         ExpertFormat::Nvfp4 => "nvfp4",
         ExpertFormat::Bf16 => "bf16",
         ExpertFormat::Mxfp8 => "mxfp8",
-        ExpertFormat::Mxfp4 if matches!(family, "ergo" | "nemochonk_nano" | "nemochonk_flash") => "mxfp4",
-        ExpertFormat::Mxfp4 | ExpertFormat::Fp8Block128 => "fp8",
+        ExpertFormat::Mxfp4 => cuteafd_core::ExpertGeometry::by_package_family(family)
+            .map_or("mxfp4", |geom| geom.mxfp4_spark_package().recipe_format()),
+        ExpertFormat::Fp8Block128 => "fp8",
     }
 }
 
@@ -1798,6 +1802,10 @@ mod tests {
         assert_eq!(super::recipe_format("mimop", ExpertFormat::Mxfp4), "fp8");
         assert_eq!(super::package_family(Some("ergo"), ExpertFormat::Mxfp4), "ergo");
         assert_eq!(super::recipe_format("ergo", ExpertFormat::Mxfp4), "mxfp4");
+        assert_eq!(super::package_family(Some("nemochonk_nano"), ExpertFormat::Mxfp4), "nemochonk_nano");
+        assert_eq!(super::recipe_format("nemochonk_nano", ExpertFormat::Mxfp4), "mxfp4");
+        assert_eq!(super::package_family(Some("nemochonk_flash"), ExpertFormat::Mxfp4), "nemochonk_flash");
+        assert_eq!(super::recipe_format("nemochonk_flash", ExpertFormat::Mxfp4), "mxfp4");
         assert_eq!(super::recipe_format("inkling2", ExpertFormat::Mxfp8), "mxfp8");
         for family in ["mimo", "mimop", "glm", "glmf", "qwen4", "dsv4f"] {
             assert_eq!(super::package_family(Some(family), ExpertFormat::Fp8Block128), family);

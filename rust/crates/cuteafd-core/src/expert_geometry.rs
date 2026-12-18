@@ -377,6 +377,45 @@ impl ExpertActivation {
     }
 }
 
+/// Declared Spark package/execution contract for an [`ExpertGeometry`]'s MXFP4
+/// routed experts when served through an FP8/MXFP4 Spark package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mxfp4SparkPackage {
+    /// Native or pre-export `:mxfp4` package with widened BF16 stream activations
+    /// (row-addressed from row 641).
+    NativeWidenedBf16,
+    /// Legacy FP8-family package that widens MXFP4 weights to BF16 (`:fp8` recipe
+    /// suffix, row-addressed from row 641; MiMo V2.6 Flash/Pro).
+    LegacyFp8WidenedBf16,
+    /// Native `:mxfp4` W4A8 MXFP4xMXFP8 ungated stream package with MXFP8 stream
+    /// activations (row-addressed from row 1; NemoChonk Nano/Flash).
+    W4a8Mxfp8Stream,
+}
+
+impl Mxfp4SparkPackage {
+    /// Planner recipe format suffix for `spark_recipe("{package_family}:{suffix}", ...)`.
+    pub const fn recipe_format(self) -> &'static str {
+        match self {
+            Self::LegacyFp8WidenedBf16 => "fp8",
+            Self::NativeWidenedBf16 | Self::W4a8Mxfp8Stream => "mxfp4",
+        }
+    }
+
+    /// Smallest merged-wave staging row count admitted by the row-addressed stream program.
+    pub const fn segment_min_rows(self) -> u32 {
+        match self {
+            Self::W4a8Mxfp8Stream => 1,
+            Self::NativeWidenedBf16 | Self::LegacyFp8WidenedBf16 => 641,
+        }
+    }
+
+    /// Whether the row-addressed stream program stores MXFP8 activations (`mxfp8_act_row_bytes`)
+    /// rather than widened BF16 (`width * 2`).
+    pub const fn uses_mxfp8_stream_activations(self) -> bool {
+        matches!(self, Self::W4a8Mxfp8Stream)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExpertGeometry {
     /// Model hidden size: the width of every routed row and partial.
@@ -577,6 +616,36 @@ impl ExpertGeometry {
     /// (SwiGLU clamped at 10) never collide.
     pub fn family(&self) -> Option<&'static str> {
         Self::FAMILIES.into_iter().find_map(|(shape, family)| self.same_shape(&shape).then_some(family))
+    }
+
+    /// Look up a registered geometry by its [`Self::FAMILIES`] package family key
+    /// (including `"mimof"`, MiMo V2 Flash's MXFP4 package family key).
+    pub fn by_package_family(package_family: &str) -> Option<Self> {
+        if package_family == "mimof" {
+            return Some(Self::MIMO_V2_FLASH);
+        }
+        Self::FAMILIES
+            .into_iter()
+            .find_map(|(shape, family)| (family == package_family).then_some(shape))
+    }
+
+    /// Native FP8/MXFP4/NVFP4 Spark package family key for this geometry.
+    pub fn spark_package_family(&self, is_mxfp4: bool) -> Option<&'static str> {
+        match (self.family(), is_mxfp4) {
+            (Some("mimo"), true) => Some("mimof"),
+            (family, _) => family,
+        }
+    }
+
+    /// Declared MXFP4 Spark package recipe and stream-activation contract for this geometry.
+    pub fn mxfp4_spark_package(&self) -> Mxfp4SparkPackage {
+        if self.same_shape(&Self::MIMO_V2_FLASH) || self.same_shape(&Self::MIMO_V26_PRO) {
+            Mxfp4SparkPackage::LegacyFp8WidenedBf16
+        } else if self.same_shape(&Self::NEMOCHONK_NANO) || self.same_shape(&Self::NEMOCHONK_FLASH) {
+            Mxfp4SparkPackage::W4a8Mxfp8Stream
+        } else {
+            Mxfp4SparkPackage::NativeWidenedBf16
+        }
     }
 
     /// Whether this family's Spark workers publish an installed expert grouping in
@@ -1438,5 +1507,48 @@ mod tests {
             assert!(at(SparkIngress::Nvfp4).ring_bytes(geometry, rings).unwrap()
                 <= at(SparkIngress::Bf16).ring_bytes(geometry, rings).unwrap());
         }
+    }
+
+    #[test]
+    fn mxfp4_spark_package_metadata_covers_registered_families_without_string_guessing() {
+        use super::*;
+        assert_eq!(ExpertGeometry::by_package_family("mimof"), Some(ExpertGeometry::MIMO_V2_FLASH));
+        assert_eq!(ExpertGeometry::MIMO_V2_FLASH.spark_package_family(false), Some("mimo"));
+        assert_eq!(ExpertGeometry::MIMO_V2_FLASH.spark_package_family(true), Some("mimof"));
+        assert_eq!(ExpertGeometry::MIMO_V2_FLASH.mxfp4_spark_package(), Mxfp4SparkPackage::LegacyFp8WidenedBf16);
+        assert_eq!(ExpertGeometry::MIMO_V26_PRO.spark_package_family(true), Some("mimop"));
+        assert_eq!(ExpertGeometry::MIMO_V26_PRO.mxfp4_spark_package(), Mxfp4SparkPackage::LegacyFp8WidenedBf16);
+        assert_eq!(ExpertGeometry::MIMO_V26_PRO.mxfp4_spark_package().recipe_format(), "fp8");
+        assert_eq!(ExpertGeometry::MIMO_V26_PRO.mxfp4_spark_package().segment_min_rows(), 641);
+        assert!(!ExpertGeometry::MIMO_V26_PRO.mxfp4_spark_package().uses_mxfp8_stream_activations());
+
+        for (geom, expected_family) in [
+            (ExpertGeometry::NEMOCHONK_NANO, "nemochonk_nano"),
+            (ExpertGeometry::NEMOCHONK_FLASH, "nemochonk_flash"),
+        ] {
+            assert_eq!(ExpertGeometry::by_package_family(expected_family), Some(geom));
+            assert_eq!(geom.spark_package_family(true), Some(expected_family));
+            let pkg = geom.mxfp4_spark_package();
+            assert_eq!(pkg, Mxfp4SparkPackage::W4a8Mxfp8Stream);
+            assert_eq!(pkg.recipe_format(), "mxfp4");
+            assert_eq!(pkg.segment_min_rows(), 1);
+            assert!(pkg.uses_mxfp8_stream_activations());
+        }
+
+        for (geom, expected_family) in [
+            (ExpertGeometry::ERGO, "ergo"),
+            (ExpertGeometry::DEEPSEEK_V41, "v41"),
+            (ExpertGeometry::DEEPSEEK_V4_FLASH, "dsv4f"),
+            (ExpertGeometry::DEEPSEEK_V4_PRO, "dsv4p"),
+        ] {
+            assert_eq!(ExpertGeometry::by_package_family(expected_family), Some(geom));
+            assert_eq!(geom.spark_package_family(true), Some(expected_family));
+            let pkg = geom.mxfp4_spark_package();
+            assert_eq!(pkg, Mxfp4SparkPackage::NativeWidenedBf16);
+            assert_eq!(pkg.recipe_format(), "mxfp4");
+            assert_eq!(pkg.segment_min_rows(), 641);
+            assert!(!pkg.uses_mxfp8_stream_activations());
+        }
+        assert_eq!(ExpertGeometry::by_package_family("unknown"), None);
     }
 }

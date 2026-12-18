@@ -161,6 +161,63 @@ pub enum WholeExpertCombine {
     RoundRoutedThenAdd,
 }
 
+/// Declared contract for a family's bundled native-MTP speculator.
+///
+/// Families declaring this policy let shared planning (`commands/plan.rs`) resolve
+/// default speculator selection, depth bounds, checkpoint weight availability, and
+/// setting provenance without matching family ID strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeMtpPolicy {
+    /// Display label used in user-facing diagnostics (e.g., `"NemoChonk"`, `"Ling"`).
+    pub label: &'static str,
+    /// Default draft depth when `SPECULATOR=mtp` and `SPECULATOR_DEPTH` is omitted.
+    pub default_depth: usize,
+    /// Minimum valid `SPECULATOR_DEPTH` when `SPECULATOR=mtp`.
+    pub min_depth: usize,
+    /// Maximum valid `SPECULATOR_DEPTH` when `SPECULATOR=mtp`.
+    pub max_depth: usize,
+    /// Whether explicit `SPECULATOR=mtp` fails closed when [`Family::has_native_mtp_weights`]
+    /// reports no MTP layer in the checkpoint.
+    pub require_weights_on_explicit_mtp: bool,
+    /// Whether `resolve_settings` emits a `native_mtp_layers` provenance entry.
+    pub record_resolved_setting: bool,
+    /// Provenance message when native MTP is active.
+    pub enabled_reason: &'static str,
+    /// Provenance message when native MTP is disabled or absent.
+    pub disabled_reason: &'static str,
+}
+
+/// Checks whether `snapshot` declares tensor `target` in its safetensors index
+/// (`model.safetensors.index.json` / `consolidated.safetensors.index.json`) or
+/// in any top-level `.safetensors` header without loading tensor payloads.
+pub fn snapshot_contains_tensor(snapshot: &std::path::Path, target: &str) -> anyhow::Result<bool> {
+    let index_name = cuteafd_loader_placement::plan::checkpoint::index_name(snapshot)?;
+    let index_path = snapshot.join(&index_name);
+    if index_path.is_file() {
+        let index = cuteafd_loader_io::read_json_file::<serde_json::Value>(&index_path)?;
+        return Ok(index
+            .get("weight_map")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|map| map.contains_key(target)));
+    }
+    if let Ok(entries) = std::fs::read_dir(snapshot) {
+        let mut shards: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+            .collect();
+        shards.sort();
+        for shard in shards {
+            if let Ok(meta) = cuteafd_loader_io::read_safetensors_metadata(&shard) {
+                if meta.iter().any(|t| t.name == target) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub trait Family: Sync {
     /// Activation routes over already-resident FP8 weights; never weight conversion.
     fn fp8_prefill_groups(&self) -> &'static [super::fp8_prefill::Group] { &[] }
@@ -242,6 +299,23 @@ pub trait Family: Sync {
         false
     }
 
+    /// Declared native-MTP speculator policy for families whose bundled MTP uses
+    /// shared depth/availability resolution in `cuteafd plan`.
+    fn native_mtp(&self) -> Option<NativeMtpPolicy> {
+        None
+    }
+
+    /// Whether `snapshot` carries this family's bundled native-MTP weights
+    /// (inspects config and safetensors index/headers without reading tensor payloads).
+    fn has_native_mtp_weights(&self, _snapshot: &std::path::Path) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// Human-readable vision encoder attention kernel label for `cuteafd plan` output.
+    fn vision_attention_label(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Whether the Spark expert service (and the coordinator's local expert
     /// path) opens this family's routed experts through
     /// `read_expert_catalog`: the plan then runs it too, so the staging
@@ -262,7 +336,7 @@ pub trait Family: Sync {
         _snapshot: &std::path::Path,
         _config: &serde_json::Value,
         _checkpoint: Option<&Checkpoint>,
-    ) -> Option<anyhow::Result<cuteafd_loader_placement::OfficialV41Catalog>> {
+    ) -> Option<anyhow::Result<cuteafd_loader_placement::ExpertCatalog>> {
         None
     }
 
@@ -270,7 +344,7 @@ pub trait Family: Sync {
     fn read_hybrid_expert_catalog(
         &self,
         _view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
-    ) -> Option<anyhow::Result<cuteafd_loader_placement::OfficialV41Catalog>> {
+    ) -> Option<anyhow::Result<cuteafd_loader_placement::ExpertCatalog>> {
         None
     }
 

@@ -957,6 +957,36 @@ impl Family for NemoChonk {
         )
     }
 
+    fn native_mtp(&self) -> Option<NativeMtpPolicy> {
+        Some(NativeMtpPolicy {
+            label: "NemoChonk",
+            default_depth: 3,
+            min_depth: 1,
+            max_depth: 3,
+            require_weights_on_explicit_mtp: true,
+            record_resolved_setting: true,
+            enabled_reason: "three native NemoChonk MTP drafts when checkpoint provides MTP weights; zero when disabled",
+            disabled_reason: "zero when NemoChonk native MTP is disabled or absent",
+        })
+    }
+
+    fn has_native_mtp_weights(&self, snapshot: &std::path::Path) -> anyhow::Result<bool> {
+        let config_name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(snapshot);
+        let config_path = snapshot.join(config_name);
+        if !config_path.is_file() {
+            return Ok(false);
+        }
+        let config = cuteafd_loader_io::read_json_file::<serde_json::Value>(&config_path)?;
+        if config.get("mtp").is_none_or(serde_json::Value::is_null) {
+            return Ok(false);
+        }
+        snapshot_contains_tensor(snapshot, "mtp_linear.weight")
+    }
+
+    fn vision_attention_label(&self) -> Option<&'static str> {
+        Some("Pixtral full-image head128 attention")
+    }
+
     fn matches_expert_catalog_config(&self, config: &serde_json::Value) -> bool {
         is_nemochonk_config(config)
     }
@@ -988,7 +1018,7 @@ impl Family for NemoChonk {
                 draft_experts: if has_mtp { cfg.moe.num_experts } else { 0 },
                 activation: cuteafd_core::ExpertActivation::ClampedRelu2,
             };
-            let catalog = cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fp8_catalog_with_checkpoint(
+            let catalog = cuteafd_loader_placement::fp8_catalog_with_checkpoint(
                 snapshot,
                 shape,
                 checkpoint,

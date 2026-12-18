@@ -478,6 +478,37 @@ impl Family for Ling3 {
     fn optional(&self, component: Component) -> bool {
         matches!(component, Component::Speculator | Component::SpeculatorExpert | Component::Vision)
     }
+    fn native_mtp(&self) -> Option<NativeMtpPolicy> {
+        Some(NativeMtpPolicy {
+            label: "Ling",
+            default_depth: 3,
+            min_depth: 1,
+            max_depth: 3,
+            require_weights_on_explicit_mtp: false,
+            record_resolved_setting: false,
+            enabled_reason: "three native Ling NextN MTP drafts when checkpoint provides MTP weights; zero when disabled",
+            disabled_reason: "zero when Ling native MTP is disabled or absent",
+        })
+    }
+    fn has_native_mtp_weights(&self, snapshot: &std::path::Path) -> anyhow::Result<bool> {
+        let config_path = snapshot.join("config.json");
+        if !config_path.is_file() {
+            return Ok(false);
+        }
+        let config = cuteafd_loader_io::read_json_file::<serde_json::Value>(&config_path)?;
+        let Some(layers) = config
+            .get("text_config")
+            .unwrap_or(&config)
+            .get("num_hidden_layers")
+            .and_then(serde_json::Value::as_u64)
+        else {
+            return Ok(false);
+        };
+        if layers == 0 {
+            return Ok(false);
+        }
+        snapshot_contains_tensor(snapshot, &format!("model.layers.{layers}.eh_proj.weight"))
+    }
 
 
     fn matches_expert_catalog_config(&self, config: &serde_json::Value) -> bool {

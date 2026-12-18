@@ -27,17 +27,34 @@ def native_layout(family: str, format: str) -> dict:
     return package_entry(family, format)['native_layout']
 
 
+_FORMAT_SUFFIXES = frozenset({'fp8', 'bf16', 'mxfp4', 'mxfp8', 'nvfp4', 'nvfp4a4', 'exl3'})
+
+
+def _load_entries() -> dict[str, dict]:
+    return json.loads(RANGES_PATH.read_text())['entries']
+
+
 def _split_geometry(geometry: str) -> tuple[str, str]:
-    if geometry in ("nemochonk_nano", "nemochonk_flash"):
-        return (geometry, "mxfp4")
     family, sep, fmt = geometry.rpartition('_')
-    return (family, fmt) if sep else (geometry, 'fp8')
+    if sep and fmt in _FORMAT_SUFFIXES:
+        return (family, fmt)
+    entries = _load_entries()
+    if f'{geometry}:fp8' in entries:
+        return (geometry, 'fp8')
+    native_formats = [
+        key.split(':', 1)[1]
+        for key in entries
+        if key.startswith(f'{geometry}:') and not key.split(':', 1)[1].startswith('exl3')
+    ]
+    if len(native_formats) == 1:
+        return (geometry, native_formats[0])
+    return (geometry, 'fp8')
 
 
 def geometry_native_layout(geometry: str) -> dict | None:
     family, format = _split_geometry(geometry)
     format = format.removesuffix('a4')
-    entry = json.loads(RANGES_PATH.read_text())['entries'].get(f'{family}:{format}')
+    entry = _load_entries().get(f'{family}:{format}')
     return entry['native_layout'] if entry else None
 
 

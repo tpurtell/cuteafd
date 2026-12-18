@@ -174,8 +174,6 @@ pub enum SparkPackageRecipe {
     UnitLookup(UnitLookupRecipe),
     /// Exact-width EXL3 K4 or official FP8 activation classes indexed by the Spark union.
     LingBanks { widest: usize },
-    /// Balanced LayerShard intermediate slices for pre-export MXFP4 families (NemoChonk).
-    LayerShard { block: usize, widest: usize },
 }
 
 /// Resolve the registered storage kind before trying the generic package layouts.
@@ -191,16 +189,6 @@ pub fn spark_package_recipe(package: &str, intermediate: usize, world: usize)
             return Err(SparkRecipeRefusal::GeometryInvalid { intermediate, world, block: BLOCK });
         }
         return Ok(SparkPackageRecipe::LingBanks { widest: (intermediate / BLOCK).div_ceil(world) * BLOCK });
-    }
-    if !package.contains(" + ") && key == crate::placement::shared_helpers::NEMOCHONK_MXFP4_PACKAGE {
-        let block = if intermediate % 128 == 0 && intermediate / 128 >= world { 128 } else { 32 };
-        if intermediate == 0 || intermediate % block != 0 || !TRANSPORT_WORLDS.contains(&world) || intermediate / block < world {
-            return Err(SparkRecipeRefusal::GeometryInvalid { intermediate, world, block });
-        }
-        return Ok(SparkPackageRecipe::LayerShard {
-            block,
-            widest: (intermediate / block).div_ceil(world) * block,
-        });
     }
     if !package.contains(" + ") && key == crate::placement::shared_helpers::QWEN4_MOE_FP8_PACKAGE {
         return qwen4moe_recipe(intermediate, world).map(SparkPackageRecipe::UnitLookup);
@@ -427,13 +415,8 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         if !native_artifacts.is_empty() {
             native_artifacts.iter().find(|artifact| artifact.logical == logical).expect("derived artifact").stored
         } else if mxfp4 {
-            let hidden = match family {
-                "mimop" => 6144,
-                "ergo" => 8192,
-                "nemochonk_nano" => 768,
-                "nemochonk_flash" => 1536,
-                _ => 4096,
-            };
+            let hidden = cuteafd_core::ExpertGeometry::by_package_family(family)
+                .map_or(4096, |geom| geom.hidden as usize);
             cuteafd_core::mxfp4_layouts::generic_stored_width(hidden, logical)
         } else { logical }
     }).collect();

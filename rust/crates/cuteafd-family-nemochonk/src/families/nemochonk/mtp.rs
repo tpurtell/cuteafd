@@ -647,6 +647,9 @@ impl<'a> NemoChonkMtp<'a> {
         let eh_in = self.ws.rows("eh_in", 0, rows, 2 * d, 2)?;
         let pitch = d * 2;
         let eh_right = view(eh_in, pitch, eh_in.bytes - pitch)?;
+        // SAFETY: `residual`, `delta`, `x`, `extra`, `eh_in`, `eh_right`, and optional `shortcut`
+        // are bounds-checked `[rows, *]` BF16 views of `self.ws` on `stream`'s device; all weight
+        // handles live in `self.core` on the same device and every op is ordered on `stream`.
         unsafe {
             // e_normed -> x, h_normed -> extra
             t.decode_phase
@@ -710,6 +713,8 @@ impl<'a> NemoChonkMtp<'a> {
         self.glue(t, rows)?;
         let mtp_cfg = self.cfg.mtp.as_ref().context("missing mtp config")?;
         let batch = self.dsa_batch(rows, tables.width)?;
+        // SAFETY: `self.stage` and `self.glue` populated `self.ws` on `stream`; `self.ws`,
+        // `self.core.dsa`, and `self.pages` caches reside on `stream`'s device and outlive work.
         unsafe {
             run_dsa_records_only(
                 &self.cfg,
@@ -749,6 +754,9 @@ impl<'a> NemoChonkMtp<'a> {
         let delta = self.ws.rows("delta", 0, rows, d, 2)?;
         let extra = self.ws.rows("extra", 0, rows, d, 2)?;
 
+        // SAFETY: `self.stage` and `self.glue` populated `self.ws` on `stream`; `residual`, `x`,
+        // and `delta` are bounds-checked `[rows, d]` BF16 views of `self.ws` on `stream`'s device
+        // and `self.pages` / `self.core` retain all cache and weight buffers through completion.
         unsafe {
             run_dsa_attention(
                 &self.cfg,
@@ -790,6 +798,8 @@ impl<'a> NemoChonkMtp<'a> {
                 .moe
                 .shortcut_norm
                 .context("MTP shortcut_moe=true lacks shortcut_moe_pre_norm")?;
+            // SAFETY: `shortcut` is a bounds-checked `[rows, d]` BF16 view of `self.ws` populated
+            // by `self.glue` on `stream`, and `sc_norm` is resident on the same device.
             unsafe {
                 t.decode_phase
                     .rmsnorm_hidden
@@ -803,45 +813,52 @@ impl<'a> NemoChonkMtp<'a> {
         let add_extra = &self.progs.add_rmsnorm_extra;
         let mtp_norm = self.core.final_norm;
         let shared_w = self.cfg.moe.expert_hidden_dim * self.cfg.moe.num_shared_experts;
-        LocalLatentCoord::run(
-            &self.cfg,
-            t.decode_phase,
-            &self.progs.clamped_relu2_shared,
-            shared_w,
-            &self.ws,
-            self.core.moe,
-            experts,
-            true,
-            cuteafd_transport::ExpertV2SourceKind::Decode,
-            None,
-            self.cfg.n_layers,
-            routed_in,
-            x,
-            delta,
-            Some(extra),
-            rows,
-            t.sm_count,
-            stream,
-            |routed_out, shared_out| {
-                // Single FP32 residual + routed + shared combine -> mtp_norm into `x`
-                // (`x` feeds BOTH the target FP32 lm_head AND next draft step feedback!).
-                unsafe {
-                    add_extra.launch(
-                        AddRmsNormBatch {
-                            rows,
-                            eps,
-                            residual,
-                            delta: routed_out,
-                            extra_delta: Some(shared_out),
-                            weight: mtp_norm,
-                            normed: x,
-                        },
-                        stream,
-                    )?;
-                }
-                Ok(())
-            },
-        )?;
+        // SAFETY: `routed_in`, `x`, `delta`, `extra`, and `residual` are bounds-checked `[rows, d]`
+        // BF16 views of `self.ws` on `stream`'s active device; `self.core.moe` and `experts` own
+        // resident MTP weights on the same device and outlive queued work on `stream`.
+        unsafe {
+            LocalLatentCoord::run(
+                &self.cfg,
+                t.decode_phase,
+                &self.progs.clamped_relu2_shared,
+                shared_w,
+                &self.ws,
+                self.core.moe,
+                experts,
+                true,
+                cuteafd_transport::ExpertV2SourceKind::Decode,
+                None,
+                self.cfg.n_layers,
+                routed_in,
+                x,
+                delta,
+                Some(extra),
+                rows,
+                t.sm_count,
+                stream,
+                |routed_out, shared_out| {
+                    // Single FP32 residual + routed + shared combine -> mtp_norm into `x`
+                    // (`x` feeds BOTH the target FP32 lm_head AND next draft step feedback!).
+                    // SAFETY: `residual`, `routed_out`, `shared_out`, and `x` are live `[rows, d]`
+                    // BF16 views on `self.ws` produced earlier on `stream`; `mtp_norm` is resident.
+                    unsafe {
+                        add_extra.launch(
+                            AddRmsNormBatch {
+                                rows,
+                                eps,
+                                residual,
+                                delta: routed_out,
+                                extra_delta: Some(shared_out),
+                                weight: mtp_norm,
+                                normed: x,
+                            },
+                            stream,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
 
         ensure!(
             t.logits.bytes >= rows * t.vocab * 4,
@@ -851,6 +868,8 @@ impl<'a> NemoChonkMtp<'a> {
         let head = t
             .decode_phase
             .bf16(d, t.vocab, NemoChonkProjectionOutput::F32)?;
+        // SAFETY: `t.logits.bytes >= rows * t.vocab * 4` was checked above; `x` is a live
+        // `[rows, d]` BF16 view in `self.ws` and `t.head_weight` is resident on `stream`'s device.
         unsafe { head.launch(rows, x, t.head_weight, t.logits, stream)? };
         Ok(DeviceLogits {
             ptr: t.logits.ptr,

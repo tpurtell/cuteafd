@@ -429,6 +429,8 @@ impl<'a> SparkExperts<'a> {
             WireDispatch::StagedScratch => row_view(wire_scratch, 0, rows, wire_stride)?,
         };
 
+        // SAFETY: `src` and `wire_out` are bounds-checked row views on `stream`'s device; for
+        // `InPlaceSlot`, `select_wire_dispatch` verified `!slot_in_flight[slot]` before writing.
         unsafe { quant.launch(rows, sm_count, src, wire_out, stream)? };
 
         let sequence = self
@@ -467,6 +469,9 @@ impl<'a> SparkExperts<'a> {
                 let plane = &self.request_planes[slot];
                 let plane_offset = plane.offset();
                 let region_bytes = plane.region().bytes;
+                // SAFETY: `plane` is a 64 KiB-aligned retained `RequestPlane` owned by
+                // `self._wire_alloc` (quiesced before drop), `!slot_in_flight[slot]` holds, and
+                // `quant.launch` populated `plane` earlier on `stream` alongside `ids_slice`/`weights_slice`.
                 let ticket = unsafe {
                     send_latent_wave(
                         exchange,
@@ -495,6 +500,8 @@ impl<'a> SparkExperts<'a> {
                 (ticket, Some(slot))
             }
             WireDispatch::StagedScratch => {
+                // SAFETY: `wire_out`, `ids_slice`, and `weights_slice` are bounds-checked views on
+                // `stream`'s device populated earlier on `stream`; `Staged` copies into the send ring on `stream`.
                 let ticket = unsafe {
                     send_latent_wave(
                         exchange,
@@ -535,6 +542,8 @@ impl<'a> SparkExperts<'a> {
         let bf16_stride = self.geometry.bf16_latent_row_bytes()?;
         let dst = row_view(latent_out, wave.first_row, wave.rows, bf16_stride)?;
         let exchange = self.link.exchange()?;
+        // SAFETY: `dst` is a bounds-checked `[wave.rows, bf16_stride]` view of caller's disjoint
+        // `latent_out` on `stream`'s device retained through completion, and `wave.ticket` came from `exchange`.
         unsafe { land_and_reduce_latent_wave(exchange, wave.ticket, dst, stream)? };
         if let Some(slot) = wave.slot {
             if let Some(in_flight) = self.slot_in_flight.get_mut(slot) {
@@ -703,6 +712,8 @@ impl<'a> RoutedExperts<'a> {
             return Ok(());
         };
         for (rank, (latent, ids, weights, stream)) in ranks.into_iter().enumerate() {
+            // SAFETY: caller guarantees zeroed startup buffers on `rank`'s device covering
+            // `max_rows` and an active `stream` with no pending peer waits.
             unsafe {
                 pair[rank].prime(
                     ExpertInput::Bf16(latent.ptr),
@@ -790,6 +801,8 @@ impl<'a> RoutedExperts<'a> {
         )?
         .peekable();
         while let Some(range) = iter.next() {
+            // SAFETY: `handoff_chunks` bounded `range` within `0..rows`; caller guarantees all
+            // operand buffers are live on `stream`'s device and retained until drain.
             let wave = unsafe {
                 spark.send_slice(
                     quant,
@@ -809,6 +822,8 @@ impl<'a> RoutedExperts<'a> {
                 return Ok(wave);
             }
             // Intermediate chunk in a multi-chunk decode handoff: land before reusing wire_scratch.
+            // SAFETY: `wave` was dispatched above on `stream` and `latent_out` is a live disjoint
+            // BF16 buffer on `stream`'s device; landing fences before `wire_scratch` is reused.
             unsafe { spark.land_slice(wave, latent_out, stream)? };
         }
         bail!("NemoChonk Spark dispatch produced zero handoff chunks for rows={rows}")
@@ -840,6 +855,8 @@ impl<'a> RoutedExperts<'a> {
             "NemoChonk Spark prefill rows {rows} outside 1..={}",
             spark.unit_rows
         );
+        // SAFETY: `rows` is checked in `1..=spark.unit_rows`; caller guarantees all operand
+        // buffers are live on `stream`'s device and retained until `land_spark`.
         unsafe {
             spark.send_slice(
                 quant,
@@ -871,6 +888,8 @@ impl<'a> RoutedExperts<'a> {
             .spark
             .as_mut()
             .context("NemoChonk land_spark without Spark link")?;
+        // SAFETY: caller guarantees `latent_out` is a disjoint BF16 latent buffer on `stream`'s
+        // device retained through completion, and `wave` was issued by this Spark link.
         unsafe { spark.land_slice(wave, latent_out, stream) }
     }
 
@@ -899,6 +918,8 @@ impl<'a> RoutedExperts<'a> {
         let Some(TrunkExperts::Whole(whole)) = self.trunk.as_mut() else {
             bail!("NemoChonk TP1 trunk routed sublayer {sublayer} not onboarded as Whole");
         };
+        // SAFETY: caller guarantees `latent_in`, `ids`, `weights`, and `latent_out` are live,
+        // appropriately sized device buffers on `stream`'s device retained until stream drain.
         unsafe {
             whole.enqueue_routed(
                 sublayer,
@@ -942,6 +963,8 @@ impl<'a> RoutedExperts<'a> {
             .and_then(|n| n.checked_mul(2))
             .context("NemoChonk TP2 latent partial extent overflow")?;
         let owner = &mut pair[rank];
+        // SAFETY: `rank < 2` and `bytes` overflow were checked above; caller guarantees all
+        // operand buffers are live on `rank`'s device and ordered on `stream`.
         unsafe {
             owner.enqueue(
                 sublayer,
@@ -981,6 +1004,8 @@ impl<'a> RoutedExperts<'a> {
             .mtp
             .as_mut()
             .context("NemoChonk MTP routed experts not mounted")?;
+        // SAFETY: caller guarantees `latent_in`, `ids`, `weights`, and `latent_out` are live on
+        // `stream`'s device and retained until stream drain; `mtp` owns `mtp_layers.0` weights.
         unsafe { mtp.enqueue_routed(rows, latent_in, ids, weights, latent_out, stream) }
     }
 }
@@ -1128,6 +1153,8 @@ mod tests {
             device_id: 0,
             flags: 0,
         };
+        // SAFETY: CPU unit test passes non-null aligned synthetic addresses solely to verify
+        // `RequestPlane` offset/bounds arithmetic without dereferencing device memory.
         let planes = unsafe { build_request_planes(region, backing, slot_bytes, 3) }.unwrap();
         assert_eq!(planes.len(), 3);
         for (slot, plane) in planes.iter().enumerate() {
@@ -1143,6 +1170,7 @@ mod tests {
             assert!(a_end <= b_start, "request plane slices overlapped");
         }
         // Requesting 4 slots past the 3-slot region fails closed.
+        // SAFETY: same synthetic non-dereferenced addresses checking out-of-bounds rejection.
         assert!(unsafe { build_request_planes(region, backing, slot_bytes, 4) }.is_err());
     }
 }

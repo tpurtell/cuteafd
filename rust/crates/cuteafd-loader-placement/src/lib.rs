@@ -26,10 +26,13 @@ pub use families::deepseek_v41::engram_prefetch::{
 };
 pub use families::deepseek_v41::engram_staging::{EngramBatchStaging, EngramGatherView};
 pub use families::deepseek_v41::v41_catalog::{
-    read_official_v41_catalog, read_official_v41_engram_catalog, read_official_v41_role_catalog,
-    read_official_v41_spark_catalog, OfficialV41Catalog, V41CoordinatorTensorReader,
-    V41StorageBudget, V41Tensor, V41TensorPlacement,
+    fp8_catalog_with_checkpoint, read_official_v41_catalog, read_official_v41_engram_catalog,
+    read_official_v41_role_catalog, read_official_v41_spark_catalog, OfficialV41Catalog,
+    V41CoordinatorTensorReader, V41StorageBudget, V41Tensor, V41TensorPlacement,
 };
+/// Family-neutral alias for the shared routed-expert catalog used across all MoE families
+/// (historically named [`OfficialV41Catalog`] when DeepSeek V4.1 was the sole consumer).
+pub type ExpertCatalog = OfficialV41Catalog;
 pub use families::deepseek_v41::v41_config::{
     read_official_v41_config, OfficialV41Config, V41QuantizationConfig, V41RopeScaling,
     V41TextConfig, V41VisionConfig,

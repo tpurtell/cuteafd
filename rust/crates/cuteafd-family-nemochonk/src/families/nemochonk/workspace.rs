@@ -170,25 +170,32 @@ impl<'a> Workspace<'a> {
     }
 
     /// # Safety
-    /// `stream` is live on this workspace's device, which is current.
+    /// `stream` is live on this workspace's device, which is current; `self` outlives
+    /// all stream work referencing the reserved upload planes.
     pub unsafe fn reserve_uploads(&self, library: &NativeLibrary, stream: *mut std::ffi::c_void) -> Result<()> {
         for plane in UPLOADS.iter().filter_map(|p| self.planes.get(p)) {
+            // SAFETY: `*plane` is a valid sub-view of `self._allocation` on the active device,
+            // and the caller guarantees `stream` is live on that same device.
             unsafe { library.reserve_h2d_ordered(*plane, stream)? };
         }
         Ok(())
     }
 
     /// # Safety
-    /// `stream` is live on this workspace's device, which is current.
+    /// `stream` is live on this workspace's device, which is current; `self` outlives
+    /// all stream work referencing the reserved MTP upload planes.
     pub unsafe fn reserve_mtp_uploads(&self, library: &NativeLibrary, stream: *mut std::ffi::c_void) -> Result<()> {
         for plane in MTP_UPLOADS {
+            // SAFETY: `self.plane(plane)` is a valid sub-view of `self._allocation` on the active
+            // device, and the caller guarantees `stream` is live on that same device.
             unsafe { library.reserve_h2d_ordered(self.plane(plane)?, stream)? };
         }
         Ok(())
     }
 
     /// # Safety
-    /// Every reader of `plane` is ordered on `stream`.
+    /// `stream` is live on this workspace's device (which is current), `plane` was reserved
+    /// on `stream`, and every reader of `plane` is stream-ordered on `stream` before `self` drops.
     pub unsafe fn upload(
         &self,
         library: &NativeLibrary,
@@ -196,6 +203,8 @@ impl<'a> Workspace<'a> {
         data: &[u8],
         stream: *mut std::ffi::c_void,
     ) -> Result<()> {
+        // SAFETY: `self.plane(plane)` is an owned, aligned sub-view of `self._allocation`;
+        // `copy_h2d_reserved` bounds-checks `data.len()` against the plane and stages onto `stream`.
         unsafe { library.copy_h2d_reserved(self.plane(plane)?, data, stream) }
             .with_context(|| format!("NemoChonk {} upload of {plane}", self.owner))
     }

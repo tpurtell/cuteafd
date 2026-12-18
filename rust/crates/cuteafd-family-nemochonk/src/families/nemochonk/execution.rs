@@ -615,6 +615,8 @@ impl<'a> NemoChonkExecution<'a> {
                     unsafe { ws.upload(lib, plane, &data, stream)? };
                 }
                 if mxfp8 {
+                    // SAFETY: `device.run` selects this rank's device; `ws` and `stream` belong to
+                    // this rank, `rotated_inputs` was reserved on `stream`, and readers run on `stream`.
                     unsafe {
                         upload_rotated_inputs(
                             lib,
@@ -776,10 +778,11 @@ impl<'a> NemoChonkExecution<'a> {
                 ),
             };
             let ctx = self.step_ctx(0, decode, unit_slot, rows);
-            return self.ranks[0]
-                .stream
-                .device
-                .run(|| unsafe { ctx.run_mixer(block_idx, gdp, dsa) });
+            return self.ranks[0].stream.device.run(|| {
+                // SAFETY: `device.run` selects rank 0; `ctx` bundles rank-0 workspace, weights,
+                // stream, and bounds-checked GDP/DSA batches retained until `Drop` drains.
+                unsafe { ctx.run_mixer(block_idx, gdp, dsa) }
+            });
         }
 
         let peer = self.peer.as_ref().context("TP2 mixer without PeerExchange")?;
@@ -795,9 +798,13 @@ impl<'a> NemoChonkExecution<'a> {
                     let ctx = self.step_ctx(r, decode, unit_slot, rows);
                     let partial = ctx.ws.rows("partial", 0, rows, d, 4)?;
                     partials[r] = partial;
-                    self.ranks[r].stream.device.run(|| unsafe {
-                        ctx.wide_read_mixer(block_idx)?;
-                        ctx.run_gdp_body(block_idx, b, partial, true)
+                    self.ranks[r].stream.device.run(|| {
+                        // SAFETY: `device.run` selects rank `r`; `partial`, `b`, and `ctx`
+                        // workspace/weights live on rank `r`'s device and execute on `ctx.stream`.
+                        unsafe {
+                            ctx.wide_read_mixer(block_idx)?;
+                            ctx.run_gdp_body(block_idx, b, partial, true)
+                        }
                     })?;
                     peer.push(r, attn, partial.ptr, f32_bytes)?;
                 }
@@ -806,18 +813,22 @@ impl<'a> NemoChonkExecution<'a> {
                     let ctx = self.step_ctx(r, decode, unit_slot, rows);
                     let peer_f32 = view(peer.recv_buffer(r, attn)?, 0, f32_bytes)?;
                     let delta = ctx.ws.rows("delta", 0, rows, d, 2)?;
-                    self.ranks[r].stream.device.run(|| unsafe {
-                        reduce_f32_to_bf16(
-                            ctx.phase,
-                            ctx.ws,
-                            r,
-                            partials[r],
-                            peer_f32,
-                            delta,
-                            count,
-                            ctx.stream,
-                        )?;
-                        ctx.wide_write_mixer(block_idx, delta)
+                    self.ranks[r].stream.device.run(|| {
+                        // SAFETY: `peer.wait` fenced `peer_f32` on rank `r`; `partials[r]`,
+                        // `peer_f32`, and `delta` are disjoint bounds-checked buffers on rank `r`.
+                        unsafe {
+                            reduce_f32_to_bf16(
+                                ctx.phase,
+                                ctx.ws,
+                                r,
+                                partials[r],
+                                peer_f32,
+                                delta,
+                                count,
+                                ctx.stream,
+                            )?;
+                            ctx.wide_write_mixer(block_idx, delta)
+                        }
                     })?;
                 }
             }
@@ -833,10 +844,11 @@ impl<'a> NemoChonkExecution<'a> {
                 // signals `attn` immediately, completely hidden behind the owner's full DSA pass.
                 if has_shortcut {
                     let other_ctx = self.step_ctx(other, decode, unit_slot, rows);
-                    self.ranks[other]
-                        .stream
-                        .device
-                        .run(|| unsafe { other_ctx.wide_read_mixer(block_idx) })?;
+                    self.ranks[other].stream.device.run(|| {
+                        // SAFETY: `device.run` selects rank `other`; `other_ctx` owns its workspace
+                        // and weights on that device and runs on `other`'s stream.
+                        unsafe { other_ctx.wide_read_mixer(block_idx) }
+                    })?;
                 }
                 peer.signal(other, attn)?;
 
@@ -850,25 +862,30 @@ impl<'a> NemoChonkExecution<'a> {
                 )?;
                 let owner_ctx = self.step_ctx(owner, decode, unit_slot, rows);
                 let owner_delta = owner_ctx.ws.rows("delta", 0, rows, d, 2)?;
-                self.ranks[owner].stream.device.run(|| unsafe {
-                    owner_ctx.wide_read_mixer(block_idx)?;
-                    owner_ctx.run_dsa_body(block_idx, dsa, owner_delta)
+                self.ranks[owner].stream.device.run(|| {
+                    // SAFETY: `device.run` selects DSA `owner`; `owner_delta`, `dsa` caches, and
+                    // `owner_ctx` workspace/weights reside on `owner` and execute on its stream.
+                    unsafe {
+                        owner_ctx.wide_read_mixer(block_idx)?;
+                        owner_ctx.run_dsa_body(block_idx, dsa, owner_delta)
+                    }
                 })?;
 
                 peer.wait(owner, attn)?;
                 peer.push(owner, attn, owner_delta.ptr, bf16_bytes)?;
-                self.ranks[owner]
-                    .stream
-                    .device
-                    .run(|| unsafe { owner_ctx.wide_write_mixer(block_idx, owner_delta) })?;
+                self.ranks[owner].stream.device.run(|| {
+                    // SAFETY: `owner_delta` was populated by `run_dsa_body` earlier on `owner`'s stream.
+                    unsafe { owner_ctx.wide_write_mixer(block_idx, owner_delta) }
+                })?;
 
                 peer.wait(other, attn)?;
                 let other_ctx = self.step_ctx(other, decode, unit_slot, rows);
                 let other_recv = view(peer.recv_buffer(other, attn)?, 0, bf16_bytes)?;
-                self.ranks[other]
-                    .stream
-                    .device
-                    .run(|| unsafe { other_ctx.wide_write_mixer(block_idx, other_recv) })?;
+                self.ranks[other].stream.device.run(|| {
+                    // SAFETY: `peer.wait` fenced `other_recv` (`bf16_bytes`) on `other`'s stream;
+                    // `other_ctx` workspace/weights live on `other`'s active device.
+                    unsafe { other_ctx.wide_write_mixer(block_idx, other_recv) }
+                })?;
             }
         }
         Ok(())
@@ -898,13 +915,17 @@ impl<'a> NemoChonkExecution<'a> {
             let ctx = self.step_ctx(r, decode, unit_slot, rows);
             let partial = ctx.ws.rows("partial", 0, rows, d, 4)?;
             partials[r] = partial;
-            self.ranks[r].stream.device.run(|| unsafe {
-                let x = if r == 0 && skip_r0_wide_read {
-                    ctx.ws.rows("x", 0, rows, d, 2)?
-                } else {
-                    ctx.run_moe_wide_read(sublayer)?
-                };
-                ctx.run_shared_body(sublayer, x, partial, true)
+            self.ranks[r].stream.device.run(|| {
+                // SAFETY: `device.run` selects rank `r`; `partial` and `ctx` workspace/weights
+                // live on rank `r`'s device and execute sequentially on `ctx.stream`.
+                unsafe {
+                    let x = if r == 0 && skip_r0_wide_read {
+                        ctx.ws.rows("x", 0, rows, d, 2)?
+                    } else {
+                        ctx.run_moe_wide_read(sublayer)?
+                    };
+                    ctx.run_shared_body(sublayer, x, partial, true)
+                }
             })?;
             peer.push(r, ffn, partial.ptr, f32_bytes)?;
         }
@@ -915,17 +936,21 @@ impl<'a> NemoChonkExecution<'a> {
             let shared_out = st[1];
             shared_outs[r] = shared_out;
             let peer_f32 = view(peer.recv_buffer(r, ffn)?, 0, f32_bytes)?;
-            self.ranks[r].stream.device.run(|| unsafe {
-                reduce_f32_to_bf16(
-                    ctx.phase,
-                    ctx.ws,
-                    r,
-                    partials[r],
-                    peer_f32,
-                    shared_out,
-                    count,
-                    ctx.stream,
-                )
+            self.ranks[r].stream.device.run(|| {
+                // SAFETY: `peer.wait` fenced `peer_f32` on rank `r`; `partials[r]`, `peer_f32`,
+                // and `shared_out` are disjoint bounds-checked buffers on rank `r`'s stream.
+                unsafe {
+                    reduce_f32_to_bf16(
+                        ctx.phase,
+                        ctx.ws,
+                        r,
+                        partials[r],
+                        peer_f32,
+                        shared_out,
+                        count,
+                        ctx.stream,
+                    )
+                }
             })?;
         }
         Ok(shared_outs)
@@ -970,10 +995,11 @@ impl<'a> NemoChonkExecution<'a> {
             // 1. Rank 0 lands Spark RDMA wave into `latent_sum_0`, then pushes BF16 latent sum to Rank 1.
             let wave = pending.take().expect("pending wave");
             let r0_stream = self.ranks[0].stream.raw;
-            self.ranks[0]
-                .stream
-                .device
-                .run(|| unsafe { self.experts.land_spark(wave, latent_sum_0, r0_stream) })?;
+            self.ranks[0].stream.device.run(|| {
+                // SAFETY: `device.run` selects rank 0; `latent_sum_0` is a disjoint carved stage
+                // view on rank 0 retained through completion of `land_spark`.
+                unsafe { self.experts.land_spark(wave, latent_sum_0, r0_stream) }
+            })?;
 
             let peer = self.peer.as_ref().context("TP2 Spark land without PeerExchange")?;
             peer.push(0, attn, latent_sum_0.ptr, latent_bytes)?;
@@ -984,34 +1010,45 @@ impl<'a> NemoChonkExecution<'a> {
             let ctx1 = self.step_ctx(1, decode, unit_slot, rows);
             let delta1 = ctx1.ws.rows("delta", 0, rows, d, 2)?;
             if self.cfg.moe.expert_latent_rms_norm {
-                let normed1 = self.ranks[1]
-                    .stream
-                    .device
-                    .run(|| unsafe { ctx1.run_moe_latent_norm(sublayer, recv1, latent_sum_1) })?;
+                let normed1 = self.ranks[1].stream.device.run(|| {
+                    // SAFETY: `peer.wait` fenced `recv1` on rank 1; `latent_sum_1` is a carved
+                    // stage view on rank 1's active device ordered on `ctx1.stream`.
+                    unsafe { ctx1.run_moe_latent_norm(sublayer, recv1, latent_sum_1) }
+                })?;
                 peer.signal(1, ffn)?;
-                self.ranks[1].stream.device.run(|| unsafe {
-                    ctx1.run_moe_up_proj(sublayer, normed1, delta1)?;
-                    ctx1.wide_write_ffn(block_idx, delta1, Some(shared_out_1))
+                self.ranks[1].stream.device.run(|| {
+                    // SAFETY: `normed1` (`latent_sum_1`), `delta1`, and `shared_out_1` are live
+                    // workspace views on rank 1 populated earlier on `ctx1.stream`.
+                    unsafe {
+                        ctx1.run_moe_up_proj(sublayer, normed1, delta1)?;
+                        ctx1.wide_write_ffn(block_idx, delta1, Some(shared_out_1))
+                    }
                 })?;
             } else {
-                self.ranks[1]
-                    .stream
-                    .device
-                    .run(|| unsafe { ctx1.run_moe_up_proj(sublayer, recv1, delta1) })?;
+                self.ranks[1].stream.device.run(|| {
+                    // SAFETY: `peer.wait` fenced `recv1` on rank 1; `delta1` and `ctx1` weights
+                    // live on rank 1's active device and run on `ctx1.stream`.
+                    unsafe { ctx1.run_moe_up_proj(sublayer, recv1, delta1) }
+                })?;
                 peer.signal(1, ffn)?;
-                self.ranks[1]
-                    .stream
-                    .device
-                    .run(|| unsafe { ctx1.wide_write_ffn(block_idx, delta1, Some(shared_out_1)) })?;
+                self.ranks[1].stream.device.run(|| {
+                    // SAFETY: `delta1` and `shared_out_1` are live workspace views on rank 1
+                    // populated earlier on `ctx1.stream`.
+                    unsafe { ctx1.wide_write_ffn(block_idx, delta1, Some(shared_out_1)) }
+                })?;
             }
 
             // 3. Rank 0 runs latent norm + up_proj + wide_write_extra, then consumes Rank 1's reuse ack.
             let ctx0 = self.step_ctx(0, decode, unit_slot, rows);
             let delta0 = ctx0.ws.rows("delta", 0, rows, d, 2)?;
-            self.ranks[0].stream.device.run(|| unsafe {
-                let normed0 = ctx0.run_moe_latent_norm(sublayer, latent_sum_0, latent_sum_0)?;
-                ctx0.run_moe_up_proj(sublayer, normed0, delta0)?;
-                ctx0.wide_write_ffn(block_idx, delta0, Some(shared_out_0))
+            self.ranks[0].stream.device.run(|| {
+                // SAFETY: `latent_sum_0` was landed on rank 0 above; `delta0`, `shared_out_0`,
+                // and `ctx0` weights live on rank 0 and execute sequentially on `ctx0.stream`.
+                unsafe {
+                    let normed0 = ctx0.run_moe_latent_norm(sublayer, latent_sum_0, latent_sum_0)?;
+                    ctx0.run_moe_up_proj(sublayer, normed0, delta0)?;
+                    ctx0.wide_write_ffn(block_idx, delta0, Some(shared_out_0))
+                }
             })?;
             peer.wait(0, ffn)?;
             Ok(())
@@ -1050,10 +1087,11 @@ impl<'a> NemoChonkExecution<'a> {
                 rows,
                 sm_count: self.ranks[0].sm_count,
             };
-            return self.ranks[0]
-                .stream
-                .device
-                .run(|| unsafe { ctx.run_ffn(block_idx, kind, slot, &mut self.experts) });
+            return self.ranks[0].stream.device.run(|| {
+                // SAFETY: `device.run` selects rank 0; `ctx` workspace, weights, and `self.experts`
+                // reside on rank 0 and outlive queued work on `ctx.stream`.
+                unsafe { ctx.run_ffn(block_idx, kind, slot, &mut self.experts) }
+            });
         }
 
         let attn = Self::attn_slot(lane);
@@ -1078,10 +1116,11 @@ impl<'a> NemoChonkExecution<'a> {
                     let ctx = self.step_ctx(r, decode, unit_slot, rows);
                     let partial = ctx.ws.rows("partial", 0, rows, d, 4)?;
                     partials[r] = partial;
-                    self.ranks[r]
-                        .stream
-                        .device
-                        .run(|| unsafe { ctx.run_dense_body(block_idx, partial, true) })?;
+                    self.ranks[r].stream.device.run(|| {
+                        // SAFETY: `device.run` selects rank `r`; `partial` and `ctx` workspace/weights
+                        // reside on rank `r`'s device and run on `ctx.stream`.
+                        unsafe { ctx.run_dense_body(block_idx, partial, true) }
+                    })?;
                     peer.push(r, ffn, partial.ptr, f32_bytes)?;
                 }
                 for r in 0..2 {
@@ -1089,18 +1128,22 @@ impl<'a> NemoChonkExecution<'a> {
                     let ctx = self.step_ctx(r, decode, unit_slot, rows);
                     let peer_f32 = view(peer.recv_buffer(r, ffn)?, 0, f32_bytes)?;
                     let delta = ctx.ws.rows("delta", 0, rows, d, 2)?;
-                    self.ranks[r].stream.device.run(|| unsafe {
-                        reduce_f32_to_bf16(
-                            ctx.phase,
-                            ctx.ws,
-                            r,
-                            partials[r],
-                            peer_f32,
-                            delta,
-                            count,
-                            ctx.stream,
-                        )?;
-                        ctx.wide_write_ffn(block_idx, delta, None)
+                    self.ranks[r].stream.device.run(|| {
+                        // SAFETY: `peer.wait` fenced `peer_f32` on rank `r`; `partials[r]`,
+                        // `peer_f32`, and `delta` are disjoint bounds-checked buffers on rank `r`.
+                        unsafe {
+                            reduce_f32_to_bf16(
+                                ctx.phase,
+                                ctx.ws,
+                                r,
+                                partials[r],
+                                peer_f32,
+                                delta,
+                                count,
+                                ctx.stream,
+                            )?;
+                            ctx.wide_write_ffn(block_idx, delta, None)
+                        }
                     })?;
                 }
                 Ok(())
@@ -1128,16 +1171,20 @@ impl<'a> NemoChonkExecution<'a> {
                     };
                     let (latent_down, ids, weights, _) = {
                         let ctx = self.step_ctx(r, decode, unit_slot, rows);
-                        self.ranks[r]
-                            .stream
-                            .device
-                            .run(|| unsafe { ctx.run_moe_route_and_down(sublayer, routed_in) })?
+                        self.ranks[r].stream.device.run(|| {
+                            // SAFETY: `device.run` selects rank `r`; `routed_in` and `ctx`
+                            // workspace/weights live on rank `r` and execute on `ctx.stream`.
+                            unsafe { ctx.run_moe_route_and_down(sublayer, routed_in) }
+                        })?
                     };
                     let peer_ref = self.peer.as_ref().context("TP2 MoE without PeerExchange")?;
                     let stream = self.ranks[r].stream.raw;
                     let mut abort = || {
                         let _ = peer_ref.publish_abort();
                     };
+                    // SAFETY: `latent_down`, `ids`, and `weights` are live stage views on rank `r`
+                    // populated above on `stream`; `Fp8MoeTp2::enqueue` switches to rank `r`'s device
+                    // and retains its output plane across the peer push below.
                     let out = unsafe {
                         self.experts.run_trunk_tp2_rank(
                             r,
@@ -1175,10 +1222,14 @@ impl<'a> NemoChonkExecution<'a> {
                     // Reuse fence immediately after consuming `recv[attn]`, overlapped behind norm+up+write!
                     peer.signal(r, ffn)?;
                     let delta = ctx.ws.rows("delta", 0, rows, d, 2)?;
-                    self.ranks[r].stream.device.run(|| unsafe {
-                        let normed = ctx.run_moe_latent_norm(sublayer, latent_sum, latent_sum)?;
-                        ctx.run_moe_up_proj(sublayer, normed, delta)?;
-                        ctx.wide_write_ffn(block_idx, delta, Some(shared_outs[r]))
+                    self.ranks[r].stream.device.run(|| {
+                        // SAFETY: `latent_sum` was reduced on `ctx.stream` above; `delta`,
+                        // `shared_outs[r]`, and `ctx` weights live on rank `r`'s active device.
+                        unsafe {
+                            let normed = ctx.run_moe_latent_norm(sublayer, latent_sum, latent_sum)?;
+                            ctx.run_moe_up_proj(sublayer, normed, delta)?;
+                            ctx.wide_write_ffn(block_idx, delta, Some(shared_outs[r]))
+                        }
                     })?;
                 }
                 peer.wait(0, ffn)?;
@@ -1197,37 +1248,41 @@ impl<'a> NemoChonkExecution<'a> {
                     let routed = if shortcut {
                         ctx0.ws.rows("update", 0, rows, d, 2)?
                     } else {
-                        self.ranks[0]
-                            .stream
-                            .device
-                            .run(|| unsafe { ctx0.run_moe_wide_read(sublayer) })?
+                        self.ranks[0].stream.device.run(|| {
+                            // SAFETY: `device.run` selects rank 0; `ctx0` workspace/weights live on rank 0.
+                            unsafe { ctx0.run_moe_wide_read(sublayer) }
+                        })?
                     };
                     (routed, st0[3])
                 };
                 let (latent_down, ids, weights, wire_quant) = {
                     let ctx0 = self.step_ctx(0, decode, unit_slot, rows);
-                    self.ranks[0]
-                        .stream
-                        .device
-                        .run(|| unsafe { ctx0.run_moe_route_and_down(sublayer, routed_in_0) })?
+                    self.ranks[0].stream.device.run(|| {
+                        // SAFETY: `device.run` selects rank 0; `routed_in_0` and `ctx0` live on rank 0.
+                        unsafe { ctx0.run_moe_route_and_down(sublayer, routed_in_0) }
+                    })?
                 };
                 let r0_stream = self.ranks[0].stream.raw;
                 let r0_sm = self.ranks[0].sm_count;
                 let quant0 = &self.ranks[0].phase(decode).expert_input_quant;
-                let wave = self.ranks[0].stream.device.run(|| unsafe {
-                    self.experts.dispatch_spark(
-                        quant0,
-                        r0_sm,
-                        sublayer,
-                        rows,
-                        kind,
-                        slot,
-                        latent_down,
-                        (ids, weights),
-                        wire_quant,
-                        latent_sum_0,
-                        r0_stream,
-                    )
+                let wave = self.ranks[0].stream.device.run(|| {
+                    // SAFETY: `device.run` selects rank 0; `latent_down`, `ids`, `weights`,
+                    // `wire_quant`, and `latent_sum_0` are disjoint stage views on rank 0 retained until landing.
+                    unsafe {
+                        self.experts.dispatch_spark(
+                            quant0,
+                            r0_sm,
+                            sublayer,
+                            rows,
+                            kind,
+                            slot,
+                            latent_down,
+                            (ids, weights),
+                            wire_quant,
+                            latent_sum_0,
+                            r0_stream,
+                        )
+                    }
                 })?;
 
                 if let Err(err) =
@@ -1306,9 +1361,13 @@ impl<'a> NemoChonkExecution<'a> {
         let ctx = self.step_ctx(head, false, 0, rows);
         let last_x = ctx.ws.rows("x", rows - 1, 1, self.cfg.dim, 2)?;
         let out_logits = view(self.logits.buffer, 0, self.cfg.vocab_size * 4)?;
-        self.ranks[head].stream.device.run(|| unsafe {
-            ctx.readout_final()?;
-            ctx.lm_head(1, last_x, out_logits)
+        self.ranks[head].stream.device.run(|| {
+            // SAFETY: `device.run` selects `head`; `last_x` and `out_logits` are bounds-checked
+            // views on `head`'s device ordered on `ctx.stream`.
+            unsafe {
+                ctx.readout_final()?;
+                ctx.lm_head(1, last_x, out_logits)
+            }
         })?;
         if let Some(peer) = &self.peer {
             peer.signal(1, Self::attn_slot(0))?;
@@ -1498,10 +1557,11 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             rows: st.rows,
             sm_count: self.ranks[0].sm_count,
         };
-        let wave = self.ranks[0]
-            .stream
-            .device
-            .run(|| unsafe { ctx0.send_spark_ffn(block_idx, unit.slot, &mut self.experts) })?;
+        let wave = self.ranks[0].stream.device.run(|| {
+            // SAFETY: `device.run` selects rank 0; `ctx0` owns unit `unit.slot`'s workspace on
+            // rank 0 and `self.experts` retains the Spark link until `land_experts`/teardown.
+            unsafe { ctx0.send_spark_ffn(block_idx, unit.slot, &mut self.experts) }
+        })?;
         if self.ranks.len() == 2 {
             let BlockFfn::Moe { sublayer } = self.cfg.blocks[block_idx].ffn else {
                 self.experts.abort_spark(wave);
@@ -1551,8 +1611,10 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
                 rows: st.rows,
                 sm_count: self.ranks[0].sm_count,
             };
-            return self.ranks[0].stream.device.run(|| unsafe {
-                ctx.land_spark_ffn(block_idx, &mut self.experts, ticket.wave)
+            return self.ranks[0].stream.device.run(|| {
+                // SAFETY: `device.run` selects rank 0; `ticket.wave` was validated for `(slot, block_idx)`
+                // above and `ctx` owns unit `unit.slot`'s workspace on rank 0's stream.
+                unsafe { ctx.land_spark_ffn(block_idx, &mut self.experts, ticket.wave) }
             });
         }
         let BlockFfn::Moe { sublayer } = self.cfg.blocks[block_idx].ffn else {
@@ -1574,10 +1636,10 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         let st = self.unit_info(unit)?;
         let head = self.head_rank();
         let ctx = self.step_ctx(head, false, unit.slot, st.rows);
-        self.ranks[head]
-            .stream
-            .device
-            .run(|| unsafe { ctx.readout_final() })?;
+        self.ranks[head].stream.device.run(|| {
+            // SAFETY: `device.run` selects `head`; `ctx` workspace and final readout weights live on `head`.
+            unsafe { ctx.readout_final() }
+        })?;
         if let Some(mtp) = &self.mtp {
             let unit_rows = usize::try_from(self.resolved.prefill.unit_rows)?;
             let offset = unit.slot * unit_rows;
@@ -1589,8 +1651,18 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             );
             let src = ctx.ws.rows("x", 0, st.rows, self.cfg.dim, 2)?;
             let dst = mtp.capture_rows(offset, st.rows)?;
-            self.ranks[head].stream.device.run(|| unsafe {
-                copy_device_ordered(self.library, dst, src, src.bytes, self.ranks[head].stream.raw)
+            self.ranks[head].stream.device.run(|| {
+                // SAFETY: `src` (`ws.plane("x")`) and `dst` (`mtp` capture plane) are disjoint,
+                // bounds-checked buffers on `head`'s device ordered on `head`'s stream.
+                unsafe {
+                    copy_device_ordered(
+                        self.library,
+                        dst,
+                        src,
+                        src.bytes,
+                        self.ranks[head].stream.raw,
+                    )
+                }
             })?;
         }
         if let Some(peer) = &self.peer {
@@ -1616,10 +1688,11 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         let ctx = self.step_ctx(head, false, unit.slot, st.rows);
         let x_rows = ctx.ws.rows("x", rows.start, count, self.cfg.dim, 2)?;
         let out_logits = view(self.logits.buffer, 0, count * self.cfg.vocab_size * 4)?;
-        self.ranks[head]
-            .stream
-            .device
-            .run(|| unsafe { ctx.lm_head(count, x_rows, out_logits) })?;
+        self.ranks[head].stream.device.run(|| {
+            // SAFETY: `device.run` selects `head`; `x_rows` and `out_logits` are bounds-checked
+            // views on `head`'s device retained through stream completion.
+            unsafe { ctx.lm_head(count, x_rows, out_logits) }
+        })?;
         Ok(DeviceLogits {
             ptr: out_logits.ptr,
             rows: count,
@@ -1692,9 +1765,13 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         let ctx = self.step_ctx(head, true, 0, step.rows);
         let x_rows = ctx.ws.rows("x", 0, step.rows, self.cfg.dim, 2)?;
         let out_logits = view(self.logits.buffer, 0, step.rows * self.cfg.vocab_size * 4)?;
-        self.ranks[head].stream.device.run(|| unsafe {
-            ctx.readout_final()?;
-            ctx.lm_head(step.rows, x_rows, out_logits)
+        self.ranks[head].stream.device.run(|| {
+            // SAFETY: `device.run` selects `head`; `x_rows` and `out_logits` are bounds-checked
+            // views on `head`'s device ordered sequentially on `ctx.stream`.
+            unsafe {
+                ctx.readout_final()?;
+                ctx.lm_head(step.rows, x_rows, out_logits)
+            }
         })?;
         if let Some(peer) = &self.peer {
             let attn = Self::attn_slot(lane);
@@ -1758,22 +1835,27 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
                 commit.layout.replay_rows,
             )?;
             let tables_buf = view(rank.decode_ws.plane("gdp.tables")?, 0, bytes.len())?;
-            rank.stream.device.run(|| unsafe {
-                rank.decode_ws
-                    .upload(self.library, "gdp.tables", &bytes, rank.stream.raw)?;
-                commit.launch(
-                    GdpCommitBatch {
-                        sequences: seqs,
-                        layers: rank.gdp.layout().layers(),
-                        slots: rank.gdp.layout().slots(),
-                        state,
-                        conv_state,
-                        replay,
-                        tables: tables_buf,
-                    },
-                    rank.stream.raw,
-                )?;
-                Ok(())
+            rank.stream.device.run(|| {
+                // SAFETY: `validate_commit_table` verified every slot/row range against `rank.gdp`
+                // and `commit.layout.replay_rows`; `gdp.tables` was reserved on `rank.stream` and
+                // `state`/`conv_state`/`replay` are owned by `rank.gdp` on `rank.stream.device`.
+                unsafe {
+                    rank.decode_ws
+                        .upload(self.library, "gdp.tables", &bytes, rank.stream.raw)?;
+                    commit.launch(
+                        GdpCommitBatch {
+                            sequences: seqs,
+                            layers: rank.gdp.layout().layers(),
+                            slots: rank.gdp.layout().slots(),
+                            state,
+                            conv_state,
+                            replay,
+                            tables: tables_buf,
+                        },
+                        rank.stream.raw,
+                    )?;
+                    Ok(())
+                }
             })?;
         }
         Ok(())

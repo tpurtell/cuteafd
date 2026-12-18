@@ -744,16 +744,17 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
         args.native_mtp_layers = depth.value;
         resolved.insert("native_mtp_layers".into(), setting(depth));
     }
-    if family == "nemochonk" {
+    if let Some(mtp) = cuteafd_loader::plan::family_registry::by_id(family)
+        .and_then(|entry| entry.native_mtp())
+        .filter(|mtp| mtp.record_resolved_setting)
+    {
         let depth = if args.speculator == "mtp" {
             let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
             let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
                 .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
-            defaults::selected(explicit, configured, 3,
-                "three native NemoChonk MTP drafts when checkpoint provides MTP weights; zero when disabled")
+            defaults::selected(explicit, configured, mtp.default_depth, mtp.enabled_reason)
         } else {
-            defaults::selected(None, None, 0,
-                "zero when NemoChonk native MTP is disabled or absent")
+            defaults::selected(None, None, 0, mtp.disabled_reason)
         };
         args.native_mtp_layers = depth.value;
         resolved.insert("native_mtp_layers".into(), setting(depth));
@@ -1431,7 +1432,11 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
     if glm && !args.explicit_settings.contains("prefill_span_rows") {
         if let Some(value) = get("PREFILL_SPAN_ROWS") { args.prefill_span_rows = value.parse().context("PREFILL_SPAN_ROWS")?; }
     }
-    if matches!(family, "qwen4" | "qwen4_moe" | "step5" | "ling3" | "nemochonk") && !args.explicit_settings.contains("native_mtp_layers") {
+    let has_declared_mtp = cuteafd_loader::plan::family_registry::by_id(family)
+        .is_some_and(|entry| entry.native_mtp().is_some());
+    if (has_declared_mtp || matches!(family, "qwen4" | "qwen4_moe" | "step5"))
+        && !args.explicit_settings.contains("native_mtp_layers")
+    {
         if let Some(value) = get("SPECULATOR_DEPTH") { args.native_mtp_layers = value.parse().context("SPECULATOR_DEPTH")?; }
     }
     Ok(())
@@ -1667,25 +1672,6 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         // `resolve_speculator` once CLI/config speculator precedence is settled.
         if let Some(rows) = args.decode_rows.as_option().filter(|&rows| rows > 64) {
             anyhow::bail!("unsupported --decode-rows={rows} for qwen3_5 (supported up to 64)");
-        }
-    }
-    if matches!(family, "ling3" | "nemochonk") {
-        if args.speculator == "off" {
-            args.native_mtp_layers = 0;
-        } else if args.speculator == "mtp" {
-            if family == "nemochonk" {
-                anyhow::ensure!(
-                    nemochonk_has_mtp(&snapshot)?,
-                    "NemoChonk SPECULATOR=mtp requested, but checkpoint has no MTP layer"
-                );
-            }
-            let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
-            let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
-                .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
-            let depth = explicit.or(configured).unwrap_or(3);
-            let label = if family == "ling3" { "Ling" } else { "NemoChonk" };
-            anyhow::ensure!((1..=3).contains(&depth), "{label} SPECULATOR_DEPTH must be 1 to 3, not {depth}");
-            args.native_mtp_layers = depth;
         }
     }
     if family == "qwen4_moe" && args.kv.qwen.bms_layout().is_some() {
@@ -2341,79 +2327,43 @@ fn qwen4_moe_mtp_layout_qualified(args: &PlanArgs, model: &str, snapshot: &std::
         && Qwen4MoeFp8::geometry(&config).is_ok())
 }
 
-fn ling3_has_mtp(snapshot: &std::path::Path) -> Result<bool> {
-    let config_path = snapshot.join("config.json");
-    if !config_path.is_file() {
-        return Ok(false);
-    }
-    let config = cuteafd_loader_io::read_json_file::<serde_json::Value>(&config_path)?;
-    let Some(layers) = config.get("text_config").unwrap_or(&config).get("num_hidden_layers").and_then(serde_json::Value::as_u64) else {
-        return Ok(false);
-    };
-    if layers == 0 {
-        return Ok(false);
-    }
-    let target = format!("model.layers.{layers}.eh_proj.weight");
-    let index_path = snapshot.join("model.safetensors.index.json");
-    if index_path.is_file() {
-        let index = cuteafd_loader_io::read_json_file::<serde_json::Value>(&index_path)?;
-        return Ok(index.get("weight_map").and_then(serde_json::Value::as_object).is_some_and(|map| map.contains_key(&target)));
-    }
-    if let Ok(entries) = std::fs::read_dir(snapshot) {
-        let mut shards: Vec<_> = entries.flatten().map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
-            .collect();
-        shards.sort();
-        for shard in shards {
-            if let Ok(meta) = cuteafd_loader_io::read_safetensors_metadata(&shard) {
-                if meta.iter().any(|t| t.name == target) {
-                    return Ok(true);
-                }
-            }
+fn apply_declared_native_mtp_policy(
+    args: &mut PlanArgs,
+    snapshot: &std::path::Path,
+    family: &dyn cuteafd_loader_plan::plan::family::Family,
+    policy: cuteafd_loader_plan::plan::family::NativeMtpPolicy,
+    cfg: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    if args.speculator == "off" {
+        args.native_mtp_layers = 0;
+    } else if args.speculator == "mtp" {
+        if policy.require_weights_on_explicit_mtp {
+            anyhow::ensure!(
+                family.has_native_mtp_weights(snapshot)?,
+                "{} SPECULATOR=mtp requested, but checkpoint has no MTP layer",
+                policy.label,
+            );
         }
+        let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
+        let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
+            .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
+        let depth = explicit.or(configured).unwrap_or(policy.default_depth);
+        anyhow::ensure!(
+            (policy.min_depth..=policy.max_depth).contains(&depth),
+            "{} SPECULATOR_DEPTH must be {} to {}, not {depth}",
+            policy.label,
+            policy.min_depth,
+            policy.max_depth,
+        );
+        args.native_mtp_layers = depth;
     }
-    Ok(false)
-}
-
-fn nemochonk_has_mtp(snapshot: &std::path::Path) -> Result<bool> {
-    let config_name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(snapshot);
-    let config_path = snapshot.join(config_name);
-    if !config_path.is_file() {
-        return Ok(false);
-    }
-    let config = cuteafd_loader_io::read_json_file::<serde_json::Value>(&config_path)?;
-    if config.get("mtp").is_none_or(serde_json::Value::is_null) {
-        return Ok(false);
-    }
-    let index_name = cuteafd_loader_placement::plan::checkpoint::index_name(snapshot)?;
-    let index_path = snapshot.join(&index_name);
-    if index_path.is_file() {
-        let index = cuteafd_loader_io::read_json_file::<serde_json::Value>(&index_path)?;
-        return Ok(index
-            .get("weight_map")
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|map| map.contains_key("mtp_linear.weight")));
-    }
-    if let Ok(entries) = std::fs::read_dir(snapshot) {
-        let mut shards: Vec<_> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
-            .collect();
-        shards.sort();
-        for shard in shards {
-            if let Ok(meta) = cuteafd_loader_io::read_safetensors_metadata(&shard) {
-                if meta.iter().any(|t| t.name == "mtp_linear.weight") {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(false)
+    Ok(())
 }
 
 fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
     cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    let family_entry = cuteafd_loader::plan::family_registry::by_id(family);
+    let declared_mtp = family_entry.and_then(|entry| entry.native_mtp());
     if family == "kimi_k3" {
         resolve_kimi_draft_kv(args, cfg, K2Serving::BUILD.kimi)?;
         args.kimi_content_qualified = resolve_kimi_content(args, snapshot, cfg)?;
@@ -2430,6 +2380,10 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             args.speculator = selection.value;
         }
     }
+    let declared_has_mtp = match (family_entry, declared_mtp) {
+        (Some(entry), Some(_)) if args.native_mtp_layers > 0 => entry.has_native_mtp_weights(snapshot)?,
+        _ => false,
+    };
     let default = match family {
         "minimax_m3" | "inkling2" | "ergo" => "dspark",
         "inkling2_mini" => "dflash2",
@@ -2452,10 +2406,6 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             .is_ok_and(|config| config.get("text_config").unwrap_or(&config)["hidden_size"] == 5120) => "dspark",
         "mimo_v2" if matches!(checkpoint_model_id(args, cfg), "XiaomiMiMo/MiMo-V2.6-Flash-MOPD" | "XiaomiMiMo/MiMo-V2.6-Pro-MOPD") => "dflash2",
         "qwen4" | "step5" if args.native_mtp_layers > 0 => "mtp",
-        // Ling-3.2-flash drafts with its bundled native NextN layer by default when layer-N eh_proj weights exist (#516).
-        "ling3" if args.native_mtp_layers > 0 && ling3_has_mtp(snapshot)? => "mtp",
-        // NemoChonk drafts with its bundled native 1-layer DSA+LatentMoE MTP layer by default (#962).
-        "nemochonk" if args.native_mtp_layers > 0 && nemochonk_has_mtp(snapshot)? => "mtp",
         // Qwen4 MoE drafts with its native MTP by default only on qualified non-BMS layouts (#551),
         // and only for the single-MTP-layer checkpoints its planner and resident loader accept.
         "qwen4_moe" if !args.no_speculator && args.speculator == "auto"
@@ -2476,6 +2426,8 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         "ernie55_flash" if args.native_mtp_layers > 0
             && cuteafd_loader_ernie55_flash::families::ernie55_flash::Ernie55FlashConfig::bundled_dspark(
                 &cuteafd_loader_io::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?) => "dspark",
+        // Families declaring `Family::native_mtp()` draft with their bundled MTP layer when weights exist.
+        _ if declared_has_mtp => "mtp",
         _ => "off",
     };
     if family == "qwen4_moe" && !args.no_speculator && default == "dflash2" {
@@ -2516,8 +2468,9 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     }
     let enabled = match (family, args.speculator.as_str()) {
         (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "inkling2_mini", "dflash2") | ("glm5", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
-        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5" | "ling3" | "nemochonk", "mtp") | ("qwen4_moe", "dflash2")
+        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp") | ("qwen4_moe", "dflash2")
         | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash" | "ergo", "dspark") => true,
+        (_, "mtp") if declared_mtp.is_some() => true,
         _ => false,
     };
     anyhow::ensure!(enabled, "SPECULATOR={} does not apply to {family}", args.speculator);
@@ -2537,24 +2490,8 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             }
         }
     }
-    if matches!(family, "ling3" | "nemochonk") {
-        if args.speculator == "off" {
-            args.native_mtp_layers = 0;
-        } else if args.speculator == "mtp" {
-            if family == "nemochonk" {
-                anyhow::ensure!(
-                    nemochonk_has_mtp(snapshot)?,
-                    "NemoChonk SPECULATOR=mtp requested, but checkpoint has no MTP layer"
-                );
-            }
-            let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
-            let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
-                .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
-            let depth = explicit.or(configured).unwrap_or(3);
-            let label = if family == "ling3" { "Ling" } else { "NemoChonk" };
-            anyhow::ensure!((1..=3).contains(&depth), "{label} SPECULATOR_DEPTH must be 1 to 3, not {depth}");
-            args.native_mtp_layers = depth;
-        }
+    if let (Some(entry), Some(policy)) = (family_entry, declared_mtp) {
+        apply_declared_native_mtp_policy(args, snapshot, entry, policy, cfg)?;
     }
     if family == "qwen4_moe" && args.kv.qwen.bms_layout().is_some() {
         anyhow::ensure!(

@@ -418,6 +418,8 @@ pub struct PlanReport {
     pub audio: MediaMode,
     pub disabled_media_bytes: u64,
     pub encoder: Option<encoder::EncoderPlacement>,
+    #[serde(skip)]
+    pub vision_attention_label: Option<&'static str>,
     pub audio_encoder: Option<encoder::EncoderPlacement>,
     pub encoder_plan_hash: String,
     /// Qualified family ceiling in merged image rows, even when vision is off.
@@ -1323,6 +1325,7 @@ pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<
         audio: resolve_audio_config(options.audio, &checkpoint.snapshot, &checkpoint.config)?,
         disabled_media_bytes: 0,
         encoder: None,
+        vision_attention_label: None,
         audio_encoder: None,
         encoder_plan_hash: String::new(),
         max_image_tokens: None,
@@ -1542,6 +1545,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         return Ok(report);
     };
     report.family = Some(family.id().into());
+    report.vision_attention_label = family.vision_attention_label();
     if matches!(family.id(), "glm5" | "mistral_large4") {
         fp8_prefill::validate_glm_groups(&options.fp8_prefill, family.id() == "mistral_large4")
             .map_err(|reason| PlanError::InvalidOption { option: "FP8_PREFILL", reason })?;
@@ -1996,8 +2000,7 @@ fn place(report: &mut PlanReport, options: &PlanOptions, spec: &ModelSpec, model
             let i = intermediate?;
             let recipe = match cuteafd_loader_placement::plan::experts_core::spark_package_recipe(&contract.package, i, ranks) {
                 Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::FixedWidth(recipe)) => recipe,
-                Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::LingBanks { widest })
-                | Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::LayerShard { widest, .. }) => {
+                Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::LingBanks { widest }) => {
                     return Some(widest as f64 / i as f64)
                 }
                 Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::UnitLookup(recipe)) => return Some(recipe.widest_share()),
@@ -2278,13 +2281,13 @@ pub fn render(report: &PlanReport) -> String {
     }
     if let Some(encoder) = &report.encoder {
         let arch = if matches!(encoder.kind, encoder::EncoderKind::Rtx { .. }) { "vision.sm120" } else { "vision.sm121" };
-        let attention = match report.family.as_deref() {
+        let attention = report.vision_attention_label.unwrap_or_else(|| match report.family.as_deref() {
             Some("qwen4") => "Qwen full-image head72 attention",
             Some("glm5_flash") => "GLM Flash full-image head64 attention",
             Some("muse_spark") => "Muse axial/window attention",
-            Some("mistral_large4" | "nemochonk") => "Pixtral full-image head128 attention",
+            Some("mistral_large4") => "Pixtral full-image head128 attention",
             _ => "MiMo key-0 attention",
-        };
+        });
         let _ = writeln!(out, "vision     {:?}: {}; weights {} scratch {} bytes; {} ({attention}); shortfall {} bytes", encoder.kind, encoder.reason, encoder.weights, encoder.scratch, arch, encoder.shortfall);
         let _ = writeln!(out, "media hash {}", report.encoder_plan_hash);
     }

@@ -37,6 +37,10 @@ pub fn detect(checkpoint: &Checkpoint) -> Option<&'static dyn Family> {
     registry().iter().copied().find(|family| family.detect(checkpoint))
 }
 
+pub fn by_id(id: &str) -> Option<&'static dyn Family> {
+    registry().iter().copied().find(|family| family.id() == id)
+}
+
 #[cfg(test)]
 mod exlr8_execution_tests {
     use cuteafd_loader_glm5::plan::families::glm::GLM5;

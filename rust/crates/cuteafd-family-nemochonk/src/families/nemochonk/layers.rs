@@ -145,6 +145,8 @@ pub unsafe fn upload_rotated_inputs(
     for (i, ptr) in ptrs.iter().enumerate() {
         bytes[i * 8..(i + 1) * 8].copy_from_slice(&ptr.to_le_bytes());
     }
+    // SAFETY: `rotated_inputs` (256 B >= 40 B, 8-byte aligned) was reserved on `stream`;
+    // caller guarantees `ws` and `stream` belong to the current device and readers are stream-ordered.
     unsafe { ws.upload(library, "rotated_inputs", &bytes, stream) }
 }
 
@@ -172,6 +174,8 @@ pub unsafe fn project_linear(
     match linear {
         LinearWeight::Bf16 { weight, k, n } => {
             let prog = phase.bf16(k, n, NemoChonkProjectionOutput::Bf16)?;
+            // SAFETY: `prog` matches `(k, n)` BF16 geometry; caller guarantees `input`, `weight`,
+            // and `out` are live, appropriately sized buffers on `stream`'s device retained through drain.
             unsafe { prog.launch(rows, input, weight, out, stream)? };
             Ok(())
         }
@@ -197,12 +201,17 @@ pub unsafe fn project_linear(
                     .quant
                     .get(&k)
                     .with_context(|| format!("missing MXFP8 quantizer for K={k}"))?;
+                // SAFETY: `rot_ptr` (8 B slot) and `records` (`rec_bytes` at scratch offset 0) are
+                // bounds-checked views in `ws` on `stream`'s device; `upload_rotated_inputs` ran earlier on `stream`.
                 unsafe { quant.launch(rows, cta_limit, rot_ptr, records, stream)? };
             }
             let proj = mxfp8
                 .proj
                 .get(&(k, n))
                 .with_context(|| format!("missing MXFP8 projection for K={k}, N={n}"))?;
+            // SAFETY: `records` and `f32_out` are disjoint aligned views of `ws.plane("scratch")`,
+            // `payload`/`scales` are resident MXFP8 weight buffers on `stream`'s device, and `records`
+            // holds valid quantized activations from this or the preceding sibling projection on `stream`.
             unsafe {
                 proj.launch(
                     Mxfp8ProjectionBatch {
@@ -221,6 +230,8 @@ pub unsafe fn project_linear(
                 .narrow
                 .get(&n)
                 .with_context(|| format!("missing f32_narrow_pack for N={n}"))?;
+            // SAFETY: `f32_out` (`[rows, n]` F32 in `ws` scratch) was written by `proj.launch`
+            // on `stream`, and `out` is a live `[rows, n]` BF16 buffer on `stream`'s device.
             unsafe { narrow.launch(rows, 0, f32_out, out, stream)? };
             Ok(())
         }
@@ -249,6 +260,8 @@ pub unsafe fn project_linear_f32(
     match linear {
         LinearWeight::Bf16 { weight, k, n } => {
             let prog = phase.bf16(k, n, NemoChonkProjectionOutput::F32)?;
+            // SAFETY: `prog` matches `(k, n)` BF16->F32 geometry; caller guarantees `input`, `weight`,
+            // and `out_f32` are live, appropriately sized buffers on `stream`'s device retained through drain.
             unsafe { prog.launch(rows, input, weight, out_f32, stream)? };
             Ok(())
         }
@@ -268,12 +281,16 @@ pub unsafe fn project_linear_f32(
                     .quant
                     .get(&k)
                     .with_context(|| format!("missing MXFP8 quantizer for K={k}"))?;
+                // SAFETY: `rot_ptr` and `records` are bounds-checked views of `ws` on `stream`'s device
+                // and `upload_rotated_inputs` populated `rot_ptr` earlier on `stream`.
                 unsafe { quant.launch(rows, cta_limit, rot_ptr, records, stream)? };
             }
             let proj = mxfp8
                 .proj
                 .get(&(k, n))
                 .with_context(|| format!("missing MXFP8 projection for K={k}, N={n}"))?;
+            // SAFETY: `records` (scratch offset 0) and resident `payload`/`scales` match `(k, n)` on
+            // `stream`'s device, and caller guarantees `out_f32` holds `[rows, n]` F32 disjoint from scratch.
             unsafe {
                 proj.launch(
                     Mxfp8ProjectionBatch {
@@ -325,6 +342,8 @@ pub unsafe fn reduce_f32_to_bf16(
     } else {
         (peer_f32, local_f32)
     };
+    // SAFETY: `local_f32`, `peer_f32`, `out_bf16`, and `sum` were bounds-checked above for `count`
+    // elements, reside on `stream`'s device, and execute sequentially on `stream`.
     unsafe {
         add.launch(rank0, rank1, sum, count, stream)?;
         narrow.launch(sum.ptr, out_bf16.ptr, count, stream)?;
@@ -355,6 +374,8 @@ pub unsafe fn init_wide_residual(
     for s in 0..num_streams {
         let offset = s * pitch;
         let dst = view(wide_residual, offset, total - offset)?;
+        // SAFETY: `embed` and `wide_residual` extents were checked above, caller guarantees
+        // disjointness on `stream`'s device, and each stream `s` writes disjoint strided columns.
         unsafe {
             library.copy_d2d_2d_async(dst, dst_pitch, embed, pitch, pitch, rows, stream)?;
         }
@@ -386,6 +407,8 @@ pub unsafe fn run_dsa_records_only(
     let st = carve_dsa_stage(ws, cfg, idx_heads, rows)?;
     let (k, v, idx_k) = (st[1], st[2], st[7]);
     let slots = ws.rows("dsa.slots", 0, rows, 1, 8)?;
+    // SAFETY: `x`, `slots`, and carved stage slices (`k`, `v`, `idx_k`) are disjoint bounds-checked
+    // views in `ws`; caller guarantees `dsa_w` weights and `dsa_batch` caches are live on `stream`'s device.
     unsafe {
         project_linear(phase, ws, rows, sm_count, dsa_w.wk, x, SLOT_X, k, false, stream)?;
         project_linear(phase, ws, rows, sm_count, dsa_w.wv, x, SLOT_X, v, true, stream)?;
@@ -492,6 +515,9 @@ pub unsafe fn run_dsa_attention(
     let topk_indices = ws.rows("topk_indices", 0, rows, topk, 4)?;
     let scratch = ws.plane("scratch")?;
 
+    // SAFETY: all stage views (`q..idx_w_f32`), `x`, `slots`, `page_table`, `request_ids`, `seqlens`,
+    // `topk_indices`, and `scratch` are bounds-checked views of `ws`; `check_dsa_indexer_reuse` gates
+    // `topk_indices` provenance fail-closed; caller guarantees weights, caches, and `out` live on `stream`.
     unsafe {
         // Q, K, V share input `x` (`SLOT_X`); under `fp8-compact` only `wq` runs `mxfp8_quant`.
         project_linear(phase, ws, rows, sm_count, dsa_w.wq, x, SLOT_X, q, false, stream)?;
@@ -636,8 +662,15 @@ impl<'r, 'a, FCombine> LocalLatentCoord<'r, 'a, FCombine>
 where
     FCombine: FnMut(Buffer, Buffer) -> Result<()>,
 {
+    /// Execute one LatentMoE layer (route -> down_proj -> routed experts -> shared overlap ->
+    /// latent norm -> up_proj -> `combine`) on `stream`.
+    ///
+    /// # Safety
+    /// `routed_in`, `shared_in`, `routed_out`, optional `shared_out_override`, `ws`, `moe`, and
+    /// `experts` must hold live, appropriately sized, disjoint device buffers on `stream`'s active
+    /// device and outlive all work enqueued on `stream`.
     #[allow(clippy::too_many_arguments)]
-    pub fn run(
+    pub unsafe fn run(
         cfg: &'r NemoChonkConfig,
         phase: &'r PhasePrograms<'a>,
         clamped_relu2_shared: &'r NemoChonkClampedRelu2<'a>,
@@ -718,6 +751,9 @@ where
         let gate = self
             .phase
             .bf16(self.cfg.dim, self.cfg.moe.num_experts, NemoChonkProjectionOutput::F32)?;
+        // SAFETY: `self.router_logits`, `self.topk_ids`, and `self.topk_weights` are disjoint
+        // bounds-checked views carved by `carve_ffn_stage`; `LocalLatentCoord::run` guarantees
+        // `self.routed_in`, `self.moe`, and `self.stream` are valid on the active device.
         unsafe {
             gate.launch(self.rows, self.routed_in, self.moe.gate, self.router_logits, self.stream)?;
             self.phase.router.launch(
@@ -738,6 +774,8 @@ where
             self.cfg.moe.expert_latent_dim,
             NemoChonkProjectionOutput::Bf16,
         )?;
+        // SAFETY: `self.latent_down` is a carved staging slice of `self.ws`; `LocalLatentCoord::run`
+        // guarantees `self.routed_in`, `self.moe.down_proj`, and `self.stream` live on the active device.
         unsafe {
             down.launch(self.rows, self.routed_in, self.moe.down_proj, self.latent_down, self.stream)?;
         }
@@ -750,6 +788,8 @@ where
         (ids, weights): Self::Routes,
         latent: Self::LatentInput,
     ) -> Result<()> {
+        // SAFETY: `latent`, `ids`, `weights`, and `self.latent_sum` are disjoint views carved in
+        // `LocalLatentCoord::run` populated earlier on `self.stream`; `self.experts` owns weights on this device.
         unsafe {
             if self.is_mtp {
                 self.experts
@@ -768,6 +808,8 @@ where
         latent: Self::LatentInput,
     ) -> Result<Self::SparkTicket> {
         ensure!(!self.is_mtp, "NemoChonk MTP routed experts stay on the head RTX GPU");
+        // SAFETY: `latent`, `routes`, `self.wire_quant`, and `self.latent_sum` are disjoint views
+        // in `self.ws` on `self.stream`'s device; `LocalLatentCoord::run` retains `self.ws` through drain.
         let wave = unsafe {
             self.experts.dispatch_spark(
                 &self.phase.expert_input_quant,
@@ -787,6 +829,9 @@ where
     }
 
     fn prepare_shared(&mut self, _layer: usize, _has_routed: bool) -> Result<()> {
+        // SAFETY: `self.act` (at `SLOT_STAGE0`) is a disjoint carved staging view of `self.ws`,
+        // `self.shared_in` (`SLOT_X`) and `self.shared_out` are live on `self.stream`'s device per
+        // `LocalLatentCoord::run`, and `self.moe.shared` weights live on the same device.
         unsafe {
             project_linear(
                 self.phase,
@@ -828,6 +873,8 @@ where
             "NemoChonk Spark wave sublayer {} differs from land sublayer {layer}",
             wave.layer
         );
+        // SAFETY: `self.latent_sum` is a disjoint carved BF16 staging view in `self.ws` on
+        // `self.stream`'s device, retained through completion of `land_spark`.
         unsafe { self.experts.land_spark(wave, self.latent_sum, self.stream) }
     }
 
@@ -839,6 +886,8 @@ where
     }
 
     fn routed_expert_norm(&mut self, _layer: usize) -> Result<()> {
+        // SAFETY: `self.latent_sum` is a live `[rows, latent]` BF16 view in `self.ws` populated
+        // earlier on `self.stream`, and `self.moe.latent_norm` is resident on the same device.
         unsafe {
             self.phase.rmsnorm_latent.launch(
                 self.rows,
@@ -858,6 +907,8 @@ where
             self.cfg.dim,
             NemoChonkProjectionOutput::Bf16,
         )?;
+        // SAFETY: `self.latent_sum` was populated earlier on `self.stream`, `self.moe.up_proj` is
+        // resident, and `LocalLatentCoord::run` guarantees `self.routed_out` is live on `self.stream`'s device.
         unsafe {
             up.launch(self.rows, self.latent_sum, self.moe.up_proj, self.routed_out, self.stream)?;
         }
@@ -934,6 +985,8 @@ impl<'a> StepCtx<'_, 'a> {
             let weight2 = moe_w
                 .shortcut_norm
                 .context("shortcut_moe_pos1 MoE block lacks shortcut_moe_pre_norm.weight")?;
+            // SAFETY: `streams`, `x`, and `update` are disjoint bounds-checked views of `self.ws`,
+            // and caller guarantees weights and `self.stream` are live on the current device.
             unsafe {
                 self.phase.wide_read_dual.launch(
                     WideResidualReadNormBatch {
@@ -955,6 +1008,8 @@ impl<'a> StepCtx<'_, 'a> {
                 )?;
             }
         } else {
+            // SAFETY: `streams` and `x` are disjoint bounds-checked views of `self.ws`, and
+            // caller guarantees `attn_conn`/`attn_norm` and `self.stream` live on the current device.
             unsafe {
                 self.phase.wide_read.launch(
                     WideResidualReadNormBatch {
@@ -1030,6 +1085,9 @@ impl<'a> StepCtx<'_, 'a> {
         } else {
             NemoChonkProjectionOutput::Bf16
         };
+        // SAFETY: `x`, `slots`, `seq_first`, and carved stage planes (`mixed_qkv..decay`) are
+        // disjoint bounds-checked views of `self.ws`; caller guarantees `gw`, GDP state `b`, and
+        // `out` live on `self.stream`'s device and outlive queued work.
         unsafe {
             self.phase
                 .bf16(d, conv_w, NemoChonkProjectionOutput::Bf16)?
@@ -1093,6 +1151,8 @@ impl<'a> StepCtx<'_, 'a> {
             bail!("NemoChonk run_dsa_body called on non-DSA block {block_idx}");
         };
         let dsa_w = self.weights.dsa(self.cfg, block.mixer_sublayer, has_indexer)?;
+        // SAFETY: caller guarantees workspace, weights (`dsa_w`), DSA caches (`b`), and `out`
+        // are live on `self.stream`'s device and ordered on `self.stream`.
         unsafe {
             run_dsa_attention(
                 self.cfg,
@@ -1127,6 +1187,8 @@ impl<'a> StepCtx<'_, 'a> {
             .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
         let streams = self.wide_residual()?;
         let attn_conn = self.weights.attention_conn(block.mixer_sublayer)?;
+        // SAFETY: `streams` is a bounds-checked view of `self.ws`; caller guarantees `update`,
+        // `attn_conn`, and `self.stream` are live on the current device.
         unsafe {
             self.phase.wide_write.launch(
                 WideResidualWriteBatch {
@@ -1162,6 +1224,8 @@ impl<'a> StepCtx<'_, 'a> {
             .get(block_idx)
             .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
         let delta = self.ws.rows("delta", 0, self.rows, self.cfg.dim, 2)?;
+        // SAFETY: `delta` is a bounds-checked `[rows, dim]` view of `self.ws`; caller guarantees
+        // all workspace, weight, state, and cache operands are live and ordered on `self.stream`.
         unsafe {
             self.wide_read_mixer(block_idx)?;
             match block.mixer {
@@ -1200,6 +1264,8 @@ impl<'a> StepCtx<'_, 'a> {
         let ClampedFfnWeights { w1, w2 } = self.weights.dense_ffn(self.cfg, sublayer)?;
         let st = carve_ffn_stage(self.ws, self.cfg, self.ffn_act_width(true)?, self.rows)?;
         let act = st[0];
+        // SAFETY: `streams`, `x`, and `act` (`SLOT_STAGE0`) are disjoint bounds-checked views of
+        // `self.ws`; caller guarantees `w1`/`w2`, `ffn_conn`/`ffn_norm`, and `out` live on `self.stream`.
         unsafe {
             self.phase.wide_read.launch(
                 WideResidualReadNormBatch {
@@ -1286,6 +1352,8 @@ impl<'a> StepCtx<'_, 'a> {
         } else {
             &self.phase.wide_write
         };
+        // SAFETY: `streams` is a bounds-checked view of `self.ws`; caller guarantees `update`,
+        // optional `extra_update`, `ffn_conn`, and `self.stream` are live on the current device.
         unsafe {
             prog.launch(
                 WideResidualWriteBatch {
@@ -1314,6 +1382,8 @@ impl<'a> StepCtx<'_, 'a> {
         let x = self.ws.rows("x", 0, self.rows, self.cfg.dim, 2)?;
         let ffn_conn = self.weights.ffn_conn(sublayer)?;
         let ffn_norm = self.weights.ffn_norm(sublayer)?;
+        // SAFETY: `streams` and `x` are disjoint bounds-checked views of `self.ws`; caller
+        // guarantees `ffn_conn`/`ffn_norm` and `self.stream` are live on the current device.
         unsafe {
             self.phase.wide_read.launch(
                 WideResidualReadNormBatch {
@@ -1347,6 +1417,8 @@ impl<'a> StepCtx<'_, 'a> {
         let moe = self.weights.moe_core(self.cfg, sublayer)?;
         let st = carve_ffn_stage(self.ws, self.cfg, self.ffn_act_width(false)?, self.rows)?;
         let act = st[0];
+        // SAFETY: `act` (`SLOT_STAGE0`) is a bounds-checked staging view in `self.ws`; caller
+        // guarantees `shared_in` (`SLOT_X`), `out`, `moe.shared`, and `self.stream` live on this device.
         unsafe {
             project_linear(
                 self.phase,
@@ -1417,6 +1489,8 @@ impl<'a> StepCtx<'_, 'a> {
             self.cfg.moe.expert_latent_dim,
             NemoChonkProjectionOutput::Bf16,
         )?;
+        // SAFETY: `latent_down`, `router_logits`, `topk_ids`, and `topk_weights` are disjoint
+        // bounds-checked stage views of `self.ws`; caller guarantees `routed_in`, `moe`, and `self.stream` are live.
         unsafe {
             gate.launch(self.rows, routed_in, moe.gate, router_logits, self.stream)?;
             self.phase.router.launch(
@@ -1448,6 +1522,8 @@ impl<'a> StepCtx<'_, 'a> {
             return Ok(latent_in);
         }
         let moe = self.weights.moe_core(self.cfg, sublayer)?;
+        // SAFETY: caller guarantees `latent_in`, `latent_normed`, `moe.latent_norm`, and
+        // `self.stream` are live on the current device (in-place aliasing is supported by RMSNorm).
         unsafe {
             self.phase.rmsnorm_latent.launch(
                 self.rows,
@@ -1477,6 +1553,8 @@ impl<'a> StepCtx<'_, 'a> {
             self.cfg.dim,
             NemoChonkProjectionOutput::Bf16,
         )?;
+        // SAFETY: caller guarantees `latent`, `moe.up_proj`, `routed_out`, and `self.stream` are
+        // live, appropriately sized buffers on the current device.
         unsafe {
             up.launch(self.rows, latent, moe.up_proj, routed_out, self.stream)?;
         }
@@ -1506,6 +1584,8 @@ impl<'a> StepCtx<'_, 'a> {
 
         match block.ffn {
             BlockFfn::None => Ok(()),
+            // SAFETY: `delta` is a bounds-checked `[rows, dim]` view of `self.ws`; caller guarantees
+            // all workspace and weight operands are live and ordered on `self.stream`.
             BlockFfn::Dense { .. } => unsafe {
                 self.run_dense_body(block_idx, delta, false)?;
                 self.wide_write_ffn(block_idx, delta, None)
@@ -1513,6 +1593,7 @@ impl<'a> StepCtx<'_, 'a> {
             BlockFfn::Moe { sublayer } => {
                 let ffn_conn = self.weights.ffn_conn(sublayer)?;
                 let moe_w = self.weights.moe_core(self.cfg, sublayer)?;
+                // SAFETY: caller guarantees `self.ws`, weights, and `self.stream` are live on this device.
                 let x = unsafe { self.run_moe_wide_read(sublayer)? };
                 let routed_in = if self.cfg.moe.shortcut_moe_pos1 {
                     self.ws.rows("update", 0, self.rows, d, 2)?
@@ -1524,46 +1605,52 @@ impl<'a> StepCtx<'_, 'a> {
                 let stream = self.stream;
                 let rows = self.rows;
                 let shared_w = self.ffn_act_width(false)?;
-                LocalLatentCoord::run(
-                    self.cfg,
-                    self.phase,
-                    &self.phase.clamped_relu2_shared,
-                    shared_w,
-                    self.ws,
-                    moe_w,
-                    experts,
-                    false,
-                    kind,
-                    slot,
-                    sublayer,
-                    routed_in,
-                    x,
-                    delta,
-                    None,
-                    self.rows,
-                    self.sm_count,
-                    self.stream,
-                    |routed_out, shared_out| {
-                        // M0-GPU bisect invariant: FP32 `routed_out + shared_out` inside
-                        // `wide_residual_write(has_extra_update=true)` -> single final BF16 cast!
-                        unsafe {
-                            phase.wide_write_extra.launch(
-                                WideResidualWriteBatch {
-                                    rows,
-                                    max_forget,
-                                    streams,
-                                    update: routed_out,
-                                    extra_update: Some(shared_out),
-                                    write_logit: ffn_conn.write_logit,
-                                    retention_logit: ffn_conn.retention_logit,
-                                    new_streams: streams,
-                                },
-                                stream,
-                            )?;
-                        }
-                        Ok(())
-                    },
-                )
+                // SAFETY: `routed_in`, `x`, and `delta` are bounds-checked views of `self.ws`;
+                // caller guarantees `self.ws`, `moe_w`, `experts`, and `self.stream` live on this device.
+                unsafe {
+                    LocalLatentCoord::run(
+                        self.cfg,
+                        self.phase,
+                        &self.phase.clamped_relu2_shared,
+                        shared_w,
+                        self.ws,
+                        moe_w,
+                        experts,
+                        false,
+                        kind,
+                        slot,
+                        sublayer,
+                        routed_in,
+                        x,
+                        delta,
+                        None,
+                        self.rows,
+                        self.sm_count,
+                        self.stream,
+                        |routed_out, shared_out| {
+                            // M0-GPU bisect invariant: FP32 `routed_out + shared_out` inside
+                            // `wide_residual_write(has_extra_update=true)` -> single final BF16 cast!
+                            // SAFETY: `streams`, `routed_out`, and `shared_out` are live views in
+                            // `self.ws` produced earlier on `stream`; `ffn_conn` is resident on this device.
+                            unsafe {
+                                phase.wide_write_extra.launch(
+                                    WideResidualWriteBatch {
+                                        rows,
+                                        max_forget,
+                                        streams,
+                                        update: routed_out,
+                                        extra_update: Some(shared_out),
+                                        write_logit: ffn_conn.write_logit,
+                                        retention_logit: ffn_conn.retention_logit,
+                                        new_streams: streams,
+                                    },
+                                    stream,
+                                )?;
+                            }
+                            Ok(())
+                        },
+                    )
+                }
             }
         }
     }
@@ -1598,10 +1685,14 @@ impl<'a> StepCtx<'_, 'a> {
         let routed_in = if self.cfg.moe.shortcut_moe_pos1 {
             self.ws.rows("update", 0, self.rows, self.cfg.dim, 2)?
         } else {
+            // SAFETY: caller guarantees workspace, weights, and `self.stream` are live on this device.
             unsafe { self.run_moe_wide_read(sublayer)? }
         };
+        // SAFETY: `routed_in` is a live `[rows, dim]` view in `self.ws` populated earlier on `self.stream`.
         let (latent_down, topk_ids, topk_weights, wire_quant) =
             unsafe { self.run_moe_route_and_down(sublayer, routed_in)? };
+        // SAFETY: `latent_down`, `topk_ids`, `topk_weights`, and `wire_quant` are disjoint stage
+        // views in `self.ws` populated above on `self.stream`, retained until wave landing.
         unsafe {
             experts.send_spark_prefill(
                 &self.phase.expert_input_quant,
@@ -1653,6 +1744,7 @@ impl<'a> StepCtx<'_, 'a> {
             }
             let d = self.cfg.dim;
             let x = if self.cfg.moe.shortcut_moe_pos1 {
+                // SAFETY: caller guarantees workspace, weights, and `self.stream` are live on this device.
                 unsafe { self.run_moe_wide_read(sublayer)? }
             } else {
                 self.ws.rows("x", 0, self.rows, d, 2)?
@@ -1662,13 +1754,19 @@ impl<'a> StepCtx<'_, 'a> {
             let (shared_out, latent_sum) = (st[1], st[3]);
 
             // Overlap shared FFN with in-flight Spark wave.
+            // SAFETY: `x` (`SLOT_X`) and `shared_out` are disjoint bounds-checked views of `self.ws`
+            // on `self.stream`'s device, independent of the in-flight Spark wave.
             unsafe { self.run_shared_body(sublayer, x, shared_out, false)? };
 
             // Land Spark wave and FP32-reduce all rank partials into `latent_sum` (null residual).
             let wave = pending.take().expect("pending wave");
+            // SAFETY: `latent_sum` is a disjoint carved BF16 staging view in `self.ws` on
+            // `self.stream`'s device, retained through completion of `land_spark`.
             unsafe { experts.land_spark(wave, latent_sum, self.stream)? };
 
             // Post-reduce latent RMSNorm -> up_proj -> FP32 wide-residual combine.
+            // SAFETY: `latent_sum` was populated by `land_spark` and `shared_out` by `run_shared_body`
+            // earlier on `self.stream`; `delta` and `wide_residual` are bounds-checked views in `self.ws`.
             unsafe {
                 let normed = self.run_moe_latent_norm(sublayer, latent_sum, latent_sum)?;
                 self.run_moe_up_proj(sublayer, normed, delta)?;
@@ -1691,6 +1789,8 @@ impl<'a> StepCtx<'_, 'a> {
     pub unsafe fn readout_final(&self) -> Result<()> {
         let streams = self.wide_residual()?;
         let x = self.ws.rows("x", 0, self.rows, self.cfg.dim, 2)?;
+        // SAFETY: `streams` and `x` are disjoint bounds-checked views of `self.ws`; caller
+        // guarantees readout/norm weights and `self.stream` are live on the current device.
         unsafe {
             self.phase.wide_read.launch(
                 WideResidualReadNormBatch {
@@ -1722,6 +1822,8 @@ impl<'a> StepCtx<'_, 'a> {
         let proj = self
             .phase
             .bf16(self.cfg.dim, self.cfg.vocab_size, NemoChonkProjectionOutput::F32)?;
+        // SAFETY: `proj` matches `(dim, vocab_size)` BF16->F32; caller guarantees `x_rows`,
+        // `head_weight`, and `logits` are live, appropriately sized buffers on `self.stream`.
         unsafe { proj.launch(count, x_rows, self.weights.head()?, logits, self.stream)? };
         Ok(())
     }
