@@ -26,12 +26,14 @@ Sparks ``ostrich`` .. ``moa``) with:
 """
 from __future__ import annotations
 
+import ast
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import datetime as dt
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -784,6 +786,7 @@ def _extract_wip_tokens_and_paths_from_job(
     *,
     allow_agent_scratch: bool = False,
     tracked_files_cache: dict[Path, frozenset[str] | None] | None = None,
+    scan_meta: dict | None = None,
 ) -> tuple[list[str], list[str], list[dict]]:
     """Delegate to host_agent's single-source-of-truth bounded wrapper script scanner."""
     return host_agent._extract_wip_tokens_and_paths_from_job(
@@ -795,7 +798,219 @@ def _extract_wip_tokens_and_paths_from_job(
         max_bytes=_JOB_SCRIPT_MAX_BYTES,
         max_files=_JOB_SCRIPT_MAX_FILES,
         max_hops=_JOB_SCRIPT_MAX_HOPS,
+        scan_meta=scan_meta,
     )
+
+
+_MULTIHOST_UNSCOPED_CUE_RE = re.compile(
+    r'(?:--sparks\b|\bsparks\b|\bSPARK_HOSTS?\b|\bSPARKS=|\bwip\.sh\b|\bwip-cards(?:\.py)?\b'
+    r'|\bgolden-run\b|\bplacement-parity\b|\bland-pr\b|\brollout-placement\b|\bcache-gc\b'
+    r'|\bDOCKER_HOST\b|\bdocker\s+(?:-H|--host|--context)\b)'
+)
+_REMOTE_EXEC_CMD_RE = re.compile(r'(?:^|[\s;|&(])(?:ssh|scp|rsync)\b')
+_REMOTE_EXEC_VAR_LINE_RE = re.compile(r'(?:^|[\s;|&(])(?:ssh|scp|rsync)\b[^\n;]*\$')
+
+
+def _extract_top_level_resource_exec_locks(command: str) -> list[str] | None:
+    """If ``command`` is a single top-level ``peerswarm ... resource exec --locks <L> ... -- ...``
+    invocation (with no unquoted top-level shell operators separating sibling commands),
+    return the parsed list of lock names; otherwise return ``None``."""
+    if 'resource' not in command or '--locks' not in command:
+        return None
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    # Reject compound top-level shell chains (e.g. `peerswarm resource exec --locks gpu1 -- a; bash other.sh`)
+    # because the trailing command would run outside the --locks scope.
+    if any(t in (';', '&&', '||', '|', '&') for t in tokens):
+        return None
+    idx = 0
+    # Allow leading `env` and KEY=VAL assignments before peerswarm binary.
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == 'env':
+            idx += 1
+            while idx < len(tokens) and (tokens[idx].startswith('-') or '=' in tokens[idx]):
+                idx += 1
+            continue
+        if '=' in tok and not tok.startswith('-'):
+            k = tok.split('=', 1)[0]
+            if k.replace('_', '').isalnum():
+                idx += 1
+                continue
+        break
+    if idx >= len(tokens):
+        return None
+    if Path(tokens[idx]).name != 'peerswarm':
+        return None
+    idx += 1
+    # Skip global peerswarm flags before `resource exec`
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == 'resource':
+            break
+        if tok in ('--root', '--db', '--config'):
+            idx += 2
+        elif tok.startswith('--'):
+            idx += 1
+        else:
+            return None
+    if idx + 1 >= len(tokens) or tokens[idx] != 'resource' or tokens[idx + 1] != 'exec':
+        return None
+    idx += 2
+    locks: list[str] = []
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == '--':
+            break
+        if tok == '--locks':
+            if idx + 1 >= len(tokens):
+                return None
+            raw_val = tokens[idx + 1]
+            idx += 2
+        elif tok.startswith('--locks='):
+            raw_val = tok[len('--locks='):]
+            idx += 1
+        else:
+            idx += 1
+            continue
+        if '$' in raw_val:
+            return None
+        for part in raw_val.split(','):
+            p = part.strip()
+            if p and p not in locks:
+                locks.append(p)
+    return locks if locks else None
+
+
+def _infer_coordinator_job_scope_hosts(
+    inventory: ClusterInventory,
+    *,
+    jlocks: list[str],
+    command: str,
+    workdir: str,
+    scan_meta: dict | None = None,
+) -> list[str] | None:
+    """Scope coordinator-side script-scan failures by host & job relevance, failing closed when uncertain.
+
+    Returns a sorted list of host names (always including ``inventory.coordinator_host``) when the
+    job/ticket has explicit, mappable PeerSwarm locks and zero unscoped multi-host/remote cues;
+    otherwise returns ``None`` so all cluster hosts fail closed conservatively.
+    """
+    explicit_locks: list[str] = [str(x).strip() for x in jlocks if str(x).strip()]
+    cmd_locks = _extract_top_level_resource_exec_locks(command)
+    if cmd_locks:
+        for lk in cmd_locks:
+            if lk not in explicit_locks:
+                explicit_locks.append(lk)
+    if not explicit_locks:
+        return None
+
+    locked_hosts: set[str] = set()
+    for lk in explicit_locks:
+        mapped = inventory.resource_hosts.get(lk)
+        if mapped:
+            locked_hosts.update(mapped)
+        elif lk in inventory.hosts:
+            locked_hosts.add(lk)
+        else:
+            # Unknown/unmapped resource lock -> fail closed across all hosts.
+            return None
+
+    texts: list[str] = [command, workdir]
+    if isinstance(scan_meta, dict):
+        for st in (scan_meta.get('scanned_texts') or ()):
+            if isinstance(st, str) and st:
+                texts.append(st)
+    combined = '\n'.join(t for t in texts if t)
+
+    if _MULTIHOST_UNSCOPED_CUE_RE.search(combined):
+        return None
+
+    top_level_failure = bool(isinstance(scan_meta, dict) and scan_meta.get('top_level_failure'))
+    if _REMOTE_EXEC_CMD_RE.search(combined):
+        if top_level_failure or _REMOTE_EXEC_VAR_LINE_RE.search(combined):
+            return None
+
+    mentioned_remote: set[str] = set()
+    for h in inventory.hosts:
+        if h == inventory.coordinator_host:
+            continue
+        if re.search(rf'(?<![A-Za-z0-9_-]){re.escape(h)}(?![A-Za-z0-9_-])', combined):
+            mentioned_remote.add(h)
+
+    return sorted({inventory.coordinator_host, *locked_hosts, *mentioned_remote})
+
+
+def _read_current_dev_toolchain(repo_root: Path) -> tuple[str, list[str]]:
+    """Read current dev-toolchain hash and pinned base digests safely (AST-only, no code exec)."""
+    tc_file = repo_root / 'scripts' / 'build' / 'dev-toolchain.py'
+    if not tc_file.is_file():
+        return '', []
+    try:
+        tree = ast.parse(tc_file.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return '', []
+    inputs: tuple[str, ...] = ()
+    base_digests: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+            continue
+        name = node.targets[0].id
+        if name == 'INPUTS':
+            try:
+                val = ast.literal_eval(node.value)
+            except (ValueError, SyntaxError):
+                continue
+            if isinstance(val, (tuple, list)) and all(isinstance(x, str) for x in val):
+                inputs = tuple(val)
+        elif name == 'BASE_DIGESTS':
+            try:
+                val = ast.literal_eval(node.value)
+            except (ValueError, SyntaxError):
+                continue
+            if isinstance(val, dict):
+                for d in val.values():
+                    if isinstance(d, str) and d.strip():
+                        base_digests.append(host_agent._normalize_image_id(d.strip()))
+    tc_hash = ''
+    if inputs:
+        try:
+            digest = hashlib.sha256()
+            for rel_name in inputs:
+                digest.update(rel_name.encode('utf-8') + b'\0' + (repo_root / rel_name).read_bytes() + b'\0')
+            tc_hash = digest.hexdigest()[:16]
+        except OSError:
+            tc_hash = ''
+    return tc_hash, sorted(set(base_digests))
+
+
+def _read_current_release_tag(repo_root: Path) -> str:
+    """Return the highest ``vX.Y.Z`` release tag in ``repo_root`` (or ``''`` if unavailable)."""
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    try:
+        res = subprocess.run(
+            ['git', '--no-optional-locks', '-C', str(repo_root), 'tag', '--list', 'v*'],
+            capture_output=True, text=True, timeout=10, env=git_env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    if res.returncode != 0:
+        return ''
+    best_ver: tuple[int, int, int] | None = None
+    best_tag = ''
+    for line in res.stdout.splitlines():
+        tag = line.strip()
+        ver = host_agent._parse_semver_tag(tag)
+        if ver is not None and (best_ver is None or ver > best_ver):
+            best_ver = ver
+            best_tag = tag
+    return best_tag
 
 
 def _extract_remote_exec_host_and_inner(command: str, coordinator_host: str) -> tuple[str | None, str]:
@@ -1077,12 +1292,14 @@ def load_peerswarm_liveness(
                         hosts.append(h)
                 liveness.active_jobs_by_host.setdefault(jhost, []).append(job_entry)
             is_remote_host_job = jhost != inventory.coordinator_host
+            job_scan_meta: dict = {}
             script_tokens, script_paths, script_failures = _extract_wip_tokens_and_paths_from_job(
                 jcmd,
                 jworkdir,
                 base_script_roots,
                 allow_agent_scratch=True,
                 tracked_files_cache=tracked_files_cache,
+                scan_meta=job_scan_meta,
             )
             if is_remote_host_job:
                 # [B1] Remote-only scripts live on `jhost`, NOT on the coordinator. Delegate scanning
@@ -1110,7 +1327,16 @@ def load_peerswarm_liveness(
                         scope_hosts=extra_hosts,
                     )
             elif script_failures:
-                scope_hosts = sorted(set(remote_driver_targets)) if remote_driver_targets is not None else None
+                if remote_driver_targets is not None:
+                    scope_hosts = sorted(set(remote_driver_targets))
+                else:
+                    scope_hosts = _infer_coordinator_job_scope_hosts(
+                        inventory,
+                        jlocks=[str(x) for x in jlocks],
+                        command=jcmd,
+                        workdir=jworkdir,
+                        scan_meta=job_scan_meta,
+                    )
                 record_liveness_scan_failures(
                     script_failures,
                     source=f'#{jid}',
@@ -1279,12 +1505,14 @@ def load_peerswarm_liveness(
                 None,
             )
             ticket_remote_host = linked_remote_host or remote_exec_host
+            t_scan_meta: dict = {}
             t_script_tokens, t_script_paths, t_script_failures = _extract_wip_tokens_and_paths_from_job(
                 command,
                 effective_ticket_workdir,
                 base_script_roots,
                 allow_agent_scratch=True,
                 tracked_files_cache=tracked_files_cache,
+                scan_meta=t_scan_meta,
             )
             if ticket_remote_host is not None:
                 # [B1] Remote job/ticket scripts are scanned on `ticket_remote_host`, not on coordinator.
@@ -1314,6 +1542,13 @@ def load_peerswarm_liveness(
                             ticket_seq=seq,
                         )
             elif t_script_failures:
+                t_scope = _infer_coordinator_job_scope_hosts(
+                    inventory,
+                    jlocks=list(res_list),
+                    command=command,
+                    workdir=effective_ticket_workdir,
+                    scan_meta=t_scan_meta,
+                )
                 record_liveness_scan_failures(
                     t_script_failures,
                     source=f"#{first_linked['id']}" if first_linked else f'lease#{seq}',
@@ -1321,7 +1556,7 @@ def load_peerswarm_liveness(
                     job_name=first_linked['name'] if first_linked else task,
                     item_id=ticket_item_id,
                     host=inventory.coordinator_host,
-                    scope_hosts=None,
+                    scope_hosts=t_scope,
                     ticket_seq=seq,
                 )
             tokens.extend(t for t in t_script_tokens if t not in tokens)
@@ -1333,12 +1568,14 @@ def load_peerswarm_liveness(
                     tokens.append(linked['name'])
                 if linked['command']:
                     extra_text.append(linked['command'])
+                    l_scan_meta: dict = {}
                     l_toks, l_paths, l_failures = _extract_wip_tokens_and_paths_from_job(
                         linked['command'],
                         linked['workdir'],
                         base_script_roots,
                         allow_agent_scratch=True,
                         tracked_files_cache=tracked_files_cache,
+                        scan_meta=l_scan_meta,
                     )
                     if linked['status'] in ('running', 'staging', 'dispatching', 'queued'):
                         if linked['host'] != inventory.coordinator_host:
@@ -1367,6 +1604,13 @@ def load_peerswarm_liveness(
                                     ticket_seq=seq,
                                 )
                         elif l_failures:
+                            l_scope = _infer_coordinator_job_scope_hosts(
+                                inventory,
+                                jlocks=list(res_list),
+                                command=linked['command'],
+                                workdir=linked['workdir'],
+                                scan_meta=l_scan_meta,
+                            )
                             record_liveness_scan_failures(
                                 l_failures,
                                 source=f"#{linked['id']}",
@@ -1374,7 +1618,7 @@ def load_peerswarm_liveness(
                                 job_name=linked['name'],
                                 item_id=linked.get('item_id'),
                                 host=linked['host'],
-                                scope_hosts=None,
+                                scope_hosts=l_scope,
                                 ticket_seq=seq,
                             )
                     tokens.extend(t for t in l_toks if t not in tokens)
@@ -2532,13 +2776,32 @@ def load_and_validate_plan_in(
         approved_cids: list[str] = []
         approved_paths: list[str] = []
         approved_inodes: dict[str, list[int]] = {}
+        approved_path_deps: dict[str, list[str]] = {}
+        approved_image_ids: list[str] = []
+        approved_image_deps: dict[str, list[str]] = {}
+        approved_docker_build_cache = False
         for c in cands:
             if not isinstance(c, dict):
                 continue
-            if c.get('kind') == 'wip_container':
+            kind = c.get('kind')
+            meta = c.get('meta') if isinstance(c.get('meta'), dict) else {}
+            deps = [
+                str(x) for x in (meta.get('depends_on_container_ids') or ())
+                if isinstance(x, str) and x
+            ]
+            if kind == 'wip_container':
                 cid = c.get('id')
                 if isinstance(cid, str) and cid:
                     approved_cids.append(cid)
+            elif kind == 'docker_image':
+                iid = c.get('id')
+                if isinstance(iid, str) and iid:
+                    norm_iid = host_agent._normalize_image_id(iid)
+                    approved_image_ids.append(norm_iid)
+                    if deps:
+                        approved_image_deps[norm_iid] = deps
+            elif kind == 'docker_build_cache':
+                approved_docker_build_cache = True
             else:
                 tgt = c.get('target')
                 if isinstance(tgt, str) and tgt:
@@ -2546,12 +2809,18 @@ def load_and_validate_plan_in(
                     ino = c.get('inode')
                     if isinstance(ino, dict) and 'dev' in ino and 'ino' in ino:
                         approved_inodes[tgt] = [int(ino['dev']), int(ino['ino'])]
+                    if deps:
+                        approved_path_deps[tgt] = deps
         reviewed[spec.name] = {
             'status': str(ph.get('status', 'error')),
             'cache_root': p_cache_root,
             'approved_cids': approved_cids,
             'approved_paths': approved_paths,
             'approved_inodes': approved_inodes,
+            'approved_path_deps': approved_path_deps,
+            'approved_image_ids': approved_image_ids,
+            'approved_image_deps': approved_image_deps,
+            'approved_docker_build_cache': approved_docker_build_cache,
             'plan_entry': ph,
         }
     return reviewed
@@ -2974,12 +3243,17 @@ def _empty_host_totals() -> dict:
         'reclaimable_containers': 0,
         'reclaimable_paths': 0,
         'reclaimable_build_caches': 0,
+        'reclaimable_docker_images': 0,
+        'reclaimable_docker_bytes': 0,
         'reclaimable_bytes': 0,
         'kept_containers': 0,
         'kept_paths': 0,
+        'kept_docker_images': 0,
         'removed_containers': 0,
         'removed_paths': 0,
         'removed_build_caches': 0,
+        'removed_docker_images': 0,
+        'reclaimed_docker_bytes': 0,
         'reclaimed_bytes_allocated': 0,
         'reclaimed_bytes_df': 0,
     }
@@ -3291,9 +3565,19 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             lines.append(f"  WARNING: {w}")
 
         if report['mode'] == 'plan':
+            dk_plan_str = (
+                f" docker_images={t.get('reclaimable_docker_images', 0)}"
+                if (report.get('cleanup_class') in ('docker', 'all') or t.get('reclaimable_docker_images', 0))
+                else ''
+            )
+            dk_kept_str = (
+                f" docker_images={t.get('kept_docker_images', 0)}"
+                if (report.get('cleanup_class') in ('docker', 'all') or t.get('kept_docker_images', 0))
+                else ''
+            )
             lines.append(
-                f"  reclaimable: containers={t['reclaimable_containers']} paths={t['reclaimable_paths']} "
-                f"allocated={_gib(t['reclaimable_bytes'])} | kept: containers={t['kept_containers']} paths={t['kept_paths']}"
+                f"  reclaimable: containers={t['reclaimable_containers']} paths={t['reclaimable_paths']}{dk_plan_str} "
+                f"allocated={_gib(t['reclaimable_bytes'])} | kept: containers={t['kept_containers']} paths={t['kept_paths']}{dk_kept_str}"
             )
             for item in h.get('candidates', ()):
                 if item['kind'] == 'wip_container':
@@ -3301,14 +3585,24 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                         f"    [PLAN REMOVE] wip_container  state={item.get('state')} age={item.get('age_hours', 0):.1f}h  "
                         f"{item['target']} ({item.get('short_id')})  reason={item.get('reason')}"
                     )
+                elif item['kind'] == 'docker_image':
+                    lines.append(
+                        f"    [PLAN REMOVE] docker_image          {_gib(item.get('bytes', 0)):>10}  "
+                        f"age={item.get('age_hours', 0):.1f}h  {item['target']} ({item.get('short_id')})  reason={item.get('reason')}"
+                    )
                 else:
                     lines.append(
                         f"    [PLAN REMOVE] {item['kind']:21} {_gib(item.get('bytes', 0)):>10}  "
                         f"age={item.get('age_hours', 0):.1f}h  {item.get('rel') or item['target']}  reason={item.get('reason')}"
                     )
         else:
+            dk_rem_str = (
+                f" docker_images={t.get('removed_docker_images', 0)}"
+                if (report.get('cleanup_class') in ('docker', 'all') or t.get('removed_docker_images', 0))
+                else ''
+            )
             lines.append(
-                f"  removed: containers={t['removed_containers']} paths={t['removed_paths']} "
+                f"  removed: containers={t['removed_containers']} paths={t['removed_paths']}{dk_rem_str} "
                 f"allocated={_gib(t['reclaimed_bytes_allocated'])} df={_gib(t['reclaimed_bytes_df'])} | "
                 f"kept: {len(h.get('kept', ()))}, errors: {len(h.get('errors', ()))}"
             )
@@ -3347,6 +3641,9 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'wip_liveness_incomplete', 'container_removed_this_run',
                             'active_script_scan_incomplete', 'protected:',
                             'locked by active wip-cards',
+                            'used_by_container', 'protected_base_image', 'protected_latest_tag',
+                            'protected_current_release_tag', 'protected_current_dev_toolchain',
+                            'active_docker_build_process', 'dependent_container_not_removed',
                         ))
                         for r in rs
                     ):
@@ -3364,21 +3661,33 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
     lines.append('')
     lines.append('=== Cluster Totals ===')
     if report['mode'] == 'plan':
+        dk_tot = (
+            f" reclaimable_docker_images={gt.get('reclaimable_docker_images', 0)}"
+            f" reclaimable_docker_bytes={_gib(gt.get('reclaimable_docker_bytes', 0))}"
+            if (report.get('cleanup_class') in ('docker', 'all') or gt.get('reclaimable_docker_images', 0))
+            else ''
+        )
         lines.append(
             f"hosts_ok={gt['hosts_ok']} hosts_skipped={gt['hosts_skipped']} "
             f"hosts_lock_busy={gt.get('hosts_lock_busy', 0)} "
             f"hosts_unreachable={gt['hosts_unreachable']} hosts_error={gt['hosts_error']} | "
             f"reclaimable_containers={gt['reclaimable_containers']} reclaimable_paths={gt['reclaimable_paths']} "
-            f"reclaimable_build_caches={gt.get('reclaimable_build_caches', 0)} "
+            f"reclaimable_build_caches={gt.get('reclaimable_build_caches', 0)}{dk_tot} "
             f"reclaimable_allocated={_gib(gt['reclaimable_bytes'])}"
         )
     else:
+        dk_tot_r = (
+            f" removed_docker_images={gt.get('removed_docker_images', 0)}"
+            f" reclaimed_docker_bytes={_gib(gt.get('reclaimed_docker_bytes', 0))}"
+            if (report.get('cleanup_class') in ('docker', 'all') or gt.get('removed_docker_images', 0))
+            else ''
+        )
         lines.append(
             f"hosts_ok={gt['hosts_ok']} hosts_skipped={gt['hosts_skipped']} "
             f"hosts_lock_busy={gt.get('hosts_lock_busy', 0)} "
             f"hosts_unreachable={gt['hosts_unreachable']} hosts_error={gt['hosts_error']} | "
             f"removed_containers={gt['removed_containers']} removed_paths={gt['removed_paths']} "
-            f"removed_build_caches={gt.get('removed_build_caches', 0)} "
+            f"removed_build_caches={gt.get('removed_build_caches', 0)}{dk_tot_r} "
             f"reclaimed_allocated={_gib(gt['reclaimed_bytes_allocated'])} reclaimed_df={_gib(gt['reclaimed_bytes_df'])}"
         )
     return '\n'.join(lines) + '\n'
@@ -3433,7 +3742,7 @@ def run_multihost_gc(
         raise ConfigError(
             f'invalid --class {cleanup_class!r}: expected one of {", ".join(host_agent.CLEANUP_CLASSES)}'
         )
-    if apply and cleanup_class in ('build-caches', 'all') and plan_in is None:
+    if apply and cleanup_class in ('build-caches', 'docker', 'all') and plan_in is None:
         raise ConfigError(
             f'--apply with --class {cleanup_class!r} requires --plan-in FILE '
             '(generate and review a plan first with --plan --plan-out FILE)'
@@ -3469,10 +3778,14 @@ def run_multihost_gc(
             'reclaimable_containers': 0,
             'reclaimable_paths': 0,
             'reclaimable_build_caches': 0,
+            'reclaimable_docker_images': 0,
+            'reclaimable_docker_bytes': 0,
             'reclaimable_bytes': 0,
             'removed_containers': 0,
             'removed_paths': 0,
             'removed_build_caches': 0,
+            'removed_docker_images': 0,
+            'reclaimed_docker_bytes': 0,
             'reclaimed_bytes_allocated': 0,
             'reclaimed_bytes_df': 0,
         }
@@ -3507,10 +3820,14 @@ def run_multihost_gc(
             totals['reclaimable_containers'] += int(ht.get('reclaimable_containers', 0))
             totals['reclaimable_paths'] += int(ht.get('reclaimable_paths', 0))
             totals['reclaimable_build_caches'] += int(ht.get('reclaimable_build_caches', 0))
+            totals['reclaimable_docker_images'] += int(ht.get('reclaimable_docker_images', 0))
+            totals['reclaimable_docker_bytes'] += int(ht.get('reclaimable_docker_bytes', 0))
             totals['reclaimable_bytes'] += int(ht.get('reclaimable_bytes', 0))
             totals['removed_containers'] += int(ht.get('removed_containers', 0))
             totals['removed_paths'] += int(ht.get('removed_paths', 0))
             totals['removed_build_caches'] += int(ht.get('removed_build_caches', 0))
+            totals['removed_docker_images'] += int(ht.get('removed_docker_images', 0))
+            totals['reclaimed_docker_bytes'] += int(ht.get('reclaimed_docker_bytes', 0))
             totals['reclaimed_bytes_allocated'] += int(ht.get('reclaimed_bytes_allocated', 0))
             totals['reclaimed_bytes_df'] += int(ht.get('reclaimed_bytes_df', 0))
 
@@ -3704,6 +4021,11 @@ def run_multihost_gc(
     repo_si_rev = _read_repo_sparkinfer_revision(inventory.repo_root)
     if repo_si_rev:
         active_sparkinfer_revs.add(repo_si_rev)
+    if cleanup_class in ('docker', 'all'):
+        current_dev_toolchain, current_base_digests = _read_current_dev_toolchain(inventory.repo_root)
+        current_release_tag = _read_current_release_tag(inventory.repo_root)
+    else:
+        current_dev_toolchain, current_base_digests, current_release_tag = '', [], ''
 
     if host_agent.PLACEMENT_MIGRATION_FREEZE or no_placement_prune:
         open_pr_commits: dict[str, int] | None = None
@@ -3779,6 +4101,10 @@ def run_multihost_gc(
         approved_cids=None,
         approved_paths=None,
         approved_inodes=None,
+        approved_path_deps=None,
+        approved_image_ids=None,
+        approved_image_deps=None,
+        approved_docker_build_cache=None,
         expected_cache_root=None,
     ) -> dict:
         refs = list(cur_liveness.global_active_refs) + list(cur_liveness.active_refs_by_host.get(spec.name, ()))
@@ -3796,7 +4122,7 @@ def run_multihost_gc(
         _record_observed_scan_failures(cur_liveness)
         bc_blocks = (
             _build_cache_host_block_reasons(spec, cur_liveness)
-            if cleanup_class in ('build-caches', 'all') and not allow_busy
+            if cleanup_class in ('build-caches', 'docker', 'all') and not allow_busy
             else []
         )
         cur_all_refs = list(cur_liveness.global_active_refs)
@@ -3851,10 +4177,17 @@ def run_multihost_gc(
             'remote_script_allowed_roots': remote_script_allowed_roots,
             'active_sparkinfer_revs': sorted(active_sparkinfer_revs),
             'current_pmul_shas': current_pmul_shas,
+            'current_dev_toolchain': current_dev_toolchain,
+            'current_base_digests': current_base_digests,
+            'current_release_tag': current_release_tag,
             'open_pr_commits': open_pr_commits,
             'approved_container_ids': approved_cids,
             'approved_paths': approved_paths,
             'approved_inodes': approved_inodes or {},
+            'approved_path_deps': approved_path_deps or {},
+            'approved_image_ids': approved_image_ids,
+            'approved_image_deps': approved_image_deps or {},
+            'approved_docker_build_cache': approved_docker_build_cache,
             'require_docker': True,
             'docker_bin': docker_bin,
             'nvidia_smi_bin': nvidia_smi_bin,
@@ -3946,6 +4279,10 @@ def run_multihost_gc(
             approved_cids: list[str],
             approved_paths: list[str],
             approved_inodes: dict[str, list[int]],
+            approved_path_deps: dict[str, list[str]],
+            approved_image_ids: list[str],
+            approved_image_deps: dict[str, list[str]],
+            approved_docker_build_cache: bool,
             expected_cr: str | None,
             lease_info: dict,
             lease_log_label: str,
@@ -3971,12 +4308,22 @@ def run_multihost_gc(
                 approved_cids=approved_cids,
                 approved_paths=approved_paths,
                 approved_inodes=approved_inodes,
+                approved_path_deps=approved_path_deps,
+                approved_image_ids=approved_image_ids,
+                approved_image_deps=approved_image_deps,
+                approved_docker_build_cache=approved_docker_build_cache,
                 expected_cache_root=expected_cr,
             )
             if not json_output:
+                dk_log = (
+                    f', approved_docker_images={len(approved_image_ids)}'
+                    f', approved_docker_build_cache={approved_docker_build_cache}'
+                    if cleanup_class in ('docker', 'all')
+                    else ''
+                )
                 host_agent.log(
                     f'[apply] host={spec.name} starting '
-                    f'(approved_containers={len(approved_cids)}, approved_paths={len(approved_paths)}, '
+                    f'(approved_containers={len(approved_cids)}, approved_paths={len(approved_paths)}{dk_log}, '
                     f'{lease_log_label}, timeout={apply_timeout}s)'
                 )
             if spec.is_local:
@@ -4032,8 +4379,17 @@ def run_multihost_gc(
                     approved_cids = rev['approved_cids']
                     approved_paths = rev['approved_paths']
                     approved_inodes = rev['approved_inodes']
+                    approved_path_deps = rev.get('approved_path_deps') or {}
+                    approved_image_ids = rev.get('approved_image_ids') or []
+                    approved_image_deps = rev.get('approved_image_deps') or {}
+                    approved_docker_build_cache = bool(rev.get('approved_docker_build_cache', False))
                     expected_cr = rev['cache_root']
-                    if not approved_cids and not approved_paths:
+                    if (
+                        not approved_cids
+                        and not approved_paths
+                        and not approved_image_ids
+                        and not approved_docker_build_cache
+                    ):
                         res = {
                             **rev['plan_entry'],
                             'removed': [],
@@ -4073,11 +4429,38 @@ def run_multihost_gc(
                         completed_hosts.append(spec.name)
                         continue
                     approved_cids = [c['id'] for c in plan_cands if c.get('kind') == 'wip_container' and c.get('id')]
-                    approved_paths = [c['target'] for c in plan_cands if c.get('kind') != 'wip_container' and c.get('target')]
+                    approved_image_ids = [
+                        host_agent._normalize_image_id(c['id'])
+                        for c in plan_cands
+                        if c.get('kind') == 'docker_image' and c.get('id')
+                    ]
+                    approved_docker_build_cache = any(c.get('kind') == 'docker_build_cache' for c in plan_cands)
+                    approved_image_deps = {
+                        host_agent._normalize_image_id(c['id']): [
+                            str(x) for x in (c.get('meta') or {}).get('depends_on_container_ids', ()) if isinstance(x, str) and x
+                        ]
+                        for c in plan_cands
+                        if c.get('kind') == 'docker_image' and c.get('id')
+                        and (c.get('meta') or {}).get('depends_on_container_ids')
+                    }
+                    approved_paths = [
+                        c['target'] for c in plan_cands
+                        if c.get('kind') not in ('wip_container', 'docker_image', 'docker_build_cache') and c.get('target')
+                    ]
                     approved_inodes = {
                         c['target']: [int(c['inode']['dev']), int(c['inode']['ino'])]
                         for c in plan_cands
-                        if c.get('kind') != 'wip_container' and c.get('target') and isinstance(c.get('inode'), dict)
+                        if c.get('kind') not in ('wip_container', 'docker_image', 'docker_build_cache')
+                        and c.get('target') and isinstance(c.get('inode'), dict)
+                    }
+                    approved_path_deps = {
+                        c['target']: [
+                            str(x) for x in (c.get('meta') or {}).get('depends_on_container_ids', ()) if isinstance(x, str) and x
+                        ]
+                        for c in plan_cands
+                        if c.get('kind') not in ('wip_container', 'docker_image', 'docker_build_cache')
+                        and c.get('target')
+                        and (c.get('meta') or {}).get('depends_on_container_ids')
                     }
                     expected_cr = plan_res.get('cache_root')
 
@@ -4091,6 +4474,10 @@ def run_multihost_gc(
                         approved_cids=approved_cids,
                         approved_paths=approved_paths,
                         approved_inodes=approved_inodes,
+                        approved_path_deps=approved_path_deps,
+                        approved_image_ids=approved_image_ids,
+                        approved_image_deps=approved_image_deps,
+                        approved_docker_build_cache=approved_docker_build_cache,
                         expected_cr=expected_cr,
                         lease_info={'skipped_allow_busy': True},
                         lease_log_label='allow_busy=True',
@@ -4098,11 +4485,11 @@ def run_multihost_gc(
                     continue
 
                 # Acquire PeerSwarm host lease for the entire apply session on this host:
-                # shared build slot for scraps (I7), exclusive host build lock(s) for build-caches/all (I-B).
+                # shared build slot for scraps (I7), exclusive host build lock(s) for build-caches/docker/all (I-B).
                 # Belt-and-braces (#585 R4): when CACHE_GC_REQUIRED_LOCKS is set, verify every required lock
                 # is defined in peerswarm.toml and covered by this host's exclusive build lock set BEFORE
                 # acquiring any lease or removing anything.
-                apply_exclusive = cleanup_class in ('build-caches', 'all')
+                apply_exclusive = cleanup_class in ('build-caches', 'docker', 'all')
                 if apply_exclusive and required_locks is not None:
                     req_err = _validate_required_exclusive_locks(inventory, spec, required_locks)
                     if req_err is not None:
@@ -4206,6 +4593,10 @@ def run_multihost_gc(
                         approved_cids=approved_cids,
                         approved_paths=approved_paths,
                         approved_inodes=approved_inodes,
+                        approved_path_deps=approved_path_deps,
+                        approved_image_ids=approved_image_ids,
+                        approved_image_deps=approved_image_deps,
+                        approved_docker_build_cache=approved_docker_build_cache,
                         expected_cr=expected_cr,
                         lease_info={
                             'lock': grant.lock,
@@ -4244,6 +4635,12 @@ def run_multihost_gc(
                 seen_pending_remote.add(entry)
                 remote_script_scan_pending.append(entry)
 
+    requested_host_names = {s.name for s in target_hosts}
+    relevant_scan_failures = [
+        sf for sf in observed_scan_failures
+        if not sf.get('scope_hosts') or bool(set(sf['scope_hosts']) & requested_host_names)
+    ]
+
     return _finalize_report(
         host_results,
         coordinator_pins_active=len(coordinator_pins_payload),
@@ -4253,7 +4650,7 @@ def run_multihost_gc(
             'active_tickets': liveness.active_tickets_count,
             'exclusive_hosts': sorted(liveness.exclusive_hosts.keys()),
             'script_scan_failures': observed_scan_failures,
-            'wip_slot_removal_blocked': bool(observed_scan_failures),
+            'wip_slot_removal_blocked': bool(relevant_scan_failures),
             'remote_script_scan_pending': remote_script_scan_pending,
         },
     )

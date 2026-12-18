@@ -7,11 +7,11 @@ Single-host legacy mode (default when no multi-host/plan/apply flags are given):
 
 Multi-host / reviewed plan-apply mode (defaults to read-only --plan; deletes ONLY with --apply):
   scripts/dev/cache-gc --hosts <csv|all|build-hosts|build-seeds|sparks|local> [--plan|--apply]
-                       [--class <scraps|build-caches|all>] [--no-kache] [--allow-busy] [--session ID]
+                       [--class <scraps|build-caches|docker|all>] [--no-kache] [--allow-busy] [--session ID]
                        [--plan-out FILE] [--plan-in FILE [--plan-max-age-minutes 60]]
                        [--actor PEER] [--older-than-hours H | --older-than-days D]
                        [--keep-newest N] [--apply-timeout SECS] [--json] [--verbose]
-  scripts/dev/cache-gc --all-build-hosts [--plan|--apply] [--class scraps|build-caches|all] [--no-kache] [--allow-busy] [--actor PEER] [--json]
+  scripts/dev/cache-gc --all-build-hosts [--plan|--apply] [--class scraps|build-caches|docker|all] [--no-kache] [--allow-busy] [--actor PEER] [--json]
 
 Recommended two-step reviewed cleanup:
   1. scripts/dev/cache-gc --hosts raptor,maxq,kakapo,cassowary --plan --plan-out plan.json
@@ -67,10 +67,11 @@ def main(argv=None):
     parser.add_argument('--apply', action='store_true',
                         help='execute planned removals in multi-host mode (must be explicitly passed)')
     parser.add_argument('--class', '--kinds', dest='cleanup_class',
-                        choices=('scraps', 'build-caches', 'all'), default=None,
-                        help='cleanup scope in multi-host mode: scraps (default; never touches kache/build caches), '
+                        choices=('scraps', 'build-caches', 'docker', 'all'), default=None,
+                        help='cleanup scope in multi-host mode: scraps (default; never touches kache/build caches or Docker images), '
                              'build-caches (opt-in kache eviction + idle sccache/jit/cargo-home/export-cache), '
-                             'or all (runs scraps BEFORE build-caches so unlinked targets free kache hardlinks)')
+                             'docker (opt-in >=48h unused stale/dangling Docker images + docker builder prune), '
+                             'or all (runs scraps BEFORE build-caches and docker so unlinked targets/containers free hardlinks and images)')
     parser.add_argument('--no-kache', action='store_true',
                         help='when --class build-caches|all is set, skip kache eviction on this invocation '
                              '(used by Mission Control on raptor where native peerswarm gc --kinds kache runs last)')
@@ -163,10 +164,10 @@ def main(argv=None):
         if args.no_docker_prune:
             parser.error(
                 '--no-docker-prune applies only to single-host mode '
-                '(multi-host mode never runs docker builder prune)'
+                '(in multi-host mode, Docker image/builder GC runs only with --class docker or --class all)'
             )
         effective_class = args.cleanup_class or 'scraps'
-        if args.apply and effective_class in ('build-caches', 'all') and args.plan_in is None:
+        if args.apply and effective_class in ('build-caches', 'docker', 'all') and args.plan_in is None:
             parser.error(
                 f'--apply with --class {effective_class} requires --plan-in FILE '
                 '(generate and review a plan first with --plan --plan-out FILE)'

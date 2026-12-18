@@ -54,6 +54,7 @@ import functools
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import platform
@@ -145,7 +146,8 @@ HARD_PROTECTED_NAMES = frozenset({'rollout-backups', 'kache'})
 PLACEMENT_LINK_DIRS = ('', 'by-key')
 TARGET_CONTAINERS = ('targets', 'cargo-targets', 'cargo-target')
 MULTIHOST_ALLOWED_TOP_DIRS = frozenset({'builds', 'wip-run', 'targets', 'cargo-targets', 'cargo-target', 'tmp'})
-CLEANUP_CLASSES = ('scraps', 'build-caches', 'all')
+CLEANUP_CLASSES = ('scraps', 'build-caches', 'docker', 'all')
+DOCKER_GC_MIN_AGE_HOURS = 48.0
 BUILD_CACHE_DIR_NAMES = ('sccache', 'jit', 'cargo-home', 'cargo-home-x86_64', 'export-cache')
 CARGO_PACKAGE_CACHE_LOCKS = ('.package-cache', '.package-cache-mutate')
 CARGO_HOME_ARCH_DIRS = frozenset({'x86_64', 'aarch64', 'arm64'})
@@ -417,6 +419,8 @@ class ContainerInfo:
     wip_instance: str = ''
     is_serving: bool = False
     working_dir: str = ''
+    image_id: str = ''
+    image_ref: str = ''
 
 
 @dataclass
@@ -1985,6 +1989,8 @@ def _parse_container_inspect_item(item: dict) -> ContainerInfo:
     if wip_match:
         wip_instance = wip_match.group(2) or env_map.get('WIP_INSTANCE', '')
     is_serving = (not is_wip) and (SERVING_CONTAINER_RE.match(name) is not None)
+    image_id = str(item.get('Image') or '').strip()
+    image_ref = str(config.get('Image') or '').strip()
     return ContainerInfo(
         container_id=cid,
         name=name,
@@ -2005,6 +2011,8 @@ def _parse_container_inspect_item(item: dict) -> ContainerInfo:
         wip_instance=wip_instance,
         is_serving=is_serving,
         working_dir=working_dir,
+        image_id=image_id,
+        image_ref=image_ref,
     )
 
 
@@ -2215,8 +2223,8 @@ def _active_ref_reasons(
 
 _JOB_SCRIPT_EXTENSIONS = ('.sh', '.bash', '.py')
 _JOB_SCRIPT_MAX_BYTES = 1048576  # 1 MiB
-_JOB_SCRIPT_MAX_FILES = 32
-_JOB_SCRIPT_MAX_HOPS = 3
+_JOB_SCRIPT_MAX_FILES = 64
+_JOB_SCRIPT_MAX_HOPS = 6
 _WIP_TOKEN_NOISE = frozenset({
     'tmp', 'default', 'all', 'local', 'none', 'null', 'auto', 'off', 'on',
     'true', 'false', 'yes', 'no', 'head', 'base', 'main', 'dev',
@@ -2279,6 +2287,23 @@ _VAR_DIRNAME_RE = re.compile(
 _VAR_PARAM_DIRNAME_RE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)%\/\*+\}')
 _SHELL_VAR_NAME = r'(?:[A-Za-z_][A-Za-z0-9_]*|[1-9])'
 _POSITIONAL_KEYS = tuple(str(i) for i in range(1, 10))
+_POSITIONAL_LIT_KEYS = frozenset('@lit:' + k for k in _POSITIONAL_KEYS)
+_GIT_NOEXEC_SUBCOMMANDS = frozenset({
+    'show', 'diff', 'log', 'status', 'ls-files', 'ls-tree', 'rev-parse', 'archive',
+    'cat-file', 'checkout', 'add', 'commit', 'blame', 'grep', 'diff-tree', 'merge-base',
+    'format-patch', 'apply', 'restore', 'reset', 'rm', 'mv', 'stash', 'branch', 'tag',
+    'fetch', 'pull', 'push', 'clone', 'describe', 'shortlog', 'rev-list', 'check-ignore',
+    'worktree',
+})
+_GIT_REV_PATH_RE = re.compile(
+    r'^(?:[0-9a-fA-F]{7,40}|(?:HEAD|FETCH_HEAD|ORIG_HEAD|MERGE_HEAD)(?:[~^][0-9]*)*):[^/\s]'
+)
+_DOCKER_VOL_SPEC_RE = re.compile(
+    r'(?:^|\s)(?:-v|--volume)(?:\s+|=)["\']?((?:\$\{[^}]*\}|[^\s"\':])+):(/[^:\s"\']+)(?::[^\s"\']*)?["\']?'
+)
+_DOCKER_MOUNT_DST_RE = re.compile(
+    r'(?:^|\s)--mount(?:\s+|=)["\']?([^\s"\']+)["\']?'
+)
 _SCRIPT_DIR_VAR_RE = re.compile(
     r'(?:^|[;\s])(?:(?:export|local|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=["\']?'
     r'((?:/|\$\{' + _SHELL_VAR_NAME + r'(?::-[^}"\'\s`$|;&<>()]*)?\}|\$' + _SHELL_VAR_NAME + r')'
@@ -2545,10 +2570,15 @@ def _is_allowed_script_path(
     return _path_within_roots(candidate, allowed_roots) or _is_agent_scratch_script(candidate, agent_brain_roots)
 
 
-def _is_container_internal_path(norm_path: Path) -> bool:
-    """True ONLY when norm_path matches a known container prefix and does NOT exist on the host."""
+def _is_container_internal_path(
+    norm_path: Path,
+    *,
+    extra_prefixes: tuple[str, ...] = (),
+) -> bool:
+    """True ONLY when norm_path matches a known or declared container mount prefix and does NOT exist on the host."""
     s = norm_path.as_posix()
-    if not any(s.startswith(prefix) for prefix in _CONTAINER_INTERNAL_PREFIXES):
+    prefixes = (*_CONTAINER_INTERNAL_PREFIXES, *extra_prefixes) if extra_prefixes else _CONTAINER_INTERNAL_PREFIXES
+    if not any(s.startswith(prefix) for prefix in prefixes):
         return False
     try:
         return not os.path.lexists(norm_path)
@@ -2893,6 +2923,7 @@ def _cd_sentinel(cd_dir: object) -> object | None:
 def _drop_positional_vars(dir_vars: dict[str, str]) -> None:
     for k in _POSITIONAL_KEYS:
         dir_vars.pop(k, None)
+        dir_vars.pop(_VAR_LIT_MARK + k, None)
 
 
 def _update_script_dir_vars_from_line(
@@ -3647,13 +3678,19 @@ _PY_QUOTED_SPAN_RE = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'')
 _CASE_PATTERN_PREFIX_RE = re.compile(r'^\s*\(?\s*[^\s()|;&]+(?:\s*\|\s*[^\s()|;&]+)*\s*\)')
 
 
-def _python_string_literals(text: str) -> list[str]:
-    """String-literal source spans of Python code, via the tokenizer (lexing only, never executed).
+def _python_string_literals_with_ctx(text: str) -> list[tuple[str, bool]]:
+    """String-literal source spans of Python code paired with ``is_concat_suffix`` (True when
+    immediately preceded by ``+``, e.g. ``t + '/scripts/build/verify.py'``).
+
     f-strings keep their ``{expr}`` text so a ``{root}/x.sh`` tail is not read as ``/x.sh``.
-    Source that does not tokenize falls back to quoted spans on non-comment lines."""
-    literals: list[str] = []
+    Source that does not tokenize falls back to quoted spans on non-comment lines.
+    """
+    literals: list[tuple[str, bool]] = []
     fstart = getattr(tokenize, 'FSTRING_START', None)
     fend = getattr(tokenize, 'FSTRING_END', None)
+    ignore_types = {
+        tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT,
+    }
     try:
         lines = text.splitlines(keepends=True)
         offsets = [0]
@@ -3661,26 +3698,40 @@ def _python_string_literals(text: str) -> list[str]:
             offsets.append(offsets[-1] + len(ln))
         f_depth = 0
         f_begin = 0
+        f_concat = False
+        prev_op = ''
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
             if fstart is not None and tok.type == fstart:
                 if f_depth == 0:
                     f_begin = offsets[tok.start[0] - 1] + tok.start[1]
+                    f_concat = (prev_op == '+')
                 f_depth += 1
             elif fend is not None and tok.type == fend:
                 f_depth -= 1
                 if f_depth == 0:
-                    literals.append(text[f_begin:offsets[tok.end[0] - 1] + tok.end[1]])
+                    literals.append((text[f_begin:offsets[tok.end[0] - 1] + tok.end[1]], f_concat))
+                    prev_op = ''
             elif tok.type == tokenize.STRING and f_depth == 0:
-                literals.append(tok.string)
+                literals.append((tok.string, prev_op == '+'))
+                prev_op = ''
+            elif f_depth == 0 and tok.type not in ignore_types:
+                prev_op = tok.string if tok.type == tokenize.OP else ''
         return literals
     except (tokenize.TokenError, SyntaxError, ValueError, IndexError):
         pass
-    out: list[str] = []
+    out: list[tuple[str, bool]] = []
     for line in text.splitlines():
         if line.lstrip().startswith('#'):
             continue
-        out.extend(m.group(0) for m in _PY_QUOTED_SPAN_RE.finditer(line))
+        for m in _PY_QUOTED_SPAN_RE.finditer(line):
+            before = line[:m.start()].rstrip()
+            out.append((m.group(0), before.endswith('+')))
     return out
+
+
+def _python_string_literals(text: str) -> list[str]:
+    """String-literal source spans of Python code, via the tokenizer (lexing only, never executed)."""
+    return [lit for lit, _is_concat in _python_string_literals_with_ctx(text)]
 
 
 def _shlex_or_split(text: str) -> list[str]:
@@ -3823,17 +3874,121 @@ def _shell_noexec_operands(argv: list[str]) -> set[int]:
 
 
 def _bind_positional_args(args: list[str], dir_vars: dict[str, str]) -> dict[str, str]:
-    """Bind ``$1..$9`` for a called script from its (shlex-split) caller arguments: only arguments
-    that resolve to absolute paths are bound; anything else stays unknown."""
+    """Bind ``$1..$9`` for a called script from its (shlex-split) caller arguments: absolute paths
+    (positions 1..9) and safe non-numeric folder/identifier literals (positions 1..2, e.g.
+    ``frozen-x2``) are bound; anything else stays unknown."""
     bound: dict[str, str] = {}
     for idx, raw in enumerate(_strip_shell_redirections(args)[:9]):
         tok = raw.strip()
         if '$@' in tok or '$*' in tok or '${@' in tok or '${*' in tok:
             break  # positions after a "$@" expansion are unknown
         val = _resolve_var_expr(tok, dir_vars)
-        if val is not None and val.startswith('/') and '$' not in val:
+        if val is None or '$' in val:
+            continue
+        if val.startswith('/'):
             bound[str(idx + 1)] = os.path.normpath(val)
+        elif (
+            idx < 2
+            and _LITERAL_VALUE_RE.fullmatch(val)
+            and not val.startswith('-')
+            and not val.isdigit()
+            and '..' not in val.split('/')
+        ):
+            bound[_VAR_LIT_MARK + str(idx + 1)] = val
     return bound
+
+
+def _is_git_noexec_subcommand(argv: list[str]) -> bool:
+    """True when ``argv`` invokes ``git <subcmd>`` for a read/data subcommand whose pathspec/revspec
+    operands (e.g. ``git show <sha>:a/_cute.py``, ``git diff -- ':!scripts/foo.sh'``) are never
+    executed as host wrapper scripts."""
+    if not argv or Path(argv[0]).name != 'git':
+        return False
+    i = 1
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok in ('-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'):
+            i += 2
+            continue
+        if tok == '-c':
+            if i + 1 < n and any(ext in argv[i + 1] for ext in _JOB_SCRIPT_EXTENSIONS):
+                return False
+            i += 2
+            continue
+        if tok.startswith('-c') and len(tok) > 2:
+            if any(ext in tok for ext in _JOB_SCRIPT_EXTENSIONS):
+                return False
+            i += 1
+            continue
+        if tok.startswith('-'):
+            i += 1
+            continue
+        return tok in _GIT_NOEXEC_SUBCOMMANDS
+    return False
+
+
+def _extract_docker_run_mount_dsts(
+    text: str,
+    dir_vars: dict[str, str],
+    allowed_roots: tuple[Path, ...],
+    *,
+    agent_brain_roots: tuple[Path, ...] = (),
+) -> tuple[set[str], dict[str, Path]]:
+    """Extract container-only mount destination prefixes from ``docker run``/``podman run``
+    invocations (e.g. ``-v "$CODE:/h:ro"`` -> ``/h/``) that do NOT exist on the host, plus
+    host source mappings when resolvable inside allowed roots."""
+    dsts: set[str] = set()
+    host_map: dict[str, Path] = {}
+    if not text or ('docker' not in text and 'podman' not in text):
+        return dsts, host_map
+    if not re.search(r'\b(?:docker|podman)\b(?:\s+[^\n;|&]+)?\s+run\b', text):
+        return dsts, host_map
+
+    def _record_pair(raw_src: str, raw_dst: str) -> None:
+        d_norm = posixpath.normpath(raw_dst.strip())
+        if not d_norm.startswith('/') or d_norm == '/' or '$' in d_norm or '`' in d_norm:
+            return
+        d_path = Path(d_norm)
+        try:
+            if os.path.lexists(d_path):
+                return
+        except OSError:
+            return
+        prefix = d_norm.rstrip('/') + '/'
+        dsts.add(prefix)
+        if raw_src:
+            s_val = _resolve_var_expr(raw_src.strip().strip('"\''), dir_vars)
+            if s_val and s_val.startswith('/') and '$' not in s_val:
+                lex_s = Path(os.path.normpath(s_val))
+                if _is_allowed_script_path(lex_s, allowed_roots, agent_brain_roots=agent_brain_roots):
+                    try:
+                        real_s = Path(os.path.realpath(lex_s))
+                    except OSError:
+                        real_s = None
+                    if real_s is not None and _is_allowed_script_path(
+                        real_s, allowed_roots, agent_brain_roots=agent_brain_roots,
+                    ):
+                        host_map[prefix] = real_s
+
+    for m in _DOCKER_VOL_SPEC_RE.finditer(text):
+        _record_pair(m.group(1), m.group(2))
+    for m in _DOCKER_MOUNT_DST_RE.finditer(text):
+        spec = m.group(1)
+        src_val = ''
+        dst_val = ''
+        for part in spec.split(','):
+            if '=' not in part:
+                continue
+            k, v = part.split('=', 1)
+            kl = k.strip().lower()
+            if kl in ('src', 'source'):
+                src_val = v
+            elif kl in ('dst', 'destination', 'target'):
+                dst_val = v
+        if dst_val:
+            _record_pair(src_val, dst_val)
+    return dsts, host_map
 
 
 def _is_container_subcommand(argv: list[str]) -> bool:
@@ -3996,6 +4151,7 @@ def _extract_wip_tokens_and_paths_from_job(
     max_bytes: int = _JOB_SCRIPT_MAX_BYTES,
     max_files: int = _JOB_SCRIPT_MAX_FILES,
     max_hops: int = _JOB_SCRIPT_MAX_HOPS,
+    scan_meta: dict | None = None,
 ) -> tuple[list[str], list[str], list[dict]]:
     """Extract WIP tokens/paths from a job command AND bounded local wrapper scripts it invokes.
 
@@ -4005,8 +4161,11 @@ def _extract_wip_tokens_and_paths_from_job(
       inline string as a file path.
     - Expands ``$(dirname "$0")``, ``$(dirname "${BASH_SOURCE[0]}")``, ``$(cd "$(dirname ...)" && pwd)``,
       ``${BASH_SOURCE%/*}``, ``${0%/*}``, ``HOME``, ``PWD``, and chained bare/suffixed dir vars.
-    - Ignores container-internal paths inside ``docker run|exec`` / ``bwrap`` / ``cuteafd-dev.sh``
-      and known container mount prefixes (``/workspace/``, ``/wip/``, ``/work/``, ``/opt/``, ``/src/``, etc.).
+    - Ignores container-internal paths inside ``docker run|exec`` / ``bwrap`` / ``cuteafd-dev.sh``,
+      known container mount prefixes (``/workspace/``, ``/wip/``, ``/work/``, ``/opt/``, ``/src/``, etc.),
+      and container-only ``-v``/``--mount`` destinations declared in this job's ``docker run`` commands.
+    - Treats read/data ``git`` subcommands (``git show <rev>:<path>``, ``git diff -- ':!path'``) as
+      non-executing and resolves Python ``+`` concatenated suffixes and subdirectory literals safely.
     - Checks allowed roots lexically BEFORE calling ``realpath``/``lstat``/``is_file`` (never stat'ing
       FUSE mounts like ``/mnt/sparknest``), verifies roots again after ``realpath``, opens regular files
       with ``O_NOFOLLOW | O_NONBLOCK``, and skips ONLY resolved unmodified git-tracked repo drivers.
@@ -4016,6 +4175,9 @@ def _extract_wip_tokens_and_paths_from_job(
     seen_paths = set(paths)
     scan_failures: list[dict] = []
     seen_failures: set[tuple[str, str]] = set()
+    if scan_meta is not None:
+        scan_meta['scanned_texts'] = [command] if command else []
+        scan_meta['top_level_failure'] = False
     if not command:
         return tokens, paths, scan_failures
 
@@ -4029,7 +4191,9 @@ def _extract_wip_tokens_and_paths_from_job(
                 seen_paths.add(sp)
                 paths.append(sp)
 
-    def record_failure(script_str: str, reason: str, detail: str) -> None:
+    def record_failure(script_str: str, reason: str, detail: str, *, is_top_level: bool = False) -> None:
+        if is_top_level and scan_meta is not None:
+            scan_meta['top_level_failure'] = True
         key = (script_str, reason)
         if key not in seen_failures:
             seen_failures.add(key)
@@ -4075,8 +4239,23 @@ def _extract_wip_tokens_and_paths_from_job(
 
     real_allowed_tuple = tuple(real_roots_list)
     lex_allowed_tuple = tuple(lex_roots_list)
+    repo_roots_tuple = tuple(
+        r for r in real_allowed_tuple
+        if (r / 'scripts' / 'lib' / 'release-common.sh').is_file()
+    )
     agent_brain_roots = _agent_scratch_brain_roots() if allow_agent_scratch else ()
     tracked_cache = tracked_files_cache if tracked_files_cache is not None else {}
+    container_mount_dsts: set[str] = set()
+    container_mount_map: dict[str, Path] = {}
+
+    def _record_container_mounts(raw_text: str, vars_map: dict[str, str]) -> None:
+        dsts, hmap = _extract_docker_run_mount_dsts(
+            raw_text, vars_map, lex_allowed_tuple, agent_brain_roots=agent_brain_roots,
+        )
+        if dsts:
+            container_mount_dsts.update(dsts)
+        if hmap:
+            container_mount_map.update(hmap)
 
     base_env: dict[str, str] = {}
     home_val = (os.environ.get('HOME') or '').strip()
@@ -4150,6 +4329,8 @@ def _extract_wip_tokens_and_paths_from_job(
         missing_ok: bool = False,
         quiet: bool = False,
         positional: dict[str, str] | None = None,
+        extra_search_dirs: tuple[Path, ...] = (),
+        allow_repo_roots: bool = False,
     ) -> bool:
         """Queue a referenced local script for scanning (returns True when the token was handled).
 
@@ -4163,8 +4344,18 @@ def _extract_wip_tokens_and_paths_from_job(
             # file or a depth/file cap still fails closed.
             if quiet or (missing_ok and reason in ('missing', 'unresolved_relative')):
                 return
-            record_failure(script_str, reason, detail)
+            record_failure(
+                script_str, reason, detail,
+                is_top_level=(hop == 0 and from_command),
+            )
 
+        raw_unquoted = raw_tok.strip().strip('"\'`')
+        if (
+            not raw_unquoted
+            or raw_unquoted.startswith((':!', ':(exclude)', ':(top)', '!'))
+            or _GIT_REV_PATH_RE.match(raw_unquoted)
+        ):
+            return False
         tok = raw_tok.strip().strip('"\'`,;:')
         if not tok:
             return False
@@ -4228,10 +4419,23 @@ def _extract_wip_tokens_and_paths_from_job(
             # [N3] Lexical allowed-roots check BEFORE any realpath/lstat/is_file!
             lex_p = Path(os.path.normpath(str(p)))
             if not _is_allowed_script_path(lex_p, lex_allowed_tuple, agent_brain_roots=agent_brain_roots):
-                if _is_container_internal_path(lex_p):
+                lex_posix = lex_p.as_posix()
+                translated: Path | None = None
+                for dst_pref, host_src in container_mount_map.items():
+                    if lex_posix.startswith(dst_pref):
+                        rel_sub = lex_posix[len(dst_pref):]
+                        if rel_sub and '..' not in rel_sub.split('/'):
+                            translated = Path(os.path.normpath(str(host_src / rel_sub)))
+                        break
+                if translated is not None and _is_allowed_script_path(
+                    translated, lex_allowed_tuple, agent_brain_roots=agent_brain_roots,
+                ):
+                    lex_p = translated
+                elif _is_container_internal_path(lex_p, extra_prefixes=tuple(container_mount_dsts)):
                     return True
-                fail(str(lex_p), 'outside_allowed_roots', f'script outside allowed roots: {lex_p}')
-                return True
+                else:
+                    fail(str(lex_p), 'outside_allowed_roots', f'script outside allowed roots: {lex_p}')
+                    return True
             try:
                 real_p = Path(os.path.realpath(lex_p))
             except OSError as error:
@@ -4276,7 +4480,13 @@ def _extract_wip_tokens_and_paths_from_job(
                 )
                 return True
             search_dirs: list[Path] = []
-            for d in (cd_dir if isinstance(cd_dir, Path) else None, base_dir, wd_path):
+            for d in (
+                cd_dir if isinstance(cd_dir, Path) else None,
+                base_dir,
+                wd_path,
+                *extra_search_dirs,
+                *(repo_roots_tuple if allow_repo_roots else ()),
+            ):
                 if d is not None and d not in search_dirs:
                     search_dirs.append(d)
             if not search_dirs:
@@ -4358,7 +4568,12 @@ def _extract_wip_tokens_and_paths_from_job(
         child_inherit = dict(base_env)
         if dir_vars:
             for k, v in dir_vars.items():
-                if k != 'PWD' and k not in _POSITIONAL_KEYS and not k.startswith(_FUNC_EXEC_MARK):
+                if (
+                    k != 'PWD'
+                    and k not in _POSITIONAL_KEYS
+                    and k not in _POSITIONAL_LIT_KEYS
+                    and not k.startswith(_FUNC_EXEC_MARK)
+                ):
                     child_inherit[k] = v
         if positional:
             child_inherit.update(positional)
@@ -4383,12 +4598,18 @@ def _extract_wip_tokens_and_paths_from_job(
         cmd_vars = _merge_cmd_vars(cur_vars, extra_vars)
         if not stripped:
             return
+        _record_container_mounts(raw_subcmd, cmd_vars)
         if _SHELL_VAR_REF_TOKEN_RE.match(stripped[0]):
             # `"$PY" ...` / `$SHELL_BIN ...`: classify by the interpreter the variable holds.
             interp = _interp_exe_name(stripped[0], cmd_vars)
             if _PYTHON_INTERP_RE.fullmatch(interp) or _SHELL_INTERP_RE.fullmatch(interp) or _PYTEST_EXE_RE.fullmatch(interp):
                 stripped = [interp, *stripped[1:]]
         exe_base = Path(stripped[0]).name
+
+        # Read/data git subcommands (`git show <sha>:a/_cute.py`, `git diff -- ':!scripts/foo.sh'`)
+        # never execute their pathspec/revspec operands as host scripts.
+        if _is_git_noexec_subcommand(stripped):
+            return
 
         # PeerSwarm wrapper (e.g. `peerswarm resource exec --preflight ... -- bash ...`):
         # scan pre-`--` flags AND recursively process post-`--` inner command!
@@ -4463,6 +4684,14 @@ def _extract_wip_tokens_and_paths_from_job(
                     if '$' in c_tok or not c_tok.startswith('/') or not c_tok.endswith(_JOB_SCRIPT_EXTENSIONS):
                         continue
                     lex_c = Path(os.path.normpath(c_tok))
+                    if not _is_allowed_script_path(lex_c, lex_allowed_tuple, agent_brain_roots=agent_brain_roots):
+                        lex_c_posix = lex_c.as_posix()
+                        for dst_pref, host_src in container_mount_map.items():
+                            if lex_c_posix.startswith(dst_pref):
+                                rel_sub = lex_c_posix[len(dst_pref):]
+                                if rel_sub and '..' not in rel_sub.split('/'):
+                                    lex_c = Path(os.path.normpath(str(host_src / rel_sub)))
+                                break
                     if _is_allowed_script_path(lex_c, lex_allowed_tuple, agent_brain_roots=agent_brain_roots):
                         queue_script(
                             str(lex_c),
@@ -4592,6 +4821,15 @@ def _extract_wip_tokens_and_paths_from_job(
                 handled_argv_tokens.append(tok)
                 continue
             prose_refs.discard(tok.strip().strip('"\'`,;:'))
+            tok_clean = tok.strip().strip('"\'`,;:')
+            bind_pos = (
+                tok_idx == script_pos
+                or (
+                    tok_clean.endswith(('.sh', '.bash'))
+                    and not tok_clean.startswith('-')
+                    and '=' not in tok_clean
+                )
+            )
             if queue_script(
                 tok,
                 base_dir=base_dir,
@@ -4603,7 +4841,7 @@ def _extract_wip_tokens_and_paths_from_job(
                 inline_depth=inline_depth,
                 positional=(
                     _bind_positional_args(stripped[tok_idx + 1:], cmd_vars)
-                    if tok_idx == script_pos
+                    if bind_pos
                     else None
                 ),
             ):
@@ -4657,11 +4895,76 @@ def _extract_wip_tokens_and_paths_from_job(
         inline_depth: int,
     ) -> None:
         """Python source (a ``.py`` script, a ``python3 - <<EOF`` body or ``python3 -c``): follow
-        script refs inside string literals only, never code such as ``any(helper.py``. A ``.py`` ref
-        without a path separator (``'kernel.py'``, ``__file__.replace(...)``) is followed only when
-        it exists; every other ref fails closed as usual."""
-        for literal in _python_string_literals(text):
+        script refs inside string literals only, never code such as ``any(helper.py``.
+
+        - Discovers existing relative subdirectories named in string literals (e.g.
+          ``bench = base / 'scripts/bench/qwen732'``) so sibling script refs like ``bench / 'pair.sh'``
+          resolve and get scanned instead of failing as missing.
+        - Handles ``+`` concatenated path suffixes (e.g. ``t + '/scripts/build/verify-sparkinfer-source.py'``)
+          as relative suffixes rather than root-level absolute paths when absent at ``/``.
+        - A ``.py`` ref without a path separator (``'kernel.py'``) is followed only when it exists;
+          every other ref fails closed as usual.
+        """
+        lits_with_ctx = _python_string_literals_with_ctx(text)
+        py_extra_dirs: list[Path] = []
+        anchor_dirs = [d for d in (cd_dir if isinstance(cd_dir, Path) else None, base_dir, wd_path) if d is not None]
+        for literal, _is_concat in lits_with_ctx:
+            inner = literal
+            while inner and inner[0] in 'rRbBuUfF':
+                inner = inner[1:]
+            if len(inner) >= 6 and inner[:3] in ('"""', "'''") and inner[-3:] == inner[:3]:
+                inner = inner[3:-3]
+            elif len(inner) >= 2 and inner[0] in ('"', "'") and inner[-1] == inner[0]:
+                inner = inner[1:-1]
+            inner = inner.strip()
+            if (
+                not inner
+                or inner.startswith(('/', '-', '.'))
+                or any(ch.isspace() for ch in inner)
+                or not all(ch.isalnum() or ch in '/._-' for ch in inner)
+                or '..' in inner.split('/')
+                or inner.endswith(_JOB_SCRIPT_EXTENSIONS)
+            ):
+                continue
+            for anchor in anchor_dirs:
+                cand_lex = Path(os.path.normpath(str(anchor / inner)))
+                if not _is_allowed_script_path(cand_lex, lex_allowed_tuple, agent_brain_roots=agent_brain_roots):
+                    continue
+                try:
+                    cand_real = Path(os.path.realpath(cand_lex))
+                except OSError:
+                    continue
+                if (
+                    _is_allowed_script_path(cand_real, real_allowed_tuple, agent_brain_roots=agent_brain_roots)
+                    and cand_real.is_dir()
+                    and cand_real not in py_extra_dirs
+                ):
+                    py_extra_dirs.append(cand_real)
+        py_extra_tuple = tuple(py_extra_dirs)
+        for literal, is_concat_suffix in lits_with_ctx:
             for ref_tok in _SCRIPT_REF_TOKEN_RE.findall(literal):
+                if is_concat_suffix and ref_tok.startswith('/'):
+                    lex_abs = Path(os.path.normpath(ref_tok))
+                    abs_exists = False
+                    try:
+                        abs_exists = os.path.lexists(lex_abs)
+                    except OSError:
+                        abs_exists = False
+                    if not abs_exists:
+                        queue_script(
+                            ref_tok.lstrip('/'),
+                            base_dir=base_dir,
+                            cd_dir=cd_dir,
+                            hop=child_hop,
+                            from_command=False,
+                            dir_vars=dir_vars,
+                            ephemeral_vars=ephemeral_vars,
+                            inline_depth=inline_depth,
+                            missing_ok=True,
+                            extra_search_dirs=py_extra_tuple,
+                            allow_repo_roots=True,
+                        )
+                        continue
                 queue_script(
                     ref_tok,
                     base_dir=base_dir,
@@ -4672,6 +4975,8 @@ def _extract_wip_tokens_and_paths_from_job(
                     ephemeral_vars=ephemeral_vars,
                     inline_depth=inline_depth,
                     missing_ok=ref_tok.endswith('.py') and '/' not in ref_tok,
+                    extra_search_dirs=py_extra_tuple,
+                    allow_repo_roots=True,
                 )
 
     def _process_shell_body(
@@ -4684,7 +4989,7 @@ def _extract_wip_tokens_and_paths_from_job(
         inline_depth: int = 0,
         initial_cd_dir: Path | object | None = None,
         shared_vars: dict[str, str] | None = None,
-    ) -> None:
+    ) -> Path | object | None:
         # `source`d text runs in the caller's shell: its assignments update the caller's vars.
         cur_vars = shared_vars if shared_vars is not None else dict(inherited_dir_vars)
         ephemeral_vars: set[str] = set()
@@ -4711,6 +5016,14 @@ def _extract_wip_tokens_and_paths_from_job(
                 cur_vars.pop('PWD', None)
             else:
                 cur_vars['PWD'] = state[1]
+
+        def _set_cd_dir(new_dir: Path | object | None) -> None:
+            nonlocal cur_cd_dir
+            cur_cd_dir = new_dir
+            if isinstance(new_dir, Path):
+                cur_vars['PWD'] = str(new_dir)
+            else:
+                cur_vars.pop('PWD', None)
 
         def _apply_cd(cd_argv: list[str]) -> None:
             nonlocal cur_cd_dir
@@ -4774,7 +5087,7 @@ def _extract_wip_tokens_and_paths_from_job(
             else:
                 in_function = False
             if in_function:
-                for k in _POSITIONAL_KEYS:
+                for k in (*_POSITIONAL_KEYS, *_POSITIONAL_LIT_KEYS):
                     if k in cur_vars:
                         hidden_positional[k] = cur_vars.pop(k)
                 func_lines.append(logical_line)
@@ -4845,6 +5158,7 @@ def _extract_wip_tokens_and_paths_from_job(
                     restore_state=_restore_state,
                     dir_stack=dir_stack,
                     get_cd_dir=lambda: cur_cd_dir,
+                    set_cd_dir=_set_cd_dir,
                 )
                 for _ in range(net_closes):
                     if paren_stack:
@@ -4865,6 +5179,7 @@ def _extract_wip_tokens_and_paths_from_job(
             if hidden_positional and func_depth == 0 and not func_pending:
                 cur_vars.update(hidden_positional)
                 hidden_positional = {}
+        return cur_cd_dir
 
     # Clean tracked library -> (names it may assign or None for any, whether it may change the cwd).
     tracked_lib_effects: dict[Path, tuple[frozenset[str] | None, bool]] = {}
@@ -4901,6 +5216,7 @@ def _extract_wip_tokens_and_paths_from_job(
         child_hop: int,
         inline_depth: int,
         apply_cd,
+        set_cd_dir,
     ) -> None:
         """``source FILE`` / ``. FILE``: scan FILE (any extension, e.g. ``kit.env``) for slot refs and
         walk it in the caller's shell so its assignments are known.
@@ -4927,15 +5243,28 @@ def _extract_wip_tokens_and_paths_from_job(
                 # Runs inside a container: the file is not on this host's disk.
                 _invalidate_shell_bindings(cur_vars, None)
                 return
-            anchor = cd_dir if isinstance(cd_dir, Path) else (
-                None if cd_dir is _UNKNOWN_CD_DIR else (base_dir or wd_path)
-            )
-            if anchor is None:
+            if cd_dir is _UNKNOWN_CD_DIR:
                 _cannot_inspect(
                     path_val, 'unresolved_relative', f'cannot resolve sourced file after unresolved cd: {path_val}',
                 )
                 return
-            lex = Path(os.path.normpath(str(anchor / path_val)))
+            if isinstance(cd_dir, Path):
+                anchors = [cd_dir]
+            else:
+                # Bash resolves relative `source` against $PWD (job workdir) before falling back to script dir.
+                anchors = list(dict.fromkeys(d for d in (wd_path, base_dir) if d is not None))
+            if not anchors:
+                _cannot_inspect(
+                    path_val, 'unresolved_relative', f'cannot resolve sourced file without anchor dir: {path_val}',
+                )
+                return
+            lex = Path(os.path.normpath(str(anchors[0] / path_val)))
+            for anc in anchors:
+                cand_lex = Path(os.path.normpath(str(anc / path_val)))
+                if _is_allowed_script_path(cand_lex, lex_allowed_tuple, agent_brain_roots=agent_brain_roots):
+                    if cand_lex.exists():
+                        lex = cand_lex
+                        break
         if not _is_allowed_script_path(lex, lex_allowed_tuple, agent_brain_roots=agent_brain_roots):
             if _is_container_internal_path(lex):
                 _invalidate_shell_bindings(cur_vars, None)
@@ -4981,7 +5310,9 @@ def _extract_wip_tokens_and_paths_from_job(
             return
         s_toks, s_paths = _extract_wip_refs_from_text(text)
         merge_refs(s_toks, s_paths)
-        _process_shell_body(
+        if scan_meta is not None:
+            scan_meta['scanned_texts'].append(text)
+        final_cd_dir = _process_shell_body(
             text,
             base_dir=real.parent,
             child_hop=child_hop,
@@ -4994,7 +5325,10 @@ def _extract_wip_tokens_and_paths_from_job(
             shared_vars=cur_vars,
         )
         if _SHELL_CD_WORD_RE.search(text):
-            apply_cd(['cd', '-'])  # the sourced file may change the caller's cwd: unknown
+            if isinstance(final_cd_dir, Path) or final_cd_dir is _CONTAINER_CD_DIR:
+                set_cd_dir(final_cd_dir)
+            else:
+                apply_cd(['cd', '-'])  # sourced file changed cwd to an unknown target: fail closed
 
     def _process_shell_subcommand(
         sub_stripped: str,
@@ -5014,6 +5348,7 @@ def _extract_wip_tokens_and_paths_from_job(
         restore_state,
         dir_stack: list,
         get_cd_dir,
+        set_cd_dir,
     ) -> None:
         parse_target = _strip_group_parens(sub_stripped)
         if not parse_target:
@@ -5048,7 +5383,9 @@ def _extract_wip_tokens_and_paths_from_job(
                 child_hop=child_hop,
                 inline_depth=inline_depth,
                 apply_cd=apply_cd,
+                set_cd_dir=set_cd_dir,
             )
+            cur_cd_dir = get_cd_dir()
         _process_subcommand_tokens(
             sub_argv,
             parse_target,
@@ -5095,7 +5432,10 @@ def _extract_wip_tokens_and_paths_from_job(
                     hd_body,
                     base_dir=body_base,
                     child_hop=child_hop,
-                    inherited_dir_vars={k: v for k, v in hd_vars.items() if k not in _POSITIONAL_KEYS},
+                    inherited_dir_vars={
+                        k: v for k, v in hd_vars.items()
+                        if k not in _POSITIONAL_KEYS and k not in _POSITIONAL_LIT_KEYS
+                    },
                     is_command=False,
                     inline_depth=inline_depth + 1,
                     initial_cd_dir=_cd_sentinel(cur_cd_dir),
@@ -5151,9 +5491,11 @@ def _extract_wip_tokens_and_paths_from_job(
         if r_ino is not None:
             seen_inodes.add((r_ino, ctx))
         if r_status != 'ok':
-            record_failure(str(script_path), r_status, r_detail)
+            record_failure(str(script_path), r_status, r_detail, is_top_level=(hop == 0))
         if not text:
             continue
+        if scan_meta is not None:
+            scan_meta['scanned_texts'].append(text)
         s_toks, s_paths = _extract_wip_refs_from_text(text)
         merge_refs(s_toks, s_paths)
         if script_path.suffix == '.py':
@@ -5176,6 +5518,43 @@ def _extract_wip_tokens_and_paths_from_job(
                 inline_depth=0,
                 initial_cd_dir=start_cwd,
             )
+
+        # Reconcile any earlier outside_allowed_roots failures that turn out to be declared
+        # container-only mount destinations from a docker run script scanned later in the BFS.
+        if idx == len(candidate_scripts) and container_mount_dsts and scan_failures:
+            kept_failures: list[dict] = []
+            for sf in scan_failures:
+                if sf.get('reason') == 'outside_allowed_roots':
+                    s_path = Path(os.path.normpath(str(sf.get('script') or '')))
+                    s_posix = s_path.as_posix()
+                    mapped_host: Path | None = None
+                    for dst_pref, host_src in container_mount_map.items():
+                        if s_posix.startswith(dst_pref):
+                            rel_sub = s_posix[len(dst_pref):]
+                            if rel_sub and '..' not in rel_sub.split('/'):
+                                mapped_host = Path(os.path.normpath(str(host_src / rel_sub)))
+                            break
+                    if mapped_host is not None and _is_allowed_script_path(
+                        mapped_host, lex_allowed_tuple, agent_brain_roots=agent_brain_roots,
+                    ):
+                        seen_failures.discard((sf['script'], sf['reason']))
+                        queue_script(
+                            str(mapped_host),
+                            base_dir=mapped_host.parent,
+                            cd_dir=None,
+                            hop=min(hop + 1, max_hops),
+                            from_command=False,
+                            dir_vars=base_env,
+                            ephemeral_vars=set(),
+                            inline_depth=0,
+                            missing_ok=True,
+                        )
+                        continue
+                    if _is_container_internal_path(s_path, extra_prefixes=tuple(container_mount_dsts)):
+                        seen_failures.discard((sf['script'], sf['reason']))
+                        continue
+                kept_failures.append(sf)
+            scan_failures[:] = kept_failures
 
     return tokens, paths, scan_failures
 
@@ -9413,13 +9792,15 @@ def _live_docker_protection_snapshot(
     *,
     docker_bin: str = 'docker',
     require_docker: bool = True,
-) -> tuple[list[tuple[Path, str, bool]] | None, list[dict], str]:
-    """Single live Docker snapshot returning (filtered_protecting_mounts, container_cmd_env_refs, error)."""
+    return_wip_instances: bool = False,
+):
+    """Single live Docker snapshot returning (filtered_protecting_mounts, container_cmd_env_refs, error)
+    (or a 4-tuple adding surviving_wip_instances when ``return_wip_instances=True``)."""
     _, containers, err = _inspect_containers(
         docker_bin=docker_bin, require_docker=require_docker,
     )
     if containers is None:
-        return None, [], err
+        return (None, [], err, {}) if return_wip_instances else (None, [], err)
     raw_mounts = [
         (src, c.name, _container_is_active(c))
         for c in containers
@@ -9427,6 +9808,12 @@ def _live_docker_protection_snapshot(
     ]
     filtered = _filter_mounts_for_cache_root(raw_mounts, cache_root)
     refs = _extract_container_broad_mount_refs(containers, cache_root)
+    if return_wip_instances:
+        wip_insts: dict[str, list[str]] = {}
+        for c in containers:
+            if c.is_wip and c.wip_instance:
+                wip_insts.setdefault(c.wip_instance, []).append(c.name)
+        return filtered, refs, '', wip_insts
     return filtered, refs, ''
 
 
@@ -9448,6 +9835,56 @@ def _mount_protection_reason(
             if related(target, src):
                 return f'mounted_by_container:{cname} ({src})'
     return ''
+
+
+def _surviving_wip_instance_reason(
+    kind: str,
+    wip_instance: str,
+    surviving_wip_instances: dict[str, list[str]] | None,
+) -> str:
+    """Protect a WIP build root or wip-run layout whenever a surviving WIP container owns the same instance."""
+    if not wip_instance or kind not in ('wip_root', 'wip_run') or not surviving_wip_instances:
+        return ''
+    cnames = sorted(set(surviving_wip_instances.get(wip_instance) or ()))
+    if cnames:
+        return f'surviving_wip_container:{",".join(cnames)}'
+    return ''
+
+
+def _reclaimable_container_deps(
+    target: Path,
+    kind: str,
+    wip_instance: str,
+    reclaimable_instances: dict[str, list[tuple[str, str]]] | None,
+    reclaimable_mounts: dict[Path, list[tuple[str, str, bool]]] | None,
+    *,
+    store_only_parent: Path | None = None,
+    broad_roots: tuple[Path, ...] = (),
+) -> list[tuple[str, str]]:
+    """Return sorted unique ``(container_id, container_name)`` pairs whose removal unlocks ``target``."""
+    deps: dict[str, str] = {}
+    if wip_instance and kind in ('wip_root', 'wip_slot', 'wip_run') and reclaimable_instances:
+        for cid, cname in (reclaimable_instances.get(wip_instance) or ()):
+            deps.setdefault(cid, cname)
+    if reclaimable_mounts:
+        for src, entries in reclaimable_mounts.items():
+            is_broad = bool(broad_roots and _is_broad_mount(src, broad_roots))
+            eligible: list[tuple[str, str]] = []
+            for cid, cname, was_active in entries:
+                if is_broad and not was_active:
+                    continue
+                eligible.append((cid, cname))
+            if not eligible:
+                continue
+            matched = (
+                (src == store_only_parent or inside(src, target))
+                if store_only_parent is not None
+                else related(target, src)
+            )
+            if matched:
+                for cid, cname in eligible:
+                    deps.setdefault(cid, cname)
+    return sorted(deps.items(), key=lambda item: (item[1], item[0]))
 
 
 def _deferred_container_reason(
@@ -9501,6 +9938,9 @@ def _plan_host_filesystem(
     pins: list[PinEntry],
     surviving_mounts: list[tuple[Path, str]],
     reclaimable_wip_mounts: dict[Path, list[str]],
+    surviving_wip_instances: dict[str, list[str]] | None = None,
+    reclaimable_container_instances: dict[str, list[tuple[str, str]]] | None = None,
+    reclaimable_container_mounts: dict[Path, list[tuple[str, str, bool]]] | None = None,
     deferred_wip_instances: dict[str, list[str]] | None = None,
     deferred_wip_mounts: dict[Path, list[str]] | None = None,
     busy_paths: dict[Path, set[int]],
@@ -9698,6 +10138,14 @@ def _plan_host_filesystem(
                 )
                 if defer_r:
                     cand.reasons.append(defer_r)
+                dep_containers = _reclaimable_container_deps(
+                    entry, 'placement_staging', '',
+                    reclaimable_container_instances, reclaimable_container_mounts,
+                    store_only_parent=real_store, broad_roots=broad_roots,
+                )
+                if dep_containers:
+                    cand.meta['depends_on_container_ids'] = [cid for cid, _ in dep_containers]
+                    cand.meta['depends_on_containers'] = [cname for _, cname in dep_containers]
                 bpath = _find_busy_path(entry, busy_paths, ignore_pids=ignore_busy_pids)
                 if bpath is not None:
                     cand.reasons.append(f'in_use_by_process:{bpath}')
@@ -9719,6 +10167,8 @@ def _plan_host_filesystem(
                         cand.newest = os.lstat(entry).st_mtime
                     except OSError:
                         pass
+                if not cand.reasons and cand.meta.get('depends_on_container_ids'):
+                    cand.reason = 'idle_after_container_removal'
                 (kept if cand.reasons else reclaimable).append(cand)
 
             valid_pubs.sort(key=lambda item: item[1], reverse=True)
@@ -9775,6 +10225,14 @@ def _plan_host_filesystem(
                 )
                 if defer_r:
                     cand.reasons.append(defer_r)
+                dep_containers = _reclaimable_container_deps(
+                    entry, 'placement_publication', '',
+                    reclaimable_container_instances, reclaimable_container_mounts,
+                    store_only_parent=real_store, broad_roots=broad_roots,
+                )
+                if dep_containers:
+                    cand.meta['depends_on_container_ids'] = [cid for cid, _ in dep_containers]
+                    cand.meta['depends_on_containers'] = [cname for _, cname in dep_containers]
                 bpath = _find_busy_path(entry, busy_paths, ignore_pids=ignore_busy_pids)
                 if bpath is not None:
                     cand.reasons.append(f'in_use_by_process:{bpath}')
@@ -9787,6 +10245,8 @@ def _plan_host_filesystem(
                     tokens=tuple(t for t in (entry.name, commit or '') if t),
                     ignore_pids=ignore_busy_pids,
                 ))
+                if not cand.reasons and cand.meta.get('depends_on_container_ids'):
+                    cand.reason = 'idle_after_container_removal'
                 (kept if cand.reasons else reclaimable).append(cand)
 
     # 2. Evaluate generic filesystem candidates under cache_root.
@@ -9862,9 +10322,20 @@ def _plan_host_filesystem(
         )
         if defer_r:
             cand.reasons.append(defer_r)
+        surv_inst_r = _surviving_wip_instance_reason(kind, wip_instance, surviving_wip_instances)
+        if surv_inst_r:
+            cand.reasons.append(surv_inst_r)
         mnt_r = _mount_protection_reason(entry, filtered_mounts, broad_roots=broad_roots)
         if mnt_r:
             cand.reasons.append(mnt_r)
+        dep_containers = _reclaimable_container_deps(
+            entry, kind, wip_instance,
+            reclaimable_container_instances, reclaimable_container_mounts,
+            broad_roots=broad_roots,
+        )
+        if dep_containers:
+            cand.meta['depends_on_container_ids'] = [cid for cid, _ in dep_containers]
+            cand.meta['depends_on_containers'] = [cname for _, cname in dep_containers]
         bpath = _find_busy_path(entry, busy_paths, ignore_pids=ignore_busy_pids)
         if bpath is not None:
             cand.reasons.append(f'in_use_by_process:{bpath}')
@@ -9951,6 +10422,10 @@ def _plan_host_filesystem(
                     'slot': sup_info['succ_slot'],
                     'revision': sup_info.get('succ_rev'),
                 }
+            if cand.meta.get('depends_on_container_ids'):
+                cand.reason = f'{cand.reason} (idle_after_container_removal)'
+        elif cand.meta.get('depends_on_container_ids'):
+            cand.reason = 'idle_after_container_removal'
         return cand
 
     def _eval_superseded_slots_in(root_dir: Path, inst_key: str) -> None:
@@ -10597,6 +11072,708 @@ def _plan_host_build_caches(
     return reclaimable, kept, warnings, kache_status
 
 
+# ------------------------- Safe, Age-Gated Docker Image & Build-Cache GC -------------------------
+
+_SEMVER_TAG_RE = re.compile(r'^v(\d+)\.(\d+)\.(\d+)$')
+_PRERELEASE_TAG_RE = re.compile(
+    r'^(?:v\d+\.\d+\.\d+-(?:rc|beta|alpha|pending)[A-Za-z0-9._-]*|rc-[A-Za-z0-9._-]+)$'
+)
+_DEV_TC_TAG_RE = re.compile(r'^tc-([0-9a-f]{8,64})(?:-(?:amd64|arm64))?$')
+_DEV_PREV_TAG_RE = re.compile(r'^prev-[0-9a-f]{8,64}$')
+_CUTEAFD_RELEASE_REPOS = frozenset({
+    'ghcr.io/tpurtell/cuteafd-coordinator',
+    'ghcr.io/tpurtell/cuteafd-spark-expert',
+    'cuteafd-coordinator',
+    'cuteafd-spark-expert',
+})
+_CUTEAFD_DEV_REPOS = frozenset({
+    'cuteafd-dev-local',
+    'cuteafd-coordinator-dev',
+    'cuteafd-spark-expert-dev',
+    'ghcr.io/tpurtell/cuteafd-dev',
+})
+_CUTEAFD_ERGO_REPO_RE = re.compile(r'^(?:[^/]+/[^/]+/)?cuteafd-ergo[A-Za-z0-9._-]*$')
+_CUTEAFD_ANY_REPO_RE = re.compile(r'^(?:ghcr\.io/tpurtell/)?cuteafd(?:-[A-Za-z0-9._-]+)?$')
+_PROTECTED_IMAGE_REPO_RE = re.compile(
+    r'(?:^|/)nvcr\.io/nvidia/pytorch$|^nvcr\.io/nvidia/pytorch$|(?:^|/)agent-sudo(?:-[A-Za-z0-9._-]*)?$'
+)
+_DOCKER_SIZE_RE = re.compile(r'^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*$')
+_DOCKER_DF_TS_RE = re.compile(
+    r'^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+([+-]\d{4})\b'
+)
+_DOCKER_RECLAIMED_LINE_RE = re.compile(r'Total reclaimed space:\s*([0-9]+(?:\.[0-9]+)?\s*[A-Za-z]+)', re.IGNORECASE)
+
+
+def _parse_docker_size_bytes(raw) -> int:
+    """Parse a Docker human size string (e.g. '13.59GB', '29.7MB', '32B', '1.2GiB') to bytes."""
+    if isinstance(raw, (int, float)):
+        return max(0, int(raw))
+    if not isinstance(raw, str):
+        return 0
+    text = raw.strip().split('(', 1)[0].strip()
+    if not text or text.startswith('-'):
+        return 0
+    m = _DOCKER_SIZE_RE.match(text)
+    if m is None:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2)
+    multipliers = {
+        'B': 1,
+        'kB': 1000, 'KB': 1000, 'KiB': 1024,
+        'MB': 1000 ** 2, 'MiB': 1024 ** 2,
+        'GB': 1000 ** 3, 'GiB': 1024 ** 3,
+        'TB': 1000 ** 4, 'TiB': 1024 ** 4,
+        'PB': 1000 ** 5, 'PiB': 1024 ** 5,
+    }
+    mult = multipliers.get(unit)
+    if mult is None:
+        return 0
+    return max(0, int(val * mult))
+
+
+def _parse_docker_df_ts(raw: str | None) -> float:
+    """Parse either ISO-8601 or Go ``time.Time`` strings from ``docker system df -v``."""
+    if not raw or not isinstance(raw, str):
+        return 0.0
+    ts = _parse_docker_ts(raw)
+    if ts > 0:
+        return ts
+    m = _DOCKER_DF_TS_RE.match(raw.strip())
+    if m is None:
+        return 0.0
+    date_s, time_s, off_s = m.group(1), m.group(2), m.group(3)
+    iso = f'{date_s}T{time_s}{off_s[:3]}:{off_s[3:]}'
+    return _parse_docker_ts(iso)
+
+
+def _parse_semver_tag(tag: str) -> tuple[int, int, int] | None:
+    m = _SEMVER_TAG_RE.fullmatch(tag.strip())
+    if m is None:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _split_image_repo_tag(raw_tag: str) -> tuple[str, str]:
+    """Split ``repo[:port/name]:tag`` into ``(repo, tag)``."""
+    s = raw_tag.strip()
+    if ':' not in s:
+        return s, ''
+    last_colon = s.rfind(':')
+    last_slash = s.rfind('/')
+    if last_colon > last_slash:
+        return s[:last_colon], s[last_colon + 1:]
+    return s, ''
+
+
+def _normalize_image_id(raw: str) -> str:
+    s = (raw or '').strip().lower()
+    if s.startswith('sha256:'):
+        return s
+    if HEX64_RE.fullmatch(s):
+        return f'sha256:{s}'
+    return s
+
+
+def _inspect_docker_images(
+    docker_bin: str = 'docker',
+    *,
+    require_docker: bool = True,
+) -> tuple[list[dict] | None, str]:
+    """List top-level & dangling Docker images and inspect them in one batch (retries on vanished IDs)."""
+    if not docker_available(docker_bin):
+        if require_docker:
+            return None, f'docker CLI not found ({docker_bin!r}); expected-docker host failing closed'
+        return [], ''
+    last_err = ''
+    for attempt in range(DOCKER_SNAPSHOT_ATTEMPTS):
+        try:
+            listed = subprocess.run(
+                [docker_bin, 'images', '-q', '--no-trunc'],
+                capture_output=True, text=True, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, f'docker images failed: {exc}'
+        if listed.returncode != 0:
+            return None, f'docker images exited {listed.returncode}: {listed.stderr.strip()}'
+        ids = list(dict.fromkeys(ln.strip() for ln in listed.stdout.splitlines() if ln.strip()))
+        if not ids:
+            return [], ''
+        try:
+            insp = subprocess.run(
+                [docker_bin, 'image', 'inspect', *ids],
+                capture_output=True, text=True, timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, f'docker image inspect failed: {exc}'
+        if insp.returncode == 0:
+            try:
+                parsed = json.loads(insp.stdout)
+            except ValueError as err:
+                return None, f'docker image inspect returned invalid JSON: {err}'
+            if not isinstance(parsed, list) or not all(isinstance(x, dict) for x in parsed):
+                return None, 'docker image inspect did not return a JSON array of objects'
+            return parsed, ''
+        last_err = f'docker image inspect exited {insp.returncode}: {insp.stderr.strip()}'
+        if attempt + 1 < DOCKER_SNAPSHOT_ATTEMPTS and _only_vanished_containers(insp.stderr, ids):
+            continue
+        return None, last_err
+    return None, last_err
+
+
+def _inspect_single_docker_image(
+    image_id: str,
+    *,
+    docker_bin: str = 'docker',
+) -> tuple[dict | None, str]:
+    """Targeted single-image inspect; returns (img_dict, '') or (None, 'gone') or (None, error)."""
+    try:
+        res = subprocess.run(
+            [docker_bin, 'image', 'inspect', image_id],
+            capture_output=True, text=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f'docker image inspect {image_id[:19]} failed: {exc}'
+    if res.returncode != 0:
+        err = res.stderr.strip()
+        if 'no such image' in err.lower() or 'no such object' in err.lower():
+            return None, 'gone'
+        return None, f'docker image inspect {image_id[:19]} exited {res.returncode}: {err}'
+    try:
+        parsed = json.loads(res.stdout)
+    except ValueError as err:
+        return None, f'docker image inspect returned invalid JSON: {err}'
+    if not isinstance(parsed, list) or not parsed or not isinstance(parsed[0], dict):
+        return None, 'gone'
+    return parsed[0], ''
+
+
+def _inspect_docker_df(
+    docker_bin: str = 'docker',
+) -> tuple[dict[str, int], dict | None]:
+    """Best-effort read-only ``docker system df`` inspection for unique image sizes & build cache."""
+    unique_by_id: dict[str, int] = {}
+    bc_info: dict | None = None
+    if not docker_available(docker_bin):
+        return unique_by_id, bc_info
+    try:
+        res = subprocess.run(
+            [docker_bin, 'system', 'df', '-v', '--format', 'json'],
+            capture_output=True, text=True, timeout=45,
+        )
+    except (OSError, subprocess.SubprocessError):
+        res = None
+    if res is not None and res.returncode == 0 and res.stdout.strip():
+        try:
+            data = json.loads(res.stdout)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            for img in (data.get('Images') or []):
+                if not isinstance(img, dict):
+                    continue
+                iid = _normalize_image_id(str(img.get('ID') or ''))
+                if not iid:
+                    continue
+                uniq = _parse_docker_size_bytes(img.get('UniqueSize'))
+                if uniq > 0 and iid not in unique_by_id:
+                    unique_by_id[iid] = uniq
+            if isinstance(data.get('BuildCache'), list):
+                bc_info = {'mode': 'verbose', 'records': data['BuildCache']}
+                return unique_by_id, bc_info
+    # Fallback summary via `docker system df --format '{{json .}}'`
+    try:
+        res2 = subprocess.run(
+            [docker_bin, 'system', 'df', '--format', '{{json .}}'],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return unique_by_id, bc_info
+    if res2.returncode == 0:
+        for line in res2.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and str(obj.get('Type') or '').strip().lower() == 'build cache':
+                bc_info = {
+                    'mode': 'summary',
+                    'total_count': int(str(obj.get('TotalCount') or '0').strip() or '0'),
+                    'active': int(str(obj.get('Active') or '0').strip() or '0'),
+                    'size_bytes': _parse_docker_size_bytes(obj.get('Size')),
+                    'reclaimable_bytes': _parse_docker_size_bytes(obj.get('Reclaimable')),
+                }
+                break
+    return unique_by_id, bc_info
+
+
+def _active_docker_build_pids(proc_root: Path = Path('/proc')) -> list[str]:
+    """Detect any live host process running ``docker build`` / ``docker buildx`` / CuteAFD image builds."""
+    hits: list[str] = []
+    if not proc_root.is_dir():
+        return hits
+    my_pid = os.getpid()
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return hits
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == my_pid:
+            continue
+        try:
+            raw = (proc_root / name / 'cmdline').read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        parts = [p.decode('utf-8', errors='replace') for p in raw.split(b'\0') if p]
+        if not parts:
+            continue
+        joined = ' '.join(parts)
+        exe0 = Path(parts[0]).name
+        is_docker_build = False
+        if exe0 in ('docker', 'podman', 'docker-buildx', 'buildkitd'):
+            for tok in parts[1:]:
+                if tok in ('build', 'buildx'):
+                    is_docker_build = True
+                    break
+                if not tok.startswith('-'):
+                    break
+            if exe0 in ('docker-buildx',):
+                is_docker_build = True
+        elif any(h in joined for h in ('build-dev-images.sh', 'build-release-artifacts.sh', 'docker/Dockerfile')):
+            is_docker_build = True
+        if is_docker_build:
+            hits.append(f'{pid}:{exe0}')
+    return hits
+
+
+def _image_matches_active_refs(
+    img_id: str,
+    repo_tags: list[str],
+    repo_digests: list[str],
+    active_refs: list[dict],
+) -> list[str]:
+    """Return protection reasons when an active job, lease, driver, or systemd unit names this image."""
+    reasons: list[str] = []
+    norm_id = _normalize_image_id(img_id)
+    hex_id = norm_id[len('sha256:'):] if norm_id.startswith('sha256:') else norm_id
+    needles: list[str] = []
+    if norm_id:
+        needles.append(norm_id)
+    if len(hex_id) >= 12:
+        needles.append(f'sha256:{hex_id[:12]}')
+        if len(hex_id) == 64:
+            needles.append(hex_id)
+    for t in repo_tags:
+        if t and t != '<none>:<none>':
+            needles.append(t)
+    for d in repo_digests:
+        if d:
+            needles.append(d)
+    if not needles:
+        return reasons
+    seen_labels: set[str] = set()
+    for ref in active_refs:
+        if not isinstance(ref, dict):
+            continue
+        label = str(ref.get('label') or 'active_ref')
+        if label in seen_labels:
+            continue
+        haystacks: list[str] = []
+        txt = ref.get('text')
+        if isinstance(txt, str) and txt:
+            haystacks.append(txt)
+        for tok in (ref.get('tokens') or ()):
+            if isinstance(tok, str) and tok:
+                haystacks.append(tok)
+        if not haystacks:
+            continue
+        matched = False
+        for hay in haystacks:
+            for needle in needles:
+                if needle in hay:
+                    matched = True
+                    break
+            if matched:
+                break
+        if matched:
+            seen_labels.add(label)
+            reasons.append(f'referenced_by_active_ref:{label}')
+    return reasons
+
+
+def _classify_docker_image_tags(
+    img_id: str,
+    repo_tags: list[str],
+    repo_digests: list[str],
+    *,
+    current_dev_toolchain: str,
+    current_base_digests: set[str],
+    current_release_tag: str,
+    newest_release_by_repo: dict[str, tuple[int, int, int]],
+) -> tuple[str | None, list[str]]:
+    """Classify a Docker image into ``(stale_reason_or_None, protect_reasons)``.
+
+    Fail-closed allowlist: an image is targetable ONLY when EVERY tag/digest is explicitly a
+    managed stale CuteAFD artifact or true dangling ``<none>:<none>`` image, with zero protected
+    base/release/latest/current-toolchain tags.
+    """
+    protect: list[str] = []
+    stale_reasons: list[str] = []
+    norm_id = _normalize_image_id(img_id)
+    if norm_id in current_base_digests:
+        protect.append('protected_base_image_digest')
+
+    for rd in repo_digests:
+        if '@' in rd:
+            d_repo, d_dig = rd.split('@', 1)
+            if _normalize_image_id(d_dig) in current_base_digests:
+                protect.append('protected_base_image_digest')
+            if _PROTECTED_IMAGE_REPO_RE.search(d_repo):
+                protect.append(f'protected_base_image:{d_repo}')
+
+    clean_tags = [t for t in repo_tags if t and t != '<none>:<none>']
+    if not clean_tags:
+        if protect:
+            return None, list(dict.fromkeys(protect))
+        if not repo_digests:
+            return 'dangling_unused_image', []
+        all_cuteafd = True
+        for rd in repo_digests:
+            d_repo = rd.split('@', 1)[0]
+            if not (_CUTEAFD_ANY_REPO_RE.fullmatch(d_repo) or _CUTEAFD_ERGO_REPO_RE.fullmatch(d_repo)):
+                all_cuteafd = False
+                break
+        if all_cuteafd:
+            return 'dangling_unused_image', []
+        return None, ['unmanaged_digest_pinned_image']
+
+    cur_rel_ver = _parse_semver_tag(current_release_tag) if current_release_tag else None
+    for full_tag in clean_tags:
+        repo, tag = _split_image_repo_tag(full_tag)
+        if tag == 'latest':
+            protect.append(f'protected_latest_tag:{full_tag}')
+            continue
+        if _PROTECTED_IMAGE_REPO_RE.search(repo):
+            protect.append(f'protected_base_image:{full_tag}')
+            continue
+        if repo in _CUTEAFD_RELEASE_REPOS:
+            if current_release_tag and tag == current_release_tag:
+                protect.append(f'protected_current_release_tag:{full_tag}')
+                continue
+            ver = _parse_semver_tag(tag)
+            if ver is not None:
+                newest_ver = newest_release_by_repo.get(repo)
+                top_ver = max(v for v in (cur_rel_ver, newest_ver) if v is not None) if (cur_rel_ver or newest_ver) else None
+                if top_ver is not None and ver < top_ver:
+                    stale_reasons.append('stale_old_release_image')
+                else:
+                    protect.append(f'protected_current_release_tag:{full_tag}')
+                continue
+            if _PRERELEASE_TAG_RE.fullmatch(tag):
+                stale_reasons.append('stale_rc_image')
+                continue
+            protect.append(f'unmanaged_image_tag:{full_tag}')
+            continue
+        if repo in _CUTEAFD_DEV_REPOS:
+            tc_m = _DEV_TC_TAG_RE.fullmatch(tag)
+            if tc_m is not None:
+                if not current_dev_toolchain:
+                    protect.append(f'current_dev_toolchain_unknown:{full_tag}')
+                elif tc_m.group(1) == current_dev_toolchain:
+                    protect.append(f'protected_current_dev_toolchain:{full_tag}')
+                else:
+                    stale_reasons.append('stale_dev_toolchain_image')
+                continue
+            if _DEV_PREV_TAG_RE.fullmatch(tag):
+                stale_reasons.append('stale_prev_dev_image')
+                continue
+            protect.append(f'protected_dev_image_tag:{full_tag}')
+            continue
+        if _CUTEAFD_ERGO_REPO_RE.fullmatch(repo):
+            stale_reasons.append('stale_ergo_image')
+            continue
+        protect.append(f'unmanaged_non_cuteafd_image:{full_tag}')
+
+    if protect:
+        return None, list(dict.fromkeys(protect))
+    if stale_reasons:
+        return stale_reasons[0], []
+    return None, ['unmanaged_non_cuteafd_image']
+
+
+def _plan_host_docker_gc(
+    *,
+    now: float,
+    older_hours: float,
+    containers: list[ContainerInfo],
+    surviving_containers: list[ContainerInfo],
+    reclaimable_container_infos: list[ContainerInfo],
+    images: list[dict],
+    unique_size_by_id: dict[str, int],
+    build_cache_df: dict | None,
+    active_refs: list[dict],
+    pins: list[PinEntry],
+    build_cache_block_reasons: list[str],
+    unknown_partial_procs: list[dict],
+    current_dev_toolchain: str = '',
+    current_base_digests: tuple[str, ...] | list[str] = (),
+    current_release_tag: str = '',
+    active_build_pids: list[str] | None = None,
+) -> tuple[list[dict], list[dict], list[str]]:
+    """Plan safe, age-gated (>=48h) unused Docker image and Docker build-cache GC."""
+    docker_older_hours = max(float(older_hours), DOCKER_GC_MIN_AGE_HOURS)
+    docker_cutoff = now - docker_older_hours * 3600.0
+    reclaimable: list[dict] = []
+    kept: list[dict] = []
+    warnings: list[str] = []
+
+    partial_reason = ''
+    if unknown_partial_procs:
+        sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_partial_procs[:4])
+        partial_reason = f'unreadable_user_procs_fail_closed:{sample}'
+
+    # Build container -> image maps for surviving vs reclaimable containers.
+    surv_by_img_id: dict[str, list[str]] = {}
+    surv_by_ref: dict[str, list[str]] = {}
+    for c in surviving_containers:
+        nid = _normalize_image_id(c.image_id)
+        if nid:
+            surv_by_img_id.setdefault(nid, []).append(c.name)
+        if c.image_ref:
+            surv_by_ref.setdefault(c.image_ref, []).append(c.name)
+            nref = _normalize_image_id(c.image_ref)
+            if nref:
+                surv_by_img_id.setdefault(nref, []).append(c.name)
+
+    recl_by_img_id: dict[str, list[tuple[str, str]]] = {}
+    recl_by_ref: dict[str, list[tuple[str, str]]] = {}
+    for c in reclaimable_container_infos:
+        pair = (c.container_id, c.name)
+        nid = _normalize_image_id(c.image_id)
+        if nid:
+            recl_by_img_id.setdefault(nid, []).append(pair)
+        if c.image_ref:
+            recl_by_ref.setdefault(c.image_ref, []).append(pair)
+            nref = _normalize_image_id(c.image_ref)
+            if nref:
+                recl_by_img_id.setdefault(nref, []).append(pair)
+
+    base_digests_set = {_normalize_image_id(d) for d in current_base_digests if d}
+
+    # Discover highest semver release tag per CuteAFD release repo present on this host.
+    newest_release_by_repo: dict[str, tuple[int, int, int]] = {}
+    for img in images:
+        for full_tag in (img.get('RepoTags') or ()):
+            if not isinstance(full_tag, str) or full_tag == '<none>:<none>':
+                continue
+            repo, tag = _split_image_repo_tag(full_tag)
+            if repo in _CUTEAFD_RELEASE_REPOS:
+                ver = _parse_semver_tag(tag)
+                if ver is not None:
+                    prev = newest_release_by_repo.get(repo)
+                    if prev is None or ver > prev:
+                        newest_release_by_repo[repo] = ver
+
+    # Evaluate each image first; then propagate parent-of-kept protection.
+    parent_by_id: dict[str, str] = {}
+    prelim_reclaimable: list[dict] = []
+    kept_ids: set[str] = set()
+
+    for img in images:
+        img_id = _normalize_image_id(str(img.get('Id') or ''))
+        if not img_id:
+            continue
+        parent_id = _normalize_image_id(str(img.get('Parent') or ''))
+        if parent_id:
+            parent_by_id[img_id] = parent_id
+        raw_tags = [str(t) for t in (img.get('RepoTags') or ()) if isinstance(t, str)]
+        clean_tags = [t for t in raw_tags if t and t != '<none>:<none>']
+        raw_digests = [str(d) for d in (img.get('RepoDigests') or ()) if isinstance(d, str) and d]
+        created_ts = _parse_docker_ts(img.get('Created'))
+        age_hours = round(max(0.0, (now - created_ts) / 3600.0), 2) if created_ts > 0 else 0.0
+        est_bytes = unique_size_by_id.get(img_id)
+        if est_bytes is None:
+            raw_sz = img.get('Size')
+            est_bytes = int(raw_sz) if isinstance(raw_sz, (int, float)) and raw_sz > 0 else 0
+
+        display_target = clean_tags[0] if clean_tags else f'<none>:<none> ({img_id[:19]})'
+        reasons: list[str] = []
+        if partial_reason:
+            reasons.append(partial_reason)
+
+        # 1. Surviving container references (running OR kept Exited!).
+        using_cnames: set[str] = set(surv_by_img_id.get(img_id) or ())
+        hex_part = img_id[len('sha256:'):] if img_id.startswith('sha256:') else img_id
+        for cref, cnames in surv_by_ref.items():
+            cref_hex = cref.lower().removeprefix('sha256:')
+            if cref in clean_tags or cref in raw_digests or (hex_part and len(cref_hex) >= 12 and hex_part.startswith(cref_hex)):
+                using_cnames.update(cnames)
+        if using_cnames:
+            reasons.append(f'used_by_container:{",".join(sorted(using_cnames))}')
+
+        # 2. Age gate (>=48h minimum, even when --older-than-hours < 48).
+        if created_ts <= 0:
+            reasons.append('unparseable_image_timestamp')
+        elif created_ts >= docker_cutoff:
+            reasons.append(f'within_docker_grace_window:age_{age_hours:g}h_lt_{docker_older_hours:g}h')
+
+        # 3. Active PeerSwarm jobs/leases/drivers/systemd references.
+        reasons.extend(_image_matches_active_refs(img_id, clean_tags, raw_digests, active_refs))
+
+        # 4. Evidence pins mentioning image ID or tag.
+        for pin in pins:
+            hay = f'{pin.rel} {pin.reason}'
+            if (hex_part and hex_part[:12] in hay) or any(t in hay for t in clean_tags):
+                reasons.append(f'evidence_pin:{pin.owner}')
+                break
+
+        # 5. Tag/digest policy classification (fail-closed allowlist).
+        stale_reason, tag_protect = _classify_docker_image_tags(
+            img_id,
+            clean_tags,
+            raw_digests,
+            current_dev_toolchain=current_dev_toolchain,
+            current_base_digests=base_digests_set,
+            current_release_tag=current_release_tag,
+            newest_release_by_repo=newest_release_by_repo,
+        )
+        reasons.extend(tag_protect)
+        if not stale_reason and not reasons:
+            reasons.append('unmanaged_non_cuteafd_image')
+
+        # Single-pass container dependency tracking (for --class all when a dead WIP container used this image).
+        dep_pairs: dict[str, str] = {}
+        for cid, cname in (recl_by_img_id.get(img_id) or ()):
+            dep_pairs.setdefault(cid, cname)
+        for cref, pairs in recl_by_ref.items():
+            cref_hex = cref.lower().removeprefix('sha256:')
+            if cref in clean_tags or cref in raw_digests or (hex_part and len(cref_hex) >= 12 and hex_part.startswith(cref_hex)):
+                for cid, cname in pairs:
+                    dep_pairs.setdefault(cid, cname)
+
+        meta: dict = {
+            'repo_tags': clean_tags,
+            'repo_digests': raw_digests,
+            'min_age_hours': docker_older_hours,
+        }
+        if dep_pairs:
+            sorted_deps = sorted(dep_pairs.items(), key=lambda x: (x[1], x[0]))
+            meta['depends_on_container_ids'] = [cid for cid, _ in sorted_deps]
+            meta['depends_on_containers'] = [cname for _, cname in sorted_deps]
+
+        item = {
+            'kind': 'docker_image',
+            'cleanup_class': 'docker',
+            'id': img_id,
+            'short_id': img_id.removeprefix('sha256:')[:12],
+            'target': display_target,
+            'rel': f'docker/image/{display_target}',
+            'bytes': est_bytes,
+            'age_hours': age_hours,
+            'meta': meta,
+        }
+        if reasons:
+            item['reasons'] = list(dict.fromkeys(reasons))
+            kept.append(item)
+            kept_ids.add(img_id)
+        else:
+            item['reason'] = (
+                f'{stale_reason} (idle_after_container_removal)'
+                if dep_pairs
+                else (stale_reason or 'stale_docker_image')
+            )
+            prelim_reclaimable.append(item)
+
+    # Protect ancestors (Parent chain) of every kept image.
+    protected_parents: set[str] = set()
+    stack = list(kept_ids)
+    while stack:
+        cur = stack.pop()
+        par = parent_by_id.get(cur)
+        if par and par not in protected_parents:
+            protected_parents.add(par)
+            stack.append(par)
+
+    for item in prelim_reclaimable:
+        if item['id'] in protected_parents:
+            kept.append({**item, 'reasons': ['parent_of_kept_image']})
+        else:
+            reclaimable.append(item)
+
+    # Evaluate Docker build cache (`docker builder prune --filter until=<H>h`).
+    bc_reasons: list[str] = list(build_cache_block_reasons)
+    if partial_reason:
+        bc_reasons.append(partial_reason)
+    build_procs = active_build_pids if active_build_pids is not None else _active_docker_build_pids()
+    if build_procs:
+        bc_reasons.append(f'active_docker_build_process:{",".join(build_procs[:4])}')
+
+    est_bc_bytes = 0
+    total_older_bytes = 0
+    older_records = 0
+    total_records = 0
+    if isinstance(build_cache_df, dict):
+        if build_cache_df.get('mode') == 'verbose':
+            records = build_cache_df.get('records') or []
+            total_records = len(records)
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                if str(rec.get('InUse') or '').strip().lower() == 'true':
+                    continue
+                last_ts = _parse_docker_df_ts(rec.get('LastUsedAt'))
+                created_ts = _parse_docker_df_ts(rec.get('CreatedAt'))
+                eff_ts = max(last_ts, created_ts)
+                if eff_ts <= 0 or eff_ts >= docker_cutoff:
+                    continue
+                sz = _parse_docker_size_bytes(rec.get('Size'))
+                older_records += 1
+                total_older_bytes += sz
+                if str(rec.get('Shared') or '').strip().lower() != 'true':
+                    est_bc_bytes += sz
+            if est_bc_bytes == 0 and total_older_bytes > 0:
+                est_bc_bytes = total_older_bytes
+        elif build_cache_df.get('mode') == 'summary':
+            total_records = int(build_cache_df.get('total_count') or 0)
+            est_bc_bytes = int(build_cache_df.get('reclaimable_bytes') or 0)
+            total_older_bytes = est_bc_bytes
+            older_records = total_records if est_bc_bytes > 0 else 0
+
+    until_hours = max(int(DOCKER_GC_MIN_AGE_HOURS), int(math.ceil(docker_older_hours)))
+    bc_item = {
+        'kind': 'docker_build_cache',
+        'cleanup_class': 'docker',
+        'target': 'docker:build-cache',
+        'rel': 'docker/build-cache',
+        'bytes': est_bc_bytes,
+        'age_hours': round(docker_older_hours, 2),
+        'meta': {
+            'until_hours': until_hours,
+            'older_records': older_records,
+            'total_records': total_records,
+            'total_older_bytes': total_older_bytes,
+        },
+    }
+    if est_bc_bytes <= 0 and older_records <= 0:
+        bc_reasons.append('no_docker_build_cache_older_than_cutoff')
+    if bc_reasons:
+        bc_item['reasons'] = list(dict.fromkeys(bc_reasons))
+        kept.append(bc_item)
+    else:
+        bc_item['reason'] = f'docker_build_cache_older_than_{until_hours}h'
+        reclaimable.append(bc_item)
+
+    return reclaimable, kept, warnings
+
+
 def _candidate_driver_tokens(cand: FsCandidate, builds_dir: Path, wip_slots_map: dict[str, list[str]]) -> tuple[str, ...]:
     wip_inst = str(cand.meta.get('wip_instance') or '')
     slot_tokens = tuple(wip_slots_map.get(wip_inst, ())) if wip_inst else ()
@@ -10658,10 +11835,11 @@ def run_host_agent(payload: dict) -> dict:
             'role': role,
             'status': 'error',
             'exit_code': 2,
-            'error': f'invalid cleanup_class: {cleanup_class!r} (expected scraps, build-caches, or all)',
+            'error': f'invalid cleanup_class: {cleanup_class!r} (expected scraps, build-caches, docker, or all)',
         }
     include_scraps = cleanup_class in ('scraps', 'all')
     include_build_caches = cleanup_class in ('build-caches', 'all')
+    include_docker = cleanup_class in ('docker', 'all')
     no_kache = bool(payload.get('no_kache', False))
     build_cache_block_reasons = list(payload.get('build_cache_host_block_reasons') or [])
     wip_liveness_block_reasons = list(payload.get('wip_liveness_block_reasons') or [])
@@ -10718,6 +11896,27 @@ def run_host_agent(payload: dict) -> dict:
     open_pr_commits = payload.get('open_pr_commits')  # dict[str, int] or None
     approved_container_ids = payload.get('approved_container_ids')  # list[str] or None
     approved_paths = payload.get('approved_paths')  # list[str] or None
+    raw_approved_path_deps = payload.get('approved_path_deps') or {}
+    approved_path_deps: dict[str, list[str]] = {}
+    if isinstance(raw_approved_path_deps, dict):
+        for k, v in raw_approved_path_deps.items():
+            if isinstance(v, (list, tuple)):
+                cids_dep = [str(x) for x in v if isinstance(x, str) and x]
+                if cids_dep:
+                    approved_path_deps[str(k)] = cids_dep
+    approved_image_ids = payload.get('approved_image_ids')  # list[str] or None
+    approved_docker_build_cache = payload.get('approved_docker_build_cache')  # bool or None
+    raw_approved_image_deps = payload.get('approved_image_deps') or {}
+    approved_image_deps: dict[str, list[str]] = {}
+    if isinstance(raw_approved_image_deps, dict):
+        for k, v in raw_approved_image_deps.items():
+            if isinstance(v, (list, tuple)):
+                cids_dep = [str(x) for x in v if isinstance(x, str) and x]
+                if cids_dep:
+                    approved_image_deps[_normalize_image_id(str(k))] = cids_dep
+    current_dev_toolchain = str(payload.get('current_dev_toolchain') or '').strip()
+    current_base_digests = [str(d) for d in (payload.get('current_base_digests') or []) if d]
+    current_release_tag = str(payload.get('current_release_tag') or '').strip()
     raw_approved_inodes = payload.get('approved_inodes') or {}
     approved_inodes: dict[str, tuple[int, int]] = {}
     for k, v in raw_approved_inodes.items():
@@ -10889,9 +12088,11 @@ def run_host_agent(payload: dict) -> dict:
     protected_serving: list[dict] = []
     surviving_containers: list[ContainerInfo] = []
     surviving_mounts: list[tuple[Path, str, bool]] = []
+    surviving_wip_instances: dict[str, list[str]] = {}
     reclaimable_wip_mounts: dict[Path, list[str]] = {}
-    planned_removed_instances: dict[str, list[str]] = {}
-    planned_removed_mounts: dict[Path, list[tuple[str, bool]]] = {}
+    reclaimable_container_instances: dict[str, list[tuple[str, str]]] = {}
+    reclaimable_container_mounts: dict[Path, list[tuple[str, str, bool]]] = {}
+    reclaimable_container_infos: list[ContainerInfo] = []
     reclaimable_container_mounts_by_id: dict[str, list[Path]] = {}
     reclaimable_container_active_by_id: dict[str, bool] = {}
     reclaimable_containers: list[dict] = []
@@ -10903,6 +12104,8 @@ def run_host_agent(payload: dict) -> dict:
         c_active = _container_is_active(c)
         if not c.is_wip or not include_scraps:
             surviving_containers.append(c)
+            if c.is_wip and c.wip_instance:
+                surviving_wip_instances.setdefault(c.wip_instance, []).append(c.name)
             for src, _dst in c.mounts:
                 surviving_mounts.append((src, c.name, c_active))
             if c.is_serving:
@@ -10957,6 +12160,8 @@ def run_host_agent(payload: dict) -> dict:
             entry['reasons'] = c_reasons
             kept_containers.append(entry)
             surviving_containers.append(c)
+            if c.wip_instance:
+                surviving_wip_instances.setdefault(c.wip_instance, []).append(c.name)
             for src, _dst in c.mounts:
                 surviving_mounts.append((src, c.name, c_active))
         else:
@@ -10968,23 +12173,24 @@ def run_host_agent(payload: dict) -> dict:
             else:
                 entry['reason'] = base_c_reason
             reclaimable_containers.append(entry)
+            reclaimable_container_infos.append(c)
             reclaimable_idle_pids.update(c_idle_pids)
             if c.wip_instance:
-                planned_removed_instances.setdefault(c.wip_instance, []).append(c.name)
+                reclaimable_container_instances.setdefault(c.wip_instance, []).append((c.container_id, c.name))
             c_mount_srcs: list[Path] = []
             if c.wip_mount is not None:
                 reclaimable_wip_mounts.setdefault(c.wip_mount, []).append(c.name)
-                planned_removed_mounts.setdefault(c.wip_mount, []).append((c.name, c_active))
+                reclaimable_container_mounts.setdefault(c.wip_mount, []).append((c.container_id, c.name, c_active))
                 c_mount_srcs.append(c.wip_mount)
             for src, _dst in c.mounts:
                 if src not in c_mount_srcs:
-                    planned_removed_mounts.setdefault(src, []).append((c.name, c_active))
+                    reclaimable_container_mounts.setdefault(src, []).append((c.container_id, c.name, c_active))
                     c_mount_srcs.append(src)
             for ref in _extract_container_broad_mount_refs([c], cache_root):
                 for ref_path in ref.get('paths', ()):
                     rp = Path(ref_path)
                     if rp not in c_mount_srcs:
-                        planned_removed_mounts.setdefault(rp, []).append((c.name, c_active))
+                        reclaimable_container_mounts.setdefault(rp, []).append((c.container_id, c.name, c_active))
                         c_mount_srcs.append(rp)
             reclaimable_container_mounts_by_id[c.container_id] = c_mount_srcs
             reclaimable_container_active_by_id[c.container_id] = c_active
@@ -11009,8 +12215,9 @@ def run_host_agent(payload: dict) -> dict:
                     pins=pins,
                     surviving_mounts=surviving_mounts,
                     reclaimable_wip_mounts=reclaimable_wip_mounts,
-                    deferred_wip_instances=planned_removed_instances,
-                    deferred_wip_mounts=planned_removed_mounts,
+                    surviving_wip_instances=surviving_wip_instances,
+                    reclaimable_container_instances=reclaimable_container_instances,
+                    reclaimable_container_mounts=reclaimable_container_mounts,
                     busy_paths=busy_paths,
                     ignore_busy_pids=reclaimable_idle_pids,
                     held_inodes=held_inodes,
@@ -11068,18 +12275,58 @@ def run_host_agent(payload: dict) -> dict:
             )
             warnings.extend(bc_warnings)
 
-        trash_reclaimable, trash_kept = _plan_orphaned_gc_trash(
-            cache_root,
-            now=now,
-            trash_cutoff=trash_cutoff,
-            cleanup_class=cleanup_class,
-            surviving_mounts=surviving_mounts,
-            busy_paths=busy_paths,
-            ignore_busy_pids=reclaimable_idle_pids,
-            held_inodes=held_inodes,
-            unknown_partial_procs=unknown_partial_procs,
-            active_refs=plan_container_refs,
-        )
+        docker_reclaimable: list[dict] = []
+        docker_kept: list[dict] = []
+        if include_docker and docker_present:
+            dk_images, dk_img_err = _inspect_docker_images(
+                docker_bin=docker_bin, require_docker=require_docker,
+            )
+            if dk_images is None:
+                return {
+                    'host': host,
+                    'role': role,
+                    'status': 'error',
+                    'exit_code': 2,
+                    'cache_root': str(cache_root),
+                    'applicable_classes': applicable_classes,
+                    'present_build_caches': present_build_caches,
+                    'error': f'docker_images_unavailable: {dk_img_err}',
+                }
+            unique_by_id, bc_df = _inspect_docker_df(docker_bin=docker_bin)
+            docker_reclaimable, docker_kept, dk_warnings = _plan_host_docker_gc(
+                now=now,
+                older_hours=older_hours,
+                containers=containers,
+                surviving_containers=surviving_containers,
+                reclaimable_container_infos=reclaimable_container_infos,
+                images=dk_images,
+                unique_size_by_id=unique_by_id,
+                build_cache_df=bc_df,
+                active_refs=plan_active_refs,
+                pins=pins,
+                build_cache_block_reasons=build_cache_block_reasons,
+                unknown_partial_procs=unknown_partial_procs,
+                current_dev_toolchain=current_dev_toolchain,
+                current_base_digests=current_base_digests,
+                current_release_tag=current_release_tag,
+            )
+            warnings.extend(dk_warnings)
+
+        trash_reclaimable: list[dict] = []
+        trash_kept: list[dict] = []
+        if include_scraps or include_build_caches:
+            trash_reclaimable, trash_kept = _plan_orphaned_gc_trash(
+                cache_root,
+                now=now,
+                trash_cutoff=trash_cutoff,
+                cleanup_class=cleanup_class,
+                surviving_mounts=surviving_mounts,
+                busy_paths=busy_paths,
+                ignore_busy_pids=reclaimable_idle_pids,
+                held_inodes=held_inodes,
+                unknown_partial_procs=unknown_partial_procs,
+                active_refs=plan_container_refs,
+            )
 
         candidates_out = list(reclaimable_containers)
         for c in fs_reclaimable:
@@ -11097,6 +12344,7 @@ def run_host_agent(payload: dict) -> dict:
                 item['inode'] = {'dev': c.inode_id[0], 'ino': c.inode_id[1]}
             candidates_out.append(item)
         candidates_out.extend(bc_reclaimable)
+        candidates_out.extend(docker_reclaimable)
         candidates_out.extend(trash_reclaimable)
 
         kept_out = list(kept_containers)
@@ -11112,11 +12360,15 @@ def run_host_agent(payload: dict) -> dict:
                 'meta': c.meta,
             })
         kept_out.extend(bc_kept)
+        kept_out.extend(docker_kept)
         kept_out.extend(trash_kept)
 
+        reclaimable_docker_images = sum(1 for d in docker_reclaimable if d.get('kind') == 'docker_image')
+        reclaimable_docker_bytes = sum(int(d.get('bytes', 0)) for d in docker_reclaimable)
         reclaimable_bytes = (
             sum(c.allocated for c in fs_reclaimable)
             + sum(int(b.get('bytes', 0)) for b in bc_reclaimable)
+            + reclaimable_docker_bytes
             + sum(int(t.get('bytes', 0)) for t in trash_reclaimable)
         )
         return {
@@ -11145,12 +12397,17 @@ def run_host_agent(payload: dict) -> dict:
                 'reclaimable_containers': len(reclaimable_containers),
                 'reclaimable_paths': len(fs_reclaimable) + len(bc_reclaimable) + len(trash_reclaimable),
                 'reclaimable_build_caches': len(bc_reclaimable),
+                'reclaimable_docker_images': reclaimable_docker_images,
+                'reclaimable_docker_bytes': reclaimable_docker_bytes,
                 'reclaimable_bytes': reclaimable_bytes,
                 'kept_containers': len(kept_containers),
                 'kept_paths': len(fs_kept) + len(bc_kept) + len(trash_kept),
+                'kept_docker_images': sum(1 for d in docker_kept if d.get('kind') == 'docker_image'),
                 'removed_containers': 0,
                 'removed_paths': 0,
                 'removed_build_caches': 0,
+                'removed_docker_images': 0,
+                'reclaimed_docker_bytes': 0,
                 'reclaimed_bytes_allocated': 0,
                 'reclaimed_bytes_df': 0,
             },
@@ -11181,12 +12438,17 @@ def run_host_agent(payload: dict) -> dict:
                 'reclaimable_containers': 0,
                 'reclaimable_paths': 0,
                 'reclaimable_build_caches': 0,
+                'reclaimable_docker_images': 0,
+                'reclaimable_docker_bytes': 0,
                 'reclaimable_bytes': 0,
                 'kept_containers': 0,
                 'kept_paths': 0,
+                'kept_docker_images': 0,
                 'removed_containers': 0,
                 'removed_paths': 0,
                 'removed_build_caches': 0,
+                'removed_docker_images': 0,
+                'reclaimed_docker_bytes': 0,
                 'reclaimed_bytes_allocated': 0,
                 'reclaimed_bytes_df': 0,
             },
@@ -11256,6 +12518,8 @@ def run_host_agent(payload: dict) -> dict:
     removed_containers = 0
     removed_paths = 0
     removed_build_caches = 0
+    removed_docker_images = 0
+    reclaimed_docker_bytes = 0
     reclaimed_alloc = 0
     free_before = _free_bytes_safe(cache_root) if cache_root.is_dir() else 0
 
@@ -11290,12 +12554,17 @@ def run_host_agent(payload: dict) -> dict:
                 'reclaimable_containers': len(reclaimable_containers),
                 'reclaimable_paths': 0,
                 'reclaimable_build_caches': 0,
+                'reclaimable_docker_images': 0,
+                'reclaimable_docker_bytes': 0,
                 'reclaimable_bytes': 0,
                 'kept_containers': len(kept_containers),
                 'kept_paths': 0,
+                'kept_docker_images': 0,
                 'removed_containers': removed_containers,
                 'removed_paths': removed_paths,
                 'removed_build_caches': removed_build_caches,
+                'removed_docker_images': removed_docker_images,
+                'reclaimed_docker_bytes': reclaimed_docker_bytes,
                 'reclaimed_bytes_allocated': reclaimed_alloc,
                 'reclaimed_bytes_df': max(0, _free_bytes_safe(cache_root) - free_before) if cache_root.is_dir() else 0,
             },
@@ -11306,36 +12575,72 @@ def run_host_agent(payload: dict) -> dict:
 
     try:
         # Phase 1: Remove verified-idle WIP containers using CHEAP targeted per-container re-verify (I1).
+        # Track every container outcome explicitly so Phase 2 deletes unlocked wip_root/wip_run paths in the
+        # SAME pass ONLY when every container that mounted/owned them succeeded in Phase 1 (or vanished)
+        # AND live post-Phase-1 + per-path rechecks confirm zero surviving/new mounts or processes.
         approved_cids = set(approved_container_ids) if approved_container_ids is not None else None
-        removed_container_instances: dict[str, list[str]] = {}
-        removed_container_mounts: dict[Path, list[tuple[str, bool]]] = {}
+        initial_container_ids = {c.container_id for c in containers}
+        reclaimable_container_info_by_id = {c.container_id: c for c in reclaimable_container_infos}
+        removed_cids: set[str] = set()
+        gone_cids: set[str] = set()
+        failed_or_kept_cids: dict[str, str] = {}
+        failed_or_kept_instances: dict[str, list[str]] = {}
+        failed_or_kept_mounts: list[tuple[Path, str, bool]] = []
 
-        def _record_deferred_container(
+        def _record_failed_or_kept_container(
+            cid_k: str,
             cname: str,
             wip_inst: str,
             mounts_iter,
             *,
             was_active: bool = True,
+            reason: str = 'kept',
         ) -> None:
+            failed_or_kept_cids[cid_k] = reason
             if wip_inst:
-                lst = removed_container_instances.setdefault(wip_inst, [])
+                lst = failed_or_kept_instances.setdefault(wip_inst, [])
                 if cname not in lst:
                     lst.append(cname)
             for m_path in mounts_iter:
                 if m_path is None:
                     continue
                 rm = real(m_path)
-                mlst = removed_container_mounts.setdefault(rm, [])
-                item = (cname, bool(was_active))
-                if item not in mlst:
-                    mlst.append(item)
+                item = (rm, cname, bool(was_active))
+                if item not in failed_or_kept_mounts:
+                    failed_or_kept_mounts.append(item)
+
+        def _collect_container_mounts(cid_k: str, match: ContainerInfo | None) -> list[Path]:
+            out_m = list(reclaimable_container_mounts_by_id.get(cid_k, ()))
+            if match is not None:
+                if match.wip_mount is not None:
+                    out_m.append(match.wip_mount)
+                out_m.extend(src for src, _dst in match.mounts)
+                for ref in _extract_container_broad_mount_refs([match], cache_root):
+                    out_m.extend(Path(p) for p in ref.get('paths', ()))
+            return out_m
 
         for idx_c, entry in enumerate(reclaimable_containers, start=1):
             cid = entry['id']
             if approved_cids is not None and cid not in approved_cids:
+                _record_failed_or_kept_container(
+                    cid,
+                    entry['target'],
+                    str(entry.get('wip_instance') or ''),
+                    reclaimable_container_mounts_by_id.get(cid, ()),
+                    was_active=reclaimable_container_active_by_id.get(cid, bool(entry.get('running', True))),
+                    reason='not_in_approved_plan',
+                )
                 kept_out.append({**entry, 'reasons': ['not_in_approved_plan']})
                 continue
             if not HEX64_RE.fullmatch(cid):
+                _record_failed_or_kept_container(
+                    cid,
+                    entry['target'],
+                    str(entry.get('wip_instance') or ''),
+                    reclaimable_container_mounts_by_id.get(cid, ()),
+                    was_active=reclaimable_container_active_by_id.get(cid, bool(entry.get('running', True))),
+                    reason='invalid_container_id',
+                )
                 errors.append(f'refusing non-64-hex container id {cid!r} for {entry["target"]}')
                 continue
             # Re-verify pins immediately before each container removal.
@@ -11348,12 +12653,7 @@ def run_host_agent(payload: dict) -> dict:
             # I1: Targeted single-container inspect (NOT full-host inspect of all containers!).
             fresh_match, inspect_err = _inspect_single_container(cid, docker_bin=docker_bin)
             if inspect_err == 'gone':
-                _record_deferred_container(
-                    entry['target'],
-                    str(entry.get('wip_instance') or ''),
-                    reclaimable_container_mounts_by_id.get(cid, ()),
-                    was_active=reclaimable_container_active_by_id.get(cid, bool(entry.get('running', True))),
-                )
+                gone_cids.add(cid)
                 continue
             if fresh_match is None:
                 return _abort_result(f'docker_unavailable_mid_run: {inspect_err}')
@@ -11450,6 +12750,14 @@ def run_host_agent(payload: dict) -> dict:
                 recheck_reasons.append(wip_lock_r)
 
             if recheck_reasons:
+                _record_failed_or_kept_container(
+                    cid,
+                    fresh_match.name or entry['target'],
+                    fresh_match.wip_instance or str(entry.get('wip_instance') or ''),
+                    _collect_container_mounts(cid, fresh_match),
+                    was_active=_container_is_active(fresh_match),
+                    reason=recheck_reasons[0],
+                )
                 kept_out.append({**entry, 'reasons': [f'rechecked:{r}' for r in recheck_reasons]})
                 continue
 
@@ -11522,20 +12830,17 @@ def run_host_agent(payload: dict) -> dict:
 
             if result_status == 'removed':
                 removed_containers += 1
+                removed_cids.add(cid)
                 removed.append({**entry, 'result': 'removed'})
-                rm_mounts = list(reclaimable_container_mounts_by_id.get(cid, ()))
-                if fresh_match.wip_mount is not None:
-                    rm_mounts.append(fresh_match.wip_mount)
-                rm_mounts.extend(src for src, _dst in fresh_match.mounts)
-                for ref in _extract_container_broad_mount_refs([fresh_match], cache_root):
-                    rm_mounts.extend(Path(p) for p in ref.get('paths', ()))
-                _record_deferred_container(
+            else:
+                _record_failed_or_kept_container(
+                    cid,
                     fresh_match.name or entry['target'],
                     fresh_match.wip_instance or str(entry.get('wip_instance') or ''),
-                    rm_mounts,
+                    _collect_container_mounts(cid, fresh_match),
                     was_active=_container_is_active(fresh_match),
+                    reason='docker_rm_failed',
                 )
-            else:
                 errors.append(result_error)
             if idx_c % 10 == 0 or idx_c == len(reclaimable_containers):
                 log(f'[{host}] phase1 containers {idx_c}/{len(reclaimable_containers)} (removed={removed_containers}, errors={len(errors)})')
@@ -11547,11 +12852,26 @@ def run_host_agent(payload: dict) -> dict:
         )
         if post_containers is None:
             return _abort_result(f'docker_unavailable_post_container_phase: {post_derr}')
+        post_container_ids = {c.container_id for c in post_containers}
+        post_wip_instances: dict[str, list[str]] = {}
+        for c in post_containers:
+            if c.is_wip and c.wip_instance:
+                lst = post_wip_instances.setdefault(c.wip_instance, [])
+                if c.name not in lst:
+                    lst.append(c.name)
+        for inst_k, names_k in failed_or_kept_instances.items():
+            lst = post_wip_instances.setdefault(inst_k, [])
+            for nm in names_k:
+                if nm not in lst:
+                    lst.append(nm)
         live_mounts: list[tuple[Path, str, bool]] = [
             (src, c.name, _container_is_active(c))
             for c in post_containers
             for src, _dst in c.mounts
         ]
+        for fm in failed_or_kept_mounts:
+            if fm not in live_mounts:
+                live_mounts.append(fm)
         post_container_refs = _extract_container_broad_mount_refs(post_containers, cache_root)
         if _process_paths is _DEFAULT_PROCESS_PATHS:
             busy_paths, partial_procs, unknown_partial_procs = _scan_processes_detailed(cache_root, ignore_self_pid=True)
@@ -11600,8 +12920,7 @@ def run_host_agent(payload: dict) -> dict:
                     pins=pins,
                     surviving_mounts=live_mounts,
                     reclaimable_wip_mounts={},
-                    deferred_wip_instances=removed_container_instances,
-                    deferred_wip_mounts=removed_container_mounts,
+                    surviving_wip_instances=post_wip_instances,
                     busy_paths=busy_paths,
                     held_inodes=held_inodes,
                     recent_wip_instances=recent_wip_instances,
@@ -11648,6 +12967,55 @@ def run_host_agent(payload: dict) -> dict:
                             'bytes': cand.allocated, 'reasons': ['not_in_approved_plan'], 'meta': cand.meta,
                         })
                         continue
+                    # Single-pass container -> path safety barrier: if any container mounted/owned
+                    # this path (either in the approved plan or in Step 4), verify that EVERY such
+                    # container was successfully removed (or is absent from Docker) before deleting.
+                    store_parent_dep = (
+                        real(cand.path.parent)
+                        if cand.kind in ('placement_staging', 'placement_publication')
+                        else None
+                    )
+                    step4_deps = _reclaimable_container_deps(
+                        cand.path,
+                        cand.kind,
+                        str(cand.meta.get('wip_instance') or ''),
+                        reclaimable_container_instances,
+                        reclaimable_container_mounts,
+                        store_only_parent=store_parent_dep,
+                        broad_roots=_broad_mount_roots(real_root),
+                    )
+                    req_dep_cids = sorted(
+                        set(approved_path_deps.get(str(cand.path), ()))
+                        | {cid_d for cid_d, _ in step4_deps}
+                    )
+                    if req_dep_cids:
+                        unremoved_dep = ''
+                        for dep_cid in req_dep_cids:
+                            dep_ok = (
+                                dep_cid not in failed_or_kept_cids
+                                and dep_cid not in post_container_ids
+                                and (
+                                    dep_cid in removed_cids
+                                    or dep_cid in gone_cids
+                                    or dep_cid not in initial_container_ids
+                                )
+                            )
+                            if not dep_ok:
+                                unremoved_dep = dep_cid
+                                break
+                        if unremoved_dep:
+                            kept_out.append({
+                                'kind': cand.kind, 'target': str(cand.path), 'rel': cand.rel,
+                                'bytes': cand.allocated,
+                                'reasons': [f'rechecked:dependent_container_not_removed:{unremoved_dep[:12]}'],
+                                'meta': cand.meta,
+                            })
+                            continue
+                        cand.meta['unlocked_by_container_ids'] = req_dep_cids
+                        if not cand.meta.get('early_reclaim'):
+                            cand.reason = 'idle_after_container_removal'
+                        elif 'idle_after_container_removal' not in cand.reason:
+                            cand.reason = f'{cand.reason} (idle_after_container_removal)'
                     # Re-verify cache_root identity & pins immediately before each path deletion.
                     real.cache_clear()
                     try:
@@ -11711,9 +13079,10 @@ def run_host_agent(payload: dict) -> dict:
                             })
                             continue
 
-                        # I2: Per-candidate Docker mount + container cmd/env re-check right before deleting EACH path!
-                        fresh_mounts, fresh_c_refs, mnt_err = _live_docker_protection_snapshot(
+                        # I2: Per-candidate Docker mount + WIP instance + container cmd/env re-check right before deleting EACH path!
+                        fresh_mounts, fresh_c_refs, fresh_wip_insts, mnt_err = _live_docker_protection_snapshot(
                             real_root, docker_bin=docker_bin, require_docker=require_docker,
+                            return_wip_instances=True,
                         )
                         if fresh_mounts is None:
                             return _abort_result(f'docker_unavailable_mid_fs_phase: {mnt_err}')
@@ -11727,6 +13096,10 @@ def run_host_agent(payload: dict) -> dict:
                             store_only_parent=store_parent,
                             broad_roots=_broad_mount_roots(real_root),
                         )
+                        if not mnt_r:
+                            mnt_r = _surviving_wip_instance_reason(
+                                cand.kind, str(cand.meta.get('wip_instance') or ''), fresh_wip_insts,
+                            )
                         if not mnt_r and fresh_c_refs:
                             c_ref_r = _active_ref_reasons(fresh_c_refs, full_path=str(cand.path))
                             if c_ref_r:
@@ -12051,7 +13424,7 @@ def run_host_agent(payload: dict) -> dict:
         trash_reclaimable_count = 0
         trash_reclaimable_bytes = 0
         trash_kept_count = 0
-        if cache_root.is_dir():
+        if (include_scraps or include_build_caches) and cache_root.is_dir():
             real_root = real(cache_root)
             me_euid = os.geteuid()
             try:
@@ -12284,6 +13657,10 @@ def run_host_agent(payload: dict) -> dict:
             )
             if fresh_mounts_bc is None:
                 return _abort_result(f'docker_unavailable_before_build_caches_phase: {mnt_err_bc}')
+            if failed_or_kept_mounts:
+                fresh_mounts_bc = list(fresh_mounts_bc) + [
+                    fm for fm in failed_or_kept_mounts if fm not in fresh_mounts_bc
+                ]
             if _process_paths is _DEFAULT_PROCESS_PATHS:
                 busy_paths_bc, _, unknown_bc = _scan_processes_detailed(cache_root, ignore_self_pid=True)
             else:
@@ -12670,6 +14047,360 @@ def run_host_agent(payload: dict) -> dict:
             finally:
                 os.close(bc_root_fd)
 
+        # Phase 4 (OPT-IN ONLY: --class docker | all): Safe, age-gated (>=48h) unused Docker image
+        # & Docker build-cache GC. Always runs AFTER Phase 1 (containers) so images freed by Phase-1
+        # container removal can be cleaned in the same pass when --class all is requested, while
+        # strictly refusing to remove any image referenced by surviving/failed containers or protected tags.
+        docker_reclaimable: list[dict] = []
+        docker_kept: list[dict] = []
+        if include_docker and docker_present:
+            real.cache_clear()
+            _, post_dk_containers, post_dk_cerr = _inspect_containers(
+                docker_bin=docker_bin, require_docker=require_docker,
+            )
+            if post_dk_containers is None:
+                return _abort_result(f'docker_unavailable_before_docker_phase: {post_dk_cerr}')
+            post_dk_images, post_dk_ierr = _inspect_docker_images(
+                docker_bin=docker_bin, require_docker=require_docker,
+            )
+            if post_dk_images is None:
+                return _abort_result(f'docker_images_unavailable_before_docker_phase: {post_dk_ierr}')
+            if _process_paths is _DEFAULT_PROCESS_PATHS:
+                _, _, unknown_dk = _scan_processes_detailed(cache_root, ignore_self_pid=True)
+            else:
+                _process_paths(cache_root, ignore_self_pid=True)
+                unknown_dk = []
+            if unknown_dk:
+                sample = ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_dk[:6])
+                return _abort_result(
+                    f'unreadable_user_processes_before_docker_phase: {sample}',
+                    unreadable_user_procs=unknown_dk,
+                )
+            try:
+                pins = load_host_pins(cache_root, now_dt, coordinator_pins)
+            except (PinError, OSError) as error:
+                return _abort_result(f'invalid evidence pin manifest before docker phase: {error}')
+
+            post_dk_container_ids = {c.container_id for c in post_dk_containers}
+            surv_dk_containers = list(post_dk_containers)
+            for fk_cid in failed_or_kept_cids:
+                if fk_cid not in post_dk_container_ids and fk_cid in reclaimable_container_info_by_id:
+                    surv_dk_containers.append(reclaimable_container_info_by_id[fk_cid])
+            post_dk_refs = _extract_container_broad_mount_refs(surv_dk_containers, cache_root)
+            unique_by_id_dk, bc_df_dk = _inspect_docker_df(docker_bin=docker_bin)
+            docker_reclaimable, docker_kept, dk_warnings = _plan_host_docker_gc(
+                now=now,
+                older_hours=older_hours,
+                containers=surv_dk_containers,
+                surviving_containers=surv_dk_containers,
+                reclaimable_container_infos=[],
+                images=post_dk_images,
+                unique_size_by_id=unique_by_id_dk,
+                build_cache_df=bc_df_dk,
+                active_refs=combined_active_refs + post_dk_refs,
+                pins=pins,
+                build_cache_block_reasons=build_cache_block_reasons,
+                unknown_partial_procs=unknown_dk,
+                current_dev_toolchain=current_dev_toolchain,
+                current_base_digests=current_base_digests,
+                current_release_tag=current_release_tag,
+            )
+            warnings.extend(dk_warnings)
+            kept_out.extend(docker_kept)
+
+            plan_in_active = (
+                approved_container_ids is not None
+                or approved_paths is not None
+                or approved_image_ids is not None
+                or approved_docker_build_cache is not None
+            )
+            approved_img_set = (
+                {_normalize_image_id(x) for x in approved_image_ids if isinstance(x, str) and x}
+                if approved_image_ids is not None
+                else (set() if plan_in_active else None)
+            )
+            base_digests_set_dk = {_normalize_image_id(d) for d in current_base_digests if d}
+            newest_release_by_repo_dk: dict[str, tuple[int, int, int]] = {}
+            for img_rec in post_dk_images:
+                for full_tag in (img_rec.get('RepoTags') or ()):
+                    if not isinstance(full_tag, str) or full_tag == '<none>:<none>':
+                        continue
+                    repo_r, tag_r = _split_image_repo_tag(full_tag)
+                    if repo_r in _CUTEAFD_RELEASE_REPOS:
+                        ver_r = _parse_semver_tag(tag_r)
+                        if ver_r is not None:
+                            prev_r = newest_release_by_repo_dk.get(repo_r)
+                            if prev_r is None or ver_r > prev_r:
+                                newest_release_by_repo_dk[repo_r] = ver_r
+
+            step4_recl_by_img: dict[str, set[str]] = {}
+            for rc in reclaimable_container_infos:
+                rnid = _normalize_image_id(rc.image_id)
+                if rnid:
+                    step4_recl_by_img.setdefault(rnid, set()).add(rc.container_id)
+                if rc.image_ref:
+                    rnref = _normalize_image_id(rc.image_ref)
+                    if rnref:
+                        step4_recl_by_img.setdefault(rnref, set()).add(rc.container_id)
+
+            for d_item in docker_reclaimable:
+                dkind = d_item.get('kind')
+                if dkind == 'docker_image':
+                    img_id = _normalize_image_id(str(d_item.get('id') or ''))
+                    if approved_img_set is not None and img_id not in approved_img_set:
+                        kept_out.append({**d_item, 'reasons': ['not_in_approved_plan']})
+                        continue
+                    req_img_deps = sorted(
+                        set(approved_image_deps.get(img_id, ()))
+                        | set(step4_recl_by_img.get(img_id, ()))
+                    )
+                    if req_img_deps:
+                        unremoved_dep = ''
+                        for dep_cid in req_img_deps:
+                            dep_ok = (
+                                dep_cid not in failed_or_kept_cids
+                                and dep_cid not in post_dk_container_ids
+                                and (
+                                    dep_cid in removed_cids
+                                    or dep_cid in gone_cids
+                                    or dep_cid not in initial_container_ids
+                                )
+                            )
+                            if not dep_ok:
+                                unremoved_dep = dep_cid
+                                break
+                        if unremoved_dep:
+                            kept_out.append({
+                                **d_item,
+                                'reasons': [f'rechecked:dependent_container_not_removed:{unremoved_dep[:12]}'],
+                            })
+                            continue
+                    try:
+                        real.cache_clear()
+                        pins = load_host_pins(cache_root, now_dt, coordinator_pins)
+                    except (PinError, OSError) as error:
+                        return _abort_result(f'invalid evidence pin manifest mid-docker-phase: {error}')
+
+                    # Targeted live re-inspect right before `docker image rm` to catch concurrent
+                    # `:latest`/release re-tags or newly created containers referencing this image.
+                    live_img, img_err = _inspect_single_docker_image(img_id, docker_bin=docker_bin)
+                    if img_err == 'gone':
+                        continue
+                    if live_img is None:
+                        return _abort_result(f'docker_image_inspect_mid_run: {img_err}')
+                    live_tags = [
+                        str(t) for t in (live_img.get('RepoTags') or ())
+                        if isinstance(t, str) and t and t != '<none>:<none>'
+                    ]
+                    live_digests = [
+                        str(d) for d in (live_img.get('RepoDigests') or ())
+                        if isinstance(d, str) and d
+                    ]
+                    re_reasons: list[str] = []
+                    stale_r, prot_r = _classify_docker_image_tags(
+                        img_id,
+                        live_tags,
+                        live_digests,
+                        current_dev_toolchain=current_dev_toolchain,
+                        current_base_digests=base_digests_set_dk,
+                        current_release_tag=current_release_tag,
+                        newest_release_by_repo=newest_release_by_repo_dk,
+                    )
+                    re_reasons.extend(prot_r)
+                    if not stale_r and not re_reasons:
+                        re_reasons.append('unmanaged_non_cuteafd_image')
+                    re_reasons.extend(
+                        _image_matches_active_refs(img_id, live_tags, live_digests, combined_active_refs + post_dk_refs)
+                    )
+                    hex_p = img_id.removeprefix('sha256:')
+                    for pin in pins:
+                        hay = f'{pin.rel} {pin.reason}'
+                        if (hex_p and hex_p[:12] in hay) or any(t in hay for t in live_tags):
+                            re_reasons.append(f'evidence_pin:{pin.owner}')
+                            break
+                    _, cur_ctrs_dk, cur_ctrs_err = _inspect_containers(
+                        docker_bin=docker_bin, require_docker=require_docker,
+                    )
+                    if cur_ctrs_dk is None:
+                        return _abort_result(f'docker_unavailable_mid_docker_phase: {cur_ctrs_err}')
+                    live_using: list[str] = []
+                    for cur_c in cur_ctrs_dk:
+                        c_nid = _normalize_image_id(cur_c.image_id)
+                        c_ref_hex = cur_c.image_ref.lower().removeprefix('sha256:') if cur_c.image_ref else ''
+                        if (
+                            c_nid == img_id
+                            or (cur_c.image_ref and (cur_c.image_ref in live_tags or cur_c.image_ref in live_digests))
+                            or (hex_p and len(c_ref_hex) >= 12 and hex_p.startswith(c_ref_hex))
+                        ):
+                            live_using.append(cur_c.name)
+                    if live_using:
+                        re_reasons.append(f'used_by_container:{",".join(sorted(set(live_using)))}')
+                    if re_reasons:
+                        kept_out.append({
+                            **d_item,
+                            'reasons': [f'rechecked:{r}' for r in list(dict.fromkeys(re_reasons))],
+                        })
+                        continue
+
+                    rm_targets = live_tags if live_tags else [img_id]
+                    intent_row = {
+                        'timestamp_utc': utc_stamp(),
+                        'run_id': run_id,
+                        'event': 'gc.delete_intent',
+                        'phase': 'docker',
+                        'actor': actor,
+                        'actor_source': actor_source,
+                        'host': host,
+                        'kind': 'docker_image',
+                        'image_id': img_id,
+                        'repo_tags': live_tags,
+                        'target': d_item['target'],
+                        'bytes': int(d_item.get('bytes', 0)),
+                        'reason': d_item.get('reason', ''),
+                    }
+                    try:
+                        _write_host_audit(intent_row)
+                    except OSError as error:
+                        return _abort_result(f'failed writing durable docker_image intent audit: {error}')
+
+                    dk_status = 'removed'
+                    dk_err = ''
+                    try:
+                        # NEVER pass `-f` to `docker image rm` so Docker daemon enforces container safety!
+                        rm_res = subprocess.run(
+                            [docker_bin, 'image', 'rm', *rm_targets],
+                            capture_output=True, text=True, timeout=120,
+                        )
+                        if rm_res.returncode != 0:
+                            dk_status = 'error'
+                            dk_err = f'docker image rm {d_item["target"]} ({img_id[:19]}) failed: {rm_res.stderr.strip()}'
+                    except (OSError, subprocess.SubprocessError) as error:
+                        dk_status = 'error'
+                        dk_err = f'docker image rm {d_item["target"]} failed: {error}'
+
+                    est_b = int(d_item.get('bytes', 0))
+                    result_row = {
+                        'timestamp_utc': utc_stamp(),
+                        'run_id': run_id,
+                        'event': 'gc.delete_result',
+                        'phase': 'docker',
+                        'actor': actor,
+                        'actor_source': actor_source,
+                        'host': host,
+                        'kind': 'docker_image',
+                        'image_id': img_id,
+                        'repo_tags': live_tags,
+                        'target': d_item['target'],
+                        'bytes': est_b if dk_status == 'removed' else 0,
+                        'reason': d_item.get('reason', ''),
+                        'result': dk_status,
+                    }
+                    if dk_err:
+                        result_row['error'] = dk_err
+                    try:
+                        _write_host_audit(result_row)
+                    except OSError as error:
+                        return _abort_result(f'failed writing durable docker_image result audit: {error}')
+
+                    if dk_status == 'removed':
+                        removed_docker_images += 1
+                        reclaimed_docker_bytes += est_b
+                        reclaimed_alloc += est_b
+                        out_meta = dict(d_item.get('meta') or {})
+                        if req_img_deps:
+                            out_meta['unlocked_by_container_ids'] = req_img_deps
+                        removed.append({**d_item, 'meta': out_meta, 'result': 'removed'})
+                    else:
+                        errors.append(dk_err)
+
+                elif dkind == 'docker_build_cache':
+                    if plan_in_active and not approved_docker_build_cache:
+                        kept_out.append({**d_item, 'reasons': ['not_in_approved_plan']})
+                        continue
+                    live_bpids = _active_docker_build_pids()
+                    if live_bpids:
+                        kept_out.append({
+                            **d_item,
+                            'reasons': [f'rechecked:active_docker_build_process:{",".join(live_bpids[:4])}'],
+                        })
+                        continue
+                    until_hours = max(
+                        int(DOCKER_GC_MIN_AGE_HOURS),
+                        int((d_item.get('meta') or {}).get('until_hours') or DOCKER_GC_MIN_AGE_HOURS),
+                    )
+                    intent_row = {
+                        'timestamp_utc': utc_stamp(),
+                        'run_id': run_id,
+                        'event': 'gc.delete_intent',
+                        'phase': 'docker',
+                        'actor': actor,
+                        'actor_source': actor_source,
+                        'host': host,
+                        'kind': 'docker_build_cache',
+                        'target': 'docker:build-cache',
+                        'until_hours': until_hours,
+                        'bytes': int(d_item.get('bytes', 0)),
+                        'reason': d_item.get('reason', f'docker_build_cache_older_than_{until_hours}h'),
+                    }
+                    try:
+                        _write_host_audit(intent_row)
+                    except OSError as error:
+                        return _abort_result(f'failed writing durable docker_build_cache intent audit: {error}')
+
+                    bp_status = 'removed'
+                    bp_err = ''
+                    reclaimed_bp = 0
+                    try:
+                        bp_res = subprocess.run(
+                            [docker_bin, 'builder', 'prune', '-f', '--filter', f'until={until_hours}h'],
+                            capture_output=True, text=True, timeout=600,
+                        )
+                        if bp_res.returncode != 0:
+                            bp_status = 'error'
+                            bp_err = f'docker builder prune exited {bp_res.returncode}: {bp_res.stderr.strip()}'
+                        else:
+                            m_rec = _DOCKER_RECLAIMED_LINE_RE.search(bp_res.stdout or '')
+                            if m_rec is not None:
+                                reclaimed_bp = _parse_docker_size_bytes(m_rec.group(1))
+                    except (OSError, subprocess.SubprocessError) as error:
+                        bp_status = 'error'
+                        bp_err = f'docker builder prune failed: {error}'
+
+                    result_row = {
+                        'timestamp_utc': utc_stamp(),
+                        'run_id': run_id,
+                        'event': 'gc.delete_result',
+                        'phase': 'docker',
+                        'actor': actor,
+                        'actor_source': actor_source,
+                        'host': host,
+                        'kind': 'docker_build_cache',
+                        'target': 'docker:build-cache',
+                        'until_hours': until_hours,
+                        'bytes': reclaimed_bp if bp_status == 'removed' else 0,
+                        'reason': d_item.get('reason', f'docker_build_cache_older_than_{until_hours}h'),
+                        'result': bp_status,
+                    }
+                    if bp_err:
+                        result_row['error'] = bp_err
+                    try:
+                        _write_host_audit(result_row)
+                    except OSError as error:
+                        return _abort_result(f'failed writing durable docker_build_cache result audit: {error}')
+
+                    if bp_status == 'removed':
+                        reclaimed_docker_bytes += reclaimed_bp
+                        reclaimed_alloc += reclaimed_bp
+                        removed.append({
+                            **d_item,
+                            'bytes': reclaimed_bp,
+                            'result': 'removed',
+                        })
+                    else:
+                        errors.append(bp_err)
+
+        reclaimable_docker_images_apply = sum(1 for d in docker_reclaimable if d.get('kind') == 'docker_image')
+        reclaimable_docker_bytes_apply = sum(int(d.get('bytes', 0)) for d in docker_reclaimable)
         free_after = _free_bytes_safe(cache_root) if cache_root.is_dir() else 0
         freed_df = max(0, free_after - free_before)
         return {
@@ -12699,16 +14430,22 @@ def run_host_agent(payload: dict) -> dict:
                 'reclaimable_containers': len(reclaimable_containers),
                 'reclaimable_paths': len(fs_reclaimable) + len(bc_reclaimable) + trash_reclaimable_count,
                 'reclaimable_build_caches': len(bc_reclaimable),
+                'reclaimable_docker_images': reclaimable_docker_images_apply,
+                'reclaimable_docker_bytes': reclaimable_docker_bytes_apply,
                 'reclaimable_bytes': (
                     sum(c.allocated for c in fs_reclaimable)
                     + sum(int(b.get('bytes', 0)) for b in bc_reclaimable)
+                    + reclaimable_docker_bytes_apply
                     + trash_reclaimable_bytes
                 ),
                 'kept_containers': len(kept_containers),
                 'kept_paths': len(fs_kept) + len(bc_kept) + trash_kept_count,
+                'kept_docker_images': sum(1 for d in docker_kept if d.get('kind') == 'docker_image'),
                 'removed_containers': removed_containers,
                 'removed_paths': removed_paths,
                 'removed_build_caches': removed_build_caches,
+                'removed_docker_images': removed_docker_images,
+                'reclaimed_docker_bytes': reclaimed_docker_bytes,
                 'reclaimed_bytes_allocated': reclaimed_alloc,
                 'reclaimed_bytes_df': freed_df,
             },
