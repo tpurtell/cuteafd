@@ -139,6 +139,7 @@ impl RankStep<'_> {
                 .div_ceil(PAGE_ROWS),
         )
         .context("NemoChonk attention max_pages overflow")?;
+        let idx_heads = self.cfg.dsa.n_heads;
         let topk = self.cfg.dsa.topk;
         let mode = match phase {
             Phase::Decode => cuteafd_ffi::nemochonk::NemoChonkMqaMode::Decode,
@@ -146,13 +147,17 @@ impl RankStep<'_> {
         };
         let topk_scratch = if matches!(topk, 512 | 1024 | 2048) {
             u64::try_from(
-                cuteafd_ffi::nemochonk::index_topk_scratch_bytes(max_rows, max_pages, mode, topk)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+                cuteafd_ffi::nemochonk::index_topk_scratch_bytes(
+                    idx_heads, max_rows, max_pages, mode, topk,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
             )?
         } else {
             let base = u64::try_from(
-                cuteafd_ffi::nemochonk::index_topk_scratch_bytes(max_rows, max_pages, mode, 2048)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+                cuteafd_ffi::nemochonk::index_topk_scratch_bytes(
+                    idx_heads, max_rows, max_pages, mode, 2048,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
             )?;
             base.max(checked_align_1024(product(
                 "DSA synthetic top-k scratch",
@@ -428,6 +433,7 @@ pub fn mtp_planes(
     let topk_scratch = if matches!(mtp.dsa.topk, 512 | 1024 | 2048) {
         u64::try_from(
             cuteafd_ffi::nemochonk::index_topk_scratch_bytes(
+                mtp.dsa.n_heads,
                 max_rows_u,
                 max_pages_u,
                 cuteafd_ffi::nemochonk::NemoChonkMqaMode::Decode,
@@ -438,6 +444,7 @@ pub fn mtp_planes(
     } else {
         let base = u64::try_from(
             cuteafd_ffi::nemochonk::index_topk_scratch_bytes(
+                mtp.dsa.n_heads,
                 max_rows_u,
                 max_pages_u,
                 cuteafd_ffi::nemochonk::NemoChonkMqaMode::Decode,

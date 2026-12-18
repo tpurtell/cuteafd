@@ -996,6 +996,10 @@ _EXPECTED_RUST_ABI = {
         ["q_fp8", "weights", "index_k_cache", "page_table", "cache_lengths", "output_indices", "scratch", "live_rows_ptr"],
         "iii",
     ),
+    ("index_topk", "prefill"): (
+        ["q_fp8", "weights", "index_k_cache", "page_table", "cache_lengths", "output_indices", "scratch"],
+        "iii",
+    ),
     ("kv_cache_write", "bf16_exact"): (["key", "value", "kv_cache", "slot_mapping"], "i"),
     ("kv_cache_write", "fp8_i64_live"): (
         ["key", "value", "kv_cache", "slot_mapping", "live_rows_ptr"],
@@ -1090,7 +1094,9 @@ def test_live_sparkinfer_offline_aot_compile_and_rust_abi_parity(tmp_path: Path)
         ("nemochonk_layernorm_bf16_h3072_live", ("layernorm_bf16", "live"), {}),
         ("nemochonk_index_q_quant_h4_live", ("index_q_quant", "live"), {}),
         ("nemochonk_index_k_write_p64_i64_live", ("index_k_write", "i64_live"), {}),
-        ("nemochonk_index_topk_decode_h4_m128_live", ("index_topk", "decode_live"), {"scratch": 23_071_744}),
+        ("nemochonk_index_topk_decode_h4_m128_live", ("index_topk", "decode_live"), {"scratch": 4_198_400}),
+        ("nemochonk_index_topk_decode_h8_m64_live", ("index_topk", "decode_live"), {"scratch": 4_196_352}),
+        ("nemochonk_index_topk_prefill_h4_m4096", ("index_topk", "prefill"), {"scratch": 742_556_672}),
         ("nemochonk_kv_cache_write_bf16_p64", ("kv_cache_write", "bf16_exact"), {}),
         ("nemochonk_kv_cache_write_fp8_p64_i64_live", ("kv_cache_write", "fp8_i64_live"), {}),
         (
@@ -1144,6 +1150,15 @@ def test_live_sparkinfer_offline_aot_compile_and_rust_abi_parity(tmp_path: Path)
             assert prog.geometry["max_rows"] == desc.max_rows, (name, prog.geometry, desc.params)
         elif desc.op in live_nemochonk.CAPACITY_INDEPENDENT_LIVE_OPS:
             assert "max_rows" not in prog.geometry, (name, prog.geometry)
+        if desc.op == "index_topk":
+            assert prog.geometry["deterministic"] is True, (name, prog.geometry)
+            assert prog.geometry["runtime_sm_count"] is False, (name, prog.geometry)
+            if desc.params["mode"] == "decode":
+                assert prog.geometry["route"] == "paged_fused", (name, prog.geometry)
+                assert prog.geometry["supertile_tokens"] == 0, (name, prog.geometry)
+            else:
+                assert prog.geometry["route"] == "packed_contiguous", (name, prog.geometry)
+                assert prog.geometry["supertile_tokens"] == 32768, (name, prog.geometry)
         assert (tmp_path / f"{name}.o").stat().st_size > 0
 
     # Verify live_programs.nemochonk signature checks accept all real SparkInfer builders!

@@ -72,6 +72,11 @@ const PAGED_INDEX_TILE_BLOCK_Q: usize = 32;
 const PAGED_INDEX_TILE_BLOCK_K: usize = 512;
 const PAGED_INDEX_SUPERTILE_K_DEFAULT: usize = 32_768;
 const INDEXER_SCALE_BYTES: usize = 4;
+const INDEXER_MAX_HEADS: usize = 64;
+const NARROW_HEAD_FUSED_MAX_HEADS: usize = 8;
+const NARROW_HEAD_FUSED_MAX_ROWS: usize = 128;
+const NARROW_AOT_GRID_CTAS: usize = 256;
+const NARROW_STATE_WORDS: usize = 8;
 const MXFP8_WIRE_GRID_CTAS_PER_SM: usize = 4;
 const MXFP8_WIRE_GROUPS_PER_WARP: usize = 8;
 const MXFP8_WIRE_WARPS_PER_CTA: usize = 8;
@@ -1038,16 +1043,75 @@ pub fn gdp_full_scratch_bytes(heads: usize, rows: usize) -> Result<usize> {
     checked_add(sum, two_o, "GDP full scratch total")
 }
 
+const fn uses_narrow_fused_decode(
+    num_heads: usize,
+    max_rows: usize,
+    mode: NemoChonkMqaMode,
+    topk: usize,
+) -> bool {
+    matches!(mode, NemoChonkMqaMode::Decode)
+        && max_rows > 0
+        && max_rows <= NARROW_HEAD_FUSED_MAX_ROWS
+        && num_heads > 0
+        && num_heads <= NARROW_HEAD_FUSED_MAX_HEADS
+        && matches!(topk, 512 | 1024 | 2048)
+}
+
+fn index_topk_supertile_tokens(
+    num_heads: usize,
+    max_pages: usize,
+    mode: NemoChonkMqaMode,
+    topk: usize,
+) -> Result<usize> {
+    let capacity_tokens = checked_mul(max_pages, PAGE_SIZE, "index_topk capacity_tokens")?;
+    let default_tokens = if mode == NemoChonkMqaMode::Prefill
+        && num_heads == INDEXER_MAX_HEADS
+        && topk <= 1024
+    {
+        let base = PAGED_INDEX_SUPERTILE_K_DEFAULT;
+        let complete_chunks = capacity_tokens / base;
+        if complete_chunks > 0 && !capacity_tokens.is_multiple_of(base) {
+            let balanced = checked_align_up(
+                capacity_tokens.div_ceil(complete_chunks),
+                PAGED_INDEX_TILE_BLOCK_K,
+            )?;
+            if balanced * 8 <= base * 9 {
+                balanced
+            } else {
+                base
+            }
+        } else {
+            base
+        }
+    } else {
+        PAGED_INDEX_SUPERTILE_K_DEFAULT
+    };
+    let capacity_aligned = checked_align_up(capacity_tokens, PAGED_INDEX_TILE_BLOCK_K)?;
+    Ok(default_tokens.min(capacity_aligned.max(PAGED_INDEX_TILE_BLOCK_K)))
+}
+
 /// Checked scratch bytes for `compile_nemochonk_index_topk_aot`, matching
 /// `b12x.integration.cuteafd.nemochonk_attn.nemochonk_index_topk_scratch_bytes`
-/// byte-for-byte for NemoChonk DSA geometries (`page_size=64`, `num_heads <= 32`,
-/// `topk in {512, 1024, 2048}`).
+/// byte-for-byte for all NemoChonk DSA geometries (`page_size=64`,
+/// `1 <= num_heads <= 64`, `topk in {512, 1024, 2048}`):
+///
+/// - Narrow-head decode (`mode == Decode`, `1 <= num_heads <= 8`, `max_rows <= 128`, `#970`):
+///   compact context-independent fused layout (`4,196,352 B` @ `m64` / `4,198,400 B` @ `m128`
+///   for `topk = 2048`).
+/// - Wide-head decode (`num_heads > 8` or `max_rows > 128`) and all prefill:
+///   deterministic tiled layout matching `_nemochonk_prepared_indexer_layout`.
 pub fn index_topk_scratch_bytes(
+    num_heads: usize,
     max_rows: usize,
     max_pages: usize,
     mode: NemoChonkMqaMode,
     topk: usize,
 ) -> Result<usize> {
+    if num_heads == 0 || num_heads > INDEXER_MAX_HEADS {
+        return Err(NemoChonkError::Invalid(
+            "index_topk scratch requires num_heads in 1..=64",
+        ));
+    }
     if max_rows == 0 || max_pages == 0 {
         return Err(NemoChonkError::Invalid(
             "index_topk scratch requires positive max_rows and max_pages",
@@ -1058,10 +1122,29 @@ pub fn index_topk_scratch_bytes(
             "NemoChonk index_topk topk must be 512, 1024, or 2048",
         ));
     }
-    let capacity_tokens = checked_mul(max_pages, PAGE_SIZE, "index_topk capacity_tokens")?;
-    let capacity_aligned = checked_align_up(capacity_tokens, PAGED_INDEX_TILE_BLOCK_K)?;
-    let supertile_tokens = PAGED_INDEX_SUPERTILE_K_DEFAULT
-        .min(capacity_aligned.max(PAGED_INDEX_TILE_BLOCK_K));
+    checked_mul(max_pages, PAGE_SIZE, "index_topk capacity_tokens")?;
+    if uses_narrow_fused_decode(num_heads, max_rows, mode, topk) {
+        let pack_bytes = checked_prod(
+            &[NARROW_AOT_GRID_CTAS, topk, 4],
+            "index_topk narrow fused pack",
+        )?;
+        let state_bytes = checked_prod(
+            &[max_rows, NARROW_STATE_WORDS, 4],
+            "index_topk narrow fused merge_state",
+        )?;
+        let mut cursor = 0usize;
+        let mut bump = |bytes: usize, what: &'static str| -> Result<()> {
+            cursor = checked_add(cursor, bytes, what)?;
+            cursor = checked_align_up(cursor, SCRATCH_ALIGN_BYTES)?;
+            Ok(())
+        };
+        bump(pack_bytes, "index_topk narrow fused pack_values")?;
+        bump(pack_bytes, "index_topk narrow fused pack_indices")?;
+        bump(state_bytes, "index_topk narrow fused merge_state")?;
+        return Ok(cursor);
+    }
+
+    let supertile_tokens = index_topk_supertile_tokens(num_heads, max_pages, mode, topk)?;
     let supertile_pages = (supertile_tokens / PAGE_SIZE).max(1);
     let max_chunks = max_pages.div_ceil(supertile_pages).max(1);
     let num_q_tiles = max_rows.div_ceil(PAGED_INDEX_TILE_BLOCK_Q);
@@ -1415,7 +1498,12 @@ pub struct NemoChonkIndexerDescriptor {
 
 impl NemoChonkIndexerDescriptor {
     pub fn new(hidden: usize, index_heads: usize, page_size: usize, topk: usize) -> Result<Self> {
-        if hidden == 0 || index_heads == 0 || page_size == 0 || !matches!(topk, 512 | 1024 | 2048) {
+        if hidden == 0
+            || index_heads == 0
+            || index_heads > INDEXER_MAX_HEADS
+            || page_size == 0
+            || !matches!(topk, 512 | 1024 | 2048)
+        {
             return Err(NemoChonkError::Invalid(
                 "invalid NemoChonk indexer descriptor parameters",
             ));
@@ -1504,7 +1592,7 @@ impl NemoChonkIndexerDescriptor {
         max_pages: usize,
         mode: NemoChonkMqaMode,
     ) -> Result<usize> {
-        index_topk_scratch_bytes(max_rows, max_pages, mode, self.topk)
+        index_topk_scratch_bytes(self.index_heads, max_rows, max_pages, mode, self.topk)
     }
 }
 
@@ -4113,7 +4201,19 @@ impl<'a> NemoChonkIndexTopK<'a> {
             return Err(NemoChonkError::Invalid("index_topk name/capacity"));
         }
         let g = &spec.geometry;
-        let runtime_sm_count = g["runtime_sm_count"].as_bool().unwrap_or(false);
+        let narrow_fused = uses_narrow_fused_decode(desc.index_heads, max_rows, mode, desc.topk);
+        let expected_route = match mode {
+            NemoChonkMqaMode::Prefill => "packed_contiguous",
+            NemoChonkMqaMode::Decode if narrow_fused => "paged_fused",
+            NemoChonkMqaMode::Decode => "paged_tiled",
+        };
+        let expected_runtime_sm_count = expected_route == "paged_tiled" && max_rows < DECODE_ROWS;
+        let runtime_sm_count = g["runtime_sm_count"]
+            .as_bool()
+            .ok_or(NemoChonkError::Invalid("index_topk missing runtime_sm_count"))?;
+        if runtime_sm_count != expected_runtime_sm_count {
+            return Err(NemoChonkError::Invalid("index_topk runtime_sm_count mismatch"));
+        }
         let ptrs = Self::expected_pointers(live_rows);
         check_abi_pointers_and_scalars(
             spec,
@@ -4126,6 +4226,11 @@ impl<'a> NemoChonkIndexTopK<'a> {
             .and_then(|v| usize::try_from(v).ok())
             .filter(|&v| v > 0)
             .ok_or(NemoChonkError::Invalid("index_topk missing max_pages"))?;
+        let expected_supertile = if narrow_fused {
+            0
+        } else {
+            index_topk_supertile_tokens(desc.index_heads, max_pages, mode, desc.topk)?
+        };
         if g["num_heads"].as_u64() != Some(desc.index_heads as u64)
             || g["head_dim"].as_u64() != Some(INDEX_HEAD_DIM as u64)
             || g["topk"].as_u64() != Some(desc.topk as u64)
@@ -4133,11 +4238,13 @@ impl<'a> NemoChonkIndexTopK<'a> {
             || g["mode"].as_str() != Some(mode.as_str())
             || g["output_index_space"].as_str() != Some(output_space.as_str())
             || g["deterministic"].as_bool() != Some(true)
-            || g["route"].as_str() == Some("paged_fused")
+            || g["route"].as_str() != Some(expected_route)
+            || g["supertile_tokens"].as_u64() != Some(expected_supertile as u64)
         {
             return Err(NemoChonkError::Invalid("index_topk manifest geometry mismatch"));
         }
-        let expected_scratch = index_topk_scratch_bytes(max_rows, max_pages, mode, desc.topk)?;
+        let expected_scratch =
+            index_topk_scratch_bytes(desc.index_heads, max_rows, max_pages, mode, desc.topk)?;
         if spec.scratch.len() != 1
             || spec.scratch.get("scratch") != Some(&(expected_scratch as u64))
         {
@@ -6003,6 +6110,7 @@ mod tests {
         assert_eq!(idx.topk(), INDEX_TOPK);
         assert!(NemoChonkIndexerDescriptor::new(0, 8, 64, 2048).is_err());
         assert!(NemoChonkIndexerDescriptor::new(5632, 0, 64, 2048).is_err());
+        assert!(NemoChonkIndexerDescriptor::new(5632, 65, 64, 2048).is_err());
         assert!(NemoChonkIndexerDescriptor::new(5632, 8, 0, 2048).is_err());
         assert!(NemoChonkIndexerDescriptor::new(5632, 8, 64, 777).is_err());
         assert!(matches!(
@@ -6109,33 +6217,132 @@ mod tests {
                 + 2 * checked_align_up(128 * 2560 * 2, 1024).unwrap()
         );
 
-        // Index Top-K scratch bytes (measured verbatim against b12x nemochonk_index_topk_scratch_bytes)
+        // Index Top-K scratch bytes (measured verbatim against b12x nemochonk_index_topk_scratch_bytes @ 8906dc777a21)
+        // Narrow-head decode (#970: 1..=8 heads, max_rows <= 128 -> compact context-independent fused layout)
         assert_eq!(
-            index_topk_scratch_bytes(64, 32, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            index_topk_scratch_bytes(1, 1, 32, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            4_195_328
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(4, 32, 32, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            4_195_328
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(4, 64, 32, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            4_196_352
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(4, 64, 256, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            4_196_352
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(4, 64, 2048, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            4_196_352
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(4, 64, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            4_196_352
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(4, 128, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            4_198_400
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(8, 64, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            4_196_352
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(8, 128, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            4_198_400
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(8, 64, 16_384, NemoChonkMqaMode::Decode, 1024).unwrap(),
+            2_099_200
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(8, 128, 16_384, NemoChonkMqaMode::Decode, 1024).unwrap(),
+            2_101_248
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(8, 64, 16_384, NemoChonkMqaMode::Decode, 512).unwrap(),
+            1_050_624
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(8, 128, 16_384, NemoChonkMqaMode::Decode, 512).unwrap(),
+            1_052_672
+        );
+        // Narrow-head decode above 128 rows & wide-head decode (>8 heads) -> tiled formula
+        assert_eq!(
+            index_topk_scratch_bytes(4, 129, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            27_315_200
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(8, 256, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            46_140_416
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(9, 64, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            11_537_408
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(16, 32, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            5_770_240
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(16, 64, 32, NemoChonkMqaMode::Decode, 2048).unwrap(),
             1_575_936
         );
         assert_eq!(
-            index_topk_scratch_bytes(64, 256, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            index_topk_scratch_bytes(16, 64, 256, NemoChonkMqaMode::Decode, 2048).unwrap(),
             5_245_952
         );
         assert_eq!(
-            index_topk_scratch_bytes(64, 2048, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            index_topk_scratch_bytes(16, 64, 2048, NemoChonkMqaMode::Decode, 2048).unwrap(),
             11_537_408
         );
         assert_eq!(
-            index_topk_scratch_bytes(64, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            index_topk_scratch_bytes(16, 64, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
             11_537_408
         );
         assert_eq!(
-            index_topk_scratch_bytes(128, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            index_topk_scratch_bytes(16, 128, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
             23_071_744
         );
         assert_eq!(
-            index_topk_scratch_bytes(4096, 256, NemoChonkMqaMode::Prefill, 2048).unwrap(),
+            index_topk_scratch_bytes(32, 64, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            11_537_408
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(32, 128, 16_384, NemoChonkMqaMode::Decode, 2048).unwrap(),
+            23_071_744
+        );
+        // Prefill (all head counts -> packed_contiguous tiled formula)
+        assert_eq!(
+            index_topk_scratch_bytes(4, 4096, 256, NemoChonkMqaMode::Prefill, 2048).unwrap(),
             337_740_800
         );
         assert_eq!(
-            index_topk_scratch_bytes(4096, 16_384, NemoChonkMqaMode::Prefill, 2048).unwrap(),
+            index_topk_scratch_bytes(4, 4096, 16_384, NemoChonkMqaMode::Prefill, 2048).unwrap(),
+            742_556_672
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(8, 4096, 256, NemoChonkMqaMode::Prefill, 2048).unwrap(),
+            337_740_800
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(8, 4096, 16_384, NemoChonkMqaMode::Prefill, 2048).unwrap(),
+            742_556_672
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(8, 4096, 16_384, NemoChonkMqaMode::Prefill, 1024).unwrap(),
+            641_893_376
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(8, 4096, 16_384, NemoChonkMqaMode::Prefill, 512).unwrap(),
+            591_561_728
+        );
+        assert_eq!(
+            index_topk_scratch_bytes(32, 4096, 16_384, NemoChonkMqaMode::Prefill, 2048).unwrap(),
             742_556_672
         );
 
@@ -6173,15 +6380,21 @@ mod tests {
             gdp_full_scratch_bytes(40, usize::MAX),
             Err(NemoChonkError::Overflow(_))
         ));
+        assert!(index_topk_scratch_bytes(0, 64, 16_384, NemoChonkMqaMode::Decode, 2048).is_err());
+        assert!(index_topk_scratch_bytes(65, 64, 16_384, NemoChonkMqaMode::Decode, 2048).is_err());
         assert!(matches!(
-            index_topk_scratch_bytes(usize::MAX, 16_384, NemoChonkMqaMode::Decode, 2048),
+            index_topk_scratch_bytes(4, usize::MAX, 16_384, NemoChonkMqaMode::Decode, 2048),
             Err(NemoChonkError::Overflow(_))
         ));
         assert!(matches!(
-            index_topk_scratch_bytes(64, usize::MAX, NemoChonkMqaMode::Decode, 2048),
+            index_topk_scratch_bytes(4, 64, usize::MAX, NemoChonkMqaMode::Decode, 2048),
             Err(NemoChonkError::Overflow(_))
         ));
-        assert!(index_topk_scratch_bytes(64, 128, NemoChonkMqaMode::Decode, 777).is_err());
+        assert!(matches!(
+            index_topk_scratch_bytes(16, 64, usize::MAX, NemoChonkMqaMode::Decode, 2048),
+            Err(NemoChonkError::Overflow(_))
+        ));
+        assert!(index_topk_scratch_bytes(4, 64, 128, NemoChonkMqaMode::Decode, 777).is_err());
         assert!(matches!(
             sparse_mqa_scratch_bytes(32, usize::MAX, NemoChonkMqaMode::Decode, None),
             Err(NemoChonkError::Overflow(_))
@@ -6562,9 +6775,10 @@ mod tests {
         )
         .is_err());
 
-        // 3. Index Top-K decode m64 live
+        // 3. Index Top-K: narrow-head deterministic paged_fused (#970), wide-head paged_tiled, and prefill packed_contiguous
         let idx = NemoChonkIndexerDescriptor::from_geometry(NemoChonkGeometry::NANO);
         let idx_scratch = idx.topk_scratch_bytes(64, 16_384, NemoChonkMqaMode::Decode).unwrap() as u64;
+        assert_eq!(idx_scratch, 4_196_352);
         let idx_spec = make_spec(
             idx.topk_program_name(NemoChonkMqaMode::Decode, 64, NemoChonkIndexSpace::Logical, true)
                 .unwrap(),
@@ -6579,9 +6793,10 @@ mod tests {
                 "max_rows": 64,
                 "max_pages": 16384,
                 "mode": "decode",
-                "route": "paged_tiled",
+                "route": "paged_fused",
                 "output_index_space": "logical",
                 "deterministic": true,
+                "supertile_tokens": 0,
                 "runtime_sm_count": false,
                 "live_rows": true,
             }),
@@ -6595,8 +6810,49 @@ mod tests {
             true,
         )
         .unwrap();
+
+        // Flash H=8 m128 narrow-head deterministic paged_fused
+        let flash_idx = NemoChonkIndexerDescriptor::from_geometry(NemoChonkGeometry::FLASH);
+        let flash_idx_scratch =
+            flash_idx.topk_scratch_bytes(128, 16_384, NemoChonkMqaMode::Decode).unwrap() as u64;
+        assert_eq!(flash_idx_scratch, 4_198_400);
+        let flash_idx_spec = make_spec(
+            flash_idx
+                .topk_program_name(NemoChonkMqaMode::Decode, 128, NemoChonkIndexSpace::Logical, true)
+                .unwrap(),
+            NemoChonkIndexTopK::expected_pointers(true),
+            b"iii",
+            128,
+            Some(flash_idx_scratch),
+            json!({
+                "num_heads": 8,
+                "head_dim": 128,
+                "topk": 2048,
+                "max_rows": 128,
+                "max_pages": 16384,
+                "mode": "decode",
+                "route": "paged_fused",
+                "output_index_space": "logical",
+                "deterministic": true,
+                "supertile_tokens": 0,
+                "runtime_sm_count": false,
+                "live_rows": true,
+            }),
+        );
+        NemoChonkIndexTopK::validate_spec(
+            &flash_idx_spec,
+            flash_idx,
+            NemoChonkMqaMode::Decode,
+            128,
+            NemoChonkIndexSpace::Logical,
+            true,
+        )
+        .unwrap();
+
+        // Fail-closed negative cases on narrow-head paged_fused:
+        // (a) deterministic=false MUST be rejected
         let mut non_det = idx_spec.clone();
-        non_det.geometry["route"] = json!("paged_fused");
+        non_det.geometry["deterministic"] = json!(false);
         assert!(NemoChonkIndexTopK::validate_spec(
             &non_det,
             idx,
@@ -6604,6 +6860,250 @@ mod tests {
             64,
             NemoChonkIndexSpace::Logical,
             true,
+        )
+        .is_err());
+        // (b) stale paged_tiled route on narrow-head decode MUST be rejected
+        let mut stale_tiled = idx_spec.clone();
+        stale_tiled.geometry["route"] = json!("paged_tiled");
+        assert!(NemoChonkIndexTopK::validate_spec(
+            &stale_tiled,
+            idx,
+            NemoChonkMqaMode::Decode,
+            64,
+            NemoChonkIndexSpace::Logical,
+            true,
+        )
+        .is_err());
+        // (c) runtime_sm_count=true on narrow-head paged_fused MUST be rejected (3-scalar ABI preserved)
+        let mut bad_sm_count = idx_spec.clone();
+        bad_sm_count.geometry["runtime_sm_count"] = json!(true);
+        bad_sm_count.scalar_kinds = b"iiii".to_vec();
+        assert!(NemoChonkIndexTopK::validate_spec(
+            &bad_sm_count,
+            idx,
+            NemoChonkMqaMode::Decode,
+            64,
+            NemoChonkIndexSpace::Logical,
+            true,
+        )
+        .is_err());
+        // (d) non-zero supertile_tokens on narrow-head paged_fused MUST be rejected
+        let mut bad_supertile = idx_spec.clone();
+        bad_supertile.geometry["supertile_tokens"] = json!(32768);
+        assert!(NemoChonkIndexTopK::validate_spec(
+            &bad_supertile,
+            idx,
+            NemoChonkMqaMode::Decode,
+            64,
+            NemoChonkIndexSpace::Logical,
+            true,
+        )
+        .is_err());
+        // (e) unknown route MUST be rejected
+        let mut bad_route = idx_spec.clone();
+        bad_route.geometry["route"] = json!("unexpected_route");
+        assert!(NemoChonkIndexTopK::validate_spec(
+            &bad_route,
+            idx,
+            NemoChonkMqaMode::Decode,
+            64,
+            NemoChonkIndexSpace::Logical,
+            true,
+        )
+        .is_err());
+
+        // Wide-head decode (H=16 > 8): accepts paged_tiled and REJECTS paged_fused!
+        let wide_idx = NemoChonkIndexerDescriptor::new(5632, 16, 64, 2048).unwrap();
+        let wide_scratch =
+            wide_idx.topk_scratch_bytes(64, 16_384, NemoChonkMqaMode::Decode).unwrap() as u64;
+        assert_eq!(wide_scratch, 11_537_408);
+        let wide_spec = make_spec(
+            wide_idx
+                .topk_program_name(NemoChonkMqaMode::Decode, 64, NemoChonkIndexSpace::Logical, true)
+                .unwrap(),
+            NemoChonkIndexTopK::expected_pointers(true),
+            b"iii",
+            64,
+            Some(wide_scratch),
+            json!({
+                "num_heads": 16,
+                "head_dim": 128,
+                "topk": 2048,
+                "max_rows": 64,
+                "max_pages": 16384,
+                "mode": "decode",
+                "route": "paged_tiled",
+                "output_index_space": "logical",
+                "deterministic": true,
+                "supertile_tokens": 32768,
+                "runtime_sm_count": false,
+                "live_rows": true,
+            }),
+        );
+        NemoChonkIndexTopK::validate_spec(
+            &wide_spec,
+            wide_idx,
+            NemoChonkMqaMode::Decode,
+            64,
+            NemoChonkIndexSpace::Logical,
+            true,
+        )
+        .unwrap();
+        let mut wide_fused = wide_spec.clone();
+        wide_fused.geometry["route"] = json!("paged_fused");
+        assert!(NemoChonkIndexTopK::validate_spec(
+            &wide_fused,
+            wide_idx,
+            NemoChonkMqaMode::Decode,
+            64,
+            NemoChonkIndexSpace::Logical,
+            true,
+        )
+        .is_err());
+
+        // Wide-head decode below 64 rows (H=16, m=32) requires runtime_sm_count=true (4 scalars "iiii"),
+        // whereas narrow-head decode below 64 rows (H=4, m=32) stays paged_fused with runtime_sm_count=false ("iii").
+        let wide_m32_scratch =
+            wide_idx.topk_scratch_bytes(32, 16_384, NemoChonkMqaMode::Decode).unwrap() as u64;
+        assert_eq!(wide_m32_scratch, 5_770_240);
+        let wide_m32_spec = make_spec(
+            wide_idx
+                .topk_program_name(NemoChonkMqaMode::Decode, 32, NemoChonkIndexSpace::Logical, false)
+                .unwrap(),
+            NemoChonkIndexTopK::expected_pointers(false),
+            b"iiii",
+            32,
+            Some(wide_m32_scratch),
+            json!({
+                "num_heads": 16,
+                "head_dim": 128,
+                "topk": 2048,
+                "max_rows": 32,
+                "max_pages": 16384,
+                "mode": "decode",
+                "route": "paged_tiled",
+                "output_index_space": "logical",
+                "deterministic": true,
+                "supertile_tokens": 32768,
+                "runtime_sm_count": true,
+            }),
+        );
+        NemoChonkIndexTopK::validate_spec(
+            &wide_m32_spec,
+            wide_idx,
+            NemoChonkMqaMode::Decode,
+            32,
+            NemoChonkIndexSpace::Logical,
+            false,
+        )
+        .unwrap();
+        let mut wide_m32_no_sm = wide_m32_spec.clone();
+        wide_m32_no_sm.geometry["runtime_sm_count"] = json!(false);
+        wide_m32_no_sm.scalar_kinds = b"iii".to_vec();
+        assert!(NemoChonkIndexTopK::validate_spec(
+            &wide_m32_no_sm,
+            wide_idx,
+            NemoChonkMqaMode::Decode,
+            32,
+            NemoChonkIndexSpace::Logical,
+            false,
+        )
+        .is_err());
+
+        // Narrow-head decode above 128 rows (H=4, m=129) falls back to paged_tiled and rejects paged_fused.
+        let narrow_m129_scratch =
+            idx.topk_scratch_bytes(129, 16_384, NemoChonkMqaMode::Decode).unwrap() as u64;
+        assert_eq!(narrow_m129_scratch, 27_315_200);
+        let narrow_m129_spec = make_spec(
+            idx.topk_program_name(NemoChonkMqaMode::Decode, 129, NemoChonkIndexSpace::Logical, false)
+                .unwrap(),
+            NemoChonkIndexTopK::expected_pointers(false),
+            b"iii",
+            129,
+            Some(narrow_m129_scratch),
+            json!({
+                "num_heads": 4,
+                "head_dim": 128,
+                "topk": 2048,
+                "max_rows": 129,
+                "max_pages": 16384,
+                "mode": "decode",
+                "route": "paged_tiled",
+                "output_index_space": "logical",
+                "deterministic": true,
+                "supertile_tokens": 32768,
+                "runtime_sm_count": false,
+            }),
+        );
+        NemoChonkIndexTopK::validate_spec(
+            &narrow_m129_spec,
+            idx,
+            NemoChonkMqaMode::Decode,
+            129,
+            NemoChonkIndexSpace::Logical,
+            false,
+        )
+        .unwrap();
+        let mut narrow_m129_fused = narrow_m129_spec.clone();
+        narrow_m129_fused.geometry["route"] = json!("paged_fused");
+        assert!(NemoChonkIndexTopK::validate_spec(
+            &narrow_m129_fused,
+            idx,
+            NemoChonkMqaMode::Decode,
+            129,
+            NemoChonkIndexSpace::Logical,
+            false,
+        )
+        .is_err());
+
+        // Prefill (H=4 m4096): accepts packed_contiguous and REJECTS paged_fused!
+        let prefill_scratch =
+            idx.topk_scratch_bytes(4096, 16_384, NemoChonkMqaMode::Prefill).unwrap() as u64;
+        assert_eq!(prefill_scratch, 742_556_672);
+        let prefill_spec = make_spec(
+            idx.topk_program_name(
+                NemoChonkMqaMode::Prefill,
+                4096,
+                NemoChonkIndexSpace::Logical,
+                false,
+            )
+            .unwrap(),
+            NemoChonkIndexTopK::expected_pointers(false),
+            b"iii",
+            4096,
+            Some(prefill_scratch),
+            json!({
+                "num_heads": 4,
+                "head_dim": 128,
+                "topk": 2048,
+                "max_rows": 4096,
+                "max_pages": 16384,
+                "mode": "prefill",
+                "route": "packed_contiguous",
+                "output_index_space": "logical",
+                "deterministic": true,
+                "supertile_tokens": 32768,
+                "runtime_sm_count": false,
+            }),
+        );
+        NemoChonkIndexTopK::validate_spec(
+            &prefill_spec,
+            idx,
+            NemoChonkMqaMode::Prefill,
+            4096,
+            NemoChonkIndexSpace::Logical,
+            false,
+        )
+        .unwrap();
+        let mut prefill_fused = prefill_spec.clone();
+        prefill_fused.geometry["route"] = json!("paged_fused");
+        assert!(NemoChonkIndexTopK::validate_spec(
+            &prefill_fused,
+            idx,
+            NemoChonkMqaMode::Prefill,
+            4096,
+            NemoChonkIndexSpace::Logical,
+            false,
         )
         .is_err());
 
@@ -6974,6 +7474,138 @@ mod tests {
                 "Python/Rust program inventory drift for {:?}",
                 cli_args
             );
+        }
+    }
+
+    fn spec_from_manifest_record(entry: &serde_json::Value) -> ProgramSpec {
+        let pointers = entry["pointers"]
+            .as_array()
+            .expect("manifest pointers array")
+            .iter()
+            .map(|p| p["name"].as_str().expect("pointer name").to_owned())
+            .collect();
+        let scalar_kinds = entry["scalars"]
+            .as_array()
+            .expect("manifest scalars array")
+            .iter()
+            .map(|s| match s["type"].as_str().expect("scalar type") {
+                "int32" => b'i',
+                "int64" => b'l',
+                "float32" => b'f',
+                other => panic!("unexpected scalar type {other}"),
+            })
+            .collect();
+        let scratch = entry["scratch_bytes_at_capacity"]
+            .as_object()
+            .expect("manifest scratch_bytes_at_capacity object")
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_u64().expect("scratch u64")))
+            .collect();
+        ProgramSpec {
+            name: entry["name"].as_str().expect("program name").to_owned(),
+            pointers,
+            scalar_kinds,
+            scratch,
+            capacity_rows: entry["capacity_rows"].as_u64().expect("capacity_rows") as u32,
+            geometry: entry["geometry"].clone(),
+        }
+    }
+
+    fn validate_exported_manifest_record(entry: &serde_json::Value) {
+        let spec = spec_from_manifest_record(entry);
+        let op = entry["op"].as_str().expect("record op");
+        let params = &entry["params"];
+        let live_rows = params["live_rows"].as_bool().unwrap_or(false);
+        let max_rows = params["max_rows"].as_u64().expect("max_rows") as usize;
+        let mode = match params["mode"].as_str().expect("mode") {
+            "decode" => NemoChonkMqaMode::Decode,
+            "prefill" => NemoChonkMqaMode::Prefill,
+            other => panic!("unexpected mode {other}"),
+        };
+        match op {
+            "index_topk" => {
+                let heads = params["num_heads"].as_u64().expect("num_heads") as usize;
+                let topk = params["topk"].as_u64().expect("topk") as usize;
+                let space = match params["output_index_space"].as_str().expect("space") {
+                    "logical" => NemoChonkIndexSpace::Logical,
+                    "physical" => NemoChonkIndexSpace::Physical,
+                    other => panic!("unexpected index space {other}"),
+                };
+                let hidden = if heads <= 4 { 3072 } else { 5632 };
+                let desc = NemoChonkIndexerDescriptor::new(hidden, heads, PAGE_SIZE, topk).unwrap();
+                NemoChonkIndexTopK::validate_spec(&spec, desc, mode, max_rows, space, live_rows)
+                    .unwrap_or_else(|e| panic!("{} failed validate_spec: {e}", spec.name));
+            }
+            "sparse_mqa" => {
+                let q_heads = params["num_q_heads"].as_u64().expect("num_q_heads") as usize;
+                let kv_format = match params["kv_format"].as_str().expect("kv_format") {
+                    "fp8" => NemoChonkKvFormat::Fp8,
+                    "bf16" => NemoChonkKvFormat::Bf16,
+                    other => panic!("unexpected kv_format {other}"),
+                };
+                let selection = match params["selection_mode"].as_str().expect("selection_mode") {
+                    "sparse" => NemoChonkSelectionMode::Sparse,
+                    "dense" => NemoChonkSelectionMode::Dense,
+                    other => panic!("unexpected selection_mode {other}"),
+                };
+                let page_size = params["page_size"].as_u64().expect("page_size") as usize;
+                let topk = params["topk"].as_u64().expect("topk") as usize;
+                let desc = NemoChonkMqaDescriptor::new(q_heads, kv_format, page_size, topk).unwrap();
+                NemoChonkSparseMqa::validate_spec(&spec, desc, mode, selection, max_rows, live_rows)
+                    .unwrap_or_else(|e| panic!("{} failed validate_spec: {e}", spec.name));
+            }
+            other => panic!("unexpected op in manifest check: {other}"),
+        }
+    }
+
+    #[test]
+    fn exported_manifest_records_validate_against_rust_index_topk_and_sparse_mqa() {
+        let sample_records = vec![
+            json!({
+                "name": "nemochonk_index_topk_decode_h4_m64_live",
+                "op": "index_topk",
+                "params": {"max_rows": 64, "num_heads": 4, "max_pages": 16384, "mode": "decode", "topk": 2048, "output_index_space": "logical", "live_rows": true},
+                "geometry": {"num_heads": 4, "head_dim": 128, "topk": 2048, "max_rows": 64, "max_pages": 16384, "mode": "decode", "route": "paged_fused", "output_index_space": "logical", "deterministic": true, "supertile_tokens": 0, "runtime_sm_count": false, "live_rows": true},
+                "pointers": [{"name": "q_fp8"}, {"name": "weights"}, {"name": "index_k_cache"}, {"name": "page_table"}, {"name": "cache_lengths"}, {"name": "output_indices"}, {"name": "scratch"}, {"name": "live_rows_ptr"}],
+                "scalars": [{"name": "rows", "type": "int32"}, {"name": "table_width", "type": "int32"}, {"name": "table_stride", "type": "int32"}],
+                "capacity_rows": 64,
+                "scratch_bytes_at_capacity": {"scratch": 4196352}
+            }),
+            json!({
+                "name": "nemochonk_index_topk_decode_h8_m128_live",
+                "op": "index_topk",
+                "params": {"max_rows": 128, "num_heads": 8, "max_pages": 16384, "mode": "decode", "topk": 2048, "output_index_space": "logical", "live_rows": true},
+                "geometry": {"num_heads": 8, "head_dim": 128, "topk": 2048, "max_rows": 128, "max_pages": 16384, "mode": "decode", "route": "paged_fused", "output_index_space": "logical", "deterministic": true, "supertile_tokens": 0, "runtime_sm_count": false, "live_rows": true},
+                "pointers": [{"name": "q_fp8"}, {"name": "weights"}, {"name": "index_k_cache"}, {"name": "page_table"}, {"name": "cache_lengths"}, {"name": "output_indices"}, {"name": "scratch"}, {"name": "live_rows_ptr"}],
+                "scalars": [{"name": "rows", "type": "int32"}, {"name": "table_width", "type": "int32"}, {"name": "table_stride", "type": "int32"}],
+                "capacity_rows": 128,
+                "scratch_bytes_at_capacity": {"scratch": 4198400}
+            }),
+            json!({
+                "name": "nemochonk_sparse_mqa_fp8_decode_h32_m128_live",
+                "op": "sparse_mqa",
+                "params": {"max_rows": 128, "num_q_heads": 32, "kv_format": "fp8", "mode": "decode", "selection_mode": "sparse", "page_size": 64, "topk": 2048, "num_splits": 8, "live_rows": true},
+                "geometry": {"num_q_heads": 32, "num_kv_heads": 1, "head_dim": 256, "max_rows": 128, "kv_format": "fp8", "mode": "decode", "selection_mode": "sparse", "page_size": 64, "topk": 2048, "num_splits": 8, "tile_n": 64, "has_cache_seqlens": true, "store_lse": false, "row_bytes": 528, "page_bytes": 33792, "live_rows": true},
+                "pointers": [{"name": "query"}, {"name": "kv_cache"}, {"name": "block_table"}, {"name": "request_ids"}, {"name": "topk_indices"}, {"name": "cache_seqlens"}, {"name": "output"}, {"name": "scratch"}, {"name": "live_rows_ptr"}],
+                "scalars": [{"name": "rows", "type": "int32"}, {"name": "num_cache_pages", "type": "int64"}, {"name": "table_batch", "type": "int32"}, {"name": "table_width", "type": "int32"}, {"name": "topk_width", "type": "int32"}, {"name": "sm_scale", "type": "float32"}],
+                "capacity_rows": 128,
+                "scratch_bytes_at_capacity": {"scratch": 33685504}
+            }),
+        ];
+        for entry in &sample_records {
+            validate_exported_manifest_record(entry);
+        }
+
+        if let Ok(path) = std::env::var("CUTEAFD_TEST_NEMOCHONK_MANIFEST") {
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {path}: {e}"));
+            let manifest: serde_json::Value =
+                serde_json::from_str(&text).expect("manifest JSON");
+            let programs = manifest["programs"].as_array().expect("programs array");
+            assert!(!programs.is_empty(), "manifest programs must not be empty");
+            for entry in programs {
+                validate_exported_manifest_record(entry);
+            }
         }
     }
 }

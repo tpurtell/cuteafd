@@ -858,6 +858,48 @@ fn exact_rfc_42b_kv_indexer_and_gdp_state_math() {
     assert_eq!(gdp_nano_2.replay_bytes(128).unwrap() * 2, gdp_nano_1.replay_bytes(128).unwrap());
     assert_eq!(gdp_flash_2.slot_bytes().unwrap() * 2, gdp_flash_1.slot_bytes().unwrap());
     assert_eq!(gdp_flash_2.replay_bytes(128).unwrap() * 2, gdp_flash_1.replay_bytes(128).unwrap());
+
+    // #970 narrow-head fused decode indexer scratch (4.0 MiB) vs Sparse MQA decode scratch & tiled fallback:
+    // Nano (H_idx=4, H_q=16) and Flash (H_idx=8, H_q=32) at m64/m128 decode use compact 4,196,352 / 4,198,400 B
+    // indexer scratch, so decode attention_scratch is bounded by Sparse MQA (8/16/32 MiB) rather than 11/22 MiB tiled.
+    use crate::families::nemochonk::workspace::{Phase, RankStep};
+    let nano_step = RankStep {
+        cfg: &nano,
+        gdp: gdp_nano_1,
+        ranks: 1,
+        has_dsa: true,
+        context: 1_048_576,
+        drafter: true,
+    };
+    assert_eq!(nano_step.attention_scratch(Phase::Decode, 64).unwrap(), 8_421_376);
+    assert_eq!(nano_step.attention_scratch(Phase::Decode, 128).unwrap(), 16_842_752);
+    assert_eq!(nano_step.attention_scratch(Phase::Prefill, 4096).unwrap(), 742_556_672);
+
+    let flash_step = RankStep {
+        cfg: &flash,
+        gdp: gdp_flash_1,
+        ranks: 1,
+        has_dsa: true,
+        context: 1_048_576,
+        drafter: true,
+    };
+    assert_eq!(flash_step.attention_scratch(Phase::Decode, 64).unwrap(), 16_842_752);
+    assert_eq!(flash_step.attention_scratch(Phase::Decode, 128).unwrap(), 33_685_504);
+    assert_eq!(flash_step.attention_scratch(Phase::Prefill, 4096).unwrap(), 742_556_672);
+
+    // Wide-head indexer (>8 heads) falls back to tiled decode scratch (11,537,408 B > 8,421,376 B Nano MQA m64).
+    let mut wide_nano = nano.clone();
+    wide_nano.dsa.n_heads = 16;
+    let wide_step = RankStep {
+        cfg: &wide_nano,
+        gdp: gdp_nano_1,
+        ranks: 1,
+        has_dsa: true,
+        context: 1_048_576,
+        drafter: true,
+    };
+    assert_eq!(wide_step.attention_scratch(Phase::Decode, 64).unwrap(), 11_537_408);
+    assert_eq!(wide_step.attention_scratch(Phase::Decode, 128).unwrap(), 23_071_744);
 }
 
 #[test]
