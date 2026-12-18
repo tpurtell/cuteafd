@@ -61,9 +61,9 @@ script suite (scripts/tests and python/tests) run. The complete --scripts suite
 also runs --mcq; supplying a focused --scripts TARGET (e.g. python/tests or a
 single file/node) does not. --mcq runs ALL quantization/tests/test_mcq_*.py files in a checkout-matched, already
 installed dev image (CPU-only, offline, read-only source, isolated HOME/tmp).
-No other quantization/tests modules are covered: they need the separate pinned
-quantization coordinator environment. This is an explicit suite, not a filter
-on --scripts TARGET. The gate never pulls or installs the image. In --base
+No other quantization/tests modules are covered: test_hub_requirements.py
+needs the pinned publication huggingface_hub, which the dev image lacks. This
+is an explicit suite, not a filter on --scripts TARGET. The gate never pulls or installs the image. In --base
 mode only, a legacy base whose pinned commit has no MCQ tests or no dev
 toolchain identity script is reported as not_present (empty baseline); the
 head must still run MCQ, and any real base runner or collection failure is

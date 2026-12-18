@@ -245,16 +245,8 @@ python/tools/_v41_expert_native.py	python/tools/lib/_v41_expert_native.py
 python/tools/analyze_expert_reduction_replay.py	python/tools/bench/analyze_expert_reduction_replay.py
 python/tools/bench_real_full_mtp_acceptance.py	python/tools/bench/bench_real_full_mtp_acceptance.py
 python/tools/bench_v41_dense_plans.py	python/tools/bench/bench_v41_dense_plans.py
-python/tools/build_ds4_flash_calibration_corpus.py	python/tools/qualify/deepseek_v4/build_ds4_flash_calibration_corpus.py
-python/tools/build_ds4_flash_route_alignment_extension.py	python/tools/qualify/deepseek_v4/build_ds4_flash_route_alignment_extension.py
-python/tools/build_ds4_flash_route_coverage_extension.py	python/tools/qualify/deepseek_v4/build_ds4_flash_route_coverage_extension.py
-python/tools/build_ds4_flash_token_route_coverage_extension.py	python/tools/qualify/deepseek_v4/build_ds4_flash_token_route_coverage_extension.py
 python/tools/check_native_rdma_build.py	python/tools/aot/check_native_rdma_build.py
-python/tools/collect_ds4_flash_calibration_activations.py	python/tools/qualify/deepseek_v4/collect_ds4_flash_calibration_activations.py
-python/tools/collect_ds4_flash_route_distribution.py	python/tools/qualify/deepseek_v4/collect_ds4_flash_route_distribution.py
 python/tools/collect_expert_route_bank.py	python/tools/bench/collect_expert_route_bank.py
-python/tools/compare_ds4_flash_exl3_control.py	python/tools/qualify/deepseek_v4/compare_ds4_flash_exl3_control.py
-python/tools/compare_flash_quant_benchmarks.py	python/tools/bench/compare_flash_quant_benchmarks.py
 python/tools/compare_v41_expert_upstream.py	python/tools/qualify/deepseek_v41/compare_v41_expert_upstream.py
 python/tools/compare_v41_index_native.py	python/tools/qualify/deepseek_v41/compare_v41_index_native.py
 python/tools/compare_v41_index_topk.py	python/tools/qualify/deepseek_v41/compare_v41_index_topk.py
@@ -279,7 +271,6 @@ python/tools/export_b12x_v41_slices_aot.py	python/tools/aot/export_b12x_slices_a
 python/tools/package_fp8_moe_aot.py	python/tools/aot/package_fp8_moe_aot.py
 python/tools/package_v41_exl3_aot.py	python/tools/aot/package_exl3_aot.py
 python/tools/plan_expert_reduction_replay.py	python/tools/bench/plan_expert_reduction_replay.py
-python/tools/prepare_ds4_hf_publication.py	python/tools/hf/prepare_ds4_hf_publication.py
 python/tools/qualify_glmf_programs.py	python/tools/qualify/glm5_flash/qualify_glmf_programs.py
 python/tools/qualify_v41_attention_batch_aot.py	python/tools/qualify/deepseek_v41/qualify_v41_attention_batch_aot.py
 python/tools/qualify_v41_draft_expert_slices.py	python/tools/qualify/deepseek_v41/qualify_v41_draft_expert_slices.py
@@ -306,12 +297,8 @@ python/tools/qualify_v41_tp2_handles.py	python/tools/qualify/deepseek_v41/qualif
 python/tools/qualify_v41_tp2_numerics.py	python/tools/qualify/deepseek_v41/qualify_v41_tp2_numerics.py
 python/tools/qualify_v41_tp2_reduction.py	python/tools/qualify/deepseek_v41/qualify_v41_tp2_reduction.py
 python/tools/relink_v41_expert_candidate.py	python/tools/aot/relink_v41_expert_candidate.py
-python/tools/stage_ds4_hf_snapshot.py	python/tools/hf/stage_ds4_hf_snapshot.py
 python/tools/summarize_openai_metrics_capture.py	python/tools/bench/summarize_openai_metrics_capture.py
-python/tools/sync_ds4_hf_snapshot.py	python/tools/hf/sync_ds4_hf_snapshot.py
 python/tools/v41_spark_tp3_launch_geometry.py	python/tools/lib/v41_spark_tp3_launch_geometry.py
-python/tools/validate_ds4_exl3_checkpoint_layer.py	python/tools/qualify/deepseek_v4/validate_ds4_exl3_checkpoint_layer.py
-python/tools/validate_ds4_exl3_retained_native.py	python/tools/qualify/deepseek_v4/validate_ds4_exl3_retained_native.py
 python/tools/validate_ds4_flash_generation_ab.py	python/tools/qualify/deepseek_v4/validate_ds4_flash_generation_ab.py
 python/tools/validate_ds4_flash_router.py	python/tools/qualify/deepseek_v4/validate_ds4_flash_router.py
 python/tools/validate_ds4_runtime_snapshot_identity.py	python/tools/qualify/deepseek_v4/validate_ds4_runtime_snapshot_identity.py
