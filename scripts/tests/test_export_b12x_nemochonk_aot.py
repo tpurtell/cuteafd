@@ -644,6 +644,51 @@ def test_live_programs_capacity_contract_fails_closed():
             [("nemochonk", "rmsnorm_h3072", "rmsnorm", {"max_rows": 4096}, partial(no_live_rows_builder, hidden=3072))]
         )
 
+    # Uninspectable callables must fail closed rather than pretending to accept **kwargs.
+    class _UninspectableCallable:
+        @property
+        def __signature__(self):
+            raise ValueError("signature unavailable")
+
+        def __call__(self, *args, **kwargs):
+            return (args, kwargs)
+
+    with pytest.raises(ValueError, match="does not accept live_rows"):
+        live_nemochonk.nemochonk_live_twins(
+            [
+                (
+                    "nemochonk",
+                    "rmsnorm_h3072",
+                    "rmsnorm",
+                    {"max_rows": 4096},
+                    partial(_UninspectableCallable(), hidden=3072, live_rows=False),
+                )
+            ]
+        )
+
+    # Exporter CAPACITY_BOUND_OPS matches live_programs and is actively enforced by _add_with_live.
+    assert exporter.CAPACITY_BOUND_OPS == (
+        live_nemochonk.DECODE_CAPACITY_BOUND_LIVE_OPS | live_nemochonk.WIDE_CAPACITY_BOUND_LIVE_OPS
+    )
+    with pytest.raises(ValueError, match="capacity-independent.*must not override live_max_rows"):
+        exporter._add_with_live(
+            {},
+            "rmsnorm_h3072",
+            "rmsnorm",
+            {"max_rows": 4096, "hidden": 3072},
+            include_live=True,
+            live_max_rows=128,
+        )
+    with pytest.raises(ValueError, match="capacity-bound.*missing params"):
+        exporter._add_with_live(
+            {},
+            "router_score",
+            "router",
+            {"hidden": 3072},
+            include_live=True,
+            live_max_rows=128,
+        )
+
 
 def test_preflight_verifies_every_selected_builder_and_fails_fast(stubbed_sparkinfer, monkeypatch, tmp_path: Path):
     full_plan = exporter.plan_programs(

@@ -679,6 +679,17 @@ def _add_descriptor(
         raise ValueError(f"conflicting NemoChonk program definition for {full!r}: {prev} vs {desc}")
 
 
+CAPACITY_BOUND_OPS: frozenset[str] = frozenset({
+    "gdp_core",
+    "gdp_full",
+    "index_topk",
+    "sparse_mqa",
+    "router",
+    "dense_mxfp8",
+    "dense_mxfp8_quant",
+})
+
+
 def _add_with_live(
     by_name: dict[str, ProgramDescriptor],
     suffix: str,
@@ -690,6 +701,14 @@ def _add_with_live(
 ) -> None:
     _add_descriptor(by_name, suffix, op, params)
     if include_live:
+        if live_max_rows is not None and op not in CAPACITY_BOUND_OPS:
+            raise ValueError(
+                f"{suffix}: capacity-independent NemoChonk op {op!r} must not override live_max_rows"
+            )
+        if op in CAPACITY_BOUND_OPS and "max_rows" not in params:
+            raise ValueError(
+                f"{suffix}: capacity-bound NemoChonk op {op!r} missing params['max_rows']"
+            )
         live_params = {**params, "live_rows": True}
         if live_max_rows is not None:
             live_params["max_rows"] = live_max_rows
@@ -1095,16 +1114,6 @@ def plan_programs(
 # ---------------------------------------------------------------------------
 
 GDP_OPS: frozenset[str] = frozenset({"gdp_core", "gdp_full", "gdp_commit"})
-
-CAPACITY_BOUND_OPS: frozenset[str] = frozenset({
-    "gdp_core",
-    "gdp_full",
-    "index_topk",
-    "sparse_mqa",
-    "router",
-    "dense_mxfp8",
-    "dense_mxfp8_quant",
-})
 
 # Authoritative 1:1 op -> (module, callable_name) map shared by preflight and dispatch.
 OP_BUILDER_SYMBOLS: dict[str, tuple[str, str]] = {

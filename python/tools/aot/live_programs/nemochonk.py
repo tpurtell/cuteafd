@@ -96,11 +96,15 @@ EXACT_ONLY_OPS = frozenset({
 
 
 def _func_param_support(func, param_name: str) -> tuple[bool, bool]:
-    """Return ``(explicitly_named, can_accept_kwarg)`` for ``param_name`` on ``func``."""
+    """Return ``(explicitly_named, can_accept_kwarg)`` for ``param_name`` on ``func``.
+
+    Fails closed when ``inspect.signature`` cannot inspect ``func`` so uninspectable
+    callables never silently bypass ``live_rows`` / ``max_rows`` validation.
+    """
     try:
         sig = inspect.signature(func)
     except (TypeError, ValueError):
-        return (False, True)
+        return (False, False)
     params = sig.parameters
     explicit = (
         param_name in params
