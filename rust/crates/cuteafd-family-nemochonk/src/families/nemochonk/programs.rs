@@ -53,7 +53,7 @@ pub fn kv_format_dsa(layout: GqaRowServingLayout) -> Result<NemoChonkKvFormat> {
         GqaRowServingLayout::Fp8 => Ok(NemoChonkKvFormat::Fp8),
         GqaRowServingLayout::Bf16 => Ok(NemoChonkKvFormat::Bf16),
         other => bail!(
-            "NemoChonk M4a DSA KV format {} has no AOT writer/attention program yet",
+            "NemoChonk DSA KV format {} has no AOT writer/attention program yet",
             other.label()
         ),
     }
@@ -64,7 +64,7 @@ pub fn kv_format_draft(layout: GqaPlaneKvLayout) -> Result<NemoChonkKvFormat> {
         GqaPlaneKvLayout::Fp8 => Ok(NemoChonkKvFormat::Fp8),
         GqaPlaneKvLayout::Bf16 => Ok(NemoChonkKvFormat::Bf16),
         other => bail!(
-            "NemoChonk M4a MTP KV format {} has no AOT writer/attention program yet",
+            "NemoChonk MTP KV format {} has no AOT writer/attention program yet",
             other.label()
         ),
     }
@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn required_names_cover_original_and_fp8_compact_nano() -> Result<()> {
         let cfg = nano_config();
-        let orig_args = Cli::try_parse_from(["nemochonk"])?.args;
+        let orig_args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])?.args;
         let orig = options::resolve(&orig_args, &cfg, true, 0)?;
         let orig_names = required_program_names(&cfg, &orig)?;
         assert!(orig_names.contains("nemochonk_nano_gdp_core_h24_m64"));
@@ -491,7 +491,14 @@ mod tests {
         assert!(flash_names.contains("nemochonk_expert_input_quant_h1536"));
         assert!(flash_names.contains("nemochonk_router_logit"));
 
-        let fp8_args = Cli::try_parse_from(["nemochonk", "--core-view", "fp8-compact"])?.args;
+        let fp8_args = Cli::try_parse_from([
+            "nemochonk",
+            "--host-cache-bytes",
+            "0",
+            "--core-view",
+            "fp8-compact",
+        ])?
+        .args;
         let fp8 = options::resolve(&fp8_args, &cfg, true, 0)?;
         let fp8_names = required_program_names(&cfg, &fp8)?;
         assert!(fp8_names.contains("nemochonk_mxfp8_quant_k3072"));

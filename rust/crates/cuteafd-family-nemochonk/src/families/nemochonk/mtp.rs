@@ -47,7 +47,7 @@ use cuteafd_loader_nemochonk::families::nemochonk::{cache, config::NemoChonkConf
 use cuteafd_loader_placement::serving_capacity::decode_graph_key::decode_page_stride;
 use std::rc::Rc;
 
-/// Maximum native MTP chain depth supported in M4a (`params.json: mtp.depth = 3`).
+/// Maximum native MTP chain depth (`params.json: mtp.depth = 3`).
 pub const DRAFTS: usize = 3;
 
 const PAGE: usize = cache::PAGE_ROWS as usize;
@@ -259,7 +259,7 @@ pub fn draft_kv_row_layout(draft_kv: GqaPlaneKvLayout) -> Result<GqaRowKvLayout>
         GqaPlaneKvLayout::Bf16 => Ok(GqaRowKvLayout::Bf16),
         GqaPlaneKvLayout::Fp8 => Ok(GqaRowKvLayout::Fp8),
         other => anyhow::bail!(
-            "NemoChonk M4a MTP draft KV layout {} unsupported in prefix identity (expected bf16 or fp8)",
+            "NemoChonk MTP draft KV layout {} unsupported in prefix identity (expected bf16 or fp8)",
             other.label()
         ),
     }
@@ -766,6 +766,7 @@ impl<'a> NemoChonkMtp<'a> {
             experts,
             true,
             cuteafd_transport::ExpertV2SourceKind::Decode,
+            None,
             self.cfg.n_layers,
             routed_in,
             x,

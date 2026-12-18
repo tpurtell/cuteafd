@@ -380,7 +380,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         let ranks = owners.gdp.len();
         ensure!(
             ranks == 1 && owners.dsa.len() == ranks && owners.readers.len() == ranks,
-            "NemoChonk M4a adapter requires 1 coordinator rank"
+            "NemoChonk adapter requires 1 coordinator rank"
         );
         for (gdp, dsa) in owners.gdp.iter().zip(&owners.dsa) {
             shape.check_rank(gdp.layout(), dsa.layout())?;
@@ -665,7 +665,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     ) -> Result<(common::Prompt, RequestMedia, Vec<EncodeJob>)> {
         ensure!(
             job.media.is_empty() && job.image_groups.is_empty() && job.audio.is_empty(),
-            "NemoChonk M4a serves text only (Pixtral 30L vision tower lands in M5-E)"
+            "NemoChonk serves text only (Pixtral 30L vision tower lands in M5-E)"
         );
         let keys = MediaKeys::new(&tokens, u32::try_from(self.cfg.vocab_size)?, &[])?;
         let media = RequestMedia::new(vec![], self.cfg.dim, tokens.len())?;
@@ -681,7 +681,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     ) -> Result<()> {
         ensure!(
             prompt.job.probe.as_ref().is_none_or(|p| !p.spec.feature_scoring()),
-            "NemoChonk M4a has no media feature scorer"
+            "NemoChonk has no media feature scorer"
         );
         Ok(())
     }
@@ -689,7 +689,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     fn coordinates(&self, _: &[u32], _: &NativeRequest, media: &RequestMedia) -> Result<()> {
         ensure!(
             media.spans().is_empty(),
-            "NemoChonk M4a text coordinates cannot contain media"
+            "NemoChonk text coordinates cannot contain media"
         );
         Ok(())
     }
@@ -750,7 +750,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         _: &RefPagePool,
         _: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
     ) -> Result<Vec<Result<()>>> {
-        bail!("NemoChonk M4a executes single-sequence prefill units")
+        bail!("NemoChonk executes single-sequence prefill units")
     }
 
     fn streamed_prefill_scoring(&self) -> bool {

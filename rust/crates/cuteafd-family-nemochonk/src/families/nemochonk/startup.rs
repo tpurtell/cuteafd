@@ -14,7 +14,10 @@ use super::{
 use crate::shared::{
     experts::rtx::RtxExpertLayer,
     inventory::{InventoryPhase, RuntimeInventory},
-    memory::device::{Device, Stream},
+    memory::{
+        device::{Allocation, Device, Stream},
+        Tag,
+    },
     placement::{load_while_admitting, SparkAdmission},
     prefix::{PrefixArgs, Reader},
     spark_intake::SparkLink,
@@ -29,6 +32,7 @@ use cuteafd_loader_nemochonk::{
     families::nemochonk::{
         cache::{self, GdpLayout},
         config::NemoChonkConfig,
+        workspace,
     },
     placement::families::nemochonk as recipe,
     plan::families::nemochonk as plan,
@@ -52,18 +56,14 @@ const PLACEMENT_VERSION: u64 = 1;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
-    #[error("NemoChonk M4b serves on 1 RTX coordinator GPU (TP2 lands in M5-D)")]
-    SplitDevice,
+    #[error(transparent)]
+    Capability(#[from] plan::ServingRefusal),
     #[error("--peers names one Spark endpoint twice")]
     RepeatedPeer,
-    #[error("NemoChonk supports at most 8 Spark ranks (requested {requested})")]
-    TooManySparks { requested: usize },
     #[error("NemoChonk without Spark --peers requires onboarding all routed layers onto RTX")]
     PartialOnboard,
     #[error("NemoChonk --rtx-expert-layers {requested} exceeds {available} available routed layers")]
     ExcessOnboard { requested: usize, available: usize },
-    #[error("NemoChonk Spark W4A8 MXFP4 workers reply BF16 latent sums only: compressed Spark reply formats are refused")]
-    SparkReplies,
     #[error("NemoChonk checkpoint lacks ungated MXFP4 routed expert catalog")]
     MissingExperts,
 }
@@ -78,16 +78,18 @@ pub(super) struct Layout<'a> {
 }
 
 pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), LayoutError> {
-    if resolved.ranks() != 1 {
-        return Err(LayoutError::SplitDevice);
-    }
+    plan::check_serving_capabilities(&plan::ServingRequest {
+        gpus: resolved.ranks(),
+        sparks: layout.peers.len(),
+        has_vision: false,
+        kv: resolved.kv,
+        decode_graphs: resolved.decode_graphs,
+        host_prefix_enabled: resolved.host_prefix_enabled,
+        spark_replies: layout.replies,
+        prefill_waves: resolved.prefill.waves,
+    })?;
     if !layout.has_mxfp4_experts {
         return Err(LayoutError::MissingExperts);
-    }
-    if layout.peers.len() > 8 {
-        return Err(LayoutError::TooManySparks {
-            requested: layout.peers.len(),
-        });
     }
     if layout.peers.iter().collect::<BTreeSet<_>>().len() != layout.peers.len() {
         return Err(LayoutError::RepeatedPeer);
@@ -102,9 +104,6 @@ pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), Layo
         if layout.peers.is_empty() && n < layout.routed_layers {
             return Err(LayoutError::PartialOnboard);
         }
-    }
-    if !layout.peers.is_empty() && layout.replies.can_compress() {
-        return Err(LayoutError::SparkReplies);
     }
     Ok(())
 }
@@ -130,7 +129,7 @@ fn check_device(info: &cuteafd_ffi::CuteafdCudaDeviceInfo) -> Result<()> {
         info.cuda_available != 0
             && info.integrated == 0
             && (info.compute_capability_major, info.compute_capability_minor) == (12, 0),
-        "NemoChonk M4a requires a discrete SM120 RTX GPU"
+        "NemoChonk requires a discrete SM120 RTX GPU"
     );
     Ok(())
 }
@@ -149,7 +148,7 @@ fn device_marks(cfg: &NemoChonkConfig, resolved: &Resolved, prefix: &PrefixArgs)
     let slots = resolved.concurrency as u64;
     let slot_bytes = GdpLayout::new(cfg, resolved.ranks())?.slot_bytes()?;
     let rule = prefix.mark_rule(resolved.concurrency);
-    // M4a shortcut S5: device-resident exact GDP marks only (`host = false`); hostcache follows in M5-E.
+    // Device-resident exact GDP marks only (`host = false`); host prefix offload follows in #990.
     Ok(mark_slots_with_host(
         slots,
         rule.entries as u64,
@@ -478,7 +477,8 @@ pub(super) fn with_runtime<T>(
             peers.len(),
             model,
             None,
-        )?;
+        )?
+        .with_execution_owners(recipe::spark_execution_owners(&solved, peers.len(), onboard)?)?;
         let expected =
             recipe::expected_spark_assignments(cfg, &inv, &settings, onboard).map_err(refused)?;
         admission.verify_assignment_bytes(&expected)?;
@@ -556,6 +556,7 @@ pub(super) fn with_runtime<T>(
         })?;
         link.enable_terminal_ownership(Arc::clone(&library))?;
         let unit_rows = usize::try_from(resolved.prefill.unit_rows)?;
+        let waves = usize::try_from(resolved.prefill.waves)?;
         let boot_rows = unit_rows.max(resolved.decode_rows);
         let latent_geom = experts::latent_geometry(cfg)?;
         let boot_shape = latent_geom.bootstrap_shape(
@@ -570,6 +571,36 @@ pub(super) fn with_runtime<T>(
             "NemoChonk Spark bootstrap requires installed grouping from all {} admitted ranks",
             peers.len()
         );
+        let slot_bytes =
+            usize::try_from(workspace::spark_wire_request_slot_bytes(cfg, resolved.prefill.unit_rows)?)?;
+        let logical_bytes = usize::try_from(workspace::spark_wire_request_logical_bytes(
+            cfg,
+            resolved.prefill.unit_rows,
+            resolved.prefill.waves,
+        )?)?;
+        let charged_wire = recipe::spark_wire_request_owner(&solved)?;
+        let wire_alloc = Allocation::aligned_64k(
+            device0,
+            logical_bytes,
+            Tag::transport("nemochonk.r0.spark.wire"),
+        )?;
+        ensure!(
+            wire_alloc.raw_buffer().bytes as u64 == charged_wire,
+            "NemoChonk Spark wire request region {} B differs from charged {charged_wire} B",
+            wire_alloc.raw_buffer().bytes
+        );
+        // SAFETY: `SparkExperts` declares `link` before `_wire_alloc` and `NemoChonkExecution::drop`
+        // runs `terminal_quiesce -> stream.drain -> terminal_drain_copies -> terminal_release`
+        // under `fatal_drain` before `_wire_alloc` can drop; each prefill slot is guarded by
+        // `slot_in_flight` + `Waves::land`'s device wait on `stream0`.
+        let request_planes = unsafe {
+            experts::build_request_planes(
+                wire_alloc.buffer,
+                wire_alloc.backing_buffer(),
+                slot_bytes,
+                waves,
+            )?
+        };
         Some(SparkExperts::new(
             link,
             cfg,
@@ -577,6 +608,8 @@ pub(super) fn with_runtime<T>(
             resolved.decode_rows,
             resolved.decode_rows,
             unit_rows,
+            request_planes,
+            Some(wire_alloc),
         )?)
     } else {
         None
@@ -689,7 +722,9 @@ mod tests {
 
     fn resolved_default() -> Resolved {
         let cfg = nano_config();
-        let args = Cli::try_parse_from(["nemochonk"]).unwrap().args;
+        let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])
+            .unwrap()
+            .args;
         options::resolve(&args, &cfg, true, 0).unwrap()
     }
 
@@ -781,7 +816,7 @@ mod tests {
         let nine = vec![p0; 9];
         assert_eq!(
             check(&resolved, &Layout { peers: &nine, ..base }),
-            Err(LayoutError::TooManySparks { requested: 9 })
+            Err(LayoutError::Capability(plan::ServingRefusal::TooManySparks { sparks: 9 }))
         );
         assert_eq!(
             check(
@@ -794,7 +829,204 @@ mod tests {
                     ..base
                 }
             ),
-            Err(LayoutError::SparkReplies)
+            Err(LayoutError::Capability(plan::ServingRefusal::CompressedSparkReplies))
         );
+        assert_eq!(
+            check(
+                &resolved,
+                &Layout {
+                    replies: spark_reply::SparkReplyFormats {
+                        prefill: None,
+                        decode: Some(spark_reply::SparkReplyFormat::I8),
+                    },
+                    ..base
+                }
+            ),
+            Err(LayoutError::Capability(plan::ServingRefusal::CompressedSparkReplies))
+        );
+        let mut with_host_prefix = resolved.clone();
+        with_host_prefix.host_prefix_enabled = true;
+        assert_eq!(
+            check(&with_host_prefix, &base),
+            Err(LayoutError::Capability(plan::ServingRefusal::HostPrefixDeferred))
+        );
+        let mut with_graphs = resolved.clone();
+        with_graphs.decode_graphs = true;
+        assert_eq!(
+            check(&with_graphs, &base),
+            Err(LayoutError::Capability(plan::ServingRefusal::DecodeGraphsDeferred))
+        );
+        let mut with_int_kv = resolved.clone();
+        with_int_kv.kv.dsa = cuteafd_core::GqaRowServingLayout::I8;
+        assert_eq!(
+            check(&with_int_kv, &base),
+            Err(LayoutError::Capability(plan::ServingRefusal::UnsupportedDsaKv(
+                cuteafd_core::GqaRowServingLayout::I8
+            )))
+        );
+    }
+
+    #[test]
+    fn spark_admission_reconciles_device_and_pinned_workspace_receipts_fail_closed() -> Result<()> {
+        use cuteafd_core::expert_geometry::{
+            ModelAdmissionResponse, RuntimeSample, SparkRuntimeDetail, SparkRuntimeInventory,
+        };
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            flash_params_json, write_consolidated_snapshot,
+        };
+
+        let dir = tempfile::tempdir()?;
+        write_consolidated_snapshot(dir.path(), &flash_params_json());
+        let input = PlanInput::open_with_families(dir.path(), cuteafd_loader_nemochonk::FAMILIES)?;
+        let cfg = NemoChonkConfig::from_params(&input.checkpoint().config)?;
+        let catalog = input.expert_catalog()?;
+        let geom = geometry(&cfg, catalog)?;
+        let inv = plan::header_inventory_for(
+            &cfg,
+            &input,
+            cuteafd_loader_nemochonk::families::nemochonk::config::CoreNumericsMode::Bf16,
+            true,
+            1,
+            2,
+        )?;
+        let onboard = 8usize;
+        let settings = recipe::Settings {
+            context: p::Context::resolve(262_144, Some(262_144)),
+            pool: Some(262_144),
+            target: None,
+            slots: 16,
+            marks: 2,
+            decode_rows: 64,
+            device_sampling: true,
+            prefill: p::PrefillShape { rows: 2752, waves: 3 },
+            kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats::DEFAULT,
+            onboard: p::Pin::Exact(onboard as u64),
+            mtp: true,
+            vision: MediaMode::Off,
+            graphs: false,
+            host_prefix: None,
+            replies: Default::default(),
+            weight_limit: None,
+            peer_diagnostics: false,
+            rtx_expert_workspace: None,
+            mtp_expert_workspace: None,
+        };
+        let budgets = vec![
+            recipe::planned_budget(0, 96u64 << 30),
+            recipe::spark_budget(0, 115u64 << 30),
+            recipe::spark_budget(1, 115u64 << 30),
+            p::Budget {
+                id: "host".into(),
+                locations: vec![p::Location::HOST, p::Location::PINNED],
+                physical_bytes: 256u64 << 30,
+                logical_bytes: 256u64 << 30,
+                headroom: 26u64 << 30,
+                baseline: p::Baseline::Sampled {
+                    free: 200u64 << 30,
+                    phase: p::Phase::Load,
+                    source: "test".into(),
+                },
+            },
+        ];
+        let (solved, _) = recipe::solve(&cfg, &inv, &settings, budgets)
+            .map_err(|r| anyhow::anyhow!("{r}"))?;
+        let owners = recipe::spark_execution_owners(&solved, 2, onboard)?;
+        assert_eq!(owners.len(), 2);
+        assert_eq!(owners[0].device_bytes, 885_774_336);
+        assert_eq!(owners[0].pinned_bytes, 797_696);
+
+        let trunk_sublayers: Vec<usize> = cfg
+            .moe_blocks()
+            .iter()
+            .map(|&b| cfg.blocks[b].mixer_sublayer)
+            .collect();
+        let working = SparkWorkingSet {
+            rtx_layers: trunk_sublayers[..onboard].to_vec(),
+            spark_layers: trunk_sublayers[onboard..].to_vec(),
+            spark_ranks: 2,
+            prefill_lanes: 1,
+        };
+        let link_layout = recipe::spark_link(&cfg, 2, &settings)
+            .map_err(|r| anyhow::anyhow!("{r}"))?
+            .into_iter()
+            .next()
+            .context("missing Spark link layout")?;
+        let executions = recipe::spark_executions(64, 2752, 3)?;
+        let model = ModelAdmission::for_clients(
+            geom,
+            link_layout.geometry().endpoints.endpoint,
+            link_layout.geometry().endpoints.rings,
+            1,
+            executions,
+        )?;
+        // Wrong owner rank count fails closed.
+        let wrong_count = SparkAdmission::plan_original_for_test(
+            dir.path(),
+            geom,
+            Some(catalog),
+            &working,
+            2,
+            model.clone(),
+        )?
+        .with_execution_owners(vec![owners[0]]);
+        assert!(wrong_count.is_err());
+
+        let admission = SparkAdmission::plan_original_for_test(
+            dir.path(),
+            geom,
+            Some(catalog),
+            &working,
+            2,
+            model,
+        )?
+        .with_execution_owners(owners.clone())?;
+        let expected = recipe::expected_spark_assignments(&cfg, &inv, &settings, onboard)
+            .map_err(|r| anyhow::anyhow!("{r}"))?;
+        admission.verify_assignment_bytes(&expected)?;
+
+        let make_reports = |dev_delta: u64, pin_delta: u64, res_delta: u64, arch: &str, sms: u32| {
+            admission
+                .assignments_for_test()
+                .iter()
+                .enumerate()
+                .map(|(rank, a)| ModelAdmissionResponse {
+                    rank: a.rank,
+                    resident_bytes: a.resident_bytes + res_delta,
+                    slices: a.slices.clone(),
+                    mapped_ring_bytes: a.io.mapped_rings,
+                    host_exchange_bytes: a.io.host_exchange,
+                    row_indices_bytes: a.io.row_indices,
+                    runtime: SparkRuntimeInventory {
+                        sample: RuntimeSample {
+                            device: 0,
+                            arch: arch.into(),
+                            sms,
+                            driver: "13.0".into(),
+                            total_bytes: 130_594_156_544,
+                            free_bytes: 116_069_015_552,
+                            context_bytes: 8_090_367_248,
+                            module_bytes: 0,
+                        },
+                        workspace_bytes: owners[rank].device_bytes + dev_delta,
+                        pinned_workspace_bytes: owners[rank].pinned_bytes + pin_delta,
+                        detail: SparkRuntimeDetail::default(),
+                    },
+                    remote_engram: Default::default(),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Exact SM121 device + pinned workspace receipt reconciles cleanly.
+        admission.reconcile_for_test(&make_reports(0, 0, 0, "sm_121", 48))?;
+        // 1-byte device workspace drift fails closed.
+        assert!(admission.reconcile_for_test(&make_reports(1, 0, 0, "sm_121", 48)).is_err());
+        // 1-byte pinned workspace drift fails closed.
+        assert!(admission.reconcile_for_test(&make_reports(0, 1, 0, "sm_121", 48)).is_err());
+        // 1-byte resident drift fails closed.
+        assert!(admission.reconcile_for_test(&make_reports(0, 0, 1, "sm_121", 48)).is_err());
+        // Wrong SM arch or SM count fails closed.
+        assert!(admission.reconcile_for_test(&make_reports(0, 0, 0, "sm_120", 48)).is_err());
+        assert!(admission.reconcile_for_test(&make_reports(0, 0, 0, "sm_121", 47)).is_err());
+        Ok(())
     }
 }

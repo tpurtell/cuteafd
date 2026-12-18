@@ -566,22 +566,150 @@ pub fn mtp_mxfp4_workspace(cfg: &NemoChonkConfig, decode_rows: u64) -> Result<u6
     rtx_mxfp4_workspace(cfg, expert_width, decode_rows.max(64))
 }
 
-/// Provisional Spark W4A8 MXFP4 execution workspace per rank (until M2/M4 SM121 census publishes).
-pub fn spark_execution_bytes(
+/// Exact SM121 Spark W4A8 MXFP4×MXFP8 execution & pinned route/address staging workspace
+/// for one Spark rank holding the distinct stored intermediate slice `widths` across its
+/// admitted `executions` (matches `Fp8Worker::package_workspace` byte-for-byte).
+pub fn spark_mxfp4_workspace(
     cfg: &NemoChonkConfig,
-    prefill_rows: u64,
+    widths: &[u32],
+    executions: &cuteafd_core::SparkExecutions,
+) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    use cuteafd_core::spark_executions::{
+        mxfp8_act_row_bytes, segment_input_bytes, segment_scratch_bytes, SegmentArithmetic,
+        SEGMENT_MAX_ROWS,
+    };
+    ensure!(
+        !widths.is_empty(),
+        "NemoChonk Spark MXFP4 workspace requires at least one distinct rank slice width"
+    );
+    let hidden = u32::try_from(cfg.moe.expert_latent_dim).context("expert_latent_dim overflows u32")?;
+    ensure!(
+        hidden > 0 && hidden % 32 == 0,
+        "NemoChonk expert_latent_dim {hidden} must be a positive multiple of 32"
+    );
+    let experts = u32::try_from(cfg.moe.num_experts).context("num_experts overflows u32")?;
+    let topk = u32::try_from(cfg.moe.num_experts_per_tok).context("num_experts_per_tok overflows u32")?;
+    let wire_row = u64::from(hidden) + u64::from(hidden / 32);
+    let wire_row_u32 = u32::try_from(wire_row).context("wire_row overflows u32")?;
+    let route_row = u64::from(topk)
+        .checked_mul(8)
+        .context("Spark route row bytes overflow")?;
+    let io_row = wire_row
+        .checked_add(route_row)
+        .and_then(|n| n.checked_add(u64::from(hidden) * 2))
+        .context("Spark I/O row bytes overflow")?;
+
+    executions.workspace_bytes(|extent| {
+        let mut scratch = 0u64;
+        let mut io = 0u64;
+        let mut address_staging = 0u64;
+        let cap = u64::from(extent.capacity);
+        let base_io = cap.checked_mul(io_row).context("Spark base I/O overflows")?;
+        let base_in = cap.checked_mul(wire_row).context("Spark base input overflows")?;
+
+        for &width in widths {
+            let act_row_bytes = mxfp8_act_row_bytes(width).with_context(|| {
+                format!("NemoChonk Spark MXFP4 slice width {width} invalid for MXFP8 activation row")
+            })?;
+            let arithmetic = SegmentArithmetic::Stream { act_row_bytes };
+            let compiled_scratch = segment_scratch_bytes(
+                hidden,
+                experts,
+                topk,
+                arithmetic,
+                extent.compiled,
+                extent.compiled,
+            )
+            .context("NemoChonk Spark compiled scratch overflows")?
+            .max(256);
+            scratch = scratch.max(compiled_scratch);
+            io = io.checked_add(base_io).context("NemoChonk Spark I/O sum overflows")?;
+
+            // `fp8-nemochonk_{nano,flash}` ships one row-addressed stream program (`minimum_rows = 1`).
+            if let (Some(seg_rows), Some(staged_rows)) =
+                (extent.segment_rows(), extent.staged_rows())
+            {
+                let seg_scratch = segment_scratch_bytes(
+                    hidden,
+                    experts,
+                    topk,
+                    arithmetic,
+                    seg_rows,
+                    SEGMENT_MAX_ROWS,
+                )
+                .context("NemoChonk Spark segmented scratch overflows")?;
+                scratch = scratch.max(seg_scratch);
+                let table_bytes = u64::from(seg_rows)
+                    .checked_mul(16u64.checked_add(route_row).context("Spark table row overflows")?)
+                    .context("NemoChonk Spark wave table bytes overflow")?;
+                let staged_in = segment_input_bytes(extent.capacity, staged_rows, wire_row_u32, None)
+                    .context("NemoChonk Spark segmented input overflows")?;
+                let extra_in = staged_in
+                    .checked_sub(base_in)
+                    .context("NemoChonk Spark segmented input underflows base input")?;
+                io = io
+                    .checked_add(table_bytes)
+                    .and_then(|n| n.checked_add(extra_in))
+                    .context("NemoChonk Spark segmented I/O overflows")?;
+                address_staging = address_staging
+                    .checked_add(u64::from(extent.staging_rows) * 16)
+                    .context("NemoChonk Spark address staging overflows")?;
+            }
+        }
+        let route_staging = u64::from(extent.staging_rows)
+            .checked_mul(route_row)
+            .and_then(|n| n.checked_mul(widths.len() as u64))
+            .context("NemoChonk Spark route staging overflows")?;
+        let pinned_staging = route_staging
+            .checked_add(address_staging)
+            .context("NemoChonk Spark pinned staging overflows")?;
+        Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes {
+            scratch,
+            io,
+            pinned_staging,
+        })
+    })?
+    .context("NemoChonk Spark MXFP4 workspace sum overflows")
+}
+
+/// 256-byte-aligned per-slot byte stride for one prefill wave's MXFP8 (`Fp8K32`) Spark request plane.
+pub fn spark_wire_request_slot_bytes(cfg: &NemoChonkConfig, unit_rows: u64) -> Result<u64> {
+    let latent = u64::try_from(cfg.moe.expert_latent_dim).context("expert_latent_dim overflows u64")?;
+    ensure!(
+        latent > 0 && latent % 32 == 0,
+        "NemoChonk expert_latent_dim {latent} must be a positive multiple of 32"
+    );
+    let wire_row = latent + latent / 32;
+    checked_align(product("Spark in-place wire request slot", &[unit_rows, wire_row])?)
+}
+
+/// Logical 64 KiB-aligned device region shared by all prefill `RequestPlane` slots (one RDMA MR).
+pub fn spark_wire_request_logical_bytes(
+    cfg: &NemoChonkConfig,
+    unit_rows: u64,
     waves: u64,
-    decode_rows: u64,
-    widest_slice: u64,
 ) -> Result<u64> {
-    let prefill = rtx_mxfp4_workspace(cfg, widest_slice, prefill_rows)?;
-    let decode = rtx_mxfp4_workspace(cfg, widest_slice, decode_rows)?;
-    let topk = u64::try_from(cfg.moe.num_experts_per_tok).context("num_experts_per_tok overflows u64")?;
-    let route_staging = checked_align(product("Spark route staging", &[prefill_rows, waves, topk, 8])?)?;
-    prefill
-        .checked_add(decode)
-        .and_then(|n| n.checked_add(route_staging))
-        .context("NemoChonk Spark execution workspace overflows")
+    if waves == 0 || unit_rows == 0 {
+        return Ok(0);
+    }
+    let slot = spark_wire_request_slot_bytes(cfg, unit_rows)?;
+    let raw = product("Spark in-place wire request region", &[slot, waves])?;
+    raw.checked_next_multiple_of(cuteafd_core::aligned_device::DEVICE_ALIGN_64K_U64)
+        .context("NemoChonk Spark in-place wire request logical extent overflows")
+}
+
+/// Raw physical `cudaMalloc` bytes charged for `nemochonk.r0.spark.wire` via `Allocation::aligned_64k`.
+pub fn spark_wire_request_bytes(
+    cfg: &NemoChonkConfig,
+    unit_rows: u64,
+    waves: u64,
+) -> Result<u64> {
+    let logical = spark_wire_request_logical_bytes(cfg, unit_rows, waves)?;
+    if logical == 0 {
+        return Ok(0);
+    }
+    cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(logical)
+        .map_err(|e| anyhow::anyhow!("NemoChonk Spark in-place wire request raw backing: {e}"))
 }
 
 /// Exact Pixtral 30L vision scratch bytes for `merged` tokens (`55 x 55 = 3025` max)

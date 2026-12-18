@@ -228,6 +228,7 @@ fn solve(
     };
     let (total, free) = cuteafd_loader_plan::plan::layout::recipe_host_memory(opts)?;
     let entries = opts.prefix_entries("nemochonk");
+    let host_prefix_req = recipe::host_prefix_enabled(opts.host_cache_bytes, entries);
     let host_tier = opts.host_cache_bytes != Some(0);
     let marks = opts.prefix_slots.unwrap_or_else(|| {
         cuteafd_core::prefix::mark_slots_with_host(
@@ -453,10 +454,26 @@ fn solve(
     };
     report.unqualified_work_warnings.extend(cell.unmeasured());
 
-    // Memory-admitted sizing result; 1x RTX text (0 Sparks or 1..=8 Sparks) is admitted for WIP serving.
+    // Memory-admitted sizing result vs shared serving capability admission check
+    // (identical to runtime `options::resolve` + `startup::check`).
+    let capability = recipe::check_serving_capabilities(&recipe::ServingRequest {
+        gpus,
+        sparks,
+        has_vision: report.encoder.is_some(),
+        kv,
+        decode_graphs: opts.decode_graphs,
+        host_prefix_enabled: host_prefix_req,
+        spark_replies: opts.spark_reply_formats,
+        prefill_waves: shape.waves,
+    });
     report.sizing_admitted = report.fits && report.placement_supported;
-    let served = gpus == 1 && report.encoder.is_none();
-    report.native_serving_admitted = report.sizing_admitted && served;
+    report.native_serving_admitted = report.sizing_admitted && capability.is_ok();
+    if let Err(refusal) = capability {
+        report.hints.push(cuteafd_loader_plan::plan::Hint {
+            what: format!("NemoChonk serving capability refusal: {refusal}"),
+            how: "adjust launch options to the admitted NemoChonk serving surface (1x RTX text, fp8/bf16 KV, DECODE_GRAPHS=off, HOST_CACHE_BYTES=0, uncompressed BF16 Spark replies, 1..=3 prefill waves)".into(),
+        });
+    }
 
     let bpt = cache::total_kv_bytes_per_token(cfg, kv, mtp)?;
     let notes = vec![

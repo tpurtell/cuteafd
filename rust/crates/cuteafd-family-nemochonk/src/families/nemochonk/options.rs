@@ -1,12 +1,15 @@
 //! NemoChonk engine launch options and pure CPU option resolution.
-use crate::shared::prefix::{PrefixArgs, Toggle};
+use crate::shared::prefix::{HostBudget, PrefixArgs, Toggle};
 use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
 use cuteafd_loader_nemochonk::{
     families::nemochonk::{
         cache,
         config::{CoreNumericsMode, NemoChonkConfig},
     },
-    plan::families::nemochonk::{prefill_limits, NEMOCHONK},
+    plan::families::nemochonk::{
+        check_serving_capabilities, host_prefix_enabled, prefill_limits, ServingRefusal,
+        ServingRequest, NEMOCHONK,
+    },
 };
 use cuteafd_loader_placement::{
     family_options::NemoChonkKvFormats,
@@ -22,7 +25,7 @@ use cuteafd_loader_plan::plan::{
 
 /// Maximum native MTP chain depth (`mtp_layers.0` sequential drafting).
 pub const MAX_MTP_DEPTH: usize = 3;
-/// Maximum prefill wave slots admitted in M4a.
+/// Maximum prefill wave slots admitted for NemoChonk.
 pub const MAX_WAVES: u64 = 3;
 
 #[derive(Debug, Clone, clap::Args)]
@@ -36,11 +39,11 @@ pub struct Args {
     /// `CONCURRENCY`: live requests, each owning one Rank-3 GDP state slot (1..=64).
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=64))]
     pub max_sequences: u8,
-    /// `GQA_KV_CACHE`: trunk DSA KV format (`fp8` 528 B default or `bf16` 1024 B in M4a).
-    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = parse_dsa_kv)]
+    /// `GQA_KV_CACHE`: trunk DSA KV format (`fp8` 528 B default or `bf16` 1024 B).
+    #[arg(long = "gqa-kv-cache", default_value = "fp8")]
     pub dsa_kv: GqaRowServingLayout,
     /// `DRAFT_KV_CACHE`: native MTP DSA KV format (`bf16` 1024 B default or `fp8` 528 B).
-    #[arg(long = "draft-kv-cache", default_value = "bf16", value_parser = parse_draft_kv)]
+    #[arg(long = "draft-kv-cache", default_value = "bf16")]
     pub draft_kv: GqaPlaneKvLayout,
     /// Coordinator GPU ordinal.
     #[arg(long, default_value_t = 0)]
@@ -57,7 +60,7 @@ pub struct Args {
     /// Prefill wave slots in flight (1..=3).
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
     pub prefill_waves: Option<u8>,
-    /// Decode/verify CUDA graphs (M4a defaults to eager `false` per RFC §3.2 S1).
+    /// Decode/verify CUDA graphs (defaults to eager `false` until bucketed graphs land).
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
     /// Native 1-layer MoE MTP draft depth (0 disables speculation; default 3 when MTP present).
@@ -71,30 +74,10 @@ pub struct Args {
 
 fn parse_core_view(raw: &str) -> Result<CoreView, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "original" | "bf16" => Ok(CoreView::Original),
-        "fp8-compact" | "fp8_compact" | "mxfp8" => Ok(CoreView::Fp8Compact),
+        "original" => Ok(CoreView::Original),
+        "fp8-compact" => Ok(CoreView::Fp8Compact),
         other => Err(format!(
             "NemoChonk --core-view must be original or fp8-compact, not {other:?}"
-        )),
-    }
-}
-
-fn parse_dsa_kv(raw: &str) -> Result<GqaRowServingLayout, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "fp8" => Ok(GqaRowServingLayout::Fp8),
-        "bf16" => Ok(GqaRowServingLayout::Bf16),
-        other => Err(format!(
-            "NemoChonk M4a --gqa-kv-cache supports fp8 (528 B) or bf16 (1024 B), not {other:?}"
-        )),
-    }
-}
-
-fn parse_draft_kv(raw: &str) -> Result<GqaPlaneKvLayout, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "bf16" => Ok(GqaPlaneKvLayout::Bf16),
-        "fp8" => Ok(GqaPlaneKvLayout::Fp8),
-        other => Err(format!(
-            "NemoChonk M4a --draft-kv-cache supports bf16 (1024 B) or fp8 (528 B), not {other:?}"
         )),
     }
 }
@@ -103,18 +86,16 @@ fn parse_draft_kv(raw: &str) -> Result<GqaPlaneKvLayout, String> {
 pub enum OptionError {
     #[error(transparent)]
     Plan(#[from] PlanError),
+    #[error(transparent)]
+    Capability(#[from] ServingRefusal),
     #[error("NemoChonk decode programs are exported at DECODE_ROWS 64 and 128, not {0}")]
     DecodeRows(u32),
     #[error("--split-device {0} must name a second coordinator GPU, not --device")]
     SplitDevice(i32),
-    #[error("NemoChonk M4a runs on 1 coordinator GPU; TP2 follows in M5-D (#962)")]
-    Tp2Deferred,
     #[error("--max-context-tokens {requested} exceeds max_position_embeddings {maximum}")]
     Context { requested: usize, maximum: usize },
     #[error("NemoChonk restores exact GDP frontiers only: --prefix-partial must be off")]
     PartialPrefix,
-    #[error("NemoChonk M4a runs eager decode (RFC §3.2 S1); full bucketed DECODE_GRAPHS follows in M5-B (#962)")]
-    DecodeGraphsDeferred,
     #[error("NemoChonk --mtp {0} requested, but checkpoint has no MTP layer")]
     MissingMtp(usize),
     #[error("{0:#}")]
@@ -135,6 +116,7 @@ pub struct Resolved {
     pub context: usize,
     pub prefill: PrefillPlan,
     pub decode_graphs: bool,
+    pub host_prefix_enabled: bool,
     pub mtp: usize,
 }
 
@@ -171,12 +153,37 @@ pub fn resolve(
         }
         devices.push(split);
     }
-    if devices.len() > 1 {
-        return Err(OptionError::Tp2Deferred);
-    }
-    if args.decode_graphs {
-        return Err(OptionError::DecodeGraphsDeferred);
-    }
+    let kv = NemoChonkKvFormats {
+        dsa: args.dsa_kv,
+        draft: args.draft_kv,
+    };
+    let mut prefix = args.prefix.clone();
+    prefix.resolve_entries(usize::from(args.max_sequences));
+    let host_bytes = match prefix.host_cache_bytes {
+        HostBudget::Auto => None,
+        HostBudget::Bytes(bytes) => Some(bytes),
+    };
+    let host_prefix = host_prefix_enabled(host_bytes, prefix.prefix_cache_entries as u64);
+    let prefill = prefill_shape(
+        spark_ranks,
+        prefill_limits(),
+        PrefillOverrides {
+            unit_rows: args.prefill_rows.map(|rows| rows as u64),
+            waves: args.prefill_waves.map(u64::from),
+            span_rows: None,
+            reserve_rows: None,
+        },
+    )?;
+    check_serving_capabilities(&ServingRequest {
+        gpus: devices.len(),
+        sparks: spark_ranks,
+        has_vision: false,
+        kv,
+        decode_graphs: args.decode_graphs,
+        host_prefix_enabled: host_prefix,
+        spark_replies: cuteafd_core::spark_reply::SparkReplyFormats::default(),
+        prefill_waves: prefill.waves,
+    })?;
     let core_mode =
         CoreNumericsMode::from_core_view(cfg, args.core_view).map_err(OptionError::CoreView)?;
     let mtp = match args.mtp {
@@ -216,29 +223,17 @@ pub fn resolve(
     if args.prefix.prefix_partial == Toggle::On {
         return Err(OptionError::PartialPrefix);
     }
-    let prefill = prefill_shape(
-        spark_ranks,
-        prefill_limits(),
-        PrefillOverrides {
-            unit_rows: args.prefill_rows.map(|rows| rows as u64),
-            waves: args.prefill_waves.map(u64::from),
-            span_rows: None,
-            reserve_rows: None,
-        },
-    )?;
     Ok(Resolved {
         devices,
         core_view: args.core_view,
         core_mode,
         decode_rows: requested as usize,
         concurrency: usize::from(args.max_sequences),
-        kv: NemoChonkKvFormats {
-            dsa: args.dsa_kv,
-            draft: args.draft_kv,
-        },
+        kv,
         context,
         prefill,
         decode_graphs: args.decode_graphs,
+        host_prefix_enabled: host_prefix,
         mtp,
     })
 }
@@ -270,46 +265,105 @@ pub(super) mod tests {
             .args
     }
 
+    fn try_parse(flags: &[&str]) -> Result<Args, clap::Error> {
+        Cli::try_parse_from(std::iter::once("nemochonk").chain(flags.iter().copied())).map(|c| c.args)
+    }
+
     #[test]
     fn defaults_resolve_for_nano_original_and_fp8_compact() {
         let nano = nano_config();
-        let r = resolve(&parse(&[]), &nano, true, 0).unwrap();
+        let r = resolve(&parse(&["--host-cache-bytes", "0"]), &nano, true, 0).unwrap();
         assert_eq!(r.core_view, CoreView::Original);
         assert_eq!(r.core_mode, CoreNumericsMode::Bf16);
         assert_eq!((r.decode_rows, r.concurrency, r.mtp), (64, 16, 3));
         assert_eq!(r.kv, NemoChonkKvFormats::DEFAULT);
         assert!(!r.decode_graphs);
+        assert!(!r.host_prefix_enabled);
         assert_eq!((r.prefill.waves, r.prefill.unit_rows), (1, 4096));
 
-        let compact = resolve(&parse(&["--core-view", "fp8-compact", "--gqa-kv-cache", "bf16"]), &nano, true, 0).unwrap();
+        let compact = resolve(
+            &parse(&[
+                "--host-cache-bytes",
+                "0",
+                "--core-view",
+                "fp8-compact",
+                "--gqa-kv-cache",
+                "bf16",
+            ]),
+            &nano,
+            true,
+            0,
+        )
+        .unwrap();
         assert_eq!(compact.core_view, CoreView::Fp8Compact);
         assert_eq!(compact.core_mode, CoreNumericsMode::Mxfp8W8A8);
         assert_eq!(compact.kv.dsa, GqaRowServingLayout::Bf16);
+
+        // Prefix entries = 0 with default auto host budget also resolves cleanly (matches planner).
+        let no_prefix = resolve(&parse(&["--prefix-cache-entries", "0"]), &nano, true, 0).unwrap();
+        assert!(!no_prefix.host_prefix_enabled);
     }
 
     #[test]
-    fn flash_refuses_fp8_compact_fail_closed() {
+    fn flash_refuses_fp8_compact_and_removed_core_view_aliases_fail_closed() {
         let flash = flash_config();
-        assert!(resolve(&parse(&[]), &flash, true, 0).is_ok());
+        assert!(resolve(&parse(&["--host-cache-bytes", "0"]), &flash, true, 0).is_ok());
         assert!(matches!(
-            resolve(&parse(&["--core-view", "fp8-compact"]), &flash, true, 0),
+            resolve(
+                &parse(&["--host-cache-bytes", "0", "--core-view", "fp8-compact"]),
+                &flash,
+                true,
+                0,
+            ),
             Err(OptionError::CoreView(_))
         ));
+        for alias in ["bf16", "mxfp8", "fp8_compact"] {
+            assert!(
+                try_parse(&["--core-view", alias]).is_err(),
+                "removed compat alias --core-view {alias} must be rejected"
+            );
+        }
     }
 
     #[test]
-    fn deferred_options_refuse_with_typed_errors() {
+    fn deferred_options_and_host_prefix_cache_refuse_via_shared_capability_check() {
         let nano = nano_config();
         assert!(matches!(
-            resolve(&parse(&["--split-device", "1"]), &nano, true, 0),
-            Err(OptionError::Tp2Deferred)
+            resolve(&parse(&["--host-cache-bytes", "0", "--split-device", "1"]), &nano, true, 0),
+            Err(OptionError::Capability(ServingRefusal::SplitDevice { gpus: 2 }))
         ));
         assert!(matches!(
-            resolve(&parse(&["--decode-graphs", "true"]), &nano, true, 0),
-            Err(OptionError::DecodeGraphsDeferred)
+            resolve(&parse(&["--host-cache-bytes", "0", "--decode-graphs", "true"]), &nano, true, 0),
+            Err(OptionError::Capability(ServingRefusal::DecodeGraphsDeferred))
         ));
         assert!(matches!(
-            resolve(&parse(&["--mtp", "2"]), &nano, false, 0),
+            resolve(&parse(&["--host-cache-bytes", "0", "--gqa-kv-cache", "i8"]), &nano, true, 0),
+            Err(OptionError::Capability(ServingRefusal::UnsupportedDsaKv(GqaRowServingLayout::I8)))
+        ));
+        assert!(matches!(
+            resolve(&parse(&["--host-cache-bytes", "0", "--gqa-kv-cache", "i8:i4"]), &nano, true, 0),
+            Err(OptionError::Capability(ServingRefusal::UnsupportedDsaKv(GqaRowServingLayout::I8I4)))
+        ));
+        assert!(matches!(
+            resolve(&parse(&["--host-cache-bytes", "0", "--gqa-kv-cache", "i4"]), &nano, true, 0),
+            Err(OptionError::Capability(ServingRefusal::UnsupportedDsaKv(GqaRowServingLayout::I4)))
+        ));
+        assert!(matches!(
+            resolve(&parse(&["--host-cache-bytes", "0", "--draft-kv-cache", "i8"]), &nano, true, 0),
+            Err(OptionError::Capability(ServingRefusal::UnsupportedDraftKv(GqaPlaneKvLayout::I8)))
+        ));
+        // Default --host-cache-bytes=auto with active prefix entries fails closed.
+        assert!(matches!(
+            resolve(&parse(&[]), &nano, true, 0),
+            Err(OptionError::Capability(ServingRefusal::HostPrefixDeferred))
+        ));
+        // Explicit non-zero --host-cache-bytes fails closed even when prefix entries = 0.
+        assert!(matches!(
+            resolve(&parse(&["--prefix-cache-entries", "0", "--host-cache-bytes", "1GiB"]), &nano, true, 0),
+            Err(OptionError::Capability(ServingRefusal::HostPrefixDeferred))
+        ));
+        assert!(matches!(
+            resolve(&parse(&["--host-cache-bytes", "0", "--mtp", "2"]), &nano, false, 0),
             Err(OptionError::MissingMtp(2))
         ));
     }

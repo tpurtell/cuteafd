@@ -1637,6 +1637,9 @@ impl<'a> Waves<'a> {
         &self.grouping
     }
 
+    /// Whether this exchange sends eligible `RequestPlane` wire payloads directly from device memory.
+    pub fn in_place_requests(&self) -> bool { self.in_place }
+
     /// Whether each slot's request staging holds `bytes`.
     pub fn fits(&self, bytes: usize) -> bool { self.arenas.iter().all(|arena| arena.bytes() >= bytes) }
 

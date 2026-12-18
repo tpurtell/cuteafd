@@ -1,4 +1,4 @@
-//! `nemochonk-golden`: M4a live hardware qualification runner for NemoChonk.
+//! `nemochonk-golden`: live hardware qualification runner for NemoChonk.
 //!
 //! Mounts the exact serving runtime (`startup::with_runtime`) and verifies:
 //! - `--check-memory`: exact memory reconciliation (`other_bytes == 0`, `untagged == 0`)
@@ -548,7 +548,9 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
             .adapter
             .prefill_last(p, tokens, self.cache.pool())?
             .context("NemoChonk prefill returned no terminal logits")?;
-        logits.to_host(self.adapter.library())
+        let host = logits.to_host(self.adapter.library())?;
+        crate::shared::spark_waves::healthy()?;
+        Ok(host)
     }
 
     fn decode_host(
@@ -562,6 +564,7 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
             .verify_step(sequences, speculative, eager, self.cache.pool())?
             .context("NemoChonk decode/verify returned no logits")?;
         let flat = logits.to_host(self.adapter.library())?;
+        crate::shared::spark_waves::healthy()?;
         Ok(flat.chunks_exact(logits.vocab).map(<[f32]>::to_vec).collect())
     }
 
@@ -596,6 +599,7 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
                     dev_logits.rows
                 );
                 let host = dev_logits.to_host(lib)?;
+                crate::shared::spark_waves::healthy()?;
                 ensure!(
                     host.len() == dev_logits.vocab,
                     "unexpected MTP draft logits length {} != vocab {}",
@@ -637,6 +641,7 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
         if let Some(mtp) = &mtp {
             mtp.stream().drain()?;
         }
+        crate::shared::spark_waves::healthy()?;
 
         let mut digests = BTreeMap::new();
         let gdp_blocks = self.adapter.config().gdp_blocks();
@@ -908,6 +913,7 @@ fn run_prompts(
             }];
             let chains = harness.adapter.propose_raw(&prop, &mut |dev_logits, _| {
                 let host = dev_logits.to_host(lib)?;
+                crate::shared::spark_waves::healthy()?;
                 let mut toks = Vec::with_capacity(dev_logits.rows);
                 for row in host.chunks_exact(dev_logits.vocab) {
                     toks.push(argmax_f32(row)?.0);
@@ -1110,6 +1116,7 @@ fn run_spec_lossless(
                 }];
                 let chains = harness.adapter.propose_raw(&prop, &mut |dev_logits, _| {
                     let host = dev_logits.to_host(lib)?;
+                    crate::shared::spark_waves::healthy()?;
                     host.chunks_exact(dev_logits.vocab)
                         .map(|row| Ok(argmax_f32(row)?.0))
                         .collect()

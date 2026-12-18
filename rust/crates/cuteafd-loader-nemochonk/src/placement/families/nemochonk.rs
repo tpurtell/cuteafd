@@ -34,7 +34,7 @@ use cuteafd_loader_plan::plan::MediaMode;
 use crate::families::nemochonk::{
     cache::{self, DsaPages, GdpLayout, MtpPages},
     config::{CoreNumericsMode, NemoChonkConfig},
-    weights::{self, head_rank, Packed, RoutedLayer},
+    weights::{head_rank, Packed, RoutedLayer},
     workspace::{self, RankStep},
 };
 
@@ -45,10 +45,156 @@ pub const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
 pub use cuteafd_loader_placement::placement::executor_modes::NEMOCHONK as EXECUTOR;
 
 /// Provisional pre-census decode-graph envelopes (conservative 2 MiB-aligned planning
-/// values, matching Ling3/Ergo until the NemoChonk M4 W1 graph census).
+/// values, matching Ling3/Ergo until the NemoChonk W1 graph census).
 pub const PROVISIONAL_GRAPHS: [u64; 2] = [1536 << 20, 1792 << 20];
 const GRAPH_SOURCE: &str = "nemochonk provisional pre-census decode graphs (#962)";
-const SPARK_EXECUTION: &str = "nemochonk provisional Spark MXFP4 execution workspace (#962)";
+
+/// Capability surface validated identically by the planner (`cuteafd plan`) and runtime
+/// launch (`options::resolve` + `startup::check`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServingRequest {
+    pub gpus: usize,
+    pub sparks: usize,
+    pub has_vision: bool,
+    pub kv: NemoChonkKvFormats,
+    pub decode_graphs: bool,
+    pub host_prefix_enabled: bool,
+    pub spark_replies: cuteafd_core::spark_reply::SparkReplyFormats,
+    pub prefill_waves: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ServingRefusal {
+    #[error("NemoChonk serves on 1 RTX coordinator GPU (TP2 follows in M5-D, #962); requested {gpus}")]
+    SplitDevice { gpus: usize },
+    #[error("NemoChonk supports at most 8 Spark ranks (requested {sparks})")]
+    TooManySparks { sparks: usize },
+    #[error("NemoChonk serves text only (Pixtral 30L vision tower follows in M5-E)")]
+    VisionDeferred,
+    #[error("NemoChonk --gqa-kv-cache supports fp8 (528 B) or bf16 (1024 B), not {}", .0.label())]
+    UnsupportedDsaKv(cuteafd_core::GqaRowServingLayout),
+    #[error("NemoChonk --draft-kv-cache supports bf16 (1024 B) or fp8 (528 B), not {}", .0.label())]
+    UnsupportedDraftKv(cuteafd_core::GqaPlaneKvLayout),
+    #[error("NemoChonk serves eager decode only; full bucketed DECODE_GRAPHS follows in M5-B (#962)")]
+    DecodeGraphsDeferred,
+    #[error("NemoChonk does not serve host prefix cache yet (pass --host-cache-bytes 0 / HOST_CACHE_BYTES=0 until #990)")]
+    HostPrefixDeferred,
+    #[error("NemoChonk Spark W4A8 MXFP4 workers reply BF16 latent sums only: compressed Spark reply formats are refused")]
+    CompressedSparkReplies,
+    #[error("NemoChonk admits 1..=3 prefill waves, not {waves}")]
+    PrefillWaves { waves: u64 },
+}
+
+/// Whether the host prefix tier is requested (`HOST_CACHE_BYTES` / `--host-cache-bytes`):
+/// `Some(0)` disables the host tier, any explicit non-zero byte budget requests it, and
+/// `None` (`auto`) requests the host tier whenever `prefix_entries > 0`.
+pub const fn host_prefix_enabled(host_cache_bytes: Option<u64>, prefix_entries: u64) -> bool {
+    match host_cache_bytes {
+        Some(0) => false,
+        Some(_) => true,
+        None => prefix_entries > 0,
+    }
+}
+
+/// Single shared serving capability admission check consumed verbatim by both
+/// `plan::families::nemochonk::placement` and `cuteafd-family-nemochonk` (`options` + `startup`).
+pub fn check_serving_capabilities(req: &ServingRequest) -> Result<(), ServingRefusal> {
+    if req.gpus != 1 {
+        return Err(ServingRefusal::SplitDevice { gpus: req.gpus });
+    }
+    if req.sparks > 8 {
+        return Err(ServingRefusal::TooManySparks { sparks: req.sparks });
+    }
+    if req.has_vision {
+        return Err(ServingRefusal::VisionDeferred);
+    }
+    if !matches!(
+        req.kv.dsa,
+        cuteafd_core::GqaRowServingLayout::Fp8 | cuteafd_core::GqaRowServingLayout::Bf16
+    ) {
+        return Err(ServingRefusal::UnsupportedDsaKv(req.kv.dsa));
+    }
+    if !matches!(
+        req.kv.draft,
+        cuteafd_core::GqaPlaneKvLayout::Bf16 | cuteafd_core::GqaPlaneKvLayout::Fp8
+    ) {
+        return Err(ServingRefusal::UnsupportedDraftKv(req.kv.draft));
+    }
+    if req.decode_graphs {
+        return Err(ServingRefusal::DecodeGraphsDeferred);
+    }
+    if req.host_prefix_enabled {
+        return Err(ServingRefusal::HostPrefixDeferred);
+    }
+    if req.sparks > 0 && req.spark_replies.can_compress() {
+        return Err(ServingRefusal::CompressedSparkReplies);
+    }
+    if !(1..=3).contains(&req.prefill_waves) {
+        return Err(ServingRefusal::PrefillWaves {
+            waves: req.prefill_waves,
+        });
+    }
+    Ok(())
+}
+
+/// Admitted SM121 FP8-family Spark executions for NemoChonk (`decode_rows`, `unit_rows`, `waves`).
+pub fn spark_executions(
+    decode_rows: u64,
+    unit_rows: u64,
+    waves: u64,
+) -> anyhow::Result<cuteafd_core::SparkExecutions> {
+    let decode = u32::try_from(decode_rows)?;
+    cuteafd_loader_plan::plan::spark_executions::admit_family(
+        "nemochonk",
+        &cuteafd_loader_plan::plan::spark_executions::SparkBackend::Fp8.exports(),
+        Some(decode),
+        unit_rows,
+        waves,
+    )
+}
+
+/// Distinct stored MXFP4 intermediate slice widths held by Spark `rank` across `sublayers`
+/// (in first-occurrence order, matching `Fp8Worker::package_workspace`). Refuses unknown shapes.
+pub fn spark_rank_widths(
+    cfg: &NemoChonkConfig,
+    sublayers: &[usize],
+    sparks: usize,
+    rank: usize,
+) -> Result<Vec<u32>, Refusal> {
+    if crate::plan::families::nemochonk::spark_package_key(cfg).is_none() {
+        return Err(invalid(format!(
+            "nemochonk unknown Spark expert geometry {:?} (expected NEMOCHONK_NANO or NEMOCHONK_FLASH)",
+            geometry(cfg)
+        )));
+    }
+    if sparks == 0 || rank >= sparks {
+        return Err(invalid(format!("nemochonk invalid Spark rank {rank} of {sparks}")));
+    }
+    if sublayers.is_empty() {
+        return Err(invalid("nemochonk Spark rank has no assigned remote sublayers"));
+    }
+    let mut widths = Vec::new();
+    for &sublayer in sublayers {
+        let shard = cuteafd_core::tp_units::LayerShard::new(
+            cfg.moe.expert_hidden_dim,
+            32,
+            sublayer,
+            sparks,
+            rank,
+        )
+        .map_err(|e| invalid(format!("nemochonk Spark MXFP4 slice: {e:?}")))?;
+        let stored = cuteafd_core::mxfp4_layouts::generic_stored_width(
+            cfg.moe.expert_latent_dim,
+            shard.width,
+        );
+        let stored_u32 = u32::try_from(stored)
+            .map_err(|_| Refusal::Overflow("nemochonk Spark stored width"))?;
+        if !widths.contains(&stored_u32) {
+            widths.push(stored_u32);
+        }
+    }
+    Ok(widths)
+}
 
 /// Header-exact weight arena inventories placed by the shared contract planner.
 #[derive(Debug, Clone)]
@@ -577,24 +723,16 @@ pub fn contract(
     }
 
     let mut requires = Vec::new();
-    let spark_block = if inv.sparks > 0
-        && cfg.moe.expert_hidden_dim % 32 == 0
-        && cfg.moe.expert_hidden_dim / 32 >= inv.sparks
-    {
-        32
+    let spark_exec = if inv.sparks > 0 {
+        if crate::plan::families::nemochonk::spark_package_key(cfg).is_none() {
+            return Err(invalid(format!(
+                "nemochonk unknown Spark expert geometry {:?} (expected NEMOCHONK_NANO or NEMOCHONK_FLASH)",
+                geometry(cfg)
+            )));
+        }
+        Some(spark_executions(s.decode_rows, rows, s.prefill.waves).map_err(refusal)?)
     } else {
-        weights::slice_block(cfg.moe.expert_hidden_dim, inv.sparks)
-    };
-    let spark_width = |ord: usize, rank: usize| -> Result<u64, Refusal> {
-        cuteafd_core::tp_units::LayerShard::new(
-            cfg.moe.expert_hidden_dim,
-            spark_block,
-            inv.routed[ord].sublayer,
-            inv.sparks,
-            rank,
-        )
-        .map(|s| s.width as u64)
-        .map_err(|e| invalid(format!("nemochonk Spark MXFP4 slice: {e:?}")))
+        None
     };
 
     for (option, &count) in counts.iter().enumerate() {
@@ -649,7 +787,31 @@ pub fn contract(
             }
         }
         if remote {
+            let executions = spark_exec
+                .as_ref()
+                .ok_or_else(|| invalid("missing NemoChonk Spark execution admission"))?;
+            let remote_sublayers: Vec<usize> =
+                inv.routed[count..].iter().map(|l| l.sublayer).collect();
             for rank in 0..inv.sparks {
+                let widths = spark_rank_widths(cfg, &remote_sublayers, inv.sparks, rank)?;
+                let ws = workspace::spark_mxfp4_workspace(cfg, &widths, executions)
+                    .map_err(refusal)?;
+                for (name, bytes) in [("execution", ws.device_bytes), ("staging", ws.pinned_bytes)] {
+                    components.extend(when(
+                        fixed(
+                            format!("nemochonk.spark{rank}.experts.{count}.{name}"),
+                            spark(rank),
+                            bytes,
+                            live,
+                            Category::Workspace,
+                            "NemoChonk SM121 Spark MXFP4 execution workspace and route staging",
+                            maximum,
+                        )
+                        .into_iter()
+                        .collect(),
+                        &activation,
+                    ));
+                }
                 let mut packed = Packed::default();
                 for layer in &inv.routed[count..] {
                     packed.extend(layer.spark[rank]);
@@ -685,27 +847,21 @@ pub fn contract(
     }
 
     if inv.sparks > 0 {
+        let wire_bytes =
+            workspace::spark_wire_request_bytes(cfg, rows, s.prefill.waves).map_err(refusal)?;
+        components.extend(fixed(
+            "nemochonk.r0.spark.wire",
+            Location::coordinator(0),
+            wire_bytes,
+            live,
+            Category::Transport,
+            "Spark in-place wire request region",
+            maximum,
+        ));
+
         let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
             .ok_or(Refusal::Overflow("Spark runtime residual"))?;
         for rank in 0..inv.sparks {
-            let widest = (0..inv.routed.len())
-                .map(|ord| spark_width(ord, rank))
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .max()
-                .unwrap_or(0);
-            let exec_bytes =
-                workspace::spark_execution_bytes(cfg, rows, s.prefill.waves, s.decode_rows, widest)
-                    .map_err(refusal)?;
-            components.extend(fixed(
-                format!("nemochonk.spark{rank}.execution"),
-                spark(rank),
-                exec_bytes,
-                live,
-                Category::Workspace,
-                SPARK_EXECUTION,
-                maximum,
-            ));
             components.extend(fixed(
                 format!("nemochonk.spark{rank}.runtime"),
                 spark(rank),
@@ -793,6 +949,42 @@ pub fn contract(
     };
     contract.add_driver_page_tables();
     Ok(contract)
+}
+
+/// Read the admitted per-rank SM121 Spark execution + pinned staging workspace owners
+/// from the solved onboarding choice (verbatim Ling3 `spark_execution_owners`).
+pub fn spark_execution_owners(
+    plan: &p::ResolvedPlan,
+    sparks: usize,
+    onboard: usize,
+) -> anyhow::Result<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>> {
+    (0..sparks)
+        .map(|rank| {
+            let bytes = |name: &str| {
+                let id = format!("nemochonk.spark{rank}.experts.{onboard}.{name}");
+                plan.facts
+                    .allocations
+                    .iter()
+                    .find(|a| a.id == id && a.location.device == Device::Spark(rank as u8))
+                    .map(|a| a.bytes)
+                    .ok_or_else(|| anyhow::anyhow!("missing admitted NemoChonk owner {id}"))
+            };
+            Ok(cuteafd_core::expert_geometry::SparkWorkspaceBytes {
+                device_bytes: bytes("execution")?,
+                pinned_bytes: bytes("staging")?,
+            })
+        })
+        .collect()
+}
+
+/// Read the admitted `nemochonk.r0.spark.wire` raw backing byte charge on coordinator GPU 0.
+pub fn spark_wire_request_owner(plan: &p::ResolvedPlan) -> anyhow::Result<u64> {
+    plan.facts
+        .allocations
+        .iter()
+        .find(|a| a.id == "nemochonk.r0.spark.wire" && a.location.device == Device::Coordinator(0))
+        .map(|a| a.bytes)
+        .ok_or_else(|| anyhow::anyhow!("missing admitted NemoChonk owner nemochonk.r0.spark.wire"))
 }
 
 /// Per-block execution modes: 1 RTX keeps every block on GPU 0; 2 RTX splits GDP heads

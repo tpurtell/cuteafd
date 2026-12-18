@@ -26,7 +26,7 @@ pub struct ServeArgs {
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
-    /// Spark expert ranks (empty for 0-Spark Nano M4a).
+    /// Spark expert ranks (empty for 0-Spark RTX-only serving).
     #[arg(long, value_delimiter = ',')]
     pub peers: Vec<SocketAddr>,
     /// KV pool tokens; unset admits the shared 2M pool target.

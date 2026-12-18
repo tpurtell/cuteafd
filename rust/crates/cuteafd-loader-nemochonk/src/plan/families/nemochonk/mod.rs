@@ -31,21 +31,25 @@ mod placement;
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests;
 
+pub use crate::placement::families::nemochonk::{
+    check_serving_capabilities, host_prefix_enabled, ServingRefusal, ServingRequest,
+};
 pub use placement::{header_inventory, header_inventory_for};
 
 pub struct NemoChonk;
 pub static NEMOCHONK: NemoChonk = NemoChonk;
 
-pub const PACKAGE_MXFP4: &str =
-    cuteafd_loader_placement::placement::shared_helpers::NEMOCHONK_MXFP4_PACKAGE;
-
 /// Registered Spark MXFP4 package key for `cfg` (`nemochonk_nano:mxfp4` / `nemochonk_flash:mxfp4`
-/// for production checkpoints, falling back to `PACKAGE_MXFP4` for synthetic small configs).
-pub fn spark_package_key(cfg: &NemoChonkConfig) -> &'static str {
-    match (cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim) {
-        (768, 4096) => "nemochonk_nano:mxfp4",
-        (1536, 7168) => "nemochonk_flash:mxfp4",
-        _ => PACKAGE_MXFP4,
+/// matching `ExpertGeometry::NEMOCHONK_{NANO,FLASH}` strictly). Unknown shapes return `None`
+/// and fail closed rather than falling back to a generic package with another block size.
+pub fn spark_package_key(cfg: &NemoChonkConfig) -> Option<&'static str> {
+    let geom = crate::placement::families::nemochonk::geometry(cfg);
+    if geom.same_shape(&cuteafd_core::ExpertGeometry::NEMOCHONK_NANO) {
+        Some("nemochonk_nano:mxfp4")
+    } else if geom.same_shape(&cuteafd_core::ExpertGeometry::NEMOCHONK_FLASH) {
+        Some("nemochonk_flash:mxfp4")
+    } else {
+        None
     }
 }
 
@@ -609,19 +613,14 @@ impl FamilyModel for Model {
         if !is_mxfp4_block32(operand) {
             return None;
         }
+        let package = spark_package_key(&self.cfg)?;
         let intermediate = self.cfg.moe.expert_hidden_dim;
-        let package = spark_package_key(&self.cfg);
-        let block = if package == PACKAGE_MXFP4 {
-            weights::slice_block(intermediate, 2)
-        } else {
-            32
-        };
         let spark_worlds = (1..=8)
             .filter(|&w| spark_package_recipe(package, intermediate, w).is_ok())
             .collect();
         Some(ExpertContract {
             package: package.into(),
-            block,
+            block: 32,
             spark_worlds,
             local: Ok("RTX W4A8 MXFP4xMXFP8 ungated LatentMoE".into()),
         })
@@ -686,7 +685,10 @@ impl FamilyModel for Model {
     }
 
     fn native_serving_admission(&self) -> bool {
-        true
+        // Shape- and option-specific admission is set inside `placement::plan_layout`
+        // via the shared `check_serving_capabilities` contract; returning `false` here
+        // prevents `plan/mod.rs` from unconditionally OR-ing `native_serving_admitted` to `true`.
+        false
     }
 
     fn placement(

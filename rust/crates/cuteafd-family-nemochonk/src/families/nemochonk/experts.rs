@@ -25,7 +25,7 @@ use crate::shared::{
         Tag,
     },
     spark_intake::SparkLink,
-    spark_waves::WaveTicket,
+    spark_waves::{RequestPlane, WaveTicket, IN_PLACE_MIN_BYTES},
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::SparkIngress;
@@ -209,12 +209,89 @@ pub struct SparkWave {
     pub layer: usize,
     pub first_row: usize,
     pub rows: usize,
+    pub slot: Option<usize>,
     ticket: WaveTicket,
+}
+
+/// Wire transport decision for one Spark send slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WireDispatch {
+    /// Write quantized wire rows into retained `request_planes[slot].slice()` and submit via
+    /// `LatentSparkSource::InPlace` (`Waves::send_from` reads device memory directly over RDMA
+    /// when `link.in_place && wire_bytes >= IN_PLACE_MIN_BYTES`, or falls back to `Staged`).
+    InPlaceSlot { slot: usize, expected_zero_copy: bool },
+    /// Write quantized wire rows into transient `wire_scratch` and submit via `LatentSparkSource::Staged`.
+    StagedScratch,
+}
+
+/// Choose between a retained prefill `RequestPlane` (`InPlace`) and transient `wire_scratch`
+/// (`Staged`), enforcing the per-slot pre-write reuse fence before any GPU kernel writes the plane.
+pub(crate) fn select_wire_dispatch(
+    kind: ExpertV2SourceKind,
+    first_row: usize,
+    slot: Option<usize>,
+    wire_bytes: usize,
+    slot_in_flight: &[bool],
+    plane_len: Option<usize>,
+) -> Result<WireDispatch> {
+    if kind != ExpertV2SourceKind::Prefill || first_row != 0 {
+        return Ok(WireDispatch::StagedScratch);
+    }
+    let Some(slot) = slot else {
+        return Ok(WireDispatch::StagedScratch);
+    };
+    let Some(&in_flight) = slot_in_flight.get(slot) else {
+        return Ok(WireDispatch::StagedScratch);
+    };
+    let Some(cap) = plane_len else {
+        return Ok(WireDispatch::StagedScratch);
+    };
+    ensure!(
+        !in_flight,
+        "NemoChonk Spark prefill request plane slot {slot} already has an unlanded wave in flight; refusing overwrite before land fence"
+    );
+    ensure!(
+        wire_bytes <= cap,
+        "NemoChonk Spark prefill wire payload {wire_bytes} B exceeds retained request plane slot {cap} B"
+    );
+    Ok(WireDispatch::InPlaceSlot {
+        slot,
+        expected_zero_copy: wire_bytes >= IN_PLACE_MIN_BYTES,
+    })
+}
+
+/// Construct `waves` disjoint `RequestPlane` slices sharing one host-page-aligned device region
+/// (registering one whole RDMA MR per Spark rank across all prefill slots).
+///
+/// # Safety
+/// As [`RequestPlane::new_at`]: `backing` must outlive every transport link registration on
+/// `region` (enforced by field drop order in [`SparkExperts`] plus `NemoChonkExecution::shutdown`).
+pub(crate) unsafe fn build_request_planes(
+    region: Buffer,
+    backing: Buffer,
+    slot_bytes: usize,
+    waves: usize,
+) -> Result<Vec<RequestPlane>> {
+    ensure!(waves > 0 && slot_bytes > 0, "NemoChonk Spark request planes require positive waves and slot bytes");
+    (0..waves)
+        .map(|slot| {
+            let offset = slot
+                .checked_mul(slot_bytes)
+                .context("NemoChonk Spark request plane slot offset overflow")?;
+            // SAFETY: caller upholds `RequestPlane::new_at` lifetime & stream-ordering invariants.
+            unsafe { RequestPlane::new_at(region, offset, slot_bytes, backing) }
+        })
+        .collect()
 }
 
 /// Spark-hosted home for non-onboarded trunk routed MXFP4 sublayers (`SparkIngress::Fp8K32`).
 pub struct SparkExperts<'a> {
+    /// Declared FIRST so transport QP registrations drop before `_wire_alloc` frees.
     link: SparkLink<'a>,
+    request_planes: Vec<RequestPlane>,
+    slot_in_flight: Vec<bool>,
+    _wire_alloc: Option<Allocation<'a>>,
+    in_place_logged: bool,
     geometry: LatentMoeGeometry,
     layer_range: Range<usize>,
     placement_version: u64,
@@ -243,6 +320,7 @@ pub fn latent_geometry(cfg: &NemoChonkConfig) -> Result<LatentMoeGeometry> {
 }
 
 impl<'a> SparkExperts<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         link: SparkLink<'a>,
         cfg: &NemoChonkConfig,
@@ -250,15 +328,26 @@ impl<'a> SparkExperts<'a> {
         decode_rows: usize,
         decode_handoff: usize,
         unit_rows: usize,
+        request_planes: Vec<RequestPlane>,
+        wire_alloc: Option<Allocation<'a>>,
     ) -> Result<Self> {
         ensure!(placement_version > 0, "NemoChonk Spark requests need a positive placement version");
         ensure!(
             decode_rows > 0 && decode_handoff > 0 && decode_handoff <= decode_rows && unit_rows > 0,
             "NemoChonk Spark row bounds invalid (decode={decode_rows}, handoff={decode_handoff}, unit={unit_rows})"
         );
+        ensure!(
+            request_planes.is_empty() || wire_alloc.is_some(),
+            "NemoChonk Spark retained RequestPlanes require an owned backing allocation"
+        );
         let geometry = latent_geometry(cfg)?;
+        let slot_in_flight = vec![false; request_planes.len()];
         Ok(Self {
             link,
+            request_planes,
+            slot_in_flight,
+            _wire_alloc: wire_alloc,
+            in_place_logged: false,
             geometry,
             layer_range: 0..cfg.n_layers,
             placement_version,
@@ -277,8 +366,10 @@ impl<'a> SparkExperts<'a> {
         self.geometry
     }
 
-    /// Quantize `[first_row..first_row + rows)` of BF16 `latent_in` into `wire_scratch`
-    /// (`Fp8E4m3Ue8m0K32`) and send the latent Spark wave over device-driven RDMA/verbs.
+    /// Quantize `[first_row..first_row + rows)` of BF16 `latent_in` into either a retained
+    /// `RequestPlane` (eligible prefill slot -> `LatentSparkSource::InPlace`) or transient
+    /// `wire_scratch` (`Decode`/`MtpVerify`/ineligible -> `LatentSparkSource::Staged`) and send
+    /// the latent Spark wave over device-driven RDMA/verbs.
     ///
     /// # Safety
     /// All device buffers are live on `stream`'s device and ordered on `stream`.
@@ -291,6 +382,7 @@ impl<'a> SparkExperts<'a> {
         first_row: usize,
         rows: usize,
         kind: ExpertV2SourceKind,
+        slot: Option<usize>,
         latent_in: Buffer,
         (ids, weights): (Buffer, Buffer),
         wire_scratch: Buffer,
@@ -300,11 +392,31 @@ impl<'a> SparkExperts<'a> {
         let bf16_stride = self.geometry.bf16_latent_row_bytes()?;
         let route_stride = self.geometry.topk * 4;
         let wire_stride = self.geometry.wire_row_bytes_for(dtype)?;
+        let wire_bytes = rows
+            .checked_mul(wire_stride)
+            .context("NemoChonk Spark wire payload overflow")?;
 
         let src = row_view(latent_in, first_row, rows, bf16_stride)?;
         let ids_slice = row_view(ids, first_row, rows, route_stride)?;
         let weights_slice = row_view(weights, first_row, rows, route_stride)?;
-        let wire_out = row_view(wire_scratch, 0, rows, wire_stride)?;
+
+        let plane_len = slot
+            .and_then(|idx| self.request_planes.get(idx))
+            .map(|plane| plane.slice().bytes);
+        let dispatch = select_wire_dispatch(
+            kind,
+            first_row,
+            slot,
+            wire_bytes,
+            &self.slot_in_flight,
+            plane_len,
+        )?;
+        let wire_out = match dispatch {
+            WireDispatch::InPlaceSlot { slot, .. } => {
+                row_view(self.request_planes[slot].slice(), 0, rows, wire_stride)?
+            }
+            WireDispatch::StagedScratch => row_view(wire_scratch, 0, rows, wire_stride)?,
+        };
 
         unsafe { quant.launch(rows, sm_count, src, wire_out, stream)? };
 
@@ -338,29 +450,68 @@ impl<'a> SparkExperts<'a> {
             )
         });
         let exchange = self.link.exchange()?;
-        let ticket = unsafe {
-            send_latent_wave(
-                exchange,
-                rows,
-                kind,
-                layout,
-                [ids_slice, weights_slice],
-                LatentSparkSource::Staged(wire_out),
-                stream,
-                build,
-            )?
+        let link_in_place = exchange.in_place_requests();
+        let (ticket, active_slot) = match dispatch {
+            WireDispatch::InPlaceSlot { slot, expected_zero_copy } => {
+                let plane = &self.request_planes[slot];
+                let plane_offset = plane.offset();
+                let region_bytes = plane.region().bytes;
+                let ticket = unsafe {
+                    send_latent_wave(
+                        exchange,
+                        rows,
+                        kind,
+                        layout,
+                        [ids_slice, weights_slice],
+                        LatentSparkSource::InPlace(plane),
+                        stream,
+                        build,
+                    )?
+                };
+                self.slot_in_flight[slot] = true;
+                if !self.in_place_logged && expected_zero_copy {
+                    self.in_place_logged = true;
+                    tracing::info!(
+                        slot,
+                        rows,
+                        wire_bytes,
+                        plane_offset,
+                        region_bytes,
+                        in_place_device_rdma = link_in_place,
+                        "NemoChonk Spark prefill wave dispatched via retained RequestPlane"
+                    );
+                }
+                (ticket, Some(slot))
+            }
+            WireDispatch::StagedScratch => {
+                let ticket = unsafe {
+                    send_latent_wave(
+                        exchange,
+                        rows,
+                        kind,
+                        layout,
+                        [ids_slice, weights_slice],
+                        LatentSparkSource::Staged(wire_out),
+                        stream,
+                        build,
+                    )?
+                };
+                (ticket, None)
+            }
         };
         self.sequence = sequence;
         Ok(SparkWave {
             layer,
             first_row,
             rows,
+            slot: active_slot,
             ticket,
         })
     }
 
     /// Land `wave` on `stream` (device wait) and FP32-reduce all Spark rank partials
     /// into `[wave.first_row..wave.first_row + wave.rows)` of `latent_out` (single BF16 round).
+    /// Releases the prefill slot's pre-write reuse fence only after `land` queues the device wait.
     ///
     /// # Safety
     /// `latent_out` is a disjoint BF16 latent buffer on `stream`'s device retained through completion.
@@ -373,7 +524,13 @@ impl<'a> SparkExperts<'a> {
         let bf16_stride = self.geometry.bf16_latent_row_bytes()?;
         let dst = row_view(latent_out, wave.first_row, wave.rows, bf16_stride)?;
         let exchange = self.link.exchange()?;
-        unsafe { land_and_reduce_latent_wave(exchange, wave.ticket, dst, stream) }
+        unsafe { land_and_reduce_latent_wave(exchange, wave.ticket, dst, stream)? };
+        if let Some(slot) = wave.slot {
+            if let Some(in_flight) = self.slot_in_flight.get_mut(slot) {
+                *in_flight = false;
+            }
+        }
+        Ok(())
     }
 
     /// Abort an unlanded Spark wave, releasing queued device waits and poisoning the exchange.
@@ -479,6 +636,7 @@ impl<'a> RoutedExperts<'a> {
         sublayer: usize,
         rows: usize,
         kind: ExpertV2SourceKind,
+        slot: Option<usize>,
         latent_in: Buffer,
         routes: (Buffer, Buffer),
         wire_scratch: Buffer,
@@ -506,6 +664,7 @@ impl<'a> RoutedExperts<'a> {
                     range.start,
                     range.len(),
                     kind,
+                    slot,
                     latent_in,
                     routes,
                     wire_scratch,
@@ -531,6 +690,7 @@ impl<'a> RoutedExperts<'a> {
         quant: &NemoChonkExpertInputQuant<'_>,
         sm_count: usize,
         sublayer: usize,
+        slot: usize,
         rows: usize,
         latent_in: Buffer,
         routes: (Buffer, Buffer),
@@ -554,6 +714,7 @@ impl<'a> RoutedExperts<'a> {
                 0,
                 rows,
                 ExpertV2SourceKind::Prefill,
+                Some(slot),
                 latent_in,
                 routes,
                 wire_scratch,
@@ -640,5 +801,167 @@ impl<'a> RoutedExperts<'a> {
             .as_mut()
             .context("NemoChonk MTP routed experts not mounted")?;
         unsafe { mtp.enqueue_routed(rows, latent_in, ids, weights, latent_out, stream) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::families::nemochonk::options::tests::flash_config;
+    use cuteafd_loader_nemochonk::families::nemochonk::workspace;
+
+    #[test]
+    fn wire_dispatch_selects_in_place_for_prefill_enforces_reuse_fence_and_falls_back_to_staged() {
+        let flash = flash_config();
+        let slot_bytes = workspace::spark_wire_request_slot_bytes(&flash, 2752).unwrap() as usize;
+        let wire_row = 1536 + 1536 / 32; // 1584 B
+        let wide_bytes = 2752 * wire_row;
+        let small_bytes = 64 * wire_row;
+        assert!(wide_bytes >= IN_PLACE_MIN_BYTES && small_bytes < IN_PLACE_MIN_BYTES);
+
+        let mut in_flight = [false; 3];
+
+        // Eligible wide prefill on slot 0 selects InPlaceSlot with expected zero-copy RDMA.
+        assert_eq!(
+            select_wire_dispatch(
+                ExpertV2SourceKind::Prefill,
+                0,
+                Some(0),
+                wide_bytes,
+                &in_flight,
+                Some(slot_bytes),
+            )
+            .unwrap(),
+            WireDispatch::InPlaceSlot {
+                slot: 0,
+                expected_zero_copy: true,
+            }
+        );
+
+        // Small prefill (< IN_PLACE_MIN_BYTES) uses the retained plane cleanly (`Waves::send_from`
+        // falls back to Staged below `IN_PLACE_MIN_BYTES`).
+        assert_eq!(
+            select_wire_dispatch(
+                ExpertV2SourceKind::Prefill,
+                0,
+                Some(0),
+                small_bytes,
+                &in_flight,
+                Some(slot_bytes),
+            )
+            .unwrap(),
+            WireDispatch::InPlaceSlot {
+                slot: 0,
+                expected_zero_copy: false,
+            }
+        );
+
+        // Reuse fence: marking slot 0 in-flight blocks a second write to slot 0 BEFORE land,
+        // while slot 1 remains concurrently usable; clearing slot 0 re-enables slot 0.
+        in_flight[0] = true;
+        let err = select_wire_dispatch(
+            ExpertV2SourceKind::Prefill,
+            0,
+            Some(0),
+            wide_bytes,
+            &in_flight,
+            Some(slot_bytes),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unlanded wave in flight"), "{err:#}");
+        assert_eq!(
+            select_wire_dispatch(
+                ExpertV2SourceKind::Prefill,
+                0,
+                Some(1),
+                wide_bytes,
+                &in_flight,
+                Some(slot_bytes),
+            )
+            .unwrap(),
+            WireDispatch::InPlaceSlot {
+                slot: 1,
+                expected_zero_copy: true,
+            }
+        );
+        in_flight[0] = false;
+        assert!(select_wire_dispatch(
+            ExpertV2SourceKind::Prefill,
+            0,
+            Some(0),
+            wide_bytes,
+            &in_flight,
+            Some(slot_bytes),
+        )
+        .is_ok());
+
+        // Decode, MtpVerify, non-zero first_row, or absent request planes always fall back to Staged.
+        for (kind, first_row, slot, planes, cap) in [
+            (ExpertV2SourceKind::Decode, 0, Some(0), &in_flight[..], Some(slot_bytes)),
+            (ExpertV2SourceKind::MtpVerify, 0, Some(0), &in_flight[..], Some(slot_bytes)),
+            (ExpertV2SourceKind::Prefill, 64, Some(0), &in_flight[..], Some(slot_bytes)),
+            (ExpertV2SourceKind::Prefill, 0, None, &in_flight[..], Some(slot_bytes)),
+            (ExpertV2SourceKind::Prefill, 0, Some(0), &[][..], None),
+        ] {
+            assert_eq!(
+                select_wire_dispatch(kind, first_row, slot, small_bytes, planes, cap).unwrap(),
+                WireDispatch::StagedScratch
+            );
+        }
+
+        // Oversized wire payload past slot capacity fails closed.
+        assert!(select_wire_dispatch(
+            ExpertV2SourceKind::Prefill,
+            0,
+            Some(0),
+            slot_bytes + 1,
+            &in_flight,
+            Some(slot_bytes),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn build_request_planes_carves_disjoint_slots_over_one_aligned_region() {
+        let flash = flash_config();
+        let slot_bytes = workspace::spark_wire_request_slot_bytes(&flash, 2752).unwrap() as usize;
+        let logical_bytes =
+            workspace::spark_wire_request_logical_bytes(&flash, 2752, 3).unwrap() as usize;
+        let raw_bytes = workspace::spark_wire_request_bytes(&flash, 2752, 3).unwrap() as usize;
+        let raw_base = 0x2000_0000usize;
+        let interior = cuteafd_core::aligned_device::aligned_64k_interior(
+            raw_base,
+            raw_bytes,
+            logical_bytes,
+        )
+        .unwrap();
+        let backing = Buffer {
+            ptr: raw_base as *mut c_void,
+            bytes: raw_bytes,
+            device_id: 0,
+            flags: 0,
+        };
+        let region = Buffer {
+            ptr: interior.interior_ptr as *mut c_void,
+            bytes: interior.logical_bytes,
+            device_id: 0,
+            flags: 0,
+        };
+        let planes = unsafe { build_request_planes(region, backing, slot_bytes, 3) }.unwrap();
+        assert_eq!(planes.len(), 3);
+        for (slot, plane) in planes.iter().enumerate() {
+            assert_eq!(plane.region().ptr, region.ptr);
+            assert_eq!(plane.region().bytes, region.bytes);
+            assert_eq!(plane.offset(), slot * slot_bytes);
+            assert_eq!(plane.slice().bytes, slot_bytes);
+        }
+        // Adjacent slots never overlap.
+        for pair in planes.windows(2) {
+            let a_end = pair[0].slice().ptr as usize + pair[0].slice().bytes;
+            let b_start = pair[1].slice().ptr as usize;
+            assert!(a_end <= b_start, "request plane slices overlapped");
+        }
+        // Requesting 4 slots past the 3-slot region fails closed.
+        assert!(unsafe { build_request_planes(region, backing, slot_bytes, 4) }.is_err());
     }
 }

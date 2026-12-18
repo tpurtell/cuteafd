@@ -2654,7 +2654,9 @@ case $family in
       spark) release_die "HOST_CACHE_PLACEMENT=spark is only supported for DeepSeek V4.1" ;;
       *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;;
     esac
-    family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES auto)")
+    host_cache_default=auto
+    [[ "$family" != nemochonk ]] || host_cache_default=0
+    family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES "$host_cache_default")")
     [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement") ;;
 esac
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.

@@ -59,7 +59,7 @@ fn dsa_kv_record(layout: GqaRowServingLayout) -> Result<GqaRowKvLayout> {
     match layout {
         GqaRowServingLayout::Fp8 => Ok(GqaRowKvLayout::Fp8),
         GqaRowServingLayout::Bf16 => Ok(GqaRowKvLayout::Bf16),
-        other => bail!("NemoChonk M4a DSA KV layout {} unsupported in prefix identity", other.label()),
+        other => bail!("NemoChonk DSA KV layout {} unsupported in prefix identity", other.label()),
     }
 }
 

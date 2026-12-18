@@ -156,7 +156,7 @@ impl<'a> RankWeights<'a> {
         rank: usize,
         ranks: usize,
     ) -> Result<Self> {
-        ensure!(ranks == 1 && rank == 0, "NemoChonk M4a mounts 1 coordinator rank");
+        ensure!(ranks == 1 && rank == 0, "NemoChonk mounts 1 coordinator rank");
         let hdrs = headers(checkpoint);
         let regions = weights::trunk_core_regions(cfg, &hdrs, core_mode, rank, ranks)?;
         let layout = WeightArenaLayout::new(format!("nemochonk.r{rank}.weights"), regions.clone())?;

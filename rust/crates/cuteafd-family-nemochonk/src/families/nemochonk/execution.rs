@@ -1,4 +1,4 @@
-//! Device [`Execution`] for NemoChonk M4a on 1× RTX coordinator GPU:
+//! Device [`Execution`] for NemoChonk on 1× RTX coordinator GPU:
 //! - Prefill units run eagerly on the lane stream via `shared::prefill_pipeline::run_prefill_units`.
 //! - Decode / speculative verify run row-count-independent decode kernels at `DECODE_ROWS`
 //!   capacity (`request_ids[i] = i`, power-of-two `decode_page_stride`), guaranteeing
@@ -276,7 +276,7 @@ impl<'a> NemoChonkExecution<'a> {
         experts: RoutedExperts<'a>,
         selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     ) -> Result<Self> {
-        ensure!(resolved.ranks() == 1, "NemoChonk M4a executes on 1 coordinator GPU");
+        ensure!(resolved.ranks() == 1, "NemoChonk executes on 1 coordinator GPU");
         let moe_sublayers: Vec<usize> = cfg
             .moe_blocks()
             .into_iter()
@@ -564,6 +564,7 @@ impl<'a> NemoChonkExecution<'a> {
         tokens: &[u32],
         mut on_block: Option<BlockDumpHook<'_>>,
     ) -> Result<Vec<f32>> {
+        self.require_live()?;
         let rows = tokens.len();
         ensure!(rows > 0 && rows <= self.rank.units[0].rows, "bisect rows {rows} out of unit range");
         let tables = Tables::prefill(p.slot, p.len, &p.pages, rows)?;
@@ -596,10 +597,10 @@ impl<'a> NemoChonkExecution<'a> {
             };
             self.rank.stream.device.run(|| unsafe {
                 ctx.run_mixer(block_idx, gdp, dsa)?;
-                ctx.run_ffn(block_idx, ExpertV2SourceKind::Prefill, &mut self.experts)
+                ctx.run_ffn(block_idx, ExpertV2SourceKind::Prefill, Some(0), &mut self.experts)
             })?;
             if let Some(hook) = on_block.as_deref_mut() {
-                self.rank.stream.drain()?;
+                self.drain_and_check_spark()?;
                 let wr = self.rank.units[0].rows(
                     "wide_residual",
                     0,
@@ -626,7 +627,7 @@ impl<'a> NemoChonkExecution<'a> {
             ctx.readout_final()?;
             ctx.lm_head(1, last_x, out_logits)
         })?;
-        self.rank.stream.drain()?;
+        self.drain_and_check_spark()?;
         let mut host = vec![0u8; self.cfg.vocab_size * 4];
         self.rank
             .stream
@@ -636,6 +637,17 @@ impl<'a> NemoChonkExecution<'a> {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect())
+    }
+
+    /// Drain the rank stream and immediately check `spark_waves::healthy()` before reading
+    /// device state or emitting bisect dumps / logits (a failed remote Spark wave can release
+    /// device waits over invalid data; `shared/spark_waves.rs`).
+    fn drain_and_check_spark(&self) -> Result<()> {
+        drain_then_check_spark(
+            || self.rank.stream.drain(),
+            self.experts.has_spark(),
+            crate::shared::spark_waves::healthy,
+        )
     }
 
     fn terminal_teardown(&mut self) -> Result<()> {
@@ -657,6 +669,29 @@ impl<'a> NemoChonkExecution<'a> {
     fn drain(&self) -> Result<()> {
         self.rank.stream.drain()
     }
+}
+
+impl Drop for NemoChonkExecution<'_> {
+    fn drop(&mut self) {
+        // Quiesce QPs, drain streams/copies, and release Spark registrations before any
+        // `RequestPlane` backing allocation or workspace can drop.
+        crate::shared::decode_graph::fatal_drain(
+            self.shutdown(),
+            "NemoChonk execution owner drop",
+        );
+    }
+}
+
+fn drain_then_check_spark(
+    drain: impl FnOnce() -> Result<()>,
+    has_spark: bool,
+    check_healthy: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    drain()?;
+    if has_spark {
+        check_healthy()?;
+    }
+    Ok(())
 }
 
 impl<'a> Execution<'a> for NemoChonkExecution<'a> {
@@ -777,7 +812,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             sm_count: self.rank.sm_count,
         };
         self.rank.stream.device.run(|| unsafe {
-            ctx.run_ffn(block_idx, ExpertV2SourceKind::Prefill, &mut self.experts)
+            ctx.run_ffn(block_idx, ExpertV2SourceKind::Prefill, Some(unit.slot), &mut self.experts)
         })
     }
 
@@ -797,7 +832,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             .rank
             .stream
             .device
-            .run(|| unsafe { ctx.send_spark_ffn(block_idx, &mut self.experts) })?;
+            .run(|| unsafe { ctx.send_spark_ffn(block_idx, unit.slot, &mut self.experts) })?;
         Ok(Ticket {
             slot: unit.slot,
             block_idx,
@@ -966,7 +1001,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             };
             self.rank.stream.device.run(|| unsafe {
                 ctx.run_mixer(block_idx, gdp, dsa)?;
-                ctx.run_ffn(block_idx, expert_kind, &mut self.experts)
+                ctx.run_ffn(block_idx, expert_kind, None, &mut self.experts)
             })?;
         }
 
@@ -1170,6 +1205,66 @@ mod tests {
         assert_eq!(t.gdp_slots, [2, 2, 2, 2]);
         assert_eq!(t.gdp_first, [0, 0, 0, 0]);
         assert!(t.fresh.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn post_drain_spark_health_check_fails_closed_before_emitting_dumps_or_logits() -> Result<()> {
+        // When a remote Spark wave fails, stream drain can complete after waits are released
+        // over invalid data; `drain_then_check_spark` must fail closed before reading outputs.
+        let mut drained = false;
+        let err = drain_then_check_spark(
+            || {
+                drained = true;
+                Ok(())
+            },
+            true,
+            || Err(anyhow::anyhow!("Spark wave failed: peer disconnected")),
+        )
+        .unwrap_err();
+        assert!(drained, "drain must execute before health check");
+        assert!(err.to_string().contains("peer disconnected"), "{err:#}");
+
+        // Healthy Spark link passes cleanly.
+        assert!(drain_then_check_spark(|| Ok(()), true, || Ok(())).is_ok());
+        // Local 0-Spark execution does not invoke Spark health check.
+        assert!(drain_then_check_spark(
+            || Ok(()),
+            false,
+            || Err(anyhow::anyhow!("must not be called without Sparks")),
+        )
+        .is_ok());
+
+        // Real `cuteafd_transport::health::record_failure` + `spark_waves::healthy()` subprocess check
+        // (isolated in a child test process so process-global transport health is not poisoned here).
+        const CHILD_ENV: &str = "CUTEAFD_TEST_NEMOCHONK_POST_DRAIN_SPARK_FAIL";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            cuteafd_transport::health::record_failure("injected remote Spark wave failure");
+            let err = drain_then_check_spark(
+                || Ok(()),
+                true,
+                crate::shared::spark_waves::healthy,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("injected remote Spark wave failure"),
+                "expected failed remote wave to fail post-drain health check: {err:#}"
+            );
+            return Ok(());
+        }
+        let exe = std::env::current_exe()?;
+        let out = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("families::nemochonk::execution::tests::post_drain_spark_health_check_fails_closed_before_emitting_dumps_or_logits")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "post-drain spark health subprocess failed: status={:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         Ok(())
     }
 }

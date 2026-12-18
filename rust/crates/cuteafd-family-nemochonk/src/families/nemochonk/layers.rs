@@ -507,6 +507,7 @@ pub struct LocalLatentCoord<'r, 'a, FCombine> {
     pub experts: &'r mut RoutedExperts<'a>,
     pub is_mtp: bool,
     pub kind: ExpertV2SourceKind,
+    pub slot: Option<usize>,
     pub routed_in: Buffer,
     pub shared_in: Buffer,
     pub routed_out: Buffer,
@@ -538,6 +539,7 @@ where
         experts: &'r mut RoutedExperts<'a>,
         is_mtp: bool,
         kind: ExpertV2SourceKind,
+        slot: Option<usize>,
         layer: usize,
         routed_in: Buffer,
         shared_in: Buffer,
@@ -559,6 +561,7 @@ where
             experts,
             is_mtp,
             kind,
+            slot,
             routed_in,
             shared_in,
             routed_out,
@@ -664,6 +667,7 @@ where
                 layer,
                 self.rows,
                 self.kind,
+                self.slot,
                 latent,
                 routes,
                 self.wire_quant,
@@ -976,6 +980,7 @@ impl<'a> StepCtx<'_, 'a> {
         &self,
         block_idx: usize,
         kind: ExpertV2SourceKind,
+        slot: Option<usize>,
         experts: &mut RoutedExperts<'a>,
     ) -> Result<()> {
         let block = self
@@ -1089,6 +1094,7 @@ impl<'a> StepCtx<'_, 'a> {
                     experts,
                     false,
                     kind,
+                    slot,
                     sublayer,
                     routed_in,
                     x,
@@ -1133,6 +1139,7 @@ impl<'a> StepCtx<'_, 'a> {
     pub unsafe fn send_spark_ffn(
         &self,
         block_idx: usize,
+        slot: usize,
         experts: &mut RoutedExperts<'a>,
     ) -> Result<SparkWave> {
         let block = self
@@ -1200,6 +1207,7 @@ impl<'a> StepCtx<'_, 'a> {
                 &self.phase.expert_input_quant,
                 self.sm_count,
                 sublayer,
+                slot,
                 self.rows,
                 latent_down,
                 (topk_ids, topk_weights),

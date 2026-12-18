@@ -1226,7 +1226,9 @@ fn cache_and_workspace_geometry_return_err_on_oversized_config_overflow() {
     assert!(workspace::pixtral_vision_scratch_bytes(u64::MAX, 3072).is_err());
     huge_ws_cfg.moe.expert_latent_dim = usize::MAX / 2;
     assert!(workspace::rtx_mxfp4_workspace(&huge_ws_cfg, 4096, 64).is_err());
-    assert!(workspace::spark_execution_bytes(&huge_ws_cfg, 4096, 2, 64, 4096).is_err());
+    let exec = crate::placement::families::nemochonk::spark_executions(64, 2752, 3).unwrap();
+    assert!(workspace::spark_mxfp4_workspace(&huge_ws_cfg, &[3584], &exec).is_err());
+    assert!(workspace::spark_wire_request_bytes(&huge_ws_cfg, 2752, 3).is_err());
 }
 
 #[test]
@@ -1399,4 +1401,352 @@ fn indexer_bias_contract_and_full_classify_accepts_census_on_real_nano_and_flash
         assert_eq!(cp.tensors.len(), expected_keys, "{name}: key count mismatch");
         run_full_census(name, &cp, expected_dsa_blocks);
     }
+}
+
+#[test]
+fn sm121_spark_mxfp4_workspace_matches_manifest_capacities_and_live_tp2_receipts() {
+    use cuteafd_core::spark_executions::{
+        mxfp8_act_row_bytes, segment_scratch_bytes, SegmentArithmetic,
+    };
+    use cuteafd_loader_plan::plan::PlanInput;
+    use super::{header_inventory_for, spark_package_key};
+    use crate::families::nemochonk::workspace;
+    use crate::placement::families::nemochonk as recipe;
+
+    let flash = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+    let nano = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+
+    // All 14 SM121 manifest scratch_bytes (7 Flash TP2 slice=3584 + 7 Nano TP2 slice=2048).
+    let flash_act = mxfp8_act_row_bytes(3584).unwrap();
+    for (cap, expected) in [
+        (1u32, 5_243_904u64),
+        (16, 77_140_992),
+        (80, 248_007_680),
+        (128, 250_903_552),
+        (256, 259_576_832),
+        (1024, 311_616_512),
+        (4096, 519_776_256),
+    ] {
+        let got = segment_scratch_bytes(
+            1536,
+            512,
+            10,
+            SegmentArithmetic::Stream { act_row_bytes: flash_act },
+            cap,
+            cap,
+        )
+        .unwrap();
+        assert_eq!(got, expected, "Flash SM121 manifest scratch mismatch at cap={cap}");
+    }
+
+    let nano_act = mxfp8_act_row_bytes(2048).unwrap();
+    for (cap, expected) in [
+        (1u32, 2_998_272u64),
+        (16, 44_049_408),
+        (80, 141_550_592),
+        (128, 143_100_928),
+        (256, 147_780_608),
+        (1024, 175_858_688),
+        (4096, 288_172_032),
+    ] {
+        let got = segment_scratch_bytes(
+            768,
+            512,
+            10,
+            SegmentArithmetic::Stream { act_row_bytes: nano_act },
+            cap,
+            cap,
+        )
+        .unwrap();
+        assert_eq!(got, expected, "Nano SM121 manifest scratch mismatch at cap={cap}");
+    }
+
+    // Exact live Flash TP2 (decode=64 -> compiled=80, prefill unit=2752 waves=3 -> seg=5504, staged=8256).
+    let exec = recipe::spark_executions(64, 2752, 3).unwrap();
+    let flash_sublayers: Vec<usize> = flash
+        .moe_blocks()
+        .iter()
+        .map(|&b| flash.blocks[b].mixer_sublayer)
+        .collect();
+    for rank in 0..2 {
+        let widths = recipe::spark_rank_widths(&flash, &flash_sublayers, 2, rank).unwrap();
+        assert_eq!(widths, vec![3584]);
+        let ws = workspace::spark_mxfp4_workspace(&flash, &widths, &exec).unwrap();
+        assert_eq!(ws.device_bytes, 885_774_336);
+        assert_eq!(ws.pinned_bytes, 797_696);
+    }
+
+    // Uneven TP3 rotates 2368/2400 slices across sublayers: a single rank can hold 2 distinct
+    // widths on a multi-sublayer suffix vs 1 width on the final 1-sublayer suffix.
+    let tp3_full = recipe::spark_rank_widths(&flash, &flash_sublayers, 3, 0).unwrap();
+    let tp3_single =
+        recipe::spark_rank_widths(&flash, &flash_sublayers[flash_sublayers.len() - 1..], 3, 0)
+            .unwrap();
+    assert_eq!(tp3_full.len(), 2, "TP3 full suffix must carry 2 distinct rotated widths");
+    assert_eq!(tp3_single.len(), 1, "TP3 single-sublayer suffix carries 1 width");
+    let ws_two = workspace::spark_mxfp4_workspace(&flash, &tp3_full, &exec).unwrap();
+    let ws_one = workspace::spark_mxfp4_workspace(&flash, &tp3_single, &exec).unwrap();
+    assert!(
+        ws_two.device_bytes > ws_one.device_bytes && ws_two.pinned_bytes > ws_one.pinned_bytes,
+        "2 distinct rank widths must charge both groups' I/O and pinned staging"
+    );
+
+    // Solve Flash 1x RTX + 2 Sparks and verify spark_execution_owners + spark_wire_request_owner.
+    let dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir.path(), &flash_params_json());
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let inv = header_inventory_for(&flash, &input, CoreNumericsMode::Bf16, true, 1, 2).unwrap();
+    let settings = recipe::Settings {
+        context: cuteafd_loader_placement::placement::planner::Context::resolve(262_144, Some(262_144)),
+        pool: Some(262_144),
+        target: None,
+        slots: 16,
+        marks: 2,
+        decode_rows: 64,
+        device_sampling: true,
+        prefill: cuteafd_loader_placement::placement::planner::PrefillShape { rows: 2752, waves: 3 },
+        kv: NemoChonkKvFormats::DEFAULT,
+        onboard: cuteafd_loader_placement::placement::planner::Pin::Exact(8),
+        mtp: true,
+        vision: MediaMode::Off,
+        graphs: false,
+        host_prefix: None,
+        replies: Default::default(),
+        weight_limit: None,
+        peer_diagnostics: false,
+        rtx_expert_workspace: None,
+        mtp_expert_workspace: None,
+    };
+    let budgets = vec![
+        recipe::planned_budget(0, PRO_TOTAL_BYTES),
+        recipe::spark_budget(0, 115 << 30),
+        recipe::spark_budget(1, 115 << 30),
+        cuteafd_loader_placement::placement::planner::Budget {
+            id: "host".into(),
+            locations: vec![
+                cuteafd_loader_placement::placement::planner::Location::HOST,
+                cuteafd_loader_placement::placement::planner::Location::PINNED,
+            ],
+            physical_bytes: 256 << 30,
+            logical_bytes: 256 << 30,
+            headroom: 26 << 30,
+            baseline: cuteafd_loader_placement::placement::planner::Baseline::Sampled {
+                free: 200 << 30,
+                phase: cuteafd_loader_placement::placement::planner::Phase::Load,
+                source: "test".into(),
+            },
+        },
+    ];
+    let (solved, _) = recipe::solve(&flash, &inv, &settings, budgets).unwrap();
+    let owners = recipe::spark_execution_owners(&solved, 2, 8).unwrap();
+    assert_eq!(owners.len(), 2);
+    for ws in &owners {
+        assert_eq!(ws.device_bytes, 885_774_336);
+        assert_eq!(ws.pinned_bytes, 797_696);
+    }
+    assert!(
+        recipe::spark_execution_owners(&solved, 2, 0).is_err(),
+        "unselected onboarding count must not resolve Spark execution owners"
+    );
+    let wire = recipe::spark_wire_request_owner(&solved).unwrap();
+    assert_eq!(wire, workspace::spark_wire_request_bytes(&flash, 2752, 3).unwrap());
+    assert!(wire >= 3 * 2752 * (1536 + 1536 / 32));
+    assert_eq!(spark_package_key(&nano), Some("nemochonk_nano:mxfp4"));
+}
+
+#[test]
+fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_closed() {
+    use cuteafd_core::spark_reply::{SparkReplyFormat, SparkReplyFormats};
+    use crate::placement::families::nemochonk as recipe;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir.path(), &flash_params_json());
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+
+    let serveable_opts = || {
+        let mut opts = plan_options(1, 2, 16, 64);
+        opts.vision = MediaMode::Off;
+        let layout = opts.layout.as_mut().unwrap();
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.spark_reply_formats = SparkReplyFormats::default();
+        layout.nemochonk_kv = NemoChonkKvFormats::DEFAULT;
+        opts
+    };
+
+    // Baseline 1x RTX + 2 Sparks text with HOST_CACHE_BYTES=0, DECODE_GRAPHS=off, FP8/BF16 KV,
+    // and uncompressed Spark replies is both sizing-admitted and wip-launchable.
+    let ok = input.plan_with_cpu_limit(&serveable_opts(), CPU_30S).unwrap();
+    assert!(
+        ok.sizing_admitted && ok.native_serving_admitted && ok.wip_launchable(),
+        "supported baseline must be launchable: hints={:?}",
+        ok.hints
+    );
+
+    // Every unsupported capability must mark `native_serving_admitted = false` & `wip_launchable = false`.
+    let cases: Vec<(&str, Box<dyn FnOnce(&mut PlanOptions)>)> = vec![
+        (
+            "compressed Spark prefill reply",
+            Box::new(|o| {
+                o.layout.as_mut().unwrap().spark_reply_formats.prefill = Some(SparkReplyFormat::I8);
+            }),
+        ),
+        (
+            "compressed Spark decode reply",
+            Box::new(|o| {
+                o.layout.as_mut().unwrap().spark_reply_formats.decode = Some(SparkReplyFormat::I8);
+            }),
+        ),
+        (
+            "integer DSA KV i8",
+            Box::new(|o| {
+                o.layout.as_mut().unwrap().nemochonk_kv.dsa = GqaRowServingLayout::I8;
+            }),
+        ),
+        (
+            "integer DSA KV i8:i4",
+            Box::new(|o| {
+                o.layout.as_mut().unwrap().nemochonk_kv.dsa = GqaRowServingLayout::I8I4;
+            }),
+        ),
+        (
+            "integer DSA KV i4",
+            Box::new(|o| {
+                o.layout.as_mut().unwrap().nemochonk_kv.dsa = GqaRowServingLayout::I4;
+            }),
+        ),
+        (
+            "integer MTP draft KV i8",
+            Box::new(|o| {
+                o.layout.as_mut().unwrap().nemochonk_kv.draft = GqaPlaneKvLayout::I8;
+            }),
+        ),
+        (
+            "decode graphs enabled",
+            Box::new(|o| {
+                o.layout.as_mut().unwrap().decode_graphs = true;
+            }),
+        ),
+        (
+            "host prefix cache auto (entries > 0)",
+            Box::new(|o| {
+                o.layout.as_mut().unwrap().host_cache_bytes = None;
+            }),
+        ),
+        (
+            "host prefix cache explicit > 0",
+            Box::new(|o| {
+                o.layout.as_mut().unwrap().host_cache_bytes = Some(1 << 30);
+            }),
+        ),
+        (
+            "vision enabled",
+            Box::new(|o| {
+                o.vision = MediaMode::Auto;
+            }),
+        ),
+        (
+            "2x RTX TP2",
+            Box::new(|o| {
+                o.layout.as_mut().unwrap().rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
+            }),
+        ),
+    ];
+
+    for (label, mutate) in cases {
+        let mut opts = serveable_opts();
+        mutate(&mut opts);
+        let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+        assert!(
+            !report.native_serving_admitted && !report.wip_launchable(),
+            "{label}: planner must refuse serving admission (native={}, wip={})",
+            report.native_serving_admitted,
+            report.wip_launchable()
+        );
+        assert!(
+            report
+                .hints
+                .iter()
+                .any(|h| h.what.contains("NemoChonk serving capability refusal")),
+            "{label}: expected explicit capability refusal hint, got {:?}",
+            report.hints
+        );
+    }
+
+    // Direct check_serving_capabilities coverage for >8 Sparks and >3 waves.
+    let base = recipe::ServingRequest {
+        gpus: 1,
+        sparks: 2,
+        has_vision: false,
+        kv: NemoChonkKvFormats::DEFAULT,
+        decode_graphs: false,
+        host_prefix_enabled: false,
+        spark_replies: SparkReplyFormats::default(),
+        prefill_waves: 3,
+    };
+    assert_eq!(recipe::check_serving_capabilities(&base), Ok(()));
+    assert_eq!(
+        recipe::check_serving_capabilities(&recipe::ServingRequest { sparks: 9, ..base }),
+        Err(recipe::ServingRefusal::TooManySparks { sparks: 9 })
+    );
+    assert_eq!(
+        recipe::check_serving_capabilities(&recipe::ServingRequest { prefill_waves: 4, ..base }),
+        Err(recipe::ServingRefusal::PrefillWaves { waves: 4 })
+    );
+    assert!(recipe::host_prefix_enabled(None, 16));
+    assert!(!recipe::host_prefix_enabled(None, 0));
+    assert!(!recipe::host_prefix_enabled(Some(0), 16));
+    assert!(recipe::host_prefix_enabled(Some(1), 0));
+}
+
+#[test]
+fn unknown_spark_expert_geometry_fails_closed() {
+    use cuteafd_loader_placement::plan::format::{
+        BlockScale, Encoding, QuantOperand, RowTiling, ScaleDirection, ScaleEncoding,
+    };
+    use super::spark_package_key;
+    use crate::placement::families::nemochonk as recipe;
+
+    let tiny = NemoChonkConfig::from_params(&tiny_params_json()).unwrap();
+    let nano = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+    let flash = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+    assert_eq!(spark_package_key(&nano), Some("nemochonk_nano:mxfp4"));
+    assert_eq!(spark_package_key(&flash), Some("nemochonk_flash:mxfp4"));
+    assert_eq!(spark_package_key(&tiny), None);
+
+    // Mutating Nano intermediate dim breaks exact ExpertGeometry match -> None (no silent fallback!).
+    let mut odd = nano.clone();
+    odd.moe.expert_hidden_dim = 3072;
+    assert_eq!(spark_package_key(&odd), None);
+
+    let tiny_dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(tiny_dir.path(), &tiny_params_json());
+    let cp = Checkpoint::open(tiny_dir.path()).unwrap();
+    let model = NEMOCHONK.open(&cp).unwrap();
+    let mxfp4 = QuantOperand {
+        encoding: Encoding::E2m1,
+        container: "u8".into(),
+        logical: vec![512, 256],
+        stored: vec![512, 128],
+        scale: Some(BlockScale {
+            tensor: "weight_scale_inv".into(),
+            encoding: ScaleEncoding::Ue8m0,
+            direction: ScaleDirection::Multiply,
+            rows: RowTiling::Uniform { rows: 1 },
+            cols: 32,
+            grid: vec![512, 8],
+        }),
+        global_scale: None,
+        input_scale: None,
+        companions: vec![],
+        expert_scale: None,
+    };
+    assert!(
+        model.experts(&mxfp4).is_none(),
+        "unknown NemoChonk geometry must not fabricate a Spark expert contract"
+    );
+    assert!(
+        recipe::spark_rank_widths(&tiny, &[0], 2, 0).is_err(),
+        "unknown NemoChonk geometry must fail closed in spark_rank_widths"
+    );
 }

@@ -6137,9 +6137,32 @@ def test_nemochonk_flash_hybrid_1x_rtx_plus_2_sparks_dispatch(tmp_path, rtx_laye
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
     serve = next(line for line in lines if "serve-nemochonk --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan " in line)
     assert _kv_flag(serve, "--rtx-expert-layers") == rtx_layers, serve
     assert _kv_flag(serve, "--prefill-waves") == waves, serve
+    assert _kv_flag(plan, "--host-cache-bytes") == "0", plan
+    assert _kv_flag(serve, "--host-cache-bytes") == "0", serve
     peers = _kv_flag(serve, "--peers")
     assert peers is not None and len(peers.split(",")) == 2, serve
     assert "cuteafd-spark-expert-h0-" in result.stderr, result.stderr
     assert "cuteafd-spark-expert-h1-" in result.stderr, result.stderr
+
+
+def test_nemochonk_host_cache_bytes_defaults_zero_and_forwards_explicit_override(tmp_path):
+    """Review #3372: NemoChonk defaults HOST_CACHE_BYTES=0 (fail-closed until #990)
+    while still forwarding explicit user overrides to both plan and serve."""
+    default_res = _nemochonk_launch(tmp_path / "default")
+    assert default_res.returncode == 0, default_res.stderr
+    lines = default_res.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan " in line)
+    serve = next(line for line in lines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(plan, "--host-cache-bytes") == "0", plan
+    assert _kv_flag(serve, "--host-cache-bytes") == "0", serve
+
+    explicit_res = _nemochonk_launch(tmp_path / "explicit", "HOST_CACHE_BYTES=1GiB\n")
+    assert explicit_res.returncode == 0, explicit_res.stderr
+    elines = explicit_res.stderr.splitlines()
+    eplan = next(line for line in elines if "cuteafd plan " in line)
+    eserve = next(line for line in elines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(eplan, "--host-cache-bytes") == "1GiB", eplan
+    assert _kv_flag(eserve, "--host-cache-bytes") == "1GiB", eserve

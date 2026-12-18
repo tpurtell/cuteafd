@@ -69,7 +69,18 @@ fn native_catalog_group(tensors: &cuteafd_loader_placement::formats::fp8_experts
         "mimo_v2" => if format == ExpertFormat::Mxfp4 {
             if shape.hidden == 6144 { "mimop" } else { "mimof" }
         } else { "mimo" },
-        "nemochonk" => if shape.hidden == 1536 { "nemochonk_flash" } else { "nemochonk_nano" },
+        "nemochonk" => {
+            let geom = shape.geometry()?;
+            if geom.same_shape(&cuteafd_core::ExpertGeometry::NEMOCHONK_FLASH) {
+                "nemochonk_flash"
+            } else if geom.same_shape(&cuteafd_core::ExpertGeometry::NEMOCHONK_NANO) {
+                "nemochonk_nano"
+            } else {
+                anyhow::bail!(
+                    "unsupported nemochonk Spark expert geometry {geom:?} (expected NEMOCHONK_NANO or NEMOCHONK_FLASH)"
+                );
+            }
+        }
         other => other,
     };
     let format_name = match format {
@@ -167,6 +178,13 @@ pub fn fp8_owner_bytes(family: &str, geometry: cuteafd_core::ExpertGeometry, for
         let (minimum, arithmetic) = match format {
             // Every installed form is retained; W8A16 is the largest stream arena.
             ExpertFormat::Fp8Block128 => (769, SegmentArithmetic::Stream { act_row_bytes: width * 2 }),
+            ExpertFormat::Mxfp4 if family == "nemochonk" => (
+                1,
+                SegmentArithmetic::Stream {
+                    act_row_bytes: cuteafd_core::spark_executions::mxfp8_act_row_bytes(width)
+                        .context("NemoChonk MXFP4 segment width")?,
+                },
+            ),
             ExpertFormat::Mxfp4 => (641, SegmentArithmetic::Stream { act_row_bytes: width * 2 }),
             ExpertFormat::Nvfp4 => (1, SegmentArithmetic::Nvfp4A4 { slice: width }),
             // One W8A8 stream program serves every form and row count.
