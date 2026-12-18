@@ -11507,9 +11507,16 @@ def _classify_docker_image_tags(
 ) -> tuple[str | None, list[str]]:
     """Classify a Docker image into ``(stale_reason_or_None, protect_reasons)``.
 
-    Fail-closed allowlist: an image is targetable ONLY when EVERY tag AND EVERY digest
-    repository is explicitly a managed stale CuteAFD artifact or true dangling ``<none>:<none>``
-    image, with zero protected base/release/latest/current-toolchain/unmanaged references.
+    Fail-closed allowlist: an image is targetable ONLY when it carries at least one clean
+    ``RepoTag`` and EVERY tag AND EVERY digest repository is explicitly a managed stale
+    CuteAFD artifact, with zero protected base/release/latest/current-toolchain/unmanaged
+    references.
+
+    Untagged / dangling ``<none>:<none>`` images (``len(clean_tags) == 0``) are deferred with
+    ``dangling_requires_writer_exclusion``: absent Docker daemon writer exclusion or atomic
+    conditional delete, a concurrent standalone ``docker tag`` attaching a sole ``:latest``
+    tag after final inspect (e.g. during ``gc.delete_intent``) would be removed by non-forced
+    ``docker image rm --no-prune <id>`` (Moby ``daemon/images/image_delete.go``).
     """
     protect: list[str] = []
     stale_reasons: list[str] = []
@@ -11535,9 +11542,8 @@ def _classify_docker_image_tags(
 
     clean_tags = [t for t in repo_tags if t and t != '<none>:<none>']
     if not clean_tags:
-        if protect:
-            return None, list(dict.fromkeys(protect))
-        return 'dangling_unused_image', []
+        protect.append('dangling_requires_writer_exclusion')
+        return None, list(dict.fromkeys(protect))
 
     cur_rel_ver = _parse_semver_tag(current_release_tag) if current_release_tag else None
     for full_tag in clean_tags:
@@ -11758,6 +11764,8 @@ def _plan_host_docker_gc(
             newest_release_by_repo=newest_release_by_repo,
         )
         reasons.extend(tag_protect)
+        if not clean_tags and 'dangling_requires_writer_exclusion' not in reasons:
+            reasons.append('dangling_requires_writer_exclusion')
         if not stale_reason and not reasons:
             reasons.append('unmanaged_non_cuteafd_image')
 
@@ -14373,6 +14381,8 @@ def run_host_agent(payload: dict) -> dict:
                         if isinstance(d, str) and d
                     ]
                     re_reasons: list[str] = []
+                    if not live_tags:
+                        re_reasons.append('dangling_requires_writer_exclusion')
                     stale_r, prot_r = _classify_docker_image_tags(
                         img_id,
                         live_tags,
@@ -14402,6 +14412,8 @@ def run_host_agent(payload: dict) -> dict:
                     expected_refs = approved_image_refs.get(img_id)
                     if expected_refs is not None:
                         plan_tags, plan_digests = expected_refs
+                        if not plan_tags:
+                            re_reasons.append('dangling_requires_writer_exclusion')
                         if live_tag_set != plan_tags:
                             added_t = sorted(live_tag_set - plan_tags)
                             suffix_t = f':{",".join(added_t[:3])}' if added_t else ''
@@ -14410,6 +14422,8 @@ def run_host_agent(payload: dict) -> dict:
                             added_d = sorted(live_digest_set - plan_digests)
                             suffix_d = f':{",".join(added_d[:3])}' if added_d else ''
                             re_reasons.append(f'image_digests_changed_since_plan{suffix_d}')
+                    if not step_tags:
+                        re_reasons.append('dangling_requires_writer_exclusion')
                     if live_tag_set != step_tags:
                         added_st = sorted(live_tag_set - step_tags)
                         suffix_st = f':{",".join(added_st[:3])}' if added_st else ''
@@ -14455,17 +14469,25 @@ def run_host_agent(payload: dict) -> dict:
                         continue
 
                     # NEVER pass `-f` and NEVER delete by mutable tag name: always delete by the
-                    # approved immutable image ID with `--no-prune`.
+                    # approved immutable image ID with `--no-prune`, and ONLY when `len(live_tags) >= 1`.
                     # - Deleting by immutable ID cannot untag a different image if a tag moved, and
                     #   `--no-prune` prevents implicitly pruning unapproved parent layers.
+                    # - Dangling (`len(live_tags) == 0`) images are deferred
+                    #   (`dangling_requires_writer_exclusion`): absent Docker daemon writer exclusion
+                    #   or conditional delete, a standalone `docker tag` attaching a sole `:latest`
+                    #   tag during `gc.delete_intent` would be removed by non-forced
+                    #   `docker image rm --no-prune <id>` (Moby `daemon/images/image_delete.go`).
                     # - For tagged images (`len(live_tags) >= 1`), non-forced `docker image rm <id>`
-                    #   refuses deletion if a second tag is concurrently attached (even in the same
-                    #   repository: `conflict: ... image is referenced in multiple repositories`),
-                    #   which `_classify_docker_image_rm_conflict` maps to an audited skip.
-                    # - Combined with the pre-remove exact `RepoTags`/`RepoDigests` match against the
-                    #   approved plan's `meta` and live `_active_docker_build_pids()` re-check above
-                    #   (closing the dangling 0->1 tag attach window during builds), concurrent
-                    #   reference changes fail safe without deleting newly attached tags.
+                    #   refuses deletion if a second tag is concurrently attached (even during the
+                    #   `gc.delete_intent` audit write or within the same repository:
+                    #   `conflict: ... image is referenced in multiple repositories`), which
+                    #   `_classify_docker_image_rm_conflict` maps to an audited skip.
+                    if len(live_tags) < 1:
+                        kept_out.append({
+                            **d_item,
+                            'reasons': ['rechecked:dangling_requires_writer_exclusion'],
+                        })
+                        continue
                     rm_cmd = [docker_bin, 'image', 'rm', '--no-prune', img_id]
                     intent_row = {
                         'timestamp_utc': utc_stamp(),

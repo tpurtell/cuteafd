@@ -12640,8 +12640,9 @@ def test_docker_image_and_build_cache_gc_plan_apply_safety_and_protections(clust
       current release (`v9.0.0`), current dev-toolchain (`tc-<cur>`), `nvcr.io/nvidia/pytorch`
       + pinned `BASE_DIGESTS`, `agent-sudo-service:*`, `si-*` campaign tags, unmanaged non-CuteAFD
       images, active-job/lease references, and `evidence-pins.json` entries;
-    - Reclaims dangling `<none>:<none>`, stale `cuteafd-ergo*`, `rc-*` / `vX.Y.Z-rc*`, old release
-      (`v8.0.0`), stale `tc-<old>`, `prev-*`, and build cache via `docker builder prune --filter until=48h`;
+    - Defers dangling `<none>:<none>` images (`dangling_requires_writer_exclusion`), while
+      reclaiming tagged stale `cuteafd-ergo*`, `rc-*` / `vX.Y.Z-rc*`, old release (`v8.0.0`),
+      stale `tc-<old>`, `prev-*`, and build cache via `docker builder prune --filter until=48h`;
     - Catches concurrent `:latest` re-tag between plan and apply; never passes `-f` to `docker image rm`;
     - Under `--class all`, unlocks a stale image referenced by a dead Exited WIP container in one pass
       (and keeps it if Phase 1 `docker rm` fails); blocks `builder prune` when `docker build` is active."""
@@ -12699,7 +12700,7 @@ def test_docker_image_and_build_cache_gc_plan_apply_safety_and_protections(clust
         }
 
     # Protected images
-    img_parent = _img('0', [], created=old_72h, size=50_000_000)  # dangling parent of kept running image!
+    img_parent = _img('0', ['cuteafd-ergo-parent:v1'], created=old_72h, size=50_000_000)  # parent of kept running image!
     img_running = _img('1', ['cuteafd-ergo-running:v1'], parent='0')
     img_kept_exited = _img('2', ['cuteafd-ergo-exited:v1'])
     img_latest = _img('3', ['ghcr.io/tpurtell/cuteafd-coordinator:latest'])
@@ -12714,8 +12715,9 @@ def test_docker_image_and_build_cache_gc_plan_apply_safety_and_protections(clust
     img_pinned = _img('c', ['cuteafd-ergo-pinned:v1'])
     img_young = _img('d', ['cuteafd-ergo-young30h:v1'], created=young_30h)
 
-    # Reclaimable >=48h images
+    # Deferred dangling & reclaimable >=48h tagged images
     img_dangling = _img('e', [])
+    img_dangling_none = {'Id': 'sha256:' + '19' * 32, 'RepoTags': ['<none>:<none>'], 'RepoDigests': [], 'Created': old_72h, 'Parent': '', 'Size': 45_000_000}
     img_ergo_old = _img('f', ['cuteafd-ergo-old:v1'])
     img_rc = _img('10'[:1] + 'f' * 63 if False else 'a', ['ghcr.io/tpurtell/cuteafd-coordinator:v9.0.0-rc1'])
     img_rc['Id'] = 'sha256:' + '1a' * 32
@@ -12727,7 +12729,7 @@ def test_docker_image_and_build_cache_gc_plan_apply_safety_and_protections(clust
     all_images = [
         img_parent, img_running, img_kept_exited, img_latest, img_cur_rel, img_cur_tc,
         img_nvcr, img_base_dig, img_sudo, img_si, img_nginx, img_job_ref, img_pinned, img_young,
-        img_dangling, img_ergo_old, img_rc, img_old_rel, img_old_tc, img_prev_dev, img_retag_race,
+        img_dangling, img_dangling_none, img_ergo_old, img_rc, img_old_rel, img_old_tc, img_prev_dev, img_retag_race,
     ]
 
     # Running serving container + kept non-WIP exited container holding img_running & img_kept_exited!
@@ -12789,7 +12791,7 @@ def test_docker_image_and_build_cache_gc_plan_apply_safety_and_protections(clust
     ph = rep_p['hosts'][0]
     cand_img_ids = {c['id'] for c in ph['candidates'] if c['kind'] == 'docker_image'}
     expected_planned = {
-        img_dangling['Id'], img_ergo_old['Id'], img_rc['Id'],
+        img_ergo_old['Id'], img_rc['Id'],
         img_old_rel['Id'], img_old_tc['Id'], img_prev_dev['Id'], img_retag_race['Id'],
     }
     assert cand_img_ids == expected_planned, cand_img_ids
@@ -12812,8 +12814,11 @@ def test_docker_image_and_build_cache_gc_plan_apply_safety_and_protections(clust
     assert 'referenced_by_active_ref' in kept_by_id[img_job_ref['Id']]
     assert 'evidence_pin' in kept_by_id[img_pinned['Id']]
     assert 'within_docker_grace_window' in kept_by_id[img_young['Id']]
+    assert 'dangling_requires_writer_exclusion' in kept_by_id[img_dangling['Id']]
+    assert 'dangling_requires_writer_exclusion' in kept_by_id[img_dangling_none['Id']]
 
-    # Apply reviewed plan -> 6 stale images + build cache removed; retag_race KEPT by live re-inspect!
+    # Apply reviewed plan -> 5 stale tagged images + build cache removed; retag_race KEPT by live
+    # re-inspect; dangling images NEVER passed to `docker image rm`!
     ec_a, rep_a = mh.run_multihost_gc(
         cache_root=root, config_path=cluster['config'], hosts_spec='local',
         cleanup_class='docker', older_than_hours=3.0, allow_busy=True,
@@ -12824,16 +12829,24 @@ def test_docker_image_and_build_cache_gc_plan_apply_safety_and_protections(clust
     assert ec_a == 0, rep_a
     st_after = json.loads(dk_state.read_text(encoding='utf-8'))
     assert set(st_after['removed_images']) == (expected_planned - {img_retag_race['Id']})
+    assert img_dangling['Id'] not in st_after['removed_images']
+    assert img_dangling_none['Id'] not in st_after['removed_images']
+    assert all(
+        img_dangling['Id'] not in argv and img_dangling_none['Id'] not in argv
+        for argv in st_after['image_rm_argvs']
+    ), st_after['image_rm_argvs']
     assert all('-f' not in argv and '--force' not in argv for argv in st_after['image_rm_argvs'])
     assert all(
         len(argv) == 2 and argv[0] == '--no-prune' and argv[1].startswith('sha256:')
         for argv in st_after['image_rm_argvs']
     ), st_after['image_rm_argvs']
     assert st_after['builder_prune_argvs'] == [['-f', '--filter', 'until=48h']]
-    assert rep_a['totals']['removed_docker_images'] == 6
+    assert rep_a['totals']['removed_docker_images'] == 5
     assert rep_a['totals']['reclaimed_docker_bytes'] >= 2_500_000_000
     kept_apply_ids = {k.get('id'): k['reasons'] for k in rep_a['hosts'][0]['kept'] if k.get('kind') == 'docker_image'}
     assert any('rechecked:protected_latest_tag' in r for r in kept_apply_ids[img_retag_race['Id']])
+    assert 'dangling_requires_writer_exclusion' in kept_apply_ids[img_dangling['Id']]
+    assert 'dangling_requires_writer_exclusion' in kept_apply_ids[img_dangling_none['Id']]
 
     audit_rows = [json.loads(line) for line in (root / 'cache-gc-audit.jsonl').read_text().splitlines()]
     assert any(r.get('event') == 'gc.delete_intent' and r.get('phase') == 'docker' and r.get('kind') == 'docker_image' for r in audit_rows)
@@ -13009,7 +13022,9 @@ def test_docker_image_rm_no_prune_immutable_id_and_conflict_skip(cluster):
     """Review #3374 Finding #2:
     - Always delete Docker images via `docker image rm --no-prune <approved_image_id>` (NEVER `-f`,
       NEVER by mutable tag name).
-    - Single-tagged and untagged `<none>` images delete cleanly by immutable ID with `--no-prune`.
+    - Single-tagged stale managed images delete cleanly by immutable ID with `--no-prune`;
+      untagged/dangling `<none>` images are deferred (`dangling_requires_writer_exclusion`) and
+      never passed to `docker image rm`.
     - Non-forced deletion conflicts (multi-tagged image referenced in multiple repositories, or
       concurrent container/child-image conflict) are treated cleanly as skips in `kept` + fsynced
       `cache-gc-audit.jsonl` (`result='skipped'`, exact `skip_reason`), NEVER falling back to
@@ -13066,21 +13081,25 @@ def test_docker_image_rm_no_prune_immutable_id_and_conflict_skip(cluster):
     )
     assert ec_a == 0, rep_a
     st = json.loads(dk_state.read_text(encoding='utf-8'))
-    # Only the single-tagged and untagged images were removed; multi-tag and race-conflict survived!
-    assert set(st['removed_images']) == {img_single['Id'], img_dangling['Id']}
+    # Only the single-tagged stale managed image was removed; dangling was deferred (never passed to
+    # `docker image rm`), and multi-tag + race-conflict survived daemon conflicts!
+    assert set(st['removed_images']) == {img_single['Id']}
     remaining_ids = {i['Id'] for i in st['images']}
-    assert remaining_ids == {img_multitag['Id'], img_race_conflict['Id']}
-    # EVERY docker image rm call used `['--no-prune', '<sha256:...>']` — NEVER tags, NEVER `-f`!
-    assert len(st['image_rm_argvs']) == 4, st['image_rm_argvs']
+    assert remaining_ids == {img_dangling['Id'], img_multitag['Id'], img_race_conflict['Id']}
+    # EVERY docker image rm call used `['--no-prune', '<sha256:...>']` — NEVER tags, NEVER `-f`,
+    # and NEVER dangling IDs!
+    assert len(st['image_rm_argvs']) == 3, st['image_rm_argvs']
     for argv in st['image_rm_argvs']:
         assert len(argv) == 2 and argv[0] == '--no-prune' and argv[1].startswith('sha256:'), argv
+        assert argv[1] != img_dangling['Id']
         assert '-f' not in argv and '--force' not in argv
 
     kept_by_id = {k.get('id'): k['reasons'] for k in rep_a['hosts'][0]['kept'] if k.get('kind') == 'docker_image'}
+    assert kept_by_id[img_dangling['Id']] == ['dangling_requires_writer_exclusion']
     assert kept_by_id[img_multitag['Id']] == ['docker_image_rm_conflict:multiple_references']
     assert kept_by_id[img_race_conflict['Id']] == ['docker_image_rm_conflict:used_by_container']
     assert rep_a['hosts'][0]['errors'] == []
-    assert rep_a['hosts'][0]['totals']['kept_docker_images'] == 2
+    assert rep_a['hosts'][0]['totals']['kept_docker_images'] == 3
 
     audit_rows = [json.loads(line) for line in (root / 'cache-gc-audit.jsonl').read_text().splitlines()]
     skip_rows = {
@@ -13495,8 +13514,10 @@ def test_docker_image_concurrent_managed_tag_attach_or_build_start_skips_cleanly
     assert ec_pa == 0, rep_pa
     planned_ids_a = {c['id'] for c in rep_pa['hosts'][0]['candidates'] if c['kind'] == 'docker_image'}
     assert planned_ids_a == {
-        img_dangling_tagged['Id'], img_tagged_extra['Id'], img_mid_retag['Id'], img_clean['Id'],
+        img_tagged_extra['Id'], img_mid_retag['Id'], img_clean['Id'],
     }
+    kept_pa = {k.get('id'): k['reasons'] for k in rep_pa['hosts'][0]['kept'] if k.get('kind') == 'docker_image'}
+    assert kept_pa[img_dangling_tagged['Id']] == ['dangling_requires_writer_exclusion']
 
     # Mutate fake daemon state BETWEEN --plan and --apply: attach managed tags to dangling & tagged images.
     st_mut = json.loads(dk_state_a.read_text(encoding='utf-8'))
@@ -13520,10 +13541,7 @@ def test_docker_image_concurrent_managed_tag_attach_or_build_start_skips_cleanly
     assert st_after_a['removed_images'] == [img_clean['Id']]
     assert st_after_a['image_rm_argvs'] == [['--no-prune', img_clean['Id']]]
     kept_a = {k.get('id'): k['reasons'] for k in rep_aa['hosts'][0]['kept'] if k.get('kind') == 'docker_image'}
-    assert any(
-        r.startswith('rechecked:image_tags_changed_since_plan:cuteafd-ergo-newborn:v1')
-        for r in kept_a[img_dangling_tagged['Id']]
-    ), kept_a[img_dangling_tagged['Id']]
+    assert kept_a[img_dangling_tagged['Id']] == ['not_in_approved_plan']
     assert any(
         r.startswith('rechecked:image_tags_changed_since_plan:cuteafd-ergo-tagrace:v2')
         for r in kept_a[img_tagged_extra['Id']]
@@ -13558,8 +13576,10 @@ def test_docker_image_concurrent_managed_tag_attach_or_build_start_skips_cleanly
     )
     assert ec_pb == 0, rep_pb
     assert {c['id'] for c in rep_pb['hosts'][0]['candidates'] if c['kind'] == 'docker_image'} == {
-        img_b_dangling['Id'], img_b_tagged['Id'],
+        img_b_tagged['Id'],
     }
+    kept_pb = {k.get('id'): k['reasons'] for k in rep_pb['hosts'][0]['kept'] if k.get('kind') == 'docker_image'}
+    assert kept_pb[img_b_dangling['Id']] == ['dangling_requires_writer_exclusion']
 
     # B1: `docker build` is already running when --apply begins -> BOTH dangling & tagged skipped!
     monkeypatch.setattr(agent, '_active_docker_build_pids', lambda *a, **kw: ['51515:docker'])
@@ -13576,6 +13596,7 @@ def test_docker_image_concurrent_managed_tag_attach_or_build_start_skips_cleanly
     assert st_b1['removed_images'] == [] and st_b1['image_rm_argvs'] == []
     kept_b1 = {k.get('id'): k['reasons'] for k in rep_ab1['hosts'][0]['kept'] if k.get('kind') == 'docker_image'}
     assert any('active_docker_build_process:51515:docker' in r for r in kept_b1[img_b_dangling['Id']])
+    assert 'dangling_requires_writer_exclusion' in kept_b1[img_b_dangling['Id']]
     assert any('rechecked:active_docker_build_process:51515:docker' in r for r in kept_b1[img_b_tagged['Id']])
 
     # B2: `docker buildx` starts MID-APPLY (after apply-phase _plan_host_docker_gc, right before rm).
@@ -13596,5 +13617,211 @@ def test_docker_image_concurrent_managed_tag_attach_or_build_start_skips_cleanly
     st_b2 = json.loads(dk_state_b.read_text(encoding='utf-8'))
     assert st_b2['removed_images'] == [] and st_b2['image_rm_argvs'] == []
     kept_b2 = {k.get('id'): k['reasons'] for k in rep_ab2['hosts'][0]['kept'] if k.get('kind') == 'docker_image'}
-    assert any('rechecked:active_docker_build_process:61616:docker-buildx' in r for r in kept_b2[img_b_dangling['Id']])
+    assert kept_b2[img_b_dangling['Id']] == ['dangling_requires_writer_exclusion']
     assert any('rechecked:active_docker_build_process:61616:docker-buildx' in r for r in kept_b2[img_b_tagged['Id']])
+
+
+def test_docker_dangling_deferred_and_delete_intent_latest_tag_race_safe(cluster, monkeypatch):
+    """Review #3376 Finding:
+    (a) Untagged/dangling images (`RepoTags == []`, `['<none>:<none>']`, or `None`) are deferred
+        with `dangling_requires_writer_exclusion` in `--plan` AND rejected/skipped in `--apply`
+        even if forced into `--plan-in` (or if a planned tagged image becomes untagged `1 -> 0`
+        before live re-inspect), and even when a standalone `docker tag` attaches a first `:latest`
+        tag during delete intent (`docker image rm` is NEVER called on a dangling image).
+    (b) A single-tagged stale managed image (`len(RepoTags) == 1`) that gains a second `:latest`
+        tag via standalone `docker tag` DURING the `gc.delete_intent` audit write triggers Moby's
+        non-forced multi-tag conflict on `docker image rm --no-prune <id>` and is cleanly skipped
+        without deleting the image or its `:latest` tag."""
+    root = cluster['raptor_cache']
+    old_72h = (FIXED_NOW - dt.timedelta(hours=72)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    latest_tag = 'ghcr.io/tpurtell/cuteafd-coordinator:latest'
+
+    # No active `docker build` PID at all — models standalone `docker tag` with zero build process!
+    monkeypatch.setattr(agent, '_active_docker_build_pids', lambda *a, **kw: [])
+
+    img_dangling_empty = {
+        'Id': 'sha256:' + '81' * 32, 'RepoTags': [], 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 50_000_000,
+    }
+    img_dangling_none = {
+        'Id': 'sha256:' + '82' * 32, 'RepoTags': ['<none>:<none>'], 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 55_000_000,
+    }
+    img_dangling_null = {
+        'Id': 'sha256:' + '83' * 32, 'RepoTags': None, 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 56_000_000,
+    }
+    img_dangling_forced_managed = {
+        'Id': 'sha256:' + '84' * 32, 'RepoTags': [], 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 58_000_000,
+    }
+    img_untagged_mid_apply = {
+        'Id': 'sha256:' + '85' * 32, 'RepoTags': ['cuteafd-ergo-untagged-mid:v1'], 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 65_000_000,
+    }
+    img_tagged_intent_race = {
+        'Id': 'sha256:' + '86' * 32, 'RepoTags': ['cuteafd-ergo-intent-race:v1'], 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 75_000_000,
+    }
+    img_tagged_clean = {
+        'Id': 'sha256:' + '87' * 32, 'RepoTags': ['cuteafd-ergo-intent-clean:v1'], 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 85_000_000,
+    }
+
+    all_imgs = [
+        img_dangling_empty, img_dangling_none, img_dangling_null, img_dangling_forced_managed,
+        img_untagged_mid_apply, img_tagged_intent_race, img_tagged_clean,
+    ]
+    dk_state = cluster['tmp'] / 'dk_intent_race.json'
+    fake_dk = _make_fake_docker(
+        cluster['tmp'] / 'dk_intent_race_bin', dk_state, [],
+        images=all_imgs,
+        # Simulate img_untagged_mid_apply losing its sole tag (1 -> 0) right before live re-inspect!
+        on_image_inspect_retag={img_untagged_mid_apply['Id']: []},
+    )
+
+    plan_path = cluster['tmp'] / 'plan_intent_race.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='local',
+        cleanup_class='docker', older_than_hours=48.0, allow_busy=True,
+        apply=False, plan_out=plan_path, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        local_runner=agent.run_host_agent,
+    )
+    assert ec_p == 0, rep_p
+    ph = rep_p['hosts'][0]
+    planned_ids = {c['id'] for c in ph['candidates'] if c['kind'] == 'docker_image'}
+    assert planned_ids == {
+        img_untagged_mid_apply['Id'], img_tagged_intent_race['Id'], img_tagged_clean['Id'],
+    }, planned_ids
+    kept_plan = {k.get('id'): k['reasons'] for k in ph['kept'] if k.get('kind') == 'docker_image'}
+    for d_img in (img_dangling_empty, img_dangling_none, img_dangling_null, img_dangling_forced_managed):
+        assert kept_plan[d_img['Id']] == ['dangling_requires_writer_exclusion'], (d_img['Id'], kept_plan)
+
+    # Force ALL 4 dangling images into the reviewed `--plan-in` JSON to prove `--apply` refuses them
+    # even when forced via `--plan-in`!
+    plan_doc = json.loads(plan_path.read_text(encoding='utf-8'))
+    for d_img, forged_tags in (
+        (img_dangling_empty, []),
+        (img_dangling_none, ['<none>:<none>']),
+        (img_dangling_null, []),
+        (img_dangling_forced_managed, []),
+    ):
+        plan_doc['hosts'][0]['candidates'].append({
+            'kind': 'docker_image',
+            'cleanup_class': 'docker',
+            'id': d_img['Id'],
+            'short_id': d_img['Id'].removeprefix('sha256:')[:12],
+            'target': f'<none>:<none> ({d_img["Id"][:19]})',
+            'rel': f'docker/image/<none>:<none> ({d_img["Id"][:19]})',
+            'bytes': d_img['Size'],
+            'age_hours': 72.0,
+            'reason': 'forced_dangling_for_test',
+            'meta': {'repo_tags': forged_tags, 'repo_digests': [], 'min_age_hours': 48.0},
+        })
+    plan_path.write_text(json.dumps(plan_doc, indent=2), encoding='utf-8')
+
+    # Also simulate a first tag attaching to `img_dangling_forced_managed` (0 -> 1, even a managed
+    # stale tag) before `--apply` starts -> still rejected because plan_tags was empty!
+    st_pre = json.loads(dk_state.read_text(encoding='utf-8'))
+    for rec in st_pre['images']:
+        if rec['Id'] == img_dangling_forced_managed['Id']:
+            rec['RepoTags'] = ['cuteafd-ergo-first-tag:v1']
+    dk_state.write_text(json.dumps(st_pre, indent=2), encoding='utf-8')
+
+    # Intercept `gc.delete_intent` audit writes (AFTER final live inspect, BEFORE `docker image rm`):
+    # simulate standalone `docker tag <id> ghcr.io/tpurtell/cuteafd-coordinator:latest` racing
+    # right inside the delete-intent write!
+    orig_append_jsonl_fsync = agent.append_jsonl_fsync
+    intent_image_ids: list[str] = []
+
+    def _attach_latest_during_delete_intent(path, rows):
+        for row in rows:
+            if row.get('event') == 'gc.delete_intent' and row.get('kind') == 'docker_image':
+                iid = str(row.get('image_id') or '')
+                intent_image_ids.append(iid)
+                if iid in {
+                    img_dangling_empty['Id'],
+                    img_dangling_none['Id'],
+                    img_dangling_null['Id'],
+                    img_dangling_forced_managed['Id'],
+                    img_untagged_mid_apply['Id'],
+                    img_tagged_intent_race['Id'],
+                }:
+                    st_live = json.loads(dk_state.read_text(encoding='utf-8'))
+                    for rec in st_live['images']:
+                        if rec['Id'] == iid:
+                            cur = [
+                                t for t in (rec.get('RepoTags') or [])
+                                if isinstance(t, str) and t and t != '<none>:<none>'
+                            ]
+                            if latest_tag not in cur:
+                                cur.append(latest_tag)
+                            rec['RepoTags'] = cur
+                    dk_state.write_text(json.dumps(st_live, indent=2), encoding='utf-8')
+        return orig_append_jsonl_fsync(path, rows)
+
+    monkeypatch.setattr(agent, 'append_jsonl_fsync', _attach_latest_during_delete_intent)
+
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='local',
+        cleanup_class='docker', older_than_hours=48.0, allow_busy=True,
+        apply=True, actor='agy', plan_in=plan_path, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk),
+        local_runner=agent.run_host_agent,
+    )
+    assert ec_a == 0, rep_a
+    assert rep_a['hosts'][0]['errors'] == []
+
+    st_after = json.loads(dk_state.read_text(encoding='utf-8'))
+    # ONLY the clean single-tagged control image was removed!
+    assert st_after['removed_images'] == [img_tagged_clean['Id']]
+    # `docker image rm` was called ONLY for the two tagged images that reached delete intent
+    # (`img_tagged_intent_race` and `img_tagged_clean`) — NEVER for any dangling or untagged image!
+    assert st_after['image_rm_argvs'] == [
+        ['--no-prune', img_tagged_intent_race['Id']],
+        ['--no-prune', img_tagged_clean['Id']],
+    ], st_after['image_rm_argvs']
+    assert intent_image_ids == [img_tagged_intent_race['Id'], img_tagged_clean['Id']], intent_image_ids
+    for forbidden_img in (
+        img_dangling_empty, img_dangling_none, img_dangling_null,
+        img_dangling_forced_managed, img_untagged_mid_apply,
+    ):
+        assert forbidden_img['Id'] not in intent_image_ids
+        assert all(forbidden_img['Id'] not in argv for argv in st_after['image_rm_argvs'])
+
+    # `img_tagged_intent_race` MUST survive with its newly attached `:latest` tag intact!
+    remaining_by_id = {rec['Id']: rec for rec in st_after['images']}
+    assert set(remaining_by_id) == {
+        img_dangling_empty['Id'], img_dangling_none['Id'], img_dangling_null['Id'],
+        img_dangling_forced_managed['Id'], img_untagged_mid_apply['Id'],
+        img_tagged_intent_race['Id'],
+    }
+    assert latest_tag in remaining_by_id[img_tagged_intent_race['Id']]['RepoTags']
+    assert 'cuteafd-ergo-intent-race:v1' in remaining_by_id[img_tagged_intent_race['Id']]['RepoTags']
+
+    kept_apply = {k.get('id'): k['reasons'] for k in rep_a['hosts'][0]['kept'] if k.get('kind') == 'docker_image'}
+    assert kept_apply[img_dangling_empty['Id']] == ['dangling_requires_writer_exclusion']
+    assert kept_apply[img_dangling_none['Id']] == ['dangling_requires_writer_exclusion']
+    assert kept_apply[img_dangling_null['Id']] == ['dangling_requires_writer_exclusion']
+    assert 'rechecked:dangling_requires_writer_exclusion' in kept_apply[img_dangling_forced_managed['Id']]
+    assert any(
+        r.startswith('rechecked:image_tags_changed_since_plan:cuteafd-ergo-first-tag:v1')
+        for r in kept_apply[img_dangling_forced_managed['Id']]
+    ), kept_apply[img_dangling_forced_managed['Id']]
+    assert 'rechecked:dangling_requires_writer_exclusion' in kept_apply[img_untagged_mid_apply['Id']]
+    assert kept_apply[img_tagged_intent_race['Id']] == ['docker_image_rm_conflict:multiple_references']
+
+    audit_rows = [json.loads(line) for line in (root / 'cache-gc-audit.jsonl').read_text().splitlines()]
+    race_result = next(
+        r for r in audit_rows
+        if r.get('event') == 'gc.delete_result'
+        and r.get('kind') == 'docker_image'
+        and r.get('image_id') == img_tagged_intent_race['Id']
+    )
+    assert race_result['result'] == 'skipped'
+    assert race_result['skip_reason'] == 'docker_image_rm_conflict:multiple_references'
+    assert race_result['no_prune'] is True
+    assert race_result['rm_target'] == img_tagged_intent_race['Id']
