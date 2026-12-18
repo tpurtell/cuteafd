@@ -5493,9 +5493,16 @@ def test_release_deployment_spark_roles_handles_engram_table_only_and_hybrid(tmp
         assert match, f"missing function {name}"
         fns.append(match.group())
 
-    # Verify family_supports_engram_peers returns false for all generic families in PR 1.
+    # Verify family_supports_engram_peers enables qwen4 & qwen4_moe in PR 2 while keeping hy4_flash
+    # (PR 3) and all other generic families gated.
     gate_script = "\n".join(fns[:2]) + r'''
-for fam in qwen4 qwen4_moe hy4_flash glm5_flash mimo_v2 ernie55_flash deepseek_v4; do
+for fam in qwen4 qwen4_moe; do
+  if ! family_supports_engram_peers "$fam"; then
+    printf 'expected supported in PR 2: %s\n' "$fam" >&2
+    exit 1
+  fi
+done
+for fam in hy4_flash glm5_flash mimo_v2 ernie55_flash deepseek_v4; do
   if family_supports_engram_peers "$fam"; then
     printf 'unexpectedly supported: %s\n' "$fam" >&2
     exit 1
@@ -5639,11 +5646,16 @@ done
     ],
 )
 def test_run_family_rejects_engram_roles_before_launching_workers_until_cli_wired(tmp_path, label, engram_plan):
-    """Item #954 PR 1: generic plans with .engram roles fail closed BEFORE starting any Spark workers."""
+    """Item #954 PR 2: hy4_flash remains fail-closed on .engram roles BEFORE starting any Spark workers until PR 3."""
+    hy4_flash_cfg = {
+        "model_type": "hy_v4_flash",
+        "num_hidden_layers": 42,
+        "mlp_layer_types": ["dense"] + ["sparse"] * 41,
+    }
     result = _family_launch_result(
         tmp_path / label,
-        _qwen4_moe_config(),
-        "Qwen/Qwen4-35B-A3B-FP8",
+        hy4_flash_cfg,
+        "tencent/Hunyuan-4-Flash",
         "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\n",
         encoder_plan=engram_plan,
         extra_env={"STUB_WORKER_READY": "worker bootstrap ready"},
@@ -5652,6 +5664,117 @@ def test_run_family_rejects_engram_roles_before_launching_workers_until_cli_wire
     assert "does not accept --engram-peers in this build" in result.stderr, result.stderr
     assert "expertd-native --snapshot" not in result.stderr, result.stderr
     assert not _coordinator_launches(result.stderr), result.stderr
+
+
+@pytest.mark.parametrize(
+    "family_label,cfg,model",
+    [
+        ("qwen4", SPLIT_CONFIGS["qwen4"], "Qwen/Qwen3.8-Flash-Next"),
+        ("qwen4_moe", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8"),
+    ],
+)
+@pytest.mark.parametrize(
+    "topology,engram_plan,expect_local_experts,expect_peers",
+    [
+        (
+            "table-only",
+            {
+                "spark_ranks": 2,
+                "spark_expert_world": 0,
+                "peers": [],
+                "spark_roles": [
+                    {"rank": 0, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
+                    {"rank": 1, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
+                ],
+            },
+            True,
+            None,
+        ),
+        (
+            "hybrid",
+            {
+                "spark_ranks": 2,
+                "spark_expert_world": 2,
+                "peers": ["10.0.0.1:19441", "10.0.0.2:19441"],
+                "spark_roles": [
+                    {"rank": 0, "experts": True, "engram": True, "layers": [1], "encoder": None, "audio_encoder": None, "drafter": None},
+                    {"rank": 1, "experts": True, "engram": True, "layers": [1], "encoder": None, "audio_encoder": None, "drafter": None},
+                ],
+            },
+            False,
+            "10.0.0.1:19441,10.0.0.2:19441",
+        ),
+    ],
+)
+def test_qwen4_run_family_emits_role_separated_engram_peers_and_options(
+    tmp_path, family_label, cfg, model, topology, engram_plan, expect_local_experts, expect_peers
+):
+    """Item #954 PR 2: qwen4 and qwen4_moe emit role-separated --peers / --engram-peers and forward ENGRAM_PLACEMENT."""
+    result = _family_launch_result(
+        tmp_path / f"{family_label}-{topology}",
+        cfg,
+        model,
+        "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\nENGRAM_PLACEMENT=spark\n",
+        encoder_plan=engram_plan,
+        extra_env={"STUB_WORKER_READY": "worker bootstrap ready"},
+    )
+    assert result.returncode == 0, result.stderr
+    plan_line = next(line for line in result.stderr.splitlines() if "cuteafd plan " in line)
+    assert _kv_flag(plan_line, "--engram-placement") == "spark", plan_line
+    assert "--engram-warm" not in shlex.split(plan_line), plan_line
+
+    serve_launches = _coordinator_launches(result.stderr)
+    assert len(serve_launches) == 1, result.stderr
+    serve_argv = serve_launches[0]
+    serve_line = shlex.join(serve_argv)
+    assert "serve-qwen4" in serve_argv, serve_line
+    assert _kv_flag(serve_line, "--engram-placement") == "spark", serve_line
+    assert _kv_flag(serve_line, "--engram-peers") == "10.0.0.1:19441,10.0.0.2:19441", serve_line
+    assert ("--local-experts" in serve_argv) is expect_local_experts, serve_line
+    assert _kv_flag(serve_line, "--peers") == expect_peers, serve_line
+
+    worker_lines = [line for line in result.stderr.splitlines() if "expertd-native --snapshot" in line]
+    assert len(worker_lines) == 2, result.stderr
+    assert all("--world 2" in line for line in worker_lines), worker_lines
+
+
+@pytest.mark.parametrize(
+    "family_label,cfg,model",
+    [
+        ("qwen4", SPLIT_CONFIGS["qwen4"], "Qwen/Qwen3.8-Flash-Next"),
+        ("qwen4_moe", _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8"),
+    ],
+)
+def test_qwen4_engram_warm_and_fail_closed_conflicts(tmp_path, family_label, cfg, model):
+    """Item #954 PR 2: qwen4 / qwen4_moe forward ENGRAM_WARM=on and fail closed on spark+warm / spark+0-sparks."""
+    warm_ok = _family_launch_result(
+        tmp_path / f"{family_label}-warm",
+        cfg,
+        model,
+        "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\nENGRAM_WARM=on\n",
+    )
+    assert warm_ok.returncode == 0, warm_ok.stderr
+    plan_line = next(line for line in warm_ok.stderr.splitlines() if "cuteafd plan " in line)
+    assert "--engram-warm" in shlex.split(plan_line), plan_line
+    serve_argv = _coordinator_launches(warm_ok.stderr)[0]
+    serve_line = shlex.join(serve_argv)
+    assert "--engram-warm" in serve_argv, serve_line
+    assert _kv_flag(serve_line, "--engram-peers") is None, serve_line
+
+    for case_name, extra_keys, expected_err in [
+        ("spark-warm", "SPARK_COUNT=2\nEXPERT_BACKEND=spark\nENGRAM_PLACEMENT=spark\nENGRAM_WARM=on\n", "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"),
+        ("spark-no-ranks", "SPARK_COUNT=0\nEXPERT_BACKEND=local\nENGRAM_PLACEMENT=spark\n", "ENGRAM_PLACEMENT=spark requires at least one Spark rank"),
+        ("spark-preload", "SPARK_COUNT=2\nEXPERT_BACKEND=spark\nENGRAM_PLACEMENT=spark\nMAPPED_SCALE_PRELOAD_GIB=4\n", "ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB"),
+    ]:
+        bad = _family_launch_result(
+            tmp_path / f"{family_label}-{case_name}",
+            cfg,
+            model,
+            f"RTX_GPUS=1\nSPECULATOR=off\nVISION=off\nAUDIO=off\n{extra_keys}",
+        )
+        assert bad.returncode != 0, bad.stderr
+        assert expected_err in bad.stderr, bad.stderr
+        assert not _coordinator_launches(bad.stderr), bad.stderr
 
 
 def test_restart_cleans_up_previous_engram_peers_when_new_plan_selects_zero_ranks(tmp_path):

@@ -1355,18 +1355,20 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
             args.host_cache_placement != crate::shared::prefix::HostCachePlacementArg::Spark,
             "HOST_CACHE_PLACEMENT=spark is only supported for DeepSeek V4.1"
         );
-        anyhow::ensure!(
-            args.engram_placement == crate::cli::EngramPlacementArg::Auto
-                && !args.explicit_settings.contains("engram_placement")
-                && get("ENGRAM_PLACEMENT").is_none(),
-            "ENGRAM_PLACEMENT is only supported for DeepSeek V4.1"
-        );
-        anyhow::ensure!(
-            !args.engram_warm
-                && !args.explicit_settings.contains("engram_warm")
-                && get("ENGRAM_WARM").is_none(),
-            "ENGRAM_WARM is only supported for DeepSeek V4.1"
-        );
+        if !matches!(family, "qwen4" | "qwen4_moe") {
+            anyhow::ensure!(
+                args.engram_placement == crate::cli::EngramPlacementArg::Auto
+                    && !args.explicit_settings.contains("engram_placement")
+                    && get("ENGRAM_PLACEMENT").is_none(),
+                "ENGRAM_PLACEMENT is only supported for DeepSeek V4.1, Qwen4 Flash Next, and Qwen4 MoE"
+            );
+            anyhow::ensure!(
+                !args.engram_warm
+                    && !args.explicit_settings.contains("engram_warm")
+                    && get("ENGRAM_WARM").is_none(),
+                "ENGRAM_WARM is only supported for DeepSeek V4.1, Qwen4 Flash Next, and Qwen4 MoE"
+            );
+        }
     }
     resolve_kv_config(args, family, cfg)?;
     if family == "inkling2" {
@@ -9129,21 +9131,42 @@ mod tests {
         warm_auto.engram_warm = true;
         assert!(options(&warm_auto).unwrap().layout.unwrap().engram_warm);
 
-        // 5. Config family scope: non-V4.1 rejects ENGRAM_PLACEMENT, ENGRAM_WARM, and HOST_CACHE_PLACEMENT=spark.
-        let mut non_v41 = args(model, 4, false);
-        non_v41.engram_placement = crate::cli::EngramPlacementArg::Spark;
-        let err = resolve_family_config(&mut non_v41, "glm5", &empty_cfg).unwrap_err();
-        assert!(err.to_string().contains("DeepSeek V4.1"), "{err}");
+        // 5. Config family scope: V4.1, qwen4, and qwen4_moe accept ENGRAM_PLACEMENT & ENGRAM_WARM;
+        //    other families (including hy4_flash until PR 3) reject them; HOST_CACHE_PLACEMENT=spark stays V4.1-only.
+        for unsupported in ["glm5", "hy4_flash"] {
+            let mut bad_ep = args(model, 4, false);
+            bad_ep.engram_placement = crate::cli::EngramPlacementArg::Spark;
+            let err = resolve_family_config(&mut bad_ep, unsupported, &empty_cfg).unwrap_err();
+            assert!(err.to_string().contains("DeepSeek V4.1"), "{unsupported}: {err}");
 
-        let mut non_v41_warm = args(model, 4, false);
-        non_v41_warm.engram_warm = true;
-        let err = resolve_family_config(&mut non_v41_warm, "glm5", &empty_cfg).unwrap_err();
-        assert!(err.to_string().contains("DeepSeek V4.1"), "{err}");
+            let mut bad_ew = args(model, 4, false);
+            bad_ew.engram_warm = true;
+            let err = resolve_family_config(&mut bad_ew, unsupported, &empty_cfg).unwrap_err();
+            assert!(err.to_string().contains("DeepSeek V4.1"), "{unsupported}: {err}");
+        }
 
         let mut non_v41_hc = args(model, 4, false);
         non_v41_hc.host_cache_placement = crate::shared::prefix::HostCachePlacementArg::Spark;
         let err = resolve_family_config(&mut non_v41_hc, "deepseek_v4", &empty_cfg).unwrap_err();
         assert!(err.to_string().contains("DeepSeek V4.1"), "{err}");
+
+        for qwen_family in ["qwen4", "qwen4_moe"] {
+            let mut qwen_spark = args(model, 4, false);
+            qwen_spark.engram_placement = crate::cli::EngramPlacementArg::Spark;
+            resolve_family_config(&mut qwen_spark, qwen_family, &empty_cfg).unwrap();
+
+            let mut qwen_warm = args(model, 4, false);
+            let mut warm_cfg = std::collections::BTreeMap::new();
+            warm_cfg.insert("ENGRAM_WARM".into(), "on".into());
+            resolve_config(&mut qwen_warm, &warm_cfg).unwrap();
+            assert!(qwen_warm.engram_warm);
+            resolve_family_config(&mut qwen_warm, qwen_family, &warm_cfg).unwrap();
+
+            let mut qwen_hc = args(model, 4, false);
+            qwen_hc.host_cache_placement = crate::shared::prefix::HostCachePlacementArg::Spark;
+            let err = resolve_family_config(&mut qwen_hc, qwen_family, &empty_cfg).unwrap_err();
+            assert!(err.to_string().contains("HOST_CACHE_PLACEMENT=spark"), "{qwen_family}: {err}");
+        }
 
         let mut v41_ok = args(model, 4, false);
         v41_ok.engram_placement = crate::cli::EngramPlacementArg::Spark;

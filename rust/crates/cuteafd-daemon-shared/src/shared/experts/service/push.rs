@@ -270,8 +270,12 @@ pub(crate) fn prepare_remote_engram_sources(
         )
     })?;
     let family = detect_family_id(&config).or_else(|| {
-        (config.get("model_type").and_then(serde_json::Value::as_str) == Some("deepseek_v41"))
-            .then_some("deepseek_v41")
+        match config.get("model_type").and_then(serde_json::Value::as_str) {
+            Some("deepseek_v41") => Some("deepseek_v41"),
+            Some("qwen4_exp") => Some("qwen4"),
+            Some("qwen4_moe") => Some("qwen4_moe"),
+            _ => None,
+        }
     });
     let (layers, column_map) = match family {
         Some("deepseek_v41") => {
@@ -281,6 +285,15 @@ pub(crate) fn prepare_remote_engram_sources(
             let layers = EngramLayerSource::from_v41_catalog(&engram_catalog)
                 .context("extract V4.1 Engram layer sources for Spark Remote Engram load")?;
             let column_map = EngramColumnMap::for_v41(requested_row_bytes, world)?;
+            (layers, column_map)
+        }
+        Some("qwen4" | "qwen4_moe") => {
+            let (column_map, layers) =
+                cuteafd_loader_qwen4::families::qwen4::ple_engram::prepare_qwen4_ple_engram_from_snapshot(
+                    snapshot,
+                    world,
+                )
+                .context("prepare Qwen4 PLE Remote Engram sources for Spark load")?;
             (layers, column_map)
         }
         Some(other) => {
@@ -1143,11 +1156,6 @@ mod engram_dispatch_tests {
         // 3. Unimplemented or unknown families: push declines cleanly before offer; local mount fails closed.
         for (label, cfg_json, expected_substr) in [
             (
-                "unimplemented_qwen4_moe",
-                r#"{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}"#,
-                "not implemented for checkpoint family `qwen4_moe`",
-            ),
-            (
                 "unimplemented_hy4_flash",
                 r#"{"architectures":["HYV4FlashForConditionalGeneration"],"model_type":"hy_v4_flash"}"#,
                 "not implemented for checkpoint family `hy4_flash`",
@@ -1253,6 +1261,259 @@ mod engram_dispatch_tests {
             thp_before,
             "multi-rank pre-offer preparation decline must allocate 0 THP arena bytes"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_engram_qwen4_ple_dispatch_covers_push_local_mount_and_width_mismatch() -> Result<()> {
+        use crate::shared::memory::push_host_arena::HostArenaBacking;
+        use cuteafd_loader_qwen4::families::qwen4::NgramHasher;
+        use std::io::Write;
+
+        let _lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let thp_before = unregistered_thp_bytes();
+
+        let write_st = |path: &std::path::Path, tensors: &[(&str, &str, &[usize], &[u8])]| -> Result<()> {
+            let mut header = serde_json::Map::new();
+            let mut offset = 0usize;
+            for &(name, dtype, shape, data) in tensors {
+                let end = offset + data.len();
+                header.insert(
+                    name.to_owned(),
+                    serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [offset, end]}),
+                );
+                offset = end;
+            }
+            let hbytes = serde_json::to_vec(&serde_json::Value::Object(header))?;
+            let mut f = std::fs::File::create(path)?;
+            f.write_all(&(hbytes.len() as u64).to_le_bytes())?;
+            f.write_all(&hbytes)?;
+            for &(_, _, _, data) in tensors {
+                f.write_all(data)?;
+            }
+            f.flush()?;
+            Ok(())
+        };
+
+        let i64_le = |vals: &[i64]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        for (label, model_type, text_type, arch, layers, hidden, ple_dim, dtype, width, expected_row_bytes, bad_widths) in [
+            (
+                "qwen4_moe_fp8_128",
+                "qwen4_moe",
+                "qwen4_moe_text",
+                "Qwen4MoeForConditionalGeneration",
+                40usize,
+                2048usize,
+                2048usize,
+                "F8_E4M3",
+                128usize,
+                128u32,
+                &[100u32, 144, 160, 264, 320][..],
+            ),
+            (
+                "qwen4_flash_fp8_160",
+                "qwen4_exp",
+                "qwen4_exp_text",
+                "Qwen4ExpForConditionalGeneration",
+                48usize,
+                2560usize,
+                2560usize,
+                "F8_E4M3",
+                160usize,
+                160u32,
+                &[100u32, 128, 144, 264, 320][..],
+            ),
+            (
+                "qwen4_flash_bf16_320",
+                "qwen4_exp",
+                "qwen4_exp_text",
+                "Qwen4ExpForConditionalGeneration",
+                48usize,
+                2560usize,
+                2560usize,
+                "BF16",
+                160usize,
+                320u32,
+                &[100u32, 128, 144, 160, 264][..],
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let layer_types: Vec<&str> = (0..layers)
+                .map(|l| if l % 4 == 3 { "full_attention" } else { "linear_attention" })
+                .collect();
+            let cfg_json = serde_json::json!({
+                "model_type": model_type,
+                "architectures": [arch],
+                "text_config": {
+                    "model_type": text_type,
+                    "vocab_size": 248320,
+                    "hidden_size": hidden,
+                    "num_hidden_layers": layers,
+                    "layer_types": layer_types,
+                    "num_experts": 256,
+                    "num_experts_per_tok": 8,
+                    "moe_intermediate_size": 512,
+                    "shared_expert_intermediate_size": 512,
+                    "rms_norm_eps": 1e-6,
+                    "hc_count": 4,
+                    "hc_lowrank": 256,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "rope_parameters": {
+                        "partial_rotary_factor": 0.25,
+                        "rope_theta": 10000000,
+                        "rope_type": "default"
+                    },
+                    "indexer_n_heads": 4,
+                    "indexer_head_dim": 128,
+                    "indexer_budget": 2048,
+                    "indexer_compress_ratio": 4,
+                    "linear_num_key_heads": 16,
+                    "linear_num_value_heads": 32,
+                    "linear_key_head_dim": 128,
+                    "linear_conv_kernel_dim": 4,
+                    "ple_layer_ids": [2],
+                    "ngram_size": 3,
+                    "heads_per_ngram": 8,
+                    "ple_embed_dim": ple_dim,
+                    "ple_conv_kernel_size": 4,
+                    "ngram_vocab_size_base": 100,
+                    "seed": 1234,
+                    "eos_token_id": 248044,
+                    "output_gate_type": "sigmoid",
+                    "mtp_num_hidden_layers": 1
+                }
+            });
+            std::fs::write(dir.path().join("config.json"), serde_json::to_vec_pretty(&cfg_json)?)?;
+            let hasher = NgramHasher::from_config(248_320, 100, 3, 8, 0, 1234, 248_044);
+            let logical_rows = usize::try_from(hasher.rows())?;
+            let stored_rows = logical_rows + 13;
+            let rb = expected_row_bytes as usize;
+            let mut full_table = vec![0u8; stored_rows * rb];
+            for row in 0..stored_rows {
+                for b in 0..rb {
+                    full_table[row * rb + b] = ((row * 31 + b * 7) & 0xFF) as u8;
+                }
+            }
+            let prefix = "model.language_model.layers.1.ple.ple_embedding.";
+            let m_bytes = i64_le(&hasher.multipliers);
+            let s_bytes = i64_le(&hasher.sizes);
+            let o_bytes = i64_le(&hasher.offsets);
+            write_st(
+                &dir.path().join("meta.safetensors"),
+                &[
+                    (&format!("{prefix}layer_multipliers"), "I64", &[3], &m_bytes),
+                    (&format!("{prefix}ngram_heads_vocab_sizes"), "I64", &[16], &s_bytes),
+                    (&format!("{prefix}ngram_heads_offsets"), "I64", &[16], &o_bytes),
+                ],
+            )?;
+            let mut weight_map = serde_json::Map::new();
+            for suffix in ["layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"] {
+                weight_map.insert(format!("{prefix}{suffix}"), serde_json::json!("meta.safetensors"));
+            }
+            // Write across 16 shards so head columns cross shard boundaries.
+            let num_shards = 16usize;
+            let base = stored_rows / num_shards;
+            let rem = stored_rows % num_shards;
+            let mut cursor = 0usize;
+            for shard in 0..num_shards {
+                let take = base + usize::from(shard < rem);
+                let fname = format!("ple-{shard:02}.safetensors");
+                let tname = format!("{prefix}ngram_embedding.shard_{shard}.weight");
+                write_st(
+                    &dir.path().join(&fname),
+                    &[(&tname, dtype, &[take, width], &full_table[cursor * rb..(cursor + take) * rb])],
+                )?;
+                weight_map.insert(tname, serde_json::json!(fname));
+                cursor += take;
+            }
+            std::fs::write(
+                dir.path().join("model.safetensors.index.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "metadata": { "total_size": full_table.len() },
+                    "weight_map": weight_map,
+                }))?,
+            )?;
+
+            let config = test_service_config(dir.path().to_path_buf(), 2);
+
+            // 1. Positive `prepare_remote_engram_sources` + local-mount load + byte-exact check!
+            let (sources, map) = prepare_remote_engram_sources(
+                &config.snapshot,
+                RemoteEngramSelection {
+                    row_bytes: expected_row_bytes,
+                    push_host_arena: false,
+                },
+                config.world,
+            )?;
+            assert_eq!(sources.len(), 1, "{label}");
+            assert!(sources[0].is_single_plane(), "{label}");
+            assert_eq!(sources[0].row_bytes(), rb, "{label}");
+            assert_eq!(map.row_bytes(), rb, "{label}");
+            let outcome = load_remote_engram_local_mount_with(
+                &map,
+                &sources,
+                0,
+                |bytes| Ok(HostArenaBacking::from_owned(vec![0u8; bytes])),
+                Ok,
+                2,
+            )?;
+            let RemoteEngramPushOutcome::Accepted { arena, delivered_bytes, .. } = outcome else {
+                anyhow::bail!("{label}: expected Accepted from local-mount load");
+            };
+            assert_eq!(delivered_bytes, map.rank_used_bytes(0).unwrap(), "{label}");
+            for col in map.all_columns().filter(|c| c.rank == 0) {
+                let src = (col.row_start as usize) * rb;
+                let dst = col.remote_base_offset as usize;
+                let len = (col.row_count as usize) * rb;
+                assert_eq!(&arena.as_slice()[dst..dst + len], &full_table[src..src + len], "{label}");
+            }
+
+            // 2. Positive host-arena push preparation (non-SparkNest dir declines cleanly AFTER
+            //    `prepare_remote_engram_sources` succeeds, proving host-arena path accepts Qwen
+            //    family/width and reaches SparkNest namespace check!).
+            let (push_reason, push_coord) =
+                run_single_rank_push_decline(&library, &config, expected_row_bytes)?;
+            assert!(
+                push_reason.contains("not pushable via SparkNest"),
+                "{label}: expected push path to pass Qwen preparation and reach SparkNest check, got: {push_reason}"
+            );
+            assert!(matches!(push_coord, Outcome::Fallback { group: None, .. }), "{label}");
+            assert_eq!(unregistered_thp_bytes(), thp_before, "{label}");
+
+            // 3. Mismatched row widths fail closed BEFORE allocation on BOTH push and local-mount paths!
+            for &wrong in bad_widths {
+                let (reason, coord_outcome) = run_single_rank_push_decline(&library, &config, wrong)?;
+                assert!(
+                    reason.contains(&format!("row width ({expected_row_bytes} B) differs from coordinator selection ({wrong} B)")),
+                    "{label} push wrong={wrong}: {reason}"
+                );
+                assert!(matches!(coord_outcome, Outcome::Fallback { group: None, .. }));
+                assert_eq!(unregistered_thp_bytes(), thp_before, "{label} push wrong={wrong}");
+
+                let local_err = load_remote_engram_local_mount(
+                    &config,
+                    RemoteEngramSelection {
+                        row_bytes: wrong,
+                        push_host_arena: false,
+                    },
+                )
+                .err()
+                .expect("local mount must fail closed on Qwen width mismatch");
+                let msg = format!("{local_err:#}");
+                assert!(
+                    msg.contains(&format!("row width ({expected_row_bytes} B) differs from coordinator selection ({wrong} B)")),
+                    "{label} local wrong={wrong}: {msg}"
+                );
+                assert_eq!(unregistered_thp_bytes(), thp_before, "{label} local wrong={wrong}");
+            }
+        }
         Ok(())
     }
 }

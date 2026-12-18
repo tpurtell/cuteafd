@@ -69,6 +69,25 @@ pub struct MemoryArgs {
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SparkCarveout { Auto, Off }
 
+/// CLI spelling for `ENGRAM_PLACEMENT=auto|local|spark` shared by Engram/PLE families.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum EngramPlacementArg {
+    #[default]
+    Auto,
+    Local,
+    Spark,
+}
+
+impl EngramPlacementArg {
+    pub const fn into_mode(self) -> cuteafd_core::remote_arena::EngramPlacementMode {
+        match self {
+            Self::Auto => cuteafd_core::remote_arena::EngramPlacementMode::Auto,
+            Self::Local => cuteafd_core::remote_arena::EngramPlacementMode::Local,
+            Self::Spark => cuteafd_core::remote_arena::EngramPlacementMode::Spark,
+        }
+    }
+}
+
 impl MemoryArgs {
     /// The family argv wins key by key over the outer `serve`/`golden` argv.
     pub fn or(self, outer: Self) -> Self {

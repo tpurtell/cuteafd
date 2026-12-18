@@ -167,8 +167,12 @@ fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
                     assert_eq!(group_bytes("EXL3 Spark row indices"), 11_008, "{label} rank {rank}");
                     assert_eq!(group_bytes("EXL3 Spark endpoint staging"), 11_136, "{label} rank {rank}");
                     // Live GB10 #614 ostrich.log exact parity for MCG/MUL1 TP2 onboard=0 at default 3x2752 prefill
-                    // (excluding the offline-only `SPARK_WORKER_PROCESS_RESIDENT_GROUP` baseline).
+                    // (excluding the offline-only `SPARK_WORKER_PROCESS_RESIDENT_GROUP` baseline and the
+                    // auto-promoted Spark Remote Engram PLE arena + registration items from Item #954).
                     if matches!(codebook, "mcg" | "mul1") && sparks == 2 && onboard == 0 {
+                        use cuteafd_core::remote_arena::{
+                            OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION,
+                        };
                         assert_eq!(expected_arena, 8_388_608_000, "{label}");
                         assert_eq!(
                             group_bytes("EXL3 Spark execution workspace")
@@ -182,8 +186,14 @@ fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
                             SPARK_WORKER_PROCESS_RESIDENT_BYTES,
                             "{label}"
                         );
+                        let engram_bytes = group_bytes(OWNER_REMOTE_ARENA_ENGRAM);
+                        let reg_bytes = group_bytes(OWNER_REMOTE_ARENA_REGISTRATION);
+                        assert!(engram_bytes > 0 && reg_bytes > 0, "{label} expected auto Spark PLE items");
                         assert_eq!(
-                            dev.used_bytes() - SPARK_WORKER_PROCESS_RESIDENT_BYTES,
+                            dev.used_bytes()
+                                - SPARK_WORKER_PROCESS_RESIDENT_BYTES
+                                - engram_bytes
+                                - reg_bytes,
                             8_871_838_064,
                             "{label} exact ostrich serve_peak"
                         );

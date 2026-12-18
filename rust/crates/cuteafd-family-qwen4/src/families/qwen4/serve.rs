@@ -108,6 +108,7 @@ pub fn requested_vision_off(vision: cuteafd_loader_plan::plan::MediaMode, reques
 }
 
 pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
+    let _ = super::engram::validate_engram_cli(&args.engine)?;
     args.draft_length.report_inactive(args.engine.mtp > 0 || args.engine.draft.is_some());
     let snapshot: PathBuf = args.engine.snapshot.clone();
     let cfg = Qwen4Config::read(&snapshot)?;
@@ -209,7 +210,9 @@ fn console_layout(args: &ServeArgs, family: &'static str, model: &str, drafts: D
     use console::{Color::*, StepGroup};
     let mut layout = console::Layout::new(family, model.into(), args.engine.snapshot.clone());
     let gpus = 1 + usize::from(args.engine.split_device.is_some());
-    let sparks = args.engine.peers.as_deref().map_or(0, |peers| peers.split(',').count());
+    let sparks = args.engine.peers.as_deref()
+        .or(args.engine.engram_peers.as_deref())
+        .map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
     layout.hardware = console::hardware(gpus, sparks, args.engine.local_experts || args.engine.shared_only);
     layout.concurrency = args.max_sequences;
     layout.eos = eos.to_vec();

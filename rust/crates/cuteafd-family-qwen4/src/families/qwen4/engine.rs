@@ -573,6 +573,7 @@ pub(super) fn validate_admitted_host(host: &cuteafd_loader_qwen4::placement::fam
             }
             ["staging", "mapped-table-worker"] => host.ple.context("Qwen PLE was not admitted")?.worker,
             ["mapped-table", "row-cache"] => host.ple.context("Qwen PLE was not admitted")?.row_cache,
+            ["remote-arena", "engram-scratch"] => host.ple.context("Qwen PLE was not admitted")?.engram_scratch,
             _ => anyhow::bail!("unadmitted Qwen host owner {name}"),
         };
         ensure!(*bytes <= bound, "Qwen host owner {name} needs {bytes} bytes, admitted {bound}");
@@ -2485,6 +2486,9 @@ impl<'a> Qwen4Engine<'a> {
         if let Some(ple) = &self.ple {
             demands.push(("staging/mapped-table-worker".to_owned(), ple.mapped().host_workspace_bytes() as u64));
             demands.push(("mapped-table/row-cache".to_owned(), ple.mapped().cache_bytes() as u64));
+            if ple.engram_scratch_bytes() > 0 {
+                demands.push(("remote-arena/engram-scratch".to_owned(), ple.engram_scratch_bytes()));
+            }
         }
         let flags = self.host_upload_flags();
         for owner in 0..self.gdn_banks.len() {
@@ -6936,6 +6940,9 @@ impl crate::shared::bms_seal::BmsPageSealer for Qwen4Engine<'_> {
 impl Drop for Qwen4Engine<'_> {
     fn drop(&mut self) {
         crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "Qwen engine retirement");
+        if let Some(ple) = &self.ple {
+            ple.fail_and_drain_spark_reader("Qwen4Engine retirement");
+        }
     }
 }
 

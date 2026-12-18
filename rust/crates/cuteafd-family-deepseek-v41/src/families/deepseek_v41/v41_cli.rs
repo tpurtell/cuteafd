@@ -2,24 +2,7 @@
 use clap::Args;
 use std::path::PathBuf;
 
-/// CLI spelling for V4.1 `ENGRAM_PLACEMENT=auto|local|spark` (RFC #425 R2 §5).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum EngramPlacementArg {
-    #[default]
-    Auto,
-    Local,
-    Spark,
-}
-
-impl EngramPlacementArg {
-    pub const fn into_mode(self) -> cuteafd_core::remote_arena::EngramPlacementMode {
-        match self {
-            Self::Auto => cuteafd_core::remote_arena::EngramPlacementMode::Auto,
-            Self::Local => cuteafd_core::remote_arena::EngramPlacementMode::Local,
-            Self::Spark => cuteafd_core::remote_arena::EngramPlacementMode::Spark,
-        }
-    }
-}
+pub use crate::shared::cli::EngramPlacementArg;
 
 #[derive(Debug, Args)]
 pub struct NativeServeArgs {

@@ -2789,6 +2789,19 @@ fi
 if [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
   local_layers="$(get RTX_EXPERT_LAYERS auto)"
   [[ "$local_layers" == auto ]] || family_args+=(--rtx-expert-layers "$local_layers")
+  qwen4_engram_warm="$(get ENGRAM_WARM off)"
+  case "$qwen4_engram_warm" in on|off) ;; *) release_die "ENGRAM_WARM must be on or off" ;; esac
+  qwen4_engram_placement="$(get ENGRAM_PLACEMENT auto)"
+  case "$qwen4_engram_placement" in auto|local|spark) ;; *) release_die "ENGRAM_PLACEMENT must be auto, local or spark" ;; esac
+  [[ "$qwen4_engram_placement" != spark || "$qwen4_engram_warm" != on ]] ||
+    release_die "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
+  [[ "$qwen4_engram_placement" != spark || "$ranks" -gt 0 ]] ||
+    release_die "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
+  qwen4_preload_gib="$(get MAPPED_SCALE_PRELOAD_GIB 0)"
+  [[ "$qwen4_engram_placement" != spark || "$qwen4_preload_gib" =~ ^(0+([.]0*)?|[.]0+)$ ]] ||
+    release_die "ENGRAM_PLACEMENT=spark cannot be combined with nonzero MAPPED_SCALE_PRELOAD_GIB ($qwen4_preload_gib); set MAPPED_SCALE_PRELOAD_GIB=0"
+  [[ "$qwen4_engram_placement" == auto ]] || family_args+=(--engram-placement "$qwen4_engram_placement")
+  [[ "$qwen4_engram_warm" != on ]] || family_args+=(--engram-warm)
 fi
 if ((standalone_family)); then
   pool="$(get POOL_TOKENS auto)"
@@ -3541,6 +3554,8 @@ audio_encoder_hash=""
     if [[ "$family" == qwen4_moe ]]; then plan_draft_args+=(--embedding-placement "$embedding"); fi
     [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
     [[ -z "$prefill_packing" ]] || plan_draft_args+=(--prefill-packing "$prefill_packing")
+    [[ "${qwen4_engram_placement:-auto}" == auto ]] || plan_draft_args+=(--engram-placement "$qwen4_engram_placement")
+    [[ "${qwen4_engram_warm:-off}" != on ]] || plan_draft_args+=(--engram-warm)
   fi
   if [[ "$family" == qwen4 ]]; then
     plan_draft_args+=(--gqa-kv-cache "$kv_cache")

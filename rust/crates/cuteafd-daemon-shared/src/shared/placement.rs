@@ -303,6 +303,37 @@ impl SparkAdmission {
         Ok(self)
     }
 
+    /// Header-derived per-rank Spark bytes planned by this admission (resident expert arena,
+    /// driver page-table overhead, transport I/O buffers, and any priced execution workspaces).
+    pub fn planned_rank_bytes(&self) -> Vec<u64> {
+        self.assignments
+            .iter()
+            .enumerate()
+            .map(|(rank, a)| {
+                let driver = if a.resident_bytes > 0 {
+                    cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(a.resident_bytes)
+                } else {
+                    0
+                };
+                let io = a
+                    .io
+                    .mapped_rings
+                    .saturating_add(a.io.host_exchange)
+                    .saturating_add(a.io.row_indices)
+                    .saturating_add(a.io.endpoint_staging);
+                let exec = self
+                    .execution_owners
+                    .as_ref()
+                    .and_then(|owners| owners.get(rank))
+                    .map_or(0, |ws| ws.device_bytes.saturating_add(ws.pinned_bytes));
+                a.resident_bytes
+                    .saturating_add(driver)
+                    .saturating_add(io)
+                    .saturating_add(exec)
+            })
+            .collect()
+    }
+
     /// Attaches a Remote Engram load plan to this Spark admission. When `plan` selected
     /// `SparkNestPush`, every Spark worker receives the single contiguous host-arena push pass
     /// during admission before acknowledging; when `plan` selected `SparkLocalMount`, every Spark

@@ -34,13 +34,18 @@ impl HostMemory {
     }
 }
 
-/// The mapped PLE table's host staging and bounded row cache, at the shapes
-/// `MappedTableDevice::new` allocates.
+/// Default decode lane count for Qwen4 / Qwen4 MoE Spark Remote Engram scratch sizing.
+pub const QWEN4_ENGRAM_DECODE_LANES: usize = 1;
+
+/// The mapped PLE table's host staging, bounded row cache, and optional Spark Remote Engram
+/// registered uncached-read scratch pool, at the exact shapes `MappedTableDevice::new_with_spark`
+/// and `RegisteredScratchPool::new_dyn` allocate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PleHost {
     pub staging: u64,
     pub worker: u64,
     pub row_cache: u64,
+    pub engram_scratch: u64,
 }
 
 impl PleHost {
@@ -52,21 +57,85 @@ impl PleHost {
 
     pub fn new_with_decode_rows(cfg: &Qwen4Config, unit_rows: u64, waves: u64, row_bytes: u64, decode_rows: usize)
         -> Result<Self, Refusal> {
+        Self::new_for_placement(cfg, unit_rows, waves, row_bytes, decode_rows, QWEN4_ENGRAM_DECODE_LANES, false)
+    }
+
+    /// Exact `(scratch_lanes, scratch_slot_bytes)` for Qwen PLE Spark Remote Engram
+    /// (`1 + decode_lanes` slots × `max(unit_rows, decode_rows) * ple_rows * row_bytes`).
+    pub fn spark_scratch_geometry(
+        cfg: &Qwen4Config,
+        unit_rows: u64,
+        row_bytes: u64,
+        decode_rows: usize,
+        decode_lanes: usize,
+    ) -> Result<(usize, usize), Refusal> {
+        let invalid = |what: &str| Refusal::InvalidFact(format!("Qwen PLE Engram scratch: {what}"));
+        let decode_rows = crate::families::qwen4::decode_capacity(decode_rows);
+        let rows = usize::try_from(unit_rows.max(decode_rows as u64)).map_err(|_| invalid("unit rows"))?;
+        let row_bytes = usize::try_from(row_bytes).map_err(|_| invalid("row bytes"))?;
+        let per_token = cfg.ple_rows();
+        if rows == 0 || row_bytes == 0 || per_token == 0 || decode_lanes == 0 {
+            return Err(invalid("zero geometry"));
+        }
+        let slot_bytes = rows
+            .checked_mul(per_token)
+            .and_then(|n| n.checked_mul(row_bytes))
+            .ok_or(Refusal::Overflow("Qwen PLE Engram scratch slot"))?;
+        let lanes = decode_lanes
+            .checked_add(1)
+            .ok_or(Refusal::Overflow("Qwen PLE Engram scratch lanes"))?;
+        Ok((lanes, slot_bytes))
+    }
+
+    /// Coordinator host owners for either local mapped PLE (`spark_engram == false`) or Spark
+    /// RemoteArena PLE (`spark_engram == true`: 2 MiB THP-rounded `RowCache` plus one registered
+    /// `RegisteredScratchPool` under `"remote-arena/engram-scratch"`).
+    pub fn new_for_placement(
+        cfg: &Qwen4Config,
+        unit_rows: u64,
+        waves: u64,
+        row_bytes: u64,
+        decode_rows: usize,
+        decode_lanes: usize,
+        spark_engram: bool,
+    ) -> Result<Self, Refusal> {
         let invalid = |what: &str| Refusal::InvalidFact(format!("Qwen PLE host: {what}"));
         let decode_rows = crate::families::qwen4::decode_capacity(decode_rows);
         let rows = usize::try_from(unit_rows.max(decode_rows as u64)).map_err(|_| invalid("unit rows"))?;
         let waves = usize::try_from(waves.max(1)).map_err(|_| invalid("waves"))?;
-        let row_bytes = usize::try_from(row_bytes).map_err(|_| invalid("row bytes"))?;
+        let row_bytes_usize = usize::try_from(row_bytes).map_err(|_| invalid("row bytes"))?;
         let per_token = cfg.ple_rows();
         let prefill = rows.checked_mul(per_token).ok_or(Refusal::Overflow("Qwen PLE prefill rows"))?;
         let decode = decode_rows.checked_mul(per_token).ok_or(Refusal::Overflow("Qwen PLE decode rows"))?;
-        let staging = cuteafd_loader_io::formats::mapped_table::MappedStaging::new(prefill, waves, decode, row_bytes)
+        let staging = cuteafd_loader_io::formats::mapped_table::MappedStaging::new(prefill, waves, decode, row_bytes_usize)
             .map_err(|error| invalid(&error.to_string()))?;
         let shares = cuteafd_loader_io::formats::mapped_table::token_table::TokenTable::shares(rows, waves,
             decode_rows, per_token);
-        let row_cache = cuteafd_loader_io::formats::mapped_table::token_table::TokenTable::cache_bytes(row_bytes, shares);
-        Ok(Self { staging: (staging.total_bytes - staging.workspace_bytes) as u64,
-            worker: staging.workspace_bytes as u64, row_cache: row_cache as u64 })
+        let (row_cache, engram_scratch) = if spark_engram {
+            let cache = cuteafd_loader_io::formats::mapped_table::token_table::TokenTable::cache_bytes_thp(
+                row_bytes_usize,
+                shares,
+            );
+            let (lanes, slot_bytes) = Self::spark_scratch_geometry(cfg, unit_rows, row_bytes, decode_rows, decode_lanes)?;
+            let total_scratch = lanes
+                .checked_mul(slot_bytes)
+                .ok_or(Refusal::Overflow("Qwen PLE Engram scratch total"))?;
+            (cache, total_scratch as u64)
+        } else {
+            (
+                cuteafd_loader_io::formats::mapped_table::token_table::TokenTable::cache_bytes(
+                    row_bytes_usize,
+                    shares,
+                ),
+                0,
+            )
+        };
+        Ok(Self {
+            staging: (staging.total_bytes - staging.workspace_bytes) as u64,
+            worker: staging.workspace_bytes as u64,
+            row_cache: row_cache as u64,
+            engram_scratch,
+        })
     }
 }
 
@@ -245,8 +314,13 @@ impl QwenHost {
                 Lifetime::RESIDENT, Category::Staging, "staging/mapped-table", max));
             out.push(fixed_owner("qwen.host.ple.worker".into(), Location::HOST, ple.worker,
                 Lifetime::RESIDENT, Category::Staging, "staging/mapped-table", max));
-            out.push(fixed_owner("qwen.host.ple.row_cache".into(), Location::HOST, ple.row_cache,
+            let cache_loc = if ple.engram_scratch > 0 { Location::PINNED } else { Location::HOST };
+            out.push(fixed_owner("qwen.host.ple.row_cache".into(), cache_loc, ple.row_cache,
                 Lifetime::RESIDENT, Category::Workspace, "mapped-table/row-cache", max));
+            if ple.engram_scratch > 0 {
+                out.push(fixed_owner("qwen.host.ple.engram_scratch".into(), Location::PINNED, ple.engram_scratch,
+                    Lifetime::RESIDENT, Category::Transport, "remote-arena/engram-scratch", max));
+            }
         }
         for (owner, bounds) in self.uploads.iter().enumerate() {
             for (kind, bound) in ["prefill", "decode"].into_iter().zip(bounds) {
@@ -518,5 +592,24 @@ mod tests {
         let shares = cuteafd_loader_io::formats::mapped_table::token_table::TokenTable::shares(2752, 3, 64, cfg.ple_rows());
         assert_eq!(host.row_cache,
             cuteafd_loader_io::formats::mapped_table::token_table::TokenTable::cache_bytes(160, shares) as u64);
+        assert_eq!(host.engram_scratch, 0);
+
+        let spark = PleHost::new_for_placement(&cfg, 2752, 3, 160, 64, QWEN4_ENGRAM_DECODE_LANES, true).unwrap();
+        assert_eq!(spark.staging, host.staging);
+        assert_eq!(spark.worker, host.worker);
+        assert_eq!(
+            spark.row_cache,
+            cuteafd_loader_io::formats::mapped_table::token_table::TokenTable::cache_bytes_thp(160, shares) as u64
+        );
+        assert!(spark.row_cache >= host.row_cache);
+        let expected_scratch = 2u64 * 2752 * cfg.ple_rows() as u64 * 160;
+        assert_eq!(spark.engram_scratch, expected_scratch);
+        let mut qhost = QwenHost::ample(&cfg, 1, 2752).unwrap();
+        qhost.ple = Some(spark);
+        let comps = qhost.components(1).unwrap();
+        let scratch_comp = comps.iter().find(|c| matches!(&c.kind,
+            ComponentKind::Allocation { template, .. } if template.group == "remote-arena/engram-scratch"))
+            .expect("Spark Engram scratch component");
+        assert_eq!(scratch_comp.bytes.at(1).unwrap(), expected_scratch);
     }
 }

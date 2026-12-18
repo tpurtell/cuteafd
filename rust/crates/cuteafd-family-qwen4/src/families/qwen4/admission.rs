@@ -132,6 +132,7 @@ pub(super) struct ExpertAdmission {
     /// so a restarted or swapped Spark worker between pre-weight probe and weight load fails closed.
     pub spark_sessions: Option<Vec<u64>>,
     pub draft_budget: usize,
+    pub host_headroom: u64,
 }
 impl ExpertAdmission {
     pub fn admitted_layers(&self) -> &[usize] {
@@ -281,8 +282,9 @@ pub(super) fn preallocate(library: &NativeLibrary, args: &EngineArgs,
         ledger = %serde_json::to_string(&cuteafd_loader_plan::plan::SolvedPhaseLedger::from(&solved))?,
         "Qwen shared solver admission before allocation");
     let pool = usize::try_from(placement.pool_tokens)?;
+    let host_headroom = super::engram::host_headroom_from_solved(&solved);
     Ok((chosen_args, pool, chosen.host,
-        ExpertAdmission { placement, candidate: chosen.selected, moe_layers: None, moe_experts: None, exl3_spark: None, spark_sessions: None, draft_budget: chosen.draft_budget }))
+        ExpertAdmission { placement, candidate: chosen.selected, moe_layers: None, moe_experts: None, exl3_spark: None, spark_sessions: None, draft_budget: chosen.draft_budget, host_headroom }))
 }
 
 /// MTP owns a whole draft on the entry GPU even when the target is split.

@@ -2,6 +2,7 @@
 //! hashing for the generic engine.
 pub mod config;
 pub mod ngram;
+pub mod ple_engram;
 pub mod core;
 pub mod core_admission;
 pub mod moe_fp8;

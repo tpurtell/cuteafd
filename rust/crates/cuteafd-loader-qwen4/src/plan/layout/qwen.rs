@@ -15,7 +15,14 @@ use crate::serving_capacity::qwen_graphs::QwenAdmissionInputs;
 /// Qwen plan adapter: a dual 0-Spark layout runs whole-layer TP2 owners
 /// (`dual_layout`); every other layout serves on rtx0 (`single_layout`).
 pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
-    input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions) -> MemoryLayout {
+    input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions,
+    requested: ExpertPlacement) -> MemoryLayout {
+    let available_spark_ranks = requested.spark_ranks().max(report.spark_ranks);
+    if let Err(error) = super::engram::validate_engram_request(options, available_spark_ranks) {
+        let what = format!("{error:#}");
+        report.refuse_placement(what.clone(), "Use ENGRAM_PLACEMENT=auto or local, disable ENGRAM_WARM, or supply Spark ranks.");
+        return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![what] };
+    }
     let stages = cuteafd_loader_plan::plan::qwen_mtp_layers(&input.checkpoint().config);
     if options.native_mtp_layers > 0 && stages > 1 {
         report.refuse_placement(format!("Qwen native MTP executor requires one checkpoint layer; config declares {stages}"),
@@ -47,19 +54,19 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let explicit_waves = requested_prefill_waves(options);
 
     if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
-        return layout_for_experts(report, model, input, options, remote_world, all_onboarded, routed);
+        return layout_for_experts(report, model, input, options, remote_world, all_onboarded, routed, available_spark_ranks);
     }
 
     let original_report = report.clone();
     let original_options = options.clone();
-    let remote_memory = layout_for_experts(report, model, input, options, remote_world, false, routed);
+    let remote_memory = layout_for_experts(report, model, input, options, remote_world, false, routed, available_spark_ranks);
     let remote_fits = layout_pass_fits(report, &remote_memory);
     if !remote_fits && (has_invalid_spark_policy(&original_options, remote_world) || configured_spark_rings().is_err()) {
         return remote_memory;
     }
     let mut local_report = original_report;
     let mut local_options = original_options;
-    let local_memory = layout_for_experts(&mut local_report, model, input, &mut local_options, 0, false, routed);
+    let local_memory = layout_for_experts(&mut local_report, model, input, &mut local_options, 0, false, routed, available_spark_ranks);
     let local_fits = layout_pass_fits(&local_report, &local_memory);
     if (!remote_fits && local_fits)
         || (remote_fits && local_fits && prefer_local_over_remote(&local_report, report, false))
@@ -74,9 +81,10 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     remote_memory
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
     input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions, expert_world: usize,
-    all_onboarded: bool, routed: usize) -> MemoryLayout {
+    all_onboarded: bool, routed: usize, available_spark_ranks: usize) -> MemoryLayout {
     let local = expert_world == 0;
     if expert_world > 0 {
         // EngineArgs::resolved_decode_rows_for binds the covering program,
@@ -100,9 +108,9 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     report.prefill_span_rows = Some(prefill.span_rows);
     if options.rtx_bytes.len() == 2 && options.head_split {
         return dual_layout(report, model, input, options, shape.prefill_rows, shape.concurrency,
-            shape.context_tokens, shape.native_layers > 0, shape.manifest.as_deref(), expert_world);
+            shape.context_tokens, shape.native_layers > 0, shape.manifest.as_deref(), expert_world, available_spark_ranks);
     }
-    single_layout(report, model, input, options, shape, expert_world)
+    single_layout(report, model, input, options, shape, expert_world, available_spark_ranks)
 }
 
 /// Exact resident weights on rtx0 (`checkpoint_resident_bytes`).
@@ -126,7 +134,7 @@ fn resident(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, mtp: bool,
 
 fn single_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
     input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions, mut shape: Shape,
-    expert_world: usize) -> MemoryLayout {
+    expert_world: usize, available_spark_ranks: usize) -> MemoryLayout {
     let checkpoint = input.checkpoint();
     let gpus = options.rtx_bytes.len().clamp(1, 2);
     let mut devices: Vec<DeviceLayout> = options.rtx_bytes.iter().take(gpus).enumerate()
@@ -215,13 +223,24 @@ fn single_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan:
     };
     // Host owners are stated before the device solve, so a refusal still
     // reports its host demand, as the shared host pass did.
-    let host = Qwen4Config::from_hf(&checkpoint.config).map_err(anyhow::Error::from).and_then(|cfg| {
-        let span = if options.prefill_waves > 1 {
-            cuteafd_loader_placement::serving_capacity::PrefillShape { unit_rows: if options.prefill_rows > 0 { options.prefill_rows } else { 4096 },
-                waves: options.prefill_waves }.validate()?.slot_rows()
-        } else { shape.prefill_rows };
-        host_owners(report, options, input, &cfg, 1, span, mtp, expert_world)
+    let cfg = Qwen4Config::from_hf(&checkpoint.config).map_err(anyhow::Error::from);
+    let span = cfg.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(|_| {
+        if options.prefill_waves > 1 {
+            Ok(cuteafd_loader_placement::serving_capacity::PrefillShape {
+                unit_rows: if options.prefill_rows > 0 { options.prefill_rows } else { 4096 },
+                waves: options.prefill_waves,
+            }.validate()?.slot_rows())
+        } else {
+            Ok(shape.prefill_rows)
+        }
     });
+    let host = cfg.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(|cfg| {
+        let span = span.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        host_owners(report, options, input, cfg, 1, *span, mtp, expert_world, false)
+    });
+    let base_report_before_solve = report.clone();
+    let base_dev0_before_solve = devices[0].clone();
+    let base_sparks_before_solve = sparks.clone();
     let mut pool_tokens = 0;
     match host.as_ref().map_err(|error| anyhow::anyhow!("Qwen host owners: {error:#}")).and_then(|host|
         placement(input, report, options, &mut devices[0], shape.manifest.as_deref(),
@@ -256,6 +275,72 @@ fn single_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan:
         let media_ranks: std::collections::BTreeSet<usize> = report.encoder.as_ref()
             .map_or_else(Vec::new, cuteafd_loader_plan::plan::encoder::EncoderPlacement::spark_ranks).into_iter().collect();
         sparks.retain(|device| media_ranks.contains(&(device.index as usize)));
+    }
+    if report.fits && report.placement_supported && report.solver_placement.is_some() {
+        if let (Ok(cfg), Ok(span)) = (&cfg, &span) {
+            let engram_ranks = if expert_world > 0 { expert_world } else { available_spark_ranks };
+            let expert_ranks_active = expert_world > 0 && !working.spark_layers.is_empty();
+            let spark_leftovers = super::engram::qwen_spark_leftover_bytes(options, &sparks, engram_ranks);
+            match super::engram::evaluate_qwen_engram_plan(
+                "qwen4", checkpoint, cfg, options, gpus, engram_ranks, expert_ranks_active, spark_leftovers,
+            ) {
+                Ok(mut plan) => {
+                    if plan.is_spark() {
+                        let mut retry_report = base_report_before_solve;
+                        let mut retry_dev0 = base_dev0_before_solve;
+                        let mut retry_sparks = base_sparks_before_solve;
+                        let mut retry_notes = Vec::new();
+                        let retry_result = host_owners(&mut retry_report, options, input, cfg, 1, *span, mtp, expert_world, true)
+                            .and_then(|host_spark| placement(
+                                input, &mut retry_report, options, &mut retry_dev0, shape.manifest.as_deref(),
+                                PlanShape { prefill_rows: shape.prefill_rows, concurrency: shape.concurrency, context_tokens: shape.context_tokens, mtp },
+                                host_spark, encoders.clone(), &mut retry_sparks, &mut retry_notes, expert_world,
+                            ));
+                        match retry_result {
+                            Ok(tokens2) => {
+                                *report = retry_report;
+                                devices[0] = retry_dev0;
+                                sparks = retry_sparks;
+                                pool_tokens = tokens2;
+                                notes.extend(retry_notes);
+                                if let Some(placement) = &report.solver_placement {
+                                    working.rtx_layers = placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
+                                        (assignment.experts != cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(layer)).collect();
+                                    working.spark_layers = placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
+                                        (assignment.experts == cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(layer)).collect();
+                                    report.onboard_layers = Some(placement.onboard_layers);
+                                }
+                                charge_spark_devices(report, model, input, options, charges, &working, endpoints, &mut sparks,
+                                    &mut notes, |device| format!("{} I/O admission", device.name()));
+                                if local {
+                                    let media_ranks: std::collections::BTreeSet<usize> = report.encoder.as_ref()
+                                        .map_or_else(Vec::new, cuteafd_loader_plan::plan::encoder::EncoderPlacement::spark_ranks).into_iter().collect();
+                                    sparks.retain(|device| media_ranks.contains(&(device.index as usize)));
+                                }
+                                super::engram::attach_spark_engram_items(&mut sparks, options, &plan);
+                            }
+                            Err(error) => {
+                                if options.engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Auto {
+                                    plan.demote_auto_to_local(format!(
+                                        "coordinator host RAM cannot fit Spark Remote Engram THP row cache and scratch ({error:#}); staying local"
+                                    ));
+                                } else {
+                                    let what = format!("ENGRAM_PLACEMENT=spark coordinator host admission refused: {error:#}");
+                                    report.refuse_placement(what.clone(), "Free coordinator host RAM or use ENGRAM_PLACEMENT=local.");
+                                    notes.push(what);
+                                }
+                            }
+                        }
+                    }
+                    super::engram::publish_qwen_engram_report(report, &mut notes, &plan);
+                }
+                Err(error) => {
+                    let what = format!("{error:#}");
+                    report.refuse_placement(what.clone(), "Use ENGRAM_PLACEMENT=auto or local, or provide Sparks with sufficient memory headroom.");
+                    notes.push(what);
+                }
+            }
+        }
     }
     devices.extend(sparks);
     MemoryLayout { devices, pool_tokens, waste, notes }
@@ -365,8 +450,9 @@ fn host_sample(options: &LayoutOptions) -> Result<(u64, u64)> {
 /// owners that each hold a prefill and a decode upload arena.
 #[allow(clippy::too_many_arguments)]
 fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd_loader_plan::plan::PlanInput,
-    cfg: &Qwen4Config, owners: usize, span_rows: u64, mtp: bool, expert_world: usize) -> Result<qwen4::QwenHost> {
-    use crate::{placement::families::qwen4::host::HostMemory, placement::families::qwen4::host::PleHost, placement::families::qwen4::host::QwenHost, placement::families::qwen4::host::UploadInputs, placement::families::qwen4::host::mtp_pinned_logits_bytes, placement::families::qwen4::host::pinned_logits_bytes_rows, placement::families::qwen4::host::scoring_logits_bytes_rows};
+    cfg: &Qwen4Config, owners: usize, span_rows: u64, mtp: bool, expert_world: usize,
+    spark_engram: bool) -> Result<qwen4::QwenHost> {
+    use crate::{placement::families::qwen4::host::HostMemory, placement::families::qwen4::host::PleHost, placement::families::qwen4::host::QwenHost, placement::families::qwen4::host::UploadInputs, placement::families::qwen4::host::QWEN4_ENGRAM_DECODE_LANES, placement::families::qwen4::host::mtp_pinned_logits_bytes, placement::families::qwen4::host::pinned_logits_bytes_rows, placement::families::qwen4::host::scoring_logits_bytes_rows};
     let decode_rows = options.decode_rows as usize;
     let checkpoint = input.checkpoint();
     let (total, available) = host_sample(options)?;
@@ -380,7 +466,15 @@ fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
         let tensor = checkpoint.tensors.iter().find(|t| t.meta.name.contains("ngram_embedding.shard_"))
             .context("Qwen mapped PLE layer without table headers")?;
         anyhow::ensure!(tensor.meta.shape.len() == 2 && tensor.meta.shape[0] > 0, "Qwen PLE table is not a nonempty matrix");
-        Some(PleHost::new_with_decode_rows(cfg, unit_rows, waves, tensor.meta.byte_length / tensor.meta.shape[0] as u64, decode_rows)?)
+        Some(PleHost::new_for_placement(
+            cfg,
+            unit_rows,
+            waves,
+            tensor.meta.byte_length / tensor.meta.shape[0] as u64,
+            decode_rows,
+            QWEN4_ENGRAM_DECODE_LANES,
+            spark_engram,
+        )?)
     } else { None };
     let uploads = UploadInputs { prefill_rows: usize::try_from(unit_rows)?, waves: usize::try_from(waves)?,
         spark: ranks > 0, mtp: mtp && cfg.mtp_layers > 0 && options.native_mtp_layers > 0, ple_ids: !mapped,
@@ -572,7 +666,7 @@ pub fn publish_host(report: &mut PlanReport, options: &LayoutOptions, host: &qwe
 fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::FamilyModel,
     input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions, rows: u64, concurrency: u64,
     context: u64, mtp: bool, manifest: Option<&serde_json::Value>,
-    expert_world: usize) -> MemoryLayout {
+    expert_world: usize, available_spark_ranks: usize) -> MemoryLayout {
     let pkg = if report.experts.as_ref().is_some_and(|e| e.package.contains("exl3")) { "exl3" } else { "fp8" };
     let mut devices = options.rtx_bytes.iter().enumerate().map(|(rank, &capacity)| {
         let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", capacity);
@@ -611,14 +705,17 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
             qwen4::QwenEncoders::default()
         }
     };
-    let host = match host_owners(report, options, input, &cfg, 2, rows, mtp, expert_world) {
+    let host = match host_owners(report, options, input, &cfg, 2, rows, mtp, expert_world, false) {
         Ok(host) => host,
         Err(error) => { report.refuse_placement(format!("Qwen host owners: {error:#}"),
             "Supply complete PLE headers and a valid host prefix geometry.");
             return MemoryLayout { devices, pool_tokens: 0, waste: Vec::new(), notes } }
     };
+    let base_report_before_solve = report.clone();
+    let base_devices_before_solve = devices.clone();
+    let base_sparks_before_solve = sparks.clone();
     let (refused, encoders_refused) = (host.clone(), encoders.clone());
-    let pool_tokens = match apply(input, options, &mut devices, rows, concurrency, context, mtp, manifest, host, expert_world, encoders) {
+    let mut pool_tokens = match apply(input, options, &mut devices, rows, concurrency, context, mtp, manifest, host, expert_world, encoders.clone()) {
         Ok((placement, solved, host, encoders)) => {
             if let Err(error) = publish_host(report, options, &host, &solved) {
                 report.refuse_placement(format!("Qwen host ledger: {error:#}"), "Report the host owner geometry.");
@@ -636,6 +733,7 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
         }
     };
     refused_encoder(report, &encoders_refused);
+    let mut expert_ranks_active = false;
     let media_ranks: std::collections::BTreeSet<usize> = report.encoder.as_ref()
         .map_or_else(Vec::new, cuteafd_loader_plan::plan::encoder::EncoderPlacement::spark_ranks).into_iter().collect();
     if let Some(placement) = &report.solver_placement {
@@ -645,6 +743,7 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
             (assignment.experts == cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
         report.onboard_layers = Some(placement.onboard_layers);
         if !spark_layers.is_empty() {
+            expert_ranks_active = expert_world > 0;
             let working = cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers, spark_layers,
                 spark_ranks: expert_world, prefill_lanes: 1 };
             let charges = SparkCharges { wave_bytes: qwen4::SPARK_WORKSPACE_BYTES, basis: Basis::Formula };
@@ -653,6 +752,79 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
             charge_spark_devices(report, _model, input, options, charges, &working,
                 spark_endpoints("qwen4", 1), &mut sparks, &mut notes, |device| format!("{} I/O admission", device.name()));
         } else { sparks.retain(|device| media_ranks.contains(&(device.index as usize))); }
+    }
+    if report.fits && report.placement_supported && report.solver_placement.is_some() {
+        let engram_ranks = if expert_world > 0 { expert_world } else { available_spark_ranks };
+        let spark_leftovers = super::engram::qwen_spark_leftover_bytes(options, &sparks, engram_ranks);
+        match super::engram::evaluate_qwen_engram_plan(
+            "qwen4", input.checkpoint(), &cfg, options, 2, engram_ranks, expert_ranks_active, spark_leftovers,
+        ) {
+            Ok(mut plan) => {
+                if plan.is_spark() {
+                    let mut retry_report = base_report_before_solve;
+                    let mut retry_devices = base_devices_before_solve;
+                    let mut retry_sparks = base_sparks_before_solve;
+                    let mut retry_notes = Vec::new();
+                    let retry_result = host_owners(&mut retry_report, options, input, &cfg, 2, rows, mtp, expert_world, true)
+                        .and_then(|host_spark| apply(
+                            input, options, &mut retry_devices, rows, concurrency, context, mtp, manifest,
+                            host_spark, expert_world, encoders,
+                        ));
+                    match retry_result {
+                        Ok((placement2, solved2, host2, encoders2)) => {
+                            if let Err(error) = publish_host(&mut retry_report, options, &host2, &solved2) {
+                                retry_report.refuse_placement(format!("Qwen host ledger: {error:#}"), "Report the host owner geometry.");
+                            }
+                            if let Err(error) = adopt_encoder(&mut retry_report, &encoders2, &solved2, &mut retry_sparks, &mut retry_notes) {
+                                retry_report.refuse_placement(format!("Qwen Spark encoder ledger: {error:#}"), "Report the solved encoder owners.");
+                            }
+                            retry_report.solver_placement = Some(placement2.clone());
+                            let rtx_layers = placement2.layers.iter().enumerate().filter_map(|(layer, assignment)|
+                                (assignment.experts != cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
+                            let spark_layers = placement2.layers.iter().enumerate().filter_map(|(layer, assignment)|
+                                (assignment.experts == cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
+                            retry_report.onboard_layers = Some(placement2.onboard_layers);
+                            if !spark_layers.is_empty() {
+                                let working = cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers, spark_layers,
+                                    spark_ranks: expert_world, prefill_lanes: 1 };
+                                let charges = SparkCharges { wave_bytes: qwen4::SPARK_WORKSPACE_BYTES, basis: Basis::Formula };
+                                retry_sparks = spark_devices(&mut retry_report, _model, input, options, charges, &working,
+                                    spark_endpoints("qwen4", 1), &mut Vec::new(), &mut retry_notes);
+                                charge_spark_devices(&mut retry_report, _model, input, options, charges, &working,
+                                    spark_endpoints("qwen4", 1), &mut retry_sparks, &mut retry_notes, |device| format!("{} I/O admission", device.name()));
+                            } else {
+                                let media: std::collections::BTreeSet<usize> = retry_report.encoder.as_ref()
+                                    .map_or_else(Vec::new, cuteafd_loader_plan::plan::encoder::EncoderPlacement::spark_ranks).into_iter().collect();
+                                retry_sparks.retain(|device| media.contains(&(device.index as usize)));
+                            }
+                            super::engram::attach_spark_engram_items(&mut retry_sparks, options, &plan);
+                            *report = retry_report;
+                            devices = retry_devices;
+                            sparks = retry_sparks;
+                            pool_tokens = placement2.pool_tokens;
+                            notes.extend(retry_notes);
+                        }
+                        Err(error) => {
+                            if options.engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Auto {
+                                plan.demote_auto_to_local(format!(
+                                    "coordinator host RAM cannot fit Spark Remote Engram THP row cache and scratch ({error:#}); staying local"
+                                ));
+                            } else {
+                                let what = format!("ENGRAM_PLACEMENT=spark coordinator host admission refused: {error:#}");
+                                report.refuse_placement(what.clone(), "Free coordinator host RAM or use ENGRAM_PLACEMENT=local.");
+                                notes.push(what);
+                            }
+                        }
+                    }
+                }
+                super::engram::publish_qwen_engram_report(report, &mut notes, &plan);
+            }
+            Err(error) => {
+                let what = format!("{error:#}");
+                report.refuse_placement(what.clone(), "Use ENGRAM_PLACEMENT=auto or local, or provide Sparks with sufficient memory headroom.");
+                notes.push(what);
+            }
+        }
     }
     devices.extend(sparks);
     MemoryLayout { devices, pool_tokens, waste: Vec::new(), notes }

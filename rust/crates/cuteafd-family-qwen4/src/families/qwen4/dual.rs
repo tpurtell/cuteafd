@@ -146,7 +146,17 @@ impl Opened {
             |cand| &cand.solved,
         )?;
         let args = &admitted_args;
-        let DualCandidate { rows, sparks, experts, host, placement, solved, draft_budget } = chosen;
+        let DualCandidate { rows, sparks, experts, mut host, placement, solved, draft_budget } = chosen;
+        let host_headroom = super::engram::host_headroom_from_solved(&solved);
+        let mut engram_plan = self.resolve_flash_next_engram_plan(
+            args,
+            &placement,
+            layers,
+            2,
+            decode_rows,
+            &mut host,
+            host_headroom,
+        )?;
         tracing::info!(ledger = %serde_json::to_string(&cuteafd_loader_plan::plan::SolvedPhaseLedger::from(&solved))?,
             "Qwen dual admitted phase ledger");
         cuteafd_loader_placement::placement::reserve::log_plan(&solved, "qwen4");
@@ -215,17 +225,30 @@ impl Opened {
                 fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head });
         ensure!(projections == expected.projections && head == expected.head,
             "Qwen dual selectable weight residency disagrees with admission");
-        let ple = match self.cfg.ple_layers.first().copied().filter(|&layer| layer < layers) {
-            Some(layer) => Some(devices[owners[layer]].run(|| ple::PleTable::load(&self.library, &self.checkpoint,
-                &self.cfg, layer, args.prefill_wave_rows(), args.resolved_prefill()?.waves as usize,
-                decode_rows, None))?), None => None,
-        };
         weights::arena::probe(&self.library, &[devices[0].id, devices[1].id], &model, &embedding)?;
         let admitted = admission::ExpertAdmission { placement: placement.clone(),
             candidate: Some(experts.selected(&solved.decisions.onboard_layers[0])?.clone()),
-            moe_layers: None, moe_experts: None, exl3_spark: None, spark_sessions: None, draft_budget };
-        let hybrid = self.load_hybrid(args, &devices, &streams.each_ref().map(|stream| stream.raw),
-            &[&programs[0], &programs[1]], &admitted)?;
+            moe_layers: None, moe_experts: None, exl3_spark: None, spark_sessions: None, draft_budget, host_headroom };
+        let mut engram_outcome = crate::shared::remote_arena_session::SparkEngramAttachOutcome::Inactive;
+        let hybrid = self.load_hybrid_with_engram(args, &devices, &streams.each_ref().map(|stream| stream.raw),
+            &[&programs[0], &programs[1]], &admitted, Some(&mut engram_plan), &mut engram_outcome)?;
+        let engram_row_bytes = engram_plan.row_bytes as u64;
+        let spark_session = super::engram::resolve_live_engram_outcome(
+            &mut engram_plan,
+            &mut host,
+            &self.cfg,
+            args.prefill_wave_rows() as u64,
+            args.resolved_prefill()?.waves,
+            engram_row_bytes,
+            decode_rows,
+            engram_outcome,
+        )?;
+        let ple_warm = args.engram_warm && spark_session.is_none();
+        let ple = match self.cfg.ple_layers.first().copied().filter(|&layer| layer < layers) {
+            Some(layer) => Some(devices[owners[layer]].run(|| ple::PleTable::load_with_options(&self.library, &self.checkpoint,
+                &self.cfg, layer, args.prefill_wave_rows(), args.resolved_prefill()?.waves as usize,
+                decode_rows, None, spark_session, ple_warm))?), None => None,
+        };
         let pool = usize::try_from(placement.pool_tokens)?;
         let context = crate::shared::context::pool_context("qwen4", context, pool)?;
         let engine_ranks = [(devices[0], &programs[0], std::rc::Rc::clone(&streams[0])), (devices[1], &programs[1], std::rc::Rc::clone(&streams[1]))];

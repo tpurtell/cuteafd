@@ -359,9 +359,9 @@ impl FamilyModel for QwenModel {
     }
 
     fn placement(&self, input: &cuteafd_loader_plan::plan::PlanInput, report: &mut cuteafd_loader_plan::plan::PlanReport,
-        options: &mut cuteafd_loader_plan::plan::layout::LayoutOptions, _requested: cuteafd_loader_plan::plan::ExpertPlacement)
+        options: &mut cuteafd_loader_plan::plan::layout::LayoutOptions, requested: cuteafd_loader_plan::plan::ExpertPlacement)
         -> Option<anyhow::Result<cuteafd_core::memory_layout::MemoryLayout>> {
-        Some(Ok(crate::plan::layout::qwen::layout(report, self, input, options)))
+        Some(Ok(crate::plan::layout::qwen::layout(report, self, input, options, requested)))
     }
 
     fn cache_geometry(&self, options: cuteafd_loader_placement::serving_capacity::CacheOptions)

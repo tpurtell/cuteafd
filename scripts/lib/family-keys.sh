@@ -507,6 +507,8 @@ SPECULATOR_DEPTH
 MEDIA_CACHE_BYTES
 L2_PREFETCH
 FP8_SCALES
+ENGRAM_PLACEMENT
+ENGRAM_WARM
 EOF
       ;;
     qwen4_moe)
@@ -527,6 +529,8 @@ PREFIX_CACHE_MARK_MIB
 MEDIA_CACHE_BYTES
 L2_PREFETCH
 FP8_SCALES
+ENGRAM_PLACEMENT
+ENGRAM_WARM
 EOF
       ;;
   esac
@@ -614,7 +618,7 @@ release_validate_deployment() {
 # Generic serve families whose Rust CLI accepts `--engram-peers` and wires
 # coordinator Remote Engram admission (PR 2: qwen4/qwen4_moe; PR 3: hy4_flash).
 # DeepSeek V4.1 uses its own launch path and never emits `--engram-peers`.
-ENGRAM_PEERS_SUPPORTED_FAMILIES=()
+ENGRAM_PEERS_SUPPORTED_FAMILIES=(qwen4 qwen4_moe)
 family_supports_engram_peers() {
   local family
   for family in ${ENGRAM_PEERS_SUPPORTED_FAMILIES[@]+"${ENGRAM_PEERS_SUPPORTED_FAMILIES[@]}"}; do

@@ -249,8 +249,19 @@ impl Opened {
     pub(super) fn load_hybrid<'a>(&'a self, args: &EngineArgs, devices: &[Device<'a>],
         streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission)
         -> Result<engine::HybridExperts<'a>> {
+        let mut engram_outcome = crate::shared::remote_arena_session::SparkEngramAttachOutcome::Inactive;
+        self.load_hybrid_with_engram(args, devices, streams, programs, admitted, None, &mut engram_outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_hybrid_with_engram<'a>(&'a self, args: &EngineArgs, devices: &[Device<'a>],
+        streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission,
+        mut engram_plan: Option<&mut super::engram::RuntimeEngramPlan>,
+        engram_outcome: &mut crate::shared::remote_arena_session::SparkEngramAttachOutcome)
+        -> Result<engine::HybridExperts<'a>> {
+        *engram_outcome = crate::shared::remote_arena_session::SparkEngramAttachOutcome::Inactive;
         if let Some(sources) = &self.moe {
-            return self.load_moe(sources, args, devices, streams, programs, admitted);
+            return self.load_moe(sources, args, devices, streams, programs, admitted, engram_plan, engram_outcome);
         }
         let catalog = self.experts.as_ref().context("Qwen routed expert catalog missing")?;
         let candidate = admitted.candidate.as_ref().context("Qwen expert prefix was not admitted")?;
@@ -425,44 +436,81 @@ impl Opened {
         } else { None };
         let remote = admitted.placement.layers.iter().enumerate().filter_map(|(layer, assignment)|
             (assignment.experts == cuteafd_loader_placement::placement::ExpertHome::Spark).then_some(layer)).collect::<Vec<_>>();
+        let engram_active = engram_plan.as_ref().is_some_and(|p| p.is_spark());
         let mut transport = Vec::new();
-        if !remote.is_empty() {
-            let peers = parse_peers(args)?;
-            let working = cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote,
+        if !remote.is_empty() || engram_active {
+            let peers = if !remote.is_empty() {
+                parse_peers(args)?
+            } else {
+                engram_plan.as_ref().context("active Qwen Engram plan missing")?.engram_peers.clone()
+            };
+            let working = cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote.clone(),
                 spark_ranks: peers.len(), prefill_lanes: 1 };
             let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
-            let admission = if moe {
+            let view_source = if remote.is_empty() { args.snapshot.as_path() } else { source };
+            let mut admission = if moe {
                 // Qwen4 MoE MC EXL3 Spark ranks (#614, #691): the routed suffix of the selected view's
                 // catalog on the exl3-qwen4moe Spark package (even worlds), BF16 rows in, owners at
                 // the coordinator's one bound capacity, reconciled 1-to-1 against solver-priced Spark
                 // arenas/transport/execution owners and bound to the probed worker sessions.
-                let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(source, args.core_view)?;
+                let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(view_source, args.core_view)?;
                 let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
-                let spark = admitted.exl3_spark.as_ref()
-                    .context("Qwen4 MoE MC EXL3 Spark admission requires solver-priced Spark owners")?;
                 let admission = crate::shared::placement::SparkAdmission::plan_view(&view, geometry, Some(catalog),
                     &working, peers.len(), super::admission::moe_exl3_spark_model(backend, rows, prefill.waves,
                         decode_rows)?, None)?;
-                let admission = bind_qwen4_moe_exl3_spark_admission(admission, catalog, spark, &working.spark_layers)?;
-                match &admitted.spark_sessions {
+                let admission = if !remote.is_empty() {
+                    let spark = admitted.exl3_spark.as_ref()
+                        .context("Qwen4 MoE MC EXL3 Spark admission requires solver-priced Spark owners")?;
+                    bind_qwen4_moe_exl3_spark_admission(admission, catalog, spark, &working.spark_layers)?
+                } else {
+                    admission
+                };
+                let sessions = if !remote.is_empty() {
+                    admitted.spark_sessions.as_deref()
+                } else {
+                    engram_plan.as_ref().and_then(|p| p.engram_sessions.as_deref())
+                };
+                match sessions {
                     Some(sessions) => {
                         ensure!(sessions.len() == peers.len(), "Qwen4 MoE probed Spark session count ({}) differs \
                             from peer count ({})", sessions.len(), peers.len());
-                        admission.with_expected_worker_sessions(sessions.clone())?
+                        admission.with_expected_worker_sessions(sessions.to_vec())?
                     }
                     None => admission,
                 }
             } else {
-                let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(source,
+                let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(view_source,
                     cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
-                crate::shared::placement::SparkAdmission::plan_view(&view, cuteafd_core::ExpertGeometry::QWEN4,
+                let admission = crate::shared::placement::SparkAdmission::plan_view(&view, cuteafd_core::ExpertGeometry::QWEN4,
                     Some(catalog), &working, peers.len(), super::admission::spark_model(backend,
                         args.prefill_wave_rows(), args.resolved_prefill()?.waves,
-                        decode_rows, self.spark_bf16())?, None)?
+                        decode_rows, self.spark_bf16())?, None)?;
+                if let Some(sessions) = engram_plan.as_ref().and_then(|p| p.engram_sessions.as_deref()) {
+                    ensure!(sessions.len() == peers.len(), "Qwen4 probed Spark session count ({}) differs \
+                        from peer count ({})", sessions.len(), peers.len());
+                    admission.with_expected_worker_sessions(sessions.to_vec())?
+                } else {
+                    admission
+                }
             };
-            admission.select(&peers)?;
-            let link = devices[0].run(|| self.spark_link(args, &peers))?;
-            transport.push(RefCell::new(link));
+            if let Some(coord_plan) = engram_plan.as_mut().filter(|p| p.is_spark()).and_then(|p| p.coordinator_plan.take()) {
+                admission = admission.with_remote_engram(coord_plan)?;
+            }
+            let pending = admission.start(&peers)?;
+            if engram_active {
+                *engram_outcome = super::engram::complete_spark_engram_admission(
+                    std::sync::Arc::clone(&self.library),
+                    &peers,
+                    pending,
+                );
+            } else {
+                let completed = pending.wait_with_engram_admission()?;
+                super::engram::ensure_inactive_spark_engram_admission(&peers, completed)?;
+            }
+            if !remote.is_empty() {
+                let link = devices[0].run(|| self.spark_link(args, &peers))?;
+                transport.push(RefCell::new(link));
+            }
         }
         Ok(engine::HybridExperts { local, local_layers: layers, transport, mtp, terminal: None })
     }
@@ -472,8 +520,11 @@ impl Opened {
     /// delivered by the shared coordinator push (mounted outside a SparkNest namespace),
     /// bound to the linked role table by static rank geometry, and verified against the
     /// typed solved budgets before any mount or push.
+    #[allow(clippy::too_many_arguments)]
     fn load_moe<'a>(&'a self, sources: &std::sync::Arc<ExpertSources>, args: &EngineArgs, devices: &[Device<'a>],
-        streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission)
+        streams: &[*mut std::ffi::c_void], programs: &[&'a Programs<'a>], admitted: &ExpertAdmission,
+        mut engram_plan: Option<&mut super::engram::RuntimeEngramPlan>,
+        engram_outcome: &mut crate::shared::remote_arena_session::SparkEngramAttachOutcome)
         -> Result<engine::HybridExperts<'a>> {
         let layers = match (&admitted.moe_layers, &admitted.candidate) {
             (Some(layers), _) => layers.clone(),
@@ -591,32 +642,63 @@ impl Opened {
             (MoeOwnerMode::None, None) => None,
             _ => anyhow::bail!("Qwen4 MoE MTP owner differs from Whole rank-0 coordinator plan"),
         };
+        let engram_active = engram_plan.as_ref().is_some_and(|p| p.is_spark());
         let mut transport = Vec::new();
-        if !remote.is_empty() {
-            let peers = parse_peers(args)?;
-            let sessions = admitted
-                .spark_sessions
-                .as_ref()
-                .context("Qwen4 MoE remote Spark admission requires probed worker session IDs")?;
-            ensure!(
-                sessions.len() == peers.len(),
-                "Qwen4 MoE probed Spark session count ({}) differs from peer count ({})",
-                sessions.len(),
-                peers.len()
-            );
-            let working = cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote,
+        if !remote.is_empty() || engram_active {
+            let peers = if !remote.is_empty() {
+                parse_peers(args)?
+            } else {
+                engram_plan.as_ref().context("active Qwen4 MoE Engram plan missing")?.engram_peers.clone()
+            };
+            let sessions = if !remote.is_empty() {
+                Some(
+                    admitted
+                        .spark_sessions
+                        .as_deref()
+                        .context("Qwen4 MoE remote Spark admission requires probed worker session IDs")?,
+                )
+            } else {
+                engram_plan.as_ref().and_then(|p| p.engram_sessions.as_deref())
+            };
+            if let Some(sessions) = sessions {
+                ensure!(
+                    sessions.len() == peers.len(),
+                    "Qwen4 MoE probed Spark session count ({}) differs from peer count ({})",
+                    sessions.len(),
+                    peers.len()
+                );
+            }
+            let working = cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers: layers.clone(), spark_layers: remote.clone(),
                 spark_ranks: peers.len(), prefill_lanes: 1 };
-            let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(source,
+            let view_source = if remote.is_empty() { args.snapshot.as_path() } else { source };
+            let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(view_source,
                 cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
             // Each rank loads its own unit-major arena (pushed on SparkNest, else mounted);
             // admission binds the probed worker session_ids and reconciles every rank's
             // reported arena bytes and sealed unit-map slices before any link connects.
-            crate::shared::placement::SparkAdmission::plan_qwen4moe(&view, &self.cfg, &working, peers.len(),
+            let mut admission = crate::shared::placement::SparkAdmission::plan_qwen4moe(&view, &self.cfg, &working, peers.len(),
                 super::admission::moe_spark_model(rows, prefill.waves,
-                    decode_rows)?)?
-                .with_expected_worker_sessions(sessions.clone())?
-                .select(&peers)?;
-            transport.push(RefCell::new(devices[0].run(|| self.spark_link(args, &peers))?));
+                    decode_rows)?)?;
+            if let Some(sessions) = sessions {
+                admission = admission.with_expected_worker_sessions(sessions.to_vec())?;
+            }
+            if let Some(coord_plan) = engram_plan.as_mut().filter(|p| p.is_spark()).and_then(|p| p.coordinator_plan.take()) {
+                admission = admission.with_remote_engram(coord_plan)?;
+            }
+            let pending = admission.start(&peers)?;
+            if engram_active {
+                *engram_outcome = super::engram::complete_spark_engram_admission(
+                    std::sync::Arc::clone(&self.library),
+                    &peers,
+                    pending,
+                );
+            } else {
+                let completed = pending.wait_with_engram_admission()?;
+                super::engram::ensure_inactive_spark_engram_admission(&peers, completed)?;
+            }
+            if !remote.is_empty() {
+                transport.push(RefCell::new(devices[0].run(|| self.spark_link(args, &peers))?));
+            }
         }
         Ok(engine::HybridExperts { local, local_layers: layers, transport, mtp, terminal: None })
     }

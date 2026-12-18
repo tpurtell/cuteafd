@@ -849,9 +849,26 @@ pub fn host_owners_with_warm(
     remote: bool,
     warm: Option<WarmRingLayout>,
 ) -> Result<QwenHost> {
+    host_owners_with_options(cfg, s, table, embedding_bytes, memory, context, remote, warm, false)
+}
+
+/// Host owners with explicit warm-ring and Spark Remote Engram switches.
+#[allow(clippy::too_many_arguments)]
+pub fn host_owners_with_options(
+    cfg: &Qwen4Config,
+    s: &Shape,
+    table: &cuteafd_loader_io::formats::mapped_preload::MappedPlacement,
+    embedding_bytes: u64,
+    memory: HostMemory,
+    context: u64,
+    remote: bool,
+    warm: Option<WarmRingLayout>,
+    spark_engram: bool,
+) -> Result<QwenHost> {
     host_owners_inner(
         cfg, s, table, embedding_bytes, memory, context, remote, warm,
         is_public_rht128_i4mr(s.rtx, s.sparks, s.kv_format),
+        spark_engram,
     )
 }
 
@@ -866,6 +883,7 @@ fn host_owners_inner(
     remote: bool,
     warm: Option<WarmRingLayout>,
     allow_rotated_i4mr: bool,
+    spark_engram: bool,
 ) -> Result<QwenHost> {
     let vocab = cfg.vocab_size as u64;
     let mapped = cfg.ple_layers.first().is_some_and(|&layer| layer < cfg.layers);
@@ -873,12 +891,14 @@ fn host_owners_inner(
         "Qwen4 MoE requires its mapped checkpoint PLE table");
     let waves = s.prefill_waves.max(1);
     let span_rows = (s.prefill_rows * waves) as u64;
-    let ple = PleHost::new_with_decode_rows(
+    let ple = PleHost::new_for_placement(
         cfg,
         s.prefill_rows as u64,
         waves as u64,
         (cfg.ple_dim / cfg.ple_rows()) as u64,
         s.decode_rows,
+        super::host::QWEN4_ENGRAM_DECODE_LANES,
+        spark_engram,
     )?;
     let uploads = UploadInputs {
         prefill_rows: s.prefill_rows,
@@ -1185,6 +1205,8 @@ pub struct QwenMoe<'a> {
     fp8_rings: cuteafd_loader_placement::placement::SparkRingGeometry,
     /// A compact MC view's trellis core owners beside the step workspaces.
     compact: Option<CompactCore>,
+    /// Upgrade PLE `RowCache` to 2 MiB THP backing and add `remote-arena/engram-scratch`.
+    spark_engram: bool,
 }
 
 /// True iff `(rtx, sparks, kv_format)` is in the publicly promoted Qwen4 MoE
@@ -1361,7 +1383,14 @@ impl<'a> QwenMoe<'a> {
             } else { GraphReserveSource::Default },
             context, pool, counts, profiles, prefill_shape: resolved_prefill, allow_rotated_i4mr, drafter: None,
             fp8_rings: cuteafd_loader_plan::plan::layout::spark_ring_geometry(1),
-            exl3: None, compact: None })
+            exl3: None, compact: None, spark_engram: false })
+    }
+
+    /// Charge coordinator host backing for Spark Remote Engram (2 MiB THP `RowCache` plus
+    /// `remote-arena/engram-scratch`) when `ENGRAM_PLACEMENT` resolves to `spark`.
+    pub fn with_spark_engram(mut self, enabled: bool) -> Self {
+        self.spark_engram = enabled;
+        self
     }
 
     /// Price the single FP8 worker endpoint with the configured verbs geometry.
@@ -1837,7 +1866,7 @@ impl<'a> QwenMoe<'a> {
         }
 
         let hop_spec = self.hop_spec();
-        let host_cache = host_owners_inner(cfg, s, table, embedding_bytes, memory, context, false, self.warm_mark_layout(), self.allow_rotated_i4mr)?.prefix_quota > 0;
+        let host_cache = host_owners_inner(cfg, s, table, embedding_bytes, memory, context, false, self.warm_mark_layout(), self.allow_rotated_i4mr, self.spark_engram)?.prefix_quota > 0;
         let ple_layer = cfg.ple_layers.first().copied().filter(|&layer| layer < layers);
         let emb = if s.embedding_home == EmbeddingHome::Device(0) {
             usize::try_from(self.embedding_bytes)?
@@ -1934,7 +1963,7 @@ impl<'a> QwenMoe<'a> {
         for (choice, &prefix) in self.counts.iter().enumerate() {
             let act = Activation::choice(1, choice);
             let remote = s.sparks > 0 && (prefix < layers || s.mtp_on_sparks);
-            for mut component in host_owners_inner(cfg, s, table, embedding_bytes, memory, context, remote, self.warm_mark_layout(), self.allow_rotated_i4mr)?.components(max)? {
+            for mut component in host_owners_inner(cfg, s, table, embedding_bytes, memory, context, remote, self.warm_mark_layout(), self.allow_rotated_i4mr, self.spark_engram)?.components(max)? {
                 component.activation = act.clone();
                 c.components.push(component);
             }
@@ -2568,7 +2597,7 @@ impl<'a> QwenMoe<'a> {
             Pin::Auto => self.context.maximum,
         };
         let remote = s.sparks > 0 && (local.len() < cfg.layers || s.mtp_on_sparks);
-        let host = host_owners_inner(cfg, s, table, embedding_bytes, memory, context, remote, self.warm_mark_layout(), self.allow_rotated_i4mr)?;
+        let host = host_owners_inner(cfg, s, table, embedding_bytes, memory, context, remote, self.warm_mark_layout(), self.allow_rotated_i4mr, self.spark_engram)?;
         self.verify_embedding_owners(solved, embedding_bytes)?;
         let emb = if s.embedding_home == EmbeddingHome::Device(0) {
             usize::try_from(embedding_bytes)?

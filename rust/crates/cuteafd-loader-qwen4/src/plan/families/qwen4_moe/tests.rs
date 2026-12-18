@@ -411,7 +411,7 @@ fn serving_admission_needs_a_solved_layout_and_the_sealed_kit() {
                 assert_eq!(report.experts.as_ref().unwrap().spark_worlds, cuteafd_loader_placement::plan::experts_core::TRANSPORT_WORLDS);
                 assert!(report.executable(), "{label} graphs={decode_graphs}");
                 assert_eq!(report.unqualified_work_warnings.iter().map(|w| w.area).collect::<Vec<_>>(),
-                    ["fidelity", "prefix_cache"], "{label}");
+                    ["engram_placement", "fidelity", "prefix_cache"], "{label}");
                 assert!(report.memory_layout.as_ref().unwrap().notes.iter().any(|note|
                     note.starts_with("[UNQUALIFIED_WORK] area=fidelity family=qwen4_moe")), "{label}");
                 let options = cuteafd_loader_plan::plan::deployment::DeploymentOptions { rtx_gpus,
@@ -419,6 +419,7 @@ fn serving_admission_needs_a_solved_layout_and_the_sealed_kit() {
                 let deployment = cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&report, &options).unwrap();
                 assert_eq!((deployment.spark_expert_world, Some(deployment.prefill_waves)), (4, report.prefill_waves));
                 assert_eq!(deployment.spark_roles.len(), 4, "{label}");
+                assert!(deployment.spark_roles.iter().all(|r| r.experts && r.engram), "{label}");
                 // Unit-lookup ranks bind the sealed kit's programs, not an fp8/ package tree.
                 assert!(deployment.artifact_requirements.spark_packages.is_empty(), "{label}");
                 let layout = report.memory_layout.as_ref().expect("solved Spark memory layout");
@@ -466,9 +467,26 @@ fn serving_admission_needs_a_solved_layout_and_the_sealed_kit() {
             let auto_deploy_opts = cuteafd_loader_plan::plan::deployment::DeploymentOptions { rtx_gpus,
                 peers: (0..4).map(|rank| format!("worker-{rank}:9200")).collect(), ..Default::default() };
             let auto_deploy = cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&auto_report, &auto_deploy_opts).unwrap();
-            assert_eq!((auto_deploy.spark_ranks, auto_deploy.spark_expert_world), (0, 0), "{label} auto");
+            // Item #954 PR 2: with default `ENGRAM_PLACEMENT=auto` and 4 Sparks configured,
+            // routed experts still onboard 100% locally (`spark_expert_world == 0`, 1-wave local
+            // prefill) while the 4 Sparks are retained as table-only Remote Engram ranks.
+            assert_eq!((auto_deploy.spark_ranks, auto_deploy.spark_expert_world), (4, 0), "{label} auto");
             assert_eq!((auto_deploy.prefill_unit_rows, auto_deploy.prefill_waves, auto_deploy.prefill_span_rows), (2048, 1, 2048), "{label} auto");
-            assert!(auto_deploy.spark_roles.is_empty(), "{label} auto");
+            assert_eq!(auto_deploy.spark_roles.len(), 4, "{label} auto");
+            assert!(auto_deploy.spark_roles.iter().all(|r| !r.experts && r.engram), "{label} auto table-only engram");
+            assert!(auto_deploy.peers.is_empty(), "{label} auto table-only keeps expert peers empty");
+
+            // With `ENGRAM_PLACEMENT=local`, unused Sparks are retired completely (`spark_ranks == 0`).
+            let mut local_engram_opts = auto_opts.clone();
+            local_engram_opts.layout.as_mut().unwrap().engram_placement =
+                cuteafd_core::remote_arena::EngramPlacementMode::Local;
+            let local_engram_report = input.plan(&local_engram_opts).unwrap();
+            let local_engram_deploy = cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(
+                &local_engram_report,
+                &auto_deploy_opts,
+            ).unwrap();
+            assert_eq!((local_engram_deploy.spark_ranks, local_engram_deploy.spark_expert_world), (0, 0), "{label} local engram");
+            assert!(local_engram_deploy.spark_roles.is_empty(), "{label} local engram");
 
             // Auto + explicit PREFILL_WAVES=3 with Sparks is a feasible cell: shared admission
             // retains remote Spark experts (`onboard_layers == 39`, `spark_expert_world == 4`).

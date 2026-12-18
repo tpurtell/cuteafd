@@ -167,6 +167,14 @@ pub(super) fn rank_programs(
 
 pub(super) fn layout(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::PlanInput, report: &mut PlanReport,
     opts: &mut cuteafd_loader_plan::plan::layout::LayoutOptions, requested: ExpertPlacement) -> MemoryLayout {
+    let available_spark_ranks = requested.spark_ranks();
+    if let Err(error) = crate::plan::layout::engram::validate_engram_request(opts, available_spark_ranks) {
+        return refused(
+            report,
+            format!("{error:#}"),
+            "Use ENGRAM_PLACEMENT=auto or local, disable ENGRAM_WARM, or supply Spark ranks.",
+        );
+    }
     let onboard_setting = opts.resolve_onboard(cfg.layers);
     let all_onboarded = cfg.layers > 0
         && onboard_setting == Some(cuteafd_loader_placement::placement::Onboard::Layers(cfg.layers));
@@ -175,12 +183,12 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::PlanI
     let explicit_waves = cuteafd_loader_plan::plan::layout::requested_prefill_waves(opts);
 
     if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
-        return layout_for_experts(cfg, input, report, opts, remote_world, all_onboarded);
+        return layout_for_experts(cfg, input, report, opts, remote_world, all_onboarded, available_spark_ranks);
     }
 
     let original_report = report.clone();
     let original_options = opts.clone();
-    let remote_memory = layout_for_experts(cfg, input, report, opts, remote_world, false);
+    let remote_memory = layout_for_experts(cfg, input, report, opts, remote_world, false, available_spark_ranks);
     let remote_fits = cuteafd_loader_plan::plan::layout::layout_pass_fits(report, &remote_memory);
     if !remote_fits && (cuteafd_loader_plan::plan::layout::has_invalid_spark_policy(&original_options, remote_world)
         || cuteafd_loader_plan::plan::layout::configured_spark_rings().is_err()) {
@@ -188,7 +196,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::PlanI
     }
     let mut local_report = original_report;
     let mut local_options = original_options;
-    let local_memory = layout_for_experts(cfg, input, &mut local_report, &mut local_options, 0, false);
+    let local_memory = layout_for_experts(cfg, input, &mut local_report, &mut local_options, 0, false, available_spark_ranks);
     let local_fits = cuteafd_loader_plan::plan::layout::layout_pass_fits(&local_report, &local_memory);
     // Qwen4 MoE has no vision-only Spark workers, so require encoder parity when both passes fit.
     if (!remote_fits && local_fits)
@@ -205,7 +213,8 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::PlanI
 }
 
 fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::PlanInput, report: &mut PlanReport,
-    opts: &mut cuteafd_loader_plan::plan::layout::LayoutOptions, ranks: usize, all_onboarded: bool) -> MemoryLayout {
+    opts: &mut cuteafd_loader_plan::plan::layout::LayoutOptions, ranks: usize, all_onboarded: bool,
+    available_spark_ranks: usize) -> MemoryLayout {
     let gpus = opts.rtx_bytes.len();
     report.bytes_by_owner.clear();
     if let Err(error) = crate::placement::families::qwen4::moe_plan::require_qualified_embedding(
@@ -315,12 +324,11 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
     };
     let mut host_for_refusal = None;
     let context_for_refusal = shape.context_pin.unwrap_or_else(|| model.max_context());
-    let result = (|| -> anyhow::Result<_> {
+    let prepared = (|| -> anyhow::Result<_> {
         model.resolve_live_core(&mut shape, opts.decode_graph_buckets, opts.qwen_exact_packing,
             report.vision == cuteafd_loader_plan::plan::MediaMode::Off, opts.qwen4_moe_drafter_snapshot.is_some(),
             &expert, &core)?;
         use crate::{families::qwen4::draft_prefix::ParsedDrafter, families::qwen4::draft_prefix::WarmAdmission, families::qwen4::draft_prefix::WarmMarkRule};
-        use crate::placement::families::qwen4::moe_plan::MoeDrafter;
         // One validated descriptor serves program selection and owner geometry.
         let drafter_config = opts.qwen4_moe_drafter_snapshot.as_deref().map(ParsedDrafter::read).transpose()?;
         let mark = crate::serving_capacity::qwen_cache_geometry_rows_for_moe_rht128(
@@ -366,8 +374,25 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             Ok(cuteafd_loader_placement::placement::inventory::loaded_code_allowance("qwen4moe", "fp8", gpus == 2, rank as u8, arch,
                 Some(&selected)).bytes)
         }).collect::<anyhow::Result<Vec<_>>>()?;
-        let recipe = QwenMoe::new(&model, &shape, budgets, &expert, &core, code, opts.bf16_target_head)?
-            .with_encoders(encoders.clone());
+        Ok((drafter_config, warm, draft_rows, code))
+    })();
+    let (drafter_config, warm, draft_rows, code) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            if let Some(host) = &host_for_refusal {
+                qwen_layout::refused_host(report, opts, host, &encoders, context_for_refusal);
+            }
+            qwen_layout::refused_encoder(report, &encoders);
+            return refused(report, format!("Qwen4 MoE placement refused: {error:#}"),
+                "Supported shapes are 1-2 RTX with 0-8 Sparks.");
+        }
+    };
+    let solve_recipe = |spark_engram: bool| -> anyhow::Result<_> {
+        use crate::placement::families::qwen4::moe_plan::MoeDrafter;
+        let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.fitq_core(), draft_rows)?;
+        let recipe = QwenMoe::new(&model, &shape, budgets.clone(), &expert, &core, code.clone(), opts.bf16_target_head)?
+            .with_encoders(encoders.clone())
+            .with_spark_engram(spark_engram);
         // MC quants: the routed experts are the shared EXL3 executor's owners from the
         // exl3-qwen4moe package installed beside the selected PROGRAMS.json (#610).
         let recipe = match model.publication() {
@@ -413,8 +438,8 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         let known = recipe.forecast()?;
         let exec = recipe.execution(&known)?;
         Ok((known, exec))
-    })();
-    let (known, exec) = match result {
+    };
+    let (mut known, mut exec) = match solve_recipe(false) {
         Ok(solved) => solved,
         Err(error) => {
             if let Some(host) = &host_for_refusal {
@@ -425,19 +450,76 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                 "Supported shapes are 1-2 RTX with 0-8 Sparks.");
         }
     };
-    let mut devices = Vec::new();
-    for (kind, count, location) in [(DeviceKind::Rtx, gpus, Location::coordinator as fn(u8) -> Location),
-        (DeviceKind::Spark, ranks, |rank| spark(rank as usize))] {
-        for index in 0..count {
-            let items = match known.items(location(index as u8)) {
-                Ok(items) => items,
-                Err(error) => return refused(report, format!("Qwen4 MoE ledger refused: {error}"),
-                    "Supply complete Qwen4 MoE owner facts."),
-            };
-            let capacity = if kind == DeviceKind::Rtx { opts.rtx_bytes[index] } else { opts.spark_capacity(index) };
-            devices.push(DeviceLayout { kind, index: index as u32, capacity_bytes: capacity,
-                worker_budget_bytes: if kind == DeviceKind::Spark { capacity } else { 0 }, items,
-                kv_tokens: if kind == DeviceKind::Rtx { known.pool_tokens } else { 0 } });
+    let build_devices = |known: &cuteafd_loader_placement::placement::planner::ResolvedPlan|
+        -> Result<Vec<DeviceLayout>, String>
+    {
+        let mut devices = Vec::new();
+        for (kind, count, location) in [(DeviceKind::Rtx, gpus, Location::coordinator as fn(u8) -> Location),
+            (DeviceKind::Spark, ranks, |rank| spark(rank as usize))] {
+            for index in 0..count {
+                let items = known.items(location(index as u8)).map_err(|error| error.to_string())?;
+                let capacity = if kind == DeviceKind::Rtx { opts.rtx_bytes[index] } else { opts.spark_capacity(index) };
+                devices.push(DeviceLayout { kind, index: index as u32, capacity_bytes: capacity,
+                    worker_budget_bytes: if kind == DeviceKind::Spark { capacity } else { 0 }, items,
+                    kv_tokens: if kind == DeviceKind::Rtx { known.pool_tokens } else { 0 } });
+            }
+        }
+        Ok(devices)
+    };
+    let mut devices = match build_devices(&known) {
+        Ok(devices) => devices,
+        Err(error) => return refused(report, format!("Qwen4 MoE ledger refused: {error}"),
+            "Supply complete Qwen4 MoE owner facts."),
+    };
+    let engram_ranks = if ranks > 0 { ranks } else { available_spark_ranks };
+    let expert_ranks_active = ranks > 0 && exec.onboard_layers.len() < cfg.layers;
+    let spark_leftovers = crate::plan::layout::engram::qwen_spark_leftover_bytes(opts, &devices, engram_ranks);
+    let mut engram_plan = match crate::plan::layout::engram::evaluate_qwen_engram_plan(
+        "qwen4_moe",
+        input.checkpoint(),
+        cfg,
+        opts,
+        gpus,
+        engram_ranks,
+        expert_ranks_active,
+        spark_leftovers,
+    ) {
+        Ok(plan) => plan,
+        Err(error) => {
+            return refused(
+                report,
+                format!("{error:#}"),
+                "Use ENGRAM_PLACEMENT=auto or local, or provide Sparks with sufficient memory headroom.",
+            );
+        }
+    };
+    if engram_plan.is_spark() {
+        match solve_recipe(true) {
+            Ok((known2, exec2)) => {
+                match build_devices(&known2) {
+                    Ok(mut devices2) => {
+                        crate::plan::layout::engram::attach_spark_engram_items(&mut devices2, opts, &engram_plan);
+                        known = known2;
+                        exec = exec2;
+                        devices = devices2;
+                    }
+                    Err(error) => return refused(report, format!("Qwen4 MoE ledger refused: {error}"),
+                        "Supply complete Qwen4 MoE owner facts."),
+                }
+            }
+            Err(error) => {
+                if opts.engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Auto {
+                    engram_plan.demote_auto_to_local(format!(
+                        "coordinator host RAM cannot fit Spark Remote Engram THP row cache and scratch ({error:#}); staying local"
+                    ));
+                } else {
+                    return refused(
+                        report,
+                        format!("ENGRAM_PLACEMENT=spark coordinator host admission refused: {error:#}"),
+                        "Free coordinator host RAM or use ENGRAM_PLACEMENT=local.",
+                    );
+                }
+            }
         }
     }
     report.mapped_placement = exec.mapped_placement.clone();
@@ -445,6 +527,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
     report.onboard_layers = Some(onboarded);
     let mut notes = vec![format!("Qwen4 MoE QwenMoe recipe over {}: pool {} tokens; {onboarded} of {} routed layers \
         on RTX; prefill {} x {} rows; kv {}", kit.root().display(), known.pool_tokens, cfg.layers, prefill.waves, prefill.unit_rows, opts.qwen_kv)];
+    crate::plan::layout::engram::publish_qwen_engram_report(report, &mut notes, &engram_plan);
     if let Err(error) = qwen_layout::publish_host(report, opts, &exec.host, &known) {
         return refused(report, format!("Qwen4 MoE host ledger refused: {error:#}"),
             "Report the host owner geometry.");

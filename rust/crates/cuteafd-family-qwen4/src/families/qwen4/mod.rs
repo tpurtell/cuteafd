@@ -9,6 +9,7 @@ mod host_embedding_qualification;
 mod graph_spanning;
 pub mod engine;
 mod admission;
+mod engram;
 mod hybrid;
 mod programs;
 pub use programs::validate_manifest_packing_inventory;
@@ -137,6 +138,18 @@ pub struct EngineArgs {
     /// Spark ranks in TP order (HOST:PORT,...) serving the routed experts.
     #[arg(long, conflicts_with_all = ["local_experts", "shared_only"])]
     pub peers: Option<String>,
+    /// Internal launcher-only Spark ranks (HOST:PORT,...) serving Remote Engram PLE tables.
+    /// Allowed with `--local-experts` (table-only Sparks) or identically equal in order to
+    /// `--peers` (hybrid Sparks).
+    #[arg(long, hide = true)]
+    pub engram_peers: Option<String>,
+    /// Where to place the PLE n-gram table: auto (Spark RemoteArena when Sparks fit), local
+    /// (coordinator mmap), or spark (require Spark RemoteArena).
+    #[arg(long, value_enum, default_value_t = crate::shared::cli::EngramPlacementArg::Auto)]
+    pub engram_placement: crate::shared::cli::EngramPlacementArg,
+    /// Warm mapped local PLE n-gram table into host page cache in the background after readiness.
+    #[arg(long, default_value_t = false)]
+    pub engram_warm: bool,
     /// Run the routed experts on this GPU: EXL3 checkpoints through the
     /// coordinator `exl3-qwen4-k45/rtx-tp1` package, FP8 ones through the TP1
     /// `fp8-qwen4` package. `--experts-snapshot` names another checkpoint for
@@ -695,6 +708,7 @@ fn resolve_moe_kit_with_local_fallback<T>(
                 && !plan.encoder.as_ref().is_some_and(|e| !e.spark_ranks().is_empty()) =>
         {
             let mut local_args = args.clone();
+            local_args.engram_peers = args.engram_peers.clone().or_else(|| args.peers.clone());
             local_args.peers = None;
             local_args.local_experts = true;
             let local_plan = validate_moe_startup_args_for(&local_args, cfg, mount_mode, mode)?;
@@ -1370,6 +1384,7 @@ mod weight_representation_tests {
             exl3_spark: None,
             spark_sessions: None,
             draft_budget: 0,
+            host_headroom: 0,
         };
         admitted.validate_layers(&(0..10).collect::<Vec<_>>())?;
         assert!(admitted.validate_layers(&(0..9).collect::<Vec<_>>()).is_err());
@@ -1564,6 +1579,7 @@ impl Opened {
         media: impl FnOnce() -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::Qwen4Engine<'_>) -> Result<T>) -> Result<T> {
         check_draft_target(self.cfg.architecture, args)?;
+        let _ = engram::validate_engram_cli(args)?;
         if self.cfg.architecture == Qwen4Architecture::Moe {
             return self.with_moe_engine_media(args, media, body);
         }
@@ -1593,6 +1609,7 @@ impl Opened {
             && !raw_args.shared_only && !raw_args.local_experts && auto_onboard)
             .then(|| -> Result<EngineArgs> {
                 let mut local = raw_args.clone();
+                local.engram_peers = raw_args.engram_peers.clone().or_else(|| raw_args.peers.clone());
                 local.peers = None;
                 local.local_experts = true;
                 let shape = local.resolved_prefill()?;
@@ -1661,13 +1678,22 @@ impl Opened {
                 }
             }
         }
-        let (admitted_args, pool_tokens, admitted_host, admitted_experts) = admission::preallocate(
+        let (admitted_args, pool_tokens, mut admitted_host, admitted_experts) = admission::preallocate(
             &self.library, args, local_fallback_args, &self.checkpoint,
             &self.cfg, self.experts.as_ref(), layers, with_mtp, manifest_json.as_ref(),
             cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context),
             &inventory)?;
         let args = &admitted_args;
         let prefill_shape = args.prefill_shape()?;
+        let mut engram_plan = self.resolve_flash_next_engram_plan(
+            args,
+            &admitted_experts.placement,
+            layers,
+            1,
+            decode_rows,
+            &mut admitted_host,
+            admitted_experts.host_headroom,
+        )?;
         let media = media()?;
         let stream_owner = std::rc::Rc::new(crate::shared::memory::device::Stream::new(
             crate::shared::memory::device::Device { library: &self.library, id: device })?);
@@ -1740,12 +1766,6 @@ impl Opened {
             projection_gib = gib(projections), head_gib = gib(head),
             checkpoint_bf16_gib = gib(plan.projections_bf16 + plan.head_bf16),
             "Qwen 3.8 Flash Next coordinator weights resident (one representation per weight)");
-        let ple = match self.cfg.ple_layers.first() {
-            Some(&layer) if layer < layers => Some(ple::PleTable::load(&self.library, &self.checkpoint, &self.cfg,
-                layer, args.prefill_wave_rows(), prefill_shape.map_or(1, |shape| shape.waves as usize),
-                decode_rows, None)?),
-            _ => None,
-        };
         weights::arena::probe(&self.library, &[device.id], &model, &embedding)?;
         use cuteafd_loader_placement::placement::ResidentWeights;
         // The physical backings actually retained (the arenas, with the device
@@ -1763,6 +1783,47 @@ impl Opened {
             "Qwen checkpoint weight owners differ from the pre-upload admission: {} != {} bytes",
             loaded_weights.0, admitted_target.0);
         loaded_weights.check(0, crate::shared::memory::budget::resident_weight_limit())?;
+        let mut engram_outcome = crate::shared::remote_arena_session::SparkEngramAttachOutcome::Inactive;
+        let loaded_hybrid = if !args.shared_only && (self.experts.is_some() || self.moe.is_some()) {
+            Some(self.load_hybrid_with_engram(
+                args,
+                &[device],
+                &[stream],
+                &[&programs],
+                &admitted_experts,
+                Some(&mut engram_plan),
+                &mut engram_outcome,
+            )?)
+        } else {
+            None
+        };
+        let engram_row_bytes = engram_plan.row_bytes as u64;
+        let spark_session = engram::resolve_live_engram_outcome(
+            &mut engram_plan,
+            &mut admitted_host,
+            &self.cfg,
+            args.prefill_wave_rows() as u64,
+            prefill_shape.map_or(1, |shape| shape.waves),
+            engram_row_bytes,
+            decode_rows,
+            engram_outcome,
+        )?;
+        let ple_warm = args.engram_warm && spark_session.is_none();
+        let ple = match self.cfg.ple_layers.first() {
+            Some(&layer) if layer < layers => Some(ple::PleTable::load_with_options(
+                &self.library,
+                &self.checkpoint,
+                &self.cfg,
+                layer,
+                args.prefill_wave_rows(),
+                prefill_shape.map_or(1, |shape| shape.waves as usize),
+                decode_rows,
+                None,
+                spark_session,
+                ple_warm,
+            )?),
+            _ => None,
+        };
         let max_context = crate::shared::context::pool_context(self.cfg.family_id(), cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context), pool_tokens)?;
         let pages = pool_tokens.div_ceil(engine::PAGE_ROWS);
         let mut engine = engine::Qwen4Engine::new_with_decode_rows(&self.library, &programs, self.cfg.clone(), model, ple, std::rc::Rc::clone(&stream_owner),
@@ -1774,8 +1835,7 @@ impl Opened {
         engine.w8a8_prefill = args.fp8_prefill_w8a8;
         if args.shared_only {
             engine.set_experts(engine::Experts::SharedOnly);
-        } else if self.experts.is_some() || self.moe.is_some() {
-            let experts = self.load_hybrid(args, &[device], &[stream], &[&programs], &admitted_experts)?;
+        } else if let Some(experts) = loaded_hybrid {
             engine.install_hybrid(experts, &admitted_experts.placement, cuteafd_loader_placement::placement::HopSpec {
                 storage: cuteafd_loader_placement::placement::HopStorage::ReceiveSlots,
                 row_bytes: self.cfg.hc_width() as u64 * 2, rows: args.prefill_rows as u64,
@@ -2133,6 +2193,7 @@ impl Opened {
             && !plan.encoder.as_ref().is_some_and(|e| !e.spark_ranks().is_empty()))
             .then(|| -> Result<(EngineArgs, MoeStartupPlan)> {
                 let mut local = raw_args.clone();
+                local.engram_peers = raw_args.engram_peers.clone().or_else(|| raw_args.peers.clone());
                 local.peers = None;
                 local.local_experts = true;
                 let mut local_plan = validate_moe_startup_args_for(&local, &self.cfg, mount_mode, mode)?;
@@ -2154,16 +2215,17 @@ impl Opened {
                 .with_sparks(catalog, Some(&args.manifest), shape.sparks, shape.prefill_rows, shape.prefill_waves,
                     shape.decode_rows, shape.mount_mode, request)
         };
-        let build_and_admit = |cand_args: &EngineArgs| -> Result<(
+        let base_plan = plan.clone();
+        let build_and_admit_with_engram = |cand_args: &EngineArgs, spark_engram: bool| -> Result<(
             MoeStartupPlan,
             cuteafd_loader_placement::placement::planner::ResolvedPlan,
             moe_plan::MoeExecution,
         )> {
-            let is_local = cand_args.peers.is_none() && plan.shape.sparks > 0;
+            let is_local = cand_args.peers.is_none() && base_plan.shape.sparks > 0;
             let cand_plan = if is_local {
                 local_plan_fallback.clone().expect("local MoE plan")
             } else {
-                plan.clone()
+                base_plan.clone()
             };
             let cand_budgets = if is_local {
                 budgets[..=devices.len()].to_vec()
@@ -2171,6 +2233,7 @@ impl Opened {
                 budgets.clone()
             };
             let recipe = QwenMoe::new(&model, &cand_plan.shape, cand_budgets, &expert_programs, &core_programs, pending_code.clone(), head)?
+                .with_spark_engram(spark_engram)
                 .with_encoders(encoders.clone());
             // MC quants: price the shared EXL3 executor's owners from the installed exl3-qwen4moe package
             // (coordinators' onboarded prefix and, when Sparks are present, every Spark rank's routed suffix).
@@ -2204,19 +2267,79 @@ impl Opened {
             let exec = recipe.execution(&solved)?;
             Ok((cand_plan, solved, exec))
         };
-        let (admitted_args, (admitted_plan, solved, exec)) = admit_qwen_with_local_fallback(
+        let (admitted_args, (admitted_plan, mut solved, mut exec)) = admit_qwen_with_local_fallback(
             context_args.clone(),
             local_args_fallback,
             &spark_caps,
-            build_and_admit,
+            |cand_args| build_and_admit_with_engram(cand_args, false),
             |(_, solved, _)| solved,
         )?;
         let args = &admitted_args;
+        let prior_spark_sessions = spark_sessions.clone();
+        let prior_spark_sparks = plan.shape.sparks;
         if admitted_plan.shape.sparks == 0 && plan.shape.sparks > 0 {
             spark_sessions = None;
             spark_witnesses.clear();
         }
         plan = admitted_plan;
+        let validated_engram = engram::validate_engram_cli(args)?;
+        let engram_mode = args.engram_placement.into_mode();
+        let engram_needs_sparks = !self.cfg.ple_layers.is_empty()
+            && !validated_engram.engram_peers.is_empty()
+            && engram_mode != cuteafd_core::remote_arena::EngramPlacementMode::Local
+            && !(engram_mode == cuteafd_core::remote_arena::EngramPlacementMode::Auto && args.engram_warm);
+        let (engram_leftovers, engram_sessions, engram_probe_err) = if !engram_needs_sparks {
+            (None, None, None)
+        } else if plan.shape.sparks > 0 {
+            (
+                Some(engram::spark_leftovers_from_solved(&solved, plan.shape.sparks)),
+                spark_sessions.clone(),
+                None,
+            )
+        } else if prior_spark_sparks == validated_engram.engram_peers.len()
+            && prior_spark_sessions.is_some()
+            && budgets.len() == 1 + devices.len() + prior_spark_sparks
+        {
+            let leftovers: Vec<u64> = budgets[1 + devices.len()..]
+                .iter()
+                .map(|budget| budget.available().map_err(anyhow::Error::from))
+                .collect::<Result<Vec<_>>>()?;
+            (Some(leftovers), prior_spark_sessions, None)
+        } else {
+            match engram::probe_spark_leftovers(&validated_engram.engram_peers, plan.encoder.as_ref()) {
+                Ok((leftovers, sessions)) => (Some(leftovers), Some(sessions), None),
+                Err(err) => (None, None, Some(format!("{err:#}"))),
+            }
+        };
+        let mut engram_plan = engram::resolve_runtime_engram_plan(
+            args,
+            &self.checkpoint,
+            &self.cfg,
+            plan.devices.len(),
+            engram_leftovers.as_deref(),
+            engram_sessions,
+            engram_probe_err.as_deref(),
+        )?;
+        if engram_plan.is_spark() {
+            match build_and_admit_with_engram(args, true) {
+                Ok((spark_engram_plan, spark_engram_solved, spark_engram_exec)) => {
+                    plan = spark_engram_plan;
+                    solved = spark_engram_solved;
+                    exec = spark_engram_exec;
+                }
+                Err(err) => match engram_plan.requested {
+                    cuteafd_core::remote_arena::EngramPlacementMode::Auto => {
+                        engram_plan.demote_auto_to_local(format!(
+                            "coordinator host admission declined Spark Remote Engram ({err:#})"
+                        ));
+                    }
+                    cuteafd_core::remote_arena::EngramPlacementMode::Spark => {
+                        return Err(err).context("ENGRAM_PLACEMENT=spark coordinator host admission failed");
+                    }
+                    cuteafd_core::remote_arena::EngramPlacementMode::Local => {}
+                },
+            }
+        }
         if let Some(warm) = args.warm_prefix {
             let owners: Vec<_> = solved.facts.allocations.iter().filter(|a|
                 a.id == "qwen4moe.rtx0.target.prefix-marks" && a.view.is_none()).collect();
@@ -2295,7 +2418,7 @@ impl Opened {
         let media = media()?;
         let MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader } =
             self.load_moe_owners(args, &plan, push_policy, media, &devices, &programs,
-                &exec, spark_sessions.as_deref())?;
+                &mut exec, spark_sessions.as_deref(), &mut engram_plan)?;
         let pool = usize::try_from(exec.placement.pool_tokens)?;
         let max_context = crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
         // The engine keeps its own stream clones; scope the constructor's rank list so
@@ -2392,13 +2515,15 @@ impl Opened {
 
     /// The one actual dense/embedding/PLE/expert load pipeline, called only
     /// after whole-engine admission.
+    #[allow(clippy::too_many_arguments)]
     fn load_moe_owners<'a>(&'a self, args: &EngineArgs, plan: &MoeStartupPlan,
         push_policy: crate::shared::experts::rtx::push::PushPolicy,
         media: crate::shared::experts::rtx::dense::Records,
         devices: &[crate::shared::memory::device::Device<'a>],
         programs: &'a [cuteafd_ffi::programs::Programs<'a>],
-        exec: &cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MoeExecution,
-        spark_sessions: Option<&[u64]>)
+        exec: &mut cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MoeExecution,
+        spark_sessions: Option<&[u64]>,
+        engram_plan: &mut engram::RuntimeEngramPlan)
         -> Result<MoeLoadedOwners<'a>> {
         use crate::shared::{
             experts::rtx::push::{CoordinatorPush, PushPolicy},
@@ -2521,21 +2646,6 @@ impl Opened {
             compact = exec.compact.is_some(),
             "Qwen4 MoE coordinator weights resident"
         );
-        let ple = match self.cfg.ple_layers.first().copied().filter(|&layer| layer < self.cfg.layers) {
-            Some(layer) => Some(devices[owners[layer]].run(|| {
-                ple::PleTable::load(
-                    &self.library,
-                    &self.checkpoint,
-                    &self.cfg,
-                    layer,
-                    usize::try_from(plan.prefill.unit_rows)?,
-                    plan.prefill.waves as usize,
-                    plan.decode_rows,
-                    Some(&exec.mapped_placement),
-                )
-            })?),
-            None => None,
-        };
         weights::arena::probe(&self.library, &plan.devices, &model_weights, &embedding)?;
         let admitted_experts = admission::ExpertAdmission {
             placement: placement.clone(),
@@ -2547,11 +2657,172 @@ impl Opened {
             spark_sessions: spark_sessions.map(|sessions| sessions.to_vec()),
             // An MC checkpoint's native MTP routed owner (arena plus workspace) on rank 0.
             draft_budget: exec.exl3_mtp.as_ref().map_or(Ok(0), |mtp| usize::try_from(mtp.budget))?,
+            host_headroom: 0,
         };
         let raw_streams: Vec<_> = streams.iter().map(|s| s.raw).collect();
         let program_refs: Vec<_> = programs.iter().collect();
-        let hybrid = self.load_hybrid(args, devices, &raw_streams, &program_refs, &admitted_experts)?;
+        let mut engram_outcome = crate::shared::remote_arena_session::SparkEngramAttachOutcome::Inactive;
+        let hybrid = self.load_hybrid_with_engram(
+            args,
+            devices,
+            &raw_streams,
+            &program_refs,
+            &admitted_experts,
+            Some(engram_plan),
+            &mut engram_outcome,
+        )?;
+        let engram_row_bytes = engram_plan.row_bytes as u64;
+        let spark_session = engram::resolve_live_engram_outcome(
+            engram_plan,
+            &mut exec.host,
+            &self.cfg,
+            plan.prefill.unit_rows,
+            plan.prefill.waves,
+            engram_row_bytes,
+            plan.decode_rows,
+            engram_outcome,
+        )?;
+        let ple_warm = args.engram_warm && spark_session.is_none();
+        let ple = match self.cfg.ple_layers.first().copied().filter(|&layer| layer < self.cfg.layers) {
+            Some(layer) => Some(devices[owners[layer]].run(|| {
+                ple::PleTable::load_with_options(
+                    &self.library,
+                    &self.checkpoint,
+                    &self.cfg,
+                    layer,
+                    usize::try_from(plan.prefill.unit_rows)?,
+                    plan.prefill.waves as usize,
+                    plan.decode_rows,
+                    Some(&exec.mapped_placement),
+                    spark_session,
+                    ple_warm,
+                )
+            })?),
+            None => None,
+        };
         Ok(MoeLoadedOwners { streams, embedding, model_weights, ple, hybrid, _loader: loader })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_flash_next_engram_plan(
+        &self,
+        args: &EngineArgs,
+        placement: &cuteafd_loader_placement::placement::Placement,
+        layers: usize,
+        rtx_gpus: usize,
+        decode_rows: usize,
+        host: &mut cuteafd_loader_qwen4::placement::families::qwen4::QwenHost,
+        host_headroom: u64,
+    ) -> Result<engram::RuntimeEngramPlan> {
+        let validated = engram::validate_engram_cli(args)?;
+        let requested = args.engram_placement.into_mode();
+        let has_ple = self.cfg.ple_layers.first().is_some_and(|&layer| layer < layers);
+        if !has_ple
+            || requested == cuteafd_core::remote_arena::EngramPlacementMode::Local
+            || validated.engram_peers.is_empty()
+            || (requested == cuteafd_core::remote_arena::EngramPlacementMode::Auto && args.engram_warm)
+        {
+            return engram::resolve_runtime_engram_plan(
+                args,
+                &self.checkpoint,
+                &self.cfg,
+                rtx_gpus,
+                None,
+                None,
+                None,
+            );
+        }
+        let (mut leftovers, sessions) = match engram::probe_spark_leftovers(
+            &validated.engram_peers,
+            args.serving_encoder.as_ref(),
+        ) {
+            Ok(probed) => probed,
+            Err(err) => {
+                let reason = format!("{err:#}");
+                return engram::resolve_runtime_engram_plan(
+                    args,
+                    &self.checkpoint,
+                    &self.cfg,
+                    rtx_gpus,
+                    None,
+                    None,
+                    Some(&reason),
+                );
+            }
+        };
+        let remote: Vec<usize> = placement
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(layer, assignment)| {
+                (assignment.experts == cuteafd_loader_placement::placement::ExpertHome::Spark)
+                    .then_some(layer)
+            })
+            .collect();
+        if !remote.is_empty() {
+            if let Some(catalog) = self.experts.as_ref() {
+                let rtx_layers: Vec<usize> = placement
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(layer, assignment)| {
+                        (assignment.experts != cuteafd_loader_placement::placement::ExpertHome::Spark)
+                            .then_some(layer)
+                    })
+                    .collect();
+                let working = cuteafd_loader_placement::placement::SparkWorkingSet {
+                    rtx_layers,
+                    spark_layers: remote,
+                    spark_ranks: validated.engram_peers.len(),
+                    prefill_lanes: 1,
+                };
+                let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
+                let source = args.experts_snapshot.as_deref().unwrap_or(&args.snapshot);
+                let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+                    source,
+                    cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
+                )?;
+                let admission = crate::shared::placement::SparkAdmission::plan_view(
+                    &view,
+                    cuteafd_core::ExpertGeometry::QWEN4,
+                    Some(catalog),
+                    &working,
+                    validated.engram_peers.len(),
+                    admission::spark_model(
+                        backend,
+                        args.prefill_wave_rows(),
+                        args.resolved_prefill()?.waves,
+                        decode_rows,
+                        self.spark_bf16(),
+                    )?,
+                    None,
+                )?;
+                for (leftover, used) in leftovers.iter_mut().zip(admission.planned_rank_bytes()) {
+                    *leftover = leftover.saturating_sub(used);
+                }
+            }
+        }
+        let mut plan = engram::resolve_runtime_engram_plan(
+            args,
+            &self.checkpoint,
+            &self.cfg,
+            rtx_gpus,
+            Some(&leftovers),
+            Some(sessions),
+            None,
+        )?;
+        let engram_row_bytes = plan.row_bytes as u64;
+        engram::upgrade_host_for_spark_engram(
+            &mut plan,
+            host,
+            host_headroom,
+            &self.cfg,
+            args.prefill_wave_rows() as u64,
+            args.resolved_prefill()?.waves,
+            engram_row_bytes,
+            decode_rows,
+        )?;
+        Ok(plan)
     }
 
     fn local_mtp_experts<'s>(&'s self, args: &EngineArgs, layer: usize,
