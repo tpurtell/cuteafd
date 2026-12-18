@@ -244,10 +244,8 @@ Published weights follow TJ's file rule (item 392). Routed experts use at most o
 per layer, and so does core. Files hold whole layers and aim for 2–5 GB. Shared experts,
 shared native core, original core, each K8/K6 core and PLE/Engram tables each keep
 separate files. `file_layout.py` plans the files, the MC writer uses it, and the
-verifier and publisher refuse any other layout.
-`repack_layout.py` rewrites an existing snapshot into this layout without changing its
-tensor bytes (`--plan` for a dry run, `--audit` for a report). The V4.1 PLE weight and
-scale tables keep their own files.
+verifier and publisher refuse any other layout. The V4.1 PLE weight and scale tables
+keep their own files.
 
 The reply-reference sidecar (`reply_ref.py`, see `docs/mc-checkpoints.md`) is a
 separate `reply-ref` stack. It is one file, listed in no view index. An MCQ encode of an MC

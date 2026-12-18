@@ -12,7 +12,6 @@ sys.path.insert(0, str(ROOT / 'quantization'))
 sys.path.insert(0, str(ROOT / 'scripts/lib'))
 import file_layout  # noqa: E402
 import mc_manifest  # noqa: E402
-import repack_layout  # noqa: E402
 
 
 def write_safetensors(path, tensors):
@@ -148,63 +147,15 @@ def build_mc_snapshot(root):
         core[view] = sorted(n for n, f in weight_map.items() if (n, f) not in shared)
     manifest = mc_manifest.build(root, source_repo='org/src', source_revision='a' * 40, core_tensors=core)
     (root / 'cuteafd-mc.json').write_text(json.dumps(manifest))
-    (root / 'README.md').write_text('card\n')
-    return maps
 
 
-def test_repack_snapshot_is_byte_identical_and_loader_consistent(tmp_path):
-    source, staging = tmp_path / 'snapshot', tmp_path / 'staging'
-    source.mkdir()
-    maps = build_mc_snapshot(source)
-    assert file_layout.audit(source)['violations']
+def test_snapshot_audit_and_check_refuse_block_split_experts(tmp_path):
+    build_mc_snapshot(tmp_path)
+    report = file_layout.audit(tmp_path)
+    assert report['violations'] == [f'experts layers.{layer} spans 4 files' for layer in range(3)]
+    assert report['stacks']['experts']['max_files_per_layer'] == 4
     with pytest.raises(ValueError, match='one-file-per-layer'):
-        file_layout.require_snapshot_layout(source)
-
-    record = repack_layout.repack(source, staging, workers=1, max_bytes=10_000, log=lambda _: None)
-    assert record['complete']
-    sealed = {f: row for f, row in record['files'].items() if 'sha256' in row}
-    assert file_layout.require_snapshot_layout(staging)['files'] == len(sealed)
-    for filename, row in sealed.items():
-        assert hashlib.sha256((staging / filename).read_bytes()).hexdigest() == row['sha256']
-    assert record['tensor_map']['k6-compact']['layers.1.attention.wo.trellis']['source'] == (
-        'k6-compact-layer-001-0001.safetensors')
-    assert (staging / 'README.md').read_text() == 'card\n'
-    manifest = json.loads((staging / 'cuteafd-mc.json').read_text())
-    mc_manifest.validate(manifest, staging)  # loader-equivalent digests and fingerprints
-    for view, old_map in maps.items():
-        new_map = json.loads((staging / mc_manifest.FILES[view][0]).read_text())['weight_map']
-        assert new_map.keys() == old_map.keys()
-        for name in old_map:
-            old_header, old_base = repack_layout.read_header(source / old_map[name])
-            new_header, new_base = repack_layout.read_header(staging / new_map[name])
-            old, new = old_header[name], new_header[name]
-            assert (old['dtype'], old['shape']) == (new['dtype'], new['shape'])
-            with open(source / old_map[name], 'rb') as a, open(staging / new_map[name], 'rb') as b:
-                a.seek(old_base + old['data_offsets'][0])
-                b.seek(new_base + new['data_offsets'][0])
-                assert a.read(16) == b.read(16)
-    # K6's drafter alias still points at the K8 stack's bytes.
-    k6 = json.loads((staging / 'model.k6.safetensors.index.json').read_text())['weight_map']
-    assert k6['mtp.0.eh_proj.trellis'].startswith('k8-compact-')
-    with pytest.raises(FileExistsError):
-        repack_layout.repack(source, staging, workers=1, max_bytes=10_000, log=lambda _: None)
-
-
-def test_repack_one_stack_slice_and_plan_only(tmp_path, capsys):
-    source, staging = tmp_path / 'snapshot', tmp_path / 'staging'
-    source.mkdir()
-    build_mc_snapshot(source)
-    repack_layout.repack(source, tmp_path / 'unused', dry_run=True, max_bytes=10_000)
-    assert 'experts: 1 files' in capsys.readouterr().out
-    assert not (tmp_path / 'unused').exists()
-    record = repack_layout.repack(source, staging, stacks=['original'], workers=1, max_bytes=10_000,
-                                  log=lambda _: None)
-    assert not record['complete']
-    assert [f for f, row in record['files'].items() if 'sha256' in row] == ['original-00001-of-00001.safetensors']
-    assert sorted(p.name for p in staging.iterdir()) == ['layout-repack-original.json',
-                                                         'original-00001-of-00001.safetensors']
-    with pytest.raises(ValueError, match='outside'):
-        repack_layout.repack(source, source / 'inside', workers=1)
+        file_layout.require_snapshot_layout(tmp_path)
 
 
 def test_engram_table_found_through_index_under_any_shard_name():
@@ -214,42 +165,3 @@ def test_engram_table_found_through_index_under_any_shard_name():
     mc_manifest._check_engram_index(engram, {table: 'tables-00001-of-00001.safetensors'}, [])
     with pytest.raises(ValueError, match='BF16 Engram'):
         mc_manifest._check_engram_index(engram, {table: 't.safetensors', 'x.weight': 't.safetensors'}, [])
-
-
-def test_repack_resume_reverifies_and_rejected_shards_never_get_final_names(tmp_path, monkeypatch):
-    source, staging = tmp_path / 'snapshot', tmp_path / 'staging'
-    source.mkdir()
-    build_mc_snapshot(source)
-    repack_layout.repack(source, staging, stacks=['original'], workers=1, max_bytes=10_000, log=lambda _: None)
-    full = repack_layout.repack(source, staging, workers=1, max_bytes=10_000, resume=True, log=lambda _: None)
-    assert full['complete'] and full['producer_check'] == dict(status='no-producer-validation')
-    # A readback mismatch leaves only the .partial, so a rerun is not blocked by a bad final file.
-    target = tmp_path / 'bad'
-    real = repack_layout._hash_span
-    monkeypatch.setattr(repack_layout, '_hash_span', lambda *a: real(*a)[::-1])
-    with pytest.raises(ValueError, match='differ from source'):
-        repack_layout.repack(source, target, stacks=['native'], workers=1, max_bytes=10_000, log=lambda _: None)
-    assert not list(target.glob('native-*.safetensors'))
-    assert list(target.glob('.native-*.partial'))
-
-
-def test_truncated_readback_raises_instead_of_spinning(tmp_path):
-    path = tmp_path / 'short.bin'
-    path.write_bytes(b'abc')
-    with open(path, 'rb') as stream, pytest.raises(ValueError, match='truncated'):
-        repack_layout._hash_span(stream, 0, 10)
-
-
-def test_producer_hashes_checked_for_every_source_file(tmp_path):
-    source = tmp_path / 'snapshot'
-    source.mkdir()
-    build_mc_snapshot(source)
-    weights = sorted(p.name for p in source.glob('*.safetensors'))
-    good = {n: hashlib.sha256((source / n).read_bytes()).hexdigest() for n in weights}
-    (source / 'package-validation.json').write_text(json.dumps(dict(new_file_sha256=good)))
-    record = repack_layout.repack(source, tmp_path / 'a', workers=1, max_bytes=10_000, log=lambda _: None)
-    assert record['producer_check']['source_files'] == len(weights)
-    bad = dict(good, **{weights[0]: '0' * 64})
-    (source / 'package-validation.json').write_text(json.dumps(dict(new_file_sha256=bad)))
-    with pytest.raises(ValueError, match='producer SHA256'):
-        repack_layout.repack(source, tmp_path / 'b', workers=1, max_bytes=10_000, log=lambda _: None)
