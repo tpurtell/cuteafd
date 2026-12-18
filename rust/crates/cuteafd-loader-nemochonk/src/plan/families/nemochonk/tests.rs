@@ -1510,6 +1510,7 @@ fn sm121_spark_mxfp4_workspace_matches_manifest_capacities_and_live_tp2_receipts
         mtp: true,
         vision: MediaMode::Off,
         vision_replicas: 1,
+        vision_peer_ranks: None,
         media_cache_bytes: 0,
         graphs: false,
         host_prefix: None,
@@ -1925,4 +1926,406 @@ fn pixtral_vision_places_spark_first_on_flash_and_rtx_on_nano_with_zero_other_by
         flash_rtx_report.encoder.as_ref().unwrap().kind,
         EncoderKind::Rtx { gpu: 0 }
     );
+}
+
+#[test]
+fn spark_vision_replica_charges_sm121_blas_on_tight_budget_and_deduplicates_per_worker() {
+    use cuteafd_loader_placement::placement::{
+        self,
+        planner::{self as p, Device, Domain, Location, Phase, Refusal},
+    };
+    use cuteafd_loader_plan::plan::{encoder::EncoderKind, PlanInput};
+    use crate::placement::families::nemochonk as recipe;
+    use super::header_inventory_for;
+
+    const SM121_HANDLE: u64 = 67_508_224;
+    const SM121_FIRST_USE: u64 = 158_674_944;
+    const SM121_BLAS_TOTAL: u64 = SM121_HANDLE + SM121_FIRST_USE;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir.path(), &flash_params_json());
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let flash = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+    let inv = header_inventory_for(&flash, &input, CoreNumericsMode::Bf16, true, 1, 2).unwrap();
+    let vision_inv = inv.vision.as_ref().expect("Flash has bundled Pixtral vision");
+    let vision_bytes = vision_inv.arena.bytes() as u64 + vision_inv.scratch;
+
+    let make_settings = |vision: MediaMode, replicas: usize| recipe::Settings {
+        context: p::Context::resolve(262_144, Some(262_144)),
+        pool: Some(262_144),
+        target: None,
+        slots: 16,
+        marks: 2,
+        decode_rows: 64,
+        device_sampling: true,
+        prefill: p::PrefillShape { rows: 2752, waves: 3 },
+        kv: NemoChonkKvFormats::DEFAULT,
+        onboard: p::Pin::Exact(8),
+        mtp: true,
+        vision,
+        vision_replicas: replicas,
+        vision_peer_ranks: None,
+        media_cache_bytes: 0,
+        graphs: false,
+        host_prefix: None,
+        replies: Default::default(),
+        weight_limit: None,
+        peer_diagnostics: false,
+        rtx_expert_workspace: None,
+        mtp_expert_workspace: None,
+    };
+    let make_budgets = |spark0_bytes: u64, spark1_bytes: u64| {
+        vec![
+            recipe::planned_budget(0, PRO_TOTAL_BYTES),
+            recipe::spark_budget(0, spark0_bytes),
+            recipe::spark_budget(1, spark1_bytes),
+            p::Budget {
+                id: "host".into(),
+                locations: vec![Location::HOST, Location::PINNED],
+                physical_bytes: 256u64 << 30,
+                logical_bytes: 256u64 << 30,
+                headroom: 26u64 << 30,
+                baseline: p::Baseline::Sampled {
+                    free: 200u64 << 30,
+                    phase: Phase::Load,
+                    source: "test".into(),
+                },
+            },
+        ]
+    };
+
+    // Baseline VISION=off peak occupancy on spark0 (fixed onboard=8).
+    let (base_plan, _, _) =
+        recipe::solve(&flash, &inv, &make_settings(MediaMode::Off, 1), make_budgets(115 << 30, 115 << 30))
+            .unwrap();
+    let spark0_base = base_plan
+        .phases
+        .iter()
+        .filter(|ph| ph.budget == "spark0")
+        .map(|ph| ph.owned + ph.opaque)
+        .max()
+        .unwrap();
+    let headroom = placement::reserve::spark();
+    let exact_with_blas = spark0_base + headroom + vision_bytes + SM121_BLAS_TOTAL;
+
+    // 1. Tight budget: fits weights + scratch + 226,183,167 B (1 byte short of SM121 BLAS) -> REFUSED!
+    let refused = recipe::solve(
+        &flash,
+        &inv,
+        &make_settings(MediaMode::Spark(Some(0)), 1),
+        make_budgets(exact_with_blas - 1, 115 << 30),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(refused, Refusal::Capacity { ref budget, .. } if budget == "spark0"),
+        "expected spark0 capacity refusal 1 B below SM121 BLAS headroom, got {refused:?}"
+    );
+    // Under VISION=auto, spark0 cannot fit BLAS so the solver skips spark0 and places on spark1.
+    let (_, _, auto_enc) = recipe::solve(
+        &flash,
+        &inv,
+        &make_settings(MediaMode::Auto, 1),
+        make_budgets(exact_with_blas - 1, 115 << 30),
+    )
+    .unwrap();
+    assert_eq!(auto_enc.unwrap().kind, EncoderKind::Spark { rank: 1 });
+
+    // 2. Exact SM121 BLAS headroom -> ADMITTED on spark0, with handle + first-use charged once per worker!
+    let (admitted, _, enc0) = recipe::solve(
+        &flash,
+        &inv,
+        &make_settings(MediaMode::Spark(Some(0)), 1),
+        make_budgets(exact_with_blas, 115 << 30),
+    )
+    .unwrap();
+    assert_eq!(enc0.unwrap().kind, EncoderKind::Spark { rank: 0 });
+    let spark0_peak = admitted
+        .phases
+        .iter()
+        .filter(|ph| ph.budget == "spark0")
+        .map(|ph| ph.owned + ph.opaque)
+        .max()
+        .unwrap();
+    assert_eq!(spark0_peak, spark0_base + vision_bytes + SM121_BLAS_TOTAL);
+
+    let spark0_loc = Location { device: Device::Spark(0), domain: Domain::Managed };
+    let spark0_ready_handles: Vec<_> = admitted
+        .facts
+        .allowances
+        .iter()
+        .filter(|a| {
+            a.location == spark0_loc
+                && a.lifetime.first == Phase::Ready
+                && a.source.starts_with(p::serving::CUBLAS_HANDLE_OWNER)
+        })
+        .collect();
+    let spark0_ready_init: Vec<_> = admitted
+        .facts
+        .allowances
+        .iter()
+        .filter(|a| {
+            a.location == spark0_loc
+                && a.lifetime.first == Phase::Ready
+                && a.source.starts_with("cuBLAS first use")
+        })
+        .collect();
+    assert_eq!(spark0_ready_handles.len(), 1);
+    assert_eq!(spark0_ready_handles[0].bytes, SM121_HANDLE);
+    assert_eq!(spark0_ready_init.len(), 1);
+    assert_eq!(spark0_ready_init[0].bytes, SM121_FIRST_USE);
+
+    // 3. 2 replicas charge SM121 handle + first-use on BOTH spark0 and spark1, deduplicated per worker.
+    let (two_rep, _, enc2) = recipe::solve(
+        &flash,
+        &inv,
+        &make_settings(MediaMode::Spark(Some(0)), 2),
+        make_budgets(115 << 30, 115 << 30),
+    )
+    .unwrap();
+    assert_eq!(enc2.unwrap().spark_ranks(), vec![0, 1]);
+    for rank in [0u8, 1u8] {
+        let loc = Location { device: Device::Spark(rank), domain: Domain::Managed };
+        let h_count = two_rep
+            .facts
+            .allowances
+            .iter()
+            .filter(|a| {
+                a.location == loc
+                    && a.lifetime.first == Phase::Ready
+                    && a.source.starts_with(p::serving::CUBLAS_HANDLE_OWNER)
+                    && a.bytes == SM121_HANDLE
+            })
+            .count();
+        let i_count = two_rep
+            .facts
+            .allowances
+            .iter()
+            .filter(|a| {
+                a.location == loc
+                    && a.lifetime.first == Phase::Ready
+                    && a.source.starts_with("cuBLAS first use")
+                    && a.bytes == SM121_FIRST_USE
+            })
+            .count();
+        assert_eq!((h_count, i_count), (1, 1), "spark{rank} must carry deduplicated SM121 BLAS");
+    }
+}
+
+#[test]
+fn pinned_vision_peer_ranks_constrain_3_spark_solve_and_refuse_drift() {
+    use cuteafd_loader_placement::placement::{
+        self,
+        planner::{self as p, Device, Domain, Location, Phase, Refusal},
+    };
+    use cuteafd_loader_plan::plan::PlanInput;
+    use crate::placement::families::nemochonk as recipe;
+    use super::header_inventory_for;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir.path(), &flash_params_json());
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let flash = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+    let inv = header_inventory_for(&flash, &input, CoreNumericsMode::Bf16, true, 1, 3).unwrap();
+    let vision_inv = inv.vision.as_ref().expect("Flash has bundled Pixtral vision");
+    let vision_bytes = vision_inv.arena.bytes() as u64 + vision_inv.scratch;
+    let sm121_blas = 67_508_224u64 + 158_674_944u64;
+
+    let make_settings = |pinned: Option<Vec<usize>>| recipe::Settings {
+        context: p::Context::resolve(262_144, Some(262_144)),
+        pool: Some(262_144),
+        target: None,
+        slots: 16,
+        marks: 2,
+        decode_rows: 64,
+        device_sampling: true,
+        prefill: p::PrefillShape { rows: 2752, waves: 3 },
+        kv: NemoChonkKvFormats::DEFAULT,
+        onboard: p::Pin::Exact(8),
+        mtp: true,
+        vision: MediaMode::Spark(Some(0)),
+        vision_replicas: 2,
+        vision_peer_ranks: pinned,
+        media_cache_bytes: 0,
+        graphs: false,
+        host_prefix: None,
+        replies: Default::default(),
+        weight_limit: None,
+        peer_diagnostics: false,
+        rtx_expert_workspace: None,
+        mtp_expert_workspace: None,
+    };
+    let make_budgets = |s0: u64, s1: u64, s2: u64| {
+        vec![
+            recipe::planned_budget(0, PRO_TOTAL_BYTES),
+            recipe::spark_budget(0, s0),
+            recipe::spark_budget(1, s1),
+            recipe::spark_budget(2, s2),
+            p::Budget {
+                id: "host".into(),
+                locations: vec![Location::HOST, Location::PINNED],
+                physical_bytes: 256u64 << 30,
+                logical_bytes: 256u64 << 30,
+                headroom: 26u64 << 30,
+                baseline: p::Baseline::Sampled {
+                    free: 200u64 << 30,
+                    phase: Phase::Load,
+                    source: "test".into(),
+                },
+            },
+        ]
+    };
+
+    // With spark2 having MORE free memory than spark1, an unconstrained solve chooses [0, 2].
+    let (_, _, free_enc) = recipe::solve(
+        &flash,
+        &inv,
+        &make_settings(None),
+        make_budgets(115 << 30, 100 << 30, 118 << 30),
+    )
+    .unwrap();
+    assert_eq!(free_enc.unwrap().spark_ranks(), vec![0, 2]);
+
+    // Constraining --vision-peer-ranks [0, 1] forces [0, 1] and charges spark1 (NOT spark2).
+    let (pinned_plan, _, pinned_enc) = recipe::solve(
+        &flash,
+        &inv,
+        &make_settings(Some(vec![0, 1])),
+        make_budgets(115 << 30, 100 << 30, 118 << 30),
+    )
+    .unwrap();
+    assert_eq!(pinned_enc.unwrap().spark_ranks(), vec![0, 1]);
+    let spark1_loc = Location { device: Device::Spark(1), domain: Domain::Managed };
+    let spark2_loc = Location { device: Device::Spark(2), domain: Domain::Managed };
+    assert!(pinned_plan.facts.allocations.iter().any(|a| a.location == spark1_loc && a.group == "vision scratch"));
+    assert!(!pinned_plan.facts.allocations.iter().any(|a| a.location == spark2_loc && a.group == "vision scratch"));
+    assert!(!pinned_plan.facts.allowances.iter().any(|a| a.location == spark2_loc && a.source.starts_with(p::serving::CUBLAS_HANDLE_OWNER)));
+
+    // If spark1 lacks vision+BLAS headroom while spark2 has plenty, pinned [0, 1] MUST refuse
+    // instead of silently shifting to [0, 2]!
+    let mut off_settings = make_settings(None);
+    off_settings.vision = MediaMode::Off;
+    off_settings.vision_replicas = 1;
+    let (base_plan, _, _) =
+        recipe::solve(&flash, &inv, &off_settings, make_budgets(115 << 30, 115 << 30, 118 << 30)).unwrap();
+    let spark1_base = base_plan
+        .phases
+        .iter()
+        .filter(|ph| ph.budget == "spark1")
+        .map(|ph| ph.owned + ph.opaque)
+        .max()
+        .unwrap();
+    let tight_s1 = spark1_base + placement::reserve::spark() + vision_bytes + sm121_blas - 1;
+    let err = recipe::solve(
+        &flash,
+        &inv,
+        &make_settings(Some(vec![0, 1])),
+        make_budgets(115 << 30, tight_s1, 118 << 30),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Refusal::Capacity { ref budget, .. } if budget == "spark1"),
+        "pinned [0, 1] must fail closed on spark1 rather than drifting to [0, 2]: got {err:?}"
+    );
+}
+
+#[test]
+fn vision_auto_replicas_falls_back_to_single_rtx_and_explicit_rtx_replicas_refuses() {
+    use cuteafd_core::spark_reply::SparkReplyFormats;
+    use cuteafd_loader_plan::plan::encoder::EncoderKind;
+
+    let nano_dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(nano_dir.path(), &nano_params_json());
+    let nano_input = BudgetedPlanInput::open_with_families(nano_dir.path(), crate::FAMILIES).unwrap();
+
+    // Finding #3: Nano 1xRTX / 0 Sparks with VISION=auto + VISION_REPLICAS=2 falls back cleanly
+    // to a single local RTX replica (launcher normalizes --vision-replicas 2 -> 1).
+    let mut auto_rep2 = plan_options(1, 0, 16, 64);
+    auto_rep2.vision = MediaMode::Auto;
+    {
+        let layout = auto_rep2.layout.as_mut().unwrap();
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.spark_reply_formats = SparkReplyFormats::default();
+        layout.nemochonk_kv = NemoChonkKvFormats::DEFAULT;
+        layout.vision_replicas = 2;
+    }
+    let report = nano_input.plan_with_cpu_limit(&auto_rep2, CPU_30S).unwrap();
+    assert!(
+        report.fits && report.native_serving_admitted && report.wip_launchable(),
+        "Nano VISION=auto VISION_REPLICAS=2 must fall back to rtx:0 cleanly: hints={:?}",
+        report.hints
+    );
+    let enc = report.encoder.as_ref().expect("Nano RTX fallback encoder");
+    assert_eq!(enc.kind, EncoderKind::Rtx { gpu: 0 });
+    assert!(enc.replicas.is_empty());
+
+    // Explicit VISION=rtx:0 + VISION_REPLICAS=2 is rejected at planning time (matching options.rs).
+    let mut rtx_rep2 = auto_rep2.clone();
+    rtx_rep2.vision = MediaMode::Rtx(Some(0));
+    let refused = nano_input.plan_with_cpu_limit(&rtx_rep2, CPU_30S).unwrap();
+    assert!(!refused.fits || !refused.placement_supported);
+    assert!(
+        refused.hints.iter().any(|h| h.what.contains("single coordinator replica")),
+        "expected explicit VISION=rtx:0 VISION_REPLICAS=2 refusal, got {:?}",
+        refused.hints
+    );
+}
+
+#[test]
+fn pixtral_420px_and_1536px_planner_matches_contract_merged_edge() {
+    use cuteafd_core::spark_reply::SparkReplyFormats;
+    use cuteafd_loader_io::media::vision_contracts::pixtral;
+
+    // 420px Nano: merged_edge=15, max_merged=225, span=240.
+    let mut p420 = nano_params_json();
+    p420["vision_encoder"]["image_size"] = json!(420);
+    p420["vision_encoder"]["max_image_size"] = json!(420);
+    let cfg420 = NemoChonkConfig::from_params(&p420).unwrap();
+    let contract420 = pixtral::NemoChonkPixtralContract::from_params(&p420).unwrap();
+    assert_eq!(cfg420.vision.as_ref().unwrap().merged_edge(), contract420.merged_edge());
+    assert_eq!(cfg420.vision.as_ref().unwrap().max_merged_tokens(), 225);
+
+    let dir420 = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir420.path(), &p420);
+    let input420 = BudgetedPlanInput::open_with_families(dir420.path(), crate::FAMILIES).unwrap();
+    let mut opts420 = plan_options(1, 0, 16, 64);
+    opts420.vision = MediaMode::Auto;
+    {
+        let layout = opts420.layout.as_mut().unwrap();
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.spark_reply_formats = SparkReplyFormats::default();
+        layout.nemochonk_kv = NemoChonkKvFormats::DEFAULT;
+    }
+    let r420 = input420.plan_with_cpu_limit(&opts420, CPU_30S).unwrap();
+    assert!(r420.fits && r420.native_serving_admitted, "hints={:?}", r420.hints);
+    assert_eq!(r420.max_image_tokens, Some(240));
+    assert_eq!(r420.encoder.as_ref().unwrap().scratch, pixtral::scratch_bytes(225, 3072).unwrap());
+
+    // 1536px Flash: ceil(1536/28)=55 (NOT floor 54!), max_merged=3025, span=3080.
+    let mut p1536 = flash_params_json();
+    p1536["vision_encoder"]["image_size"] = json!(1536);
+    p1536["vision_encoder"]["max_image_size"] = json!(1536);
+    let cfg1536 = NemoChonkConfig::from_params(&p1536).unwrap();
+    let contract1536 = pixtral::NemoChonkPixtralContract::from_params(&p1536).unwrap();
+    assert_eq!(cfg1536.vision.as_ref().unwrap().merged_edge(), 55);
+    assert_eq!(cfg1536.vision.as_ref().unwrap().merged_edge(), contract1536.merged_edge());
+    assert_eq!(cfg1536.vision.as_ref().unwrap().max_merged_tokens(), 3025);
+
+    let dir1536 = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir1536.path(), &p1536);
+    let input1536 = BudgetedPlanInput::open_with_families(dir1536.path(), crate::FAMILIES).unwrap();
+    let mut opts1536 = plan_options(1, 2, 16, 64);
+    opts1536.vision = MediaMode::Auto;
+    {
+        let layout = opts1536.layout.as_mut().unwrap();
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.spark_reply_formats = SparkReplyFormats::default();
+        layout.nemochonk_kv = NemoChonkKvFormats::DEFAULT;
+    }
+    let r1536 = input1536.plan_with_cpu_limit(&opts1536, CPU_30S).unwrap();
+    assert!(r1536.fits && r1536.native_serving_admitted, "hints={:?}", r1536.hints);
+    assert_eq!(r1536.max_image_tokens, Some(3080));
+    assert_eq!(r1536.encoder.as_ref().unwrap().scratch, pixtral::scratch_bytes(3025, 5632).unwrap());
 }

@@ -288,7 +288,9 @@ impl TowerSpec {
             // `max_tokens` counts the LM span; the tower's capacity is its merged [IMG] rows.
             Some("mistral_large4") => Self::mistral_large4(snapshot, mistral::merged_capacity(max_tokens)),
             None if cfg.get("vision_encoder").is_some() && cfg.get("hybrid_layer_pattern").is_some() => {
-                Self::nemochonk_pixtral(snapshot, mistral::merged_capacity(max_tokens))
+                let contract = cuteafd_loader_io::media::vision_contracts::pixtral::NemoChonkPixtralContract::from_params(&cfg)
+                    .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
+                Self::nemochonk_pixtral(snapshot, contract.merged_capacity(max_tokens))
             }
             kind => Err(VisionError::Unsupported(format!("tower model_type {kind:?}; add a tower exporter/kernel"))),
         }
@@ -430,7 +432,11 @@ impl TowerSpec {
             cuteafd_loader_io::media::ImageFamily::GlmFlash => "glm5_flash",
             cuteafd_loader_io::media::ImageFamily::Muse => "muse_spark",
             cuteafd_loader_io::media::ImageFamily::Mistral if self.native.geometry_reserved != 0 => {
-                headers.insert("projector_gelu_tanh_approximate".into(), serde_json::json!(true));
+                let tanh_gelu = (self.native.geometry_reserved & 1) != 0;
+                headers.insert(
+                    "projector_gelu_tanh_approximate".into(),
+                    serde_json::json!(tanh_gelu),
+                );
                 "nemochonk"
             }
             cuteafd_loader_io::media::ImageFamily::Mistral => "mistral_large4",

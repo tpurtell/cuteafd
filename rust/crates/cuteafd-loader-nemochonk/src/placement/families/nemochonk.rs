@@ -245,6 +245,9 @@ pub struct Settings {
     pub vision: MediaMode,
     /// Number of Spark vision replicas (`VISION_REPLICAS`, default 1).
     pub vision_replicas: usize,
+    /// Optional planner-resolved physical Spark vision peer ranks (`--vision-peer-ranks`),
+    /// constraining the live solve to the exact Spark workers launched with `--encoder`.
+    pub vision_peer_ranks: Option<Vec<usize>>,
     /// Host media embedding cache bytes (`MEDIA_CACHE_BYTES`).
     pub media_cache_bytes: u64,
     pub graphs: bool,
@@ -331,19 +334,43 @@ fn build_still_encoder(
     inventory: Option<&StillTowerInventory>,
     mode: MediaMode,
     replicas: usize,
+    pinned_spark_ranks: Option<&[usize]>,
     budgets: &[p::Budget],
     media_cache_bytes: u64,
 ) -> Result<Option<StillEncoder>, Refusal> {
     if mode == MediaMode::Off {
+        if pinned_spark_ranks.is_some() {
+            return Err(invalid("VISION=off cannot constrain Spark vision peer ranks"));
+        }
         return Ok(None);
     }
     let Some(inventory) = inventory else {
+        if pinned_spark_ranks.is_some() {
+            return Err(invalid(
+                "pinned Spark vision peer ranks require a bundled Pixtral vision tower",
+            ));
+        }
         return if mode == MediaMode::Auto {
             Ok(None)
         } else {
             Err(invalid("explicit VISION placement requires a bundled Pixtral vision tower"))
         };
     };
+    if !(1..=8).contains(&replicas) {
+        return Err(invalid(format!(
+            "NemoChonk VISION_REPLICAS {replicas} must be in 1..=8"
+        )));
+    }
+    if matches!(mode, MediaMode::Rtx(_)) {
+        if pinned_spark_ranks.is_some() {
+            return Err(invalid("VISION=rtx cannot constrain Spark vision peer ranks"));
+        }
+        if replicas > 1 {
+            return Err(invalid(
+                "NemoChonk VISION=rtx supports a single coordinator replica",
+            ));
+        }
+    }
     let mut hardware = EncoderHardware {
         v41: false,
         gpus: Vec::new(),
@@ -381,10 +408,57 @@ fn build_still_encoder(
         }
     }
     let _ = encoder::V41_SPARK_CUDA_OVERHEAD_BYTES;
+    if let Some(pinned) = pinned_spark_ranks {
+        if !matches!(mode, MediaMode::Auto | MediaMode::Spark(_)) {
+            return Err(invalid(
+                "pinned Spark vision peer ranks require Spark or auto vision placement",
+            ));
+        }
+        if pinned.is_empty() || pinned.len() != replicas {
+            return Err(invalid(format!(
+                "pinned Spark vision peer ranks count {} differs from vision_replicas {replicas}",
+                pinned.len()
+            )));
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        for &rank in pinned {
+            if !unique.insert(rank) {
+                return Err(invalid(format!(
+                    "duplicate pinned Spark vision peer rank {rank}"
+                )));
+            }
+            if !hardware.sparks.iter().any(|s| s.rank == rank) {
+                return Err(invalid(format!(
+                    "pinned Spark vision peer rank {rank} outside {} Spark budget(s)",
+                    hardware.sparks.len()
+                )));
+            }
+        }
+        if let MediaMode::Spark(Some(primary)) = mode {
+            if pinned[0] != primary {
+                return Err(invalid(format!(
+                    "VISION=spark:{primary} differs from first pinned Spark vision peer rank {}",
+                    pinned[0]
+                )));
+            }
+        }
+        return Ok(Some(StillEncoder {
+            inventory: inventory.clone(),
+            candidates: vec![EncoderPlacement {
+                kind: cuteafd_loader_plan::plan::encoder::EncoderKind::Spark { rank: pinned[0] },
+                weights: inventory.arena.bytes() as u64,
+                scratch: inventory.scratch,
+                replicas: pinned[1..].to_vec(),
+                reason: "pinned launcher Spark vision peer ranks".into(),
+                shortfall: 0,
+            }],
+            media_cache: media_cache_bytes,
+        }));
+    }
     Ok(Some(StillEncoder::new(
         inventory.clone(),
         mode,
-        replicas.max(1),
+        replicas,
         &hardware,
         media_cache_bytes,
     )?))
@@ -912,8 +986,10 @@ pub fn contract(
     }
 
     // Bundled Pixtral 30L still tower joins the shared contract solve (Spark-first with RTX fallback).
-    // Local RTX Pixtral borrows a cuBLAS GEMM handle on `shared/blas/media` (64 MiB + 2 MiB shared BLAS init
-    // on SM120); target vocabulary head borrows cuBLASLt (`nemochonk/blas/serve`).
+    // Pixtral borrows a cuBLAS GEMM handle on `shared/blas/media` (`vision_runtime.cu`) on BOTH local
+    // SM120 RTX (64 MiB handle + 2 MiB shared BLAS init) and every candidate SM121 Spark replica
+    // (67,508,224 B handle + 158,674,944 B first-use, deduplicated per worker); target vocabulary head
+    // borrows cuBLASLt (`nemochonk/blas/serve`).
     let mut blas = vec![p::serving::BlasOwners {
         name: "NemoChonk target vocabulary".into(),
         process: "coordinator".into(),
@@ -929,25 +1005,57 @@ pub fn contract(
         vision.extend(&mut variables, &mut components, maximum)?;
         vision.require_spark_worker(&variables, &mut requires);
         for (option, candidate) in vision.candidates.iter().enumerate() {
-            if let cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { gpu } = candidate.kind {
-                blas.push(p::serving::BlasOwners {
-                    name: format!("NemoChonk Pixtral vision {option}"),
-                    process: "coordinator".into(),
-                    thread: "shared/blas/media".into(),
-                    location: Location::coordinator(
-                        u8::try_from(gpu).map_err(|_| Refusal::Overflow("encoder GPU rank"))?,
-                    ),
-                    gemm: true,
-                    lt: false,
-                    lifetime: Lifetime::RESIDENT,
-                    activation: Activation::choice(variable, option),
-                });
+            match candidate.kind {
+                cuteafd_loader_plan::plan::encoder::EncoderKind::Off => {}
+                cuteafd_loader_plan::plan::encoder::EncoderKind::Rtx { gpu } => {
+                    blas.push(p::serving::BlasOwners {
+                        name: format!("NemoChonk Pixtral vision {option}"),
+                        process: "coordinator".into(),
+                        thread: "shared/blas/media".into(),
+                        location: Location::coordinator(
+                            u8::try_from(gpu).map_err(|_| Refusal::Overflow("encoder GPU rank"))?,
+                        ),
+                        gemm: true,
+                        lt: false,
+                        lifetime: Lifetime::RESIDENT,
+                        activation: Activation::choice(variable, option),
+                    });
+                }
+                cuteafd_loader_plan::plan::encoder::EncoderKind::Spark { .. } => {
+                    for rank in candidate.spark_ranks() {
+                        let rank_u8 = u8::try_from(rank)
+                            .map_err(|_| Refusal::Overflow("encoder Spark rank"))?;
+                        blas.push(p::serving::BlasOwners {
+                            name: format!("NemoChonk Pixtral vision {option}/worker{rank}"),
+                            process: format!("nemochonk-media-worker-{rank}"),
+                            thread: "shared/blas/media".into(),
+                            location: Location {
+                                device: Device::Spark(rank_u8),
+                                domain: Domain::Managed,
+                            },
+                            gemm: true,
+                            lt: false,
+                            lifetime: Lifetime::RESIDENT,
+                            activation: Activation::choice(variable, option),
+                        });
+                    }
+                }
+                cuteafd_loader_plan::plan::encoder::EncoderKind::SparkIdle { .. } => {}
             }
         }
     }
+    let (rtx_blas, spark_blas): (Vec<_>, Vec<_>) = blas
+        .into_iter()
+        .partition(|owner| matches!(owner.location.device, Device::Coordinator(_)));
     components.extend(p::serving::blas_components(
         "sm_120",
-        &blas,
+        &rtx_blas,
+        maximum,
+        p::PhaseOrder::TARGET_THEN_DRAFT,
+    )?);
+    components.extend(p::serving::blas_components(
+        "sm_121",
+        &spark_blas,
         maximum,
         p::PhaseOrder::TARGET_THEN_DRAFT,
     )?);
@@ -1343,6 +1451,7 @@ pub fn solve(
         inv.vision.as_ref(),
         s.vision,
         s.vision_replicas,
+        s.vision_peer_ranks.as_deref(),
         &budgets,
         s.media_cache_bytes,
     )?;

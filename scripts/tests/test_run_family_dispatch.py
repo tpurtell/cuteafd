@@ -6255,13 +6255,55 @@ def test_nemochonk_pixtral_vision_auto_rtx_spark_first_and_params_json_dispatch(
     flash_lines = flash_res.stderr.splitlines()
     flash_serve = next(line for line in flash_lines if "serve-nemochonk --snapshot" in line)
     assert _kv_flag(flash_serve, "--vision") == "spark:0", flash_serve
+    assert _kv_flag(flash_serve, "--vision-replicas") == "1", flash_serve
     assert _kv_flag(flash_serve, "--vision-peers") == "10.0.0.1:19442", flash_serve
+    assert _kv_flag(flash_serve, "--vision-peer-ranks") == "0", flash_serve
     assert _kv_flag(flash_serve, "--encoder-plan-hash") == "ef" * 32, flash_serve
     assert _kv_flag(flash_serve, "--encoder-revision") is not None, flash_serve
     assert _kv_flag(flash_serve, "--media-cache-bytes") == "1GiB", flash_serve
     # Spark 0 launches with --encoder and --encoder-max-tokens 3080!
     assert "--encoder --encoder-listen 0.0.0.0:19442" in flash_res.stderr, flash_res.stderr
     assert "--encoder-max-tokens 3080" in flash_res.stderr, flash_res.stderr
+
+    # 2b. Flash 1xRTX + 3 Sparks with VISION=auto + VISION_REPLICAS=2 picking [0, 2]:
+    #     forwards exact --vision-peer-ranks 0,2 and --vision-peers for ranks 0 and 2!
+    flash3_plan = {
+        "placement_supported": True,
+        "fits": True,
+        "spark_ranks": 3,
+        "max_image_tokens": 3080,
+        "encoder_plan_hash": "ab" * 32,
+        "encoder": {"kind": {"kind": "spark", "rank": 0}, "replicas": [2]},
+    }
+    flash3_keys = "RTX_GPUS=1\nSPARK_COUNT=3\nEXPERT_BACKEND=spark\nVISION=auto\nVISION_REPLICAS=2\n"
+    flash3_res = _family_launch_result(
+        tmp_path / "flash3", flash_cfg, "mistralai/NemoChonk-Flash-422B-A24B-Preview", flash3_keys,
+        extra_args=("--wip", "nemochonk-v991"),
+        checkpoint_source=flash_ckpt,
+        encoder_plan=flash3_plan,
+    )
+    assert flash3_res.returncode == 0, flash3_res.stderr
+    flash3_serve = next(line for line in flash3_res.stderr.splitlines() if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(flash3_serve, "--vision") == "spark:0", flash3_serve
+    assert _kv_flag(flash3_serve, "--vision-replicas") == "2", flash3_serve
+    assert _kv_flag(flash3_serve, "--vision-peers") == "10.0.0.1:19442,10.0.0.3:19442", flash3_serve
+    assert _kv_flag(flash3_serve, "--vision-peer-ranks") == "0,2", flash3_serve
+
+    # 2c. Nano 1xRTX / 0 Sparks with VISION=auto + VISION_REPLICAS=2 falls back to rtx:0
+    #     and normalizes --vision-replicas 2 -> 1 (avoiding options.rs rejection)!
+    nano_rep2_res = _family_launch_result(
+        tmp_path / "nano_rep2", nano_cfg, NEMOCHONK_MODEL,
+        NEMOCHONK_KEYS + "VISION=auto\nVISION_REPLICAS=2\n",
+        extra_args=("--wip", "nemochonk-v991"),
+        checkpoint_source=nano_ckpt,
+        encoder_plan=nano_plan,
+    )
+    assert nano_rep2_res.returncode == 0, nano_rep2_res.stderr
+    nano_rep2_serve = next(line for line in nano_rep2_res.stderr.splitlines() if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(nano_rep2_serve, "--vision") == "rtx:0", nano_rep2_serve
+    assert _kv_flag(nano_rep2_serve, "--vision-replicas") == "1", nano_rep2_serve
+    assert "--vision-peers" not in shlex.split(nano_rep2_serve), nano_rep2_serve
+    assert "--vision-peer-ranks" not in shlex.split(nano_rep2_serve), nano_rep2_serve
 
     # 3. VISION=off disables media cleanly; AUDIO=rtx fails closed.
     off_res = _family_launch_result(

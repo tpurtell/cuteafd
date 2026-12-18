@@ -240,7 +240,8 @@ pub struct VisionConfig {
 
 impl VisionConfig {
     pub fn merged_edge(&self) -> usize {
-        self.max_image_size / (self.patch_size * self.spatial_merge_size)
+        self.max_image_size
+            .div_ceil(self.patch_size * self.spatial_merge_size)
     }
 
     pub fn max_merged_tokens(&self) -> usize {
@@ -378,6 +379,10 @@ fn parse_vision(obj: &Value) -> Result<VisionConfig> {
     let num_attention_heads = req_usize(obj, "num_attention_heads")?;
     let patch_size = req_usize(obj, "patch_size")?;
     let spatial_merge_size = req_usize(obj, "spatial_merge_size")?;
+    ensure!(
+        patch_size > 0 && spatial_merge_size > 0,
+        "NemoChonk vision_encoder patch_size and spatial_merge_size must be positive"
+    );
     let num_channels = opt_usize(obj, "num_channels", 3)?;
     let image_size = req_usize(obj, "image_size")?;
     let max_image_size = opt_usize(obj, "max_image_size", image_size)?;

@@ -67,6 +67,9 @@ pub struct Args {
     pub draft_length: crate::shared::draft::length::DraftLength,
     #[command(flatten)]
     pub media: crate::shared::vision::still::Options,
+    /// Physical Spark ranks matching `--vision-peers` in replica order (from planner).
+    #[arg(long)]
+    pub vision_peer_ranks: Option<String>,
     #[command(flatten)]
     pub prefix: PrefixArgs,
 }
@@ -123,6 +126,7 @@ pub struct Resolved {
     pub mtp: usize,
     pub vision: MediaMode,
     pub vision_replicas: usize,
+    pub vision_peer_ranks: Option<Vec<usize>>,
     pub media_cache_bytes: Option<u64>,
 }
 
@@ -241,13 +245,59 @@ pub fn resolve(
     if !(1..=8).contains(&args.media.vision_replicas) {
         return Err(OptionError::VisionReplicas(args.media.vision_replicas));
     }
-    match vision {
+    if args.media.vision_peers.is_empty()
+        && (args.vision_peer_ranks.is_some()
+            || args.media.encoder_plan_hash.is_some()
+            || args.media.encoder_revision.is_some())
+    {
+        return Err(OptionError::VisionPlacement(
+            "NemoChonk --vision-peer-ranks/--encoder-plan-hash/--encoder-revision require --vision-peers"
+                .into(),
+        ));
+    }
+    let parsed_peer_ranks: Option<Vec<usize>> = if let Some(raw) = args.vision_peer_ranks.as_deref() {
+        let ranks = raw
+            .split(',')
+            .map(|entry| {
+                entry.trim().parse::<usize>().map_err(|_| {
+                    OptionError::VisionPlacement(format!(
+                        "NemoChonk --vision-peer-ranks entry {entry:?} must be a physical Spark index"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if ranks.len() != args.media.vision_peers.len() {
+            return Err(OptionError::VisionPlacement(format!(
+                "NemoChonk --vision-peer-ranks count {} differs from --vision-peers count {}",
+                ranks.len(),
+                args.media.vision_peers.len()
+            )));
+        }
+        let unique: std::collections::BTreeSet<_> = ranks.iter().copied().collect();
+        if unique.len() != ranks.len() || ranks.iter().any(|&r| r >= 8) {
+            return Err(OptionError::VisionPlacement(
+                "NemoChonk --vision-peer-ranks must be distinct physical Spark indices in 0..8".into(),
+            ));
+        }
+        if ranks.iter().any(|&r| r >= spark_ranks) {
+            return Err(OptionError::VisionPlacement(format!(
+                "NemoChonk --vision-peer-ranks {ranks:?} outside {spark_ranks} Spark rank(s)"
+            )));
+        }
+        Some(ranks)
+    } else {
+        None
+    };
+    let mut vision_replicas = args.media.vision_replicas;
+    let vision_peer_ranks = match vision {
         MediaMode::Off => {
             if !args.media.vision_peers.is_empty() {
                 return Err(OptionError::VisionPlacement(
                     "NemoChonk --vision off cannot be combined with --vision-peers".into(),
                 ));
             }
+            vision_replicas = 1;
+            None
         }
         MediaMode::Rtx(gpu) => {
             if !args.media.vision_peers.is_empty() {
@@ -268,6 +318,7 @@ pub fn resolve(
                     )));
                 }
             }
+            None
         }
         MediaMode::Spark(rank) => {
             if spark_ranks == 0 {
@@ -288,9 +339,73 @@ pub fn resolve(
                     args.media.vision_replicas
                 )));
             }
+            if !args.media.vision_peers.is_empty() {
+                if args.media.vision_peers.len() != args.media.vision_replicas {
+                    return Err(OptionError::VisionPlacement(format!(
+                        "NemoChonk --vision-peers count {} differs from --vision-replicas {}",
+                        args.media.vision_peers.len(),
+                        args.media.vision_replicas
+                    )));
+                }
+                if let Some(ranks) = parsed_peer_ranks {
+                    if let Some(primary) = rank {
+                        if ranks[0] != primary {
+                            return Err(OptionError::VisionPlacement(format!(
+                                "NemoChonk --vision spark:{primary} differs from first --vision-peer-ranks entry {}",
+                                ranks[0]
+                            )));
+                        }
+                    }
+                    Some(ranks)
+                } else {
+                    match rank {
+                        Some(r) if args.media.vision_peers.len() == 1 => Some(vec![r]),
+                        Some(_) => {
+                            return Err(OptionError::VisionPlacement(
+                                "NemoChonk multi-replica Spark vision requires --vision-peer-ranks".into(),
+                            ));
+                        }
+                        None => {
+                            return Err(OptionError::VisionPlacement(
+                                "NemoChonk remote vision requires planner-resolved physical Spark ranks (--vision-peer-ranks or explicit --vision spark:RANK)".into(),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                None
+            }
         }
-        MediaMode::Auto => {}
-    }
+        MediaMode::Auto => {
+            if !args.media.vision_peers.is_empty() {
+                if spark_ranks == 0 {
+                    return Err(OptionError::VisionPlacement(
+                        "NemoChonk --vision-peers requires Spark --peers".into(),
+                    ));
+                }
+                if args.media.vision_peers.len() != args.media.vision_replicas {
+                    return Err(OptionError::VisionPlacement(format!(
+                        "NemoChonk --vision-peers count {} differs from --vision-replicas {}",
+                        args.media.vision_peers.len(),
+                        args.media.vision_replicas
+                    )));
+                }
+                match parsed_peer_ranks {
+                    Some(ranks) => Some(ranks),
+                    None => {
+                        return Err(OptionError::VisionPlacement(
+                            "NemoChonk remote vision requires planner-resolved physical Spark ranks (--vision-peer-ranks or explicit --vision spark:RANK)".into(),
+                        ));
+                    }
+                }
+            } else {
+                if spark_ranks == 0 {
+                    vision_replicas = 1;
+                }
+                None
+            }
+        }
+    };
     let has_vision = vision != MediaMode::Off;
     check_serving_capabilities(&ServingRequest {
         gpus: devices.len(),
@@ -326,7 +441,8 @@ pub fn resolve(
         host_prefix_enabled: host_prefix,
         mtp,
         vision,
-        vision_replicas: args.media.vision_replicas,
+        vision_replicas,
+        vision_peer_ranks,
         media_cache_bytes: args.media.media_cache_bytes,
     })
 }
@@ -568,5 +684,108 @@ pub(super) mod tests {
             resolve(&parse(&["--host-cache-bytes", "0", "--vision", "rtx:0"]), &text_only, true, 0),
             Err(OptionError::MissingVision)
         ));
+    }
+
+    #[test]
+    fn vision_peer_ranks_binding_and_auto_rtx_replica_normalization() {
+        let nano = nano_config();
+        let flash = flash_config();
+
+        // Finding #3: VISION=auto + --vision-replicas 2 on 0 Sparks normalizes to 1 (matching
+        // planner RTX fallback), while explicit --vision rtx:0 --vision-replicas 2 still refuses.
+        let auto_nano = resolve(
+            &parse(&["--host-cache-bytes", "0", "--vision", "auto", "--vision-replicas", "2"]),
+            &nano,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(auto_nano.vision, MediaMode::Auto);
+        assert_eq!(auto_nano.vision_replicas, 1);
+        assert_eq!(auto_nano.vision_peer_ranks, None);
+        assert!(matches!(
+            resolve(
+                &parse(&["--host-cache-bytes", "0", "--vision", "rtx:0", "--vision-replicas", "2"]),
+                &nano,
+                true,
+                0,
+            ),
+            Err(OptionError::VisionPlacement(_))
+        ));
+
+        // Finding #2: 3-Spark multi-replica remote vision binds exact --vision-peer-ranks.
+        let bound = resolve(
+            &parse(&[
+                "--host-cache-bytes", "0",
+                "--vision", "spark:0",
+                "--vision-replicas", "2",
+                "--vision-peers", "10.0.0.1:19442,10.0.0.2:19442",
+                "--vision-peer-ranks", "0,1",
+            ]),
+            &flash,
+            true,
+            3,
+        )
+        .unwrap();
+        assert_eq!(bound.vision_peer_ranks, Some(vec![0, 1]));
+
+        // Single-replica explicit --vision spark:2 derives [2] cleanly even without --vision-peer-ranks.
+        let single = resolve(
+            &parse(&[
+                "--host-cache-bytes", "0",
+                "--vision", "spark:2",
+                "--vision-peers", "10.0.0.3:19442",
+            ]),
+            &flash,
+            true,
+            3,
+        )
+        .unwrap();
+        assert_eq!(single.vision_peer_ranks, Some(vec![2]));
+
+        // Multi-replica Spark vision WITHOUT --vision-peer-ranks fails closed!
+        assert!(matches!(
+            resolve(
+                &parse(&[
+                    "--host-cache-bytes", "0",
+                    "--vision", "spark:0",
+                    "--vision-replicas", "2",
+                    "--vision-peers", "10.0.0.1:19442,10.0.0.2:19442",
+                ]),
+                &flash,
+                true,
+                3,
+            ),
+            Err(OptionError::VisionPlacement(msg)) if msg.contains("--vision-peer-ranks")
+        ));
+
+        // Auto + --vision-peers WITHOUT --vision-peer-ranks fails closed!
+        assert!(matches!(
+            resolve(
+                &parse(&[
+                    "--host-cache-bytes", "0",
+                    "--vision", "auto",
+                    "--vision-peers", "10.0.0.1:19442",
+                ]),
+                &flash,
+                true,
+                3,
+            ),
+            Err(OptionError::VisionPlacement(msg)) if msg.contains("--vision-peer-ranks")
+        ));
+
+        // Primary mismatch, duplicate rank, out-of-range rank, count mismatch, and orphan flag all fail closed.
+        for bad in [
+            vec!["--host-cache-bytes", "0", "--vision", "spark:0", "--vision-replicas", "2", "--vision-peers", "10.0.0.1:19442,10.0.0.2:19442", "--vision-peer-ranks", "1,2"],
+            vec!["--host-cache-bytes", "0", "--vision", "spark:0", "--vision-replicas", "2", "--vision-peers", "10.0.0.1:19442,10.0.0.2:19442", "--vision-peer-ranks", "0,0"],
+            vec!["--host-cache-bytes", "0", "--vision", "spark:0", "--vision-replicas", "2", "--vision-peers", "10.0.0.1:19442,10.0.0.2:19442", "--vision-peer-ranks", "0,3"],
+            vec!["--host-cache-bytes", "0", "--vision", "spark:0", "--vision-replicas", "2", "--vision-peers", "10.0.0.1:19442,10.0.0.2:19442", "--vision-peer-ranks", "0"],
+            vec!["--host-cache-bytes", "0", "--vision", "spark:0", "--vision-peer-ranks", "0"],
+        ] {
+            assert!(
+                matches!(resolve(&parse(&bad), &flash, true, 3), Err(OptionError::VisionPlacement(_))),
+                "expected VisionPlacement error for {bad:?}"
+            );
+        }
     }
 }

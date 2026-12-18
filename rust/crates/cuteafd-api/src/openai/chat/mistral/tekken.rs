@@ -103,17 +103,13 @@ impl Rendered {
             }
         }
         let mut ordered = Vec::with_capacity(calls.len());
-        let mut reordered = false;
-        for (idx, call) in calls.iter().enumerate() {
+        for call in calls {
             let id = field(call, "id")?;
             if id.is_empty() || id == "null" {
                 return Err("invalid tool call ID".into());
             }
             let (orig_idx, result) = by_id.remove(id).ok_or("duplicate or unmatched tool call ID")?;
-            if orig_idx != idx {
-                reordered = true;
-            }
-            ordered.push(result);
+            ordered.push((orig_idx, result));
             let function = &call["function"];
             self.text.push_str("[TOOL_CALLS]");
             self.literal(field(function, "name")?);
@@ -127,16 +123,19 @@ impl Rendered {
             self.literal(&python_json(&parsed, false));
         }
         self.text.push_str("</s>");
-        let parsed_results: Vec<Vec<Part>> = ordered
-            .iter()
-            .map(|result| content_parts(result, true))
-            .collect::<Result<_, _>>()?;
-        let image_tool_results = parsed_results
-            .iter()
-            .filter(|parts| parts.iter().any(|p| matches!(p, Part::Image)))
-            .count();
-        if reordered && image_tool_results > 1 {
-            return Err("multimodal tool results must be ordered to match tool_calls".into());
+        let mut parsed_results = Vec::with_capacity(ordered.len());
+        let mut last_image_orig_idx: Option<usize> = None;
+        for (orig_idx, result) in ordered {
+            let mut parts = content_parts(result, true)?;
+            // Inherit `mistral_common` v15 `force_img_first=True` per tool result.
+            force_img_first(&mut parts);
+            if parts.iter().any(|p| matches!(p, Part::Image)) {
+                if last_image_orig_idx.is_some_and(|prev| orig_idx < prev) {
+                    return Err("multimodal tool results must be ordered to match tool_calls".into());
+                }
+                last_image_orig_idx = Some(orig_idx);
+            }
+            parsed_results.push(parts);
         }
         for parts in &parsed_results {
             self.wrapped_parts("[TOOL_RESULTS]", parts, "[/TOOL_RESULTS]");
@@ -204,6 +203,14 @@ fn content_parts(message: &Value, allow_images: bool) -> Result<Vec<Part>, Strin
     }
 }
 
+/// Match `mistral_common` v15 (`force_img_first=True`): when a 2-part user turn or tool
+/// result has `[text, image]`, emit `[IMG]` before the text.
+fn force_img_first(parts: &mut [Part]) {
+    if parts.len() == 2 && matches!(parts[0], Part::Text(_)) && matches!(parts[1], Part::Image) {
+        parts.swap(0, 1);
+    }
+}
+
 /// Aggregate consecutive user messages matching `mistral_common` v15 / `mistral_large4.jinja`:
 /// adjacent text chunks within one message join directly; text runs across consecutive user
 /// messages join with `\n\n`; a 2-part `[text, image]` user turn reorders image first.
@@ -237,10 +244,7 @@ fn aggregate_user_parts(group: &[&Value]) -> Result<Vec<Part>, String> {
         }
     }
     flush_runs(&mut text_runs, &mut parts);
-    // Match `mistral_common` v15: when a user turn has exactly [text, image], emit [IMG] first.
-    if parts.len() == 2 && matches!(parts[0], Part::Text(_)) && matches!(parts[1], Part::Image) {
-        parts.swap(0, 1);
-    }
+    force_img_first(&mut parts);
     Ok(parts)
 }
 
@@ -614,6 +618,72 @@ mod tests {
             ]
         });
         let err = render(&reordered_tools, &opts, &settings).unwrap_err();
+        assert!(err.contains("ordered to match tool_calls"), "{err}");
+
+        // Finding #5: text-first [text, image] tool result swaps to [IMG]text (force_img_first=True),
+        // matching [image, text] tool results.
+        let text_first_tool = json!({
+            "messages": [
+                {"role": "user", "content": "Fetch chart"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "chart", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": [
+                    {"type": "text", "text": "Chart ready"},
+                    img_part()
+                ]}
+            ]
+        });
+        let rendered_tf = render(&text_first_tool, &opts, &settings).unwrap();
+        assert!(
+            rendered_tf.text.ends_with("[TOOL_RESULTS][IMG]Chart ready[/TOOL_RESULTS]"),
+            "text-first tool result must emit [IMG] first: {}",
+            rendered_tf.text
+        );
+        let tf_img_pos = rendered_tf.text.rfind("[IMG]").unwrap();
+        assert!(rendered_tf.literals.iter().all(|r| r.end <= tf_img_pos || r.start >= tf_img_pos + 5));
+        let tf_txt_pos = rendered_tf.text.rfind("Chart ready").unwrap();
+        assert!(rendered_tf.literals.iter().any(|r| r.start <= tf_txt_pos && r.end >= tf_txt_pos + "Chart ready".len()));
+
+        // Finding #6: reordering only text-only tool results while keeping image-bearing tool
+        // results in matching relative order stays valid (images remain aligned with [IMG] markers).
+        let text_moved_tools = json!({
+            "messages": [
+                {"role": "user", "content": "Compare charts and status"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "chart", "arguments": "{\"id\":1}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "chart", "arguments": "{\"id\":2}"}},
+                    {"id": "c3", "type": "function", "function": {"name": "status", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c3", "content": "ok"},
+                {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "first"}, img_part()]},
+                {"role": "tool", "tool_call_id": "c2", "content": [img_part(), {"type": "text", "text": "second"}]}
+            ]
+        });
+        let rendered_tm = render(&text_moved_tools, &opts, &settings).unwrap();
+        assert!(
+            rendered_tm.text.ends_with(
+                "[TOOL_RESULTS][IMG]first[/TOOL_RESULTS][TOOL_RESULTS][IMG]second[/TOOL_RESULTS][TOOL_RESULTS]ok[/TOOL_RESULTS]"
+            ),
+            "text-only tool move with preserved image relative order must succeed: {}",
+            rendered_tm.text
+        );
+
+        // Image-bearing tool results swapped across a text-only result still fail closed.
+        let images_swapped_with_text = json!({
+            "messages": [
+                {"role": "user", "content": "Compare charts and status"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "chart", "arguments": "{\"id\":1}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "chart", "arguments": "{\"id\":2}"}},
+                    {"id": "c3", "type": "function", "function": {"name": "status", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c2", "content": [img_part()]},
+                {"role": "tool", "tool_call_id": "c3", "content": "ok"},
+                {"role": "tool", "tool_call_id": "c1", "content": [img_part()]}
+            ]
+        });
+        let err = render(&images_swapped_with_text, &opts, &settings).unwrap_err();
         assert!(err.contains("ordered to match tool_calls"), "{err}");
     }
 }

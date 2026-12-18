@@ -3996,7 +3996,7 @@ else: raise ValueError("idle-host launch needs an explicit inventory")
       vision_peers+=("$(get "SPARK_${encoder_rank}_LANE_A"):$encoder_port")
     done
     family_args+=(--vision-peers "$(IFS=,; printf '%s' "${vision_peers[*]}")" --encoder-plan-hash "$encoder_hash" --encoder-revision "$revision")
-    if [[ "$family" == glm5_flash || "$family" == qwen4_moe || "$family" == qwen4 ]]; then
+    if [[ "$family" == glm5_flash || "$family" == qwen4_moe || "$family" == qwen4 || "$family" == nemochonk ]]; then
       # Internal plan-derived physical identities, never a user configuration key.
       family_args+=(--vision-peer-ranks "$(IFS=,; printf '%s' "${encoder_ranks[*]}")")
     fi
@@ -4034,9 +4034,16 @@ fi
 if [[ "$family" == qwen4_moe && "$requested_vision" != "$vision" ]]; then
   family_args+=(--requested-vision "$requested_vision")
 fi
+effective_vision_replicas="$vision_replicas"
+if [[ "$vision" == rtx:* || "$vision" == off ]]; then
+  effective_vision_replicas=1
+elif [[ "$vision" == spark:* ]]; then
+  effective_vision_replicas="${#encoder_ranks[@]}"
+fi
 # Replace the original policy with the selected placement, without duplicated flags.
 for ((arg = 0; arg < ${#family_args[@]}; arg++)); do
   [[ "${family_args[arg]}" != --vision ]] || family_args[arg+1]="$vision"
+  [[ "${family_args[arg]}" != --vision-replicas ]] || family_args[arg+1]="$effective_vision_replicas"
   [[ "${family_args[arg]}" != --audio ]] || family_args[arg+1]="$audio"
 done
 peers=()

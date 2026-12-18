@@ -321,4 +321,105 @@ mod tests {
         }
         assert_ne!(ids[0], ids[1]);
     }
+
+    #[test]
+    fn nemochonk_pixtral_420px_1536px_and_gelu_flag_encoder_id() {
+        use cuteafd_core::media::{ImageEncodeLimits, ImagePixels};
+        use cuteafd_loader::plan::testing::{t, write_safetensors};
+        use cuteafd_loader_io::media::{vision_contracts::pixtral, ImageFamily, ProcessorConfig};
+
+        let write_snap = |dir: &std::path::Path, dim: usize, max_image_size: usize, tanh_gelu: bool| {
+            let params = serde_json::json!({
+                "dim": dim,
+                "norm_eps": 1e-5,
+                "hybrid_layer_pattern": "M-M*",
+                "vision_encoder": {
+                    "hidden_size": 2048,
+                    "intermediate_size": 6144,
+                    "num_hidden_layers": 30,
+                    "num_attention_heads": 16,
+                    "patch_size": 14,
+                    "spatial_merge_size": 2,
+                    "num_channels": 3,
+                    "image_size": max_image_size,
+                    "max_image_size": max_image_size,
+                    "rope_theta": 10000.0,
+                    "add_pre_mm_projector_layer_norm": true,
+                    "adapter_bias": false,
+                    "projector_gelu_tanh_approximate": tanh_gelu,
+                    "image_token_id": 10,
+                    "image_break_token_id": 12,
+                    "image_end_token_id": 13
+                }
+            });
+            std::fs::write(dir.join("params.json"), params.to_string()).unwrap();
+            let contract = pixtral::NemoChonkPixtralContract::from_params(&params).unwrap();
+            let mut tensors: Vec<_> = contract
+                .tower_tensors()
+                .into_iter()
+                .map(|(name, shape)| t(&name, "BF16", &shape))
+                .collect();
+            tensors.push(t("tok_embeddings.weight", "BF16", &[64, dim]));
+            write_safetensors(&dir.join("consolidated-00001-of-00001.safetensors"), &tensors);
+            let weight_map: serde_json::Map<String, serde_json::Value> = tensors
+                .iter()
+                .map(|(name, _, _)| (name.clone(), serde_json::json!("consolidated-00001-of-00001.safetensors")))
+                .collect();
+            std::fs::write(
+                dir.join("consolidated.safetensors.index.json"),
+                serde_json::json!({ "weight_map": weight_map }).to_string(),
+            )
+            .unwrap();
+            contract
+        };
+
+        // 1. 420px: span=240, contract max_merged=225 (15x15). Fixed-55 inversion used to yield
+        //    5x47=235 and fail nemochonk_pixtral; contract-bounded inversion admits 225 cleanly
+        //    and rejects 5x47=235 both in TowerSpec::nemochonk_pixtral and in LocalEncoder limits.
+        let dir420 = tempfile::tempdir().unwrap();
+        let c420 = write_snap(dir420.path(), 3072, 420, true);
+        assert_eq!((c420.merged_edge(), c420.max_merged_tokens(), c420.max_span_tokens()), (15, 225, 240));
+        let proc420 = ProcessorConfig::from_snapshot(dir420.path(), ImageFamily::Mistral).unwrap();
+        assert_eq!(proc420.max_image_tokens, 240);
+        let spec420 = TowerSpec::from_snapshot(dir420.path(), proc420.max_image_tokens).unwrap();
+        assert_eq!(spec420.native.max_tokens, 225);
+        assert!(TowerSpec::nemochonk_pixtral(dir420.path(), 235).is_err());
+
+        // Local/remote encode limits built from `spec.native.max_tokens` (225) accept 15x15
+        // (30x30 patches = 900, span 240) and reject 5x47 (10x94 patches = 940 > 900, span 240).
+        let local_max = spec420.native.max_tokens as usize;
+        let limits420 = ImageEncodeLimits {
+            max_patches: (local_max * 4) as u32,
+            max_output_rows: proc420.max_image_tokens.max(local_max) as u32,
+            max_canvas_pixels: (local_max as u64) * 4 * 196,
+            geometry: proc420.token_geometry(),
+        };
+        assert!(limits420.validate([1, 30, 30], ImagePixels::full(420, 420), 240, 420 * 420 * 3).is_ok());
+        assert!(limits420.validate([1, 10, 94], ImagePixels::full(1316, 140), 240, 1316 * 140 * 3).is_err());
+
+        let hs420 = super::super::worker::image_handshake(&spec420, &proc420, spec420.encoder_id("rev420", 121), [0x22; 32]);
+        assert_eq!((hs420.max_patches, hs420.max_output_rows), (225 * 4, 240));
+
+        // 2. 1536px: ceil(1536 / 28) = 55 -> span=3080, merged=3025 (matches contract + processor).
+        let dir1536 = tempfile::tempdir().unwrap();
+        let c1536 = write_snap(dir1536.path(), 5632, 1536, true);
+        assert_eq!((c1536.merged_edge(), c1536.max_merged_tokens(), c1536.max_span_tokens()), (55, 3025, 3080));
+        let proc1536 = ProcessorConfig::from_snapshot(dir1536.path(), ImageFamily::Mistral).unwrap();
+        assert_eq!(proc1536.max_image_tokens, 3080);
+        let spec1536 = TowerSpec::from_snapshot(dir1536.path(), proc1536.max_image_tokens).unwrap();
+        assert_eq!(spec1536.native.max_tokens, 3025);
+
+        // 3. Finding #7: encoder_id hashes the actual GELU bit (`geometry_reserved & 1`),
+        //    distinguishing `projector_gelu_tanh_approximate=true` (bits=3) from `false` (bits=2).
+        let dir_erf = tempfile::tempdir().unwrap();
+        write_snap(dir_erf.path(), 3072, 420, false);
+        let spec_erf = TowerSpec::from_snapshot(dir_erf.path(), 240).unwrap();
+        assert_eq!(spec420.native.geometry_reserved, 3);
+        assert_eq!(spec_erf.native.geometry_reserved, 2);
+        assert_ne!(
+            spec420.encoder_id("rev-same", 121),
+            spec_erf.encoder_id("rev-same", 121),
+            "encoder_id must distinguish tanh-GELU vs exact-erf GELU"
+        );
+    }
 }

@@ -29,13 +29,20 @@ pub const MAX_SPAN_TOKENS: usize = MAX_SIDE * (MAX_SIDE + 1);
 const CHUNK: u64 = 4096;
 const BLAS_BYTES: u64 = 4 << 20;
 
+/// Largest merged `[IMG]` row count of any `h x w` grid (`1 <= h, w <= max_edge`) whose LM span
+/// `h * (w + 1)` fits within `span_tokens`.
+pub fn merged_capacity_for_edge(span_tokens: usize, max_edge: usize) -> usize {
+    let edge = max_edge.min(MAX_SIDE);
+    (1..=edge)
+        .map(|h| h * (span_tokens / h).saturating_sub(1).min(edge))
+        .max()
+        .unwrap_or(0)
+}
+
 /// Largest merged `[IMG]` row count of any `h x w` grid (`h, w <= 55`) whose LM span
 /// `h * (w + 1)` fits within `span_tokens`.
 pub fn merged_capacity(span_tokens: usize) -> usize {
-    (1..=MAX_SIDE)
-        .map(|h| h * (span_tokens / h).saturating_sub(1).min(MAX_SIDE))
-        .max()
-        .unwrap_or(0)
+    merged_capacity_for_edge(span_tokens, MAX_SIDE)
 }
 
 /// Axial frequencies in Pixtral's interleaved order: `inv_freq[0::2]` (height)
@@ -193,6 +200,12 @@ impl NemoChonkPixtralContract {
     pub fn max_span_tokens(&self) -> usize {
         let edge = self.merged_edge();
         edge * (edge + 1)
+    }
+
+    /// Largest merged `[IMG]` row count of any grid bounded on BOTH axes by `self.merged_edge()`
+    /// whose LM span `h * (w + 1)` fits within `span_tokens`.
+    pub fn merged_capacity(&self, span_tokens: usize) -> usize {
+        merged_capacity_for_edge(span_tokens, self.merged_edge())
     }
 
     /// Every tower tensor in native packing order with its BF16 shape (276 tensors).
@@ -394,5 +407,33 @@ mod tests {
         assert!(scratch_bytes(3025, 5632).unwrap() > scratch_bytes(3025, 3072).unwrap());
         assert!(scratch_bytes(0, 3072).is_err());
         assert!(scratch_bytes(3026, 3072).is_err());
+    }
+
+    #[test]
+    fn merged_capacity_respects_contract_edge_at_420px_and_ceils_1536px() {
+        // 420px -> 15 cells per axis -> max_merged = 225, max_span = 240.
+        // Unbounded 55-cell inversion permits 5x47=235, which exceeds 15 cells on the width axis;
+        // contract-bounded inversion caps BOTH axes at 15 and yields 225.
+        let mut p420 = sample_params(3072);
+        p420["vision_encoder"]["image_size"] = json!(420);
+        p420["vision_encoder"]["max_image_size"] = json!(420);
+        let c420 = NemoChonkPixtralContract::from_params(&p420).unwrap();
+        assert_eq!(c420.merged_edge(), 15);
+        assert_eq!(c420.max_merged_tokens(), 225);
+        assert_eq!(c420.max_span_tokens(), 240);
+        assert_eq!(merged_capacity(240), 235);
+        assert_eq!(c420.merged_capacity(240), 225);
+        assert_eq!(c420.merged_capacity(3080), 225);
+        assert_eq!(merged_capacity_for_edge(240, 15), 225);
+
+        // 1536px -> ceil(1536 / 28) = 55 (not floor 54) -> max_merged = 3025, max_span = 3080.
+        let mut p1536 = sample_params(5632);
+        p1536["vision_encoder"]["image_size"] = json!(1536);
+        p1536["vision_encoder"]["max_image_size"] = json!(1536);
+        let c1536 = NemoChonkPixtralContract::from_params(&p1536).unwrap();
+        assert_eq!(c1536.merged_edge(), 55);
+        assert_eq!(c1536.max_merged_tokens(), 3025);
+        assert_eq!(c1536.max_span_tokens(), 3080);
+        assert_eq!(c1536.merged_capacity(3080), 3025);
     }
 }

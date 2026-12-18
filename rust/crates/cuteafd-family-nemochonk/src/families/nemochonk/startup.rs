@@ -46,7 +46,7 @@ use cuteafd_transport::{
 };
 use cuteafd_loader_plan::plan::{
     encoder::{EncoderKind, EncoderPlacement},
-    MediaMode, PlanInput,
+    PlanInput,
 };
 use std::{
     collections::BTreeSet,
@@ -132,6 +132,44 @@ pub(super) struct Runtime<'r, 'a> {
     pub check_usage: &'r dyn Fn() -> Result<()>,
 }
 
+/// Enforce exact physical Spark rank agreement between launcher `--vision-peer-ranks`
+/// and the live placement solve before connecting to remote vision encoders.
+pub(super) fn verify_vision_placement(
+    resolved: &Resolved,
+    vision_peers: &[std::net::SocketAddr],
+    placement: Option<&EncoderPlacement>,
+) -> Result<()> {
+    if let Some(expected_ranks) = resolved.vision_peer_ranks.as_deref() {
+        let actual_ranks = placement
+            .map(EncoderPlacement::spark_ranks)
+            .unwrap_or_default();
+        ensure!(
+            actual_ranks == expected_ranks,
+            "NemoChonk solved vision Spark ranks {actual_ranks:?} differ from --vision-peer-ranks {expected_ranks:?}"
+        );
+    }
+    if let Some(vp) = placement.filter(|p| matches!(p.kind, EncoderKind::Spark { .. })) {
+        let ranks = vp.spark_ranks();
+        ensure!(
+            vision_peers.len() == ranks.len(),
+            "NemoChonk Spark vision requires {} --vision-peers for ranks {ranks:?}, got {}",
+            ranks.len(),
+            vision_peers.len()
+        );
+        if ranks.len() > 1 {
+            let bound = resolved
+                .vision_peer_ranks
+                .as_deref()
+                .context("NemoChonk multi-replica Spark vision requires --vision-peer-ranks")?;
+            ensure!(
+                bound == ranks.as_slice(),
+                "NemoChonk solved vision Spark ranks {ranks:?} differ from --vision-peer-ranks {bound:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn check_device(info: &cuteafd_ffi::CuteafdCudaDeviceInfo) -> Result<()> {
     ensure!(
         info.cuda_available != 0
@@ -215,6 +253,7 @@ fn settings(
         mtp: resolved.mtp > 0,
         vision: resolved.vision,
         vision_replicas: resolved.vision_replicas,
+        vision_peer_ranks: resolved.vision_peer_ranks.clone(),
         media_cache_bytes,
         graphs: false,
         host_prefix: None,
@@ -517,6 +556,11 @@ pub(super) fn with_runtime<T>(
 
     // Mount bundled Pixtral 30L still tower (Spark-first when Sparks are admitted, RTX fallback
     // when local, Off when disabled/unadmitted) before measuring remaining local expert budget.
+    verify_vision_placement(
+        &resolved,
+        &args.engine.media.vision_peers,
+        vision_placement.as_ref(),
+    )?;
     let media_cache = if vision_placement
         .as_ref()
         .is_some_and(EncoderPlacement::vision_on)
@@ -1021,8 +1065,9 @@ mod tests {
             kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats::DEFAULT,
             onboard: p::Pin::Exact(onboard as u64),
             mtp: true,
-            vision: MediaMode::Off,
+            vision: cuteafd_loader_plan::plan::MediaMode::Off,
             vision_replicas: 1,
+            vision_peer_ranks: None,
             media_cache_bytes: 0,
             graphs: false,
             host_prefix: None,
@@ -1149,5 +1194,54 @@ mod tests {
         assert!(admission.reconcile_for_test(&make_reports(0, 0, 0, "sm_120", 48)).is_err());
         assert!(admission.reconcile_for_test(&make_reports(0, 0, 0, "sm_121", 47)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn verify_vision_placement_rejects_secondary_spark_rank_drift() {
+        use super::super::options::{resolve, tests::flash_config, Args};
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let flash = flash_config();
+        let cli = Cli::try_parse_from([
+            "nemochonk",
+            "--host-cache-bytes", "0",
+            "--vision", "spark:0",
+            "--vision-replicas", "2",
+            "--vision-peers", "10.0.0.1:19442,10.0.0.2:19442",
+            "--vision-peer-ranks", "0,1",
+        ])
+        .unwrap();
+        let resolved = resolve(&cli.args, &flash, true, 3).unwrap();
+        let peers = cli.args.media.vision_peers;
+
+        let matching = EncoderPlacement {
+            kind: EncoderKind::Spark { rank: 0 },
+            weights: 1024,
+            scratch: 1024,
+            replicas: vec![1],
+            reason: "test".into(),
+            shortfall: 0,
+        };
+        assert!(verify_vision_placement(&resolved, &peers, Some(&matching)).is_ok());
+
+        // Same replica count (2) and primary (0), but drifted secondary rank [0, 2] MUST fail!
+        let drifted = EncoderPlacement {
+            replicas: vec![2],
+            ..matching.clone()
+        };
+        let err = verify_vision_placement(&resolved, &peers, Some(&drifted)).unwrap_err();
+        assert!(err.to_string().contains("[0, 2]") && err.to_string().contains("[0, 1]"), "{err}");
+
+        // Fallback to RTX when launcher bound Spark peers MUST also fail!
+        let rtx = EncoderPlacement {
+            kind: EncoderKind::Rtx { gpu: 0 },
+            replicas: vec![],
+            ..matching
+        };
+        assert!(verify_vision_placement(&resolved, &peers, Some(&rtx)).is_err());
     }
 }
