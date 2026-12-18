@@ -30,7 +30,7 @@ Each method's contract is its docstring in `_template.py`. The calibration types
 ## Checklist before the first pilot
 
 - [ ] Every tensor has a role, and the audit's byte totals match the download.
-- [ ] `assets` lists the source `LICENSE` and the tokenizer and template files the package must carry.
+- [ ] `assets` lists the source license file (`LICENSE`, or its own name such as `LICENSE.md`) and the tokenizer and template files the package must carry.
 - [ ] MLA: `q_a_proj`, `q_b_proj`, `kv_a_proj_with_mqa` and `o_proj` are core; only the absorbed `kv_b_proj` is native. An indexer's own `wq_b` is a different tensor and stays native with the indexer.
 - [ ] Top-k, the routing function (softmax or sigmoid, biases, scaling) and the ranking score are taken from the reference, not from another family.
 - [ ] Thinking mode and template date are in `chat`, as values the checkpoint's template accepts.

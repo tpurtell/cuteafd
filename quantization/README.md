@@ -249,7 +249,7 @@ when that fails, so the same command resumes after a crash at any point (`mcq/re
 
 | Step | What it does | Done when |
 |---|---|---|
-| `card` | Writes the card as the package's `README.md`; checks its front matter and the source `LICENSE` | `README.md` is the card; another one is refused |
+| `card` | Writes the card as the package's `README.md`; checks its front matter and the source license file (`LICENSE` or `LICENSE.<ext>`) | `README.md` is the card; another one is refused |
 | `baseline` | `sha256sum` of every package file, niced, one at a time, into `packages/NAME/NAME.sha256` (`--baseline` names another file). These are the LFS ids; nothing rereads the weights for hashing afterwards | The baseline names exactly the package's files |
 | `verify` | `verify --baseline` in the dev container under the host's GPU lock | A verification of exactly this package with every package check passed |
 | `publish` | Public HTTP LFS, Xet off, 16 workers, 48 files per verified commit; resumes without resending a committed file. A private repository is refused | A passed public receipt for this repository and baseline |

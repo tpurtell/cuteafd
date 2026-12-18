@@ -420,6 +420,21 @@ def test_nothing_is_removed_when_any_check_fails(world, monkeypatch, failure):
     everything_kept(world)
 
 
+def test_the_license_file_keeps_the_source_name(world):
+    (world.package / "LICENSE").rename(world.package / "LICENSE.md")    # NemoChonk's source names it so
+    world.files = sorted(path.name for path in world.package.iterdir()) + ["README.md"]
+    assert world.make().run()["status"] == "released"
+    assert_released(world)
+
+
+def test_a_package_without_a_license_file_is_refused(world):
+    (world.package / "LICENSE").unlink()
+    with pytest.raises(release.Refused, match="no license file"):
+        world.make().run()
+    everything_kept(world)
+    assert not world.api.adds
+
+
 def test_discard_must_name_another_package_of_the_run(world):
     for names in ([NAME], ["Not-In-The-Run"]):
         with pytest.raises(release.Refused, match="--discard"):

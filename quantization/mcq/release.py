@@ -6,8 +6,9 @@ one command. Each step checks its own receipt first and runs only when that chec
 resumes after a crash at any point:
 
 1. ``card``: the approved card becomes the package's ``README.md`` (front matter: ``library_name: cuteafd``,
-   ``base_model``, ``license``, tags ``exl3`` and ``mixture-of-experts``; the source ``LICENSE`` is in the package).
-   A different ``README.md`` already there is refused.
+   ``base_model``, ``license``, tags ``exl3`` and ``mixture-of-experts``; the source's license file, ``LICENSE`` or
+   ``LICENSE.<ext>`` such as NemoChonk's ``LICENSE.md``, is in the package). A different ``README.md`` already there
+   is refused.
 2. ``baseline``: ``sha256sum`` of every package file, niced, one file at a time, into
    ``RUN_ROOT/packages/NAME/NAME.sha256`` (or ``--baseline``), the LFS ids ``publish`` uses.
 3. ``verify``: ``mcq verify --baseline`` in the dev container under this host's GPU lock (held for this step
@@ -192,8 +193,8 @@ class Release:
 
     def check_card(self):
         check_card(self.card)
-        if not (self.output / "LICENSE").is_file():
-            raise Refused(f"the package has no LICENSE: {self.output}")
+        if not any(path.stem == "LICENSE" and path.is_file() for path in self.output.iterdir()):
+            raise Refused(f"the package has no license file (LICENSE or LICENSE.<ext>): {self.output}")
         readme = self.output / "README.md"
         if not readme.is_file():
             return "README.md is not in the package"
