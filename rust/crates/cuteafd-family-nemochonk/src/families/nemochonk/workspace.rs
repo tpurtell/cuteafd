@@ -4,10 +4,10 @@
 use super::state::owner;
 use crate::shared::memory::{
     device::{Allocation, Device},
-    Tag,
+    HostAllocation, Tag,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_nemochonk::families::nemochonk::{
     cache::align,
     config::NemoChonkConfig,
@@ -261,6 +261,131 @@ impl Stage {
     }
 }
 
+/// Per-step pinned host staging (`nemochonk.mtp.draft.staging`) for device-side MTP
+/// drafting (`step = 0..MTP_MAX_DRAFTS`): each step owns disjoint pinned slices for
+/// every host-written MTP plane so depth-3 enqueue issues asynchronous H2D copies into
+/// the fixed graphed device operands with zero inter-step `cudaEventSynchronize` waits.
+pub struct MtpDraftStaging<'a> {
+    allocation: HostAllocation<'a>,
+    step_stride: usize,
+    planes: BTreeMap<&'static str, (usize, usize)>,
+}
+
+impl<'a> MtpDraftStaging<'a> {
+    pub fn allocate(
+        library: &'a NativeLibrary,
+        cfg: &NemoChonkConfig,
+        context: usize,
+        decode_rows: usize,
+    ) -> Result<Self> {
+        let step_planes =
+            workspace::mtp_draft_staging_step_planes(cfg, decode_rows as u64, context as u64)?;
+        let (carved, step_stride) = carve_list(&step_planes)?;
+        let expected_step =
+            workspace::mtp_draft_staging_step_bytes(cfg, decode_rows as u64, context as u64)?;
+        ensure!(
+            step_stride as u64 == expected_step,
+            "NemoChonk MTP draft staging step carves {step_stride} B of a {expected_step} B charge"
+        );
+        let steps = usize::try_from(workspace::MTP_MAX_DRAFTS)?;
+        let total = step_stride
+            .checked_mul(steps)
+            .context("NemoChonk MTP draft staging total overflows")?;
+        let charged = workspace::mtp_draft_staging_bytes(cfg, decode_rows as u64, context as u64)?;
+        ensure!(
+            total as u64 == charged,
+            "NemoChonk MTP draft staging carves {total} B of a {charged} B charge"
+        );
+        let allocation = HostAllocation::new(library, total, Tag::staging("nemochonk.mtp.draft.staging"))?;
+        let planes = carved
+            .into_iter()
+            .map(|(name, offset, bytes)| (name, (offset, bytes)))
+            .collect();
+        Ok(Self {
+            allocation,
+            step_stride,
+            planes,
+        })
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.allocation.buffer.bytes
+    }
+
+    pub fn step_range(&self, step: usize, plane: &'static str) -> Result<(usize, usize)> {
+        let steps = usize::try_from(workspace::MTP_MAX_DRAFTS)?;
+        ensure!(
+            step < steps,
+            "NemoChonk MTP draft staging step {step} outside 0..{steps}"
+        );
+        let &(offset, bytes) = self.planes.get(plane).ok_or(WorkspaceError::Plane {
+            owner: "nemochonk.mtp.draft.staging",
+            plane,
+        })?;
+        let start = step
+            .checked_mul(self.step_stride)
+            .and_then(|base| base.checked_add(offset))
+            .context("NemoChonk MTP draft staging offset overflow")?;
+        ensure!(
+            start
+                .checked_add(bytes)
+                .is_some_and(|end| end <= self.allocation.buffer.bytes),
+            "NemoChonk MTP draft staging range exceeds allocation"
+        );
+        Ok((start, bytes))
+    }
+
+    /// Copy `data` into step `step`'s disjoint pinned slice for `plane` and enqueue an
+    /// asynchronous H2D copy into `dst` on `stream` without host synchronization.
+    ///
+    /// # Safety
+    /// - `dst` and `stream` belong to the current device and remain live through stream drain.
+    /// - No live GPU copy reads step `step`'s `plane` slice (each step `0..MTP_MAX_DRAFTS`
+    ///   is used at most once per draft round and all consumer streams drain before reuse/drop).
+    /// - Prior readers of `dst` are ordered before this copy on `stream`.
+    pub unsafe fn upload(
+        &self,
+        library: &NativeLibrary,
+        step: usize,
+        plane: &'static str,
+        dst: Buffer,
+        data: &[u8],
+        stream: *mut std::ffi::c_void,
+    ) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let (start, capacity) = self.step_range(step, plane)?;
+        ensure!(
+            data.len() <= capacity && data.len() <= dst.bytes,
+            "NemoChonk MTP draft staging step {step} plane {plane} upload of {} B exceeds {capacity}/{} B",
+            data.len(),
+            dst.bytes
+        );
+        let host_ptr = self.allocation.buffer.ptr.cast::<u8>().wrapping_add(start);
+        // SAFETY: `[start..start + data.len())` lies inside the live pinned allocation and is
+        // disjoint from every other step/plane slice and from any live GPU reader.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), host_ptr, data.len());
+        }
+        let src = CuteafdHostBuffer {
+            ptr: host_ptr.cast(),
+            bytes: data.len(),
+            ..self.allocation.buffer
+        };
+        // SAFETY: pinned `src` survives until the round drains consumer streams; `dst` is ordered on `stream`.
+        unsafe { library.copy_host_buffer_h2d_async(dst, src, data.len(), stream) }
+            .with_context(|| format!("NemoChonk MTP draft step {step} staging upload of {plane}"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn slice(&self, step: usize, plane: &'static str, len: usize) -> Result<&[u8]> {
+        let (start, capacity) = self.step_range(step, plane)?;
+        ensure!(len <= capacity, "slice {len} exceeds {capacity}");
+        Ok(&self.allocation.bytes()[start..start + len])
+    }
+}
+
 /// GDP decode core scratch (`nemochonk.r{g}.gdp.scratch`), checked against manifest scratch.
 pub fn gdp_scratch<'a>(
     device: Device<'a>,
@@ -308,6 +433,14 @@ mod tests {
         assert_eq!(carve(&step, Phase::Prefill, 4096)?.1 as u64, step.unit_bytes(4096)?);
         let mtp_list = workspace::mtp_planes(&cfg, 64, 4096, 1_048_576)?;
         assert_eq!(carve_list(&mtp_list)?.1 as u64, workspace::mtp_bytes(&cfg, 64, 4096, 1_048_576)?);
+        let step_planes = workspace::mtp_draft_staging_step_planes(&cfg, 64, 1_048_576)?;
+        let (step_carved, step_bytes) = carve_list(&step_planes)?;
+        assert_eq!(step_bytes as u64, workspace::mtp_draft_staging_step_bytes(&cfg, 64, 1_048_576)?);
+        assert_eq!(
+            (step_bytes as u64) * workspace::MTP_MAX_DRAFTS,
+            workspace::mtp_draft_staging_bytes(&cfg, 64, 1_048_576)?
+        );
+        assert!(step_carved.windows(2).all(|w| w[0].1 + w[0].2 <= w[1].1 && w[1].1 % 256 == 0));
         Ok(())
     }
 }

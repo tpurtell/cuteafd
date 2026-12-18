@@ -322,7 +322,10 @@ impl VerifyMode {
     }
 }
 
-/// Startup page-table strides warmed for DSA & MTP (`[64, 128]` -> 1..=8,192 tokens on full pools).
+/// Startup page-table strides warmed for DSA & MTP (`[64, 128]` -> `1..=8,192` tokens on full
+/// pools, or `[64, cap]` / `[cap]` on smaller caps). Under `GRAPH_PREWARM=on`, `prewarm_graphs`
+/// seals the bank after warming these widths so wider contexts (`> 8,192` tokens, e.g. stride `256`
+/// or a non-power-of-two cap `> 128`) execute DSA/MTP eagerly with zero steady-state captures.
 pub(super) fn warm_widths(pool: usize, table: usize) -> Vec<usize> {
     let cap = pool.min(table).max(1);
     let w0 = decode_page_stride(1, pool, table);
@@ -1847,8 +1850,11 @@ impl<'a> NemoChonkExecution<'a> {
         Ok(())
     }
 
-    /// Startup capture-only prewarm of all reachable rank-local decode, verify, and MTP graph
-    /// geometries over final persistent operands. Respects `GRAPH_PREWARM=off` (no-op).
+    /// Startup capture-only prewarm of the admitted rank-local decode, verify, and MTP graph
+    /// working set (`warm_widths`, `<= 8,192` tokens on full pools) over final persistent operands.
+    /// Under `GRAPH_PREWARM=on`, seals the graph bank upon completion so any unwarmed shape
+    /// (e.g. token `8193+` / stride `> 128`) executes eagerly with zero steady-state captures.
+    /// Respects `GRAPH_PREWARM=off` (no-op; leaves the bank unsealed for lazy first-miss capture).
     pub fn prewarm_graphs(&mut self) -> Result<()> {
         if !self.graphs.as_ref().is_some_and(JoinedGraphs::attached) {
             return Ok(());
@@ -1949,11 +1955,15 @@ impl<'a> NemoChonkExecution<'a> {
                 }
             }
         }
+        if let Some(graphs) = &self.graphs {
+            graphs.seal_prewarmed();
+        }
         tracing::info!(
             captures = self.graphs.as_ref().map_or(0, JoinedGraphs::progress),
             widths = ?widths,
             slots,
             verify_shapes = verify_rows.len(),
+            sealed = true,
             "NemoChonk graph prewarm complete"
         );
         Ok(())
@@ -2645,7 +2655,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -2747,47 +2757,81 @@ mod tests {
     }
 
     #[derive(Debug, Clone, Copy)]
+    enum WaitMode {
+        /// Combined wait + consume payload (`execution.rs` high-level protocol).
+        Read,
+        /// Combined wait + consume signal-only ack (`execution.rs` high-level protocol).
+        Ack,
+        /// Standalone wait (`plan.rs` `JoinOp::PeerWait`): marks payload readable ONLY when
+        /// the popped publication carried a payload; a later `StreamOp::Read` consumes it.
+        Split,
+    }
+
+    #[derive(Debug, Clone, Copy)]
     enum StreamOp {
         /// Write peer's `recv[1 - rank][slot]` payload (when `payload == true`) and advance its flag.
         Push { slot: usize, payload: bool },
-        /// Wait for local `flag[rank][slot]` to advance; consumes `recv[rank][slot]` when `read == true`.
-        Wait { slot: usize, read: bool },
+        /// Wait for local `flag[rank][slot]` to advance.
+        Wait { slot: usize, mode: WaitMode },
+        /// Consume a previously awaited payload from `recv[rank][slot]` (split `Wait` + `Read` mode).
+        Read { slot: usize },
     }
 
     /// Formal FIFO dual-stream simulator proving BOTH deadlock freedom and zero receive-slot
     /// overwrite hazards (every payload push into `recv[dst][slot]` MUST be causally ordered after
-    /// `dst`'s prior read of `recv[dst][slot]` via a `dst -> src` handshake!).
-    struct Tp2ProtocolSim {
+    /// `dst`'s prior read of `recv[dst][slot]` via a `dst -> src` handshake, signal-only waits never
+    /// mark a slot readable, and every read clears both readiness and physical unread occupancy).
+    /// Shared by `execution.rs` (high-level prefill/decode protocol) and `plan.rs` (`StepPlan`).
+    pub(crate) struct Tp2ProtocolSim {
         slots: usize,
         streams: [Vec<StreamOp>; 2],
     }
 
     impl Tp2ProtocolSim {
-        fn new(waves: usize) -> Self {
+        pub(crate) fn new(waves: usize) -> Self {
             Self {
                 slots: usize::try_from(loader_ws::peer_slots(waves as u64)).unwrap(),
                 streams: [Vec::new(), Vec::new()],
             }
         }
 
-        fn push(&mut self, from: usize, slot: usize) {
+        pub(crate) fn push(&mut self, from: usize, slot: usize) {
             assert!(slot < self.slots);
             self.streams[from].push(StreamOp::Push { slot, payload: true });
         }
 
-        fn signal(&mut self, from: usize, slot: usize) {
+        pub(crate) fn signal(&mut self, from: usize, slot: usize) {
             assert!(slot < self.slots);
             self.streams[from].push(StreamOp::Push { slot, payload: false });
         }
 
-        fn wait_read(&mut self, at: usize, slot: usize) {
+        pub(crate) fn wait_read(&mut self, at: usize, slot: usize) {
             assert!(slot < self.slots);
-            self.streams[at].push(StreamOp::Wait { slot, read: true });
+            self.streams[at].push(StreamOp::Wait {
+                slot,
+                mode: WaitMode::Read,
+            });
         }
 
-        fn wait_ack(&mut self, at: usize, slot: usize) {
+        pub(crate) fn wait_ack(&mut self, at: usize, slot: usize) {
             assert!(slot < self.slots);
-            self.streams[at].push(StreamOp::Wait { slot, read: false });
+            self.streams[at].push(StreamOp::Wait {
+                slot,
+                mode: WaitMode::Ack,
+            });
+        }
+
+        pub(crate) fn wait(&mut self, at: usize, slot: usize) {
+            assert!(slot < self.slots);
+            self.streams[at].push(StreamOp::Wait {
+                slot,
+                mode: WaitMode::Split,
+            });
+        }
+
+        pub(crate) fn read(&mut self, at: usize, slot: usize) {
+            assert!(slot < self.slots);
+            self.streams[at].push(StreamOp::Read { slot });
         }
 
         fn emit_entry(&mut self, lane: usize) {
@@ -2881,13 +2925,13 @@ mod tests {
         }
 
         /// Verify deadlock freedom and causal slot-reuse safety using vector clocks `[clock0, clock1]`.
-        fn verify(self) {
+        pub(crate) fn verify(self) {
             if let Err(err) = self.try_verify() {
                 panic!("{err:#}");
             }
         }
 
-        fn try_verify(self) -> Result<()> {
+        pub(crate) fn try_verify(self) -> Result<()> {
             #[derive(Debug, Clone, Copy)]
             struct Publication {
                 clk: [u64; 2],
@@ -2901,8 +2945,13 @@ mod tests {
                 std::array::from_fn(|_| vec![std::collections::VecDeque::new(); self.slots]);
             // Per (dst_rank, slot): sender vector clock of the currently unread payload in
             // `recv[dst][slot]` (physical single-buffer occupancy; cleared ONLY when that exact
-            // payload publication is consumed by `Wait { read: true }`).
+            // payload publication is consumed by `WaitMode::Read` or `StreamOp::Read`).
             let mut unread: [Vec<Option<[u64; 2]>>; 2] =
+                std::array::from_fn(|_| vec![None; self.slots]);
+            // Per (dst_rank, slot): sender vector clock of a payload publication popped by
+            // `WaitMode::Split` and awaiting its matching `StreamOp::Read` (never set on signals;
+            // cleared on read).
+            let mut awaited_payload: [Vec<Option<[u64; 2]>>; 2] =
                 std::array::from_fn(|_| vec![None; self.slots]);
             // Per (dst_rank, slot): vector clock of `dst_rank` when it last read `recv[dst][slot]`.
             let mut last_read: [Vec<Option<[u64; 2]>>; 2] =
@@ -2944,39 +2993,81 @@ mod tests {
                             pc[r] += 1;
                             progressed = true;
                         }
-                        StreamOp::Wait { slot, read } => {
+                        StreamOp::Wait { slot, mode } => {
                             if let Some(pub_entry) = published[r][slot].pop_front() {
                                 clk[r][r] += 1;
                                 clk[r][0] = clk[r][0].max(pub_entry.clk[0]);
                                 clk[r][1] = clk[r][1].max(pub_entry.clk[1]);
-                                if read {
-                                    ensure!(
-                                        pub_entry.payload,
-                                        "PROTOCOL MISMATCH: rank {r} waited to read recv[{r}][{slot}] \
-                                         at clk={:?} but popped a signal-only publication from clk={:?}",
-                                        clk[r],
-                                        pub_entry.clk
-                                    );
-                                    ensure!(
-                                        unread[r][slot] == Some(pub_entry.clk),
-                                        "PROTOCOL MISMATCH: rank {r} consumed payload from clk={:?} on \
-                                         recv[{r}][{slot}], but unread state was {:?}",
-                                        pub_entry.clk,
-                                        unread[r][slot]
-                                    );
-                                    unread[r][slot] = None;
-                                    last_read[r][slot] = Some(clk[r]);
-                                } else if pub_entry.payload {
-                                    bail!(
-                                        "PROTOCOL MISMATCH: rank {r} executed wait_ack on recv[{r}][{slot}] \
-                                         at clk={:?} but popped an unread payload publication from clk={:?}",
-                                        clk[r],
-                                        pub_entry.clk
-                                    );
+                                match mode {
+                                    WaitMode::Read => {
+                                        ensure!(
+                                            pub_entry.payload,
+                                            "PROTOCOL MISMATCH: rank {r} waited to read recv[{r}][{slot}] \
+                                             at clk={:?} but popped a signal-only publication from clk={:?}",
+                                            clk[r],
+                                            pub_entry.clk
+                                        );
+                                        ensure!(
+                                            awaited_payload[r][slot].is_none(),
+                                            "PROTOCOL MISMATCH: rank {r} executed wait_read on recv[{r}][{slot}] \
+                                             while a prior awaited payload {:?} was unread",
+                                            awaited_payload[r][slot]
+                                        );
+                                        ensure!(
+                                            unread[r][slot] == Some(pub_entry.clk),
+                                            "PROTOCOL MISMATCH: rank {r} consumed payload from clk={:?} on \
+                                             recv[{r}][{slot}], but unread state was {:?}",
+                                            pub_entry.clk,
+                                            unread[r][slot]
+                                        );
+                                        unread[r][slot] = None;
+                                        last_read[r][slot] = Some(clk[r]);
+                                    }
+                                    WaitMode::Ack => {
+                                        if pub_entry.payload {
+                                            bail!(
+                                                "PROTOCOL MISMATCH: rank {r} executed wait_ack on recv[{r}][{slot}] \
+                                                 at clk={:?} but popped an unread payload publication from clk={:?}",
+                                                clk[r],
+                                                pub_entry.clk
+                                            );
+                                        }
+                                    }
+                                    WaitMode::Split => {
+                                        if pub_entry.payload {
+                                            ensure!(
+                                                awaited_payload[r][slot].is_none(),
+                                                "SLOT OVERWRITE HAZARD: rank {r} waited a second payload on \
+                                                 recv[{r}][{slot}] before reading prior payload {:?}",
+                                                awaited_payload[r][slot]
+                                            );
+                                            awaited_payload[r][slot] = Some(pub_entry.clk);
+                                        }
+                                    }
                                 }
                                 pc[r] += 1;
                                 progressed = true;
                             }
+                        }
+                        StreamOp::Read { slot } => {
+                            let Some(pub_clk) = awaited_payload[r][slot].take() else {
+                                bail!(
+                                    "READ WITHOUT PAYLOAD WAIT: rank {r} read recv[{r}][{slot}] at clk={:?} \
+                                     without an unread awaited payload publication",
+                                    clk[r]
+                                );
+                            };
+                            clk[r][r] += 1;
+                            ensure!(
+                                unread[r][slot] == Some(pub_clk),
+                                "PROTOCOL MISMATCH: rank {r} read awaited payload clk={pub_clk:?} on \
+                                 recv[{r}][{slot}], but unread state was {:?}",
+                                unread[r][slot]
+                            );
+                            unread[r][slot] = None;
+                            last_read[r][slot] = Some(clk[r]);
+                            pc[r] += 1;
+                            progressed = true;
                         }
                     }
                 }
@@ -2997,6 +3088,11 @@ mod tests {
                         unread[dst][slot].is_none(),
                         "UNREAD payload remaining on dst={dst} slot={slot} from clk={:?}",
                         unread[dst][slot]
+                    );
+                    ensure!(
+                        awaited_payload[dst][slot].is_none(),
+                        "UNREAD awaited payload remaining on dst={dst} slot={slot} from clk={:?}",
+                        awaited_payload[dst][slot]
                     );
                 }
             }

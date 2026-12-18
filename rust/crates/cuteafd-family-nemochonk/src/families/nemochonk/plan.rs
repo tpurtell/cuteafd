@@ -826,8 +826,8 @@ impl StepPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::families::nemochonk::execution::tests::Tp2ProtocolSim;
     use crate::families::nemochonk::options::tests::{flash_config, nano_config};
-    use std::collections::VecDeque;
 
     #[test]
     fn nano_1x_plan_fuses_into_compact_capturable_sections_with_isolated_dsa() -> Result<()> {
@@ -908,166 +908,110 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Debug, Clone, Copy)]
-    enum SimOp {
-        Push { slot: usize, payload: bool },
-        Wait { slot: usize },
-        Read { slot: usize },
+    fn slot_idx(slot: PeerSlot) -> usize {
+        match slot {
+            PeerSlot::Attn => 0,
+            PeerSlot::Ffn => 1,
+        }
     }
 
-    /// Formal FIFO dual-stream vector-clock verifier running directly over generated `StepPlan`
-    /// chunks AND device-side MTP embedding exchanges.
-    struct PlanProtocolSim {
-        streams: [Vec<SimOp>; 2],
+    fn emit_entry(sim: &mut Tp2ProtocolSim) {
+        sim.push(0, 1);
+        sim.wait(1, 1);
+        sim.read(1, 1);
+        sim.signal(1, 1);
+        sim.wait(0, 1);
     }
 
-    impl PlanProtocolSim {
-        fn new() -> Self {
-            Self {
-                streams: [Vec::new(), Vec::new()],
-            }
-        }
-
-        fn slot_idx(slot: PeerSlot) -> usize {
-            match slot {
-                PeerSlot::Attn => 0,
-                PeerSlot::Ffn => 1,
-            }
-        }
-
-        fn emit_entry(&mut self) {
-            self.streams[0].push(SimOp::Push { slot: 1, payload: true });
-            self.streams[1].push(SimOp::Wait { slot: 1 });
-            self.streams[1].push(SimOp::Read { slot: 1 });
-            self.streams[1].push(SimOp::Push { slot: 1, payload: false });
-            self.streams[0].push(SimOp::Wait { slot: 1 });
-        }
-
-        fn emit_step_plan(&mut self, plan: &StepPlan) {
-            for chunk in &plan.chunks {
-                match chunk {
-                    StepChunk::Section(sec) => {
-                        for op in &sec.ops {
-                            if let Some(slot) = op.reads_peer_slot() {
-                                self.streams[sec.rank].push(SimOp::Read {
-                                    slot: Self::slot_idx(slot),
-                                });
-                            }
-                        }
-                    }
-                    StepChunk::Join(join) => match *join {
-                        JoinOp::PeerPush { from, slot, .. } => {
-                            self.streams[from].push(SimOp::Push {
-                                slot: Self::slot_idx(slot),
-                                payload: true,
-                            });
-                        }
-                        JoinOp::PeerSignal { from, slot } => {
-                            self.streams[from].push(SimOp::Push {
-                                slot: Self::slot_idx(slot),
-                                payload: false,
-                            });
-                        }
-                        JoinOp::PeerWait { at, slot } => {
-                            self.streams[at].push(SimOp::Wait {
-                                slot: Self::slot_idx(slot),
-                            });
-                        }
-                        JoinOp::SparkDispatch { .. } | JoinOp::SparkLand { .. } => {}
-                    },
-                }
-            }
-        }
-
-        /// MTP step 0: host tokens embedded on rank 0 -> pushed to rank 1 on `ffn`.
-        fn emit_mtp_host_embed(&mut self) {
-            self.emit_entry();
-        }
-
-        /// MTP step `s > 0`: device `draft.argmax` on rank 1 -> pushed to rank 0 on `attn` ->
-        /// rank 0 embeds via `embed_device_ids` -> pushed back to rank 1 on `ffn` -> ack `ffn`.
-        fn emit_mtp_device_embed(&mut self) {
-            self.streams[1].push(SimOp::Push { slot: 0, payload: true });
-            self.streams[0].push(SimOp::Wait { slot: 0 });
-            self.streams[0].push(SimOp::Read { slot: 0 });
-            self.streams[0].push(SimOp::Push { slot: 1, payload: true });
-            self.streams[1].push(SimOp::Wait { slot: 1 });
-            self.streams[1].push(SimOp::Read { slot: 1 });
-            self.streams[1].push(SimOp::Push { slot: 1, payload: false });
-            self.streams[0].push(SimOp::Wait { slot: 1 });
-        }
-
-        fn verify(self) {
-            let mut pc = [0usize; 2];
-            let mut clk = [[0u64; 2]; 2];
-            let mut published: [[VecDeque<[u64; 2]>; 2]; 2] = Default::default();
-            let mut last_read: [[Option<[u64; 2]>; 2]; 2] = [[None; 2]; 2];
-            let mut ready_to_read: [[bool; 2]; 2] = [[false; 2]; 2];
-            let happens_before = |a: [u64; 2], b: [u64; 2]| a[0] <= b[0] && a[1] <= b[1];
-
-            while pc[0] < self.streams[0].len() || pc[1] < self.streams[1].len() {
-                let mut progressed = false;
-                for r in 0..2 {
-                    if pc[r] >= self.streams[r].len() {
-                        continue;
-                    }
-                    match self.streams[r][pc[r]] {
-                        SimOp::Push { slot, payload } => {
-                            let dst = 1 - r;
-                            clk[r][r] += 1;
-                            if payload {
-                                if let Some(reader_clk) = last_read[dst][slot] {
-                                    assert!(
-                                        happens_before(reader_clk, clk[r]),
-                                        "SLOT REUSE HAZARD: rank {r} overwrote recv[{dst}][{slot}] at clk={:?} \
-                                         without causal ordering after prior read at {:?}",
-                                        clk[r],
-                                        reader_clk
-                                    );
-                                }
-                            }
-                            published[dst][slot].push_back(clk[r]);
-                            pc[r] += 1;
-                            progressed = true;
-                        }
-                        SimOp::Wait { slot } => {
-                            if let Some(sender_clk) = published[r][slot].pop_front() {
-                                clk[r][r] += 1;
-                                clk[r][0] = clk[r][0].max(sender_clk[0]);
-                                clk[r][1] = clk[r][1].max(sender_clk[1]);
-                                ready_to_read[r][slot] = true;
-                                pc[r] += 1;
-                                progressed = true;
-                            }
-                        }
-                        SimOp::Read { slot } => {
-                            assert!(
-                                ready_to_read[r][slot],
-                                "READ WITHOUT WAIT: rank {r} read recv[{r}][{slot}] before waiting"
-                            );
-                            clk[r][r] += 1;
-                            last_read[r][slot] = Some(clk[r]);
-                            pc[r] += 1;
-                            progressed = true;
+    fn emit_step_plan(sim: &mut Tp2ProtocolSim, plan: &StepPlan) {
+        for chunk in &plan.chunks {
+            match chunk {
+                StepChunk::Section(sec) => {
+                    for op in &sec.ops {
+                        if let Some(slot) = op.reads_peer_slot() {
+                            sim.read(sec.rank, slot_idx(slot));
                         }
                     }
                 }
-                assert!(
-                    progressed,
-                    "DEADLOCK in StepPlan TP2 protocol at pc={pc:?} (r0={:?}, r1={:?})",
-                    self.streams[0].get(pc[0]),
-                    self.streams[1].get(pc[1])
-                );
-            }
-            for dst in 0..2 {
-                for slot in 0..2 {
-                    assert!(
-                        published[dst][slot].is_empty(),
-                        "UNCONSUMED peer publication on dst={dst} slot={slot}"
-                    );
-                }
+                StepChunk::Join(join) => match *join {
+                    JoinOp::PeerPush { from, slot, .. } => sim.push(from, slot_idx(slot)),
+                    JoinOp::PeerSignal { from, slot } => sim.signal(from, slot_idx(slot)),
+                    JoinOp::PeerWait { at, slot } => sim.wait(at, slot_idx(slot)),
+                    JoinOp::SparkDispatch { .. } | JoinOp::SparkLand { .. } => {}
+                },
             }
         }
+    }
+
+    /// MTP step 0: host tokens embedded on rank 0 -> pushed to rank 1 on `ffn`.
+    fn emit_mtp_host_embed(sim: &mut Tp2ProtocolSim) {
+        emit_entry(sim);
+    }
+
+    /// MTP step `s > 0`: device `draft.argmax` on rank 1 -> pushed to rank 0 on `attn` ->
+    /// rank 0 embeds via `embed_device_ids` -> pushed back to rank 1 on `ffn` -> ack `ffn`.
+    fn emit_mtp_device_embed(sim: &mut Tp2ProtocolSim) {
+        sim.push(1, 0);
+        sim.wait(0, 0);
+        sim.read(0, 0);
+        sim.push(0, 1);
+        sim.wait(1, 1);
+        sim.read(1, 1);
+        sim.signal(1, 1);
+        sim.wait(0, 1);
+    }
+
+    #[test]
+    fn step_plan_protocol_sim_rejects_overwrite_signal_read_and_double_read_hazards() {
+
+        // 1. Two payload pushes to the same slot before its first read -> SLOT OVERWRITE HAZARD.
+        let mut sim = Tp2ProtocolSim::new(0);
+        sim.push(0, 0);
+        sim.push(0, 0);
+        sim.signal(0, 1);
+        sim.wait(1, 1);
+        sim.wait(1, 0);
+        sim.read(1, 0);
+        sim.wait(1, 0);
+        sim.read(1, 0);
+        let err = sim.try_verify().unwrap_err();
+        assert!(
+            err.to_string().contains("SLOT OVERWRITE HAZARD"),
+            "expected unread slot overwrite rejection, got: {err:#}"
+        );
+
+        // 2. Signal-only wait MUST NOT mark the receive slot readable.
+        let mut sim = Tp2ProtocolSim::new(0);
+        sim.signal(0, 0);
+        sim.wait(1, 0);
+        sim.read(1, 0);
+        let err = sim.try_verify().unwrap_err();
+        assert!(
+            err.to_string().contains("READ WITHOUT PAYLOAD WAIT"),
+            "expected signal-only wait to reject read, got: {err:#}"
+        );
+
+        // 3. First read MUST clear readiness so a second read without a new payload fails.
+        let mut sim = Tp2ProtocolSim::new(0);
+        sim.push(0, 0);
+        sim.wait(1, 0);
+        sim.read(1, 0);
+        sim.read(1, 0);
+        let err = sim.try_verify().unwrap_err();
+        assert!(
+            err.to_string().contains("READ WITHOUT PAYLOAD WAIT"),
+            "expected double read without new payload to fail, got: {err:#}"
+        );
+
+        // 4. Waiting on a payload publication without reading it leaves unread occupancy.
+        let mut sim = Tp2ProtocolSim::new(0);
+        sim.push(0, 0);
+        sim.wait(1, 0);
+        let err = sim.try_verify().unwrap_err();
+        assert!(
+            err.to_string().contains("UNREAD payload"),
+            "expected unread awaited payload rejection, got: {err:#}"
+        );
     }
 
     #[test]
@@ -1085,15 +1029,15 @@ mod tests {
             let plan = StepPlan::build(&cfg, 2, |sub| {
                 moe_subs.iter().position(|&s| s == sub).is_some_and(|i| i < onboard_count)
             })?;
-            let mut sim = PlanProtocolSim::new();
+            let mut sim = Tp2ProtocolSim::new(0);
             for _ in 0..3 {
-                sim.emit_entry();
-                sim.emit_step_plan(&plan);
+                emit_entry(&mut sim);
+                emit_step_plan(&mut sim, &plan);
                 // MTP catch-up records (host tokens) + 3-step device-side MTP chain (1 host + 2 device embeds)
-                sim.emit_mtp_host_embed();
-                sim.emit_mtp_host_embed();
-                sim.emit_mtp_device_embed();
-                sim.emit_mtp_device_embed();
+                emit_mtp_host_embed(&mut sim);
+                emit_mtp_host_embed(&mut sim);
+                emit_mtp_device_embed(&mut sim);
+                emit_mtp_device_embed(&mut sim);
             }
             sim.verify();
         }

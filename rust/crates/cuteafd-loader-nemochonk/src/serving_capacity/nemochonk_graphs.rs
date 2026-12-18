@@ -70,6 +70,15 @@ pub fn working_set(shape: NemoChonkGraphShape, rank: usize) -> Option<WorkingSet
 //   r1 3,660 execs / 43,500 nodes -> W1=478 MiB, growth=20 MiB (soft=574, hard=614 MiB)
 // - DualSparks (Flash 2×RTX + 2 Sparks): r0 4,588 execs / 48,362 nodes -> W1=584 MiB, growth=24 MiB (soft=702, hard=750 MiB);
 //   r1 4,208 execs / 49,034 nodes -> W1=546 MiB, growth=22 MiB (soft=656, hard=700 MiB)
+//
+// Note on `capture_growth`: despite the field's single-capture terminology, shared device pressure
+// accounting (`shared::decode_graph::device::DeviceCache::apply_soft_pressure`) feeds the full
+// settled step-boundary arena delta (`growth` across all rank-local sections captured before the
+// EventCycles boundary) into `capture_growth_headroom(growth, 2 MiB)` to compute `soft.margin`.
+// Recording `capture_growth = step_growth` (the measured max settled boundary growth rather than an
+// isolated single-section delta) ensures `resolve_working_set` seeds `soft.margin` at or above the
+// largest settled boundary burst, avoiding soft-cap shrink warnings and evictions during prewarm or
+// lazy capture (same shared-accounting convention as `step5_graphs` and `muse_graphs`).
 const MEASURED: [(NemoChonkGraphShape, usize, WorkingSet); 6] = [
     (
         NemoChonkGraphShape::Single0Spark,

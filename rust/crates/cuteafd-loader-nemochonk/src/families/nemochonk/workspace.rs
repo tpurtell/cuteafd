@@ -348,7 +348,7 @@ impl RankStep<'_> {
     }
 }
 
-/// Maximum native MTP chain depth reserved in step scratch (`draft.ids`, `draft.status`).
+/// Maximum native MTP chain depth reserved in step scratch (`draft.result`, `nemochonk.mtp.draft.staging`).
 pub const MTP_MAX_DRAFTS: u64 = 3;
 
 /// Host-written planes reserved for ordered H2D uploads in an MTP step.
@@ -502,7 +502,9 @@ pub fn mtp_planes(
         plane("seqlens", product("MTP seqlens", &[decode_rows, 4])?),
         plane("rotated_inputs", 256),
         // Device-side MTP greedy draft token selection (`cuda_logits_greedy_f32_async` inside
-        // captured DraftStep graph -> accumulated across 1..=MTP_MAX_DRAFTS steps for 1 D2H copy).
+        // captured DraftStep graph -> accumulated across 1..=MTP_MAX_DRAFTS steps into one
+        // contiguous `draft.result` buffer: `[ids (MTP_MAX_DRAFTS*decode_rows) | status (...)]`,
+        // downloaded in 1 stream drain + 1 single D2H copy).
         plane(
             "draft.argmax",
             product("MTP draft argmax", &[decode_rows.next_multiple_of(4), 4])?,
@@ -512,12 +514,8 @@ pub fn mtp_planes(
             product("MTP draft argmax status", &[decode_rows.next_multiple_of(4), 4])?,
         ),
         plane(
-            "draft.ids",
-            product("MTP draft ids", &[MTP_MAX_DRAFTS, decode_rows, 4])?,
-        ),
-        plane(
-            "draft.status",
-            product("MTP draft status", &[MTP_MAX_DRAFTS, decode_rows, 4])?,
+            "draft.result",
+            product("MTP draft ids+status", &[2, MTP_MAX_DRAFTS, decode_rows, 4])?,
         ),
         plane("draft.index", product("MTP draft gather index", &[decode_rows, 4])?),
         plane("scratch", scratch),
@@ -534,7 +532,7 @@ pub fn mtp_bytes(cfg: &NemoChonkConfig, decode_rows: u64, prefill_span: u64, con
         })
 }
 
-/// Pinned host upload planes for MTP decode steps.
+/// Pinned host upload planes for MTP catch-up / single-step ordered uploads.
 pub fn mtp_uploads(cfg: &NemoChonkConfig, decode_rows: u64, context: u64) -> Result<Vec<(&'static str, u64)>> {
     let planes = mtp_planes(cfg, decode_rows, decode_rows, context)?;
     MTP_UPLOADS
@@ -547,6 +545,54 @@ pub fn mtp_uploads(cfg: &NemoChonkConfig, decode_rows: u64, context: u64) -> Res
             Ok((name, checked_align(p.bytes)?))
         })
         .collect()
+}
+
+/// Per-step pinned host staging planes for one step of a depth-`MTP_MAX_DRAFTS` device-side
+/// MTP draft round (`nemochonk.mtp.draft.staging`). Each step `0..MTP_MAX_DRAFTS` owns its own
+/// disjoint pinned slice for every host-written MTP plane so all steps enqueue asynchronously
+/// into the fixed graphed device operands with zero inter-step `cudaEventSynchronize` waits.
+pub fn mtp_draft_staging_step_planes(
+    cfg: &NemoChonkConfig,
+    decode_rows: u64,
+    context: u64,
+) -> Result<Vec<Plane>> {
+    let planes = mtp_planes(cfg, decode_rows, decode_rows, context)?;
+    MTP_UPLOADS
+        .iter()
+        .map(|&name| {
+            let p = planes
+                .iter()
+                .find(|p| p.name == name)
+                .with_context(|| format!("missing MTP upload plane {name}"))?;
+            Ok(Plane { name, bytes: p.bytes })
+        })
+        .collect()
+}
+
+/// 256-byte-aligned byte stride of one step in `nemochonk.mtp.draft.staging`.
+pub fn mtp_draft_staging_step_bytes(
+    cfg: &NemoChonkConfig,
+    decode_rows: u64,
+    context: u64,
+) -> Result<u64> {
+    mtp_draft_staging_step_planes(cfg, decode_rows, context)?
+        .into_iter()
+        .try_fold(0u64, |sum, p| {
+            sum.checked_add(checked_align(p.bytes)?)
+                .context("NemoChonk MTP draft staging step overflows")
+        })
+}
+
+/// Total pinned host bytes for `nemochonk.mtp.draft.staging` (`MTP_MAX_DRAFTS` disjoint steps).
+pub fn mtp_draft_staging_bytes(
+    cfg: &NemoChonkConfig,
+    decode_rows: u64,
+    context: u64,
+) -> Result<u64> {
+    product(
+        "NemoChonk MTP per-step draft staging",
+        &[MTP_MAX_DRAFTS, mtp_draft_staging_step_bytes(cfg, decode_rows, context)?],
+    )
 }
 
 /// Physical RTX W4A8 MXFP4 routed-expert workspace allocations (`scratch` and `output`).

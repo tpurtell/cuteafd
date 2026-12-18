@@ -13,7 +13,7 @@
 //! | `nemochonk.r{g}.peer.*` | each GPU of a pair | TP2 reduce exchange |
 //! | `nemochonk.head.logits`, `nemochonk.head.blas`, `selector.*` | head GPU | vocabulary at `DECODE_ROWS` |
 //! | `nemochonk.mtp.*` | head GPU | MTP core arena, MTP MXFP4 experts arena, MTP DSA+indexer pages, scratch, expert workspace |
-//! | `nemochonk.mtp.uploads.{plane}` | pinned host | MTP ordered uploads |
+//! | `nemochonk.mtp.uploads.{plane}`, `nemochonk.mtp.draft.staging` | pinned host | MTP ordered uploads and per-step depth-3 draft staging |
 //! | `nemochonk.r{g}.experts.{n}`, `.workspace` | onboarding GPUs | header-exact MXFP4 routed layers `[..n]` (whole on 1 RTX, TP2 halves on 2 RTX) |
 //! | `nemochonk.spark{r}.experts.{n}`, `.execution`, `.io.*`, `.runtime` | Spark ranks | header-exact `LayerShard` MXFP4 slices of layers `[n..]` + attic-aligned backing |
 //! | `nemochonk.vision.weights`, `.scratch` | Spark rank 0 (`VISION=auto` with Sparks) else GPU 0 | header-exact Pixtral 30L tower + projector + scratch |
@@ -657,6 +657,16 @@ pub fn contract(
                 maximum,
             ));
         }
+        components.extend(fixed(
+            "nemochonk.mtp.draft.staging",
+            Location::PINNED,
+            workspace::mtp_draft_staging_bytes(cfg, s.decode_rows, s.context.maximum)
+                .map_err(refusal)?,
+            draft,
+            Category::Staging,
+            "MTP per-step draft staging",
+            maximum,
+        ));
         components.extend(p::weight_arena_extent_components(
             "nemochonk.mtp.experts",
             experts.bytes() as u64,

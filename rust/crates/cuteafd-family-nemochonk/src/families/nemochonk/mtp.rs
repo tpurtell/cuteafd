@@ -19,13 +19,13 @@ use super::{
     experts::RoutedExperts,
     graphs::{JoinedGraphs, Key, Route, MTP_DRAFT_STEP_SECTION, MTP_RECORDS_SECTION},
     layers::{
-        project_linear, run_dsa_attention, run_dsa_records_only, upload_rotated_inputs, DsaBatch,
+        project_linear, rotated_inputs_bytes, run_dsa_attention, run_dsa_records_only, DsaBatch,
         LocalLatentCoord, SLOT_EH_IN,
     },
     programs::{MtpPrograms, PhasePrograms},
     state::indexer_page_slices,
     weights::{MtpCoreWeights, RankWeights},
-    workspace::Workspace,
+    workspace::{MtpDraftStaging, Workspace},
 };
 use crate::shared::{
     decode_graph::GraphGeometry,
@@ -505,13 +505,15 @@ fn gather(inputs: &[Input]) -> Vec<(Input, usize, usize)> {
     copies
 }
 
-/// Native 1-layer MoE MTP executor mounted on GPU 0.
+/// Native 1-layer MoE MTP executor mounted on the head GPU.
 pub struct NemoChonkMtp<'a> {
     pub pages: Rc<MtpPages<'a>>,
     _weights: RankWeights<'a>,
     core: MtpCoreWeights,
     progs: MtpPrograms<'a>,
     ws: Workspace<'a>,
+    draft_staging: MtpDraftStaging<'a>,
+    draft_in_use: std::cell::Cell<bool>,
     cfg: NemoChonkConfig,
     context: usize,
 }
@@ -533,6 +535,7 @@ impl<'a> NemoChonkMtp<'a> {
         let ws = Workspace::mtp(device, cfg, context, decode_rows, capture_rows)?;
         ws.require_scratch("mtp_index_topk", decode_phase.index_topk.layout.scratch_bytes)?;
         ws.require_scratch("mtp_sparse_mqa", progs.sparse_mqa.layout.scratch_bytes)?;
+        let draft_staging = MtpDraftStaging::allocate(device.library, cfg, context, decode_rows)?;
         device.run(|| {
             // SAFETY: MTP stream is live and idle on this device.
             unsafe { ws.reserve_mtp_uploads(device.library, pages.stream().raw) }
@@ -543,6 +546,8 @@ impl<'a> NemoChonkMtp<'a> {
             core,
             progs,
             ws,
+            draft_staging,
+            draft_in_use: std::cell::Cell::new(false),
             cfg: cfg.clone(),
             context,
         })
@@ -561,6 +566,7 @@ impl<'a> NemoChonkMtp<'a> {
         &self.ws
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage_host_or_device(
         &self,
         t: &Target<'_, 'a>,
@@ -569,6 +575,7 @@ impl<'a> NemoChonkMtp<'a> {
         source: Option<Buffer>,
         device_prev_rows: Option<usize>,
         gather_index: Option<&[u32]>,
+        draft_step: Option<usize>,
     ) -> Result<()> {
         let (lib, stream, d) = (t.library, self.pages.stream().raw, self.cfg.dim);
         let rows = tables.tokens.len();
@@ -577,28 +584,62 @@ impl<'a> NemoChonkMtp<'a> {
             "NemoChonk MTP launch of {rows} rows exceeds {}",
             self.ws.rows
         );
-        for (plane, data) in tables.encoded() {
-            // SAFETY: MTP workspace plane ordered on MTP stream behind previous readers.
-            unsafe { self.ws.upload(lib, plane, &data, stream)? };
-        }
-        if t.decode_phase.mxfp8.is_some() {
-            let mtp_cfg = self.cfg.mtp.as_ref().context("missing mtp config")?;
-            // SAFETY: MTP rotated_inputs uploaded once for this launch's `rows`.
-            unsafe {
-                upload_rotated_inputs(lib, &self.ws, &self.cfg, mtp_cfg.dsa.n_heads, rows, stream)?;
-            }
+        let mtp_cfg = self.cfg.mtp.as_ref().context("missing mtp config")?;
+        // SAFETY: head-rank MTP workspace planes are ordered on `stream` behind previous readers;
+        // when `draft_step == Some(step)`, disjoint per-step pinned staging avoids any inter-step wait.
+        unsafe {
+            stage_mtp_table_uploads(
+                lib,
+                &self.ws,
+                &self.cfg,
+                mtp_cfg.dsa.n_heads,
+                tables,
+                t.decode_phase.mxfp8.is_some(),
+                draft_step.map(|step| (&self.draft_staging, step)),
+                stream,
+            )?;
         }
         let dst_embed = self.ws.rows("residual", 0, rows, d, 2)?;
         match device_prev_rows {
             None => match &t.embedding {
                 TargetEmbed::Local(embedding) => {
-                    embedding.embed(
-                        &tables.tokens,
-                        self.ws.rows("tokens", 0, rows, 1, 4)?,
-                        1,
-                        dst_embed,
-                        stream,
-                    )?;
+                    if let Some(step) = draft_step {
+                        ensure!(
+                            tables.tokens.iter().all(|&tok| (tok as usize) < t.vocab),
+                            "NemoChonk MTP token id outside vocab {}",
+                            t.vocab
+                        );
+                        let tok_bytes: Vec<u8> =
+                            tables.tokens.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        // SAFETY: step-0 disjoint pinned staging writes `ws.tokens` before gather on `stream`.
+                        unsafe {
+                            self.draft_staging.upload(
+                                lib,
+                                step,
+                                "tokens",
+                                self.ws.plane("tokens")?,
+                                &tok_bytes,
+                                stream,
+                            )?;
+                            embedding.embed_device_ids(
+                                self.ws.rows("tokens", 0, rows, 1, 4)?,
+                                None,
+                                rows,
+                                1,
+                                None,
+                                dst_embed,
+                                stream,
+                            )?;
+                        }
+                    } else {
+                        embedding.embed(
+                            &tables.tokens,
+                            self.ws.rows("tokens", 0, rows, 1, 4)?,
+                            1,
+                            dst_embed,
+                            stream,
+                        )?;
+                    }
                 }
                 TargetEmbed::Peer {
                     rank0_device,
@@ -612,9 +653,40 @@ impl<'a> NemoChonkMtp<'a> {
                     let bytes = rows * d * 2;
                     let r0_tokens = rank0_ws.rows("tokens", 0, rows, 1, 4)?;
                     let r0_embed = rank0_ws.rows("delta", 0, rows, d, 2)?;
-                    rank0_device.run(|| {
-                        embedding.embed(&tables.tokens, r0_tokens, 1, r0_embed, *rank0_stream)
-                    })?;
+                    if let Some(step) = draft_step {
+                        ensure!(
+                            tables.tokens.iter().all(|&tok| (tok as usize) < t.vocab),
+                            "NemoChonk MTP TP2 token id outside vocab {}",
+                            t.vocab
+                        );
+                        let tok_bytes: Vec<u8> =
+                            tables.tokens.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        let r0_tokens_plane = rank0_ws.plane("tokens")?;
+                        rank0_device.run(|| unsafe {
+                            // SAFETY: portable pinned staging step 0 -> `rank0_ws.tokens` ordered on `rank0_stream`.
+                            self.draft_staging.upload(
+                                lib,
+                                step,
+                                "tokens",
+                                r0_tokens_plane,
+                                &tok_bytes,
+                                *rank0_stream,
+                            )?;
+                            embedding.embed_device_ids(
+                                r0_tokens,
+                                None,
+                                rows,
+                                1,
+                                None,
+                                r0_embed,
+                                *rank0_stream,
+                            )
+                        })?;
+                    } else {
+                        rank0_device.run(|| {
+                            embedding.embed(&tables.tokens, r0_tokens, 1, r0_embed, *rank0_stream)
+                        })?;
+                    }
                     peer.push(0, *ffn_slot, r0_embed.ptr, bytes)?;
                     peer.wait(1, *ffn_slot)?;
                     let recv = view(peer.recv_buffer(1, *ffn_slot)?, 0, bytes)?;
@@ -635,10 +707,16 @@ impl<'a> NemoChonkMtp<'a> {
                         let prev_ids = view(argmax_plane, 0, prev_rows * 4)?;
                         let idx_arg = if let Some(idx) = gather_index {
                             ensure!(idx.len() == rows, "MTP gather index length mismatch");
-                            let bytes: Vec<u8> =
-                                idx.iter().flat_map(|x| x.to_le_bytes()).collect();
-                            // SAFETY: `draft.index` is ordered on `stream` before `embed_device_ids`.
-                            unsafe { self.ws.upload(lib, "draft.index", &bytes, stream)? };
+                            // SAFETY: per-step disjoint staging writes `draft.index` on `stream` before gather.
+                            unsafe {
+                                stage_mtp_gather_index(
+                                    lib,
+                                    self.ws.plane("draft.index")?,
+                                    idx,
+                                    draft_step.map(|step| (&self.draft_staging, step)),
+                                    stream,
+                                )?;
+                            }
                             let buf = self.ws.rows("draft.index", 0, rows, 1, 4)?;
                             Some((buf.ptr.cast_const(), idx))
                         } else {
@@ -676,10 +754,17 @@ impl<'a> NemoChonkMtp<'a> {
                         rank0_device.run(|| {
                             let idx_arg = if let Some(idx) = gather_index {
                                 ensure!(idx.len() == rows, "MTP TP2 gather index length mismatch");
-                                let idx_bytes: Vec<u8> =
-                                    idx.iter().flat_map(|x| x.to_le_bytes()).collect();
-                                // SAFETY: `rank0_ws.tokens` is unused on device-id steps and ordered on `rank0_stream`.
-                                unsafe { rank0_ws.upload(lib, "tokens", &idx_bytes, *rank0_stream)? };
+                                // SAFETY: `rank0_ws.tokens` is unused on device-id steps and ordered on
+                                // `rank0_stream`; per-step portable pinned staging avoids inter-step wait.
+                                unsafe {
+                                    stage_mtp_gather_index(
+                                        lib,
+                                        rank0_ws.plane("tokens")?,
+                                        idx,
+                                        draft_step.map(|step| (&self.draft_staging, step)),
+                                        *rank0_stream,
+                                    )?;
+                                }
                                 let buf = rank0_ws.rows("tokens", 0, rows, 1, 4)?;
                                 Some((buf.ptr.cast_const(), idx))
                             } else {
@@ -849,7 +934,7 @@ impl<'a> NemoChonkMtp<'a> {
         inputs: &[Input],
         source: Option<Buffer>,
     ) -> Result<()> {
-        self.stage_host_or_device(t, tables, inputs, source, None, None)?;
+        self.stage_host_or_device(t, tables, inputs, source, None, None, None)?;
         let rows = tables.tokens.len();
         self.run_records_body(t, rows, tables.width)
     }
@@ -1066,7 +1151,7 @@ impl<'a> NemoChonkMtp<'a> {
         inputs: &[Input],
     ) -> Result<DeviceLogits> {
         self.ws.reset_step_state();
-        self.stage_host_or_device(t, tables, inputs, None, None, None)?;
+        self.stage_host_or_device(t, tables, inputs, None, None, None, None)?;
         let rows = tables.tokens.len();
         self.run_forward_body(t, experts, rows, tables.width)
     }
@@ -1104,41 +1189,62 @@ impl<'a> NemoChonkMtp<'a> {
     }
 
     /// Zero-host-round-trip device-side MTP drafting (`#3372` / `#989`):
-    /// enqueues all `1..=depth` steps on GPU using `cuda_logits_greedy_f32_async` inside the
-    /// graphed `DraftStep` + `embed_device_ids` between steps, performing ONE single stream-ordered
-    /// D2H download of all drafted IDs and finite-status words at the end of the round.
+    /// enqueues all `1..=depth` steps asynchronously on GPU using disjoint per-step pinned host
+    /// staging (`nemochonk.mtp.draft.staging`, zero inter-step `cudaEventSynchronize` waits) +
+    /// `cuda_logits_greedy_f32_async` inside the graphed `DraftStep` + `embed_device_ids` between
+    /// steps, performing ONE stream drain + ONE single D2H copy of the packed `draft.result` plane
+    /// (`[ids | status]`) at the end of the round.
     pub fn draft_device(
         &self,
         t: &Target<'_, 'a>,
         experts: &mut RoutedExperts<'a>,
         proposals: &[Propose],
     ) -> Result<Vec<Vec<u32>>> {
+        ensure!(
+            !self.draft_in_use.replace(true),
+            "NemoChonk MTP draft_device re-entered while per-step staging is in use"
+        );
         let lib = t.library;
         let stream = self.pages.stream().raw;
         let argmax = self.ws.plane("draft.argmax")?;
         let argmax_status = self.ws.plane("draft.argmax_status")?;
-        let ids_plane = self.ws.plane("draft.ids")?;
-        let status_plane = self.ws.plane("draft.status")?;
+        let result_plane = self.ws.plane("draft.result")?;
+        let max_draft_rows = DRAFTS * self.ws.rows;
+        let half_bytes = max_draft_rows * 4;
         let total_rows = std::cell::Cell::new(0usize);
+        let staged_head = std::cell::Cell::new(false);
+        let staged_peer = std::cell::Cell::new(false);
 
-        draft_chains_device(
+        let result = draft_chains_device(
             &self.pages.cache,
             proposals,
-            &mut |_step, rows, inputs, prev_rows, gather_index| {
+            &mut |step, rows, inputs, prev_rows, gather_index| {
                 let n = rows.len();
                 let tables =
                     MtpTables::build(rows, self.pages.pages(), self.context.div_ceil(PAGE))?;
                 self.ws.reset_step_state();
-                self.stage_host_or_device(t, &tables, inputs, None, prev_rows, gather_index)?;
+                staged_head.set(true);
+                if matches!(t.embedding, TargetEmbed::Peer { .. }) {
+                    staged_peer.set(true);
+                }
+                self.stage_host_or_device(
+                    t,
+                    &tables,
+                    inputs,
+                    None,
+                    prev_rows,
+                    gather_index,
+                    Some(step),
+                )?;
                 let _ = self.run_forward_body(t, experts, n, tables.width)?;
                 let bytes = n * 4;
                 let off = total_rows.get();
-                let dst_ids = view(ids_plane, off * 4, bytes)?;
-                let dst_status = view(status_plane, off * 4, bytes)?;
+                let dst_ids = view(result_plane, off * 4, bytes)?;
+                let dst_status = view(result_plane, half_bytes + off * 4, bytes)?;
                 let src_ids = view(argmax, 0, bytes)?;
                 let src_status = view(argmax_status, 0, bytes)?;
                 // SAFETY: `argmax` and `argmax_status` were just written on `stream`; destinations
-                // are disjoint slices inside `draft.ids` and `draft.status`.
+                // are disjoint slices inside `draft.result`'s `[ids | status]` halves.
                 unsafe {
                     copy_device_ordered(lib, dst_ids, src_ids, bytes, stream)?;
                     copy_device_ordered(lib, dst_status, src_status, bytes, stream)?;
@@ -1156,34 +1262,41 @@ impl<'a> NemoChonkMtp<'a> {
                     return Ok(Vec::new());
                 }
                 self.pages.stream().drain()?;
+                // Head stream drain completed all head H2D copies and causally follows rank 0's
+                // `peer.push(0, ffn_slot)` -> rank 1's `peer.wait(1, ffn_slot)`, so all per-step
+                // pinned staging slices on both ranks are now quiescent.
+                staged_head.set(false);
+                staged_peer.set(false);
                 crate::shared::spark_waves::healthy()?;
-                let bytes = expected_total * 4;
-                let mut host_ids = vec![0u8; bytes];
-                let mut host_status = vec![0u8; bytes];
-                lib.copy_d2h_quiescent(&mut host_ids, view(ids_plane, 0, bytes)?)?;
-                lib.copy_d2h_quiescent(&mut host_status, view(status_plane, 0, bytes)?)?;
-                let mut out = Vec::with_capacity(expected_total);
-                for (i, (id_b, st_b)) in host_ids
-                    .chunks_exact(4)
-                    .zip(host_status.chunks_exact(4))
-                    .enumerate()
-                {
-                    let status = u32::from_le_bytes(st_b.try_into().unwrap());
-                    ensure!(
-                        status == 0,
-                        "NemoChonk MTP device greedy selection row {i} encountered non-finite logits (status={status})"
-                    );
-                    let tok = u32::from_le_bytes(id_b.try_into().unwrap());
-                    ensure!(
-                        (tok as usize) < t.vocab,
-                        "NemoChonk MTP device greedy token {tok} outside vocab {}",
-                        t.vocab
-                    );
-                    out.push(tok);
-                }
-                Ok(out)
+                read_draft_results(lib, result_plane, max_draft_rows, expected_total, t.vocab)
             },
-        )
+        );
+        // On any error after issuing async H2D from `draft_staging` and before final drain
+        // succeeded, quiesce consumer streams (or quarantine on drain failure) so pinned staging
+        // is never overwritten or freed while a GPU copy could still read it.
+        if staged_head.get() {
+            if self.pages.stream().drain().is_err() {
+                lib.quarantine_module_after_failed_drain();
+            }
+        }
+        if staged_peer.get() {
+            if let TargetEmbed::Peer {
+                rank0_device,
+                rank0_stream,
+                ..
+            } = &t.embedding
+            {
+                // SAFETY: `rank0_stream` is live on `rank0_device`; error path ensures quiescence.
+                if rank0_device
+                    .run(|| unsafe { lib.cuda_stream_synchronize(*rank0_stream) })
+                    .is_err()
+                {
+                    lib.quarantine_module_after_failed_drain();
+                }
+            }
+        }
+        self.draft_in_use.set(false);
+        result
     }
 
     pub fn draft(
@@ -1201,6 +1314,132 @@ impl<'a> NemoChonkMtp<'a> {
             select(&logits, &positions)
         })
     }
+}
+
+/// Upload MTP table planes (`dsa.slots`, `request_ids`, `page_table`, `seqlens`) and optional
+/// `rotated_inputs` into `ws` on `stream`. When `staged == Some((draft_staging, step))`, all
+/// uploads copy from step `step`'s disjoint pinned slice via `copy_host_buffer_h2d_async`
+/// directly into the fixed graphed operands (zero `cudaEventSynchronize` waits across steps);
+/// otherwise uses `ws.upload` (`copy_h2d_reserved`, for catch-up / single-step oracle calls).
+///
+/// # Safety
+/// `ws` and `stream` belong to the current device; prior readers of `ws` are ordered on `stream`.
+/// When `staged` is `Some`, step `step`'s slice must have no live concurrent GPU reader.
+#[allow(clippy::too_many_arguments)]
+unsafe fn stage_mtp_table_uploads(
+    lib: &NativeLibrary,
+    ws: &Workspace<'_>,
+    cfg: &NemoChonkConfig,
+    idx_heads: usize,
+    tables: &MtpTables,
+    mxfp8: bool,
+    staged: Option<(&MtpDraftStaging<'_>, usize)>,
+    stream: *mut c_void,
+) -> Result<()> {
+    for (plane, data) in tables.encoded() {
+        match staged {
+            Some((draft_staging, step)) => unsafe {
+                draft_staging.upload(lib, step, plane, ws.plane(plane)?, &data, stream)?;
+            },
+            None => unsafe {
+                ws.upload(lib, plane, &data, stream)?;
+            },
+        }
+    }
+    if mxfp8 {
+        let bytes = rotated_inputs_bytes(ws, cfg, idx_heads, tables.tokens.len())?;
+        match staged {
+            Some((draft_staging, step)) => unsafe {
+                draft_staging.upload(
+                    lib,
+                    step,
+                    "rotated_inputs",
+                    ws.plane("rotated_inputs")?,
+                    &bytes,
+                    stream,
+                )?;
+            },
+            None => unsafe {
+                ws.upload(lib, "rotated_inputs", &bytes, stream)?;
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Upload a shrinking-gather index vector into `dst` on `stream` (from step `step`'s disjoint
+/// pinned staging slice when `staged == Some`, else `copy_h2d_reserved`).
+///
+/// # Safety
+/// `dst` and `stream` belong to the current device; prior readers of `dst` are ordered on `stream`.
+unsafe fn stage_mtp_gather_index(
+    lib: &NativeLibrary,
+    dst: Buffer,
+    idx: &[u32],
+    staged: Option<(&MtpDraftStaging<'_>, usize)>,
+    stream: *mut c_void,
+) -> Result<()> {
+    let bytes: Vec<u8> = idx.iter().flat_map(|x| x.to_le_bytes()).collect();
+    match staged {
+        Some((draft_staging, step)) => unsafe {
+            draft_staging.upload(lib, step, "draft.index", dst, &bytes, stream)
+        },
+        None => unsafe { lib.copy_h2d_reserved(dst, &bytes, stream) },
+    }
+}
+
+/// Download and validate `expected_total` drafted `(id, status)` pairs packed in `draft.result`
+/// (`[ids (max_rows * 4 B) | status (max_rows * 4 B)]`) with ONE single quiescent D2H copy.
+fn read_draft_results(
+    lib: &NativeLibrary,
+    result_plane: Buffer,
+    max_rows: usize,
+    expected_total: usize,
+    vocab: usize,
+) -> Result<Vec<u32>> {
+    if expected_total == 0 {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        expected_total <= max_rows,
+        "NemoChonk MTP draft result count {expected_total} exceeds capacity {max_rows}"
+    );
+    let half_bytes = max_rows
+        .checked_mul(4)
+        .context("NemoChonk MTP draft result half overflow")?;
+    let bytes = expected_total * 4;
+    let copy_bytes = half_bytes
+        .checked_add(bytes)
+        .context("NemoChonk MTP draft result copy overflow")?;
+    ensure!(
+        result_plane.bytes >= half_bytes * 2,
+        "NemoChonk MTP draft.result plane {} B smaller than {} B",
+        result_plane.bytes,
+        half_bytes * 2
+    );
+    let mut host = vec![0u8; copy_bytes];
+    lib.copy_d2h_quiescent(&mut host, view(result_plane, 0, copy_bytes)?)?;
+    let host_ids = &host[..bytes];
+    let host_status = &host[half_bytes..half_bytes + bytes];
+    let mut out = Vec::with_capacity(expected_total);
+    for (i, (id_b, st_b)) in host_ids
+        .chunks_exact(4)
+        .zip(host_status.chunks_exact(4))
+        .enumerate()
+    {
+        let status = u32::from_le_bytes(st_b.try_into().unwrap());
+        ensure!(
+            status == 0,
+            "NemoChonk MTP device greedy selection row {i} encountered non-finite logits (status={status})"
+        );
+        let tok = u32::from_le_bytes(id_b.try_into().unwrap());
+        ensure!(
+            (tok as usize) < vocab,
+            "NemoChonk MTP device greedy token {tok} outside vocab {vocab}"
+        );
+        out.push(tok);
+    }
+    Ok(out)
 }
 
 pub(super) fn catch_up<O: PageOrder>(
@@ -1587,6 +1826,259 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(cache.table().frontier(0)?, 4);
         assert_eq!(cache.table().frontier(1)?, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn depth_3_draft_staging_enqueues_with_zero_inter_step_host_waits_including_shrinking_gathers()
+        -> Result<()>
+    {
+        use cuteafd_loader_nemochonk::families::nemochonk::workspace as loader_ws;
+
+        let cfg = crate::families::nemochonk::options::tests::nano_config();
+        let mtp_cfg = cfg.mtp.as_ref().context("nano config has mtp")?;
+        let context = 4 * PAGE;
+        let decode_rows = 8usize;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let peer_stream = Stream::new(device)?;
+        let ws = Workspace::mtp(device, &cfg, context, decode_rows, decode_rows)?;
+        let rank0_ws = Workspace::mtp(device, &cfg, context, decode_rows, decode_rows)?;
+        let draft_staging = MtpDraftStaging::allocate(&library, &cfg, context, decode_rows)?;
+        assert_eq!(
+            draft_staging.total_bytes() as u64,
+            loader_ws::mtp_draft_staging_bytes(&cfg, decode_rows as u64, context as u64)?
+        );
+        unsafe {
+            ws.reserve_mtp_uploads(&library, stream.raw)?;
+            rank0_ws.reserve_mtp_uploads(&library, peer_stream.raw)?;
+        }
+
+        // Negative control: reusing `ws.upload` (`copy_h2d_reserved`) twice without a drain MUST
+        // trigger `cudaEventSynchronize` ('S' + 'L') in the fixture, proving this test detects waits.
+        let before_ctrl = fixture.events()?;
+        unsafe {
+            ws.upload(&library, "seqlens", &1i32.to_le_bytes(), stream.raw)?;
+            ws.upload(&library, "seqlens", &2i32.to_le_bytes(), stream.raw)?;
+        }
+        let ctrl_issued = &fixture.events()?[before_ctrl.len()..];
+        assert!(
+            ctrl_issued.contains('S') && ctrl_issued.contains('L'),
+            "expected reserved H2D reuse without drain to trigger cudaEventSynchronize, got: {ctrl_issued}"
+        );
+        stream.drain()?;
+
+        // Simulate real serving order: an un-drained `mtp_update` (`records`, using `ws.upload`)
+        // immediately followed by a full depth-3 heterogeneous shrinking-gather draft round
+        // (`depths = [2, 1, 3]`: step 0 has 3 rows + host tokens; step 1 shrinks to 2 rows with
+        // gather_index `[0, 2]`; step 2 shrinks to 1 row with gather_index `[1]`).
+        let table = NextnPages::new(16 * PAGE, 4, context, 0x5678, DRAFTS, decode_rows)?;
+        let cache = NextnCache::new(table, NoopOrder);
+        for slot in 0..3 {
+            cache.table().reset(slot)?;
+            cache.table().admit(slot, 64)?;
+            let update = cache.table().update(slot, 0, &[10, 11, 12, 13])?;
+            cache.table().finish(update, true)?;
+        }
+        // Un-drained `mtp_update` upload on base reserved planes (including rank0 `tokens`).
+        let catchup_tables = MtpTables::build(&[(row(3, 3), &[0])], 16, context / PAGE)?;
+        unsafe {
+            stage_mtp_table_uploads(
+                &library,
+                &ws,
+                &cfg,
+                mtp_cfg.dsa.n_heads,
+                &catchup_tables,
+                true,
+                None,
+                stream.raw,
+            )?;
+            ws.upload(&library, "tokens", &99u32.to_le_bytes(), stream.raw)?;
+            rank0_ws.upload(&library, "tokens", &99u32.to_le_bytes(), peer_stream.raw)?;
+        }
+
+        let proposals = [
+            Propose { slot: 0, frontier: 4, anchor: 100, depth: 2 },
+            Propose { slot: 1, frontier: 4, anchor: 200, depth: 1 },
+            Propose { slot: 2, frontier: 4, anchor: 300, depth: 3 },
+        ];
+        let mut step_tables: Vec<MtpTables> = Vec::new();
+        let mut step_gathers: Vec<Option<Vec<u32>>> = Vec::new();
+
+        // Record events right before enqueueing all 3 draft steps.
+        let before_draft = fixture.events()?;
+        let _ = draft_chains_device(
+            &cache,
+            &proposals,
+            &mut |step, rows, _inputs, prev_rows, gather_index| {
+                let tables = MtpTables::build(rows, 16, context / PAGE)?;
+                unsafe {
+                    stage_mtp_table_uploads(
+                        &library,
+                        &ws,
+                        &cfg,
+                        mtp_cfg.dsa.n_heads,
+                        &tables,
+                        true,
+                        Some((&draft_staging, step)),
+                        stream.raw,
+                    )?;
+                    if prev_rows.is_none() {
+                        let tok_bytes: Vec<u8> =
+                            tables.tokens.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        // Exercise both head-rank (1×RTX) and rank-0 (TP2) step-0 token staging.
+                        draft_staging.upload(
+                            &library,
+                            step,
+                            "tokens",
+                            ws.plane("tokens")?,
+                            &tok_bytes,
+                            stream.raw,
+                        )?;
+                        draft_staging.upload(
+                            &library,
+                            step,
+                            "tokens",
+                            rank0_ws.plane("tokens")?,
+                            &tok_bytes,
+                            peer_stream.raw,
+                        )?;
+                    } else if let Some(idx) = gather_index {
+                        // Exercise shrinking gather index upload on both 1×RTX (`draft.index`)
+                        // and TP2 rank-0 (`rank0_ws.tokens`).
+                        stage_mtp_gather_index(
+                            &library,
+                            ws.plane("draft.index")?,
+                            idx,
+                            Some((&draft_staging, step)),
+                            stream.raw,
+                        )?;
+                        stage_mtp_gather_index(
+                            &library,
+                            rank0_ws.plane("tokens")?,
+                            idx,
+                            Some((&draft_staging, step)),
+                            peer_stream.raw,
+                        )?;
+                    }
+                }
+                step_tables.push(tables);
+                step_gathers.push(gather_index.map(|s| s.to_vec()));
+                Ok(())
+            },
+            &mut |total| {
+                // BEFORE final drain: assert ZERO `cudaEventSynchronize` ('L') and ZERO
+                // `cudaStreamSynchronize` ('S') occurred during the entire depth-3 enqueue!
+                let issued_before_drain = &fixture.events()?[before_draft.len()..];
+                assert_eq!(
+                    issued_before_drain.matches('S').count(),
+                    0,
+                    "depth-3 MTP enqueue must not synchronize host before final drain: {issued_before_drain}"
+                );
+                assert_eq!(
+                    issued_before_drain.matches('L').count(),
+                    0,
+                    "depth-3 MTP enqueue must not trigger cudaEventSynchronize: {issued_before_drain}"
+                );
+                assert!(
+                    issued_before_drain.matches('Q').count() >= 19,
+                    "expected all per-step async H2D copies queued, got: {issued_before_drain}"
+                );
+
+                // Final drain executes deferred pending uploads in FIFO stream order.
+                stream.drain()?;
+                peer_stream.drain()?;
+                let issued_after_drain = &fixture.events()?[before_draft.len()..];
+                assert_eq!(
+                    issued_after_drain.matches('L').count(),
+                    0,
+                    "no event synchronizations should occur even across final drain: {issued_after_drain}"
+                );
+                assert_eq!(
+                    issued_after_drain.matches('S').count(),
+                    2,
+                    "expected only the explicit final stream drains: {issued_after_drain}"
+                );
+                Ok((0..total as u32).map(|x| 10 + x).collect())
+            },
+        )?;
+
+        assert_eq!(step_tables.len(), 3);
+        assert_eq!(step_gathers, vec![None, Some(vec![0, 2]), Some(vec![1])]);
+
+        // Verify all 3 steps kept completely disjoint, uncorrupted payloads in pinned staging.
+        let tok0_expected: Vec<u8> =
+            step_tables[0].tokens.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(draft_staging.slice(0, "tokens", tok0_expected.len())?, tok0_expected);
+        for (step, t) in step_tables.iter().enumerate() {
+            for (plane, expected) in t.encoded() {
+                assert_eq!(
+                    draft_staging.slice(step, plane, expected.len())?,
+                    expected,
+                    "step {step} plane {plane} pinned staging corrupted"
+                );
+            }
+        }
+        let g1_bytes: Vec<u8> = [0u32, 2].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let g2_bytes: Vec<u8> = [1u32].iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(draft_staging.slice(1, "draft.index", g1_bytes.len())?, g1_bytes);
+        assert_eq!(draft_staging.slice(2, "draft.index", g2_bytes.len())?, g2_bytes);
+
+        // Verify deferred FIFO copies landed exact final step-2 payloads into device buffers.
+        let mut landed_idx = vec![0u8; g2_bytes.len()];
+        library.copy_d2h_quiescent(&mut landed_idx, ws.rows("draft.index", 0, 1, 1, 4)?)?;
+        assert_eq!(landed_idx, g2_bytes);
+        let mut landed_r0_idx = vec![0u8; g2_bytes.len()];
+        library.copy_d2h_quiescent(&mut landed_r0_idx, rank0_ws.rows("tokens", 0, 1, 1, 4)?)?;
+        assert_eq!(landed_r0_idx, g2_bytes);
+        let mut landed_seq = vec![0u8; 4];
+        library.copy_d2h_quiescent(&mut landed_seq, ws.rows("seqlens", 0, 1, 1, 4)?)?;
+        assert_eq!(landed_seq, step_tables[2].seqlens[0].to_le_bytes());
+
+        Ok(())
+    }
+
+    #[test]
+    fn read_draft_results_downloads_packed_ids_and_status_in_one_d2h_copy_and_validates()
+        -> Result<()>
+    {
+        let cfg = crate::families::nemochonk::options::tests::nano_config();
+        let decode_rows = 4usize;
+        let max_rows = DRAFTS * decode_rows;
+        let half_bytes = max_rows * 4;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let ws = Workspace::mtp(device, &cfg, 4 * PAGE, decode_rows, decode_rows)?;
+        let result_plane = ws.plane("draft.result")?;
+        assert_eq!(result_plane.bytes, half_bytes * 2);
+
+        // Pack 6 drafted tokens across shrinking steps (3 + 2 + 1) with status = 0.
+        let ids: [u32; 6] = [101, 201, 301, 102, 302, 303];
+        let statuses: [u32; 6] = [0; 6];
+        let ids_bytes: Vec<u8> = ids.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let st_bytes: Vec<u8> = statuses.iter().flat_map(|x| x.to_le_bytes()).collect();
+        library.copy_h2d(view(result_plane, 0, ids_bytes.len())?, &ids_bytes)?;
+        library.copy_h2d(view(result_plane, half_bytes, st_bytes.len())?, &st_bytes)?;
+        assert_eq!(
+            read_draft_results(&library, result_plane, max_rows, ids.len(), 1000)?,
+            ids
+        );
+
+        // Non-finite status word must fail closed.
+        library.copy_h2d(view(result_plane, half_bytes + 4 * 4, 4)?, &1u32.to_le_bytes())?;
+        let err = read_draft_results(&library, result_plane, max_rows, ids.len(), 1000)
+            .unwrap_err();
+        assert!(err.to_string().contains("non-finite logits"), "{err:#}");
+
+        // Out-of-vocab token ID must fail closed.
+        library.copy_h2d(view(result_plane, half_bytes + 4 * 4, 4)?, &0u32.to_le_bytes())?;
+        library.copy_h2d(view(result_plane, 2 * 4, 4)?, &1000u32.to_le_bytes())?;
+        let err = read_draft_results(&library, result_plane, max_rows, ids.len(), 1000)
+            .unwrap_err();
+        assert!(err.to_string().contains("outside vocab"), "{err:#}");
         Ok(())
     }
 }

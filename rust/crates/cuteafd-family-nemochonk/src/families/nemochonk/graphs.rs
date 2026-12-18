@@ -10,6 +10,14 @@
 //! route (on GDP-containing sections only), and power-of-two page-table stride
 //! (on DSA-containing sections only). Routing never depends on which requests share
 //! a step, preserving bitwise `graph == eager` and `spec == decode`.
+//!
+//! Under `GRAPH_PREWARM=on`, startup prewarm captures the admitted working set
+//! (`warm_widths`, `<= 8,192` tokens / strides `64` and `128` on full pools) and
+//! seals the bank via [`JoinedGraphs::seal_prewarmed`]: any unwarmed shape at
+//! serving time (such as contexts `> 8,192` tokens / stride `>= 256` or non-power-of-two
+//! caps above `128` pages) executes eagerly with zero steady-state captures and zero
+//! capture growth while non-DSA sections keep replaying from cache. Under
+//! `GRAPH_PREWARM=off`, the bank stays unsealed and captures lazily on first miss.
 use crate::shared::{
     decode_graph::{
         self,
@@ -100,6 +108,10 @@ struct RankGraphs<'a> {
     bank: RefCell<GraphBank<Key, GraphOwner<'a, ()>>>,
     eager: RefCell<HashSet<Key>>,
     warming: Cell<bool>,
+    /// Set by `JoinedGraphs::seal_prewarmed` after `GRAPH_PREWARM=on` startup completes:
+    /// unwarmed keys execute eagerly instead of triggering steady-state captures.
+    prewarm_sealed: Cell<bool>,
+    unwarmed_eager: Cell<u64>,
     progress: Cell<u64>,
     replayed: Cell<u64>,
     cycle: Cell<Cycle>,
@@ -136,6 +148,8 @@ impl<'a> RankGraphs<'a> {
             bank: RefCell::new(bank),
             eager: RefCell::new(HashSet::new()),
             warming: Cell::new(false),
+            prewarm_sealed: Cell::new(false),
+            unwarmed_eager: Cell::new(0),
             progress: Cell::new(0),
             replayed: Cell::new(0),
             cycle: Cell::new(Cycle::Other),
@@ -292,6 +306,11 @@ impl<'a> RankGraphs<'a> {
             self.note(key, Launch::Eager, "eager-segment");
             return segment(state);
         }
+        if self.prewarm_sealed.get() {
+            self.unwarmed_eager.set(self.unwarmed_eager.get() + 1);
+            self.note(key, Launch::Eager, "unwarmed");
+            return segment(state);
+        }
         let saved = checkpoint(state);
         // SAFETY: capture executes no device work; rollback restores host state on failure/decline.
         let recorded = decode_graph::capture_transaction(
@@ -379,6 +398,23 @@ impl<'a> JoinedGraphs<'a> {
 
     pub fn warming(&self) -> bool {
         self.ranks[0].warming.get()
+    }
+
+    /// Seal every rank's bank after `GRAPH_PREWARM=on` startup completes so any unwarmed
+    /// serving key (e.g. DSA/MTP stride `> 128` at token `8193+`) runs eagerly with zero
+    /// steady-state captures and zero reserve growth. Never called under `GRAPH_PREWARM=off`.
+    pub fn seal_prewarmed(&self) {
+        for rank in &self.ranks {
+            rank.prewarm_sealed.set(true);
+        }
+    }
+
+    pub fn prewarm_sealed(&self) -> bool {
+        self.ranks.iter().all(|r| r.prewarm_sealed.get())
+    }
+
+    pub fn unwarmed_eager(&self) -> u64 {
+        self.ranks.iter().map(|r| r.unwarmed_eager.get()).sum()
     }
 
     /// # Safety
@@ -482,6 +518,7 @@ impl<'a> JoinedGraphs<'a> {
         for rank in &self.ranks {
             rank.device.run(|| {
                 rank.warming.set(false);
+                rank.prewarm_sealed.set(false);
                 rank.cycle(Cycle::Other);
                 rank.bank.borrow_mut().cache_clear_drained();
                 Ok(())
@@ -549,8 +586,14 @@ mod tests {
         );
     }
 
+    /// `shared::decode_graph::device` stores one process-global `DeviceCache` per physical GPU ID.
+    /// Serialize fixture tests that attach to device `0` so parallel `cargo test` threads cannot
+    /// interleave their `EventCycles` / `clear_drained` boundaries.
+    static DEVICE0_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn sections_prewarm_replay_and_roll_back() -> Result<()> {
+        let _guard = DEVICE0_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -661,5 +704,343 @@ mod tests {
 
         stream.drain()?;
         unsafe { graphs.clear_drained() }
+    }
+
+    fn section_keys(width: usize, rows: usize) -> [Key; 4] {
+        use super::super::plan::Section;
+        let dsa_sec = Section {
+            id: 0,
+            rank: 0,
+            ops: Vec::new(),
+            has_gdp: false,
+            has_dsa: true,
+            has_head: false,
+            dsa_indexer: None,
+            capturable: true,
+        };
+        let non_dsa_sec = Section {
+            id: 1,
+            rank: 0,
+            ops: Vec::new(),
+            has_gdp: true,
+            has_dsa: false,
+            has_head: false,
+            dsa_indexer: None,
+            capturable: true,
+        };
+        [
+            dsa_sec.key(rows, width, false),
+            non_dsa_sec.key(rows, width, false),
+            Key {
+                section: MTP_DRAFT_STEP_SECTION,
+                rows,
+                route: Route::DraftStep,
+                geometry: GraphGeometry::paged(width, width, true),
+            },
+            Key {
+                section: MTP_RECORDS_SECTION,
+                rows,
+                route: Route::DraftRecords,
+                geometry: GraphGeometry::unused(),
+            },
+        ]
+    }
+
+    fn decode_and_mtp_widths(pos: usize, pool: usize, table: usize) -> Result<(usize, usize)> {
+        use super::super::{execution::Tables, mtp::MtpTables};
+        use crate::shared::speculation::nextn::{Hidden, Row};
+        const PAGE: usize = 64;
+        let used = (pos + 1).div_ceil(PAGE);
+        let pages_u32: Vec<u32> = (0..used as u32).collect();
+        let pages_i32: Vec<i32> = (0..used as i32).collect();
+        let decode_t = Tables::decode(&[(0, pos, &pages_u32, 1)], pool, table)?;
+        let mtp_row = Row {
+            slot: 0,
+            position: pos,
+            token: 7,
+            hidden: Hidden::Feedback,
+            destination: pos as i64,
+        };
+        let mtp_t = MtpTables::build(&[(mtp_row, &pages_i32)], pool, table)?;
+        Ok((decode_t.table_width, mtp_t.width))
+    }
+
+    #[test]
+    fn crossing_8192_runs_eagerly_with_zero_steady_state_captures_when_prewarm_on_and_lazy_when_off()
+        -> Result<()>
+    {
+        let _guard = DEVICE0_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use super::super::execution::warm_widths;
+
+        let (pool, table) = (4096usize, 16384usize);
+        let widths = warm_widths(pool, table);
+        assert_eq!(widths, vec![64, 128]);
+        // Token 8192 (`pos = 8191`, 128 pages) -> stride 128; token 8193 (`pos = 8192`, 129 pages) -> stride 256.
+        assert_eq!(decode_and_mtp_widths(8191, pool, table)?, (128, 128));
+        assert_eq!(decode_and_mtp_widths(8192, pool, table)?, (256, 256));
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.configure_capture_nodes(&library, 4)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = crate::shared::memory::device::Stream::new(device)?;
+        let reserve =
+            cuteafd_loader_placement::placement::graph_reserve::resolve_envelope(None, None, None, 0, 64 << 20)?;
+
+        // 1. GRAPH_PREWARM=on: prewarm `[64, 128]` and seal; token 8192 replays, crossing to 8193
+        //    (stride 256) executes DSA & DraftStep eagerly with ZERO steady-state captures across
+        //    repeated passes while non-DSA & DraftRecords keep replaying.
+        let mut graphs = JoinedGraphs::new(&[device], &[stream.raw], vec![reserve])?;
+        let mut eager_runs = 0u32;
+        for &w in &widths {
+            unsafe {
+                graphs.begin_warm(Cycle::Decode)?;
+                for key in section_keys(w, 1) {
+                    graphs.run(
+                        0,
+                        key,
+                        stream.raw,
+                        &mut eager_runs,
+                        |n| *n,
+                        |n| {
+                            *n += 1;
+                            Ok(())
+                        },
+                        |n, saved| *n = saved,
+                    )?;
+                }
+                graphs.complete()?;
+            }
+            stream.drain()?;
+            graphs.poll()?;
+        }
+        graphs.seal_prewarmed();
+        assert!(graphs.prewarm_sealed());
+        // 2 widths × (DSA + DraftStep) + 1 × (non-DSA + DraftRecords) = 6 executables.
+        let prewarm_captures = graphs.progress();
+        assert_eq!((prewarm_captures, eager_runs, graphs.replayed()), (6, 0, 0));
+
+        // Token 8192 (stride 128): all 4 sections replay, 0 eager runs, 0 new captures.
+        let (w_8192, mtp_w_8192) = decode_and_mtp_widths(8191, pool, table)?;
+        assert_eq!((w_8192, mtp_w_8192), (128, 128));
+        unsafe {
+            graphs.begin(Cycle::Decode)?;
+            for key in section_keys(w_8192, 1) {
+                graphs.run(
+                    0,
+                    key,
+                    stream.raw,
+                    &mut eager_runs,
+                    |n| *n,
+                    |n| {
+                        *n += 1;
+                        Ok(())
+                    },
+                    |n, saved| *n = saved,
+                )?;
+            }
+            graphs.complete()?;
+        }
+        assert_eq!((graphs.progress(), eager_runs, graphs.replayed()), (prewarm_captures, 0, 4));
+
+        // Token 8193 (stride 256) repeated 3×: DSA + DraftStep run eagerly (2/pass), non-DSA +
+        // DraftRecords replay (2/pass), and steady-state captures stay strictly 0!
+        let (w_8193, mtp_w_8193) = decode_and_mtp_widths(8192, pool, table)?;
+        assert_eq!((w_8193, mtp_w_8193), (256, 256));
+        for pass in 1..=3u32 {
+            unsafe {
+                graphs.begin(Cycle::Decode)?;
+                for key in section_keys(w_8193, 1) {
+                    graphs.run(
+                        0,
+                        key,
+                        stream.raw,
+                        &mut eager_runs,
+                        |n| *n,
+                        |n| {
+                            *n += 1;
+                            Ok(())
+                        },
+                        |n, saved| *n = saved,
+                    )?;
+                }
+                graphs.complete()?;
+            }
+            assert_eq!(
+                graphs.progress(),
+                prewarm_captures,
+                "pass {pass} at token 8193 must trigger 0 steady-state captures"
+            );
+            assert_eq!(eager_runs, 2 * pass);
+            assert_eq!(graphs.unwarmed_eager(), 2 * u64::from(pass));
+            assert_eq!(graphs.replayed(), 4 + 2 * u64::from(pass));
+        }
+        stream.drain()?;
+        unsafe { graphs.clear_drained()? };
+
+        // 2. GRAPH_PREWARM=off: unsealed; crossing 8192 -> 8193 captures lazily on first miss and
+        //    replays on repeated passes.
+        let _off = decode_graph::testing::prewarm_off_on_this_thread();
+        assert!(decode_graph::sites::startup(spans()).is_none());
+        let mut lazy = JoinedGraphs::new(&[device], &[stream.raw], vec![reserve])?;
+        assert!(!lazy.prewarm_sealed());
+        let mut lazy_runs = 0u32;
+        for (pos, expected_cap, expected_rep) in [
+            (8191usize, 4u64, 0u64), // first touch at 8192 (width 128): captures all 4
+            (8191usize, 4u64, 4u64), // repeat at 8192: replays all 4
+            (8192usize, 6u64, 6u64), // first touch at 8193 (width 256): captures DSA+DraftStep, replays 2
+            (8192usize, 6u64, 10u64), // repeat 1 at 8193: replays all 4
+            (8192usize, 6u64, 14u64), // repeat 2 at 8193: replays all 4
+        ] {
+            let (w, _) = decode_and_mtp_widths(pos, pool, table)?;
+            unsafe {
+                lazy.begin(Cycle::Decode)?;
+                for key in section_keys(w, 1) {
+                    lazy.run(
+                        0,
+                        key,
+                        stream.raw,
+                        &mut lazy_runs,
+                        |n| *n,
+                        |n| {
+                            *n += 1;
+                            Ok(())
+                        },
+                        |n, saved| *n = saved,
+                    )?;
+                }
+                lazy.complete()?;
+            }
+            assert_eq!(
+                (lazy.progress(), lazy.replayed()),
+                (expected_cap, expected_rep),
+                "pos {pos} width {w}"
+            );
+        }
+        stream.drain()?;
+        unsafe { lazy.clear_drained() }
+    }
+
+    #[test]
+    fn non_power_of_two_capacity_caps_stay_capture_free_under_prewarm_on_and_lazy_under_off()
+        -> Result<()>
+    {
+        let _guard = DEVICE0_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use super::super::execution::warm_widths;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.configure_capture_nodes(&library, 4)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = crate::shared::memory::device::Stream::new(device)?;
+        let reserve =
+            cuteafd_loader_placement::placement::graph_reserve::resolve_envelope(None, None, None, 0, 64 << 20)?;
+
+        // Case A: non-power-of-two cap < 64 (`pool=48`) and between 64..128 (`pool=100`):
+        // every reachable stride is warmed, so repeated passes replay with 0 eager runs & 0 captures.
+        for (pool, table, expected_widths, test_positions) in [
+            (48usize, 4096usize, vec![48usize], vec![0usize, 48 * 64 - 1]),
+            (100usize, 4096usize, vec![64usize, 100usize], vec![4095usize, 100 * 64 - 1]),
+        ] {
+            let widths = warm_widths(pool, table);
+            assert_eq!(widths, expected_widths);
+            let mut graphs = JoinedGraphs::new(&[device], &[stream.raw], vec![reserve])?;
+            let mut runs = 0u32;
+            for &w in &widths {
+                unsafe {
+                    graphs.begin_warm(Cycle::Decode)?;
+                    for key in section_keys(w, 1) {
+                        graphs.run(0, key, stream.raw, &mut runs, |n| *n, |n| { *n += 1; Ok(()) }, |n, s| *n = s)?;
+                    }
+                    graphs.complete()?;
+                }
+                stream.drain()?;
+                graphs.poll()?;
+            }
+            graphs.seal_prewarmed();
+            let prewarm_cap = graphs.progress();
+            assert_eq!(runs, 0);
+            for pass in 0..3 {
+                for &pos in &test_positions {
+                    let (w, mtp_w) = decode_and_mtp_widths(pos, pool, table)?;
+                    assert_eq!(w, mtp_w);
+                    assert!(widths.contains(&w), "pool={pool} pos={pos} width={w} not in {widths:?}");
+                    unsafe {
+                        graphs.begin(Cycle::Decode)?;
+                        for key in section_keys(w, 1) {
+                            graphs.run(0, key, stream.raw, &mut runs, |n| *n, |n| { *n += 1; Ok(()) }, |n, s| *n = s)?;
+                        }
+                        graphs.complete()?;
+                    }
+                }
+                assert_eq!((graphs.progress(), runs), (prewarm_cap, 0), "pool={pool} pass={pass}");
+            }
+            stream.drain()?;
+            unsafe { graphs.clear_drained()? };
+        }
+
+        // Case B: non-power-of-two cap > 128 (`pool=150, table=4096` -> widths=[64, 128]; token
+        // 8193 selects non-power-of-two stride 150!).
+        let (pool, table) = (150usize, 4096usize);
+        let widths = warm_widths(pool, table);
+        assert_eq!(widths, vec![64, 128]);
+        assert_eq!(decode_and_mtp_widths(8191, pool, table)?, (128, 128));
+        assert_eq!(decode_and_mtp_widths(8192, pool, table)?, (150, 150));
+
+        // B1. GRAPH_PREWARM=on: prewarm `[64, 128]` + seal -> stride 150 runs DSA/DraftStep eagerly
+        //     with 0 steady-state captures across 3 repeated passes.
+        let mut graphs = JoinedGraphs::new(&[device], &[stream.raw], vec![reserve])?;
+        let mut eager_runs = 0u32;
+        for &w in &widths {
+            unsafe {
+                graphs.begin_warm(Cycle::Decode)?;
+                for key in section_keys(w, 1) {
+                    graphs.run(0, key, stream.raw, &mut eager_runs, |n| *n, |n| { *n += 1; Ok(()) }, |n, s| *n = s)?;
+                }
+                graphs.complete()?;
+            }
+            stream.drain()?;
+            graphs.poll()?;
+        }
+        graphs.seal_prewarmed();
+        let prewarm_cap = graphs.progress();
+        assert_eq!((prewarm_cap, eager_runs), (6, 0));
+        for pass in 1..=3u32 {
+            let (w, _) = decode_and_mtp_widths(8192, pool, table)?;
+            assert_eq!(w, 150);
+            unsafe {
+                graphs.begin(Cycle::Decode)?;
+                for key in section_keys(w, 1) {
+                    graphs.run(0, key, stream.raw, &mut eager_runs, |n| *n, |n| { *n += 1; Ok(()) }, |n, s| *n = s)?;
+                }
+                graphs.complete()?;
+            }
+            assert_eq!(graphs.progress(), prewarm_cap, "non-pow2 stride 150 pass {pass} captured");
+            assert_eq!(eager_runs, 2 * pass);
+            assert_eq!(graphs.replayed(), 2 * u64::from(pass));
+        }
+        stream.drain()?;
+        unsafe { graphs.clear_drained()? };
+
+        // B2. GRAPH_PREWARM=off: unsealed -> stride 150 captures lazily on pass 1 and replays on passes 2 & 3.
+        let _off = decode_graph::testing::prewarm_off_on_this_thread();
+        let mut lazy = JoinedGraphs::new(&[device], &[stream.raw], vec![reserve])?;
+        let mut lazy_runs = 0u32;
+        for (pass, expected_cap, expected_rep) in [(1, 4u64, 0u64), (2, 4u64, 4u64), (3, 4u64, 8u64)] {
+            let (w, _) = decode_and_mtp_widths(8192, pool, table)?;
+            assert_eq!(w, 150);
+            unsafe {
+                lazy.begin(Cycle::Decode)?;
+                for key in section_keys(w, 1) {
+                    lazy.run(0, key, stream.raw, &mut lazy_runs, |n| *n, |n| { *n += 1; Ok(()) }, |n, s| *n = s)?;
+                }
+                lazy.complete()?;
+            }
+            assert_eq!((lazy.progress(), lazy.replayed()), (expected_cap, expected_rep), "off pass {pass}");
+        }
+        stream.drain()?;
+        unsafe { lazy.clear_drained() }
     }
 }

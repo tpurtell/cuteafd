@@ -120,18 +120,13 @@ pub fn carve_ffn_stage(ws: &Workspace<'_>, cfg: &NemoChonkConfig, act_width: usi
     )
 }
 
-/// Upload the 5-slot `rotated_inputs` device pointer table for Ask #301 `fp8-compact` once per step.
-///
-/// # Safety
-/// `ws` and `stream` belong to the current device; readers of `rotated_inputs` are ordered on `stream`.
-pub unsafe fn upload_rotated_inputs(
-    library: &NativeLibrary,
+/// Encode the 5-slot `rotated_inputs` device pointer table for Ask #301 `fp8-compact`.
+pub(super) fn rotated_inputs_bytes(
     ws: &Workspace<'_>,
     cfg: &NemoChonkConfig,
     idx_heads: usize,
     rows: usize,
-    stream: *mut c_void,
-) -> Result<()> {
+) -> Result<[u8; 40]> {
     let dsa = carve_dsa_stage(ws, cfg, idx_heads, rows)?;
     let eh_ptr = ws.plane("eh_in").map_or(0u64, |b| b.ptr as u64);
     let ptrs: [u64; 5] = [
@@ -145,6 +140,22 @@ pub unsafe fn upload_rotated_inputs(
     for (i, ptr) in ptrs.iter().enumerate() {
         bytes[i * 8..(i + 1) * 8].copy_from_slice(&ptr.to_le_bytes());
     }
+    Ok(bytes)
+}
+
+/// Upload the 5-slot `rotated_inputs` device pointer table for Ask #301 `fp8-compact` once per step.
+///
+/// # Safety
+/// `ws` and `stream` belong to the current device; readers of `rotated_inputs` are ordered on `stream`.
+pub unsafe fn upload_rotated_inputs(
+    library: &NativeLibrary,
+    ws: &Workspace<'_>,
+    cfg: &NemoChonkConfig,
+    idx_heads: usize,
+    rows: usize,
+    stream: *mut c_void,
+) -> Result<()> {
+    let bytes = rotated_inputs_bytes(ws, cfg, idx_heads, rows)?;
     unsafe { ws.upload(library, "rotated_inputs", &bytes, stream) }
 }
 
