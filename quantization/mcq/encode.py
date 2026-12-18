@@ -92,6 +92,8 @@ open_encodes = {}
 BATCH_FACTOR, BATCH_SECONDS = 4, 60
 _open_batches = {}           # thread name -> (width, matrices, monotonic start)
 _batch_pace = {}             # width -> seconds per matrix of this process's last batches
+# The pace is per width only, which fits routed experts (one shape per width). Batches of one width with matrices of different
+# shapes would need it per shape as well.
 
 
 @contextlib.contextmanager

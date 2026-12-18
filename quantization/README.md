@@ -180,7 +180,7 @@ At the probe's 8,192 tokens all heads still fit one call, so its last row covers
 
 **Resume.** Repeat the same `run` command. A crash loses at most the open layer: every output file is truncated to its committed length, the last sealed segment is checked with XXH3, and the open layer is recomputed from the edge. A run root whose identity (source, corpus, recipe, contract, fork pin, numeric files) no longer matches refuses to resume; that needs a new run root, not an override.
 
-**Stalls.** The watchdog writes a `stall` event after 10 minutes without progress in the expert phase (20 in a core phase) and ends the attempt after 30; the run then goes on as after a crash. Diagnose from `events.jsonl`.
+**Stalls.** The watchdog looks every 10 s. In the expert phases (`predict`, `experts`) it ends the attempt after four times the run's longest group of that phase without progress, at least 5 and at most 15 minutes, and writes a `stall` event at half of that; the first group of a phase, core encodes, replay and seal are held to 15 minutes (a `stall` event after 10 in a core phase). A batched encode that takes four times its width's usual time per matrix (the median of the process's last 64 batches, at least 60 s) ends the process at once with status 76: a hung kernel cannot be stopped from within. The first batch of a width has no usual time yet; a hang there waits for the stall stop. The run then goes on as after a crash. Diagnose from `events.jsonl`.
 
 ## Source lock check
 
