@@ -144,11 +144,11 @@ DEALINGS IN THE SOFTWARE.
 ## GPTQModel
 
 CUTEAFD vendors a pinned fork of GPTQModel as the `third_party/gptqmodel`
-submodule: <https://github.com/tpurtell/GPTQModel>. It provides the
-distributed quantization tooling (EXL3/FP4/FP8 calibration and export) used
-to produce the quantized checkpoints CUTEAFD serves; it is build/quantization
+submodule: <https://github.com/tpurtell/GPTQModel>. It provides the codebook
+encoders and their CUDA extension that the MCQ quantizer (`quantization/mcq`)
+drives to produce the quantized checkpoints CUTEAFD serves; it is quantization
 tooling, not linked into the served engine binaries. The pinned revision is
-recorded by the submodule's commit in `.gitmodules` / `git submodule status`.
+recorded by the submodule's commit and `third_party/gptqmodel.lock.json`.
 
 Copyright (c) the GPTQModel authors and other per-file copyright holders.
 

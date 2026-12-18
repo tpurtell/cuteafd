@@ -1,6 +1,6 @@
 # Third-party source
 
-All four dependency directories are pinned Git submodules. Initialize the
+All dependency directories are pinned Git submodules. Initialize the
 complete source graph after cloning CuteAFD:
 
 ```bash
@@ -50,10 +50,11 @@ python3 scripts/verify-xgrammar-source.py \
   --lock third_party/xgrammar.lock.json
 ```
 
-`gptqmodel/` is the pinned calibration and conversion engine used by the
-quantization workflow (`quantization/`, `docker/Dockerfile.quant-*`). It points
-at the user's fork so CuteAFD can carry source-decoding, routed-only inclusion,
-evidence, and resume changes while they are qualified for upstreaming.
+`gptqmodel/` is the pinned fork whose codebook encoders and CUDA extension the
+MCQ quantizer (`quantization/mcq`) imports; `third_party/gptqmodel.lock.json`
+records its revision and source digest, which enter every encode's numeric
+identity.
 
-`transformers/` is the pinned model-code fork the quantization coordinator
-image installs for checkpoints that upstream Transformers does not yet load.
+`transformers/` is the pinned model-code fork for checkpoints that upstream
+Transformers does not yet load; references and MCQ runs put its `src` on
+`PYTHONPATH`.

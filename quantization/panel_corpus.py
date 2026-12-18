@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Shared three-component calibration corpus renderer, preparer, and loader.
 
-Single source of truth for the pinned calibration panels across MC
-quantizations, QMLA calibrations, and other future quant pipelines:
+Single source of truth for the pinned calibration panels that MCQ
+(``quantization/mcq``) encodes and ``reply_ref.py`` calibrate on:
 ``wrldsuksgo2mars/agentic-quant-panel-v3`` (all three components, the default
 for new runs) and ``wrldsuksgo2mars/agentic-quant-panel-v2`` (``agentic`` +
 ``exl3_standard`` only, kept for frozen past runs). v3's ``agentic`` and
@@ -16,10 +16,12 @@ Canonical calibration stream order:
 3. ``long_context``: 16K and 32K multi-turn agentic traces (tool calls, tool
    results, optional reasoning) plus long-document QA, rendered once with the
    checkpoint's own chat template (``add_generation_prompt=False``), honoring
-   ``calibration`` vs ``heldout`` splits. Weight quants use ``windowed`` mode
-   (the default): each rendered record is cut into consecutive 2,048-token
-   windows, one unpadded window per batch, never packed across records. QMLA
-   long-context evaluation uses ``full`` mode: one unpadded record per batch.
+   ``calibration`` vs ``heldout`` splits. ``full`` mode keeps each rendered
+   record whole, one unpadded record per batch: an MCQ recipe's default
+   (``long_context = "full"``) for an adapter that computes whole documents.
+   ``windowed`` mode cuts each record into consecutive 2,048-token windows,
+   one unpadded window per batch, never packed across records; it reproduces
+   quants made before whole-document calibration.
 """
 from __future__ import annotations
 
@@ -783,8 +785,8 @@ def prepare_panel_corpus(
     exl3_standard rows, for a checkpoint whose own tokenizer is not a fast ``tokenizer.json`` (its
     hash must be one of ``assets``); by default the snapshot's top-level ``tokenizer.json``.
 
-    ``long_context_mode="windowed"`` (weight quants) stores 2,048-token windows;
-    ``"full"`` (QMLA long-context evaluation) stores whole rendered records.
+    ``long_context_mode="full"`` stores whole rendered records; ``"windowed"`` stores
+    2,048-token windows, as quants before whole-document calibration did.
     """
     import torch
     from transformers import PreTrainedTokenizerFast
