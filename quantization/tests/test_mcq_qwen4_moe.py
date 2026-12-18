@@ -1,40 +1,18 @@
-"""The Qwen4 MoE adapter on a small snapshot with the real config shape (CPU).
-
-The adapter runs the vendor Transformers 5.26.0, which the pinned fork that the rest of the MCQ
-suite imports does not carry. Collected with the suite, this file therefore re-runs itself in its
-own process with the overlay first on ``PYTHONPATH`` and the fork's ``third_party/transformers/src``
-removed. The overlay is the directory ``quantization/mcq/adapters/qwen4_moe_vendor.sh DIR`` installs
-(from ``qwen4_moe.requirements.txt``), named by ``MCQ_QWEN4_MOE_OVERLAY``; without it the suite skips.
+"""The Qwen4 MoE adapter on a small snapshot with the real config shape (CPU), on the vendor Transformers 5.26.0
+overlay: collected with the suite, the module re-runs itself there (``mcq_vendor_overlay``); without the overlay it skips.
 """
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 
 import pytest
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
-from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
-
-OVERLAY, INNER = "MCQ_QWEN4_MOE_OVERLAY", "MCQ_QWEN4_MOE_INNER"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mcq_vendor_overlay as overlay  # noqa: E402
 
 
-if os.environ.get(INNER) != "1":
+if not overlay.inner():
     def test_the_qwen4_moe_suite_runs_on_the_vendor_overlay(tmp_path):
-        overlay = os.environ.get(OVERLAY)
-        if not overlay or not (Path(overlay) / "transformers/models/qwen4_moe/modeling_qwen4_moe.py").is_file():
-            pytest.skip(f"the Transformers 5.26.0 overlay is not materialized: run "
-                        f"quantization/mcq/adapters/qwen4_moe_vendor.sh DIR and set {OVERLAY}=DIR")
-        path = [overlay, *(entry for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep)
-                           if entry and not entry.rstrip("/").endswith("third_party/transformers/src"))]
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "-p", "no:randomly",
-             "-o", "addopts=", "--basetemp", str(tmp_path / "inner"), __file__],
-            # The checkpoint tokenizer is remote code: Transformers copies it into a writable module cache.
-            env=dict(minimal_env(), PYTHONPATH=os.pathsep.join(path), HF_MODULES_CACHE=str(tmp_path / "modules"),
-                     **{INNER: "1"}),
-            stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        assert result.returncode == 0, result.stdout[-12000:] + result.stderr[-4000:]
+        overlay.run_on_overlay(__file__, tmp_path)
 
 else:
     import copy

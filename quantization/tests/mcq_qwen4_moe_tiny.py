@@ -8,7 +8,7 @@ Transformers 5.26.0 overlay), filled from a seeded generator and written under i
 name and dtype (BF16; the PLE hash buffers I64). Beside it, the pinned FP8 sibling snapshot holds
 the official PLE table scale, as on SparkNest.
 
-Needs the vendor overlay on ``PYTHONPATH`` (see ``test_mcq_qwen4_moe.py``).
+Needs the vendor overlay on ``PYTHONPATH`` (see ``mcq_vendor_overlay.py``).
 """
 import argparse
 import copy
