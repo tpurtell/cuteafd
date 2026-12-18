@@ -21,6 +21,7 @@ import mcq_glm5_flash_tiny as glm_tiny
 import mcq_nemochonk_tiny as tiny
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
 from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+import mc_manifest  # noqa: E402
 
 UNITS = ["embed", *[f"layer-{i:02d}" for i in range(tiny.BLOCKS)], "head", f"layer-{tiny.BLOCKS:02d}"]
 
@@ -266,6 +267,23 @@ def test_the_package_has_three_views_and_keeps_the_drafter_mxfp4_in_original(ref
     assert "layers.3.experts.3.w2.trellis" in original and "layers.3.experts.3.w2.weight" not in original
     storage = json.loads((output / "quantize_config.json").read_text())["tensor_storage"]
     assert "layers.3.experts.3.w2" in storage and not any(name.startswith("mtp_layers.0.experts.") for name in storage)
+    # The reply-reference sidecar (RFC #573): each routed expert's mean w2 (down) input, F32 [E, I], and its natural
+    # rows, I32 [E], for the routed decoder blocks 2 and 3; never the MTP block (5).
+    import reply_ref
+    manifest = json.loads((output / "cuteafd-mc.json").read_text())
+    entry = manifest["reply_ref"]
+    mc_manifest.check_reply_ref_file(output, entry)
+    assert entry["source"] == manifest["source"] and entry["layers"] == [2, 3]
+    assert (entry["experts"], entry["intermediate"]) == (tiny.EXPERTS, adapter.modules("layer-02")[-1].in_features)
+    assert (output / reply_ref.SIDECAR).read_bytes() == (root / "reply-ref/output" / reply_ref.SIDECAR).read_bytes()
+    sidecar = reply_ref._read_safetensors(output / reply_ref.SIDECAR)[0]
+    tokens = sum(len(row) for row in tiny.prompts())
+    assert sorted(sidecar) == sorted(name for layer in (2, 3) for name in mc_manifest.reply_ref_tensors(layer))
+    for layer in (2, 3):
+        mean, rows = (sidecar[name] for name in mc_manifest.reply_ref_tensors(layer))
+        assert mean.dtype == torch.float32 and mean.shape == (tiny.EXPERTS, entry["intermediate"])
+        assert rows.dtype == torch.int32 and rows.shape == (tiny.EXPERTS,) and int(rows.sum()) == tokens * tiny.TOP_K
+        assert bool(torch.isfinite(mean).all()) and bool((mean[rows > 0] != 0).any())
     tiny.prepare(root, monkeypatch.setattr)
     monkeypatch.setattr(encode.fork, "codebook", Decode)
     report = cli.verify(recipe, root, device="cpu")
@@ -275,6 +293,20 @@ def test_the_package_has_three_views_and_keeps_the_drafter_mxfp4_in_original(ref
         assert 0 <= row["heldout_nmse"] <= row["heldout_bar"], row
     measured = {row["module"].rsplit(".", 1)[1] for row in report["heldout"] if row["bits"] == 4}
     assert measured == {"w1", "w2"}
+
+
+def test_the_sidecar_is_the_stand_alone_pass_s_byte_for_byte(reference, snapshot, tmp_path, monkeypatch):
+    """The encode's own sums against ``reply_ref.py run`` over the same records, in one window as the encode's bank."""
+    import reply_ref
+    monkeypatch.setattr(reply_ref, "producer_commit", lambda commit=None: commit or "0" * 40)
+    _, root, output, _ = reference
+    records, manifest = tiny.records(root, None, "calibration")
+    reply_ref.source_pass(nemochonk.Adapter, sourcing.SnapshotSource(snapshot),
+                          [torch.tensor(row["input_ids"]) for row in records], tmp_path, corpus_digest="tiny",
+                          dataset=manifest["dataset"], device="cpu", window_tokens=1 << 20)
+    assert (output / reply_ref.SIDECAR).read_bytes() == (tmp_path / "output" / reply_ref.SIDECAR).read_bytes()
+    receipts = [json.loads((at / reply_ref.RECEIPT).read_text()) for at in (root / "reply-ref/output", tmp_path / "output")]
+    assert receipts[0] == receipts[1]
 
 
 @pytest.mark.parametrize("unit,groups", [("layer-02", 0), ("layer-05", 0)])
