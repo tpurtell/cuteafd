@@ -179,7 +179,7 @@ fn installed_format_inventory() -> Result<()> {
             report(&format!("{label}-tp{world}"), cuteafd_loader_placement::serving_capacity::fp8_expert_regions(tensors, &layers, world, 0, Slicing::Padded)?)?;
         }
     }
-    let root = snapshot("deepseek-ai/DeepSeek-V4.1-Flash-1017")?;
+    let root = snapshot("deepseek-ai/DeepSeek-V4.1-Flash-1214")?;
     let catalog = cuteafd_loader::read_expert_catalog(&root)?;
     let shape = catalog.routed_experts();
     for world in [1, 2] {

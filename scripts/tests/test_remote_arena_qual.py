@@ -2553,8 +2553,8 @@ def test_g4_missing_peer_checks_force_vision_off_and_launcher_refuses_spark_coun
     fake_cfg.write_text(
         "\n".join(
             [
-                "MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1017",
-                "MODEL_REVISION=1bae0e1088993b9b82de08f59de5be5a34e42170",
+                "MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                "MODEL_REVISION=8108c1f477ea07125394e8be834696f6f9b13cfe",
                 "VISION=spark",
                 "RTX_GPUS=1",
                 "SPARK_COUNT=2",

@@ -23,7 +23,7 @@ from hermetic_env import minimal_env  # noqa: E402  #846: children never get the
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "examples" / "configs"
-STARTING = re.compile(r"^(?P<model>[a-z0-9.-]+)-(?P<profile>min|max)(?:-(?:fp8|nvfp4)-reply)?\.config$")
+STARTING = re.compile(r"^(?P<model>[a-z0-9.-]+)-(?P<profile>min|max)\.config$")
 # Qualification configs for families without a release card yet (#273, #274), checked by test_serve_launch_new_families.py.
 ML4_QUALIFICATION = {f"mistral-large4-exl3-k4-{size}.config" for size in ("min", "max")}
 NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
@@ -81,11 +81,9 @@ MIMO = {"model_type": "mimo_v2", "num_hidden_layers": 2, "moe_layer_freq": [0, 1
 NVFP4_GROUPS = {"config_groups": {"group_0": {"weights": {"num_bits": 4, "type": "float", "group_size": 16}}}}
 CHECKPOINTS = {
     "deepseek-ai/DeepSeek-V4.1-Flash": {"model_type": "deepseek_v41"},
-    "deepseek-ai/DeepSeek-V4.1-Flash-1017": {"model_type": "deepseek_v41"},
     "deepseek-ai/DeepSeek-V4.1-Flash-1214": {"model_type": "deepseek_v41"},
     **{f"Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-{size}": {"model_type": "deepseek_v41", "quantization_config": {
         "quant_method": "exl3"}} for size in ("v3-2.9bpw", "2xRTX-PRO-6000")},
-    "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE": {"model_type": "deepseek_v41"},
     "nvidia/DeepSeek-V4.1-Flash-NVFP4": {"model_type": "deepseek_v41",
                                          "quantization_config": {"moe_quant_algo": "NVFP4"}},
     "deepseek-ai/DeepSeek-V4-Flash-0731": DSV4,
@@ -323,12 +321,11 @@ LOCAL_PLAN = {**SPARK_PLAN, "spark_ranks": 0, "encoder": {"kind": {"kind": "off"
 def test_one_starting_config_per_release_card() -> None:
     names = {p.name for p in starting_configs()}
     expected = {f"{model}-{profile}.config" for model in (
-        "deepseek-v41-mxfp4", "v41-flash-strided", "v41-flash-1214", "v41-flash-1214-exl3", "deepseek-v4-flash-mxfp4", "deepseek-v4-pro-exl3",
+        "v41-flash-1214", "v41-flash-1214-exl3", "deepseek-v4-flash-mxfp4", "deepseek-v4-pro-exl3",
         "glm53-flash-fp8",
         "mimo-v26-flash-mxfp4", "mimo-v26-pro-mxfp4") for profile in ("min", "max")}
     # Qwen fits one RTX: the 2x RTX column is n/a, so only min exists.
     expected |= {"qwen38-exl3-min.config", "qwen38-nvfp4-min.config"}
-    expected |= {f"deepseek-v41-mxfp4-max-{codec}-reply.config" for codec in ("fp8", "nvfp4")}
     assert names == expected
     for path in starting_configs():
         assert STARTING.match(path.name), path.name
@@ -394,42 +391,29 @@ def test_v4_flash_max_keeps_all_experts_on_the_rtx_pair() -> None:
 
 
 
-def test_v41_max_uses_six_sparks_and_keeps_tp4_reference() -> None:
+def test_v41_max_uses_six_sparks() -> None:
     pool = ["ostrich", "dodo", "emu", "kiwi", "rhea", "moa"]
-    config = keys(ROOT / "examples/configs/deepseek-v41-mxfp4-max.config")
+    config = keys(ROOT / "examples/configs/v41-flash-1214-max.config")
     assert config["RTX_GPUS"] == "2" and config["SPARK_COUNT"] == "6"
     for rank in range(6):
         assert config[f"SPARK_{rank}_HOST"] == f"REPLACE-ME-spark-{rank}"
         assert config[f"SPARK_{rank}_LANE_A"] == f"192.0.2.{rank + 1}"
-    for path in ("scripts/tests/fixtures/retired-gate-cards.json",
-                 "scripts/tests/fixtures/retired-release-example-cards.json"):
-        matrix = json.loads((ROOT / path).read_text())
-        entries = {entry["name"]: entry for entry in matrix["entries"]}
-        maximum = entries["v41-flash-max"]
-        assert maximum["gpus"] == [0, 1] and maximum["sparks"] == pool
-        assert maximum["set"]["SPARK_COUNT"] == "6"
-        assert [maximum["set"][f"SPARK_{rank}_HOST"] for rank in range(6)] == pool
-        if "v41-flash-ref-tp4" in entries:
-            reference = entries["v41-flash-ref-tp4"]
-            assert reference["gpus"] == [0, 1] and reference["sparks"] == pool[:4]
-            assert reference["set"]["SPARK_COUNT"] == "4"
-            for key in ("ADDR", "EXPERT_PORT"):
-                assert sum(entry.get("set", {}).get(key) == reference["set"][key]
-                           for entry in entries.values()) == 1
-        elif "matrix-gate" in path:
-            pytest.fail("gate kit must retain the TP4 reference card")
+    gate = json.loads((ROOT / GATE_KIT).read_text())
+    maximum = next(entry for entry in gate["entries"] if entry["name"] == "v41-flash-1214-max")
+    assert maximum["gpus"] == [0, 1] and maximum["sparks"] == pool
+    assert maximum["set"]["SPARK_COUNT"] == "6"
+    assert [maximum["set"][f"SPARK_{rank}_HOST"] for rank in range(6)] == pool
 
 
 def test_v3_release_matrix_covers_shipped_quants_reference_layouts_and_real_5090() -> None:
     matrix = json.loads((ROOT / "scripts/bench/release-smoke-v3.json").read_text())
-    values_of = lambda entry: {**keys(ROOT / entry["config"]), **matrix["defaults"]["set"], **entry["set"]}
     assert matrix["profile"] == "smoke"
     assert matrix["build"] == "REPLACE-ME-v3-rc"
     defaults = matrix["defaults"]["set"]
     assert all("REPLACE-ME-v3-rc" in defaults[key] for key in
                ("COORDINATOR_DOCKER_INFERENCE", "SPARK_EXPERT_DOCKER_INFERENCE"))
     entries = {entry["name"]: entry for entry in matrix["entries"]}
-    assert len(entries) == len(matrix["entries"]) == 15
+    assert len(entries) == len(matrix["entries"]) == 10
     columns = {}
     ports = set()
     for name, entry in entries.items():
@@ -454,15 +438,12 @@ def test_v3_release_matrix_covers_shipped_quants_reference_layouts_and_real_5090
             assert values["BENCH_HARDWARE_CLASS"] == "5090"
             assert len(entry["gpus"]) == 1
             assert "BENCH_SIMULATED" not in entry["set"]
-    # v3 publishes one column per checkpoint, except V4.1 (both). The GLM 5.3
-    # EXL3 K4-v1, GLM Flash K3.25-Core-FP8 and GLM/GLM Flash NVFP4 cards left
-    # with their configs (#637).
-    assert len(columns) == 7
-    assert {model: sorted(sides) for model, sides in columns.items() if len(sides) == 2} == {
-        values_of(entries["v41-flash-min"])["MODEL_ID"]: ["max", "min"]}
-    assert len([name for name in entries if name.endswith("-5090")]) == 5
-    assert len(entries["v41-flash-reference-tp4"]["sparks"]) == 4
-    assert len(entries["v41-flash-reference-tp6"]["sparks"]) == 6
+    # v3 publishes one column per remaining checkpoint. The DeepSeek V4.1 1017,
+    # GLM 5.3 EXL3 K4-v1, GLM Flash K3.25-Core-FP8 and GLM/GLM Flash NVFP4 cards
+    # left with their deleted configs (#637, Decision #306).
+    assert len(columns) == 6
+    assert {model: sorted(sides) for model, sides in columns.items() if len(sides) == 2} == {}
+    assert len([name for name in entries if name.endswith("-5090")]) == 4
     assert not entries["qwen38-exl3-min"]["sparks"]
     assert entries["qwen38-exl3-min"]["set"]["EXPERT_BACKEND"] == "local"
     assert not any("reference-all-spark" in name or "reference-half" in name for name in entries)
@@ -559,8 +540,9 @@ def test_published_matrix_pins_current_reports() -> None:
 
 
 # Recipes whose checkpoint left the nest (or HF): their retired cards keep the
-# report and the config path as history, but the config itself is deleted (#637).
+# report and the config path as history, but the config itself is deleted (#637, Decision #306).
 DELETED_CONFIGS = {f"{model}-{size}.config" for model in (
+    "deepseek-v41-mxfp4", "v41-flash-strided",
     "glm53-flash-tr3", "glm53-exl3", "glm53-exl3-k6core", "glm53-flash-exl3", "muse-spark-exl3",
     "step5-exl3-k6core", "glm53-exlr8", "glm53-flash-exlr8-k4", "glm53-nvfp4", "glm53-flash-nvfp4",
     "step5-nvfp4") for size in ("min", "max")}
@@ -636,11 +618,11 @@ def test_v5_smoke_card_inventory() -> None:
                 "timeout_s": 30,
                 "required": True,
             }
-    # Seven v5 cards left with their deleted checkpoints: GLM and GLM Flash EXLR8,
-    # GLM Flash K3.25-Core-FP8 (#637).
-    assert len(cards) == 30
-    assert len({(family, model) for family, model, _ in cards}) == 17
-    assert sum(column == "5090" for _, _, column in cards) == 5
+    # Seven v5 cards left with their deleted checkpoints (#637: GLM and GLM Flash EXLR8,
+    # GLM Flash K3.25-Core-FP8), plus six V4.1 1017 / StridedPLE cards (Decision #306).
+    assert len(cards) == 24
+    assert len({(family, model) for family, model, _ in cards}) == 15
+    assert sum(column == "5090" for _, _, column in cards) == 3
     assert not names.intersection(entry["name"] for entry in smoke["retired"])
 
 
@@ -744,11 +726,11 @@ def test_v6_smoke_matrix_retires_the_5090_column() -> None:
         identity = (entry["family"], values["MODEL_ID"], column)
         assert identity not in cards, identity
         cards.add(identity)
-    # The GLM 5.3 EXLR8 1x and GLM Flash EXLR8 2x cards left with their deleted checkpoints (#637).
-    assert len(names) == len(smoke["entries"]) == 35
-    # The approved v6 families and their columns.
+    # The GLM 5.3 EXLR8 1x and GLM Flash EXLR8 2x cards (#637) and the four V4.1
+    # 1017 / StridedPLE cards (Decision #306) left with their deleted checkpoints.
+    assert len(names) == len(smoke["entries"]) == 31
+    # The approved v6 families and their columns (V4.1 moved to 1214 post-v7).
     assert {(family, column) for family, _, column in cards} >= {
-        ("deepseek_v41", "1rtx"), ("deepseek_v41", "2rtx"),
         ("kimi_k3", "1rtx"), ("kimi_k3", "2rtx"),
         ("glm5_flash", "1rtx"), ("glm5_flash", "2rtx"),
         ("mimo_v2", "1rtx"), ("mimo_v2", "2rtx"),
@@ -1168,14 +1150,16 @@ def test_v41_flash_1214_configs_pin_official_checkpoint_and_auto_placement(
     values = keys(path)
     assert values == expected
     assert not {"ENGRAM_PLACEMENT", "HOST_CACHE_PLACEMENT", "MAPPED_SCALE_PRELOAD_GIB", "ENGRAM_WARM"} & set(values)
-    # #808 Part 3: StridedPLE configs remain available for serving; v8 cards retire in favor of 1214.
-    assert (EXAMPLES / f"v41-flash-strided-{profile}.config").is_file()
+    # Decision #306: StridedPLE configs retired with the deleted 1017 checkpoint;
+    # v8 cards stay in retired history and engine serving support stays intact.
+    assert not (EXAMPLES / f"v41-flash-strided-{profile}.config").exists()
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     assert not any(row["checkpoint"] == "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE"
                    for row in published["cells"])
     retired_entry = next(entry for entry in published["retired"] if entry["name"] == f"v41-flash-strided-{profile}")
     assert retired_entry["release"] == "v8.0.0"
     assert retired_entry["config"] == f"examples/configs/v41-flash-strided-{profile}.config"
+    assert_archived_config(retired_entry)
     v41_row, = [row for row in published["cells"]
                 if (row["family"], row["checkpoint"]) == ("deepseek_v41", V41_FLASH_1214)]
     assert v41_row["checkpoint"] == V41_FLASH_1214
@@ -1962,7 +1946,6 @@ def test_v4_matrix_card_set_and_retired_pins() -> None:
             assert candidate == entry
     assert entries["qwen38-exl3-5090"]["set"]["SPARK_COUNT"] == "1"
     for name, gpus, sparks in [
-        ("v41-flash-max", 2, 6), ("v41-flash-reference-tp4", 1, 4),
         ("v4-flash-reference-tp4", 1, 4),
         ("kimi-k3-min", 1, 6), ("kimi-k3-max", 2, 6), ("step5-fp8-max", 2, 6),
         ("qwen38-27b-bf16-min", 1, 0),

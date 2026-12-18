@@ -125,12 +125,11 @@ cards labelled "simulated 5090" ran on an RTX PRO 6000 capped at
 report: [benchmarks](benchmarks/README.md).
 
 V4.1 also supports [StridedPLE](https://huggingface.co/wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE),
-a byte-preserving Engram storage repack of the official 1017 checkpoint
-([minimum config](examples/configs/v41-flash-strided-min.config) ·
-[maximum config](examples/configs/v41-flash-strided-max.config)).
-The official checkpoint remains the default. When serving StridedPLE from
-SparkNest, mark its Engram parts `nest passthrough … always`; through the FUSE
-daemon, decode loses a few percent per Engram read.
+a byte-preserving Engram storage repack of the earlier 1017 checkpoint; its
+example configs were retired alongside 1017 in favor of official 1214 while
+engine serving support remains. When serving StridedPLE from SparkNest, mark
+its Engram parts `nest passthrough … always`; through the FUSE daemon, decode
+loses a few percent per Engram read.
 
 Variant cards outside the table, on the same release:
 [V4.1 Flash, 1× RTX + 4 Sparks](benchmarks/deepseek_v41/2026-10-31-smoke-deepseek-v4-1-flash-1017-1rtx-4spark-v41-flash-reference-tp4/card.svg) ·

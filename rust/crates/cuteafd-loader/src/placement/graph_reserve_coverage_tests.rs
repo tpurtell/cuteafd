@@ -477,6 +477,27 @@ fn six_newly_wired_families_shipping_cards_match_pre_change_reserves_on_and_zero
         let sparks = entry["sparks"].as_array().unwrap().len();
         smoke_cards.insert((family.to_string(), ranks, sparks));
     }
+    if let Some(exports) = smoke["export_only_entries"].as_array() {
+        for entry in exports {
+            let family = entry["family"].as_str().unwrap();
+            if !targets.contains(&family) { continue; }
+            let raw = std::fs::read_to_string(repo_root().join(entry["config"].as_str().unwrap())).unwrap();
+            let mut values = raw.lines()
+                .filter_map(|line| line.split('#').next().unwrap_or("").trim().split_once('='))
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            if let Some(overrides) = entry.get("set").and_then(Value::as_object) {
+                for (k, v) in overrides {
+                    if let Some(s) = v.as_str() {
+                        values.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let ranks: usize = values["RTX_GPUS"].parse().unwrap();
+            let sparks: usize = values["SPARK_COUNT"].parse().unwrap();
+            smoke_cards.insert((family.to_string(), ranks, sparks));
+        }
+    }
     for family in targets {
         assert!(matrix_cells.iter().any(|(f, _)| f == family), "missing {family} in current-matrix.json");
         assert!(smoke_cards.iter().any(|(f, _, _)| f == family), "missing {family} in release-smoke-v7.json");

@@ -5,9 +5,9 @@ checkpoint with `ENGRAM_PLACEMENT=auto` (`local` / `mmap classic` on min `1×3`,
 `spark` RemoteArena offload on max `2×6`) and retires both v8 StridedPLE cards
 (alongside the earlier v6 Flash-1017 cards). The set also includes one card for each of
 the two Mia DS4.1 EXL3 quants of 1214: 2.9 bpw on 1 RTX held to 31.8 GiB with
-2 Sparks, and 2.5 bpw on 2 RTX without Sparks. The 1017 and StridedPLE
-checkpoints, example configs, serving support, and historical measurements
-remain available.
+2 Sparks, and 2.5 bpw on 2 RTX without Sparks. Serving support and historical
+measurements for 1017 and StridedPLE remain; their example configs retired with
+the 1017 checkpoint.
 
 Automatic KV sizing uses the shared 2M-token target on every card, including
 32 GB / RTX 5090. Placement and expert onboarding are fixed at that target;
@@ -40,22 +40,19 @@ A core CuteAFD reference family. Releases are checked against this engine's own 
   **Not recommended**: fails the confident-top-1 fidelity check (see Known
   limits); use the official MXFP4 release.
 
-**Starting configs** (v2.0.0 release cards, natural minimum and maximum; replace the
-placeholder Spark hosts and addresses): Official MXFP4 [min](../../examples/configs/deepseek-v41-mxfp4-min.config) · [max](../../examples/configs/deepseek-v41-mxfp4-max.config).
-Release-only limited-bandwidth showcases keep the same max topology and checkpoint:
-[FP8/FP8 replies](../../examples/configs/deepseek-v41-mxfp4-max-fp8-reply.config) and
-[NVFP4/NVFP4 replies](../../examples/configs/deepseek-v41-mxfp4-max-nvfp4-reply.config)
-(prefill/decode). The standard configs keep BF16 replies; development artifacts
-omit these optional combined compressed producers and reject explicit selection.
-Official 1214 MXFP4 (fit-driven `ENGRAM_PLACEMENT=auto`: `local` / `mmap classic`
-on min, `spark` on max; host-budget-driven `HOST_CACHE_PLACEMENT=auto`):
+**Starting configs** (natural minimum and maximum; replace the placeholder Spark
+hosts and addresses): Official 1214 MXFP4 (fit-driven `ENGRAM_PLACEMENT=auto`:
+`local` / `mmap classic` on min, `spark` on max; host-budget-driven
+`HOST_CACHE_PLACEMENT=auto`):
 [min](../../examples/configs/v41-flash-1214-min.config) ·
 [max](../../examples/configs/v41-flash-1214-max.config).
 Full EXL3 quants of 1214: [min, 2.9 bpw](../../examples/configs/v41-flash-1214-exl3-min.config) ·
 [max, 2.5 bpw](../../examples/configs/v41-flash-1214-exl3-max.config); see [EXL3 fidelity](#exl3-fidelity)
 and [EXL3 memory](#exl3-memory). Min and max name the hardware: the min quant has more bits.
-Byte-identical StridedPLE storage: [min](../../examples/configs/v41-flash-strided-min.config) · [max](../../examples/configs/v41-flash-strided-max.config).
-Its U8 rows contain 256 FP8 weight bytes followed by eight UE8M0 scale bytes.
+The earlier 1017 MXFP4 (min/max and release-only FP8/NVFP4 reply showcase) and
+StridedPLE starting configs were retired with the 1017 checkpoint while serving
+support remains.
+For byte-identical StridedPLE storage, its U8 rows contain 256 FP8 weight bytes followed by eight UE8M0 scale bytes.
 Three row-range parts per layer form one shared mapped row space;
 `MAPPED_SCALE_PRELOAD_GIB` preloads both complete row tables (all parts, including embedded scales)
 only when the full payload fits the cap and available host memory; smaller caps leave them mapped.

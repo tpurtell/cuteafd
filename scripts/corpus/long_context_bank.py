@@ -282,8 +282,8 @@ def sanitize_reproduction_script(filename: str, text: str) -> str:
         ),
         (
             '    "deepseek_v41": (\n'
-            '        "/mnt/sparknest/hf-home/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017"\n'
-            '        "/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170"\n'
+            '        "/mnt/sparknest/hf-home/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214"\n'
+            '        "/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe"\n'
             '    ),\n'
             '    "glm_53": (\n'
             '        "/mnt/sparknest/hf-home/hub/models--zai-org--GLM-5.3"\n'

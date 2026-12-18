@@ -28,8 +28,8 @@ OPENROUTER_KEY_PATH = Path(os.environ.get("OPENROUTER_KEY_FILE") or str(Path.hom
 
 REFERENCE_TOKENIZERS: dict[str, str] = {
     "deepseek_v41": (
-        "/mnt/sparknest/hf-home/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017"
-        "/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170"
+        "/mnt/sparknest/hf-home/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214"
+        "/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe"
     ),
     "glm_53": (
         "/mnt/sparknest/hf-home/hub/models--zai-org--GLM-5.3"

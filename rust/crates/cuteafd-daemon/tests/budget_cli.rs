@@ -1181,7 +1181,7 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
             installed_mimo_min_onboarding_matches_smoke(root, &snapshot, example, &programs);
         }
         if config.get("MODEL_ID").is_some_and(|id| id.contains("DeepSeek-V4.1")) {
-            if name == "deepseek-v41-mxfp4-min.config" {
+            if name == "v41-flash-1214-min.config" {
                 assert_v41_sim5090_head_pools(root, &snapshot, &programs, &hf_home);
             }
             let temporary = tempfile::tempdir().unwrap();

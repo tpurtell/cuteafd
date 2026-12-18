@@ -72,7 +72,7 @@ def test_release_load_config_refuses_placeholder_hosts_case_insensitive(
     "example",
     [
         "examples/configs/glm53-exl3-k4-mc-max.config",
-        "examples/configs/v41-flash-strided-max.config",
+        "examples/configs/v41-flash-1214-max.config",
         "examples/configs/mistral-large4-exl3-k4-max.config",
     ],
 )

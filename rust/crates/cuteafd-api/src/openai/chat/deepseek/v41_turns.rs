@@ -1495,9 +1495,10 @@ mod tests {
         let Some(hf_home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") else {
             return;
         };
+        // 1017 and 1214 share byte-identical tokenizer blobs (6a15814d / f3dad388).
         let snap = std::path::PathBuf::from(hf_home)
-            .join("hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170");
-        assert!(snap.is_dir(), "missing 1017 snapshot at {}", snap.display());
+            .join("hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe");
+        assert!(snap.is_dir(), "missing 1214 snapshot at {}", snap.display());
         let tok = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&snap).unwrap();
         let profile = ModelProfile::new(V41_1017_MODEL_ID, ModelEncoding::DeepseekV41)
             .with_v41_turns(V41Turns::DropCompleted)

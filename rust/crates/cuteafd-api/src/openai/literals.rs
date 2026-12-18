@@ -2470,7 +2470,8 @@ mod tests {
             },
             FamilyCase {
                 name: "deepseek_v41_1017",
-                snapshot: "models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170",
+                // 1017 and 1214 share byte-identical tokenizer blobs (6a15814d / f3dad388).
+                snapshot: "models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe",
                 profile: |_| {
                     ModelProfile::new(V41_1017_MODEL_ID, ModelEncoding::DeepseekV41)
                         .with_v41_turns(V41Turns::DropCompleted)
@@ -2482,7 +2483,8 @@ mod tests {
             },
             FamilyCase {
                 name: "deepseek_v41_original",
-                snapshot: "models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170",
+                // Original, 1017, and 1214 share byte-identical tokenizer blobs (6a15814d / f3dad388).
+                snapshot: "models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe",
                 profile: |_| ModelProfile::new(V41_ORIGINAL_MODEL_ID, ModelEncoding::DeepseekV41),
                 tokens: &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜System｜>", "｜DSML｜"],
                 schema_grammar: true,
