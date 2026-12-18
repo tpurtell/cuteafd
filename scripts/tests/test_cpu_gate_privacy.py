@@ -632,6 +632,7 @@ BAD_VALUES = {
     'CMAKE_C_COMPILER_LAUNCHER': '/nonexistent/fakeharmless122',
     'CARGO_HOME': '/nonexistent/fakeharmless122/cargo',
     'RUSTUP_HOME': '/nonexistent/fakeharmless122',
+    'RUSTUP_TOOLCHAIN': '../fakeharmless122',
     'CUTEAFD_CACHE_ROOT': '/nonexistent/fakeharmless122/caches',
     'PEERSWARM_REMOTE_FENCE_ID': 'fakeharmless122',
 }
@@ -675,6 +676,7 @@ def test_listed_settings_reach_only_their_receivers(tmp_path):
     env = {**FAKE_SETTINGS, **LEASE, 'PATH': f'/nonexistent:{tmp_path}:relative', 'HOME': str(home),
            'PEERSWARM_ROOT': str(tmp_path), 'PEERSWARM_BIN': str(tool), 'CUTEAFD_CACHE_ROOT': str(tmp_path),
            'CUTEAFD_KACHE': 'tool', 'CUTEAFD_KACHE_REMOTE': '/nonexistent/remote', 'HF_HOME': str(home),
+           'RUSTUP_TOOLCHAIN': '1.98.1',
            'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': str(tmp_path / 'PROGRAMS.json'),
            'RUSTC_WRAPPER': '/gone/scripts/build/compiler-cache.sh', 'CUTEAFD_KACHE_MAX_SIZE': '200GiB'}
     plain = privacy.select(env)
@@ -685,7 +687,7 @@ def test_listed_settings_reach_only_their_receivers(tmp_path):
     # An unavailable remote is left for compiler-cache.sh, which warns and goes on. Another
     # build's managed wrapper is dropped, so it cannot turn kache off.
     assert set(cargo) - set(plain) == {'CUTEAFD_KACHE', 'CUTEAFD_KACHE_REMOTE', 'CUTEAFD_KACHE_MAX_SIZE', 'HF_HOME',
-                                       'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'}
+                                       'RUSTUP_TOOLCHAIN', 'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'}
     assert set(privacy.select(env, privacy.LOCK)) - set(plain) == set(LEASE)
     # An empty value keeps its meaning (build-cache-plan.py sets these two).
     empty = {'PATH': str(tmp_path), 'HOME': str(home), 'CUTEAFD_KACHE': '', 'CUTEAFD_KACHE_REMOTE': ''}
@@ -1086,6 +1088,22 @@ def test_the_rustup_probe_gets_only_the_settings_it_needs(tmp_path, monkeypatch)
     record.write_text('')
     assert probe(root=home / '.rustup', env=env) == cargo.parent
     assert record.read_text().count('RUSTUP_HOME=') == 1 and 'RUSTUP_TOOLCHAIN' not in record.read_text()
+    # resolve_rust_toolchain probes rustup with the same privacy-filtered environment.
+    tc_source = tmp_path / 'tc-source'
+    _write(tc_source / 'rust/rust-toolchain.toml', '[toolchain]\nchannel = "1.99.1"\n')
+    for root in (tmp_path / 'opt-rustup', home / '.rustup'):
+        _write(root / 'bin/rustup',
+               f'#!/bin/sh\nenv >>"{record}"\n'
+               f'if [ "$1" = toolchain ]; then echo "1.99.1-x86_64-unknown-linux-gnu"; exit 0; fi\n'
+               f'if [ "$1" = which ]; then echo "{cargo}"; exit 0; fi\n'
+               f'exit 1\n', 0o755)
+    record.write_text('')
+    resolved_env, _ = gate.resolve_rust_toolchain(tc_source, env)
+    seen = record.read_text()
+    assert seen and resolved_env['RUSTUP_TOOLCHAIN'] == '1.99.1'
+    assert not found_in({'resolve_rust_toolchain': seen.encode()}, needles)
+    names = {line.split('=', 1)[0] for line in seen.splitlines() if '=' in line}
+    assert names <= allowed
 
 
 CHECKOUT_PEERSWARM = '#!/bin/sh\necho started >>"{started}"\n[ "$1" = --version ] && echo "peerswarm checkout"\nexit 0\n'

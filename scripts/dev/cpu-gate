@@ -51,6 +51,11 @@ When cargo or rustc is not on PATH (a systemd user unit), the gate prepends the
 existing standard Cargo bin directories ($CARGO_HOME/bin, ~/.cargo/bin, the
 persistent architecture Cargo home, Homebrew's bin, and the toolchain rustup
 resolves when /opt/rustup exists) for itself and every child before refusing.
+When rust/rust-toolchain.toml pins a channel, rustup is installed, and the
+caller did not set RUSTUP_TOOLCHAIN, the gate selects that installed channel
+via RUSTUP_TOOLCHAIN before resolving child tools (failing fast if missing and
+active rustc is older than the pin; hosts without rustup such as Homebrew rustc
+proceed cleanly).
 Systemd user units inherit the user manager's groups, so Docker-socket tests
 such as test_cleanup_foreign_root_refused reach /var/run/docker.sock when the
 user is in the docker group. Don't pass -p SupplementaryGroups=docker: a user
@@ -59,10 +64,9 @@ manager can't set supplementary groups and the unit fails with 216/GROUP.
 With none of --cargo, --scripts, --mcq, --benches, Cargo and the complete
 script suite (scripts/tests and python/tests) run. The complete --scripts suite
 also runs --mcq; supplying a focused --scripts TARGET (e.g. python/tests or a
-single file/node) does not. --mcq runs ALL quantization/tests/test_mcq_*.py files in a checkout-matched, already
-installed dev image (CPU-only, offline, read-only source, isolated HOME/tmp).
-No other quantization/tests modules are covered: they need the separate pinned
-quantization coordinator environment. This is an explicit suite, not a filter
+single file/node) does not. --mcq runs ALL quantization/tests/test_*.py files
+in a checkout-matched, already installed dev image (CPU-only, offline,
+read-only source, isolated HOME/tmp). This is an explicit suite, not a filter
 on --scripts TARGET. The gate never pulls or installs the image. In --base
 mode only, a legacy base whose pinned commit has no MCQ tests or no dev
 toolchain identity script is reported as not_present (empty baseline); the
@@ -152,6 +156,8 @@ and uses only letters, digits and `. _ + - /`.
   HOME                              a plain folder that exists
   PEERSWARM_ROOT, RUSTUP_HOME, HF_HOME, CUTEAFD_DEPLOYMENT_TEST_HF_HOME,
   CUTEAFD_V4_PLACEMENT_INPUTS       a plain folder that exists
+  RUSTUP_TOOLCHAIN                  a plain rustup toolchain name (letters, digits
+                                    and . _ + -, no .. or slashes)
   CUTEAFD_DEPLOYMENT_TEST_PROGRAMS  a plain file that exists
   PEERSWARM_CACHES, PEERSWARM_STATE_DIR, CUTEAFD_CACHE_ROOT, CUTEAFD_BUILD_ROOT,
   CARGO_HOME, SCCACHE_DIR, CUTEAFD_KACHE_CACHE_DIR
@@ -415,7 +421,14 @@ TOOLCHAIN = ('cargo', 'rustc')
 SUITE_ORDER = ('cargo', 'scripts', 'mcq', 'benches')
 DEFAULT_PYTEST_TARGET = 'scripts/tests'
 DEFAULT_PYTEST_TARGETS = ('scripts/tests', 'python/tests')
-MCQ_SCOPE = 'quantization/tests/test_mcq_*.py (other quantization tests not covered)'
+MCQ_SCOPE = 'quantization/tests/test_*.py'
+MCQ_TEST_RE = re.compile(r'quantization/tests/(?:[^./][^/]*/)*test_[^/]*\.py')
+MCQ_VENDOR_OVERLAY = '/opt/cuteafd/qwen4-moe-overlay'
+MCQ_DIRECT_OVERLAY_RE = re.compile(
+    r'(?:from\s+transformers\.models(?:\.qwen4_moe)?\s+import\s+[^\n]*\bqwen4_moe\b'
+    r'|\bimport\s+mcq_qwen4_moe_tiny\b|\bfrom\s+mcq_qwen4_moe_tiny\s+import\b)'
+)
+RUST_SEMVER = re.compile(r'\b(\d+)\.(\d+)\.(\d+)\b')
 # Script tests need these, besides a checked peerswarm (script_tools). Without one, they
 # fail while pytest collects (ldconfig) or are skipped (node, cmake, bwrap, cc, c++, nm).
 SCRIPT_TOOLS = ('ldconfig', 'node', 'cmake', 'bwrap', 'cc', 'c++', 'nm', 'tmux', 'curl', 'jq', 'findmnt')
@@ -1499,6 +1512,164 @@ def cargo_homes(env):
     return homes
 
 
+def _rustup_env(given, root=None, *, include_toolchain=True):
+    """Minimal privacy-safe environment for rustup/rustc probes."""
+    env = privacy.base(given)
+    if root is not None:
+        env['RUSTUP_HOME'] = str(root)
+    elif given.get('RUSTUP_HOME'):
+        env['RUSTUP_HOME'] = given['RUSTUP_HOME']
+    if given.get('CARGO_HOME'):
+        env['CARGO_HOME'] = given['CARGO_HOME']
+    if include_toolchain and given.get('RUSTUP_TOOLCHAIN'):
+        env['RUSTUP_TOOLCHAIN'] = given['RUSTUP_TOOLCHAIN']
+    return env
+
+
+def _find_rustup(root, env):
+    """Find an executable rustup binary under root/bin or on PATH."""
+    if root is not None:
+        candidate = Path(root) / 'bin/rustup'
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which('rustup', path=env.get('PATH'))
+    return Path(found) if found else None
+
+
+def pinned_rust_toolchain(source):
+    """Return the pinned channel from source/rust/rust-toolchain.toml, or None if absent."""
+    path = Path(source) / 'rust/rust-toolchain.toml'
+    if not path.is_file():
+        return None
+    try:
+        parsed = tomllib.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        raise SystemExit('cpu-gate: unreadable rust/rust-toolchain.toml') from None
+    toolchain = parsed.get('toolchain')
+    if not isinstance(toolchain, dict) or 'channel' not in toolchain:
+        return None
+    channel = toolchain['channel']
+    if not isinstance(channel, str) or not privacy.toolchain_name(channel.strip()):
+        raise SystemExit('cpu-gate: invalid channel in rust/rust-toolchain.toml')
+    return channel.strip()
+
+
+def _parse_rust_semver(text):
+    match = RUST_SEMVER.search(text or '')
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def _toolchain_matches(installed_name, channel):
+    return installed_name == channel or installed_name.startswith(channel + '-')
+
+
+def _rustup_installed_toolchains(rustup, root, given):
+    """List installed rustup toolchains without triggering downloads."""
+    env = _rustup_env(given, root=root, include_toolchain=False)
+    try:
+        result = subprocess.run([str(rustup), 'toolchain', 'list'], capture_output=True,
+                                encoding='utf-8', errors='replace', timeout=10, env=env,
+                                stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    if result is not None and result.returncode == 0:
+        names = []
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if parts:
+                names.append(parts[0])
+        return names
+    if root is not None:
+        toolchains_dir = Path(root) / 'toolchains'
+        if toolchains_dir.is_dir():
+            try:
+                return sorted(entry.name for entry in toolchains_dir.iterdir() if entry.is_dir())
+            except OSError:
+                return []
+    return []
+
+
+def _active_rustc_version(given, rustup_roots=()):
+    """Parse active rustc X.Y.Z, matching the rustc resolved_child_tools will invoke."""
+    rustc = None
+    for root in rustup_roots:
+        bin_dir = rustup_toolchain_bin(root=root, env=given)
+        if bin_dir is not None:
+            candidate = bin_dir / 'rustc'
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                rustc = str(candidate)
+                break
+    if rustc is None:
+        rustc = shutil.which('rustc', path=given.get('PATH'))
+    if not rustc:
+        return None
+    try:
+        result = subprocess.run([rustc, '--version'], capture_output=True, encoding='utf-8',
+                                errors='replace', timeout=10, env=_rustup_env(given),
+                                stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    match = re.search(r'^rustc (\d+\.\d+\.\d+)', result.stdout, re.M)
+    return _parse_rust_semver(match.group(1)) if match else None
+
+
+def resolve_rust_toolchain(source, env):
+    """Honor source/rust/rust-toolchain.toml when rustup is installed and RUSTUP_TOOLCHAIN is unset.
+
+    Returns (updated_env, log_note). Preserves an explicit caller RUSTUP_TOOLCHAIN.
+    Allows hosts without rustup (e.g. Homebrew rustc) and hosts whose active rustc is
+    already >= the pinned channel. Fails fast when rustup is installed, the pinned
+    channel is not installed, and active rustc is older than the pin (or unreadable).
+    """
+    updated = dict(env)
+    channel = pinned_rust_toolchain(source)
+    if not channel:
+        return updated, None
+    if updated.get('RUSTUP_TOOLCHAIN'):
+        return updated, f"preserving explicit RUSTUP_TOOLCHAIN={updated['RUSTUP_TOOLCHAIN']}"
+    default_home = Path(updated.get('HOME') or Path.home()) / '.rustup'
+    roots = [Path(updated['RUSTUP_HOME'])] if updated.get('RUSTUP_HOME') else [default_home, RUSTUP_HOME]
+    rustup_found = False
+    existing_roots = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        existing_roots.append(root)
+        rustup = _find_rustup(root, updated)
+        if rustup is None:
+            continue
+        rustup_found = True
+        installed = _rustup_installed_toolchains(rustup, root, updated)
+        if any(_toolchain_matches(name, channel) for name in installed):
+            updated['RUSTUP_TOOLCHAIN'] = channel
+            if not updated.get('RUSTUP_HOME') and root != default_home:
+                updated['RUSTUP_HOME'] = str(root)
+            return updated, f'RUSTUP_TOOLCHAIN={channel} (from rust/rust-toolchain.toml)'
+    if not rustup_found:
+        path_rustup = shutil.which('rustup', path=updated.get('PATH'))
+        if path_rustup:
+            rustup_found = True
+            installed = _rustup_installed_toolchains(Path(path_rustup), None, updated)
+            if any(_toolchain_matches(name, channel) for name in installed):
+                updated['RUSTUP_TOOLCHAIN'] = channel
+                return updated, f'RUSTUP_TOOLCHAIN={channel} (from rust/rust-toolchain.toml)'
+    if not rustup_found:
+        return updated, None
+    pinned_ver = _parse_rust_semver(channel)
+    active_ver = _active_rustc_version(updated, existing_roots)
+    if pinned_ver is not None and active_ver is not None and active_ver >= pinned_ver:
+        active_str = '.'.join(map(str, active_ver))
+        return updated, f'pinned {channel} not installed in rustup; active rustc {active_str} satisfies >= {channel}'
+    active_desc = '.'.join(map(str, active_ver)) if active_ver is not None else 'unknown'
+    raise SystemExit(
+        f'cpu-gate: rust-toolchain-missing: rust/rust-toolchain.toml pins Rust {channel}, '
+        f'which is not installed in rustup (active rustc is {active_desc}); '
+        f'install it with: rustup toolchain install {channel}'
+    )
+
+
 def rustup_toolchain_bin(root=RUSTUP_HOME, env=None):
     """Bin directory of the cargo rustup resolves from its home at root, or None.
 
@@ -1506,18 +1677,13 @@ def rustup_toolchain_bin(root=RUSTUP_HOME, env=None):
     a rustup that cannot answer leaves the caller on the other candidates."""
     if not root.is_dir():
         return None
-    # Only what `rustup which` uses, whatever the caller holds: the base settings and the
-    # two homes. The same HOME, homes and folder as before, so the same toolchain answers.
+    # Only what `rustup which` uses, whatever the caller holds: the base settings, the
+    # two homes, and an explicit/resolved RUSTUP_TOOLCHAIN if present.
     given = os.environ if env is None else env
-    env = {**privacy.base(given), 'RUSTUP_HOME': str(root)}
-    if given.get('CARGO_HOME'):
-        env['CARGO_HOME'] = given['CARGO_HOME']
-    rustup = root / 'bin/rustup'
-    if not (rustup.is_file() and os.access(rustup, os.X_OK)):
-        found = shutil.which('rustup', path=env.get('PATH'))
-        if not found:
-            return None
-        rustup = Path(found)
+    env = _rustup_env(given, root=root)
+    rustup = _find_rustup(root, env)
+    if rustup is None:
+        return None
     try:
         result = subprocess.run([str(rustup), 'which', 'cargo'], capture_output=True, encoding='utf-8', errors='replace',
                                 timeout=10, env=env)
@@ -3040,13 +3206,13 @@ def scripts(source, root, args, env):
     code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
     result = pytest_result(source, root, args, env, python, 'scripts', code, seconds,
                            test_log, scrubbed_env)
-    if target == DEFAULT_PYTEST_TARGET:
-        result['note'] = ('other quantization tests not covered' if getattr(args, 'mcq', False) else
-                          'quantization tests not run (use --mcq for MCQ)')
+    if target == DEFAULT_PYTEST_TARGET and not getattr(args, 'mcq', False):
+        result['note'] = 'quantization tests not run (use --mcq)'
     return result
 
 
-def pytest_result(source, root, args, env, python, suite, code, seconds, test_log, scrubbed_env, *, collect=None):
+def pytest_result(source, root, args, env, python, suite, code, seconds, test_log, scrubbed_env, *,
+                  collect=None, collect_suite=None, timeout=None):
     text = test_log.read_text(errors='replace')
     # Only the last line shaped like a summary counts. A known one printed earlier (by a
     # test) never stands in for a last one that the gate does not know.
@@ -3057,14 +3223,15 @@ def pytest_result(source, root, args, env, python, suite, code, seconds, test_lo
     # subtest as `failed`, with the test that holds it, and a skipped one as `skipped`.
     subtests = {name.split()[1]: counts[name] for name in PYTEST_SUBTESTS if name in counts}
     ids, cases, certain = pytest_ids(source, root, args, env, python, PYTEST_FAIL.findall(text),
-                                    collect=collect, suite=suite)
+                                    collect=collect, suite=collect_suite or suite)
+    limit = args.scripts_timeout if timeout is None else timeout
     result = dict(suite=suite, exit=code, test_s=round(seconds), log=str(test_log), python=str(python),
                   passed=counts.get('passed', 0), failed=counts.get('failed', 0) + counts.get('error', 0) + counts.get('errors', 0),
                   skipped=counts.get('skipped', 0), failing=ids, cases=cases, ids_certain=certain,
                   summary=summary[-1] if summary else None, scrubbed_env=scrubbed_env,
                   **({'subtests': subtests} if subtests else {}))
     if code == 124:
-        result.update(status='failed', error=f'timed out after {args.scripts_timeout} s')
+        result.update(status='failed', error=f'timed out after {limit} s')
     elif not summary and shaped:
         result.update(status='failed', error='unknown-pytest-summary: the summary has words the gate does not know '
                                              '(text withheld; see the private log)')
@@ -3107,12 +3274,28 @@ def mcq_image(source, docker, env):
     raise ValueError('no matching installed MCQ dev image')
 
 
+def _mcq_test_files(source):
+    """All test_*.py modules under quantization/tests (excluding hidden dirs and __pycache__)."""
+    tests_dir = source / 'quantization/tests'
+    if not tests_dir.is_dir():
+        return []
+    found = []
+    for path in tests_dir.rglob('test_*.py'):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(source).as_posix()
+        if '__pycache__' not in rel.split('/') and MCQ_TEST_RE.fullmatch(rel):
+            found.append(rel)
+    return sorted(found)
+
+
 def mcq_base_inputs(source, head, env):
     """Pinned base run set or positive absence, never a working-tree glob as the run set."""
     toolchain = 'scripts/build/dev-toolchain.py'
     files = set(checked(['git', '-C', str(source), 'ls-tree', '-r', '--name-only', '-z',
                          head, '--', 'quantization/tests', toolchain], env=env, timeout=30).split('\0'))
-    tests = sorted(name for name in files if re.fullmatch(r'quantization/tests/test_mcq_[^/]*\.py', name))
+    tests = sorted(name for name in files
+                   if '__pycache__' not in name.split('/') and MCQ_TEST_RE.fullmatch(name))
     if not tests:
         return [], 'legacy base: no tracked MCQ test modules at its pinned commit'
     if toolchain not in files:
@@ -3121,8 +3304,7 @@ def mcq_base_inputs(source, head, env):
         raise ValueError('pinned MCQ inputs missing from base checkout')
     # An owned base may retain untracked files when switching revisions. Refuse
     # unmatched modules rather than accidentally executing or importing one.
-    found = {str(path.relative_to(source)) for path in
-             (source / 'quantization/tests').glob('test_mcq_*.py')}
+    found = set(_mcq_test_files(source))
     if found != set(tests):
         raise ValueError('MCQ module set differs from pinned base checkout')
     # A stale helper can be imported even if pytest is given only tracked test
@@ -3138,6 +3320,68 @@ def mcq_base_inputs(source, head, env):
     return tests, None
 
 
+def _mcq_requires_vendor_overlay(path):
+    """True when a quantization test imports the Qwen4 vendor Transformers overlay directly
+    on PYTHONPATH rather than self-reexecing via MCQ_QWEN4_MOE_OVERLAY."""
+    try:
+        text = Path(path).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    return 'MCQ_QWEN4_MOE_OVERLAY' not in text and MCQ_DIRECT_OVERLAY_RE.search(text) is not None
+
+
+def _mcq_pythonpath(source, *, vendor_overlay=False):
+    """PYTHONPATH for an MCQ container pass: fork Transformers or isolated vendor overlay first."""
+    if vendor_overlay:
+        entries = [
+            MCQ_VENDOR_OVERLAY,
+            *(str(source / path) for path in ('.', 'third_party/gptqmodel', 'quantization')),
+        ]
+    else:
+        entries = [
+            str(source / path)
+            for path in ('.', 'third_party/gptqmodel', 'third_party/transformers/src', 'quantization')
+        ]
+    return os.pathsep.join(entries)
+
+
+def _merge_mcq_legs(legs):
+    """Combine main and vendor-overlay MCQ pytest passes into one suite record."""
+    if len(legs) == 1:
+        return legs[0]
+    passed = sum(leg['passed'] for leg in legs)
+    failed = sum(leg['failed'] for leg in legs)
+    skipped = sum(leg['skipped'] for leg in legs)
+    test_s = sum(leg['test_s'] for leg in legs)
+    failing = sorted(set().union(*(leg['failing'] for leg in legs)))
+    cases = {k: v for leg in legs for k, v in (leg.get('cases') or {}).items()}
+    ids_certain = all(leg.get('ids_certain', True) for leg in legs)
+    exit_code = next((leg['exit'] for leg in legs if leg['exit']), 0)
+    logs = [leg['log'] for leg in legs]
+    subtests = {
+        k: sum((leg.get('subtests') or {}).get(k, 0) for leg in legs)
+        for k in ('passed', 'failed', 'skipped')
+    }
+    subtests = {k: v for k, v in subtests.items() if v}
+    summary_parts = [f'{passed} passed']
+    if failed:
+        summary_parts.append(f'{failed} failed')
+    if skipped:
+        summary_parts.append(f'{skipped} skipped')
+    errors = [leg['error'] for leg in legs if leg.get('error')]
+    status = 'pass' if all(leg['status'] == 'pass' for leg in legs) and passed > 0 else 'failed'
+    merged = dict(
+        suite='mcq', status=status, exit=exit_code, test_s=test_s, log=logs[0], logs=logs,
+        python='python3 (dev image)', passed=passed, failed=failed, skipped=skipped,
+        failing=failing, cases=cases, ids_certain=ids_certain,
+        summary=', '.join(summary_parts), scrubbed_env=[],
+        **({'subtests': subtests} if subtests else {}),
+    )
+    if status == 'failed':
+        merged['error'] = '; '.join(errors) if errors else f'{failed} failed'
+    return merged
+
+
 def mcq(source, root, args, env, *, legacy_base_head=None):
     """Separate CPU MCQ process: pinned fork source, no credentials, devices or downloads."""
     result = dict(suite='mcq', status='failed', passed=0, failed=0, skipped=0,
@@ -3151,8 +3395,7 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
         if absent:
             return {**result, 'status': 'not_present', 'ids_certain': True, 'note': absent}
     else:
-        tests = sorted(str(path.relative_to(source))
-                       for path in (source / 'quantization/tests').glob('test_mcq_*.py') if path.is_file())
+        tests = _mcq_test_files(source)
     if not tests:
         return {**result, 'error': 'no MCQ test files found'}
     # Do not forward caller Docker context/host, even if the host uses another default runtime.
@@ -3169,21 +3412,27 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
     # Docker's --mount value is comma-separated; refuse ambiguous bind paths.
     if any(not re.fullmatch(r'/[A-Za-z0-9._/+\-]+', str(path)) for path in (source, home, tmp)):
         return {**result, 'error': 'MCQ bind paths must be plain absolute paths'}
-    container_env = dict(
+    mcq_timeout = getattr(args, 'mcq_timeout', None) or args.scripts_timeout
+    base_container_env = dict(
         NVIDIA_VISIBLE_DEVICES='void', CUDA_VISIBLE_DEVICES='', HOME='/gate-home', TMPDIR='/tmp',
-        HF_HOME='/gate-home/hf', HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
+        HF_HOME='/gate-home/hf', HF_MODULES_CACHE='/tmp/hf-modules',
+        HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
         HF_HUB_DISABLE_IMPLICIT_TOKEN='1', HF_TOKEN_PATH='/dev/null', HF_TOKEN='', HF_HUB_DISABLE_XET='1',
+        MCQ_QWEN4_MOE_OVERLAY=MCQ_VENDOR_OVERLAY,
         USER='gate', LOGNAME='gate',
         GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0',
         PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1',
         OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
-        PYTHONPATH=os.pathsep.join(str(source / path) for path in (
-            '.', 'third_party/gptqmodel', 'third_party/transformers/src', 'quantization',
-        )),
     )
 
-    def run_container(targets, path, *, collecting=False):
+    def run_container(targets, path, *, collecting=False, vendor_overlay=False):
         name = 'cuteafd-cpu-mcq-' + uuid.uuid4().hex
+        run_env = {**base_container_env, 'PYTHONPATH': _mcq_pythonpath(source, vendor_overlay=vendor_overlay)}
+        basetemp = (
+            ('/tmp/pytest-overlay-collect' if collecting else '/tmp/pytest-overlay')
+            if vendor_overlay else
+            ('/tmp/pytest-collect' if collecting else '/tmp/pytest')
+        )
         cmd = [*docker, 'run', '--rm', '--init', '--name', name, '--pull', 'never',
                '--runtime', 'runc', '--network', 'none', '--read-only',
                '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
@@ -3191,13 +3440,13 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
                '--mount', f'type=bind,src={source},dst={source},readonly',
                '--mount', f'type=bind,src={home},dst=/gate-home',
                '--mount', f'type=bind,src={tmp},dst=/tmp', '--workdir', str(source),
-               *(part for key, value in container_env.items() for part in ('--env', f'{key}={value}')),
+               *(part for key, value in run_env.items() for part in ('--env', f'{key}={value}')),
                '--entrypoint', 'python3', image, '-m', 'pytest', '-q',
                '-p', 'no:cacheprovider', '-p', 'no:randomly', '-o', 'addopts=', '--basetemp',
-               '/tmp/pytest-collect' if collecting else '/tmp/pytest',
+               basetemp,
                *(['--collect-only'] if collecting else ['-rs']), *targets]
         try:
-            return run_logged(cmd, path, host_env, source, args.scripts_timeout, stdin=subprocess.DEVNULL)
+            return run_logged(cmd, path, host_env, source, mcq_timeout, stdin=subprocess.DEVNULL)
         finally:
             # run_logged can terminate the client independently of its container. Only remove
             # the unique name created for this invocation, even after a timeout or signal.
@@ -3206,18 +3455,33 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
             if cleanup.returncode and 'No such container' not in cleanup.stderr:
                 raise RuntimeError('MCQ container cleanup failed')
 
-    test_log = private_logs(root) / 'mcq-pytest.log'
-    log(f'MCQ: {len(tests)} modules in {image} (serial CPU pytest)')
+    overlay_tests = [rel for rel in tests if _mcq_requires_vendor_overlay(source / rel)]
+    overlay_set = set(overlay_tests)
+    main_tests = [rel for rel in tests if rel not in overlay_set]
+    legs_spec = []
+    if main_tests:
+        legs_spec.append((main_tests, False, private_logs(root) / 'mcq-pytest.log', 'mcq'))
+    if overlay_tests:
+        legs_spec.append((overlay_tests, True, private_logs(root) / 'mcq-overlay-pytest.log', 'mcq-overlay'))
+    parsed_legs = []
+    current_log = legs_spec[0][2]
     try:
-        code, seconds = run_container(tests, test_log)
-        parsed = pytest_result(
-            source, root, args, env, 'python3 (dev image)', 'mcq', code, seconds,
-            test_log, [], collect=lambda targets, path: run_container(targets, path, collecting=True),
-        )
+        for targets, use_overlay, leg_log, collect_suite in legs_spec:
+            current_log = leg_log
+            label = 'vendor overlay, serial CPU pytest' if use_overlay else 'serial CPU pytest'
+            log(f'MCQ: {len(targets)} modules in {image} ({label})')
+            code, seconds = run_container(targets, leg_log, vendor_overlay=use_overlay)
+            parsed_legs.append(pytest_result(
+                source, root, args, env, 'python3 (dev image)', 'mcq', code, seconds,
+                leg_log, [],
+                collect=lambda t, p, ov=use_overlay: run_container(t, p, collecting=True, vendor_overlay=ov),
+                collect_suite=collect_suite,
+                timeout=mcq_timeout,
+            ))
     except (OSError, subprocess.SubprocessError, RuntimeError) as error:
         return {**result, 'error': f'MCQ container execution failed ({error_kind(error)})',
-                'log': str(test_log)}
-    return {**result, **parsed}
+                'log': str(current_log)}
+    return {**result, **_merge_mcq_legs(parsed_legs)}
 
 
 
@@ -3605,7 +3869,7 @@ def main():
     parser.add_argument('--cargo', nargs='?', const='', metavar='FILTER', help='Cargo suite, optionally a focused test filter (no gate lease)')
     parser.add_argument('--scripts', nargs='?', const=DEFAULT_PYTEST_TARGET, metavar='TARGET',
                         help='script/Python pytest suite (scripts/tests + python/tests), or a focused pytest path/node (no gate lease)')
-    parser.add_argument('--mcq', action='store_true', help='all MCQ quantization tests in pinned CPU dev image (included with complete --scripts)')
+    parser.add_argument('--mcq', action='store_true', help='all quantization tests (quantization/tests) in pinned CPU dev image (included with complete --scripts)')
     parser.add_argument('--benches', action='store_true', help='release host-cost bounds (BENCHES), recorded as their own suite')
     parser.add_argument('--skip-live-planners', action='store_true', help='skip live V4 and installed-checkpoint planners (explicitly recorded)')
     parser.add_argument('--base', metavar='REV', help='also gate REV in a detached worktree; fail only on new failing ids')
@@ -3617,6 +3881,7 @@ def main():
     parser.add_argument('--cargo-build-timeout', type=int, default=7200)
     parser.add_argument('--cargo-timeout', type=int, default=5400)
     parser.add_argument('--scripts-timeout', type=int, default=3600)
+    parser.add_argument('--mcq-timeout', type=int, default=3600)
     args = parser.parse_args()
     if not NAME.fullmatch(args.task):
         parser.error('--task must be a plain name')
@@ -3638,6 +3903,13 @@ def main():
     if missing and (args.cargo or args.benches or args.scripts):
         parser.error(f'{", ".join(missing)} not on PATH; pass PATH including ~/.cargo/bin '
                      '(systemd-run --setenv=PATH=...)')
+    if args.cargo or args.benches or args.scripts:
+        tc_env, tc_note = resolve_rust_toolchain(args.source.resolve(), os.environ)
+        for key in ('RUSTUP_TOOLCHAIN', 'RUSTUP_HOME'):
+            if key in tc_env and os.environ.get(key) != tc_env[key]:
+                os.environ[key] = tc_env[key]
+        if tc_note:
+            log(f'rust toolchain: {tc_note}')
     os.environ['PATH'], args.resolved_tools = resolved_child_tools(os.environ)
     log(f"resolved child tools: {json.dumps(args.resolved_tools, sort_keys=True)}")
     has_rust = bool(args.cargo or args.benches)

@@ -68,6 +68,14 @@ def _program(value):
     return _file(value) and os.access(value, os.X_OK)
 
 
+def _toolchain_name(value):
+    """A plain rustup toolchain name/channel (no slashes, spaces, or '..')."""
+    return len(value) <= 128 and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*', value) is not None and '..' not in value
+
+
+toolchain_name = _toolchain_name
+
+
 def _matches(pattern):
     compiled = re.compile(pattern)
     return lambda value: len(value) <= MAX_VALUE and compiled.fullmatch(value) is not None
@@ -101,6 +109,7 @@ SETTINGS = {
     'CUTEAFD_TEST_THREAD_CAP': (GATE, _COUNT, 'per-suite worker cap'),
     'CARGO_HOME': (BUILD, _new_directory, 'Cargo registry and installed tools'),
     'RUSTUP_HOME': (BUILD, _directory, 'Rust toolchain'),
+    'RUSTUP_TOOLCHAIN': (BUILD, _toolchain_name, 'explicit Rust toolchain override'),
     'CUTEAFD_BUILD_CACHES': (BUILD, _matches('on|off'), 'the documented global cache switch'),
     'CUTEAFD_KACHE': (BUILD, _executable, 'kache binary, or 1 to find it on PATH'),
     'CUTEAFD_KACHE_CACHE_DIR': (BUILD, _new_directory, 'kache store'),

@@ -15,7 +15,7 @@ ENV PATH=/opt/cargo/bin:${PATH}
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       bash ca-certificates curl git git-lfs jq ripgrep pkg-config \
-      build-essential clang cmake ninja-build nasm python3-venv \
+      build-essential clang cmake ninja-build nasm python3-venv libpcre2-dev \
       rdma-core ibverbs-providers libibverbs-dev perftest \
       openssh-client netcat-openbsd iproute2 pciutils && \
     mkdir -p /opt/cuteafd && dpkg -l > /opt/cuteafd/dpkg-packages.txt && \
@@ -43,8 +43,10 @@ RUN --mount=type=cache,target=/root/.cache/pip,id=cuteafd-pip-${TARGETARCH},shar
     uv pip install --system --break-system-packages \
       "pytest==9.1.1" \
       "safetensors==0.8.0" \
-      "huggingface-hub==1.14.0" \
-      "tokenizers==0.23.1" && \
+      "huggingface-hub==1.33.0" \
+      "tokenizers==0.23.1" \
+      "pypcre==0.6.6" \
+      "logbar==0.4.16" && \
     uv pip install --system --break-system-packages \
       "nvidia-cutlass-dsl[cu13]==4.8.1" \
       "apache-tvm-ffi==0.1.12" \
@@ -61,6 +63,25 @@ RUN --mount=type=cache,target=/root/.cache/pip,id=cuteafd-pip-${TARGETARCH},shar
 
 # Toolchain only: kernels and their lock come from the mounted checkout.
 RUN uv pip check
+
+# Isolated vendor Transformers 5.26.0 overlay for qwen4_moe MCQ CPU tests
+# (kept outside system site-packages so bare `import transformers` still fails
+# and system huggingface-hub stays pinned at 1.33.0). Matches
+# quantization/mcq/adapters/qwen4_moe.requirements.txt on amd64 and arm64.
+RUN --mount=type=cache,target=/root/.cache/uv,id=cuteafd-uv-${TARGETARCH},sharing=locked \
+    uv pip install --no-deps --no-compile --target /opt/cuteafd/qwen4-moe-overlay \
+      "transformers==5.26.0" \
+      "huggingface-hub==2.7.0" \
+      "click==8.5.1" \
+      "hf-xet==1.8.2" \
+      "httpx2==2.18.1" \
+      "httpcore2==2.18.1" \
+      "truststore==0.10.5" \
+      "idna==3.22" \
+      "kernels==0.19.1" \
+      "tomlkit==0.15.3" \
+      "tiktoken==0.14.0" \
+      "xgrammar==0.2.6"
 
 ARG NSYS_VERSION=2026.6.1.251-266139333969v0
 COPY scripts/build/install-nsys.sh /opt/cuteafd/install-nsys.sh

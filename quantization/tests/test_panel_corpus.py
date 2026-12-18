@@ -50,9 +50,9 @@ def _load_raw_trace(filename: str) -> dict:
 
 
 def _load_real_tokenizer(repo_dir: str, revision: str, trust_remote_code: bool):
+    snap = _require_snapshot(repo_dir, revision)
     from transformers import AutoTokenizer
 
-    snap = _require_snapshot(repo_dir, revision)
     return snap, AutoTokenizer.from_pretrained(snap, local_files_only=True, trust_remote_code=trust_remote_code)
 
 

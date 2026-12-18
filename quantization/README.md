@@ -214,7 +214,7 @@ Compare the next-token loss at the last boundary instead, and the activations on
 - **Jobs.** `peerswarm job run --name <slug> --peer <peer> --item <N> --host kakapo --locks kakapo --exclusive --max-run <s> -- scripts/build/cuteafd-dev.sh expert -- <command>` on a GB10 host; `--host maxq --sync --locks maxq` with the `dev` role on maxq. Wait with `peerswarm job wait`. A job queued behind another GPU run needs a lock wait longer than the default 7,200 s.
 - **Container.** Mount SparkNest (`HF_HOME=/mnt/sparknest/hf-home`), set `CUTEAFD_DEV_CONTAINER_HOME` to a directory under the run's scratch, and put `third_party/transformers/src` on `PYTHONPATH`. Set `NVIDIA_TF32_OVERRIDE=0` and `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0`; the run refuses the latter set to 1.
 - **Fork extension.** The pinned fork builds its CUDA extension on first use; give it a build directory with `GPTQMODEL_EXLLAMAV3_BUILD_ROOT`. On maxq set `TORCH_CUDA_ARCH_LIST=12.0`.
-- **`pypcre` and `logbar`.** The fork's extension loader imports them and the dev images do not carry them. Until they do, install the pinned pair once into a directory under the run's scratch and add it to `PYTHONPATH`:
+- **`pypcre` and `logbar`.** Installed in the dev images (`pypcre==0.6.6`, `logbar==0.4.16`) for the fork's extension loader; on older images that lack them, install the pinned pair once into a directory under the run's scratch and add it to `PYTHONPATH`:
   `python3 -m pip install --no-deps --target <scratch>/pylib 'pypcre==0.6.6' 'logbar==0.4.16'`
 - **Scratch.** Run roots and outputs go under `peerswarm.state/work/scratch/<run>/` on the quant host, never under a checkout.
 

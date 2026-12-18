@@ -9,10 +9,10 @@ Hub-side check of every file's size and LFS oid (or Git blob id) at the final
 revision and a receipt JSON in the run root.
 
 Environment: no torch, numpy or xxhash; only ``huggingface-hub==1.33.0`` (pinned
-in ``scripts/dev/gate-requirements.txt``) and the standard library. Not the dev
-container (hub 1.14.0, offline, no token). Run on a host with network and the
-token at ``~/.cache/huggingface/token`` (never printed) from the checkout root,
-with the gate venv, which has the pinned hub::
+in ``scripts/dev/gate-requirements.txt`` and ``docker/Dockerfile.dev``) and the
+standard library. Not the dev container (offline, no token). Run on a host with
+network and the token at ``~/.cache/huggingface/token`` (never printed) from the
+checkout root, with the gate venv, which has the pinned hub::
 
     PEERSWARM_STATE=<root>/peerswarm.state
     $PEERSWARM_STATE/caches/gate-venv/bin/python -m quantization.mcq publish \

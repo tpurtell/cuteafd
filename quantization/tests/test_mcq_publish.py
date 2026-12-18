@@ -61,8 +61,7 @@ def _sdk_is_qualified():
     return importlib.metadata.version("huggingface_hub") == hub_requirements.HUB_VERSION
 
 
-# The MCQ dev image carries an older SDK without the pinned upload API; those tests run in the
-# pinned quantization environment (gate venv) with the rest of quantization/tests.
+# Gate on the pinned Hub SDK (1.33.0, installed in both Dockerfile.dev and gate-requirements.txt).
 needs_sdk = pytest.mark.skipif(not _sdk_is_qualified(), reason="needs the pinned huggingface_hub")
 
 
