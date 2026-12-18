@@ -233,6 +233,20 @@ def quantize_activations_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     return q.reshape(*prefix, k), e8m0.to(torch.uint8).reshape(*prefix, k // MXFP_BLOCK_SIZE)
 
 
+def dequantize_mxfp8_activations(x: torch.Tensor) -> torch.Tensor:
+    """Dynamically quantize `x` to block-32 MXFP8 E4M3 + UE8M0 and dequantize back to FP32."""
+    qx, sx = quantize_activations_mxfp8(x)
+    sx_f32 = torch.where(
+        sx == 0,
+        torch.zeros_like(sx, dtype=torch.float32),
+        (sx.to(torch.int32) << 23).view(torch.float32),
+    )
+    return (
+        qx.float().reshape(*x.shape[:-1], x.shape[-1] // MXFP_BLOCK_SIZE, MXFP_BLOCK_SIZE)
+        * sx_f32.unsqueeze(-1)
+    ).reshape_as(x)
+
+
 def mxfp8_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -250,15 +264,7 @@ def mxfp8_linear(
     if qscale_weight is not None:
         qw, e8m0 = quantize_weight_to_mxfp8(weight, qscale_weight)
         w_eff = dequantize_mxfp8_weight(qw, e8m0, out_dtype=torch.float32)
-        if quantize_act:
-            qx, sx = quantize_activations_mxfp8(x)
-            sx_f32 = torch.where(sx == 0, torch.zeros_like(sx, dtype=torch.float32), (sx.to(torch.int32) << 23).view(torch.float32))
-            x_eff = (
-                qx.float().reshape(*x.shape[:-1], x.shape[-1] // MXFP_BLOCK_SIZE, MXFP_BLOCK_SIZE)
-                * sx_f32.unsqueeze(-1)
-            ).reshape_as(x)
-        else:
-            x_eff = x.float()
+        x_eff = dequantize_mxfp8_activations(x) if quantize_act else x.float()
         return _linear(x_eff, w_eff).to(out_dtype)
     return _linear(x.float(), weight.float()).to(out_dtype)
 
@@ -415,6 +421,8 @@ def causal_conv1d_silu(
     """
     t_len, channels = x.shape
     k_c = weight.shape[1]
+    if k_c < 1:
+        raise ValueError(f"conv_kernel_size must be >= 1, got {k_c}")
     state_len = k_c - 1
     if conv_state is None:
         prior = x.new_zeros((channels, state_len))
@@ -428,7 +436,7 @@ def causal_conv1d_silu(
 
     # Concatenate [prior (state_len), x.T (T)] -> [C, state_len + T]
     seq = torch.cat([prior, x.transpose(0, 1)], dim=1)  # [C, state_len + T]
-    new_state = seq[:, -state_len:].contiguous()
+    new_state = seq[:, seq.shape[1] - state_len :].contiguous()
 
     # Exact FP32 tap accumulation matching `gdp_decode_prep.py:102-107`
     seq_f32 = seq.float()
@@ -798,20 +806,58 @@ def stable_topk_indices(scores: torch.Tensor, topk: int) -> torch.Tensor:
         return out
     k_take = min(topk, t_k)
     # Encode (float32 score order, inverted key index) into int64 for exact tie-break toward lower key id.
-    # NaN -> -inf guard is handled via finite mask.
-    finite = torch.isfinite(scores)
-    safe_scores = torch.where(finite, scores.float(), torch.full_like(scores, -float("inf")))
+    # NaN / +-inf guard is handled via finite mask; canonicalize -0.0 -> +0.0 before bitcast.
+    scores_f32 = scores.float()
+    finite = torch.isfinite(scores_f32)
+    safe_scores = torch.where(finite, scores_f32 + 0.0, torch.zeros_like(scores_f32))
     bits = safe_scores.view(torch.int32)
     ordered = torch.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(torch.int64)
     key_ids = torch.arange(t_k, dtype=torch.int64, device=scores.device)[None, :]
     packed = (ordered << 32) | (t_k - 1 - key_ids)
-    # Non-finite (-inf) entries get minimum int64 so valid entries always rank above them.
-    packed = torch.where(finite, packed, torch.full_like(packed, -(1 << 62)))
+    # Non-finite (-inf/NaN) entries get INT64_MIN (strictly below every finite float32, including -FLT_MAX).
+    int64_min = torch.iinfo(torch.int64).min
+    packed = torch.where(finite, packed, torch.full_like(packed, int64_min))
     top_packed = torch.topk(packed, k=k_take, dim=-1).values
     top_ids = (t_k - 1 - (top_packed & 0xFFFFFFFF)).to(torch.int32)
-    top_valid = top_packed > -(1 << 62)
+    top_valid = top_packed != int64_min
     out[:, :k_take] = torch.where(top_valid, top_ids, torch.full_like(top_ids, -1))
     return out
+
+
+def dense_mqa_attention(
+    q: torch.Tensor,
+    k_all: torch.Tensor,
+    v_all: torch.Tensor,
+    *,
+    sm_scale: float | None = None,
+) -> torch.Tensor:
+    """Causal dense MQA attention over all causal KV positions (`0 .. past_len + i`).
+
+    Args:
+        q: `[T_q, H_q, D]` (D = 256)
+        k_all: `[T_k, D]` (single KV head, `T_k >= T_q`, `past_len = T_k - T_q`)
+        v_all: `[T_k, D]`
+
+    Returns:
+        `[T_q, H_q, D]` in `q.dtype`.
+    """
+    t_q, h_q, head_dim = q.shape
+    scale = (head_dim ** -0.5) if sm_scale is None else float(sm_scale)
+    if t_q == 0:
+        return q.new_empty((0, h_q, head_dim))
+
+    t_k = k_all.shape[0]
+    if t_k < t_q:
+        raise ValueError(f"dense_mqa_attention requires t_k ({t_k}) >= t_q ({t_q})")
+    past_len = t_k - t_q
+    qk = torch.einsum("qhd,kd->qhk", q.float(), k_all.float()) * scale
+    q_pos = torch.arange(past_len, past_len + t_q, device=q.device)[:, None]
+    k_pos = torch.arange(t_k, device=q.device)[None, :]
+    causal_valid = k_pos <= q_pos  # [T_q, T_k]
+    qk = qk.masked_fill(~causal_valid[:, None, :], float("-inf"))
+    probs = torch.softmax(qk, dim=-1)
+    out = torch.einsum("qhk,kd->qhd", probs, v_all.float())
+    return out.to(q.dtype)
 
 
 def sparse_mqa_attention(

@@ -317,7 +317,12 @@ class NemoChonkConfig:
             ),
             num_householder=int(gdp_raw.get("num_householder", 3)),
         )
-        if gdp.n_qk_heads != gdp.n_v_heads or gdp.output_gate != "mamba2" or gdp.decay_activation != "softplus":
+        if (
+            gdp.n_qk_heads != gdp.n_v_heads
+            or gdp.output_gate != "mamba2"
+            or gdp.decay_activation != "softplus"
+            or gdp.conv_kernel_size < 1
+        ):
             raise ValueError(f"Unsupported GDP config: {gdp}")
 
         moe_raw = raw["moe"]
@@ -413,6 +418,7 @@ class NemoChonkConfig:
         mixers, ffns = parse_hybrid_layer_pattern(pattern)
         blocks: list[BlockSpec] = []
         sub_idx = 0
+        seen_full_indexer = False
         for block_idx, (mixer, ffn) in enumerate(zip(mixers, ffns, strict=True)):
             mixer_sub_idx = sub_idx
             if ffn == "dense":
@@ -430,11 +436,17 @@ class NemoChonkConfig:
                     mode = dsa.sharing[mixer_sub_idx]
                     if mode not in ("full", "shared", "off"):
                         raise ValueError(f"Invalid dsa.sharing mode {mode!r} at sublayer {mixer_sub_idx}")
+                    if mode == "shared" and not seen_full_indexer:
+                        raise ValueError(
+                            f"dsa.sharing='shared' at sublayer {mixer_sub_idx} requires a preceding 'full' attention layer"
+                        )
                     use_sparse = mode in ("full", "shared")
                     has_indexer = mode == "full"
                 else:
                     use_sparse = True
                     has_indexer = True
+                if has_indexer:
+                    seen_full_indexer = True
             else:
                 use_sparse = False
                 has_indexer = False
@@ -484,6 +496,11 @@ class NemoChonkConfig:
     @property
     def has_mxfp8_core(self) -> bool:
         return self.quantization is not None and self.quantization.is_ocp_mxfp8
+
+    @property
+    def quantization_qdynamic_act(self) -> bool:
+        """Whether this config enables dynamic MXFP8 core activation quantization."""
+        return self.has_mxfp8_core and bool(self.quantization and self.quantization.qdynamic_act)
 
     def expected_tensor_contract(
         self,
