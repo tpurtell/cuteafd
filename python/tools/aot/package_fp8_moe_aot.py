@@ -242,7 +242,7 @@ def check_decode_recipes(name: str, capacities: list[int], recipes: list[dict] |
         return
     stated = {}
     for entry in recipes if isinstance(recipes, list) else [] if recipes is None else [recipes]:
-        if not (isinstance(entry, dict) and isinstance(entry.get("capacity"), int) and entry["capacity"] not in stated
+        if not (isinstance(entry, dict) and type(entry.get("capacity")) is int and entry["capacity"] not in stated
                 and isinstance(entry.get("recipe"), dict) and entry["recipe"]):
             raise ValueError(f"{name}: malformed decode recipe entry {entry!r:.200}; export the package again")
         stated[entry["capacity"]] = entry["recipe"]

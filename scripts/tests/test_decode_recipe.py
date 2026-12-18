@@ -161,6 +161,7 @@ def test_every_capacity_a_decode_wave_can_run_in_is_compared(capacities, stated,
 def test_a_malformed_manifest_entry_is_named():
     good = recipes_of(1, 16)
     for bad in ("text", {"capacity": 16}, {"recipe": RECIPE}, {"capacity": "16", "recipe": RECIPE},
+                {"capacity": True, "recipe": RECIPE},
                 {"capacity": 16, "recipe": []}, {"capacity": 16, "recipe": {}}, good[0]):
         with pytest.raises(ValueError, match="layout: malformed decode recipe entry"):
             package.check_decode_recipes("layout", [1, 16], [good[0], bad])
