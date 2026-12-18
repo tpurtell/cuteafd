@@ -74,8 +74,8 @@ PAIR = [[3, 3.5], [3, 4]]
 
 def record_phases(monkeypatch):
     """The phase and groups done of every progress write, and ("boundary", None) where a layer's next boundary is
-    written. The boundary is written at once, as on a device without room to write it beside the encodes."""
-    seen, progress, boundary = [], journal.Journal.progress, calibrate.Boundary
+    written. The pass writes it at once, as on a device without room to write it beside the encodes."""
+    seen, progress, boundary, init = [], journal.Journal.progress, calibrate.Boundary, calibrate.CausalPass.__init__
 
     def recorded(self, **fields):
         seen.append((fields.get("phase", self._progress["phase"]), fields.get("groups_done")))
@@ -83,9 +83,13 @@ def record_phases(monkeypatch):
 
     class Recorded(boundary):
         def __init__(self, write, device, *, beside):
-            super().__init__(lambda: (seen.append(("boundary", None)), write())[1], device, beside=False)
+            super().__init__(lambda: (seen.append(("boundary", None)), write())[1], device, beside=beside)
+
+    def at_once(self, *args, **options):
+        init(self, *args, **dict(options, beside_encode=False))
     monkeypatch.setattr(journal.Journal, "progress", recorded)
     monkeypatch.setattr(calibrate, "Boundary", Recorded)
+    monkeypatch.setattr(calibrate.CausalPass, "__init__", at_once)
     return seen
 
 
