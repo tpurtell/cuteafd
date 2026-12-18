@@ -399,8 +399,11 @@ class Release:
                                     batches=len(plan["batches"]), workers=plan["workers"])
         logged = [dict(row, state="logged") for row in self.record["removals"] if row["status"] != "removed"]
         planned = self.cleanup_candidates(planned=True)
-        rows, last = measure([Path(row["path"]) for row in planned])
-        removals = logged + [dict(kind=row["kind"], path=row["path"], **size) for row, size in zip(planned, rows)]
+        trees = [row for row in planned if row["kind"] != "empty-dir"]   # an empty directory is removed last, alone
+        rows, last = measure([Path(row["path"]) for row in trees])
+        sizes = {row["path"]: size for row, size in zip(trees, rows)}
+        removals = logged + [dict(kind=row["kind"], path=row["path"], **sizes.get(row["path"], dict(entries=0, bytes=0)))
+                             for row in planned]
         result.update(removals=removals, bytes=sum(row.get("bytes", 0) for row in removals),
                       last_link_bytes=last, kept=self.kept(planned))
         return result

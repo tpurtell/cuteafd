@@ -242,6 +242,8 @@ def test_dry_run_prints_the_plan_and_changes_nothing(world):
         ("package", str(world.package)), ("discarded", str(world.other)), ("run-root", str(world.root)),
         ("empty-dir", str(world.output))]
     assert plan["removals"][0]["entries"] == 9 and plan["kept"] == []
+    assert plan["removals"][-1]["entries"] == plan["removals"][-1]["bytes"] == 0
+    assert plan["bytes"] == sum(row["bytes"] for row in plan["removals"][:-1])
     # Once published and imported, the plan names the stage too, with its size.
     with pytest.raises(Crash):
         crash_after(world, "hub")
