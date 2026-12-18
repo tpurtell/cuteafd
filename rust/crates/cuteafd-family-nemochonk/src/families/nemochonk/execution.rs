@@ -2081,11 +2081,28 @@ mod tests {
 
         /// Verify deadlock freedom and causal slot-reuse safety using vector clocks `[clock0, clock1]`.
         fn verify(self) {
+            if let Err(err) = self.try_verify() {
+                panic!("{err:#}");
+            }
+        }
+
+        fn try_verify(self) -> Result<()> {
+            #[derive(Debug, Clone, Copy)]
+            struct Publication {
+                clk: [u64; 2],
+                payload: bool,
+            }
+
             let mut pc = [0usize; 2];
             let mut clk = [[0u64; 2]; 2];
-            // Per (dst_rank, slot): FIFO queue of published sender vector clocks.
-            let mut published: [Vec<std::collections::VecDeque<[u64; 2]>>; 2] =
+            // Per (dst_rank, slot): FIFO queue of published sender vector clocks + payload flag.
+            let mut published: [Vec<std::collections::VecDeque<Publication>>; 2] =
                 std::array::from_fn(|_| vec![std::collections::VecDeque::new(); self.slots]);
+            // Per (dst_rank, slot): sender vector clock of the currently unread payload in
+            // `recv[dst][slot]` (physical single-buffer occupancy; cleared ONLY when that exact
+            // payload publication is consumed by `Wait { read: true }`).
+            let mut unread: [Vec<Option<[u64; 2]>>; 2] =
+                std::array::from_fn(|_| vec![None; self.slots]);
             // Per (dst_rank, slot): vector clock of `dst_rank` when it last read `recv[dst][slot]`.
             let mut last_read: [Vec<Option<[u64; 2]>>; 2] =
                 std::array::from_fn(|_| vec![None; self.slots]);
@@ -2103,8 +2120,16 @@ mod tests {
                             let dst = 1 - r;
                             clk[r][r] += 1;
                             if payload {
+                                if let Some(prev_clk) = unread[dst][slot] {
+                                    bail!(
+                                        "SLOT OVERWRITE HAZARD: rank {r} overwrote unread recv[{dst}][{slot}] \
+                                         published at clk={prev_clk:?} with new push at clk={:?} \
+                                         before dst consumed it",
+                                        clk[r]
+                                    );
+                                }
                                 if let Some(reader_clk) = last_read[dst][slot] {
-                                    assert!(
+                                    ensure!(
                                         happens_before(reader_clk, clk[r]),
                                         "SLOT REUSE HAZARD: rank {r} overwrote recv[{dst}][{slot}] at clk={:?} \
                                          without causal ordering after dst's prior read at {:?}",
@@ -2112,18 +2137,41 @@ mod tests {
                                         reader_clk
                                     );
                                 }
+                                unread[dst][slot] = Some(clk[r]);
                             }
-                            published[dst][slot].push_back(clk[r]);
+                            published[dst][slot].push_back(Publication { clk: clk[r], payload });
                             pc[r] += 1;
                             progressed = true;
                         }
                         StreamOp::Wait { slot, read } => {
-                            if let Some(sender_clk) = published[r][slot].pop_front() {
+                            if let Some(pub_entry) = published[r][slot].pop_front() {
                                 clk[r][r] += 1;
-                                clk[r][0] = clk[r][0].max(sender_clk[0]);
-                                clk[r][1] = clk[r][1].max(sender_clk[1]);
+                                clk[r][0] = clk[r][0].max(pub_entry.clk[0]);
+                                clk[r][1] = clk[r][1].max(pub_entry.clk[1]);
                                 if read {
+                                    ensure!(
+                                        pub_entry.payload,
+                                        "PROTOCOL MISMATCH: rank {r} waited to read recv[{r}][{slot}] \
+                                         at clk={:?} but popped a signal-only publication from clk={:?}",
+                                        clk[r],
+                                        pub_entry.clk
+                                    );
+                                    ensure!(
+                                        unread[r][slot] == Some(pub_entry.clk),
+                                        "PROTOCOL MISMATCH: rank {r} consumed payload from clk={:?} on \
+                                         recv[{r}][{slot}], but unread state was {:?}",
+                                        pub_entry.clk,
+                                        unread[r][slot]
+                                    );
+                                    unread[r][slot] = None;
                                     last_read[r][slot] = Some(clk[r]);
+                                } else if pub_entry.payload {
+                                    bail!(
+                                        "PROTOCOL MISMATCH: rank {r} executed wait_ack on recv[{r}][{slot}] \
+                                         at clk={:?} but popped an unread payload publication from clk={:?}",
+                                        clk[r],
+                                        pub_entry.clk
+                                    );
                                 }
                                 pc[r] += 1;
                                 progressed = true;
@@ -2131,7 +2179,7 @@ mod tests {
                         }
                     }
                 }
-                assert!(
+                ensure!(
                     progressed,
                     "DEADLOCK in TP2 PeerExchange protocol at pc={pc:?} (next: r0={:?}, r1={:?})",
                     self.streams[0].get(pc[0]),
@@ -2140,13 +2188,103 @@ mod tests {
             }
             for dst in 0..2 {
                 for slot in 0..self.slots {
-                    assert!(
+                    ensure!(
                         published[dst][slot].is_empty(),
                         "UNCONSUMED peer publication on dst={dst} slot={slot}"
                     );
+                    ensure!(
+                        unread[dst][slot].is_none(),
+                        "UNREAD payload remaining on dst={dst} slot={slot} from clk={:?}",
+                        unread[dst][slot]
+                    );
                 }
             }
+            Ok(())
         }
+    }
+
+    #[test]
+    fn tp2_protocol_sim_rejects_two_pushes_before_first_read() {
+        // 1. Two payload pushes to the same destination slot before its first read
+        //    (dst is blocked on another slot so both pushes observe `last_read == None`).
+        let mut sim = Tp2ProtocolSim::new(1);
+        sim.push(0, 0);
+        sim.push(0, 0);
+        sim.signal(0, 1);
+        sim.wait_ack(1, 1);
+        sim.wait_read(1, 0);
+        sim.wait_read(1, 0);
+        let err = sim.try_verify().unwrap_err();
+        assert!(
+            err.to_string().contains("SLOT OVERWRITE HAZARD"),
+            "expected unread slot overwrite rejection, got: {err:#}"
+        );
+
+        // 2. Two payload pushes before first read even with an unrelated dst->src signal in between
+        //    (dst waits on slot 1 before reading slot 0, so both pushes observe `last_read == None`).
+        let mut sim = Tp2ProtocolSim::new(1);
+        sim.push(0, 0);
+        sim.signal(1, 1);
+        sim.wait_ack(0, 1);
+        sim.push(0, 0);
+        sim.signal(0, 1);
+        sim.wait_ack(1, 1);
+        sim.wait_read(1, 0);
+        sim.wait_read(1, 0);
+        let err = sim.try_verify().unwrap_err();
+        assert!(
+            err.to_string().contains("SLOT OVERWRITE HAZARD"),
+            "expected unread slot overwrite rejection across unrelated ack, got: {err:#}"
+        );
+
+        // 3. Even when dst reads the first push before the second push executes, an unrelated
+        //    signal issued *before* that read does not establish causal ordering after `last_read`.
+        let mut sim = Tp2ProtocolSim::new(1);
+        sim.push(0, 0);
+        sim.signal(1, 1);
+        sim.wait_ack(0, 1);
+        sim.push(0, 0);
+        sim.wait_read(1, 0);
+        sim.wait_read(1, 0);
+        let err = sim.try_verify().unwrap_err();
+        assert!(
+            err.to_string().contains("SLOT REUSE HAZARD"),
+            "expected causal slot reuse rejection after prior read without post-read ack, got: {err:#}"
+        );
+
+        // 4. A preceding signal-only publication on the same slot consumed by `wait_ack` MUST NOT
+        //    clear the unread payload state of a queued payload publication on that slot.
+        let mut sim = Tp2ProtocolSim::new(1);
+        sim.signal(0, 0);
+        sim.push(0, 0);
+        sim.signal(0, 1);
+        sim.wait_ack(1, 1);
+        sim.wait_ack(1, 0); // consumes only the signal-only publication on slot 0
+        sim.signal(1, 1);
+        sim.wait_ack(0, 1);
+        sim.push(0, 0); // overwrites the still-unread payload on slot 0!
+        sim.signal(0, 1);
+        sim.wait_ack(1, 1);
+        sim.wait_read(1, 0);
+        sim.wait_read(1, 0);
+        let err = sim.try_verify().unwrap_err();
+        assert!(
+            err.to_string().contains("SLOT OVERWRITE HAZARD"),
+            "wait_ack on signal-only publication must not clear unread payload: {err:#}"
+        );
+
+        // 5. Positive control: once the matching payload publication IS consumed by `wait_read`
+        //    and causally acknowledged back to rank 0, reusing slot 0 succeeds cleanly.
+        let mut sim = Tp2ProtocolSim::new(1);
+        sim.signal(0, 0);
+        sim.push(0, 0);
+        sim.wait_ack(1, 0);
+        sim.wait_read(1, 0);
+        sim.signal(1, 1);
+        sim.wait_ack(0, 1);
+        sim.push(0, 0);
+        sim.wait_read(1, 0);
+        sim.verify();
     }
 
     #[test]
