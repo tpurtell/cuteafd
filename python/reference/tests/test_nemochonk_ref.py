@@ -1152,3 +1152,34 @@ def test_default_quantize_act_and_routed_moe_mxfp8_w4a8_mode():
             moe.forward_routed(routed_in, routed_act_quant="fp4")  # type: ignore[arg-type]
 
 
+def test_dense_mqa_attention_tiled_online_softmax_matches_exact():
+    from reference.families.nemochonk.ops import dense_mqa_attention
+
+    torch.manual_seed(1101)
+    for t_q, past_len in [(17, 0), (11, 19), (1, 27)]:
+        t_k = past_len + t_q
+        h_q, head_dim = 4, 32
+        q = torch.randn(t_q, h_q, head_dim, dtype=torch.float32)
+        k = torch.randn(t_k, head_dim, dtype=torch.float32)
+        v = torch.randn(t_k, head_dim, dtype=torch.float32)
+        scale = head_dim ** -0.5
+
+        # Reference unchunked exact FP32 causal MQA
+        qk = torch.einsum("qhd,kd->qhk", q, k) * scale
+        q_pos = torch.arange(past_len, past_len + t_q)[:, None]
+        k_pos = torch.arange(t_k)[None, :]
+        qk = qk.masked_fill((k_pos > q_pos)[:, None, :], float("-inf"))
+        expected = torch.einsum("qhk,kd->qhd", torch.softmax(qk, dim=-1), v)
+
+        # Small non-dividing (q_block, k_block) exercises multi-tile online softmax & diagonal masks
+        tiled = dense_mqa_attention(q, k, v, q_block=3, k_block=5)
+        torch.testing.assert_close(tiled, expected, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(
+            dense_mqa_attention(q.bfloat16(), k.bfloat16(), v.bfloat16(), q_block=3, k_block=5).float(),
+            dense_mqa_attention(q.bfloat16(), k.bfloat16(), v.bfloat16(), q_block=64, k_block=1024).float(),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+
+
+

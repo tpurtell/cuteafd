@@ -830,8 +830,13 @@ def dense_mqa_attention(
     v_all: torch.Tensor,
     *,
     sm_scale: float | None = None,
+    q_block: int = 64,
+    k_block: int = 1024,
 ) -> torch.Tensor:
     """Causal dense MQA attention over all causal KV positions (`0 .. past_len + i`).
+
+    Uses bounded-memory tiled online softmax over `(q_block, k_block)` tiles so
+    long-context prefills never materialize a full `[T_q, H_q, T_k]` score matrix.
 
     Args:
         q: `[T_q, H_q, D]` (D = 256)
@@ -849,15 +854,48 @@ def dense_mqa_attention(
     t_k = k_all.shape[0]
     if t_k < t_q:
         raise ValueError(f"dense_mqa_attention requires t_k ({t_k}) >= t_q ({t_q})")
+    if q_block <= 0 or k_block <= 0:
+        raise ValueError(f"dense_mqa_attention requires positive block sizes, got ({q_block}, {k_block})")
+
     past_len = t_k - t_q
-    qk = torch.einsum("qhd,kd->qhk", q.float(), k_all.float()) * scale
-    q_pos = torch.arange(past_len, past_len + t_q, device=q.device)[:, None]
-    k_pos = torch.arange(t_k, device=q.device)[None, :]
-    causal_valid = k_pos <= q_pos  # [T_q, T_k]
-    qk = qk.masked_fill(~causal_valid[:, None, :], float("-inf"))
-    probs = torch.softmax(qk, dim=-1)
-    out = torch.einsum("qhk,kd->qhd", probs, v_all.float())
-    return out.to(q.dtype)
+    out = q.new_empty((t_q, h_q, head_dim))
+    q_f32 = q.float()
+    k_f32 = k_all.float()
+    v_f32 = v_all.float()
+
+    for q_start in range(0, t_q, q_block):
+        q_end = min(t_q, q_start + q_block)
+        q_blk = q_f32[q_start:q_end]
+        b_q = q_end - q_start
+        q_pos = torch.arange(past_len + q_start, past_len + q_end, device=q.device)[:, None]
+        max_k = min(t_k, past_len + q_end)
+
+        m_max = torch.full((b_q, h_q), float("-inf"), dtype=torch.float32, device=q.device)
+        l_sum = torch.zeros((b_q, h_q), dtype=torch.float32, device=q.device)
+        acc = torch.zeros((b_q, h_q, head_dim), dtype=torch.float32, device=q.device)
+
+        for k_start in range(0, max_k, k_block):
+            k_end = min(max_k, k_start + k_block)
+            qk = torch.einsum("qhd,kd->qhk", q_blk, k_f32[k_start:k_end]) * scale
+            if k_end > past_len + q_start:
+                k_pos = torch.arange(k_start, k_end, device=q.device)[None, :]
+                qk = qk.masked_fill((k_pos > q_pos)[:, None, :], float("-inf"))
+            tile_max = qk.max(dim=-1).values
+            new_max = torch.maximum(m_max, tile_max)
+            safe_max = torch.where(torch.isinf(new_max), torch.zeros_like(new_max), new_max)
+            alpha = torch.where(
+                torch.isinf(m_max),
+                torch.zeros_like(m_max),
+                torch.exp(m_max - safe_max),
+            )
+            p_tile = torch.exp(qk - safe_max[:, :, None])
+            acc = acc * alpha[:, :, None] + torch.einsum("qhk,kd->qhd", p_tile, v_f32[k_start:k_end])
+            l_sum = l_sum * alpha + p_tile.sum(dim=-1)
+            m_max = new_max
+
+        out[q_start:q_end] = (acc / l_sum[:, :, None]).to(q.dtype)
+
+    return out
 
 
 def sparse_mqa_attention(
