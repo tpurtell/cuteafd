@@ -57,10 +57,10 @@ PACKAGE_DIRS = tuple(map(Path, ('/usr/bin', '/usr/sbin', '/usr/lib', '/usr/libex
 # Freeze and parity archive collectors (#670). Compare deployed bytes, including
 # uncommitted changes, even on hosts without a Git checkout.
 GC_SCRIPTS = {
-    'scripts/dev/cache-gc': 'efc6d8b481d54d7b83929044ce3450b80bee60441d6396511e8e84c29e59951e',
+    'scripts/dev/cache-gc': 'e70b4fb28024278e00eeb2ebba2b3a1bc99afe1b4fdcc96e170765ecf09cbd26',
     'scripts/dev/prune-placement-inputs': '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442',
-    'scripts/lib/cache_gc_multihost.py': '7ef2373397a9f5e29c7cccbf38a1b19f8d197dbd153237d801579f6425f7d5b8',
-    'scripts/lib/cache_gc_host_agent.py': '4a36a68922a895c84834b4d3104aa3be28e6d68355a6ed49ca7faecdcb0d85c4',
+    'scripts/lib/cache_gc_multihost.py': '21d6485c93a9a4effa7dd9970964c7c21a78a28cdc0b5be83e2d4e23cc170422',
+    'scripts/lib/cache_gc_host_agent.py': '09055d435c23c9f61bf70be87368a683f0b4ab5585e9b19ca63394fd5498ce2e',
 }
 
 # Roll this pin with the archive pair. The manifest is data, never a launcher.

@@ -148,6 +148,7 @@ TARGET_CONTAINERS = ('targets', 'cargo-targets', 'cargo-target')
 MULTIHOST_ALLOWED_TOP_DIRS = frozenset({'builds', 'wip-run', 'targets', 'cargo-targets', 'cargo-target', 'tmp'})
 CLEANUP_CLASSES = ('scraps', 'build-caches', 'docker', 'all')
 DOCKER_GC_MIN_AGE_HOURS = 48.0
+DOCKER_GC_MAX_UNTIL_HOURS = 2_000_000  # ~228y: pre-1970 epoch & safely below Go time.Duration int64 max (~2,562,047h)
 BUILD_CACHE_DIR_NAMES = ('sccache', 'jit', 'cargo-home', 'cargo-home-x86_64', 'export-cache')
 CARGO_PACKAGE_CACHE_LOCKS = ('.package-cache', '.package-cache-mutate')
 CARGO_HOME_ARCH_DIRS = frozenset({'x86_64', 'aarch64', 'arm64'})
@@ -8236,9 +8237,38 @@ def protection(
     return ''
 
 
+def _validate_positive_age(
+    raw_val: object,
+    *,
+    scale_to_secs: float,
+    name: str,
+    now: float | None = None,
+) -> tuple[float, float]:
+    """Validate a finite positive age value whose scaled duration (and optional cutoff) stay finite.
+
+    Returns ``(float_val, age_seconds)``. Raises ``ValueError`` if ``raw_val`` is non-numeric,
+    boolean, <= 0, non-finite, or overflows when scaled to seconds or subtracted from ``now``.
+    """
+    if isinstance(raw_val, bool) or raw_val is None:
+        raise ValueError(f'invalid {name}: {raw_val!r} (must be finite and positive)')
+    try:
+        fval = float(raw_val)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f'invalid {name}: {raw_val!r} (must be finite and positive)') from error
+    if not math.isfinite(fval) or fval <= 0:
+        raise ValueError(f'invalid {name}: {raw_val!r} (must be finite and positive)')
+    age_seconds = fval * scale_to_secs
+    if not math.isfinite(age_seconds):
+        raise ValueError(f'invalid {name}: {raw_val!r} (must be finite and positive; duration overflows seconds)')
+    if now is not None and not math.isfinite(now - age_seconds):
+        raise ValueError(f'invalid {name}: {raw_val!r} (must be finite and positive; cutoff overflows timestamp)')
+    return fval, age_seconds
+
+
 def plan(root, days: float, now: float, env: Environment):
     """Decide every single-host candidate: (to delete, kept with a reason)."""
-    cutoff = now - days * 86400
+    _, age_seconds = _validate_positive_age(days, scale_to_secs=86400.0, name='--days', now=now)
+    cutoff = now - age_seconds
     chosen, kept = [], []
     revisions, evidence = _sealed_set_references(Path(root) / 'builds')
     _, parity_revision, parity_pmul = parity_references()
@@ -8263,9 +8293,11 @@ def plan(root, days: float, now: float, env: Environment):
 
 
 def builder_prune(days: float, dry_run: bool, *, docker_bin: str = 'docker') -> str:
+    days_val, _ = _validate_positive_age(days, scale_to_secs=86400.0, name='--days')
     if not docker_available(docker_bin):
         return 'docker absent'
-    command = [docker_bin, 'builder', 'prune', '--filter', f'until={int(days * 24)}h', '-f']
+    until_hours = int(min(days_val * 24.0, float(DOCKER_GC_MAX_UNTIL_HOURS)))
+    command = [docker_bin, 'builder', 'prune', '--filter', f'until={until_hours}h', '-f']
     if dry_run:
         return 'would run: ' + ' '.join(command)
     result = subprocess.run(command, capture_output=True, text=True, timeout=1800)
@@ -8374,24 +8406,17 @@ def collect(
     now = start_dt.timestamp()
     raw_days = getattr(args, 'days', None)
     try:
-        if isinstance(raw_days, bool) or raw_days is None:
-            raise ValueError('days must be a finite positive number')
-        days_val = float(raw_days)
-    except (TypeError, ValueError):
+        days_val, age_seconds = _validate_positive_age(
+            raw_days, scale_to_secs=86400.0, name='--days', now=now,
+        )
+    except ValueError as error:
         return abort_run(
             root,
-            f'invalid --days: {raw_days!r} (must be finite and positive)',
+            str(error),
             dry_run=bool(getattr(args, 'dry_run', False)),
             now_utc=start_dt,
         )
-    if not math.isfinite(days_val) or days_val <= 0:
-        return abort_run(
-            root,
-            f'invalid --days: {raw_days!r} (must be finite and positive)',
-            dry_run=bool(getattr(args, 'dry_run', False)),
-            now_utc=start_dt,
-        )
-    cutoff = now - days_val * 86400
+    cutoff = now - age_seconds
     real.cache_clear()
     use_custom_remove = remove is not _DEFAULT_REMOVE
     inspect_docker = _gather_single_host_docker if docker_inspector is None else docker_inspector
@@ -8419,7 +8444,7 @@ def collect(
         report_pins(manifest, emit=log)
         active_pins = env.pins
         try:
-            chosen, kept = plan(root, args.days, now, env)
+            chosen, kept = plan(root, days_val, now, env)
         except LivenessError as error:
             return abort_run(root, str(error), dry_run=args.dry_run, now_utc=start_dt)
         usage = _frozen_usage(root, lambda message: log(f'WARNING: {message}'))
@@ -8601,14 +8626,14 @@ def collect(
     docker = (
         'docker prune skipped'
         if args.no_docker_prune
-        else builder_prune(args.days, args.dry_run, docker_bin=docker_bin)
+        else builder_prune(days_val, args.dry_run, docker_bin=docker_bin)
     )
     freed = free_bytes(root) - before
     allocated = sum(c.allocated for c in chosen)
     end_dt = start_dt if now_utc is not None else utc_now()
     pins_summary = (f'pins active={len(manifest.active)} expired={len(manifest.expired)} '
                     f'missing={len(manifest.missing_targets)}')
-    summary = (f'{utc_stamp(end_dt)} days={args.days:g} '
+    summary = (f'{utc_stamp(end_dt)} days={days_val:g} '
                + (f'would delete {len(chosen)} ({gib(allocated)} allocated, shared extents not freed)'
                   if args.dry_run else f'deleted {deleted}/{len(chosen)} freed {gib(freed)} (df)')
                + f' kept {len(kept)} errors {len(errors)}; {docker}; {pins_summary}')
@@ -10724,9 +10749,11 @@ def _kache_next_hints(val: dict) -> list[str]:
 
 
 def _format_kache_max_age(older_hours: float) -> str:
-    if older_hours >= 1.0 and abs(older_hours - round(older_hours)) < 1e-6:
-        return f'{int(round(older_hours))}h'
-    mins = max(1, int(round(older_hours * 60.0)))
+    hours_val, _ = _validate_positive_age(older_hours, scale_to_secs=3600.0, name='older_than_hours')
+    bounded_hours = min(hours_val, float(DOCKER_GC_MAX_UNTIL_HOURS))
+    if bounded_hours >= 1.0 and abs(bounded_hours - round(bounded_hours)) < 1e-6:
+        return f'{int(round(bounded_hours))}h'
+    mins = max(1, int(round(bounded_hours * 60.0)))
     return f'{mins}m'
 
 
@@ -11588,16 +11615,20 @@ def _plan_host_docker_gc(
     wip_liveness_blocks: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict], list[str]]:
     """Plan safe, age-gated (>=48h) unused Docker image and Docker build-cache GC."""
-    if isinstance(older_hours, bool) or not isinstance(older_hours, (int, float)):
-        raise ValueError(f'older_hours must be finite and positive (got {older_hours!r})')
-    older_hours_f = float(older_hours)
-    if not math.isfinite(older_hours_f) or older_hours_f <= 0:
-        raise ValueError(f'older_hours must be finite and positive (got {older_hours!r})')
+    older_hours_f, _ = _validate_positive_age(
+        older_hours, scale_to_secs=3600.0, name='older_hours', now=now,
+    )
     docker_older_hours = max(older_hours_f, DOCKER_GC_MIN_AGE_HOURS)
-    docker_cutoff = now - docker_older_hours * 3600.0
+    docker_age_secs = docker_older_hours * 3600.0
+    docker_cutoff = now - docker_age_secs
+    if not math.isfinite(docker_age_secs) or not math.isfinite(docker_cutoff):
+        raise ValueError(
+            f'invalid older_hours: {older_hours!r} (must be finite and positive; duration overflows seconds)'
+        )
     reclaimable: list[dict] = []
     kept: list[dict] = []
     warnings: list[str] = []
+    build_procs = active_build_pids if active_build_pids is not None else _active_docker_build_pids()
 
     partial_reason = ''
     if unknown_partial_procs:
@@ -11687,6 +11718,8 @@ def _plan_host_docker_gc(
             reasons.append(partial_reason)
         if liveness_block_reasons:
             reasons.extend(liveness_block_reasons)
+        if not clean_tags and build_procs:
+            reasons.append(f'active_docker_build_process:{",".join(build_procs[:4])}')
 
         # 1. Surviving container references (running OR kept Exited!).
         using_cnames: set[str] = set(surv_by_img_id.get(img_id) or ())
@@ -11793,7 +11826,6 @@ def _plan_host_docker_gc(
         bc_reasons.append(partial_reason)
     if liveness_block_reasons:
         bc_reasons.extend(liveness_block_reasons)
-    build_procs = active_build_pids if active_build_pids is not None else _active_docker_build_pids()
     if build_procs:
         bc_reasons.append(f'active_docker_build_process:{",".join(build_procs[:4])}')
 
@@ -11828,7 +11860,11 @@ def _plan_host_docker_gc(
             total_older_bytes = est_bc_bytes
             older_records = total_records if est_bc_bytes > 0 else 0
 
-    until_hours = max(int(DOCKER_GC_MIN_AGE_HOURS), int(math.ceil(docker_older_hours)))
+    bounded_docker_hours = min(docker_older_hours, float(DOCKER_GC_MAX_UNTIL_HOURS))
+    until_hours = min(
+        DOCKER_GC_MAX_UNTIL_HOURS,
+        max(int(DOCKER_GC_MIN_AGE_HOURS), int(math.ceil(bounded_docker_hours))),
+    )
     bc_item = {
         'kind': 'docker_build_cache',
         'cleanup_class': 'docker',
@@ -11888,26 +11924,18 @@ def run_host_agent(payload: dict) -> dict:
     now = now_dt.timestamp()
     raw_older_hours = payload.get('older_than_hours', 24.0)
     try:
-        if isinstance(raw_older_hours, bool) or raw_older_hours is None:
-            raise ValueError('older_than_hours must be finite and positive')
-        older_hours = float(raw_older_hours)
-    except (TypeError, ValueError):
+        older_hours, older_secs = _validate_positive_age(
+            raw_older_hours, scale_to_secs=3600.0, name='older_than_hours', now=now,
+        )
+    except ValueError as error:
         return {
             'host': host,
             'role': role,
             'status': 'error',
             'exit_code': 2,
-            'error': f'invalid older_than_hours: {raw_older_hours!r} (must be finite and positive)',
+            'error': str(error),
         }
-    if not math.isfinite(older_hours) or older_hours <= 0:
-        return {
-            'host': host,
-            'role': role,
-            'status': 'error',
-            'exit_code': 2,
-            'error': f'invalid older_than_hours: {raw_older_hours!r} (must be finite and positive)',
-        }
-    cutoff = now - older_hours * 3600.0
+    cutoff = now - older_secs
     raw_trash_age = payload.get('gc_trash_max_age_secs')
     if raw_trash_age is not None:
         try:
@@ -11934,6 +11962,14 @@ def run_host_agent(payload: dict) -> dict:
     else:
         gc_trash_max_age_secs = GC_TRASH_SWEEP_AGE_SECS
     trash_cutoff = now - gc_trash_max_age_secs
+    if not math.isfinite(trash_cutoff):
+        return {
+            'host': host,
+            'role': role,
+            'status': 'error',
+            'exit_code': 2,
+            'error': f'invalid gc_trash_max_age_secs: {raw_trash_age!r} (cutoff overflows timestamp)',
+        }
     keep_newest = int(payload.get('keep_newest_placements', 10))
     no_placement_prune = bool(payload.get('no_placement_prune', False))
     docker_bin = str(payload.get('docker_bin', 'docker'))
@@ -12036,6 +12072,20 @@ def run_host_agent(payload: dict) -> dict:
                 cids_dep = [str(x) for x in v if isinstance(x, str) and x]
                 if cids_dep:
                     approved_image_deps[_normalize_image_id(str(k))] = cids_dep
+    raw_approved_image_refs = payload.get('approved_image_refs') or {}
+    approved_image_refs: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+    if isinstance(raw_approved_image_refs, dict):
+        for k, v in raw_approved_image_refs.items():
+            if isinstance(v, dict):
+                p_tags = frozenset(
+                    str(t) for t in (v.get('repo_tags') or ())
+                    if isinstance(t, str) and t and t != '<none>:<none>'
+                )
+                p_digests = frozenset(
+                    str(d) for d in (v.get('repo_digests') or ())
+                    if isinstance(d, str) and d
+                )
+                approved_image_refs[_normalize_image_id(str(k))] = (p_tags, p_digests)
     current_dev_toolchain = str(payload.get('current_dev_toolchain') or '').strip()
     current_base_digests = [str(d) for d in (payload.get('current_base_digests') or []) if d]
     current_release_tag = str(payload.get('current_release_tag') or '').strip()
@@ -14335,6 +14385,42 @@ def run_host_agent(payload: dict) -> dict:
                     re_reasons.extend(prot_r)
                     if not stale_r and not re_reasons:
                         re_reasons.append('unmanaged_non_cuteafd_image')
+                    # Verify exact RepoTags/RepoDigests still match the approved plan's meta (and
+                    # Docker-phase snapshot) so ANY newly attached or mutated tag/digest — even a
+                    # managed one — fails safe and skips deletion.
+                    step_meta = d_item.get('meta') or {}
+                    step_tags = frozenset(
+                        str(t) for t in (step_meta.get('repo_tags') or ())
+                        if isinstance(t, str) and t and t != '<none>:<none>'
+                    )
+                    step_digests = frozenset(
+                        str(d) for d in (step_meta.get('repo_digests') or ())
+                        if isinstance(d, str) and d
+                    )
+                    live_tag_set = frozenset(live_tags)
+                    live_digest_set = frozenset(live_digests)
+                    expected_refs = approved_image_refs.get(img_id)
+                    if expected_refs is not None:
+                        plan_tags, plan_digests = expected_refs
+                        if live_tag_set != plan_tags:
+                            added_t = sorted(live_tag_set - plan_tags)
+                            suffix_t = f':{",".join(added_t[:3])}' if added_t else ''
+                            re_reasons.append(f'image_tags_changed_since_plan{suffix_t}')
+                        if live_digest_set != plan_digests:
+                            added_d = sorted(live_digest_set - plan_digests)
+                            suffix_d = f':{",".join(added_d[:3])}' if added_d else ''
+                            re_reasons.append(f'image_digests_changed_since_plan{suffix_d}')
+                    if live_tag_set != step_tags:
+                        added_st = sorted(live_tag_set - step_tags)
+                        suffix_st = f':{",".join(added_st[:3])}' if added_st else ''
+                        re_reasons.append(f'image_tags_changed_mid_run{suffix_st}')
+                    if live_digest_set != step_digests:
+                        added_sd = sorted(live_digest_set - step_digests)
+                        suffix_sd = f':{",".join(added_sd[:3])}' if added_sd else ''
+                        re_reasons.append(f'image_digests_changed_mid_run{suffix_sd}')
+                    live_img_bpids = _active_docker_build_pids()
+                    if live_img_bpids:
+                        re_reasons.append(f'active_docker_build_process:{",".join(live_img_bpids[:4])}')
                     re_reasons.extend(
                         _image_matches_active_refs(img_id, live_tags, live_digests, combined_active_refs + post_dk_refs)
                     )
@@ -14369,8 +14455,17 @@ def run_host_agent(payload: dict) -> dict:
                         continue
 
                     # NEVER pass `-f` and NEVER delete by mutable tag name: always delete by the
-                    # approved immutable image ID with `--no-prune` so concurrent re-tags cannot hit
-                    # a different image and unapproved untagged parents are never implicitly pruned.
+                    # approved immutable image ID with `--no-prune`.
+                    # - Deleting by immutable ID cannot untag a different image if a tag moved, and
+                    #   `--no-prune` prevents implicitly pruning unapproved parent layers.
+                    # - For tagged images (`len(live_tags) >= 1`), non-forced `docker image rm <id>`
+                    #   refuses deletion if a second tag is concurrently attached (even in the same
+                    #   repository: `conflict: ... image is referenced in multiple repositories`),
+                    #   which `_classify_docker_image_rm_conflict` maps to an audited skip.
+                    # - Combined with the pre-remove exact `RepoTags`/`RepoDigests` match against the
+                    #   approved plan's `meta` and live `_active_docker_build_pids()` re-check above
+                    #   (closing the dangling 0->1 tag attach window during builds), concurrent
+                    #   reference changes fail safe without deleting newly attached tags.
                     rm_cmd = [docker_bin, 'image', 'rm', '--no-prune', img_id]
                     intent_row = {
                         'timestamp_utc': utc_stamp(),
@@ -14479,9 +14574,17 @@ def run_host_agent(payload: dict) -> dict:
                             'reasons': [f'rechecked:active_docker_build_process:{",".join(live_bpids[:4])}'],
                         })
                         continue
-                    until_hours = max(
-                        int(DOCKER_GC_MIN_AGE_HOURS),
-                        int((d_item.get('meta') or {}).get('until_hours') or DOCKER_GC_MIN_AGE_HOURS),
+                    raw_until = (d_item.get('meta') or {}).get('until_hours')
+                    parsed_until = int(DOCKER_GC_MIN_AGE_HOURS)
+                    if (
+                        isinstance(raw_until, (int, float))
+                        and not isinstance(raw_until, bool)
+                        and math.isfinite(float(raw_until))
+                    ):
+                        parsed_until = int(min(float(raw_until), float(DOCKER_GC_MAX_UNTIL_HOURS)))
+                    until_hours = min(
+                        DOCKER_GC_MAX_UNTIL_HOURS,
+                        max(int(DOCKER_GC_MIN_AGE_HOURS), parsed_until),
                     )
                     intent_row = {
                         'timestamp_utc': utc_stamp(),

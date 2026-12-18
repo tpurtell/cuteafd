@@ -823,11 +823,19 @@ _UNINSPECTED_EXEC_SCAN_REASONS = frozenset({
 })
 
 
+_KNOWN_COMPLETE_SCAN_FAILURE_REASONS: frozenset[str] = frozenset()
+
+
 def _scan_failure_leaves_exec_uninspected(
     failures: list[dict] | None,
     scan_meta: dict | None = None,
 ) -> bool:
-    """Return True whenever a script-scan failure left executable content uninspected."""
+    """Return True whenever a script-scan failure left executable content uninspected.
+
+    Fail-closed default: any non-empty failure list defaults to True (even for empty or
+    unrecognized future failure reason codes) unless every failure carries a reason explicitly
+    allowlisted in ``_KNOWN_COMPLETE_SCAN_FAILURE_REASONS``.
+    """
     if isinstance(scan_meta, dict) and scan_meta.get('top_level_failure'):
         return True
     if not failures:
@@ -838,15 +846,28 @@ def _scan_failure_leaves_exec_uninspected(
         reason = str(sf.get('reason') or '').strip()
         if not reason or reason in _UNINSPECTED_EXEC_SCAN_REASONS:
             return True
+        if reason not in _KNOWN_COMPLETE_SCAN_FAILURE_REASONS:
+            return True
     return False
 
 
-def _validate_finite_positive_float(val: object, flag_name: str) -> float:
+def _validate_finite_positive_float(
+    val: object,
+    flag_name: str,
+    *,
+    scale_to_secs: float = 1.0,
+    now_ts: float | None = None,
+) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ConfigError(f'{flag_name} must be finite and positive')
     fval = float(val)
     if not math.isfinite(fval) or fval <= 0:
         raise ConfigError(f'{flag_name} must be finite and positive')
+    scaled_secs = fval * scale_to_secs
+    if not math.isfinite(scaled_secs):
+        raise ConfigError(f'{flag_name} must be finite and positive (duration overflows seconds)')
+    if now_ts is not None and not math.isfinite(now_ts - scaled_secs):
+        raise ConfigError(f'{flag_name} must be finite and positive (cutoff overflows timestamp)')
     return fval
 
 
@@ -2749,7 +2770,9 @@ def load_and_validate_plan_in(
     allow_busy: bool = False,
 ) -> dict[str, dict]:
     """Load & strictly validate a reviewed --plan JSON artifact for --apply --plan-in FILE (I8)."""
-    max_age_minutes = _validate_finite_positive_float(max_age_minutes, '--plan-max-age-minutes')
+    max_age_minutes = _validate_finite_positive_float(
+        max_age_minutes, '--plan-max-age-minutes', scale_to_secs=60.0, now_ts=now_dt.timestamp(),
+    )
     if not plan_path.is_file():
         raise ConfigError(f'--plan-in file not found: {plan_path}')
     try:
@@ -2829,6 +2852,7 @@ def load_and_validate_plan_in(
         approved_path_deps: dict[str, list[str]] = {}
         approved_image_ids: list[str] = []
         approved_image_deps: dict[str, list[str]] = {}
+        approved_image_refs: dict[str, dict[str, list[str]]] = {}
         approved_docker_build_cache = False
         for c in cands:
             if not isinstance(c, dict):
@@ -2850,6 +2874,17 @@ def load_and_validate_plan_in(
                     approved_image_ids.append(norm_iid)
                     if deps:
                         approved_image_deps[norm_iid] = deps
+                    if 'repo_tags' in meta or 'repo_digests' in meta:
+                        approved_image_refs[norm_iid] = {
+                            'repo_tags': [
+                                str(t) for t in (meta.get('repo_tags') or ())
+                                if isinstance(t, str) and t and t != '<none>:<none>'
+                            ],
+                            'repo_digests': [
+                                str(d) for d in (meta.get('repo_digests') or ())
+                                if isinstance(d, str) and d
+                            ],
+                        }
             elif kind == 'docker_build_cache':
                 approved_docker_build_cache = True
             else:
@@ -2870,6 +2905,7 @@ def load_and_validate_plan_in(
             'approved_path_deps': approved_path_deps,
             'approved_image_ids': approved_image_ids,
             'approved_image_deps': approved_image_deps,
+            'approved_image_refs': approved_image_refs,
             'approved_docker_build_cache': approved_docker_build_cache,
             'plan_entry': ph,
         }
@@ -3694,6 +3730,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'used_by_container', 'protected_base_image', 'protected_latest_tag',
                             'protected_current_release_tag', 'protected_current_dev_toolchain',
                             'unmanaged_digest_pinned_image', 'docker_image_rm_conflict',
+                            'image_tags_changed_', 'image_digests_changed_',
                             'active_docker_build_process', 'dependent_container_not_removed',
                         ))
                         for r in rs
@@ -3783,8 +3820,14 @@ def run_multihost_gc(
     kache_bin: str | None = None,
 ) -> tuple[int, dict]:
     """Run read-only --plan (default) or explicit --apply across selected CuteAFD build hosts."""
-    older_than_hours = _validate_finite_positive_float(older_than_hours, '--older-than-hours')
-    plan_max_age_minutes = _validate_finite_positive_float(plan_max_age_minutes, '--plan-max-age-minutes')
+    now_dt = (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    now_ts = now_dt.timestamp()
+    older_than_hours = _validate_finite_positive_float(
+        older_than_hours, '--older-than-hours', scale_to_secs=3600.0, now_ts=now_ts,
+    )
+    plan_max_age_minutes = _validate_finite_positive_float(
+        plan_max_age_minutes, '--plan-max-age-minutes', scale_to_secs=60.0, now_ts=now_ts,
+    )
     if keep_newest_placements < 0:
         raise ConfigError('--keep-newest must be non-negative')
     if plan_in is not None and not apply:
@@ -3803,10 +3846,9 @@ def run_multihost_gc(
     required_locks = parse_required_locks(os.environ.get(REQUIRED_LOCKS_ENV))
 
     actor_name, actor_source = validate_actor(actor)
-    now_dt = (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     now_iso = now_dt.strftime('%Y-%m-%dT%H:%M:%SZ')
     run_id = f'gc-{now_dt.strftime("%Y%m%dT%H%M%SZ")}-{os.getpid()}'
-    cutoff = now_dt.timestamp() - older_than_hours * 3600.0
+    cutoff = now_ts - older_than_hours * 3600.0
 
     inventory = load_cluster_inventory(config_path)
     target_hosts = resolve_hosts(inventory, hosts_spec)
@@ -4155,6 +4197,7 @@ def run_multihost_gc(
         approved_path_deps=None,
         approved_image_ids=None,
         approved_image_deps=None,
+        approved_image_refs=None,
         approved_docker_build_cache=None,
         expected_cache_root=None,
     ) -> dict:
@@ -4238,6 +4281,7 @@ def run_multihost_gc(
             'approved_path_deps': approved_path_deps or {},
             'approved_image_ids': approved_image_ids,
             'approved_image_deps': approved_image_deps or {},
+            'approved_image_refs': approved_image_refs or {},
             'approved_docker_build_cache': approved_docker_build_cache,
             'require_docker': True,
             'docker_bin': docker_bin,
@@ -4333,6 +4377,7 @@ def run_multihost_gc(
             approved_path_deps: dict[str, list[str]],
             approved_image_ids: list[str],
             approved_image_deps: dict[str, list[str]],
+            approved_image_refs: dict[str, dict[str, list[str]]],
             approved_docker_build_cache: bool,
             expected_cr: str | None,
             lease_info: dict,
@@ -4362,6 +4407,7 @@ def run_multihost_gc(
                 approved_path_deps=approved_path_deps,
                 approved_image_ids=approved_image_ids,
                 approved_image_deps=approved_image_deps,
+                approved_image_refs=approved_image_refs,
                 approved_docker_build_cache=approved_docker_build_cache,
                 expected_cache_root=expected_cr,
             )
@@ -4433,6 +4479,7 @@ def run_multihost_gc(
                     approved_path_deps = rev.get('approved_path_deps') or {}
                     approved_image_ids = rev.get('approved_image_ids') or []
                     approved_image_deps = rev.get('approved_image_deps') or {}
+                    approved_image_refs = rev.get('approved_image_refs') or {}
                     approved_docker_build_cache = bool(rev.get('approved_docker_build_cache', False))
                     expected_cr = rev['cache_root']
                     if (
@@ -4494,6 +4541,22 @@ def run_multihost_gc(
                         if c.get('kind') == 'docker_image' and c.get('id')
                         and (c.get('meta') or {}).get('depends_on_container_ids')
                     }
+                    approved_image_refs = {
+                        host_agent._normalize_image_id(c['id']): {
+                            'repo_tags': [
+                                str(t) for t in ((c.get('meta') or {}).get('repo_tags') or ())
+                                if isinstance(t, str) and t and t != '<none>:<none>'
+                            ],
+                            'repo_digests': [
+                                str(d) for d in ((c.get('meta') or {}).get('repo_digests') or ())
+                                if isinstance(d, str) and d
+                            ],
+                        }
+                        for c in plan_cands
+                        if c.get('kind') == 'docker_image' and c.get('id')
+                        and isinstance(c.get('meta'), dict)
+                        and ('repo_tags' in c['meta'] or 'repo_digests' in c['meta'])
+                    }
                     approved_paths = [
                         c['target'] for c in plan_cands
                         if c.get('kind') not in ('wip_container', 'docker_image', 'docker_build_cache') and c.get('target')
@@ -4528,6 +4591,7 @@ def run_multihost_gc(
                         approved_path_deps=approved_path_deps,
                         approved_image_ids=approved_image_ids,
                         approved_image_deps=approved_image_deps,
+                        approved_image_refs=approved_image_refs,
                         approved_docker_build_cache=approved_docker_build_cache,
                         expected_cr=expected_cr,
                         lease_info={'skipped_allow_busy': True},
@@ -4647,6 +4711,7 @@ def run_multihost_gc(
                         approved_path_deps=approved_path_deps,
                         approved_image_ids=approved_image_ids,
                         approved_image_deps=approved_image_deps,
+                        approved_image_refs=approved_image_refs,
                         approved_docker_build_cache=approved_docker_build_cache,
                         expected_cr=expected_cr,
                         lease_info={

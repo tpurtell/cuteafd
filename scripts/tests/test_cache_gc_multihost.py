@@ -13287,3 +13287,314 @@ def test_docker_image_and_build_cache_blocked_by_incomplete_active_job_scan(clus
         assert any('wip_liveness_incomplete:#9802' in r for r in kept_rk['docker_build_cache'])
     st_after_rem = json.loads(dk_state.read_text(encoding='utf-8'))
     assert st_after_rem['image_rm_argvs'] == [] and st_after_rem['builder_prune_argvs'] == []
+
+
+def test_overflowing_finite_age_rejected_and_docker_until_bounded(cluster):
+    """Review #3375 Finding #1: Reject huge finite age inputs (e.g. 1e308, 1e305) whose scaled
+    seconds or cutoff overflow float64 across CLI, coordinator, `collect()`, `plan()`,
+    `builder_prune()`, `--class all` (zero Phase-1 mutations), and `_plan_host_docker_gc()`,
+    while cleanly bounding large non-overflowing Docker `until=<H>h` durations before `int()`."""
+    root = cluster['raptor_cache']
+    cache_gc_cli = Path(__file__).resolve().parents[1] / 'dev' / 'cache-gc'
+
+    # 1. CLI rejects overflowing finite inputs for every age/max-age flag.
+    for extra_args in (
+        ['--plan', '--hosts', 'local', '--older-than-hours', '1e308'],
+        ['--plan', '--hosts', 'local', '--older-than-hours', '1e305'],
+        ['--plan', '--hosts', 'local', '--older-than-days', '1e308'],
+        ['--plan', '--hosts', 'local', '--older-than-days', '1e305'],
+        ['--plan', '--hosts', 'local', '--days', '1e308'],
+        ['--plan', '--hosts', 'local', '--days', '1e305'],
+        ['--plan', '--hosts', 'local', '--plan-max-age-minutes', '1e308'],
+        ['--plan', '--hosts', 'local', '--plan-max-age-minutes', '1e307'],
+        ['--dry-run', '--days', '1e308', '--root', str(root)],
+        ['--dry-run', '--days', '1e305', '--root', str(root)],
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(cache_gc_cli), *extra_args],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 2, (extra_args, proc.returncode, proc.stderr)
+        assert 'finite and positive' in proc.stderr, (extra_args, proc.stderr)
+
+    # 2. Coordinator `run_multihost_gc` and `load_and_validate_plan_in` reject overflowing ages.
+    for bad_hours in (1e308, 1e305):
+        with pytest.raises(mh.ConfigError, match='overflows seconds'):
+            mh.run_multihost_gc(
+                cache_root=root, config_path=cluster['config'], hosts_spec='local',
+                older_than_hours=bad_hours, apply=False, now_utc=FIXED_NOW,
+            )
+    for bad_max_mins in (1e308, 1e307):
+        with pytest.raises(mh.ConfigError, match='overflows seconds'):
+            mh.run_multihost_gc(
+                cache_root=root, config_path=cluster['config'], hosts_spec='local',
+                plan_max_age_minutes=bad_max_mins, apply=False, now_utc=FIXED_NOW,
+            )
+        with pytest.raises(mh.ConfigError, match='overflows seconds'):
+            mh.load_and_validate_plan_in(
+                cluster['tmp'] / 'nonexistent_plan.json',
+                target_hosts=[], cache_root=root, now_dt=FIXED_NOW,
+                max_age_minutes=bad_max_mins,
+            )
+
+    # 3. Host agent `run_host_agent` rejects 1e308 / 1e305 BEFORE Phase 1 of `--class all`
+    #    (zero container removals, zero WIP path removals).
+    wip_dir = root / 'builds/wip-overflow-guard'
+    _make_file(wip_dir / 'slots/s1/META.json', age=OLD_TS)
+    _backdate_tree(wip_dir, age=OLD_TS)
+    cid = 'f2' * 32
+    ctr = _container_obj(
+        cid, 'cuteafd-coordinator-wip-overflow-guard', running=False,
+        wip_mount=wip_dir, wip_instance='overflow-guard',
+    )
+    dk_state = cluster['tmp'] / 'dk_overflow.json'
+    fake_dk = _make_fake_docker(cluster['tmp'] / 'dk_overflow_bin', dk_state, [ctr])
+
+    for bad_hours in (1e308, 1e305, '1e308', '1e305'):
+        res = agent.run_host_agent({
+            'host': 'raptor', 'role': 'coordinator', 'mode': 'apply', 'actor': 'agy',
+            'cleanup_class': 'all', 'no_kache': True,
+            'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'older_than_hours': bad_hours,
+            'no_placement_prune': True, 'cache_root': str(root), 'docker_bin': str(fake_dk),
+        })
+        assert res['status'] == 'error' and res['exit_code'] == 2, (bad_hours, res)
+        assert 'older_than_hours' in res['error'] and 'overflows' in res['error']
+
+    res_trash = agent.run_host_agent({
+        'host': 'raptor', 'role': 'coordinator', 'mode': 'apply', 'actor': 'agy',
+        'cleanup_class': 'all', 'no_kache': True,
+        'now_utc': FIXED_NOW.strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'older_than_hours': 24.0, 'gc_trash_max_age_secs': '1e309',
+        'no_placement_prune': True, 'cache_root': str(root), 'docker_bin': str(fake_dk),
+    })
+    assert res_trash['status'] == 'error' and res_trash['exit_code'] == 2
+    assert 'gc_trash_max_age_secs' in res_trash['error']
+    assert json.loads(dk_state.read_text(encoding='utf-8'))['removed'] == []
+    assert wip_dir.exists()
+
+    # 4. Single-host `collect()`, `plan()`, `builder_prune()`, and `_plan_host_docker_gc()` reject
+    #    1e308 and 1e305, while large non-overflowing ages bound Docker `until=<H>h` cleanly.
+    for bad_days in (1e308, 1e305):
+        args_ns = type('Args', (), {'days': bad_days, 'dry_run': False, 'no_docker_prune': True})()
+        assert agent.collect(root, args_ns, now_utc=FIXED_NOW, docker_bin=str(fake_dk)) == 2
+        with pytest.raises(ValueError, match='overflows seconds'):
+            agent.plan(root, bad_days, FIXED_NOW.timestamp(), agent.Environment([], set(), set(), []))
+        with pytest.raises(ValueError, match='overflows seconds'):
+            agent.builder_prune(bad_days, True, docker_bin=str(fake_dk))
+        with pytest.raises(ValueError, match='overflows seconds'):
+            agent._plan_host_docker_gc(
+                now=FIXED_NOW.timestamp(), older_hours=bad_days,
+                containers=[], surviving_containers=[], reclaimable_container_infos=[],
+                images=[], unique_size_by_id={}, build_cache_df=None,
+                active_refs=[], pins=[], build_cache_block_reasons=[], unknown_partial_procs=[],
+            )
+    assert wip_dir.exists()
+
+    bp_dry = agent.builder_prune(1e10, True, docker_bin=str(fake_dk))
+    assert f'until={agent.DOCKER_GC_MAX_UNTIL_HOURS}h' in bp_dry, bp_dry
+
+    dk_recl_huge, dk_kept_huge, _ = agent._plan_host_docker_gc(
+        now=FIXED_NOW.timestamp(), older_hours=1e300,
+        containers=[], surviving_containers=[], reclaimable_container_infos=[],
+        images=[], unique_size_by_id={}, build_cache_df=None,
+        active_refs=[], pins=[], build_cache_block_reasons=[], unknown_partial_procs=[],
+        active_build_pids=[],
+    )
+    assert dk_recl_huge == []
+    bc_entries = [k for k in dk_kept_huge if k.get('kind') == 'docker_build_cache']
+    assert len(bc_entries) == 1
+    assert bc_entries[0]['meta']['until_hours'] == agent.DOCKER_GC_MAX_UNTIL_HOURS
+
+
+def test_unknown_scan_failure_reason_fails_closed_cluster_wide(cluster):
+    """Review #3375 Finding #2: Any empty or unrecognized scanner failure reason MUST default
+    to uninspected (True) and keep coordinator scope cluster-wide (`scope_hosts is None`)."""
+    inventory = mh.load_cluster_inventory(cluster['config'])
+
+    assert mh._scan_failure_leaves_exec_uninspected(
+        [{'script': '/tmp/run.sh', 'reason': 'future_scanner_error'}]
+    ) is True
+    assert mh._scan_failure_leaves_exec_uninspected(
+        [{'script': '/tmp/run.sh', 'reason': ''}]
+    ) is True
+    assert mh._scan_failure_leaves_exec_uninspected([]) is False
+    assert mh._scan_failure_leaves_exec_uninspected(None) is False
+
+    # Even with an explicit single-host resource lock (`gpu1` -> raptor) and zero remote cues,
+    # an unrecognized failure reason stays cluster-wide fail-closed (`scope_hosts is None`).
+    scope_unknown = mh._infer_coordinator_job_scope_hosts(
+        inventory,
+        jlocks=['gpu1'],
+        command='bash /tmp/run.sh',
+        workdir='/tmp',
+        failures=[{'script': '/tmp/run.sh', 'reason': 'future_scanner_error'}],
+    )
+    assert scope_unknown is None
+
+    # Sanity: when no failures occurred, the same explicit single-host lock still scopes cleanly.
+    scope_clean = mh._infer_coordinator_job_scope_hosts(
+        inventory,
+        jlocks=['gpu1'],
+        command='bash /tmp/run.sh',
+        workdir='/tmp',
+        failures=[],
+    )
+    assert scope_clean == ['raptor']
+
+
+def test_docker_image_concurrent_managed_tag_attach_or_build_start_skips_cleanly(cluster, monkeypatch):
+    """Review #3375 Finding #3:
+    - If ANY new tag (even a managed stale CuteAFD tag) is attached to a planned image (dangling
+      or tagged) between `--plan` and `--apply`, or right before `docker image rm`, the live
+      re-inspect rejects the reference change against the approved plan's `meta` and skips cleanly
+      without calling `docker image rm`.
+    - If a live `docker build`/`docker buildx` process starts between `--plan` and `--apply` (or
+      mid-apply right before `docker image rm`), planned images are skipped cleanly with zero
+      `docker image rm` calls."""
+    root = cluster['raptor_cache']
+    old_72h = (FIXED_NOW - dt.timedelta(hours=72)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+    # Subcase A: Concurrent managed tag attachment between --plan and --apply (and mid-run).
+    img_dangling_tagged = {
+        'Id': 'sha256:' + '61' * 32, 'RepoTags': [], 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 60_000_000,
+    }
+    img_tagged_extra = {
+        'Id': 'sha256:' + '62' * 32, 'RepoTags': ['cuteafd-ergo-tagrace:v1'], 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 70_000_000,
+    }
+    img_mid_retag = {
+        'Id': 'sha256:' + '63' * 32, 'RepoTags': ['cuteafd-ergo-midrace:v1'], 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 80_000_000,
+    }
+    img_clean = {
+        'Id': 'sha256:' + '64' * 32, 'RepoTags': ['cuteafd-ergo-unchanged:v1'], 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 90_000_000,
+    }
+
+    dk_state_a = cluster['tmp'] / 'dk_tag_attach.json'
+    fake_dk_a = _make_fake_docker(
+        cluster['tmp'] / 'dk_tag_attach_bin', dk_state_a, [],
+        images=[img_dangling_tagged, img_tagged_extra, img_mid_retag, img_clean],
+        on_image_inspect_retag={
+            img_mid_retag['Id']: ['cuteafd-ergo-midrace:v1', 'cuteafd-ergo-midrace:v2'],
+        },
+    )
+    monkeypatch.setattr(agent, '_active_docker_build_pids', lambda *a, **kw: [])
+
+    plan_a = cluster['tmp'] / 'plan_tag_attach.json'
+    ec_pa, rep_pa = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='local',
+        cleanup_class='docker', older_than_hours=48.0, allow_busy=True,
+        apply=False, plan_out=plan_a, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk_a),
+        local_runner=agent.run_host_agent,
+    )
+    assert ec_pa == 0, rep_pa
+    planned_ids_a = {c['id'] for c in rep_pa['hosts'][0]['candidates'] if c['kind'] == 'docker_image'}
+    assert planned_ids_a == {
+        img_dangling_tagged['Id'], img_tagged_extra['Id'], img_mid_retag['Id'], img_clean['Id'],
+    }
+
+    # Mutate fake daemon state BETWEEN --plan and --apply: attach managed tags to dangling & tagged images.
+    st_mut = json.loads(dk_state_a.read_text(encoding='utf-8'))
+    for rec in st_mut['images']:
+        if rec['Id'] == img_dangling_tagged['Id']:
+            rec['RepoTags'] = ['cuteafd-ergo-newborn:v1']
+        elif rec['Id'] == img_tagged_extra['Id']:
+            rec['RepoTags'] = ['cuteafd-ergo-tagrace:v1', 'cuteafd-ergo-tagrace:v2']
+    dk_state_a.write_text(json.dumps(st_mut, indent=2), encoding='utf-8')
+
+    ec_aa, rep_aa = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='local',
+        cleanup_class='docker', older_than_hours=48.0, allow_busy=True,
+        apply=True, actor='agy', plan_in=plan_a, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk_a),
+        local_runner=agent.run_host_agent,
+    )
+    assert ec_aa == 0, rep_aa
+    st_after_a = json.loads(dk_state_a.read_text(encoding='utf-8'))
+    assert st_after_a['removed_images'] == [img_clean['Id']]
+    assert st_after_a['image_rm_argvs'] == [['--no-prune', img_clean['Id']]]
+    kept_a = {k.get('id'): k['reasons'] for k in rep_aa['hosts'][0]['kept'] if k.get('kind') == 'docker_image'}
+    assert any(
+        r.startswith('rechecked:image_tags_changed_since_plan:cuteafd-ergo-newborn:v1')
+        for r in kept_a[img_dangling_tagged['Id']]
+    ), kept_a[img_dangling_tagged['Id']]
+    assert any(
+        r.startswith('rechecked:image_tags_changed_since_plan:cuteafd-ergo-tagrace:v2')
+        for r in kept_a[img_tagged_extra['Id']]
+    ), kept_a[img_tagged_extra['Id']]
+    assert any(
+        r.startswith('rechecked:image_tags_changed_since_plan:cuteafd-ergo-midrace:v2')
+        for r in kept_a[img_mid_retag['Id']]
+    ), kept_a[img_mid_retag['Id']]
+
+    # Subcase B: A live `docker build` starts between --plan and --apply (and mid-apply right before rm).
+    img_b_dangling = {
+        'Id': 'sha256:' + '71' * 32, 'RepoTags': [], 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 55_000_000,
+    }
+    img_b_tagged = {
+        'Id': 'sha256:' + '72' * 32, 'RepoTags': ['cuteafd-ergo-buildrace:v1'], 'RepoDigests': [],
+        'Created': old_72h, 'Parent': '', 'Size': 65_000_000,
+    }
+    dk_state_b = cluster['tmp'] / 'dk_build_start.json'
+    fake_dk_b = _make_fake_docker(
+        cluster['tmp'] / 'dk_build_start_bin', dk_state_b, [],
+        images=[img_b_dangling, img_b_tagged],
+    )
+    plan_b = cluster['tmp'] / 'plan_build_start.json'
+    ec_pb, rep_pb = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='local',
+        cleanup_class='docker', older_than_hours=48.0, allow_busy=True,
+        apply=False, plan_out=plan_b, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk_b),
+        local_runner=agent.run_host_agent,
+    )
+    assert ec_pb == 0, rep_pb
+    assert {c['id'] for c in rep_pb['hosts'][0]['candidates'] if c['kind'] == 'docker_image'} == {
+        img_b_dangling['Id'], img_b_tagged['Id'],
+    }
+
+    # B1: `docker build` is already running when --apply begins -> BOTH dangling & tagged skipped!
+    monkeypatch.setattr(agent, '_active_docker_build_pids', lambda *a, **kw: ['51515:docker'])
+    ec_ab1, rep_ab1 = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='local',
+        cleanup_class='docker', older_than_hours=48.0, allow_busy=True,
+        apply=True, actor='agy', plan_in=plan_b, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk_b),
+        local_runner=agent.run_host_agent,
+    )
+    assert ec_ab1 == 0, rep_ab1
+    st_b1 = json.loads(dk_state_b.read_text(encoding='utf-8'))
+    assert st_b1['removed_images'] == [] and st_b1['image_rm_argvs'] == []
+    kept_b1 = {k.get('id'): k['reasons'] for k in rep_ab1['hosts'][0]['kept'] if k.get('kind') == 'docker_image'}
+    assert any('active_docker_build_process:51515:docker' in r for r in kept_b1[img_b_dangling['Id']])
+    assert any('rechecked:active_docker_build_process:51515:docker' in r for r in kept_b1[img_b_tagged['Id']])
+
+    # B2: `docker buildx` starts MID-APPLY (after apply-phase _plan_host_docker_gc, right before rm).
+    calls = {'n': 0}
+    def _build_starts_mid_apply(*_a, **_kw):
+        calls['n'] += 1
+        return [] if calls['n'] == 1 else ['61616:docker-buildx']
+    monkeypatch.setattr(agent, '_active_docker_build_pids', _build_starts_mid_apply)
+    ec_ab2, rep_ab2 = mh.run_multihost_gc(
+        cache_root=root, config_path=cluster['config'], hosts_spec='local',
+        cleanup_class='docker', older_than_hours=48.0, allow_busy=True,
+        apply=True, actor='agy', plan_in=plan_b, now_utc=FIXED_NOW,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [],
+        systemd_refs_loader=lambda: [], docker_bin=str(fake_dk_b),
+        local_runner=agent.run_host_agent,
+    )
+    assert ec_ab2 == 0, rep_ab2
+    st_b2 = json.loads(dk_state_b.read_text(encoding='utf-8'))
+    assert st_b2['removed_images'] == [] and st_b2['image_rm_argvs'] == []
+    kept_b2 = {k.get('id'): k['reasons'] for k in rep_ab2['hosts'][0]['kept'] if k.get('kind') == 'docker_image'}
+    assert any('rechecked:active_docker_build_process:61616:docker-buildx' in r for r in kept_b2[img_b_dangling['Id']])
+    assert any('rechecked:active_docker_build_process:61616:docker-buildx' in r for r in kept_b2[img_b_tagged['Id']])
