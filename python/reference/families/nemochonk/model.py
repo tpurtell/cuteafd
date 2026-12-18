@@ -60,6 +60,7 @@ from .ops import (
     quantize_fp8_kv_rows,
     rms_norm,
     rms_norm_gated,
+    sigmoid_bias_keys,
     sigmoid_bias_routing,
     sparse_mqa_attention,
     stable_topk_indices,
@@ -774,6 +775,84 @@ class LatentShortcutMoE(nn.Module):
             return w1, w2
         return self.experts_w1_weight[expert_id].float(), self.experts_w2_weight[expert_id].float()
 
+    def route(
+        self, routed_input_normed: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`(router_logits FP32, ranking_key, topk_weights, topk_ids)` of the routed input.
+
+        The router computes in FP32 (`moe.py:307-313`: GateLinear force_fp32_compute=True). The
+        ranking key is what `sigmoid_bias_routing` selects the top-k by (`sigmoid_bias_keys`).
+        """
+        router_logits = _linear(routed_input_normed.float(), self.gate.weight.float())
+        _, ranking_key = sigmoid_bias_keys(router_logits, self.router_biases, self.moe.router_bias_space)
+        topk_weights, topk_ids = sigmoid_bias_routing(
+            router_logits,
+            self.router_biases,
+            self.moe.num_experts_per_tok,
+            self.moe.routed_scale,
+            self.moe.router_bias_space,
+        )
+        return router_logits, ranking_key, topk_weights, topk_ids
+
+    def latent_input(
+        self,
+        routed_input_normed: torch.Tensor,
+        *,
+        routed_act_quant: RoutedActQuant = "mxfp8",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(latent_in, latent_in_eff)`: the latent down-projection (768 on Nano, 1536 on Flash) and
+        the FP32 expert input (block-32 MXFP8 in `"mxfp8"` mode)."""
+        routed_mode = validate_routed_act_quant(routed_act_quant)
+        latent_in = self.routed_expert_down_proj(routed_input_normed)  # [T, latent]
+        latent_in_eff = (
+            dequantize_mxfp8_activations(latent_in) if routed_mode == "mxfp8" else latent_in.float()
+        )
+        return latent_in, latent_in_eff
+
+    def expert_activation(
+        self,
+        x_eff: torch.Tensor,
+        w1: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+        routed_act_quant: RoutedActQuant = "mxfp8",
+    ) -> torch.Tensor:
+        """One expert's FC2 input from its FP32 rows `x_eff` and FP32 `w1`; `dtype` is the latent dtype."""
+        routed_mode = validate_routed_act_quant(routed_act_quant)
+        h = _linear(x_eff, w1).to(dtype)
+        # Matches `humming/activation.py:101-105` & `moe.py:197-199`: round tanh-clamped
+        # output to BF16 before ReLU, then square in FP32 directly into MXFP8 activation quant.
+        h_act = clamped_relu2(
+            h,
+            self.clamp_scale,
+            round_before_relu=True,
+            out_dtype=torch.float32 if routed_mode == "mxfp8" else dtype,
+        )
+        return dequantize_mxfp8_activations(h_act) if routed_mode == "mxfp8" else h_act.float()
+
+    @staticmethod
+    def expert_output(h_eff: torch.Tensor, w2: torch.Tensor, *, dtype: torch.dtype) -> torch.Tensor:
+        """One expert's latent output in `dtype` from its FP32 FC2 input and FP32 `w2`."""
+        return _linear(h_eff, w2).to(dtype)
+
+    def expert_forward(
+        self,
+        x_eff: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+        routed_act_quant: RoutedActQuant = "mxfp8",
+    ) -> torch.Tensor:
+        """One expert's latent output `[M_e, latent]` in `dtype` (unweighted)."""
+        h_eff = self.expert_activation(x_eff, w1, dtype=dtype, routed_act_quant=routed_act_quant)
+        return self.expert_output(h_eff, w2, dtype=dtype)
+
+    def finish_routed(self, combined: torch.Tensor, *, dtype: torch.dtype) -> torch.Tensor:
+        """Post-combine latent RMSNorm of the FP32 routed sum in `dtype`, then up-project to model dim."""
+        routed_latent = rms_norm(combined.to(dtype), self.routed_expert_norm_weight, self.norm_eps)
+        return self.routed_expert_up_proj(routed_latent)
+
     def forward_routed(
         self,
         routed_input_normed: torch.Tensor,
@@ -788,47 +867,23 @@ class LatentShortcutMoE(nn.Module):
         """
         routed_mode = validate_routed_act_quant(routed_act_quant)
         t_len = routed_input_normed.shape[0]
-        # Router computes in FP32 (`moe.py:307-313`: GateLinear force_fp32_compute=True).
-        router_logits = _linear(routed_input_normed.float(), self.gate.weight.float())
-        topk_weights, topk_ids = sigmoid_bias_routing(
-            router_logits,
-            self.router_biases,
-            self.moe.num_experts_per_tok,
-            self.moe.routed_scale,
-            self.moe.router_bias_space,
-        )
-        # Down-project into latent space (768 on Nano, 1536 on Flash).
-        latent_in = self.routed_expert_down_proj(routed_input_normed)  # [T, latent]
-        latent_in_eff = (
-            dequantize_mxfp8_activations(latent_in) if routed_mode == "mxfp8" else latent_in.float()
-        )
+        _, _, topk_weights, topk_ids = self.route(routed_input_normed)
+        latent_in, latent_in_eff = self.latent_input(routed_input_normed, routed_act_quant=routed_mode)
 
-        # Sparse dispatch only over active experts in this batch.
+        # Sparse dispatch only over active experts in this batch, in ascending expert order.
         combined = torch.zeros((t_len, self.moe.expert_latent_dim), dtype=torch.float32, device=latent_in.device)
         active_experts = torch.unique(topk_ids).tolist()
         for eid in active_experts:
             if eid < 0:
                 continue
             tok_idx, slot_idx = torch.where(topk_ids == eid)
-            x_e_eff = latent_in_eff[tok_idx]  # [M_e, latent] FP32
             w1, w2 = self._expert_w1_w2(eid)
-            h = _linear(x_e_eff, w1).to(latent_in.dtype)
-            # Matches `humming/activation.py:101-105` & `moe.py:197-199`: round tanh-clamped
-            # output to BF16 before ReLU, then square in FP32 directly into MXFP8 activation quant.
-            h_act = clamped_relu2(
-                h,
-                self.clamp_scale,
-                round_before_relu=True,
-                out_dtype=torch.float32 if routed_mode == "mxfp8" else latent_in.dtype,
-            )
-            h_eff = dequantize_mxfp8_activations(h_act) if routed_mode == "mxfp8" else h_act.float()
-            y_e = _linear(h_eff, w2).to(latent_in.dtype).float()  # [M_e, latent]
+            y_e = self.expert_forward(
+                latent_in_eff[tok_idx], w1, w2, dtype=latent_in.dtype, routed_act_quant=routed_mode
+            ).float()  # [M_e, latent]
             w_tok = topk_weights[tok_idx, slot_idx].unsqueeze(-1)
             combined.index_add_(0, tok_idx, y_e * w_tok)
-
-        # Post-combine latent RMSNorm, then up-project back to model dim.
-        routed_latent = rms_norm(combined.to(latent_in.dtype), self.routed_expert_norm_weight, self.norm_eps)
-        return self.routed_expert_up_proj(routed_latent)
+        return self.finish_routed(combined, dtype=latent_in.dtype)
 
     def forward_shared(
         self,
@@ -938,35 +993,69 @@ class NemoChonkDecoderLayer(nn.Module):
         routed_first: bool = False,
         routed_act_quant: RoutedActQuant = "mxfp8",
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Run one decoder block.
+        """Run one decoder block: `forward_mixer`, the routed branch, then `forward_ffn`.
 
         `routed_first=True` explicitly executes `shortcut_moe` BEFORE the mixer using the
         pre-attention `residual_streams`, proving mathematical equivalence to sequential order.
         """
-        eps = self.config.norm_eps
         core_mode, use_quantize_act = _resolve_core_numerics(
             self.config, self.core_numerics, core_numerics, quantize_act
         )
         routed_mode = validate_routed_act_quant(routed_act_quant)
 
         # Both mixer and shortcut MoE read pre-attention residual_streams!
-        attn_in = self.attention_wide_residual.read_normed(residual_streams, self.attention_norm_weight, eps)
-        shortcut_in: torch.Tensor | None = None
-        if isinstance(self.mlp, LatentShortcutMoE):
-            assert self.mlp.shortcut_wide_residual is not None
-            assert self.mlp.shortcut_norm_weight is not None
-            shortcut_in = self.mlp.shortcut_wide_residual.read_normed(
-                residual_streams, self.mlp.shortcut_norm_weight, eps
-            )
+        shortcut_in = self.shortcut_input(residual_streams)
+        routed_out: torch.Tensor | None = None
+        if routed_first and shortcut_in is not None:
+            assert isinstance(self.mlp, LatentShortcutMoE)
+            routed_out = self.mlp.forward_routed(shortcut_in, routed_act_quant=routed_mode)
 
-        precomputed_routed: torch.Tensor | None = None
-        if routed_first and isinstance(self.mlp, LatentShortcutMoE):
-            assert shortcut_in is not None
-            precomputed_routed = self.mlp.forward_routed(
-                shortcut_in, routed_act_quant=routed_mode
-            )
+        residual_streams, next_topk = self.forward_mixer(
+            residual_streams,
+            cache=cache,
+            shared_topk_indices=shared_topk_indices,
+            gdp_mode=gdp_mode,
+            gdp_chunk_size=gdp_chunk_size,
+            core_numerics=core_mode,
+            quantize_act=use_quantize_act,
+        )
+        ffn_in = self.ffn_input(residual_streams)
+        if shortcut_in is not None and routed_out is None:
+            assert isinstance(self.mlp, LatentShortcutMoE)
+            routed_out = self.mlp.forward_routed(shortcut_in, routed_act_quant=routed_mode)
+        residual_streams = self.forward_ffn(
+            residual_streams, ffn_in, routed_out, core_numerics=core_mode, quantize_act=use_quantize_act
+        )
+        return residual_streams, next_topk
 
-        # Mixer (GDP or DSA Sparse / Dense MQA)
+    def shortcut_input(self, residual_streams: torch.Tensor) -> torch.Tensor | None:
+        """The shortcut latent MoE's routed input, read from the pre-attention streams; None without one."""
+        if not isinstance(self.mlp, LatentShortcutMoE):
+            return None
+        assert self.mlp.shortcut_wide_residual is not None
+        assert self.mlp.shortcut_norm_weight is not None
+        return self.mlp.shortcut_wide_residual.read_normed(
+            residual_streams, self.mlp.shortcut_norm_weight, self.config.norm_eps
+        )
+
+    def forward_mixer(
+        self,
+        residual_streams: torch.Tensor,
+        *,
+        cache: NemoChonkKVCache | None = None,
+        shared_topk_indices: torch.Tensor | None = None,
+        gdp_mode: Literal["recurrent", "chunked"] = "recurrent",
+        gdp_chunk_size: int = 64,
+        core_numerics: CoreNumerics | None = None,
+        quantize_act: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The mixer (GDP or DSA Sparse / Dense MQA) and its wide-residual write: `(streams, next_topk)`."""
+        core_mode, use_quantize_act = _resolve_core_numerics(
+            self.config, self.core_numerics, core_numerics, quantize_act
+        )
+        attn_in = self.attention_wide_residual.read_normed(
+            residual_streams, self.attention_norm_weight, self.config.norm_eps
+        )
         next_topk = shared_topk_indices
         if isinstance(self.mixer, GDPAttention):
             prev_gdp = None if cache is None else cache.gdp_states.get(self.spec.block_idx)
@@ -988,35 +1077,40 @@ class NemoChonkDecoderLayer(nn.Module):
                 cache.mqa_states[self.spec.block_idx] = new_mqa
             if topk_out is not None:
                 next_topk = topk_out
+        return self.attention_wide_residual.write(residual_streams, mixer_out), next_topk
 
-        residual_streams = self.attention_wide_residual.write(residual_streams, mixer_out)
+    def ffn_input(self, residual_streams: torch.Tensor) -> torch.Tensor | None:
+        """The FFN input read from the post-mixer streams; None for a block without an FFN."""
+        if self.mlp is None:
+            return None
+        assert self.ffn_wide_residual is not None and self.ffn_norm_weight is not None
+        return self.ffn_wide_residual.read_normed(residual_streams, self.ffn_norm_weight, self.config.norm_eps)
 
-        # Optional FFN (Dense or Shortcut Latent MoE)
-        if self.mlp is not None:
-            assert self.ffn_wide_residual is not None and self.ffn_norm_weight is not None
-            ffn_in = self.ffn_wide_residual.read_normed(residual_streams, self.ffn_norm_weight, eps)
-            if isinstance(self.mlp, LatentShortcutMoE):
-                assert shortcut_in is not None
-                if precomputed_routed is not None:
-                    routed_out = precomputed_routed
-                    shared_out = self.mlp.forward_shared(
-                        ffn_in, core_numerics=core_mode, quantize_act=use_quantize_act
-                    )
-                else:
-                    routed_out, shared_out = self.mlp(
-                        ffn_in,
-                        shortcut_in,
-                        core_numerics=core_mode,
-                        quantize_act=use_quantize_act,
-                        routed_act_quant=routed_mode,
-                    )
-                # Match `wide_residual.py:165-173`: accumulate routed + shared in FP32 before write.
-                ffn_out = routed_out.float() + shared_out.float()
-            else:
-                ffn_out = self.mlp(ffn_in, core_numerics=core_mode, quantize_act=use_quantize_act)
-            residual_streams = self.ffn_wide_residual.write(residual_streams, ffn_out)
-
-        return residual_streams, next_topk
+    def forward_ffn(
+        self,
+        residual_streams: torch.Tensor,
+        ffn_in: torch.Tensor | None,
+        routed_out: torch.Tensor | None = None,
+        *,
+        core_numerics: CoreNumerics | None = None,
+        quantize_act: bool | None = None,
+    ) -> torch.Tensor:
+        """The optional FFN (Dense, or Shortcut Latent MoE with its routed output given) and its write."""
+        if self.mlp is None:
+            return residual_streams
+        assert self.ffn_wide_residual is not None and ffn_in is not None
+        core_mode, use_quantize_act = _resolve_core_numerics(
+            self.config, self.core_numerics, core_numerics, quantize_act
+        )
+        if isinstance(self.mlp, LatentShortcutMoE):
+            if routed_out is None:
+                raise ValueError("a latent MoE block's forward_ffn needs its routed output")
+            shared_out = self.mlp.forward_shared(ffn_in, core_numerics=core_mode, quantize_act=use_quantize_act)
+            # Match `wide_residual.py:165-173`: accumulate routed + shared in FP32 before write.
+            ffn_out = routed_out.float() + shared_out.float()
+        else:
+            ffn_out = self.mlp(ffn_in, core_numerics=core_mode, quantize_act=use_quantize_act)
+        return self.ffn_wide_residual.write(residual_streams, ffn_out)
 
 
 class NemoChonkModel(nn.Module):
@@ -1267,11 +1361,41 @@ class NemoChonkMTPDecoderLayer(nn.Module):
         routed_act_quant: RoutedActQuant = "mxfp8",
         fp8_kv_cache: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, SparseMQAState]:
-        eps = self.config.norm_eps
+        """One MTP block: `forward_mixer`, the routed branch, then `forward_ffn`: `(ffn_out, residual, state)`."""
         core_mode, use_quantize_act = _resolve_core_numerics(
             self.config, self.core_numerics, core_numerics, quantize_act
         )
         routed_mode = validate_routed_act_quant(routed_act_quant)
+        residual, routed_in, new_state = self.forward_mixer(
+            hidden_states,
+            residual,
+            state=state,
+            core_numerics=core_mode,
+            quantize_act=use_quantize_act,
+            fp8_kv_cache=fp8_kv_cache,
+        )
+        routed_out = None
+        if routed_in is not None:
+            assert isinstance(self.mlp, LatentShortcutMoE)
+            routed_out = self.mlp.forward_routed(routed_in, routed_act_quant=routed_mode)
+        ffn_out = self.forward_ffn(residual, routed_out, core_numerics=core_mode, quantize_act=use_quantize_act)
+        return ffn_out, residual, new_state
+
+    def forward_mixer(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        *,
+        state: SparseMQAState | None = None,
+        core_numerics: CoreNumerics | None = None,
+        quantize_act: bool | None = None,
+        fp8_kv_cache: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, SparseMQAState]:
+        """Attention and its residual add: `(residual, routed MoE input or None, state)`."""
+        eps = self.config.norm_eps
+        core_mode, use_quantize_act = _resolve_core_numerics(
+            self.config, self.core_numerics, core_numerics, quantize_act
+        )
         if residual is None:
             residual = hidden_states
             normed_attn = rms_norm(hidden_states, self.attention_norm_weight, eps)
@@ -1287,27 +1411,40 @@ class NemoChonkMTPDecoderLayer(nn.Module):
             quantize_act=use_quantize_act,
             fp8_kv_cache=fp8_kv_cache,
         )
-
         residual = (attn_out.float() + residual.float()).to(hidden_states.dtype)
-        normed_ffn = rms_norm(residual, self.ffn_norm_weight, eps)
 
+        routed_in: torch.Tensor | None = None
         if isinstance(self.mlp, LatentShortcutMoE):
             if self.has_shortcut:
                 assert shortcut_in is not None and self.mlp.shortcut_norm_weight is not None
                 routed_in = rms_norm(shortcut_in, self.mlp.shortcut_norm_weight, eps)
             else:
-                routed_in = normed_ffn
-            routed_out, shared_out = self.mlp(
-                normed_ffn,
-                routed_in,
-                core_numerics=core_mode,
-                quantize_act=use_quantize_act,
-                routed_act_quant=routed_mode,
-            )
-            ffn_out = (routed_out.float() + shared_out.float()).to(hidden_states.dtype)
-        else:
-            ffn_out = self.mlp(normed_ffn, core_numerics=core_mode, quantize_act=use_quantize_act)
-        return ffn_out, residual, new_state
+                routed_in = self.ffn_input(residual)
+        return residual, routed_in, new_state
+
+    def ffn_input(self, residual: torch.Tensor) -> torch.Tensor:
+        """The FFN input of the post-attention residual."""
+        return rms_norm(residual, self.ffn_norm_weight, self.config.norm_eps)
+
+    def forward_ffn(
+        self,
+        residual: torch.Tensor,
+        routed_out: torch.Tensor | None = None,
+        *,
+        core_numerics: CoreNumerics | None = None,
+        quantize_act: bool | None = None,
+    ) -> torch.Tensor:
+        """The FFN output (shared + given routed output for a latent MoE) in the residual's dtype."""
+        core_mode, use_quantize_act = _resolve_core_numerics(
+            self.config, self.core_numerics, core_numerics, quantize_act
+        )
+        normed_ffn = self.ffn_input(residual)
+        if isinstance(self.mlp, LatentShortcutMoE):
+            if routed_out is None:
+                raise ValueError("a latent MoE MTP block's forward_ffn needs its routed output")
+            shared_out = self.mlp.forward_shared(normed_ffn, core_numerics=core_mode, quantize_act=use_quantize_act)
+            return (routed_out.float() + shared_out.float()).to(residual.dtype)
+        return self.mlp(normed_ffn, core_numerics=core_mode, quantize_act=use_quantize_act)
 
 
 class NemoChonkMTP(nn.Module):

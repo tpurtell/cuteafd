@@ -795,7 +795,9 @@ def dsa_indexer_scores(
             k_scale_all = k_scale_new
 
         eff_w = w_raw * q_scale * weights_scale  # [T_q, H]
-        dots = torch.einsum("qhd,kd->qhk", q_fp8.float(), k_fp8_all.float())
+        # One GEMM over (query, head) rows in the fixed row geometry of `shape_invariant`: the number of
+        # queries in a prefill block does not change the GEMM a row runs in.
+        dots = _linear(q_fp8.float().reshape(t_q * n_heads, head_dim), k_fp8_all.float()).reshape(t_q, n_heads, -1)
         scores = torch.einsum("qh,qhk->qk", eff_w, torch.relu(dots)) * k_scale_all[None, :]
         out_k_fp8, out_k_scale, out_k_bf16 = k_fp8_all, k_scale_all, None
     else:
@@ -804,7 +806,7 @@ def dsa_indexer_scores(
         else:
             k_all = k_new
         eff_w = w_raw * weights_scale
-        dots = torch.einsum("qhd,kd->qhk", q.float(), k_all.float())
+        dots = _linear(q.float().reshape(t_q * n_heads, head_dim), k_all.float()).reshape(t_q, n_heads, -1)
         scores = torch.einsum("qh,qhk->qk", eff_w, torch.relu(dots))
         out_k_fp8, out_k_scale, out_k_bf16 = None, None, k_all
 
@@ -984,6 +986,25 @@ def sparse_mqa_attention(
 # Sigmoid Load-Balancing Router
 # ---------------------------------------------------------------------------
 
+def sigmoid_bias_keys(
+    router_logits: torch.Tensor,
+    router_biases: torch.Tensor | None,
+    bias_space: Literal["score", "logit"],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(scores, keys)`: FP32 sigmoid scores and the ranking keys `sigmoid_bias_routing` selects by,
+    with the load-balancing bias in `"logit"` (Flash) or `"score"` (Nano) space."""
+    logits = router_logits.float()
+    scores = torch.sigmoid(logits)
+    if router_biases is None:
+        return scores, scores
+    bias = router_biases.float()
+    if bias_space == "logit":
+        return scores, logits + bias
+    if bias_space == "score":
+        return scores, scores + bias
+    raise ValueError(f"Unsupported bias_space={bias_space!r}")
+
+
 def sigmoid_bias_routing(
     router_logits: torch.Tensor,
     router_biases: torch.Tensor | None,
@@ -997,17 +1018,7 @@ def sigmoid_bias_routing(
     lower-expert-id tie-breaking.
     """
     logits = router_logits.float()
-    scores = torch.sigmoid(logits)
-    if router_biases is not None:
-        bias = router_biases.float()
-        if bias_space == "logit":
-            keys = logits + bias
-        elif bias_space == "score":
-            keys = scores + bias
-        else:
-            raise ValueError(f"Unsupported bias_space={bias_space!r}")
-    else:
-        keys = scores
+    scores, keys = sigmoid_bias_keys(logits, router_biases, bias_space)
 
     num_experts = logits.shape[-1]
     # Exact tie-break to lower expert ID matching `_sigmoid_bias_topk_kernel` (`moe.py:76-78`).
