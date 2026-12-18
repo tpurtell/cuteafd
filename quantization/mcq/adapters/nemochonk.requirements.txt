@@ -1,0 +1,10 @@
+# The NemoChonk tokenizer (tekken.json, no tokenizer.json or chat template): mistral-common at the release the
+# engine's tekken goldens were rendered with (scripts/qualify/nemochonk/tekken-goldens.py), and the packages it
+# needs that the dev image lacks. Install inside the dev container, into a directory on the run's PYTHONPATH:
+#   python3 -m pip install --no-deps --require-hashes --target <scratch>/pylib -r quantization/mcq/adapters/nemochonk.requirements.txt
+mistral-common==2.0.0rc1 --hash=sha256:84121c13c9458ab14a269df717583ebf7da3266c8409d0154efb6aaf2d89e634
+pydantic-extra-types==2.11.1 --hash=sha256:1722ea2bddae5628ace25f2aa685b69978ef533123e5638cfbddb999e0100ec1
+pycountry==26.2.16 --hash=sha256:115c4baf7cceaa30f59a4694d79483c9167dbce7a9de4d3d571c5f3ea77c305a
+tiktoken==0.14.0 \
+  --hash=sha256:7896eea257fe497a2b7134474d909156c6744ce8da35bce88011a960e008aa0d \
+  --hash=sha256:7db45b98e94adf4173a5cd7422b150999a7ee11ff847783a14f6e1b80cc38cb6

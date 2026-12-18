@@ -304,16 +304,19 @@ def component_input_ids_sha256(sequences) -> str:
 
 
 def max_context_from_config(source_snapshot: Path | str) -> int | None:
-    cfg_path = Path(source_snapshot) / "config.json"
-    if not cfg_path.is_file():
+    """The model's context length from its ``config.json``, or from a Mistral-native checkpoint's ``params.json``."""
+    for name in ("config.json", "params.json"):
+        cfg_path = Path(source_snapshot) / name
+        if not cfg_path.is_file():
+            continue
+        doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        for scope in (doc.get("text_config") or {}, doc):
+            if isinstance(scope, Mapping):
+                for key in ("max_position_embeddings", "model_max_length", "max_seq_len"):
+                    val = scope.get(key)
+                    if type(val) is int and val > 0:
+                        return val
         return None
-    doc = json.loads(cfg_path.read_text(encoding="utf-8"))
-    for scope in (doc.get("text_config") or {}, doc):
-        if isinstance(scope, Mapping):
-            for key in ("max_position_embeddings", "model_max_length", "max_seq_len"):
-                val = scope.get(key)
-                if type(val) is int and val > 0:
-                    return val
     return None
 
 
@@ -712,12 +715,45 @@ def _standard_tokenizer(source: Path, stage: Path, identity: Mapping[str, str], 
     return target, identity[key]
 
 
-def pack_exl3_standard(corpus_root: Path, source_snapshot: Path, stage: Path, tokenizer_sha256: str):
+def _pack_with_encoder(corpus_root: Path, encoder: Any, packed: Path) -> None:
+    """The panel's own exl3_standard packer (its ``pack``: sources, rows, BOS/EOS alternation, random rows) over
+    ``encoder``, a tokenizer with the ExLlamaV3 call shape, for a checkpoint without a fast ``tokenizer.json``;
+    written as the packer's ``main`` writes it."""
+    import torch
+    from safetensors.torch import save_file
+
+    spec = importlib.util.spec_from_file_location("panel_exl3_standard_packer", corpus_root / EXL3_STANDARD_PACKER)
+    packer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packer)
+    if packer.CONTRACT != EXL3_STANDARD_CONTRACT:
+        raise ValueError("the panel's exl3_standard packer implements another contract")
+    manifest = json.loads((corpus_root / "exl3_standard/manifest.json").read_text())
+    defaults = manifest["defaults"]
+    rows, meta, _ = packer.pack(corpus_root, encoder, defaults["cal_rows"], defaults["cal_cols"])
+    ids = torch.tensor(rows, dtype=torch.long)
+    save_file({"input_ids": ids}, str(packed))
+    for entry, row in zip(meta, rows, strict=True):
+        entry["token_ids_sha256"] = hashlib.sha256(json.dumps(row, separators=(",", ":")).encode()).hexdigest()
+    receipt = dict(contract=packer.CONTRACT, cal_rows=len(rows), cal_cols=ids.shape[1],
+                   tokenizer_sha256=encoder.tokenizer_sha256, tokenizer_file=encoder.file, bos=encoder.bos_token_id,
+                   eos=encoder.eos_token_id, actual_vocab_size=encoder.actual_vocab_size,
+                   segments_sha256=manifest["segments"]["sha256"],
+                   input_ids_sha256=hashlib.sha256(ids.numpy().tobytes()).hexdigest(), rows=meta)
+    packed.with_suffix(".json").write_text(json.dumps(receipt, indent=1) + "\n")
+
+
+def pack_exl3_standard(corpus_root: Path, source_snapshot: Path, stage: Path, tokenizer_sha256: str, encoder=None):
+    """The raw-text rows: the panel's packer with the ExLlamaV3 tokenizer of ``source_snapshot``'s
+    ``tokenizer.json``, or with ``encoder`` (``_pack_with_encoder``)."""
     import torch
     from safetensors.torch import load_file
 
     packed = stage / "exl3_standard.safetensors"
-    subprocess.run([sys.executable, str(corpus_root / EXL3_STANDARD_PACKER), str(corpus_root), str(source_snapshot), str(packed)], check=True)
+    if encoder is None:
+        subprocess.run([sys.executable, str(corpus_root / EXL3_STANDARD_PACKER), str(corpus_root),
+                        str(source_snapshot), str(packed)], check=True)
+    else:
+        _pack_with_encoder(corpus_root, encoder, packed)
     receipt = json.loads(packed.with_suffix(".json").read_text(encoding="utf-8"))
     values = load_file(str(packed))["input_ids"]
     digest = hashlib.sha256(values.numpy().tobytes()).hexdigest()
@@ -776,12 +812,15 @@ def prepare_panel_corpus(
     long_context_mode: LongContextMode = "windowed",
     heldout_length_witness: HeldoutLengthWitness | None = None,
     standard_tokenizer: str | None = None,
+    standard_encoder: Any = None,
 ) -> dict[str, Any]:
     """Prepare and attest a 2- or 3-component calibration corpus on disk.
 
     ``standard_tokenizer`` names a snapshot directory whose ``tokenizer.json`` packs the raw-text
     exl3_standard rows, for a checkpoint whose own tokenizer is not a fast ``tokenizer.json`` (its
-    hash must be one of ``assets``); by default the snapshot's top-level ``tokenizer.json``.
+    hash must be one of ``assets``); by default the snapshot's top-level ``tokenizer.json``. A checkpoint without
+    any ``tokenizer.json`` passes ``standard_encoder`` instead (``pack_exl3_standard``), whose ``file`` is one of
+    ``assets``.
 
     ``long_context_mode="windowed"`` (weight quants) stores 2,048-token windows;
     ``"full"`` (QMLA long-context evaluation) stores whole rendered records.
@@ -842,10 +881,17 @@ def prepare_panel_corpus(
                         token_stream_sha256=report["token_stream_sha256"],
                     )
             if split == "calibration" and "exl3_standard" in active:
-                std_source, std_hash = _standard_tokenizer(source, stage, identity, standard_tokenizer)
-                std_rows, std_meta = pack_exl3_standard(corpus, std_source, stage, std_hash)
-                if std_source != source:
-                    shutil.rmtree(std_source)
+                if standard_encoder is None:
+                    std_source, std_hash = _standard_tokenizer(source, stage, identity, standard_tokenizer)
+                    std_rows, std_meta = pack_exl3_standard(corpus, std_source, stage, std_hash)
+                    if std_source != source:
+                        shutil.rmtree(std_source)
+                else:
+                    if (standard_tokenizer is not None
+                            or identity.get(standard_encoder.file) != standard_encoder.tokenizer_sha256):
+                        raise ValueError("the raw-text encoder must read one pinned corpus asset, alone")
+                    std_rows, std_meta = pack_exl3_standard(corpus, source, stage, standard_encoder.tokenizer_sha256,
+                                                            encoder=standard_encoder)
                 _append_to_split(ids, offsets, report, std_rows, [r["input_ids"] for r in std_rows])
                 manifest["components"]["exl3_standard"] = std_meta
             if "long_context" in active and split in LONG_CONTEXT_SPLITS:

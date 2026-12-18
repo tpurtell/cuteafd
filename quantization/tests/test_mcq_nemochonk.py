@@ -1,0 +1,351 @@
+"""The NemoChonk adapter on a small Mistral-native snapshot with the real params.json shape (CPU).
+
+An MC recipe: K8/K6 core views, MXFP4 routed experts encoded from their dequantized value, the MTP block's experts as
+the drafter. The calibration path is held to the reference's one-call forward by the layer probe, one block of every
+kind; one complete run goes through the CLI to a verified package, and a kill mid-layer restarts byte-identical.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mcq import adapters, calibrate, cli, encode, naming, probe, profiles, rotation, source as sourcing, verify, writer
+from mcq.adapters import _template, load, nemochonk
+import mcq_glm5_flash_tiny as glm_tiny
+import mcq_nemochonk_tiny as tiny
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
+from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
+
+UNITS = ["embed", *[f"layer-{i:02d}" for i in range(tiny.BLOCKS)], "head", f"layer-{tiny.BLOCKS:02d}"]
+
+
+@pytest.fixture(scope="module")
+def snapshot(tmp_path_factory):
+    return tiny.write_snapshot(tiny.snapshot_path(tmp_path_factory.mktemp("nemochonk")))
+
+
+@pytest.fixture(scope="module")
+def adapter(snapshot):
+    return nemochonk.Adapter(sourcing.SnapshotSource(snapshot), tiny.prompts())
+
+
+def test_units_kinds_roles_and_modules_follow_params(adapter):
+    assert load("nemochonk") is nemochonk.Adapter
+    assert adapter.units() == UNITS and adapter.layers == tiny.BLOCKS
+    assert [adapter.kind(unit) for unit in UNITS] == [
+        None, "gdp, dense", "gdp, none", "dsa, moe", "gdp, moe", "gdp, dense", "head", "mtp"]
+    assert adapters.first_units(adapter) == ["layer-00", "layer-01", "layer-02", "layer-03", "head", "layer-05"]
+    # Blocks are numbered by the pattern; tensors keep the consolidated sublayer index (a dense FFN at the next one).
+    assert [m.name for m in adapter.modules("layer-00")] == [
+        "layers.0.attention.wq", "layers.0.attention.wk", "layers.0.attention.wv", "layers.0.attention.wo_gate",
+        "layers.0.attention.wo", "layers.1.ffn.ffn.w1", "layers.1.ffn.ffn.w2"]
+    assert [m.name for m in adapter.modules("layer-01")] == [
+        "layers.2.attention.wq", "layers.2.attention.wk", "layers.2.attention.wv", "layers.2.attention.wo_gate",
+        "layers.2.attention.wo"]
+    routed = adapter.modules("layer-02")
+    assert [m.name for m in routed[:7]] == [
+        "layers.3.attention.wq", "layers.3.attention.wk", "layers.3.attention.wv", "layers.3.attention.wo",
+        "layers.3.shared_experts.w1", "layers.3.shared_experts.w2", "layers.3.experts.0.w1"]
+    experts = routed[6:]
+    assert len(experts) == 2 * tiny.EXPERTS and all(m.expert and not m.drafter and m.bits == (4,) for m in experts)
+    assert [m.name.rsplit(".", 2)[1:] for m in experts[:3]] == [["0", "w1"], ["0", "w2"], ["1", "w1"]]
+    assert all((m.in_features, m.out_features) == (128, 128) for m in experts)
+    assert [m.name for m in adapter.modules("head")] == ["output"]
+    mtp = adapter.modules("layer-05")
+    assert [m.name for m in mtp[:6]] == [f"mtp_layers.0.{leaf}" for leaf in (
+        "attention.wq", "attention.wk", "attention.wv", "attention.wo", "shared_experts.w1", "shared_experts.w2")]
+    assert all(m.drafter for m in mtp[6:]) and len(mtp) == 6 + 2 * tiny.EXPERTS
+    role = adapter.role
+    assert role("layers.3.experts.7.w2.weight") == role("layers.3.experts.7.w2.weight_scale") == "expert"
+    assert role("mtp_layers.0.experts.7.w1.weight_scale") == "drafter"
+    assert role("layers.3.shared_experts.w1.weight") == role("output.weight") == "core"
+    for name in ("layers.3.routed_expert_down_proj.weight", "layers.3.routed_expert_up_proj.weight",
+                 "layers.3.attention.indexer.wq_b.weight", "layers.0.attention.w_decay.weight", "layers.3.gate.weight",
+                 "layers.3.router_biases", "mtp_linear.weight", "mtp_norm.weight", "tok_embeddings.weight",
+                 "vision_encoder.ln_pre.weight"):
+        assert role(name) == "native", name
+    assert adapter.tokens("layer-02") == sum(tiny.PROMPTS) and adapter.tokens("layer-05") == sum(tiny.PROMPTS) - 4
+
+
+def test_wide_rotation_keeps_128_on_every_split_input(adapter):
+    wide = rotation.for_recipe("wide", nemochonk.Adapter)
+    widths = {m.name: wide.module(m) for unit in UNITS for m in adapter.modules(unit)}
+    for name in ("layers.0.attention.wo", "layers.3.attention.wo", "layers.1.ffn.ffn.w2", "layers.3.shared_experts.w2",
+                 "layers.3.experts.5.w2", "mtp_layers.0.shared_experts.w2", "mtp_layers.0.experts.5.w2"):
+        assert widths[name] == (128, 128), name
+    # Whole on one GPU: the MTP block's head output (256 here) widens; the hidden width is 128 in this snapshot.
+    assert widths["mtp_layers.0.attention.wo"] == (256, 128) and widths["layers.3.attention.wq"] == (128, 128)
+    assert widths["layers.3.experts.5.w1"] == (128, 128)
+
+
+def test_read_plan_reads_every_tensor_once_and_the_embedding_again_for_the_mtp_input(adapter):
+    seen = {}
+    for unit in UNITS:
+        for read in adapter.read_plan(unit):
+            for extent in read.extents:
+                seen.setdefault(extent.name, []).append(unit)
+            assert read.keep_original == (unit == "layer-05" and "experts" in read.id)
+    assert seen.keys() == adapter.inventory.keys()
+    assert {name: units for name, units in seen.items() if len(units) > 1} == {"tok_embeddings.weight": ["embed", "head"]}
+    group = adapter.read_plan("layer-02")[1]
+    assert [extent.name for extent in group.extents[:4]] == [
+        "layers.3.experts.0.w1.weight", "layers.3.experts.0.w1.weight_scale", "layers.3.experts.0.w2.weight",
+        "layers.3.experts.0.w2.weight_scale"]
+
+
+def test_audit_holds_the_inventory_to_the_reference_contract(snapshot, tmp_path):
+    adapter = nemochonk.Adapter(sourcing.SnapshotSource(snapshot), [])
+    report = adapter.audit()
+    assert report["tensors"]["expert"] == 2 * report["tensors"]["drafter"] == 2 * 4 * tiny.EXPERTS     # two routed blocks
+    assert report["kinds"]["layer-02"] == "dsa, moe"
+    # One tensor of another shape is refused, though every name is there.
+    copy = tmp_path / snapshot.relative_to(snapshot.parents[3])
+    copy.mkdir(parents=True)
+    for path in snapshot.iterdir():
+        (copy / path.name).symlink_to(path)
+    bindings = json.loads((snapshot / "consolidated.safetensors.index.json").read_text())["weight_map"]
+    shard = bindings["layers.3.gate.weight"]
+    from safetensors.torch import load_file, save_file
+    tensors = load_file(str(snapshot / shard))
+    tensors["layers.3.gate.weight"] = tensors["layers.3.gate.weight"][:, :64].contiguous()
+    (copy / shard).unlink()
+    save_file(tensors, str(copy / shard))
+    with pytest.raises(ValueError, match="differ from the reference contract"):
+        nemochonk.Adapter(sourcing.SnapshotSource(copy), []).audit()
+
+
+def test_expert_math_is_the_reference_expert_on_any_rows(adapter, snapshot):
+    """W4A8 replay over chunks equals the reference expert; the Hessian rows are its W4A16 activation."""
+    r = nemochonk._reference()
+    source = sourcing.SnapshotSource(snapshot)
+    context = calibrate.UnitContext("layer-02", torch.device("cpu"), None, None)
+    plan = adapter.read_plan("layer-02")
+    with source.open(plan[:2], snapshot.parent / "expert-prefetch") as prefetcher:
+        with prefetcher.take(plan[0].id) as lease:
+            module = adapter.build("layer-02", lease.tensors, context)
+        with prefetcher.take(plan[1].id) as lease:
+            math = adapter.expert_math(module, context)
+            weights = {part: value.clone() for part, value in math.weights(lease.tensors, 3).items()}
+            exact = r.ops.dequantize_mxfp4_e8m0(lease.tensors["layers.3.experts.3.w1.weight"],
+                                                lease.tensors["layers.3.experts.3.w1.weight_scale"],
+                                                out_dtype=torch.float32)
+    assert torch.equal(weights["w1"].float(), exact) and weights["w1"].dtype == torch.bfloat16
+    moe, workspace = module.block.mlp, math.workspace("cpu")
+    rows = (torch.randn(37, 128, generator=torch.Generator().manual_seed(4)) * .5).to(torch.bfloat16)
+    w1, w2 = weights["w1"].float(), weights["w2"].float()
+    expected = moe.expert_forward(r.ops.dequantize_mxfp8_activations(rows), w1, w2, dtype=torch.bfloat16)
+    ours = torch.cat([math.forward(part.float(), weights, workspace) for part in rows.split(8)])
+    assert torch.equal(ours, expected)
+    gamma = torch.rand(37, generator=torch.Generator().manual_seed(5))
+    assert torch.equal(math.capture(0, rows.float(), weights, gamma, workspace), rows.float())
+    activation = moe.expert_activation(rows.float(), w1, dtype=torch.bfloat16, routed_act_quant="bf16")
+    assert torch.equal(math.capture(1, rows.float(), weights, gamma, workspace), activation * gamma[:, None])
+
+
+def probed(source, root, adapter_class=nemochonk.Adapter):
+    contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=1)
+    report = probe.run(adapter_class, source, tiny.prompts(), root, outputs=(), contract=contract,
+                       profile=profiles.profile("gb10"), device="cpu", workers=1)
+    return {row["unit"]: row for row in report["kinds"]}
+
+
+def test_the_probe_holds_every_kind_to_the_one_call_reference_bit_for_bit(snapshot, tmp_path):
+    rows = probed(sourcing.SnapshotSource(snapshot), tmp_path)
+    assert {unit: row["kind"] for unit, row in rows.items()} == {
+        "layer-00": "gdp, dense", "layer-01": "gdp, none", "layer-02": "dsa, moe", "layer-03": "gdp, moe",
+        "head": "head", "layer-05": "mtp"}
+    for unit, row in rows.items():
+        assert row["arithmetic"]["exact"] and row["arithmetic"]["equal"], unit
+    # The probe's one-call record crosses a query block and the indexer's top-k.
+    adapter = nemochonk.Adapter(sourcing.SnapshotSource(snapshot), [])
+    assert adapter.reference_tokens == nemochonk.QUERY_BLOCK + tiny.TOPK
+
+
+def test_the_probe_fails_closed_when_the_staged_path_leaves_the_reference(snapshot, tmp_path, monkeypatch):
+    source = sourcing.SnapshotSource(snapshot)
+    down = nemochonk._Experts.down
+    monkeypatch.setattr(nemochonk._Experts, "down",
+                        lambda self, activation, weights, workspace: down(self, activation, weights, workspace) * 1.01)
+    with pytest.raises(ValueError, match="layer-02 differs from the vendor forward"):
+        probed(source, tmp_path / "routed")
+    monkeypatch.undo()
+
+    # Query blocks without the cache: each block's queries see only their own keys.
+    def forgetful(self, block, streams):
+        if block.spec.is_gdp:
+            return block.forward_mixer(streams, gdp_mode="chunked", gdp_chunk_size=nemochonk.GDP_CHUNK)[0]
+        return torch.cat([block.forward_mixer(streams[start:start + nemochonk.QUERY_BLOCK])[0]
+                          for start in range(0, len(streams), nemochonk.QUERY_BLOCK)])
+    monkeypatch.setattr(nemochonk.Adapter, "_mixer", forgetful)
+    with pytest.raises(ValueError, match="layer-02 differs from the vendor forward"):
+        probed(source, tmp_path / "blocks")
+
+
+def test_a_scope_must_be_a_causal_prefix_and_a_plain_recipe_is_refused(snapshot):
+    source = sourcing.SnapshotSource(snapshot)
+    for units in (["embed", "layer-01"], ["layer-00"], [], ["embed", "layer-00", "head"]):
+        with pytest.raises(ValueError, match="causal prefix"):
+            nemochonk.Adapter(source, [], units=units)
+    with pytest.raises(ValueError, match="core widths"):
+        nemochonk.Adapter(source, [], core_widths=())
+
+
+def test_adapter_keeps_the_template_contract_and_pins_the_reference_it_executes(adapter, monkeypatch):
+    import inspect
+    public = lambda cls: {name: member for name, member in vars(cls).items() if not name.startswith("_")}
+    ours, template = public(nemochonk.Adapter), public(_template.Adapter)
+    assert ours.keys() - template.keys() == {"tokenizer_assets", "tokenizer", "standard_encoder"}
+    assert template.keys() <= ours.keys()
+    for name, member in template.items():
+        if inspect.isfunction(member):
+            assert list(inspect.signature(member).parameters) == list(inspect.signature(ours[name]).parameters), name
+    assert [Path(path).name for path in adapter.numeric_files] == [
+        "nemochonk.py", "config.py", "model.py", "ops.py", "shape_invariant.py"]
+    assert adapter.pins() == dict(shape_invariant_rows=128)
+    r = nemochonk._reference()
+    monkeypatch.setattr(r.ops, "_linear", torch.nn.functional.linear)
+    with pytest.raises(ValueError, match="fell back to F.linear"):
+        adapter.pins()
+
+
+# One complete MC package through the CLI, verified, and a kill mid-layer.
+
+NAME = naming.package_name("test/nemochonk-tiny", "mul1", 4, mc=True)
+
+
+@pytest.fixture(scope="module")
+def reference(snapshot, tmp_path_factory):
+    base = tmp_path_factory.mktemp("reference")
+    root, output = base / "root", base / "output"
+    recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, output))
+    with pytest.MonkeyPatch.context() as patch:
+        tiny.prepare(root, patch.setattr)
+        result = cli.run(recipe, root, device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
+    assert result["status"] == "complete" and list(result["packages"]) == [NAME]
+    return recipe, root, output / NAME, result["packages"][NAME]
+
+
+class Decode(glm_tiny.Codebook):
+    """A plugin decode in the engine reference's own tile layout."""
+
+    def decode_tiles(self, packed, bits):
+        import numpy as np
+        tiles = verify.engine_reference(self).decode_tiles(packed.numpy().tobytes(), bits)
+        return torch.from_numpy(tiles.transpose(1, 0, 2).reshape(16, 128).astype(np.float16))
+
+
+def package_files(output):
+    return {path.name: path.read_bytes() for path in sorted(output.iterdir())}
+
+
+def test_the_package_has_three_views_and_keeps_the_drafter_mxfp4_in_original(reference, snapshot, monkeypatch):
+    recipe, root, output, result = reference
+    assert result["views"] == ["original", "k8-compact", "k6-compact"]
+    adapter = nemochonk.Adapter(sourcing.SnapshotSource(snapshot), [])
+    params = json.loads((snapshot / "params.json").read_text())
+    for view, name in (("original", "config.json"), ("k8-compact", "config.k8.json"), ("k6-compact", "config.k6.json")):
+        config = json.loads((output / name).read_text())
+        declaration = config.pop("quantization_config")
+        assert declaration["quant_method"] == "exl3"
+        packed = view == "original"
+        assert config.pop("converted") == dict(PackMxfp4RoutedExperts=packed)
+        assert config == {key: value for key, value in params.items() if key != "converted"}, view
+    assert (output / "params.json").read_bytes() == (snapshot / "params.json").read_bytes()
+    original = json.loads((output / "model.safetensors.index.json").read_text())["weight_map"]
+    compact = json.loads((output / "model.k8.safetensors.index.json").read_text())["weight_map"]
+    assert "mtp_layers.0.experts.3.w1.weight" in original and "mtp_layers.0.experts.3.w1.weight_scale" in original
+    assert "mtp_layers.0.experts.3.w1.trellis" in compact and "mtp_layers.0.experts.3.w1.weight" not in compact
+    assert "layers.3.experts.3.w2.trellis" in original and "layers.3.experts.3.w2.weight" not in original
+    tiny.prepare(root, monkeypatch.setattr)
+    monkeypatch.setattr(encode.fork, "codebook", Decode)
+    report = cli.verify(recipe, root, device="cpu")
+    assert report["status"] == "loader-pending"
+    assert report["package"]["views"] == ["original", "k8-compact", "k6-compact"]
+    for row in report["heldout"]:
+        assert 0 <= row["heldout_nmse"] <= row["heldout_bar"], row
+    measured = {row["module"].rsplit(".", 1)[1] for row in report["heldout"] if row["bits"] == 4}
+    assert measured == {"w1", "w2"}
+
+
+@pytest.mark.parametrize("unit,groups", [("layer-02", 0), ("layer-05", 0)])
+def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_path, unit, groups):
+    _, _, reference_output, _ = reference
+    recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output")
+    command = [sys.executable, str(Path(tiny.__file__)), "--recipe", str(recipe), "--root", str(tmp_path / "root")]
+    environment = dict(minimal_env(), PYTHONPATH=os.pathsep.join(sys.path))
+    killed = subprocess.run([*command, "--kill-unit", unit, "--kill-groups", str(groups + 1)], capture_output=True,
+                            env=environment)
+    assert killed.returncode == 137, killed.stderr.decode()
+    frontier = json.loads((tmp_path / "root/journal/frontier.json").read_text())
+    assert frontier["units"] == UNITS[:UNITS.index(unit)]
+    resumed = subprocess.run(command, capture_output=True, env=environment)
+    assert resumed.returncode == 0, resumed.stderr.decode()
+    assert package_files(tmp_path / "output" / NAME) == package_files(reference_output)
+
+
+def test_a_pilot_over_the_leading_blocks_is_not_a_package(snapshot, tmp_path, monkeypatch):
+    recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output"))
+    root = tmp_path / "root"
+    tiny.prepare(root, monkeypatch.setattr)
+    result = cli.run(recipe, root, device="cpu", layers=3, budgets=tiny.BUDGETS)
+    assert result["status"] == "pilot" and result["units"] == UNITS[:4]
+    assert not (tmp_path / "output" / NAME / "config.json").exists()
+    audit = cli.audit(recipe, root, layers=3)
+    assert audit["views"] == ["original", "k8-compact", "k6-compact"]
+
+
+def test_the_context_length_comes_from_params_json(snapshot):
+    import panel_corpus
+    assert panel_corpus.max_context_from_config(snapshot) == 4096
+
+
+# The corpus: the checkpoint's own tekken renderer, on the real snapshot and panel when SparkNest is mounted.
+
+HUB = Path(os.environ.get("HF_HOME", "/mnt/sparknest/hf-home")) / "hub"
+FLASH = HUB / "models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/418b84aa0a1f4c912fe220f544f515a44b259389"
+PANEL = HUB / f"datasets--wrldsuksgo2mars--agentic-quant-panel-v3/snapshots/{tiny.PANEL}"
+real = pytest.mark.skipif(not (FLASH / "tekken.json").is_file() or not PANEL.is_dir(),
+                          reason="needs the Flash snapshot and the panel (SparkNest)")
+
+
+@real
+def test_the_tekken_renderer_is_the_pinned_mistral_common_at_the_default_effort():
+    pytest.importorskip("mistral_common")
+    from mcq import tekken
+    renderer = nemochonk.Adapter.tokenizer(FLASH)
+    messages = [dict(role="user", content="How many primes are there below 100?")]
+    ids = renderer.apply_chat_template(messages, **nemochonk.CHAT)
+    text = renderer.apply_chat_template(messages, **dict(nemochonk.CHAT, tokenize=False))
+    assert text == '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]' + messages[0]["content"] \
+        + "[/INST]" and renderer.decode(ids) == text and len(renderer) == 262144
+    # A whole conversation ends complete; a prompt may not end in an assistant turn.
+    turns = [*messages, dict(role="assistant", content="25.")]
+    complete = renderer.apply_chat_template(turns, tokenize=True, add_generation_prompt=False)
+    assert renderer.decode(complete).endswith("25.</s>")
+    with pytest.raises(ValueError, match="generation prompt"):
+        renderer.apply_chat_template(turns, tokenize=True, add_generation_prompt=True)
+    with pytest.raises(ValueError, match="mistral-common"):
+        import mistral_common
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(mistral_common, "__version__", "1.0.0")
+            tekken.ChatTokenizer(FLASH)
+
+
+@real
+def test_the_raw_text_rows_are_the_panel_packer_s_over_tekken(tmp_path):
+    pytest.importorskip("mistral_common")
+    import panel_corpus
+    encoder = nemochonk.Adapter.standard_encoder(FLASH)
+    rows, meta = panel_corpus.pack_exl3_standard(PANEL, FLASH, tmp_path, encoder.tokenizer_sha256, encoder=encoder)
+    assert len(rows) == meta["count"] == 250 and all(row["tokens"] == 2048 for row in rows)
+    receipt = json.loads((tmp_path / "exl3_standard.json").read_text())
+    assert (receipt["contract"], receipt["tokenizer_file"], receipt["bos"], receipt["eos"]) == (
+        panel_corpus.EXL3_STANDARD_CONTRACT, "tekken.json", 1, 2)
+    articles = [row for row in rows if row["kind"] == "article"]
+    assert articles[0]["input_ids"][0] == 1 and articles[1]["input_ids"][0] != 1     # BOS on even rows only

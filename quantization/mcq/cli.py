@@ -250,8 +250,11 @@ def _source(recipe):
     if not recipe.source.is_dir():
         raise ValueError(f"the recipe's source snapshot is missing: {recipe.source} (restore that revision "
                          "into the hub cache, e.g. nest hf download REPO --revision REV, before running)")
-    index = recipe.source / "model.safetensors.index.json"
-    if index.is_file():
+    # The Hugging Face index, or a Mistral-native checkpoint's (consolidated-*.safetensors).
+    index = next((path for path in (recipe.source / name for name in ("model.safetensors.index.json",
+                                                                      "consolidated.safetensors.index.json"))
+                  if path.is_file()), None)
+    if index is not None:
         shards = sorted(set(json.loads(index.read_text())["weight_map"].values()))
         missing = [name for name in shards if not (recipe.source / name).is_file()]
         if missing:
@@ -355,10 +358,12 @@ def corpus(recipe, root, panel):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import panel_corpus
     adapter, source = adapters.load(recipe.adapter), _source(recipe)
-    # A family whose checkpoint has no fast tokenizer names its own loader and the files it reads.
-    native = getattr(adapter, "tokenizer", None)
+    # A family whose checkpoint has no fast tokenizer names its own loader and the files it reads, and, without any
+    # tokenizer.json, the encoder of the raw-text rows.
+    native, raw = getattr(adapter, "tokenizer", None), getattr(adapter, "standard_encoder", None)
     tokenizer = {} if native is None else dict(tokenizer=native(source.snapshot), assets=adapter.tokenizer_assets,
-                                               standard_tokenizer=getattr(adapter, "standard_tokenizer", None))
+                                               standard_tokenizer=getattr(adapter, "standard_tokenizer", None),
+                                               standard_encoder=None if raw is None else raw(source.snapshot))
     manifest = panel_corpus.prepare_panel_corpus(
         source.snapshot, panel, Path(root) / "corpus", source_repo=source.repo, source_revision=source.revision,
         chat_kwargs=adapter.chat, panel_revision=recipe.panel_revision, full=True, long_context_mode=long_context_mode(recipe, adapter),
