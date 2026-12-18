@@ -567,6 +567,8 @@ def opt_in_jobs(scope="all"):
                     "--max-context", "1048576", "--live-rows", "ling3"]))
     result.append(("ling3-census", "export_b12x_ling3_aot.py",
                    ["--tp", "1,2", "--census-profile"]))
+    result.append(("nemochonk-dense-trellis", "export_b12x_dsv4_aot.py",
+                   ["--geometry", "dense_trellis_k6", "--dense-trellis-families", "nemochonk"]))
     return result
 
 

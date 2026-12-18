@@ -322,6 +322,8 @@ pub struct Settings {
     pub head_trellis_scratch: Option<u64>,
     /// Optional exact MTP dense trellis scratch override (`nemochonk.mtp.trellis.scratch`).
     pub mtp_trellis_scratch: Option<u64>,
+    /// Exact package-derived SM121 Spark EXL3 execution workspaces per rank (`spark_slots::catalog_owner_bytes_with`).
+    pub spark_exl3_workspaces: Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>,
 }
 
 fn invalid(what: impl Into<String>) -> Refusal {
@@ -996,14 +998,25 @@ pub fn contract(
                 inv.routed[count..].iter().map(|l| l.sublayer).collect();
             for rank in 0..inv.sparks {
                 let ws = if let Some(recipe) = &spark_exl3_recipe {
-                    let width = u32::try_from(
-                        *recipe
-                            .stored_widths
-                            .get(rank)
-                            .ok_or_else(|| invalid("nemochonk EXL3 Spark rank outside recipe"))?,
-                    )
-                    .map_err(|_| Refusal::Overflow("nemochonk EXL3 Spark width"))?;
-                    workspace::spark_exl3_workspace(cfg, width, executions).map_err(refusal)?
+                    if let Some(exact) = &s.spark_exl3_workspaces {
+                        if exact.len() != inv.sparks {
+                            return Err(invalid(format!(
+                                "nemochonk exact Spark EXL3 workspaces count {} differs from {} Spark ranks",
+                                exact.len(),
+                                inv.sparks
+                            )));
+                        }
+                        exact[rank]
+                    } else {
+                        let width = u32::try_from(
+                            *recipe
+                                .stored_widths
+                                .get(rank)
+                                .ok_or_else(|| invalid("nemochonk EXL3 Spark rank outside recipe"))?,
+                        )
+                        .map_err(|_| Refusal::Overflow("nemochonk EXL3 Spark width"))?;
+                        workspace::spark_exl3_workspace(cfg, width, executions).map_err(refusal)?
+                    }
                 } else {
                     let widths = spark_rank_widths(cfg, &remote_sublayers, inv.sparks, rank)?;
                     workspace::spark_mxfp4_workspace(cfg, &widths, executions).map_err(refusal)?

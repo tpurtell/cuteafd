@@ -2334,7 +2334,7 @@ def test_installed_placement_export_jobs_cover_live_native_families_and_packages
     assert {'flash', 'pro', 'glm', 'glmf', 'muse', 'ml4', 'hy4f', 'hy4f2', 'hy4', 'hy42', 'qwen35', 'qwen38',
             'step5', 'kimik3', 'exlr8', 'exlr8_dense', 'dense_trellis_k6', 'ernie55f', 'lfm3'} <= geometry
     dense_fams = args[args.index('--dense-trellis-families') + 1].split(',')
-    assert set(('hy4f', 'hy4', 'ernie55f', 'v41')) <= set(dense_fams)
+    assert set(('hy4f', 'hy4', 'ernie55f', 'v41', 'nemochonk')) <= set(dense_fams)
     assert args[args.index('--exlr8-role') + 1] == 'coordinator'
     assert len(names) == len(jobs)
 
@@ -2694,8 +2694,12 @@ def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_
         "export_b12x_dsv4_aot.py",
         ["--geometry", "dense_trellis_k6", "--dense-trellis-families", "v41"],
     )
+    assert opt_in["nemochonk-dense-trellis"] == (
+        "export_b12x_dsv4_aot.py",
+        ["--geometry", "dense_trellis_k6", "--dense-trellis-families", "nemochonk"],
+    )
     default_names = {name for name, _, _ in compare_sm.jobs("all")}
-    assert not (expected_opt_in & default_names)
+    assert not ((expected_opt_in | {"nemochonk-dense-trellis"}) & default_names)
 
     package = _fitq_package()
     fake_caps = SimpleNamespace(

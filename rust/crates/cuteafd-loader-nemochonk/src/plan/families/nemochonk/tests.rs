@@ -1520,6 +1520,7 @@ fn sm121_spark_mxfp4_workspace_matches_manifest_capacities_and_live_tp2_receipts
         trellis_scratch: None,
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
+        spark_exl3_workspaces: None,
     };
     let budgets = vec![
         recipe::planned_budget(0, PRO_TOTAL_BYTES),
@@ -1841,12 +1842,18 @@ fn unknown_spark_expert_geometry_fails_closed() {
     );
 }
 
-#[cfg(test)]
-mod mc_fitqp_tests {
-    use super::*;
+/// Build a complete, spec-faithful NemoChonk MC FITQp `2.5+3.5` (2.75 bpw) checkpoint with
+/// `cuteafd-mc.json` (`original`, `k8-compact`, `k6-compact`), mixed `q3k2p5` + `q2k3p5` ungated
+/// routed experts with wide `w1` rotation, hybrid `original`/`fp8-compact` MXFP4 MTP experts,
+/// compact EXL3 MTP experts, and optional `reply_ref` sidecar.
+#[cfg(any(test, feature = "test-support"))]
+pub fn write_mc_fitqp_snapshot_with_sha(
+    dir: &Path,
+    base_params: &Value,
+    reply_ref_layers: Option<&[usize]>,
+    sha256_hex: &dyn Fn(&[u8]) -> String,
+) -> NemoChonkConfig {
     use std::collections::{BTreeMap, BTreeSet};
-
-    use cuteafd_core::spark_reply::SparkReplyFormats;
     use cuteafd_loader_io::formats::exl3_storage::{
         bits_per_weight, trellis_width, Exl3Codebook, FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION,
         FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q4K6,
@@ -1854,30 +1861,24 @@ mod mc_fitqp_tests {
     use cuteafd_loader_placement::plan::checkpoint::mc::{
         FITQ_FEATURE, MC_MANIFEST, REPLY_REF_FILE, REPLY_REF_METHOD, REPLY_REF_SCHEMA,
     };
-    use cuteafd_loader_placement::plan::fitq_prefill;
-    use sha2::{Digest, Sha256};
+    use crate::families::nemochonk::core as nemochonk_core;
 
-    use crate::families::nemochonk::{core as nemochonk_core, reply_ref, weights::RoutedBackend};
-    use crate::placement::families::nemochonk as recipe;
-
-    fn fitq_input_rotation(cfg: &NemoChonkConfig, stem: &str, k: usize) -> usize {
+    let fitq_input_rotation = |cfg: &NemoChonkConfig, stem: &str, k: usize| -> usize {
         if stem.contains(".experts.") && stem.ends_with(".w1") {
             match cfg.moe.expert_latent_dim {
                 1536 => 512,
                 768 => 256,
                 _ => 128,
             }
-        } else if stem.ends_with(".attention.wo") && k == cfg.n_heads * cfg.head_dim && k % 4096 == 0
-        {
+        } else if stem.ends_with(".attention.wo") && k == cfg.n_heads * cfg.head_dim && k % 4096 == 0 {
             4096
         } else if stem.ends_with(".attention.wo") && k == cfg.gdp.out_dim() && k % 512 == 0 {
             512
         } else {
             128
         }
-    }
-
-    fn fitq_module_tensors(stem: &str, n: usize, k: usize, bits_key: usize, in_rot: usize) -> Vec<Tensor> {
+    };
+    let fitq_module_tensors = |stem: &str, n: usize, k: usize, bits_key: usize, in_rot: usize| -> Vec<Tensor> {
         vec![
             t(format!("{stem}.trellis"), "I16", &[k / 16, n / 16, trellis_width(bits_key)]),
             t(format!("{stem}.suh"), "F16", &[k / in_rot, in_rot]),
@@ -1885,9 +1886,8 @@ mod mc_fitqp_tests {
             t(format!("{stem}.fitq_srow"), "F16", &[n]),
             t(format!("{stem}.fitq"), "I32", &[]),
         ]
-    }
-
-    fn fitq_storage_entry(stem: &str, bits_key: usize, k: usize, n: usize, in_rot: usize) -> Value {
+    };
+    let fitq_storage_entry = |stem: &str, bits_key: usize, k: usize, n: usize, in_rot: usize| -> Value {
         let w = trellis_width(bits_key);
         let bpw = if w % 16 == 0 {
             json!(w / 16)
@@ -1907,289 +1907,559 @@ mod mc_fitqp_tests {
                 format!("{stem}.fitq"): { "torch_dtype": "int32", "shape": [] }
             }
         })
+    };
+
+    let mut params = base_params.clone();
+    params.as_object_mut().unwrap().remove("quantization");
+    params.as_object_mut().unwrap().remove("converted");
+    let cfg = NemoChonkConfig::from_params(&params).unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+
+    let keep_list = nemochonk_core::expected(&cfg, cfg.mtp.is_some());
+    let keep_names: BTreeSet<String> = keep_list.keys().cloned().collect();
+
+    let mut shared_tensors: Vec<Tensor> = Vec::new();
+    let mut shared_storage = serde_json::Map::new();
+    let mut original_mtp_experts: Vec<Tensor> = Vec::new();
+    for tensor in tensors_for_config(&cfg) {
+        let name = &tensor.0;
+        if keep_names.contains(name) {
+            continue;
+        }
+        if name.starts_with("layers.") && name.contains(".experts.") {
+            continue;
+        }
+        if name.starts_with("mtp_layers.0.experts.") {
+            original_mtp_experts.push(tensor);
+            continue;
+        }
+        shared_tensors.push(tensor);
     }
 
-    /// Build a complete, spec-faithful NemoChonk MC FITQp `2.5+3.5` (2.75 bpw) checkpoint with:
-    /// - `cuteafd-mc.json` (`original`, `k8-compact`, `k6-compact`, `required_features: [exl3-codebook-fitq]`)
-    /// - Mixed `q3k2p5` (75%) + `q2k3p5` (25%) ungated `w1`/`w2` trunk routed experts with wide `w1` rotation
-    /// - Hybrid `original` / `fp8-compact`: BF16 core (converted to block-128 FP8 under `fp8-compact`) +
-    ///   native MXFP4 MTP routed experts (`mtp_layers.0.experts.*`, excluded from `fp8_tensors`)
-    /// - Compact `k8-compact` (`fitq_plain8`) & `k6-compact` (`fitq_q4k6`): all-EXL3 trunk + MTP core +
-    ///   EXL3 `2.5+3.5` MTP routed experts
-    /// - Optional `reply-ref-00001-of-00001.safetensors` sidecar keyed by `reply_ref_layers`.
+    let moe = &cfg.moe;
+    for &b in &cfg.moe_blocks() {
+        let sub = cfg.blocks[b].mixer_sublayer;
+        for e in 0..moe.num_experts {
+            let bits_key = if (b + e) % 4 == 0 { FITQ_Q2K3P5 } else { FITQ_Q3K2P5 };
+            let w1 = format!("layers.{sub}.experts.{e}.w1");
+            let w1_rot = fitq_input_rotation(&cfg, &w1, moe.expert_latent_dim);
+            shared_tensors.extend(fitq_module_tensors(
+                &w1,
+                moe.expert_hidden_dim,
+                moe.expert_latent_dim,
+                bits_key,
+                w1_rot,
+            ));
+            shared_storage.insert(
+                w1.clone(),
+                fitq_storage_entry(&w1, bits_key, moe.expert_latent_dim, moe.expert_hidden_dim, w1_rot),
+            );
+            let w2 = format!("layers.{sub}.experts.{e}.w2");
+            shared_tensors.extend(fitq_module_tensors(
+                &w2,
+                moe.expert_latent_dim,
+                moe.expert_hidden_dim,
+                bits_key,
+                128,
+            ));
+            shared_storage.insert(
+                w2.clone(),
+                fitq_storage_entry(&w2, bits_key, moe.expert_hidden_dim, moe.expert_latent_dim, 128),
+            );
+        }
+    }
+
+    let shared_shard = "shared-experts.safetensors";
+    write_safetensors(&dir.join(shared_shard), &shared_tensors);
+    let shared_names: BTreeSet<&str> = shared_tensors.iter().map(|t| t.0.as_str()).collect();
+    let mut shared_buf = Vec::new();
+    for name in &shared_names {
+        shared_buf.extend_from_slice(format!("{name}\0{shared_shard}\n").as_bytes());
+    }
+    let shared_digest = sha256_hex(&shared_buf);
+
+    let mut compact_mtp_experts: Vec<Tensor> = Vec::new();
+    let mut compact_mtp_storage = serde_json::Map::new();
+    if cfg.mtp.as_ref().is_some_and(|m| m.is_moe) {
+        for e in 0..moe.num_experts {
+            let bits_key = if e % 4 == 0 { FITQ_Q2K3P5 } else { FITQ_Q3K2P5 };
+            let w1 = format!("mtp_layers.0.experts.{e}.w1");
+            let w1_rot = fitq_input_rotation(&cfg, &w1, moe.expert_latent_dim);
+            compact_mtp_experts.extend(fitq_module_tensors(
+                &w1,
+                moe.expert_hidden_dim,
+                moe.expert_latent_dim,
+                bits_key,
+                w1_rot,
+            ));
+            compact_mtp_storage.insert(
+                w1.clone(),
+                fitq_storage_entry(&w1, bits_key, moe.expert_latent_dim, moe.expert_hidden_dim, w1_rot),
+            );
+            let w2 = format!("mtp_layers.0.experts.{e}.w2");
+            compact_mtp_experts.extend(fitq_module_tensors(
+                &w2,
+                moe.expert_latent_dim,
+                moe.expert_hidden_dim,
+                bits_key,
+                128,
+            ));
+            compact_mtp_storage.insert(
+                w2.clone(),
+                fitq_storage_entry(&w2, bits_key, moe.expert_hidden_dim, moe.expert_latent_dim, 128),
+            );
+        }
+        write_safetensors(&dir.join("compact-mtp-experts.safetensors"), &compact_mtp_experts);
+    }
+
+    let mut variants = Vec::new();
+    for (view, core_bits, core_key, suffix) in [
+        ("original", 16usize, 0usize, ""),
+        ("k8-compact", 8usize, 8usize, ".k8"),
+        ("k6-compact", 6usize, FITQ_Q4K6, ".k6"),
+    ] {
+        let index_name = format!("model{suffix}.safetensors.index.json");
+        let config_name = format!("config{suffix}.json");
+        let quant_name = format!("quantize_config{suffix}.json");
+        let core_shard = format!("core{suffix}.safetensors");
+
+        let mut core_tensors: Vec<Tensor> = Vec::new();
+        let mut core_names: Vec<String> = Vec::new();
+        let mut storage = shared_storage.clone();
+        let mut weight_map: BTreeMap<String, String> = shared_names
+            .iter()
+            .map(|&n| (n.to_owned(), shared_shard.to_owned()))
+            .collect();
+
+        if core_bits == 16 {
+            for (name, shape) in &keep_list {
+                core_tensors.push(t(name.clone(), "BF16", shape));
+                core_names.push(name.clone());
+                weight_map.insert(name.clone(), core_shard.clone());
+            }
+            for mtp_t in &original_mtp_experts {
+                core_names.push(mtp_t.0.clone());
+                weight_map.insert(mtp_t.0.clone(), core_shard.clone());
+                core_tensors.push(mtp_t.clone());
+            }
+        } else {
+            for (name, shape) in &keep_list {
+                let stem = name.strip_suffix(".weight").unwrap();
+                let in_rot = fitq_input_rotation(&cfg, stem, shape[1]);
+                for tensor in fitq_module_tensors(stem, shape[0], shape[1], core_key, in_rot) {
+                    core_names.push(tensor.0.clone());
+                    weight_map.insert(tensor.0.clone(), core_shard.clone());
+                    core_tensors.push(tensor);
+                }
+                storage.insert(
+                    stem.to_owned(),
+                    fitq_storage_entry(stem, core_key, shape[1], shape[0], in_rot),
+                );
+            }
+            for mtp_t in &compact_mtp_experts {
+                core_names.push(mtp_t.0.clone());
+                weight_map.insert(mtp_t.0.clone(), "compact-mtp-experts.safetensors".into());
+            }
+            storage.extend(compact_mtp_storage.clone());
+        }
+
+        write_safetensors(&dir.join(&core_shard), &core_tensors);
+        let mut qcfg = json!({
+            "quant_method": "exl3",
+            "format": "exl3",
+            "checkpoint_format": "exl3",
+            "method": "exl3",
+            "codebook": "fitq",
+            FITQ_FORMAT_KEY: FITQ_FORMAT_ROTATION,
+            "bits": 2.5,
+            "desc_act": false,
+            "group_size": -1,
+            "out_scales": "auto",
+            "pack_dtype": "int32",
+            "per_module_metadata": format!("{quant_name}:tensor_storage")
+        });
+        if core_bits != 16 {
+            qcfg["core_bits"] = json!(core_bits);
+            qcfg["head_bits"] = json!(core_bits);
+            qcfg["mtp_bits"] = json!(core_bits);
+        }
+        let mut view_cfg = params.clone();
+        view_cfg["quantization_config"] = qcfg.clone();
+        view_cfg["transformers_weights"] = json!(index_name);
+        let mut quant_doc = qcfg.clone();
+        quant_doc["tensor_storage"] = Value::Object(storage);
+
+        let mut hashes = BTreeMap::new();
+        for (fname, doc) in [
+            (&config_name, view_cfg),
+            (&quant_name, quant_doc),
+            (&index_name, json!({ "weight_map": weight_map })),
+        ] {
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            hashes.insert(fname.clone(), sha256_hex(&bytes));
+            std::fs::write(dir.join(fname), bytes).unwrap();
+        }
+        core_names.sort();
+        let mut vbuf = Vec::new();
+        vbuf.extend_from_slice(format!("cuteafd-mc-view-v1\0{view}\0{shared_digest}\0").as_bytes());
+        for (fname, digest) in &hashes {
+            vbuf.extend_from_slice(format!("{fname}\0{digest}\n").as_bytes());
+        }
+        variants.push(json!({
+            "name": view,
+            "index": index_name,
+            "config": config_name,
+            "quantize": quant_name,
+            "core_bits": core_bits,
+            "core_tensors": core_names,
+            "metadata_sha256": hashes,
+            "fingerprint": sha256_hex(&vbuf),
+        }));
+    }
+
+    let mut mc_doc = json!({
+        "schema": "cuteafd-mc-v1",
+        "required_features": [FITQ_FEATURE],
+        "source": {
+            "repo": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+            "revision": "418b84aa0a1f4c912fe220f544f515a44b259389"
+        },
+        "original_core_dtype": "BF16",
+        "shared_inventory_sha256": shared_digest,
+        "variants": variants,
+    });
+
+    if let Some(layers) = reply_ref_layers {
+        let mut sidecar = Vec::with_capacity(layers.len() * 2);
+        for &layer in layers {
+            let (mean_name, rows_name) =
+                cuteafd_loader_placement::plan::checkpoint::mc::ReplyRef::tensor_names(layer);
+            sidecar.push(t(mean_name, "F32", &[moe.num_experts, moe.expert_hidden_dim]));
+            sidecar.push(t(rows_name, "I32", &[moe.num_experts]));
+        }
+        let sidecar_path = dir.join(REPLY_REF_FILE);
+        write_safetensors(&sidecar_path, &sidecar);
+        let sidecar_bytes = std::fs::read(&sidecar_path).unwrap();
+        let sidecar_sha = sha256_hex(&sidecar_bytes);
+        mc_doc["reply_ref"] = json!({
+            "schema": REPLY_REF_SCHEMA,
+            "file": REPLY_REF_FILE,
+            "sha256": sidecar_sha,
+            "source": {
+                "repo": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+                "revision": "418b84aa0a1f4c912fe220f544f515a44b259389"
+            },
+            "layers": layers,
+            "experts": moe.num_experts,
+            "intermediate": moe.expert_hidden_dim,
+            "dtype": "F32",
+            "min_rows": 64,
+            "calibration": {
+                "dataset": {
+                    "repo_id": "test/calibration",
+                    "revision": "0123456789012345678901234567890123456789",
+                    "sha256sums_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                },
+                "tokens": 65536,
+                "method": REPLY_REF_METHOD,
+                "producer": { "commit": "0123456789abcdef0123456789abcdef01234567" }
+            }
+        });
+    }
+
+    std::fs::write(dir.join(MC_MANIFEST), serde_json::to_vec(&mc_doc).unwrap()).unwrap();
+    cfg
+}
+
+/// Write a synthetic SM121 NemoChonk EXL3/FITQ package (`exl3-<family>-k<tiers>-fitq/<layout>/m<cap>/v41_exl3.json`)
+/// beside a synthetic `PROGRAMS.json` declaring the required wide input-mix program.
+/// Returns `(programs_json_path, package_root_dir)`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn write_synthetic_nemochonk_sm121_exl3_package(
+    kit_root: &Path,
+    cfg: &NemoChonkConfig,
+    tiers: &[usize],
+    sparks: usize,
+    compact: bool,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let geometry = crate::placement::families::nemochonk::geometry(cfg);
+    let family = geometry.family().expect("NemoChonk geometry family");
+    let tag = cuteafd_loader_io::formats::exl3_storage::tier_tag(tiers);
+    let stem = format!("exl3-{family}-k{tag}-fitq");
+    let share = kit_root.join("share");
+    let pkg_root = share.join("exl3").join(&stem);
+    std::fs::create_dir_all(&share).unwrap();
+    let mix_rot = match cfg.moe.expert_latent_dim {
+        1536 => 512usize,
+        768 => 256usize,
+        _ => 128usize,
+    };
+    let programs_json = share.join("PROGRAMS.json");
+    let programs = if mix_rot > 128 {
+        vec![json!({ "name": cuteafd_loader_placement::input_mix_program(cfg.moe.expert_latent_dim, mix_rot) })]
+    } else {
+        Vec::new()
+    };
+    std::fs::write(
+        &programs_json,
+        serde_json::to_vec_pretty(&json!({ "programs": programs })).unwrap(),
+    )
+    .unwrap();
+
+    let hidden = cfg.moe.expert_latent_dim;
+    let inter = cfg.moe.expert_hidden_dim;
+    let experts = cfg.moe.num_experts;
+    let topk = cfg.moe.num_experts_per_tok;
+    let width = inter / sparks;
+    assert_eq!(inter % sparks, 0, "synthetic even FITQ Spark split");
+
+    for rank in 0..sparks {
+        let layout = if compact {
+            format!("tp{sparks}-compact-rank{rank}")
+        } else {
+            format!("tp{sparks}-rank{rank}")
+        };
+        for &cap in &cuteafd_core::EXL3_CAPACITIES {
+            let cap_usize = cap as usize;
+            let routed = cap_usize * topk;
+            let dir = pkg_root.join(&layout).join(format!("m{cap}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "compute": [12, 1],
+                "sms": 48,
+                "physical_sms": 48,
+                "capacity": cap,
+                "decode_capacity": cap <= 128,
+                "hidden": hidden,
+                "intermediate": width,
+                "experts": experts,
+                "top_k": topk,
+                "output_dtype": "bf16",
+                "input_format": "bf16",
+                "activation": "clamped_relu2",
+                "codebook": "fitq",
+                "bits": tiers,
+                "swiglu_limit": null,
+                "sparkinfer_revision": "test",
+                "direct": false,
+                "descriptor_rows": if compact { 7 } else { 3 },
+                "row_addresses": false,
+                "tile": [64, 256, 64, 256],
+                "blocks_per_sm": 1,
+                "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096 },
+                "buffers": {
+                    "rotation_up": {
+                        "shape": [routed, hidden],
+                        "dtype": "torch.float16",
+                        "bytes": routed * hidden * 2,
+                        "allocation": "rotation_up",
+                        "zero_on_create": false
+                    },
+                    "fc1": {
+                        "shape": [routed, width],
+                        "dtype": "torch.float16",
+                        "bytes": routed * width * 2,
+                        "allocation": "fc1",
+                        "zero_on_create": false
+                    },
+                    "fc2": {
+                        "shape": [routed, hidden],
+                        "dtype": "torch.float16",
+                        "bytes": routed * hidden * 2,
+                        "allocation": "rotation_up",
+                        "zero_on_create": false
+                    },
+                    "output": {
+                        "shape": [cap_usize, hidden],
+                        "dtype": "torch.bfloat16",
+                        "bytes": cap_usize * hidden * 2,
+                        "allocation": "output",
+                        "zero_on_create": false
+                    },
+                    "fc1_scratch": {
+                        "shape": [131072],
+                        "dtype": "torch.float32",
+                        "bytes": 524288,
+                        "allocation": "fc1_scratch",
+                        "zero_on_create": false
+                    },
+                    "fc2_scratch": {
+                        "shape": [262144],
+                        "dtype": "torch.float32",
+                        "bytes": 1048576,
+                        "allocation": "fc2_scratch",
+                        "zero_on_create": false
+                    },
+                    "workspace": {
+                        "shape": [194],
+                        "dtype": "torch.int32",
+                        "bytes": 776,
+                        "allocation": "workspace",
+                        "zero_on_create": true
+                    }
+                }
+            });
+            std::fs::write(
+                dir.join("v41_exl3.json"),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    (programs_json, pkg_root)
+}
+
+#[cfg(test)]
+mod mc_fitqp_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use cuteafd_core::spark_reply::SparkReplyFormats;
+    use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+    use cuteafd_loader_placement::plan::fitq_prefill;
+    use sha2::{Digest, Sha256};
+
+    use crate::families::nemochonk::{reply_ref, weights::RoutedBackend, workspace};
+    use crate::placement::families::nemochonk as recipe;
+    use cuteafd_loader_plan::plan::PlanInput;
+
     fn write_mc_fitqp_snapshot(
         dir: &Path,
         base_params: &Value,
         reply_ref_layers: Option<&[usize]>,
     ) -> NemoChonkConfig {
-        let mut params = base_params.clone();
-        params.as_object_mut().unwrap().remove("quantization");
-        params.as_object_mut().unwrap().remove("converted");
-        let cfg = NemoChonkConfig::from_params(&params).unwrap();
-        std::fs::create_dir_all(dir).unwrap();
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        write_mc_fitqp_snapshot_with_sha(dir, base_params, reply_ref_layers, &sha)
+    }
 
-        let keep_list = nemochonk_core::expected(&cfg, cfg.mtp.is_some());
-        let keep_names: BTreeSet<String> = keep_list.keys().cloned().collect();
+    #[test]
+    fn spark_exl3_bf16_owners_use_shared_singleton_package_computation_and_fail_closed() {
+        let ckpt = tempfile::tempdir().unwrap();
+        let flash_cfg = write_mc_fitqp_snapshot(ckpt.path(), &flash_params_json(), None);
+        let view = CheckpointView::select(ckpt.path(), CoreView::Original).unwrap();
+        let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+        let catalog = input.expert_catalog().unwrap();
+        let tiers = catalog.exl3().unwrap().decoder_tiers();
+        let kit = tempfile::tempdir().unwrap();
+        let (programs_json, pkg_root) =
+            write_synthetic_nemochonk_sm121_exl3_package(kit.path(), &flash_cfg, tiers, 2, false);
 
-        // Partition baseline consolidated tensors into:
-        // - shared native non-core / non-routed tensors (embeddings, norms, router, latent proj, GDP narrow, indexer, vision, mtp_linear/norms)
-        // - original keep-list BF16 weights (`keep_names`)
-        // - hybrid original native MXFP4 MTP experts (`mtp_layers.0.experts.*`)
-        // And replace trunk routed MXFP4 experts with FITQp `2.5+3.5` ungated `w1`/`w2` EXL3 modules.
-        let mut shared_tensors: Vec<Tensor> = Vec::new();
-        let mut shared_storage = serde_json::Map::new();
-        let mut original_mtp_experts: Vec<Tensor> = Vec::new();
-        for tensor in tensors_for_config(&cfg) {
-            let name = &tensor.0;
-            if keep_names.contains(name) {
-                continue;
-            }
-            if name.starts_with("layers.") && name.contains(".experts.") {
-                continue;
-            }
-            if name.starts_with("mtp_layers.0.experts.") {
-                original_mtp_experts.push(tensor);
-                continue;
-            }
-            shared_tensors.push(tensor);
-        }
+        let backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::Fitq,
+            tiers: tiers.to_vec(),
+            input_rotation: 512,
+        };
+        let executions = recipe::spark_executions_for(&flash_cfg, &backend, 64, 2752, 3).unwrap();
+        let geometry = recipe::geometry(&flash_cfg);
+        assert!(geometry.exl3_bf16_input());
+        assert!(!cuteafd_loader_plan::plan::layout::spark_slots::exl3_has_segments(
+            geometry, 3584, None, 2
+        ));
 
-        // Trunk routed EXL3 FITQp 2.5+3.5 experts (75% q3k2p5, 25% q2k3p5 -> 2.75 bpw).
-        let moe = &cfg.moe;
-        for &b in &cfg.moe_blocks() {
-            let sub = cfg.blocks[b].mixer_sublayer;
-            for e in 0..moe.num_experts {
-                let bits_key = if (b + e) % 4 == 0 { FITQ_Q2K3P5 } else { FITQ_Q3K2P5 };
-                let w1 = format!("layers.{sub}.experts.{e}.w1");
-                let w1_rot = fitq_input_rotation(&cfg, &w1, moe.expert_latent_dim);
-                shared_tensors.extend(fitq_module_tensors(
-                    &w1,
-                    moe.expert_hidden_dim,
-                    moe.expert_latent_dim,
-                    bits_key,
-                    w1_rot,
-                ));
-                shared_storage.insert(
-                    w1.clone(),
-                    fitq_storage_entry(&w1, bits_key, moe.expert_latent_dim, moe.expert_hidden_dim, w1_rot),
-                );
-                let w2 = format!("layers.{sub}.experts.{e}.w2");
-                shared_tensors.extend(fitq_module_tensors(
-                    &w2,
-                    moe.expert_latent_dim,
-                    moe.expert_hidden_dim,
-                    bits_key,
-                    128,
-                ));
-                shared_storage.insert(
-                    w2.clone(),
-                    fitq_storage_entry(&w2, bits_key, moe.expert_hidden_dim, moe.expert_latent_dim, 128),
-                );
-            }
-        }
+        // 1. Package-derived catalog computation equals direct manifest computation byte-for-byte.
+        let (cat_ws, policy) = workspace::spark_exl3_workspace_from_catalog(
+            catalog,
+            &flash_cfg,
+            2,
+            0,
+            &executions,
+            fitq_prefill::Request::Auto,
+            Some(&programs_json),
+        )
+        .unwrap();
+        assert_eq!(policy, fitq_prefill::Policy::Exact);
+        let manifests: Vec<Value> = cuteafd_core::EXL3_CAPACITIES
+            .iter()
+            .map(|&cap| {
+                serde_json::from_slice(
+                    &std::fs::read(pkg_root.join(format!("tp2-rank0/m{cap}/v41_exl3.json"))).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let from_manifests = workspace::spark_exl3_workspace_from_manifests(
+            &flash_cfg, &manifests, 3584, 2, false, &executions,
+        )
+        .unwrap();
+        assert_eq!(cat_ws, from_manifests);
 
-        // Write shared shard and compute MC shared_inventory_sha256.
-        let shared_shard = "shared-experts.safetensors";
-        write_safetensors(&dir.join(shared_shard), &shared_tensors);
-        let shared_names: BTreeSet<&str> = shared_tensors.iter().map(|t| t.0.as_str()).collect();
-        let mut sh = Sha256::new();
-        for name in &shared_names {
-            sh.update(format!("{name}\0{shared_shard}\n"));
-        }
-        let shared_digest = format!("{:x}", sh.finalize());
+        // Exact singleton math: package layout scratch + ONE BF16 input buffer + routes (zero segments, zero extra LUT).
+        let expected_exact = executions
+            .workspace_bytes(|extent| {
+                let caps = cuteafd_core::Exl3RowPolicy::for_geometry(geometry)
+                    .capacities(extent.capacity as usize)
+                    .unwrap();
+                let selected: Vec<Value> = caps
+                    .iter()
+                    .map(|&c| {
+                        manifests
+                            .iter()
+                            .find(|m| m["capacity"].as_u64() == Some(u64::from(c)))
+                            .unwrap()
+                            .clone()
+                    })
+                    .collect();
+                let scratch = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests(
+                    &selected,
+                    false,
+                    cuteafd_loader_placement::serving_capacity::Exl3Epilogue::Sum,
+                )
+                .unwrap()
+                .bytes()
+                .unwrap();
+                let io = u64::from(extent.capacity) * (1536 * 2 + 10 * 8);
+                let pinned_staging = u64::from(extent.staging_rows) * 10 * 8;
+                Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes { scratch, io, pinned_staging })
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(cat_ws, expected_exact);
 
-        // Compact MTP EXL3 FITQp 2.5+3.5 experts (shared across k8-compact & k6-compact).
-        let mut compact_mtp_experts: Vec<Tensor> = Vec::new();
-        let mut compact_mtp_storage = serde_json::Map::new();
-        if cfg.mtp.as_ref().is_some_and(|m| m.is_moe) {
-            for e in 0..moe.num_experts {
-                let bits_key = if e % 4 == 0 { FITQ_Q2K3P5 } else { FITQ_Q3K2P5 };
-                let w1 = format!("mtp_layers.0.experts.{e}.w1");
-                let w1_rot = fitq_input_rotation(&cfg, &w1, moe.expert_latent_dim);
-                compact_mtp_experts.extend(fitq_module_tensors(
-                    &w1,
-                    moe.expert_hidden_dim,
-                    moe.expert_latent_dim,
-                    bits_key,
-                    w1_rot,
-                ));
-                compact_mtp_storage.insert(
-                    w1.clone(),
-                    fitq_storage_entry(&w1, bits_key, moe.expert_latent_dim, moe.expert_hidden_dim, w1_rot),
-                );
-                let w2 = format!("mtp_layers.0.experts.{e}.w2");
-                compact_mtp_experts.extend(fitq_module_tensors(
-                    &w2,
-                    moe.expert_latent_dim,
-                    moe.expert_hidden_dim,
-                    bits_key,
-                    128,
-                ));
-                compact_mtp_storage.insert(
-                    w2.clone(),
-                    fitq_storage_entry(&w2, bits_key, moe.expert_hidden_dim, moe.expert_latent_dim, 128),
-                );
-            }
-            write_safetensors(&dir.join("compact-mtp-experts.safetensors"), &compact_mtp_experts);
-        }
+        // 2. Offline pre-export fallback also skips segments and charges ONE BF16 input buffer + routes.
+        let offline = workspace::spark_exl3_workspace(&flash_cfg, 3584, &executions).unwrap();
+        assert_eq!(offline.pinned_bytes, expected_exact.pinned_bytes);
 
-        let mut variants = Vec::new();
-        for (view, core_bits, core_key, suffix) in [
-            ("original", 16usize, 0usize, ""),
-            ("k8-compact", 8usize, 8usize, ".k8"),
-            ("k6-compact", 6usize, FITQ_Q4K6, ".k6"),
-        ] {
-            let index_name = format!("model{suffix}.safetensors.index.json");
-            let config_name = format!("config{suffix}.json");
-            let quant_name = format!("quantize_config{suffix}.json");
-            let core_shard = format!("core{suffix}.safetensors");
+        // 3. BudgetedPlanInput with workspace_manifest uses the exact package owners in placement.
+        let budgeted = BudgetedPlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+        let mut opts = plan_options(1, 2, 16, 64);
+        opts.vision = MediaMode::Off;
+        let layout = opts.layout.as_mut().unwrap();
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.prefill_rows = 2752;
+        layout.prefill_waves = 3;
+        layout.workspace_manifest = Some(programs_json.clone());
+        let report = budgeted.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+        assert!(report.placement_supported, "hints={:?}", report.hints);
+        let mem = report.memory_layout.as_ref().unwrap();
+        let spark0 = mem.devices.iter().find(|d| d.name() == "spark0").unwrap();
+        let exec_total: u64 = spark0
+            .items
+            .iter()
+            .filter(|i| i.group == "NemoChonk SM121 Spark EXL3/FITQ execution workspace and route staging")
+            .map(|i| i.bytes)
+            .sum();
+        assert_eq!(exec_total, cat_ws.device_bytes + cat_ws.pinned_bytes);
 
-            let mut core_tensors: Vec<Tensor> = Vec::new();
-            let mut core_names: Vec<String> = Vec::new();
-            let mut storage = shared_storage.clone();
-            let mut weight_map: BTreeMap<String, String> = shared_names
-                .iter()
-                .map(|&n| (n.to_owned(), shared_shard.to_owned()))
-                .collect();
-
-            if core_bits == 16 {
-                for (name, shape) in &keep_list {
-                    core_tensors.push(t(name.clone(), "BF16", shape));
-                    core_names.push(name.clone());
-                    weight_map.insert(name.clone(), core_shard.clone());
-                }
-                for mtp_t in &original_mtp_experts {
-                    core_names.push(mtp_t.0.clone());
-                    weight_map.insert(mtp_t.0.clone(), core_shard.clone());
-                    core_tensors.push(mtp_t.clone());
-                }
-            } else {
-                for (name, shape) in &keep_list {
-                    let stem = name.strip_suffix(".weight").unwrap();
-                    let in_rot = fitq_input_rotation(&cfg, stem, shape[1]);
-                    for tensor in fitq_module_tensors(stem, shape[0], shape[1], core_key, in_rot) {
-                        core_names.push(tensor.0.clone());
-                        weight_map.insert(tensor.0.clone(), core_shard.clone());
-                        core_tensors.push(tensor);
-                    }
-                    storage.insert(
-                        stem.to_owned(),
-                        fitq_storage_entry(stem, core_key, shape[1], shape[0], in_rot),
-                    );
-                }
-                for mtp_t in &compact_mtp_experts {
-                    core_names.push(mtp_t.0.clone());
-                    weight_map.insert(mtp_t.0.clone(), "compact-mtp-experts.safetensors".into());
-                }
-                storage.extend(compact_mtp_storage.clone());
-            }
-
-            write_safetensors(&dir.join(&core_shard), &core_tensors);
-            let mut qcfg = json!({
-                "quant_method": "exl3",
-                "format": "exl3",
-                "checkpoint_format": "exl3",
-                "method": "exl3",
-                "codebook": "fitq",
-                FITQ_FORMAT_KEY: FITQ_FORMAT_ROTATION,
-                "bits": 2.5,
-                "desc_act": false,
-                "group_size": -1,
-                "out_scales": "auto",
-                "pack_dtype": "int32",
-                "per_module_metadata": format!("{quant_name}:tensor_storage")
-            });
-            if core_bits != 16 {
-                qcfg["core_bits"] = json!(core_bits);
-                qcfg["head_bits"] = json!(core_bits);
-                qcfg["mtp_bits"] = json!(core_bits);
-            }
-            let mut view_cfg = params.clone();
-            view_cfg["quantization_config"] = qcfg.clone();
-            view_cfg["transformers_weights"] = json!(index_name);
-            let mut quant_doc = qcfg.clone();
-            quant_doc["tensor_storage"] = Value::Object(storage);
-
-            let mut hashes = BTreeMap::new();
-            for (fname, doc) in [
-                (&config_name, view_cfg),
-                (&quant_name, quant_doc),
-                (&index_name, json!({ "weight_map": weight_map })),
-            ] {
-                let bytes = serde_json::to_vec(&doc).unwrap();
-                hashes.insert(fname.clone(), format!("{:x}", Sha256::digest(&bytes)));
-                std::fs::write(dir.join(fname), bytes).unwrap();
-            }
-            core_names.sort();
-            let mut vh = Sha256::new();
-            vh.update(format!("cuteafd-mc-view-v1\0{view}\0{shared_digest}\0"));
-            for (fname, digest) in &hashes {
-                vh.update(format!("{fname}\0{digest}\n"));
-            }
-            variants.push(json!({
-                "name": view,
-                "index": index_name,
-                "config": config_name,
-                "quantize": quant_name,
-                "core_bits": core_bits,
-                "core_tensors": core_names,
-                "metadata_sha256": hashes,
-                "fingerprint": format!("{:x}", vh.finalize()),
-            }));
-        }
-
-        let mut mc_doc = json!({
-            "schema": "cuteafd-mc-v1",
-            "required_features": [FITQ_FEATURE],
-            "source": {
-                "repo": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
-                "revision": "418b84aa0a1f4c912fe220f544f515a44b259389"
-            },
-            "original_core_dtype": "BF16",
-            "shared_inventory_sha256": shared_digest,
-            "variants": variants,
-        });
-
-        if let Some(layers) = reply_ref_layers {
-            let mut sidecar = Vec::with_capacity(layers.len() * 2);
-            for &layer in layers {
-                let (mean_name, rows_name) =
-                    cuteafd_loader_placement::plan::checkpoint::mc::ReplyRef::tensor_names(layer);
-                sidecar.push(t(mean_name, "F32", &[moe.num_experts, moe.expert_hidden_dim]));
-                sidecar.push(t(rows_name, "I32", &[moe.num_experts]));
-            }
-            let sidecar_path = dir.join(REPLY_REF_FILE);
-            write_safetensors(&sidecar_path, &sidecar);
-            let sidecar_bytes = std::fs::read(&sidecar_path).unwrap();
-            let sidecar_sha = format!("{:x}", Sha256::digest(&sidecar_bytes));
-            mc_doc["reply_ref"] = json!({
-                "schema": REPLY_REF_SCHEMA,
-                "file": REPLY_REF_FILE,
-                "sha256": sidecar_sha,
-                "source": {
-                    "repo": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
-                    "revision": "418b84aa0a1f4c912fe220f544f515a44b259389"
-                },
-                "layers": layers,
-                "experts": moe.num_experts,
-                "intermediate": moe.expert_hidden_dim,
-                "dtype": "F32",
-                "min_rows": 64,
-                "calibration": {
-                    "dataset": {
-                        "repo_id": "test/calibration",
-                        "revision": "0123456789012345678901234567890123456789",
-                        "sha256sums_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                    },
-                    "tokens": 65536,
-                    "method": REPLY_REF_METHOD,
-                    "producer": { "commit": "0123456789abcdef0123456789abcdef01234567" }
-                }
-            });
-        }
-
-        std::fs::write(dir.join(MC_MANIFEST), serde_json::to_vec(&mc_doc).unwrap()).unwrap();
-        cfg
+        // 4. Malformed SM121 manifest (e.g. row_addresses=true or wrong activation) fails closed.
+        let bad_path = pkg_root.join("tp2-rank0/m1/v41_exl3.json");
+        let mut bad_doc: Value = serde_json::from_slice(&std::fs::read(&bad_path).unwrap()).unwrap();
+        bad_doc["row_addresses"] = json!(true);
+        std::fs::write(&bad_path, serde_json::to_vec_pretty(&bad_doc).unwrap()).unwrap();
+        assert!(
+            workspace::spark_exl3_workspace_from_catalog(
+                catalog,
+                &flash_cfg,
+                2,
+                0,
+                &executions,
+                fitq_prefill::Request::Auto,
+                Some(&programs_json),
+            )
+            .is_err(),
+            "malformed SM121 manifest must fail closed"
+        );
     }
 
     #[test]

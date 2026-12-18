@@ -748,17 +748,51 @@ impl FamilyModel for Model {
         if operand.input_scale.is_some() {
             return Err(format!("{stem}: unexpected input_scale on NemoChonk tensor"));
         }
-        let expected_companions: &[&str] = if is_bias { &[] } else { entry.companions };
-        if !operand
-            .companions
-            .iter()
-            .map(String::as_str)
-            .eq(expected_companions.iter().copied())
-        {
-            return Err(format!(
-                "{stem}: expected companions {expected_companions:?}, found {:?}",
-                operand.companions
-            ));
+        let exl3 = operand.exl3_codebook();
+        if let Some((_, codebook)) = exl3 {
+            if is_bias || !entry.companions.is_empty() {
+                return Err(format!(
+                    "{stem}: unexpected EXL3 encoding on tensor with companions {:?}",
+                    entry.companions
+                ));
+            }
+            let expected_exl3_companions: Vec<&str> = [codebook.marker(), "suh", "svh"]
+                .into_iter()
+                .chain((codebook == Exl3Codebook::Fitq).then_some("fitq_srow"))
+                .collect();
+            if !operand
+                .companions
+                .iter()
+                .map(String::as_str)
+                .eq(expected_exl3_companions.iter().copied())
+            {
+                return Err(format!(
+                    "{stem}: expected EXL3 companions {expected_exl3_companions:?}, found {:?}",
+                    operand.companions
+                ));
+            }
+            if let Some(declared) = self.exl3_codebook {
+                if codebook != declared {
+                    return Err(format!(
+                        "{stem}: EXL3 codebook {} does not match checkpoint codebook {}",
+                        codebook.marker(),
+                        declared.marker()
+                    ));
+                }
+            }
+        } else {
+            let expected_companions: &[&str] = if is_bias { &[] } else { entry.companions };
+            if !operand
+                .companions
+                .iter()
+                .map(String::as_str)
+                .eq(expected_companions.iter().copied())
+            {
+                return Err(format!(
+                    "{stem}: expected companions {expected_companions:?}, found {:?}",
+                    operand.companions
+                ));
+            }
         }
         let ok = if is_bias {
             operand.is_plain(&[Encoding::Bf16])
@@ -766,16 +800,19 @@ impl FamilyModel for Model {
             let base_stem = stem.strip_suffix(".weight").unwrap_or(stem);
             let compact_trellis = self.core_mode.is_trellis()
                 && core::compact_core_shape(&self.cfg, base_stem).is_some();
+            let exl3_core_bits_ok = exl3.is_some_and(|(bits, _)| {
+                matches!(self.core_mode, CoreNumericsMode::Exl3Compact { bits: want } if bits == usize::from(want))
+            });
             match entry.storage {
                 Storage::CoreLinear => {
-                    (compact_trellis && matches!(operand.encoding, Encoding::Exl3 { .. }))
+                    (compact_trellis && exl3_core_bits_ok)
                         || (!compact_trellis
                             && (operand.is_plain(&[Encoding::Bf16])
                                 || (self.cfg.supports_mxfp8_core()
                                     && is_bf16_with_qscale_block32(operand))))
                 }
                 Storage::PlainBf16 => {
-                    (compact_trellis && matches!(operand.encoding, Encoding::Exl3 { .. }))
+                    (compact_trellis && exl3_core_bits_ok)
                         || (!compact_trellis && operand.is_plain(&[Encoding::Bf16]))
                 }
                 Storage::VisionBf16 => operand.is_plain(&[Encoding::Bf16]),
@@ -784,7 +821,7 @@ impl FamilyModel for Model {
                     let is_exl3 = (base_stem.starts_with("layers.") && self.routed_is_exl3)
                         || (base_stem.starts_with("mtp_layers.") && self.mtp_routed_is_exl3);
                     if is_exl3 {
-                        matches!(operand.encoding, Encoding::Exl3 { .. })
+                        exl3.is_some()
                     } else {
                         is_mxfp4_block32(operand)
                     }

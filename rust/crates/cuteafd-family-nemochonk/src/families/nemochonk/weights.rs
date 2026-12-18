@@ -597,6 +597,30 @@ impl<'a> RankWeights<'a> {
         shapes
     }
 
+    pub fn fp8_trunk_body_shapes(&self) -> Vec<(usize, usize)> {
+        let mut shapes: Vec<(usize, usize)> = self
+            .fp8_shapes
+            .iter()
+            .filter(|(stem, _)| stem.as_str() != "output" && !stem.starts_with("mtp_layers."))
+            .map(|(_, &[n, k])| (k, n))
+            .collect();
+        shapes.sort_unstable();
+        shapes.dedup();
+        shapes
+    }
+
+    pub fn fp8_mtp_body_shapes(&self) -> Vec<(usize, usize)> {
+        let mut shapes: Vec<(usize, usize)> = self
+            .fp8_shapes
+            .iter()
+            .filter(|(stem, _)| stem.starts_with("mtp_layers."))
+            .map(|(_, &[n, k])| (k, n))
+            .collect();
+        shapes.sort_unstable();
+        shapes.dedup();
+        shapes
+    }
+
     pub fn has_fp8_head(&self) -> bool {
         self.fp8_shapes.contains_key("output")
     }

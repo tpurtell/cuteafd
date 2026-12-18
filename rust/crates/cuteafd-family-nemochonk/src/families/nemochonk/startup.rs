@@ -179,6 +179,37 @@ fn onboard_pin(setting: OnboardSetting, routed_layers: usize, has_sparks: bool) 
     }
 }
 
+/// Which expert CUDA module bundles to preload inside `InventoryPhase::PreWeight`.
+///
+/// MTP draft experts always run locally on `head_rank`, so EXL3 MTP modules preload even
+/// when trunk RTX onboarding is disabled (`onboard == 0` / `!onboard_may_run`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExpertModulePreloadPlan {
+    trunk_fp8: bool,
+    trunk_exl3_rows: Option<usize>,
+    mtp_fp8: bool,
+    mtp_exl3_rows: Option<usize>,
+}
+
+impl ExpertModulePreloadPlan {
+    fn resolve(
+        onboard_may_run: bool,
+        routed_backend: &RoutedBackend,
+        drafting: bool,
+        mtp_is_exl3: bool,
+        max_expert_rows: usize,
+        decode_rows: usize,
+    ) -> Self {
+        Self {
+            trunk_fp8: onboard_may_run && matches!(routed_backend, RoutedBackend::Mxfp4),
+            trunk_exl3_rows: (onboard_may_run && routed_backend.is_exl3())
+                .then_some(max_expert_rows),
+            mtp_fp8: drafting && !mtp_is_exl3,
+            mtp_exl3_rows: (drafting && mtp_is_exl3).then_some(decode_rows),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn settings(
     args: &ServeArgs,
@@ -188,6 +219,7 @@ fn settings(
     rtx_expert_workspace: Option<u64>,
     mtp_expert_workspace: Option<u64>,
     trellis_plan: Option<workspace::TrellisScratchBytes>,
+    spark_exl3_workspaces: Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>,
 ) -> recipe::Settings {
     let context = resolved.context as u64;
     let pinned = args.engine.max_context.is_some_and(|t| t > 0);
@@ -222,6 +254,7 @@ fn settings(
         trellis_scratch: trellis_plan.map(|t| vec![t.body]),
         head_trellis_scratch: trellis_plan.map(|t| t.head),
         mtp_trellis_scratch: trellis_plan.map(|t| t.mtp),
+        spark_exl3_workspaces,
     }
 }
 
@@ -454,6 +487,36 @@ pub(super) fn with_runtime<T>(
     } else {
         None
     };
+    let spark_exl3_ws = if !peers.is_empty() && routed_backend.is_exl3() {
+        let executions = recipe::spark_executions_for(
+            cfg,
+            &routed_backend,
+            resolved.decode_rows as u64,
+            resolved.prefill.unit_rows,
+            resolved.prefill.waves,
+        )?;
+        let mut per_rank = Vec::with_capacity(peers.len());
+        for rank in 0..peers.len() {
+            let (ws, policy) = workspace::spark_exl3_workspace_from_catalog(
+                catalog,
+                cfg,
+                peers.len(),
+                rank,
+                &executions,
+                resolved.fitq_prefill,
+                Some(args.manifest.as_path()),
+            )?;
+            ensure!(
+                policy == resolved.routed_prefill,
+                "NemoChonk Spark EXL3 rank {rank} priced routed prefill {policy} differs from admitted {}",
+                resolved.routed_prefill
+            );
+            per_rank.push(ws);
+        }
+        Some(per_rank)
+    } else {
+        None
+    };
     let settings = settings(
         args,
         cfg,
@@ -462,11 +525,21 @@ pub(super) fn with_runtime<T>(
         rtx_expert_ws,
         mtp_expert_ws,
         trellis_plan,
+        spark_exl3_ws,
     );
 
+    let preload_plan = ExpertModulePreloadPlan::resolve(
+        onboard_may_run,
+        &routed_backend,
+        drafting,
+        mtp_is_exl3,
+        max_expert_rows,
+        resolved.decode_rows,
+    );
     let mut preloaded_trunk_fp8 = None;
     let mut preloaded_trunk_exl3 = None;
     let mut preloaded_mtp_fp8 = None;
+    let mut preloaded_mtp_exl3 = None;
     let inventory =
         RuntimeInventory::measure(&library, &physical, InventoryPhase::PreWeight, |_| {
             progs.load_matching(|name| names.contains(name))?;
@@ -475,25 +548,31 @@ pub(super) fn with_runtime<T>(
                     .v41_compact_reducer()?
                     .require_plane_reduction(u32::try_from(peers.len())?)?;
             }
-            if onboard_may_run {
-                match &routed_backend {
-                    RoutedBackend::Mxfp4 => {
-                        preloaded_trunk_fp8 = Some(experts::preload_modules(&args.native_lib, 1)?);
-                    }
-                    RoutedBackend::Exl3 { .. } => {
-                        let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
-                        preloaded_trunk_exl3 = Some(Exl3Tp2::preload_whole_modules(
-                            device0,
-                            pkg,
-                            max_expert_rows,
-                            geom,
-                            RtxSelectionPolicy::CanonicalDecode,
-                        )?);
-                    }
-                }
+            if preload_plan.trunk_fp8 {
+                preloaded_trunk_fp8 = Some(experts::preload_modules(&args.native_lib, 1)?);
             }
-            if drafting && !mtp_is_exl3 {
+            if let Some(rows) = preload_plan.trunk_exl3_rows {
+                let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
+                preloaded_trunk_exl3 = Some(Exl3Tp2::preload_whole_modules(
+                    device0,
+                    pkg,
+                    rows,
+                    geom,
+                    RtxSelectionPolicy::CanonicalDecode,
+                )?);
+            }
+            if preload_plan.mtp_fp8 {
                 preloaded_mtp_fp8 = Some(experts::preload_modules(&args.native_lib, 1)?);
+            }
+            if let Some(rows) = preload_plan.mtp_exl3_rows {
+                let pkg = exl3_pkg.as_deref().expect("resolved exl3 package");
+                preloaded_mtp_exl3 = Some(Exl3Tp2::preload_whole_modules(
+                    device0,
+                    pkg,
+                    rows,
+                    geom,
+                    RtxSelectionPolicy::CanonicalDecode,
+                )?);
             }
             Ok(())
         })?;
@@ -676,6 +755,7 @@ pub(super) fn with_runtime<T>(
                 cfg.moe.expert_latent_dim,
                 resolved.decode_rows,
                 mtp_budget,
+                preloaded_mtp_exl3.take(),
             )?
         } else {
             let mtp_fp8 = hybrid_mtp_fp8
@@ -703,6 +783,7 @@ pub(super) fn with_runtime<T>(
         (Some(mtp_w), Some(mtp_exp))
     } else {
         drop(preloaded_mtp_fp8);
+        drop(preloaded_mtp_exl3);
         (None, None)
     };
 
@@ -1105,6 +1186,7 @@ mod tests {
             trellis_scratch: None,
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
+            spark_exl3_workspaces: None,
         };
         let budgets = vec![
             recipe::planned_budget(0, 96u64 << 30),
@@ -1223,5 +1305,323 @@ mod tests {
         assert!(admission.reconcile_for_test(&make_reports(0, 0, 0, "sm_120", 48)).is_err());
         assert!(admission.reconcile_for_test(&make_reports(0, 0, 0, "sm_121", 47)).is_err());
         Ok(())
+    }
+
+    /// Review #3393 Blocker #3: BF16-ingress EXL3 Spark execution owners derive directly from the
+    /// shared `spark_slots` package computation (skipping segments; singleton package layout plus
+    /// ONE BF16 input buffer and routes), match actual `Exl3Worker` singleton allocation bytes
+    /// byte-for-byte, and reconcile fail-closed through `SparkAdmission`.
+    #[test]
+    fn spark_admission_exl3_bf16_reconciles_package_owners_and_worker_receipts_fail_closed() -> Result<()> {
+        use crate::shared::experts::exl3::execution::{
+            Exl3Epilogue, Exl3InputFormat, Exl3ReductionPlan, Exl3Workspace,
+        };
+        use cuteafd_core::expert_geometry::{
+            ModelAdmissionResponse, RuntimeSample, SparkRuntimeDetail, SparkRuntimeInventory,
+        };
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            flash_params_json, write_mc_fitqp_snapshot_with_sha,
+            write_synthetic_nemochonk_sm121_exl3_package,
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        use cuteafd_loader_placement::plan::fitq_prefill;
+        use sha2::{Digest, Sha256};
+
+        let ckpt = tempfile::tempdir()?;
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let _ = write_mc_fitqp_snapshot_with_sha(ckpt.path(), &flash_params_json(), None, &sha);
+        let view = CheckpointView::select(ckpt.path(), CoreView::Original)?;
+        let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
+        let cfg = NemoChonkConfig::from_params(&input.checkpoint().config)?;
+        let catalog = input.expert_catalog()?;
+        let geom = geometry(&cfg, catalog)?;
+        let tiers = catalog.exl3().context("expected EXL3 catalog")?.decoder_tiers();
+
+        let kit = tempfile::tempdir()?;
+        let (programs_json, pkg_root) =
+            write_synthetic_nemochonk_sm121_exl3_package(kit.path(), &cfg, tiers, 2, false);
+
+        let inv = plan::header_inventory_for(
+            &cfg,
+            &input,
+            cuteafd_loader_nemochonk::families::nemochonk::config::CoreNumericsMode::Bf16,
+            true,
+            1,
+            2,
+        )?;
+        assert_eq!(inv.spark_ingress(), cuteafd_core::SparkIngress::Bf16);
+        let onboard = 8usize;
+        let executions = recipe::spark_executions_for(&cfg, &inv.routed_backend, 64, 2752, 3)?;
+
+        // Derive exact per-rank Spark execution owners from the installed SM121 package (as startup.rs does).
+        let mut spark_exl3_ws = Vec::with_capacity(2);
+        for rank in 0..2 {
+            let (ws, policy) = workspace::spark_exl3_workspace_from_catalog(
+                catalog,
+                &cfg,
+                2,
+                rank,
+                &executions,
+                fitq_prefill::Request::Auto,
+                Some(programs_json.as_path()),
+            )?;
+            assert_eq!(policy, fitq_prefill::Policy::Exact);
+            spark_exl3_ws.push(ws);
+        }
+
+        // Independently compute the ACTUAL Spark worker singleton allocation bytes (`Exl3Worker::plan_for_input`)
+        // from the rank's on-disk `m*/v41_exl3.json` directories and assert byte-for-byte equality.
+        let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geom);
+        let mut worker_receipts = Vec::with_capacity(2);
+        for rank in 0..2 {
+            let rank_dir = pkg_root.join(format!("tp2-rank{rank}"));
+            let worker_ws = executions
+                .workspace_bytes(|extent| {
+                    let caps = policy.capacities(extent.capacity as usize)?;
+                    let dirs: Vec<_> = caps.iter().map(|&c| rank_dir.join(format!("m{c}"))).collect();
+                    Exl3ReductionPlan::new(&dirs)?;
+                    let scratch = u64::try_from(Exl3Workspace::plan(
+                        &dirs,
+                        Exl3InputFormat::Bf16,
+                        Exl3Epilogue::Sum,
+                    )?)?;
+                    let io = u64::from(extent.capacity)
+                        * (u64::from(geom.hidden) * 2 + u64::from(geom.topk) * 8);
+                    let pinned_staging = u64::from(extent.staging_rows) * u64::from(geom.topk) * 8;
+                    Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes {
+                        scratch,
+                        io,
+                        pinned_staging,
+                    })
+                })?
+                .context("Spark worker receipt overflow")?;
+            assert_eq!(spark_exl3_ws[rank], worker_ws);
+            worker_receipts.push((worker_ws.device_bytes, worker_ws.pinned_bytes));
+        }
+
+        let settings = recipe::Settings {
+            context: p::Context::resolve(262_144, Some(262_144)),
+            pool: Some(262_144),
+            target: None,
+            slots: 16,
+            marks: 2,
+            decode_rows: 64,
+            device_sampling: true,
+            prefill: p::PrefillShape { rows: 2752, waves: 3 },
+            kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats::DEFAULT,
+            onboard: p::Pin::Exact(onboard as u64),
+            mtp: true,
+            vision: MediaMode::Off,
+            graphs: false,
+            host_prefix: None,
+            replies: Default::default(),
+            weight_limit: None,
+            peer_diagnostics: false,
+            rtx_expert_workspace: None,
+            mtp_expert_workspace: None,
+            fitq_prefill: fitq_prefill::Request::Auto,
+            trellis_scratch: None,
+            head_trellis_scratch: None,
+            mtp_trellis_scratch: None,
+            spark_exl3_workspaces: Some(spark_exl3_ws.clone()),
+        };
+        let budgets = vec![
+            recipe::planned_budget(0, 96u64 << 30),
+            recipe::spark_budget(0, 115u64 << 30),
+            recipe::spark_budget(1, 115u64 << 30),
+            p::Budget {
+                id: "host".into(),
+                locations: vec![p::Location::HOST, p::Location::PINNED],
+                physical_bytes: 256u64 << 30,
+                logical_bytes: 256u64 << 30,
+                headroom: 26u64 << 30,
+                baseline: p::Baseline::Sampled {
+                    free: 200u64 << 30,
+                    phase: p::Phase::Load,
+                    source: "test".into(),
+                },
+            },
+        ];
+        let (solved, _) = recipe::solve(&cfg, &inv, &settings, budgets)
+            .map_err(|r| anyhow::anyhow!("{r}"))?;
+        let owners = recipe::spark_execution_owners(&solved, 2, onboard)?;
+        assert_eq!(owners, spark_exl3_ws);
+
+        let trunk_sublayers: Vec<usize> = cfg
+            .moe_blocks()
+            .iter()
+            .map(|&b| cfg.blocks[b].mixer_sublayer)
+            .collect();
+        let working = SparkWorkingSet {
+            rtx_layers: trunk_sublayers[..onboard].to_vec(),
+            spark_layers: trunk_sublayers[onboard..].to_vec(),
+            spark_ranks: 2,
+            prefill_lanes: 1,
+        };
+        let link_layout = recipe::spark_link_for(&cfg, 2, &settings, inv.spark_ingress())
+            .map_err(|r| anyhow::anyhow!("{r}"))?
+            .into_iter()
+            .next()
+            .context("missing Spark link layout")?;
+        let model = ModelAdmission::for_clients(
+            geom,
+            link_layout.geometry().endpoints.endpoint,
+            link_layout.geometry().endpoints.rings,
+            1,
+            executions,
+        )?;
+        // Production `SparkAdmission::plan_view` accepts the EXL3/FITQ companions and fails closed
+        // specifically on the pre-export `missing Spark package recipe` guard until SparkInfer #923 lands.
+        let pre_export_err = SparkAdmission::plan_view(
+            &view,
+            geom,
+            Some(catalog),
+            &working,
+            2,
+            model.clone(),
+            None,
+        )
+        .err()
+        .context("pre-export NemoChonk EXL3 plan_view must fail closed")?;
+        let pre_export_msg = format!("{pre_export_err:#}");
+        assert!(
+            pre_export_msg.contains("missing Spark package recipe"),
+            "expected pre-export MissingPackage refusal after EXL3 companion acceptance, got: {pre_export_msg}"
+        );
+
+        let admission = SparkAdmission::plan_pre_export_exl3_for_test(
+            &view,
+            geom,
+            catalog,
+            &working,
+            2,
+            model,
+        )?
+        .with_fitq_prefill(Some(catalog), fitq_prefill::Policy::Exact)
+        .with_execution_owners(owners)?;
+        let expected = recipe::expected_spark_assignments(&cfg, &inv, &settings, onboard)
+            .map_err(|r| anyhow::anyhow!("{r}"))?;
+        admission.verify_assignment_bytes(&expected)?;
+
+        let make_reports = |dev_delta: u64, pin_delta: u64, res_delta: u64, arch: &str, sms: u32| {
+            admission
+                .assignments_for_test()
+                .iter()
+                .enumerate()
+                .map(|(rank, a)| ModelAdmissionResponse {
+                    rank: a.rank,
+                    resident_bytes: a.resident_bytes + res_delta,
+                    slices: a.slices.clone(),
+                    mapped_ring_bytes: a.io.mapped_rings,
+                    host_exchange_bytes: a.io.host_exchange,
+                    row_indices_bytes: a.io.row_indices,
+                    runtime: SparkRuntimeInventory {
+                        sample: RuntimeSample {
+                            device: 0,
+                            arch: arch.into(),
+                            sms,
+                            driver: "13.0".into(),
+                            total_bytes: 130_594_156_544,
+                            free_bytes: 116_069_015_552,
+                            context_bytes: 8_090_367_248,
+                            module_bytes: 0,
+                        },
+                        workspace_bytes: worker_receipts[rank].0 + dev_delta,
+                        pinned_workspace_bytes: worker_receipts[rank].1 + pin_delta,
+                        detail: SparkRuntimeDetail::default(),
+                    },
+                    remote_engram: Default::default(),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Exact Spark worker singleton receipts reconcile cleanly; any drift fails closed.
+        admission.reconcile_for_test(&make_reports(0, 0, 0, "sm_121", 48))?;
+        assert!(admission.reconcile_for_test(&make_reports(1, 0, 0, "sm_121", 48)).is_err());
+        assert!(admission.reconcile_for_test(&make_reports(0, 1, 0, "sm_121", 48)).is_err());
+        assert!(admission.reconcile_for_test(&make_reports(0, 0, 1, "sm_121", 48)).is_err());
+        assert!(admission.reconcile_for_test(&make_reports(0, 0, 0, "sm_120", 48)).is_err());
+        assert!(admission.reconcile_for_test(&make_reports(0, 0, 0, "sm_121", 47)).is_err());
+        Ok(())
+    }
+
+    /// Review #3393 Important #4: EXL3 MTP draft modules preload during `PreWeight` inventory even
+    /// when trunk onboarding is zero (`RTX_EXPERT_LAYERS=0` with Sparks), and `experts::MtpExpertsBackend::load_exl3`
+    /// consumes the preloaded modules via `execution_with_modules` with zero late module loads.
+    #[test]
+    fn exl3_mtp_draft_modules_preload_even_with_zero_onboard() {
+        let exl3 = RoutedBackend::Exl3 {
+            codebook: cuteafd_loader_io::Exl3Codebook::Fitq,
+            tiers: vec![1032, 1023],
+            input_rotation: 512,
+        };
+        // Zero trunk onboarding (`onboard_may_run = false`, e.g. RTX_EXPERT_LAYERS=0 with Sparks):
+        // trunk EXL3 is skipped, while EXL3 MTP draft modules STILL preload at `decode_rows`.
+        let zero_onboard = ExpertModulePreloadPlan::resolve(false, &exl3, true, true, 2752, 64);
+        assert_eq!(
+            zero_onboard,
+            ExpertModulePreloadPlan {
+                trunk_fp8: false,
+                trunk_exl3_rows: None,
+                mtp_fp8: false,
+                mtp_exl3_rows: Some(64),
+            }
+        );
+
+        // Wide decode rows (128) with zero onboard still preloads MTP EXL3 at 128.
+        let zero_onboard_wide = ExpertModulePreloadPlan::resolve(false, &exl3, true, true, 2752, 128);
+        assert_eq!(zero_onboard_wide.trunk_exl3_rows, None);
+        assert_eq!(zero_onboard_wide.mtp_exl3_rows, Some(128));
+
+        // Non-zero onboarding preloads both trunk (at max_expert_rows) and MTP (at decode_rows).
+        let with_onboard = ExpertModulePreloadPlan::resolve(true, &exl3, true, true, 2752, 64);
+        assert_eq!(
+            with_onboard,
+            ExpertModulePreloadPlan {
+                trunk_fp8: false,
+                trunk_exl3_rows: Some(2752),
+                mtp_fp8: false,
+                mtp_exl3_rows: Some(64),
+            }
+        );
+
+        // Hybrid MC (EXL3 trunk, MXFP4 MTP) with zero onboard preloads only MXFP4 MTP.
+        let hybrid = ExpertModulePreloadPlan::resolve(false, &exl3, true, false, 2752, 64);
+        assert_eq!(
+            hybrid,
+            ExpertModulePreloadPlan {
+                trunk_fp8: false,
+                trunk_exl3_rows: None,
+                mtp_fp8: true,
+                mtp_exl3_rows: None,
+            }
+        );
+
+        // Drafting disabled with zero onboard preloads nothing.
+        let no_draft = ExpertModulePreloadPlan::resolve(false, &exl3, false, true, 2752, 64);
+        assert_eq!(
+            no_draft,
+            ExpertModulePreloadPlan {
+                trunk_fp8: false,
+                trunk_exl3_rows: None,
+                mtp_fp8: false,
+                mtp_exl3_rows: None,
+            }
+        );
+
+        // Guard against regressions back to late `weights.execution()` in `experts.rs`.
+        let experts_src = include_str!("experts.rs");
+        let load_exl3_body = experts_src
+            .split("pub fn load_exl3(")
+            .nth(1)
+            .expect("MtpExpertsBackend::load_exl3")
+            .split("pub fn workspace_bytes(")
+            .next()
+            .expect("load_exl3 body");
+        assert!(
+            load_exl3_body.contains("weights.execution_with_modules(preloaded)?")
+                && !load_exl3_body.contains("weights.execution()?"),
+            "MtpExpertsBackend::load_exl3 must bind preloaded modules, never load late"
+        );
     }
 }

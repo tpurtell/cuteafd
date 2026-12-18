@@ -266,6 +266,7 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
         "glm5" => "glm", "glm5_flash" => "glmf", "kimi_k3" | "kimi_k31" => "kimik3",
         "muse_spark" => "muse", "mistral_large4" => "ml4", "deepseek_v4" => "dsv4p",
         "hy4_flash" => "hy4f", "ernie55_flash" => "ernie55f", "qwen4_moe" => "qwen4moe",
+        "nemochonk" => geometry.family().context("NemoChonk EXL3 geometry has no Spark package family")?,
         other => other,
     };
     let exl3 = catalog.exl3().context("EXL3 worker needs its catalog")?;
@@ -284,8 +285,12 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     let decoder_tiers = exl3.decoder_tiers();
     let layout = recipe.required_layouts.get(rank).context("EXL3 worker rank outside recipe")?;
     if let Some(root) = cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package(catalog, manifest, layout)? {
-        let fitq_prefill = catalog.routed_prefill(requested,
-            cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8(&root)?)?;
+        let fitq_prefill = if family == "nemochonk" {
+            requested.routed_for_spark_tiers(Some(codebook), decoder_tiers, false, false)?
+        } else {
+            catalog.routed_prefill(requested,
+                cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8(&root)?)?
+        };
         log_spark_prefill(codebook, extent.capacity, requested, fitq_prefill, &root.display());
         let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
         anyhow::ensure!(capacities.last() == Some(&extent.compiled), "EXL3 retained exports differ from owner extent");
@@ -465,8 +470,53 @@ fn validate_exl3_owner_manifests(
                 check_activations("Qwen4 MoE", cb, m, width, cap, fitq_prefill)?;
             }
         }
+    } else if geometry.same_shape(&cuteafd_core::ExpertGeometry::NEMOCHONK_NANO)
+        || geometry.same_shape(&cuteafd_core::ExpertGeometry::NEMOCHONK_FLASH)
+    {
+        for (m, &cap) in manifests.iter().zip(capacities) {
+            anyhow::ensure!(
+                m["compute"] == serde_json::json!([12, 1])
+                    && m["physical_sms"] == 48
+                    && m["sms"] == 48
+                    && m["intermediate"] == u64::from(width)
+                    && m["output_dtype"] == "bf16"
+                    && m.get("input_format").is_none_or(|v| v == "bf16")
+                    && m["activation"] == "clamped_relu2"
+                    && (m["descriptor_rows"] == 7) == compact
+                    && !m["row_addresses"].as_bool().unwrap_or(false)
+                    && tiers.is_none_or(|t| m["bits"] == serde_json::json!(t)),
+                "invalid NemoChonk SM121 EXL3 manifest for width{width}/m{cap}"
+            );
+            if let Some(cb) = codebook {
+                cb.check_aot_manifest(m)?;
+                check_activations("NemoChonk", cb, m, width, cap, fitq_prefill)?;
+            }
+        }
     }
     Ok(())
+}
+
+/// Singleton (non-segmented) EXL3 Spark owner bytes: package-derived scratch slab,
+/// one input plane (`BF16` when `geometry.exl3_bf16_input()`, else `FP8 K32`) plus routes at
+/// `extent.capacity`, and per-unit pinned route staging (`extent.staging_rows`).
+pub fn exl3_singleton_owner_bytes(
+    scratch: u64,
+    geometry: cuteafd_core::ExpertGeometry,
+    extent: cuteafd_core::OwnerExtent,
+) -> anyhow::Result<cuteafd_core::OwnerBytes> {
+    let hidden = u64::from(geometry.hidden);
+    let input_row = if geometry.exl3_bf16_input() { hidden * 2 } else { hidden * 33 / 32 };
+    let route_io = u64::from(extent.capacity)
+        .checked_mul(u64::from(geometry.topk) * 8)
+        .context("EXL3 owner route I/O overflow")?;
+    let io = u64::from(extent.capacity)
+        .checked_mul(input_row)
+        .and_then(|v| v.checked_add(route_io))
+        .context("EXL3 owner I/O overflow")?;
+    let pinned_staging = u64::from(extent.staging_rows)
+        .checked_mul(u64::from(geometry.topk) * 8)
+        .context("EXL3 owner route staging overflow")?;
+    Ok(cuteafd_core::OwnerBytes { scratch, io, pinned_staging })
 }
 
 /// Shared EXL3 owner bytes for manifest-backed Spark owners (`ml4`, `muse`,
@@ -521,12 +571,7 @@ fn exl3_manifest_owner_bytes(
             .context("EXL3 merged-wave descriptor overflow")?;
         return Ok(cuteafd_core::OwnerBytes { scratch, io, pinned_staging });
     }
-    let scratch = layout.bytes()?;
-    let io = u64::from(extent.capacity)
-        .checked_mul(input_row)
-        .and_then(|v| v.checked_add(route_io))
-        .context("EXL3 owner I/O overflow")?;
-    Ok(cuteafd_core::OwnerBytes { scratch, io, pinned_staging: pinned_routes })
+    exl3_singleton_owner_bytes(layout.bytes()?, geometry, extent)
 }
 
 /// Merge a calibrated EXL3 prefill owner's waves into `bytes`: the segment
@@ -558,6 +603,18 @@ pub fn exl3_merge_calibrated_waves(
         .checked_add(decoded)?;
     bytes.pinned_staging = bytes.pinned_staging.checked_add(u64::from(extent.staging_rows) * 16)?;
     Some(())
+}
+
+/// Shared EXL3 Spark owner bytes derived directly from a rank's retained SM121 package manifests.
+pub fn exl3_package_owner_bytes_from_manifests(
+    manifests: &[serde_json::Value],
+    geometry: cuteafd_core::ExpertGeometry,
+    width: u32,
+    world: usize,
+    compact: bool,
+    extent: cuteafd_core::OwnerExtent,
+) -> anyhow::Result<cuteafd_core::OwnerBytes> {
+    exl3_owner_bytes_from_manifests(manifests, geometry, width, world, compact, extent)
 }
 
 fn exl3_owner_bytes_from_manifests(
@@ -661,7 +718,7 @@ fn calibrated_exl3_prefill(family: &str) -> Option<u64> {
     match family {
         "glm5_flash" => Some(611 * (1 << 20)),
         "deepseek_v4" => Some(815 * (1 << 20)),
-        "deepseek_v41" => None,
+        "deepseek_v41" | "nemochonk" => None,
         "kimi_k3" => Some(cuteafd_loader_placement::family_options::KIMI_SPARK_SLOT_BYTES),
         other => Some(spark_slot_bytes(other, 4096)).filter(|&bytes| bytes > 0),
     }

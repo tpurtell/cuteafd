@@ -18,7 +18,7 @@ set(CUTEAFD_FAMILY_PROGRAMS OFF)
 if(CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR
    CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_LING3_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR
    CUTEAFD_ENABLE_MUSE_AOT OR CUTEAFD_ENABLE_ML4_AOT OR CUTEAFD_ENABLE_MINIMAX_AOT OR
-   CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_ENABLE_INKLING2_MINI_AOT)
+   CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_ENABLE_INKLING2_MINI_AOT OR CUTEAFD_ENABLE_NEMOCHONK_AOT)
   set(CUTEAFD_FAMILY_PROGRAMS ON)
 endif()
 if(CUTEAFD_CUDA_ARCHITECTURES MATCHES "^120")
@@ -295,6 +295,19 @@ if(CUTEAFD_EXLR8_ROLE STREQUAL "coordinator" AND CUTEAFD_EXPERT_FAMILIES MATCHES
     endif()
   endif()
 endif()
+if(CUTEAFD_ENABLE_NEMOCHONK_AOT)
+  # NemoChonk MC compact core views (k8-compact, k6-compact, fp8-compact, #993):
+  # export NemoChonk K6/K8 dense trellis shapes and block-128 FP8 projections
+  # through the shared coordinator table (opt-in, SM120 only).
+  list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES nemochonk)
+  if(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)")
+    if(CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
+      set(CUTEAFD_PROGRAM_GEOMETRY "dense_trellis_k6")
+    else()
+      set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},dense_trellis_k6")
+    endif()
+  endif()
+endif()
 set(CUTEAFD_DSV4_DIR "${CMAKE_CURRENT_BINARY_DIR}/dsv4_programs")
 string(TOLOWER "${CUTEAFD_CONTEXT_SPLIT_AOT}" context_split_aot)
 if(NOT context_split_aot MATCHES "^(off|on|only)$")
@@ -315,6 +328,9 @@ if(context_split_aot STREQUAL "only")
   endif()
   if(CUTEAFD_ENABLE_QWEN4_MOE_AOT)
     message(FATAL_ERROR "Qwen4 MoE programs cannot be exported with context-split ONLY")
+  endif()
+  if(CUTEAFD_ENABLE_NEMOCHONK_AOT)
+    message(FATAL_ERROR "NemoChonk dense/FP8 core programs cannot be exported with context-split ONLY")
   endif()
   # ONLY has no family/TP2/native companions; the exporter accepts K1 bases.
   string(REPLACE "," ";" context_geometries "${CUTEAFD_PROGRAM_GEOMETRY}")

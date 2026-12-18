@@ -2017,12 +2017,12 @@ impl<'a> Exl3Execution<'a> {
         library.copy_h2d(lut_buffer.buffer, &lut)?;
         pointers.insert("trellis_lut_ptr".into(), lut_buffer.buffer);
         storage.push(lut_buffer);
+        let gated = meta.is_gated();
         let wide = bound().filter_map(|weight| weight.input_mix().map(|mix| mix.rotation)).collect::<BTreeSet<_>>();
         if !wide.is_empty() {
-            for weight in bound() { weight.prepare_wide_input(library, meta.hidden)?; }
+            for weight in bound() { weight.prepare_wide_input(library, meta.hidden, gated)?; }
         }
         let mut layers = Vec::with_capacity(members.len());
-        let gated = meta.is_gated();
         for weight in bound() {
             let mut pointers = pointers.clone();
             for (target, source) in [

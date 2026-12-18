@@ -473,8 +473,8 @@ def test_glmf_fitq_plain8_takes_the_fused_k8_and_live_programs_on_a_tree_that_fu
 
 
 def _glmf_build(monkeypatch):
-    """Every dense family but Ergo (static) and Qwen4 MoE (the other FITQ core family)."""
-    return tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f not in ("ergo", "qwen4moe"))
+    """Every dense family but Ergo (static) and the other FITQ core families (Qwen4 MoE, NemoChonk)."""
+    return tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"] if f not in ("ergo", "qwen4moe", "nemochonk"))
 
 
 def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=False, wide=False):
@@ -1427,4 +1427,69 @@ def test_stage2_mul1_lm_heads_sm120_exact_inventory_and_zero_collateral_churn(mo
             assert helpers_ns["v41_fused_xrot_elems"](128, k, prt) * 2 == 128 * k * 2
             assert helpers_ns["v41_fused_partial_floats"](128, n, splits, 8, 8) * 4 == 4
             assert helpers_ns["v41_fused_counter_ints"](n, splits, 8, 8, 1) * 4 == 4
+
+
+def test_nemochonk_dense_trellis_fitq_wide_mix_and_zero_collateral_drift(monkeypatch):
+    """#993 NemoChonk MC dense trellis K6/K8 shapes cover Nano + Flash TP1/TP2 with F32 vocab
+    heads (262144), FITQ t6/plain8/q4k6, wide rotations + shared-expert input_mix programs,
+    A8 prefill (excluding heads), and zero drift on existing families."""
+    plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True, wide=False)
+    wide = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True, wide=True)
+
+    shapes = wide["NEMOCHONK_SHAPES"]
+    assert len(shapes) == 38
+    assert len(wide["shapes_for"](("nemochonk",))) == 76
+    assert sorted(item[0] for item in shapes if wide["output_dtype"](*item[1:4]) == "f32") == [
+        "nemochonk_flash_lm_head",
+        "nemochonk_nano_lm_head",
+    ]
+
+    # Standalone NemoChonk wide build: every policy backs onto exported programs, heads skip A8,
+    # Flash uses r512 (dsa_o r4096), Nano uses r1024 (gdp_o r512, dsa_o r4096), and no
+    # input_mix_program is emitted (routed experts read latent dim, not hidden dim).
+    wide_progs = wide["programs"](families=("nemochonk",), input_dtype="bf16")
+    wide_names = {p[0] for p in wide_progs}
+    assert len(wide_names) == len(wide_progs)
+    wide_policies = wide["row_policies"](("nemochonk",))
+    wide_rows = [p for p in wide_policies if "rotation" in p]
+    assert wide_rows
+    rotations = set()
+    for p in wide_rows:
+        assert p["codebook"].startswith("fitq")
+        assert "input_mix_program" not in p
+        rotations.add((p["input_features"], p["rotation"]))
+        for key in ("native_input", "native_program", "output_program",
+                    "fused_program", "a8_input_program", "a8_program"):
+            if key in p:
+                assert p[key] in wide_names, (p["shape"], key, p[key])
+        if p["output_features"] == 262144:
+            assert "a8_program" not in p and "a8_input_program" not in p
+    assert rotations == {(5632, 512), (2560, 512), (8192, 4096), (3072, 1024), (1536, 512), (4096, 4096)}
+    assert {
+        "trellis_input_k5632_r512_bf16",
+        "trellis_input_k3072_r1024_bf16",
+        "trellis_input_k8192_r4096_bf16",
+        "trellis_input_k4096_r4096_bf16",
+        "trellis_input_k2560_r512_bf16",
+        "trellis_input_k1536_r512_bf16",
+    } <= wide_names
+
+    # Adding nemochonk to existing dynamic families preserves every existing program/policy in order,
+    # and combining with Ergo keeps every existing program definition and policy intact.
+    sys.modules["b12x.integration.cuteafd.trellis_linear"].compile_trellis_linear_static_aot = lambda **params: params
+    dynamic_existing = tuple(f for f in plain["FAMILY_SHAPES"] if f not in ("ergo", "nemochonk"))
+    base_dyn = plain["programs"](families=dynamic_existing, input_dtype="bf16")
+    base_dyn_policies = plain["row_policies"](dynamic_existing)
+    combo_dyn = plain["programs"](families=(*dynamic_existing, "nemochonk"), input_dtype="bf16")
+    combo_dyn_policies = plain["row_policies"]((*dynamic_existing, "nemochonk"))
+    base_dyn_names = {p[0] for p in base_dyn}
+    assert [p[:3] for p in combo_dyn if p[0] in base_dyn_names] == [p[:3] for p in base_dyn]
+    assert [p for p in combo_dyn_policies if p in base_dyn_policies] == base_dyn_policies
+
+    all_existing = tuple(f for f in plain["FAMILY_SHAPES"] if f != "nemochonk")
+    base_all = plain["programs"](families=all_existing, input_dtype="bf16")
+    combo_all = plain["programs"](families=(*all_existing, "nemochonk"), input_dtype="bf16")
+    base_all_by_name = {p[0]: p[:3] for p in base_all}
+    assert {p[0]: p[:3] for p in combo_all if p[0] in base_all_by_name} == base_all_by_name
+
 

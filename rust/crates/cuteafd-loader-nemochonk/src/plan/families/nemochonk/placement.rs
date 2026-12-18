@@ -384,6 +384,25 @@ fn solve(
     } else {
         MediaMode::Off
     };
+    let spark_exl3_workspaces = if sparks > 0 && inv.routed_backend.is_exl3() {
+        let executions = recipe::spark_executions_for(
+            cfg,
+            &inv.routed_backend,
+            decode_rows,
+            shape.rows,
+            shape.waves,
+        )?;
+        workspace::spark_exl3_workspaces_from_catalog_if_installed(
+            input.expert_catalog()?,
+            cfg,
+            sparks,
+            &executions,
+            opts.fitq_prefill,
+            opts.workspace_manifest.as_deref(),
+        )?
+    } else {
+        None
+    };
     let settings = recipe::Settings {
         device_sampling: true,
         context: p::Context::resolve(context, (opts.context_tokens > 0).then_some(context)),
@@ -409,6 +428,7 @@ fn solve(
         trellis_scratch: None,
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
+        spark_exl3_workspaces,
     };
     let (plan, no_onboard) =
         recipe::solve(cfg, &inv, &settings, budgets).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;

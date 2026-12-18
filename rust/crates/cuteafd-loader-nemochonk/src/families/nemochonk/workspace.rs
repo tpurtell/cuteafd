@@ -795,47 +795,204 @@ pub fn mtp_exl3_workspace(cfg: &NemoChonkConfig, decode_rows: u64) -> Result<u64
     rtx_exl3_workspace(cfg, expert_width, decode_rows.max(80))
 }
 
-/// Offline SM121 Spark EXL3/FITQ execution & pinned route staging workspace for one rank
-/// holding `spark_width` intermediate columns across admitted `executions` (using shared
-/// `Exl3SegmentGeometry::for_spark`, BF16 latent ingress, and `LUT_BYTES`).
+/// Shared package-derived SM121 Spark EXL3/FITQ execution workspace from a rank's retained
+/// `v41_exl3.json` manifests (delegating directly to `spark_slots::exl3_package_owner_bytes_from_manifests`).
+///
+/// Because NemoChonk uses BF16 ingress (`geometry.exl3_bf16_input() == true`), `exl3_has_segments`
+/// skips merged-wave segments and allocates the singleton package layout plus one BF16 input plane
+/// and routes (`spark_slots.rs:524-529, 751-755`), matching `Exl3Worker::plan_for_extent` byte-for-byte.
+pub fn spark_exl3_workspace_from_manifests(
+    cfg: &NemoChonkConfig,
+    manifests: &[serde_json::Value],
+    spark_width: u32,
+    world: usize,
+    compact: bool,
+    executions: &cuteafd_core::SparkExecutions,
+) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    let geometry = crate::placement::families::nemochonk::geometry(cfg);
+    let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+    executions
+        .workspace_bytes(|extent| {
+            let capacities = policy.capacities(extent.capacity as usize)?;
+            let selected = capacities
+                .iter()
+                .map(|&cap| {
+                    manifests
+                        .iter()
+                        .find(|m| m["capacity"].as_u64() == Some(u64::from(cap)))
+                        .cloned()
+                        .with_context(|| {
+                            format!(
+                                "NemoChonk SM121 EXL3 manifests lack retained capacity m{cap} for width{spark_width}"
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            cuteafd_loader_plan::plan::layout::spark_slots::exl3_package_owner_bytes_from_manifests(
+                &selected,
+                geometry,
+                spark_width,
+                world,
+                compact,
+                extent,
+            )
+        })?
+        .context("NemoChonk Spark EXL3 package workspace sum overflows")
+}
+
+/// Exact SM121 Spark EXL3/FITQ execution workspace for one rank derived directly from the
+/// installed SM121 package (or sealed SM121 census) via `spark_slots::catalog_owner_bytes_with`.
+/// Fails closed if the SM121 package/census is missing or malformed.
+#[allow(clippy::too_many_arguments)]
+pub fn spark_exl3_workspace_from_catalog(
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    cfg: &NemoChonkConfig,
+    sparks: usize,
+    rank: usize,
+    executions: &cuteafd_core::SparkExecutions,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    manifest: Option<&std::path::Path>,
+) -> Result<(
+    cuteafd_core::expert_geometry::SparkWorkspaceBytes,
+    cuteafd_loader_placement::plan::fitq_prefill::Policy,
+)> {
+    let first_sublayer = cfg
+        .moe_blocks()
+        .first()
+        .map(|&b| cfg.blocks[b].mixer_sublayer)
+        .context("NemoChonk config has no routed MoE blocks")?;
+    let working = cuteafd_loader_placement::placement::SparkWorkingSet {
+        rtx_layers: Vec::new(),
+        spark_layers: vec![first_sublayer],
+        spark_ranks: sparks,
+        prefill_lanes: 1,
+    };
+    let mut resolved_policy = None;
+    let ws = executions
+        .workspace_bytes(|extent| {
+            let (bytes, policy) =
+                cuteafd_loader_plan::plan::layout::spark_slots::catalog_owner_bytes_with(
+                    catalog,
+                    "nemochonk",
+                    &working,
+                    rank,
+                    extent,
+                    requested,
+                    manifest,
+                )?;
+            ensure!(
+                *resolved_policy.get_or_insert(policy) == policy,
+                "NemoChonk Spark EXL3 rank {rank} owners resolve different routed prefills"
+            );
+            Ok(bytes)
+        })?
+        .context("NemoChonk Spark EXL3 workspace sum overflows")?;
+    let policy = resolved_policy.context("NemoChonk Spark EXL3 rank has no execution owner")?;
+    Ok((ws, policy))
+}
+
+/// Derive exact package-backed SM121 Spark EXL3 workspaces for all `sparks` ranks when an
+/// installed SM121 EXL3 layout package (beside `manifest` or `/opt/cuteafd/share/PROGRAMS.json`)
+/// or sealed SM121 census row is present; returns `Ok(None)` only for pre-export offline planning
+/// where no SM121 package or census exists yet. Any partial install or malformed manifest fails closed.
+pub fn spark_exl3_workspaces_from_catalog_if_installed(
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    cfg: &NemoChonkConfig,
+    sparks: usize,
+    executions: &cuteafd_core::SparkExecutions,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    manifest: Option<&std::path::Path>,
+) -> Result<Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>> {
+    let Some(exl3) = catalog.exl3() else {
+        return Ok(None);
+    };
+    let Some(package_key) = crate::plan::families::nemochonk::spark_exl3_package_key(
+        cfg,
+        exl3.codebook(),
+        exl3.decoder_tiers(),
+    ) else {
+        return Ok(None);
+    };
+    let recipe = cuteafd_loader_placement::plan::experts_core::spark_recipe(
+        &package_key,
+        cfg.moe.expert_hidden_dim,
+        sparks,
+    )
+    .map_err(|err| anyhow::anyhow!("NemoChonk Spark EXL3 recipe: {err}"))?;
+    let mut any_installed = false;
+    for layout in &recipe.required_layouts {
+        if cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package(
+            catalog, manifest, layout,
+        )?
+        .is_some()
+        {
+            any_installed = true;
+        }
+    }
+    let has_census = cuteafd_loader_plan::plan::layout::spark_slots::exl3_census()
+        .iter()
+        .any(|row| row["family"] == "nemochonk" && row["format"] == "exl3");
+    if !any_installed && !has_census {
+        return Ok(None);
+    }
+    let workspaces = (0..sparks)
+        .map(|rank| {
+            spark_exl3_workspace_from_catalog(
+                catalog, cfg, sparks, rank, executions, requested, manifest,
+            )
+            .map(|(ws, _)| ws)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(workspaces))
+}
+
+/// Offline pre-export SM121 Spark EXL3/FITQ singleton workspace fallback when no installed SM121
+/// package or sealed census row exists yet (`cuteafd plan` offline sizing only; live `serve-nemochonk`
+/// always derives exact package owners via [`spark_exl3_workspace_from_catalog`]).
+///
+/// Mirrors the BF16-ingress singleton owner layout (`spark_slots::exl3_singleton_owner_bytes`):
+/// zero merged-wave segment arena, zero phantom segment LUT, BF16 output + singleton scratch +
+/// per-retained-capacity LUT, and ONE BF16 input plane plus routes (`capacity * (hidden * 2 + topk * 8)`).
 pub fn spark_exl3_workspace(
     cfg: &NemoChonkConfig,
     spark_width: u32,
     executions: &cuteafd_core::SparkExecutions,
 ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
-    use cuteafd_core::spark_executions::Exl3SegmentGeometry;
-    let hidden = u32::try_from(cfg.moe.expert_latent_dim).context("expert_latent_dim overflows u32")?;
-    let experts = u32::try_from(cfg.moe.num_experts).context("num_experts overflows u32")?;
-    let topk = u32::try_from(cfg.moe.num_experts_per_tok).context("num_experts_per_tok overflows u32")?;
-    let segment = Exl3SegmentGeometry::for_spark(hidden, spark_width, topk, experts);
-    let wire_row = u64::from(hidden) * 2; // SparkIngress::Bf16
-    let route_row = u64::from(topk)
-        .checked_mul(8)
-        .context("Spark EXL3 route row bytes overflow")?;
-    let io_row = wire_row
-        .checked_add(route_row)
-        .and_then(|n| n.checked_add(u64::from(hidden) * 2))
-        .context("Spark EXL3 I/O row bytes overflow")?;
-    executions.workspace_bytes(|extent| {
-        let scratch = segment
-            .layout(extent.compiled)
-            .context("NemoChonk Spark EXL3 segment layout overflows")?
-            .1
-            .checked_add(Exl3SegmentGeometry::LUT_BYTES)
-            .context("NemoChonk Spark EXL3 LUT sum overflows")?;
-        let io = u64::from(extent.capacity)
-            .checked_mul(io_row)
-            .context("NemoChonk Spark EXL3 I/O overflows")?;
-        let pinned_staging = u64::from(extent.staging_rows)
-            .checked_mul(route_row)
-            .context("NemoChonk Spark EXL3 route staging overflows")?;
-        Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes {
-            scratch,
-            io,
-            pinned_staging,
-        })
-    })?
-    .context("NemoChonk Spark EXL3 workspace sum overflows")
+    let geometry = crate::placement::families::nemochonk::geometry(cfg);
+    let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+    let latent = u64::from(geometry.hidden);
+    let topk = u64::from(geometry.topk);
+    let experts = u64::from(geometry.experts);
+    let width = u64::from(spark_width);
+    executions
+        .workspace_bytes(|extent| {
+            let compiled = u64::from(extent.compiled);
+            let routed = product("Spark EXL3 singleton routed rows", &[compiled, topk])?;
+            let capacities = u64::try_from(policy.capacities(extent.capacity as usize)?.len())
+                .context("Spark EXL3 retained capacity count overflows u64")?;
+            let lut_total = product(
+                "Spark EXL3 retained capacity LUTs",
+                &[capacities, cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES],
+            )?;
+            let parts = [
+                // Singleton shared BF16 output + rotated input + FC1/FC2 scratch + route tables (no segment arena).
+                product("Spark EXL3 BF16 output", &[compiled, latent, 2])?,
+                product("Spark EXL3 rotated input", &[compiled, latent, 2])?,
+                product("Spark EXL3 FC1 intermediate", &[routed, width, 2])?,
+                product("Spark EXL3 FC2 partials", &[routed, latent, 2])?,
+                product("Spark EXL3 route indices", &[routed, 4, 4])?,
+                product(
+                    "Spark EXL3 expert offsets",
+                    &[experts.checked_add(1).context("num_experts + 1 overflows")?, 4, 2],
+                )?,
+                lut_total,
+            ];
+            let scratch = sum_aligned("Spark EXL3 singleton scratch", &parts)?;
+            cuteafd_loader_plan::plan::layout::spark_slots::exl3_singleton_owner_bytes(
+                scratch, geometry, extent,
+            )
+        })?
+        .context("NemoChonk Spark EXL3 workspace sum overflows")
 }
 
 /// 256-byte-aligned per-slot byte stride for one prefill wave's Spark request plane

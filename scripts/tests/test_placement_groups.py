@@ -47,15 +47,23 @@ def _dense():
 
 def test_dense_union_and_package_owners():
     dense, families = _dense()
+    dsv4 = _module("grouped_dsv4_scopes", "python/tools/aot/export_b12x_dsv4_aot.py")
+    assert dsv4.dense_family_scopes(",".join(families), None)[0] == tuple(families)
     recipe = catalog.dense_recipe(dense, families)
-    assert len(families) == 12 and len(dense.shapes_for(families)) == 289
-    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 70
+    assert len(families) == 13 and len(dense.shapes_for(families)) == 351
+    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 84
     assert dense.output_dtype(2048, 248320, 1) == "f32"
+    assert dense.output_dtype(5632, 262144, 1) == "f32"
+    assert dense.output_dtype(3072, 262144, 1) == "f32"
     widened = {p["codebook"]: p for p in recipe["row_policies"] if p["shape"] == "glm_q_b_tp2"}
     assert widened["fitq_t6"]["a8_program"] == "trellis_glm_q_b_tp2_fitq_t6_a8"
     assert widened["fitq_plain8"]["fused_program"] == "trellis_glm_q_b_tp2_fitq_plain8_k8_fused"
     assert widened["fitq_plain8"]["a8_program"] == "trellis_glm_q_b_tp2_fitq_plain8_k8_a8"
-    assert not dense.shared_codebooks(families[:-1]).get(("glm_q_b_tp2", 8))
+    assert not dense.shared_codebooks([f for f in families if f != "qwen4moe"]).get(("glm_q_b_tp2", 8))
+    # NemoChonk widens shared hy4f_* geometries (e.g. 3072x4096) with MCG + FITQ codebooks.
+    nemo_shared = {p["codebook"] for p in recipe["row_policies"] if p["shape"] == "hy4f_gate_dsa_tp2" and p.get("bits", 6) == 6}
+    assert {"mul1", "mcg", "fitq_t6"} <= nemo_shared
+    assert not dense.shared_codebooks([f for f in families if f != "nemochonk"]).get(("hy4f_gate_dsa_tp2", 6))
     assigned = {j[0]: catalog.package_owner(j) for j in JOBS["all"][1:]}
     k23 = "exl3/exl3-qwen4moe-k23"
     packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45", "k45-mul1", "k46-fitq")}

@@ -757,6 +757,7 @@ impl<'a> MtpExpertsBackend<'a> {
         Ok(u64::try_from(bytes)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn load_exl3(
         device: Device<'a>,
         catalog: &OfficialV41Catalog,
@@ -765,9 +766,10 @@ impl<'a> MtpExpertsBackend<'a> {
         latent_dim: usize,
         max_rows: usize,
         budget: usize,
+        preloaded: Option<Vec<Exl3Modules<'a>>>,
     ) -> Result<Self> {
         let weights = Exl3Tp2Weights::draft(device, catalog, package, 0, max_rows, budget, None)?;
-        let exec = weights.execution()?;
+        let exec = weights.execution_with_modules(preloaded)?;
         ensure!(
             exec.layers().contains(&layer),
             "NemoChonk MTP EXL3 weights layers {:?} lack expected layer {layer}",

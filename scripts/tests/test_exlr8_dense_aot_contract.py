@@ -1131,3 +1131,165 @@ def test_ling_fp8_once0_is_explicit_abi7_byte6_not_legacy_post_clamp():
     g.weights = "fp8"
     g.activation = "silu_post_clamp_fp32_product"
     assert packager.info_words(g, [1, 64], False)[0] == 7 | 1 << 8 | 2 << 16 | 1 << 24
+
+
+def test_nemochonk_dense_and_fp8_aot_cmake_placement_and_filtered_worklist(tmp_path, monkeypatch):
+    """Review #3393 Blocker #1: wire NemoChonk dense K6/K8 and native FP8 through CMake,
+    placement export, and actual export_b12x_dsv4_aot worklists (including filtered
+    --only n262144_k5632_m64_f32), with zero diff on non-NemoChonk worklists."""
+    import subprocess
+    import sys
+    from types import ModuleType, SimpleNamespace
+    import pytest
+
+    cmake = ROOT / "native/cmake/shared/dsv4_programs.cmake"
+    # SM120 coordinator with CUTEAFD_ENABLE_NEMOCHONK_AOT=ON adds dense_trellis_k6 + nemochonk.
+    src_sm120 = tmp_path / "sm120"
+    src_sm120.mkdir()
+    (src_sm120 / "CMakeLists.txt").write_text("\n".join([
+        "cmake_minimum_required(VERSION 3.18)", "project(nemochonk_scope NONE)",
+        "set(CUTEAFD_CUDA_ARCHITECTURES 120)", "set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)",
+        "set(CUTEAFD_ENABLE_NEMOCHONK_AOT ON)",
+        "add_custom_target(cuteafd_verify_sparkinfer_source)",
+        f'include("{cmake}")',
+        'file(WRITE "${CMAKE_BINARY_DIR}/scope.txt" "${CUTEAFD_PROGRAM_GEOMETRY}|${CUTEAFD_DENSE_TRELLIS_FAMILIES}")',
+    ]))
+    res = subprocess.run(["cmake", "-S", str(src_sm120), "-B", str(src_sm120 / "build")],
+                         capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (src_sm120 / "build/scope.txt").read_text() == "dense_trellis_k6,expert_reply|nemochonk"
+
+    # SM121 and context-split ONLY fail closed when CUTEAFD_ENABLE_NEMOCHONK_AOT=ON.
+    for label, arch, split, needle in (
+        ("sm121", 121, "OFF", "coordinator programs require the SM120 build"),
+        ("split_only", 120, "ONLY", "NemoChonk dense/FP8 core programs cannot be exported with context-split ONLY"),
+    ):
+        src = tmp_path / label
+        src.mkdir()
+        (src / "CMakeLists.txt").write_text("\n".join([
+            "cmake_minimum_required(VERSION 3.18)", f"project(nemochonk_{label} NONE)",
+            f"set(CUTEAFD_CUDA_ARCHITECTURES {arch})", f"set(CUTEAFD_CONTEXT_SPLIT_AOT {split})",
+            "set(CUTEAFD_ENABLE_NEMOCHONK_AOT ON)",
+            "add_custom_target(cuteafd_verify_sparkinfer_source)",
+            f'include("{cmake}")',
+        ]))
+        bad = subprocess.run(["cmake", "-S", str(src), "-B", str(src / "build")],
+                             capture_output=True, text=True, timeout=120)
+        normalized = " ".join((bad.stdout + bad.stderr).split())
+        assert bad.returncode != 0 and needle in normalized, bad.stdout + bad.stderr
+
+    # Placement export includes nemochonk in --dense-trellis-families.
+    spec = importlib.util.spec_from_file_location("nemochonk_placement_inputs", ROOT / "scripts/build/export-placement-inputs.py")
+    placement = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(placement)
+    programs_args = {name: args for name, _, args in placement.export_jobs()}["programs"]
+    assert "nemochonk" in programs_args[programs_args.index("--dense-trellis-families") + 1].split(",")
+
+    # Build actual worklists in export_b12x_dsv4_aot with stubbed b12x compilers (CPU-only).
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/aot"))
+    pinned = ModuleType("_pinned_sparkinfer")
+    pinned.REVISION = "0" * 40
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
+    caps = ModuleType("_sparkinfer_capabilities")
+    for probe in ("supports_dense_fitq", "supports_dense_fitq_q4k6", "supports_fused_fitq",
+                  "supports_fitq_a8", "supports_wide_rotation"):
+        setattr(caps, probe, lambda: True)
+    for probe in ("supports_v41_core", "supports_v41_mul1_decode"):
+        setattr(caps, probe, lambda: False)
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
+
+    fake_torch = ModuleType("torch")
+    fake_torch.bfloat16, fake_torch.float32, fake_torch.uint32, fake_torch.uint8 = "bf16", "f32", "u32", "u8"
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    fake_b12x = ModuleType("b12x")
+    fake_b12x.__path__ = []
+    fake_int = ModuleType("b12x.integration")
+    fake_int.__path__ = []
+    fake_cute = ModuleType("b12x.integration.cuteafd")
+    fake_cute.__path__ = []
+    for sym in ("FLASH", "GLM53", "GLM53_FLASH", "MIMO_V2_FLASH", "MIMO_V26_FLASH", "MIMO_V26_PRO",
+                "PRO", "QWEN35_9B", "QWEN38_27B", "QWEN38_FLASH_NEXT"):
+        setattr(fake_cute, sym, SimpleNamespace(name=sym.lower()))
+    fake_lin = ModuleType("b12x.integration.cuteafd.trellis_linear")
+    for fn in ("compile_trellis_linear_aot", "compile_trellis_linear_fused_aot",
+               "compile_trellis_linear_static_aot", "compile_trellis_input_a8_aot",
+               "compile_trellis_linear_a8_prequant_aot", "compile_trellis_linear_h128_a8_aot"):
+        setattr(fake_lin, fn, lambda **params: params)
+    fake_xf = ModuleType("b12x.integration.cuteafd.trellis_transform")
+    fake_xf.compile_trellis_input_aot = lambda **params: params
+    fake_xf.compile_trellis_output_aot = lambda **params: params
+    for name, mod in (
+        ("b12x", fake_b12x),
+        ("b12x.integration", fake_int),
+        ("b12x.integration.cuteafd", fake_cute),
+        ("b12x.integration.cuteafd.trellis_linear", fake_lin),
+        ("b12x.integration.cuteafd.trellis_transform", fake_xf),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delitem(sys.modules, "export_b12x_dense_trellis_k6_aot", raising=False)
+
+    dsv4_spec = importlib.util.spec_from_file_location("dsv4_nemochonk_test", ROOT / "python/tools/aot/export_b12x_dsv4_aot.py")
+    dsv4 = importlib.util.module_from_spec(dsv4_spec)
+    dsv4_spec.loader.exec_module(dsv4)
+    assert dsv4.dense_family_scopes("nemochonk", None) == (("nemochonk",), ())
+
+    props = SimpleNamespace(major=12, minor=0, multi_processor_count=188)
+
+    def build_for(families, *, decode_rows=64, only=None):
+        argv = [
+            "--output-dir", str(tmp_path / "out"),
+            "--geometry", "dense_trellis_k6",
+            "--dense-trellis-families", families,
+            "--decode-rows", str(decode_rows),
+            "--prefill-rows", "4096",
+        ]
+        if only is not None:
+            argv += ["--only", only]
+        args = dsv4.parse_args(argv)
+        return args, dsv4.build_worklist(args, props)
+
+    # Actual emitted NemoChonk worklist at decode_rows=64 and 128.
+    _, (manifest64, work64) = build_for("nemochonk", decode_rows=64)
+    assert manifest64["families"]["dense_trellis_k6"]["architectures"] == ("nemochonk",)
+    dense_suffixes = {suffix for fam, suffix, *_ in work64 if fam == "dense_trellis_k6"}
+    fp8_items64 = {suffix: (op, params) for fam, suffix, op, params, _ in work64 if fam == "native_attention"}
+    assert "n262144_k5632_m64_f32" in fp8_items64
+    assert "n262144_k3072_m64_f32" in fp8_items64
+    assert fp8_items64["n262144_k5632_m64_f32"] == ("attention_projection", {"max_rows": 64})
+    assert "n262144_k5632_m128_f32" not in fp8_items64
+    for n, k in dsv4.NEMOCHONK_FP8_CORE_SHAPES:
+        assert f"n{n}_k{k}_m64" in fp8_items64
+        assert f"n{n}_k{k}_m4096" in fp8_items64
+    assert {
+        "trellis_nemochonk_flash_lm_head_fitq_t6",
+        "trellis_nemochonk_flash_lm_head_fitq_plain8_k8",
+        "trellis_nemochonk_nano_lm_head_fitq_t6",
+        "trellis_input_k5632_r512_bf16",
+        "trellis_input_k3072_r1024_bf16",
+    } <= dense_suffixes
+
+    # Filtered --only worklist matches exact suffix n262144_k5632_m64_f32.
+    args_only, (_, work_only) = build_for("nemochonk", decode_rows=64, only="n262144_k5632_m64_f32")
+    selected = set(args_only.only.split(","))
+    filtered = [(fam, suffix, dsv4.program_stem(fam, suffix, op))
+                for fam, suffix, op, _, _ in work_only if suffix in selected]
+    assert filtered == [("native_attention", "n262144_k5632_m64_f32", "native_attention_n262144_k5632_m64_f32")]
+
+    # decode_rows=128 adds canonical m128 decode stages including n262144_k5632_m128_f32.
+    _, (_, work128) = build_for("nemochonk", decode_rows=128)
+    fp8_items128 = {suffix: params for fam, suffix, _, params, _ in work128 if fam == "native_attention"}
+    assert fp8_items128["n262144_k5632_m128_f32"] == {"max_rows": 128, "decode_rows": 128}
+    assert fp8_items128["n262144_k3072_m128_f32"] == {"max_rows": 128, "decode_rows": 128}
+
+    # Zero unintended diff on non-NemoChonk dense worklists.
+    _, (_, work_glm) = build_for("glm,glmf", decode_rows=64)
+    assert not any(fam == "native_attention" for fam, *_ in work_glm)
+    assert not any("nemochonk" in suffix for _, suffix, *_ in work_glm)
+
+    # Combined worklist appends nemochonk native FP8 without duplicating earlier native_attention suffixes.
+    _, (_, work_combo) = build_for("glm,glmf,nemochonk", decode_rows=64)
+    stems_combo = [dsv4.program_stem(fam, suffix, op) for fam, suffix, op, _, _ in work_combo]
+    assert len(stems_combo) == len(set(stems_combo))
+    assert "native_attention_n262144_k5632_m64_f32" in stems_combo
+

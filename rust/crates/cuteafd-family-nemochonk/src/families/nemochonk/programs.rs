@@ -232,6 +232,28 @@ pub fn required_program_names(cfg: &NemoChonkConfig, resolved: &Resolved) -> Res
     Ok(names)
 }
 
+/// Shared capacity selection for block-128 FP8 core projections (`CORE_VIEW=fp8-compact`) used
+/// identically by both pre-weight inventory (`compact_core_plan`) and runtime binding
+/// (`BlockFp8Programs::bind_phase` / `bind_mtp`).
+pub(crate) fn fp8_phase_capacity(mode: NemoChonkMqaMode, resolved: &Resolved) -> Result<usize> {
+    match mode {
+        NemoChonkMqaMode::Decode => Ok(native_attention::decode_capacity(resolved.decode_rows)?),
+        NemoChonkMqaMode::Prefill => {
+            let unit_rows = usize::try_from(resolved.prefill.unit_rows)?;
+            ensure!(
+                (1..=nemochonk::PREFILL_ROWS).contains(&unit_rows),
+                "NemoChonk block-128 FP8 prefill unit_rows {unit_rows} outside 1..={}",
+                nemochonk::PREFILL_ROWS
+            );
+            Ok(if unit_rows <= 64 {
+                64
+            } else {
+                nemochonk::PREFILL_ROWS
+            })
+        }
+    }
+}
+
 /// Pre-weight manifest inspection for compact MC core modes (`k8-compact`, `k6-compact`,
 /// `fp8-compact`): returns the exact additional program names to preload into `PreWeight`
 /// AND, for trellis cores, the exact packed scratch sizes (`body`, `head`, `mtp`) matching
@@ -251,8 +273,8 @@ pub fn compact_core_plan(
         CoreNumericsMode::Bf16 | CoreNumericsMode::Mxfp8W8A8 => Ok((names, None)),
         CoreNumericsMode::Fp8Block128 => {
             let fp8 = core::fp8_projections(cfg, checkpoint, checkpoint_has_mtp)?;
-            let decode_cap = native_attention::decode_capacity(decode_rows)?;
-            let prefill_cap = if body_rows <= 64 { 64 } else { 4096 };
+            let decode_cap = fp8_phase_capacity(NemoChonkMqaMode::Decode, resolved)?;
+            let prefill_cap = fp8_phase_capacity(NemoChonkMqaMode::Prefill, resolved)?;
             for (stem, &[n, k]) in &fp8 {
                 if !drafting && stem.starts_with("mtp_layers.") {
                     continue;
@@ -546,22 +568,33 @@ impl<'a> BlockFp8Programs<'a> {
         cfg: &NemoChonkConfig,
         weights: &RankWeights<'a>,
         mode: NemoChonkMqaMode,
-        capacity: usize,
-        decode_rows: usize,
+        resolved: &Resolved,
     ) -> Result<Self> {
-        let shapes = weights.fp8_body_shapes();
+        let shapes = weights.fp8_trunk_body_shapes();
+        let head = weights.has_fp8_head().then_some((cfg.dim, cfg.vocab_size));
+        Self::bind_phase_shapes(programs, &shapes, head, mode, resolved)
+    }
+
+    pub(crate) fn bind_phase_shapes(
+        programs: &'a Programs<'a>,
+        shapes: &[(usize, usize)],
+        head_shape: Option<(usize, usize)>,
+        mode: NemoChonkMqaMode,
+        resolved: &Resolved,
+    ) -> Result<Self> {
+        let phase_cap = fp8_phase_capacity(mode, resolved)?;
+        let decode_cap = fp8_phase_capacity(NemoChonkMqaMode::Decode, resolved)?;
         let body = if mode == NemoChonkMqaMode::Decode {
-            Fp8Projections::load_decode_base_only(programs, &shapes, capacity, ProjectionOutput::Bf16)?
+            Fp8Projections::load_decode_base_only(programs, shapes, phase_cap, ProjectionOutput::Bf16)?
         } else {
-            Fp8Projections::load_base_only(programs, &shapes, capacity, ProjectionOutput::Bf16)?
+            Fp8Projections::load_base_only(programs, shapes, phase_cap, ProjectionOutput::Bf16)?
         };
-        let head = weights
-            .has_fp8_head()
-            .then(|| {
+        let head = head_shape
+            .map(|shape| {
                 Fp8Projections::load_decode_base_only(
                     programs,
-                    &[(cfg.dim, cfg.vocab_size)],
-                    decode_rows,
+                    &[shape],
+                    decode_cap,
                     ProjectionOutput::F32,
                 )
             })
@@ -572,16 +605,33 @@ impl<'a> BlockFp8Programs<'a> {
     pub fn bind_mtp(
         programs: &'a Programs<'a>,
         weights: &RankWeights<'a>,
-        decode_rows: usize,
+        resolved: &Resolved,
     ) -> Result<Self> {
-        let shapes = weights.fp8_body_shapes();
+        let shapes = weights.fp8_mtp_body_shapes();
+        Self::bind_mtp_shapes(programs, &shapes, resolved)
+    }
+
+    pub(crate) fn bind_mtp_shapes(
+        programs: &'a Programs<'a>,
+        shapes: &[(usize, usize)],
+        resolved: &Resolved,
+    ) -> Result<Self> {
+        let decode_cap = fp8_phase_capacity(NemoChonkMqaMode::Decode, resolved)?;
         let body = Fp8Projections::load_decode_base_only(
             programs,
-            &shapes,
-            decode_rows,
+            shapes,
+            decode_cap,
             ProjectionOutput::Bf16,
         )?;
         Ok(Self { body, head: None })
+    }
+
+    pub fn program_names(&self) -> BTreeSet<String> {
+        self.body
+            .program_names()
+            .chain(self.head.iter().flat_map(|h| h.program_names()))
+            .map(str::to_owned)
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -771,7 +821,7 @@ impl<'a> PhasePrograms<'a> {
             .then(|| Mxfp8Programs::bind(programs, geom))
             .transpose()?;
         let block_fp8 = (resolved.core_mode == CoreNumericsMode::Fp8Block128)
-            .then(|| BlockFp8Programs::bind_phase(programs, cfg, weights, mode, capacity, resolved.decode_rows))
+            .then(|| BlockFp8Programs::bind_phase(programs, cfg, weights, mode, resolved))
             .transpose()?;
 
         Ok(Self {
@@ -850,7 +900,7 @@ impl<'a> MtpPrograms<'a> {
         let mqa_desc =
             NemoChonkMqaDescriptor::new(q_heads, draft_kv, nemochonk::PAGE_SIZE, nemochonk::INDEX_TOPK)?;
         let block_fp8 = (resolved.core_mode == CoreNumericsMode::Fp8Block128)
-            .then(|| BlockFp8Programs::bind_mtp(programs, weights, resolved.decode_rows))
+            .then(|| BlockFp8Programs::bind_mtp(programs, weights, resolved))
             .transpose()?;
         let trellis = resolved
             .core_mode
@@ -952,6 +1002,188 @@ mod tests {
         assert!(fp8_names.contains("nemochonk_mxfp8_quant_k3072"));
         assert!(fp8_names.contains("nemochonk_mxfp8_k3072_n4096"));
         assert!(fp8_names.contains("nemochonk_f32_narrow_pack_w4096"));
+        Ok(())
+    }
+
+    /// Review #3393 Important #5: inventory (`compact_core_plan`) and runtime binding
+    /// (`BlockFp8Programs::bind_phase` / `bind_mtp`) use the exact same prefill and decode
+    /// capacities, so preloaded inventory names == bound program names == loaded CUDA modules
+    /// across capacities (including `64/64`, `64/128`, `128/64`, `128/128`, `2752/64`, `4096/64`,
+    /// `4096/128`) with zero late loads.
+    #[test]
+    fn block_fp8_inventory_matches_bound_program_names_across_capacities() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            flash_params_json, write_mc_fitqp_snapshot_with_sha,
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir()?;
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let cfg = write_mc_fitqp_snapshot_with_sha(dir.path(), &flash_params_json(), None, &sha);
+        let view = CheckpointView::select(dir.path(), CoreView::Fp8Compact)?;
+        let checkpoint = Checkpoint::open_view(&view)?;
+        let fp8_map = core::fp8_projections(&cfg, &checkpoint, true)?;
+
+        let trunk_shapes: Vec<(usize, usize)> = {
+            let mut s: Vec<_> = fp8_map
+                .iter()
+                .filter(|(stem, _)| stem.as_str() != "output" && !stem.starts_with("mtp_layers."))
+                .map(|(_, &[n, k])| (k, n))
+                .collect();
+            s.sort_unstable();
+            s.dedup();
+            s
+        };
+        let mtp_shapes: Vec<(usize, usize)> = {
+            let mut s: Vec<_> = fp8_map
+                .iter()
+                .filter(|(stem, _)| stem.starts_with("mtp_layers."))
+                .map(|(_, &[n, k])| (k, n))
+                .collect();
+            s.sort_unstable();
+            s.dedup();
+            s
+        };
+        let head_shape = (cfg.dim, cfg.vocab_size);
+
+        // Build a complete synthetic PROGRAMS.json containing m64, m128, and m4096 for all body shapes
+        // and m64/m128 F32 for the vocab head so any inventory/binding mismatch is caught immediately.
+        let mut entries = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push_entry = |k: usize, n: usize, cap: usize, out: ProjectionOutput| {
+            let name = native_attention::name_scheduled(k, n, cap, out, ProjectionSchedule::RowTiled);
+            if !seen.insert(name.clone()) {
+                return;
+            }
+            let (reduction, decode_rows) = if cap == 128 {
+                ("canonical_fp8_gemv128_w8a16", 128)
+            } else {
+                ("canonical_fp8_gemv64_w8a16", 64)
+            };
+            entries.push(json!({
+                "name": name,
+                "capacity_rows": cap,
+                "pointers": [
+                    {"name": "x"}, {"name": "weight"}, {"name": "scales"}, {"name": "out"}, {"name": "scratch"}
+                ],
+                "scalars": [{"type": "int32"}],
+                "scratch_bytes_at_capacity": {"scratch": 256},
+                "geometry": {
+                    "input_features": k,
+                    "output_features": n,
+                    "output_dtype": out.torch_dtype(),
+                    "max_rows": cap,
+                    "decode_rows": decode_rows,
+                    "scale_block": 128,
+                    "storage": "row_major_e4m3",
+                    "reduction": reduction,
+                }
+            }));
+        };
+        for &(k, n) in trunk_shapes.iter().chain(&mtp_shapes) {
+            for cap in [64usize, 128, 4096] {
+                push_entry(k, n, cap, ProjectionOutput::Bf16);
+            }
+        }
+        for cap in [64usize, 128] {
+            push_entry(head_shape.0, head_shape.1, cap, ProjectionOutput::F32);
+        }
+
+        let base_args = Cli::try_parse_from([
+            "nemochonk",
+            "--host-cache-bytes",
+            "0",
+            "--core-view",
+            "fp8-compact",
+        ])?
+        .args;
+        let routed_backend = cuteafd_loader_nemochonk::families::nemochonk::weights::RoutedBackend::Exl3 {
+            codebook: cuteafd_loader_io::Exl3Codebook::Fitq,
+            tiers: vec![1032, 1023],
+            input_rotation: 512,
+        };
+        for (unit_rows, decode_rows, expected_prefill_cap, expected_decode_cap) in [
+            (64u64, 64usize, 64usize, 64usize),
+            (64u64, 128usize, 64usize, 128usize),
+            (128u64, 64usize, 4096usize, 64usize),
+            (128u64, 128usize, 4096usize, 128usize),
+            (2752u64, 64usize, 4096usize, 64usize),
+            (4096u64, 64usize, 4096usize, 64usize),
+            (4096u64, 128usize, 4096usize, 128usize),
+        ] {
+            for drafting in [false, true] {
+                let mut resolved = options::resolve_for_checkpoint(
+                    &base_args,
+                    &cfg,
+                    true,
+                    true,
+                    2,
+                    &routed_backend,
+                )?;
+                resolved.prefill.unit_rows = unit_rows;
+                resolved.decode_rows = decode_rows;
+                assert_eq!(resolved.core_mode, CoreNumericsMode::Fp8Block128);
+                assert_eq!(fp8_phase_capacity(NemoChonkMqaMode::Prefill, &resolved)?, expected_prefill_cap);
+                assert_eq!(fp8_phase_capacity(NemoChonkMqaMode::Decode, &resolved)?, expected_decode_cap);
+
+                let fixture = Fixture::build_for_tests()?;
+                let library = fixture.load()?;
+                fixture.register_programs(&library, &entries)?;
+                let programs = library
+                    .programs()?
+                    .with_manifest_value(json!({ "programs": entries }))?;
+                fixture.record_program_loads(&library)?;
+
+                let (inventory, trellis) =
+                    compact_core_plan(&programs, &cfg, &checkpoint, &resolved, drafting)?;
+                assert!(trellis.is_none());
+                assert!(!inventory.is_empty());
+
+                // Preload strictly the inventory programs, then bind Decode, Prefill, and MTP.
+                programs.load_matching(|name| inventory.contains(name))?;
+                let preloaded = fixture.loaded_programs(&library, &entries)?;
+                assert_eq!(preloaded, inventory);
+
+                let decode = BlockFp8Programs::bind_phase_shapes(
+                    &programs,
+                    &trunk_shapes,
+                    Some(head_shape),
+                    NemoChonkMqaMode::Decode,
+                    &resolved,
+                )?;
+                let prefill = BlockFp8Programs::bind_phase_shapes(
+                    &programs,
+                    &trunk_shapes,
+                    Some(head_shape),
+                    NemoChonkMqaMode::Prefill,
+                    &resolved,
+                )?;
+                let mut bound = decode.program_names();
+                bound.extend(prefill.program_names());
+                if drafting {
+                    let mtp = BlockFp8Programs::bind_mtp_shapes(&programs, &mtp_shapes, &resolved)?;
+                    bound.extend(mtp.program_names());
+                }
+
+                // Exact equality: inventory == bound == actual loaded CUDA programs (zero late loads).
+                assert_eq!(
+                    inventory, bound,
+                    "inventory != bound for unit_rows={unit_rows}, decode_rows={decode_rows}, drafting={drafting}"
+                );
+                let after_bind = fixture.loaded_programs(&library, &entries)?;
+                assert_eq!(
+                    after_bind, inventory,
+                    "late program load detected for unit_rows={unit_rows}, decode_rows={decode_rows}, drafting={drafting}"
+                );
+
+                // Specifically assert 64/64 selects m64 only (never m4096) and >=128 prefill binds m4096.
+                let has_m4096 = bound.iter().any(|n| n.ends_with("_m4096"));
+                assert_eq!(has_m4096, expected_prefill_cap == 4096);
+            }
+        }
         Ok(())
     }
 }

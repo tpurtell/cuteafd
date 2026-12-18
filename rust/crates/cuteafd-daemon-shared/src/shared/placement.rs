@@ -63,6 +63,56 @@ impl SparkAdmission {
             world, model, manifest)
     }
 
+    /// Test-only: builds a real EXL3 `SparkAdmission` (exact `SparkAssignment::from_catalog`,
+    /// `WorkerSelection`, and `reconcile` path) for a pre-export EXL3 family whose SM121 package
+    /// is not yet registered in `spark-package-ranges.json`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plan_pre_export_exl3_for_test(
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        geometry: ExpertGeometry,
+        catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+        working: &SparkWorkingSet,
+        world: usize,
+        model: ModelAdmission,
+    ) -> Result<Self> {
+        ensure!(catalog.exl3().is_some(), "pre-export EXL3 test admission requires EXL3 catalog");
+        ensure!(
+            catalog.routed_experts().geometry()? == geometry,
+            "Spark admission catalog geometry differs from coordinator"
+        );
+        crate::shared::spark_topology::require_supported(catalog)?;
+        let selection = Self::selection(view, geometry, working, world, &model, None, None)?;
+        let assignments = if working.spark_layers.is_empty() {
+            Self::idle(world)?
+        } else {
+            (0..world)
+                .map(|rank| {
+                    SparkAssignment::from_catalog(
+                        catalog,
+                        working,
+                        rank,
+                        SparkResidentLayout::Exl3 { world, rank },
+                        &model.endpoints,
+                        model.rings,
+                    )
+                    .with_context(|| format!("Spark admission rank {rank} checkpoint assignment"))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        Ok(Self {
+            selection,
+            assignments,
+            execution_owners: None,
+            push_snapshot: None,
+            push_manifest: None,
+            qwen4moe: None,
+            engram_load: None,
+            engram_prepopulated_map: None,
+            engram_is_local_mount: false,
+            push_view: view.clone(),
+        })
+    }
+
     pub fn plan_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, geometry: ExpertGeometry,
         catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>, working: &SparkWorkingSet,
         world: usize, model: ModelAdmission, manifest: Option<&str>) -> Result<Self> {
