@@ -8,8 +8,9 @@
 //!   logits) with native `depth=3` MoE MTP + mixed-width `C=2` batch bitwise invariance
 //! - `--cache-exact`: exact prefix-cache restore (aligned, unaligned partial-page `copy_rows`,
 //!   `T > 2048` active sparse DSA, markless `len=0`, AND forced `0, 1, 2, 3` accepted draft
-//!   tokens / `1..=4` kept rows in `gdp_commit`) with SHA-256 device state equality + bitwise
-//!   continuation logits.
+//!   tokens / `1..=4` kept rows in `gdp_commit`) with SHA-256 device state equality (GDP, trunk
+//!   DSA, and active MTP draft KV/indexer logical rows + pending sidecar) + bitwise continuation
+//!   and draft logits.
 use super::{
     execution::NemoChonkExecution,
     mtp::{Catchup, Propose},
@@ -42,6 +43,16 @@ const SPEC_MIXED_P0_MIN_TOKENS: usize = 12;
 const SPEC_MIXED_P1_MIN_TOKENS: usize = 9;
 const SPEC_QUALIFICATION_CASES: usize = 10;
 const SPEC_QUALIFICATION_MTP_DEPTH: usize = super::mtp::DRAFTS;
+/// Minimum `--spec-steps` so round 1 exercises full `depth == DRAFTS` MTP proposal:
+/// prefill consumes 1 token, leaving `steps - 1` tokens, and `depth = min(DRAFTS, remaining - 1)`
+/// reaches `DRAFTS` iff `steps >= DRAFTS + 2` (`5` for `DRAFTS = 3`).
+const SPEC_MIN_QUALIFICATION_STEPS: usize = SPEC_QUALIFICATION_MTP_DEPTH + 2;
+const MTP_DRAFT_STATE_KEYS: [&str; 4] = [
+    "mtp_draft_frontier",
+    "mtp_draft_kv",
+    "mtp_draft_indexer",
+    "mtp_draft_pending_sidecar",
+];
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct GoldenArgs {
@@ -74,7 +85,7 @@ pub struct GoldenArgs {
     /// Prove 10/10 bitwise `spec == decode` invariance (tokens + FP32 logits) with native MTP.
     #[arg(long)]
     pub spec_lossless: bool,
-    /// Number of generated tokens per prompt in `--spec-lossless` (default 16).
+    /// Number of generated tokens per prompt in `--spec-lossless` (default 16; min DRAFTS+2=5).
     #[arg(long, default_value_t = 16)]
     pub spec_steps: usize,
     /// Prove byte-identical prefix-cache restore (incl. unaligned, `T > 2048`, markless, and forced 0..=3 accepts).
@@ -122,6 +133,7 @@ struct SpecPromptReport {
     prompt_len: usize,
     steps: usize,
     rounds: usize,
+    max_depth_exercised: usize,
     drafted: usize,
     accepted: usize,
     accept_rate: f64,
@@ -134,6 +146,7 @@ struct SpecPromptReport {
 struct SpecLosslessReport {
     qualified: bool,
     mtp_depth: usize,
+    spec_steps: usize,
     prompts_passed: usize,
     prompts_total: usize,
     sparse_dsa_covered: bool,
@@ -151,8 +164,10 @@ struct CacheCaseReport {
     prefix_len: usize,
     resumed_len: usize,
     state_sha256_match: bool,
+    draft_state_sha256_match: Option<bool>,
     continuation_logits_bitwise_match: bool,
     mtp_drafts_match: Option<bool>,
+    mtp_draft_logits_bitwise_match: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -237,6 +252,241 @@ fn hex_digest(hash: Sha256) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+fn proposal_depth(mtp_depth: usize, remaining: usize) -> usize {
+    mtp_depth.min(remaining.saturating_sub(1))
+}
+
+fn is_spec_lossless_qualified(
+    mtp_depth: usize,
+    steps: usize,
+    sparse_topk: usize,
+    prompt_reports: &[SpecPromptReport],
+) -> bool {
+    let passed = prompt_reports
+        .iter()
+        .filter(|r| r.bitwise_tokens_equal && r.bitwise_logits_equal)
+        .count();
+    let sparse_dsa_covered = prompt_reports.iter().any(|r| r.prompt_len > sparse_topk);
+    let full_depth_covered = !prompt_reports.is_empty()
+        && prompt_reports.iter().all(|r| {
+            r.steps >= SPEC_MIN_QUALIFICATION_STEPS
+                && r.max_depth_exercised == SPEC_QUALIFICATION_MTP_DEPTH
+                && r.drafted >= SPEC_QUALIFICATION_MTP_DEPTH
+        });
+    mtp_depth == SPEC_QUALIFICATION_MTP_DEPTH
+        && steps >= SPEC_MIN_QUALIFICATION_STEPS
+        && full_depth_covered
+        && passed == prompt_reports.len()
+        && prompt_reports.len() >= SPEC_QUALIFICATION_CASES
+        && sparse_dsa_covered
+}
+
+/// Exact logical span of valid canonical NextN draft state for a committed target frontier `F`:
+/// - `written_rows = F.saturating_sub(1)` rows (`0..F-1`) hold canonical KV + planar FP8 indexer
+///   records across `record_pages`.
+/// - When `F > 0`, row `F - 1` is pending: its KV/indexer row is unwritten, and its final-normed
+///   target hidden lives in `sidecar(draft_pages[(F - 1) / PAGE_ROWS])`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DraftLogicalPlan {
+    frontier: usize,
+    written_rows: usize,
+    record_pages: Vec<(usize, usize)>,
+    pending_sidecar_page: Option<usize>,
+}
+
+fn draft_logical_plan(
+    frontier: usize,
+    draft_pages: &[i32],
+    pool_pages: usize,
+) -> Result<DraftLogicalPlan> {
+    let expected_pages = frontier.div_ceil(PAGE_ROWS);
+    ensure!(
+        draft_pages.len() == expected_pages,
+        "MTP committed page table length {} != expected {expected_pages} for frontier {frontier}",
+        draft_pages.len()
+    );
+    let mut validated = Vec::with_capacity(draft_pages.len());
+    for (idx, &raw) in draft_pages.iter().enumerate() {
+        let page = usize::try_from(raw)
+            .with_context(|| format!("MTP draft page[{idx}]={raw} is negative"))?;
+        ensure!(
+            page < pool_pages,
+            "MTP draft page[{idx}]={page} outside pool of {pool_pages} pages"
+        );
+        validated.push(page);
+    }
+    let written_rows = frontier.saturating_sub(1);
+    let used_record_pages = written_rows.div_ceil(PAGE_ROWS);
+    let mut record_pages = Vec::with_capacity(used_record_pages);
+    for (page_idx, &page) in validated[..used_record_pages].iter().enumerate() {
+        record_pages.push((page, page_rows(written_rows, page_idx)));
+    }
+    let pending_sidecar_page = if frontier > 0 {
+        Some(validated[(frontier - 1) / PAGE_ROWS])
+    } else {
+        None
+    };
+    Ok(DraftLogicalPlan {
+        frontier,
+        written_rows,
+        record_pages,
+        pending_sidecar_page,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftChunk {
+    KvRows { page: usize, rows: usize },
+    IndexerRows { page: usize, rows: usize },
+    Sidecar { page: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DraftStateDigest {
+    frontier: usize,
+    kv_sha256: String,
+    indexer_sha256: String,
+    pending_sidecar_sha256: String,
+}
+
+impl DraftStateDigest {
+    fn insert_into(&self, digests: &mut BTreeMap<String, String>) {
+        digests.insert("mtp_draft_frontier".to_owned(), self.frontier.to_string());
+        digests.insert("mtp_draft_kv".to_owned(), self.kv_sha256.clone());
+        digests.insert("mtp_draft_indexer".to_owned(), self.indexer_sha256.clone());
+        digests.insert(
+            "mtp_draft_pending_sidecar".to_owned(),
+            self.pending_sidecar_sha256.clone(),
+        );
+    }
+}
+
+fn hash_draft_state(
+    frontier: usize,
+    draft_pages: &[i32],
+    pool_pages: usize,
+    mut hash_chunk: impl FnMut(DraftChunk, &mut Sha256) -> Result<()>,
+) -> Result<DraftStateDigest> {
+    let plan = draft_logical_plan(frontier, draft_pages, pool_pages)?;
+
+    let mut h_kv = Sha256::new();
+    h_kv.update((plan.written_rows as u64).to_le_bytes());
+    for &(page, rows) in &plan.record_pages {
+        hash_chunk(DraftChunk::KvRows { page, rows }, &mut h_kv)?;
+    }
+
+    let mut h_idx = Sha256::new();
+    h_idx.update((plan.written_rows as u64).to_le_bytes());
+    for &(page, rows) in &plan.record_pages {
+        hash_chunk(DraftChunk::IndexerRows { page, rows }, &mut h_idx)?;
+    }
+
+    let mut h_sc = Sha256::new();
+    match plan.pending_sidecar_page {
+        Some(page) => {
+            h_sc.update(b"some");
+            hash_chunk(DraftChunk::Sidecar { page }, &mut h_sc)?;
+        }
+        None => {
+            h_sc.update(b"none");
+        }
+    }
+
+    Ok(DraftStateDigest {
+        frontier: plan.frontier,
+        kv_sha256: hex_digest(h_kv),
+        indexer_sha256: hex_digest(h_idx),
+        pending_sidecar_sha256: hex_digest(h_sc),
+    })
+}
+
+fn verify_state_digests_equal(
+    case_name: &str,
+    stage: &str,
+    expected_mtp: bool,
+    cold: &BTreeMap<String, String>,
+    warm: &BTreeMap<String, String>,
+) -> Result<Option<bool>> {
+    if expected_mtp {
+        for key in MTP_DRAFT_STATE_KEYS {
+            ensure!(
+                cold.contains_key(key) && warm.contains_key(key),
+                "{case_name} ({stage}): missing required MTP draft state digest key {key:?}"
+            );
+        }
+    }
+    if cold != warm {
+        let mut diffs = Vec::new();
+        for (k, v_cold) in cold {
+            match warm.get(k) {
+                Some(v_warm) if v_warm == v_cold => {}
+                Some(v_warm) => diffs.push(format!("{k}: cold={v_cold} vs warm={v_warm}")),
+                None => diffs.push(format!("{k}: cold={v_cold} vs warm=<missing>")),
+            }
+        }
+        for (k, v_warm) in warm {
+            if !cold.contains_key(k) {
+                diffs.push(format!("{k}: cold=<missing> vs warm={v_warm}"));
+            }
+        }
+        anyhow::bail!(
+            "{case_name} ({stage}): state SHA256 mismatch on {} key(s): {}",
+            diffs.len(),
+            diffs.join("; ")
+        );
+    }
+    Ok(expected_mtp.then_some(true))
+}
+
+#[derive(Debug, Clone)]
+struct DraftProposal {
+    tokens: Vec<u32>,
+    logits: Vec<Vec<f32>>,
+}
+
+fn verify_draft_proposals_bitwise(
+    case_name: &str,
+    expected_depth: usize,
+    cold: &DraftProposal,
+    warm: &DraftProposal,
+) -> Result<()> {
+    ensure!(
+        expected_depth > 0,
+        "{case_name}: expected positive MTP draft depth (got {expected_depth})"
+    );
+    ensure!(
+        cold.tokens.len() == expected_depth && warm.tokens.len() == expected_depth,
+        "{case_name}: MTP draft token count mismatch (cold={}, warm={}, expected={expected_depth})",
+        cold.tokens.len(),
+        warm.tokens.len()
+    );
+    ensure!(
+        cold.logits.len() == expected_depth && warm.logits.len() == expected_depth,
+        "{case_name}: MTP draft logit step count mismatch (cold={}, warm={}, expected={expected_depth})",
+        cold.logits.len(),
+        warm.logits.len()
+    );
+    for step in 0..expected_depth {
+        if let Some((v, x, y)) = logits_bitwise_equal(&cold.logits[step], &warm.logits[step]) {
+            anyhow::bail!(
+                "{case_name}: restored MTP draft step {step} vocab {v} bitwise logit mismatch: \
+                 cold={x} ({:#010x}) vs warm={y} ({:#010x}) (tokens cold={:?} warm={:?})",
+                x.to_bits(),
+                y.to_bits(),
+                cold.tokens,
+                warm.tokens
+            );
+        }
+        ensure!(
+            cold.tokens[step] == warm.tokens[step],
+            "{case_name}: restored MTP draft token mismatch at step {step} ({:?} vs {:?})",
+            cold.tokens,
+            warm.tokens
+        );
+    }
+    Ok(())
 }
 
 fn write_f32_rows(path: &Path, rows: &[Vec<f32>]) -> Result<()> {
@@ -324,17 +574,68 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
         Ok(())
     }
 
-    /// SHA-256 over ALL 32 GDP `(S, conv)` buffers AND ALL 8 DSA KV + planar FP8 indexer pages
-    /// for `p` up to `p.len`.
+    fn propose_with_logits(
+        &mut self,
+        p: &Placement,
+        anchor: u32,
+        depth: usize,
+    ) -> Result<DraftProposal> {
+        let lib = self.adapter.library();
+        let mut logits = Vec::with_capacity(depth);
+        let chains = self.adapter.propose_raw(
+            &[Propose {
+                slot: p.slot,
+                frontier: p.len,
+                anchor,
+                depth,
+            }],
+            &mut |dev_logits, _| {
+                ensure!(
+                    dev_logits.rows == 1,
+                    "expected 1 draft logit row per single-sequence MTP step (got {})",
+                    dev_logits.rows
+                );
+                let host = dev_logits.to_host(lib)?;
+                ensure!(
+                    host.len() == dev_logits.vocab,
+                    "unexpected MTP draft logits length {} != vocab {}",
+                    host.len(),
+                    dev_logits.vocab
+                );
+                let (tok, _) = argmax_f32(&host)?;
+                logits.push(host);
+                Ok(vec![tok])
+            },
+        )?;
+        ensure!(
+            chains.len() == 1 && chains[0].len() == depth && logits.len() == depth,
+            "MTP proposal length mismatch: chains={:?}, logits_steps={}, expected depth={depth}",
+            chains.iter().map(Vec::len).collect::<Vec<_>>(),
+            logits.len()
+        );
+        Ok(DraftProposal {
+            tokens: chains.into_iter().next().unwrap(),
+            logits,
+        })
+    }
+
+    /// SHA-256 over ALL 32 GDP `(S, conv)` buffers, ALL 8 trunk DSA KV + planar FP8 indexer pages
+    /// for `p` up to `p.len`, AND (when native MTP is active) all canonical logical draft KV rows
+    /// (`0..p.len-1`), planar FP8 draft indexer rows (`0..p.len-1`), draft frontier, and the
+    /// pending-hidden sidecar (`(p.len-1)/64`).
     fn state_digest(&mut self, p: &Placement) -> Result<BTreeMap<String, String>> {
         self.family
             .drain()
             .map_err(anyhow::Error::from_boxed)?;
         let gdp = self.adapter.owners().gdp[0].clone();
         let dsa = self.adapter.owners().dsa[0].clone();
+        let mtp = self.adapter.owners().mtp.clone();
         gdp.stream.drain()?;
         for reader in gdp.readers() {
             reader.drain()?;
+        }
+        if let Some(mtp) = &mtp {
+            mtp.stream().drain()?;
         }
 
         let mut digests = BTreeMap::new();
@@ -359,6 +660,41 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
             }
         }
         digests.insert("dsa_kv_and_indexer".to_owned(), hex_digest(h_dsa));
+
+        if let Some(mtp) = mtp {
+            let (draft_frontier, draft_pages) = {
+                let table = mtp.table();
+                (table.frontier(p.slot)?, table.committed_pages(p.slot)?)
+            };
+            ensure!(
+                draft_frontier == p.len,
+                "MTP draft frontier {draft_frontier} != placement len {} for slot {}",
+                p.len,
+                p.slot
+            );
+            let draft_digest = hash_draft_state(
+                draft_frontier,
+                &draft_pages,
+                mtp.pages(),
+                |chunk, hash| match chunk {
+                    DraftChunk::KvRows { page, rows } => {
+                        let view = mtp.kv_page_rows(page, rows)?;
+                        self.read_hash(view, hash)
+                    }
+                    DraftChunk::IndexerRows { page, rows } => {
+                        for view in mtp.indexer_page_rows(page, rows)? {
+                            self.read_hash(view, hash)?;
+                        }
+                        Ok(())
+                    }
+                    DraftChunk::Sidecar { page } => {
+                        let view = mtp.sidecar(page)?;
+                        self.read_hash(view, hash)
+                    }
+                },
+            )?;
+            draft_digest.insert_into(&mut digests);
+        }
         Ok(digests)
     }
 }
@@ -423,7 +759,10 @@ fn prepare_spec_lossless_suite(
         mtp_depth == SPEC_QUALIFICATION_MTP_DEPTH,
         "--spec-lossless qualification requires native MTP depth {SPEC_QUALIFICATION_MTP_DEPTH} (got {mtp_depth})"
     );
-    ensure!(steps >= 2, "--spec-steps must be >= 2 (got {steps})");
+    ensure!(
+        steps >= SPEC_MIN_QUALIFICATION_STEPS,
+        "--spec-steps must be >= {SPEC_MIN_QUALIFICATION_STEPS} (DRAFTS + 2) so round 1 exercises full depth={SPEC_QUALIFICATION_MTP_DEPTH} MTP proposal (got {steps})"
+    );
     ensure!(
         !base_prompts.is_empty(),
         "--spec-lossless requires at least one prompt"
@@ -705,6 +1044,10 @@ fn run_spec_lossless(
 ) -> Result<SpecLosslessReport> {
     let mtp_depth = harness.adapter.shape().mtp;
     let sparse_topk = harness.adapter.config().dsa.topk;
+    ensure!(
+        steps >= SPEC_MIN_QUALIFICATION_STEPS,
+        "--spec-steps must be >= {SPEC_MIN_QUALIFICATION_STEPS} (DRAFTS + 2) so round 1 exercises full depth={SPEC_QUALIFICATION_MTP_DEPTH} MTP proposal (got {steps})"
+    );
     let SpecLosslessSuite {
         prompts,
         split0,
@@ -749,13 +1092,15 @@ fn run_spec_lossless(
         logits_b.push(l0_b);
 
         let mut anchor = tok0_b;
+        let mut max_depth_exercised = 0usize;
         let mut drafted = 0usize;
         let mut accepted = 0usize;
         let mut rounds = 0usize;
 
         while tokens_b.len() < steps {
             let remaining = steps - tokens_b.len();
-            let depth = mtp_depth.min(remaining.saturating_sub(1));
+            let depth = proposal_depth(mtp_depth, remaining);
+            max_depth_exercised = max_depth_exercised.max(depth);
             let drafts = if depth > 0 {
                 let prop = [Propose {
                     slot: pb.slot,
@@ -836,6 +1181,12 @@ fn run_spec_lossless(
             "SPEC-LOSSLESS TOKEN MISMATCH on {}: decode={tokens_a:?} vs spec={tokens_b:?}",
             entry.id
         );
+        ensure!(
+            max_depth_exercised == mtp_depth && drafted >= mtp_depth,
+            "SPEC-LOSSLESS on {} did not exercise full depth={mtp_depth} MTP proposal \
+             (steps={steps}, max_depth={max_depth_exercised}, drafted={drafted})",
+            entry.id
+        );
 
         let accept_rate = if drafted > 0 {
             accepted as f64 / drafted as f64
@@ -848,11 +1199,12 @@ fn run_spec_lossless(
             0.0
         };
         println!(
-            "nemochonk-golden spec-lossless [PASS] {}: T={}, steps={}, rounds={}, accepted={}/{} ({:.1}%), {:.2} tok/round, bitwise_logits=EXACT",
+            "nemochonk-golden spec-lossless [PASS] {}: T={}, steps={}, rounds={}, max_depth={}, accepted={}/{} ({:.1}%), {:.2} tok/round, bitwise_logits=EXACT",
             entry.id,
             entry.input_ids.len(),
             steps,
             rounds,
+            max_depth_exercised,
             accepted,
             drafted,
             accept_rate * 100.0,
@@ -868,6 +1220,7 @@ fn run_spec_lossless(
             prompt_len: entry.input_ids.len(),
             steps,
             rounds,
+            max_depth_exercised,
             drafted,
             accepted,
             accept_rate,
@@ -933,18 +1286,16 @@ fn run_spec_lossless(
         .filter(|r| r.bitwise_tokens_equal && r.bitwise_logits_equal)
         .count();
     let sparse_dsa_covered = prompt_reports.iter().any(|r| r.prompt_len > sparse_topk);
-    let qualified = mtp_depth == SPEC_QUALIFICATION_MTP_DEPTH
-        && passed == prompt_reports.len()
-        && prompt_reports.len() >= SPEC_QUALIFICATION_CASES
-        && sparse_dsa_covered;
+    let qualified = is_spec_lossless_qualified(mtp_depth, steps, sparse_topk, &prompt_reports);
     ensure!(
         qualified,
-        "--spec-lossless did not meet full qualification criteria (mtp={mtp_depth}, passed={passed}/{}, sparse_dsa_covered={sparse_dsa_covered})",
+        "--spec-lossless did not meet full qualification criteria (mtp={mtp_depth}, steps={steps}, passed={passed}/{}, sparse_dsa_covered={sparse_dsa_covered})",
         prompt_reports.len()
     );
     Ok(SpecLosslessReport {
         qualified,
         mtp_depth,
+        spec_steps: steps,
         prompts_passed: passed,
         prompts_total: prompt_reports.len(),
         sparse_dsa_covered,
@@ -979,8 +1330,8 @@ fn run_cache_exact(
         long_prompt.input_ids.len()
     );
     let tokens = &long_prompt.input_ids;
-    let has_mtp = harness.adapter.shape().mtp > 0;
-    let lib = harness.adapter.library();
+    let mtp_depth = harness.adapter.shape().mtp;
+    let has_mtp = mtp_depth > 0;
     let mut cases = Vec::new();
 
     // Part 1: Cold vs warm exact prefix-cache restore on aligned (64), unaligned (100, partial-page
@@ -994,7 +1345,8 @@ fn run_cache_exact(
         harness.cache.clear(&harness.family)?;
         let cap = prefix_len + suffix_len + PAGE_ROWS;
 
-        // Cold prefill on slot 0 -> retain exact prefix snapshot -> hash state -> continue suffix.
+        // Cold prefill on slot 0 -> retain exact prefix snapshot -> hash GDP+DSA+draft state
+        // BEFORE proposal -> capture draft tokens + FP32 logits -> continue suffix.
         let mut cold = harness.open_cold(0, cap)?;
         let last_logits = harness.prefill_last_host(&mut cold, &tokens[..prefix_len])?;
         ensure!(
@@ -1010,21 +1362,7 @@ fn run_cache_exact(
         let cold_prefix_state = harness.state_digest(&cold)?;
         let cold_mtp = if has_mtp {
             let (anchor, _) = argmax_f32(&last_logits)?;
-            let chains = harness.adapter.propose_raw(
-                &[Propose {
-                    slot: cold.slot,
-                    frontier: cold.len,
-                    anchor,
-                    depth: harness.adapter.shape().mtp,
-                }],
-                &mut |dev_logits, _| {
-                    let host = dev_logits.to_host(lib)?;
-                    host.chunks_exact(dev_logits.vocab)
-                        .map(|row| Ok(argmax_f32(row)?.0))
-                        .collect()
-                },
-            )?;
-            Some(chains.into_iter().next().unwrap())
+            Some(harness.propose_with_logits(&cold, anchor, mtp_depth)?)
         } else {
             None
         };
@@ -1039,7 +1377,8 @@ fn run_cache_exact(
         }
         let cold_final_state = harness.state_digest(&cold)?;
 
-        // Warm restore on slot 1 via `cache.admit` -> verify exact hit, byte-identical state & logits!
+        // Warm restore on slot 1 via `cache.admit` -> verify exact hit, byte-identical GDP+DSA+draft
+        // state BEFORE proposal, bitwise-identical draft logits, and bitwise-identical continuation!
         let admitted = harness.cache.admit(
             &harness.family,
             &tokens[..prefix_len + suffix_len],
@@ -1061,36 +1400,26 @@ fn run_cache_exact(
         );
         let mut warm = admitted.placement;
         let warm_prefix_state = harness.state_digest(&warm)?;
-        ensure!(
-            cold_prefix_state == warm_prefix_state,
-            "{name}: restored prefix state SHA256 mismatch!\ncold={cold_prefix_state:?}\nwarm={warm_prefix_state:?}"
-        );
+        let draft_state_match = verify_state_digests_equal(
+            name,
+            "prefix-restore",
+            has_mtp,
+            &cold_prefix_state,
+            &warm_prefix_state,
+        )?;
         let warm_mtp = if has_mtp {
             let (anchor, _) = argmax_f32(&last_logits)?;
-            let chains = harness.adapter.propose_raw(
-                &[Propose {
-                    slot: warm.slot,
-                    frontier: warm.len,
-                    anchor,
-                    depth: harness.adapter.shape().mtp,
-                }],
-                &mut |dev_logits, _| {
-                    let host = dev_logits.to_host(lib)?;
-                    host.chunks_exact(dev_logits.vocab)
-                        .map(|row| Ok(argmax_f32(row)?.0))
-                        .collect()
-                },
-            )?;
-            Some(chains.into_iter().next().unwrap())
+            Some(harness.propose_with_logits(&warm, anchor, mtp_depth)?)
         } else {
             None
         };
-        let mtp_match = match (&cold_mtp, &warm_mtp) {
+        let (mtp_match, mtp_logits_match) = match (&cold_mtp, &warm_mtp) {
             (Some(a), Some(b)) => {
-                ensure!(a == b, "{name}: restored MTP draft tokens differ ({a:?} vs {b:?})");
-                Some(true)
+                verify_draft_proposals_bitwise(name, mtp_depth, a, b)?;
+                (Some(true), Some(true))
             }
-            _ => None,
+            (None, None) => (None, None),
+            _ => unreachable!("has_mtp is constant across cold and warm arms"),
         };
         let mut warm_cont_logits = Vec::with_capacity(suffix_len);
         for &tok in &tokens[prefix_len..prefix_len + suffix_len] {
@@ -1102,10 +1431,13 @@ fn run_cache_exact(
             );
         }
         let warm_final_state = harness.state_digest(&warm)?;
-        ensure!(
-            cold_final_state == warm_final_state,
-            "{name}: final state after continuation SHA256 mismatch"
-        );
+        verify_state_digests_equal(
+            name,
+            "post-continuation",
+            has_mtp,
+            &cold_final_state,
+            &warm_final_state,
+        )?;
         for (k, (a, b)) in cold_cont_logits.iter().zip(&warm_cont_logits).enumerate() {
             if let Some((v, x, y)) = logits_bitwise_equal(a, b) {
                 anyhow::bail!(
@@ -1117,15 +1449,17 @@ fn run_cache_exact(
         harness.close(warm)?;
         harness.close(cold)?;
         println!(
-            "nemochonk-golden cache-exact [PASS] {name}: prefix={prefix_len}, resumed={prefix_len}, SHA256=EXACT, continuation_logits=EXACT, mtp={mtp_match:?}"
+            "nemochonk-golden cache-exact [PASS] {name}: prefix={prefix_len}, resumed={prefix_len}, SHA256=EXACT, draft_state={draft_state_match:?}, continuation_logits=EXACT, mtp={mtp_match:?}, mtp_logits={mtp_logits_match:?}"
         );
         cases.push(CacheCaseReport {
             name: name.to_owned(),
             prefix_len,
             resumed_len: prefix_len,
             state_sha256_match: true,
+            draft_state_sha256_match: draft_state_match,
             continuation_logits_bitwise_match: true,
             mtp_drafts_match: mtp_match,
+            mtp_draft_logits_bitwise_match: mtp_logits_match,
         });
     }
 
@@ -1148,26 +1482,56 @@ fn run_cache_exact(
         let mut p_admit = admitted.placement;
         let l_admit = harness.prefill_last_host(&mut p_admit, &disjoint)?;
         let st_admit = harness.state_digest(&p_admit)?;
+        let mtp_admit = if has_mtp {
+            let (anchor, _) = argmax_f32(&l_admit)?;
+            Some(harness.propose_with_logits(&p_admit, anchor, mtp_depth)?)
+        } else {
+            None
+        };
         harness.close(p_admit)?;
 
         let mut p_cold = harness.open_cold(1, cap)?;
         let l_cold = harness.prefill_last_host(&mut p_cold, &disjoint)?;
         let st_cold = harness.state_digest(&p_cold)?;
+        let mtp_cold = if has_mtp {
+            let (anchor, _) = argmax_f32(&l_cold)?;
+            Some(harness.propose_with_logits(&p_cold, anchor, mtp_depth)?)
+        } else {
+            None
+        };
         harness.close(p_cold)?;
 
-        ensure!(st_admit == st_cold, "markless len=0 state SHA256 mismatch");
+        let draft_state_match = verify_state_digests_equal(
+            "markless_cold_len0",
+            "post-prefill",
+            has_mtp,
+            &st_admit,
+            &st_cold,
+        )?;
         ensure!(
             logits_bitwise_equal(&l_admit, &l_cold).is_none(),
             "markless len=0 logits mismatch"
         );
-        println!("nemochonk-golden cache-exact [PASS] markless_cold_len0: SHA256=EXACT, logits=EXACT");
+        let (mtp_match, mtp_logits_match) = match (&mtp_admit, &mtp_cold) {
+            (Some(a), Some(b)) => {
+                verify_draft_proposals_bitwise("markless_cold_len0", mtp_depth, a, b)?;
+                (Some(true), Some(true))
+            }
+            (None, None) => (None, None),
+            _ => unreachable!("has_mtp is constant across cold and warm arms"),
+        };
+        println!(
+            "nemochonk-golden cache-exact [PASS] markless_cold_len0: SHA256=EXACT, draft_state={draft_state_match:?}, logits=EXACT, mtp_logits={mtp_logits_match:?}"
+        );
         cases.push(CacheCaseReport {
             name: "markless_cold_len0".to_owned(),
             prefix_len: 0,
             resumed_len: 0,
             state_sha256_match: true,
+            draft_state_sha256_match: draft_state_match,
             continuation_logits_bitwise_match: true,
-            mtp_drafts_match: None,
+            mtp_drafts_match: mtp_match,
+            mtp_draft_logits_bitwise_match: mtp_logits_match,
         });
     }
 
@@ -1179,14 +1543,22 @@ fn run_cache_exact(
         for accepted_drafts in 0..=3usize {
             let keep = accepted_drafts + 1; // 1..=4 kept rows
             let cap = base_len + 16 + PAGE_ROWS;
+            let name = format!("forced_gdp_commit_accept_{accepted_drafts}_keep_{keep}");
 
-            // Baseline: prefill `base_len` + `keep` serial 1-row non-speculative decodes + 1 probe decode.
+            // Baseline: prefill `base_len` + `keep` serial 1-row non-speculative decodes + MTP
+            // proposal + 1 probe decode.
             let mut p_ref = harness.open_cold(0, cap)?;
             harness.prefill_last_host(&mut p_ref, &tokens[..base_len])?;
+            let mut ref_last_logits = Vec::new();
             for k in 0..keep {
-                harness.decode_host(&mut [(&mut p_ref, &[tokens[base_len + k]])], false, true)?;
+                ref_last_logits = harness
+                    .decode_host(&mut [(&mut p_ref, &[tokens[base_len + k]])], false, true)?
+                    .pop()
+                    .unwrap();
             }
+            let (anchor, _) = argmax_f32(&ref_last_logits)?;
             let ref_state = harness.state_digest(&p_ref)?;
+            let ref_mtp = harness.propose_with_logits(&p_ref, anchor, mtp_depth)?;
             let ref_probe = harness
                 .decode_host(&mut [(&mut p_ref, &[tokens[probe_offset]])], false, true)?
                 .pop()
@@ -1206,7 +1578,14 @@ fn run_cache_exact(
             }
             let mut p_spec = harness.open_cold(1, cap)?;
             harness.prefill_last_host(&mut p_spec, &tokens[..base_len])?;
-            let _ = harness.decode_host(&mut [(&mut p_spec, verify_row.as_slice())], true, false)?;
+            let spec_verify_logits =
+                harness.decode_host(&mut [(&mut p_spec, verify_row.as_slice())], true, false)?;
+            if let Some((v, x, y)) = logits_bitwise_equal(&ref_last_logits, &spec_verify_logits[keep - 1]) {
+                anyhow::bail!(
+                    "{name}: verify row {} vocab {v} bitwise mismatch: ref={x} vs spec={y}",
+                    keep - 1
+                );
+            }
             harness.adapter.accept_raw(
                 &[Kept {
                     slot: p_spec.slot,
@@ -1223,10 +1602,15 @@ fn run_cache_exact(
             )?;
             p_spec.len += keep;
             let spec_state = harness.state_digest(&p_spec)?;
-            ensure!(
-                ref_state == spec_state,
-                "forced accept={accepted_drafts} (keep={keep}): GDP/DSA state SHA256 mismatch!\nref={ref_state:?}\nspec={spec_state:?}"
-            );
+            let draft_state_match = verify_state_digests_equal(
+                &name,
+                "post-commit",
+                true,
+                &ref_state,
+                &spec_state,
+            )?;
+            let spec_mtp = harness.propose_with_logits(&p_spec, anchor, mtp_depth)?;
+            verify_draft_proposals_bitwise(&name, mtp_depth, &ref_mtp, &spec_mtp)?;
             let spec_probe = harness
                 .decode_host(&mut [(&mut p_spec, &[tokens[probe_offset]])], false, true)?
                 .pop()
@@ -1234,34 +1618,36 @@ fn run_cache_exact(
             let spec_after = harness.state_digest(&p_spec)?;
             harness.close(p_spec)?;
 
-            ensure!(
-                ref_after == spec_after,
-                "forced accept={accepted_drafts} (keep={keep}): post-probe state SHA256 mismatch"
-            );
+            verify_state_digests_equal(&name, "post-probe", true, &ref_after, &spec_after)?;
             if let Some((v, x, y)) = logits_bitwise_equal(&ref_probe, &spec_probe) {
                 anyhow::bail!(
-                    "forced accept={accepted_drafts} (keep={keep}): probe vocab {v} bitwise mismatch: ref={x} vs spec={y}"
+                    "{name}: probe vocab {v} bitwise mismatch: ref={x} vs spec={y}"
                 );
             }
-            let name = format!("forced_gdp_commit_accept_{accepted_drafts}_keep_{keep}");
             println!(
-                "nemochonk-golden cache-exact [PASS] {name}: base={base_len} (page-crossing), GDP+DSA SHA256=EXACT, probe_logits=EXACT"
+                "nemochonk-golden cache-exact [PASS] {name}: base={base_len} (page-crossing), GDP+DSA+MTP SHA256=EXACT, mtp_logits=EXACT, probe_logits=EXACT"
             );
             cases.push(CacheCaseReport {
                 name,
                 prefix_len: base_len + keep,
                 resumed_len: base_len + keep,
                 state_sha256_match: true,
+                draft_state_sha256_match: draft_state_match,
                 continuation_logits_bitwise_match: true,
-                mtp_drafts_match: None,
+                mtp_drafts_match: Some(true),
+                mtp_draft_logits_bitwise_match: Some(true),
             });
         }
     }
 
     Ok(CacheExactReport {
-        all_passed: cases
-            .iter()
-            .all(|c| c.state_sha256_match && c.continuation_logits_bitwise_match),
+        all_passed: cases.iter().all(|c| {
+            c.state_sha256_match
+                && c.draft_state_sha256_match.unwrap_or(true)
+                && c.continuation_logits_bitwise_match
+                && c.mtp_drafts_match.unwrap_or(true)
+                && c.mtp_draft_logits_bitwise_match.unwrap_or(true)
+        }),
         cases,
     })
 }
@@ -1529,5 +1915,394 @@ mod tests {
         assert!(suite.prompts.iter().any(|p| p.input_ids.len() > 2048));
         assert_eq!(suite.prompts[9].id, "slice_p3_2100_sparse");
         assert_eq!(suite.prompts[9].input_ids.len(), 2100);
+    }
+
+    #[test]
+    fn spec_lossless_steps_rejects_0_through_4_and_accepts_5_for_full_depth3() {
+        let valid = valid_base_prompts();
+        assert_eq!(SPEC_MIN_QUALIFICATION_STEPS, super::super::mtp::DRAFTS + 2);
+        assert_eq!(SPEC_MIN_QUALIFICATION_STEPS, 5);
+
+        // Prefill consumes 1 token, so steps 2..=4 only reach proposal depths 0, 1, 2 (< DRAFTS=3).
+        assert_eq!(proposal_depth(SPEC_QUALIFICATION_MTP_DEPTH, 2 - 1), 0);
+        assert_eq!(proposal_depth(SPEC_QUALIFICATION_MTP_DEPTH, 3 - 1), 1);
+        assert_eq!(proposal_depth(SPEC_QUALIFICATION_MTP_DEPTH, 4 - 1), 2);
+        assert_eq!(
+            proposal_depth(SPEC_QUALIFICATION_MTP_DEPTH, 5 - 1),
+            SPEC_QUALIFICATION_MTP_DEPTH
+        );
+
+        for bad_steps in 0..=4usize {
+            assert!(
+                prepare_spec_lossless_suite(&valid, SPEC_QUALIFICATION_MTP_DEPTH, bad_steps, 2048)
+                    .is_err(),
+                "expected --spec-steps {bad_steps} (< DRAFTS + 2 = 5) to be rejected"
+            );
+        }
+
+        let suite =
+            prepare_spec_lossless_suite(&valid, SPEC_QUALIFICATION_MTP_DEPTH, 5, 2048).unwrap();
+        assert_eq!(suite.prompts.len(), SPEC_QUALIFICATION_CASES);
+    }
+
+    #[test]
+    fn spec_lossless_qualification_requires_min_steps_and_full_depth_exercised() {
+        let make_reports = |steps: usize, max_depth: usize, drafted: usize| -> Vec<SpecPromptReport> {
+            (0..SPEC_QUALIFICATION_CASES)
+                .map(|i| SpecPromptReport {
+                    id: format!("p{i}"),
+                    prompt_len: if i == SPEC_QUALIFICATION_CASES - 1 { 2100 } else { 32 },
+                    steps,
+                    rounds: 2,
+                    max_depth_exercised: max_depth,
+                    drafted,
+                    accepted: drafted.min(2),
+                    accept_rate: 0.5,
+                    tokens_per_round: 2.0,
+                    bitwise_tokens_equal: true,
+                    bitwise_logits_equal: true,
+                })
+                .collect()
+        };
+
+        // Valid minimum steps=5 with full depth=3 exercised qualifies.
+        let valid = make_reports(5, 3, 3);
+        assert!(is_spec_lossless_qualified(3, 5, 2048, &valid));
+
+        // Steps 2..=4 must never qualify even if reports claim bitwise equality.
+        for bad_steps in 2..=4usize {
+            let r = make_reports(bad_steps, bad_steps - 2, bad_steps - 2);
+            assert!(!is_spec_lossless_qualified(3, bad_steps, 2048, &r));
+        }
+
+        // Even with steps=5, a prompt that failed to exercise depth=3 or drafted < 3 must fail.
+        let shallow = make_reports(5, 2, 2);
+        assert!(!is_spec_lossless_qualified(3, 5, 2048, &shallow));
+        let zero_draft = make_reports(5, 0, 0);
+        assert!(!is_spec_lossless_qualified(3, 5, 2048, &zero_draft));
+    }
+
+    struct HostDraftPool {
+        pages: usize,
+        kv_row_bytes: usize,
+        kv_page_bytes: usize,
+        idx_page_bytes: usize,
+        sidecar_bytes: usize,
+        kv: Vec<u8>,
+        indexer: Vec<u8>,
+        sidecar: Vec<u8>,
+    }
+
+    impl HostDraftPool {
+        fn new(pages: usize, kv_row_bytes: usize, sidecar_bytes: usize, fill: u8) -> Self {
+            let kv_page_bytes = kv_row_bytes * PAGE_ROWS;
+            let idx_page_bytes = cuteafd_ffi::nemochonk::INDEX_PAGE_BYTES;
+            Self {
+                pages,
+                kv_row_bytes,
+                kv_page_bytes,
+                idx_page_bytes,
+                sidecar_bytes,
+                kv: vec![fill; pages * kv_page_bytes],
+                indexer: vec![fill; pages * idx_page_bytes],
+                sidecar: vec![fill; pages * sidecar_bytes],
+            }
+        }
+
+        fn kv_row_mut(&mut self, page: usize, row: usize) -> &mut [u8] {
+            let start = page * self.kv_page_bytes + row * self.kv_row_bytes;
+            &mut self.kv[start..start + self.kv_row_bytes]
+        }
+
+        fn idx_key_row_mut(&mut self, page: usize, row: usize) -> &mut [u8] {
+            let head_dim = cuteafd_ffi::nemochonk::INDEX_HEAD_DIM;
+            let start = page * self.idx_page_bytes + row * head_dim;
+            &mut self.indexer[start..start + head_dim]
+        }
+
+        fn idx_scale_row_mut(&mut self, page: usize, row: usize) -> &mut [u8] {
+            let scale_base = PAGE_ROWS * cuteafd_ffi::nemochonk::INDEX_HEAD_DIM;
+            let start = page * self.idx_page_bytes + scale_base + row * 4;
+            &mut self.indexer[start..start + 4]
+        }
+
+        fn sidecar_mut(&mut self, page: usize) -> &mut [u8] {
+            let start = page * self.sidecar_bytes;
+            &mut self.sidecar[start..start + self.sidecar_bytes]
+        }
+
+        fn populate_logical(&mut self, frontier: usize, draft_pages: &[i32]) {
+            let written = frontier.saturating_sub(1);
+            for logical_row in 0..written {
+                let page = draft_pages[logical_row / PAGE_ROWS] as usize;
+                let row = logical_row % PAGE_ROWS;
+                for (i, b) in self.kv_row_mut(page, row).iter_mut().enumerate() {
+                    *b = ((logical_row * 31 + i * 7 + 3) & 0xff) as u8;
+                }
+                for (i, b) in self.idx_key_row_mut(page, row).iter_mut().enumerate() {
+                    *b = ((logical_row * 17 + i * 13 + 5) & 0xff) as u8;
+                }
+                let scale = (1.0f32 + logical_row as f32 * 0.25).to_le_bytes();
+                self.idx_scale_row_mut(page, row).copy_from_slice(&scale);
+            }
+            if frontier > 0 {
+                let pending_page = draft_pages[(frontier - 1) / PAGE_ROWS] as usize;
+                for (i, b) in self.sidecar_mut(pending_page).iter_mut().enumerate() {
+                    *b = ((frontier * 19 + i * 11 + 9) & 0xff) as u8;
+                }
+            }
+        }
+
+        fn digest(&self, frontier: usize, draft_pages: &[i32]) -> Result<BTreeMap<String, String>> {
+            let mut map = BTreeMap::new();
+            let draft = hash_draft_state(frontier, draft_pages, self.pages, |chunk, hash| {
+                match chunk {
+                    DraftChunk::KvRows { page, rows } => {
+                        let start = page * self.kv_page_bytes;
+                        let len = rows * self.kv_row_bytes;
+                        hash.update(&self.kv[start..start + len]);
+                    }
+                    DraftChunk::IndexerRows { page, rows } => {
+                        let base = page * self.idx_page_bytes;
+                        for (off, len) in super::super::state::indexer_page_ranges(rows)? {
+                            hash.update(&self.indexer[base + off..base + off + len]);
+                        }
+                    }
+                    DraftChunk::Sidecar { page } => {
+                        let start = page * self.sidecar_bytes;
+                        hash.update(&self.sidecar[start..start + self.sidecar_bytes]);
+                    }
+                }
+                Ok(())
+            })?;
+            draft.insert_into(&mut map);
+            Ok(map)
+        }
+    }
+
+    #[test]
+    fn draft_logical_plan_matches_real_nextn_capture_and_restore_boundaries() -> Result<()> {
+        use crate::shared::speculation::nextn::{host::Model, NextnPages};
+
+        for frontier in [0usize, 1, 64, 65, 100, 129] {
+            let mut pages = NextnPages::new(16 * PAGE_ROWS, 4, 512, 77, 3, 64)?;
+            let mut model = Model::default();
+            pages.reset(0)?;
+            let toks: Vec<u32> = (1..=frontier as u32).collect();
+            for start in (0..toks.len()).step_by(64) {
+                let end = (start + 64).min(toks.len());
+                model.update(&mut pages, 0, start, &toks[start..end])?;
+            }
+            let table = pages.committed_pages(0)?;
+            let plan = draft_logical_plan(pages.frontier(0)?, &table, pages.capacity())?;
+            assert_eq!(plan.frontier, frontier);
+            assert_eq!(plan.written_rows, frontier.saturating_sub(1));
+            let total_rows: usize = plan.record_pages.iter().map(|&(_, r)| r).sum();
+            assert_eq!(total_rows, frontier.saturating_sub(1));
+            if frontier == 0 {
+                assert_eq!(plan.pending_sidecar_page, None);
+                assert!(plan.record_pages.is_empty());
+            } else {
+                assert_eq!(
+                    plan.pending_sidecar_page,
+                    Some(table[(frontier - 1) / PAGE_ROWS] as usize)
+                );
+                // Verify restored slot on a different physical page table produces the exact same
+                // logical row counts.
+                let (saved, _) = pages.capture(0, frontier)?;
+                pages.retain(&saved)?;
+                let _ = pages.restore(1, &saved, frontier)?;
+                pages.finish_restore(&saved)?;
+                let warm_table = pages.committed_pages(1)?;
+                let warm_plan =
+                    draft_logical_plan(pages.frontier(1)?, &warm_table, pages.capacity())?;
+                assert_eq!(
+                    plan.record_pages.iter().map(|&(_, r)| r).collect::<Vec<_>>(),
+                    warm_plan.record_pages.iter().map(|&(_, r)| r).collect::<Vec<_>>(),
+                    "frontier {frontier}: restored record row layout differs"
+                );
+                assert!(warm_plan.pending_sidecar_page.is_some());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_exact_draft_state_ignores_stale_tails_and_fails_on_1bit_kv_indexer_or_sidecar_diff()
+    -> Result<()> {
+        // Test across every boundary: empty (0), 1-token pending-only (1), aligned-64 (63 written),
+        // page-crossing (65 -> 64 written on p0, 0 written + pending sidecar on p1), unaligned (100),
+        // and multi-page (129 -> 128 written on p0..p1, 0 written + pending sidecar on p2).
+        for (frontier, cold_pages, warm_pages) in [
+            (0usize, vec![], vec![]),
+            (1usize, vec![0], vec![5]),
+            (64usize, vec![0], vec![6]),
+            (65usize, vec![0, 1], vec![7, 3]),
+            (100usize, vec![0, 1], vec![4, 2]),
+            (129usize, vec![0, 1, 2], vec![7, 4, 1]),
+        ] {
+            // Fill cold pool with 0x11 and warm pool with completely different 0xEE stale bytes
+            // (covering unused pool pages, unwritten page tails, pending KV/indexer row, and
+            // non-pending page sidecars).
+            let mut cold = HostDraftPool::new(8, 528, 256, 0x11);
+            let mut warm = HostDraftPool::new(8, 528, 256, 0xEE);
+            cold.populate_logical(frontier, &cold_pages);
+            warm.populate_logical(frontier, &warm_pages);
+
+            let cold_map = cold.digest(frontier, &cold_pages)?;
+            let warm_map = warm.digest(frontier, &warm_pages)?;
+            assert_eq!(
+                verify_state_digests_equal("stale_tail_check", "prefix", true, &cold_map, &warm_map)?,
+                Some(true),
+                "frontier {frontier}: stale bytes past written logical rows must not cause mismatch"
+            );
+        }
+
+        // Now verify 1-bit sensitivity on unaligned frontier=100 (pages [0, 1] vs [4, 2],
+        // 99 written rows: 64 on logical page 0 + 35 on logical page 1, pending sidecar on page 1).
+        let frontier = 100usize;
+        let cold_pages = [0i32, 1];
+        let warm_pages = [4i32, 2];
+        let mut cold = HostDraftPool::new(8, 528, 256, 0x11);
+        cold.populate_logical(frontier, &cold_pages);
+        let cold_map = cold.digest(frontier, &cold_pages)?;
+
+        // 1) Mutate stale tail on warm (pending row 35 KV + indexer key + indexer scale, plus
+        //    non-pending page 0 sidecar) -> MUST STILL MATCH!
+        let mut warm_stale = HostDraftPool::new(8, 528, 256, 0xEE);
+        warm_stale.populate_logical(frontier, &warm_pages);
+        warm_stale.kv_row_mut(2, 35)[0] ^= 0x01;
+        warm_stale.idx_key_row_mut(2, 35)[0] ^= 0x01;
+        warm_stale.idx_scale_row_mut(2, 35)[0] ^= 0x01;
+        warm_stale.sidecar_mut(4)[0] ^= 0x01;
+        let warm_stale_map = warm_stale.digest(frontier, &warm_pages)?;
+        verify_state_digests_equal("stale_mutation", "prefix", true, &cold_map, &warm_stale_map)?;
+
+        // 2) 1-bit flip in last valid draft KV row (logical row 98 -> physical page 2, row 34) -> MUST FAIL!
+        let mut warm_kv = HostDraftPool::new(8, 528, 256, 0xEE);
+        warm_kv.populate_logical(frontier, &warm_pages);
+        warm_kv.kv_row_mut(2, 34)[527] ^= 0x01;
+        let err = verify_state_digests_equal(
+            "kv_1bit",
+            "prefix",
+            true,
+            &cold_map,
+            &warm_kv.digest(frontier, &warm_pages)?,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("mtp_draft_kv"), "unexpected err: {err:#}");
+
+        // 3) 1-bit flip in last valid draft indexer E4M3 key byte (page 2, row 34) -> MUST FAIL!
+        let mut warm_idx_k = HostDraftPool::new(8, 528, 256, 0xEE);
+        warm_idx_k.populate_logical(frontier, &warm_pages);
+        warm_idx_k.idx_key_row_mut(2, 34)[127] ^= 0x01;
+        let err = verify_state_digests_equal(
+            "idx_key_1bit",
+            "prefix",
+            true,
+            &cold_map,
+            &warm_idx_k.digest(frontier, &warm_pages)?,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("mtp_draft_indexer"),
+            "unexpected err: {err:#}"
+        );
+
+        // 4) 1-bit flip in last valid draft indexer FP32 scale byte (page 2, row 34) -> MUST FAIL!
+        let mut warm_idx_s = HostDraftPool::new(8, 528, 256, 0xEE);
+        warm_idx_s.populate_logical(frontier, &warm_pages);
+        warm_idx_s.idx_scale_row_mut(2, 34)[3] ^= 0x01;
+        let err = verify_state_digests_equal(
+            "idx_scale_1bit",
+            "prefix",
+            true,
+            &cold_map,
+            &warm_idx_s.digest(frontier, &warm_pages)?,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("mtp_draft_indexer"),
+            "unexpected err: {err:#}"
+        );
+
+        // 5) 1-bit flip in pending hidden sidecar (page 2) -> MUST FAIL!
+        let mut warm_sc = HostDraftPool::new(8, 528, 256, 0xEE);
+        warm_sc.populate_logical(frontier, &warm_pages);
+        warm_sc.sidecar_mut(2)[255] ^= 0x01;
+        let err = verify_state_digests_equal(
+            "sidecar_1bit",
+            "prefix",
+            true,
+            &cold_map,
+            &warm_sc.digest(frontier, &warm_pages)?,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("mtp_draft_pending_sidecar"),
+            "unexpected err: {err:#}"
+        );
+
+        // 6) Draft frontier mismatch (100 vs 99) -> MUST FAIL!
+        let err = verify_state_digests_equal(
+            "frontier_diff",
+            "prefix",
+            true,
+            &cold_map,
+            &warm_stale.digest(frontier - 1, &warm_pages)?,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("mtp_draft_frontier"),
+            "unexpected err: {err:#}"
+        );
+
+        // 7) Missing MTP keys when MTP is active -> MUST FAIL CLOSED!
+        let empty = BTreeMap::new();
+        assert!(verify_state_digests_equal("missing_mtp", "prefix", true, &empty, &empty).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn cache_exact_draft_logits_fails_on_1ulp_non_argmax_diff_when_tokens_match() -> Result<()> {
+        let cold = DraftProposal {
+            tokens: vec![2, 0, 3],
+            logits: vec![
+                vec![-1.25, 0.5, 4.0, 0.0],
+                vec![5.5, -2.0, 1.0, 0.25],
+                vec![0.0, 1.5, -3.5, 6.25],
+            ],
+        };
+        verify_draft_proposals_bitwise("exact_match", 3, &cold, &cold)?;
+
+        // For every draft step (0, 1, 2), perturb a NON-argmax logit by 1 ULP while preserving
+        // the exact same argmax token ID -> MUST FAIL bitwise verification!
+        for (step, non_argmax_idx) in [(0usize, 1usize), (1usize, 2usize), (2usize, 1usize)] {
+            let mut warm = cold.clone();
+            let orig = warm.logits[step][non_argmax_idx];
+            warm.logits[step][non_argmax_idx] = f32::from_bits(orig.to_bits() + 1);
+            assert_eq!(
+                argmax_f32(&cold.logits[step])?.0,
+                argmax_f32(&warm.logits[step])?.0,
+                "step {step} argmax must still match"
+            );
+            assert_eq!(cold.tokens, warm.tokens);
+            let err = verify_draft_proposals_bitwise("non_argmax_1ulp", 3, &cold, &warm)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("step {step} vocab {non_argmax_idx}")),
+                "unexpected err: {err:#}"
+            );
+        }
+
+        // Also verify -0.0 vs +0.0 sign bit difference on a non-argmax entry fails bitwise check!
+        let mut signed_zero = cold.clone();
+        signed_zero.logits[0][3] = -0.0f32;
+        assert_eq!(cold.logits[0][3], signed_zero.logits[0][3]); // float == is true
+        assert_ne!(cold.logits[0][3].to_bits(), signed_zero.logits[0][3].to_bits());
+        assert!(verify_draft_proposals_bitwise("signed_zero", 3, &cold, &signed_zero).is_err());
+
+        Ok(())
     }
 }

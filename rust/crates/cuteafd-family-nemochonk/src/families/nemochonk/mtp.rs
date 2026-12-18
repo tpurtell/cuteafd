@@ -192,10 +192,23 @@ impl Backing<'_> {
         view(self.allocation.buffer, page * self.kv_page, self.kv_page)
     }
 
+    fn kv_page_rows(&self, page: usize, rows: usize) -> Result<Buffer> {
+        ensure!(
+            (1..=PAGE).contains(&rows),
+            "NemoChonk MTP KV page {page} rows {rows} outside 1..={PAGE}"
+        );
+        let kv_row = self.kv_page / PAGE;
+        view(self.kv_page(page)?, 0, rows * kv_row)
+    }
+
     fn indexer_page(&self, page: usize) -> Result<Buffer> {
         ensure!(page < self.pages, "NemoChonk MTP indexer page {page} outside pool");
         let base = self.pages * self.kv_page + page * self.indexer_page;
         view(self.allocation.buffer, base, self.indexer_page)
+    }
+
+    fn indexer_page_rows(&self, page: usize, rows: usize) -> Result<Vec<Buffer>> {
+        indexer_page_slices(self.indexer_page(page)?, rows)
     }
 
     fn sidecar(&self, page: usize) -> Result<Buffer> {
@@ -209,17 +222,16 @@ impl PageOrder for Backing<'_> {
     /// Copy `copy.rows` KV rows, both planar FP8 indexer slices (`[0..rows*128]` and
     /// `[8192..8192+rows*4]`), and the pending-hidden sidecar in stream order.
     fn enqueue(&self, copies: &[TailCopy]) -> Result<()> {
-        let kv_row = self.kv_page / PAGE;
         for copy in copies {
             ensure!(
                 copy.owner.is_none() && copy.from != copy.to && copy.rows <= PAGE,
                 "NemoChonk MTP tail copy {copy:?}"
             );
             let (from, to) = (copy.from as usize, copy.to as usize);
-            let kv_src = view(self.kv_page(from)?, 0, copy.rows * kv_row)?;
-            let kv_dst = view(self.kv_page(to)?, 0, copy.rows * kv_row)?;
-            let idx_src = indexer_page_slices(self.indexer_page(from)?, copy.rows)?;
-            let idx_dst = indexer_page_slices(self.indexer_page(to)?, copy.rows)?;
+            let kv_src = self.kv_page_rows(from, copy.rows)?;
+            let kv_dst = self.kv_page_rows(to, copy.rows)?;
+            let idx_src = self.indexer_page_rows(from, copy.rows)?;
+            let idx_dst = self.indexer_page_rows(to, copy.rows)?;
             let sc_src = self.sidecar(from)?;
             let sc_dst = self.sidecar(to)?;
             // SAFETY: pool retains all source & destination pages until drain; one stream orders copies.
@@ -361,6 +373,17 @@ impl<'a> MtpPages<'a> {
             b.pages * b.kv_page,
             b.pages * b.indexer_page,
         )
+    }
+
+    /// Leading `rows` (`1..=64`) KV rows in draft physical `page`.
+    pub fn kv_page_rows(&self, page: usize, rows: usize) -> Result<Buffer> {
+        self.backing().kv_page_rows(page, rows)
+    }
+
+    /// Leading `rows` (`1..=64`) planar FP8 indexer views (`[0..rows*128]` E4M3 keys +
+    /// `[8192..8192+rows*4]` FP32 scales when `rows < 64`) in draft physical `page`.
+    pub fn indexer_page_rows(&self, page: usize, rows: usize) -> Result<Vec<Buffer>> {
+        self.backing().indexer_page_rows(page, rows)
     }
 
     pub fn sidecar(&self, page: usize) -> Result<Buffer> {

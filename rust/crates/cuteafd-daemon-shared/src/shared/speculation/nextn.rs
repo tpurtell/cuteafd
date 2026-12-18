@@ -294,7 +294,6 @@ impl NextnPages {
     #[cfg(any(test, feature = "test-support"))]
     pub fn free_pages(&self) -> usize { self.pool.free() }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn committed_pages(&self, slot: usize) -> Result<Vec<i32>> {
         Ok(self.pool.committed_page_table(self.binding(slot)?)?)
     }

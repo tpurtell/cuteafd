@@ -341,26 +341,36 @@ impl<'a> GdpBank<'a> {
     }
 }
 
+/// Byte `(offset, len)` slices within one `8448 B` planar FP8 indexer page for `rows` (`1..=64`)
+/// leading tokens: `[0..8448]` when full, or `[0..rows*128]` + `[8192..8192+rows*4]` when partial.
+pub fn indexer_page_ranges(rows: usize) -> Result<Vec<(usize, usize)>> {
+    ensure!(
+        (1..=PAGE_SIZE).contains(&rows),
+        "NemoChonk indexer page slice invalid: rows={rows}"
+    );
+    if rows == PAGE_SIZE {
+        return Ok(vec![(0, INDEX_PAGE_BYTES)]);
+    }
+    let data_bytes = rows * INDEX_HEAD_DIM;
+    let scale_offset = PAGE_SIZE * INDEX_HEAD_DIM; // 8192
+    let scale_bytes = rows * 4;
+    Ok(vec![(0, data_bytes), (scale_offset, scale_bytes)])
+}
+
 /// Planar slice helper for one FP8 indexer page (`8448 B`):
 /// `[64 * 128 B E4M3 data (8192 B) | 64 * 4 B FP32 scales (256 B)]`.
 /// For whole pages (`rows == 64`), returns a single contiguous 8448 B view;
 /// for partial pages (`rows < 64`), returns BOTH `[0 .. rows * 128]` AND `[8192 .. 8192 + rows * 4]`!
 pub fn indexer_page_slices(page_buf: Buffer, rows: usize) -> Result<Vec<Buffer>> {
     ensure!(
-        (1..=PAGE_SIZE).contains(&rows) && page_buf.bytes == INDEX_PAGE_BYTES,
+        page_buf.bytes == INDEX_PAGE_BYTES,
         "NemoChonk indexer page slice invalid: rows={rows}, bytes={}",
         page_buf.bytes
     );
-    if rows == PAGE_SIZE {
-        return Ok(vec![page_buf]);
-    }
-    let data_bytes = rows * INDEX_HEAD_DIM;
-    let scale_offset = PAGE_SIZE * INDEX_HEAD_DIM; // 8192
-    let scale_bytes = rows * 4;
-    Ok(vec![
-        view(page_buf, 0, data_bytes)?,
-        view(page_buf, scale_offset, scale_bytes)?,
-    ])
+    indexer_page_ranges(rows)?
+        .into_iter()
+        .map(|(offset, len)| view(page_buf, offset, len))
+        .collect()
 }
 
 /// One rank's DSA KV + FP8 indexer page geometry (`nemochonk.r{g}.dsa.pages`).
