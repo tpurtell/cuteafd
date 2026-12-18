@@ -13,7 +13,7 @@ use cuteafd_core::memory_layout::{
     SPARK_WORKER_PROCESS_RESIDENT_GROUP,
 };
 
-const CODEBOOKS: [&str; 3] = ["mcg", "mul1", "fitq"];
+pub(super) const CODEBOOKS: [&str; 3] = ["mcg", "mul1", "fitq"];
 
 /// The K4 quants' decoder tiers: FITQ t4/t6, MCG/MUL1 K4/K5.
 fn k4_tiers(codebook: &str) -> [usize; 2] {
@@ -68,165 +68,163 @@ fn auto_onboard_preserves_malformed_ring_diagnostic() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Min (1 RTX + 2 Sparks), TP1/TP4, and max (2 RTX + 4 Sparks), with every routed layer on
-/// the Sparks or a partial onboarded prefix, plus K8/K6 compact core views: every K4 Spark
-/// layout admits with exact Spark-side EXL3 owners (weights, SM121 workspace/I/O/route staging,
-/// RDMA rings/exchange, arena driver overhead, zero `"other"`), reconciling 1-to-1 with live
-/// GB10 #614 `ostrich.log` measurements and respecting `EXL3_PREFILL=int8` vs `exact` (#691).
-#[test]
-fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
+pub(super) fn check_spark_layout_snapshot(
+    snapshot: &'static str,
+    topologies: &[(usize, usize)],
+    onboards: &[usize],
+    compact_views: &[CoreView],
+    check_rtx_only: bool,
+) -> anyhow::Result<()> {
     use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
-    // `fitq-wide`: routed gate / up inputs rotated in one 2048-wide block (#843). Every rank mixes its rows in
-    // storage it already owns, so the layouts and their workspaces stay those of `fitq`.
-    for snapshot in CODEBOOKS.into_iter().chain(["fitq-wide"]) {
-        let codebook = snapshot.trim_end_matches("-wide");
-        let dir = tempfile::tempdir()?;
-        testing::write_qwen4_moe_mc_snapshot(dir.path(), snapshot, 4);
-        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
-        let kit = tempfile::tempdir()?;
-        // No SM121 FP8 role in the kit: MC Spark ranks run their own EXL3 package.
-        let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+    let codebook = snapshot.trim_end_matches("-wide");
+    let dir = tempfile::tempdir()?;
+    testing::write_qwen4_moe_mc_snapshot(dir.path(), snapshot, 4);
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let kit = tempfile::tempdir()?;
+    // No SM121 FP8 role in the kit: MC Spark ranks run their own EXL3 package.
+    let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+    testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+    if snapshot == "fitq-wide" {
+        // Routed layers on Sparks alone still need the mix program of the build.
+        use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit_without;
+        let (name, kit) = (cuteafd_loader_placement::input_mix_program(2048, 2048), tempfile::tempdir()?);
+        let (manifest, _) = build_union_program_kit_without(kit.path(), false, None, Some(&name))?;
         testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
-        if snapshot == "fitq-wide" {
-            // Routed layers on Sparks alone still need the mix program of the build.
-            use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit_without;
-            let (name, kit) = (cuteafd_loader_placement::input_mix_program(2048, 2048), tempfile::tempdir()?);
-            let (manifest, _) = build_union_program_kit_without(kit.path(), false, None, Some(&name))?;
-            testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
-            let reason = match input.plan(&options(1, 2, Some(0), &manifest)) {
-                Ok(plan) => { assert!(!plan.native_serving_admitted); format!("{:?}", plan.hints) }
-                Err(error) => format!("{error:#}"),
-            };
-            assert!(reason.contains(&name), "{reason}");
-        }
-        for (rtx, sparks) in [(1usize, 2usize), (1, 1), (2, 4), (1, 4)] {
-            for onboard in [0usize, 12] {
-                let mut opts = options(rtx, sparks, Some(onboard), &manifest);
-                opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
-                let report = input.plan(&opts)?;
-                let label = format!("{snapshot} {rtx} RTX + {sparks} Sparks, onboard {onboard}");
+        let reason = match input.plan(&options(1, 2, Some(0), &manifest)) {
+            Ok(plan) => { assert!(!plan.native_serving_admitted); format!("{:?}", plan.hints) }
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(reason.contains(&name), "{reason}");
+    }
+    let catalog = input.expert_catalog()?;
+    for &(rtx, sparks) in topologies {
+        for &onboard in onboards {
+            let mut opts = options(rtx, sparks, Some(onboard), &manifest);
+            opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
+            let report = input.plan(&opts)?;
+            let label = format!("{snapshot} {rtx} RTX + {sparks} Sparks, onboard {onboard}");
+            assert!(
+                report.fits && report.native_serving_admitted,
+                "{label}: {:?}",
+                report.hints.iter().map(|h| &h.what).collect::<Vec<_>>()
+            );
+            assert_eq!(report.onboard_layers, Some(onboard), "{label}");
+            assert_eq!(
+                report.experts.as_ref().map(|c| c.spark_worlds.as_slice()),
+                Some(&[1usize, 2, 4][..]),
+                "{label}"
+            );
+            let layout = report.memory_layout.as_ref().expect("solved MemoryLayout");
+            let spark_devices: Vec<_> = layout
+                .devices
+                .iter()
+                .filter(|d| d.kind == DeviceKind::Spark)
+                .collect();
+            assert_eq!(spark_devices.len(), sparks, "{label}");
+            let expected_arena = cuteafd_loader_placement::serving_capacity::PackedWeightRegions::new(
+                (onboard..40)
+                    .map(|layer| {
+                        Ok(catalog
+                            .exl3_spark_residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), sparks, 0)?
+                            .device_arena_layout()?
+                            .1)
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+            )?
+            .bytes as u64;
+            let expected_overhead =
+                cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(expected_arena);
+            for (rank, dev) in spark_devices.iter().enumerate() {
+                assert_eq!(dev.index as usize, rank, "{label}");
                 assert!(
-                    report.fits && report.native_serving_admitted,
-                    "{label}: {:?}",
-                    report.hints.iter().map(|h| &h.what).collect::<Vec<_>>()
+                    dev.items.iter().all(|item| !item.group.eq_ignore_ascii_case("other")),
+                    "{label} rank {rank}: unexpected Other item"
                 );
-                assert_eq!(report.onboard_layers, Some(onboard), "{label}");
-                assert_eq!(
-                    report.experts.as_ref().map(|c| c.spark_worlds.as_slice()),
-                    Some(&[1usize, 2, 4][..]),
-                    "{label}"
-                );
-                let layout = report.memory_layout.as_ref().expect("solved MemoryLayout");
-                let spark_devices: Vec<_> = layout
-                    .devices
+                let group_bytes = |group: &str| -> u64 {
+                    dev.items.iter().filter(|i| i.group == group).map(|i| i.bytes).sum()
+                };
+                assert_eq!(group_bytes("weight arena"), expected_arena, "{label} rank {rank}");
+                let driver_rows: Vec<_> = dev
+                    .items
                     .iter()
-                    .filter(|d| d.kind == DeviceKind::Spark)
+                    .filter(|i| i.group == DRIVER_PAGE_TABLES_GROUP)
                     .collect();
-                assert_eq!(spark_devices.len(), sparks, "{label}");
-                let catalog = input.expert_catalog()?;
-                let expected_arena = cuteafd_loader_placement::serving_capacity::PackedWeightRegions::new(
-                    (onboard..40)
-                        .map(|layer| {
-                            Ok(catalog
-                                .exl3_spark_residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), sparks, 0)?
-                                .device_arena_layout()?
-                                .1)
-                        })
-                        .collect::<anyhow::Result<Vec<_>>>()?,
-                )?
-                .bytes as u64;
-                let expected_overhead =
-                    cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(expected_arena);
-                for (rank, dev) in spark_devices.iter().enumerate() {
-                    assert_eq!(dev.index as usize, rank, "{label}");
-                    assert!(
-                        dev.items.iter().all(|item| !item.group.eq_ignore_ascii_case("other")),
-                        "{label} rank {rank}: unexpected Other item"
-                    );
-                    let group_bytes = |group: &str| -> u64 {
-                        dev.items.iter().filter(|i| i.group == group).map(|i| i.bytes).sum()
+                assert_eq!(driver_rows.len(), 1, "{label} rank {rank}: must not duplicate driver page tables");
+                assert_eq!(driver_rows[0].bytes, expected_overhead, "{label} rank {rank}");
+                assert!(
+                    driver_rows[0].format.contains(&format!("qwen4moe:exl3.spark{rank}.weights")),
+                    "{label} rank {rank}: driver page table format = {}",
+                    driver_rows[0].format
+                );
+                assert!(group_bytes("EXL3 Spark execution workspace") > 0, "{label} rank {rank}");
+                assert!(group_bytes("EXL3 Spark execution I/O") > 0, "{label} rank {rank}");
+                assert!(group_bytes("EXL3 Spark route staging") > 0, "{label} rank {rank}");
+                assert_eq!(group_bytes("EXL3 Spark RDMA rings"), 183_468_032, "{label} rank {rank}");
+                assert_eq!(group_bytes("EXL3 Spark host exchange"), 11_448_320, "{label} rank {rank}");
+                assert_eq!(group_bytes("EXL3 Spark row indices"), 11_008, "{label} rank {rank}");
+                assert_eq!(group_bytes("EXL3 Spark endpoint staging"), 11_136, "{label} rank {rank}");
+                // Live GB10 #614 ostrich.log exact parity for MCG/MUL1 TP2 onboard=0 at default 3x2752 prefill
+                // (excluding the offline-only `SPARK_WORKER_PROCESS_RESIDENT_GROUP` baseline and the
+                // auto-promoted Spark Remote Engram PLE arena + registration items from Item #954).
+                if matches!(codebook, "mcg" | "mul1") && sparks == 2 && onboard == 0 {
+                    use cuteafd_core::remote_arena::{
+                        OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION,
                     };
-                    assert_eq!(group_bytes("weight arena"), expected_arena, "{label} rank {rank}");
-                    let driver_rows: Vec<_> = dev
-                        .items
-                        .iter()
-                        .filter(|i| i.group == DRIVER_PAGE_TABLES_GROUP)
-                        .collect();
-                    assert_eq!(driver_rows.len(), 1, "{label} rank {rank}: must not duplicate driver page tables");
-                    assert_eq!(driver_rows[0].bytes, expected_overhead, "{label} rank {rank}");
-                    assert!(
-                        driver_rows[0].format.contains(&format!("qwen4moe:exl3.spark{rank}.weights")),
-                        "{label} rank {rank}: driver page table format = {}",
-                        driver_rows[0].format
+                    assert_eq!(expected_arena, 8_388_608_000, "{label}");
+                    assert_eq!(
+                        group_bytes("EXL3 Spark execution workspace")
+                            + group_bytes("EXL3 Spark execution I/O"),
+                        189_455_088,
+                        "{label}"
                     );
-                    assert!(group_bytes("EXL3 Spark execution workspace") > 0, "{label} rank {rank}");
-                    assert!(group_bytes("EXL3 Spark execution I/O") > 0, "{label} rank {rank}");
-                    assert!(group_bytes("EXL3 Spark route staging") > 0, "{label} rank {rank}");
-                    assert_eq!(group_bytes("EXL3 Spark RDMA rings"), 183_468_032, "{label} rank {rank}");
-                    assert_eq!(group_bytes("EXL3 Spark host exchange"), 11_448_320, "{label} rank {rank}");
-                    assert_eq!(group_bytes("EXL3 Spark row indices"), 11_008, "{label} rank {rank}");
-                    assert_eq!(group_bytes("EXL3 Spark endpoint staging"), 11_136, "{label} rank {rank}");
-                    // Live GB10 #614 ostrich.log exact parity for MCG/MUL1 TP2 onboard=0 at default 3x2752 prefill
-                    // (excluding the offline-only `SPARK_WORKER_PROCESS_RESIDENT_GROUP` baseline and the
-                    // auto-promoted Spark Remote Engram PLE arena + registration items from Item #954).
-                    if matches!(codebook, "mcg" | "mul1") && sparks == 2 && onboard == 0 {
-                        use cuteafd_core::remote_arena::{
-                            OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION,
-                        };
-                        assert_eq!(expected_arena, 8_388_608_000, "{label}");
-                        assert_eq!(
-                            group_bytes("EXL3 Spark execution workspace")
-                                + group_bytes("EXL3 Spark execution I/O"),
-                            189_455_088,
-                            "{label}"
-                        );
-                        assert_eq!(group_bytes("EXL3 Spark route staging"), 532_480, "{label}");
-                        assert_eq!(
-                            group_bytes(SPARK_WORKER_PROCESS_RESIDENT_GROUP),
-                            SPARK_WORKER_PROCESS_RESIDENT_BYTES,
-                            "{label}"
-                        );
-                        let engram_bytes = group_bytes(OWNER_REMOTE_ARENA_ENGRAM);
-                        let reg_bytes = group_bytes(OWNER_REMOTE_ARENA_REGISTRATION);
-                        assert!(engram_bytes > 0 && reg_bytes > 0, "{label} expected auto Spark PLE items");
-                        assert_eq!(
-                            dev.used_bytes()
-                                - SPARK_WORKER_PROCESS_RESIDENT_BYTES
-                                - engram_bytes
-                                - reg_bytes,
-                            8_871_838_064,
-                            "{label} exact ostrich serve_peak"
-                        );
-                    }
+                    assert_eq!(group_bytes("EXL3 Spark route staging"), 532_480, "{label}");
+                    assert_eq!(
+                        group_bytes(SPARK_WORKER_PROCESS_RESIDENT_GROUP),
+                        SPARK_WORKER_PROCESS_RESIDENT_BYTES,
+                        "{label}"
+                    );
+                    let engram_bytes = group_bytes(OWNER_REMOTE_ARENA_ENGRAM);
+                    let reg_bytes = group_bytes(OWNER_REMOTE_ARENA_REGISTRATION);
+                    assert!(engram_bytes > 0 && reg_bytes > 0, "{label} expected auto Spark PLE items");
+                    assert_eq!(
+                        dev.used_bytes()
+                            - SPARK_WORKER_PROCESS_RESIDENT_BYTES
+                            - engram_bytes
+                            - reg_bytes,
+                        8_871_838_064,
+                        "{label} exact ostrich serve_peak"
+                    );
                 }
             }
         }
-        // EXL3_PREFILL=auto prices the smaller SM121 A8 prefill siblings on FITQ Sparks, while
-        // MCG/MUL1 stay exact and keep identical Spark execution workspace bytes.
-        let mut exact_opts = options(1, 2, Some(0), &manifest);
-        exact_opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
-        let mut int8_opts = options(1, 2, Some(0), &manifest);
-        int8_opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
-        let exact_rep = input.plan(&exact_opts)?;
-        let int8_rep = input.plan(&int8_opts)?;
-        assert!(exact_rep.fits && int8_rep.fits, "{codebook}");
-        let spark_ws = |rep: &cuteafd_loader_plan::plan::PlanReport| -> u64 {
-            rep.memory_layout.as_ref().unwrap().devices.iter()
-                .find(|d| d.kind == DeviceKind::Spark && d.index == 0)
-                .unwrap()
-                .items.iter()
-                .filter(|i| i.group == "EXL3 Spark execution workspace")
-                .map(|i| i.bytes)
-                .sum()
-        };
-        if codebook == "fitq" {
-            assert_eq!(spark_ws(&exact_rep), 12_874_412 + 164_971_076);
-            assert_eq!(spark_ws(&int8_rep), 12_874_412 + 47_149_876);
-            assert!(spark_ws(&int8_rep) < spark_ws(&exact_rep));
-        } else {
-            assert_eq!(spark_ws(&int8_rep), spark_ws(&exact_rep));
-        }
+    }
+    // EXL3_PREFILL=auto prices the smaller SM121 A8 prefill siblings on FITQ Sparks, while
+    // MCG/MUL1 stay exact and keep identical Spark execution workspace bytes.
+    let mut exact_opts = options(1, 2, Some(0), &manifest);
+    exact_opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
+    let mut int8_opts = options(1, 2, Some(0), &manifest);
+    int8_opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
+    let exact_rep = input.plan(&exact_opts)?;
+    let int8_rep = input.plan(&int8_opts)?;
+    assert!(exact_rep.fits && int8_rep.fits, "{codebook}");
+    let spark_ws = |rep: &cuteafd_loader_plan::plan::PlanReport| -> u64 {
+        rep.memory_layout.as_ref().unwrap().devices.iter()
+            .find(|d| d.kind == DeviceKind::Spark && d.index == 0)
+            .unwrap()
+            .items.iter()
+            .filter(|i| i.group == "EXL3 Spark execution workspace")
+            .map(|i| i.bytes)
+            .sum()
+    };
+    if codebook == "fitq" {
+        assert_eq!(spark_ws(&exact_rep), 12_874_412 + 164_971_076);
+        assert_eq!(spark_ws(&int8_rep), 12_874_412 + 47_149_876);
+        assert!(spark_ws(&int8_rep) < spark_ws(&exact_rep));
+    } else {
+        assert_eq!(spark_ws(&int8_rep), spark_ws(&exact_rep));
+    }
 
+    if check_rtx_only {
         // The same quant without Sparks still plans cleanly.
         let report = input.plan(&options(1, 0, None, &manifest))?;
         assert!(
@@ -234,29 +232,71 @@ fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
             "{codebook} RTX-only: {:?}",
             report.hints.iter().map(|h| &h.what).collect::<Vec<_>>()
         );
-
-        // K8/K6 compact core views also admit with priced Spark ranks.
-        for view in [CoreView::K8Compact, CoreView::K6Compact] {
-            use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit_with, placement::families::qwen4::moe_plan::Model};
-            let model = Model::open_view(dir.path(), view)?;
-            let dense = model.compact_core().map(testing::qwen4_moe_compact_programs);
-            let kit = tempfile::tempdir()?;
-            let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
-            testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
-            let mut opts = options(1, 2, Some(0), &manifest);
-            opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
-            let report = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), view)?, crate::FAMILIES)?.plan(&opts)?;
-            assert!(
-                report.fits && report.native_serving_admitted,
-                "{codebook} {view}: {:?}",
-                report.hints.iter().map(|h| &h.what).collect::<Vec<_>>()
-            );
-            let spark0 = report.memory_layout.as_ref().unwrap().devices.iter()
-                .find(|d| d.kind == DeviceKind::Spark && d.index == 0)
-                .expect("spark0 ledger");
-            assert!(spark0.used_bytes() > 8_000_000_000, "{codebook} {view}");
-        }
     }
+
+    // K8/K6 compact core views also admit with priced Spark ranks.
+    for &view in compact_views {
+        use crate::{families::qwen4::moe_fp8::Qwen4MoeMc, placement::families::qwen4::moe_plan::tests::build_union_program_kit_with};
+        let view_input = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), view)?, crate::FAMILIES)?;
+        let mc = Qwen4MoeMc::from_checkpoint(view_input.checkpoint())?;
+        let dense = (!mc.core.is_empty()).then(|| testing::qwen4_moe_compact_programs(&mc.core));
+        let kit = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+        let mut opts = options(1, 2, Some(0), &manifest);
+        opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
+        let report = view_input.plan(&opts)?;
+        assert!(
+            report.fits && report.native_serving_admitted,
+            "{codebook} {view}: {:?}",
+            report.hints.iter().map(|h| &h.what).collect::<Vec<_>>()
+        );
+        let spark0 = report.memory_layout.as_ref().unwrap().devices.iter()
+            .find(|d| d.kind == DeviceKind::Spark && d.index == 0)
+            .expect("spark0 ledger");
+        assert!(spark0.used_bytes() > 8_000_000_000, "{codebook} {view}");
+    }
+    Ok(())
+}
+
+/// Min (1 RTX + 2 Sparks), TP1/TP4, and max (2 RTX + 4 Sparks), with every routed layer on
+/// the Sparks or a partial onboarded prefix: every K4 Spark layout admits with exact Spark-side
+/// EXL3 owners (weights, SM121 workspace/I/O/route staging, RDMA rings/exchange, arena driver
+/// overhead, zero `"other"`), reconciling 1-to-1 with live GB10 #614 `ostrich.log` measurements
+/// and respecting `EXL3_PREFILL=int8` vs `exact` (#691).
+#[test]
+fn mc_spark_layouts_admit_and_price_every_spark_owner() -> anyhow::Result<()> {
+    check_spark_layout_snapshot(
+        "mcg",
+        &[(1, 2), (1, 1), (2, 4), (1, 4)],
+        &[0, 12],
+        &[],
+        true,
+    )
+}
+
+#[test]
+fn mc_spark_layouts_admit_compact_core_views() -> anyhow::Result<()> {
+    check_spark_layout_snapshot(
+        "mcg",
+        &[],
+        &[],
+        &[CoreView::K8Compact, CoreView::K6Compact],
+        false,
+    )
+}
+
+#[test]
+fn mc_spark_layouts_admit_and_price_fitq() -> anyhow::Result<()> {
+    // FITQ verifies SM121 A8 vs Exact workspace exact bytes + compact core on Sparks (#691).
+    check_spark_layout_snapshot("fitq", &[(1, 2), (2, 4)], &[0, 12], &[CoreView::K8Compact], true)
+}
+
+#[test]
+fn mc_spark_layouts_admit_and_price_mul1_and_fitq_wide() -> anyhow::Result<()> {
+    // MUL1 verifies exact ostrich parity + A8==Exact; fitq-wide verifies wide-rotation input-mix program requirement (#843).
+    check_spark_layout_snapshot("mul1", &[(1, 2)], &[0], &[], false)?;
+    check_spark_layout_snapshot("fitq-wide", &[(1, 2)], &[0], &[], false)?;
     Ok(())
 }
 
@@ -443,6 +483,55 @@ fn mc_spark_layouts_refuse_uneven_worlds() -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(super) fn check_spark_quant_package(
+    codebook: &'static str,
+    bits: usize,
+    tiers: [usize; 2],
+    package: &'static str,
+) -> anyhow::Result<()> {
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_T2P5;
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit, Exl3Experts};
+    let label = format!("{codebook} K{bits}");
+    let dir = tempfile::tempdir()?;
+    testing::write_qwen4_moe_mc_snapshot(dir.path(), codebook, bits);
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let kit = tempfile::tempdir()?;
+    let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+    testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, tiers);
+    let catalog = input.expert_catalog()?;
+    let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, Default::default())?;
+    assert_eq!((experts.package(), experts.tiers.as_slice()), (package.to_string(), &tiers[..]), "{label}");
+    let spark_admitted = bits == 4 || (codebook == "fitq" && bits != FITQ_T2P5);
+    for sparks in [1usize, 2, 4] {
+        let report = input.plan(&options(1, sparks, Some(0), &manifest))?;
+        let refusal = report.hints.iter().find(|h| h.what.contains("no Spark layouts yet"));
+        if spark_admitted {
+            assert!(
+                report.fits && report.native_serving_admitted && refusal.is_none(),
+                "{label} {sparks} Sparks: {:?}",
+                report.hints.iter().map(|h| &h.what).collect::<Vec<_>>()
+            );
+        } else {
+            assert!(
+                !report.native_serving_admitted
+                    && refusal.is_some_and(|h| h.what.contains(package) && h.what.contains("#630")),
+                "{label} {sparks} Sparks: {:?}",
+                report.hints.iter().map(|h| &h.what).collect::<Vec<_>>()
+            );
+        }
+    }
+    if spark_admitted {
+        let uneven = input.plan(&options(1, 3, Some(0), &manifest))?;
+        assert!(
+            !uneven.native_serving_admitted
+                && uneven.hints.iter().any(|h| h.what.contains("TP3") && h.what.contains("unevenly")),
+            "{label} TP3: {:?}",
+            uneven.hints.iter().map(|h| &h.what).collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
 /// Review #2364 & #726: the Spark recipe is the exact package of the checkpoint (codebook and
 /// routed width, and the FITQ trellis family), never the codebook's K4 package. Each quant
 /// resolves its own package; the K4 packages (#614, #691) and FITQ SyAv K2/K3 (#726) admit with
@@ -450,62 +539,33 @@ fn mc_spark_layouts_refuse_uneven_worlds() -> anyhow::Result<()> {
 /// MUL1-K2 and FITQ t2p5 remain refused by name on the layout path (#630, #631) at every even world.
 #[test]
 fn mc_spark_layouts_use_each_quants_own_package() -> anyhow::Result<()> {
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K2, FITQ_Q2K3, FITQ_Q2_TIERS, FITQ_Q3K2, FITQ_Q3K3, FITQ_Q3_TIERS, FITQ_T2P5};
-    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit, Exl3Experts};
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_T2P5;
     for (codebook, bits, tiers, package) in [
         ("mcg", 4, [4, 5], "qwen4moe:exl3-k45"),
-        ("mul1", 4, [4, 5], "qwen4moe:exl3-k45-mul1"),
-        ("fitq", 4, [4, 6], "qwen4moe:exl3-k46-fitq"),
-        ("mcg", 2, [2, 3], "qwen4moe:exl3-k23"),
         ("mul1", 2, [2, 3], "qwen4moe:exl3-k23-mul1"),
-        ("fitq", 2, [2, 3], "qwen4moe:exl3-k23-fitq"),
-        ("fitq", 3, [2, 3], "qwen4moe:exl3-k23-fitq"),
         ("fitq", FITQ_T2P5, [FITQ_T2P5, 3], "qwen4moe:exl3-k2p53-fitq"),
-        ("fitq", FITQ_Q3K2, FITQ_Q3_TIERS, "qwen4moe:exl3-k23q3-fitq"),
-        ("fitq", FITQ_Q3K3, FITQ_Q3_TIERS, "qwen4moe:exl3-k23q3-fitq"),
-        ("fitq", FITQ_Q2K2, FITQ_Q2_TIERS, "qwen4moe:exl3-k23q2-fitq"),
-        ("fitq", FITQ_Q2K3, FITQ_Q2_TIERS, "qwen4moe:exl3-k23q2-fitq"),
     ] {
-        let label = format!("{codebook} K{bits}");
-        let dir = tempfile::tempdir()?;
-        testing::write_qwen4_moe_mc_snapshot(dir.path(), codebook, bits);
-        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
-        let kit = tempfile::tempdir()?;
-        let (manifest, _) = build_union_program_kit(kit.path(), false)?;
-        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, tiers);
-        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&CheckpointView::select(dir.path(), CoreView::Original)?, crate::FAMILIES)?;
-        let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, Default::default())?;
-        assert_eq!((experts.package(), experts.tiers.as_slice()), (package.to_string(), &tiers[..]), "{label}");
-        let spark_admitted = bits == 4 || (codebook == "fitq" && bits != FITQ_T2P5);
-        for sparks in [1usize, 2, 4] {
-            let report = input.plan(&options(1, sparks, Some(0), &manifest))?;
-            let refusal = report.hints.iter().find(|h| h.what.contains("no Spark layouts yet"));
-            if spark_admitted {
-                assert!(
-                    report.fits && report.native_serving_admitted && refusal.is_none(),
-                    "{label} {sparks} Sparks: {:?}",
-                    report.hints.iter().map(|h| &h.what).collect::<Vec<_>>()
-                );
-            } else {
-                assert!(
-                    !report.native_serving_admitted
-                        && refusal.is_some_and(|h| h.what.contains(package) && h.what.contains("#630")),
-                    "{label} {sparks} Sparks: {:?}",
-                    report.hints.iter().map(|h| &h.what).collect::<Vec<_>>()
-                );
-            }
-        }
-        if spark_admitted {
-            let uneven = input.plan(&options(1, 3, Some(0), &manifest))?;
-            assert!(
-                !uneven.native_serving_admitted
-                    && uneven.hints.iter().any(|h| h.what.contains("TP3") && h.what.contains("unevenly")),
-                "{label} TP3: {:?}",
-                uneven.hints.iter().map(|h| &h.what).collect::<Vec<_>>()
-            );
-        }
+        check_spark_quant_package(codebook, bits, tiers, package)?;
     }
     Ok(())
+}
+
+#[test]
+fn mc_spark_layouts_use_fitq_syav_and_q3_packages() -> anyhow::Result<()> {
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K2, FITQ_Q3_TIERS};
+    for (codebook, bits, tiers, package) in [
+        ("fitq", 3, [2, 3], "qwen4moe:exl3-k23-fitq"),
+        ("fitq", FITQ_Q3K2, FITQ_Q3_TIERS, "qwen4moe:exl3-k23q3-fitq"),
+    ] {
+        check_spark_quant_package(codebook, bits, tiers, package)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn mc_spark_layouts_use_fitq_q2_package() -> anyhow::Result<()> {
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K2, FITQ_Q2_TIERS};
+    check_spark_quant_package("fitq", FITQ_Q2K2, FITQ_Q2_TIERS, "qwen4moe:exl3-k23q2-fitq")
 }
 
 /// A synthetic FITQ SyAv K3 MC snapshot on 1× RTX + 1 Spark (`CORE_VIEW=k8-compact` & `original`,

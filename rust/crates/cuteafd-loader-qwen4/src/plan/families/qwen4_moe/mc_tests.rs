@@ -15,14 +15,14 @@ const CODEBOOKS: [&str; 3] = ["mcg", "mul1", "fitq"];
 
 /// One MC quant: codebook, target-layer routed width, the decoder tiers the catalog
 /// resolves and the routed package the plan selects.
-struct Quant {
-    codebook: &'static str,
-    bits: usize,
-    tiers: [usize; 2],
-    package: &'static str,
+pub(super) struct Quant {
+    pub(super) codebook: &'static str,
+    pub(super) bits: usize,
+    pub(super) tiers: [usize; 2],
+    pub(super) package: &'static str,
 }
 
-const QUANTS: [Quant; 14] = [
+pub(super) const QUANTS: [Quant; 14] = [
     Quant { codebook: "mcg", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45" },
     Quant { codebook: "mul1", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45-mul1" },
     Quant { codebook: "fitq", bits: 4, tiers: [4, 6], package: "qwen4moe:exl3-k46-fitq" },
@@ -42,18 +42,30 @@ const QUANTS: [Quant; 14] = [
     Quant { codebook: "fitq", bits: FITQ_Q3K3, tiers: FITQ_Q3_TIERS, package: "qwen4moe:exl3-k23q3-fitq" },
 ];
 
+/// Representative distinct code paths for the standard merge tier: covers all three codebooks
+/// (MCG, MUL1, FITQ), both K4/K5 and K2/K3 tier families, Spark-admitted vs `#630`-refused
+/// packages, FITQ A8-capable vs cooperative-A16-only (`t2p5`), and FITQ Q (`codes.json`) storage.
+/// Exhaustive all-14-quant Cartesian sweeps live in `mc_dev_tests.rs` (`--dev`).
+const STANDARD_QUANTS: [Quant; 5] = [
+    Quant { codebook: "mcg", bits: 4, tiers: [4, 5], package: "qwen4moe:exl3-k45" },
+    Quant { codebook: "mul1", bits: 2, tiers: [2, 3], package: "qwen4moe:exl3-k23-mul1" },
+    Quant { codebook: "fitq", bits: 4, tiers: [4, 6], package: "qwen4moe:exl3-k46-fitq" },
+    Quant { codebook: "fitq", bits: FITQ_T2P5, tiers: [FITQ_T2P5, 3], package: "qwen4moe:exl3-k2p53-fitq" },
+    Quant { codebook: "fitq", bits: FITQ_Q3K2, tiers: FITQ_Q3_TIERS, package: "qwen4moe:exl3-k23q3-fitq" },
+];
+
 use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K2, FITQ_Q3K3, FITQ_Q3_TIERS, FITQ_T2P5};
 
 /// The packages with Spark layouts: k45 (MCG/MUL1 K4 or K5) and every FITQ one but t2p5.
-fn spark_layouts(quant: &Quant) -> bool {
+pub(super) fn spark_layouts(quant: &Quant) -> bool {
     matches!(quant.bits, 4 | 5) || (quant.codebook == "fitq" && quant.tiers[0] != FITQ_T2P5)
 }
 
 /// Whether a quant's RTX package is FITQ t2p5/t3 (#631) or a FITQ Q pair (#796): cooperative A16,
 /// no A8 prefill.
-fn t2p5(quant: &Quant) -> bool { quant.tiers[0] == FITQ_T2P5 || cuteafd_loader_io::formats::exl3_storage::fitq_q(quant.tiers[0]) }
+pub(super) fn t2p5(quant: &Quant) -> bool { quant.tiers[0] == FITQ_T2P5 || cuteafd_loader_io::formats::exl3_storage::fitq_q(quant.tiers[0]) }
 
-fn snapshot(codebook: &'static str, bits: usize) -> tempfile::TempDir {
+pub(super) fn snapshot(codebook: &'static str, bits: usize) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     testing::write_qwen4_moe_mc_snapshot(dir.path(), codebook, bits);
     dir
@@ -214,27 +226,32 @@ fn mc_compact_views_inventory_the_trellis_keep_list_and_refuse_breaks() -> anyho
     Ok(())
 }
 
+pub(super) fn check_mc_views_classified(quant: &Quant) -> anyhow::Result<()> {
+    let codebook = format!("{} K{}", quant.codebook, quant.bits);
+    let dir = snapshot(quant.codebook, quant.bits);
+    for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
+        let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), view)?, crate::FAMILIES)?;
+        let report = input.plan(&cuteafd_loader_plan::plan::PlanOptions::default())?;
+        assert!(report.unclassified.is_empty(), "{codebook} {view:?}: {:?}", report.unclassified);
+        let head = report.components.iter().find(|c| c.component == Component::LmHead)
+            .unwrap_or_else(|| panic!("{codebook} {view:?}: no lm_head component"));
+        assert_eq!(head.rejected, 0, "{codebook} {view:?}: {:?}", head.rejections);
+        // The BF16 fused native MTP experts are refused (DFlash2 speculates).
+        let rejected = report.components.iter()
+            .filter(|c| c.rejected > 0 && c.component != Component::SpeculatorExpert)
+            .map(|c| (c.component, c.rejections.first())).collect::<Vec<_>>();
+        assert!(rejected.is_empty(), "{codebook} {view:?}: {rejected:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn mc_views_plan_with_every_tensor_classified() -> anyhow::Result<()> {
     // Every view's whole checkpoint goes through the planner's census: the compact views'
     // trellis head (`lm_head.{trellis, suh, svh, <codebook>}`) once matched no rule and
     // refused every k8/k6-compact launch, while the per-tensor contract tests passed.
-    for quant in &QUANTS {
-        let codebook = format!("{} K{}", quant.codebook, quant.bits);
-        let dir = snapshot(quant.codebook, quant.bits);
-        for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
-            let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), view)?, crate::FAMILIES)?;
-            let report = input.plan(&cuteafd_loader_plan::plan::PlanOptions::default())?;
-            assert!(report.unclassified.is_empty(), "{codebook} {view:?}: {:?}", report.unclassified);
-            let head = report.components.iter().find(|c| c.component == Component::LmHead)
-                .unwrap_or_else(|| panic!("{codebook} {view:?}: no lm_head component"));
-            assert_eq!(head.rejected, 0, "{codebook} {view:?}: {:?}", head.rejections);
-            // The BF16 fused native MTP experts are refused (DFlash2 speculates).
-            let rejected = report.components.iter()
-                .filter(|c| c.rejected > 0 && c.component != Component::SpeculatorExpert)
-                .map(|c| (c.component, c.rejections.first())).collect::<Vec<_>>();
-            assert!(rejected.is_empty(), "{codebook} {view:?}: {rejected:?}");
-        }
+    for quant in &STANDARD_QUANTS {
+        check_mc_views_classified(quant)?;
     }
     Ok(())
 }
@@ -368,47 +385,45 @@ fn mc_package_follows_the_routed_width_family() {
     }
 }
 
-#[test]
-fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> anyhow::Result<()> {
-    for quant in &QUANTS {
-        let (codebook, bits) = (quant.codebook, quant.bits);
-        let dir = snapshot(codebook, bits);
-        let report = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?.plan(&PlanOptions::default())?;
-        assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
-        let contract = report.experts.as_ref().expect("routed expert contract");
-        assert_eq!(contract.package, quant.package, "{codebook} K{bits}");
-        // Spark ranks take the K4/K5 (k45, k46) and FITQ K2/K3 (SyAv or Q) packages' even worlds only
-        // (no compact storage); MCG/MUL1 K2/K3 and FITQ t2p5 have no Spark layouts yet (#630, #631).
-        let worlds: &[usize] = if spark_layouts(quant) { &[1, 2, 4] } else { &[] };
-        assert!(contract.spark_worlds == worlds && contract.local.is_ok(), "{codebook} K{bits}: {contract:?}");
-        let routed = report.components.iter().find(|c| c.component == Component::RoutedExpert).unwrap();
-        assert_eq!(routed.rejected, 0, "{codebook} K{bits}: {:?}", routed.rejections);
-        // The native MTP layer's BF16 fused experts have no engine path (optional; DFlash2 speculates).
-        let mtp = report.components.iter().find(|c| c.component == Component::SpeculatorExpert).unwrap();
-        assert!(mtp.rejections.iter().any(|r| r.reason.contains("DFlash2")), "{:?}", mtp.rejections);
-        // Compact views: every keep-list trellis module is accepted at every routed width; only
-        // the native MTP experts (optional, not run) are rejected, exactly as at the original view.
-        for compact in [CoreView::K8Compact, CoreView::K6Compact] {
-            let view = CheckpointView::select(dir.path(), compact)?;
-            let report = PlanInput::open_view_with_families(&view, crate::FAMILIES)?.plan(&PlanOptions::default())?;
-            assert_eq!(report.experts.as_ref().map(|c| c.package.as_str()), Some(quant.package), "{codebook} K{bits} {compact}");
-            for component in &report.components {
-                assert!(component.component == Component::SpeculatorExpert || component.rejected == 0,
-                    "{codebook} {compact} {:?}: {:?}", component.component, component.rejections);
-            }
+pub(super) fn check_mc_plan_routes_experts(quant: &Quant) -> anyhow::Result<()> {
+    let (codebook, bits) = (quant.codebook, quant.bits);
+    let dir = snapshot(codebook, bits);
+    let report = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?.plan(&PlanOptions::default())?;
+    assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
+    let contract = report.experts.as_ref().expect("routed expert contract");
+    assert_eq!(contract.package, quant.package, "{codebook} K{bits}");
+    // Spark ranks take the K4/K5 (k45, k46) and FITQ K2/K3 (SyAv or Q) packages' even worlds only
+    // (no compact storage); MCG/MUL1 K2/K3 and FITQ t2p5 have no Spark layouts yet (#630, #631).
+    let worlds: &[usize] = if spark_layouts(quant) { &[1, 2, 4] } else { &[] };
+    assert!(contract.spark_worlds == worlds && contract.local.is_ok(), "{codebook} K{bits}: {contract:?}");
+    let routed = report.components.iter().find(|c| c.component == Component::RoutedExpert).unwrap();
+    assert_eq!(routed.rejected, 0, "{codebook} K{bits}: {:?}", routed.rejections);
+    // The native MTP layer's BF16 fused experts have no engine path (optional; DFlash2 speculates).
+    let mtp = report.components.iter().find(|c| c.component == Component::SpeculatorExpert).unwrap();
+    assert!(mtp.rejections.iter().any(|r| r.reason.contains("DFlash2")), "{:?}", mtp.rejections);
+    // Compact views: every keep-list trellis module is accepted at every routed width; only
+    // the native MTP experts (optional, not run) are rejected, exactly as at the original view.
+    for compact in [CoreView::K8Compact, CoreView::K6Compact] {
+        let view = CheckpointView::select(dir.path(), compact)?;
+        let report = PlanInput::open_view_with_families(&view, crate::FAMILIES)?.plan(&PlanOptions::default())?;
+        assert_eq!(report.experts.as_ref().map(|c| c.package.as_str()), Some(quant.package), "{codebook} K{bits} {compact}");
+        for component in &report.components {
+            assert!(component.component == Component::SpeculatorExpert || component.rejected == 0,
+                "{codebook} {compact} {:?}: {:?}", component.component, component.rejections);
         }
-
     }
     Ok(())
 }
 
-/// The offline `--layout` plan prices every routed layer as the shared EXL3 executor's owners
-/// (one packed arena and the installed package's workspace per rank) on 1 RTX (whole) and
-/// 2 RTX (TP2 halves), and fails closed without the quant's package. `EXL3_PREFILL=int8`
-/// sizes the FITQ A8 prefill exports (t4/t6, and SyAv t2/t3 since #629); MCG and MUL1 price
-/// the A16 workspace whatever it says.
 #[test]
-fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
+fn mc_plan_routes_experts_to_the_quant_package_and_accepts_compact_views() -> anyhow::Result<()> {
+    for quant in &STANDARD_QUANTS {
+        check_mc_plan_routes_experts(quant)?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_mc_layout_admits_exl3_owners(quant: &Quant) -> anyhow::Result<()> {
     use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
     use cuteafd_loader_placement::plan::fitq_prefill::Request;
     use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::MediaMode};
@@ -426,73 +441,92 @@ fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
         PlanOptions { placement: cuteafd_loader_plan::plan::ExpertPlacement::Local, vision: MediaMode::Off, audio: MediaMode::Off,
             draft_ownership: Some(cuteafd_loader_plan::plan::spec::DraftOwnership::None), layout: Some(layout), ..Default::default() }
     };
-    for quant in &QUANTS {
-        let (codebook, bits) = (quant.codebook, quant.bits);
-        let dir = snapshot(codebook, bits);
-        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
-        let kit = tempfile::tempdir()?;
-        let (manifest, _) = build_union_program_kit(kit.path(), false)?;
-        // No installed package: the refusal names the quant's export.
-        let missing = input.plan(&options(1, &manifest, Default::default()))?;
-        assert!(!missing.native_serving_admitted);
-        let export = quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-");
-        assert!(missing.hints.iter().any(|h| h.what.contains(&export) || h.how.contains(&export)),
-            "{codebook} K{bits}: {:?}", missing.hints.iter().map(|h| (&h.what, &h.how))
-                .filter(|(w, _)| !w.contains("other than")).collect::<Vec<_>>());
-        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
-        // MCG/MUL1 K2 has no FITQ prefill to compare: one policy keeps the sweep short.
-        let policies = if codebook == "fitq" || bits == 4 { &[Request::Auto, Request::Exact][..] } else { &[Request::Auto] };
-        let mut workspace = Vec::new();
-        for &policy in policies {
-            for rtx in [1usize, 2] {
-                let report = input.plan(&options(rtx, &manifest, policy))?;
-                assert!(report.fits && report.placement_supported && report.native_serving_admitted,
-                    "{codebook} K{bits} {rtx} RTX {policy}: {:?}", report.hints);
-                assert_eq!(report.onboard_layers, Some(40));
-                assert!(report.executable());
-                let layout = report.memory_layout.as_ref().unwrap();
-                assert_eq!(layout.devices.len(), rtx);
-                let workspace_bytes = |device: &cuteafd_core::memory_layout::DeviceLayout| device.items.iter()
-                    .filter(|item| item.group == "EXL3 routed workspace").map(|item| item.bytes).sum::<u64>();
-                for device in &layout.devices {
-                    let arena = device.items.iter().any(|item| item.group == "weight arena"
-                        && item.category == cuteafd_core::memory_layout::Category::Experts);
-                    assert!(arena && workspace_bytes(device) > 0, "{codebook} K{bits} {rtx} RTX: {:?}",
-                        device.items.iter().map(|i| (&i.group, i.bytes)).collect::<Vec<_>>());
-                }
-                if rtx == 1 {
-                    workspace.push(workspace_bytes(&layout.devices[0]));
-                }
+    let (codebook, bits) = (quant.codebook, quant.bits);
+    let dir = snapshot(codebook, bits);
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let kit = tempfile::tempdir()?;
+    let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+    // No installed package: the refusal names the quant's export.
+    let missing = input.plan(&options(1, &manifest, Default::default()))?;
+    assert!(!missing.native_serving_admitted);
+    let export = quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-");
+    assert!(missing.hints.iter().any(|h| h.what.contains(&export) || h.how.contains(&export)),
+        "{codebook} K{bits}: {:?}", missing.hints.iter().map(|h| (&h.what, &h.how))
+            .filter(|(w, _)| !w.contains("other than")).collect::<Vec<_>>());
+    testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
+    // MCG/MUL1 K2 has no FITQ prefill to compare: one policy keeps the sweep short.
+    let policies = if codebook == "fitq" || bits == 4 { &[Request::Auto, Request::Exact][..] } else { &[Request::Auto] };
+    let mut workspace = Vec::new();
+    for &policy in policies {
+        for rtx in [1usize, 2] {
+            let report = input.plan(&options(rtx, &manifest, policy))?;
+            assert!(report.fits && report.placement_supported && report.native_serving_admitted,
+                "{codebook} K{bits} {rtx} RTX {policy}: {:?}", report.hints);
+            assert_eq!(report.onboard_layers, Some(40));
+            assert!(report.executable());
+            let layout = report.memory_layout.as_ref().unwrap();
+            assert_eq!(layout.devices.len(), rtx);
+            let workspace_bytes = |device: &cuteafd_core::memory_layout::DeviceLayout| device.items.iter()
+                .filter(|item| item.group == "EXL3 routed workspace").map(|item| item.bytes).sum::<u64>();
+            for device in &layout.devices {
+                let arena = device.items.iter().any(|item| item.group == "weight arena"
+                    && item.category == cuteafd_core::memory_layout::Category::Experts);
+                assert!(arena && workspace_bytes(device) > 0, "{codebook} K{bits} {rtx} RTX: {:?}",
+                    device.items.iter().map(|i| (&i.group, i.bytes)).collect::<Vec<_>>());
+            }
+            if rtx == 1 {
+                workspace.push(workspace_bytes(&layout.devices[0]));
             }
         }
-        // Asking for int8 is refused exactly where auto runs exact: no int8 programs in this package.
-        let asked = input.plan(&options(1, &manifest, Request::Int8))?;
-        let a8 = codebook == "fitq" && !t2p5(quant);
-        assert_eq!(asked.native_serving_admitted, a8, "{codebook} K{bits}: {:?}", asked.hints);
-        assert!(a8 || asked.hints.iter().any(|h| h.what.contains(": EXL3_PREFILL=int8 needs int8 prefill programs")),
-            "{codebook} K{bits}: {:?}", asked.hints);
-        // A kit without the compact-core stage programs refuses the compact views by name.
-        let compact = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::K8Compact)?, crate::FAMILIES)?
-            .plan(&options(1, &manifest, Default::default()))?;
-        assert!(!compact.native_serving_admitted && compact.hints.iter().any(|h| h.what.contains("compact-core stage")),
-            "{codebook} K{bits}: {:?}", compact.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
-        // EXL3_PREFILL=auto sizes the FITQ A8 prefill exports; other codebooks, and the
-        // cooperative-only FITQ t2p5/t3 package (#631), stay exact.
-        if workspace.len() == 2 {
-            assert_eq!(workspace[0] != workspace[1], codebook == "fitq" && !t2p5(quant),
-                "{codebook} K{bits}: {workspace:?}");
-        }
+    }
+    // Asking for int8 is refused exactly where auto runs exact: no int8 programs in this package.
+    let asked = input.plan(&options(1, &manifest, Request::Int8))?;
+    let a8 = codebook == "fitq" && !t2p5(quant);
+    assert_eq!(asked.native_serving_admitted, a8, "{codebook} K{bits}: {:?}", asked.hints);
+    assert!(a8 || asked.hints.iter().any(|h| h.what.contains(": EXL3_PREFILL=int8 needs int8 prefill programs")),
+        "{codebook} K{bits}: {:?}", asked.hints);
+    // A kit without the compact-core stage programs refuses the compact views by name.
+    let compact = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::K8Compact)?, crate::FAMILIES)?
+        .plan(&options(1, &manifest, Default::default()))?;
+    assert!(!compact.native_serving_admitted && compact.hints.iter().any(|h| h.what.contains("compact-core stage")),
+        "{codebook} K{bits}: {:?}", compact.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
+    // EXL3_PREFILL=auto sizes the FITQ A8 prefill exports; other codebooks, and the
+    // cooperative-only FITQ t2p5/t3 package (#631), stay exact.
+    if workspace.len() == 2 {
+        assert_eq!(workspace[0] != workspace[1], codebook == "fitq" && !t2p5(quant),
+            "{codebook} K{bits}: {workspace:?}");
     }
     Ok(())
 }
 
-/// Compact views (#610) price the trellis keep-list in the core arenas and the compact core's
-/// own owners (each rank's decode/prefill projection scratch and stage planes, rank 0's head
-/// scratch) from the dense trellis package beside a kit carrying the stage programs, on 1 and
-/// 2 RTX for every codebook; EXL3_PREFILL=int8 needs the package's A8 programs.
+/// The offline `--layout` plan prices every routed layer as the shared EXL3 executor's owners
+/// (one packed arena and the installed package's workspace per rank) on 1 RTX (whole) and
+/// 2 RTX (TP2 halves), and fails closed without the quant's package. `EXL3_PREFILL=int8`
+/// sizes the FITQ A8 prefill exports (t4/t6, and SyAv t2/t3 since #629); MCG and MUL1 price
+/// the A16 workspace whatever it says.
 #[test]
-fn mc_compact_layouts_price_the_trellis_core_on_one_and_two_rtx() -> anyhow::Result<()> {
-    use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit_with, placement::families::qwen4::moe_plan::Model};
+fn mc_layout_admits_exl3_owners_on_one_and_two_rtx() -> anyhow::Result<()> {
+    for quant in &STANDARD_QUANTS[..2] {
+        check_mc_layout_admits_exl3_owners(quant)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn mc_layout_admits_exl3_owners_on_one_and_two_rtx_fitq_syav() -> anyhow::Result<()> {
+    check_mc_layout_admits_exl3_owners(&STANDARD_QUANTS[2])
+}
+
+#[test]
+fn mc_layout_admits_exl3_owners_on_one_and_two_rtx_fitq_t2p5_and_q() -> anyhow::Result<()> {
+    for quant in &STANDARD_QUANTS[3..] {
+        check_mc_layout_admits_exl3_owners(quant)?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_mc_compact_layout_for_quant(quant: &Quant) -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit_with;
     use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::MediaMode};
     use cuteafd_core::memory_layout::Category;
     let options = |rtx: usize, manifest: &std::path::Path, fitq: cuteafd_loader_placement::plan::fitq_prefill::Request| {
@@ -509,52 +543,70 @@ fn mc_compact_layouts_price_the_trellis_core_on_one_and_two_rtx() -> anyhow::Res
         PlanOptions { placement: cuteafd_loader_plan::plan::ExpertPlacement::Local, vision: MediaMode::Off, audio: MediaMode::Off,
             draft_ownership: Some(cuteafd_loader_plan::plan::spec::DraftOwnership::None), layout: Some(layout), ..Default::default() }
     };
-    for quant in &QUANTS {
-        let (codebook, bits) = (quant.codebook, quant.bits);
-        let dir = snapshot(codebook, bits);
-        let mut arenas = Vec::new();
-        for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
-            let input = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), view)?, crate::FAMILIES)?;
-            let model = Model::open_view(dir.path(), view)?;
-            let dense = model.compact_core().map(testing::qwen4_moe_compact_programs);
-            let kit = tempfile::tempdir()?;
-            let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
-            testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
-            if codebook == "fitq" && view != CoreView::Original {
-                let refused = input.plan(&options(1, &manifest, cuteafd_loader_placement::plan::fitq_prefill::Request::Int8))?;
-                assert!(!refused.native_serving_admitted && refused.hints.iter()
-                    .any(|h| h.what.contains("int8 prefill: the package has no FITQ A8 prefill")), "{view}: {:?}", refused.hints);
+    let (codebook, bits) = (quant.codebook, quant.bits);
+    let dir = snapshot(codebook, bits);
+    let mut arenas = Vec::new();
+    for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
+        let input = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), view)?, crate::FAMILIES)?;
+        let mc = Qwen4MoeMc::from_checkpoint(input.checkpoint())?;
+        let compact_core = (!mc.core.is_empty()).then_some(&mc.core);
+        let dense = compact_core.map(testing::qwen4_moe_compact_programs);
+        let kit = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
+        if codebook == "fitq" && view != CoreView::Original {
+            let refused = input.plan(&options(1, &manifest, cuteafd_loader_placement::plan::fitq_prefill::Request::Int8))?;
+            assert!(!refused.native_serving_admitted && refused.hints.iter()
+                .any(|h| h.what.contains("int8 prefill: the package has no FITQ A8 prefill")), "{view}: {:?}", refused.hints);
+        }
+        for rtx in [1usize, 2] {
+            let report = input.plan(&options(rtx, &manifest, cuteafd_loader_placement::plan::fitq_prefill::Request::Exact))?;
+            assert!(report.fits && report.native_serving_admitted, "{codebook} {view} {rtx} RTX: {:?}", report.hints);
+            let layout = report.memory_layout.as_ref().unwrap();
+            for device in &layout.devices {
+                let bytes = device.items.iter().filter(|item| item.group == "compact core")
+                    .map(|item| item.bytes).sum::<u64>();
+                assert_eq!(bytes > 0, view != CoreView::Original, "{codebook} {view} {rtx} RTX");
             }
-            for rtx in [1usize, 2] {
-                let report = input.plan(&options(rtx, &manifest, cuteafd_loader_placement::plan::fitq_prefill::Request::Exact))?;
-                assert!(report.fits && report.native_serving_admitted, "{codebook} {view} {rtx} RTX: {:?}", report.hints);
-                let layout = report.memory_layout.as_ref().unwrap();
-                for device in &layout.devices {
-                    let bytes = device.items.iter().filter(|item| item.group == "compact core")
-                        .map(|item| item.bytes).sum::<u64>();
-                    assert_eq!(bytes > 0, view != CoreView::Original, "{codebook} {view} {rtx} RTX");
-                }
-                // One RTX: exactly the rank's named requests (and their request tails).
-                if let (1, Some(core)) = (rtx, model.compact_core()) {
-                    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-                    let charges = crate::families::qwen4::core_admission::CoreCharges::from_package(model.geometry(),
-                        crate::families::qwen4::core_admission::SplitCore::Trellis(core), &vec![0; 40], 1, 64, 2048,
-                        None, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact, &manifest)?;
-                    let expected = charges.ranks[0].requests()?.iter().map(|(_, bytes)| bytes).sum::<u64>();
-                    let charged = layout.devices[0].items.iter().filter(|item| item.group == "compact core")
-                        .map(|item| item.bytes).sum::<u64>();
-                    assert!(charged >= expected && expected > 0, "{codebook} {view}: {charged} < {expected}");
-                }
-                if rtx == 1 {
-                    arenas.push(layout.devices[0].items.iter().filter(|item| item.group == "weight arena"
-                        && item.category != Category::Experts).map(|item| item.bytes).sum::<u64>());
-                }
+            // One RTX: exactly the rank's named requests (and their request tails).
+            if let (1, Some(core)) = (rtx, compact_core) {
+                let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+                let charges = crate::families::qwen4::core_admission::CoreCharges::from_package(&mc.geometry,
+                    crate::families::qwen4::core_admission::SplitCore::Trellis(core), &vec![0; 40], 1, 64, 2048,
+                    None, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact, &manifest)?;
+                let expected = charges.ranks[0].requests()?.iter().map(|(_, bytes)| bytes).sum::<u64>();
+                let charged = layout.devices[0].items.iter().filter(|item| item.group == "compact core")
+                    .map(|item| item.bytes).sum::<u64>();
+                assert!(charged >= expected && expected > 0, "{codebook} {view}: {charged} < {expected}");
+            }
+            if rtx == 1 {
+                arenas.push(layout.devices[0].items.iter().filter(|item| item.group == "weight arena"
+                    && item.category != Category::Experts).map(|item| item.bytes).sum::<u64>());
             }
         }
-        // The trellis keep-list shrinks the core arena: original > K8 > K6.
-        assert!(arenas[0] > arenas[1] && arenas[1] > arenas[2], "{codebook} K{bits}: {arenas:?}");
     }
+    // The trellis keep-list shrinks the core arena: original > K8 > K6.
+    assert!(arenas[0] > arenas[1] && arenas[1] > arenas[2], "{codebook} K{bits}: {arenas:?}");
     Ok(())
+}
+
+/// Compact views (#610) price the trellis keep-list in the core arenas and the compact core's
+/// own owners (each rank's decode/prefill projection scratch and stage planes, rank 0's head
+/// scratch) from the dense trellis package beside a kit carrying the stage programs, on 1 and
+/// 2 RTX for every codebook; EXL3_PREFILL=int8 needs the package's A8 programs.
+#[test]
+fn mc_compact_layouts_price_the_trellis_core_on_one_and_two_rtx() -> anyhow::Result<()> {
+    check_mc_compact_layout_for_quant(&STANDARD_QUANTS[0])
+}
+
+#[test]
+fn mc_compact_layouts_price_the_trellis_core_mul1() -> anyhow::Result<()> {
+    check_mc_compact_layout_for_quant(&STANDARD_QUANTS[1])
+}
+
+#[test]
+fn mc_compact_layouts_price_the_trellis_core_fitq() -> anyhow::Result<()> {
+    check_mc_compact_layout_for_quant(&STANDARD_QUANTS[2])
 }
 
 /// The K6 view's core in the second 6-bit FITQ code: only its storage map names it. The experts' Q
@@ -668,60 +720,68 @@ fn mc_spark_placement_takes_k4_and_refuses_k2_k3_until_their_layouts_exist() -> 
     Ok(())
 }
 
+pub(super) fn check_mc_routed_int8_prefill(quant: &Quant) -> anyhow::Result<()> {
+    use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit, placement::families::qwen4::moe_plan::Exl3Experts};
+    use cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8;
+    use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
+    let (codebook, bits) = (quant.codebook, quant.bits);
+    let dir = snapshot(codebook, bits);
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&CheckpointView::select(dir.path(), CoreView::Original)?, crate::FAMILIES)?;
+    let kit = tempfile::tempdir()?;
+    let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+    testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
+    let package = manifest.parent().unwrap().join("exl3")
+        .join(quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-"));
+    let read = |gpus, policy| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, 2048, policy);
+    // The t2p5/t3 package (#631) is cooperative A16 only: installed without A8 siblings.
+    let a8 = codebook == "fitq" && !t2p5(quant);
+    for gpus in [1usize, 2] {
+        let root = package.join(format!("rtx-tp{gpus}"));
+        assert_eq!(package_ships_a8(&root)?, a8, "{codebook} K{bits} {gpus} RTX");
+        let int8 = read(gpus, Request::Auto)?;
+        assert_eq!(int8.fitq_prefill, if a8 { Policy::Int8 } else { Policy::Exact },
+            "{codebook} K{bits} {gpus} RTX");
+        assert_eq!(read(gpus, Request::Exact)?.fitq_prefill, Policy::Exact);
+        assert_eq!(read(gpus, Request::Int8).map(|asked| asked.fitq_prefill).ok(), a8.then_some(Policy::Int8));
+    }
+    if !a8 {
+        return Ok(());
+    }
+    // Drop the A8 siblings: the package now ships A16 programs only and auto resolves exact; int8 is refused.
+    for gpus in [1usize, 2] {
+        let root = package.join(format!("rtx-tp{gpus}"));
+        for entry in std::fs::read_dir(&root)? {
+            let path = entry?.path();
+            if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("-a8")) {
+                std::fs::remove_dir_all(path)?;
+            }
+        }
+        assert!(!package_ships_a8(&root)?);
+        let int8 = read(gpus, Request::Auto)?;
+        assert_eq!(int8.fitq_prefill, Policy::Exact, "K{bits} {gpus} RTX without A8 programs");
+        assert_eq!(int8.ranks, read(gpus, Request::Exact)?.ranks, "K{bits} {gpus} RTX");
+        assert!(format!("{:#}", read(gpus, Request::Int8).err().unwrap()).contains("needs int8 prefill programs"));
+    }
+    Ok(())
+}
+
 /// EXL3_PREFILL follows the installed package's A8 prefill programs, not a width list
 /// (#680): every FITQ package that ships `m<capacity>-a8` siblings (t4/t6 and SyAv t2/t3)
 /// binds them, the same package without them (cooperative A16 only, as t2p5 ships, #631)
 /// resolves exact and prices the A16 owners, and MCG/MUL1 resolve exact whatever is installed.
 #[test]
 fn mc_routed_int8_prefill_follows_the_package_a8_programs() -> anyhow::Result<()> {
-    use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit, placement::families::qwen4::moe_plan::Exl3Experts};
+    use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit;
     use cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8;
-    use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
+    use cuteafd_loader_placement::plan::fitq_prefill::Request;
     // The fixture ships A8 siblings only for the FITQ tier sets the packager builds them for
     // (t4/t6, t2/t3): any other FITQ tier set installs A16 programs only (review #2396).
     let other = tempfile::tempdir()?;
     let (other_manifest, _) = build_union_program_kit(other.path(), false)?;
     testing::install_qwen4_moe_exl3_rtx_package(&other_manifest, "fitq", [2, 5]);
     assert!(!package_ships_a8(&other_manifest.parent().unwrap().join("exl3/exl3-qwen4moe-k25-fitq/rtx-tp1"))?);
-    for quant in &QUANTS {
-        let (codebook, bits) = (quant.codebook, quant.bits);
-        let dir = snapshot(codebook, bits);
-        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&CheckpointView::select(dir.path(), CoreView::Original)?, crate::FAMILIES)?;
-        let kit = tempfile::tempdir()?;
-        let (manifest, _) = build_union_program_kit(kit.path(), false)?;
-        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
-        let package = manifest.parent().unwrap().join("exl3")
-            .join(quant.package.replace("qwen4moe:exl3-", "exl3-qwen4moe-"));
-        let read = |gpus, policy| Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, 2048, policy);
-        // The t2p5/t3 package (#631) is cooperative A16 only: installed without A8 siblings.
-        let a8 = codebook == "fitq" && !t2p5(quant);
-        for gpus in [1usize, 2] {
-            let root = package.join(format!("rtx-tp{gpus}"));
-            assert_eq!(package_ships_a8(&root)?, a8, "{codebook} K{bits} {gpus} RTX");
-            let int8 = read(gpus, Request::Auto)?;
-            assert_eq!(int8.fitq_prefill, if a8 { Policy::Int8 } else { Policy::Exact },
-                "{codebook} K{bits} {gpus} RTX");
-            assert_eq!(read(gpus, Request::Exact)?.fitq_prefill, Policy::Exact);
-            assert_eq!(read(gpus, Request::Int8).map(|asked| asked.fitq_prefill).ok(), a8.then_some(Policy::Int8));
-        }
-        if !a8 {
-            continue;
-        }
-        // Drop the A8 siblings: the package now ships A16 programs only and auto resolves exact; int8 is refused.
-        for gpus in [1usize, 2] {
-            let root = package.join(format!("rtx-tp{gpus}"));
-            for entry in std::fs::read_dir(&root)? {
-                let path = entry?.path();
-                if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("-a8")) {
-                    std::fs::remove_dir_all(path)?;
-                }
-            }
-            assert!(!package_ships_a8(&root)?);
-            let int8 = read(gpus, Request::Auto)?;
-            assert_eq!(int8.fitq_prefill, Policy::Exact, "K{bits} {gpus} RTX without A8 programs");
-            assert_eq!(int8.ranks, read(gpus, Request::Exact)?.ranks, "K{bits} {gpus} RTX");
-            assert!(format!("{:#}", read(gpus, Request::Int8).err().unwrap()).contains("needs int8 prefill programs"));
-        }
+    for quant in &STANDARD_QUANTS {
+        check_mc_routed_int8_prefill(quant)?;
     }
     // The refusal names the model and the way out.
     let cache = tempfile::tempdir()?;
@@ -1087,68 +1147,89 @@ fn mtp_layout_options(rtx: usize, manifest: &std::path::Path, mtp: bool)
         layout: Some(layout), ..Default::default() }
 }
 
-/// The compact drafter is one unsplit expert layer in the target package,
-/// including when K2/K3 is the only installed tier family (#727).
-#[test]
-fn mc_native_mtp_compact_uses_package_width_and_rank_zero() -> anyhow::Result<()> {
-    use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit_with, placement::families::qwen4::moe_plan::Model};
+pub(super) fn check_mc_native_mtp_compact(quant: &Quant, views: &[CoreView]) -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::tests::build_union_program_kit_with;
     use cuteafd_core::memory_layout::{Category, DeviceLayout};
     let group = |device: &DeviceLayout, name: &str| device.items.iter()
         .filter(|item| item.group == name).map(|item| item.bytes).sum::<u64>();
     let drafter = |device: &DeviceLayout| device.items.iter()
         .filter(|item| item.group == "weight arena" && item.category == Category::Drafter)
         .map(|item| item.bytes).sum::<u64>();
-    for quant in &QUANTS {
-        let (codebook, bits) = (quant.codebook, quant.bits);
-        let dir = drafter_snapshot(codebook, bits);
-        let mut workspace_bytes = None;
-        for view in [CoreView::K6Compact, CoreView::K8Compact] {
-            let selected = CheckpointView::select(dir.path(), view)?;
-            let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
-            let catalog = input.expert_catalog()?;
-            let exl3 = catalog.exl3().unwrap();
-            assert_eq!(catalog.routed_experts().draft_stages, 1);
-            assert_eq!(exl3.decoder_tiers(), &quant.tiers[..]);
-            let mut draft = exl3.projections.values().filter(|p| p.name.starts_with("mtp.layers.0.mlp.experts."));
-            assert_eq!(draft.clone().count(), 768);
-            assert!(draft.all(|p| p.bits == bits));
-            let arena = |layer| -> anyhow::Result<u64> {
-                Ok(exl3.residency(layer, 1, 0)?.device_arena_layout()?.1 as u64)
-            };
-            let draft_bytes = arena(cuteafd_loader_placement::V41Exl3Layer::Dspark(0))?;
-            assert_eq!(draft_bytes, arena(cuteafd_loader_placement::V41Exl3Layer::Backbone(39))?);
-            assert!(exl3.residency(cuteafd_loader_placement::V41Exl3Layer::Dspark(1), 1, 0).is_err());
+    let (codebook, bits) = (quant.codebook, quant.bits);
+    let dir = drafter_snapshot(codebook, bits);
+    let mut workspace_bytes = None;
+    for &view in views {
+        let selected = CheckpointView::select(dir.path(), view)?;
+        let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+        let catalog = input.expert_catalog()?;
+        let exl3 = catalog.exl3().unwrap();
+        assert_eq!(catalog.routed_experts().draft_stages, 1);
+        assert_eq!(exl3.decoder_tiers(), &quant.tiers[..]);
+        let mut draft = exl3.projections.values().filter(|p| p.name.starts_with("mtp.layers.0.mlp.experts."));
+        assert_eq!(draft.clone().count(), 768);
+        assert!(draft.all(|p| p.bits == bits));
+        let arena = |layer| -> anyhow::Result<u64> {
+            Ok(exl3.residency(layer, 1, 0)?.device_arena_layout()?.1 as u64)
+        };
+        let draft_bytes = arena(cuteafd_loader_placement::V41Exl3Layer::Dspark(0))?;
+        assert_eq!(draft_bytes, arena(cuteafd_loader_placement::V41Exl3Layer::Backbone(39))?);
+        assert!(exl3.residency(cuteafd_loader_placement::V41Exl3Layer::Dspark(1), 1, 0).is_err());
 
-            let model = Model::open_view(dir.path(), view)?;
-            let dense = model.compact_core().map(testing::qwen4_moe_compact_programs);
-            let kit = tempfile::tempdir()?;
-            let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
-            testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
-            for rtx in [1usize, 2] {
-                let off = input.plan(&mtp_layout_options(rtx, &manifest, false))?;
-                let on = input.plan(&mtp_layout_options(rtx, &manifest, true))?;
-                for plan in [&off, &on] {
-                    assert!(plan.fits && plan.placement_supported && plan.native_serving_admitted,
-                        "{codebook} K{bits} {view} {rtx} RTX: {:?}", plan.hints);
-                    assert_eq!(plan.onboard_layers, Some(40));
-                }
-                let (off, on) = (off.memory_layout.unwrap(), on.memory_layout.unwrap());
-                assert!(drafter(&on.devices[0]) > draft_bytes);
-                let workspace = group(&on.devices[0], "EXL3 MTP workspace");
-                assert!(workspace > 0);
-                assert_eq!(*workspace_bytes.get_or_insert(workspace), workspace);
-                for rank in 0..rtx {
-                    let (a, b) = (&off.devices[rank], &on.devices[rank]);
-                    assert_eq!((drafter(a), group(a, "EXL3 MTP workspace")), (0, 0));
-                    assert_eq!(group(a, "EXL3 routed workspace"), group(b, "EXL3 routed workspace"));
-                    if rank != 0 {
-                        assert_eq!((drafter(b), group(b, "EXL3 MTP workspace")), (0, 0));
-                    }
+        let mc = Qwen4MoeMc::from_checkpoint(input.checkpoint())?;
+        let dense = (!mc.core.is_empty()).then(|| testing::qwen4_moe_compact_programs(&mc.core));
+        let kit = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, quant.tiers);
+        for rtx in [1usize, 2] {
+            let off = input.plan(&mtp_layout_options(rtx, &manifest, false))?;
+            let on = input.plan(&mtp_layout_options(rtx, &manifest, true))?;
+            for plan in [&off, &on] {
+                assert!(plan.fits && plan.placement_supported && plan.native_serving_admitted,
+                    "{codebook} K{bits} {view} {rtx} RTX: {:?}", plan.hints);
+                assert_eq!(plan.onboard_layers, Some(40));
+            }
+            let (off, on) = (off.memory_layout.unwrap(), on.memory_layout.unwrap());
+            assert!(drafter(&on.devices[0]) > draft_bytes);
+            let workspace = group(&on.devices[0], "EXL3 MTP workspace");
+            assert!(workspace > 0);
+            assert_eq!(*workspace_bytes.get_or_insert(workspace), workspace);
+            for rank in 0..rtx {
+                let (a, b) = (&off.devices[rank], &on.devices[rank]);
+                assert_eq!((drafter(a), group(a, "EXL3 MTP workspace")), (0, 0));
+                assert_eq!(group(a, "EXL3 routed workspace"), group(b, "EXL3 routed workspace"));
+                if rank != 0 {
+                    assert_eq!((drafter(b), group(b, "EXL3 MTP workspace")), (0, 0));
                 }
             }
         }
     }
     Ok(())
+}
+
+/// The compact drafter is one unsplit expert layer in the target package,
+/// including when K2/K3 is the only installed tier family (#727).
+#[test]
+fn mc_native_mtp_compact_uses_package_width_and_rank_zero() -> anyhow::Result<()> {
+    // MCG K4 checks both compact views (cross-view workspace invariance).
+    check_mc_native_mtp_compact(&STANDARD_QUANTS[0], &[CoreView::K6Compact, CoreView::K8Compact])
+}
+
+#[test]
+fn mc_native_mtp_compact_mul1_k2() -> anyhow::Result<()> {
+    // MUL1 K2 covers K2/K3-only tier family (#727).
+    check_mc_native_mtp_compact(&STANDARD_QUANTS[1], &[CoreView::K6Compact])
+}
+
+#[test]
+fn mc_native_mtp_compact_fitq_syav_and_t2p5() -> anyhow::Result<()> {
+    check_mc_native_mtp_compact(&STANDARD_QUANTS[2], &[CoreView::K8Compact])?;
+    check_mc_native_mtp_compact(&STANDARD_QUANTS[3], &[CoreView::K6Compact])?;
+    Ok(())
+}
+
+#[test]
+fn mc_native_mtp_compact_fitq_q3() -> anyhow::Result<()> {
+    check_mc_native_mtp_compact(&STANDARD_QUANTS[4], &[CoreView::K8Compact])
 }
 
 #[test]
@@ -1165,85 +1246,91 @@ fn mc_native_mtp_rejects_incomplete_packed_experts() -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(super) fn check_mc_fitq_wide_inputs(bits: usize, tiers: [usize; 2], views: &[CoreView]) -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::tests::{build_union_program_kit_with, build_union_program_kit_without};
+    use cuteafd_loader_placement::{V41Exl3Layer, INPUT_MIX_SIGNS};
+    let (wide, flat) = (snapshot("fitq-wide", bits), snapshot("fitq", bits));
+    for &view in views {
+        let flat_input = PlanInput::open_view_with_families(&CheckpointView::select(flat.path(), view)?, crate::FAMILIES)?;
+        let wide_input = PlanInput::open_view_with_families(&CheckpointView::select(wide.path(), view)?, crate::FAMILIES)?;
+        let mut programs = Vec::new();
+        for (input, rotation) in [(&flat_input, 128), (&wide_input, 2048)] {
+            let mc = Qwen4MoeMc::from_checkpoint(input.checkpoint())?;
+            let core = &mc.core;
+            assert!(!core.is_empty());
+            assert!(core.values().all(|p| p.rotation == if p.shape[1] == 2048 { rotation } else { 128 }));
+            assert_eq!(core.values().filter(|p| p.rotation == 2048).count(), if rotation == 128 { 0 } else { 261 - 80 });
+            programs.push(testing::qwen4_moe_compact_programs(core));
+            let catalog = input.expert_catalog()?;
+            let exl3 = catalog.exl3().unwrap();
+            let layer = exl3.residency(V41Exl3Layer::Backbone(3), 1, 0)?;
+            let mix = layer.buffers.iter().position(|buffer| buffer.name == INPUT_MIX_SIGNS);
+            assert_eq!((layer.input_rotation, mix.is_some()), (rotation, rotation != 128));
+            if let Some(mix) = mix {
+                assert_eq!(layer.buffers[mix].bytes, 2048 * 2);
+                let sources = layer.loads.iter().filter(|load| load.destinations.iter().any(|&(buffer, _)| buffer == mix))
+                    .map(|load| load.tensor.as_str()).collect::<Vec<_>>();
+                assert_eq!(sources, ["model.language_model.layers.3.mlp.experts.0.gate_proj.suh"]);
+            }
+            // Every rank of two RTX and of 1, 2 or 4 Sparks holds the same signs: each mixes the whole rows.
+            for (world, rank) in [(1, 0), (2, 0), (2, 1), (4, 0), (4, 3)] {
+                for (index, width) in [(3, rotation), (testing::FITQ_WIDE_NARROW_LAYER, 128)] {
+                    let layer = V41Exl3Layer::Backbone(index);
+                    for part in [exl3.residency(layer, world, rank)?, exl3.balanced_residency(layer, world, rank)?] {
+                        let signs = part.buffers.iter().filter(|buffer| buffer.name == INPUT_MIX_SIGNS)
+                            .map(|buffer| buffer.bytes).collect::<Vec<_>>();
+                        assert_eq!((part.input_rotation, signs), (width, vec![2048 * 2; usize::from(width != 128)]),
+                            "layer {index} TP{world} rank {rank}");
+                    }
+                }
+            }
+        }
+        for (input, kit_programs, fits) in [(&flat_input, &programs[0], true), (&wide_input, &programs[1], true), (&wide_input, &programs[0], false)] {
+            let kit = tempfile::tempdir()?;
+            let (manifest, _) = build_union_program_kit_with(kit.path(), false, Some(kit_programs))?;
+            testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", tiers);
+            for rtx in [1, 2] {
+                let plan = input.plan(&mtp_layout_options(rtx, &manifest, false));
+                let served = plan.as_ref().is_ok_and(|plan| plan.fits && plan.placement_supported && plan.native_serving_admitted);
+                assert_eq!(served, fits, "K{bits} {view} {rtx} RTX: {:?}", plan.map(|plan| plan.hints));
+            }
+        }
+        // A kit with the wide core but without the routed input mix is refused when planning, by the
+        // program's name; format 1.0 does not ask for it.
+        let name = cuteafd_loader_placement::input_mix_program(2048, 2048);
+        for (input, kit_programs, wide) in [(&flat_input, &programs[0], false), (&wide_input, &programs[1], true)] {
+            let kit = tempfile::tempdir()?;
+            let (manifest, _) = build_union_program_kit_without(kit.path(), false, Some(kit_programs), Some(&name))?;
+            testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", tiers);
+            let catalog = input.expert_catalog()?;
+            for tp in [1, 2] {
+                let found = cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package(&catalog, Some(&manifest), tp);
+                assert_eq!(found.as_ref().err().map(|error| error.to_string().contains(&name)), wide.then_some(true), "{found:?}");
+            }
+            for rtx in [1, 2] {
+                let reason = match input.plan(&mtp_layout_options(rtx, &manifest, false)) {
+                    Ok(plan) => { assert!(!wide || !plan.native_serving_admitted); format!("{:?}", plan.hints) }
+                    Err(error) => format!("{error:#}"),
+                };
+                assert_eq!(reason.contains(&name), wide, "K{bits} {view} {rtx} RTX: {reason}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// FITQ format 2 (#843): the core's 2048-wide inputs and the routed gate / up inputs rotate in one block.
 /// The core plan takes each matrix's width from the package and asks for that width's programs; a whole
 /// routed layer carries its mix signs on every rank of every layout, and a 128-wide layer beside it none; a
 /// kit without the wide programs is refused; and the same package in format 1.0 plans as before.
 #[test]
 fn mc_fitq_wide_inputs_plan_on_one_and_two_rtx_with_their_own_programs() -> anyhow::Result<()> {
-    use crate::placement::families::qwen4::moe_plan::{tests::{build_union_program_kit_with, build_union_program_kit_without}, Model};
-    use cuteafd_loader_placement::{V41Exl3Layer, INPUT_MIX_SIGNS};
-    for (bits, tiers) in [(4, [4, 6]), (FITQ_Q3K2, FITQ_Q3_TIERS), (FITQ_Q3K3, FITQ_Q3_TIERS)] {
-        let (wide, flat) = (snapshot("fitq-wide", bits), snapshot("fitq", bits));
-        for view in [CoreView::K8Compact, CoreView::K6Compact] {
-            let mut programs = Vec::new();
-            for (dir, rotation) in [(&flat, 128), (&wide, 2048)] {
-                let selected = CheckpointView::select(dir.path(), view)?;
-                let model = Model::open_view(dir.path(), view)?;
-                let core = model.compact_core().unwrap();
-                assert!(core.values().all(|p| p.rotation == if p.shape[1] == 2048 { rotation } else { 128 }));
-                assert_eq!(core.values().filter(|p| p.rotation == 2048).count(), if rotation == 128 { 0 } else { 261 - 80 });
-                programs.push(testing::qwen4_moe_compact_programs(core));
-                let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
-                let catalog = input.expert_catalog()?;
-                let exl3 = catalog.exl3().unwrap();
-                let layer = exl3.residency(V41Exl3Layer::Backbone(3), 1, 0)?;
-                let mix = layer.buffers.iter().position(|buffer| buffer.name == INPUT_MIX_SIGNS);
-                assert_eq!((layer.input_rotation, mix.is_some()), (rotation, rotation != 128));
-                if let Some(mix) = mix {
-                    assert_eq!(layer.buffers[mix].bytes, 2048 * 2);
-                    let sources = layer.loads.iter().filter(|load| load.destinations.iter().any(|&(buffer, _)| buffer == mix))
-                        .map(|load| load.tensor.as_str()).collect::<Vec<_>>();
-                    assert_eq!(sources, ["model.language_model.layers.3.mlp.experts.0.gate_proj.suh"]);
-                }
-                // Every rank of two RTX and of 1, 2 or 4 Sparks holds the same signs: each mixes the whole rows.
-                for (world, rank) in [(1, 0), (2, 0), (2, 1), (4, 0), (4, 3)] {
-                    for (index, width) in [(3, rotation), (testing::FITQ_WIDE_NARROW_LAYER, 128)] {
-                        let layer = V41Exl3Layer::Backbone(index);
-                        for part in [exl3.residency(layer, world, rank)?, exl3.balanced_residency(layer, world, rank)?] {
-                            let signs = part.buffers.iter().filter(|buffer| buffer.name == INPUT_MIX_SIGNS)
-                                .map(|buffer| buffer.bytes).collect::<Vec<_>>();
-                            assert_eq!((part.input_rotation, signs), (width, vec![2048 * 2; usize::from(width != 128)]),
-                                "layer {index} TP{world} rank {rank}");
-                        }
-                    }
-                }
-            }
-            for (dir, kit_programs, fits) in [(&flat, &programs[0], true), (&wide, &programs[1], true), (&wide, &programs[0], false)] {
-                let kit = tempfile::tempdir()?;
-                let (manifest, _) = build_union_program_kit_with(kit.path(), false, Some(kit_programs))?;
-                testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", tiers);
-                let input = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), view)?, crate::FAMILIES)?;
-                for rtx in [1, 2] {
-                    let plan = input.plan(&mtp_layout_options(rtx, &manifest, false));
-                    let served = plan.as_ref().is_ok_and(|plan| plan.fits && plan.placement_supported && plan.native_serving_admitted);
-                    assert_eq!(served, fits, "K{bits} {view} {rtx} RTX: {:?}", plan.map(|plan| plan.hints));
-                }
-            }
-            // A kit with the wide core but without the routed input mix is refused when planning, by the
-            // program's name; format 1.0 does not ask for it.
-            let name = cuteafd_loader_placement::input_mix_program(2048, 2048);
-            for (dir, kit_programs, wide) in [(&flat, &programs[0], false), (&wide, &programs[1], true)] {
-                let kit = tempfile::tempdir()?;
-                let (manifest, _) = build_union_program_kit_without(kit.path(), false, Some(kit_programs), Some(&name))?;
-                testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", tiers);
-                let input = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), view)?, crate::FAMILIES)?;
-                let catalog = input.expert_catalog()?;
-                for tp in [1, 2] {
-                    let found = cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package(&catalog, Some(&manifest), tp);
-                    assert_eq!(found.as_ref().err().map(|error| error.to_string().contains(&name)), wide.then_some(true), "{found:?}");
-                }
-                for rtx in [1, 2] {
-                    let reason = match input.plan(&mtp_layout_options(rtx, &manifest, false)) {
-                        Ok(plan) => { assert!(!wide || !plan.native_serving_admitted); format!("{:?}", plan.hints) }
-                        Err(error) => format!("{error:#}"),
-                    };
-                    assert_eq!(reason.contains(&name), wide, "K{bits} {view} {rtx} RTX: {reason}");
-                }
-            }
-        }
-    }
-    Ok(())
+    check_mc_fitq_wide_inputs(4, [4, 6], &[CoreView::K8Compact])
+}
+
+#[test]
+fn mc_fitq_wide_inputs_plan_q3_on_k6_compact() -> anyhow::Result<()> {
+    check_mc_fitq_wide_inputs(FITQ_Q3K2, FITQ_Q3_TIERS, &[CoreView::K6Compact])
 }
 
 /// Without an explicit manifest the packages come from the installed image, and so does the kit whose programs are

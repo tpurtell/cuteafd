@@ -15,6 +15,7 @@ staging and before changing the integration branch. Keep the producer checkout
 clean at the tested revision through landing.
 
   scripts/dev/cpu-gate --task NAME [--jobs N] [--full] [--slow] [--cargo] [--scripts] [--mcq] [--benches] [--skip-live-planners] [--base REV] [--keep]
+  scripts/dev/cpu-gate --task NAME --dev TARGET [--dev TARGET ...] [--jobs N] [--keep]
 
 --jobs is the total worker budget: split evenly between Cargo and pytest when
 both run, otherwise given entirely to the requested suite. No suite gets more
@@ -44,7 +45,15 @@ naming the differing sources and the export command (V4 only for --full, which
 runs the live V4 planners). An explicit variable is kept and must match too.
 The receipt records each publication used and why.
 Receipts name every exclusion; compiled test inventories reject dead exclusion
-IDs. --slow separately adds the explicit ignored CPU soaks and is also required at release cuts. Install cargo-nextest
+IDs. --slow separately adds the explicit ignored CPU soaks (SLOW_TESTS allowlist
+only, never blanket --ignored) and is also required at release cuts.
+--dev TARGET runs an explicit, opt-in dev/diagnostic test target (Rust
+`crate::module[::test]` for `#[ignore = "dev-tier: ..."]` tests in `*_dev_tests.rs`,
+or Python `path/to/test_*_dev.py[::node]` / `@pytest.mark.dev` targets under
+`scripts/tests/`, `python/tests/`, or `quantization/tests/`). Default, --full,
+and --slow runs automatically exclude dev-tier suites. Blanket/wildcard --dev
+invocations and combining --dev with --full, --slow, or other suites fail closed
+with no override flag. Install cargo-nextest
 without root into the persistent architecture Cargo home (see AGENTS.md).
 The gate finds it on PATH or there automatically; cargo test remains the fallback.
 When cargo or rustc is not on PATH (a systemd user unit), the gate prepends the
@@ -405,7 +414,7 @@ FULL_TESTS = (
     'plan::tests::v41_32gib_counts_share_pool_and_local_layer_admission',
     # Four child-process expertd workers load and admit the 50-layer witness selection (#1521).
     'families::ergo::serve::dry_run_tests::ergo_mxfp4_spark_workers_admit_the_witness_selection_on_cpu',
-    # Six child-process expertd workers per case: 14 reply modes, and the card's 63 Spark layers (#573).
+    # Six child-process expertd workers per case: 5 unreferenced reply modes (exhaustive 2x7 in dry_run_dev_tests), and 63 Spark layers (#573).
     'families::ergo::serve::dry_run_tests::ergo_exl3_every_reply_mode_matches_the_workers_workspace_receipt_on_cpu',
     'families::ergo::serve::dry_run_tests::ergo_exl3_card_with_referenced_replies_admits_on_cpu',
     # Heavy full-checkpoint / THP sweeps demoted to full tier (#538); compact unit checks stay in merge.
@@ -426,7 +435,24 @@ SUITE_ORDER = ('cargo', 'scripts', 'mcq', 'benches')
 DEFAULT_PYTEST_TARGET = 'scripts/tests'
 DEFAULT_PYTEST_TARGETS = ('scripts/tests', 'python/tests')
 MCQ_SCOPE = 'quantization/tests/test_*.py'
+MCQ_DEV_SCOPE = 'quantization/tests (dev tier)'
 MCQ_TEST_RE = re.compile(r'quantization/tests/(?:[^./][^/]*/)*test_[^/]*\.py')
+DEV_PY_IGNORE_GLOB = '*_dev.py'
+DEV_TIER_GUIDANCE = (
+    'dev-tier suites are not run regularly; start with a targeted dev test for the '
+    'specific feature you are editing instead of burning time running all dev suites.'
+)
+DEV_BLANKET_TOKENS = frozenset((
+    '', '.', './', '..', '/', '*', '**', 'all', 'any', 'everything', 'full', 'slow', 'dev',
+    'dev_tests', 'dev-tests', 'test', 'tests', 'rust', 'cargo', 'workspace', 'crates',
+    'python', 'scripts', 'mcq', 'quantization', 'benches', 'src', 'lib', 'bin', 'bins',
+    'scripts/tests', 'python/tests', 'quantization/tests', 'rust/crates',
+))
+DEV_RUST_SEGMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
+DEV_CRATE_SEGMENT = re.compile(r'[A-Za-z][A-Za-z0-9_-]*\Z')
+DEV_PY_SCRIPT_PATH = re.compile(r'(?:scripts/tests|python/tests)/(?:[^./][^/]*/)*test_[A-Za-z0-9_]+\.py\Z')
+DEV_PY_MCQ_PATH = re.compile(r'quantization/tests/(?:[^./][^/]*/)*test_[A-Za-z0-9_]+\.py\Z')
+DEV_PY_NODE = re.compile(r'[A-Za-z0-9_./:+,\[\]-]+\Z')
 MCQ_VENDOR_OVERLAY = '/opt/cuteafd/qwen4-moe-overlay'
 RUST_SEMVER = re.compile(r'\b(\d+)\.(\d+)\.(\d+)\b')
 RUSTC_VERSION_LINE = re.compile(
@@ -2050,6 +2076,8 @@ def parse_locks_held(env=None):
 
 def required_peerswarm_locks(args):
     """PeerSwarm locks this cpu-gate invocation will request, in canonical order."""
+    if getattr(args, 'dev_mode', False):
+        return ['build'] if args.cargo else []
     whole_gate = (
         (args.cargo and not getattr(args, 'cargo_filter', None))
         or (args.scripts and getattr(args, 'pytest_target', DEFAULT_PYTEST_TARGET) == DEFAULT_PYTEST_TARGET)
@@ -2263,7 +2291,7 @@ def placement_inputs(source, env, args):
     """
     # Whenever Cargo runs, the sets are looked up: tests outside the planner lists read them
     # too (launch_parity), and must never get a set whose key was not checked.
-    relaxed = bool(getattr(args, 'cargo_filter', None)) or args.skip_live_planners
+    relaxed = bool(getattr(args, 'cargo_filter', None)) or bool(getattr(args, 'dev_mode', False)) or args.skip_live_planners
     if not args.cargo:
         return dict(skipped='no cargo suite'), None
     publications = _placement_publications(source)
@@ -2464,7 +2492,7 @@ def fetch_dependencies(source, root, args, env):
     return f'dependency fetch failed (exit {code}; private log {path})' if code else None
 
 
-def prepare_nextest_reuse(source, root, args, env, nextest):
+def prepare_nextest_reuse(source, root, args, env, nextest, *, packages=None):
     """Export nextest cargo/binaries metadata inside the Phase A build slot so nextest run in Phase B never invokes cargo/rustc."""
     logs = private_logs(root)
     cargo_meta = logs / 'nextest-cargo-metadata.json'
@@ -2485,8 +2513,9 @@ def prepare_nextest_reuse(source, root, args, env, nextest):
                     nextest_meta_s=round(meta_s))
     bins_meta = logs / 'nextest-binaries-metadata.json'
     bins_meta_err = logs / 'nextest-binaries-metadata.stderr.log'
+    scope_flags = [arg for crate in packages for arg in ('-p', crate)] if packages else ['--workspace']
     code, bins_s = run_build_locked(
-        [nextest, 'nextest', 'list', '--workspace', '--locked',
+        [nextest, 'nextest', 'list', *scope_flags, '--locked',
          '--list-type', 'binaries-only', '--message-format', 'json'],
         bins_meta, env, root, source / 'rust', args.cargo_build_timeout, stderr_path=bins_meta_err,
     )
@@ -2898,11 +2927,18 @@ def build_cargo(source, root, args, env, target, cache_run, scrubbed_lease, *, p
                    str(cuteafd_paths.builds_root(source, lookup_env(env)) / 'placement-inputs/current/share/PROGRAMS.json'))
     if placement is None:
         placement = getattr(args, 'placement_inputs', None)
+    dev_rust = list(getattr(args, 'dev_rust_targets', None) or ())
+    dev_crates = (
+        list(dict.fromkeys(entry['crate'] for entry in dev_rust))
+        if dev_rust and all(entry['crate'] for entry in dev_rust)
+        else None
+    )
     build_folder(root, env)
     log('cargo: compiling tests (build slot held while compiling; no cpu-gate lease)')
     build_log = private_logs(root) / 'cargo-build.log'
+    scope_flags = [arg for crate in dev_crates for arg in ('-p', crate)] if dev_crates else ['--workspace']
     code, build_s = run_build_locked(
-        ['cargo', 'test', '--workspace', '--locked', '--no-run', '--message-format=json-render-diagnostics'],
+        ['cargo', 'test', *scope_flags, '--locked', '--no-run', '--message-format=json-render-diagnostics'],
         build_log, env, root, source / 'rust', args.cargo_build_timeout,
         owner='cpu-gate-cargo',
         check_folder=False,
@@ -2943,18 +2979,20 @@ def build_cargo(source, root, args, env, target, cache_run, scrubbed_lease, *, p
         policy = test_policy(source, args)
     except (OSError, ValueError, SyntaxError, KeyError):
         return None, {**result, 'status': 'failed', 'error': 'cannot read checkout test policy'}
-    if not getattr(args, 'cargo_filter', None):
+    if not getattr(args, 'cargo_filter', None) and not dev_rust:
         result.update(validate_full_test_ids(source, root, args, env))
     if 'error' in result:
         return None, {**result, 'status': 'failed'}
     nextest = nextest_for(env)
     nextest_reuse = None
     if nextest:
-        reuse = prepare_nextest_reuse(source, root, args, env, nextest)
+        reuse = (prepare_nextest_reuse(source, root, args, env, nextest, packages=dev_crates)
+                 if dev_crates else prepare_nextest_reuse(source, root, args, env, nextest))
         if 'error' in reuse:
             return None, {**result, 'status': 'failed', 'error': reuse['error']}
         nextest_reuse = (reuse['cargo_metadata'], reuse['binaries_metadata'])
-    return dict(env=env, result=result, policy=policy, nextest=nextest, nextest_reuse=nextest_reuse), None
+    return dict(env=env, result=result, policy=policy, nextest=nextest, nextest_reuse=nextest_reuse,
+                dev_rust=dev_rust), None
 
 
 def run_cargo_tests(source, root, args, prepared):
@@ -2964,6 +3002,7 @@ def run_cargo_tests(source, root, args, prepared):
     policy = prepared['policy']
     nextest = prepared['nextest']
     nextest_reuse = prepared['nextest_reuse']
+    dev_rust = list(prepared.get('dev_rust') or getattr(args, 'dev_rust_targets', None) or ())
     full = getattr(args, 'full', False)
     test_filter = getattr(args, 'cargo_filter', None)
     # Installed launcher checks import the same pytest helpers as the script suite.
@@ -2972,6 +3011,77 @@ def run_cargo_tests(source, root, args, prepared):
     if not args.skip_live_planners:
         env.setdefault('CUTEAFD_DEPLOYMENT_TEST_HF_HOME',
                        env.get('HF_HOME') or str(Path(env.get('HOME', str(Path.home()))) / '.cache/huggingface'))
+    if dev_rust:
+        skipped_full = []
+        skipped_live = []
+        profile_name = 'cpu-gate'
+        report = private_logs(root) / f'nextest/{profile_name}/junit.xml'
+        test_log = private_logs(root) / 'cargo-test.log'
+        if nextest:
+            config = private_logs(root) / 'nextest.toml'
+            profile = source / 'rust/.config/nextest.toml'
+            if not profile.is_file():
+                profile = REPO / 'rust/.config/nextest.toml'
+            config.write_text('[store]\ndir = ' + json.dumps(str(private_logs(root) / 'nextest')) + '\n' + profile.read_text())
+            cargo_meta, binaries_meta = nextest_reuse
+            expressions = [
+                f'(package(={entry["crate"]}) & test({entry["filter"]}))'
+                if entry['crate'] else f'test({entry["filter"]})'
+                for entry in dev_rust
+            ]
+            test_args = ['nice', '-n', '19', nextest, 'nextest', 'run',
+                         '--cargo-metadata', str(cargo_meta), '--binaries-metadata', str(binaries_meta),
+                         '--config-file', str(config), '--profile', profile_name,
+                         '--run-ignored', 'ignored-only', '--no-fail-fast', '--test-threads',
+                         env['RUST_TEST_THREADS'], '-E', ' | '.join(expressions)]
+            report.unlink(missing_ok=True)
+            log(f"cargo: running targeted dev tests (nextest, {env['RUST_TEST_THREADS']} workers, no build slot)")
+            code, test_s = run_cargo(test_args, test_log, env, root, source / 'rust', args.cargo_timeout)
+            text = test_log.read_text(errors='replace')
+            certain = True
+            if report.is_file():
+                report.chmod(0o600)
+            totals, ids = parse_nextest(report)
+            if not sum(t[0] + t[1] for t in totals):
+                code = code or 1
+                certain = False
+            passed, failed, ignored = (sum(t[i] for t in totals) for i in range(3))
+        else:
+            log(f"cargo: running targeted dev tests (cargo test, {env['RUST_TEST_THREADS']} workers, no build slot)")
+            code, test_s, totals, ids, certain = 0, 0.0, [], [], True
+            text = ''
+            unmatched_target = False
+            for idx, entry in enumerate(dev_rust):
+                cur_log = test_log if idx == 0 else private_logs(root) / f'cargo-dev-{idx}.log'
+                scope = ['-p', entry['crate']] if entry['crate'] else ['--workspace']
+                cmd = ['nice', '-n', '19', 'cargo', 'test', *scope, '--locked', '--no-fail-fast',
+                       entry['filter'], '--', '--ignored']
+                cur_code, cur_s = run_cargo(cmd, cur_log, env, root, source / 'rust', args.cargo_timeout)
+                cur_text = cur_log.read_text(errors='replace')
+                cur_totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(cur_text)]
+                certain = certain and cargo_summaries_complete(cur_text, cur_totals) and cur_code != 124
+                if not sum(t[0] + t[1] for t in cur_totals):
+                    unmatched_target = True
+                    cur_code = cur_code or 1
+                totals.extend(cur_totals)
+                ids = sorted(set(ids + CARGO_FAIL.findall(cur_text)))
+                code = code or cur_code
+                test_s += cur_s
+                text += cur_text
+            passed, failed, ignored = (sum(t[i] for t in totals) for i in range(3))
+        result.update(exit=code, test_s=round(test_s), log=str(test_log), passed=passed, failed=failed, ignored=ignored,
+                      binaries=len(totals), failing=ids, full=False, dev=True, note='dev tier (targeted)',
+                      ids_certain=bool(certain) if code or failed or ids else True,
+                      skipped_full_tests=skipped_full, skipped_live_planners=skipped_live)
+        if code == 124:
+            result.update(status='failed', error=f'timed out after {args.cargo_timeout} s')
+        elif passed == 0 or (not nextest and unmatched_target):
+            result.update(status='failed', error='no dev tests matched or ran (check --dev target)')
+        elif failed or ids or code:
+            result.update(status='failed', error=f'{failed} failed' + ('' if failed or ids else f' (exit {code}, no failing ids parsed)'))
+        else:
+            result['status'] = 'pass'
+        return result
     skipped_full = [] if full else list(policy['FULL_TESTS'])
     skipped_live = [name for key in ('LIVE_PLANNERS', 'INSTALLED_PLANNERS', 'MERGE_INSTALLED_PLANNERS') for name in policy[key]] if args.skip_live_planners else []
     skipped = list(dict.fromkeys(skipped_full + skipped_live))
@@ -3301,12 +3411,27 @@ def scripts(source, root, args, env):
     pytest_jobs = getattr(args, 'pytest_jobs', None)
     if pytest_jobs is None:
         pytest_jobs = host_test_capacity(env)
+    dev_scripts = list(getattr(args, 'dev_script_targets', None) or ())
+    if dev_scripts:
+        log(f"scripts: targeted dev pytest ({python}, {pytest_jobs} workers)")
+        targets = [entry['target'] for entry in dev_scripts]
+        marker_args = ['-m', 'dev'] if any(entry['marker_only'] for entry in dev_scripts) else []
+        cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
+               '--rootdir', '.', '--basetemp', str(run_tmp / 'pytest'),
+               '-n', str(pytest_jobs), '-p', 'no:randomly', *marker_args, *targets]
+        code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
+        result = pytest_result(source, root, args, env, python, 'scripts', code, seconds,
+                               test_log, scrubbed_env)
+        result['dev'] = True
+        result['note'] = 'dev tier (targeted)'
+        return result
     log(f"scripts: pytest ({python}, {pytest_jobs} workers)")
     target = getattr(args, 'pytest_target', DEFAULT_PYTEST_TARGET)
     targets = script_pytest_targets(source, target)
     cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
            '--rootdir', '.', '--basetemp', str(run_tmp / 'pytest'),
-           '-n', str(pytest_jobs), '-p', 'no:randomly', *targets]
+           '-n', str(pytest_jobs), '-p', 'no:randomly',
+           '-m', 'not dev', f'--ignore-glob={DEV_PY_IGNORE_GLOB}', *targets]
     code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
     result = pytest_result(source, root, args, env, python, 'scripts', code, seconds,
                            test_log, scrubbed_env)
@@ -3378,8 +3503,13 @@ def mcq_image(source, docker, env):
     raise ValueError('no matching installed MCQ dev image')
 
 
+def _is_dev_python_path(rel):
+    """True when a repo-relative Python test path is a dedicated dev-tier file (test_*_dev.py)."""
+    return rel.endswith('_dev.py')
+
+
 def _mcq_test_files(source):
-    """All test_*.py modules under quantization/tests (excluding hidden dirs and __pycache__)."""
+    """All standard test_*.py modules under quantization/tests (excluding hidden dirs, __pycache__, and *_dev.py)."""
     tests_dir = source / 'quantization/tests'
     if not tests_dir.is_dir():
         return []
@@ -3388,7 +3518,7 @@ def _mcq_test_files(source):
         if not path.is_file():
             continue
         rel = path.relative_to(source).as_posix()
-        if '__pycache__' not in rel.split('/') and MCQ_TEST_RE.fullmatch(rel):
+        if '__pycache__' not in rel.split('/') and MCQ_TEST_RE.fullmatch(rel) and not _is_dev_python_path(rel):
             found.append(rel)
     return sorted(found)
 
@@ -3399,7 +3529,8 @@ def mcq_base_inputs(source, head, env):
     files = set(checked(['git', '-C', str(source), 'ls-tree', '-r', '--name-only', '-z',
                          head, '--', 'quantization/tests', toolchain], env=env, timeout=30).split('\0'))
     tests = sorted(name for name in files
-                   if '__pycache__' not in name.split('/') and MCQ_TEST_RE.fullmatch(name))
+                   if '__pycache__' not in name.split('/') and MCQ_TEST_RE.fullmatch(name)
+                   and not _is_dev_python_path(name))
     if not tests:
         return [], 'legacy base: no tracked MCQ test modules at its pinned commit'
     if toolchain not in files:
@@ -3434,8 +3565,10 @@ def _mcq_pythonpath(source):
 
 def mcq(source, root, args, env, *, legacy_base_head=None):
     """Separate CPU MCQ process: pinned fork source, no credentials, devices or downloads."""
+    dev_mcq = list(getattr(args, 'dev_mcq_targets', None) or ()) if legacy_base_head is None else []
     result = dict(suite='mcq', status='failed', passed=0, failed=0, skipped=0,
-                  failing=[], note=MCQ_SCOPE)
+                  failing=[], note=MCQ_DEV_SCOPE if dev_mcq else MCQ_SCOPE,
+                  **({'dev': True} if dev_mcq else {}))
     host_env = {**child_env(), **privacy.NO_LOGINS}
     if legacy_base_head is not None:
         try:
@@ -3444,8 +3577,13 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
             return {**result, 'error': 'could not verify MCQ inputs in pinned base tree'}
         if absent:
             return {**result, 'status': 'not_present', 'ids_certain': True, 'note': absent}
+        marker_args = ['-m', 'not dev']
+    elif dev_mcq:
+        tests = [entry['target'] for entry in dev_mcq]
+        marker_args = ['-m', 'dev'] if any(entry['marker_only'] for entry in dev_mcq) else []
     else:
         tests = _mcq_test_files(source)
+        marker_args = ['-m', 'not dev']
     if not tests:
         return {**result, 'error': 'no MCQ test files found'}
     # Do not forward caller Docker context/host, even if the host uses another default runtime.
@@ -3493,7 +3631,7 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
                '--entrypoint', 'python3', image, '-m', 'pytest', '-q',
                '-p', 'no:cacheprovider', '-p', 'no:randomly', '-o', 'addopts=', '--basetemp',
                basetemp,
-               *(['--collect-only'] if collecting else ['-rs']), *targets]
+               *(['--collect-only'] if collecting else ['-rs', *marker_args]), *targets]
         try:
             return run_logged(cmd, path, host_env, source, mcq_timeout, stdin=subprocess.DEVNULL)
         finally:
@@ -3728,10 +3866,10 @@ def gate(source, root, args, owned=False, take_lease=False):
 
 
 # Everything a receipt may hold. A field that is not listed here is never written.
-RECORD_FIELDS = ('task', 'started', 'verdict', 'status', 'exit', 'error', 'head', 'dirty', 'moved', 'source', 'full',
+RECORD_FIELDS = ('task', 'started', 'verdict', 'status', 'exit', 'error', 'head', 'dirty', 'moved', 'source', 'full', 'dev',
                  'skip_live_planners', 'gate_lease', 'resolved_tools', 'scrubbed_env', 'private_logs')
 SUITE_FIELDS = ('suite', 'status', 'error', 'note', 'errors', 'exit', 'passed', 'failed', 'ignored', 'skipped', 'binaries',
-                'full', 'summary', 'build_exit', 'build_complete', 'build_s', 'test_s', 'build_log', 'log', 'logs',
+                'full', 'dev', 'summary', 'build_exit', 'build_complete', 'build_s', 'test_s', 'build_log', 'log', 'logs',
                 'python', 'image_id', 'toolchain_hash', 'medians', 'bounds', 'compiler_cache', 'scrubbed_env', 'ids_certain', 'subtests',
                 'inventory_exit', 'inventory_s', 'inventory_log', 'missing_full_tests',
                 'missing_merge_installed_planners', 'skipped_full_tests', 'skipped_live_planners')
@@ -3902,8 +4040,130 @@ def render(record):
     return '\n'.join(lines) + '\n'
 
 
-def configure_suites(args):
-    """The full script gate includes MCQ; focused --scripts TARGET stays narrow."""
+def _workspace_crates(source):
+    """Return the set of Cargo workspace crate names from source/rust/Cargo.toml, or None if unavailable."""
+    manifest = Path(source) / 'rust/Cargo.toml'
+    if not manifest.is_file():
+        return None
+    try:
+        parsed = tomllib.loads(manifest.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    members = parsed.get('workspace', {}).get('members')
+    if not isinstance(members, list):
+        return None
+    return frozenset(Path(member).name for member in members if isinstance(member, str) and member)
+
+
+def parse_dev_target(raw, *, workspace_crates=None, source=None):
+    """Validate and classify one explicit --dev TARGET; fail closed on blanket or wildcard inputs."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f'--dev requires an explicit test target (file, module, or test name); {DEV_TIER_GUIDANCE}')
+    if raw != raw.strip() or any(ch.isspace() for ch in raw):
+        raise ValueError(f'--dev target must not contain whitespace: {raw!r}; {DEV_TIER_GUIDANCE}')
+    if any(ch in raw for ch in ('*', '?', '{', '}')):
+        raise ValueError(f'--dev refuses wildcard/blanket target {raw!r}; {DEV_TIER_GUIDANCE}')
+    normalized = raw.rstrip('/').lower()
+    if normalized in DEV_BLANKET_TOKENS or raw.strip(':') == '':
+        raise ValueError(f'--dev refuses blanket target {raw!r}; {DEV_TIER_GUIDANCE}')
+    if '/' in raw or raw.endswith('.py') or '.py::' in raw or raw.endswith('.rs'):
+        if raw.endswith('.rs') or '.rs::' in raw:
+            raise ValueError(
+                f'--dev Rust targets use crate::module[::test] (e.g. cuteafd-loader-qwen4::mc_dev_tests), '
+                f'not file path {raw!r}; {DEV_TIER_GUIDANCE}'
+            )
+        file_part, sep, node_part = raw.partition('::')
+        if file_part.startswith('/') or '..' in file_part.split('/') or any(ch in file_part for ch in ('[', ']')):
+            raise ValueError(f'--dev target path must be a plain repo-relative test file: {raw!r}; {DEV_TIER_GUIDANCE}')
+        if DEV_PY_SCRIPT_PATH.fullmatch(file_part):
+            kind = 'scripts'
+        elif DEV_PY_MCQ_PATH.fullmatch(file_part):
+            kind = 'mcq'
+        else:
+            raise ValueError(
+                f'--dev refuses non-specific Python target {raw!r} '
+                f'(name a specific scripts/tests/, python/tests/, or quantization/tests/ test_*.py file); '
+                f'{DEV_TIER_GUIDANCE}'
+            )
+        if sep:
+            node_parts = node_part.split('::')
+            if not all(node_parts) or not all(DEV_PY_NODE.fullmatch(seg) for seg in node_parts):
+                raise ValueError(f'--dev target has an invalid pytest node selector: {raw!r}; {DEV_TIER_GUIDANCE}')
+        if source is not None and not (Path(source) / file_part).is_file():
+            raise ValueError(f'--dev target file does not exist: {file_part}; {DEV_TIER_GUIDANCE}')
+        return dict(kind=kind, target=raw, path=file_part, marker_only=not _is_dev_python_path(file_part))
+    if '::' not in raw:
+        raise ValueError(
+            f'--dev refuses blanket/unqualified target {raw!r} '
+            f'(name crate::module[::test] or a specific test_*.py file); {DEV_TIER_GUIDANCE}'
+        )
+    parts = raw.split('::')
+    if len(parts) < 2 or not all(parts):
+        raise ValueError(f'--dev refuses malformed target {raw!r}; {DEV_TIER_GUIDANCE}')
+    if workspace_crates is not None and parts[0] in workspace_crates:
+        crate, filter_parts = parts[0], parts[1:]
+    elif '-' in parts[0]:
+        if not DEV_CRATE_SEGMENT.fullmatch(parts[0]):
+            raise ValueError(f'--dev target has an invalid crate name {parts[0]!r}; {DEV_TIER_GUIDANCE}')
+        if workspace_crates is not None and parts[0] not in workspace_crates:
+            raise ValueError(f'--dev target names unknown workspace crate {parts[0]!r}; {DEV_TIER_GUIDANCE}')
+        crate, filter_parts = parts[0], parts[1:]
+    else:
+        crate, filter_parts = None, parts
+    if not filter_parts or not all(DEV_RUST_SEGMENT.fullmatch(seg) for seg in filter_parts):
+        raise ValueError(f'--dev target has an invalid Rust filter {raw!r}; {DEV_TIER_GUIDANCE}')
+    if len(filter_parts) == 1 and filter_parts[0].lower() in DEV_BLANKET_TOKENS:
+        raise ValueError(f'--dev refuses blanket Rust filter {raw!r}; {DEV_TIER_GUIDANCE}')
+    if all(seg.lower() in DEV_BLANKET_TOKENS for seg in filter_parts):
+        raise ValueError(f'--dev refuses blanket Rust filter {raw!r}; {DEV_TIER_GUIDANCE}')
+    if crate is None and filter_parts[0].lower() in ('all', 'any', 'everything', 'rust', 'cargo', 'workspace'):
+        raise ValueError(f'--dev refuses blanket Rust filter {raw!r}; {DEV_TIER_GUIDANCE}')
+    return dict(kind='rust', crate=crate, filter='::'.join(filter_parts), target=raw)
+
+
+def configure_suites(args, *, source=None):
+    """The full script gate includes MCQ; focused --scripts TARGET stays narrow; --dev stays strictly targeted."""
+    dev_raw = getattr(args, 'dev', None)
+    args.dev_mode = dev_raw is not None
+    args.dev_rust_targets = []
+    args.dev_script_targets = []
+    args.dev_mcq_targets = []
+    if args.dev_mode:
+        conflicts = []
+        if getattr(args, 'full', False):
+            conflicts.append('--full')
+        if getattr(args, 'slow', False):
+            conflicts.append('--slow')
+        if getattr(args, 'cargo', None) is not None:
+            conflicts.append('--cargo')
+        if getattr(args, 'scripts', None) is not None:
+            conflicts.append('--scripts')
+        if getattr(args, 'mcq', False):
+            conflicts.append('--mcq')
+        if getattr(args, 'benches', False):
+            conflicts.append('--benches')
+        if getattr(args, 'base', None):
+            conflicts.append('--base')
+        if conflicts:
+            raise ValueError(f"--dev cannot be combined with {', '.join(conflicts)}; {DEV_TIER_GUIDANCE}")
+        if not dev_raw:
+            raise ValueError(f'--dev requires an explicit test target; {DEV_TIER_GUIDANCE}')
+        crates = _workspace_crates(source) if source is not None else None
+        for raw in dev_raw:
+            parsed = parse_dev_target(raw, workspace_crates=crates, source=source)
+            if parsed['kind'] == 'rust':
+                args.dev_rust_targets.append(parsed)
+            elif parsed['kind'] == 'scripts':
+                args.dev_script_targets.append(parsed)
+            else:
+                args.dev_mcq_targets.append(parsed)
+        args.cargo = bool(args.dev_rust_targets)
+        args.scripts = bool(args.dev_script_targets)
+        args.mcq = bool(args.dev_mcq_targets)
+        args.benches = False
+        args.cargo_filter = None
+        args.pytest_target = args.dev_script_targets[0]['target'] if args.dev_script_targets else DEFAULT_PYTEST_TARGET
+        return
     args.cargo_filter = args.cargo or None
     args.pytest_target = args.scripts or DEFAULT_PYTEST_TARGET
     args.cargo, args.scripts = args.cargo is not None, args.scripts is not None
@@ -3929,6 +4189,10 @@ def main():
                              'else min(half logical CPUs, twice the cap))')
     parser.add_argument('--full', action='store_true', help='include full-plan/cache and installed-checkpoint tests (required for releases)')
     parser.add_argument('--slow', action='store_true', help='also run explicit ignored CPU soaks (required at release cuts; never enables GPU tests)')
+    parser.add_argument('--dev', nargs='?', const='', action='append', metavar='TARGET',
+                        help='opt-in targeted dev/diagnostic test (Rust crate::module[::test] or Python '
+                             'path/to/test_*_dev.py[::node]; repeatable; refuses blanket runs and cannot combine '
+                             'with --full/--slow/other suites; no override flag)')
     parser.add_argument('--task', required=True, help='build directory name under <cache root>/builds')
     parser.add_argument('--cargo', nargs='?', const='', metavar='FILTER', help='Cargo suite, optionally a focused test filter (no gate lease)')
     parser.add_argument('--scripts', nargs='?', const=DEFAULT_PYTEST_TARGET, metavar='TARGET',
@@ -3949,7 +4213,10 @@ def main():
     args = parser.parse_args()
     if not NAME.fullmatch(args.task):
         parser.error('--task must be a plain name')
-    configure_suites(args)
+    try:
+        configure_suites(args, source=args.source.resolve())
+    except ValueError as error:
+        parser.error(str(error))
     if args.jobs < 1:
         parser.error('--jobs must be positive')
     nested_error = check_outer_lease(args)
@@ -4142,6 +4409,7 @@ def run_gate(args, root):
               'resolved_tools': getattr(args, 'resolved_tools', None),
               **({'rust_toolchain': args.rust_toolchain} if getattr(args, 'rust_toolchain', None) is not None else {}),
               'full': getattr(args, 'full', False),
+              'dev': getattr(args, 'dev_mode', False),
               'skip_live_planners': args.skip_live_planners,
               **head_record}
     if record.get('gate_lease') is None and getattr(args, 'gate_lease', None) is not None:

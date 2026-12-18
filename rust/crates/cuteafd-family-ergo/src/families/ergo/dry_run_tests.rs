@@ -26,6 +26,7 @@ use std::{
 };
 
 const CHILD: &str = "CUTEAFD_ERGO_DRY_RUN_WORKER";
+const SHARED_SNAPSHOT: &str = "CUTEAFD_ERGO_DRY_RUN_SNAPSHOT";
 const WORKER_LISTEN_TIMEOUT: Duration = Duration::from_secs(300);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const COORDINATOR_TIMEOUT: Duration = Duration::from_secs(480);
@@ -53,8 +54,8 @@ fn peak_rss(pid: &str) -> Result<usize> {
 }
 
 /// The routed-expert package a dry-run's workers and coordinator load.
-#[derive(Clone, Copy, Debug)]
-enum Package {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Package {
     /// Official `Amazon-FMR/Ergo` stacked MXFP4.
     Mxfp4,
     /// `wrldsuksgo2mars/Ergo-EXL3-K4-MC`, original core view: per-expert K4 MUL1 trellis.
@@ -90,20 +91,20 @@ impl Package {
 
 /// One dry-run: what the Sparks serve and the reply keys every process resolves.
 #[derive(Clone, Copy, Debug)]
-struct Case {
-    package: Package,
-    world: usize,
+pub(super) struct Case {
+    pub(super) package: Package,
+    pub(super) world: usize,
     /// Routed layers on the RTX; the rest go to the Sparks.
-    onboard: usize,
+    pub(super) onboard: usize,
     /// `--decode-rows`; `None` keeps the default (64).
-    decode_rows: Option<usize>,
-    prefill: Option<cuteafd_core::SparkReplyFormat>,
-    decode: Option<cuteafd_core::SparkReplyFormat>,
+    pub(super) decode_rows: Option<usize>,
+    pub(super) prefill: Option<cuteafd_core::SparkReplyFormat>,
+    pub(super) decode: Option<cuteafd_core::SparkReplyFormat>,
     /// A published sidecar, and `SPARK_REPLY_TRANSFORM=mean` instead of `off` beside an explicit
     /// `prefill`. An omitted `prefill` leaves the transform unset too.
-    mean: bool,
+    pub(super) mean: bool,
     /// `ERGO_EXPERT_INPUT`.
-    input: cuteafd_core::ErgoExpertInput,
+    pub(super) input: cuteafd_core::ErgoExpertInput,
 }
 
 impl Case {
@@ -521,7 +522,7 @@ impl Drop for CapturedChild {
 
 fn self_test_command(test: &str) -> Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
-    command.args(["--exact", test, "--nocapture"]);
+    command.args(["--exact", test, "--nocapture", "--include-ignored"]);
     Ok(command)
 }
 
@@ -642,8 +643,9 @@ fn dry_run(case: Case) -> Result<()> {
             let started = Instant::now();
             let mut cmd = child("coordinator".into())?;
             let output = run_command_with_timeout("Ergo dry-run coordinator", &mut cmd, COORDINATOR_TIMEOUT)?;
-            let logs = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-            ensure!(output.status.success(), "Ergo dry-run coordinator failed ({}):\n{logs}", output.status);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let logs = format!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            ensure!(output.status.success() && stdout.contains("1 passed"), "Ergo dry-run coordinator failed ({}):\n{logs}", output.status);
             for line in String::from_utf8_lossy(&output.stdout).lines().filter(|line| line.starts_with("Ergo Spark dry-run")) {
                 println!("{line}");
             }
@@ -669,15 +671,23 @@ fn dry_run(case: Case) -> Result<()> {
     // The sparse snapshot's expert holes are what the workers mount: on tmpfs they read
     // from the zero page, while a disk filesystem fills page cache with every byte
     // (about 425 GiB at 13 onboarded layers, which oomd kills under pressure).
-    let shm = Path::new("/dev/shm");
-    let snapshots = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir_in(base.directory())? };
-    // As the Hub lays it out: the reference refuses weights without a content identity.
-    let snapshot = snapshots.path().join("models--test--ergo/snapshots").join("a".repeat(40));
-    std::fs::create_dir_all(snapshot.parent().context("snapshots")?)?;
-    package.write_snapshot(&snapshot)?;
-    if case.mean {
-        cuteafd_loader::plan::testing::publish_ergo_reply_ref(&snapshot, &(1 + onboard..64).collect::<Vec<_>>());
-    }
+    // When `dry_run_cases` already materialized the immutable snapshot for this
+    // `(package, onboard, mean)` group, reuse it read-only instead of cloning and rewriting
+    // every `.mul1` marker once per case.
+    let (_owned_snapshots, snapshot) = if let Some(shared) = std::env::var_os(SHARED_SNAPSHOT) {
+        (None, PathBuf::from(shared))
+    } else {
+        let shm = Path::new("/dev/shm");
+        let snapshots = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir_in(base.directory())? };
+        // As the Hub lays it out: the reference refuses weights without a content identity.
+        let snapshot = snapshots.path().join("models--test--ergo/snapshots").join("a".repeat(40));
+        std::fs::create_dir_all(snapshot.parent().context("snapshots")?)?;
+        package.write_snapshot(&snapshot)?;
+        if case.mean {
+            cuteafd_loader::plan::testing::publish_ergo_reply_ref(&snapshot, &(1 + onboard..64).collect::<Vec<_>>());
+        }
+        (Some(snapshots), snapshot)
+    };
     std::fs::create_dir_all(sandbox.path().join("lib/share"))?;
     std::fs::write(sandbox.path().join("lib/share/PROGRAMS.json"), serde_json::to_vec(&package.programs_manifest()?)?)?;
     let peers = worker_addresses(world)?;
@@ -811,25 +821,49 @@ fn ergo_exl3_k4_mc_spark_workers_admit_bf16_requests_on_cpu() -> Result<()> {
 }
 
 /// Runs every case in its own process tree: the reply keys and the geometry are process-global.
-fn dry_run_cases(cases: &[Case]) -> Result<()> {
+/// Immutable snapshots are built once per unique `(package, onboard, mean)` key and shared read-only
+/// across child processes so multi-case suites do not rewrite 49k `.mul1` markers per case.
+pub(super) fn dry_run_cases(cases: &[Case]) -> Result<()> {
     const INDEX: &str = "CUTEAFD_ERGO_DRY_RUN_CASE";
     if let Ok(index) = std::env::var(INDEX) {
         return dry_run(cases[index.parse::<usize>()?]);
     }
     let test = std::thread::current().name().context("test name")?.to_owned();
+    let shm = Path::new("/dev/shm");
+    let mut shared_snapshots: std::collections::BTreeMap<(Package, usize, bool), (tempfile::TempDir, PathBuf)> =
+        std::collections::BTreeMap::new();
+    for case in cases {
+        let key = (case.package, case.onboard, case.mean);
+        if shared_snapshots.contains_key(&key) {
+            continue;
+        }
+        let dir = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir()? };
+        let snapshot = dir.path().join("models--test--ergo/snapshots").join("a".repeat(40));
+        std::fs::create_dir_all(snapshot.parent().context("snapshots")?)?;
+        case.package.write_snapshot(&snapshot)?;
+        if case.mean {
+            cuteafd_loader::plan::testing::publish_ergo_reply_ref(&snapshot, &(1 + case.onboard..64).collect::<Vec<_>>());
+        }
+        shared_snapshots.insert(key, (dir, snapshot));
+    }
     for (index, case) in cases.iter().enumerate() {
+        let key = (case.package, case.onboard, case.mean);
+        let (_, snapshot) = &shared_snapshots[&key];
         let mut cmd = self_test_command(&test)?;
-        cmd.env(INDEX, index.to_string()).env_remove(CHILD);
+        cmd.env(INDEX, index.to_string())
+            .env(SHARED_SNAPSHOT, snapshot)
+            .env_remove(CHILD);
         let output = run_command_with_timeout(&format!("case {index} ({case:?})"), &mut cmd, COORDINATOR_TIMEOUT)?;
-        ensure!(output.status.success(), "{case:?} failed ({}):\n{}{}", output.status,
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        ensure!(output.status.success() && stdout.contains("1 passed"), "{case:?} failed ({}):\n{stdout}{}", output.status,
+            String::from_utf8_lossy(&output.stderr));
         println!("{case:?}: admitted");
     }
     Ok(())
 }
 
 /// The card's TP6 Spark shape with `onboard` RTX layers.
-const fn card(onboard: usize, decode_rows: usize, prefill: cuteafd_core::SparkReplyFormat, mean: bool) -> Case {
+pub(super) const fn card(onboard: usize, decode_rows: usize, prefill: cuteafd_core::SparkReplyFormat, mean: bool) -> Case {
     Case { package: Package::Exl3K4Mc, world: 6, onboard, decode_rows: Some(decode_rows), prefill: Some(prefill),
         decode: None, mean, input: cuteafd_core::ErgoExpertInput::Fp8 }
 }
@@ -843,16 +877,19 @@ fn ergo_exl3_referenced_replies_match_the_workers_workspace_receipt_on_cpu() -> 
     dry_run_cases(&[card(61, 64, I8, true), card(61, 128, I6, true), Case { prefill: None, ..card(61, 64, I6, true) }])
 }
 
-/// Full tier: every prefill reply, with and without the reference, at both decode widths.
+/// Full tier: every distinct unreferenced prefill reply format across both decode widths
+/// (referenced `I8`/`I6` at 64/128 are covered by `ergo_exl3_referenced_replies_match_the_workers_workspace_receipt_on_cpu`;
+/// the exhaustive 2 x 7 Cartesian matrix lives in `dry_run_dev_tests.rs`).
 #[test]
 fn ergo_exl3_every_reply_mode_matches_the_workers_workspace_receipt_on_cpu() -> Result<()> {
     use cuteafd_core::SparkReplyFormat::{Bf16, Fp8, I6, I8, Nvfp4};
-    let mut cases = Vec::new();
-    for rows in [64, 128] {
-        cases.extend([Bf16, Fp8, Nvfp4, I8, I6].map(|format| card(61, rows, format, false)));
-        cases.extend([I8, I6].map(|format| card(61, rows, format, true)));
-    }
-    dry_run_cases(&cases)
+    dry_run_cases(&[
+        card(61, 64, Bf16, false),
+        card(61, 64, Fp8, false),
+        card(61, 64, Nvfp4, false),
+        card(61, 128, I8, false),
+        card(61, 128, I6, false),
+    ])
 }
 
 /// Full tier: the card's own 63 Spark layers with the reference, the launch #573's first

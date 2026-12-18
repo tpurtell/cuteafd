@@ -488,7 +488,22 @@ pub(crate) fn recipe_deviation_note(dataset: &Value) -> Option<&'static str> {
 }
 
 pub fn load_cached(cache: &Path, repo: &str, commit: &str, config: &str) -> Result<Option<(Reference, String, Value)>> {
+    load_cached_checked(cache, repo, commit, config, None)
+}
+
+/// Like [`load_cached`], but fails fast on a manifest `reference_sha256` mismatch before
+/// reading and decoding every window's dense logit tensor file.
+pub fn load_cached_checked(
+    cache: &Path,
+    repo: &str,
+    commit: &str,
+    config: &str,
+    expected_digest: Option<&str>,
+) -> Result<Option<(Reference, String, Value)>> {
     let Some((base, digest, manifest)) = cached_manifest(cache, repo, commit, config)? else { return Ok(None); };
+    if let Some(expected) = expected_digest {
+        ensure!(digest == expected, "reference sha256 ({digest}) differs from full runs ({expected})");
+    }
     let reference = load(&base, &manifest)?;
     let qualification: Value = serde_json::from_slice(&checked(&base, "qualification.json",
         manifest["qualification_sha256"].as_str().context("qualification hash")?)?)?;
@@ -773,7 +788,7 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
     let files = manifest["files"].as_array().context("tensor files")?;
     let windows = panel["windows"].as_array().context("panel windows")?;
     ensure!(files.len() == windows.len(), "dataset window coverage differs");
-    for raw in windows {
+    let load_window = |raw: &Value| -> Result<Window> {
         let entry = window_entry(files, raw)?;
         let mut window = parse_panel_window(raw, &qualification, manifest)?;
         let bytes = checked(root, entry["path"].as_str().context("tensor path")?, entry["sha256"].as_str().context("tensor hash")?)?;
@@ -810,7 +825,29 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
             }
             window.positions.push(CompactPosition {pos,next:next[i],next_lp:next_lps[i],top,tail_lp:mass[1024]});
         }
-        reference.windows.push(window);
+        Ok(window)
+    };
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(1)
+        .min(windows.len());
+    if workers <= 1 {
+        for raw in windows {
+            reference.windows.push(load_window(raw)?);
+        }
+    } else {
+        let chunk_size = windows.len().div_ceil(workers);
+        let chunks: Vec<Result<Vec<Window>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = windows
+                .chunks(chunk_size)
+                .map(|chunk| scope.spawn(|| chunk.iter().map(&load_window).collect::<Result<Vec<_>>>()))
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("fidelity window loader thread panicked")).collect()
+        });
+        reference.windows.reserve(windows.len());
+        for chunk in chunks {
+            reference.windows.extend(chunk?);
+        }
     }
     reference.validate()?;
     if manifest["family"] == "qwen4_moe" {

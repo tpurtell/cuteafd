@@ -826,7 +826,13 @@ fn load_and_verify_reference(
     let revision = dataset["revision"].as_str().context("dataset missing revision")?;
     let config = dataset["config"].as_str().context("dataset missing config")?;
     let cache = dataset_cache_path(args.dataset_cache.clone());
-    let (reference, digest, manifest_dataset) = match crate::fidelity_dataset::load_cached(&cache, repo, revision, config)? {
+    let (reference, digest, manifest_dataset) = match crate::fidelity_dataset::load_cached_checked(
+        &cache,
+        repo,
+        revision,
+        config,
+        Some(&full_decode.reference_sha256),
+    )? {
         Some(loaded) => loaded,
         None => bail!(
             "authentic sealed offline manifest for {repo}@{revision}/{config} not found in {} \

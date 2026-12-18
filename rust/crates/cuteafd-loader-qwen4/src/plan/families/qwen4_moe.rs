@@ -21,7 +21,11 @@ mod tests;
 #[cfg(test)]
 mod mc_tests;
 #[cfg(test)]
+mod mc_dev_tests;
+#[cfg(test)]
 mod spark_tests;
+#[cfg(test)]
+mod spark_dev_tests;
 
 pub struct Qwen4Moe;
 pub static QWEN4_MOE: Qwen4Moe = Qwen4Moe;

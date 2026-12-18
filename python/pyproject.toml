@@ -35,3 +35,6 @@ exl3 = [
 [tool.pytest.ini_options]
 testpaths = ["reference/tests", "tests"]
 pythonpath = [".", "reference"]
+markers = [
+  "dev: opt-in dev/diagnostic tier tests (excluded from standard/full gates; run via scripts/dev/cpu-gate --dev <target>)",
+]

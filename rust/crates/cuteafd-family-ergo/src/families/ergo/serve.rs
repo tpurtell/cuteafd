@@ -2096,6 +2096,10 @@ mod tests {
 #[path = "dry_run_tests.rs"]
 mod dry_run_tests;
 
+#[cfg(test)]
+#[path = "dry_run_dev_tests.rs"]
+mod dry_run_dev_tests;
+
 /// Uploads the host-built F32 RoPE planes (`cuteafd_loader_ergo::families::ergo::rope`)
 /// as the rank's resident cos and sin owners, admitted as `ergo.rope.{gpu}`.
 fn upload_rope<'a>(device: Device<'a>, cos: &[u8], sin: &[u8]) -> Result<Table<'a>> {
