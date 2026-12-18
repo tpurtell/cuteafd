@@ -73,15 +73,17 @@ def test_units_kinds_roles_and_modules_follow_params(adapter):
     assert adapter.tokens("layer-02") == sum(tiny.PROMPTS) and adapter.tokens("layer-05") == sum(tiny.PROMPTS) - 4
 
 
-def test_wide_rotation_keeps_128_on_every_split_input(adapter):
-    wide = rotation.for_recipe("wide", nemochonk.Adapter)
+def test_wide_rotation_keeps_128_on_every_split_input_and_widens_the_dsa_output(adapter):
+    wide = rotation.for_recipe("wide", adapter)
     widths = {m.name: wide.module(m) for unit in UNITS for m in adapter.modules(unit)}
-    for name in ("layers.0.attention.wo", "layers.3.attention.wo", "layers.1.ffn.ffn.w2", "layers.3.shared_experts.w2",
+    for name in ("layers.0.attention.wo", "layers.5.attention.wo", "layers.1.ffn.ffn.w2", "layers.3.shared_experts.w2",
                  "layers.3.experts.5.w2", "mtp_layers.0.shared_experts.w2", "mtp_layers.0.experts.5.w2"):
         assert widths[name] == (128, 128), name
-    # Whole on one GPU: the MTP block's head output (256 here) widens; the hidden width is 128 in this snapshot.
-    assert widths["mtp_layers.0.attention.wo"] == (256, 128) and widths["layers.3.attention.wq"] == (128, 128)
-    assert widths["layers.3.experts.5.w1"] == (128, 128)
+    # Whole on one GPU: the DSA and MTP head outputs (256 here) widen; the hidden width is 128 in this snapshot.
+    assert widths["layers.3.attention.wo"] == widths["mtp_layers.0.attention.wo"] == (256, 128)
+    assert widths["layers.3.attention.wq"] == (128, 128)
+    # Without the checkpoint the class keeps every ``wo`` at 128.
+    assert rotation.for_recipe("wide", nemochonk.Adapter)("layers.3.attention.wo", 256, 128) == (128, 128)
 
 
 def test_read_plan_reads_every_tensor_once_and_the_embedding_again_for_the_mtp_input(adapter):
@@ -253,8 +255,8 @@ def test_the_package_has_three_views_and_keeps_the_drafter_mxfp4_in_original(ref
         config = json.loads((output / name).read_text())
         declaration = config.pop("quantization_config")
         assert declaration["quant_method"] == "exl3"
-        packed = view == "original"
-        assert config.pop("converted") == dict(PackMxfp4RoutedExperts=packed)
+        # One global switch: false in every view, original too; tensor_storage names the EXL3 modules (agy, 31288).
+        assert config.pop("converted") == dict(PackMxfp4RoutedExperts=False)
         assert config == {key: value for key, value in params.items() if key != "converted"}, view
     assert (output / "params.json").read_bytes() == (snapshot / "params.json").read_bytes()
     original = json.loads((output / "model.safetensors.index.json").read_text())["weight_map"]
@@ -262,6 +264,8 @@ def test_the_package_has_three_views_and_keeps_the_drafter_mxfp4_in_original(ref
     assert "mtp_layers.0.experts.3.w1.weight" in original and "mtp_layers.0.experts.3.w1.weight_scale" in original
     assert "mtp_layers.0.experts.3.w1.trellis" in compact and "mtp_layers.0.experts.3.w1.weight" not in compact
     assert "layers.3.experts.3.w2.trellis" in original and "layers.3.experts.3.w2.weight" not in original
+    storage = json.loads((output / "quantize_config.json").read_text())["tensor_storage"]
+    assert "layers.3.experts.3.w2" in storage and not any(name.startswith("mtp_layers.0.experts.") for name in storage)
     tiny.prepare(root, monkeypatch.setattr)
     monkeypatch.setattr(encode.fork, "codebook", Decode)
     report = cli.verify(recipe, root, device="cpu")

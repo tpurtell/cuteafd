@@ -58,13 +58,15 @@ class Rotation:
 NARROW = Rotation()
 
 
-def for_recipe(mode, adapter_class):
-    """The pass's policy: ``"wide"`` only through an adapter that declares which inputs a layout splits."""
+def for_recipe(mode, adapter):
+    """The pass's policy: ``"wide"`` only through an adapter that declares which inputs a layout splits. ``adapter`` is
+    the pass's adapter, or its class: an adapter whose split inputs follow its checkpoint's layer schedule (one kind of
+    block splits an input another keeps whole, under the same name) sets them on the instance."""
     if mode == "128":
         return NARROW
-    split = getattr(adapter_class, "split_inputs", None)
+    split = getattr(adapter, "split_inputs", None)
     if split is None:
-        raise ValueError(f"adapter {adapter_class.name} does not declare which matrix inputs an engine layout splits "
+        raise ValueError(f"adapter {adapter.name} does not declare which matrix inputs an engine layout splits "
                          f"across GPUs (Adapter.split_inputs), so it cannot take rotation = \"wide\"")
     return Rotation(mode, tuple(split))
 

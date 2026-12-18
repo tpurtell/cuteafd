@@ -197,7 +197,7 @@ def packages(recipe, source, root):
     codebook that always refits."""
     from . import adapters, encode, fork
     mc = bool(recipe.core_widths)
-    policy = rotating.for_recipe(recipe.rotation, adapters.load(recipe.adapter))
+    policy = rotating.for_recipe(recipe.rotation, adapters.load(recipe.adapter)(source, [], **_options(recipe)))
     rows = []
     for codebook, bits in recipe.variants():
         if policy != rotating.NARROW and not fork.codebook(codebook).states_rotation:
@@ -330,7 +330,7 @@ def _plan(recipe, adapter, codebook, widths=None):
     """The file plan at the recipe's rotation; a plain package exactly when the recipe asks for one. ``widths``: the
     package's, when it is a mix."""
     from . import writer
-    rotation = rotating.for_recipe(recipe.rotation, type(adapter)) if codebook.states_rotation else rotating.NARROW
+    rotation = rotating.for_recipe(recipe.rotation, adapter) if codebook.states_rotation else rotating.NARROW
     mix = None if widths is None else allocate.Split(
         widths, recipe.expert_target, allocate.matrices(adapter), codebook)
     plan = writer.Plan(adapter, codebook, rotation=rotation, mix=mix)
