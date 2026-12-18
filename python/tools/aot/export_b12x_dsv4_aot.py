@@ -3086,9 +3086,13 @@ def qwen4_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
         ]
     # Projection-weight and KV formats are independent. The post writer and
     # pooled index update accept dynamic live rows, so export once per format.
+    # The raw index keys live in per-sequence tails, which index_commit advances
+    # after a speculative step.
+    from b12x.integration.cuteafd import qwen4_index_tail as index_tail
     for fmt, tag in (("bf16", ""), ("fp8", "_kv_fp8")):
-        out.append((f"attn_post{tag}", "attn_post", {"max_rows": prefill_rows, "kv_format": fmt},
-                    lambda c=fmt, r=prefill_rows: attn.compile_qwen4_attn_post_aot(g, max_rows=r, kv_format=c)))
+        out.append((f"attn_post_c{tag}", "attn_post_c", {"max_rows": prefill_rows, "kv_format": fmt},
+                    lambda c=fmt, r=prefill_rows: index_tail.compile_qwen4_attn_post_c_aot(g, max_rows=r, kv_format=c)))
+    out.append(("index_commit", "index_commit", {}, lambda: index_tail.compile_qwen4_index_commit_aot(g)))
     for mode, cap in (("decode", decode_rows), ("prefill", prefill_rows)):
         out += [
             (f"sparse_gqa_kv_fp8_m{cap}", "sparse_gqa", {"max_rows": cap, "kv_format": "fp8", "route": mode},
@@ -3102,6 +3106,8 @@ def qwen4_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
              lambda r=wide: qwen4.compile_qwen4_ple_commit_aot(g, replay_rows=r)),
             (f"gdn_commit_m{wide}", "gdn_commit", {"replay_rows": wide},
              lambda r=wide: qwen4_gdn.compile_qwen4_gdn_commit_aot(g, replay_rows=r)),
+            (f"index_commit_m{wide}", "index_commit", {"replay_rows": wide},
+             lambda r=wide: index_tail.compile_qwen4_index_commit_aot(g, replay_rows=r)),
             (f"gdn_m{wide}", "gdn", {"max_rows": wide, "decode": True},
              lambda r=wide: qwen4_gdn.compile_qwen4_gdn_aot(g, max_rows=r, decode=True)),
             (f"attn_projection_m{wide}", "attn_projection", {"max_rows": wide},
@@ -3366,15 +3372,15 @@ def qwen4moe_work(geometries, capability):
         has_rht128 = hasattr(qwen4moe_core, "RHT_BMS_KV_SUFFIXES")
         if has_rht128 or hasattr(qwen4moe_core, "BMS_KV_SUFFIXES") or hasattr(qwen4moe_core, "gqa_bms_seal"):
             if has_rht128:
-                inventory = qwen4moe_core.program_inventory(include_bms=True, include_rht128=True, **compact)
+                inventory = qwen4moe_core.program_inventory(include_bms=True, include_rht128=True, index_tail=True, **compact)
             else:
-                inventory = qwen4moe_core.program_inventory(include_bms=True, **compact)
+                inventory = qwen4moe_core.program_inventory(include_bms=True, index_tail=True, **compact)
             bms_suffixes = getattr(qwen4moe_core, "BMS_KV_SUFFIXES", {})
             expected_bms = [
                 f"qwen4moe_{stem}"
                 for tag in bms_suffixes.values()
                 for stem in (
-                    f"attn_post{tag}",
+                    f"attn_post_c{tag}",
                     f"sparse_gqa{tag}_m64",
                     f"sparse_gqa{tag}_m4096",
                     f"bms_seal{tag}",
@@ -3393,7 +3399,7 @@ def qwen4moe_work(geometries, capability):
                     raise ValueError("qwen4moe RHT_128 pin missing 'i4mr' in RHT_BMS_KV_SUFFIXES")
                 i4mr_tag = rht_suffixes["i4mr"]
                 expected_rht = [
-                    f"qwen4moe_attn_post{i4mr_tag}",
+                    f"qwen4moe_attn_post_c{i4mr_tag}",
                     f"qwen4moe_sparse_gqa{i4mr_tag}_m64",
                     f"qwen4moe_sparse_gqa{i4mr_tag}_m4096",
                 ]
@@ -3412,7 +3418,7 @@ def qwen4moe_work(geometries, capability):
                     if not any(tag in name for tag in excluded_rht_tags)
                 }
         else:
-            inventory = qwen4moe_core.program_inventory(**compact)
+            inventory = qwen4moe_core.program_inventory(index_tail=True, **compact)
         if compact:
             missing_compact = [name for name in QWEN4MOE_COMPACT_CORE_NAMES if name not in inventory]
             if missing_compact:

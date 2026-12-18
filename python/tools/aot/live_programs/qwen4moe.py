@@ -32,14 +32,14 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
     # MC compact-core seams (K8/K6 trellis views) ride pins whose inventory accepts them.
     compact = accepts_compact(program_inventory)
     fixed |= COMPACT_ROW_STAGES if compact else set()
-    inventory = program_inventory(include_compact=True) if compact else program_inventory()
+    inventory = program_inventory(index_tail=True, **({"include_compact": True} if compact else {}))
     for name, (capacity, _) in inventory.items():
         op = name.removeprefix("qwen4moe_")
         # Opt-in BMS pages stay exact-row (no *_live twins) so DECODE_GRAPH_BUCKETS=auto stays exact-row.
         if op.startswith("bms_seal") or "_kv_i4m" in op or "_kv_i8_i4m" in op:
             continue
         stem, _, cap = op.rpartition("_m")
-        if op not in fixed and not op.startswith("attn_post") and not (
+        if op not in fixed and not op.startswith("attn_post_c") and not (
             cap in {"64", "128"}
             and (stem in {"gdn", "attn_projection", "attn_o", "index_topk", "gdn_projected"}
                  or stem.startswith("sparse_gqa"))

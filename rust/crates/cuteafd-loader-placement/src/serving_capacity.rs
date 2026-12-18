@@ -114,9 +114,12 @@ pub enum GlmfIndexCache {
     Compact,
 }
 
-/// One sequence's compact index tail in one MLA layer: an i32 count, 12 reserved bytes and
-/// three BF16 key | gate rows of 512 B.
-pub const GLMF_INDEX_TAIL_BYTES: u64 = 16 + 3 * 512;
+/// One sequence's compact index tail in one layer: an i32 row count, 12 zero bytes and the at most
+/// three index rows of `row_bytes` of its open four-token block.
+pub const fn index_tail_bytes(row_bytes: u64) -> u64 { 16 + 3 * row_bytes }
+
+/// GLM Flash's tail: BF16 key | gate rows of 512 B.
+pub const GLMF_INDEX_TAIL_BYTES: u64 = index_tail_bytes(512);
 
 /// Units GLM 5.3 Flash keeps out of every allocation when its prefix marks live in pool units
 /// (`--prefix-marks pool`), beside the pool the admission sizes: unit 0, whose first MLA

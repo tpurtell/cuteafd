@@ -230,11 +230,16 @@ pub fn warm_target_from_checkpoint(
         Ok(WarmTargetIdentity {
             checkpoint: hash.finalize().into(),
             core_view: view.mode(),
-            records: PrefixIdentity::new("qwen4_moe_index_bf16_gdn_ple_v1",
-                KvRecords::gqa_serving_rows(kv, cfg.kv_heads, cfg.head_dim))
-                .with_split(cuteafd_core::KvSplit::layers(1)),
+            records: warm_target_records(kv, cfg.kv_heads, cfg.head_dim),
         })
     }
+
+/// The target records a warm DFlash2 mark carries: Qwen4 MoE's whole-layer prefix identity
+/// without MTP, which the runtime checks against its own before it allocates the marks.
+pub fn warm_target_records(kv: cuteafd_core::GqaRowServingLayout, kv_heads: usize, head_dim: usize) -> PrefixIdentity {
+    PrefixIdentity::new(super::config::Qwen4Architecture::Moe.prefix_schema(), KvRecords::gqa_serving_rows(kv, kv_heads, head_dim))
+        .with_split(cuteafd_core::KvSplit::layers(1))
+}
 
 /// The publication a target snapshot path names inside the trusted cache:
 /// `<hf_home>/hub/models--<org>--<name>/snapshots/<commit>`. Returns the repo
@@ -317,7 +322,7 @@ mod tests {
     fn warm_dflash2_combined_owner_and_host_rounding_use_real_geometry() -> Result<()> {
         let parsed = drafter();
         let target = target_geometry();
-        assert_eq!(target.mark_bytes, 64_536_576);
+        assert_eq!(target.mark_bytes, 64_544_416);
         for (kv, ring_bytes, budget_slots) in [
             (GqaPlaneKvLayout::Fp8, 5_570_560, 30),
             (GqaPlaneKvLayout::I8, 5_570_560, 30),

@@ -10,9 +10,11 @@
 //! Attention: Gated DeltaNet layers keep per-sequence FP32 recurrent state
 //! and short-conv state (the last three q/k/v inputs) in slot pools, one slot
 //! per sequence shared by every GDN layer (and the PLE conv state); full
-//! attention layers keep BF16 K/V records in 64-row pages, per-token raw
-//! index keys beside them, and one pooled index key per completed 4-token
-//! block in pool pages (64 blocks per page). Up to 2051 visible tokens every
+//! attention layers keep BF16 K/V records in 64-row pages and one pooled index
+//! key per completed 4-token block in pool pages (64 blocks per page). The raw
+//! index keys of a sequence's open block live in its slot's index tail; a
+//! speculative step records its rows' keys instead, and the commit rebuilds
+//! the tails from the accepted ones. Up to 2051 visible tokens every
 //! token is attended; past that the top 512 blocks (qwen4_index_topk) expand
 //! to tokens plus the open tail block.
 //!
@@ -25,6 +27,7 @@ use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
 use super::weights::{Qwen4Head, Qwen4Layer, Qwen4Weights};
 use crate::shared::experts::fp8::Fp8Experts;
 use crate::shared::experts::rtx::owner_tp2::OwnerTp2;
+use crate::shared::index_tail::{IndexTailLayout, IndexTails};
 use crate::shared::launch_grid::Fp8QuantizeGrid;
 use cuteafd_ffi::expert_usage::UsagePhase;
 use crate::shared::memory::{HostAllocation, Tag};
@@ -57,15 +60,28 @@ pub const PAGE_ROWS: usize = 64;
 /// (1040, 2048, 1072, 816 or 560 bytes) total a multiple of 256 bytes.
 const INDEX_DIM_BYTES: usize = INDEX_DIM * 2;
 
-/// One pooled record set's physical request: the KV records, then the token
-/// index keys and the pool index keys at aligned offsets. One arena per record
-/// set, so admission prices a single cudaMalloc rounding for the set instead of
-/// one per part (`qwen4.rs` `pooled_backing`).
-fn record_arena_bytes(pages: usize, pool_pages: usize, kv_page_bytes: usize) -> Result<(usize, usize, usize)> {
-    let records = pages.checked_mul(kv_page_bytes).ok_or_else(|| anyhow::anyhow!("Qwen record arena overflow"))?;
-    let bytes = |dim: usize, stride: usize| dim.checked_mul(PAGE_ROWS).and_then(|rows| rows.checked_mul(stride))
-        .ok_or_else(|| anyhow::anyhow!("Qwen record arena overflow"));
-    Ok((records, bytes(pages, INDEX_DIM_BYTES)?, bytes(pool_pages, INDEX_DIM_BYTES)?))
+/// One pooled record set's physical request: the KV records, then the pooled
+/// block keys at an aligned offset. One arena per record set, so admission
+/// prices a single cudaMalloc rounding for the set instead of one per part
+/// (`qwen4.rs` `pooled_backing`).
+fn record_arena_bytes(pages: usize, pool_pages: usize, kv_page_bytes: usize) -> Result<(usize, usize)> {
+    pages.checked_mul(kv_page_bytes)
+        .zip(pool_pages.checked_mul(PAGE_ROWS * INDEX_DIM_BYTES))
+        .ok_or_else(|| anyhow::anyhow!("Qwen record arena overflow"))
+}
+
+/// The program that rebuilds an owner's index tails after a speculative step of up to `decode_rows` rows.
+fn index_commit(decode_rows: usize) -> FixedProgram {
+    if decode_rows <= DECODE_ROWS { FixedProgram::IndexCommit } else { FixedProgram::IndexCommit128 }
+}
+
+/// The MTP layer's tails: its canonical ones, and the copy its chained drafts advance.
+const MTP_TAIL: usize = 0;
+const MTP_DRAFT_TAIL: usize = 1;
+
+/// `layers` owner-local full-attention layers' tails of raw BF16 index keys.
+fn index_tail_layout(layers: usize, slots: usize) -> IndexTailLayout {
+    IndexTailLayout { layers, slots, row_bytes: INDEX_DIM_BYTES }
 }
 
 /// Rows of the decode-shaped programs (`_m64`).
@@ -235,9 +251,9 @@ struct StepTables {
     positions: Vec<i64>,
     rope_positions: Vec<[i32; 3]>,
     block_rope_positions: Vec<[i32; 3]>,
-    /// K/V record slot per row (also the row's raw index-key slot).
+    /// K/V record slot per row.
     kv_slots: Vec<i64>,
-    /// GDN / PLE state slot per row.
+    /// GDN / PLE state and index tail slot per row.
     slots: Vec<i32>,
     /// First step row of each row's sequence.
     seq_first: Vec<i32>,
@@ -1702,16 +1718,21 @@ pub struct Qwen4Engine<'a> {
     /// One global layer map; recurrent pools are compact only within an owner.
     state_map: LayerStateMap,
     gdn_banks: Vec<DeviceOwner<'a, GdnBank<'a>>>,
-    /// Per full layer: raw per-token index keys (BF16 [record slots, 128]) and pooled block keys.
-    index: Vec<Option<(Dev<'a>, Dev<'a>)>>,
+    /// Per full layer: pooled block keys, and its ordinal among its owner's full layers.
+    index: Vec<Option<(Dev<'a>, usize)>>,
+    /// Per owner: the raw index keys (BF16, 128 wide) of each sequence's open block in every full
+    /// layer, and the speculative steps' records.
+    index_tails: Vec<Option<IndexTails<'a>>>,
     /// PLE conv state pool (BF16 [slots, 9, 4H]) and its speculative replay record ([64, 4H]).
     ple_state: Option<Dev<'a>>,
     ple_replay: Option<Dev<'a>>,
     /// Mapped PLE table: the current step's rows, gathering until the PLE layer.
     ple_pending: RefCell<Option<crate::shared::mapped_table::PendingRows>>,
-    /// The MTP layer's K/V records and index caches, and the stash of target
-    /// pre-mixer stream rows awaiting the MTP (BF16 [slots, 64, 4, H]).
-    mtp_kv: Option<(Dev<'a>, Dev<'a>, Dev<'a>)>,
+    /// The MTP layer's K/V records, pooled block keys and index tails (`MTP_TAIL`, `MTP_DRAFT_TAIL`),
+    /// and the stash of target pre-mixer stream rows awaiting the MTP (BF16 [slots, 64, 4, H]).
+    mtp_kv: Option<(Dev<'a>, Dev<'a>, IndexTails<'a>)>,
+    /// Whether the last MTP step was a chained draft, so `MTP_DRAFT_TAIL` continues the chain.
+    mtp_chained: Cell<bool>,
     mtp_pending: Option<Dev<'a>>,
     /// Where the last step left its final streams (decode, stream buffer).
     last_streams: std::cell::Cell<(bool, usize)>,
@@ -1860,7 +1881,7 @@ fn required_live_programs(arch: Qwen4Architecture, layout: cuteafd_core::GqaRowS
             Qwen4Attention::Gdn => add(&layer_program_name(arch, layer.w8, "gdn", cap)),
             Qwen4Attention::Full => {
                 add(&layer_program_name(arch, layer.w8, "attn_projection", cap));
-                add(&kv_program_name(arch, layout, "attn_post"));
+                add(&kv_program_name(arch, layout, "attn_post_c"));
                 add(&format!("{}index_topk_{cap}", prefix(arch)));
                 add(FixedProgram::IndexExpand.name(arch));
                 add(&format!("{}_{cap}", kv_program_name(arch, layout, "sparse_gqa")));
@@ -2018,6 +2039,7 @@ impl<'a> Qwen4Engine<'a> {
         let decode_cap = decode_cap_for(decode_rows);
         let gdn_commit = if decode_rows <= DECODE_ROWS { FixedProgram::GdnCommit } else { FixedProgram::GdnCommit128 };
         let gdn_commit_program = gdn_commit.name(cfg.architecture);
+        let index_commit_program = index_commit(decode_rows).name(cfg.architecture);
         ensure!(!ranks.is_empty() && ranks.len() <= 2, "Qwen supports one or two attention owners");
         ensure!(ranks.iter().all(|(device, _, _)| std::ptr::eq(device.library, library)),
             "Qwen attention owners use different native libraries");
@@ -2051,7 +2073,8 @@ impl<'a> Qwen4Engine<'a> {
                     owner_programs.spec(&format!("{namespace}sparse_gqa{kv_suffix}_{cap}"))?;
                     let stem = if Self::w8(layer) { "attn_projection_w8" } else { "attn_projection" };
                     owner_programs.spec(&format!("{namespace}{stem}_{cap}"))?;
-                    owner_programs.spec(&format!("{namespace}attn_post{kv_suffix}"))?;
+                    owner_programs.spec(&format!("{namespace}attn_post_c{kv_suffix}"))?;
+                    owner_programs.spec(index_commit_program)?;
                 }
             }
         }
@@ -2064,17 +2087,18 @@ impl<'a> Qwen4Engine<'a> {
         let pages = pages.max(1).next_multiple_of(UNIT_PAGES);
         let pool_pages = pages / UNIT_PAGES;
         let (mut kv, mut index) = (Vec::new(), Vec::new());
+        let mut full_layers = vec![0usize; ranks.len()];
         for (global, layer) in weights.layers.iter().enumerate() {
             let device = ranks[owners[global]].0;
             ensure!(layer.device()? == device.id, "Qwen layer {global} weights are not on their attention owner");
             let _layer_scope = device.enter()?;
             match layer.attention {
                 Qwen4Attention::Full => {
-                    let (records, keys, pooled) = record_arena_bytes(pages, pool_pages, kv_page_bytes)?;
-                    let arena = zeroed(records + keys + pooled, Tag::kv("qwen4/kv-arena"))?;
+                    let (records, pooled) = record_arena_bytes(pages, pool_pages, kv_page_bytes)?;
+                    let arena = zeroed(records + pooled, Tag::kv("qwen4/kv-arena"))?;
                     kv.push(Some(Rc::new(Allocation::view(&arena, 0, records)?)));
-                    index.push(Some((Rc::new(Allocation::view(&arena, records, keys)?),
-                        Rc::new(Allocation::view(&arena, records + keys, pooled)?))));
+                    index.push(Some((Rc::new(Allocation::view(&arena, records, pooled)?), full_layers[owners[global]])));
+                    full_layers[owners[global]] += 1;
                 }
                 Qwen4Attention::Gdn => {
                     kv.push(None);
@@ -2085,6 +2109,9 @@ impl<'a> Qwen4Engine<'a> {
         let gdn_banks = ranks.iter().enumerate().map(|(owner, (device, programs, stream))|
             device.own(|| GdnBank::new_with_replay_rows(library, programs, stream.raw, cfg.gdn_geometry(), state_map.gdn_layers[owner], slots, gdn_commit_program, decode_rows)))
             .collect::<Result<Vec<_>>>()?;
+        let index_tails = ranks.iter().zip(&full_layers).map(|((device, _, _), &layers)| device.run(||
+            IndexTails::new(library, index_tail_layout(layers, slots), decode_rows,
+                Tag::kv("qwen4/index-tails"), Tag::kv("qwen4/index-replay")))).collect::<Result<Vec<_>>>()?;
         ensure!(weights.head.allocations().iter().all(|a| a.device.id == home.id)
             && weights.mixer.iter().all(|a| a.device.id == home.id), "Qwen head must stay on owner zero");
         if let Some(mtp) = &weights.mtp {
@@ -2107,11 +2134,14 @@ impl<'a> Qwen4Engine<'a> {
         // The MTP layer's own attention cache and its per-slot stash of target
         // rows (snapshotted with the rest of a slot's state) are drafter state.
         let (mtp_kv, mtp_pending, mtp_drafts) = if weights.mtp.is_some() {
-            let (records, keys, pooled) = record_arena_bytes(pages, pool_pages, kv_page_bytes)?;
-            let arena = zeroed(records + keys + pooled, Tag::drafter_kv("qwen4/mtp-kv-arena"))?;
+            let (records, pooled) = record_arena_bytes(pages, pool_pages, kv_page_bytes)?;
+            let arena = zeroed(records + pooled, Tag::drafter_kv("qwen4/mtp-kv-arena"))?;
+            // MTP steps are never speculative in the replay sense: chained drafts advance their own copy.
+            let tail = Tag::drafter_kv("qwen4/mtp-index-tails");
+            let tails = IndexTails::new(library, index_tail_layout(MTP_DRAFT_TAIL + 1, slots), 0, tail, tail)?
+                .context("MTP index tails")?;
             (Some((Rc::new(Allocation::view(&arena, 0, records)?),
-                Rc::new(Allocation::view(&arena, records, keys)?),
-                Rc::new(Allocation::view(&arena, records + keys, pooled)?))),
+                Rc::new(Allocation::view(&arena, records, pooled)?), tails)),
              Some(zeroed(slots * MTP_PENDING_ROWS * cfg.hc_width() * 2, Tag::drafter_kv("qwen4/mtp-stash"))?),
              Some(zeroed(MTP_DEFERRED_STEPS * decode_rows * 4, Tag::drafter_workspace("qwen4/mtp-drafts"))?))
         } else {
@@ -2127,8 +2157,8 @@ impl<'a> Qwen4Engine<'a> {
             None
         };
         let graphs = (0..gdn_banks.len()).map(|_| GraphBank::with_family(cfg.family_id())).collect::<Vec<_>>();
-        Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape, host_prefix_config: None, host_memory_admitted: false, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_record_bytes, kv_page_bytes, bms, kv, state_map, gdn_banks, index, ple_state, ple_replay, ple_pending: RefCell::new(None),
-            mtp_kv, mtp_pending,
+        Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape, host_prefix_config: None, host_memory_admitted: false, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_record_bytes, kv_page_bytes, bms, kv, state_map, gdn_banks, index, index_tails, ple_state, ple_replay, ple_pending: RefCell::new(None),
+            mtp_kv, mtp_chained: Cell::new(false), mtp_pending,
             last_streams: std::cell::Cell::new((false, 0)), last_stream_offset: Cell::new(0), mtp_streams: std::cell::Cell::new((false, 0)),
             pool_pages, workspace: RefCell::new(None), mtp_prefill_workspace: RefCell::new(None),
             decode_workspace: RefCell::new(None), peer_workspace: RefCell::new(None),
@@ -2301,9 +2331,7 @@ impl<'a> Qwen4Engine<'a> {
 
     pub(super) fn census_state_buffers(&self) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
         let mut buffers = self.persistent_state_buffers();
-        for [kv, keys, pools] in self.paged_buffers() {
-            buffers.extend([kv, keys, pools]);
-        }
+        buffers.extend(self.paged_buffers().into_iter().flatten());
         buffers
     }
 
@@ -2765,15 +2793,15 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// Every full-attention layer's paged buffers (the MTP layer's last, when loaded): K/V
-    /// records (2048 B per row) and raw index keys (256 B per row), both in 64-row record pages,
-    /// and pooled block keys (256 B per block, 64 blocks per pool page).
-    pub fn paged_buffers(&self) -> Vec<[cuteafd_ffi::CuteafdDeviceBuffer; 3]> {
+    /// records (2048 B per BF16 row) in 64-row record pages, and pooled block keys (256 B per
+    /// block, 64 blocks per pool page).
+    pub fn paged_buffers(&self) -> Vec<[cuteafd_ffi::CuteafdDeviceBuffer; 2]> {
         let mut out: Vec<_> = self.kv.iter().zip(&self.index).filter_map(|(kv, index)| match (kv, index) {
-            (Some(kv), Some((keys, pools))) => Some([kv.buffer, keys.buffer, pools.buffer]),
+            (Some(kv), Some((pools, _))) => Some([kv.buffer, pools.buffer]),
             _ => None,
         }).collect();
-        if let Some((kv, keys, pools)) = &self.mtp_kv {
-            out.push([kv.buffer, keys.buffer, pools.buffer]);
+        if let Some((kv, pools, _)) = &self.mtp_kv {
+            out.push([kv.buffer, pools.buffer]);
         }
         out
     }
@@ -2781,13 +2809,14 @@ impl<'a> Qwen4Engine<'a> {
     pub fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
         let mut owners = Vec::new();
         for (kv, index) in self.kv.iter().zip(&self.index) {
-            if let (Some(kv), Some((keys, pools))) = (kv, index) {
-                owners.extend([kv.clone(), keys.clone(), pools.clone()]);
+            if let (Some(kv), Some((pools, _))) = (kv, index) {
+                owners.extend([kv.clone(), pools.clone()]);
             }
         }
-        if let Some((kv, keys, pools)) = &self.mtp_kv {
-            owners.extend([kv.clone(), keys.clone(), pools.clone()]);
+        if let Some((kv, pools, tails)) = &self.mtp_kv {
+            owners.extend([kv.clone(), pools.clone(), tails.tails.clone()]);
         }
+        owners.extend(self.index_tails.iter().flatten().map(|tails| tails.tails.clone()));
         for bank in &self.gdn_banks {
             owners.extend([&bank.conv, &bank.state].into_iter().filter_map(|p| p.as_ref().cloned()));
         }
@@ -2961,7 +2990,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// Every per-slot state region of `slot` (GDN conv + recurrent state per
-    /// GDN layer, PLE conv state).
+    /// GDN layer, PLE conv state, index tail per full layer).
     pub fn slot_regions(&self, slot: usize) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
         let mut regions = Vec::new();
         for layer in &self.state_map.layers {
@@ -2974,11 +3003,22 @@ impl<'a> Qwen4Engine<'a> {
             let per = ple.buffer.bytes / self.slots;
             regions.push(Self::region(ple, slot * per, per));
         }
+        regions.extend(self.index_tails.iter().flatten().flat_map(|tails|
+            (0..tails.layout.layers).map(move |layer| tails.slot_region(layer, slot))));
         regions
     }
 
+    /// With MTP, `slot`'s canonical index tail in the MTP layer (`MTP_TAIL`): per-sequence state
+    /// like the target's tails, so marks, slot resets and the packed state all include it.
+    pub fn mtp_tail_region(&self, slot: usize) -> Option<cuteafd_ffi::CuteafdDeviceBuffer> {
+        self.mtp_kv.as_ref().map(|(_, _, tails)| tails.slot_region(MTP_TAIL, slot))
+    }
+
+    /// [`Self::slot_regions`], then with MTP its layer's canonical index tail and, last, the pending
+    /// hidden row.
     pub fn snapshot_regions(&self, slot: usize) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
         let mut regions = self.slot_regions(slot);
+        regions.extend(self.mtp_tail_region(slot));
         if let Some(pending) = &self.mtp_pending {
             let row = self.cfg.hc_width() * 2;
             regions.push(Self::region(pending, slot * MTP_PENDING_ROWS * row, row));
@@ -3005,6 +3045,7 @@ impl<'a> Qwen4Engine<'a> {
         let mut buffers: Vec<_> = self.gdn_banks.iter().flat_map(|bank|
             [&bank.conv, &bank.state].into_iter().filter_map(|pool| pool.as_ref().map(|p| p.buffer))).collect();
         buffers.extend(self.ple_state.as_ref().map(|p| p.buffer));
+        buffers.extend(self.index_tails.iter().flatten().map(|tails| tails.tails.buffer));
         if let Some(bms) = &self.bms {
             buffers.extend(bms.ranks.iter().flatten().map(|rank| rank.staging.buffer));
         }
@@ -3029,7 +3070,11 @@ impl<'a> Qwen4Engine<'a> {
         if let Some(draft) = self.dflash() { draft.invalidate_binding(slot); }
         let slot = usize::try_from(slot)?;
         ensure!(slot < self.slots, "state slot {slot} out of range");
-        for region in self.slot_regions(slot) {
+        // The MTP layer's tails too: its canonical one rides in every mark, and a chain copies it
+        // into the draft one, so neither may carry a previous sequence's rows.
+        let mtp_tails = self.mtp_kv.iter().flat_map(|(_, _, tails)|
+            [MTP_TAIL, MTP_DRAFT_TAIL].map(|ordinal| tails.slot_region(ordinal, slot)));
+        for region in self.slot_regions(slot).into_iter().chain(mtp_tails) {
             Device { library: self.library, id: region.device_id }.run(||
                 self.library.cuda_zero_bytes(region, region.bytes))?;
         }
@@ -3978,7 +4023,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// Applies each sequence's accepted rows of the last speculative step to
-    /// the GDN and PLE state: `(state slot, first step row, accepted rows)`.
+    /// the GDN and PLE state and the index tails: `(state slot, first step row, accepted rows)`.
     pub fn commit(&self, accepted: &[(i32, usize, usize)]) -> Result<()> {
         if let Some(bms) = &self.bms { bms.require_idle()?; }
         let n = accepted.len();
@@ -3995,8 +4040,17 @@ impl<'a> Qwen4Engine<'a> {
         // Each bank uploads its commit table in order on its own stream (GdnBank::commit),
         // behind that owner's verify work and the previous commit's readers.
         let i32s = |v: usize| -> Result<Scalar> { Ok(Scalar::I32(i32::try_from(v)?)) };
-        for bank in &self.gdn_banks {
-            bank.device.run(|| bank.commit(&table, n))?;
+        for (bank, tails) in self.gdn_banks.iter().zip(&self.index_tails) {
+            bank.device.run(|| {
+                bank.commit(&table, n)?;
+                let Some(tails) = tails else { return Ok(()) };
+                let [tail, records] = tails.pools()?;
+                let program = bank.programs.program(index_commit(self.decode_rows).name(self.cfg.architecture),
+                    &["tails", "replay", "tables"])?;
+                // SAFETY: the tails, their records and the uploaded commit table belong to this owner.
+                unsafe { program.launch(&[tail, records, bank.commit_tables.buffer.ptr],
+                    &[i32s(n)?, i32s(tails.layout.layers)?, i32s(tails.layout.slots)?], bank.stream) }
+            })?;
         }
         if let (Some(state), Some(replay)) = (&self.ple_state, &self.ple_replay) {
             let bank = self.gdn_banks.iter().find(|bank| bank.device.id == state.device.id)
@@ -4086,7 +4140,7 @@ impl<'a> Qwen4Engine<'a> {
             drop(self.decode_workspace.try_borrow()?);
         }
         let mtp = self.weights.mtp.as_ref().context("MTP is not loaded (--mtp)")?;
-        let (kv, keys, blocks) = self.mtp_kv.as_ref().context("MTP pools")?;
+        let (kv, blocks, tails) = self.mtp_kv.as_ref().context("MTP pools")?;
         let (h, vocab) = (self.cfg.hidden, self.cfg.vocab_size);
         let t: usize = groups.iter().map(|g| g.rows.len()).sum();
         let capacity = if decode { self.decode_rows } else { self.mtp_prefill_rows() };
@@ -4217,7 +4271,18 @@ impl<'a> Qwen4Engine<'a> {
         // The embedding branch joins every stream (unit injection), then the attention site.
         self.post_pre(w, dst, &mtp.layer, "attn", rows)?;
         let pages = packed.unwrap_or_else(|| w.attention_tables([0; 2], tables.page_width));
-        self.attend(w, None, &mtp.layer, kv.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, cap, &tables, pages, None)?;
+        // Chained drafts run ahead of the canonical rows, so they advance a copy of the tails that
+        // the chain's first step takes.
+        let chained = matches!(source, MtpSource::Chain);
+        if chained && !self.mtp_chained.get() {
+            let pool = tails.tails.buffer;
+            let (from, to) = (tails.layout.layer(pool, MTP_TAIL)?, tails.layout.layer(pool, MTP_DRAFT_TAIL)?);
+            // SAFETY: disjoint layers of the live tail pool, ordered behind the canonical step.
+            unsafe { crate::shared::memory::device::copy_device_ordered(self.library, to, from, from.bytes, self.execution_stream())?; }
+        }
+        self.mtp_chained.set(chained);
+        let tails = tails.operands(if chained { MTP_DRAFT_TAIL } else { MTP_TAIL }, false)?;
+        self.attend(w, None, &mtp.layer, kv.buffer.ptr, tails, blocks.buffer.ptr, rows, cap, &tables, pages, None)?;
         self.post_pre(w, dst ^ 1, &mtp.layer, "mlp", rows)?;
         self.moe(w, self.cfg.layers, &mtp.layer, t, rows, decode)?;
         let mut out = dst;
@@ -5260,22 +5325,29 @@ impl<'a> Qwen4Engine<'a> {
     fn full(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, rows: Scalar, cap: &str,
         tables: &StepTables, visit: Option<&super::bms::PreparedVisit<'_, '_, 'a>>) -> Result<()> {
         let cache = self.kv[index].as_ref().context("full attention layer without a record pool")?;
-        let (keys, blocks) = self.index[index].as_ref().context("full attention layer without an index cache")?;
+        let (blocks, tails) = self.index_pools(index, tables.spec)?;
         let pages = w.attention_tables([0; 2], tables.page_width);
-        self.attend(w, Some(index), layer, cache.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, cap, tables, pages, visit)
+        self.attend(w, Some(index), layer, cache.buffer.ptr, tails, blocks, rows, cap, tables, pages, visit)
     }
 
     fn packed_full(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, rows: Scalar,
         tables: &StepTables, pages: AttentionTables) -> Result<()> {
         let cache = self.kv[index].as_ref().context("full attention layer without a record pool")?;
-        let (keys, blocks) = self.index[index].as_ref().context("full attention layer without an index cache")?;
-        self.attend(w, Some(index), layer, cache.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, "m4096", tables, pages, None)
+        let (blocks, tails) = self.index_pools(index, tables.spec)?;
+        self.attend(w, Some(index), layer, cache.buffer.ptr, tails, blocks, rows, "m4096", tables, pages, None)
     }
 
-    /// Full attention of `layer` over the record pool `cache`, raw index keys
-    /// `keys` and pooled block keys `blocks` (a target layer's or the MTP layer's).
+    /// Target layer `index`'s pooled block keys, and its (index tails, speculative record).
+    fn index_pools(&self, index: usize, spec: bool) -> Result<(*mut c_void, [*mut c_void; 2])> {
+        let (blocks, ordinal) = self.index[index].as_ref().context("full attention layer without an index cache")?;
+        let tails = self.index_tails[self.state_map.layers[index].owner].as_ref().context("full attention layer without index tails")?;
+        Ok((blocks.buffer.ptr, tails.operands(*ordinal, spec)?))
+    }
+
+    /// Full attention of `layer` over the record pool `cache`, the (index tails, speculative record)
+    /// `tails` and pooled block keys `blocks` (a target layer's or the MTP layer's).
     #[allow(clippy::too_many_arguments)]
-    fn attend(&self, w: &Workspace<'_>, global_layer: Option<usize>, layer: &Qwen4Layer<'_>, cache: *mut c_void, keys: *mut c_void,
+    fn attend(&self, w: &Workspace<'_>, global_layer: Option<usize>, layer: &Qwen4Layer<'_>, cache: *mut c_void, tails: [*mut c_void; 2],
         blocks: *mut c_void, rows: Scalar, cap: &str, tables: &StepTables, pages: AttentionTables, visit: Option<&super::bms::PreparedVisit<'_, '_, 'a>>) -> Result<()> {
         if layer.compact() {
             self.compact_attention_input(w, layer, rows)?;
@@ -5289,10 +5361,13 @@ impl<'a> Qwen4Engine<'a> {
         let mut post_pointers = vec![("proj", w.scratch.buffer.ptr), ("q_norm", layer.ptr("q_norm")?), ("k_norm", layer.ptr("k_norm")?),
             ("iq_norm", layer.ptr("iq_norm")?), ("ik_norm", layer.ptr("ik_norm")?),
             ("rope_positions", w.row_table(&w.rope_positions, 12)),
-            ("block_rope_positions", w.row_table(&w.block_rope_positions, 12)), ("kv_slots", w.row_table(&w.kv_slots, 8)),
-            ("pool_slots", w.row_table(&w.pool_slots, 8)), ("kv_cache", cache), ("token_keys", keys),
+            ("block_rope_positions", w.row_table(&w.block_rope_positions, 12)),
+            ("positions", w.row_table(&w.positions, 8)), ("kv_slots", w.row_table(&w.kv_slots, 8)),
+            ("pool_slots", w.row_table(&w.pool_slots, 8)), ("state_slots", w.row_table(&w.slots, 4)),
+            ("seq_first", w.first_table()), ("kv_cache", cache), ("tails", tails[0]), ("replay", tails[1]),
             ("index_cache", blocks), ("query", w.query.buffer.ptr), ("gate", w.gate.buffer.ptr),
             ("index_q", w.index_q.buffer.ptr)];
+        let spec = Scalar::I32(i32::from(tables.spec));
         if let Some(bms) = &self.bms {
             let layer_idx = global_layer.context("Qwen4 BMS does not support MTP attention")?;
             let rank = bms.rank(self.active_owner.get()).context("Qwen4 BMS missing rank storage")?;
@@ -5309,15 +5384,15 @@ impl<'a> Qwen4Engine<'a> {
                 post_pointers.push(("v_signs", ptrs.require_v(layer_idx)? as *mut c_void));
             }
             self.run(
-                &self.kv_program("attn_post"),
+                &self.kv_program("attn_post_c"),
                 &post_pointers,
-                &[rows, Scalar::I64(rank.slot_stride), Scalar::I64(launch_stride)],
+                &[rows, spec, Scalar::I64(rank.slot_stride), Scalar::I64(launch_stride)],
             )?;
             if !tables.decode {
                 bms.attention_seals(layer_idx, self.active_owner.get(), visit, true)?;
             }
         } else {
-            self.run(&self.kv_program("attn_post"), &post_pointers, &[rows])?;
+            self.run(&self.kv_program("attn_post_c"), &post_pointers, &[rows, spec])?;
         }
         if tables.long {
             self.run(&format!("{}index_topk_{cap}", prefix(self.cfg.architecture)), &[("index_q", w.index_q.buffer.ptr),
@@ -7003,6 +7078,105 @@ mod packed_route_fixture {
             .block_on(super::super::run_golden(args.args))
     }
 
+    /// The MTP layer's open-block tail is per-sequence state like the target's tails: the packed
+    /// state reads it, and a slot reset zeroes it (#945 review #3382).
+    #[test]
+    #[ignore = "requires sealed Qwen native artifact, checkpoint, reference and GPU"]
+    fn mtp_index_tail_is_packed_and_reset() -> Result<()> {
+        let snapshot = std::env::var("CUTEAFD_FIXTURE_MODEL")?;
+        let golden = std::env::var("CUTEAFD_FIXTURE_REFERENCE")?;
+        let args = Args::try_parse_from(["fixture", "--snapshot", &snapshot, "--local-experts", "--mtp", "3",
+            "--pool-tokens", "65536", "--slots", "16"])?;
+        let windows = super::super::fidelity_windows(std::path::Path::new(&golden), None, true)?;
+        let opened = super::super::open(&args.engine)?;
+        opened.with_engine(&args.engine, |engine| {
+            // The target prefill does not run the MTP layer; speculate::prefill_chunk does, right after it (as
+            // the server does). With no next token it keeps the last row pending, so the MTP layer covers 2049
+            // rows: one row of the 4-token block stays open in its tail.
+            const N: usize = 2050;
+            let text = &windows.iter().find(|w| w.tokens.len() > N).context("the reference has no window past 2050 rows")?.tokens;
+            let mut allocator = Allocator::new(engine.pages, engine.slots, &engine.cfg);
+            let (mut a, mut b) = (allocator.admit(N + 64)?, allocator.admit(N + 64)?);
+            for p in [&mut a, &mut b] {
+                engine.prefill_device(p, &text[..N], None, None, 1)?;
+                speculate::prefill_chunk(engine, p, 0, &text[..N], None, &mut speculate::MtpSeq::default())?;
+                ensure!(p.mtp_frontier.get() == N - 1, "the MTP layer covers {} of {N} rows", p.mtp_frontier.get());
+            }
+            ensure!(prefix::packed_state(engine, &a)? == prefix::packed_state(engine, &b)?, "the same prompt packs differently");
+            // The MTP layer's canonical tail follows the target's regions in the snapshot.
+            let tail = |p: &Qwen4Placement| engine.snapshot_regions(p.slot as usize)[engine.slot_regions(p.slot as usize).len()];
+            let read = |buffer: cuteafd_ffi::CuteafdDeviceBuffer| -> Result<Vec<u8>> {
+                // SAFETY: the engine retains the region and its owning execution stream.
+                unsafe { engine.library.cuda_stream_synchronize(engine.state_stream(buffer.device_id)?)?; }
+                let mut bytes = vec![0; buffer.bytes];
+                engine.library.copy_d2h_quiescent(&mut bytes, buffer)?;
+                Ok(bytes)
+            };
+            ensure!(read(tail(&a))?.iter().any(|&x| x != 0), "the MTP tail holds no open rows after {N} rows");
+            let zero = |buffer: cuteafd_ffi::CuteafdDeviceBuffer| Device { library: engine.library, id: buffer.device_id }
+                .run(|| engine.library.cuda_zero_bytes(buffer, buffer.bytes));
+            zero(tail(&b))?;
+            ensure!(prefix::packed_state(engine, &a)? != prefix::packed_state(engine, &b)?,
+                "the packed state does not read the MTP layer's tail");
+            engine.reset_slot(a.slot)?;
+            ensure!(read(tail(&a))?.iter().all(|&x| x == 0), "a slot reset leaves the MTP layer's tail");
+            Ok(())
+        })
+    }
+
+    /// Speculative steps against the plain steps of the rows they keep: four sequences, one per remainder
+    /// of the 4-token block, share every step; the kept counts (0..=4) throw drafts away inside a block and
+    /// across its boundary. State slots (index tails included), paged rows and the next logits stay equal.
+    #[test]
+    #[ignore = "requires sealed Qwen native artifact, checkpoint, reference and GPU"]
+    fn speculative_index_tails_match_plain_steps() -> Result<()> {
+        let snapshot = std::env::var("CUTEAFD_FIXTURE_MODEL")?;
+        let golden = std::env::var("CUTEAFD_FIXTURE_REFERENCE")?;
+        let args = Args::try_parse_from(["fixture", "--snapshot", &snapshot, "--local-experts",
+            "--pool-tokens", "65536", "--slots", "16"])?;
+        let windows = super::super::fidelity_windows(std::path::Path::new(&golden), None, true)?;
+        let opened = super::super::open(&args.engine)?;
+        opened.with_engine(&args.engine, |engine| {
+            const ROWS: usize = 4;
+            let keeps = [[4, 1, 2, 3], [0, 4, 3, 1], [2, 0, 4, 2], [3, 2, 1, 0], [1, 3, 0, 4]];
+            let mut allocator = Allocator::new(engine.pages, engine.slots, &engine.cfg);
+            let starts: Vec<usize> = (0..BLOCK).map(|r| 2048 + 40 * r + r).collect();
+            let mut spec = starts.iter().map(|&n| allocator.admit(n + 64)).collect::<Result<Vec<_>>>()?;
+            let mut plain = starts.iter().map(|&n| allocator.admit(n + 64)).collect::<Result<Vec<_>>>()?;
+            let long: Vec<_> = windows.iter().filter(|w| w.tokens.len() > 2048 + 200).collect();
+            ensure!(!long.is_empty(), "the reference has no window past the dense context");
+            let text = |i: usize| &long[i % long.len()].tokens;
+            for set in [&mut spec, &mut plain] {
+                for (i, placement) in set.iter_mut().enumerate() {
+                    engine.prefill_device(placement, &text(i)[..starts[i]], None, None, 1)?;
+                }
+            }
+            for keep in keeps {
+                let at: Vec<usize> = spec.iter().map(|p| p.len).collect();
+                let history: Vec<_> = spec.iter().map(|p| p.history.clone()).collect();
+                let mut batch: Vec<_> = spec.iter_mut().enumerate().map(|(i, p)| (p, &text(i)[at[i]..at[i] + ROWS])).collect();
+                engine.verify_device(&mut batch, true)?.context("speculative logits")?;
+                engine.commit(&spec.iter().zip(keep).enumerate().map(|(i, (p, k))| (p.slot, i * ROWS, k)).collect::<Vec<_>>())?;
+                for (i, history) in history.into_iter().enumerate() {
+                    engine.rewind(&mut spec[i], at[i], history, &text(i)[at[i]..at[i] + keep[i]])?;
+                }
+                let mut batch: Vec<_> = plain.iter_mut().enumerate().filter(|(i, _)| keep[*i] > 0)
+                    .map(|(i, p)| (p, &text(i)[at[i]..at[i] + keep[i]])).collect();
+                engine.verify_device(&mut batch, false)?.context("plain logits")?;
+                for i in 0..BLOCK {
+                    ensure!(prefix::packed_state(engine, &spec[i])? == prefix::packed_state(engine, &plain[i])?,
+                        "sequence {i} kept {} of {ROWS} rows from {}: state differs", keep[i], at[i]);
+                }
+            }
+            for i in 0..BLOCK {
+                let next = [text(i)[spec[i].len]];
+                let mut row = |p: &mut Qwen4Placement| engine.verify(&mut [(p, &next)], None);
+                ensure!(row(&mut spec[i])? == row(&mut plain[i])?, "sequence {i}: the next logits differ");
+            }
+            Ok(())
+        })
+    }
+
     #[test]
     #[ignore = "requires sealed Qwen native artifact, checkpoint, reference and GPU"]
     fn packed_totals_at_most_64_discriminator() -> Result<()> {
@@ -7023,6 +7197,9 @@ mod packed_route_fixture {
             }
             if engine.ple_state.is_some() {
                 names.push(format!("rank0 layer{} PLE.conv", engine.cfg.ple_layers[0]));
+            }
+            for (owner, tails) in engine.index_tails.iter().enumerate() {
+                names.extend((0..tails.as_ref().map_or(0, |t| t.layout.layers)).map(|i| format!("rank{owner} full{i} index tail")));
             }
             let mut every_equal = true;
             let shapes: &[&[usize]] = if std::env::var_os("CUTEAFD_FIXTURE_REVERSE").is_some() {
@@ -7306,7 +7483,7 @@ mod verify_invariance_tests {
             ple,
             gdn: layer_program_name(arch, w8, "gdn", cap),
             attn_projection: layer_program_name(arch, w8, "attn_projection", cap),
-            attn_post: kv_program_name(arch, kv_format, "attn_post"),
+            attn_post: kv_program_name(arch, kv_format, "attn_post_c"),
             index_topk: format!("{}index_topk_{cap}", prefix(arch)),
             sparse_gqa: format!("{}_{cap}", kv_program_name(arch, kv_format, "sparse_gqa")),
             attn_o: layer_program_name(arch, w8, "attn_o", cap),

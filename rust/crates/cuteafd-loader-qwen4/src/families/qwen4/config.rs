@@ -23,6 +23,16 @@ impl Qwen4Architecture {
             Qwen4Architecture::Moe => cuteafd_loader_plan::plan::Family::id(&crate::plan::families::qwen4_moe::QWEN4_MOE),
         }
     }
+
+    /// The prefix snapshot schema: full-attention K|V rows with their pooled block keys, the GDN
+    /// and PLE state and the open block's raw index keys (#945). The runtime and the warm
+    /// DFlash2 target identity both name it from here.
+    pub const fn prefix_schema(self) -> &'static str {
+        match self {
+            Qwen4Architecture::FlashNext => "qwen4_index_compact_bf16_gdn_ple_v1",
+            Qwen4Architecture::Moe => "qwen4_moe_index_compact_bf16_gdn_ple_v1",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

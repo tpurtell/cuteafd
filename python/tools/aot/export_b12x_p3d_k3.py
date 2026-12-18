@@ -84,10 +84,10 @@ def programs(geometries, decode_rows, prefill_rows):
         if family not in geometries:
             continue
         if family == "qwen4":
-            from b12x.integration.cuteafd import qwen4_attention as a
+            from b12x.integration.cuteafd import qwen4_attention as a, qwen4_index_tail as index_tail
             for fmt in INTEGER_FORMATS:
                 tag = fmt.replace(":", "_")
-                add(family, f"attn_post_kv_{tag}", "attn_post", a.compile_qwen4_attn_post_aot,
+                add(family, f"attn_post_c_kv_{tag}", "attn_post_c", index_tail.compile_qwen4_attn_post_c_aot,
                     dict(max_rows=prefill_rows, kv_format=fmt), c.QWEN38_FLASH_NEXT)
                 routes = [("decode", decode_rows), ("prefill", prefill_rows)]
                 if 128 not in (decode_rows, prefill_rows):
@@ -96,7 +96,7 @@ def programs(geometries, decode_rows, prefill_rows):
                     add(family, f"sparse_gqa_kv_{tag}_m{rows}", "sparse_gqa",
                         a.compile_qwen4_sparse_gqa_aot,
                         dict(max_rows=rows, kv_format=fmt, route=route), c.QWEN38_FLASH_NEXT)
-            work += qwen4_bms_programs(c.QWEN38_FLASH_NEXT, a, decode_rows, prefill_rows)
+            work += qwen4_bms_programs(c.QWEN38_FLASH_NEXT, a, index_tail, decode_rows, prefill_rows)
         elif family in ("qwen35", "qwen38"):
             from b12x.integration.cuteafd import qwen_dense as dense
             g = c.QWEN35_9B if family == "qwen35" else c.QWEN38_27B
@@ -310,9 +310,9 @@ def _require_qwen_dense_rht128(dense):
     return post, reader
 
 
-def qwen4_bms_programs(g, attention, decode_rows, prefill_rows):
+def qwen4_bms_programs(g, attention, index_tail, decode_rows, prefill_rows):
     """Opt-in Qwen4 BMS pages (#412, #493): per unrotated BMS format (`i4m`, `i8:i4m`), the
-    Option (a) attn_post writer, decode (`m64` only: BMS caps DECODE_ROWS at 64, no `_m128`) and
+    Option (a) attn_post_c writer, decode (`m64` only: BMS caps DECODE_ROWS at 64, no `_m128`) and
     prefill (`m4096`) sparse GQA readers, and both shared GQA BMS sealers (`bms_seal` at capacity
     64, `bms_seal_from` at capacity `prefill_rows`). On S1 RHT-capable pins, also exports the
     private rotated `i4mr` exact-row writer and `m64`/`m4096` readers (+3 programs, reusing the
@@ -333,8 +333,8 @@ def qwen4_bms_programs(g, attention, decode_rows, prefill_rows):
     for fmt in QWEN_BMS_FORMATS:
         tag = fmt.replace(":", "_")
         post_params = dict(max_rows=prefill_rows, kv_format=fmt)
-        work.append(("qwen4", f"attn_post_kv_{tag}", "attn_post", post_params,
-                     partial(attention.compile_qwen4_attn_post_aot, g, **post_params)))
+        work.append(("qwen4", f"attn_post_c_kv_{tag}", "attn_post_c", post_params,
+                     partial(index_tail.compile_qwen4_attn_post_c_aot, g, **post_params)))
         for route, rows in routes:
             reader_params = dict(max_rows=rows, kv_format=fmt, route=route)
             work.append(("qwen4", f"sparse_gqa_kv_{tag}_m{rows}", "sparse_gqa", reader_params,
@@ -352,8 +352,8 @@ def qwen4_bms_programs(g, attention, decode_rows, prefill_rows):
         for fmt in QWEN_RHT128_BMS_FORMATS:
             tag = fmt.replace(":", "_")
             post_params = dict(max_rows=prefill_rows, kv_format=fmt)
-            work.append(("qwen4", f"attn_post_kv_{tag}", "attn_post", post_params,
-                         partial(rht.compile_qwen4_rht128_post_aot, g, live_rows=False, **post_params)))
+            work.append(("qwen4", f"attn_post_c_kv_{tag}", "attn_post_c", post_params,
+                         partial(index_tail.compile_qwen4_attn_post_c_aot, g, **post_params)))
             for route, rows in routes:
                 reader_params = dict(max_rows=rows, kv_format=fmt, route=route)
                 work.append(("qwen4", f"sparse_gqa_kv_{tag}_m{rows}", "sparse_gqa", reader_params,

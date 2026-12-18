@@ -57,11 +57,11 @@ EXPECTED_CORE_NAMES: tuple[str, ...] = (
     "qwen4moe_attn_o_m128",
     "qwen4moe_attn_o_m4096",
     "qwen4moe_attn_o_m64",
-    "qwen4moe_attn_post",
-    "qwen4moe_attn_post_kv_fp8",
-    "qwen4moe_attn_post_kv_i4",
-    "qwen4moe_attn_post_kv_i8",
-    "qwen4moe_attn_post_kv_i8_i4",
+    "qwen4moe_attn_post_c",
+    "qwen4moe_attn_post_c_kv_fp8",
+    "qwen4moe_attn_post_c_kv_i4",
+    "qwen4moe_attn_post_c_kv_i8",
+    "qwen4moe_attn_post_c_kv_i8_i4",
     "qwen4moe_attn_projection_m128",
     "qwen4moe_attn_projection_m4096",
     "qwen4moe_attn_projection_m64",
@@ -75,6 +75,8 @@ EXPECTED_CORE_NAMES: tuple[str, ...] = (
     "qwen4moe_hc_post_pre",
     "qwen4moe_hc_pre",
     "qwen4moe_head",
+    "qwen4moe_index_commit",
+    "qwen4moe_index_commit_m128",
     "qwen4moe_index_expand",
     "qwen4moe_index_topk_m128",
     "qwen4moe_index_topk_m4096",
@@ -104,8 +106,8 @@ EXPECTED_CORE_NAMES: tuple[str, ...] = (
 )
 EXPECTED_CORE_SET = frozenset(EXPECTED_CORE_NAMES)
 EXPECTED_BMS_CORE_NAMES: tuple[str, ...] = (
-    "qwen4moe_attn_post_kv_i4m",
-    "qwen4moe_attn_post_kv_i8_i4m",
+    "qwen4moe_attn_post_c_kv_i4m",
+    "qwen4moe_attn_post_c_kv_i8_i4m",
     "qwen4moe_bms_seal_from_kv_i4m",
     "qwen4moe_bms_seal_from_kv_i8_i4m",
     "qwen4moe_bms_seal_kv_i4m",
@@ -118,7 +120,7 @@ EXPECTED_BMS_CORE_NAMES: tuple[str, ...] = (
 EXPECTED_BMS_CORE_SET = frozenset(EXPECTED_BMS_CORE_NAMES)
 BMS_CORE_SET = EXPECTED_CORE_SET | EXPECTED_BMS_CORE_SET
 EXPECTED_RHT128_CORE_NAMES: tuple[str, ...] = (
-    "qwen4moe_attn_post_kv_i4mr",
+    "qwen4moe_attn_post_c_kv_i4mr",
     "qwen4moe_sparse_gqa_kv_i4mr_m4096",
     "qwen4moe_sparse_gqa_kv_i4mr_m64",
 )
@@ -128,7 +130,7 @@ LIVE_KV_SUFFIXES = ("", "_kv_fp8", "_kv_i8", "_kv_i8_i4", "_kv_i4")
 LIVE_CORE_BASES = frozenset(
     f"qwen4moe_{op}" for op in (
         "hc_pre", "hc_post_pre", "hc_post", "hc_normed", "ple_fp8", "index_expand",
-        *(f"attn_post{suffix}" for suffix in LIVE_KV_SUFFIXES),
+        *(f"attn_post_c{suffix}" for suffix in LIVE_KV_SUFFIXES),
         *(f"{op}_m{cap}" for cap in (64, 128) for op in ("gdn", "attn_projection", "index_topk", "attn_o")),
         *(f"sparse_gqa{suffix}_m{cap}" for cap in (64, 128) for suffix in LIVE_KV_SUFFIXES),
     )

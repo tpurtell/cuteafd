@@ -123,10 +123,10 @@ print(json.dumps({
     assert len(i4mr) == 12
 
     expected_scratch = {
-        "qwen4_attn_post_kv_i4mr": {},
+        "qwen4_attn_post_c_kv_i4mr": {},
         "qwen4_sparse_gqa_kv_i4mr_m64": {"scratch": 2_048},
         "qwen4_sparse_gqa_kv_i4mr_m4096": {"scratch": 32_768},
-        "qwen4moe_attn_post_kv_i4mr": {},
+        "qwen4moe_attn_post_c_kv_i4mr": {},
         "qwen4moe_sparse_gqa_kv_i4mr_m64": {"scratch": 2_048},
         "qwen4moe_sparse_gqa_kv_i4mr_m4096": {"scratch": 32_768},
         "qwen35_attn_post_kv_i4mr": {},
@@ -150,7 +150,7 @@ print(json.dumps({
         assert "live_rows" not in geom, stem
 
         if "attn_post" in stem:
-            assert rec["scalar_kinds"] == "ill", stem
+            assert rec["scalar_kinds"] == ("iill" if stem.startswith("qwen4") else "ill"), stem
             assert ptr_names[-5:] == ["staging", "staging_slots", "launch_rows", "k_signs", "v_signs"], stem
             assert ptr_by_name["k_signs"] == ["k_signs", "int32", "[8]", "in"], stem
             assert ptr_by_name["v_signs"] == ["v_signs", "int32", "[8]", "in"], stem
@@ -218,10 +218,10 @@ print(json.dumps(results))
 """
     results = _run_isolated(script, str(tmp_path))
     assert set(results) == {
-        "qwen4_attn_post_kv_i4mr",
+        "qwen4_attn_post_c_kv_i4mr",
         "qwen4_sparse_gqa_kv_i4mr_m64",
         "qwen4_sparse_gqa_kv_i4mr_m4096",
-        "qwen4moe_attn_post_kv_i4mr",
+        "qwen4moe_attn_post_c_kv_i4mr",
         "qwen4moe_sparse_gqa_kv_i4mr_m64",
         "qwen4moe_sparse_gqa_kv_i4mr_m4096",
         "qwen35_attn_post_kv_i4mr",

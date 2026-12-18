@@ -78,8 +78,8 @@ def modules(monkeypatch):
     for name in ("FLASH", "PRO", "GLM53", "GLM53_FLASH", "MIMO_V2_FLASH", "MIMO_V26_FLASH", "MIMO_V26_PRO"):
         setattr(c, name, Geometry(name, 128, 8))
     c.qwen4_attention = stub(prefix + ".qwen4_attention",
-                             compile_qwen4_attn_post_aot=qwen_post,
                              compile_qwen4_sparse_gqa_aot=qwen_sparse)
+    c.qwen4_index_tail = stub(prefix + ".qwen4_index_tail", compile_qwen4_attn_post_c_aot=qwen_post)
     c.qwen_dense = stub(prefix + ".qwen_dense", compile_qwen_dense_post_aot=qwen_post,
                         compile_qwen_dense_full_gqa_aot=dense_reader)
     for name in (
@@ -128,7 +128,7 @@ def test_p3d_exact_candidate_matrix(modules):
     expected = {}
     for fmt in ("i8", "i8:i4", "i4"):
         tag = fmt.replace(":", "_")
-        expected[f"qwen4_attn_post_kv_{tag}"] = ("qwen4", 4096, fmt)
+        expected[f"qwen4_attn_post_c_kv_{tag}"] = ("qwen4", 4096, fmt)
         for rows, route in ((64, "decode"), (4096, "prefill"), (128, "decode")):
             expected[f"qwen4_sparse_gqa_kv_{tag}_m{rows}"] = ("qwen4", rows, fmt, route)
         for family in ("qwen35", "qwen38"):
@@ -316,7 +316,7 @@ def test_qwen4_and_dense_qwen_bms_pages_export_only_on_a_pin_with_their_kernels(
         q4_expected = {}
         for fmt in ("i4m", "i8:i4m"):
             tag = fmt.replace(":", "_")
-            q4_expected[f"qwen4_attn_post_kv_{tag}"] = ("attn_post", {"max_rows": 4096, "kv_format": fmt}, ("qwen4", 4096, fmt))
+            q4_expected[f"qwen4_attn_post_c_kv_{tag}"] = ("attn_post_c", {"max_rows": 4096, "kv_format": fmt}, ("qwen4", 4096, fmt))
             q4_expected[f"qwen4_sparse_gqa_kv_{tag}_m64"] = ("sparse_gqa", {"max_rows": 64, "kv_format": fmt, "route": "decode"}, ("qwen4", 64, fmt, "decode"))
             q4_expected[f"qwen4_sparse_gqa_kv_{tag}_m4096"] = ("sparse_gqa", {"max_rows": 4096, "kv_format": fmt, "route": "prefill"}, ("qwen4", 4096, fmt, "prefill"))
             q4_expected[f"qwen4_bms_seal_kv_{tag}"] = ("bms_seal", {"max_rows": 64, "kv_format": fmt, "mode": "staging"},
@@ -372,11 +372,11 @@ def test_qwen4_bms_refuses_non_distinct_or_inverted_prefill_decode_capacities(mo
     # Equal or inverted capacities must fail closed so decode/prefill route symbols never collide or drop.
     for decode_rows, prefill_rows in ((64, 64), (128, 64), (32, 32), (64, 32)):
         with pytest.raises(ValueError, match="prefill_rows"):
-            m.qwen4_bms_programs(c.QWEN38_FLASH_NEXT, c.qwen4_attention, decode_rows, prefill_rows)
+            m.qwen4_bms_programs(c.QWEN38_FLASH_NEXT, c.qwen4_attention, c.qwen4_index_tail, decode_rows, prefill_rows)
 
     # Valid distinct capacities (prefill_rows > min(decode_rows, 64)) emit all 10 unique stems.
     for decode_rows, prefill_rows, expected_decode in ((64, 128, 64), (128, 4096, 64), (32, 64, 32)):
-        q4_bms = m.qwen4_bms_programs(c.QWEN38_FLASH_NEXT, c.qwen4_attention, decode_rows, prefill_rows)
+        q4_bms = m.qwen4_bms_programs(c.QWEN38_FLASH_NEXT, c.qwen4_attention, c.qwen4_index_tail, decode_rows, prefill_rows)
         stems = [exporter.program_stem(*row[:3]) for row in q4_bms]
         assert len(stems) == len(set(stems)) == 10, (decode_rows, prefill_rows, stems)
         by_stem = {exporter.program_stem(*row[:3]): row for row in q4_bms}
@@ -426,7 +426,7 @@ def test_qwen_bms_broken_layout_raises_instead_of_silently_skipping(modules, mon
 
 def test_qwen4_and_dense_qwen_rht128_i4mr_pages_export_only_on_rht_pin_without_duplicate_sealers(modules, monkeypatch):
     """#493 PR 1: on an S1-capable pin (`qwen4_rht128` + `qwen_dense` RHT builders), `qwen4`,
-    `qwen35`, and `qwen38` each append +3 exact-row `i4mr` programs (`attn_post`, `m64`, `m4096`),
+    `qwen35`, and `qwen38` each append +3 exact-row `i4mr` programs (the writer, `m64`, `m4096`),
     keeping `max_splits=1` on dense, zero duplicate `bms_seal*_i4mr` cubins, zero `i8:i4mr`,
     zero `_m128`, and zero leakage on pre-RHT pins or unrelated families."""
     m, exporter, c, _ = modules
@@ -488,13 +488,13 @@ def test_qwen4_and_dense_qwen_rht128_i4mr_pages_export_only_on_rht_pin_without_d
         q4_work = m.programs(("qwen4",), decode_rows, 4096)
         q4_rht_rows = {exporter.program_stem(*r[:3]): r for r in q4_work if "i4mr" in r[1]}
         assert set(q4_rht_rows) == {
-            "qwen4_attn_post_kv_i4mr",
+            "qwen4_attn_post_c_kv_i4mr",
             "qwen4_sparse_gqa_kv_i4mr_m64",
             "qwen4_sparse_gqa_kv_i4mr_m4096",
         }
         assert {k: (r[2], r[3], r[-1]()) for k, r in q4_rht_rows.items()} == {
-            "qwen4_attn_post_kv_i4mr": (
-                "attn_post", {"max_rows": 4096, "kv_format": "i4mr"}, ("q4_rht_post", "qwen4", 4096, "i4mr", False)),
+            "qwen4_attn_post_c_kv_i4mr": (
+                "attn_post_c", {"max_rows": 4096, "kv_format": "i4mr"}, ("qwen4", 4096, "i4mr")),
             "qwen4_sparse_gqa_kv_i4mr_m64": (
                 "sparse_gqa", {"max_rows": 64, "kv_format": "i4mr", "route": "decode"}, ("q4_rht_gqa", "qwen4", 64, "i4mr", "decode", False)),
             "qwen4_sparse_gqa_kv_i4mr_m4096": (

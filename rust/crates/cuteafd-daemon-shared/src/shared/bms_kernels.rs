@@ -4,7 +4,7 @@
 //!
 //! Every family names its BMS programs with its own prefix and the layout's suffix
 //! (`_kv_i4m`, `_kv_i8_i4m`, `_kv_i4mr`, `_kv_i8_i4mr`), like its K1 programs. Names, operands
-//! and geometry follow the shared GQA sealers and the Qwen4 `attn_post` BMS writer of
+//! and geometry follow the shared GQA sealers and the Qwen4 `attn_post_c` BMS writer of
 //! sparkinfer `8326bdd8` (`b12x/integration/cuteafd/gqa_bms_seal.py`, RFC #402 Appendix C):
 //! - its record writers and attention readers take the K1 programs' operands; a writer then
 //!   [`WRITER_POINTERS`] (`staging`, `staging_slots`, `launch_rows`) and, after its K1

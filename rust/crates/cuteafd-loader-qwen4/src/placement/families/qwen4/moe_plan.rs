@@ -2888,10 +2888,14 @@ impl Model {
                 let ple_replay = if ple_state { (s.decode_rows * cfg.hc_width() * 2) as u64 } else { 0 };
                 let sequences = u64::from(s.sequences);
                 let marks = u64::from(s.retained_marks);
+                let full = owners.iter().zip(&cfg.attention)
+                    .filter(|(r, a)| **r == rank && **a == Qwen4Attention::Full).count() as u64;
+                let [tails, tail_replay] = crate::serving_capacity::qwen_index_tail_requests(full, sequences,
+                    crate::families::qwen4::decode_capacity(s.decode_rows) as u64).context("Qwen index tails overflow")?;
                 let groups = [
-                    ("sequence-state", vec![gdn * conv * sequences, gdn * recurrent * sequences, ple * sequences]),
+                    ("sequence-state", vec![gdn * conv * sequences, gdn * recurrent * sequences, ple * sequences, tails]),
                     ("prefix-marks", vec![target_mark.checked_mul(marks).context("Qwen combined prefix mark arena overflow")?]),
-                    ("state-replay", vec![gdn_replay, ple_replay]),
+                    ("state-replay", vec![gdn_replay, ple_replay, tail_replay]),
                 ];
                 for (name, mut requests) in groups {
                     requests.retain(|&bytes| bytes != 0);
@@ -2908,7 +2912,8 @@ impl Model {
                         .context("MTP sequence bytes")?;
                     if mtp_seq > 0 {
                         let id = "qwen4moe.rtx0.mtp.sequence-state";
-                        if let Some(mut tail) = request_list_tail(id, loc, DRAFT, vec![mtp_seq], max)? {
+                        let tails = crate::serving_capacity::QWEN_MTP_INDEX_TAIL_BYTES * sequences;
+                        if let Some(mut tail) = request_list_tail(id, loc, DRAFT, vec![mtp_seq - tails, tails], max)? {
                             tail.activation = act.clone();
                             c.components.push(tail);
                         }
@@ -3840,7 +3845,7 @@ pub mod tests {
         let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
         let cfg = model.geometry().clone();
         let full = cfg.attention.iter().filter(|&&a| a == Qwen4Attention::Full).count() as u64;
-        // Native export geometry `record_bytes` per layout (qwen4moe_attn_post*).
+        // Native export geometry `record_bytes` per layout (qwen4moe_attn_post_c*).
         let native = [(GqaRowServingLayout::Fp8, 1040), (GqaRowServingLayout::Bf16, 2048),
             (GqaRowServingLayout::I8, 1072), (GqaRowServingLayout::I8I4, 816), (GqaRowServingLayout::I4, 560)];
         assert_eq!(native.len(), GqaRowServingLayout::ALL.len());
@@ -3885,7 +3890,7 @@ pub mod tests {
                     "{kv}: KV arena {} vs records {raw}", kv_alloc.bytes);
                 let programs = model.selected_programs(&s, &expert, &core, 0)?;
                 let suffix = kv.program_suffix();
-                for name in [format!("qwen4moe_attn_post{suffix}"), format!("qwen4moe_sparse_gqa{suffix}_m64"),
+                for name in [format!("qwen4moe_attn_post_c{suffix}"), format!("qwen4moe_sparse_gqa{suffix}_m64"),
                     format!("qwen4moe_sparse_gqa{suffix}_m128")] {
                     assert!(programs.names.iter().any(|n| *n == name), "{kv}: missing {name}");
                 }
@@ -4286,7 +4291,7 @@ pub mod tests {
         let exact = model.selected_programs(&s, &expert, &core, 0)?;
         assert!(exact.names.iter().all(|name| !name.ends_with("_live")));
         s.live_core = true;
-        assert!(model.selected_programs(&s, &expert, &core, 0).unwrap_err().to_string().contains("78-entry"));
+        assert!(model.selected_programs(&s, &expert, &core, 0).unwrap_err().to_string().contains("80-entry"));
         Ok(())
     }
 
@@ -4951,8 +4956,9 @@ pub mod tests {
                 kv += full;
                 // A tail exists where the driver rounds; its requests are this rank's own banks.
                 let ple_here = usize::from(ple_owner == rank);
-                for (name, expected) in [("sequence-state", 2 * usize::from(gdn > 0) + ple_here),
-                    ("state-replay", usize::from(gdn > 0) + ple_here)] {
+                let tails_here = usize::from(full > 0);
+                for (name, expected) in [("sequence-state", 2 * usize::from(gdn > 0) + ple_here + tails_here),
+                    ("state-replay", usize::from(gdn > 0) + ple_here + tails_here)] {
                     if let Some(owner) = tail(format!("qwen4moe.rtx{rank}.target.{name}.tail")) {
                         assert_eq!(owner.backings[0].requests.len(), expected, "{owners:?} rank {rank} {name}");
                         tails += 1;
@@ -6792,7 +6798,7 @@ pub mod tests {
         // live inside the single combined per-device `target.prefix-marks` arena (`Qwen4Prefix::new`).
         let mut tailed = text(1, 0, Some(40), true, 2048, 1, GqaRowServingLayout::Fp8);
         tailed.sequences = 17; // 17 * 1 MiB = 17 MiB -> 1 MiB SM120 tail
-        tailed.retained_marks = 97; // combined (target + 16 KiB MTP) * 97 -> non-2 MiB multiple in one arena
+        tailed.retained_marks = 97; // combined (target + 17,168 B MTP) * 97 -> non-2 MiB multiple in one arena
         let solved_tailed = recipe(&model, &tailed, sampled_budgets(&tailed), &expert, &core)?.admit()?;
         let seq_tail = solved_tailed.facts.allocation_granularity.iter()
             .find(|g| g.id == "qwen4moe.rtx0.mtp.sequence-state.tail").expect("mtp.sequence-state.tail");
@@ -6804,7 +6810,7 @@ pub mod tests {
         let target_only = qwen_cache_geometry_placed_rows(&cfg, &vec![0; cfg.layers], false, GqaRowServingLayout::Fp8, 64)?;
         let with_mtp = qwen_cache_geometry_placed_rows(&cfg, &vec![0; cfg.layers], true, GqaRowServingLayout::Fp8, 64)?;
         assert_eq!(combined_marks, with_mtp.ranks[0].retained_mark_bytes * 97);
-        assert_eq!(combined_marks - target_only.ranks[0].retained_mark_bytes * 97, 97 * 16_384);
+        assert_eq!(combined_marks - target_only.ranks[0].retained_mark_bytes * 97, 97 * (16_384 + 784), "the pending row and the MTP index tail");
         let mark_tail = solved_tailed.facts.allocation_granularity.iter()
             .find(|g| g.id == "qwen4moe.rtx0.target.prefix-marks.tail").expect("combined target.prefix-marks.tail");
         assert_eq!(mark_tail.bytes()?, independent_backing_slack([combined_marks])?);
@@ -6946,12 +6952,13 @@ pub mod tests {
             let solved = recipe(&model, &s, sampled_budgets(&s), &expert, &core)?.admit()?;
             verify_ready_granularity(&format!("2rtx-fp8-mtp{mtp}-g{graphs}-r{rows}"), &solved, 2, 64)?;
             // Pin the hardware-measured Ready ledger sub-MiB sums and pool rounding from
-            // `qwen557-dual/strict-startup.log` (rtx0: 14,376,288 B -> 303,776 B;
-            // rtx1: 9,686,064 B -> 799,696 B).
+            // `qwen557-dual/strict-startup.log` (rtx0: 86 requests, 14,376,288 B -> 303,776 B;
+            // rtx1: 58, 9,686,064 B -> 799,696 B) plus the index tails added since: 4 and 6
+            // full layers' tails and records, and on rtx0 the MTP layer's two tails.
             if mtp && !graphs && rows == 4096 && pool == Some(9_870_336) {
                 for (rank, expected_reqs, expected_small, expected_tail) in [
-                    (0usize, 86usize, 14_376_288u64, 303_776u64),
-                    (1usize, 58usize, 9_686_064u64, 799_696u64),
+                    (0usize, 89usize, 14_376_288u64 + 50_176 + 65_536 + 25_088, 162_976u64),
+                    (1usize, 60usize, 9_686_064u64 + 75_264 + 98_304, 626_128u64),
                 ] {
                     let pool_row = solved.facts.allowances.iter().find(|a| {
                         a.location == Location::coordinator(rank as u8)
@@ -7080,9 +7087,9 @@ pub mod tests {
         for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
             let want_programs = crate::families::qwen4::bms_programs("qwen4moe", layout);
             let s = text(1, 0, Some(40), false, 4096, 1, layout);
-            // 49-program kit: absent exports are named fail-closed via BmsKernelsNotExported.
+            // 51-program kit: absent exports are named fail-closed via BmsKernelsNotExported.
             let missing_err = recipe(&model, &s, sampled_budgets(&s), &expert, &core).err()
-                .expect("49-program kit must refuse BMS");
+                .expect("51-program kit must refuse BMS");
             let missing_all = missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
                 .unwrap_or_else(|| panic!("{layout}: expected BmsKernelsNotExported, got {missing_err:#}"));
             assert_eq!(
@@ -7094,7 +7101,7 @@ pub mod tests {
             let mtp_err = recipe(&model, &mtp_s, sampled_budgets(&mtp_s), &expert, &core_56).err()
                 .expect("BMS + native MTP must refuse");
             assert!(mtp_err.to_string().contains("refuses native MTP"), "{mtp_err:#}");
-            // 59-program (exact+BMS) and 88-program (live+BMS) kits both admit BMS cleanly and
+            // 61-program (exact+BMS) and 90-program (live+BMS) kits both admit BMS cleanly and
             // charge all four named BMS device owners plus pinned uploads; dropping ANY single BMS
             // export from either kit still refuses fail-closed via BmsKernelsNotExported.
             for (label, kit_core) in [("59-exact", &core_56), ("88-live", &core_84)] {
@@ -7111,7 +7118,7 @@ pub mod tests {
                 }
 
                 let mut resolved_shape = s.clone();
-                // DECODE_GRAPH_BUCKETS=auto keeps BMS exact-row even on an 88-program live kit;
+                // DECODE_GRAPH_BUCKETS=auto keeps BMS exact-row even on an 90-program live kit;
                 // explicit DECODE_GRAPH_BUCKETS=on refuses BMS fail-closed.
                 model.resolve_live_core(&mut resolved_shape, BucketsMode::Auto, true, true, false, &expert, kit_core)?;
                 assert!(!resolved_shape.live_core, "{label} {layout}: auto must keep BMS exact-row");
@@ -7154,7 +7161,7 @@ pub mod tests {
                 }
             }
         }
-        // Non-BMS layouts still plan cleanly on 59-program and 88-program kits without selecting BMS programs.
+        // Non-BMS layouts still plan cleanly on 61-program and 90-program kits without selecting BMS programs.
         let fp8 = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
         for kit_core in [&core_56, &core_84] {
             assert!(recipe(&model, &fp8, sampled_budgets(&fp8), &expert, kit_core)?.admit().is_ok());
@@ -7260,11 +7267,11 @@ pub mod tests {
             .unwrap_or_else(|| panic!("expected BmsKernelsNotExported, got {missing_err:#}"));
         assert_eq!((missing.family, missing.key, missing.choice), ("qwen4_moe", "GQA_KV_CACHE", "i4mr"));
 
-        // 3. 62-program and 91-program kits admit i4mr publicly with exact 5,120 B RHT-128 sign tables,
+        // 3. 64-program and 93-program kits admit i4mr publicly with exact 5,120 B RHT-128 sign tables,
         //    other_bytes == 0, load-only pinned staging, and reused base i4m sealers.
         let want_i4mr = crate::families::qwen4::bms_programs("qwen4moe", GqaRowServingLayout::I4mr);
         assert_eq!(want_i4mr, vec![
-            "qwen4moe_attn_post_kv_i4mr",
+            "qwen4moe_attn_post_c_kv_i4mr",
             "qwen4moe_sparse_gqa_kv_i4mr_m64",
             "qwen4moe_sparse_gqa_kv_i4mr_m4096",
             "qwen4moe_bms_seal_kv_i4m",
@@ -7288,7 +7295,7 @@ pub mod tests {
             for want in &want_i4mr {
                 assert!(selected.names.contains(want), "missing selected {want}");
             }
-            assert!(!selected.names.iter().any(|n| n == "qwen4moe_attn_post_kv_i4m"));
+            assert!(!selected.names.iter().any(|n| n == "qwen4moe_attn_post_c_kv_i4m"));
             assert!(!selected.names.iter().any(|n| n.ends_with("_live")));
         }
 

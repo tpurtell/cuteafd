@@ -308,12 +308,12 @@ impl<'a> GlmfEngine<'a> {
             let ordinal = caches.mla_ordinal[index].context("native Flash index ordinal")?;
             let (tails, records) = caches.index_tails.as_ref().context("native Flash compact tails")?;
             let recorded = replay_rows_of(cap);
+            let layout = tail_layout(caches.mla_ordinal.iter().flatten().count(), self.slots);
             let batch = projected_index::Batch { rows: count, state_slots: self.slots, pool_pages: pages,
                 speculative: tables.spec, query, packed, pool_slots,
                 positions: matrix(w.positions.buffer, first, count, 1, 8)?,
                 kda_slots: matrix(w.kda_slots.buffer, first, count, 1, 4)?, first: matrix(w.seq_first.buffer, first, count, 1, 4)?,
-                tails: exlr8::view(tails.buffer, ordinal * self.slots * TAIL_BYTES, self.slots * TAIL_BYTES)?,
-                replay: exlr8::view(records.buffer, ordinal * recorded * KEY_BYTES, recorded * KEY_BYTES)?,
+                tails: layout.layer(tails.buffer, ordinal)?, replay: layout.record(records.buffer, ordinal, recorded)?,
                 cache: pools, query_fp8, head_weights, scratch: scratch.stage("scratch")? };
             // SAFETY: existing step tables address this layer's admitted tails/pages; replay is committed by the engine.
             self.on(rank, || unsafe { stage.launch(weights, batch, self.stream_of(rank))?; Ok(()) })

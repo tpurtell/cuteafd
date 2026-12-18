@@ -1050,7 +1050,7 @@ fn native_mtp_draft_ownership_manifest_counts_and_host_cache_geometry() {
         let (geom_off, _, _) = cuteafd_loader_plan::plan::layout::selected_host_geometry(&mut report_off, &opts_off, &checkpoint, model.as_ref(), &input).unwrap();
         let (geom_on, _, _) = cuteafd_loader_plan::plan::layout::selected_host_geometry(&mut report_on, &opts_on, &checkpoint, model.as_ref(), &input).unwrap();
         assert!(geom_on.page_bytes > geom_off.page_bytes, "{kv}: MTP adds full-attention KV unit bytes");
-        assert_eq!(geom_on.mark_bytes - geom_off.mark_bytes, 8192 * 2, "{kv}: MTP adds 1 pending stream row mark");
+        assert_eq!(geom_on.mark_bytes - geom_off.mark_bytes, 8192 * 2 + 784, "{kv}: MTP adds 1 pending stream row and index tail");
     }
 }
 

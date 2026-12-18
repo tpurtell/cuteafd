@@ -34,7 +34,8 @@ fixed_programs! {
     Feedback => "mtp_feedback", Shared => "shared", Add => "add", Scores => "router_scores",
     AddPostNorm => "add_post_norm", HcNormed => "hc_normed", RouterPartials => "router_partials",
     IndexExpand => "index_expand", PleFp8 => "ple_fp8", GdnCommit => "gdn_commit",
-    GdnCommit128 => "gdn_commit_m128", PleCommit => "ple_commit", PleCommit128 => "ple_commit_m128",
+    GdnCommit128 => "gdn_commit_m128", IndexCommit => "index_commit",
+    IndexCommit128 => "index_commit_m128", PleCommit => "ple_commit", PleCommit128 => "ple_commit_m128",
 }
 
 pub(super) fn selected(arch: Qwen4Architecture, name: &str, layout: cuteafd_core::GqaRowServingLayout) -> bool {
@@ -91,7 +92,7 @@ pub(super) fn packed_inventory<'a>(arch: Qwen4Architecture, required: impl IntoI
             "attn_pack" | "attn_gate" | "shared_act" | "shared_gate" if arch == Qwen4Architecture::Moe => PackedRows,
             "ple_bf16" | "expert_input_quant" if arch == Qwen4Architecture::FlashNext => PackedRows,
             "head_fp8" | "ple_fp8_decode" | "ple_bf16_decode" if arch == Qwen4Architecture::FlashNext => SequenceLocal,
-            "head" | "mtp_feedback" | "gdn_commit" | "gdn_commit_m128"
+            "head" | "mtp_feedback" | "gdn_commit" | "gdn_commit_m128" | "index_commit" | "index_commit_m128"
                 | "ple_commit" | "ple_commit_m128" | "index_expand" => SequenceLocal,
             _ if kv_record_operation(op).is_some() => SequenceLocal,
             _ if arch == Qwen4Architecture::Moe && op.rsplit_once("_m").is_some_and(|(stem, rows)|
@@ -140,7 +141,7 @@ pub fn validate_manifest_packing_inventory(manifest: &serde_json::Value) -> Resu
             continue;
         }
         for layout in layouts {
-            let writer = format!("{pfx}attn_post{}", layout.program_suffix());
+            let writer = format!("{pfx}attn_post_c{}", layout.program_suffix());
             let always = matches!(layout, GqaRowServingLayout::Fp8 | GqaRowServingLayout::Bf16);
             if !always && !names.contains(&writer.as_str()) {
                 continue;
@@ -174,7 +175,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
     let decode_ple = cfg.architecture == Qwen4Architecture::FlashNext && matches!(stem, "ple_fp8_decode" | "ple_bf16_decode");
     let stem = if decode_ple { stem.strip_suffix("_decode").expect("decode PLE") } else { stem };
     let commit_rows = match stem {
-        "ple_commit" | "gdn_commit" => {
+        "ple_commit" | "gdn_commit" | "index_commit" => {
             let r = rows.unwrap_or(64);
             ensure!([64, 128].contains(&r), "{name}: unsupported Qwen commit replay_rows {r}");
             r
@@ -193,6 +194,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
     };
     let state_rows = (cfg.ple_conv - 1) * cfg.ngram_size;
     let width = cfg.dense_context().next_multiple_of(64);
+    let tail_bytes = cuteafd_loader_qwen4::serving_capacity::QWEN_INDEX_TAIL_BYTES;
     let mut geometry = match stem {
         "hc_pre" | "hc_post_pre" | "hc_post" | "head" | "add_post_norm" | "hc_normed" => json!({"hidden":cfg.hidden,
             "streams":cfg.hc_count,"lowrank":cfg.hc_lowrank,"eps":cfg.rms_norm_eps}),
@@ -215,6 +217,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         "ple_commit" => json!({"channels":cfg.hidden * cfg.hc_count,"state_rows":state_rows,"replay_rows":commit_rows}),
         "gdn_commit" => json!({"value_heads":cfg.gdn_value_heads,"key_heads":cfg.gdn_key_heads,
             "channels":cfg.gdn_conv_width(),"replay_rows":commit_rows,"replay_bytes":replay}),
+        "index_commit" => json!({"tail_bytes":tail_bytes,"replay_rows":commit_rows}),
         "gdn" => json!({"hidden":cfg.hidden,"key_heads":cfg.gdn_key_heads,"value_heads":cfg.gdn_value_heads,
             "head_dim":cfg.gdn_head_dim,"in_width":cfg.gdn_conv_width() + cfg.gdn_value_width() + 2 * cfg.gdn_value_heads,
             "eps":cfg.rms_norm_eps,"fp8_weights":weights}),
@@ -227,10 +230,10 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         "shared_act" => json!({"hidden":cfg.hidden,"inter":cfg.shared_intermediate}),
         "shared_gate" => json!({"hidden":cfg.hidden}),
         "attn_projection" => json!({"hidden":cfg.hidden,"in_width":cfg.attn_in_width(),"fp8_weights":weights}),
-        "attn_post" => json!({"hidden":cfg.hidden,"heads":cfg.heads,"kv_heads":cfg.kv_heads,
+        "attn_post_c" => json!({"hidden":cfg.hidden,"heads":cfg.heads,"kv_heads":cfg.kv_heads,
             "head_dim":cfg.head_dim,"index_heads":cfg.index_heads,"rope_dim":cfg.rope_dim,
             "rope_theta":cfg.rope_theta,"mrope_section":[11,11,10],"page_rows":64,"eps":cfg.rms_norm_eps,
-            "max_rows":4096}),
+            "max_rows":4096,"tail_bytes":tail_bytes}),
         "attn_o" => json!({"hidden":cfg.hidden,"width":cfg.heads * cfg.head_dim,"fp8_weights":weights}),
         "index_topk" => json!({"index_heads":cfg.index_heads,"index_head_dim":cfg.index_head_dim,
             "blocks":cfg.index_budget / cfg.index_block,"block":cfg.index_block}),
@@ -260,7 +263,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         _ => bail!("{name}: no Qwen geometry contract"),
     };
     if let Some(rows) = rows {
-        if !matches!(stem, "ple_commit" | "gdn_commit") {
+        if !matches!(stem, "ple_commit" | "gdn_commit" | "index_commit") {
             let bms_reader = stem == "sparse_gqa" && record.is_some_and(|r| r.bms_layout().is_some());
             if bms_reader {
                 ensure!([64, 4096].contains(&rows), "{name}: BMS sparse reader supports only m64 and m4096 (got m{rows})");
@@ -281,7 +284,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
             }
         }
     }
-    if matches!(stem, "attn_post" | "sparse_gqa") {
+    if matches!(stem, "attn_post_c" | "sparse_gqa") {
         let layout = record.ok_or_else(|| anyhow::anyhow!("{name}: invalid Qwen record name"))?;
         geometry["kv_format"] = json!(layout.label());
         geometry["record_bytes"] = json!(layout.record_bytes(cfg.kv_heads, cfg.head_dim));
@@ -304,7 +307,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
                     geometry["inverse_fused"] = json!(true);
                 }
             }
-            if stem == "attn_post" {
+            if stem == "attn_post_c" {
                 let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
                 geometry["kv_cache"] = json!(bms.label());
                 geometry["kv_bms_page_version"] = json!(cuteafd_core::KV_BMS_PAGE_VERSION);
@@ -339,21 +342,22 @@ fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()>
                 spec.name
             );
             if bms.rotated() {
-                if op.starts_with("attn_post") {
-                    const EXPECTED_POST: [&str; 20] = [
+                if op.starts_with("attn_post_c") {
+                    const EXPECTED_POST: [&str; 24] = [
                         "proj", "q_norm", "k_norm", "iq_norm", "ik_norm",
-                        "rope_positions", "block_rope_positions", "kv_slots", "pool_slots",
-                        "kv_cache", "token_keys", "index_cache", "query", "gate", "index_q",
+                        "rope_positions", "block_rope_positions", "positions", "kv_slots", "pool_slots",
+                        "state_slots", "seq_first", "kv_cache", "tails", "replay", "index_cache",
+                        "query", "gate", "index_q",
                         "staging", "staging_slots", "launch_rows", "k_signs", "v_signs",
                     ];
                     ensure!(
                         spec.pointers.iter().map(String::as_str).eq(EXPECTED_POST),
-                        "{}: rotated BMS attn_post pointer ABI mismatch",
+                        "{}: rotated BMS attn_post_c pointer ABI mismatch",
                         spec.name
                     );
                     ensure!(
-                        spec.scalar_kinds == b"ill",
-                        "{}: rotated BMS attn_post scalar ABI mismatch",
+                        spec.scalar_kinds == b"iill",
+                        "{}: rotated BMS attn_post_c scalar ABI mismatch",
                         spec.name
                     );
                 } else if op.starts_with("sparse_gqa") {
@@ -394,7 +398,7 @@ fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()>
     }
     if let Some(rows) = expected.get("max_rows").and_then(Value::as_u64) {
         if base.rsplit_once("_m").is_some_and(|(_, r)| r.parse::<usize>().is_ok())
-            || spec.name.contains("_attn_post") {
+            || spec.name.contains("_attn_post_c") {
             ensure!(u64::from(spec.capacity_rows) == rows, "{}: manifest row capacity disagrees with geometry", spec.name);
         }
     }
@@ -492,7 +496,7 @@ mod tests {
         let gdn = expected(&cfg, "qwen4moe_gdn_m64")?;
         assert_eq!((gdn["key_heads"].as_u64(), gdn["value_heads"].as_u64(), gdn["in_width"].as_u64()),
             (Some(16), Some(32), Some(12352)));
-        let attn = expected(&cfg, "qwen4moe_attn_post_kv_fp8")?;
+        let attn = expected(&cfg, "qwen4moe_attn_post_c_kv_fp8")?;
         assert_eq!((attn["heads"].as_u64(), attn["kv_heads"].as_u64(), attn["record_bytes"].as_u64()),
             (Some(16), Some(2), Some(1040)));
         assert_eq!(expected(&cfg, "qwen4moe_mtp_feedback")?["streams"], 4);
@@ -504,13 +508,13 @@ mod tests {
     #[test]
     fn pinned_exporter_attention_geometry_is_accepted_independently() -> Result<()> {
         let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
-        // Literal fields from compile_qwen4_attn_post_aot, not expected().
-        let mut spec = ProgramSpec { name: "qwen4_attn_post_kv_fp8".into(),
+        // Literal fields from compile_qwen4_attn_post_c_aot, not expected().
+        let mut spec = ProgramSpec { name: "qwen4_attn_post_c_kv_fp8".into(),
             pointers: vec![], scalar_kinds: vec![], scratch: Default::default(), capacity_rows: 4096,
             geometry: json!({"hidden":2560,"heads":24,"kv_heads":2,"head_dim":256,
                 "index_heads":4,"rope_dim":64,"rope_theta":10000000,"mrope_section":[11,11,10],
                 "record_bytes":1040,"kv_format":"fp8","page_rows":64,"eps":1e-6,
-                "max_rows":4096}) };
+                "max_rows":4096,"tail_bytes":784}) };
         validate(&cfg, 262144, &spec)?;
         spec.geometry["record_bytes"] = json!(2048);
         assert!(validate(&cfg, 262144, &spec).is_err());
@@ -527,12 +531,12 @@ mod tests {
         // K1 frozen layout table: H=2, D=256. Independent of expected().
         for (suffix, format, bytes) in [("_kv_i8", "i8", 1072),
             ("_kv_i8_i4", "i8:i4", 816), ("_kv_i4", "i4", 560)] {
-            let name = format!("qwen4_attn_post{suffix}");
+            let name = format!("qwen4_attn_post_c{suffix}");
             let mut spec = ProgramSpec { name, pointers: vec![], scalar_kinds: vec![],
                 scratch: Default::default(), capacity_rows: 4096,
                 geometry: json!({"hidden":2560,"heads":24,"kv_heads":2,"head_dim":256,
                     "index_heads":4,"rope_dim":64,"rope_theta":10000000,"mrope_section":[11,11,10],
-                    "record_bytes":bytes,"kv_format":format,"page_rows":64,"eps":1e-6,"max_rows":4096}) };
+                    "record_bytes":bytes,"kv_format":format,"page_rows":64,"eps":1e-6,"max_rows":4096,"tail_bytes":784}) };
             validate(&cfg, 262144, &spec)?;
             assert_eq!(packed_inventory(Qwen4Architecture::FlashNext, [spec.name.as_str()])?[0].1, SequenceLocal);
             spec.geometry["record_bytes"] = json!(1040);
@@ -549,7 +553,7 @@ mod tests {
                 assert!(validate(&cfg, 262144, &spec).is_err());
             }
         }
-        for name in ["qwen4_attn_post_kv_i4_m64", "qwen4_sparse_gqa_kv_i8_m256",
+        for name in ["qwen4_attn_post_c_kv_i4_m64", "qwen4_sparse_gqa_kv_i8_m256",
             "qwen4_sparse_gqa_kv_i8_i4_m64_extra", "qwen4_sparse_gqa_kv_i8_i8_m64"] {
             assert!(expected(&cfg, name).is_err());
             assert!(packed_inventory(Qwen4Architecture::FlashNext, [name]).is_err());
@@ -562,8 +566,9 @@ mod tests {
         let cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(48))?;
         for op in ["hc_pre", "hc_post_pre", "hc_post", "head", "head_fp8", "mtp_feedback", "router_scores",
             "shared", "add", "expert_input_quant", "ple_bf16", "ple_fp8", "ple_bf16_decode", "ple_fp8_decode", "ple_commit", "gdn_commit",
+            "index_commit",
             "index_expand", "gdn_m64", "gdn_m4096", "gdn_w8_m64", "gdn_w8_m4096", "gdn_fp8_m64",
-            "attn_projection_m64", "attn_projection_w8_m64", "attn_post", "attn_post_kv_fp8",
+            "attn_projection_m64", "attn_projection_w8_m64", "attn_post_c", "attn_post_c_kv_fp8",
             "attn_o_fp8_m64", "attn_o_w8_m4096", "index_topk_m64", "index_topk_m4096",
             "sparse_gqa_m64", "sparse_gqa_kv_fp8_m4096"] {
             let name = format!("qwen4_{op}");

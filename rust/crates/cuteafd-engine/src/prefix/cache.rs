@@ -298,6 +298,11 @@ pub struct PrefixCache<E: CopyEngine, M = ()> {
     serving_detail: std::cell::RefCell<Option<(std::time::Instant, [usize; 5])>>,
 }
 
+/// A retained snapshot holds other state than this engine reads (an older layout, for one).
+fn warn_record_format(stored: &PrefixIdentity, wanted: &PrefixIdentity) {
+    tracing::warn!(target: "cuteafd::prefix", %stored, %wanted, "prefix snapshot refused: its record format differs; prefilling");
+}
+
 impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// `host`: the pinned host tier's knobs and copy engine (`None`, or a zero `bytes`, keeps it off).
     pub fn new(layout: FamilyLayout, config: PrefixConfig, host: Option<(cuteafd_hostcache::config::Config, E)>)
@@ -582,7 +587,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             let resume = self.layout.reuse().skipped(common, frontier);
             let entry = self.entries.get_mut(&id)?;
             // A snapshot of another identity is a miss, before any LRU touch.
-            if entry.identity != *identity { return None; }
+            if entry.identity != *identity {
+                warn_record_format(&entry.identity, identity);
+                return None;
+            }
             if resume == tokens.len() && !(common == frontier && entry.after.serves(sampled)) {
                 if query.len() < tokens.len() || tokens.len() < 2 {
                     return None;
@@ -727,7 +735,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         loop {
             let Some(hit) = host.peek(query) else { return (None, false) };
             let Some(payload) = host.payload(hit.key) else { return (None, false) };
-            if identity.is_some_and(|i| payload.record_format != *i) { return (None, false); }
+            if let Some(wanted) = identity.filter(|i| payload.record_format != **i) {
+                warn_record_format(&payload.record_format, wanted);
+                return (None, false);
+            }
             let common = hit.common.min(query.len());
             let resume = self.layout.reuse().skipped(common, hit.frontier);
             if resume == 0 { return (None, false); }

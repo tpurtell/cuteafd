@@ -41,7 +41,7 @@ pub fn kv_record_operation(op: &str) -> Option<cuteafd_core::GqaRowServingLayout
     use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
     if let Some(layout) = GqaRowServingLayout::ALL.iter().copied().find(|layout| {
         let suffix = layout.program_suffix();
-        op.strip_prefix("attn_post") == Some(suffix)
+        op.strip_prefix("attn_post_c") == Some(suffix)
             || op.strip_prefix("sparse_gqa")
                 .and_then(|rest| rest.strip_prefix(suffix))
                 .is_some_and(|rows| matches!(rows, "_m64" | "_m128" | "_m4096"))
@@ -50,7 +50,7 @@ pub fn kv_record_operation(op: &str) -> Option<cuteafd_core::GqaRowServingLayout
     }
     if let Some(layout) = [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m].into_iter().find(|layout| {
         let suffix = layout.program_suffix();
-        op.strip_prefix("attn_post") == Some(suffix)
+        op.strip_prefix("attn_post_c") == Some(suffix)
             || op.strip_prefix("bms_seal") == Some(suffix)
             || op.strip_prefix("bms_seal_from") == Some(suffix)
             || op.strip_prefix("sparse_gqa")
@@ -61,7 +61,7 @@ pub fn kv_record_operation(op: &str) -> Option<cuteafd_core::GqaRowServingLayout
     }
     // Rotated `i4mr` exports writer + exact-row readers only; sealers reuse base `i4m`.
     let i4mr_suffix = GqaRowServingLayout::I4mr.program_suffix();
-    if op.strip_prefix("attn_post") == Some(i4mr_suffix)
+    if op.strip_prefix("attn_post_c") == Some(i4mr_suffix)
         || op.strip_prefix("sparse_gqa")
             .and_then(|rest| rest.strip_prefix(i4mr_suffix))
             .is_some_and(|rows| matches!(rows, "_m64" | "_m4096"))
@@ -73,7 +73,7 @@ pub fn kv_record_operation(op: &str) -> Option<cuteafd_core::GqaRowServingLayout
 
 /// Whether a family-qualified operation `op` belongs to `layout` (or is a non-record op).
 /// Reuses base unrotated `bms_seal` / `bms_seal_from` cubins for rotated BMS layouts while
-/// keeping writer (`attn_post`) and reader (`sparse_gqa`) selection exact-match.
+/// keeping writer (`attn_post_c`) and reader (`sparse_gqa`) selection exact-match.
 pub fn kv_record_operation_matches(op: &str, layout: cuteafd_core::GqaRowServingLayout) -> bool {
     let Some(candidate) = kv_record_operation(op) else {
         return true;
@@ -96,7 +96,7 @@ pub fn bms_programs(prefix: &str, layout: cuteafd_core::GqaRowServingLayout) -> 
     let seal_suffix = bms.unrotated_sealer_base().program_suffix();
     let [seal, seal_from] = cuteafd_core::bms_seal_names(prefix, seal_suffix);
     vec![
-        format!("{prefix}_attn_post{suffix}"),
+        format!("{prefix}_attn_post_c{suffix}"),
         format!("{prefix}_sparse_gqa{suffix}_m64"),
         format!("{prefix}_sparse_gqa{suffix}_m4096"),
         seal,
@@ -378,7 +378,7 @@ impl FlashDecodeShape {
                 && self.prefill_rows == 4096 && self.prefill_waves == 1 && self.slots == 32 && self.mtp_depth == 3
                 && !self.fp8_projections && !self.fp8_head
                 && ["hc_pre", "hc_post_pre", "hc_post", "ple_fp8_decode",
-                    "index_expand", "index_topk_m128", "attn_post_kv_fp8", "sparse_gqa_kv_fp8_m128",
+                    "index_expand", "index_topk_m128", "attn_post_c_kv_fp8", "sparse_gqa_kv_fp8_m128",
                     "gdn_m128", "attn_projection_m128", "attn_o_m128"]
                     .iter().all(|op| linked(&format!("qwen4_{op}_live"))),
         }
@@ -448,7 +448,7 @@ fn validate_target_records_inner(manifest: Option<&serde_json::Value>,
     }
     let cap = decode_capacity(usize::try_from(decode_rows)?);
     let suffix = layout.program_suffix();
-    let required = [format!("qwen4_attn_post{suffix}"), format!("qwen4_sparse_gqa{suffix}_m{cap}"),
+    let required = [format!("qwen4_attn_post_c{suffix}"), format!("qwen4_sparse_gqa{suffix}_m{cap}"),
         format!("qwen4_sparse_gqa{suffix}_m4096")];
     let entries = manifest.and_then(|m| m["programs"].as_array())
         .ok_or_else(|| anyhow::anyhow!("Qwen4 integer target requires a native program manifest"))?;
@@ -694,7 +694,7 @@ mod native_record_tests {
         let writer = &entries[0];
         let reader = &entries[1];
         for (raw, names) in [
-            (writer, &["qwen4_attn_post_kv_new", "qwen4_attn_post_kv_i8_i4_m32"][..]),
+            (writer, &["qwen4_attn_post_c_kv_new", "qwen4_attn_post_c_kv_i8_i4_m32"][..]),
             (reader, &["qwen4_sparse_gqa_kv_new_m64", "qwen4_sparse_gqa_kv_i8_i4",
                 "qwen4_sparse_gqa_kv_i8_i4_mbogus", "qwen4_sparse_gqa_kv_i8_i4_m064",
                 "qwen4_sparse_gqa_kv_i8_i4_m32", "qwen4_sparse_gqa_kv_i8_i4_m256"][..]),
@@ -733,7 +733,7 @@ mod native_record_tests {
         wrong_prefill["geometry"]["route"] = "decode".into();
         wrong_prefill["params"]["route"] = "decode".into();
         check(wrong_prefill["name"].as_str().unwrap(), &wrong_prefill);
-        for name in ["qwen4_attn_post", "qwen4_sparse_gqa_m64", "qwen4_attn_post_kv_fp8",
+        for name in ["qwen4_attn_post_c", "qwen4_sparse_gqa_m64", "qwen4_attn_post_c_kv_fp8",
             "qwen4_sparse_gqa_kv_fp8_m4096", "qwen4_sparse_gqa_kv_fp8_m32", "qwen35_attn_post_kv_other"] {
             assert!(cuteafd_ffi::qwen4::integer_record_name(name)?.is_none(), "{name}");
         }
@@ -775,7 +775,7 @@ mod native_record_tests {
                 .expect("missing BMS programs must surface typed BmsKernelsNotExported");
             assert_eq!((bms.family, bms.key, bms.choice), ("qwen4", "GQA_KV_CACHE", choice));
             for expected in [
-                format!("qwen4_attn_post{suffix}"),
+                format!("qwen4_attn_post_c{suffix}"),
                 format!("qwen4_sparse_gqa{suffix}_m64"),
                 format!("qwen4_sparse_gqa{suffix}_m4096"),
                 format!("qwen4_bms_seal{suffix}"),
@@ -852,22 +852,22 @@ mod native_record_tests {
         assert_eq!(
             bms_programs("qwen4", Layout::I4mr),
             vec![
-                "qwen4_attn_post_kv_i4mr",
+                "qwen4_attn_post_c_kv_i4mr",
                 "qwen4_sparse_gqa_kv_i4mr_m64",
                 "qwen4_sparse_gqa_kv_i4mr_m4096",
                 "qwen4_bms_seal_kv_i4m",
                 "qwen4_bms_seal_from_kv_i4m",
             ]
         );
-        assert!(selected_program("qwen4_attn_post_kv_i4mr", Layout::I4mr, false));
+        assert!(selected_program("qwen4_attn_post_c_kv_i4mr", Layout::I4mr, false));
         assert!(selected_program("qwen4_sparse_gqa_kv_i4mr_m64", Layout::I4mr, false));
         assert!(selected_program("qwen4_bms_seal_kv_i4m", Layout::I4mr, false));
         assert!(selected_program("qwen4_bms_seal_from_kv_i4m", Layout::I4mr, false));
-        assert!(!selected_program("qwen4_attn_post_kv_i4m", Layout::I4mr, false));
+        assert!(!selected_program("qwen4_attn_post_c_kv_i4m", Layout::I4mr, false));
         assert!(!selected_program("qwen4_sparse_gqa_kv_i4m_m64", Layout::I4mr, false));
         assert!(!selected_program("qwen4_bms_seal_kv_i8_i4m", Layout::I4mr, false));
-        assert!(!selected_program("qwen4_attn_post_kv_i4mr", Layout::I4m, false));
-        assert!(!selected_program("qwen4_attn_post_kv_i4mr", Layout::Fp8, false));
+        assert!(!selected_program("qwen4_attn_post_c_kv_i4mr", Layout::I4m, false));
+        assert!(!selected_program("qwen4_attn_post_c_kv_i4mr", Layout::Fp8, false));
 
         // 5. Public validator stays fail-closed on i4mr/i8:i4mr; private candidate admits i4mr (checking missing 5) and refuses i8:i4mr.
         let empty = serde_json::json!({ "programs": [] });
@@ -956,7 +956,7 @@ mod live_record_tests {
     #[test]
     fn live_record_selection_keeps_the_exact_kv_layout() {
         for &layout in GqaRowServingLayout::ALL {
-            for op in [format!("attn_post{}", layout.program_suffix()),
+            for op in [format!("attn_post_c{}", layout.program_suffix()),
                 format!("sparse_gqa{}_m64", layout.program_suffix()),
                 format!("sparse_gqa{}_m128", layout.program_suffix())] {
                 let exact = format!("qwen4_{op}");

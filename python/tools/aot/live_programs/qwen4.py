@@ -18,6 +18,7 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
     from b12x.integration.cuteafd import QWEN38_FLASH_NEXT as geometry, qwen4
     from b12x.integration.cuteafd import qwen4_attention as attention
     from b12x.integration.cuteafd import qwen4_gdn as gdn
+    from b12x.integration.cuteafd import qwen4_index_tail as index_tail
 
     def add(name, op, compile_fn, **kwargs):
         params = {**kwargs, "live_rows": True}
@@ -31,7 +32,7 @@ def append_live_work(work: list, ctx: LiveExportContext) -> None:
     add("index_expand", "index_expand", attention.compile_qwen4_index_expand_aot)
     formats = (("bf16", ""), ("fp8", "_kv_fp8"))
     for fmt, tag in formats:
-        add(f"attn_post{tag}", "attn_post", attention.compile_qwen4_attn_post_aot,
+        add(f"attn_post_c{tag}", "attn_post_c", index_tail.compile_qwen4_attn_post_c_aot,
             max_rows=ctx.prefill_rows, kv_format=fmt)
 
     for rows in dict.fromkeys((ctx.decode_rows, 128)):

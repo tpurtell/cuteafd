@@ -29,6 +29,7 @@ pub mod golden_scores;
 pub mod golden_kv;
 pub mod host_cache_stats;
 pub mod host_heap;
+pub mod index_tail;
 pub mod inventory;
 pub mod kv_reserve;
 pub mod l2_prefetch;

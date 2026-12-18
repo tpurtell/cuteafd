@@ -384,13 +384,19 @@ fn qwen_single_state_requests(a: &QwenAdmissionInputs<'_>) -> Result<Vec<u64>, R
         + g.value_heads * 8 + g.conv_width() * 2) as u64;
     let gdn_replay = (replay_row * cap).div_ceil(1024) * 1024 * gdn;
     let ple_replay = if has_ple { cap * hc_width * 2 } else { 0 };
+    let [tails, tail_replay] = crate::serving_capacity::qwen_index_tail_requests(full, a.slots, cap)
+        .ok_or(Refusal::Overflow("index tails"))?;
+    let mtp_tails = if a.mtp { crate::serving_capacity::QWEN_MTP_INDEX_TAIL_BYTES } else { 0 };
     let mut requests = vec![
         gdn.checked_mul(conv_slot).and_then(|n| n.checked_mul(a.slots)).ok_or(Refusal::Overflow("GDN conv"))?,
         gdn.checked_mul(recurrent_slot).and_then(|n| n.checked_mul(a.slots)).ok_or(Refusal::Overflow("GDN state"))?,
         ple_slot.checked_mul(a.slots).ok_or(Refusal::Overflow("PLE state"))?,
         mtp_pending_slot.checked_mul(a.slots).ok_or(Refusal::Overflow("MTP pending"))?,
+        tails,
+        mtp_tails.checked_mul(a.slots).ok_or(Refusal::Overflow("MTP index tails"))?,
         gdn_replay,
         ple_replay,
+        tail_replay,
         3 * cap * 4,
         if a.mtp { 64 * cap * 4 } else { 0 },
     ];
@@ -1490,7 +1496,8 @@ impl Recipe for QwenDual<'_> {
         if pending > 0 {
             components.push(owner("qwen.owner0.mtp.pending", Location::coordinator(0), pending,
                 Category::Kv, "owner0 MTP pending", PlanLifetime::RESIDENT, self.maximum_pages));
-            let mut pending_requests = vec![mtp_seq_pending, mtp_drafts];
+            let mtp_tails = if a.mtp { crate::serving_capacity::QWEN_MTP_INDEX_TAIL_BYTES * a.slots } else { 0 };
+            let mut pending_requests = vec![mtp_seq_pending - mtp_tails, mtp_tails, mtp_drafts];
             pending_requests.retain(|&bytes| bytes > 0);
             components.extend(request_list_tail("qwen.owner0.mtp.pending", Location::coordinator(0),
                 PlanLifetime::RESIDENT, pending_requests, self.maximum_pages)?);
@@ -2054,7 +2061,7 @@ mod tests {
             serde_json::json!({"name":"inkling_global_attn_post_kv_i8"}),
             serde_json::json!({"name":"qwen4_ple_bf16_decode"}), serde_json::json!({"name":"qwen4_ple_fp8_decode"})];
         for (index, (layout, suffix)) in cases.iter().enumerate() {
-            let writer = format!("qwen4_attn_post{suffix}");
+            let writer = format!("qwen4_attn_post_c{suffix}");
             assert_eq!(kv_record_program(&writer), Some(*layout));
             entries.push(serde_json::json!({"name":writer}));
             for rows in [64, 128, 4096] {
@@ -2074,7 +2081,7 @@ mod tests {
         for (index, (layout, suffix)) in cases.into_iter().enumerate() {
             let expected_names = ["qwen4_shared".into(), "inkling_global_attn_post_kv_i8".into(),
                 "qwen4_ple_bf16_decode".into(), "qwen4_ple_fp8_decode".into(),
-                format!("qwen4_attn_post{suffix}"),format!("qwen4_sparse_gqa{suffix}_m64"),
+                format!("qwen4_attn_post_c{suffix}"),format!("qwen4_sparse_gqa{suffix}_m64"),
                 format!("qwen4_sparse_gqa{suffix}_m128"),format!("qwen4_sparse_gqa{suffix}_m4096")];
             let mut single = full.clone();
             select_record_manifest(&mut single, layout, false);
@@ -3100,7 +3107,9 @@ mod tests {
         // Pin exact `state` request list when MTP is off: NO phantom 16 KiB `qwen4/mtp-drafts`!
         let state_owner = s_solved.facts.allocations.iter().find(|a| a.group == "state").unwrap();
         let expected_state_reqs = qwen_single_state_requests(&s_inputs.admission).unwrap();
-        assert!(!expected_state_reqs.contains(&(64 * 64 * 4)),
+        // The one full layer's index record is 16 KiB too.
+        let drafts_sized = |requests: &[u64]| requests.iter().filter(|&&bytes| bytes == 64 * 64 * 4).count();
+        assert_eq!(drafts_sized(&expected_state_reqs), 1,
             "MTP-off QwenSingle state requests must omit 16 KiB mtp-drafts: {expected_state_reqs:?}");
         assert!(expected_state_reqs.contains(&(3 * 64 * 4)), "commit tables (768 B) present");
         assert_eq!(expected_state_reqs.iter().sum::<u64>(), state_owner.bytes);
@@ -3157,7 +3166,7 @@ mod tests {
             0, Some(131_072), ResidentWeights(0), None);
         s_mtp_inputs.admission.mtp = true;
         let s_mtp_reqs = qwen_single_state_requests(&s_mtp_inputs.admission).unwrap();
-        assert!(s_mtp_reqs.contains(&(64 * 64 * 4)), "MTP-on QwenSingle includes 16 KiB mtp-drafts");
+        assert_eq!(drafts_sized(&s_mtp_reqs), 2, "MTP-on QwenSingle includes 16 KiB mtp-drafts");
         let s_mtp_solved = admitted(&s_mtp_inputs).unwrap().1;
         let s_mtp_state = s_mtp_solved.facts.allocations.iter().find(|a| a.group == "state").unwrap();
         assert_eq!(s_mtp_reqs.iter().sum::<u64>(), s_mtp_state.bytes);
@@ -3256,10 +3265,11 @@ mod tests {
         let mtp_pending_owner = d128_mtp_solved.facts.allocations.iter()
             .find(|a| a.id == "qwen.owner0.mtp.pending")
             .expect("MTP-on QwenDual 128-row mtp.pending");
-        assert_eq!(mtp_pending_owner.bytes, expected_seq_pending + expected_drafts);
+        let expected_tails = 2 * 784 * 16;
+        assert_eq!(mtp_pending_owner.bytes, expected_seq_pending + expected_tails + expected_drafts);
         let mtp_pending_tail = d128_mtp_solved.facts.allocation_granularity.iter()
             .find(|g| g.id == "qwen.owner0.mtp.pending.tail")
             .expect("MTP-on QwenDual 128-row mtp.pending.tail");
-        assert_eq!(mtp_pending_tail.requests(), vec![expected_seq_pending, expected_drafts]);
+        assert_eq!(mtp_pending_tail.requests(), vec![expected_seq_pending, expected_tails, expected_drafts]);
     }
 }

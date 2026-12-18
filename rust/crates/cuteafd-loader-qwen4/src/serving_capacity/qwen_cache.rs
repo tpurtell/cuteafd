@@ -1,7 +1,21 @@
 //! Qwen4 persistent cache geometry.
-use cuteafd_loader_placement::{serving_capacity::product, serving_capacity::selected, serving_capacity::sum, serving_capacity::CacheGeometryError, serving_capacity::CacheOptions, serving_capacity::FamilyCacheGeometry, serving_capacity::KvPlacement, serving_capacity::RankCacheGeometry};
+use cuteafd_loader_placement::{serving_capacity::product, serving_capacity::index_tail_bytes, serving_capacity::selected, serving_capacity::sum, serving_capacity::CacheGeometryError, serving_capacity::CacheOptions, serving_capacity::FamilyCacheGeometry, serving_capacity::KvPlacement, serving_capacity::RankCacheGeometry};
 use crate::{families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
 use cuteafd_core::GqaRowServingLayout;
+
+/// One sequence's index tail in one full-attention layer: BF16 raw index keys of 128 channels.
+pub const QWEN_INDEX_TAIL_BYTES: u64 = index_tail_bytes(QWEN_INDEX_KEY_BYTES);
+const QWEN_INDEX_KEY_BYTES: u64 = 256;
+
+/// The index tails and their speculative records of one owner with `full` full-attention layers,
+/// each its own device request.
+pub fn qwen_index_tail_requests(full: u64, slots: u64, decode_rows: u64) -> Option<[u64; 2]> {
+    Some([full.checked_mul(QWEN_INDEX_TAIL_BYTES)?.checked_mul(slots)?,
+        full.checked_mul(decode_rows)?.checked_mul(QWEN_INDEX_KEY_BYTES)?])
+}
+
+/// The MTP layer's tails per sequence: the canonical one and the copy its chained drafts advance.
+pub const QWEN_MTP_INDEX_TAIL_BYTES: u64 = 2 * QWEN_INDEX_TAIL_BYTES;
 
 pub fn qwen_cache_geometry(
     cfg: &Qwen4Config,
@@ -150,10 +164,10 @@ fn qwen_cache_geometry_rows_inner(
     };
     let mark = sum(
         "Qwen mark",
-        &[product("Qwen GDN mark", &[gdn, state])?, ple],
+        &[product("Qwen GDN mark", &[gdn, state])?, ple, product("Qwen index tails", &[full, QWEN_INDEX_TAIL_BYTES])?],
     )?;
     let mtp_pending = if mtp {
-        product("MTP pending rows", &[64, hc_width, 2])?
+        sum("MTP pending rows", &[product("MTP pending rows", &[64, hc_width, 2])?, QWEN_MTP_INDEX_TAIL_BYTES])?
     } else {
         0
     };
@@ -181,7 +195,7 @@ fn qwen_cache_geometry_rows_inner(
     } else {
         0
     };
-    let retained_base = sum("Qwen retained marks", &[mark, if mtp { hc_width * 2 } else { 0 }])?;
+    let retained_base = sum("Qwen retained marks", &[mark, if mtp { hc_width * 2 + QWEN_INDEX_TAIL_BYTES } else { 0 }])?;
     let retained_mark_bytes = match kv_format.bms_layout() {
         Some(bms) if full > 0 => {
             let base = usize::try_from(retained_base)
@@ -198,12 +212,12 @@ fn qwen_cache_geometry_rows_inner(
         Some(_) | None => retained_base,
     };
     // One 256-row Qwen4 unit holds four 64-row KV pages (each 64 records plus any BMS block headers)
-    // plus 256 token-key rows (128 BF16 = 256 B) and 64 pooled block-key rows (256 B).
+    // plus 64 pooled block-key rows (256 B). The open block's raw keys are per-sequence state.
     let kv_unit_bytes = product(
         "Qwen KV unit",
         &[4, kv_format.page_bytes(cfg.kv_heads, cfg.head_dim, cuteafd_core::KV_BMS_SEAL_ROWS) as u64],
     )?;
-    let pool_unit_bytes = sum("Qwen pool unit", &[kv_unit_bytes, 256 * 256, 64 * 256])?;
+    let pool_unit_bytes = sum("Qwen pool unit", &[kv_unit_bytes, 64 * 256])?;
     Ok(FamilyCacheGeometry {
         logical_unit_rows: 256,
         placement: KvPlacement::SingleDevice,
@@ -220,6 +234,7 @@ fn qwen_cache_geometry_rows_inner(
                 &[
                     product("Qwen GDN replay", &[gdn, replay_layer])?,
                     ple_replay,
+                    product("Qwen index replay", &[full, cap, QWEN_INDEX_KEY_BYTES])?,
                 ],
             )?,
             // Commit tables plus the deferred MTP id buffer allocated only when MTP is enabled
@@ -246,21 +261,21 @@ mod tests {
         let cfg = Qwen4Config::from_hf(&config).unwrap();
         let plain = qwen_cache_geometry(&cfg, 48, false, GqaRowServingLayout::Bf16).unwrap();
         let mtp = qwen_cache_geometry(&cfg, 48, true, GqaRowServingLayout::Bf16).unwrap();
-        assert_eq!(plain.ranks[0].persistent_unit_bytes / 256, 28416);
+        assert_eq!(plain.ranks[0].persistent_unit_bytes / 256, 12 * 2112);
         assert_eq!(plain.ranks[0].pool_metadata_unit_bytes, 0);
         assert_eq!(mtp.ranks[0].pool_metadata_unit_bytes, 0);
         assert_eq!(
             mtp.ranks[0].persistent_unit_bytes - plain.ranks[0].persistent_unit_bytes,
-            256 * 2368
+            256 * 2112
         );
         assert_eq!(
             mtp.ranks[0].active_state_per_sequence_bytes
                 - plain.ranks[0].active_state_per_sequence_bytes,
-            64 * cfg.hc_width() as u64 * 2
+            64 * cfg.hc_width() as u64 * 2 + 2 * 784
         );
         assert_eq!(
             mtp.ranks[0].retained_mark_bytes,
-            plain.ranks[0].retained_mark_bytes + cfg.hc_width() as u64 * 2
+            plain.ranks[0].retained_mark_bytes + cfg.hc_width() as u64 * 2 + 784
         );
         // `qwen4/mtp-drafts` (`64 * cap * 4`) is allocated only when MTP is enabled (`engine.rs`).
         assert_eq!(plain.ranks[0].fixed_state_bytes, 3 * 64 * 4);
@@ -275,14 +290,15 @@ mod tests {
     fn qwen_bms_retained_mark_uses_aligned_bms_mark_segment_extend() {
         let mut cfg = Qwen4Config::from_hf(&qwen4_config(4)).unwrap();
         // Force a non-16-byte-aligned base GDN mark (1 * 1 * 1 * 4 + 1 * 3 * 2 = 10 B per GDN layer,
-        // 3 GDN layers -> 30 B; PLE empty) so BmsMarkSegment::extend must align 30 -> 32 B.
+        // 3 GDN layers -> 30 B; PLE empty), then one 784 B index tail, so BmsMarkSegment::extend
+        // must align 814 -> 816 B.
         cfg.gdn_key_heads = 1;
         cfg.gdn_value_heads = 1;
         cfg.gdn_head_dim = 1;
         cfg.conv_kernel = 2;
         cfg.ple_layers.clear();
         let fp8 = qwen_cache_geometry(&cfg, 4, false, GqaRowServingLayout::Fp8).unwrap();
-        assert_eq!(fp8.ranks[0].retained_mark_bytes, 30);
+        assert_eq!(fp8.ranks[0].retained_mark_bytes, 814);
         for (format, bms) in [
             (GqaRowServingLayout::I4m, cuteafd_core::GqaBmsKvLayout::I4m),
             (GqaRowServingLayout::I8I4m, cuteafd_core::GqaBmsKvLayout::I8I4m),
@@ -292,8 +308,8 @@ mod tests {
                 layers: 1,
                 channels: bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim),
             };
-            let (offset, expected) = seg.extend(30).unwrap();
-            assert_eq!(offset, 32, "16-byte aligned mark segment offset");
+            let (offset, expected) = seg.extend(814).unwrap();
+            assert_eq!(offset, 816, "16-byte aligned mark segment offset");
             assert_eq!(geom.ranks[0].retained_mark_bytes, expected as u64);
             // Zero full layers (layers = 3, all GDN) adds no BMS segment or alignment padding.
             let gdn_only = qwen_cache_geometry(&cfg, 3, false, format).unwrap();
@@ -326,14 +342,14 @@ mod tests {
         for mtp in [false, true] {
             let bf16 = qwen_cache_geometry(&cfg, 48, mtp, GqaRowServingLayout::Bf16).unwrap();
             let layers = 12 + u64::from(mtp);
-            assert_eq!(bf16.ranks[0].persistent_unit_bytes, layers * 256 * 2368);
+            assert_eq!(bf16.ranks[0].persistent_unit_bytes, layers * 256 * 2112);
             for format in [GqaRowServingLayout::Fp8, GqaRowServingLayout::I8,
                 GqaRowServingLayout::I8I4, GqaRowServingLayout::I4] {
                 let mut selected = qwen_cache_geometry(&cfg, 48, mtp, format).unwrap();
                 let record = if let Some(layout) = format.integer() {
                     layout.record_bytes(2, 256, 256)
                 } else { 1040 };
-                assert_eq!(selected.ranks[0].persistent_unit_bytes, layers * 256 * (record as u64 + 320));
+                assert_eq!(selected.ranks[0].persistent_unit_bytes, layers * 256 * (record as u64 + 64));
                 selected.ranks[0].persistent_unit_bytes = bf16.ranks[0].persistent_unit_bytes;
                 assert_eq!(selected, bf16, "state, marks, tables and replay independent of {format}");
             }
@@ -349,10 +365,10 @@ mod tests {
         // The head owner also owns the optional MTP pool. Other fixed storage
         // has already been deducted from these identical 16 GiB pool budgets.
         let expected = [
-            (false, false, [604416, 1052160]),
-            (false, true, [557824, 971264]),
-            (true, false, [1208576, 2103808]),
-            (true, true, [1036032, 1803264]),
+            (false, false, [677632, 1296128]),
+            (false, true, [625408, 1196288]),
+            (true, false, [1355008, 2591232]),
+            (true, true, [1161472, 2221312]),
         ];
         for (dual, mtp, capacities) in expected {
             for (format, capacity) in [GqaRowServingLayout::Bf16, GqaRowServingLayout::Fp8].into_iter().zip(capacities) {

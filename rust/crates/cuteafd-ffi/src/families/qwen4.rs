@@ -115,7 +115,7 @@ pub fn bms_record_name(name: &str) -> Result<Option<(bool, GqaBmsKvLayout, Qwen4
             .with_context(|| format!("{name}: unknown BMS staging seal tag {tag}"))?;
         return Ok(Some((is_moe, bms, Qwen4BmsProgram::SealStaging)));
     }
-    if let Some(tag) = op.strip_prefix("attn_post_kv_") {
+    if let Some(tag) = op.strip_prefix("attn_post_c_kv_") {
         let Some(bms) = parse_qwen_bms_tag(name, tag)? else { return Ok(None); };
         return Ok(Some((is_moe, bms, Qwen4BmsProgram::Writer)));
     }
@@ -136,7 +136,7 @@ pub fn integer_record_name(name: &str) -> Result<Option<(GqaRowIntKvLayout, Opti
     if bms_record_name(name)?.is_some() {
         return Ok(None);
     }
-    let (tag, capacity) = if let Some(tag) = name.strip_prefix("qwen4_attn_post_kv_") {
+    let (tag, capacity) = if let Some(tag) = name.strip_prefix("qwen4_attn_post_c_kv_") {
         (tag, None)
     } else if let Some(stem) = name.strip_prefix("qwen4_sparse_gqa_kv_") {
         let (tag, suffix) = stem.rsplit_once("_m").with_context(|| format!("{name}: missing sparse reader capacity"))?;
@@ -189,7 +189,7 @@ fn validate_bms_entry(name: &str, entry: &Value, is_moe: bool, bms: GqaBmsKvLayo
                 );
             } else {
                 ensure!(
-                    entry["op"] == "attn_post"
+                    entry["op"] == "attn_post_c"
                         && entry["params"]["max_rows"] == 4096
                         && entry["params"]["kv_format"] == bms.label()
                         && entry["params"].get("route").is_none(),
@@ -211,6 +211,7 @@ fn validate_bms_entry(name: &str, entry: &Value, is_moe: bool, bms: GqaBmsKvLayo
                 && geometry["head_dim"] == head_dim
                 && geometry["page_rows"] == KV_BMS_SEAL_ROWS
                 && geometry["max_rows"] == 4096
+                && geometry["tail_bytes"] == 784
                 && geometry.get("route").is_none()
                 && geometry.get("live_rows").is_none(),
                 "{name}: BMS sparse writer geometry differs");
@@ -231,9 +232,11 @@ fn validate_bms_entry(name: &str, entry: &Value, is_moe: bool, bms: GqaBmsKvLayo
                 ("proj", "bfloat16", &proj, "in"), ("q_norm", "bfloat16", "[256]", "in"),
                 ("k_norm", "bfloat16", "[256]", "in"), ("iq_norm", "bfloat16", "[128]", "in"),
                 ("ik_norm", "bfloat16", "[128]", "in"), ("rope_positions", "int32", "[rows,3]", "in"),
-                ("block_rope_positions", "int32", "[rows,3]", "in"), ("kv_slots", "int64", "[rows]", "in"),
-                ("pool_slots", "int64", "[rows]", "in"), ("kv_cache", "uint8", &page, "inout"),
-                ("token_keys", "bfloat16", "[record_slots,128]", "inout"),
+                ("block_rope_positions", "int32", "[rows,3]", "in"), ("positions", "int64", "[rows]", "in"),
+                ("kv_slots", "int64", "[rows]", "in"), ("pool_slots", "int64", "[rows]", "in"),
+                ("state_slots", "int32", "[rows]", "in"), ("seq_first", "int32", "[rows]", "in"),
+                ("kv_cache", "uint8", &page, "inout"), ("tails", "uint8", "[slots,784]", "inout"),
+                ("replay", "bfloat16", "[replay_rows,128]", "out"),
                 ("index_cache", "bfloat16", "[pool_slots,128]", "inout"),
                 ("query", "bfloat16", &query, "out"), ("gate", "bfloat16", &gate, "out"),
                 ("index_q", "bfloat16", "[rows,4,128]", "out"),
@@ -249,6 +252,7 @@ fn validate_bms_entry(name: &str, entry: &Value, is_moe: bool, bms: GqaBmsKvLayo
             }
             let scalars = &[
                 ("rows", "int32"),
+                ("spec", "int32"),
                 ("staging_slot_stride", "int64"),
                 ("launch_rows_stride", "int64"),
             ];
@@ -370,13 +374,14 @@ pub fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
         "{name}: integer sparse KV geometry or capacity differs");
     let page = format!("[pages,{}]", 64 * bytes);
     let operands: &[(&str, &str, &str, &str)] = if writer {
-        ensure!(entry["op"] == "attn_post" && geometry["page_rows"] == 64
+        ensure!(entry["op"] == "attn_post_c" && geometry["page_rows"] == 64 && geometry["tail_bytes"] == 784
             && geometry.get("route").is_none() && entry["params"].get("route").is_none(), "{name}: native writer layout differs");
         &[("proj","bfloat16","[rows,13952]","in"), ("q_norm","bfloat16","[256]","in"),
           ("k_norm","bfloat16","[256]","in"), ("iq_norm","bfloat16","[128]","in"), ("ik_norm","bfloat16","[128]","in"),
           ("rope_positions","int32","[rows,3]","in"), ("block_rope_positions","int32","[rows,3]","in"),
-          ("kv_slots","int64","[rows]","in"), ("pool_slots","int64","[rows]","in"), ("kv_cache","uint8",&page,"inout"),
-          ("token_keys","bfloat16","[record_slots,128]","inout"), ("index_cache","bfloat16","[pool_slots,128]","inout"),
+          ("positions","int64","[rows]","in"), ("kv_slots","int64","[rows]","in"), ("pool_slots","int64","[rows]","in"),
+          ("state_slots","int32","[rows]","in"), ("seq_first","int32","[rows]","in"), ("kv_cache","uint8",&page,"inout"),
+          ("tails","uint8","[slots,784]","inout"), ("replay","bfloat16","[replay_rows,128]","out"), ("index_cache","bfloat16","[pool_slots,128]","inout"),
           ("query","bfloat16","[rows,24,256]","out"), ("gate","bfloat16","[rows,6144]","out"),
           ("index_q","bfloat16","[rows,4,128]","out")]
     } else {
@@ -387,7 +392,7 @@ pub fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
           ("page_table","int32","[rows|1,table_stride]","in"), ("indices","int32","[rows,2112]","in"),
           ("out","bfloat16","[rows,6144]","out"), ("scratch","uint8","[sparse_gqa_scratch_bytes]","scratch")]
     };
-    let scalars: &[&str] = if writer { &["rows"] } else { &["rows", "table_width", "table_stride", "plan_rows"] };
+    let scalars: &[&str] = if writer { &["rows", "spec"] } else { &["rows", "table_width", "table_stride", "plan_rows"] };
     crate::programs::validate_integer_record_operands(name, entry, operands, scalars)
 }
 
@@ -407,14 +412,14 @@ mod tests {
         let page_shape = format!("[pages,{}]", page.stride());
         let staging_shape = format!("[staging_slots,64,{c}]");
         let launch_shape = format!("[rows,{c}]");
-        let writer_name = format!("{prefix}_attn_post_kv_{tag}");
+        let writer_name = format!("{prefix}_attn_post_c_kv_{tag}");
         let writer = json!({
             "name": writer_name, "family": prefix,
-            "op": if is_moe { format!("attn_post_kv_{tag}") } else { "attn_post".into() },
+            "op": if is_moe { format!("attn_post_c_kv_{tag}") } else { "attn_post_c".into() },
             "params": { "max_rows": 4096, "kv_format": bms.label() },
             "capacity_rows": 4096,
             "geometry": {
-                "heads": heads, "kv_heads": 2, "head_dim": 256, "page_rows": 64, "max_rows": 4096,
+                "heads": heads, "kv_heads": 2, "head_dim": 256, "page_rows": 64, "max_rows": 4096, "tail_bytes": 784,
                 "kv_format": bms.label(), "kv_cache": bms.label(), "record_bytes": page.record,
                 "header_bytes": page.header, "page_stride_bytes": page.stride(),
                 "bms_version": 1, "kv_bms_page_version": 1,
@@ -428,10 +433,14 @@ mod tests {
                 {"name": "ik_norm", "dtype": "bfloat16", "shape": "[128]", "role": "in"},
                 {"name": "rope_positions", "dtype": "int32", "shape": "[rows,3]", "role": "in"},
                 {"name": "block_rope_positions", "dtype": "int32", "shape": "[rows,3]", "role": "in"},
+                {"name": "positions", "dtype": "int64", "shape": "[rows]", "role": "in"},
                 {"name": "kv_slots", "dtype": "int64", "shape": "[rows]", "role": "in"},
                 {"name": "pool_slots", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                {"name": "state_slots", "dtype": "int32", "shape": "[rows]", "role": "in"},
+                {"name": "seq_first", "dtype": "int32", "shape": "[rows]", "role": "in"},
                 {"name": "kv_cache", "dtype": "uint8", "shape": page_shape, "role": "inout"},
-                {"name": "token_keys", "dtype": "bfloat16", "shape": "[record_slots,128]", "role": "inout"},
+                {"name": "tails", "dtype": "uint8", "shape": "[slots,784]", "role": "inout"},
+                {"name": "replay", "dtype": "bfloat16", "shape": "[replay_rows,128]", "role": "out"},
                 {"name": "index_cache", "dtype": "bfloat16", "shape": "[pool_slots,128]", "role": "inout"},
                 {"name": "query", "dtype": "bfloat16", "shape": format!("[rows,{heads},256]"), "role": "out"},
                 {"name": "gate", "dtype": "bfloat16", "shape": format!("[rows,{gate_width}]"), "role": "out"},
@@ -442,6 +451,7 @@ mod tests {
             ],
             "scalars": [
                 {"name": "rows", "type": "int32"},
+                {"name": "spec", "type": "int32"},
                 {"name": "staging_slot_stride", "type": "int64"},
                 {"name": "launch_rows_stride", "type": "int64"},
             ]
@@ -582,7 +592,7 @@ mod tests {
         }
         // Rotated `i8_i4mr`, rotated sealer symbols, and m128 BMS readers stay refused fail-closed.
         for bad in [
-            "qwen4_attn_post_kv_i8_i4mr", "qwen4moe_attn_post_kv_i8_i4mr",
+            "qwen4_attn_post_c_kv_i8_i4mr", "qwen4moe_attn_post_c_kv_i8_i4mr",
             "qwen4_sparse_gqa_kv_i8_i4mr_m64", "qwen4moe_sparse_gqa_kv_i8_i4mr_m4096",
             "qwen4_bms_seal_kv_i4mr", "qwen4moe_bms_seal_kv_i4mr",
             "qwen4_bms_seal_from_kv_i4mr", "qwen4moe_bms_seal_from_kv_i8_i4mr",
@@ -607,14 +617,14 @@ mod tests {
             let page_shape = format!("[pages,{}]", page.stride());
             let staging_shape = format!("[staging_slots,64,{c}]");
             let launch_shape = format!("[rows,{c}]");
-            let writer_name = format!("{prefix}_attn_post_kv_i4mr");
+            let writer_name = format!("{prefix}_attn_post_c_kv_i4mr");
             let writer = json!({
                 "name": writer_name, "family": prefix,
-                "op": if is_moe { "attn_post_kv_i4mr" } else { "attn_post" },
+                "op": if is_moe { "attn_post_c_kv_i4mr" } else { "attn_post_c" },
                 "params": { "max_rows": 4096, "kv_format": "i4mr" },
                 "capacity_rows": 4096,
                 "geometry": {
-                    "heads": heads, "kv_heads": 2, "head_dim": 256, "page_rows": 64, "max_rows": 4096,
+                    "heads": heads, "kv_heads": 2, "head_dim": 256, "page_rows": 64, "max_rows": 4096, "tail_bytes": 784,
                     "kv_format": "i4mr", "base_layout": "i4m", "kv_cache": "i4mr",
                     "record_bytes": page.record, "header_bytes": page.header,
                     "page_stride_bytes": page.stride(), "bms_version": 1, "kv_bms_page_version": 1,
@@ -629,10 +639,14 @@ mod tests {
                     {"name": "ik_norm", "dtype": "bfloat16", "shape": "[128]", "role": "in"},
                     {"name": "rope_positions", "dtype": "int32", "shape": "[rows,3]", "role": "in"},
                     {"name": "block_rope_positions", "dtype": "int32", "shape": "[rows,3]", "role": "in"},
+                    {"name": "positions", "dtype": "int64", "shape": "[rows]", "role": "in"},
                     {"name": "kv_slots", "dtype": "int64", "shape": "[rows]", "role": "in"},
                     {"name": "pool_slots", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                    {"name": "state_slots", "dtype": "int32", "shape": "[rows]", "role": "in"},
+                    {"name": "seq_first", "dtype": "int32", "shape": "[rows]", "role": "in"},
                     {"name": "kv_cache", "dtype": "uint8", "shape": page_shape, "role": "inout"},
-                    {"name": "token_keys", "dtype": "bfloat16", "shape": "[record_slots,128]", "role": "inout"},
+                    {"name": "tails", "dtype": "uint8", "shape": "[slots,784]", "role": "inout"},
+                    {"name": "replay", "dtype": "bfloat16", "shape": "[replay_rows,128]", "role": "out"},
                     {"name": "index_cache", "dtype": "bfloat16", "shape": "[pool_slots,128]", "role": "inout"},
                     {"name": "query", "dtype": "bfloat16", "shape": format!("[rows,{heads},256]"), "role": "out"},
                     {"name": "gate", "dtype": "bfloat16", "shape": format!("[rows,{gate_width}]"), "role": "out"},
@@ -645,6 +659,7 @@ mod tests {
                 ],
                 "scalars": [
                     {"name": "rows", "type": "int32"},
+                    {"name": "spec", "type": "int32"},
                     {"name": "staging_slot_stride", "type": "int64"},
                     {"name": "launch_rows_stride", "type": "int64"},
                 ]
@@ -711,17 +726,17 @@ mod tests {
 
     #[test]
     fn native_live_float_programs_and_unexported_integer_twins_are_distinct() -> Result<()> {
-        for name in ["qwen4_attn_post_live", "qwen4_sparse_gqa_m64_live", "qwen4_attn_post_kv_fp8_live",
+        for name in ["qwen4_attn_post_c_live", "qwen4_sparse_gqa_m64_live", "qwen4_attn_post_c_kv_fp8_live",
             "qwen4_sparse_gqa_kv_fp8_m128_live"] {
             assert_eq!(integer_record_name(name)?, None);
         }
         // Writer tags include the unsupported _live suffix. Reader names
         // are refused earlier because their capacity ends in _live.
         for (name, reason) in [
-            ("qwen4_attn_post_kv_i8_live", "unknown sparse KV record tag i8_live"),
+            ("qwen4_attn_post_c_kv_i8_live", "unknown sparse KV record tag i8_live"),
             ("qwen4_sparse_gqa_kv_i8_m64_live", "invalid sparse reader capacity"),
             ("qwen4_sparse_gqa_kv_i8_i4_m128_live", "invalid sparse reader capacity"),
-            ("qwen4_attn_post_kv_i4_live", "unknown sparse KV record tag i4_live"),
+            ("qwen4_attn_post_c_kv_i4_live", "unknown sparse KV record tag i4_live"),
         ] {
             let err = integer_record_name(name).expect_err(name);
             assert_eq!(err.to_string(), format!("{name}: {reason}"));

@@ -2,7 +2,7 @@
 //! `_qwen4_attention_kernels.py`):
 //! - unrotated `GQA_KV_CACHE=i4m` / `i8:i4m` pages (64 K1 records + 4 `sealkv_i4` headers per
 //!   page; 4 pages per 256-row allocation unit);
-//! - five required AOT exports per prefix (`qwen4_` / `qwen4moe_`): `attn_post`, `sparse_gqa`
+//! - five required AOT exports per prefix (`qwen4_` / `qwen4moe_`): `attn_post_c`, `sparse_gqa`
 //!   (`_m64`, `_m4096` only — no `_m128`), `bms_seal` (`mode="staging"`), and `bms_seal_from`
 //!   (`mode="launch_rows"`), checked early before weight load via [`require_programs`];
 //! - per-rank named device owners (`kv bms open pages`, `kv bms launch rows`, `kv bms seal list`,
@@ -74,9 +74,9 @@ pub(super) fn seal_owner(cfg: &Qwen4Config, layout: GqaRowServingLayout) -> Resu
     })
 }
 
-/// Compute `staging_slots: [rows] i32` for one `attn_post` launch (SparkInfer Option (a)):
+/// Compute `staging_slots: [rows] i32` for one `attn_post_c` launch (SparkInfer Option (a)):
 /// - on decode/verify (`prefill == None`): every active row stages in its request slot into
-///   `staging[slot, pos % 64, :]`. SparkInfer's `attn_post` ABI requires every row sharing a
+///   `staging[slot, pos % 64, :]`. SparkInfer's `attn_post_c` ABI requires every row sharing a
 ///   non-negative `staging_slots[row] == slot` to lie on the same 64-token page (otherwise row 64
 ///   overwrites `staging[slot, 0, :]` before page 0 seals), and RFC #402 C5 (`max_verify_drafts`)
 ///   forbids a single verify launch from crossing a page boundary so every row at `p` sees pages
@@ -87,7 +87,7 @@ pub(super) fn seal_owner(cfg: &Qwen4Config, layout: GqaRowServingLayout) -> Resu
 ///   unclamped caller.
 /// - on prefill (`prefill == Some((unit, call_end))`): rows of pages sealed from staging
 ///   ([`prefill_stages`]) stage in their request slot; rows of interior complete pages pass `-1`
-///   so `attn_post` skips `staging` and writes only `launch_rows`.
+///   so `attn_post_c` skips `staging` and writes only `launch_rows`.
 pub(super) fn staging_slots(
     positions: &[i64],
     slots: &[i32],
@@ -625,7 +625,7 @@ mod tests {
                 (GqaRowServingLayout::I8I4m, "_kv_i8_i4m", "i8:i4m"),
             ] {
                 let want = vec![
-                    format!("{prefix}_attn_post{suffix}"),
+                    format!("{prefix}_attn_post_c{suffix}"),
                     format!("{prefix}_sparse_gqa{suffix}_m64"),
                     format!("{prefix}_sparse_gqa{suffix}_m4096"),
                     format!("{prefix}_bms_seal{suffix}"),
@@ -661,7 +661,7 @@ mod tests {
         assert!(out.iter().all(|&s| s == 2));
 
         // Decode/verify: every active row stages in its slot; an unclamped raw launch crossing a
-        // 64-token page for the same slot fails closed (SparkInfer `attn_post` ABI & RFC #402 C5).
+        // 64-token page for the same slot fails closed (SparkInfer `attn_post_c` ABI & RFC #402 C5).
         assert_eq!(staging_slots(&[61, 62, 63, 128, -1], &[1, 1, 1, 2, 0], None)?, vec![1, 1, 1, 2, -1]);
         assert!(staging_slots(&[63, 64], &[1, 1], None).is_err());
         Ok(())

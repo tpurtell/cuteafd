@@ -1,12 +1,13 @@
 //! Qwen hybrid prefix-cache records and exact frontier marks.
 //!
-//! Each 256-row allocation unit holds four KV/index pages and the corresponding pooled
+//! Each 256-row allocation unit holds four KV pages and the corresponding pooled
 //! block keys for every full-attention layer (including MTP when enabled). Refcounted
 //! units below the earliest writable row are shared. The remaining units are copied,
 //! including the last full unit when MTP must consume hidden(P-1) at an aligned frontier.
 //!
 //! A mark copies each GDN layer's FP32 recurrent matrix and three previous convolution
-//! inputs, plus the PLE convolution state, into compact per-owner arenas. The
+//! inputs, the PLE convolution state and every full-attention layer's index tail (the raw index
+//! keys of the block the frontier leaves open), into compact per-owner arenas. The
 //! PLE n-gram context is a pure function of the token ids: the caller recomputes it
 //! (`engine::history_of`). The capture point must be where the state is: `state_len` (a
 //! speculative verify leaves the state behind the placement until its kept rows are committed),
@@ -14,7 +15,7 @@
 //!
 //! Restores are exact frontiers only (`ReuseRule::EXACT`): recurrent state exists at the points
 //! it was captured and nowhere else. Drafting marks retain canonical MTP KV through P-2
-//! and hidden(P-1) in the mark. Shared lookup rejects predictor-incomplete marks only for
+//! and that layer's index tail with hidden(P-1) in the mark. Shared lookup rejects predictor-incomplete marks only for
 //! drafting requests. The next prompt token or sampled token closes the restored pending pair.
 //!
 //! Each logical mark preserves global-layer ordering across owner-local arenas. Copies enqueue
@@ -31,18 +32,28 @@ use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_qwen4::{families::qwen4::draft_prefix::CombinedMarks, families::qwen4::draft_prefix::CommittedInterval, families::qwen4::draft_prefix::WarmDflashContext, families::qwen4::draft_prefix::WarmRingLayout};
 
-/// Raw index-key bytes per row (BF16, 128 wide).
-const KEY_BYTES: usize = INDEX_DIM * 2;
 /// Pooled block key bytes (BF16, 128 wide), and a pool page of 64 of them.
 const BLOCK_KEY_BYTES: usize = INDEX_DIM * 2;
 const POOL_PAGE_BYTES: usize = PAGE_ROWS * BLOCK_KEY_BYTES;
+
+/// One unit's device ranges, per paged layer in global order (the MTP layer last): its records,
+/// then its pooled block keys.
+fn unit_ranges_of(paged: &[[CuteafdDeviceBuffer; 2]], unit: usize, unit_kv_bytes: usize) -> Result<Vec<[CuteafdDeviceBuffer; 2]>> {
+    paged.iter().map(|&[records, pools]| Ok([view(records, unit * unit_kv_bytes, unit_kv_bytes)?,
+        view(pools, unit * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?])).collect()
+}
+
+/// The last paged layer's (with `--mtp`, the MTP layer's) records and pooled block keys of one unit.
+fn last_layer(ranges: &[[CuteafdDeviceBuffer; 2]]) -> Result<[CuteafdDeviceBuffer; 2]> {
+    ranges.last().copied().context("unit without a paged layer")
+}
 
 use crate::shared::qwen::MarkLayout;
 
 pub struct Qwen4Prefix<'e, 'a> {
     engine: &'e Qwen4Engine<'a>,
-    /// Per paged layer: records, raw index keys, pooled block keys.
-    paged: Vec<[CuteafdDeviceBuffer; 3]>,
+    /// Per paged layer: records, pooled block keys.
+    paged: Vec<[CuteafdDeviceBuffer; 2]>,
     mark_bytes: usize,
     mark_layout: MarkLayout,
     record: cuteafd_core::PrefixIdentity,
@@ -151,7 +162,7 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         ensure!(mark.bytes > 0, "{label} without GDN state");
         let unit_kv_bytes = UNIT_PAGES * engine.kv_page_bytes;
         Ok(FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(engine.kv_format.bms_layout().is_some(), true), page_rows: UNIT_ROWS, pages: engine.pool_pages,
-            page_bytes: paged.len() * (unit_kv_bytes + UNIT_ROWS * KEY_BYTES + POOL_PAGE_BYTES),
+            page_bytes: paged.len() * (unit_kv_bytes + POOL_PAGE_BYTES),
             mark_bytes: mark.bytes, draft_bytes: 0, rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 })
     }
@@ -167,9 +178,8 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         for buffer in paged.iter().flatten().chain(&state_regions).chain(bms_regions.iter().map(|(b, _)| b)) {
             engine.state_stream(buffer.device_id)?;
         }
-        for [records, keys, pools] in &paged {
+        for [records, pools] in &paged {
             ensure!(records.bytes >= engine.pages * engine.kv_page_bytes
-                && keys.bytes >= engine.pages * PAGE_ROWS * KEY_BYTES
                 && pools.bytes >= engine.pool_pages * POOL_PAGE_BYTES, "attention cache buffers smaller than the units");
         }
         let all_regions: Vec<_> = state_regions.iter().map(|r| (r.device_id, r.bytes))
@@ -204,7 +214,7 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
 
     pub fn page_bytes(&self) -> usize {
         let unit_kv_bytes = UNIT_PAGES * self.engine.kv_page_bytes;
-        self.paged.len() * (unit_kv_bytes + UNIT_ROWS * KEY_BYTES + POOL_PAGE_BYTES)
+        self.paged.len() * (unit_kv_bytes + POOL_PAGE_BYTES)
     }
 
     pub fn slots(&self) -> usize {
@@ -227,17 +237,9 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         unsafe { self.copies.copy_d2d(copies) }
     }
 
-    /// The device ranges of one unit, per paged layer: records, raw index keys, pooled keys.
-    fn unit_ranges(&self, unit: u32) -> Result<Vec<CuteafdDeviceBuffer>> {
-        let unit = unit as usize;
-        let unit_kv_bytes = UNIT_PAGES * self.engine.kv_page_bytes;
-        let mut out = Vec::with_capacity(3 * self.paged.len());
-        for &[records, keys, pools] in &self.paged {
-            out.push(view(records, unit * unit_kv_bytes, unit_kv_bytes)?);
-            out.push(view(keys, unit * UNIT_ROWS * KEY_BYTES, UNIT_ROWS * KEY_BYTES)?);
-            out.push(view(pools, unit * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?);
-        }
-        Ok(out)
+    /// The device ranges of one unit, per paged layer: records, pooled keys.
+    fn unit_ranges(&self, unit: u32) -> Result<Vec<[CuteafdDeviceBuffer; 2]>> {
+        unit_ranges_of(&self.paged, unit as usize, UNIT_PAGES * self.engine.kv_page_bytes)
     }
 
     pub fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
@@ -455,7 +457,7 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
         let bms = self.engine.kv_format.bms_layout().is_some();
         let unit_kv_bytes = UNIT_PAGES * self.engine.kv_page_bytes;
         let mut copies = Copies::new();
-        for &[records, keys, pools] in &self.paged {
+        for &[records, pools] in &self.paged {
             if bms {
                 let full_pages = copy.rows / PAGE_ROWS;
                 let rem = copy.rows % PAGE_ROWS;
@@ -482,8 +484,6 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
                 self.copy(&mut copies, view(records, copy.to as usize * UNIT_ROWS * row, copy.rows * row)?,
                     view(records, copy.from as usize * UNIT_ROWS * row, copy.rows * row)?)?;
             }
-            self.copy(&mut copies, view(keys, copy.to as usize * UNIT_ROWS * KEY_BYTES, copy.rows * KEY_BYTES)?,
-                view(keys, copy.from as usize * UNIT_ROWS * KEY_BYTES, copy.rows * KEY_BYTES)?)?;
             // The complete blocks' pooled keys.
             if blocks > 0 {
                 let (from, to) = (copy.from as usize * POOL_PAGE_BYTES, copy.to as usize * POOL_PAGE_BYTES);
@@ -499,7 +499,7 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
     }
 
     fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
-        self.unit_ranges(page).unwrap_or_default().into_iter()
+        self.unit_ranges(page).unwrap_or_default().into_iter().flatten()
             .map(|b| DeviceRange { addr: b.ptr as u64, bytes: b.bytes }).collect()
     }
 
@@ -564,7 +564,7 @@ fn download(engine: &Qwen4Engine<'_>, range: CuteafdDeviceBuffer) -> Result<Vec<
     Ok(bytes)
 }
 
-/// Every byte of state slot `slot` (GDN conv and recurrent state per layer, PLE conv state).
+/// Every byte of state slot `slot` (GDN conv and recurrent state per layer, PLE conv state, index tails).
 fn slot_state(engine: &Qwen4Engine<'_>, slot: i32) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for region in engine.slot_regions(usize::try_from(slot)?) {
@@ -573,7 +573,7 @@ fn slot_state(engine: &Qwen4Engine<'_>, slot: i32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Every paged byte of `placement`'s first `len` rows (records and raw keys of each row, pooled
+/// Every paged byte of `placement`'s first `len` rows (the records of each row, pooled
 /// keys of each complete block), layer by layer, in position order. Without the MTP layer's
 /// pages: a restored sequence's MTP history is the writer's (drafts only).
 fn paged_rows(family: &Qwen4Prefix<'_, '_>, placement: &Qwen4Placement, len: usize) -> Result<Vec<u8>> {
@@ -583,7 +583,7 @@ fn paged_rows(family: &Qwen4Prefix<'_, '_>, placement: &Qwen4Placement, len: usi
     for (u, &unit) in placement.units.iter().enumerate().take(len.div_ceil(UNIT_ROWS)) {
         let rows = (len - u * UNIT_ROWS).min(UNIT_ROWS);
         let unit_blocks = (blocks.saturating_sub(u * PAGE_ROWS)).min(PAGE_ROWS);
-        for ranges in family.unit_ranges(unit)?.chunks_exact(3).take(layers) {
+        for ranges in family.unit_ranges(unit)?.iter().take(layers) {
             if family.engine.kv_format.bms_layout().is_some() {
                 let raw = download(family.engine, ranges[0])?;
                 let full_pages = rows / PAGE_ROWS;
@@ -599,8 +599,7 @@ fn paged_rows(family: &Qwen4Prefix<'_, '_>, placement: &Qwen4Placement, len: usi
             } else {
                 out.extend_from_slice(&download(family.engine, ranges[0])?[..rows * family.engine.kv_record_bytes]);
             }
-            out.extend_from_slice(&download(family.engine, ranges[1])?[..rows * KEY_BYTES]);
-            out.extend_from_slice(&download(family.engine, ranges[2])?[..unit_blocks * BLOCK_KEY_BYTES]);
+            out.extend_from_slice(&download(family.engine, ranges[1])?[..unit_blocks * BLOCK_KEY_BYTES]);
         }
     }
     Ok(out)
@@ -614,19 +613,18 @@ pub fn packed_state(engine: &Qwen4Engine<'_>, placement: &Qwen4Placement) -> Res
         let frontier = placement.mtp_frontier.get();
         bytes.extend(frontier.to_le_bytes());
         bytes.push(u8::from(placement.mtp_snapshot_pending.get()));
+        let slot = usize::try_from(placement.slot)?;
+        bytes.extend(download(engine, engine.mtp_tail_region(slot).context("Qwen MTP index tail")?)?);
         if placement.mtp_snapshot_pending.get() {
-            let pending = engine.snapshot_regions(usize::try_from(placement.slot)?)
-                .last().copied().context("Qwen MTP pending snapshot region")?;
+            let pending = engine.snapshot_regions(slot).last().copied().context("Qwen MTP pending snapshot region")?;
             bytes.extend(download(engine, pending)?);
         }
         for (u, &unit) in placement.units.iter().enumerate().take(frontier.div_ceil(UNIT_ROWS)) {
             let rows = (frontier - u * UNIT_ROWS).min(UNIT_ROWS);
             let blocks = (frontier / BLOCK).saturating_sub(u * PAGE_ROWS).min(PAGE_ROWS);
-            let ranges = family.unit_ranges(unit)?;
-            let mtp = &ranges[ranges.len() - 3..];
+            let mtp = last_layer(&family.unit_ranges(unit)?)?;
             bytes.extend_from_slice(&download(engine, mtp[0])?[..rows * engine.kv_record_bytes]);
-            bytes.extend_from_slice(&download(engine, mtp[1])?[..rows * KEY_BYTES]);
-            bytes.extend_from_slice(&download(engine, mtp[2])?[..blocks * BLOCK_KEY_BYTES]);
+            bytes.extend_from_slice(&download(engine, mtp[1])?[..blocks * BLOCK_KEY_BYTES]);
         }
     }
     Ok(bytes)
@@ -717,10 +715,8 @@ fn drafting_resume_check(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>,
         for (index, &unit) in placement.units.iter().enumerate().take(at.div_ceil(UNIT_ROWS)) {
             let rows = (at - 1).saturating_sub(index * UNIT_ROWS).min(UNIT_ROWS);
             let blocks = ((at - 1) / BLOCK).saturating_sub(index * PAGE_ROWS).min(PAGE_ROWS);
-            let ranges = family.unit_ranges(unit)?;
-            let mtp = &ranges[ranges.len() - 3..];
-            for (range, len) in [(mtp[0], rows * engine.kv_record_bytes), (mtp[1], rows * KEY_BYTES),
-                (mtp[2], blocks * BLOCK_KEY_BYTES)] {
+            let mtp = last_layer(&family.unit_ranges(unit)?)?;
+            for (range, len) in [(mtp[0], rows * engine.kv_record_bytes), (mtp[1], blocks * BLOCK_KEY_BYTES)] {
                 out.extend_from_slice(&download(engine, range)?[..len]);
             }
         }
@@ -775,8 +771,7 @@ fn drafting_resume_check(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>,
     ensure!(restored.resume == at, "Qwen drafting reader missed its predictor-complete turn");
     ensure!(canonical(&restored.placement)? == expected, "Qwen shared drafting cache hit differs from cold MTP state");
     let pending_row = |placement: &Qwen4Placement| -> Result<Vec<u8>> {
-        let ranges = family.unit_ranges(placement.units[(at - 1) / UNIT_ROWS])?;
-        let records = ranges[ranges.len() - 3];
+        let [records, _] = last_layer(&family.unit_ranges(placement.units[(at - 1) / UNIT_ROWS])?)?;
         let offset = (at - 1) % UNIT_ROWS * engine.kv_record_bytes;
         download(engine, view(records, offset, engine.kv_record_bytes)?)
     };
@@ -915,18 +910,14 @@ fn resume_case(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>, allocator
     Ok(marks_identical == repeat && identical == repeat)
 }
 
-/// The full-attention K|V rows with their BF16 index keys, GDN and PLE state in the marks,
+/// The full-attention K|V rows with their BF16 pooled block keys, the GDN and PLE state and the raw
+/// index keys of the open block in the marks,
 /// owned by whole layers across `owners` attention owners; with `--mtp` the MTP layer's pages
 /// ride in the same rows.
 fn identity(architecture: cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture, kv: cuteafd_core::GqaRowServingLayout, kv_heads: usize, head_dim: usize, mtp: bool, owners: usize)
     -> cuteafd_core::PrefixIdentity {
     let records = cuteafd_core::KvRecords::gqa_serving_rows(kv, kv_heads, head_dim);
-    use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
-    let schema = match architecture {
-        Qwen4Architecture::FlashNext => "qwen4_index_bf16_gdn_ple_v1",
-        Qwen4Architecture::Moe => "qwen4_moe_index_bf16_gdn_ple_v1",
-    };
-    cuteafd_core::PrefixIdentity::new(schema, records)
+    cuteafd_core::PrefixIdentity::new(architecture.prefix_schema(), records)
         .with_draft(mtp.then_some(cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp, records)))
         .with_split(cuteafd_core::KvSplit::layers(owners))
 }
@@ -944,6 +935,29 @@ mod identity_tests {
             assert!(!bad.valid_predictors(true));
         }
         assert!(!mark(&[255], true).valid_predictors(false));
+    }
+
+    /// A snapshot that still pages its raw index keys has no tails: its name is refused.
+    #[test]
+    fn snapshots_with_paged_raw_index_keys_have_another_name() {
+        use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture::{FlashNext, Moe};
+        for (arch, old) in [(FlashNext, "qwen4_index_bf16_gdn_ple_v1"), (Moe, "qwen4_moe_index_bf16_gdn_ple_v1")] {
+            let now = super::identity(arch, cuteafd_core::GqaRowServingLayout::Fp8, 2, 256, true, 1);
+            let stored = cuteafd_core::PrefixIdentity { schema: old, ..now };
+            assert_ne!(stored, now);
+            assert!(now.to_string().contains("index_compact"), "{now}");
+        }
+    }
+
+    /// The loader's warm DFlash2 target records are the runtime's own Qwen4 MoE identity
+    /// (combined_mark_layout refuses any other at start), for every unrotated format.
+    #[test]
+    fn warm_dflash2_target_records_match_the_runtime_identity() {
+        use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I8, I8I4, I4};
+        use cuteafd_loader_qwen4::families::qwen4::{config::Qwen4Architecture::Moe, draft_prefix::warm_target_records};
+        for format in [Bf16, Fp8, I8, I8I4, I4] {
+            assert_eq!(warm_target_records(format, 2, 256), super::identity(Moe, format, 2, 256, false, 1), "{format:?}");
+        }
     }
 
     #[test]
@@ -974,6 +988,34 @@ mod identity_tests {
 mod tests {
     use super::super::engine::Qwen4Placement;
     use cuteafd_loader_qwen4::families::qwen4::NgramHistory;
+
+    /// The resume checks read the MTP layer's records of the unit holding row P-1, the last of a unit's
+    /// per-layer ranges (fn-b1 of #945 took the layer before it, a 16 KiB pool page, at P = 2048).
+    #[test]
+    fn last_layer_is_the_mtp_layers_records_and_pooled_keys() -> anyhow::Result<()> {
+        use super::{last_layer, unit_ranges_of, view, CuteafdDeviceBuffer, POOL_PAGE_BYTES, UNIT_ROWS};
+        // Flash Next fp8 rows (2 x 256 K|V + scales), 12 target layers and the MTP layer, 2752-row
+        // prefill chunks over a 32768-token pool.
+        let (record, layers, units) = (1040, 13, 32768 / UNIT_ROWS);
+        let unit_kv_bytes = UNIT_ROWS * record;
+        let paged: Vec<[CuteafdDeviceBuffer; 2]> = (0..layers).map(|layer| {
+            let at = |base: usize, bytes: usize| CuteafdDeviceBuffer {
+                ptr: ((layer + 1) << 40 | base << 36) as *mut std::ffi::c_void, bytes, device_id: 0, ..Default::default() };
+            [at(1, units * unit_kv_bytes), at(2, units * POOL_PAGE_BYTES)]
+        }).collect();
+        for frontier in [2048, 2049, 2050, 2051, 2752, 2753, 3263, 4096, 5504, 8192, 32768] {
+            let unit = (frontier - 1) / UNIT_ROWS;
+            let ranges = unit_ranges_of(&paged, unit, unit_kv_bytes)?;
+            assert_eq!(ranges.len(), layers);
+            let [records, pools] = last_layer(&ranges)?;
+            let mtp = paged[layers - 1];
+            assert_eq!((records.ptr as usize, records.bytes), (mtp[0].ptr as usize + unit * unit_kv_bytes, unit_kv_bytes));
+            assert_eq!((pools.ptr as usize, pools.bytes), (mtp[1].ptr as usize + unit * POOL_PAGE_BYTES, POOL_PAGE_BYTES));
+            let row = view(records, (frontier - 1) % UNIT_ROWS * record, record)?;
+            assert_eq!(row.ptr as usize, mtp[0].ptr as usize + (frontier - 1) * record);
+        }
+        Ok(())
+    }
 
     #[test]
     fn dflash2_runtime_mark_regions_follow_target_in_one_owner() -> anyhow::Result<()> {

@@ -210,7 +210,7 @@ pub const KEY_BYTES: usize = 512;
 /// One sequence's index tail in one MLA layer (`TAIL_BYTES` of the fork's `_glmf_kernels.py`):
 /// an i32 row count (0..=3), 12 zero bytes, then the key | gate rows of its open pool, zero
 /// past the count.
-pub const TAIL_BYTES: usize = 16 + 3 * KEY_BYTES;
+pub const TAIL_BYTES: usize = cuteafd_loader_placement::serving_capacity::index_tail_bytes(KEY_BYTES as u64) as usize;
 
 #[derive(Debug, Clone)]
 struct LiveDecodeCaps {
@@ -1492,8 +1492,12 @@ fn mla_prefill_head_widths(heads: usize, layers: impl IntoIterator<Item = (GlmNe
 
 /// Zero resident MLA layers have no compact tails, and no zero-layer divisor.
 fn compact_index_extents(index: IndexCache, mla_layers: usize, slots: usize, rows: usize) -> Option<(usize, usize)> {
-    (index == IndexCache::Compact && mla_layers > 0)
-        .then(|| (mla_layers * slots * TAIL_BYTES, mla_layers * rows * KEY_BYTES))
+    (index == IndexCache::Compact).then(|| tail_layout(mla_layers, slots).pool_bytes(rows)).flatten()
+}
+
+/// The shared tail layout over GLM Flash's key | gate rows.
+fn tail_layout(layers: usize, slots: usize) -> crate::shared::index_tail::IndexTailLayout {
+    crate::shared::index_tail::IndexTailLayout { layers, slots, row_bytes: KEY_BYTES }
 }
 
 /// One GPU's caches. Per MLA layer (None for KDA): the latent record pool and its DSA index
@@ -5193,16 +5197,15 @@ impl<'a> GlmfEngine<'a> {
                 let ordinal = caches.mla_ordinal[index].context("MLA layer without an ordinal")?;
                 let recorded = replay_rows_of(cap);
                 ensure!(!tables.spec || t <= recorded, "a speculative step of {t} rows exceeds the replay record");
-                // SAFETY: ordinal < MLA layers and the records hold `decode_rows` >= `recorded` rows per
-                // layer: both regions lie inside their pools.
-                let (tails, record) = unsafe { (tails.buffer.ptr.cast::<u8>().add(ordinal * self.slots * TAIL_BYTES),
-                    records.buffer.ptr.cast::<u8>().add(ordinal * recorded * KEY_BYTES)) };
+                let layout = tail_layout(caches.mla_ordinal.iter().flatten().count(), self.slots);
+                let (tails, record) = (layout.layer(tails.buffer, ordinal)?.ptr,
+                    layout.record(records.buffer, ordinal, recorded)?.ptr);
                 self.run_on(rank, false, &format!("index_producer_c_{cap}"), &[("x", x), ("q_resid", q_resid),
                     ("pool_slots", pool_slots), ("positions", positions),
                     ("kda_slots", row_at(&w.kda_slots, first, 4)), ("seq_first", row_at(&w.seq_first, first, 4)),
                     ("w_iq", layer.ptr("w_iq")?), ("w_ik", layer.ptr("w_ik")?), ("k_norm_w", layer.ptr("k_norm_w")?),
-                    ("k_norm_b", layer.ptr("k_norm_b")?), ("ape", layer.ptr("ape")?), ("tails", tails.cast()),
-                    ("replay", record.cast()), ("index_cache", pools), ("q_fp8", q_fp8),
+                    ("k_norm_b", layer.ptr("k_norm_b")?), ("ape", layer.ptr("ape")?), ("tails", tails),
+                    ("replay", record), ("index_cache", pools), ("q_fp8", q_fp8),
                     ("head_weights", head_weights), ("scratch", w.scratch.buffer.ptr)],
                     &[rows, Scalar::I32(i32::from(tables.spec))])
             }

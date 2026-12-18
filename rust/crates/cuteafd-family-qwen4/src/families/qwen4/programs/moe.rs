@@ -20,12 +20,13 @@ pub(super) fn required(layout: cuteafd_core::GqaRowServingLayout) -> Vec<String>
     use FixedProgram::*;
     let arch = Qwen4Architecture::Moe;
     let mut names: Vec<_> = [HcPre, HcPostPre, HcPost, Head, Feedback, Shared, Add, Scores,
-        AddPostNorm, HcNormed, RouterPartials, IndexExpand, PleFp8, GdnCommit, GdnCommit128, PleCommit, PleCommit128].into_iter()
+        AddPostNorm, HcNormed, RouterPartials, IndexExpand, PleFp8, GdnCommit, GdnCommit128, IndexCommit, IndexCommit128,
+        PleCommit, PleCommit128].into_iter()
         .map(|program| program.name(arch).to_owned()).collect();
     let prefix = prefix(arch);
     let record = layout.program_suffix();
     let is_bms = layout.bms_layout().is_some();
-    names.push(format!("{prefix}attn_post{record}"));
+    names.push(format!("{prefix}attn_post_c{record}"));
     for cap in ["m64", "m128", "m4096"] {
         for op in ["gdn", "attn_projection", "attn_o", "index_topk"] {
             names.push(format!("{prefix}{op}_{cap}"));
@@ -73,6 +74,7 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         ("ple_fp8", None) => ("streams ids table scale w_kv norm_key norm_query norm_conv conv_w conv_state slots seq_first replay scratch", b"ii", 4096),
         ("ple_commit", None | Some(128)) => ("conv_state replay tables", b"i", cap.unwrap_or(64)),
         ("gdn_commit", None | Some(128)) => ("state conv_state replay tables", b"iii", cap.unwrap_or(64)),
+        ("index_commit", None | Some(128)) => ("tails replay tables", b"iii", cap.unwrap_or(64)),
         ("gdn", Some(rows @ (64 | 128))) => ("x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out replay scratch", b"ii", rows),
         ("gdn", Some(4096)) => ("x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out scratch", b"i", 4096),
         // MC compact core (#610): GDN over trellis-projected qkv | z rows, and the row stages
@@ -85,17 +87,17 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
         ("shared_gate", None) => ("logit down out", b"i", 4096),
         ("attn_projection", Some(rows)) => ("x w_in scratch", b"i", rows),
         ("attn_o", Some(rows)) => ("attn gate w_o out scratch", b"i", rows),
-        ("attn_post", None) if is_rotated_i4mr => (
-            "proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions kv_slots pool_slots kv_cache token_keys index_cache query gate index_q staging staging_slots launch_rows k_signs v_signs",
-            b"ill",
+        ("attn_post_c", None) if is_rotated_i4mr => (
+            "proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions positions kv_slots pool_slots state_slots seq_first kv_cache tails replay index_cache query gate index_q staging staging_slots launch_rows k_signs v_signs",
+            b"iill",
             4096,
         ),
-        ("attn_post", None) if is_bms => (
-            "proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions kv_slots pool_slots kv_cache token_keys index_cache query gate index_q staging staging_slots launch_rows",
-            b"ill",
+        ("attn_post_c", None) if is_bms => (
+            "proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions positions kv_slots pool_slots state_slots seq_first kv_cache tails replay index_cache query gate index_q staging staging_slots launch_rows",
+            b"iill",
             4096,
         ),
-        ("attn_post", None) if record.is_some() => ("proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions kv_slots pool_slots kv_cache token_keys index_cache query gate index_q", b"i", 4096),
+        ("attn_post_c", None) if record.is_some() => ("proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions positions kv_slots pool_slots state_slots seq_first kv_cache tails replay index_cache query gate index_q", b"ii", 4096),
         ("index_expand", None) => ("positions blocks indices lengths", b"i", 4096),
         ("index_topk", Some(rows)) => ("index_q positions index_cache page_table output_indices scratch", b"ii", rows),
         ("sparse_gqa", Some(rows @ (64 | 4096))) if is_rotated_i4mr => ("query kv_cache positions page_table indices out scratch v_signs", b"iiii", rows),
@@ -107,7 +109,7 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
     };
     let is_live = spec.name.ends_with("_live");
     ensure!(
-        !is_live || (!is_bms && !matches!(stem, "ple_commit" | "gdn_commit" | "bms_seal" | "bms_seal_from")),
+        !is_live || (!is_bms && !matches!(stem, "ple_commit" | "gdn_commit" | "index_commit" | "bms_seal" | "bms_seal_from")),
         "{}: eager or BMS program does not support _live ABI",
         spec.name
     );
@@ -169,7 +171,7 @@ mod tests {
                 .map(String::as_str).collect::<BTreeSet<_>>();
             let required_names = required(layout);
             assert_eq!(selected_names, required_names.iter().map(String::as_str).collect());
-            assert_eq!(selected_names.len(), 33);
+            assert_eq!(selected_names.len(), 35);
             packed_inventory(cfg.architecture, selected_names.iter().copied())?;
             assert!(!selected(cfg.architecture, "qwen4_shared", layout));
             assert!(!selected(Qwen4Architecture::FlashNext, "qwen4moe_shared", layout));
@@ -179,7 +181,7 @@ mod tests {
             union.extend(selected_names);
         }
         assert_eq!(union, specs.keys().map(String::as_str).collect());
-        assert_eq!(union.len(), 49);
+        assert_eq!(union.len(), 51);
         Ok(())
     }
 
@@ -370,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_moe_bms_inventory_refuses_missing_exports_and_binds_complete_59_program_kit() -> Result<()> {
+    fn qwen4_moe_bms_inventory_refuses_missing_exports_and_binds_complete_61_program_kit() -> Result<()> {
         use cuteafd_core::{BmsPageLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
         let cfg = config()?;
         let base = exported()?;
@@ -380,10 +382,10 @@ mod tests {
             let suffix = layout.program_suffix();
             let page = BmsPageLayout::gqa_rows(bms, cfg.kv_heads, cfg.head_dim, cfg.head_dim, KV_BMS_SEAL_ROWS);
             let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
-            let mut post = base["qwen4moe_attn_post_kv_i4"].clone();
-            post.name = format!("qwen4moe_attn_post{suffix}");
+            let mut post = base["qwen4moe_attn_post_c_kv_i4"].clone();
+            post.name = format!("qwen4moe_attn_post_c{suffix}");
             post.pointers.extend(["staging".into(), "staging_slots".into(), "launch_rows".into()]);
-            post.scalar_kinds = b"ill".to_vec();
+            post.scalar_kinds = b"iill".to_vec();
             post.geometry["kv_format"] = serde_json::json!(bms.label());
             post.geometry["kv_cache"] = serde_json::json!(bms.label());
             post.geometry["record_bytes"] = serde_json::json!(page.record);
@@ -436,13 +438,13 @@ mod tests {
                 ("qwen4_moe", "GQA_KV_CACHE", layout.label())
             );
             assert_eq!(missing_all.missing, super::super::super::bms::programs(cfg.architecture, layout).join(", "));
-            // Complete 59-program inventory validates every BMS writer, reader, and sealer cleanly.
+            // Complete 61-program inventory validates every BMS writer, reader, and sealer cleanly.
             bind(&cfg, layout, &with_bms)?;
             let selected_names = with_bms.keys().filter(|name| selected(cfg.architecture, name, layout))
                 .map(String::as_str).collect::<BTreeSet<_>>();
             let required_names = required(layout);
             assert_eq!(selected_names, required_names.iter().map(String::as_str).collect());
-            assert_eq!(selected_names.len(), 34);
+            assert_eq!(selected_names.len(), 36);
             packed_inventory(cfg.architecture, selected_names.iter().copied())?;
             // Removing any single BMS program refuses with BmsKernelsNotExported.
             for bms_name in super::super::super::bms::programs(cfg.architecture, layout) {
@@ -470,7 +472,7 @@ mod tests {
             with_bad_live.insert(bad_live.name.clone(), bad_live);
             assert!(bind(&cfg, layout, &with_bad_live).is_err(), "{layout}: BMS seal _live must refuse");
         }
-        // Non-BMS layouts remain unaffected on the 56-program inventory.
+        // Non-BMS layouts remain unaffected on the 61-program inventory.
         for &layout in GqaRowServingLayout::ALL {
             bind(&cfg, layout, &with_bms)?;
         }
@@ -491,11 +493,11 @@ mod tests {
         let page = BmsPageLayout::gqa_rows(bms, cfg.kv_heads, cfg.head_dim, cfg.head_dim, KV_BMS_SEAL_ROWS);
         let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
 
-        // Writer: attn_post_kv_i4mr with trailing k_signs, v_signs.
-        let mut post = base["qwen4moe_attn_post_kv_i4"].clone();
-        post.name = "qwen4moe_attn_post_kv_i4mr".into();
+        // Writer: attn_post_c_kv_i4mr with trailing k_signs, v_signs.
+        let mut post = base["qwen4moe_attn_post_c_kv_i4"].clone();
+        post.name = "qwen4moe_attn_post_c_kv_i4mr".into();
         post.pointers.extend(["staging", "staging_slots", "launch_rows", "k_signs", "v_signs"].map(str::to_owned));
-        post.scalar_kinds = b"ill".to_vec();
+        post.scalar_kinds = b"iill".to_vec();
         post.geometry["kv_format"] = serde_json::json!("i4mr");
         post.geometry["kv_cache"] = serde_json::json!("i4mr");
         post.geometry["record_bytes"] = serde_json::json!(page.record);
@@ -559,7 +561,7 @@ mod tests {
             .collect();
         let required_names = required(GqaRowServingLayout::I4mr);
         assert_eq!(selected_names, required_names.iter().map(String::as_str).collect());
-        assert_eq!(selected_names.len(), 34);
+        assert_eq!(selected_names.len(), 36);
         assert!(selected_names.contains("qwen4moe_bms_seal_kv_i4m"));
         assert!(selected_names.contains("qwen4moe_bms_seal_from_kv_i4m"));
         assert!(!selected_names.iter().any(|n| n.contains("bms_seal") && n.contains("i4mr")));

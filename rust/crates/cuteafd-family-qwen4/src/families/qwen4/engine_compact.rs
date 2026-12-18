@@ -9,7 +9,7 @@
 //!   projection, conv, recurrence and gated norm over BF16 `w_ba`) -> trellis `out_proj`
 //!   into `delta`.
 //! - Attention: trellis `q`/`k`/`v`/`index_qk` -> `qwen4moe_attn_pack` into the step scratch
-//!   prefix `attn_post` reads; after the unchanged post, index and sparse reader,
+//!   prefix `attn_post_c` reads; after the unchanged post, index and sparse reader,
 //!   `qwen4moe_attn_gate` -> trellis `o_proj` into `delta`.
 //! - Shared expert: trellis `gate`/`up` -> `qwen4moe_shared_act` (SwiGLU and the BF16 gate
 //!   logit) -> trellis `down` -> `qwen4moe_shared_gate` into `shared`.
@@ -514,7 +514,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// A compact attention layer's `q | k | v | index_qk` rows packed into the step scratch
-    /// prefix, where `attn_post` reads the fused projection's output.
+    /// prefix, where `attn_post_c` reads the fused projection's output.
     pub(super) fn compact_attention_input(&self, w: &Workspace<'_>, layer: &Qwen4Layer<'_>, rows: Scalar) -> Result<()> {
         let n = row_count(rows)?;
         ensure!(w.scratch.buffer.bytes >= n * self.cfg.attn_in_width() * 2,

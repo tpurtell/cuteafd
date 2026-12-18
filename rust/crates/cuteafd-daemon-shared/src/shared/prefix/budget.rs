@@ -105,7 +105,7 @@ mod tests {
         let fixtures = [
             ("v41-dspark", 512, 455_680, 2_922_816, 1_048_576),
             ("mimo-dflash", 64, 1_843_200, 60_293_128, 1_048_576),
-            ("qwen-mtp", 256, 4_526_080, 115_642_368, 262_144),
+            ("qwen-mtp", 256, 3_674_112, 115_652_560, 262_144),
             ("glm", 64, 3_452_160, 0, 1_048_576),
             ("v4-dspark", 256, 998_208, 27_850_752, 1_048_576),
         ];
@@ -152,12 +152,15 @@ mod tests {
                 ..Default::default() })?;
             let full = cfg.attention.iter().filter(|&&a| a == Qwen4Attention::Full).count();
             // The runtime allocates these owner-local GDN regions and paged
-            // buffers; MTP adds its full-attention pool, not its pending stash.
+            // buffers; MTP adds its full-attention pool, and to each mark its
+            // layer's index tail and the pending hidden row (snapshot_regions).
             let gdn = crate::shared::qwen::GdnLayout::new(cfg.gdn_geometry())?;
+            let tail = cuteafd_loader_qwen4::serving_capacity::QWEN_INDEX_TAIL_BYTES as usize;
             let marks = (cfg.layers - full) * (gdn.conv_slot_bytes + gdn.state_slot_bytes)
-                + if cfg.ple_layers.is_empty() { 0 } else { 9 * cfg.hc_count * cfg.hidden * 2 };
+                + if cfg.ple_layers.is_empty() { 0 } else { 9 * cfg.hc_count * cfg.hidden * 2 }
+                + full * tail + usize::from(mtp) * (cfg.hc_width() * 2 + tail);
             let layout = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 256, pages: 4096,
-                page_bytes: (full + usize::from(mtp)) * (256 * (kv.record_bytes(cfg.kv_heads, cfg.head_dim) + 256) + 64 * 256),
+                page_bytes: (full + usize::from(mtp)) * (256 * kv.record_bytes(cfg.kv_heads, cfg.head_dim) + 64 * 256),
                 mark_bytes: marks, draft_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
                 mark_store: Default::default(), page_owners: Default::default(), draft_page_bytes: 0 };
             let runtime = resolve_bytes(layout, None, concurrency as usize, context as usize, 256 << 20, memory)?;

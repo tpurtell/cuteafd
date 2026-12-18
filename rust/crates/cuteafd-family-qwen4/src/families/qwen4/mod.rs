@@ -787,7 +787,7 @@ fn required_fp8_programs(args: &EngineArgs, decode_rows: usize) -> Vec<String> {
     let decode_cap = if decode_rows <= engine::DECODE_ROWS { "m64" } else { "m128" };
     if args.fp8_decode {
         let suffix = args.kv_format.program_suffix();
-        required.push(format!("qwen4_attn_post{suffix}"));
+        required.push(format!("qwen4_attn_post_c{suffix}"));
         for cap in [decode_cap, "m4096"] {
             required.extend([format!("qwen4_gdn_w8_{cap}"),
                 format!("qwen4_attn_projection_w8_{cap}"), format!("qwen4_attn_o_w8_{cap}")]);
@@ -1200,8 +1200,8 @@ mod weight_representation_tests {
             for (decode_rows, decode_cap) in [(64usize, "m64"), (128, "m128")] {
                 let required = required_fp8_programs(&parsed, decode_rows);
                 let other = if format == "fp8" { "" } else { "_kv_fp8" };
-                assert!(required.contains(&format!("qwen4_attn_post{suffix}")));
-                assert!(!required.contains(&format!("qwen4_attn_post{other}")));
+                assert!(required.contains(&format!("qwen4_attn_post_c{suffix}")));
+                assert!(!required.contains(&format!("qwen4_attn_post_c{other}")));
                 for cap in [decode_cap.to_string(), "m4096".to_string()] {
                     assert!(required.contains(&format!("qwen4_attn_projection_w8_{cap}")));
                     assert!(required.contains(&format!("qwen4_gdn_w8_{cap}")));
