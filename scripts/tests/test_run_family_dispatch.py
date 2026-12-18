@@ -5493,16 +5493,16 @@ def test_release_deployment_spark_roles_handles_engram_table_only_and_hybrid(tmp
         assert match, f"missing function {name}"
         fns.append(match.group())
 
-    # Verify family_supports_engram_peers enables qwen4 & qwen4_moe in PR 2 while keeping hy4_flash
-    # (PR 3) and all other generic families gated.
+    # Verify family_supports_engram_peers enables qwen4, qwen4_moe, and hy4_flash while keeping
+    # all other generic families gated.
     gate_script = "\n".join(fns[:2]) + r'''
-for fam in qwen4 qwen4_moe; do
+for fam in qwen4 qwen4_moe hy4_flash; do
   if ! family_supports_engram_peers "$fam"; then
-    printf 'expected supported in PR 2: %s\n' "$fam" >&2
+    printf 'expected supported: %s\n' "$fam" >&2
     exit 1
   fi
 done
-for fam in hy4_flash glm5_flash mimo_v2 ernie55_flash deepseek_v4; do
+for fam in hy4 glm5_flash mimo_v2 ernie55_flash deepseek_v4; do
   if family_supports_engram_peers "$fam"; then
     printf 'unexpectedly supported: %s\n' "$fam" >&2
     exit 1
@@ -5646,16 +5646,17 @@ done
     ],
 )
 def test_run_family_rejects_engram_roles_before_launching_workers_until_cli_wired(tmp_path, label, engram_plan):
-    """Item #954 PR 2: hy4_flash remains fail-closed on .engram roles BEFORE starting any Spark workers until PR 3."""
-    hy4_flash_cfg = {
-        "model_type": "hy_v4_flash",
+    """Non-Engram families (e.g. hy4) remain fail-closed on .engram roles BEFORE starting any Spark workers."""
+    hy4_cfg = {
+        "model_type": "hy_v4_vl",
+        "architectures": ["HYV4VLForConditionalGeneration"],
         "num_hidden_layers": 42,
         "mlp_layer_types": ["dense"] + ["sparse"] * 41,
     }
     result = _family_launch_result(
         tmp_path / label,
-        hy4_flash_cfg,
-        "tencent/Hunyuan-4-Flash",
+        hy4_cfg,
+        "tencent/Hunyuan-4",
         "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\nAUDIO=off\n",
         encoder_plan=engram_plan,
         extra_env={"STUB_WORKER_READY": "worker bootstrap ready"},
@@ -5719,7 +5720,7 @@ def test_qwen4_run_family_emits_role_separated_engram_peers_and_options(
         extra_env={"STUB_WORKER_READY": "worker bootstrap ready"},
     )
     assert result.returncode == 0, result.stderr
-    plan_line = next(line for line in result.stderr.splitlines() if "cuteafd plan " in line)
+    plan_line = next(line for line in result.stderr.splitlines() if "cuteafd plan " in line and "--resolve-settings-only" not in line)
     assert _kv_flag(plan_line, "--engram-placement") == "spark", plan_line
     assert "--engram-warm" not in shlex.split(plan_line), plan_line
 
@@ -5754,7 +5755,7 @@ def test_qwen4_engram_warm_and_fail_closed_conflicts(tmp_path, family_label, cfg
         "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\nENGRAM_WARM=on\n",
     )
     assert warm_ok.returncode == 0, warm_ok.stderr
-    plan_line = next(line for line in warm_ok.stderr.splitlines() if "cuteafd plan " in line)
+    plan_line = next(line for line in warm_ok.stderr.splitlines() if "cuteafd plan " in line and "--resolve-settings-only" not in line)
     assert "--engram-warm" in shlex.split(plan_line), plan_line
     serve_argv = _coordinator_launches(warm_ok.stderr)[0]
     serve_line = shlex.join(serve_argv)
@@ -5785,6 +5786,133 @@ def test_qwen4_engram_warm_and_fail_closed_conflicts(tmp_path, family_label, cfg
     assert preload_ok.returncode == 0, preload_ok.stderr
     preload_serve = shlex.join(_coordinator_launches(preload_ok.stderr)[0])
     assert _kv_flag(preload_serve, "--engram-placement") == "spark", preload_serve
+
+
+@pytest.mark.parametrize(
+    "topology,engram_plan,expect_peers",
+    [
+        (
+            "table-only",
+            {
+                "spark_ranks": 2,
+                "spark_expert_world": 0,
+                "peers": [],
+                "spark_roles": [
+                    {"rank": 0, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
+                    {"rank": 1, "experts": False, "engram": True, "layers": [], "encoder": None, "audio_encoder": None, "drafter": None},
+                ],
+            },
+            None,
+        ),
+        (
+            "hybrid",
+            {
+                "spark_ranks": 2,
+                "spark_expert_world": 2,
+                "peers": ["10.0.0.1:19441", "10.0.0.2:19441"],
+                "spark_roles": [
+                    {"rank": 0, "experts": True, "engram": True, "layers": [1], "encoder": None, "audio_encoder": None, "drafter": None},
+                    {"rank": 1, "experts": True, "engram": True, "layers": [1], "encoder": None, "audio_encoder": None, "drafter": None},
+                ],
+            },
+            "10.0.0.1:19441,10.0.0.2:19441",
+        ),
+    ],
+)
+def test_hy4_flash_run_family_emits_role_separated_engram_peers_dfly2_and_options(
+    tmp_path, topology, engram_plan, expect_peers
+):
+    """Item #954 PR 3: hy4_flash emits role-separated --peers / --engram-peers, preserves dfly2, and forwards ENGRAM_PLACEMENT."""
+    hy4_flash_cfg = {
+        "model_type": "hy_v4_flash",
+        "architectures": ["HYV4FlashForConditionalGeneration"],
+        "num_hidden_layers": 42,
+        "mlp_layer_types": ["dense"] + ["sparse"] * 41,
+        "dfly_num_hidden_layers": 5,
+    }
+    result = _family_launch_result(
+        tmp_path / f"hy4f-{topology}",
+        hy4_flash_cfg,
+        "tencent/Hunyuan-4-Flash",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\nVISION=off\nAUDIO=off\nENGRAM_PLACEMENT=spark\n",
+        encoder_plan=engram_plan,
+        extra_env={"STUB_WORKER_READY": "worker bootstrap ready"},
+    )
+    assert result.returncode == 0, result.stderr
+    plan_line = next(line for line in result.stderr.splitlines() if "cuteafd plan " in line and "--resolve-settings-only" not in line)
+    assert _kv_flag(plan_line, "--engram-placement") == "spark", plan_line
+    assert "--engram-warm" not in shlex.split(plan_line), plan_line
+
+    serve_launches = _coordinator_launches(result.stderr)
+    assert len(serve_launches) == 1, result.stderr
+    serve_argv = serve_launches[0]
+    serve_line = shlex.join(serve_argv)
+    assert "serve-hy4f" in serve_argv, serve_line
+    assert "--dfly2" in serve_argv, f"table-only/hybrid Hy4-flash must preserve bundled dfly2: {serve_line}"
+    assert "--local-experts" not in serve_argv, serve_line
+    assert _kv_flag(serve_line, "--engram-placement") == "spark", serve_line
+    assert _kv_flag(serve_line, "--engram-peers") == "10.0.0.1:19441,10.0.0.2:19441", serve_line
+    assert _kv_flag(serve_line, "--peers") == expect_peers, serve_line
+
+    worker_lines = [line for line in result.stderr.splitlines() if "expertd-native --snapshot" in line]
+    assert len(worker_lines) == 2, result.stderr
+    assert all("--world 2" in line for line in worker_lines), worker_lines
+
+
+def test_hy4_flash_engram_warm_restart_and_fail_closed_conflicts(tmp_path):
+    """Item #954 PR 3: hy4_flash forwards ENGRAM_WARM=on, preserves --restart cleanup, and fails closed on spark+warm / spark+0-sparks."""
+    hy4_flash_cfg = {
+        "model_type": "hy_v4_flash",
+        "architectures": ["HYV4FlashForConditionalGeneration"],
+        "num_hidden_layers": 42,
+        "mlp_layer_types": ["dense"] + ["sparse"] * 41,
+    }
+    warm_ok = _family_launch_result(
+        tmp_path / "hy4f-warm",
+        hy4_flash_cfg,
+        "tencent/Hunyuan-4-Flash",
+        "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\nENGRAM_WARM=on\n",
+    )
+    assert warm_ok.returncode == 0, warm_ok.stderr
+    plan_line = next(line for line in warm_ok.stderr.splitlines() if "cuteafd plan " in line and "--resolve-settings-only" not in line)
+    assert "--engram-warm" in shlex.split(plan_line), plan_line
+    serve_argv = _coordinator_launches(warm_ok.stderr)[0]
+    serve_line = shlex.join(serve_argv)
+    assert "serve-hy4f" in serve_argv, serve_line
+    assert "--engram-warm" in serve_argv, serve_line
+    assert _kv_flag(serve_line, "--engram-peers") is None, serve_line
+
+    # --restart from a table-only Hy4-flash --engram-peers container cleans up its old workers cleanly.
+    restart_dir = tmp_path / "hy4f-restart"
+    restart_dir.mkdir()
+    res_restart = _family_launch_result(
+        restart_dir,
+        hy4_flash_cfg,
+        "tencent/Hunyuan-4-Flash",
+        "RTX_GPUS=1\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n",
+        restart=True,
+        previous_cmd=[
+            "cuteafd", "serve-hy4f",
+            "--engram-peers", "10.0.0.1:19441,10.0.0.2:19441",
+        ],
+    )
+    assert res_restart.returncode == 0, res_restart.stderr
+    assert res_restart.stderr.count("cuteafd-spark-expert-h0-19441") == 1, res_restart.stderr
+    assert res_restart.stderr.count("cuteafd-spark-expert-h1-19441") == 1, res_restart.stderr
+
+    for case_name, extra_keys, expected_err in [
+        ("spark-warm", "SPARK_COUNT=2\nEXPERT_BACKEND=spark\nENGRAM_PLACEMENT=spark\nENGRAM_WARM=on\n", "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"),
+        ("spark-no-ranks", "SPARK_COUNT=0\nEXPERT_BACKEND=local\nENGRAM_PLACEMENT=spark\n", "ENGRAM_PLACEMENT=spark requires at least one Spark rank"),
+    ]:
+        bad = _family_launch_result(
+            tmp_path / f"hy4f-{case_name}",
+            hy4_flash_cfg,
+            "tencent/Hunyuan-4-Flash",
+            f"RTX_GPUS=1\nSPECULATOR=off\nVISION=off\nAUDIO=off\n{extra_keys}",
+        )
+        assert bad.returncode != 0, bad.stderr
+        assert expected_err in bad.stderr, bad.stderr
+        assert not _coordinator_launches(bad.stderr), bad.stderr
 
 
 def test_restart_cleans_up_previous_engram_peers_when_new_plan_selects_zero_ranks(tmp_path):

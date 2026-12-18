@@ -2857,6 +2857,16 @@ if [[ $family == hy4_flash ]]; then
   family_args+=(--mla-kv-cache "$hy4_kv" --swa-kv-cache "$hy4_swa_kv")
   family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
   if [[ "$speculator" == dfly2 ]]; then family_args+=(--dfly2); else family_args+=(--dfly2=false); fi
+  hy4f_engram_warm="$(get ENGRAM_WARM off)"
+  case "$hy4f_engram_warm" in on|off) ;; *) release_die "ENGRAM_WARM must be on or off" ;; esac
+  hy4f_engram_placement="$(get ENGRAM_PLACEMENT auto)"
+  case "$hy4f_engram_placement" in auto|local|spark) ;; *) release_die "ENGRAM_PLACEMENT must be auto, local or spark" ;; esac
+  [[ "$hy4f_engram_placement" != spark || "$hy4f_engram_warm" != on ]] ||
+    release_die "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
+  [[ "$hy4f_engram_placement" != spark || "$ranks" -gt 0 ]] ||
+    release_die "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
+  [[ "$hy4f_engram_placement" == auto ]] || family_args+=(--engram-placement "$hy4f_engram_placement")
+  [[ "$hy4f_engram_warm" != on ]] || family_args+=(--engram-warm)
 fi
 if [[ $family == hy4 ]]; then
   release_kv_cache hy4_kv MLA_KV_CACHE
@@ -3477,6 +3487,10 @@ audio_encoder_hash=""
   if [[ "$family" == hy4_flash || "$family" == hy4 ]]; then
     plan_draft_args+=(--mla-kv-cache "$hy4_kv")
     [[ "$family" != hy4_flash || -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$hy4_swa_kv")
+    if [[ "$family" == hy4_flash ]]; then
+      [[ "${hy4f_engram_placement:-auto}" == auto ]] || plan_draft_args+=(--engram-placement "$hy4f_engram_placement")
+      [[ "${hy4f_engram_warm:-off}" != on ]] || plan_draft_args+=(--engram-warm)
+    fi
   fi
   if [[ "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 ]]; then
     plan_draft_args+=(--prefix-cache-entries "$effective_prefix_entries")

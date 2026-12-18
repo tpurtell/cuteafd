@@ -737,6 +737,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         host_prefix,
         engram_mapped,
         engram_row_cache_bytes,
+        engram_scratch_bytes: 0,
         engram_staging_bytes,
         resident_weight_limit: request.resident_weight_limit,
     })

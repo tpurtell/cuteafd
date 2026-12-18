@@ -16,11 +16,20 @@ use crate::shared::experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step};
 use crate::shared::target_head::TargetHead;
 use crate::shared::token_io::{EmbedPlacement, EmbedSource, TokenEmbedding};
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_core::memory_layout::{ArenaTag, MemoryKind};
 use cuteafd_core::DType;
 use cuteafd_ffi::programs::{Programs, VocabularyHead};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, PinnedBytes};
-use cuteafd_loader_hy4::{families::hy4_flash::engram::read_lookup_table, families::hy4_flash::engram::Hy4EngramHasher, families::hy4_flash::engram::Hy4EngramHistory, families::hy4_flash::engram::Hy4EngramLookahead, families::hy4_flash::engram::Hy4EngramShape, families::hy4_flash::engram::Hy4EngramTable, families::hy4_flash::engram::ENGRAM_DECODED_TOKEN_BYTES, families::hy4_flash::engram::ENGRAM_HEADS};
+use cuteafd_loader_hy4::{
+    families::hy4_flash::engram::{
+        read_lookup_table, Hy4EngramHasher, Hy4EngramHistory, Hy4EngramLookahead, Hy4EngramShape,
+        Hy4EngramTable, ENGRAM_DECODED_TOKEN_BYTES, ENGRAM_HEADS,
+    },
+    families::hy4_flash::HY4_ENGRAM_DECODE_LANES,
+};
+use cuteafd_loader_io::formats::mapped_warm::TableWarm;
+use crate::shared::remote_arena_session::SparkEngramServingSession;
+use cuteafd_transport::remote_arena::{NativeRemoteArenaBackend, RemoteArenaBackend};
 use cuteafd_loader_hy4::{families::hy4_flash::weight_layout::core_split, families::hy4_flash::weight_layout::target_arenas, families::hy4_flash::weight_layout::CoordinatorWeights, families::hy4_flash::weight_layout::ROPE_INV_FREQ_DSA, families::hy4_flash::weight_layout::ROPE_INV_FREQ_SWA};
 use cuteafd_loader_hy4::families::hy4_flash::Hy4FlashConfig;
 use cuteafd_loader_hy4::families::hy4_flash::engram::engram_placement;
@@ -40,6 +49,8 @@ use std::time::{Duration, Instant};
 
 const HEAD_WS_BYTES: usize = cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE;
 const ENGRAM_GATHER_WAIT: Duration = Duration::from_secs(120);
+/// Background page-cache warm reader threads for `ENGRAM_WARM=on` on local Hy4-flash placement.
+pub const ENGRAM_WARM_READERS: usize = 8;
 
 pub struct Hy4EngramSlot {
     pub bytes: PinnedBytes,
@@ -74,7 +85,7 @@ fn engram_gather_timeout(cause: anyhow::Error) -> anyhow::Error {
 /// Background gather + FP8->BF16 decode runs overlapped with GPU layers; dropping
 /// the wave cancels any unconsumed tickets and returns their pinned staging slots.
 pub struct Hy4EngramWave {
-    tables: Vec<Arc<Hy4EngramTable>>,
+    tables: Arc<Vec<Arc<Hy4EngramTable>>>,
     pipeline: Arc<EngramPipeline>,
     layers: BTreeMap<usize, (usize, LayerGather)>,
     rows: usize,
@@ -135,24 +146,72 @@ impl Hy4EngramWave {
     }
 }
 
-/// Host-resident FP8 Engram state across all 4 Hy4-flash Engram layers (`[1, 11, 21, 31]`):
-/// shared `TokenTable` row caches, multi-layer `Hy4EngramLookahead`, and pinned prefill/decode
-/// background gather pipelines.
+/// Host-resident (or Spark RemoteArena-backed) FP8 Engram state across all 4 Hy4-flash Engram
+/// layers (`[1, 11, 21, 31]`): shared `TokenTable` row caches, multi-layer `Hy4EngramLookahead`,
+/// pinned prefill/decode background gather pipelines, and optional local `TableWarm`.
 pub struct Hy4EngramHost {
     shape: Hy4EngramShape,
     layer_ids: Vec<usize>,
     hashers: Vec<Arc<Hy4EngramHasher>>,
-    tables: Vec<Arc<Hy4EngramTable>>,
+    tables: Arc<Vec<Arc<Hy4EngramTable>>>,
     lookahead: Hy4EngramLookahead,
     prefill: Arc<EngramPipeline>,
     decode: Arc<EngramPipeline>,
     logged: Vec<Cell<TableStatsSnapshot>>,
+    warm: Option<TableWarm>,
+    engram_scratch_bytes: u64,
+}
+
+impl Drop for Hy4EngramHost {
+    fn drop(&mut self) {
+        self.warm.take();
+        for table in self.tables.iter() {
+            table.fail_and_drain_spark_reader("Hy4EngramHost drop");
+        }
+    }
 }
 
 impl Hy4EngramHost {
+    pub fn is_spark_backed(&self) -> bool {
+        !self.tables.is_empty() && self.tables.iter().all(|t| t.is_spark_backed())
+    }
+
+    pub fn has_warm(&self) -> bool {
+        self.warm.is_some()
+    }
+
+    pub fn engram_scratch_bytes(&self) -> u64 {
+        self.engram_scratch_bytes
+    }
+
+    pub fn tables(&self) -> &[Arc<Hy4EngramTable>] {
+        &self.tables
+    }
+
+    /// Starts the background page-cache warm (`ENGRAM_WARM=on`) once `ready` holds.
+    /// Fails closed if any table is Spark-backed or warm has already started.
+    pub fn start_warm_with_ready(
+        &mut self,
+        ready: impl Fn() -> bool + Send + 'static,
+    ) -> Result<()> {
+        ensure!(
+            !self.tables.iter().any(|t| t.is_spark_backed()),
+            "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
+        );
+        ensure!(self.warm.is_none(), "Hy4 Engram warm already started");
+        self.warm = Some(TableWarm::start(
+            "hy4-engram",
+            Arc::clone(&self.tables),
+            |ts| ts.iter().map(|t| t.mapped()).collect(),
+            ENGRAM_WARM_READERS,
+            ready,
+        )?);
+        Ok(())
+    }
+
     /// Open all 4 host-mapped FP8 Engram tables (`engram-fp8-layer-*-part-*.safetensors`),
     /// admit host row-cache and pinned staging memory, and start the shared look-ahead
-    /// and background gather pipelines.
+    /// and background gather pipelines (local placement, warm off).
     ///
     /// # Safety
     /// Checkpoint shard files must remain immutable for the lifetime of this struct.
@@ -164,6 +223,44 @@ impl Hy4EngramHost {
         prefill_waves: usize,
         decode_rows: usize,
     ) -> Result<Self> {
+        // SAFETY: forwarded from caller.
+        unsafe {
+            Self::open_with_options::<NativeRemoteArenaBackend>(
+                library,
+                checkpoint,
+                cfg,
+                max_rows,
+                prefill_waves,
+                decode_rows,
+                None,
+                false,
+            )
+        }
+    }
+
+    /// Open all 4 FP8 Engram tables with optional Spark RemoteArena serving session (4
+    /// independently 2 MiB THP-rounded `RowCache`s + 4 independent `RegisteredScratchPool`s +
+    /// 1,024-row per-column spot-check across all 64 columns) OR optional local `ENGRAM_WARM=on`
+    /// background page-cache warming.
+    ///
+    /// # Safety
+    /// Checkpoint shard files must remain immutable for the lifetime of this struct.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn open_with_options<B: RemoteArenaBackend + 'static>(
+        library: &NativeLibrary,
+        checkpoint: &Checkpoint,
+        cfg: &Hy4FlashConfig,
+        max_rows: usize,
+        prefill_waves: usize,
+        decode_rows: usize,
+        spark_session: Option<SparkEngramServingSession<B>>,
+        engram_warm: bool,
+    ) -> Result<Self> {
+        let spark_backed = spark_session.is_some();
+        ensure!(
+            !(spark_backed && engram_warm),
+            "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
+        );
         let placement = engram_placement(checkpoint, cfg)?;
         let shape = Hy4EngramShape::new(
             max_rows,
@@ -171,18 +268,41 @@ impl Hy4EngramHost {
             decode_rows,
             cfg.engram_layers.len(),
         )?;
+        let row_cache_bytes = shape.cache_bytes_for_placement(spark_backed) as u64;
+        let engram_scratch_bytes =
+            shape.scratch_bytes_for_placement(HY4_ENGRAM_DECODE_LANES, spark_backed)? as u64;
         let _scope = cuteafd_ffi::memory_ledger::scope("hy4-engram");
-        admit_host_memory(
-            0,
-            &[
-                ("hy4_flash/engram-staging", shape.staging_bytes() as u64),
-                ("hy4_flash/engram-row-cache", shape.cache_bytes() as u64),
-            ],
-            0,
-            0,
-        )?;
+        if spark_backed {
+            if cuteafd_ffi::memory_ledger::load_diagnostic::active() {
+                cuteafd_ffi::memory_ledger::load_diagnostic::reserve_untracked_host_envelope(
+                    usize::try_from(engram_scratch_bytes)?,
+                    Tag::new(MemoryKind::Transport, "remote-arena/engram-scratch"),
+                )?;
+            }
+            admit_host_memory(
+                0,
+                &[
+                    ("hy4_flash/engram-staging", shape.staging_bytes() as u64),
+                    ("hy4_flash/engram-row-cache", row_cache_bytes),
+                    ("remote-arena/engram-scratch", engram_scratch_bytes),
+                ],
+                0,
+                0,
+            )?;
+        } else {
+            admit_host_memory(
+                0,
+                &[
+                    ("hy4_flash/engram-staging", shape.staging_bytes() as u64),
+                    ("hy4_flash/engram-row-cache", row_cache_bytes),
+                ],
+                0,
+                0,
+            )?;
+        }
 
         let shares = shape.cache_shares();
+        let thp_tag = spark_backed.then(|| Tag::staging("mapped-table/row-cache"));
         let mut layer_ids = Vec::with_capacity(cfg.engram_layers.len());
         let mut hashers = Vec::with_capacity(cfg.engram_layers.len());
         let mut tables = Vec::with_capacity(cfg.engram_layers.len());
@@ -193,13 +313,17 @@ impl Hy4EngramHost {
             let lookup = read_lookup_table(checkpoint, layer, cfg.engram_lookup_table_size)?;
             let hasher = Arc::new(Hy4EngramHasher::new(cfg, layer, lookup)?);
             // SAFETY: forwarded from caller.
-            let table = Arc::new(unsafe { Hy4EngramTable::open(checkpoint, cfg, layer, shares)? });
+            let table = Arc::new(unsafe {
+                Hy4EngramTable::open_with_thp(checkpoint, cfg, layer, shares, thp_tag.clone())?
+            });
             tracing::info!(
                 layer,
                 rows = table.rows(),
                 row_bytes = table.row_bytes(),
                 prefill_cache_rows = shares[0],
                 decode_cache_rows = shares[1],
+                spark = spark_backed,
+                engram_warm,
                 "Hy4-flash FP8 Engram host table ready"
             );
             logged.push(Cell::new(table.mapped().stats().snapshot()));
@@ -209,10 +333,44 @@ impl Hy4EngramHost {
             tables.push(table);
         }
 
+        // Attach all 4 Spark RemoteArena readers (including mandatory 1,024-row per-column
+        // spot-check + `drop_cached` + 4 independent `RegisteredScratchPool`s + retained
+        // `RemoteArenaTelemetryGuard`) BEFORE constructing `Hy4EngramLookahead` so look-ahead
+        // observes `Placement::Spark` on every layer.
+        if let Some(session) = spark_session {
+            let (scratch_lanes, scratch_slot_bytes) =
+                shape.spark_scratch_geometry(HY4_ENGRAM_DECODE_LANES)?;
+            let expected_scratch = tables
+                .len()
+                .checked_mul(scratch_lanes)
+                .and_then(|n| n.checked_mul(scratch_slot_bytes))
+                .context("Hy4 Engram Spark scratch extent overflow")?;
+            ensure!(
+                expected_scratch as u64 == engram_scratch_bytes,
+                "Hy4 Engram Spark scratch extent ({expected_scratch} B) disagrees with admitted {engram_scratch_bytes} B"
+            );
+            let factory = session.into_table_reader_factory(scratch_lanes, scratch_slot_bytes);
+            let spot_tables: Vec<&dyn cuteafd_loader_io::SpotCheckTable> = tables
+                .iter()
+                .map(|t| t.token_table().as_ref() as &dyn cuteafd_loader_io::SpotCheckTable)
+                .collect();
+            let readers = factory(&spot_tables)?;
+            ensure!(
+                readers.len() == tables.len(),
+                "expected {} Hy4 Engram Spark readers, got {}",
+                tables.len(),
+                readers.len()
+            );
+            for (table, reader) in tables.iter().zip(readers) {
+                table.attach_spark_reader(reader)?;
+            }
+        }
+
         let lookahead = Hy4EngramLookahead::new(token_tables, hashers.clone())?;
+        let tables = Arc::new(tables);
 
         let make_pipeline = |name: &str, slots: usize, slot_bytes: usize| -> Result<Arc<EngramPipeline>> {
-            let worker_tables = tables.clone();
+            let worker_tables = Arc::clone(&tables);
             let storage = (0..slots)
                 .map(|_| {
                     Ok(Hy4EngramSlot {
@@ -247,7 +405,7 @@ impl Hy4EngramHost {
 
         cuteafd_bench::context::set_mapped_placement(placement);
 
-        Ok(Self {
+        let mut host = Self {
             shape,
             layer_ids,
             hashers,
@@ -256,7 +414,13 @@ impl Hy4EngramHost {
             prefill,
             decode,
             logged,
-        })
+            warm: None,
+            engram_scratch_bytes,
+        };
+        if engram_warm {
+            host.start_warm_with_ready(|| cuteafd_bench::context::readiness_s().is_some())?;
+        }
+        Ok(host)
     }
 
     /// Start earliest-possible prompt look-ahead across all 4 Engram layers from admission.
@@ -324,7 +488,7 @@ impl Hy4EngramHost {
         }
 
         Ok(Hy4EngramWave {
-            tables: self.tables.clone(),
+            tables: Arc::clone(&self.tables),
             pipeline,
             layers,
             rows: total_rows,

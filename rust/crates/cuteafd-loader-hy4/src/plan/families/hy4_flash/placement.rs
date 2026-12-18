@@ -1,15 +1,35 @@
-//! Hy4-flash `cuteafd plan --layout` over the shared contract planner (`Hy4Inputs`).
+//! Hy4-flash `cuteafd plan --layout` over the shared contract planner (`Hy4Inputs`),
+//! including `ENGRAM_PLACEMENT` (`auto|local|spark`) and `ENGRAM_WARM` (`off|on`)
+//! across both hybrid and table-only Spark topologies (Item #954 PR 3).
 //!
 //! Calls the same `families::hy4_flash::admission::gather` + `Hy4Inputs::admit`
 //! path that `serve-hy4f` runs at startup so plan and serve produce the exact
 //! same KV pool, onboarding count, and owner bytes.
+use anyhow::{Result, ensure};
+use cuteafd_core::memory_layout::{
+    Basis, Category, DRIVER_PAGE_TABLES_GROUP, DeviceKind, DeviceLayout, Item, MemoryLayout,
+    SPARK_WORKER_PROCESS_RESIDENT_BYTES, SPARK_WORKER_PROCESS_RESIDENT_GROUP,
+    spark_arena_driver_overhead_bytes,
+};
+use cuteafd_core::remote_arena::{
+    ENGRAM_HY4_FLASH_FP8_ROW_BYTES, EngramPlacementDecision, EngramPlacementMode,
+    OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION, RemoteArenaDecision,
+    ResolvedEngramPlacement, SparkEngramPlan, SparkRemoteArenaPlan,
+};
+use cuteafd_core::unqualified_work::UnqualifiedWorkWarning;
+use cuteafd_loader_placement::placement::{
+    Onboard, ResidentWeights, plan_and_resolve_engram_placement, resolve_engram_placement,
+};
+use cuteafd_loader_placement::placement::planner::{Device, Domain, Location, Operation, PrefillShape};
+use cuteafd_loader_plan::plan::layout::LayoutOptions;
+use cuteafd_loader_plan::plan::{ExpertPlacement, PlanReport, PlannedEngramPlacement};
+
 use super::Model;
-use crate::{families::hy4_flash::admission, families::hy4_flash::admission::Coordinator, families::hy4_flash::admission::FactsRequest};
-use crate::{placement::families::hy4_flash, placement::families::hy4_flash::LocalPackage, placement::families::hy4_flash::HY4_FLASH};
-use cuteafd_loader_placement::{placement::planner::Device, placement::planner::Domain, placement::planner::Location, placement::planner::Operation, placement::planner::PrefillShape};
-use cuteafd_loader_placement::{placement::Onboard, placement::ResidentWeights};
-use cuteafd_loader_plan::{plan::ExpertPlacement, plan::PlanReport};
-use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
+use crate::families::hy4_flash::admission::{self, Coordinator, FactsRequest};
+use crate::families::hy4_flash::engram_remote::{
+    engram_unqualified_warning, hy4_flash_column_map_for_plan,
+};
+use crate::placement::families::hy4_flash::{self, LocalPackage, HY4_FLASH};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -17,16 +37,348 @@ fn empty(notes: Vec<String>) -> MemoryLayout {
     MemoryLayout { devices: Vec::new(), pool_tokens: 0, waste: Vec::new(), notes }
 }
 
+#[derive(Debug, Clone)]
+struct PlannedHy4Engram {
+    decision: EngramPlacementDecision,
+    spark_plan: Option<SparkRemoteArenaPlan>,
+    spark_leftovers: Vec<u64>,
+    warning: Option<UnqualifiedWorkWarning>,
+}
+
+impl PlannedHy4Engram {
+    fn is_spark(&self) -> bool {
+        self.decision.resolved == ResolvedEngramPlacement::Spark
+    }
+
+    fn demote_auto_to_local(&mut self, reason: String) {
+        debug_assert_eq!(self.decision.requested, EngramPlacementMode::Auto);
+        self.decision.resolved = ResolvedEngramPlacement::Local;
+        self.decision.reason = reason;
+        self.warning = None;
+    }
+}
+
+fn validate_engram_request(options: &LayoutOptions, available_spark_ranks: usize) -> Result<()> {
+    if options.engram_placement == EngramPlacementMode::Spark {
+        ensure!(
+            !options.engram_warm,
+            "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
+        );
+        ensure!(
+            available_spark_ranks > 0,
+            "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
+        );
+    }
+    Ok(())
+}
+
+fn effective_spark_capacity(options: &LayoutOptions, rank: usize) -> (u64, u64) {
+    let (avail, carveout) = options.spark_capacity_part(rank);
+    match cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap {
+        Some(cap) => (cap.min(avail), 0),
+        None => (avail, carveout),
+    }
+}
+
+/// Computes per-rank Spark leftover RAM available for `remote-arena/engram` across
+/// `0..engram_ranks` after deducting routed experts (credited against display carveout),
+/// driver page tables, worker process baseline, expert/vision workspaces, and Spark reserve.
+fn hy4_spark_leftover_bytes(
+    options: &LayoutOptions,
+    sparks: &[DeviceLayout],
+    engram_ranks: usize,
+) -> Vec<u64> {
+    if engram_ranks == 0 {
+        return Vec::new();
+    }
+    let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
+    let spark_reserve = cuteafd_loader_placement::placement::reserve::spark();
+    let process_baseline = if policy.spark_reserve.is_some() {
+        0
+    } else {
+        SPARK_WORKER_PROCESS_RESIDENT_BYTES
+    };
+    let mut leftovers = Vec::with_capacity(engram_ranks);
+    for rank in 0..engram_ranks {
+        let (avail, carveout) = effective_spark_capacity(options, rank);
+        let used = if let Some(dev) = sparks
+            .iter()
+            .find(|d| d.kind == DeviceKind::Spark && d.index as usize == rank)
+        {
+            let resident_experts: u64 = dev
+                .items
+                .iter()
+                .filter(|item| item.category == Category::Experts)
+                .map(|item| item.bytes)
+                .sum();
+            let typed_driver: u64 = dev
+                .items
+                .iter()
+                .filter(|item| item.group == DRIVER_PAGE_TABLES_GROUP && !item.format.is_empty())
+                .map(|item| item.bytes)
+                .sum();
+            let other_items: u64 = dev
+                .items
+                .iter()
+                .filter(|item| {
+                    item.category != Category::Experts
+                        && item.group != DRIVER_PAGE_TABLES_GROUP
+                        && item.group != SPARK_WORKER_PROCESS_RESIDENT_GROUP
+                        && item.group != "SPARK_RESERVE"
+                        && item.group != "Spark runtime residual"
+                        && item.group != OWNER_REMOTE_ARENA_ENGRAM
+                        && item.group != OWNER_REMOTE_ARENA_REGISTRATION
+                })
+                .map(|item| item.bytes)
+                .sum();
+            let carveout_credit = resident_experts.min(carveout);
+            let resident_from_avail = resident_experts - carveout_credit;
+            let driver_bytes = if typed_driver > 0 {
+                typed_driver
+            } else if resident_experts > 0 {
+                spark_arena_driver_overhead_bytes(resident_experts)
+            } else {
+                0
+            };
+            resident_from_avail
+                .saturating_add(driver_bytes)
+                .saturating_add(process_baseline)
+                .saturating_add(other_items)
+                .saturating_add(spark_reserve)
+        } else {
+            process_baseline.saturating_add(spark_reserve)
+        };
+        leftovers.push(avail.saturating_sub(used));
+    }
+    leftovers
+}
+
+fn evaluate_hy4_engram_plan(
+    checkpoint: &cuteafd_loader_placement::plan::checkpoint::Checkpoint,
+    cfg: &crate::families::hy4_flash::Hy4FlashConfig,
+    options: &LayoutOptions,
+    rtx_gpus: usize,
+    engram_ranks: usize,
+    expert_ranks_active: bool,
+    spark_leftovers: Vec<u64>,
+) -> Result<PlannedHy4Engram> {
+    validate_engram_request(options, engram_ranks)?;
+    if options.engram_placement == EngramPlacementMode::Local
+        || engram_ranks == 0
+        || (options.engram_placement == EngramPlacementMode::Auto && options.engram_warm)
+    {
+        let decision = resolve_engram_placement(
+            options.engram_placement,
+            options.engram_warm,
+            false,
+            engram_ranks,
+            None,
+            None,
+        )?;
+        return Ok(PlannedHy4Engram {
+            decision,
+            spark_plan: None,
+            spark_leftovers,
+            warning: None,
+        });
+    }
+
+    let column_map = match hy4_flash_column_map_for_plan(checkpoint, cfg, engram_ranks) {
+        Ok(map) => map,
+        Err(error) => {
+            let reason = format!("{error:#}");
+            let decision = resolve_engram_placement(
+                options.engram_placement,
+                options.engram_warm,
+                false,
+                engram_ranks,
+                None,
+                Some(&reason),
+            )?;
+            return Ok(PlannedHy4Engram {
+                decision,
+                spark_plan: None,
+                spark_leftovers,
+                warning: None,
+            });
+        }
+    };
+
+    let commit = RemoteArenaDecision::Commit;
+    let (spark_plan, decision) = plan_and_resolve_engram_placement(
+        options.engram_placement,
+        options.engram_warm,
+        false,
+        &spark_leftovers,
+        0,
+        &column_map,
+        4096,
+        Some(&commit),
+        None,
+    )?;
+    let warning = if options.engram_placement == EngramPlacementMode::Auto
+        && decision.resolved == ResolvedEngramPlacement::Spark
+    {
+        Some(engram_unqualified_warning(
+            rtx_gpus,
+            engram_ranks,
+            !expert_ranks_active,
+        ))
+    } else {
+        None
+    };
+    Ok(PlannedHy4Engram {
+        decision,
+        spark_plan,
+        spark_leftovers,
+        warning,
+    })
+}
+
+fn attach_spark_engram_items(
+    devices: &mut Vec<DeviceLayout>,
+    options: &LayoutOptions,
+    plan: &PlannedHy4Engram,
+) {
+    if !plan.is_spark() {
+        return;
+    }
+    let Some(spark_plan) = plan.spark_plan.as_ref() else {
+        return;
+    };
+    let SparkEngramPlan::Granted {
+        per_rank_accounting,
+        ..
+    } = &spark_plan.engram
+    else {
+        return;
+    };
+    let ranks = spark_plan.per_rank_remaining_bytes.len();
+    for rank in 0..ranks {
+        let dev = if let Some(existing) = devices
+            .iter_mut()
+            .find(|d| d.kind == DeviceKind::Spark && d.index as usize == rank)
+        {
+            existing
+        } else {
+            let (cap, _) = effective_spark_capacity(options, rank);
+            devices.push(DeviceLayout {
+                kind: DeviceKind::Spark,
+                index: rank as u32,
+                capacity_bytes: cap,
+                worker_budget_bytes: cap,
+                items: Vec::new(),
+                kv_tokens: 0,
+            });
+            devices.last_mut().expect("just pushed table-only Spark layout")
+        };
+        dev.items.retain(|item| {
+            item.group != OWNER_REMOTE_ARENA_ENGRAM && item.group != OWNER_REMOTE_ARENA_REGISTRATION
+        });
+        dev.items.push(Item::new(
+            Category::Tables,
+            OWNER_REMOTE_ARENA_ENGRAM,
+            format!("{ENGRAM_HY4_FLASH_FP8_ROW_BYTES}B FP8 Engram"),
+            per_rank_accounting.engram_bytes,
+            Basis::Exact,
+        ));
+        if per_rank_accounting.registration_bytes > 0 {
+            dev.items.push(Item::new(
+                Category::Transport,
+                OWNER_REMOTE_ARENA_REGISTRATION,
+                "",
+                per_rank_accounting.registration_bytes,
+                Basis::Formula,
+            ));
+        }
+    }
+}
+
+fn publish_hy4_engram_report(
+    report: &mut PlanReport,
+    notes: &mut Vec<String>,
+    plan: &PlannedHy4Engram,
+) {
+    let planned = PlannedEngramPlacement::from_decision(&plan.decision);
+    notes.push(format!(
+        "engram placement: {} (requested {}; {})",
+        planned.status, planned.requested, planned.reason
+    ));
+    if let Some(warning) = &plan.warning {
+        notes.push(warning.format());
+        report.unqualified_work_warnings.push(warning.clone());
+    }
+    report.engram_placement = Some(planned);
+    report.spark_remote_arena_plan = plan.spark_plan.clone();
+    report.spark_leftover_bytes = (!plan.spark_leftovers.is_empty()).then_some(plan.spark_leftovers.clone());
+}
+
 pub(super) fn layout(
     model: &Model,
     input: &cuteafd_loader_plan::plan::PlanInput,
     report: &mut PlanReport,
-    opts: &mut cuteafd_loader_plan::plan::layout::LayoutOptions,
+    opts: &mut LayoutOptions,
     requested: ExpertPlacement,
+) -> MemoryLayout {
+    let available_spark_ranks = requested.spark_ranks().max(report.spark_ranks);
+    if let Err(error) = validate_engram_request(opts, available_spark_ranks) {
+        let what = format!("{error:#}");
+        report.refuse_placement(
+            what.clone(),
+            "Use ENGRAM_PLACEMENT=auto or local, disable ENGRAM_WARM, or supply Spark ranks.",
+        );
+        return empty(vec![what]);
+    }
+    let routed_count = model.routed().len();
+    let onboard_setting = opts.resolve_onboard(routed_count);
+    let all_onboarded = routed_count > 0 && onboard_setting == Some(Onboard::Layers(routed_count));
+    let auto_onboard = matches!(onboard_setting, None | Some(Onboard::Auto));
+    let remote_world = if all_onboarded { 0 } else { requested.spark_ranks() };
+    let explicit_waves = cuteafd_loader_plan::plan::layout::requested_prefill_waves(opts);
+
+    if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
+        return layout_for_experts(model, input, report, opts, remote_world, available_spark_ranks);
+    }
+
+    let original_report = report.clone();
+    let original_options = opts.clone();
+    let remote_memory = layout_for_experts(model, input, report, opts, remote_world, available_spark_ranks);
+    let remote_fits = cuteafd_loader_plan::plan::layout::layout_pass_fits(report, &remote_memory);
+    if !remote_fits
+        && (cuteafd_loader_plan::plan::layout::has_invalid_spark_policy(&original_options, remote_world)
+            || cuteafd_loader_plan::plan::layout::configured_spark_rings().is_err())
+    {
+        return remote_memory;
+    }
+    let mut local_report = original_report;
+    let mut local_options = original_options;
+    let local_memory = layout_for_experts(model, input, &mut local_report, &mut local_options, 0, available_spark_ranks);
+    let local_fits = cuteafd_loader_plan::plan::layout::layout_pass_fits(&local_report, &local_memory);
+    if (!remote_fits && local_fits)
+        || (remote_fits
+            && local_fits
+            && cuteafd_loader_plan::plan::layout::prefer_local_over_remote(&local_report, report, true))
+    {
+        *report = local_report;
+        *opts = local_options;
+        return local_memory;
+    }
+    if !remote_fits && !local_fits {
+        cuteafd_loader_plan::plan::layout::append_fallback_refusal_hints(report, &local_report);
+    }
+    remote_memory
+}
+
+fn layout_for_experts(
+    model: &Model,
+    input: &cuteafd_loader_plan::plan::PlanInput,
+    report: &mut PlanReport,
+    opts: &mut LayoutOptions,
+    ranks: usize,
+    available_spark_ranks: usize,
 ) -> MemoryLayout {
     let cfg = &model.cfg;
     let gpus = opts.rtx_bytes.len();
-    let ranks = requested.spark_ranks();
     report.bytes_by_owner.clear();
 
     let mut notes = vec![
@@ -142,7 +494,7 @@ pub(super) fn layout(
         vision_replicas: opts.vision_replicas,
         media_cache_bytes: opts.media_cache_bytes,
     };
-    let inputs = match admission::gather(&facts_req) {
+    let mut inputs = match admission::gather(&facts_req) {
         Ok(inputs) => inputs,
         Err(refused) => {
             report.refuse_placement(refused.what, refused.how);
@@ -164,7 +516,7 @@ pub(super) fn layout(
         inputs.resident_weight_limit,
         opts.spark_reply_formats,
     );
-    let admitted = match inputs.admit(solve_req) {
+    let mut admitted = match inputs.admit(solve_req.clone()) {
         Ok(admitted) => admitted,
         Err(error) => {
             let detail = match &inputs.local {
@@ -180,6 +532,77 @@ pub(super) fn layout(
             return empty(notes);
         }
     };
+
+    // Build baseline Spark DeviceLayouts to compute exact per-rank Spark leftovers across all
+    // configured Spark ranks (`available_spark_ranks`, including table-only ranks when `ranks == 0`).
+    let mut baseline_sparks = Vec::with_capacity(ranks);
+    for rank in 0..ranks {
+        let location = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
+        let items = match admitted.solved.items(location) {
+            Ok(items) => items,
+            Err(error) => {
+                report.refuse_placement(format!("Hy4-flash Spark ledger refused: {error}"), "Check Spark budgets.");
+                return empty(notes);
+            }
+        };
+        baseline_sparks.push(DeviceLayout {
+            kind: DeviceKind::Spark,
+            index: rank as u32,
+            capacity_bytes: opts.spark_capacity(rank),
+            worker_budget_bytes: opts.spark_capacity(rank),
+            kv_tokens: 0,
+            items,
+        });
+    }
+    let spark_leftovers = hy4_spark_leftover_bytes(opts, &baseline_sparks, available_spark_ranks);
+    let mut planned_engram = match evaluate_hy4_engram_plan(
+        input.checkpoint(),
+        cfg,
+        opts,
+        gpus,
+        available_spark_ranks,
+        ranks > 0,
+        spark_leftovers,
+    ) {
+        Ok(plan) => plan,
+        Err(error) => {
+            let what = format!("{error:#}");
+            report.refuse_placement(
+                what.clone(),
+                "Use ENGRAM_PLACEMENT=auto or local, disable ENGRAM_WARM, or add Spark headroom.",
+            );
+            return empty(notes);
+        }
+    };
+
+    // Upgrade coordinator host admission to 4 independently 2 MiB THP-rounded RowCaches + 4
+    // RegisteredScratchPools ("remote-arena/engram-scratch") whenever Engram resolves to Spark.
+    if planned_engram.is_spark() {
+        let upgrade = inputs
+            .with_spark_engram(true)
+            .and_then(|spark_inputs| spark_inputs.admit(solve_req).map(|adm| (spark_inputs, adm)));
+        match upgrade {
+            Ok((spark_inputs, spark_admitted)) => {
+                inputs = spark_inputs;
+                admitted = spark_admitted;
+            }
+            Err(error) => match opts.engram_placement {
+                EngramPlacementMode::Auto => {
+                    planned_engram.demote_auto_to_local(format!(
+                        "coordinator host headroom cannot fit 4-layer Spark Remote Engram THP RowCaches + registered scratch pools ({error})"
+                    ));
+                }
+                EngramPlacementMode::Spark => {
+                    report.refuse_placement(
+                        format!("ENGRAM_PLACEMENT=spark refused by coordinator host admission: {error}"),
+                        "Free coordinator host RAM or use ENGRAM_PLACEMENT=local.",
+                    );
+                    return empty(notes);
+                }
+                EngramPlacementMode::Local => {}
+            },
+        }
+    }
 
     report.encoder = inputs.vision.as_ref().and_then(|vision| vision.admitted(&admitted.solved));
     if let Some(vision) = &inputs.vision {
@@ -259,6 +682,9 @@ pub(super) fn layout(
             items,
         });
     }
+    attach_spark_engram_items(&mut devices, opts, &planned_engram);
+    publish_hy4_engram_report(report, &mut notes, &planned_engram);
+
     report.spark_rank_share = if model.routed_bytes == 0 {
         0.0
     } else {

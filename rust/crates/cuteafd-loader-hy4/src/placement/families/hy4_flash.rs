@@ -168,8 +168,11 @@ pub struct Hy4Inputs {
     pub host_prefix: serving::HostPrefixOwners,
     /// Mapped FP8 Engram inventory determines the shared table-read workspace.
     pub engram_mapped: cuteafd_loader_io::formats::mapped_preload::MappedPlacement,
-    /// Measured per-layer `RowCache` host bytes (`Hy4EngramShape::cache_bytes()`).
+    /// Measured per-layer `RowCache` host bytes (`Hy4EngramShape::cache_bytes_for_placement()`).
     pub engram_row_cache_bytes: u64,
+    /// Measured per-layer registered uncached-read scratch pool bytes across all 4 Engram layers
+    /// (`0` for local placement, `Hy4EngramShape::spark_scratch_total_bytes(1)` for Spark).
+    pub engram_scratch_bytes: u64,
     /// Measured pinned host staging bytes for prefill & decode Engram gathers (`Hy4EngramShape::staging_bytes()`).
     pub engram_staging_bytes: u64,
     pub resident_weight_limit: Option<ResidentWeights>,
@@ -317,6 +320,28 @@ impl Hy4Inputs {
 
     pub fn counts(&self) -> Vec<usize> {
         (0..=self.routed.len()).collect()
+    }
+
+    /// Returns a clone of these admission inputs with coordinator host Engram backing configured
+    /// for either Spark RemoteArena (`spark_engram == true`: 4 independently 2 MiB THP-rounded
+    /// `RowCache`s + 4 `RegisteredScratchPool`s of `(1 + decode_lanes)` slots under
+    /// `"remote-arena/engram-scratch"`) or local mapped tables (`spark_engram == false`:
+    /// non-THP `RowCache`s + `0` scratch bytes).
+    pub fn with_spark_engram(&self, spark_engram: bool) -> Result<Self, Refusal> {
+        use crate::families::hy4_flash::engram::{Hy4EngramShape, HY4_ENGRAM_DECODE_LANES};
+        let shape = Hy4EngramShape::new(
+            usize::try_from(self.prefill.rows).map_err(|_| Refusal::Overflow("Hy4 prefill rows"))?,
+            usize::try_from(self.prefill.waves).map_err(|_| Refusal::Overflow("Hy4 prefill waves"))?,
+            self.decode_rows as usize,
+            self.cfg.engram_layers.len(),
+        )
+        .map_err(refusal)?;
+        let mut updated = self.clone();
+        updated.engram_row_cache_bytes = shape.cache_bytes_for_placement(spark_engram) as u64;
+        updated.engram_scratch_bytes = shape
+            .scratch_bytes_for_placement(HY4_ENGRAM_DECODE_LANES, spark_engram)
+            .map_err(refusal)? as u64;
+        Ok(updated)
     }
 
     pub fn admit(&self, request: Request) -> Result<AdmittedHy4, Refusal> {
@@ -897,7 +922,8 @@ impl Recipe for Hy4Inputs {
             }
             .components(maximum)?,
         );
-        // Mapped files are reclaimable. Charge the reactor, row caches and pinned staging.
+        // Mapped files are reclaimable. Charge the reactor, row caches, optional Spark
+        // RemoteArena registered scratch pools, and pinned staging.
         components.extend(buffer(
             "hy4_flash.engram.reactor",
             Location::HOST,
@@ -907,13 +933,27 @@ impl Recipe for Hy4Inputs {
             "workspace/table-read-reactor",
             maximum,
         ));
+        let row_cache_loc = if self.engram_scratch_bytes > 0 {
+            Location::PINNED
+        } else {
+            Location::HOST
+        };
         components.extend(buffer(
             "hy4_flash.engram.row_cache",
-            Location::HOST,
+            row_cache_loc,
             self.engram_row_cache_bytes,
             Lifetime::RESIDENT,
             Category::Workspace,
             "hy4_flash/engram-row-cache",
+            maximum,
+        ));
+        components.extend(buffer(
+            "hy4_flash.engram.engram_scratch",
+            Location::PINNED,
+            self.engram_scratch_bytes,
+            Lifetime::RESIDENT,
+            Category::Transport,
+            "remote-arena/engram-scratch",
             maximum,
         ));
         components.extend(buffer(

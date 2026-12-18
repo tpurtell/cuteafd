@@ -53,6 +53,18 @@ pub struct ServeArgs {
     pub attention_placement: String,
     #[arg(long, value_delimiter = ',')]
     pub peers: Vec<SocketAddr>,
+    /// Internal launcher-only Spark ranks (HOST:PORT,...) serving Remote Engram FP8 tables.
+    /// Allowed with empty `--peers` (table-only Sparks, preserving bundled `dfly2` defaults) or
+    /// identically equal in order to `--peers` (hybrid Sparks).
+    #[arg(long, value_delimiter = ',', hide = true)]
+    pub engram_peers: Vec<SocketAddr>,
+    /// Where to place the 4 FP8 Engram tables: auto (Spark RemoteArena when Sparks fit), local
+    /// (coordinator mmap), or spark (require Spark RemoteArena).
+    #[arg(long, value_enum, default_value_t = crate::shared::cli::EngramPlacementArg::Auto)]
+    pub engram_placement: crate::shared::cli::EngramPlacementArg,
+    /// Warm mapped local FP8 Engram tables into host page cache in the background after readiness.
+    #[arg(long, default_value_t = false)]
+    pub engram_warm: bool,
     #[arg(long)]
     pub pool_tokens: Option<u64>,
     /// `MLA_KV_CACHE`: the DSA layers' MLA records (`content[:rope]`, default `i8`).
@@ -151,7 +163,7 @@ impl ServeArgs {
         )? as usize)
     }
 
-    fn prefill(&self) -> Result<cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan> {
+    pub(super) fn prefill(&self) -> Result<cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan> {
         use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
         Ok(prefill_shape(
             self.peers.len(),
@@ -492,10 +504,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
         args.token_io.embed_placement == EmbedPlacement::Gpu && args.token_io.token_select == SelectPlacement::Device,
         "Hy4-flash serving requires GPU embedding and device token selection"
     );
-    ensure!(
-        args.peers.len() <= 6 && args.peers.iter().collect::<std::collections::BTreeSet<_>>().len() == args.peers.len(),
-        "Hy4-flash supports 0..=6 distinct Spark peer endpoints"
-    );
+    let validated_engram = super::engram::validate_engram_cli(&args)?;
     let gpus = if args.split_device.is_some() { 2 } else { 1 };
     let (formats, resolved_attention, attention_placement) = args.validate_kv_and_placement()?;
     args.resolved_decode_rows(gpus)?;
@@ -698,6 +707,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 inputs.resident_weight_limit,
                 replies,
             );
+            let spark_solve_req = solve_req.clone();
             let admitted = inputs.admit(solve_req).map_err(|error| match onboard_req {
                 Onboard::Layers(n) => anyhow::anyhow!(
                     "Hy4-flash RTX_EXPERT_LAYERS={n} refused by shared admission: {error}"
@@ -705,39 +715,102 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 Onboard::Auto => anyhow::anyhow!("Hy4-flash shared admission refused: {error}"),
             })?;
 
-            cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "hy4_flash");
-            publish_provenance(&worker_args, &pre, &admitted, resolved_attention, decode_rows)?;
-            let sampled_free: Vec<u64> = pre.gpus.iter().map(|g| g.free_bytes).collect();
-            pre.record("hy4_flash", &sampled_free);
-            cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
+            let engram_mode = worker_args.engram_placement.into_mode();
+            let engram_needs_sparks = !cfg.engram_layers.is_empty()
+                && !validated_engram.engram_peers.is_empty()
+                && engram_mode != cuteafd_core::remote_arena::EngramPlacementMode::Local
+                && !(engram_mode == cuteafd_core::remote_arena::EngramPlacementMode::Auto
+                    && worker_args.engram_warm);
+            let (engram_leftovers, engram_sessions, engram_probe_err) = if !engram_needs_sparks {
+                (None, None, None)
+            } else if !worker_args.peers.is_empty() {
+                (
+                    Some(super::engram::spark_leftovers_from_solved(
+                        &admitted.solved,
+                        worker_args.peers.len(),
+                    )),
+                    None,
+                    None,
+                )
+            } else {
+                match super::engram::probe_spark_leftovers(&validated_engram.engram_peers) {
+                    Ok((leftovers, sessions)) => (Some(leftovers), Some(sessions), None),
+                    Err(err) => (None, None, Some(format!("{err:#}"))),
+                }
+            };
+            let mut engram_plan = super::engram::resolve_runtime_engram_plan(
+                &worker_args,
+                &checkpoint,
+                &cfg,
+                gpus,
+                engram_leftovers.as_deref(),
+                engram_sessions,
+                engram_probe_err.as_deref(),
+            )?;
+
+            let (mut inputs, mut admitted, local_backup) = if engram_plan.is_spark() {
+                let upgraded = inputs
+                    .with_spark_engram(true)
+                    .map_err(|refused| anyhow::anyhow!("{refused}"))
+                    .and_then(|spark_inputs| {
+                        let spark_admitted = spark_inputs.admit(spark_solve_req).map_err(|error| {
+                            anyhow::anyhow!(
+                                "Hy4-flash Spark Remote Engram host admission refused: {error}"
+                            )
+                        })?;
+                        Ok((spark_inputs, spark_admitted))
+                    });
+                match upgraded {
+                    Ok((spark_inputs, spark_admitted)) => {
+                        (spark_inputs, spark_admitted, Some((inputs, admitted)))
+                    }
+                    Err(error) => match engram_plan.requested {
+                        cuteafd_core::remote_arena::EngramPlacementMode::Auto => {
+                            engram_plan.demote_auto_to_local(format!("{error:#}"));
+                            (inputs, admitted, None)
+                        }
+                        cuteafd_core::remote_arena::EngramPlacementMode::Spark => {
+                            return Err(error.context(
+                                "ENGRAM_PLACEMENT=spark refused by coordinator host admission",
+                            ));
+                        }
+                        cuteafd_core::remote_arena::EngramPlacementMode::Local => {
+                            (inputs, admitted, None)
+                        }
+                    },
+                }
+            } else {
+                (inputs, admitted, None)
+            };
 
             let onboard_count = admitted.onboard;
             let onboarded_layers = routed_layers[..onboard_count].to_vec();
             let spark_layers = routed_layers[onboard_count..].to_vec();
-            let pool_tokens = admitted.solved.pool_tokens;
-            let chosen_pages = usize::try_from(pool_tokens / admitted.solved.pool_page_rows)?;
-            let served_context = usize::try_from(admitted.solved.served_context())?;
-            let admitted_context = usize::try_from(inputs.context.maximum)?;
-            let mark_slots = inputs.prefix_mark_slots;
-            let host_quota = inputs.host_prefix.quota_bytes;
 
-            // Admit and bootstrap Spark workers for non-onboarded routed layers before GPU allocation.
-            let spark_link = if !worker_args.peers.is_empty() && !spark_layers.is_empty() {
-                use crate::shared::{
-                    placement::{spark_rings, SparkAdmission},
-                    spark_intake::SparkLink,
-                };
+            // Admit and bootstrap Spark workers for non-onboarded routed layers and/or Spark
+            // Remote Engram BEFORE logging final host/device budgets or allocating GPU / THP
+            // buffers, so pre-commit `auto` `DeclinedAndReleased` cleanly reconciles `(inputs,
+            // admitted)` back to non-THP local + 0 scratch.
+            let mut engram_outcome =
+                crate::shared::remote_arena_session::SparkEngramAttachOutcome::Inactive;
+            let need_spark_experts = !worker_args.peers.is_empty() && !spark_layers.is_empty();
+            let engram_active = engram_plan.is_spark();
+            let tcp = cuteafd_transport::TcpTransportConfig::default();
+            if need_spark_experts || engram_active {
+                use crate::shared::placement::{spark_rings, SparkAdmission};
                 use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
                 use cuteafd_loader_placement::placement::SparkWorkingSet;
-                use cuteafd_transport::{
-                    expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
-                    worker_selection::ModelAdmission,
-                    ExpertV2Dtype, SparkSessionShape, TcpTransportConfig,
+                use cuteafd_transport::worker_selection::ModelAdmission;
+
+                let admission_peers: &[SocketAddr] = if need_spark_experts {
+                    &worker_args.peers
+                } else {
+                    &engram_plan.engram_peers
                 };
                 let working = SparkWorkingSet {
                     rtx_layers: onboarded_layers.clone(),
                     spark_layers: spark_layers.clone(),
-                    spark_ranks: worker_args.peers.len(),
+                    spark_ranks: admission_peers.len(),
                     prefill_lanes: hy4_place::LANES,
                 };
                 let endpoint = SparkEndpoint {
@@ -746,8 +819,8 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     ingress: SparkIngress::Fp8K32,
                     partial_reply_bytes: None,
                 };
-                let tcp = TcpTransportConfig::default();
-                let backend_exec = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
+                let backend_exec =
+                    cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
                 let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
                     "hy4_flash",
                     &backend_exec.exports(),
@@ -762,17 +835,79 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                     1,
                     executions,
                 )?;
-                SparkAdmission::plan_view(
+                let mut admission = SparkAdmission::plan_view(
                     &view,
                     ExpertGeometry::HY4_FLASH,
                     Some(&catalog),
                     &working,
-                    worker_args.peers.len(),
+                    admission_peers.len(),
                     model_adm,
                     None,
-                )?
-                .select(&worker_args.peers)?;
+                )?;
+                if let Some(sessions) = engram_plan.engram_sessions.as_deref() {
+                    ensure!(
+                        sessions.len() == admission_peers.len(),
+                        "Hy4-flash probed Spark session count ({}) differs from peer count ({})",
+                        sessions.len(),
+                        admission_peers.len()
+                    );
+                    admission = admission.with_expected_worker_sessions(sessions.to_vec())?;
+                }
+                if engram_active {
+                    let coord_plan = engram_plan
+                        .coordinator_plan
+                        .take()
+                        .context("active Hy4-flash Spark Engram plan missing coordinator push plan")?;
+                    admission = admission.with_remote_engram(coord_plan)?;
+                }
+                let pending = admission.start(admission_peers)?;
+                if engram_active {
+                    engram_outcome = super::engram::complete_spark_engram_admission(
+                        Arc::clone(&library),
+                        admission_peers,
+                        pending,
+                    );
+                } else {
+                    let completed = pending.wait_with_engram_admission()?;
+                    super::engram::ensure_inactive_spark_engram_admission(
+                        admission_peers,
+                        completed,
+                    )?;
+                }
+            }
 
+            let engram_session = super::engram::resolve_live_engram_outcome(
+                &mut engram_plan,
+                &mut inputs,
+                &mut admitted,
+                local_backup,
+                engram_outcome,
+            )?;
+            let effective_engram_warm = worker_args.engram_warm && engram_session.is_none();
+
+            cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "hy4_flash");
+            publish_provenance(&worker_args, &pre, &admitted, resolved_attention, decode_rows)?;
+            let sampled_free: Vec<u64> = pre.gpus.iter().map(|g| g.free_bytes).collect();
+            pre.record("hy4_flash", &sampled_free);
+            cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();
+
+            let onboard_count = admitted.onboard;
+            let onboarded_layers = routed_layers[..onboard_count].to_vec();
+            let pool_tokens = admitted.solved.pool_tokens;
+            let chosen_pages = usize::try_from(pool_tokens / admitted.solved.pool_page_rows)?;
+            let served_context = usize::try_from(admitted.solved.served_context())?;
+            let admitted_context = usize::try_from(inputs.context.maximum)?;
+            let mark_slots = inputs.prefix_mark_slots;
+            let host_quota = inputs.host_prefix.quota_bytes;
+
+            // Open SparkLink strictly from routed-expert peers (`--peers`) when routed layers
+            // actually live on Sparks (never for table-only `--engram-peers`).
+            let spark_link = if need_spark_experts {
+                use crate::shared::spark_intake::SparkLink;
+                use cuteafd_transport::{
+                    expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
+                    ExpertV2Dtype, SparkSessionShape,
+                };
                 let geometry = inputs
                     .links
                     .first()
@@ -855,7 +990,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 .as_ref()
                 .filter(|d| d.tp == 2)
                 .map_or(0, |d| d.draft_rows());
-            let mut engine = Hy4Engine::new_serving(
+            let mut engine = Hy4Engine::new_serving_with_engram(
                 &devices,
                 &programs,
                 Some(preloaded_programs),
@@ -875,6 +1010,8 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 onboarded,
                 draft_peer_rows,
                 media_push,
+                engram_session,
+                effective_engram_warm,
             )?;
             let drafts = if let Some(layout) = inputs.draft.clone() {
                 let config = cuteafd_loader_hy4::families::hy4_flash::Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?
@@ -1346,6 +1483,7 @@ mod tests {
             engram_mapped: MappedPlacement { mapped: 4, ..Default::default() },
             engram_row_cache_bytes: 16 << 20,
             engram_staging_bytes: 32 << 20,
+            engram_scratch_bytes: 0,
             resident_weight_limit: None,
         };
         let req = hy4_place::request(

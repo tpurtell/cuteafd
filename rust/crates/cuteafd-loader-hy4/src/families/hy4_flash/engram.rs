@@ -35,6 +35,9 @@ pub const ENGRAM_HEADS: usize = 16;
 pub const ENGRAM_FP8_ROW_BYTES: usize = 100;
 /// Decoded BF16 payload bytes per token across all 16 heads (`16 * 96 * 2`).
 pub const ENGRAM_DECODED_TOKEN_BYTES: usize = ENGRAM_HEADS * ENGRAM_EMBED_WIDTH * 2;
+/// Default decode lane count for Hy4-flash Spark Remote Engram scratch sizing
+/// (`Family::decode_lanes = LaneSupport::One`).
+pub const HY4_ENGRAM_DECODE_LANES: usize = 1;
 
 /// Host-memory sizing for Hy4-flash's 4 FP8 Engram tables, bounded row caches,
 /// and pinned prefill/decode staging pools. Shared by planner admission and runtime.
@@ -67,6 +70,58 @@ impl Hy4EngramShape {
     /// Total host bytes of all per-layer `RowCache`s (100-byte FP8 rows + index).
     pub fn cache_bytes(self) -> usize {
         self.layers * TokenTable::cache_bytes(ENGRAM_FP8_ROW_BYTES, self.cache_shares())
+    }
+
+    /// Total host bytes of all per-layer 2 MiB THP-backed `RowCache`s (each of the
+    /// `self.layers` tables owns an independently 2 MiB THP-rounded data slab + index).
+    pub fn cache_bytes_thp(self) -> usize {
+        self.layers * TokenTable::cache_bytes_thp(ENGRAM_FP8_ROW_BYTES, self.cache_shares())
+    }
+
+    /// Exact per-layer `(scratch_lanes, scratch_slot_bytes)` for Hy4-flash Spark Remote Engram
+    /// (`(1 + decode_lanes)` slots × `max(unit_rows, decode_rows) * 16 * 100 B`).
+    pub fn spark_scratch_geometry(self, decode_lanes: usize) -> Result<(usize, usize)> {
+        ensure!(
+            decode_lanes > 0,
+            "Hy4 Engram Spark scratch requires decode_lanes > 0"
+        );
+        let rows = self.unit_rows.max(self.decode_rows);
+        let slot_bytes = rows
+            .checked_mul(ENGRAM_HEADS)
+            .and_then(|n| n.checked_mul(ENGRAM_FP8_ROW_BYTES))
+            .context("Hy4 Engram Spark scratch slot bytes overflow")?;
+        let lanes = decode_lanes
+            .checked_add(1)
+            .context("Hy4 Engram Spark scratch lanes overflow")?;
+        Ok((lanes, slot_bytes))
+    }
+
+    /// Total registered host scratch bytes across all `self.layers` independent
+    /// `RegisteredScratchPool`s (`layers × (1 + decode_lanes) × max(unit_rows, decode_rows) × 16 × 100 B`).
+    pub fn spark_scratch_total_bytes(self, decode_lanes: usize) -> Result<usize> {
+        let (lanes, slot_bytes) = self.spark_scratch_geometry(decode_lanes)?;
+        self.layers
+            .checked_mul(lanes)
+            .and_then(|n| n.checked_mul(slot_bytes))
+            .context("Hy4 Engram Spark total scratch bytes overflow")
+    }
+
+    /// Total per-layer `RowCache` host bytes for local (`false`) or Spark THP (`true`) placement.
+    pub fn cache_bytes_for_placement(self, spark_engram: bool) -> usize {
+        if spark_engram {
+            self.cache_bytes_thp()
+        } else {
+            self.cache_bytes()
+        }
+    }
+
+    /// Total registered host scratch bytes for local (`0`) or Spark (`true`) placement.
+    pub fn scratch_bytes_for_placement(self, decode_lanes: usize, spark_engram: bool) -> Result<usize> {
+        if spark_engram {
+            self.spark_scratch_total_bytes(decode_lanes)
+        } else {
+            Ok(0)
+        }
     }
 
     /// Pinned host staging slots for prefill gathers (one per Engram layer per wave + 1 in-flight copy).
@@ -401,7 +456,7 @@ pub struct Hy4EngramTable {
     table: Arc<TokenTable>,
 }
 
-fn read_fp8_part_header(path: &Path, expected_tensor: &str, expected_row_start: u64, expected_rows: u64) -> Result<u64> {
+pub(crate) fn read_fp8_part_header(path: &Path, expected_tensor: &str, expected_row_start: u64, expected_rows: u64) -> Result<u64> {
     let mut file = File::open(path).with_context(|| format!("opening FP8 Engram part {}", path.display()))?;
     let file_len = file.metadata()?.len();
     let mut prefix = [0u8; 8];
@@ -452,6 +507,15 @@ impl Hy4EngramTable {
     pub fn mapped(&self) -> &MappedTable { self.table.table() }
     pub fn token_table(&self) -> &Arc<TokenTable> { &self.table }
     pub fn cache(&self) -> &Arc<RowCache> { self.table.cache() }
+    pub fn is_spark_backed(&self) -> bool { self.table.spark_reader().is_some() }
+
+    pub fn attach_spark_reader(&self, reader: Arc<dyn cuteafd_loader_io::SparkTableReader>) -> Result<()> {
+        self.table.attach_spark_reader(reader)
+    }
+
+    pub fn fail_and_drain_spark_reader(&self, reason: &str) {
+        self.table.fail_and_drain_spark_reader(reason);
+    }
 
     /// Open a Hy4-flash FP8 Engram layer from `checkpoint` using `shares` for its `RowCache`.
     /// Refuses checkpoints without `engram_fp8` (`engram-fp8-layer-*-part-*.safetensors`) by name.
@@ -459,6 +523,22 @@ impl Hy4EngramTable {
     /// # Safety
     /// Checkpoint shard files must remain immutable while this table is mapped.
     pub unsafe fn open(checkpoint: &Checkpoint, cfg: &Hy4FlashConfig, layer: usize, shares: [usize; 2]) -> Result<Self> {
+        // SAFETY: forwarded from caller.
+        unsafe { Self::open_with_thp(checkpoint, cfg, layer, shares, None) }
+    }
+
+    /// Open a Hy4-flash FP8 Engram layer from `checkpoint`, optionally backed by a 2 MiB THP
+    /// [`RowCache`] when `thp_tag` is `Some` (for Spark RemoteArena RDMA landings).
+    ///
+    /// # Safety
+    /// Checkpoint shard files must remain immutable while this table is mapped.
+    pub unsafe fn open_with_thp(
+        checkpoint: &Checkpoint,
+        cfg: &Hy4FlashConfig,
+        layer: usize,
+        shares: [usize; 2],
+        thp_tag: Option<cuteafd_ffi::memory_ledger::Tag>,
+    ) -> Result<Self> {
         ensure!(
             cfg.engram_head_width() == ENGRAM_EMBED_WIDTH,
             "Hy4-flash Engram head width {} differs from expected {ENGRAM_EMBED_WIDTH}",
@@ -481,7 +561,7 @@ impl Hy4EngramTable {
             )
         })?;
         // SAFETY: forwarded from caller.
-        unsafe { Self::open_fp8_parts(&checkpoint.snapshot, layer, entry, expected_rows, shares) }
+        unsafe { Self::open_fp8_parts_with_thp(&checkpoint.snapshot, layer, entry, expected_rows, shares, thp_tag) }
     }
 
     /// Open strictly the `engram_fp8` strided parts for `layer` backed by [`TokenTable`].
@@ -494,6 +574,23 @@ impl Hy4EngramTable {
         entry: &EngramFp8Layer,
         expected_rows: u64,
         shares: [usize; 2],
+    ) -> Result<Self> {
+        // SAFETY: forwarded from caller.
+        unsafe { Self::open_fp8_parts_with_thp(snapshot, layer, entry, expected_rows, shares, None) }
+    }
+
+    /// Open strictly the `engram_fp8` strided parts for `layer` backed by [`TokenTable`],
+    /// optionally allocating a 2 MiB THP [`RowCache`] when `thp_tag` is `Some`.
+    ///
+    /// # Safety
+    /// Referenced shard files must remain immutable while mapped.
+    pub unsafe fn open_fp8_parts_with_thp(
+        snapshot: &Path,
+        layer: usize,
+        entry: &EngramFp8Layer,
+        expected_rows: u64,
+        shares: [usize; 2],
+        thp_tag: Option<cuteafd_ffi::memory_ledger::Tag>,
     ) -> Result<Self> {
         let total = entry.total_rows()?;
         ensure!(total == expected_rows,
@@ -513,7 +610,10 @@ impl Hy4EngramTable {
         let mapped = unsafe { MappedTable::open(&parts, RowFormat::of(DType::U8, ENGRAM_FP8_ROW_BYTES)?)? };
         mapped.prepare_reads();
         mapped.name_stats(format!("hy4_engram.{layer}.fp8_strided"));
-        let table = TokenTable::new(mapped, shares, ENGRAM_HEADS)?;
+        let table = match thp_tag {
+            Some(tag) => TokenTable::new_with_thp(mapped, shares, ENGRAM_HEADS, tag)?,
+            None => TokenTable::new(mapped, shares, ENGRAM_HEADS)?,
+        };
         Ok(Self { layer, table })
     }
 
@@ -705,6 +805,43 @@ mod tests {
     use cuteafd_loader_io::formats::mapped_table::lookahead::RowLanding;
     use cuteafd_loader_io::formats::mapped_table::TableStats;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn hy4_engram_shape_charges_four_independent_thp_row_caches_and_four_scratch_pools() -> Result<()> {
+        let shape = Hy4EngramShape::new(2048, 1, 64, 4)?;
+        let shares = shape.cache_shares();
+        let local_cache = shape.cache_bytes();
+        let thp_cache = shape.cache_bytes_thp();
+        assert_eq!(local_cache, 4 * TokenTable::cache_bytes(ENGRAM_FP8_ROW_BYTES, shares));
+        assert_eq!(thp_cache, 4 * TokenTable::cache_bytes_thp(ENGRAM_FP8_ROW_BYTES, shares));
+        assert!(thp_cache >= local_cache);
+        assert_eq!(shape.cache_bytes_for_placement(false), local_cache);
+        assert_eq!(shape.cache_bytes_for_placement(true), thp_cache);
+
+        let (lanes, slot_bytes) = shape.spark_scratch_geometry(HY4_ENGRAM_DECODE_LANES)?;
+        assert_eq!(lanes, 2); // 1 prefill + 1 decode lane
+        assert_eq!(slot_bytes, 2048 * ENGRAM_HEADS * ENGRAM_FP8_ROW_BYTES);
+        assert_eq!(
+            shape.spark_scratch_total_bytes(HY4_ENGRAM_DECODE_LANES)?,
+            4 * 2 * 2048 * ENGRAM_HEADS * ENGRAM_FP8_ROW_BYTES
+        );
+        assert_eq!(shape.scratch_bytes_for_placement(HY4_ENGRAM_DECODE_LANES, false)?, 0);
+        assert_eq!(
+            shape.scratch_bytes_for_placement(HY4_ENGRAM_DECODE_LANES, true)?,
+            shape.spark_scratch_total_bytes(HY4_ENGRAM_DECODE_LANES)?
+        );
+
+        // When decode_rows > unit_rows, slot_bytes uses max(unit_rows, decode_rows).
+        let tiny_prefill = Hy4EngramShape::new(32, 1, 128, 4)?;
+        let (lanes_t, slot_t) = tiny_prefill.spark_scratch_geometry(HY4_ENGRAM_DECODE_LANES)?;
+        assert_eq!(lanes_t, 2);
+        assert_eq!(slot_t, 128 * ENGRAM_HEADS * ENGRAM_FP8_ROW_BYTES);
+        assert_eq!(
+            tiny_prefill.spark_scratch_total_bytes(HY4_ENGRAM_DECODE_LANES)?,
+            4 * 2 * 128 * ENGRAM_HEADS * ENGRAM_FP8_ROW_BYTES
+        );
+        Ok(())
+    }
 
     #[test]
     fn numpy_pcg64_factors_match_reference_exactly() {

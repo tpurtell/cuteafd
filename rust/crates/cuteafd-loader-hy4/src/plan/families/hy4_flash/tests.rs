@@ -1748,3 +1748,186 @@ fn check_hy4_flash_planner_wide_decode_128_refuses_narrow_manifest(
     }
     Ok(())
 }
+
+#[test]
+fn hy4_flash_planner_engram_placement_and_warm_matrix() -> anyhow::Result<()> {
+    use crate::families::hy4_flash::engram::{Hy4EngramShape, HY4_ENGRAM_DECODE_LANES};
+    use cuteafd_core::memory_layout::DeviceKind;
+    use cuteafd_core::remote_arena::{
+        EngramPlacementMode, OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION,
+        ResolvedEngramPlacement,
+    };
+    use cuteafd_loader_placement::placement::OnboardSetting;
+    use cuteafd_loader_plan::plan::deployment::{DeploymentOptions, DeploymentSpec};
+    use cuteafd_loader_plan::plan::render;
+
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+
+    let plan_opts = |rtx: usize,
+                     sparks: usize,
+                     onboard: Option<usize>,
+                     engram_placement: EngramPlacementMode,
+                     engram_warm: bool,
+                     spark_bytes: u64,
+                     host_available_gib: u64| {
+        let mut layout = LayoutOptions::default();
+        layout.rtx_bytes = vec![96u64 << 30; rtx];
+        layout.host_memory = Some((512u64 << 30, host_available_gib << 30));
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.hy4_flash_kv = crate::families::hy4_flash::records::KvFormats {
+            dsa: cuteafd_core::MlaKvLayout::Fp8,
+            swa: cuteafd_core::MlaKvLayout::Fp8,
+        };
+        layout.spark_bytes = spark_bytes;
+        layout.onboard = onboard.map(OnboardSetting::Layers);
+        layout.engram_placement = engram_placement;
+        layout.engram_warm = engram_warm;
+        PlanOptions {
+            coordinator_budget_bytes: 96u64 << 30,
+            placement: ExpertPlacement::from_spark_ranks(sparks),
+            draft_ownership: Some(DraftOwnership::None),
+            vision: cuteafd_loader_plan::plan::MediaMode::Off,
+            layout: Some(layout),
+            ..Default::default()
+        }
+    };
+
+    // 1. Auto + 0 Sparks -> Local, zero scratch, no [UNQUALIFIED_WORK].
+    let r0 = input.plan(&plan_opts(2, 0, None, EngramPlacementMode::Auto, false, 128 << 30, 400))?;
+    assert!(r0.fits && r0.native_serving_admitted, "{:?}", r0.hints);
+    let ep0 = r0.engram_placement.as_ref().expect("engram_placement");
+    assert_eq!(ep0.resolved, ResolvedEngramPlacement::Local);
+    assert!(ep0.reason.contains("no Spark"), "{}", ep0.reason);
+    assert!(r0.unqualified_work_warnings.iter().all(|w| w.area != "engram_placement"));
+    let host0 = r0.host_ledger.as_ref().expect("host ledger");
+    assert!(host0.items.iter().all(|i| i.group != "remote-arena/engram-scratch"));
+
+    // 2. Auto + 2 Sparks on 2xRTX (table-only: all 41 routed layers fit on 2xRTX via auto OR
+    //    explicit onboard=41) -> Spark RemoteArena on table-only Sparks!
+    for onboard in [None, Some(41)] {
+        let rt = input.plan(&plan_opts(2, 2, onboard, EngramPlacementMode::Auto, false, 128 << 30, 400))?;
+        assert!(rt.fits && rt.native_serving_admitted, "onboard={onboard:?}: {:?}", rt.hints);
+        assert_eq!(rt.onboard_layers, Some(41), "onboard={onboard:?} must onboard all 41 routed layers");
+        let ept = rt.engram_placement.as_ref().expect("engram_placement");
+        assert_eq!(ept.resolved, ResolvedEngramPlacement::Spark);
+        assert!(rt.spark_remote_arena_plan.as_ref().is_some_and(|p| p.engram_granted()));
+        assert_eq!(rt.spark_leftover_bytes.as_ref().map(Vec::len), Some(2));
+        assert!(
+            rt.unqualified_work_warnings
+                .iter()
+                .any(|w| w.area == "engram_placement" && w.family == "hy4_flash"),
+            "expected [UNQUALIFIED_WORK] warning for hy4_flash auto->spark"
+        );
+        let mem = rt.memory_layout.as_ref().expect("memory layout");
+        let sparks: Vec<_> = mem.devices.iter().filter(|d| d.kind == DeviceKind::Spark).collect();
+        assert_eq!(sparks.len(), 2);
+        for dev in &sparks {
+            assert!(dev.worker_budget_bytes > 0);
+            assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
+            assert!(dev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_ENGRAM && i.bytes > 0));
+            assert!(dev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION && i.bytes > 0));
+        }
+
+        // DeploymentSpec reports table-only SparkRankRoles { experts: false, engram: true }.
+        let dep_opts = DeploymentOptions {
+            rtx_gpus: 2,
+            peers: vec!["10.0.0.1:19441".into(), "10.0.0.2:19441".into()],
+            ..Default::default()
+        };
+        let dep = DeploymentSpec::from_report(&rt, &dep_opts)?;
+        assert_eq!(dep.spark_ranks, 2);
+        assert_eq!(dep.spark_expert_world, 0);
+        assert!(dep.peers.is_empty(), "table-only Sparks must leave routed-expert --peers empty");
+        assert_eq!(dep.spark_roles.len(), 2);
+        assert!(dep.spark_roles.iter().all(|r| !r.experts && r.engram && r.layers.is_empty()));
+
+        // Exact 4-layer THP RowCache + 4-layer RegisteredScratchPool host charges (`other_bytes == 0`).
+        let host = rt.host_ledger.as_ref().expect("host ledger");
+        assert!(host.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
+        let shape = Hy4EngramShape::new(
+            rt.prefill_unit_rows.unwrap() as usize,
+            rt.prefill_waves.unwrap() as usize,
+            rt.decode_rows as usize,
+            4,
+        )?;
+        let cache_bytes: u64 = host
+            .items
+            .iter()
+            .filter(|i| i.group == "hy4_flash/engram-row-cache")
+            .map(|i| i.bytes)
+            .sum();
+        let scratch_bytes: u64 = host
+            .items
+            .iter()
+            .filter(|i| i.group == "remote-arena/engram-scratch")
+            .map(|i| i.bytes)
+            .sum();
+        assert_eq!(cache_bytes, shape.cache_bytes_thp() as u64);
+        assert_eq!(scratch_bytes, shape.spark_scratch_total_bytes(HY4_ENGRAM_DECODE_LANES)? as u64);
+        assert!(scratch_bytes > 0);
+        let rendered = render(&rt);
+        assert!(
+            rendered.contains("engram     spark (pending live commit) (requested auto;"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("remote-arena/engram-scratch"), "{rendered}");
+    }
+
+    // 3. Auto + 4 Sparks hybrid (1xRTX, onboard=0) -> Spark with BOTH experts AND engram roles!
+    let rh = input.plan(&plan_opts(1, 4, Some(0), EngramPlacementMode::Auto, false, 128 << 30, 400))?;
+    assert!(rh.fits && rh.native_serving_admitted, "{:?}", rh.hints);
+    assert_eq!(rh.onboard_layers, Some(0));
+    assert_eq!(rh.engram_placement.as_ref().unwrap().resolved, ResolvedEngramPlacement::Spark);
+    let dep_h_opts = DeploymentOptions {
+        rtx_gpus: 1,
+        peers: (1..=4).map(|i| format!("10.0.0.{i}:19441")).collect(),
+        ..Default::default()
+    };
+    let dep_h = DeploymentSpec::from_report(&rh, &dep_h_opts)?;
+    assert_eq!(dep_h.spark_ranks, 4);
+    assert_eq!(dep_h.spark_expert_world, 4);
+    assert_eq!(dep_h.peers.len(), 4);
+    assert_eq!(dep_h.spark_roles.len(), 4);
+    assert!(dep_h.spark_roles.iter().all(|r| r.experts && r.engram && !r.layers.is_empty()));
+
+    // 4. Auto + ENGRAM_WARM=on -> Local with explicit reason, zero scratch, non-THP RowCache.
+    let rw = input.plan(&plan_opts(2, 2, Some(41), EngramPlacementMode::Auto, true, 128 << 30, 400))?;
+    assert!(rw.fits && rw.native_serving_admitted, "{:?}", rw.hints);
+    let epw = rw.engram_placement.as_ref().expect("engram_placement");
+    assert_eq!(epw.resolved, ResolvedEngramPlacement::Local);
+    assert!(epw.reason.contains("ENGRAM_WARM=on"), "{}", epw.reason);
+    assert!(rw.host_ledger.as_ref().unwrap().items.iter().all(|i| i.group != "remote-arena/engram-scratch"));
+
+    // 5. Explicit Local keeps zero remote-arena/engram items on Sparks and zero scratch.
+    let rl = input.plan(&plan_opts(1, 4, Some(0), EngramPlacementMode::Local, false, 128 << 30, 400))?;
+    assert!(rl.fits && rl.native_serving_admitted, "{:?}", rl.hints);
+    assert_eq!(rl.engram_placement.as_ref().unwrap().resolved, ResolvedEngramPlacement::Local);
+    let spark0 = rl
+        .memory_layout
+        .as_ref()
+        .unwrap()
+        .devices
+        .iter()
+        .find(|d| d.kind == DeviceKind::Spark && d.index == 0)
+        .unwrap();
+    assert!(spark0.items.iter().all(|i| i.group != OWNER_REMOTE_ARENA_ENGRAM));
+    assert!(rl.host_ledger.as_ref().unwrap().items.iter().all(|i| i.group != "remote-arena/engram-scratch"));
+
+    // 6. Explicit Spark refusals: 0 Sparks, spark + warm, insufficient Spark headroom.
+    let r_no_spark = input.plan(&plan_opts(2, 0, None, EngramPlacementMode::Spark, false, 128 << 30, 400))?;
+    assert!(!r_no_spark.fits && r_no_spark.hints.iter().any(|h| h.what.contains("at least one Spark rank")));
+
+    let r_warm = input.plan(&plan_opts(2, 2, Some(41), EngramPlacementMode::Spark, true, 128 << 30, 400))?;
+    assert!(!r_warm.fits && r_warm.hints.iter().any(|h| h.what.contains("ENGRAM_WARM=on")));
+
+    // 1 GiB Spark cannot fit Spark reserve + process baseline + 2 MiB THP Engram arena -> fail closed!
+    let r_tight = input.plan(&plan_opts(2, 1, Some(41), EngramPlacementMode::Spark, false, 1 << 30, 400))?;
+    assert!(
+        !r_tight.fits && r_tight.hints.iter().any(|h| h.what.contains("ENGRAM_PLACEMENT=spark refused")),
+        "{:?}",
+        r_tight.hints
+    );
+    Ok(())
+}

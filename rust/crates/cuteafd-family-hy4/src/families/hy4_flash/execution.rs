@@ -2278,9 +2278,58 @@ impl<'a> Hy4Engine<'a> {
     }
 
     /// Serving & multi-sequence constructor with exact prefix mark slots, COW page pool,
-    /// and packed per-wave scratch arenas matching `Hy4Inputs` admission.
+    /// and packed per-wave scratch arenas matching `Hy4Inputs` admission (local Engram, warm off).
     #[allow(clippy::too_many_arguments)]
     pub fn new_serving(
+        devices: &[Device<'a>],
+        programs: &'a Programs<'a>,
+        preloaded_programs: Option<Vec<Hy4Programs<'a>>>,
+        checkpoint: &Checkpoint,
+        cfg: Hy4FlashConfig,
+        formats: KvFormats,
+        attention: AttentionPlacement,
+        unit_rows: usize,
+        decode_rows: usize,
+        prefill_waves: usize,
+        max_pages: usize,
+        max_sequences: usize,
+        max_context: usize,
+        admitted_context: usize,
+        mark_slots: usize,
+        skip_routed_experts: bool,
+        onboarded_experts: Vec<Option<Exl3Tp2<'a>>>,
+        draft_peer_rows: usize,
+        media: crate::shared::vision::push::Contribution,
+    ) -> Result<Self> {
+        Self::new_serving_with_engram(
+            devices,
+            programs,
+            preloaded_programs,
+            checkpoint,
+            cfg,
+            formats,
+            attention,
+            unit_rows,
+            decode_rows,
+            prefill_waves,
+            max_pages,
+            max_sequences,
+            max_context,
+            admitted_context,
+            mark_slots,
+            skip_routed_experts,
+            onboarded_experts,
+            draft_peer_rows,
+            media,
+            None,
+            false,
+        )
+    }
+
+    /// Serving & multi-sequence constructor supporting optional Spark RemoteArena Engram serving
+    /// (`engram_session`) or local `ENGRAM_WARM=on` background page-cache warming (`engram_warm`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_serving_with_engram(
         devices: &[Device<'a>],
         programs: &'a Programs<'a>,
         mut preloaded_programs: Option<Vec<Hy4Programs<'a>>>,
@@ -2300,6 +2349,8 @@ impl<'a> Hy4Engine<'a> {
         mut onboarded_experts: Vec<Option<Exl3Tp2<'a>>>,
         draft_peer_rows: usize,
         media: crate::shared::vision::push::Contribution,
+        engram_session: Option<crate::shared::remote_arena_session::SparkEngramServingSession>,
+        engram_warm: bool,
     ) -> Result<Self> {
         ensure!((1..=WIDE_DECODE_ROWS as usize).contains(&decode_rows),
             "Hy4-flash split-K decode exports cover at most {WIDE_DECODE_ROWS} rows; got {decode_rows}");
@@ -2343,7 +2394,18 @@ impl<'a> Hy4Engine<'a> {
         let weights_all =
             Hy4RankWeights::load_all(devices, programs, checkpoint, &cfg, max_rows, decode_rows, head_rows, media)?;
         // SAFETY: checkpoint shard files remain immutable for the duration of the engine.
-        let engram = unsafe { Hy4EngramHost::open(devices[0].library, checkpoint, &cfg, unit_rows, prefill_waves, decode_rows)? };
+        let engram = unsafe {
+            Hy4EngramHost::open_with_options(
+                devices[0].library,
+                checkpoint,
+                &cfg,
+                unit_rows,
+                prefill_waves,
+                decode_rows,
+                engram_session,
+                engram_warm,
+            )?
+        };
         let max_seq_pages = admitted_context.div_ceil(PAGE_ROWS).max(16);
 
         let metadata_uploads = if context_split {

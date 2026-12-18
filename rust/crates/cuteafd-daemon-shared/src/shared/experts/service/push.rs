@@ -274,6 +274,7 @@ pub(crate) fn prepare_remote_engram_sources(
             Some("deepseek_v41") => Some("deepseek_v41"),
             Some("qwen4_exp") => Some("qwen4"),
             Some("qwen4_moe") => Some("qwen4_moe"),
+            Some("hy_v4_flash") => Some("hy4_flash"),
             _ => None,
         }
     });
@@ -294,6 +295,15 @@ pub(crate) fn prepare_remote_engram_sources(
                     world,
                 )
                 .context("prepare Qwen4 PLE Remote Engram sources for Spark load")?;
+            (layers, column_map)
+        }
+        Some("hy4_flash") => {
+            let (column_map, layers) =
+                cuteafd_loader_hy4::families::hy4_flash::engram_remote::prepare_hy4_flash_engram_from_snapshot(
+                    snapshot,
+                    world,
+                )
+                .context("prepare Hy4-flash Remote Engram sources for Spark load")?;
             (layers, column_map)
         }
         Some(other) => {
@@ -1156,9 +1166,9 @@ mod engram_dispatch_tests {
         // 3. Unimplemented or unknown families: push declines cleanly before offer; local mount fails closed.
         for (label, cfg_json, expected_substr) in [
             (
-                "unimplemented_hy4_flash",
-                r#"{"architectures":["HYV4FlashForConditionalGeneration"],"model_type":"hy_v4_flash"}"#,
-                "not implemented for checkpoint family `hy4_flash`",
+                "unimplemented_hy4",
+                r#"{"architectures":["HYV4VLForConditionalGeneration"],"model_type":"hy_v4_vl"}"#,
+                "not implemented for checkpoint family `hy4`",
             ),
             (
                 "unknown_family",
@@ -1514,6 +1524,135 @@ mod engram_dispatch_tests {
                 assert_eq!(unregistered_thp_bytes(), thp_before, "{label} local wrong={wrong}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_engram_hy4_flash_dispatch_covers_push_local_mount_and_width_mismatch() -> Result<()> {
+        use crate::shared::memory::push_host_arena::HostArenaBacking;
+        use cuteafd_core::remote_arena::ENGRAM_HY4_FLASH_FP8_ROW_BYTES;
+        use cuteafd_loader_hy4::families::hy4_flash::engram_remote::test_fixture::{
+            hy4_config_with_primes, write_hy4_fp8_engram_snapshot, LAYER_PRIMES,
+        };
+
+        let _lock = crate::shared::memory_report::reconcile::test_remote_arena_lock();
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let thp_before = unregistered_thp_bytes();
+
+        let dir = tempfile::tempdir()?;
+        let (_cfg, layer_tables) = write_hy4_fp8_engram_snapshot(dir.path(), &LAYER_PRIMES, 3)?;
+        let rb = ENGRAM_HY4_FLASH_FP8_ROW_BYTES;
+        let config = test_service_config(dir.path().to_path_buf(), 2);
+        let expected_row_bytes = rb as u32;
+
+        // 1. Positive `prepare_remote_engram_sources` + local-mount load + byte-exact check across
+        //    all 4 layers (64 columns) on both ranks!
+        let (sources, map) = prepare_remote_engram_sources(
+            &config.snapshot,
+            RemoteEngramSelection {
+                row_bytes: expected_row_bytes,
+                push_host_arena: false,
+            },
+            config.world,
+        )?;
+        assert_eq!(sources.len(), 4);
+        assert!(sources.iter().all(|s| s.is_single_plane() && s.row_bytes() == rb));
+        assert_eq!(map.num_layers(), 4);
+        assert_eq!(map.all_columns().count(), 64);
+        assert_eq!(map.row_bytes(), rb);
+        for rank in 0..2usize {
+            let outcome = load_remote_engram_local_mount_with(
+                &map,
+                &sources,
+                rank,
+                |bytes| Ok(HostArenaBacking::from_owned(vec![0u8; bytes])),
+                Ok,
+                2,
+            )?;
+            let RemoteEngramPushOutcome::Accepted { arena, delivered_bytes, .. } = outcome else {
+                anyhow::bail!("hy4_flash rank {rank}: expected Accepted from local-mount load");
+            };
+            assert_eq!(delivered_bytes, map.rank_used_bytes(rank).unwrap());
+            for col in map.all_columns().filter(|c| c.rank == rank) {
+                let src = (col.row_start as usize) * rb;
+                let dst = col.remote_base_offset as usize;
+                let len = (col.row_count as usize) * rb;
+                assert_eq!(
+                    &arena.as_slice()[dst..dst + len],
+                    &layer_tables[col.layer][src..src + len],
+                    "hy4_flash rank {rank} layer {} col {}",
+                    col.layer,
+                    col.column
+                );
+            }
+        }
+
+        // 2. Positive host-arena push preparation (non-SparkNest dir declines cleanly AFTER
+        //    `prepare_remote_engram_sources` succeeds, proving push path accepts Hy4-flash 100 B
+        //    across all 4 layers and reaches SparkNest namespace check!).
+        let (push_reason, push_coord) =
+            run_single_rank_push_decline(&library, &config, expected_row_bytes)?;
+        assert!(
+            push_reason.contains("not pushable via SparkNest"),
+            "hy4_flash: expected push path to pass preparation and reach SparkNest check, got: {push_reason}"
+        );
+        assert!(matches!(push_coord, Outcome::Fallback { group: None, .. }));
+        assert_eq!(unregistered_thp_bytes(), thp_before);
+
+        // 3. Every valid non-100 B row width fails closed BEFORE allocation on BOTH push and local-mount paths!
+        for &wrong in &[128u32, 144, 160, 264, 320] {
+            let (reason, coord_outcome) = run_single_rank_push_decline(&library, &config, wrong)?;
+            assert!(
+                reason.contains(&format!("row width ({expected_row_bytes} B) differs from coordinator selection ({wrong} B)")),
+                "hy4_flash push wrong={wrong}: {reason}"
+            );
+            assert!(matches!(coord_outcome, Outcome::Fallback { group: None, .. }));
+            assert_eq!(unregistered_thp_bytes(), thp_before);
+
+            let local_err = load_remote_engram_local_mount(
+                &config,
+                RemoteEngramSelection {
+                    row_bytes: wrong,
+                    push_host_arena: false,
+                },
+            )
+            .err()
+            .expect("local mount must fail closed on Hy4-flash width mismatch");
+            let msg = format!("{local_err:#}");
+            assert!(
+                msg.contains(&format!("row width ({expected_row_bytes} B) differs from coordinator selection ({wrong} B)")),
+                "hy4_flash local wrong={wrong}: {msg}"
+            );
+            assert_eq!(unregistered_thp_bytes(), thp_before);
+        }
+
+        // 4. Missing `engram_fp8` metadata fails closed before allocation on BOTH push and local-mount paths!
+        let missing_fp8_dir = tempfile::tempdir()?;
+        let cfg_json = hy4_config_with_primes(&LAYER_PRIMES);
+        std::fs::write(
+            missing_fp8_dir.path().join("config.json"),
+            serde_json::to_vec_pretty(&cfg_json)?,
+        )?;
+        let missing_fp8_cfg = test_service_config(missing_fp8_dir.path().to_path_buf(), 2);
+        let (reason, coord_outcome) =
+            run_single_rank_push_decline(&library, &missing_fp8_cfg, expected_row_bytes)?;
+        assert!(
+            reason.contains("cuteafd-mc.json") || reason.contains("engram_fp8") || reason.contains("Hy4-flash"),
+            "hy4_flash missing engram_fp8 push: {reason}"
+        );
+        assert!(matches!(coord_outcome, Outcome::Fallback { group: None, .. }));
+        assert_eq!(unregistered_thp_bytes(), thp_before);
+        assert!(load_remote_engram_local_mount(
+            &missing_fp8_cfg,
+            RemoteEngramSelection {
+                row_bytes: expected_row_bytes,
+                push_host_arena: false,
+            },
+        )
+        .is_err());
+        assert_eq!(unregistered_thp_bytes(), thp_before);
+
         Ok(())
     }
 }
