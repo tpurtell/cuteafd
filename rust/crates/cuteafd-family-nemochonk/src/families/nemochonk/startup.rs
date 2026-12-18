@@ -37,9 +37,10 @@ use cuteafd_loader_nemochonk::{
     },
     placement::families::nemochonk as recipe,
     plan::families::nemochonk as plan,
+    serving_capacity::nemochonk_graphs,
 };
 use cuteafd_loader_placement::{
-    placement::{self, graph_reserve, planner as p, OnboardSetting, SparkWorkingSet},
+    placement::{self, planner as p, OnboardSetting, SparkWorkingSet},
     OfficialV41Catalog,
 };
 use cuteafd_loader_plan::plan::{MediaMode, PlanInput};
@@ -204,7 +205,7 @@ fn settings(
         ),
         mtp: resolved.mtp > 0,
         vision: MediaMode::Off,
-        graphs: false,
+        graphs: resolved.decode_graphs,
         host_prefix: None,
         replies: spark_reply::requested(),
         weight_limit: None,
@@ -478,7 +479,13 @@ pub(super) fn with_runtime<T>(
         spark_ranks: peers.len(),
         prefill_lanes: 1,
     };
-    let reserves: Vec<_> = (0..ranks).map(graph_reserve::disabled).collect();
+    let reserves = nemochonk_graphs::reserve_policies(
+        ranks,
+        !peers.is_empty(),
+        resolved.decode_graphs,
+        resolved.decode_rows,
+    )
+    .map_err(|error| anyhow::anyhow!("NemoChonk graph reserve: {error}"))?;
     ready::publish_inputs(
         args,
         library.loaded_path(),
@@ -706,13 +713,15 @@ pub(super) fn with_runtime<T>(
         .collect();
     let mounts: Vec<Mount<'_>> = rank_weights
         .into_iter()
+        .zip(reserves)
         .enumerate()
-        .map(|(rank, weights)| Mount {
+        .map(|(rank, (weights, graph_reserve))| Mount {
             programs: &progs[rank],
             weights,
             gdp: Rc::clone(&gdp_banks[rank]),
             dsa: Rc::clone(&dsa_banks[rank]),
             stream: Rc::clone(&streams[rank]),
+            graph_reserve,
         })
         .collect();
     let mut execution = NemoChonkExecution::new(
@@ -744,6 +753,7 @@ pub(super) fn with_runtime<T>(
         .transpose()?;
 
     crate::shared::memory_report::release_load_staging(&library)?;
+    execution.prewarm_graphs()?;
 
     let owners = scheduler::Owners {
         gdp: gdp_banks,
@@ -936,10 +946,10 @@ mod tests {
         );
         let mut with_graphs = resolved.clone();
         with_graphs.decode_graphs = true;
-        assert_eq!(
-            check(&with_graphs, &base),
-            Err(LayoutError::Capability(plan::ServingRefusal::DecodeGraphsDeferred))
-        );
+        assert_eq!(check(&with_graphs, &base), Ok(()));
+        let mut without_graphs = resolved.clone();
+        without_graphs.decode_graphs = false;
+        assert_eq!(check(&without_graphs, &base), Ok(()));
         let mut with_int_kv = resolved.clone();
         with_int_kv.kv.dsa = cuteafd_core::GqaRowServingLayout::I8;
         assert_eq!(

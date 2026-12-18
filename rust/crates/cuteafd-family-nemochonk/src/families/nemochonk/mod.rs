@@ -7,9 +7,11 @@
 pub mod execution;
 pub mod experts;
 pub mod golden;
+pub mod graphs;
 pub mod layers;
 pub mod mtp;
 pub mod options;
+pub mod plan;
 pub mod prefix;
 pub mod programs;
 pub mod ready;

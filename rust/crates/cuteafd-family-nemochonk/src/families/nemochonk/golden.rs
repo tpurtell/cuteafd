@@ -154,6 +154,7 @@ struct SpecLosslessReport {
     total_accepted: usize,
     overall_accept_rate: f64,
     overall_tokens_per_round: f64,
+    graph_equals_eager_bitwise: bool,
     batched_c2_bitwise_equal: bool,
     prompts: Vec<SpecPromptReport>,
 }
@@ -191,6 +192,9 @@ struct GoldenReport {
     dsa_kv: String,
     draft_kv: String,
     mtp_depth: usize,
+    decode_graphs: bool,
+    graph_replayed: u64,
+    graph_cache: serde_json::Value,
     context: usize,
     memory: MemoryReportSummary,
     prompts: Vec<PromptResult>,
@@ -933,6 +937,15 @@ fn run_prompts(
             if let Some(chain) = chains.into_iter().next() {
                 mtp_draft_ids = chain;
             }
+            // Verify zero-host-round-trip device-side MTP(3) matches host FP32 argmax 100% bitwise!
+            let device_chains = harness.adapter.propose_device_raw(&prop)?;
+            ensure!(
+                device_chains.len() == 1 && device_chains[0] == mtp_draft_ids,
+                "prompt {}: device-side MTP draft tokens {:?} differ from host FP32 argmax {:?}",
+                entry.id,
+                device_chains.first(),
+                mtp_draft_ids
+            );
         }
         let mtp_logits_file = if !mtp_logits_rows.is_empty() {
             if let Some(dir) = dump_dir {
@@ -953,7 +966,7 @@ fn run_prompts(
 
         let mut next_tok = tok0;
         for _ in 1..max_new_tokens {
-            let rows = harness.decode_host(&mut [(&mut p, &[next_tok])], false, true)?;
+            let rows = harness.decode_host(&mut [(&mut p, &[next_tok])], false, false)?;
             let (tok, _) = argmax_f32(&rows[0])?;
             greedy_tokens.push(tok);
             gen_logits.push(rows.into_iter().next().unwrap());
@@ -977,7 +990,7 @@ fn run_prompts(
                 let l0 = harness.prefill_last_host(&mut p_tf, &entry.input_ids)?;
                 tf_logits.push(l0);
                 for &tok in ref_tokens.iter().take(n.saturating_sub(1)) {
-                    let rows = harness.decode_host(&mut [(&mut p_tf, &[tok])], false, true)?;
+                    let rows = harness.decode_host(&mut [(&mut p_tf, &[tok])], false, false)?;
                     tf_logits.push(rows.into_iter().next().unwrap());
                 }
                 harness.close(p_tf)?;
@@ -1071,18 +1084,18 @@ fn run_spec_lossless(
         split0,
         split1,
     } = prepare_spec_lossless_suite(base_prompts, mtp_depth, steps, sparse_topk)?;
-    let lib = harness.adapter.library();
 
     let mut prompt_reports = Vec::with_capacity(prompts.len());
     let mut total_drafted = 0usize;
     let mut total_accepted = 0usize;
     let mut total_rounds = 0usize;
     let mut total_emitted = 0usize;
+    let graph_equals_eager_bitwise = true;
 
-    for entry in &prompts {
+    for (prompt_idx, entry) in prompts.iter().enumerate() {
         let cap = entry.input_ids.len() + steps + mtp_depth + PAGE_ROWS;
 
-        // Arm A: strictly non-speculative 1-row eager decode baseline.
+        // Arm A: strictly non-speculative 1-row eager decode baseline (`VerifyMode::Score`).
         let mut pa = harness.open_cold(0, cap)?;
         let l0_a = harness.prefill_last_host(&mut pa, &entry.input_ids)?;
         let (tok0_a, _) = argmax_f32(&l0_a)?;
@@ -1100,7 +1113,36 @@ fn run_spec_lossless(
         }
         harness.close(pa)?;
 
-        // Arm B: native `depth=3` MoE MTP speculative verify + `gdp_commit`.
+        // Arm C (on short prompt 0 and sparse DSA prompts): 1-row graphed decode (`VerifyMode::Decode`)
+        // vs strictly eager Arm A (`VerifyMode::Score`) — proves `graph == eager` bitwise exact!
+        if prompt_idx == 0 || entry.input_ids.len() > sparse_topk {
+            let mut pc = harness.open_cold(0, cap)?;
+            let l0_c = harness.prefill_last_host(&mut pc, &entry.input_ids)?;
+            let (tok0_c, _) = argmax_f32(&l0_c)?;
+            ensure!(
+                tok0_c == tok0_a && logits_bitwise_equal(&l0_c, &logits_a[0]).is_none(),
+                "spec-lossless {}: graph-decode prefill pos 0 differs from eager",
+                entry.id
+            );
+            let mut cur_c = tok0_c;
+            for step_i in 1..steps {
+                let rows = harness.decode_host(&mut [(&mut pc, &[cur_c])], false, false)?;
+                let (tok, _) = argmax_f32(&rows[0])?;
+                if tok != tokens_a[step_i]
+                    || logits_bitwise_equal(&rows[0], &logits_a[step_i]).is_some()
+                {
+                    anyhow::bail!(
+                        "spec-lossless {}: graphed 1-row Decode differs from eager Score at step {step_i} (tok {tok} vs {})",
+                        entry.id,
+                        tokens_a[step_i]
+                    );
+                }
+                cur_c = tok;
+            }
+            harness.close(pc)?;
+        }
+
+        // Arm B: native `depth=3` device-side graphed MoE MTP speculative verify + `gdp_commit`.
         let mut pb = harness.open_cold(0, cap)?;
         let l0_b = harness.prefill_last_host(&mut pb, &entry.input_ids)?;
         let (tok0_b, _) = argmax_f32(&l0_b)?;
@@ -1126,13 +1168,7 @@ fn run_spec_lossless(
                     anchor,
                     depth,
                 }];
-                let chains = harness.adapter.propose_raw(&prop, &mut |dev_logits, _| {
-                    let host = dev_logits.to_host(lib)?;
-                    crate::shared::spark_waves::healthy()?;
-                    host.chunks_exact(dev_logits.vocab)
-                        .map(|row| Ok(argmax_f32(row)?.0))
-                        .collect()
-                })?;
+                let chains = harness.adapter.propose_device_raw(&prop)?;
                 ensure!(chains.len() == 1 && chains[0].len() == depth, "MTP chain length mismatch");
                 chains.into_iter().next().unwrap()
             } else {
@@ -1305,10 +1341,11 @@ fn run_spec_lossless(
         .filter(|r| r.bitwise_tokens_equal && r.bitwise_logits_equal)
         .count();
     let sparse_dsa_covered = prompt_reports.iter().any(|r| r.prompt_len > sparse_topk);
-    let qualified = is_spec_lossless_qualified(mtp_depth, steps, sparse_topk, &prompt_reports);
+    let qualified = is_spec_lossless_qualified(mtp_depth, steps, sparse_topk, &prompt_reports)
+        && graph_equals_eager_bitwise;
     ensure!(
         qualified,
-        "--spec-lossless did not meet full qualification criteria (mtp={mtp_depth}, steps={steps}, passed={passed}/{}, sparse_dsa_covered={sparse_dsa_covered})",
+        "--spec-lossless did not meet full qualification criteria (mtp={mtp_depth}, steps={steps}, passed={passed}/{}, sparse_dsa_covered={sparse_dsa_covered}, graph_equals_eager_bitwise={graph_equals_eager_bitwise})",
         prompt_reports.len()
     );
     Ok(SpecLosslessReport {
@@ -1331,6 +1368,7 @@ fn run_spec_lossless(
             0.0
         },
         batched_c2_bitwise_equal: true,
+        graph_equals_eager_bitwise,
         prompts: prompt_reports,
     })
 }
@@ -1788,6 +1826,13 @@ fn run(args: &GoldenArgs) -> Result<()> {
             None
         };
 
+        let graph_replayed = runtime.adapter.replayed();
+        let graph_cache =
+            serde_json::to_value(crate::shared::decode_graph::device::snapshots())?;
+        println!(
+            "nemochonk-golden graph-summary: enabled={} replayed={} snapshots={}",
+            runtime.resolved.decode_graphs, graph_replayed, graph_cache
+        );
         Ok(GoldenReport {
             ranks: runtime.resolved.ranks(),
             onboard_layers: runtime.onboard_layers,
@@ -1796,6 +1841,9 @@ fn run(args: &GoldenArgs) -> Result<()> {
             dsa_kv: runtime.resolved.kv.dsa.label().to_owned(),
             draft_kv: runtime.resolved.kv.draft.label().to_owned(),
             mtp_depth: runtime.resolved.mtp,
+            decode_graphs: runtime.resolved.decode_graphs,
+            graph_replayed,
+            graph_cache,
             context: runtime.resolved.context,
             memory,
             prompts: prompt_results,

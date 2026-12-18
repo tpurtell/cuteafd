@@ -22,6 +22,7 @@ fn family_of(name: &str) -> Option<GraphFamily> {
         "hy4" => Hy4, "inkling2" => Inkling2, "inkling2_mini" => Inkling2Mini, "ernie55_flash" => Ernie55Flash,
         "lfm3" => Lfm3,
         "ergo" => Ergo,
+        "nemochonk" => NemoChonk,
         _ => return None,
     })
 }
@@ -43,7 +44,8 @@ fn model_family(model: &str) -> ExampleGraphFamily {
         ("minimax-m3", "minimax_m3"), ("glm-5.3-flash", "glm5_flash"), ("glm-5.3", "glm5"),
         ("mistral-large-4", "mistral_large4"), ("qwen3.8-flash-next", "qwen4"), ("qwen4-", "qwen4"), ("qwen3.8-27b", "qwen3_5"),
         ("qwen3.5-", "qwen3_5"), ("hy4-flash", "hy4_flash"), ("hy4-", "hy4"), ("inkling-2-mini", "inkling2_mini"),
-        ("inkling-2-small", "inkling2"), ("ernie-5.5-flash", "ernie55_flash"), ("lfm3-", "lfm3"), ("ergo", "ergo")].into_iter()
+        ("inkling-2-small", "inkling2"), ("ernie-5.5-flash", "ernie55_flash"), ("lfm3-", "lfm3"), ("ergo", "ergo"),
+        ("nemochonk-", "nemochonk")].into_iter()
         .find_map(|(prefix, family)| name.starts_with(prefix).then_some(family))
         .unwrap_or_else(|| panic!("example config MODEL_ID {model} has no graph family; add it here"));
     ExampleGraphFamily::Calibrated(family_of(family).unwrap())
@@ -95,7 +97,7 @@ fn launchable() -> BTreeSet<(String, usize, bool)> {
 
 fn family_of_name(family: GraphFamily) -> &'static str {
     ["muse_spark", "kimi_k3", "mimo_v2", "qwen3_5", "step5", "deepseek_v4", "deepseek_v41", "minimax_m3", "glm5",
-        "mistral_large4", "glm5_flash", "qwen4", "hy4_flash", "hy4", "inkling2", "inkling2_mini", "ernie55_flash", "lfm3", "ergo"]
+        "mistral_large4", "glm5_flash", "qwen4", "hy4_flash", "hy4", "inkling2", "inkling2_mini", "ernie55_flash", "lfm3", "ergo", "nemochonk"]
         .into_iter().find(|name| family_of(name) == Some(family)).unwrap()
 }
 
@@ -310,6 +312,18 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
         let ergo_values = (0..ranks).map(|rank| cuteafd_loader_ergo::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, true).unwrap().bytes)
             .collect::<Vec<_>>();
         push(Ergo, ergo_values);
+        for sparks in [false, true] {
+            let nemo_values = (0..ranks)
+                .map(|rank| {
+                    cuteafd_loader_nemochonk::serving_capacity::nemochonk_graphs::reserve_policy(
+                        ranks, sparks, rank, true,
+                    )
+                    .unwrap()
+                    .bytes
+                })
+                .collect::<Vec<_>>();
+            push(NemoChonk, nemo_values);
+        }
         push(Inkling2, (0..ranks).map(|rank| cuteafd_loader_inkling2::serving_capacity::inkling2_graphs::policy(rank, ranks, true, false).unwrap().bytes).collect());
     }
     for (gpus, attention, wire) in [(1, AttentionPlacement::Heads, None), (2, AttentionPlacement::Heads, None),
@@ -392,6 +406,23 @@ fn reachable_resolver_inputs_never_yield_zero_with_graphs_on() {
                     cuteafd_loader_ergo::serving_capacity::ergo_graphs::reserve_policy(ranks, rank, false).unwrap(),
                     disabled(rank),
                 );
+                for sparks in [false, true] {
+                    assert!(
+                        cuteafd_loader_nemochonk::serving_capacity::nemochonk_graphs::reserve_policy(
+                            ranks, sparks, rank, true,
+                        )
+                        .unwrap()
+                        .bytes
+                            > 0
+                    );
+                    assert_eq!(
+                        cuteafd_loader_nemochonk::serving_capacity::nemochonk_graphs::reserve_policy(
+                            ranks, sparks, rank, false,
+                        )
+                        .unwrap(),
+                        disabled(rank),
+                    );
+                }
                 // V4: every shape, traced or provisional.
                 for sparks in [false, true] {
                     assert!(cuteafd_loader_deepseek::serving_capacity::v4_graphs::v4_reserves(ranks, sparks, true).unwrap()[rank] > 0);

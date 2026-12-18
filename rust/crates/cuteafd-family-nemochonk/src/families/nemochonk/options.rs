@@ -57,8 +57,8 @@ pub struct Args {
     /// Prefill wave slots in flight (1..=3).
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
     pub prefill_waves: Option<u8>,
-    /// Decode/verify CUDA graphs (defaults to eager `false` until bucketed graphs land).
-    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    /// Decode/verify/MTP CUDA graphs (default `true`; pass `--decode-graphs false` for eager).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
     /// Native 1-layer MoE MTP draft depth (0 disables speculation; default 3 when MTP present).
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=MAX_MTP_DEPTH as i64))]
@@ -271,9 +271,18 @@ pub(super) mod tests {
         assert_eq!(r.core_mode, CoreNumericsMode::Bf16);
         assert_eq!((r.decode_rows, r.concurrency, r.mtp), (64, 16, 3));
         assert_eq!(r.kv, NemoChonkKvFormats::DEFAULT);
-        assert!(!r.decode_graphs);
+        assert!(r.decode_graphs);
         assert!(!r.host_prefix_enabled);
         assert_eq!((r.prefill.waves, r.prefill.unit_rows), (1, 4096));
+
+        let eager = resolve(
+            &parse(&["--host-cache-bytes", "0", "--decode-graphs", "false"]),
+            &nano,
+            true,
+            0,
+        )
+        .unwrap();
+        assert!(!eager.decode_graphs);
 
         let compact = resolve(
             &parse(&[
@@ -336,10 +345,14 @@ pub(super) mod tests {
             resolve(&parse(&["--host-cache-bytes", "0", "--device", "0", "--split-device", "0"]), &nano, true, 0),
             Err(OptionError::SplitDevice(0))
         ));
-        assert!(matches!(
-            resolve(&parse(&["--host-cache-bytes", "0", "--decode-graphs", "true"]), &nano, true, 0),
-            Err(OptionError::Capability(ServingRefusal::DecodeGraphsDeferred))
-        ));
+        let with_graphs = resolve(
+            &parse(&["--host-cache-bytes", "0", "--decode-graphs", "true"]),
+            &nano,
+            true,
+            0,
+        )
+        .unwrap();
+        assert!(with_graphs.decode_graphs);
         assert!(matches!(
             resolve(&parse(&["--host-cache-bytes", "0", "--gqa-kv-cache", "i8"]), &nano, true, 0),
             Err(OptionError::Capability(ServingRefusal::UnsupportedDsaKv(GqaRowServingLayout::I8)))

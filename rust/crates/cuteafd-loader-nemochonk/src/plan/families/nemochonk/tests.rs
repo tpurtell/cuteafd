@@ -1654,12 +1654,6 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
             }),
         ),
         (
-            "decode graphs enabled",
-            Box::new(|o| {
-                o.layout.as_mut().unwrap().decode_graphs = true;
-            }),
-        ),
-        (
             "host prefix cache auto (entries > 0)",
             Box::new(|o| {
                 o.layout.as_mut().unwrap().host_cache_bytes = None;
@@ -1679,9 +1673,20 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         ),
     ];
 
-    // 2x RTX TP2 + 2 Sparks text with HOST_CACHE_BYTES=0 is admitted and wip-launchable.
+    // Decode graphs enabled (`DECODE_GRAPHS=on`) is now uniformly admitted and wip-launchable.
+    let mut graph_opts = serveable_opts();
+    graph_opts.layout.as_mut().unwrap().decode_graphs = true;
+    let graph_ok = input.plan_with_cpu_limit(&graph_opts, CPU_30S).unwrap();
+    assert!(
+        graph_ok.sizing_admitted && graph_ok.native_serving_admitted && graph_ok.wip_launchable(),
+        "Flash 1x RTX + 2 Sparks with decode_graphs=true must be launchable: hints={:?}",
+        graph_ok.hints
+    );
+
+    // 2x RTX TP2 + 2 Sparks text with HOST_CACHE_BYTES=0 and decode_graphs=true is admitted.
     let mut tp2_opts = serveable_opts();
     tp2_opts.layout.as_mut().unwrap().rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
+    tp2_opts.layout.as_mut().unwrap().decode_graphs = true;
     let tp2_ok = input.plan_with_cpu_limit(&tp2_opts, CPU_30S).unwrap();
     assert!(
         tp2_ok.sizing_admitted && tp2_ok.native_serving_admitted && tp2_ok.wip_launchable(),

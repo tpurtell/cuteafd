@@ -167,6 +167,47 @@ impl<'a> MtpExperts<'a> {
         self.workspace_bytes
     }
 
+    /// Prime all MTP MXFP4 capacities `<= max_rows` on `stream` before CUDA graph capture so
+    /// lazy CUDA module initialization cannot run inside `cudaStreamBeginCapture`.
+    ///
+    /// # Safety
+    /// `latent_in`, `ids`, `weights`, and `latent_out` are zeroed admitted buffers on `stream`'s
+    /// device covering `max_rows`, with no pending peer waits on `stream`.
+    pub unsafe fn prime(
+        &mut self,
+        latent_in: Buffer,
+        ids: Buffer,
+        weights: Buffer,
+        latent_out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let top = self
+            .experts
+            .module
+            .info()
+            .capacity_for(self.max_rows)
+            .context("NemoChonk MTP expert priming capacity")?;
+        let capacities: Vec<usize> = self
+            .experts
+            .module
+            .info()
+            .capacities
+            .iter()
+            .copied()
+            .filter(|&c| c <= top)
+            .collect();
+        for capacity in capacities {
+            let rows = capacity.min(self.max_rows);
+            // SAFETY: caller provides zeroed startup buffers on an idle stream.
+            unsafe { self.enqueue_routed(rows, latent_in, ids, weights, latent_out, stream)? };
+            self.device.run(|| {
+                // SAFETY: startup stream is retained and idle.
+                unsafe { self.device.library.cuda_stream_synchronize(stream) }
+            })?;
+        }
+        Ok(())
+    }
+
     /// Execute `mtp_layers.0` routed experts for `rows` latent rows into `latent_out` (`BF16 [rows, latent]`).
     ///
     /// # Safety
@@ -687,6 +728,71 @@ impl<'a> RoutedExperts<'a> {
             }
             ranks => bail!("NemoChonk RTX MXFP4 onboarding supports 1 or 2 GPUs, not {ranks}"),
         }
+    }
+
+    /// Prime 1×RTX `Whole` MXFP4 modules before CUDA graph capture so lazy CUDA module
+    /// initialization cannot run inside `cudaStreamBeginCapture`.
+    ///
+    /// # Safety
+    /// `latent`, `ids`, and `weights` are zeroed admitted startup buffers on GPU 0 covering
+    /// `max_rows`, with no pending waits on `stream`.
+    pub unsafe fn prime_trunk_whole(
+        &mut self,
+        latent: Buffer,
+        ids: Buffer,
+        weights: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let Some(TrunkExperts::Whole(whole)) = self.trunk.as_mut() else {
+            return Ok(());
+        };
+        unsafe {
+            whole.prime(
+                ExpertInput::Bf16(latent.ptr),
+                Routes {
+                    ids: ids.ptr,
+                    weights: weights.ptr,
+                },
+                stream,
+            )
+        }
+    }
+
+    /// Prime head-rank `MtpExperts` MXFP4 modules before CUDA graph capture.
+    ///
+    /// # Safety
+    /// As [`MtpExperts::prime`].
+    pub unsafe fn prime_mtp(
+        &mut self,
+        latent: Buffer,
+        ids: Buffer,
+        weights: Buffer,
+        latent_out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let Some(mtp) = self.mtp.as_mut() else {
+            return Ok(());
+        };
+        unsafe { mtp.prime(latent, ids, weights, latent_out, stream) }
+    }
+
+    /// Return the fixed persistent BF16 partial output buffer `[rows, latent_dim]` for TP2 `rank`.
+    pub fn trunk_tp2_output(&self, rank: usize, rows: usize, latent_dim: usize) -> Result<Buffer> {
+        ensure!(rank < 2, "NemoChonk TP2 trunk expert rank {rank} out of bounds");
+        let Some(TrunkExperts::Tp2(pair)) = self.trunk.as_ref() else {
+            bail!("NemoChonk TP2 trunk routed experts not onboarded as Fp8MoeTp2");
+        };
+        let bytes = rows
+            .checked_mul(latent_dim)
+            .and_then(|n| n.checked_mul(2))
+            .context("NemoChonk TP2 latent partial extent overflow")?;
+        let owner = &pair[rank];
+        Ok(Buffer {
+            ptr: owner.output(),
+            bytes,
+            device_id: owner.device(),
+            flags: 0,
+        })
     }
 
     /// Prime TP2 `Fp8MoeTp2` modules on both ranks BEFORE any peer wait exists so CUDA lazy

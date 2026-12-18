@@ -13,12 +13,14 @@
 //!   experts, and LM head + native 3-step MTP on GPU 1 (`head_rank`).
 use super::{
     experts::{RoutedExperts, SparkWave},
+    graphs::{self, JoinedGraphs},
     layers::{
-        carve_ffn_stage, init_wide_residual, reduce_f32_to_bf16, upload_rotated_inputs, DsaBatch,
-        GdpBatch, StepCtx,
+        carve_ffn_stage, check_dsa_indexer_reuse, init_wide_residual, reduce_f32_to_bf16,
+        upload_rotated_inputs, DsaBatch, GdpBatch, StepCtx,
     },
     mtp::{Catchup, MtpPages, NemoChonkMtp, Propose, Source, Target, TargetEmbed},
     options::Resolved,
+    plan::{JoinOp, LocalOp, PeerPayload, PeerSlot, Section, StepChunk, StepPlan},
     prefix::Placement,
     programs::{self, MtpPrograms, PhasePrograms},
     scheduler::{Execution, Kept, Step, VerifyMode},
@@ -27,7 +29,7 @@ use super::{
     workspace::{self, Workspace},
 };
 use crate::shared::{
-    decode_graph::census::LaunchCoverage,
+    decode_graph::{self, census::LaunchCoverage, device::Cycle, DecodeGraphState},
     memory::{
         device::{copy_device_ordered, Allocation, Stream},
         Tag,
@@ -50,7 +52,10 @@ use cuteafd_loader_nemochonk::families::nemochonk::{
     weights::head_rank,
     workspace::{self as loader_ws, Phase, RankStep},
 };
-use cuteafd_loader_placement::serving_capacity::decode_graph_key::decode_page_stride;
+use cuteafd_loader_placement::{
+    placement::graph_reserve,
+    serving_capacity::decode_graph_key::decode_page_stride,
+};
 use cuteafd_transport::ExpertV2SourceKind;
 use std::{ops::Range, rc::Rc};
 
@@ -63,6 +68,8 @@ pub struct Mount<'a> {
     pub gdp: Rc<GdpBank<'a>>,
     pub dsa: Rc<DsaBank<'a>>,
     pub stream: Rc<Stream<'a>>,
+    /// The graph reserve resolved by placement admission for this rank.
+    pub graph_reserve: graph_reserve::Resolved,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -283,18 +290,57 @@ pub struct Ticket {
 }
 
 pub struct NemoChonkExecution<'a> {
+    /// Declared FIRST so graph executables drain and destroy before captured weights, experts,
+    /// workspaces, and KV/state banks drop.
+    graphs: Option<JoinedGraphs<'a>>,
     experts: RoutedExperts<'a>,
     cfg: NemoChonkConfig,
     resolved: Resolved,
     library: &'a NativeLibrary,
     ranks: Vec<Rank<'a>>,
     peer: Option<PeerExchange<'a>>,
+    step_plan: StepPlan,
     logits: Allocation<'a>,
     selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     mtp: Option<NemoChonkMtp<'a>>,
     unit_state: Vec<Option<UnitState>>,
     verified: Option<usize>,
+    graph_active: bool,
     terminal: Terminal,
+}
+
+impl VerifyMode {
+    fn graph_cycle(self, attached: bool) -> Option<Cycle> {
+        if !attached {
+            return None;
+        }
+        match self {
+            Self::Score => None,
+            Self::Decode => Some(Cycle::Decode),
+            Self::Verify => Some(Cycle::Verify),
+        }
+    }
+}
+
+/// Startup page-table strides warmed for DSA & MTP (`[64, 128]` -> 1..=8,192 tokens on full pools).
+pub(super) fn warm_widths(pool: usize, table: usize) -> Vec<usize> {
+    let cap = pool.min(table).max(1);
+    let w0 = decode_page_stride(1, pool, table);
+    let w1 = decode_page_stride(w0.saturating_add(1).min(cap), pool, table);
+    if w1 > w0 {
+        vec![w0, w1]
+    } else {
+        vec![w0]
+    }
+}
+
+/// All verify row counts reachable under `shared::qwen::scheduler::exact_row_shape`:
+/// `{1..=slots} ∪ {1..=8} ∪ {multiples of 4 in 8..=cap}`.
+pub(super) fn verify_warm_rows(slots: usize, capacity: usize, mtp: usize) -> Vec<usize> {
+    let limit = capacity.min(slots.saturating_mul(mtp + 1)).max(1);
+    (1..=limit)
+        .filter(|&r| r <= slots || r <= 8 || r % 4 == 0)
+        .collect()
 }
 
 fn build_target<'r, 'a>(
@@ -304,6 +350,7 @@ fn build_target<'r, 'a>(
     peer: Option<&'r PeerExchange<'a>>,
     decode_lane: usize,
     logits: Buffer,
+    graphs: Option<&'r JoinedGraphs<'a>>,
 ) -> Result<Target<'r, 'a>> {
     let head = head_rank(ranks.len());
     let embedding = ranks[0]
@@ -316,15 +363,16 @@ fn build_target<'r, 'a>(
         Some(peer) => TargetEmbed::Peer {
             rank0_device: ranks[0].stream.device,
             rank0_stream: ranks[0].stream.raw,
-            rank0_tokens: ranks[0].decode_ws.plane("tokens")?,
-            rank0_embed: ranks[0].decode_ws.plane("delta")?,
+            rank0_ws: &ranks[0].decode_ws,
             embedding,
             peer,
-            slot: NemoChonkExecution::ffn_slot(decode_lane),
+            attn_slot: NemoChonkExecution::attn_slot(decode_lane),
+            ffn_slot: NemoChonkExecution::ffn_slot(decode_lane),
         },
     };
     Ok(Target {
         library,
+        head_rank: head,
         decode_phase: &ranks[head].decode,
         embedding: embed,
         head_weight: ranks[head].weights.head()?,
@@ -332,6 +380,7 @@ fn build_target<'r, 'a>(
         vocab: cfg.vocab_size,
         verify: ranks[head].decode_ws.plane("x")?,
         sm_count: ranks[head].sm_count,
+        graphs,
     })
 }
 
@@ -377,6 +426,10 @@ impl<'a> NemoChonkExecution<'a> {
         let decode_rows = resolved.decode_rows;
         let unit_rows = usize::try_from(resolved.prefill.unit_rows)?;
         let waves = usize::try_from(resolved.prefill.waves)?;
+        let reserves: Vec<graph_reserve::Resolved> =
+            mounts.iter().map(|m| m.graph_reserve).collect();
+        let graph_state = DecodeGraphState::effective(resolved.decode_graphs, reserves.iter().copied());
+        let step_plan = StepPlan::build(cfg, num_ranks, |sublayer| experts.has_trunk(sublayer))?;
 
         let mut ranks = Vec::with_capacity(num_ranks);
         for (rank_idx, mount) in mounts.into_iter().enumerate() {
@@ -386,6 +439,7 @@ impl<'a> NemoChonkExecution<'a> {
                 gdp,
                 dsa,
                 stream,
+                graph_reserve: _,
             } = mount;
             weights.validate_trunk(cfg, num_ranks)?;
             let device = stream.device;
@@ -460,14 +514,13 @@ impl<'a> NemoChonkExecution<'a> {
             });
         }
 
-        // Prime TP2 onboarded MXFP4 experts BEFORE allocating/issuing any peer waits so CUDA lazy
-        // module initialization cannot synchronize behind an unmatched peer wait.
-        if num_ranks == 2 && experts.trunk.is_some() {
+        // Prime onboarded MXFP4 experts BEFORE any peer wait or CUDA graph capture so CUDA lazy
+        // module initialization cannot synchronize behind a peer wait or fail stream capture.
+        if experts.trunk.is_some() {
             let max_rows = unit_rows.max(decode_rows);
-            let shared_w = (cfg.moe.expert_hidden_dim * cfg.moe.num_shared_experts) / 2;
-            let mut prime_args: Vec<(Buffer, Buffer, Buffer, *mut std::ffi::c_void)> =
-                Vec::with_capacity(2);
-            for rank in &ranks {
+            let shared_w = (cfg.moe.expert_hidden_dim * cfg.moe.num_shared_experts) / num_ranks;
+            if num_ranks == 1 {
+                let rank = &ranks[0];
                 let ws = if unit_rows >= decode_rows {
                     &rank.units[0]
                 } else {
@@ -478,13 +531,30 @@ impl<'a> NemoChonkExecution<'a> {
                     .device
                     .run(|| library.cuda_zero_bytes(stage, stage.bytes))?;
                 let st = carve_ffn_stage(ws, cfg, shared_w, max_rows)?;
-                prime_args.push((st[2], st[5], st[6], rank.stream.raw));
+                // SAFETY: startup stage plane is zeroed and admitted for `max_rows` on an idle stream.
+                unsafe { experts.prime_trunk_whole(st[2], st[5], st[6], rank.stream.raw)? };
+            } else {
+                let mut prime_args: Vec<(Buffer, Buffer, Buffer, *mut std::ffi::c_void)> =
+                    Vec::with_capacity(2);
+                for rank in &ranks {
+                    let ws = if unit_rows >= decode_rows {
+                        &rank.units[0]
+                    } else {
+                        &rank.decode_ws
+                    };
+                    let stage = ws.plane("stage")?;
+                    rank.stream
+                        .device
+                        .run(|| library.cuda_zero_bytes(stage, stage.bytes))?;
+                    let st = carve_ffn_stage(ws, cfg, shared_w, max_rows)?;
+                    prime_args.push((st[2], st[5], st[6], rank.stream.raw));
+                }
+                let pair: [(Buffer, Buffer, Buffer, *mut std::ffi::c_void); 2] = prime_args
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("expected 2 ranks for TP2 expert priming"))?;
+                // SAFETY: startup stage planes are zeroed, admitted for max_rows, and streams have no waits.
+                unsafe { experts.prime_trunk_tp2(pair)? };
             }
-            let pair: [(Buffer, Buffer, Buffer, *mut std::ffi::c_void); 2] = prime_args
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("expected 2 ranks for TP2 expert priming"))?;
-            // SAFETY: startup stage planes are zeroed, admitted for max_rows, and streams have no waits.
-            unsafe { experts.prime_trunk_tp2(pair)? };
         }
 
         let peer = if num_ranks == 2 {
@@ -522,6 +592,12 @@ impl<'a> NemoChonkExecution<'a> {
             None
         };
 
+        let devices: Vec<_> = ranks.iter().map(|r| r.stream.device).collect();
+        let streams: Vec<_> = ranks.iter().map(|r| r.stream.raw).collect();
+        let graphs = (graph_state == DecodeGraphState::Captured)
+            .then(|| JoinedGraphs::new(&devices, &streams, reserves))
+            .transpose()?;
+
         let head = head_rank(num_ranks);
         let logits = Allocation::new(
             ranks[head].stream.device,
@@ -530,17 +606,20 @@ impl<'a> NemoChonkExecution<'a> {
         )?;
 
         Ok(Self {
+            graphs,
             experts,
             cfg: cfg.clone(),
             resolved: resolved.clone(),
             library,
             ranks,
             peer,
+            step_plan,
             logits,
             selector_owners,
             mtp: None,
             unit_state: vec![None; waves],
             verified: None,
+            graph_active: false,
             terminal: Terminal::Live,
         })
     }
@@ -575,7 +654,7 @@ impl<'a> NemoChonkExecution<'a> {
             .device
             .run(|| MtpPrograms::bind(programs, geom, &self.resolved))?;
         let capture = usize::try_from(self.resolved.prefill.unit_rows * self.resolved.prefill.waves)?;
-        self.mtp = Some(NemoChonkMtp::new(
+        let mtp = NemoChonkMtp::new(
             &self.cfg,
             weights,
             mtp_progs,
@@ -584,7 +663,26 @@ impl<'a> NemoChonkExecution<'a> {
             self.resolved.decode_rows,
             capture,
             self.resolved.context,
-        )?);
+        )?;
+        // Prime head-rank `MtpExperts` MXFP4 modules BEFORE any graph capture.
+        let stage = mtp.workspace().plane("stage")?;
+        self.ranks[head]
+            .stream
+            .device
+            .run(|| self.library.cuda_zero_bytes(stage, stage.bytes))?;
+        let shared_w = self.cfg.moe.expert_hidden_dim * self.cfg.moe.num_shared_experts;
+        let st = carve_ffn_stage(
+            mtp.workspace(),
+            &self.cfg,
+            shared_w,
+            self.resolved.decode_rows,
+        )?;
+        // SAFETY: startup MTP stage plane is zeroed and admitted for `decode_rows` on an idle stream.
+        unsafe {
+            self.experts
+                .prime_mtp(st[2], st[5], st[6], st[3], self.ranks[head].stream.raw)?;
+        }
+        self.mtp = Some(mtp);
         Ok(())
     }
 
@@ -1266,7 +1364,599 @@ impl<'a> NemoChonkExecution<'a> {
             self.peer.as_ref(),
             self.decode_lane(),
             self.logits.buffer,
+            self.graphs.as_ref().filter(|_| self.graph_active),
         )
+    }
+
+    /// Execute one rank-local `LocalOp` inside a decode/verify step on `rank`'s lane stream.
+    #[allow(clippy::too_many_arguments)]
+    fn run_decode_local_op(
+        cfg: &NemoChonkConfig,
+        library: &'a NativeLibrary,
+        ranks: &[Rank<'a>],
+        peer: Option<&PeerExchange<'a>>,
+        logits_buf: Buffer,
+        lane: usize,
+        rows: usize,
+        width: usize,
+        speculative: bool,
+        kind: ExpertV2SourceKind,
+        rank_idx: usize,
+        op: LocalOp,
+        experts: &mut RoutedExperts<'a>,
+    ) -> Result<()> {
+        let rank = &ranks[rank_idx];
+        let ws = &rank.decode_ws;
+        let phase = &rank.decode;
+        let stream = rank.stream.raw;
+        let d = cfg.dim;
+        let ctx = StepCtx {
+            cfg,
+            phase,
+            weights: &rank.weights,
+            ws,
+            library,
+            stream,
+            rows,
+            sm_count: rank.sm_count,
+        };
+        let attn = Self::attn_slot(lane);
+        let ffn = Self::ffn_slot(lane);
+        let shared_w = ctx.ffn_act_width(false)?;
+
+        rank.stream.device.run(|| match op {
+            LocalOp::WideReadMixer { block } => unsafe { ctx.wide_read_mixer(block) },
+            LocalOp::GdpBody { block, f32_out } => {
+                let layer = rank.gdp.layer(block)?;
+                let replay = match layer.replay {
+                    Some(r) => r,
+                    None if speculative => {
+                        bail!("NemoChonk speculative verify requires GDP replay buffer")
+                    }
+                    None => ws.plane("gdp.replay")?,
+                };
+                let b = GdpBatch {
+                    state: layer.state,
+                    conv_state: layer.conv,
+                    replay: Some(replay),
+                    scratch: rank.gdp_scratch.buffer,
+                    state_slots: rank.gdp.layout().slots(),
+                    speculative,
+                };
+                let out = if f32_out {
+                    ws.rows("partial", 0, rows, d, 4)?
+                } else {
+                    ws.rows("delta", 0, rows, d, 2)?
+                };
+                unsafe { ctx.run_gdp_body(block, b, out, f32_out) }
+            }
+            LocalOp::DsaBody {
+                block,
+                has_indexer,
+                ..
+            } => {
+                let layer = rank.dsa.layer(block)?;
+                let dsa = DsaBatch {
+                    kv_cache: layer.kv,
+                    indexer_cache: has_indexer.then_some(layer.indexer).flatten(),
+                    pool_pages: rank.dsa.layout().pages(),
+                    table_batch: rows,
+                    table_width: width,
+                    table_stride: width,
+                };
+                let delta = ws.rows("delta", 0, rows, d, 2)?;
+                unsafe { ctx.run_dsa_body(block, dsa, delta) }
+            }
+            LocalOp::ReduceAttnToDelta => {
+                let peer = peer.context("TP2 ReduceAttnToDelta without PeerExchange")?;
+                let f32_bytes = rows * d * 4;
+                let partial = ws.rows("partial", 0, rows, d, 4)?;
+                let peer_f32 = view(peer.recv_buffer(rank_idx, attn)?, 0, f32_bytes)?;
+                let delta = ws.rows("delta", 0, rows, d, 2)?;
+                unsafe {
+                    reduce_f32_to_bf16(phase, ws, rank_idx, partial, peer_f32, delta, rows * d, stream)
+                }
+            }
+            LocalOp::WideWriteMixer { block, from_peer } => {
+                let src = if from_peer {
+                    let peer = peer.context("TP2 WideWriteMixer(from_peer) without PeerExchange")?;
+                    view(peer.recv_buffer(rank_idx, attn)?, 0, rows * d * 2)?
+                } else {
+                    ws.rows("delta", 0, rows, d, 2)?
+                };
+                unsafe { ctx.wide_write_mixer(block, src) }
+            }
+            LocalOp::DenseBody { block, f32_out } => {
+                let out = if f32_out {
+                    ws.rows("partial", 0, rows, d, 4)?
+                } else {
+                    ws.rows("delta", 0, rows, d, 2)?
+                };
+                unsafe { ctx.run_dense_body(block, out, f32_out) }
+            }
+            LocalOp::ReduceFfnToDelta => {
+                let peer = peer.context("TP2 ReduceFfnToDelta without PeerExchange")?;
+                let f32_bytes = rows * d * 4;
+                let partial = ws.rows("partial", 0, rows, d, 4)?;
+                let peer_f32 = view(peer.recv_buffer(rank_idx, ffn)?, 0, f32_bytes)?;
+                let delta = ws.rows("delta", 0, rows, d, 2)?;
+                unsafe {
+                    reduce_f32_to_bf16(phase, ws, rank_idx, partial, peer_f32, delta, rows * d, stream)
+                }
+            }
+            LocalOp::WideWriteDense { block } => {
+                let delta = ws.rows("delta", 0, rows, d, 2)?;
+                unsafe { ctx.wide_write_ffn(block, delta, None) }
+            }
+            LocalOp::MoeOnboardedTp1 { block } => unsafe { ctx.run_ffn(block, kind, None, experts) },
+            LocalOp::MoeWideRead { sublayer } => unsafe {
+                let _ = ctx.run_moe_wide_read(sublayer)?;
+                Ok(())
+            },
+            LocalOp::MoeRouteAndDown {
+                sublayer,
+                from_shortcut,
+            } => {
+                let routed_in = if from_shortcut {
+                    ws.rows("update", 0, rows, d, 2)?
+                } else {
+                    ws.rows("x", 0, rows, d, 2)?
+                };
+                unsafe {
+                    let _ = ctx.run_moe_route_and_down(sublayer, routed_in)?;
+                }
+                Ok(())
+            }
+            LocalOp::MoeSharedBody { sublayer, f32_out } => {
+                let x = ws.rows("x", 0, rows, d, 2)?;
+                let out = if f32_out {
+                    ws.rows("partial", 0, rows, d, 4)?
+                } else {
+                    carve_ffn_stage(ws, cfg, shared_w, rows)?[1]
+                };
+                unsafe { ctx.run_shared_body(sublayer, x, out, f32_out) }
+            }
+            LocalOp::ReduceSharedFfn => {
+                let peer = peer.context("TP2 ReduceSharedFfn without PeerExchange")?;
+                let f32_bytes = rows * d * 4;
+                let partial = ws.rows("partial", 0, rows, d, 4)?;
+                let shared_out = carve_ffn_stage(ws, cfg, shared_w, rows)?[1];
+                let peer_f32 = view(peer.recv_buffer(rank_idx, ffn)?, 0, f32_bytes)?;
+                unsafe {
+                    reduce_f32_to_bf16(
+                        phase, ws, rank_idx, partial, peer_f32, shared_out, rows * d, stream,
+                    )
+                }
+            }
+            LocalOp::MoeTp2Routed { sublayer } => {
+                let peer_ref = peer.context("TP2 MoeTp2Routed without PeerExchange")?;
+                let st = carve_ffn_stage(ws, cfg, shared_w, rows)?;
+                let (latent_down, ids, weights) = (st[2], st[5], st[6]);
+                let mut abort = || {
+                    let _ = peer_ref.publish_abort();
+                };
+                unsafe {
+                    let _ = experts.run_trunk_tp2_rank(
+                        rank_idx,
+                        sublayer,
+                        rows,
+                        cfg.moe.expert_latent_dim,
+                        latent_down,
+                        ids,
+                        weights,
+                        stream,
+                        &mut abort,
+                    )?;
+                }
+                Ok(())
+            }
+            LocalOp::ReduceLatentAttn => {
+                let peer = peer.context("TP2 ReduceLatentAttn without PeerExchange")?;
+                let latent = cfg.moe.expert_latent_dim;
+                let latent_count = rows * latent;
+                let st = carve_ffn_stage(ws, cfg, shared_w, rows)?;
+                let latent_sum = st[3];
+                let sum_f32 = view(ws.plane("sum")?, 0, latent_count * 4)?;
+                let local_out = experts.trunk_tp2_output(rank_idx, rows, latent)?;
+                let recv_ptr = peer.recv(rank_idx, attn)?;
+                peer.reduce_partial_narrow_on(
+                    rank_idx,
+                    local_out,
+                    recv_ptr,
+                    sum_f32,
+                    latent_sum,
+                    latent_count,
+                    stream,
+                )
+            }
+            LocalOp::MoePostLatent {
+                block,
+                sublayer,
+                from_peer_attn,
+            } => {
+                let st = carve_ffn_stage(ws, cfg, shared_w, rows)?;
+                let (shared_out, latent_sum) = (st[1], st[3]);
+                let latent_in = if from_peer_attn {
+                    let peer = peer.context("TP2 MoePostLatent(from_peer_attn) without PeerExchange")?;
+                    let latent_bytes = rows * cfg.moe.expert_latent_dim * 2;
+                    view(peer.recv_buffer(rank_idx, attn)?, 0, latent_bytes)?
+                } else {
+                    latent_sum
+                };
+                let delta = ws.rows("delta", 0, rows, d, 2)?;
+                unsafe {
+                    let normed = ctx.run_moe_latent_norm(sublayer, latent_in, latent_sum)?;
+                    ctx.run_moe_up_proj(sublayer, normed, delta)?;
+                    ctx.wide_write_ffn(block, delta, Some(shared_out))
+                }
+            }
+            LocalOp::ReadoutAndHead => {
+                let x_rows = ws.rows("x", 0, rows, d, 2)?;
+                let out_logits = view(logits_buf, 0, rows * cfg.vocab_size * 4)?;
+                unsafe {
+                    ctx.readout_final()?;
+                    ctx.lm_head(rows, x_rows, out_logits)
+                }
+            }
+        })
+    }
+
+    /// Execute the static decode/verify `StepPlan`: rank-local sections replay/capture through
+    /// `self.graphs`, while peer and Spark joins execute eagerly outside capture (and are skipped
+    /// during startup warming).
+    fn execute_decode_plan(
+        &mut self,
+        rows: usize,
+        width: usize,
+        speculative: bool,
+        kind: ExpertV2SourceKind,
+    ) -> Result<()> {
+        let lane = self.decode_lane();
+        let attn = Self::attn_slot(lane);
+        let ffn = Self::ffn_slot(lane);
+        let cfg = &self.cfg;
+        let library = self.library;
+        let ranks = &self.ranks;
+        let peer = self.peer.as_ref();
+        let logits_buf = self.logits.buffer;
+        let plan = &self.step_plan;
+        let active_graphs = self.graphs.as_ref().filter(|_| self.graph_active);
+        let warming = active_graphs.is_some_and(JoinedGraphs::warming);
+        let experts = &mut self.experts;
+        let mut wave: Option<SparkWave> = None;
+
+        let result = (|| -> Result<()> {
+            for chunk in &plan.chunks {
+                match chunk {
+                    StepChunk::Join(join) => {
+                        if warming {
+                            continue;
+                        }
+                        match *join {
+                            JoinOp::PeerPush { from, slot, payload } => {
+                                let peer = peer.context("TP2 PeerPush without PeerExchange")?;
+                                let slot_idx = match slot {
+                                    PeerSlot::Attn => attn,
+                                    PeerSlot::Ffn => ffn,
+                                };
+                                let ws = &ranks[from].decode_ws;
+                                let d = cfg.dim;
+                                let latent = cfg.moe.expert_latent_dim;
+                                let src = match payload {
+                                    PeerPayload::PartialF32 => ws.rows("partial", 0, rows, d, 4)?,
+                                    PeerPayload::DeltaBf16 => ws.rows("delta", 0, rows, d, 2)?,
+                                    PeerPayload::Tp2RoutedLatent => {
+                                        experts.trunk_tp2_output(from, rows, latent)?
+                                    }
+                                    PeerPayload::LatentSumBf16 => {
+                                        let shared_w = (cfg.moe.expert_hidden_dim
+                                            * cfg.moe.num_shared_experts)
+                                            / ranks.len();
+                                        carve_ffn_stage(ws, cfg, shared_w, rows)?[3]
+                                    }
+                                };
+                                peer.push(from, slot_idx, src.ptr, src.bytes)?;
+                            }
+                            JoinOp::PeerSignal { from, slot } => {
+                                let peer = peer.context("TP2 PeerSignal without PeerExchange")?;
+                                let slot_idx = match slot {
+                                    PeerSlot::Attn => attn,
+                                    PeerSlot::Ffn => ffn,
+                                };
+                                peer.signal(from, slot_idx)?;
+                            }
+                            JoinOp::PeerWait { at, slot } => {
+                                let peer = peer.context("TP2 PeerWait without PeerExchange")?;
+                                let slot_idx = match slot {
+                                    PeerSlot::Attn => attn,
+                                    PeerSlot::Ffn => ffn,
+                                };
+                                peer.wait(at, slot_idx)?;
+                            }
+                            JoinOp::SparkDispatch { sublayer, .. } => {
+                                ensure!(
+                                    wave.is_none(),
+                                    "NemoChonk SparkDispatch sublayer {sublayer} over unlanded wave"
+                                );
+                                let r0 = &ranks[0];
+                                let ws0 = &r0.decode_ws;
+                                let shared_w = (cfg.moe.expert_hidden_dim
+                                    * cfg.moe.num_shared_experts)
+                                    / ranks.len();
+                                let st0 = carve_ffn_stage(ws0, cfg, shared_w, rows)?;
+                                let (latent_down, latent_sum, ids, weights, wire_quant) =
+                                    (st0[2], st0[3], st0[5], st0[6], st0[7]);
+                                let dispatched = r0.stream.device.run(|| unsafe {
+                                    experts.dispatch_spark(
+                                        &r0.decode.expert_input_quant,
+                                        r0.sm_count,
+                                        sublayer,
+                                        rows,
+                                        kind,
+                                        None,
+                                        latent_down,
+                                        (ids, weights),
+                                        wire_quant,
+                                        latent_sum,
+                                        r0.stream.raw,
+                                    )
+                                })?;
+                                wave = Some(dispatched);
+                            }
+                            JoinOp::SparkLand { block, sublayer } => {
+                                let landed = wave.take().with_context(|| {
+                                    format!("NemoChonk SparkLand block {block} sublayer {sublayer} without wave")
+                                })?;
+                                ensure!(
+                                    landed.layer == sublayer && landed.rows == rows,
+                                    "NemoChonk Spark wave (sublayer={}, rows={}) differs from block {block} (sublayer={sublayer}, rows={rows})",
+                                    landed.layer,
+                                    landed.rows
+                                );
+                                let r0 = &ranks[0];
+                                let ws0 = &r0.decode_ws;
+                                let shared_w = (cfg.moe.expert_hidden_dim
+                                    * cfg.moe.num_shared_experts)
+                                    / ranks.len();
+                                let latent_sum = carve_ffn_stage(ws0, cfg, shared_w, rows)?[3];
+                                r0.stream.device.run(|| unsafe {
+                                    experts.land_spark(landed, latent_sum, r0.stream.raw)
+                                })?;
+                            }
+                        }
+                    }
+                    StepChunk::Section(sec) => {
+                        Self::execute_section(
+                            cfg,
+                            library,
+                            ranks,
+                            peer,
+                            logits_buf,
+                            lane,
+                            rows,
+                            width,
+                            speculative,
+                            kind,
+                            sec,
+                            active_graphs,
+                            warming,
+                            experts,
+                        )?;
+                    }
+                }
+            }
+            ensure!(
+                wave.is_none(),
+                "NemoChonk decode step finished with an unlanded Spark wave"
+            );
+            Ok(())
+        })();
+        if result.is_err() {
+            if let Some(w) = wave.take() {
+                experts.abort_spark(w);
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_section(
+        cfg: &NemoChonkConfig,
+        library: &'a NativeLibrary,
+        ranks: &[Rank<'a>],
+        peer: Option<&PeerExchange<'a>>,
+        logits_buf: Buffer,
+        lane: usize,
+        rows: usize,
+        width: usize,
+        speculative: bool,
+        kind: ExpertV2SourceKind,
+        sec: &Section,
+        graphs: Option<&JoinedGraphs<'a>>,
+        warming: bool,
+        experts: &mut RoutedExperts<'a>,
+    ) -> Result<()> {
+        if !sec.capturable {
+            if warming {
+                return Ok(());
+            }
+            for &op in &sec.ops {
+                Self::run_decode_local_op(
+                    cfg, library, ranks, peer, logits_buf, lane, rows, width, speculative, kind,
+                    sec.rank, op, experts,
+                )?;
+            }
+            return Ok(());
+        }
+
+        let ws = &ranks[sec.rank].decode_ws;
+        if !warming {
+            if let Some((block, has_indexer, indexer_source)) = sec.dsa_indexer {
+                // Enforce shared-indexer reuse contract even when this DSA section replays from cache.
+                let _ = check_dsa_indexer_reuse(
+                    ws.last_indexer_block(),
+                    block,
+                    has_indexer,
+                    indexer_source,
+                )?;
+            }
+        }
+
+        let run_ops = |experts: &mut RoutedExperts<'a>| -> Result<()> {
+            if warming {
+                if let Some((_, false, indexer_source)) = sec.dsa_indexer {
+                    ws.set_last_indexer_block(indexer_source);
+                }
+            }
+            for &op in &sec.ops {
+                Self::run_decode_local_op(
+                    cfg, library, ranks, peer, logits_buf, lane, rows, width, speculative, kind,
+                    sec.rank, op, experts,
+                )?;
+            }
+            Ok(())
+        };
+
+        match graphs {
+            None => run_ops(experts)?,
+            Some(graphs) => {
+                let key = sec.key(rows, width, speculative);
+                let stream = ranks[sec.rank].stream.raw;
+                // SAFETY: `sec` holds only `sec.rank`'s rank-local launches over fixed persistent
+                // operands (decode workspace, weights, KV/GDP banks, TP2 receive slots, and experts);
+                // all pointers and launch scalars are deterministic functions of `key`.
+                unsafe {
+                    graphs.run(
+                        sec.rank,
+                        key,
+                        stream,
+                        experts,
+                        |_| ws.last_indexer_block(),
+                        run_ops,
+                        |_, saved| ws.restore_last_indexer_block(saved),
+                    )?;
+                }
+            }
+        }
+
+        if !warming {
+            if let Some((block, true, _)) = sec.dsa_indexer {
+                ws.set_last_indexer_block(block);
+            }
+        }
+        Ok(())
+    }
+
+    /// Startup capture-only prewarm of all reachable rank-local decode, verify, and MTP graph
+    /// geometries over final persistent operands. Respects `GRAPH_PREWARM=off` (no-op).
+    pub fn prewarm_graphs(&mut self) -> Result<()> {
+        if !self.graphs.as_ref().is_some_and(JoinedGraphs::attached) {
+            return Ok(());
+        }
+        let Some(_startup) = decode_graph::sites::startup(graphs::spans()) else {
+            tracing::info!("NemoChonk startup graph prewarm skipped (GRAPH_PREWARM=off)");
+            return Ok(());
+        };
+        let pool = self
+            .ranks
+            .iter()
+            .map(|r| r.dsa.layout().pages())
+            .min()
+            .unwrap_or(0);
+        let table = self.resolved.context.div_ceil(PAGE);
+        let widths = warm_widths(pool, table);
+        let slots = self.resolved.concurrency.min(pool.max(1));
+        let capacity = self.resolved.decode_rows;
+        let mtp_depth = self.drafter();
+        let verify_rows = verify_warm_rows(slots, capacity, mtp_depth);
+        let head = self.head_rank();
+
+        self.drain()?;
+        for (w_idx, &width) in widths.iter().enumerate() {
+            // 1. Target decode (`1..=slots`) + MTP `DraftStep` (`1..=slots`) + MTP `DraftRecords` (`1..=slots`).
+            for rows in 1..=slots {
+                // SAFETY: permanent lane streams and persistent operands before readiness.
+                unsafe {
+                    self.graphs
+                        .as_mut()
+                        .context("NemoChonk graph owner absent")?
+                        .begin_warm(Cycle::Decode)?;
+                }
+                self.graph_active = true;
+                self.execute_decode_plan(rows, width, false, ExpertV2SourceKind::Decode)?;
+                if self.mtp.is_some() {
+                    let decode_lane = self.decode_lane();
+                    let target = build_target(
+                        &self.cfg,
+                        self.library,
+                        &self.ranks,
+                        self.peer.as_ref(),
+                        decode_lane,
+                        self.logits.buffer,
+                        self.graphs.as_ref().filter(|_| self.graph_active),
+                    )?;
+                    let mtp = self.mtp.as_ref().expect("checked mtp");
+                    let experts = &mut self.experts;
+                    self.ranks[head].stream.device.run(|| {
+                        mtp.prewarm(&target, experts, rows, width, w_idx == 0, true)
+                    })?;
+                }
+                self.complete()?;
+            }
+
+            // 2. Target speculative verify (`verify_warm_rows(slots, capacity, mtp_depth)`).
+            if mtp_depth > 0 {
+                for &rows in &verify_rows {
+                    // SAFETY: permanent lane streams and persistent operands before readiness.
+                    unsafe {
+                        self.graphs
+                            .as_mut()
+                            .context("NemoChonk graph owner absent")?
+                            .begin_warm(Cycle::Verify)?;
+                    }
+                    self.graph_active = true;
+                    self.execute_decode_plan(rows, width, true, ExpertV2SourceKind::MtpVerify)?;
+                    self.complete()?;
+                }
+                // 3. Remaining MTP `DraftRecords` row counts (`slots+1..=capacity`) once on base width
+                //    so random accepted-token sums `1..=decode_rows` never trigger steady-state captures.
+                if w_idx == 0 && self.mtp.is_some() {
+                    for rows in (slots + 1)..=capacity {
+                        unsafe {
+                            self.graphs
+                                .as_mut()
+                                .context("NemoChonk graph owner absent")?
+                                .begin_warm(Cycle::Decode)?;
+                        }
+                        self.graph_active = true;
+                        let decode_lane = self.decode_lane();
+                        let target = build_target(
+                            &self.cfg,
+                            self.library,
+                            &self.ranks,
+                            self.peer.as_ref(),
+                            decode_lane,
+                            self.logits.buffer,
+                            self.graphs.as_ref().filter(|_| self.graph_active),
+                        )?;
+                        let mtp = self.mtp.as_ref().expect("checked mtp");
+                        let experts = &mut self.experts;
+                        self.ranks[head].stream.device.run(|| {
+                            mtp.prewarm(&target, experts, rows, width, true, false)
+                        })?;
+                        self.complete()?;
+                    }
+                }
+            }
+        }
+        tracing::info!(
+            captures = self.graphs.as_ref().map_or(0, JoinedGraphs::progress),
+            widths = ?widths,
+            slots,
+            verify_shapes = verify_rows.len(),
+            "NemoChonk graph prewarm complete"
+        );
+        Ok(())
     }
 
     /// Run a single-sequence prefill forward with an optional per-block `wide_residual` dump
@@ -1338,6 +2028,10 @@ impl<'a> NemoChonkExecution<'a> {
     }
 
     fn terminal_teardown(&mut self) -> Result<()> {
+        if let Some(graphs) = &mut self.graphs {
+            graphs.abandon();
+        }
+        self.graph_active = false;
         if let Some(peer) = &self.peer {
             peer.publish_abort()?;
         }
@@ -1357,6 +2051,10 @@ impl<'a> NemoChonkExecution<'a> {
                     link.terminal_drain_copies()?;
                     link.terminal_release()
                 })?;
+            }
+            if let Some(graphs) = &mut self.graphs {
+                // SAFETY: every lane stream and Spark consumer drained above.
+                unsafe { graphs.clear_drained()? };
             }
             Ok(())
         })();
@@ -1447,7 +2145,15 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
     }
 
     fn coverage(&self) -> Option<Rc<LaunchCoverage>> {
-        None
+        self.graphs.as_ref().map(JoinedGraphs::coverage)
+    }
+
+    fn replayed(&self) -> u64 {
+        self.graphs.as_ref().map_or(0, JoinedGraphs::replayed)
+    }
+
+    fn exact_row_graphs(&self) -> bool {
+        self.graphs.as_ref().is_some_and(JoinedGraphs::attached)
     }
 
     fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
@@ -1643,6 +2349,10 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             "NemoChonk speculative verify started before previous verify accepted"
         );
         ensure!(
+            !self.graph_active,
+            "NemoChonk decode/verify started before previous graph cycle completed"
+        );
+        ensure!(
             step.rows > 0
                 && step.rows <= self.resolved.decode_rows
                 && step.capacity == self.resolved.decode_rows,
@@ -1668,40 +2378,37 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         self.upload_tables(true, 0, &tables)?;
         self.embed_wide(true, 0, lane, &tokens)?;
 
+        let cycle = step
+            .mode
+            .graph_cycle(self.graphs.as_ref().is_some_and(JoinedGraphs::attached));
+        if let Some(cycle) = cycle {
+            // SAFETY: lane streams and banks are live and owned exclusively by this execution.
+            unsafe {
+                self.graphs
+                    .as_mut()
+                    .context("NemoChonk graph owner absent")?
+                    .begin(cycle)?;
+            }
+            self.graph_active = true;
+        }
+
         let expert_kind = if speculative {
             ExpertV2SourceKind::MtpVerify
         } else {
             ExpertV2SourceKind::Decode
         };
-        for block_idx in 0..self.cfg.blocks.len() {
-            self.run_mixer_all(
-                block_idx,
-                true,
-                0,
-                lane,
-                step.rows,
-                tables.table_batch,
-                tables.table_width,
-                tables.table_stride,
-                speculative,
-            )?;
-            self.run_ffn_all(block_idx, true, 0, lane, step.rows, expert_kind)?;
+        let result =
+            self.execute_decode_plan(step.rows, tables.table_width, speculative, expert_kind);
+        if result.is_err() && self.graph_active {
+            if let Some(graphs) = &mut self.graphs {
+                graphs.abandon();
+            }
+            self.graph_active = false;
         }
+        result?;
 
         let head = self.head_rank();
-        let ctx = self.step_ctx(head, true, 0, step.rows);
-        let x_rows = ctx.ws.rows("x", 0, step.rows, self.cfg.dim, 2)?;
         let out_logits = view(self.logits.buffer, 0, step.rows * self.cfg.vocab_size * 4)?;
-        self.ranks[head].stream.device.run(|| unsafe {
-            ctx.readout_final()?;
-            ctx.lm_head(step.rows, x_rows, out_logits)
-        })?;
-        if let Some(peer) = &self.peer {
-            let attn = Self::attn_slot(lane);
-            peer.signal(1, attn)?;
-            peer.wait(0, attn)?;
-        }
-
         if speculative {
             self.verified = Some(step.rows);
         }
@@ -1781,10 +2488,32 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
 
     fn cancel(&mut self, _p: &Placement) -> Result<()> {
         self.verified = None;
+        if self.graph_active {
+            self.complete()?;
+        }
         Ok(())
     }
 
     fn complete(&mut self) -> Result<()> {
+        ensure!(
+            self.unit_state.iter().all(Option::is_none),
+            "NemoChonk step completes with an open prefill unit"
+        );
+        if !self.graph_active {
+            return Ok(());
+        }
+        let graphs = self.graphs.as_mut().context("NemoChonk graph owner absent")?;
+        let warming = graphs.warming();
+        // SAFETY: every rank submission of this completed round is queued.
+        unsafe { graphs.complete()? };
+        self.graph_active = false;
+        if warming || (decode_graph::census::enabled() && graphs.needs_boundary()) {
+            let started = std::time::Instant::now();
+            self.drain()?;
+            let graphs = self.graphs.as_mut().context("NemoChonk graph owner absent")?;
+            graphs.record_drain(started.elapsed());
+            graphs.poll()?;
+        }
         Ok(())
     }
 
@@ -1809,30 +2538,102 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             .run(|| mtp.update(&target, source, catchups))
     }
 
-    fn mtp_draft(
-        &mut self,
-        proposals: &[Propose],
-        select: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>,
-    ) -> Result<Vec<Vec<u32>>> {
+    fn mtp_draft_device(&mut self, proposals: &[Propose]) -> Result<Vec<Vec<u32>>> {
+        ensure!(
+            !self.graph_active && self.verified.is_none(),
+            "NemoChonk MTP draft inside an open step"
+        );
+        ensure!(self.mtp.is_some(), "NemoChonk mtp_draft_device without mounted drafter");
+        if self.graphs.as_ref().is_some_and(JoinedGraphs::attached) {
+            // SAFETY: lane streams and banks are live and owned exclusively by this execution.
+            unsafe {
+                self.graphs
+                    .as_mut()
+                    .context("NemoChonk graph owner absent")?
+                    .begin(Cycle::Decode)?;
+            }
+            self.graph_active = true;
+        }
         let head = self.head_rank();
         let decode_lane = self.decode_lane();
-        let target = build_target(
+        let drafted = build_target(
             &self.cfg,
             self.library,
             &self.ranks,
             self.peer.as_ref(),
             decode_lane,
             self.logits.buffer,
-        )?;
-        let mtp = self
-            .mtp
-            .as_ref()
-            .context("NemoChonk mtp_draft without mounted drafter")?;
-        let experts = &mut self.experts;
-        self.ranks[head]
-            .stream
-            .device
-            .run(|| mtp.draft(&target, experts, proposals, select))
+            self.graphs.as_ref().filter(|_| self.graph_active),
+        )
+        .and_then(|target| {
+            let mtp = self.mtp.as_ref().expect("checked mtp");
+            let experts = &mut self.experts;
+            self.ranks[head]
+                .stream
+                .device
+                .run(|| mtp.draft_device(&target, experts, proposals))
+        });
+        match drafted {
+            Ok(drafts) => self.complete().map(|()| drafts),
+            Err(error) => {
+                if let Some(graphs) = &mut self.graphs {
+                    graphs.abandon();
+                }
+                self.graph_active = false;
+                Err(error)
+            }
+        }
+    }
+
+    fn mtp_draft(
+        &mut self,
+        proposals: &[Propose],
+        select: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>,
+    ) -> Result<Vec<Vec<u32>>> {
+        ensure!(
+            !self.graph_active && self.verified.is_none(),
+            "NemoChonk MTP draft inside an open step"
+        );
+        ensure!(self.mtp.is_some(), "NemoChonk mtp_draft without mounted drafter");
+        if self.graphs.as_ref().is_some_and(JoinedGraphs::attached) {
+            // SAFETY: lane streams and banks are live and owned exclusively by this execution.
+            unsafe {
+                self.graphs
+                    .as_mut()
+                    .context("NemoChonk graph owner absent")?
+                    .begin(Cycle::Decode)?;
+            }
+            self.graph_active = true;
+        }
+        let head = self.head_rank();
+        let decode_lane = self.decode_lane();
+        let drafted = build_target(
+            &self.cfg,
+            self.library,
+            &self.ranks,
+            self.peer.as_ref(),
+            decode_lane,
+            self.logits.buffer,
+            self.graphs.as_ref().filter(|_| self.graph_active),
+        )
+        .and_then(|target| {
+            let mtp = self.mtp.as_ref().expect("checked mtp");
+            let experts = &mut self.experts;
+            self.ranks[head]
+                .stream
+                .device
+                .run(|| mtp.draft(&target, experts, proposals, select))
+        });
+        match drafted {
+            Ok(drafts) => self.complete().map(|()| drafts),
+            Err(error) => {
+                if let Some(graphs) = &mut self.graphs {
+                    graphs.abandon();
+                }
+                self.graph_active = false;
+                Err(error)
+            }
+        }
     }
 
     fn mtp_discard(&mut self, slot: usize) -> Result<()> {

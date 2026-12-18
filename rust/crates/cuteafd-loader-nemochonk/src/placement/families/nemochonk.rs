@@ -44,11 +44,6 @@ pub const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
 /// while assigning each DSA block whole to an alternating GPU owner.
 pub use cuteafd_loader_placement::placement::executor_modes::NEMOCHONK as EXECUTOR;
 
-/// Provisional pre-census decode-graph envelopes (conservative 2 MiB-aligned planning
-/// values, matching Ling3/Ergo until the NemoChonk W1 graph census).
-pub const PROVISIONAL_GRAPHS: [u64; 2] = [1536 << 20, 1792 << 20];
-const GRAPH_SOURCE: &str = "nemochonk provisional pre-census decode graphs (#962)";
-
 /// Capability surface validated identically by the planner (`cuteafd plan`) and runtime
 /// launch (`options::resolve` + `startup::check`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,8 +73,6 @@ pub enum ServingRefusal {
     UnsupportedDraftKv(cuteafd_core::GqaPlaneKvLayout),
     #[error("NemoChonk decode programs are exported at DECODE_ROWS 64 and 128, not {decode_rows}")]
     UnsupportedDecodeRows { decode_rows: u64 },
-    #[error("NemoChonk serves eager decode only; full bucketed DECODE_GRAPHS follows in M5-B (#962)")]
-    DecodeGraphsDeferred,
     #[error("NemoChonk does not serve host prefix cache yet (pass --host-cache-bytes 0 / HOST_CACHE_BYTES=0 until #990)")]
     HostPrefixDeferred,
     #[error("NemoChonk Spark W4A8 MXFP4 workers reply BF16 latent sums only: compressed Spark reply formats are refused")]
@@ -127,9 +120,6 @@ pub fn check_serving_capabilities(req: &ServingRequest) -> Result<(), ServingRef
         return Err(ServingRefusal::UnsupportedDecodeRows {
             decode_rows: req.decode_rows,
         });
-    }
-    if req.decode_graphs {
-        return Err(ServingRefusal::DecodeGraphsDeferred);
     }
     if req.host_prefix_enabled {
         return Err(ServingRefusal::HostPrefixDeferred);
@@ -522,10 +512,18 @@ pub fn contract(
             }),
         });
         if s.graphs {
-            let graph = placement::graph_reserve::current_envelope_bytes(gpu, PROVISIONAL_GRAPHS[gpus - 1])
-                .map_err(|error| invalid(format!("nemochonk graph reserve: {error}")))?;
-            let assumed = graph.base_source != "user override";
-            let source = if assumed { GRAPH_SOURCE } else { graph.source };
+            let decode_rows = usize::try_from(s.decode_rows)
+                .map_err(|_| Refusal::Overflow("nemochonk graph decode rows"))?;
+            let graph = crate::serving_capacity::nemochonk_graphs::reserve_policy_for_rows(
+                gpus,
+                inv.sparks > 0,
+                gpu,
+                true,
+                decode_rows,
+            )
+            .map_err(|error| invalid(format!("nemochonk graph reserve: {error}")))?;
+            let assumed = graph.base_source != "user override"
+                && graph.source != "working-set reserve";
             allowances.push(p::Allowance {
                 location,
                 bytes: graph.bytes,
@@ -533,7 +531,10 @@ pub fn contract(
                     first: Phase::Warmup,
                     last: Phase::Growth,
                 },
-                source: placement::graph_reserve::source(&format!("nemochonk.graphs.{gpu}; {source}")),
+                source: placement::graph_reserve::source(&format!(
+                    "nemochonk.graphs.{gpu}; {}",
+                    graph.source
+                )),
                 assumed,
             });
         }

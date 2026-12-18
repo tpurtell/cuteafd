@@ -348,14 +348,18 @@ impl RankStep<'_> {
     }
 }
 
+/// Maximum native MTP chain depth reserved in step scratch (`draft.ids`, `draft.status`).
+pub const MTP_MAX_DRAFTS: u64 = 3;
+
 /// Host-written planes reserved for ordered H2D uploads in an MTP step.
-pub const MTP_UPLOADS: [&str; 6] = [
+pub const MTP_UPLOADS: [&str; 7] = [
     "tokens",
     "dsa.slots",
     "request_ids",
     "page_table",
     "seqlens",
     "rotated_inputs",
+    "draft.index",
 ];
 
 /// Carved planes of the MTP 1-layer DSA + LatentMoE step workspace (`nemochonk.mtp.scratch`).
@@ -497,6 +501,25 @@ pub fn mtp_planes(
         plane("page_table", product("MTP page_table", &[decode_rows, pages, 4])?),
         plane("seqlens", product("MTP seqlens", &[decode_rows, 4])?),
         plane("rotated_inputs", 256),
+        // Device-side MTP greedy draft token selection (`cuda_logits_greedy_f32_async` inside
+        // captured DraftStep graph -> accumulated across 1..=MTP_MAX_DRAFTS steps for 1 D2H copy).
+        plane(
+            "draft.argmax",
+            product("MTP draft argmax", &[decode_rows.next_multiple_of(4), 4])?,
+        ),
+        plane(
+            "draft.argmax_status",
+            product("MTP draft argmax status", &[decode_rows.next_multiple_of(4), 4])?,
+        ),
+        plane(
+            "draft.ids",
+            product("MTP draft ids", &[MTP_MAX_DRAFTS, decode_rows, 4])?,
+        ),
+        plane(
+            "draft.status",
+            product("MTP draft status", &[MTP_MAX_DRAFTS, decode_rows, 4])?,
+        ),
+        plane("draft.index", product("MTP draft gather index", &[decode_rows, 4])?),
         plane("scratch", scratch),
     ])
 }

@@ -2671,9 +2671,6 @@ fi
 # Coordinator decode/verify graphs: one typed engine flag, default on. The plan
 # below admits the same setting.
 decode_graphs_default=on
-if [[ "$family" == nemochonk ]]; then
-  decode_graphs_default=off
-fi
 if [[ "$family" == ernie55_flash ]]; then
   if [[ ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 && "$ranks" != 2 ) ||
         ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && ( "$ranks" != 0 || ( "$speculator" == dspark && "$tp2_dflash" != on ) ) ) ]]; then
