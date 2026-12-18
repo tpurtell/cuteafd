@@ -410,6 +410,18 @@ def fitq_codes(codebook, modules):
     return {FITQ_CODES: (json.dumps(dict(codes=rows), indent=1) + "\n").encode()}
 
 
+def view_widths(plan, view, bits):
+    """``{name: (module, width)}`` of one MC view's ``tensor_storage``: the decoder's routed experts at their own width
+    in every view; in a compact view (``bits``) also the core at the view's width and a drafter's modules at their own,
+    which ``original`` keeps native."""
+    modules = plan.modules.values()
+    widths = {m.name: (m, m.bits[0]) for m in modules if m.expert and not m.drafter}
+    if view != "original":
+        widths.update({m.name: (m, bits) for m in modules if not m.expert})
+        widths.update({m.name: (m, m.bits[0]) for m in modules if m.drafter})
+    return widths
+
+
 def storage_entry(codebook, module, bits, rotation=rotating.NARROW):
     """One module's ``tensor_storage`` record: what the loader reads for it. A codebook that states its rotation
     records the matrix's ``rotation`` = ``{"input": R_in, "output": R_out}``, which its sign records' shapes repeat."""
@@ -610,8 +622,6 @@ class Writer:
         modules = list(plan.modules.values())
         core = [module for module in modules if not module.expert]
         drafter = sorted((m for m in modules if m.drafter), key=lambda m: m.name)
-        expert_storage = {m.name: self._storage(m, m.bits[0]) for m in modules if m.expert and not m.drafter}
-        drafter_storage = {m.name: self._storage(m, m.bits[0]) for m in drafter}
         native = {entry.name: dict(dtype=entry.dtype, shape=list(entry.shape))
                   for (kind, _), entry in plan.entries.items()
                   if kind == "shared" and entry.name in plan.native}
@@ -633,7 +643,9 @@ class Writer:
                 declaration["codebook_multiplier"] = multiplier
             config = deepcopy(self.adapter.document)
             config["quantization_config"] = declaration
-            storage, retained = dict(expert_storage), dict(native)
+            storage = {key: self._storage(module, width)
+                       for key, (module, width) in view_widths(plan, view, bits).items()}
+            retained = dict(native)
             patterns = list(self.adapter.expert_patterns())
             if view == "original":
                 for module in core:
@@ -641,8 +653,6 @@ class Writer:
                                                    shape=[module.out_features, module.in_features])
                 retained.update(drafter_sources)
             else:
-                storage.update({m.name: self._storage(m, bits) for m in core})
-                storage.update(drafter_storage)
                 patterns.extend("^" + re.escape(m.name) + "$" for m in sorted(core, key=lambda m: m.name))
                 patterns.extend("^" + re.escape(m.name) + "$" for m in drafter)
             metadata = package.quantize_config_for_view(

@@ -44,7 +44,7 @@ from .heldout import Captures
 from .journal import tensor_bytes
 from .writer import (FITQ_CODES, MANIFEST, adapter_extras, adapter_stored, file_layout, fitq_codes, format_fields,
                      package as mc_package,
-                     packed_kind, packed_specs, required_features, storage_entry)
+                     packed_kind, packed_specs, required_features, storage_entry, view_widths)
 
 SAMPLE_BYTES = 1 << 20
 COMPARE_BYTES = 8 << 20
@@ -218,6 +218,7 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
         _markers(plan, codebook, reader)
         _fitq_codes(output, plan, codebook)
         _rotation_records(output, plan, codebook)
+        _storage_records(output, plan, codebook)
         stored, extras = adapter_stored(adapter), {}
         for unit in plan.units:
             extras.update(adapter_extras(adapter)(unit))
@@ -304,6 +305,22 @@ def _rotation_records(output, plan, codebook):
         rotation_records(storage, plan, codebook,
                          [(module, module.bits[0] if module.expert else bits) for module in plan.modules.values()
                           if view != "original" or (module.expert and not module.drafter)])
+
+
+def _storage_records(output, plan, codebook):
+    """Every view's ``tensor_storage``: exactly the modules the view holds, each record the one its planned module and
+    width make (a mix: the widths the run decided, never the layout it reserved first)."""
+    for view in plan.views:
+        _, _, quantize, bits = mc_package.mc_manifest.FILES[view]
+        storage = json.loads((output / quantize).read_text())["tensor_storage"]
+        planned = view_widths(plan, view, bits)
+        if storage.keys() != planned.keys():
+            raise ValueError(f"{view} tensor_storage differs from the planned modules: "
+                             f"{sorted(storage.keys() ^ planned.keys())[:4]}")
+        for name, (module, width) in planned.items():
+            expected = plain.loader_view(storage_entry(codebook, module, width, plan.rotation))
+            if plain.loader_view(storage[name]) != expected:
+                raise ValueError(f"{view} {name}: the storage record differs from the planned {expected}")
 
 
 def _markers(plan, codebook, reader):

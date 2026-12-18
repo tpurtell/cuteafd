@@ -623,6 +623,27 @@ def corrupt(path, offset, size=1):
         file.write(data)
 
 
+def test_every_storage_record_is_the_planned_modules_at_its_width(reference, snapshot, tmp_path, monkeypatch):
+    """Each view's tensor_storage holds exactly the modules the view plans, each the record of its planned width."""
+    _, _, output, _ = reference
+    monkeypatch.setattr(encode.fork, "codebook", Decode)
+    adapter, plan = adapter_and_plan(snapshot)
+    codebook = Decode("mul1")
+    verify._storage_records(output, plan, codebook)
+    quantize = VIEW_FILES["k8-compact"][2]
+    routed = "model.language_model.layers.3.mlp.experts.0.down_proj"
+    for name, change, message in (
+            ("width", lambda d: d[routed].update(bits_per_weight=6), f"k8-compact {routed}: the storage record"),
+            ("missing", lambda d: d.pop(routed), "k8-compact tensor_storage differs from the planned modules")):
+        changed = tmp_path / name
+        shutil.copytree(output, changed)
+        document = json.loads((changed / quantize).read_text())
+        change(document["tensor_storage"])
+        (changed / quantize).write_text(json.dumps(document))
+        with pytest.raises(ValueError, match=message):
+            verify._storage_records(changed, plan, codebook)
+
+
 def test_verify_fails_closed_on_changed_bytes(reference, snapshot, tmp_path, stubs, monkeypatch):
     import shutil
     recipe, root, output, _ = reference
