@@ -50,10 +50,13 @@ only, never blanket --ignored) and is also required at release cuts.
 --dev TARGET runs an explicit, opt-in dev/diagnostic test target (Rust
 `crate::module[::test]` for `#[ignore = "dev-tier: ..."]` tests in `*_dev_tests.rs`,
 or Python `path/to/test_*_dev.py[::node]` / `@pytest.mark.dev` targets under
-`scripts/tests/`, `python/tests/`, or `quantization/tests/`). Default, --full,
-and --slow runs automatically exclude dev-tier suites. Blanket/wildcard --dev
-invocations and combining --dev with --full, --slow, or other suites fail closed
-with no override flag. Install cargo-nextest
+`scripts/tests/`, `python/tests/`, or `quantization/tests/`). Every `--dev` target
+is individually validated against the dev-tier inventory (`*_dev_tests::` modules
+matched strictly on `::` boundaries with exact test IDs for Rust; per-target
+`--collect-only` with `-m dev` for marker-based Python/MCQ targets) before running.
+Default, --full, and --slow runs automatically exclude dev-tier suites.
+Blanket/wildcard --dev invocations and combining --dev with --full, --slow, or
+other suites fail closed with no override flag. Install cargo-nextest
 without root into the persistent architecture Cargo home (see AGENTS.md).
 The gate finds it on PATH or there automatically; cargo test remains the fallback.
 When cargo or rustc is not on PATH (a systemd user unit), the gate prepends the
@@ -449,7 +452,12 @@ DEV_BLANKET_TOKENS = frozenset((
     'scripts/tests', 'python/tests', 'quantization/tests', 'rust/crates',
 ))
 DEV_RUST_SEGMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
+DEV_RUST_MODULE_SEGMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*_dev_tests\Z')
+DEV_RUST_TEST_ID = re.compile(r'[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+\Z')
 DEV_CRATE_SEGMENT = re.compile(r'[A-Za-z][A-Za-z0-9_-]*\Z')
+DEV_NEXTEST_BINARY_ID = re.compile(r'[A-Za-z0-9_.:-]+\Z')
+SLOW_TEST_SET = frozenset(SLOW_TESTS)
+SLOW_TEST_NAMES = frozenset(name for _, name in SLOW_TESTS)
 DEV_PY_SCRIPT_PATH = re.compile(r'(?:scripts/tests|python/tests)/(?:[^./][^/]*/)*test_[A-Za-z0-9_]+\.py\Z')
 DEV_PY_MCQ_PATH = re.compile(r'quantization/tests/(?:[^./][^/]*/)*test_[A-Za-z0-9_]+\.py\Z')
 DEV_PY_NODE = re.compile(r'[A-Za-z0-9_./:+,\[\]-]+\Z')
@@ -490,7 +498,7 @@ PYTEST_SUMMARY_SHAPE = re.compile(
 # What `pytest --collect-only -q` ends with: (tests listed, errors).
 PYTEST_COLLECTED = re.compile(
     r'^=*\s*(?:(\d{1,6})(?:/(\d{1,6}))? tests? collected|no tests collected)'
-    r'(?: \((\d{1,6}) deselected\))?(?:, (\d{1,6}) errors?)? in [\d.]{1,12}s\s*=*$')
+    r'(?: \((\d{1,6}) deselected\))?(?:, (\d{1,6}) errors?)? in [\d.]{1,12}s(?: \([\d:]{1,12}\))?\s*=*$')
 PYTEST_FAIL = re.compile(r'^(?:FAILED|ERROR) (\S.*)$', re.M)
 # Release benches with a bound: (crate, label, test target, test-name filter, environment).
 BENCHES = (('cuteafd-core', 'draft_history_bench', 'all', 'draft_history_host_cost_per_round',
@@ -2532,6 +2540,188 @@ def prepare_nextest_reuse(source, root, args, env, nextest, *, packages=None):
     return dict(cargo_metadata=cargo_meta, binaries_metadata=bins_meta, nextest_meta_s=round(meta_s + bins_s))
 
 
+def _is_dev_rust_test(crate, test_id):
+    """True iff an ignored Rust test belongs to the dev tier (a *_dev_tests:: module, never SLOW_TESTS)."""
+    if not isinstance(test_id, str) or not DEV_RUST_TEST_ID.fullmatch(test_id):
+        return False
+    if (crate, test_id) in SLOW_TEST_SET or test_id in SLOW_TEST_NAMES:
+        return False
+    segments = test_id.split('::')
+    return any(DEV_RUST_MODULE_SEGMENT.fullmatch(seg) for seg in segments[:-1])
+
+
+def _rust_dev_filter_matches_id(filter_str, test_id):
+    """Strict ::-boundary match of a Rust --dev selector against a dev-tier test ID.
+
+    A selector matches only when its ::-delimited segments equal a contiguous slice of
+    `test_id` that reaches or sits inside a `*_dev_tests` module (preventing both partial
+    substring matches and broad ancestor modules such as `plan::families`).
+    """
+    if not isinstance(filter_str, str) or not isinstance(test_id, str):
+        return False
+    test_segments = tuple(test_id.split('::'))
+    if len(test_segments) < 2:
+        return False
+    dev_indices = [idx for idx, seg in enumerate(test_segments[:-1])
+                   if DEV_RUST_MODULE_SEGMENT.fullmatch(seg)]
+    if not dev_indices:
+        return False
+    first_dev_idx = dev_indices[0]
+    filter_segments = tuple(filter_str.split('::'))
+    width = len(filter_segments)
+    if width == 0 or width > len(test_segments):
+        return False
+    return any(
+        test_segments[start:start + width] == filter_segments and (start + width) > first_dev_idx
+        for start in range(len(test_segments) - width + 1)
+    )
+
+
+def _parse_nextest_dev_inventory(text):
+    """Extract dev-tier ignored Rust tests from `cargo-nextest list --list-type full --message-format json`."""
+    data = json.loads(text)
+    if not isinstance(data, dict) or not isinstance(data.get('rust-suites'), dict):
+        raise ValueError('expected nextest JSON with rust-suites object')
+    seen = set()
+    records = []
+    for suite in data['rust-suites'].values():
+        if not isinstance(suite, dict):
+            raise ValueError('invalid nextest suite entry')
+        status = suite.get('status')
+        if status == 'skipped':
+            continue
+        if status not in (None, 'listed'):
+            raise ValueError(f'nextest suite listing status {status!r}')
+        pkg = suite.get('package-name')
+        binary_id = suite.get('binary-id')
+        testcases = suite.get('testcases')
+        if not isinstance(pkg, str) or not DEV_CRATE_SEGMENT.fullmatch(pkg) or not isinstance(testcases, dict):
+            raise ValueError('invalid nextest suite metadata')
+        if binary_id is not None and (not isinstance(binary_id, str) or not DEV_NEXTEST_BINARY_ID.fullmatch(binary_id)):
+            raise ValueError('invalid nextest binary-id')
+        for test_id, tc in testcases.items():
+            if not isinstance(tc, dict):
+                continue
+            if tc.get('ignored') is not True or tc.get('kind', 'test') != 'test':
+                continue
+            fm = tc.get('filter-match')
+            if isinstance(fm, dict) and fm.get('status') not in (None, 'matches'):
+                continue
+            if not _is_dev_rust_test(pkg, test_id):
+                continue
+            key = (pkg, binary_id, test_id)
+            if key not in seen:
+                seen.add(key)
+                records.append(dict(crate=pkg, binary_id=binary_id, test_id=test_id))
+    records.sort(key=lambda rec: (rec['crate'], rec['binary_id'] or '', rec['test_id']))
+    return records
+
+
+def _parse_cargo_dev_inventory(text, *, crate):
+    """Extract dev-tier ignored Rust tests from `cargo test -- --list --ignored --format terse`."""
+    seen = set()
+    records = []
+    for line in text.splitlines():
+        if not line.endswith(': test'):
+            continue
+        test_id = line.removesuffix(': test')
+        if not _is_dev_rust_test(crate, test_id):
+            continue
+        key = (crate, test_id)
+        if key not in seen:
+            seen.add(key)
+            records.append(dict(crate=crate, binary_id=None, test_id=test_id))
+    records.sort(key=lambda rec: (rec['crate'] or '', rec['test_id']))
+    return records
+
+
+def resolve_dev_rust_targets(source, root, args, env, dev_rust, *, nextest=None, nextest_reuse=None):
+    """Collect the compiled dev-tier Rust inventory and validate every --dev selector individually.
+
+    Runs inside the Phase A build slot (same as validate_full_test_ids). Only ignored tests
+    under `*_dev_tests::` (excluding SLOW_TESTS) are eligible, matched strictly on `::`
+    boundaries. Fails closed if any individual selector matches zero eligible tests.
+    """
+    logs = private_logs(root)
+    inv_s = 0.0
+    dev_inventory = []
+    has_crate_attribution = bool(nextest and nextest_reuse)
+    if has_crate_attribution:
+        cargo_meta, binaries_meta = nextest_reuse
+        inv_path = logs / 'cargo-dev-inventory.json'
+        inv_err = logs / 'cargo-dev-inventory.stderr.log'
+        code, seconds = run_build_locked(
+            [nextest, 'nextest', 'list',
+             '--cargo-metadata', str(cargo_meta), '--binaries-metadata', str(binaries_meta),
+             '--list-type', 'full', '--message-format', 'json', '--run-ignored', 'ignored-only'],
+            inv_path, env, root, source / 'rust', args.cargo_timeout, stderr_path=inv_err,
+        )
+        inv_s += seconds
+        if code:
+            return dict(inventory_exit=code, inventory_s=round(inv_s), inventory_log=str(inv_err),
+                        error=_build_locked_error('dev test inventory', inv_err, code))
+        try:
+            dev_inventory = _parse_nextest_dev_inventory(inv_path.read_text(errors='replace'))
+        except (OSError, ValueError):
+            return dict(inventory_exit=1, inventory_s=round(inv_s), inventory_log=str(inv_path),
+                        error=f'dev test inventory invalid JSON (private log {inv_path})')
+        inv_log = inv_path
+    else:
+        scopes = list(dict.fromkeys(entry['crate'] for entry in dev_rust if entry['crate']))
+        if any(entry['crate'] is None for entry in dev_rust):
+            scopes.append(None)
+        inv_log = logs / 'cargo-dev-inventory.log'
+        for idx, scope_crate in enumerate(scopes):
+            cur_log = inv_log if idx == 0 else logs / f'cargo-dev-inventory-{idx}.log'
+            scope_flags = ['-p', scope_crate] if scope_crate else ['--workspace']
+            code, seconds = run_build_locked(
+                ['cargo', 'test', *scope_flags, '--locked', '--lib', '--bins', '--tests',
+                 '--', '--list', '--ignored', '--format', 'terse'],
+                cur_log, env, root, source / 'rust', args.cargo_timeout,
+            )
+            inv_s += seconds
+            if code:
+                return dict(inventory_exit=code, inventory_s=round(inv_s), inventory_log=str(cur_log),
+                            error=_build_locked_error('dev test inventory', cur_log, code))
+            dev_inventory.extend(
+                _parse_cargo_dev_inventory(cur_log.read_text(errors='replace'), crate=scope_crate)
+            )
+    unmatched = []
+    resolved = []
+    seen_resolved = set()
+    for entry in dev_rust:
+        if has_crate_attribution:
+            eligible = [
+                rec for rec in dev_inventory
+                if (entry['crate'] is None or rec['crate'] == entry['crate'])
+                and _rust_dev_filter_matches_id(entry['filter'], rec['test_id'])
+            ]
+        else:
+            eligible = [
+                rec for rec in dev_inventory
+                if rec['crate'] == entry['crate']
+                and _rust_dev_filter_matches_id(entry['filter'], rec['test_id'])
+            ]
+        if not eligible:
+            unmatched.append(entry['target'])
+            continue
+        for rec in eligible:
+            key = (rec['crate'], rec['binary_id'], rec['test_id'])
+            if key not in seen_resolved:
+                seen_resolved.add(key)
+                resolved.append(rec)
+    resolved.sort(key=lambda rec: (rec['crate'] or '', rec['binary_id'] or '', rec['test_id']))
+    if unmatched:
+        return dict(
+            inventory_exit=1, inventory_s=round(inv_s), inventory_log=str(inv_log),
+            error=(
+                'no dev tests matched --dev target(s): ' + ', '.join(unmatched)
+                + ' (Rust --dev matches only ignored tests under *_dev_tests:: on :: boundaries)'
+            ),
+        )
+    return dict(inventory_exit=0, inventory_s=round(inv_s), inventory_log=str(inv_log), resolved=resolved)
+
+
 def _parse_cmake_cache_entries(path):
     entries = {}
     try:
@@ -2991,8 +3181,18 @@ def build_cargo(source, root, args, env, target, cache_run, scrubbed_lease, *, p
         if 'error' in reuse:
             return None, {**result, 'status': 'failed', 'error': reuse['error']}
         nextest_reuse = (reuse['cargo_metadata'], reuse['binaries_metadata'])
+    resolved_dev_rust = None
+    if dev_rust:
+        dev_inv = resolve_dev_rust_targets(
+            source, root, args, env, dev_rust, nextest=nextest, nextest_reuse=nextest_reuse,
+        )
+        result.update({key: val for key, val in dev_inv.items() if key != 'resolved'})
+        if 'error' in dev_inv:
+            return None, {**result, 'status': 'failed', 'dev': True, 'note': 'dev tier (targeted)',
+                          'passed': 0, 'failed': 0, 'failing': []}
+        resolved_dev_rust = dev_inv['resolved']
     return dict(env=env, result=result, policy=policy, nextest=nextest, nextest_reuse=nextest_reuse,
-                dev_rust=dev_rust), None
+                dev_rust=dev_rust, resolved_dev_rust=resolved_dev_rust), None
 
 
 def run_cargo_tests(source, root, args, prepared):
@@ -3014,9 +3214,18 @@ def run_cargo_tests(source, root, args, prepared):
     if dev_rust:
         skipped_full = []
         skipped_live = []
+        resolved_dev_rust = list(prepared.get('resolved_dev_rust') or ())
+        if not resolved_dev_rust:
+            result.update(status='failed', exit=1, test_s=0, passed=0, failed=0, ignored=0,
+                          binaries=0, failing=[], full=False, dev=True, note='dev tier (targeted)',
+                          ids_certain=True, skipped_full_tests=skipped_full, skipped_live_planners=skipped_live,
+                          error='no dev tests matched or ran (missing dev inventory)')
+            return result
         profile_name = 'cpu-gate'
         report = private_logs(root) / f'nextest/{profile_name}/junit.xml'
         test_log = private_logs(root) / 'cargo-test.log'
+        expected_ran = len(resolved_dev_rust)
+        missing_ran = False
         if nextest:
             config = private_logs(root) / 'nextest.toml'
             profile = source / 'rust/.config/nextest.toml'
@@ -3025,9 +3234,10 @@ def run_cargo_tests(source, root, args, prepared):
             config.write_text('[store]\ndir = ' + json.dumps(str(private_logs(root) / 'nextest')) + '\n' + profile.read_text())
             cargo_meta, binaries_meta = nextest_reuse
             expressions = [
-                f'(package(={entry["crate"]}) & test({entry["filter"]}))'
-                if entry['crate'] else f'test({entry["filter"]})'
-                for entry in dev_rust
+                f'(package(={rec["crate"]}) & binary_id(={rec["binary_id"]}) & test(={rec["test_id"]}))'
+                if rec.get('binary_id') else
+                f'(package(={rec["crate"]}) & test(={rec["test_id"]}))'
+                for rec in resolved_dev_rust
             ]
             test_args = ['nice', '-n', '19', nextest, 'nextest', 'run',
                          '--cargo-metadata', str(cargo_meta), '--binaries-metadata', str(binaries_meta),
@@ -3042,7 +3252,9 @@ def run_cargo_tests(source, root, args, prepared):
             if report.is_file():
                 report.chmod(0o600)
             totals, ids = parse_nextest(report)
-            if not sum(t[0] + t[1] for t in totals):
+            ran = sum(t[0] + t[1] for t in totals)
+            if not ran or (code != 124 and ran < expected_ran):
+                missing_ran = ran < expected_ran
                 code = code or 1
                 certain = False
             passed, failed, ignored = (sum(t[i] for t in totals) for i in range(3))
@@ -3050,18 +3262,23 @@ def run_cargo_tests(source, root, args, prepared):
             log(f"cargo: running targeted dev tests (cargo test, {env['RUST_TEST_THREADS']} workers, no build slot)")
             code, test_s, totals, ids, certain = 0, 0.0, [], [], True
             text = ''
-            unmatched_target = False
-            for idx, entry in enumerate(dev_rust):
+            groups = {}
+            for rec in resolved_dev_rust:
+                bucket = groups.setdefault(rec['crate'], [])
+                if rec['test_id'] not in bucket:
+                    bucket.append(rec['test_id'])
+            for idx, (scope_crate, exact_ids) in enumerate(groups.items()):
                 cur_log = test_log if idx == 0 else private_logs(root) / f'cargo-dev-{idx}.log'
-                scope = ['-p', entry['crate']] if entry['crate'] else ['--workspace']
-                cmd = ['nice', '-n', '19', 'cargo', 'test', *scope, '--locked', '--no-fail-fast',
-                       entry['filter'], '--', '--ignored']
+                scope = ['-p', scope_crate] if scope_crate else ['--workspace']
+                cmd = ['nice', '-n', '19', 'cargo', 'test', *scope, '--locked', '--lib', '--bins', '--tests',
+                       '--no-fail-fast', '--', '--ignored', '--exact', *exact_ids]
                 cur_code, cur_s = run_cargo(cmd, cur_log, env, root, source / 'rust', args.cargo_timeout)
                 cur_text = cur_log.read_text(errors='replace')
                 cur_totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(cur_text)]
                 certain = certain and cargo_summaries_complete(cur_text, cur_totals) and cur_code != 124
-                if not sum(t[0] + t[1] for t in cur_totals):
-                    unmatched_target = True
+                cur_ran = sum(t[0] + t[1] for t in cur_totals)
+                if not cur_ran or (cur_code != 124 and cur_ran < len(exact_ids)):
+                    missing_ran = True
                     cur_code = cur_code or 1
                 totals.extend(cur_totals)
                 ids = sorted(set(ids + CARGO_FAIL.findall(cur_text)))
@@ -3075,10 +3292,16 @@ def run_cargo_tests(source, root, args, prepared):
                       skipped_full_tests=skipped_full, skipped_live_planners=skipped_live)
         if code == 124:
             result.update(status='failed', error=f'timed out after {args.cargo_timeout} s')
-        elif passed == 0 or (not nextest and unmatched_target):
+        elif (passed + failed) == 0:
             result.update(status='failed', error='no dev tests matched or ran (check --dev target)')
-        elif failed or ids or code:
-            result.update(status='failed', error=f'{failed} failed' + ('' if failed or ids else f' (exit {code}, no failing ids parsed)'))
+        elif failed or ids:
+            suffix = '; not all resolved dev tests ran' if missing_ran else ''
+            result.update(status='failed', error=f'{failed} failed{suffix}')
+        elif missing_ran:
+            result.update(status='failed',
+                          error=f'expected {expected_ran} resolved dev test(s) to run, observed {passed + failed}')
+        elif code:
+            result.update(status='failed', error=f'0 failed (exit {code}, no failing ids parsed)')
         else:
             result['status'] = 'pass'
         return result
@@ -3324,7 +3547,7 @@ def script_tools(path):
     return binary
 
 
-def pytest_ids(source, root, args, env, python, lines, *, collect=None, suite='scripts'):
+def pytest_ids(source, root, args, env, python, lines, *, collect=None, suite='scripts', marker_args=()):
     """(full ids, cases, whether every id is certain) for pytest's `FAILED`/`ERROR` lines.
 
     A line is `<id>` or `<id> - <message>`, and an id can hold ` - ` itself, so the text
@@ -3344,7 +3567,7 @@ def pytest_ids(source, root, args, env, python, lines, *, collect=None, suite='s
         if collect is None:
             code, _ = run_logged(['nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q',
                         '-p', 'no:cacheprovider', '--rootdir', '.', '-p', 'no:randomly',
-                        '--basetemp', str(run_tmp / 'pytest-collect'), *modules],
+                        '--basetemp', str(run_tmp / 'pytest-collect'), *marker_args, *modules],
                        path, env, source, args.scripts_timeout)
         else:
             code, _ = collect(modules, path)
@@ -3368,6 +3591,137 @@ def pytest_ids(source, root, args, env, python, lines, *, collect=None, suite='s
     cases = {identifier: cases[identifier] for identifier in collected}
     certain = len(ids) == len(set(lines))
     return sorted({ids.get(line, line) for line in lines}), cases, certain
+
+
+def _parse_pytest_dev_collect(code, text):
+    """Classify one pytest `--collect-only -q` invocation for a --dev target."""
+    if code == 124:
+        return 'timeout', 0
+    lines = [line for line in text.splitlines() if line.strip()]
+    ended = PYTEST_COLLECTED.fullmatch(lines[-1]) if lines else None
+    if ended:
+        selected, total, deselected, errors = (int(value or 0) for value in ended.groups())
+        consistent = (total == selected + deselected if total else not deselected)
+        if code == 0 and errors == 0 and consistent and selected > 0:
+            return 'ok', selected
+        if errors == 0 and selected == 0 and code in (0, 4, 5):
+            return 'empty', 0
+        return 'error', 0
+    if code == 5:
+        return 'empty', 0
+    if code == 4 and ('ERROR: not found:' in text or any(PYTEST_COLLECTED.fullmatch(line) for line in lines)):
+        return 'empty', 0
+    return 'error', 0
+
+
+def _validate_dev_pytest_targets(dev_entries, run_collect, logs_dir, log_prefix, timeout):
+    """Collect-only validate each --dev Python/MCQ target individually before executing tests.
+
+    Marker-based targets (regular test_*.py files) always include `-m dev`; dedicated
+    test_*_dev.py files omit `-m dev`. Returns (groups, collect_s, failure_dict_or_None)
+    splitting marker_only=False from marker_only=True so mixed targets never misapply `-m dev`.
+    """
+    collect_s = 0.0
+    unmatched = []
+    errors = []
+    first_code = 0
+    for idx, entry in enumerate(dev_entries):
+        entry_marker_args = ['-m', 'dev'] if entry['marker_only'] else []
+        collect_log = logs_dir / f'{log_prefix}-{idx}.log'
+        code, seconds = run_collect(entry, entry_marker_args, collect_log, idx)
+        collect_s += seconds
+        status, _ = _parse_pytest_dev_collect(code, collect_log.read_text(errors='replace'))
+        if status == 'timeout':
+            return None, collect_s, dict(
+                status='failed', exit=124, test_s=round(collect_s), log=str(collect_log),
+                passed=0, failed=0, skipped=0, failing=[], ids_certain=True,
+                error=f'timed out after {timeout} s',
+            )
+        if status == 'empty':
+            unmatched.append((entry['target'], collect_log))
+            first_code = first_code or code or 5
+        elif status != 'ok':
+            errors.append((entry['target'], code, collect_log))
+            first_code = first_code or code or 1
+    if errors:
+        targets_str = ', '.join(target for target, _, _ in errors)
+        return None, collect_s, dict(
+            status='failed', exit=first_code, test_s=round(collect_s), log=str(errors[0][2]),
+            passed=0, failed=0, skipped=0, failing=[], ids_certain=True,
+            error=f'dev target collection failed for {targets_str} (exit {errors[0][1]}; private log {errors[0][2]})',
+        )
+    if unmatched:
+        return None, collect_s, dict(
+            status='failed', exit=first_code or 5, test_s=round(collect_s), log=str(unmatched[0][1]),
+            passed=0, failed=0, skipped=0, failing=[], ids_certain=True,
+            error=(
+                'no dev tests matched for --dev target(s): ' + ', '.join(target for target, _ in unmatched)
+                + ' (regular test_*.py targets require @pytest.mark.dev)'
+            ),
+        )
+    groups = []
+    for marker_only in (False, True):
+        entries = list(dict.fromkeys(entry['target'] for entry in dev_entries if entry['marker_only'] is marker_only))
+        if entries:
+            groups.append((['-m', 'dev'] if marker_only else [], entries))
+    return groups, collect_s, None
+
+
+def _merge_dev_pytest_results(runs, *, suite, note, extra_s=0.0, scrubbed_env=None):
+    """Merge 1 or 2 marker-group pytest_result dicts for a targeted --dev run."""
+    if len(runs) == 1:
+        part, raw_s = runs[0]
+        merged = dict(part)
+        merged['test_s'] = round(extra_s + raw_s)
+        merged['dev'] = True
+        merged['note'] = note
+        if scrubbed_env is not None:
+            merged['scrubbed_env'] = scrubbed_env
+        return merged
+    cases = {}
+    subtests = Counter()
+    failing = set()
+    logs = []
+    summaries = []
+    errors = []
+    total_s = extra_s
+    for part, raw_s in runs:
+        total_s += raw_s
+        cases.update(part.get('cases') or {})
+        for key, val in (part.get('subtests') or {}).items():
+            subtests[key] += val
+        failing.update(part.get('failing') or ())
+        if part.get('log'):
+            logs.append(part['log'])
+        if part.get('summary'):
+            summaries.append(part['summary'])
+        if part.get('error'):
+            errors.append(part['error'])
+    parts = [part for part, _ in runs]
+    all_passed = all(part.get('status') == 'pass' for part in parts)
+    merged = dict(
+        suite=suite,
+        status='pass' if all_passed else 'failed',
+        exit=next((part['exit'] for part in parts if part.get('exit')), 0),
+        test_s=round(total_s),
+        log=logs[0] if logs else None,
+        logs=logs,
+        python=parts[0].get('python'),
+        passed=sum(part.get('passed', 0) for part in parts),
+        failed=sum(part.get('failed', 0) for part in parts),
+        skipped=sum(part.get('skipped', 0) for part in parts),
+        failing=sorted(failing),
+        cases=cases,
+        ids_certain=all(part.get('ids_certain', False) for part in parts),
+        summary='; '.join(summaries) if summaries else None,
+        scrubbed_env=scrubbed_env if scrubbed_env is not None else parts[0].get('scrubbed_env', []),
+        dev=True,
+        note=note,
+        **({'subtests': dict(subtests)} if subtests else {}),
+    )
+    if not all_passed:
+        merged['error'] = '; '.join(errors) if errors else f"{merged['failed']} failed"
+    return merged
 
 
 def script_pytest_targets(source, target=DEFAULT_PYTEST_TARGET):
@@ -3414,34 +3768,58 @@ def scripts(source, root, args, env):
     dev_scripts = list(getattr(args, 'dev_script_targets', None) or ())
     if dev_scripts:
         log(f"scripts: targeted dev pytest ({python}, {pytest_jobs} workers)")
-        targets = [entry['target'] for entry in dev_scripts]
-        marker_args = ['-m', 'dev'] if any(entry['marker_only'] for entry in dev_scripts) else []
-        cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
-               '--rootdir', '.', '--basetemp', str(run_tmp / 'pytest'),
-               '-n', str(pytest_jobs), '-p', 'no:randomly', *marker_args, *targets]
-        code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
-        result = pytest_result(source, root, args, env, python, 'scripts', code, seconds,
-                               test_log, scrubbed_env)
-        result['dev'] = True
-        result['note'] = 'dev tier (targeted)'
-        return result
+        logs_dir = private_logs(root)
+
+        def collect_dev_script(entry, entry_marker_args, collect_log, idx):
+            collect_cmd = [
+                'nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q',
+                '-p', 'no:cacheprovider', '--rootdir', '.', '--basetemp',
+                str(run_tmp / f'pytest-dev-collect-{idx}'), '-p', 'no:randomly',
+                *entry_marker_args, entry['target'],
+            ]
+            return run_logged(collect_cmd, collect_log, env, source, args.scripts_timeout)
+
+        groups, collect_s, failure = _validate_dev_pytest_targets(
+            dev_scripts, collect_dev_script, logs_dir, 'pytest-dev-collect', args.scripts_timeout,
+        )
+        if failure is not None:
+            return {**failure, 'suite': 'scripts', 'python': str(python), 'scrubbed_env': scrubbed_env,
+                    'dev': True, 'note': 'dev tier (targeted)'}
+        runs = []
+        for idx, (group_marker_args, group_targets) in enumerate(groups):
+            cur_log = test_log if idx == 0 else logs_dir / f'pytest-dev-{idx}.log'
+            basetemp = run_tmp / ('pytest' if idx == 0 else f'pytest-dev-{idx}')
+            cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
+                   '--rootdir', '.', '--basetemp', str(basetemp),
+                   '-n', str(pytest_jobs), '-p', 'no:randomly', *group_marker_args, *group_targets]
+            code, seconds = run_logged(cmd, cur_log, env, source, args.scripts_timeout)
+            parsed = pytest_result(
+                source, root, args, env, python, 'scripts', code, seconds,
+                cur_log, scrubbed_env,
+                collect_suite=None if idx == 0 else f'scripts-dev-{idx}',
+                marker_args=group_marker_args,
+            )
+            runs.append((parsed, seconds))
+        return _merge_dev_pytest_results(
+            runs, suite='scripts', note='dev tier (targeted)', extra_s=collect_s, scrubbed_env=scrubbed_env,
+        )
     log(f"scripts: pytest ({python}, {pytest_jobs} workers)")
     target = getattr(args, 'pytest_target', DEFAULT_PYTEST_TARGET)
     targets = script_pytest_targets(source, target)
+    std_marker_args = ('-m', 'not dev', f'--ignore-glob={DEV_PY_IGNORE_GLOB}')
     cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
            '--rootdir', '.', '--basetemp', str(run_tmp / 'pytest'),
-           '-n', str(pytest_jobs), '-p', 'no:randomly',
-           '-m', 'not dev', f'--ignore-glob={DEV_PY_IGNORE_GLOB}', *targets]
+           '-n', str(pytest_jobs), '-p', 'no:randomly', *std_marker_args, *targets]
     code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
     result = pytest_result(source, root, args, env, python, 'scripts', code, seconds,
-                           test_log, scrubbed_env)
+                           test_log, scrubbed_env, marker_args=std_marker_args)
     if target == DEFAULT_PYTEST_TARGET and not getattr(args, 'mcq', False):
         result['note'] = 'quantization tests not run (use --mcq)'
     return result
 
 
 def pytest_result(source, root, args, env, python, suite, code, seconds, test_log, scrubbed_env, *,
-                  collect=None, collect_suite=None, timeout=None):
+                  collect=None, collect_suite=None, timeout=None, marker_args=()):
     text = test_log.read_text(errors='replace')
     # Only the last line shaped like a summary counts. A known one printed earlier (by a
     # test) never stands in for a last one that the gate does not know.
@@ -3452,7 +3830,7 @@ def pytest_result(source, root, args, env, python, suite, code, seconds, test_lo
     # subtest as `failed`, with the test that holds it, and a skipped one as `skipped`.
     subtests = {name.split()[1]: counts[name] for name in PYTEST_SUBTESTS if name in counts}
     ids, cases, certain = pytest_ids(source, root, args, env, python, PYTEST_FAIL.findall(text),
-                                    collect=collect, suite=collect_suite or suite)
+                                    collect=collect, suite=collect_suite or suite, marker_args=marker_args)
     limit = args.scripts_timeout if timeout is None else timeout
     result = dict(suite=suite, exit=code, test_s=round(seconds), log=str(test_log), python=str(python),
                   passed=counts.get('passed', 0), failed=counts.get('failed', 0) + counts.get('error', 0) + counts.get('errors', 0),
@@ -3580,7 +3958,7 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
         marker_args = ['-m', 'not dev']
     elif dev_mcq:
         tests = [entry['target'] for entry in dev_mcq]
-        marker_args = ['-m', 'dev'] if any(entry['marker_only'] for entry in dev_mcq) else []
+        marker_args = []
     else:
         tests = _mcq_test_files(source)
         marker_args = ['-m', 'not dev']
@@ -3617,9 +3995,10 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
         OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
     )
 
-    def run_container(targets, path, *, collecting=False):
+    def run_container(targets, path, *, collecting=False, active_marker_args=None):
         name = 'cuteafd-cpu-mcq-' + uuid.uuid4().hex
         basetemp = '/tmp/pytest-collect' if collecting else '/tmp/pytest'
+        flags = marker_args if active_marker_args is None else active_marker_args
         cmd = [*docker, 'run', '--rm', '--init', '--name', name, '--pull', 'never',
                '--runtime', 'runc', '--network', 'none', '--read-only',
                '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
@@ -3631,7 +4010,7 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
                '--entrypoint', 'python3', image, '-m', 'pytest', '-q',
                '-p', 'no:cacheprovider', '-p', 'no:randomly', '-o', 'addopts=', '--basetemp',
                basetemp,
-               *(['--collect-only'] if collecting else ['-rs', *marker_args]), *targets]
+               *(['--collect-only', *flags] if collecting else ['-rs', *flags]), *targets]
         try:
             return run_logged(cmd, path, host_env, source, mcq_timeout, stdin=subprocess.DEVNULL)
         finally:
@@ -3642,16 +4021,48 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
             if cleanup.returncode and 'No such container' not in cleanup.stderr:
                 raise RuntimeError('MCQ container cleanup failed')
 
-    test_log = private_logs(root) / 'mcq-pytest.log'
+    logs_dir = private_logs(root)
+    test_log = logs_dir / 'mcq-pytest.log'
     try:
-        log(f'MCQ: {len(tests)} modules in {image} (serial CPU pytest)')
-        code, seconds = run_container(tests, test_log)
-        parsed = pytest_result(
-            source, root, args, env, 'python3 (dev image)', 'mcq', code, seconds,
-            test_log, [],
-            collect=lambda t, p: run_container(t, p, collecting=True),
-            timeout=mcq_timeout,
-        )
+        if dev_mcq:
+            log(f'MCQ: targeted dev pytest ({len(tests)} target(s)) in {image} (serial CPU pytest)')
+            groups, collect_s, failure = _validate_dev_pytest_targets(
+                dev_mcq,
+                lambda entry, entry_marker_args, collect_log, _idx: run_container(
+                    [entry['target']], collect_log, collecting=True, active_marker_args=entry_marker_args,
+                ),
+                logs_dir,
+                'mcq-dev-collect',
+                mcq_timeout,
+            )
+            if failure is not None:
+                return {**result, **failure}
+            runs = []
+            for idx, (group_marker_args, group_targets) in enumerate(groups):
+                cur_log = test_log if idx == 0 else logs_dir / f'mcq-dev-{idx}.log'
+                code, seconds = run_container(
+                    group_targets, cur_log, collecting=False, active_marker_args=group_marker_args,
+                )
+                parsed_group = pytest_result(
+                    source, root, args, env, 'python3 (dev image)', 'mcq', code, seconds,
+                    cur_log, [],
+                    collect=lambda t, p, m=group_marker_args: run_container(
+                        t, p, collecting=True, active_marker_args=m,
+                    ),
+                    collect_suite=None if idx == 0 else f'mcq-dev-{idx}',
+                    timeout=mcq_timeout,
+                )
+                runs.append((parsed_group, seconds))
+            parsed = _merge_dev_pytest_results(runs, suite='mcq', note=MCQ_DEV_SCOPE, extra_s=collect_s)
+        else:
+            log(f'MCQ: {len(tests)} modules in {image} (serial CPU pytest)')
+            code, seconds = run_container(tests, test_log)
+            parsed = pytest_result(
+                source, root, args, env, 'python3 (dev image)', 'mcq', code, seconds,
+                test_log, [],
+                collect=lambda t, p: run_container(t, p, collecting=True),
+                timeout=mcq_timeout,
+            )
     except (OSError, subprocess.SubprocessError, RuntimeError) as error:
         return {**result, 'error': f'MCQ container execution failed ({error_kind(error)})',
                 'log': str(test_log)}

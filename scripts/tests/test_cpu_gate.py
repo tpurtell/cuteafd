@@ -61,10 +61,12 @@ ARGS = SimpleNamespace(cargo_build_timeout=60, cargo_timeout=60, scripts_timeout
 def _fake(monkeypatch, outputs):
     """outputs: list of (exit, text) in call order for run_logged."""
     calls = []
-    def run_logged(cmd, log_path, env, cwd, timeout):
+    def run_logged(cmd, log_path, env, cwd, timeout, stderr_path=None, *, stdin=None):
         code, text = outputs[len(calls)]
         calls.append(cmd)
         Path(log_path).write_text(text)
+        if stderr_path is not None:
+            Path(stderr_path).write_text('')
         return code, 1.0
     monkeypatch.setattr(gate, 'compiler_cache_env', lambda source, root, env, **k: dict(env))
     monkeypatch.setattr(gate, 'nextest_for', lambda env: None)
@@ -4103,6 +4105,8 @@ def test_mcq_failure_ids_recollect_in_same_image_for_base_compare(tmp_path, monk
     result = gate.mcq(source, root, ARGS, {})
     assert result['failing'] == [test_id] and result['ids_certain'] and result['status'] == 'failed'
     assert len(seen) == 2 and '--collect-only' in seen[1]
+    collect_pytest = seen[1][seen[1].index('pytest') + 1:]
+    assert collect_pytest[collect_pytest.index('-m') + 1] == 'not dev'
     record = dict(task='mcq', head='a' * 40, dirty=False, source=str(source), suites=[result],
                   base=dict(head='b' * 40, source=str(source), suites=[result]))
     gate.compare_suites(record, SimpleNamespace(mcq=True))
@@ -4770,11 +4774,49 @@ def test_dev_tier_refuses_combining_with_full_slow_or_other_suites(tmp_path, mon
     assert gate.DEV_TIER_GUIDANCE in err
 
 
+def _nextest_dev_inventory_json(suites):
+    """Build realistic `cargo-nextest list --list-type full --message-format json` payload."""
+    rust_suites = {}
+    for pkg, testcases in suites.items():
+        rust_suites[pkg] = {
+            'package-name': pkg,
+            'binary-id': pkg,
+            'kind': 'lib',
+            'status': 'listed',
+            'testcases': {
+                name: {
+                    'kind': 'test',
+                    'ignored': ignored,
+                    'filter-match': {'status': 'matches' if ignored else 'mismatch'},
+                }
+                for name, ignored in testcases
+            },
+        }
+    return json.dumps({'rust-suites': rust_suites})
+
+
 @pytest.mark.parametrize('nextest', [False, True])
 def test_dev_tier_runs_targeted_rust_only_and_isolates_from_default_full_slow(tmp_path, monkeypatch, nextest):
     (tmp_path / 'logs').mkdir()
+    dev_id_1 = 'plan::families::qwen4_moe::mc_dev_tests::mc_routed_int8_prefill_all_quants_dev'
+    dev_id_2 = 'plan::families::qwen4_moe::mc_dev_tests::mc_views_plan_with_every_tensor_classified_all_quants_dev'
+    non_dev_like = 'plan::families::qwen4_moe::mc_tests::mc_dev_tests_like_non_dev'
+    non_dev_installed = 'plan::families::qwen4_moe::mc_tests::installed_mc_snapshots_check'
+    non_ignored_dev = 'plan::families::qwen4_moe::mc_dev_tests::not_ignored_case'
+    if nextest:
+        inv_text = _nextest_dev_inventory_json({
+            'cuteafd-loader-qwen4': [
+                (dev_id_1, True),
+                (dev_id_2, True),
+                (non_dev_like, True),
+                (non_dev_installed, True),
+                (non_ignored_dev, False),
+            ],
+        })
+    else:
+        inv_text = ''.join(f'{name}: test\n' for name in (dev_id_1, dev_id_2, non_dev_like, non_dev_installed))
     ok = 'test result: ok. 2 passed; 0 failed; 0 ignored\n'
-    calls = _fake(monkeypatch, [(0, BUILD_OK), (0, ok)])
+    calls = _fake(monkeypatch, [(0, BUILD_OK), (0, inv_text), (0, ok)])
     if nextest:
         monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
         monkeypatch.setattr(gate, 'parse_nextest', lambda report: ([(2, 0, 0)], []))
@@ -4795,26 +4837,203 @@ def test_dev_tier_runs_targeted_rust_only_and_isolates_from_default_full_slow(tm
     build_cmd = calls[0]
     assert '-p' in build_cmd and build_cmd[build_cmd.index('-p') + 1] == 'cuteafd-loader-qwen4'
     assert '--workspace' not in build_cmd
-    # Test execution runs ONLY the targeted ignored dev tests (no --doc, no --slow).
-    assert len(calls) == 2
-    test_cmd = calls[1]
+    # Phase A collects dev inventory; Phase B executes ONLY exact resolved dev-tier test IDs.
+    assert len(calls) == 3
+    inv_cmd, test_cmd = calls[1], calls[2]
     if nextest:
+        assert '--list-type' in inv_cmd and inv_cmd[inv_cmd.index('--list-type') + 1] == 'full'
+        assert '--run-ignored' in inv_cmd and inv_cmd[inv_cmd.index('--run-ignored') + 1] == 'ignored-only'
         assert '--run-ignored' in test_cmd and test_cmd[test_cmd.index('--run-ignored') + 1] == 'ignored-only'
-        assert test_cmd[test_cmd.index('-E') + 1] == '(package(=cuteafd-loader-qwen4) & test(mc_dev_tests))'
+        expr = test_cmd[test_cmd.index('-E') + 1]
+        assert expr == (
+            f'(package(=cuteafd-loader-qwen4) & binary_id(=cuteafd-loader-qwen4) & test(={dev_id_1}))'
+            f' | (package(=cuteafd-loader-qwen4) & binary_id(=cuteafd-loader-qwen4) & test(={dev_id_2}))'
+        )
+        assert non_dev_like not in expr and non_dev_installed not in expr and non_ignored_dev not in expr
     else:
+        assert '--list' in inv_cmd and '--ignored' in inv_cmd
         assert '-p' in test_cmd and test_cmd[test_cmd.index('-p') + 1] == 'cuteafd-loader-qwen4'
-        assert 'mc_dev_tests' in test_cmd and '--ignored' in test_cmd
+        assert '--ignored' in test_cmd and '--exact' in test_cmd
+        exact_args = test_cmd[test_cmd.index('--exact') + 1:]
+        assert exact_args == [dev_id_1, dev_id_2]
+        assert non_dev_like not in test_cmd and non_dev_installed not in test_cmd
     rendered = gate.render({'task': 'dev', 'verdict': 'pass', 'head': 'a' * 40, 'dirty': False, 'suites': [result]})
     assert 'dev tier (targeted)' in rendered and 'merge gate' not in rendered
 
-    # Unmatched dev target (0 tests ran) fails closed.
-    zero_ok = 'test result: ok. 0 passed; 0 failed; 0 ignored\n'
-    _fake(monkeypatch, [(0, BUILD_OK), (0, zero_ok)])
+    # Unmatched dev target (empty dev inventory) fails closed in Phase A without executing tests.
+    empty_inv = _nextest_dev_inventory_json({'cuteafd-loader-qwen4': []}) if nextest else ''
+    empty_calls = _fake(monkeypatch, [(0, BUILD_OK), (0, empty_inv)])
     if nextest:
         monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
-        monkeypatch.setattr(gate, 'parse_nextest', lambda report: ([], []))
+        monkeypatch.setattr(gate, 'parse_nextest', lambda report: pytest.fail('must not run tests on empty inventory'))
     empty_res = gate.cargo(ROOT, tmp_path, args, {})
     assert empty_res['status'] == 'failed' and 'no dev tests matched' in empty_res['error']
+    assert 'cuteafd-loader-qwen4::mc_dev_tests' in empty_res['error']
+    assert len(empty_calls) == 2
+
+
+@pytest.mark.parametrize('nextest', [False, True])
+def test_dev_tier_rust_enforces_dev_membership_and_colon_boundaries(tmp_path, monkeypatch, nextest):
+    """Non-dev #[ignore] tests (slow soaks, hardware tests, non-*_dev_tests modules) and partial
+    non-::-boundary substrings are never selected by --dev on either Rust backend."""
+    (tmp_path / 'logs').mkdir()
+    dev_id = 'plan::families::qwen4_moe::mc_dev_tests::mc_routed_int8_prefill_all_quants_dev'
+    slow_crate, slow_id = gate.SLOW_TESTS[0]
+    hw_id = 'verbs::local_client::tests::rdma_loopback_mc_dev_tests'
+    non_dev_like = 'plan::families::qwen4_moe::mc_tests::mc_dev_tests_like_helper'
+    non_dev_suffix = 'plan::families::qwen4_moe::mc_dev_tests_extra::case_x'
+
+    # Direct predicate checks: only *_dev_tests:: modules (and never SLOW_TESTS) qualify.
+    assert gate._is_dev_rust_test('cuteafd-loader-qwen4', dev_id) is True
+    assert gate._is_dev_rust_test('cuteafd-loader-qwen4', 'plan::mc_dev_tests::sub::case_a') is True
+    assert gate._is_dev_rust_test(slow_crate, slow_id) is False
+    assert gate._is_dev_rust_test('cuteafd-transport', hw_id) is False
+    assert gate._is_dev_rust_test('cuteafd-loader-qwen4', non_dev_like) is False
+    assert gate._is_dev_rust_test('cuteafd-loader-qwen4', non_dev_suffix) is False
+    assert gate._is_dev_rust_test('cuteafd-loader-qwen4', 'plan::dev_tests::blanket_case') is False
+
+    # Rejected selectors: non-dev ignored targets, slow soaks, hardware tests, partial substrings, broad ancestors.
+    rejected_selectors = [
+        f'{slow_crate}::{slow_id}',
+        f'cuteafd-transport::{hw_id}',
+        f'cuteafd-loader-qwen4::{non_dev_like}',
+        'cuteafd-loader-qwen4::mc_tests',
+        'cuteafd-loader-qwen4::mc_dev_tests_extra',
+        'cuteafd-loader-qwen4::mc_dev',
+        'cuteafd-loader-qwen4::mc_dev_tests::mc_routed_int8_prefill',
+        'cuteafd-loader-qwen4::mc_routed_int8_prefill',
+        'cuteafd-loader-qwen4::plan',
+        'plan::families',
+    ]
+    nextest_payload = _nextest_dev_inventory_json({
+        'cuteafd-loader-qwen4': [
+            (dev_id, True),
+            (non_dev_like, True),
+            (non_dev_suffix, True),
+            ('plan::families::qwen4_moe::mc_dev_tests::unignored_test', False),
+        ],
+        slow_crate: [(slow_id, True)],
+        'cuteafd-transport': [(hw_id, True)],
+    })
+    cargo_payload = ''.join(f'{name}: test\n' for name in (dev_id, non_dev_like, non_dev_suffix, slow_id, hw_id))
+    for selector in rejected_selectors:
+        inv_text = nextest_payload if nextest else cargo_payload
+        calls = _fake(monkeypatch, [(0, BUILD_OK), (0, inv_text)])
+        if nextest:
+            monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
+            monkeypatch.setattr(gate, 'parse_nextest', lambda report: pytest.fail(f'ran rejected selector {selector}'))
+        args = SimpleNamespace(
+            **vars(ARGS),
+            cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+            dev=[selector],
+        )
+        gate.configure_suites(args, source=ROOT)
+        res = gate.cargo(ROOT, tmp_path, args, {})
+        assert res['status'] == 'failed', f'expected {selector} to fail closed'
+        assert 'no dev tests matched' in res['error'] and selector in res['error']
+        assert len(calls) == 2, f'rejected selector {selector} must never execute tests'
+
+    # Valid ::-boundary selectors (module, full module, module::test, crate::module::test) all resolve to dev_id only.
+    for valid_selector in (
+        'cuteafd-loader-qwen4::mc_dev_tests',
+        f'cuteafd-loader-qwen4::{dev_id}',
+        'cuteafd-loader-qwen4::plan::families::qwen4_moe::mc_dev_tests',
+        'mc_dev_tests::mc_routed_int8_prefill_all_quants_dev',
+    ):
+        inv_text = nextest_payload if nextest else cargo_payload
+        calls = _fake(monkeypatch, [(0, BUILD_OK), (0, inv_text), (0, 'test result: ok. 1 passed; 0 failed; 0 ignored\n')])
+        if nextest:
+            monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
+            monkeypatch.setattr(gate, 'parse_nextest', lambda report: ([(1, 0, 0)], []))
+        args = SimpleNamespace(
+            **vars(ARGS),
+            cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+            dev=[valid_selector],
+        )
+        gate.configure_suites(args, source=ROOT)
+        res = gate.cargo(ROOT, tmp_path, args, {})
+        assert res['status'] == 'pass' and res['passed'] == 1
+        assert len(calls) == 3
+        test_cmd = calls[2]
+        if nextest:
+            assert test_cmd[test_cmd.index('-E') + 1] == (
+                f'(package(=cuteafd-loader-qwen4) & binary_id(=cuteafd-loader-qwen4) & test(={dev_id}))'
+            )
+        else:
+            assert test_cmd[test_cmd.index('--exact') + 1:] == [dev_id]
+
+
+@pytest.mark.parametrize('nextest', [False, True])
+def test_dev_tier_rust_validates_every_selector_before_union_identically(tmp_path, monkeypatch, nextest):
+    """A valid Rust --dev selector paired with a typo or non-dev target fails closed identically
+    in both nextest and Cargo fallback before executing any tests."""
+    (tmp_path / 'logs').mkdir()
+    dev_id_1 = 'plan::families::qwen4_moe::mc_dev_tests::mc_routed_int8_prefill_all_quants_dev'
+    dev_id_2 = 'plan::families::qwen4_moe::spark_dev_tests::mc_spark_layouts_admit_and_price_all_snapshots_dev'
+    non_dev_id = 'plan::families::qwen4_moe::mc_tests::installed_mc_snapshots_check'
+    inv_text = (
+        _nextest_dev_inventory_json({
+            'cuteafd-loader-qwen4': [(dev_id_1, True), (dev_id_2, True), (non_dev_id, True)],
+        })
+        if nextest else
+        ''.join(f'{name}: test\n' for name in (dev_id_1, dev_id_2, non_dev_id))
+    )
+
+    # 1. (valid_target, typo_target) fails closed identically on both nextest and Cargo fallback.
+    typo_target = 'cuteafd-loader-qwen4::mc_dev_tests::typo_does_not_exist'
+    calls = _fake(monkeypatch, [(0, BUILD_OK), (0, inv_text)])
+    if nextest:
+        monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
+        monkeypatch.setattr(gate, 'parse_nextest', lambda report: pytest.fail('nextest ran despite typo selector'))
+    typo_args = SimpleNamespace(
+        **vars(ARGS),
+        cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+        dev=[f'cuteafd-loader-qwen4::mc_dev_tests::mc_routed_int8_prefill_all_quants_dev', typo_target],
+    )
+    gate.configure_suites(typo_args, source=ROOT)
+    typo_res = gate.cargo(ROOT, tmp_path, typo_args, {})
+    assert typo_res['status'] == 'failed' and typo_res['dev'] is True
+    assert 'no dev tests matched' in typo_res['error'] and typo_target in typo_res['error']
+    assert len(calls) == 2
+
+    # 2. (valid_target, non_dev_ignored_target) fails closed identically too.
+    non_dev_target = f'cuteafd-loader-qwen4::{non_dev_id}'
+    calls2 = _fake(monkeypatch, [(0, BUILD_OK), (0, inv_text)])
+    if nextest:
+        monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
+    non_dev_args = SimpleNamespace(
+        **vars(ARGS),
+        cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+        dev=['cuteafd-loader-qwen4::mc_dev_tests', non_dev_target],
+    )
+    gate.configure_suites(non_dev_args, source=ROOT)
+    non_dev_res = gate.cargo(ROOT, tmp_path, non_dev_args, {})
+    assert non_dev_res['status'] == 'failed'
+    assert 'no dev tests matched' in non_dev_res['error'] and non_dev_target in non_dev_res['error']
+    assert len(calls2) == 2
+
+    # 3. Two valid selectors pass and run the deduplicated union of exact IDs.
+    calls3 = _fake(monkeypatch, [(0, BUILD_OK), (0, inv_text), (0, 'test result: ok. 2 passed; 0 failed; 0 ignored\n')])
+    if nextest:
+        monkeypatch.setattr(gate, 'nextest_for', lambda env: '/tools/cargo-nextest')
+        monkeypatch.setattr(gate, 'parse_nextest', lambda report: ([(2, 0, 0)], []))
+    both_args = SimpleNamespace(
+        **vars(ARGS),
+        cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+        dev=[
+            'cuteafd-loader-qwen4::mc_dev_tests::mc_routed_int8_prefill_all_quants_dev',
+            'cuteafd-loader-qwen4::spark_dev_tests',
+        ],
+    )
+    gate.configure_suites(both_args, source=ROOT)
+    both_res = gate.cargo(ROOT, tmp_path, both_args, {})
+    assert both_res['status'] == 'pass' and both_res['passed'] == 2
+    assert len(calls3) == 3
+    if nextest:
+        expr = calls3[2][calls3[2].index('-E') + 1]
+        assert dev_id_1 in expr and dev_id_2 in expr and non_dev_id not in expr
+    else:
+        assert calls3[2][calls3[2].index('--exact') + 1:] == [dev_id_1, dev_id_2]
 
 
 def test_dev_tier_python_and_mcq_targeting_and_standard_exclusion(tmp_path, monkeypatch):
@@ -4835,7 +5054,9 @@ def test_dev_tier_python_and_mcq_targeting_and_standard_exclusion(tmp_path, monk
     (root / 'tmp').mkdir(parents=True)
     calls = _fake(monkeypatch, [
         (0, '5 passed in 1.00s\n'),
+        (0, 'scripts/tests/test_feature_dev.py::test_dev_case\n\n1 test collected in 0.01s\n'),
         (0, '1 passed in 1.00s\n'),
+        (0, 'scripts/tests/test_regular.py::test_ok\n\n1 test collected in 0.01s\n'),
         (0, '1 passed in 1.00s\n'),
     ])
     env = {'TMPDIR': str(root / 'tmp')}
@@ -4847,7 +5068,7 @@ def test_dev_tier_python_and_mcq_targeting_and_standard_exclusion(tmp_path, monk
     assert pytest_args0[pytest_args0.index('-m') + 1] == 'not dev'
     assert f'--ignore-glob={gate.DEV_PY_IGNORE_GLOB}' in pytest_args0
 
-    # 2. Targeted --dev on test_*_dev.py runs ONLY that file without not-dev exclusion or gate locks.
+    # 2. Targeted --dev on test_*_dev.py pre-validates and runs ONLY that file without not-dev exclusion or gate locks.
     dev_file_args = SimpleNamespace(
         **vars(ARGS), cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
         dev=['scripts/tests/test_feature_dev.py'],
@@ -4857,23 +5078,29 @@ def test_dev_tier_python_and_mcq_targeting_and_standard_exclusion(tmp_path, monk
     assert gate.required_peerswarm_locks(dev_file_args) == []
     res_dev = gate.scripts(source, root, dev_file_args, dict(env))
     assert res_dev['status'] == 'pass' and res_dev['dev'] is True
-    pytest_args1 = calls[1][calls[1].index('pytest') + 1:]
+    collect_args1 = calls[1][calls[1].index('pytest') + 1:]
+    assert '--collect-only' in collect_args1 and '-m' not in collect_args1
+    assert collect_args1[-1] == 'scripts/tests/test_feature_dev.py'
+    pytest_args1 = calls[2][calls[2].index('pytest') + 1:]
     assert '-m' not in pytest_args1
     assert f'--ignore-glob={gate.DEV_PY_IGNORE_GLOB}' not in pytest_args1
     assert pytest_args1[-1] == 'scripts/tests/test_feature_dev.py'
 
-    # 3. Targeted --dev on a regular file filters with -m dev.
+    # 3. Targeted --dev on a regular file pre-validates and runs with -m dev.
     dev_mark_args = SimpleNamespace(
         **vars(ARGS), cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
         dev=['scripts/tests/test_regular.py::test_ok'],
     )
     gate.configure_suites(dev_mark_args, source=source)
     assert gate.scripts(source, root, dev_mark_args, dict(env))['status'] == 'pass'
-    pytest_args2 = calls[2][calls[2].index('pytest') + 1:]
+    collect_args2 = calls[3][calls[3].index('pytest') + 1:]
+    assert '--collect-only' in collect_args2 and collect_args2[collect_args2.index('-m') + 1] == 'dev'
+    assert collect_args2[-1] == 'scripts/tests/test_regular.py::test_ok'
+    pytest_args2 = calls[4][calls[4].index('pytest') + 1:]
     assert pytest_args2[pytest_args2.index('-m') + 1] == 'dev'
     assert pytest_args2[-1] == 'scripts/tests/test_regular.py::test_ok'
 
-    # 4. Standard MCQ passes -m "not dev" and excludes *_dev.py; targeted --dev MCQ runs ONLY the targeted dev file.
+    # 4. Standard MCQ passes -m "not dev" and excludes *_dev.py; targeted --dev MCQ pre-validates and runs ONLY the dev file.
     image, toolchain = 'sha256:' + 'a' * 64, 'b' * 16
     monkeypatch.setattr(gate, 'mcq_image', lambda *a: (image, toolchain))
     monkeypatch.setattr(gate, 'pytest_ids', lambda *a, **kw: ([], {}, True))
@@ -4881,7 +5108,10 @@ def test_dev_tier_python_and_mcq_targeting_and_standard_exclusion(tmp_path, monk
 
     def fake_mcq_run(cmd, log, env, cwd, timeout, **kw):
         mcq_cmds.append(cmd)
-        log.write_text('2 passed in 1.00s\n')
+        if '--collect-only' in cmd:
+            log.write_text('quantization/tests/test_mcq_heavy_dev.py::test_heavy\n\n1 test collected in 0.01s\n')
+        else:
+            log.write_text('2 passed in 1.00s\n')
         return 0, 1.0
 
     real_run = subprocess.run
@@ -4905,9 +5135,197 @@ def test_dev_tier_python_and_mcq_targeting_and_standard_exclusion(tmp_path, monk
     assert gate.required_peerswarm_locks(dev_mcq_args) == []
     dev_mcq = gate.mcq(source, root, dev_mcq_args, {})
     assert dev_mcq['status'] == 'pass' and dev_mcq['dev'] is True
-    mcq_pytest1 = mcq_cmds[1][mcq_cmds[1].index('pytest') + 1:]
+    mcq_collect = mcq_cmds[1][mcq_cmds[1].index('pytest') + 1:]
+    assert '--collect-only' in mcq_collect and '-m' not in mcq_collect
+    assert mcq_collect[-1] == 'quantization/tests/test_mcq_heavy_dev.py'
+    mcq_pytest1 = mcq_cmds[2][mcq_cmds[2].index('pytest') + 1:]
     assert '-m' not in mcq_pytest1
     assert mcq_pytest1[-1] == 'quantization/tests/test_mcq_heavy_dev.py'
+
+
+def test_dev_tier_python_and_mcq_per_target_validation_and_mcq_collect_marker(tmp_path, monkeypatch):
+    """Per-target validation fails closed when a valid --dev target is paired with an empty/non-dev target
+    for both standard Python and MCQ, and MCQ collect-only passes the active -m marker filter."""
+    source = tmp_path / 'source'
+    (source / 'scripts/tests').mkdir(parents=True)
+    (source / 'quantization/tests').mkdir(parents=True)
+    (source / 'scripts/tests/conftest.py').write_text((ROOT / 'python/tests/conftest.py').read_text(encoding='utf-8'))
+    (source / 'scripts/tests/test_marked_cases.py').write_text(
+        'import pytest\n'
+        'def test_unmarked(): assert True\n'
+        '@pytest.mark.dev\n'
+        'def test_marked_dev(): assert True\n'
+    )
+    (source / 'scripts/tests/test_regular_only.py').write_text('def test_only_std(): assert True\n')
+    (source / 'scripts/tests/test_dedicated_dev.py').write_text('def test_dedicated(): assert True\n')
+    (source / 'scripts/tests/test_empty_dev.py').write_text('# intentionally empty dev file\n')
+    (source / 'quantization/tests/test_mcq_marked_cases.py').write_text(
+        'import pytest\n'
+        '@pytest.mark.dev\n'
+        'def test_mcq_marked_dev(): assert True\n'
+    )
+    (source / 'quantization/tests/test_mcq_regular_only.py').write_text('def test_mcq_std_only(): assert True\n')
+    (source / 'quantization/tests/test_mcq_dedicated_dev.py').write_text('def test_mcq_dedicated(): assert True\n')
+    subprocess.run(['git', 'init', '-q', str(source)], check=True)
+    subprocess.run(['git', '-C', str(source), 'add', '.'], check=True)
+
+    def fresh_gate(label):
+        r = tmp_path / f'gate-{label}'
+        (r / 'logs').mkdir(parents=True)
+        (r / 'tmp').mkdir(parents=True)
+        return r, {**gate.child_env(), 'TMPDIR': str(r / 'tmp')}
+
+    # --- Standard Python (real pytest end-to-end via gate.scripts) ---
+    monkeypatch.setattr(gate, 'python_for', lambda s: Path(sys.executable))
+
+    # 1. Valid marker target + non-dev target fails closed naming the offending target.
+    root, env = fresh_gate('py-pair')
+    pair_args = SimpleNamespace(
+        **vars(ARGS), cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+        dev=['scripts/tests/test_marked_cases.py', 'scripts/tests/test_regular_only.py'],
+    )
+    gate.configure_suites(pair_args, source=source)
+    assert all(entry['marker_only'] for entry in pair_args.dev_script_targets)
+    pair_res = gate.scripts(source, root, pair_args, dict(env))
+    assert pair_res['status'] == 'failed' and pair_res['dev'] is True
+    assert 'no dev tests matched' in pair_res['error']
+    assert 'scripts/tests/test_regular_only.py' in pair_res['error']
+
+    # 2. Valid *_dev.py target + non-dev regular target fails closed naming the non-dev target.
+    root, env = fresh_gate('py-mixed-fail')
+    mixed_fail_args = SimpleNamespace(
+        **vars(ARGS), cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+        dev=['scripts/tests/test_dedicated_dev.py', 'scripts/tests/test_regular_only.py'],
+    )
+    gate.configure_suites(mixed_fail_args, source=source)
+    mixed_fail_res = gate.scripts(source, root, mixed_fail_args, dict(env))
+    assert mixed_fail_res['status'] == 'failed'
+    assert 'scripts/tests/test_regular_only.py' in mixed_fail_res['error']
+
+    # 2b. Valid *_dev.py target + empty *_dev.py target fails closed naming the empty file.
+    root, env = fresh_gate('py-empty-dev')
+    empty_dev_args = SimpleNamespace(
+        **vars(ARGS), cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+        dev=['scripts/tests/test_dedicated_dev.py', 'scripts/tests/test_empty_dev.py'],
+    )
+    gate.configure_suites(empty_dev_args, source=source)
+    empty_dev_res = gate.scripts(source, root, empty_dev_args, dict(env))
+    assert empty_dev_res['status'] == 'failed'
+    assert 'scripts/tests/test_empty_dev.py' in empty_dev_res['error']
+
+    # 3. Valid marked node + unmarked node in the same file fails closed naming the unmarked node.
+    root, env = fresh_gate('py-node-fail')
+    node_fail_args = SimpleNamespace(
+        **vars(ARGS), cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+        dev=['scripts/tests/test_marked_cases.py::test_marked_dev', 'scripts/tests/test_marked_cases.py::test_unmarked'],
+    )
+    gate.configure_suites(node_fail_args, source=source)
+    node_fail_res = gate.scripts(source, root, node_fail_args, dict(env))
+    assert node_fail_res['status'] == 'failed'
+    assert 'scripts/tests/test_marked_cases.py::test_unmarked' in node_fail_res['error']
+
+    # 4. Valid *_dev.py + valid @pytest.mark.dev regular file run in separate marker groups and both pass.
+    root, env = fresh_gate('py-mixed-ok')
+    mixed_ok_args = SimpleNamespace(
+        **vars(ARGS), cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+        dev=['scripts/tests/test_dedicated_dev.py', 'scripts/tests/test_marked_cases.py'],
+    )
+    gate.configure_suites(mixed_ok_args, source=source)
+    assert [e['marker_only'] for e in mixed_ok_args.dev_script_targets] == [False, True]
+    mixed_ok_res = gate.scripts(source, root, mixed_ok_args, dict(env))
+    assert mixed_ok_res['status'] == 'pass' and mixed_ok_res['dev'] is True and mixed_ok_res['passed'] == 2
+
+    # --- MCQ (--collect-only -m dev pre-validation, pair fail-closed, and failure recollection) ---
+    root, _ = fresh_gate('mcq')
+    image, toolchain = 'sha256:' + 'e' * 64, 'f' * 16
+    monkeypatch.setattr(gate, 'mcq_image', lambda *a: (image, toolchain))
+    real_run = subprocess.run
+    monkeypatch.setattr(gate.subprocess, 'run', lambda cmd, **kw:
+                        SimpleNamespace(returncode=1, stderr='No such container')
+                        if cmd[0] == 'docker' else real_run(cmd, **kw))
+
+    # 5. MCQ valid marker target + non-dev marker target fails closed BEFORE running tests, and collect-only passes -m dev.
+    mcq_seen = []
+
+    def fake_mcq_pair(cmd, log, env_, cwd, timeout, **kw):
+        mcq_seen.append(cmd)
+        assert '--collect-only' in cmd, 'must fail during pre-validation without executing MCQ tests'
+        pytest_part = cmd[cmd.index('pytest') + 1:]
+        assert pytest_part[pytest_part.index('-m') + 1] == 'dev'
+        target = cmd[-1]
+        if target == 'quantization/tests/test_mcq_marked_cases.py':
+            log.write_text('quantization/tests/test_mcq_marked_cases.py::test_mcq_marked_dev\n\n1 test collected in 0.01s\n')
+            return 0, 0.5
+        log.write_text('\nno tests collected (1 deselected) in 0.01s\n')
+        return 5, 0.5
+
+    monkeypatch.setattr(gate, 'run_logged', fake_mcq_pair)
+    mcq_pair_args = SimpleNamespace(
+        **vars(ARGS), cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+        dev=['quantization/tests/test_mcq_marked_cases.py', 'quantization/tests/test_mcq_regular_only.py'],
+    )
+    gate.configure_suites(mcq_pair_args, source=source)
+    assert all(entry['marker_only'] for entry in mcq_pair_args.dev_mcq_targets)
+    mcq_pair_res = gate.mcq(source, root, mcq_pair_args, {})
+    assert mcq_pair_res['status'] == 'failed' and mcq_pair_res['dev'] is True
+    assert 'no dev tests matched' in mcq_pair_res['error']
+    assert 'quantization/tests/test_mcq_regular_only.py' in mcq_pair_res['error']
+    assert len(mcq_seen) == 2
+
+    # 6. Failing marker-only MCQ --dev test passes `-m dev` in BOTH pre-validation and failure recollection collect-only.
+    mcq_fail_seen = []
+    fail_id = 'quantization/tests/test_mcq_marked_cases.py::test_mcq_marked_dev'
+
+    def fake_mcq_fail(cmd, log, env_, cwd, timeout, **kw):
+        mcq_fail_seen.append(cmd)
+        pytest_part = cmd[cmd.index('pytest') + 1:]
+        assert pytest_part[pytest_part.index('-m') + 1] == 'dev'
+        if '--collect-only' in pytest_part:
+            log.write_text(f'{fail_id}\n\n1/2 tests collected (1 deselected) in 0.01s\n')
+            return 0, 0.5
+        log.write_text(f'FAILED {fail_id} - boom\n1 failed, 1 passed in 0.50s\n')
+        return 1, 0.5
+
+    monkeypatch.setattr(gate, 'run_logged', fake_mcq_fail)
+    mcq_fail_args = SimpleNamespace(
+        **vars(ARGS), cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+        dev=['quantization/tests/test_mcq_marked_cases.py'],
+    )
+    gate.configure_suites(mcq_fail_args, source=source)
+    assert mcq_fail_args.dev_mcq_targets[0]['marker_only'] is True
+    mcq_fail_res = gate.mcq(source, root, mcq_fail_args, {})
+    assert mcq_fail_res['status'] == 'failed' and mcq_fail_res['failing'] == [fail_id]
+    assert mcq_fail_res['ids_certain'] is True
+    # 3 container calls: pre-validation (--collect-only -m dev), run (-rs -m dev), failure recollection (--collect-only -m dev).
+    assert len(mcq_fail_seen) == 3
+    assert '--collect-only' in mcq_fail_seen[0] and '--collect-only' not in mcq_fail_seen[1] and '--collect-only' in mcq_fail_seen[2]
+
+    # 7. Mixed MCQ (*_dev.py + @pytest.mark.dev file) pre-validates and runs each group with its own marker args.
+    mcq_mixed_seen = []
+
+    def fake_mcq_mixed(cmd, log, env_, cwd, timeout, **kw):
+        mcq_mixed_seen.append(cmd)
+        if '--collect-only' in cmd:
+            log.write_text(f'{cmd[-1]}::test_case\n\n1 test collected in 0.01s\n')
+        else:
+            log.write_text('1 passed in 0.50s\n')
+        return 0, 0.5
+
+    monkeypatch.setattr(gate, 'run_logged', fake_mcq_mixed)
+    mcq_mixed_args = SimpleNamespace(
+        **vars(ARGS), cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
+        dev=['quantization/tests/test_mcq_dedicated_dev.py', 'quantization/tests/test_mcq_marked_cases.py'],
+    )
+    gate.configure_suites(mcq_mixed_args, source=source)
+    assert [e['marker_only'] for e in mcq_mixed_args.dev_mcq_targets] == [False, True]
+    mcq_mixed_res = gate.mcq(source, root, mcq_mixed_args, {})
+    assert mcq_mixed_res['status'] == 'pass' and mcq_mixed_res['dev'] is True and mcq_mixed_res['passed'] == 2
+    assert len(mcq_mixed_seen) == 4
+    c0, c1, r0, r1 = [cmd[cmd.index('pytest') + 1:] for cmd in mcq_mixed_seen]
+    assert '--collect-only' in c0 and '-m' not in c0 and c0[-1] == 'quantization/tests/test_mcq_dedicated_dev.py'
+    assert '--collect-only' in c1 and c1[c1.index('-m') + 1] == 'dev' and c1[-1] == 'quantization/tests/test_mcq_marked_cases.py'
+    assert '--collect-only' not in r0 and '-m' not in r0 and r0[-1] == 'quantization/tests/test_mcq_dedicated_dev.py'
+    assert '--collect-only' not in r1 and r1[r1.index('-m') + 1] == 'dev' and r1[-1] == 'quantization/tests/test_mcq_marked_cases.py'
 
 
 def test_real_pytest_dev_marker_and_dev_file_isolation_zero_warnings(tmp_path):
