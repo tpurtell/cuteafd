@@ -6102,3 +6102,44 @@ def test_nemochonk_refuses_invalid_speculator_and_depth(tmp_path, extra, message
     result = _nemochonk_launch(tmp_path, extra)
     assert result.returncode == 2 and message in result.stderr, result.stderr
     assert "serve-nemochonk --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("rtx_layers,waves", [
+    ("auto", "3"),
+    ("0", "2"),
+    ("1", "3"),
+])
+def test_nemochonk_flash_hybrid_1x_rtx_plus_2_sparks_dispatch(tmp_path, rtx_layers, waves):
+    """M4b: 1x RTX + 2 Sparks hybrid NemoChonk-Flash launch forwards --peers, --rtx-expert-layers,
+    --prefill-waves, and starts both Spark expert workers."""
+    cfg = _nemochonk_config(with_mtp=True)
+    cfg["dim"] = 5632
+    cfg["hidden_dim"] = 22528
+    cfg["n_heads"] = 32
+    cfg["gdp"]["n_qk_heads"] = 40
+    cfg["gdp"]["n_v_heads"] = 40
+    cfg["moe"]["expert_latent_dim"] = 1536
+    cfg["moe"]["expert_hidden_dim"] = 7168
+    ckpt = tmp_path / "nemochonk_flash_ckpt"
+    ckpt.mkdir(parents=True)
+    (ckpt / "config.json").write_text(json.dumps(cfg))
+    (ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    keys = (
+        "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\n"
+        f"RTX_EXPERT_LAYERS={rtx_layers}\nPREFILL_WAVES={waves}\n"
+    )
+    result = _family_launch_result(
+        tmp_path, cfg, "mistralai/NemoChonk-Flash-422B-A24B-Preview", keys,
+        extra_args=("--wip", "nemochonk-m4b-test"), checkpoint_source=ckpt,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(serve, "--rtx-expert-layers") == rtx_layers, serve
+    assert _kv_flag(serve, "--prefill-waves") == waves, serve
+    peers = _kv_flag(serve, "--peers")
+    assert peers is not None and len(peers.split(",")) == 2, serve
+    assert "cuteafd-spark-expert-h0-" in result.stderr, result.stderr
+    assert "cuteafd-spark-expert-h1-" in result.stderr, result.stderr

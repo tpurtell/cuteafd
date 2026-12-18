@@ -221,6 +221,12 @@ pub trait Family: Sync {
     /// (the same parser its runtime uses), or the reason the runtime refuses it.
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError>;
     fn classify(&self, spec: &ModelSpec, name: &str) -> Option<TensorRole>;
+    /// Map a Spark expert layer ID (as carried in `WorkerSelection` and
+    /// `Fp8ExpertTensors`) to its `ModelSpec::layers` index. Families whose
+    /// checkpoint expert layer IDs are 1:1 with `spec.layers` keep the identity.
+    fn spark_layer_to_spec_layer(&self, _spec: &ModelSpec, spark_layer: usize) -> Option<usize> {
+        Some(spark_layer)
+    }
     /// Implementation notes for components this build cannot execute yet.
     fn component_hint(&self, component: Component) -> Option<Hint>;
 

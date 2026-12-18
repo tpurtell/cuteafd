@@ -69,13 +69,14 @@ fn native_catalog_group(tensors: &cuteafd_loader_placement::formats::fp8_experts
         "mimo_v2" => if format == ExpertFormat::Mxfp4 {
             if shape.hidden == 6144 { "mimop" } else { "mimof" }
         } else { "mimo" },
+        "nemochonk" => if shape.hidden == 1536 { "nemochonk_flash" } else { "nemochonk_nano" },
         other => other,
     };
     let format_name = match format {
         ExpertFormat::Nvfp4 => "nvfp4",
         ExpertFormat::Bf16 => "bf16",
         ExpertFormat::Mxfp8 => "mxfp8",
-        ExpertFormat::Mxfp4 if package_family == "ergo" => "mxfp4",
+        ExpertFormat::Mxfp4 if matches!(package_family, "ergo" | "nemochonk_nano" | "nemochonk_flash") => "mxfp4",
         _ => "fp8",
     };
     let recipe = cuteafd_loader_placement::plan::experts_core::spark_recipe(&format!("{package_family}:{format_name}"),

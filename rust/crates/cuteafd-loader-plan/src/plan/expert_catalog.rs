@@ -201,10 +201,18 @@ fn checkpoint_spark_recipe_impl_with_family(
     let intermediate = model.spec().moe.as_ref().context("Spark admission: checkpoint has no routed experts")?.intermediate;
     ensure!(!layers.is_empty() && layers.windows(2).all(|pair| pair[0] < pair[1]),
         "Spark admission: hosted layers must be nonempty, sorted and unique");
+    let mut spec_layers = Vec::with_capacity(layers.len());
     for &layer in layers {
-        ensure!(model.spec().layers.get(layer).is_some_and(|spec| spec.ffn == crate::plan::spec::FfnKind::Moe),
-            "Spark admission: hosted layer {layer} is not a routed target layer");
+        let spec_layer = family
+            .spark_layer_to_spec_layer(model.spec(), layer)
+            .with_context(|| format!("Spark admission: hosted layer {layer} is not a routed target layer"))?;
+        ensure!(
+            model.spec().layers.get(spec_layer).is_some_and(|spec| spec.ffn == crate::plan::spec::FfnKind::Moe),
+            "Spark admission: hosted layer {layer} is not a routed target layer"
+        );
+        spec_layers.push(spec_layer);
     }
+    spec_layers.sort_unstable();
     let modelopt = cuteafd_loader_placement::formats::modelopt::ModelOpt::read(&checkpoint.snapshot, &checkpoint.config)?;
     let required = crate::plan::files::required_tensors_for_family(
         family,
@@ -212,12 +220,12 @@ fn checkpoint_spark_recipe_impl_with_family(
         crate::plan::files::ReadRole::Spark { rank: 0, world },
     )?
         .into_iter().filter(|name| family.classify(model.spec(), name)
-            .and_then(|role| role.layer).is_some_and(|layer| layers.binary_search(&layer).is_ok()))
+            .and_then(|role| role.layer).is_some_and(|layer| spec_layers.binary_search(&layer).is_ok()))
         .collect::<std::collections::BTreeSet<_>>();
-    for &layer in layers {
+    for (&spark_layer, &spec_layer) in layers.iter().zip(&spec_layers) {
         ensure!(required.iter().any(|name| family.classify(model.spec(), name)
-            .and_then(|role| role.layer) == Some(layer)),
-            "Spark admission: hosted layer {layer} has no routed expert headers");
+            .and_then(|role| role.layer) == Some(spec_layer)),
+            "Spark admission: hosted layer {spark_layer} (block {spec_layer}) has no routed expert headers");
     }
     let tensors = checkpoint.tensors.iter().filter(|tensor| required.contains(&tensor.meta.name))
         .cloned().collect::<Vec<_>>();

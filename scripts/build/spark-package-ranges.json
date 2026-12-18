@@ -993,6 +993,67 @@
         "coverage_unit_columns": 128,
         "legacy_unit_columns": 128
       }
+    },
+    "nemochonk_nano:mxfp4": {
+      "intermediate": 4096,
+      "minimum": 1,
+      "maximum": 8,
+      "basis": "lower_bound",
+      "worlds": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "checkpoints": [
+        {
+          "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+          "revision": "734979ee6f2e51b194a223139ce58b00f7a6dde2",
+          "routed_expert_bytes": 47915728896
+        }
+      ],
+      "provenance_note": "Published safetensors headers at 734979ee6f2e51b194a223139ce58b00f7a6dde2: 28 trunk routed sublayers (layers.{5..66}) x 512 experts x two ungated 768x4096 OCP MXFP4 (E2M1 + UE8M0 K32) projections (47,915,728,896 bytes).",
+      "native_layout": {
+        "unit_columns": 32,
+        "storage_alignment": 1,
+        "exact_worlds": [],
+        "coverage_unit_columns": 32,
+        "legacy_unit_columns": 32
+      }
+    },
+    "nemochonk_flash:mxfp4": {
+      "intermediate": 7168,
+      "minimum": 2,
+      "maximum": 8,
+      "basis": "lower_bound",
+      "worlds": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "checkpoints": [
+        {
+          "model": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+          "revision": "418b84aa0a1f4c912fe220f544f515a44b259389",
+          "routed_expert_bytes": 215620780032
+        }
+      ],
+      "provenance_note": "Published safetensors headers at 418b84aa0a1f4c912fe220f544f515a44b259389: 36 trunk routed sublayers (layers.{5..86}) x 512 experts x two ungated 1536x7168 OCP MXFP4 (E2M1 + UE8M0 K32) projections (215,620,780,032 bytes).",
+      "native_layout": {
+        "unit_columns": 32,
+        "storage_alignment": 1,
+        "exact_worlds": [],
+        "coverage_unit_columns": 32,
+        "legacy_unit_columns": 32
+      }
     }
   },
   "provenance_notes": {

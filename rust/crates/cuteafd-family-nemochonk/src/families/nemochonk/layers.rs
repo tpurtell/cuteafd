@@ -3,7 +3,7 @@
 //! 3-stream Wide Residual, readout, and FP32 LM head), plus shared DSA/MoE
 //! primitives reused verbatim by `mtp.rs`.
 use super::{
-    experts::RoutedExperts,
+    experts::{RoutedExperts, SparkWave},
     programs::PhasePrograms,
     weights::{ClampedFfnWeights, DsaWeights, LinearWeight, MoeCoreWeights, RankWeights},
     workspace::Workspace,
@@ -28,7 +28,8 @@ use cuteafd_loader_nemochonk::families::nemochonk::{
     cache::align,
     config::{BlockFfn, BlockMixer, NemoChonkConfig},
 };
-use std::ffi::c_void;
+use cuteafd_transport::ExpertV2SourceKind;
+use std::{cell::RefCell, ffi::c_void};
 
 /// Fixed slots inside `ws.plane("rotated_inputs")` (256 B, 8-byte aligned) for Ask #301
 /// `CORE_VIEW=fp8-compact` MXFP8 projections. Populated in ONE 40-byte upload per step.
@@ -98,7 +99,7 @@ pub fn carve_dsa_stage(ws: &Workspace<'_>, cfg: &NemoChonkConfig, idx_heads: usi
     )
 }
 
-/// Carve the 7 disjoint FFN / LatentMoE staging planes from `ws.plane("stage")`.
+/// Carve the 8 disjoint FFN / LatentMoE staging planes from `ws.plane("stage")`.
 pub fn carve_ffn_stage(ws: &Workspace<'_>, cfg: &NemoChonkConfig, act_width: usize, rows: usize) -> Result<Vec<Buffer>> {
     let d = cfg.dim;
     let latent = cfg.moe.expert_latent_dim;
@@ -107,13 +108,14 @@ pub fn carve_ffn_stage(ws: &Workspace<'_>, cfg: &NemoChonkConfig, act_width: usi
     ws.stage(
         rows,
         &[
-            act_width * 2,  // 0: act (dense or shared_act; at stage offset 0 == SLOT_STAGE0)
-            d * 2,          // 1: shared_out
-            latent * 2,     // 2: latent_down
-            latent * 2,     // 3: latent_sum
-            experts * 4,    // 4: router_logits (F32)
-            topk * 4,       // 5: topk_ids (I32)
-            topk * 4,       // 6: topk_weights (F32)
+            act_width * 2,         // 0: act (dense or shared_act; at stage offset 0 == SLOT_STAGE0)
+            d * 2,                 // 1: shared_out
+            latent * 2,            // 2: latent_down
+            latent * 2,            // 3: latent_sum
+            experts * 4,           // 4: router_logits (F32)
+            topk * 4,              // 5: topk_ids (I32)
+            topk * 4,              // 6: topk_weights (F32)
+            latent + latent / 32,  // 7: wire_quant (Fp8E4m3Ue8m0K32 Spark ingress)
         ],
     )
 }
@@ -504,6 +506,7 @@ pub struct LocalLatentCoord<'r, 'a, FCombine> {
     pub moe: MoeCoreWeights,
     pub experts: &'r mut RoutedExperts<'a>,
     pub is_mtp: bool,
+    pub kind: ExpertV2SourceKind,
     pub routed_in: Buffer,
     pub shared_in: Buffer,
     pub routed_out: Buffer,
@@ -519,6 +522,7 @@ pub struct LocalLatentCoord<'r, 'a, FCombine> {
     router_logits: Buffer,
     topk_ids: Buffer,
     topk_weights: Buffer,
+    wire_quant: Buffer,
 }
 
 impl<'r, 'a, FCombine> LocalLatentCoord<'r, 'a, FCombine>
@@ -533,6 +537,7 @@ where
         moe: MoeCoreWeights,
         experts: &'r mut RoutedExperts<'a>,
         is_mtp: bool,
+        kind: ExpertV2SourceKind,
         layer: usize,
         routed_in: Buffer,
         shared_in: Buffer,
@@ -553,6 +558,7 @@ where
             moe,
             experts,
             is_mtp,
+            kind,
             routed_in,
             shared_in,
             routed_out,
@@ -567,6 +573,7 @@ where
             router_logits: st[4],
             topk_ids: st[5],
             topk_weights: st[6],
+            wire_quant: st[7],
         };
         run_latent_moe_layer(&mut coord, layer, |_| Ok(()))
     }
@@ -578,7 +585,7 @@ where
 {
     type Routes = (Buffer, Buffer);
     type LatentInput = Buffer;
-    type SparkTicket = ();
+    type SparkTicket = RefCell<Option<SparkWave>>;
 
     fn norm_mode(&self) -> LatentNormMode {
         if self.cfg.moe.expert_latent_rms_norm {
@@ -588,8 +595,12 @@ where
         }
     }
 
-    fn expert_route(&self, _layer: usize) -> Result<LatentExpertRoute> {
-        Ok(LatentExpertRoute::Onboarded)
+    fn expert_route(&self, layer: usize) -> Result<LatentExpertRoute> {
+        if self.is_mtp {
+            Ok(LatentExpertRoute::Onboarded)
+        } else {
+            self.experts.route_sublayer(layer)
+        }
     }
 
     fn route(&mut self, _layer: usize, _route: LatentExpertRoute) -> Result<Self::Routes> {
@@ -642,10 +653,25 @@ where
     fn dispatch_spark(
         &mut self,
         layer: usize,
-        _routes: Self::Routes,
-        _latent: Self::LatentInput,
+        routes: Self::Routes,
+        latent: Self::LatentInput,
     ) -> Result<Self::SparkTicket> {
-        bail!("NemoChonk M4a does not dispatch Spark waves (layer {layer})")
+        ensure!(!self.is_mtp, "NemoChonk MTP routed experts stay on RTX GPU 0");
+        let wave = unsafe {
+            self.experts.dispatch_spark(
+                &self.phase.expert_input_quant,
+                self.sm_count,
+                layer,
+                self.rows,
+                self.kind,
+                latent,
+                routes,
+                self.wire_quant,
+                self.latent_sum,
+                self.stream,
+            )?
+        };
+        Ok(RefCell::new(Some(wave)))
     }
 
     fn prepare_shared(&mut self, _layer: usize, _has_routed: bool) -> Result<()> {
@@ -681,11 +707,23 @@ where
         Ok(())
     }
 
-    fn land_spark(&mut self, _layer: usize, _ticket: &Self::SparkTicket) -> Result<()> {
-        bail!("NemoChonk M4a has no Spark wave to land")
+    fn land_spark(&mut self, layer: usize, ticket: &Self::SparkTicket) -> Result<()> {
+        let wave = ticket
+            .borrow_mut()
+            .take()
+            .with_context(|| format!("NemoChonk Spark wave for sublayer {layer} already consumed"))?;
+        ensure!(
+            wave.layer == layer,
+            "NemoChonk Spark wave sublayer {} differs from land sublayer {layer}",
+            wave.layer
+        );
+        unsafe { self.experts.land_spark(wave, self.latent_sum, self.stream) }
     }
 
-    fn abort_spark(&mut self, _layer: usize, _ticket: Self::SparkTicket) -> Result<()> {
+    fn abort_spark(&mut self, _layer: usize, ticket: Self::SparkTicket) -> Result<()> {
+        if let Some(wave) = ticket.into_inner() {
+            self.experts.abort_spark(wave);
+        }
         Ok(())
     }
 
@@ -929,11 +967,17 @@ impl<'a> StepCtx<'_, 'a> {
         Ok(())
     }
 
-    /// Run one trunk block's FFN (`None`, `Dense ClampedReLU2`, or `Shortcut LatentMoE`).
+    /// Run one trunk block's FFN (`None`, `Dense ClampedReLU2`, or `Shortcut LatentMoE`
+    /// routed to either onboarded RTX experts or Spark W4A8 MXFP4 servers).
     ///
     /// # Safety
     /// All workspace, weight, and expert operands are valid on `self.stream`.
-    pub unsafe fn run_ffn(&self, block_idx: usize, experts: &mut RoutedExperts<'a>) -> Result<()> {
+    pub unsafe fn run_ffn(
+        &self,
+        block_idx: usize,
+        kind: ExpertV2SourceKind,
+        experts: &mut RoutedExperts<'a>,
+    ) -> Result<()> {
         let block = self
             .cfg
             .blocks
@@ -1044,6 +1088,7 @@ impl<'a> StepCtx<'_, 'a> {
                     moe_w,
                     experts,
                     false,
+                    kind,
                     sublayer,
                     routed_in,
                     x,
@@ -1075,6 +1120,232 @@ impl<'a> StepCtx<'_, 'a> {
                 )
             }
         }
+    }
+
+    /// Split-phase prefill phase 1 (`PrefillHooks::send_experts`): run router + `down_proj` +
+    /// `expert_input_quant` and dispatch a non-blocking latent Spark wave (`SparkIngress::Fp8K32`).
+    ///
+    /// When `shortcut_moe_pos1` is enabled, `routed_in` is already live in `ws.plane("update")`
+    /// from `run_mixer`, so the RDMA wave departs immediately before `wide_read` / `shared_experts`.
+    ///
+    /// # Safety
+    /// All workspace, weight, and Spark exchange operands are valid on `self.stream`.
+    pub unsafe fn send_spark_ffn(
+        &self,
+        block_idx: usize,
+        experts: &mut RoutedExperts<'a>,
+    ) -> Result<SparkWave> {
+        let block = self
+            .cfg
+            .blocks
+            .get(block_idx)
+            .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
+        let BlockFfn::Moe { sublayer } = block.ffn else {
+            bail!("NemoChonk send_spark_ffn called on non-MoE block {block_idx}");
+        };
+        ensure!(
+            !experts.has_trunk(sublayer),
+            "NemoChonk send_spark_ffn called on RTX-onboarded sublayer {sublayer}"
+        );
+        let d = self.cfg.dim;
+        let moe = self.weights.moe_core(self.cfg, sublayer)?;
+        let routed_in = if self.cfg.moe.shortcut_moe_pos1 {
+            self.ws.rows("update", 0, self.rows, d, 2)?
+        } else {
+            let streams = self.wide_residual()?;
+            let x = self.ws.rows("x", 0, self.rows, d, 2)?;
+            let ffn_conn = self.weights.ffn_conn(sublayer)?;
+            let ffn_norm = self.weights.ffn_norm(sublayer)?;
+            unsafe {
+                self.phase.wide_read.launch(
+                    WideResidualReadNormBatch {
+                        rows: self.rows,
+                        eps: self.eps(),
+                        streams,
+                        read_logit: ffn_conn.read_logit,
+                        weight: ffn_norm,
+                        out: x,
+                        quant: None,
+                        second: None,
+                    },
+                    self.stream,
+                )?;
+            }
+            x
+        };
+        let shared_w = self.cfg.moe.expert_hidden_dim * self.cfg.moe.num_shared_experts;
+        let st = carve_ffn_stage(self.ws, self.cfg, shared_w, self.rows)?;
+        let (latent_down, router_logits, topk_ids, topk_weights, wire_quant) =
+            (st[2], st[4], st[5], st[6], st[7]);
+        let gate = self
+            .phase
+            .bf16(d, self.cfg.moe.num_experts, NemoChonkProjectionOutput::F32)?;
+        let down = self.phase.bf16(
+            d,
+            self.cfg.moe.expert_latent_dim,
+            NemoChonkProjectionOutput::Bf16,
+        )?;
+        unsafe {
+            gate.launch(self.rows, routed_in, moe.gate, router_logits, self.stream)?;
+            self.phase.router.launch(
+                self.rows,
+                router_logits,
+                moe.router_biases,
+                topk_ids,
+                topk_weights,
+                self.stream,
+            )?;
+            down.launch(self.rows, routed_in, moe.down_proj, latent_down, self.stream)?;
+            experts.send_spark_prefill(
+                &self.phase.expert_input_quant,
+                self.sm_count,
+                sublayer,
+                self.rows,
+                latent_down,
+                (topk_ids, topk_weights),
+                wire_quant,
+                self.stream,
+            )
+        }
+    }
+
+    /// Split-phase prefill phase 2 (`PrefillHooks::land_experts`): overlap `wide_read` +
+    /// `shared_experts` with the in-flight Spark wave, land & FP32-reduce all Spark rank partials
+    /// into `latent_sum`, run `routed_expert_norm` + `up_proj`, and write the combined FP32
+    /// `routed + shared` update into the 3-stream wide residual.
+    ///
+    /// # Safety
+    /// All workspace, weight, and Spark exchange operands are valid on `self.stream`.
+    pub unsafe fn land_spark_ffn(
+        &self,
+        block_idx: usize,
+        experts: &mut RoutedExperts<'a>,
+        wave: SparkWave,
+    ) -> Result<()> {
+        let mut pending = Some(wave);
+        let result = (|| -> Result<()> {
+            let block = self
+                .cfg
+                .blocks
+                .get(block_idx)
+                .with_context(|| format!("NemoChonk block {block_idx} out of range"))?;
+            let BlockFfn::Moe { sublayer } = block.ffn else {
+                bail!("NemoChonk land_spark_ffn called on non-MoE block {block_idx}");
+            };
+            {
+                let w = pending.as_ref().expect("pending wave");
+                ensure!(
+                    w.layer == sublayer && w.rows == self.rows,
+                    "NemoChonk land_spark_ffn wave (sublayer={}, rows={}) differs from block {block_idx} (sublayer={}, rows={})",
+                    w.layer,
+                    w.rows,
+                    sublayer,
+                    self.rows
+                );
+            }
+            let d = self.cfg.dim;
+            let streams = self.wide_residual()?;
+            let x = self.ws.rows("x", 0, self.rows, d, 2)?;
+            let delta = self.ws.rows("delta", 0, self.rows, d, 2)?;
+            let ffn_conn = self.weights.ffn_conn(sublayer)?;
+            let ffn_norm = self.weights.ffn_norm(sublayer)?;
+            let moe = self.weights.moe_core(self.cfg, sublayer)?;
+            let shared_w = self.cfg.moe.expert_hidden_dim * self.cfg.moe.num_shared_experts;
+            let st = carve_ffn_stage(self.ws, self.cfg, shared_w, self.rows)?;
+            let (act, shared_out, latent_sum) = (st[0], st[1], st[3]);
+
+            // Overlap shared FFN with in-flight Spark wave.
+            if self.cfg.moe.shortcut_moe_pos1 {
+                unsafe {
+                    self.phase.wide_read.launch(
+                        WideResidualReadNormBatch {
+                            rows: self.rows,
+                            eps: self.eps(),
+                            streams,
+                            read_logit: ffn_conn.read_logit,
+                            weight: ffn_norm,
+                            out: x,
+                            quant: None,
+                            second: None,
+                        },
+                        self.stream,
+                    )?;
+                }
+            }
+            unsafe {
+                project_linear(
+                    self.phase,
+                    self.ws,
+                    self.rows,
+                    self.sm_count,
+                    moe.shared.w1,
+                    x,
+                    SLOT_X,
+                    act,
+                    false,
+                    self.stream,
+                )?;
+                self.phase
+                    .clamped_relu2_shared
+                    .launch(self.rows, act, act, self.stream)?;
+                project_linear(
+                    self.phase,
+                    self.ws,
+                    self.rows,
+                    self.sm_count,
+                    moe.shared.w2,
+                    act,
+                    SLOT_STAGE0,
+                    shared_out,
+                    false,
+                    self.stream,
+                )?;
+            }
+
+            // Land Spark wave and FP32-reduce all rank partials into `latent_sum` (null residual).
+            let wave = pending.take().expect("pending wave");
+            unsafe { experts.land_spark(wave, latent_sum, self.stream)? };
+
+            // Post-reduce latent RMSNorm -> up_proj -> FP32 wide-residual combine.
+            let up = self.phase.bf16(
+                self.cfg.moe.expert_latent_dim,
+                d,
+                NemoChonkProjectionOutput::Bf16,
+            )?;
+            unsafe {
+                if self.cfg.moe.expert_latent_rms_norm {
+                    self.phase.rmsnorm_latent.launch(
+                        self.rows,
+                        self.eps(),
+                        latent_sum,
+                        moe.latent_norm,
+                        latent_sum,
+                        self.stream,
+                    )?;
+                }
+                up.launch(self.rows, latent_sum, moe.up_proj, delta, self.stream)?;
+                self.phase.wide_write_extra.launch(
+                    WideResidualWriteBatch {
+                        rows: self.rows,
+                        max_forget: self.max_forget(),
+                        streams,
+                        update: delta,
+                        extra_update: Some(shared_out),
+                        write_logit: ffn_conn.write_logit,
+                        retention_logit: ffn_conn.retention_logit,
+                        new_streams: streams,
+                    },
+                    self.stream,
+                )?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            if let Some(wave) = pending.take() {
+                experts.abort_spark(wave);
+            }
+        }
+        result
     }
 
     /// Final 3-stream wide-residual readout + `norm.weight` into `ws.plane("x")`.

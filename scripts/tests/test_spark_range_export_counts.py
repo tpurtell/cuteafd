@@ -39,7 +39,7 @@ def test_every_planner_width_covered_world_has_a_package_alias():
         exl3 = format == 'exl3'
         native = family in ('v41', 'dsv4f', 'dsv4p') and not exl3
         nvfp4 = format in ('nvfp4', 'nvfp4a4')
-        unit = 16 if nvfp4 else 32 if native or family in ('mimof', 'mimop') else 128
+        unit = 16 if nvfp4 else 32 if native or format == 'mxfp4' or family in ('mimof', 'mimop') else 128
         intermediate = entry['intermediate']
         options = dict(exl3=exl3, native=native, nvfp4=nvfp4)
         available = set().union(*(packages.width_keys(intermediate, unit, n, **options)
@@ -352,3 +352,23 @@ def test_ernie55_target_exl3_native_range():
         ('rtx-tp1', 2048, 512, 10, 'fp32', ['rtx-tp1']),
         ('rtx-tp2', 1024, 512, 10, 'fp32', ['rtx-tp2']),
     ]
+
+
+def test_nemochonk_nano_and_flash_mxfp4_spark_ranges():
+    packages = module('nemochonk_spark_package_coverage', ROOT / 'python/tools/lib/spark_packages.py')
+    native = module('nemochonk_native_width_metadata', ROOT / 'python/tools/aot/package_fp8_moe_aot.py')
+    assert packages.geometry_worlds('nemochonk_nano') == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert packages.geometry_worlds('nemochonk_flash') == [2, 3, 4, 5, 6, 7, 8]
+    for geom, inter, expected_bytes in (
+        ('nemochonk_nano', 4096, 47915728896),
+        ('nemochonk_flash', 7168, 215620780032),
+    ):
+        entry = packages.package_entry(geom, 'mxfp4')
+        assert entry['intermediate'] == inter
+        assert entry['basis'] == 'lower_bound'
+        assert entry['checkpoints'][0]['routed_expert_bytes'] == expected_bytes
+        layout = packages.geometry_native_layout(geom)
+        assert layout is not None and layout['unit_columns'] == 32 and layout['coverage_unit_columns'] == 32
+        for world in packages.geometry_worlds(geom):
+            widths = native.exact_widths(inter, world, 32)
+            assert len(widths) == world and sum(widths) == inter and all(w % 32 == 0 for w in widths)

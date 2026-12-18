@@ -765,6 +765,7 @@ impl<'a> NemoChonkMtp<'a> {
             self.core.moe,
             experts,
             true,
+            cuteafd_transport::ExpertV2SourceKind::Decode,
             self.cfg.n_layers,
             routed_in,
             x,

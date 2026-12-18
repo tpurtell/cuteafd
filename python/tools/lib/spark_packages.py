@@ -28,6 +28,8 @@ def native_layout(family: str, format: str) -> dict:
 
 
 def _split_geometry(geometry: str) -> tuple[str, str]:
+    if geometry in ("nemochonk_nano", "nemochonk_flash"):
+        return (geometry, "mxfp4")
     family, sep, fmt = geometry.rpartition('_')
     return (family, fmt) if sep else (geometry, 'fp8')
 

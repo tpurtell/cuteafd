@@ -353,7 +353,8 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         || (family == "step5" && format == "nvfp4");
     // Inkling 2 MXFP8 experts (E4M3 + UE8M0 K32, W8A8) are an FP8-family package with a K32 wire.
     let mxfp8 = format == "mxfp8" && family == "inkling2";
-    let mxfp4 = (format == "mxfp4" && (native || family == "ergo")) || (format == "fp8" && matches!(family, "mimof" | "mimop"));
+    let mxfp4 = (format == "mxfp4" && (native || matches!(family, "ergo" | "nemochonk_nano" | "nemochonk_flash")))
+        || (format == "fp8" && matches!(family, "mimof" | "mimop"));
     let fp8 = format == "fp8" && matches!(family, "mimo" | "glm" | "glmf" | "qwen4" | "step5");
     let bf16 = family == "step5" && format == "bf16";
     if !(exl3 || nvfp4 || mxfp4 || fp8 || bf16 || mxfp8) {
@@ -429,6 +430,8 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
             let hidden = match family {
                 "mimop" => 6144,
                 "ergo" => 8192,
+                "nemochonk_nano" => 768,
+                "nemochonk_flash" => 1536,
                 _ => 4096,
             };
             cuteafd_core::mxfp4_layouts::generic_stored_width(hidden, logical)

@@ -1885,7 +1885,7 @@ fi
 if [[ "$family" == nemochonk ]]; then
   case "$vision:$audio" in
     auto:auto|auto:off|off:auto|off:off) vision=off; audio=off ;;
-    *) release_die "NemoChonk M4a serves text only (Pixtral vision lands in M5-E)" ;;
+    *) release_die "NemoChonk serves text only (Pixtral vision lands in M5-E)" ;;
   esac
   [[ -z "$attention_precision" || "$attention_precision" == bf16 ]] ||
     release_die "NemoChonk DSA attention has a BF16 tier only (ATTENTION_PRECISION=bf16)"

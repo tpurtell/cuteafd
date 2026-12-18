@@ -7,7 +7,7 @@
 //!   `replay`; `accept` validates `[3, sequences]` via `shared::qwen::validate_commit_table`
 //!   and launches `NemoChonkGdpCommit` across all 32 GDP layers in parallel.
 use super::{
-    experts::RoutedExperts,
+    experts::{RoutedExperts, SparkWave},
     layers::{init_wide_residual, upload_rotated_inputs, DsaBatch, GdpBatch, StepCtx},
     mtp::{Catchup, MtpPages, NemoChonkMtp, Propose, Source, Target},
     options::Resolved,
@@ -37,10 +37,11 @@ use cuteafd_ffi::{
 };
 use cuteafd_loader_nemochonk::families::nemochonk::{
     cache::{GdpLayout, PAGE_ROWS},
-    config::{BlockMixer, NemoChonkConfig},
+    config::{BlockFfn, BlockMixer, NemoChonkConfig},
     workspace::{Phase, RankStep},
 };
 use cuteafd_loader_placement::serving_capacity::decode_graph_key::decode_page_stride;
+use cuteafd_transport::ExpertV2SourceKind;
 use std::{ops::Range, rc::Rc};
 
 const PAGE: usize = PAGE_ROWS as usize;
@@ -245,6 +246,13 @@ struct Rank<'a> {
 /// Optional per-block hook invoked on the lane stream after each trunk block finishes
 /// (used strictly by offline golden bisection; `None` during all serving).
 pub type BlockDumpHook<'h> = &'h mut dyn FnMut(usize, Buffer, usize) -> Result<()>;
+
+/// In-flight Spark prefill ticket binding one unit slot and block to its `SparkWave`.
+pub struct Ticket {
+    slot: usize,
+    block_idx: usize,
+    wave: SparkWave,
+}
 
 pub struct NemoChonkExecution<'a> {
     experts: RoutedExperts<'a>,
@@ -588,7 +596,7 @@ impl<'a> NemoChonkExecution<'a> {
             };
             self.rank.stream.device.run(|| unsafe {
                 ctx.run_mixer(block_idx, gdp, dsa)?;
-                ctx.run_ffn(block_idx, &mut self.experts)
+                ctx.run_ffn(block_idx, ExpertV2SourceKind::Prefill, &mut self.experts)
             })?;
             if let Some(hook) = on_block.as_deref_mut() {
                 self.rank.stream.drain()?;
@@ -630,13 +638,29 @@ impl<'a> NemoChonkExecution<'a> {
             .collect())
     }
 
+    fn terminal_teardown(&mut self) -> Result<()> {
+        let device = self.rank.stream.device;
+        if let Some(spark) = self.experts.spark.as_mut() {
+            device.run(|| spark.link().terminal_quiesce())?;
+        }
+        self.drain()?;
+        if let Some(spark) = self.experts.spark.as_mut() {
+            let link = spark.link();
+            device.run(|| {
+                link.terminal_drain_copies()?;
+                link.terminal_release()
+            })?;
+        }
+        Ok(())
+    }
+
     fn drain(&self) -> Result<()> {
         self.rank.stream.drain()
     }
 }
 
 impl<'a> Execution<'a> for NemoChonkExecution<'a> {
-    type Ticket = ();
+    type Ticket = Ticket;
 
     fn library(&self) -> &'a NativeLibrary {
         self.library
@@ -648,6 +672,9 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             "NemoChonk execution is no longer live ({:?})",
             self.terminal
         );
+        if self.experts.has_spark() {
+            crate::shared::spark_waves::healthy()?;
+        }
         Ok(())
     }
 
@@ -655,7 +682,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         if let Some(outcome) = self.terminal.retire() {
             return outcome;
         }
-        let result = self.drain();
+        let result = self.terminal_teardown();
         self.terminal.finish(result)
     }
 
@@ -663,8 +690,11 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         super::ready::selector_ready(selector, &self.resolved.devices, &self.selector_owners)
     }
 
-    fn route(&self, _block_idx: usize) -> FfnRoute {
-        FfnRoute::Local
+    fn route(&self, block_idx: usize) -> FfnRoute {
+        match self.cfg.blocks.get(block_idx).map(|b| b.ffn) {
+            Some(BlockFfn::Moe { sublayer }) if !self.experts.has_trunk(sublayer) => FfnRoute::Spark,
+            _ => FfnRoute::Local,
+        }
     }
 
     fn verify_bucket_rows(&self, rows: usize) -> usize {
@@ -746,18 +776,59 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             rows: st.rows,
             sm_count: self.rank.sm_count,
         };
-        self.rank
+        self.rank.stream.device.run(|| unsafe {
+            ctx.run_ffn(block_idx, ExpertV2SourceKind::Prefill, &mut self.experts)
+        })
+    }
+
+    fn send_experts(&mut self, block_idx: usize, unit: &Unit) -> Result<Ticket> {
+        let st = self.unit_info(unit)?;
+        let ctx = StepCtx {
+            cfg: &self.cfg,
+            phase: &self.rank.prefill,
+            weights: &self.rank.weights,
+            ws: &self.rank.units[unit.slot],
+            library: self.library,
+            stream: self.rank.stream.raw,
+            rows: st.rows,
+            sm_count: self.rank.sm_count,
+        };
+        let wave = self
+            .rank
             .stream
             .device
-            .run(|| unsafe { ctx.run_ffn(block_idx, &mut self.experts) })
+            .run(|| unsafe { ctx.send_spark_ffn(block_idx, &mut self.experts) })?;
+        Ok(Ticket {
+            slot: unit.slot,
+            block_idx,
+            wave,
+        })
     }
 
-    fn send_experts(&mut self, block_idx: usize, _unit: &Unit) -> Result<()> {
-        bail!("NemoChonk M4a has no remote Spark experts (block {block_idx})")
-    }
-
-    fn land_experts(&mut self, block_idx: usize, _unit: &Unit, _ticket: ()) -> Result<()> {
-        bail!("NemoChonk M4a has no remote Spark experts (block {block_idx})")
+    fn land_experts(&mut self, block_idx: usize, unit: &Unit, ticket: Ticket) -> Result<()> {
+        if ticket.slot != unit.slot || ticket.block_idx != block_idx {
+            self.experts.abort_spark(ticket.wave);
+            bail!(
+                "NemoChonk Spark wave (slot={}, block={}) landed on (slot={}, block={block_idx})",
+                ticket.slot,
+                ticket.block_idx,
+                unit.slot
+            );
+        }
+        let st = self.unit_info(unit)?;
+        let ctx = StepCtx {
+            cfg: &self.cfg,
+            phase: &self.rank.prefill,
+            weights: &self.rank.weights,
+            ws: &self.rank.units[unit.slot],
+            library: self.library,
+            stream: self.rank.stream.raw,
+            rows: st.rows,
+            sm_count: self.rank.sm_count,
+        };
+        self.rank.stream.device.run(|| unsafe {
+            ctx.land_spark_ffn(block_idx, &mut self.experts, ticket.wave)
+        })
     }
 
     fn end_unit(&mut self, unit: &Unit) -> Result<()> {
@@ -863,6 +934,11 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         self.upload_tables(&self.rank.decode_ws, &tables, self.rank.decode.mxfp8.is_some())?;
         self.embed_wide(&self.rank.decode_ws, &tokens)?;
 
+        let expert_kind = if speculative {
+            ExpertV2SourceKind::MtpVerify
+        } else {
+            ExpertV2SourceKind::Decode
+        };
         for block_idx in 0..self.cfg.blocks.len() {
             let block = self.cfg.blocks[block_idx];
             let (gdp, dsa) = match block.mixer {
@@ -890,7 +966,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             };
             self.rank.stream.device.run(|| unsafe {
                 ctx.run_mixer(block_idx, gdp, dsa)?;
-                ctx.run_ffn(block_idx, &mut self.experts)
+                ctx.run_ffn(block_idx, expert_kind, &mut self.experts)
             })?;
         }
 

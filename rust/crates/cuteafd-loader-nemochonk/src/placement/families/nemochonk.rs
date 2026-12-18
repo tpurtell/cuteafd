@@ -577,12 +577,19 @@ pub fn contract(
     }
 
     let mut requires = Vec::new();
-    let spark_block = weights::slice_block(cfg.moe.expert_hidden_dim, inv.sparks);
+    let spark_block = if inv.sparks > 0
+        && cfg.moe.expert_hidden_dim % 32 == 0
+        && cfg.moe.expert_hidden_dim / 32 >= inv.sparks
+    {
+        32
+    } else {
+        weights::slice_block(cfg.moe.expert_hidden_dim, inv.sparks)
+    };
     let spark_width = |ord: usize, rank: usize| -> Result<u64, Refusal> {
         cuteafd_core::tp_units::LayerShard::new(
             cfg.moe.expert_hidden_dim,
             spark_block,
-            ord,
+            inv.routed[ord].sublayer,
             inv.sparks,
             rank,
         )
@@ -690,17 +697,15 @@ pub fn contract(
             let exec_bytes =
                 workspace::spark_execution_bytes(cfg, rows, s.prefill.waves, s.decode_rows, widest)
                     .map_err(refusal)?;
-            components.push(Component {
-                activation: Activation::always(),
-                bytes: ByteCurve::fixed(exec_bytes, maximum),
-                kind: ComponentKind::Allowance(p::Allowance {
-                    location: spark(rank),
-                    bytes: exec_bytes,
-                    lifetime: live,
-                    source: format!("{SPARK_EXECUTION}: nemochonk.spark{rank}.execution"),
-                    assumed: true,
-                }),
-            });
+            components.extend(fixed(
+                format!("nemochonk.spark{rank}.execution"),
+                spark(rank),
+                exec_bytes,
+                live,
+                Category::Workspace,
+                SPARK_EXECUTION,
+                maximum,
+            ));
             components.extend(fixed(
                 format!("nemochonk.spark{rank}.runtime"),
                 spark(rank),
@@ -719,7 +724,7 @@ pub fn contract(
             .collect();
         let working = placement::SparkWorkingSet {
             rtx_layers: Vec::new(),
-            spark_layers: inv.routed.iter().map(|l| l.block).collect(),
+            spark_layers: inv.routed.iter().map(|l| l.sublayer).collect(),
             spark_ranks: inv.sparks,
             prefill_lanes: 1,
         };
@@ -986,6 +991,48 @@ pub(crate) fn worker_transport(
     ])
 }
 
+/// Header-exact Spark per-rank `(resident_bytes, SparkIoBytes)` for `SparkAdmission::verify_assignment_bytes`.
+pub fn expected_spark_assignments(
+    cfg: &NemoChonkConfig,
+    inv: &Inventory,
+    s: &Settings,
+    onboard: usize,
+) -> Result<Vec<(u64, placement::SparkIoBytes)>, Refusal> {
+    if inv.sparks == 0 {
+        return Ok(Vec::new());
+    }
+    let links = spark_link(cfg, inv.sparks, s)?;
+    let endpoints: Vec<_> = links
+        .iter()
+        .map(|link| link.geometry().endpoints.endpoint)
+        .collect();
+    let rings = links
+        .first()
+        .ok_or_else(|| invalid("missing NemoChonk Spark endpoint"))?
+        .geometry()
+        .endpoints
+        .rings;
+    let working = placement::SparkWorkingSet {
+        rtx_layers: inv.routed[..onboard].iter().map(|l| l.sublayer).collect(),
+        spark_layers: inv.routed[onboard..].iter().map(|l| l.sublayer).collect(),
+        spark_ranks: inv.sparks,
+        prefill_lanes: 1,
+    };
+    let geom = geometry(cfg);
+    (0..inv.sparks)
+        .map(|rank| {
+            let mut packed = Packed::default();
+            for layer in &inv.routed[onboard..] {
+                packed.extend(layer.spark[rank]);
+            }
+            let io = working
+                .rank_endpoints_io(rank, geom, &endpoints, rings)
+                .map_err(|error| invalid(format!("NemoChonk Spark assignment I/O: {error:?}")))?;
+            Ok((packed.bytes(), io))
+        })
+        .collect()
+}
+
 /// Spark endpoint on GPU 0 using MXFP8 (`Fp8K32`) latent ingress (W4A8 MXFP4×MXFP8).
 pub fn spark_link(
     cfg: &NemoChonkConfig,
@@ -1004,7 +1051,7 @@ pub fn spark_link(
             geometry,
             endpoint: cuteafd_core::SparkEndpoint {
                 ring_depth: None,
-                capacity: u32::try_from(s.prefill.rows)
+                capacity: u32::try_from(s.prefill.rows.max(s.decode_rows))
                     .map_err(|_| Refusal::Overflow("nemochonk transport rows"))?,
                 ingress: cuteafd_core::SparkIngress::Fp8K32,
                 partial_reply_bytes: None,

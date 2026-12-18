@@ -654,16 +654,21 @@ pub fn routed_layers(
         })
         .collect();
 
-    let spark_block = slice_block(intermediate, world);
+    let spark_block = if world > 0 && intermediate % 32 == 0 && intermediate / 32 >= world {
+        32
+    } else {
+        slice_block(intermediate, world)
+    };
     let spark_widths: Vec<Vec<usize>> = if world > 0 {
-        (0..layers.len())
-            .map(|ord| {
+        layers
+            .iter()
+            .map(|entry| {
                 (0..world)
                     .map(|rank| {
                         cuteafd_core::tp_units::LayerShard::new(
                             intermediate,
                             spark_block,
-                            ord,
+                            entry.sublayer,
                             world,
                             rank,
                         )
@@ -690,25 +695,39 @@ pub fn routed_layers(
         entry.whole.push(*bytes);
         entry.halves.push(slice_mxfp4_expert_bytes(name, *bytes, intermediate, half, block_unit.min(32))?);
         if world > 0 {
-            for (rank, &width) in spark_widths[ord].iter().enumerate() {
-                entry.spark[rank].push(slice_mxfp4_expert_bytes(
-                    name,
-                    *bytes,
-                    intermediate,
-                    width,
-                    spark_block,
-                )?);
+            for &width in &spark_widths[ord] {
+                // Validate that every checkpoint tensor slices cleanly at each Spark rank's logical width.
+                let _ = slice_mxfp4_expert_bytes(name, *bytes, intermediate, width, spark_block)?;
             }
         }
     }
     ensure!(found > 0, "NemoChonk checkpoint has no routed MXFP4 expert headers");
-    for entry in &layers {
+    let latent = cfg.moe.expert_latent_dim;
+    let experts = cfg.moe.num_experts;
+    let mxfp4_scale_cols = |cols: usize| (cols / 32).div_ceil(4) * 4;
+    for (ord, entry) in layers.iter_mut().enumerate() {
         ensure!(
             entry.whole.padded > 0,
             "NemoChonk MoE block {} (sublayer {}) has no routed expert headers",
             entry.block,
             entry.sublayer
         );
+        if world > 0 {
+            // Match `Fp8ExpertTensors` / `SparkAssignment::resident_from_catalog` exactly:
+            // 4 contiguous regions per layer ([up_w, up_s, down_w, down_s]) across all experts,
+            // with `generic_stored_width` and 4-column UE8M0 scale alignment.
+            for (rank, &logical_width) in spark_widths[ord].iter().enumerate() {
+                let stored = cuteafd_core::mxfp4_layouts::generic_stored_width(latent, logical_width);
+                let up_w = (experts as u64) * (stored as u64) * ((latent / 2) as u64);
+                let up_s = (experts as u64) * (stored as u64) * (mxfp4_scale_cols(latent) as u64);
+                let down_w = (experts as u64) * (latent as u64) * ((stored / 2) as u64);
+                let down_s = (experts as u64) * (latent as u64) * (mxfp4_scale_cols(stored) as u64);
+                entry.spark[rank].push(up_w);
+                entry.spark[rank].push(up_s);
+                entry.spark[rank].push(down_w);
+                entry.spark[rank].push(down_s);
+            }
+        }
     }
     Ok(layers)
 }

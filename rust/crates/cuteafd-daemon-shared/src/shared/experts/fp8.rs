@@ -201,7 +201,7 @@ pub(super) fn recipe_format(family: &str, format: ExpertFormat) -> &'static str 
         ExpertFormat::Nvfp4 => "nvfp4",
         ExpertFormat::Bf16 => "bf16",
         ExpertFormat::Mxfp8 => "mxfp8",
-        ExpertFormat::Mxfp4 if family == "ergo" => "mxfp4",
+        ExpertFormat::Mxfp4 if matches!(family, "ergo" | "nemochonk_nano" | "nemochonk_flash") => "mxfp4",
         ExpertFormat::Mxfp4 | ExpertFormat::Fp8Block128 => "fp8",
     }
 }

@@ -39,6 +39,16 @@ pub static NEMOCHONK: NemoChonk = NemoChonk;
 pub const PACKAGE_MXFP4: &str =
     cuteafd_loader_placement::placement::shared_helpers::NEMOCHONK_MXFP4_PACKAGE;
 
+/// Registered Spark MXFP4 package key for `cfg` (`nemochonk_nano:mxfp4` / `nemochonk_flash:mxfp4`
+/// for production checkpoints, falling back to `PACKAGE_MXFP4` for synthetic small configs).
+pub fn spark_package_key(cfg: &NemoChonkConfig) -> &'static str {
+    match (cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim) {
+        (768, 4096) => "nemochonk_nano:mxfp4",
+        (1536, 7168) => "nemochonk_flash:mxfp4",
+        _ => PACKAGE_MXFP4,
+    }
+}
+
 pub fn prefill_limits() -> PrefillLimits {
     PrefillLimits::default()
 }
@@ -600,12 +610,17 @@ impl FamilyModel for Model {
             return None;
         }
         let intermediate = self.cfg.moe.expert_hidden_dim;
-        let block = weights::slice_block(intermediate, 2);
+        let package = spark_package_key(&self.cfg);
+        let block = if package == PACKAGE_MXFP4 {
+            weights::slice_block(intermediate, 2)
+        } else {
+            32
+        };
         let spark_worlds = (1..=8)
-            .filter(|&w| spark_package_recipe(PACKAGE_MXFP4, intermediate, w).is_ok())
+            .filter(|&w| spark_package_recipe(package, intermediate, w).is_ok())
             .collect();
         Some(ExpertContract {
-            package: PACKAGE_MXFP4.into(),
+            package: package.into(),
             block,
             spark_worlds,
             local: Ok("RTX W4A8 MXFP4xMXFP8 ungated LatentMoE".into()),
@@ -667,6 +682,10 @@ impl FamilyModel for Model {
     }
 
     fn contract_admission(&self) -> bool {
+        true
+    }
+
+    fn native_serving_admission(&self) -> bool {
         true
     }
 
@@ -763,6 +782,18 @@ impl Family for NemoChonk {
 
     fn detect(&self, checkpoint: &Checkpoint) -> bool {
         is_nemochonk_config(&checkpoint.config)
+    }
+
+    fn spark_layer_to_spec_layer(&self, spec: &ModelSpec, spark_layer: usize) -> Option<usize> {
+        sublayer_to_block(spec, spark_layer)
+            .filter(|&(block_idx, is_dense)| {
+                !is_dense
+                    && spec
+                        .layers
+                        .get(block_idx)
+                        .is_some_and(|layer| layer.ffn == FfnKind::Moe)
+            })
+            .map(|(block_idx, _)| block_idx)
     }
 
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {

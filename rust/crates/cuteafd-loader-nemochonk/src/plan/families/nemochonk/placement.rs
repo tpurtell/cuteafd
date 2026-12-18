@@ -433,7 +433,7 @@ fn solve(
     report.solved_spark_expert_layers = Some(
         inv.routed[onboarded..]
             .iter()
-            .map(|l| l.block as u32)
+            .map(|l| l.sublayer as u32)
             .filter(|_| sparks > 0)
             .collect(),
     );
@@ -453,9 +453,10 @@ fn solve(
     };
     report.unqualified_work_warnings.extend(cell.unmeasured());
 
-    // Memory-admitted sizing result; family remains Planned until M4 native serving engine lands.
+    // Memory-admitted sizing result; 1x RTX text (0 Sparks or 1..=8 Sparks) is admitted for WIP serving.
     report.sizing_admitted = report.fits && report.placement_supported;
-    report.native_serving_admitted = false;
+    let served = gpus == 1 && report.encoder.is_none();
+    report.native_serving_admitted = report.sizing_admitted && served;
 
     let bpt = cache::total_kv_bytes_per_token(cfg, kv, mtp)?;
     let notes = vec![

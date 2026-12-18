@@ -7,10 +7,10 @@ use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
 use cuteafd_ffi::{
     nemochonk::{
         self, NemoChonkAddRmsNorm, NemoChonkBf16Projection, NemoChonkClampedRelu2,
-        NemoChonkClampedRelu2Descriptor, NemoChonkCoreView, NemoChonkF32NarrowPack,
-        NemoChonkGdpCommit, NemoChonkGdpCore, NemoChonkGdpDescriptor, NemoChonkGeometry,
-        NemoChonkIndexKWrite, NemoChonkIndexQQuant, NemoChonkIndexSpace, NemoChonkIndexTopK,
-        NemoChonkIndexerDescriptor, NemoChonkKvCacheWrite, NemoChonkKvFormat,
+        NemoChonkClampedRelu2Descriptor, NemoChonkCoreView, NemoChonkExpertInputQuant,
+        NemoChonkF32NarrowPack, NemoChonkGdpCommit, NemoChonkGdpCore, NemoChonkGdpDescriptor,
+        NemoChonkGeometry, NemoChonkIndexKWrite, NemoChonkIndexQQuant, NemoChonkIndexSpace,
+        NemoChonkIndexTopK, NemoChonkIndexerDescriptor, NemoChonkKvCacheWrite, NemoChonkKvFormat,
         NemoChonkLayerNormBf16, NemoChonkMqaDescriptor, NemoChonkMqaMode,
         NemoChonkMxfp8Projection, NemoChonkMxfp8Quant, NemoChonkProjectionDescriptor,
         NemoChonkProjectionOutput, NemoChonkRmsNorm, NemoChonkRouter, NemoChonkRouterDescriptor,
@@ -175,8 +175,9 @@ pub fn required_program_names(cfg: &NemoChonkConfig, resolved: &Resolved) -> Res
         )?);
     }
 
-    // Router, RMSNorms, clamped_relu2.
+    // Router, RMSNorms, FP8 K32 wire quantizer (Spark ingress), clamped_relu2.
     names.insert(router.router_program_name(false));
+    names.insert(router.expert_input_quant_program_name(false)?);
     names.insert(NemoChonkRouterDescriptor::rmsnorm_program_name(geom.latent_dim(), false)?);
     names.insert(NemoChonkRouterDescriptor::rmsnorm_program_name(d, false)?);
     names.insert(NemoChonkClampedRelu2Descriptor::new(geom.dense_inter())?.program_name(false));
@@ -250,6 +251,7 @@ pub struct PhasePrograms<'a> {
     pub kv_write: NemoChonkKvCacheWrite<'a>,
     pub sparse_mqa: NemoChonkSparseMqa<'a>,
     pub router: NemoChonkRouter<'a>,
+    pub expert_input_quant: NemoChonkExpertInputQuant<'a>,
     pub rmsnorm_latent: NemoChonkRmsNorm<'a>,
     pub rmsnorm_hidden: NemoChonkRmsNorm<'a>,
     pub clamped_relu2_dense: NemoChonkClampedRelu2<'a>,
@@ -315,6 +317,7 @@ impl<'a> PhasePrograms<'a> {
             false,
         )?;
         let router = NemoChonkRouter::bind(programs, router_desc, false)?;
+        let expert_input_quant = NemoChonkExpertInputQuant::bind(programs, geom.latent_dim(), false)?;
         let rmsnorm_latent = NemoChonkRmsNorm::bind(programs, geom.latent_dim(), false)?;
         let rmsnorm_hidden = NemoChonkRmsNorm::bind(programs, d, false)?;
         let clamped_relu2_dense = NemoChonkClampedRelu2::bind(
@@ -355,6 +358,7 @@ impl<'a> PhasePrograms<'a> {
             kv_write,
             sparse_mqa,
             router,
+            expert_input_quant,
             rmsnorm_latent,
             rmsnorm_hidden,
             clamped_relu2_dense,
@@ -478,7 +482,14 @@ mod tests {
         assert!(orig_names.contains("nemochonk_sparse_mqa_fp8_decode_h16_m64"));
         assert!(orig_names.contains("nemochonk_sparse_mqa_bf16_decode_h16_m64"));
         assert!(orig_names.contains("nemochonk_bf16_projection_k3072_n262144_f32"));
+        assert!(orig_names.contains("nemochonk_expert_input_quant_h768"));
         assert!(!orig_names.iter().any(|n| n.starts_with("nemochonk_mxfp8_")));
+
+        let flash_cfg = options::tests::flash_config();
+        let flash = options::resolve(&orig_args, &flash_cfg, true, 2)?;
+        let flash_names = required_program_names(&flash_cfg, &flash)?;
+        assert!(flash_names.contains("nemochonk_expert_input_quant_h1536"));
+        assert!(flash_names.contains("nemochonk_router_logit"));
 
         let fp8_args = Cli::try_parse_from(["nemochonk", "--core-view", "fp8-compact"])?.args;
         let fp8 = options::resolve(&fp8_args, &cfg, true, 0)?;

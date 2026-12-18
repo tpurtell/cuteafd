@@ -84,6 +84,7 @@ pub(super) fn checked(
             onboard: args.rtx_expert_layers,
             routed_layers: cfg.moe_blocks().len(),
             has_mxfp4_experts,
+            replies: cuteafd_core::spark_reply::requested(),
         },
     )?;
     Ok((resolved, prefix))

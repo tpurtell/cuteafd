@@ -1,8 +1,9 @@
-//! NemoChonk M4a measured serve startup: pre-weight inventory -> exact contract placement
-//! (`other_bytes == 0`) -> weight/expert/state/page mounting -> `check_usage` -> shared scheduler.
+//! NemoChonk measured serve startup: pre-weight inventory -> exact contract placement
+//! (`other_bytes == 0` on RTX + all Sparks) -> concurrent Spark admission + weight/expert/state/page
+//! mounting -> `check_usage` -> shared scheduler.
 use super::{
     execution::{Mount, NemoChonkExecution},
-    experts::{self, MtpExperts, RoutedExperts},
+    experts::{self, MtpExperts, RoutedExperts, SparkExperts},
     mtp::MtpPages,
     options::Resolved,
     programs, ready, scheduler,
@@ -11,14 +12,17 @@ use super::{
     weights::RankWeights,
 };
 use crate::shared::{
+    experts::rtx::RtxExpertLayer,
     inventory::{InventoryPhase, RuntimeInventory},
     memory::device::{Device, Stream},
+    placement::{load_while_admitting, SparkAdmission},
     prefix::{PrefixArgs, Reader},
+    spark_intake::SparkLink,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_core::{
-    memory_policy::MemoryPolicy, prefix::mark_slots_with_host, ExpertGeometry,
+    memory_policy::MemoryPolicy, prefix::mark_slots_with_host, spark_reply, ExpertGeometry,
 };
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_nemochonk::{
@@ -34,18 +38,32 @@ use cuteafd_loader_placement::{
     OfficialV41Catalog,
 };
 use cuteafd_loader_plan::plan::{MediaMode, PlanInput};
-use std::{rc::Rc, sync::Mutex};
+use cuteafd_transport::{
+    expert::SparkWorld, worker_selection::ModelAdmission, ExpertV2Dtype, TcpTransportConfig,
+};
+use std::{
+    collections::BTreeSet,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
+
+/// Single static placement version for a launch: NemoChonk never relocates experts while serving.
+const PLACEMENT_VERSION: u64 = 1;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
-    #[error("NemoChonk M4a serves on 1 RTX coordinator GPU (TP2 lands in M5-D)")]
+    #[error("NemoChonk M4b serves on 1 RTX coordinator GPU (TP2 lands in M5-D)")]
     SplitDevice,
-    #[error("NemoChonk M4a serves 0-Spark 1× RTX Nano (Spark AFD Flash lands in M4b)")]
-    SparksUnsupported,
+    #[error("--peers names one Spark endpoint twice")]
+    RepeatedPeer,
+    #[error("NemoChonk supports at most 8 Spark ranks (requested {requested})")]
+    TooManySparks { requested: usize },
     #[error("NemoChonk without Spark --peers requires onboarding all routed layers onto RTX")]
     PartialOnboard,
     #[error("NemoChonk --rtx-expert-layers {requested} exceeds {available} available routed layers")]
     ExcessOnboard { requested: usize, available: usize },
+    #[error("NemoChonk Spark W4A8 MXFP4 workers reply BF16 latent sums only: compressed Spark reply formats are refused")]
+    SparkReplies,
     #[error("NemoChonk checkpoint lacks ungated MXFP4 routed expert catalog")]
     MissingExperts,
 }
@@ -56,17 +74,23 @@ pub(super) struct Layout<'a> {
     pub onboard: OnboardSetting,
     pub routed_layers: usize,
     pub has_mxfp4_experts: bool,
+    pub replies: spark_reply::SparkReplyFormats,
 }
 
 pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), LayoutError> {
     if resolved.ranks() != 1 {
         return Err(LayoutError::SplitDevice);
     }
-    if !layout.peers.is_empty() {
-        return Err(LayoutError::SparksUnsupported);
-    }
     if !layout.has_mxfp4_experts {
         return Err(LayoutError::MissingExperts);
+    }
+    if layout.peers.len() > 8 {
+        return Err(LayoutError::TooManySparks {
+            requested: layout.peers.len(),
+        });
+    }
+    if layout.peers.iter().collect::<BTreeSet<_>>().len() != layout.peers.len() {
+        return Err(LayoutError::RepeatedPeer);
     }
     if let OnboardSetting::Layers(n) = layout.onboard {
         if n > layout.routed_layers {
@@ -75,9 +99,12 @@ pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), Layo
                 available: layout.routed_layers,
             });
         }
-        if n < layout.routed_layers {
+        if layout.peers.is_empty() && n < layout.routed_layers {
             return Err(LayoutError::PartialOnboard);
         }
+    }
+    if !layout.peers.is_empty() && layout.replies.can_compress() {
+        return Err(LayoutError::SparkReplies);
     }
     Ok(())
 }
@@ -132,6 +159,20 @@ fn device_marks(cfg: &NemoChonkConfig, resolved: &Resolved, prefix: &PrefixArgs)
     ))
 }
 
+fn onboard_pin(setting: OnboardSetting, routed_layers: usize, has_sparks: bool) -> p::Pin<u64> {
+    match setting {
+        OnboardSetting::Auto => {
+            if has_sparks {
+                p::Pin::Auto
+            } else {
+                p::Pin::Exact(routed_layers as u64)
+            }
+        }
+        OnboardSetting::All => p::Pin::Exact(routed_layers as u64),
+        OnboardSetting::Layers(count) => p::Pin::Exact(count as u64),
+    }
+}
+
 fn settings(
     args: &ServeArgs,
     cfg: &NemoChonkConfig,
@@ -155,14 +196,18 @@ fn settings(
             waves: resolved.prefill.waves,
         },
         kv: resolved.kv,
-        onboard: p::Pin::Exact(cfg.moe_blocks().len() as u64),
+        onboard: onboard_pin(
+            args.rtx_expert_layers,
+            cfg.moe_blocks().len(),
+            !args.peers.is_empty(),
+        ),
         mtp: resolved.mtp > 0,
         vision: MediaMode::Off,
         graphs: false,
         host_prefix: None,
-        replies: Default::default(),
+        replies: spark_reply::requested(),
         weight_limit: None,
-        peer_diagnostics: false,
+        peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
         rtx_expert_workspace,
         mtp_expert_workspace,
     }
@@ -170,6 +215,7 @@ fn settings(
 
 fn budgets(
     gpus: &[cuteafd_core::RuntimeSample],
+    sparks: &[u64],
     host: (u64, u64),
     headroom: u64,
 ) -> Vec<p::Budget> {
@@ -190,6 +236,12 @@ fn budgets(
             },
         })
         .collect();
+    out.extend(
+        sparks
+            .iter()
+            .enumerate()
+            .map(|(rank, &bytes)| recipe::spark_budget(rank as u8, bytes)),
+    );
     out.push(p::Budget {
         id: "host".into(),
         locations: vec![p::Location::HOST, p::Location::PINNED],
@@ -224,6 +276,7 @@ pub(super) fn with_runtime<T>(
     let geom = geometry(cfg, catalog)?;
     let names = programs::required_program_names(cfg, &resolved)?;
     let drafting = resolved.mtp > 0;
+    let peers = args.peers.as_slice();
 
     cuteafd_core::set_expert_geometry(geom).map_err(|prev| {
         anyhow::anyhow!(
@@ -232,9 +285,9 @@ pub(super) fn with_runtime<T>(
     })?;
 
     // SAFETY: `library` outlives every owner below; process expert geometry was fixed above.
-    let library = unsafe { NativeLibrary::load_for_experts(&args.native_lib, geom)? };
+    let library = Arc::new(unsafe { NativeLibrary::load_for_experts(&args.native_lib, geom)? });
     let physical = resolved.devices.clone();
-    ensure!(physical.len() == 1, "NemoChonk M4a expects 1 coordinator GPU");
+    ensure!(physical.len() == 1, "NemoChonk M4b expects 1 coordinator GPU");
     check_device(&library.cuda_device_info(physical[0])?)?;
 
     let device0 = Device {
@@ -255,6 +308,20 @@ pub(super) fn with_runtime<T>(
     );
 
     let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
+    let spark_bytes = if peers.is_empty() {
+        Vec::new()
+    } else {
+        let bytes = cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(
+            &peers.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        )?;
+        ensure!(
+            bytes.len() == peers.len(),
+            "NemoChonk Spark budgets cover {} of {} ranks",
+            bytes.len(),
+            peers.len()
+        );
+        bytes
+    };
     let marks = device_marks(cfg, &resolved, &prefix)?;
     let moe_blocks = cfg.moe_blocks();
     let trunk_sublayers: Vec<usize> = moe_blocks
@@ -262,13 +329,19 @@ pub(super) fn with_runtime<T>(
         .map(|&b| cfg.blocks[b].mixer_sublayer)
         .collect();
     let max_expert_rows = usize::try_from(resolved.prefill.unit_rows)?.max(resolved.decode_rows);
-    let rtx_expert_ws = Some(RoutedExperts::plan_trunk_workspace_bytes(
-        device0.id,
-        fp8_tensors,
-        &args.native_lib,
-        &trunk_sublayers,
-        max_expert_rows,
-    )?);
+    let onboard_may_run =
+        peers.is_empty() || !matches!(args.rtx_expert_layers, OnboardSetting::Layers(0));
+    let rtx_expert_ws = onboard_may_run
+        .then(|| {
+            RoutedExperts::plan_trunk_workspace_bytes(
+                device0.id,
+                fp8_tensors,
+                &args.native_lib,
+                &trunk_sublayers,
+                max_expert_rows,
+            )
+        })
+        .transpose()?;
     let mtp_expert_ws = drafting
         .then(|| {
             MtpExperts::plan_workspace_bytes(
@@ -286,20 +359,33 @@ pub(super) fn with_runtime<T>(
     let inventory =
         RuntimeInventory::measure(&library, &physical, InventoryPhase::PreWeight, |_| {
             progs.load_matching(|name| names.contains(name))?;
-            preloaded_trunk_fp8 = Some(experts::preload_modules(&args.native_lib, 1)?);
+            if !peers.is_empty() {
+                library
+                    .v41_compact_reducer()?
+                    .require_plane_reduction(u32::try_from(peers.len())?)?;
+            }
+            if onboard_may_run {
+                preloaded_trunk_fp8 = Some(experts::preload_modules(&args.native_lib, 1)?);
+            }
             if drafting {
                 preloaded_mtp_fp8 = Some(experts::preload_modules(&args.native_lib, 1)?);
             }
             Ok(())
         })?;
 
-    let inv = plan::header_inventory_for(cfg, input, resolved.core_mode, settings.mtp, 1, 0)?;
+    let inv =
+        plan::header_inventory_for(cfg, input, resolved.core_mode, settings.mtp, 1, peers.len())?;
     let refused = |r: p::Refusal| anyhow::anyhow!("NemoChonk placement refused: {r}");
     let (solved, no_onboard) = recipe::solve(
         cfg,
         &inv,
         &settings,
-        budgets(&inventory.gpus, host, prefix.host_cache_headroom_bytes),
+        budgets(
+            &inventory.gpus,
+            &spark_bytes,
+            host,
+            prefix.host_cache_headroom_bytes,
+        ),
     )
     .map_err(refused)?;
     let placed = recipe::execution(cfg, &inv, &settings, &solved, no_onboard).map_err(refused)?;
@@ -324,17 +410,20 @@ pub(super) fn with_runtime<T>(
         .value("prefix-cache-entries", prefix.prefix_cache_entries)
         .publish();
 
+    let onboard = placed.onboard_layers;
+    let rtx_sublayers = trunk_sublayers[..onboard].to_vec();
+    let spark_sublayers = trunk_sublayers[onboard..].to_vec();
     ensure!(
-        placed.onboard_layers == moe_blocks.len(),
-        "NemoChonk M4a requires all {} routed layers onboarded (placed {})",
-        moe_blocks.len(),
-        placed.onboard_layers
+        spark_sublayers.is_empty() == peers.is_empty(),
+        "NemoChonk placement resolved {} Spark routed layers with {} Spark peers",
+        spark_sublayers.len(),
+        peers.len()
     );
 
     let working = SparkWorkingSet {
-        rtx_layers: moe_blocks.clone(),
-        spark_layers: Vec::new(),
-        spark_ranks: 0,
+        rtx_layers: rtx_sublayers.clone(),
+        spark_layers: spark_sublayers.clone(),
+        spark_ranks: peers.len(),
         prefill_lanes: 1,
     };
     let reserves = vec![graph_reserve::disabled(0)];
@@ -349,18 +438,84 @@ pub(super) fn with_runtime<T>(
         &reserves,
     )?;
 
-    // Mount trunk core arena + onboarded MXFP4 routed experts + optional MTP core & experts.
-    let rank_weights = RankWeights::load(device0, checkpoint, cfg, resolved.core_mode, 0, 1)?;
-    let trunk_budget = device0.run(|| library.cuda_allocatable_memory_info())?.0;
-    let trunk_whole = RoutedExperts::load_trunk(
-        device0,
-        fp8_tensors,
-        &args.native_lib,
-        trunk_sublayers,
-        max_expert_rows,
-        trunk_budget,
-        preloaded_trunk_fp8.take(),
-    )?;
+    let transport_config = TcpTransportConfig::default();
+    let spark_link_layout = if spark_sublayers.is_empty() {
+        None
+    } else {
+        Some(
+            recipe::spark_link(cfg, peers.len(), &settings)
+                .map_err(refused)?
+                .into_iter()
+                .next()
+                .context("NemoChonk placement has no Spark link")?,
+        )
+    };
+    let pending = if let Some(layout) = &spark_link_layout {
+        let view = checkpoint
+            .view
+            .as_ref()
+            .context("NemoChonk Spark admission requires selected checkpoint view")?;
+        let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
+            "nemochonk",
+            &cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(catalog)?
+                .exports(),
+            Some(u32::try_from(resolved.decode_rows)?),
+            resolved.prefill.unit_rows,
+            resolved.prefill.waves,
+        )?;
+        let model = ModelAdmission::for_clients(
+            geom,
+            layout.geometry().endpoints.endpoint,
+            layout.geometry().endpoints.rings,
+            1,
+            executions,
+        )?;
+        let admission = SparkAdmission::plan_view(
+            view,
+            geom,
+            Some(catalog),
+            &working,
+            peers.len(),
+            model,
+            None,
+        )?;
+        let expected =
+            recipe::expected_spark_assignments(cfg, &inv, &settings, onboard).map_err(refused)?;
+        admission.verify_assignment_bytes(&expected)?;
+        Some(admission.start(peers)?)
+    } else {
+        None
+    };
+
+    // Mount trunk core arena concurrently while Sparks admit & load their MXFP4 shards.
+    let rank_weights = load_while_admitting(pending, || {
+        RankWeights::load(device0, checkpoint, cfg, resolved.core_mode, 0, 1)
+    })?;
+
+    // Mount optional onboarded RTX MXFP4 trunk prefix (`0 <= onboard <= routed_layers`).
+    let trunk_whole = if rtx_sublayers.is_empty() {
+        drop(preloaded_trunk_fp8);
+        None
+    } else {
+        let trunk_budget = device0.run(|| library.cuda_allocatable_memory_info())?.0;
+        let whole = RoutedExperts::load_trunk(
+            device0,
+            fp8_tensors,
+            &args.native_lib,
+            rtx_sublayers,
+            max_expert_rows,
+            trunk_budget,
+            preloaded_trunk_fp8.take(),
+        )?;
+        if let Some(charged) = rtx_expert_ws {
+            ensure!(
+                whole.workspace_bytes() as u64 == charged,
+                "NemoChonk onboarded RTX MXFP4 workspace {} B differs from charged {charged} B",
+                whole.workspace_bytes()
+            );
+        }
+        Some(whole)
+    };
 
     let (mtp_weights, mtp_experts) = if drafting {
         let mtp_w = RankWeights::load_mtp(device0, checkpoint, cfg, resolved.core_mode)?;
@@ -389,6 +544,44 @@ pub(super) fn with_runtime<T>(
         stream: stream0.raw,
     }]];
 
+    let spark_experts = if let Some(layout) = spark_link_layout {
+        let mut link = device0.run(|| {
+            SparkLink::prepared(
+                &library,
+                SparkWorld::canonical(peers.len())?,
+                peers,
+                transport_config,
+                layout,
+            )
+        })?;
+        link.enable_terminal_ownership(Arc::clone(&library))?;
+        let unit_rows = usize::try_from(resolved.prefill.unit_rows)?;
+        let boot_rows = unit_rows.max(resolved.decode_rows);
+        let latent_geom = experts::latent_geometry(cfg)?;
+        let boot_shape = latent_geom.bootstrap_shape(
+            boot_rows,
+            boot_rows,
+            ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+            true,
+        )?;
+        device0.run(|| link.bootstrap(&boot_shape))?;
+        ensure!(
+            link.installed_grouping()?.len() == peers.len(),
+            "NemoChonk Spark bootstrap requires installed grouping from all {} admitted ranks",
+            peers.len()
+        );
+        Some(SparkExperts::new(
+            link,
+            cfg,
+            PLACEMENT_VERSION,
+            resolved.decode_rows,
+            resolved.decode_rows,
+            unit_rows,
+        )?)
+    } else {
+        None
+    };
+
     let selector_owners = solved
         .facts
         .allocations
@@ -409,7 +602,8 @@ pub(super) fn with_runtime<T>(
             &resolved,
             mount,
             RoutedExperts {
-                trunk: Some(trunk_whole),
+                trunk: trunk_whole,
+                spark: spark_experts,
                 mtp: mtp_experts,
             },
             selector_owners,
@@ -508,6 +702,7 @@ mod tests {
             onboard: OnboardSetting::Auto,
             routed_layers: routed,
             has_mxfp4_experts: true,
+            replies: Default::default(),
         };
         assert_eq!(check(&resolved, &base), Ok(()));
         assert_eq!(
@@ -520,6 +715,10 @@ mod tests {
         );
         assert_eq!(
             check(&resolved, &Layout { onboard: OnboardSetting::Layers(routed - 1), ..base }),
+            Err(LayoutError::PartialOnboard)
+        );
+        assert_eq!(
+            check(&resolved, &Layout { onboard: OnboardSetting::Layers(0), ..base }),
             Err(LayoutError::PartialOnboard)
         );
         let err = check(
@@ -541,6 +740,61 @@ mod tests {
         assert!(
             msg.contains(&(routed + 5).to_string()) && msg.contains(&routed.to_string()),
             "expected error to name both requested and available counts: {msg}"
+        );
+    }
+
+    #[test]
+    fn check_admits_hybrid_and_all_spark_layouts_and_refuses_bad_peers_or_replies() {
+        let resolved = resolved_default();
+        let routed = options::tests::flash_config().moe_blocks().len();
+        let p0: std::net::SocketAddr = "10.0.0.1:9000".parse().unwrap();
+        let p1: std::net::SocketAddr = "10.0.0.2:9000".parse().unwrap();
+        let peers = [p0, p1];
+        let base = Layout {
+            peers: &peers,
+            onboard: OnboardSetting::Auto,
+            routed_layers: routed,
+            has_mxfp4_experts: true,
+            replies: Default::default(),
+        };
+        assert_eq!(check(&resolved, &base), Ok(()));
+        assert_eq!(
+            check(&resolved, &Layout { onboard: OnboardSetting::Layers(0), ..base }),
+            Ok(())
+        );
+        assert_eq!(
+            check(&resolved, &Layout { onboard: OnboardSetting::Layers(6), ..base }),
+            Ok(())
+        );
+        assert_eq!(
+            check(&resolved, &Layout { onboard: OnboardSetting::Layers(routed + 1), ..base }),
+            Err(LayoutError::ExcessOnboard {
+                requested: routed + 1,
+                available: routed,
+            })
+        );
+        let dup = [p0, p0];
+        assert_eq!(
+            check(&resolved, &Layout { peers: &dup, ..base }),
+            Err(LayoutError::RepeatedPeer)
+        );
+        let nine = vec![p0; 9];
+        assert_eq!(
+            check(&resolved, &Layout { peers: &nine, ..base }),
+            Err(LayoutError::TooManySparks { requested: 9 })
+        );
+        assert_eq!(
+            check(
+                &resolved,
+                &Layout {
+                    replies: spark_reply::SparkReplyFormats {
+                        prefill: Some(spark_reply::SparkReplyFormat::I8),
+                        decode: None,
+                    },
+                    ..base
+                }
+            ),
+            Err(LayoutError::SparkReplies)
         );
     }
 }
