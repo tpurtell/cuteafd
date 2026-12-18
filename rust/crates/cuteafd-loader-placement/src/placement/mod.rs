@@ -203,6 +203,7 @@ pub enum AttentionClass {
     Swa,
     Kda,
     Gdn,
+    Gdp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,0 +1,1193 @@
+//! NemoChonk physical owners for the shared contract planner (`solve_prepared`, #962 / #967).
+//!
+//! One recipe charges every owner rankwise and separately, by name (`other_bytes == 0`):
+//!
+//! | Owner | Where | Sized by |
+//! |---|---|---|
+//! | `nemochonk.r{g}.weights` | each GPU | header-exact trunk core arena (Ask #301 BF16 default or opt-in MXFP8 E4M3+UE8M0) |
+//! | `nemochonk.r{g}.gdp.state` / `.gdp.conv` | each GPU | `CONCURRENCY` (1..=64) Rank-3 GDP state slots |
+//! | `nemochonk.r{g}.gdp.marks` | each GPU | retained prefix GDP marks (shared mark policy or `PREFIX_SLOTS`) |
+//! | `nemochonk.r{g}.gdp.replay` | each GPU | `DECODE_ROWS` (64/128) Rank-3 GDP verify replay scratch, with MTP on |
+//! | `nemochonk.r{g}.gdp.scratch`, `.decode`, `.unit.{w}` | each GPU | step planes (`workspace::RankStep::planes`) |
+//! | `nemochonk.r{g}.dsa.pages` | each GPU owning DSA blocks | pool pages (`4/4` Nano, `6/6` Flash on TP2): KV + 132 B FP8 indexer |
+//! | `nemochonk.r{g}.peer.*` | each GPU of a pair | TP2 reduce exchange |
+//! | `nemochonk.head.logits`, `nemochonk.head.blas`, `selector.*` | head GPU | vocabulary at `DECODE_ROWS` |
+//! | `nemochonk.mtp.*` | head GPU | MTP core arena, MTP MXFP4 experts arena, MTP DSA+indexer pages, scratch, expert workspace |
+//! | `nemochonk.mtp.uploads.{plane}` | pinned host | MTP ordered uploads |
+//! | `nemochonk.r{g}.experts.{n}`, `.workspace` | onboarding GPUs | header-exact MXFP4 routed layers `[..n]` (whole on 1 RTX, TP2 halves on 2 RTX) |
+//! | `nemochonk.spark{r}.experts.{n}`, `.execution`, `.io.*`, `.runtime` | Spark ranks | header-exact `LayerShard` MXFP4 slices of layers `[n..]` + attic-aligned backing |
+//! | `nemochonk.vision.weights`, `.scratch` | Spark rank 0 (`VISION=auto` with Sparks) else GPU 0 | header-exact Pixtral 30L tower + projector + scratch |
+//! | graph envelope | each GPU | provisional pre-census decode-graph envelope |
+use cuteafd_core::memory_layout::{Category, DriverPageTableModel, MemoryKind};
+use cuteafd_loader_placement::family_options::NemoChonkKvFormats;
+use cuteafd_loader_placement::placement::{
+    self,
+    planner::{
+        self as p, Activation, Allocation, ByteCurve, Component, ComponentKind, Device, Domain,
+        Lifetime, Location, Phase, Refusal, Variable,
+    },
+    FfnMode, LayerMode,
+};
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+use cuteafd_loader_plan::plan::MediaMode;
+
+use crate::families::nemochonk::{
+    cache::{self, DsaPages, GdpLayout, MtpPages},
+    config::{CoreNumericsMode, NemoChonkConfig},
+    weights::{self, head_rank, Packed, RoutedLayer},
+    workspace::{self, RankStep},
+};
+
+pub const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
+
+/// 1 RTX keeps every block whole on GPU 0; 2 RTX splits GDP heads and dense/shared FFNs
+/// while assigning each DSA block whole to an alternating GPU owner.
+pub use cuteafd_loader_placement::placement::executor_modes::NEMOCHONK as EXECUTOR;
+
+/// Provisional pre-census decode-graph envelopes (conservative 2 MiB-aligned planning
+/// values, matching Ling3/Ergo until the NemoChonk M4 W1 graph census).
+pub const PROVISIONAL_GRAPHS: [u64; 2] = [1536 << 20, 1792 << 20];
+const GRAPH_SOURCE: &str = "nemochonk provisional pre-census decode graphs (#962)";
+const SPARK_EXECUTION: &str = "nemochonk provisional Spark MXFP4 execution workspace (#962)";
+
+/// Header-exact weight arena inventories placed by the shared contract planner.
+#[derive(Debug, Clone)]
+pub struct Inventory {
+    pub gpus: usize,
+    pub sparks: usize,
+    pub core_mode: CoreNumericsMode,
+    /// Trunk core arena per coordinator GPU.
+    pub targets: Vec<WeightArenaLayout>,
+    /// Routed MoE blocks in onboarding order (`routed[..n]` onboard onto RTX).
+    pub routed: Vec<RoutedLayer>,
+    /// Native 1-layer MTP core arena and its MXFP4 routed-experts arena (both on head GPU).
+    pub mtp: Option<(WeightArenaLayout, WeightArenaLayout)>,
+    /// Pixtral 30L vision encoder + patch merger + adapter arena.
+    pub vision: Option<WeightArenaLayout>,
+}
+
+/// Admission request settings for one NemoChonk solve.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub context: p::Context,
+    pub pool: Option<u64>,
+    pub target: Option<u64>,
+    /// Active Rank-3 GDP state slots (`CONCURRENCY`, 1..=64, default 16).
+    pub slots: u64,
+    /// Device-resident retained GDP prefix marks.
+    pub marks: u64,
+    /// Per-lane verify/decode rows (`DECODE_ROWS`, 1..=128, default 64).
+    pub decode_rows: u64,
+    pub device_sampling: bool,
+    pub prefill: p::PrefillShape,
+    pub kv: NemoChonkKvFormats,
+    pub onboard: p::Pin<u64>,
+    /// Native 1-layer MTP drafting (enables MTP arenas, MTP KV pages, and Rank-3 GDP replay scratch).
+    pub mtp: bool,
+    /// Vision placement policy (`VISION=auto`: Spark-0-first when `sparks > 0`, else GPU 0).
+    pub vision: MediaMode,
+    pub graphs: bool,
+    /// Host-tier prefix quota and chunk bytes.
+    pub host_prefix: Option<(u64, u64)>,
+    pub replies: cuteafd_core::spark_reply::SparkReplyFormats,
+    pub weight_limit: Option<placement::ResidentWeights>,
+    pub peer_diagnostics: bool,
+}
+
+fn invalid(what: impl Into<String>) -> Refusal {
+    Refusal::InvalidFact(what.into())
+}
+
+fn refusal(error: anyhow::Error) -> Refusal {
+    invalid(format!("nemochonk: {error:#}"))
+}
+
+fn fixed(
+    id: impl Into<String>,
+    location: Location,
+    bytes: u64,
+    lifetime: Lifetime,
+    category: Category,
+    group: &str,
+    maximum: u64,
+) -> Option<Component> {
+    (bytes > 0).then(|| {
+        Component::allocation(
+            Allocation::buffer(id, location, bytes, lifetime, category, group),
+            ByteCurve::fixed(bytes, maximum),
+            false,
+            maximum,
+        )
+    })
+}
+
+fn when(mut components: Vec<Component>, activation: &Activation) -> Vec<Component> {
+    for component in &mut components {
+        component.activation = activation.clone();
+    }
+    components
+}
+
+pub fn counts(inv: &Inventory) -> Vec<usize> {
+    (0..=inv.routed.len()).collect()
+}
+
+/// Page curve for one GPU's DSA KV + FP8 indexer pages across `backings` separate device buffers.
+pub fn dsa_curve(page_bytes: u64, backings: u64, maximum: u64) -> ByteCurve {
+    ByteCurve::paged(
+        page_bytes,
+        page_bytes,
+        p::SM120_ALLOCATION_GRANULARITY_BYTES,
+        backings,
+        maximum,
+    )
+}
+
+/// Pool bytes per page on `gpu`: owned trunk DSA layers (KV + FP8 indexer) plus MTP on head GPU.
+pub fn page_bytes(cfg: &NemoChonkConfig, s: &Settings, gpu: usize, gpus: usize) -> Result<u64, Refusal> {
+    let dsa = DsaPages::new(cfg, gpu, gpus, s.kv.dsa).map_err(refusal)?;
+    let mtp = if s.mtp && gpu == head_rank(gpus) {
+        MtpPages::new(cfg, s.kv.draft).map_err(refusal)?.map_or(0, |p| p.page_bytes())
+    } else {
+        0
+    };
+    Ok(dsa.page_bytes() + mtp)
+}
+
+/// Peak live CUDA streams per coordinator GPU.
+pub fn live_streams(gpus: usize, gpu: usize, sparks: usize, host_prefix: bool) -> u64 {
+    3 + u64::from(gpus == 2) + u64::from(gpu == 0 && sparks > 0) + 2 * u64::from(host_prefix)
+}
+
+/// Resolve the vision tower's physical location (`VISION=auto`: Spark-0-first when Sparks exist, else GPU 0).
+pub fn vision_location(mode: MediaMode, gpus: usize, sparks: usize) -> Result<Option<Location>, Refusal> {
+    let spark = |rank: usize| Location {
+        device: Device::Spark(rank as u8),
+        domain: Domain::Managed,
+    };
+    match mode {
+        MediaMode::Off => Ok(None),
+        MediaMode::Auto => Ok(Some(if sparks > 0 {
+            spark(0)
+        } else {
+            Location::coordinator(0)
+        })),
+        MediaMode::Spark(rank) => {
+            let rank = rank.unwrap_or(0);
+            if rank >= sparks {
+                return Err(invalid(format!(
+                    "nemochonk VISION=spark:{rank} requested, but only {sparks} Spark ranks are configured"
+                )));
+            }
+            Ok(Some(spark(rank)))
+        }
+        MediaMode::Rtx(gpu) => {
+            let gpu = gpu.unwrap_or(0);
+            if gpu >= gpus {
+                return Err(invalid(format!(
+                    "nemochonk VISION=rtx:{gpu} requested, but only {gpus} RTX GPUs are configured"
+                )));
+            }
+            Ok(Some(Location::coordinator(gpu as u8)))
+        }
+    }
+}
+
+/// Build the full NemoChonk contract over coordinator GPUs, Spark ranks, and host memory.
+pub fn contract(
+    cfg: &NemoChonkConfig,
+    inv: &Inventory,
+    s: &Settings,
+    maximum: u64,
+) -> Result<p::Contract, Refusal> {
+    let gpus = inv.gpus;
+    if !matches!(gpus, 1 | 2) || inv.targets.len() != gpus || s.slots == 0 || maximum == 0 {
+        return Err(invalid(
+            "nemochonk runs on 1 or 2 coordinator GPUs with positive state slots and pool",
+        ));
+    }
+    cache::check_decode_rows(s.decode_rows).map_err(refusal)?;
+    let head = head_rank(gpus);
+    let page_rows = cache::PAGE_ROWS;
+    let rows = s.prefill.rows;
+    let mut components = Vec::new();
+    let mut allowances = Vec::new();
+    let live = Lifetime::TARGET;
+
+    for gpu in 0..gpus {
+        let location = Location::coordinator(gpu as u8);
+        let at = |name: &str| format!("nemochonk.r{gpu}.{name}");
+        components.extend(p::weight_arena_components(
+            &inv.targets[gpu],
+            location,
+            Lifetime::RESIDENT,
+            maximum,
+            MemoryKind::Weights,
+        )?);
+        let gdp = GdpLayout::new(cfg, gpus).map_err(refusal)?;
+        let dsa = DsaPages::new(cfg, gpu, gpus, s.kv.dsa).map_err(refusal)?;
+        let step = RankStep {
+            cfg,
+            gdp,
+            ranks: gpus as u64,
+            has_dsa: dsa.layers > 0,
+            context: s.context.maximum,
+            drafter: s.mtp,
+        };
+        let slot = gdp.slot_bytes().map_err(refusal)?;
+        let mul = |a: u64, b: u64, what| a.checked_mul(b).ok_or(Refusal::Overflow(what));
+        let mut owners = vec![
+            (
+                at("gdp.state"),
+                mul(s.slots, gdp.recurrent_slot_bytes().map_err(refusal)?, "GDP recurrent state")?,
+                Category::Kv,
+                "GDP recurrent state S (CONCURRENCY slots)",
+            ),
+            (
+                at("gdp.conv"),
+                mul(s.slots, gdp.conv_slot_bytes().map_err(refusal)?, "GDP conv state")?,
+                Category::Kv,
+                "GDP short-conv state (CONCURRENCY slots)",
+            ),
+            (
+                at("gdp.marks"),
+                mul(s.marks, slot, "GDP prefix marks")?,
+                Category::Prefix,
+                "GDP retained prefix marks",
+            ),
+            (
+                at("gdp.scratch"),
+                gdp.decode_scratch_bytes(s.decode_rows).map_err(refusal)?,
+                Category::Workspace,
+                "GDP decode core scratch",
+            ),
+            (
+                at("decode"),
+                step.decode_bytes(s.decode_rows).map_err(refusal)?,
+                Category::Workspace,
+                "decode/verify step planes and program scratch",
+            ),
+        ];
+        if s.mtp {
+            owners.push((
+                at("gdp.replay"),
+                gdp.replay_bytes(s.decode_rows).map_err(refusal)?,
+                Category::Kv,
+                "Rank-3 GDP verify replay scratch (DECODE_ROWS)",
+            ));
+        }
+        for wave in 0..s.prefill.waves {
+            owners.push((
+                at(&format!("unit.{wave}")),
+                step.unit_bytes(rows).map_err(refusal)?,
+                Category::Workspace,
+                "prefill unit planes and program scratch",
+            ));
+        }
+        if gpus == 2 {
+            let receive = usize::try_from(rows.max(s.decode_rows) * cfg.dim as u64 * 4)
+                .map_err(|_| Refusal::Overflow("nemochonk peer exchange"))?;
+            let slots = usize::try_from(workspace::peer_slots(s.prefill.waves))
+                .map_err(|_| Refusal::Overflow("nemochonk peer exchange"))?;
+            let peer = cuteafd_loader_placement::serving_capacity::PeerStorageLayout::new(
+                slots,
+                receive,
+                s.peer_diagnostics,
+            )
+            .map_err(refusal)?;
+            for (name, bytes) in [
+                ("peer.recv", peer.receive_bytes * slots),
+                ("peer.control", peer.control_bytes),
+                ("peer.progress", peer.progress_bytes),
+            ] {
+                owners.push((at(name), bytes as u64, Category::Transport, "TP2 peer exchange"));
+            }
+        }
+        if gpu == head {
+            owners.push((
+                "nemochonk.head.blas".into(),
+                cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE as u64,
+                Category::Workspace,
+                "target vocabulary head cuBLAS workspace",
+            ));
+            owners.push((
+                "nemochonk.head.logits".into(),
+                s.decode_rows * cfg.vocab_size as u64 * 4,
+                Category::Workspace,
+                "target vocabulary logits",
+            ));
+        }
+        for (id, bytes, category, group) in owners {
+            components.extend(fixed(id, location, bytes, live, category, group, maximum));
+        }
+        if dsa.layers > 0 {
+            let id = at("dsa.pages");
+            let bytes = dsa.page_bytes();
+            components.push(Component::allocation(
+                Allocation::buffer(&id, location, bytes, live, Category::Kv, "DSA KV and FP8 indexer records"),
+                dsa_curve(bytes, dsa.backings(), maximum),
+                false,
+                maximum,
+            ));
+        }
+        let streams = live_streams(gpus, gpu, inv.sparks, s.host_prefix.is_some());
+        let slabs = p::cuda_stream_slab_bytes(streams)?;
+        components.push(Component {
+            activation: Activation::always(),
+            bytes: ByteCurve::fixed(slabs, maximum),
+            kind: ComponentKind::PhysicalAllowance(p::Allowance {
+                location,
+                bytes: slabs,
+                lifetime: Lifetime::RESIDENT,
+                assumed: false,
+                source: format!("nemochonk/driver-stream-slabs/gpu{gpu} ({streams} live streams)"),
+            }),
+        });
+        if s.graphs {
+            let graph = placement::graph_reserve::current_envelope_bytes(gpu, PROVISIONAL_GRAPHS[gpus - 1])
+                .map_err(|error| invalid(format!("nemochonk graph reserve: {error}")))?;
+            let assumed = graph.base_source != "user override";
+            let source = if assumed { GRAPH_SOURCE } else { graph.source };
+            allowances.push(p::Allowance {
+                location,
+                bytes: graph.bytes,
+                lifetime: Lifetime {
+                    first: Phase::Warmup,
+                    last: Phase::Growth,
+                },
+                source: placement::graph_reserve::source(&format!("nemochonk.graphs.{gpu}; {source}")),
+                assumed,
+            });
+        }
+    }
+
+    components.extend(
+        p::serving::SelectorOwners {
+            location: Location::coordinator(head as u8),
+            capacity: usize::try_from(s.decode_rows)
+                .map_err(|_| Refusal::Overflow("nemochonk selector"))?,
+            vocab: cfg.vocab_size,
+            device_sampling: s.device_sampling,
+        }
+        .allocations("selector", p::serving::ServingOwners::LIFETIME)?
+        .into_iter()
+        .map(|owner| {
+            let bytes = owner.bytes;
+            Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum)
+        }),
+    );
+
+    if let Some((quota, chunk)) = s.host_prefix {
+        components.extend(
+            p::serving::HostPrefixOwners {
+                quota_bytes: quota,
+                chunk_bytes: chunk,
+            }
+            .allocations("nemochonk.host-prefix", p::serving::ServingOwners::LIFETIME)?
+            .into_iter()
+            .map(|owner| {
+                let bytes = owner.bytes;
+                Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum)
+            }),
+        );
+    }
+
+    for allowance in allowances {
+        let bytes = allowance.bytes;
+        components.push(Component {
+            activation: Activation::always(),
+            bytes: ByteCurve::fixed(bytes, maximum),
+            kind: ComponentKind::Allowance(allowance),
+        });
+    }
+
+    let mut variables = vec![
+        Variable::AttentionProfiles {
+            layers: (0..cfg.blocks.len()).collect(),
+            values: vec![modes(cfg, gpus)],
+        },
+        Variable::Prefill(vec![s.prefill]),
+        Variable::Lanes(vec![1]),
+    ];
+
+    let spark = |rank: usize| Location {
+        device: Device::Spark(rank as u8),
+        domain: Domain::Managed,
+    };
+
+    // Native 1-layer MTP drafter: core arena, MXFP4 experts arena, DSA KV+indexer pages,
+    // step scratch, expert workspace, and pinned uploads on head GPU.
+    if let Some((arena, experts)) = inv.mtp.as_ref().filter(|_| s.mtp) {
+        variables.push(Variable::DraftHome(vec![head as u8]));
+        let location = Location::coordinator(head as u8);
+        let draft = Lifetime {
+            first: Phase::DraftLoad,
+            last: Phase::Growth,
+        };
+        components.extend(p::weight_arena_components(
+            arena,
+            location,
+            draft,
+            maximum,
+            MemoryKind::DrafterWeights,
+        )?);
+        if let Some(mtp_pages) = MtpPages::new(cfg, s.kv.draft).map_err(refusal)? {
+            let draft_page = mtp_pages.page_bytes();
+            components.push(Component::allocation(
+                Allocation::buffer(
+                    "nemochonk.mtp.pages",
+                    location,
+                    draft_page,
+                    draft,
+                    Category::Drafter,
+                    "MTP DSA KV and FP8 indexer records",
+                ),
+                dsa_curve(draft_page, mtp_pages.backings(), maximum),
+                false,
+                maximum,
+            ));
+        }
+        components.extend(fixed(
+            "nemochonk.mtp.scratch",
+            location,
+            workspace::mtp_bytes(cfg, s.decode_rows, rows * s.prefill.waves, s.context.maximum)
+                .map_err(refusal)?,
+            draft,
+            Category::Drafter,
+            "MTP step workspace and prefill hidden capture",
+            maximum,
+        ));
+        for (plane, bytes) in
+            workspace::mtp_uploads(cfg, s.decode_rows, s.context.maximum).map_err(refusal)?
+        {
+            components.extend(fixed(
+                format!("nemochonk.mtp.uploads.{plane}"),
+                Location::PINNED,
+                bytes,
+                draft,
+                Category::Staging,
+                "MTP ordered uploads",
+                maximum,
+            ));
+        }
+        components.extend(p::weight_arena_extent_components(
+            "nemochonk.mtp.experts",
+            experts.bytes() as u64,
+            location,
+            draft,
+            maximum,
+            MemoryKind::DrafterWeights,
+        )?);
+        components.extend(fixed(
+            "nemochonk.mtp.experts.workspace",
+            location,
+            workspace::mtp_mxfp4_workspace(cfg, s.decode_rows),
+            draft,
+            Category::Drafter,
+            "MTP MXFP4 routed expert workspace",
+            maximum,
+        ));
+    }
+
+    // Pixtral 30L bundled vision tower: VISION=auto places Spark-0-first when Sparks serve,
+    // else GPU 0 (0-Spark Nano).
+    if let (Some(arena), Some(vis_cfg), Some(location)) = (
+        inv.vision.as_ref(),
+        cfg.vision.as_ref(),
+        vision_location(s.vision, gpus, inv.sparks)?,
+    ) {
+        let bytes = arena.bytes() as u64;
+        let scratch = workspace::pixtral_vision_scratch_bytes(
+            vis_cfg.max_merged_tokens() as u64,
+            cfg.dim,
+        );
+        if matches!(location.device, Device::Spark(_)) {
+            components.extend(fixed(
+                "nemochonk.vision.weights",
+                location,
+                bytes,
+                Lifetime::RESIDENT,
+                Category::Weights,
+                "Pixtral 30L vision tower and projector",
+                maximum,
+            ));
+        } else {
+            components.extend(p::weight_arena_components(
+                arena,
+                location,
+                Lifetime::RESIDENT,
+                maximum,
+                MemoryKind::Weights,
+            )?);
+        }
+        components.extend(fixed(
+            "nemochonk.vision.scratch",
+            location,
+            scratch,
+            live,
+            Category::Workspace,
+            "Pixtral 30L vision encoder scratch",
+            maximum,
+        ));
+    }
+
+    // Routed MXFP4 experts: ordered prefix onboards onto RTX (whole on 1 RTX, TP2 halves
+    // on 2 RTX); remaining routed layers stay on Sparks via balanced LayerShard slices.
+    let counts = counts(inv);
+    let onboard = variables.len();
+    variables.push(Variable::Onboard {
+        layers: inv.routed.iter().map(|l| l.block).collect(),
+        destination: (0..gpus as u8).collect(),
+        counts: counts.clone(),
+    });
+    if inv.sparks > 0 {
+        variables.push(Variable::ExpertHome {
+            layers: inv.routed.iter().map(|l| l.block).collect(),
+            rank_sets: vec![(0..inv.sparks as u8).collect()],
+        });
+    }
+
+    let mut requires = Vec::new();
+    let spark_block = weights::slice_block(cfg.moe.expert_hidden_dim, inv.sparks);
+    let spark_width = |ord: usize, rank: usize| -> Result<u64, Refusal> {
+        cuteafd_core::tp_units::LayerShard::new(
+            cfg.moe.expert_hidden_dim,
+            spark_block,
+            ord,
+            inv.sparks,
+            rank,
+        )
+        .map(|s| s.width as u64)
+        .map_err(|e| invalid(format!("nemochonk Spark MXFP4 slice: {e:?}")))
+    };
+
+    for (option, &count) in counts.iter().enumerate() {
+        let activation = Activation::choice(onboard, option);
+        let remote = count < inv.routed.len();
+        // Without Sparks every routed layer must live on RTX; with Sparks at least one stays remote.
+        if remote != (inv.sparks > 0) {
+            requires.push(p::Requires {
+                when: p::Choice { variable: onboard, option },
+                any_of: vec![],
+            });
+            continue;
+        }
+        if count > 0 {
+            let expert_width = (cfg.moe.expert_hidden_dim / gpus) as u64;
+            let rtx_ws = workspace::rtx_mxfp4_workspace(cfg, expert_width, rows.max(s.decode_rows));
+            for gpu in 0..gpus {
+                let mut packed = Packed::default();
+                for layer in &inv.routed[..count] {
+                    packed.extend(if gpus == 1 { layer.whole } else { layer.halves });
+                }
+                let location = Location::coordinator(gpu as u8);
+                components.extend(when(
+                    p::weight_arena_extent_components(
+                        &format!("nemochonk.r{gpu}.experts.{count}"),
+                        packed.bytes(),
+                        location,
+                        Lifetime::RESIDENT,
+                        maximum,
+                        MemoryKind::Experts,
+                    )?,
+                    &activation,
+                ));
+                components.extend(when(
+                    fixed(
+                        format!("nemochonk.r{gpu}.experts.{count}.workspace"),
+                        location,
+                        rtx_ws,
+                        live,
+                        Category::Workspace,
+                        "onboarded RTX MXFP4 routed-expert workspace",
+                        maximum,
+                    )
+                    .into_iter()
+                    .collect(),
+                    &activation,
+                ));
+            }
+        }
+        if remote {
+            for rank in 0..inv.sparks {
+                let mut packed = Packed::default();
+                for layer in &inv.routed[count..] {
+                    packed.extend(layer.spark[rank]);
+                }
+                let bytes = WeightArenaLayout::spark_backing_bytes(packed.bytes()).map_err(refusal)?;
+                let id = format!("nemochonk.spark{rank}.experts.{count}");
+                components.extend(when(
+                    fixed(
+                        &id,
+                        spark(rank),
+                        bytes,
+                        Lifetime::RESIDENT,
+                        Category::Experts,
+                        "routed MXFP4 experts (LayerShard intermediate slices)",
+                        maximum,
+                    )
+                    .into_iter()
+                    .collect(),
+                    &activation,
+                ));
+                components.push(Component {
+                    activation: activation.clone(),
+                    bytes: ByteCurve::fixed(bytes, maximum),
+                    kind: ComponentKind::DriverPageTables {
+                        model: DriverPageTableModel::Sm121Arena,
+                        location: spark(rank),
+                        lifetime: Lifetime::RESIDENT,
+                        backing: id,
+                    },
+                });
+            }
+        }
+    }
+
+    if inv.sparks > 0 {
+        let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
+            .ok_or(Refusal::Overflow("Spark runtime residual"))?;
+        for rank in 0..inv.sparks {
+            let widest = (0..inv.routed.len())
+                .map(|ord| spark_width(ord, rank))
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .max()
+                .unwrap_or(0);
+            let exec_bytes =
+                workspace::spark_execution_bytes(cfg, rows, s.prefill.waves, s.decode_rows, widest);
+            components.push(Component {
+                activation: Activation::always(),
+                bytes: ByteCurve::fixed(exec_bytes, maximum),
+                kind: ComponentKind::Allowance(p::Allowance {
+                    location: spark(rank),
+                    bytes: exec_bytes,
+                    lifetime: live,
+                    source: format!("{SPARK_EXECUTION}: nemochonk.spark{rank}.execution"),
+                    assumed: true,
+                }),
+            });
+            components.extend(fixed(
+                format!("nemochonk.spark{rank}.runtime"),
+                spark(rank),
+                runtime,
+                Lifetime::RESIDENT,
+                Category::Runtime,
+                cuteafd_core::memory_layout::spark_runtime_reserve_group(),
+                maximum,
+            ));
+        }
+
+        let links = spark_link(cfg, inv.sparks, s)?;
+        let endpoints: Vec<_> = links
+            .iter()
+            .map(|link| link.geometry().endpoints.endpoint)
+            .collect();
+        let working = placement::SparkWorkingSet {
+            rtx_layers: Vec::new(),
+            spark_layers: inv.routed.iter().map(|l| l.block).collect(),
+            spark_ranks: inv.sparks,
+            prefill_lanes: 1,
+        };
+        let rings = links
+            .first()
+            .ok_or_else(|| invalid("missing NemoChonk Spark endpoint"))?
+            .geometry()
+            .endpoints
+            .rings;
+        for rank in working.selected_ranks() {
+            for (name, bytes) in worker_transport(&working, rank, geometry(cfg), &endpoints, rings)? {
+                components.extend(fixed(
+                    format!("nemochonk.spark{rank}.io.{name}"),
+                    spark(rank),
+                    bytes,
+                    live,
+                    Category::Transport,
+                    name,
+                    maximum,
+                ));
+            }
+        }
+        for link in links {
+            components.extend(link.components(maximum)?);
+        }
+    }
+
+    for component in &mut components {
+        if let ComponentKind::Allowance(allowance) | ComponentKind::PhysicalAllowance(allowance) =
+            &component.kind
+        {
+            component.bytes = ByteCurve::fixed(allowance.bytes, maximum);
+        }
+    }
+    p::fixed_request_tails(
+        &mut components,
+        maximum,
+        &[
+            "weight arena",
+            "DSA KV and FP8 indexer records",
+            "MTP DSA KV and FP8 indexer records",
+        ],
+    )?;
+    components.extend(p::pooled_small_request_selections(
+        &components,
+        &variables,
+        p::PhaseOrder::TARGET_THEN_DRAFT,
+        maximum,
+    )?);
+
+    let mut contract = p::Contract {
+        phase_order: p::PhaseOrder::TARGET_THEN_DRAFT,
+        spark_reply_formats: (inv.sparks > 0).then(|| cuteafd_core::spark_reply::SparkReplyFormats {
+            prefill: Some(s.replies.prefill(false)),
+            decode: Some(s.replies.decode()),
+        }),
+        resident_weight_limit: s.weight_limit,
+        page_rows,
+        pool_page_multiple: 1,
+        maximum_pages: maximum,
+        gpus,
+        variables,
+        requires,
+        components,
+    };
+    contract.add_driver_page_tables();
+    Ok(contract)
+}
+
+/// Per-block execution modes: 1 RTX keeps every block on GPU 0; 2 RTX splits GDP heads
+/// and assigns each DSA block whole to its alternating GPU owner with split FFN.
+pub fn modes(cfg: &NemoChonkConfig, gpus: usize) -> Vec<LayerMode> {
+    cfg.blocks
+        .iter()
+        .map(|block| {
+            if gpus == 1 {
+                WHOLE
+            } else if block.is_gdp() {
+                LayerMode::HeadSplit
+            } else {
+                LayerMode::Whole {
+                    gpu: cache::dsa_owner(cfg, block.block_idx, gpus).unwrap_or(0) as u8,
+                    ffn: FfnMode::Split,
+                }
+            }
+        })
+        .collect()
+}
+
+pub fn hop_spec(cfg: &NemoChonkConfig, s: &Settings, gpus: usize) -> placement::HopSpec {
+    placement::HopSpec {
+        storage: placement::HopStorage::ReceiveSlots,
+        row_bytes: cfg.dim as u64 * 4,
+        rows: s.prefill.rows.max(s.decode_rows),
+        lanes: s.prefill.waves,
+        entry_gpu: 0,
+        head_gpu: head_rank(gpus) as u8,
+        terminal: if gpus == 1 {
+            placement::TerminalHome::AttentionOwner
+        } else {
+            placement::TerminalHome::Head
+        },
+    }
+}
+
+/// Materialize and validate `placement::Placement` against `executor_modes::NEMOCHONK`.
+pub fn execution(
+    cfg: &NemoChonkConfig,
+    inv: &Inventory,
+    s: &Settings,
+    solved: &p::ResolvedPlan,
+    max_pool_tokens_no_onboard: Option<u64>,
+) -> Result<placement::Placement, Refusal> {
+    use placement::{AttentionClass, AttentionPlacement, ExpertHome, ExpertRange, LayerAssignment};
+    let gpus = inv.gpus;
+    let modes = modes(cfg, gpus);
+    if solved.decisions.attention != modes
+        || solved.decisions.prefill != s.prefill
+        || solved.decisions.lanes != 1
+    {
+        return Err(invalid(
+            "nemochonk resolved execution differs from the prepared contract",
+        ));
+    }
+    let local: Vec<usize> = solved
+        .decisions
+        .onboard_layers
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let count = local.len();
+    if local.iter().ne(inv.routed[..count].iter().map(|l| &l.block)) {
+        return Err(invalid(
+            "nemochonk resolved onboarding is not the declared ordered prefix",
+        ));
+    }
+    let pair = gpus == 2;
+    let mut packed = Packed::default();
+    for layer in &inv.routed[..count] {
+        packed.extend(if pair { layer.halves } else { layer.whole });
+    }
+    let layers = modes
+        .iter()
+        .enumerate()
+        .map(|(block_idx, &mode)| LayerAssignment {
+            mode,
+            experts: if !cfg.blocks[block_idx].is_moe() {
+                ExpertHome::Dense
+            } else if local.contains(&block_idx) {
+                if pair {
+                    ExpertHome::RtxTp2
+                } else {
+                    ExpertHome::RtxWhole { gpu: 0 }
+                }
+            } else {
+                ExpertHome::Spark
+            },
+        })
+        .collect();
+    let spec = hop_spec(cfg, s, gpus);
+    let attention = if pair {
+        AttentionPlacement::Layers
+    } else {
+        AttentionPlacement::Heads
+    };
+    let placement = placement::Placement {
+        pool_tokens: solved.pool_tokens,
+        pool_limits: placement::PoolLimits(vec![]),
+        attention_placement: attention,
+        attention_by_kind: vec![
+            (
+                AttentionClass::Gdp,
+                if pair { AttentionPlacement::Heads } else { attention },
+            ),
+            (AttentionClass::Dsa, attention),
+        ],
+        peer_row_bytes: 0,
+        onboard_layers: count,
+        max_pool_tokens_no_onboard,
+        layers,
+        movables: Vec::new(),
+        expert_ranges: (0..gpus)
+            .map(|_| {
+                if pair || count == 0 {
+                    ExpertRange {
+                        first: 0,
+                        layers: 0,
+                        peak_bytes: 0,
+                    }
+                } else {
+                    ExpertRange {
+                        first: local[0],
+                        layers: count,
+                        peak_bytes: packed.bytes(),
+                    }
+                }
+            })
+            .collect(),
+        residual: placement::residual_homes(&modes, &spec)
+            .map_err(|e| invalid(format!("nemochonk hops: {e}")))?,
+        hops: placement::plan_hops(&modes, &spec)
+            .map_err(|e| invalid(format!("nemochonk hops: {e}")))?,
+        tp2: (pair && count > 0).then(|| placement::Tp2Range {
+            first: local[0],
+            layers: count,
+            peak_bytes: [packed.bytes(); 2],
+        }),
+        draft_experts: inv.mtp.as_ref().filter(|_| s.mtp).map(|(_, experts)| {
+            let gpu = head_rank(gpus) as u8;
+            placement::DraftExpertPlacement {
+                mode: LayerMode::Whole {
+                    gpu,
+                    ffn: if pair { FfnMode::Split } else { FfnMode::Owner },
+                },
+                experts: ExpertHome::RtxWhole { gpu },
+                layers: vec![cfg.blocks.len()],
+                arena_bytes: experts.bytes() as u64,
+                unit_map_fingerprints: vec![experts.id().to_owned()],
+            }
+        }),
+        items: (0..gpus)
+            .map(|gpu| solved.items(Location::coordinator(gpu as u8)))
+            .collect::<Result<_, _>>()?,
+    };
+    EXECUTOR
+        .check(&placement)
+        .map_err(|error| invalid(format!("nemochonk executor: {error}")))?;
+    Ok(placement)
+}
+
+/// Wire & Spark transport geometry for NemoChonk LatentMoE:
+/// wire hidden dim is `expert_latent_dim` (768 Nano / 1536 Flash), ungated 2-matrix MXFP4.
+pub fn geometry(cfg: &NemoChonkConfig) -> cuteafd_core::ExpertGeometry {
+    cuteafd_core::ExpertGeometry {
+        hidden: cfg.moe.expert_latent_dim as u32,
+        experts: cfg.moe.num_experts as u32,
+        topk: cfg.moe.num_experts_per_tok as u32,
+        intermediate: cfg.moe.expert_hidden_dim as u32,
+        layers: cfg.blocks.len() as u32,
+        // Ungated 2-matrix geometry (w1, w2); exact clamped-ReLU^2 ABI lands with #965.
+        activation: cuteafd_core::ExpertActivation::Relu2,
+    }
+}
+
+pub(crate) fn worker_transport(
+    working: &placement::SparkWorkingSet,
+    rank: usize,
+    geometry: cuteafd_core::ExpertGeometry,
+    endpoints: &[cuteafd_core::SparkEndpoint],
+    rings: cuteafd_core::SparkRings,
+) -> Result<[(&'static str, u64); 4], Refusal> {
+    let io = working
+        .rank_endpoints_io(rank, geometry, endpoints, rings)
+        .map_err(|error| invalid(format!("NemoChonk Spark worker transport: {error:?}")))?;
+    Ok([
+        ("rdma-rings", io.mapped_rings),
+        ("host-expert-exchange", io.host_exchange),
+        ("expert-row-indices", io.row_indices),
+        ("endpoint-response-prefixes", io.endpoint_staging),
+    ])
+}
+
+/// Spark endpoint on GPU 0 using MXFP8 (`Fp8K32`) latent ingress (W4A8 MXFP4×MXFP8).
+pub fn spark_link(
+    cfg: &NemoChonkConfig,
+    ranks: usize,
+    s: &Settings,
+) -> Result<Vec<placement::PreparedSparkLink>, Refusal> {
+    use placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates};
+    let geometry = geometry(cfg);
+    let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(ranks)
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(vec![PreparedSparkLink::endpoint(
+        "nemochonk.spark",
+        0,
+        SparkEndpointOwners {
+            ranks,
+            geometry,
+            endpoint: cuteafd_core::SparkEndpoint {
+                ring_depth: None,
+                capacity: u32::try_from(s.prefill.rows)
+                    .map_err(|_| Refusal::Overflow("nemochonk transport rows"))?,
+                ingress: cuteafd_core::SparkIngress::Fp8K32,
+                partial_reply_bytes: None,
+            },
+            rings,
+        },
+        usize::try_from(s.prefill.waves)
+            .map_err(|_| Refusal::Overflow("nemochonk transport waves"))?,
+        true,
+        true,
+        SparkIntakeCandidates::Probed,
+        s.replies.prefill(false),
+        Lifetime::TARGET,
+    )?])
+}
+
+struct Prepared(p::Contract);
+impl p::Recipe for Prepared {
+    fn prepare(&self, _: &p::Request) -> Result<p::Contract, Refusal> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Joint solve via the shared contract planner (`solve_prepared`):
+/// 1. Maximizes KV pool up to target (2M default) first.
+/// 2. Under `Onboard::Auto`, automatically maximizes onboarded RTX expert layers
+///    inside remaining RTX headroom so Sparks fit without hardcoded onboard counts.
+/// 3. Grows automatic KV pool with any slack left after onboarding.
+pub fn solve(
+    cfg: &NemoChonkConfig,
+    inv: &Inventory,
+    s: &Settings,
+    mut budgets: Vec<p::Budget>,
+) -> Result<(p::ResolvedPlan, Option<u64>), Refusal> {
+    let mut facts = placement::PoolFacts::new(s.context, s.pool.filter(|&n| n > 0), cache::PAGE_ROWS);
+    facts.encoding_limit = Some(u32::MAX as u64);
+    facts.target = s.target;
+    for gpu in 0..inv.gpus {
+        let budget = budgets
+            .iter()
+            .find(|b| b.locations == [Location::coordinator(gpu as u8)])
+            .ok_or_else(|| invalid(format!("nemochonk has no rtx{gpu} budget")))?;
+        facts.memory.push(placement::PoolMemory {
+            available_bytes: budget.available()?,
+            bytes_per_unit: page_bytes(cfg, s, gpu, inv.gpus)?,
+        });
+    }
+    let pool = placement::prepare_pool(facts)
+        .map_err(|error| invalid(format!("nemochonk pool: {error}")))?;
+    let maximum = (pool.maximum_tokens() / cache::PAGE_ROWS).max(1);
+    let mut contract = contract(cfg, inv, s, maximum)?;
+    placement::sampled_baseline::charge_once(&mut budgets, &mut contract, "nemochonk")?;
+    let request = p::Request {
+        context: s.context,
+        pool: s.pool.filter(|&n| n > 0).map_or(p::Pin::Auto, p::Pin::Exact),
+        onboard: s.onboard,
+        prefill: p::Pin::Exact(s.prefill),
+        operation: p::Operation::Serving,
+        resident_weight_limit: s.weight_limit,
+        spark_reply_formats: if inv.sparks > 0 { s.replies } else { Default::default() },
+    };
+    let named = owner_names(&contract);
+    let prepared = Prepared(contract);
+    let plan = p::solve_prepared(request.clone(), budgets.clone(), &prepared, &pool)
+        .map_err(|refusal| with_owners(refusal, &budgets, &named))?;
+    // When Sparks serve and onboarding was chosen automatically, also probe onboard=0
+    // for the informational `max_pool_tokens_no_onboard` field if Sparks hold all layers.
+    let no_onboard = if inv.sparks > 0 && s.onboard == p::Pin::Auto {
+        let mut zero = request;
+        zero.onboard = p::Pin::Exact(0);
+        p::solve_prepared(zero, budgets, &prepared, &pool)
+            .ok()
+            .map(|p| p.pool_tokens)
+    } else {
+        None
+    };
+    Ok((plan, no_onboard))
+}
+
+struct Owner {
+    location: Location,
+    name: String,
+    lifetime: Lifetime,
+    always: bool,
+}
+
+struct Owners {
+    order: p::PhaseOrder,
+    owners: Vec<Owner>,
+}
+
+fn owner_names(contract: &p::Contract) -> Owners {
+    let generic = |id: &str| match id.split_once(".experts.") {
+        Some((head, tail)) if tail.split('.').next().is_some_and(|n| n.parse::<usize>().is_ok()) => {
+            format!(
+                "{head}.experts.{{n}}{}",
+                tail.split_once('.').map_or(String::new(), |(_, rest)| format!(".{rest}"))
+            )
+        }
+        _ => id.to_owned(),
+    };
+    let owners = contract
+        .components
+        .iter()
+        .filter_map(|component| {
+            let (location, name, lifetime) = match &component.kind {
+                ComponentKind::Allocation { template, .. } => {
+                    (template.location, generic(&template.id), template.lifetime)
+                }
+                ComponentKind::Allowance(a) | ComponentKind::PhysicalAllowance(a) => {
+                    (a.location, a.source.clone(), a.lifetime)
+                }
+                ComponentKind::DriverPageTables {
+                    location,
+                    backing,
+                    lifetime,
+                    ..
+                } => (*location, format!("{} page tables", generic(backing)), *lifetime),
+                _ => return None,
+            };
+            Some(Owner {
+                location,
+                name,
+                lifetime,
+                always: component.activation.clauses.iter().any(Vec::is_empty),
+            })
+        })
+        .collect();
+    Owners {
+        order: contract.phase_order,
+        owners,
+    }
+}
+
+fn with_owners(refusal: Refusal, budgets: &[p::Budget], named: &Owners) -> Refusal {
+    match refusal {
+        Refusal::Capacity {
+            budget,
+            phase,
+            required,
+            available,
+            owners,
+        } if owners.is_empty() => {
+            let locations = budgets
+                .iter()
+                .find(|b| b.id == budget)
+                .map(|b| b.locations.clone())
+                .unwrap_or_default();
+            let live: Vec<&Owner> = named
+                .owners
+                .iter()
+                .filter(|o| locations.contains(&o.location) && o.lifetime.contains(phase, named.order))
+                .collect();
+            let contributors: std::collections::BTreeSet<&str> =
+                live.iter().filter(|o| o.always).map(|o| o.name.as_str()).collect();
+            let possible: std::collections::BTreeSet<&str> = live
+                .iter()
+                .filter(|o| !o.always && !contributors.contains(o.name.as_str()))
+                .map(|o| o.name.as_str())
+                .collect();
+            let owners = contributors
+                .into_iter()
+                .map(str::to_owned)
+                .chain(possible.into_iter().map(|name| format!("{name} (if selected)")))
+                .collect();
+            Refusal::Capacity {
+                budget,
+                phase,
+                required,
+                available,
+                owners,
+            }
+        }
+        Refusal::FullContextShortfall {
+            context,
+            requirement,
+            tokens,
+            limiting,
+        } => Refusal::FullContextShortfall {
+            context,
+            requirement,
+            tokens,
+            limiting: Box::new(with_owners(*limiting, budgets, named)),
+        },
+        other => other,
+    }
+}
+
+pub fn planned_budget(gpu: u8, bytes: u64) -> p::Budget {
+    let context = placement::ArchContext::coordinator(bytes, None).context_bytes;
+    p::Budget {
+        id: format!("rtx{gpu}"),
+        locations: vec![Location::coordinator(gpu)],
+        physical_bytes: bytes,
+        logical_bytes: bytes,
+        headroom: placement::reserve::gpu("nemochonk"),
+        baseline: p::Baseline::Forecast {
+            occupied: context,
+            source: "SM120 CUDA context forecast; nemochonk native modules are not built yet (#962)".into(),
+            assumed: true,
+        },
+    }
+}
+
+pub fn spark_budget(rank: u8, bytes: u64) -> p::Budget {
+    p::Budget {
+        id: format!("spark{rank}"),
+        locations: vec![Location {
+            device: Device::Spark(rank),
+            domain: Domain::Managed,
+        }],
+        physical_bytes: bytes,
+        logical_bytes: bytes,
+        headroom: placement::reserve::spark(),
+        baseline: p::Baseline::Forecast {
+            occupied: 0,
+            source: "Spark worker arena owned by the serving process".into(),
+            assumed: false,
+        },
+    }
+}

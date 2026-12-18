@@ -1607,6 +1607,7 @@ dependencies = [
  "cuteafd-loader-mimo-v2",
  "cuteafd-loader-minimax-m3",
  "cuteafd-loader-muse-spark",
+ "cuteafd-loader-nemochonk",
  "cuteafd-loader-placement",
  "cuteafd-loader-plan",
  "cuteafd-loader-qwen3-5",
@@ -1902,6 +1903,22 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "cuteafd-loader-nemochonk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-core",
+ "cuteafd-ffi",
+ "cuteafd-loader-io",
+ "cuteafd-loader-placement",
+ "cuteafd-loader-plan",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

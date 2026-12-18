@@ -1068,6 +1068,10 @@ fn boot_concurrency_full_plan_matrix() {
             let (dir, options) = cuteafd_loader_ling3::plan::families::ling3::tests::concurrency_matrix_case();
             Case { family: "ling3", label: "ling3", dir, topologies: &[(1, 2)], concurrencies: ALL_CONCURRENCIES, manifest: None, base_options: Some(options) }
         }),
+        Box::new(|| {
+            let (dir, options) = cuteafd_loader_nemochonk::plan::families::nemochonk::tests::concurrency_matrix_case();
+            Case { family: "nemochonk", label: "nemochonk", dir, topologies: &[(1, 0)], concurrencies: ALL_CONCURRENCIES, manifest: None, base_options: Some(options) }
+        }),
     ];
 
     let queue = std::sync::Mutex::new(builders.into_iter());
@@ -1087,7 +1091,7 @@ fn boot_concurrency_full_plan_matrix() {
                     seen.lock().unwrap().insert(family);
                     let input = within_cpu_limit(PLAN_CPU_LIMIT, &format!("{} open", case.label),
                         || crate::plan::open(case.dir.path())).unwrap();
-                    if family != "qwen3_5" {
+                    if !matches!(family, "qwen3_5" | "nemochonk") {
                         input.expert_catalog().unwrap();
                     }
                     for &(gpus, ranks) in case.topologies.iter().take(1) {
@@ -1167,7 +1171,7 @@ fn boot_concurrency_full_plan_matrix() {
     seen.insert("qwen4_moe");
     for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mimo_v2",
         "qwen4", "qwen4_moe", "qwen3_5", "kimi_k3", "step5", "muse_spark", "ergo", "mistral_large4", "minimax_m3",
-        "ernie55_flash", "ling3"] {
+        "ernie55_flash", "ling3", "nemochonk"] {
         assert!(seen.contains(family), "missing concurrency family {family}");
     }
     for entry in family_registry::registry() {
@@ -2195,7 +2199,7 @@ fn native_mtp_selection_preserves_checkpoint_ownership() {
     for family in family_registry::registry().iter().filter(|family| family.id() != "step5") {
         for selected in ["off", "mtp", "dspark", "dflash2", "unknown"] {
             let previous = match (family.id(), selected) {
-                ("mimo_v2" | "qwen4" | "qwen4_moe" | "qwen3_5" | "ling3", "mtp") => DraftOwnership::NativeMtp,
+                ("mimo_v2" | "qwen4" | "qwen4_moe" | "qwen3_5" | "ling3" | "nemochonk", "mtp") => DraftOwnership::NativeMtp,
                 // Mistral Large 4's mtp_dspark ships in its own checkpoint.
                 ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini"
                     | "ernie55_flash", "dspark") => DraftOwnership::BundledDspark,

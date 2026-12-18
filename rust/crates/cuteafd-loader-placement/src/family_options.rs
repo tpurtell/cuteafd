@@ -59,6 +59,43 @@ impl Lfm3KvFormats {
     }
 }
 
+// ---- NemoChonk ----
+
+/// NemoChonk DSA trunk KV (`bf16`, `fp8` [528 B native block-128 row], `i8`, `i8:i4`, `i4`)
+/// and native MTP drafter KV ring (`bf16` default, `fp8`, `i8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NemoChonkKvFormats {
+    pub dsa: GqaRowServingLayout,
+    pub draft: GqaPlaneKvLayout,
+}
+
+impl Default for NemoChonkKvFormats {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl NemoChonkKvFormats {
+    pub const DEFAULT: Self = Self {
+        dsa: GqaRowServingLayout::Fp8,
+        draft: GqaPlaneKvLayout::Bf16,
+    };
+
+    pub fn resolve(
+        dsa: Option<GqaKvFormat>,
+        draft: Option<GqaPlaneKvLayout>,
+    ) -> Result<Self, KvFormatError> {
+        let dsa = dsa
+            .map(GqaRowServingLayout::resolve)
+            .transpose()?
+            .unwrap_or(Self::DEFAULT.dsa);
+        Ok(Self {
+            dsa,
+            draft: draft.unwrap_or(Self::DEFAULT.draft),
+        })
+    }
+}
+
 // ---- MiniMax M3 ----
 
 /// Selected by numerical qualification, never inferred from topology.

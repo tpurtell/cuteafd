@@ -199,13 +199,15 @@ pub fn manifest_from_files_view(snapshot: &Path, role: String, mut files: BTreeS
     view: Option<&CheckpointView>) -> Result<FileManifest> {
     // Named inputs opened by checkpoint, tokenizer, template and processor
     // loaders. Weight shards remain role-filtered by the checkpoint index.
-    for name in ["config.json", "model.safetensors.index.json", "generation_config.json",
+    for name in ["config.json", "params.json", "model.safetensors.index.json",
+        "consolidated.safetensors.index.json", "generation_config.json",
         "quantize_config.json", "quantization_config.json", "hf_quant_config.json",
-        "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
+        "tokenizer.json", "tokenizer_config.json", "tekken.json", "special_tokens_map.json", "added_tokens.json",
         "tokenizer.model", "spiece.model", "merges.txt", "vocab.txt", "vocab.json",
         "chat_template.jinja", "preprocessor_config.json", "processor_config.json",
         "chat_template.json", "inference/config.json"] {
-        let active = view.is_none_or(|view| !matches!(name, "config.json" | "model.safetensors.index.json"
+        let active = view.is_none_or(|view| !matches!(name, "config.json" | "params.json"
+            | "model.safetensors.index.json" | "consolidated.safetensors.index.json"
             | "quantize_config.json" | "quantization_config.json" | "hf_quant_config.json")
             || name == view.config_name() || name == view.index_name() || view.quant_names().iter().any(|q| q == name));
         if active && snapshot.join(name).is_file() { files.insert(name.into()); }

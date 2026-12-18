@@ -17,7 +17,7 @@ pub struct FamilyPolicy {
 
 const ONE_DRAFTER: LaneSupport = LaneSupport::One { reason: DRAFTER };
 
-pub const FAMILY_POLICIES: &[FamilyPolicy; 23] = &[
+pub const FAMILY_POLICIES: &[FamilyPolicy; 24] = &[
     FamilyPolicy {
         id: "deepseek_v41",
         decode_lanes: LaneSupport::OneOrTwo { single_rtx: 1, dual_rtx: 2 },
@@ -270,6 +270,19 @@ pub const FAMILY_POLICIES: &[FamilyPolicy; 23] = &[
             128,
             3,
             "ling3 decode programs cover up to 128 rows (missing ling3_*_m256 export, #503)",
+        ),
+        spark_decode: Some(SparkDecode { rows: 64 }),
+    },
+    FamilyPolicy {
+        id: "nemochonk",
+        decode_lanes: LaneSupport::One {
+            reason: "NemoChonk starts on one decode lane; a second lane needs its own GDP state lanes, \
+                workspaces and a two-lane A/B (#962, #744)",
+        },
+        decode_rows: DecodeRowSupport::fixed(
+            128,
+            3,
+            "NemoChonk decode programs cover up to 128 rows (native MTP depth 3, #962)",
         ),
         spark_decode: Some(SparkDecode { rows: 64 }),
     },

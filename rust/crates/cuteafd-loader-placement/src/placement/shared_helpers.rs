@@ -17,6 +17,8 @@ pub const QWEN4_MOE_FP8_PACKAGE: &str = "qwen4moe:fp8";
 pub const LING3_EXL3_PACKAGE: &str = "ling3:exl3-k4";
 /// Ling-3.2-flash official FP8 routed experts, served from the Spark class banks.
 pub const LING3_FP8_PACKAGE: &str = "ling3:fp8";
+/// NemoChonk OCP MXFP4 (E2M1 + UE8M0 K32) ungated LatentMoE routed experts.
+pub const NEMOCHONK_MXFP4_PACKAGE: &str = "nemochonk:mxfp4";
 
 /// HOST and PINNED are one physical capacity, even when retention uses ordinary RAM.
 pub fn host_budget(total: u64, available: u64) -> Budget {

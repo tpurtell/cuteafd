@@ -14,8 +14,16 @@ use cuteafd_loader_qwen4::families::qwen4::Qwen4Config;
 
 pub use cuteafd_loader_plan::plan::spec::LaunchDescription;
 
-/// The launch description of `config.json`.
+/// The launch description of `config.json` (or consolidated `params.json` for NemoChonk).
 pub fn describe(config: &Value) -> Result<LaunchDescription> {
+    if cuteafd_loader_nemochonk::families::nemochonk::is_nemochonk_config(config) {
+        let cfg = cuteafd_loader_nemochonk::families::nemochonk::NemoChonkConfig::from_params(config)?;
+        let moe = cfg.moe_blocks();
+        let first = moe.first().copied().unwrap_or(cfg.blocks.len());
+        let last = moe.last().copied();
+        let model_type = config.get("model_type").and_then(Value::as_str).unwrap_or("nemochonk").to_owned();
+        return Ok(LaunchDescription { family: "nemochonk", model_type, first_expert_layer: first, last_expert_layer: last });
+    }
     let model_type = config.get("model_type").and_then(Value::as_str).unwrap_or("?").to_owned();
     let (family, first, last) = match model_type.as_str() {
         "deepseek_v41" => ("deepseek_v41", 0, None),

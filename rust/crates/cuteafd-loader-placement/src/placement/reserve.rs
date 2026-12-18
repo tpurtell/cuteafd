@@ -99,6 +99,8 @@ pub const ERGO: u64 = 0;
 pub const LFM3: u64 = 0;
 /// Mini: named stream, mapping and other calibrated physical owners; no family padding.
 pub const INKLING2_MINI: u64 = 0;
+/// NemoChonk: named arenas, GDP/DSA state owners, workspaces, and provisional graph envelopes; no family padding.
+pub const NEMOCHONK: u64 = 0;
 
 /// The family's `FAMILY_RESERVE` constant by family id.
 pub fn family_constant(family: &str) -> u64 {
@@ -116,6 +118,7 @@ pub fn family_constant(family: &str) -> u64 {
         "ergo" => ERGO,
         "lfm3" => LFM3,
         "inkling2_mini" => INKLING2_MINI,
+        "nemochonk" => NEMOCHONK,
         _ => 0,
     }
 }

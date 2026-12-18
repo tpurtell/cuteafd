@@ -1,0 +1,1092 @@
+//! NemoChonk M3-Core test suite:
+//! - Structural `params.json` detection (zero name matching, zero variant allowlists)
+//! - Exact Nano & Flash config parsing and consolidated sublayer-to-block key coverage
+//! - Ask #301 Core View (`original` BF16 ignoring `qscale_weight` vs opt-in `fp8-compact` on Nano, fail-closed on Flash)
+//! - Exact RFC §4.2B DSA KV/indexer and Rank-3 GDP state/replay arithmetic
+//! - Full-scale `BudgetedPlanInput` (<30s CPU) solver tests across Nano (`1xRTX`, `2xRTX`, BF16 & `fp8-compact`)
+//!   and Flash (`1xRTX+2Sparks`, `1xRTX+3Sparks`, `2xRTX+4Sparks`) at `CONCURRENCY=16 & 64` and `DECODE_ROWS=64 & 128`
+//! - Real-snapshot header binding audits on `Nano@734979ee` (`60,861` keys, `58.938 GiB`)
+//!   and `Flash@418b84aa` (`77,432` keys, `240.521 GiB`).
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use cuteafd_core::memory_layout::Category;
+use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
+use cuteafd_loader_placement::family_options::NemoChonkKvFormats;
+use cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES;
+use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+use cuteafd_loader_plan::plan::layout::LayoutOptions;
+use cuteafd_loader_plan::plan::testing::{mxfp4, t, write_safetensors, BudgetedPlanInput, SimulatedHost, Tensor};
+use cuteafd_loader_plan::plan::{ExpertPlacement, Family, MediaMode, PlanOptions, PlanReport};
+use serde_json::{json, Value};
+
+use super::NEMOCHONK;
+use crate::families::nemochonk::{
+    cache::{self, DsaPages, GdpLayout, MtpPages, PAGE_ROWS},
+    config::{
+        is_nemochonk_config, is_nemochonk_mxfp8_core_config, BlockFfn, BlockMixer,
+        CoreNumericsMode, NemoChonkConfig, RouterBiasSpace,
+    },
+    weights,
+};
+
+const CPU_30S: Duration = Duration::from_secs(30);
+const TARGET_2M: u64 = 2 << 20;
+const GIB: f64 = (1u64 << 30) as f64;
+
+const REAL_NANO_SNAPSHOT: &str =
+    "/mnt/sparknest/hf-home/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/734979ee6f2e51b194a223139ce58b00f7a6dde2";
+const REAL_FLASH_SNAPSHOT: &str =
+    "/mnt/sparknest/hf-home/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/418b84aa0a1f4c912fe220f544f515a44b259389";
+
+/// Exact `params.json` of `mistralai/NemoChonk-Nano-95B-A7B-Preview @ 734979ee`.
+pub fn nano_params_json() -> Value {
+    json!({
+        "dim": 3072,
+        "n_layers": 72,
+        "head_dim": 256,
+        "hidden_dim": 12288,
+        "n_heads": 16,
+        "n_kv_heads": 1,
+        "rope_theta": 10000.0,
+        "norm_eps": 1e-5,
+        "vocab_size": 262144,
+        "tied_embeddings": false,
+        "max_position_embeddings": 1048576,
+        "ragged_attention": null,
+        "nope": "nope",
+        "dsa": {
+            "topk": 2048,
+            "n_heads": 4,
+            "head_dim": 128,
+            "rope_head_dim": 0,
+            "match_nope": true,
+            "ssmax_scaling": false,
+            "norm_eps": 1e-6,
+            "sharing": "off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off",
+            "fp8_indexer": true,
+            "fp8_kv_cache": true
+        },
+        "moe": {
+            "expert_parallel": 1,
+            "expert_model_parallel": 1,
+            "route_every_n": 1,
+            "first_k_dense_replace": 0,
+            "num_experts": 512,
+            "num_experts_per_tok": 10,
+            "num_expert_groups": 1,
+            "num_expert_groups_per_tok": 1,
+            "routed_scale": 3.16,
+            "expert_hidden_dim": 4096,
+            "num_shared_experts": 1,
+            "expert_latent_dim": 768,
+            "expert_latent_rms_norm": true,
+            "shortcut_moe_pos1": true,
+            "experts_fake_quant": "mxfp4",
+            "renorm_strategy": "NORMALIZED_SIGMOID",
+            "use_load_balancing_bias": true,
+            "router_bias_space": "score"
+        },
+        "vision_encoder": {
+            "image_token_id": 10,
+            "image_break_token_id": 12,
+            "image_end_token_id": 13,
+            "intermediate_size": 6144,
+            "num_hidden_layers": 30,
+            "num_attention_heads": 16,
+            "mm_projector_id": "patch_merge",
+            "spatial_merge_size": 2,
+            "hidden_size": 2048,
+            "num_channels": 3,
+            "image_size": 1540,
+            "max_image_size": 1540,
+            "patch_size": 14,
+            "rope_theta": 10000.0,
+            "add_pre_mm_projector_layer_norm": true,
+            "adapter_bias": false,
+            "projector_gelu_tanh_approximate": true
+        },
+        "mtp": {
+            "n_layers": 1,
+            "depth": 3,
+            "ragged_attention": null,
+            "target_activation_layers": "-1",
+            "norm_strategy": "megatron",
+            "dspark": null,
+            "is_moe": true,
+            "nope": "nope",
+            "shortcut_moe": true,
+            "dsa": {
+                "topk": 2048,
+                "n_heads": 4,
+                "head_dim": 128,
+                "rope_head_dim": 0,
+                "match_nope": true,
+                "ssmax_scaling": false,
+                "norm_eps": 1e-6,
+                "sharing": null,
+                "fp8_indexer": true,
+                "fp8_kv_cache": false
+            }
+        },
+        "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+        "layer_naming_convention": "megatron",
+        "ffn_type": "squared_relu",
+        "squared_relu_tanh_clamp_scale": 16.0,
+        "unemb_logits_in_fp32": true,
+        "gdp": {
+            "n_qk_heads": 24,
+            "n_v_heads": 24,
+            "qk_head_dim": 128,
+            "v_head_dim": 64,
+            "conv_kernel_size": 4,
+            "output_gate": "mamba2",
+            "decay": { "activation": "softplus", "lower_bound": null },
+            "num_householder": 3
+        },
+        "residual": {
+            "residual_discount": null,
+            "wide_residual": {
+                "num_residuals": 3,
+                "wide_embedding": false,
+                "write_init_scale": 0.01,
+                "retention": { "init": 0.999, "max_forget": 0.1 }
+            }
+        },
+        "quantization": {
+            "qscheme_act": "BLOCK",
+            "qformat_weight": "fp8_e4m3",
+            "qdynamic_act": true,
+            "qscheme_weight": "BLOCK",
+            "use_ue8m0_for_qscales": true,
+            "block_size_out": 1,
+            "block_size_in": 32,
+            "quantize_kv_a": false,
+            "qformat_act": "fp8_e4m3",
+            "quantize_attn_projections": true,
+            "quantize_indexer_q_projection": true
+        },
+        "converted": { "PackMxfp4RoutedExperts": true }
+    })
+}
+
+/// Exact `params.json` of `mistralai/NemoChonk-Flash-422B-A24B-Preview @ 418b84aa`.
+pub fn flash_params_json() -> Value {
+    json!({
+        "dim": 5632,
+        "n_layers": 92,
+        "head_dim": 256,
+        "hidden_dim": 22528,
+        "n_heads": 32,
+        "n_kv_heads": 1,
+        "rope_theta": 10000.0,
+        "norm_eps": 1e-5,
+        "vocab_size": 262144,
+        "tied_embeddings": false,
+        "max_position_embeddings": 1048576,
+        "ragged_attention": null,
+        "nope": "nope",
+        "dsa": {
+            "topk": 2048,
+            "n_heads": 8,
+            "head_dim": 128,
+            "rope_head_dim": 0,
+            "match_nope": true,
+            "ssmax_scaling": false,
+            "norm_eps": 1e-6,
+            "sharing": "off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off",
+            "fp8_indexer": true,
+            "fp8_kv_cache": true
+        },
+        "moe": {
+            "expert_parallel": 1,
+            "expert_model_parallel": 1,
+            "route_every_n": 1,
+            "first_k_dense_replace": 0,
+            "num_experts": 512,
+            "num_experts_per_tok": 10,
+            "num_expert_groups": 1,
+            "num_expert_groups_per_tok": 1,
+            "routed_scale": 3.16,
+            "expert_hidden_dim": 7168,
+            "num_shared_experts": 1,
+            "expert_latent_dim": 1536,
+            "expert_latent_rms_norm": true,
+            "shortcut_moe_pos1": true,
+            "experts_fake_quant": "mxfp4",
+            "renorm_strategy": "NORMALIZED_SIGMOID",
+            "use_load_balancing_bias": true,
+            "router_bias_space": "logit"
+        },
+        "vision_encoder": {
+            "image_token_id": 10,
+            "image_break_token_id": 12,
+            "image_end_token_id": 13,
+            "intermediate_size": 6144,
+            "num_hidden_layers": 30,
+            "num_attention_heads": 16,
+            "mm_projector_id": "patch_merge",
+            "spatial_merge_size": 2,
+            "hidden_size": 2048,
+            "num_channels": 3,
+            "image_size": 1540,
+            "max_image_size": 1540,
+            "patch_size": 14,
+            "rope_theta": 10000.0,
+            "add_pre_mm_projector_layer_norm": true,
+            "adapter_bias": false,
+            "projector_gelu_tanh_approximate": true
+        },
+        "mtp": {
+            "n_layers": 1,
+            "depth": 3,
+            "ragged_attention": null,
+            "target_activation_layers": "-1",
+            "norm_strategy": "megatron",
+            "dspark": null,
+            "is_moe": true,
+            "nope": "nope",
+            "dsa": {
+                "topk": 2048,
+                "n_heads": 8,
+                "head_dim": 128,
+                "rope_head_dim": 0,
+                "match_nope": true,
+                "ssmax_scaling": false,
+                "norm_eps": 1e-6,
+                "sharing": null,
+                "fp8_indexer": true,
+                "fp8_kv_cache": false
+            }
+        },
+        "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-",
+        "layer_naming_convention": "megatron",
+        "ffn_type": "squared_relu",
+        "squared_relu_tanh_clamp_scale": 16.0,
+        "unemb_logits_in_fp32": true,
+        "gdp": {
+            "n_qk_heads": 40,
+            "n_v_heads": 40,
+            "qk_head_dim": 128,
+            "v_head_dim": 64,
+            "conv_kernel_size": 4,
+            "output_gate": "mamba2",
+            "decay": { "activation": "softplus", "lower_bound": -20.0 },
+            "num_householder": 3
+        },
+        "residual": {
+            "residual_discount": null,
+            "wide_residual": {
+                "num_residuals": 3,
+                "wide_embedding": false,
+                "write_init_scale": 0.01,
+                "retention": { "init": 0.999, "max_forget": 0.1 }
+            }
+        },
+        "converted": { "PackMxfp4RoutedExperts": true }
+    })
+}
+
+/// Compact 6-sublayer / 4-block NemoChonk fixture (`M-M*EM`) for fast concurrency matrix tests.
+pub fn tiny_params_json() -> Value {
+    json!({
+        "dim": 512,
+        "n_layers": 6,
+        "head_dim": 256,
+        "hidden_dim": 1024,
+        "n_heads": 4,
+        "n_kv_heads": 1,
+        "rope_theta": 10000.0,
+        "norm_eps": 1e-5,
+        "vocab_size": 4096,
+        "tied_embeddings": false,
+        "max_position_embeddings": 65536,
+        "nope": "nope",
+        "dsa": {
+            "topk": 512,
+            "n_heads": 4,
+            "head_dim": 128,
+            "rope_head_dim": 0,
+            "match_nope": true,
+            "ssmax_scaling": false,
+            "norm_eps": 1e-6,
+            "sharing": "off,off,off,full,off,off",
+            "fp8_indexer": true,
+            "fp8_kv_cache": true
+        },
+        "moe": {
+            "expert_parallel": 1,
+            "expert_model_parallel": 1,
+            "route_every_n": 1,
+            "first_k_dense_replace": 0,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "num_expert_groups": 1,
+            "num_expert_groups_per_tok": 1,
+            "routed_scale": 3.16,
+            "expert_hidden_dim": 512,
+            "num_shared_experts": 1,
+            "expert_latent_dim": 256,
+            "expert_latent_rms_norm": true,
+            "shortcut_moe_pos1": true,
+            "experts_fake_quant": "mxfp4",
+            "renorm_strategy": "NORMALIZED_SIGMOID",
+            "use_load_balancing_bias": true,
+            "router_bias_space": "score"
+        },
+        "mtp": {
+            "n_layers": 1,
+            "depth": 3,
+            "target_activation_layers": "-1",
+            "norm_strategy": "megatron",
+            "is_moe": true,
+            "nope": "nope",
+            "shortcut_moe": true,
+            "dsa": {
+                "topk": 512,
+                "n_heads": 4,
+                "head_dim": 128,
+                "rope_head_dim": 0,
+                "match_nope": true,
+                "ssmax_scaling": false,
+                "norm_eps": 1e-6,
+                "sharing": null,
+                "fp8_indexer": true,
+                "fp8_kv_cache": false
+            }
+        },
+        "hybrid_layer_pattern": "M-M*EM",
+        "layer_naming_convention": "megatron",
+        "ffn_type": "squared_relu",
+        "squared_relu_tanh_clamp_scale": 16.0,
+        "unemb_logits_in_fp32": true,
+        "gdp": {
+            "n_qk_heads": 4,
+            "n_v_heads": 4,
+            "qk_head_dim": 128,
+            "v_head_dim": 64,
+            "conv_kernel_size": 4,
+            "output_gate": "mamba2",
+            "decay": { "activation": "softplus", "lower_bound": null },
+            "num_householder": 3
+        },
+        "residual": {
+            "wide_residual": {
+                "num_residuals": 3,
+                "wide_embedding": false,
+                "write_init_scale": 0.01,
+                "retention": { "init": 0.999, "max_forget": 0.1 }
+            }
+        },
+        "converted": { "PackMxfp4RoutedExperts": true }
+    })
+}
+
+/// Build the complete header tensor list for any parsed `NemoChonkConfig` (exact shapes & dtypes).
+pub fn tensors_for_config(cfg: &NemoChonkConfig) -> Vec<Tensor> {
+    let mut out = Vec::new();
+    let d = cfg.dim;
+    let v = cfg.vocab_size;
+    let wr = cfg.wide_residual.num_residuals;
+    let q_dim = cfg.n_heads * cfg.head_dim;
+    let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+    let has_qscale = cfg.supports_mxfp8_core();
+    let quant_attn = cfg
+        .quantization
+        .as_ref()
+        .is_some_and(|q| q.supports_mxfp8_core() && q.quantize_attn_projections);
+    let quant_idx_q = cfg
+        .quantization
+        .as_ref()
+        .is_some_and(|q| q.supports_mxfp8_core() && q.quantize_indexer_q_projection);
+
+    let push_lin = |out: &mut Vec<Tensor>, stem: String, n: usize, k: usize, qscale: bool| {
+        out.push(t(format!("{stem}.weight"), "BF16", &[n, k]));
+        if qscale {
+            out.push(t(format!("{stem}.qscale_weight"), "F32", &[n, k / 32]));
+        }
+    };
+    let push_conn = |out: &mut Vec<Tensor>, prefix: &str| {
+        out.push(t(format!("{prefix}.reader.read_logit"), "BF16", &[wr]));
+        out.push(t(format!("{prefix}.writer.write_logit"), "BF16", &[wr]));
+        out.push(t(format!("{prefix}.writer.discount.retention_logit"), "BF16", &[wr]));
+    };
+
+    out.push(t("tok_embeddings.weight", "BF16", &[v, d]));
+    out.push(t("output.weight", "BF16", &[v, d]));
+    out.push(t("norm.weight", "BF16", &[d]));
+    out.push(t("wide_residual_readout.read_logit", "BF16", &[wr]));
+
+    for block in &cfg.blocks {
+        let m = block.mixer_sublayer;
+        out.push(t(format!("layers.{m}.attention_norm.weight"), "BF16", &[d]));
+        push_conn(&mut out, &format!("layers.{m}.attention_connection"));
+        match block.mixer {
+            BlockMixer::Gdp => {
+                let g = &cfg.gdp;
+                out.push(t(format!("layers.{m}.attention.decay.A_log"), "BF16", &[g.n_qk_heads]));
+                out.push(t(format!("layers.{m}.attention.decay.dt_bias"), "BF16", &[g.n_qk_heads]));
+                out.push(t(format!("layers.{m}.attention.q_conv1d.weight"), "BF16", &[g.q_dim(), g.conv_kernel_size]));
+                out.push(t(format!("layers.{m}.attention.k_conv1d.weight"), "BF16", &[g.k_dim(), g.conv_kernel_size]));
+                out.push(t(format!("layers.{m}.attention.v_conv1d.weight"), "BF16", &[g.v_dim(), g.conv_kernel_size]));
+                out.push(t(format!("layers.{m}.attention.o_norm.weight"), "BF16", &[g.out_dim()]));
+                out.push(t(format!("layers.{m}.attention.w_beta.weight"), "BF16", &[g.num_householder * g.n_qk_heads, d]));
+                out.push(t(format!("layers.{m}.attention.w_decay.weight"), "BF16", &[g.n_qk_heads, d]));
+                out.push(t(format!("layers.{m}.attention.wq.weight"), "BF16", &[g.q_dim(), d]));
+                out.push(t(format!("layers.{m}.attention.wk.weight"), "BF16", &[g.k_dim(), d]));
+                out.push(t(format!("layers.{m}.attention.wv.weight"), "BF16", &[g.v_dim(), d]));
+                out.push(t(format!("layers.{m}.attention.wo.weight"), "BF16", &[d, g.out_dim()]));
+                out.push(t(format!("layers.{m}.attention.wo_gate.weight"), "BF16", &[g.out_dim(), d]));
+            }
+            BlockMixer::Dsa { has_indexer, .. } => {
+                push_lin(&mut out, format!("layers.{m}.attention.wq"), q_dim, d, quant_attn);
+                push_lin(&mut out, format!("layers.{m}.attention.wk"), kv_dim, d, quant_attn);
+                push_lin(&mut out, format!("layers.{m}.attention.wv"), kv_dim, d, quant_attn);
+                push_lin(&mut out, format!("layers.{m}.attention.wo"), d, q_dim, quant_attn);
+                if has_indexer {
+                    let idx = &cfg.dsa;
+                    out.push(t(format!("layers.{m}.attention.indexer.k_norm.weight"), "BF16", &[idx.head_dim]));
+                    out.push(t(format!("layers.{m}.attention.indexer.k_norm.bias"), "BF16", &[idx.head_dim]));
+                    out.push(t(format!("layers.{m}.attention.indexer.q_input_norm.weight"), "BF16", &[d]));
+                    out.push(t(format!("layers.{m}.attention.indexer.q_input_norm.bias"), "BF16", &[d]));
+                    out.push(t(format!("layers.{m}.attention.indexer.weights_proj.weight"), "BF16", &[idx.n_heads, d]));
+                    out.push(t(format!("layers.{m}.attention.indexer.wk.weight"), "BF16", &[idx.head_dim, d]));
+                    push_lin(
+                        &mut out,
+                        format!("layers.{m}.attention.indexer.wq_b"),
+                        idx.n_heads * idx.head_dim,
+                        d,
+                        quant_idx_q,
+                    );
+                }
+            }
+        }
+        match block.ffn {
+            BlockFfn::None => {}
+            BlockFfn::Dense { sublayer } => {
+                out.push(t(format!("layers.{sublayer}.ffn_norm.weight"), "BF16", &[d]));
+                push_conn(&mut out, &format!("layers.{sublayer}.ffn_connection"));
+                push_lin(&mut out, format!("layers.{sublayer}.ffn.ffn.w1"), cfg.hidden_dim, d, has_qscale);
+                push_lin(&mut out, format!("layers.{sublayer}.ffn.ffn.w2"), d, cfg.hidden_dim, has_qscale);
+            }
+            BlockFfn::Moe { sublayer } => {
+                let moe = &cfg.moe;
+                out.push(t(format!("layers.{sublayer}.ffn_norm.weight"), "BF16", &[d]));
+                push_conn(&mut out, &format!("layers.{sublayer}.ffn_connection"));
+                out.push(t(format!("layers.{sublayer}.gate.weight"), "BF16", &[moe.num_experts, d]));
+                if moe.use_load_balancing_bias {
+                    out.push(t(format!("layers.{sublayer}.router_biases"), "F32", &[moe.num_experts]));
+                }
+                out.push(t(format!("layers.{sublayer}.routed_expert_down_proj.weight"), "BF16", &[moe.expert_latent_dim, d]));
+                if moe.expert_latent_rms_norm {
+                    out.push(t(format!("layers.{sublayer}.routed_expert_norm.weight"), "BF16", &[moe.expert_latent_dim]));
+                }
+                out.push(t(format!("layers.{sublayer}.routed_expert_up_proj.weight"), "BF16", &[d, moe.expert_latent_dim]));
+                if moe.shortcut_moe_pos1 {
+                    out.push(t(format!("layers.{sublayer}.shortcut_moe_pre_norm.weight"), "BF16", &[d]));
+                    out.push(t(format!("layers.{sublayer}.shortcut_moe_reader.read_logit"), "BF16", &[wr]));
+                }
+                let shared_w = moe.expert_hidden_dim * moe.num_shared_experts;
+                push_lin(&mut out, format!("layers.{sublayer}.shared_experts.w1"), shared_w, d, has_qscale);
+                push_lin(&mut out, format!("layers.{sublayer}.shared_experts.w2"), d, shared_w, has_qscale);
+                for e in 0..moe.num_experts {
+                    out.extend(mxfp4(
+                        &format!("layers.{sublayer}.experts.{e}.w1"),
+                        moe.expert_hidden_dim,
+                        moe.expert_latent_dim,
+                    ));
+                    out.extend(mxfp4(
+                        &format!("layers.{sublayer}.experts.{e}.w2"),
+                        moe.expert_latent_dim,
+                        moe.expert_hidden_dim,
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(mtp) = &cfg.mtp {
+        let idx = &mtp.dsa;
+        push_lin(&mut out, "mtp_linear".into(), d, 2 * d, has_qscale);
+        out.push(t("mtp_norm.weight", "BF16", &[d]));
+        out.push(t("mtp_norm_e.weight", "BF16", &[d]));
+        out.push(t("mtp_norm_h.weight", "BF16", &[d]));
+        out.push(t("mtp_layers.0.attention_norm.weight", "BF16", &[d]));
+        push_lin(&mut out, "mtp_layers.0.attention.wq".into(), q_dim, d, quant_attn);
+        push_lin(&mut out, "mtp_layers.0.attention.wk".into(), kv_dim, d, quant_attn);
+        push_lin(&mut out, "mtp_layers.0.attention.wv".into(), kv_dim, d, quant_attn);
+        push_lin(&mut out, "mtp_layers.0.attention.wo".into(), d, q_dim, quant_attn);
+        out.push(t("mtp_layers.0.attention.indexer.k_norm.weight", "BF16", &[idx.head_dim]));
+        out.push(t("mtp_layers.0.attention.indexer.k_norm.bias", "BF16", &[idx.head_dim]));
+        out.push(t("mtp_layers.0.attention.indexer.q_input_norm.weight", "BF16", &[d]));
+        out.push(t("mtp_layers.0.attention.indexer.q_input_norm.bias", "BF16", &[d]));
+        out.push(t("mtp_layers.0.attention.indexer.weights_proj.weight", "BF16", &[idx.n_heads, d]));
+        out.push(t("mtp_layers.0.attention.indexer.wk.weight", "BF16", &[idx.head_dim, d]));
+        push_lin(
+            &mut out,
+            "mtp_layers.0.attention.indexer.wq_b".into(),
+            idx.n_heads * idx.head_dim,
+            d,
+            quant_idx_q,
+        );
+        out.push(t("mtp_layers.0.ffn_norm.weight", "BF16", &[d]));
+        if mtp.is_moe {
+            let moe = &cfg.moe;
+            out.push(t("mtp_layers.0.gate.weight", "BF16", &[moe.num_experts, d]));
+            if moe.use_load_balancing_bias {
+                out.push(t("mtp_layers.0.router_biases", "F32", &[moe.num_experts]));
+            }
+            out.push(t("mtp_layers.0.routed_expert_down_proj.weight", "BF16", &[moe.expert_latent_dim, d]));
+            if moe.expert_latent_rms_norm {
+                out.push(t("mtp_layers.0.routed_expert_norm.weight", "BF16", &[moe.expert_latent_dim]));
+            }
+            out.push(t("mtp_layers.0.routed_expert_up_proj.weight", "BF16", &[d, moe.expert_latent_dim]));
+            if mtp.shortcut_moe {
+                out.push(t("mtp_layers.0.shortcut_moe_pre_norm.weight", "BF16", &[d]));
+            }
+            let shared_w = moe.expert_hidden_dim * moe.num_shared_experts;
+            push_lin(&mut out, "mtp_layers.0.shared_experts.w1".into(), shared_w, d, has_qscale);
+            push_lin(&mut out, "mtp_layers.0.shared_experts.w2".into(), d, shared_w, has_qscale);
+            for e in 0..moe.num_experts {
+                out.extend(mxfp4(
+                    &format!("mtp_layers.0.experts.{e}.w1"),
+                    moe.expert_hidden_dim,
+                    moe.expert_latent_dim,
+                ));
+                out.extend(mxfp4(
+                    &format!("mtp_layers.0.experts.{e}.w2"),
+                    moe.expert_latent_dim,
+                    moe.expert_hidden_dim,
+                ));
+            }
+        }
+    }
+
+    if let Some(vis) = &cfg.vision {
+        let vh = vis.hidden_size;
+        let vi = vis.intermediate_size;
+        let merged = vh * vis.spatial_merge_size * vis.spatial_merge_size;
+        out.push(t("vision_encoder.patch_conv.weight", "BF16", &[vh, vis.num_channels, vis.patch_size, vis.patch_size]));
+        out.push(t("vision_encoder.ln_pre.weight", "BF16", &[vh]));
+        for i in 0..vis.num_hidden_layers {
+            let p = format!("vision_encoder.transformer.layers.{i}");
+            for proj in ["wq", "wk", "wv", "wo"] {
+                out.push(t(format!("{p}.attention.{proj}.weight"), "BF16", &[vh, vh]));
+            }
+            out.push(t(format!("{p}.attention_norm.weight"), "BF16", &[vh]));
+            out.push(t(format!("{p}.ffn_norm.weight"), "BF16", &[vh]));
+            out.push(t(format!("{p}.feed_forward.w1.weight"), "BF16", &[vi, vh]));
+            out.push(t(format!("{p}.feed_forward.w2.weight"), "BF16", &[vh, vi]));
+            out.push(t(format!("{p}.feed_forward.w3.weight"), "BF16", &[vi, vh]));
+        }
+        if vis.add_pre_mm_projector_layer_norm {
+            out.push(t("pre_mm_projector_norm.weight", "BF16", &[vh]));
+        }
+        out.push(t("patch_merger.merging_layer.weight", "BF16", &[vh, merged]));
+        out.push(t("vision_language_adapter.w_in.weight", "BF16", &[d, vh]));
+        out.push(t("vision_language_adapter.w_out.weight", "BF16", &[d, d]));
+    }
+    out
+}
+
+/// Write a consolidated NemoChonk snapshot (`params.json` + `consolidated.safetensors.index.json` + sparse shards).
+pub fn write_consolidated_snapshot(dir: &Path, params: &Value) {
+    let cfg = NemoChonkConfig::from_params(params).expect("valid NemoChonk params.json");
+    let tensors = tensors_for_config(&cfg);
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("params.json"), serde_json::to_vec(params).unwrap()).unwrap();
+    let shard_count = if tensors.len() > 20_000 { 4 } else { 1 };
+    let chunk_len = tensors.len().div_ceil(shard_count);
+    let mut weight_map = serde_json::Map::new();
+    for (idx, chunk) in tensors.chunks(chunk_len).enumerate() {
+        let shard = format!("consolidated-{:05}-of-{:05}.safetensors", idx + 1, shard_count);
+        write_safetensors(&dir.join(&shard), chunk);
+        for (name, ..) in chunk {
+            weight_map.insert(name.clone(), json!(shard));
+        }
+    }
+    let index = json!({ "weight_map": weight_map });
+    std::fs::write(
+        dir.join("consolidated.safetensors.index.json"),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Write a tiny consolidated NemoChonk snapshot for cross-crate registry / concurrency matrix tests.
+pub fn write_tiny_nemochonk_snapshot(dir: &Path) {
+    write_consolidated_snapshot(dir, &tiny_params_json());
+}
+
+/// Fixture and base options for `cuteafd-loader`'s `boot_concurrency_full_plan_matrix`.
+pub fn concurrency_matrix_case() -> (tempfile::TempDir, PlanOptions) {
+    let dir = tempfile::tempdir().unwrap();
+    write_tiny_nemochonk_snapshot(dir.path());
+    let mut opts = plan_options(1, 0, 16, 64);
+    opts.attention_placement = None;
+    opts.vision = MediaMode::Off;
+    if let Some(layout) = &mut opts.layout {
+        layout.context_tokens = 65_536;
+        layout.target_pool_tokens = Some(65_536);
+        layout.prefix_slots = Some(0);
+        layout.host_cache_bytes = Some(0);
+    }
+    (dir, opts)
+}
+
+fn plan_options(gpus: usize, sparks: usize, concurrency: u64, decode_rows: u32) -> PlanOptions {
+    let host = SimulatedHost::raptor();
+    let mut layout = LayoutOptions {
+        rtx_bytes: vec![PRO_TOTAL_BYTES; gpus],
+        spark_rank_bytes: cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes()
+            .into_iter()
+            .take(sparks.max(1))
+            .collect(),
+        host_memory: Some(host.host_ram),
+        concurrency,
+        decode_rows,
+        target_pool_tokens: Some(TARGET_2M),
+        ..Default::default()
+    };
+    if sparks == 0 {
+        layout.spark_rank_bytes.clear();
+    }
+    PlanOptions {
+        placement: ExpertPlacement::from_spark_ranks(sparks),
+        vision: MediaMode::Auto,
+        audio: MediaMode::Off,
+        decode_rows: Some(decode_rows),
+        layout: Some(layout),
+        ..Default::default()
+    }
+}
+
+fn assert_named_owners_zero_other(report: &PlanReport, label: &str) {
+    let mem = report
+        .memory_layout
+        .as_ref()
+        .unwrap_or_else(|| panic!("{label}: missing memory_layout"));
+    for device in &mem.devices {
+        let other: u64 = device
+            .items
+            .iter()
+            .filter(|i| i.group.trim().is_empty() || i.group.eq_ignore_ascii_case("other"))
+            .map(|i| i.bytes)
+            .sum();
+        assert_eq!(
+            other, 0,
+            "{label} {}: non-zero unnamed/'other' bytes ({other})",
+            device.name()
+        );
+        let weights: u64 = device
+            .items
+            .iter()
+            .filter(|i| matches!(i.category, Category::Weights | Category::Experts | Category::Drafter))
+            .map(|i| i.bytes)
+            .sum();
+        assert!(
+            weights > 0,
+            "{label} {}: device has zero charged weight/expert/drafter bytes",
+            device.name()
+        );
+        assert!(
+            device.used_bytes() <= device.capacity_bytes,
+            "{label} {}: used {} > cap {}",
+            device.name(),
+            device.used_bytes(),
+            device.capacity_bytes
+        );
+    }
+    let ledger = report
+        .phase_ledger
+        .as_ref()
+        .unwrap_or_else(|| panic!("{label}: missing SolvedPhaseLedger"));
+    assert!(
+        !ledger.budgets.is_empty(),
+        "{label}: phase ledger has no budgets"
+    );
+}
+
+#[test]
+fn structural_detection_rejects_name_matching_and_incomplete_configs() {
+    let nano = nano_params_json();
+    let flash = flash_params_json();
+    assert!(is_nemochonk_config(&nano));
+    assert!(is_nemochonk_config(&flash));
+    assert!(is_nemochonk_mxfp8_core_config(&nano));
+    assert!(!is_nemochonk_mxfp8_core_config(&flash));
+    assert!(nano.get("model_type").is_none());
+    assert!(flash.get("architectures").is_none());
+
+    // Name-only configs without structural fields MUST NOT match.
+    let spoof = json!({
+        "model_type": "nemochonk",
+        "architectures": ["NemoChonkForCausalLM"]
+    });
+    assert!(!is_nemochonk_config(&spoof));
+
+    // Removing any single structural field breaks detection cleanly.
+    for key in ["hybrid_layer_pattern", "gdp", "residual", "moe"] {
+        let mut broken = nano.clone();
+        broken.as_object_mut().unwrap().remove(key);
+        assert!(!is_nemochonk_config(&broken), "removing {key} must fail detection");
+    }
+    let mut no_latent = nano.clone();
+    no_latent["moe"].as_object_mut().unwrap().remove("expert_latent_dim");
+    assert!(!is_nemochonk_config(&no_latent));
+}
+
+#[test]
+fn params_parser_captures_all_nano_and_flash_deltas() {
+    let nano = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+    assert_eq!(nano.dim, 3072);
+    assert_eq!(nano.n_layers, 72);
+    assert_eq!(nano.blocks.len(), 40);
+    assert_eq!(nano.gdp_blocks().len(), 32);
+    assert_eq!(nano.dsa_blocks().len(), 8);
+    assert_eq!(nano.moe_blocks().len(), 28);
+    assert_eq!(nano.dense_ffn_blocks().len(), 4);
+    assert_eq!(nano.bare_blocks().len(), 8);
+    assert_eq!(nano.gdp.n_qk_heads, 24);
+    assert_eq!(nano.gdp.decay_lower_bound, None);
+    assert_eq!(nano.moe.router_bias_space, RouterBiasSpace::Score);
+    assert_eq!(nano.moe.expert_latent_dim, 768);
+    assert_eq!(nano.moe.expert_hidden_dim, 4096);
+    assert_eq!(nano.mtp.as_ref().unwrap().shortcut_moe, true);
+    assert!(nano.supports_mxfp8_core());
+    assert_eq!(nano.vision.as_ref().unwrap().num_hidden_layers, 30);
+    assert_eq!(nano.expected_tensor_contract().len(), 60_861);
+
+    let flash = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+    assert_eq!(flash.dim, 5632);
+    assert_eq!(flash.n_layers, 92);
+    assert_eq!(flash.blocks.len(), 52);
+    assert_eq!(flash.gdp_blocks().len(), 40);
+    assert_eq!(flash.dsa_blocks().len(), 12);
+    assert_eq!(flash.moe_blocks().len(), 36);
+    assert_eq!(flash.dense_ffn_blocks().len(), 4);
+    assert_eq!(flash.bare_blocks().len(), 12);
+    assert_eq!(flash.gdp.n_qk_heads, 40);
+    assert_eq!(flash.gdp.decay_lower_bound, Some(-20.0));
+    assert_eq!(flash.moe.router_bias_space, RouterBiasSpace::Logit);
+    assert_eq!(flash.moe.expert_latent_dim, 1536);
+    assert_eq!(flash.moe.expert_hidden_dim, 7168);
+    assert_eq!(flash.mtp.as_ref().unwrap().shortcut_moe, false);
+    assert!(!flash.supports_mxfp8_core());
+    assert_eq!(flash.vision.as_ref().unwrap().num_hidden_layers, 30);
+    assert_eq!(flash.expected_tensor_contract().len(), 77_432);
+
+    // Invalid leading `shared` DSA must fail closed.
+    let mut bad = tiny_params_json();
+    bad["dsa"]["sharing"] = json!("off,off,off,shared,off,off");
+    assert!(NemoChonkConfig::from_params(&bad).is_err());
+}
+
+#[test]
+fn exact_rfc_42b_kv_indexer_and_gdp_state_math() {
+    let nano = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
+    let flash = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+
+    // Per-token DSA KV records across all supported modes.
+    assert_eq!(cache::dsa_kv_record_bytes(GqaRowServingLayout::Fp8, 1, 256).unwrap(), 528);
+    assert_eq!(cache::dsa_kv_record_bytes(GqaRowServingLayout::Bf16, 1, 256).unwrap(), 1024);
+    assert_eq!(cache::dsa_kv_record_bytes(GqaRowServingLayout::I8, 1, 256).unwrap(), 544);
+    assert_eq!(cache::dsa_kv_record_bytes(GqaRowServingLayout::I8I4, 1, 256).unwrap(), 416);
+    assert_eq!(cache::dsa_kv_record_bytes(GqaRowServingLayout::I4, 1, 256).unwrap(), 288);
+    assert_eq!(cache::mtp_kv_record_bytes(GqaPlaneKvLayout::Bf16, 1, 256).unwrap(), 1024);
+    assert_eq!(cache::mtp_kv_record_bytes(GqaPlaneKvLayout::Fp8, 1, 256).unwrap(), 528);
+    assert_eq!(cache::mtp_kv_record_bytes(GqaPlaneKvLayout::I8, 1, 256).unwrap(), 544);
+    assert_eq!(cache::indexer_record_bytes(&nano.dsa), 132);
+
+    // Default FP8 trunk + BF16 MTP total bytes/tok and 2M pool totals (RFC §4.2B).
+    let default_kv = NemoChonkKvFormats::DEFAULT;
+    assert_eq!(cache::total_kv_bytes_per_token(&nano, default_kv, true).unwrap(), 6_436);
+    assert_eq!(cache::total_kv_bytes_per_token(&flash, default_kv, true).unwrap(), 9_076);
+    assert_eq!(6_436u64 * TARGET_2M, 13_497_270_272);
+    assert_eq!(9_076u64 * TARGET_2M, 19_033_751_552);
+
+    // TP2 layer-owned MQA KV: 4/4 Nano, 6/6 Flash (zero replicated KV!).
+    for (cfg, expected_per_gpu) in [(&nano, 4u64), (&flash, 6u64)] {
+        let g0 = DsaPages::new(cfg, 0, 2, GqaRowServingLayout::Fp8).unwrap();
+        let g1 = DsaPages::new(cfg, 1, 2, GqaRowServingLayout::Fp8).unwrap();
+        assert_eq!((g0.layers, g1.layers), (expected_per_gpu, expected_per_gpu));
+        assert_eq!((g0.indexer_layers, g1.indexer_layers), (expected_per_gpu, expected_per_gpu));
+        let whole = DsaPages::new(cfg, 0, 1, GqaRowServingLayout::Fp8).unwrap();
+        assert_eq!(g0.page_bytes() + g1.page_bytes(), whole.page_bytes());
+    }
+    let mtp_nano = MtpPages::new(&nano, GqaPlaneKvLayout::Bf16).unwrap().unwrap();
+    assert_eq!(mtp_nano.bytes_per_token(), 1_156);
+    assert_eq!(mtp_nano.page_bytes(), 1_156 * PAGE_ROWS);
+
+    // Rank-3 GDP recurrent + conv + verify replay scratch (RFC §4.2B).
+    let gdp_nano_1 = GdpLayout::new(&nano, 1).unwrap();
+    assert_eq!(gdp_nano_1.conv_dim_per_head(), 704);
+    assert_eq!(gdp_nano_1.recurrent_slot_bytes().unwrap(), 25_165_824); // 24.00 MiB
+    assert_eq!(gdp_nano_1.conv_slot_bytes().unwrap(), 3_244_032);       // 3.09375 MiB
+    assert_eq!(gdp_nano_1.slot_bytes().unwrap(), 28_409_856);           // 27.09375 MiB
+    assert_eq!(gdp_nano_1.replay_bytes(128).unwrap(), 366_477_312);     // 349.50 MiB
+    assert_eq!(gdp_nano_1.replay_bytes(64).unwrap(), 183_238_656);      // 174.75 MiB
+
+    let gdp_flash_1 = GdpLayout::new(&flash, 1).unwrap();
+    assert_eq!(gdp_flash_1.recurrent_slot_bytes().unwrap(), 52_428_800); // 50.00 MiB
+    assert_eq!(gdp_flash_1.conv_slot_bytes().unwrap(), 6_758_400);       // 6.4453125 MiB
+    assert_eq!(gdp_flash_1.slot_bytes().unwrap(), 59_187_200);           // 56.4453125 MiB
+    assert_eq!(gdp_flash_1.replay_bytes(128).unwrap(), 763_494_400);     // 728.125 MiB
+    assert_eq!(gdp_flash_1.replay_bytes(64).unwrap(), 381_747_200);      // 364.0625 MiB
+
+    // TP2 head-split halves GDP slots and replay exactly per GPU.
+    let gdp_nano_2 = GdpLayout::new(&nano, 2).unwrap();
+    let gdp_flash_2 = GdpLayout::new(&flash, 2).unwrap();
+    assert_eq!(gdp_nano_2.slot_bytes().unwrap() * 2, gdp_nano_1.slot_bytes().unwrap());
+    assert_eq!(gdp_nano_2.replay_bytes(128).unwrap() * 2, gdp_nano_1.replay_bytes(128).unwrap());
+    assert_eq!(gdp_flash_2.slot_bytes().unwrap() * 2, gdp_flash_1.slot_bytes().unwrap());
+    assert_eq!(gdp_flash_2.replay_bytes(128).unwrap() * 2, gdp_flash_1.replay_bytes(128).unwrap());
+}
+
+#[test]
+fn ask_301_core_view_bf16_default_and_fp8_compact_opt_in_fail_closed_on_flash() {
+    let nano_dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(nano_dir.path(), &nano_params_json());
+    let flash_dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(flash_dir.path(), &flash_params_json());
+
+    // Nano original (BF16 default) vs fp8-compact (opt-in MXFP8 core).
+    let view_bf16 = CheckpointView::select(nano_dir.path(), CoreView::Original).unwrap();
+    let view_fp8 = CheckpointView::select(nano_dir.path(), CoreView::Fp8Compact).unwrap();
+    assert_ne!(view_bf16.fingerprint(), view_fp8.fingerprint());
+    assert_eq!(view_fp8.fp8_tensors().len(), 112);
+
+    let cp_bf16 = Checkpoint::open_view(&view_bf16).unwrap();
+    let cp_fp8 = Checkpoint::open_view(&view_fp8).unwrap();
+    let cfg_nano = NemoChonkConfig::from_params(&cp_bf16.config).unwrap();
+    let t_bf16: Vec<_> = cp_bf16
+        .tensors
+        .iter()
+        .map(|t| (t.meta.name.clone(), t.meta.shape.clone(), t.meta.byte_length))
+        .collect();
+    let t_fp8: Vec<_> = cp_fp8
+        .tensors
+        .iter()
+        .map(|t| (t.meta.name.clone(), t.meta.shape.clone(), t.meta.byte_length))
+        .collect();
+
+    let trunk_bf16: u64 = weights::trunk_core_regions(&cfg_nano, &t_bf16, CoreNumericsMode::Bf16, 0, 1)
+        .unwrap()
+        .iter()
+        .map(|(_, b)| *b as u64)
+        .sum();
+    let trunk_fp8: u64 = weights::trunk_core_regions(&cfg_nano, &t_fp8, CoreNumericsMode::Mxfp8W8A8, 0, 1)
+        .unwrap()
+        .iter()
+        .map(|(_, b)| *b as u64)
+        .sum();
+    let mtp_bf16: u64 = weights::mtp_core_regions(&cfg_nano, &t_bf16, CoreNumericsMode::Bf16)
+        .unwrap()
+        .iter()
+        .map(|(_, b)| *b as u64)
+        .sum();
+    let mtp_fp8: u64 = weights::mtp_core_regions(&cfg_nano, &t_fp8, CoreNumericsMode::Mxfp8W8A8)
+        .unwrap()
+        .iter()
+        .map(|(_, b)| *b as u64)
+        .sum();
+
+    // Ask #301: BF16 default ignores all 112 qscale_weight tensors (0 B resident).
+    assert_eq!(trunk_bf16, 9_996_280_254);
+    assert_eq!(mtp_bf16, 158_150_656);
+    // Opt-in fp8-compact saves exact 1,264,680,960 B (~1.178 GiB) across trunk + MTP!
+    let saved = (trunk_bf16 + mtp_bf16) - (trunk_fp8 + mtp_fp8);
+    assert_eq!(saved, 1_264_680_960);
+
+    // Flash has NO qscale_weight: CoreView::Original succeeds, CoreView::Fp8Compact FAILS CLOSED!
+    assert!(CheckpointView::select(flash_dir.path(), CoreView::Original).is_ok());
+    let err = CheckpointView::select(flash_dir.path(), CoreView::Fp8Compact).unwrap_err();
+    assert!(
+        err.to_string().contains("fp8-compact") && err.to_string().contains("qscale_weight"),
+        "unexpected Flash fp8-compact refusal: {err:#}"
+    );
+}
+
+#[test]
+fn budgeted_plan_input_nano_1x_and_2x_rtx_c16_c64_rows64_128_bf16_and_fp8() {
+    let dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir.path(), &nano_params_json());
+
+    for view_mode in [CoreView::Original, CoreView::Fp8Compact] {
+        let view = CheckpointView::select(dir.path(), view_mode).unwrap();
+        let input = BudgetedPlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+        for gpus in [1usize, 2] {
+            // At C16 with MTP depth 3, max boot verify demand is 16*(3+1)=64, so R128 must be refused cleanly.
+            let refused = input
+                .plan_with_cpu_limit(&plan_options(gpus, 0, 16, 128), CPU_30S)
+                .unwrap_err();
+            assert!(
+                refused.to_string().contains("--decode-rows") && refused.to_string().contains("64"),
+                "Nano {} {gpus}xRTX C16 R128 must refuse above boot verify demand 64: {refused}",
+                view_mode.name()
+            );
+            for (concurrency, decode_rows) in [(16u64, 64u32), (64, 64), (64, 128)] {
+                let label = format!("Nano {} {}xRTX C{concurrency} R{decode_rows}", view_mode.name(), gpus);
+                let opts = plan_options(gpus, 0, concurrency, decode_rows);
+                let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+                assert!(
+                    report.fits && report.placement_supported && report.sizing_admitted,
+                    "{label} refused: {:?}",
+                    report.hints
+                );
+                assert!(report.unclassified.is_empty(), "{label} unclassified: {:?}", report.unclassified);
+                assert!(
+                    report.components.iter().all(|c| c.rejected == 0),
+                    "{label} rejected: {:?}",
+                    report.components
+                );
+                let pool = report.memory_layout.as_ref().unwrap().pool_tokens;
+                assert!(pool >= TARGET_2M, "{label}: pool {pool} < 2M");
+                assert_eq!(report.onboard_layers, Some(28), "{label}: 0-Spark Nano holds all 28 MoE blocks");
+                assert!(!report.unqualified_work_warnings.is_empty(), "{label}: must warn unmeasured cell");
+                assert_named_owners_zero_other(&report, &label);
+
+                let mem = report.memory_layout.as_ref().unwrap();
+                let rtx_used: Vec<String> = mem
+                    .devices
+                    .iter()
+                    .map(|d| format!("{}={:.2}GiB/{:.2}GiB", d.name(), d.used_bytes() as f64 / GIB, d.capacity_bytes as f64 / GIB))
+                    .collect();
+                eprintln!(
+                    "PLAN {label}: pool={pool} onboard={:?} {}",
+                    report.onboard_layers,
+                    rtx_used.join(" ")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn budgeted_plan_input_flash_1x_2s_1x_3s_2x_4s_c16_c64_rows64_128() {
+    let dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir.path(), &flash_params_json());
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+
+    for (gpus, sparks) in [(1usize, 2usize), (1, 3), (2, 4)] {
+        let refused = input
+            .plan_with_cpu_limit(&plan_options(gpus, sparks, 16, 128), CPU_30S)
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("--decode-rows") && refused.to_string().contains("64"),
+            "Flash {gpus}xRTX+{sparks}Sparks C16 R128 must refuse above boot verify demand 64: {refused}"
+        );
+        for (concurrency, decode_rows) in [(16u64, 64u32), (64, 64), (64, 128)] {
+            let label = format!("Flash {gpus}xRTX+{sparks}Sparks C{concurrency} R{decode_rows}");
+            let opts = plan_options(gpus, sparks, concurrency, decode_rows);
+            let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+            assert!(
+                report.fits && report.placement_supported && report.sizing_admitted,
+                "{label} refused: {:?}",
+                report.hints
+            );
+            assert!(report.unclassified.is_empty(), "{label} unclassified: {:?}", report.unclassified);
+            assert!(
+                report.components.iter().all(|c| c.rejected == 0),
+                "{label} rejected: {:?}",
+                report.components
+            );
+            let pool = report.memory_layout.as_ref().unwrap().pool_tokens;
+            assert!(pool >= TARGET_2M, "{label}: pool {pool} < 2M");
+            let onboard = report.onboard_layers.expect("solved onboard_layers");
+            assert!(
+                onboard > 0 && onboard < 36,
+                "{label}: solver Onboard::Auto should onboard >0 and <36 layers dynamically, got {onboard}"
+            );
+            // VISION=auto must place Pixtral 30L on Spark 0 when Sparks serve!
+            assert!(
+                matches!(
+                    report.encoder.as_ref().map(|e| &e.kind),
+                    Some(cuteafd_loader_plan::plan::encoder::EncoderKind::Spark { rank: 0 })
+                ),
+                "{label}: VISION=auto must place Pixtral on Spark 0, got {:?}",
+                report.encoder
+            );
+            assert!(!report.unqualified_work_warnings.is_empty(), "{label}: must warn unmeasured cell");
+            assert_named_owners_zero_other(&report, &label);
+
+            let mem = report.memory_layout.as_ref().unwrap();
+            let devs: Vec<String> = mem
+                .devices
+                .iter()
+                .map(|d| format!("{}={:.2}GiB/{:.2}GiB", d.name(), d.used_bytes() as f64 / GIB, d.capacity_bytes as f64 / GIB))
+                .collect();
+            eprintln!(
+                "PLAN {label}: pool={pool} onboard={onboard}/36 no_onboard={:?} {}",
+                report.max_pool_tokens_no_onboard,
+                devs.join(" ")
+            );
+        }
+    }
+}
+
+#[test]
+fn real_snapshot_audit_nano_and_flash_100_percent_keys_and_exact_bytes() {
+    for (name, path, expected_keys, expected_bytes, expect_mxfp8) in [
+        ("Nano@734979ee", REAL_NANO_SNAPSHOT, 60_861usize, 63_283_851_710u64, true),
+        ("Flash@418b84aa", REAL_FLASH_SNAPSHOT, 77_432usize, 258_257_436_246u64, false),
+    ] {
+        let snap = PathBuf::from(path);
+        if !snap.join("params.json").is_file() {
+            eprintln!("skipping real-snapshot audit for {name}: {} not mounted", snap.display());
+            continue;
+        }
+        let cp = Checkpoint::open(&snap).unwrap();
+        assert!(NEMOCHONK.detect(&cp), "{name}: structural detection failed");
+        assert_eq!(cp.tensors.len(), expected_keys, "{name}: tensor count mismatch");
+        let total_bytes: u64 = cp.tensors.iter().map(|t| t.meta.byte_length).sum();
+        assert_eq!(total_bytes, expected_bytes, "{name}: total byte length mismatch");
+
+        let cfg = NemoChonkConfig::from_params(&cp.config).unwrap();
+        let expected_contract = cfg.expected_tensor_contract();
+        let actual_keys: std::collections::BTreeSet<String> =
+            cp.tensors.iter().map(|t| t.meta.name.clone()).collect();
+        assert_eq!(
+            actual_keys.difference(&expected_contract).take(5).collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "{name}: unexpected extra keys in real snapshot"
+        );
+        assert_eq!(
+            expected_contract.difference(&actual_keys).take(5).collect::<Vec<_>>(),
+            Vec::<&String>::new(),
+            "{name}: missing keys from real snapshot"
+        );
+
+        let input = BudgetedPlanInput::open_with_families(&snap, crate::FAMILIES).unwrap();
+        let (gpus, sparks) = if expect_mxfp8 { (1, 0) } else { (1, 2) };
+        let report = input
+            .plan_with_cpu_limit(&plan_options(gpus, sparks, 16, 64), CPU_30S)
+            .unwrap();
+        assert!(report.fits && report.placement_supported && report.sizing_admitted, "{name}: {:?}", report.hints);
+        assert!(report.unclassified.is_empty(), "{name}: unclassified {:?}", report.unclassified);
+        assert!(report.components.iter().all(|c| c.rejected == 0), "{name}: rejected {:?}", report.components);
+        assert_named_owners_zero_other(&report, name);
+
+        if expect_mxfp8 {
+            let fp8_view = CheckpointView::select(&snap, CoreView::Fp8Compact).unwrap();
+            let fp8_input = BudgetedPlanInput::open_view_with_families(&fp8_view, crate::FAMILIES).unwrap();
+            let fp8_report = fp8_input
+                .plan_with_cpu_limit(&plan_options(1, 0, 16, 64), CPU_30S)
+                .unwrap();
+            assert!(fp8_report.fits && fp8_report.placement_supported, "{name} fp8-compact: {:?}", fp8_report.hints);
+            let bf16_core = report.bytes_by_owner["coordinator trunk core arenas"]
+                + report.bytes_by_owner["MTP core arena"];
+            let fp8_core = fp8_report.bytes_by_owner["coordinator trunk core arenas"]
+                + fp8_report.bytes_by_owner["MTP core arena"];
+            assert!(
+                bf16_core > fp8_core && (bf16_core - fp8_core) > (1 << 30),
+                "{name}: fp8-compact must save >1 GiB core arena (bf16={bf16_core}, fp8={fp8_core})"
+            );
+        } else {
+            assert!(
+                CheckpointView::select(&snap, CoreView::Fp8Compact).is_err(),
+                "{name}: Flash must fail closed on CORE_VIEW=fp8-compact"
+            );
+        }
+    }
+}

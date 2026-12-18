@@ -421,6 +421,7 @@ impl Family for Ergo {
         }
         let tail = rest.strip_prefix("feed_forward.")?;
         match spec.ffn {
+            FfnKind::None => None,
             FfnKind::Dense { .. } => {
                 if tail.starts_with("up.") || tail.starts_with("down.") {
                     Some(TensorRole::layer(Component::DenseFfn, layer))

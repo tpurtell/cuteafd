@@ -233,6 +233,7 @@ pub struct LayoutOptions {
     pub dense_qwen_kv: cuteafd_core::GqaRowServingLayout,
     pub qwen_kv: cuteafd_core::GqaRowServingLayout,
     pub step5_kv: cuteafd_loader_placement::family_options::Step5KvFormats,
+    pub nemochonk_kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats,
     pub muse_kv: cuteafd_loader_placement::family_options::MuseKvFormats,
     pub ergo_kv: cuteafd_loader_placement::family_options::ErgoKvFormats,
     /// Ergo's dSpark drafter (`SPECULATOR=dspark`), charged on the head rank.
@@ -489,6 +490,7 @@ impl Default for LayoutOptions {
             dense_qwen_kv: cuteafd_core::GqaRowServingLayout::I8,
             qwen_kv: cuteafd_core::GqaRowServingLayout::Fp8,
             step5_kv: cuteafd_loader_placement::family_options::STEP5_DEFAULT_KV.into(),
+            nemochonk_kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats::DEFAULT,
             muse_kv: cuteafd_loader_placement::family_options::MuseKvFormats::DEFAULT,
             ergo_kv: cuteafd_loader_placement::family_options::ErgoKvFormats::DEFAULT,
             ergo_drafter_snapshot: None,

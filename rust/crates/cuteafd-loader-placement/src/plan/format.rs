@@ -173,7 +173,12 @@ impl QuantOperand {
     pub fn label(&self) -> String {
         if self.companions.iter().any(|s| s == "strided") { return "fp8-strided264/ue8m0".into(); }
         let element = match self.encoding {
-            Encoding::Bf16 => return "bf16".into(),
+            Encoding::Bf16 => {
+                if let Some(scale) = &self.scale {
+                    return format!("bf16+{}/{}", scale.tensor, scale_label(scale.encoding));
+                }
+                return "bf16".into();
+            }
             Encoding::F16 => return "f16".into(),
             Encoding::F32 => return "f32".into(),
             Encoding::Int { .. } => return "int".into(),
@@ -535,7 +540,21 @@ pub fn detect(members: &BTreeMap<String, &CheckpointTensor>) -> Result<QuantOper
     }
     let companions: Vec<String> = members.keys().filter(|s| *s == "bias").cloned().collect();
     let mut operand = match &weight.dtype {
-        DType::Bf16 => QuantOperand::plain(Encoding::Bf16, weight),
+        DType::Bf16 => {
+            let mut operand = QuantOperand::plain(Encoding::Bf16, weight);
+            // NemoChonk Nano stores BF16 core weights paired with offline calibrated F32
+            // block-32 `qscale_weight` tensors (Ask #301). Accept valid 2D `qscale_weight`
+            // while continuing to reject unexpected scales beside unquantized BF16 tensors.
+            if let Some(scale) = get("qscale_weight") {
+                if ["weight_scale_inv", "weight_scale", "scale", "weight_scale_2"]
+                    .iter()
+                    .all(|other| !members.contains_key(*other))
+                {
+                    operand.scale = Some(fp8_scale(weight, "qscale_weight", scale)?);
+                }
+            }
+            operand
+        }
         DType::F16 => QuantOperand::plain(Encoding::F16, weight),
         DType::F32 => QuantOperand::plain(Encoding::F32, weight),
         DType::I16 => QuantOperand::plain(Encoding::Int { bits: 16 }, weight),

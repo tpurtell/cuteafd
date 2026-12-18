@@ -44,6 +44,7 @@ members = [
   "crates/cuteafd-loader-qwen3-5",
   "crates/cuteafd-loader-ling3",
   "crates/cuteafd-loader-lfm3",
+  "crates/cuteafd-loader-nemochonk",
   "crates/cuteafd-loader",
   "crates/cuteafd-transport",
   "crates/cuteafd-hostcache",
@@ -150,6 +151,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.test.package.cuteafd-loader-lfm3]
+opt-level = 2
+
+[profile.test.package.cuteafd-loader-nemochonk]
 opt-level = 2
 
 [profile.test.package.cuteafd-loader]

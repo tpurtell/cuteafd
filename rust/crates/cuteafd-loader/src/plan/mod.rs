@@ -246,6 +246,23 @@ mod policy_lockstep_tests {
                 family.id(),
             );
         }
+        // Structural NemoChonk params.json detection (no model_type / architectures).
+        let nemochonk_cfg = cuteafd_loader_nemochonk::plan::families::nemochonk::tests::tiny_params_json();
+        let nemochonk_cp = cuteafd_loader_placement::plan::checkpoint::Checkpoint {
+            view: None,
+            snapshot: std::path::PathBuf::new(),
+            config: nemochonk_cfg.clone(),
+            quantize_config: None,
+            weight_map: std::collections::BTreeMap::new(),
+            tensors: Vec::new(),
+            missing_shards: Vec::new(),
+            shard_bytes: 0,
+        };
+        let nemochonk = family_registry::detect(&nemochonk_cp).expect("registry did not detect structural NemoChonk");
+        assert_eq!(nemochonk.id(), "nemochonk");
+        assert_eq!(header_policy::detect_family_id(&nemochonk_cfg), Some("nemochonk"));
+        assert_eq!(header_policy::lm_head_stems(&nemochonk_cfg), Some(&["output"][..]));
+        assert_eq!(header_policy::eager_native_core_headers(&nemochonk_cfg), nemochonk.eager_native_core_headers());
     }
 
     #[test]

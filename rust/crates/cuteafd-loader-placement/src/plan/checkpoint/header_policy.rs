@@ -25,6 +25,44 @@ pub enum HeaderFamily {
     Hy4Flash,
     Hy4,
     Ernie55Flash,
+    NemoChonk,
+}
+
+/// Strictly structural NemoChonk detection from consolidated `params.json` fields:
+/// `hybrid_layer_pattern`, `gdp`, `residual.wide_residual`, and `moe.expert_latent_dim`.
+/// Zero model-name matching and zero variant allowlists.
+pub fn is_nemochonk_config(config: &Value) -> bool {
+    config
+        .get("hybrid_layer_pattern")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        && config.get("gdp").and_then(Value::as_object).is_some()
+        && config
+            .get("residual")
+            .and_then(|r| r.get("wide_residual"))
+            .and_then(Value::as_object)
+            .is_some()
+        && config
+            .get("moe")
+            .and_then(|m| m.get("expert_latent_dim"))
+            .and_then(Value::as_u64)
+            .is_some_and(|d| d > 0)
+}
+
+/// Whether a NemoChonk `params.json` declares OCP MXFP8 E4M3 + UE8M0 (1x32) core
+/// quantization metadata (`qscale_weight` present on Nano, absent on Flash; Ask #301).
+pub fn is_nemochonk_mxfp8_core_config(config: &Value) -> bool {
+    if !is_nemochonk_config(config) {
+        return false;
+    }
+    let Some(q) = config.get("quantization").and_then(Value::as_object) else {
+        return false;
+    };
+    q.get("qformat_weight").and_then(Value::as_str) == Some("fp8_e4m3")
+        && q.get("qscheme_weight").and_then(Value::as_str) == Some("BLOCK")
+        && q.get("block_size_out").and_then(Value::as_u64) == Some(1)
+        && q.get("block_size_in").and_then(Value::as_u64) == Some(32)
+        && q.get("use_ue8m0_for_qscales").and_then(Value::as_bool) == Some(true)
 }
 
 fn has_arch(config: &Value, target: &str) -> bool {
@@ -102,6 +140,9 @@ pub fn detect_header_family(config: &Value) -> Option<HeaderFamily> {
         || has_arch(config, "Ernie5_5_MoeForCausalLM")
     {
         return Some(HeaderFamily::Ernie55Flash);
+    }
+    if is_nemochonk_config(config) {
+        return Some(HeaderFamily::NemoChonk);
     }
     None
 }
@@ -300,6 +341,7 @@ pub fn lm_head_stems(config: &Value) -> Option<&'static [&'static str]> {
         || has_arch(config, "ErgoForCausalLM")
         || has_arch(config, "MistralLarge4ForConditionalGeneration")
         || model_type(config) == Some("mistral_large4")
+        || is_nemochonk_config(config)
     {
         return Some(&["output"]);
     }
@@ -401,6 +443,9 @@ pub fn detect_family_id(config: &Value) -> Option<&'static str> {
     }
     if model_type(config) == Some("bailing_moe_v3_vl") {
         return Some("ling3");
+    }
+    if is_nemochonk_config(config) {
+        return Some("nemochonk");
     }
     if has_arch(config, "DFlash2DraftModel") { return Some("dflash2"); }
     if config.get("speculators_model_type").and_then(Value::as_str) == Some("dspark")

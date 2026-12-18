@@ -25,6 +25,21 @@ pub enum CheckpointFormat { HfIndexed, HfSingle, Exlr8, Exlr8V4 }
 
 /// The default Hugging Face safetensors index.
 pub const HF_INDEX: &str = "model.safetensors.index.json";
+/// Mistral consolidated safetensors index (`params.json` checkpoints without `config.json`).
+pub const CONSOLIDATED_INDEX: &str = "consolidated.safetensors.index.json";
+
+/// The plain-checkpoint config file name: `config.json` when present, else `params.json`
+/// for consolidated Mistral checkpoints, else `config.json` so missing-config errors keep
+/// their standard filename.
+pub fn plain_config_name(snapshot: &Path) -> &'static str {
+    if snapshot.join("config.json").is_file() {
+        "config.json"
+    } else if snapshot.join("params.json").is_file() {
+        "params.json"
+    } else {
+        "config.json"
+    }
+}
 
 /// The checkpoint as a message names it: `org/model` from a Hugging Face snapshot path, else the path itself.
 pub fn model_name(snapshot: &Path) -> String {
@@ -36,24 +51,32 @@ pub fn model_name(snapshot: &Path) -> String {
 
 /// The safetensors index a checkpoint declares: `config.json`'s
 /// `transformers_weights` (Mistral's `consolidated.safetensors.index.json`,
-/// honored by transformers' loader), else the standard name. The declared
-/// name must be a plain `*.index.json` file name inside the snapshot.
+/// honored by transformers' loader), consolidated index for `params.json`
+/// checkpoints, else the standard name. The declared name must be a plain
+/// `*.index.json` file name inside the snapshot.
 pub fn index_name(snapshot: &Path) -> Result<String> {
-    let path = snapshot.join("config.json");
+    let config_name = plain_config_name(snapshot);
+    let path = snapshot.join(config_name);
     if !path.is_file() { return Ok(HF_INDEX.into()); }
     let config = read_json(&path)?;
-    index_name_from_config(&config)
+    index_name_for_config(snapshot, config_name, &config)
 }
 
-fn index_name_from_config(config: &Value) -> Result<String> {
+pub(crate) fn index_name_for_config(snapshot: &Path, config_name: &str, config: &Value) -> Result<String> {
     match config.get("transformers_weights") {
-        None | Some(Value::Null) => Ok(HF_INDEX.into()),
+        None | Some(Value::Null) => {
+            if config_name == "params.json" && snapshot.join(CONSOLIDATED_INDEX).is_file() {
+                Ok(CONSOLIDATED_INDEX.into())
+            } else {
+                Ok(HF_INDEX.into())
+            }
+        }
         Some(Value::String(name)) => {
             ensure!(name.ends_with(".index.json") && !name.contains(['/', '\\']) && !name.starts_with('.'),
-                "config.json transformers_weights {name:?} is not a safetensors index file name");
+                "{config_name} transformers_weights {name:?} is not a safetensors index file name");
             Ok(name.clone())
         }
-        Some(other) => anyhow::bail!("config.json transformers_weights must be a file name, found {other}"),
+        Some(other) => anyhow::bail!("{config_name} transformers_weights must be a file name, found {other}"),
     }
 }
 
@@ -74,8 +97,11 @@ impl CheckpointFormat {
             return Ok(Self::Exlr8);
         }
         if view.weight_map().is_some() { return Ok(Self::HfIndexed); }
-        ensure!(view.snapshot().join("model.safetensors").is_file(),
-            "checkpoint has no recognized tensor inventory");
+        ensure!(
+            view.snapshot().join("model.safetensors").is_file()
+                || view.snapshot().join("consolidated.safetensors").is_file(),
+            "checkpoint has no recognized tensor inventory"
+        );
         Ok(Self::HfSingle)
     }
 
@@ -83,12 +109,21 @@ impl CheckpointFormat {
         if !snapshot.join(mc::MC_MANIFEST).try_exists()? && super::exlr8::v4::recognizes(snapshot)? {
             return Ok(Self::Exlr8V4);
         }
-        if snapshot.join("config.json").try_exists()? || snapshot.join(mc::MC_MANIFEST).try_exists()? {
+        if snapshot.join("config.json").try_exists()?
+            || snapshot.join("params.json").try_exists()?
+            || snapshot.join(mc::MC_MANIFEST).try_exists()?
+        {
             return Self::detect_view(&CheckpointView::select(snapshot, CoreView::Original)?);
         }
         if super::exlr8::recognizes(snapshot)? { return Ok(Self::Exlr8); }
-        if snapshot.join(HF_INDEX).is_file() { return Ok(Self::HfIndexed); }
-        ensure!(snapshot.join("model.safetensors").is_file(), "checkpoint has no recognized tensor inventory");
+        if snapshot.join(HF_INDEX).is_file() || snapshot.join(CONSOLIDATED_INDEX).is_file() {
+            return Ok(Self::HfIndexed);
+        }
+        ensure!(
+            snapshot.join("model.safetensors").is_file()
+                || snapshot.join("consolidated.safetensors").is_file(),
+            "checkpoint has no recognized tensor inventory"
+        );
         Ok(Self::HfSingle)
     }
 }
@@ -519,7 +554,11 @@ impl Checkpoint {
         let weight_map: BTreeMap<String, String> = if let Some(index) = view.weight_map() {
             index.clone()
         } else {
-            let single = snapshot.join("model.safetensors");
+            let (single_name, single) = if snapshot.join("model.safetensors").is_file() {
+                ("model.safetensors", snapshot.join("model.safetensors"))
+            } else {
+                ("consolidated.safetensors", snapshot.join("consolidated.safetensors"))
+            };
             ensure!(
                 single.is_file(),
                 "{} has neither {} nor model.safetensors",
@@ -527,7 +566,7 @@ impl Checkpoint {
             );
             read_safetensors_metadata(&single)?
                 .into_iter()
-                .map(|meta| (meta.name, "model.safetensors".to_owned()))
+                .map(|meta| (meta.name, single_name.to_owned()))
                 .collect()
         };
         // Native headers classify eager family cores even when this role never

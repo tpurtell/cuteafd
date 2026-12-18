@@ -181,8 +181,18 @@ pub const LING3: ExecutorModes = ExecutorModes {
     attention: AttentionPlacement::Layers,
 };
 
+/// NemoChonk: 1 RTX keeps every block on GPU 0; 2 RTX splits GDP heads and
+/// dense/shared FFNs while assigning each DSA block whole to an alternating GPU owner.
+pub const NEMOCHONK: ExecutorModes = ExecutorModes {
+    family: "nemochonk",
+    modes: &[WHOLE0, LayerMode::HeadSplit, WHOLE0_SPLIT, WHOLE1_SPLIT],
+    draft_experts: &[ExpertHome::RtxWhole { gpu: 0 }, ExpertHome::RtxWhole { gpu: 1 }],
+    hops: true,
+    attention: AttentionPlacement::Layers,
+};
+
 /// Every serving family's executor set, for lookups by family name.
-pub const EXECUTORS: [ExecutorModes; 20] = [
+pub const EXECUTORS: [ExecutorModes; 21] = [
     DEEPSEEK_V4,
     DEEPSEEK_V41,
     ERGO,
@@ -203,6 +213,7 @@ pub const EXECUTORS: [ExecutorModes; 20] = [
     ERNIE55_FLASH,
     LFM3,
     LING3,
+    NEMOCHONK,
 ];
 
 pub fn executor(family: &str) -> Option<ExecutorModes> {

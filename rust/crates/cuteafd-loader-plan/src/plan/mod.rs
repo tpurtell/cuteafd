@@ -66,7 +66,8 @@ pub fn v41_audio(requested: Option<MediaMode>) -> Result<MediaMode, PlanError> {
 /// Explicit placement still reports missing or unsupported checkpoint tensors.
 pub fn resolve_audio(mode: MediaMode, snapshot: &Path) -> Result<MediaMode, PlanError> {
     if mode == MediaMode::Off { return Ok(mode); }
-    let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))
+    let config_name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(snapshot);
+    let config: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join(config_name))
         .map_err(|error| PlanError::InvalidOption { option: "audio placement", reason: error.to_string() })?;
     resolve_audio_config(mode, snapshot, &config)
 }
@@ -1665,7 +1666,11 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             .filter(|shard| !needed.contains(*shard)).cloned().collect();
         report.missing_shards.retain(|shard| needed.contains(shard));
     }
-    let cache_options = cuteafd_loader_placement::serving_capacity::CacheOptions { lfm3_kv: options.lfm3_kv, ..Default::default() };
+    let cache_options = cuteafd_loader_placement::serving_capacity::CacheOptions {
+        lfm3_kv: options.lfm3_kv,
+        nemochonk_kv: options.layout.as_ref().map_or_default(|layout| layout.nemochonk_kv),
+        ..Default::default()
+    };
     match crate::serving_capacity::cache_requirements_with(model, &checkpoint.config, cache_options) {
         Ok(requirements) => report.cache_requirements = requirements,
         Err(error) => report.hints.push(Hint {
@@ -1991,7 +1996,10 @@ fn place(report: &mut PlanReport, options: &PlanOptions, spec: &ModelSpec, model
             let i = intermediate?;
             let recipe = match cuteafd_loader_placement::plan::experts_core::spark_package_recipe(&contract.package, i, ranks) {
                 Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::FixedWidth(recipe)) => recipe,
-                Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::LingBanks { widest }) => return Some(widest as f64 / i as f64),
+                Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::LingBanks { widest })
+                | Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::LayerShard { widest, .. }) => {
+                    return Some(widest as f64 / i as f64)
+                }
                 Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::UnitLookup(recipe)) => return Some(recipe.widest_share()),
                 Err(_) => return cuteafd_loader_placement::plan::experts_core::stored_slice(i, contract.block, ranks)
                     .map(|slice| slice as f64 / i as f64),
@@ -2274,7 +2282,7 @@ pub fn render(report: &PlanReport) -> String {
             Some("qwen4") => "Qwen full-image head72 attention",
             Some("glm5_flash") => "GLM Flash full-image head64 attention",
             Some("muse_spark") => "Muse axial/window attention",
-            Some("mistral_large4") => "Pixtral full-image head128 attention",
+            Some("mistral_large4" | "nemochonk") => "Pixtral full-image head128 attention",
             _ => "MiMo key-0 attention",
         };
         let _ = writeln!(out, "vision     {:?}: {}; weights {} scratch {} bytes; {} ({attention}); shortfall {} bytes", encoder.kind, encoder.reason, encoder.weights, encoder.scratch, arch, encoder.shortfall);
@@ -2354,6 +2362,10 @@ pub fn render(report: &PlanReport) -> String {
                         if *rope { "" } else { " nope" }, if *output_gate { "+gate" } else { "" }),
                     AttentionKind::ShortConv { width } => format!("short-conv-{width}"),
                     AttentionKind::GatedDeltaNet => "gated-deltanet".into(),
+                    AttentionKind::Gdp { qk_heads, qk_dim, v_dim, householder, conv_kernel, .. } =>
+                        format!("gdp-r{householder} {qk_heads}x({qk_dim}/{v_dim}) conv{conv_kernel}"),
+                    AttentionKind::SparseMqa { heads, kv_heads, head_dim, topk, indexer } =>
+                        format!("dsa-mqa {heads}/{kv_heads}x{head_dim} top{topk}{}", if *indexer { "+idx" } else { "(shared idx)" }),
                 };
                 *kinds.entry(label).or_default() += 1;
             }

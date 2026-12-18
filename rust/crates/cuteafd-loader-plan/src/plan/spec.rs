@@ -24,11 +24,16 @@ pub enum AttentionKind {
     ShortConv { width: usize },
     /// Gated DeltaNet (linear recurrent).
     GatedDeltaNet,
+    /// Rank-R Householder Gated Delta Product (linear recurrent, NemoChonk).
+    Gdp { qk_heads: usize, v_heads: usize, qk_dim: usize, v_dim: usize, householder: usize, conv_kernel: usize },
+    /// Sparse MQA/GQA with an FP8 indexer (NemoChonk DSA).
+    SparseMqa { heads: usize, kv_heads: usize, head_dim: usize, topk: usize, indexer: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum FfnKind {
+    None,
     Dense { intermediate: usize },
     Moe,
 }
@@ -100,7 +105,7 @@ pub enum DraftOwnership {
 impl DraftOwnership {
     pub fn selected(family: &str, speculator: &str) -> Self {
         match (family, speculator) {
-            ("mimo_v2" | "qwen4" | "qwen4_moe" | "qwen3_5" | "step5" | "ling3", "mtp") => Self::NativeMtp,
+            ("mimo_v2" | "qwen4" | "qwen4_moe" | "qwen3_5" | "step5" | "ling3" | "nemochonk", "mtp") => Self::NativeMtp,
             ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash", "dspark") => Self::BundledDspark,
             ("hy4" | "hy4_flash", "dfly2") => Self::BundledDfly2,
             _ => Self::None,

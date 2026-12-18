@@ -82,11 +82,14 @@ fn read_selected_config(
 ) -> Result<(Option<(Manifest, Vec<u8>)>, String, Vec<u8>, Value)> {
     let mc = Manifest::read(snapshot)?;
     let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
-    ensure!(
-        mode == CoreView::Original || variant.is_some(),
-        "CORE_VIEW={mode} requires {MC_MANIFEST}; no compact view exists in a plain checkpoint"
-    );
-    let config_name = variant.map_or("config.json", |v| v.config.as_str()).to_owned();
+    let config_name = variant
+        .map_or_else(|| super::plain_config_name(snapshot), |v| v.config.as_str())
+        .to_owned();
+    if variant.is_none() && mode != CoreView::Original && mode != CoreView::Fp8Compact {
+        anyhow::bail!(
+            "CORE_VIEW={mode} requires {MC_MANIFEST}; no compact view exists in a plain checkpoint"
+        );
+    }
     let config_bytes = metadata_bytes(&snapshot.join(&config_name))
         .with_context(|| format!("selecting CORE_VIEW={mode}: {config_name}"))?;
     if let Some(variant) = variant {
@@ -94,6 +97,19 @@ fn read_selected_config(
     }
     let config: Value = serde_json::from_slice(&config_bytes)
         .with_context(|| format!("parsing selected CORE_VIEW={mode} config {config_name}"))?;
+    if variant.is_none() && mode == CoreView::Fp8Compact {
+        if super::header_policy::is_nemochonk_config(&config) {
+            ensure!(
+                super::header_policy::is_nemochonk_mxfp8_core_config(&config),
+                "CORE_VIEW=fp8-compact requires OCP MXFP8 core quantization metadata (qscale_weight) \
+                 in params.json, which this NemoChonk checkpoint does not declare; use CORE_VIEW=original"
+            );
+        } else {
+            anyhow::bail!(
+                "CORE_VIEW={mode} requires {MC_MANIFEST}; no compact view exists in a plain checkpoint"
+            );
+        }
+    }
     Ok((mc, config_name, config_bytes, config))
 }
 
@@ -215,17 +231,23 @@ impl CheckpointView {
             exlr8_manifest,
         )?;
         let index_name = variant.map(|v| Ok(v.index.clone()))
-            .unwrap_or_else(|| super::index_name_from_config(&config))?;
+            .unwrap_or_else(|| super::index_name_for_config(snapshot, &config_name, &config))?;
         let quant_names: Vec<String> = if let Some(variant) = variant { vec![variant.quantize.clone()] }
             else { ["quantize_config.json", "quantization_config.json", "hf_quant_config.json"].into_iter()
                 .filter(|name| snapshot.join(name).is_file()).map(str::to_owned).collect() };
         let allowed_quant = if variant.is_some() { quant_names.clone() } else {
             ["quantize_config.json", "quantization_config.json", "hf_quant_config.json"].map(str::to_owned).to_vec()
         };
-        let fp8_tensors = if mode == CoreView::Fp8Compact {
-            variant.context("fp8-compact requires MC original core_tensors")?.core_tensors.iter()
-                .filter(|name| !super::header_policy::fp8_native_tensor(&config, name))
-                .cloned().collect()
+        let mut fp8_tensors = if mode == CoreView::Fp8Compact {
+            if let Some(variant) = variant {
+                variant.core_tensors.iter()
+                    .filter(|name| !super::header_policy::fp8_native_tensor(&config, name))
+                    .cloned().collect()
+            } else {
+                // Ask #301: plain NemoChonk checkpoints with declared MXFP8 core metadata
+                // populate fp8_tensors from the indexed `*.qscale_weight` pairs below.
+                Vec::new()
+            }
         } else { Vec::new() };
         let mut hash = Sha256::new();
         hash.update(b"cuteafd-core-view-v1\0");
@@ -278,6 +300,26 @@ impl CheckpointView {
             ensure!(mc.is_none(), "MC view requires selected index {index_name}");
             None
         };
+        if mode == CoreView::Fp8Compact && variant.is_none() {
+            if let Some(map) = &weight_map {
+                for name in map.keys() {
+                    if let Some(stem) = name.strip_suffix(".qscale_weight") {
+                        let weight = format!("{stem}.weight");
+                        ensure!(
+                            map.contains_key(&weight),
+                            "CORE_VIEW=fp8-compact: {name} lacks companion weight {weight}"
+                        );
+                        fp8_tensors.push(weight);
+                    }
+                }
+                ensure!(
+                    !fp8_tensors.is_empty(),
+                    "CORE_VIEW=fp8-compact requires qscale_weight tensors in the checkpoint index; \
+                     none found (use CORE_VIEW=original)"
+                );
+            }
+            bind("nemochonk-mxfp8-core", b"e4m3-ue8m0-block1x32");
+        }
         // A package's FITQ Q code units live in its codes.json; every view that stores a Q code reads and
         // binds it. In any other view such a file means nothing, so it is neither opened nor bound.
         let codes_path = snapshot.join(cuteafd_loader_io::formats::exl3_storage::FITQ_CODES_JSON);

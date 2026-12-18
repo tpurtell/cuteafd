@@ -18,6 +18,7 @@ test-support = [
     "cuteafd-loader-kimi-k3/test-support",
     "cuteafd-loader-lfm3/test-support",
     "cuteafd-loader-ling3/test-support",
+    "cuteafd-loader-nemochonk/test-support",
     "cuteafd-loader-qwen4/test-support",
 ]
 dev-fault-hooks = ["cuteafd-loader-placement/dev-fault-hooks"]
@@ -49,6 +50,7 @@ cuteafd-loader-muse-spark = { path = "../cuteafd-loader-muse-spark" }
 cuteafd-loader-qwen3-5 = { path = "../cuteafd-loader-qwen3-5" }
 cuteafd-loader-ling3 = { path = "../cuteafd-loader-ling3" }
 cuteafd-loader-lfm3 = { path = "../cuteafd-loader-lfm3" }
+cuteafd-loader-nemochonk = { path = "../cuteafd-loader-nemochonk" }
 libc.workspace = true
 rayon.workspace = true
 serde.workspace = true
@@ -71,6 +73,7 @@ cuteafd-loader-inkling2 = { path = "../cuteafd-loader-inkling2", features = ["te
 cuteafd-loader-kimi-k3 = { path = "../cuteafd-loader-kimi-k3", features = ["test-support"] }
 cuteafd-loader-lfm3 = { path = "../cuteafd-loader-lfm3", features = ["test-support"] }
 cuteafd-loader-ling3 = { path = "../cuteafd-loader-ling3", features = ["test-support"] }
+cuteafd-loader-nemochonk = { path = "../cuteafd-loader-nemochonk", features = ["test-support"] }
 cuteafd-loader-qwen4 = { path = "../cuteafd-loader-qwen4", features = ["test-support"] }
 image.workspace = true
 rustix = { workspace = true, features = ["fs"] }

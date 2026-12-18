@@ -101,6 +101,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 dense_qwen_kv: args.kv.dense_qwen,
                 qwen_kv: args.kv.qwen,
                 step5_kv: args.kv.step5,
+                nemochonk_kv: args.kv.nemochonk,
                 inkling_swa_kv: args.kv.inkling_swa, inkling_kv: args.kv.inkling,
                 muse_kv: args.kv.muse,
                 ergo_kv: args.kv.ergo,
@@ -960,6 +961,7 @@ pub(crate) struct PlanKv {
     pub(crate) kimi_mla_draft: cuteafd_core::MlaKvLayout,
     pub(crate) hy4_flash: cuteafd_loader_hy4::families::hy4_flash::records::KvFormats,
     pub(crate) step5: cuteafd_loader_step5::serving_capacity::step5::Step5KvFormats,
+    pub(crate) nemochonk: cuteafd_loader_placement::family_options::NemoChonkKvFormats,
     pub(crate) inkling_swa: cuteafd_core::GqaRowServingLayout,
     pub(crate) inkling: cuteafd_core::GqaRowServingLayout,
     pub(crate) muse: cuteafd_loader_muse_spark::families::muse_spark::cache::MuseKvFormats,
@@ -977,6 +979,7 @@ impl Default for PlanKv {
             dense_qwen_draft: layout.dense_qwen_draft_kv_format(), minimax: layout.minimax_kv, minimax_draft: layout.minimax_draft_kv,
             ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_flash: layout.hy4_flash_kv,
             step5: layout.step5_kv,
+            nemochonk: layout.nemochonk_kv,
             inkling_swa: layout.inkling_swa_kv, inkling: layout.inkling_kv, muse: layout.muse_kv,
             ergo: layout.ergo_kv,
             ergo_draft: layout.ergo_draft_kv,
@@ -1001,7 +1004,7 @@ fn kv_cache_keys(family: &str) -> &'static [&'static str] {
         "hy4" | "ling3" => &[MLA_KV_CACHE],
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" => &[GQA_KV_CACHE],
-        "qwen4_moe" | "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
+        "qwen4_moe" | "qwen3_5" | "minimax_m3" | "nemochonk" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
         "step5" | "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE],
         "ergo" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         "muse_spark" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
@@ -1193,6 +1196,10 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 kv.step5 = cuteafd_loader_step5::serving_capacity::step5::Step5KvFormats::resolve(
                     kv.step5, set.gqa, set.swa)?;
             }
+            "nemochonk" => {
+                kv.nemochonk.dsa = cuteafd_loader_placement::family_options::NemoChonkKvFormats::resolve(
+                    set.gqa, None)?.dsa;
+            }
             "muse_spark" => {
                 kv.muse = cuteafd_loader_muse_spark::families::muse_spark::cache::MuseKvFormats::resolve(
                     kv.muse, set.gqa, set.swa)?;
@@ -1284,6 +1291,11 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
         "ergo" => {
             resolve_draft_kv_config(args, family, cfg)?;
             args.kv.ergo_draft = if draft { args.draft_kv_cache } else { cuteafd_core::GqaPlaneKvLayout::Fp8 };
+        }
+        // NemoChonk native MTP DSA K/V: bf16 (default), fp8, or i8.
+        "nemochonk" => {
+            resolve_draft_kv_config(args, family, cfg)?;
+            args.kv.nemochonk.draft = if draft { args.draft_kv_cache } else { cuteafd_core::GqaPlaneKvLayout::Bf16 };
         }
         _ if keys.contains(&DRAFT_KV_CACHE) => resolve_draft_kv_config(args, family, cfg)?,
         _ => {}
@@ -1395,7 +1407,7 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
     if glm && !args.explicit_settings.contains("prefill_span_rows") {
         if let Some(value) = get("PREFILL_SPAN_ROWS") { args.prefill_span_rows = value.parse().context("PREFILL_SPAN_ROWS")?; }
     }
-    if matches!(family, "qwen4" | "qwen4_moe" | "step5" | "ling3") && !args.explicit_settings.contains("native_mtp_layers") {
+    if matches!(family, "qwen4" | "qwen4_moe" | "step5" | "ling3" | "nemochonk") && !args.explicit_settings.contains("native_mtp_layers") {
         if let Some(value) = get("SPECULATOR_DEPTH") { args.native_mtp_layers = value.parse().context("SPECULATOR_DEPTH")?; }
     }
     Ok(())
@@ -1589,7 +1601,10 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     let legacy_exlr8 = view.as_ref().map(|view| view.is_legacy_exlr8()).transpose()?.unwrap_or(false);
     let mut family_config = match &view {
         Some(view) => view.config()?,
-        None => cuteafd_loader_io::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?,
+        None => {
+            let config_name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(&snapshot);
+            cuteafd_loader_io::read_json_file::<serde_json::Value>(&snapshot.join(config_name))?
+        }
     };
     let family = if args.resolve_settings_only && (family_config["model_type"] == "glm5_next"
         || family_config["architectures"].as_array().is_some_and(|a| a.iter().any(|v| v == "Glm5NextForConditionalGeneration"))) {
@@ -1630,7 +1645,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             anyhow::bail!("unsupported --decode-rows={rows} for qwen3_5 (supported up to 64)");
         }
     }
-    if family == "ling3" {
+    if matches!(family, "ling3" | "nemochonk") {
         if args.speculator == "off" {
             args.native_mtp_layers = 0;
         } else if args.speculator == "mtp" {
@@ -1638,7 +1653,8 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
                 .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
             let depth = explicit.or(configured).unwrap_or(3);
-            anyhow::ensure!((1..=3).contains(&depth), "Ling SPECULATOR_DEPTH must be 1 to 3, not {depth}");
+            let label = if family == "ling3" { "Ling" } else { "NemoChonk" };
+            anyhow::ensure!((1..=3).contains(&depth), "{label} SPECULATOR_DEPTH must be 1 to 3, not {depth}");
             args.native_mtp_layers = depth;
         }
     }
@@ -2329,6 +2345,43 @@ fn ling3_has_mtp(snapshot: &std::path::Path) -> Result<bool> {
     Ok(false)
 }
 
+fn nemochonk_has_mtp(snapshot: &std::path::Path) -> Result<bool> {
+    let config_name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(snapshot);
+    let config_path = snapshot.join(config_name);
+    if !config_path.is_file() {
+        return Ok(false);
+    }
+    let config = cuteafd_loader_io::read_json_file::<serde_json::Value>(&config_path)?;
+    if config.get("mtp").is_none_or(serde_json::Value::is_null) {
+        return Ok(false);
+    }
+    let index_name = cuteafd_loader_placement::plan::checkpoint::index_name(snapshot)?;
+    let index_path = snapshot.join(&index_name);
+    if index_path.is_file() {
+        let index = cuteafd_loader_io::read_json_file::<serde_json::Value>(&index_path)?;
+        return Ok(index
+            .get("weight_map")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|map| map.contains_key("mtp_linear.weight")));
+    }
+    if let Ok(entries) = std::fs::read_dir(snapshot) {
+        let mut shards: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+            .collect();
+        shards.sort();
+        for shard in shards {
+            if let Ok(meta) = cuteafd_loader_io::read_safetensors_metadata(&shard) {
+                if meta.iter().any(|t| t.name == "mtp_linear.weight") {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
     cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     if family == "kimi_k3" {
@@ -2371,6 +2424,8 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         "qwen4" | "step5" if args.native_mtp_layers > 0 => "mtp",
         // Ling-3.2-flash drafts with its bundled native NextN layer by default when layer-N eh_proj weights exist (#516).
         "ling3" if args.native_mtp_layers > 0 && ling3_has_mtp(snapshot)? => "mtp",
+        // NemoChonk drafts with its bundled native 1-layer DSA+LatentMoE MTP layer by default (#962).
+        "nemochonk" if args.native_mtp_layers > 0 && nemochonk_has_mtp(snapshot)? => "mtp",
         // Qwen4 MoE drafts with its native MTP by default only on qualified non-BMS layouts (#551),
         // and only for the single-MTP-layer checkpoints its planner and resident loader accept.
         "qwen4_moe" if !args.no_speculator && args.speculator == "auto"
@@ -2431,7 +2486,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     }
     let enabled = match (family, args.speculator.as_str()) {
         (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "inkling2_mini", "dflash2") | ("glm5", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
-        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5" | "ling3", "mtp") | ("qwen4_moe", "dflash2")
+        | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5" | "ling3" | "nemochonk", "mtp") | ("qwen4_moe", "dflash2")
         | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash" | "ergo", "dspark") => true,
         _ => false,
     };
@@ -2452,7 +2507,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             }
         }
     }
-    if family == "ling3" {
+    if matches!(family, "ling3" | "nemochonk") {
         if args.speculator == "off" {
             args.native_mtp_layers = 0;
         } else if args.speculator == "mtp" {
@@ -2460,7 +2515,8 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
             let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
                 .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
             let depth = explicit.or(configured).unwrap_or(3);
-            anyhow::ensure!((1..=3).contains(&depth), "Ling SPECULATOR_DEPTH must be 1 to 3, not {depth}");
+            let label = if family == "ling3" { "Ling" } else { "NemoChonk" };
+            anyhow::ensure!((1..=3).contains(&depth), "{label} SPECULATOR_DEPTH must be 1 to 3, not {depth}");
             args.native_mtp_layers = depth;
         }
     }
@@ -3029,6 +3085,47 @@ mod tests {
             let mut request = args(dir, 4, false);
             request.speculator = selected.into();
             let resolved = resolve_speculator(&mut request, dir, "ling3", &cfg)
+                .map(|()| (request.speculator.clone(), request.native_mtp_layers));
+            match (resolved, want_spec) {
+                (Ok((spec, depth)), Ok(want)) => {
+                    assert_eq!(spec, want, "{selected} {cfg:?}");
+                    assert_eq!(depth, want_depth, "{selected} {cfg:?}");
+                }
+                (Err(err), Err(want)) => assert!(err.to_string().contains(want), "{selected}: {err}"),
+                (got, want) => panic!("{selected} {cfg:?}: {got:?} vs {want:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn nemochonk_speculator_defaults_to_mtp_when_weights_present() {
+        let with_index = tempfile::tempdir().unwrap();
+        std::fs::write(
+            with_index.path().join("params.json"),
+            r#"{"dim":3072,"mtp":{"num_layers":1,"shortcut_moe":true}}"#,
+        ).unwrap();
+        std::fs::write(
+            with_index.path().join("consolidated.safetensors.index.json"),
+            r#"{"weight_map":{"mtp_linear.weight":"consolidated-0001-of-0001.safetensors"}}"#,
+        ).unwrap();
+        let without_mtp = tempfile::tempdir().unwrap();
+        std::fs::write(without_mtp.path().join("params.json"), r#"{"dim":3072}"#).unwrap();
+        std::fs::write(
+            without_mtp.path().join("consolidated.safetensors.index.json"),
+            r#"{"weight_map":{"layers.0.attention.wq_a.weight":"consolidated-0001-of-0001.safetensors"}}"#,
+        ).unwrap();
+        let empty = std::collections::BTreeMap::new();
+        for (dir, selected, cfg, want_spec, want_depth) in [
+            (with_index.path(), "auto", empty.clone(), Ok("mtp"), 3usize),
+            (with_index.path(), "auto", std::collections::BTreeMap::from([("SPECULATOR_DEPTH".into(), "2".into())]), Ok("mtp"), 2usize),
+            (with_index.path(), "off", empty.clone(), Ok("off"), 0usize),
+            (without_mtp.path(), "auto", empty.clone(), Ok("off"), 0usize),
+            (with_index.path(), "dspark", empty.clone(), Err("SPECULATOR=dspark does not apply to nemochonk"), 0usize),
+            (with_index.path(), "mtp", std::collections::BTreeMap::from([("SPECULATOR_DEPTH".into(), "4".into())]), Err("NemoChonk SPECULATOR_DEPTH must be 1 to 3"), 0usize),
+        ] {
+            let mut request = args(dir, 4, false);
+            request.speculator = selected.into();
+            let resolved = resolve_speculator(&mut request, dir, "nemochonk", &cfg)
                 .map(|()| (request.speculator.clone(), request.native_mtp_layers));
             match (resolved, want_spec) {
                 (Ok((spec, depth)), Ok(want)) => {
