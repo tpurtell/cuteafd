@@ -744,6 +744,20 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
         args.native_mtp_layers = depth.value;
         resolved.insert("native_mtp_layers".into(), setting(depth));
     }
+    if family == "nemochonk" {
+        let depth = if args.speculator == "mtp" {
+            let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
+            let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
+                .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
+            defaults::selected(explicit, configured, 3,
+                "three native NemoChonk MTP drafts when checkpoint provides MTP weights; zero when disabled")
+        } else {
+            defaults::selected(None, None, 0,
+                "zero when NemoChonk native MTP is disabled or absent")
+        };
+        args.native_mtp_layers = depth.value;
+        resolved.insert("native_mtp_layers".into(), setting(depth));
+    }
     Ok(resolved)
 }
 
@@ -1659,6 +1673,12 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         if args.speculator == "off" {
             args.native_mtp_layers = 0;
         } else if args.speculator == "mtp" {
+            if family == "nemochonk" {
+                anyhow::ensure!(
+                    nemochonk_has_mtp(&snapshot)?,
+                    "NemoChonk SPECULATOR=mtp requested, but checkpoint has no MTP layer"
+                );
+            }
             let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
             let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
                 .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
@@ -2521,6 +2541,12 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         if args.speculator == "off" {
             args.native_mtp_layers = 0;
         } else if args.speculator == "mtp" {
+            if family == "nemochonk" {
+                anyhow::ensure!(
+                    nemochonk_has_mtp(snapshot)?,
+                    "NemoChonk SPECULATOR=mtp requested, but checkpoint has no MTP layer"
+                );
+            }
             let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
             let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
                 .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
@@ -3130,6 +3156,7 @@ mod tests {
             (with_index.path(), "auto", std::collections::BTreeMap::from([("SPECULATOR_DEPTH".into(), "2".into())]), Ok("mtp"), 2usize),
             (with_index.path(), "off", empty.clone(), Ok("off"), 0usize),
             (without_mtp.path(), "auto", empty.clone(), Ok("off"), 0usize),
+            (without_mtp.path(), "mtp", empty.clone(), Err("NemoChonk SPECULATOR=mtp requested, but checkpoint has no MTP layer"), 0usize),
             (with_index.path(), "dspark", empty.clone(), Err("SPECULATOR=dspark does not apply to nemochonk"), 0usize),
             (with_index.path(), "mtp", std::collections::BTreeMap::from([("SPECULATOR_DEPTH".into(), "4".into())]), Err("NemoChonk SPECULATOR_DEPTH must be 1 to 3"), 0usize),
         ] {
@@ -3141,6 +3168,8 @@ mod tests {
                 (Ok((spec, depth)), Ok(want)) => {
                     assert_eq!(spec, want, "{selected} {cfg:?}");
                     assert_eq!(depth, want_depth, "{selected} {cfg:?}");
+                    let settings = resolve_settings(&mut request, "nemochonk", &cfg).unwrap();
+                    assert_eq!(settings["native_mtp_layers"].value, serde_json::json!(want_depth));
                 }
                 (Err(err), Err(want)) => assert!(err.to_string().contains(want), "{selected}: {err}"),
                 (got, want) => panic!("{selected} {cfg:?}: {got:?} vs {want:?}"),

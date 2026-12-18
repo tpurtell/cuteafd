@@ -1856,7 +1856,9 @@ if family == "ernie55_flash" and decode_rows > 128:
     sys.exit("ernie55_flash supports DECODE_ROWS up to 128 (missing ernie55f_*_m256)")
 if family == "ergo" and decode_rows > 128:
     sys.exit("ergo supports DECODE_ROWS up to 128 (missing ergo_*_m256)")
-if family not in ("deepseek_v41", "glm5_flash", "glm5", "mistral_large4", "deepseek_v4", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark", "hy4_flash", "hy4", "ernie55_flash", "ergo") and decode_rows > 64:
+if family == "nemochonk" and decode_rows > 128:
+    sys.exit("nemochonk supports DECODE_ROWS up to 128 (missing nemochonk_*_m256)")
+if family not in ("deepseek_v41", "glm5_flash", "glm5", "mistral_large4", "deepseek_v4", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark", "hy4_flash", "hy4", "ernie55_flash", "ergo", "nemochonk") and decode_rows > 64:
     sys.exit(f"{family} supports DECODE_ROWS up to 64 (missing {family}_*_m128)")
 if family == "kimi_k3" and decode_rows > 128:
     sys.exit("kimi_k3 supports DECODE_ROWS up to 128 (missing kimi_k3_*_m256)")
@@ -1887,6 +1889,15 @@ qwen_mtp_layout = (gpus == 1 and expert_world == 0 and "i4m" not in value("--gqa
     and ((gpus == 2 and expert_world == 0) or
          (gpus == 1 and 1 <= expert_world <= 6 and value("--rtx-expert-layers") == "0"
           and value("--spark-ranks") == str(expert_world))))
+def nemochonk_has_mtp_weights():
+    if not config.get("mtp"):
+        return False
+    snap_dir = os.path.dirname(config_path)
+    idx_path = os.path.join(snap_dir, "consolidated.safetensors.index.json")
+    if os.path.isfile(idx_path):
+        wm = json.loads(open(idx_path).read()).get("weight_map") or {}
+        return "mtp_linear.weight" in wm
+    return True
 deployment = dict(encoder=report.get("encoder"), audio_encoder=report.get("audio_encoder"),
     encoder_plan_hash=report.get("encoder_plan_hash", "ab" * 32), spark_expert_world=expert_world,
     replay_records=report.get("replay_records"), spark_roles=roles, version=1, family=family, executable=family != "qwen3_5" and placement_ready, wip_launchable=placement_ready, rtx_gpus=gpus, spark_ranks=ranks,
@@ -1898,7 +1909,9 @@ deployment = dict(encoder=report.get("encoder"), audio_encoder=report.get("audio
          ("mtp" if config.get("text_config", config).get("mtp_num_hidden_layers", 0) == 1
           and config.get("quantization_config", {}).get("quant_method") == "fp8"
           and qwen_mtp_layout else "off"))
-        if family == "qwen4_moe" and value("--speculator") == "auto"
+        if family == "qwen4_moe" and value("--speculator") == "auto" else
+        ("mtp" if int(value("--native-mtp-layers", "3")) > 0 and nemochonk_has_mtp_weights() else "off")
+        if family == "nemochonk" and value("--speculator") == "auto"
         else value("--speculator", "off"), prefill_unit_rows=unit, prefill_waves=waves, prefill_span_rows=span, prefill_reserve_rows=8192, decode_lanes=decode_lanes, decode_rows=decode_rows,
     admission=dict(kv_pool_size=value("--kv-pool-size"), memory_policy={}),
     spark_admission="coordinator_authoritative",
@@ -1907,8 +1920,8 @@ deployment = dict(encoder=report.get("encoder"), audio_encoder=report.get("audio
     memory_layout=dict(devices=[dict(kind="rtx", index=i, items=[dict(category="weights", bytes=int(os.environ["STUB_PLAN_RTX_BYTES"])),
                                                                  dict(category="kv", bytes=64 << 30)]) for i in range(gpus)] +
                                [dict(kind="spark", index=role["rank"], capacity_bytes=spark_capacity, worker_budget_bytes=spark_capacity, items=[]) for role in roles]))
-if family == "qwen4_moe" and value("--speculator") == "auto":
-    # Qwen4 MoE resolves auto from the checkpoint; the depth follows the resolved drafter.
+if family in ("qwen4_moe", "nemochonk") and value("--speculator") == "auto":
+    # Auto speculator resolves from the checkpoint; the depth follows the resolved drafter.
     args[args.index("--speculator") + 1] = deployment["speculator"]
 deployment["resolved_settings"] = fake_resolved_settings(args, family, expert_world)
 if family == "glm5_flash":
@@ -5996,3 +6009,96 @@ def test_restart_cleans_up_previous_engram_peers_when_new_plan_selects_zero_rank
     assert res3.stderr.count("cuteafd-spark-expert-h0-19441") == 1, res3.stderr
     assert res3.stderr.count("cuteafd-spark-expert-h1-19441") == 1, res3.stderr
     assert "cuteafd-spark-expert-h2-" not in res3.stderr, res3.stderr
+
+
+NEMOCHONK_MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+NEMOCHONK_KEYS = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n"
+
+
+def _nemochonk_config(*, with_mtp: bool = True) -> dict:
+    cfg = {
+        "dim": 3072,
+        "n_layers": 10,
+        "head_dim": 256,
+        "hidden_dim": 12288,
+        "n_heads": 16,
+        "n_kv_heads": 1,
+        "vocab_size": 262144,
+        "hybrid_layer_pattern": "M-M*EMEM-M",
+        "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+        "residual": {"wide_residual": {"num_residuals": 3}},
+        "moe": {"expert_latent_dim": 768, "expert_hidden_dim": 4096, "num_experts": 512, "num_experts_per_tok": 10},
+    }
+    if with_mtp:
+        cfg["mtp"] = {"n_layers": 1, "depth": 3, "is_moe": True, "shortcut_moe": True}
+    return cfg
+
+
+def _nemochonk_launch(tmp_path: Path, extra: str = "", *, with_mtp: bool = True, mtp_weights: str = "index"):
+    cfg = _nemochonk_config(with_mtp=with_mtp)
+    ckpt = tmp_path / "nemochonk_ckpt"
+    ckpt.mkdir(parents=True)
+    (ckpt / "config.json").write_text(json.dumps(cfg))
+    if mtp_weights == "index":
+        (ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+            {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+        ))
+    elif mtp_weights == "none":
+        (ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+            {"weight_map": {"layers.0.attention.wq.weight": "consolidated-0001-of-0001.safetensors"}}
+        ))
+    return _family_launch_result(
+        tmp_path, cfg, NEMOCHONK_MODEL, NEMOCHONK_KEYS + extra,
+        extra_args=("--wip", "nemochonk-test"), checkpoint_source=ckpt,
+    )
+
+
+def test_nemochonk_explicit_embedding_gpu_does_not_forward_embedding_placement(tmp_path):
+    """Review #3357 #3: EMBEDDING=gpu passes validation and never forwards --embedding-placement to serve-nemochonk."""
+    result = _nemochonk_launch(tmp_path, "EMBEDDING=gpu\n")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-nemochonk --snapshot" in line)
+    assert "--embedding-placement" not in shlex.split(serve), serve
+
+    bad = _nemochonk_launch(tmp_path / "host", "EMBEDDING=host\n")
+    assert bad.returncode == 2 and "nemochonk serves GPU token embeddings only" in bad.stderr, bad.stderr
+    assert "serve-nemochonk --snapshot" not in bad.stderr
+
+
+@pytest.mark.parametrize("with_mtp,mtp_weights,extra,want_plan_spec,want_plan_layers,want_serve_mtp", [
+    (True, "index", "", "auto", None, "3"),
+    (True, "index", "SPECULATOR=auto\n", "auto", None, "3"),
+    (True, "index", "SPECULATOR=auto\nSPECULATOR_DEPTH=2\n", "auto", "2", "2"),
+    (True, "none", "SPECULATOR=auto\n", "auto", None, "0"),
+    (False, "none", "", "auto", None, "0"),
+    (True, "index", "SPECULATOR=off\n", "off", "0", "0"),
+    (True, "index", "SPECULATOR=mtp\n", "mtp", "3", "3"),
+    (True, "index", "SPECULATOR=mtp\nSPECULATOR_DEPTH=2\n", "mtp", "2", "2"),
+])
+def test_nemochonk_speculator_auto_off_and_mtp_align_plan_and_serve(
+    tmp_path, with_mtp, mtp_weights, extra, want_plan_spec, want_plan_layers, want_serve_mtp
+):
+    """Review #3357 #8: SPECULATOR=auto lets the planner detect MTP (never forcing --native-mtp-layers 0)
+    and forwards the planner's resolved --mtp depth (including 0) to serve-nemochonk."""
+    result = _nemochonk_launch(tmp_path, extra, with_mtp=with_mtp, mtp_weights=mtp_weights)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in lines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(plan, "--speculator") == want_plan_spec, plan
+    assert _kv_flag(plan, "--native-mtp-layers") == want_plan_layers, plan
+    assert _kv_flag(serve, "--mtp") == want_serve_mtp, serve
+    assert shlex.split(serve).count("--mtp") == 1, serve
+
+
+@pytest.mark.parametrize("extra,message", [
+    ("SPECULATOR=none\n", "SPECULATOR=none does not apply to nemochonk"),
+    ("SPECULATOR=dspark\n", "SPECULATOR=dspark does not apply to nemochonk"),
+    ("SPECULATOR=mtp\nSPECULATOR_DEPTH=4\n", "NemoChonk SPECULATOR_DEPTH must be 1 to 3"),
+    ("SPECULATOR=auto\nSPECULATOR_DEPTH=4\n", "NemoChonk SPECULATOR_DEPTH must be 1 to 3"),
+])
+def test_nemochonk_refuses_invalid_speculator_and_depth(tmp_path, extra, message):
+    result = _nemochonk_launch(tmp_path, extra)
+    assert result.returncode == 2 and message in result.stderr, result.stderr
+    assert "serve-nemochonk --snapshot" not in result.stderr

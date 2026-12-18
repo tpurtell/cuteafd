@@ -13,6 +13,7 @@ use cuteafd_loader_nemochonk::families::nemochonk::{
     config::NemoChonkConfig,
     workspace::{self, Phase, Plane, RankStep, MTP_UPLOADS},
 };
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +77,8 @@ pub struct Workspace<'a> {
     pub rows: usize,
     _allocation: Allocation<'a>,
     planes: BTreeMap<&'static str, Buffer>,
+    /// Block index whose DSA FP8 indexer last populated `topk_indices` in this step.
+    last_indexer_block: Cell<Option<usize>>,
 }
 
 impl<'a> Workspace<'a> {
@@ -110,6 +113,7 @@ impl<'a> Workspace<'a> {
             rows,
             _allocation: allocation,
             planes,
+            last_indexer_block: Cell::new(None),
         })
     }
 
@@ -141,6 +145,7 @@ impl<'a> Workspace<'a> {
             rows: decode_rows,
             _allocation: allocation,
             planes,
+            last_indexer_block: Cell::new(None),
         })
     }
 
@@ -149,6 +154,19 @@ impl<'a> Workspace<'a> {
             .planes
             .get(plane)
             .ok_or(WorkspaceError::Plane { owner: self.owner, plane })?)
+    }
+
+    /// Clear per-step transient invariants (such as the active DSA indexer owner) at step start.
+    pub fn reset_step_state(&self) {
+        self.last_indexer_block.set(None);
+    }
+
+    pub fn last_indexer_block(&self) -> Option<usize> {
+        self.last_indexer_block.get()
+    }
+
+    pub fn set_last_indexer_block(&self, block_idx: usize) {
+        self.last_indexer_block.set(Some(block_idx));
     }
 
     /// # Safety

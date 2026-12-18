@@ -460,9 +460,38 @@ impl Model {
         // indexer `k_norm.bias` / `q_input_norm.bias`) implied by params.json must exist.
         if !checkpoint.weight_map.is_empty() || !checkpoint.tensors.is_empty() {
             for (stem, entry) in &contract {
-                let present = checkpoint.contains_tensor(&format!("{stem}.weight"))
-                    || checkpoint.contains_tensor(stem);
-                ensure!(present, "NemoChonk checkpoint lacks {stem}");
+                let weight_name = format!("{stem}.weight");
+                let primary_name = if checkpoint.contains_tensor(&weight_name) {
+                    weight_name.as_str()
+                } else {
+                    ensure!(
+                        checkpoint.contains_tensor(stem),
+                        "NemoChonk checkpoint lacks {stem}"
+                    );
+                    stem.as_str()
+                };
+                if let Some(header) = checkpoint.header(primary_name) {
+                    let expected_dtype = match entry.storage {
+                        Storage::PlainBf16 | Storage::VisionBf16 | Storage::CoreLinear => {
+                            cuteafd_core::DType::Bf16
+                        }
+                        Storage::PlainF32 => cuteafd_core::DType::F32,
+                        Storage::RoutedMxfp4 => cuteafd_core::DType::U8,
+                    };
+                    ensure!(
+                        header.dtype == expected_dtype,
+                        "{primary_name}: expected {expected_dtype:?}, found {:?}",
+                        header.dtype
+                    );
+                    if entry.storage != Storage::RoutedMxfp4 {
+                        ensure!(
+                            header.shape == entry.shape,
+                            "{primary_name}: expected shape {:?}, found {:?}",
+                            entry.shape,
+                            header.shape
+                        );
+                    }
+                }
                 for companion in entry.companions {
                     let name = format!("{stem}.{companion}");
                     ensure!(checkpoint.contains_tensor(&name), "NemoChonk checkpoint lacks {name}");

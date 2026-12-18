@@ -139,6 +139,10 @@ def fake_resolved_settings(args, family, sparks):
     if family in ("qwen4", "qwen4_moe"):
         default_depth = "3" if family == "qwen4" or value("--speculator", "off") == "mtp" else "0"
         result["native_mtp_layers"] = {"value": int(value("--native-mtp-layers", config.get("SPECULATOR_DEPTH") or default_depth)), "provenance": "auto"}
+    if family == "nemochonk":
+        resolved_spec = value("--speculator", "off")
+        depth = int(value("--native-mtp-layers", config.get("SPECULATOR_DEPTH") or "3")) if resolved_spec == "mtp" else 0
+        result["native_mtp_layers"] = {"value": depth, "provenance": "auto"}
     if family == "mimo_v2":
         precision = resolved("--draft-fp8", "SPECULATOR_FP8", True)
         raw = precision["value"]

@@ -2430,7 +2430,11 @@ if [[ -n "$decode_rows" ]]; then
     release_die "DECODE_ROWS must be auto or a positive integer"
 fi
 embedding_args=()
-[[ "$family" == ling3 || "$family" == nemochonk || "$family" == ergo && -z "${cfg_file[EMBEDDING]:-}" ]] || embedding_args=(--embedding-placement "$embedding")
+case "$family" in
+  ling3|nemochonk) ;;
+  ergo) [[ -z "${cfg_file[EMBEDDING]:-}" ]] || embedding_args=(--embedding-placement "$embedding") ;;
+  *) embedding_args=(--embedding-placement "$embedding") ;;
+esac
 family_args=("${attention_precision_args[@]}" "${embedding_args[@]}" "${exlr8_plan_args[@]}" "${serve_core_view_args[@]}")
 case "$(get EXPERT_USAGE on)" in
   on|off) ;;
@@ -2526,7 +2530,7 @@ mtp_depth=1
 [[ "$family" != step5 && "$family" != ling3 && "$family" != nemochonk ]] || mtp_depth=3
 case "$speculator" in
   off)
-    [[ "$family" != step5 && "$family" != nemochonk ]] || family_args+=(--mtp 0) ;;
+    [[ "$family" != step5 ]] || family_args+=(--mtp 0) ;;
   dflash2|dspark)
     drafter="$(get SPECULATOR_MODEL_ID)"
     [[ -n "$drafter" ]] || drafter="$default_drafter"
@@ -2573,7 +2577,7 @@ case "$speculator" in
       echo "SPECULATOR=$speculator needs SPECULATOR_MODEL_ID (a ${speculator/dflash2/DFlash2} checkpoint)" >&2; exit 2
     fi ;;
   mtp)
-    [[ "$family" == mimo_v2 || "$family" == qwen4 || "$family" == qwen4_moe ]] || family_args+=(--mtp "$(get SPECULATOR_DEPTH "$mtp_depth")") ;;
+    [[ "$family" == mimo_v2 || "$family" == qwen4 || "$family" == qwen4_moe || "$family" == nemochonk ]] || family_args+=(--mtp "$(get SPECULATOR_DEPTH "$mtp_depth")") ;;
 esac
 qwen4_warm_prefix=off
 if [[ "$family" == qwen4_moe ]]; then
@@ -3139,7 +3143,11 @@ if [[ "$family" == ling3 ]]; then
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "Ling supports one decode lane"
 fi
 if [[ "$family" == nemochonk ]]; then
-  [[ "$speculator" != mtp || "$(get SPECULATOR_DEPTH "$mtp_depth")" =~ ^[1-3]$ ]] || release_die "NemoChonk SPECULATOR_DEPTH must be 1 to 3"
+  if [[ "$speculator" == mtp ]]; then
+    [[ "$(get SPECULATOR_DEPTH "$mtp_depth")" =~ ^[1-3]$ ]] || release_die "NemoChonk SPECULATOR_DEPTH must be 1 to 3"
+  elif [[ "$speculator" == auto && -n "$(get SPECULATOR_DEPTH)" ]]; then
+    [[ "$(get SPECULATOR_DEPTH)" =~ ^[1-3]$ ]] || release_die "NemoChonk SPECULATOR_DEPTH must be 1 to 3"
+  fi
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "NemoChonk supports one decode lane"
 fi
 if [[ "$family" == ergo ]]; then
@@ -3561,9 +3569,13 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi
   if [[ "$family" == nemochonk ]]; then
-    plan_mtp_depth=0
-    [[ "$speculator" != mtp ]] || plan_mtp_depth="$(get SPECULATOR_DEPTH "$mtp_depth")"
-    plan_draft_args+=(--native-mtp-layers "$plan_mtp_depth")
+    if [[ "$speculator" == off ]]; then
+      plan_draft_args+=(--native-mtp-layers 0)
+    elif [[ "$speculator" == mtp ]]; then
+      plan_draft_args+=(--native-mtp-layers "$(get SPECULATOR_DEPTH "$mtp_depth")")
+    elif [[ -n "$(get SPECULATOR_DEPTH)" ]]; then
+      plan_draft_args+=(--native-mtp-layers "$(get SPECULATOR_DEPTH)")
+    fi
     plan_draft_args+=(--gqa-kv-cache "$nemochonk_kv" --draft-kv-cache "$nemochonk_draft_kv" --prefix-cache-entries "$effective_prefix_entries")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
@@ -3799,6 +3811,21 @@ audio_encoder_hash=""
   fi
   if [[ "$family:$speculator" == qwen4:mtp || "$family:$speculator" == qwen4_moe:mtp ]]; then
     family_args+=(--mtp "$(jq -er '.resolved_settings.native_mtp_layers.value' <<<"$deployment_json")")
+  fi
+  if [[ "$family" == nemochonk ]]; then
+    if [[ "$speculator" == auto ]]; then
+      speculator="$(jq -er '.speculator | select(. == "mtp" or . == "off")' <<<"$deployment_json")" ||
+        release_die "NemoChonk deployment does not name a resolved speculator"
+      echo "NemoChonk planner selected SPECULATOR=$speculator"
+    fi
+    nemochonk_mtp_depth="$(jq -er '.resolved_settings.native_mtp_layers.value | select(type == "number" and . >= 0 and . <= 3)' <<<"$deployment_json")" ||
+      release_die "NemoChonk deployment does not name resolved native_mtp_layers"
+    if [[ "$speculator" == off ]]; then
+      [[ "$nemochonk_mtp_depth" == 0 ]] || release_die "NemoChonk deployment resolved SPECULATOR=off with native_mtp_layers=$nemochonk_mtp_depth"
+    else
+      [[ "$nemochonk_mtp_depth" =~ ^[1-3]$ ]] || release_die "NemoChonk deployment resolved SPECULATOR=$speculator with native_mtp_layers=$nemochonk_mtp_depth"
+    fi
+    family_args+=(--mtp "$nemochonk_mtp_depth")
   fi
   weight_budget_args=(--coordinator-weight-budget-gib "$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")")
   if [[ "$family" == ernie55_flash ]]; then

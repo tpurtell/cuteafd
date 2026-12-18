@@ -19,7 +19,7 @@ use crate::shared::{
     token_io::{EmbedPlacement, EmbedSource, TokenEmbedding},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_core::{memory_layout::ArenaTag, DType};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader_nemochonk::families::nemochonk::{
     config::{BlockFfn, BlockMixer, CoreNumericsMode, NemoChonkConfig},
@@ -202,7 +202,7 @@ impl<'a> RankWeights<'a> {
             .iter()
             .find(|(name, _)| name == "tok_embeddings.weight")
             .map(|(name, _)| {
-                let tensor = *by_name.get(name.as_str()).context("NemoChonk tok_embeddings header")?;
+                let tensor = require_dtype(&by_name, name, DType::Bf16)?;
                 EmbedSource::new(&checkpoint.snapshot, &tensor.shard, &tensor.meta, cfg.dim)
             })
             .transpose()?;
@@ -228,9 +228,15 @@ impl<'a> RankWeights<'a> {
                     let sub = block.mixer_sublayer;
                     let wqkv_name = format!("layers.{sub}.attention.wqkv.weight");
                     if let Some(view) = views.get(&wqkv_name) {
-                        let rq = Rect::tensor(checkpoint, &format!("layers.{sub}.attention.wq.weight"), None, None)?;
-                        let rk = Rect::tensor(checkpoint, &format!("layers.{sub}.attention.wk.weight"), None, None)?;
-                        let rv = Rect::tensor(checkpoint, &format!("layers.{sub}.attention.wv.weight"), None, None)?;
+                        let q_name = format!("layers.{sub}.attention.wq.weight");
+                        let k_name = format!("layers.{sub}.attention.wk.weight");
+                        let v_name = format!("layers.{sub}.attention.wv.weight");
+                        require_dtype(&by_name, &q_name, DType::Bf16)?;
+                        require_dtype(&by_name, &k_name, DType::Bf16)?;
+                        require_dtype(&by_name, &v_name, DType::Bf16)?;
+                        let rq = Rect::tensor(checkpoint, &q_name, None, None)?;
+                        let rk = Rect::tensor(checkpoint, &k_name, None, None)?;
+                        let rv = Rect::tensor(checkpoint, &v_name, None, None)?;
                         let q_b = rq.bytes();
                         let k_b = rk.bytes();
                         let total = q_b + k_b + rv.bytes();
@@ -250,18 +256,16 @@ impl<'a> RankWeights<'a> {
                             format!("layers.{sub}.attention.k_conv1d.weight"),
                             format!("layers.{sub}.attention.v_conv1d.weight"),
                         ];
-                        let rects: Vec<Rect> = members
-                            .iter()
-                            .map(|m| Rect::tensor(checkpoint, m, None, None))
-                            .collect::<Result<_>>()?;
+                        let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
+                        let rects = bf16_widen_rects(checkpoint, &by_name, &member_refs)?;
                         widen_rects_to_f32(dense, device, &rects, view.buffer, &conv_name)?;
                         handled.insert(conv_name);
                     }
                     for tail in ["decay.A_log", "decay.dt_bias"] {
                         let dname = format!("layers.{sub}.attention.{tail}");
                         if let Some(view) = views.get(&dname) {
-                            let r = Rect::tensor(checkpoint, &dname, None, None)?;
-                            widen_rects_to_f32(dense, device, &[r], view.buffer, &dname)?;
+                            let rects = bf16_widen_rects(checkpoint, &by_name, &[dname.as_str()])?;
+                            widen_rects_to_f32(dense, device, &rects, view.buffer, &dname)?;
                             handled.insert(dname);
                         }
                     }
@@ -276,8 +280,8 @@ impl<'a> RankWeights<'a> {
                         let (Some(w_view), Some(s_view)) = (views.get(&w_name), views.get(&s_name)) else {
                             continue;
                         };
-                        let w_entry = *by_name.get(w_name.as_str()).with_context(|| format!("missing {w_name}"))?;
-                        let s_entry = *by_name.get(s_name.as_str()).with_context(|| format!("missing {s_name}"))?;
+                        let w_entry = require_dtype(&by_name, &w_name, DType::Bf16)?;
+                        let s_entry = require_dtype(&by_name, &s_name, DType::F32)?;
                         let raw_w = read_tensor_bytes(checkpoint, &w_name)?;
                         let raw_s = read_tensor_bytes(checkpoint, &s_name)?;
                         let (q_e4m3, e8m0) = quantize_bf16_weight_to_mxfp8(
@@ -303,6 +307,7 @@ impl<'a> RankWeights<'a> {
                     if handled.contains(name) {
                         continue;
                     }
+                    require_dtype(&by_name, name, expected_plain_dtype(name))?;
                     let rect = Rect::tensor(checkpoint, name, None, None)?;
                     ensure!(
                         rect.bytes() == view.buffer.bytes,
@@ -569,6 +574,45 @@ impl<'a> RankWeights<'a> {
     }
 }
 
+fn expected_plain_dtype(name: &str) -> DType {
+    if name.ends_with(".router_biases") {
+        DType::F32
+    } else {
+        DType::Bf16
+    }
+}
+
+fn require_dtype<'c>(
+    by_name: &BTreeMap<&'c str, &'c CheckpointTensor>,
+    name: &str,
+    expected: DType,
+) -> Result<&'c CheckpointTensor> {
+    let tensor = *by_name
+        .get(name)
+        .with_context(|| format!("NemoChonk checkpoint lacks {name}"))?;
+    ensure!(
+        tensor.meta.dtype == expected,
+        "{name}: expected {expected:?} safetensors header, found {:?}",
+        tensor.meta.dtype
+    );
+    Ok(tensor)
+}
+
+/// Validate that every source tensor for BF16->FP32 widening (`Job::Widen`) has a strict
+/// `DType::Bf16` safetensors header before constructing any `Rect` or issuing any widening job.
+fn bf16_widen_rects(
+    checkpoint: &Checkpoint,
+    by_name: &BTreeMap<&str, &CheckpointTensor>,
+    members: &[&str],
+) -> Result<Vec<Rect>> {
+    let mut rects = Vec::with_capacity(members.len());
+    for &name in members {
+        require_dtype(by_name, name, DType::Bf16)?;
+        rects.push(Rect::tensor(checkpoint, name, None, None)?);
+    }
+    Ok(rects)
+}
+
 fn widen_rects_to_f32(
     dense: &DenseLoad<'_>,
     device: Device<'_>,
@@ -797,6 +841,88 @@ mod tests {
         // Non-power-of-two scale is rejected fail-closed.
         let bad_s = 0.75f32.to_le_bytes();
         assert!(quantize_bf16_weight_to_mxfp8(&raw_w, &[1, 32], &bad_s, &[1, 1], "bad").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bf16_widen_rects_rejects_f32_headers_before_widening() -> Result<()> {
+        use cuteafd_loader_io::SafetensorsTensorMetadata;
+        let shard = "consolidated-0001-of-0001.safetensors".to_owned();
+        let meta = |name: &str, dtype: DType, shape: Vec<usize>, byte_length: u64| CheckpointTensor {
+            shard: shard.clone(),
+            meta: SafetensorsTensorMetadata {
+                name: name.to_owned(),
+                dtype,
+                shape,
+                byte_offset: 0,
+                byte_length,
+            },
+        };
+        let mut tensors = vec![
+            meta("layers.0.attention.q_conv1d.weight", DType::Bf16, vec![3072, 4], 3072 * 4 * 2),
+            meta("layers.0.attention.k_conv1d.weight", DType::Bf16, vec![9216, 4], 9216 * 4 * 2),
+            meta("layers.0.attention.v_conv1d.weight", DType::F32, vec![4608, 4], 4608 * 4 * 4),
+            meta("layers.0.attention.decay.A_log", DType::F32, vec![24], 24 * 4),
+            meta("layers.0.attention.decay.dt_bias", DType::Bf16, vec![24], 24 * 2),
+            meta("layers.0.router_biases", DType::F32, vec![512], 512 * 4),
+        ];
+        tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+        let weight_map: BTreeMap<String, String> = tensors
+            .iter()
+            .map(|t| (t.meta.name.clone(), shard.clone()))
+            .collect();
+        let checkpoint = Checkpoint {
+            view: None,
+            snapshot: std::path::PathBuf::from("/nonexistent"),
+            config: serde_json::json!({}),
+            quantize_config: None,
+            weight_map,
+            tensors,
+            missing_shards: Vec::new(),
+            shard_bytes: 0,
+        };
+        let by_name: BTreeMap<&str, &CheckpointTensor> = checkpoint
+            .tensors
+            .iter()
+            .map(|t| (t.meta.name.as_str(), t))
+            .collect();
+
+        // BF16 decay tensor succeeds.
+        let ok_rects = bf16_widen_rects(&checkpoint, &by_name, &["layers.0.attention.decay.dt_bias"])?;
+        assert_eq!(ok_rects.len(), 1);
+        assert_eq!(ok_rects[0].bytes(), 48);
+
+        // F32 decay.A_log fails closed with a clear dtype error.
+        let err_a = bf16_widen_rects(&checkpoint, &by_name, &["layers.0.attention.decay.A_log"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_a.contains("Bf16") && err_a.contains("F32") && err_a.contains("decay.A_log"),
+            "unexpected dtype error: {err_a}"
+        );
+
+        // Mixed conv1d group with one F32 member fails closed before issuing any widening job.
+        let err_conv = bf16_widen_rects(
+            &checkpoint,
+            &by_name,
+            &[
+                "layers.0.attention.q_conv1d.weight",
+                "layers.0.attention.k_conv1d.weight",
+                "layers.0.attention.v_conv1d.weight",
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_conv.contains("Bf16") && err_conv.contains("F32") && err_conv.contains("v_conv1d"),
+            "unexpected conv dtype error: {err_conv}"
+        );
+
+        // Plain dtype helper enforces F32 on router_biases and BF16 elsewhere.
+        assert_eq!(expected_plain_dtype("layers.0.router_biases"), DType::F32);
+        assert_eq!(expected_plain_dtype("layers.0.gate.weight"), DType::Bf16);
+        assert!(require_dtype(&by_name, "layers.0.router_biases", DType::F32).is_ok());
+        assert!(require_dtype(&by_name, "layers.0.router_biases", DType::Bf16).is_err());
         Ok(())
     }
 }

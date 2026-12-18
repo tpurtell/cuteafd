@@ -317,6 +317,33 @@ pub unsafe fn run_dsa_records_only(
     Ok(())
 }
 
+/// Enforce the shared DSA indexer `topk_indices` reuse contract fail-closed:
+/// - Full DSA block (`has_indexer == true`): must own its own indexer (`indexer_source_block == block_idx`),
+///   returning `Some(block_idx)` to record as the active `topk_indices` owner.
+/// - Shared DSA block (`has_indexer == false`): workspace `topk_indices` MUST have been produced in
+///   the current step by `indexer_source_block`, preventing stale or cross-owner index reuse.
+pub fn check_dsa_indexer_reuse(
+    last_indexer_block: Option<usize>,
+    block_idx: usize,
+    has_indexer: bool,
+    indexer_source_block: usize,
+) -> Result<Option<usize>> {
+    if has_indexer {
+        ensure!(
+            indexer_source_block == block_idx,
+            "NemoChonk DSA block {block_idx} declares has_indexer=true with mismatched indexer_source_block={indexer_source_block}"
+        );
+        Ok(Some(block_idx))
+    } else {
+        ensure!(
+            last_indexer_block == Some(indexer_source_block),
+            "NemoChonk shared DSA block {block_idx} requires topk_indices from indexer block {indexer_source_block}, \
+             but workspace last_indexer_block is {last_indexer_block:?}"
+        );
+        Ok(last_indexer_block)
+    }
+}
+
 /// Shared full DSA Sparse MQA + FP8 Indexer forward pass (used by BOTH trunk DSA blocks and MTP).
 /// Reads normed attention input from `ws.plane("x")` (`SLOT_X`) and writes `out` (`BF16 [rows, D]`).
 ///
@@ -331,6 +358,8 @@ pub unsafe fn run_dsa_attention(
     ws: &Workspace<'_>,
     dsa_w: &DsaWeights,
     dsa_batch: DsaBatch,
+    block_idx: usize,
+    indexer_source_block: usize,
     idx_heads: usize,
     index_norm_eps: f32,
     topk: usize,
@@ -374,6 +403,8 @@ pub unsafe fn run_dsa_attention(
             stream,
         )?;
         if let Some(idx_w) = &dsa_w.indexer {
+            let next_owner =
+                check_dsa_indexer_reuse(ws.last_indexer_block(), block_idx, true, indexer_source_block)?;
             let idx_cache = dsa_batch
                 .indexer_cache
                 .context("DSA block with indexer lacks indexer_cache")?;
@@ -432,6 +463,11 @@ pub unsafe fn run_dsa_attention(
                 },
                 stream,
             )?;
+            if let Some(owner) = next_owner {
+                ws.set_last_indexer_block(owner);
+            }
+        } else {
+            check_dsa_indexer_reuse(ws.last_indexer_block(), block_idx, false, indexer_source_block)?;
         }
         sparse_mqa.launch(
             SparseMqaBatch {
@@ -845,7 +881,10 @@ impl<'a> StepCtx<'_, 'a> {
                         .launch(self.rows, gdp_out, gw.wo, delta, self.stream)?;
                 }
             }
-            BlockMixer::Dsa { has_indexer, .. } => {
+            BlockMixer::Dsa {
+                has_indexer,
+                indexer_source_block,
+            } => {
                 let b = dsa.context("DSA block missing DsaBatch")?;
                 let dsa_w = self.weights.dsa(self.cfg, sub, has_indexer)?;
                 unsafe {
@@ -857,6 +896,8 @@ impl<'a> StepCtx<'_, 'a> {
                         self.ws,
                         &dsa_w,
                         b,
+                        block_idx,
+                        indexer_source_block,
                         self.cfg.dsa.n_heads,
                         self.cfg.dsa.norm_eps as f32,
                         self.cfg.dsa.topk,
@@ -1096,4 +1137,27 @@ pub fn validate_dsa_mode(mode: NemoChonkMqaMode, batch: DsaBatch, rows: usize) -
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_dsa_indexer_reuse_contract_fails_closed_on_mismatch() -> Result<()> {
+        // Full DSA block 5 produces topk_indices owned by block 5.
+        let owner = check_dsa_indexer_reuse(None, 5, true, 5)?;
+        assert_eq!(owner, Some(5));
+        // Shared DSA block 6 reusing block 5 succeeds and keeps owner = Some(5).
+        assert_eq!(check_dsa_indexer_reuse(owner, 6, false, 5)?, Some(5));
+        // Shared DSA block before any indexer ran in this step fails closed.
+        assert!(check_dsa_indexer_reuse(None, 6, false, 5).is_err());
+        // Shared DSA block expecting an earlier owner after a later full block overwrote topk_indices fails closed.
+        let later = check_dsa_indexer_reuse(owner, 12, true, 12)?;
+        assert_eq!(later, Some(12));
+        assert!(check_dsa_indexer_reuse(later, 13, false, 5).is_err());
+        // Full DSA block pointing to another block fails closed.
+        assert!(check_dsa_indexer_reuse(None, 5, true, 3).is_err());
+        Ok(())
+    }
 }

@@ -7,35 +7,50 @@
 //!   and Flash (`1xRTX+2Sparks`, `1xRTX+3Sparks`, `2xRTX+4Sparks`) at `CONCURRENCY=16 & 64` and `DECODE_ROWS=64 & 128`
 //! - Real-snapshot header binding audits on `Nano@734979ee` (`60,861` keys, `58.938 GiB`)
 //!   and `Flash@418b84aa` (`77,432` keys, `240.521 GiB`).
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
+#[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
 use cuteafd_core::memory_layout::Category;
+#[cfg(test)]
 use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
+#[cfg(test)]
 use cuteafd_loader_placement::family_options::NemoChonkKvFormats;
 use cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES;
+#[cfg(test)]
 use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
 use cuteafd_loader_plan::plan::layout::LayoutOptions;
-use cuteafd_loader_plan::plan::testing::{mxfp4, t, write_safetensors, BudgetedPlanInput, SimulatedHost, Tensor};
-use cuteafd_loader_plan::plan::{ExpertPlacement, Family, MediaMode, PlanOptions, PlanReport};
+#[cfg(test)]
+use cuteafd_loader_plan::plan::testing::BudgetedPlanInput;
+use cuteafd_loader_plan::plan::testing::{mxfp4, t, write_safetensors, SimulatedHost, Tensor};
+#[cfg(test)]
+use cuteafd_loader_plan::plan::{Family, PlanReport};
+use cuteafd_loader_plan::plan::{ExpertPlacement, MediaMode, PlanOptions};
 use serde_json::{json, Value};
 
+#[cfg(test)]
 use super::NEMOCHONK;
+#[cfg(test)]
 use crate::families::nemochonk::{
     cache::{self, DsaPages, GdpLayout, MtpPages, PAGE_ROWS},
-    config::{
-        is_nemochonk_config, is_nemochonk_mxfp8_core_config, BlockFfn, BlockMixer,
-        CoreNumericsMode, NemoChonkConfig, RouterBiasSpace,
-    },
+    config::{is_nemochonk_config, is_nemochonk_mxfp8_core_config, CoreNumericsMode, RouterBiasSpace},
     weights,
 };
+use crate::families::nemochonk::config::{BlockFfn, BlockMixer, NemoChonkConfig};
 
+#[cfg(test)]
 const CPU_30S: Duration = Duration::from_secs(30);
 const TARGET_2M: u64 = 2 << 20;
+#[cfg(test)]
 const GIB: f64 = (1u64 << 30) as f64;
 
+#[cfg(test)]
 const REAL_NANO_SNAPSHOT: &str =
     "/mnt/sparknest/hf-home/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/734979ee6f2e51b194a223139ce58b00f7a6dde2";
+#[cfg(test)]
 const REAL_FLASH_SNAPSHOT: &str =
     "/mnt/sparknest/hf-home/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/418b84aa0a1f4c912fe220f544f515a44b259389";
 
@@ -661,6 +676,7 @@ fn plan_options(gpus: usize, sparks: usize, concurrency: u64, decode_rows: u32) 
     }
 }
 
+#[cfg(test)]
 fn assert_named_owners_zero_other(report: &PlanReport, label: &str) {
     let mem = report
         .memory_layout
@@ -1341,6 +1357,20 @@ fn indexer_bias_contract_and_full_classify_accepts_census_on_real_nano_and_flash
         ("wrong dtype k_norm.bias", Box::new(|ts: &mut Vec<Tensor>| {
             for (n, dtype, ..) in ts.iter_mut() {
                 if n == "layers.3.attention.indexer.k_norm.bias" {
+                    *dtype = "F32";
+                }
+            }
+        })),
+        ("wrong dtype decay.A_log", Box::new(|ts: &mut Vec<Tensor>| {
+            for (n, dtype, ..) in ts.iter_mut() {
+                if n == "layers.0.attention.decay.A_log" {
+                    *dtype = "F32";
+                }
+            }
+        })),
+        ("wrong dtype q_conv1d.weight", Box::new(|ts: &mut Vec<Tensor>| {
+            for (n, dtype, ..) in ts.iter_mut() {
+                if n == "layers.0.attention.q_conv1d.weight" {
                     *dtype = "F32";
                 }
             }

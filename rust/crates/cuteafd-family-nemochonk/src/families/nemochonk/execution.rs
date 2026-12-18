@@ -416,6 +416,7 @@ impl<'a> NemoChonkExecution<'a> {
     }
 
     fn upload_tables(&self, ws: &Workspace<'a>, tables: &Tables, mxfp8: bool) -> Result<()> {
+        ws.reset_step_state();
         let lib = self.library;
         let stream = self.rank.stream.raw;
         self.rank.stream.device.run(|| {

@@ -558,6 +558,23 @@ mod tests {
             assert_eq!(layout.page_rows, 64);
             assert_eq!(layout.pages, 64);
             assert_ne!(id_orig, id_fp8, "original vs fp8-compact snapshots must never alias");
+
+            let with_bf16_draft = id_orig.with_draft(Some(super::super::mtp::draft_records_for(
+                &cfg,
+                GqaPlaneKvLayout::Bf16,
+            )?));
+            let with_fp8_draft = id_orig.with_draft(Some(super::super::mtp::draft_records_for(
+                &cfg,
+                GqaPlaneKvLayout::Fp8,
+            )?));
+            assert_ne!(id_orig, with_bf16_draft);
+            assert_ne!(with_bf16_draft, with_fp8_draft);
+            assert!(
+                with_bf16_draft.to_string().contains("draft=native_mtp:gqa_rows-bf16-v1[1x256]")
+                    && with_fp8_draft.to_string().contains("draft=native_mtp:gqa_rows-fp8-v1[1x256]")
+                    && !with_bf16_draft.to_string().contains("gqa_planes"),
+                "published prefix identity must describe row-packed draft KV: {with_bf16_draft}"
+            );
         }
         Ok(())
     }

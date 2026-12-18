@@ -44,6 +44,8 @@ pub enum LayoutError {
     SparksUnsupported,
     #[error("NemoChonk without Spark --peers requires onboarding all routed layers onto RTX")]
     PartialOnboard,
+    #[error("NemoChonk --rtx-expert-layers {requested} exceeds {available} available routed layers")]
+    ExcessOnboard { requested: usize, available: usize },
     #[error("NemoChonk checkpoint lacks ungated MXFP4 routed expert catalog")]
     MissingExperts,
 }
@@ -66,8 +68,16 @@ pub(super) fn check(resolved: &Resolved, layout: &Layout<'_>) -> Result<(), Layo
     if !layout.has_mxfp4_experts {
         return Err(LayoutError::MissingExperts);
     }
-    if matches!(layout.onboard, OnboardSetting::Layers(n) if n < layout.routed_layers) {
-        return Err(LayoutError::PartialOnboard);
+    if let OnboardSetting::Layers(n) = layout.onboard {
+        if n > layout.routed_layers {
+            return Err(LayoutError::ExcessOnboard {
+                requested: n,
+                available: layout.routed_layers,
+            });
+        }
+        if n < layout.routed_layers {
+            return Err(LayoutError::PartialOnboard);
+        }
     }
     Ok(())
 }
@@ -469,4 +479,68 @@ pub(super) fn serve(
             },
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::families::nemochonk::options::{self, tests::nano_config};
+    use clap::Parser;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: options::Args,
+    }
+
+    fn resolved_default() -> Resolved {
+        let cfg = nano_config();
+        let args = Cli::try_parse_from(["nemochonk"]).unwrap().args;
+        options::resolve(&args, &cfg, true, 0).unwrap()
+    }
+
+    #[test]
+    fn check_rejects_oversized_and_partial_rtx_expert_layers_fail_closed() {
+        let resolved = resolved_default();
+        let routed = nano_config().moe_blocks().len();
+        let base = Layout {
+            peers: &[],
+            onboard: OnboardSetting::Auto,
+            routed_layers: routed,
+            has_mxfp4_experts: true,
+        };
+        assert_eq!(check(&resolved, &base), Ok(()));
+        assert_eq!(
+            check(&resolved, &Layout { onboard: OnboardSetting::All, ..base }),
+            Ok(())
+        );
+        assert_eq!(
+            check(&resolved, &Layout { onboard: OnboardSetting::Layers(routed), ..base }),
+            Ok(())
+        );
+        assert_eq!(
+            check(&resolved, &Layout { onboard: OnboardSetting::Layers(routed - 1), ..base }),
+            Err(LayoutError::PartialOnboard)
+        );
+        let err = check(
+            &resolved,
+            &Layout {
+                onboard: OnboardSetting::Layers(routed + 5),
+                ..base
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            LayoutError::ExcessOnboard {
+                requested: routed + 5,
+                available: routed,
+            }
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&(routed + 5).to_string()) && msg.contains(&routed.to_string()),
+            "expected error to name both requested and available counts: {msg}"
+        );
+    }
 }

@@ -37,6 +37,11 @@ use std::{
 };
 
 const PAGE_ROWS: usize = cache::PAGE_ROWS as usize;
+const SPEC_MIN_PROMPT_TOKENS: usize = 4;
+const SPEC_MIXED_P0_MIN_TOKENS: usize = 12;
+const SPEC_MIXED_P1_MIN_TOKENS: usize = 9;
+const SPEC_QUALIFICATION_CASES: usize = 10;
+const SPEC_QUALIFICATION_MTP_DEPTH: usize = super::mtp::DRAFTS;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct GoldenArgs {
@@ -127,9 +132,11 @@ struct SpecPromptReport {
 
 #[derive(Debug, Serialize)]
 struct SpecLosslessReport {
+    qualified: bool,
     mtp_depth: usize,
     prompts_passed: usize,
     prompts_total: usize,
+    sparse_dsa_covered: bool,
     total_drafted: usize,
     total_accepted: usize,
     overall_accept_rate: f64,
@@ -356,6 +363,28 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
     }
 }
 
+/// Validate a prompt ID from `--prompts-json` as a single safe filename component
+/// (rejecting empty strings, `.`, `..`, path separators, NUL bytes, and rooted paths
+/// that could escape `--dump-dir`).
+fn validate_prompt_id(id: &str) -> Result<()> {
+    ensure!(!id.is_empty(), "prompt id must not be empty");
+    ensure!(
+        !id.contains('/') && !id.contains('\\') && !id.contains('\0'),
+        "prompt id {id:?} must be a single safe filename component (no path separators or NUL)"
+    );
+    let mut comps = Path::new(id).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(c)), None) if c == id => Ok(()),
+        _ => anyhow::bail!("prompt id {id:?} must be a single safe filename component"),
+    }
+}
+
+fn dump_file_path(dir: &Path, id: &str, suffix: &str) -> Result<(String, PathBuf)> {
+    validate_prompt_id(id)?;
+    let name = format!("{id}{suffix}");
+    Ok((name.clone(), dir.join(name)))
+}
+
 fn load_prompts(path: &Path, filter: Option<&str>) -> Result<Vec<PromptEntry>> {
     let raw = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let parsed: PromptsFile = serde_json::from_str(&raw)?;
@@ -365,16 +394,56 @@ fn load_prompts(path: &Path, filter: Option<&str>) -> Result<Vec<PromptEntry>> {
         .filter(|p| filter.is_none_or(|id| p.id == id))
         .collect();
     ensure!(!out.is_empty(), "no prompts matched in {}", path.display());
+    for p in &out {
+        validate_prompt_id(&p.id)?;
+        ensure!(
+            !p.input_ids.is_empty(),
+            "prompt {:?} in {} has empty input_ids",
+            p.id,
+            path.display()
+        );
+    }
     Ok(out)
 }
 
-fn build_spec_lossless_prompts(prompts: &[PromptEntry]) -> Vec<PromptEntry> {
-    let mut out = Vec::with_capacity(10);
-    for p in prompts {
+#[derive(Debug, Clone)]
+struct SpecLosslessSuite {
+    prompts: Vec<PromptEntry>,
+    split0: usize,
+    split1: usize,
+}
+
+fn prepare_spec_lossless_suite(
+    base_prompts: &[PromptEntry],
+    mtp_depth: usize,
+    steps: usize,
+    sparse_topk: usize,
+) -> Result<SpecLosslessSuite> {
+    ensure!(
+        mtp_depth == SPEC_QUALIFICATION_MTP_DEPTH,
+        "--spec-lossless qualification requires native MTP depth {SPEC_QUALIFICATION_MTP_DEPTH} (got {mtp_depth})"
+    );
+    ensure!(steps >= 2, "--spec-steps must be >= 2 (got {steps})");
+    ensure!(
+        !base_prompts.is_empty(),
+        "--spec-lossless requires at least one prompt"
+    );
+    for p in base_prompts {
+        validate_prompt_id(&p.id)?;
+        ensure!(
+            p.input_ids.len() >= SPEC_MIN_PROMPT_TOKENS,
+            "--spec-lossless prompt {:?} has {} tokens, below minimum {SPEC_MIN_PROMPT_TOKENS}",
+            p.id,
+            p.input_ids.len()
+        );
+    }
+
+    let mut out = Vec::with_capacity(base_prompts.len().max(SPEC_QUALIFICATION_CASES));
+    for p in base_prompts {
         out.push(p.clone());
     }
-    // Deterministically add 6 varied slices (including page-boundary, unaligned, and T>2048 sparse DSA)
-    // to reach a full 10-prompt lossless suite.
+    // Deterministically add 6 varied slices (including page-boundary, unaligned, and T > topk sparse DSA)
+    // to reach a full 10-prompt lossless qualification suite.
     let slice_specs: &[(usize, usize, &str)] = &[
         (0, 17, "slice_p0_17"),
         (1, 33, "slice_p1_33"),
@@ -383,18 +452,89 @@ fn build_spec_lossless_prompts(prompts: &[PromptEntry]) -> Vec<PromptEntry> {
         (3, 129, "slice_p3_129_unaligned"),
         (3, 2100, "slice_p3_2100_sparse"),
     ];
-    for &(src_idx, len, name) in slice_specs {
-        if out.len() >= 10 {
+    for &(src_idx, target_len, name) in slice_specs {
+        if out.len() >= SPEC_QUALIFICATION_CASES {
             break;
         }
-        let src = &prompts[src_idx.min(prompts.len() - 1)];
-        let take = len.min(src.input_ids.len()).max(4);
+        let is_sparse_slice = target_len > sparse_topk;
+        let src = if is_sparse_slice {
+            base_prompts
+                .get(src_idx)
+                .filter(|p| p.input_ids.len() > sparse_topk)
+                .or_else(|| {
+                    base_prompts
+                        .iter()
+                        .filter(|p| p.input_ids.len() > sparse_topk)
+                        .max_by_key(|p| p.input_ids.len())
+                })
+                .with_context(|| {
+                    let max_len = base_prompts
+                        .iter()
+                        .map(|p| p.input_ids.len())
+                        .max()
+                        .unwrap_or(0);
+                    format!(
+                        "--spec-lossless qualification requires a prompt with > {sparse_topk} tokens \
+                         for {name} without shortening (longest input has {max_len} tokens)"
+                    )
+                })?
+        } else {
+            &base_prompts[src_idx.min(base_prompts.len() - 1)]
+        };
+        let take = target_len.min(src.input_ids.len());
+        ensure!(
+            take >= SPEC_MIN_PROMPT_TOKENS && take <= src.input_ids.len(),
+            "--spec-lossless derived slice {name} length {take} invalid for source {:?} ({} tokens)",
+            src.id,
+            src.input_ids.len()
+        );
+        if is_sparse_slice {
+            ensure!(
+                take > sparse_topk,
+                "--spec-lossless sparse slice {name} must exceed sparse topk {sparse_topk} (got {take})"
+            );
+        }
         out.push(PromptEntry {
             id: name.to_owned(),
             input_ids: src.input_ids[..take].to_vec(),
         });
     }
-    out
+
+    ensure!(
+        out.len() >= SPEC_QUALIFICATION_CASES,
+        "--spec-lossless qualification requires at least {SPEC_QUALIFICATION_CASES} cases \
+         (got {} from {} base prompt(s); do not reduce prompts with --prompt-id for qualification)",
+        out.len(),
+        base_prompts.len()
+    );
+    ensure!(
+        out.iter().any(|p| p.input_ids.len() > sparse_topk),
+        "--spec-lossless qualification requires at least one case with > {sparse_topk} tokens \
+         to exercise sparse DSA (longest case has {} tokens)",
+        out.iter().map(|p| p.input_ids.len()).max().unwrap_or(0)
+    );
+    ensure!(
+        out[0].input_ids.len() >= SPEC_MIXED_P0_MIN_TOKENS,
+        "--spec-lossless C=2 mixed-width check requires prompts[0] ({:?}) to have >= {SPEC_MIXED_P0_MIN_TOKENS} tokens (got {})",
+        out[0].id,
+        out[0].input_ids.len()
+    );
+    ensure!(
+        out[1].input_ids.len() >= SPEC_MIXED_P1_MIN_TOKENS,
+        "--spec-lossless C=2 mixed-width check requires prompts[1] ({:?}) to have >= {SPEC_MIXED_P1_MIN_TOKENS} tokens (got {})",
+        out[1].id,
+        out[1].input_ids.len()
+    );
+    let split0 = out[0].input_ids.len() - 4;
+    let split1 = out[1].input_ids.len() - 1;
+    debug_assert!(split0 >= 8 && split0 + 4 <= out[0].input_ids.len());
+    debug_assert!(split1 >= 8 && split1 + 1 <= out[1].input_ids.len());
+
+    Ok(SpecLosslessSuite {
+        prompts: out,
+        split0,
+        split1,
+    })
 }
 
 fn run_prompts(
@@ -442,8 +582,8 @@ fn run_prompts(
         }
         let mtp_logits_file = if !mtp_logits_rows.is_empty() {
             if let Some(dir) = dump_dir {
-                let name = format!("{}_mtp_logits.bin", entry.id);
-                write_f32_rows(&dir.join(&name), &mtp_logits_rows)?;
+                let (name, path) = dump_file_path(dir, &entry.id, "_mtp_logits.bin")?;
+                write_f32_rows(&path, &mtp_logits_rows)?;
                 Some(name)
             } else {
                 None
@@ -468,8 +608,8 @@ fn run_prompts(
         harness.close(p)?;
 
         let gen_logits_file = if let Some(dir) = dump_dir {
-            let name = format!("{}_gen_logits.bin", entry.id);
-            write_f32_rows(&dir.join(&name), &gen_logits)?;
+            let (name, path) = dump_file_path(dir, &entry.id, "_gen_logits.bin")?;
+            write_f32_rows(&path, &gen_logits)?;
             Some(name)
         } else {
             None
@@ -488,8 +628,8 @@ fn run_prompts(
                 }
                 harness.close(p_tf)?;
                 if let Some(dir) = dump_dir {
-                    let name = format!("{}_tf_logits.bin", entry.id);
-                    write_f32_rows(&dir.join(&name), &tf_logits)?;
+                    let (name, path) = dump_file_path(dir, &entry.id, "_tf_logits.bin")?;
+                    write_f32_rows(&path, &tf_logits)?;
                     Some(name)
                 } else {
                     None
@@ -504,6 +644,7 @@ fn run_prompts(
         let mut bisect_blocks = 0usize;
         if bisect_layers {
             let dir = dump_dir.context("--bisect-layers requires --dump-dir")?;
+            validate_prompt_id(&entry.id)?;
             let p_bi = harness.open_cold(0, entry.input_ids.len() + PAGE_ROWS)?;
             let num_res = harness.adapter.config().wide_residual.num_residuals;
             let dim = harness.adapter.config().dim;
@@ -517,7 +658,8 @@ fn run_prompts(
                 let last_view = crate::shared::prefix::view(wr, last_offset, row_bytes)?;
                 let mut host = vec![0u8; row_bytes];
                 device.run(|| lib.copy_d2h_quiescent(&mut host, last_view))?;
-                fs::write(dir.join(format!("{id}_bisect_block_{block_idx:02}.bin")), &host)?;
+                let (_, path) = dump_file_path(dir, &id, &format!("_bisect_block_{block_idx:02}.bin"))?;
+                fs::write(&path, &host)?;
                 bisect_blocks += 1;
                 Ok(())
             };
@@ -526,7 +668,8 @@ fn run_prompts(
                 .execution()
                 .borrow_mut()
                 .run_prefill_with_block_dump(&p_bi, &entry.input_ids, Some(&mut block_dump))?;
-            write_f32_rows(&dir.join(format!("{id}_bisect_logits.bin")), &[logits])?;
+            let (_, logits_path) = dump_file_path(dir, &id, "_bisect_logits.bin")?;
+            write_f32_rows(&logits_path, &[logits])?;
             harness.close(p_bi)?;
         }
 
@@ -561,12 +704,12 @@ fn run_spec_lossless(
     steps: usize,
 ) -> Result<SpecLosslessReport> {
     let mtp_depth = harness.adapter.shape().mtp;
-    ensure!(
-        mtp_depth > 0,
-        "--spec-lossless requires native MTP admitted (do not pass --mtp 0)"
-    );
-    ensure!(steps >= 2, "--spec-steps must be >= 2");
-    let prompts = build_spec_lossless_prompts(base_prompts);
+    let sparse_topk = harness.adapter.config().dsa.topk;
+    let SpecLosslessSuite {
+        prompts,
+        split0,
+        split1,
+    } = prepare_spec_lossless_suite(base_prompts, mtp_depth, steps, sparse_topk)?;
     let lib = harness.adapter.library();
 
     let mut prompt_reports = Vec::with_capacity(prompts.len());
@@ -736,9 +879,7 @@ fn run_spec_lossless(
 
     // Also prove multi-sequence C=2 mixed-row batch (`4 + 1 = 5` rows) is bitwise identical to single-row decode!
     let p0 = &prompts[0].input_ids;
-    let p1 = &prompts[1.min(prompts.len() - 1)].input_ids;
-    let split0 = (p0.len() - 4).max(8);
-    let split1 = (p1.len() - 1).max(8);
+    let p1 = &prompts[1].input_ids;
 
     // Single-sequence references
     let mut s0_ref = harness.open_cold(0, p0.len() + PAGE_ROWS)?;
@@ -791,10 +932,22 @@ fn run_spec_lossless(
         .iter()
         .filter(|r| r.bitwise_tokens_equal && r.bitwise_logits_equal)
         .count();
+    let sparse_dsa_covered = prompt_reports.iter().any(|r| r.prompt_len > sparse_topk);
+    let qualified = mtp_depth == SPEC_QUALIFICATION_MTP_DEPTH
+        && passed == prompt_reports.len()
+        && prompt_reports.len() >= SPEC_QUALIFICATION_CASES
+        && sparse_dsa_covered;
+    ensure!(
+        qualified,
+        "--spec-lossless did not meet full qualification criteria (mtp={mtp_depth}, passed={passed}/{}, sparse_dsa_covered={sparse_dsa_covered})",
+        prompt_reports.len()
+    );
     Ok(SpecLosslessReport {
+        qualified,
         mtp_depth,
         prompts_passed: passed,
         prompts_total: prompt_reports.len(),
+        sparse_dsa_covered,
         total_drafted,
         total_accepted,
         overall_accept_rate: if total_drafted > 0 {
@@ -1160,6 +1313,11 @@ fn run(args: &GoldenArgs) -> Result<()> {
         return Ok(());
     }
 
+    if args.spec_lossless {
+        ensure!(!prompts.is_empty(), "--spec-lossless requires --prompts-json");
+        let _ = prepare_spec_lossless_suite(&prompts, resolved.mtp, args.spec_steps, cfg.dsa.topk)?;
+    }
+
     let request = startup::Request {
         args: &args.serve,
         input: &input,
@@ -1244,4 +1402,132 @@ fn run(args: &GoldenArgs) -> Result<()> {
         println!("nemochonk-golden wrote report {}", path.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, len: usize) -> PromptEntry {
+        PromptEntry {
+            id: id.to_owned(),
+            input_ids: (1..=len as u32).collect(),
+        }
+    }
+
+    fn valid_base_prompts() -> Vec<PromptEntry> {
+        vec![
+            entry("p0", 24),
+            entry("p1", 32),
+            entry("p2", 40),
+            entry("p3", 2200),
+        ]
+    }
+
+    #[test]
+    fn prompt_id_validation_rejects_path_traversal_and_unsafe_names() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "../../etc/passwd",
+            "/etc/passwd",
+            "a/b",
+            "a\\b",
+            "bad\0id",
+            "sub/../x",
+        ] {
+            assert!(
+                validate_prompt_id(bad).is_err(),
+                "expected unsafe prompt id {bad:?} to be rejected"
+            );
+        }
+        for good in ["p0", "prompt_01", "math-hard.v2", "case.123"] {
+            assert!(
+                validate_prompt_id(good).is_ok(),
+                "expected safe prompt id {good:?} to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn load_prompts_rejects_traversal_id_and_empty_tokens() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bad_id = dir.path().join("bad_id.json");
+        fs::write(
+            &bad_id,
+            r#"{"prompts":[{"id":"../escape","input_ids":[1,2,3,4]}]}"#,
+        )?;
+        assert!(load_prompts(&bad_id, None).is_err());
+
+        let empty_toks = dir.path().join("empty_toks.json");
+        fs::write(&empty_toks, r#"{"prompts":[{"id":"p0","input_ids":[]}]}"#)?;
+        assert!(load_prompts(&empty_toks, None).is_err());
+
+        let good = dir.path().join("good.json");
+        fs::write(
+            &good,
+            r#"{"prompts":[{"id":"p0","input_ids":[1,2,3,4]}]}"#,
+        )?;
+        let loaded = load_prompts(&good, None)?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "p0");
+        Ok(())
+    }
+
+    #[test]
+    fn spec_lossless_suite_rejects_short_prompts_and_short_mixed_width_without_panicking() {
+        // Prompt shorter than 4 tokens must return clean Err, never panic when slicing.
+        let short_p2 = vec![entry("p0", 24), entry("p1", 32), entry("p2", 3), entry("p3", 2200)];
+        assert!(prepare_spec_lossless_suite(&short_p2, 3, 16, 2048).is_err());
+
+        let one_tok = vec![entry("p0", 1), entry("p1", 32), entry("p2", 40), entry("p3", 2200)];
+        assert!(prepare_spec_lossless_suite(&one_tok, 3, 16, 2048).is_err());
+
+        // Mixed-width C=2 requires p0 >= 12 and p1 >= 9.
+        let short_p0 = vec![entry("p0", 11), entry("p1", 32), entry("p2", 40), entry("p3", 2200)];
+        assert!(prepare_spec_lossless_suite(&short_p0, 3, 16, 2048).is_err());
+
+        let short_p1 = vec![entry("p0", 12), entry("p1", 8), entry("p2", 40), entry("p3", 2200)];
+        assert!(prepare_spec_lossless_suite(&short_p1, 3, 16, 2048).is_err());
+
+        // Boundary minimum lengths (p0=12, p1=9, p2=4, p3=2049) succeed with bounded slices!
+        let min_valid = vec![entry("p0", 12), entry("p1", 9), entry("p2", 4), entry("p3", 2049)];
+        let suite = prepare_spec_lossless_suite(&min_valid, 3, 16, 2048).unwrap();
+        assert_eq!(suite.prompts.len(), 10);
+        assert_eq!(suite.split0, 8);
+        assert_eq!(suite.split1, 8);
+        assert_eq!(suite.prompts[4].input_ids.len(), 12); // slice_p0_17 bounded to p0's 12
+        assert_eq!(suite.prompts[5].input_ids.len(), 9);  // slice_p1_33 bounded to p1's 9
+        assert_eq!(suite.prompts[6].input_ids.len(), 4);  // slice_p2_29 bounded to p2's 4
+        assert_eq!(suite.prompts[9].input_ids.len(), 2049); // slice_p3_2100_sparse > 2048
+    }
+
+    #[test]
+    fn spec_lossless_qualification_rejects_reduced_prompts_short_sparse_and_non_depth3_mtp() {
+        // Filtering to 1 long prompt produces only 7 cases (< 10) -> rejected.
+        let filtered_one = vec![entry("p3", 2200)];
+        assert!(prepare_spec_lossless_suite(&filtered_one, 3, 16, 2048).is_err());
+
+        // 4 prompts with none > 2048 must NOT silently shorten sparse-DSA case -> rejected.
+        let no_sparse = vec![entry("p0", 24), entry("p1", 32), entry("p2", 40), entry("p3", 2048)];
+        assert!(prepare_spec_lossless_suite(&no_sparse, 3, 16, 2048).is_err());
+
+        // Non-depth-3 MTP (0, 1, 2) must be rejected for qualification.
+        let valid = valid_base_prompts();
+        for bad_depth in [0usize, 1, 2] {
+            assert!(
+                prepare_spec_lossless_suite(&valid, bad_depth, 16, 2048).is_err(),
+                "expected mtp_depth={bad_depth} to be rejected for qualification"
+            );
+        }
+
+        // Full 4-prompt set with >2048 prompt and depth=3 produces 10 valid qualification cases.
+        let suite = prepare_spec_lossless_suite(&valid, 3, 16, 2048).unwrap();
+        assert_eq!(suite.prompts.len(), 10);
+        assert!(suite.prompts.iter().any(|p| p.input_ids.len() > 2048));
+        assert_eq!(suite.prompts[9].id, "slice_p3_2100_sparse");
+        assert_eq!(suite.prompts[9].input_ids.len(), 2100);
+    }
 }
