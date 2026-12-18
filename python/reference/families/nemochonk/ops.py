@@ -952,10 +952,10 @@ def sparse_mqa_attention(
         raise ValueError(f"sparse_mqa_attention requires positive q_block, got {q_block}")
 
     t_k = k_all.shape[0]
-    k_clamp_max = max(t_k - 1, 0)
+    if t_k == 0:
+        return torch.zeros((t_q, h_q, head_dim), dtype=q.dtype, device=q.device)
+    k_clamp_max = t_k - 1
     out = q.new_empty((t_q, h_q, head_dim))
-    k_f32 = k_all.float()
-    v_f32 = v_all.float()
 
     for start in range(0, t_q, q_block):
         end = min(t_q, start + q_block)
@@ -963,8 +963,8 @@ def sparse_mqa_attention(
         valid = (idx_blk >= 0) & (idx_blk < t_k)  # [B_q, K]
         safe_idx = idx_blk.clamp(min=0, max=k_clamp_max).long()
 
-        k_sel = k_f32[safe_idx]  # [B_q, K, D]
-        v_sel = v_f32[safe_idx]  # [B_q, K, D]
+        k_sel = k_all[safe_idx].float()  # [B_q, K, D]
+        v_sel = v_all[safe_idx].float()  # [B_q, K, D]
         qk = torch.einsum("qhd,qkd->qhk", q[start:end].float(), k_sel) * scale
         qk = qk.masked_fill(~valid[:, None, :], float("-inf"))
 
