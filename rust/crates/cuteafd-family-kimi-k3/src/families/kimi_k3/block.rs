@@ -27,11 +27,7 @@ pub fn draft_mix_site(cfg: &KimiK3Config, layer: usize) -> Result<MixSite> {
 }
 
 /// One routed selection per row: expert ids and their renormalized weights.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Routes {
-    pub experts: Vec<u32>,
-    pub weights: Vec<f32>,
-}
+pub use crate::shared::latent_moe::LatentRoutes as Routes;
 
 /// The arithmetic a backend supplies. Buffers are `Self::Rows`: a batch of
 /// `rows` BF16 rows of the width each call names (device planes on a GPU,
@@ -101,15 +97,39 @@ where O::Rows: Clone {
     ops.norm(None, false, &output)
 }
 
-/// `KimiSparseMoeBlock.forward`: route on the original row, experts in latent
-/// space, norm after the complete combine, up-project, add the shared FFN.
+/// `KimiSparseMoeBlock.forward`: delegates to the shared latent-MoE execution
+/// path (`route -> latent_down -> experts -> [fused routed_expert_norm + latent_up]
+/// -> shared_ffn -> add`).
 fn moe<O: Ops>(ops: &mut O, layer: usize, x: &O::Rows) -> Result<O::Rows> {
-    let routes = ops.route(layer, x)?;
-    let latent = ops.latent_down(layer, x)?;
-    let combined = ops.experts(layer, &latent, &routes)?;
-    let routed = ops.latent_up(layer, &combined)?;
-    let shared = ops.shared_ffn(layer, x)?;
-    ops.add(&routed, &shared)
+    struct Adapter<'a, O: Ops>(&'a mut O);
+    impl<O: Ops> crate::shared::latent_moe::LatentMoeOps for Adapter<'_, O> {
+        type Rows = O::Rows;
+        type Routes = Vec<Routes>;
+        fn route(&mut self, layer: usize, x: &Self::Rows) -> Result<Self::Routes> {
+            self.0.route(layer, x)
+        }
+        fn latent_down(&mut self, layer: usize, x: &Self::Rows) -> Result<Self::Rows> {
+            self.0.latent_down(layer, x)
+        }
+        fn experts(&mut self, layer: usize, latent: &Self::Rows, routes: &Self::Routes) -> Result<Self::Rows> {
+            self.0.experts(layer, latent, routes)
+        }
+        fn latent_up(&mut self, layer: usize, latent: &Self::Rows) -> Result<Self::Rows> {
+            self.0.latent_up(layer, latent)
+        }
+        fn shared_ffn(&mut self, layer: usize, x: &Self::Rows) -> Result<Self::Rows> {
+            self.0.shared_ffn(layer, x)
+        }
+        fn add(&mut self, routed: &Self::Rows, shared: &Self::Rows) -> Result<Self::Rows> {
+            self.0.add(routed, shared)
+        }
+    }
+    crate::shared::latent_moe::forward_latent_moe(
+        &mut Adapter(ops),
+        layer,
+        x,
+        crate::shared::latent_moe::LatentNormMode::FusedInUp,
+    )
 }
 
 fn refs<T>(items: &[T]) -> Vec<&T> { items.iter().collect() }

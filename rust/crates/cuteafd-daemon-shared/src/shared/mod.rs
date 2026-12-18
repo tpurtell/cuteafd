@@ -32,6 +32,7 @@ pub mod host_heap;
 pub mod inventory;
 pub mod kv_reserve;
 pub mod l2_prefetch;
+pub mod latent_moe;
 pub mod launch_grid;
 pub mod mapped_table;
 pub mod token_table;

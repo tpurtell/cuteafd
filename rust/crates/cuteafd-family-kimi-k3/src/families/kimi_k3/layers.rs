@@ -840,11 +840,236 @@ pub struct Bindings<'e, 'a, 's> {
     packed: Option<Vec<super::device::AttentionRows>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct FfnTicket { layer: usize, spark: Option<Spark>, rtx: Option<usize> }
+pub type FfnTicket = crate::shared::latent_moe::LatentWaveTicket<Spark>;
 
 /// The Spark wave of one FFN, on the routed link's exchange.
 type Spark = super::spark::Ticket;
+
+/// Single-GPU Kimi K3 adapter driving the shared latent-MoE coordinator sequence.
+struct LocalLatent<'b, 'e, 'a, 's> {
+    binding: &'b mut Bindings<'e, 'a, 's>,
+    shared: Option<CuteafdDeviceBuffer>,
+}
+
+impl crate::shared::latent_moe::LatentCoordinator for LocalLatent<'_, '_, '_, '_> {
+    type Routes = cuteafd_ffi::KimiRoutes;
+    type LatentInput = CuteafdDeviceBuffer;
+    type SparkTicket = Spark;
+
+    fn norm_mode(&self) -> crate::shared::latent_moe::LatentNormMode {
+        crate::shared::latent_moe::LatentNormMode::FusedInUp
+    }
+
+    fn expert_route(&self, layer: usize) -> Result<crate::shared::latent_moe::LatentExpertRoute> {
+        use crate::shared::latent_moe::LatentExpertRoute;
+        if self.binding.local[0].config().dense[layer] {
+            return Ok(LatentExpertRoute::Dense);
+        }
+        if self.binding.execution.skip_routed_experts {
+            return Ok(LatentExpertRoute::SkipRouted);
+        }
+        let rtx = self.binding.experts[0]
+            .as_ref()
+            .is_some_and(|expert| expert.layers().contains(&layer));
+        Ok(if rtx { LatentExpertRoute::Onboarded } else { LatentExpertRoute::Spark })
+    }
+
+    fn on_skip_routed(&mut self, layer: usize) -> Result<()> {
+        let tally = self.binding.execution.expert_usage.as_ref().map(|usage|
+            usage.routes(self.binding.local[0].stream().device.id, layer, self.binding.execution.usage_phase.get())).transpose()?;
+        let _ = self.binding.local[0].route(layer, self.binding.rows, tally)?;
+        Ok(())
+    }
+
+    fn route(&mut self, layer: usize, _route: crate::shared::latent_moe::LatentExpertRoute) -> Result<Self::Routes> {
+        let tally = self.binding.execution.expert_usage.as_ref().map(|usage|
+            usage.routes(self.binding.local[0].stream().device.id, layer, self.binding.execution.usage_phase.get())).transpose()?;
+        self.binding.local[0].route_only(layer, self.binding.rows, tally)
+    }
+
+    fn latent_down(&mut self, layer: usize, _route: crate::shared::latent_moe::LatentExpertRoute) -> Result<Self::LatentInput> {
+        self.binding.local[0].latent_down(layer, self.binding.rows)
+    }
+
+    fn dispatch_onboarded(&mut self, layer: usize, routes: Self::Routes, wire: Self::LatentInput) -> Result<()> {
+        let stream = self.binding.local[0].stream();
+        let expert = self.binding.experts[0].as_mut().context("Kimi whole expert absent")?;
+        ensure!(expert.shard() == RtxShard::Whole && expert.device() == stream.device.id,
+            "Kimi single-device expert is not a whole physical owner");
+        require_token_sum(expert.as_ref(), self.binding.rows)?;
+        // SAFETY: all operands and whole-expert workspace are retained through lane drainage.
+        unsafe { expert.enqueue_phase(self.binding.execution.usage_phase.get(), layer, self.binding.rows, ExpertInput::Fp8K32(wire.ptr),
+            Routes { ids: routes.ids.ptr, weights: routes.weights.ptr }, stream.raw, &mut || {})?; }
+        let partial = CuteafdDeviceBuffer { ptr: expert.output(), bytes: self.binding.rows * 3584 * 4,
+            device_id: expert.device(), flags: 0 };
+        let output = self.binding.local[0].buffer("expert combined")?;
+        stream.device.run(|| crate::shared::dense_trellis::retain_partial(
+            &self.binding.protocol.execution.lanes[self.binding.lane].narrow, partial, output, self.binding.rows * 3584, stream.raw))
+    }
+
+    fn dispatch_spark(&mut self, layer: usize, routes: Self::Routes, wire: Self::LatentInput) -> Result<Self::SparkTicket> {
+        let kind = self.binding.source_kind();
+        self.binding.routed.begin(&self.binding.local[0], layer, self.binding.rows, kind, routes, wire)
+    }
+
+    fn prepare_shared(&mut self, layer: usize, has_routed: bool) -> Result<()> {
+        let shared = self.binding.local[0].ffn_result(layer, self.binding.rows)?;
+        if has_routed {
+            self.binding.local[0].adopt("shared output", shared, self.binding.rows, 7168)?;
+        } else {
+            self.shared = Some(shared);
+        }
+        Ok(())
+    }
+
+    fn land_spark(&mut self, _layer: usize, spark: Self::SparkTicket) -> Result<()> {
+        self.binding.routed.finish(&self.binding.local[0], spark)
+    }
+
+    fn latent_up(&mut self, layer: usize) -> Result<()> {
+        self.binding.local[0].latent_up(layer, self.binding.rows)?;
+        Ok(())
+    }
+
+    fn combine_routed_and_shared(&mut self, _layer: usize) -> Result<()> {
+        let combined = self.binding.local[0].combine_moe(self.binding.rows)?;
+        self.binding.local[0].adopt("delta", combined, self.binding.rows, 7168)
+    }
+
+    fn finalize_shared_only(&mut self, _layer: usize) -> Result<()> {
+        let shared = self.shared.take().context("Kimi shared output absent")?;
+        self.binding.local[0].adopt("delta", shared, self.binding.rows, 7168)
+    }
+}
+
+/// TP2 Kimi K3 adapter driving the shared latent-MoE coordinator sequence.
+struct Tp2Latent<'b, 'e, 'a, 's> {
+    binding: &'b mut Bindings<'e, 'a, 's>,
+    owner: usize,
+}
+
+impl crate::shared::latent_moe::LatentCoordinator for Tp2Latent<'_, '_, '_, '_> {
+    type Routes = cuteafd_ffi::KimiRoutes;
+    type LatentInput = CuteafdDeviceBuffer;
+    type SparkTicket = Spark;
+
+    fn norm_mode(&self) -> crate::shared::latent_moe::LatentNormMode {
+        crate::shared::latent_moe::LatentNormMode::FusedInUp
+    }
+
+    fn expert_route(&self, layer: usize) -> Result<crate::shared::latent_moe::LatentExpertRoute> {
+        use crate::shared::latent_moe::LatentExpertRoute;
+        if self.binding.local[0].config().dense[layer] {
+            return Ok(LatentExpertRoute::Dense);
+        }
+        if self.binding.execution.skip_routed_experts {
+            return Ok(LatentExpertRoute::SkipRouted);
+        }
+        let rtx = self.binding.experts.iter().any(|expert|
+            expert.as_ref().is_some_and(|e| e.layers().contains(&layer)));
+        Ok(if rtx { LatentExpertRoute::Onboarded } else { LatentExpertRoute::Spark })
+    }
+
+    fn on_skip_routed(&mut self, layer: usize) -> Result<()> {
+        let _ = self.binding.local[self.owner].route(layer, self.binding.rows, None)?;
+        Ok(())
+    }
+
+    fn route(&mut self, layer: usize, _route: crate::shared::latent_moe::LatentExpertRoute) -> Result<Self::Routes> {
+        let tally = self.binding.execution.expert_usage.as_ref().map(|usage|
+            usage.routes(self.binding.local[self.owner].stream().device.id, layer, self.binding.execution.usage_phase.get())).transpose()?;
+        self.binding.local[self.owner].route_only(layer, self.binding.rows, tally)
+    }
+
+    fn latent_down(&mut self, layer: usize, _route: crate::shared::latent_moe::LatentExpertRoute) -> Result<Self::LatentInput> {
+        self.binding.local[self.owner].latent_down(layer, self.binding.rows)
+    }
+
+    fn dispatch_onboarded(&mut self, layer: usize, canonical: Self::Routes, wire: Self::LatentInput) -> Result<()> {
+        self.binding.transfer_planes(self.owner, &[("route ids", canonical.ids.bytes),
+            ("route weights", canonical.weights.bytes), ("expert wire", wire.bytes)])?;
+        for rank in 0..2 {
+            let stream = self.binding.local[rank].stream();
+            let expert = self.binding.experts[rank].as_mut().context("Kimi missing TP2 expert rank")?;
+            ensure!(expert.shard() == (RtxShard::Tp2 { rank: rank as u8 })
+                && expert.device() == stream.device.id && expert.layers().contains(&layer),
+                "Kimi TP2 expert shard/device/layers differ from admission");
+            require_token_sum(expert.as_ref(), self.binding.rows)?;
+            let peer = self.binding.protocol.peer()?;
+            // SAFETY: canonical input publication joins this exact lane;
+            // weights and scratch survive replay and terminal teardown.
+            unsafe { expert.enqueue_phase(self.binding.execution.usage_phase.get(), layer, self.binding.rows,
+                ExpertInput::Fp8K32(self.binding.local[rank].buffer("expert wire")?.ptr),
+                Routes { ids: self.binding.local[rank].buffer("route ids")?.ptr,
+                    weights: self.binding.local[rank].buffer("route weights")?.ptr }, stream.raw,
+                &mut || crate::shared::decode_graph::fatal_drain(peer.publish_abort(),
+                    "Kimi TP2 expert abort"))?; }
+        }
+        let experts = [self.binding.experts[0].as_ref().unwrap(), self.binding.experts[1].as_ref().unwrap()];
+        let partials = std::array::from_fn(|rank| CuteafdDeviceBuffer {
+            ptr: experts[rank].output(), bytes: self.binding.rows * 3584 * 4,
+            device_id: experts[rank].device(), flags: 0 });
+        // SAFETY: both final FP32 token partials are on the retained
+        // producer streams; reduction completes before hidden-slot reuse.
+        unsafe { self.binding.protocol.execution.lanes[self.binding.lane].reducer.as_ref().context("Kimi TP2 reducer absent")?.borrow_mut().reduce(
+            self.binding.scope, self.binding.protocol.peer()?, self.owner, self.binding.rows, partials,
+            self.binding.local[self.owner].buffer("expert combined")?, experts[0].partial(),
+            experts[0].partial_layout(self.binding.rows)?) }
+    }
+
+    fn dispatch_spark(&mut self, layer: usize, canonical: Self::Routes, wire: Self::LatentInput) -> Result<Self::SparkTicket> {
+        if self.owner == 0 {
+            self.binding.transfer_planes(0, &[("route ids", canonical.ids.bytes),
+                ("route weights", canonical.weights.bytes), ("expert wire", wire.bytes)])?;
+        }
+        let kind = self.binding.source_kind();
+        let routes = cuteafd_ffi::KimiRoutes {
+            ids: self.binding.local[1].buffer("route ids")?, weights: self.binding.local[1].buffer("route weights")? };
+        let wire = self.binding.local[1].buffer("expert wire")?;
+        self.binding.routed.begin(&self.binding.local[1], layer, self.binding.rows, kind, routes, wire)
+    }
+
+    fn prepare_shared(&mut self, layer: usize, has_routed: bool) -> Result<()> {
+        let dest = if has_routed { "shared output" } else { "delta" };
+        if self.binding.local[0].native_ffn(layer)? {
+            self.binding.meet_core(layer, true, dest)
+        } else {
+            self.binding.meet("ffn output", dest)
+        }
+    }
+
+    fn land_spark(&mut self, _layer: usize, spark: Self::SparkTicket) -> Result<()> {
+        self.binding.routed.finish(&self.binding.local[1], spark)?;
+        if self.owner == 0 {
+            self.binding.transfer(1, "expert combined", self.binding.rows * 3584 * 2)?;
+        }
+        Ok(())
+    }
+
+    fn latent_up(&mut self, layer: usize) -> Result<()> {
+        let rank = self.owner;
+        let output = self.binding.local[rank].latent_up(layer, self.binding.rows)?;
+        let other = 1 - rank;
+        self.binding.protocol.producers(self.binding.lane, rank)?;
+        self.binding.protocol.peer()?.push_to(rank, crate::shared::peer_split::DIRECT, output.ptr,
+            self.binding.local[other].buffer("routed output")?.ptr, self.binding.rows * 7168 * 2)?;
+        self.binding.protocol.consumer(self.binding.lane, rank)?;
+        self.binding.protocol.peer()?.wait(other, crate::shared::peer_split::DIRECT)?;
+        self.binding.protocol.consumer(self.binding.lane, other)
+    }
+
+    fn combine_routed_and_shared(&mut self, _layer: usize) -> Result<()> {
+        for local in self.binding.local.iter_mut() {
+            let combined = local.combine_moe(self.binding.rows)?;
+            local.adopt("delta", combined, self.binding.rows, 7168)?;
+        }
+        Ok(())
+    }
+
+    fn finalize_shared_only(&mut self, _layer: usize) -> Result<()> {
+        Ok(())
+    }
+}
 
 fn transfer_plane(source: CuteafdDeviceBuffer, destination: CuteafdDeviceBuffer, bytes: usize)
     -> Result<cuteafd_ffi::peer_exchange::PeerPlane> {
@@ -891,48 +1116,21 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
         ensure!(owner == Some(0) && self.pending.is_none(), "Kimi single-owner FFN binding");
         let dense = self.local[0].config().dense[layer];
         if !dense { self.local[0].residual(MixSite::Ffn(layer), self.rows)?; }
-        let rtx = !dense && self.experts[0].as_ref().is_some_and(|expert| expert.layers().contains(&layer));
-        let spark = if dense { None } else {
-            let tally = self.execution.expert_usage.as_ref().map(|usage|
-                usage.routes(self.local[0].stream().device.id, layer, self.execution.usage_phase.get())).transpose()?;
-            let (routes, wire) = self.local[0].route(layer, self.rows, tally)?;
-            if self.execution.skip_routed_experts { None } else if rtx {
-                let stream = self.local[0].stream();
-                let expert = self.experts[0].as_mut().context("Kimi whole expert absent")?;
-                ensure!(expert.shard() == RtxShard::Whole && expert.device() == stream.device.id,
-                    "Kimi single-device expert is not a whole physical owner");
-                require_token_sum(expert.as_ref(), self.rows)?;
-                // SAFETY: all operands and whole-expert workspace are retained through lane drainage.
-                unsafe { expert.enqueue_phase(self.execution.usage_phase.get(), layer, self.rows, ExpertInput::Fp8K32(wire.ptr),
-                    Routes { ids: routes.ids.ptr, weights: routes.weights.ptr }, stream.raw, &mut || {})?; }
-                let partial = CuteafdDeviceBuffer { ptr: expert.output(), bytes: self.rows * 3584 * 4,
-                    device_id: expert.device(), flags: 0 };
-                let output = self.local[0].buffer("expert combined")?;
-                stream.device.run(|| crate::shared::dense_trellis::retain_partial(
-                    &self.protocol.execution.lanes[self.lane].narrow, partial, output, self.rows * 3584, stream.raw))?;
-                None
-            } else {
-                let kind = self.source_kind();
-                Some(self.routed.begin(&self.local[0], layer, self.rows, kind, routes, wire)?)
-            }
-        };
+        let ticket = crate::shared::latent_moe::begin_latent_routed(
+            &mut LocalLatent { binding: self, shared: None },
+            layer,
+        )?;
         self.local[0].ffn(layer, self.rows, self.speculative)?;
-        let ticket = FfnTicket { layer, spark, rtx: rtx.then_some(0) };
         self.pending = Some(ticket);
         Ok(ticket)
     }
 
     fn finish_local_ffn(&mut self, layer: usize, ticket: FfnTicket) -> Result<()> {
-        let shared = self.local[0].ffn_result(layer, self.rows)?;
-        if ticket.spark.is_some() || ticket.rtx.is_some() {
-            self.local[0].adopt("shared output", shared, self.rows, 7168)?;
-            if let Some(spark) = ticket.spark { self.routed.finish(&self.local[0], spark)?; }
-            self.local[0].latent_up(layer, self.rows)?;
-            let combined = self.local[0].combine_moe(self.rows)?;
-            self.local[0].adopt("delta", combined, self.rows, 7168)?;
-        } else {
-            self.local[0].adopt("delta", shared, self.rows, 7168)?;
-        }
+        crate::shared::latent_moe::finish_latent_routed(
+            &mut LocalLatent { binding: self, shared: None },
+            layer,
+            ticket,
+        )?;
         self.local[0].capture_post_ffn(layer, self.rows)?;
         if let Some(draft) = self.draft { draft.tap_at(layer, &mut self.local[0], self.rows, self.tap_first)?; }
         self.pending = None;
@@ -1231,63 +1429,17 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
             for local in self.local.iter_mut() { local.residual(MixSite::Ffn(layer), self.rows)?; }
         }
         let owner = if dense { 0 } else { super::weights::routed_owner(self.local[0].config(), layer)? };
-        let rtx = !dense && self.experts.iter().any(|expert|
-            expert.as_ref().is_some_and(|e| e.layers().contains(&layer)));
-        let spark = if dense || self.execution.skip_routed_experts {
-            if !dense { self.local[owner].route(layer, self.rows, None)?; }
-            for local in self.local.iter_mut() { local.ffn(layer, self.rows, self.speculative)?; }
-            None
+        let ticket = crate::shared::latent_moe::begin_latent_routed(
+            &mut Tp2Latent { binding: self, owner },
+            layer,
+        )?;
+        if ticket.spark().is_some() {
+            self.local[1].ffn(layer, self.rows, self.speculative)?;
+            self.local[0].ffn(layer, self.rows, self.speculative)?;
         } else {
-            let tally = self.execution.expert_usage.as_ref().map(|usage|
-                usage.routes(self.local[owner].stream().device.id, layer, self.execution.usage_phase.get())).transpose()?;
-            let (canonical, wire) = self.local[owner].route(layer, self.rows, tally)?;
-            if rtx || owner == 0 {
-                self.transfer_planes(owner, &[("route ids", canonical.ids.bytes),
-                    ("route weights", canonical.weights.bytes), ("expert wire", wire.bytes)])?;
-            }
-            if rtx {
-                for rank in 0..2 {
-                    let stream = self.local[rank].stream();
-                    let expert = self.experts[rank].as_mut().context("Kimi missing TP2 expert rank")?;
-                    ensure!(expert.shard() == (RtxShard::Tp2 { rank: rank as u8 })
-                        && expert.device() == stream.device.id && expert.layers().contains(&layer),
-                        "Kimi TP2 expert shard/device/layers differ from admission");
-                    require_token_sum(expert.as_ref(), self.rows)?;
-                    let peer = self.protocol.peer()?;
-                    // SAFETY: canonical input publication joins this exact lane;
-                    // weights and scratch survive replay and terminal teardown.
-                    unsafe { expert.enqueue_phase(self.execution.usage_phase.get(), layer, self.rows,
-                        ExpertInput::Fp8K32(self.local[rank].buffer("expert wire")?.ptr),
-                        Routes { ids: self.local[rank].buffer("route ids")?.ptr,
-                            weights: self.local[rank].buffer("route weights")?.ptr }, stream.raw,
-                        &mut || crate::shared::decode_graph::fatal_drain(peer.publish_abort(),
-                            "Kimi TP2 expert abort"))?; }
-                }
-                let experts = [self.experts[0].as_ref().unwrap(), self.experts[1].as_ref().unwrap()];
-                let partials = std::array::from_fn(|rank| CuteafdDeviceBuffer {
-                    ptr: experts[rank].output(), bytes: self.rows * 3584 * 4,
-                    device_id: experts[rank].device(), flags: 0 });
-                // SAFETY: both final FP32 token partials are on the retained
-                // producer streams; reduction completes before hidden-slot reuse.
-                unsafe { self.protocol.execution.lanes[self.lane].reducer.as_ref().context("Kimi TP2 reducer absent")?.borrow_mut().reduce(
-                    self.scope, self.protocol.peer()?, owner, self.rows, partials,
-                    self.local[owner].buffer("expert combined")?, experts[0].partial(),
-                    experts[0].partial_layout(self.rows)?)?; }
-                for local in self.local.iter_mut() { local.ffn(layer, self.rows, self.speculative)?; }
-                None
-            } else {
-                let kind = self.source_kind();
-                let routes = cuteafd_ffi::KimiRoutes {
-                    ids: self.local[1].buffer("route ids")?, weights: self.local[1].buffer("route weights")? };
-                let wire = self.local[1].buffer("expert wire")?;
-                let spark = self.routed.begin(&self.local[1], layer, self.rows, kind, routes, wire)?;
-                self.local[1].ffn(layer, self.rows, self.speculative)?;
-                self.local[0].ffn(layer, self.rows, self.speculative)?;
-                Some(spark)
-            }
-        };
+            for local in self.local.iter_mut() { local.ffn(layer, self.rows, self.speculative)?; }
+        }
         if !self.defer_publication { self.publish_ffn(layer)?; }
-        let ticket = FfnTicket { layer, spark, rtx: rtx.then_some(owner) };
         self.pending = Some(ticket);
         Ok(ticket)
     }
@@ -1295,30 +1447,16 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
         ensure!(self.pending == Some(ticket) && ticket.layer == layer, "Kimi FFN ticket differs from pending layer");
         if self.local.len() == 1 { return self.finish_local_ffn(layer, ticket); }
         if self.defer_publication { self.publish_ffn(layer)?; }
-        if ticket.spark.is_some() || ticket.rtx.is_some() {
-            if self.local[0].native_ffn(layer)? {self.meet_core(layer,true,"shared output")?;}
-            else {self.meet("ffn output", "shared output")?;}
-            let rank = super::weights::routed_owner(self.local[0].config(), layer)?;
-            if let Some(spark) = ticket.spark {
-                self.routed.finish(&self.local[1], spark)?;
-                if rank == 0 { self.transfer(1, "expert combined", self.rows * 3584 * 2)?; }
-            }
-            let output = self.local[rank].latent_up(layer, self.rows)?;
-            let other = 1 - rank;
-            self.protocol.producers(self.lane, rank)?;
-            self.protocol.peer()?.push_to(rank, crate::shared::peer_split::DIRECT, output.ptr,
-                self.local[other].buffer("routed output")?.ptr, self.rows * 7168 * 2)?;
-            self.protocol.consumer(self.lane, rank)?;
-            self.protocol.peer()?.wait(other, crate::shared::peer_split::DIRECT)?;
-            self.protocol.consumer(self.lane, other)?;
-            for local in self.local.iter_mut() {
-                let combined = local.combine_moe(self.rows)?;
-                local.adopt("delta", combined, self.rows, 7168)?;
-            }
+        let owner = if self.local[0].config().dense[layer] {
+            0
         } else {
-            if self.local[0].native_ffn(layer)? {self.meet_core(layer,true,"delta")?;}
-            else {self.meet("ffn output", "delta")?;}
-        }
+            super::weights::routed_owner(self.local[0].config(), layer)?
+        };
+        crate::shared::latent_moe::finish_latent_routed(
+            &mut Tp2Latent { binding: self, owner },
+            layer,
+            ticket,
+        )?;
         self.local[0].capture_post_ffn(layer, self.rows)?;
         // Checkpoint taps are the completed decoder prefix plus final FFN
         // delta, before the following residual mixer or final output norm.

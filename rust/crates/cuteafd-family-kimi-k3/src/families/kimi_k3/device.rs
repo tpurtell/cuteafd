@@ -2892,11 +2892,16 @@ impl<'a> LocalLane<'a> {
     /// Route and quantize on this device; normal RouteStaging/SparkLane reads
     /// these admitted outputs. No CPU Vec<Routes> enters the operator hot path.
     pub fn route(&mut self, layer: usize, rows: usize, tally: Option<cuteafd_ffi::expert_usage::RouteTally<'_>>) -> Result<(cuteafd_ffi::KimiRoutes, CuteafdDeviceBuffer)> {
+        let routes = self.route_only(layer, rows, tally)?;
+        let wire = self.latent_down(layer, rows)?;
+        Ok((routes, wire))
+    }
+
+    /// Run router selection + route usage tally on this device (`route` stage of `shared::latent_moe`).
+    pub fn route_only(&mut self, layer: usize, rows: usize, tally: Option<cuteafd_ffi::expert_usage::RouteTally<'_>>) -> Result<cuteafd_ffi::KimiRoutes> {
         let weights = self.layer(layer)?;
         ensure!(self.programs.w8.cfg.dense.get(layer) == Some(&false), "Kimi dense layer has no routes");
         let input = self.plane("normalized", rows, 7168)?;
-        let latent = self.plane("latent input", rows, 3584)?;
-        let wire = view(self.lane.buffer("expert wire")?, 0, rows * KimiExpertInput::ROW_BYTES)?;
         let routes = cuteafd_ffi::KimiRoutes { ids: view(self.lane.buffer("route ids")?, 0, rows * 16 * 4)?,
             weights: view(self.lane.buffer("route weights")?, 0, rows * 16 * 4)? };
         let logits = self.lane.buffer("router logits")?;
@@ -2907,6 +2912,24 @@ impl<'a> LocalLane<'a> {
             // SAFETY: the canonical router just produced exactly rows complete top-k IDs
             // on this stream; routed selection is never part of a cached Kimi graph.
             unsafe { record_kimi_routes(tally, routes.ids.ptr, rows, self.lane.stream.raw)?; }
+            Ok(())
+        })?;
+        if let Some(capture) = &self.capture {
+            capture.record(self.stream(), self.capture_site(layer, "router", rows)?,
+                &[("sigmoid_scores", logits, 896, "F32"), ("ids", routes.ids, 16, "U32"),
+                    ("weights", routes.weights, 16, "F32")], Some(bias))?;
+        }
+        Ok(routes)
+    }
+
+    /// Run `routed_expert_down_proj` (7168 -> 3584) + FP8 K32 wire quantization (`latent_down` stage of `shared::latent_moe`).
+    pub fn latent_down(&mut self, layer: usize, rows: usize) -> Result<CuteafdDeviceBuffer> {
+        let weights = self.layer(layer)?;
+        ensure!(self.programs.w8.cfg.dense.get(layer) == Some(&false), "Kimi dense layer has no routes");
+        let input = self.plane("normalized", rows, 7168)?;
+        let latent = self.plane("latent input", rows, 3584)?;
+        let wire = view(self.lane.buffer("expert wire")?, 0, rows * KimiExpertInput::ROW_BYTES)?;
+        self.lane.stream.device.run(|| {
             if weights.native.contains_key("latent.down") {
                 self.native_projection(layer, "latent.down", rows, input, latent)?;
             } else if weights.is_core("latent.down") {
@@ -2920,12 +2943,7 @@ impl<'a> LocalLane<'a> {
             self.programs.wire.launch(rows, self.programs.wire_grid.blocks(rows, 3584), latent, wire, self.lane.stream.raw)?;
             Ok(())
         })?;
-        if let Some(capture) = &self.capture {
-            capture.record(self.stream(), self.capture_site(layer, "router", rows)?,
-                &[("sigmoid_scores", logits, 896, "F32"), ("ids", routes.ids, 16, "U32"),
-                    ("weights", routes.weights, 16, "F32")], Some(bias))?;
-        }
-        Ok((routes, wire))
+        Ok(wire)
     }
 
     /// Invoke only after all six Spark partials have been reduced into the

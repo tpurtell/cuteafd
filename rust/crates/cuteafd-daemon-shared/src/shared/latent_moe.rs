@@ -1,0 +1,1104 @@
+//! Shared latent-dim MoE coordinator execution path.
+//!
+//! Families whose routed experts operate in a compressed latent dimension
+//! (`expert_latent_dim < hidden`, e.g. Kimi K3 `7168 -> 3584`, HY4 Flash
+//! `3072 -> 1536`, NemoChonk Nano `3072 -> 768` and Flash `5632 -> 1536`)
+//! share the same coordinator sequence:
+//!
+//! ```text
+//! route -> latent_down -> experts (onboarded RTX or Spark RequestPlane/SparkWaves)
+//!       -> [complete reduction] -> optional routed_expert_norm -> latent_up
+//!       -> combine with shared_ffn
+//! ```
+//!
+//! Two composable layers live here:
+//! 1. **Algebraic / reference chain** ([`LatentMoeOps`], [`forward_latent_moe`],
+//!    [`forward_latent_moe_split`]): synchronous execution for layer chains and
+//!    CPU reference oracles, supporting both shared-input (`routed_in == shared_in`)
+//!    and split-input (`shortcut_moe_pos1`, where `routed_in` is pre-attention
+//!    and `shared_in` is post-attention) blocks.
+//! 2. **Two-phase GPU coordinator driver** ([`LatentCoordinator`],
+//!    [`begin_latent_routed`], [`finish_latent_routed`], [`run_latent_moe_layer`]):
+//!    splits dispatch (`route -> latent_down -> onboarded or Spark wave`) from
+//!    completion (`land_spark -> optional routed_expert_norm -> latent_up ->
+//!    combine`) so the coordinator overlaps `shared_ffn` (Kimi K3) or block
+//!    `L`'s mixer + `shared_ffn` (NemoChonk `shortcut_moe_pos1`) with in-flight
+//!    Spark RDMA waves, while enforcing that `routed_expert_norm` NEVER executes
+//!    on a partial before complete reduction.
+//!
+//! Wire sizing and Spark request/wave helpers ([`LatentMoeGeometry`],
+//! [`LatentSparkSource`], [`send_latent_wave`], [`land_and_reduce_latent_wave`],
+//! [`handoff_chunks`], [`row_view`]) parameterize the latent transport contract
+//! over `ExpertGeometry.hidden = latent` without family-specific copies.
+
+use crate::shared::{
+    experts::staging::RouteStaging,
+    prefix::view,
+    spark_waves::{single_reply_eligible, BuildRequest, RequestPlane, WaveTicket, Waves},
+};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::SparkIngress;
+use cuteafd_ffi::CuteafdDeviceBuffer;
+use cuteafd_transport::{
+    protocol_v2::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16,
+    ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
+    ExpertV2Dtype, ExpertV2SourceKind, SparkSessionShape,
+};
+use std::ffi::c_void;
+
+/// Where `routed_expert_norm` runs on the complete reduced latent sum.
+///
+/// Invariant: latent normalization NEVER executes on a per-rank partial; it
+/// runs only after all onboarded or Spark partials have been reduced into the
+/// complete latent sum, immediately before `latent_up`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatentNormMode {
+    /// No latent RMSNorm before `routed_expert_up_proj` (e.g. HY4 Flash).
+    None,
+    /// `routed_expert_norm` is fused inside the family's `latent_up` stage
+    /// after complete reduction (e.g. Kimi K3's `KimiLatent::up`).
+    FusedInUp,
+    /// `routed_expert_norm` runs as a standalone stage over the complete
+    /// reduced latent sum before `latent_up` (e.g. NemoChonk, ERNIE 5.5 Flash).
+    Separate,
+}
+
+/// Validated geometry and wire contract of a latent-dim MoE family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatentMoeGeometry {
+    /// Full model residual dimension (`D`).
+    pub hidden: usize,
+    /// Compressed routed-expert dimension (`expert_latent_dim <= hidden`).
+    pub latent: usize,
+    /// Total routed experts per MoE layer (`E`).
+    pub experts: usize,
+    /// Selected experts per token (`top_k <= E`).
+    pub topk: usize,
+    /// Whether and where `routed_expert_norm` runs over the complete latent sum.
+    pub norm: LatentNormMode,
+    /// Spark ingress activation format carried over the latent wire.
+    pub ingress: SparkIngress,
+}
+
+impl LatentMoeGeometry {
+    /// Validate invariants before computing row strides or building Spark requests.
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.hidden > 0 && self.latent > 0 && self.latent <= self.hidden,
+            "invalid latent MoE dimensions: hidden={}, latent={}",
+            self.hidden,
+            self.latent
+        );
+        ensure!(
+            self.experts > 0 && self.topk > 0 && self.topk <= self.experts,
+            "invalid latent MoE routing: experts={}, topk={}",
+            self.experts,
+            self.topk
+        );
+        match self.ingress {
+            SparkIngress::Fp8K32 | SparkIngress::Bf16Decode { .. } => {
+                ensure!(
+                    self.latent % 32 == 0,
+                    "latent MoE FP8 K32 ingress requires latent ({}) to be a multiple of 32",
+                    self.latent
+                );
+            }
+            SparkIngress::Nvfp4 => {
+                ensure!(
+                    self.latent % 16 == 0,
+                    "latent MoE NVFP4 ingress requires latent ({}) to be a multiple of 16",
+                    self.latent
+                );
+            }
+            SparkIngress::Bf16 | SparkIngress::Native => {}
+        }
+        Ok(())
+    }
+
+    /// One BF16 hidden-space row (`hidden * 2` bytes).
+    pub fn bf16_hidden_row_bytes(self) -> Result<usize> {
+        self.validate()?;
+        self.hidden.checked_mul(2).context("latent MoE BF16 hidden row bytes overflow")
+    }
+
+    /// One BF16 latent-space row (`latent * 2` bytes, also the Spark BF16 reply row stride).
+    pub fn bf16_latent_row_bytes(self) -> Result<usize> {
+        self.validate()?;
+        self.latent.checked_mul(2).context("latent MoE BF16 latent row bytes overflow")
+    }
+
+    /// One FP32 latent-space row (`latent * 4` bytes, e.g. local RTX expert partial stride).
+    pub fn f32_latent_row_bytes(self) -> Result<usize> {
+        self.validate()?;
+        self.latent.checked_mul(4).context("latent MoE FP32 latent row bytes overflow")
+    }
+
+    /// One row of `u32` route expert IDs (`topk * 4` bytes).
+    pub fn route_ids_row_bytes(self) -> Result<usize> {
+        self.validate()?;
+        self.topk.checked_mul(4).context("latent MoE route id row bytes overflow")
+    }
+
+    /// One row of `f32` route gate weights (`topk * 4` bytes).
+    pub fn route_weights_row_bytes(self) -> Result<usize> {
+        self.validate()?;
+        self.topk.checked_mul(4).context("latent MoE route weight row bytes overflow")
+    }
+
+    /// Active wire activation dtype for a Spark wave of `rows` rows.
+    ///
+    /// Note: [`SparkIngress::Native`] has per-layer dtypes and must specify an
+    /// explicit [`ExpertV2Dtype`] via [`Self::build_request_with_dtype`].
+    pub fn wire_dtype(self, rows: usize, kind: ExpertV2SourceKind) -> Result<ExpertV2Dtype> {
+        self.validate()?;
+        match self.ingress {
+            SparkIngress::Fp8K32 => Ok(ExpertV2Dtype::Fp8E4m3Ue8m0K32),
+            SparkIngress::Bf16 => Ok(ExpertV2Dtype::Bf16),
+            SparkIngress::Bf16Decode { rows: decode_cap } => {
+                let is_decode = matches!(kind, ExpertV2SourceKind::Decode | ExpertV2SourceKind::MtpVerify);
+                if is_decode && rows <= decode_cap as usize {
+                    Ok(ExpertV2Dtype::Bf16)
+                } else {
+                    Ok(ExpertV2Dtype::Fp8E4m3Ue8m0K32)
+                }
+            }
+            SparkIngress::Nvfp4 => Ok(ExpertV2Dtype::Nvfp4E2m1E4m3K16Amax),
+            SparkIngress::Native => bail!(
+                "SparkIngress::Native requires an explicit per-layer ExpertV2Dtype"
+            ),
+        }
+    }
+
+    /// Wire payload bytes for one latent activation row under `dtype`.
+    pub fn wire_row_bytes_for(self, dtype: ExpertV2Dtype) -> Result<usize> {
+        self.validate()?;
+        dtype.row_bytes(self.latent)
+    }
+
+    /// Wire payload bytes for one latent activation row under this geometry's ingress.
+    pub fn request_row_bytes(self, rows: usize, kind: ExpertV2SourceKind) -> Result<usize> {
+        let dtype = self.wire_dtype(rows, kind)?;
+        self.wire_row_bytes_for(dtype)
+    }
+
+    /// Full per-row Spark round-trip payload bytes:
+    /// `request_row_bytes + topk * 8 (ids + f32 weights) + latent * 2 (BF16 reply)`.
+    pub fn round_trip_row_bytes(self, dtype: ExpertV2Dtype) -> Result<usize> {
+        let req = self.wire_row_bytes_for(dtype)?;
+        let routes = self.topk.checked_mul(8).context("latent MoE route pair bytes overflow")?;
+        let reply = self.bf16_latent_row_bytes()?;
+        req.checked_add(routes)
+            .and_then(|v| v.checked_add(reply))
+            .context("latent MoE round-trip bytes overflow")
+    }
+
+    /// Build a [`RouteStaging`] descriptor for `rows` latent rows under `dtype`.
+    pub fn route_staging(self, rows: usize, dtype: ExpertV2Dtype) -> Result<RouteStaging> {
+        let row_bytes = self.wire_row_bytes_for(dtype)?;
+        RouteStaging::new(rows, self.topk, row_bytes)
+    }
+
+    /// Control bootstrap shape sized for the widest `rows`-row latent wave.
+    pub fn bootstrap_shape(
+        self,
+        rows: usize,
+        max_rows: usize,
+        dtype: ExpertV2Dtype,
+        compact_bf16: bool,
+    ) -> Result<SparkSessionShape> {
+        self.validate()?;
+        ensure!(
+            rows > 0 && rows <= max_rows,
+            "latent MoE bootstrap rows {rows} outside 1..={max_rows}"
+        );
+        // Verify row byte stride against latent dim before constructing shape.
+        let _ = self.wire_row_bytes_for(dtype)?;
+        let mut shape = SparkSessionShape::new(
+            u32::try_from(rows).context("latent MoE bootstrap rows overflow")?,
+            u32::try_from(self.latent).context("latent MoE latent dim overflow")?,
+            u32::try_from(self.topk).context("latent MoE topk overflow")?,
+            dtype,
+        )?;
+        if compact_bf16 {
+            shape.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+        }
+        Ok(shape)
+    }
+
+    /// Validate and assemble a latent-space [`ExpertProtocolV2Request`] for a
+    /// contiguous `[first..first + rows)` slice of a wave.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_request_with_dtype(
+        self,
+        placement_version: u64,
+        layer: usize,
+        layer_range: std::ops::Range<usize>,
+        first: usize,
+        rows: usize,
+        max_rows: usize,
+        sequence: u64,
+        kind: ExpertV2SourceKind,
+        dtype: ExpertV2Dtype,
+        routes: Vec<ExpertProtocolV2RouteEntry>,
+        wire: bytes::Bytes,
+        compact_bf16: bool,
+    ) -> Result<ExpertProtocolV2Request> {
+        self.validate()?;
+        ensure!(
+            layer_range.contains(&layer)
+                && (1..=max_rows).contains(&rows)
+                && first.checked_add(rows).is_some_and(|end| end <= max_rows)
+                && sequence > 0,
+            "latent MoE Spark request geometry or sequence invalid (layer={layer}, first={first}, rows={rows}, max_rows={max_rows}, seq={sequence})"
+        );
+        let expected_routes = rows.checked_mul(self.topk).context("latent MoE route count overflow")?;
+        let max_expert = u32::try_from(self.experts).context("latent MoE expert count overflow")?;
+        ensure!(
+            routes.len() == expected_routes
+                && routes
+                    .iter()
+                    .all(|r| r.expert_id < max_expert && r.gate_weight.is_finite() && r.gate_weight >= 0.0),
+            "latent MoE Spark route outside E{}/K{} or invalid gate weight",
+            self.experts,
+            self.topk
+        );
+        let row_bytes = self.wire_row_bytes_for(dtype)?;
+        let expected_wire = rows.checked_mul(row_bytes).context("latent MoE wire bytes overflow")?;
+        ensure!(
+            wire.len() == expected_wire,
+            "latent MoE Spark wire payload length {} differs from expected {expected_wire}",
+            wire.len()
+        );
+        let mut request = ExpertProtocolV2Request::new_bytes(
+            sequence,
+            placement_version,
+            u32::try_from(layer).context("latent MoE layer id overflow")?,
+            u32::try_from(self.latent).context("latent MoE latent dim overflow")?,
+            dtype,
+            (0..rows)
+                .map(|row| ExpertProtocolV2RowDescriptor {
+                    row_id: row as u64,
+                    source_kind: kind,
+                    source_request_id: sequence,
+                    token_position: (first + row) as u64,
+                    route_offset: (row * self.topk) as u32,
+                    route_count: self.topk as u32,
+                })
+                .collect(),
+            routes,
+            wire,
+        )?;
+        if compact_bf16 {
+            request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+        }
+        Ok(request)
+    }
+}
+
+/// Partition `rows` into disjoint Spark handoff slices honoring `decode_handoff`
+/// for decode/verify requests and `unit` for prefill requests.
+pub fn handoff_chunks(
+    kind: ExpertV2SourceKind,
+    rows: usize,
+    decode_rows: usize,
+    decode_handoff: usize,
+    unit: usize,
+) -> Result<impl Iterator<Item = std::ops::Range<usize>>> {
+    let limit = if matches!(kind, ExpertV2SourceKind::Decode | ExpertV2SourceKind::MtpVerify) {
+        ensure!(
+            rows <= decode_rows,
+            "latent Spark decode rows ({rows}) exceed coordinator admission ({decode_rows})"
+        );
+        decode_handoff
+    } else {
+        ensure!(
+            rows <= unit,
+            "latent Spark prefill rows ({rows}) exceed admitted unit ({unit})"
+        );
+        unit
+    };
+    ensure!(rows > 0 && limit > 0, "latent Spark handoff requires live rows and an admitted owner");
+    Ok((0..rows).step_by(limit).map(move |first| first..first + limit.min(rows - first)))
+}
+
+/// Byte-sliced view of rows `[first..first + rows)` inside a contiguous row-major buffer.
+pub fn row_view(
+    buffer: CuteafdDeviceBuffer,
+    first: usize,
+    rows: usize,
+    stride: usize,
+) -> Result<CuteafdDeviceBuffer> {
+    let offset = first.checked_mul(stride).context("latent MoE row offset overflow")?;
+    let bytes = rows.checked_mul(stride).context("latent MoE row length overflow")?;
+    view(buffer, offset, bytes)
+}
+
+/// Source of latent-dim expert activation rows sent over [`Waves`].
+///
+/// - Decode and speculative verify steps stay [`Self::Staged`] so they preserve
+///   strict `spec == decode` bitwise invariance and release the source plane immediately.
+/// - Wide prefill waves use [`Self::InPlace`] with a registered [`RequestPlane`]
+///   so the NIC reads latent rows directly from GPU memory (`Waves::send_from`).
+pub enum LatentSparkSource<'a> {
+    Staged(CuteafdDeviceBuffer),
+    InPlace(&'a RequestPlane),
+}
+
+/// Queue a latent-dim Spark expert wave on `exchange` using either host staging
+/// ([`Waves::send`]) or GPUDirect in-place reads ([`Waves::send_from`]).
+///
+/// # Safety
+/// Same lifetime and stream-ordering preconditions as [`Waves::send`] and
+/// [`Waves::send_from`]: `routes` (`[ids, weights]`) and the latent activation
+/// buffer/plane must remain valid on `stream` until the wave completes or
+/// terminal teardown drains the link.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn send_latent_wave(
+    exchange: &mut Waves<'_>,
+    rows: usize,
+    kind: ExpertV2SourceKind,
+    layout: RouteStaging,
+    routes: [CuteafdDeviceBuffer; 2],
+    source: LatentSparkSource<'_>,
+    stream: *mut c_void,
+    build: BuildRequest,
+) -> Result<WaveTicket> {
+    let payload_bytes = exchange.compact_payload(rows);
+    let combined_reply = single_reply_eligible(rows, kind);
+    match source {
+        LatentSparkSource::Staged(wire) => {
+            // SAFETY: caller upholds `Waves::send` buffer lifetime & stream ordering.
+            unsafe {
+                exchange.send(
+                    rows,
+                    payload_bytes,
+                    layout,
+                    [routes[0], routes[1], wire],
+                    stream,
+                    combined_reply,
+                    build,
+                )
+            }
+        }
+        LatentSparkSource::InPlace(plane) => {
+            // SAFETY: caller upholds `Waves::send_from` plane contract & stream ordering.
+            unsafe {
+                exchange.send_from(
+                    rows,
+                    payload_bytes,
+                    layout,
+                    routes,
+                    plane,
+                    stream,
+                    combined_reply,
+                    build,
+                )
+            }
+        }
+    }
+}
+
+/// Land an in-flight latent Spark wave on `stream` and reduce all rank partials
+/// into `output` in latent space with FP32 accumulation and a single BF16
+/// rounding.
+///
+/// Passes a null residual to [`Waves::reduce`] so hidden-space shared FFN
+/// outputs never participate in latent-space reduction; optional
+/// `routed_expert_norm` and `latent_up` must run ONLY after this returns.
+///
+/// # Safety
+/// `output` must be a disjoint, admitted latent BF16 allocation of at least
+/// `wave.rows() * latent * 2` bytes on the stream's device, retained through
+/// stream completion.
+pub unsafe fn land_and_reduce_latent_wave(
+    exchange: &mut Waves<'_>,
+    wave: WaveTicket,
+    output: CuteafdDeviceBuffer,
+    stream: *mut c_void,
+) -> Result<()> {
+    let (slot, rows) = (wave.slot(), wave.rows());
+    exchange.land(wave, stream)?;
+    // SAFETY: `land` ordered every rank plane before `stream`; `output` is a
+    // disjoint admitted latent allocation and residual is null (no hidden add).
+    unsafe { exchange.reduce(slot, std::ptr::null(), output.ptr.cast(), rows, stream) }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Synchronous / algebraic latent MoE chain (layer chains & CPU oracles)
+// ---------------------------------------------------------------------------
+
+/// One routed selection per row: expert IDs and their renormalized weights.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LatentRoutes {
+    pub experts: Vec<u32>,
+    pub weights: Vec<f32>,
+}
+
+/// Synchronous latent-MoE arithmetic implemented by a family's layer chain or
+/// CPU reference oracle.
+pub trait LatentMoeOps {
+    type Rows;
+    type Routes;
+
+    /// Compute top-k expert IDs and renormalized gate weights from hidden-space `x`.
+    fn route(&mut self, layer: usize, x: &Self::Rows) -> Result<Self::Routes>;
+    /// `routed_expert_down_proj`: `hidden -> latent`.
+    fn latent_down(&mut self, layer: usize, x: &Self::Rows) -> Result<Self::Rows>;
+    /// Routed experts in latent space (onboarded or Spark dispatch + complete
+    /// weighted sum reduction), returning the complete sum in latent space.
+    fn experts(&mut self, layer: usize, latent: &Self::Rows, routes: &Self::Routes) -> Result<Self::Rows>;
+    /// Standalone `routed_expert_norm` over the complete reduced latent sum.
+    /// Called only when [`LatentNormMode::Separate`] is active.
+    fn routed_expert_norm(&mut self, layer: usize, combined: &Self::Rows) -> Result<Self::Rows> {
+        let _ = (layer, combined);
+        bail!("LatentMoeOps::routed_expert_norm is required for LatentNormMode::Separate")
+    }
+    /// `routed_expert_up_proj`: `latent -> hidden` (also applies fused latent
+    /// norm when [`LatentNormMode::FusedInUp`] is active).
+    fn latent_up(&mut self, layer: usize, latent: &Self::Rows) -> Result<Self::Rows>;
+    /// Shared dense FFN on `shared_in`.
+    fn shared_ffn(&mut self, layer: usize, x: &Self::Rows) -> Result<Self::Rows>;
+    /// Add routed output and shared output in hidden space.
+    fn add(&mut self, routed: &Self::Rows, shared: &Self::Rows) -> Result<Self::Rows>;
+}
+
+/// Execute one latent MoE block when routed and shared branches read the same
+/// normalized hidden input `x` (e.g. Kimi K3, HY4 Flash, NemoChonk Flash MTP):
+/// `route -> latent_down -> experts -> [optional routed_expert_norm] -> latent_up -> shared_ffn -> add`.
+pub fn forward_latent_moe<O: LatentMoeOps>(
+    ops: &mut O,
+    layer: usize,
+    x: &O::Rows,
+    norm: LatentNormMode,
+) -> Result<O::Rows> {
+    forward_latent_moe_split(ops, layer, x, x, norm)
+}
+
+/// Execute one latent MoE block with distinct routed (`routed_in`) and shared
+/// (`shared_in`) hidden inputs (e.g. NemoChonk `shortcut_moe_pos1`, where
+/// `routed_in` comes from the pre-attention shortcut norm and `shared_in` comes
+/// from the post-attention FFN norm).
+pub fn forward_latent_moe_split<O: LatentMoeOps>(
+    ops: &mut O,
+    layer: usize,
+    routed_in: &O::Rows,
+    shared_in: &O::Rows,
+    norm: LatentNormMode,
+) -> Result<O::Rows> {
+    let routes = ops.route(layer, routed_in)?;
+    let latent = ops.latent_down(layer, routed_in)?;
+    let combined = ops.experts(layer, &latent, &routes)?;
+    let post_combine = match norm {
+        LatentNormMode::Separate => ops.routed_expert_norm(layer, &combined)?,
+        LatentNormMode::None | LatentNormMode::FusedInUp => combined,
+    };
+    let routed = ops.latent_up(layer, &post_combine)?;
+    let shared = ops.shared_ffn(layer, shared_in)?;
+    ops.add(&routed, &shared)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Two-phase GPU coordinator driver (Kimi K3, NemoChonk, overlap & prefill)
+// ---------------------------------------------------------------------------
+
+/// Expert execution home for one layer of a latent-MoE coordinator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatentExpertRoute {
+    /// Dense FFN layer (no router, no latent projections).
+    Dense,
+    /// Routed layer with routed experts bypassed (diagnostic/ablation mode).
+    SkipRouted,
+    /// Coordinator-onboarded RTX experts producing a complete latent sum locally.
+    Onboarded,
+    /// Remote Spark experts dispatched over `SparkWaves` / `RequestPlane`.
+    Spark,
+}
+
+/// In-flight state held between [`begin_latent_routed`] and [`finish_latent_routed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatentWaveKind<T> {
+    /// Dense or skipped-routed layer: finish uses the shared/dense output directly.
+    SharedOnly,
+    /// Onboarded RTX experts have enqueued the complete latent sum.
+    Onboarded,
+    /// Spark wave in flight; must be landed and reduced before norm/up-proj.
+    Spark(T),
+}
+
+/// Ticket binding one [`begin_latent_routed`] dispatch to its matching
+/// [`finish_latent_routed`] completion for `layer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatentWaveTicket<T> {
+    pub layer: usize,
+    pub kind: LatentWaveKind<T>,
+}
+
+impl<T> LatentWaveTicket<T> {
+    /// Whether this layer executed routed experts (onboarded or Spark).
+    pub fn has_routed(&self) -> bool {
+        !matches!(self.kind, LatentWaveKind::SharedOnly)
+    }
+
+    /// Reference to the in-flight Spark wave ticket, if routed to Sparks.
+    pub fn spark(&self) -> Option<&T> {
+        match &self.kind {
+            LatentWaveKind::Spark(ticket) => Some(ticket),
+            LatentWaveKind::SharedOnly | LatentWaveKind::Onboarded => None,
+        }
+    }
+}
+
+/// Two-phase coordinator hooks for latent-dim MoE execution on GPU(s).
+///
+/// The shared driver ([`begin_latent_routed`] / [`finish_latent_routed`]) owns
+/// the ordering contract:
+/// 1. `route` runs before `latent_down`.
+/// 2. `latent_down` feeds either `dispatch_onboarded` or `dispatch_spark`.
+/// 3. Between `begin` and `finish`, the caller may overlap `shared_ffn`
+///    (Kimi K3), block `L`'s mixer + `shared_ffn` (NemoChonk `shortcut_moe_pos1`),
+///    or other prefill units (`PrefillHooks::send_experts` / `land_experts`).
+/// 4. On `finish`, `land_spark` completes full latent reduction BEFORE optional
+///    `routed_expert_norm` and `latent_up`, which run BEFORE
+///    `combine_routed_and_shared`.
+pub trait LatentCoordinator {
+    /// Route outputs (e.g. device route IDs and weights buffers).
+    type Routes;
+    /// Latent activation output (e.g. BF16 latent plane or quantized FP8 K32 wire buffer).
+    type LatentInput;
+    /// Ticket returned by [`Self::dispatch_spark`] and consumed by [`Self::land_spark`].
+    type SparkTicket;
+
+    /// Whether `routed_expert_norm` runs separately, fused in `latent_up`, or not at all.
+    fn norm_mode(&self) -> LatentNormMode;
+
+    /// Classify how `layer` executes its experts.
+    fn expert_route(&self, layer: usize) -> Result<LatentExpertRoute>;
+
+    /// Optional hook for [`LatentExpertRoute::SkipRouted`] (default no-op).
+    fn on_skip_routed(&mut self, _layer: usize) -> Result<()> {
+        Ok(())
+    }
+
+    /// Run router selection on the routed branch input for `layer`.
+    fn route(&mut self, layer: usize, route: LatentExpertRoute) -> Result<Self::Routes>;
+
+    /// Run `routed_expert_down_proj` (+ optional activation wire quantization)
+    /// into latent space for `layer`.
+    fn latent_down(&mut self, layer: usize, route: LatentExpertRoute) -> Result<Self::LatentInput>;
+
+    /// Launch onboarded coordinator RTX experts and reduce partials into the
+    /// complete latent sum buffer.
+    fn dispatch_onboarded(
+        &mut self,
+        layer: usize,
+        routes: Self::Routes,
+        latent: Self::LatentInput,
+    ) -> Result<()>;
+
+    /// Dispatch latent rows + routes to Spark workers via `SparkWaves` /
+    /// `RequestPlane` and return the wave ticket.
+    fn dispatch_spark(
+        &mut self,
+        layer: usize,
+        routes: Self::Routes,
+        latent: Self::LatentInput,
+    ) -> Result<Self::SparkTicket>;
+
+    /// Prepare/collect the shared-FFN (or dense-FFN) branch output before
+    /// combining (`has_routed == true` when routed experts ran).
+    fn prepare_shared(&mut self, layer: usize, has_routed: bool) -> Result<()>;
+
+    /// Land the Spark wave and reduce all rank partials into the complete
+    /// latent sum buffer.
+    fn land_spark(&mut self, layer: usize, ticket: Self::SparkTicket) -> Result<()>;
+
+    /// Standalone `routed_expert_norm` over the complete reduced latent sum.
+    /// Invoked strictly AFTER `dispatch_onboarded` or `land_spark`, and ONLY
+    /// when `self.norm_mode() == LatentNormMode::Separate`.
+    fn routed_expert_norm(&mut self, layer: usize) -> Result<()> {
+        let _ = layer;
+        bail!("LatentCoordinator::routed_expert_norm is required for LatentNormMode::Separate")
+    }
+
+    /// Project the (optionally normalized) complete latent sum back to hidden
+    /// space (`routed_expert_up_proj`, plus any TP broadcast).
+    fn latent_up(&mut self, layer: usize) -> Result<()>;
+
+    /// Combine routed output and shared output into the block FFN output.
+    fn combine_routed_and_shared(&mut self, layer: usize) -> Result<()>;
+
+    /// Publish the shared/dense output directly when no routed experts ran.
+    fn finalize_shared_only(&mut self, layer: usize) -> Result<()>;
+}
+
+/// Phase 1 of a latent-MoE coordinator layer:
+/// `route -> latent_down -> onboarded or Spark expert dispatch`.
+pub fn begin_latent_routed<C: LatentCoordinator>(
+    coord: &mut C,
+    layer: usize,
+) -> Result<LatentWaveTicket<C::SparkTicket>> {
+    let route = coord.expert_route(layer)?;
+    let kind = match route {
+        LatentExpertRoute::Dense => LatentWaveKind::SharedOnly,
+        LatentExpertRoute::SkipRouted => {
+            coord.on_skip_routed(layer)?;
+            LatentWaveKind::SharedOnly
+        }
+        LatentExpertRoute::Onboarded => {
+            let routes = coord.route(layer, route)?;
+            let latent = coord.latent_down(layer, route)?;
+            coord.dispatch_onboarded(layer, routes, latent)?;
+            LatentWaveKind::Onboarded
+        }
+        LatentExpertRoute::Spark => {
+            let routes = coord.route(layer, route)?;
+            let latent = coord.latent_down(layer, route)?;
+            let spark = coord.dispatch_spark(layer, routes, latent)?;
+            LatentWaveKind::Spark(spark)
+        }
+    };
+    Ok(LatentWaveTicket { layer, kind })
+}
+
+/// Phase 2 of a latent-MoE coordinator layer:
+/// `prepare_shared -> [land_spark] -> [optional routed_expert_norm over complete sum] -> latent_up -> combine`.
+pub fn finish_latent_routed<C: LatentCoordinator>(
+    coord: &mut C,
+    layer: usize,
+    ticket: LatentWaveTicket<C::SparkTicket>,
+) -> Result<()> {
+    ensure!(
+        ticket.layer == layer,
+        "latent MoE finish layer {layer} differs from dispatched ticket layer {}",
+        ticket.layer
+    );
+    let has_routed = ticket.has_routed();
+    coord.prepare_shared(layer, has_routed)?;
+    match ticket.kind {
+        LatentWaveKind::SharedOnly => coord.finalize_shared_only(layer),
+        LatentWaveKind::Onboarded => {
+            if coord.norm_mode() == LatentNormMode::Separate {
+                coord.routed_expert_norm(layer)?;
+            }
+            coord.latent_up(layer)?;
+            coord.combine_routed_and_shared(layer)
+        }
+        LatentWaveKind::Spark(spark) => {
+            coord.land_spark(layer, spark)?;
+            if coord.norm_mode() == LatentNormMode::Separate {
+                coord.routed_expert_norm(layer)?;
+            }
+            coord.latent_up(layer)?;
+            coord.combine_routed_and_shared(layer)
+        }
+    }
+}
+
+/// Run a complete latent-MoE coordinator layer with `between` executing in the
+/// overlap window between routed dispatch and completion (e.g. `shared_ffn` or
+/// `shortcut_moe_pos1` mixer + `shared_ffn`).
+pub fn run_latent_moe_layer<C: LatentCoordinator>(
+    coord: &mut C,
+    layer: usize,
+    between: impl FnOnce(&mut C) -> Result<()>,
+) -> Result<()> {
+    let ticket = begin_latent_routed(coord, layer)?;
+    between(coord)?;
+    finish_latent_routed(coord, layer, ticket)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kimi_k3_geometry() -> LatentMoeGeometry {
+        LatentMoeGeometry {
+            hidden: 7168,
+            latent: 3584,
+            experts: 896,
+            topk: 16,
+            norm: LatentNormMode::FusedInUp,
+            ingress: SparkIngress::Fp8K32,
+        }
+    }
+
+    fn nemochonk_nano_geometry(ingress: SparkIngress) -> LatentMoeGeometry {
+        LatentMoeGeometry {
+            hidden: 3072,
+            latent: 768,
+            experts: 512,
+            topk: 10,
+            norm: LatentNormMode::Separate,
+            ingress,
+        }
+    }
+
+    fn nemochonk_flash_geometry(ingress: SparkIngress) -> LatentMoeGeometry {
+        LatentMoeGeometry {
+            hidden: 5632,
+            latent: 1536,
+            experts: 512,
+            topk: 10,
+            norm: LatentNormMode::Separate,
+            ingress,
+        }
+    }
+
+    #[test]
+    fn latent_wire_and_round_trip_bytes_match_rfc_and_kimi_contracts() -> Result<()> {
+        // Kimi K3 (7168 -> 3584, E=896, K=16, FP8 K32)
+        let kimi = kimi_k3_geometry();
+        assert_eq!(kimi.bf16_hidden_row_bytes()?, 14_336);
+        assert_eq!(kimi.bf16_latent_row_bytes()?, 7_168);
+        assert_eq!(kimi.f32_latent_row_bytes()?, 14_336);
+        assert_eq!(kimi.request_row_bytes(64, ExpertV2SourceKind::Decode)?, 3_696);
+        assert_eq!(kimi.route_ids_row_bytes()?, 64);
+        assert_eq!(kimi.route_weights_row_bytes()?, 64);
+        assert_eq!(kimi.round_trip_row_bytes(ExpertV2Dtype::Fp8E4m3Ue8m0K32)?, 3_696 + 128 + 7_168);
+
+        // NemoChonk Nano (3072 -> 768, E=512, K=10): RFC §1.2 exact byte figures.
+        let nano_fp8 = nemochonk_nano_geometry(SparkIngress::Fp8K32);
+        let nano_bf16 = nemochonk_nano_geometry(SparkIngress::Bf16);
+        assert_eq!(nano_bf16.bf16_hidden_row_bytes()?, 6_144);
+        assert_eq!(nano_bf16.request_row_bytes(64, ExpertV2SourceKind::Decode)?, 1_536);
+        assert_eq!(nano_fp8.request_row_bytes(64, ExpertV2SourceKind::Decode)?, 792);
+        assert_eq!(nano_bf16.round_trip_row_bytes(ExpertV2Dtype::Bf16)?, 3_152);
+        assert_eq!(nano_fp8.round_trip_row_bytes(ExpertV2Dtype::Fp8E4m3Ue8m0K32)?, 2_408);
+
+        // NemoChonk Flash (5632 -> 1536, E=512, K=10): RFC §1.2 exact byte figures.
+        let flash_fp8 = nemochonk_flash_geometry(SparkIngress::Fp8K32);
+        let flash_bf16 = nemochonk_flash_geometry(SparkIngress::Bf16);
+        assert_eq!(flash_bf16.bf16_hidden_row_bytes()?, 11_264);
+        assert_eq!(flash_bf16.request_row_bytes(64, ExpertV2SourceKind::Decode)?, 3_072);
+        assert_eq!(flash_fp8.request_row_bytes(64, ExpertV2SourceKind::Decode)?, 1_584);
+        assert_eq!(flash_bf16.round_trip_row_bytes(ExpertV2Dtype::Bf16)?, 6_224);
+        assert_eq!(flash_fp8.round_trip_row_bytes(ExpertV2Dtype::Fp8E4m3Ue8m0K32)?, 4_736);
+
+        // Invalid geometries fail closed.
+        for bad in [
+            LatentMoeGeometry { hidden: 0, ..nano_fp8 },
+            LatentMoeGeometry { latent: 0, ..nano_fp8 },
+            LatentMoeGeometry { latent: 4096, ..nano_fp8 }, // latent > hidden
+            LatentMoeGeometry { latent: 770, ..nano_fp8 },  // not multiple of 32 for Fp8K32
+            LatentMoeGeometry { experts: 0, ..nano_fp8 },
+            LatentMoeGeometry { topk: 0, ..nano_fp8 },
+            LatentMoeGeometry { topk: 513, ..nano_fp8 },
+        ] {
+            assert!(bad.validate().is_err(), "expected invalid geometry rejection for {bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn forward_latent_moe_respects_norm_modes_and_split_shortcut_inputs() -> Result<()> {
+        #[derive(Default)]
+        struct TraceOps {
+            calls: Vec<String>,
+            implement_norm: bool,
+        }
+        impl LatentMoeOps for TraceOps {
+            type Rows = String;
+            type Routes = String;
+            fn route(&mut self, layer: usize, x: &String) -> Result<String> {
+                self.calls.push(format!("route({layer},{x})"));
+                Ok(format!("r{layer}"))
+            }
+            fn latent_down(&mut self, layer: usize, x: &String) -> Result<String> {
+                self.calls.push(format!("down({layer},{x})"));
+                Ok(format!("d{layer}"))
+            }
+            fn experts(&mut self, layer: usize, latent: &String, routes: &String) -> Result<String> {
+                self.calls.push(format!("experts({layer},{latent},{routes})"));
+                Ok(format!("e{layer}"))
+            }
+            fn routed_expert_norm(&mut self, layer: usize, combined: &String) -> Result<String> {
+                ensure!(self.implement_norm, "norm not enabled");
+                self.calls.push(format!("norm({layer},{combined})"));
+                Ok(format!("n({combined})"))
+            }
+            fn latent_up(&mut self, layer: usize, latent: &String) -> Result<String> {
+                self.calls.push(format!("up({layer},{latent})"));
+                Ok(format!("u({latent})"))
+            }
+            fn shared_ffn(&mut self, layer: usize, x: &String) -> Result<String> {
+                self.calls.push(format!("shared({layer},{x})"));
+                Ok(format!("s({x})"))
+            }
+            fn add(&mut self, routed: &String, shared: &String) -> Result<String> {
+                self.calls.push(format!("add({routed},{shared})"));
+                Ok(format!("{routed}+{shared}"))
+            }
+        }
+
+        // Kimi K3 style: single input, norm fused in latent_up.
+        let mut kimi = TraceOps::default();
+        let out = forward_latent_moe(&mut kimi, 1, &"x".into(), LatentNormMode::FusedInUp)?;
+        assert_eq!(out, "u(e1)+s(x)");
+        assert_eq!(
+            kimi.calls,
+            ["route(1,x)", "down(1,x)", "experts(1,d1,r1)", "up(1,e1)", "shared(1,x)", "add(u(e1),s(x))"]
+        );
+
+        // HY4 Flash style: single input, no latent norm.
+        let mut hy4 = TraceOps::default();
+        let out = forward_latent_moe(&mut hy4, 2, &"x".into(), LatentNormMode::None)?;
+        assert_eq!(out, "u(e2)+s(x)");
+        assert_eq!(
+            hy4.calls,
+            ["route(2,x)", "down(2,x)", "experts(2,d2,r2)", "up(2,e2)", "shared(2,x)", "add(u(e2),s(x))"]
+        );
+
+        // NemoChonk shortcut_moe_pos1 style: distinct routed_in (pre-attn) & shared_in (post-attn), separate norm.
+        let mut nemo = TraceOps { calls: vec![], implement_norm: true };
+        let out = forward_latent_moe_split(
+            &mut nemo,
+            3,
+            &"shortcut_in".into(),
+            &"ffn_in".into(),
+            LatentNormMode::Separate,
+        )?;
+        assert_eq!(out, "u(n(e3))+s(ffn_in)");
+        assert_eq!(
+            nemo.calls,
+            [
+                "route(3,shortcut_in)",
+                "down(3,shortcut_in)",
+                "experts(3,d3,r3)",
+                "norm(3,e3)",
+                "up(3,n(e3))",
+                "shared(3,ffn_in)",
+                "add(u(n(e3)),s(ffn_in))"
+            ]
+        );
+
+        // Separate norm mode fails closed if norm is not implemented.
+        let mut missing_norm = TraceOps { calls: vec![], implement_norm: false };
+        assert!(forward_latent_moe(&mut missing_norm, 3, &"x".into(), LatentNormMode::Separate).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn coordinator_enforces_complete_reduction_before_norm_and_supports_shortcut_overlap() -> Result<()> {
+        struct MockCoordinator {
+            mode: LatentNormMode,
+            route: LatentExpertRoute,
+            calls: Vec<String>,
+        }
+        impl LatentCoordinator for MockCoordinator {
+            type Routes = &'static str;
+            type LatentInput = &'static str;
+            type SparkTicket = usize;
+
+            fn norm_mode(&self) -> LatentNormMode { self.mode }
+            fn expert_route(&self, _layer: usize) -> Result<LatentExpertRoute> { Ok(self.route) }
+            fn on_skip_routed(&mut self, layer: usize) -> Result<()> {
+                self.calls.push(format!("skip_route({layer})"));
+                Ok(())
+            }
+            fn route(&mut self, layer: usize, _route: LatentExpertRoute) -> Result<&'static str> {
+                self.calls.push(format!("route({layer})"));
+                Ok("routes")
+            }
+            fn latent_down(&mut self, layer: usize, _route: LatentExpertRoute) -> Result<&'static str> {
+                self.calls.push(format!("latent_down({layer})"));
+                Ok("latent")
+            }
+            fn dispatch_onboarded(&mut self, layer: usize, _routes: &'static str, _latent: &'static str) -> Result<()> {
+                self.calls.push(format!("onboarded({layer})"));
+                Ok(())
+            }
+            fn dispatch_spark(&mut self, layer: usize, _routes: &'static str, _latent: &'static str) -> Result<usize> {
+                self.calls.push(format!("send_spark({layer})"));
+                Ok(layer * 10 + 1)
+            }
+            fn prepare_shared(&mut self, layer: usize, has_routed: bool) -> Result<()> {
+                self.calls.push(format!("prepare_shared({layer},{has_routed})"));
+                Ok(())
+            }
+            fn land_spark(&mut self, layer: usize, ticket: usize) -> Result<()> {
+                self.calls.push(format!("land_spark({layer},{ticket})"));
+                Ok(())
+            }
+            fn routed_expert_norm(&mut self, layer: usize) -> Result<()> {
+                self.calls.push(format!("routed_norm({layer})"));
+                Ok(())
+            }
+            fn latent_up(&mut self, layer: usize) -> Result<()> {
+                self.calls.push(format!("latent_up({layer})"));
+                Ok(())
+            }
+            fn combine_routed_and_shared(&mut self, layer: usize) -> Result<()> {
+                self.calls.push(format!("combine({layer})"));
+                Ok(())
+            }
+            fn finalize_shared_only(&mut self, layer: usize) -> Result<()> {
+                self.calls.push(format!("shared_only({layer})"));
+                Ok(())
+            }
+        }
+
+        // 1. NemoChonk Flash Spark with intra-block shortcut_moe_pos1 overlap and Separate norm.
+        let mut flash_spark = MockCoordinator {
+            mode: LatentNormMode::Separate,
+            route: LatentExpertRoute::Spark,
+            calls: vec![],
+        };
+        run_latent_moe_layer(&mut flash_spark, 5, |c| {
+            c.calls.push("mixer(5)".into());
+            c.calls.push("shared_ffn(5)".into());
+            Ok(())
+        })?;
+        assert_eq!(
+            flash_spark.calls,
+            [
+                "route(5)",
+                "latent_down(5)",
+                "send_spark(5)",
+                "mixer(5)",
+                "shared_ffn(5)",
+                "prepare_shared(5,true)",
+                "land_spark(5,51)",
+                "routed_norm(5)",
+                "latent_up(5)",
+                "combine(5)",
+            ]
+        );
+        // Critical invariant: routed_norm strictly follows land_spark!
+        let land_idx = flash_spark.calls.iter().position(|c| c == "land_spark(5,51)").unwrap();
+        let norm_idx = flash_spark.calls.iter().position(|c| c == "routed_norm(5)").unwrap();
+        let up_idx = flash_spark.calls.iter().position(|c| c == "latent_up(5)").unwrap();
+        assert!(land_idx < norm_idx && norm_idx < up_idx);
+
+        // 2. NemoChonk Nano Onboarded with Separate norm.
+        let mut nano_onboard = MockCoordinator {
+            mode: LatentNormMode::Separate,
+            route: LatentExpertRoute::Onboarded,
+            calls: vec![],
+        };
+        run_latent_moe_layer(&mut nano_onboard, 2, |c| {
+            c.calls.push("shared_ffn(2)".into());
+            Ok(())
+        })?;
+        assert_eq!(
+            nano_onboard.calls,
+            [
+                "route(2)",
+                "latent_down(2)",
+                "onboarded(2)",
+                "shared_ffn(2)",
+                "prepare_shared(2,true)",
+                "routed_norm(2)",
+                "latent_up(2)",
+                "combine(2)",
+            ]
+        );
+
+        // 3. Kimi K3 Spark with FusedInUp norm (no separate routed_norm call).
+        let mut kimi_spark = MockCoordinator {
+            mode: LatentNormMode::FusedInUp,
+            route: LatentExpertRoute::Spark,
+            calls: vec![],
+        };
+        run_latent_moe_layer(&mut kimi_spark, 7, |c| {
+            c.calls.push("shared_ffn(7)".into());
+            Ok(())
+        })?;
+        assert_eq!(
+            kimi_spark.calls,
+            [
+                "route(7)",
+                "latent_down(7)",
+                "send_spark(7)",
+                "shared_ffn(7)",
+                "prepare_shared(7,true)",
+                "land_spark(7,71)",
+                "latent_up(7)",
+                "combine(7)",
+            ]
+        );
+
+        // 4. HY4 Flash Onboarded with None norm (no routed_norm call).
+        let mut hy4_onboard = MockCoordinator {
+            mode: LatentNormMode::None,
+            route: LatentExpertRoute::Onboarded,
+            calls: vec![],
+        };
+        run_latent_moe_layer(&mut hy4_onboard, 4, |_| Ok(()))?;
+        assert!(!hy4_onboard.calls.iter().any(|c| c.starts_with("routed_norm")));
+
+        // 5. Dense and SkipRouted finish via shared-only path.
+        let mut dense = MockCoordinator {
+            mode: LatentNormMode::Separate,
+            route: LatentExpertRoute::Dense,
+            calls: vec![],
+        };
+        run_latent_moe_layer(&mut dense, 0, |c| { c.calls.push("dense_ffn(0)".into()); Ok(()) })?;
+        assert_eq!(dense.calls, ["dense_ffn(0)", "prepare_shared(0,false)", "shared_only(0)"]);
+
+        let mut skipped = MockCoordinator {
+            mode: LatentNormMode::Separate,
+            route: LatentExpertRoute::SkipRouted,
+            calls: vec![],
+        };
+        run_latent_moe_layer(&mut skipped, 1, |c| { c.calls.push("shared_ffn(1)".into()); Ok(()) })?;
+        assert_eq!(skipped.calls, ["skip_route(1)", "shared_ffn(1)", "prepare_shared(1,false)", "shared_only(1)"]);
+
+        // 6. Layer mismatch on finish fails closed!
+        let mut mismatch = MockCoordinator {
+            mode: LatentNormMode::Separate,
+            route: LatentExpertRoute::Spark,
+            calls: vec![],
+        };
+        let ticket = begin_latent_routed(&mut mismatch, 3)?;
+        assert!(finish_latent_routed(&mut mismatch, 4, ticket).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_handoff_chunks_bootstrap_and_requests_validate_strictly() -> Result<()> {
+        let flash = nemochonk_flash_geometry(SparkIngress::Fp8K32);
+        let shape = flash.bootstrap_shape(2752, 4096, ExpertV2Dtype::Fp8E4m3Ue8m0K32, true)?;
+        assert_eq!(shape.row_count, 2752);
+        assert_eq!(shape.route_count, 2752 * 10);
+        assert_eq!(shape.hidden_payload_bytes, 2752 * 1584);
+
+        let routes = (0..16 * 10)
+            .map(|i| ExpertProtocolV2RouteEntry {
+                row_index: (i / 10) as u32,
+                expert_id: (i % 512) as u32,
+                gate_weight: 0.316,
+            })
+            .collect::<Vec<_>>();
+        let wire = bytes::Bytes::from(vec![0x5Au8; 16 * 1584]);
+        let req = flash.build_request_with_dtype(
+            1, 4, 0..37, 0, 16, 4096, 9, ExpertV2SourceKind::Decode,
+            ExpertV2Dtype::Fp8E4m3Ue8m0K32, routes.clone(), wire.clone(), true,
+        )?;
+        assert_eq!(req.header.hidden_dim, 1536);
+        assert_eq!(req.header.hidden_row_stride_bytes, 1584);
+        assert_eq!(req.header.flags & EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16);
+
+        // Out-of-range expert id, wrong wire length, invalid layer all fail closed.
+        let mut bad_routes = routes.clone();
+        bad_routes[0].expert_id = 512;
+        assert!(flash.build_request_with_dtype(
+            1, 4, 0..37, 0, 16, 4096, 9, ExpertV2SourceKind::Decode,
+            ExpertV2Dtype::Fp8E4m3Ue8m0K32, bad_routes, wire.clone(), true,
+        ).is_err());
+        assert!(flash.build_request_with_dtype(
+            1, 4, 0..37, 0, 16, 4096, 9, ExpertV2SourceKind::Decode,
+            ExpertV2Dtype::Fp8E4m3Ue8m0K32, routes.clone(), bytes::Bytes::from(vec![0u8; 15]), true,
+        ).is_err());
+        assert!(flash.build_request_with_dtype(
+            1, 37, 0..37, 0, 16, 4096, 9, ExpertV2SourceKind::Decode,
+            ExpertV2Dtype::Fp8E4m3Ue8m0K32, routes, wire, true,
+        ).is_err());
+
+        // Decode handoff chunks cover 1..=128 without gaps.
+        let chunks = handoff_chunks(ExpertV2SourceKind::MtpVerify, 128, 128, 64, 4096)?.collect::<Vec<_>>();
+        assert_eq!(chunks, [0..64, 64..128]);
+        assert!(handoff_chunks(ExpertV2SourceKind::Decode, 129, 128, 64, 4096).is_err());
+        assert!(handoff_chunks(ExpertV2SourceKind::Prefill, 4097, 128, 64, 4096).is_err());
+        Ok(())
+    }
+}

@@ -11,13 +11,19 @@ use cuteafd_core::ExpertGeometry;
 use cuteafd_ffi::KimiExpertInput;
 use cuteafd_loader_placement::{placement::Demand, placement::Placement};
 use cuteafd_transport::{expert::SparkWorld, ExpertProtocolV2Request,
-    ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
-    TcpTransportConfig};
-use cuteafd_transport::protocol_v2::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+    ExpertV2Dtype, ExpertV2SourceKind, TcpTransportConfig};
 use std::{net::SocketAddr, rc::Rc, sync::Arc};
 
 const LATENT: usize = 3584;
 const TOPK: usize = 16;
+const KIMI_LATENT: crate::shared::latent_moe::LatentMoeGeometry = crate::shared::latent_moe::LatentMoeGeometry {
+    hidden: 7168,
+    latent: LATENT,
+    experts: 896,
+    topk: TOPK,
+    norm: crate::shared::latent_moe::LatentNormMode::FusedInUp,
+    ingress: cuteafd_core::SparkIngress::Fp8K32,
+};
 
 /// The admitted intake: `waves` return slots of `unit` rows per rank.
 pub fn admitted_demand(waves: usize, unit: usize, lane: usize, ranks: usize,
@@ -240,34 +246,12 @@ impl<'a> RoutedLane<'a> {
     }
 }
 
-fn handoff_chunks(kind: ExpertV2SourceKind, rows: usize, decode_rows: usize,
-    decode_handoff: usize, unit: usize) -> Result<impl Iterator<Item = std::ops::Range<usize>>> {
-    let limit = if matches!(kind, ExpertV2SourceKind::Decode | ExpertV2SourceKind::MtpVerify) {
-        ensure!(rows <= decode_rows, "Kimi Spark decode exceeds coordinator admission");
-        decode_handoff
-    } else {
-        ensure!(rows <= unit, "Kimi Spark prefill exceeds its admitted unit");
-        unit
-    };
-    ensure!(rows > 0 && limit > 0, "Kimi Spark needs live rows and an admitted owner");
-    Ok((0..rows).step_by(limit).map(move |first| first..first + limit.min(rows - first)))
-}
-
-fn row_view(buffer: cuteafd_ffi::CuteafdDeviceBuffer, first: usize, rows: usize, stride: usize)
-    -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
-    let offset = first.checked_mul(stride).context("Kimi Spark row offset overflow")?;
-    let bytes = rows.checked_mul(stride).context("Kimi Spark row length overflow")?;
-    crate::shared::prefix::view(buffer, offset, bytes)
-}
+use crate::shared::latent_moe::{handoff_chunks, row_view};
 
 /// Control bootstrap sizes rings for the widest real request; these rows
 /// are never dispatched to the expert kernels.
 fn bootstrap_shape(rows: usize) -> Result<cuteafd_transport::SparkSessionShape> {
-    ensure!((1..=4096).contains(&rows), "Kimi bootstrap geometry");
-    let mut shape = cuteafd_transport::SparkSessionShape::new(rows as u32, LATENT as u32, TOPK as u32,
-        ExpertV2Dtype::Fp8E4m3Ue8m0K32)?;
-    shape.flags |= cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
-    Ok(shape)
+    KIMI_LATENT.bootstrap_shape(rows, 4096, ExpertV2Dtype::Fp8E4m3Ue8m0K32, true)
 }
 
 fn request(layer: usize, rows: usize, sequence: u64, kind: ExpertV2SourceKind,
@@ -277,25 +261,26 @@ fn request(layer: usize, rows: usize, sequence: u64, kind: ExpertV2SourceKind,
 
 fn request_parts(layer: usize, first: usize, rows: usize, sequence: u64, kind: ExpertV2SourceKind,
     routes: Vec<cuteafd_transport::ExpertProtocolV2RouteEntry>, wire: bytes::Bytes) -> Result<ExpertProtocolV2Request> {
-    ensure!((1..93).contains(&layer) && (1..=4096).contains(&rows) && first.checked_add(rows).is_some_and(|end| end <= 4096) && sequence > 0,
-        "Kimi Spark request geometry or sequence");
-    ensure!(routes.len() == rows * TOPK && routes.iter().all(|route|
-        route.expert_id < 896 && route.gate_weight.is_finite() && route.gate_weight >= 0.0),
-        "Kimi Spark route outside E896/K16 or invalid gate weight");
-    let mut request = ExpertProtocolV2Request::new_bytes(sequence, cuteafd_core::expert_geometry::KIMI_K3_PLACEMENT_VERSION,
-        layer as u32, LATENT as u32,
+    KIMI_LATENT.build_request_with_dtype(
+        cuteafd_core::expert_geometry::KIMI_K3_PLACEMENT_VERSION,
+        layer,
+        1..93,
+        first,
+        rows,
+        4096,
+        sequence,
+        kind,
         ExpertV2Dtype::Fp8E4m3Ue8m0K32,
-        (0..rows).map(|row| ExpertProtocolV2RowDescriptor { row_id: row as u64,
-            source_kind: kind, source_request_id: sequence, token_position: (first + row) as u64,
-            route_offset: (row * TOPK) as u32, route_count: TOPK as u32 }).collect(),
-        routes, wire)?;
-    request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
-    Ok(request)
+        routes,
+        wire,
+        true,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_transport::protocol_v2::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
 
     #[test]
     fn routed_owner_keeps_main_link_and_exact_library_until_terminal_release() {
