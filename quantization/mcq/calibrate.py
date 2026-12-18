@@ -755,8 +755,8 @@ class Output:
     the adapter's) and its key in the unit evidence (None: the codebook's name). Packages of one
     codebook share every core encode; only their experts differ. ``scales`` ("refit" or "plain") picks one
     of the two packages an encode with the scale refit yields (``encode.package_tensors``); packages that differ only
-    there share every encode, the experts' too. ``mix`` (``allocate.Split``): the decoder's routed experts take two widths,
-    chosen layer by layer; ``expert_bits`` is then the drafter's."""
+    there share every encode, the experts' too. ``mix`` (``allocate.Split``): the routed experts, a drafter's included,
+    take two widths, chosen layer by layer."""
     codec: Any
     sink: Sink
     expert_bits: int | None = None
@@ -780,8 +780,8 @@ def h2d_event(device):
 
 
 def mixed_layer(mix, unit):
-    """The decoder layer whose experts ``mix`` (``allocate.Split``) gives their widths, or None: no routed experts, or a
-    drafter's, which keep the recipe's width."""
+    """The layer whose experts ``mix`` (``allocate.Split``) gives their widths, a drafter's too, or None: no routed
+    experts."""
     layer = int(unit.removeprefix("layer-")) if unit.startswith("layer-") else None
     return layer if mix is not None and layer in mix.layers else None
 

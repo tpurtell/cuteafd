@@ -353,3 +353,54 @@ def test_the_raw_text_rows_are_the_panel_packer_s_over_tekken(tmp_path):
         panel_corpus.EXL3_STANDARD_CONTRACT, "tekken.json", 1, 2)
     articles = [row for row in rows if row["kind"] == "article"]
     assert articles[0]["input_ids"][0] == 1 and articles[1]["input_ids"][0] != 1     # BOS on even rows only
+
+
+class HostStream:
+    def wait_stream(self, other):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        pass
+
+
+def test_a_mixed_package_gives_the_mtp_experts_the_layers_share_from_their_own_hessians(adapter, snapshot, tmp_path,
+                                                                                         monkeypatch):
+    """FITQp at 2.5 and 3.5 bits, mean 2.75: every routed layer and the MTP block raise a quarter of their matrices,
+    each chosen from its own predicted errors; ``original`` keeps the MTP experts' MXFP4 source."""
+    quantize = encode.fork.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
+    import reply_ref
+    for bits, bar in encode.ERROR_BARS.items():
+        monkeypatch.setitem(encode.ERROR_BARS, bits, 3 * bar)            # random weights on a few rows miss the real ones
+    monkeypatch.setattr(quantize, "get_quant_stream", lambda device: HostStream())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: HostStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: stream)
+    monkeypatch.setattr(encode, "FITQ_BEAM", 1)
+    monkeypatch.setattr(cli, "_records", tiny.records)
+    monkeypatch.setattr(reply_ref, "producer_commit", lambda commit=None: commit or "0" * 40)
+    root, output = tmp_path / "root", tmp_path / "output"
+    (root / "corpus").mkdir(parents=True)
+    (root / "corpus/manifest.json").write_text(json.dumps(tiny.MANIFEST, sort_keys=True))
+    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output, codebook="fitq", rotation="wide")
+    path.write_text('expert_widths = [2.5, 3.5]\nexpert_target = 2.75\ninput_scales = "signs"\n' + path.read_text())
+    recipe = cli.Recipe.load(path)
+    result = cli.run(recipe, root, device="cpu", workers=2, budgets=tiny.BUDGETS)
+    (package,) = [Path(package["output"]) for package in result["packages"].values()]
+    storage = json.loads((package / "quantize_config.k8.json").read_text())["tensor_storage"]
+    evidence = {row["unit"]: row["evidence"] for row in
+                (json.loads(path.read_text()) for path in (root / "journal/layers").iterdir())}
+    for unit in ("layer-02", "layer-03", "layer-05"):
+        bits = {module.name: storage[module.name]["bits_per_weight"] for module in adapter.modules(unit) if module.expert}
+        assert len(bits) == 2 * tiny.EXPERTS and list(bits.values()).count(3.5) == 2 * tiny.EXPERTS // 4, unit
+        assert set(bits.values()) == {2.5, 3.5}, unit
+        predicted = evidence[unit]["predicted_errors"]
+        assert {name.split(":", 1)[-1] for name in predicted} >= bits.keys(), unit
+    original = json.loads((package / "model.safetensors.index.json").read_text())["weight_map"]
+    assert "mtp_layers.0.experts.3.w1.weight" in original and "mtp_layers.0.experts.3.w1.weight_scale" in original
+    assert "mtp_layers.0.experts.3.w1.trellis" not in original
+    original_storage = json.loads((package / "quantize_config.json").read_text())["tensor_storage"]
+    assert not any(name.startswith("mtp_layers.0.experts.") for name in original_storage)
+    report = cli.verify(recipe, root, device="cpu")
+    assert report["status"] == "loader-pending"

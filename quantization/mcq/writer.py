@@ -17,8 +17,8 @@ holding whole layers, and the stacks (shared native, shared experts, original
 core, each compact core) never mixed.
 
 A drafter's routed experts (an MTP layer's, ask #250) are the one exception to
-"experts are shared": the compact views hold them packed at the expert width
-(one copy, in the first compact view's stack, which the other compact views
+"experts are shared": the compact views hold them packed at the expert width, or
+at a mix's two widths like every other layer (one copy, in the first compact view's stack, which the other compact views
 index too), and ``original`` keeps the source tensors byte for byte in its own
 stack. A plain package has no compact view and keeps the drafter native.
 
@@ -164,8 +164,8 @@ class Plan:
 
     def __init__(self, adapter, codebook, *, rotation=rotating.NARROW, min_bytes=file_layout.MIN_FILE_BYTES,
                  max_bytes=file_layout.MAX_FILE_BYTES, mix=None):
-        """``mix`` (``allocate.Split``): the decoder's routed experts take the widths ``decide`` is told, one layer at
-        a time. Until then every layer stands at its final size, so no later offset moves."""
+        """``mix`` (``allocate.Split``): the routed experts, a drafter's included, take the widths ``decide`` is told,
+        one layer at a time. Until then every layer stands at its final size, so no later offset moves."""
         self.codebook, self.mix, self.undecided = codebook, mix, set() if mix is None else set(mix.layout())
         own = {} if mix is None else mix.layout()
         widths = tuple(dict.fromkeys(bits for unit in adapter.units() for module in adapter.modules(unit)
@@ -228,8 +228,8 @@ class Plan:
                 if self.plain and not module.expert:
                     raise ValueError(f"a plain package quantizes routed experts only: {module.name}")
                 if module.name in own:
-                    if not module.expert or module.drafter:
-                        raise ValueError(f"only a decoder layer's routed expert takes a width of its own: {module.name}")
+                    if not module.expert:
+                        raise ValueError(f"only a routed expert takes a width of its own: {module.name}")
                     module = replace(module, bits=(own.pop(module.name),))
                 if module.drafter and unit not in drafted:
                     raise ValueError(f"a drafter expert's unit keeps no drafter source in original: {module.name}")
@@ -275,7 +275,7 @@ class Plan:
                 header[entry.name] = dict(dtype=entry.dtype, shape=list(entry.shape),
                                           data_offsets=[cursor, cursor + entry.nbytes])
                 cursor += entry.nbytes
-            base = 8 + self._room(header, cursor)
+            base = 8 + self._room(header, cursor, [entry.name for entry in rows if self._open(entry)])
             self._rooms[filename] = base - 8
             for entry in rows:
                 start = base + header[entry.name]["data_offsets"][0]
@@ -286,16 +286,22 @@ class Plan:
             self.sizes[filename] = base + cursor
         self.files = sorted(files)
         self.units = adapter.units()
-        self.open_files = frozenset(self.entries["shared", name].file for name in self._names(self.undecided))
+        self.open_files = frozenset(self.entries[key].file for key in self._keys(self.undecided))
 
-    def _names(self, modules):
-        return [f"{name}.{suffix}" for name in modules
+    def _keys(self, modules):
+        """The plan entry keys of ``modules``' packed tensors at their present widths."""
+        return [(packed_kind(self.modules[name], self.modules[name].bits[0]), f"{name}.{suffix}") for name in modules
                 for suffix in packed_specs(self.codebook, self.modules[name], self.modules[name].bits[0], self.rotation)]
 
-    def _room(self, header, payload):
-        """The header's length: its own, or in a file with open widths the most any choice can need."""
+    def _open(self, entry):
+        """Whether ``entry`` is a packed tensor of a module without its width yet (a drafter's source in ``original``
+        is not, though its module may be)."""
+        return entry.kind in ("shared", COMPACT) and entry.name.rpartition(".")[0] in self.undecided
+
+    def _room(self, header, payload, mixed):
+        """The header's length: its own, or in a file with open widths (``mixed`` tensors) the most any choice can
+        need."""
         size = len(json.dumps(header, separators=(",", ":")))
-        mixed = [name for name in header if name.rpartition(".")[0] in self.undecided]
         if mixed:
             # A choice moves offsets, whose digits grow up to the payload's, and swaps one width's shape for the other's.
             for name in mixed:
@@ -311,7 +317,7 @@ class Plan:
         """The safetensors header of one file, once every width in it is decided."""
         rows = sorted((entry for entry in self.entries.values() if entry.file == filename),
                       key=lambda entry: entry.offset)
-        if self.undecided and any(entry.name.rpartition(".")[0] in self.undecided for entry in rows):
+        if any(map(self._open, rows)):
             raise ValueError(f"{filename} still has matrices without a width")
         base, header = 8 + self._rooms[filename], {"__metadata__": {"format": "pt"}}
         for entry in rows:
@@ -327,7 +333,7 @@ class Plan:
         if not widths.keys() <= self.undecided:
             raise ValueError(f"widths of their own for decided or unknown modules: {sorted(widths)[:4]}")
         names = [name for name in self.modules if name in widths]
-        old = [self.entries["shared", name] for name in self._names(names)]
+        old = [self.entries[key] for key in self._keys(names)]
         cursor, span = old[0].offset, sum(entry.nbytes for entry in old)
         if len({entry.file for entry in old}) != 1 or old[-1].offset + old[-1].nbytes != cursor + span:
             raise ValueError("a layer's routed experts do not lie together in one file")
@@ -341,7 +347,7 @@ class Plan:
                 cursor += entry.nbytes
         if cursor != old[0].offset + span or {entry.name for entry in placed} != {entry.name for entry in old}:
             raise ValueError("the chosen widths change the size of their layer")
-        self.entries.update({("shared", entry.name): entry for entry in placed})
+        self.entries.update({(entry.kind, entry.name): entry for entry in placed})
         self.undecided -= widths.keys()
 
     def _stack(self, entry):

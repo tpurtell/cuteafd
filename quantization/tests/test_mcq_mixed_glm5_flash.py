@@ -129,7 +129,7 @@ def test_one_run_writes_two_mixes_and_encodes_each_matrix_once_per_width(snapsho
     for package in packages:
         report = cli.verify(recipe, root, device="cpu", codebook=package.name)
         assert report["status"] == "loader-pending" and ("engine_decode_check" in report) == ("3P5" in package.name)
-        assert {row["bits"] for row in report["golden_decode"]} == {*PAIR[packages.index(package)], 4, 6, 8}
+        assert {row["bits"] for row in report["golden_decode"]} == {*PAIR[packages.index(package)], 6, 8}
     with pytest.raises(RuntimeError, match="stopped here"):
         start(tmp_path, "parts", snapshot, PAIR, hooks=dict(group=kill))
     assert json.loads((tmp_path / "parts/journal/frontier.json").read_text())["units"][-1] == "layer-03"
@@ -140,11 +140,8 @@ def test_one_run_writes_two_mixes_and_encodes_each_matrix_once_per_width(snapsho
     whole, parts = evidence(root), evidence(again)
     for layer in range(3, tiny.LAYERS + 1):
         wanted = {(name, row[name]) for row in bits for name in row if f".layers.{layer}." in name}
-        if layer == tiny.LAYERS:
-            assert wanted and {width for _, width in wanted} == {4}                       # the drafter's, once for both
-        else:
-            counts = {str(width): sum(value == width for _, value in wanted) for width in sorted({w for _, w in wanted})}
-            assert whole[f"layer-{layer:02d}"]["expert_encodes"] == parts[f"layer-{layer:02d}"]["expert_encodes"] == counts
+        counts = {str(width): sum(value == width for _, value in wanted) for width in sorted({w for _, w in wanted})}
+        assert whole[f"layer-{layer:02d}"]["expert_encodes"] == parts[f"layer-{layer:02d}"]["expert_encodes"] == counts
         if layer > 3:
             made = [row for row in seen if f".layers.{layer}." in row[0] and row[0] in bits[0]]
             assert len(made) == len(set(made)) and set(made) == wanted
@@ -172,14 +169,12 @@ def test_a_mixed_glm_flash_package(snapshot, tmp_path, monkeypatch, widths, name
     for layer in range(3, tiny.LAYERS + 1):
         rows = {name: value for name, value in bits.items() if f".layers.{layer}." in name}
         assert len(rows) == 3 * tiny.EXPERTS
-        if layer == tiny.LAYERS:
-            assert set(rows.values()) == {4}                             # the drafter's stay at expert_bits
-        else:
-            assert list(rows.values()).count(widths[1]) == higher and set(rows.values()) == set(widths)
-            assert all(rows[name] == rows[name.replace("gate_proj", "up_proj")] for name in rows)
+        # The drafter's (layer LAYERS) too: the same share, chosen from its own Hessians.
+        assert list(rows.values()).count(widths[1]) == higher and set(rows.values()) == set(widths)
+        assert all(rows[name] == rows[name.replace("gate_proj", "up_proj")] for name in rows)
     report = cli.verify(recipe, root, device="cpu")
     assert report["status"] == "loader-pending" and ("engine_decode_check" in report) == (3.5 in widths)
-    assert {row["bits"] for row in report["golden_decode"]} == {*widths, 4, 6, 8}
+    assert {row["bits"] for row in report["golden_decode"]} == {*widths, 6, 8}
 
     with pytest.raises(RuntimeError, match="stopped here"):
         run(tmp_path, "parts", snapshot, widths, hooks=dict(group=kill))

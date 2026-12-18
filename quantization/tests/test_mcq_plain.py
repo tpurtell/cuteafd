@@ -18,12 +18,12 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import allocate, cli, journal as journaling, naming, plain, source as sourcing, verify, writer
+from mcq import allocate, calibrate, cli, journal as journaling, naming, plain, source as sourcing, verify, writer
 from mcq.adapters import Module, glm5_flash
 import file_layout
 import mcq_glm5_flash_tiny as tiny
 
-HIDDEN, VOCAB, EXPERTS, GROUP, LAYERS = 128, 64, 4, 2, 3       # layers 1-2 routed, layer 3 the MTP layer
+HIDDEN, VOCAB, EXPERTS, TOP_K, GROUP, LAYERS = 128, 64, 4, 2, 2, 3       # layers 1-2 routed, layer 3 the MTP layer
 PARTS = ("gate_proj", "up_proj", "down_proj")
 NATIVE_QC = dict(quant_method="fp8", activation_scheme="dynamic", weight_block_size=[128, 128])
 PREFIX = "model.layers."
@@ -118,6 +118,13 @@ class Adapter:
             return []
         return [Module(f"{PREFIX}{layer}.mlp.experts.{expert}.{part}", HIDDEN, HIDDEN, (4,), expert=True)
                 for expert in range(EXPERTS) for part in PARTS]
+
+    def expert_groups(self, unit):
+        """GLM Flash's expert stages, which ``allocate.matrices`` reads each matrix's role from."""
+        if not self._routed(self._layer(unit)):
+            return None
+        return calibrate.ExpertSpec(count=EXPERTS, top_k=TOP_K, width=HIDDEN, group_size=GROUP,
+                                    stages=glm5_flash.EXPERT_STAGES)
 
     def read_plan(self, unit):
         core = sorted((extent for name, extent in self.inventory.items()

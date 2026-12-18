@@ -1,8 +1,9 @@
-"""Routed experts at two widths: in every decoder layer, the matrices with the larger predicted error take the upper one
-(recipe keys ``expert_widths`` and ``expert_target``).
+"""Routed experts at two widths: in every layer with routed experts, a drafter's (MTP) included, the matrices with the
+larger predicted error take the upper one (recipe keys ``expert_widths`` and ``expert_target``).
 
 An expert has two units: gate_proj and up_proj, which always share one width (the kernel reads them together; a family
-without a gate has up_proj alone), and down_proj. The units of a layer are ranked together by the error one use leaves in
+without a gate has up_proj alone), and down_proj. ``matrices`` gives each matrix that role from the adapter's expert stages,
+whatever the family calls it (NemoChonk's w1 is up_proj, its w2 down_proj). The units of a layer are ranked together by the error one use leaves in
 the layer's routed output (``scores``, from ``predict``'s errors of the layer's own Hessians). Every layer raises the same
 share of its matrices, and a target that does not give each of them a whole number is refused. So the size of every layer
 is known before its first encode.
@@ -22,7 +23,7 @@ _EXPERT = re.compile(r"(?:^|\.)experts\.(\d+)\.(\w+)$")
 
 @dataclass(frozen=True)
 class Matrix:
-    """One routed-expert matrix of the decoder."""
+    """One routed-expert matrix. ``part``: its role in the expert, ``PAIR`` or ``DOWN``."""
     name: str
     layer: int
     expert: int
@@ -30,17 +31,27 @@ class Matrix:
     weights: int
 
 
+def roles(stages):
+    """``{part: role}`` from an adapter's expert stages: the parts of the first stage are the pair (or up_proj alone), the
+    last stage's one part is down_proj."""
+    if len(stages) != 2 or not 1 <= len(stages[0]) <= 2 or len(stages[1]) != 1:
+        raise ValueError(f"an expert's widths are for {PAIR[0]} with {PAIR[1]}, and {DOWN[0]}; not the stages {stages}")
+    return dict(zip(stages[0], PAIR[-len(stages[0]):])) | {stages[1][0]: DOWN[0]}
+
+
 def matrices(adapter):
-    """The decoder's routed-expert matrices in plan order. A drafter's experts keep the recipe's ``expert_bits``."""
+    """The routed-expert matrices in plan order, a drafter's included: every layer takes the same mix."""
     rows = []
     for unit in adapter.units():
-        for module in adapter.modules(unit):
-            if not module.expert or module.drafter:
-                continue
+        experts = [module for module in adapter.modules(unit) if module.expert]
+        if not experts:
+            continue
+        role = roles(adapter.expert_groups(unit).stages)
+        for module in experts:
             found = _EXPERT.search(module.name)
-            if found is None or not unit.startswith("layer-"):
-                raise ValueError(f"not a decoder layer's routed-expert matrix: {module.name} in {unit}")
-            rows.append(Matrix(module.name, int(unit.removeprefix("layer-")), int(found[1]), found[2],
+            if found is None or not unit.startswith("layer-") or found[2] not in role:
+                raise ValueError(f"not a layer's routed-expert matrix: {module.name} in {unit}")
+            rows.append(Matrix(module.name, int(unit.removeprefix("layer-")), int(found[1]), role[found[2]],
                                module.in_features * module.stored_out_features))
     return rows
 
