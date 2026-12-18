@@ -1219,10 +1219,44 @@ pub fn deepseek_v4_exl3_catalog_input_with_role(snapshot: &Path, weight_map: &BT
     deepseek_v4_exl3_catalog_input_with_role_checked(snapshot, weight_map, backbone, tiers, checkpoint, routed_only, None)
 }
 
+pub fn deepseek_v4_exl3_catalog_sparse(
+    snapshot: &Path,
+    weight_map: &BTreeMap<String, String>,
+    backbone: RoutedExpertShape,
+    routed_backbone_layers: &[usize],
+    tiers: &[usize],
+    checkpoint: Option<&crate::plan::Checkpoint>,
+) -> Result<OfficialV41Catalog> {
+    deepseek_v4_exl3_catalog_inner(
+        snapshot,
+        weight_map,
+        backbone,
+        tiers,
+        checkpoint,
+        false,
+        None,
+        Some(routed_backbone_layers),
+    )
+}
+
 pub fn deepseek_v4_exl3_catalog_input_with_role_checked(snapshot: &Path, weight_map: &BTreeMap<String, String>,
     backbone: RoutedExpertShape, tiers: &[usize], checkpoint: Option<&crate::plan::Checkpoint>, routed_only: bool,
     checker: Option<crate::families::deepseek_v41::v41_exl3::Exl3NativeHeaderChecker<'_>>)
     -> Result<OfficialV41Catalog> {
+    deepseek_v4_exl3_catalog_inner(snapshot, weight_map, backbone, tiers, checkpoint, routed_only, checker, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deepseek_v4_exl3_catalog_inner(
+    snapshot: &Path,
+    weight_map: &BTreeMap<String, String>,
+    backbone: RoutedExpertShape,
+    tiers: &[usize],
+    checkpoint: Option<&crate::plan::Checkpoint>,
+    routed_only: bool,
+    checker: Option<crate::families::deepseek_v41::v41_exl3::Exl3NativeHeaderChecker<'_>>,
+    routed_backbone_layers: Option<&[usize]>,
+) -> Result<OfficialV41Catalog> {
     let headers = match checkpoint {
         Some(checkpoint) => checkpoint.tensors.iter().map(|tensor| (tensor.shard.clone(), tensor.meta.clone())).collect(),
         None => read_index_headers(snapshot, weight_map)?,
@@ -1236,7 +1270,10 @@ pub fn deepseek_v4_exl3_catalog_input_with_role_checked(snapshot: &Path, weight_
             &default_view
         }
     };
-    let manifest = if routed_only {
+    let manifest = if let Some(layers) = routed_backbone_layers {
+        crate::families::deepseek_v41::v41_exl3::read_deepseek_v4_exl3_manifest_view_sparse(
+            view, backbone, layers, headers.iter().map(|(_, tensor)| tensor), tiers)?
+    } else if routed_only {
         crate::families::deepseek_v41::v41_exl3::read_deepseek_v4_exl3_spark_manifest_view_checked(
             view, backbone, headers.iter().map(|(_, tensor)| tensor), tiers, checker)?
     } else {
@@ -1269,8 +1306,11 @@ pub fn deepseek_v4_exl3_catalog_input_with_role_checked(snapshot: &Path, weight_
                 let numbered = tensor.name.split_once(".experts.").is_some_and(|(_, tail)|
                     tail.split('.').next().is_some_and(|id| id.parse::<usize>().is_ok()));
                 ensure!(
-                    past_backbone || !numbered || (tensor.name.starts_with("model.mtp.")
-                        && manifest.naming != crate::V41Exl3Naming::Ernie55Flash),
+                    past_backbone || !numbered
+                        || (tensor.name.starts_with("model.mtp.")
+                            && manifest.naming != crate::V41Exl3Naming::Ernie55Flash)
+                        || (tensor.name.starts_with("mtp_layers.")
+                            && manifest.naming == crate::V41Exl3Naming::NemoChonk),
                     "routed expert tensor {} is not in the EXL3 storage map",
                     tensor.name
                 );

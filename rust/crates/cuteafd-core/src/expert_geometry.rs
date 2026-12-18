@@ -683,10 +683,14 @@ impl ExpertGeometry {
     }
 
     /// Whether the coordinator's RTX EXL3 routed packages take BF16 token rows (ERNIE's
-    /// latent experts, Qwen4 MoE's experts beside its BF16 router input) rather than
-    /// the FP8 K32 wire rows the shared executor reconstructs BF16 from.
+    /// latent experts, Qwen4 MoE's experts beside its BF16 router input, NemoChonk's
+    /// latent experts) rather than the FP8 K32 wire rows the shared executor reconstructs
+    /// BF16 from.
     pub fn exl3_bf16_input(&self) -> bool {
-        self.same_shape(&Self::ERNIE55_FLASH) || self.same_shape(&Self::QWEN4_MOE)
+        self.same_shape(&Self::ERNIE55_FLASH)
+            || self.same_shape(&Self::QWEN4_MOE)
+            || self.same_shape(&Self::NEMOCHONK_NANO)
+            || self.same_shape(&Self::NEMOCHONK_FLASH)
     }
 
     /// The families whose routed gate / up inputs may rotate in blocks wider than 128 (FITQ format 2), with those
@@ -694,6 +698,8 @@ impl ExpertGeometry {
     /// `export_b12x_dsv4_aot.py`); every other family refuses such a package by name. A planner that charges
     /// Sparks without looking up their package asks `rtx_onboard::require_input_mixes` for that program.
     const WIDE_ROUTED_INPUTS: &[(Self, &'static [usize])] = &[
+        (Self::NEMOCHONK_NANO, &[256]),
+        (Self::NEMOCHONK_FLASH, &[512]),
         (Self::QWEN4_MOE, &[2048]),
         (Self::GLM5_FLASH, &[4096]),
     ];

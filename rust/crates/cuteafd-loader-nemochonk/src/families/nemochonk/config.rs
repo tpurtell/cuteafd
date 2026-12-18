@@ -15,41 +15,78 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 pub use cuteafd_loader_placement::plan::checkpoint::header_policy::{
-    is_nemochonk_config, is_nemochonk_mxfp8_core_config,
+    is_nemochonk_config, is_nemochonk_exl3_config, is_nemochonk_mxfp8_core_config,
 };
 
-/// Active core numerics mode under Operator Ask #301:
+/// Active core numerics mode under Ask #301 (plain checkpoints) and #993 (MC checkpoints):
 /// - `Bf16` (`CORE_VIEW=original` / default): BF16 core as stored on BOTH Nano
 ///   and Flash, ignoring `qscale_weight` (strict `#17030` compliance).
-/// - `Mxfp8W8A8` (`CORE_VIEW=fp8-compact`): opt-in OCP MXFP8 E4M3 + UE8M0 core
-///   transform when the checkpoint declares `quantization` + `qscale_weight`
-///   (Nano); fails closed on checkpoints without `qscale_weight` (Flash).
+/// - `Mxfp8W8A8` (`CORE_VIEW=fp8-compact` on plain Nano): opt-in OCP MXFP8 E4M3 + UE8M0
+///   core transform when the checkpoint declares `quantization` + `qscale_weight`
+///   (Nano); fails closed on plain checkpoints without `qscale_weight` (Flash).
+/// - `Fp8Block128` (`CORE_VIEW=fp8-compact` on MC checkpoints): load-time conversion of the
+///   MC BF16 keep-list to row-major E4M3 + FP32 128x128 block scales (`shared::fp8_load_quant`).
+/// - `Exl3Compact { bits }` (`CORE_VIEW=k8-compact` / `k6-compact` on MC checkpoints):
+///   native EXL3/FITQ trellis storage for the MC keep-list (`bits = 8` or `6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreNumericsMode {
     Bf16,
     Mxfp8W8A8,
+    Fp8Block128,
+    Exl3Compact { bits: u8 },
 }
 
 impl CoreNumericsMode {
     pub fn from_core_view(cfg: &NemoChonkConfig, view: CoreView) -> Result<Self> {
+        Self::from_checkpoint(cfg, false, view)
+    }
+
+    pub fn from_checkpoint(cfg: &NemoChonkConfig, is_mc: bool, view: CoreView) -> Result<Self> {
         match view {
             CoreView::Original => Ok(Self::Bf16),
+            CoreView::Fp8Compact if is_mc => Ok(Self::Fp8Block128),
             CoreView::Fp8Compact => {
                 ensure!(
                     cfg.supports_mxfp8_core(),
                     "NemoChonk CORE_VIEW=fp8-compact requires OCP MXFP8 core quantization metadata \
-                     (qscale_weight) in params.json; this checkpoint has BF16-only core weights (use CORE_VIEW=original)"
+                     (qscale_weight) in params.json on plain checkpoints, or a Multi-Core (MC) checkpoint; \
+                     this checkpoint has BF16-only core weights (use CORE_VIEW=original)"
                 );
                 Ok(Self::Mxfp8W8A8)
             }
-            other => bail!("NemoChonk does not support CORE_VIEW={other}; use original or fp8-compact"),
+            CoreView::K8Compact => {
+                ensure!(
+                    is_mc,
+                    "NemoChonk CORE_VIEW=k8-compact requires a Multi-Core (MC) EXL3/FITQ checkpoint (cuteafd-mc.json)"
+                );
+                Ok(Self::Exl3Compact { bits: 8 })
+            }
+            CoreView::K6Compact => {
+                ensure!(
+                    is_mc,
+                    "NemoChonk CORE_VIEW=k6-compact requires a Multi-Core (MC) EXL3/FITQ checkpoint (cuteafd-mc.json)"
+                );
+                Ok(Self::Exl3Compact { bits: 6 })
+            }
         }
+    }
+
+    pub const fn is_trellis(self) -> bool {
+        matches!(self, Self::Exl3Compact { .. })
+    }
+
+    pub const fn is_block_fp8(self) -> bool {
+        matches!(self, Self::Fp8Block128)
     }
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Bf16 => "bf16",
             Self::Mxfp8W8A8 => "mxfp8-w8a8",
+            Self::Fp8Block128 => "fp8-block128",
+            Self::Exl3Compact { bits: 8 } => "exl3-k8",
+            Self::Exl3Compact { bits: 6 } => "exl3-k6",
+            Self::Exl3Compact { .. } => "exl3-compact",
         }
     }
 }

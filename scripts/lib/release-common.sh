@@ -1465,6 +1465,8 @@ release_config_family() {
   local snapshot="$dir/snapshots/$revision"
   [[ -d "$snapshot" ]] ||
     release_die "model snapshot is missing: $model@$revision is not in the cache (looked for $snapshot); fetch it with: nest hf download $model --revision $revision"
+  [[ "$selected_config" != config.json || -f "$snapshot/config.json" || ! -f "$snapshot/params.json" ]] ||
+    selected_config=params.json
   [[ -f "$snapshot/$selected_config" ]] ||
     release_die "$model@$revision has no $selected_config for CORE_VIEW=$attention (looked for $snapshot/$selected_config); the snapshot is incomplete or the checkpoint has no such view: re-fetch it with nest hf download $model --revision $revision, or choose another CORE_VIEW"
   local described

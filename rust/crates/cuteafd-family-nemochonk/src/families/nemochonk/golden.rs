@@ -1673,7 +1673,11 @@ fn run(args: &GoldenArgs) -> Result<()> {
         "nemochonk-golden requires at least one of --check-headers, --check-memory, --prompts-json, --spec-lossless, --cache-exact"
     );
     cuteafd_bench::context::set_family("nemochonk");
-    let input = PlanInput::open_with_families(&args.serve.snapshot, cuteafd_loader_nemochonk::FAMILIES)?;
+    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+        &args.serve.snapshot,
+        args.serve.engine.core_view,
+    )?;
+    let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
     let cfg = NemoChonkConfig::from_params(&input.checkpoint().config)?;
     let (resolved, prefix) = serve::checked(&args.serve, &input, &cfg)?;
 

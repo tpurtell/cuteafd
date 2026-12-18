@@ -65,6 +65,16 @@ pub fn is_nemochonk_mxfp8_core_config(config: &Value) -> bool {
         && q.get("use_ue8m0_for_qscales").and_then(Value::as_bool) == Some(true)
 }
 
+/// Whether a NemoChonk `params.json` / `config.json` declares EXL3/FITQ quantization metadata.
+pub fn is_nemochonk_exl3_config(config: &Value) -> bool {
+    is_nemochonk_config(config)
+        && config
+            .get("quantization_config")
+            .and_then(|q| q.get("quant_method"))
+            .and_then(Value::as_str)
+            == Some("exl3")
+}
+
 fn has_arch(config: &Value, target: &str) -> bool {
     config
         .get("architectures")
@@ -287,6 +297,9 @@ pub fn fp8_native_tensor(config: &Value, name: &str) -> bool {
             name,
             "mtp.layers.0.mlp.experts.gate_up_proj" | "mtp.layers.0.mlp.experts.down_proj"
         ),
+        // MC NemoChonk `original` keeps MTP routed experts as native MXFP4; `fp8-compact`
+        // converts BF16 core linears only and must leave `mtp_layers.0.experts.*` untouched.
+        Some(HeaderFamily::NemoChonk) => name.starts_with("mtp_layers.0.experts."),
         // Step5 has fp8_mtp_core_qualified() == true, so fp8_native_tensor returns false.
         _ => false,
     }

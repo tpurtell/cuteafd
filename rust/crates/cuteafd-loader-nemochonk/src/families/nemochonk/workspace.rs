@@ -1,9 +1,13 @@
 //! NemoChonk coordinator, MTP, RTX MXFP4, Spark MXFP4, and Pixtral 30L vision
 //! step workspaces. Every allocation has one named owner charged once (`other_bytes == 0`).
 use anyhow::{ensure, Context, Result};
+use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, ProjectionScratchLayout};
+use std::collections::BTreeMap;
 
 use super::cache::{checked_align, product, GdpLayout, PAGE_ROWS};
-use super::config::NemoChonkConfig;
+use super::config::{CoreNumericsMode, NemoChonkConfig};
+use super::core;
+use super::weights::{is_trunk_core, part, share_for_mode, Part, Share};
 
 fn checked_align_1024(bytes: u64) -> Result<u64> {
     bytes
@@ -672,15 +676,207 @@ pub fn spark_mxfp4_workspace(
     .context("NemoChonk Spark MXFP4 workspace sum overflows")
 }
 
-/// 256-byte-aligned per-slot byte stride for one prefill wave's MXFP8 (`Fp8K32`) Spark request plane.
-pub fn spark_wire_request_slot_bytes(cfg: &NemoChonkConfig, unit_rows: u64) -> Result<u64> {
+/// Packed dense trellis scratch sizes for one coordinator rank (`nemochonk.r{g}.trellis.scratch`,
+/// `nemochonk.head.trellis.scratch` on `head_rank`, and `nemochonk.mtp.trellis.scratch` on `head_rank`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrellisScratchBytes {
+    pub body: u64,
+    pub head: u64,
+    pub mtp: u64,
+}
+
+/// Exact dense trellis scratch bytes (`ProjectionScratchLayout::for_exact_core`) for
+/// one coordinator rank's trunk compact core (`body`), vocabulary head (`head` on `head_rank`),
+/// and MTP compact core (`mtp` on `head_rank`). Returns zeroes when `compact_core` is empty.
+pub fn trellis_scratch_bytes(
+    cfg: &NemoChonkConfig,
+    compact_core: &BTreeMap<String, CoreProjection>,
+    rank: usize,
+    ranks: usize,
+    trunk_rows: usize,
+    decode_rows: usize,
+) -> Result<TrellisScratchBytes> {
+    if compact_core.is_empty() {
+        return Ok(TrellisScratchBytes::default());
+    }
+    let mut body: Option<ProjectionScratchLayout> = None;
+    let mut head: Option<ProjectionScratchLayout> = None;
+    let mut mtp: Option<ProjectionScratchLayout> = None;
+    let mode = CoreNumericsMode::Exl3Compact { bits: 6 };
+    let head_gpu = super::weights::head_rank(ranks);
+    let body_rows = trunk_rows.clamp(1, 4096);
+    let head_rows = decode_rows.clamp(1, 4096);
+    for (stem, proj) in compact_core {
+        let Some(p) = part(cfg, &format!("{stem}.weight")) else { continue };
+        let is_mtp = p == Part::MtpCore;
+        let is_head = stem == "output";
+        if !is_mtp && !is_trunk_core(p) {
+            continue;
+        }
+        if (is_mtp || is_head) && rank != head_gpu {
+            continue;
+        }
+        let (local_k, local_n, side) = if is_mtp || is_head {
+            (proj.shape[1], proj.stored_outputs, 1usize)
+        } else {
+            let Some(sh) = share_for_mode(cfg, p, ranks, mode) else { continue };
+            match sh {
+                Share::Whole(owner) if owner != rank => continue,
+                Share::Whole(_) | Share::Replicated => (proj.shape[1], proj.stored_outputs, 1usize),
+                Share::Split => {
+                    let wl = core::weight_layout(proj, rank, ranks)?;
+                    let side = if wl.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input {
+                        2
+                    } else {
+                        1
+                    };
+                    (wl.shape[1], wl.shape[0], side)
+                }
+            }
+        };
+        let rows = if is_mtp || is_head { head_rows } else { body_rows };
+        let width = proj.width();
+        let fused = ProjectionScratchLayout::has_fused_k8_route(local_k, local_n, side, width);
+        let code = proj.codebook.native_name(proj.bits);
+        let layout = ProjectionScratchLayout::for_exact_core(local_k, local_n, rows, fused, code, width)?;
+        let slot = if is_mtp {
+            &mut mtp
+        } else if is_head {
+            &mut head
+        } else {
+            &mut body
+        };
+        match slot {
+            Some(acc) => acc.merge(&layout)?,
+            None => *slot = Some(layout),
+        }
+    }
+    Ok(TrellisScratchBytes {
+        body: body.map_or(Ok(0), |l| l.packed_bytes().map(|b| b as u64))?,
+        head: head.map_or(Ok(0), |l| l.packed_bytes().map(|b| b as u64))?,
+        mtp: mtp.map_or(Ok(0), |l| l.packed_bytes().map(|b| b as u64))?,
+    })
+}
+
+/// Offline RTX EXL3/FITQ routed-expert workspace bound when `s.rtx_expert_workspace` is not
+/// overridden by an installed package manifest (matches `Exl3Tp2::workspace_bytes_for`).
+pub fn rtx_exl3_workspace(
+    cfg: &NemoChonkConfig,
+    expert_width: u64,
+    max_rows: u64,
+) -> Result<u64> {
+    let rows = max_rows.max(80);
+    let latent = u64::try_from(cfg.moe.expert_latent_dim).context("expert_latent_dim overflows u64")?;
+    let topk = u64::try_from(cfg.moe.num_experts_per_tok).context("num_experts_per_tok overflows u64")?;
+    let experts = u64::try_from(cfg.moe.num_experts).context("num_experts overflows u64")?;
+    let routed = product("RTX EXL3 routed rows", &[rows, topk])?;
+    let parts = [
+        // Rotated BF16 latent input + wide-input mix staging.
+        product("RTX EXL3 rotated input", &[rows, latent, 2])?,
+        // FC1 intermediate activations (BF16/FP16) + FC2 per-route partials + FP32 output.
+        product("RTX EXL3 FC1 intermediate", &[routed, expert_width, 2])?,
+        product("RTX EXL3 FC2 partials", &[routed, latent, 2])?,
+        product("RTX EXL3 FP32 output", &[rows, latent, 4])?,
+        // Routing metadata, tile schedules, and trellis LUT (16 KiB).
+        product("RTX EXL3 route indices", &[routed, 4, 4])?,
+        product(
+            "RTX EXL3 expert offsets",
+            &[experts.checked_add(1).context("num_experts + 1 overflows")?, 4, 2],
+        )?,
+        cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES,
+    ];
+    sum_aligned("RTX EXL3 workspace", &parts)
+}
+
+/// Offline MTP EXL3/FITQ expert workspace bound on the head GPU (sized for `DECODE_ROWS`).
+pub fn mtp_exl3_workspace(cfg: &NemoChonkConfig, decode_rows: u64) -> Result<u64> {
+    let expert_width =
+        u64::try_from(cfg.moe.expert_hidden_dim).context("expert_hidden_dim overflows u64")?;
+    rtx_exl3_workspace(cfg, expert_width, decode_rows.max(80))
+}
+
+/// Offline SM121 Spark EXL3/FITQ execution & pinned route staging workspace for one rank
+/// holding `spark_width` intermediate columns across admitted `executions` (using shared
+/// `Exl3SegmentGeometry::for_spark`, BF16 latent ingress, and `LUT_BYTES`).
+pub fn spark_exl3_workspace(
+    cfg: &NemoChonkConfig,
+    spark_width: u32,
+    executions: &cuteafd_core::SparkExecutions,
+) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    use cuteafd_core::spark_executions::Exl3SegmentGeometry;
+    let hidden = u32::try_from(cfg.moe.expert_latent_dim).context("expert_latent_dim overflows u32")?;
+    let experts = u32::try_from(cfg.moe.num_experts).context("num_experts overflows u32")?;
+    let topk = u32::try_from(cfg.moe.num_experts_per_tok).context("num_experts_per_tok overflows u32")?;
+    let segment = Exl3SegmentGeometry::for_spark(hidden, spark_width, topk, experts);
+    let wire_row = u64::from(hidden) * 2; // SparkIngress::Bf16
+    let route_row = u64::from(topk)
+        .checked_mul(8)
+        .context("Spark EXL3 route row bytes overflow")?;
+    let io_row = wire_row
+        .checked_add(route_row)
+        .and_then(|n| n.checked_add(u64::from(hidden) * 2))
+        .context("Spark EXL3 I/O row bytes overflow")?;
+    executions.workspace_bytes(|extent| {
+        let scratch = segment
+            .layout(extent.compiled)
+            .context("NemoChonk Spark EXL3 segment layout overflows")?
+            .1
+            .checked_add(Exl3SegmentGeometry::LUT_BYTES)
+            .context("NemoChonk Spark EXL3 LUT sum overflows")?;
+        let io = u64::from(extent.capacity)
+            .checked_mul(io_row)
+            .context("NemoChonk Spark EXL3 I/O overflows")?;
+        let pinned_staging = u64::from(extent.staging_rows)
+            .checked_mul(route_row)
+            .context("NemoChonk Spark EXL3 route staging overflows")?;
+        Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes {
+            scratch,
+            io,
+            pinned_staging,
+        })
+    })?
+    .context("NemoChonk Spark EXL3 workspace sum overflows")
+}
+
+/// 256-byte-aligned per-slot byte stride for one prefill wave's Spark request plane
+/// (`Fp8K32` for MXFP4 experts, `Bf16` for EXL3/FITQ experts).
+pub fn spark_wire_request_slot_bytes_for(
+    cfg: &NemoChonkConfig,
+    unit_rows: u64,
+    ingress: cuteafd_core::SparkIngress,
+) -> Result<u64> {
     let latent = u64::try_from(cfg.moe.expert_latent_dim).context("expert_latent_dim overflows u64")?;
     ensure!(
         latent > 0 && latent % 32 == 0,
         "NemoChonk expert_latent_dim {latent} must be a positive multiple of 32"
     );
-    let wire_row = latent + latent / 32;
+    let wire_row = match ingress {
+        cuteafd_core::SparkIngress::Fp8K32 => latent + latent / 32,
+        cuteafd_core::SparkIngress::Bf16 => latent * 2,
+        other => anyhow::bail!("unsupported NemoChonk Spark ingress {other:?}"),
+    };
     checked_align(product("Spark in-place wire request slot", &[unit_rows, wire_row])?)
+}
+
+/// 256-byte-aligned per-slot byte stride for one prefill wave's MXFP8 (`Fp8K32`) Spark request plane.
+pub fn spark_wire_request_slot_bytes(cfg: &NemoChonkConfig, unit_rows: u64) -> Result<u64> {
+    spark_wire_request_slot_bytes_for(cfg, unit_rows, cuteafd_core::SparkIngress::Fp8K32)
+}
+
+/// Logical 64 KiB-aligned device region shared by all prefill `RequestPlane` slots (one RDMA MR).
+pub fn spark_wire_request_logical_bytes_for(
+    cfg: &NemoChonkConfig,
+    unit_rows: u64,
+    waves: u64,
+    ingress: cuteafd_core::SparkIngress,
+) -> Result<u64> {
+    if waves == 0 || unit_rows == 0 {
+        return Ok(0);
+    }
+    let slot = spark_wire_request_slot_bytes_for(cfg, unit_rows, ingress)?;
+    let raw = product("Spark in-place wire request region", &[slot, waves])?;
+    raw.checked_next_multiple_of(cuteafd_core::aligned_device::DEVICE_ALIGN_64K_U64)
+        .context("NemoChonk Spark in-place wire request logical extent overflows")
 }
 
 /// Logical 64 KiB-aligned device region shared by all prefill `RequestPlane` slots (one RDMA MR).
@@ -689,13 +885,22 @@ pub fn spark_wire_request_logical_bytes(
     unit_rows: u64,
     waves: u64,
 ) -> Result<u64> {
-    if waves == 0 || unit_rows == 0 {
+    spark_wire_request_logical_bytes_for(cfg, unit_rows, waves, cuteafd_core::SparkIngress::Fp8K32)
+}
+
+/// Raw physical `cudaMalloc` bytes charged for `nemochonk.r0.spark.wire` via `Allocation::aligned_64k`.
+pub fn spark_wire_request_bytes_for(
+    cfg: &NemoChonkConfig,
+    unit_rows: u64,
+    waves: u64,
+    ingress: cuteafd_core::SparkIngress,
+) -> Result<u64> {
+    let logical = spark_wire_request_logical_bytes_for(cfg, unit_rows, waves, ingress)?;
+    if logical == 0 {
         return Ok(0);
     }
-    let slot = spark_wire_request_slot_bytes(cfg, unit_rows)?;
-    let raw = product("Spark in-place wire request region", &[slot, waves])?;
-    raw.checked_next_multiple_of(cuteafd_core::aligned_device::DEVICE_ALIGN_64K_U64)
-        .context("NemoChonk Spark in-place wire request logical extent overflows")
+    cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(logical)
+        .map_err(|e| anyhow::anyhow!("NemoChonk Spark in-place wire request raw backing: {e}"))
 }
 
 /// Raw physical `cudaMalloc` bytes charged for `nemochonk.r0.spark.wire` via `Allocation::aligned_64k`.
@@ -704,12 +909,7 @@ pub fn spark_wire_request_bytes(
     unit_rows: u64,
     waves: u64,
 ) -> Result<u64> {
-    let logical = spark_wire_request_logical_bytes(cfg, unit_rows, waves)?;
-    if logical == 0 {
-        return Ok(0);
-    }
-    cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(logical)
-        .map_err(|e| anyhow::anyhow!("NemoChonk Spark in-place wire request raw backing: {e}"))
+    spark_wire_request_bytes_for(cfg, unit_rows, waves, cuteafd_core::SparkIngress::Fp8K32)
 }
 
 /// Exact Pixtral 30L vision scratch bytes for `merged` tokens (`55 x 55 = 3025` max)

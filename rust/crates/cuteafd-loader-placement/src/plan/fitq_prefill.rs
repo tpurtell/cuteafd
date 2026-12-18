@@ -72,6 +72,61 @@ impl Request {
             })),
         }
     }
+    /// What Spark routed experts run for a specific EXL3 tier pair and activation (#31367):
+    /// - `auto` selects Spark A16 (`Policy::Exact`) for general FITQ pairs including `2.5+3.5`
+    ///   and for ungated experts, while preserving eligible legacy FITQ Q `2`/`3`/`2+3`
+    ///   (plus legacy SyAv `2+3` and split `4+6`) A8 where the package ships A8.
+    /// - `int8` refuses (`Err`) whenever Spark A8 is unsupported for the pair, activation,
+    ///   codebook, or package.
+    /// - `exact` is always A16 (`Policy::Exact`).
+    pub fn routed_for_spark_tiers(
+        self,
+        codebook: Option<cuteafd_loader_io::Exl3Codebook>,
+        tiers: &[usize],
+        is_gated: bool,
+        ships_a8: bool,
+    ) -> anyhow::Result<Policy> {
+        use cuteafd_loader_io::formats::exl3_storage::{fitq_supports_spark_a8, tier_tag};
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
+        if self == Self::Exact {
+            return Ok(Policy::Exact);
+        }
+        let fitq_a8_eligible = codebook != Some(Fitq) || fitq_supports_spark_a8(tiers);
+        let runs = ships_a8
+            && is_gated
+            && fitq_a8_eligible
+            && codebook.is_some_and(|c| matches!(c, Fitq | Mul1));
+        match self {
+            Self::Exact => Ok(Policy::Exact),
+            Self::Auto if runs && codebook.is_some_and(|c| AUTO_INT8.contains(&c)) => {
+                Ok(Policy::Int8)
+            }
+            Self::Auto => Ok(Policy::Exact),
+            Self::Int8 if runs => Ok(Policy::Int8),
+            Self::Int8 => {
+                let why = match codebook {
+                    None => "this launch runs no EXL3 experts".into(),
+                    Some(Fitq) if !is_gated => format!(
+                        "ungated FITQ K{} Spark routed experts run A16 only (no Spark A8 kernel)",
+                        tier_tag(tiers)
+                    ),
+                    Some(Fitq) if !fitq_a8_eligible => format!(
+                        "general FITQ K{} Spark routed experts run A16 only (Spark A8 is restricted to legacy Q 2/3/2+3, SyAv 2+3 and split 4+6)",
+                        tier_tag(tiers)
+                    ),
+                    Some(c) if !is_gated => format!(
+                        "ungated {} Spark routed experts run A16 only",
+                        c.marker().to_uppercase()
+                    ),
+                    Some(c) => format!(
+                        "the {} expert package this layout runs has none",
+                        c.marker().to_uppercase()
+                    ),
+                };
+                Err(no_int8(&why))
+            }
+        }
+    }
     /// The request of a DeepSeek V4.1 launch with `sparks` Sparks (0: none). `auto` is int8 without Sparks only: the
     /// int8 kernel takes 12 to 20 % less time on RTX, but on Sparks from 5 % less to 18 % more, and one mode serves the
     /// whole launch.
@@ -386,6 +441,95 @@ mod tests {
         }
         for policy in [Request::Auto, Request::Int8, Request::Exact] {
             check_spark_replies(policy, Some(Fitq), true, Bf16).unwrap();
+        }
+    }
+
+    /// Locked contract (#31367): `auto` selects Spark A16 for general FITQ pairs including
+    /// `2.5+3.5` (and for ungated experts), preserves eligible legacy Q `2`/`3`/`2+3` A8
+    /// where supported, and rejects forced `EXL3_PREFILL=int8` wherever unsupported.
+    #[test]
+    fn spark_a16_auto_for_general_fitq_preserves_legacy_q_and_refuses_forced_a8() {
+        use cuteafd_loader_io::formats::exl3_storage::{
+            FITQ_Q2K2, FITQ_Q2K3, FITQ_Q2K3P5, FITQ_Q3K2, FITQ_Q3K2P5, FITQ_Q3K2P5_Q2K3P5_TIERS,
+            FITQ_Q3K3, FITQ_Q3K4P5, FITQ_Q2_TIERS, FITQ_Q3_TIERS, FITQ_SPLIT_TIERS,
+            FITQ_SYAV_T2P5_TIERS, FITQ_SYAV_TIERS,
+        };
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mcg, Mul1};
+
+        // General / half-step FITQ pairs including 2.5+3.5: auto -> A16, forced int8 -> Err.
+        for tiers in [
+            &FITQ_Q3K2P5_Q2K3P5_TIERS[..],
+            &[FITQ_Q3K2P5][..],
+            &[FITQ_Q2K3P5][..],
+            &[FITQ_Q3K2P5, FITQ_Q3K3][..],
+            &[3, FITQ_Q2K3P5][..],
+            &[4, FITQ_Q3K4P5][..],
+            &FITQ_SYAV_T2P5_TIERS[..],
+        ] {
+            for is_gated in [true, false] {
+                for ships_a8 in [true, false] {
+                    assert_eq!(
+                        Request::Auto.routed_for_spark_tiers(Some(Fitq), tiers, is_gated, ships_a8).unwrap(),
+                        Policy::Exact,
+                        "auto must select Spark A16 for FITQ {tiers:?} gated={is_gated} ships_a8={ships_a8}"
+                    );
+                    assert_eq!(
+                        Request::Exact.routed_for_spark_tiers(Some(Fitq), tiers, is_gated, ships_a8).unwrap(),
+                        Policy::Exact,
+                    );
+                    let err = Request::Int8
+                        .routed_for_spark_tiers(Some(Fitq), tiers, is_gated, ships_a8)
+                        .unwrap_err()
+                        .to_string();
+                    assert!(
+                        err.contains("EXL3_PREFILL=int8") && err.contains("A16 only"),
+                        "forced int8 must be refused for FITQ {tiers:?} gated={is_gated}: {err}"
+                    );
+                }
+            }
+        }
+
+        // Legacy Q3/Q2 2/3/2+3, SyAv 2+3, split 4+6: gated + ships_a8 preserves A8;
+        // ungated (NemoChonk) selects A16 under auto and refuses forced int8.
+        for tiers in [
+            &FITQ_Q3_TIERS[..],
+            &[FITQ_Q3K2][..],
+            &[FITQ_Q3K3][..],
+            &FITQ_Q2_TIERS[..],
+            &[FITQ_Q2K2][..],
+            &[FITQ_Q2K3][..],
+            &FITQ_SYAV_TIERS[..],
+            &FITQ_SPLIT_TIERS[..],
+        ] {
+            assert_eq!(
+                Request::Auto.routed_for_spark_tiers(Some(Fitq), tiers, true, true).unwrap(),
+                Policy::Int8,
+                "legacy gated FITQ {tiers:?} preserves A8 when package ships A8"
+            );
+            assert_eq!(
+                Request::Int8.routed_for_spark_tiers(Some(Fitq), tiers, true, true).unwrap(),
+                Policy::Int8,
+            );
+            assert_eq!(
+                Request::Auto.routed_for_spark_tiers(Some(Fitq), tiers, true, false).unwrap(),
+                Policy::Exact,
+            );
+            assert!(Request::Int8.routed_for_spark_tiers(Some(Fitq), tiers, true, false).is_err());
+            // Ungated (NemoChonk): auto -> A16, forced int8 -> Err even on legacy tiers.
+            assert_eq!(
+                Request::Auto.routed_for_spark_tiers(Some(Fitq), tiers, false, true).unwrap(),
+                Policy::Exact,
+            );
+            assert!(Request::Int8.routed_for_spark_tiers(Some(Fitq), tiers, false, true).is_err());
+        }
+
+        // Non-FITQ codebooks on ungated experts also select A16 / refuse forced int8.
+        for codebook in [Some(Mul1), Some(Mcg), None] {
+            assert_eq!(
+                Request::Auto.routed_for_spark_tiers(codebook, &[4, 5], false, true).unwrap(),
+                Policy::Exact,
+            );
+            assert!(Request::Int8.routed_for_spark_tiers(codebook, &[4, 5], false, true).is_err());
         }
     }
 }

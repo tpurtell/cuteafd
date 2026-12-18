@@ -18,12 +18,12 @@
 use super::{
     experts::RoutedExperts,
     layers::{
-        project_linear, run_dsa_attention, run_dsa_records_only, upload_rotated_inputs, DsaBatch,
-        LocalLatentCoord, SLOT_EH_IN,
+        project_head, project_linear, run_dsa_attention, run_dsa_records_only,
+        upload_rotated_inputs, CompactOverrides, DsaBatch, LocalLatentCoord, SLOT_EH_IN,
     },
     programs::{MtpPrograms, PhasePrograms},
     state::indexer_page_slices,
-    weights::{MtpCoreWeights, RankWeights},
+    weights::{LinearWeight, MtpCoreWeights, RankWeights},
     workspace::Workspace,
 };
 use crate::shared::{
@@ -39,8 +39,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{DraftRecords, DraftSpecies, GqaPlaneKvLayout, GqaRowKvLayout, KvRecords};
 use cuteafd_engine::prefix::{DraftPageAttachment, DraftPageId, TailCopy};
 use cuteafd_ffi::{
-    nemochonk::{AddRmsNormBatch, NemoChonkProjectionOutput},
-    CuteafdDeviceBuffer as Buffer, NativeLibrary,
+    nemochonk::AddRmsNormBatch, CuteafdDeviceBuffer as Buffer, NativeLibrary,
 };
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_nemochonk::families::nemochonk::{cache, config::NemoChonkConfig};
@@ -450,8 +449,9 @@ fn layout_identity(cfg: &NemoChonkConfig, draft_row: GqaRowKvLayout, pool_pages:
 pub struct Target<'r, 'a> {
     pub library: &'a NativeLibrary,
     pub decode_phase: &'r PhasePrograms<'a>,
+    pub target_weights: &'r RankWeights<'a>,
     pub embedding: &'r TokenEmbedding<'a>,
-    pub head_weight: Buffer,
+    pub head_weight: LinearWeight,
     pub logits: Buffer,
     pub vocab: usize,
     /// Target decode workspace final-normed hidden rows (`x`) from the last verify/decode step.
@@ -488,7 +488,7 @@ fn gather(inputs: &[Input]) -> Vec<(Input, usize, usize)> {
 /// Native 1-layer MoE MTP executor mounted on GPU 0.
 pub struct NemoChonkMtp<'a> {
     pub pages: Rc<MtpPages<'a>>,
-    _weights: RankWeights<'a>,
+    weights: RankWeights<'a>,
     core: MtpCoreWeights,
     progs: MtpPrograms<'a>,
     ws: Workspace<'a>,
@@ -519,13 +519,20 @@ impl<'a> NemoChonkMtp<'a> {
         })?;
         Ok(Self {
             pages,
-            _weights: weights,
+            weights,
             core,
             progs,
             ws,
             cfg: cfg.clone(),
             context,
         })
+    }
+
+    fn compact(&self) -> CompactOverrides<'_, 'a> {
+        CompactOverrides {
+            trellis: self.progs.trellis.as_ref(),
+            block_fp8: self.progs.block_fp8.as_ref(),
+        }
     }
 
     pub fn capture_rows(&self, first: usize, rows: usize) -> Result<Buffer> {
@@ -616,6 +623,8 @@ impl<'a> NemoChonkMtp<'a> {
             lib.copy_d2d_2d_async(eh_right, 2 * pitch, extra, pitch, pitch, rows, stream)?;
             project_linear(
                 t.decode_phase,
+                &self.weights,
+                self.compact(),
                 &self.ws,
                 rows,
                 t.sm_count,
@@ -670,6 +679,8 @@ impl<'a> NemoChonkMtp<'a> {
             run_dsa_records_only(
                 &self.cfg,
                 t.decode_phase,
+                &self.weights,
+                self.compact(),
                 &self.progs.kv_write,
                 &self.ws,
                 &self.core.dsa,
@@ -709,6 +720,8 @@ impl<'a> NemoChonkMtp<'a> {
             run_dsa_attention(
                 &self.cfg,
                 t.decode_phase,
+                &self.weights,
+                self.compact(),
                 &self.progs.kv_write,
                 &self.progs.sparse_mqa,
                 &self.ws,
@@ -761,6 +774,8 @@ impl<'a> NemoChonkMtp<'a> {
         LocalLatentCoord::run(
             &self.cfg,
             t.decode_phase,
+            &self.weights,
+            self.compact(),
             &self.ws,
             self.core.moe,
             experts,
@@ -801,10 +816,18 @@ impl<'a> NemoChonkMtp<'a> {
             "NemoChonk MTP logits buffer smaller than {rows} x {}",
             t.vocab
         );
-        let head = t
-            .decode_phase
-            .bf16(d, t.vocab, NemoChonkProjectionOutput::F32)?;
-        unsafe { head.launch(rows, x, t.head_weight, t.logits, stream)? };
+        unsafe {
+            project_head(
+                t.decode_phase,
+                t.target_weights,
+                &self.ws,
+                rows,
+                t.head_weight,
+                x,
+                t.logits,
+                stream,
+            )?;
+        }
         Ok(DeviceLogits {
             ptr: t.logits.ptr,
             rows,

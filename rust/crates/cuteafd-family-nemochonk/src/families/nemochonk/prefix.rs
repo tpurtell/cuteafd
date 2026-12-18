@@ -127,6 +127,8 @@ pub fn family_layout(
     let mode_tag = match core_mode {
         CoreNumericsMode::Bf16 => 0u64,
         CoreNumericsMode::Mxfp8W8A8 => 1u64,
+        CoreNumericsMode::Fp8Block128 => 2u64,
+        CoreNumericsMode::Exl3Compact { bits } => 0x100u64 | u64::from(bits),
     };
     let identity = PrefixIdentity::new(
         "nemochonk_gdp_f32_v1",

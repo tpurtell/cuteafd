@@ -1795,6 +1795,8 @@ config_path = os.environ["STUB_CONFIG_PATH"]
 if value("--core-view") in ("k6-compact", "k8-compact"):
     bits = value("--core-view")[1]
     config_path = os.path.join(os.path.dirname(config_path), f"config.k{bits}.json")
+elif not os.path.exists(config_path) and os.path.exists(os.path.join(os.path.dirname(config_path), "params.json")):
+    config_path = os.path.join(os.path.dirname(config_path), "params.json")
 described = subprocess.check_output([sys.executable, os.environ["STUB_FAMILY_READER"], config_path], text=True).split()
 family, _, first, last = described
 ranks = int(os.environ["STUB_PREFERRED_RANKS"] if os.environ["STUB_FORCE_PREFERRED"] else value("--spark-ranks", os.environ["STUB_PREFERRED_RANKS"]))
@@ -6166,3 +6168,70 @@ def test_nemochonk_host_cache_bytes_defaults_zero_and_forwards_explicit_override
     eserve = next(line for line in elines if "serve-nemochonk --snapshot" in line)
     assert _kv_flag(eplan, "--host-cache-bytes") == "1GiB", eplan
     assert _kv_flag(eserve, "--host-cache-bytes") == "1GiB", eserve
+
+
+@pytest.mark.parametrize("core_view,config_file,exl3_prefill", [
+    ("original", "config.json", "auto"),
+    ("fp8-compact", "config.json", "exact"),
+    ("k8-compact", "config.k8.json", "auto"),
+    ("k6-compact", "config.k6.json", "exact"),
+])
+def test_nemochonk_mc_core_view_and_exl3_prefill_dispatch(tmp_path, core_view, config_file, exl3_prefill):
+    """#993: NemoChonk MC checkpoints forward all four CORE_VIEW selectors and EXL3_PREFILL
+    to plan, serve-nemochonk, and Spark expert workers."""
+    cfg = _nemochonk_config(with_mtp=True)
+    cfg["dim"] = 5632
+    cfg["hidden_dim"] = 22528
+    cfg["n_heads"] = 32
+    cfg["gdp"]["n_qk_heads"] = 40
+    cfg["gdp"]["n_v_heads"] = 40
+    cfg["moe"]["expert_latent_dim"] = 1536
+    cfg["moe"]["expert_hidden_dim"] = 7168
+    ckpt = tmp_path / "nemochonk_mc_ckpt"
+    ckpt.mkdir(parents=True)
+    for name in ("config.json", "config.k8.json", "config.k6.json"):
+        (ckpt / name).write_text(json.dumps(cfg))
+    (ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    assert (ckpt / config_file).is_file()
+    keys = (
+        "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\n"
+        f"CORE_VIEW={core_view}\nEXL3_PREFILL={exl3_prefill}\n"
+    )
+    result = _family_launch_result(
+        tmp_path, cfg, "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQp-K2.75-MC", keys,
+        extra_args=("--wip", "nemochonk-mc-test"), checkpoint_source=ckpt,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan " in line)
+    serve = next(line for line in lines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(plan, "--core-view") == core_view, plan
+    assert _kv_flag(serve, "--core-view") == core_view, serve
+    if exl3_prefill == "auto":
+        assert "--exl3-prefill" not in shlex.split(plan), plan
+    else:
+        assert _kv_flag(plan, "--exl3-prefill") == exl3_prefill, plan
+    assert f"CUTEAFD_EXL3_PREFILL={exl3_prefill}" in serve, serve
+    spark_lines = [line for line in lines if "cuteafd-spark-expert-h" in line and "expertd" in line]
+    assert spark_lines, result.stderr
+    for sline in spark_lines:
+        assert f"--core-view {core_view}" in sline, sline
+
+
+def test_nemochonk_params_json_only_snapshot_resolves_without_config_json(tmp_path):
+    """Real Mistral NemoChonk snapshots ship params.json without config.json."""
+    cfg = _nemochonk_config(with_mtp=True)
+    ckpt = tmp_path / "nemochonk_params_only"
+    ckpt.mkdir(parents=True)
+    (ckpt / "params.json").write_text(json.dumps(cfg))
+    (ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    result = _family_launch_result(
+        tmp_path, cfg, NEMOCHONK_MODEL, NEMOCHONK_KEYS,
+        extra_args=("--wip", "nemochonk-params-test"), checkpoint_source=ckpt,
+    )
+    assert result.returncode == 0, result.stderr
+    assert any("serve-nemochonk --snapshot" in line for line in result.stderr.splitlines()), result.stderr

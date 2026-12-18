@@ -402,7 +402,7 @@ fn exl3_activation(activation: cuteafd_core::FfnActivation) -> Result<&'static s
         cuteafd_core::FfnActivation::Situ { .. } => "situ",
         cuteafd_core::FfnActivation::SwigluOai { .. } => "swigluoai",
         cuteafd_core::FfnActivation::Relu2 => "relu2",
-        cuteafd_core::FfnActivation::ClampedRelu2 { .. } => anyhow::bail!("clamped_relu2 is not supported by EXL3 expert packages"),
+        cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
         // Ling once0-v1 banks: the plain W4A16 SiLU epilogue, no limit.
         cuteafd_core::FfnActivation::SiluFp32Once => "silu",
     })
@@ -466,7 +466,7 @@ impl Manifest {
         }
     }
     fn is_gated(&self) -> bool {
-        self.activation.as_deref() != Some("relu2")
+        !matches!(self.activation.as_deref(), Some("relu2" | "clamped_relu2"))
     }
     fn fc2_dtype(&self) -> Result<PartialFc2Dtype> {
         match self.fc2_dtype.as_deref() {

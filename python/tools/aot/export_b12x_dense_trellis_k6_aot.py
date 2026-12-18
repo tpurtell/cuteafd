@@ -307,7 +307,54 @@ V41_SHAPES = (
     *((*shape, 4) for shape in _V41_MTP_DENSE),
     *((*shape, 3) for shape in _V41_MTP_DENSE),
 )
-FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES, "v41": V41_SHAPES}
+# NemoChonk Flash (dim=5632, dense=22528, shared=7168, dsa_q=8192, dsa_kv=256,
+# gdp_q=5120, gdp_k=15360, gdp_v=7680, gdp_o=2560, vocab=262144) and Nano (dim=3072,
+# dense=12288, shared=4096, dsa_q=4096, dsa_kv=256, gdp_q=3072, gdp_k=9216,
+# gdp_v=4608, gdp_o=1536, vocab=262144) MC compact cores (#993): GDP wq/wk/wv remain
+# independently calibrated projections; every TP1 and TP2 shape is H128-aligned.
+NEMOCHONK_SHAPES = (
+    # Flash TP1 / TP2
+    ("nemochonk_flash_gdp_q", 5632, 5120, 1),
+    ("nemochonk_flash_gdp_q_tp2", 5632, 2560, 1),
+    ("nemochonk_flash_gdp_k", 5632, 15360, 1),
+    ("nemochonk_flash_gdp_k_tp2", 5632, 7680, 1),
+    ("nemochonk_flash_gdp_v_tp2", 5632, 3840, 1),
+    ("nemochonk_flash_gdp_wo_gate_tp2", 5632, 1280, 1),
+    ("nemochonk_flash_gdp_o", 2560, 5632, 1),
+    ("nemochonk_flash_gdp_o_tp2", 1280, 5632, 2),
+    ("nemochonk_flash_dsa_q", 5632, 8192, 1),
+    ("nemochonk_flash_dsa_kv", 5632, 256, 1),
+    ("nemochonk_flash_dsa_o", 8192, 5632, 1),
+    ("nemochonk_flash_dense_up", 5632, 22528, 1),
+    ("nemochonk_flash_dense_up_tp2", 5632, 11264, 1),
+    ("nemochonk_flash_dense_down", 22528, 5632, 1),
+    ("nemochonk_flash_dense_down_tp2", 11264, 5632, 2),
+    ("nemochonk_flash_shared_up", 5632, 7168, 1),
+    ("nemochonk_flash_shared_up_tp2", 5632, 3584, 1),
+    ("nemochonk_flash_shared_down", 7168, 5632, 1),
+    ("nemochonk_flash_shared_down_tp2", 3584, 5632, 2),
+    ("nemochonk_flash_lm_head", 5632, 262144, 1),
+    # Nano TP1 / TP2
+    ("nemochonk_nano_gdp_q", 3072, 3072, 1),
+    ("nemochonk_nano_gdp_q_tp2", 3072, 1536, 1),
+    ("nemochonk_nano_gdp_k", 3072, 9216, 1),
+    ("nemochonk_nano_gdp_k_tp2", 3072, 4608, 1),
+    ("nemochonk_nano_gdp_v_tp2", 3072, 2304, 1),
+    ("nemochonk_nano_gdp_wo_gate_tp2", 3072, 768, 1),
+    ("nemochonk_nano_gdp_o", 1536, 3072, 1),
+    ("nemochonk_nano_gdp_o_tp2", 768, 3072, 2),
+    ("nemochonk_nano_dsa_q", 3072, 4096, 1),
+    ("nemochonk_nano_dsa_kv", 3072, 256, 1),
+    ("nemochonk_nano_dsa_o", 4096, 3072, 1),
+    ("nemochonk_nano_dense_up", 3072, 12288, 1),
+    ("nemochonk_nano_dense_up_tp2", 3072, 6144, 1),
+    ("nemochonk_nano_dense_down", 12288, 3072, 1),
+    ("nemochonk_nano_dense_down_tp2", 6144, 3072, 2),
+    ("nemochonk_nano_shared_up_tp2", 3072, 2048, 1),
+    ("nemochonk_nano_shared_down_tp2", 2048, 3072, 2),
+    ("nemochonk_nano_lm_head", 3072, 262144, 1),
+)
+FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES, "ergo": ERGO_SHAPES, "qwen4moe": QWEN4MOE_SHAPES, "v41": V41_SHAPES, "nemochonk": NEMOCHONK_SHAPES}
 F32_OUTPUTS = (262144, 163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416, 248320, 129280, 64640)
 F32_GEOMETRIES = frozenset({(4096, 8192, 2), (2048, 8192, 2), (16384, 8192, 2)})
 
@@ -338,7 +385,7 @@ def shapes_for(families):
     for family in families:
         for item in (*FAMILY_SHAPES[family], *(tuple((*shape[:4], 8) for shape in FAMILY_SHAPES[family] if _bits(shape) == 6)
                                                 if family in ("kimik3", "glm", "glmf", "muse", "step5", "inkling2", "hy4f", "hy4", "ernie55f", "ergo",
-                                                              "qwen4moe") else ())):
+                                                              "qwen4moe", "nemochonk") else ())):
             if _key(item) not in seen:
                 result.append(item)
                 seen.add(_key(item))
@@ -408,7 +455,7 @@ INKLING_TARGET_F32_GEOMETRIES = frozenset(
 # fused K8 program (and its live twin) once the pinned tree compiles it, exactly
 # as MCG/MUL1 do; until then they run the unfused three-program path.
 FITQ_DENSE_CODES = {6: ("fitq_t6", "fitq_q4k6"), 8: ("fitq_plain8",)}
-FITQ_DENSE_FAMILIES = ("glmf", "qwen4moe")
+FITQ_DENSE_FAMILIES = ("glmf", "qwen4moe", "nemochonk")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 
 
@@ -419,12 +466,34 @@ WIDE_INPUTS = {"qwen4moe": {"qwen4moe_qkv": 2048, "qwen4moe_gdn_z": 2048, "qwen4
                             "qwen4moe_index_qk": 2048, "qwen4moe_lm_head": 2048},
                "glmf": {"glmf_kda_qkv": 4096, "glmf_kda_qkv_tp2": 4096, "glmf_q_a": 4096, "glmf_kv_a": 4096,
                         "glmf_q_b": 512, "glmf_q_b_tp2": 512, "glmf_dense_gate_up": 4096, "glmf_dense_gate_up_tp2": 4096,
-                        "glmf_shared_gate_up": 4096, "glmf_shared_gate_up_tp2": 4096, "glmf_lm_head": 4096}}
+                        "glmf_shared_gate_up": 4096, "glmf_shared_gate_up_tp2": 4096, "glmf_lm_head": 4096},
+               "nemochonk": {
+                   "nemochonk_flash_gdp_q": 512, "nemochonk_flash_gdp_q_tp2": 512,
+                   "nemochonk_flash_gdp_k": 512, "nemochonk_flash_gdp_k_tp2": 512,
+                   "nemochonk_flash_gdp_v_tp2": 512, "nemochonk_flash_gdp_wo_gate_tp2": 512,
+                   "nemochonk_flash_gdp_o": 512,
+                   "nemochonk_flash_dsa_q": 512, "nemochonk_flash_dsa_kv": 512, "nemochonk_flash_dsa_o": 4096,
+                   "nemochonk_flash_dense_up": 512, "nemochonk_flash_dense_up_tp2": 512,
+                   "nemochonk_flash_shared_up": 512, "nemochonk_flash_shared_up_tp2": 512,
+                   "nemochonk_flash_lm_head": 512,
+                   "nemochonk_nano_gdp_q": 1024, "nemochonk_nano_gdp_q_tp2": 1024,
+                   "nemochonk_nano_gdp_k": 1024, "nemochonk_nano_gdp_k_tp2": 1024,
+                   "nemochonk_nano_gdp_v_tp2": 1024, "nemochonk_nano_gdp_wo_gate_tp2": 1024,
+                   "nemochonk_nano_gdp_o": 512,
+                   "nemochonk_nano_dsa_q": 1024, "nemochonk_nano_dsa_kv": 1024, "nemochonk_nano_dsa_o": 4096,
+                   "nemochonk_nano_dense_up": 1024, "nemochonk_nano_dense_up_tp2": 1024,
+                   "nemochonk_nano_shared_up_tp2": 1024,
+                   "nemochonk_nano_lm_head": 1024,
+               }}
 
 
 # Wide shapes whose launch reads rows no other matrix reads: they rotate (and quantize) for themselves. The matrices of
 # every other wide shape read one layer's rows together, so their programs take rows that one launch prepared for all.
-WIDE_ALONE = frozenset({"qwen4moe_lm_head", "glmf_q_b", "glmf_q_b_tp2", "glmf_lm_head"})
+WIDE_ALONE = frozenset({
+    "qwen4moe_lm_head", "glmf_q_b", "glmf_q_b_tp2", "glmf_lm_head",
+    "nemochonk_flash_gdp_o", "nemochonk_flash_dsa_o", "nemochonk_flash_lm_head",
+    "nemochonk_nano_gdp_o", "nemochonk_nano_dsa_o", "nemochonk_nano_lm_head",
+})
 # The shared experts' gate and up: the launch that rotates their rows also stores the mix the routed experts read.
 WIDE_ROUTED_MIX = frozenset({"qwen4moe_kv_shared_gate_up", "glmf_shared_gate_up", "glmf_shared_gate_up_tp2"})
 

@@ -7,8 +7,12 @@ use crate::shared::{
 };
 use anyhow::{Context, Result};
 use cuteafd_api::openai::{chat::mistral::MistralEncoding, ModelEncoding, ModelProfile, NativeRequest};
-use cuteafd_loader_nemochonk::families::nemochonk::config::NemoChonkConfig;
-use cuteafd_loader_placement::placement::OnboardSetting;
+use cuteafd_loader_nemochonk::families::nemochonk::{config::NemoChonkConfig, weights::RoutedBackend};
+use cuteafd_loader_placement::{
+    formats::fp8_experts::ExpertFormat,
+    placement::OnboardSetting,
+    plan::checkpoint::CheckpointView,
+};
 use cuteafd_loader_plan::plan::PlanInput;
 use std::{
     net::SocketAddr,
@@ -63,27 +67,57 @@ pub(super) fn checked(
     input: &PlanInput,
     cfg: &NemoChonkConfig,
 ) -> Result<(options::Resolved, PrefixArgs)> {
-    let has_mtp = cfg.mtp.is_some() && input.checkpoint().contains_tensor("mtp_linear.weight");
-    let resolved = options::resolve(&args.engine, cfg, has_mtp, args.peers.len())?;
+    let checkpoint = input.checkpoint();
+    let is_mc = checkpoint.view.as_ref().is_some_and(|v| v.is_mc());
+    if let Some(rr) = checkpoint.view.as_ref().and_then(|v| v.reply_ref()) {
+        cuteafd_loader_nemochonk::families::nemochonk::reply_ref::validate_reply_ref(cfg, rr)?;
+    }
+    let has_mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
+    let catalog = input.expert_catalog().ok();
+    let (has_supported_experts, routed_backend) = match catalog {
+        Some(c)
+            if c.fp8()
+                .is_some_and(|t| t.format() == ExpertFormat::Mxfp4 && !t.is_gated()) =>
+        {
+            (true, RoutedBackend::Mxfp4)
+        }
+        Some(c) if c.exl3().is_some() => {
+            let m = c.exl3().expect("checked exl3");
+            let input_rotation = m
+                .target_input_rotations()
+                .into_iter()
+                .next()
+                .unwrap_or(128);
+            (
+                true,
+                RoutedBackend::Exl3 {
+                    codebook: m.codebook(),
+                    tiers: m.decoder_tiers().to_vec(),
+                    input_rotation,
+                },
+            )
+        }
+        _ => (false, RoutedBackend::Mxfp4),
+    };
+    let resolved = options::resolve_for_checkpoint(
+        &args.engine,
+        cfg,
+        is_mc,
+        has_mtp,
+        args.peers.len(),
+        &routed_backend,
+    )?;
     resolved.publish();
     args.engine.draft_length.report_inactive(resolved.mtp > 0);
     let mut prefix = args.engine.prefix.clone();
     prefix.resolve_entries(resolved.concurrency);
-    let has_mxfp4_experts = input
-        .expert_catalog()
-        .ok()
-        .and_then(|c| c.fp8())
-        .is_some_and(|t| {
-            t.format() == cuteafd_loader_placement::formats::fp8_experts::ExpertFormat::Mxfp4
-                && !t.is_gated()
-        });
     startup::check(
         &resolved,
         &startup::Layout {
             peers: &args.peers,
             onboard: args.rtx_expert_layers,
             routed_layers: cfg.moe_blocks().len(),
-            has_mxfp4_experts,
+            has_supported_experts,
             replies: cuteafd_core::spark_reply::requested(),
         },
     )?;
@@ -191,10 +225,9 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         let mut ready = Some(ready_tx);
         let result = (|| {
             cuteafd_bench::context::set_family("nemochonk");
-            let input = PlanInput::open_with_families(
-                &worker_args.snapshot,
-                cuteafd_loader_nemochonk::FAMILIES,
-            )?;
+            let view = CheckpointView::select(&worker_args.snapshot, worker_args.engine.core_view)?;
+            let input =
+                PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
             start(
                 &worker_args,
                 &input,

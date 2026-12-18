@@ -18,10 +18,13 @@ use cuteafd_loader_plan::plan::{
 use super::{measured::ServingCell, Model};
 use crate::families::nemochonk::{
     cache::{self, DsaPages, GdpLayout, MtpPages},
-    config::{CoreNumericsMode, NemoChonkConfig},
-    weights, workspace,
+    config::{is_nemochonk_exl3_config, CoreNumericsMode, NemoChonkConfig},
+    core,
+    weights::{self, MtpExpertBackend, RoutedBackend},
+    workspace,
 };
 use crate::placement::families::nemochonk as recipe;
+use std::collections::BTreeMap;
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -51,7 +54,9 @@ pub fn header_inventory(
     gpus: usize,
     sparks: usize,
 ) -> Result<recipe::Inventory> {
-    let core_mode = CoreNumericsMode::from_core_view(cfg, input.checkpoint().core_view())?;
+    let checkpoint = input.checkpoint();
+    let is_mc = checkpoint.view.as_ref().is_some_and(|v| v.is_mc());
+    let core_mode = CoreNumericsMode::from_checkpoint(cfg, is_mc, checkpoint.core_view())?;
     header_inventory_for(cfg, input, core_mode, mtp, gpus, sparks)
 }
 
@@ -75,25 +80,120 @@ pub fn header_inventory_for(
         .iter()
         .map(|t| (t.meta.name.clone(), t.meta.shape.clone(), t.meta.byte_length))
         .collect();
+    let checkpoint_has_mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
+    let compact_core = if core_mode.is_trellis() {
+        let codebook = cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(
+            &checkpoint.config,
+        )
+        .unwrap_or(cuteafd_loader_io::Exl3Codebook::Mcg);
+        core::compact_projections(cfg, checkpoint, checkpoint_has_mtp, codebook, gpus)?
+    } else {
+        BTreeMap::new()
+    };
+    let fp8_core = if core_mode.is_block_fp8() {
+        core::fp8_projections(cfg, checkpoint, checkpoint_has_mtp)?
+    } else {
+        BTreeMap::new()
+    };
     let targets = (0..gpus)
         .map(|gpu| {
             WeightArenaLayout::new(
                 format!("nemochonk.r{gpu}.weights"),
-                weights::trunk_core_regions(cfg, &tensors, core_mode, gpu, gpus)?,
+                weights::trunk_core_regions_with_compact(
+                    cfg,
+                    &tensors,
+                    core_mode,
+                    gpu,
+                    gpus,
+                    &compact_core,
+                    &fp8_core,
+                )?,
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let routed = weights::routed_layers(cfg, &tensors, sparks)?;
-    let mtp = if mtp {
-        weights::mtp_arenas(cfg, &tensors, core_mode)?
+
+    let moe_sublayers: Vec<usize> = cfg
+        .moe_blocks()
+        .into_iter()
+        .map(|b| cfg.blocks[b].mixer_sublayer)
+        .collect();
+    let first_sublayer = moe_sublayers
+        .first()
+        .copied()
+        .context("NemoChonk config has no routed MoE blocks")?;
+    let routed_is_exl3 = is_nemochonk_exl3_config(&checkpoint.config)
+        || checkpoint.contains_tensor(&format!("layers.{first_sublayer}.experts.0.w1.trellis"));
+    let (routed, routed_backend, exl3_manifest) = if routed_is_exl3 {
+        let default_view;
+        let view = match checkpoint.view.as_ref() {
+            Some(view) => view,
+            None => {
+                default_view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+                    &checkpoint.snapshot,
+                    checkpoint.core_view(),
+                )?;
+                &default_view
+            }
+        };
+        let mtp_is_exl3 =
+            mtp && checkpoint.contains_tensor("mtp_layers.0.experts.0.w1.trellis");
+        let shape = cuteafd_loader_io::RoutedExpertShape {
+            layers: cfg.n_layers,
+            first_layer: first_sublayer,
+            experts: cfg.moe.num_experts,
+            topk: cfg.moe.num_experts_per_tok,
+            hidden: cfg.moe.expert_latent_dim,
+            intermediate: cfg.moe.expert_hidden_dim,
+            draft_stages: usize::from(mtp_is_exl3),
+            draft_experts: if mtp_is_exl3 { cfg.moe.num_experts } else { 0 },
+            activation: cuteafd_core::ExpertActivation::ClampedRelu2,
+        };
+        let manifest = cuteafd_loader_placement::families::deepseek_v41::v41_exl3::read_deepseek_v4_exl3_manifest_view_sparse(
+            view,
+            shape,
+            &moe_sublayers,
+            checkpoint.tensors.iter().map(|t| &t.meta),
+            super::NEMOCHONK_EXL3_PREFERRED_TIERS,
+        )?;
+        let routed = weights::routed_layers_exl3(cfg, &manifest, gpus, sparks)?;
+        let input_rotation = manifest
+            .target_input_rotations()
+            .into_iter()
+            .next()
+            .unwrap_or(128);
+        let backend = RoutedBackend::Exl3 {
+            codebook: manifest.codebook(),
+            tiers: manifest.decoder_tiers().to_vec(),
+            input_rotation,
+        };
+        (routed, backend, Some(manifest))
     } else {
-        None
+        (weights::routed_layers(cfg, &tensors, sparks)?, RoutedBackend::Mxfp4, None)
+    };
+    let (mtp, mtp_expert_backend) = if mtp {
+        match weights::mtp_arenas_with_compact(
+            cfg,
+            &tensors,
+            core_mode,
+            &compact_core,
+            &fp8_core,
+            exl3_manifest.as_ref(),
+        )? {
+            Some((core_arena, expert_arena, backend)) => (Some((core_arena, expert_arena)), backend),
+            None => (None, MtpExpertBackend::Mxfp4),
+        }
+    } else {
+        (None, MtpExpertBackend::Mxfp4)
     };
     let vision = weights::vision_arena(cfg, &tensors)?;
     Ok(recipe::Inventory {
         gpus,
         sparks,
         core_mode,
+        routed_backend,
+        mtp_expert_backend,
+        compact_core,
+        fp8_core,
         targets,
         routed,
         mtp,
@@ -136,10 +236,14 @@ fn solve(
         matches!(gpus, 1 | 2),
         "NemoChonk runs on 1 or 2 RTX coordinators, not {gpus}"
     );
-    let max_sparks = cfg.moe.expert_hidden_dim / weights::slice_block(cfg.moe.expert_hidden_dim, sparks.max(1));
+    let max_sparks = if model.routed_is_exl3() {
+        (cfg.moe.expert_hidden_dim / 128).min(8)
+    } else {
+        cfg.moe.expert_hidden_dim / weights::slice_block(cfg.moe.expert_hidden_dim, sparks.max(1))
+    };
     ensure!(
         sparks <= max_sparks && sparks <= 8,
-        "{sparks} Spark ranks exceed the supported MXFP4 slice capacity ({max_sparks}, transport max 8)"
+        "{sparks} Spark ranks exceed the supported slice capacity ({max_sparks}, transport max 8)"
     );
     ensure!(
         !opts.host_embedding,
@@ -301,6 +405,10 @@ fn solve(
         peer_diagnostics: cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics(),
         rtx_expert_workspace: None,
         mtp_expert_workspace: None,
+        fitq_prefill: opts.fitq_prefill,
+        trellis_scratch: None,
+        head_trellis_scratch: None,
+        mtp_trellis_scratch: None,
     };
     let (plan, no_onboard) =
         recipe::solve(cfg, &inv, &settings, budgets).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
@@ -413,17 +521,27 @@ fn solve(
         "coordinator trunk core arenas".into(),
         inv.targets.iter().map(|t| t.bytes() as u64).sum(),
     );
-    report
-        .bytes_by_owner
-        .insert("routed MXFP4 expert weights".into(), routed_bytes);
+    report.bytes_by_owner.insert(
+        if inv.routed_backend.is_exl3() {
+            "routed EXL3/FITQ expert weights".into()
+        } else {
+            "routed MXFP4 expert weights".into()
+        },
+        routed_bytes,
+    );
     if let Some((mtp_core, mtp_experts)) = &inv.mtp {
         if mtp {
             report
                 .bytes_by_owner
                 .insert("MTP core arena".into(), mtp_core.bytes() as u64);
-            report
-                .bytes_by_owner
-                .insert("MTP MXFP4 experts arena".into(), mtp_experts.bytes() as u64);
+            report.bytes_by_owner.insert(
+                if inv.mtp_expert_backend.is_exl3() {
+                    "MTP EXL3/FITQ experts arena".into()
+                } else {
+                    "MTP MXFP4 experts arena".into()
+                },
+                mtp_experts.bytes() as u64,
+            );
         }
     }
     report.spark_rank_share = if routed_bytes == 0 {
@@ -468,18 +586,52 @@ fn solve(
         prefill_waves: shape.waves,
     });
     report.sizing_admitted = report.fits && report.placement_supported;
-    report.native_serving_admitted = report.sizing_admitted && capability.is_ok();
+    let exl3_export_ready = match &inv.routed_backend {
+        weights::RoutedBackend::Mxfp4 => Ok(()),
+        weights::RoutedBackend::Exl3 { codebook, tiers, .. } => {
+            let pkg = super::spark_exl3_package_key(cfg, *codebook, tiers).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "NemoChonk EXL3/{} geometry {:?} has no registered AOT package",
+                    codebook.marker(),
+                    recipe::geometry(cfg)
+                )
+            });
+            match pkg {
+                Ok(package) => cuteafd_loader_placement::plan::experts_core::spark_serving_recipe(
+                    &package,
+                    cfg.moe.expert_hidden_dim,
+                    sparks.max(1),
+                )
+                .map(|_| ())
+                .map_err(|err| anyhow::anyhow!("{err}")),
+                Err(err) => Err(err),
+            }
+        }
+    };
+    report.native_serving_admitted =
+        report.sizing_admitted && capability.is_ok() && exl3_export_ready.is_ok();
     if let Err(refusal) = capability {
         report.hints.push(cuteafd_loader_plan::plan::Hint {
             what: format!("NemoChonk serving capability refusal: {refusal}"),
             how: "adjust launch options to the admitted NemoChonk serving surface (1x RTX text, fp8/bf16 KV, DECODE_ROWS=64|128, DECODE_GRAPHS=off, HOST_CACHE_BYTES=0, uncompressed BF16 Spark replies, 1..=3 prefill waves)".into(),
         });
     }
+    if let Err(missing) = exl3_export_ready {
+        report.hints.push(cuteafd_loader_plan::plan::Hint {
+            what: format!("NemoChonk ungated EXL3/FITQ routed package not yet exported: {missing}"),
+            how: "export and register the ungated clamped_relu2 EXL3/FITQ routed package in spark-package-ranges.json and PROGRAMS.json (#923 / #993)".into(),
+        });
+    }
 
     let bpt = cache::total_kv_bytes_per_token(cfg, kv, mtp)?;
+    let routed_label = if inv.routed_backend.is_exl3() {
+        "EXL3/FITQ"
+    } else {
+        "MXFP4"
+    };
     let notes = vec![
         format!(
-            "NemoChonk shared contract (#962/#967): {gpus} RTX ({}), {sparks} Spark ranks; core={} ({}); \
+            "NemoChonk shared contract (#962/#967/#993): {gpus} RTX ({}), {sparks} Spark ranks; core={} ({}); \
              pool {} tokens ({bpt} B/tok, GQA_KV_CACHE={}, DRAFT_KV_CACHE={}); C{slots} GDP slots + {marks} device marks \
              ({} B/slot); DECODE_ROWS {decode_rows}; {onboarded} of {} routed MoE blocks onboarded ({})",
             if gpus == 1 {
@@ -498,12 +650,12 @@ fn solve(
         ),
         if sparks > 0 {
             format!(
-                "Spark: LayerShard MXFP4 slices of {} remote MoE blocks; widest rank {:.2} GiB",
+                "Spark: LayerShard {routed_label} slices of {} remote MoE blocks; widest rank {:.2} GiB",
                 inv.routed.len().saturating_sub(onboarded),
                 widest as f64 / GIB
             )
         } else {
-            "0 Sparks: all routed MXFP4 expert blocks resident on coordinator RTX GPU(s)".into()
+            format!("0 Sparks: all routed {routed_label} expert blocks resident on coordinator RTX GPU(s)")
         },
         "Sizing only: NemoChonk remains Planned until the M4 native serving engine and M2/M4 kernel censuses land (#962).".into(),
     ];

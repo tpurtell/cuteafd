@@ -265,6 +265,36 @@ pub fn pre_export_ergo_policy(mxfp4: bool) -> (cuteafd_core::tp_units::NativeLay
     (policy, exact_worlds, 4096)
 }
 
+/// Central pre-export Spark slicing/world contract for NemoChonk EXL3/FITQ checkpoints
+/// (`nemochonk_nano:exl3-*` 4096 = 32 H128 blocks, `nemochonk_flash:exl3-*` 7168 = 56 H128 blocks)
+/// used only when `spark-package-ranges.json` does not yet carry an exported entry.
+/// Offline planning can size balanced even-world placements; serving admission
+/// (`spark_serving_recipe`) fails closed with `MissingPackage` until AOT packages land.
+pub fn pre_export_nemochonk_exl3_policy(
+    family: &str,
+    fitq: bool,
+) -> (cuteafd_core::tp_units::NativeLayout, Vec<usize>, usize) {
+    let unit = 128usize;
+    let intermediate = match family {
+        "nemochonk_nano" => 4096,
+        "nemochonk_flash" => 7168,
+        _ => unreachable!(),
+    };
+    let blocks = intermediate / unit;
+    let exact_worlds: Vec<usize> = TRANSPORT_WORLDS
+        .into_iter()
+        .filter(|&w| w <= blocks && (!fitq || blocks % w == 0))
+        .collect();
+    let policy = cuteafd_core::tp_units::NativeLayout {
+        unit_columns: unit,
+        legacy_unit_columns: unit,
+        coverage_unit_columns: unit,
+        storage_alignment: unit,
+        exact_worlds: exact_worlds.clone(),
+    };
+    (policy, exact_worlds, intermediate)
+}
+
 /// Whether `package` (`family:format`) is backed by an exported entry in
 /// `scripts/build/spark-package-ranges.json` rather than a pre-export layout policy.
 pub fn has_exported_spark_package(package: &str) -> bool {
@@ -330,18 +360,21 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         return Err(SparkRecipeRefusal::Qwen4MoeK23Spark { package: key.into(), world });
     }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
-    // MC-FITQ routed experts ship t4/t6 per geometry (exl3-glmf-k46-fitq, exl3-qwen4moe-k46-fitq)
-    // and, on Qwen4 MoE, SyAv t2/t3 (exl3-qwen4moe-k23-fitq, #726) and the Q pairs (-k23q3-fitq,
-    // -k23q2-fitq, #830).
+    // MC-FITQ routed experts ship t4/t6 per geometry (exl3-glmf-k46-fitq, exl3-qwen4moe-k46-fitq),
+    // on Qwen4 MoE SyAv t2/t3 (-k23-fitq, #726) and the Q pairs (-k23q3-fitq, -k23q2-fitq, #830),
+    // and on NemoChonk pre-export FITQ pairs including 2.5+3.5 (-kq3k2p5q2k3p5-fitq, #993).
+    let nemochonk = matches!(family, "nemochonk_nano" | "nemochonk_flash");
     let fitq = (format == "exl3-k46-fitq" && matches!(family, "glmf" | "qwen4moe"))
-        || (family == "qwen4moe" && matches!(format, "exl3-k23-fitq" | "exl3-k23q3-fitq" | "exl3-k23q2-fitq"));
+        || (family == "qwen4moe" && matches!(format, "exl3-k23-fitq" | "exl3-k23q3-fitq" | "exl3-k23q2-fitq"))
+        || (nemochonk && format.starts_with("exl3-k") && format.ends_with("-fitq"));
     let exl3_tiers = format.strip_prefix("exl3-k").map(|rest| rest.strip_suffix("-mul1").unwrap_or(rest));
-    // DeepSeek V4.1's half-rate MUL1 experts: K2.5 and K3 in one package (#887).
-    let half_rate = family == "v41" && format == "exl3-k2p53-mul1";
+    // DeepSeek V4.1's half-rate MUL1 experts: K2.5 and K3 in one package (#887), and NemoChonk MUL1 K2.5+K3.
+    let half_rate = matches!(family, "v41" | "nemochonk_nano" | "nemochonk_flash") && format == "exl3-k2p53-mul1";
     let exl3 = fitq || half_rate || exl3_tiers.is_some_and(|bits| (1..=2).contains(&bits.len())
         && bits.bytes().all(|bit| (b'2'..=b'6').contains(&bit))
         && (bits.len() == 1 || bits.as_bytes()[0] != bits.as_bytes()[1]))
-        && (matches!(family, "dsv4p" | "glm" | "glmf" | "qwen4" | "kimik3" | "step5" | "muse" | "ml4" | "inkling2")
+        && (matches!(family, "dsv4p" | "glm" | "glmf" | "qwen4" | "kimik3" | "step5" | "muse" | "ml4" | "inkling2"
+            | "nemochonk_nano" | "nemochonk_flash")
             || (matches!(family, "hy4f" | "hy4") && format.ends_with("-mul1"))
             // Qwen4 MoE MC quants: K4 experts on the two-tier K4/K5 MCG or MUL1 package.
             || (family == "qwen4moe" && matches!(format, "exl3-k45" | "exl3-k45-mul1"))
@@ -371,6 +404,8 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         (policy, worlds, packaged_intermediate)
     } else if family == "ergo" {
         pre_export_ergo_policy(mxfp4)
+    } else if exl3 && nemochonk {
+        pre_export_nemochonk_exl3_policy(family, fitq)
     } else {
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     };
@@ -379,6 +414,10 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     } else { policy.ownership_unit(intermediate, world) };
     if !(1..=8).contains(&world) || intermediate == 0 || intermediate % block != 0 || intermediate / block < world {
         return Err(SparkRecipeRefusal::GeometryInvalid { intermediate, world, block });
+    }
+    // The FITQ kernels run over resident per-expert weights with no compact form.
+    if fitq && intermediate / block % world != 0 {
+        return Err(SparkRecipeRefusal::UnevenFitq { package: key.into(), world });
     }
     // Qwen4 MoE Spark layouts have no compact EXL3 storage for any codebook: only the worlds
     // that split its four H128 blocks evenly (1, 2, 4).

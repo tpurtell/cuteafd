@@ -2199,8 +2199,9 @@ def test_exl3_input_mixes_are_linked_beside_the_expert_wire_programs_in_every_bu
                         SimpleNamespace(compile_trellis_input_mix_aot=lambda **params: params))
     jobs = exporter.exl3_input_mix_programs(4096)
     assert [(suffix, op, params, thunk()) for suffix, op, params, thunk in jobs] == [
-        (f"exl3_input_mix_h{h}_r{h}", "trellis_input_mix", {"max_rows": 4096},
-         {"features": h, "rotation": h, "max_rows": 4096}) for h in (2048, 4096)]
+        (f"exl3_input_mix_h{h}_r{r}", "trellis_input_mix", {"max_rows": 4096},
+         {"features": h, "rotation": r, "max_rows": 4096})
+        for h, r in ((768, 256), (1536, 512), (2048, 2048), (4096, 4096))]
     # The loader asks for the same names, and no build kind leaves them out.
     residency = (ROOT / "rust/crates/cuteafd-loader-placement/src/families/deepseek_v41/v41_exl3_residency.rs").read_text()
     assert 'INPUT_MIX_PREFIX: &str = "expert_reply_exl3_input_mix_h"' in residency

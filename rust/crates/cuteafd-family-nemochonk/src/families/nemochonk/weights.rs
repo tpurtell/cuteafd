@@ -2,31 +2,48 @@
 //! matching `cuteafd-loader-nemochonk`'s `trunk_core_regions` / `mtp_core_regions`
 //! byte-for-byte (`other_bytes == 0`).
 //!
-//! Ask #301 Core Views:
+//! Core Views:
 //! - `CoreNumericsMode::Bf16` (`CORE_VIEW=original`, default): loads BF16 core
 //!   weights as stored, ignoring `*.qscale_weight` (`0 B` resident).
-//! - `CoreNumericsMode::Mxfp8W8A8` (`CORE_VIEW=fp8-compact`, opt-in on Nano):
+//! - `CoreNumericsMode::Mxfp8W8A8` (`CORE_VIEW=fp8-compact`, opt-in on plain Nano):
 //!   quantizes each `qscale_weight`-paired BF16 linear `[N, K]` on load into
 //!   persistent row-major OCP FP8 E4M3FN (`[N, K]` u8) + UE8M0 (`[N, K/32]` u8),
 //!   matching `ops.py:quantize_weight_to_mxfp8` bitwise and NEVER retaining any
 //!   dense BF16 weight copy!
+//! - `CoreNumericsMode::Fp8Block128` (`CORE_VIEW=fp8-compact` on MC checkpoints):
+//!   quantizes each keep-list BF16 linear `[N, K]` on the GPU via `attention_records`
+//!   into persistent row-major E4M3 + FP32 128x128 block scales (zero BF16 copy).
+//! - `CoreNumericsMode::Exl3Compact { bits }` (`CORE_VIEW=k8-compact|k6-compact` on MC):
+//!   loads packed dense trellis shards (`trellis` + `suh` + `svh`, plus `fitq_srow` inside
+//!   the FITQ payload plane) straight into `DeviceWeightArena` via `shared::dense_trellis`.
 use crate::shared::{
+    dense_trellis::{CoreWeightLayout as SharedTrellisLayout, CoreWeights},
     experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step, STEP_BYTES},
+    fp8_linear::Fp8Scales,
     memory::{
         device::{Allocation, Device},
         weight_arena::DeviceWeightArena,
     },
+    native_attention::{attention_records, AttentionRecord},
     token_io::{EmbedPlacement, EmbedSource, TokenEmbedding},
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, DType};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
+use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
 use cuteafd_loader_nemochonk::families::nemochonk::{
     config::{BlockFfn, BlockMixer, CoreNumericsMode, NemoChonkConfig},
-    weights,
+    core, weights,
 };
 use cuteafd_loader_placement::{
-    plan::checkpoint::{Checkpoint, CheckpointTensor},
+    formats::{
+        native_attention::{Fp8Role, NativeLayout},
+        trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout},
+    },
+    plan::{
+        checkpoint::{Checkpoint, CheckpointTensor, CoreView},
+        fitq_prefill,
+    },
     serving_capacity::WeightArenaLayout,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,8 +61,9 @@ pub fn headers(checkpoint: &Checkpoint) -> Vec<(String, Vec<usize>, u64)> {
         .collect()
 }
 
-/// Core linear weight representation: plain BF16 (`original` or unquantized linears)
-/// or persistent OCP MXFP8 E4M3FN + UE8M0 (`fp8-compact` on Nano, zero BF16 copy).
+/// Core linear weight representation: plain BF16 (`original` or unquantized linears),
+/// persistent OCP MXFP8 E4M3FN + UE8M0 (plain Nano `fp8-compact`), persistent block-128
+/// E4M3 + FP32 scales (MC `fp8-compact`), or packed EXL3/FITQ dense trellis (`k8`/`k6-compact`).
 #[derive(Debug, Clone, Copy)]
 pub enum LinearWeight {
     Bf16 {
@@ -59,12 +77,26 @@ pub enum LinearWeight {
         k: usize,
         n: usize,
     },
+    BlockFp8 {
+        values: Buffer,
+        scales: Buffer,
+        k: usize,
+        n: usize,
+    },
+    Trellis {
+        index: usize,
+        k: usize,
+        n: usize,
+    },
 }
 
 impl LinearWeight {
     pub const fn dims(self) -> (usize, usize) {
         match self {
-            Self::Bf16 { k, n, .. } | Self::Mxfp8 { k, n, .. } => (k, n),
+            Self::Bf16 { k, n, .. }
+            | Self::Mxfp8 { k, n, .. }
+            | Self::BlockFp8 { k, n, .. }
+            | Self::Trellis { k, n, .. } => (k, n),
         }
     }
 }
@@ -77,12 +109,22 @@ pub struct WideConnWeights {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub enum GdpQkv {
+    Fused(Buffer),
+    Split {
+        wq: LinearWeight,
+        wk: LinearWeight,
+        wv: LinearWeight,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct GdpWeights {
-    pub wqkv: Buffer,
-    pub wo_gate: Buffer,
+    pub qkv: GdpQkv,
+    pub wo_gate: LinearWeight,
     pub w_decay: Buffer,
     pub w_beta: Buffer,
-    pub wo: Buffer,
+    pub wo: LinearWeight,
     pub conv_w: Buffer,
     pub a_log: Buffer,
     pub dt_bias: Buffer,
@@ -142,9 +184,35 @@ pub struct MtpCoreWeights {
 pub struct RankWeights<'a> {
     pub rank: usize,
     pub core_mode: CoreNumericsMode,
+    dim: usize,
+    vocab_size: usize,
     arena: DeviceWeightArena<'a>,
     views: BTreeMap<String, Allocation<'a>>,
+    trellis: Vec<CoreWeights<'a>>,
+    trellis_index: BTreeMap<String, usize>,
+    fp8_shapes: BTreeMap<String, [usize; 2]>,
     pub embedding: Option<TokenEmbedding<'a>>,
+}
+
+fn compact_maps(
+    checkpoint: &Checkpoint,
+    cfg: &NemoChonkConfig,
+    core_mode: CoreNumericsMode,
+    ranks: usize,
+) -> Result<(BTreeMap<String, CoreProjection>, BTreeMap<String, [usize; 2]>)> {
+    let has_mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
+    let compact_core = if core_mode.is_trellis() {
+        let codebook = fitq_prefill::declared_codebook(&checkpoint.config).unwrap_or(Exl3Codebook::Mcg);
+        core::compact_projections(cfg, checkpoint, has_mtp, codebook, ranks)?
+    } else {
+        BTreeMap::new()
+    };
+    let fp8_core = if core_mode.is_block_fp8() {
+        core::fp8_projections(cfg, checkpoint, has_mtp)?
+    } else {
+        BTreeMap::new()
+    };
+    Ok((compact_core, fp8_core))
 }
 
 impl<'a> RankWeights<'a> {
@@ -158,9 +226,31 @@ impl<'a> RankWeights<'a> {
     ) -> Result<Self> {
         ensure!(ranks == 1 && rank == 0, "NemoChonk mounts 1 coordinator rank");
         let hdrs = headers(checkpoint);
-        let regions = weights::trunk_core_regions(cfg, &hdrs, core_mode, rank, ranks)?;
+        let (compact_core, fp8_core) = compact_maps(checkpoint, cfg, core_mode, ranks)?;
+        let regions = weights::trunk_core_regions_with_compact(
+            cfg,
+            &hdrs,
+            core_mode,
+            rank,
+            ranks,
+            &compact_core,
+            &fp8_core,
+        )?;
         let layout = WeightArenaLayout::new(format!("nemochonk.r{rank}.weights"), regions.clone())?;
-        Self::mount(device, checkpoint, cfg, core_mode, rank, regions, layout, TAG)
+        Self::mount(
+            device,
+            checkpoint,
+            cfg,
+            core_mode,
+            rank,
+            ranks,
+            false,
+            &compact_core,
+            &fp8_core,
+            regions,
+            layout,
+            TAG,
+        )
     }
 
     pub fn load_mtp(
@@ -170,10 +260,30 @@ impl<'a> RankWeights<'a> {
         core_mode: CoreNumericsMode,
     ) -> Result<Self> {
         let hdrs = headers(checkpoint);
-        let regions = weights::mtp_core_regions(cfg, &hdrs, core_mode)?;
+        let (compact_core, fp8_core) = compact_maps(checkpoint, cfg, core_mode, 1)?;
+        let regions = weights::mtp_core_regions_with_compact(
+            cfg,
+            &hdrs,
+            core_mode,
+            &compact_core,
+            &fp8_core,
+        )?;
         ensure!(!regions.is_empty(), "NemoChonk checkpoint has no MTP core weights");
         let layout = WeightArenaLayout::new("nemochonk.mtp.weights", regions.clone())?;
-        Self::mount(device, checkpoint, cfg, core_mode, 0, regions, layout, MTP_TAG)
+        Self::mount(
+            device,
+            checkpoint,
+            cfg,
+            core_mode,
+            0,
+            1,
+            true,
+            &compact_core,
+            &fp8_core,
+            regions,
+            layout,
+            MTP_TAG,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,6 +293,10 @@ impl<'a> RankWeights<'a> {
         cfg: &NemoChonkConfig,
         core_mode: CoreNumericsMode,
         rank: usize,
+        ranks: usize,
+        is_mtp: bool,
+        compact_core: &BTreeMap<String, CoreProjection>,
+        fp8_core: &BTreeMap<String, [usize; 2]>,
         regions: Vec<(String, usize)>,
         layout: WeightArenaLayout,
         tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
@@ -207,18 +321,116 @@ impl<'a> RankWeights<'a> {
             })
             .transpose()?;
 
+        let region_names: BTreeSet<&str> = regions.iter().map(|(n, _)| n.as_str()).collect();
+        let mut owned_trellis_stems = Vec::new();
+        let mut trellis_region_names = BTreeSet::new();
+        if core_mode.is_trellis() {
+            for (stem, proj) in compact_core {
+                let trellis_name = format!("{stem}.trellis");
+                if !region_names.contains(trellis_name.as_str()) {
+                    continue;
+                }
+                let wl = if is_mtp {
+                    CoreWeightLayout::new(proj, TrellisSide::Output, 0, 1)?
+                } else {
+                    let p = weights::part(cfg, &format!("{stem}.weight"))
+                        .with_context(|| format!("{stem}: compact core stem lacks Part"))?;
+                    match weights::share_for_mode(cfg, p, ranks, core_mode)
+                        .with_context(|| format!("{stem}: compact core stem lacks Share"))?
+                    {
+                        weights::Share::Split => core::weight_layout(proj, rank, ranks)?,
+                        weights::Share::Whole(_) | weights::Share::Replicated => {
+                            CoreWeightLayout::new(proj, TrellisSide::Output, 0, 1)?
+                        }
+                    }
+                };
+                for (rname, _) in wl.arena_tensors(stem)? {
+                    trellis_region_names.insert(rname);
+                }
+                owned_trellis_stems.push((stem.clone(), wl));
+            }
+        }
+
         let arena = DeviceWeightArena::new(device, layout, tag)?;
         device.run(|| {
-            let mount_views = |dense: &DenseLoad<'a>| -> Result<BTreeMap<String, Allocation<'a>>> {
+            let mount_views = |dense: &DenseLoad<'a>| -> Result<(
+                BTreeMap<String, Allocation<'a>>,
+                Vec<CoreWeights<'a>>,
+                BTreeMap<String, usize>,
+                BTreeMap<String, [usize; 2]>,
+            )> {
                 let mut views = BTreeMap::new();
                 for (name, bytes) in &regions {
-                    if name == "tok_embeddings.weight" {
+                    if name == "tok_embeddings.weight" || trellis_region_names.contains(name) {
                         continue;
                     }
                     let view = arena.view(name, *bytes)?;
                     views.insert(name.clone(), view);
                 }
                 let mut handled = BTreeSet::new();
+                let mut trellis = Vec::with_capacity(owned_trellis_stems.len());
+                let mut trellis_index = BTreeMap::new();
+                let mut fp8_shapes = BTreeMap::new();
+
+                // 0. Load packed dense EXL3/FITQ core weights straight into `arena`.
+                for (stem, wl) in &owned_trellis_stems {
+                    let loaded = SharedTrellisLayout::from_shared(wl.clone()).load_recorded_with(
+                        device,
+                        checkpoint,
+                        dense,
+                        std::ptr::null_mut(),
+                        |name, bytes| arena.view(name, bytes),
+                    )?;
+                    let idx = trellis.len();
+                    trellis.push(loaded);
+                    trellis_index.insert(stem.clone(), idx);
+                }
+
+                // 0b. Under MC `fp8-compact` (`Fp8Block128`), quantize every keep-list BF16 linear
+                //     on GPU straight into its admitted E4M3 + FP32 128x128 block-scale arena slots.
+                if core_mode == CoreNumericsMode::Fp8Block128 {
+                    for (stem, &shape) in fp8_core {
+                        let [fp8_name, scale_name] = core::fp8_arena_names(stem);
+                        let (Some(v_view), Some(s_view)) =
+                            (views.get(&fp8_name), views.get(&scale_name))
+                        else {
+                            continue;
+                        };
+                        ensure!(
+                            checkpoint.converts_to_fp8(&format!("{stem}.weight")),
+                            "{stem}.weight: MC fp8-compact does not mark this projection for FP8"
+                        );
+                        let nl = NativeLayout {
+                            stem: stem.clone(),
+                            shape,
+                            fp8: true,
+                            rank: 0,
+                            ranks: 1,
+                            split: CoreSplit::Whole,
+                        };
+                        let records = attention_records(
+                            &checkpoint.snapshot,
+                            &checkpoint.projection(stem)?,
+                            CoreView::Fp8Compact,
+                            &nl,
+                            Fp8Role::exact("NemoChonk keep-list projection", true),
+                            Fp8Scales::Amax,
+                            v_view.buffer,
+                            Some(s_view.buffer),
+                        )?;
+                        for record in records {
+                            match record {
+                                AttentionRecord::Operand(operand) => dense.operand(operand)?,
+                                AttentionRecord::Step(step) => {
+                                    dense.step(step, std::ptr::null_mut())?
+                                }
+                            }
+                        }
+                        handled.insert(fp8_name);
+                        handled.insert(scale_name);
+                        fp8_shapes.insert(stem.clone(), shape);
+                    }
+                }
 
                 // 1. Handle fused GDP `wqkv.weight`, widened `conv_w`, widened `decay.{A_log,dt_bias}`.
                 for block in &cfg.blocks {
@@ -323,28 +535,33 @@ impl<'a> RankWeights<'a> {
                         bytes,
                     })?;
                 }
-                Ok(views)
+                Ok((views, trellis, trellis_index, fp8_shapes))
             };
 
             let dense = DenseLoad::mount(device.library);
-            let (embedding, views) = match embedding {
+            let (embedding, (views, trellis, trellis_index, fp8_shapes)) = match embedding {
                 Some(source) => {
-                    let (table, views) = TokenEmbedding::load_with(
+                    let (table, mounted) = TokenEmbedding::load_with(
                         device.library,
                         source,
                         EmbedPlacement::Gpu,
                         || mount_views(&dense),
                         |_, bytes| arena.view("tok_embeddings.weight", bytes),
                     )?;
-                    (Some(table), views)
+                    (Some(table), mounted)
                 }
                 None => (None, mount_views(&dense)?),
             };
             Ok(Self {
                 rank,
                 core_mode,
+                dim: cfg.dim,
+                vocab_size: cfg.vocab_size,
                 arena,
                 views,
+                trellis,
+                trellis_index,
+                fp8_shapes,
                 embedding,
             })
         })
@@ -352,6 +569,36 @@ impl<'a> RankWeights<'a> {
 
     pub fn layout(&self) -> &WeightArenaLayout {
         self.arena.layout()
+    }
+
+    pub fn trellis_weights(&self) -> &[CoreWeights<'a>] {
+        &self.trellis
+    }
+
+    pub fn trellis_weight(&self, idx: usize) -> Result<&CoreWeights<'a>> {
+        self.trellis
+            .get(idx)
+            .with_context(|| format!("NemoChonk rank {} lacks trellis weight #{idx}", self.rank))
+    }
+
+    pub fn head_trellis_index(&self) -> Option<usize> {
+        self.trellis_index.get("output").copied()
+    }
+
+    pub fn fp8_body_shapes(&self) -> Vec<(usize, usize)> {
+        let mut shapes: Vec<(usize, usize)> = self
+            .fp8_shapes
+            .iter()
+            .filter(|(stem, _)| stem.as_str() != "output")
+            .map(|(_, &[n, k])| (k, n))
+            .collect();
+        shapes.sort_unstable();
+        shapes.dedup();
+        shapes
+    }
+
+    pub fn has_fp8_head(&self) -> bool {
+        self.fp8_shapes.contains_key("output")
     }
 
     pub fn get(&self, name: &str) -> Result<Buffer> {
@@ -363,6 +610,18 @@ impl<'a> RankWeights<'a> {
     }
 
     fn linear(&self, stem: &str, k: usize, n: usize) -> Result<LinearWeight> {
+        if let Some(&index) = self.trellis_index.get(stem) {
+            return Ok(LinearWeight::Trellis { index, k, n });
+        }
+        if self.core_mode == CoreNumericsMode::Fp8Block128 && self.fp8_shapes.contains_key(stem) {
+            let [fp8_name, scale_name] = core::fp8_arena_names(stem);
+            return Ok(LinearWeight::BlockFp8 {
+                values: self.get(&fp8_name)?,
+                scales: self.get(&scale_name)?,
+                k,
+                n,
+            });
+        }
         let w = self.get(&format!("{stem}.weight"))?;
         let s_name = format!("{stem}.qscale_weight");
         if self.core_mode == CoreNumericsMode::Mxfp8W8A8 {
@@ -378,8 +637,8 @@ impl<'a> RankWeights<'a> {
         Ok(LinearWeight::Bf16 { weight: w, k, n })
     }
 
-    pub fn head(&self) -> Result<Buffer> {
-        self.get("output.weight")
+    pub fn head(&self) -> Result<LinearWeight> {
+        self.linear("output", self.dim, self.vocab_size)
     }
 
     pub fn final_norm(&self) -> Result<Buffer> {
@@ -414,14 +673,25 @@ impl<'a> RankWeights<'a> {
         })
     }
 
-    pub fn gdp(&self, sublayer: usize) -> Result<GdpWeights> {
+    pub fn gdp(&self, cfg: &NemoChonkConfig, sublayer: usize) -> Result<GdpWeights> {
         let a = format!("layers.{sublayer}.attention");
+        let d = cfg.dim;
+        let g = &cfg.gdp;
+        let qkv = if let Some(fused) = self.views.get(&format!("{a}.wqkv.weight")) {
+            GdpQkv::Fused(fused.buffer)
+        } else {
+            GdpQkv::Split {
+                wq: self.linear(&format!("{a}.wq"), d, g.q_dim())?,
+                wk: self.linear(&format!("{a}.wk"), d, g.k_dim())?,
+                wv: self.linear(&format!("{a}.wv"), d, g.v_dim())?,
+            }
+        };
         Ok(GdpWeights {
-            wqkv: self.get(&format!("{a}.wqkv.weight"))?,
-            wo_gate: self.get(&format!("{a}.wo_gate.weight"))?,
+            qkv,
+            wo_gate: self.linear(&format!("{a}.wo_gate"), d, g.out_dim())?,
             w_decay: self.get(&format!("{a}.w_decay.weight"))?,
             w_beta: self.get(&format!("{a}.w_beta.weight"))?,
-            wo: self.get(&format!("{a}.wo.weight"))?,
+            wo: self.linear(&format!("{a}.wo"), g.out_dim(), d)?,
             conv_w: self.get(&format!("{a}.conv_w"))?,
             a_log: self.get(&format!("{a}.decay.A_log"))?,
             dt_bias: self.get(&format!("{a}.decay.dt_bias"))?,
@@ -554,7 +824,7 @@ impl<'a> RankWeights<'a> {
             let _ = (self.attention_norm(m)?, self.attention_conn(m)?);
             match block.mixer {
                 BlockMixer::Gdp => {
-                    let _ = self.gdp(m)?;
+                    let _ = self.gdp(cfg, m)?;
                 }
                 BlockMixer::Dsa { has_indexer, .. } => {
                     let _ = self.dsa(cfg, m, has_indexer)?;

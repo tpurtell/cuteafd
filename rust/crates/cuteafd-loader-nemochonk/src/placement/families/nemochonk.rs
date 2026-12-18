@@ -20,6 +20,8 @@
 //! | graph envelope | each GPU | provisional pre-census decode-graph envelope |
 use cuteafd_core::memory_layout::{Category, DriverPageTableModel, MemoryKind};
 use cuteafd_loader_placement::family_options::NemoChonkKvFormats;
+use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
+use cuteafd_loader_placement::plan::fitq_prefill;
 use cuteafd_loader_placement::placement::{
     self,
     planner::{
@@ -30,11 +32,12 @@ use cuteafd_loader_placement::placement::{
 };
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use cuteafd_loader_plan::plan::MediaMode;
+use std::collections::BTreeMap;
 
 use crate::families::nemochonk::{
     cache::{self, DsaPages, GdpLayout, MtpPages},
     config::{CoreNumericsMode, NemoChonkConfig},
-    weights::{head_rank, Packed, RoutedLayer},
+    weights::{head_rank, MtpExpertBackend, Packed, RoutedBackend, RoutedLayer},
     workspace::{self, RankStep},
 };
 
@@ -145,6 +148,49 @@ pub fn check_serving_capabilities(req: &ServingRequest) -> Result<(), ServingRef
     Ok(())
 }
 
+/// Resolve and validate `EXL3_PREFILL` for NemoChonk (#31367):
+/// - `auto` selects Spark A16 (`Policy::Exact`) for general FITQ pairs including `2.5+3.5`
+///   and for ungated NemoChonk experts (while dense FITQ core follows `request.fitq_core()`).
+/// - `int8` is refused wherever routed A8 is unsupported (including all ungated NemoChonk
+///   experts and general FITQ pairs like `2.5+3.5`).
+/// - `exact` is always `Policy::Exact`.
+pub fn check_exl3_prefill(
+    request: fitq_prefill::Request,
+    routed: &RoutedBackend,
+) -> anyhow::Result<fitq_prefill::Policy> {
+    match routed {
+        RoutedBackend::Mxfp4 => request.routed_for(None, false),
+        RoutedBackend::Exl3 { codebook, tiers, .. } => {
+            request.routed_for_spark_tiers(Some(*codebook), tiers, false, false)
+        }
+    }
+}
+
+/// Admitted SM121 Spark executions for NemoChonk (`decode_rows`, `unit_rows`, `waves`, backend).
+pub fn spark_executions_for(
+    cfg: &NemoChonkConfig,
+    routed: &RoutedBackend,
+    decode_rows: u64,
+    unit_rows: u64,
+    waves: u64,
+) -> anyhow::Result<cuteafd_core::SparkExecutions> {
+    let decode = u32::try_from(decode_rows)?;
+    let backend = if routed.is_exl3() {
+        cuteafd_loader_plan::plan::spark_executions::SparkBackend::Exl3(
+            cuteafd_core::Exl3RowPolicy::for_geometry(geometry(cfg)),
+        )
+    } else {
+        cuteafd_loader_plan::plan::spark_executions::SparkBackend::Fp8
+    };
+    cuteafd_loader_plan::plan::spark_executions::admit_family(
+        "nemochonk",
+        &backend.exports(),
+        Some(decode),
+        unit_rows,
+        waves,
+    )
+}
+
 /// Admitted SM121 FP8-family Spark executions for NemoChonk (`decode_rows`, `unit_rows`, `waves`).
 pub fn spark_executions(
     decode_rows: u64,
@@ -210,14 +256,32 @@ pub struct Inventory {
     pub gpus: usize,
     pub sparks: usize,
     pub core_mode: CoreNumericsMode,
+    /// Trunk routed-expert format (MXFP4 vs EXL3/FITQ).
+    pub routed_backend: RoutedBackend,
+    /// MTP routed-expert format (MXFP4 on plain & hybrid MC `original`/`fp8-compact`, EXL3 on compact views).
+    pub mtp_expert_backend: MtpExpertBackend,
+    /// Compact trellis core projections (non-empty when `core_mode.is_trellis()`).
+    pub compact_core: BTreeMap<String, CoreProjection>,
+    /// Block-128 FP8 core projections (non-empty when `core_mode.is_block_fp8()`).
+    pub fp8_core: BTreeMap<String, [usize; 2]>,
     /// Trunk core arena per coordinator GPU.
     pub targets: Vec<WeightArenaLayout>,
     /// Routed MoE blocks in onboarding order (`routed[..n]` onboard onto RTX).
     pub routed: Vec<RoutedLayer>,
-    /// Native 1-layer MTP core arena and its MXFP4 routed-experts arena (both on head GPU).
+    /// Native 1-layer MTP core arena and its routed-experts arena (both on head GPU).
     pub mtp: Option<(WeightArenaLayout, WeightArenaLayout)>,
     /// Pixtral 30L vision encoder + patch merger + adapter arena.
     pub vision: Option<WeightArenaLayout>,
+}
+
+impl Inventory {
+    pub fn spark_ingress(&self) -> cuteafd_core::SparkIngress {
+        if self.routed_backend.is_exl3() {
+            cuteafd_core::SparkIngress::Bf16
+        } else {
+            cuteafd_core::SparkIngress::Fp8K32
+        }
+    }
 }
 
 /// Admission request settings for one NemoChonk solve.
@@ -246,10 +310,18 @@ pub struct Settings {
     pub replies: cuteafd_core::spark_reply::SparkReplyFormats,
     pub weight_limit: Option<placement::ResidentWeights>,
     pub peer_diagnostics: bool,
-    /// Exact manifest-measured trunk RTX MXFP4 expert workspace (`scratch + output`).
+    /// Exact manifest-measured trunk RTX expert workspace (`scratch + output`).
     pub rtx_expert_workspace: Option<u64>,
-    /// Exact manifest-measured MTP MXFP4 expert workspace (`scratch + output`).
+    /// Exact manifest-measured MTP expert workspace (`scratch + output`).
     pub mtp_expert_workspace: Option<u64>,
+    /// `EXL3_PREFILL` request (`auto`, `int8`, `exact`); `auto` picks Spark A16 for NemoChonk.
+    pub fitq_prefill: fitq_prefill::Request,
+    /// Optional per-GPU exact dense trellis body scratch overrides (`nemochonk.r{g}.trellis.scratch`).
+    pub trellis_scratch: Option<Vec<u64>>,
+    /// Optional exact target vocabulary head dense trellis scratch override (`nemochonk.head.trellis.scratch`).
+    pub head_trellis_scratch: Option<u64>,
+    /// Optional exact MTP dense trellis scratch override (`nemochonk.mtp.trellis.scratch`).
+    pub mtp_trellis_scratch: Option<u64>,
 }
 
 fn invalid(what: impl Into<String>) -> Refusal {
@@ -443,6 +515,43 @@ pub fn contract(
                 Category::Workspace,
                 "prefill unit planes and program scratch",
             ));
+        }
+        if inv.core_mode.is_trellis() {
+            let computed = workspace::trellis_scratch_bytes(
+                cfg,
+                &inv.compact_core,
+                gpu,
+                gpus,
+                usize::try_from(rows.max(s.decode_rows))
+                    .map_err(|_| Refusal::Overflow("nemochonk trellis rows"))?,
+                usize::try_from(s.decode_rows)
+                    .map_err(|_| Refusal::Overflow("nemochonk trellis decode rows"))?,
+            )
+            .map_err(refusal)?;
+            let body_bytes = s
+                .trellis_scratch
+                .as_ref()
+                .and_then(|v| v.get(gpu).copied())
+                .unwrap_or(computed.body);
+            if body_bytes > 0 {
+                owners.push((
+                    at("trellis.scratch"),
+                    body_bytes,
+                    Category::Workspace,
+                    "dense EXL3/FITQ core projection scratch",
+                ));
+            }
+            if gpu == head {
+                let head_bytes = s.head_trellis_scratch.unwrap_or(computed.head);
+                if head_bytes > 0 {
+                    owners.push((
+                        "nemochonk.head.trellis.scratch".into(),
+                        head_bytes,
+                        Category::Workspace,
+                        "dense EXL3/FITQ vocabulary head projection scratch",
+                    ));
+                }
+            }
         }
         if gpus == 2 {
             let receive = usize::try_from(rows.max(s.decode_rows) * cfg.dim as u64 * 4)
@@ -658,6 +767,9 @@ pub fn contract(
         )?);
         let mtp_ws = match s.mtp_expert_workspace {
             Some(bytes) => bytes,
+            None if inv.mtp_expert_backend.is_exl3() => {
+                workspace::mtp_exl3_workspace(cfg, s.decode_rows).map_err(refusal)?
+            }
             None => workspace::mtp_mxfp4_workspace(cfg, s.decode_rows).map_err(refusal)?,
         };
         components.extend(fixed(
@@ -666,9 +778,39 @@ pub fn contract(
             mtp_ws,
             draft,
             Category::Drafter,
-            "MTP MXFP4 routed expert workspace",
+            if inv.mtp_expert_backend.is_exl3() {
+                "MTP EXL3/FITQ routed expert workspace"
+            } else {
+                "MTP MXFP4 routed expert workspace"
+            },
             maximum,
         ));
+        if inv.core_mode.is_trellis() {
+            let mtp_trellis = match s.mtp_trellis_scratch {
+                Some(bytes) => bytes,
+                None => workspace::trellis_scratch_bytes(
+                    cfg,
+                    &inv.compact_core,
+                    head,
+                    gpus,
+                    usize::try_from(rows.max(s.decode_rows))
+                        .map_err(|_| Refusal::Overflow("nemochonk MTP trellis rows"))?,
+                    usize::try_from(s.decode_rows)
+                        .map_err(|_| Refusal::Overflow("nemochonk MTP trellis decode rows"))?,
+                )
+                .map_err(refusal)?
+                .mtp,
+            };
+            components.extend(fixed(
+                "nemochonk.mtp.trellis.scratch",
+                location,
+                mtp_trellis,
+                draft,
+                Category::Drafter,
+                "MTP dense EXL3/FITQ core projection scratch",
+                maximum,
+            ));
+        }
     }
 
     // Pixtral 30L bundled vision tower: VISION=auto places Spark-0-first when Sparks serve,
@@ -730,15 +872,59 @@ pub fn contract(
         });
     }
 
+    // Validate EXL3_PREFILL contract (#31367) before pricing Spark or RTX experts.
+    let _ = check_exl3_prefill(s.fitq_prefill, &inv.routed_backend).map_err(refusal)?;
+    if inv.sparks > 0 {
+        fitq_prefill::check_spark_replies(
+            s.fitq_prefill,
+            inv.routed_backend.codebook(),
+            true,
+            s.replies.prefill(false),
+        )
+        .map_err(refusal)?;
+    }
+
     let mut requires = Vec::new();
-    let spark_exec = if inv.sparks > 0 {
-        if crate::plan::families::nemochonk::spark_package_key(cfg).is_none() {
-            return Err(invalid(format!(
-                "nemochonk unknown Spark expert geometry {:?} (expected NEMOCHONK_NANO or NEMOCHONK_FLASH)",
-                geometry(cfg)
-            )));
+    let spark_exl3_recipe = if inv.sparks > 0 {
+        match &inv.routed_backend {
+            RoutedBackend::Mxfp4 => {
+                if crate::plan::families::nemochonk::spark_package_key(cfg).is_none() {
+                    return Err(invalid(format!(
+                        "nemochonk unknown Spark expert geometry {:?} (expected NEMOCHONK_NANO or NEMOCHONK_FLASH)",
+                        geometry(cfg)
+                    )));
+                }
+                None
+            }
+            RoutedBackend::Exl3 { codebook, tiers, .. } => {
+                let package = crate::plan::families::nemochonk::spark_exl3_package_key(
+                    cfg,
+                    *codebook,
+                    tiers,
+                )
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "nemochonk unknown Spark EXL3 geometry {:?} (expected NEMOCHONK_NANO or NEMOCHONK_FLASH)",
+                        geometry(cfg)
+                    ))
+                })?;
+                let recipe = cuteafd_loader_placement::plan::experts_core::spark_recipe(
+                    &package,
+                    cfg.moe.expert_hidden_dim,
+                    inv.sparks,
+                )
+                .map_err(|err| invalid(format!("nemochonk Spark EXL3 recipe: {err}")))?;
+                Some(recipe)
+            }
         }
-        Some(spark_executions(s.decode_rows, rows, s.prefill.waves).map_err(refusal)?)
+    } else {
+        None
+    };
+    let spark_exec = if inv.sparks > 0 {
+        Some(
+            spark_executions_for(cfg, &inv.routed_backend, s.decode_rows, rows, s.prefill.waves)
+                .map_err(refusal)?,
+        )
     } else {
         None
     };
@@ -758,6 +944,10 @@ pub fn contract(
             let expert_width = (cfg.moe.expert_hidden_dim / gpus) as u64;
             let rtx_ws = match s.rtx_expert_workspace {
                 Some(bytes) => bytes,
+                None if inv.routed_backend.is_exl3() => {
+                    workspace::rtx_exl3_workspace(cfg, expert_width, rows.max(s.decode_rows))
+                        .map_err(refusal)?
+                }
                 None => workspace::rtx_mxfp4_workspace(cfg, expert_width, rows.max(s.decode_rows))
                     .map_err(refusal)?,
             };
@@ -785,7 +975,11 @@ pub fn contract(
                         rtx_ws,
                         live,
                         Category::Workspace,
-                        "onboarded RTX MXFP4 routed-expert workspace",
+                        if inv.routed_backend.is_exl3() {
+                            "onboarded RTX EXL3/FITQ routed-expert workspace"
+                        } else {
+                            "onboarded RTX MXFP4 routed-expert workspace"
+                        },
                         maximum,
                     )
                     .into_iter()
@@ -801,9 +995,19 @@ pub fn contract(
             let remote_sublayers: Vec<usize> =
                 inv.routed[count..].iter().map(|l| l.sublayer).collect();
             for rank in 0..inv.sparks {
-                let widths = spark_rank_widths(cfg, &remote_sublayers, inv.sparks, rank)?;
-                let ws = workspace::spark_mxfp4_workspace(cfg, &widths, executions)
-                    .map_err(refusal)?;
+                let ws = if let Some(recipe) = &spark_exl3_recipe {
+                    let width = u32::try_from(
+                        *recipe
+                            .stored_widths
+                            .get(rank)
+                            .ok_or_else(|| invalid("nemochonk EXL3 Spark rank outside recipe"))?,
+                    )
+                    .map_err(|_| Refusal::Overflow("nemochonk EXL3 Spark width"))?;
+                    workspace::spark_exl3_workspace(cfg, width, executions).map_err(refusal)?
+                } else {
+                    let widths = spark_rank_widths(cfg, &remote_sublayers, inv.sparks, rank)?;
+                    workspace::spark_mxfp4_workspace(cfg, &widths, executions).map_err(refusal)?
+                };
                 for (name, bytes) in [("execution", ws.device_bytes), ("staging", ws.pinned_bytes)] {
                     components.extend(when(
                         fixed(
@@ -812,7 +1016,11 @@ pub fn contract(
                             bytes,
                             live,
                             Category::Workspace,
-                            "NemoChonk SM121 Spark MXFP4 execution workspace and route staging",
+                            if inv.routed_backend.is_exl3() {
+                                "NemoChonk SM121 Spark EXL3/FITQ execution workspace and route staging"
+                            } else {
+                                "NemoChonk SM121 Spark MXFP4 execution workspace and route staging"
+                            },
                             maximum,
                         )
                         .into_iter()
@@ -833,7 +1041,11 @@ pub fn contract(
                         bytes,
                         Lifetime::RESIDENT,
                         Category::Experts,
-                        "routed MXFP4 experts (LayerShard intermediate slices)",
+                        if inv.routed_backend.is_exl3() {
+                            "routed EXL3/FITQ experts (balanced H128 slices)"
+                        } else {
+                            "routed MXFP4 experts (LayerShard intermediate slices)"
+                        },
                         maximum,
                     )
                     .into_iter()
@@ -855,8 +1067,9 @@ pub fn contract(
     }
 
     if inv.sparks > 0 {
-        let wire_bytes =
-            workspace::spark_wire_request_bytes(cfg, rows, s.prefill.waves).map_err(refusal)?;
+        let ingress = inv.spark_ingress();
+        let wire_bytes = workspace::spark_wire_request_bytes_for(cfg, rows, s.prefill.waves, ingress)
+            .map_err(refusal)?;
         components.extend(fixed(
             "nemochonk.r0.spark.wire",
             Location::coordinator(0),
@@ -881,7 +1094,7 @@ pub fn contract(
             ));
         }
 
-        let links = spark_link(cfg, inv.sparks, s)?;
+        let links = spark_link_for(cfg, inv.sparks, s, ingress)?;
         let endpoints: Vec<_> = links
             .iter()
             .map(|link| link.geometry().endpoints.endpoint)
@@ -1201,7 +1414,7 @@ pub fn expected_spark_assignments(
     if inv.sparks == 0 {
         return Ok(Vec::new());
     }
-    let links = spark_link(cfg, inv.sparks, s)?;
+    let links = spark_link_for(cfg, inv.sparks, s, inv.spark_ingress())?;
     let endpoints: Vec<_> = links
         .iter()
         .map(|link| link.geometry().endpoints.endpoint)
@@ -1233,11 +1446,12 @@ pub fn expected_spark_assignments(
         .collect()
 }
 
-/// Spark endpoint on GPU 0 using MXFP8 (`Fp8K32`) latent ingress (W4A8 MXFP4×MXFP8).
-pub fn spark_link(
+/// Spark endpoint on GPU 0 (`Fp8K32` latent ingress for MXFP4, `Bf16` for EXL3/FITQ).
+pub fn spark_link_for(
     cfg: &NemoChonkConfig,
     ranks: usize,
     s: &Settings,
+    ingress: cuteafd_core::SparkIngress,
 ) -> Result<Vec<placement::PreparedSparkLink>, Refusal> {
     use placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates};
     let geometry = geometry(cfg);
@@ -1253,7 +1467,7 @@ pub fn spark_link(
                 ring_depth: None,
                 capacity: u32::try_from(s.prefill.rows.max(s.decode_rows))
                     .map_err(|_| Refusal::Overflow("nemochonk transport rows"))?,
-                ingress: cuteafd_core::SparkIngress::Fp8K32,
+                ingress,
                 partial_reply_bytes: None,
             },
             rings,
@@ -1266,6 +1480,15 @@ pub fn spark_link(
         s.replies.prefill(false),
         Lifetime::TARGET,
     )?])
+}
+
+/// Spark endpoint on GPU 0 using MXFP8 (`Fp8K32`) latent ingress (W4A8 MXFP4×MXFP8).
+pub fn spark_link(
+    cfg: &NemoChonkConfig,
+    ranks: usize,
+    s: &Settings,
+) -> Result<Vec<placement::PreparedSparkLink>, Refusal> {
+    spark_link_for(cfg, ranks, s, cuteafd_core::SparkIngress::Fp8K32)
 }
 
 struct Prepared(p::Contract);

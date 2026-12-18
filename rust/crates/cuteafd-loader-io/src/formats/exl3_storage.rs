@@ -193,6 +193,40 @@ pub const FITQ_Q4K6: usize = 1046;
 /// The routed-expert decoder tiers of a FITQ Q3 or Q2 checkpoint: one package decodes K2 and K3.
 pub const FITQ_Q3_TIERS: [usize; 2] = [FITQ_Q3K2, FITQ_Q3K3];
 pub const FITQ_Q2_TIERS: [usize; 2] = [FITQ_Q2K2, FITQ_Q2K3];
+/// Mixed half-step FITQp pair (2.5 + 3.5 = 2.75 bpw effective, e.g. NemoChonk Flash FITQp-K2.75-MC).
+pub const FITQ_Q3K2P5_Q2K3P5_TIERS: [usize; 2] = [FITQ_Q3K2P5, FITQ_Q2K3P5];
+
+/// Whether `bits` is a valid FITQ routed-expert code id (all named FITQ codes excluding dense-only
+/// `8` / `fitq_plain8` and `FITQ_Q4K6` / `fitq_q4k6`).
+pub const fn fitq_routed_code(bits: usize) -> bool {
+    matches!(
+        bits,
+        2 | 3
+            | 4
+            | 6
+            | FITQ_T2P5
+            | FITQ_Q2K2
+            | FITQ_Q2K3
+            | FITQ_Q3K2
+            | FITQ_Q3K3
+            | FITQ_Q3K2P5
+            | FITQ_Q2K3P5
+            | FITQ_Q3K4P5
+            | FITQ_Q3K5
+            | FITQ_Q3K5P5
+    )
+}
+
+/// Whether a FITQ routed decoder tier set is eligible for Spark A8 prefill (#31367):
+/// legacy Q3/Q2 `2`/`3`/`2+3`, SyAv `2+3`, and split `4+6` preserve A8 where exported;
+/// general / half-step FITQ pairs including `2.5+3.5` (`[FITQ_Q3K2P5, FITQ_Q2K3P5]`) and
+/// `t2p5+3` run Spark A16 under `auto` and refuse forced `EXL3_PREFILL=int8`.
+pub fn fitq_supports_spark_a8(tiers: &[usize]) -> bool {
+    !tiers.is_empty()
+        && [FITQ_SYAV_TIERS, FITQ_SPLIT_TIERS, FITQ_Q3_TIERS, FITQ_Q2_TIERS]
+            .into_iter()
+            .any(|legacy| tiers.iter().all(|b| legacy.contains(b)))
+}
 
 /// Whether `bits` is the width key of a FITQ Q code: a code whose unit the package brings
 /// ([`FITQ_CODES_JSON`]). See [`fitq_shares_width`] for every code the headers cannot name.

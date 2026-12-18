@@ -1516,6 +1516,10 @@ fn sm121_spark_mxfp4_workspace_matches_manifest_capacities_and_live_tp2_receipts
         peer_diagnostics: false,
         rtx_expert_workspace: None,
         mtp_expert_workspace: None,
+        fitq_prefill: Default::default(),
+        trellis_scratch: None,
+        head_trellis_scratch: None,
+        mtp_trellis_scratch: None,
     };
     let budgets = vec![
         recipe::planned_budget(0, PRO_TOTAL_BYTES),
@@ -1835,4 +1839,578 @@ fn unknown_spark_expert_geometry_fails_closed() {
         recipe::spark_rank_widths(&tiny, &[0], 2, 0).is_err(),
         "unknown NemoChonk geometry must fail closed in spark_rank_widths"
     );
+}
+
+#[cfg(test)]
+mod mc_fitqp_tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use cuteafd_core::spark_reply::SparkReplyFormats;
+    use cuteafd_loader_io::formats::exl3_storage::{
+        bits_per_weight, trellis_width, Exl3Codebook, FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION,
+        FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q4K6,
+    };
+    use cuteafd_loader_placement::plan::checkpoint::mc::{
+        FITQ_FEATURE, MC_MANIFEST, REPLY_REF_FILE, REPLY_REF_METHOD, REPLY_REF_SCHEMA,
+    };
+    use cuteafd_loader_placement::plan::fitq_prefill;
+    use sha2::{Digest, Sha256};
+
+    use crate::families::nemochonk::{core as nemochonk_core, reply_ref, weights::RoutedBackend};
+    use crate::placement::families::nemochonk as recipe;
+
+    fn fitq_input_rotation(cfg: &NemoChonkConfig, stem: &str, k: usize) -> usize {
+        if stem.contains(".experts.") && stem.ends_with(".w1") {
+            match cfg.moe.expert_latent_dim {
+                1536 => 512,
+                768 => 256,
+                _ => 128,
+            }
+        } else if stem.ends_with(".attention.wo") && k == cfg.n_heads * cfg.head_dim && k % 4096 == 0
+        {
+            4096
+        } else if stem.ends_with(".attention.wo") && k == cfg.gdp.out_dim() && k % 512 == 0 {
+            512
+        } else {
+            128
+        }
+    }
+
+    fn fitq_module_tensors(stem: &str, n: usize, k: usize, bits_key: usize, in_rot: usize) -> Vec<Tensor> {
+        vec![
+            t(format!("{stem}.trellis"), "I16", &[k / 16, n / 16, trellis_width(bits_key)]),
+            t(format!("{stem}.suh"), "F16", &[k / in_rot, in_rot]),
+            t(format!("{stem}.svh"), "F16", &[n / 128, 128]),
+            t(format!("{stem}.fitq_srow"), "F16", &[n]),
+            t(format!("{stem}.fitq"), "I32", &[]),
+        ]
+    }
+
+    fn fitq_storage_entry(stem: &str, bits_key: usize, k: usize, n: usize, in_rot: usize) -> Value {
+        let w = trellis_width(bits_key);
+        let bpw = if w % 16 == 0 {
+            json!(w / 16)
+        } else {
+            json!(bits_per_weight(bits_key))
+        };
+        json!({
+            "quant_format": "exl3",
+            "codebook": Exl3Codebook::Fitq.native_name(bits_key),
+            "bits_per_weight": bpw,
+            "rotation": { "input": in_rot, "output": 128 },
+            "stored_tensors": {
+                format!("{stem}.trellis"): { "torch_dtype": "int16", "shape": [k / 16, n / 16, w] },
+                format!("{stem}.suh"): { "torch_dtype": "float16", "shape": [k / in_rot, in_rot] },
+                format!("{stem}.svh"): { "torch_dtype": "float16", "shape": [n / 128, 128] },
+                format!("{stem}.fitq_srow"): { "torch_dtype": "float16", "shape": [n] },
+                format!("{stem}.fitq"): { "torch_dtype": "int32", "shape": [] }
+            }
+        })
+    }
+
+    /// Build a complete, spec-faithful NemoChonk MC FITQp `2.5+3.5` (2.75 bpw) checkpoint with:
+    /// - `cuteafd-mc.json` (`original`, `k8-compact`, `k6-compact`, `required_features: [exl3-codebook-fitq]`)
+    /// - Mixed `q3k2p5` (75%) + `q2k3p5` (25%) ungated `w1`/`w2` trunk routed experts with wide `w1` rotation
+    /// - Hybrid `original` / `fp8-compact`: BF16 core (converted to block-128 FP8 under `fp8-compact`) +
+    ///   native MXFP4 MTP routed experts (`mtp_layers.0.experts.*`, excluded from `fp8_tensors`)
+    /// - Compact `k8-compact` (`fitq_plain8`) & `k6-compact` (`fitq_q4k6`): all-EXL3 trunk + MTP core +
+    ///   EXL3 `2.5+3.5` MTP routed experts
+    /// - Optional `reply-ref-00001-of-00001.safetensors` sidecar keyed by `reply_ref_layers`.
+    fn write_mc_fitqp_snapshot(
+        dir: &Path,
+        base_params: &Value,
+        reply_ref_layers: Option<&[usize]>,
+    ) -> NemoChonkConfig {
+        let mut params = base_params.clone();
+        params.as_object_mut().unwrap().remove("quantization");
+        params.as_object_mut().unwrap().remove("converted");
+        let cfg = NemoChonkConfig::from_params(&params).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+
+        let keep_list = nemochonk_core::expected(&cfg, cfg.mtp.is_some());
+        let keep_names: BTreeSet<String> = keep_list.keys().cloned().collect();
+
+        // Partition baseline consolidated tensors into:
+        // - shared native non-core / non-routed tensors (embeddings, norms, router, latent proj, GDP narrow, indexer, vision, mtp_linear/norms)
+        // - original keep-list BF16 weights (`keep_names`)
+        // - hybrid original native MXFP4 MTP experts (`mtp_layers.0.experts.*`)
+        // And replace trunk routed MXFP4 experts with FITQp `2.5+3.5` ungated `w1`/`w2` EXL3 modules.
+        let mut shared_tensors: Vec<Tensor> = Vec::new();
+        let mut shared_storage = serde_json::Map::new();
+        let mut original_mtp_experts: Vec<Tensor> = Vec::new();
+        for tensor in tensors_for_config(&cfg) {
+            let name = &tensor.0;
+            if keep_names.contains(name) {
+                continue;
+            }
+            if name.starts_with("layers.") && name.contains(".experts.") {
+                continue;
+            }
+            if name.starts_with("mtp_layers.0.experts.") {
+                original_mtp_experts.push(tensor);
+                continue;
+            }
+            shared_tensors.push(tensor);
+        }
+
+        // Trunk routed EXL3 FITQp 2.5+3.5 experts (75% q3k2p5, 25% q2k3p5 -> 2.75 bpw).
+        let moe = &cfg.moe;
+        for &b in &cfg.moe_blocks() {
+            let sub = cfg.blocks[b].mixer_sublayer;
+            for e in 0..moe.num_experts {
+                let bits_key = if (b + e) % 4 == 0 { FITQ_Q2K3P5 } else { FITQ_Q3K2P5 };
+                let w1 = format!("layers.{sub}.experts.{e}.w1");
+                let w1_rot = fitq_input_rotation(&cfg, &w1, moe.expert_latent_dim);
+                shared_tensors.extend(fitq_module_tensors(
+                    &w1,
+                    moe.expert_hidden_dim,
+                    moe.expert_latent_dim,
+                    bits_key,
+                    w1_rot,
+                ));
+                shared_storage.insert(
+                    w1.clone(),
+                    fitq_storage_entry(&w1, bits_key, moe.expert_latent_dim, moe.expert_hidden_dim, w1_rot),
+                );
+                let w2 = format!("layers.{sub}.experts.{e}.w2");
+                shared_tensors.extend(fitq_module_tensors(
+                    &w2,
+                    moe.expert_latent_dim,
+                    moe.expert_hidden_dim,
+                    bits_key,
+                    128,
+                ));
+                shared_storage.insert(
+                    w2.clone(),
+                    fitq_storage_entry(&w2, bits_key, moe.expert_hidden_dim, moe.expert_latent_dim, 128),
+                );
+            }
+        }
+
+        // Write shared shard and compute MC shared_inventory_sha256.
+        let shared_shard = "shared-experts.safetensors";
+        write_safetensors(&dir.join(shared_shard), &shared_tensors);
+        let shared_names: BTreeSet<&str> = shared_tensors.iter().map(|t| t.0.as_str()).collect();
+        let mut sh = Sha256::new();
+        for name in &shared_names {
+            sh.update(format!("{name}\0{shared_shard}\n"));
+        }
+        let shared_digest = format!("{:x}", sh.finalize());
+
+        // Compact MTP EXL3 FITQp 2.5+3.5 experts (shared across k8-compact & k6-compact).
+        let mut compact_mtp_experts: Vec<Tensor> = Vec::new();
+        let mut compact_mtp_storage = serde_json::Map::new();
+        if cfg.mtp.as_ref().is_some_and(|m| m.is_moe) {
+            for e in 0..moe.num_experts {
+                let bits_key = if e % 4 == 0 { FITQ_Q2K3P5 } else { FITQ_Q3K2P5 };
+                let w1 = format!("mtp_layers.0.experts.{e}.w1");
+                let w1_rot = fitq_input_rotation(&cfg, &w1, moe.expert_latent_dim);
+                compact_mtp_experts.extend(fitq_module_tensors(
+                    &w1,
+                    moe.expert_hidden_dim,
+                    moe.expert_latent_dim,
+                    bits_key,
+                    w1_rot,
+                ));
+                compact_mtp_storage.insert(
+                    w1.clone(),
+                    fitq_storage_entry(&w1, bits_key, moe.expert_latent_dim, moe.expert_hidden_dim, w1_rot),
+                );
+                let w2 = format!("mtp_layers.0.experts.{e}.w2");
+                compact_mtp_experts.extend(fitq_module_tensors(
+                    &w2,
+                    moe.expert_latent_dim,
+                    moe.expert_hidden_dim,
+                    bits_key,
+                    128,
+                ));
+                compact_mtp_storage.insert(
+                    w2.clone(),
+                    fitq_storage_entry(&w2, bits_key, moe.expert_hidden_dim, moe.expert_latent_dim, 128),
+                );
+            }
+            write_safetensors(&dir.join("compact-mtp-experts.safetensors"), &compact_mtp_experts);
+        }
+
+        let mut variants = Vec::new();
+        for (view, core_bits, core_key, suffix) in [
+            ("original", 16usize, 0usize, ""),
+            ("k8-compact", 8usize, 8usize, ".k8"),
+            ("k6-compact", 6usize, FITQ_Q4K6, ".k6"),
+        ] {
+            let index_name = format!("model{suffix}.safetensors.index.json");
+            let config_name = format!("config{suffix}.json");
+            let quant_name = format!("quantize_config{suffix}.json");
+            let core_shard = format!("core{suffix}.safetensors");
+
+            let mut core_tensors: Vec<Tensor> = Vec::new();
+            let mut core_names: Vec<String> = Vec::new();
+            let mut storage = shared_storage.clone();
+            let mut weight_map: BTreeMap<String, String> = shared_names
+                .iter()
+                .map(|&n| (n.to_owned(), shared_shard.to_owned()))
+                .collect();
+
+            if core_bits == 16 {
+                for (name, shape) in &keep_list {
+                    core_tensors.push(t(name.clone(), "BF16", shape));
+                    core_names.push(name.clone());
+                    weight_map.insert(name.clone(), core_shard.clone());
+                }
+                for mtp_t in &original_mtp_experts {
+                    core_names.push(mtp_t.0.clone());
+                    weight_map.insert(mtp_t.0.clone(), core_shard.clone());
+                    core_tensors.push(mtp_t.clone());
+                }
+            } else {
+                for (name, shape) in &keep_list {
+                    let stem = name.strip_suffix(".weight").unwrap();
+                    let in_rot = fitq_input_rotation(&cfg, stem, shape[1]);
+                    for tensor in fitq_module_tensors(stem, shape[0], shape[1], core_key, in_rot) {
+                        core_names.push(tensor.0.clone());
+                        weight_map.insert(tensor.0.clone(), core_shard.clone());
+                        core_tensors.push(tensor);
+                    }
+                    storage.insert(
+                        stem.to_owned(),
+                        fitq_storage_entry(stem, core_key, shape[1], shape[0], in_rot),
+                    );
+                }
+                for mtp_t in &compact_mtp_experts {
+                    core_names.push(mtp_t.0.clone());
+                    weight_map.insert(mtp_t.0.clone(), "compact-mtp-experts.safetensors".into());
+                }
+                storage.extend(compact_mtp_storage.clone());
+            }
+
+            write_safetensors(&dir.join(&core_shard), &core_tensors);
+            let mut qcfg = json!({
+                "quant_method": "exl3",
+                "format": "exl3",
+                "checkpoint_format": "exl3",
+                "method": "exl3",
+                "codebook": "fitq",
+                FITQ_FORMAT_KEY: FITQ_FORMAT_ROTATION,
+                "bits": 2.5,
+                "desc_act": false,
+                "group_size": -1,
+                "out_scales": "auto",
+                "pack_dtype": "int32",
+                "per_module_metadata": format!("{quant_name}:tensor_storage")
+            });
+            if core_bits != 16 {
+                qcfg["core_bits"] = json!(core_bits);
+                qcfg["head_bits"] = json!(core_bits);
+                qcfg["mtp_bits"] = json!(core_bits);
+            }
+            let mut view_cfg = params.clone();
+            view_cfg["quantization_config"] = qcfg.clone();
+            view_cfg["transformers_weights"] = json!(index_name);
+            let mut quant_doc = qcfg.clone();
+            quant_doc["tensor_storage"] = Value::Object(storage);
+
+            let mut hashes = BTreeMap::new();
+            for (fname, doc) in [
+                (&config_name, view_cfg),
+                (&quant_name, quant_doc),
+                (&index_name, json!({ "weight_map": weight_map })),
+            ] {
+                let bytes = serde_json::to_vec(&doc).unwrap();
+                hashes.insert(fname.clone(), format!("{:x}", Sha256::digest(&bytes)));
+                std::fs::write(dir.join(fname), bytes).unwrap();
+            }
+            core_names.sort();
+            let mut vh = Sha256::new();
+            vh.update(format!("cuteafd-mc-view-v1\0{view}\0{shared_digest}\0"));
+            for (fname, digest) in &hashes {
+                vh.update(format!("{fname}\0{digest}\n"));
+            }
+            variants.push(json!({
+                "name": view,
+                "index": index_name,
+                "config": config_name,
+                "quantize": quant_name,
+                "core_bits": core_bits,
+                "core_tensors": core_names,
+                "metadata_sha256": hashes,
+                "fingerprint": format!("{:x}", vh.finalize()),
+            }));
+        }
+
+        let mut mc_doc = json!({
+            "schema": "cuteafd-mc-v1",
+            "required_features": [FITQ_FEATURE],
+            "source": {
+                "repo": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+                "revision": "418b84aa0a1f4c912fe220f544f515a44b259389"
+            },
+            "original_core_dtype": "BF16",
+            "shared_inventory_sha256": shared_digest,
+            "variants": variants,
+        });
+
+        if let Some(layers) = reply_ref_layers {
+            let mut sidecar = Vec::with_capacity(layers.len() * 2);
+            for &layer in layers {
+                let (mean_name, rows_name) =
+                    cuteafd_loader_placement::plan::checkpoint::mc::ReplyRef::tensor_names(layer);
+                sidecar.push(t(mean_name, "F32", &[moe.num_experts, moe.expert_hidden_dim]));
+                sidecar.push(t(rows_name, "I32", &[moe.num_experts]));
+            }
+            let sidecar_path = dir.join(REPLY_REF_FILE);
+            write_safetensors(&sidecar_path, &sidecar);
+            let sidecar_bytes = std::fs::read(&sidecar_path).unwrap();
+            let sidecar_sha = format!("{:x}", Sha256::digest(&sidecar_bytes));
+            mc_doc["reply_ref"] = json!({
+                "schema": REPLY_REF_SCHEMA,
+                "file": REPLY_REF_FILE,
+                "sha256": sidecar_sha,
+                "source": {
+                    "repo": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+                    "revision": "418b84aa0a1f4c912fe220f544f515a44b259389"
+                },
+                "layers": layers,
+                "experts": moe.num_experts,
+                "intermediate": moe.expert_hidden_dim,
+                "dtype": "F32",
+                "min_rows": 64,
+                "calibration": {
+                    "dataset": {
+                        "repo_id": "test/calibration",
+                        "revision": "0123456789012345678901234567890123456789",
+                        "sha256sums_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    },
+                    "tokens": 65536,
+                    "method": REPLY_REF_METHOD,
+                    "producer": { "commit": "0123456789abcdef0123456789abcdef01234567" }
+                }
+            });
+        }
+
+        std::fs::write(dir.join(MC_MANIFEST), serde_json::to_vec(&mc_doc).unwrap()).unwrap();
+        cfg
+    }
+
+    #[test]
+    fn mc_fitqp_k2p5_3p5_four_views_open_plan_and_exact_memory_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let flash_cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+        let moe_blocks = flash_cfg.moe_blocks();
+        let _cfg = write_mc_fitqp_snapshot(dir.path(), &flash_params_json(), Some(&moe_blocks));
+
+        let mut core_bytes_by_view = BTreeMap::new();
+        for (view_mode, expected_core_mode, expected_draft_stages) in [
+            (CoreView::Original, CoreNumericsMode::Bf16, 0usize),
+            (CoreView::Fp8Compact, CoreNumericsMode::Fp8Block128, 0usize),
+            (CoreView::K8Compact, CoreNumericsMode::Exl3Compact { bits: 8 }, 1usize),
+            (CoreView::K6Compact, CoreNumericsMode::Exl3Compact { bits: 6 }, 1usize),
+        ] {
+            let view = CheckpointView::select(dir.path(), view_mode)
+                .unwrap_or_else(|e| panic!("select {view_mode:?}: {e:#}"));
+            let input = BudgetedPlanInput::open_view_with_families(&view, crate::FAMILIES)
+                .unwrap_or_else(|e| panic!("open {view_mode:?}: {e:#}"));
+
+            let catalog = input.expert_catalog().expect("EXL3 FITQp catalog");
+            let exl3 = catalog.exl3().expect("EXL3 manifest");
+            assert_eq!(exl3.codebook(), Exl3Codebook::Fitq);
+            assert_eq!(exl3.decoder_tiers(), &[FITQ_Q3K2P5, FITQ_Q2K3P5]);
+            assert_eq!(catalog.routed_experts().draft_stages, expected_draft_stages);
+
+            // Verify CoreNumericsMode resolution.
+            assert_eq!(
+                CoreNumericsMode::from_checkpoint(&flash_cfg, true, view_mode).unwrap(),
+                expected_core_mode
+            );
+
+            // Full-scale Flash MC FITQp 2.75 bpw fits 1x RTX + 2 Sparks on all 4 views with
+            // exact owner accounting (`other_bytes == 0`), both with MTP on and SPECULATOR=off!
+            for mtp_on in [true, false] {
+                let mut opts = plan_options(1, 2, 16, 64);
+                opts.vision = MediaMode::Off;
+                let layout = opts.layout.as_mut().unwrap();
+                layout.native_mtp_layers = if mtp_on { 3 } else { 0 };
+                layout.decode_graphs = false;
+                layout.host_cache_bytes = Some(0);
+                layout.spark_reply_formats = SparkReplyFormats::default();
+                layout.nemochonk_kv = NemoChonkKvFormats::DEFAULT;
+
+                let label = format!("Flash MC {} mtp={mtp_on}", view_mode.name());
+                let report = input
+                    .plan_with_cpu_limit(&opts, CPU_30S)
+                    .unwrap_or_else(|e| panic!("plan {label}: {e:#}"));
+                assert!(
+                    report.fits && report.placement_supported && report.sizing_admitted,
+                    "{label} must fit 1xRTX+2Sparks: hints={:?}",
+                    report.hints
+                );
+                // Ungated FITQ routed package is not yet exported in PROGRAMS.json (SparkInfer #923),
+                // so native_serving_admitted stays fail-closed false until exported.
+                assert!(
+                    !report.native_serving_admitted,
+                    "{label} must stay fail-closed before SparkInfer #923 export"
+                );
+                assert_named_owners_zero_other(&report, &label);
+                let mem = report.memory_layout.as_ref().expect("memory_layout");
+                let rtx0 = mem
+                    .devices
+                    .iter()
+                    .find(|d| d.name() == "rtx0" || d.name().starts_with("gpu") || d.name().starts_with("rtx"))
+                    .expect("rtx0 device");
+                if expected_core_mode.is_trellis() {
+                    assert!(
+                        rtx0.items.iter().any(|o| o.group == "dense EXL3/FITQ core projection scratch"),
+                        "missing body trellis scratch owner on {label}: {:?}",
+                        rtx0.items.iter().map(|i| &i.group).collect::<Vec<_>>()
+                    );
+                    assert!(
+                        rtx0.items.iter().any(|o| o.group == "dense EXL3/FITQ vocabulary head projection scratch"),
+                        "missing head trellis scratch owner on {label}"
+                    );
+                    let has_mtp_scratch = rtx0
+                        .items
+                        .iter()
+                        .any(|o| o.group == "MTP dense EXL3/FITQ core projection scratch");
+                    assert_eq!(
+                        has_mtp_scratch, mtp_on,
+                        "MTP trellis scratch presence must match mtp_on on {label}"
+                    );
+                }
+                if mtp_on {
+                    let w = *report
+                        .bytes_by_owner
+                        .get("coordinator trunk core arenas")
+                        .expect("coordinator trunk core arenas");
+                    core_bytes_by_view.insert(view_mode.name(), w);
+                }
+            }
+
+            // Uneven Spark world (3 Sparks) must fail closed for FITQ (`UnevenFitq`).
+            let mut uneven = plan_options(1, 3, 16, 64);
+            uneven.vision = MediaMode::Off;
+            uneven.layout.as_mut().unwrap().decode_graphs = false;
+            uneven.layout.as_mut().unwrap().host_cache_bytes = Some(0);
+            let uneven_report = input.plan_with_cpu_limit(&uneven, CPU_30S).unwrap();
+            assert!(
+                !uneven_report.placement_supported,
+                "uneven 3-Spark FITQ world must be refused on {view_mode:?}"
+            );
+        }
+
+        // Strict core footprint ordering: k6-compact < k8-compact < fp8-compact < original!
+        let orig = core_bytes_by_view["original"];
+        let fp8 = core_bytes_by_view["fp8-compact"];
+        let k8 = core_bytes_by_view["k8-compact"];
+        let k6 = core_bytes_by_view["k6-compact"];
+        eprintln!(
+            "MC FITQp 2.5+3.5 trunk core arena bytes: original={orig} ({:.2} GiB), fp8-compact={fp8} ({:.2} GiB), k8-compact={k8} ({:.2} GiB), k6-compact={k6} ({:.2} GiB)",
+            orig as f64 / GIB,
+            fp8 as f64 / GIB,
+            k8 as f64 / GIB,
+            k6 as f64 / GIB,
+        );
+        assert!(
+            k6 < fp8 && k6 < k8 && fp8 < orig && k8 < orig,
+            "expected compact core footprint order k6 ({k6}) < fp8 ({fp8}), k8 ({k8}) < original ({orig})"
+        );
+    }
+
+    #[test]
+    fn spark_a16_auto_and_forced_a8_refusal_contract_31367() {
+        let fitqp = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::Fitq,
+            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+            input_rotation: 512,
+        };
+        assert_eq!(
+            recipe::check_exl3_prefill(fitq_prefill::Request::Auto, &fitqp).unwrap(),
+            fitq_prefill::Policy::Exact
+        );
+        assert_eq!(
+            recipe::check_exl3_prefill(fitq_prefill::Request::Exact, &fitqp).unwrap(),
+            fitq_prefill::Policy::Exact
+        );
+        let err = recipe::check_exl3_prefill(fitq_prefill::Request::Int8, &fitqp).unwrap_err();
+        assert!(
+            err.to_string().contains("int8") || err.to_string().contains("A8"),
+            "unexpected forced-A8 refusal message: {err}"
+        );
+
+        // Also check through full BudgetedPlanInput with `--exl3-prefill int8`.
+        let dir = tempfile::tempdir().unwrap();
+        let flash_cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+        let _ = write_mc_fitqp_snapshot(dir.path(), &flash_params_json(), Some(&flash_cfg.moe_blocks()));
+        let view = CheckpointView::select(dir.path(), CoreView::K6Compact).unwrap();
+        let input = BudgetedPlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+        let mut opts = plan_options(1, 2, 16, 64);
+        opts.vision = MediaMode::Off;
+        opts.fitq_prefill = fitq_prefill::Request::Int8;
+        let layout = opts.layout.as_mut().unwrap();
+        layout.fitq_prefill = fitq_prefill::Request::Int8;
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+        assert!(
+            !report.native_serving_admitted && !report.placement_supported,
+            "EXL3_PREFILL=int8 must be refused on NemoChonk FITQp 2.5+3.5: hints={:?}",
+            report.hints
+        );
+    }
+
+    #[test]
+    fn reply_ref_block_idx_contract_31478_accepts_moe_blocks_and_refuses_sublayers_or_mtp() {
+        let flash_cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+        let moe_blocks = flash_cfg.moe_blocks();
+        assert_eq!(flash_cfg.blocks.len(), 52);
+        assert_eq!(*moe_blocks.first().unwrap(), 3);
+        assert_eq!(*moe_blocks.last().unwrap(), 49);
+
+        // 1. Valid decoder block_idx keying (0..51, excluding MTP) succeeds end-to-end.
+        let ok_dir = tempfile::tempdir().unwrap();
+        write_mc_fitqp_snapshot(ok_dir.path(), &flash_params_json(), Some(&moe_blocks));
+        let view = CheckpointView::select(ok_dir.path(), CoreView::Original).unwrap();
+        let rr = view.reply_ref().expect("reply_ref manifest entry");
+        let entries = reply_ref::validate_sidecar_headers(&flash_cfg, rr, ok_dir.path()).unwrap();
+        assert_eq!(entries.len(), moe_blocks.len());
+        assert_eq!(entries[0].block_idx, 3);
+        assert_eq!(entries[0].mixer_sublayer, flash_cfg.blocks[3].mixer_sublayer);
+        assert!(reply_ref::covers_block(&flash_cfg, rr, 3));
+        assert!(!reply_ref::covers_block(&flash_cfg, rr, 0));
+        assert!(!reply_ref::covers_block(&flash_cfg, rr, flash_cfg.blocks.len()));
+        assert!(reply_ref::tensor_names_for_block(&flash_cfg, flash_cfg.blocks.len()).is_err());
+
+        // 2. Consolidated mixer_sublayer indexing (e.g., 6..88) fails closed in NEMOCHONK.open!
+        let sublayers: Vec<usize> = moe_blocks
+            .iter()
+            .map(|&b| flash_cfg.blocks[b].mixer_sublayer)
+            .collect();
+        let bad_sub_dir = tempfile::tempdir().unwrap();
+        write_mc_fitqp_snapshot(bad_sub_dir.path(), &flash_params_json(), Some(&sublayers));
+        let bad_sub_view = CheckpointView::select(bad_sub_dir.path(), CoreView::Original).unwrap();
+        let bad_sub_cp = Checkpoint::open_view(&bad_sub_view).unwrap();
+        let err = NEMOCHONK
+            .open(&bad_sub_cp)
+            .err()
+            .expect("sublayer-indexed reply_ref must fail in NEMOCHONK.open");
+        assert!(
+            err.to_string().contains("block_idx"),
+            "sublayer-indexed reply_ref must fail citing block_idx, got: {err:#}"
+        );
+
+        // 3. Including MTP block (`cfg.blocks.len() == 52`) fails closed in NEMOCHONK.open!
+        let mut with_mtp = moe_blocks.clone();
+        with_mtp.push(flash_cfg.blocks.len());
+        let bad_mtp_dir = tempfile::tempdir().unwrap();
+        write_mc_fitqp_snapshot(bad_mtp_dir.path(), &flash_params_json(), Some(&with_mtp));
+        let bad_mtp_view = CheckpointView::select(bad_mtp_dir.path(), CoreView::Original).unwrap();
+        let bad_mtp_cp = Checkpoint::open_view(&bad_mtp_view).unwrap();
+        let mtp_err = NEMOCHONK
+            .open(&bad_mtp_cp)
+            .err()
+            .expect("MTP-inclusive reply_ref must fail in NEMOCHONK.open");
+        assert!(
+            mtp_err.to_string().contains("MTP"),
+            "MTP-inclusive reply_ref must fail citing MTP, got: {mtp_err:#}"
+        );
+    }
 }

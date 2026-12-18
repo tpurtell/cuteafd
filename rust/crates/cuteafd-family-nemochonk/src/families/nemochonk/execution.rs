@@ -300,8 +300,39 @@ impl<'a> NemoChonkExecution<'a> {
         let unit_rows = usize::try_from(resolved.prefill.unit_rows)?;
         let waves = usize::try_from(resolved.prefill.waves)?;
 
-        let decode = PhasePrograms::bind(programs, geom, resolved, NemoChonkMqaMode::Decode)?;
-        let prefill = PhasePrograms::bind(programs, geom, resolved, NemoChonkMqaMode::Prefill)?;
+        let body_rows = unit_rows.max(decode_rows);
+        let trellis = resolved
+            .core_mode
+            .is_trellis()
+            .then(|| {
+                programs::TrellisPrograms::bind_trunk(
+                    device,
+                    programs,
+                    &weights,
+                    body_rows,
+                    decode_rows,
+                )
+                .map(Rc::new)
+            })
+            .transpose()?;
+        let decode = PhasePrograms::bind(
+            programs,
+            cfg,
+            geom,
+            resolved,
+            &weights,
+            trellis.clone(),
+            NemoChonkMqaMode::Decode,
+        )?;
+        let prefill = PhasePrograms::bind(
+            programs,
+            cfg,
+            geom,
+            resolved,
+            &weights,
+            trellis,
+            NemoChonkMqaMode::Prefill,
+        )?;
         let drafter = gdp.commit_operands().is_ok();
         let commit = drafter
             .then(|| programs::bind_gdp_commit(programs, cfg, geom, &decode.gdp_core, decode_rows))
@@ -397,7 +428,7 @@ impl<'a> NemoChonkExecution<'a> {
         );
         ensure!(
             self.experts.has_mtp(),
-            "NemoChonk MTP requires mounted mtp_layers.0 MXFP4 routed experts"
+            "NemoChonk MTP requires mounted mtp_layers.0 routed experts"
         );
         ensure!(
             Rc::ptr_eq(pages.stream(), &self.rank.stream),
@@ -408,7 +439,8 @@ impl<'a> NemoChonkExecution<'a> {
             "NemoChonk MTP page pool differs from target DSA page pool"
         );
         let geom = programs::geometry(&self.cfg, 1)?;
-        let mtp_progs = MtpPrograms::bind(programs, geom, &self.resolved)?;
+        let mtp_progs =
+            MtpPrograms::bind(self.rank.stream.device, programs, geom, &self.resolved, &weights)?;
         let capture = usize::try_from(self.resolved.prefill.unit_rows * self.resolved.prefill.waves)?;
         self.mtp = Some(NemoChonkMtp::new(
             &self.cfg,
@@ -547,6 +579,7 @@ impl<'a> NemoChonkExecution<'a> {
         Ok(Target {
             library: self.library,
             decode_phase: &self.rank.decode,
+            target_weights: &self.rank.weights,
             embedding,
             head_weight: self.rank.weights.head()?,
             logits: self.logits.buffer,
@@ -1140,6 +1173,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         let target = Target {
             library: self.library,
             decode_phase: &self.rank.decode,
+            target_weights: &self.rank.weights,
             embedding,
             head_weight: self.rank.weights.head()?,
             logits: self.logits.buffer,

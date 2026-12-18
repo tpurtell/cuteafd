@@ -1,10 +1,18 @@
 //! Binding and fail-closed validation of all NemoChonk SparkInfer AOT coordinator programs
 //! via `cuteafd_ffi::nemochonk` (#972).
-use super::options::Resolved;
-use crate::shared::qwen::{self, RecurrentGeometry};
+use super::{options::Resolved, weights::RankWeights};
+use crate::shared::{
+    dense_trellis::{CoreWeights, Projection, ProjectionLayout, ProjectionScratch},
+    memory::{device::Device, Tag},
+    prefix::view,
+    qwen::{self, RecurrentGeometry},
+};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
 use cuteafd_ffi::{
+    dense_trellis::{DenseTrellisPolicy, DispatchStep, InputStep, TrellisDType},
+    draft_projection::{ProjectionOutput, ProjectionSchedule},
+    native_attention::{self, Fp8Projections},
     nemochonk::{
         self, NemoChonkAddRmsNorm, NemoChonkBf16Projection, NemoChonkClampedRelu2,
         NemoChonkClampedRelu2Descriptor, NemoChonkCoreView, NemoChonkExpertInputQuant,
@@ -19,9 +27,22 @@ use cuteafd_ffi::{
         NemoChonkWideResidualWrite,
     },
     programs::Programs,
+    CuteafdDeviceBuffer as Buffer,
 };
-use cuteafd_loader_nemochonk::families::nemochonk::config::{CoreNumericsMode, NemoChonkConfig};
-use std::collections::{BTreeMap, BTreeSet};
+use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+use cuteafd_loader_nemochonk::families::nemochonk::{
+    config::{CoreNumericsMode, NemoChonkConfig},
+    core, weights, workspace,
+};
+use cuteafd_loader_placement::{
+    formats::trellis_core::ProjectionScratchLayout,
+    plan::{checkpoint::Checkpoint, fitq_prefill},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::c_void,
+    rc::Rc,
+};
 
 /// Resolve the static `NemoChonkGeometry` for `cfg` and `ranks` (1 or 2).
 pub fn geometry(cfg: &NemoChonkConfig, ranks: usize) -> Result<NemoChonkGeometry> {
@@ -72,7 +93,9 @@ pub fn kv_format_draft(layout: GqaPlaneKvLayout) -> Result<NemoChonkKvFormat> {
 
 pub fn ffi_core_view(mode: CoreNumericsMode) -> NemoChonkCoreView {
     match mode {
-        CoreNumericsMode::Bf16 => NemoChonkCoreView::Original,
+        CoreNumericsMode::Bf16
+        | CoreNumericsMode::Fp8Block128
+        | CoreNumericsMode::Exl3Compact { .. } => NemoChonkCoreView::Original,
         CoreNumericsMode::Mxfp8W8A8 => NemoChonkCoreView::Fp8Compact,
     }
 }
@@ -209,6 +232,406 @@ pub fn required_program_names(cfg: &NemoChonkConfig, resolved: &Resolved) -> Res
     Ok(names)
 }
 
+/// Pre-weight manifest inspection for compact MC core modes (`k8-compact`, `k6-compact`,
+/// `fp8-compact`): returns the exact additional program names to preload into `PreWeight`
+/// AND, for trellis cores, the exact packed scratch sizes (`body`, `head`, `mtp`) matching
+/// the installed `PROGRAMS.json` policies byte-for-byte.
+pub fn compact_core_plan(
+    programs: &Programs<'_>,
+    cfg: &NemoChonkConfig,
+    checkpoint: &Checkpoint,
+    resolved: &Resolved,
+    drafting: bool,
+) -> Result<(BTreeSet<String>, Option<workspace::TrellisScratchBytes>)> {
+    let mut names = BTreeSet::new();
+    let body_rows = usize::try_from(resolved.prefill.unit_rows)?.max(resolved.decode_rows);
+    let decode_rows = resolved.decode_rows;
+    let checkpoint_has_mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
+    match resolved.core_mode {
+        CoreNumericsMode::Bf16 | CoreNumericsMode::Mxfp8W8A8 => Ok((names, None)),
+        CoreNumericsMode::Fp8Block128 => {
+            let fp8 = core::fp8_projections(cfg, checkpoint, checkpoint_has_mtp)?;
+            let decode_cap = native_attention::decode_capacity(decode_rows)?;
+            let prefill_cap = if body_rows <= 64 { 64 } else { 4096 };
+            for (stem, &[n, k]) in &fp8 {
+                if !drafting && stem.starts_with("mtp_layers.") {
+                    continue;
+                }
+                if stem == "output" {
+                    names.insert(native_attention::name_scheduled(
+                        k,
+                        n,
+                        decode_cap,
+                        ProjectionOutput::F32,
+                        ProjectionSchedule::RowTiled,
+                    ));
+                } else {
+                    names.insert(native_attention::name_scheduled(
+                        k,
+                        n,
+                        decode_cap,
+                        ProjectionOutput::Bf16,
+                        ProjectionSchedule::RowTiled,
+                    ));
+                    if !stem.starts_with("mtp_layers.") {
+                        names.insert(native_attention::name_scheduled(
+                            k,
+                            n,
+                            prefill_cap,
+                            ProjectionOutput::Bf16,
+                            ProjectionSchedule::RowTiled,
+                        ));
+                    }
+                }
+            }
+            Ok((names, None))
+        }
+        CoreNumericsMode::Exl3Compact { .. } => {
+            let codebook =
+                fitq_prefill::declared_codebook(&checkpoint.config).unwrap_or(Exl3Codebook::Mcg);
+            let compact =
+                core::compact_projections(cfg, checkpoint, checkpoint_has_mtp, codebook, 1)?;
+            let mut body: Option<ProjectionScratchLayout> = None;
+            let mut head: Option<ProjectionScratchLayout> = None;
+            let mut mtp: Option<ProjectionScratchLayout> = None;
+            for (stem, proj) in &compact {
+                let Some(p) = weights::part(cfg, &format!("{stem}.weight")) else {
+                    continue;
+                };
+                let is_mtp = p == weights::Part::MtpCore;
+                let is_head = stem == "output";
+                if is_mtp && !drafting {
+                    continue;
+                }
+                if !is_mtp && !weights::is_trunk_core(p) {
+                    continue;
+                }
+                let (k, n, side) = (proj.shape[1], proj.stored_outputs, 1usize);
+                let width = proj.width();
+                let book = proj.codebook.native_name(proj.bits);
+                let dtype = if is_head { TrellisDType::F32 } else { TrellisDType::Bf16 };
+                let policy = DenseTrellisPolicy::from_package_rotated(
+                    programs,
+                    k,
+                    n,
+                    side,
+                    width,
+                    book,
+                    proj.rotation,
+                )
+                .with_context(|| {
+                    format!(
+                        "missing NemoChonk dense trellis policy for {stem} (K={k}, N={n}, K{width}, {book}, rot={})",
+                        proj.rotation
+                    )
+                })?;
+                names.insert(policy.native_input.clone());
+                names.insert(policy.native.clone());
+                names.insert(policy.output_program.clone());
+                let fused = policy.fused_program_for(dtype);
+                if let Some(f) = fused {
+                    names.insert(f.to_owned());
+                }
+                let rows = if is_mtp || is_head { decode_rows } else { body_rows };
+                let layout = ProjectionScratchLayout::for_exact_core(
+                    k,
+                    n,
+                    rows,
+                    fused.is_some(),
+                    book,
+                    width,
+                )?;
+                let slot = if is_mtp {
+                    &mut mtp
+                } else if is_head {
+                    &mut head
+                } else {
+                    &mut body
+                };
+                match slot {
+                    Some(acc) => acc.merge(&layout)?,
+                    None => *slot = Some(layout),
+                }
+            }
+            let scratch = workspace::TrellisScratchBytes {
+                body: body.map_or(Ok(0), |l| l.packed_bytes().map(|b| b as u64))?,
+                head: head.map_or(Ok(0), |l| l.packed_bytes().map(|b| b as u64))?,
+                mtp: mtp.map_or(Ok(0), |l| l.packed_bytes().map(|b| b as u64))?,
+            };
+            Ok((names, Some(scratch)))
+        }
+    }
+}
+
+/// Unique key for a bound dense EXL3/FITQ projection program.
+pub type TrellisKey = (usize, usize, usize, &'static str, usize, usize);
+
+fn trellis_key(w: &CoreWeights<'_>) -> TrellisKey {
+    let side = match w.side {
+        TrellisSide::Output => 1,
+        TrellisSide::Input => 2,
+    };
+    (
+        w.shape[1],
+        w.shape[0],
+        side,
+        w.codebook.native_name(w.bits),
+        w.width(),
+        w.rotation,
+    )
+}
+
+/// Bound dense EXL3/FITQ compact core programs & packed scratch owners
+/// (`nemochonk.r0.trellis.scratch`, `nemochonk.head.trellis.scratch`, or `nemochonk.mtp.trellis.scratch`).
+pub struct TrellisPrograms<'a> {
+    body: BTreeMap<TrellisKey, Projection<'a>>,
+    body_scratch: Option<ProjectionScratch<'a>>,
+    head: Option<(Projection<'a>, ProjectionScratch<'a>)>,
+}
+
+impl<'a> TrellisPrograms<'a> {
+    pub fn bind_trunk(
+        device: Device<'a>,
+        programs: &'a Programs<'a>,
+        weights: &RankWeights<'a>,
+        body_rows: usize,
+        head_rows: usize,
+    ) -> Result<Self> {
+        let head_idx = weights.head_trellis_index();
+        let mut body = BTreeMap::new();
+        let mut body_layout: Option<ProjectionLayout> = None;
+        let mut head = None;
+        for (idx, w) in weights.trellis_weights().iter().enumerate() {
+            let k = trellis_key(w);
+            if Some(idx) == head_idx {
+                let proj = Projection::load_rotated(
+                    programs,
+                    k.0,
+                    k.1,
+                    k.2,
+                    k.4,
+                    k.3,
+                    k.5,
+                    head_rows,
+                    TrellisDType::F32,
+                )?;
+                let layout = ProjectionLayout::new(&proj.program, head_rows)?;
+                let scratch =
+                    layout.allocate_packed(device, Tag::workspace("nemochonk.head.trellis.scratch"))?;
+                head = Some((proj, scratch));
+            } else {
+                if !body.contains_key(&k) {
+                    let proj = Projection::load_rotated(
+                        programs,
+                        k.0,
+                        k.1,
+                        k.2,
+                        k.4,
+                        k.3,
+                        k.5,
+                        body_rows,
+                        TrellisDType::Bf16,
+                    )?;
+                    let next = ProjectionLayout::new(&proj.program, body_rows)?;
+                    match &mut body_layout {
+                        Some(acc) => acc.merge(&next)?,
+                        None => body_layout = Some(next),
+                    }
+                    body.insert(k, proj);
+                }
+            }
+        }
+        let body_scratch = body_layout
+            .map(|l| l.allocate_packed(device, Tag::workspace("nemochonk.r0.trellis.scratch")))
+            .transpose()?;
+        Ok(Self {
+            body,
+            body_scratch,
+            head,
+        })
+    }
+
+    pub fn bind_mtp(
+        device: Device<'a>,
+        programs: &'a Programs<'a>,
+        weights: &RankWeights<'a>,
+        decode_rows: usize,
+    ) -> Result<Self> {
+        let mut body = BTreeMap::new();
+        let mut body_layout: Option<ProjectionLayout> = None;
+        for w in weights.trellis_weights() {
+            let k = trellis_key(w);
+            if !body.contains_key(&k) {
+                let proj = Projection::load_rotated(
+                    programs,
+                    k.0,
+                    k.1,
+                    k.2,
+                    k.4,
+                    k.3,
+                    k.5,
+                    decode_rows,
+                    TrellisDType::Bf16,
+                )?;
+                let next = ProjectionLayout::new(&proj.program, decode_rows)?;
+                match &mut body_layout {
+                    Some(acc) => acc.merge(&next)?,
+                    None => body_layout = Some(next),
+                }
+                body.insert(k, proj);
+            }
+        }
+        let body_scratch = body_layout
+            .map(|l| l.allocate_packed(device, Tag::drafter_workspace("nemochonk.mtp.trellis.scratch")))
+            .transpose()?;
+        Ok(Self {
+            body,
+            body_scratch,
+            head: None,
+        })
+    }
+
+    pub fn launch_body(
+        &self,
+        w: &CoreWeights<'_>,
+        rows: usize,
+        input: Buffer,
+        out: Buffer,
+        decode: bool,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let k = trellis_key(w);
+        let proj = self
+            .body
+            .get(&k)
+            .with_context(|| format!("missing bound dense trellis projection {k:?}"))?;
+        let scratch = self
+            .body_scratch
+            .as_ref()
+            .context("dense trellis body scratch not allocated")?;
+        let step = if decode {
+            DispatchStep::Decode
+        } else {
+            DispatchStep::Prefill
+        };
+        proj.local_from(rows, input, w, scratch, InputStep::Rotate, step, out, None, stream)
+    }
+
+    pub fn launch_head(
+        &self,
+        w: &CoreWeights<'_>,
+        rows: usize,
+        input: Buffer,
+        out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let (proj, scratch) = self
+            .head
+            .as_ref()
+            .context("dense trellis head projection not bound")?;
+        proj.local(rows, input, w, scratch, out, stream)
+    }
+}
+
+/// Bound MC `fp8-compact` block-128 E4M3 W8A16 programs (zero extra device scratch;
+/// launches reuse the first 256 B of the active step workspace's `scratch` plane).
+pub struct BlockFp8Programs<'a> {
+    pub body: Fp8Projections<'a>,
+    pub head: Option<Fp8Projections<'a>>,
+}
+
+impl<'a> BlockFp8Programs<'a> {
+    pub fn bind_phase(
+        programs: &'a Programs<'a>,
+        cfg: &NemoChonkConfig,
+        weights: &RankWeights<'a>,
+        mode: NemoChonkMqaMode,
+        capacity: usize,
+        decode_rows: usize,
+    ) -> Result<Self> {
+        let shapes = weights.fp8_body_shapes();
+        let body = if mode == NemoChonkMqaMode::Decode {
+            Fp8Projections::load_decode_base_only(programs, &shapes, capacity, ProjectionOutput::Bf16)?
+        } else {
+            Fp8Projections::load_base_only(programs, &shapes, capacity, ProjectionOutput::Bf16)?
+        };
+        let head = weights
+            .has_fp8_head()
+            .then(|| {
+                Fp8Projections::load_decode_base_only(
+                    programs,
+                    &[(cfg.dim, cfg.vocab_size)],
+                    decode_rows,
+                    ProjectionOutput::F32,
+                )
+            })
+            .transpose()?;
+        Ok(Self { body, head })
+    }
+
+    pub fn bind_mtp(
+        programs: &'a Programs<'a>,
+        weights: &RankWeights<'a>,
+        decode_rows: usize,
+    ) -> Result<Self> {
+        let shapes = weights.fp8_body_shapes();
+        let body = Fp8Projections::load_decode_base_only(
+            programs,
+            &shapes,
+            decode_rows,
+            ProjectionOutput::Bf16,
+        )?;
+        Ok(Self { body, head: None })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_body(
+        &self,
+        scratch_plane: Buffer,
+        rows: usize,
+        k: usize,
+        n: usize,
+        input: Buffer,
+        values: Buffer,
+        scales: Buffer,
+        out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let need = self.body.scratch_bytes(k, n)?.max(256);
+        let scratch = view(scratch_plane, 0, need)?;
+        unsafe {
+            self.body
+                .launch(input.ptr, values.ptr, scales.ptr, out, scratch, rows, k, n, stream)
+        }?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_head(
+        &self,
+        scratch_plane: Buffer,
+        rows: usize,
+        k: usize,
+        n: usize,
+        input: Buffer,
+        values: Buffer,
+        scales: Buffer,
+        logits: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let head = self
+            .head
+            .as_ref()
+            .context("block-128 FP8 head program not bound")?;
+        let need = head.scratch_bytes(k, n)?.max(256);
+        let scratch = view(scratch_plane, 0, need)?;
+        unsafe {
+            head.launch(input.ptr, values.ptr, scales.ptr, logits, scratch, rows, k, n, stream)
+        }?;
+        Ok(())
+    }
+}
+
 /// Bound Ask #301 MXFP8 W8A8 programs (only present when `CORE_VIEW=fp8-compact`).
 pub struct Mxfp8Programs<'a> {
     pub quant: BTreeMap<usize, NemoChonkMxfp8Quant<'a>>,
@@ -258,13 +681,18 @@ pub struct PhasePrograms<'a> {
     pub clamped_relu2_shared: NemoChonkClampedRelu2<'a>,
     pub bf16_proj: BTreeMap<(usize, usize, NemoChonkProjectionOutput), NemoChonkBf16Projection<'a>>,
     pub mxfp8: Option<Mxfp8Programs<'a>>,
+    pub block_fp8: Option<BlockFp8Programs<'a>>,
+    pub trellis: Option<Rc<TrellisPrograms<'a>>>,
 }
 
 impl<'a> PhasePrograms<'a> {
     pub fn bind(
         programs: &'a Programs<'a>,
+        cfg: &NemoChonkConfig,
         geom: NemoChonkGeometry,
         resolved: &Resolved,
+        weights: &RankWeights<'a>,
+        trellis: Option<Rc<TrellisPrograms<'a>>>,
         mode: NemoChonkMqaMode,
     ) -> Result<Self> {
         let d = geom.hidden();
@@ -342,6 +770,9 @@ impl<'a> PhasePrograms<'a> {
         let mxfp8 = (resolved.core_mode == CoreNumericsMode::Mxfp8W8A8)
             .then(|| Mxfp8Programs::bind(programs, geom))
             .transpose()?;
+        let block_fp8 = (resolved.core_mode == CoreNumericsMode::Fp8Block128)
+            .then(|| BlockFp8Programs::bind_phase(programs, cfg, weights, mode, capacity, resolved.decode_rows))
+            .transpose()?;
 
         Ok(Self {
             mode,
@@ -365,6 +796,8 @@ impl<'a> PhasePrograms<'a> {
             clamped_relu2_shared,
             bf16_proj,
             mxfp8,
+            block_fp8,
+            trellis,
         })
     }
 
@@ -392,25 +825,38 @@ impl<'a> PhasePrograms<'a> {
     }
 }
 
-/// Bound MTP-specific programs (add+rmsnorm + draft KV format writer & sparse MQA).
+/// Bound MTP-specific programs (add+rmsnorm + draft KV format writer & sparse MQA +
+/// optional compact core programs for `mtp_layers.0`).
 pub struct MtpPrograms<'a> {
     pub add_rmsnorm: NemoChonkAddRmsNorm<'a>,
     pub add_rmsnorm_extra: NemoChonkAddRmsNorm<'a>,
     pub kv_write: NemoChonkKvCacheWrite<'a>,
     pub sparse_mqa: NemoChonkSparseMqa<'a>,
+    pub block_fp8: Option<BlockFp8Programs<'a>>,
+    pub trellis: Option<TrellisPrograms<'a>>,
 }
 
 impl<'a> MtpPrograms<'a> {
     pub fn bind(
+        device: Device<'a>,
         programs: &'a Programs<'a>,
         geom: NemoChonkGeometry,
         resolved: &Resolved,
+        weights: &RankWeights<'a>,
     ) -> Result<Self> {
         let q_heads = geom.variant().full_dsa_q_heads();
         let draft_kv = kv_format_draft(resolved.kv.draft)?;
         let wr_desc = NemoChonkWideResidualDescriptor::from_geometry(geom);
         let mqa_desc =
             NemoChonkMqaDescriptor::new(q_heads, draft_kv, nemochonk::PAGE_SIZE, nemochonk::INDEX_TOPK)?;
+        let block_fp8 = (resolved.core_mode == CoreNumericsMode::Fp8Block128)
+            .then(|| BlockFp8Programs::bind_mtp(programs, weights, resolved.decode_rows))
+            .transpose()?;
+        let trellis = resolved
+            .core_mode
+            .is_trellis()
+            .then(|| TrellisPrograms::bind_mtp(device, programs, weights, resolved.decode_rows))
+            .transpose()?;
         Ok(Self {
             add_rmsnorm: NemoChonkAddRmsNorm::bind(programs, wr_desc, false, false)?,
             add_rmsnorm_extra: NemoChonkAddRmsNorm::bind(programs, wr_desc, true, false)?,
@@ -429,6 +875,8 @@ impl<'a> MtpPrograms<'a> {
                 resolved.decode_rows,
                 false,
             )?,
+            block_fp8,
+            trellis,
         })
     }
 }

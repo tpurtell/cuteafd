@@ -1656,7 +1656,7 @@ detected_family="$(release_config_family "$config" "CORE_VIEW=$core_view")"
 core_view_args=(--core-view "$core_view")
 serve_core_view_args=()
 case "$family" in
-  glm5|glm5_flash|kimi_k3|step5|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|ernie55_flash|ergo|qwen4_moe) serve_core_view_args=("${core_view_args[@]}") ;;
+  glm5|glm5_flash|kimi_k3|step5|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|ernie55_flash|ergo|qwen4_moe|nemochonk) serve_core_view_args=("${core_view_args[@]}") ;;
   *) [[ "$core_view" == original ]] || release_die "CORE_VIEW=$core_view is unsupported for $family" ;;
 esac
 
@@ -1704,6 +1704,8 @@ snapshot="$RELEASE_HUB_SNAPSHOT"
 generic_worker_mounts=("${RELEASE_HUB_MOUNTS[@]}")
 # Family, the serving command and the layers with routed experts (a checkpoint
 # file read, bounded like the resolution above).
+[[ "$selected_config" != config.json || -f "$snapshot/config.json" || ! -f "$snapshot/params.json" ]] ||
+  selected_config=params.json
 described_status=0
 described="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
   python3 "$repo_root/scripts/lib/checkpoint-family.py" "$snapshot/$selected_config")" || described_status=$?

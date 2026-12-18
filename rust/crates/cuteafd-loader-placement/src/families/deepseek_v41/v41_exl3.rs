@@ -188,6 +188,9 @@ pub enum V41Exl3Naming {
     HeaderDerived { prefix: String, module: String, stems: [String; 3] },
     /// Prefix, routed module, and up/down stems for 2-projection ungated MoE (`ReLU^2`).
     HeaderDerivedUngated { prefix: String, module: String, stems: [String; 2] },
+    /// NemoChonk consolidated sublayer ungated experts:
+    /// `layers.{L}.experts.{E}.w1|w2` and `mtp_layers.{S}.experts.{E}.w1|w2`.
+    NemoChonk,
 }
 
 impl V41Exl3Naming {
@@ -252,6 +255,15 @@ impl V41Exl3Naming {
                 let prefix = if draft { "mtp" } else { prefix.as_str() };
                 if module.is_empty() { format!("{prefix}.{layer}.experts.{expert}.{stem}") }
                 else { format!("{prefix}.{layer}.{module}.experts.{expert}.{stem}") }
+            }
+            Self::NemoChonk => {
+                let stem = match kind {
+                    V41Exl3ProjectionKind::Up => "w1",
+                    V41Exl3ProjectionKind::Down => "w2",
+                    V41Exl3ProjectionKind::Gate => return None,
+                };
+                let prefix = if draft { "mtp_layers" } else { "layers" };
+                format!("{prefix}.{layer}.experts.{expert}.{stem}")
             }
         })
     }
@@ -416,10 +428,42 @@ pub fn decoder_family_preferring(
     projections: &BTreeMap<String, V41Exl3Projection>,
     preferred: &[usize],
 ) -> Result<Vec<usize>> {
+    use cuteafd_loader_io::formats::exl3_storage::{fitq_routed_code, trellis_width, EXL3_K2P5};
+    if fitq_projections(projections) {
+        match decoder_family(projections) {
+            Ok(family) => return Ok(family),
+            Err(err) => {
+                // General / half-step FITQ pairs (such as `2.5+3.5` = `[FITQ_Q3K2P5, FITQ_Q2K3P5]`)
+                // require an explicit ordered pair in `preferred` containing at least one format-2
+                // half-step/stream FITQ code (delta 8 or 16 int16/tile), so legacy MCG/MUL1 pairs
+                // like `[3, 4]` never accidentally admit mixed SyAv/split FITQ; calling
+                // `decoder_family` alone continues to fail closed.
+                let is_general_fitq = |bits: usize| {
+                    matches!(
+                        bits,
+                        cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K2P5
+                            | cuteafd_loader_io::formats::exl3_storage::FITQ_Q2K3P5
+                            | cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K4P5
+                            | cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5
+                            | cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5P5
+                    )
+                };
+                let covering = preferred.chunks_exact(2).find(|pair| {
+                    pair.iter().any(|&bits| is_general_fitq(bits))
+                        && pair.iter().all(|&bits| fitq_routed_code(bits))
+                        && matches!(
+                            trellis_width(pair[1]).checked_sub(trellis_width(pair[0])),
+                            Some(8 | 16)
+                        )
+                        && !projections.is_empty()
+                        && projections.values().all(|p| pair.contains(&p.bits))
+                });
+                return covering.map(<[usize]>::to_vec).ok_or(err);
+            }
+        }
+    }
     let family = decoder_family(projections)?;
-    if fitq_projections(projections)
-        || projections.values().any(|p| p.bits == cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5)
-    {
+    if projections.values().any(|p| p.bits == EXL3_K2P5) {
         return Ok(family);
     }
     let covering = preferred.chunks_exact(2).find(|pair| {
@@ -469,7 +513,10 @@ fn is_routed_module(name: &str) -> bool {
 fn header_naming(routed: &BTreeMap<&str, &Exl3Module>, gated: bool) -> Result<V41Exl3Naming> {
     let mut layouts = BTreeSet::new();
     let mut stems = BTreeSet::new();
-    for name in routed.keys().filter(|name| !name.starts_with("mtp.")) {
+    for name in routed
+        .keys()
+        .filter(|name| !name.starts_with("mtp.") && !name.starts_with("mtp_layers."))
+    {
         let (left, _) = name.split_once(".experts.").context("EXL3 expert ordinal absent")?;
         // `{prefix}.{L}.{module}.experts` or, with no module, `{prefix}.{L}.experts`.
         let (layer, module) = match left.rsplit_once('.').context("EXL3 expert module absent")? {
@@ -485,7 +532,7 @@ fn header_naming(routed: &BTreeMap<&str, &Exl3Module>, gated: bool) -> Result<V4
     ensure!(layouts.len() == 1, "EXL3 headers must identify one backbone layer prefix/module: {layouts:?}");
     let (prefix, module) = layouts.into_iter().next().unwrap();
     if !gated {
-        let roles = [["up_proj", "down_proj"], ["w3", "w2"]]
+        let roles = [["up_proj", "down_proj"], ["w3", "w2"], ["w1", "w2"]]
             .into_iter().find(|roles| roles.iter().copied().collect::<BTreeSet<_>>() == stems)
             .with_context(|| format!("EXL3 headers have unsupported or mixed ungated projection stems: {stems:?}"))?;
         return Ok(V41Exl3Naming::HeaderDerivedUngated { prefix, module, stems: roles.map(str::to_owned) });
@@ -527,7 +574,25 @@ pub fn read_deepseek_v4_exl3_manifest_view<'a>(
     headers: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
     tiers: &[usize],
 ) -> Result<V41Exl3Manifest> {
-    read_deepseek_v4_exl3_manifest_view_with_role(view, backbone, headers, tiers, false, None)
+    read_deepseek_v4_exl3_manifest_view_with_role(view, backbone, headers, tiers, false, None, None)
+}
+
+pub fn read_deepseek_v4_exl3_manifest_view_sparse<'a>(
+    view: &crate::plan::checkpoint::CheckpointView,
+    backbone: cuteafd_loader_io::RoutedExpertShape,
+    routed_backbone_layers: &[usize],
+    headers: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
+    tiers: &[usize],
+) -> Result<V41Exl3Manifest> {
+    read_deepseek_v4_exl3_manifest_view_with_role(
+        view,
+        backbone,
+        headers,
+        tiers,
+        false,
+        None,
+        Some(routed_backbone_layers),
+    )
 }
 
 pub fn read_deepseek_v4_exl3_manifest_view_checked<'a>(
@@ -537,7 +602,7 @@ pub fn read_deepseek_v4_exl3_manifest_view_checked<'a>(
     tiers: &[usize],
     native_header_checker: Option<Exl3NativeHeaderChecker<'_>>,
 ) -> Result<V41Exl3Manifest> {
-    read_deepseek_v4_exl3_manifest_view_with_role(view, backbone, headers, tiers, false, native_header_checker)
+    read_deepseek_v4_exl3_manifest_view_with_role(view, backbone, headers, tiers, false, native_header_checker, None)
 }
 
 pub fn read_deepseek_v4_exl3_spark_manifest_view<'a>(
@@ -546,7 +611,7 @@ pub fn read_deepseek_v4_exl3_spark_manifest_view<'a>(
     headers: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
     tiers: &[usize],
 ) -> Result<V41Exl3Manifest> {
-    read_deepseek_v4_exl3_manifest_view_with_role(view, backbone, headers, tiers, true, None)
+    read_deepseek_v4_exl3_manifest_view_with_role(view, backbone, headers, tiers, true, None, None)
 }
 
 pub fn read_deepseek_v4_exl3_spark_manifest_view_checked<'a>(
@@ -556,7 +621,7 @@ pub fn read_deepseek_v4_exl3_spark_manifest_view_checked<'a>(
     tiers: &[usize],
     native_header_checker: Option<Exl3NativeHeaderChecker<'_>>,
 ) -> Result<V41Exl3Manifest> {
-    read_deepseek_v4_exl3_manifest_view_with_role(view, backbone, headers, tiers, true, native_header_checker)
+    read_deepseek_v4_exl3_manifest_view_with_role(view, backbone, headers, tiers, true, native_header_checker, None)
 }
 
 fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
@@ -566,14 +631,16 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     tiers: &[usize],
     routed_only: bool,
     native_header_checker: Option<Exl3NativeHeaderChecker<'_>>,
+    routed_backbone_layers: Option<&[usize]>,
 ) -> Result<V41Exl3Manifest> {
     let snapshot = view.snapshot();
     let config = view.config()?;
     let headers = headers.into_iter().collect::<Vec<_>>();
     let mut derived = derive_storage_map(headers.iter().copied())?;
     // MTP starts after every target layer, which can exceed the routed bound
-    // (Step-5's last target layer is dense).
+    // (Step-5's last target layer is dense; NemoChonk stores `n_layers`).
     let target_layers = config.get("text_config").unwrap_or(&config)["num_hidden_layers"].as_u64()
+        .or_else(|| config.get("n_layers").and_then(Value::as_u64))
         .map_or(backbone.layers, |layers| (layers as usize).max(backbone.layers));
     let source = check_storage_maps_view(view, &config, &mut derived, target_layers, &headers, routed_only)?;
     let compact = &config["quantization_config"];
@@ -583,6 +650,7 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     }
     let family = crate::plan::checkpoint::header_policy::detect_family_id(&config);
     let ernie = family == Some("ernie55_flash");
+    let nemochonk = family == Some("nemochonk");
     let deepseek_v41 = family == Some("deepseek_v41")
         || config.get("model_type").and_then(Value::as_str) == Some("deepseek_v41");
     // Qwen4 MoE selects its package from the target alone. Native MTP may
@@ -597,7 +665,16 @@ fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
     } else {
         TierScope::Routed
     };
-    let mut manifest = build_deepseek_v4_manifest(source, &derived, backbone, tiers, ernie, scope)?;
+    let mut manifest = build_deepseek_v4_manifest(
+        source,
+        &derived,
+        backbone,
+        tiers,
+        ernie,
+        nemochonk,
+        routed_backbone_layers,
+        scope,
+    )?;
     let all_tiers: Vec<usize> = manifest.decoder_tiers.iter().copied()
         .chain(manifest.draft_decoder_tiers.iter().flatten().copied())
         .collect::<BTreeSet<_>>().into_iter().collect();
@@ -732,6 +809,8 @@ fn build_deepseek_v4_manifest(
     backbone: cuteafd_loader_io::RoutedExpertShape,
     tiers: &[usize],
     ernie: bool,
+    nemochonk: bool,
+    routed_backbone_layers: Option<&[usize]>,
     scope: TierScope,
 ) -> Result<V41Exl3Manifest> {
     // Header derivation and optional side-map equality validate every module.
@@ -751,6 +830,8 @@ fn build_deepseek_v4_manifest(
     let gated = backbone.activation.is_gated();
     let naming = if ernie {
         V41Exl3Naming::Ernie55Flash
+    } else if nemochonk {
+        V41Exl3Naming::NemoChonk
     } else if mtp_layers {
         V41Exl3Naming::HfLanguageModelMtp
     } else if language_model {
@@ -763,7 +844,9 @@ fn build_deepseek_v4_manifest(
     };
     // Draft stages use a separate MTP prefix or layers past the backbone.
     let stage_of = |name: &str| -> Option<usize> {
-        if mtp_layers {
+        if nemochonk {
+            name.strip_prefix("mtp_layers.")?.split('.').next()?.parse().ok()
+        } else if mtp_layers {
             name.strip_prefix("mtp.layers.")?.split('.').next()?.parse().ok()
         } else if language_model {
             let layer: usize = name.strip_prefix("model.language_model.layers.")?.split('.').next()?.parse().ok()?;
@@ -771,6 +854,28 @@ fn build_deepseek_v4_manifest(
         } else {
             name.strip_prefix("mtp.")?.split('.').next()?.parse().ok()
         }
+    };
+    let backbone_layers: Vec<usize> = if let Some(layers) = routed_backbone_layers {
+        ensure!(
+            layers.iter().all(|&layer| layer < backbone.layers),
+            "EXL3 sparse backbone layer exceeds model layer bound {}",
+            backbone.layers
+        );
+        layers.to_vec()
+    } else if nemochonk {
+        let parsed: BTreeSet<usize> = routed
+            .keys()
+            .filter_map(|name| name.strip_prefix("layers.")?.split('.').next()?.parse::<usize>().ok())
+            .collect();
+        ensure!(!parsed.is_empty(), "NemoChonk EXL3 checkpoint has no routed backbone layers");
+        ensure!(
+            parsed.iter().all(|&layer| layer < backbone.layers),
+            "NemoChonk EXL3 backbone sublayer exceeds n_layers {}",
+            backbone.layers
+        );
+        parsed.into_iter().collect()
+    } else {
+        (backbone.first_layer..backbone.layers).collect()
     };
     let (draft_stages, draft_experts) = if ernie {
         // The checkpoint config fixes both extents. A missing final stage or expert must fail.
@@ -803,11 +908,12 @@ fn build_deepseek_v4_manifest(
     let mut routed_codebook = None;
     let split_draft = scope == TierScope::BackboneAndDraft;
     let track_split = split_draft || scope == TierScope::Backbone;
+    let draft_layers: Vec<usize> = (0..draft_stages).collect();
     for (draft, layers, experts) in [
-        (false, backbone.first_layer..backbone.layers, backbone.experts),
-        (true, 0..draft_stages, draft_experts),
+        (false, backbone_layers.as_slice(), backbone.experts),
+        (true, draft_layers.as_slice(), draft_experts),
     ] {
-        for layer in layers {
+        for &layer in layers {
             for expert in 0..experts {
                 for &kind in V41Exl3ProjectionKind::for_gated(gated) {
                     let name = naming.projection(draft, layer, expert, kind)
@@ -842,9 +948,9 @@ fn build_deepseek_v4_manifest(
                                     cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq
                                         | cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
                                 ))
-                            || (cuteafd_loader_io::formats::exl3_storage::fitq_q(module.bits)
+                            || (cuteafd_loader_io::formats::exl3_storage::fitq_routed_code(module.bits)
                                 && module.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq),
-                        "projection {name} is K{}; the expert kernels run K2..K6 (and MUL1 K2.5, FITQ t2p5 and Q codes)",
+                        "projection {name} is K{}; the expert kernels run K2..K6 (and MUL1 K2.5, FITQ t2p5 and routed FITQ codes)",
                         cuteafd_loader_io::formats::exl3_storage::bits_tag(module.bits)
                     );
                     ensure!(

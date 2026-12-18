@@ -53,8 +53,10 @@ fn layer_of(name: &str) -> Option<usize> {
 }
 
 pub fn mtp(name: &str, backbone_layers: usize) -> bool {
-    // `mtp_dspark.`: Mistral Large 4's bundled dSpark drafter; `model.dfly_layers.`: Hy4-flash DFly2 drafter.
-    name.starts_with("mtp.") || name.starts_with("mtp_dspark.") || name.starts_with("model.dfly_layers.")
+    // `mtp_dspark.`: Mistral Large 4's bundled dSpark drafter; `model.dfly_layers.`: Hy4-flash DFly2 drafter;
+    // `mtp_layers.`: NemoChonk's bundled native MTP drafter.
+    name.starts_with("mtp.") || name.starts_with("mtp_dspark.") || name.starts_with("mtp_layers.")
+        || name.starts_with("model.dfly_layers.")
         || name.contains(".mtp.") || layer_of(name).is_some_and(|layer| layer >= backbone_layers)
 }
 
@@ -100,13 +102,14 @@ fn check_header_widths_with_role(
             continue;
         }
         let mut modules = derived.iter().filter(|(name, _)| match key {
-            // ERNIE's model.mtp stages have native routed EXL3 K4 experts
+            // ERNIE's model.mtp stages and NemoChonk's mtp_layers.0 have routed EXL3 experts
             // alongside separately compacted (K6/K8) dense draft projections.
-            // drafter_bits describes only that dense core; routed modules retain
-            // their own derived per-module storage metadata.
+            // drafter_bits / mtp_bits describe only the dense draft core; routed MTP experts
+            // retain their own derived per-module storage metadata.
             "drafter_bits" => mtp(name, backbone_layers)
-                && !(name.starts_with("model.mtp.") && routed(name)),
-            "mtp_bits" => mtp(name, backbone_layers),
+                && !((name.starts_with("model.mtp.") || name.starts_with("mtp_layers.")) && routed(name)),
+            "mtp_bits" => mtp(name, backbone_layers)
+                && !(name.starts_with("mtp_layers.") && routed(name)),
             "head_bits" => head(name),
             _ => !routed(name) && !mtp(name, backbone_layers)
                 && !(head(name) && quant.get("head_bits").is_some()),

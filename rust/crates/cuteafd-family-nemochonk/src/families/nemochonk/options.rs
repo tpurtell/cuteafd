@@ -2,7 +2,11 @@
 use crate::shared::prefix::{HostBudget, PrefixArgs, Toggle};
 use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
 use cuteafd_loader_nemochonk::{
-    families::nemochonk::config::{CoreNumericsMode, NemoChonkConfig},
+    families::nemochonk::{
+        config::{CoreNumericsMode, NemoChonkConfig},
+        weights::RoutedBackend,
+    },
+    placement::families::nemochonk as recipe,
     plan::families::nemochonk::{
         check_serving_capabilities, host_prefix_enabled, prefill_limits, ServingRefusal,
         ServingRequest, NEMOCHONK,
@@ -10,7 +14,7 @@ use cuteafd_loader_nemochonk::{
 };
 use cuteafd_loader_placement::{
     family_options::NemoChonkKvFormats,
-    plan::checkpoint::CoreView,
+    plan::{checkpoint::CoreView, fitq_prefill},
     serving_capacity::prefill_waves::{
         prefill_shape, PrefillError, PrefillOverrides, PrefillPlan,
     },
@@ -27,9 +31,12 @@ pub const MAX_WAVES: u64 = 3;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct Args {
-    /// Ask #301 Core View (`original` BF16 default, or opt-in `fp8-compact` MXFP8 W8A8 on Nano).
+    /// Core View (`original`, `k8-compact`, `k6-compact`, or `fp8-compact`).
     #[arg(long, env = "CUTEAFD_CORE_VIEW", default_value = "original", value_parser = parse_core_view)]
     pub core_view: CoreView,
+    /// `EXL3_PREFILL`: FITQ/EXL3 prefill precision (`auto` selects Spark A16 on NemoChonk, `exact`, or `int8`).
+    #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
+    pub fitq_prefill: fitq_prefill::Request,
     /// `DECODE_ROWS`: decode/verify rows per step (`auto` = 64, or 64 / 128).
     #[arg(long, default_value = "auto")]
     pub decode_rows: DecodeRowsSetting,
@@ -72,9 +79,11 @@ pub struct Args {
 fn parse_core_view(raw: &str) -> Result<CoreView, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "original" => Ok(CoreView::Original),
+        "k8-compact" => Ok(CoreView::K8Compact),
+        "k6-compact" => Ok(CoreView::K6Compact),
         "fp8-compact" => Ok(CoreView::Fp8Compact),
         other => Err(format!(
-            "NemoChonk --core-view must be original or fp8-compact, not {other:?}"
+            "NemoChonk --core-view must be original, k8-compact, k6-compact, or fp8-compact, not {other:?}"
         )),
     }
 }
@@ -95,6 +104,8 @@ pub enum OptionError {
     MissingMtp(usize),
     #[error("{0:#}")]
     CoreView(anyhow::Error),
+    #[error("{0:#}")]
+    Exl3Prefill(anyhow::Error),
     #[error(transparent)]
     Prefill(#[from] PrefillError),
 }
@@ -105,6 +116,8 @@ pub struct Resolved {
     pub devices: Vec<i32>,
     pub core_view: CoreView,
     pub core_mode: CoreNumericsMode,
+    pub fitq_prefill: fitq_prefill::Request,
+    pub routed_prefill: fitq_prefill::Policy,
     pub decode_rows: usize,
     pub concurrency: usize,
     pub kv: NemoChonkKvFormats,
@@ -124,6 +137,7 @@ impl Resolved {
         cuteafd_bench::context::ResolvedSettings::prefill(self.prefill)
             .value("core-view", self.core_view.name())
             .value("core-numerics", self.core_mode.label())
+            .value("exl3-prefill", self.routed_prefill.to_string())
             .value("decode-rows", self.decode_rows)
             .value("max-context-tokens", self.context)
             .value("max-sequences", self.concurrency)
@@ -140,6 +154,17 @@ pub fn resolve(
     cfg: &NemoChonkConfig,
     has_mtp: bool,
     spark_ranks: usize,
+) -> Result<Resolved, OptionError> {
+    resolve_for_checkpoint(args, cfg, false, has_mtp, spark_ranks, &RoutedBackend::Mxfp4)
+}
+
+pub fn resolve_for_checkpoint(
+    args: &Args,
+    cfg: &NemoChonkConfig,
+    is_mc: bool,
+    has_mtp: bool,
+    spark_ranks: usize,
+    routed: &RoutedBackend,
 ) -> Result<Resolved, OptionError> {
     let mut devices = vec![args.device];
     if let Some(split) = args.split_device {
@@ -206,8 +231,10 @@ pub fn resolve(
         spark_replies: cuteafd_core::spark_reply::SparkReplyFormats::default(),
         prefill_waves: prefill.waves,
     })?;
-    let core_mode =
-        CoreNumericsMode::from_core_view(cfg, args.core_view).map_err(OptionError::CoreView)?;
+    let core_mode = CoreNumericsMode::from_checkpoint(cfg, is_mc, args.core_view)
+        .map_err(OptionError::CoreView)?;
+    let routed_prefill = recipe::check_exl3_prefill(args.fitq_prefill, routed)
+        .map_err(OptionError::Exl3Prefill)?;
     let maximum = cfg.max_position_embeddings;
     let context = args.max_context.filter(|&tokens| tokens > 0).unwrap_or(maximum);
     if context > maximum {
@@ -220,6 +247,8 @@ pub fn resolve(
         devices,
         core_view: args.core_view,
         core_mode,
+        fitq_prefill: args.fitq_prefill,
+        routed_prefill,
         decode_rows: requested as usize,
         concurrency: usize::from(args.max_sequences),
         kv,
@@ -405,5 +434,80 @@ pub(super) mod tests {
         )
         .unwrap();
         assert_eq!((wide.decode_rows, wide.concurrency), (128, 32));
+    }
+
+    #[test]
+    fn mc_four_views_and_exl3_prefill_contract_31367() {
+        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_nemochonk::families::nemochonk::weights::RoutedBackend;
+        use cuteafd_loader_placement::plan::fitq_prefill;
+
+        let flash = flash_config();
+        let nano = nano_config();
+        let fitqp = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::Fitq,
+            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+            input_rotation: 512,
+        };
+
+        for (flag, want_view, want_mode) in [
+            ("original", CoreView::Original, CoreNumericsMode::Bf16),
+            ("fp8-compact", CoreView::Fp8Compact, CoreNumericsMode::Fp8Block128),
+            ("k8-compact", CoreView::K8Compact, CoreNumericsMode::Exl3Compact { bits: 8 }),
+            ("k6-compact", CoreView::K6Compact, CoreNumericsMode::Exl3Compact { bits: 6 }),
+        ] {
+            let r = resolve_for_checkpoint(
+                &parse(&["--host-cache-bytes", "0", "--core-view", flag]),
+                &flash,
+                true,
+                true,
+                2,
+                &fitqp,
+            )
+            .unwrap();
+            assert_eq!(r.core_view, want_view);
+            assert_eq!(r.core_mode, want_mode);
+            assert_eq!(r.fitq_prefill, fitq_prefill::Request::Auto);
+            assert_eq!(r.routed_prefill, fitq_prefill::Policy::Exact);
+        }
+
+        // Explicit --exl3-prefill exact resolves to Policy::Exact (Spark A16).
+        let exact = resolve_for_checkpoint(
+            &parse(&["--host-cache-bytes", "0", "--core-view", "k6-compact", "--exl3-prefill", "exact"]),
+            &flash,
+            true,
+            true,
+            2,
+            &fitqp,
+        )
+        .unwrap();
+        assert_eq!(exact.routed_prefill, fitq_prefill::Policy::Exact);
+
+        // Forced --exl3-prefill int8 fails closed on general FITQ 2.5+3.5 (#31367).
+        let err = resolve_for_checkpoint(
+            &parse(&["--host-cache-bytes", "0", "--core-view", "k6-compact", "--exl3-prefill", "int8"]),
+            &flash,
+            true,
+            true,
+            2,
+            &fitqp,
+        )
+        .unwrap_err();
+        assert!(matches!(err, OptionError::Exl3Prefill(_)), "got {err:?}");
+
+        // Plain MXFP4 checkpoints still refuse compact trellis views fail-closed.
+        for bad in ["k8-compact", "k6-compact"] {
+            assert!(matches!(
+                resolve_for_checkpoint(
+                    &parse(&["--host-cache-bytes", "0", "--core-view", bad]),
+                    &nano,
+                    false,
+                    true,
+                    0,
+                    &RoutedBackend::Mxfp4,
+                ),
+                Err(OptionError::CoreView(_))
+            ));
+        }
     }
 }

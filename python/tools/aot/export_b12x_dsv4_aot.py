@@ -136,10 +136,10 @@ CHECKPOINT_CONTEXTS = {
 }
 
 
-# Routed EXL3 experts whose gate / up inputs rotate in blocks wider than 128 (#843), as (hidden, rotation): the FITQ
-# checkpoints of Qwen4 MoE and GLM Flash. Every owner of such a layer, RTX or Spark, mixes its rows once before the H128
-# kernels, so the mix is linked wherever the expert wire programs are.
-EXL3_INPUT_MIXES = ((2048, 2048), (4096, 4096))
+# Routed EXL3 experts whose gate / up inputs rotate in blocks wider than 128 (#843, #993), as (hidden, rotation): the
+# FITQ checkpoints of NemoChonk Nano/Flash, Qwen4 MoE and GLM Flash. Every owner of such a layer, RTX or Spark, mixes
+# its rows once before the H128 kernels, so the mix is linked wherever the expert wire programs are.
+EXL3_INPUT_MIXES = ((768, 256), (1536, 512), (2048, 2048), (4096, 4096))
 
 
 def exl3_input_mix_programs(max_rows):
@@ -483,6 +483,43 @@ def qwen4moe_native_fp8_work(decode_rows, existing=()):
     decode = (64, 128) if decode_rows > 64 else (64,)
     wanted = [(n, k, rows, "bf16") for n, k in QWEN4MOE_FP8_CORE_SHAPES for rows in (*decode, 4096)]
     wanted += [(*QWEN4MOE_FP8_HEAD_SHAPE, rows, "f32") for rows in decode]
+    seen = set(existing)
+    out = []
+    for n, k, rows, output in wanted:
+        suffix = f"n{n}_k{k}_m{rows}" + ("_f32" if output == "f32" else "")
+        if suffix in seen:
+            continue
+        seen.add(suffix)
+        params = {"max_rows": rows, "decode_rows": 128} if rows == 128 else {"max_rows": rows}
+        out.append(("native_attention", suffix, "attention_projection", params,
+                    partial(compile_native_attention_projection, n, k, rows, output)))
+    return out
+
+
+# fp8-compact (#993): the NemoChonk Flash/Nano MC keep-list converted at load to block-128 FP8, [N, K].
+NEMOCHONK_FP8_CORE_SHAPES = (
+    # Flash TP1 / TP2
+    (5120, 5632), (2560, 5632), (15360, 5632), (7680, 5632), (3840, 5632), (1280, 5632),
+    (5632, 2560), (5632, 1280),
+    (8192, 5632), (256, 5632), (5632, 8192),
+    (22528, 5632), (11264, 5632), (5632, 22528), (5632, 11264),
+    (7168, 5632), (3584, 5632), (5632, 7168), (5632, 3584),
+    # Nano TP1 / TP2
+    (3072, 3072), (1536, 3072), (9216, 3072), (4608, 3072), (2304, 3072), (768, 3072),
+    (3072, 1536), (3072, 768),
+    (4096, 3072), (256, 3072), (3072, 4096),
+    (12288, 3072), (6144, 3072), (3072, 12288), (3072, 6144),
+    (2048, 3072), (3072, 2048),
+)
+NEMOCHONK_FP8_HEAD_SHAPES = ((262144, 5632), (262144, 3072))
+
+
+def nemochonk_native_fp8_work(decode_rows, existing=()):
+    """The shared block-128 W8A16 projections an fp8-compact NemoChonk MC core binds (#993)."""
+    from functools import partial
+    decode = (64, 128) if decode_rows > 64 else (64,)
+    wanted = [(n, k, rows, "bf16") for n, k in NEMOCHONK_FP8_CORE_SHAPES for rows in (*decode, 4096)]
+    wanted += [(n, k, rows, "f32") for n, k in NEMOCHONK_FP8_HEAD_SHAPES for rows in decode]
     seen = set(existing)
     out = []
     for n, k, rows, output in wanted:

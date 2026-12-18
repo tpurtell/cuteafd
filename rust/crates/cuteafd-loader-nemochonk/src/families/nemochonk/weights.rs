@@ -2,11 +2,17 @@
 //! sizing (`original` BF16 vs opt-in `fp8-compact` MXFP8 W8A8), and LayerShard
 //! MXFP4 routed-expert slicing.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+use cuteafd_loader_placement::{
+    families::deepseek_v41::{v41_exl3::V41Exl3Manifest, v41_exl3_residency::V41Exl3Layer},
+    formats::trellis_core::{CoreProjection, CoreWeightLayout},
+    serving_capacity::WeightArenaLayout,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::cache::{align, dsa_owner};
 use super::config::{BlockFfn, BlockMixer, CoreNumericsMode, NemoChonkConfig};
+use super::core;
 
 /// The head rank: last coordinator GPU owns `output.weight`, MTP drafter, and selector.
 pub const fn head_rank(ranks: usize) -> usize {
@@ -74,8 +80,65 @@ fn is_wide_conn_tail(tail: &str) -> bool {
     )
 }
 
+/// Routed-expert storage backend for NemoChonk trunk MoE layers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutedBackend {
+    Mxfp4,
+    Exl3 {
+        codebook: Exl3Codebook,
+        tiers: Vec<usize>,
+        input_rotation: usize,
+    },
+}
+
+impl RoutedBackend {
+    pub const fn is_exl3(&self) -> bool {
+        matches!(self, Self::Exl3 { .. })
+    }
+
+    pub const fn codebook(&self) -> Option<Exl3Codebook> {
+        match self {
+            Self::Mxfp4 => None,
+            Self::Exl3 { codebook, .. } => Some(*codebook),
+        }
+    }
+
+    pub fn tiers(&self) -> &[usize] {
+        match self {
+            Self::Mxfp4 => &[],
+            Self::Exl3 { tiers, .. } => tiers.as_slice(),
+        }
+    }
+}
+
+/// Routed-expert storage backend for NemoChonk's 1-layer native MTP drafter:
+/// MC `original` / `fp8-compact` keeps MTP experts as native MXFP4 beside an EXL3 trunk,
+/// whereas MC `k8-compact` / `k6-compact` quantizes MTP experts to EXL3/FITQ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MtpExpertBackend {
+    Mxfp4,
+    Exl3 {
+        codebook: Exl3Codebook,
+        tiers: Vec<usize>,
+        input_rotation: usize,
+    },
+}
+
+impl MtpExpertBackend {
+    pub const fn is_exl3(&self) -> bool {
+        matches!(self, Self::Exl3 { .. })
+    }
+}
+
+pub fn is_exl3_member(suffix: &str) -> bool {
+    matches!(
+        suffix,
+        "trellis" | "suh" | "svh" | "fitq" | "fitq_srow" | "mul1" | "mcg"
+    )
+}
+
 fn is_weight_or_qscale(tail: &str) -> bool {
-    matches!(tail, "weight" | "qscale_weight")
+    matches!(tail, "weight" | "qscale_weight") || is_exl3_member(tail)
 }
 
 fn parse_routed_expert(tail: &str, num_experts: usize) -> Option<usize> {
@@ -84,10 +147,9 @@ fn parse_routed_expert(tail: &str, num_experts: usize) -> Option<usize> {
     if expert >= num_experts {
         return None;
     }
-    matches!(
-        member,
-        "w1.weight" | "w1.weight_scale" | "w2.weight" | "w2.weight_scale"
-    )
+    let (proj, suffix) = member.split_once('.')?;
+    (matches!(proj, "w1" | "w2")
+        && (matches!(suffix, "weight" | "weight_scale") || is_exl3_member(suffix)))
     .then_some(expert)
 }
 
@@ -113,7 +175,7 @@ fn is_indexer_tail(tail: &str) -> bool {
 }
 
 fn is_gdp_tail(tail: &str) -> bool {
-    matches!(
+    if matches!(
         tail,
         "decay.A_log"
             | "decay.dt_bias"
@@ -123,12 +185,14 @@ fn is_gdp_tail(tail: &str) -> bool {
             | "o_norm.weight"
             | "w_beta.weight"
             | "w_decay.weight"
-            | "wq.weight"
-            | "wk.weight"
-            | "wv.weight"
-            | "wo.weight"
-            | "wo_gate.weight"
-    )
+    ) {
+        return true;
+    }
+    let Some((proj, suffix)) = tail.split_once('.') else {
+        return false;
+    };
+    matches!(proj, "wq" | "wk" | "wv" | "wo" | "wo_gate")
+        && (suffix == "weight" || is_exl3_member(suffix))
 }
 
 fn is_shared_expert_tail(tail: &str) -> bool {
@@ -147,6 +211,11 @@ pub fn part(cfg: &NemoChonkConfig, name: &str) -> Option<Part> {
         "norm.weight" => return Some(Part::FinalNorm),
         "wide_residual_readout.read_logit" => return Some(Part::WideResidualReadout),
         _ => {}
+    }
+    if let Some(suffix) = name.strip_prefix("output.") {
+        if is_exl3_member(suffix) {
+            return Some(Part::Head);
+        }
     }
     if cfg.vision.is_some() && is_vision_tensor(name) {
         if let Some(rest) = name.strip_prefix("vision_encoder.transformer.layers.") {
@@ -350,6 +419,26 @@ pub fn share(cfg: &NemoChonkConfig, p: Part, ranks: usize) -> Option<Share> {
     })
 }
 
+/// Mode-aware TP1/TP2 coordinator weight distribution:
+/// matches [`share`] everywhere except Nano TP2 `SharedExpert` under H128-aligned
+/// `Exl3Compact` / `Fp8Block128` cores (`2688 / 2 = 1344`, not divisible by 128),
+/// which alternates whole blocks across ranks (`block % ranks`) for exact 50/50 balance.
+pub fn share_for_mode(
+    cfg: &NemoChonkConfig,
+    p: Part,
+    ranks: usize,
+    mode: CoreNumericsMode,
+) -> Option<Share> {
+    if ranks > 1 && matches!(mode, CoreNumericsMode::Exl3Compact { .. } | CoreNumericsMode::Fp8Block128) {
+        if let Part::SharedExpert { block } = p {
+            if !core::shared_expert_splits_h128(cfg, ranks) {
+                return Some(Share::Whole(block % ranks));
+            }
+        }
+    }
+    share(cfg, p, ranks)
+}
+
 /// Exact resident device bytes of one core/MTP tensor under Ask #301:
 /// - `Bf16` (`CORE_VIEW=original`): `*.qscale_weight` is NOT loaded (`0 B`); BF16 `.weight` keeps full `bytes`.
 /// - `Mxfp8W8A8` (`CORE_VIEW=fp8-compact`): paired `BF16` `.weight` (`2*N*K`) packs to `E4M3` (`N*K` = `bytes / 2`)
@@ -362,7 +451,9 @@ pub fn core_resident_bytes(
 ) -> Result<u64> {
     if let Some(_stem) = name.strip_suffix(".qscale_weight") {
         return Ok(match mode {
-            CoreNumericsMode::Bf16 => 0,
+            CoreNumericsMode::Bf16
+            | CoreNumericsMode::Fp8Block128
+            | CoreNumericsMode::Exl3Compact { .. } => 0,
             CoreNumericsMode::Mxfp8W8A8 => {
                 ensure!(bytes % 4 == 0, "{name}: F32 qscale_weight {bytes} bytes not divisible by 4");
                 bytes / 4
@@ -512,6 +603,155 @@ pub fn trunk_core_regions(
     Ok(regions)
 }
 
+/// Exact resident regions for one coordinator rank's trunk core arena across all 4 core modes
+/// (`Bf16`, `Mxfp8W8A8`, `Fp8Block128`, `Exl3Compact`).
+///
+/// For `Exl3Compact` and `Fp8Block128`, GDP `wq`/`wk`/`wv` remain independently calibrated
+/// projections (never concatenated into `wqkv.weight`).
+pub fn trunk_core_regions_with_compact(
+    cfg: &NemoChonkConfig,
+    tensors: &[(String, Vec<usize>, u64)],
+    mode: CoreNumericsMode,
+    rank: usize,
+    ranks: usize,
+    compact_core: &BTreeMap<String, CoreProjection>,
+    fp8_core: &BTreeMap<String, [usize; 2]>,
+) -> Result<Vec<(String, usize)>> {
+    if matches!(mode, CoreNumericsMode::Bf16 | CoreNumericsMode::Mxfp8W8A8) {
+        return trunk_core_regions(cfg, tensors, mode, rank, ranks);
+    }
+    let stems = qscale_stems(tensors);
+    let mut gdp_conv: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut regions = Vec::new();
+    for (name, _, raw_bytes) in tensors {
+        let Some(p) = part(cfg, name) else { continue };
+        if !is_trunk_core(p) {
+            continue;
+        }
+        let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
+        if (mode.is_trellis() && compact_core.contains_key(stem))
+            || (mode.is_block_fp8() && fp8_core.contains_key(stem))
+        {
+            continue;
+        }
+        let Some(sh) = share_for_mode(cfg, p, ranks, mode) else { continue };
+        if let Part::Gdp { block } = p {
+            let sub = cfg.blocks[block].mixer_sublayer;
+            if let Some(tail) = name.strip_prefix(&format!("layers.{sub}.attention.")) {
+                match tail {
+                    "q_conv1d.weight" | "k_conv1d.weight" | "v_conv1d.weight" => {
+                        let widened = raw_bytes
+                            .checked_mul(2)
+                            .context("NemoChonk widened GDP conv_w overflow")?;
+                        let per_rank = rank_bytes(sh, widened, rank, ranks, name)?;
+                        let entry = gdp_conv.entry(sub).or_insert(0);
+                        *entry = entry
+                            .checked_add(per_rank)
+                            .context("NemoChonk fused GDP conv_w size overflow")?;
+                        continue;
+                    }
+                    "decay.A_log" | "decay.dt_bias" => {
+                        let widened = raw_bytes
+                            .checked_mul(2)
+                            .context("NemoChonk widened GDP decay param overflow")?;
+                        let per_rank = rank_bytes(sh, widened, rank, ranks, name)?;
+                        if per_rank > 0 {
+                            regions.push((
+                                name.clone(),
+                                usize::try_from(per_rank).context("NemoChonk GDP decay tensor size")?,
+                            ));
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let resident = core_resident_bytes(name, *raw_bytes, mode, &stems)?;
+        if resident == 0 {
+            continue;
+        }
+        let per_rank = rank_bytes(sh, resident, rank, ranks, name)?;
+        if per_rank > 0 {
+            regions.push((
+                name.clone(),
+                usize::try_from(per_rank).context("NemoChonk core tensor size")?,
+            ));
+        }
+    }
+    for (sub, bytes) in gdp_conv {
+        if bytes > 0 {
+            regions.push((
+                format!("layers.{sub}.attention.conv_w"),
+                usize::try_from(bytes).context("NemoChonk fused GDP conv_w size")?,
+            ));
+        }
+    }
+    if mode.is_trellis() {
+        for (stem, proj) in compact_core {
+            let Some(p) = part(cfg, &format!("{stem}.weight")) else { continue };
+            if !is_trunk_core(p) {
+                continue;
+            }
+            let Some(sh) = share_for_mode(cfg, p, ranks, mode) else { continue };
+            let layout = match sh {
+                Share::Whole(owner) => {
+                    if owner != rank {
+                        continue;
+                    }
+                    CoreWeightLayout::new(proj, TrellisSide::Output, 0, 1)?
+                }
+                Share::Replicated => CoreWeightLayout::new(proj, TrellisSide::Output, 0, 1)?,
+                Share::Split => core::weight_layout(proj, rank, ranks)?,
+            };
+            regions.extend(layout.arena_tensors(stem)?);
+        }
+    } else if mode.is_block_fp8() {
+        for (stem, &[n, k]) in fp8_core {
+            let Some(p) = part(cfg, &format!("{stem}.weight")) else { continue };
+            if !is_trunk_core(p) {
+                continue;
+            }
+            let Some(sh) = share_for_mode(cfg, p, ranks, mode) else { continue };
+            let Some((_, split)) = core::compact_core_shape_and_split(cfg, stem, ranks) else {
+                continue;
+            };
+            let (local_n, local_k) = match sh {
+                Share::Whole(owner) => {
+                    if owner != rank {
+                        continue;
+                    }
+                    (n, k)
+                }
+                Share::Replicated => (n, k),
+                Share::Split => match split {
+                    cuteafd_loader_placement::formats::trellis_core::CoreSplit::Output => {
+                        ensure!(n % ranks == 0 && (n / ranks) % 128 == 0, "{stem}: FP8 output split not H128");
+                        (n / ranks, k)
+                    }
+                    cuteafd_loader_placement::formats::trellis_core::CoreSplit::Input => {
+                        ensure!(k % ranks == 0 && (k / ranks) % 128 == 0, "{stem}: FP8 input split not H128");
+                        (n, k / ranks)
+                    }
+                    cuteafd_loader_placement::formats::trellis_core::CoreSplit::Whole => (n, k),
+                },
+            };
+            let [fp8_name, scale_name] = core::fp8_arena_names(stem);
+            let values = local_n
+                .checked_mul(local_k)
+                .context("NemoChonk block-FP8 values overflow")?;
+            let scales = core::fp8_block_scale_bytes(local_n, local_k);
+            regions.push((fp8_name, values));
+            regions.push((scale_name, scales));
+        }
+    }
+    ensure!(
+        !regions.is_empty(),
+        "NemoChonk rank {rank} trunk core arena has no tensors"
+    );
+    Ok(regions)
+}
+
 /// Exact resident regions for the MTP drafter core arena on `head_rank(ranks)`.
 pub fn mtp_core_regions(
     cfg: &NemoChonkConfig,
@@ -527,6 +767,62 @@ pub fn mtp_core_regions(
         let resident = core_resident_bytes(name, *raw_bytes, mode, &stems)?;
         if resident > 0 {
             regions.push((name.clone(), usize::try_from(resident).context("NemoChonk MTP tensor size")?));
+        }
+    }
+    Ok(regions)
+}
+
+/// Exact resident regions for the MTP drafter core arena across all 4 core modes.
+pub fn mtp_core_regions_with_compact(
+    cfg: &NemoChonkConfig,
+    tensors: &[(String, Vec<usize>, u64)],
+    mode: CoreNumericsMode,
+    compact_core: &BTreeMap<String, CoreProjection>,
+    fp8_core: &BTreeMap<String, [usize; 2]>,
+) -> Result<Vec<(String, usize)>> {
+    if matches!(mode, CoreNumericsMode::Bf16 | CoreNumericsMode::Mxfp8W8A8) {
+        return mtp_core_regions(cfg, tensors, mode);
+    }
+    let stems = qscale_stems(tensors);
+    let mut regions = Vec::new();
+    for (name, _, raw_bytes) in tensors {
+        if part(cfg, name) != Some(Part::MtpCore) {
+            continue;
+        }
+        let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
+        if (mode.is_trellis() && compact_core.contains_key(stem))
+            || (mode.is_block_fp8() && fp8_core.contains_key(stem))
+        {
+            continue;
+        }
+        let resident = core_resident_bytes(name, *raw_bytes, mode, &stems)?;
+        if resident > 0 {
+            regions.push((
+                name.clone(),
+                usize::try_from(resident).context("NemoChonk MTP tensor size")?,
+            ));
+        }
+    }
+    if mode.is_trellis() {
+        for (stem, proj) in compact_core {
+            if part(cfg, &format!("{stem}.weight")) != Some(Part::MtpCore) {
+                continue;
+            }
+            let layout = CoreWeightLayout::new(proj, TrellisSide::Output, 0, 1)?;
+            regions.extend(layout.arena_tensors(stem)?);
+        }
+    } else if mode.is_block_fp8() {
+        for (stem, &[n, k]) in fp8_core {
+            if part(cfg, &format!("{stem}.weight")) != Some(Part::MtpCore) {
+                continue;
+            }
+            let [fp8_name, scale_name] = core::fp8_arena_names(stem);
+            let values = n
+                .checked_mul(k)
+                .context("NemoChonk MTP block-FP8 values overflow")?;
+            let scales = core::fp8_block_scale_bytes(n, k);
+            regions.push((fp8_name, values));
+            regions.push((scale_name, scales));
         }
     }
     Ok(regions)
@@ -732,6 +1028,50 @@ pub fn routed_layers(
     Ok(layers)
 }
 
+/// Build the per-layer EXL3/FITQ routed-expert inventory from the validated `V41Exl3Manifest`.
+///
+/// Exact per-layer arena bytes match `V41Exl3Residency::device_arena_layout`:
+/// - `whole` (1 RTX): `manifest.resident_arena_bytes(Backbone(sublayer), 1, 0)`
+/// - `halves` (2 RTX): `manifest.resident_arena_bytes(Backbone(sublayer), 2, 0)` when `gpus == 2`
+/// - `spark[r]` (`world` Sparks): `manifest.balanced_resident_arena_bytes(Backbone(sublayer), world, r)`
+pub fn routed_layers_exl3(
+    cfg: &NemoChonkConfig,
+    manifest: &V41Exl3Manifest,
+    gpus: usize,
+    world: usize,
+) -> Result<Vec<RoutedLayer>> {
+    let moe_blocks = cfg.moe_blocks();
+    ensure!(
+        !moe_blocks.is_empty(),
+        "NemoChonk config has no routed MoE blocks for EXL3 inventory"
+    );
+    let mut layers = Vec::with_capacity(moe_blocks.len());
+    for &block in &moe_blocks {
+        let sublayer = cfg.blocks[block].mixer_sublayer;
+        let layer = V41Exl3Layer::Backbone(sublayer);
+        let mut whole = Packed::default();
+        whole.push(manifest.resident_arena_bytes(layer, 1, 0, false)?);
+        let mut halves = Packed::default();
+        if gpus == 2 {
+            halves.push(manifest.resident_arena_bytes(layer, 2, 0, false)?);
+        }
+        let mut spark = Vec::with_capacity(world);
+        for rank in 0..world {
+            let mut rank_packed = Packed::default();
+            rank_packed.push(manifest.resident_arena_bytes(layer, world, rank, true)?);
+            spark.push(rank_packed);
+        }
+        layers.push(RoutedLayer {
+            block,
+            sublayer,
+            whole,
+            halves,
+            spark,
+        });
+    }
+    Ok(layers)
+}
+
 /// Build the MTP core and MTP routed-expert `WeightArenaLayout`s when present.
 pub fn mtp_arenas(
     cfg: &NemoChonkConfig,
@@ -753,6 +1093,65 @@ pub fn mtp_arenas(
     let core_arena = WeightArenaLayout::new("nemochonk.mtp.weights", core)?;
     let expert_arena = WeightArenaLayout::new("nemochonk.mtp.experts", experts)?;
     Ok(Some((core_arena, expert_arena)))
+}
+
+/// Build the MTP core + expert arenas across plain MXFP4, hybrid MC `original`/`fp8-compact`
+/// (EXL3 trunk + MXFP4 MTP), and compact MC `k8-compact`/`k6-compact` (all-EXL3).
+pub fn mtp_arenas_with_compact(
+    cfg: &NemoChonkConfig,
+    tensors: &[(String, Vec<usize>, u64)],
+    mode: CoreNumericsMode,
+    compact_core: &BTreeMap<String, CoreProjection>,
+    fp8_core: &BTreeMap<String, [usize; 2]>,
+    exl3_manifest: Option<&V41Exl3Manifest>,
+) -> Result<Option<(WeightArenaLayout, WeightArenaLayout, MtpExpertBackend)>> {
+    if cfg.mtp.is_none() {
+        return Ok(None);
+    }
+    let core = mtp_core_regions_with_compact(cfg, tensors, mode, compact_core, fp8_core)?;
+    if core.is_empty() {
+        return Ok(None);
+    }
+    let core_arena = WeightArenaLayout::new("nemochonk.mtp.weights", core)?;
+    if let Some(manifest) = exl3_manifest.filter(|m| m.experts.draft_stages > 0) {
+        let bytes = manifest.resident_arena_bytes(V41Exl3Layer::Dspark(0), 1, 0, false)?;
+        let expert_arena = WeightArenaLayout::new(
+            "nemochonk.mtp.experts",
+            vec![(
+                "mtp_layers.0.experts.exl3".into(),
+                usize::try_from(bytes).context("NemoChonk MTP EXL3 expert arena size")?,
+            )],
+        )?;
+        let input_rotation = manifest
+            .residency(V41Exl3Layer::Dspark(0), 1, 0)?
+            .input_rotation;
+        let backend = MtpExpertBackend::Exl3 {
+            codebook: manifest.codebook(),
+            tiers: manifest.draft_decoder_tiers().to_vec(),
+            input_rotation,
+        };
+        return Ok(Some((core_arena, expert_arena, backend)));
+    }
+    // Hybrid MC `original`/`fp8-compact` or plain checkpoints: MTP routed experts are MXFP4.
+    let experts: Vec<(String, usize)> = tensors
+        .iter()
+        .filter(|(name, _, _)| {
+            matches!(part(cfg, name), Some(Part::MtpRouted { .. }))
+                && (name.ends_with(".weight") || name.ends_with(".weight_scale"))
+        })
+        .map(|(name, _, bytes)| {
+            Ok((
+                name.clone(),
+                usize::try_from(*bytes).context("NemoChonk MTP expert size")?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        !experts.is_empty(),
+        "NemoChonk MTP layer has core tensors but no routed experts (neither EXL3 nor MXFP4)"
+    );
+    let expert_arena = WeightArenaLayout::new("nemochonk.mtp.experts", experts)?;
+    Ok(Some((core_arena, expert_arena, MtpExpertBackend::Mxfp4)))
 }
 
 /// Build the Pixtral 30L vision `WeightArenaLayout` when present.

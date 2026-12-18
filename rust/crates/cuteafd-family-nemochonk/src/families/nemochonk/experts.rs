@@ -12,9 +12,18 @@
 //! `cfg.n_layers`) share the coordinator MXFP4 package with their own weight arena,
 //! scratch, and completion fence (`MtpExperts<'a>`).
 use crate::shared::{
+    dense_trellis::retain_partial,
     experts::{
+        exl3::{
+            self,
+            execution::{Exl3Modules, Exl3Prefill},
+        },
         fp8::{self, Fp8Experts, Fp8Modules, Fp8Weights},
-        rtx::{whole::Whole, ExpertInput, Routes, RtxExpertLayer},
+        rtx::{
+            exl3::{Exl3Tp2, Exl3Tp2Weights},
+            whole::Whole,
+            ExpertInput, Routes, RtxExpertLayer, RtxSelectionPolicy,
+        },
     },
     latent_moe::{
         abort_latent_wave, handoff_chunks, land_and_reduce_latent_wave, row_view, send_latent_wave,
@@ -28,10 +37,20 @@ use crate::shared::{
     spark_waves::{RequestPlane, WaveTicket, IN_PLACE_MIN_BYTES},
 };
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::SparkIngress;
-use cuteafd_ffi::{nemochonk::NemoChonkExpertInputQuant, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader_nemochonk::families::nemochonk::config::NemoChonkConfig;
-use cuteafd_loader_placement::formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors};
+use cuteafd_core::{ExpertGeometry, SparkIngress};
+use cuteafd_ffi::{
+    nemochonk::NemoChonkExpertInputQuant, CuteafdDeviceBuffer as Buffer, F32Bf16Narrow,
+    NativeLibrary,
+};
+use cuteafd_loader_io::Exl3Codebook;
+use cuteafd_loader_nemochonk::{
+    families::nemochonk::config::NemoChonkConfig,
+    plan::families::nemochonk as plan,
+};
+use cuteafd_loader_placement::{
+    formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors},
+    OfficialV41Catalog,
+};
 use cuteafd_transport::ExpertV2SourceKind;
 use std::{
     ffi::c_void,
@@ -42,6 +61,37 @@ use std::{
 /// Resolve `<libdir>/fp8/fp8-nemochonk_{nano,flash}/tp<tp>` for the process expert geometry.
 pub fn package_directory(native_lib: &Path, tp: usize) -> PathBuf {
     fp8::package_directory(native_lib, tp, ExpertFormat::Mxfp4)
+}
+
+/// Resolve and fail-closed verify the installed RTX EXL3/FITQ ungated routed-expert package
+/// directory (`<libdir>/exl3/exl3-nemochonk_{nano,flash}-k<tiers>[-mul1|-fitq]/rtx-tp<tp>`).
+/// Refuses cleanly (no BF16 dequant fallback) whenever the ungated package is not yet exported.
+pub fn exl3_package_directory(
+    native_lib: &Path,
+    cfg: &NemoChonkConfig,
+    codebook: Exl3Codebook,
+    tiers: &[usize],
+    tp: usize,
+) -> Result<PathBuf> {
+    let family = plan::exl3_package_family(cfg).with_context(|| {
+        format!(
+            "NemoChonk EXL3/FITQ routed experts require Nano or Flash geometry (dim={}, latent={}, inter={})",
+            cfg.dim, cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim
+        )
+    })?;
+    let pkg_name = exl3::package_name_for(family, tiers, codebook);
+    let root = native_lib.parent().unwrap_or(Path::new("."));
+    let layout = format!("rtx-tp{tp}");
+    let dir = exl3::aot_package_layout(root, &pkg_name, &layout);
+    ensure!(
+        dir.is_dir(),
+        "NemoChonk ungated EXL3/{} routed-expert package {} is not installed at {} \
+         (refusing fallback; export and install {pkg_name} once ungated clamped_relu2 FITQ kernels land)",
+        codebook.marker(),
+        pkg_name,
+        dir.display()
+    );
+    Ok(dir)
 }
 
 /// Preload the compiled MXFP4 expert package inside `InventoryPhase::PreWeight` so
@@ -284,10 +334,12 @@ pub(crate) unsafe fn build_request_planes(
         .collect()
 }
 
-/// Spark-hosted home for non-onboarded trunk routed MXFP4 sublayers (`SparkIngress::Fp8K32`).
+/// Spark-hosted home for non-onboarded trunk routed sublayers
+/// (`SparkIngress::Fp8K32` for MXFP4, `SparkIngress::Bf16` for EXL3/FITQ).
 pub struct SparkExperts<'a> {
     /// Declared FIRST so transport QP registrations drop before `_wire_alloc` frees.
     link: SparkLink<'a>,
+    library: &'a NativeLibrary,
     request_planes: Vec<RequestPlane>,
     slot_in_flight: Vec<bool>,
     _wire_alloc: Option<Allocation<'a>>,
@@ -301,8 +353,11 @@ pub struct SparkExperts<'a> {
     sequence: u64,
 }
 
-/// Validated `shared::latent_moe::LatentMoeGeometry` for a NemoChonk config (`SparkIngress::Fp8K32`).
-pub fn latent_geometry(cfg: &NemoChonkConfig) -> Result<LatentMoeGeometry> {
+/// Validated `shared::latent_moe::LatentMoeGeometry` for a NemoChonk config and ingress mode.
+pub fn latent_geometry_for(
+    cfg: &NemoChonkConfig,
+    ingress: SparkIngress,
+) -> Result<LatentMoeGeometry> {
     let geometry = LatentMoeGeometry {
         hidden: cfg.dim,
         latent: cfg.moe.expert_latent_dim,
@@ -313,17 +368,50 @@ pub fn latent_geometry(cfg: &NemoChonkConfig) -> Result<LatentMoeGeometry> {
         } else {
             LatentNormMode::None
         },
-        ingress: SparkIngress::Fp8K32,
+        ingress,
     };
     geometry.validate()?;
     Ok(geometry)
+}
+
+/// Validated `shared::latent_moe::LatentMoeGeometry` for a NemoChonk MXFP4 config (`SparkIngress::Fp8K32`).
+pub fn latent_geometry(cfg: &NemoChonkConfig) -> Result<LatentMoeGeometry> {
+    latent_geometry_for(cfg, SparkIngress::Fp8K32)
 }
 
 impl<'a> SparkExperts<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         link: SparkLink<'a>,
+        library: &'a NativeLibrary,
         cfg: &NemoChonkConfig,
+        placement_version: u64,
+        decode_rows: usize,
+        decode_handoff: usize,
+        unit_rows: usize,
+        request_planes: Vec<RequestPlane>,
+        wire_alloc: Option<Allocation<'a>>,
+    ) -> Result<Self> {
+        Self::new_with_ingress(
+            link,
+            library,
+            cfg,
+            SparkIngress::Fp8K32,
+            placement_version,
+            decode_rows,
+            decode_handoff,
+            unit_rows,
+            request_planes,
+            wire_alloc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_ingress(
+        link: SparkLink<'a>,
+        library: &'a NativeLibrary,
+        cfg: &NemoChonkConfig,
+        ingress: SparkIngress,
         placement_version: u64,
         decode_rows: usize,
         decode_handoff: usize,
@@ -340,10 +428,11 @@ impl<'a> SparkExperts<'a> {
             request_planes.is_empty() || wire_alloc.is_some(),
             "NemoChonk Spark retained RequestPlanes require an owned backing allocation"
         );
-        let geometry = latent_geometry(cfg)?;
+        let geometry = latent_geometry_for(cfg, ingress)?;
         let slot_in_flight = vec![false; request_planes.len()];
         Ok(Self {
             link,
+            library,
             request_planes,
             slot_in_flight,
             _wire_alloc: wire_alloc,
@@ -411,14 +500,28 @@ impl<'a> SparkExperts<'a> {
             &self.slot_in_flight,
             plane_len,
         )?;
-        let wire_out = match dispatch {
-            WireDispatch::InPlaceSlot { slot, .. } => {
-                row_view(self.request_planes[slot].slice(), 0, rows, wire_stride)?
+        let staged_source = match self.geometry.ingress {
+            SparkIngress::Fp8K32 => {
+                let wire_out = match dispatch {
+                    WireDispatch::InPlaceSlot { slot, .. } => {
+                        row_view(self.request_planes[slot].slice(), 0, rows, wire_stride)?
+                    }
+                    WireDispatch::StagedScratch => row_view(wire_scratch, 0, rows, wire_stride)?,
+                };
+                unsafe { quant.launch(rows, sm_count, src, wire_out, stream)? };
+                wire_out
             }
-            WireDispatch::StagedScratch => row_view(wire_scratch, 0, rows, wire_stride)?,
+            SparkIngress::Bf16 => match dispatch {
+                WireDispatch::InPlaceSlot { slot, .. } => {
+                    let wire_out =
+                        row_view(self.request_planes[slot].slice(), 0, rows, wire_stride)?;
+                    unsafe { copy_device_ordered(self.library, wire_out, src, wire_bytes, stream)? };
+                    wire_out
+                }
+                WireDispatch::StagedScratch => src,
+            },
+            other => bail!("unsupported NemoChonk Spark ingress {other:?}"),
         };
-
-        unsafe { quant.launch(rows, sm_count, src, wire_out, stream)? };
 
         let sequence = self
             .sequence
@@ -491,7 +594,7 @@ impl<'a> SparkExperts<'a> {
                         kind,
                         layout,
                         [ids_slice, weights_slice],
-                        LatentSparkSource::Staged(wire_out),
+                        LatentSparkSource::Staged(staged_source),
                         stream,
                         build,
                     )?
@@ -541,17 +644,213 @@ impl<'a> SparkExperts<'a> {
     }
 }
 
-/// Routed MXFP4 expert owners: optional onboarded RTX trunk prefix (`Whole`),
-/// optional Spark-hosted trunk suffix (`SparkExperts`), and optional RTX MTP layer 0 (`MtpExperts`).
+/// Onboarded RTX trunk routed-expert owner (ungated MXFP4 `Whole` or ungated EXL3/FITQ `Exl3Tp2`).
+pub enum TrunkExperts<'a> {
+    Mxfp4(Whole<'a>),
+    Exl3 {
+        exec: Exl3Tp2<'a>,
+        narrow: F32Bf16Narrow<'a>,
+        latent_dim: usize,
+    },
+}
+
+impl<'a> TrunkExperts<'a> {
+    pub fn layers(&self) -> &[usize] {
+        match self {
+            Self::Mxfp4(w) => w.layers(),
+            Self::Exl3 { exec, .. } => exec.layers(),
+        }
+    }
+
+    pub fn workspace_bytes(&self) -> usize {
+        match self {
+            Self::Mxfp4(w) => w.workspace_bytes(),
+            Self::Exl3 { exec, .. } => exec.workspace_bytes(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn enqueue_routed(
+        &mut self,
+        sublayer: usize,
+        rows: usize,
+        latent_in: Buffer,
+        ids: Buffer,
+        weights: Buffer,
+        latent_out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        match self {
+            Self::Mxfp4(whole) => unsafe {
+                whole.enqueue_routed(
+                    sublayer,
+                    rows,
+                    ExpertInput::Bf16(latent_in.ptr),
+                    Routes {
+                        ids: ids.ptr,
+                        weights: weights.ptr,
+                    },
+                    latent_out.ptr,
+                    stream,
+                    &mut || {},
+                )
+            },
+            Self::Exl3 {
+                exec,
+                narrow,
+                latent_dim,
+            } => {
+                let count = rows
+                    .checked_mul(*latent_dim)
+                    .context("NemoChonk EXL3 trunk output element count overflow")?;
+                let f32_bytes = count
+                    .checked_mul(4)
+                    .context("NemoChonk EXL3 trunk FP32 output bytes overflow")?;
+                unsafe {
+                    exec.enqueue(
+                        sublayer,
+                        rows,
+                        ExpertInput::Bf16(latent_in.ptr),
+                        Routes {
+                            ids: ids.ptr,
+                            weights: weights.ptr,
+                        },
+                        stream,
+                        &mut || {},
+                    )?;
+                }
+                let src = Buffer {
+                    ptr: exec.output(),
+                    bytes: f32_bytes,
+                    device_id: exec.device(),
+                    flags: 0,
+                };
+                retain_partial(narrow, src, latent_out, count, stream)
+            }
+        }
+    }
+}
+
+/// Onboarded RTX MTP layer 0 routed-expert owner (MXFP4 or EXL3/FITQ).
+pub enum MtpExpertsBackend<'a> {
+    Mxfp4(MtpExperts<'a>),
+    Exl3 {
+        exec: Exl3Tp2<'a>,
+        narrow: F32Bf16Narrow<'a>,
+        layer: usize,
+        latent_dim: usize,
+    },
+}
+
+impl<'a> MtpExpertsBackend<'a> {
+    pub fn plan_exl3_workspace_bytes(
+        package: &Path,
+        geometry: ExpertGeometry,
+        max_rows: usize,
+    ) -> Result<u64> {
+        let bytes = Exl3Tp2::whole_workspace_bytes(
+            package,
+            max_rows,
+            geometry,
+            RtxSelectionPolicy::CanonicalDecode,
+        )?;
+        Ok(u64::try_from(bytes)?)
+    }
+
+    pub fn load_exl3(
+        device: Device<'a>,
+        catalog: &OfficialV41Catalog,
+        package: &Path,
+        layer: usize,
+        latent_dim: usize,
+        max_rows: usize,
+        budget: usize,
+    ) -> Result<Self> {
+        let weights = Exl3Tp2Weights::draft(device, catalog, package, 0, max_rows, budget, None)?;
+        let exec = weights.execution()?;
+        ensure!(
+            exec.layers().contains(&layer),
+            "NemoChonk MTP EXL3 weights layers {:?} lack expected layer {layer}",
+            exec.layers()
+        );
+        let narrow = device.library.f32_bf16_narrow()?;
+        Ok(Self::Exl3 {
+            exec,
+            narrow,
+            layer,
+            latent_dim,
+        })
+    }
+
+    pub fn workspace_bytes(&self) -> usize {
+        match self {
+            Self::Mxfp4(m) => m.workspace_bytes(),
+            Self::Exl3 { exec, .. } => exec.workspace_bytes(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn enqueue_routed(
+        &mut self,
+        rows: usize,
+        latent_in: Buffer,
+        ids: Buffer,
+        weights: Buffer,
+        latent_out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        match self {
+            Self::Mxfp4(mtp) => unsafe {
+                mtp.enqueue_routed(rows, latent_in, ids, weights, latent_out, stream)
+            },
+            Self::Exl3 {
+                exec,
+                narrow,
+                layer,
+                latent_dim,
+            } => {
+                let count = rows
+                    .checked_mul(*latent_dim)
+                    .context("NemoChonk EXL3 MTP output element count overflow")?;
+                let f32_bytes = count
+                    .checked_mul(4)
+                    .context("NemoChonk EXL3 MTP FP32 output bytes overflow")?;
+                unsafe {
+                    exec.enqueue(
+                        *layer,
+                        rows,
+                        ExpertInput::Bf16(latent_in.ptr),
+                        Routes {
+                            ids: ids.ptr,
+                            weights: weights.ptr,
+                        },
+                        stream,
+                        &mut || {},
+                    )?;
+                }
+                let src = Buffer {
+                    ptr: exec.output(),
+                    bytes: f32_bytes,
+                    device_id: exec.device(),
+                    flags: 0,
+                };
+                retain_partial(narrow, src, latent_out, count, stream)
+            }
+        }
+    }
+}
+
+/// Routed expert owners: optional onboarded RTX trunk prefix (`TrunkExperts`),
+/// optional Spark-hosted trunk suffix (`SparkExperts`), and optional RTX MTP layer 0 (`MtpExpertsBackend`).
 pub struct RoutedExperts<'a> {
-    pub trunk: Option<Whole<'a>>,
+    pub trunk: Option<TrunkExperts<'a>>,
     pub spark: Option<SparkExperts<'a>>,
-    pub mtp: Option<MtpExperts<'a>>,
+    pub mtp: Option<MtpExpertsBackend<'a>>,
 }
 
 impl<'a> RoutedExperts<'a> {
     /// Static package metadata query returning exact `scratch_bytes + output_bytes`
-    /// for onboarded trunk routed layers (`Whole::plan`), with zero CUDA allocations.
+    /// for onboarded MXFP4 trunk routed layers (`Whole::plan`), with zero CUDA allocations.
     pub fn plan_trunk_workspace_bytes(
         device: i32,
         tensors: &Fp8ExpertTensors,
@@ -564,6 +863,24 @@ impl<'a> RoutedExperts<'a> {
         Ok(u64::try_from(plan.workspace_bytes)?)
     }
 
+    /// Static package metadata query returning exact `scratch_bytes + output_bytes`
+    /// for onboarded EXL3/FITQ trunk routed layers (`Exl3Tp2::whole_workspace_bytes_with_prefill`).
+    pub fn plan_trunk_exl3_workspace_bytes(
+        package: &Path,
+        geometry: ExpertGeometry,
+        max_rows: usize,
+        prefill: Exl3Prefill,
+    ) -> Result<u64> {
+        let bytes = Exl3Tp2::whole_workspace_bytes_with_prefill(
+            package,
+            max_rows,
+            geometry,
+            RtxSelectionPolicy::CanonicalDecode,
+            prefill,
+        )?;
+        Ok(u64::try_from(bytes)?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load_trunk(
         device: Device<'a>,
@@ -573,14 +890,49 @@ impl<'a> RoutedExperts<'a> {
         max_rows: usize,
         budget: usize,
         preloaded: Option<Fp8Modules>,
-    ) -> Result<Whole<'a>> {
+    ) -> Result<TrunkExperts<'a>> {
         let dir = package_directory(native_lib, 1);
         let whole = Whole::load_with_modules(device, tensors, &dir, sublayers, max_rows, budget, preloaded)?;
         ensure!(
             !whole.uses_fp8_input(),
             "NemoChonk coordinator RTX MXFP4 package must accept BF16 latent activations"
         );
-        Ok(whole)
+        Ok(TrunkExperts::Mxfp4(whole))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_trunk_exl3(
+        device: Device<'a>,
+        catalog: &OfficialV41Catalog,
+        package: &Path,
+        sublayers: Vec<usize>,
+        latent_dim: usize,
+        max_rows: usize,
+        budget: usize,
+        prefill: Exl3Prefill,
+        preloaded: Option<Vec<Exl3Modules<'a>>>,
+    ) -> Result<TrunkExperts<'a>> {
+        let weights = Exl3Tp2::load_whole_weights_with_prefill(
+            device,
+            catalog,
+            package,
+            sublayers,
+            max_rows,
+            budget,
+            RtxSelectionPolicy::CanonicalDecode,
+            prefill,
+        )?;
+        let exec = weights.execution_with_modules(preloaded)?;
+        ensure!(
+            !exec.uses_fp8_input(),
+            "NemoChonk coordinator RTX EXL3/FITQ package must accept BF16 latent activations"
+        );
+        let narrow = device.library.f32_bf16_narrow()?;
+        Ok(TrunkExperts::Exl3 {
+            exec,
+            narrow,
+            latent_dim,
+        })
     }
 
     pub fn has_trunk(&self, sublayer: usize) -> bool {
@@ -603,16 +955,16 @@ impl<'a> RoutedExperts<'a> {
         } else if self.spark.is_some() {
             Ok(LatentExpertRoute::Spark)
         } else {
-            bail!("NemoChonk routed MXFP4 sublayer {sublayer} has neither an RTX nor a Spark owner")
+            bail!("NemoChonk routed sublayer {sublayer} has neither an RTX nor a Spark owner")
         }
     }
 
     pub fn trunk_workspace_bytes(&self) -> usize {
-        self.trunk.as_ref().map_or(0, |w| w.workspace_bytes())
+        self.trunk.as_ref().map_or(0, TrunkExperts::workspace_bytes)
     }
 
     pub fn mtp_workspace_bytes(&self) -> usize {
-        self.mtp.as_ref().map_or(0, MtpExperts::workspace_bytes)
+        self.mtp.as_ref().map_or(0, MtpExpertsBackend::workspace_bytes)
     }
 
     pub fn validate_trunk(&self, required_sublayers: &[usize]) -> Result<()> {
@@ -762,24 +1114,11 @@ impl<'a> RoutedExperts<'a> {
         latent_out: Buffer,
         stream: *mut c_void,
     ) -> Result<()> {
-        let whole = self
+        let trunk = self
             .trunk
             .as_mut()
             .with_context(|| format!("NemoChonk trunk routed sublayer {sublayer} not onboarded"))?;
-        unsafe {
-            whole.enqueue_routed(
-                sublayer,
-                rows,
-                ExpertInput::Bf16(latent_in.ptr),
-                Routes {
-                    ids: ids.ptr,
-                    weights: weights.ptr,
-                },
-                latent_out.ptr,
-                stream,
-                &mut || {},
-            )
-        }
+        unsafe { trunk.enqueue_routed(sublayer, rows, latent_in, ids, weights, latent_out, stream) }
     }
 
     /// Execute onboarded MTP routed MXFP4 experts (`mtp_layers.0`).
@@ -963,5 +1302,46 @@ mod tests {
         }
         // Requesting 4 slots past the 3-slot region fails closed.
         assert!(unsafe { build_request_planes(region, backing, slot_bytes, 4) }.is_err());
+    }
+
+    #[test]
+    fn exl3_package_directory_fails_closed_when_absent_and_bf16_ingress_geometry() {
+        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+
+        let flash = flash_config();
+        let nano = NemoChonkConfig::from_params(
+            &cuteafd_loader_nemochonk::plan::families::nemochonk::tests::nano_params_json(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("PROGRAMS.json");
+        std::fs::write(&manifest, b"{}").unwrap();
+
+        let err = exl3_package_directory(
+            &manifest,
+            &flash,
+            Exl3Codebook::Fitq,
+            &[FITQ_Q3K2P5, FITQ_Q2K3P5],
+            1,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("exl3-nemochonk_flash-kq3k2p5q2k3p5-fitq"),
+            "missing-package refusal must name exact FITQ package: {msg}"
+        );
+
+        let flash_bf16 = latent_geometry_for(&flash, SparkIngress::Bf16).unwrap();
+        let nano_bf16 = latent_geometry_for(&nano, SparkIngress::Bf16).unwrap();
+        let flash_dtype = flash_bf16.wire_dtype(64, ExpertV2SourceKind::Prefill).unwrap();
+        let nano_dtype = nano_bf16.wire_dtype(1, ExpertV2SourceKind::Decode).unwrap();
+        assert_eq!(flash_dtype, cuteafd_transport::ExpertV2Dtype::Bf16);
+        assert_eq!(nano_dtype, cuteafd_transport::ExpertV2Dtype::Bf16);
+        assert_eq!(flash_bf16.wire_row_bytes_for(flash_dtype).unwrap(), 1536 * 2);
+        assert_eq!(nano_bf16.wire_row_bytes_for(nano_dtype).unwrap(), 768 * 2);
+        assert_eq!(
+            workspace::spark_wire_request_slot_bytes_for(&flash, 64, SparkIngress::Bf16).unwrap(),
+            64 * 1536 * 2
+        );
     }
 }

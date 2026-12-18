@@ -3,11 +3,20 @@
 //! and shared contract planner (`solve_prepared`) integration.
 use std::collections::BTreeMap;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_loader_io::formats::exl3_storage::{
+    tier_tag, Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K2P5_Q2K3P5_TIERS, FITQ_Q3K3,
+    FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5,
+};
 use cuteafd_loader_placement::{
+    families::deepseek_v41::v41_exl3::read_deepseek_v4_exl3_manifest_view_sparse,
     plan::{
-        checkpoint::{header_policy::is_nemochonk_config, Checkpoint},
-        experts_core::spark_package_recipe,
+        checkpoint::{
+            header_policy::{is_nemochonk_config, is_nemochonk_exl3_config},
+            Checkpoint, CheckpointView, CoreView,
+        },
+        experts_core::{spark_package_recipe, spark_recipe},
+        fitq_prefill,
         format::{Encoding, QuantOperand, RowTiling, ScaleEncoding},
     },
     serving_capacity::{
@@ -23,7 +32,7 @@ use cuteafd_loader_plan::plan::{
 use crate::families::nemochonk::{
     cache,
     config::{BlockFfn, BlockMixer, CoreNumericsMode, NemoChonkConfig},
-    weights,
+    core, reply_ref, weights,
 };
 
 pub mod measured;
@@ -39,6 +48,25 @@ pub use placement::{header_inventory, header_inventory_for};
 pub struct NemoChonk;
 pub static NEMOCHONK: NemoChonk = NemoChonk;
 
+/// Preferred EXL3/FITQ routed decoder tier pairs for NemoChonk (#993).
+/// Ordered with mixed `2.5+3.5` (`[FITQ_Q3K2P5, FITQ_Q2K3P5]`) first so both
+/// `FITQp-K2.75-MC` and uniform `2.5` / `3.5` FITQp checkpoints resolve to `[10325, 10235]`,
+/// followed by other valid format-2 half-step FITQ pairs and standard MCG/MUL1 pairs.
+pub const NEMOCHONK_EXL3_PREFERRED_TIERS: &[usize] = &[
+    FITQ_Q3K2P5, FITQ_Q2K3P5,
+    FITQ_Q3K2P5, FITQ_Q3K3,
+    3, FITQ_Q2K3P5,
+    FITQ_Q2K3P5, 4,
+    4, FITQ_Q3K4P5,
+    FITQ_Q3K4P5, FITQ_Q3K5,
+    FITQ_Q3K5, FITQ_Q3K5P5,
+    FITQ_Q3K5P5, 6,
+    2, 3,
+    4, 5,
+    5, 6,
+    3, 4,
+];
+
 /// Registered Spark MXFP4 package key for `cfg` (`nemochonk_nano:mxfp4` / `nemochonk_flash:mxfp4`
 /// matching `ExpertGeometry::NEMOCHONK_{NANO,FLASH}` strictly). Unknown shapes return `None`
 /// and fail closed rather than falling back to a generic package with another block size.
@@ -48,6 +76,39 @@ pub fn spark_package_key(cfg: &NemoChonkConfig) -> Option<&'static str> {
         Some("nemochonk_nano:mxfp4")
     } else if geom.same_shape(&cuteafd_core::ExpertGeometry::NEMOCHONK_FLASH) {
         Some("nemochonk_flash:mxfp4")
+    } else {
+        None
+    }
+}
+
+/// Registered Spark EXL3/FITQ package key for `cfg` (`nemochonk_{nano|flash}:exl3-k<tiers>[-mul1|-fitq]`).
+pub fn spark_exl3_package_key(
+    cfg: &NemoChonkConfig,
+    codebook: Exl3Codebook,
+    tiers: &[usize],
+) -> Option<String> {
+    let geom = crate::placement::families::nemochonk::geometry(cfg);
+    let family = if geom.same_shape(&cuteafd_core::ExpertGeometry::NEMOCHONK_NANO) {
+        "nemochonk_nano"
+    } else if geom.same_shape(&cuteafd_core::ExpertGeometry::NEMOCHONK_FLASH) {
+        "nemochonk_flash"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{family}:exl3-k{}{}",
+        tier_tag(tiers),
+        codebook.package_suffix()
+    ))
+}
+
+/// EXL3 package family prefix (`nemochonk_nano` / `nemochonk_flash`) for installed package lookups.
+pub fn exl3_package_family(cfg: &NemoChonkConfig) -> Option<&'static str> {
+    let geom = crate::placement::families::nemochonk::geometry(cfg);
+    if geom.same_shape(&cuteafd_core::ExpertGeometry::NEMOCHONK_NANO) {
+        Some("nemochonk_nano")
+    } else if geom.same_shape(&cuteafd_core::ExpertGeometry::NEMOCHONK_FLASH) {
+        Some("nemochonk_flash")
     } else {
         None
     }
@@ -85,6 +146,11 @@ pub(super) struct Model {
     spec: ModelSpec,
     contract: BTreeMap<String, ContractEntry>,
     mtp: bool,
+    core_mode: CoreNumericsMode,
+    routed_is_exl3: bool,
+    mtp_routed_is_exl3: bool,
+    exl3_codebook: Option<Exl3Codebook>,
+    exl3_tiers: Vec<usize>,
 }
 
 fn is_mxfp4_block32(operand: &QuantOperand) -> bool {
@@ -360,7 +426,15 @@ fn build_contract(cfg: &NemoChonkConfig, mtp: bool, vision: bool) -> BTreeMap<St
     c
 }
 
-fn build_spec(cfg: &NemoChonkConfig, mtp: bool, vision: bool, core_mode: CoreNumericsMode) -> ModelSpec {
+fn build_spec(
+    cfg: &NemoChonkConfig,
+    mtp: bool,
+    vision: bool,
+    core_mode: CoreNumericsMode,
+    routed_is_exl3: bool,
+    exl3_codebook: Option<Exl3Codebook>,
+    exl3_tiers: &[usize],
+) -> ModelSpec {
     let layers = cfg
         .blocks
         .iter()
@@ -405,9 +479,18 @@ fn build_spec(cfg: &NemoChonkConfig, mtp: bool, vision: bool, core_mode: CoreNum
             cfg.n_layers,
         ),
         format!(
-            "core numerics: {} (Ask #301: BF16 default ignoring qscale_weight; opt-in CORE_VIEW=fp8-compact when qscale_weight present); \
-             routed experts: W4A8 MXFP4xMXFP8 LatentMoE (latent {}, expert_hidden {}, router_bias_space={})",
+            "core numerics: {}; routed experts: {} (latent {}, expert_hidden {}, router_bias_space={})",
             core_mode.label(),
+            if routed_is_exl3 {
+                let book = exl3_codebook.map_or("exl3", Exl3Codebook::marker);
+                if exl3_tiers.is_empty() {
+                    format!("EXL3/{book} ungated LatentMoE")
+                } else {
+                    format!("EXL3/{book} K{} ungated LatentMoE", tier_tag(exl3_tiers))
+                }
+            } else {
+                "W4A8 MXFP4xMXFP8 LatentMoE".into()
+            },
             cfg.moe.expert_latent_dim,
             cfg.moe.expert_hidden_dim,
             cfg.moe.router_bias_space.label(),
@@ -465,15 +548,46 @@ fn build_spec(cfg: &NemoChonkConfig, mtp: bool, vision: bool, core_mode: CoreNum
 impl Model {
     fn open(checkpoint: &Checkpoint) -> Result<Self> {
         let cfg = NemoChonkConfig::from_params(&checkpoint.config)?;
-        let core_mode = CoreNumericsMode::from_core_view(&cfg, checkpoint.core_view())?;
+        let is_mc = checkpoint.view.as_ref().is_some_and(|v| v.is_mc());
+        if let Some(rr) = checkpoint.view.as_ref().and_then(|v| v.reply_ref()) {
+            let _ = reply_ref::validate_reply_ref(&cfg, rr)?;
+        }
+        let core_mode = CoreNumericsMode::from_checkpoint(&cfg, is_mc, checkpoint.core_view())?;
         let mtp = cfg.mtp.is_some() && checkpoint.contains_tensor("mtp_linear.weight");
         let vision = cfg.vision.is_some()
             && checkpoint.contains_tensor("vision_encoder.patch_conv.weight");
+        let first_moe_sublayer = cfg.moe_blocks().first().map(|&b| cfg.blocks[b].mixer_sublayer);
+        let routed_is_exl3 = is_nemochonk_exl3_config(&checkpoint.config)
+            || first_moe_sublayer.is_some_and(|sub| {
+                checkpoint.contains_tensor(&format!("layers.{sub}.experts.0.w1.trellis"))
+            });
+        let mtp_routed_is_exl3 =
+            mtp && checkpoint.contains_tensor("mtp_layers.0.experts.0.w1.trellis");
         let contract = build_contract(&cfg, mtp, vision);
         // Structural contract verification: every stem (and required companion such as
         // indexer `k_norm.bias` / `q_input_norm.bias`) implied by params.json must exist.
         if !checkpoint.weight_map.is_empty() || !checkpoint.tensors.is_empty() {
             for (stem, entry) in &contract {
+                let is_exl3_stem = (core_mode.is_trellis()
+                    && core::compact_core_shape(&cfg, stem).is_some())
+                    || (entry.storage == Storage::RoutedMxfp4
+                        && ((stem.starts_with("layers.") && routed_is_exl3)
+                            || (stem.starts_with("mtp_layers.") && mtp_routed_is_exl3)));
+                if is_exl3_stem {
+                    let trellis_name = format!("{stem}.trellis");
+                    ensure!(
+                        checkpoint.contains_tensor(&trellis_name),
+                        "NemoChonk EXL3 checkpoint lacks {trellis_name}"
+                    );
+                    if let Some(header) = checkpoint.header(&trellis_name) {
+                        ensure!(
+                            header.dtype == cuteafd_core::DType::I16,
+                            "{trellis_name}: expected I16 trellis, found {:?}",
+                            header.dtype
+                        );
+                    }
+                    continue;
+                }
                 let weight_name = format!("{stem}.weight");
                 let primary_name = if checkpoint.contains_tensor(&weight_name) {
                     weight_name.as_str()
@@ -521,12 +635,68 @@ impl Model {
                 }
             }
         }
-        let spec = build_spec(&cfg, mtp, vision, core_mode);
+        let mut exl3_codebook = fitq_prefill::declared_codebook(&checkpoint.config);
+        let mut exl3_tiers = Vec::new();
+        if checkpoint.missing_shards.is_empty() && !checkpoint.tensors.is_empty() {
+            if core_mode.is_trellis() {
+                let codebook = exl3_codebook.unwrap_or(Exl3Codebook::Mcg);
+                let _ = core::compact_projections(&cfg, checkpoint, mtp, codebook, 1)?;
+            } else if core_mode.is_block_fp8() {
+                let _ = core::fp8_projections(&cfg, checkpoint, mtp)?;
+            }
+            if routed_is_exl3 {
+                if let Some(view) = checkpoint.view.as_ref() {
+                    let moe_sublayers: Vec<usize> = cfg
+                        .moe_blocks()
+                        .into_iter()
+                        .map(|b| cfg.blocks[b].mixer_sublayer)
+                        .collect();
+                    let first_sublayer = moe_sublayers
+                        .first()
+                        .copied()
+                        .context("NemoChonk EXL3 config has no routed MoE blocks")?;
+                    let shape = cuteafd_loader_io::RoutedExpertShape {
+                        layers: cfg.n_layers,
+                        first_layer: first_sublayer,
+                        experts: cfg.moe.num_experts,
+                        topk: cfg.moe.num_experts_per_tok,
+                        hidden: cfg.moe.expert_latent_dim,
+                        intermediate: cfg.moe.expert_hidden_dim,
+                        draft_stages: usize::from(mtp_routed_is_exl3),
+                        draft_experts: if mtp_routed_is_exl3 { cfg.moe.num_experts } else { 0 },
+                        activation: cuteafd_core::ExpertActivation::ClampedRelu2,
+                    };
+                    let manifest = read_deepseek_v4_exl3_manifest_view_sparse(
+                        view,
+                        shape,
+                        &moe_sublayers,
+                        checkpoint.tensors.iter().map(|t| &t.meta),
+                        NEMOCHONK_EXL3_PREFERRED_TIERS,
+                    )?;
+                    exl3_codebook = Some(manifest.codebook());
+                    exl3_tiers = manifest.decoder_tiers().to_vec();
+                }
+            }
+        }
+        let spec = build_spec(
+            &cfg,
+            mtp,
+            vision,
+            core_mode,
+            routed_is_exl3,
+            exl3_codebook,
+            &exl3_tiers,
+        );
         Ok(Self {
             cfg,
             spec,
             contract,
             mtp,
+            core_mode,
+            routed_is_exl3,
+            mtp_routed_is_exl3,
+            exl3_codebook,
+            exl3_tiers,
         })
     }
 
@@ -536,6 +706,10 @@ impl Model {
 
     pub(super) fn has_mtp(&self) -> bool {
         self.mtp
+    }
+
+    pub(super) fn routed_is_exl3(&self) -> bool {
+        self.routed_is_exl3
     }
 
     fn expected(&self, stem: &str) -> Option<(&ContractEntry, bool)> {
@@ -589,14 +763,32 @@ impl FamilyModel for Model {
         let ok = if is_bias {
             operand.is_plain(&[Encoding::Bf16])
         } else {
+            let base_stem = stem.strip_suffix(".weight").unwrap_or(stem);
+            let compact_trellis = self.core_mode.is_trellis()
+                && core::compact_core_shape(&self.cfg, base_stem).is_some();
             match entry.storage {
                 Storage::CoreLinear => {
-                    operand.is_plain(&[Encoding::Bf16])
-                        || (self.cfg.supports_mxfp8_core() && is_bf16_with_qscale_block32(operand))
+                    (compact_trellis && matches!(operand.encoding, Encoding::Exl3 { .. }))
+                        || (!compact_trellis
+                            && (operand.is_plain(&[Encoding::Bf16])
+                                || (self.cfg.supports_mxfp8_core()
+                                    && is_bf16_with_qscale_block32(operand))))
                 }
-                Storage::PlainBf16 | Storage::VisionBf16 => operand.is_plain(&[Encoding::Bf16]),
+                Storage::PlainBf16 => {
+                    (compact_trellis && matches!(operand.encoding, Encoding::Exl3 { .. }))
+                        || (!compact_trellis && operand.is_plain(&[Encoding::Bf16]))
+                }
+                Storage::VisionBf16 => operand.is_plain(&[Encoding::Bf16]),
                 Storage::PlainF32 => operand.is_plain(&[Encoding::F32]),
-                Storage::RoutedMxfp4 => is_mxfp4_block32(operand),
+                Storage::RoutedMxfp4 => {
+                    let is_exl3 = (base_stem.starts_with("layers.") && self.routed_is_exl3)
+                        || (base_stem.starts_with("mtp_layers.") && self.mtp_routed_is_exl3);
+                    if is_exl3 {
+                        matches!(operand.encoding, Encoding::Exl3 { .. })
+                    } else {
+                        is_mxfp4_block32(operand)
+                    }
+                }
             }
         };
         if !ok {
@@ -610,20 +802,43 @@ impl FamilyModel for Model {
     }
 
     fn experts(&self, operand: &QuantOperand) -> Option<ExpertContract> {
-        if !is_mxfp4_block32(operand) {
-            return None;
+        if is_mxfp4_block32(operand) {
+            let package = spark_package_key(&self.cfg)?;
+            let intermediate = self.cfg.moe.expert_hidden_dim;
+            let spark_worlds = (1..=8)
+                .filter(|&w| spark_package_recipe(package, intermediate, w).is_ok())
+                .collect();
+            return Some(ExpertContract {
+                package: package.into(),
+                block: 32,
+                spark_worlds,
+                local: Ok("RTX W4A8 MXFP4xMXFP8 ungated LatentMoE".into()),
+            });
         }
-        let package = spark_package_key(&self.cfg)?;
-        let intermediate = self.cfg.moe.expert_hidden_dim;
-        let spark_worlds = (1..=8)
-            .filter(|&w| spark_package_recipe(package, intermediate, w).is_ok())
-            .collect();
-        Some(ExpertContract {
-            package: package.into(),
-            block: 32,
-            spark_worlds,
-            local: Ok("RTX W4A8 MXFP4xMXFP8 ungated LatentMoE".into()),
-        })
+        if matches!(operand.encoding, Encoding::Exl3 { .. }) {
+            let codebook = self.exl3_codebook.unwrap_or(Exl3Codebook::Fitq);
+            let tiers = if !self.exl3_tiers.is_empty() {
+                self.exl3_tiers.as_slice()
+            } else {
+                &FITQ_Q3K2P5_Q2K3P5_TIERS[..]
+            };
+            let package = spark_exl3_package_key(&self.cfg, codebook, tiers)?;
+            let intermediate = self.cfg.moe.expert_hidden_dim;
+            let spark_worlds = (1..=8)
+                .filter(|&w| spark_recipe(&package, intermediate, w).is_ok())
+                .collect();
+            return Some(ExpertContract {
+                package,
+                block: 128,
+                spark_worlds,
+                local: Ok(format!(
+                    "RTX EXL3/{} K{} ungated clamped-ReLU^2 LatentMoE",
+                    codebook.marker(),
+                    tier_tag(tiers)
+                )),
+            });
+        }
+        None
     }
 
     fn cache_geometry(
@@ -802,6 +1017,12 @@ impl Family for NemoChonk {
         Ok(Box::new(Model::open(checkpoint).map_err(ConfigError::from_anyhow)?))
     }
 
+    fn fp8_native_tensor(&self, _config: &serde_json::Value, name: &str) -> bool {
+        // Matches `header_policy::fp8_native_tensor` 1-for-1: MC NemoChonk `original`
+        // keeps MTP routed experts as native MXFP4, which `fp8-compact` must leave untouched.
+        name.starts_with("mtp_layers.0.experts.")
+    }
+
     fn classify(&self, spec: &ModelSpec, name: &str) -> Option<TensorRole> {
         match name {
             "tok_embeddings.weight" => return Some(TensorRole::new(Component::Embedding)),
@@ -811,6 +1032,11 @@ impl Family for NemoChonk {
                 return Some(TensorRole::new(Component::HyperConnection));
             }
             _ => {}
+        }
+        if let Some(suffix) = name.strip_prefix("output.") {
+            if weights::is_exl3_member(suffix) {
+                return Some(TensorRole::new(Component::LmHead));
+            }
         }
         if spec.vision && weights::is_vision_tensor(name) {
             return Some(TensorRole::new(Component::Vision));
@@ -829,15 +1055,17 @@ impl Family for NemoChonk {
             if let Some(rest) = name.strip_prefix("mtp_layers.0.") {
                 if let Some((e_str, member)) = rest.strip_prefix("experts.").and_then(|s| s.split_once('.')) {
                     if let Ok(expert) = e_str.parse::<usize>() {
-                        if matches!(
-                            member,
-                            "w1.weight" | "w1.weight_scale" | "w2.weight" | "w2.weight_scale"
-                        ) {
-                            return Some(TensorRole::expert(
-                                Component::SpeculatorExpert,
-                                spec.layers.len(),
-                                expert,
-                            ));
+                        if let Some((proj, suffix)) = member.split_once('.') {
+                            if matches!(proj, "w1" | "w2")
+                                && (matches!(suffix, "weight" | "weight_scale")
+                                    || weights::is_exl3_member(suffix))
+                            {
+                                return Some(TensorRole::expert(
+                                    Component::SpeculatorExpert,
+                                    spec.layers.len(),
+                                    expert,
+                                ));
+                            }
                         }
                     }
                     return None;
@@ -883,10 +1111,10 @@ impl Family for NemoChonk {
         }
         if let Some((e_str, member)) = tail.strip_prefix("experts.").and_then(|s| s.split_once('.')) {
             let expert: usize = e_str.parse().ok()?;
-            return matches!(
-                member,
-                "w1.weight" | "w1.weight_scale" | "w2.weight" | "w2.weight_scale"
-            )
+            let (proj, suffix) = member.split_once('.')?;
+            return (matches!(proj, "w1" | "w2")
+                && (matches!(suffix, "weight" | "weight_scale")
+                    || weights::is_exl3_member(suffix)))
             .then(|| TensorRole::expert(Component::RoutedExpert, block_idx, expert));
         }
         let component = if tail == "ffn_norm.weight" || tail == "shortcut_moe_pre_norm.weight" {
@@ -967,14 +1195,58 @@ impl Family for NemoChonk {
         config: &serde_json::Value,
         checkpoint: Option<&Checkpoint>,
     ) -> Option<anyhow::Result<cuteafd_loader_placement::OfficialV41Catalog>> {
-        use anyhow::Context;
         Some((|| {
             let cfg = NemoChonkConfig::from_params(config)?;
-            let first_sublayer = cfg
+            let moe_sublayers: Vec<usize> = cfg
                 .moe_blocks()
+                .into_iter()
+                .map(|b| cfg.blocks[b].mixer_sublayer)
+                .collect();
+            let first_sublayer = moe_sublayers
                 .first()
-                .map(|&b| cfg.blocks[b].mixer_sublayer)
+                .copied()
                 .context("NemoChonk config has no routed MoE blocks")?;
+            let routed_is_exl3 = is_nemochonk_exl3_config(config)
+                || checkpoint.is_some_and(|cp| {
+                    cp.contains_tensor(&format!("layers.{first_sublayer}.experts.0.w1.trellis"))
+                });
+            if routed_is_exl3 {
+                let default_view;
+                let view = match checkpoint.and_then(|cp| cp.view.as_ref()) {
+                    Some(view) => view,
+                    None => {
+                        default_view = CheckpointView::select(snapshot, CoreView::Original)?;
+                        &default_view
+                    }
+                };
+                let weight_map: BTreeMap<String, String> = match checkpoint {
+                    Some(cp) if !cp.weight_map.is_empty() => cp.weight_map.clone(),
+                    _ => view.weight_map().cloned().unwrap_or_default(),
+                };
+                let has_exl3_mtp = cfg.mtp.is_some()
+                    && (checkpoint.is_some_and(|cp| {
+                        cp.contains_tensor("mtp_layers.0.experts.0.w1.trellis")
+                    }) || weight_map.contains_key("mtp_layers.0.experts.0.w1.trellis"));
+                let shape = cuteafd_loader_io::RoutedExpertShape {
+                    layers: cfg.n_layers,
+                    first_layer: first_sublayer,
+                    experts: cfg.moe.num_experts,
+                    topk: cfg.moe.num_experts_per_tok,
+                    hidden: cfg.moe.expert_latent_dim,
+                    intermediate: cfg.moe.expert_hidden_dim,
+                    draft_stages: usize::from(has_exl3_mtp),
+                    draft_experts: if has_exl3_mtp { cfg.moe.num_experts } else { 0 },
+                    activation: cuteafd_core::ExpertActivation::ClampedRelu2,
+                };
+                return cuteafd_loader_placement::families::deepseek_v41::v41_catalog::deepseek_v4_exl3_catalog_sparse(
+                    snapshot,
+                    &weight_map,
+                    shape,
+                    &moe_sublayers,
+                    NEMOCHONK_EXL3_PREFERRED_TIERS,
+                    checkpoint,
+                );
+            }
             let has_mtp = cfg.mtp.is_some()
                 && checkpoint.map_or(true, |cp| cp.contains_tensor("mtp_layers.0.experts.0.w1.weight"));
             let shape = cuteafd_loader_io::RoutedExpertShape {

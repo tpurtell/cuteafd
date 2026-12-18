@@ -654,22 +654,20 @@ impl V41Exl3Manifest {
                                 cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq
                                     | cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
                             ))
-                        || (cuteafd_loader_io::formats::exl3_storage::fitq_q(p.bits)
+                        || (cuteafd_loader_io::formats::exl3_storage::fitq_routed_code(p.bits)
                             && p.codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Fitq),
-                    "EXL3 projection tier outside K2..K6, MUL1 K2.5, FITQ t2p5 and the FITQ Q codes"
+                    "EXL3 projection tier outside K2..K6, MUL1 K2.5, FITQ t2p5 and the routed FITQ codes"
                 );
                 row.push(p);
             }
             projections.push(row);
         }
-        // One rotation width serves a layer's gate and up inputs: its rows are mixed once.
+        // One rotation width serves a layer's gate and up (or ungated up) inputs: its rows are mixed once.
         let rotation = projections[0][0].input_rotation;
         for p in projections.iter().flatten().filter(|p| p.kind != V41Exl3ProjectionKind::Down) {
             ensure!(p.input_rotation == rotation, "{}: a {}-wide input rotation in a layer whose first expert states {rotation}",
                 p.name, p.input_rotation);
         }
-        ensure!(rotation == 128 || shape.activation.is_gated(),
-            "routed experts with {rotation}-wide input rotations need gated experts: the mix serves gate and up");
         // Generic mixed EXL3 artifacts retain an empty adjacent decoder tier,
         // including duplicate rotation planes. Ergo's legacy fixed-width rank
         // and RTX local grouped artifacts use single-tier K4 MUL1 unit-major
@@ -844,7 +842,12 @@ impl V41Exl3Manifest {
                             )
                         })
                         .collect::<Vec<_>>();
-                    if let Some(mix) = mix.filter(|_| expert == 0 && p.kind == V41Exl3ProjectionKind::Gate && suffix == "suh") {
+                    let mix_kind = if shape.activation.is_gated() {
+                        V41Exl3ProjectionKind::Gate
+                    } else {
+                        V41Exl3ProjectionKind::Up
+                    };
+                    if let Some(mix) = mix.filter(|_| expert == 0 && p.kind == mix_kind && suffix == "suh") {
                         destinations.push((mix, 0));
                     }
                     loads.push(V41Exl3Load {
