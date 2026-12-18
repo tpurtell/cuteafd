@@ -36,6 +36,7 @@ def snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(encode, "FITQ_BEAM", 1)
     monkeypatch.setattr(cli, "_records", tiny.records)
     monkeypatch.setattr(tiny, "WIDTH", 256)
+    monkeypatch.setattr(tiny, "EXPERTS", 16)          # top-8 of 16 still routes; half the expert encodes of 32
     monkeypatch.setattr(tiny, "VISION", dict(tiny.VISION, out_hidden_size=256))
     monkeypatch.setattr(reply_ref, "producer_commit", lambda commit=None: commit or "0" * 40)
     tiny.cpu_kda()
@@ -156,7 +157,7 @@ def test_each_of_two_mixes_is_what_its_own_run_writes(snapshot, tmp_path):
             assert both[unit].get("predicted_errors") == row.get("predicted_errors")
 
 
-@pytest.mark.parametrize("widths,name,higher", [((3, 4), "K3-4M3P25", 24), ((3, 3.5), "K3-3P5M3P25", 48)])
+@pytest.mark.parametrize("widths,name,higher", [((3, 4), "K3-4M3P25", 12), ((3, 3.5), "K3-3P5M3P25", 24)])
 def test_a_mixed_glm_flash_package(snapshot, tmp_path, monkeypatch, widths, name, higher):
     seen = record_phases(monkeypatch)
     recipe, root, package = run(tmp_path, "whole", snapshot, widths)
