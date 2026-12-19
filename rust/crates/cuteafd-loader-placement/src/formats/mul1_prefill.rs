@@ -14,8 +14,9 @@ use std::sync::Mutex;
 
 /// The widest prefill unit.
 pub const MAX_ROWS: usize = 4096;
-/// From here a matrix may run on unpacked weights.
-pub const UNPACKED_MIN_ROWS: usize = 1024;
+/// From here a matrix may run on unpacked weights: only whole 4096-row units, since below that the packed GEMM is as
+/// fast or faster on every measured shape (#1025 rule study, job #28755).
+pub const UNPACKED_MIN_ROWS: usize = 4096;
 /// Unpacked weights of one launch, to stay inside L2 with the input.
 pub const UNPACKED_BAND_BYTES: usize = 64 << 20;
 /// Placement of every scratch operand.
@@ -307,7 +308,7 @@ mod tests {
             assert_eq!(digest(launches), expected, "{precision:?}");
         }
     }
-    const PYTHON_A16: (usize, u64) = (628_266, 0xbbd1_2782_af21_a11c);
+    const PYTHON_A16: (usize, u64) = (229_592, 0x3a22_0993_91a0_d843);
     const PYTHON_A8: (usize, u64) = (229_376, 0xea9b_3a46_2515_0f22);
 
     #[test]
