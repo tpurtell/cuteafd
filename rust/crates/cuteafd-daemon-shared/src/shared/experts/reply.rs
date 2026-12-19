@@ -147,6 +147,7 @@ impl<'a> NativeReply<'a> {
 }
 
 /// Shared FP8/MXFP4/NVFP4 producer epilogue over the original BF16 route plane.
+#[derive(Default)]
 pub struct Fp8Reply<'a> { programs: [Option<BoundProgram<'a>>; 4] }
 impl<'a> Fp8Reply<'a> {
     pub fn load(library: &'a NativeLibrary) -> Result<Self> {

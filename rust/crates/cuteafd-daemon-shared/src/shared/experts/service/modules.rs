@@ -735,6 +735,9 @@ mod tests {
         const POST10_SCRATCH_M64: u64 = 24576;
 
         let once0_fixture = Fixture::build_for_tests()?;
+        // #1029: a Ling BF16-only WIP role ships the expert banks without
+        // the standalone compressed-reply kernels. Resolve with that layout.
+        std::fs::remove_file(once0_fixture.directory().join("libcuteafd_kernels.so"))?;
         let once0_lib = once0_fixture.load()?;
         once0_fixture.quiet_events(&once0_lib, true)?;
         once0_lib.cuda_set_device(0)?;
@@ -754,6 +757,7 @@ mod tests {
         let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
         let banks = crate::shared::spark_topology::ling_spark_banks(&catalog, 2, &[1, 2, 3])?
             .context("Ling FP8 Spark banks")?;
+        assert!(!super::requires_programs(&catalog)?);
         let rank0_banks = &banks[0];
 
         // Directory names match `LingBankKey::directory()` (`tp2-w640-*`) so slicing resolves `Blocks(128)`.

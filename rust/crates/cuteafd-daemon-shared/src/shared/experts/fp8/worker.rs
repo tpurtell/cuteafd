@@ -211,11 +211,12 @@ impl<'a> Fp8Worker<'a> {
             !cuteafd_core::expert_geometry().partial_replies(),
             "FP8/MXFP4 Spark worker lacks per-expert partial-reply execution; partial replies require EXL3 or a partial-producing MXFP4 epilogue"
         );
-        Self::build_with_extent(library, experts, capacity, scratch, extent)
+        Self::build_with_extent(library, experts, capacity, scratch, extent, cuteafd_core::spark_reply::requested())
     }
 
     fn build_with_extent(library: &'a NativeLibrary, experts: Rc<Fp8Weights<'a>>, capacity: u32,
-        scratch: Option<Rc<DeviceAllocation<'a>>>, extent: Option<cuteafd_core::OwnerExtent>) -> Result<Self> {
+        scratch: Option<Rc<DeviceAllocation<'a>>>, extent: Option<cuteafd_core::OwnerExtent>,
+        replies: cuteafd_core::spark_reply::SparkReplyFormats) -> Result<Self> {
         let geometry = cuteafd_core::expert_geometry();
         let (hidden, topk, capacity) = (geometry.hidden as usize, geometry.topk as usize, capacity as usize);
         validate_worker_layers(&experts.layers.iter().map(|layer| layer.layer).collect::<Vec<_>>())?;
@@ -255,7 +256,13 @@ impl<'a> Fp8Worker<'a> {
             library,
             inputs,
             output,
-            reply: super::super::reply::Fp8Reply::load(library)?,
+            // Combined BF16 replies come directly from the bank. A BF16-only
+            // Spark role (e.g. Ling) may omit the standalone kernel library.
+            reply: if replies.can_compress() {
+                super::super::reply::Fp8Reply::load(library)?
+            } else {
+                Default::default()
+            },
             capacity,
             layer: 0,
             executor_id,
@@ -647,8 +654,12 @@ mod tests {
                 let merged = staged && segment_replies;
                 let extent = cuteafd_core::OwnerExtent { owner: cuteafd_core::ExecutionOwner::Prefill,
                     capacity: 4096, compiled: 4096, staging_rows: 769, buffered_units: 3 };
-                let mut worker = Fp8Worker::with_extent(&library, weights.clone(), 4096, None,
-                    staged.then_some(extent))?;
+                let mut worker = Fp8Worker::build_with_extent(&library, weights.clone(), 4096, None,
+                    staged.then_some(extent), cuteafd_core::spark_reply::SparkReplyFormats {
+                        prefill: Some(if format == 0 { cuteafd_core::SparkReplyFormat::Fp8 }
+                            else { cuteafd_core::SparkReplyFormat::Nvfp4 }),
+                        decode: None,
+                    })?;
                 if staged {
                     worker.prepare_waves(extent)?;
                     worker.defer(3, 769, cuteafd_core::ExecutionOwner::Prefill)?;
@@ -1076,7 +1087,7 @@ mod tests {
             .context("Fp8Worker::with_extent must refuse partial-reply geometries")?;
         assert!(extent_error.to_string().contains("partial-reply"), "{extent_error:#}");
 
-        let mut worker = Fp8Worker::build_with_extent(&library, weights, 4096, None, Some(extent))?;
+        let mut worker = Fp8Worker::build_with_extent(&library, weights, 4096, None, Some(extent), Default::default())?;
         worker.prepare_waves(extent)?;
         worker.defer(3, 769, cuteafd_core::ExecutionOwner::Prefill)?;
         let mut exchange = HostExpertExchange::new(4096)?;
