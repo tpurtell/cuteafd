@@ -1093,6 +1093,32 @@ fn malformed_geometry_is_a_named_error_before_allocation() {
     assert!(error.contains("spatial_merge_size"), "{error}");
 }
 
+/// The scheduler can begin the third unit before committing the first. Each
+/// needs a private launch-row and slot-table slice until its page seals finish.
+#[test]
+fn bms_interleaved_prefill_charges_every_live_wave() {
+    use cuteafd_loader_placement::serving_capacity::prefill_waves::prefill_shape;
+    let cfg = cfg();
+    for record in [cuteafd_core::MlaKvLayout::I4m, cuteafd_core::MlaKvLayout::I4mRopeI8] {
+        for fp8 in [false, true] {
+            let prefill = prefill_shape(2, prefill_limits_for(2, fp8), Default::default()).unwrap();
+            assert_eq!(prefill.waves, 3);
+            let mut s = settings(&cfg, 16, 2, 64, record);
+            s.prefill = p::PrefillShape { rows: prefill.unit_rows, waves: prefill.waves };
+            s.mtp = false;
+            let plan = solve(2, 2, &s, 110 * GIB).unwrap();
+            for gpu in 0..2 {
+                let bytes = |name| owner(&plan, &format!("ling3.r{gpu}.bms.{name}"));
+                assert_eq!(bytes(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER), prefill.span_rows * 512 * 2);
+                assert_eq!(bytes(cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER), (64 + prefill.span_rows) * 4);
+                assert_eq!(bytes(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), (16 + prefill.span_rows / 64) * 16);
+                // Open pages belong to requests, regardless of wave depth.
+                assert_eq!(bytes(cuteafd_core::KV_BMS_STAGING_OWNER), 16 * 64 * 512 * 2);
+            }
+        }
+    }
+}
+
 /// R1 #8: with BMS records and native MTP, the NextN layer carries its own
 /// staging and seal owners on the head GPU for the draft lifetime.
 #[test]
@@ -1101,22 +1127,21 @@ fn bms_with_mtp_charges_the_draft_layers_private_owners() {
     for gpus in [1usize, 2] {
         let s = settings(&cfg, 16, 2, 64, cuteafd_core::MlaKvLayout::I4m);
         let plan = solve(gpus, 2, &s, 110 * GIB).unwrap();
-        // Ling sizing currently stages one launch unit, independently of
-        // wave count. The target splits two MLA layers, the drafter owns one.
-        let expected = |layers| [
+        // The target splits two MLA layers, the drafter owns one.
+        let expected = |layers: u64, launch_rows: u64| [
             (cuteafd_core::KV_BMS_STAGING_OWNER, 16 * layers * 64 * 512 * 2),
-            (cuteafd_core::KV_BMS_SEAL_LIST_OWNER, (16 + 1024 / 64) * 16),
-            (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, 1024 * 512 * 2),
-            (cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER, (64 + 1024) * 4),
+            (cuteafd_core::KV_BMS_SEAL_LIST_OWNER, (16 + launch_rows / 64) * 16),
+            (cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, launch_rows * 512 * 2),
+            (cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER, (64 + launch_rows) * 4),
         ];
         for gpu in 0..gpus {
-            for (name, bytes) in expected(2 / gpus as u64) {
+            for (name, bytes) in expected(2 / gpus as u64, 2 * 1024) {
                 let id = format!("ling3.r{gpu}.bms.{name}");
                 assert_eq!(owner(&plan, &id), bytes, "{id}");
             }
         }
         assert_eq!(plan.facts.allocations.iter().filter(|a| a.id.contains(".bms.")).count(), (gpus + 1) * 4);
-        for (name, bytes) in expected(1) {
+        for (name, bytes) in expected(1, 64) {
             let id = format!("ling3.mtp.bms.{name}");
             let allocation = plan.facts.allocations.iter().find(|a| a.id == id)
                 .unwrap_or_else(|| panic!("{id} not charged"));

@@ -173,6 +173,10 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
     let head = head_rank(gpus);
     let page_rows = cache::PAGE_ROWS;
     let rows = s.prefill.rows;
+    // All wave slots can be open before the first unit commits. BMS launch
+    // rows and slot tables span the whole issue, as does the MTP hidden capture.
+    // Open pages remain per request and resident MLA layer.
+    let span = rows.checked_mul(s.prefill.waves).ok_or(Refusal::Overflow("Ling prefill span"))?;
     let mut components = Vec::new();
     let live = Lifetime::TARGET;
     for gpu in 0..gpus {
@@ -205,7 +209,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             owners.push((at(&format!("unit.{wave}")), step.unit_bytes(rows).map_err(refusal)?, Category::Workspace,
                 "prefill unit planes and program scratch"));
         }
-        for (name, bytes) in placement::bms::BmsCharges::owners_for(s.record, mla.layers, s.slots, s.decode_rows, rows)
+        for (name, bytes) in placement::bms::BmsCharges::owners_for(s.record, mla.layers, s.slots, s.decode_rows, span)
             .map_err(|error| invalid(format!("ling3 BMS owners: {error}")))? {
             owners.push((at(&format!("bms.{name}")), bytes, Category::Kv, "BMS staging and seal owners"));
         }
@@ -277,7 +281,7 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         components.push(Component::allocation(Allocation::buffer("ling3.mtp.pages", location, draft_page, draft,
             Category::Drafter, "MTP MLA records and pending-hidden sidecars"), mla_curve(draft_page, 1, maximum), false,
             maximum));
-        components.extend(fixed("ling3.mtp.scratch", location, workspace::mtp_bytes(cfg, s.decode_rows, rows * s.prefill.waves,
+        components.extend(fixed("ling3.mtp.scratch", location, workspace::mtp_bytes(cfg, s.decode_rows, span,
             s.context.maximum).map_err(refusal)?,
             draft, Category::Drafter, "MTP step workspace and prefill hidden capture", maximum));
         // Each destination plane has its own pinned buffer and driver mapping.
@@ -285,9 +289,9 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
             components.extend(fixed(format!("ling3.mtp.uploads.{plane}"), Location::PINNED, bytes, draft,
                 Category::Staging, "MTP ordered uploads", maximum));
         }
-        // BMS draft pages: the NextN layer stages and seals its own open pages, so it
-        // carries a private BMS owner set (one MLA layer) beside the target layers'.
-        for (name, bytes) in placement::bms::BmsCharges::owners_for(s.record, 1, s.slots, s.decode_rows, rows)
+        // NextN stages its own pages. Catch-up consumes the hidden capture in
+        // serial DECODE_ROWS steps, never as interleaved target waves.
+        for (name, bytes) in placement::bms::BmsCharges::owners_for(s.record, 1, s.slots, s.decode_rows, s.decode_rows)
             .map_err(|error| invalid(format!("ling3 MTP BMS owners: {error}")))? {
             components.extend(fixed(format!("ling3.mtp.bms.{name}"), location, bytes, draft, Category::Drafter,
                 "MTP BMS staging and seal owners", maximum));
