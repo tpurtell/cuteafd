@@ -574,7 +574,7 @@ IFS=';' read -ra wip_fp8_list <<<"$expert_families"
 fp8_revision="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["revision"])' "$source_dir/third_party/sparkinfer.lock.json")"
 for wip_family in "${wip_fp8_list[@]}"; do
   case "$wip_family" in
-    *:fp8|nemochonk_nano:mxfp4) wip_package="fp8-${wip_family%%:*}" ;;
+    *:fp8|nemochonk_nano:mxfp4|nemochonk_flash:mxfp4) wip_package="fp8-${wip_family%%:*}" ;;
     step5:bf16) wip_package="fp8-step5-bf16-weights" ;;
     step5:nvfp4) wip_package="fp8-step5-nvfp4a4" ;;
     # ModelOpt NVFP4 calibrated W4A4 share the fp8_moe programs.
