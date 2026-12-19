@@ -73,7 +73,7 @@ elif args[:2] == ["--json", "ls"]:
     path = Path(args[2])
     sealed = path.name != os.environ.get("FAKE_NEST_UNSEALED")
     print(json.dumps(dict(entries=[dict(kind="regular", name=path.name, sealed=sealed, hosts=["testhost"],
-                                        size=path.stat().st_size)])))
+                                        size=path.stat().st_size, writing_on=os.environ.get("FAKE_NEST_WRITING"))])))
 else:
     sys.exit("fake nest: unexpected " + " ".join(args))
 '''
@@ -146,8 +146,8 @@ def world(tmp_path, monkeypatch):
     packages = {name: dict(output=str(output / name), receipts=str(root / "packages" / name), repo="org/" + name,
                            status="complete") for name in (NAME, OTHER)}
     (root / "run.json").write_text(json.dumps(dict(status="complete", output=str(output), packages=packages)))
-    kit = tmp_path / "kit"
-    kit.mkdir()
+    kit = tmp_path / "Developer/cuteafd/peerswarm.state/work/data/kit"     # the container verify sees work/
+    kit.mkdir(parents=True)
     (kit / "README.md").write_text(CARD)
     (kit / "recipe.toml").write_text('output = "%s"\n[numerics]\nhost_class = "rtx"\n' % output)
     bin_dir, hub = tmp_path / "bin", tmp_path / "sparknest/hub"
@@ -332,12 +332,12 @@ def test_a_crash_while_removing_finishes_only_the_logged_path(world, monkeypatch
             state["armed"] = False
             raise Crash("killed after the rename")
 
-    def rmtree(path):
-        if state["armed"] and moment == "during-removal":
+    def rmtree(path, **options):
+        if state["armed"] and moment == "during-removal" and Path(path).name.endswith(".release-removing"):
             state["armed"] = False
             next(p for p in Path(path).rglob("*") if p.is_file()).unlink()
             raise Crash("killed while removing")
-        real_rmtree(path)
+        real_rmtree(path, **options)
 
     monkeypatch.setattr(release.os, "rename", rename)
     monkeypatch.setattr(release.shutil, "rmtree", rmtree)
@@ -364,7 +364,7 @@ def test_a_stage_outside_the_run_root_is_found_from_its_receipt(world):
     world.make().run()
     assert not (pub / "stage-K3.25").exists()
     assert sorted(p.name for p in pub.iterdir()) == [f"{NAME}.sha256"]      # not the run's: kept
-    assert (world.record / f"evidence/{NAME}.sha256").is_file()
+    assert (world.record / f"evidence/baseline/{NAME}.sha256").is_file()
 
 
 def test_the_run_root_stays_until_every_package_is_released_or_discarded(world):
@@ -391,33 +391,61 @@ def damage_hub_blob(world):
     target.write_bytes(b"\0" * target.stat().st_size)
 
 
-@pytest.mark.parametrize("failure", ["keep-ref", "unsealed", "hub-bytes", "package-file-added", "stage-foreign",
-                                     "active-job", "card-other", "card-front-matter"])
+@pytest.mark.parametrize("failure", ["keep-ref", "unsealed", "writing", "hub-bytes", "package-file-added",
+                                     "package-dir-added", "package-symlink", "stage-foreign", "active-job",
+                                     "card-other", "card-front-matter", "packet-repo", "mount-point", "trash-taken",
+                                     "outside-scratch"])
 def test_nothing_is_removed_when_any_check_fails(world, monkeypatch, failure):
     if failure == "keep-ref":
         monkeypatch.setenv("FAKE_NEST_DROP_KEEP", "1")
     elif failure == "unsealed":
         monkeypatch.setenv("FAKE_NEST_UNSEALED", hashlib.sha256((world.package / "experts-00001-of-00005.safetensors")
                                                                 .read_bytes()).hexdigest())
+    elif failure == "writing":
+        monkeypatch.setenv("FAKE_NEST_WRITING", "testhost")
+    elif failure == "mount-point":
+        monkeypatch.setattr(release, "mount_points", lambda: [Path("/"), world.root / "journal"])
+    elif failure == "trash-taken":
+        (world.output / f".{NAME}.release-removing").mkdir()
+    elif failure == "outside-scratch":
+        monkeypatch.setattr(release, "scratch_root", lambda: world.tmp / "elsewhere")
     elif failure == "card-other":
         (world.package / "README.md").write_text(CARD + "\nanother text\n")
     elif failure == "card-front-matter":
         world.card.write_text(CARD.replace("- mixture-of-experts\n", ""))
-    elif failure in ("hub-bytes", "package-file-added", "stage-foreign", "active-job"):
+    elif failure in ("hub-bytes", "package-file-added", "package-dir-added", "package-symlink", "stage-foreign",
+                     "active-job", "packet-repo"):
         with pytest.raises(Crash):
             crash_after(world, "hub")
         if failure == "hub-bytes":
             damage_hub_blob(world)
         elif failure == "package-file-added":
             (world.package / "notes.txt").write_text("written after the release was published")
+        elif failure == "package-dir-added":
+            (world.package / "empty").mkdir()
+        elif failure == "package-symlink":
+            weight = world.package / "experts-00001-of-00005.safetensors"
+            weight.unlink()
+            weight.symlink_to(world.other / "experts-00000-of-00001.safetensors")
+        elif failure == "packet-repo":
+            packet = world.root / f"packages/{NAME}/postpublish/packet.json"
+            packet.write_text(packet.read_text().replace(REPO, "org/another"))
         elif failure == "stage-foreign":
             (stage_dir(world) / "stray.bin").write_bytes(b"x")
         else:
             monkeypatch.setattr(post, "current_jobs", lambda: [dict(
                 id=7, status="running", unit_name="other.service", command=f"reader {world.scratch}/run")])
-    with pytest.raises(ValueError):
+    reasons = {"keep-ref": "keep", "unsealed": "not one sealed file", "writing": "not one sealed file",
+               "hub-bytes": "differs", "package-file-added": "other files than the (package|publication)",
+               "package-dir-added": "empty directory", "package-symlink": "regular files", "stage-foreign":
+               "did not create", "active-job": "active job", "card-other": "another README", "card-front-matter":
+               "front matter", "packet-repo": "packet|another publication", "mount-point": "mount point",
+               "trash-taken": "removal name is taken", "outside-scratch": "not a path this run owns"}
+    with pytest.raises(ValueError, match=reasons[failure]):
         world.make().run()
-    everything_kept(world)
+    assert world.package.is_dir() and world.root.is_dir() and world.other.is_dir()
+    record = world.record / "release.json"
+    assert not record.exists() or all(row["status"] == "planned" for row in json.loads(record.read_text())["removals"])
 
 
 def test_the_license_file_keeps_the_source_name(world):
@@ -427,12 +455,139 @@ def test_the_license_file_keeps_the_source_name(world):
     assert_released(world)
 
 
-def test_a_package_without_a_license_file_is_refused(world):
-    (world.package / "LICENSE").unlink()
-    with pytest.raises(release.Refused, match="no license file"):
+@pytest.mark.parametrize("license", ["absent", "empty", "symlink", "partial", "readme-symlink"])
+def test_a_package_without_a_published_license_file_is_refused(world, license):
+    path = world.package / "LICENSE"
+    if license == "absent":
+        path.unlink()
+    elif license == "empty":
+        path.write_bytes(b"")
+    elif license == "symlink":
+        path.unlink()
+        path.symlink_to(world.tmp / "kit-license")
+        (world.tmp / "kit-license").write_text("MIT\n")
+    elif license == "partial":
+        path.rename(world.package / "LICENSE.partial")                  # never uploaded
+    else:
+        (world.package / "README.md").symlink_to(world.card)
+    with pytest.raises(ValueError, match="license file|regular files|symlink"):
         world.make().run()
     everything_kept(world)
     assert not world.api.adds
+
+
+def test_a_job_holding_the_gpu_lock_stops_after_verify_and_one_without_it_does_the_rest(world, monkeypatch):
+    monkeypatch.setenv("PEERSWARM_REMOTE_HOST", "maxq")
+    monkeypatch.setenv("PEERSWARM_LOCKS_HELD", "maxq")
+    result = world.make().run()
+    assert result["status"] == "verified" and "without locks" in result["next"]
+    assert world.verifies == [NAME] and not world.api.adds and world.package.exists()
+    plan = world.make().dry_run()
+    assert plan["steps"]["verify"] == "done" and plan["verify_locks"] == dict(host="maxq", locks=["maxq"], held=["maxq"])
+    monkeypatch.delenv("PEERSWARM_LOCKS_HELD")
+    world.make().run()
+    assert_released(world)
+
+
+def test_a_cleanup_resumed_under_the_gpu_lock_stops(world, monkeypatch):
+    real_rename = os.rename
+
+    def rename(source, target):
+        if str(target).endswith(".release-removing"):
+            raise Crash("killed before the rename")
+        real_rename(source, target)
+
+    monkeypatch.setattr(release.os, "rename", rename)
+    with pytest.raises(Crash):
+        world.make().run()
+    monkeypatch.undo()
+    monkeypatch.setenv("PEERSWARM_REMOTE_HOST", "maxq")
+    monkeypatch.setenv("PEERSWARM_LOCKS_HELD", "maxq")
+    assert world.make().run()["status"] == "verified" and world.package.exists()
+
+
+@pytest.mark.parametrize("tamper", ["schema", "outside", "sibling", "trash-name", "empty-dir-renamed", "kind"])
+def test_a_tampered_record_is_refused_and_removes_nothing(world, tamper):
+    with pytest.raises(Crash):
+        crash_after(world, "hub")
+    path = world.record / "release.json"
+    record = json.loads(path.read_text())
+    victim = world.scratch / "keep-me"
+    victim.mkdir()
+    row = dict(kind="package", path=str(world.package), trash=str(world.output / f".{NAME}.release-removing"),
+               status="renamed", entries=0, bytes=0)
+    if tamper == "schema":
+        record["schema"] = "another"
+    elif tamper == "outside":
+        row.update(path=str(world.tmp / "elsewhere"), trash=str(world.tmp / ".elsewhere.release-removing"))
+    elif tamper == "sibling":
+        row.update(kind="discarded", path=str(victim), trash=str(world.scratch / ".keep-me.release-removing"))
+    elif tamper == "trash-name":
+        row.update(trash=str(victim))
+    elif tamper == "empty-dir-renamed":
+        row.update(kind="empty-dir", path=str(world.output), trash=str(victim))
+    else:
+        row.update(kind="anything")
+    record["removals"] = [] if tamper == "schema" else [row]
+    path.write_text(json.dumps(record))
+    with pytest.raises(release.Refused, match="another release" if tamper == "schema" else "does not plan"):
+        world.make().run()
+    assert victim.is_dir() and world.package.is_dir() and world.root.is_dir() and world.other.is_dir()
+
+
+def test_a_resume_with_another_baseline_or_one_inside_the_package_is_refused(world):
+    with pytest.raises(Crash):
+        crash_after(world, "baseline")
+    with pytest.raises(release.Refused, match="not the baseline of this release"):
+        world.make(baseline=world.scratch / "other.sha256")
+    world.record.joinpath("release.json").unlink()
+    with pytest.raises(release.Refused, match="inside the package"):
+        world.make(baseline=world.package / "inside.sha256")
+
+
+@pytest.mark.parametrize("other", ["another-root", "output-still-there"])
+def test_another_release_of_the_sibling_counts_only_from_this_run_root_with_its_output_gone(world, other):
+    record = dict(schema=release.SCHEMA, status="released", package=OTHER, root=str(world.root), output=str(world.other))
+    if other == "another-root":
+        record["root"] = str(world.tmp / "an-earlier-run")
+        shutil.rmtree(world.other)
+    path = release.records_root() / OTHER / "release.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(record))
+    result = world.make(discard=[]).run()
+    assert result["status"] == "released" and world.root.exists() and result["kept"][0]["path"] == str(world.root)
+
+
+def test_discarding_later_proves_the_publication_again(world):
+    world.make(discard=[]).run()
+    assert world.root.exists() and world.other.exists()
+    damage_hub_blob(world)
+    with pytest.raises(ValueError, match="differs"):
+        world.make().run()
+    assert world.root.exists() and world.other.exists()
+
+
+def test_the_output_directory_and_what_else_it_holds_stay(world):
+    keep = world.output / "notes"
+    keep.mkdir()
+    (keep / "readme.txt").write_text("not the run's")
+    assert world.make().run()["status"] == "released"
+    assert (keep / "readme.txt").read_text() == "not the run's" and not world.package.exists()
+
+
+def test_the_record_keeps_no_stage_of_any_package(world):
+    sibling_stage = world.root / f"packages/{OTHER}/stage/blobs"
+    sibling_stage.mkdir(parents=True)
+    (sibling_stage / ("b" * 64)).write_bytes(b"a large blob")
+    world.make().run()
+    evidence = world.record / "evidence/run/packages"
+    assert (evidence / OTHER / "verification.json").is_file() and not (evidence / OTHER / "stage").exists()
+    assert not (evidence / NAME / "stage").exists()
+
+
+def test_the_card_tags_may_be_indented():
+    keys = release.front_matter("---\nlibrary_name: cuteafd\ntags:\n  - exl3\n  - mixture-of-experts\n---\n")
+    assert keys["tags"] == ["exl3", "mixture-of-experts"]
 
 
 def test_discard_must_name_another_package_of_the_run(world):
@@ -472,26 +627,50 @@ def test_cli_release_reads_its_arguments_and_refuses_small_batches(world, monkey
         cli.main(["release", "--recipe", str(world.recipe), "--root", str(world.root), "--repo", REPO])
 
 
-def test_the_container_verify_runs_under_the_host_lock_and_stops_its_container(world, monkeypatch):
+def test_the_container_verify_needs_the_job_to_hold_the_host_gpu_lock(world, monkeypatch):
+    monkeypatch.setattr(release.subprocess, "run", lambda *a, **k: pytest.fail("ran without the lock"))
+    monkeypatch.delenv("PEERSWARM_REMOTE_HOST", raising=False)
+    monkeypatch.setattr(release.socket, "gethostname", lambda: "oliver")          # maxq's WSL name
+    with pytest.raises(release.Refused, match="--locks maxq "):
+        release.container_verify(world.make())
+    monkeypatch.setenv("PEERSWARM_REMOTE_HOST", "kakapo")
+    monkeypatch.setenv("PEERSWARM_LOCKS_HELD", "kakapo")
+    with pytest.raises(release.Refused, match="kakapo,kakapo-gpu --exclusive"):
+        release.container_verify(world.make())
+    monkeypatch.setenv("PEERSWARM_REMOTE_HOST", "raptor")
+    with pytest.raises(release.Refused, match="not on raptor"):
+        release.container_verify(world.make())
+
+
+def test_the_container_verify_runs_under_the_held_lock_and_stops_its_container(world, monkeypatch):
     calls = []
-    monkeypatch.setattr(release, "peerswarm_binary", lambda: "/bin/peerswarm")
-    monkeypatch.setattr(release.socket, "gethostname", lambda: "maxq")
+    monkeypatch.setenv("PEERSWARM_REMOTE_HOST", "maxq")
+    monkeypatch.setenv("PEERSWARM_LOCKS_HELD", "maxq")
     monkeypatch.setenv("PEERSWARM_JOB_ID", "42")
 
     def run(command, **kwargs):
-        calls.append((command, kwargs.get("env", {})))
+        calls.append((command, kwargs.get("env", {}), kwargs.get("timeout")))
         return SimpleNamespace(stdout="f" * 40 + "\n", returncode=0)
 
     monkeypatch.setattr(release.subprocess, "run", run)
     subject = world.make()
     release.container_verify(subject)
-    command, env = calls[1]
-    assert command[:6] == ["/bin/peerswarm", "resource", "exec", "--locks", "maxq", "--max-run"]
-    assert command[command.index("--") + 1].endswith("scripts/build/cuteafd-dev.sh") and "dev" in command
+    command, env, timeout = calls[1]
+    assert command[0].endswith("scripts/build/cuteafd-dev.sh") and command[1:4] == ["dev", "--", "bash"]
+    assert timeout == release.VERIFY_MAX_RUN
     script = command[-1]
     for needle in ("NVIDIA_TF32_OVERRIDE=0", "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0", "TORCH_CUDA_ARCH_LIST=12.0",
                    f"--codebook {NAME}", f"--baseline {subject.baseline}", "pypcre==0.6.6 logbar==0.4.16",
+                   "pypcre-0.6.6.dist-info", "logbar-0.4.16.dist-info",
                    "third_party/transformers/src", "MCQ_TOOL_COMMIT=" + "f" * 40):
         assert needle in script, needle
     assert env["CUTEAFD_DEV_CONTAINER_NAME"] == "mcq-release-42-verify" and env["CUTEAFD_DEV_MEMORY"] == "60g"
+    assert env["PEERSWARM_ROOT"] == str(world.tmp / "Developer/cuteafd")
     assert calls[-1][0] == ["docker", "stop", "-t", "30", "mcq-release-42-verify"]
+    # Every path the container reads is under peerswarm.state/work, which it mounts at its own path.
+    calls.clear()
+    outside = world.tmp / "recipe.toml"
+    outside.write_text(world.recipe.read_text())
+    with pytest.raises(release.Refused, match="outside it"):
+        release.container_verify(release.Release(outside, world.root, NAME, REPO, world.card, discard=[OTHER]))
+    assert calls == []

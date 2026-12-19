@@ -182,7 +182,7 @@ At the probe's 8,192 tokens all heads still fit one call, so its last row covers
 
 **Resume.** Repeat the same `run` command. A crash loses at most the open layer: every output file is truncated to its committed length, the last sealed segment is checked with XXH3, and the open layer is recomputed from the edge. A run root whose identity (source, corpus, recipe, contract, fork pin, numeric files) no longer matches refuses to resume; that needs a new run root, not an override.
 
-**Stalls.** The watchdog looks every 10 s. In the expert phases (`predict`, `experts`) it ends the attempt after four times the run's longest group of that phase without progress, at least 5 and at most 15 minutes, and writes a `stall` event at half of that; the first group of a phase, core encodes, replay and seal are held to 15 minutes (a `stall` event after 10 in a core phase). A batched encode that takes four times its width's usual time per matrix (the median of the process's last 64 batches, at least 60 s) ends the process at once with status 76: a hung kernel cannot be stopped from within. The first batch of a width has no usual time yet; a hang there waits for the stall stop. The run then goes on as after a crash. Diagnose from `events.jsonl`.
+**Stalls.** The watchdog looks every 10 s. In the expert phases (`predict`, `experts`) it ends the attempt after four times the run's longest group of that phase without progress, at least 5 and at most 15 minutes, and writes a `stall` event at half of that; the first group of a phase, core encodes, replay and seal are held to 15 minutes (a `stall` event after 10 in a core phase). A batched encode that takes four times the usual time per matrix of its kind (codebook, refit rounds, width and matrix shapes: the median of the process's last 64 such batches, at least 60 s) ends the process at once with status 76: a hung kernel cannot be stopped from within. The first batch of a kind has no usual time yet; a hang there waits for the stall stop. The run then goes on as after a crash. Diagnose from `events.jsonl`.
 
 ## Source lock check
 
@@ -236,42 +236,50 @@ It needs the approved model card (brief template §4) and the coordinator's auth
 removal; nothing else is done by hand.
 
 ```bash
-peerswarm job run --name <slug>-release --peer <peer> --host maxq --sync -- \
+peerswarm job run --name <slug>-release --peer <peer> --host maxq --sync [--locks maxq] -- \
     peerswarm.state/caches/gate-venv/bin/python -m quantization.mcq release --recipe $S/full/recipe.toml \
     --root $S/full --package NAME --repo wrldsuksgo2mars/REPO --card CARD.md [--discard OTHER ...] [--dry-run]
 ```
 
-Run `--dry-run` first: it prints each step's state, the upload plan and every path it would remove with its entries
-and bytes, and changes nothing. The job takes no lock: the verify step takes the host's GPU lock for itself alone.
-Run it on the host that holds the package and is a SparkNest node, with the gate venv (`huggingface-hub==1.33.0`),
-`HF_HUB_OFFLINE` unset and the token at `~/.cache/huggingface/token`. Each step checks its receipt and runs only
-when that fails, so the same command resumes after a crash at any point (`mcq/release.py`):
+Run `--dry-run` first: it prints each step's state, the GPU lock the verify step needs, the upload plan and every
+path it would remove with its entries and bytes, and changes nothing. The verify step needs the job to hold the
+host's GPU lock (`--locks maxq`; `--locks kakapo,kakapo-gpu --exclusive` on a GB10 build host), and a job that holds
+it stops once verify is done (status `verified`): run the same command again as a job without locks for the rest, so
+the GPU is not held through the upload. An encode job, which holds the lock already, can run `release` right after
+`run`. Run it on the host that holds the package and is a SparkNest node, with the gate venv
+(`huggingface-hub==1.33.0`), `HF_HUB_OFFLINE` unset and the token at `~/.cache/huggingface/token`. The recipe, the
+run root, the package and the baseline must be under `peerswarm.state/work`, which the verify container mounts. Each
+step checks its receipt and runs only when that fails, so the same command resumes after a crash at any point
+(`mcq/release.py`):
 
 | Step | What it does | Done when |
 |---|---|---|
 | `card` | Writes the card as the package's `README.md`; checks its front matter and the source license file (`LICENSE` or `LICENSE.<ext>`) | `README.md` is the card; another one is refused |
 | `baseline` | `sha256sum` of every package file, niced, one at a time, into `packages/NAME/NAME.sha256` (`--baseline` names another file). These are the LFS ids; nothing rereads the weights for hashing afterwards | The baseline names exactly the package's files |
-| `verify` | `verify --baseline` in the dev container under the host's GPU lock | A verification of exactly this package with every package check passed |
+| `verify` | `verify --baseline` in the dev container, under the host's GPU lock the job holds | A verification of exactly this package with every package check passed |
 | `publish` | Public HTTP LFS, Xet off, 16 workers, 48 files per verified commit; resumes without resending a committed file. A private repository is refused | A passed public receipt for this repository and baseline |
-| `inputs` | `postpublish-inputs`: the token-free Hub audit, packet and attributes | The packet names this receipt |
+| `inputs` | `postpublish-inputs`: the token-free Hub audit, packet and attributes | The packet names this receipt and repository, without copies |
 | `stage` | Hard links into an HF cache under `packages/NAME/stage`, with `refs/main` and `refs/keep/cuteafd-<sha8>`; an interrupted stage is completed | A stage receipt for this packet and package |
 | `import` | `nest hf import --offline --no-copy`; a rerun waits on the job it started | An import receipt with no copied bytes |
-| `hub` | Every snapshot file's size and sha256 through the mount, every blob sealed on a host, the keep ref on the published commit | The SparkNest verification of this import |
+| `hub` | Every snapshot file's size and sha256 through the mount, every blob in the hub, sealed on a host and written by none, the keep ref on the published commit | The SparkNest verification of this import |
 | cleanup | The removals below | The record says `released` |
 
 The loader check is not a step: publishing does not wait for it (TJ ask #204). `verify --planner` is still required
 before the package is served; a `passed` verification of the same inventory also satisfies the `verify` step.
 
-**Removal.** Only after every step's check holds and the SparkNest snapshot is hashed again in the same run, and only
-exact paths the run owns inside `peerswarm.state/work/scratch`: the package, the stage, the outputs of packages named
-with `--discard`, the run root once every package of the run is released or discarded, then the output directory
-if it is empty. Every path's checks pass before the first one goes (its inventory, no active job and no visible
-process referencing it), and again right before its own removal. Each is logged in the record, renamed to
-`.<name>.release-removing` beside itself and removed, so a crash finishes only that path. The package's
-`per-module-errors.csv` and `README.md`, the baseline, the card, and the run's receipts and logs (`run.json`,
-`probe.json`, `attempts.jsonl`, the journal's identity, frontier, progress and events, everything under `packages/`)
-are copied first into the record, `peerswarm.state/work/data/mcq-releases/NAME/`, which also holds `release.json`.
-A run whose other packages are neither released nor discarded keeps its run root, and the record says why.
+**Removal.** Only after every step's check holds and the SparkNest snapshot is hashed again in the same run (on a
+resume too), and only exact paths the run owns inside `peerswarm.state/work/scratch`: the package, the stage, the
+outputs of packages named with `--discard`, the run root once every other package of the run is discarded or
+released from this same run root with its output gone, then the output directory if it is empty (`rmdir`). Every
+path's checks pass before the first one goes (its inventory, one device and no mount point, no unexpected symlink or
+empty directory, no active job and no visible process referencing it), and again right before its own removal,
+under the package directory's fence for a package. Each is logged in the record, renamed to
+`.<name>.release-removing` beside itself and removed, so a crash finishes only that path; a record whose removals
+are not the ones this release plans is refused. The package's `per-module-errors.csv` and `README.md`, the
+baseline, the card, and the run's receipts and logs (`run.json`, `probe.json`, `attempts.jsonl`, the journal's
+identity, frontier, progress and events, everything under `packages/` but the stages) are copied first, once each,
+into the record, `peerswarm.state/work/data/mcq-releases/NAME/`, which also holds `release.json`. A run whose other
+packages are neither released nor discarded keeps its run root, and the record says why.
 
 The release holds the exclusive advisory lock on the package's parent directory while it renames a package; MCQ run,
 verify, publish and stage share this lock and refuse to start meanwhile. Stop older tools and external writers that

@@ -60,22 +60,42 @@ def sha256_file(path):
 
 def atomic_json(path, value):
     """Durably replace ``path`` with compact, key-sorted JSON and a trailing newline."""
+    atomic_bytes(path, (json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode())
+
+
+def fsync_directory(path):
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def partial_name(path):
+    """The fixed temporary name of ``path`` for ``atomic_bytes(..., fixed=True)``."""
+    return Path(path).with_name('.' + Path(path).name + '.partial')
+
+
+def atomic_bytes(path, data, *, fixed=False):
+    """Durably replace ``path`` with ``data``: written and synced beside it, renamed over it, the directory synced. The
+    temporary file is removed on any error; with ``fixed`` it has the one name ``partial_name(path)``, which a stage that is
+    completed after a crash can recognise."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=".json-", dir=path.parent)
+    if fixed:
+        temporary = partial_name(path)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    else:
+        descriptor, temporary = tempfile.mkstemp(prefix=".json-", dir=path.parent)
     try:
-        with os.fdopen(descriptor, "w") as file:
-            file.write(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(data)
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        fsync_directory(path.parent)
     finally:
-        if os.path.exists(temporary):
+        if os.path.lexists(temporary):
             os.unlink(temporary)
 
 
@@ -206,7 +226,7 @@ def _stage(package, destination, packet_path, audit_path, attributes, receipt_pa
         elif kind == 'link':
             path.symlink_to(value)
         else:
-            path.write_text(value)
+            atomic_bytes(path, value.encode(), fixed=True)
     for name, row in rows.items():
         if row.get('inherited'):
             continue
@@ -230,6 +250,8 @@ def _staged_entries(destination, repo, expected):
     if destination.is_symlink() or not destination.is_dir():
         raise ValueError('stage destination is not a directory: ' + str(destination))
     directories = {repo, *(parent for relative_path in expected for parent in (repo / relative_path).parents)}
+    # A ref's own temporary file, left by a crash while it was written; the write starts it again.
+    partials = {partial_name(repo / relative_path) for relative_path, (kind, _) in expected.items() if kind == 'ref'}
     present = set()
     for base, names, leaves in os.walk(destination, followlinks=False):
         for name in names:
@@ -241,6 +263,8 @@ def _staged_entries(destination, repo, expected):
         names[:] = [name for name in names if not (Path(base) / name).is_symlink()]
         for name in leaves:
             path = Path(base) / name
+            if path in partials and stat.S_ISREG(path.lstat().st_mode):
+                continue
             relative_path = path.relative_to(repo) if contained(path, repo) else None
             kind, value = expected.get(relative_path, (None, None))
             md = path.lstat()

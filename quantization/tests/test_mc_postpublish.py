@@ -408,10 +408,14 @@ def test_an_interrupted_stage_is_completed_without_removing_anything(staged_inpu
         post.stage(**staged_inputs)
     assert not staged_inputs['receipt_path'].exists()
     monkeypatch.setattr(Path, 'symlink_to', real)
+    # A ref's temporary file, as a kill while it was written leaves it, is written over.
+    partial = next(staged_inputs['destination'].iterdir()) / 'refs/.main.partial'
+    partial.parent.mkdir(parents=True)
+    partial.write_text('a' * 7)
     repo = Path(post.stage(**staged_inputs)['repo'])
     path = repo / 'snapshots' / ('a' * 40) / 'weight.safetensors'
     assert path.stat().st_ino == (staged_inputs['package'] / path.name).stat().st_ino
-    assert (repo / 'refs/main').read_text() == 'a' * 40
+    assert (repo / 'refs/main').read_text() == 'a' * 40 and not partial.exists()
     post.stage(**staged_inputs)                                      # a finished stage is accepted as it is
 
 
