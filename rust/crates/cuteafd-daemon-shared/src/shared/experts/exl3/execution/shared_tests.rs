@@ -366,3 +366,193 @@ fn fitq_tier_globals_bind_row_scales_and_mcg_mul1_bind_unit_scales() {
         }
     }
 }
+
+/// #993 Phase 3: real exported ungated `clamped_relu2` FITQ 2.0 Format 3 manifests
+/// (`fitq_srow_bytes=4`, `bits=[10325, 10235]`, `swiglu_limit=16.0`, `rotation_gate` direct owner,
+/// `fc1` single-width, zero `gate_suh`, SM120 A16/WS-A8 + SM121 A16) validate cleanly through
+/// `check_aot_manifest`, `Exl3Execution::validate_artifact`, `validate_planned_residency`,
+/// `Exl3Workspace::plan`, and `Exl3ReductionPlan`, while refusing `shared_fc1_rotation` on ungated.
+#[test]
+fn nemochonk_ungated_clamped_relu2_fitq2_format3_manifest_and_residency_contract() -> Result<()> {
+    use cuteafd_core::ExpertGeometry;
+    use cuteafd_loader_io::formats::exl3_storage::{
+        fitq_fixed_factor, Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q_SROW_HEADER_BYTES,
+    };
+    use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
+
+    let geom = ExpertGeometry::NEMOCHONK_FLASH;
+    let hidden = geom.hidden as usize;
+    let width = 3584usize;
+    let experts = geom.experts as usize;
+    let topk = geom.topk as usize;
+    let tiers = vec![FITQ_Q3K2P5, FITQ_Q2K3P5];
+    let stride_experts = experts * tiers.len();
+    let header_words = |bits: usize| vec![0i32, 0, 0, fitq_fixed_factor(bits).unwrap() as i32];
+    let mut descriptor = vec![-1i32; 3 * stride_experts];
+    let (mut t0_up, mut t1_up, mut t0_fc2, mut t1_fc2) = (0usize, 0usize, 0usize, 0usize);
+    for e in 0..experts {
+        let tier = usize::from(e % 4 == 0);
+        let up_local = if tier == 0 { let l = t0_up; t0_up += 1; l } else { let l = t1_up; t1_up += 1; l };
+        let fc2_local = if tier == 0 { let l = t0_fc2; t0_fc2 += 1; l } else { let l = t1_fc2; t1_fc2 += 1; l };
+        descriptor[stride_experts + e] = ((tier << 9) | up_local) as i32;
+        descriptor[2 * stride_experts + e] = ((tier << 9) | fc2_local) as i32;
+    }
+    let buf = |name: &str, bytes: usize, initial_words: Vec<i32>| V41Exl3ResidentBuffer {
+        name: name.into(),
+        bytes,
+        initial_words,
+    };
+    let residency = V41Exl3Residency {
+        layer: V41Exl3Layer::Backbone(5),
+        world: 2,
+        rank: 0,
+        codebook: Exl3Codebook::FitqF32,
+        ergo_unit_major: false,
+        ling_slice: None,
+        ergo_spark_grouped: false,
+        intermediate_start: 0,
+        experts,
+        intermediate: width,
+        input_rotation: 512,
+        tiers: tiers.clone(),
+        projection_counts: vec![[0, t0_up, t0_fc2], [0, t1_up, t1_fc2]],
+        unit_map: None,
+        buffers: vec![
+            buf("tier0_w13", 16, vec![]),
+            buf("tier0_w2", 16, vec![]),
+            buf("tier1_w13", 16, vec![]),
+            buf("tier1_w2", 16, vec![]),
+            buf("up_suh", stride_experts * hidden * 2, vec![]),
+            buf("input_mix_suh", hidden * 2, vec![]),
+            buf("down_svh", stride_experts * hidden * 2, vec![]),
+            buf("intermediate_rotations", stride_experts * width * 2 * 2, vec![]),
+            buf("descriptor_map", descriptor.len() * 4, descriptor),
+            buf("global_to_combined", experts * 4, (0..experts as i32).collect()),
+            buf("dummy_scales", 4, vec![0]),
+            buf("unit_scales", experts * 4, vec![0x3f800000; experts]),
+            buf("tier0_w13_srow", FITQ_Q_SROW_HEADER_BYTES + t0_up * width * 4, header_words(FITQ_Q3K2P5)),
+            buf("tier0_w2_srow", FITQ_Q_SROW_HEADER_BYTES + t0_fc2 * hidden * 4, header_words(FITQ_Q3K2P5)),
+            buf("tier1_w13_srow", FITQ_Q_SROW_HEADER_BYTES + t1_up * width * 4, header_words(FITQ_Q2K3P5)),
+            buf("tier1_w2_srow", FITQ_Q_SROW_HEADER_BYTES + t1_fc2 * hidden * 4, header_words(FITQ_Q2K3P5)),
+        ],
+        loads: vec![],
+    };
+
+    let write_manifest = |dir: &Path, compute: [u32; 2], cap: usize, output_dtype: &str, a8: Option<(bool, bool)>| -> Result<serde_json::Value> {
+        std::fs::create_dir_all(dir)?;
+        let routed = cap * topk;
+        let ws_words = if a8.is_some() { 4_195_712usize } else { 194usize };
+        let mut doc = serde_json::json!({
+            "schema": "cuteafd.v41-exl3-aot.v1",
+            "sparkinfer_revision": "2787cc171ee3c157a6b25b2cfc3faadab8cb0eb4",
+            "compute": compute,
+            "sms": if compute == [12, 1] { 48 } else { 188 },
+            "physical_sms": if compute == [12, 1] { 48 } else { 188 },
+            "capacity": cap,
+            "decode_capacity": cap <= 128,
+            "hidden": hidden,
+            "intermediate": width,
+            "experts": experts,
+            "top_k": topk,
+            "output_dtype": output_dtype,
+            "activation": "clamped_relu2",
+            "codebook": "fitq",
+            "fitq_srow_bytes": 4,
+            "bits": tiers,
+            "swiglu_limit": 16.0,
+            "direct": false,
+            "route_block": if a8.is_some() { 64 } else { 8 },
+            "warp_specialized": a8.is_some(),
+            "tile": [64, 256, 64, 256],
+            "blocks_per_sm": 1,
+            "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096, "sha256": "00" },
+            "objects": [
+                {
+                    "label": "v41_exl3_core",
+                    "pointer_slots": if a8.is_some() {
+                        vec!["up_suh_ptr", "down_svh_ptr", "output_ptr"]
+                    } else {
+                        vec!["up_suh_ptr"]
+                    },
+                    "scalar_slots": if a8.is_some() { vec!["active_m", "accum_shift"] } else { vec!["active_m"] }
+                },
+                {
+                    "label": "v41_exl3_sum",
+                    "pointer_slots": ["fc2_ptr", "output_ptr"],
+                    "scalar_slots": ["active_m"]
+                }
+            ],
+            "buffers": {
+                "rotation_gate": { "shape": [routed, hidden], "dtype": "torch.float16", "bytes": routed * hidden * 2, "allocation": "rotation_gate", "zero_on_create": false },
+                "rotation_up": { "shape": [routed, hidden], "dtype": "torch.float16", "bytes": routed * hidden * 2, "allocation": "rotation_gate", "zero_on_create": false },
+                "fc1": { "shape": [routed, width], "dtype": "torch.float16", "bytes": routed * width * 2, "allocation": "fc1", "zero_on_create": false },
+                "activated": { "shape": [routed, width], "dtype": "torch.float16", "bytes": routed * width * 2, "allocation": "activated", "zero_on_create": false },
+                "fc2": { "shape": [routed, hidden], "dtype": "torch.float16", "bytes": routed * hidden * 2, "allocation": "rotation_gate", "zero_on_create": false },
+                "output": { "shape": [cap, hidden], "dtype": if output_dtype == "fp32" { "torch.float32" } else { "torch.bfloat16" }, "bytes": cap * hidden * if output_dtype == "fp32" { 4 } else { 2 }, "allocation": "output", "zero_on_create": false },
+                "workspace": { "shape": [ws_words], "dtype": "torch.int32", "bytes": ws_words * 4, "allocation": "workspace", "zero_on_create": true }
+            }
+        });
+        if let Some((broadcast_suh, shared_fc1)) = a8 {
+            let act_stride = (width + width / 16 + 15) & !15;
+            doc["activations"] = serde_json::json!("a8");
+            doc["fitq_ws_a8"] = serde_json::json!({
+                "abi_version": super::super::fitq_ws_a8::ABI_VERSION,
+                "schedule": "fused",
+                "accum_bits": 32,
+                "workspace_words": ws_words,
+                "tok_exp_off": 16_778_752,
+                "in_kernel_finalize": false,
+                "activated_stride_bytes": act_stride,
+                "sum_input": { "buffer": "workspace", "offset_bytes": super::super::fitq_ws_a8::SUM_INPUT_OFFSET },
+                "zero_initialized": true,
+                "exclusive_owner": true,
+                "prefill_only": true,
+                "prerotate": true,
+                "broadcast_suh": broadcast_suh,
+                "shared_fc1_rotation": shared_fc1
+            });
+        }
+        std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
+        Ok(doc)
+    };
+
+    let tmp = tempfile::tempdir()?;
+    // 1. SM120 coordinator A16 decode capacities (m1, m16, m80, m128) + SM121 Spark A16 (m1, m256).
+    let mut rtx_dirs = Vec::new();
+    for cap in [1usize, 16, 80, 128] {
+        let dir = tmp.path().join(format!("rtx/m{cap}"));
+        let doc = write_manifest(&dir, [12, 0], cap, "fp32", None)?;
+        Exl3Codebook::FitqF32.check_aot_manifest(&doc)?;
+        assert!(Exl3Codebook::Fitq.check_aot_manifest(&doc).is_err());
+        Exl3Execution::validate_artifact(&dir)?;
+        Exl3Execution::validate_planned_residency(&dir, &residency, geom)?;
+        rtx_dirs.push(dir);
+    }
+    Exl3ReductionPlan::new(&rtx_dirs)?;
+    assert!(Exl3Workspace::plan(&rtx_dirs, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)? > 0);
+
+    let spark_m256 = tmp.path().join("spark/m256");
+    write_manifest(&spark_m256, [12, 1], 256, "bf16", None)?;
+    Exl3Execution::validate_artifact(&spark_m256)?;
+    Exl3Execution::validate_planned_residency(&spark_m256, &residency, geom)?;
+
+    // 2. SM120 coordinator FITQ Q WS A8 with broadcast_suh=true is accepted; shared_fc1_rotation=true is refused!
+    let a8_ok = tmp.path().join("rtx/m256-a8");
+    write_manifest(&a8_ok, [12, 0], 256, "fp32", Some((true, false)))?;
+    Exl3Execution::validate_artifact(&a8_ok)?;
+    Exl3Execution::validate_planned_residency(&a8_ok, &residency, geom)?;
+
+    let a8_shared = tmp.path().join("spark/m256-a8-bad");
+    write_manifest(&a8_shared, [12, 1], 256, "bf16", Some((false, true)))?;
+    let err = Exl3Execution::validate_artifact(&a8_shared).unwrap_err().to_string();
+    assert!(err.contains("ungated FITQ WS A8 does not support shared_fc1_rotation"), "{err}");
+
+    // 3. Wrong swiglu_limit (null instead of 16.0) fails planned residency check cleanly.
+    let bad_limit = tmp.path().join("rtx/m1-bad-limit");
+    let mut bad = write_manifest(&bad_limit, [12, 0], 1, "fp32", None)?;
+    bad["swiglu_limit"] = serde_json::Value::Null;
+    std::fs::write(bad_limit.join("v41_exl3.json"), serde_json::to_vec_pretty(&bad)?)?;
+    assert!(Exl3Execution::validate_planned_residency(&bad_limit, &residency, geom).is_err());
+
+    Ok(())
+}

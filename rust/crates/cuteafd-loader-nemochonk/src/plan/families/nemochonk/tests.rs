@@ -2885,6 +2885,18 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package(
     sparks: usize,
     compact: bool,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
+    write_synthetic_nemochonk_sm121_exl3_package_with_srow(kit_root, cfg, tiers, sparks, compact, 2)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn write_synthetic_nemochonk_sm121_exl3_package_with_srow(
+    kit_root: &Path,
+    cfg: &NemoChonkConfig,
+    tiers: &[usize],
+    sparks: usize,
+    compact: bool,
+    fitq_srow_bytes: u64,
+) -> (std::path::PathBuf, std::path::PathBuf) {
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let family = geometry.family().expect("NemoChonk geometry family");
     let tag = cuteafd_loader_io::formats::exl3_storage::tier_tag(tiers);
@@ -2942,9 +2954,9 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package(
                 "input_format": "bf16",
                 "activation": "clamped_relu2",
                 "codebook": "fitq",
-                "fitq_srow_bytes": 2,
+                "fitq_srow_bytes": fitq_srow_bytes,
                 "bits": tiers,
-                "swiglu_limit": null,
+                "swiglu_limit": 16.0,
                 "sparkinfer_revision": "test",
                 "direct": false,
                 "descriptor_rows": if compact { 7 } else { 3 },
@@ -2953,11 +2965,18 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package(
                 "blocks_per_sm": 1,
                 "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096 },
                 "buffers": {
+                    "rotation_gate": {
+                        "shape": [routed, hidden],
+                        "dtype": "torch.float16",
+                        "bytes": routed * hidden * 2,
+                        "allocation": "rotation_gate",
+                        "zero_on_create": false
+                    },
                     "rotation_up": {
                         "shape": [routed, hidden],
                         "dtype": "torch.float16",
                         "bytes": routed * hidden * 2,
-                        "allocation": "rotation_up",
+                        "allocation": "rotation_gate",
                         "zero_on_create": false
                     },
                     "fc1": {
@@ -2967,11 +2986,18 @@ pub fn write_synthetic_nemochonk_sm121_exl3_package(
                         "allocation": "fc1",
                         "zero_on_create": false
                     },
+                    "activated": {
+                        "shape": [routed, width],
+                        "dtype": "torch.float16",
+                        "bytes": routed * width * 2,
+                        "allocation": "activated",
+                        "zero_on_create": false
+                    },
                     "fc2": {
                         "shape": [routed, hidden],
                         "dtype": "torch.float16",
                         "bytes": routed * hidden * 2,
-                        "allocation": "rotation_up",
+                        "allocation": "rotation_gate",
                         "zero_on_create": false
                     },
                     "output": {

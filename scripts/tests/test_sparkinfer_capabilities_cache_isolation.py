@@ -589,3 +589,69 @@ def test_moved_capability_probes_parity_and_missing_tree_refusal(tmp_path: Path)
     assert set(out["req_errors"]) == expected_reqs
     for name, msg in out["req_errors"].items():
         assert "fixture-rev" in msg, (name, msg)
+
+
+def test_routed_ungated_clamped_relu2_fitq_capability_probe_distinguishes_pins(tmp_path: Path) -> None:
+    """#993 Phase 3: supports/require_routed_ungated_clamped_relu2_fitq returns False on
+    pinned 246f3646234f (and incomplete trees), and True only when all ungated clamped_relu2
+    FITQ 2.0 markers plus 2787cc171ee3 physical fc2_counts validation are present."""
+    source, _, _, _ = _make_verified_repo(tmp_path)
+    env = minimal_env()
+    env["PYTHONPATH"] = os.fspath(source / "python/tools/lib")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    # Synthetic upgraded tree matching 2787cc171ee3 markers.
+    upgraded = tmp_path / "upgraded_sparkinfer"
+    shutil.copytree(source / "third_party/sparkinfer", upgraded)
+    w4a16 = upgraded / "b12x/moe/_shared/kernels/w4a16"
+    (w4a16 / "mixed_trellis.py").write_text(
+        (w4a16 / "mixed_trellis.py").read_text(encoding="utf-8")
+        + 'CLAMPED_RELU2 = "clamped_relu2"\n'
+        + 'ALLOWED = ("relu2", CLAMPED_RELU2)\n'
+        + "tier0_fc1_e = 0\n"
+        + "fc2_counts_list = []\n",
+        encoding="utf-8",
+    )
+    (w4a16 / "kernel.py").write_text(
+        'CLAMPED_RELU2 = "clamped_relu2"\nactivation_is_clamped_relu2 = True\n',
+        encoding="utf-8",
+    )
+    (w4a16 / "fitq_ws_a8.py").write_text(
+        (w4a16 / "fitq_ws_a8.py").read_text(encoding="utf-8")
+        + 'CLAMPED_RELU2 = "clamped_relu2"\ndef is_gated_moe_activation(x): return False\n',
+        encoding="utf-8",
+    )
+
+    pinned_real = ROOT / "third_party/sparkinfer"
+    script = (
+        "import json, pathlib, _sparkinfer_capabilities as caps\n"
+        f"old_tree = pathlib.Path({str(source / 'third_party/sparkinfer')!r})\n"
+        f"new_tree = pathlib.Path({str(upgraded)!r})\n"
+        f"real_pin = pathlib.Path({str(pinned_real)!r})\n"
+        "old_err = ''\n"
+        "try:\n"
+        "    caps.require_routed_ungated_clamped_relu2_fitq(old_tree, 'old-rev')\n"
+        "except ValueError as exc:\n"
+        "    old_err = str(exc)\n"
+        "caps.require_routed_ungated_clamped_relu2_fitq(new_tree, 'new-rev')\n"
+        "print(json.dumps({\n"
+        "    'old': caps.supports_routed_ungated_clamped_relu2_fitq(old_tree),\n"
+        "    'new': caps.supports_routed_ungated_clamped_relu2_fitq(new_tree),\n"
+        "    'real_pin': caps.supports_routed_ungated_clamped_relu2_fitq(real_pin),\n"
+        "    'old_err': old_err,\n"
+        "}))\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=source,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["old"] is False
+    assert payload["new"] is True
+    assert payload["real_pin"] is False
+    assert "old-rev" in payload["old_err"] and "clamped_relu2" in payload["old_err"]

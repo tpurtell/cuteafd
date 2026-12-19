@@ -549,6 +549,80 @@ file(WRITE "{out}" "GEOM=${{CUTEAFD_PROGRAM_GEOMETRY}}\\nDENSE=${{CUTEAFD_DENSE_
                     self.assertNotIn('dense_trellis_k6', lines['GEOM'].split(','))
                     self.assertNotIn('v41', lines['DENSE'].split(';'))
 
+    def test_nemochonk_fitq2_opt_in_cmake_gate_and_even_spark_worlds(self):
+        # SM120 coordinator refuses nemochonk_*:exl3-* unless CUTEAFD_ENABLE_NEMOCHONK_AOT=ON.
+        for geom in ('nemochonk_flash', 'nemochonk_nano'):
+            with self.subTest(gate_off=geom), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(harness('120'))
+                result = self.cmake(root, build, [
+                    f'-DCUTEAFD_EXPERT_FAMILIES={geom}:exl3-kq3k2p5q2k3p5-fitq',
+                ])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('CUTEAFD_ENABLE_NEMOCHONK_AOT=ON', ' '.join(result.stderr.split()))
+
+        # SM120 coordinator with CUTEAFD_ENABLE_NEMOCHONK_AOT=ON configures FITQ 2.0 Format 3 (srow=4 default).
+        for geom in ('nemochonk_flash', 'nemochonk_nano'):
+            with self.subTest(sm120=geom), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(harness('120'))
+                result = self.cmake(root, build, [
+                    '-DCUTEAFD_ENABLE_NEMOCHONK_AOT=ON',
+                    f'-DCUTEAFD_EXPERT_FAMILIES={geom}:exl3-kq3k2p5q2k3p5-fitq',
+                ])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rules = (build / 'build.ninja').read_text()
+                cmd = next(line for line in rules.splitlines() if 'package_exl3_aot.py build' in line)
+                self.assertIn(f'--geometry {geom}', cmd)
+                self.assertIn('--bits 10325 10235 --codebook fitq --fitq-srow-bytes 4', cmd)
+                self.assertIn('--require-layout rtx-tp1,rtx-tp2', cmd)
+                self.assertIn(f'exl3-{geom}-kq3k2p5q2k3p5-fitq/manifest.json', rules)
+                stamp = (build / f'exl3_{geom}_kq3k2p5q2k3p5_fitq_config.stamp').read_text()
+                self.assertTrue(stamp.endswith('|codebook=fitq|srow=4\n'))
+
+        # SM121 Spark uses even H128 worlds by default (Flash: 1,2,4,7,8; Nano: 1,2,4,8),
+        # omits --compact-companions, honors explicit even worlds, and refuses uneven worlds.
+        for geom, even_worlds, bad_world, narrow_world, narrow_width in (
+            ('nemochonk_flash', (1, 2, 4, 7, 8), 3, 2, 3584),
+            ('nemochonk_nano', (1, 2, 4, 8), 3, 2, 2048),
+        ):
+            with self.subTest(sm121_default=geom), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(harness('121'))
+                result = self.cmake(root, build, [
+                    f'-DCUTEAFD_EXPERT_FAMILIES={geom}:exl3-kq3k2p5q2k3p5-fitq',
+                ])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rules = (build / 'build.ninja').read_text()
+                cmd = next(line for line in rules.splitlines() if 'package_exl3_aot.py build' in line)
+                expected_layouts = [f'tp{w}-rank{r}' for w in even_worlds for r in range(w)]
+                self.assertIn('--require-layout ' + ','.join(expected_layouts), cmd)
+                self.assertNotIn('--compact-companions', cmd)
+                self.assertIn('--fitq-srow-bytes 4', cmd)
+
+            with self.subTest(sm121_narrow=geom), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(harness('121'))
+                result = self.cmake(root, build, [
+                    f'-DCUTEAFD_EXPERT_FAMILIES={geom}:exl3-kq3k2p5q2k3p5-fitq',
+                    f'-DCUTEAFD_GENERIC_SPARK_COUNTS={geom}:fitq={narrow_world}',
+                ])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rules = (build / 'build.ninja').read_text()
+                cmd = next(line for line in rules.splitlines() if 'package_exl3_aot.py build' in line)
+                self.assertIn(f'--profile tp{narrow_world}-width{narrow_width}', cmd)
+                self.assertIn(f'--require-layout tp{narrow_world}-rank0,tp{narrow_world}-rank1', cmd)
+
+            with self.subTest(sm121_uneven=geom), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(harness('121'))
+                result = self.cmake(root, build, [
+                    f'-DCUTEAFD_EXPERT_FAMILIES={geom}:exl3-kq3k2p5q2k3p5-fitq',
+                    f'-DCUTEAFD_GENERIC_SPARK_COUNTS={geom}:fitq={bad_world}',
+                ])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('no compact storage', ' '.join(result.stderr.split()))
+
 
 if __name__ == '__main__':
     unittest.main()

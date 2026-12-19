@@ -50,7 +50,8 @@ PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm5_flash='GLMF', mimo_
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
                         muse_spark='MUSE', mistral_large4='ML4', minimax_m3='MINIMAX',
                         inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
-                        ernie55_flash='ERNIE55F', lfm3='LFM3', ling3='LING3', ergo='ERGO')
+                        ernie55_flash='ERNIE55F', lfm3='LFM3', ling3='LING3', ergo='ERGO',
+                        nemochonk='NEMOCHONK')
 # Families whose bundled vision tower runs the shared BF16 attention exports
 # (native/shared/cuda/vision_runtime.cu shared-runtime towers, including PE and
 # independent still towers). MiMo's ABI-1 tower and V4.1's own tower need none.
@@ -247,8 +248,13 @@ def checkpoint_snapshot(values, default_model=DEFAULT_MODEL_ID):
 
 def checkpoint_config(values, default_model=DEFAULT_MODEL_ID):
     snapshot = checkpoint_snapshot(values, default_model=default_model)
-    path = snapshot / 'config.json' if snapshot is not None else None
-    return json.loads(path.read_text()) if path is not None and path.is_file() else None
+    if snapshot is None:
+        return None
+    for name in ('config.json', 'params.json'):
+        path = snapshot / name
+        if path.is_file():
+            return json.loads(path.read_text())
+    return None
 
 
 def is_routed_tensor(name):
@@ -471,8 +477,10 @@ def exl3_codebook_suffix(family, values):
                          f'{source_path} has no routed .mcg, .mul1 or .fitq markers')
     if not trellis_stems or trellis_stems != (mcg_stems | mul1_stems | fitq_stems):
         raise ValueError(f'incomplete routed EXL3 codebook markers in {source_path}')
-    if fitq_stems and family not in ('glm5_flash', 'qwen4_moe'):
-        raise ValueError(f'routed EXL3 FITQ experts run on GLM 5.3 Flash and Qwen4 MoE only, not {family} ({source_path})')
+    if fitq_stems and family not in ('glm5_flash', 'qwen4_moe', 'nemochonk'):
+        raise ValueError(
+            f'routed EXL3 FITQ experts run on GLM 5.3 Flash, Qwen4 MoE and NemoChonk only, not {family} ({source_path})'
+        )
     return {'.mcg': '', '.mul1': '-mul1', '.fitq': '-fitq'}[present[0]]
 
 
@@ -591,6 +599,9 @@ def kimi_pmul_scope(values):
 def config_quant_format(config):
     quant = config.get('quantization_config') or (config.get('text_config') or {}).get('quantization_config')
     if not isinstance(quant, dict) or not quant:
+        mistral_quant = config.get('quantization')
+        if isinstance(mistral_quant, dict) and str(mistral_quant.get('qformat_weight') or '').strip().lower() == 'mxfp4':
+            return 'fp8'
         return None
     for key in ('quant_method', 'method', 'format', 'checkpoint_format'):
         value = str(quant.get(key, '')).strip().lower()
@@ -652,9 +663,9 @@ def fitq_native_scope(values, env):
     storage = metadata.get('tensor_storage') or {}
     codes, dtypes = set(), set()
     for name, entry in storage.items():
-        if not isinstance(entry, dict) or name.startswith(('mtp.', 'model.mtp.')):
+        if not isinstance(entry, dict) or name.startswith(('mtp.', 'model.mtp.', 'mtp_layers.')):
             continue
-        if '.mlp.experts.' in name:
+        if '.mlp.experts.' in name or is_routed_tensor(name):
             codes.add(entry.get('codebook'))
         for tensor, record in (entry.get('stored_tensors') or {}).items():
             if tensor.endswith('.fitq_srow'):
@@ -748,7 +759,15 @@ def exl3_spark_layouts(scope, tp):
     if not 1 <= tp <= 8:
         raise ValueError(f'invalid Spark TP {tp}')
     family, _ = scope.split(':', 1)
-    intermediate = spark_packages.package_entry(family, 'exl3')['intermediate']
+    try:
+        intermediate = spark_packages.package_entry(family, 'exl3')['intermediate']
+    except KeyError:
+        if family == 'nemochonk_nano':
+            intermediate = 4096
+        elif family == 'nemochonk_flash':
+            intermediate = 7168
+        else:
+            raise
     compact = '-compact' if intermediate // 128 % tp else ''
     return [f'tp{tp}{compact}-rank{rank}/m1' for rank in range(tp)]
 
@@ -924,6 +943,49 @@ def family_scopes(cards, config_reader):
             if effective_grouped:
                 spark_scopes.add('ergo:exl3-k45-mul1')
                 counts.add(f'ergo:exl3={count}')
+        if family == 'nemochonk':
+            if not 0 <= count <= 8:
+                raise ValueError(f'invalid Spark TP {count}')
+            env['CUTEAFD_WIP_NEMOCHONK_AOT'] = 'ON'
+            cfg = checkpoint_config(values, default_model='') or {}
+            moe = cfg.get('moe') if isinstance(cfg.get('moe'), dict) else {}
+            inter = moe.get('expert_hidden_dim')
+            if inter == 4096:
+                geom = 'nemochonk_nano'
+            elif inter == 7168:
+                geom = 'nemochonk_flash'
+            else:
+                slug = str(values.get('MODEL_ID') or values.get('MODEL') or '').rsplit('/', 1)[-1].lower()
+                if 'nano' in slug:
+                    geom = 'nemochonk_nano'
+                elif 'flash' in slug:
+                    geom = 'nemochonk_flash'
+                else:
+                    raise ValueError(
+                        'cannot derive NemoChonk geometry (nemochonk_nano vs nemochonk_flash): '
+                        'checkpoint config.json/params.json lacks moe.expert_hidden_dim (4096 or 7168)'
+                    )
+            fmt = expert_format(family, values)
+            if fmt == 'exl3':
+                suffix = exl3_codebook_suffix(family, values)
+                if suffix != '-fitq':
+                    raise ValueError(f'NemoChonk EXL3 WIP AOT scopes require FITQ 2.0 checkpoints, not {suffix or "mcg"}')
+                native = fitq_native_scope(values, env)
+                if not native:
+                    raise ValueError('NemoChonk FITQ routed experts require a supported FITQ 2.0 expert pair in quantize_config.json')
+                scopes.add(geom + native)
+                if count:
+                    blocks = (4096 if geom == 'nemochonk_nano' else 7168) // 128
+                    if blocks % count != 0:
+                        raise ValueError(
+                            f'NemoChonk {geom} FITQ Spark experts require an even H128 world '
+                            f'(dividing {blocks} blocks), not {count}'
+                        )
+                    counts.add(f'{geom}:fitq={count}')
+            else:
+                scopes.add(geom + ':mxfp4')
+                if count:
+                    counts.add(f'{geom}={count}')
         if family == 'qwen4_moe':
             # Qwen4-35B-A3B-FP8 coordinator (BF16 core templates + widened SM120
             # routed W8A8 programs) and Spark (widened SM121 routed W8A8 programs)

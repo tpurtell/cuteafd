@@ -123,8 +123,18 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             if q and meta.get('activations') == 'a8':
                 contract = meta.get('fitq_ws_a8') or {}
                 # The two forms of one input rotation: the coordinator's INT8 row per FC1 projection,
-                # the Spark's single row for both (#830).
+                # the Spark's single row for both (#830). Ungated clamped_relu2 ships SM120 coordinator
+                # broadcast_suh only (never Spark shared_fc1_rotation; Spark runs A16 only, #31367).
                 spark = manifest['role'] == 'spark'
+                act = meta.get('activation', 'silu')
+                valid_act = (
+                    (act == 'silu' and meta.get('swiglu_limit') is None)
+                    or (
+                        not spark
+                        and act == 'clamped_relu2'
+                        and meta.get('swiglu_limit') == swiglu_limit(manifest['geometry'])
+                    )
+                )
                 if (meta.get('direct') is not False or not meta.get('requires_route_preparation')
                         or meta.get('route_block') != 64
                         or contract.get('schedule') != 'fused' or not contract.get('prefill_only')
@@ -132,7 +142,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                         or bool(contract.get('broadcast_suh')) is spark
                         or bool(contract.get('shared_fc1_rotation')) is not spark
                         or not spark and (meta['compute'] != [12, 0] or contract.get('in_kernel_finalize') is not False)
-                        or meta.get('swiglu_limit') is not None or meta.get('activation', 'silu') != 'silu'):
+                        or not valid_act):
                     raise ValueError(f'EXL3 FITQ Q WS A8 requires packed prefill with one SUH for every expert '
                                      f'(no PerExpertGU) in its {manifest["role"]} form: {directory}')
             elif fitq_cooperative_only('fitq', meta['bits'], manifest['role']) and (
@@ -176,8 +186,25 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                         or fc2.get('allocation') != 'rotation_gate' or fc2.get('dtype') != 'torch.bfloat16'
                         or fc2.get('bytes', 0) > rot.get('bytes', 0)):
                     raise ValueError(f'Ergo EXL3 variant must alias BF16 fc2 onto FP16 rotation_gate: {directory}')
+        elif manifest['geometry'] in NEMOCHONK_GEOMETRIES:
+            expected_experts, expected_topk = GEOMETRIES[manifest['geometry']][2:]
+            if (meta.get('activation') != 'clamped_relu2'
+                    or meta.get('swiglu_limit') != swiglu_limit(manifest['geometry'])
+                    or meta.get('experts') != expected_experts
+                    or meta.get('top_k') != expected_topk
+                    or meta_fc2 != 'fp16'
+                    or meta.get('direct') is not False
+                    or meta.get('input_format', 'bf16') != 'bf16'
+                    or meta.get('row_addresses', False)
+                    or (manifest['role'] == 'spark' and meta.get('activations', 'a16') != 'a16')):
+                raise ValueError(
+                    'NemoChonk EXL3 variant must preserve ungated packed clamped_relu2(16.0) BF16-input FP16-FC2 '
+                    f'contract (and A16-only on Spark): {directory}'
+                )
         elif meta_fc2 != 'fp16' or meta.get('activation') == 'relu2':
             raise ValueError(f'non-Ergo EXL3 variant cannot carry Ergo relu2/bf16 fc2_dtype: {directory}')
+        elif meta.get('activation') == 'clamped_relu2':
+            raise ValueError(f'non-NemoChonk EXL3 variant cannot carry clamped_relu2 activation: {directory}')
         for key in ('capacity', 'intermediate', 'experts', 'top_k', 'output_dtype', 'bits'):
             if meta[key] != variant[key]:
                 raise ValueError(f'EXL3 variant metadata mismatch: {directory}/{key}')
@@ -550,16 +577,24 @@ GEOMETRIES = {
     'v41': (5120, 2304, 384, 6),
     # DeepSeek V4.1 dSpark MTP drafter (#887): 128 experts, top-3, SwiGLU clamped at 10, MUL1 only (coordinator RTX).
     'v41_dspark': (5120, 2304, 128, 3),
+    # NemoChonk ungated clamped_relu2(16.0) LatentMoE (#993):
+    # Nano: 512 experts, top-10 on 768 latent, I=4096 (32 H128 blocks), rot=256.
+    'nemochonk_nano': (768, 4096, 512, 10),
+    # Flash: 512 experts, top-10 on 1536 latent, I=7168 (56 H128 blocks), rot=512.
+    'nemochonk_flash': (1536, 7168, 512, 10),
 }
+NEMOCHONK_GEOMETRIES = frozenset({'nemochonk_nano', 'nemochonk_flash'})
+UNGATED_ACTIVATIONS = frozenset({'relu2', 'clamped_relu2'})
 # Geometries whose published checkpoints ship MUL1 routed experts only (no MCG).
 MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f', 'ergo', 'v41', 'v41_dspark'})
 CODEBOOKS = ('mcg', 'mul1', 'fitq')
-# MC-FITQ routed experts (K4 t4 / K6 q4k6 tiers): the GLM 5.3 Flash and Qwen4 MoE
-# coordinator and Spark layouts. The kernels run over resident per-expert BF16-input
-# weights, so FITQ has no compact or wire-input export: Spark packages carry the worlds
-# that split the intermediate into whole H128 blocks evenly. Their merged-wave programs
-# (#659) read BF16 rows the worker decodes from each member's FP8 K32 wire rows.
-FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe'})
+# MC-FITQ routed experts (native FITQ 2.0 marker pairs): GLM 5.3 Flash, Qwen4 MoE,
+# and NemoChonk Nano/Flash coordinator and Spark layouts. The kernels run over resident
+# per-expert BF16-input weights, so FITQ has no compact or wire-input export: Spark
+# packages carry the worlds that split the intermediate into whole H128 blocks evenly.
+# Gated K4 merged-wave programs (#659) read BF16 rows the worker decodes from each
+# member's FP8 K32 wire rows; ungated NemoChonk runs singleton BF16 ingress (no segments).
+FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe', 'nemochonk_nano', 'nemochonk_flash'})
 # MUL1 half-rate K=2.5 routed experts (#887): width key 25 (40-int16 tiles, KA=2, MASK=0xAAAA)
 # beside K=3, in that tier order. DeepSeek V4.1 only: no wire input and no row-address segments.
 MUL1_K2P5 = 25
@@ -615,7 +650,9 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
                                or (bits is not None and not native)
                                or (role is not None and role not in ('coordinator', 'spark'))):
-        raise ValueError("EXL3 FITQ routed experts ship GLM Flash and Qwen4 MoE native marker pairs only")
+        raise ValueError(
+            "EXL3 FITQ routed experts ship GLM Flash, Qwen4 MoE and NemoChonk native marker pairs only"
+        )
 
 
 def even_world(geometry: str, world: int) -> bool:
@@ -628,11 +665,18 @@ PARTIAL_REPLY_GEOMETRIES = frozenset({'muse', 'ergo'})
 # their row-addressed program reads BF16 rows and writes FP32 reply rows, and
 # merges only on qualified layouts (`fp32_segment_layouts`).
 FP32_REPLY_GEOMETRIES = frozenset({'ernie55f'})
-# SwiGLU clamp per geometry; None is the unclamped SwiGLU (b12x const-expr
-# elides the clamp). DeepSeek clamps at 10.
-SWIGLU_LIMITS = {'glm': None, 'qwen4': None, 'qwen4moe': None, 'kimik3': None, 'step5': 7.0, 'muse': None, 'ml4': None, 'inkling2': None, 'ernie55f': None, 'ergo': None}
+# SwiGLU / activation clamp per geometry; None is unclamped (b12x const-expr
+# elides the clamp). DeepSeek clamps at 10; NemoChonk clamped_relu2 clamps at 16.
+SWIGLU_LIMITS = {
+    'glm': None, 'qwen4': None, 'qwen4moe': None, 'kimik3': None, 'step5': 7.0,
+    'muse': None, 'ml4': None, 'inkling2': None, 'ernie55f': None, 'ergo': None,
+    'nemochonk_nano': 16.0, 'nemochonk_flash': 16.0,
+}
 # Activation per geometry, mirroring cuteafd_core::ExpertGeometry::activation.
-ACTIVATIONS = {'kimik3': 'situ', 'step5': 'silu_post_clamp', 'inkling2': 'situ', 'ernie55f': 'situ', 'ergo': 'relu2'}
+ACTIVATIONS = {
+    'kimik3': 'situ', 'step5': 'silu_post_clamp', 'inkling2': 'situ', 'ernie55f': 'situ',
+    'ergo': 'relu2', 'nemochonk_nano': 'clamped_relu2', 'nemochonk_flash': 'clamped_relu2',
+}
 # Rotated FC2 intermediate buffer dtype; omitted when default ('fp16') so
 # non-Ergo manifests stay byte-identical.
 FC2_DTYPES = {'ergo': 'bf16'}
@@ -666,7 +710,10 @@ def cooperative_route_block(geometry: str, capacity: int, role: str) -> int:
     MUL1 K=2.5). Decode capacities (<=128) and small prefill (256) keep 8 rows; large V4.1
     prefill (>=1024) amortizes trellis tile decoding with 64-row blocks on both RTX and Sparks."""
     override = dict(item.split('=') for item in os.environ.get('CUTEAFD_EXL3_ROUTE_BLOCKS', '').split(',') if item)
-    if str(capacity) not in override and (geometry == "v41" or (geometry == "qwen4moe" and role == "coordinator")) and capacity >= 1024:
+    if (str(capacity) not in override
+            and (geometry == "v41" or (geometry in ("qwen4moe", "nemochonk_nano", "nemochonk_flash")
+                                       and role == "coordinator"))
+            and capacity >= 1024):
         return 64
     return route_block(geometry, capacity, role)
 
@@ -1125,7 +1172,7 @@ def ws_tiling_options(geometry: str, role: str, profile: str, width: int, capaci
 # can never be selected: rows in its range fall through to the next capacity, and
 # the export ships as dead weight (#309, #887). Re-exporting it with the canonical
 # tile makes m16 selectable for both V4.1 backbone and V4.1 dSpark MTP.
-DECODE_TILE_PIN = ('v41', 'v41_dspark')
+DECODE_TILE_PIN = ('v41', 'v41_dspark', 'nemochonk_nano', 'nemochonk_flash')
 
 
 def decode_tile(geometry: str, width: int, capacity: int) -> tuple[int, ...] | None:
@@ -1205,6 +1252,9 @@ def fitq_ws_a8_export(role: str, profile: str, codebook: str, compact: bool, opt
     """
     if (role not in FITQ_WS_A8_ROLES or codebook != 'fitq' or compact
             or not options.get('warp_specialized')):
+        return False
+    # Ungated FITQ Spark routed experts run A16 only (no Spark A8 kernel, #31367).
+    if role == 'spark' and options.get('activation') in UNGATED_ACTIVATIONS:
         return False
     return _sparkinfer_capabilities_module().supports_routed_fitq_ws_a8()
 
@@ -1424,7 +1474,14 @@ def build_profiles(role: str, geometry: str, *, all_spark_counts: bool = False) 
     if role != 'spark' or all_spark_counts:
         return profiles
     from spark_packages import package_worlds
-    worlds = set(package_worlds(geometry, 'exl3'))
+    try:
+        worlds = set(package_worlds(geometry, 'exl3'))
+    except KeyError:
+        if geometry in NEMOCHONK_GEOMETRIES:
+            blocks = GEOMETRIES[geometry][1] // 128
+            worlds = {w for w in range(1, min(8, blocks) + 1) if blocks % w == 0}
+        else:
+            raise
     return [entry for entry in profiles if int(entry[0].split('-')[0][2:]) in worlds]
 
 
@@ -1865,7 +1922,7 @@ def segment_export_options(geometry: str, role: str, width: int, *, compact: boo
                            world: int | None = None, codebook: str = 'mcg', bits=None) -> dict | None:
     """One format-matched row-address program per shipping WS Spark layout."""
     check_codebook(geometry, codebook, bits=bits)
-    if geometry == 'v41_dspark' or (bits is not None and mul1_k2p5(codebook, bits)):
+    if geometry == 'v41_dspark' or activation(geometry) in UNGATED_ACTIVATIONS or (bits is not None and mul1_k2p5(codebook, bits)):
         return None
     fp32_reply = geometry in FP32_REPLY_GEOMETRIES
     if fp32_reply and (compact or codebook == 'fitq' or not fp32_segment_qualified(geometry, world, width)):
@@ -1918,6 +1975,7 @@ def fitq_segment_export_options(geometry: str, width: int, *, compact: bool = Fa
     row-addressed (merged-wave) kernel form.
     """
     if (compact
+            or activation(geometry) in UNGATED_ACTIVATIONS
             or (bits is not None and fitq_q('fitq', bits))
             or not _sparkinfer_capabilities_module().supports_routed_fitq_segments()):
         return None
@@ -2014,10 +2072,18 @@ def build(args: argparse.Namespace) -> None:
     if codebook == 'fitq':
         caps = _sparkinfer_capabilities_module()
         caps.require_routed_fitq()
+    if activation(geometry) == 'clamped_relu2':
+        caps = _sparkinfer_capabilities_module()
+        caps.require_routed_ungated_clamped_relu2_fitq()
     q = fitq_q(codebook, args.bits)
     q_a8 = getattr(args, 'fitq_q_a8', False)
     if q_a8 and not q:
         raise ValueError('--fitq-q-a8 requires a FITQ Q pair')
+    if q_a8 and args.role == 'spark' and activation(geometry) in UNGATED_ACTIVATIONS:
+        raise ValueError(
+            f'--fitq-q-a8 is unsupported on Spark for ungated {geometry} '
+            '(ungated FITQ Spark routed experts run A16 only, #31367)'
+        )
     if q:
         caps = _sparkinfer_capabilities_module()
         caps.require_routed_fitq_q()
@@ -2055,7 +2121,7 @@ def build(args: argparse.Namespace) -> None:
                     options['activation'] = activation(geometry)
                 if fc2_dtype(geometry) != 'fp16':
                     options['fc2_dtype'] = fc2_dtype(geometry)
-                if geometry == 'ergo':
+                if activation(geometry) in UNGATED_ACTIVATIONS:
                     options['routing'] = 'packed'
                 if tile is not None:
                     options['tile'] = tile
@@ -2113,10 +2179,15 @@ def build(args: argparse.Namespace) -> None:
                         geometry, args.role, profile, capacity)):
                     exports.append((schedule, {**options, **schedule_options}))
                 if q_a8 and args.role == 'coordinator' and capacity > 128:
-                    # One SUH for all experts, separate gate/up INT8 rows.
-                    exports.append(('a8', dict(hidden=hidden, codebook=codebook, swiglu_limit=swiglu_limit(geometry),
-                                               warp_specialized=True, route_block=64, ws_dynamic_tiles=True,
-                                               activations='a8', broadcast_suh=True)))
+                    # One SUH for all experts, separate gate/up INT8 rows (single up row when ungated).
+                    a8_opts = dict(hidden=hidden, codebook=codebook, swiglu_limit=swiglu_limit(geometry),
+                                   warp_specialized=True, route_block=64, ws_dynamic_tiles=True,
+                                   activations='a8', broadcast_suh=True)
+                    if activation(geometry) != 'silu':
+                        a8_opts['activation'] = activation(geometry)
+                    if activation(geometry) in UNGATED_ACTIVATIONS:
+                        a8_opts['routing'] = 'packed'
+                    exports.append(('a8', a8_opts))
                 elif (not q or q_a8) and fitq_ws_a8_export(args.role, profile, codebook, compact, default_options):
                     exports.append(('a8', fitq_ws_a8_options(
                         args.role, default_options, geometry=geometry, width=width,

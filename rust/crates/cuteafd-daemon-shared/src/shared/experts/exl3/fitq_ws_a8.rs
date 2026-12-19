@@ -115,6 +115,25 @@ pub(super) fn shared_suh(gate: &[u16], up: &[u16], hidden: usize) -> Result<()> 
     Ok(())
 }
 
+/// Every row of a single F16 `[experts, hidden]` SUH table must equal its row 0, bit for bit.
+/// Used for ungated FITQ WS A8 broadcast-SUH layers (`up` only) and each half of gated layers.
+pub(super) fn uniform_single_suh(name: &str, table: &[u16], hidden: usize) -> Result<()> {
+    ensure!(
+        hidden > 0 && !table.is_empty() && table.len() % hidden == 0,
+        "FITQ WS A8 one-SUH programs need a nonempty [experts, {hidden}] {name} SUH table, got {}",
+        table.len()
+    );
+    let first = &table[..hidden];
+    if let Some(row) = table.chunks_exact(hidden).position(|row| row != first) {
+        anyhow::bail!(
+            "FITQ WS A8 one-SUH programs need one SUH for every expert, but {name} SUH row {row} differs \
+             from {name} row 0: the checkpoint stores per-expert gate / up input scales (a research PerExpertGU \
+             package); prefill it A16 with EXL3_PREFILL=exact"
+        );
+    }
+    Ok(())
+}
+
 /// A broadcast-SUH export reads row 0 of each projection's table for every route: every
 /// row of the gate table must equal gate row 0 and every row of the up table up row 0,
 /// bit for bit. Returns whether the two tables also share one row (what a shared FC1
@@ -123,14 +142,8 @@ pub(super) fn uniform_suh(gate: &[u16], up: &[u16], hidden: usize) -> Result<boo
     ensure!(hidden > 0 && !gate.is_empty() && gate.len() % hidden == 0 && up.len() == gate.len(),
         "FITQ WS A8 one-SUH programs need equal [experts, {hidden}] gate and up SUH tables, got {} and {}",
         gate.len(), up.len());
-    for (name, table) in [("gate", gate), ("up", up)] {
-        let first = &table[..hidden];
-        if let Some(row) = table.chunks_exact(hidden).position(|row| row != first) {
-            anyhow::bail!("FITQ WS A8 one-SUH programs need one SUH for every expert, but {name} SUH row {row} differs \
-                from {name} row 0: the checkpoint stores per-expert gate / up input scales (a research PerExpertGU \
-                package); prefill it A16 with EXL3_PREFILL=exact");
-        }
-    }
+    uniform_single_suh("gate", gate, hidden)?;
+    uniform_single_suh("up", up, hidden)?;
     Ok(gate[..hidden] == up[..hidden])
 }
 
@@ -455,6 +468,17 @@ mod tests {
         let mut ragged = up.clone();
         ragged[hidden + 2] = 0xbc00;
         assert!(uniform_suh(&table, &ragged, hidden).unwrap_err().to_string().contains("up SUH row 1 differs from up row 0"));
+
+        // Ungated broadcast SUH validates the single up SUH table alone.
+        uniform_single_suh("up", &up, hidden).unwrap();
+        let single_err = uniform_single_suh("up", &ragged, hidden).unwrap_err().to_string();
+        assert!(
+            single_err.contains("up SUH row 1 differs from up row 0")
+                && single_err.contains("EXL3_PREFILL=exact"),
+            "{single_err}"
+        );
+        assert!(uniform_single_suh("up", &[], hidden).is_err());
+        assert!(uniform_single_suh("up", &up[..hidden - 1], hidden).is_err());
     }
 
     #[test]

@@ -14,6 +14,7 @@ import argparse
 from dataclasses import fields
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -491,7 +492,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if activations not in ("a16", "a8"):
         raise ValueError("EXL3 activations must be a16 or a8")
     caps = None
-    if activations == "a8" or shared_fc1_rotation or mul1_routed_decode or codebook in ("mul1", "fitq"):
+    if (activations == "a8" or shared_fc1_rotation or mul1_routed_decode
+            or codebook in ("mul1", "fitq") or activation == "clamped_relu2"):
         import _sparkinfer_capabilities as caps
     if activations == "a8":
         if codebook not in ("fitq", "mul1") or not warp_specialized or routing == "direct" or wire_input:
@@ -509,6 +511,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if shared_fc1_rotation:
         if activations != "a8":
             raise ValueError("the shared FC1 rotation is a FITQ WS A8 export option")
+        if activation in ("relu2", "clamped_relu2"):
+            raise ValueError("ungated EXL3 exports do not support shared_fc1_rotation")
         caps.require_routed_fitq_ws_a8_shared_rotation()
     # Broadcast SUH (#750): the same checkpoint contract, but each projection keeps
     # its own INT8 row per token (the SM120 producer), rotated with row 0 of its table.
@@ -550,11 +554,18 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                                      "with route block 64")
             elif activations == "a8":
                 caps.require_routed_fitq_q_a8()
+                if activation == "clamped_relu2":
+                    caps.require_routed_ungated_clamped_relu2_fitq()
                 if not broadcast_suh:
                     raise ValueError("FITQ Q WS A8 requires one SUH for every expert (no PerExpertGU)")
-                if (capacity <= 128 or output_dtype != "fp32" or route_block != 64
-                        or activation != "silu" or swiglu_limit is not None):
-                    raise ValueError("FITQ Q WS A8 requires FP32 SiLU coordinator prefill with route block 64")
+                valid_act = (
+                    (activation == "silu" and swiglu_limit is None)
+                    or (activation == "clamped_relu2" and swiglu_limit is not None)
+                )
+                if capacity <= 128 or output_dtype != "fp32" or route_block != 64 or not valid_act:
+                    raise ValueError(
+                        "FITQ Q WS A8 requires FP32 SiLU or clamped_relu2 coordinator prefill with route block 64"
+                    )
         # Merged waves (#659): the worker decodes each member's FP8 K32 rows to BF16
         # with its singleton decoder, so the row-address program reads BF16 rows.
         if row_addresses:
@@ -580,12 +591,23 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     # decode over more rows once many rows share an expert (large prefill).
     if compact_weights and len(bits) != 2:
         raise ValueError("compact weights require a disjoint two-tier export")
-    if activation not in ("silu", "situ", "silu_post_clamp", "relu2"):
-        raise ValueError("EXL3 activation must be silu, situ, silu_post_clamp or relu2")
+    if activation not in ("silu", "situ", "silu_post_clamp", "relu2", "clamped_relu2"):
+        raise ValueError("EXL3 activation must be silu, situ, silu_post_clamp, relu2 or clamped_relu2")
     if activation == "situ" and swiglu_limit is not None:
         raise ValueError("Situ does not use a SwiGLU clamp")
     if activation == "silu_post_clamp" and swiglu_limit is None:
         raise ValueError("silu_post_clamp bounds SiLU at a positive SwiGLU limit")
+    if activation == "clamped_relu2":
+        caps.require_routed_ungated_clamped_relu2_fitq()
+        if swiglu_limit is None:
+            raise ValueError("clamped_relu2 requires a positive clamp limit (swiglu_limit)")
+        if row_addresses or wire_input or routing == "direct" or token_major_rotation or shared_fc1_rotation:
+            raise ValueError(
+                "clamped_relu2 EXL3 exports require packed BF16-input routing without "
+                "row_addresses, wire_input, token_major_rotation or shared_fc1_rotation"
+            )
+        if activations == "a8" and codebook != "fitq":
+            raise ValueError("clamped_relu2 EXL3 A8 exports require fitq codebook")
     if activation == "relu2":
         if swiglu_limit is not None:
             raise ValueError("relu2 does not use a SwiGLU clamp")
@@ -649,7 +671,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     )
 
     # swiglu_limit None is b12x's unclamped SwiGLU (GLM); DeepSeek clamps at 10.
-    if swiglu_limit is not None and not swiglu_limit > 0:
+    if swiglu_limit is not None and not (math.isfinite(swiglu_limit) and swiglu_limit > 0):
         raise ValueError("SwiGLU limit must be positive or None (no clamp)")
     # 8256 rows is the widest compiled prefill extent: Kimi K3 merges three
     # 2752-row wave units into one expert unit. Which extents a family ships is
@@ -680,8 +702,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         direct = routing == "direct"
     if row_addresses:
         direct = False
-    if activation == "relu2" and direct:
-        raise ValueError("relu2 EXL3 exports forbid direct top-k routing; use packed routing")
+    if activation in ("relu2", "clamped_relu2") and direct:
+        raise ValueError(f"{activation} EXL3 exports forbid direct top-k routing; use packed routing")
     if mul1_routed_decode and direct:
         raise ValueError("SM120 persistent MUL1 routed decode requires packed routing")
     block_m = 8 if direct else route_block
@@ -937,7 +959,7 @@ def main() -> None:
     parser.add_argument("--topk", type=int, choices=range(1, 17), metavar="1..16", default=6)
     parser.add_argument("--swiglu-limit", default="10",
                         help="SwiGLU clamp limit, or none for an unclamped SwiGLU (GLM)")
-    parser.add_argument("--activation", choices=("silu", "situ", "silu_post_clamp", "relu2"), default="silu")
+    parser.add_argument("--activation", choices=("silu", "situ", "silu_post_clamp", "relu2", "clamped_relu2"), default="silu")
     parser.add_argument("--fc2-dtype", choices=("fp16", "bf16"), default="fp16",
                         help="Rotated FC2 intermediate buffer dtype (default: fp16; bf16 for ungated relu2 partial-reply exports)")
     parser.add_argument("--output-dtype", choices=("bf16", "fp32"), default="bf16")

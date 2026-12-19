@@ -623,6 +623,10 @@ impl Manifest {
                     && !self.wire_input()?
                     && matches!(self.output_dtype.as_str(), "fp32" | "bf16"),
                     "FITQ WS A8 export must be a packed-route BF16-input FITQ program with FP32 or BF16 sums");
+                ensure!(
+                    self.is_gated() || !contract.shared_fc1_rotation,
+                    "ungated FITQ WS A8 does not support shared_fc1_rotation"
+                );
                 // The tiers are the export's own (bound against the checkpoint's residency
                 // tiers); only tiers the pinned kernel cannot certify are refused (#680).
                 super::fitq_ws_a8::check_tiers(&self.bits)?;
@@ -2063,7 +2067,7 @@ impl<'a> Exl3Execution<'a> {
             let mut accum_shift = None;
             if let Some(contract) = &fitq_ws_a8 {
                 if let Some(shared) = contract.suh_check() {
-                    weight.fitq_ws_a8_one_suh(library, meta.hidden, shared)?;
+                    weight.fitq_ws_a8_one_suh(library, meta.hidden, gated, shared)?;
                 }
                 let bound = weight.fitq_ws_a8_bound(library, meta.hidden, &meta.bits)?;
                 accum_shift = Some(super::fitq_ws_a8::accum_shift(meta.intermediate, meta.top_k,

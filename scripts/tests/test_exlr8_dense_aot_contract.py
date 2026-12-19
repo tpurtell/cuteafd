@@ -983,7 +983,7 @@ def test_routed_fitq_markers_select_the_glm_flash_k46_fitq_package(tmp_path, mon
     for key in ('CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES', 'CUTEAFD_WIP_EXPERT_FAMILIES'):
         families = set(flash[key].split(';'))
         assert 'glmf:exl3-k4q4k6-fitq' in families and not {'glmf:exl3-k34', 'glmf:exl3-k34-mul1'} & families
-    with pytest.raises(ValueError, match='GLM 5.3 Flash and Qwen4 MoE only'):
+    with pytest.raises(ValueError, match='GLM 5.3 Flash, Qwen4 MoE and NemoChonk only'):
         scopes('glm5', 'test/GLM-5.3-FITQ', fitq)
     with pytest.raises(ValueError, match=r'mixed routed EXL3 codebooks \(\.mul1 and \.fitq\)'):
         scopes('glm5_flash', 'test/GLM-5.3-Flash-mixed', {**fitq, 'model.layers.1.mlp.experts.1.up_proj.mul1': 's1.safetensors'})

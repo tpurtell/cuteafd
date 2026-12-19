@@ -149,7 +149,7 @@ class PackageProfileTests(unittest.TestCase):
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
                       codebook='mcg', loopback=False, fitq_q_a8=False, fitq_srow_bytes=None,
                       mul1_k2p5_pin=True, mul1_sm120_decode_pin=True, hy4f_live_core=False,
-                      ml4_compact_pin=True):
+                      ml4_compact_pin=True, nemochonk_fitq_pin=True):
         if codebook == "fitq" and fitq_srow_bytes is None:
             fitq_srow_bytes = 4
         args = argparse.Namespace(
@@ -172,6 +172,12 @@ class PackageProfileTests(unittest.TestCase):
         caps.require_routed_fitq_q = Mock()
         caps.require_routed_fitq_q_a8 = Mock()
         caps.require_routed_fitq_q_spark_a8 = Mock()
+        caps.require_routed_ungated_clamped_relu2_fitq = Mock(
+            side_effect=None if nemochonk_fitq_pin else ValueError(
+                'EXL3 routed-expert ungated clamped_relu2 FITQ 2.0 requires a newer SparkInfer pin '
+                '(current revision fixture-revision has no ungated clamped_relu2 FITQ 2.0 support)'
+            )
+        )
         self.pinned = pinned
         self.caps = caps
         caps.supports_routed_fitq_ws_a8 = Mock(return_value=True)
@@ -196,7 +202,11 @@ class PackageProfileTests(unittest.TestCase):
         struct.pack_into('<I', image, 48, (10 * compute[0] + compute[1]) << 8)
 
         def export(raw, width, experts, capacity, tiers, routing, topk, dtype, **options):
-            expected_routing = 'packed' if geometry == 'ergo' or options.get('live_core') else 'auto'
+            expected_routing = (
+                'packed'
+                if package.activation(geometry) in package.UNGATED_ACTIVATIONS or options.get('live_core')
+                else 'auto'
+            )
             self.assertEqual(routing, expected_routing)
             key_options = {**options, 'routing': routing} if routing != 'auto' else options
             key = (width, experts, capacity, topk, dtype, json.dumps(key_options, sort_keys=True))
@@ -231,6 +241,8 @@ class PackageProfileTests(unittest.TestCase):
                                  'unexpected option consumed by the fake export')
             if 'fitq_srow_bytes' in options:
                 meta['fitq_srow_bytes'] = options['fitq_srow_bytes']
+            if 'swiglu_limit' in options:
+                meta['swiglu_limit'] = options['swiglu_limit']
             if 'activation' in options:
                 meta['activation'] = options['activation']
             if 'fc2_dtype' in options:
@@ -2712,8 +2724,18 @@ class PackageProfileTests(unittest.TestCase):
                     self.assertEqual(d(geometry, width, 16), expected)
             for capacity in (1, 9, 33, 80, 128, 256, 4096):
                 self.assertIsNone(d(geometry, 2304, capacity))
+        for geometry in ('nemochonk_nano', 'nemochonk_flash'):
+            for width, expected in (
+                (7168, (64, 256, 64, 256)), (3584, (64, 256, 64, 256)),
+                (1792, (64, 256, 64, 256)), (1024, (64, 256, 64, 256)),
+                (896, (64, 128, 64, 128)), (512, (64, 256, 64, 256)),
+            ):
+                with self.subTest(geometry=geometry, width=width):
+                    self.assertEqual(d(geometry, width, 16), expected)
+            for capacity in (1, 9, 33, 80, 128, 256, 4096):
+                self.assertIsNone(d(geometry, 4096, capacity))
         for geometry in package.GEOMETRIES:
-            if geometry not in ('v41', 'v41_dspark'):
+            if geometry not in package.DECODE_TILE_PIN:
                 self.assertIsNone(d(geometry, 512, 16), geometry)
         # An explicit --tile override still wins over the decode pin without leaking tile_requested.
         with tempfile.TemporaryDirectory() as root:
@@ -2809,6 +2831,126 @@ class PackageProfileTests(unittest.TestCase):
                     other_dir, 'coordinator', bits, geometry=geom,
                     capacities=(1, 80, 128, 256), codebook='mul1', mul1_sm120_decode_pin=True)
                 self.assertFalse(any('mul1_routed_decode' in c.kwargs for c in other_calls), geom)
+
+    def test_nemochonk_flash_and_nano_fitq2_packaging_and_fail_closed_pin_guard(self):
+        # #993 Phase 3: NemoChonk Flash (1536, 7168, 512, 10) and Nano (768, 4096, 512, 10)
+        # ungated clamped_relu2(16.0) FITQ 2.0 packages (Format 3 FP32 srow=4 default + srow=2),
+        # SM120 coordinator A16 & opt-in --fitq-q-a8 broadcast_suh, SM121 Spark A16-only (#31367),
+        # m16 canonical decode tile pinning, zero segments, and fail-closed old-pin refusal.
+        self.assertEqual(package.GEOMETRIES['nemochonk_flash'], (1536, 7168, 512, 10))
+        self.assertEqual(package.GEOMETRIES['nemochonk_nano'], (768, 4096, 512, 10))
+        self.assertEqual(
+            package.package_name('nemochonk_flash', [10325, 10235], 'fitq'),
+            'exl3-nemochonk_flash-kq3k2p5q2k3p5-fitq',
+        )
+        self.assertEqual(
+            package.package_name('nemochonk_nano', [10325, 10235], 'fitq'),
+            'exl3-nemochonk_nano-kq3k2p5q2k3p5-fitq',
+        )
+        self.assertEqual(package.activation('nemochonk_flash'), 'clamped_relu2')
+        self.assertEqual(package.activation('nemochonk_nano'), 'clamped_relu2')
+        self.assertEqual(package.swiglu_limit('nemochonk_flash'), 16.0)
+        self.assertEqual(package.swiglu_limit('nemochonk_nano'), 16.0)
+
+        # Even Spark worlds: Flash 56 H128 blocks -> [1, 2, 4, 7, 8]; Nano 32 blocks -> [1, 2, 4, 8].
+        self.assertEqual(
+            [p[0] for p in package.build_profiles('spark', 'nemochonk_flash')],
+            ['tp1-width7168', 'tp2-width3584', 'tp4-width1792', 'tp7-width1024', 'tp8-width896'],
+        )
+        self.assertEqual(
+            [p[0] for p in package.build_profiles('spark', 'nemochonk_nano')],
+            ['tp1-width4096', 'tp2-width2048', 'tp4-width1024', 'tp8-width512'],
+        )
+        self.assertEqual(
+            package.build_profiles('coordinator', 'nemochonk_flash'),
+            [('rtx-tp1', 7168, 512, 10, 'fp32', ['rtx-tp1']),
+             ('rtx-tp2', 3584, 512, 10, 'fp32', ['rtx-tp2'])],
+        )
+
+        # Older SparkInfer pin (246f3646234f without clamped_relu2 FITQ) fails closed before writing outputs.
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, 'ungated clamped_relu2 FITQ 2.0 requires a newer SparkInfer pin'):
+                self.build_fixture(
+                    Path(root), 'coordinator', (10325, 10235), geometry='nemochonk_flash',
+                    capacities=(1, 16, 256), codebook='fitq', fitq_srow_bytes=4, nemochonk_fitq_pin=False,
+                )
+            self.assertFalse((Path(root) / 'package').exists())
+
+        capacities = (1, 16, 80, 128, 256, 1024, 4096)
+        for geom in ('nemochonk_flash', 'nemochonk_nano'):
+            for srow in (4, 2):
+                with self.subTest(geom=geom, srow=srow), tempfile.TemporaryDirectory() as root:
+                    out, manifest, calls, _ = self.build_fixture(
+                        Path(root), 'coordinator', (10325, 10235), geometry=geom,
+                        capacities=capacities, codebook='fitq', fitq_srow_bytes=srow,
+                    )
+                    self.caps.require_routed_ungated_clamped_relu2_fitq.assert_called_once_with()
+                    self.assertEqual(manifest['fitq_srow_bytes'], srow)
+                    self.assertEqual(manifest['codebook'], 'fitq')
+                    self.assertEqual({v['directory'].split('/')[0] for v in manifest['variants']}, {'rtx-tp1', 'rtx-tp2'})
+                    self.assertTrue(all(v.get('activations', 'a16') == 'a16' for v in manifest['variants']))
+                    self.assertFalse(any(v.get('warp_specialized') for v in manifest['variants']))
+                    self.assertEqual(
+                        {v['capacity']: v.get('route_block', 8) for v in manifest['variants']},
+                        {c: 64 if c >= 1024 else 8 for c in capacities},
+                    )
+                    # m16 is pinned to the canonical m1 tile (64, 256, 64, 256) so m1..m128 match bitwise.
+                    m16_tiles = {tuple(v['tile']) for v in manifest['variants'] if v['capacity'] == 16}
+                    self.assertEqual(m16_tiles, {(64, 256, 64, 256)})
+                    self.assertTrue(all(c.kwargs.get('activation') == 'clamped_relu2' for c in calls))
+                    self.assertTrue(all(c.kwargs.get('swiglu_limit') == 16.0 for c in calls))
+                    self.assertFalse(any(c.kwargs.get(k) for c in calls for k in ('wire_input', 'compact_weights', 'row_addresses')))
+                    self.assertEqual(package.verify(out)['fitq_srow_bytes'], srow)
+
+        # SM120 coordinator opt-in --fitq-q-a8 emits broadcast_suh=True A8 prefill siblings (>128) cleanly.
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, calls, _ = self.build_fixture(
+                Path(root), 'coordinator', (10325, 10235), geometry='nemochonk_flash',
+                capacities=(1, 16, 128, 256, 1024), codebook='fitq', fitq_srow_bytes=4, fitq_q_a8=True,
+            )
+            a8_dirs = {v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'}
+            self.assertEqual(a8_dirs, {f'{layout}/m{c}-a8' for layout in ('rtx-tp1', 'rtx-tp2') for c in (256, 1024)})
+            for d in a8_dirs:
+                meta = json.loads((out / d / 'v41_exl3.json').read_text())
+                self.assertEqual((meta['activation'], meta['swiglu_limit']), ('clamped_relu2', 16.0))
+                self.assertTrue(meta['fitq_ws_a8']['broadcast_suh'])
+                self.assertFalse(meta['fitq_ws_a8'].get('shared_fc1_rotation', False))
+            self.assertEqual(package.verify(out)['fitq_srow_bytes'], 4)
+
+        # SM121 Spark runs A16 only (cooperative decode + WS A16 prefill, zero -a8 siblings, zero segments),
+        # and refuses --fitq-q-a8 fail-closed (#31367).
+        for bits in ((10325, 10235), (4, 1046)):
+            with self.subTest(spark_bits=bits), tempfile.TemporaryDirectory() as root:
+                out, manifest, calls, _ = self.build_fixture(
+                    Path(root), 'spark', bits, geometry='nemochonk_flash',
+                    capacities=(1, 16, 80, 128, 256, 1024), codebook='fitq',
+                    profiles=('tp2-width3584', 'tp8-width896'), fitq_srow_bytes=4, segments=True,
+                )
+                self.assertFalse(any(v.get('activations') == 'a8' for v in manifest['variants']))
+                self.assertFalse(any(v.get('row_addresses') for v in manifest['variants']))
+                self.assertEqual({c.args[3] for c in calls if c.kwargs.get('warp_specialized')}, {256, 1024})
+                # tp8-width896 (896 % 256 != 0) pins m16 to (64, 128, 64, 128); tp2-width3584 pins m16 to (64, 256, 64, 256).
+                tp8_m16 = next(v['tile'] for v in manifest['variants'] if v['directory'] == 'tp8-rank0/m16')
+                tp2_m16 = next(v['tile'] for v in manifest['variants'] if v['directory'] == 'tp2-rank0/m16')
+                self.assertEqual(tp8_m16, [64, 128, 64, 128])
+                self.assertEqual(tp2_m16, [64, 256, 64, 256])
+                self.assertEqual(package.verify(out)['fitq_srow_bytes'], 4)
+
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, r'--fitq-q-a8 is unsupported on Spark for ungated nemochonk_flash'):
+                self.build_fixture(
+                    Path(root), 'spark', (10325, 10235), geometry='nemochonk_flash',
+                    capacities=(1, 256), codebook='fitq', profiles=('tp2-width3584',),
+                    fitq_srow_bytes=4, fitq_q_a8=True,
+                )
+
+        # Non-NemoChonk FITQ packages never invoke require_routed_ungated_clamped_relu2_fitq.
+        with tempfile.TemporaryDirectory() as root:
+            self.build_fixture(
+                Path(root), 'coordinator', (10325, 10235), geometry='qwen4moe',
+                capacities=(1, 256), codebook='fitq', fitq_srow_bytes=4, nemochonk_fitq_pin=False,
+            )
+            self.caps.require_routed_ungated_clamped_relu2_fitq.assert_not_called()
 
 
 if __name__ == '__main__':

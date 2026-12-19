@@ -88,10 +88,11 @@ pub fn exl3_package_directory(
     ensure!(
         dir.is_dir(),
         "NemoChonk ungated EXL3/{} routed-expert package {} is not installed at {} \
-         (refusing fallback; export and install {pkg_name} once ungated clamped_relu2 FITQ kernels land)",
+         (refusing fallback; export and install {pkg_name} with package_exl3_aot.py --codebook {})",
         codebook.marker(),
         pkg_name,
-        dir.display()
+        dir.display(),
+        codebook.marker(),
     );
     Ok(dir)
 }

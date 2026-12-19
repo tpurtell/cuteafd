@@ -767,8 +767,35 @@ impl<'a> Exl3Weights<'a> {
     /// A one-SUH A8 export rotates every route with row 0 of each projection's table
     /// (broadcast SUH, #750), or with row 0 of `gate_suh` for both projections (shared FC1
     /// rotation, #622, `shared`): verify once, from the resident tables, that every expert's
-    /// rows equal it. Precedes every graph capture: it runs at the first A8 bind.
-    pub fn fitq_ws_a8_one_suh(&self, library: &NativeLibrary, hidden: usize, shared: bool) -> Result<()> {
+    /// rows equal it. Ungated layers carry `up_suh` only and forbid `shared`. Precedes every
+    /// graph capture: it runs at the first A8 bind.
+    pub fn fitq_ws_a8_one_suh(
+        &self,
+        library: &NativeLibrary,
+        hidden: usize,
+        gated: bool,
+        shared: bool,
+    ) -> Result<()> {
+        if !gated {
+            ensure!(
+                !shared,
+                "layer {:?}: ungated FITQ WS A8 does not support shared FC1 rotation",
+                self.layout.layer
+            );
+            ensure!(
+                self.buffer("gate_suh").is_err(),
+                "layer {:?}: ungated FITQ WS A8 residency unexpectedly contains gate_suh",
+                self.layout.layer
+            );
+            if self.fitq_ws_a8_shared_suh.get().is_none() {
+                library.cuda_device_synchronize()?;
+                let up = self.read_suh_table(library, "up_suh")?;
+                fitq_ws_a8::uniform_single_suh("up", &up, hidden)
+                    .with_context(|| format!("layer {:?}", self.layout.layer))?;
+                let _ = self.fitq_ws_a8_shared_suh.set(false);
+            }
+            return Ok(());
+        }
         let same = match self.fitq_ws_a8_shared_suh.get() {
             Some(&same) => same,
             None => {
