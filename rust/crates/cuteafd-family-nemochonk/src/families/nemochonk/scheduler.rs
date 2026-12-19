@@ -807,7 +807,9 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
                 if e.drafter() > 0 {
                     e.mtp_update(Source::Verify, &catchups(sequences), &slot_media)?;
                 }
-                e.complete()?;
+                if eager || self.shape.kv.dsa.bms_layout().is_none() {
+                    e.complete()?;
+                }
             }
             Ok(logits)
         })?;
@@ -1196,6 +1198,13 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         self.verify_step(s, false, true, pool)
     }
 
+    // Shared scheduling clamps MTP proposals before drafting, splits eager
+    // appends and checks packed units. Execution owns acceptance and seals
+    // inside submit(), so never register a second scheduler sealer.
+    fn bms_pages(&self) -> bool {
+        self.shape.kv.dsa.bms_layout().is_some()
+    }
+
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
         self.execution.borrow().verify_bucket_rows(rows)
     }
@@ -1267,6 +1276,9 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
                 })
                 .collect();
             self.accept_raw(&kept, &catchups)?;
+        } else if self.bms_pages() {
+            // GDP and MTP already consumed the ordinary decode inputs.
+            self.accept_raw(&kept_rows(verified, self.shape.decode_rows)?, &[])?;
         }
         for v in verified.iter_mut() {
             v.placement.len = v.start + v.kept.map_or(0, |(rows, _)| rows);
@@ -1420,6 +1432,7 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Call {
+        Accept(Vec<Kept>),
         PrepareTables(Vec<(usize, usize)>),
         BeginSingle { unit: usize, slot: usize, rows: Range<usize> },
         BeginPacked { unit: usize, slot: usize, segs: Vec<(usize, usize, usize, usize)> },
@@ -1539,7 +1552,8 @@ mod tests {
             self.calls.push(Call::Commit(unit.index));
             Ok(())
         }
-        fn accept(&mut self, _: &[Kept]) -> Result<()> {
+        fn accept(&mut self, kept: &[Kept]) -> Result<()> {
+            self.calls.push(Call::Accept(kept.to_vec()));
             Ok(())
         }
         fn cancel(&mut self, _: &Placement) -> Result<()> {
@@ -1779,6 +1793,39 @@ mod tests {
             pages: pool.alloc(pages)?,
             len: 0,
             media_spans: vec![],
+        })
+    }
+
+    #[test]
+    fn bms_decode_scheduler_waits_for_acceptance_even_without_drafts() -> Result<()> {
+        let mut shape = test_shape(256, 1, PackingMode::Exact, 0);
+        shape.kv.dsa = cuteafd_core::GqaRowServingLayout::I8I4m;
+        with_adapter(shape, 4, 2, |adapter| {
+            assert!(adapter.bms_pages());
+            assert!(adapter.bms_sealer().is_none());
+            let mut pool = RefPagePool::new(64, PAGE_ROWS);
+            let mut p = alloc_placement(&mut pool, 3, 1)?;
+            p.len = 63;
+            adapter.verify_device(&mut [(&mut p, &[7])], false, &pool)?;
+            assert!(adapter.execution.borrow().calls.is_empty());
+            let mut draft = NemoChonkDraft::default();
+            adapter.accept(&mut [common::Verified {
+                placement: &mut p,
+                seq: &mut draft,
+                start: 63,
+                history: (),
+                rows: &[7],
+                first_row: 0,
+                kept: None,
+                finished: true,
+                neural: false,
+            }], false)?;
+            assert_eq!(p.len, 63);
+            assert_eq!(adapter.execution.borrow().calls, [
+                Call::Accept(vec![Kept { slot: 3, first_row: 0, rows: 1, kept: None }]),
+                Call::Complete,
+            ]);
+            Ok(())
         })
     }
 

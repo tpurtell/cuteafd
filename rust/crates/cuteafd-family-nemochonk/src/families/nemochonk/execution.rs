@@ -61,6 +61,10 @@ use cuteafd_loader_placement::{
 use cuteafd_transport::ExpertV2SourceKind;
 use std::{ops::Range, rc::Rc};
 
+mod bms;
+
+use crate::shared::bms_kernels::PreparedProgramSealer;
+
 const PAGE: usize = PAGE_ROWS as usize;
 
 /// Everything startup mounts for one coordinator rank.
@@ -376,6 +380,13 @@ pub struct Ticket {
     wave: SparkWave,
 }
 
+enum PendingAcceptance {
+    // Ordinary decode updates GDP in place. Wait for the scheduler's
+    // cancellation decision before sealing a completed target page.
+    Decode(bms::Batch),
+    Verify { rows: usize, staged: Option<bms::Batch> },
+}
+
 pub struct NemoChonkExecution<'a> {
     /// Declared FIRST so graph executables drain and destroy before captured weights, experts,
     /// workspaces, and KV/state banks drop.
@@ -391,7 +402,8 @@ pub struct NemoChonkExecution<'a> {
     selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     mtp: Option<NemoChonkMtp<'a>>,
     unit_state: Vec<Option<UnitState>>,
-    verified: Option<usize>,
+    bms_seals: Option<PreparedProgramSealer<'a>>,
+    verified: Option<PendingAcceptance>,
     graph_active: bool,
     terminal: Terminal,
 }
@@ -483,9 +495,14 @@ impl<'a> NemoChonkExecution<'a> {
         cfg: &NemoChonkConfig,
         resolved: &Resolved,
         mounts: Vec<Mount<'a>>,
+        bms_seals: Option<PreparedProgramSealer<'a>>,
         mut experts: RoutedExperts<'a>,
         selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     ) -> Result<Self> {
+        ensure!(
+            resolved.kv.dsa.bms_layout().is_some() == bms_seals.is_some(),
+            "NemoChonk BMS target and prepared rank sealers must be mounted together"
+        );
         let num_ranks = resolved.ranks();
         ensure!(
             matches!(num_ranks, 1 | 2) && mounts.len() == num_ranks,
@@ -727,6 +744,7 @@ impl<'a> NemoChonkExecution<'a> {
             selector_owners,
             mtp: None,
             unit_state: vec![None; waves],
+            bms_seals,
             verified: None,
             graph_active: false,
             terminal: Terminal::Live,
@@ -2676,10 +2694,18 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
     }
 
     fn accept(&mut self, kept: &[Kept]) -> Result<()> {
-        let verified_rows = self
-            .verified
-            .take()
-            .context("NemoChonk accept without active speculative verify")?;
+        let commit = |batch: bms::Batch| {
+            batch.commit(self.bms_seals.as_ref().context("missing BMS sealer")?, Some(kept))
+        };
+        let verified_rows = match self.verified.take().context("NemoChonk accept without active step")? {
+            PendingAcceptance::Decode(batch) => return commit(batch),
+            PendingAcceptance::Verify { rows, staged } => {
+                if let Some(batch) = staged {
+                    commit(batch)?;
+                }
+                rows
+            }
+        };
         let active: Vec<&Kept> = kept
             .iter()
             .filter(|k| k.kept.is_some_and(|n| n > 0))
@@ -2941,7 +2967,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
     ) -> Result<DeviceLogits> {
         ensure!(
             self.verified.is_none(),
-            "NemoChonk speculative verify started before previous verify accepted"
+            "NemoChonk step started before previous acceptance"
         );
         ensure!(
             !self.graph_active,
@@ -2959,9 +2985,13 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
             .iter()
             .map(|(p, toks)| (p.slot, p.len, p.pages.as_slice(), toks.len()))
             .collect();
+        let pool = self.ranks[0].dsa.layout().pages();
+        let staged = self.bms_seals.as_ref()
+            .map(|_| bms::Batch::prepare(&seq_args, self.resolved.concurrency, pool))
+            .transpose()?;
         let tables = Tables::decode(
             &seq_args,
-            self.ranks[0].dsa.layout().pages(),
+            pool,
             self.resolved.context.div_ceil(PAGE),
         )?;
         ensure!(tables.rows() == step.rows, "NemoChonk verify row count mismatch");
@@ -3005,7 +3035,13 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         let head = self.head_rank();
         let out_logits = view(self.logits.buffer, 0, step.rows * self.cfg.vocab_size * 4)?;
         if speculative {
-            self.verified = Some(step.rows);
+            self.verified = Some(PendingAcceptance::Verify { rows: step.rows, staged });
+        } else if let Some(batch) = staged {
+            if step.mode == VerifyMode::Score {
+                batch.commit(self.bms_seals.as_ref().context("missing BMS sealer")?, None)?;
+            } else {
+                self.verified = Some(PendingAcceptance::Decode(batch));
+            }
         }
         Ok(DeviceLogits {
             ptr: out_logits.ptr,

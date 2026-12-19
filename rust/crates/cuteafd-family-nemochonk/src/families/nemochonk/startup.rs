@@ -1120,6 +1120,7 @@ pub(super) fn with_runtime<T>(
         cfg,
         &resolved,
         mounts,
+        None, // BMS writer banks and exact open-page restore are not mounted yet.
         RoutedExperts {
             trunk: trunk_experts,
             spark: spark_experts,

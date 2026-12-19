@@ -678,6 +678,17 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
             .adapter
             .verify_step(sequences, speculative, eager, self.cache.pool())?
             .context("NemoChonk decode/verify returned no logits")?;
+        if !speculative && !eager && self.adapter.shape().kv.dsa.bms_layout().is_some() {
+            // The raw golden path bypasses the scheduler's acceptance hook.
+            let mut first_row = 0;
+            let kept: Vec<_> = sequences.iter().map(|(p, tokens)| {
+                let rows = tokens.len();
+                let k = Kept { slot: p.slot, first_row, rows, kept: Some(rows) };
+                first_row += rows;
+                k
+            }).collect();
+            self.adapter.accept_raw(&kept, &[])?;
+        }
         let flat = logits.to_host(self.adapter.library())?;
         crate::shared::spark_waves::healthy()?;
         Ok(flat.chunks_exact(logits.vocab).map(<[f32]>::to_vec).collect())
