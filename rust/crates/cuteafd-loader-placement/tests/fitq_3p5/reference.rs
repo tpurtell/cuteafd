@@ -140,7 +140,7 @@ pub(crate) fn rotate(w: &mut [f32], suh: &[f32], svh: &[f32], rin: usize, rout: 
     let (inputs, outputs) = (suh.len(), svh.len());
     assert_eq!(w.len(), inputs * outputs);
     assert!(inputs % rin == 0 && outputs % rout == 0);
-    assert!(suh.iter().all(|&v| v.is_finite() && v != 0.0));
+    assert!(suh.iter().all(|&v| v.abs() == 1.0));
     assert!(svh.iter().all(|&v| matches!(v, -1.0 | 0.0 | 1.0)));
     for first in (0..inputs).step_by(rin) {
         for col in 0..outputs {

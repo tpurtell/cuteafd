@@ -115,11 +115,14 @@ pub fn check_payloads(
             crate::formats::dense_trellis::validate_fitq_row_scale(name, &bytes)?;
             continue;
         }
+        if suffix == "suh" {
+            crate::formats::dense_trellis::validate_fitq_input_signs(name, &bytes)?;
+            continue;
+        }
         for (i, pair) in bytes.chunks_exact(2).enumerate() {
             let word = u16::from_le_bytes([pair[0], pair[1]]);
             let magnitude = word & 0x7fff;
             let valid = match suffix {
-                "suh" => (0x0400..0x7c00).contains(&magnitude),
                 "svh" => matches!(magnitude, 0 | 0x3c00),
                 _ => false,
             };

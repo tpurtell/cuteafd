@@ -132,6 +132,7 @@ pub fn load_native_shard(stem: &str, module: &super::exl3_storage::Exl3Module,
         ensure!(matches!(checkpoint.bits, 4 | 6 | 8),
             "{stem}: dense FITQ supports K4/K6/K8 only (got K{})",
             super::exl3_storage::bits_tag(module.bits));
+        validate_fitq_input_signs(stem, &suh)?;
     }
     let mut shard = checkpoint.native_shard(side,rank,ranks)?;
     if module.codebook == super::exl3_storage::Exl3Codebook::Fitq {
@@ -144,6 +145,17 @@ pub fn load_native_shard(stem: &str, module: &super::exl3_storage::Exl3Module,
         shard.payload.extend_from_slice(&row_scale[2 * n0..2 * (n0 + local_n)]);
     }
     Ok(LoadedDenseTrellis { codebook: module.codebook, shard })
+}
+
+/// FITQ input sign records are F16 of exactly +-1: FITQ stores no per-channel input scales (MC-FITQ layout, section 1).
+pub fn validate_fitq_input_signs(stem: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    anyhow::ensure!(bytes.len() % 2 == 0, "{stem}.suh: odd F16 byte extent");
+    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+        let half = u16::from_le_bytes([pair[0], pair[1]]);
+        anyhow::ensure!(half & 0x7fff == 0x3c00,
+            "{stem}.suh[{index}]: FITQ input sign {half:#06x} is not +-1: FITQ stores no input-channel scales");
+    }
+    Ok(())
 }
 
 /// FITQ row scales are F16, finite and positive (MC-FITQ layout, section 2).
@@ -266,6 +278,8 @@ mod tests {
                         if let Some((at, value)) = scale { bytes[2 * at..2 * at + 2].copy_from_slice(&value.to_le_bytes()); }
                         bytes
                     }
+                    // Input signs +-1, as FITQ stores them; output signs are not checked at this load.
+                    "suh" => (0..meta.shape[0]).flat_map(|i| if i % 3 == 0 { 0xbc00u16 } else { 0x3c00 }.to_le_bytes()).collect(),
                     _ => (0..meta.shape[0] as u16).flat_map(u16::to_le_bytes).collect(),
                 };
                 Ok(crate::LoadedTensor { info: TensorInfo { name: name.into(), file: "fixture".into(),
@@ -319,6 +333,15 @@ mod tests {
                 let error = load_native_shard("fixture", &module, TrellisSide::Input, 1, 2,
                     |name| read(name, key as u32, Some((n - 1, bad)))).unwrap_err();
                 assert!(error.to_string().contains("fixture.fitq_srow[255]"), "{error}");
+            }
+            // FITQ stores no input-channel scales: an input sign other than +-1 refuses the load.
+            for bad in [0x4000u16, 0x3800, 0x0000, 0x7e00] {
+                let error = load_native_shard("fixture", &module, TrellisSide::Output, 0, 1, |name| {
+                    let mut tensor = read(name, key as u32, None)?;
+                    if name.ends_with(".suh") { tensor.bytes[10..12].copy_from_slice(&bad.to_le_bytes()); }
+                    Ok(tensor)
+                }).unwrap_err();
+                assert!(error.to_string().contains("fixture.suh[5]") && error.to_string().contains("not +-1"), "{error}");
             }
         }
     }

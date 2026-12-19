@@ -186,6 +186,8 @@ impl CoreWeightLayout {
             let name = format!("{stem}.fitq_srow");
             let row_scale = crate::shared::checkpoint_read::read_tensor(checkpoint, &name)?;
             cuteafd_loader_io::formats::dense_trellis::validate_fitq_row_scale(stem, &row_scale.bytes)?;
+            let signs = crate::shared::checkpoint_read::read_tensor(checkpoint, &format!("{stem}.suh"))?;
+            cuteafd_loader_io::formats::dense_trellis::validate_fitq_input_signs(stem, &signs.bytes)?;
             let mut lands = Vec::new();
             let mut bytes = 0;
             for span in bands {

@@ -271,6 +271,9 @@ fn native_k6_core_and_head_records_match_host_pack() -> Result<()> {
             let bytes = if tensor.meta.name.ends_with(book.marker()) { book.marker_value(6).to_le_bytes().to_vec() }
                 // Distinct finite positive F16 row scales (0x3c00 is 1.0).
                 else if tensor.meta.name.ends_with(".fitq_srow") { (0..256u16).flat_map(|i| (0x3c00 + i).to_le_bytes()).collect() }
+                // FITQ input signs are +-1 (FITQ stores no input-channel scales).
+                else if book == Exl3Codebook::Fitq && tensor.meta.name.ends_with(".suh") {
+                    (0..256u16).flat_map(|i| if i % 3 == 0 { 0xbc00u16 } else { 0x3c00 }.to_le_bytes()).collect() }
                 else { (0..tensor.meta.byte_length).map(|i| (i as u8).wrapping_mul(29) ^ tensor.meta.name.len() as u8).collect() };
             std::fs::File::options().write(true).open(root.path().join(&tensor.shard))?
                 .write_all_at(&bytes, tensor.meta.byte_offset)?;

@@ -340,16 +340,11 @@ step size. All five are within the limit for the change, 0.005 at K2 and 0.0025 
 The k23q2 package has no
 INT8 siblings and always prefills A16 (`package_exl3_aot.py build --fitq-q-a8` adds them for private
 qualification). Both need a
-SparkInfer pin that registers `FITQ_Q_WIDTHS`; the packager refuses older pins. Every FITQ code's `suh` may carry real input-channel scales
-(signs times per-channel magnitudes), which the kernels read as stored. MCQ writes signs alone for
-every routed expert, the same ones for a whole layer, so A8 prefill's shared FC1 rotation always
-applies. A core matrix stores its own scales only where they help on held-out text: they must
-lower the output error with exact inputs and must not raise it with the int8 prefill step
-(`quantization/README.md`). Older FITQp checkpoints with one shared gate / up vector per layer and
-each expert's own down scales, or the research `-PerExpertGU` ones with each expert's own gate and
-up scales, still load: the loader places each expert's `suh` in its own row of the rotation tables,
-the A16 kernels apply it per expert, and shared-rotation A8 prefill refuses per-expert gate / up
-scales at bind and names `EXL3_PREFILL=exact`.
+SparkInfer pin that registers `FITQ_Q_WIDTHS`; the packager refuses older pins. Every FITQ code's `suh` holds the
+input signs alone (+-1): FITQ stores no input-channel scales, and the dense FITQ loader refuses any other value. MCQ
+writes the same signs for every routed expert of a layer, so A8 prefill's shared FC1 rotation always applies. The
+loader still places each expert's `suh` in its own row of the rotation tables, and shared-rotation A8 prefill refuses
+experts whose gate / up records differ at bind and names `EXL3_PREFILL=exact`.
 
 Uniform MCG or MUL1 K3 checkpoints run on the K2/K3 package's K3 tier
 (`exl3-qwen4moe-k23`, `exl3-qwen4moe-k23-mul1`): the expert catalog prefers the [2, 3]
