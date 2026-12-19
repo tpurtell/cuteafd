@@ -5891,7 +5891,7 @@ def package_dir(scope):
     """The slot directory (under .cuteafd-wip/) a FAMILY:FORMAT scope ships as
     (scripts/build/build-wip-artifacts.sh), or None for scopes with no package."""
     family, fmt = scope.split(':', 1)
-    if fmt == 'fp8':
+    if fmt == 'fp8' or scope in ('nemochonk_nano:mxfp4', 'nemochonk_flash:mxfp4'):
         return 'fp8/fp8-' + family
     if fmt in ('nvfp4', 'nvfp4a4'):
         return f'fp8/fp8-{family}-nvfp4a4'

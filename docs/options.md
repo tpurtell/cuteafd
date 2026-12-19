@@ -854,7 +854,8 @@ Per-slot state is charged for all 64 decode slots, not the default concurrency.
 ### NemoChonk Nano
 
 The [Nano text qualification recipes](models/nemochonk.md) use one RTX,
-local experts and the original core.
+local experts and the original core. The [Flash qualification recipes](models/nemochonk.md#flash)
+use the original core and two Sparks with one RTX (min) or two RTX (max).
 `CONCURRENCY` accepts 1–64 and `DECODE_ROWS` accepts 64 or 128.
 `GQA_KV_CACHE` defaults to `fp8` and `DRAFT_KV_CACHE` to `bf16`. Both
 accept `fp8` and `bf16`. Keep `PREFIX_PARTIAL=off`. `SPECULATOR=auto`

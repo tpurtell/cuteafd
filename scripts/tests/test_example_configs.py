@@ -31,7 +31,7 @@ NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
                      "glm53-flash-exl3-k4-mc-mul1", "glm53-flash-fitqp-k4-mc",
                      "glm53-flash-exl3-k325-mc",
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
-QUALIFICATION = {"nemochonk-nano-mxfp4-min.config", "nemochonk-nano-mxfp4-max.config",
+QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano", "flash") for size in ("min", "max")),
                  "lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "ernie55-flash-exl3-k4-mc-min.config", "ernie55-flash-exl3-k4-mc-max.config",
                  "ergo-mxfp4-min.config", "ergo-mxfp4-max.config",

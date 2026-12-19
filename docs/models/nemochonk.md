@@ -1,4 +1,6 @@
-# NemoChonk Nano text qualification
+# NemoChonk text qualification
+
+## Nano
 
 The [min](../../examples/configs/nemochonk-nano-mxfp4-min.config) and
 [max](../../examples/configs/nemochonk-nano-mxfp4-max.config) recipes pin
@@ -13,6 +15,20 @@ Use the original consolidated snapshot with `params.json`,
 A coordinator build must include the Nano SM120 programs and the
 `fp8-nemochonk_nano` expert package. Confirm both before running a WIP slot.
 
+## Flash
+
+The [min](../../examples/configs/nemochonk-flash-mxfp4-min.config) and
+[max](../../examples/configs/nemochonk-flash-mxfp4-max.config) qualification
+recipes pin `mistralai/NemoChonk-Flash-422B-A24B-Preview` to
+`418b84aa0a1f4c912fe220f544f515a44b259389`. Min targets one RTX with
+16 sequences and 64 decode rows. Max targets two RTX with 64 sequences and
+128 decode rows. Both require two Sparks. Replace the placeholder hosts
+and RoCE addresses for a manual launch. Check that both WIP roles carry
+`fp8-nemochonk_flash` and that the coordinator includes the matching Flash
+SM120 programs. Live qualification and release cards are pending.
+
+## Shared settings
+
 The recipes use the original BF16 core, FP8 trunk DSA cache, BF16 draft
 cache. Auto speculation selects three MTP steps when the
 checkpoint contains the weights. Keep `PREFIX_PARTIAL=off` for exact GDP
@@ -21,7 +37,7 @@ frontiers. See [launch options](../options.md#nemochonk-nano).
 ## Shared gates
 
 Run [the gate recipes](../../scripts/bench/kits/gate/matrix-nemochonk.json)
-through [wip-cards](../wip-cards.md) with matched prompts on the same GPU.
+through [wip-cards](../wip-cards.md) with matched prompts on the same hardware for each comparison.
 Inspect baseline `cache_exact` and `spec_lossless`, all ten
 `spec_lossless_set` cases, `structured` and `tool_eval`. The max recipe runs
 the concurrency ladder. Each pass must include a successful C64
@@ -38,7 +54,7 @@ device restores. Check whole-prompt hits, repeated replies, turn reuse and
 idle page and mark counts after cancellation. Differences from cache-off
 replies are informational.
 
-For prefill invariance, use the same sealed coordinator slot in both arms.
+For Nano prefill invariance, use the same sealed coordinator slot in both arms.
 Set `SLOT` to `INSTANCE:SLOT` and `PROMPTS` to the absolute path of the
 checkpoint's reference prompts JSON. Include a prompt longer than 3072
 tokens to exercise a full three-wave span and a tail.

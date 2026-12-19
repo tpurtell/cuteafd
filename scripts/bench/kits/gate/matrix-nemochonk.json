@@ -33,6 +33,47 @@
         "ADDR": "127.0.0.1:8897",
         "COORDINATOR_GPUS": "1"
       }
+    },
+    {
+      "name": "nemochonk-flash-mxfp4-min",
+      "family": "nemochonk",
+      "config": "examples/configs/nemochonk-flash-mxfp4-min.config",
+      "gpus": [
+        1
+      ],
+      "sparks": [
+        "ostrich",
+        "dodo"
+      ],
+      "set": {
+        "ADDR": "127.0.0.1:8898",
+        "EXPERT_PORT": "19898",
+        "COORDINATOR_GPUS": "1",
+        "SPARK_0_HOST": "ostrich",
+        "SPARK_1_HOST": "dodo"
+      }
+    },
+    {
+      "name": "nemochonk-flash-mxfp4-max",
+      "require_c64": {"decode_rows": 128},
+      "profile": "panels:baseline,spec_lossless_set,concurrency,structured,tool_eval",
+      "family": "nemochonk",
+      "config": "examples/configs/nemochonk-flash-mxfp4-max.config",
+      "gpus": [
+        0,
+        1
+      ],
+      "sparks": [
+        "ostrich",
+        "dodo"
+      ],
+      "set": {
+        "ADDR": "127.0.0.1:8899",
+        "EXPERT_PORT": "19899",
+        "COORDINATOR_GPUS": "0,1",
+        "SPARK_0_HOST": "ostrich",
+        "SPARK_1_HOST": "dodo"
+      }
     }
   ]
 }
