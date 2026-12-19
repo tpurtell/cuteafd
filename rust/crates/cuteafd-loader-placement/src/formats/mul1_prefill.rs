@@ -64,15 +64,22 @@ pub fn launch(program: impl Into<String>, scalars: &[usize], scratch: Vec<(&'sta
     Launch { program: program.into(), scalars: scalars.iter().map(|&value| value as i32).collect(), scratch, slice: None }
 }
 
-/// Split-K slots the prefill GEMM writes: two per CTA that works on the split last wave.
-pub fn partial_bytes(k: usize, blocks: usize, rows: usize, tile: usize, sms: usize) -> usize {
-    let (inputs, total) = (k / 128, rows.div_ceil(tile) * blocks);
-    let (waves, tail) = (total / sms, total % sms);
-    let split = if tail == 0 || inputs < 2 { 0 }
-        else if waves == 0 { if 4 * tail < 3 * sms { total } else { 0 } }
-        else if (inputs >= 32 && waves <= 4 && 4 * tail < 3 * sms) || (inputs >= 24 && 2 * tail < sms) { tail }
-        else { 0 };
-    2 * sms.min(split * inputs.min(6)) * tile * 128 * 4
+/// Whether the prefill GEMM splits the K range of its last wave's tiles over `total` tiles on `ctas` CTAs
+/// (`_v41_routes._splits`, the rule of its run()). `inputs` is K / 128.
+pub fn splits(inputs: usize, total: usize, ctas: usize) -> bool {
+    let (waves, tail) = (total / ctas, total % ctas);
+    if tail == 0 || inputs < 2 { return false; }
+    if waves == 0 { return 4 * tail < 3 * ctas; }
+    inputs >= 24 && ((waves <= 4 && inputs >= 32 && 4 * tail < 3 * ctas) || 2 * tail < ctas)
+}
+
+/// The prefill GEMM's `sms` scalar (`_v41_routes._unsplit_sms`): the most CTAs, at most `sms`, on which it splits no
+/// tile's K range. Every tile then accumulates its whole K in order whatever the row count, so a row's result never
+/// depends on the rows that share its launch (a split last wave rounds differently, #1025), and no split-K slot is
+/// written.
+pub fn unsplit_sms(inputs: usize, blocks: usize, rows: usize, tile: usize, sms: usize) -> usize {
+    let total = rows.div_ceil(tile) * blocks;
+    (1..=sms.min(total)).rev().find(|&ctas| !splits(inputs, total, ctas)).unwrap_or(1)
 }
 
 /// The swizzle magnitude; the GEMM takes it negated for block-major order.
@@ -80,30 +87,27 @@ fn swizzle(blocks: usize, tiles: usize, sms: usize) -> usize {
     if blocks <= 12 { blocks.clamp(1, 4) } else { (sms / tiles).clamp(4, 16) }
 }
 
-/// Tile mode (0: 256 rows a tile, 1: 128), swizzle and split-K bytes of the 16-bit prefill GEMM
+/// Tile mode (0: 256 rows a tile, 1: 128), swizzle and `sms` scalar ([`unsplit_sms`]) of the 16-bit prefill GEMM
 /// (`_v41_routes._prefill_tiles`).
 pub fn prefill_tiles(k: usize, blocks: usize, rows: usize, sms: usize, wo_a: bool) -> (usize, i64, usize) {
     let (wide, narrow) = (rows.div_ceil(256), rows.div_ceil(128));
-    let partial = partial_bytes(k, blocks, rows, 256, sms);
     let order = |tiles| -(if wo_a { 8 } else { swizzle(blocks, tiles, sms) } as i64);
     if rows >= 256 && 5 * (256 * wide - rows) <= rows && wide * blocks >= sms
-        && (k >= 2304 || wo_a || wide * blocks >= 4 * sms)
-        // Never more split-K scratch than tiles of 128 rows can take.
-        && partial <= 2 * sms * 128 * 128 * 4 {
-        return (0, order(wide), partial);
+        && (k >= 2304 || wo_a || wide * blocks >= 4 * sms) {
+        return (0, order(wide), unsplit_sms(k / 128, blocks, rows, 256, sms));
     }
-    (1, order(narrow), partial_bytes(k, blocks, rows, 128, sms))
+    (1, order(narrow), unsplit_sms(k / 128, blocks, rows, 128, sms))
 }
 
-/// Tile mode (0: 192 rows a tile, the fixed `192x128_sk`; 1: 128; 2: 64 below 128 rows), swizzle and split-K bytes of
-/// the INT8 prefill GEMM (`_v41_routes._prefill_tiles_a8`).
+/// Tile mode (0: 192 rows a tile, the fixed `192x128_sk`; 1: 128; 2: 64 below 128 rows, which never splits), swizzle
+/// and `sms` scalar ([`unsplit_sms`]) of the INT8 prefill GEMM (`_v41_routes._prefill_tiles_a8`).
 pub fn prefill_tiles_a8(k: usize, blocks: usize, rows: usize, bits: usize, sms: usize, wo_a: bool) -> (usize, i64, usize) {
-    if rows < 128 { return (2, 4, 0); }
+    if rows < 128 { return (2, 4, sms); }
     let (m192, m128) = (rows.div_ceil(192), rows.div_ceil(128));
     let wide = !wo_a && bits >= 5 && rows >= 192 && 100 * (192 * m192 - rows) <= 8 * rows
         && m192 * blocks >= 2 * sms && (k >= 4096 || m192 * blocks >= 4 * sms);
     let (mode, tiles, tile) = if wide { (0, m192, 192) } else { (1, m128, 128) };
-    (mode, -(if wo_a { 8 } else { swizzle(blocks, tiles, sms) } as i64), partial_bytes(k, blocks, rows, tile, sms))
+    (mode, -(if wo_a { 8 } else { swizzle(blocks, tiles, sms) } as i64), unsplit_sms(k / 128, blocks, rows, tile, sms))
 }
 
 /// `(first output block, blocks)` per launch: equal bands, each at most one wave of tiles and the weight budget.
@@ -114,10 +118,10 @@ pub fn unpacked_bands(k: usize, n: usize, rows: usize, sms: usize) -> Vec<(usize
     (0..blocks).step_by(count).map(|first| (first, count.min(blocks - first))).collect()
 }
 
-/// The GEMM over rows its input program prepared.
-pub fn gemm(program: String, [k, n]: [usize; 2], first: usize, rows: usize, sms: usize, (mode, swizzle, _): (usize, i64, usize),
+/// The GEMM over rows its input program prepared, on the CTAs of its tile choice (`ctas`, at most `sms`).
+pub fn gemm(program: String, [k, n]: [usize; 2], first: usize, rows: usize, sms: usize, (mode, swizzle, ctas): (usize, i64, usize),
     scratch: Vec<(&'static str, usize, usize)>) -> Launch {
-    let mut out = launch(program, &[rows, k, n, first, sms, 4 * sms, mode], scratch);
+    let mut out = launch(program, &[rows, k, n, first, ctas, 4 * sms, mode], scratch);
     out.scalars.push(swizzle as i32);
     out
 }
@@ -127,6 +131,15 @@ impl Dense {
         ensure!(k > 0 && n > 0 && k % 128 == 0 && n % 128 == 0 && matches!(bits, 3 | 4 | 5 | 6 | 8) && matches!(side, 1 | 2),
             "MUL1 dense prefill takes 128-multiple K{k} N{n}, 3/4/5/6/8 bits and side 1 or 2 (bits {bits}, side {side})");
         Ok(Self { k, n, bits, side, output })
+    }
+
+    /// Whether this matrix prefills on these programs rather than on the exact chain: one fixed choice per shape and
+    /// precision, never by row count, because the two never agree bit for bit (each is invariant to the rows beside a
+    /// row on its own). INT8 always wins (#1025: 28-42% a layer at 4096 rows on the RTX PRO 6000). At 16 bits the
+    /// programs win where the output is at least as wide as the input; the exact chain's split-K wins on the tall
+    /// matrices (o, down, q_a, kv_a: up to 21% slower here at 4096 rows), measured with no split-K on 188 SMs.
+    pub fn routes(self, precision: Precision) -> bool {
+        precision == Precision::A8 || self.n >= self.k
     }
 
     /// The launches of a prefill unit of `rows` rows, in order.
@@ -152,7 +165,7 @@ impl Dense {
             }
         }
         let tiles = prefill_tiles(k, blocks, rows, sms, false);
-        let scratch = pack([("rot", rows * k * 2), ("partial", tiles.2)]);
+        let scratch = pack([("rot", rows * k * 2), ("partial", 0)]);
         vec![launch("v41_h128_ingress_bf16", &[rows, k, limit], vec![scratch[0]]),
             gemm(format!("v41_prefill_a16_k{bits}_s{side}_{dtype}"), [k, n], 0, rows, sms, tiles, scratch)]
     }
@@ -160,7 +173,7 @@ impl Dense {
     fn launches_a8(self, rows: usize, sms: usize) -> Vec<Launch> {
         let Self { k, n, bits, side, output } = self;
         let tiles = prefill_tiles_a8(k, n / 128, rows, bits, sms, false);
-        let scratch = pack([("aq", rows * k), ("asc", rows * k / 128 * 4), ("partial", tiles.2)]);
+        let scratch = pack([("aq", rows * k), ("asc", rows * k / 128 * 4), ("partial", 0)]);
         vec![launch("v41_h128_quant_a8", &[rows, k, 4 * sms], scratch[..2].to_vec()),
             gemm(format!("v41_prefill_a8_k{bits}_s{side}_{}", output.as_str()), [k, n], 0, rows, sms, tiles, scratch)]
     }
@@ -285,7 +298,7 @@ mod tests {
         (4096, 1536, 6, 1, Output::F32), (4096, 4096, 6, 2, Output::Bf16)];
 
     /// Programs, scalars and scratch of every launch at every row count on both SM counts, A16 and A8: digests of
-    /// SparkInfer's Python rule (`_v41_routes.dense_launches` / `dense_launches_a8` at ea3258c57e90), same line format.
+    /// SparkInfer's Python rule (`_v41_routes.dense_launches` / `dense_launches_a8` with no split-K, SparkInfer 595f6e0453), same line format.
     #[test]
     fn the_port_launches_what_sparkinfer_does() {
         for (precision, expected) in [(Precision::A16, PYTHON_A16), (Precision::A8, PYTHON_A8)] {
@@ -294,8 +307,8 @@ mod tests {
             assert_eq!(digest(launches), expected, "{precision:?}");
         }
     }
-    const PYTHON_A16: (usize, u64) = (628_266, 0xa0cd_cc69_be13_cc06);
-    const PYTHON_A8: (usize, u64) = (229_376, 0xd30f_6f32_bc74_e767);
+    const PYTHON_A16: (usize, u64) = (628_266, 0xbbd1_2782_af21_a11c);
+    const PYTHON_A8: (usize, u64) = (229_376, 0xea9b_3a46_2515_0f22);
 
     #[test]
     fn one_scratch_serves_every_launch_of_every_matrix_of_an_owner() -> Result<()> {

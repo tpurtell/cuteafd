@@ -34,10 +34,10 @@ pub struct CoreRankLayout {
     pub body: Vec<CoreWeightLayout>,
     pub stages: Option<[CoreStageLayout; 2]>,
     pub decode: Option<ProjectionScratchLayout>,
-    /// The prefill slot's exact-chain scratch; `None` where [`Self::mul1_prefill`] runs its matrices.
+    /// The prefill slot's exact-chain scratch, of the matrices [`Self::mul1_prefill`] does not run.
     pub prefill: Option<ProjectionScratchLayout>,
-    /// SM120 MUL1 prefill (#912 Track 2): one owner runs every matrix of a prefill slot whose body is all MUL1 over
-    /// 128-wide rotations, when the package has the programs. Split-input matrices leave their raw F32 partial in the
+    /// SM120 MUL1 prefill (#912 Track 2, #1025): one owner runs the matrices that route ([`Dense::routes`]) of a prefill
+    /// slot whose body is all MUL1 over 128-wide rotations, when the package has the programs. Split-input matrices leave their raw F32 partial in the
     /// owner's result rows for the exchange.
     pub mul1_prefill: Option<OwnerLayout>,
     pub target_head: Option<ProjectionScratchLayout>,
@@ -259,15 +259,21 @@ impl CoreCharges {
         };
         // A body all MUL1 over 128-wide rotations prefills on the shared MUL1 programs where the package has them. A
         // package without them keeps the exact chain at 16 bits; INT8 has no such fallback.
+        // Of those, the matrices of shapes that route ([`Dense::routes`]); the rest keep the exact chain.
+        let precision = if prefill.mul1 == Policy::Int8 { Precision::A8 } else { Precision::A16 };
+        let routed = |w: &CoreWeightLayout| -> Result<Option<Dense>> {
+            let matrix = if w.side == TrellisSide::Input {
+                Dense::new(w.shape[1], w.shape[0], w.width(), 2, Output::RawF32)?
+            } else {
+                Dense::new(w.shape[1], w.shape[0], w.width(), 1, Output::Bf16)?
+            };
+            Ok(matrix.routes(precision).then_some(matrix))
+        };
         let mut mul1_route = |body: &[CoreWeightLayout], sms: usize| -> Result<Option<OwnerLayout>> {
             if body.is_empty() || body.iter().any(|w| w.codebook != cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
                 || w.rotation != 128) { return Ok(None); }
-            let matrices = body.iter().map(|w| if w.side == TrellisSide::Input {
-                Dense::new(w.shape[1], w.shape[0], w.width(), 2, Output::RawF32)
-            } else {
-                Dense::new(w.shape[1], w.shape[0], w.width(), 1, Output::Bf16)
-            }).collect::<Result<Vec<_>>>()?;
-            let precision = if prefill.mul1 == Policy::Int8 { Precision::A8 } else { Precision::A16 };
+            let matrices = body.iter().map(routed).filter_map(Result::transpose).collect::<Result<Vec<_>>>()?;
+            if matrices.is_empty() { return Ok(None); }
             let layout = OwnerLayout::new(matrices, unit, sms, precision)?;
             if !mul1_prefill::package_has(manifest, &layout) {
                 ensure!(precision == Precision::A16, "int8 prefill: the dense trellis package has no MUL1 A8 prefill \
@@ -285,7 +291,11 @@ impl CoreCharges {
                 CoreStageLayout::new(cfg, unit, ranks, owned, scratch(rank, false)?)?]) };
             let mul1_prefill = mul1_route(&body, sms[rank])?;
             let decode = projection(&body, decode_rows, false)?;
-            let prefill = if mul1_prefill.is_some() { None } else { projection(&body, unit, true)? };
+            let prefill = if mul1_prefill.is_some() {
+                let chain = body.iter().filter_map(|w| match routed(w) { Ok(Some(_)) => None, Ok(None) => Some(Ok(w.clone())),
+                    Err(error) => Some(Err(error)) }).collect::<Result<Vec<_>>>()?;
+                projection(&chain, unit, true)?
+            } else { projection(&body, unit, true)? };
             let target_head = if rank == 0 { head_scratch(decode_rows)? } else { None };
             let draft_head = if rank == 0 { draft_rows.map(head_scratch).transpose()?.flatten() } else { None };
             let mut allocations = Vec::new();

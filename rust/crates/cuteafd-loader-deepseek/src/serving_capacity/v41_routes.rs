@@ -377,7 +377,7 @@ fn wo_a_launches(bits: usize, rows: usize, sms: usize) -> Vec<Launch> {
     for first in (0..rows).step_by(WO_A_CHUNK_ROWS) {
         let chunk = WO_A_CHUNK_ROWS.min(rows - first);
         let tiles = prefill_tiles(slice_k, SLICES * slice_n / 128, chunk, sms, true);
-        let scratch = pack([("rot", SLICES * chunk * slice_k * 2), ("partial", tiles.2)]);
+        let scratch = pack([("rot", SLICES * chunk * slice_k * 2), ("partial", 0)]);
         out.push(launch("v41_wo_a_ingress_bf16", &[first, chunk, limit], vec![("rot", scratch[0].1, scratch[0].2)]));
         out.push(prefill(format!("v41_prefill_a16_k{bits}_wo_a"), [slice_k, SLICES * slice_n], first, chunk, sms, tiles, scratch));
     }
@@ -399,7 +399,7 @@ mod tests {
         [2304, 5120, 5, 1], [1152, 5120, 5, 2], [15360, 5120, 4, 1], [15360, 5120, 3, 1]];
 
     /// Programs, scalars and scratch of every launch at every row count: one digest, matching SparkInfer's Python rule
-    /// (`_v41_routes.py`) verbatim (`#938` removed tile mode 2 from `_prefill_tiles`).
+    /// (`_v41_routes.py`) verbatim (`#938` removed tile mode 2 from `_prefill_tiles`; #1025 runs the GEMMs with no split-K).
     #[test]
     fn the_port_launches_what_sparkinfer_does() {
         let (mut digest, mut lines) = (0xcbf2_9ce4_8422_2325u64, 0);
@@ -416,7 +416,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((lines, digest), (1_789_386, 0xdaef_1957_0486_9b73));
+        assert_eq!((lines, digest), (1_789_386, 0xf837_65ae_c41a_cf1a));
     }
 
     /// What every launch tells the 16-bit prefill GEMM, whichever rule chose it.
@@ -442,7 +442,8 @@ mod tests {
     fn one_scratch_serves_every_matrix_of_an_owner() -> Result<()> {
         let query = [dense(5120, 1280, 5, 1), dense(1280, 32768, 5, 1)];
         let output = [Matrix::WoA { bits: 5 }, dense(8192, 5120, 5, 1)];
-        for (rows, bytes) in [(64, 12582912), (128, 25165824), (2048, 66519040), (2752, 78659584), (4096, 78659584)] {
+        // No split-K slots from 129 rows on (#1025): the 768-row prefill chunks hold the rotated rows only.
+        for (rows, bytes) in [(64, 12582912), (128, 25165824), (2048, 62930944), (2752, 78659584), (4096, 78659584)] {
             assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Prefill), 188)?, bytes, "wo_a at {rows} rows");
             assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Decode), 188)?, bytes.min(25165824), "wo_a decoding {rows} rows");
         }

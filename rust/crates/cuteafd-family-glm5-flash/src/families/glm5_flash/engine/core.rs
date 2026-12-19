@@ -43,7 +43,13 @@ fn retained_bytes(rows: usize, hidden: usize) -> Result<usize> {
     rows.checked_mul(hidden).and_then(|n| n.checked_mul(2)).context("Flash K6 retained extent overflow")
 }
 
-/// A slot's projection scratch: the exact chain's, or for a prefill slot on the shared MUL1 programs their owner.
+/// The MUL1 matrix a split-input weight (raw F32 partial) or a whole one (BF16 rows) is on the MUL1 prefill programs.
+fn route_matrix(weights: &CoreWeights<'_>) -> Option<Dense> {
+    mul1_prefill::matrix(weights, if weights.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input
+        { Output::RawF32 } else { Output::Bf16 })
+}
+
+/// A slot's projection scratch: the exact chain's, and for a prefill slot on the shared MUL1 programs their owner.
 struct Scratch<'a> { projection: Option<ProjectionScratch<'a>>, mul1: Option<Mul1Prefill<'a>>, rows: usize,
     stages: BTreeMap<&'static str, Allocation<'a>> }
 impl Scratch<'_> {
@@ -93,13 +99,13 @@ impl<'a> Rank<'a> {
             };
             let rows = if index == 0 { engine.decode_rows } else { engine.prefill_rows };
             let owner = admission.mul1_prefill.as_ref().filter(|_| index == 1);
+            // The owner runs the matrices of shapes that route; the exact chain the rest.
+            let routed = |weights: &CoreWeights<'_>| owner.and_then(|owner| route_matrix(weights).filter(|m| m.routes(owner.precision)));
             let mul1 = owner.map(|owner| -> Result<Mul1Prefill<'a>> {
                 // The matrices, this GPU's SM count and the activations must make the admitted owner, byte for byte.
-                let matrices = layers.iter().flat_map(|l| l.core.values()).map(|weights| {
-                    let output = if weights.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input
-                        { Output::RawF32 } else { Output::Bf16 };
-                    mul1_prefill::matrix(weights, output).context("Flash MUL1 prefill slot holds a matrix of another codebook")
-                }).collect::<Result<Vec<Dense>>>()?;
+                ensure!(layers.iter().flat_map(|l| l.core.values()).all(|weights| route_matrix(weights).is_some()),
+                    "Flash MUL1 prefill slot holds a matrix of another codebook");
+                let matrices = layers.iter().flat_map(|l| l.core.values()).filter_map(|weights| routed(weights)).collect::<Vec<Dense>>();
                 let actual = OwnerLayout::new(matrices, rows, device.run(|| engine.library.sm_count())?, owner.precision)?;
                 ensure!(actual == *owner, "Flash loaded/admitted MUL1 prefill owner differs: {actual:?} vs {owner:?}");
                 Mul1Prefill::new(engine.programs, Mul1PrefillScratch::allocate(device, &actual,
@@ -107,7 +113,7 @@ impl<'a> Rank<'a> {
             }).transpose()?;
             let expected = if index == 0 { admission.decode.as_ref() } else { admission.prefill.as_ref() };
             let mut actual: Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout> = None;
-            for weights in layers.iter().flat_map(|l| l.core.values()).filter(|_| mul1.is_none()) {
+            for weights in layers.iter().flat_map(|l| l.core.values()).filter(|weights| routed(weights).is_none()) {
                 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
                 let program = &projections[&key(weights)].program;
                 // The prefill slot carries the bound A8 programs' capacity scratch (decode never
@@ -441,7 +447,10 @@ impl<'a> GlmfEngine<'a> {
         input: Buffer, rows: usize, plane: usize, cap: &str, mut mix: Option<Buffer>) -> Result<()> {
         let mut held = None;
         for &(name, output) in matrices {
-            let class = self.rotated_class(rank, layer, name, rows, cap)?;
+            // A matrix on the MUL1 prefill programs rotates its own rows and leaves none for a neighbour.
+            let routed = self.active_step_header(rank).is_none() && w.core.as_ref().and_then(|slot| slot.scratch.mul1.as_ref())
+                .zip(layer.core.get(name).and_then(route_matrix)).is_some_and(|(mul1, matrix)| mul1.runs(matrix));
+            let class = if routed { None } else { self.rotated_class(rank, layer, name, rows, cap)? };
             let step = match mix.take() {
                 Some(mix) => InputStep::RotateAndMix(mix),
                 None if class.is_some() && class == held => InputStep::Reuse,
@@ -521,7 +530,9 @@ impl<'a> GlmfEngine<'a> {
         let a8 = !is_decode(cap) && step_header.is_none() && projection.has_a8();
         // The shared MUL1 prefill programs, by phase too: the prefill slot holds their owner. They rotate for themselves
         // and leave no rows behind for the next matrix.
-        if let Some(mul1) = slot.scratch.mul1.as_ref().filter(|_| step_header.is_none()) {
+        let routed = slot.scratch.mul1.as_ref().filter(|_| step_header.is_none())
+            .filter(|mul1| route_matrix(weights).is_some_and(|matrix| mul1.runs(matrix)));
+        if let Some(mul1) = routed {
             ensure!(!matches!(step, InputStep::RotateAndMix(_)), "{name}: MUL1 prefill stores no input mix");
             return self.on(rank, || {
                 if weights.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input {
