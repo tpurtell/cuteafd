@@ -1335,20 +1335,30 @@ mod tests {
                 for (old, new) in before.ranks.iter().zip(&after.ranks) {
                     assert!(old.mul1_prefill.is_none() && old.prefill.is_some());
                     let owner = new.mul1_prefill.as_ref().expect("a MUL1 body prefills on the shared programs");
-                    assert!(new.prefill.is_none() && owner.precision == Precision::A16 && owner.capacity == 4096);
+                    assert!(owner.precision == Precision::A16 && owner.capacity == 4096);
+                    // The owner runs the shapes that route; the exact chain keeps the tall ones (o, down, q_a, kv_a).
+                    assert!(owner.matrices.iter().all(|m| m.routes(Precision::A16)) && !owner.matrices.is_empty());
+                    let tall = new.body.iter().any(|w| w.shape[1] > w.shape[0]);
+                    assert_eq!(new.prefill.is_some(), tall, "{bits} {ranks} RTX");
                     assert_eq!((&new.decode, &new.stages, &new.target_head), (&old.decode, &old.stages, &old.target_head));
                     let split = new.body.iter().any(|w| w.side == TrellisSide::Input);
                     assert_eq!(split, ranks == 2, "{bits} {ranks} RTX");
-                    assert_eq!(owner.matrices.iter().any(|m| m.output == Output::RawF32), split);
-                    assert_eq!(owner.bytes()?.iter().any(|(name, _)| *name == mul1_prefill::RESULT), split);
+                    let split_routes = new.body.iter().any(|w| w.side == TrellisSide::Input && w.shape[0] >= w.shape[1]);
+                    assert_eq!(owner.matrices.iter().any(|m| m.output == Output::RawF32), split_routes);
+                    assert_eq!(owner.bytes()?.iter().any(|(name, _)| *name == mul1_prefill::RESULT), split_routes);
                     assert_eq!(new.allocations.iter().sum::<u64>(), new.owned_bytes(cfg.hidden)?);
-                    assert!(new.bytes(cfg.hidden)? < old.bytes(cfg.hidden)?, "{bits} {ranks} RTX: the route costs more than the chain");
+
                 }
                 assert!(after.ranks[0].mul1_prefill.as_ref().unwrap().programs().iter()
                     .all(|name| after.programs.contains(&format!("dense_trellis_k6_{name}"))));
                 assert!(!after.programs.iter().any(|name| name.contains("_a8_")), "A16 binds no INT8 program");
                 let a8 = charge(&routed, "core:int8,rtx:exact".parse().map_err(anyhow::Error::msg)?)?;
-                assert!(a8.ranks.iter().all(|rank| rank.mul1_prefill.as_ref().unwrap().precision == Precision::A8));
+                assert!(a8.ranks.iter().all(|rank| rank.mul1_prefill.as_ref().unwrap().precision == Precision::A8 && rank.prefill.is_none()),
+                    "INT8 routes every matrix");
+                // A slot whose matrices all route holds less than the exact chain's prefill scratch.
+                for (old, new) in before.ranks.iter().zip(&a8.ranks) {
+                    assert!(new.bytes(cfg.hidden)? < old.bytes(cfg.hidden)?, "{bits} {ranks} RTX: INT8 holds more than the chain");
+                }
                 assert!(a8.programs.iter().any(|name| name.starts_with("dense_trellis_k6_v41_prefill_a8_")));
                 assert_eq!(charge(&routed, Request::Exact)?, after);
                 let refused = format!("{:#}", charge(&chain, "core:int8".parse().map_err(anyhow::Error::msg)?).unwrap_err());

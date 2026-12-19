@@ -124,15 +124,20 @@ impl CoreStageLayout {
 pub enum SlotScratch {
     /// The exact chain (input, core, output program) of every projection over one merged scratch.
     Chain(ProjectionScratchLayout),
-    /// SM120 MUL1 prefill (#912 Track 2): one scratch and one counter buffer serve every matrix of the slot. Prefill
-    /// slots of a body that is all MUL1 over 128-wide rotations, when the package has the programs.
-    Mul1(OwnerLayout),
+    /// SM120 MUL1 prefill (#912 Track 2, #1025): one scratch and one counter buffer serve every matrix of the slot that
+    /// [`Dense::routes`]; the rest keep the exact chain over `chain`. Prefill slots of a body that is all MUL1 over
+    /// 128-wide rotations, when the package has the programs.
+    Mul1 { owner: OwnerLayout, chain: Option<ProjectionScratchLayout> },
 }
 
 impl SlotScratch {
-    /// The chain's merged projection scratch (`None` for a MUL1 prefill slot).
+    /// The exact chain's merged projection scratch, of every matrix the slot runs on it.
     pub fn chain(&self) -> Option<&ProjectionScratchLayout> {
-        match self { Self::Chain(layout) => Some(layout), Self::Mul1(_) => None }
+        match self { Self::Chain(layout) => Some(layout), Self::Mul1 { chain, .. } => chain.as_ref() }
+    }
+    /// The MUL1 prefill owner of the slot.
+    pub fn mul1(&self) -> Option<&OwnerLayout> {
+        match self { Self::Chain(_) => None, Self::Mul1 { owner, .. } => Some(owner) }
     }
 }
 
@@ -156,13 +161,13 @@ impl CoreRankLayout {
         let mut out = Vec::new();
         for (phase, (stages, projection)) in ["decode", "prefill"].into_iter()
             .zip(self.stages.iter().zip(&self.projections)) {
-            match projection {
-                SlotScratch::Chain(projection) => for (owner, bytes) in projection.storage()?.owners {
+            if let Some(chain) = projection.chain() {
+                for (owner, bytes) in chain.storage()?.owners {
                     out.push((format!("{phase}.projection.{}", owner.replace(' ', "-")), bytes as u64));
-                },
-                SlotScratch::Mul1(owner) => for (owner, bytes) in owner.bytes()? {
-                    out.push((format!("{phase}.{owner}"), bytes as u64));
-                },
+                }
+            }
+            if let Some(owner) = projection.mul1() {
+                for (owner, bytes) in owner.bytes()? { out.push((format!("{phase}.{owner}"), bytes as u64)); }
             }
             for (&stage, &bytes) in &stages.extents {
                 out.push((format!("{phase}.stage.{stage}"), bytes as u64));
@@ -307,14 +312,19 @@ impl CoreCharges {
                 }
             })
             .transpose();
-        // A body all MUL1 over 128-wide rotations prefills on the shared MUL1 programs where the package has them. A
-        // package without them keeps the exact chain at 16 bits; INT8 has no such fallback.
+        // A body all MUL1 over 128-wide rotations prefills on the shared MUL1 programs where the package has them: the
+        // matrices of shapes that route ([`Dense::routes`]); the rest keep the exact chain. A package without the
+        // programs keeps the exact chain at 16 bits; INT8 has no such fallback.
         let mut mul1_programs = BTreeSet::new();
+        let precision = if prefill.mul1 == Policy::Int8 { Precision::A8 } else { Precision::A16 };
+        let routed = |w: &CoreWeightLayout| -> Result<Option<Dense>> {
+            let matrix = Dense::new(w.shape[1], w.shape[0], w.width(), 1, Output::Bf16)?;
+            Ok(matrix.routes(precision).then_some(matrix))
+        };
         let mut mul1_route = |body: &[CoreWeightLayout], sms: usize| -> Result<Option<OwnerLayout>> {
             if body.iter().any(|w| w.codebook != Exl3Codebook::Mul1 || w.rotation != 128) { return Ok(None); }
-            let matrices = body.iter().map(|w| Dense::new(w.shape[1], w.shape[0], w.width(), 1, Output::Bf16))
-                .collect::<Result<Vec<_>>>()?;
-            let precision = if prefill.mul1 == Policy::Int8 { Precision::A8 } else { Precision::A16 };
+            let matrices = body.iter().map(routed).filter_map(Result::transpose).collect::<Result<Vec<_>>>()?;
+            if matrices.is_empty() { return Ok(None); }
             let layout = OwnerLayout::new(matrices, prefill_rows, sms, precision)?;
             if !mul1_prefill::package_has(manifest, &layout) {
                 ensure!(precision == Precision::A16, "int8 prefill: the dense trellis package has no MUL1 A8 prefill \
@@ -326,7 +336,11 @@ impl CoreCharges {
         };
         let ranks = bodies.into_iter().enumerate().map(|(rank, body)| -> Result<CoreRankLayout> {
             let prefill = match mul1_route(&body, sms[rank])? {
-                Some(owner) => SlotScratch::Mul1(owner),
+                Some(owner) => {
+                    let chain = body.iter().filter_map(|w| match routed(w) { Ok(Some(_)) => None, Ok(None) => Some(Ok(w.clone())),
+                        Err(error) => Some(Err(error)) }).collect::<Result<Vec<_>>>()?;
+                    SlotScratch::Mul1 { owner, chain: (!chain.is_empty()).then(|| projection(&chain, prefill_rows, true)).transpose()? }
+                }
                 None => SlotScratch::Chain(projection(&body, prefill_rows, true)?),
             };
             Ok(CoreRankLayout {
@@ -623,14 +637,16 @@ mod tests {
         routed["families"]["dense_trellis_k6"]["v41_programs"] = serde_json::json!(names);
         let charge = |manifest: &serde_json::Value, request: Request, prefill_rows: usize| CoreCharges::from_package(&cfg,
             SplitCore::Trellis(&core), &[0], 1, 64, prefill_rows, None, request.core_prefill(), &[188], manifest);
-        let a16_owner = OwnerLayout::new(vec![Dense::new(2048, 8192, 6, 1, Output::Bf16)?, Dense::new(4096, 2048, 6, 1, Output::Bf16)?,
-            Dense::new(512, 2048, 6, 1, Output::Bf16)?], 4096, 188, Precision::A16)?;
+        // At 16 bits the tall out_proj (K 4096 > N 2048) keeps the exact chain; INT8 routes every matrix.
+        let a16_owner = OwnerLayout::new(vec![Dense::new(2048, 8192, 6, 1, Output::Bf16)?, Dense::new(512, 2048, 6, 1, Output::Bf16)?],
+            4096, 188, Precision::A16)?;
         for prefill_rows in [2048, 4096] {
             let before = charge(&chain, Request::Auto, prefill_rows)?;
             let after = charge(&routed, Request::Auto, prefill_rows)?;
             assert!(matches!(before.ranks[0].projections[1], SlotScratch::Chain(_)));
-            let SlotScratch::Mul1(owner) = &after.ranks[0].projections[1] else { panic!("the prefill slot keeps the chain") };
+            let SlotScratch::Mul1 { owner, chain: rest } = &after.ranks[0].projections[1] else { panic!("the prefill slot keeps the chain") };
             assert_eq!(*owner, OwnerLayout { capacity: prefill_rows, ..a16_owner.clone() });
+            assert_eq!(rest.as_ref(), Some(&ProjectionScratchLayout::for_exact_core(4096, 2048, prefill_rows, false, "mul1", 6)?));
             assert_eq!((&after.ranks[0].projections[0], &after.ranks[0].target_head), (&before.ranks[0].projections[0], &before.ranks[0].target_head));
             assert!(owner.programs().iter().all(|name| after.programs.contains(&format!("dense_trellis_k6_{name}"))));
             assert!(!after.programs.iter().any(|name| name.contains("_a8_")), "A16 binds no INT8 program");
@@ -641,8 +657,8 @@ mod tests {
             assert!(after.ranks[0].requests()?.iter().any(|(name, _)| name == "prefill.mul1-prefill.counters"));
             // INT8 on the dense core only, as the cards report it; exact keeps the 16-bit route.
             let a8 = charge(&routed, "core:int8,rtx:exact".parse().map_err(anyhow::Error::msg)?, prefill_rows)?;
-            let SlotScratch::Mul1(owner) = &a8.ranks[0].projections[1] else { panic!("INT8 prefill runs the MUL1 route") };
-            assert_eq!(owner.precision, Precision::A8);
+            let SlotScratch::Mul1 { owner, chain: None } = &a8.ranks[0].projections[1] else { panic!("INT8 prefill routes every matrix") };
+            assert_eq!((owner.precision, owner.matrices.len()), (Precision::A8, 3));
             assert!(a8.programs.contains(&"dense_trellis_k6_v41_prefill_a8_k6_s1_bf16".to_owned()));
             assert_eq!(charge(&routed, Request::Exact, prefill_rows)?.ranks[0].projections[1], after.ranks[0].projections[1]);
             let refused = charge(&chain, "core:int8".parse().map_err(anyhow::Error::msg)?, prefill_rows).unwrap_err();

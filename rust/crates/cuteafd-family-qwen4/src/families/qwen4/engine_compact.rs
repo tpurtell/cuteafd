@@ -298,11 +298,14 @@ impl<'a> Qwen4Engine<'a> {
             "Qwen4 MoE rank {rank} compact projections differ from admission");
         let slot = |index: usize| -> Result<Slot<'a>> {
             let rows = sizing.slot_rows(index);
-            if let SlotScratch::Mul1(owner) = &admitted.projections[index] {
-                return self.compact_mul1_slot(rank, device, programs, admitted, index, rows, projections.keys(), owner);
-            }
+            // A MUL1 prefill slot runs the matrices of shapes that route on its owner, the rest on the exact chain.
+            let owner = admitted.projections[index].mul1();
+            let routes = |&(k, n, _, bits, _): &Key| owner.is_some_and(|owner|
+                Dense::new(k, n, bits, 1, Output::Bf16).is_ok_and(|matrix| matrix.routes(owner.precision)));
+            let mul1 = owner.map(|owner| self.compact_mul1(rank, device, programs, rows,
+                projections.keys().filter(|key| routes(key)), owner)).transpose()?;
             let mut actual: Option<ProjectionScratchLayout> = None;
-            for (&(k, n, book, bits, _), projection) in &projections {
+            for (&(k, n, book, bits, _), projection) in projections.iter().filter(|(key, _)| !routes(key)) {
                 let program = &projection.program;
                 // The prefill slot carries the bound A8 programs' scratch (decode never runs them).
                 let next = match program.a8_scratch_bytes().filter(|_| index == 1) {
@@ -311,10 +314,10 @@ impl<'a> Qwen4Engine<'a> {
                 };
                 match &mut actual { Some(actual) => actual.merge(&next)?, None => actual = Some(next) }
             }
-            let projection = actual.context("Qwen4 MoE compact rank without projections")?;
-            ensure!(admitted.projections[index].chain() == Some(&projection),
+            ensure!(actual.is_some() || mul1.is_some(), "Qwen4 MoE compact rank without projections");
+            ensure!(admitted.projections[index].chain() == actual.as_ref(),
                 "Qwen4 MoE rank {rank} loaded/admitted compact projection scratch differs");
-            self.compact_slot_alloc(rank, device, admitted, index, rows, projection)
+            self.compact_slot_alloc(rank, device, admitted, index, rows, actual, mul1)
         };
         // Compared as stored, never assumed: packages with input scales keep one input step per matrix.
         let library = device.library;
@@ -366,17 +369,15 @@ impl<'a> Qwen4Engine<'a> {
             let projection = fp8_scratch(rows);
             ensure!(admitted.projections[index].chain() == Some(&projection),
                 "Qwen4 MoE rank {rank} loaded/admitted fp8-compact projection scratch differs");
-            self.compact_slot_alloc(rank, device, admitted, index, rows, projection)
+            self.compact_slot_alloc(rank, device, admitted, index, rows, Some(projection), None)
         };
         Ok(Rank { slots: [slot(0)?, slot(1)?], backend: Backend::Fp8([decode, prefill]), ingress: BTreeMap::new(), premixed: Default::default() })
     }
 
-    /// A prefill slot on the shared MUL1 prefill programs: the owner its matrices, this GPU's SM count and the admitted
-    /// activations make must be the admitted one, byte for byte; then its scratch, counters and stage planes.
-    #[allow(clippy::too_many_arguments)]
-    fn compact_mul1_slot<'k>(&self, rank: usize, device: Device<'a>, programs: &'a Programs<'a>,
-        admitted: &cuteafd_loader_qwen4::families::qwen4::core_admission::CoreRankLayout, index: usize, rows: usize,
-        keys: impl Iterator<Item = &'k Key>, owner: &OwnerLayout) -> Result<Slot<'a>> {
+    /// A prefill slot's shared MUL1 prefill owner: the one its routed matrices, this GPU's SM count and the admitted
+    /// activations make must be the admitted one, byte for byte; then its scratch and counters.
+    fn compact_mul1<'k>(&self, rank: usize, device: Device<'a>, programs: &'a Programs<'a>, rows: usize,
+        keys: impl Iterator<Item = &'k Key>, owner: &OwnerLayout) -> Result<Mul1Prefill<'a>> {
         let matrices = keys.map(|&(k, n, book, bits, rotation)| {
             ensure!(book == Exl3Codebook::Mul1.native_name(bits) && rotation == 128,
                 "Qwen4 MoE rank {rank}: a {book} K{k} N{n} projection in a MUL1 prefill slot");
@@ -385,9 +386,7 @@ impl<'a> Qwen4Engine<'a> {
         let actual = OwnerLayout::new(matrices, rows, device.run(|| device.library.sm_count())?, owner.precision)?;
         ensure!(actual == *owner, "Qwen4 MoE rank {rank} loaded/admitted MUL1 prefill owner differs: {actual:?} vs {owner:?}");
         let scratch = Mul1PrefillScratch::allocate(device, &actual, Tag::workspace("qwen4moe/compact-mul1-prefill"))?;
-        let mul1 = Mul1Prefill::new(programs, scratch)?;
-        let stages = self.compact_stages(rank, device, admitted, index, rows)?;
-        Ok(Slot { projection: None, mul1: Some(mul1), stages, rows })
+        Mul1Prefill::new(programs, scratch)
     }
 
     /// One phase's stage planes, exactly the admitted ones.
@@ -400,17 +399,20 @@ impl<'a> Qwen4Engine<'a> {
         stages.extents.iter().map(|(&name, &bytes)| Ok((name, Allocation::new(device, bytes, tag.clone())?))).collect()
     }
 
-    /// One phase's slot: exactly the admitted projection scratch and stage planes.
+    /// One phase's slot: exactly the admitted projection scratch, MUL1 prefill owner and stage planes.
+    #[allow(clippy::too_many_arguments)]
     fn compact_slot_alloc(&self, rank: usize, device: Device<'a>,
         admitted: &cuteafd_loader_qwen4::families::qwen4::core_admission::CoreRankLayout, index: usize, rows: usize,
-        projection: cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout) -> Result<Slot<'a>> {
-        let fp8 = projection.extents.contains_key("fp8");
-        let projection = ProjectionLayout { rows: projection.rows, extents: projection.extents };
-        let tag = Tag::workspace("qwen4moe/compact-projection");
-        // fp8-compact's one 256-byte plane has no trellis pointer table: the packed form.
-        let projection = if fp8 { projection.allocate_packed(device, tag)? } else { projection.allocate(device, tag)? };
+        projection: Option<ProjectionScratchLayout>, mul1: Option<Mul1Prefill<'a>>) -> Result<Slot<'a>> {
+        let projection = projection.map(|projection| {
+            let fp8 = projection.extents.contains_key("fp8");
+            let projection = ProjectionLayout { rows: projection.rows, extents: projection.extents };
+            let tag = Tag::workspace("qwen4moe/compact-projection");
+            // fp8-compact's one 256-byte plane has no trellis pointer table: the packed form.
+            if fp8 { projection.allocate_packed(device, tag) } else { projection.allocate(device, tag) }
+        }).transpose()?;
         let stages = self.compact_stages(rank, device, admitted, index, rows)?;
-        Ok(Slot { projection: Some(projection), mul1: None, stages, rows })
+        Ok(Slot { projection, mul1, stages, rows })
     }
 
     fn compact_core(&self) -> Result<&CompactCore<'a>> {
@@ -502,10 +504,10 @@ impl<'a> Qwen4Engine<'a> {
         let (input, output) = (self.buffer(input, rows * k * 2), self.buffer(output, rows * n * 2));
         // The shared MUL1 prefill programs: by phase (the prefill slot), never by row count. They rotate for themselves
         // and leave no rows behind for the next matrix.
-        if let Some(mul1) = slot.mul1.as_ref().filter(|_| !w.decode) {
+        let routed = slot.mul1.as_ref().filter(|_| !w.decode)
+            .and_then(|mul1| mul1_prefill::matrix(weights, Output::Bf16).filter(|&matrix| mul1.runs(matrix)).map(|matrix| (mul1, matrix)));
+        if let Some((mul1, matrix)) = routed {
             ensure!(mix.is_none(), "{name}: MUL1 prefill stores no input mix");
-            let matrix = mul1_prefill::matrix(weights, Output::Bf16)
-                .with_context(|| format!("{name}: not a MUL1 matrix over 128-wide rotations"))?;
             // SAFETY: `input` holds `rows` BF16 rows of K and `output` `rows` BF16 rows of N on this rank's device for
             // the step; the weights and the slot outlive it, and the slot's matrices run on this one stream.
             unsafe { mul1.launch(matrix, rows, input, weights, output, self.execution_stream())? };
@@ -821,11 +823,11 @@ mod tests {
         assert!(linear.contains("live_rows_ptr.get().is_null()"), "compact projections refuse live graphs");
         let rank = source.split("fn compact_rank(").nth(1).unwrap().split("fn compact_core(").next().unwrap();
         assert!(rank.contains("fitq_prefill.dense() && weights.codebook.is_fitq()"));
-        assert!(rank.contains("admitted.projections[index].chain() == Some(&projection)"),
+        assert!(rank.contains("admitted.projections[index].chain() == actual.as_ref()"),
             "every chain slot is the admitted extent before it allocates");
-        let mul1 = source.split("fn compact_mul1_slot").nth(1).unwrap().split("fn compact_slot_alloc(").next().unwrap();
+        let mul1 = source.split("fn compact_mul1<").nth(1).unwrap().split("fn compact_slot_alloc(").next().unwrap();
         assert!(mul1.contains("ensure!(actual == *owner") && mul1.contains("== admitted.stages[index]"),
-            "every MUL1 prefill slot is the admitted owner and stage planes before it allocates");
+            "every MUL1 prefill owner and stage plane is the admitted one before it allocates");
     }
 
     #[test]
