@@ -1332,7 +1332,9 @@ mod tests {
                 let charge = |manifest: &serde_json::Value, request: Request| CoreCharges::from_package(&cfg, &core,
                     cfg.layers, ranks, None, 4096, 1, 64, None, false, request.core_prefill(), &[188, 188], manifest);
                 let (before, after) = (charge(&chain, Request::Auto)?, charge(&routed, Request::Auto)?);
-                for (old, new) in before.ranks.iter().zip(&after.ranks) {
+                // Split across two GPUs only INT8 takes the shared programs.
+                let a16 = if ranks == 1 { &after.ranks[..] } else { assert_eq!(after, before, "{bits} 2 RTX"); &[] };
+                for (old, new) in before.ranks.iter().zip(a16) {
                     assert!(old.mul1_prefill.is_none() && old.prefill.is_some());
                     let owner = new.mul1_prefill.as_ref().expect("a MUL1 body prefills on the shared programs");
                     assert!(owner.precision == Precision::A16 && owner.capacity == 4096);
@@ -1349,8 +1351,8 @@ mod tests {
                     assert_eq!(new.allocations.iter().sum::<u64>(), new.owned_bytes(cfg.hidden)?);
 
                 }
-                assert!(after.ranks[0].mul1_prefill.as_ref().unwrap().programs().iter()
-                    .all(|name| after.programs.contains(&format!("dense_trellis_k6_{name}"))));
+                assert!(after.ranks[0].mul1_prefill.as_ref().is_none_or(|owner| owner.programs().iter()
+                    .all(|name| after.programs.contains(&format!("dense_trellis_k6_{name}")))));
                 assert!(!after.programs.iter().any(|name| name.contains("_a8_")), "A16 binds no INT8 program");
                 let a8 = charge(&routed, "core:int8,rtx:exact".parse().map_err(anyhow::Error::msg)?)?;
                 assert!(a8.ranks.iter().all(|rank| rank.mul1_prefill.as_ref().unwrap().precision == Precision::A8 && rank.prefill.is_none()),

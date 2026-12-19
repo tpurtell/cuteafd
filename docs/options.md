@@ -1604,7 +1604,8 @@ prefill: `auto` keeps them at 16 bits.
 On the RTX (SM120), a GLM 5.3 Flash or Qwen4 MoE dense core that is all MUL1 over 128-wide rotations prefills on the
 shared V4.1 MUL1 programs when its dense trellis package lists them (`v41_programs`; #912, #1025). At 16 bits the
 matrices with at least as many outputs as inputs take the A16 route (unpacked weights in 4096-row units), and the
-others keep the exact chain; with `core:int8` every matrix takes the INT8 route (192- or 128-row tiles). Every GEMM
+others keep the exact chain, except on 2 RTX, where a 16-bit core keeps the exact chain for every matrix (the route
+cost short prompts 4-7 ms there); with `core:int8` every matrix takes the INT8 route (192- or 128-row tiles). Every GEMM
 runs each tile's whole K range on one CTA, so a row's result never depends on the rows that share its launch (C1 and
 C4 outputs match); short prompts pay for it, since small units no longer split K across idle SMs. One 64 KiB-aligned
 scratch and one counter buffer per GPU serve every routed matrix of the prefill slot, sized for its rows and the GPU's

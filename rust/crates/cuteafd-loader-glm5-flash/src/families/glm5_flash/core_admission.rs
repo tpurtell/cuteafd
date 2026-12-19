@@ -269,9 +269,13 @@ impl CoreCharges {
             };
             Ok(matrix.routes(precision).then_some(matrix))
         };
+        // Split across two GPUs the 16-bit route costs short prompts more than the chain it replaces (#1025 round 4:
+        // TTFT +5% at 256 tokens, +10-15% at 61-84), so there only INT8 takes the shared programs.
         let mut mul1_route = |body: &[CoreWeightLayout], sms: usize| -> Result<Option<OwnerLayout>> {
-            if body.is_empty() || body.iter().any(|w| w.codebook != cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
-                || w.rotation != 128) { return Ok(None); }
+            if body.is_empty() || (ranks == 2 && precision == Precision::A16) || body.iter()
+                .any(|w| w.codebook != cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1 || w.rotation != 128) {
+                return Ok(None);
+            }
             let matrices = body.iter().map(routed).filter_map(Result::transpose).collect::<Result<Vec<_>>>()?;
             if matrices.is_empty() { return Ok(None); }
             let layout = OwnerLayout::new(matrices, unit, sms, precision)?;
