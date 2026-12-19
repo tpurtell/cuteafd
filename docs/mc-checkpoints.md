@@ -110,8 +110,10 @@ FP32 `fitq_srow` values, one per stored output channel. The dense K4.5, K5
 and K5.5 codes use markers 10345, 1035 and 10355 and store 72, 80 and 88
 int16 values per 16×16 tile, respectively.
 `cuteafd_loader_placement::plan::checkpoint::mc::fitq::inspect` reads one
-extended view's metadata and checks its dense storage declarations. It does
-not read shard headers, marker payloads or scale values. Serving still refuses
+extended view's metadata and checks its dense storage declarations.
+`inspect_physical` also checks indexed shard headers, trellis extents, markers,
+signs and FP32 row scales for both dense and routed projections. It skips
+trellis data because every packed bit pattern is valid. Serving still refuses
 the whole package, even when selecting a standard view.
 
 `fp8-compact` is a runtime-derived selector and never a manifest variant.

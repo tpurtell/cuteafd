@@ -68,7 +68,27 @@ pub fn visit_view(
     )?;
     check_gptqmodel_manifest(compact, &manifest, &modules, layers)?;
     check_retained_native_tensors(&manifest, &modules, &headers.iter().collect::<Vec<_>>())?;
-    let mut files = BTreeMap::<&str, File>::new();
+    let members = checked_members(root, weights, headers, &modules)?;
+    modules.retain(|name, _| routed(name));
+    let layers = plan_experts(&config, &modules, mode.compact(), &manifest)?;
+    for h in &members {
+        let (stem, _) = h.name.rsplit_once('.').context("missing field suffix")?;
+        if let Some(module) = modules.get(stem) {
+            visit(&weights[&h.name], h, module.bits)?;
+        }
+    }
+    Ok(layers)
+}
+
+/// Headers arrive in shard order. Keep one descriptor open even for packages
+/// with thousands of shards. Only companions have restricted bit patterns.
+pub(crate) fn checked_members(
+    root: &Path,
+    weights: &BTreeMap<String, String>,
+    headers: Vec<SafetensorsTensorMetadata>,
+    modules: &Exl3StorageMap,
+) -> Result<Vec<SafetensorsTensorMetadata>> {
+    let mut current: Option<(&str, File)> = None;
     let members: Vec<_> = headers
         .into_iter()
         .filter(|h| {
@@ -81,31 +101,21 @@ pub fn visit_view(
         modules.values().all(|m| m.codebook.is_fitq()),
         "mixed codebook in FITQ package"
     );
-    check_payloads(&members, &modules, |h| {
+    check_payloads(&members, modules, |h| {
         let shard = weights[&h.name].as_str();
-        let file = match files.entry(shard) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(File::open(root.join(shard))?)
-            }
-        };
+        if current.as_ref().is_none_or(|(name, _)| *name != shard) {
+            current = Some((shard, File::open(root.join(shard))?));
+        }
+        let (_, file) = current.as_mut().context("missing FITQ shard")?;
         file.seek(SeekFrom::Start(h.byte_offset))?;
         let mut bytes = vec![0; usize::try_from(h.byte_length)?];
         file.read_exact(&mut bytes)?;
         Ok(bytes)
     })?;
-    modules.retain(|name, _| routed(name));
-    let layers = plan_experts(&config, &modules, mode.compact(), &manifest)?;
-    for h in &members {
-        let (stem, _) = h.name.rsplit_once('.').context("missing field suffix")?;
-        if let Some(module) = modules.get(stem) {
-            visit(&weights[&h.name], h, module.bits)?;
-        }
-    }
-    Ok(layers)
+    Ok(members)
 }
 
-fn selected_headers(
+pub(crate) fn selected_headers(
     root: &Path,
     index: &BTreeMap<String, String>,
 ) -> Result<Vec<SafetensorsTensorMetadata>> {
@@ -118,7 +128,17 @@ fn selected_headers(
                 .is_some_and(|s| s == shard.as_str()),
             "invalid shard name"
         );
-        for header in read_safetensors_metadata(&root.join(shard))? {
+        let headers = read_safetensors_metadata(&root.join(shard))?;
+        // Check physical ranges without changing the visitor's tensor order.
+        let mut ranges: Vec<_> = headers.iter().filter(|h| h.byte_length != 0).collect();
+        ranges.sort_unstable_by_key(|h| h.byte_offset);
+        for pair in ranges.windows(2) {
+            ensure!(
+                pair[0].byte_offset + pair[0].byte_length <= pair[1].byte_offset,
+                "overlapping tensors {} and {} in {shard}", pair[0].name, pair[1].name
+            );
+        }
+        for header in headers {
             if index.get(&header.name) == Some(shard) {
                 ensure!(
                     names.insert(header.name.clone()),

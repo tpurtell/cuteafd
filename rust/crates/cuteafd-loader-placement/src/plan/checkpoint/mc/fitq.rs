@@ -1,6 +1,6 @@
 //! Inspect an extended FITQ compact view without making it a runtime CoreView.
-//! Reads only the manifest and the selected three metadata files. Shard headers,
-//! marker payloads and row-scale values still require physical validation.
+//! Metadata discovery and physical preflight are separate operations.
+use crate::formats::fitq_package;
 use super::{Manifest, MC_MANIFEST, metadata_bytes};
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_io::formats::{exl3_contract::routed, exl3_storage::{
@@ -40,7 +40,7 @@ impl Width {
     }
 }
 
-/// Metadata only. The marker is the dense program key, not the bits per weight.
+/// The marker is the dense program key, not the bits per weight.
 #[derive(Debug)]
 pub struct Inspection {
     pub marker: usize,
@@ -54,9 +54,19 @@ struct Index {
     weight_map: BTreeMap<String, String>,
 }
 
-/// Validate the selected view, including the exact storage code, rotations and
-/// FITQ 2.0 F32 scale geometry. Routed experts have their own widths.
+/// Read only the manifest and the three selected metadata files.
 pub fn inspect(snapshot: &Path, name: &str) -> Result<Inspection> {
+    inspect_view(snapshot, name, false)
+}
+
+/// Also check every selected shard header and each dense and routed FITQ
+/// companion payload. Packed trellises have no forbidden bit patterns, so
+/// only their physical extents are checked. Does not authorize serving.
+pub fn inspect_physical(snapshot: &Path, name: &str) -> Result<Inspection> {
+    inspect_view(snapshot, name, true)
+}
+
+fn inspect_view(snapshot: &Path, name: &str, physical: bool) -> Result<Inspection> {
     let width = Width::lookup(name).with_context(|| format!("unknown extended FITQ view {name}"))?;
     let (manifest, _) = Manifest::read(snapshot)?.with_context(|| format!("missing {MC_MANIFEST}"))?;
     let variant = manifest.variants.iter().find(|v| v.name == name)
@@ -105,6 +115,12 @@ pub fn inspect(snapshot: &Path, name: &str) -> Result<Inspection> {
         }
     }
     ensure!(core.is_empty(), "{name} contains undeclared core tensors");
+    if physical {
+        let headers = fitq_package::selected_headers(snapshot, &index.weight_map)?;
+        let derived = storage::derive_storage_map(&headers)?;
+        storage::verify_storage_map(&variant.quantize, &modules, &derived)?;
+        fitq_package::checked_members(snapshot, &index.weight_map, headers, &modules)?;
+    }
     modules.retain(|stem, _| !routed(stem));
     ensure!(!modules.is_empty(), "{name} has no dense FITQ projections");
     Ok(Inspection { marker: width.marker, fingerprint: variant.fingerprint.clone(), dense: modules })
@@ -117,7 +133,10 @@ mod tests {
     use crate::plan::{checkpoint::CheckpointView, testing};
     use serde_json::json;
     use sha2::{Digest, Sha256};
-    use std::fs;
+    use std::{fs, os::unix::fs::FileExt};
+    use cuteafd_loader_io::read_safetensors_metadata;
+
+    const EXPERT: &str = "model.layers.0.mlp.experts.0.gate_proj";
 
     // Build the original and K6/K8 with the common MC generator and extend it with the
     // same EXL3 storage generator. No shard data is required for inspection.
@@ -127,7 +146,7 @@ mod tests {
         let mut declaration = testing::exl3_compact(4);
         declaration["codebook"] = json!("fitq");
         declaration["fitq_format"] = json!(3);
-        let expert = "model.layers.0.mlp.experts.0.gate_proj";
+        let expert = EXPERT;
         let mut shared = testing::exl3_codebook(expert, 128, 128, 4, "fitq");
         for (tensor, dtype, _) in &mut shared {
             if tensor.ends_with(".fitq_srow") { *dtype = "F32"; }
@@ -146,7 +165,8 @@ mod tests {
                 ("lm_head".into(), width.marker, 128, 256), (expert.into(), 4, 128, 128)]);
             let core = quant["tensor_storage"]["lm_head"]["stored_tensors"].as_object().unwrap()
                 .keys().cloned().collect::<BTreeSet<_>>();
-            let weights: BTreeMap<_, _> = core.iter().map(|key| (key, "head.safetensors"))
+            let shard = format!("{}.safetensors", width.name);
+            let weights: BTreeMap<_, _> = core.iter().map(|key| (key, shard.as_str()))
                 .chain(shared.iter().map(|(key, ..)| (key, "shared-and-core.safetensors"))).collect();
             if width.marker == FITQ_Q3K5 { edit(&mut cfg, &mut quant); }
             let mut hashes = BTreeMap::new();
@@ -164,12 +184,98 @@ mod tests {
         Ok(dir)
     }
 
+    // Populate the companions in the repository's sparse EXL3 shard generator.
+    fn shard(path: &Path, stem: &str, n: usize, marker: usize) -> Result<()> {
+        let mut tensors = testing::exl3_codebook(stem, n, 128, marker, "fitq");
+        for (name, dtype, _) in &mut tensors {
+            if name.ends_with(".fitq_srow") { *dtype = "F32"; }
+        }
+        testing::write_safetensors(path, &tensors);
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        for h in read_safetensors_metadata(path)? {
+            let value = match h.name.rsplit('.').next().unwrap() {
+                "fitq" => (marker as u32).to_le_bytes().to_vec(),
+                "fitq_srow" => f32::MIN_POSITIVE.to_le_bytes().repeat(n),
+                "suh" | "svh" => 0x3c00u16.to_le_bytes().repeat(h.byte_length as usize / 2),
+                _ => continue,
+            };
+            file.write_all_at(&value, h.byte_offset)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn check_physical_view_and_shared_expert() -> Result<()> {
+        let dir = fixture(|_, _| {})?;
+        let root = dir.path();
+        let shared = root.join("shared-and-core.safetensors");
+        shard(&shared, EXPERT, 128, 4)?;
+        for width in Width::ALL {
+            let path = root.join(format!("{}.safetensors", width.name));
+            assert!(inspect_physical(root, width.name).is_err());
+            shard(&path, "lm_head", 256, width.marker)?;
+            let check = || inspect_physical(root, width.name);
+            assert_eq!(check()?.marker, width.marker);
+            let headers = read_safetensors_metadata(&path)?;
+            let offset = |suffix: &str| headers.iter().find(|h| h.name.ends_with(suffix)).unwrap().byte_offset;
+            let file = fs::OpenOptions::new().write(true).open(&path)?;
+            file.write_all_at(&5u32.to_le_bytes(), offset(".fitq"))?;
+            assert!(check().unwrap_err().to_string().contains("marker"));
+            file.write_all_at(&(width.marker as u32).to_le_bytes(), offset(".fitq"))?;
+            for bad in [0., -1., f32::from_bits(1), f32::NAN, f32::INFINITY] {
+                file.write_all_at(&bad.to_le_bytes(), offset(".fitq_srow") + 255 * 4)?;
+                assert!(check().unwrap_err().to_string().contains("fitq_srow[255]"));
+            }
+            testing::write_safetensors(&path, &testing::exl3_codebook("lm_head", 256, 128, width.marker, "fitq"));
+            assert!(check().unwrap_err().to_string().contains("fitq_srow"));
+            shard(&path, "lm_head", 256, width.marker)?;
+            file.set_len(file.metadata()?.len() - 1)?;
+            assert!(check().unwrap_err().to_string().contains("extends beyond"));
+        }
+        let path = root.join("k5-compact.safetensors");
+        shard(&path, "lm_head", 256, FITQ_Q3K5)?;
+        shard(&shared, EXPERT, 128, FITQ_Q3K5)?;
+        assert!(inspect_physical(root, "k5-compact").unwrap_err().to_string().contains(EXPERT));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_ambiguous_physical_headers() -> Result<()> {
+        let dir = fixture(|_, _| {})?;
+        let root = dir.path();
+        let path = root.join("k4-compact.safetensors");
+        shard(&root.join("shared-and-core.safetensors"), EXPERT, 128, 4)?;
+        shard(&path, "lm_head", 256, 4)?;
+        let bytes = fs::read(&path)?;
+        let end = 8 + u64::from_le_bytes(bytes[..8].try_into()?) as usize;
+        let header = std::str::from_utf8(&bytes[8..end])?;
+        let file = fs::OpenOptions::new().write(true).open(&path)?;
+        file.write_all_at(header.replace("lm_head.svh", "lm_head.suh").as_bytes(), 8)?;
+        let err = inspect_physical(root, "k4-compact").unwrap_err();
+        assert!(format!("{err:#}").contains("duplicate safetensors"));
+        let mut entries: Value = serde_json::from_str(header)?;
+        let start = entries["lm_head.svh"]["data_offsets"][0].as_u64().unwrap();
+        entries["lm_head.svh"]["data_offsets"] = json!([start - 2, start + 510]);
+        let changed = serde_json::to_vec(&entries)?;
+        assert_eq!(changed.len(), header.len());
+        file.write_all_at(&changed, 8)?;
+        let err = inspect_physical(root, "k4-compact").unwrap_err();
+        assert!(err.to_string().contains("overlapping tensors"));
+        Ok(())
+    }
+
     #[test]
     fn inspect_stored_cores_without_runtime_admission() -> Result<()> {
         let dir = fixture(|_, _| {})?;
-        for (name, marker, words) in [("k4-compact", 4, 64), ("k4p5-compact", 10345, 72),
-            ("k5-compact", 1035, 80), ("k5p5-compact", 10355, 88)] {
-            let view = inspect(dir.path(), name)?;
+        #[derive(Deserialize)]
+        struct Contract { name: String, bits: Number, marker: usize, words: usize }
+        let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-loader")
+            .join("../../../scripts/tests/fixtures/mc-fitq-widths.json");
+        let widths: Vec<Contract> = serde_json::from_slice(&fs::read(path)?)?;
+        assert_eq!(widths.len(), Width::ALL.len());
+        for Contract { name, bits, marker, words } in widths {
+            assert_eq!(Width::lookup(&name).unwrap().bits(), bits);
+            let view = inspect(dir.path(), &name)?;
             assert_eq!(view.marker, marker);
             assert_eq!(view.dense.len(), 1);
             let head = &view.dense["lm_head"];

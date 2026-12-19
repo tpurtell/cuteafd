@@ -1,0 +1,6 @@
+[
+  {"name":"k4-compact",   "bits":4,   "marker":4,     "words":64},
+  {"name":"k4p5-compact", "bits":4.5, "marker":10345, "words":72},
+  {"name":"k5-compact",   "bits":5,   "marker":1035,  "words":80},
+  {"name":"k5p5-compact", "bits":5.5, "marker":10355, "words":88}
+]

@@ -3,6 +3,7 @@
 #[path = "fitq_package/mc.rs"]
 mod mc;
 pub use mc::{plan_view, visit_view};
+pub(crate) use mc::{checked_members, selected_headers};
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_io::{

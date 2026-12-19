@@ -21,6 +21,16 @@ FINGERPRINTS = {
 }
 
 
+def test_extended_widths_match_the_rust_reader():
+    widths = json.loads(FIXTURE.with_name("mc-fitq-widths.json").read_text())
+    assert len(widths) == len(mc.FITQ_CORE_BITS)
+    for row, bits in zip(widths, sorted(mc.FITQ_CORE_BITS), strict=True):
+        assert json.dumps(bits) == json.dumps(row["bits"])
+        assert mc.COMPACT_VIEWS[bits] == row["name"]
+        assert mc.FILES[row["name"]][3] == bits
+        assert bits * 16 == row["words"]
+
+
 def test_cross_language_golden_vectors():
     manifest = json.loads((FIXTURE / mc.MANIFEST).read_text())
     assert mc.validate(manifest, FIXTURE) == manifest

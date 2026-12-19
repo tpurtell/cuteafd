@@ -558,7 +558,11 @@ fn parse_safetensors_header(path: &Path) -> Result<BTreeMap<String, SafetensorsT
                 } else {
                     let header = map.next_value::<SafetensorsTensorHeader>()
                         .map_err(|error| M::Error::custom(format!("parsing header entry {name}: {error}")))?;
-                    entries.insert(name, header);
+                    if let std::collections::btree_map::Entry::Vacant(entry) = entries.entry(name) {
+                        entry.insert(header);
+                    } else {
+                        return Err(M::Error::custom("duplicate safetensors tensor name"));
+                    }
                 }
             }
             Ok(entries)
