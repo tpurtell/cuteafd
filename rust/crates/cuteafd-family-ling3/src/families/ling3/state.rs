@@ -268,7 +268,9 @@ impl PageLayout {
         Ok((page * self.page_bytes, if whole { self.page_bytes } else { rows * self.record.record_bytes() }))
     }
 
-    pub fn allocate<'a>(&self, rank: usize, device: Device<'a>) -> Result<MlaBank<'a>> {
+    pub fn allocate<'a>(&self, rank: usize, device: Device<'a>, shape: super::scheduler::Shape) -> Result<MlaBank<'a>> {
+        ensure!(shape.record == self.record, "Ling MLA rank format differs from launch");
+        let bms = super::bms::Bank::target(device, rank, self.owned_layers().count(), shape)?;
         let bytes = self.layer_bytes()?;
         let backings = self.owned_layers().map(|_| -> Result<_> {
             let allocation = Allocation::new(device, bytes, Tag::kv(owner(rank, "mla.pages")))?;
@@ -276,18 +278,24 @@ impl PageLayout {
                 "Ling MLA page backing differs from its admitted extent");
             Ok(Rc::new(allocation))
         }).collect::<Result<Vec<_>>>()?;
-        Ok(MlaBank { backings, layout: self.clone() })
+        Ok(MlaBank { backings, bms, layout: self.clone() })
     }
 }
 
 /// One rank's MLA page backings, one per owned layer.
 pub struct MlaBank<'a> {
     backings: Vec<Rc<Allocation<'a>>>,
+    pub(super) bms: Option<super::bms::Bank<'a>>,
     layout: PageLayout,
 }
 
 impl<'a> MlaBank<'a> {
     pub fn layout(&self) -> &PageLayout { &self.layout }
+
+    pub fn bms_binding(&self, layer: usize, wave: Option<usize>) -> Result<super::bms::Binding> {
+        let ordinal = self.layout.owned.get(layer).copied().flatten().context("Ling BMS layer not owned")?;
+        self.bms.as_ref().context("Ling target has no BMS staging")?.bind(ordinal, wave)
+    }
 
     /// A layer's whole `[pages, page bytes]` backing.
     pub fn layer(&self, layer: usize) -> Result<CuteafdDeviceBuffer> {

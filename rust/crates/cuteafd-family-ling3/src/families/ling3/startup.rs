@@ -554,7 +554,7 @@ pub(super) fn with_runtime<T>(request: Request<'_>,
         let stream = Rc::new(Stream::new(device)?);
         let (state, cache) = &layouts[rank];
         let kda = Rc::new(state.allocate(rank, device, vec![Rc::clone(&stream)])?);
-        let mla = Rc::new(cache.allocate(rank, device)?);
+        let mla = Rc::new(cache.allocate(rank, device, shape)?);
         mounts.push(Mount { programs: &programs[rank], weights, kda: Rc::clone(&kda), mla: Rc::clone(&mla),
             stream: Rc::clone(&stream), graph_reserve: reserve });
         readers.push(vec![Reader { device: device.id, stream: stream.raw }]);

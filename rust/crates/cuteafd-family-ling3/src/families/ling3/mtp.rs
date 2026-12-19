@@ -179,6 +179,7 @@ impl PageOrder for Backing<'_> {
 /// The NextN draft pool over its device backing, ordered on the drafter's stream
 /// ([`NextnCache`]). Shared by the executor and the prefix family.
 pub struct MtpPages<'a> {
+    pub(super) bms: Option<super::bms::Bank<'a>>,
     cache: NextnCache<Backing<'a>>,
     record: MlaKvLayout,
 }
@@ -189,6 +190,12 @@ impl<'a> MtpPages<'a> {
     pub fn new(cfg: &Ling3Config, record: MlaKvLayout, pool_pages: usize, slots: usize, context: usize,
         step_rows: usize, stream: Rc<Stream<'a>>) -> Result<Self> {
         ensure!(!record.is_bms(), MtpError::Bms(record));
+        Self::allocate(cfg, record, pool_pages, slots, context, step_rows, stream)
+    }
+
+    pub(super) fn allocate(cfg: &Ling3Config, record: MlaKvLayout, pool_pages: usize, slots: usize, context: usize,
+        step_rows: usize, stream: Rc<Stream<'a>>) -> Result<Self> {
+        let bms = super::bms::Bank::nextn(stream.device, record, slots, step_rows)?;
         let record_page = usize::try_from(cache::MlaPages::new(cfg, 0, 1, record).layer_page_bytes())?;
         let sidecar = usize::try_from(cache::mtp_sidecar_bytes(cfg))?;
         let page = usize::try_from(cache::mtp_page_bytes(cfg, record))?;
@@ -201,7 +208,12 @@ impl<'a> MtpPages<'a> {
             DRAFTS, step_rows)?;
         ensure!(table.capacity() == pool_pages, "Ling MTP pool pages differ from the target's");
         let backing = Backing { allocation, pages: pool_pages, record_page, sidecar, library: device.library, stream };
-        Ok(Self { cache: NextnCache::new(table, backing), record })
+        Ok(Self { bms, cache: NextnCache::new(table, backing), record })
+    }
+
+    /// The single NextN layer reuses one launch region across serial catch-up steps.
+    pub fn bms_binding(&self, catchup: bool) -> Result<super::bms::Binding> {
+        self.bms.as_ref().context("Ling NextN has no BMS staging")?.bind(0, catchup.then_some(0))
     }
 
     fn backing(&self) -> &Backing<'a> { self.cache.order() }

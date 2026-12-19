@@ -14,7 +14,8 @@
 //! `live_rows`); the native NextN drafter over the shared NextN cache protocol
 //! (`mtp`, `shared::speculation::nextn`).
 //! Startup supports one or two RTX ranks with Spark and onboarded experts.
-//! BMS pages remain sizing-only.
+//! BMS storage is available internally. BMS execution remains refused.
+pub mod bms;
 pub mod execution;
 pub mod experts;
 pub mod golden;
