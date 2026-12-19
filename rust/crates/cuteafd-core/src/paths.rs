@@ -433,7 +433,11 @@ fn placement_view(builds: &Path, view: &str, legacy: &str) -> Option<PathBuf> {
     }
     let valid = |name: &str| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
     let active: serde_json::Value = serde_json::from_slice(&std::fs::read(state).ok()?).ok()?;
-    if active["schema"] != 1 || active["phase"] != "ready" { return None; }
+    if active["schema"] != 1 || active["phase"] != "ready" {
+        tracing::error!(store = %store.display(), phase = %active["phase"],
+            "placement switch incomplete or invalid, refusing legacy fallback");
+        return None;
+    }
     let id = active["release"].as_str().filter(|id| valid(id))?;
     let release: serde_json::Value = serde_json::from_slice(
         &std::fs::read(store.join("releases").join(id)).ok()?).ok()?;
@@ -488,6 +492,39 @@ mod tests {
     fn env_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
         let map: HashMap<&str, OsString> = pairs.iter().map(|(k, v)| (*k, OsString::from(v))).collect();
         move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn placement_view_uses_legacy_only_until_the_first_activation() {
+        let dir = TestDir::new("placement");
+        let builds = dir.path();
+        let store = builds.join("placement-sets");
+        let state = store.join("ACTIVE.json");
+        let all = || placement_view(builds, "all", "placement-inputs/current");
+        let v4 = || placement_view(builds, "v4", "v4-placement-inputs/current");
+        assert_eq!(all().unwrap(), builds.join("placement-inputs/current"));
+        assert_eq!(v4().unwrap(), builds.join("v4-placement-inputs/current"));
+
+        // The resolver only handles addresses. The grouped reader verifies seals.
+        let release = "a".repeat(32);
+        let set = "b".repeat(32);
+        let record = |phase: &str| serde_json::json!({
+            "schema": 1, "phase": phase, "release": release,
+        }).to_string();
+        std::fs::create_dir_all(store.join("releases")).unwrap();
+        std::fs::write(&state, record("ready")).unwrap();
+        assert_eq!(all(), None, "missing release must not fall back");
+        let path = store.join("releases").join(&release);
+        std::fs::write(&path, serde_json::json!({"set": set}).to_string()).unwrap();
+        assert_eq!(all().unwrap(), store.join("sets").join(&set).join("all"));
+        assert_eq!(v4().unwrap(), store.join("sets").join(&set).join("v4"));
+        for raw in [record("prepare"), record("commit"), "{".to_owned()] {
+            std::fs::write(&state, raw).unwrap();
+            assert_eq!((all(), v4()), (None, None));
+        }
+        std::fs::remove_file(&state).unwrap();
+        std::os::unix::fs::symlink("missing", &state).unwrap();
+        assert_eq!(all(), None, "dangling ACTIVE is not an absent record");
     }
 
     #[test]
