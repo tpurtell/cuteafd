@@ -7,7 +7,7 @@ import pytest
 from scripts.lib import placement_activation as activation, placement_switch as switch
 from scripts.lib.placement_groups import identity, store
 from scripts.tests.test_kernel_records import generic_job
-from scripts.tests.test_land_pr import land
+from scripts.tests.test_land_pr import land, world, run_branch, seed_local_branch, git
 from scripts.tests.test_placement_groups import _produce, pair
 
 
@@ -26,7 +26,13 @@ def test_placement_remote_transport(hosts):
         assert activation.remote(host, "inspect") is None
         temporary = activation.remote(host, "scratch")
         assert Path(temporary).is_dir()
-        activation.remote(host, "discard", {"stage": temporary})
+        unrelated = Path(temporary).parent / ".incoming-unowned"
+        unrelated.mkdir()
+        successor = activation.remote(host, "scratch")
+        assert unrelated.is_dir() and Path(successor).is_dir()
+        with pytest.raises(ValueError, match="unsafe"):
+            activation.remote(host, "discard", {"stage": temporary})
+        activation.remote(host, "discard", {"stage": successor})
         assert not os.path.lexists(temporary)
         with pytest.raises(ValueError, match="unsafe"):
             activation.remote(host, "discard", {"stage": str(host.builds)})
@@ -112,8 +118,12 @@ def test_placement_activation_requires_every_independent_pin():
     args = ["--branch", "work/codex/example", "--placement-plan", "plan.json",
             "--plan-xxh128", "a" * 32, "--receipt-xxh128", "b" * 32, "--discovery-sha256", "c" * 64,
             "--pmul-root", "packets", "--pmul-worker", "worker"]
-    parsed = land.parse_args(args)
-    assert all(getattr(parsed, k) for k in activation.OPTIONS)
+    parsed = land.parse_args(args + ["--stage-placement-only"])
+    assert parsed.stage_placement_only
+    for conflict in ("--dry-run", "--resume-promotion"):
+        with pytest.raises(SystemExit):
+            land.parse_args(args + ["--stage-placement-only", conflict])
+    assert all(getattr(parsed, k) for k in land.GROUPED_OPTIONS)
     for pos in range(2, len(args), 2):
         with pytest.raises(SystemExit):
             land.parse_args(args[:pos] + args[pos+2:])
@@ -186,3 +196,157 @@ def test_grouped_placement_gc_protects_previous_and_pending(tmp_path, pair):
     predecessor.rename(tmp_path / "missing")
     with pytest.raises(gc.LivenessError, match="previous placement set"):
         gc._sealed_set_references(tmp_path)
+
+
+@pytest.fixture
+def production(tmp_path, pair, monkeypatch):
+    """Use generated Recorder output in place of compiler/discovery and the external PMUL job."""
+    from dataclasses import asdict, replace
+    from types import SimpleNamespace
+    from scripts.lib import placement_publications as publications
+
+    selected, workers = pair
+    source = tmp_path / "placement-offline"
+    source.mkdir()
+    groups = _produce(source, workers)
+    worker = tmp_path / "stage/programs/dsv4_programs.json"
+    packets = tmp_path / "packets"
+    for arch in ("sm120", "sm121"):
+        (packets / arch).mkdir(parents=True)
+        (packets / arch / "manifest.json").write_bytes(worker.read_bytes())
+    selected = replace(selected, pmul_aot_inputs=activation.selection.pmul(packets, worker))
+    monkeypatch.setattr(activation.assembly, "_pmul",
+                        lambda generic, _, paths, root: (generic, paths[1].read_bytes(), None))
+    snapshot = store.publish(source, selected, groups, packets=(packets, worker))
+    locked = identity.parse((activation.ROOT / "scripts/build/placement-toolchain.lock.json").read_bytes())
+    declarations = dict(schema=1, layout=selected.layout, toolchain=locked,
+                        groups=[dict(request=asdict(g.job), phases=[], job_xxh128=g.job.identity()) for g in groups],
+                        catalogs_xxh128=identity.key("catalogs", selected.layout))
+    raw = identity.canonical(declarations)
+    receipts = identity.canonical({g.job.identity(): g.receipt_xxh128 for g in groups})
+    plan = tmp_path / "plan.json"
+    switch.replace(plan, dict(schema=1, selection=asdict(selected), declarations_json=raw.decode(),
+                              declarations_xxh128=identity.xxh128(raw), receipts_json=receipts.decode(),
+                              receipts_xxh128=identity.xxh128(receipts)))
+    offline = activation.runpy.run_path(str(activation.ROOT / "scripts/build/placement-offline.py"))
+    offline["bind"] = lambda *args, **kwargs: (selected, groups)
+    monkeypatch.setattr(activation.runpy, "run_path", lambda path: offline if "offline" in path else
+                        {"validate": lambda *args: declarations})
+    monkeypatch.setattr(activation.sources, "snapshot", lambda *args, **kwargs: workers)
+    monkeypatch.setattr(activation.declarations, "generate", lambda trees, evidence: evidence)
+    monkeypatch.setattr(activation.toolchain, "host_identity", lambda *args: identity.key("toolchain", locked))
+    args = SimpleNamespace(placement_plan=plan, plan_xxh128=identity.xxh128(plan.read_bytes()),
+                           receipt_xxh128=snapshot.receipt_xxh128, discovery_sha256=selected.source_tree_sha256,
+                           pmul_root=packets, pmul_worker=worker)
+    return args, publications.checkout_fingerprints(activation.ROOT), selected.revision
+
+
+def test_candidate_and_real_stage_resume(hosts, production):
+    args, fingerprints, head = production
+    source, doc = activation.candidate(args, fingerprints, head)
+    token = activation.stage(hosts, source, doc)
+    assert activation.stage(hosts, source, doc) == token
+    assert all(switch.state(h.builds) is None for h in hosts)
+    args.pmul_worker.write_bytes(args.placement_plan.read_bytes())
+    with pytest.raises(ValueError, match="both pinned PMUL"):
+        activation.candidate(args, fingerprints, head)
+    args.resume_promotion = True
+    args.dry_run = False
+    activation.prepare(hosts, args, head, fingerprints).finish()
+    assert activation.unchanged(hosts, fingerprints) == token
+    tree = hosts[1].builds / "placement-sets/sets" / doc["set"]
+    (tree / "all/share/PROGRAMS.spark.json").unlink()
+    with pytest.raises(ValueError, match="incomplete placement tree"):
+        activation.unchanged(hosts, fingerprints)
+
+
+def test_gate_staged_pin_relaxed_mismatch_and_switch(hosts, production):
+    from scripts.tests.test_cpu_gate import REAL_PLACEMENT_INPUTS, gate, _placement_args
+
+    args, fingerprints, head = production
+    source, doc = activation.candidate(args, fingerprints, head)
+    root = hosts[0].builds
+    token = activation.stage(hosts[:1], source, doc)
+    env = {"CUTEAFD_BUILD_ROOT": str(root)}
+    checkout = activation.ROOT
+
+    def resolve(options, **extra):
+        return REAL_PLACEMENT_INPUTS(checkout, {**env, **extra}, options)
+
+    options = _placement_args(source=checkout, placement_release=token)
+    record, error = resolve(options)
+    assert error is None and gate.apply_placement_inputs({}, record)["CUTEAFD_PLACEMENT_RELEASE"] == token
+    changed = dict(fingerprints["all"], source_tree_sha256=args.discovery_sha256[::-1])
+    other = dict(doc, fingerprints=dict(fingerprints, all=changed))
+    previous = activation.stage(hosts[:1], source, other)
+    tx = activation.transaction([None], head, previous, False)
+    marker = root / "placement-sets/ACTIVE.json"
+    switch.replace(marker, dict(tx, phase="ready"))
+    assert "differs from checkout" in resolve(_placement_args())[1]
+    assert resolve(_placement_args(source=checkout, placement_release=token)) == (record, None)
+    assert "conflicts" in resolve(options, CUTEAFD_V4_PLACEMENT_INPUTS=str(root))[1]
+    for relaxed in (dict(dev_mode=True), dict(cargo_filter="unit"), dict(skip_live_planners=True)):
+        missing, error = resolve(_placement_args(**relaxed))
+        assert error is None
+        applied = gate.apply_placement_inputs({"CUTEAFD_PLACEMENT_RELEASE": previous}, missing)
+        assert "CUTEAFD_PLACEMENT_RELEASE" not in applied
+        assert all(applied[v] == gate.NO_MATCHING_INPUTS[k] for k, v in gate.PLACEMENT_VARIABLES.items())
+        assert resolve(_placement_args(source=checkout, placement_release=previous, **relaxed))[1]
+    switch.replace(marker, dict(tx, phase="prepare", prior=previous, release=token))
+    assert "switch in progress" in resolve(_placement_args(source=checkout, placement_release=token, dev_mode=True))[1]
+    assert resolve(options) == (record, None)
+
+
+def test_land_stages_without_push_then_retains_pair(world, production, monkeypatch):
+    import sys
+
+    args, fingerprints, _ = production
+    seed_local_branch(world)
+    git(world.clone, "checkout", "-q", "work/agy/demo")
+    monkeypatch.setitem(sys.modules, "placement_activation", activation)
+    monkeypatch.setattr(land.parity, "coordinator", lambda: True)
+    monkeypatch.setattr(land.parity, "authoritative",
+                        lambda *args: '{"archive_revision":"same","active_revision":"same"}')
+    options = dict(publication=None, inputs_sha256=None, fingerprints=fingerprints)
+    assert run_branch(world, **options, **vars(args), stage_placement_only=True,
+                      create_pr=lambda *args: pytest.fail("unexpected PR"),
+                      push_dev=lambda *args: pytest.fail("unexpected push")) == 0
+    assert all(switch.state(h.builds) is None for h in world.hosts)
+    args.resume_promotion = True
+    args.dry_run = False
+    transition = activation.prepare(world.hosts, args, world.head, fingerprints)
+    transition.finish()
+    assert run_branch(world, **options, dry_run=True) == 0
+    (world.remote / "placement-sets/ACTIVE.json").unlink()
+    assert run_branch(world, **options, dry_run=True) == 2
+
+
+def test_land_refuses_legacy_when_only_remote_is_grouped(world, capsys):
+    seed_local_branch(world)
+    store_path = world.remote / "placement-sets"
+    store_path.mkdir()
+    (store_path / "ACTIVE.json").touch()
+    assert run_branch(world, dry_run=True) == 2
+    assert "maxq has grouped placement" in capsys.readouterr().err
+
+
+def test_grouped_receiver_lock_does_not_recreate_abandoned_scratch(tmp_path, monkeypatch):
+    import shutil
+
+    if not all(shutil.which(tool) for tool in ("rsync", "flock")):
+        pytest.skip("rsync and flock required for receiver integration")
+    shell = tmp_path / "receiver"
+    shell.write_text('#!/bin/sh\n[ "$1" = local-receiver ] || exit 1\nshift\nexec /bin/sh -c "$*"\n')
+    shell.chmod(0o700)
+    monkeypatch.setenv("RSYNC_RSH", str(shell))
+    transport = land.SshTransport("local-receiver")
+    source, incoming = tmp_path / "source", tmp_path / "incoming"
+    source.mkdir()
+    (source / "activation.py").write_bytes(Path(activation.__file__).read_bytes())
+    incoming.mkdir()
+    transport.copy(source, incoming / "bundle", transfer_lock=tmp_path / ".activation.lock")
+    assert (incoming / "bundle/activation.py").read_bytes() == (source / "activation.py").read_bytes()
+    incoming.rename(tmp_path / "retired")
+    with pytest.raises(land.Refused):
+        transport.copy(source, incoming / "bundle", transfer_lock=tmp_path / ".activation.lock")
+    assert not incoming.exists()

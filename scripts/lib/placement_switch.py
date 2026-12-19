@@ -201,20 +201,37 @@ def host_op(root, operation, request):
         return state(root)
     if operation == "verify":
         return install(root, request)
-    if operation == "scratch":
-        directory(root, "placement-sets/sets", create=True)
-        return tempfile.mkdtemp(prefix=".incoming-", dir=directory(root, "placement-sets", create=True))
     store = directory(root, "placement-sets", create=True)
     with open_lock(store / ".activation.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if operation in ("install", "discard"):
-            stage = Path(request["stage"])
-            if stage.parent != store or not stage.name.startswith(".incoming-") or stage.is_symlink():
+        if operation in ("scratch", "install", "discard"):
+            # land-pr serializes coordinators. The receiver holds this host lock
+            # while copying, even if its coordinator dies. Reclaim only our exact
+            # journaled scratch directory, never a glob of unfamiliar entries.
+            journal = store / ".transfer.json"
+            previous = None
+            if os.path.lexists(journal):
+                previous = store / (".incoming-" + hexdigest(read(journal)["nonce"]))
+            if operation != "scratch" and previous != Path(request["stage"]):
                 raise ValueError("unsafe placement staging path")
+            if previous is not None and previous.is_symlink():
+                raise ValueError("unsafe placement staging path")
+            if operation == "install":
+                return install(root, request["release"], directory(previous, "bundle"))
+            if previous is not None and previous.exists():
+                shutil.rmtree(previous)
             if operation == "discard":
-                shutil.rmtree(stage)
+                journal.unlink()
+                sync(store)
                 return None
-            return install(root, request["release"], directory(stage, "bundle"))
+            directory(root, "placement-sets/sets", create=True)
+            nonce = os.urandom(16).hex()
+            stage = store / (".incoming-" + nonce)
+            if os.path.lexists(stage):
+                raise ValueError("placement scratch conflict")
+            replace(journal, {"nonce": nonce})
+            stage.mkdir(mode=0o700)
+            return str(stage)
         if operation not in ("prepare", "commit", "ready"):
             raise ValueError("unknown placement operation")
         current = state(root)

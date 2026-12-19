@@ -12,7 +12,9 @@ For placement changes or a synced HEAD equal to the merge base also append
   --placement-advisory "$(scripts/dev/placement-parity --worker-hint)"
 A worker checks consistency only. land-pr verifies parity on raptor before
 staging and before changing the integration branch. Keep the producer checkout
-clean at the tested revision through landing.
+clean at the tested revision through landing. For a new paired publication,
+stage it first with land-pr --stage-placement-only and pass the resulting
+--placement-release XXH128 to gate the head. A --base retains its own inputs.
 
   scripts/dev/cpu-gate --task NAME [--jobs N] [--full] [--slow] [--cargo] [--scripts] [--mcq] [--benches] [--skip-live-planners] [--base REV] [--keep]
   scripts/dev/cpu-gate --task NAME --dev TARGET [--dev TARGET ...] [--jobs N] [--keep]
@@ -38,7 +40,10 @@ overrides manifest discovery; the gate only reads exports, never builds them.
 Before taking a gate lease or compiling, the gate computes the checkout's
 placement inputs key (fork pin, tree hash and export-source fingerprints, by the
 checkout's own exporter code) and points CUTEAFD_DEPLOYMENT_TEST_PROGRAMS and
-CUTEAFD_V4_PLACEMENT_INPUTS at the publication recording that key: current when
+CUTEAFD_V4_PLACEMENT_INPUTS at the publication recording that key. A grouped
+store uses the active pair or the explicit --placement-release. Filtered, dev
+and --skip-live-planners runs with no implicit match use missing-input paths.
+Before grouped activation, legacy publication discovery prefers current when
 it matches, else any matching publication in the store, so a branch on an older
 base tests against its own compiled facts. With no match it fails in seconds,
 naming the differing sources and the export command (V4 only for --full, which
@@ -2304,12 +2309,15 @@ def placement_inputs(source, env, args):
     relaxed = bool(getattr(args, 'cargo_filter', None)) or bool(getattr(args, 'dev_mode', False)) or args.skip_live_planners
     if not args.cargo:
         return dict(skipped='no cargo suite'), None
+    requested = getattr(args, 'placement_release', None)
+    if requested is not None and source.resolve() != args.source.resolve():
+        requested = None  # --base is a separate checkout
     publications = _placement_publications(source)
     started = time.monotonic()
     try:
         fingerprints = publications.checkout_fingerprints(source)
     except (OSError, ValueError, KeyError, AttributeError) as error:
-        if relaxed:  # no key, so no set can match, an inherited one included: see apply_placement_inputs
+        if relaxed and requested is None:  # no key, so no set can match, an inherited one included: see apply_placement_inputs
             return {kind: dict(key='unknown', how=None, path=None) for kind in PLACEMENT_VARIABLES}, None
         return {}, f'cannot compute placement inputs key for {source} ({error_kind(error)})'
     builds = cuteafd_paths.builds_root(source, lookup_env(env))
@@ -2318,18 +2326,30 @@ def placement_inputs(source, env, args):
     # and legacy views, even while a promotion is being recovered.
     pins = vars(args).setdefault('grouped_pins', {})
     pin_key = (source.resolve(), builds.resolve())
-    if pin_key in pins or os.path.lexists(builds / 'placement-sets/ACTIVE.json'):
+    if requested is not None or pin_key in pins or os.path.lexists(builds / 'placement-sets/ACTIVE.json'):
+        failure = f'cannot pin grouped placement for {source}'
         try:
-            selected = publications.grouped(builds, fingerprints, pins.get(pin_key))
+            selected = publications.grouped(builds, fingerprints, pins.get(pin_key), requested=requested)
             if selected is None:
-                raise ValueError('grouped placement disappeared')
+                return {}, f'{failure} (active release disappeared)'
             for kind, variable in PLACEMENT_VARIABLES.items():
-                if env.get(variable) and Path(env[variable]).resolve() != Path(selected[kind]['path']):
-                    raise ValueError(f'explicit {variable} conflicts with paired placement')
+                path = selected[kind]['path']
+                if not privacy.plain_path(path):
+                    return {}, f'{failure} (invalid {kind} path, value withheld)'
+                if env.get(variable) and Path(env[variable]).resolve() != Path(path):
+                    return {}, f'{failure} (explicit {variable} conflicts with paired placement)'
             pins[pin_key] = selected['all']['release']
             return selected, None
+        except publications.PlacementPending:
+            return {}, f'{failure} (placement switch in progress)'
+        except publications.PlacementMismatch:
+            if (relaxed and requested is None and pin_key not in pins
+                    and not any(env.get(name) for name in PLACEMENT_VARIABLES.values())):
+                return {kind: dict(key=publications.inputs_key(fingerprints[kind]), how=None, path=None)
+                        for kind in PLACEMENT_VARIABLES}, None
+            return {}, f'{failure} (release differs from checkout, supply a matching --placement-release)'
         except (OSError, ValueError, KeyError, AttributeError, TypeError, RuntimeError) as error:
-            return {}, f'cannot pin grouped placement for {source} ({error_kind(error)})'
+            return {}, f'{failure} (invalid or missing paired release, {error_kind(error)})'
 
     def differences(kind, recorded):
         """Names this checkout's own fingerprint has; a publication's other names are only counted."""
@@ -4457,6 +4477,8 @@ def publishable(record):
             for kind in PLACEMENT_VARIABLES:
                 if found.get(kind):
                     entry = {key: found[kind][key] for key in PLACEMENT_FIELDS if key in found[kind]}
+                    if re.fullmatch('[0-9a-f]{32}', str(found[kind].get('release'))):
+                        entry['release'] = found[kind]['release']
                     entry['path'] = stored(found[kind]['path']) if found[kind].get('path') else None
                     if found[kind].get('engine_commit'):
                         entry['engine_commit'] = commit(found[kind]['engine_commit'])
@@ -4759,6 +4781,7 @@ def main():
     parser.add_argument('--benches', action='store_true', help='release host-cost bounds (BENCHES), recorded as their own suite')
     parser.add_argument('--skip-live-planners', action='store_true', help='skip live V4 and installed-checkpoint planners (explicitly recorded)')
     parser.add_argument('--base', metavar='REV', help='also gate REV in a detached worktree; fail only on new failing ids')
+    parser.add_argument('--placement-release', metavar='XXH128', help='pin a staged paired release for the head checkout')
     parser.add_argument('--placement-merge-base', help='required on workers for every gate, full merge base computed on raptor')
     parser.add_argument('--placement-advisory', help='worker hint from placement-parity --worker-hint')
     parser.add_argument('--source', type=Path, default=REPO, help='checkout to gate (default: this one)')
@@ -4769,6 +4792,8 @@ def main():
     parser.add_argument('--scripts-timeout', type=int, default=3600)
     parser.add_argument('--mcq-timeout', type=_positive_int, default=3600)
     args = parser.parse_args()
+    if args.placement_release is not None and not re.fullmatch('[0-9a-f]{32}', args.placement_release):
+        parser.error('--placement-release must be a lowercase XXH3-128 digest')
     if not NAME.fullmatch(args.task):
         parser.error('--task must be a plain name')
     try:

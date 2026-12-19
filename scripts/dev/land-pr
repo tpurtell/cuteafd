@@ -8,13 +8,15 @@ PR mode (GitHub API merge):
 
 Local-branch mode (best-effort GitHub PR + direct local push to origin/dev):
   scripts/dev/land-pr --branch BRANCH [--sha SHA] [--pr-title TITLE] [--pr-body BODY] [--no-pr]
-      [--resume-promotion]
+      [--resume-promotion | --stage-placement-only]
       [--placement-plan FILE --plan-xxh128 HEX --receipt-xxh128 HEX --discovery-sha256 HEX --pmul-root DIR --pmul-worker FILE]
       [--publication DIR --inputs-sha256 HEX] [--v4-publication DIR --v4-inputs-sha256 HEX]
       [--host maxq ...] [--dry-run]
 
 Grouped activation requires a clean branch checkout on raptor, a pinned production
 plan beside placement-offline/ and discovery/, and both PMUL role packets plus the worker union.
+Use --stage-placement-only with these pins to verify and stage a paired release for
+cpu-gate --placement-release without a push or activation. Land with the same pins.
 A confirmed push is followed by prepare, commit and ready barriers on raptor and
 maxq. Resume with the same inputs after a transport failure.
 
@@ -88,6 +90,7 @@ import github_pr_proof as pr_proof  # noqa: E402
 import placement_parity_receipt as parity  # noqa: E402
 REPOSITORY = 'tpurtell/cuteafd'
 BASE = 'dev'
+GROUPED_OPTIONS = ("placement_plan", "plan_xxh128", "receipt_xxh128", "discovery_sha256", "pmul_root", "pmul_worker")
 BUILDS = cuteafd_paths.builds_root(REPO)
 STORES = {'all': 'placement-inputs', 'v4': 'v4-placement-inputs'}
 SHA = re.compile(r'[0-9a-f]{40}\Z')
@@ -164,8 +167,15 @@ def readback(store):
         return {"ok": False, "error": f"{link} is not a symlink"}
     return {"ok": True, "target": os.readlink(link), "inputs_sha256": sha(link / "INPUTS.json")}
 
+def legacy(builds):
+    try:
+        (Path(builds) / "placement-sets/ACTIVE.json").lstat()
+    except FileNotFoundError:
+        return {"ok": True}
+    return {"ok": False}
+
 command, *args = sys.argv[1:]
-print(json.dumps({"verify": verify, "install": install, "discard": discard,
+print(json.dumps({"legacy": legacy, "verify": verify, "install": install, "discard": discard,
                   "flip": flip, "readback": readback}[command](*args)))
 '''
 
@@ -195,8 +205,12 @@ class LocalTransport:
     def run(self, argv, stdin):
         return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=1800)
 
-    def copy(self, source, destination):
-        shutil.copytree(source, destination, symlinks=True)
+    def copy(self, source, destination, *, transfer_lock=None):
+        if transfer_lock is None:
+            return shutil.copytree(source, destination, symlinks=True)
+        with transfer_lock.open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            shutil.copytree(source, destination, symlinks=True)
 
 
 class SshTransport:
@@ -209,8 +223,12 @@ class SshTransport:
         return subprocess.run(['ssh', '-o', 'BatchMode=yes', self.host, shlex.join(argv)],
                               input=stdin, capture_output=True, text=True, timeout=1800)
 
-    def copy(self, source, destination):
-        result = subprocess.run(['rsync', '-a', '--mkpath', f'{source}/', f'{self.host}:{destination}/'],
+    def copy(self, source, destination, *, transfer_lock=None):
+        # The paired scratch parent must already exist. Never recreate one
+        # reclaimed by a successor if the receiver starts after a disconnect.
+        options = (['--mkpath'] if transfer_lock is None else
+                   ['--rsync-path=' + shlex.join(['flock', '-x', str(transfer_lock), 'rsync'])])
+        result = subprocess.run(['rsync', '-a', *options, f'{source}/', f'{self.host}:{destination}/'],
                                 capture_output=True, text=True, timeout=7200)
         if result.returncode:
             raise Refused(f'rsync to {self.host}:{destination} failed: {result.stderr.strip()[-300:]}')
@@ -985,8 +1003,7 @@ def resume_command_hint(planned, args):
     if getattr(args, 'v4_publication', None):
         parts += ['--v4-publication', str(args.v4_publication), '--v4-inputs-sha256', str(args.v4_inputs_sha256)]
     if getattr(args, 'placement_plan', None):
-        from placement_activation import OPTIONS
-        for name in OPTIONS:
+        for name in GROUPED_OPTIONS:
             parts += ['--' + name.replace('_', '-'), str(getattr(args, name))]
     hosts = getattr(args, 'host', None)
     if hosts is not None and list(hosts) != ['maxq']:
@@ -1050,9 +1067,15 @@ def land(args, hosts, fingerprints, view, merge_pr,
                 from placement_activation import prepare
                 transition = prepare(hosts, args, planned.head, planned.grouped)
                 log(f"paired placement release {transition.tx['release']}")
+                if getattr(args, 'stage_placement_only', False):
+                    print(f"staged for cpu-gate --placement-release {transition.tx['release']}")
+                    return 0
             except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
                 raise Refused(f'grouped placement refused: {exc}') from exc
         else:
+            for host in hosts:
+                if not host.op('legacy', host.builds)['ok']:
+                    raise Refused(f'{host.name} has grouped placement, refusing legacy promotion')
             stage(hosts, planned.targets, args.dry_run)
         if args.dry_run:
             if planned.branch is not None:
@@ -1187,8 +1210,9 @@ def parse_args(argv=None):
     parser.add_argument('--no-pr', action='store_true', help='skip best-effort GitHub PR creation in --branch mode')
     parser.add_argument('--resume-promotion', action='store_true',
                         help='resume staging/promotion in --branch mode when origin/dev is already at branch HEAD')
-    from placement_activation import OPTIONS
-    for name in OPTIONS:
+    parser.add_argument('--stage-placement-only', action='store_true',
+                        help='verify and stage the paired release for cpu-gate without pushing or activating')
+    for name in GROUPED_OPTIONS:
         parser.add_argument('--' + name.replace('_', '-'))
     parser.add_argument('--publication', help='all-family publication directory (name or path in the store)')
     parser.add_argument('--inputs-sha256', help="sha256 of the publication's INPUTS.json")
@@ -1224,8 +1248,10 @@ def parse_args(argv=None):
         if args.sha is not None and args.match_head_commit is not None and args.sha != args.match_head_commit:
             parser.error('--sha and --match-head-commit must match when both are given')
 
-    if any(getattr(args, name) is not None for name in OPTIONS):
-        if (not args.branch or not all(getattr(args, name) for name in OPTIONS)
+    if args.stage_placement_only and (not args.placement_plan or args.resume_promotion or args.dry_run):
+        parser.error('--stage-placement-only requires a fresh grouped placement plan')
+    if any(getattr(args, name) is not None for name in GROUPED_OPTIONS):
+        if (not args.branch or not all(getattr(args, name) for name in GROUPED_OPTIONS)
                 or args.publication or args.v4_publication or args.host != ['maxq'] or args.remote_builds
                 or not HEX.fullmatch(args.discovery_sha256)
                 or not all(re.fullmatch('[0-9a-f]{32}', token) for token in (args.plan_xxh128, args.receipt_xxh128))):

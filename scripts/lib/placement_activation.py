@@ -16,7 +16,6 @@ else:
     from placement_groups.identity import canonical, hexdigest, parse, xxh128
 
 ROOT = Path(__file__).resolve().parents[2]
-OPTIONS = ("placement_plan", "plan_xxh128", "receipt_xxh128", "discovery_sha256", "pmul_root", "pmul_worker")
 
 
 def candidate(args, fingerprints, head):
@@ -90,7 +89,8 @@ def stage(hosts, source, doc):
             incoming = remote(host, "scratch")
             request = dict(release=token, stage=incoming)
             try:
-                host.transport.copy(folder, Path(incoming) / "bundle")
+                host.transport.copy(folder, Path(incoming) / "bundle",
+                                    transfer_lock=host.builds / "placement-sets/.activation.lock")
                 if remote(host, "install", request) != doc:
                     raise ValueError(f"incorrect placement release on {host.name}")
             finally:
