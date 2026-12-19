@@ -787,14 +787,14 @@
       "config": "examples/configs/glm53-flash-exl3-k4-mc-fitq-min.config",
       "report": "benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-1rtx-2spark-glmf-mc-fitq-k8-compact-min",
       "release": "v9 dev 2026-12-13",
-      "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-15); K4 MUL1 and K4 FITQp carry GLM 5.3 Flash's v9 cards. Serving support remains."
+      "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-15); K4 MUL1 and K4 FITQp carry GLM 5.3 Flash's v9 cards. Checkpoint and configs retired 2026-12-19 (#1007): FITQ 1.0 codes."
     },
     {
       "name": "glmf-mc-fitq-k8-compact-max",
       "config": "examples/configs/glm53-flash-exl3-k4-mc-fitq-max.config",
       "report": "benchmarks/glm5_flash/2026-12-13-smoke-glm-5-3-flash-exl3-k4-mc-fitq-2rtx-glmf-mc-fitq-k8-compact-max",
       "release": "v9 dev 2026-12-13",
-      "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-15); K4 MUL1 and K4 FITQp carry GLM 5.3 Flash's v9 cards. Serving support remains."
+      "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-15); K4 MUL1 and K4 FITQp carry GLM 5.3 Flash's v9 cards. Checkpoint and configs retired 2026-12-19 (#1007): FITQ 1.0 codes."
     }
   ],
   "supplemental": [

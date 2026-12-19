@@ -5,7 +5,8 @@ The v9 card set carries `GLM-5.3-Flash-EXL3-K4-MC-MUL1` and
 and 2 RTX max; pre-v9 dev cards used `k8-compact`). The MCG K4 (`GLM-5.3-Flash-EXL3-K4-MC`) and K3.25 MC
 (`GLM-5.3-Flash-EXL3-K3.25-MC`) cards retire for v9 (TJ 2026-12-13; moved to
 Retired, serving support unchanged), and so does FITQ format 1.0
-(`GLM-5.3-Flash-EXL3-K4-MC-FITQ`, #875), which FITQp replaces. The v7 two-RTX core-view
+(`GLM-5.3-Flash-EXL3-K4-MC-FITQ`, #875), which FITQp replaces. Its checkpoint and configs are
+retired too (TJ 2026-12-19, #1007: no FITQ codes other than 2.0); its last cards stay in Retired. The v7 two-RTX core-view
 [comparisons](../../scripts/bench/release-smoke-v7-mc-compact.json) were retired
 earlier (TJ 2026-12-05) and their last cards stay in the
 [benchmarks index](../../benchmarks/README.md#glm-53-flash). The K3.25 MC comparison was retired earlier (TJ 2026-11-28). The v6 EXLR8 card is retired; the checkpoint and configs remain
@@ -43,14 +44,13 @@ release after v5.0.0); v5.0.0 and the retained image tags cannot run these recip
 - `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1` (rev `1bca67feffab2747e0e489e571185bc06336ee26`):
   EXL3 K4 MUL1 routed experts with the original BF16 core and optional MUL1 `k8-compact` / `k6-compact`
   core views, read directly from `config.json` + tensor headers.
-- `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ` (rev `5b6ffe7e5b847ef64915e95f48fefdecd6d46a6b`):
+- `wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC` (rev `a89b9716f433f7df715f2a107cea2e9901468307`, #875):
   FITQ K4 routed experts packed in the same MC layout, with the original BF16 core and FITQ
-  `k8-compact` (plain 8-bit) / `k6-compact` core views. Prefill runs the dense core and the
-  routed experts on INT8 activations by default (`EXL3_PREFILL=auto`; what that means for short prompts:
-  [FITQ INT8 prefill](../options.md#fitq-int8-prefill)).
-- `wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC` (rev `a89b9716f433f7df715f2a107cea2e9901468307`, #875): the same views and INT8 prefill in FITQ format 2, whose
-  matrices state their own input rotation widths ([format](../mc-checkpoints.md)), with the 6-bit code
-  `fitq_q4k6` in the `k6-compact` core. Same quality as FITQ 1.0 ([fidelity](#fitqp-k4-fidelity)).
+  `k8-compact` (plain 8-bit) / `k6-compact` (`fitq_q4k6`) core views, in FITQ format 2, whose
+  matrices state their own input rotation widths ([format](../mc-checkpoints.md)). Prefill runs the
+  dense core and the routed experts on INT8 activations by default (`EXL3_PREFILL=auto`; what that
+  means for short prompts: [FITQ INT8 prefill](../options.md#fitq-int8-prefill)). Same quality as the
+  retired FITQ 1.0 package ([fidelity](#fitqp-k4-fidelity)).
 - `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC`: the same publication contract with
   EXL3 K3.25 experts; its original-core card replaces the plain K3.25-Core-FP8
   card in the v6 set (#2473).
@@ -62,7 +62,7 @@ release after v5.0.0); v5.0.0 and the retained image tags cannot run these recip
   the loader path stays.
 
 **Starting configs** (current primary-only recipes, natural minimum and maximum; replace the
-placeholder Spark hosts and addresses): Official FP8 [min](../../examples/configs/glm53-flash-fp8-min.config) · [max](../../examples/configs/glm53-flash-fp8-max.config); EXL3 K4 MC K6 compact core [min](../../examples/configs/glm53-flash-exl3-k4-mc-k6-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-k6-max.config); EXL3 K4 MC [min](../../examples/configs/glm53-flash-exl3-k4-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-max.config); EXL3 K4 MC MUL1 [min](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config); EXL3 K4 MC FITQ [min](../../examples/configs/glm53-flash-exl3-k4-mc-fitq-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-fitq-max.config); FITQp K4 MC [min](../../examples/configs/glm53-flash-fitqp-k4-mc-min.config) · [max](../../examples/configs/glm53-flash-fitqp-k4-mc-max.config); EXL3 K3.25 MC [min](../../examples/configs/glm53-flash-exl3-k325-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k325-mc-max.config).
+placeholder Spark hosts and addresses): Official FP8 [min](../../examples/configs/glm53-flash-fp8-min.config) · [max](../../examples/configs/glm53-flash-fp8-max.config); EXL3 K4 MC K6 compact core [min](../../examples/configs/glm53-flash-exl3-k4-mc-k6-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-k6-max.config); EXL3 K4 MC [min](../../examples/configs/glm53-flash-exl3-k4-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-max.config); EXL3 K4 MC MUL1 [min](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config); FITQp K4 MC [min](../../examples/configs/glm53-flash-fitqp-k4-mc-min.config) · [max](../../examples/configs/glm53-flash-fitqp-k4-mc-max.config); EXL3 K3.25 MC [min](../../examples/configs/glm53-flash-exl3-k325-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k325-mc-max.config).
 
 ## Core views
 

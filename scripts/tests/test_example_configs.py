@@ -28,7 +28,7 @@ STARTING = re.compile(r"^(?P<model>[a-z0-9.-]+)-(?P<profile>min|max)\.config$")
 ML4_QUALIFICATION = {f"mistral-large4-exl3-k4-{size}.config" for size in ("min", "max")}
 NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
                     ("mistral-large4-exl3-k4", "glm53-flash-exl3-k4-mc",
-                     "glm53-flash-exl3-k4-mc-mul1", "glm53-flash-exl3-k4-mc-fitq", "glm53-flash-fitqp-k4-mc",
+                     "glm53-flash-exl3-k4-mc-mul1", "glm53-flash-fitqp-k4-mc",
                      "glm53-flash-exl3-k325-mc",
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
 QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
@@ -89,7 +89,6 @@ CHECKPOINTS = {
         "quant_method": "exl3", "bits": 4.0, "core_bits": 6.0, "head_bits": 6.0, "mtp_bits": 4.0}},
     "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC": {**GLMF, "quantization_config": {"quant_method": "exl3"}},
     "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "mul1"}},
-    "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-FITQ": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "fitq"}},
     "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC": {**GLMF, "quantization_config": {"quant_method": "exl3", "codebook": "fitq"}},
     "XiaomiMiMo/MiMo-V2.6-Flash-MOPD": {**MIMO, "hidden_size": 4096},
     "XiaomiMiMo/MiMo-V2.6-Pro-MOPD": {**MIMO, "hidden_size": 6144},
@@ -536,12 +535,12 @@ def test_published_matrix_pins_current_reports() -> None:
 
 
 # Recipes whose checkpoint left the nest (or HF): their retired cards keep the
-# report and the config path as history, but the config itself is deleted (#637, Decision #306).
+# report and the config path as history, but the config itself is deleted (#637, Decision #306, #1007).
 DELETED_CONFIGS = {f"{model}-{size}.config" for model in (
     "deepseek-v41-mxfp4", "v41-flash-strided",
     "glm53-flash-tr3", "glm53-exl3", "glm53-exl3-k6core", "glm53-flash-exl3", "muse-spark-exl3",
     "step5-exl3-k6core", "glm53-exlr8", "glm53-flash-exlr8-k4", "glm53-nvfp4", "glm53-flash-nvfp4",
-    "step5-nvfp4") for size in ("min", "max")}
+    "step5-nvfp4", "glm53-flash-exl3-k4-mc-fitq") for size in ("min", "max")}
 
 
 def assert_archived_config(entry: dict) -> None:
@@ -1473,8 +1472,8 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
         assert values["SPARK_COUNT"] == ("5" if minimum else "6")
         assert values["RTX_GPUS"] == ("1" if minimum else "2")
         assert values["SPECULATOR"] == "dspark" and values["POOL_TOKENS"] == "auto"
-    elif name.startswith(("glm53-flash-exl3-k4-mc-mul1-", "glm53-flash-exl3-k4-mc-fitq-")):
-        expected = keys(EXAMPLES / name.replace("k4-mc-mul1-", "k4-mc-").replace("k4-mc-fitq-", "k4-mc-"))
+    elif name.startswith("glm53-flash-exl3-k4-mc-mul1-"):
+        expected = keys(EXAMPLES / name.replace("k4-mc-mul1-", "k4-mc-"))
     elif name.startswith("glm53-flash-fitqp-k4-mc-"):
         expected = keys(EXAMPLES / name.replace("fitqp-k4-mc-", "exl3-k4-mc-"))
     elif name.startswith("glm53-flash-exl3-k325-mc-"):
@@ -1496,8 +1495,6 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
         ("mistral-", "Mistral-Large-4-EXL3-K4", "9c354cee78cd6feddb057549b8edde6e3b319822", "mistral_large4"),
         ("glm53-flash-exl3-k4-mc-mul1-", "GLM-5.3-Flash-EXL3-K4-MC-MUL1",
          "1bca67feffab2747e0e489e571185bc06336ee26", "glm5_flash"),
-        ("glm53-flash-exl3-k4-mc-fitq-", "GLM-5.3-Flash-EXL3-K4-MC-FITQ",
-         "5b6ffe7e5b847ef64915e95f48fefdecd6d46a6b", "glm5_flash"),
         ("glm53-flash-fitqp-k4-mc-", "GLM-5.3-Flash-FITQp-K4-MC", pinned_revision(GLMF_FITQP), "glm5_flash"),
         ("glm53-flash-exl3-k325-mc-", "GLM-5.3-Flash-EXL3-K3.25-MC",
          "175fb98fab962a07f9ec77d51c0f7505eb0091b6", "glm5_flash"),
