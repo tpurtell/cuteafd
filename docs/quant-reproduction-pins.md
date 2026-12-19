@@ -29,7 +29,8 @@ How the cuteafd commits were found:
   also carries the recorded GPTQModel submodule pin**. That is a code-identity match, not proof that the job ran from that
   exact commit. "until X" gives the next dev commit, in date order, where the match breaks.
 - Stages are listed separately: K4/K6 is the expert + K6 core encode; K8 is the later core-only K8 encode; pack is
-  the MC assembly, where `tool_sha256` is the sha256 of `quantization/mc_package.py`.
+  the MC assembly, where `tool_sha256` is the sha256 of `quantization/mc_package.py` at that commit (now
+  `quantization/mcq/mc_package.py`).
 - Files under `third_party/gptqmodel/...` were matched by the fork pin, not by file. `third_party/sparkinfer/...`
   files were matched by the recorded `sparkinfer_commit`.
 - Commits marked **(not on dev)** are not in dev history. Each has an annotated `repro/` tag on origin (see Pinned
@@ -48,6 +49,20 @@ MC = cuteafd-mc.json, PV = package-validation.json, QP = quantization-provenance
 QC = quantize_config.json `meta.provenance` / `meta.quantization_provenance`, MTP = original-mtp-repair.json,
 ERR = quantization-errors/ or per-module-errors.csv, RM = README.md (+ README.parent.md). Run data paths are under
 `/home/tj/Developer/cuteafd/peerswarm.state/work/data/` (wd/).
+
+## Retired at HEAD
+
+HEAD keeps one encoder, MCQ (`quantization/mcq/`), and only what it, verification and publication use. Past quants are
+reproduced from their pinned commits in the table below, never from code kept at HEAD. Removed so far:
+
+- #451: the 12 per-family dirs under `quantization/` and the top-level V4.1 K3.25 / FP4PLE / strided-Engram / HQA /
+  MC-assembly tools. The Ergo source pass moved to `quantization/mcq/adapters/ergo.py` (#588).
+- #985: the Python DeepSeek V4 EXL3 quantizer (`python/cuteafd_runtime/exl3_quantizer.py`, `exl3_experts.py`, the
+  `python/tools/qualify/deepseek_v4` calibration and validation tools, the DS4 HF publication tools; rows 19 and 40),
+  its generation A/B validator and `exl3_artifact_contract`, the `cuteafd_runtime` package, and
+  `quantization/repack_layout.py` (row 1's repack). The MC helpers that used to sit at the top of `quantization/`
+  (`mc_package`, `file_layout`, `panel_corpus`, `reply_ref`, `mc_postpublish`, `hub_lfs`, `hub_requirements`) now live
+  in `quantization/mcq/`; a pinned commit still has them at their old paths.
 
 ## Pinned commits
 

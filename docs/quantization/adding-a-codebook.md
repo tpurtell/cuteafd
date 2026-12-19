@@ -31,7 +31,7 @@ Rules:
 
 | Where | What to add |
 |---|---|
-| `quantization/mc_package.py` | The declaration in `gptqmodel_mc_view`; `EXTRA_TENSOR_SPECS` geometry for each extra tensor (the plugin's `extra_specs`, if it has one, must agree); a `CODEBOOK_MULTIPLIERS` entry only for a multiplier-style codebook |
+| `quantization/mcq/mc_package.py` | The declaration in `gptqmodel_mc_view`; `EXTRA_TENSOR_SPECS` geometry for each extra tensor (the plugin's `extra_specs`, if it has one, must agree); a `CODEBOOK_MULTIPLIERS` entry only for a multiplier-style codebook |
 | `quantization/mcq/plain.py` | The new suffixes in `PACKED` |
 | `quantization/mcq/verify.py` `engine_reference` | The engine's independent decode oracle (under `third_party/sparkinfer/tests/_reference/`), so `golden_decode` compares real tiles bit for bit against something that imports neither the quantizer nor a kernel |
 | `docs/mc-checkpoints.md` | The marker, the extra tensors, and the required feature |

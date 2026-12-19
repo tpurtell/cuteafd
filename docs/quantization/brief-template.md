@@ -4,6 +4,8 @@
 
 Quants are made by **MCQ** (`quantization/mcq/`), one streaming pipeline for every family and codebook. A brief no longer describes dataflow, recovery, numerics or file layout: the base owns them (§2). Nothing is copied from an older family directory.
 
+**MCQ is the encoder tool to build on.** New quantization work extends MCQ (an adapter, a codebook, or a step in the module that owns it; [module map](../../quantization/README.md#module-map)). A brief never asks for a per-family pipeline or a second encoder. Past quants reproduce from their pinned commits ([`docs/quant-reproduction-pins.md`](../quant-reproduction-pins.md)).
+
 - Operator page (commands, run root, resume, environment): [`quantization/README.md`](../../quantization/README.md).
 - A family MCQ does not know yet: [`adding-a-family.md`](adding-a-family.md) first, as its own reviewed change.
 - A new EXL3 codebook: [`adding-a-codebook.md`](adding-a-codebook.md) first.

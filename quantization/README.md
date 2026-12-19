@@ -2,10 +2,31 @@
 
 New quants are made by **MCQ** (`quantization/mcq/`): one streaming pipeline for every family and codebook. This page is its operator page.
 
+**MCQ is the encoder tool to build on.** New quantization work extends MCQ: a family is an adapter in `mcq/adapters/`, a codebook is a fork plugin plus its MCQ wiring, and a new step goes into the module that owns it. Do not add a per-family pipeline, a second encoder, or encoder code outside `quantization/mcq/`.
+
 - Writing a brief: [`docs/quantization/brief-template.md`](../docs/quantization/brief-template.md).
 - A new family: [`docs/quantization/adding-a-family.md`](../docs/quantization/adding-a-family.md). A new codebook: [`docs/quantization/adding-a-codebook.md`](../docs/quantization/adding-a-codebook.md).
 - Package format: [`docs/mc-checkpoints.md`](../docs/mc-checkpoints.md).
-- The legacy per-family pipelines and the V4.1 K3.25 tools that made the earlier published quants were deleted in #451. Each published quant's producing commit, fork pin, panel and receipts are in [`docs/quant-reproduction-pins.md`](../docs/quant-reproduction-pins.md); reproduce one from its pinned commit. Ergo's reply-reference source pass now runs on the MCQ adapter `mcq/adapters/ergo.py` (#588), which encodes nothing.
+- The legacy per-family pipelines, the V4.1 K3.25 tools and the DS4 EXL3 quantizer that made the earlier published quants were deleted (#451, #985). Each published quant's producing commit, fork pin, panel and receipts are in [`docs/quant-reproduction-pins.md`](../docs/quant-reproduction-pins.md); reproduce one from its pinned commit. Ergo's reply-reference source pass runs on the MCQ adapter `mcq/adapters/ergo.py` (#588), which encodes nothing.
+
+## Module map
+
+Everything is in `quantization/mcq/`; tests are `quantization/tests/test_mcq_*.py` (the cpu-gate's `--mcq` suite).
+
+| Module | Owns |
+|---|---|
+| `cli.py`, `__main__.py` | The recipe and every command (`python -m quantization.mcq <command>`) |
+| `adapters/` | Family adapters, the only family-specific code (`_template.py`, `glm5_flash.py` the worked example) |
+| `source.py`, `fork.py` | Streaming snapshot reads; the pinned GPTQModel fork import |
+| `panel_corpus.py`, `tekken.py` | The pinned calibration panels: render, prepare, load |
+| `calibrate.py`, `grouped.py`, `kda.py`, `ling3_ops.py` | The causal calibration pass, Hessians, low-row recovery, family block arithmetic |
+| `encode.py`, `rotation.py`, `predict.py`, `allocate.py` | Codebook encodes, rotation widths, mixed expert widths |
+| `probe.py`, `heldout.py`, `profiles.py` | The layer probe, held-out bars, memory admission |
+| `journal.py`, `supervise.py` | Identity, sealed-layer resume, restarts |
+| `writer.py`, `file_layout.py`, `mc_package.py`, `plain.py`, `naming.py` | Package files and layout, MC format records, plain packages, names |
+| `reply_ref.py` | The reply-reference sidecar (encode-side sums and the stand-alone pass) |
+| `verify.py`, `fitq_reference.py` | Verification from the packed bytes |
+| `publish.py`, `hub_lfs.py`, `hub_requirements.py`, `postpublish_inputs.py`, `mc_postpublish.py`, `release.py` | HTTP LFS publication, SparkNest stage and import, the one-command release |
 
 ## The recipe
 
@@ -97,7 +118,7 @@ What each command does:
 | `verify --baseline SHA256FILE` | A complete package verification (status `loader-pending`) with the package inventory that `publish` checks | GPU |
 | `verify --baseline SHA256FILE --planner CUTEAFD --plan-args '...'` | The same plus the real loader on every view (status `passed`). Required before serving, optional for publishing (see Publishing) | GPU |
 | `publish OUTPUT/NAME --repo ORG/NAME --baseline SHA256FILE --root RUN_ROOT/packages/NAME [--dry-run]` | Verified, resumable HTTP LFS upload with a receipt | network, no GPU |
-| `postpublish-inputs --root RUN_ROOT/packages/NAME` | The packet and the token-free Hub audit that `mc_postpublish.py stage` takes | network, no GPU |
+| `postpublish-inputs --root RUN_ROOT/packages/NAME` | The packet and the token-free Hub audit that `mc_postpublish stage` takes | network, no GPU |
 | `release --package NAME --repo ORG/NAME --card CARD [--discard OTHER] [--dry-run]` | Everything from the card to the SparkNest import and the removal of what the run owns, resumable (see Publishing). Runs `verify`, `publish` and `postpublish-inputs` itself | network, the host's GPU for the verify step |
 
 `probe`, `run` and `verify` take `--gpu-share S` (default 0.80; see GPU memory). Other `run` options: `--workers N` (expert slot workers; the default is the host class's: 1 on `gb10`, 4 on `rtx`; it does not change the output), `--witness` (records raw Hessian, route and boundary digests per layer, for determinism comparisons). `verify --exhaustive` compares every native byte with the source.
@@ -284,11 +305,11 @@ do not take it before a release removes anything.
 Published weights follow TJ's file rule (item 392). Routed experts use at most one file
 per layer, and so does core. Files hold whole layers and aim for 2–5 GB. Shared experts,
 shared native core, original core, each K8/K6 core and PLE/Engram tables each keep
-separate files. `file_layout.py` plans the files, the MC writer uses it, and the
+separate files. `mcq/file_layout.py` plans the files, the MC writer uses it, and the
 verifier and publisher refuse any other layout. The V4.1 PLE weight and scale tables
 keep their own files.
 
-The reply-reference sidecar (`reply_ref.py`, see `docs/mc-checkpoints.md`) is a
+The reply-reference sidecar (`mcq/reply_ref.py`, see `docs/mc-checkpoints.md`) is a
 separate `reply-ref` stack. It is one file, listed in no view index. An MCQ encode of an MC
-package computes it as it calibrates. `reply_ref.py run` computes the same means without an
-encode, and `reply_ref.py attach` adds a sidecar to a local MC package.
+package computes it as it calibrates. `python -m quantization.mcq.reply_ref run` computes the same means without an
+encode, and `reply_ref attach` adds a sidecar to a local MC package.

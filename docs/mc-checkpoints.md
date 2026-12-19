@@ -169,10 +169,10 @@ sealed layer, so a resumed run writes the same file. Every package of the run ca
 that one file, the writer lists it in the manifest, and `verify` checks it. Pilots and
 plain packages get no sidecar.
 
-`quantization/reply_ref.py run` computes the same means without an encode, for an
-existing package or a family that MCQ does not encode. `reply_ref.py store` keeps one
+`python3 -m quantization.mcq.reply_ref run` computes the same means without an encode, for an
+existing package or a family that MCQ does not encode. `reply_ref store` keeps one
 sidecar per source (`<store>/<org>--<name>@<revision>/`), from its own run root or an
-encode's `RUN_ROOT/reply-ref`, and `reply_ref.py attach` adds a sidecar to an existing
+encode's `RUN_ROOT/reply-ref`, and `reply_ref attach` adds a sidecar to an existing
 local package.
 
 The two ways do not write the same bytes. An encode feeds each expert from the whole
@@ -222,7 +222,7 @@ Field rules:
 - Writers and publication validators accept only these fields. They also check
   that no view index names the file or any `.reply_ref.` tensor.
 - `check_reply_ref_file` (`scripts/lib/mc_manifest.py`) binds the file's SHA256,
-  schema metadata and per-layer geometry. Writers and `reply_ref.py attach` call
+  schema metadata and per-layer geometry. Writers and `reply_ref attach` call
   it. Discovery never reads the sidecar.
 - The entry is not a `required_features` entry, because it does not change how
   weights are read.
@@ -239,7 +239,7 @@ over `agentic`, `exl3_standard`, and `long_context`, with `long_context` also
 recording `mode` (`full`, whole documents; `windowed` for older quants, with `window_tokens`), plus
 `corpus_manifest_sha256`)
 and in the model card's recipe table. Single source of truth for the panel pin is
-`quantization/panel_corpus.py`: new quants calibrate on
+`quantization/mcq/panel_corpus.py`: new quants calibrate on
 `wrldsuksgo2mars/agentic-quant-panel-v3@e3ac6ee612` (all three components);
 `wrldsuksgo2mars/agentic-quant-panel-v2@54683731eb` stays pinned for past runs.
 

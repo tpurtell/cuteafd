@@ -2,7 +2,7 @@
 
 A family is one file: `quantization/mcq/adapters/<family>.py`, copied from [`adapters/_template.py`](../../quantization/mcq/adapters/_template.py). The adapter is the only family-specific code in MCQ. It never touches files, Hessians, codebooks or recovery. `adapters/glm5_flash.py` is the worked example (MC package, KDA and MLA attention, mHC streams, a bundled MTP drafter); `adapters/ling3.py` is the plain-package example (FP8 source, grouped router); `quantization/tests/mcq_synthetic.py` is the smallest runnable one.
 
-The adapter lands on `dev` as its own reviewed change (numerics review tier) before the quant run that uses it. The brief for the run then starts from [`brief-template.md`](brief-template.md).
+MCQ is the encoder tool to build on: a new family is an adapter, never its own pipeline ([module map](../../quantization/README.md#module-map)). The adapter lands on `dev` as its own reviewed change (numerics review tier) before the quant run that uses it. The brief for the run then starts from [`brief-template.md`](brief-template.md).
 
 ## What the adapter answers
 
