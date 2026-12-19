@@ -177,7 +177,7 @@ def _source_bytes(adapter, package, entry, exhaustive):
 
 def package(adapter, plan, codebook, output, *, exhaustive=False):
     """Check a complete package against the plan, the format and the source. Reads headers,
-    markers and native windows only."""
+    markers, extended FITQ core row scales and native windows only."""
     output = Path(output)
     layout = file_layout.require_snapshot_layout(output, what="MC package")
     manifest = json.loads((output / MANIFEST).read_text())
@@ -215,6 +215,7 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
                 if not set(names) <= weights.keys() or weights.keys() & set(absent):
                     raise ValueError(f"{view} does not hold {module.name} as planned")
         _markers(plan, codebook, reader)
+        _dense_fitq_scales(plan, codebook, reader)
         _rotation_records(output, plan, codebook)
         _storage_records(output, plan, codebook)
         stored, extras = adapter_stored(adapter), {}
@@ -272,12 +273,15 @@ def rotation_records(storage, plan, codebook, modules):
                                  f"{width}-wide rotation blocks")
 
 
-def _format_field(codebook, config, quantize, what):
-    """``fitq_format`` in the quantize file and in every declaration of the config, exactly as the codebook asks for it:
-    the loader tells a package with rotation records from one without by this field alone."""
+def _format_field(codebook, config, quantize, what, *, core_bits=None):
+    """Check the format and compact core width across the quantize file and each config declaration."""
     expected = format_fields(codebook).get("fitq_format")
     nested = (config.get("text_config") or {}).get("quantization_config")
     for declaration in (quantize, config["quantization_config"], *([] if nested is None else [nested])):
+        if core_bits is not None:
+            width = declaration.get("core_bits")
+            if type(width) is not type(core_bits) or width != core_bits:
+                raise ValueError(f"{what} declares core_bits {width!r}, expected {core_bits!r}")
         stated = declaration.get("fitq_format")
         if type(stated) is not type(expected) or stated != expected:
             raise ValueError(f"{what} declares fitq_format {stated!r}, not {expected!r}")
@@ -289,7 +293,8 @@ def _rotation_records(output, plan, codebook):
     for view in plan.views:
         _, config, quantize, bits = mc_package.mc_manifest.FILES[view]
         document = json.loads((output / quantize).read_text())
-        _format_field(codebook, json.loads((output / config).read_text()), document, f"{view} view")
+        _format_field(codebook, json.loads((output / config).read_text()), document, f"{view} view",
+                      core_bits=bits if view != "original" else None)
         storage = document["tensor_storage"]
         rotation_records(storage, plan, codebook,
                          [(module, module.bits[0] if module.expert else bits) for module in plan.modules.values()
@@ -310,6 +315,22 @@ def _storage_records(output, plan, codebook):
             expected = plain.loader_view(storage_entry(codebook, module, width, plan.rotation))
             if plain.loader_view(storage[name]) != expected:
                 raise ValueError(f"{view} {name}: the storage record differs from the planned {expected}")
+
+
+def _dense_fitq_scales(plan, codebook, reader):
+    """Verify serialized FITQ 2.0 row scales on each extended dense view before accepting its package."""
+    if codebook.name != "fitq":
+        return
+    for module in plan.modules.values():
+        if module.expert:
+            continue
+        for bits in module.bits:
+            if bits not in mc_package.mc_manifest.FITQ_CORE_BITS:
+                continue
+            scales = reader.read(packed_kind(module, bits), f"{module.name}.fitq_srow")
+            if scales.dtype != torch.float32 or not bool(
+                    (torch.isfinite(scales) & (scales >= torch.finfo(torch.float32).tiny)).all()):
+                raise ValueError(f"{module.name} K{bits} fitq_srow must hold positive normal FP32 scales")
 
 
 def _markers(plan, codebook, reader):
@@ -425,7 +446,7 @@ def plugin_tiles(codebook, raw, bits, device):
         output = decode(packed, bits)
     elif codebook.marker_suffix == "fitq":
         fitq = fork_module("exllamav3.modules.quant.exl3_lib.fitq")
-        output = fitq.reconstruct_rotated(packed, torch.ones(128, dtype=torch.float16, device=device),
+        output = fitq.reconstruct_rotated(packed, torch.ones(128, dtype=torch.float32, device=device),
                                           fitq.code_for_width(bits))
     else:
         output = torch.empty((16, 128), dtype=torch.float16, device=device)

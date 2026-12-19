@@ -45,10 +45,10 @@ class Codec(Protocol):
     """A codebook as the pipeline uses it. ``packed`` keys are the codebook's own tensor names."""
     name: str
 
-    def supports(self, bits: int) -> bool: ...
-    def encode(self, weight: torch.Tensor, raw: dict, bits: int, device, *, name=None
+    def supports(self, bits: int | float) -> bool: ...
+    def encode(self, weight: torch.Tensor, raw: dict, bits: int | float, device, *, name=None
                ) -> tuple[dict[str, torch.Tensor], dict]: ...
-    def encode_many(self, items, bits: int, device, *, names=None) -> list[tuple[dict[str, torch.Tensor], dict]]:
+    def encode_many(self, items, bits: int | float, device, *, names=None) -> list[tuple[dict[str, torch.Tensor], dict]]:
         """``encode`` of each ``(weight, raw)`` pair (the projections ``names``), in order and bit-identically."""
     def reconstruct(self, packed: dict[str, torch.Tensor], shape, device) -> torch.Tensor: ...
 
@@ -216,8 +216,8 @@ class ForkCodec:
 
 @dataclass
 class ProjectionEncoding:
-    packed: dict[int, dict[str, torch.Tensor]]
-    metrics: dict[int, dict]
+    packed: dict[int | float, dict[str, torch.Tensor]]
+    metrics: dict[int | float, dict]
 
 
 def _encode_width(name, weight, raw, device, codec, width):
