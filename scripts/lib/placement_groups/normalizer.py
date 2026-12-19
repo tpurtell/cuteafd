@@ -145,7 +145,12 @@ def split(scope, manifest, revision, tree, dense=None):
                 value = {**value, "source_tree_sha256": None}
                 job = first["kimik3"]
             else:
-                job = first[family]
+                # Nano uses the geometry as its two header keys, but every
+                # worklist item carries the model family.
+                program_family = "nemochonk" if family == "nemochonk_nano" else family
+                if program_family not in first:
+                    raise ValueError(f"missing generic programs for {family}")
+                job = first[program_family]
             jobs[job][field][family] = value
     fragments = {name: _no_pin(payload(data), revision, tree) for name, data in jobs.items()}
     return layout, fragments

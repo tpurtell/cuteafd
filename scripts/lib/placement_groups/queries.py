@@ -101,7 +101,8 @@ def from_reads(reads):
 def _implementation():
     base = Path(__file__).parent
     return {name: xxh128((base / name).read_bytes()) for name in
-            ("_trace.py", "discovery.py", "queries.py", "sources.py", "toolchain.py")}
+            ("_trace.py", "discovery.py", "queries.py", "sources.py", "toolchain.py",
+             "native_trace.py", "dispatcher.py", "native_discovery.py")}
 
 
 def closure(trees, phases, build_kind="development"):
@@ -113,6 +114,17 @@ def closure(trees, phases, build_kind="development"):
                     "scripts/build/export-placement-inputs.py", "scripts/build/kernel-records.py", recipes.JOBS)):
                 raise ValueError("worker closure includes placement orchestration")
     observed = {phase: evaluate(trees, queries, build_kind)[0] for phase, queries in phases.items()}
+    # These modules execute before native tracing begins. Bind the actual
+    # snapshot, including on host-side verification of a different checkout.
+    if ["file", "engine", "scripts/lib/placement_groups/compiler.py"] in phases["sm188"]:
+        observed["bootstrap"] = {
+            path: trees[repo].files[path].xxh128 for repo, path in (
+                ("engine", "python/tools/lib/_pinned_sparkinfer.py"),
+                ("engine", "scripts/build/kernel-records.py"),
+                ("engine", "scripts/build/verify-sparkinfer-source.py"),
+                ("fork", "b12x/_lib/compiler.py"),
+            )
+        }
     observed["implementation_xxh128"] = _implementation()
     return observed
 

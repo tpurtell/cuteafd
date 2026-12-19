@@ -34,6 +34,8 @@ const OWNERS: &[&str] = &[
     "inkling2",
     "ernie55f",
     "lfm3",
+    "ling3",
+    "nemochonk",
 ];
 
 /// The set key commits to ordered job keys, their receipts and the assembly layout.

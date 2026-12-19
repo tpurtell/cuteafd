@@ -15,9 +15,10 @@ Check pinned_missing for expected groups absent from this stage before
 dispatch. Combine the verified subset with new seals before planning.
 
 All job keys include identity.py, normalizer.py, records.py, _trace.py,
-discovery.py, queries.py, sources.py and toolchain.py. Generic keys also
+discovery.py, queries.py, sources.py, toolchain.py, native_trace.py,
+dispatcher.py and native_discovery.py. Generic keys also
 include recipes.py. Edits to these modules invalidate the corresponding jobs.
-Production workers will run in a separate entry point with orchestration
+Run native workers with placement-produce.py. Keep orchestration
 (compare-sm-exports.py and kernel-records.py) outside the measured worker.
 Never filter recorded reads to match declarations. Extra reads fail sealing.
 Historical receipts include harness reads and cannot predict production hits.

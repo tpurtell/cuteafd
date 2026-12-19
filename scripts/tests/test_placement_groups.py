@@ -1584,3 +1584,69 @@ def test_immutable_tree_reads_linked_payload_once_per_walk(tmp_path, pair, monke
     with pytest.raises(ValueError, match="inventory mismatch"):
         store._read(target, "GROUP.json", header, pin)
     assert len(opened) == 4
+
+
+def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch):
+    from scripts.lib.placement_groups.native_packages import exl3_variants
+    from scripts.tests.test_compare_sm_exports import _recorded_exl3
+
+    package = _module("grouped_exl3", "python/tools/aot/package_exl3_aot.py")
+    for name, exporter, extra in JOBS["all"]:
+        if exporter != "package_exl3_aot.py":
+            continue
+        baseline = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+        args = dict(zip(extra[::2], extra[1::2], strict=True))
+        actual = []
+        for profile, rows, suffix, width, experts, topk, dtype, bits, options in exl3_variants(
+                package, args["--geometry"], args):
+            assert options.pop("compile_only") is True
+            actual.append((f"{profile}/m{rows}{suffix}", json.dumps(
+                [width, experts, rows, topk, dtype, list(bits), options], sort_keys=True)))
+        assert actual == baseline, name
+
+
+def test_pinned_miss_cannot_install_a_different_group(tmp_path, pair):
+    _, workers = pair
+    first, second, _ = workers
+    other = store.produce(tmp_path, second, workers.__getitem__)
+    with pytest.raises(ValueError, match="receipt differs"):
+        store.produce(tmp_path, first, workers.__getitem__, expected_receipt=other.receipt_xxh128)
+    assert not (tmp_path / "placement-groups" / first.owner / first.identity()).exists()
+    store.produce(tmp_path, first, workers.__getitem__)
+    with pytest.raises(ValueError):
+        store.produce(tmp_path, first, workers.__getitem__, expected_receipt=other.receipt_xxh128)
+
+
+def test_grouped_native_trace_rejects_unreviewed_helper():
+    from scripts.lib.placement_groups.native_trace import Trace
+
+    helper = ROOT / "scripts/lib/placement_groups/compiler.py"
+    with Trace() as capture:
+        helper.read_bytes()
+    with Trace(capture.result()):
+        helper.read_bytes()
+    with pytest.raises(ValueError, match="undeclared native placement dependency"):
+        with Trace(capture.result()):
+            helper.with_name("native_packages.py").read_bytes()
+
+
+def test_nano_header_and_capacity_stay_with_nemochonk_programs(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/aot"))
+    import export_b12x_nemochonk_aot as nano
+
+    plan = nano.plan_programs(geometries=("nano",), include_live=False)
+    dry = nano.dry_run_manifest(
+        plan, geometries=("nano",), kv_formats=nano.SUPPORTED_KV_FORMATS, core_view="original",
+        decode_rows=nano.SUPPORTED_DECODE_ROWS, prefill_rows=nano.PREFILL_ROWS,
+        max_context=nano.DEFAULT_MAX_CONTEXT, capability=120)
+    geometry = "nemochonk_nano"
+    # Use the native DSV4 worklist header order to check byte parity.
+    manifest = dict(schema=dry["schema"], families={geometry: dry["families"]["nano"]},
+                    family_capacities={geometry: {"max_context": nano.DEFAULT_MAX_CONTEXT}},
+                    capacities=dry["capacities"], sparkinfer_revision=LOCK["revision"], capability=dry["capability"],
+                    programs=[dict(name=d.name, family=d.family, op=d.op, labels=[d.name]) for d in plan])
+    layout, fragments = normalizer.split("all", manifest, LOCK["revision"], LOCK["source_tree_sha256"])
+    assert list(fragments) == ["all/programs/nemochonk"]
+    selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout, identity.key("selection", []), {})
+    rebuilt = assembly.join("all", layout, {k: {"catalog.json": v} for k, v in fragments.items()}, selection)
+    assert normalizer.payload(rebuilt) == normalizer.payload(manifest)

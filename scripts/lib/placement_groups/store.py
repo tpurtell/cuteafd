@@ -228,7 +228,7 @@ def _sync(path):
         os.close(fd)
 
 
-def _install(directory, marker, expected, files, empty, before_rename=None):
+def _install(directory, marker, expected, files, empty, before_rename=None, *, expected_receipt=None):
     """Stage next to the final directory. A racing writer must agree byte for byte.
 
     Readers resolve only exact keys and never accept .pending-* directories.
@@ -237,6 +237,8 @@ def _install(directory, marker, expected, files, empty, before_rename=None):
     if marker in files:
         raise ValueError(f"unexpected {marker} in payload")
     raw = canonical(dict(**expected, files=_inventory(files), empty=sorted(set(empty))))
+    if expected_receipt is not None and xxh128(raw) != hexdigest(expected_receipt):
+        raise ValueError("rebuilt placement receipt differs from pin")
     dirs = _directories(files, empty)
     with tempfile.TemporaryDirectory(dir=directory.parent, prefix=".pending-") as tmp:
         root = Path(tmp)
@@ -365,7 +367,7 @@ def plan_reuse(root, jobs, receipts, *, verify_skips=False):
                 pinned_missing=sum(row["reason"] == "missing" for row in decisions))
 
 
-def produce(root, job, worker, *, verify=False):
+def produce(root, job, worker, *, verify=False, expected_receipt=None):
     """Dispatch only on a miss, or verify a rebuild against the existing seal."""
     identity = job.identity()
     parent = _parent(root, "placement-groups", job.owner, create=True)
@@ -402,8 +404,11 @@ def produce(root, job, worker, *, verify=False):
             normalizer._no_pin(path.encode() + b"\0" + data, context["sparkinfer_revision"], context["source_tree_sha256"])
         if parse(files["RECORDS.json"])["sources_xxh128"] != job.reads_xxh128:
             raise ValueError("worker source reads differ from the declared inputs")
-        return _install(parent / identity, "GROUP.json", _group_header(job), files, [])
-    return _locked(parent, identity, lambda digest: _group(root, job, digest)[0], build,
+        return _install(parent / identity, "GROUP.json", _group_header(job), files, [],
+                        expected_receipt=expected_receipt)
+    def check(digest):
+        return _group(root, job, expected_receipt if digest is None else digest)[0]
+    return _locked(parent, identity, check, build,
                    verify or job.build_kind == "release")
 
 

@@ -27,7 +27,8 @@ def _generic(trees, scope, manifest, dense):
     if canonical(manifest["capacities"]) != canonical(capacities):
         raise ValueError(f"catalog capacities differ from {scope} invocation")
     if "dense_trellis_k6" in manifest["families"]:
-        if (not isinstance(dense, dict) or set(dense) != {"architectures", "row_policies"}
+        if (not isinstance(dense, dict) or not {"architectures", "row_policies"} <= set(dense)
+                or set(dense) - {"architectures", "row_policies", "v41_programs", "mul1_programs"}
                 or dense["architectures"] != _option(args, "--dense-trellis-families").split(",")):
             raise ValueError("missing or inconsistent shared dense recipe")
     elif dense is not None:
