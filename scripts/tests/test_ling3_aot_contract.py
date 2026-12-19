@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 AOT = ROOT / "python" / "tools" / "aot"
 
 
-def _stub_kda_inventory(*, tp=1, include_bf16_state=True, include_live=True, seq_ctas=1, prefill_rows=4096):
+def _stub_kda_inventory(*, tp=1, include_bf16_state=True, include_live=True, seq_ctas=1, prefill_rows=4096,
+                        prefill_chunked_all_rows=False):
     if tp not in (1, 2):
         raise ValueError(f"Ling KDA tp must be 1 or 2, got {tp!r}")
     prefix = "ling3" if tp == 1 else "ling32"
@@ -53,7 +54,8 @@ def _stub_kda_inventory(*, tp=1, include_bf16_state=True, include_live=True, seq
         pre_name = f"{prefix}_kda_core_m{prefill_rows}{s_tag}"
         items[pre_name] = (
             prefill_rows,
-            partial(fake_core, g, max_rows=prefill_rows, decode=False, state_dtype=sd, live_rows=False),
+            partial(fake_core, g, max_rows=prefill_rows, decode=False, state_dtype=sd, live_rows=False,
+                    chunked_all_rows=prefill_chunked_all_rows),
         )
     return items
 
@@ -257,6 +259,10 @@ def test_ling3_inventory_covers_tp1_tp2_all_8_kv_modes_and_milestone1_census(lin
                 assert f"{prefix}_kda_core_m{cap}{state_suffix}" in exact_names
             for cap in (64, 128):
                 assert f"{prefix}_kda_commit_m{cap}{state_suffix}" in exact_names
+    # #1023: the prefill cores run the chunked recurrence at every unit size; decode cores do not.
+    for family, suffix, op, _params, factory in combined_exact:
+        if op == "kda_core":
+            assert factory.keywords.get("chunked_all_rows", False) is suffix.startswith("kda_core_m4096"), suffix
 
     # MLA: 43 exact 64H + 28 exact 32H head-specific = 71 exact MLA programs across all 8 KV modes.
     mla_exact = [n for n in exact_names if "_mla_" in n]
@@ -347,7 +353,7 @@ def test_ling3_live_namespace_scoping_bms_guard_and_zero_regression(ling3_env):
     # Idempotence and native FP8 decode-only twinning (m64 + m128 twinned, m4096 NOT twinned).
     work = exporter.programs(tp=1, include_bms=True, include_bf16_state=True, include_live=False)
     exporter.append_ling3_native_fp8_projections(
-        work, tps=(1,), compile_fp8=lambda n, k, cap, out: ("fp8", n, k, cap, out)
+        work, tps=(1,), compile_fp8=lambda n, k, cap, out, static=False: ("fp8", n, k, cap, out)
     )
     count_before = len(work)
     live.append_live_work(work, _context(("ling3",), minor=0))
@@ -357,6 +363,7 @@ def test_ling3_live_namespace_scoping_bms_guard_and_zero_regression(ling3_env):
     assert "native_attention_n2176_k4096_m64_live" in names
     assert "native_attention_n2176_k4096_m128_live" in names
     assert "native_attention_n2176_k4096_m4096_live" not in names
+    assert "native_attention_n2176_k4096_m4096_static_live" not in names
     live.append_live_work(work, _context(("ling3",), minor=0))
     assert len(work) == after_first, "append_live_work must be idempotent"
 
@@ -522,17 +529,23 @@ def test_ling3_native_fp8_ffn_projections_tp1_tp2_dedup_and_live(ling3_env):
         work = []
         calls = []
 
-        def compile_fp8(n, k, cap, out):
-            calls.append((n, k, cap, out))
+        def compile_fp8(n, k, cap, out, static=False):
+            calls.append((n, k, cap, out, static))
             return ("fp8", n, k, cap, out)
 
         added = exporter.append_ling3_native_fp8_projections(work, tps=tps, compile_fp8=compile_fp8)
         assert len(added) == len(set(added)) == len(work)
         for tp in tps:
             for n, k, out in FFN_FP8_SHAPES[tp]:
-                for cap in (64, 128, 4096):
+                for cap in (64, 128):
                     name = f"native_attention_n{n}_k{k}_m{cap}{out}"
                     assert added.count(name) == 1, name
+                # #1023: prefill is the static W8A16 route only, never the row-tiled m4096.
+                assert added.count(f"native_attention_n{n}_k{k}_m4096{out}_static") == 1
+                assert f"native_attention_n{n}_k{k}_m4096{out}" not in added
+        # Only the prefill stage compiles static; the NextN gate has no prefill program.
+        assert all(static == (cap == 4096) for _, _, cap, _, static in calls)
+        assert (64, 4096, 4096, "bf16", True) not in calls
         for tp in {1, 2} - set(tps):
             for n, k, out in FFN_FP8_SHAPES[tp]:
                 assert f"native_attention_n{n}_k{k}_m64{out}" not in added
@@ -549,7 +562,7 @@ def test_ling3_native_fp8_ffn_projections_tp1_tp2_dedup_and_live(ling3_env):
         tp=2, include_live=False, include_shared_mla=False
     )
     exporter.append_ling3_native_fp8_projections(
-        work, tps=(1, 2), compile_fp8=lambda n, k, cap, out: ("fp8", n, k, cap, out)
+        work, tps=(1, 2), compile_fp8=lambda n, k, cap, out, static=False: ("fp8", n, k, cap, out)
     )
     live.append_live_work(work, _context(("ling3", "ling32"), minor=0))
     names = {f"{f}_{s}" for f, s, *_ in work}
@@ -558,6 +571,7 @@ def test_ling3_native_fp8_ffn_projections_tp1_tp2_dedup_and_live(ling3_env):
             assert f"native_attention_n{n}_k{k}_m64{out}_live" in names
             assert f"native_attention_n{n}_k{k}_m128{out}_live" in names
             assert f"native_attention_n{n}_k{k}_m4096{out}_live" not in names
+            assert f"native_attention_n{n}_k{k}_m4096{out}_static_live" not in names
         for name in COORDINATOR_FFN_EXPECTED[tp]:
             assert f"{name}_live" in names
 

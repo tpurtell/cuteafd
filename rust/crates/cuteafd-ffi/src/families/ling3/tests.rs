@@ -485,7 +485,7 @@ fn qkv_a_fp8_enforces_native_e4m3_storage_and_names() {
     assert_eq!(LingQkvAFp8::SCALE_BYTES, 17 * 32 * 4);
     assert_eq!(LingQkvAFp8::program_name(64, false), "native_attention_n2176_k4096_m64");
     assert_eq!(LingQkvAFp8::program_name(128, true), "native_attention_n2176_k4096_m128_live");
-    assert_eq!(LingQkvAFp8::program_name(4096, false), "native_attention_n2176_k4096_m4096");
+    assert_eq!(LingQkvAFp8::program_name(4096, false), "native_attention_n2176_k4096_m4096_static");
 }
 
 #[test]

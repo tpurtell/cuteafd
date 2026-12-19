@@ -4,7 +4,9 @@
 //! FFI helpers (`ProjectedKda`, `ProjectedKdaCommit`, `LingMlaDescriptor`,
 //! `native_attention::name_scheduled`), so the engine and the typed bindings
 //! cannot drift. Capacities follow the resolved `DECODE_ROWS` (decode) and the
-//! 4096-row prefill programs, never a live row count.
+//! 4096-row prefill programs, never a live row count. Prefill binds one route at
+//! every unit size (#1023): the `_static` W8A16 projections and a KDA core that runs
+//! the chunked recurrence at every row count, both attesting `exact_row_cap`.
 //!
 //! On a pair, KDA splits heads (`ling32_*`, 32 heads per rank) while every MLA
 //! layer has one whole owner (`cache::mla_owner`) and binds the full 64-head
@@ -19,8 +21,8 @@
 use super::options::Resolved;
 use cuteafd_core::FfnActivation;
 use cuteafd_ffi::{
-    draft_projection::{ProjectionOutput, ProjectionSchedule},
-    ling3::{LingBatchedMode, LingMlaDescriptor, LingMlaError, LingMlaMode, LingMlaRole, MAX_PREFILL_ROWS},
+    draft_projection::ProjectionOutput,
+    ling3::{fp8_schedule, LingBatchedMode, LingMlaDescriptor, LingMlaError, LingMlaMode, LingMlaRole, MAX_PREFILL_ROWS},
     native_attention,
     projected_kda::{KdaError, ProjectedKda, ProjectedKdaCommit, StateDtype},
 };
@@ -147,9 +149,9 @@ fn state_dtype(state: KdaState) -> StateDtype {
     match state { KdaState::F32 => StateDtype::Float32, KdaState::Bf16 => StateDtype::BFloat16 }
 }
 
-/// A native block-128 FP8 projection `n x k` at `capacity`.
+/// A native block-128 FP8 projection `n x k` at `capacity` (`_static` at the prefill stage).
 fn fp8(k: usize, n: usize, capacity: usize, output: ProjectionOutput, live: bool) -> String {
-    let name = native_attention::name_scheduled(k, n, capacity, output, ProjectionSchedule::RowTiled);
+    let name = native_attention::name_scheduled(k, n, capacity, output, fp8_schedule(capacity));
     if live { format!("{name}_live") } else { name }
 }
 
@@ -303,15 +305,19 @@ mod tests {
 
     fn cfg() -> Ling3Config { super::super::options::tests::config() }
 
-    /// Exporter vocabulary: the FP8 shapes at m64 / m128 / m4096 (+ `_live` at decode
-    /// capacities), the coordinator FFN glue, and the `ling3*_` KDA, MLA and BF16 head
-    /// projection stems.
+    /// Exporter vocabulary: the FP8 shapes at m64 / m128 (+ `_live`) and m4096 `_static`
+    /// (prefill shapes only: not the NextN gate), the coordinator FFN glue, and the `ling3*_`
+    /// KDA, MLA and BF16 head projection stems.
     fn exporter_knows(name: &str) -> bool {
         let base = name.strip_suffix("_live").unwrap_or(name);
         if let Some(shape) = base.strip_prefix("native_attention_") {
             return EXPORTED_FP8.iter().any(|&(n, k, f32)| [64, 128, 4096].iter().any(|&cap| {
-                shape == format!("n{n}_k{k}_m{cap}{}", if f32 { "_f32" } else { "" })
-                    && (cap != 4096 || base == name)
+                let f32 = if f32 { "_f32" } else { "" };
+                if cap == 4096 {
+                    (n, k) != (64, 4096) && base == name && shape == format!("n{n}_k{k}_m{cap}{f32}_static")
+                } else {
+                    shape == format!("n{n}_k{k}_m{cap}{f32}")
+                }
             }));
         }
         if EXPORTED_FFN_GLUE.contains(&base) { return true; }
@@ -355,7 +361,12 @@ mod tests {
         assert_eq!(f.mla_attention.name(), "ling3_dense_mla_extend_h64_fp8_m4096");
         assert_eq!(f.mla_q_absorb.name(), "ling3_mla_q_absorb_fp8_h64_prefill");
         assert_eq!(f.mla_gate_uv.name(), "ling3_mla_gate_uv_fp8_h64_prefill");
-        assert_eq!(f.mla_qkv_a.name(), "native_attention_n2176_k4096_m4096");
+        assert_eq!(f.mla_qkv_a.name(), "native_attention_n2176_k4096_m4096_static");
+        assert_eq!(f.kda_member.name(), "native_attention_n8192_k4096_m4096_static");
+        assert_eq!(f.kda_o.name(), "native_attention_n4096_k8192_m4096_static");
+        assert_eq!(f.mla_q_b.name(), "native_attention_n12288_k1536_m4096_static");
+        assert_eq!(f.dense_ffn.down.name(), "native_attention_n4096_k10240_m4096_static");
+        assert_eq!(f.mla_qkv_a.name(), cuteafd_ffi::ling3::LingQkvAFp8::program_name(4096, false));
         // The FFI helpers are the authority for every attention name.
         let mla = LingMlaDescriptor::new(LingMlaRole::Target, 64, MlaKvLayout::Fp8, 64, 4096, 262_144, true)?;
         assert_eq!(d.mla_attention.name(), mla.dense_mla_program(LingMlaMode::Decode, false)?);
@@ -376,6 +387,8 @@ mod tests {
         assert_eq!(p.kda_commit.name(), "ling32_kda_commit_m128_bf16");
         assert_eq!(p.expert_input_quant.name(), "ling32_expert_input_quant");
         assert_eq!(p.prefill.kda_core.name(), "ling32_kda_core_m4096_bf16");
+        assert_eq!(p.prefill.kda_o.name(), "native_attention_n4096_k4096_m4096_f32_static");
+        assert_eq!(p.prefill.shared_ffn.down.name(), "native_attention_n4096_k640_m4096_f32_static");
         assert_eq!(d.kda_member.name(), "native_attention_n4096_k4096_m128");
         assert_eq!(d.router.name(), "ling32_bf16_projection_k4096_n512_f32_comp");
         assert_eq!(d.norm.name(), "ling32_rmsnorm_h4096");

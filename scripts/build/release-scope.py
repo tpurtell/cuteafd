@@ -552,10 +552,14 @@ def ling_coordinator_names(*, dual=False):
         projections.extend([(4096, 4096, ''), (4096, 4096, '_f32'), (6144, 1536, ''),
                             (5120, 4096, ''), (4096, 5120, '_f32'),
                             (640, 4096, ''), (4096, 640, '_f32')])
+    # Decode stages keep the canonical GEMV; prefill binds the static W8A16 route at every unit
+    # size (#1023). The NextN gate (64, 4096) is decode only.
     result.update(
         f'native_attention_n{n}_k{k}_m{rows}{suffix}'
-        for n, k, suffix in projections for rows in (64, 128, 4096)
+        for n, k, suffix in projections for rows in (64, 128)
     )
+    result.update(f'native_attention_n{n}_k{k}_m4096{suffix}_static'
+                  for n, k, suffix in projections if (n, k) != (64, 4096))
     return result
 
 

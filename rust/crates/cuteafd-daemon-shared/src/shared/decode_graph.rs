@@ -655,6 +655,34 @@ fn check_exact_decode_rows<'a>(specs: impl IntoIterator<Item = (&'a str, &'a ser
     Ok(())
 }
 
+/// One arithmetic route per prefill unit size: each program named here (an FP8 projection
+/// that would otherwise switch from a skinny GEMV to tensor cores, or a recurrence that would
+/// switch from token-sequential to chunked) must attest `exact_row_cap` of at least its prefill
+/// `capacity`. A missing or smaller attestation refuses the launch by name, quoting a declared
+/// GEMV edge (`decode_rows`): otherwise a row's result depends on how many rows share its unit,
+/// so a prompt cut by the scheduler or resumed from a cached prefix is not bit-identical to one
+/// call (Ling #1023: a 44-row tail unit took the 64-row GEMV edge).
+pub fn require_exact_prefill_rows<'a>(programs: &cuteafd_ffi::programs::Programs<'_>,
+    names: impl IntoIterator<Item = &'a str>, capacity: usize) -> anyhow::Result<()> {
+    let specs = names.into_iter().map(|name| Ok((name, &programs.spec(name)?.geometry)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    check_exact_prefill_rows(specs, capacity)
+}
+
+fn check_exact_prefill_rows<'a>(specs: impl IntoIterator<Item = (&'a str, &'a serde_json::Value)>,
+    capacity: usize) -> anyhow::Result<()> {
+    for (name, geometry) in specs {
+        let cap = crate::shared::prefill_packing::manifest_row_cap(geometry);
+        let edge = geometry.get("decode_rows").and_then(serde_json::Value::as_u64)
+            .map(|rows| format!(", and declares a GEMV edge at {rows} rows")).unwrap_or_default();
+        anyhow::ensure!(cap >= capacity,
+            "{name} attests exact_row_cap={cap} below its {capacity}-row prefill capacity{edge}: a row's \
+             result would depend on how many rows share its unit (re-export it with one route through \
+             {capacity} rows)");
+    }
+    Ok(())
+}
+
 /// No KV/index/KDA storage writes, no MLA keys, and an independent conv sequence.
 /// Families append these sentinels to their own tables and ignore padded logits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1070,6 +1098,28 @@ mod tests {
             assert!(error.to_string().contains(name), "{error:#}");
         }
         super::check_exact_decode_rows([("compressor", &narrow)], 24).unwrap();
+    }
+
+    #[test]
+    fn exact_prefill_rows_refuse_gemv_edges_and_missing_attestations() {
+        use serde_json::json;
+        // The static W8A16 projection and the chunked-at-every-size KDA core (#1023).
+        let fixed = json!({"exact_row_cap": 4096, "decode_route_thresholds": [],
+            "reduction": "canonical_fp8_static_w8a16"});
+        let kda = json!({"exact_row_cap": 4096, "chunked_all_rows": true});
+        super::check_exact_prefill_rows([("native_attention_n8192_k4096_m4096_static", &fixed),
+            ("ling3_kda_core_m4096", &kda)], 4096).unwrap();
+        // The row-tiled m4096 program: GEMV through 64 rows, then TMA.
+        let tiled = json!({"decode_rows": 64, "reduction": "canonical_fp8_gemv64_w8a16", "max_rows": 4096});
+        let error = super::check_exact_prefill_rows([("ok", &fixed), ("native_attention_n8192_k4096_m4096", &tiled)],
+            4096).unwrap_err().to_string();
+        assert!(error.contains("native_attention_n8192_k4096_m4096") && error.contains("GEMV edge at 64 rows"),
+            "{error}");
+        // A KDA core without the attestation, and one attesting less than its capacity.
+        for geometry in [json!({"max_rows": 4096}), json!({"exact_row_cap": 64})] {
+            let error = super::check_exact_prefill_rows([("ling3_kda_core_m4096", &geometry)], 4096).unwrap_err();
+            assert!(error.to_string().contains("ling3_kda_core_m4096"), "{error:#}");
+        }
     }
 
     #[test]

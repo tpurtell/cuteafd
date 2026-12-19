@@ -19,7 +19,7 @@
 //! - Strict `#1562` R1 scalar bounds: `1 <= active_splits <= num_splits` (and `active_splits == 1`
 //!   for extend mode), exact operand order/dtypes, and 64-bit (`usize`) pool-scaled extent checks.
 
-use crate::draft_projection::ProjectionOutput;
+use crate::draft_projection::{ProjectionOutput, ProjectionSchedule};
 use crate::native_attention::{self, Fp8Projections};
 use crate::programs::{Program, ProgramSpec, Programs, Scalar};
 use crate::shared::projected_buffers::validate_buffers;
@@ -43,6 +43,14 @@ pub const PAGE_ROWS: usize = 64;
 pub const BMS_MAX_DECODE_ROWS: usize = 64;
 pub const MAX_DECODE_ROWS: usize = 128;
 pub const MAX_PREFILL_ROWS: usize = 4096;
+
+/// Ling's native FP8 projection schedule at a row-capacity stage. The decode/verify stages
+/// (64, 128) keep the canonical GEMV through their rows. The prefill stage takes the static
+/// W8A16 TMA route at every unit size, so a prefill row's bits do not depend on how many rows
+/// share its unit (#1023).
+pub fn fp8_schedule(capacity: usize) -> ProjectionSchedule {
+    if capacity <= MAX_DECODE_ROWS { ProjectionSchedule::RowTiled } else { ProjectionSchedule::Static }
+}
 pub const MAX_CONTEXT: usize = 2_097_152;
 pub const MROPE_SECTION: [u64; 3] = [8, 12, 12];
 pub const NORM_EPS: f64 = 1.0e-6;
@@ -450,7 +458,7 @@ impl<'a> LingQkvAFp8<'a> {
             QKV_A_STRIDE,
             capacity,
             ProjectionOutput::Bf16,
-            crate::draft_projection::ProjectionSchedule::RowTiled,
+            fp8_schedule(capacity),
         );
         if live { format!("{base}_live") } else { base }
     }
@@ -471,11 +479,12 @@ impl<'a> LingQkvAFp8<'a> {
     }
 
     pub fn load_prefill(programs: &'a Programs<'a>) -> Result<Self> {
-        let projections = Fp8Projections::load_base_only(
+        let projections = Fp8Projections::load_scheduled_base_only(
             programs,
             &[(HIDDEN, QKV_A_STRIDE)],
             MAX_PREFILL_ROWS,
             ProjectionOutput::Bf16,
+            fp8_schedule(MAX_PREFILL_ROWS),
         )?;
         Ok(Self {
             projections,

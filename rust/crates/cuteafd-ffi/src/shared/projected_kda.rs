@@ -89,6 +89,9 @@ pub struct Layout {
     pub live_rows: bool,
     pub state_dtype: StateDtype,
     pub seq_ctas: usize,
+    /// A prefill program that runs the chunked recurrence at every row count (`exact_row_cap`
+    /// equals its capacity): one route per unit size, one sequence per launch.
+    pub chunked_all_rows: bool,
 }
 
 impl Layout {
@@ -294,6 +297,14 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
     {
         return Err(KdaError::Invalid("scratch layout"));
     }
+    // The chunked-at-every-size attestation and its exact row cap come together, prefill only.
+    let chunked_all_rows = g["chunked_all_rows"].as_bool().unwrap_or(false);
+    let cap = g["exact_row_cap"].as_u64();
+    if g.get("chunked_all_rows").is_some_and(|v| !v.is_boolean())
+        || (chunked_all_rows && (decode || cap != Some(capacity as u64)))
+    {
+        return Err(KdaError::Invalid("chunked_all_rows / exact_row_cap"));
+    }
     Ok(Layout {
         profile,
         heads,
@@ -303,6 +314,7 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
         live_rows,
         state_dtype,
         seq_ctas,
+        chunked_all_rows,
     })
 }
 
@@ -477,7 +489,9 @@ impl Layout {
             || b.sequences > b.rows
             || b.sequences > b.state_slots
             || b.state_slots > i32::MAX as usize
-            || (!self.decode && (b.speculative || (b.rows > 64 && b.sequences != 1)))
+            // The chunked recurrence holds one sequence's state per launch.
+            || (!self.decode
+                && (b.speculative || ((b.rows > 64 || self.chunked_all_rows) && b.sequences != 1)))
         {
             return Err(KdaError::Invalid("batch/replay geometry"));
         }
@@ -812,6 +826,7 @@ mod tests {
             live_rows: false,
             state_dtype: StateDtype::Float32,
             seq_ctas: 1,
+            chunked_all_rows: false,
         };
         let spec = ProgramSpec {
             name: format!(
@@ -863,6 +878,7 @@ mod tests {
             live_rows,
             state_dtype,
             seq_ctas,
+            chunked_all_rows: false,
         };
         let mut ptr_names: Vec<String> = POINTERS.iter().map(|s| s.to_string()).collect();
         let mut contract = l.pointer_contract();
@@ -1077,6 +1093,39 @@ mod tests {
         let mut bad_cap = s.clone();
         bad_cap.capacity_rows = 64;
         assert!(validate_entry(&bad_cap, &e).is_err());
+    }
+
+    /// #1023: a prefill core that runs the chunked recurrence at every row count attests
+    /// `exact_row_cap` equal to its capacity, and takes one sequence per launch at any width.
+    #[test]
+    fn ling3_kda_prefill_chunked_all_rows_attestation_and_single_sequence() {
+        let (mut spec, entry) = ling3_fixture(64, 4096, StateDtype::Float32, false, 1);
+        let default = validate_entry(&spec, &entry).unwrap();
+        assert!(!default.chunked_all_rows);
+        spec.geometry["chunked_all_rows"] = json!(true);
+        spec.geometry["exact_row_cap"] = json!(4096);
+        let fixed = validate_entry(&spec, &entry).unwrap();
+        assert!(fixed.chunked_all_rows);
+        let (w, mut b) = buffers(fixed);
+        b.rows = 44;
+        assert!(fixed.operands(w, b).is_ok());
+        b.sequences = 2;
+        assert!(fixed.operands(w, b).is_err(), "chunked recurrence is one sequence per launch");
+        let (w, mut b) = buffers(default);
+        b.rows = 44;
+        b.sequences = 2;
+        assert!(default.operands(w, b).is_ok(), "the default program keeps short multi-sequence units");
+        for (cap, flag) in [(json!(64), json!(true)), (json!(null), json!(true)), (json!(4096), json!("yes"))] {
+            let mut bad = spec.clone();
+            bad.geometry["exact_row_cap"] = cap;
+            bad.geometry["chunked_all_rows"] = flag;
+            assert!(validate_entry(&bad, &entry).is_err());
+        }
+        // Decode cores keep the token-sequential recurrence.
+        let (mut dec, dec_entry) = ling3_fixture(64, 128, StateDtype::Float32, false, 1);
+        dec.geometry["chunked_all_rows"] = json!(true);
+        dec.geometry["exact_row_cap"] = json!(128);
+        assert!(validate_entry(&dec, &dec_entry).is_err());
     }
 
     #[test]

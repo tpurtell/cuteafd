@@ -21,7 +21,7 @@ use super::{plan::Local, programs::{Gate, Phase as Names}, weights::{Fp8, FfnWei
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
     draft_projection::ProjectionOutput,
-    ling3::{DenseMlaBatch, GateUvFp8Batch, LingDenseMla, LingMlaGateUvFp8, LingMlaQAbsorbFp8, LingMlaRankNormPack,
+    ling3::{fp8_schedule, DenseMlaBatch, GateUvFp8Batch, LingDenseMla, LingMlaGateUvFp8, LingMlaQAbsorbFp8, LingMlaRankNormPack,
         LingQkvAFp8, QAbsorbFp8Batch, QkvAFp8Batch, RankNormPackBatch},
     native_attention::Fp8Projections,
     programs::{Program, Programs, Scalar},
@@ -151,7 +151,7 @@ impl<'a> Kernels<'a> {
         if matches!(names.mla_gate, Gate::Fp8(_)) { whole.push((cfg.hidden, MLA_HEADS)); }
         let load = |shapes: &[(usize, usize)], output| -> Result<Fp8Projections<'a>> {
             let mut projections = if decode { Fp8Projections::load_decode_base_only(programs, shapes, capacity, output)? }
-                else { Fp8Projections::load_base_only(programs, shapes, capacity, output)? };
+                else { Fp8Projections::load_scheduled_base_only(programs, shapes, capacity, output, fp8_schedule(capacity))? };
             if live {
                 let missing = projections.bind_live(programs);
                 ensure!(missing.is_empty(), "Ling bucketed decode lacks live FP8 projections: {}", missing.join(", "));
@@ -197,6 +197,13 @@ impl<'a> Kernels<'a> {
                 gate_uv: LingMlaGateUvFp8::bind(programs, names.mla_gate_uv.name())?,
             })
         }).transpose()?;
+        if !decode {
+            // One route per prefill unit size (#1023): every program that would otherwise branch
+            // on its live rows attests exact rows through the phase capacity.
+            let exact = projections.program_names().chain(partials.iter().flat_map(Fp8Projections::program_names))
+                .chain([names.kda_core.name()]).chain(mla.is_some().then(|| names.mla_qkv_a.name()));
+            crate::shared::decode_graph::require_exact_prefill_rows(programs, exact, capacity)?;
+        }
         let library = programs.library();
         Ok(Self {
             decode,

@@ -13,6 +13,10 @@ Design invariants:
   descriptor, or ``PROGRAMS.json`` hash.
 - Fail-closed on rotated BMS (``i4mr*``) and on BMS decode capacities above 64 rows
   (``DECODE_ROWS=128`` is supported for all 6 non-BMS KV modes; BMS stays strictly ``<= 64``).
+- One prefill route at every unit size (#1023): the prefill FP8 projections are the
+  ``_static`` W8A16 programs and the prefill KDA cores run the chunked recurrence at every
+  row count; both attest ``exact_row_cap``, so a prefill row's bits do not depend on how many
+  rows share its unit. Decode/verify keeps the canonical GEMV and token-sequential programs.
 - Native persistent quantized storage: all FP8 projections (``w_qkv_a [2176, 4096]``,
   ``q_b``, ``qkv``, ``fg``, ``o_proj``/``dense``, ``w_uk``, ``w_uv``) remain E4M3 with FP32
   scales (zero persistent BF16 weight caches).
@@ -82,7 +86,7 @@ FP8_ATTENTION_SHAPES_BY_TP: dict[int, tuple[tuple[int, int, str], ...]] = {
         (4096, 8192, "bf16"),   # KDA o_proj & MLA/MTP dense
         (12288, 1536, "bf16"),  # MLA + MTP q_b (64 * 192)
         (8192, 4096, "bf16"),   # KDA q, k, v, f and g members (the KDA core reads each as [rows, 8192])
-        (64, 4096, "bf16"),     # MTP layer 72 g_proj (FP8 there, BF16 in the target MLA layers)
+        (64, 4096, "bf16"),     # MTP layer 72 g_proj (FP8 there, BF16 in the target MLA layers; decode only)
         (10240, 4096, "bf16"),  # dense FFN gate and up (layers 0-3)
         (4096, 10240, "bf16"),  # dense FFN down
         (1280, 4096, "bf16"),   # shared expert gate and up
@@ -400,6 +404,7 @@ def kda_programs(
         include_live=include_live,
         seq_ctas=seq_ctas,
         prefill_rows=prefill_rows,
+        prefill_chunked_all_rows=True,
     )
     entries = []
     for name, (cap, factory) in inventory.items():
@@ -669,6 +674,10 @@ def expert_wire_programs(*, tp: int = 1, prefill_rows: int = PREFILL_ROWS) -> li
     )]
 
 
+# Shapes only the NextN drafter binds: decode stages only, no prefill program.
+DECODE_ONLY_FP8_SHAPES = frozenset({(64, 4096, "bf16")})
+
+
 def fp8_projection_shapes(tps: Sequence[int] = (1,)) -> tuple[tuple[int, int, str], ...]:
     """Deduplicated native block-128 E4M3 ``(N, K, output)`` shapes for requested TP worlds."""
     seen: set[tuple[int, int, str]] = set()
@@ -692,15 +701,20 @@ def append_ling3_native_fp8_projections(
 ) -> list[str]:
     """Append deduplicated native block-128 FP8 attention and FFN projections onto ``work``.
 
-    Exports ``m64``, ``m128``, and ``m{prefill_rows}`` (exact-row) under ``native_attention``
-    without modifying any existing family's projection shapes or indices.
+    Exports the canonical-GEMV decode stages ``m64`` and ``m128``, and the prefill stage
+    ``m{prefill_rows}_static``: the W8A16 TMA route at every row count (#1023), never the
+    row-tiled ``m{prefill_rows}`` program whose GEMV edge at 64 rows made a prefill row's bits
+    depend on its unit's size. Other families' programs, shapes and indices are unchanged.
     """
     existing = {(family, suffix) for family, suffix, *_ in work}
     added: list[str] = []
     for n, k, output in fp8_projection_shapes(tps):
         out_suffix = "_f32" if output == "f32" else ""
-        for cap in (DECODE_ROWS, WIDE_DECODE_ROWS, prefill_rows):
-            suffix = f"n{n}_k{k}_m{cap}{out_suffix}"
+        stages = [(DECODE_ROWS, ""), (WIDE_DECODE_ROWS, "")]
+        if (n, k, output) not in DECODE_ONLY_FP8_SHAPES:
+            stages.append((prefill_rows, "_static"))
+        for cap, schedule in stages:
+            suffix = f"n{n}_k{k}_m{cap}{out_suffix}{schedule}"
             key = ("native_attention", suffix)
             if key in existing:
                 continue
@@ -708,7 +722,9 @@ def append_ling3_native_fp8_projections(
             params: dict[str, Any] = {"max_rows": cap}
             if cap == WIDE_DECODE_ROWS:
                 params["decode_rows"] = WIDE_DECODE_ROWS
-            work.append((*key, "attention_projection", params, partial(compile_fp8, n, k, cap, output)))
+            factory = (partial(compile_fp8, n, k, cap, output, static=True) if schedule
+                       else partial(compile_fp8, n, k, cap, output))
+            work.append((*key, "attention_projection", params, factory))
             added.append(f"native_attention_{suffix}")
     return added
 
