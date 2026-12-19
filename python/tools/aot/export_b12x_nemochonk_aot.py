@@ -1578,29 +1578,30 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
     raise ValueError(f"unrecognized NemoChonk op {op!r} for {desc.name!r}")
 
 
-def _compile_nano_decode_topk(**kwargs):
+def _compile_serving_decode_topk(**kwargs):
     from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_index_topk_aot
 
     program = compile_nemochonk_index_topk_aot(**kwargs)
     g = program.geometry
-    # SparkInfer uses "paged_fused" for two different algorithms. Nano uses
+    # SparkInfer uses "paged_fused" for two different algorithms. NemoChonk uses
     # _narrow_fused.py (rank64 ties, last CTA merges, no grid barrier). Only
     # identify that specific ABI here; the shared guards reject generic fused.
-    if (program.name != "nemochonk_index_topk_decode_h4_logical"
+    heads = kwargs["num_heads"]
+    if (heads not in (4, 8) or program.name != f"nemochonk_index_topk_decode_h{heads}_logical"
             or g.get("route") != "paged_fused" or g.get("mode") != "decode"
-            or g.get("num_heads") != 4 or g.get("topk") != INDEX_TOPK
+            or g.get("num_heads") != heads or g.get("topk") != INDEX_TOPK
             or g.get("output_index_space") != "logical"
             or g.get("max_rows") not in SUPPORTED_DECODE_ROWS
             or g.get("deterministic") is not True or g.get("runtime_sm_count") is not False
             or g.get("supertile_tokens") != 0 or "minimum_sms" in g):
-        raise ValueError(f"unexpected Nano narrow indexer geometry: {g}")
+        raise ValueError(f"unexpected NemoChonk narrow indexer geometry: {g}")
     return replace(program, geometry={**g, "route": "narrow_fused"})
 
 
-def nano_serving_programs():
-    for family, suffix, op, params, factory in programs(geometries=("nano",), include_live=False):
+def serving_programs(geometries: Sequence[str]):
+    for family, suffix, op, params, factory in programs(geometries=geometries, include_live=False):
         if op == "index_topk" and params["mode"] == "decode":
-            factory = partial(_compile_nano_decode_topk, **factory.keywords)
+            factory = partial(_compile_serving_decode_topk, **factory.keywords)
         yield family, suffix, op, params, factory
 
 

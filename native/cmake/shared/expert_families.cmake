@@ -16,7 +16,7 @@
 set(CUTEAFD_NATIVE_EXPERT_FAMILIES)
 foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(entry MATCHES ":(fp8|nvfp4|nvfp4a4|mxfp8)$" OR entry STREQUAL "step5:bf16"
-     OR entry STREQUAL "nemochonk_nano:mxfp4")
+     OR entry MATCHES "^nemochonk_(nano|flash):mxfp4$")
     continue()
   endif()
   if(NOT entry MATCHES ":exl3-k")

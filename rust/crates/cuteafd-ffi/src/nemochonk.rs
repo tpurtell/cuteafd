@@ -4231,17 +4231,18 @@ impl<'a> NemoChonkIndexTopK<'a> {
         }
         let g = &spec.geometry;
         let narrow_fused = uses_narrow_fused_decode(desc.index_heads, max_rows, mode, desc.topk);
-        // The shared serving table distinguishes Nano's barrier-free narrow
+        // The shared serving table distinguishes NemoChonk's barrier-free narrow
         // indexer from co-resident fused kernels. Standalone SparkInfer records
         // the underlying paged_fused route for the same narrow ABI.
-        let nano_serving = desc == NemoChonkIndexerDescriptor::from_geometry(NemoChonkGeometry::NANO)
+        let serving = (desc == NemoChonkIndexerDescriptor::from_geometry(NemoChonkGeometry::NANO)
+            || desc == NemoChonkIndexerDescriptor::from_geometry(NemoChonkGeometry::FLASH))
             && matches!(max_rows, DECODE_ROWS | WIDE_DECODE_ROWS)
             && output_space == NemoChonkIndexSpace::Logical
             && g["route"].as_str() == Some("narrow_fused")
             && g.get("minimum_sms").is_none();
         let expected_route = match mode {
             NemoChonkMqaMode::Prefill => "packed_contiguous",
-            NemoChonkMqaMode::Decode if narrow_fused && nano_serving => "narrow_fused",
+            NemoChonkMqaMode::Decode if narrow_fused && serving => "narrow_fused",
             NemoChonkMqaMode::Decode if narrow_fused => "paged_fused",
             NemoChonkMqaMode::Decode => "paged_tiled",
         };
@@ -6914,6 +6915,17 @@ mod tests {
             true,
         )
         .unwrap();
+
+        let mut flash_serving = flash_idx_spec.clone();
+        flash_serving.geometry["route"] = json!("narrow_fused");
+        let validate_flash = |spec: &ProgramSpec| {
+            NemoChonkIndexTopK::validate_spec(
+                spec, flash_idx, NemoChonkMqaMode::Decode, 128, NemoChonkIndexSpace::Logical, true,
+            )
+        };
+        validate_flash(&flash_serving).unwrap();
+        flash_serving.geometry["minimum_sms"] = json!(48);
+        assert!(validate_flash(&flash_serving).is_err());
 
         // Fail-closed negative cases on narrow-head paged_fused:
         // (a) deterministic=false MUST be rejected

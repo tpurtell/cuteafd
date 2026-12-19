@@ -37,7 +37,7 @@ wip_native_required_items() {
         [[ "$role" == expert && "$family" == v41_dspark:exl3-* ]] && continue
         printf 'dir exl3\nfile exl3/exl3-%s-%s/manifest.json\n' "${family%%:*}" "${family#*:exl3-}"
         continue ;;
-      *:fp8|nemochonk_nano:mxfp4) package="fp8-${family%%:*}" ;;
+      *:fp8|nemochonk_nano:mxfp4|nemochonk_flash:mxfp4) package="fp8-${family%%:*}" ;;
       step5:bf16) package=fp8-step5-bf16-weights ;;
       step5:nvfp4) package=fp8-step5-nvfp4a4 ;;
       *:nvfp4|*:nvfp4a4) package="fp8-${family%%:*}-${family#*:}" ;;

@@ -3369,6 +3369,8 @@ def dense_family_scopes(families, exlr8_family):
     return k6, native
 
 
+NEMOCHONK_GEOMETRIES = ("nemochonk_nano", "nemochonk_flash", "nemochonk_flash2")
+
 VALID_GEOMETRIES = frozenset((
     "flash", "flash2", "pro", "pro2", "glm", "glm2", "mimo", "mimo2", "mimop",
     "mimop2", "mimof", "mimof2", "glmf", "glmf2", "qwen4", "qwen42", "qwen35", "qwen38",
@@ -3377,7 +3379,7 @@ VALID_GEOMETRIES = frozenset((
     "qwen4moe", "qwen4moe_fp8",
     "hy4f", "hy4f2", "hy4", "hy42", "glm_stage", "glm2_stage", "glmf_stage",
     "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention", "ernie55f", "lfm3",
-    "ling3", "ling32", "nemochonk_nano",
+    "ling3", "ling32", *NEMOCHONK_GEOMETRIES,
 ))
 
 
@@ -3666,17 +3668,20 @@ def build_worklist(args, props):
         "programs": [],
     }
     work = []
+    nemo = [name for name in geometries if name in NEMOCHONK_GEOMETRIES]
     for name in geometries:
-        if name == "nemochonk_nano":
+        if name in NEMOCHONK_GEOMETRIES:
             if (props.major, props.minor) != (12, 0):
-                raise ValueError("NemoChonk Nano serving programs require SM120")
-            import export_b12x_nemochonk_aot as nano
-            manifest["families"][name] = nano.manifest_family_metadata(
-                geometry="nano", kv_formats=nano.SUPPORTED_KV_FORMATS, core_views=("original",),
-                decode_rows=nano.SUPPORTED_DECODE_ROWS, prefill_rows=nano.PREFILL_ROWS,
-                max_context=nano.DEFAULT_MAX_CONTEXT)
-            manifest["family_capacities"][name] = {"max_context": nano.DEFAULT_MAX_CONTEXT}
-            work += nano.nano_serving_programs()
+                raise ValueError("NemoChonk serving programs require SM120")
+            import export_b12x_nemochonk_aot as nc
+            manifest["families"][name] = nc.manifest_family_metadata(
+                geometry=name.removeprefix("nemochonk_"), kv_formats=nc.SUPPORTED_KV_FORMATS,
+                core_views=("original",), decode_rows=nc.SUPPORTED_DECODE_ROWS,
+                prefill_rows=nc.PREFILL_ROWS, max_context=nc.DEFAULT_MAX_CONTEXT)
+            manifest["family_capacities"][name] = {"max_context": nc.DEFAULT_MAX_CONTEXT}
+            # Build a single union because TP1 and TP2 share program names.
+            if name == nemo[0]:
+                work += nc.serving_programs(tuple(n.removeprefix("nemochonk_") for n in nemo))
             continue
         if name == "lfm3":
             if (props.major, props.minor) != (12, 0):
@@ -4608,7 +4613,7 @@ def parse_args(argv=None):
                              "glmf_stage/glmf2_stage (full/TP2 GLM Flash primitive boundaries), "
                              "dense_trellis_k6 (native K6 core projections), "
                              "native_attention (block-128 FP8 projection stages), "
-                             "nemochonk_nano (Nano TP1, 64/128 decode), ernie55f (target-only ERNIE 5.5 Flash programs)")
+                             "nemochonk_nano, nemochonk_flash, nemochonk_flash2 (64/128 decode), ernie55f (target-only ERNIE 5.5 Flash programs)")
     parser.add_argument("--fitq-srow-bytes", type=int, choices=(2, 4))
     parser.add_argument("--dense-trellis-families",
                         help="architecture tables for dense_trellis_k6 and exlr8_dense: kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk "
@@ -4673,7 +4678,7 @@ def main() -> None:
         raise SystemExit("EXLR8 requires explicit --exlr8-family glm and/or glmf")
     if not geometries or any(name not in VALID_GEOMETRIES for name in geometries):
         raise SystemExit("--geometry takes flash, flash2, pro, pro2, glm, glm2, mimo, mimo2, mimop, mimop2, mimof, mimof2, "
-                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, ernie55f, lfm3, ling3, ling32, nemochonk_nano, qwen4moe and/or qwen4moe_fp8")
+                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, ernie55f, lfm3, ling3, ling32, nemochonk_nano, nemochonk_flash, nemochonk_flash2, qwen4moe and/or qwen4moe_fp8")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
     if args.allow_nondeterministic_dsa_topk:
