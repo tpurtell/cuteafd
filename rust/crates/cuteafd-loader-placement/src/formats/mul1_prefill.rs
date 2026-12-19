@@ -17,6 +17,8 @@ pub const MAX_ROWS: usize = 4096;
 /// From here a matrix may run on unpacked weights: only whole 4096-row units, since below that the packed GEMM is as
 /// fast or faster on every measured shape (#1025 rule study, job #28755).
 pub const UNPACKED_MIN_ROWS: usize = 4096;
+/// The same for [`KRange::Split`] (the rule before #1025).
+pub const SPLIT_UNPACKED_MIN_ROWS: usize = 1024;
 /// Unpacked weights of one launch, to stay inside L2 with the input.
 pub const UNPACKED_BAND_BYTES: usize = 64 << 20;
 /// Placement of every scratch operand.
@@ -65,6 +67,24 @@ pub fn launch(program: impl Into<String>, scalars: &[usize], scratch: Vec<(&'sta
     Launch { program: program.into(), scalars: scalars.iter().map(|&value| value as i32).collect(), scratch, slice: None }
 }
 
+/// How a prefill GEMM spreads each output tile's K range over CTAs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KRange {
+    /// One CTA a tile, whole K in order ([`unsplit_sms`]): a row's result never depends on the rows beside it.
+    Whole,
+    /// The GEMM's Stream-K rule on every SM: a split last wave keeps small units fast, but which tiles split depends on
+    /// the row count, so a row's result depends on its batch (#1025). Unpacked weights from 1024 rows.
+    Split,
+}
+
+/// Split-K slots the prefill GEMM writes on `sms` CTAs: two per CTA that works on the split last wave.
+pub fn partial_bytes(k: usize, blocks: usize, rows: usize, tile: usize, sms: usize) -> usize {
+    let (inputs, total) = (k / 128, rows.div_ceil(tile) * blocks);
+    let (waves, tail) = (total / sms, total % sms);
+    let split = if !splits(inputs, total, sms) { 0 } else if waves == 0 { total } else { tail };
+    2 * sms.min(split * inputs.min(6)) * tile * 128 * 4
+}
+
 /// Whether the prefill GEMM splits the K range of its last wave's tiles over `total` tiles on `ctas` CTAs
 /// (`_v41_routes._splits`, the rule of its run()). `inputs` is K / 128.
 pub fn splits(inputs: usize, total: usize, ctas: usize) -> bool {
@@ -88,16 +108,24 @@ fn swizzle(blocks: usize, tiles: usize, sms: usize) -> usize {
     if blocks <= 12 { blocks.clamp(1, 4) } else { (sms / tiles).clamp(4, 16) }
 }
 
-/// Tile mode (0: 256 rows a tile, 1: 128), swizzle and `sms` scalar ([`unsplit_sms`]) of the 16-bit prefill GEMM
-/// (`_v41_routes._prefill_tiles`).
-pub fn prefill_tiles(k: usize, blocks: usize, rows: usize, sms: usize, wo_a: bool) -> (usize, i64, usize) {
+/// Tile mode (0: 256 rows a tile, 1: 128), swizzle, `sms` scalar and split-K bytes of the 16-bit prefill GEMM
+/// (`_v41_routes._prefill_tiles`; [`KRange::Split`]: its rule before #1025).
+pub fn prefill_tiles(k: usize, blocks: usize, rows: usize, sms: usize, wo_a: bool, range: KRange) -> (usize, i64, usize, usize) {
     let (wide, narrow) = (rows.div_ceil(256), rows.div_ceil(128));
     let order = |tiles| -(if wo_a { 8 } else { swizzle(blocks, tiles, sms) } as i64);
+    let tiles = |tile| match range {
+        KRange::Whole => (unsplit_sms(k / 128, blocks, rows, tile, sms), 0),
+        KRange::Split => (sms, partial_bytes(k, blocks, rows, tile, sms)),
+    };
     if rows >= 256 && 5 * (256 * wide - rows) <= rows && wide * blocks >= sms
-        && (k >= 2304 || wo_a || wide * blocks >= 4 * sms) {
-        return (0, order(wide), unsplit_sms(k / 128, blocks, rows, 256, sms));
+        && (k >= 2304 || wo_a || wide * blocks >= 4 * sms)
+        // Never more split-K scratch than tiles of 128 rows can take.
+        && tiles(256).1 <= 2 * sms * 128 * 128 * 4 {
+        let (ctas, partial) = tiles(256);
+        return (0, order(wide), ctas, partial);
     }
-    (1, order(narrow), unsplit_sms(k / 128, blocks, rows, 128, sms))
+    let (ctas, partial) = tiles(128);
+    (1, order(narrow), ctas, partial)
 }
 
 /// Tile mode (0: 192 rows a tile, the fixed `192x128_sk`; 1: 128; 2: 64 below 128 rows, which never splits), swizzle
@@ -145,13 +173,14 @@ impl Dense {
 
     /// The launches of a prefill unit of `rows` rows, in order.
     pub fn launches(self, rows: usize, sms: usize, precision: Precision) -> Vec<Launch> {
-        match precision { Precision::A16 => self.launches_a16(rows, sms), Precision::A8 => self.launches_a8(rows, sms) }
+        match precision { Precision::A16 => self.launches_a16(rows, sms, KRange::Whole), Precision::A8 => self.launches_a8(rows, sms) }
     }
 
-    fn launches_a16(self, rows: usize, sms: usize) -> Vec<Launch> {
+    /// The 16-bit launches of a prefill unit with the GEMM's K ranges spread as `range` says.
+    pub fn launches_a16(self, rows: usize, sms: usize, range: KRange) -> Vec<Launch> {
         let Self { k, n, bits, side, output } = self;
         let (limit, dtype, blocks) = (4 * sms, output.as_str(), n / 128);
-        if rows >= UNPACKED_MIN_ROWS {
+        if rows >= if range == KRange::Split { SPLIT_UNPACKED_MIN_ROWS } else { UNPACKED_MIN_ROWS } {
             let bands = unpacked_bands(k, n, rows, sms);
             // At least 0.6 of the SMs busy per launch.
             if 5 * blocks * rows.div_ceil(256) >= 3 * sms * bands.len() {
@@ -165,10 +194,10 @@ impl Dense {
                 return out;
             }
         }
-        let tiles = prefill_tiles(k, blocks, rows, sms, false);
-        let scratch = pack([("rot", rows * k * 2), ("partial", 0)]);
+        let (mode, swizzle, ctas, partial) = prefill_tiles(k, blocks, rows, sms, false, range);
+        let scratch = pack([("rot", rows * k * 2), ("partial", partial)]);
         vec![launch("v41_h128_ingress_bf16", &[rows, k, limit], vec![scratch[0]]),
-            gemm(format!("v41_prefill_a16_k{bits}_s{side}_{dtype}"), [k, n], 0, rows, sms, tiles, scratch)]
+            gemm(format!("v41_prefill_a16_k{bits}_s{side}_{dtype}"), [k, n], 0, rows, sms, (mode, swizzle, ctas), scratch)]
     }
 
     fn launches_a8(self, rows: usize, sms: usize) -> Vec<Launch> {

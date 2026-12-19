@@ -16,7 +16,10 @@ pub const DECODE_ROWS: usize = 128;
 /// beside it; wider decode steps (`129..=256`) run in bounded `<=128`-row pieces.
 pub const FUSED_DECODE_ROWS: usize = 128;
 pub use cuteafd_loader_placement::formats::mul1_prefill::{Launch, MAX_ROWS};
-use cuteafd_loader_placement::formats::mul1_prefill::{self, align, gemm as prefill, launch, pack, prefill_tiles, Dense, Output, Precision, ALIGN};
+use cuteafd_loader_placement::formats::mul1_prefill::{self, align, gemm as prefill, launch, pack, prefill_tiles, Dense, KRange, Output, Precision, ALIGN};
+/// How V4.1's prefill GEMMs spread K: split-K on every SM, as before #1025, so small units stay fast and a row's result
+/// still depends on its batch. TJ (Ask #323 B) keeps V4.1 here until a fixed-split kernel gives both.
+const K_RANGE: KRange = KRange::Split;
 const WO_A_CHUNK_ROWS: usize = 768;
 const WO_A_UNPACKED_MIN_ROWS: usize = 2048;
 /// Alignment of fused-decode scratch planes (`x_rot` and `partial`) inside the 64 KiB-aligned shared scratch (`#727`).
@@ -353,11 +356,12 @@ pub fn owner_bytes(matrices: &[Matrix], rows: Rows, sms: usize) -> Result<[usize
     ])
 }
 
-/// `_v41_routes.wo_a_launches`: decode steps of up to [`DECODE_ROWS`] take the fused decode program; prefill units run
-/// the prefill GEMM at every row count, since the decode program rounds differently (#1025).
+/// `_v41_routes.wo_a_launches`: decode steps of up to [`DECODE_ROWS`] take the fused decode program, and so do prefill
+/// units under [`KRange::Split`]; with [`KRange::Whole`] prefill units run the prefill GEMM at every row count, since
+/// the decode program rounds differently (#1025).
 fn wo_a_launches(bits: usize, rows: usize, sms: usize, step: Step) -> Vec<Launch> {
     let (limit, [slice_n, slice_k]) = (4 * sms, SLICE);
-    if rows <= DECODE_ROWS && step == Step::Decode {
+    if rows <= DECODE_ROWS && (step == Step::Decode || K_RANGE == KRange::Split) {
         let scratch = if rows <= 16 { vec![("rot", 0, 0), ("partial", 0, 64 * 8 * rows * 128 * 4)] } else {
             pack([("rot", SLICES * rows * slice_k * 2), ("partial", rows.div_ceil(64) * 64 * 4 * 64 * 128 * 4)])
         };
@@ -380,16 +384,17 @@ fn wo_a_launches(bits: usize, rows: usize, sms: usize, step: Step) -> Vec<Launch
     }
     for first in (0..rows).step_by(WO_A_CHUNK_ROWS) {
         let chunk = WO_A_CHUNK_ROWS.min(rows - first);
-        let tiles = prefill_tiles(slice_k, SLICES * slice_n / 128, chunk, sms, true);
-        let scratch = pack([("rot", SLICES * chunk * slice_k * 2), ("partial", 0)]);
+        let (mode, swizzle, ctas, partial) = prefill_tiles(slice_k, SLICES * slice_n / 128, chunk, sms, true, K_RANGE);
+        let scratch = pack([("rot", SLICES * chunk * slice_k * 2), ("partial", partial)]);
         out.push(launch("v41_wo_a_ingress_bf16", &[first, chunk, limit], vec![("rot", scratch[0].1, scratch[0].2)]));
-        out.push(prefill(format!("v41_prefill_a16_k{bits}_wo_a"), [slice_k, SLICES * slice_n], first, chunk, sms, tiles, scratch));
+        out.push(prefill(format!("v41_prefill_a16_k{bits}_wo_a"), [slice_k, SLICES * slice_n], first, chunk, sms,
+            (mode, swizzle, ctas), scratch));
     }
     out
 }
 
 fn dense_launches(k: usize, n: usize, bits: usize, side: usize, rows: usize, sms: usize, f32: bool) -> Vec<Launch> {
-    Dense { k, n, bits, side, output: if f32 { Output::F32 } else { Output::Bf16 } }.launches(rows, sms, Precision::A16)
+    Dense { k, n, bits, side, output: if f32 { Output::F32 } else { Output::Bf16 } }.launches_a16(rows, sms, K_RANGE)
 }
 
 #[cfg(test)]
@@ -420,7 +425,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!((lines, digest), (310_290, 0x9867_109e_3884_0e4f));
+        // SparkInfer ecea94ef37fd, the split-K rule V4.1 keeps ([`K_RANGE`]).
+        assert_eq!((lines, digest), (1_789_386, 0xdaef_1957_0486_9b73));
     }
 
     /// What every launch tells the 16-bit prefill GEMM, whichever rule chose it.
@@ -446,12 +452,10 @@ mod tests {
     fn one_scratch_serves_every_matrix_of_an_owner() -> Result<()> {
         let query = [dense(5120, 1280, 5, 1), dense(1280, 32768, 5, 1)];
         let output = [Matrix::WoA { bits: 5 }, dense(8192, 5120, 5, 1)];
-        // Prefill units run the GEMM at every row count with no split-K slots (#1025): its chunks hold the rotated rows
-        // only. Decode steps of up to 128 rows run the fused decode program.
-        for (rows, prefill, decode) in [(64, 4194304, 12582912), (128, 8388608, 25165824), (2048, 62930944, 25165824),
-            (2752, 78659584, 25165824), (4096, 78659584, 25165824)] {
-            assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Prefill), 188)?, prefill, "wo_a at {rows} rows");
-            assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Decode), 188)?, decode, "wo_a decoding {rows} rows");
+        // Split-K ([`K_RANGE`]): prefill units of up to 128 rows run the fused decode program, as decode steps do.
+        for (rows, bytes) in [(64, 12582912), (128, 25165824), (2048, 66519040), (2752, 78659584), (4096, 78659584)] {
+            assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Prefill), 188)?, bytes, "wo_a at {rows} rows");
+            assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Decode), 188)?, bytes.min(25165824), "wo_a decoding {rows} rows");
         }
         for owner in [query, output] {
             for rows in [1, 64, 128, 129, 2048, 4096].into_iter().flat_map(|rows| [Rows::lane(rows, Step::Decode), Rows::lane(rows, Step::Prefill),
@@ -714,8 +718,7 @@ mod tests {
         );
         assert_eq!(names(Matrix::WoA { bits: 3 }, Rows::lane(256, Step::Decode)), ["v41_wo_a_decode_k3_s8"]);
         assert_eq!(names(Matrix::WoA { bits: 5 }, Rows::lane(4096, Step::Prefill)), ["v41_mul1_unpack_k5_s1", "v41_prefill_a16_k5_wo_a",
-            "v41_prefill_unpacked_bf16", "v41_wo_a_ingress_bf16", "v41_wo_a_staged_ingress"]);
-        assert!(names(Matrix::WoA { bits: 5 }, Rows { prefill: 4096, ..Rows::lane(64, Step::Decode) }).contains(&"v41_wo_a_decode_k5_s8".to_owned()));
+            "v41_prefill_unpacked_bf16", "v41_wo_a_decode_k5_s8", "v41_wo_a_ingress_bf16", "v41_wo_a_staged_ingress"]);
         let matrix = |stem, shape, codebook, rotation| Matrix::new(stem, shape, TrellisSide::Output, 5, codebook, rotation);
         assert_eq!(matrix("layers.0.attn.wo_a.slice.3", SLICE, Exl3Codebook::Mul1, 128)?, Matrix::WoA { bits: 5 });
         for bad in [matrix("layers.0.attn.wq_a", [1280, 5120], Exl3Codebook::Mcg, 128),
