@@ -31,7 +31,7 @@ class HostStream:
 @pytest.fixture
 def snapshot(tmp_path, monkeypatch):
     quantize = fork.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
-    import reply_ref
+    from mcq import reply_ref
     for bits, bar in encode.ERROR_BARS.items():
         monkeypatch.setitem(encode.ERROR_BARS, bits, 3 * bar)            # random weights on a few rows miss the real ones
     monkeypatch.setattr(quantize, "get_quant_stream", lambda device: HostStream())

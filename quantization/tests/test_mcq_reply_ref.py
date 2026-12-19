@@ -13,8 +13,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 import mcq_synthetic as synthetic  # noqa: E402
-import reply_ref  # noqa: E402
-from mcq import calibrate, journal as journaling, source as sourcing  # noqa: E402
+from mcq import calibrate, journal as journaling, reply_ref, source as sourcing  # noqa: E402
 
 ROUTED = list(range(synthetic.LAYERS))
 SOURCE = dict(repo="example/source", revision="0123456789abcdef0123456789abcdef01234567")
@@ -237,7 +236,7 @@ def test_a_resume_refuses_sums_that_differ_from_the_sealed_layer(tmp_path, snaps
 
 @pytest.mark.parametrize("mode", ["full", "windowed"])
 def test_the_stand_alone_pass_reads_long_documents_as_the_corpus_holds_them(tmp_path, monkeypatch, mode):
-    import panel_corpus
+    from mcq import panel_corpus
     (tmp_path / "manifest.json").write_text(json.dumps(dict(contract=dict(long_context_mode=mode))))
     monkeypatch.setattr(panel_corpus, "load_token_records", lambda *args, **options: options)
     options, manifest = reply_ref._corpus_records(tmp_path)

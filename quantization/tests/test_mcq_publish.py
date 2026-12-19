@@ -9,8 +9,7 @@ import pytest
 from huggingface_hub.hf_api import RepoFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import hub_lfs
-from mcq import cli, publish
+from mcq import cli, hub_lfs, publish
 
 REPO = "org/model"
 
@@ -57,7 +56,7 @@ class FakeHub:
 
 def _sdk_is_qualified():
     import importlib.metadata
-    import hub_requirements
+    from mcq import hub_requirements
     return importlib.metadata.version("huggingface_hub") == hub_requirements.HUB_VERSION
 
 

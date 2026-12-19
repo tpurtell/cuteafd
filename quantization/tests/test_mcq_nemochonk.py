@@ -288,7 +288,7 @@ def test_the_package_has_three_views_and_keeps_the_drafter_mxfp4_in_original(ref
     assert "layers.3.experts.3.w2" in storage and not any(name.startswith("mtp_layers.0.experts.") for name in storage)
     # The reply-reference sidecar (RFC #573): each routed expert's mean w2 (down) input, F32 [E, I], and its natural
     # rows, I32 [E], for the routed decoder blocks 2 and 3; never the MTP block (5).
-    import reply_ref
+    from mcq import reply_ref
     manifest = json.loads((output / "cuteafd-mc.json").read_text())
     entry = manifest["reply_ref"]
     mc_manifest.check_reply_ref_file(output, entry)
@@ -315,8 +315,8 @@ def test_the_package_has_three_views_and_keeps_the_drafter_mxfp4_in_original(ref
 
 
 def test_the_sidecar_is_the_stand_alone_pass_s_byte_for_byte(reference, snapshot, tmp_path, monkeypatch):
-    """The encode's own sums against ``reply_ref.py run`` over the same records, in one window as the encode's bank."""
-    import reply_ref
+    """The encode's own sums against ``reply_ref run`` over the same records, in one window as the encode's bank."""
+    from mcq import reply_ref
     monkeypatch.setattr(reply_ref, "producer_commit", lambda commit=None: commit or "0" * 40)
     _, root, output, _ = reference
     records, manifest = tiny.records(root, None, "calibration")
@@ -356,7 +356,7 @@ def test_a_pilot_over_the_leading_blocks_is_not_a_package(snapshot, tmp_path, mo
 
 
 def test_the_context_length_comes_from_params_json(snapshot):
-    import panel_corpus
+    from mcq import panel_corpus
     assert panel_corpus.max_context_from_config(snapshot) == 4096
 
 
@@ -395,7 +395,7 @@ def test_the_tekken_renderer_is_the_pinned_mistral_common_at_the_default_effort(
 @real
 def test_the_raw_text_rows_are_the_panel_packer_s_over_tekken(tmp_path):
     pytest.importorskip("mistral_common")
-    import panel_corpus
+    from mcq import panel_corpus
     encoder = nemochonk.Adapter.standard_encoder(FLASH)
     rows, meta = panel_corpus.pack_exl3_standard(PANEL, FLASH, tmp_path, encoder.tokenizer_sha256, encoder=encoder)
     assert len(rows) == meta["count"] == 250 and all(row["tokens"] == 2048 for row in rows)
@@ -422,7 +422,7 @@ def test_a_mixed_package_gives_the_mtp_experts_the_layers_share_from_their_own_h
     """FITQp at 2.5 and 3.5 bits, mean 2.75: every routed layer and the MTP block raise a quarter of their matrices,
     each chosen from its own predicted errors; ``original`` keeps the MTP experts' MXFP4 source."""
     quantize = encode.fork.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
-    import reply_ref
+    from mcq import reply_ref
     for bits, bar in encode.ERROR_BARS.items():
         monkeypatch.setitem(encode.ERROR_BARS, bits, 3 * bar)            # random weights on a few rows miss the real ones
     monkeypatch.setattr(quantize, "get_quant_stream", lambda device: HostStream())

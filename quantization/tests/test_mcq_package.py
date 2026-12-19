@@ -19,10 +19,9 @@ from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import calibrate, cli, encode, journal as journaling, naming, source as sourcing, verify, writer
+from mcq import (calibrate, cli, encode, file_layout, journal as journaling, mc_package, naming, source as sourcing,
+                 verify, writer)
 from mcq.adapters import Module, first_units, glm5_flash
-import file_layout
-import mc_package
 import mcq_glm5_flash_tiny as tiny
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
 from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
@@ -242,8 +241,8 @@ def test_no_weight_byte_is_hashed_with_sha256(reference, snapshot, tmp_path, mon
 
 
 def test_the_sidecar_is_the_stand_alone_pass_s_byte_for_byte(reference, snapshot, tmp_path, stubs):
-    """The encode's own sums against ``reply_ref.py run`` over the same records, in one window as the encode's bank."""
-    import reply_ref
+    """The encode's own sums against ``reply_ref run`` over the same records, in one window as the encode's bank."""
+    from mcq import reply_ref
     _, root, output, _ = reference
     records, manifest = tiny.records(root, None, "calibration")
     reply_ref.source_pass(glm5_flash.Adapter, sourcing.SnapshotSource(snapshot),
@@ -998,7 +997,7 @@ def test_the_longest_pilot_stops_before_the_last_decoder_layer(snapshot):
 def test_the_corpus_renders_long_documents_the_way_the_recipe_asks(tmp_path, monkeypatch, mode):
     """Whole documents by default, through an adapter that declares it computes them (Qwen4, #836); windows only for
     a pinned older recipe. The run reads the prepared corpus in the same mode, or the loader refuses it."""
-    import panel_corpus
+    from mcq import panel_corpus
     from mcq import adapters
 
     family = type("Family", (), {"chat": {}, "whole_documents": True})

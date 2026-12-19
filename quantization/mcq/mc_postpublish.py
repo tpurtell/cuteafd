@@ -25,6 +25,8 @@ import tempfile
 import time
 import tomllib
 
+from .fork import REPOSITORY
+
 
 @contextmanager
 def package_fence(directory, *, cleanup=False):
@@ -635,7 +637,7 @@ def current_jobs():
     # Obtain a current inventory from the configured coordinator via its normal
     # CLI, never from a stale local DB copy. Keep command details out of receipts.
     repo = Path.home() / 'Developer/cuteafd'
-    coordinator = tomllib.loads((Path(__file__).resolve().parents[1] / 'peerswarm.toml').read_text())['project']['coordinator_host']
+    coordinator = tomllib.loads((REPOSITORY / 'peerswarm.toml').read_text())['project']['coordinator_host']
     command = [str(repo / 'peerswarm/target/release/peerswarm'), '--root', str(repo), 'job', 'list', '--json']
     if coordinator != socket.gethostname():
         command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', coordinator, shlex.join(command)]

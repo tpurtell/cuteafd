@@ -36,11 +36,10 @@ from pathlib import Path
 import shlex
 import subprocess
 
-from . import source as sourcing
+from . import file_layout, source as sourcing
 from . import rotation as rotating
 from .adapters import Module
-from .writer import (DTYPE_CODES, PLAIN_CONFIG, PLAIN_INDEX, PLAIN_QUANTIZE, PLAIN_STORAGE, file_layout,
-                     package as mc_package, plain_metadata, storage_entry)
+from .writer import DTYPE_CODES, PLAIN_CONFIG, PLAIN_INDEX, PLAIN_QUANTIZE, PLAIN_STORAGE, plain_metadata, storage_entry
 
 FP8 = "F8_E4M3"
 SCALES = (".weight_scale_inv", ".qscale_weight")

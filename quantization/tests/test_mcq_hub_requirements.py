@@ -11,7 +11,7 @@ from huggingface_hub import _commit_api
 from huggingface_hub.hf_api import RepoFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import hub_requirements
+from mcq import hub_requirements
 
 
 @pytest.mark.parametrize("version,http_lfs", [("1.26.1", True), ("2.2.0", True), ("1.33.0", False)])
@@ -27,7 +27,7 @@ def test_real_preupload_uses_http_lfs_with_receipt_sha_and_parallel_files(tmp_pa
     """The pinned SDK's own LFS path: receipt SHA256, no rehash, N files at once."""
     import huggingface_hub.lfs as lfs
     import huggingface_hub.utils as hub_utils
-    import hub_lfs
+    from mcq import hub_lfs
     hub_requirements.require_qualified_hub()
     rows = {}
     for i in range(3):
@@ -100,7 +100,7 @@ def test_publisher_cli_options_pin_http_lfs(monkeypatch):
     import argparse
     import os
     from huggingface_hub import constants
-    import hub_lfs
+    from mcq import hub_lfs
     monkeypatch.setattr(constants, "HF_HUB_DISABLE_XET", False)
     monkeypatch.delenv("HF_HUB_DISABLE_XET", raising=False)
     parser = argparse.ArgumentParser()

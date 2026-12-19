@@ -290,7 +290,7 @@ def records(root, recipe, split):
 def prepare(root, set_attribute=setattr):
     """Stand-ins for the fork quantizer and the panel loader, and the run root's corpus manifest."""
     from mcq import cli
-    import reply_ref
+    from mcq import reply_ref
     install(set_attribute)
     set_attribute(cli, "_records", records)
     # The suite's read-only checkout has no Git metadata: the reply reference records a fixed producer.

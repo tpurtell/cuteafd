@@ -10,7 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'quantization'))
 sys.path.insert(0, str(ROOT / 'scripts/lib'))
-import file_layout  # noqa: E402
+from mcq import file_layout  # noqa: E402
 import mc_manifest  # noqa: E402
 
 

@@ -18,9 +18,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import allocate, calibrate, cli, journal as journaling, naming, plain, source as sourcing, verify, writer
+from mcq import (allocate, calibrate, cli, file_layout, journal as journaling, naming, plain, source as sourcing, verify,
+                 writer)
 from mcq.adapters import Module, glm5_flash
-import file_layout
 import mcq_glm5_flash_tiny as tiny
 
 HIDDEN, VOCAB, EXPERTS, TOP_K, GROUP, LAYERS = 128, 64, 4, 2, 2, 3       # layers 1-2 routed, layer 3 the MTP layer

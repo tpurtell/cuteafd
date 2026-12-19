@@ -88,7 +88,7 @@ def test_the_command_refuses_damaged_reply_reference_sums(tmp_path):
         sys.path.insert(0, {str(tool.parent)!r})
         from quantization.mcq import journal, supervise
         sys.path.insert(0, {str(tool)!r})
-        import reply_ref
+        from mcq import reply_ref
         assert reply_ref.journaling is not journal
         sealed = SimpleNamespace(sealed=["layer-00"], evidence=lambda unit: dict(reply_ref=dict(layer=0, xxh3_128="0")))
         with supervise.report({str(tmp_path)!r}, "cpu"):

@@ -8,8 +8,7 @@ import pytest
 from huggingface_hub.hf_api import RepoFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import mc_postpublish
-from mcq import cli, postpublish_inputs as inputs, publish
+from mcq import cli, mc_postpublish, postpublish_inputs as inputs, publish
 
 REPO, COMMIT = "org/model", "c" * 40
 ATTRIBUTES = b"*.safetensors filter=lfs diff=lfs merge=lfs -text\n"

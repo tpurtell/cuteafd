@@ -37,14 +37,13 @@ from pathlib import Path
 
 import torch
 
-from . import encode, fitq_reference, plain, rotation as rotating
+from . import encode, file_layout, fitq_reference, mc_package, plain, rotation as rotating
 from .adapters import first_units
 from .fork import REPOSITORY, fork_module
 from .heldout import Captures
 from .journal import tensor_bytes
-from .writer import (FITQ_CODES, MANIFEST, adapter_extras, adapter_stored, file_layout, fitq_codes, format_fields,
-                     package as mc_package,
-                     packed_kind, packed_specs, required_features, storage_entry, view_widths)
+from .writer import (FITQ_CODES, MANIFEST, adapter_extras, adapter_stored, fitq_codes, format_fields, packed_kind,
+                     packed_specs, required_features, storage_entry, view_widths)
 
 SAMPLE_BYTES = 1 << 20
 COMPARE_BYTES = 8 << 20

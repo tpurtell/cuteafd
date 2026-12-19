@@ -1,8 +1,7 @@
-#!/usr/bin/env python3
 """Shared three-component calibration corpus renderer, preparer, and loader.
 
 Single source of truth for the pinned calibration panels that MCQ
-(``quantization/mcq``) encodes and ``reply_ref.py`` calibrate on:
+encodes and ``reply_ref`` calibrate on:
 ``wrldsuksgo2mars/agentic-quant-panel-v3`` (all three components, the default
 for new runs) and ``wrldsuksgo2mars/agentic-quant-panel-v2`` (``agentic`` +
 ``exl3_standard`` only, kept for frozen past runs). v3's ``agentic`` and
@@ -41,6 +40,8 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Literal, Mapping, NamedTuple, Sequence
+
+from .fork import REPOSITORY
 
 
 COMPONENT_ORDER: tuple[str, ...] = ("agentic", "exl3_standard", "long_context")
@@ -135,7 +136,7 @@ def software_identity():
 @lru_cache(maxsize=1)
 def checkpoint_io():
     """Load the pinned lightweight file helper without model/GPU imports."""
-    path = Path(__file__).resolve().parents[1] / "third_party/gptqmodel/gptqmodel/utils/checkpoint_io.py"
+    path = REPOSITORY / "third_party/gptqmodel/gptqmodel/utils/checkpoint_io.py"
     spec = importlib.util.spec_from_file_location("_cuteafd_checkpoint_io", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

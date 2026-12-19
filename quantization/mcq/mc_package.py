@@ -10,7 +10,7 @@ from copy import deepcopy
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts/lib'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts/lib'))
 import mc_manifest  # noqa: E402,F401  (MCQ reads the manifest schema through this module)
 
 DTYPES = {'BF16': 'bfloat16', 'F32': 'float32', 'F16': 'float16',

@@ -1,7 +1,7 @@
 """``python -m quantization.mcq {audit,corpus,probe,run,verify} --recipe RECIPE --root RUN_ROOT``
 and ``python -m quantization.mcq publish OUTPUT --repo ORG/NAME --baseline FILE --root RUN_ROOT/packages/NAME [--dry-run]``
 and ``python -m quantization.mcq postpublish-inputs --root RUN_ROOT/packages/NAME`` (the packet and the token-free Hub audit
-that ``mc_postpublish.py stage`` takes; see ``postpublish_inputs.py``)
+that ``mc_postpublish stage`` takes; see ``postpublish_inputs.py``)
 and ``python -m quantization.mcq release --recipe RECIPE --root RUN_ROOT --package NAME --repo ORG/NAME --card CARD``
 (a finished package to a public, verified, imported, pinned and cleaned-up release in one resumable command; ``release.py``)
 
@@ -40,9 +40,8 @@ import _thread
 import time
 import tomllib
 
-from . import allocate, naming, postpublish_inputs, profiles, publish as publishing, release, rotation as rotating, supervise
-import hub_lfs
-from mc_postpublish import package_fence
+from . import allocate, hub_lfs, naming, postpublish_inputs, profiles, publish as publishing, release, rotation as rotating, supervise
+from .mc_postpublish import package_fence
 
 RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "panel_revision", "numerics", "output")
 # Besides these a recipe may set ``refit_scales`` (#780; default 0): rounds of the fork's refit of the stored scales
@@ -276,8 +275,7 @@ def long_context_mode(recipe, adapter_class):
 def _records(root, recipe, split):
     """A prepared panel split, in corpus order, pinned to the recipe's panel revision."""
     from . import adapters
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    import panel_corpus
+    from . import panel_corpus
     corpus = Path(root) / "corpus"
     manifest = json.loads((corpus / "manifest.json").read_text())
     pin = panel_corpus.panel_pin(recipe.panel_revision)
@@ -353,8 +351,7 @@ def _identity(recipe, root, source, adapter, **scope):
 def corpus(recipe, root, panel):
     """Render the pinned panel with the checkpoint's own tokenizer into ``root/corpus``."""
     from . import adapters
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    import panel_corpus
+    from . import panel_corpus
     adapter, source = adapters.load(recipe.adapter), _source(recipe)
     # A family whose checkpoint has no fast tokenizer names its own loader and the files it reads, and, without any
     # tokenizer.json, the encoder of the raw-text rows.
@@ -526,7 +523,7 @@ def _record_bytes(adapter, working):
 def _reply_ref(root, adapter, records, dataset, commit):
     """The pass's reply-reference sidecar under ``ROOT/reply-ref/output``, one for all its packages, from the sums its
     layers sealed: ``(manifest entry, sidecar path)``."""
-    import reply_ref
+    from . import reply_ref
     receipt = reply_ref.finalize(root / "reply-ref", reply_ref.routed_layers(adapter),
                                  source=dict(repo=adapter.source.repo, revision=adapter.source.revision),
                                  dataset=dataset, tokens=sum(len(row["input_ids"]) for row in records), commit=commit)
@@ -620,10 +617,8 @@ def _code_record(recipe, codec, plan):
 
 
 def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_memory, acquire):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    import reply_ref
     import torch
-    from . import adapters, calibrate, encode, heldout, journal as journaling, verify as verifying, writer
+    from . import adapters, calibrate, encode, heldout, journal as journaling, reply_ref, verify as verifying, writer
     root = Path(root).resolve()
     adapter_class, source = adapters.load(recipe.adapter), _source(recipe)
     scope = _pilot(adapter_class, source, recipe, layers)

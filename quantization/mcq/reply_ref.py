@@ -11,10 +11,10 @@ layer's source experts (``mcq.encode.replay_expert``), saved through ``LayerSums
 assembled by ``finalize``. This command line is the stand-alone pass, for a package that
 was made without the sidecar and for a family MCQ does not encode:
 
-    python3 quantization/reply_ref.py corpus --family F --source SNAPSHOT --panel PANEL --root ROOT
-    python3 quantization/reply_ref.py run    --family F --source SNAPSHOT --root ROOT [--layers N]
-    python3 quantization/reply_ref.py store  --root ROOT --store STORE
-    python3 quantization/reply_ref.py attach PACKAGE --root ROOT|STORE_ENTRY
+    python3 -m quantization.mcq.reply_ref corpus --family F --source SNAPSHOT --panel PANEL --root ROOT
+    python3 -m quantization.mcq.reply_ref run    --family F --source SNAPSHOT --root ROOT [--layers N]
+    python3 -m quantization.mcq.reply_ref store  --root ROOT --store STORE
+    python3 -m quantization.mcq.reply_ref attach PACKAGE --root ROOT|STORE_ENTRY
 
 ``run`` is the encode's causal pass without Hessians or encodes: the same snapshot
 streaming (``mcq.source``), durable activation edge and per-unit journal
@@ -45,22 +45,15 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 
 import torch
 import xxhash
 
-HERE = Path(__file__).resolve().parent
-REPOSITORY = HERE.parent
-for _path in (HERE, REPOSITORY / "scripts/lib"):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-
-import file_layout  # noqa: E402
-import mc_manifest  # noqa: E402
-from mcq import calibrate, encode, journal as journaling, profiles, source as sourcing  # noqa: E402
+from . import calibrate, encode, file_layout, journal as journaling, profiles, source as sourcing
+from .fork import REPOSITORY
+from .mc_package import mc_manifest
 
 SCHEMA = mc_manifest.REPLY_REF_SCHEMA
 METHOD = mc_manifest.REPLY_REF_METHOD
@@ -361,7 +354,7 @@ def finalize(root, layers, *, source, dataset, tokens, commit):
 # Families.
 def family_adapter(name):
     """The MCQ family adapter by its recipe name (``mcq/adapters/<name>.py``)."""
-    from mcq import adapters
+    from . import adapters
     return adapters.load(name)
 
 
@@ -375,7 +368,7 @@ def decoder_units(adapter, layers=None):
 
 
 def _corpus_records(corpus):
-    import panel_corpus
+    from . import panel_corpus
     manifest = json.loads((Path(corpus) / "manifest.json").read_text())
     return panel_corpus.load_token_records(
         corpus, "calibration", full=True,
@@ -385,7 +378,7 @@ def _corpus_records(corpus):
 def corpus(family, source_path, panel, root):
     """Render the pinned panel with the source checkpoint's own tokenizer into ``ROOT/corpus``: long documents whole
     where the family calibrates on them, as its encode does. ``run`` takes an encode's ``RUN_ROOT/corpus`` as well."""
-    import panel_corpus
+    from . import panel_corpus
     adapter_class = family_adapter(family)
     source = sourcing.SnapshotSource(Path(source_path).resolve(strict=True))
     extra = adapter_class.corpus_options(source.snapshot) if hasattr(adapter_class, "corpus_options") else {}

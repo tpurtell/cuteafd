@@ -53,11 +53,7 @@ import sys
 import time
 import tomllib
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import hub_lfs
-import mc_postpublish as post
-
-from . import postpublish_inputs, publish as publishing
+from . import hub_lfs, mc_postpublish as post, postpublish_inputs, publish as publishing
 
 SCHEMA = "cuteafd-mcq-release-v1"
 STEPS = ("card", "baseline", "verify", "publish", "inputs", "stage", "import", "hub")

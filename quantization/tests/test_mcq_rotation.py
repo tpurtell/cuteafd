@@ -11,9 +11,8 @@ from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import cli, encode, journal as journaling, rotation as rotating, source as sourcing, verify, writer
+from mcq import cli, encode, journal as journaling, mc_package, rotation as rotating, source as sourcing, verify, writer
 from mcq.adapters import Module, glm5_flash, qwen4_moe
-import mc_package
 import mcq_glm5_flash_tiny as tiny
 
 DOWN = r".*mlp\.experts\.\d+\.down_proj"

@@ -19,10 +19,9 @@ from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import calibrate, encode, journal as journaling, profiles, source as sourcing, verify, writer
+from mcq import (calibrate, encode, file_layout, journal as journaling, mc_package, profiles, source as sourcing, verify,
+                 writer)
 from mcq.adapters import Module
-import file_layout
-import mc_package
 import mcq_glm5_flash_tiny as tiny
 
 HIDDEN, INNER, EXPERTS, TOP_K, GROUP, VOCAB = 128, 128, 16, 4, 8, 64

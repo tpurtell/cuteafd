@@ -1,4 +1,4 @@
-"""Parallel, resumable HTTP LFS publication shared by every quant publisher.
+"""Parallel, resumable HTTP LFS publication for MCQ's publisher and release.
 
 Each batch is one parent-guarded ``create_commit``. The caller checks its
 sources before and after the transfer and verifies the new revision against
@@ -27,7 +27,7 @@ import re
 import tempfile
 import time
 
-from hub_requirements import require_qualified_hub, use_http_lfs
+from .hub_requirements import require_qualified_hub, use_http_lfs
 
 DEFAULT_WORKERS = 16
 DEFAULT_BATCH_FILES = 48

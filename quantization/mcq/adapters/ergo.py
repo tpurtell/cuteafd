@@ -1,6 +1,6 @@
 """Amazon Ergo: the source (BF16) forward on MCQ's calibration contract, for the reply-reference pass.
 
-``reply_ref.py --family ergo`` drives it like any MCQ adapter: ``units``, ``read_plan``,
+``reply_ref --family ergo`` drives it like any MCQ adapter: ``units``, ``read_plan``,
 ``build``, ``stages``, ``expert_groups``, ``routes``, ``expert_math`` and ``finish``. It encodes
 nothing: there are no capture stages, no package metadata and no reference preflight, so an MCQ
 encode recipe cannot use it yet (``capture`` refuses).
@@ -28,9 +28,8 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
-from panel_corpus import HeldoutLengthWitness, V3_PANEL
-
 from .. import calibrate, source as sourcing
+from ..panel_corpus import HeldoutLengthWitness, V3_PANEL
 from ..fork import REPOSITORY
 
 REFERENCE = REPOSITORY / "python/reference"

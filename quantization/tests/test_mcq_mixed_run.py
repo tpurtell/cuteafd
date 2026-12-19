@@ -52,7 +52,7 @@ else:
         """The fork's FITQ encoder on the host with a small beam; random weights on a few rows miss the held-out bars. The
         model is 256 wide, so the experts' gate and up inputs rotate over 256. Only ``mixed`` runs the layer probe."""
         quantize = fork.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
-        import reply_ref
+        from mcq import reply_ref
         with pytest.MonkeyPatch.context() as patch:
             for bits, bar in encode.ERROR_BARS.items():
                 patch.setitem(encode.ERROR_BARS, bits, 3 * bar)      # the worst matrix needs 2.5

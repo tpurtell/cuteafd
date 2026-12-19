@@ -5,7 +5,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import mc_package as package
+from mcq import mc_package as package
 
 ACTIVATION_QUANTIZATION = dict(block_size=32, format="mxfp8_e4m3", rounding="nearest", scale_dtype="ue8m0")
 

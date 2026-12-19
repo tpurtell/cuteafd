@@ -21,10 +21,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import calibrate, cli, encode, journal as journaling, naming, source as sourcing, verify, writer
+from mcq import (calibrate, cli, encode, file_layout, journal as journaling, mc_package, naming, source as sourcing,
+                 verify, writer)
 from mcq.adapters import glm5_flash
-import file_layout
-import mc_package
 import mcq_glm5_flash_tiny as tiny
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/lib"))
 from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment

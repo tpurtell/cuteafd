@@ -262,7 +262,7 @@ def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hoo
     plan = [unit for name in adapter.units() if name not in journal.sealed for unit in adapter.read_plan(name)]
     sums = None
     if reply_ref:
-        from reply_ref import LayerSums
+        from mcq.reply_ref import LayerSums
         sums = LayerSums(root / "reply-ref/layers", adapter.units())
         sums.check(journal)
     hooks = dict(hooks or {})

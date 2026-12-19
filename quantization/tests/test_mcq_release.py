@@ -13,10 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import hub_lfs
-import hub_requirements
-import mc_postpublish as post
-from mcq import cli, publish, release
+from mcq import cli, hub_lfs, hub_requirements, mc_postpublish as post, publish, release
 
 pytestmark = pytest.mark.skipif(importlib.metadata.version("huggingface_hub") != hub_requirements.HUB_VERSION,
                                 reason="needs the pinned huggingface_hub (gate venv)")

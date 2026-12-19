@@ -51,13 +51,8 @@ import os
 from pathlib import Path
 import re
 import struct
-import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import file_layout
-import mc_package as package
-
-from . import rotation as rotating
+from . import file_layout, mc_package as package, rotation as rotating
 from .journal import atomic_json, canonical, fsync_directory, tensor_bytes
 from .source import ITEM_BYTES
 

@@ -1,6 +1,6 @@
 """``python -m quantization.mcq postpublish-inputs --root RUN_ROOT``
 
-Turns a finished ``mcq publish`` into the two inputs ``mc_postpublish.py stage``
+Turns a finished ``mcq publish`` into the two inputs ``mc_postpublish stage``
 takes: the packet and the publication audit. The audit is the result of a check
 made here, without a token: the Hub tree at the receipt's revision holds exactly
 the receipt's files plus the Hub's ``.gitattributes``, and every file's size and
@@ -21,11 +21,8 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import hub_lfs
-
+from . import hub_lfs
 from .publish import SCHEMA as RECEIPT_SCHEMA
 
 AUDIT_STATUS = "anonymous-exact-tree-sizes-and-payload-identities-verified"  # mc_postpublish.verified_inputs

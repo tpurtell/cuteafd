@@ -32,11 +32,10 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import hub_lfs
-from mc_postpublish import package_fence
+from . import hub_lfs
+from .hub_requirements import use_http_lfs
+from .mc_postpublish import package_fence
 
 IGNORE_PATTERNS = (".cache/**", "*.partial", ".*.partial", "*-receipt.json")
 COMMIT_MESSAGE = "Publish MCQ package"
@@ -163,7 +162,6 @@ def publish(output, repo, baseline, root, *, options=None, api=None, ignore=IGNO
 
 
 def _publish(output, repo, baseline, root, options, api, ignore):
-    from hub_requirements import use_http_lfs
     use_http_lfs()  # HF_HUB_DISABLE_XET=1 before the SDK is imported or used.
     options = options or hub_lfs.UploadOptions()
     root = Path(root).resolve()

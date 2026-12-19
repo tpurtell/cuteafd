@@ -692,7 +692,7 @@ else:
         checked = verify.package(subject, plan, codec.codebook, package, exhaustive=True)
         assert checked["views"] == ["original", "k8-compact", "k6-compact"]
         # The reply reference the encode accumulated is the stand-alone pass's, without the drafter.
-        import reply_ref
+        from mcq import reply_ref
         records, manifest = tiny.records(root, recipe, "calibration")
         alone = reply_ref.source_pass(qwen4_moe.Adapter, source, [torch.tensor(row["input_ids"]) for row in records],
                                       tmp_path / "alone", corpus_digest="tiny", dataset=manifest["dataset"],

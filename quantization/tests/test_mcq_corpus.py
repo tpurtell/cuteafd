@@ -6,7 +6,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import panel_corpus
+from mcq import panel_corpus
 
 
 def snapshot(root):

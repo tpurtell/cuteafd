@@ -22,7 +22,7 @@ import torch
 from safetensors.torch import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import panel_corpus as pc
+from mcq import panel_corpus as pc
 
 RAW_TRACES_DIR = Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/long-context-bank/raw_traces"
 
