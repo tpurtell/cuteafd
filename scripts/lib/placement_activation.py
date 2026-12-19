@@ -1,9 +1,11 @@
 """Coordinator for paired grouped placement. Only land-pr calls the mutating operations."""
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import tempfile
 
 if __package__:
@@ -20,9 +22,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def candidate(args, fingerprints, head):
     """Rebind reviewed production declarations and compare every assembled byte, including PMUL."""
+    # The plan anchors the discovery and offline directories. Refuse symlinks
+    # anywhere in this path, just as the offline store does for its roots.
     plan = Path(args.placement_plan).absolute()
     if plan.resolve(strict=True) != plan:
-        raise ValueError("placement plan must be a real file")
+        raise ValueError("placement plan requires a canonical path without symlinks")
     doc = switch.read(plan, args.plan_xxh128)
     offline = runpy.run_path(str(ROOT / "scripts/build/placement-offline.py"))
     raw = doc["declarations_json"].encode()
@@ -82,6 +86,8 @@ def stage(hosts, source, doc):
     with tempfile.TemporaryDirectory(dir=source.parent) as scratch:
         folder = Path(scratch)
         for name, _, _ in [*switch.members(header), ("placement-sets/sets/" + doc["set"], None, None)]:
+            # Hard links exist only in the private transfer bundle. Both
+            # transports copy bytes and the installer rejects linked files.
             shutil.copytree(source / name, folder / name, symlinks=True, copy_function=os.link)
         releases = switch.directory(folder, "placement-sets/releases", create=True)
         (releases / token).write_bytes(canonical(doc))
@@ -94,7 +100,11 @@ def stage(hosts, source, doc):
                 if remote(host, "install", request) != doc:
                     raise ValueError(f"incorrect placement release on {host.name}")
             finally:
-                remote(host, "discard", request)
+                try:
+                    remote(host, "discard", request)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    # The next serialized scratch allocation reclaims the journal.
+                    logging.warning("%s placement scratch cleanup deferred: %s", host.name, error)
     return token
 
 
@@ -173,6 +183,6 @@ def unchanged(hosts, fingerprints):
         raise ValueError("finish the pending placement switch before another landing")
     token = states[0]["release"]
     for host in hosts:
-        if remote(host, "verify", token)["fingerprints"] != fingerprints:
+        if remote(host, "check", token)["fingerprints"] != fingerprints:
             raise ValueError("placement inputs changed, supply a reviewed grouped plan")
     return token

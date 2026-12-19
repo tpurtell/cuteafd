@@ -2339,14 +2339,17 @@ def placement_inputs(source, env, args):
                 if env.get(variable) and Path(env[variable]).resolve() != Path(path):
                     return {}, f'{failure} (explicit {variable} conflicts with paired placement)'
             pins[pin_key] = selected['all']['release']
+            selected['seconds'] = round(time.monotonic() - started, 3)
             return selected, None
         except publications.PlacementPending:
             return {}, f'{failure} (placement switch in progress)'
         except publications.PlacementMismatch:
             if (relaxed and requested is None and pin_key not in pins
                     and not any(env.get(name) for name in PLACEMENT_VARIABLES.values())):
-                return {kind: dict(key=publications.inputs_key(fingerprints[kind]), how=None, path=None)
-                        for kind in PLACEMENT_VARIABLES}, None
+                missing = {kind: dict(key=publications.inputs_key(fingerprints[kind]), how='unmatched', path=None)
+                           for kind in PLACEMENT_VARIABLES}
+                missing['seconds'] = round(time.monotonic() - started, 3)
+                return missing, None
             return {}, f'{failure} (release differs from checkout, supply a matching --placement-release)'
         except (OSError, ValueError, KeyError, AttributeError, TypeError, RuntimeError) as error:
             return {}, f'{failure} (invalid or missing paired release, {error_kind(error)})'
@@ -4592,6 +4595,11 @@ def render(record):
             if entry and entry.get('path'):
                 lines.append(f"\nPlacement inputs ({kind}): `{entry['path']}` ({entry['how']}, key {entry['key'][:16]})")
             elif entry and entry.get('key') and entry.get('matches') is not False:
+                if entry.get('how') == 'unmatched':
+                    lines.append(f"\nNo grouped placement matches {kind} key {entry['key'][:16]}. "
+                                 "Stage a verified pair with land-pr --stage-placement-only and rerun "
+                                 "with --placement-release.")
+                    continue
                 # Relaxed mode runs anyway, with the tests pointed at a path that cannot exist.
                 key = entry['key'] if entry['key'] == 'unknown' else entry['key'][:16]
                 lines.append(f"\nNo placement publication matches inputs key {key} ({kind}): the placement-reading "

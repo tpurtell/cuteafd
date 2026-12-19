@@ -426,23 +426,35 @@ pub fn allowed_build_roots() -> Vec<PathBuf> {
 fn placement_view(builds: &Path, view: &str, legacy: &str) -> Option<PathBuf> {
     let store = builds.join("placement-sets");
     let state = store.join("ACTIVE.json");
-    match state.symlink_metadata() {
+    let metadata = match state.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(builds.join(legacy)),
-        Ok(meta) if meta.is_file() => (),
-        _ => return None,
-    }
-    let valid = |name: &str| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
-    let active: serde_json::Value = serde_json::from_slice(&std::fs::read(state).ok()?).ok()?;
-    if active["schema"] != 1 || active["phase"] != "ready" {
-        tracing::error!(store = %store.display(), phase = %active["phase"],
-            "placement switch incomplete or invalid, refusing legacy fallback");
-        return None;
-    }
-    let id = active["release"].as_str().filter(|id| valid(id))?;
-    let release: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(store.join("releases").join(id)).ok()?).ok()?;
-    let set = release["set"].as_str().filter(|set| valid(set))?;
-    Some(store.join("sets").join(set).join(view))
+        result => result,
+    };
+    let valid = |name: &str| name.len() == 32
+        && name.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+    let resolve = || -> Result<PathBuf, &'static str> {
+        if !metadata.map_err(|_| "cannot stat ACTIVE.json")?.is_file() {
+            return Err("ACTIVE.json is not a regular file");
+        }
+        let raw = std::fs::read(&state).map_err(|_| "cannot read ACTIVE.json")?;
+        let active: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| "invalid ACTIVE.json")?;
+        if active["schema"] != 1 || active["phase"] != "ready" {
+            return Err("placement switch incomplete or invalid");
+        }
+        let id = active["release"].as_str().filter(|id| valid(id)).ok_or("invalid release id")?;
+        let path = store.join("releases").join(id);
+        if !path.symlink_metadata().map_err(|_| "cannot stat release")?.is_file() {
+            return Err("release is not a regular file");
+        }
+        let raw = std::fs::read(path).map_err(|_| "cannot read release")?;
+        let release: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| "invalid release")?;
+        let set = release["set"].as_str().filter(|set| valid(set)).ok_or("invalid set id")?;
+        Ok(store.join("sets").join(set).join(view))
+    };
+    resolve().inspect_err(|reason| {
+        tracing::error!(store = %store.display(), reason = %reason,
+            "cannot resolve grouped placement, refusing legacy fallback");
+    }).ok()
 }
 
 /// Resolve the published all-family `PROGRAMS.json` manifest path:
@@ -518,6 +530,17 @@ mod tests {
         std::fs::write(&path, serde_json::json!({"set": set}).to_string()).unwrap();
         assert_eq!(all().unwrap(), store.join("sets").join(&set).join("all"));
         assert_eq!(v4().unwrap(), store.join("sets").join(&set).join("v4"));
+        let uppercase = store.join("releases").join(release.to_ascii_uppercase());
+        std::fs::copy(&path, &uppercase).unwrap();
+        std::fs::write(&state, record("ready").replace(&release, &release.to_ascii_uppercase())).unwrap();
+        assert_eq!(all(), None, "uppercase release id");
+        std::fs::write(&state, record("ready")).unwrap();
+        std::fs::write(&path, serde_json::json!({"set": set.to_ascii_uppercase()}).to_string()).unwrap();
+        assert_eq!(all(), None, "uppercase set id");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&uppercase, &path).unwrap();
+        assert_eq!(all(), None, "linked release");
+        std::fs::rename(&uppercase, &path).unwrap();
         for raw in [record("prepare"), record("commit"), "{".to_owned()] {
             std::fs::write(&state, raw).unwrap();
             assert_eq!((all(), v4()), (None, None));

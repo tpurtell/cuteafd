@@ -283,18 +283,24 @@ def test_gate_staged_pin_relaxed_mismatch_and_switch(hosts, production):
     marker = root / "placement-sets/ACTIVE.json"
     switch.replace(marker, dict(tx, phase="ready"))
     assert "differs from checkout" in resolve(_placement_args())[1]
-    assert resolve(_placement_args(source=checkout, placement_release=token)) == (record, None)
+    def same_pair(options):
+        found, error = resolve(options)
+        assert error is None and found["seconds"] >= 0 and record["seconds"] >= 0
+        assert all(found[k] == record[k] for k in gate.PLACEMENT_VARIABLES)
+
+    same_pair(_placement_args(source=checkout, placement_release=token))
     assert "conflicts" in resolve(options, CUTEAFD_V4_PLACEMENT_INPUTS=str(root))[1]
     for relaxed in (dict(dev_mode=True), dict(cargo_filter="unit"), dict(skip_live_planners=True)):
         missing, error = resolve(_placement_args(**relaxed))
         assert error is None
+        assert missing["seconds"] >= 0 and all(missing[k]["how"] == "unmatched" for k in gate.PLACEMENT_VARIABLES)
         applied = gate.apply_placement_inputs({"CUTEAFD_PLACEMENT_RELEASE": previous}, missing)
         assert "CUTEAFD_PLACEMENT_RELEASE" not in applied
         assert all(applied[v] == gate.NO_MATCHING_INPUTS[k] for k, v in gate.PLACEMENT_VARIABLES.items())
         assert resolve(_placement_args(source=checkout, placement_release=previous, **relaxed))[1]
     switch.replace(marker, dict(tx, phase="prepare", prior=previous, release=token))
     assert "switch in progress" in resolve(_placement_args(source=checkout, placement_release=token, dev_mode=True))[1]
-    assert resolve(options) == (record, None)
+    same_pair(options)
 
 
 def test_land_stages_without_push_then_retains_pair(world, production, monkeypatch):
@@ -350,3 +356,94 @@ def test_grouped_receiver_lock_does_not_recreate_abandoned_scratch(tmp_path, mon
     with pytest.raises(land.Refused):
         transport.copy(source, incoming / "bundle", transfer_lock=tmp_path / ".activation.lock")
     assert not incoming.exists()
+
+
+def test_placement_receipts_reuse_only_unchanged_payloads(hosts, production, monkeypatch):
+    args, fingerprints, head = production
+    source, doc = activation.candidate(args, fingerprints, head)
+    token = activation.stage(hosts[:1], source, doc)
+    root = hosts[0].builds
+    name = Path("placement-sets/sets") / doc["set"]
+    program = name / "all/share/PROGRAMS.json"
+    target = root / program
+    assert not target.samefile(source / program)
+    original = target.read_bytes()
+    (source / program).write_bytes(b"")
+    assert target.read_bytes() == original
+    stamps = root / "placement-sets/verified" / token
+    header = switch.read(root / name / "SET.json", doc["receipt"])
+    payloads = {root / name / child for child in header["files"]}
+    for group, marker, digest in switch.members(header):
+        group_header = switch.read(root / group / marker, digest)
+        payloads.update(root / group / child for child in group_header["files"])
+    opened = []
+    open_path = Path.open
+
+    def track(path, *args, **kwargs):
+        if path in payloads:
+            opened.append(path)
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track)
+    tx = activation.transaction([None], head, token, False)
+    for phase in ("prepare", "commit", "ready"):
+        switch.host_op(root, phase, tx)
+    assert switch.host_op(root, "check", token) == doc
+    assert not opened
+    assert switch.host_op(root, "verify", token) == doc
+    assert set(opened) == payloads
+    opened.clear()
+    # A same-size write with mtime restored must invalidate the cached evidence.
+    before = target.stat()
+    target.write_bytes(original[::-1])
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    opened.clear()
+    with pytest.raises(ValueError, match="corrupt placement file"):
+        switch.install(root, token)
+    assert opened == [target]
+    switch.replace(stamps, dict(schema=1, release=token, files=["invalid"]))
+    with pytest.raises(ValueError, match="invalid"):
+        switch.install(root, token)
+    stamps.unlink()
+    with pytest.raises(ValueError, match="corrupt placement file"):
+        switch.install(root, token)
+    assert not stamps.exists(), "a reader must never publish verification records"
+
+
+def test_placement_rejects_changed_receipts_and_linked_payloads(hosts, production):
+    args, fingerprints, head = production
+    source, doc = activation.candidate(args, fingerprints, head)
+    root = hosts[0].builds
+    token = activation.stage(hosts[:1], source, doc)
+    tree = root / "placement-sets/sets" / doc["set"]
+    alias = source / "alias"
+    os.link(tree / "all/share/PROGRAMS.json", alias)
+    with pytest.raises(ValueError, match="linked"):
+        switch.install(root, token)
+    alias.unlink()
+    header = switch.read(tree / "SET.json")
+    group, marker, _ = next(switch.members(header))
+    (root / group / marker).write_bytes((tree / "SET.json").read_bytes())
+    with pytest.raises(ValueError, match="incorrect placement digest"):
+        switch.install(root, token)
+
+
+def test_placement_cleanup_does_not_mask_install_outcome(hosts, production, monkeypatch, caplog):
+    args, fingerprints, head = production
+    source, doc = activation.candidate(args, fingerprints, head)
+    remote = activation.remote
+    fail_install = False
+
+    def disconnect(host, command, payload=None):
+        if command == "discard":
+            raise ConnectionError("discard lost")
+        if command == "install" and fail_install:
+            raise ValueError("installation refused")
+        return remote(host, command, payload)
+
+    monkeypatch.setattr(activation, "remote", disconnect)
+    assert activation.stage(hosts[:1], source, doc) == identity.xxh128(identity.canonical(doc))
+    assert "cleanup deferred" in caplog.text
+    fail_install = True
+    with pytest.raises(ValueError, match="installation refused"):
+        activation.stage(hosts[:1], source, doc)

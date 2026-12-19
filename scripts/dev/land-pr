@@ -14,7 +14,7 @@ Local-branch mode (best-effort GitHub PR + direct local push to origin/dev):
       [--host maxq ...] [--dry-run]
 
 Grouped activation requires a clean branch checkout on raptor, a pinned production
-plan beside placement-offline/ and discovery/, and both PMUL role packets plus the worker union.
+plan at a canonical path (no symlinks) beside placement-offline/ and discovery/, and both PMUL role packets plus the worker union.
 Use --stage-placement-only with these pins to verify and stage a paired release for
 cpu-gate --placement-release without a push or activation. Land with the same pins.
 A confirmed push is followed by prepare, commit and ready barriers on raptor and

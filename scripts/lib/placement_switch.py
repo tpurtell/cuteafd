@@ -101,7 +101,31 @@ def release(root, token):
     return doc
 
 
-def inventory(path, marker, digest, durable=False):
+def payload_stamp(info, digest, name):
+    # Bind the observed inode to the authenticated receipt (including the
+    # expected output hash) and its member. Renaming the parent preserves it.
+    return xxh128(canonical([digest, name, info.st_dev, info.st_ino, info.st_size,
+                             info.st_mtime_ns, info.st_ctime_ns]))
+
+
+def verified_payloads(root, token):
+    """Host-local hint from the serialized installer, never supplied by a bundle.
+
+    As for ACTIVE, trust the local store writer and filesystem change tracking.
+    A missing or stale hint costs a rehash. Always verify the release, all
+    receipt digests and exact tree shape. Resume and Rust consumption verify
+    bytes independently, including changes invisible to filesystem metadata.
+    """
+    try:
+        record = read(directory(root, "placement-sets/verified") / token)
+    except FileNotFoundError:
+        return set()
+    if record["schema"] != 1 or record["release"] != token or type(record["files"]) is not list:
+        raise ValueError("invalid placement verification record")
+    return {hexdigest(stamp) for stamp in record["files"]}
+
+
+def inventory(path, marker, digest, durable=False, *, verified=None, observed=None):
     header = read(path / marker, digest)
     expected = {marker, *map(relative, header["files"])}
     directories = set(map(relative, header["empty"]))
@@ -113,19 +137,33 @@ def inventory(path, marker, digest, durable=False):
     def visit(folder):
         for child in folder.iterdir():
             name = child.relative_to(path).as_posix()
-            mode = child.lstat().st_mode
+            info = child.lstat()
+            mode = info.st_mode
             if stat.S_ISDIR(mode) and name in directories:
                 children.add(name)
                 visit(child)
             elif stat.S_ISREG(mode) and name in expected:
                 found.add(name)
-                with child.open("rb") as stream:
-                    if name != marker:
-                        data = stream.read()
-                        if header["files"][name] != [len(data), xxh128(data)]:
-                            raise ValueError(f"corrupt placement file {child}")
+                # Offline assembly may deduplicate outputs. Both transports
+                # must have detached each installed file from its source.
+                if info.st_nlink != 1 and (observed is not None or verified is not None):
+                    raise ValueError(f"linked placement file {child}")
+                if name == marker:
                     if durable:
-                        os.fsync(stream.fileno())
+                        with child.open("rb") as stream:
+                            os.fsync(stream.fileno())
+                    continue
+                stamp = payload_stamp(info, digest, name)
+                if durable or not verified or stamp not in verified:
+                    with child.open("rb") as stream:
+                        data = stream.read()
+                        if (header["files"][name] != [len(data), xxh128(data)]
+                                or payload_stamp(os.fstat(stream.fileno()), digest, name) != stamp):
+                            raise ValueError(f"corrupt placement file {child}")
+                        if durable:
+                            os.fsync(stream.fileno())
+                if observed is not None:
+                    observed.add(stamp)
             else:
                 raise ValueError(f"unexpected placement entry {child}")
         if durable:
@@ -144,7 +182,7 @@ def members(header):
         yield f"placement-groups/{owner}/{hexdigest(identity)}", "GROUP.json", hexdigest(digest)
 
 
-def install(root, token, stage=None):
+def install(root, token, stage=None, *, deep=False):
     """Install groups first, then the set, then its release. Conflicts never replace a winner."""
     source = stage or root
     doc = release(source, token)
@@ -154,17 +192,22 @@ def install(root, token, stage=None):
             or "all/share/PROGRAMS.spark.json" not in header["files"]
             or header["selection_xxh128"] != doc["selection"] or not header["groups"]):
         raise ValueError("placement release and set disagree")
+    verified = () if stage or deep else verified_payloads(root, token)
+    observed = set() if stage else None
     for path, marker, digest in [*members(header), (name, "SET.json", doc["receipt"])]:
         parent, leaf = path.rsplit("/", 1)
         dest = directory(root, parent, create=bool(stage)) / leaf
         if stage and not os.path.lexists(dest):
             src = directory(stage, path)
-            inventory(src, marker, digest, durable=True)
+            inventory(src, marker, digest, durable=True, observed=observed)
             # Serialized by the host transaction lock. No other writer owns live roots.
             os.rename(src, dest)
             sync(dest.parent)
-        inventory(directory(root, path), marker, digest)
+        else:
+            inventory(directory(root, path), marker, digest, verified=verified, observed=observed)
     if stage:
+        stamps = directory(root, "placement-sets/verified", create=True) / token
+        replace(stamps, dict(schema=1, release=token, files=sorted(observed)))
         target = directory(root, "placement-sets/releases", create=True) / token
         if not os.path.lexists(target):
             replace(target, doc)
@@ -199,8 +242,8 @@ def host_op(root, operation, request):
         raise ValueError("placement switch requires a real builds root")
     if operation == "inspect":
         return state(root)
-    if operation == "verify":
-        return install(root, request)
+    if operation in ("verify", "check"):
+        return install(root, request, deep=operation == "verify")
     store = directory(root, "placement-sets", create=True)
     with open_lock(store / ".activation.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

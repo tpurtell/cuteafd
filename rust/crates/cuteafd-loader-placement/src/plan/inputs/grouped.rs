@@ -61,9 +61,11 @@ pub struct Pmul<'a> {
 /// Keep exactly the bytes verified during lookup, independent of subsequent disk changes.
 pub struct Snapshot {
     files: BTreeMap<String, Vec<u8>>,
+    #[cfg(test)]
     pub receipt_bytes: usize,
 }
 
+#[cfg(test)]
 impl Snapshot {
     pub fn read(&self, name: &str) -> Result<&[u8]> {
         self.files
@@ -412,6 +414,7 @@ pub fn read(root: &Path, request: &Request<'_>) -> Result<Snapshot> {
     }
     Ok(Snapshot {
         files,
+        #[cfg(test)]
         receipt_bytes,
     })
 }
