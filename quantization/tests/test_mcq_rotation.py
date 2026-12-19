@@ -293,16 +293,16 @@ def _declarations(config, quantize):
             *([config["text_config"]["quantization_config"]] if "quantization_config" in config.get("text_config", {}) else [])]
 
 
-def test_every_declaration_of_a_fitq_package_names_format_2(wide):
+def test_every_declaration_of_a_fitq_package_names_format_3(wide):
     for view in wide.plan.views:
         _, config, quantize, _ = mc_package.mc_manifest.FILES[view]
         declarations = _declarations(*(json.loads((wide.output / name).read_text()) for name in (config, quantize)))
         assert len(declarations) == 3
-        assert all((entry["codebook"], entry["fitq_format"]) == ("fitq", 2) for entry in declarations)
+        assert all((entry["codebook"], entry["fitq_format"]) == ("fitq", 3) for entry in declarations)
 
 
-@pytest.mark.parametrize("name,expected", [("fitq", 2), ("mul1", None), ("mcg", None)])
-def test_a_plain_package_names_format_2_for_fitq_alone(name, expected):
+@pytest.mark.parametrize("name,expected", [("fitq", 3), ("mul1", None), ("mcg", None)])
+def test_a_plain_package_names_format_3_for_fitq_alone(name, expected):
     book = tiny.Codebook(name)
     files = writer.plain_metadata(dict(model_type="tiny"), book, bits=4, tensor_storage={}, retained={}, provenance={},
                                   module_include=[], weight_map={}, total_size=0)
@@ -311,7 +311,7 @@ def test_a_plain_package_names_format_2_for_fitq_alone(name, expected):
     assert "fitq_format" in quantize or expected is None
     verify._format_field(book, config, quantize, "plain package")
     for entry in _declarations(config, quantize):            # the field missing, of another format, or where it must not be
-        for wrong in {None, 1, 2, 3, True} - {expected}:
+        for wrong in {None, 1, 2, 3, 4, True} - {expected}:
             kept = dict(entry)
             entry.update(fitq_format=wrong) if wrong is not None else entry.pop("fitq_format")
             with pytest.raises(ValueError, match="declares fitq_format"):
@@ -341,7 +341,7 @@ def test_the_verifier_refuses_a_view_without_its_format(wide, tmp_path, monkeypa
             document = json.loads(stored)
             (document.get("quantization_config") or document).pop("fitq_format")
             path.write_text(json.dumps(document))
-            with pytest.raises(ValueError, match=f"{view} view declares fitq_format None, not 2"):
+            with pytest.raises(ValueError, match=f"{view} view declares fitq_format None, not 3"):
                 verify._rotation_records(copy, wide.plan, tiny.Codebook("fitq"))
             path.write_text(stored)
     verify._rotation_records(copy, wide.plan, tiny.Codebook("fitq"))

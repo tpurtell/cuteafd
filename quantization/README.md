@@ -47,9 +47,10 @@ divides its width, at most 4,096, instead of in blocks of 128. Inputs that a ten
 128, and so does every output. The adapter names the split inputs (`split_inputs`); one that does not is refused. The
 engine must run the widths a package has: the model's page in `docs/models/` lists them.
 
-Every FITQ package is format 2: `"fitq_format": 2` in each quantization declaration, the widths of every matrix in its
+Every FITQ package MCQ writes is format 3: `"fitq_format": 3` in each quantization declaration, F32 `fitq_srow` row scales
+(FITQ 2.0; format 2 is the same with F16 row scales, which `mcq verify` refuses), the widths of every matrix in its
 storage entry (`"rotation": {"input": R, "output": R}`) and in the shape of its sign records, also at `"128"`.
-`mcq verify` refuses a package where one of them is missing or disagrees, and the pinned fork decodes format 2 only. It
+`mcq verify` refuses a package where one of them is missing or disagrees, and the pinned fork decodes format 3 only. It
 does not read FITQ 1.0 packages. At 6 bits the codebook writes `fitq_q4k6` (marker 1046); `fitq_t6` was the code of 1.0.
 
 `expert_widths = [3, 4]` (optional; one codebook, no `refit_scales`) writes one package whose routed experts take two

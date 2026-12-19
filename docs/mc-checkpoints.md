@@ -111,8 +111,9 @@ FITQ markers hold each module's code id (its width, or 1000 + 10v + K where two 
 share a width, named in the storage map) and every module stores a `fitq_srow` row
 scale) and `exlr8-pmul1x-f16-k1p5` (EXLR8 pmul routed-expert codec). Breaking changes to known fields require a schema bump.
 
-A FITQ package whose matrices state their rotation widths declares `"fitq_format": 2` in
-`quantization_config` and in each view's quantization metadata; the two must agree. It stores every
+A FITQ package whose matrices state their rotation widths declares `"fitq_format": 2` or `3` in
+`quantization_config` and in each view's quantization metadata; the two must agree. Format 3 stores every
+`fitq_srow` as F32 `[N]` (FITQ 2.0's FP32 row scale; MCQ writes format 3), format 2 as F16 `[N]`. Both store every
 `suh` as `[K / R, R]` and `svh` as `[N / R, R]`, with R a power of two from 128 to 4096 (outputs: 128),
 and repeats the widths in the matrix's `tensor_storage` entry as
 `"rotation": {"input": R, "output": 128}`. Without the key the package is format 1.0: flat sign

@@ -13,7 +13,8 @@ ACTIVATION_QUANTIZATION = dict(block_size=32, format="mxfp8_e4m3", rounding="nea
 def test_codebook_multipliers_are_the_on_disk_marker_values():
     assert package.CODEBOOK_MULTIPLIERS == {"mcg": 0xCBAC1FED, "mul1": 0x83DCD12D}
     assert (package.MCG, package.MUL1) == (0xCBAC1FED, 0x83DCD12D)
-    assert package.EXTRA_TENSOR_SPECS["fitq_srow"](256, 384, 4) == ("F16", [384])
+    assert package.EXTRA_TENSOR_SPECS["fitq_srow"](256, 384, 4) == ("F32", [384])
+    assert package.FITQ_FORMAT == 3
     assert package.mc_manifest.FILES["original"][0] == "model.safetensors.index.json"
 
 

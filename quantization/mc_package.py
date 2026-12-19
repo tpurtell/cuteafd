@@ -42,16 +42,17 @@ def quantize_config_for_view(quantization_config, **metadata):
 
 # Extra per-module tensors the MC format defines beyond trellis/suh/svh and the
 # marker: suffix -> (dtype, shape) from (inputs, stored outputs, bits). FITQ's
-# fitq_srow is one F16 rotated-basis scale per stored output feature.
+# fitq_srow is one F32 rotated-basis scale per stored output feature (FITQ 2.0).
 EXTRA_TENSOR_SPECS = {
-    'fitq_srow': lambda inputs, outputs, bits: ('F16', [outputs]),
+    'fitq_srow': lambda inputs, outputs, bits: ('F32', [outputs]),
 }
 
 
-# A FITQ package whose matrices state their rotation declares ``"fitq_format": 2`` beside ``"codebook": "fitq"`` in every
-# quantization declaration: each FITQ storage entry has a ``rotation`` record and block-shaped sign records. A package
-# without the field is format 1: flat sign records, no rotation records, 128 x 128 throughout.
-FITQ_FORMAT = 2
+# MCQ writes FITQ format 3 and declares ``"fitq_format": 3`` beside ``"codebook": "fitq"`` in every quantization
+# declaration: each FITQ storage entry has a ``rotation`` record and block-shaped sign records (as in format 2), and
+# every ``fitq_srow`` is F32, FITQ 2.0's row scale. Format 2 is the same with F16 row scales (the published packages);
+# a package without the field is format 1: flat sign records, no rotation records, 128 x 128 throughout.
+FITQ_FORMAT = 3
 
 
 def gptqmodel_mc_view(config, metadata, *, bits, core_bits=None, module_include, codebook="mcg"):

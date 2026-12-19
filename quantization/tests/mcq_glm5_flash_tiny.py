@@ -189,8 +189,8 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, ref
     if codebook == "fitq":           # sign records carry the rotation block widths
         packed.update(suh=suh.reshape(-1, rotation[0]), svh=svh.reshape(-1, rotation[1]))
         packed["fitq"] = torch.tensor(bits, dtype=torch.int32)
-        packed["fitq_srow"] = torch.ones(stored, dtype=torch.float16)
-        packed["fitq_srow"][:outputs] = w.abs().mean(dim=1).to(torch.float16)
+        packed["fitq_srow"] = torch.ones(stored, dtype=torch.float32)
+        packed["fitq_srow"][:outputs] = w.abs().mean(dim=1).float()
     else:
         packed[codebook] = torch.tensor(MULTIPLIERS[codebook], dtype=torch.uint32).view(torch.int32)
     metrics = {"hessian_weighted_relative_error": 1e-4 / bits}

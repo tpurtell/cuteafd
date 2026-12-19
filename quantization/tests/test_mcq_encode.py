@@ -46,7 +46,7 @@ def stub_fork(monkeypatch, errors=None):
         packed = dict(trellis=(weight.float() * bits).to(torch.int16), svh=raw["H"].diagonal().to(torch.float16),
                       suh=torch.ones(weight.shape[1]))
         if codebook == "fitq":
-            packed["fitq_srow"] = weight.float().abs().amax(dim=1).to(torch.float16)
+            packed["fitq_srow"] = weight.float().abs().amax(dim=1)
         return packed, {"hessian_weighted_relative_error": (errors or {}).get(bits, 1e-5)}, {"rows": raw["count"]}
 
     def quantize_projections(items, *, bits, seed, sigma, device, codebook, max_batch, **extra):

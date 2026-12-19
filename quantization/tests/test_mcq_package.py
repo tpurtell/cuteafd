@@ -321,7 +321,7 @@ class Fitq(tiny.Codebook):
         return "fitq", bits
 
     def extra_specs(self, inputs, outputs, bits):
-        return {"fitq_srow": ("F16", [outputs])}
+        return {"fitq_srow": ("F32", [outputs])}
 
 
 def test_fitq_is_planned_from_the_registry_and_declared_as_the_mc_format_defines_it(snapshot, tmp_path):
@@ -329,14 +329,14 @@ def test_fitq_is_planned_from_the_registry_and_declared_as_the_mc_format_defines
     module = Module("m", 128, 200, (4,), expert=True)
     assert writer.packed_specs(Fitq("fitq"), module, 4) == {
         "trellis": ("I16", [8, 16, 64]), "suh": ("F16", [1, 128]), "svh": ("F16", [2, 128]), "fitq": ("I32", []),
-        "fitq_srow": ("F16", [256])}
+        "fitq_srow": ("F32", [256])}
     assert writer.codebook_fields(Fitq("fitq"), 6) == {"codebook": "fitq_q4k6"}
     assert writer.codebook_fields(tiny.Codebook("mcg"), 6) == {"mcg_multiplier": 0xCBAC1FED}
     assert writer.required_features(Fitq("fitq")) == ["exl3-codebook-fitq"]
     assert writer.required_features(tiny.Codebook("mul1")) == []
     plan = writer.Plan(adapter, Fitq("fitq"))
     name = "model.language_model.layers.4.mlp.experts.0.gate_proj"
-    assert plan.entries["shared", name + ".fitq_srow"].nbytes == 2 * 128
+    assert plan.entries["shared", name + ".fitq_srow"].nbytes == 4 * 128
     assert plan.total_bytes > writer.Plan(adapter, tiny.Codebook("mul1")).total_bytes
     # The fork's FITQ plugin names its extra tensor without stating its geometry: the format defines it.
     Plugin = type("Plugin", (tiny.Codebook,), dict(extra_suffixes=("fitq_srow",), code=Fitq.code, marker=Fitq.marker))
@@ -364,7 +364,7 @@ def test_fitq_is_planned_from_the_registry_and_declared_as_the_mc_format_defines
         assert all(entry["codebook"] == {8: "fitq_plain8", 6: "fitq_q4k6"}[bits] for entry in core)
     # A codebook geometry that disagrees with the format, or an extra tensor the format lacks, is refused.
     wrong = Fitq("fitq")
-    wrong.extra_specs = lambda inputs, outputs, bits: {"fitq_srow": ("F32", [outputs])}
+    wrong.extra_specs = lambda inputs, outputs, bits: {"fitq_srow": ("F16", [outputs])}
     with pytest.raises(ValueError, match="differs from the MC format"):
         writer.Plan(adapter, wrong)
     unknown = Fitq("fitq")

@@ -435,7 +435,7 @@ def storage_entry(codebook, module, bits, rotation=rotating.NARROW):
 
 
 def format_fields(codebook):
-    """``{"fitq_format": 2}`` for a codebook that states its rotation, else ``{}``: part of every declaration."""
+    """``{"fitq_format": 3}`` for a codebook that states its rotation, else ``{}``: part of every declaration."""
     return {"fitq_format": package.FITQ_FORMAT} if codebook.states_rotation else {}
 
 
