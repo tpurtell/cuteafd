@@ -2,6 +2,7 @@
 //! Checkpoint and replay are one independently admitted mutable storage set.
 use crate::shared::{memory::{device::{Allocation,Stream},Tag},qwen::MarkLayout};
 use anyhow::{ensure,Context,Result};
+use super::bms::RankBms;
 use cuteafd_ffi::{fir_history::{Commit,Layout},programs::Programs,CuteafdDeviceBuffer as Buffer};
 use std::{cell::{Cell,RefCell},rc::Rc,sync::atomic::{AtomicU64,Ordering}};
 
@@ -10,6 +11,27 @@ pub struct Mark<'a>{owner:u64,generation:u64,checkpoint:Rc<Allocation<'a>>,pub s
 pub struct TargetMark<'a>{pub conv:Vec<Mark<'a>>,pub placements:Vec<super::cache::Placement>}
 #[derive(Clone)]
 pub struct Submitted{pub slot:usize,pub start:usize,pub first:usize,pub rows:usize}
+// Accepted prefixes can arrive out of slot order. Use the FIR commit's checked
+// frontiers in submission order. Restore rejects the entire proposal.
+fn clear_rejected(
+    submitted: &[Submitted],
+    frontiers: Option<&[(usize, usize)]>,
+    mut clear: impl FnMut(usize, usize, usize, usize) -> Result<()>,
+) -> Result<()> {
+    if let Some(ends) = frontiers {
+        ensure!(ends.len() == submitted.len() && submitted.iter().zip(ends).all(|(row, &(slot, end))|
+            row.slot == slot && end.checked_sub(row.start).is_some_and(|keep| keep <= row.rows)),
+            "Inkling BMS accepted frontiers differ from submission");
+    }
+    for (index, row) in submitted.iter().enumerate() {
+        let keep = frontiers.map_or(0, |ends| ends[index].1 - row.start);
+        if keep < row.rows {
+            clear(row.slot, row.start, row.rows, keep)?;
+        }
+    }
+    Ok(())
+}
+
 pub struct Verify<'a>{
  pub checkpoint:Rc<Allocation<'a>>,pub replay:Allocation<'a>,table:Allocation<'a>,
  commit:Commit<'a>,layout:Layout,mark_layout:MarkLayout,stream:Rc<Stream<'a>>,
@@ -53,7 +75,7 @@ impl<'a> Verify<'a>{
   }ensure!(total<=self.decode_rows,"Inkling verified rows exceed bounded replay");
   *self.pending.borrow_mut()=Some(rows);Ok(())
  }
- pub fn commit(&self,mark:&Mark<'_>,live:Buffer,accepted:&[crate::shared::speculation::target::AcceptedPrefix])->Result<Vec<(usize,usize)>>{
+ pub fn commit(&self,mark:&Mark<'_>,live:Buffer,bms:Option<&RankBms<'_>>,accepted:&[crate::shared::speculation::target::AcceptedPrefix])->Result<Vec<(usize,usize)>>{
   self.validate(mark)?;
   let pending=self.pending.borrow();let submitted=pending.as_ref().context("Inkling accepted commit lacks successful verify")?;
   ensure!(accepted.len()==submitted.len(),"Inkling accepted slot count differs");
@@ -69,15 +91,51 @@ impl<'a> Verify<'a>{
   // gather across every sequence/layer/channel, no per-sequence launch loop.
   unsafe{self.stream.device.library.copy_h2d_ordered(self.table.buffer,&bytes,self.stream.raw)?;
    self.commit.launch(self.checkpoint.buffer,self.replay.buffer,self.table.buffer,live,accepted.len(),self.stream.raw)?;}
+  if let Some(rank) = bms {
+   rank.require_stream(&self.stream)?;
+   clear_rejected(submitted, Some(&frontiers), |slot, start, rows, keep|
+       rank.clear_rejected_tail(slot, start, rows, keep))?;
+  }
   drop(pending);self.pending.borrow_mut().take();self.generation.set(self.generation.get().checked_add(1).context("verify generation overflow")?);
   Ok(frontiers)
  }
- pub fn restore(&self,mark:&Mark<'_>,live:Buffer)->Result<Vec<(usize,usize)>>{
+ pub fn restore(&self,mark:&Mark<'_>,live:Buffer,bms:Option<&RankBms<'_>>)->Result<Vec<(usize,usize)>>{
   self.validate(mark)?;
   // SAFETY: checkpoint precedes verification, all restored state belongs to
   // this generation; append-only KV/rings beyond logical frontiers are dead.
   unsafe{crate::shared::memory::device::copy_device_ordered(self.stream.device.library,live,self.checkpoint.buffer,live.bytes,self.stream.raw)?;}
+  if let (Some(rank), Some(submitted)) = (bms, self.pending.borrow().as_deref()) {
+   rank.require_stream(&self.stream)?;
+   clear_rejected(submitted, None, |slot, start, rows, keep|
+       rank.clear_rejected_tail(slot, start, rows, keep))?;
+  }
   self.pending.borrow_mut().take();Ok(mark.slots.clone())
  }
 }
 impl Drop for Verify<'_>{fn drop(&mut self){self.stream.drain_or_abort("Inkling FIR verify retirement");}}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_bms_clear_only_rejected_slots_on_commit_and_restore() -> Result<()> {
+        let submitted = [
+            Submitted { slot: 5, start: 60, first: 0, rows: 4 },
+            Submitted { slot: 1, start: 126, first: 4, rows: 2 },
+            Submitted { slot: 3, start: 64, first: 6, rows: 1 },
+        ];
+        let mut cleared = Vec::new();
+        for ends in [Some(&[(5, 62), (1, 128), (3, 64)][..]), None] {
+            clear_rejected(&submitted, ends, |slot, start, rows, keep| {
+                cleared.push((slot, crate::families::inkling2::bms::rejected_staging_rows(start, rows, keep)?.unwrap()));
+                Ok(())
+            })?;
+        }
+        assert_eq!(cleared, [(5, 62..64), (3, 0..1), (5, 60..64), (1, 62..64), (3, 0..1)]);
+        for ends in [&[(5, 62), (1, 129), (3, 64)], &[(5, 62), (3, 128), (1, 64)]] {
+            assert!(clear_rejected(&submitted, Some(ends), |_, _, _, _| panic!("invalid receipt")).is_err());
+        }
+        Ok(())
+    }
+}

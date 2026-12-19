@@ -39,6 +39,9 @@ impl<'a> BlockVerifyTarget for Target<'_,'a>{
         for (index,p) in mark.placements.iter().enumerate(){
             let rows=request.rows.iter().filter(|row|row.slot==p.slot).collect::<Vec<_>>();
             ensure!((1..=decode_rows).contains(&rows.len()),"Inkling verify member exceeds decode rows");
+            if self.execution.requests.cache.bms().is_some() {
+                super::bms::rejected_staging_rows(p.len, rows.len(), 0)?;
+            }
             let source=rows.iter().map(|row|row.token.unwrap()).collect::<Vec<_>>();
             ensure!(request.rows[first..first+rows.len()].iter().all(|row|row.slot==p.slot),"Inkling verify members must be contiguous");
             segments.push(UnitSegment{sequence:index,rows:first..first+rows.len(),tokens:p.len..p.len+rows.len(),
@@ -53,8 +56,12 @@ impl<'a> BlockVerifyTarget for Target<'_,'a>{
         let sources=tokens.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let result=self.execution.verify(self.placements,&sources,&unit,1);
         for requests in self.execution.request_ranks(){requests.decode.set_replay(None)?;}
+        // A failed verify may already have written BMS rows. Retain the full
+        // submitted bounds for rollback, after unbinding the replay buffers.
+        if result.is_ok() || self.execution.requests.cache.bms().is_some() {
+            for (verify,mark) in draft.verify.iter().zip(&mark.conv){verify.submitted(mark,submitted.clone())?;}
+        }
         let logits=match result{Ok(logits)=>logits,Err(error)=>{self.restore(mark)?;return Err(error);}};
-        for (verify,mark) in draft.verify.iter().zip(&mark.conv){verify.submitted(mark,submitted.clone())?;}
         let output=draft.decode.output.buffer;let h=self.execution.cfg.hidden;
         self.taps=request.tap_sites.iter().enumerate().map(|(index,&site)|HiddenTap{
             site,ptr:output.ptr.wrapping_byte_add(index*h*2),rows:first,hidden:h,stride:request.tap_sites.len()*h,
@@ -70,7 +77,7 @@ impl<'a> BlockVerifyTarget for Target<'_,'a>{
         let draft=self.execution.draft.as_ref().context("Inkling drafter missing")?.clone();
         let mut rank_frontiers=Vec::new();
         for ((verify,mark),requests) in draft.verify.iter().zip(&mark.conv).zip(self.execution.request_ranks()) {
-            rank_frontiers.push(requests.decode.stream.device.run(||verify.commit(mark,requests.cache.conv_backing(),accepted))?);
+            rank_frontiers.push(requests.decode.stream.device.run(||verify.commit(mark,requests.cache.conv_backing(),requests.cache.bms(),accepted))?);
         }
         let frontiers=rank_frontiers.first().context("Inkling accepted lead frontiers missing")?;
         ensure!(rank_frontiers.iter().all(|other|other==frontiers),"Inkling TP2 accepted frontiers differ");

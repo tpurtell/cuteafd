@@ -54,7 +54,7 @@ impl<'a> Execution<'a> {
         let draft=self.draft.as_ref().ok_or_else(||anyhow::anyhow!("Inkling drafter missing"))?;
         ensure!(mark.conv.len()==draft.verify.len(),"Inkling verify mark rank count differs");
         for ((verify,mark),requests) in draft.verify.iter().zip(&mark.conv).zip(self.request_ranks()) {
-            requests.decode.stream.device.run(||verify.restore(mark,requests.cache.conv_backing()))?;
+            requests.decode.stream.device.run(||verify.restore(mark,requests.cache.conv_backing(),requests.cache.bms()))?;
         }
         Ok(())
     }
