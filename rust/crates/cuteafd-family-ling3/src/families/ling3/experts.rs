@@ -30,6 +30,7 @@ use cuteafd_loader_ling3::families::ling3::kit::SPARK_PREFILL_CAPACITY;
 use cuteafd_transport::{protocol_v2::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
     ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind};
 use std::ffi::c_void;
+use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExpertsError {
@@ -276,7 +277,7 @@ impl<'a> RoutedExperts<'a> {
         layer: usize,
         rows: usize,
         kind: ExpertV2SourceKind,
-        origins: Option<ReplyOrigins>,
+        origins: Option<Arc<ReplyOrigins>>,
         input: Buffer,
         (ids, weights): (Buffer, Buffer),
         wire_scratch: Buffer,
@@ -302,11 +303,11 @@ impl<'a> RoutedExperts<'a> {
         let exchange = spark.link.exchange()?;
         let payload = exchange.compact_payload(rows);
         // Match reply selection to the same request identities the deferred builder sends.
-        let combined = origins.as_ref().map_or_else(
+        let combined = origins.as_deref().map_or_else(
             || crate::shared::spark_waves::single_reply_eligible(rows, kind),
             ReplyOrigins::combined_reply_eligible);
         let build = Box::new(move |routes, wire| {
-            request(layer, rows, sequence, kind, origins, version, hidden, topk, experts, dtype, routes, wire)
+            request(layer, rows, sequence, kind, origins.as_deref(), version, hidden, topk, experts, dtype, routes, wire)
         });
         // SAFETY: the caller's contract; the staging copies read the sources in stream order.
         let ticket = unsafe {
@@ -336,7 +337,7 @@ fn request(
     rows: usize,
     sequence: u64,
     kind: ExpertV2SourceKind,
-    origins: Option<ReplyOrigins>,
+    origins: Option<&ReplyOrigins>,
     placement_version: u64,
     hidden: usize,
     topk: usize,
@@ -411,11 +412,17 @@ mod tests {
             UnitSegment { sequence: 0, rows: 0..2, tokens: 63..65, head: true, snapshot: false, prompt_end: true },
             UnitSegment { sequence: 1, rows: 2..3, tokens: 0..1, head: false, snapshot: false, prompt_end: false },
         ];
-        let packed = request(9, 3, 5, ExpertV2SourceKind::Prefill, unit.reply_origins()?, 7, 4096, 8, 512,
+        let origins = unit.reply_origins()?;
+        let packed = request(9, 3, 5, ExpertV2SourceKind::Prefill, origins.as_ref(), 7, 4096, 8, 512,
             ExpertV2Dtype::Bf16, routes(3, 8, 511), bf16.clone())?;
         assert_eq!(packed.rows.iter().map(|row| (row.source_request_id, row.token_position, row.route_offset))
             .collect::<Vec<_>>(), [(1, 63, 0), (1, 64, 8), (2, 0, 16)]);
+        // A later Spark layer of this unit reuses the same admission even
+        // when the wave sequence, wire format and routes differ.
         let fp8 = bytes::Bytes::from(vec![0u8; 3 * (4096 + 4096 / 32)]);
+        let next = request(10, 3, 6, ExpertV2SourceKind::Prefill, origins.as_ref(), 7, 4096, 8, 512,
+            ExpertV2Dtype::Fp8E4m3Ue8m0K32, routes(3, 8, 17), fp8.clone())?;
+        assert_eq!(next.rows, packed.rows);
         let r_fp8 = request(9, 3, 6, ExpertV2SourceKind::Decode, None, 7, 4096, 8, 512,
             ExpertV2Dtype::Fp8E4m3Ue8m0K32, routes(3, 8, 511), fp8)?;
         assert_eq!(r_fp8.header.row_count, 3);

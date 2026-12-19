@@ -177,9 +177,9 @@ impl ReplyOrigins {
             (id, kind == cuteafd_transport::ExpertV2SourceKind::Prefill)))
     }
 
-    pub fn apply(self, request: &mut cuteafd_transport::ExpertProtocolV2Request) -> anyhow::Result<()> {
+    pub fn apply(&self, request: &mut cuteafd_transport::ExpertProtocolV2Request) -> anyhow::Result<()> {
         anyhow::ensure!(request.rows.len() == self.0.len(), "packed Spark origin count differs from request rows");
-        for (row, (id, position, kind)) in request.rows.iter_mut().zip(self.0) {
+        for (row, &(id, position, kind)) in request.rows.iter_mut().zip(&self.0) {
             row.source_request_id = id;
             row.token_position = position;
             row.source_kind = kind;

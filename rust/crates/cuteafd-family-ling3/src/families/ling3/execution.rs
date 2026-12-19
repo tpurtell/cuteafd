@@ -69,7 +69,7 @@ use crate::shared::{
         LiveDecodeRequirements},
     memory::{device::{copy_device_ordered, Allocation, Stream}, Tag},
     peer_split::{PeerExchange, RankDevice},
-    prefill_pipeline::{FfnRoute, Unit},
+    prefill_pipeline::{FfnRoute, ReplyOrigins, Unit},
     target_head::{self, TargetHead},
     token_io::{DeviceLogits, TokenSelector},
 };
@@ -84,6 +84,7 @@ use cuteafd_loader_ling3::{families::ling3::cache::KdaLayout, families::ling3::c
 use cuteafd_loader_placement::{placement::graph_reserve, serving_capacity::decode_graph_key::decode_page_stride};
 use cuteafd_transport::ExpertV2SourceKind;
 use std::rc::Rc;
+use std::sync::Arc;
 
 const PAGE: usize = PAGE_ROWS as usize;
 
@@ -121,7 +122,39 @@ pub struct Mount<'a> {
 /// One Spark wave in flight, sent for one unit slot.
 pub struct Ticket {
     slot: usize,
+    index: usize,
+    origins: Option<Arc<ReplyOrigins>>,
     wave: Wave,
+}
+
+/// Keep the descriptor that matched the uploaded tables until commit. The
+/// deferred Spark builders share one row map across layers of a packed unit.
+#[derive(Clone)]
+struct ActiveUnit {
+    unit: Unit,
+    scope: Scope,
+    origins: Option<Arc<ReplyOrigins>>,
+}
+
+impl ActiveUnit {
+    fn new(unit: &Unit, scope: Scope) -> Result<Self> {
+        Ok(Self { unit: unit.clone(), scope, origins: unit.reply_origins()?.map(Arc::new) })
+    }
+
+    fn check(&self, unit: &Unit) -> Result<Scope> {
+        ensure!(&self.unit == unit, "Ling unit {} changed after table upload", unit.index);
+        Ok(self.scope)
+    }
+
+    fn check_reply(&self, index: usize, origins: Option<&Arc<ReplyOrigins>>) -> Result<()> {
+        let same = match (self.origins.as_ref(), origins) {
+            (Some(active), Some(sent)) => Arc::ptr_eq(active, sent),
+            (None, None) => true,
+            _ => false,
+        };
+        ensure!(self.unit.index == index && same, "Ling Spark reply belongs to a different prefill unit");
+        Ok(())
+    }
 }
 
 /// The host tables of one step: per row and per MLA batch entry.
@@ -391,7 +424,7 @@ pub struct LingExecution<'a> {
     selector_owners: Vec<cuteafd_loader_placement::placement::planner::Allocation>,
     /// The native NextN drafter, when mounted.
     mtp: Option<LingMtp<'a>>,
-    unit_scopes: Vec<Option<Scope>>,
+    unit_scopes: Vec<Option<ActiveUnit>>,
     /// Rows of the last speculative verify awaiting `accept`.
     verified: Option<usize>,
     /// A decode/verify graph cycle is open until `complete`.
@@ -554,18 +587,18 @@ impl<'a> LingExecution<'a> {
 
     fn start_unit(&mut self, unit: &Unit, scope: Scope, tables: &Tables, tokens: &[u32]) -> Result<()> {
         // Mark the slot busy before the first rank can enqueue a write.
-        self.unit_scopes[unit.slot] = Some(scope);
+        // On failure a rank may already have mutated device state. Leave
+        // the slot busy. Submission must shut down and rebuild the execution.
+        self.unit_scopes[unit.slot] = Some(ActiveUnit::new(unit, scope)?);
         self.core.upload(scope, tables)?;
         self.core.embed(scope, tokens)?;
         self.hook(unit, 0, plan::Phase::Entry, &mut None)
     }
 
     fn unit_scope(&self, unit: &Unit) -> Result<Scope> {
-        let scope = self.unit_scopes.get(unit.slot).copied().flatten()
-            .with_context(|| format!("Ling unit {} slot {} was not begun", unit.index, unit.slot))?;
-        ensure!(scope.rows == unit.rows.len() && scope.batch == unit.segments.len().max(1),
-            "Ling unit {} shape differs from its beginning", unit.index);
-        Ok(scope)
+        self.unit_scopes.get(unit.slot).and_then(Option::as_ref)
+            .with_context(|| format!("Ling unit {} slot {} was not begun", unit.index, unit.slot))?
+            .check(unit)
     }
 
     /// Run one prefill hook's entries eagerly, in the plan's host order.
@@ -577,7 +610,8 @@ impl<'a> LingExecution<'a> {
                 let entry = core.plan.ranks[chunk.rank][index];
                 match entry.op {
                     Op::Local(local) => core.local(chunk.rank, scope, entry.layer, local)?,
-                    Op::Join(join) => core.join(&mut self.experts, wave, chunk.rank, scope, entry.layer, join, Some(unit))?,
+                    Op::Join(join) => core.join(&mut self.experts, wave, chunk.rank, scope, entry.layer, join,
+                        self.unit_scopes[unit.slot].as_ref().and_then(|active| active.origins.as_ref()))?,
                 }
             }
         }
@@ -812,7 +846,7 @@ impl<'a> Core<'a> {
 
     /// One host join of `rank` at `layer`; joins move the live rows only.
     fn join(&self, experts: &mut RoutedExperts<'a>, wave: &mut Option<Wave>, rank: usize, scope: Scope, layer: usize,
-        join: Join, unit: Option<&Unit>) -> Result<()> {
+        join: Join, origins: Option<&Arc<ReplyOrigins>>) -> Result<()> {
         let peer = || self.peer.as_ref().context("Ling peer join on one coordinator rank");
         let l = self.layer(rank, scope, layer)?;
         let live = |buffer: Result<Buffer>| live_rows_of(buffer?, scope.rows, scope.live);
@@ -832,13 +866,12 @@ impl<'a> Core<'a> {
             Join::Wait(slot) => peer()?.wait(rank, slot.index(scope.lane)),
             Join::SparkSend => {
                 ensure!(wave.is_none(), "Ling layer {layer} sends over a Spark wave still out");
-                let origins = unit.map(Unit::reply_origins).transpose()?.flatten();
                 // SAFETY: the normalized rows and routes were written on this stream, which the
                 // quantizer and staging copies follow; `delta` is free before `SparkLand` and the
                 // workspace outlives the wave.
                 *wave = Some(device.run(|| unsafe {
                     let (ids, weights) = l.routes()?;
-                    experts.send(layer, scope.live, scope.kind, origins, live(l.input())?, (live(Ok(ids))?, live(Ok(weights))?),
+                    experts.send(layer, scope.live, scope.kind, origins.cloned(), live(l.input())?, (live(Ok(ids))?, live(Ok(weights))?),
                         live(l.delta())?, l.stream)
                 })?);
                 Ok(())
@@ -935,11 +968,15 @@ impl<'a> NextnExecution<'a, Placement> for LingExecution<'a> {
     fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<Ticket> {
         let mut wave = None;
         self.hook(unit, layer, plan::Phase::Send, &mut wave)?;
-        Ok(Ticket { slot: unit.slot, wave: wave.context("Ling send hook of a layer without a Spark wave")? })
+        let active = self.unit_scopes[unit.slot].as_ref().context("Ling prefill send without an active unit")?;
+        Ok(Ticket { slot: unit.slot, index: unit.index, origins: active.origins.clone(),
+            wave: wave.context("Ling send hook of a layer without a Spark wave")? })
     }
 
     fn land_experts(&mut self, layer: usize, unit: &Unit, ticket: Ticket) -> Result<()> {
         ensure!(ticket.slot == unit.slot && ticket.wave.layer == layer, "Ling wave lands on another unit or layer");
+        self.unit_scopes.get(unit.slot).and_then(Option::as_ref).context("Ling reply without an active unit")?
+            .check_reply(ticket.index, ticket.origins.as_ref())?;
         let mut wave = Some(ticket.wave);
         self.hook(unit, layer, plan::Phase::Land, &mut wave)?;
         ensure!(wave.is_none(), "Ling land hook left its Spark wave out");
@@ -1258,6 +1295,40 @@ mod tests {
         let single = Tables::build(&[(2, 126, &[7, 9, 11], 4)])?;
         let scope = Scope::prefill(&unit, &single)?;
         assert_eq!((scope.batch, scope.sequences, scope.width), (1, 1, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn spark_reply_stays_with_the_admitted_segments_across_slot_reuse() -> Result<()> {
+        use crate::shared::prefill_pipeline::UnitSegment;
+        let mut unit = Unit::single(0..3, 2);
+        unit.segments = vec![
+            UnitSegment { sequence: 0, rows: 0..2, tokens: 63..65, head: false, snapshot: false, prompt_end: false },
+            UnitSegment { sequence: 1, rows: 2..3, tokens: 0..1, head: true, snapshot: false, prompt_end: true },
+        ];
+        let tables = Tables::build(&[(2, 63, &[7, 9], 2), (5, 0, &[3], 1)])?;
+        let scope = Scope::packed(&unit, &tables, 2)?;
+        let active = ActiveUnit::new(&unit, scope)?;
+        let sent = active.origins.clone().context("missing packed origins")?;
+        active.check_reply(unit.index, Some(&sent))?;
+        assert!(active.check_reply(unit.index, None).is_err());
+        let next = ActiveUnit::new(&unit, scope)?;
+        assert!(next.check_reply(unit.index, Some(&sent)).is_err());
+        let mut changed = unit.clone();
+        changed.segments[0].tokens = 62..64;
+        assert!(active.check(&changed).is_err());
+        changed = unit.clone();
+        changed.segments[1].head = false;
+        changed.segments[1].prompt_end = false;
+        assert!(active.check(&changed).is_err());
+
+        unit.segments.clear();
+        let one = Tables::build(&[(2, 63, &[7, 9], 3)])?;
+        let single = ActiveUnit::new(&unit, Scope::prefill(&unit, &one)?)?;
+        assert!(single.origins.is_none());
+        single.check_reply(unit.index, None)?;
+        assert!(single.check_reply(unit.index, Some(&sent)).is_err());
+        assert!(single.check_reply(unit.index + 1, None).is_err());
         Ok(())
     }
 
