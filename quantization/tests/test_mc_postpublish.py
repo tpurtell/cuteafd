@@ -476,3 +476,15 @@ def test_a_failed_import_is_not_retried(staged_inputs, monkeypatch):
     monkeypatch.setattr(post.subprocess, 'run', lambda *a, **k: pytest.fail('nothing may run'))
     with pytest.raises(ValueError, match='did not complete cleanly'):
         post.import_staged(staged_inputs['receipt_path'], receipt)
+
+
+def test_a_fixed_partial_is_replaced_not_written_through(tmp_path):
+    # A hard link left at the fixed temporary name must not carry the write into the file it shares.
+    other = tmp_path / 'other'
+    other.write_text('keep')
+    path = tmp_path / 'refs' / 'main'
+    path.parent.mkdir()
+    os.link(other, post.partial_name(path))
+    post.atomic_bytes(path, b'a' * 40, fixed=True)
+    assert path.read_bytes() == b'a' * 40 and other.read_text() == 'keep'
+    assert not os.path.lexists(post.partial_name(path))

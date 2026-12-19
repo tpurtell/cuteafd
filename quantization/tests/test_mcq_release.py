@@ -500,7 +500,7 @@ def test_a_cleanup_resumed_under_the_gpu_lock_stops(world, monkeypatch):
     monkeypatch.setattr(release.os, "rename", rename)
     with pytest.raises(Crash):
         world.make().run()
-    monkeypatch.undo()
+    monkeypatch.setattr(release.os, "rename", real_rename)          # only the crash; the fixture's home stays private
     monkeypatch.setenv("PEERSWARM_REMOTE_HOST", "maxq")
     monkeypatch.setenv("PEERSWARM_LOCKS_HELD", "maxq")
     assert world.make().run()["status"] == "verified" and world.package.exists()

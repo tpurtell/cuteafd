@@ -79,12 +79,15 @@ def partial_name(path):
 def atomic_bytes(path, data, *, fixed=False):
     """Durably replace ``path`` with ``data``: written and synced beside it, renamed over it, the directory synced. The
     temporary file is removed on any error; with ``fixed`` it has the one name ``partial_name(path)``, which a stage that is
-    completed after a crash can recognise."""
+    completed after a crash can recognise. A leftover file at that name is unlinked, never written through, so a hard
+    link there cannot carry the write to another file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if fixed:
         temporary = partial_name(path)
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     else:
         descriptor, temporary = tempfile.mkstemp(prefix=".json-", dir=path.parent)
     try:
