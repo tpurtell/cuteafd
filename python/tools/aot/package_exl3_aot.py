@@ -58,6 +58,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     validate_srow(package_codebook, (), srow)
     if revision is not None and manifest['sparkinfer_revision'] != revision:
         raise ValueError('EXL3 package/source revision mismatch')
+    if manifest.get('role') not in ('coordinator', 'spark'):
+        raise ValueError('unsupported EXL3 package role')
     if role is not None and manifest['role'] != ('spark' if role == 'expert' else role):
         raise ValueError('EXL3 package/serving role mismatch')
     expected = manifest['files']
@@ -91,6 +93,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     mul1_twins = {}
     required_fp32, shipped_fp32 = set(), set()
     required_partial, shipped_partial = set(), set()
+    canonical_widths: dict[tuple[str, str], dict[str, int]] = {}
+    compact_widths: dict[str, dict[str, int]] = {}
     seen = set()
     for variant in manifest['variants']:
         directory = variant['directory']
@@ -218,23 +222,30 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             if record.get('fitq_srow_bytes') != srow:
                 raise ValueError(f'EXL3 variant fitq_srow_bytes mismatch: {directory}')
         segments = meta.get('row_addresses', False)
-        compact = '-compact-' in directory.split('/')[0]
+        layout = directory.rsplit('/', 1)[0]
+        compact = '-compact-' in layout
         contract = (7, 3) if compact else (3, 2)
         for record in (variant, meta):
             if (record.get('descriptor_rows', 3), record.get('native_info_version', 2)) != contract:
                 raise ValueError(f'EXL3 variant descriptor contract mismatch: {directory}')
+        if package_codebook == 'fitq' and manifest['role'] == 'spark':
+            world = profile_world(layout)
+            if compact or world is None or world < 1 or not even_world(manifest['geometry'], world):
+                raise ValueError(f'EXL3 FITQ Spark packages require even non-compact worlds: {directory}')
         if compact:
             geometry = manifest['geometry']
-            companions = compact_profiles(geometry, profiles_for_role('spark', geometry))
-            widths = {dest: width for _, width, _, _, _, destinations in companions
-                      for dest in destinations}
+            widths = compact_widths.get(geometry)
+            if widths is None:
+                companions = compact_profiles(geometry, profiles_for_role('spark', geometry))
+                widths = {dest: width for _, width, _, _, _, destinations in companions
+                          for dest in destinations}
+                compact_widths[geometry] = widths
             ws = meta.get('warp_specialized', False)
             width, capacity = meta['intermediate'], meta['capacity']
-            if (manifest['role'] != 'spark' or widths.get(directory.split('/')[0]) != width
+            if (manifest['role'] != 'spark' or widths.get(layout) != width
                     or (ws and (meta.get('token_major_rotation', False)
                                 or meta.get('fused_input_rotation', False)))):
                 raise ValueError(f'EXL3 invalid compact geometry or execution contract: {directory}')
-            layout = directory.split('/')[0]
             world = int(layout.split('-')[0][2:])
             recipe = segment_export_options(geometry, 'spark', width, compact=True,
                                             world=world, codebook=package_codebook, bits=meta['bits'])
@@ -262,6 +273,21 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                                     geometry, 'spark', width, capacity, compact=True)
                                 or meta.get('ws_input_stages') is not None))):
                 raise ValueError(f'EXL3 invalid compact geometry or execution contract: {directory}')
+        else:
+            # Validate meta['intermediate'] against the canonical rank-local width for this
+            # layout and role, not merely against the package manifest's own copy.
+            key = (manifest['role'], manifest['geometry'])
+            canonical = canonical_widths.get(key)
+            if canonical is None:
+                canonical = {
+                    dest: width
+                    for _, width, *_, destinations in profiles_for_role(manifest['role'], manifest['geometry'])
+                    for dest in destinations
+                }
+                canonical_widths[key] = canonical
+            if canonical.get(layout) != meta['intermediate']:
+                role_label = 'Spark' if manifest['role'] == 'spark' else 'coordinator'
+                raise ValueError(f'EXL3 layout width differs from its {role_label} profile: {directory}')
         if 'blocks_per_sm' in variant and variant['blocks_per_sm'] != meta.get('blocks_per_sm'):
             raise ValueError('EXL3 variant residency metadata mismatch')
         # A variant's tile is a claim about the geometry that was compiled, not a
@@ -316,13 +342,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         if fp32_reply and manifest['role'] == 'spark' and not compact:
             # FP32-reply layouts merge only where qualified, and must then ship
             # the program: the worker refuses a package that disagrees with admission.
-            # Qualification is keyed by the layout's canonical stored width, never by
-            # the width this package recorded (a wrong width must not drop the program).
-            layout = directory.split('/')[0]
-            canonical = {dest: width for _, width, *_, destinations in profiles_for_role('spark', manifest['geometry'])
-                         for dest in destinations}
-            if canonical.get(layout) != meta['intermediate']:
-                raise ValueError(f'EXL3 FP32-reply layout width differs from its Spark profile: {directory}')
+            # Qualification is keyed by the layout's canonical stored width, validated above.
+            canonical = canonical_widths[(manifest['role'], manifest['geometry'])]
             recipe = segment_export_options(manifest['geometry'], 'spark', canonical[layout],
                                             world=profile_world(layout), codebook=package_codebook)
             if recipe is not None:
@@ -340,13 +361,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         if manifest['geometry'] in PARTIAL_REPLY_GEOMETRIES and manifest['role'] == 'spark' and not compact:
             # Partial-reply layouts merge only where qualified, and must then ship
             # the program: the worker refuses a package that disagrees with admission.
-            # Qualification is keyed by the layout's canonical stored width, never by
-            # the width this package recorded (a wrong width must not drop the program).
-            layout = directory.split('/')[0]
-            canonical = {dest: width for _, width, *_, destinations in profiles_for_role('spark', manifest['geometry'])
-                         for dest in destinations}
-            if canonical.get(layout) != meta['intermediate']:
-                raise ValueError(f'EXL3 partial-reply layout width differs from its Spark profile: {directory}')
+            # Qualification is keyed by the layout's canonical stored width, validated above.
+            canonical = canonical_widths[(manifest['role'], manifest['geometry'])]
             recipe = segment_export_options(manifest['geometry'], 'spark', canonical[layout],
                                             world=profile_world(layout), codebook=package_codebook)
             if recipe is not None:

@@ -950,11 +950,7 @@ def family_scopes(cards, config_reader):
             cfg = checkpoint_config(values, default_model='') or {}
             moe = cfg.get('moe') if isinstance(cfg.get('moe'), dict) else {}
             inter = moe.get('expert_hidden_dim')
-            if inter == 4096:
-                geom = 'nemochonk_nano'
-            elif inter == 7168:
-                geom = 'nemochonk_flash'
-            else:
+            if inter is None:
                 slug = str(values.get('MODEL_ID') or values.get('MODEL') or '').rsplit('/', 1)[-1].lower()
                 if 'nano' in slug:
                     geom = 'nemochonk_nano'
@@ -965,6 +961,15 @@ def family_scopes(cards, config_reader):
                         'cannot derive NemoChonk geometry (nemochonk_nano vs nemochonk_flash): '
                         'checkpoint config.json/params.json lacks moe.expert_hidden_dim (4096 or 7168)'
                     )
+            elif isinstance(inter, int) and not isinstance(inter, bool) and inter == 4096:
+                geom = 'nemochonk_nano'
+            elif isinstance(inter, int) and not isinstance(inter, bool) and inter == 7168:
+                geom = 'nemochonk_flash'
+            else:
+                raise ValueError(
+                    f'unsupported NemoChonk moe.expert_hidden_dim={inter!r} '
+                    '(supported widths: 4096 for nemochonk_nano, 7168 for nemochonk_flash)'
+                )
             fmt = expert_format(family, values)
             if fmt == 'exl3':
                 suffix = exl3_codebook_suffix(family, values)

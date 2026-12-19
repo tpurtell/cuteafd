@@ -2952,6 +2952,77 @@ class PackageProfileTests(unittest.TestCase):
             )
             self.caps.require_routed_ungated_clamped_relu2_fitq.assert_not_called()
 
+    def test_verify_rejects_tampered_canonical_rank_width_even_when_manifests_agree(self):
+        # Review #3464: verify() must validate meta['intermediate'] against the canonical
+        # rank-local profile width for each layout (both Spark and coordinator), not merely
+        # against manifest.json's own copy of the same tampered width.
+        def forge_intermediate(out: Path, manifest: dict, directory: str, width: int) -> None:
+            forged = json.loads(json.dumps(manifest))
+            meta_rel = f'{directory}/v41_exl3.json'
+            meta_path = out / meta_rel
+            meta = json.loads(meta_path.read_text())
+            meta['intermediate'] = width
+            meta_path.write_text(json.dumps(meta))
+            forged['files'][meta_rel] = {
+                'bytes': meta_path.stat().st_size,
+                'sha256': package.digest(meta_path),
+            }
+            for variant in forged['variants']:
+                if variant['directory'] == directory:
+                    variant['intermediate'] = width
+            (out / 'manifest.json').write_text(json.dumps(forged))
+
+        # 1. Nano Spark tp2-rank0 canonical width is 2048; tampering both v41_exl3.json
+        #    and manifest.json to 4096 must fail closed.
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, _, _ = self.build_fixture(
+                Path(root), 'spark', (10325, 10235), geometry='nemochonk_nano',
+                capacities=(1,), codebook='fitq', profiles=('tp2-width2048',), fitq_srow_bytes=4,
+            )
+            self.assertEqual(package.verify(out)['geometry'], 'nemochonk_nano')
+            forge_intermediate(out, manifest, 'tp2-rank0/m1', 4096)
+            with self.assertRaisesRegex(ValueError, 'width differs from its Spark profile'):
+                package.verify(out)
+
+        # 2. Nano coordinator rtx-tp2 canonical width is 2048; tampering both manifests to
+        #    4096 must likewise fail closed.
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, _, _ = self.build_fixture(
+                Path(root), 'coordinator', (10325, 10235), geometry='nemochonk_nano',
+                capacities=(1,), codebook='fitq', fitq_srow_bytes=4,
+            )
+            self.assertEqual(package.verify(out)['geometry'], 'nemochonk_nano')
+            forge_intermediate(out, manifest, 'rtx-tp2/m1', 4096)
+            with self.assertRaisesRegex(ValueError, 'width differs from its coordinator profile'):
+                package.verify(out)
+
+        # 3. Uneven FITQ Spark layout (tp3-rank0 on Nano, 32 H128 blocks) is also rejected
+        #    even if its intermediate matches the non-compact shard width (1408).
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, _, _ = self.build_fixture(
+                Path(root), 'spark', (10325, 10235), geometry='nemochonk_nano',
+                capacities=(1,), codebook='fitq', profiles=('tp2-width2048',), fitq_srow_bytes=4,
+            )
+            src_dir = out / 'tp2-rank0'
+            dst_dir = out / 'tp3-rank0'
+            shutil.copytree(src_dir, dst_dir)
+            meta_path = dst_dir / 'm1' / 'v41_exl3.json'
+            meta = json.loads(meta_path.read_text())
+            meta['intermediate'] = 1408
+            meta_path.write_text(json.dumps(meta))
+            forged = json.loads(json.dumps(manifest))
+            v = json.loads(json.dumps(next(v for v in forged['variants'] if v['directory'] == 'tp2-rank0/m1')))
+            v['directory'] = 'tp3-rank0/m1'
+            v['intermediate'] = 1408
+            forged['variants'].append(v)
+            for p in dst_dir.rglob('*'):
+                if p.is_file():
+                    rel = str(p.relative_to(out))
+                    forged['files'][rel] = {'bytes': p.stat().st_size, 'sha256': package.digest(p)}
+            (out / 'manifest.json').write_text(json.dumps(forged))
+            with self.assertRaisesRegex(ValueError, 'FITQ Spark packages require even non-compact worlds'):
+                package.verify(out)
+
 
 if __name__ == '__main__':
     unittest.main()

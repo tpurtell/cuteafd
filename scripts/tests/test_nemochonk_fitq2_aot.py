@@ -162,6 +162,54 @@ def test_wip_aot_scopes_nemochonk_flash_and_nano_fitq2_format3(tmp_path: Path) -
     assert "CUTEAFD_WIP_FITQ_SROW_BYTES" not in scopes_mx
 
 
+def test_wip_aot_scopes_nemochonk_rejects_unsupported_expert_hidden_dim_and_falls_back_when_missing(
+    tmp_path: Path,
+) -> None:
+    wip = _load("nemochonk_fitq2_wip_scopes_width", ROOT / "scripts/lib/wip_aot_scopes.py")
+
+    # Explicit unsupported moe.expert_hidden_dim must fail closed even when the checkpoint
+    # name contains "nano" (never silently fall back to the 4096-wide Nano package).
+    for bad_width in (5120, 0, False, "4096"):
+        bad_snap = _make_nemochonk_fitq2_snapshot(
+            tmp_path / f"nemochonk-nano-bad-{bad_width}", variant="nano", fitq_format=3
+        )
+        cfg = json.loads((bad_snap / "config.json").read_text(encoding="utf-8"))
+        cfg["moe"]["expert_hidden_dim"] = bad_width
+        (bad_snap / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        with pytest.raises(ValueError, match="unsupported NemoChonk moe.expert_hidden_dim"):
+            wip.config_scopes({"MODEL_ID": str(bad_snap), "RTX_GPUS": "1", "SPARK_COUNT": "2"})
+
+    # Missing (omitted or null) moe.expert_hidden_dim still falls back to model-name heuristic.
+    for mode in ("omitted", "null"):
+        for slug, expected_geom, tp in (
+            ("nemochonk-nano-fallback", "nemochonk_nano", "4"),
+            ("nemochonk-flash-fallback", "nemochonk_flash", "7"),
+        ):
+            snap = _make_nemochonk_fitq2_snapshot(
+                tmp_path / f"{slug}-{mode}",
+                variant="nano" if "nano" in slug else "flash",
+                fitq_format=3,
+            )
+            cfg = json.loads((snap / "config.json").read_text(encoding="utf-8"))
+            if mode == "omitted":
+                cfg["moe"].pop("expert_hidden_dim")
+            else:
+                cfg["moe"]["expert_hidden_dim"] = None
+            (snap / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": tp})
+            assert fam == "nemochonk"
+            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"{expected_geom}:exl3-kq3k2p5q2k3p5-fitq"
+            assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{expected_geom}:fitq={tp}"
+
+    # Missing moe.expert_hidden_dim without nano/flash in the slug still fails closed.
+    ambiguous = _make_nemochonk_fitq2_snapshot(tmp_path / "nemochonk-unknown-ckpt", variant="nano", fitq_format=3)
+    cfg = json.loads((ambiguous / "config.json").read_text(encoding="utf-8"))
+    cfg["moe"].pop("expert_hidden_dim")
+    (ambiguous / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot derive NemoChonk geometry"):
+        wip.config_scopes({"MODEL_ID": str(ambiguous), "RTX_GPUS": "1", "SPARK_COUNT": "2"})
+
+
 def test_export_b12x_exl3_aot_clamped_relu2_validation_and_pin_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

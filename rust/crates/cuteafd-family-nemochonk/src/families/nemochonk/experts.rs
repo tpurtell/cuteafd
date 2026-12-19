@@ -88,7 +88,8 @@ pub fn exl3_package_directory(
     ensure!(
         dir.is_dir(),
         "NemoChonk ungated EXL3/{} routed-expert package {} is not installed at {} \
-         (refusing fallback; export and install {pkg_name} with package_exl3_aot.py --codebook {})",
+         (refusing fallback; build {pkg_name} with `package_exl3_aot.py build --codebook {}` \
+         and install it with `package_exl3_aot.py install`)",
         codebook.marker(),
         pkg_name,
         dir.display(),
@@ -1682,6 +1683,11 @@ mod tests {
         assert!(
             msg.contains("exl3-nemochonk_flash-kq3k2p5q2k3p5-fitq"),
             "missing-package refusal must name exact FITQ package: {msg}"
+        );
+        assert!(
+            msg.contains("package_exl3_aot.py build --codebook fitq")
+                && msg.contains("package_exl3_aot.py install"),
+            "missing-package refusal must point to build --codebook and install subcommands: {msg}"
         );
 
         let flash_bf16 = latent_geometry_for(&flash, SparkIngress::Bf16).unwrap();
