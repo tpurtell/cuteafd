@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import math
 import sys
 import time
 from dataclasses import dataclass
@@ -600,18 +601,22 @@ def _qualify(args, pk, weights, dev, say):
         a = a.float()
         return float((a * want).sum() / (a.norm() * want.norm()))
 
+    # A zero or non-finite output makes the cosine NaN, for which both c >= floor and c < floor are
+    # false: every check passes only on a finite score, so NaN fails it instead of slipping through.
     got = pk.launch(x, ids, gamma, W)
     c = cosine(got)
+    ok = math.isfinite(c) and c >= floor
     say(event="oracle", rows=ORACLE_ROWS, cosine=c, relative_l2=float((got.float() - want).norm() / want.norm()),
-        floor=floor, ok=c >= floor)
-    if c < floor:
-        raise QualificationFailed(f"oracle cosine {c} below {floor}: the kernel does not compute the "
+        floor=floor, ok=ok)
+    if not ok:
+        raise QualificationFailed(f"oracle cosine {c} not finite or below {floor}: the kernel does not compute the "
                                   "checkpoint's experts (slicing, scales or gate/up order)")
     for label, wrong in wrong_readings(W, g).items():
         c = cosine(pk.launch(x, ids, gamma, wrong))
-        say(event="oracle control", reading=label, cosine=c, ok=c < floor)
-        if c >= floor:
-            raise QualificationFailed(f"the oracle does not notice {label} (cosine {c})")
+        ok = math.isfinite(c) and c < floor
+        say(event="oracle control", reading=label, cosine=c, ok=ok)
+        if not ok:
+            raise QualificationFailed(f"the oracle does not notice {label} (cosine {c}, finite and below {floor} required)")
 
     R, plan = g.rows(), runs(g)
     total, controls_ok = [0, 0], True

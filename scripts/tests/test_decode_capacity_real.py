@@ -331,3 +331,28 @@ def test_a_differing_row_fails_the_qualification_with_status_4(tmp_path, skew, s
         assert "DIFF" in kinds and kinds[-1] == "FAIL" and "differ from m1" in events[-1]["reason"]
     else:
         assert "DIFF" not in kinds and "FAIL" not in kinds and events[-1]["differ"] == 0
+
+
+class NaNPackage(OraclePackage):
+    """Returns NaN from the oracle launch (call 1) or from the oracle control's launch (call 2)."""
+
+    def __init__(self, g, nan_call):
+        super().__init__(g, False)
+        self.nan_call, self.calls = nan_call, 0
+
+    def launch(self, x, ids, gamma, W, capacity=None):
+        self.calls += 1
+        out = super().launch(x, ids, gamma, W, capacity)
+        return torch.full_like(out, float("nan")) if self.calls == self.nan_call else out
+
+
+@pytest.mark.parametrize("nan_call,check", [(1, "oracle"), (2, "oracle control")])
+def test_a_nan_score_fails_the_oracle_and_its_control_with_status_4(tmp_path, nan_call, check):
+    g = geometry("fp8", wire=True, capacities=(1, 16))
+    out = tmp_path / "q.jsonl"
+    args = dcr.parse_args(["--package", "fake", "--snapshot", "none", "--layer", "0", "--seeds", "1", "--out", str(out)])
+    assert dcr.qualify(args, package=NaNPackage(g, nan_call), weights=fp8_layer(g), device="cpu") == dcr.FAILED
+    events = [json.loads(line) for line in out.read_text().splitlines()]
+    scored = [e for e in events if e["event"] == check]
+    assert scored and scored[-1]["ok"] is False
+    assert events[-1]["event"] == "FAIL" and "summary" not in [e["event"] for e in events]
