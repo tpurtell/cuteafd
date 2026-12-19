@@ -290,13 +290,16 @@ fn check_gptqmodel_manifest_with_role(
         && manifest.get("sym").is_none_or(|v| v == true)
         && manifest.get("calibration").is_none_or(Value::is_object),
         "unsupported EXL3 storage contract");
-    // Base bits is the routed-expert width. MCG routed decoders cover integer K2..K5;
-    // MUL1 adds 2.5. FITQ permits half steps from 2 through 6. Plain8 is core-only.
+    // Base bits is the routed-expert width (or effective average rate for mixed FITQ pairs).
+    // MCG routed decoders cover integer K2..K5; MUL1 adds 2.5. FITQ permits finite rates in
+    // 2.0..=6.0 (integers, half steps, and mixed-pair rates such as 2.25..4.75). Plain8 is core-only.
     let base = manifest["bits"].as_f64().filter(|v| v.fract() == 0.0);
     if manifest["codebook"] == "fitq" {
-        ensure!(base.is_some_and(|v| [2.0, 3.0, 4.0, 6.0].contains(&v))
-            || super::exl3_storage::FITQ_STREAMS.into_iter().any(|id| super::exl3_storage::declares_bits(&manifest["bits"], id)),
-            "EXL3 FITQ base bits must be 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5 or 6 (routed FITQ), not {}", manifest["bits"]);
+        ensure!(
+            manifest["bits"].as_f64().is_some_and(|v| v.is_finite() && (2.0..=6.0).contains(&v)),
+            "EXL3 FITQ base bits must be a finite rate in 2..=6 (routed FITQ), not {}",
+            manifest["bits"]
+        );
     } else if manifest["codebook"] == "mul1" {
         ensure!(base.is_some_and(|v| (2.0..=5.0).contains(&v))
             || super::exl3_storage::declares_bits(&manifest["bits"], super::exl3_storage::EXL3_K2P5),
@@ -632,12 +635,31 @@ mod tests {
         assert!(error.to_string().contains("expert_bits must be an integer"), "{error}");
         let (mut compact, mut manifest) = publication();
         manifest["codebook"] = "fitq".into();
-        for bits in [serde_json::json!(1), serde_json::json!(7), serde_json::json!(8), serde_json::json!(6.5),
-            serde_json::json!(25)] {
+        // Quarter-step mixed FITQ declared rates (2.25..4.75) are admitted for FITQ only.
+        for rate in [2.25, 2.75, 3.25, 3.75, 4.25, 4.75] {
+            let mut fitq_compact = compact.clone();
+            let mut fitq_manifest = manifest.clone();
+            for config in [&mut fitq_compact, &mut fitq_manifest] {
+                let object = config.as_object_mut().unwrap();
+                object.retain(|key, _| !matches!(key.as_str(), "core_bits" | "head_bits" | "mtp_bits"));
+                object.insert("bits".into(), serde_json::json!(rate));
+            }
+            fitq_manifest["lm_head"] = false.into();
+            check_gptqmodel_manifest(&fitq_compact, &fitq_manifest, &BTreeMap::new(), 2).unwrap();
+            for codebook in ["mcg", "mul1"] {
+                let mut other = fitq_manifest.clone();
+                other["codebook"] = codebook.into();
+                let error = check_gptqmodel_manifest(&fitq_compact, &other, &BTreeMap::new(), 2).unwrap_err();
+                assert!(error.to_string().contains("integer in 2..5"), "{codebook} {rate}: {error}");
+            }
+        }
+        for bits in [serde_json::json!(1), serde_json::json!(1.75), serde_json::json!(7),
+            serde_json::json!(8), serde_json::json!(6.25), serde_json::json!(6.5),
+            serde_json::json!(25), serde_json::json!("3.5")] {
             compact["bits"] = bits.clone();
             manifest["bits"] = bits.clone();
             let error = check_gptqmodel_manifest(&compact, &manifest, &BTreeMap::new(), 2).unwrap_err();
-            assert!(error.to_string().contains("FITQ base bits must be 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5 or 6"), "K{bits}: {error}");
+            assert!(error.to_string().contains("FITQ base bits must be a finite rate in 2..=6"), "K{bits}: {error}");
         }
     }
 

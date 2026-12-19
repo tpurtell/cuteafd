@@ -584,4 +584,121 @@ mod tests {
         assert!(accum_shift(1024, 8, 32, 1e40).is_err());
         assert!(accum_shift(1024, 8, 16, 1.0).is_err());
     }
+
+    /// #929: FITQ Format 3 (`f32` row scales, `stride == 4`) with an empty second tier covers
+    /// all 4 flat half steps' canonical pairs (empty Q tier on `[10325, 2030]` and empty `t4`
+    /// tier on `[10235, 4]`, `[4, 10345]`, `[4, 1035]`) plus `broadcast_suh` binding.
+    #[test]
+    fn f32_row_scales_empty_tier_and_broadcast_suh_cover_flat_half_steps() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
+        use cuteafd_loader_placement::V41Exl3ResidentBuffer;
+
+        let hidden = 2048usize;
+        let experts = 4usize;
+        let svh = vec![f16(0.5); experts * hidden];
+        let mut active_srow = vec![0.25f32; experts * hidden];
+        active_srow[2 * hidden + 77] = -3.0f32;
+
+        // (canonical_pair, active_tier_index)
+        let cases: &[([usize; 2], usize)] = &[
+            ([FITQ_Q3K2P5, FITQ_FQ3], 0), // flat 2.5: empty Q tier 1
+            ([FITQ_Q2K3P5, 4], 0),        // flat 3.5: empty t4 tier 1
+            ([4, FITQ_Q3K4P5], 1),        // flat 4.5: empty t4 tier 0
+            ([4, FITQ_Q3K5], 1),          // flat 5.0: empty t4 tier 0
+        ];
+
+        let decode_tier = |tier: usize, key: usize, rows: usize| -> Result<(Vec<f32>, Option<f32>)> {
+            let hdr = fitq_srow_header_bytes(key);
+            let initial_words = if hdr != 0 {
+                vec![0, 0, 0, fitq_fixed_factor(key).unwrap() as i32]
+            } else {
+                vec![]
+            };
+            let payload_bytes = if rows == 0 { if hdr != 0 { 16 } else { 0 } } else { rows * hidden * 4 };
+            let spec = V41Exl3ResidentBuffer {
+                name: format!("tier{tier}_w2_srow"),
+                bytes: hdr + payload_bytes,
+                initial_words,
+            };
+            let mut raw: Vec<u8> = spec.initial_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            if rows == 0 {
+                // Fill unused Q pad with NaN bit pattern to verify it is never read as f32.
+                raw.resize(spec.bytes, 0xff);
+            } else {
+                for &val in &active_srow {
+                    raw.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+            let (slice, factor) = w2_rows(key, &spec, &raw, rows, hidden, 4)?;
+            let values: Vec<f32> = slice
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            Ok((values, factor))
+        };
+
+        for &(bits, active_tier) in cases {
+            check_tiers(&bits)?;
+            let empty_tier = 1 - active_tier;
+            let (t0, f0) = decode_tier(0, bits[0], if active_tier == 0 { experts } else { 0 })?;
+            let (t1, f1) = decode_tier(1, bits[1], if active_tier == 1 { experts } else { 0 })?;
+            assert!(if empty_tier == 0 { t0.is_empty() } else { t1.is_empty() });
+
+            let mut descriptor = vec![0i32; 3 * experts];
+            for e in 0..experts {
+                descriptor[2 * experts + e] = ((active_tier << 9) | e) as i32;
+            }
+            let bound = effective_w2_bound(&ScaleTables {
+                hidden,
+                bits,
+                q_factors: [f0, f1],
+                w2_srow: [&t0, &t1],
+                down_svh: &svh,
+                descriptor: &descriptor,
+                total_experts: experts,
+                descriptor_bits: 9,
+            })?;
+            let expected = code_max_magnitude(bits[active_tier], if active_tier == 0 { f0 } else { f1 })? * 3.0 * 0.5;
+            assert!((bound - expected).abs() <= 1e-12, "{bits:?}: {bound} != {expected}");
+
+            // Certified accum_shift for Qwen4 TP1 (512) and TP2 (256), top_k=8, accum_bits=32.
+            for inter in [512usize, 256] {
+                let shift = accum_shift(inter, 8, 32, bound)?;
+                assert!((MIN_ACCUM_SHIFT..=MAX_ACCUM_SHIFT).contains(&shift), "{bits:?} inter={inter}");
+            }
+
+            // A descriptor mistakenly routing into the empty tier must fail closed.
+            let mut bad_desc = descriptor.clone();
+            bad_desc[2 * experts] = (empty_tier << 9) as i32;
+            let err = effective_w2_bound(&ScaleTables {
+                hidden,
+                bits,
+                q_factors: [f0, f1],
+                w2_srow: [&t0, &t1],
+                down_svh: &svh,
+                descriptor: &bad_desc,
+                total_experts: experts,
+                descriptor_bits: 9,
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(&format!("tier {empty_tier} FC2 expert 0")) && err.contains("has 0 rows"), "{err}");
+        }
+
+        // Qwen4 SM120 FITQ Q WS A8 contract uses `broadcast_suh: true, shared_fc1_rotation: false`.
+        let qwen_a8 = Contract {
+            broadcast_suh: true,
+            shared_fc1_rotation: false,
+            activated_stride_bytes: 544,
+            ..contract()
+        };
+        assert_eq!(qwen_a8.suh_check(), Some(false));
+        let gate_row = [0x3c00u16; 128];
+        let up_row = [0xbc00u16; 128];
+        assert!(!uniform_suh(&gate_row.repeat(4), &up_row.repeat(4), 128)?);
+        let mut per_expert = up_row.repeat(4);
+        per_expert[2 * 128 + 3] = 0x3c00;
+        assert!(uniform_suh(&gate_row.repeat(4), &per_expert, 128).is_err());
+        Ok(())
+    }
 }

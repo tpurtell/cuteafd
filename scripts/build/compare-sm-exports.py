@@ -903,6 +903,9 @@ def _export_exl3(extra, output, compute=None):
                     else package.profiles_for_role(role, geometry))
     schedule_params = inspect.signature(package.default_decode_schedule).parameters
     schedule_kwargs = {k: v for k, v in dict(codebook=codebook, compute=compute).items() if k in schedule_params}
+    decode_tile_params = (inspect.signature(package.decode_tile).parameters
+                          if hasattr(package, "decode_tile") else {})
+    decode_tile_kwargs = {k: v for k, v in dict(codebook=codebook, bits=bits).items() if k in decode_tile_params}
     for profile, width, experts, topk, dtype, _ in profiles:
         for rows in capacities:
             cooperative_only = cooperative_cell(width, rows)
@@ -912,7 +915,8 @@ def _export_exl3(extra, output, compute=None):
             if compact:
                 options["compact_weights"] = True
             tile = ((64, 128, 64, 128) if compact else
-                    package.decode_tile(geometry, width, rows) if hasattr(package, "decode_tile") else None)
+                    package.decode_tile(geometry, width, rows, **decode_tile_kwargs)
+                    if hasattr(package, "decode_tile") else None)
             if tile is not None:
                 options["tile"] = tile
             options["hidden"] = package.GEOMETRIES[geometry][0]

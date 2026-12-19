@@ -341,18 +341,62 @@ impl V41Exl3Manifest {
     }
 }
 
+/// Canonical exported decoder pair for a uniform single-tier FITQ checkpoint.
+/// Established uniform codes retain `[2020, 2030]` and `[4, 1046]`; flat half steps
+/// (`2.5`, `3.5`, `4.5`, `5`) map to one exported FITQ 2.0 pair with an empty second tier.
+const FITQ_UNIFORM_PAIRS: &[(usize, [usize; 2])] = {
+    use cuteafd_loader_io::formats::exl3_storage::{
+        FITQ_FQ2, FITQ_FQ3, FITQ_FQ_TIERS, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5,
+        FITQ_Q4K6, FITQ_SPLIT_TIERS,
+    };
+    &[
+        (FITQ_FQ2, FITQ_FQ_TIERS),
+        (FITQ_FQ3, FITQ_FQ_TIERS),
+        (4, FITQ_SPLIT_TIERS),
+        (FITQ_Q4K6, FITQ_SPLIT_TIERS),
+        (FITQ_Q3K2P5, [FITQ_Q3K2P5, FITQ_FQ3]),
+        (FITQ_Q2K3P5, [FITQ_Q2K3P5, 4]),
+        (FITQ_Q3K4P5, [4, FITQ_Q3K4P5]),
+        (FITQ_Q3K5, [4, FITQ_Q3K5]),
+    ]
+};
+
 /// Decode the union of routed projection keys, never their numeric sort order.
-/// Uniform checkpoints retain the two established empty-tier conventions. A
-/// single half-step code cannot identify its neighbour without an explicit ABI.
+/// Uniform checkpoints map each established or half-step code to its canonical
+/// exported decoder pair with an empty second tier. The ten FITQ 2.0 pairs and
+/// flat half steps require FP32 row scales (`FitqF32`); `[2020, 2030]` and
+/// `[4, 1046]` retain both FP16 and FP32 row-scale support.
 pub(crate) fn fitq_decoder_pair(keys: &BTreeSet<usize>, book: cuteafd_loader_io::Exl3Codebook) -> Result<[usize; 2]> {
     use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ_TIERS, FITQ_SPLIT_TIERS};
-    let mut candidates = cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().copied().filter(|pair| {
-        keys.iter().all(|key| pair.contains(key))
-            && (keys.len() == 2 || (keys.len() == 1 && matches!(*pair, FITQ_FQ_TIERS | FITQ_SPLIT_TIERS)))
-    });
-    let pair = candidates.next().with_context(|| format!(
-        "unsupported or ambiguous FITQ routed marker set {keys:?}: expected one exported decoder pair"))?;
-    ensure!(candidates.next().is_none(), "ambiguous FITQ routed marker set {keys:?}");
+    let pair = match keys.len() {
+        1 => {
+            let key = *keys.first().expect("nonempty FITQ routed marker set");
+            FITQ_UNIFORM_PAIRS
+                .iter()
+                .find_map(|&(code, pair)| (code == key).then_some(pair))
+                .with_context(|| format!(
+                    "unsupported or ambiguous FITQ routed marker set {keys:?}: expected one exported decoder pair"
+                ))?
+        }
+        2 => {
+            let mut candidates = cuteafd_ffi::FITQ_ROUTED_PAIRS
+                .iter()
+                .copied()
+                .filter(|pair| keys.iter().all(|key| pair.contains(key)));
+            let pair = candidates.next().with_context(|| format!(
+                "unsupported or ambiguous FITQ routed marker set {keys:?}: expected one exported decoder pair"
+            ))?;
+            ensure!(candidates.next().is_none(), "ambiguous FITQ routed marker set {keys:?}");
+            pair
+        }
+        _ => anyhow::bail!(
+            "unsupported or ambiguous FITQ routed marker set {keys:?}: expected one exported decoder pair"
+        ),
+    };
+    ensure!(
+        cuteafd_ffi::FITQ_ROUTED_PAIRS.contains(&pair),
+        "unexported FITQ decoder pair {pair:?}"
+    );
     ensure!(book == cuteafd_loader_io::Exl3Codebook::FitqF32 || matches!(pair, FITQ_SPLIT_TIERS | FITQ_FQ_TIERS),
         "FITQ 2.0 decoder pair {pair:?} requires FP32 row scales");
     Ok(pair)

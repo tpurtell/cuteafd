@@ -1002,6 +1002,8 @@ def test_fitq_wip_uses_stored_row_scale_dtype_and_native_codebook_tags(tmp_path,
     second = first.replace('.up_proj', '.gate_proj')
     for case, (dtype, width, codes, tag) in enumerate([
             ('float16', '2', ('fitq_t4', 'fitq_t4'), '4q4k6'),
+            ('float32', '4', ('fitq_t4', 'fitq_q4k6'), '4q4k6'),
+            ('float32', '4', ('fitq_q4k6', 'fitq_q4k6'), '4q4k6'),
             ('float32', '4', ('fitq_q3k2p5', 'fitq_q2k3p5'), 'q3k2p5q2k3p5'),
             ('float32', '4', ('fitq_fq2', 'fitq_fq2'), 'fq2fq3'),
             ('float32', '4', ('fitq_fq3', 'fitq_fq3'), 'fq2fq3'),
@@ -1009,7 +1011,17 @@ def test_fitq_wip_uses_stored_row_scale_dtype_and_native_codebook_tags(tmp_path,
             ('float32', '4', ('fitq_fq2', 'fitq_q3k2p5'), 'fq2q3k2p5'),
             ('float32', '4', ('fitq_q3k2p5', 'fitq_fq3'), 'q3k2p5fq3'),
             ('float32', '4', ('fitq_fq3', 'fitq_q2k3p5'), 'fq3q2k3p5'),
-            ('float32', '4', ('fitq_t4', 'fitq_fq3'), 'fq34')]):
+            ('float32', '4', ('fitq_t4', 'fitq_fq3'), 'fq34'),
+            ('float32', '4', ('fitq_q2k3p5', 'fitq_t4'), 'q2k3p54'),
+            ('float32', '4', ('fitq_q2k3p5', 'fitq_q3k4p5'), 'q2k3p5q3k4p5'),
+            ('float32', '4', ('fitq_t4', 'fitq_q3k4p5'), '4q3k4p5'),
+            ('float32', '4', ('fitq_t4', 'fitq_q3k5'), '4q3k5'),
+            ('float32', '4', ('fitq_q3k4p5', 'fitq_q3k5'), 'q3k4p5q3k5'),
+            # Flat half steps map to their canonical exported pair with an empty second tier (#929).
+            ('float32', '4', ('fitq_q3k2p5', 'fitq_q3k2p5'), 'q3k2p5fq3'),
+            ('float32', '4', ('fitq_q2k3p5', 'fitq_q2k3p5'), 'q2k3p54'),
+            ('float32', '4', ('fitq_q3k4p5', 'fitq_q3k4p5'), '4q3k4p5'),
+            ('float32', '4', ('fitq_q3k5', 'fitq_q3k5'), '4q3k5')]):
         model = f'test/FITQ-{case}'
         snap = tmp_path / ('hub/models--' + model.replace('/', '--') + '/snapshots/rev')
         snap.mkdir(parents=True)
@@ -1052,6 +1064,12 @@ def test_fitq_wip_uses_stored_row_scale_dtype_and_native_codebook_tags(tmp_path,
         (snap / 'quantize_config.json').write_text(json.dumps({'fitq_format': version, 'tensor_storage': storage}))
         with pytest.raises(ValueError, match='fitq_format'):
             aot.fitq_native_scope(values, {})
+    # Dense-only FITQ codes (e.g. fitq_q3k5p5) must still fail closed as routed experts.
+    (snap / 'config.json').write_text(json.dumps({'quantization_config': {'fitq_format': 3}}))
+    bad_storage = {first: dict(codebook='fitq_q3k5p5', stored_tensors={first + '.fitq_srow': dict(torch_dtype='float32')})}
+    (snap / 'quantize_config.json').write_text(json.dumps({'fitq_format': 3, 'tensor_storage': bad_storage}))
+    with pytest.raises(ValueError, match='Expected a supported FITQ 2.0 expert pair'):
+        aot.fitq_native_scope(values, {})
 
 
 def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tmp_path, monkeypatch):

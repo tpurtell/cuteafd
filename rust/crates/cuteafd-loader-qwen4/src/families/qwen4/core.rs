@@ -80,12 +80,18 @@ pub fn compact_projections(cfg: &Qwen4Config, checkpoint: &Checkpoint, codebook:
         compact_core_shape(cfg, stem).map(|_| CoreContract { wide_inputs: true, family: "Qwen4 MoE", widths: COMPACT_CORE_WIDTHS,
             split: CoreSplit::Whole, padded_outputs: false, view_varying: true })
     })?;
+    let mut core_codebook = None;
     for name in expected.keys() {
         let stem = name.strip_suffix(".weight").unwrap_or(name);
         let projection = projections.get(stem).ok_or_else(|| anyhow::anyhow!(
             "{stem}: CORE_VIEW={} stores the whole Qwen4 MoE keep-list as trellis; this projection is not", view.name()))?;
-        ensure!(projection.codebook == codebook, "{stem}: trellis core codebook {}, the checkpoint declares {}",
+        ensure!(projection.codebook.marker_book() == codebook.marker_book(),
+            "{stem}: trellis core codebook {}, the checkpoint declares {}",
             projection.codebook.marker(), codebook.marker());
+        let expected_book = *core_codebook.get_or_insert(projection.codebook);
+        ensure!(projection.codebook == expected_book,
+            "{stem}: trellis core mixes FITQ row-scale precision ({:?} vs {:?})",
+            projection.codebook, expected_book);
     }
     Ok(projections)
 }

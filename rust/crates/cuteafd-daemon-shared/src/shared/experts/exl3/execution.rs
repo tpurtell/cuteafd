@@ -4077,6 +4077,218 @@ mod tests {
         assert!(Exl3ReductionPlan::new(&dirs).is_err());
         Ok(())
     }
+
+    /// #929 Gap 3 & Gap 5: Qwen4 SM120 FITQ Q pairs pin `m16` to `[64, 256, 64, 256]` so
+    /// `m1/m16/m80/m128` share one canonical decode reduction signature (`CanonicalDecode` selects
+    /// `m16` for 2..=16 rows), while `m256-a8`/`m1024-a8` validate under `FitqF32` (`fitq_srow_bytes: 4`).
+    #[test]
+    fn qwen4_fitq_q_pair_canonical_decode_tile_parity_and_a8_contract() -> Result<()> {
+        use crate::shared::experts::rtx::RtxSelectionPolicy;
+        use cuteafd_loader_io::formats::exl3_storage::{
+            Exl3Codebook, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5,
+        };
+
+        let make_a16 = |cap: usize, width: usize, bits: [usize; 2], tile: [usize; 4]| serde_json::json!({
+            "schema": "cuteafd.v41-exl3-aot.v1",
+            "compute": [12, 0],
+            "output_dtype": "fp32",
+            "sparkinfer_revision": "test",
+            "hidden": 2048,
+            "intermediate": width,
+            "experts": 256,
+            "capacity": cap,
+            "decode_capacity": cap <= 128,
+            "top_k": 8,
+            "bits": bits,
+            "codebook": "fitq",
+            "fitq_srow_bytes": 4,
+            "swiglu_limit": serde_json::Value::Null,
+            "direct": false,
+            "route_block": 8,
+            "tile": tile,
+            "sms": 188,
+            "blocks_per_sm": 1,
+            "buffers": {},
+            "objects": [],
+            "trellis_lut": {"file": "lut", "bytes": 4096, "sha256": "test"}
+        });
+
+        let make_a8 = |cap: usize, width: usize, bits: [usize; 2]| {
+            let act_stride = (width + width / 16 + 15) & !15;
+            serde_json::json!({
+                "schema": "cuteafd.v41-exl3-aot.v1",
+                "compute": [12, 0],
+                "output_dtype": "fp32",
+                "sparkinfer_revision": "test",
+                "hidden": 2048,
+                "intermediate": width,
+                "experts": 256,
+                "capacity": cap,
+                "decode_capacity": false,
+                "top_k": 8,
+                "bits": bits,
+                "codebook": "fitq",
+                "fitq_srow_bytes": 4,
+                "swiglu_limit": serde_json::Value::Null,
+                "direct": false,
+                "route_block": 64,
+                "warp_specialized": true,
+                "activations": "a8",
+                "fitq_ws_a8": {
+                    "abi_version": super::super::fitq_ws_a8::ABI_VERSION,
+                    "schedule": "fused",
+                    "accum_bits": 32,
+                    "workspace_words": 4096,
+                    "tok_exp_off": 8192,
+                    "in_kernel_finalize": false,
+                    "activated_stride_bytes": act_stride,
+                    "sum_input": {"buffer": "workspace", "offset_bytes": super::super::fitq_ws_a8::SUM_INPUT_OFFSET},
+                    "zero_initialized": true,
+                    "exclusive_owner": true,
+                    "prefill_only": true,
+                    "prerotate": true,
+                    "broadcast_suh": true,
+                    "shared_fc1_rotation": false
+                },
+                "sms": 188,
+                "blocks_per_sm": 1,
+                "buffers": {
+                    "workspace": {"bytes": 16384, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true}
+                },
+                "objects": [
+                    {"label": "v41_exl3_core", "pointer_slots": ["down_svh_ptr", "output_ptr"], "scalar_slots": ["active_m", "accum_shift"]},
+                    {"label": "v41_exl3_sum", "pointer_slots": ["fc2_ptr", "output_ptr"], "scalar_slots": ["active_m"]}
+                ],
+                "trellis_lut": {"file": "lut", "bytes": 4096, "sha256": "test"}
+            })
+        };
+
+        for bits in [[FITQ_Q2K3P5, 4], [FITQ_Q3K2P5, FITQ_FQ3], [4, FITQ_Q3K4P5], [4, FITQ_Q3K5]] {
+            for width in [512usize, 256] {
+                let root = tempfile::tempdir()?;
+                let mut paths = Vec::new();
+                for cap in [1usize, 16, 80, 128] {
+                    let dir = root.path().join(format!("m{cap}"));
+                    std::fs::create_dir(&dir)?;
+                    let meta = make_a16(cap, width, bits, [64, 256, 64, 256]);
+                    Exl3Codebook::FitqF32.check_aot_manifest(&meta)?;
+                    std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
+                    paths.push(dir);
+                }
+                for cap in [256usize, 1024] {
+                    let dir = root.path().join(format!("m{cap}-a8"));
+                    std::fs::create_dir(&dir)?;
+                    let meta = make_a8(cap, width, bits);
+                    Exl3Codebook::FitqF32.check_aot_manifest(&meta)?;
+                    assert!(Exl3Codebook::Fitq.check_aot_manifest(&meta).is_err());
+                    let parsed: Manifest = serde_json::from_value(meta.clone())?;
+                    parsed.validate_native_contract()?;
+                    parsed.dispatch(Exl3Epilogue::Sum)?;
+                    std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
+                    paths.push(dir);
+                }
+                let caps = [1usize, 16, 80, 128, 256, 1024];
+                let plan = Exl3ReductionPlan::new(&paths)?;
+                for rows in 1..=128 {
+                    let idx = RtxSelectionPolicy::CanonicalDecode.execution_index(
+                        rows, rows, caps.into_iter(),
+                        || plan.execution_index(rows, rows, caps.into_iter()),
+                    )?;
+                    let expected = if rows == 1 { 0 } else if rows <= 16 { 1 } else if rows <= 80 { 2 } else { 3 };
+                    assert_eq!(idx, expected, "{bits:?} width={width} rows={rows}: m16 must be selected for 2..=16");
+                }
+                assert_eq!(plan.execution_index(129, 129, caps.into_iter())?, 4);
+                assert_eq!(plan.execution_index(257, 257, caps.into_iter())?, 5);
+
+                // Unpinned `m16` `[128, 128, 128, 128]` breaks tile parity: `m16` is bypassed and `[m1, m16]` fails.
+                let bad_m16 = make_a16(16, width, bits, [128, 128, 128, 128]);
+                std::fs::write(paths[1].join("v41_exl3.json"), serde_json::to_vec(&bad_m16)?)?;
+                assert!(Exl3ReductionPlan::new(&paths[..2]).is_err());
+                let bypassed = Exl3ReductionPlan::new(&paths)?;
+                assert_eq!(bypassed.execution_index(16, 16, caps.into_iter())?, 2);
+            }
+        }
+        Ok(())
+    }
+
+    /// Real SM120 AOT smoke validator for #929: validates a freshly exported Qwen4 FITQ Q pair
+    /// package (`rtx-tp1` & `rtx-tp2`, `m1/m16/m80/m128/m256/m1024` + `m256-a8/m1024-a8`)
+    /// directly through `check_aot_manifest`, `Exl3Exports::check_export`, `validate_native_contract`,
+    /// `Exl3Workspace::plan`, and `Exl3ReductionPlan` (`CanonicalDecode` selecting `m16`).
+    #[test]
+    #[ignore = "reads real SM120 Qwen4 FITQ AOT package from CUTEAFD_TEST_QWEN4_FITQ_AOT_PACKAGE"]
+    fn real_qwen4_fitq_q_aot_package_passes_rust_contracts_and_canonical_decode() -> Result<()> {
+        use crate::shared::experts::rtx::RtxSelectionPolicy;
+        use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
+        use cuteafd_loader_placement::serving_capacity::{Exl3WorkspaceAlign, Exl3WorkspaceLayout};
+
+        let pkg = PathBuf::from(std::env::var("CUTEAFD_TEST_QWEN4_FITQ_AOT_PACKAGE")?);
+        let caps = [1u32, 16, 80, 128, 256, 1024];
+        let cap_usize: Vec<usize> = caps.iter().map(|&c| c as usize).collect();
+
+        for (layout_name, expected_width) in [("rtx-tp1", 512usize), ("rtx-tp2", 256usize)] {
+            let root = pkg.join(layout_name);
+            let a16 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A16 };
+            let a8 = Exl3Exports { schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A8 };
+
+            let mut a16_dirs = Vec::new();
+            let mut a8_dirs = Vec::new();
+            for &cap in &caps {
+                a16.check_export(&root, cap)?;
+                a8.check_export(&root, cap)?;
+                a16_dirs.push(a16.directory(&root, cap));
+                a8_dirs.push(a8.directory(&root, cap));
+            }
+
+            // Validate every exported manifest (both A16 and A8) through check_aot_manifest + Manifest contracts.
+            for dir in a16_dirs.iter().chain(&a8_dirs) {
+                let raw = std::fs::read(dir.join("v41_exl3.json"))?;
+                let meta: serde_json::Value = serde_json::from_slice(&raw)?;
+                Exl3Codebook::FitqF32.check_aot_manifest(&meta)?;
+                assert!(Exl3Codebook::Fitq.check_aot_manifest(&meta).is_err());
+                let parsed: Manifest = serde_json::from_value(meta)?;
+                assert_eq!(parsed.intermediate, expected_width);
+                parsed.validate_native_contract()?;
+                let dispatch = parsed.dispatch(Exl3Epilogue::Sum)?;
+                if parsed.activations.as_deref() == Some("a8") {
+                    assert!(dispatch.down_svh && dispatch.core_output_slot.is_some());
+                    let contract = parsed.fitq_ws_a8()?.expect("FITQ WS A8 contract");
+                    assert!(contract.broadcast_suh && !contract.shared_fc1_rotation && contract.prerotate);
+                    assert_eq!(contract.accum_bits, 32);
+                } else if parsed.decode_capacity == Some(true) {
+                    assert_eq!(parsed.tile.as_deref(), Some(&[64, 256, 64, 256][..]), "{}", dir.display());
+                }
+            }
+
+            // Verify Exl3Workspace::plan & Exl3WorkspaceLayout::from_manifests_with_align on both A16 and A8 paths.
+            let a16_ws = Exl3Workspace::plan(&a16_dirs, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
+            let a8_ws = Exl3Workspace::plan(&a8_dirs, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
+            assert!(a16_ws > 0 && a8_ws > 0 && a16_ws != a8_ws, "{layout_name}: a16={a16_ws} a8={a8_ws}");
+            let a8_manifests = Exl3Workspace::manifests(&a8_dirs)?;
+            let planned_layout = Exl3WorkspaceLayout::from_manifests_with_align(
+                &a8_manifests, false, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Standard,
+            )?;
+            let planned_total: u64 = planned_layout.owners.iter().map(|o| o.bytes).sum();
+            assert_eq!(planned_total, a8_ws as u64);
+
+            // Verify Exl3ReductionPlan & CanonicalDecode select m16 cleanly for 2..=16 rows!
+            for (tag, dirs) in [("a16", &a16_dirs), ("a8", &a8_dirs)] {
+                let plan = Exl3ReductionPlan::new(dirs)?;
+                for rows in 1..=128 {
+                    let idx = RtxSelectionPolicy::CanonicalDecode.execution_index(
+                        rows, rows, cap_usize.iter().copied(),
+                        || plan.execution_index(rows, rows, cap_usize.iter().copied()),
+                    )?;
+                    let expected = if rows == 1 { 0 } else if rows <= 16 { 1 } else if rows <= 80 { 2 } else { 3 };
+                    assert_eq!(idx, expected, "{layout_name} {tag} rows={rows}");
+                }
+                assert_eq!(plan.execution_index(129, 129, cap_usize.iter().copied())?, 4);
+                assert_eq!(plan.execution_index(257, 257, cap_usize.iter().copied())?, 5);
+            }
+            println!("{layout_name}: verified m1/m16/m80/m128 tile=[64,256,64,256] CanonicalDecode + m256-a8/m1024-a8 (a16_ws={a16_ws}, a8_ws={a8_ws})");
+        }
+        Ok(())
+    }
     /// The SM121 GLM Flash FITQ TP2 m256 A16 core at pin 2b084e9d (#647): its FC2 finalizes
     /// the top-k sum, so the core ships alone, reads `down_svh_ptr` and writes `output_ptr`.
     /// Slot names are the exporter's, from the #679 CPU export.

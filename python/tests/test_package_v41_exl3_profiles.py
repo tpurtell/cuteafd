@@ -2292,7 +2292,7 @@ class PackageProfileTests(unittest.TestCase):
                 package.verify(out)
 
     def test_qwen4moe_fitq_q_packages_add_only_coordinator_ws_a8_prefill(self):
-        capacities = (1, 80, 128, 256, 1024, 4096)
+        capacities = (1, 16, 80, 128, 256, 1024, 4096)
         for bits, tag in (((2020, 2030), "fq2fq3"), ((10325, 10235), 'q3k2p5q2k3p5'), ((10235, 10345), 'q2k3p5q3k4p5')):
             with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
                 out, manifest, calls, _ = self.build_fixture(
@@ -2305,6 +2305,12 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertFalse(any(v.get('warp_specialized') for v in exact))
                 self.assertEqual({v['capacity']: v.get('route_block', 8) for v in exact},
                                  {c: 64 if c >= 1024 else 8 for c in capacities})
+                # m16 is pinned to the canonical m1 tile (64, 256, 64, 256) on both rtx-tp1 and rtx-tp2
+                # without leaking tile_requested (#929).
+                m16_variants = [v for v in exact if v['capacity'] == 16]
+                self.assertEqual(len(m16_variants), 2)
+                self.assertEqual({tuple(v['tile']) for v in m16_variants}, {(64, 256, 64, 256)})
+                self.assertFalse(any('tile_requested' in v for v in m16_variants))
                 self.assertFalse(any(c.kwargs.get(key) for c in calls
                                      for key in ('wire_input', 'compact_weights', 'row_addresses', 'decode_schedule')))
                 a8 = {v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'}
@@ -2737,6 +2743,17 @@ class PackageProfileTests(unittest.TestCase):
         for geometry in package.GEOMETRIES:
             if geometry not in package.DECODE_TILE_PIN:
                 self.assertIsNone(d(geometry, 512, 16), geometry)
+        # Qwen4 MoE pins m16 for all 11 FITQ Q pairs only, leaving MCG/MUL1 and k4q4k6-fitq untouched (#929).
+        for bits in package.FITQ_Q_BITS:
+            for width, expected in ((512, (64, 256, 64, 256)), (256, (64, 256, 64, 256)), (128, (64, 128, 64, 128))):
+                self.assertEqual(d('qwen4moe', width, 16, codebook='fitq', bits=bits), expected, (bits, width))
+            for capacity in (1, 9, 33, 80, 128, 256, 4096):
+                self.assertIsNone(d('qwen4moe', 512, capacity, codebook='fitq', bits=bits))
+        for codebook, bits in (('mcg', (4, 5)), ('mul1', (4, 5)), ('mul1', (2, 3)), ('fitq', (4, 1046))):
+            self.assertIsNone(d('qwen4moe', 512, 16, codebook=codebook, bits=bits), (codebook, bits))
+            self.assertIsNone(d('qwen4moe', 256, 16, codebook=codebook, bits=bits), (codebook, bits))
+        for geometry in ('glmf', 'glm', 'qwen4'):
+            self.assertIsNone(d(geometry, 512, 16, codebook='fitq', bits=(10325, 10235)), geometry)
         # An explicit --tile override still wins over the decode pin without leaking tile_requested.
         with tempfile.TemporaryDirectory() as root:
             out, manifest, calls, _ = self.build_fixture(

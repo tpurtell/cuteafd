@@ -2609,6 +2609,8 @@ def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, t
         width, _, rows, *_, options = json.loads(construction)
         assert width == {"rtx-tp1": 512, "rtx-tp2": 256}[profile]
         assert name == f"m{rows}" + ("-a8" if options.get("activations") == "a8" else "")
+        if rows == 16:
+            assert "tile" not in options, (target, options)
     shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
     assert sorted(construction for _, construction in recorded) == sorted(shipped)
 
@@ -2632,6 +2634,13 @@ def test_fitq_q_exports_a8_only_with_its_flag(monkeypatch, tmp_path, bits, q_a8,
     assert probes.call_count == int(q_a8)
     assert len({target for target, _ in recorded}) == len(recorded) == len(shipped) == count[q_a8]
     assert any(target.endswith("-a8") for target, _ in recorded) == q_a8
+    for target, construction in recorded:
+        width, _, rows, *_, options = json.loads(construction)
+        if rows == 16:
+            expected_tile = [64, 256, 64, 256] if width % 256 == 0 else [64, 128, 64, 128]
+            assert options.get("tile") == expected_tile, (target, options)
+        else:
+            assert "tile" not in options, (target, options)
     assert sorted(construction for _, construction in recorded) == sorted(shipped)
 
 

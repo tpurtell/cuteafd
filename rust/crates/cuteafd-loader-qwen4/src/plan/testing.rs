@@ -178,12 +178,57 @@ pub fn write_qwen4_moe_mc_snapshot_with_drafter(dir: &Path, codebook: &'static s
 }
 
 
+/// Complete synthetic MC Qwen4-35B-A3B FITQ snapshot with arbitrary routed tier pair
+/// (`tiers[0] == tiers[1]` for a flat single-tier checkpoint, `tiers[0] != tiers[1]` for a
+/// 50/50 split across experts), explicit declared `bits` (including quarter-step mixed rates),
+/// and `fitq_format` (`2` for FP16 row scales, `3` for FP32 row scales).
+pub fn write_qwen4_moe_mc_fitq_snapshot(
+    dir: &Path,
+    tiers: [usize; 2],
+    declared_bits: f64,
+    fitq_format: u64,
+) {
+    let rate_tag = format!("{declared_bits:.2}").replace('.', "p");
+    qwen4_moe_mc_template(
+        dir,
+        &format!("qwen4-moe-mc-fitq-f{fitq_format}-t{}-t{}-b{rate_tag}-v1", tiers[0], tiers[1]),
+        |dir| {
+            write_qwen4_moe_mc_snapshot_inner(
+                dir,
+                "fitq",
+                tiers,
+                Some(declared_bits),
+                Some(fitq_format),
+                None,
+            )
+        },
+    );
+}
+
 pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, bits: usize, draft_bits: Option<usize>) {
+    write_qwen4_moe_mc_snapshot_inner(dir, codebook, [bits, bits], None, None, draft_bits);
+}
+
+fn write_qwen4_moe_mc_snapshot_inner(
+    dir: &Path,
+    codebook: &str,
+    target_tiers: [usize; 2],
+    declared_bits: Option<f64>,
+    fitq_format: Option<u64>,
+    draft_bits: Option<usize>,
+) {
     let drafter = draft_bits.is_some();
     let mut native_draft = Vec::new();
     let mut compact_draft = Vec::new();
     use crate::{families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
-    let config = qwen4_moe_mc_config(codebook, bits);
+    let mut config = qwen4_moe_mc_config(codebook, target_tiers[0]);
+    if let Some(rate) = declared_bits {
+        config["quantization_config"]["bits"] = if rate.fract() == 0.0 { json!(rate as usize) } else { json!(rate) };
+    }
+    if let Some(fmt) = fitq_format {
+        config["quantization_config"][cuteafd_loader_io::formats::exl3_storage::FITQ_FORMAT_KEY] = json!(fmt);
+    }
+    let f32_srow = fitq_format == Some(cuteafd_loader_io::formats::exl3_storage::FITQ_FORMAT_F32);
     let wide = codebook == "fitq-wide";
     let codebook = config["quantization_config"]["codebook"].as_str().unwrap();
     let cfg = Qwen4Config::from_moe_hf(&config).expect("qwen4_moe geometry");
@@ -232,7 +277,6 @@ pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, b
                 }
                 tensors.push(t(name, "BF16", &shape));
             }
-            let bits = if root == "mtp" { draft_bits.unwrap_or(bits) } else { bits };
             let routed = if root == "mtp" {
                 let original = if drafter { &mut native_draft } else { &mut tensors };
                 original.push(t(format!("{stem}.mlp.experts.gate_up_proj"), "BF16", &[cfg.experts, 2 * i, h]));
@@ -241,9 +285,22 @@ pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, b
                 &mut compact_draft
             } else { &mut tensors };
             for expert in 0..cfg.experts {
+                let expert_bits = if root == "mtp" {
+                    draft_bits.unwrap_or(target_tiers[0])
+                } else {
+                    target_tiers[expert % 2]
+                };
                 for (proj, n, k) in [("gate", i, h), ("up", i, h), ("down", h, i)] {
-                    routed.extend(exl3_codebook(&format!("{stem}.mlp.experts.{expert}.{proj}_proj"), n, k, bits,
-                        codebook));
+                    let mut proj_tensors = exl3_codebook(&format!("{stem}.mlp.experts.{expert}.{proj}_proj"), n, k,
+                        expert_bits, codebook);
+                    if f32_srow {
+                        for tensor in &mut proj_tensors {
+                            if tensor.0.ends_with(".fitq_srow") {
+                                tensor.1 = "F32";
+                            }
+                        }
+                    }
+                    routed.extend(proj_tensors);
                 }
             }
         }

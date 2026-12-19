@@ -1191,15 +1191,28 @@ def ws_tiling_options(geometry: str, role: str, profile: str, width: int, capaci
 DECODE_TILE_PIN = ('v41', 'v41_dspark', 'nemochonk_nano', 'nemochonk_flash')
 
 
-def decode_tile(geometry: str, width: int, capacity: int) -> tuple[int, ...] | None:
+def decode_tile(
+    geometry: str,
+    width: int,
+    capacity: int,
+    *,
+    codebook: str = 'mcg',
+    bits: tuple[int, ...] | list[int] = (),
+) -> tuple[int, ...] | None:
     """Canonical m1 tile for a decode capacity the B12x planner would widen.
 
     The canonical tile is the planner's own prefill/default answer at this width,
     which is what m1 and every capacity above the widened window already compile:
     tile_n is 256 when both the rank's intermediate width and the geometry's hidden
     size are whole 256 tiles, 128 otherwise.
+
+    Qwen4 MoE pins m16 for FITQ Q pairs only (all 11 pairs in ``FITQ_Q_BITS``)
+    so ``m1/m16/m80/m128`` share one reduction signature under ``CanonicalDecode``
+    without changing existing ``qwen4moe`` MCG/MUL1 or ``k4q4k6-fitq`` exports.
     """
-    if geometry not in DECODE_TILE_PIN or not 10 <= capacity <= 32:
+    if not 10 <= capacity <= 32:
+        return None
+    if geometry not in DECODE_TILE_PIN and not (geometry == 'qwen4moe' and codebook == 'fitq' and tuple(bits) in FITQ_Q_BITS):
         return None
     tile_n = 256 if width % 256 == 0 and GEOMETRIES[geometry][0] % 256 == 0 else 128
     return (64, tile_n, 64, tile_n)
@@ -2125,7 +2138,7 @@ def build(args: argparse.Namespace) -> None:
                 if tile is None:
                     # A decode capacity the B12x policy widens is pinned back to the
                     # canonical tile (an explicit override above still wins).
-                    tile = decode_tile(geometry, width, capacity)
+                    tile = decode_tile(geometry, width, capacity, codebook=codebook, bits=args.bits)
                 compact_ws = compact and len(args.bits) == 2 and compact_ws_export(
                     geometry, args.role, width, capacity, args.bits)
                 compact_block = (compact_ws_route_block(geometry, args.role, width, capacity)

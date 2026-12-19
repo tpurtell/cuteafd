@@ -299,7 +299,7 @@ impl CorePrograms {
     }
 
     #[cfg(test)]
-    pub(super) fn with_bms_rht128_exports(&self) -> Self {
+    pub(crate) fn with_bms_rht128_exports(&self) -> Self {
         let mut out = self.with_bms_exports();
         for name in EXPECTED_RHT128_CORE_NAMES {
             let (cap, scratch) = if name.ends_with("_m64") {

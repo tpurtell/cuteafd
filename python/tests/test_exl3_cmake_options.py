@@ -425,8 +425,28 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertIn(f'--bits {bits}', command)
                 self.assertIn('--require-layout rtx-tp1,rtx-tp2', command)
                 self.assertEqual('--codebook' in command, bool(suffix))
-                self.assertNotIn("--fitq-q-a8", command)
+                is_qwen4_fitq_q = suffix == '-fitq' and tag != '4q4k6'
+                if is_qwen4_fitq_q:
+                    self.assertIn('--fitq-q-a8', command)
+                    stamp = (build / f'exl3_qwen4moe_k{tag}_fitq_config.stamp').read_text()
+                    self.assertTrue(stamp.endswith('|codebook=fitq|srow=4|fitq-q-a8\n'), stamp)
+                else:
+                    self.assertNotIn('--fitq-q-a8', command)
                 self.assertIn(f'exl3-qwen4moe-k{tag}{suffix}/manifest.json', rules)
+        # SM121 Spark and non-qwen4moe SM120 coordinators never pass --fitq-q-a8.
+        for arch, family, extra in (
+            ('121', 'qwen4moe:exl3-kq3k2p5q2k3p5-fitq', []),
+            ('120', 'glmf:exl3-kq3k2p5q2k3p5-fitq', []),
+            ('120', 'nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq', ['-DCUTEAFD_ENABLE_NEMOCHONK_AOT=ON']),
+        ):
+            with self.subTest(no_q_a8=(arch, family)), tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(harness(arch))
+                result = self.cmake(root, build, [*extra, f'-DCUTEAFD_EXPERT_FAMILIES={family}'])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                rules = (build / 'build.ninja').read_text()
+                cmd = next(line for line in rules.splitlines() if 'package_exl3_aot.py build' in line)
+                self.assertNotIn('--fitq-q-a8', cmd)
         for invalid in ('qwen4moe:exl3-k45-fitq', 'qwen4moe:exl3-k34-fitq', 'glmf:exl3-k23-fitq'):
             with self.subTest(invalid=invalid):
                 result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')

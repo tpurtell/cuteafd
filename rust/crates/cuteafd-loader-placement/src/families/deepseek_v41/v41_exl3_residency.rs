@@ -1514,16 +1514,110 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn fitq_flat_half_steps_map_to_canonical_f32_pairs_with_empty_second_tier() -> Result<()> {
+        use crate::families::deepseek_v41::v41_exl3::{decoder_family, decoder_family_preferring};
+        use cuteafd_loader_io::formats::exl3_storage::{
+            fitq_fixed_factor, fitq_srow_header_bytes, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5,
+            FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q4K6,
+        };
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, FitqF32};
+        // Established uniform codes accept both FP16 and FP32 row scales.
+        for (code, expected) in [
+            (FITQ_FQ2, [FITQ_FQ2, FITQ_FQ3]),
+            (FITQ_FQ3, [FITQ_FQ2, FITQ_FQ3]),
+            (4, [4, FITQ_Q4K6]),
+            (FITQ_Q4K6, [4, FITQ_Q4K6]),
+        ] {
+            for book in [Fitq, FitqF32] {
+                let mut manifest = fixture_geometry(&[code], 2048, 512, 8);
+                manifest.codebook = book;
+                for p in manifest.projections.values_mut() { p.codebook = book; }
+                assert_eq!(decoder_family(&manifest.projections)?, expected, "code={code} book={book:?}");
+            }
+        }
+        // Flat half steps (2.5, 3.5, 4.5, 5) map to their canonical exported FITQ 2.0 pair
+        // with an empty second tier and require FP32 row scales (FitqF32).
+        for (code, expected, occupied_tier) in [
+            (FITQ_Q3K2P5, [FITQ_Q3K2P5, FITQ_FQ3], 0usize),
+            (FITQ_Q2K3P5, [FITQ_Q2K3P5, 4], 0usize),
+            (FITQ_Q3K4P5, [4, FITQ_Q3K4P5], 1usize),
+            (FITQ_Q3K5, [4, FITQ_Q3K5], 1usize),
+        ] {
+            let mut manifest = fixture_geometry(&[code], 2048, 512, 8);
+            manifest.codebook = Fitq;
+            for p in manifest.projections.values_mut() { p.codebook = Fitq; }
+            let err = decoder_family(&manifest.projections).unwrap_err().to_string();
+            assert!(err.contains("FP32 row scales"), "FP16 flat {code}: {err}");
+
+            manifest.codebook = FitqF32;
+            for p in manifest.projections.values_mut() { p.codebook = FitqF32; }
+            manifest.decoder_tiers = decoder_family(&manifest.projections)?;
+            assert_eq!(manifest.decoder_tiers(), expected, "flat {code}");
+            assert_eq!(decoder_family_preferring(&manifest.projections, &[2, 3, 4, 5])?, expected);
+            if code == FITQ_Q3K2P5 {
+                assert!(decoder_family_preferring(&manifest.projections, &[2020, 10325, 10325, 2030]).is_err());
+            }
+            for (world, width) in [(1, 512usize), (2, 256usize)] {
+                for rank in 0..world {
+                    let plan = manifest.residency(V41Exl3Layer::Backbone(0), world, rank)?;
+                    let empty_tier = 1 - occupied_tier;
+                    assert_eq!(plan.projection_counts[occupied_tier], [8, 8, 8]);
+                    assert_eq!(plan.projection_counts[empty_tier], [0, 0, 0]);
+                    for (tier, &tier_bits) in expected.iter().enumerate() {
+                        let header = fitq_srow_header_bytes(tier_bits);
+                        let w13_srow = plan.buffers.iter().find(|b| b.name == format!("tier{tier}_w13_srow")).unwrap();
+                        let w2_srow = plan.buffers.iter().find(|b| b.name == format!("tier{tier}_w2_srow")).unwrap();
+                        if tier == occupied_tier {
+                            assert_eq!(w13_srow.bytes, header + 16 * width * 4);
+                            assert_eq!(w2_srow.bytes, header + 8 * 2048 * 4);
+                        } else {
+                            let empty_bytes = if header > 0 { header + 16 } else { 0 };
+                            assert_eq!(w13_srow.bytes, empty_bytes);
+                            assert_eq!(w2_srow.bytes, empty_bytes);
+                            let w13 = plan.buffers.iter().find(|b| b.name == format!("tier{tier}_w13")).unwrap();
+                            let w2 = plan.buffers.iter().find(|b| b.name == format!("tier{tier}_w2")).unwrap();
+                            assert_eq!((w13.bytes, w2.bytes), (0, 0));
+                        }
+                        if let Some(factor) = fitq_fixed_factor(tier_bits) {
+                            assert_eq!(w13_srow.initial_words, [0, 0, 0, factor as i32]);
+                            assert_eq!(w2_srow.initial_words, [0, 0, 0, factor as i32]);
+                        } else {
+                            assert!(w13_srow.initial_words.is_empty());
+                            assert!(w2_srow.initial_words.is_empty());
+                        }
+                    }
+                    let (offsets, arena_bytes) = plan.device_arena_layout()?;
+                    assert_eq!(offsets.len(), plan.buffers.len());
+                    assert!(arena_bytes > 0 && arena_bytes % (2 * 1024 * 1024) == 0);
+                }
+            }
+        }
+        // All 10 FITQ 2.0 pairs require FitqF32; [2020, 2030] and [4, 1046] accept both Fitq and FitqF32.
+        for &pair in cuteafd_ffi::FITQ_ROUTED_PAIRS {
+            let allows_fp16 = matches!(pair, [2020, 2030] | [4, 1046]);
+            for book in [Fitq, FitqF32] {
+                let mut manifest = fixture_geometry(&pair, 2048, 512, 8);
+                manifest.codebook = book;
+                for p in manifest.projections.values_mut() { p.codebook = book; }
+                let resolved = decoder_family(&manifest.projections);
+                if book == FitqF32 || allows_fp16 {
+                    assert_eq!(resolved?, pair, "pair={pair:?} book={book:?}");
+                } else {
+                    assert!(resolved.unwrap_err().to_string().contains("FP32 row scales"),
+                        "pair={pair:?} should refuse FP16");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fitq_inference_rejects_ambiguous_and_unexported_marker_sets() {
         use crate::families::deepseek_v41::v41_exl3::decoder_family;
-        for keys in [&[10325][..], &[10235], &[10345], &[1035], &[2030, 1046], &[2020, 2030, 4]] {
+        for keys in [&[10355][..], &[2030, 1046], &[2020, 10235], &[2020, 2030, 4]] {
             let mut manifest = fixture_geometry(keys, 4096, 2048, 8);
             for p in manifest.projections.values_mut() { p.codebook = cuteafd_loader_io::Exl3Codebook::FitqF32; }
             assert!(decoder_family(&manifest.projections).is_err(), "{keys:?}");
-            if keys == [10325] {
-                use crate::families::deepseek_v41::v41_exl3::decoder_family_preferring;
-                assert!(decoder_family_preferring(&manifest.projections, &[2020, 10325, 10325, 2030]).is_err());
-            }
         }
     }
 

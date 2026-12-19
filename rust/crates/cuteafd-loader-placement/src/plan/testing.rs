@@ -644,8 +644,13 @@ pub fn exl3_manifest(compact: &Value, projections: &[(String, usize, usize, usiz
             // FITQ entries name their width's code and store the per-output row scale.
             // FITQ formats 2 and 3 store the signs in rows of their rotation width (128 here) and repeat it.
             if marker == "fitq" {
+                let srow_dtype = if compact.get(FITQ_FORMAT_KEY).and_then(Value::as_u64) == Some(FITQ_FORMAT_F32) {
+                    "float32"
+                } else {
+                    "float16"
+                };
                 entry["codebook"] = json!(cuteafd_loader_io::Exl3Codebook::Fitq.native_name(*bits));
-                entry["stored_tensors"][format!("{name}.fitq_srow")] = json!({"torch_dtype": "float16", "shape": [n]});
+                entry["stored_tensors"][format!("{name}.fitq_srow")] = json!({"torch_dtype": srow_dtype, "shape": [n]});
                 entry["stored_tensors"][format!("{name}.suh")]["shape"] = json!([k / 128, 128]);
                 entry["stored_tensors"][format!("{name}.svh")]["shape"] = json!([n / 128, 128]);
                 entry["rotation"] = json!({"input": 128, "output": 128});
@@ -1527,6 +1532,11 @@ pub fn write_mc_views_rotated(dir: &Path, config: &Value, tensors: &[Tensor],
     let codebook = config.get("quantization_config")
         .and_then(|q| q.get("codebook"))
         .and_then(Value::as_str).unwrap_or("mcg");
+    let fitq_f32 = codebook == "fitq"
+        && config.get("quantization_config")
+            .and_then(|q| q.get(FITQ_FORMAT_KEY))
+            .and_then(Value::as_u64)
+            == Some(FITQ_FORMAT_F32);
     for (view, bits, suffix) in [("original", 16, ""), ("k6-compact", 6, ".k6"), ("k8-compact", 8, ".k8")] {
         let index_name = format!("model{suffix}.safetensors.index.json");
         let config_name = format!("config{suffix}.json");
@@ -1543,6 +1553,9 @@ pub fn write_mc_views_rotated(dir: &Path, config: &Value, tensors: &[Tensor],
                 // Views select the canonical module names but use private shards
                 // for alternate payloads that share tensor names.
                 tensor.0 = tensor.0.replace(&format!("{stem}{suffix}."), &format!("{stem}."));
+                if fitq_f32 && tensor.0.ends_with(".fitq_srow") {
+                    tensor.1 = "F32";
+                }
                 core.push(tensor.0.clone());
                 generated_core.push(if format2 { fitq_wide_tensor(tensor) } else { tensor });
             }
@@ -1567,7 +1580,13 @@ pub fn write_mc_views_rotated(dir: &Path, config: &Value, tensors: &[Tensor],
             if compact_mtp(name) { "compact-mtp.safetensors" }
             else if core_set.contains(name) { core_shard.as_str() } else { shard })).collect();
         let key = |width: usize| match (codebook, width) {
+            ("fitq", 32) => cuteafd_loader_io::formats::exl3_storage::FITQ_FQ2,
             ("fitq", 40) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K2P5,
+            ("fitq", 48) => cuteafd_loader_io::formats::exl3_storage::FITQ_FQ3,
+            ("fitq", 56) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q2K3P5,
+            ("fitq", 72) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K4P5,
+            ("fitq", 80) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5,
+            ("fitq", 88) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5P5,
             ("fitq", 96) => cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6,
             _ => width / 16,
         };
@@ -1799,7 +1818,7 @@ pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
     config
 }
 
-use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
+use cuteafd_loader_io::formats::exl3_storage::{FITQ_FORMAT_F32, FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
 
 /// The routed layer whose experts the test packages of FITQ format 2 keep in 128-wide blocks: the width is
 /// stated per matrix, so one model may hold layers of both.
@@ -1863,6 +1882,8 @@ pub fn qwen4_moe_compact_programs(
     core: &std::collections::BTreeMap<String, crate::formats::trellis_core::CoreProjection>) -> Value {
     let mut policies = std::collections::BTreeMap::new();
     let mut programs = Vec::new();
+    let fitq_srow_bytes = core.values().find(|p| p.codebook.is_fitq())
+        .map(|p| p.codebook.row_scale_bytes(1));
     for (stem, projection) in core {
         let [n, k] = projection.shape;
         let bits = projection.width();
@@ -1883,6 +1904,7 @@ pub fn qwen4_moe_compact_programs(
                 "splits":k.div_ceil(1024),"ctas_per_sm":4}),
             json!({"features":n,"output_dtype":output,"max_rows":4096})];
         if rotation != 128 { geometries[0]["rotation"] = json!(rotation); }
+        if fitq_srow_bytes == Some(4) { geometries[1]["fitq_srow_bytes"] = json!(4); }
         let pointers = [vec!["input", "suh", "rotated", "input_block_scales"],
             vec!["rotated_inputs", "payload", "input_block_scales", "partial", "output"],
             vec!["input", "svh", "output"]];
@@ -1894,8 +1916,9 @@ pub fn qwen4_moe_compact_programs(
                 "scratch_bytes_at_capacity":if i == 1 { json!({"partial":4096*k.div_ceil(1024)*n*4}) } else { json!({}) }}));
         }
     }
-    json!({"families":{"dense_trellis_k6":{"abi_version":1,
-        "row_policies":policies.into_values().collect::<Vec<_>>()}},"programs":programs})
+    let mut family = json!({"abi_version":1, "row_policies":policies.into_values().collect::<Vec<_>>()});
+    if fitq_srow_bytes == Some(4) { family["fitq_srow_bytes"] = json!(4); }
+    json!({"families":{"dense_trellis_k6":family},"programs":programs})
 }
 
 /// The shared native block-FP8 projections (`native_attention_*`) an fp8-compact Qwen4 MoE
@@ -2092,13 +2115,27 @@ pub fn write_mistral_large4_snapshot(dir: &Path, expert_layers: Option<&[usize]>
 pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str, bits: [usize; 2]) {
     use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
     let book = cuteafd_loader_io::Exl3Codebook::from_marker(codebook).expect("EXL3 codebook");
-    let package = book.package_name("qwen4moe", &bits);
     let a8 = book.is_fitq() && bits == FITQ_SPLIT_TIERS;
+    install_qwen4_moe_exl3_rtx_package_with_srow(manifest, codebook, bits, None, a8);
+}
+
+/// Like [`install_qwen4_moe_exl3_rtx_package`] with explicit `fitq_srow_bytes` (`None` omits the
+/// key for legacy FP16 defaults; `Some(4)` stamps FITQ Format 3 FP32 row scales) and explicit A8
+/// prefill sibling presence.
+pub fn install_qwen4_moe_exl3_rtx_package_with_srow(
+    manifest: &Path,
+    codebook: &str,
+    bits: [usize; 2],
+    fitq_srow_bytes: Option<u64>,
+    ship_a8: bool,
+) {
+    let book = cuteafd_loader_io::Exl3Codebook::from_marker(codebook).expect("EXL3 codebook");
+    let package = book.package_name("qwen4moe", &bits);
     for (tp, intermediate) in [(1u64, 512u64), (2, 256)] {
         let root = manifest.parent().unwrap().join(format!("exl3/{package}/rtx-tp{tp}"));
         for capacity in crate::placement::inventory::exl3_capacities(4096) {
             let mut exports = vec![(format!("m{capacity}"), None)];
-            if a8 && capacity > u64::from(super::fitq_prefill::ROUTED_DECODE_ROWS) {
+            if ship_a8 && capacity > u64::from(super::fitq_prefill::ROUTED_DECODE_ROWS) {
                 exports.push((format!("m{capacity}-a8"), Some("a8")));
             }
             for (directory, activations) in exports {
@@ -2110,6 +2147,7 @@ pub fn install_qwen4_moe_exl3_rtx_package(manifest: &Path, codebook: &str, bits:
                         "bytes": capacity * intermediate * if activations.is_some() { 3 } else { 2 },
                         "zero_on_create": false}}});
                 if codebook != "mcg" { value["codebook"] = json!(codebook); }
+                if let Some(srow) = fitq_srow_bytes { value["fitq_srow_bytes"] = json!(srow); }
                 if let Some(activations) = activations { value["activations"] = json!(activations); }
                 fs::write(path.join("v41_exl3.json"), serde_json::to_vec(&value).unwrap()).unwrap();
             }

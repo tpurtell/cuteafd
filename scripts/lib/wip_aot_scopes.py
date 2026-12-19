@@ -699,6 +699,14 @@ def fitq_native_scope(values, env):
         return f':exl3-k{registry.FITQ_NATIVE_TAGS[(2020, 2030)]}-fitq'
     if codes <= {'fitq_t4', 'fitq_q4k6'}:
         return f':exl3-k{registry.FITQ_NATIVE_TAGS[registry.FITQ_K4_PAIR]}-fitq'
+    uniform_half_steps = {
+        'fitq_q3k2p5': (10325, 2030),
+        'fitq_q2k3p5': (10235, 4),
+        'fitq_q3k4p5': (4, 10345),
+        'fitq_q3k5': (4, 1035),
+    }
+    if len(codes) == 1 and (pair := uniform_half_steps.get(next(iter(codes)))) is not None:
+        return f':exl3-k{registry.FITQ_NATIVE_TAGS[pair]}-fitq'
     for pair, tag in registry.FITQ_NATIVE_TAGS.items():
         if codes == {registry.FITQ_Q_CODES[key] or 'fitq_t4' for key in pair}:
             return f':exl3-k{tag}-fitq'

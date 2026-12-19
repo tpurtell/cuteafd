@@ -381,7 +381,7 @@ impl FamilyModel for Model {
                     core keep-list in BF16, found K{bits} trellis", self.core_view.name()))?;
                 require(bits == width, || format!("{stem}: CORE_VIEW={} requires K{width} trellis, found K{bits}",
                     self.core_view.name()))?;
-                require(codebook == declared, || format!("{stem}: trellis core codebook {}, the checkpoint \
+                require(codebook.marker_book() == declared.marker_book(), || format!("{stem}: trellis core codebook {}, the checkpoint \
                     declares {}", codebook.marker(), declared.marker()))?;
                 require(operand.logical == shape, || format!("{stem}: trellis core is {shape:?}, found {}",
                     describe(operand)))

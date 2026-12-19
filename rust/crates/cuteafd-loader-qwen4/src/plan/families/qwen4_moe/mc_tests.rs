@@ -1419,3 +1419,426 @@ fn mc_compact_granularity_includes_sub_mib_pool_tp2_and_spark_intake_tails() -> 
     }
     Ok(())
 }
+
+fn check_mc_fitq2_catalog_and_rtx_cases(cases: &[([usize; 2], [usize; 2], f64, bool)]) -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::{tests::build_union_program_kit, Exl3Experts};
+    use cuteafd_loader_io::formats::exl3_storage::{
+        tier_tag, Exl3Codebook, FITQ_FORMAT_F32, FITQ_FORMAT_ROTATION,
+    };
+    use cuteafd_loader_placement::{plan::fitq_prefill::{Policy, Request}, V41Exl3Layer};
+
+    let kit = tempfile::tempdir()?;
+    let (manifest, _) = build_union_program_kit(kit.path(), false)?;
+    for &pair in cuteafd_ffi::FITQ_ROUTED_PAIRS {
+        testing::install_qwen4_moe_exl3_rtx_package_with_srow(&manifest, "fitq", pair, Some(4), true);
+    }
+    let fp16_kit = tempfile::tempdir()?;
+    let (fp16_manifest, _) = build_union_program_kit(fp16_kit.path(), false)?;
+    for &pair in cuteafd_ffi::FITQ_ROUTED_PAIRS {
+        testing::install_qwen4_moe_exl3_rtx_package_with_srow(&fp16_manifest, "fitq", pair, Some(2), true);
+    }
+
+    for &(stored, canonical, rate, allows_fp16) in cases {
+        let flat = stored[0] == stored[1];
+        let tag = tier_tag(&canonical);
+        let expected_pkg = format!("qwen4moe:exl3-k{tag}-fitq");
+        let dir = tempfile::tempdir()?;
+        testing::write_qwen4_moe_mc_fitq_snapshot(dir.path(), stored, rate, FITQ_FORMAT_F32);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
+            &view, crate::FAMILIES,
+        )?;
+        let exl3 = catalog.exl3().expect("FITQ Format 3 EXL3 catalog");
+        assert_eq!(exl3.codebook(), Exl3Codebook::FitqF32, "{stored:?} rate={rate}");
+        assert_eq!(exl3.decoder_tiers(), &canonical[..], "{stored:?} rate={rate}");
+        assert_eq!(exl3.package_name("qwen4moe"), format!("exl3-qwen4moe-k{tag}-fitq"));
+
+        // Verify residency + arena layout on 1× RTX (TP1) and 2× RTX (TP2 ranks 0 and 1),
+        // including exact empty-tier projection_counts for flat checkpoints.
+        for (world, rank) in [(1, 0), (2, 0), (2, 1)] {
+            let res = exl3.residency(V41Exl3Layer::Backbone(0), world, rank)?;
+            assert_eq!(res.codebook, Exl3Codebook::FitqF32);
+            assert_eq!(res.tiers, canonical);
+            if flat {
+                let empty_tier = usize::from(canonical[0] == stored[0]);
+                let active_tier = 1 - empty_tier;
+                assert_eq!(res.projection_counts[empty_tier], [0, 0, 0], "{stored:?} empty tier {empty_tier}");
+                assert_eq!(res.projection_counts[active_tier], [256, 256, 256], "{stored:?} active tier");
+            } else {
+                assert_eq!(res.projection_counts[0], [128, 128, 128], "{stored:?} tier 0");
+                assert_eq!(res.projection_counts[1], [128, 128, 128], "{stored:?} tier 1");
+            }
+            let (_, arena_bytes) = res.device_arena_layout()?;
+            assert!(arena_bytes > 0, "{stored:?} TP{world} rank {rank}");
+        }
+
+        // Planner census accepts every tensor (0 unclassified, 0 non-MTP rejections) and names the package.
+        let report = PlanInput::open_view_with_families(&view, crate::FAMILIES)?.plan(&PlanOptions::default())?;
+        assert!(report.unclassified.is_empty(), "{stored:?}: {:?}", report.unclassified);
+        assert_eq!(report.experts.as_ref().map(|c| c.package.as_str()), Some(expected_pkg.as_str()));
+        let rejected = report.components.iter()
+            .filter(|c| c.rejected > 0 && c.component != Component::SpeculatorExpert)
+            .collect::<Vec<_>>();
+        assert!(rejected.is_empty(), "{stored:?}: {rejected:?}");
+
+        // 1× and 2× RTX EXL3 admission with Format 3 package (A8 + A16) and fail-closed on FP16 package.
+        for gpus in [1usize, 2] {
+            let auto_plan = Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, 2048, Request::Auto)?;
+            assert_eq!(auto_plan.fitq_prefill, Policy::Int8, "{stored:?} {gpus} RTX auto");
+            assert_eq!(auto_plan.codebook, Exl3Codebook::FitqF32);
+            assert_eq!(auto_plan.tiers, canonical);
+            let exact_plan = Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, 2048, Request::Exact)?;
+            assert_eq!(exact_plan.fitq_prefill, Policy::Exact);
+            assert_ne!(auto_plan.ranks, exact_plan.ranks, "{stored:?} {gpus} RTX A8 vs A16 workspace");
+            assert_eq!(
+                Exl3Experts::read(&catalog, Some(&manifest), 40, gpus, 2048, Request::Int8)?.fitq_prefill,
+                Policy::Int8
+            );
+            // Mismatched FP16 package (`fitq_srow_bytes: 2`) must fail closed for Format 3 checkpoint.
+            let mismatch = Exl3Experts::read(&catalog, Some(&fp16_manifest), 40, gpus, 2048, Request::Auto);
+            assert!(mismatch.is_err(), "{stored:?} {gpus} RTX must refuse fitq_srow_bytes=2 package");
+        }
+
+        // Format 2 (FP16 row scales): admitted ONLY on the legacy pairs ([4, 1046] & [2020, 2030]),
+        // refused fail-closed on all 10 new pairs and 4 flat half steps.
+        let fp16_dir = tempfile::tempdir()?;
+        testing::write_qwen4_moe_mc_fitq_snapshot(fp16_dir.path(), stored, rate, FITQ_FORMAT_ROTATION);
+        let fp16_view = CheckpointView::select(fp16_dir.path(), CoreView::Original)?;
+        let fp16_cat = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
+            &fp16_view, crate::FAMILIES,
+        );
+        if allows_fp16 {
+            let fp16_cat = fp16_cat?;
+            let exl3 = fp16_cat.exl3().expect("FP16 FITQ catalog");
+            assert_eq!(exl3.codebook(), Exl3Codebook::Fitq, "{stored:?} FP16");
+            assert_eq!(exl3.decoder_tiers(), &canonical[..], "{stored:?} FP16");
+        } else {
+            let err = format!("{:#}", fp16_cat.err().expect("new FITQ pairs/half-steps must reject FP16 format 2"));
+            assert!(err.contains("FP32 row scales") || err.contains("fitq_format: 3"), "{stored:?}: {err}");
+        }
+    }
+    Ok(())
+}
+
+/// #929: all 12 FITQ pairs (11 Q pairs + t4/q4k6), quarter-step declared `bits`, Format 3 FP32
+/// row scales, A16/A8 prefill dispatch, and fail-closed FP16 rejection on the 10 new pairs.
+#[test]
+fn mc_fitq2_all_pairs_catalog_and_rtx_admission() -> anyhow::Result<()> {
+    use cuteafd_loader_io::formats::exl3_storage::{
+        FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q4K6,
+    };
+    check_mc_fitq2_catalog_and_rtx_cases(&[
+        ([FITQ_FQ2, FITQ_Q3K2P5], [FITQ_FQ2, FITQ_Q3K2P5], 2.25, false),
+        ([FITQ_FQ2, FITQ_FQ3], [FITQ_FQ2, FITQ_FQ3], 2.5, true),
+        ([FITQ_Q3K2P5, FITQ_FQ3], [FITQ_Q3K2P5, FITQ_FQ3], 2.75, false),
+        ([FITQ_Q3K2P5, FITQ_Q2K3P5], [FITQ_Q3K2P5, FITQ_Q2K3P5], 3.0, false),
+        ([FITQ_FQ3, FITQ_Q2K3P5], [FITQ_FQ3, FITQ_Q2K3P5], 3.25, false),
+        ([FITQ_FQ3, 4], [FITQ_FQ3, 4], 3.5, false),
+        ([FITQ_Q2K3P5, 4], [FITQ_Q2K3P5, 4], 3.75, false),
+        ([FITQ_Q2K3P5, FITQ_Q3K4P5], [FITQ_Q2K3P5, FITQ_Q3K4P5], 4.0, false),
+        ([4, FITQ_Q3K4P5], [4, FITQ_Q3K4P5], 4.25, false),
+        ([4, FITQ_Q3K5], [4, FITQ_Q3K5], 4.5, false),
+        ([FITQ_Q3K4P5, FITQ_Q3K5], [FITQ_Q3K4P5, FITQ_Q3K5], 4.75, false),
+        ([4, FITQ_Q4K6], [4, FITQ_Q4K6], 4.5, true),
+    ])
+}
+
+/// #929: all 4 flat half steps (2.5, 3.5, 4.5, 5) and flat integer rates (2, 3, 4, 6) map to
+/// their canonical exported pairs with an empty second tier on 1× and 2× RTX.
+#[test]
+fn mc_fitq2_flat_half_steps_and_integer_rates_catalog_and_rtx_admission() -> anyhow::Result<()> {
+    use cuteafd_loader_io::formats::exl3_storage::{
+        FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q4K6,
+    };
+    check_mc_fitq2_catalog_and_rtx_cases(&[
+        ([FITQ_Q3K2P5, FITQ_Q3K2P5], [FITQ_Q3K2P5, FITQ_FQ3], 2.5, false),
+        ([FITQ_Q2K3P5, FITQ_Q2K3P5], [FITQ_Q2K3P5, 4], 3.5, false),
+        ([FITQ_Q3K4P5, FITQ_Q3K4P5], [4, FITQ_Q3K4P5], 4.5, false),
+        ([FITQ_Q3K5, FITQ_Q3K5], [4, FITQ_Q3K5], 5.0, false),
+        ([FITQ_FQ2, FITQ_FQ2], [FITQ_FQ2, FITQ_FQ3], 2.0, true),
+        ([FITQ_FQ3, FITQ_FQ3], [FITQ_FQ2, FITQ_FQ3], 3.0, true),
+        ([4, 4], [4, FITQ_Q4K6], 4.0, true),
+        ([FITQ_Q4K6, FITQ_Q4K6], [4, FITQ_Q4K6], 6.0, true),
+    ])
+}
+
+fn check_mc_fitq2_f32_full_matrix(stored: [usize; 2], canonical: [usize; 2], rate: f64) -> anyhow::Result<()> {
+    use crate::families::qwen4::core_admission::{CoreCharges, SplitCore};
+    use crate::placement::families::qwen4::moe_plan::{
+        tests::build_union_program_kit_with, CompactCore, Exl3Experts, Model, MoeDrafter, QwenMoe, Shape,
+    };
+    use cuteafd_core::{
+        memory_layout::Category, memory_policy::DeviceKind, GqaPlaneKvLayout, GqaRowServingLayout,
+    };
+    use cuteafd_loader_io::formats::{
+        dense_trellis::TrellisSide,
+        exl3_storage::{Exl3Codebook, FITQ_FORMAT_F32},
+    };
+    use cuteafd_loader_placement::{
+        formats::trellis_core::CoreWeightLayout,
+        placement::{
+            inventory::PRO_TOTAL_BYTES,
+            planner::{serving::BlasHead, Baseline, Budget, EmbeddingHome, Location, Phase},
+            reserve,
+        },
+        plan::fitq_prefill::{Policy, Request},
+    };
+    use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::spec::DraftOwnership, plan::MediaMode};
+
+    let draft_dir = tempfile::tempdir()?;
+    std::fs::write(
+        draft_dir.path().join("config.json"),
+        include_str!("../../../../../cuteafd-loader/tests/fixtures/qwen4_dflash2_config.json"),
+    )?;
+    let parsed_drafter = crate::families::qwen4::draft_prefix::ParsedDrafter::read(draft_dir.path())?;
+
+    let check_zero_other = |label: &str, layout: &cuteafd_core::memory_layout::MemoryLayout| {
+        for (rank, device) in layout.devices.iter().enumerate() {
+            assert!(
+                device.items.iter().all(|i| i.group != "other"),
+                "{label} rtx{rank} had unexpected other item: {:?}",
+                device.items.iter().filter(|i| i.group == "other").collect::<Vec<_>>()
+            );
+            let bd = reserve::breakdown(
+                format!("rtx{rank}"), DeviceKind::Gpu, PRO_TOTAL_BYTES, 0, &device.items,
+            );
+            assert_eq!(bd.other_bytes, 0, "{label} rtx{rank} other_bytes != 0");
+        }
+    };
+
+    let dir = tempfile::tempdir()?;
+    testing::write_qwen4_moe_mc_fitq_snapshot(dir.path(), stored, rate, FITQ_FORMAT_F32);
+
+    let mut core_arenas = std::collections::BTreeMap::<String, u64>::new();
+    for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
+        let selected = CheckpointView::select(dir.path(), view)?;
+        let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+        let mc = Qwen4MoeMc::from_checkpoint(input.checkpoint())?;
+        assert_eq!(mc.codebook, Exl3Codebook::Fitq, "{stored:?} {view}");
+
+        let dense = match view {
+            CoreView::K8Compact | CoreView::K6Compact => {
+                assert_eq!(mc.core.len(), 261, "{stored:?} {view}");
+                for (stem, proj) in &mc.core {
+                    assert_eq!(proj.codebook, Exl3Codebook::FitqF32, "{stem}");
+                    let layout = CoreWeightLayout::new(proj, TrellisSide::Output, 0, 1)?;
+                    let expected_payload = cuteafd_loader_io::formats::exl3_storage::trellis_bytes(
+                        proj.shape[1], proj.shape[0], proj.bits,
+                    ) + proj.shape[0] * 4;
+                    assert_eq!(layout.payload_bytes()?, expected_payload, "{stem} FP32 srow payload");
+                }
+                Some(testing::qwen4_moe_compact_programs(&mc.core))
+            }
+            CoreView::Fp8Compact => Some(testing::qwen4_moe_fp8_programs(&mc.fp8_core, false)),
+            CoreView::Original => None,
+        };
+
+        let kit = tempfile::tempdir()?;
+        let (manifest, _) = build_union_program_kit_with(kit.path(), false, dense.as_ref())?;
+        testing::install_qwen4_moe_exl3_rtx_package_with_srow(&manifest, "fitq", canonical, Some(4), true);
+
+        // Compact trellis views: verify CoreCharges accepts fitq_srow_bytes=4 and refuses fitq_srow_bytes=2.
+        if matches!(view, CoreView::K8Compact | CoreView::K6Compact) {
+            let mut f32_manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+            CoreCharges::from_package(
+                &mc.geometry, SplitCore::Trellis(&mc.core), &vec![0; 40], 1, 64, 2048,
+                None, Policy::Exact, &f32_manifest,
+            )?;
+            f32_manifest["families"]["dense_trellis_k6"]["fitq_srow_bytes"] = serde_json::json!(2);
+            let err = CoreCharges::from_package(
+                &mc.geometry, SplitCore::Trellis(&mc.core), &vec![0; 40], 1, 64, 2048,
+                None, Policy::Exact, &f32_manifest,
+            ).unwrap_err();
+            assert!(format!("{err:#}").contains("FITQ row-scale width differs from checkpoint"), "{err:#}");
+        }
+
+        for rtx in [1usize, 2] {
+            for (kv, with_draft) in [
+                (GqaRowServingLayout::Fp8, false),
+                (GqaRowServingLayout::Bf16, false),
+                (GqaRowServingLayout::Fp8, true),
+            ] {
+                // Only run the full KV + drafter matrix on Original & K6Compact to keep test runtime brisk.
+                if matches!(view, CoreView::K8Compact | CoreView::Fp8Compact)
+                    && (kv != GqaRowServingLayout::Fp8 || with_draft)
+                {
+                    continue;
+                }
+                let mut layout = LayoutOptions::default();
+                layout.rtx_bytes = vec![PRO_TOTAL_BYTES; rtx];
+                layout.head_split = rtx == 2;
+                layout.host_memory = Some(testing::SimulatedHost::raptor().host_ram);
+                layout.native_mtp_layers = 0;
+                layout.concurrency = 16;
+                layout.prefill_rows = 2048;
+                layout.decode_graphs = false;
+                layout.qwen_kv = kv;
+                layout.draft_kv_cache = GqaPlaneKvLayout::Fp8;
+                layout.qwen4_moe_drafter_snapshot = with_draft.then(|| draft_dir.path().to_path_buf());
+                layout.workspace_manifest = Some(manifest.clone());
+                layout.fitq_prefill = Request::Exact;
+                let opts = PlanOptions {
+                    placement: cuteafd_loader_plan::plan::ExpertPlacement::Local,
+                    vision: MediaMode::Off,
+                    audio: MediaMode::Off,
+                    draft_ownership: Some(DraftOwnership::None),
+                    layout: Some(layout),
+                    ..Default::default()
+                };
+                let report = input.plan(&opts)?;
+                assert!(
+                    report.fits && report.placement_supported && report.native_serving_admitted,
+                    "{stored:?} {view} {rtx}xRTX kv={kv:?} draft={with_draft}: {:?}",
+                    report.hints
+                );
+                assert_eq!(report.onboard_layers, Some(40));
+                let mem = report.memory_layout.as_ref().unwrap();
+                check_zero_other(&format!("{stored:?} {view} {rtx}xRTX kv={kv:?} draft={with_draft}"), mem);
+                let draft_arena: u64 = mem.devices[0].items.iter()
+                    .filter(|i| i.category == Category::Drafter)
+                    .map(|i| i.bytes).sum();
+                assert_eq!(draft_arena > 0, with_draft, "{stored:?} {view} {rtx}xRTX draft={with_draft}");
+                if rtx == 1 && kv == GqaRowServingLayout::Fp8 && !with_draft {
+                    let core_bytes: u64 = mem.devices[0].items.iter()
+                        .filter(|i| i.group == "weight arena" && i.category != Category::Experts)
+                        .map(|i| i.bytes).sum();
+                    core_arenas.insert(view.to_string(), core_bytes);
+                }
+            }
+        }
+
+        // On Original & K6Compact, also verify BMS KV formats (`i4m`, `i4mr`) with and without
+        // DFlash2 on 1× and 2× RTX via public `QwenMoe::new` with BMS+RHT128 core exports,
+        // plus A8-present vs A16-only `EXL3_PREFILL` dispatch.
+        if matches!(view, CoreView::Original | CoreView::K6Compact) {
+            let model = Model::open_view(dir.path(), view)?;
+            let catalog = input.expert_catalog()?;
+            let kit_handle = super::placement::program_kit(Some(&manifest)).expect("installed kit");
+            let (expert, base_core) = kit_handle.open(false)?;
+            let core_bms = base_core.with_bms_rht128_exports();
+
+            // Verify A16-only package behavior (Auto -> Exact, Int8 -> fail closed).
+            let a16_kit = tempfile::tempdir()?;
+            let (a16_manifest, _) = build_union_program_kit_with(a16_kit.path(), false, dense.as_ref())?;
+            testing::install_qwen4_moe_exl3_rtx_package_with_srow(&a16_manifest, "fitq", canonical, Some(4), false);
+            assert_eq!(
+                Exl3Experts::read(&catalog, Some(&a16_manifest), 40, 1, 2048, Request::Auto)?.fitq_prefill,
+                Policy::Exact
+            );
+            assert!(
+                format!("{:#}", Exl3Experts::read(&catalog, Some(&a16_manifest), 40, 1, 2048, Request::Int8).unwrap_err())
+                    .contains("needs int8 prefill programs")
+            );
+
+            for rtx in [1usize, 2] {
+                let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, rtx, 2048, Request::Auto)?;
+                assert_eq!(experts.fitq_prefill, Policy::Int8);
+                let compact = CompactCore::read(&model, &kit_handle.manifest()?, Policy::Exact, None)?;
+                for kv in [GqaRowServingLayout::I4m, GqaRowServingLayout::I4mr] {
+                    for with_draft in [false, true] {
+                        let shape = Shape {
+                            embedding_home: EmbeddingHome::Device(0),
+                            rtx,
+                            sparks: 0,
+                            onboard: Some(40),
+                            mtp: false,
+                            mtp_on_sparks: false,
+                            live_core: false,
+                            graphs: false,
+                            prefill_rows: 2048,
+                            prefill_waves: 1,
+                            decode_rows: 64,
+                            separate_prefill_slot: false,
+                            context_pin: Some(32_768),
+                            sequences: 16,
+                            retained_marks: 2,
+                            pool_pin: None,
+                            resident_weight_limit: None,
+                            host_cache_bytes: None,
+                            mount_mode: Default::default(),
+                            kv_format: kv,
+                        };
+                        let mut budgets = vec![Budget {
+                            id: "host".into(),
+                            locations: vec![Location::HOST, Location::PINNED],
+                            physical_bytes: 256 << 30,
+                            logical_bytes: 256 << 30,
+                            headroom: 26 << 30,
+                            baseline: Baseline::Sampled {
+                                free: 220 << 30,
+                                phase: Phase::Load,
+                                source: "measured host sample".into(),
+                            },
+                        }];
+                        for gpu in 0..rtx {
+                            budgets.push(Budget {
+                                id: format!("rtx{gpu}"),
+                                locations: vec![Location::coordinator(gpu as u8)],
+                                physical_bytes: PRO_TOTAL_BYTES,
+                                logical_bytes: PRO_TOTAL_BYTES,
+                                headroom: 0,
+                                baseline: Baseline::Sampled {
+                                    free: PRO_TOTAL_BYTES - (1u64 << 30),
+                                    phase: Phase::Load,
+                                    source: format!("measured rtx{gpu} pre-weight sample"),
+                                },
+                            });
+                        }
+                        let mut plan = QwenMoe::new(
+                            &model, &shape, budgets, &expert, &core_bms, vec![0; rtx], BlasHead::TensorLt,
+                        )?
+                        .with_exl3_experts(experts.clone())?;
+                        if let Some(c) = &compact {
+                            plan = plan.with_compact_core(c.clone())?;
+                        }
+                        if with_draft {
+                            let drafter = MoeDrafter::new(
+                                model.geometry(), &parsed_drafter, 16, 16, 188, GqaPlaneKvLayout::Fp8,
+                            )?;
+                            plan = plan.with_drafter(drafter)?;
+                        }
+                        let solved = plan.admit()?;
+                        for rank in 0..rtx {
+                            let items = solved.items(Location::coordinator(rank as u8))?;
+                            let bd = reserve::breakdown(
+                                format!("rtx{rank}"), DeviceKind::Gpu, PRO_TOTAL_BYTES, 0, &items,
+                            );
+                            assert_eq!(bd.other_bytes, 0, "{stored:?} {view} {rtx}xRTX {kv:?} draft={with_draft}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Core arena monotonicity: Original > K8Compact > K6Compact and Original > Fp8Compact > K6Compact.
+    assert!(core_arenas[&CoreView::Original.to_string()] > core_arenas[&CoreView::K8Compact.to_string()]);
+    assert!(core_arenas[&CoreView::K8Compact.to_string()] > core_arenas[&CoreView::K6Compact.to_string()]);
+    assert!(core_arenas[&CoreView::Original.to_string()] > core_arenas[&CoreView::Fp8Compact.to_string()]);
+    assert!(core_arenas[&CoreView::Fp8Compact.to_string()] > core_arenas[&CoreView::K6Compact.to_string()]);
+    Ok(())
+}
+
+/// #929: FITQ 2.0 Format 3 mixed Q pair (`3.5+4`, quarter-step `bits = 3.75`) across all 4 core
+/// views, 1× & 2× RTX, exact FP32 row-scale core & workspace accounting (0 `"other"` bytes), all 4
+/// KV formats (`bf16`, `fp8`, `i4m`, `i4mr`), DFlash2 drafter admission, and `EXL3_PREFILL` A8/A16.
+#[test]
+fn mc_fitq2_f32_compact_cores_kv_dflash2_mixed_pair() -> anyhow::Result<()> {
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_Q2K3P5;
+    check_mc_fitq2_f32_full_matrix([FITQ_Q2K3P5, 4], [FITQ_Q2K3P5, 4], 3.75)
+}
+
+/// #929: FITQ 2.0 Format 3 flat half step `2.5` (empty Q tier 1 in `[10325, 2030]`) across all 4
+/// core views, 1× & 2× RTX, KV formats, DFlash2 drafter, and 0 `"other"` accounting.
+#[test]
+fn mc_fitq2_f32_compact_cores_kv_dflash2_flat_2p5() -> anyhow::Result<()> {
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ3, FITQ_Q3K2P5};
+    check_mc_fitq2_f32_full_matrix([FITQ_Q3K2P5, FITQ_Q3K2P5], [FITQ_Q3K2P5, FITQ_FQ3], 2.5)
+}
+
+/// #929: FITQ 2.0 Format 3 flat half step `4.5` (empty `t4` tier 0 in `[4, 10345]`) across all 4
+/// core views, 1× & 2× RTX, KV formats, DFlash2 drafter, and 0 `"other"` accounting.
+#[test]
+fn mc_fitq2_f32_compact_cores_kv_dflash2_flat_4p5() -> anyhow::Result<()> {
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K4P5;
+    check_mc_fitq2_f32_full_matrix([FITQ_Q3K4P5, FITQ_Q3K4P5], [4, FITQ_Q3K4P5], 4.5)
+}
