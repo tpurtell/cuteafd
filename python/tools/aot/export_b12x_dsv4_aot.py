@@ -3620,7 +3620,7 @@ def require_p3c_k3_kv():
 
 def build_worklist(args, props):
     """Build the deterministic manifest header and program worklist for args/props."""
-    geometries = [name.strip() for name in args.geometry.split(",") if name.strip()]
+    geometries = list(dict.fromkeys(name.strip() for name in args.geometry.split(",") if name.strip()))
     if getattr(args, "p3c_k3_kv", False):
         require_p3c_k3_kv()
     from export_b12x_p3d_k3 import FAMILIES as p3d_families, require_p3d_k3
