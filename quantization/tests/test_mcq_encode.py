@@ -195,12 +195,13 @@ def test_contract_bars_are_enforced(monkeypatch):
 
 def test_every_expert_width_has_a_held_out_bar_that_tightens_with_width():
     # verify.py looks up ERROR_BARS[bits] for every routed width, K2 and K3 included (#607 second pass), and FITQp's
-    # 2.5 and 3.5.
-    assert set(encode.ERROR_BARS) == {2, 2.5, 3, 3.5, 4, 6, 8}
+    # 2.5 and 3.5, and the 4.5, 5 and 5.5 widths, which take the 4-bit bar.
+    assert set(encode.ERROR_BARS) == {2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 8}
     widths = sorted(encode.ERROR_BARS)
     assert all(encode.ERROR_BARS[low] >= encode.ERROR_BARS[high] for low, high in zip(widths, widths[1:]))
     assert encode.ERROR_BARS[2] == 8e-2 and encode.ERROR_BARS[3] == 4e-2 and encode.ERROR_BARS[2.5] == 4e-2
     assert encode.ERROR_BARS[3.5] == 2.2e-2
+    assert encode.ERROR_BARS[4.5] == encode.ERROR_BARS[5] == encode.ERROR_BARS[5.5] == encode.ERROR_BARS[4]
 
 
 def test_two_streams_are_bit_exact_with_serial():
