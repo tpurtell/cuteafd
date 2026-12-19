@@ -55,6 +55,15 @@ def no_dependency_fetch(monkeypatch):
     monkeypatch.setattr(gate, 'fetch_dependencies', lambda source, root, args, env: None)
 
 
+@pytest.fixture
+def rust_toolchain_resolved(monkeypatch):
+    """For main() tests about something else. The toolchain pin check has its own
+    tests (test_resolve_rust_toolchain_*, test_main_honors_rust_toolchain_*); run
+    for real here it probes this host's rustup, whose toolchains conftest's private
+    HOME hides from a rustup found on PATH (maxq's ~/.cargo/bin)."""
+    monkeypatch.setattr(gate, 'resolve_rust_toolchain', lambda source, env: (dict(env), None, None))
+
+
 ARGS = SimpleNamespace(cargo_build_timeout=60, cargo_timeout=60, scripts_timeout=60, skip_live_planners=False, cargo_jobs=4, pytest_jobs=4)
 
 
@@ -982,7 +991,7 @@ def _scratch_tree(root):
 
 
 @pytest.mark.parametrize('keep, outcome', [(False, 'pass'), (False, 'raise'), (True, 'pass')])
-def test_scratch_is_removed_on_every_exit_unless_kept(tmp_path, monkeypatch, keep, outcome):
+def test_scratch_is_removed_on_every_exit_unless_kept(tmp_path, monkeypatch, rust_toolchain_resolved, keep, outcome):
     root = tmp_path / 'builds/task'
     _scratch_tree(root)
     monkeypatch.setattr(gate, 'BUILDS', tmp_path / 'builds')
@@ -2991,7 +3000,7 @@ def test_compile_failure_exit_77_explains_nested_lock_refusal(tmp_path, monkeypa
     assert '990122:990123' not in worker_out and 'fakeclaim122' not in worker_out
 
 
-def test_gate_lease_nested_refusal_reports_exit_77_receipt(tmp_path, monkeypatch):
+def test_gate_lease_nested_refusal_reports_exit_77_receipt(tmp_path, monkeypatch, rust_toolchain_resolved):
     """If PEERSWARM_LOCKS_HELD was stripped before startup and gate_lease hits exit 77, report nested-lock-refused."""
     monkeypatch.setattr(gate, 'BUILDS', tmp_path / 'builds')
     monkeypatch.setattr(gate.signal, 'signal', lambda *a: None)

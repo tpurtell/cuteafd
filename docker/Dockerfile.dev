@@ -46,7 +46,6 @@ RUN --mount=type=cache,target=/root/.cache/pip,id=cuteafd-pip-${TARGETARCH},shar
       "safetensors==0.8.0" \
       "huggingface-hub==1.33.0" \
       "tokenizers==0.23.1" \
-      "pypcre==0.6.6" \
       "logbar==0.4.16" && \
     uv pip install --system --break-system-packages \
       "nvidia-cutlass-dsl[cu13]==4.8.1" \
@@ -61,6 +60,14 @@ RUN --mount=type=cache,target=/root/.cache/pip,id=cuteafd-pip-${TARGETARCH},shar
       "rich==15.0.0" && \
     uv pip install --system --break-system-packages --no-deps \
       "flashinfer-python==0.6.14"
+
+# pypcre ships no Linux wheels and its source build adds -march=native, so a build
+# on an AVX-512 host dies with SIGILL on maxq (no AVX-512). PYPCRE_DISABLE_NATIVE_FLAGS
+# keeps the baseline target; its AVX-512/AVX2 string scan stays behind a runtime CPU
+# check. uv reuses a cached sdist build whatever the build environment, so this one
+# package builds uncached.
+RUN PYPCRE_DISABLE_NATIVE_FLAGS=1 uv pip install --system --break-system-packages --no-cache \
+      --exclude-newer "2026-12-18T00:00:00Z" "pypcre==0.6.6"
 
 # Toolchain only: kernels and their lock come from the mounted checkout.
 RUN uv pip check
