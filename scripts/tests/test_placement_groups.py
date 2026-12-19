@@ -421,6 +421,9 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
     expected_owners = set(catalog.FAMILIES)
     if "fp8/fp8-nemochonk_nano" not in {j[0] for j in JOBS["all"][1:]}:
         expected_owners.remove("nemochonk")
+    args = JOBS["all"][0][2]
+    if {"ling3", "ling32"}.isdisjoint(args[args.index("--geometry") + 1].split(",")):
+        expected_owners.remove("ling3")
     assert {g.job.owner for g in groups} == expected_owners
     selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout,
                                 identity.key("selection", {k: m["selection_sources_sha256"]
