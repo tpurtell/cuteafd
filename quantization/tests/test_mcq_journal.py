@@ -298,8 +298,9 @@ def test_a_batch_that_never_ends_ends_the_process(tmp_path):
 
 def test_a_slow_batch_that_ends_does_not_end_the_process(tmp_path):
     """Three times the usual time per matrix, and longer than the shortest limit: 8 matrices may take 3.2 s. The first batch of
-    another width has no limit yet."""
-    child = batches(tmp_path, "batch(8, lambda: time.sleep(2.4)); exec('with encode._open_encode([], 3, batch=1): time.sleep(1.5)')")
+    another width has no limit yet, nor has the first of another kind at the same width (another codebook or shape)."""
+    child = batches(tmp_path, "batch(8, lambda: time.sleep(2.4)); exec('with encode._open_encode([], 3, batch=1): time.sleep(1.5)'); "
+                              "exec('with encode._open_encode([], 3.5, batch=1, kind=(\"fitq\", 0, ((7168, 1536),))): time.sleep(1.5)')")
     assert child.returncode == 0 and "finished" in child.stdout and "mcq: stopped" not in child.stderr, child
 
 
