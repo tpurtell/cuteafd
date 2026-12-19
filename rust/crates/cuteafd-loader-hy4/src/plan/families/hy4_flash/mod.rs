@@ -552,6 +552,12 @@ impl FamilyModel for Model {
                 family: "hy4_flash",
                 what: "unsupported attention placement",
             })?;
+        // Cache-only plans bypass admission. Keep their target placements in sync with serve.
+        options.hy4_flash_kv.check_attention_placement(gpus, attention)
+            .map_err(|_| CacheGeometryError::Unsupported {
+                family: "hy4_flash",
+                what: "unsupported 2-GPU KV placement; use ATTENTION_PLACEMENT=auto/context",
+            })?;
         let modes = placement_hy4::layer_modes(&self.cfg, gpus, attention);
         let kv_format = options.hy4_flash_kv.dsa;
         let swa_format = options.hy4_flash_kv.swa;

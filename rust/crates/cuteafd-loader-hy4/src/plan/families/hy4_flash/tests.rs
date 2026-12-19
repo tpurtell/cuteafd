@@ -862,7 +862,9 @@ fn check_hy4_flash_admission_refuses_invalid_rtx_expert_layers(
 /// record on both, as the BF16/FP8 engine does.
 fn check_hy4_flash_cache_geometry_auto_and_records(model: &Model) -> anyhow::Result<()> {
     use crate::{families::hy4_flash::execution::CacheLayout, families::hy4_flash::execution::INDEX_GROUP_RECORD_BYTES};
+    use crate::families::hy4_flash::records::KvFormats;
     use cuteafd_loader_plan::plan::family::FamilyModel;
+    use cuteafd_loader_placement::serving_capacity::CacheGeometryError;
     use cuteafd_loader_placement::{serving_capacity::CacheOptions, serving_capacity::KvPlacement};
     use cuteafd_core::MlaKvLayout::*;
 
@@ -876,15 +878,30 @@ fn check_hy4_flash_cache_geometry_auto_and_records(model: &Model) -> anyhow::Res
     assert_eq!(two_auto.placement, KvPlacement::PartitionedContext);
     assert_eq!(two_auto.logical_unit_rows, 128);
 
-    let two_heads = model
-        .cache_geometry(CacheOptions {
+    for (dsa, swa) in [(I8, I8), (I4, I8), (Fp8, I8), (I8, Bf16), (Fp8, Fp8), (Bf16, Bf16)] {
+        let two_heads = model.cache_geometry(CacheOptions {
             coordinator_ranks: 2,
             attention_placement: Some(AttentionPlacement::Heads),
+            hy4_flash_kv: KvFormats { dsa, swa },
             ..CacheOptions::default()
-        })?
-        .expect("2-GPU heads cache geometry");
-    assert_eq!(two_heads.placement, KvPlacement::Replicated);
-    assert_eq!(two_heads.logical_unit_rows, 64);
+        });
+        if dsa.int().is_some() || swa.int().is_some() {
+            assert!(matches!(two_heads, Err(CacheGeometryError::Unsupported { .. })),
+                "2-GPU heads must refuse integer KV {dsa}/{swa}");
+        } else {
+            let geometry = two_heads?.expect("2-GPU heads cache geometry");
+            assert_eq!(geometry.placement, KvPlacement::Replicated);
+            assert_eq!(geometry.logical_unit_rows, 64);
+        }
+    }
+
+    let bms_layers = model.cache_geometry(CacheOptions {
+        coordinator_ranks: 2,
+        attention_placement: Some(AttentionPlacement::Layers),
+        hy4_flash_kv: KvFormats { dsa: I4m, swa: I8 },
+        ..CacheOptions::default()
+    });
+    assert!(matches!(bms_layers, Err(CacheGeometryError::Unsupported { .. })));
 
     let one_auto = model
         .cache_geometry(CacheOptions {
