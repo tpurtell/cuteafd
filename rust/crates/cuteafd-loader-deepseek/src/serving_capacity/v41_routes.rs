@@ -249,10 +249,11 @@ impl Matrix {
         ))
     }
 
-    /// The launches of a prefill unit of `rows` rows, in order. Those of `wo_a` up to [`DECODE_ROWS`] also decode.
-    pub fn launches(self, rows: usize, sms: usize) -> Vec<Launch> {
+    /// The launches of a `step` of `rows` rows, in order: a prefill unit, or a decode piece of `wo_a` (up to
+    /// [`DECODE_ROWS`]; plain matrices decode through [`Self::fused_decode_launch`] or the exact programs).
+    pub fn launches(self, rows: usize, sms: usize, step: Step) -> Vec<Launch> {
         match self {
-            Self::WoA { bits } => wo_a_launches(bits, rows, sms),
+            Self::WoA { bits } => wo_a_launches(bits, rows, sms, step),
             Self::Dense { k, n, bits, side, f32 } => dense_launches(k, n, bits, side, rows, sms, f32),
         }
     }
@@ -262,11 +263,12 @@ impl Matrix {
     }
     /// Every V4.1-own launch of an owner of `rows`: its decode pieces, unless the exact programs run them, and its units.
     pub fn all_launches(self, rows: Rows, sms: usize) -> impl Iterator<Item = Launch> {
-        let prefill_max = if matches!(self, Self::WoA { .. }) { rows.prefill.max(self.piece(rows)) } else { rows.prefill };
+        let wo_a_max = if matches!(self, Self::WoA { .. }) { self.piece(rows) } else { 0 };
         let fused_max = if self.uses_fused_decode(rows) { self.piece(rows) } else { 0 };
-        let prefill = (1..=prefill_max).flat_map(move |r| self.launches(r, sms));
+        let prefill = (1..=rows.prefill).flat_map(move |r| self.launches(r, sms, Step::Prefill));
+        let wo_a = (1..=wo_a_max).flat_map(move |r| self.launches(r, sms, Step::Decode));
         let fused = (1..=fused_max).flat_map(move |r| self.fused_decode_launch(r, sms));
-        prefill.chain(fused)
+        prefill.chain(wo_a).chain(fused)
     }
 
     /// Every V4.1-own program an owner of `rows` binds.
@@ -351,9 +353,11 @@ pub fn owner_bytes(matrices: &[Matrix], rows: Rows, sms: usize) -> Result<[usize
     ])
 }
 
-fn wo_a_launches(bits: usize, rows: usize, sms: usize) -> Vec<Launch> {
+/// `_v41_routes.wo_a_launches`: decode steps of up to [`DECODE_ROWS`] take the fused decode program; prefill units run
+/// the prefill GEMM at every row count, since the decode program rounds differently (#1025).
+fn wo_a_launches(bits: usize, rows: usize, sms: usize, step: Step) -> Vec<Launch> {
     let (limit, [slice_n, slice_k]) = (4 * sms, SLICE);
-    if rows <= DECODE_ROWS {
+    if rows <= DECODE_ROWS && step == Step::Decode {
         let scratch = if rows <= 16 { vec![("rot", 0, 0), ("partial", 0, 64 * 8 * rows * 128 * 4)] } else {
             pack([("rot", SLICES * rows * slice_k * 2), ("partial", rows.div_ceil(64) * 64 * 4 * 64 * 128 * 4)])
         };
@@ -406,7 +410,7 @@ mod tests {
         for sms in [188, 170] {
             for rows in 1..=MAX_ROWS {
                 let plain = DENSE.iter().filter(|_| rows > DECODE_ROWS).map(|&[k, n, bits, side]| dense(k, n, bits, side));
-                for launch in std::iter::once(Matrix::WoA { bits: 5 }).chain(plain).flat_map(|matrix| matrix.launches(rows, sms)) {
+                for launch in std::iter::once(Matrix::WoA { bits: 5 }).chain(plain).flat_map(|matrix| matrix.launches(rows, sms, Step::Decode)) {
                     let mut line = launch.program.clone();
                     for scalar in &launch.scalars { line += &format!(" {scalar}"); }
                     for (name, at, bytes) in &launch.scratch { line += &format!(" {name}@{at}+{bytes}"); }
@@ -429,7 +433,7 @@ mod tests {
             .map(|blocks| Matrix::Dense { k, n: blocks * 128, bits: 5, side: 1, f32: false }));
         for matrix in wo_a.into_iter().chain(DENSE.map(|[k, n, bits, side]| dense(k, n, bits, side))).chain(plain) {
             for (sms, rows) in [188, 170].into_iter().flat_map(|sms| (1..=MAX_ROWS).map(move |rows| (sms, rows))) {
-                for launch in matrix.launches(rows, sms).iter().filter(|launch| launch.program.starts_with("v41_prefill_a16_")) {
+                for launch in matrix.launches(rows, sms, Step::Prefill).iter().filter(|launch| launch.program.starts_with("v41_prefill_a16_")) {
                     assert!(matches!(launch.scalars[6], 0 | 1), "{matrix:?} at {rows} rows on {sms} SMs: {launch:?}");
                     seen.insert(launch.scalars[6]);
                 }
@@ -442,10 +446,12 @@ mod tests {
     fn one_scratch_serves_every_matrix_of_an_owner() -> Result<()> {
         let query = [dense(5120, 1280, 5, 1), dense(1280, 32768, 5, 1)];
         let output = [Matrix::WoA { bits: 5 }, dense(8192, 5120, 5, 1)];
-        // No split-K slots from 129 rows on (#1025): the 768-row prefill chunks hold the rotated rows only.
-        for (rows, bytes) in [(64, 12582912), (128, 25165824), (2048, 62930944), (2752, 78659584), (4096, 78659584)] {
-            assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Prefill), 188)?, bytes, "wo_a at {rows} rows");
-            assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Decode), 188)?, bytes.min(25165824), "wo_a decoding {rows} rows");
+        // Prefill units run the GEMM at every row count with no split-K slots (#1025): its chunks hold the rotated rows
+        // only. Decode steps of up to 128 rows run the fused decode program.
+        for (rows, prefill, decode) in [(64, 4194304, 12582912), (128, 8388608, 25165824), (2048, 62930944, 25165824),
+            (2752, 78659584, 25165824), (4096, 78659584, 25165824)] {
+            assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Prefill), 188)?, prefill, "wo_a at {rows} rows");
+            assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Decode), 188)?, decode, "wo_a decoding {rows} rows");
         }
         for owner in [query, output] {
             for rows in [1, 64, 128, 129, 2048, 4096].into_iter().flat_map(|rows| [Rows::lane(rows, Step::Decode), Rows::lane(rows, Step::Prefill),
@@ -708,7 +714,8 @@ mod tests {
         );
         assert_eq!(names(Matrix::WoA { bits: 3 }, Rows::lane(256, Step::Decode)), ["v41_wo_a_decode_k3_s8"]);
         assert_eq!(names(Matrix::WoA { bits: 5 }, Rows::lane(4096, Step::Prefill)), ["v41_mul1_unpack_k5_s1", "v41_prefill_a16_k5_wo_a",
-            "v41_prefill_unpacked_bf16", "v41_wo_a_decode_k5_s8", "v41_wo_a_ingress_bf16", "v41_wo_a_staged_ingress"]);
+            "v41_prefill_unpacked_bf16", "v41_wo_a_ingress_bf16", "v41_wo_a_staged_ingress"]);
+        assert!(names(Matrix::WoA { bits: 5 }, Rows { prefill: 4096, ..Rows::lane(64, Step::Decode) }).contains(&"v41_wo_a_decode_k5_s8".to_owned()));
         let matrix = |stem, shape, codebook, rotation| Matrix::new(stem, shape, TrellisSide::Output, 5, codebook, rotation);
         assert_eq!(matrix("layers.0.attn.wo_a.slice.3", SLICE, Exl3Codebook::Mul1, 128)?, Matrix::WoA { bits: 5 });
         for bad in [matrix("layers.0.attn.wq_a", [1280, 5120], Exl3Codebook::Mcg, 128),
