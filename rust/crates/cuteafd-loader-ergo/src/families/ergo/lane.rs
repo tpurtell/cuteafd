@@ -143,7 +143,7 @@ impl LanePlanes {
     ) -> Result<Self> {
         ensure!(
             super::cache::ErgoKvFormats::native_label(format).is_some(),
-            "Ergo sliding record may not contain i4"
+            "Ergo sliding record {} is unsupported, expected bf16, fp8, i8", format.label()
         );
         ensure!(
             matches!(ranks, 1 | 2) && (1..=4096).contains(&rows) && (1..=4).contains(&waves),

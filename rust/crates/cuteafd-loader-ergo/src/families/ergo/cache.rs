@@ -33,6 +33,8 @@ pub struct ErgoCacheLayout {
     pub sliding_format: GqaRowServingLayout,
     pub record_bytes: u64,
     pub sliding_record_bytes: u64,
+    /// SWA payload across all ranks for one prefix mark, excluding per-rank bookkeeping.
+    pub total_mark_bytes: u64,
     pub ring: cuteafd_core::prefix::AppendRing,
     pub geometry: FamilyCacheGeometry,
 }
@@ -57,10 +59,10 @@ impl ErgoCacheLayout {
         sliding_format: GqaRowServingLayout,
     ) -> Result<Self, CacheGeometryError> {
         if ErgoKvFormats::native_label(full_format).is_none() {
-            return Err(invalid("full-attention records may not contain i4"));
+            return Err(invalid("full-attention records support only bf16, fp8, i8"));
         }
         if ErgoKvFormats::native_label(sliding_format).is_none() {
-            return Err(invalid("sliding-window records may not contain i4"));
+            return Err(invalid("sliding-window records support only bf16, fp8, i8"));
         }
         if ![1, 2].contains(&ranks) || cfg.kv_heads % ranks != 0 {
             return Err(invalid("one GPU or a head-split pair over whole KV heads"));
@@ -97,8 +99,8 @@ impl ErgoCacheLayout {
             .ok_or_else(overflow)?;
         let rank = RankCacheGeometry {
             persistent_unit_bytes: unit,
-            active_state_per_sequence_bytes: rings + 16,
-            retained_mark_bytes: marks + 16,
+            active_state_per_sequence_bytes: rings.checked_add(16).ok_or_else(overflow)?,
+            retained_mark_bytes: marks.checked_add(16).ok_or_else(overflow)?,
             ..Default::default()
         };
         Ok(Self {
@@ -107,6 +109,7 @@ impl ErgoCacheLayout {
             sliding_format,
             record_bytes,
             sliding_record_bytes,
+            total_mark_bytes: marks.checked_mul(ranks as u64).ok_or_else(overflow)?,
             ring,
             geometry: FamilyCacheGeometry {
                 logical_unit_rows: PAGE_ROWS,
@@ -309,6 +312,8 @@ mod tests {
             let state = ErgoStateLayout::new(&cfg, &cache, 2).unwrap();
             assert_eq!(state.active_bytes().unwrap(), 48 * 2 * 576 * expected);
             assert_eq!(state.mark_bytes().unwrap(), 48 * 512 * expected);
+            let mixed = ErgoCacheLayout::with_formats(&cfg, ranks, DEFAULT_KV, format).unwrap();
+            assert_eq!(mixed.total_mark_bytes, state.mark_bytes().unwrap() * ranks as u64);
         }
         let cache = ErgoCacheLayout::with_formats(
             &cfg,
@@ -393,10 +398,12 @@ mod tests {
                 let formats = ErgoKvFormats { full, sliding };
                 assert!(ErgoKvFormats::resolve(formats, None, None).is_err(), "{formats:?}");
                 for ranks in [1, 2] {
-                    assert!(ErgoCacheLayout::with_formats(&cfg, ranks, full, sliding).is_err(), "{formats:?}");
+                    let err = ErgoCacheLayout::with_formats(&cfg, ranks, full, sliding).unwrap_err();
+                    assert!(err.to_string().contains("bf16, fp8, i8"), "{formats:?}: {err}");
                 }
             }
-            assert!(LanePlanes::with_sliding_format(&cfg, 1, 4096, 3, bad).is_err(), "{bad:?}");
+            let err = LanePlanes::with_sliding_format(&cfg, 1, 4096, 3, bad).unwrap_err();
+            assert!(err.to_string().contains("bf16, fp8, i8"), "{bad:?}: {err}");
         }
     }
 

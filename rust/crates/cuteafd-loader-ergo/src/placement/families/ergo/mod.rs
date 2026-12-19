@@ -144,35 +144,6 @@ pub fn ring_rows(cfg: &ErgoConfig) -> Result<u64> {
         .rows)
 }
 
-pub fn mark_bytes(cfg: &ErgoConfig, ranks: usize) -> u64 {
-    mark_bytes_with_sliding(cfg, ranks, crate::families::ergo::cache::DEFAULT_KV)
-}
-
-pub fn mark_bytes_with_format(
-    cfg: &ErgoConfig,
-    ranks: usize,
-    format: cuteafd_core::GqaRowKvLayout,
-) -> u64 {
-    mark_bytes_with_sliding(cfg, ranks, format.into())
-}
-
-pub fn mark_bytes_with_sliding(
-    cfg: &ErgoConfig,
-    ranks: usize,
-    format: cuteafd_core::GqaRowServingLayout,
-) -> u64 {
-    (cfg.sliding_layers() * cfg.window * format.record_bytes(cfg.kv_heads / ranks, cfg.head_dim))
-        as u64
-}
-
-pub fn total_mark_bytes(
-    cfg: &ErgoConfig,
-    ranks: usize,
-    format: cuteafd_core::GqaRowServingLayout,
-) -> u64 {
-    mark_bytes_with_sliding(cfg, ranks, format) * ranks as u64
-}
-
 pub fn step_tables(
     unit_rows: usize,
     decode_rows: usize,

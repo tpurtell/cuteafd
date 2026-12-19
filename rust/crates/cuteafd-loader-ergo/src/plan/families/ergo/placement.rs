@@ -190,7 +190,22 @@ pub(super) fn layout(
         ErgoPartialPolicy::prefill_reason(replies)));
     let slots = opts.resolved_state_slots("ergo");
     let prefix_entries = opts.prefix_entries("ergo");
-    let mark_bytes = shared::total_mark_bytes(cfg, gpus, opts.ergo_kv.sliding);
+    let cache = match crate::families::ergo::cache::ErgoCacheLayout::with_formats(
+        cfg,
+        gpus,
+        opts.ergo_kv.full,
+        opts.ergo_kv.sliding,
+    ) {
+        Ok(cache) => cache,
+        Err(error) => {
+            return refused(
+                report,
+                format!("invalid Ergo KV cache geometry: {error}"),
+                "Use one GPU or a head split over whole KV heads with bf16, fp8, or i8 KV.",
+            );
+        }
+    };
+    let mark_bytes = cache.total_mark_bytes;
     let mark_slots = opts.prefix_slots.unwrap_or_else(|| {
         cuteafd_core::prefix::mark_slots_with_host(
             slots,
@@ -288,22 +303,6 @@ pub(super) fn layout(
     );
 
     let card_bytes = cards.iter().map(|card| card.logical_bytes).collect::<Vec<_>>();
-    let cache = match crate::families::ergo::cache::ErgoCacheLayout::with_formats(
-        cfg,
-        card_bytes.len(),
-        opts.ergo_kv.full,
-        opts.ergo_kv.sliding,
-    ) {
-        Ok(cache) => cache,
-        Err(error) => {
-            return refused(
-                report,
-                format!("invalid Ergo KV cache geometry: {error}"),
-                "Use one GPU or a head split over whole KV heads with bf16, fp8, or i8 KV.",
-            );
-        }
-    };
-
     let ctx = shared::serving_context(
         cfg.max_position as u64,
         (opts.context_tokens > 0).then_some(opts.context_tokens),

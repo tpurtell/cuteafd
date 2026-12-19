@@ -933,7 +933,7 @@ pub(super) fn with_runtime<T>(
     let mark_slots = req.mark_slots.unwrap_or_else(|| {
         req.prefix
             .mark_rule(req.max_sequences)
-            .slots(fit::total_mark_bytes(&cfg, gpus, kv.sliding) as usize)
+            .slots(cache.total_mark_bytes as usize)
     });
     let sparknest = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&checkpoint.snapshot)?
         == crate::shared::experts::rtx::push::PushPolicy::Required;

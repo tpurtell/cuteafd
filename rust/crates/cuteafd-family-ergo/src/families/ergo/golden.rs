@@ -1223,7 +1223,7 @@ mod tests {
                 GqaRowServingLayout::Bf16,
             ] {
                 let cache_layout = ErgoCacheLayout::with_formats(&cfg, gpus, sliding, sliding)?;
-                let admitted_mark_bytes = fit::total_mark_bytes(&cfg, gpus, sliding) as usize;
+                let admitted_mark_bytes = cache_layout.total_mark_bytes as usize;
 
                 for (resume, expected_slots) in [(false, 0usize), (true, 10usize)] {
                     let (max_sequences, prefix) = golden_prefix_setup(resume);
