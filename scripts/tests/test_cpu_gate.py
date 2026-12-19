@@ -5055,18 +5055,22 @@ def test_dev_tier_python_and_mcq_targeting_and_standard_exclusion(tmp_path, monk
     calls = _fake(monkeypatch, [
         (0, '5 passed in 1.00s\n'),
         (0, 'scripts/tests/test_feature_dev.py::test_dev_case\n\n1 test collected in 0.01s\n'),
+        (0, 'scripts/tests/test_feature_dev.py::test_dev_case\n\n1 test collected in 0.01s\n'),
         (0, '1 passed in 1.00s\n'),
         (0, 'scripts/tests/test_regular.py::test_ok\n\n1 test collected in 0.01s\n'),
         (0, '1 passed in 1.00s\n'),
     ])
     env = {'TMPDIR': str(root / 'tmp')}
 
-    # 1. Default scripts run excludes -m "not dev" and --ignore-glob=*_dev.py.
+    # 1. Default scripts run excludes -m "not dev" and --ignore-glob=*_dev.py, then collect-only checks *_dev.py.
     std_args = SimpleNamespace(**vars(ARGS), pytest_target=gate.DEFAULT_PYTEST_TARGET, mcq=True)
     assert gate.scripts(source, root, std_args, dict(env))['status'] == 'pass'
     pytest_args0 = calls[0][calls[0].index('pytest') + 1:]
     assert pytest_args0[pytest_args0.index('-m') + 1] == 'not dev'
     assert f'--ignore-glob={gate.DEV_PY_IGNORE_GLOB}' in pytest_args0
+    dev_collect_args0 = calls[1][calls[1].index('pytest') + 1:]
+    assert '--collect-only' in dev_collect_args0 and '-m' not in dev_collect_args0
+    assert dev_collect_args0[-1] == 'scripts/tests/test_feature_dev.py'
 
     # 2. Targeted --dev on test_*_dev.py pre-validates and runs ONLY that file without not-dev exclusion or gate locks.
     dev_file_args = SimpleNamespace(
@@ -5078,10 +5082,10 @@ def test_dev_tier_python_and_mcq_targeting_and_standard_exclusion(tmp_path, monk
     assert gate.required_peerswarm_locks(dev_file_args) == []
     res_dev = gate.scripts(source, root, dev_file_args, dict(env))
     assert res_dev['status'] == 'pass' and res_dev['dev'] is True
-    collect_args1 = calls[1][calls[1].index('pytest') + 1:]
+    collect_args1 = calls[2][calls[2].index('pytest') + 1:]
     assert '--collect-only' in collect_args1 and '-m' not in collect_args1
     assert collect_args1[-1] == 'scripts/tests/test_feature_dev.py'
-    pytest_args1 = calls[2][calls[2].index('pytest') + 1:]
+    pytest_args1 = calls[3][calls[3].index('pytest') + 1:]
     assert '-m' not in pytest_args1
     assert f'--ignore-glob={gate.DEV_PY_IGNORE_GLOB}' not in pytest_args1
     assert pytest_args1[-1] == 'scripts/tests/test_feature_dev.py'
@@ -5093,14 +5097,15 @@ def test_dev_tier_python_and_mcq_targeting_and_standard_exclusion(tmp_path, monk
     )
     gate.configure_suites(dev_mark_args, source=source)
     assert gate.scripts(source, root, dev_mark_args, dict(env))['status'] == 'pass'
-    collect_args2 = calls[3][calls[3].index('pytest') + 1:]
+    collect_args2 = calls[4][calls[4].index('pytest') + 1:]
     assert '--collect-only' in collect_args2 and collect_args2[collect_args2.index('-m') + 1] == 'dev'
     assert collect_args2[-1] == 'scripts/tests/test_regular.py::test_ok'
-    pytest_args2 = calls[4][calls[4].index('pytest') + 1:]
+    pytest_args2 = calls[5][calls[5].index('pytest') + 1:]
     assert pytest_args2[pytest_args2.index('-m') + 1] == 'dev'
     assert pytest_args2[-1] == 'scripts/tests/test_regular.py::test_ok'
 
-    # 4. Standard MCQ passes -m "not dev" and excludes *_dev.py; targeted --dev MCQ pre-validates and runs ONLY the dev file.
+    # 4. Standard MCQ passes -m "not dev" and excludes *_dev.py (then collect-only checks *_dev.py);
+    # targeted --dev MCQ pre-validates and runs ONLY the dev file.
     image, toolchain = 'sha256:' + 'a' * 64, 'b' * 16
     monkeypatch.setattr(gate, 'mcq_image', lambda *a: (image, toolchain))
     monkeypatch.setattr(gate, 'pytest_ids', lambda *a, **kw: ([], {}, True))
@@ -5125,6 +5130,9 @@ def test_dev_tier_python_and_mcq_targeting_and_standard_exclusion(tmp_path, monk
     assert mcq_pytest0[mcq_pytest0.index('-m') + 1] == 'not dev'
     assert mcq_pytest0[-1] == 'quantization/tests/test_mcq_std.py'
     assert 'quantization/tests/test_mcq_heavy_dev.py' not in mcq_pytest0
+    mcq_dev_collect0 = mcq_cmds[1][mcq_cmds[1].index('pytest') + 1:]
+    assert '--collect-only' in mcq_dev_collect0 and '-m' not in mcq_dev_collect0
+    assert mcq_dev_collect0[-1] == 'quantization/tests/test_mcq_heavy_dev.py'
 
     dev_mcq_args = SimpleNamespace(
         **vars(ARGS), cargo=None, scripts=None, mcq=False, benches=False, full=False, slow=False, base=None,
@@ -5135,10 +5143,10 @@ def test_dev_tier_python_and_mcq_targeting_and_standard_exclusion(tmp_path, monk
     assert gate.required_peerswarm_locks(dev_mcq_args) == []
     dev_mcq = gate.mcq(source, root, dev_mcq_args, {})
     assert dev_mcq['status'] == 'pass' and dev_mcq['dev'] is True
-    mcq_collect = mcq_cmds[1][mcq_cmds[1].index('pytest') + 1:]
+    mcq_collect = mcq_cmds[2][mcq_cmds[2].index('pytest') + 1:]
     assert '--collect-only' in mcq_collect and '-m' not in mcq_collect
     assert mcq_collect[-1] == 'quantization/tests/test_mcq_heavy_dev.py'
-    mcq_pytest1 = mcq_cmds[2][mcq_cmds[2].index('pytest') + 1:]
+    mcq_pytest1 = mcq_cmds[3][mcq_cmds[3].index('pytest') + 1:]
     assert '-m' not in mcq_pytest1
     assert mcq_pytest1[-1] == 'quantization/tests/test_mcq_heavy_dev.py'
 
@@ -5366,3 +5374,99 @@ def test_real_pytest_dev_marker_and_dev_file_isolation_zero_warnings(tmp_path):
         )
         assert markers.returncode == 0, markers.stdout + markers.stderr
         assert '@pytest.mark.dev:' in markers.stdout, f'missing dev marker registration in {test_dir}'
+
+
+def test_standard_scripts_and_mcq_collect_only_dev_files_and_fail_on_broken_import(tmp_path, monkeypatch):
+    """Standard `scripts` and `mcq` gate lanes run `--collect-only -q` over `*_dev.py` files without
+    executing them, and fail closed naming the broken dev module when a helper rename breaks an import."""
+    source = tmp_path / 'source'
+    (source / 'scripts/tests').mkdir(parents=True)
+    (source / 'python/tests').mkdir(parents=True)
+    (source / 'quantization/tests').mkdir(parents=True)
+    (source / 'scripts/tests/conftest.py').write_text((ROOT / 'python/tests/conftest.py').read_text(encoding='utf-8'))
+    (source / 'scripts/tests/test_std_mod.py').write_text(
+        'HELPER_VALUE = 42\n'
+        'def test_std_ok(): assert HELPER_VALUE == 42\n'
+    )
+    (source / 'python/tests/test_py_dev.py').write_text(
+        'import sys\n'
+        'from pathlib import Path\n'
+        'sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/tests"))\n'
+        'from test_std_mod import HELPER_VALUE\n'
+        'def test_never_executes_in_standard_gate():\n'
+        '    assert False, "dev body must not run during standard --collect-only"\n'
+    )
+    (source / 'quantization/tests/test_mcq_std.py').write_text('def test_std(): assert True\n')
+    (source / 'quantization/tests/test_mcq_ok_dev.py').write_text('def test_ok(): assert True\n')
+    (source / 'quantization/tests/test_mcq_broken_dev.py').write_text('from nonexistent_helper import missing\n')
+    subprocess.run(['git', 'init', '-q', str(source)], check=True)
+    subprocess.run(['git', '-C', str(source), 'add', '.'], check=True)
+
+    def fresh_gate(label):
+        r = tmp_path / f'gate-{label}'
+        (r / 'logs').mkdir(parents=True)
+        (r / 'tmp').mkdir(parents=True)
+        return r, {**gate.child_env(), 'TMPDIR': str(r / 'tmp')}
+
+    # 1. Real pytest via gate.scripts: valid *_dev.py collects cleanly without running its failing body.
+    monkeypatch.setattr(gate, 'python_for', lambda s: Path(sys.executable))
+    root, env = fresh_gate('scripts-ok')
+    std_args = SimpleNamespace(**{**vars(ARGS), 'pytest_target': gate.DEFAULT_PYTEST_TARGET, 'mcq': True, 'pytest_jobs': 1})
+    ok_res = gate.scripts(source, root, std_args, dict(env))
+    assert ok_res['status'] == 'pass', ok_res
+    assert ok_res['passed'] == 1 and ok_res['failed'] == 0
+
+    # 2. Renaming HELPER_VALUE breaks python/tests/test_py_dev.py import: standard scripts gate fails closed.
+    (source / 'scripts/tests/test_std_mod.py').write_text(
+        'RENAMED_HELPER = 42\n'
+        'def test_std_ok(): assert RENAMED_HELPER == 42\n'
+    )
+    root, env = fresh_gate('scripts-broken')
+    broken_res = gate.scripts(source, root, std_args, dict(env))
+    assert broken_res['status'] == 'failed', broken_res
+    assert broken_res['passed'] == 1 and broken_res['failed'] >= 1
+    assert broken_res['failing'] == ['python/tests/test_py_dev.py']
+    assert broken_res['ids_certain'] is True
+    assert 'dev-tier collect-only failed' in broken_res['error']
+    assert 'python/tests/test_py_dev.py' in broken_res['error']
+    assert any(path.endswith('pytest-dev-collect-check.log') for path in broken_res.get('logs', ()))
+
+    # 3. Standard MCQ lane collects quantization/tests/*_dev.py and fails closed on collection error.
+    root, _ = fresh_gate('mcq-broken')
+    image, toolchain = 'sha256:' + 'c' * 64, 'd' * 16
+    monkeypatch.setattr(gate, 'mcq_image', lambda *a: (image, toolchain))
+    real_run = subprocess.run
+    monkeypatch.setattr(gate.subprocess, 'run', lambda cmd, **kw:
+                        SimpleNamespace(returncode=1, stderr='No such container')
+                        if cmd[0] == 'docker' else real_run(cmd, **kw))
+    mcq_seen = []
+
+    def fake_mcq_collect_fail(cmd, log, env_, cwd, timeout, **kw):
+        mcq_seen.append(cmd)
+        if '--collect-only' in cmd:
+            log.write_text(
+                'quantization/tests/test_mcq_ok_dev.py::test_ok\n'
+                'ERROR quantization/tests/test_mcq_broken_dev.py\n'
+                '1 test collected, 1 error in 0.25s\n'
+            )
+            return 2, 0.25
+        log.write_text('1 passed in 0.50s\n')
+        return 0, 0.50
+
+    monkeypatch.setattr(gate, 'run_logged', fake_mcq_collect_fail)
+    mcq_res = gate.mcq(source, root, ARGS, {})
+    assert mcq_res['status'] == 'failed', mcq_res
+    assert mcq_res['passed'] == 1 and mcq_res['failed'] == 1
+    assert mcq_res['failing'] == ['quantization/tests/test_mcq_broken_dev.py']
+    assert mcq_res['ids_certain'] is True
+    assert 'dev-tier collect-only failed' in mcq_res['error']
+    assert 'quantization/tests/test_mcq_broken_dev.py' in mcq_res['error']
+    assert len(mcq_seen) == 2
+    run_args = mcq_seen[0][mcq_seen[0].index('pytest') + 1:]
+    collect_args = mcq_seen[1][mcq_seen[1].index('pytest') + 1:]
+    assert run_args[run_args.index('-m') + 1] == 'not dev'
+    assert '--collect-only' in collect_args and '-m' not in collect_args
+    assert collect_args[-2:] == [
+        'quantization/tests/test_mcq_broken_dev.py',
+        'quantization/tests/test_mcq_ok_dev.py',
+    ]

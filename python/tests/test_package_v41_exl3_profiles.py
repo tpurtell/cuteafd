@@ -2163,7 +2163,7 @@ class PackageProfileTests(unittest.TestCase):
 
     def test_qwen4moe_coordinator_packages_keep_bf16_input_and_fitq_a8_siblings(self):
         # Boundary capacities covering decode (1, 80, 128), WS A8 without broadcast_suh (256),
-        # and broadcast_suh >= 1024 (1024, 4096); full 9-capacity sweep is in *_dev.py.
+        # and broadcast_suh >= 1024 (1024, 4096); full 9-capacity FITQ (4, 6) sweep is in *_dev.py.
         capacities = (1, 80, 128, 256, 1024, 4096)
         prefill = (256, 1024, 4096)
         for codebook, bits in (('mcg', (4, 5)), ('mul1', (4, 5)), ('fitq', (4, 6))):
@@ -2374,7 +2374,7 @@ class PackageProfileTests(unittest.TestCase):
         # #830: on Sparks the Q pairs export exactly what SyAv K2/K3 does at every even world:
         # cooperative decode and warp-specialized A16 prefill, no row-addressed segments, and the
         # shared-row A8 siblings only with --fitq-q-a8. Only the pin checks differ.
-        # Standard tier covers decode/threshold/prefill boundaries; full 9-capacity sweep is in *_dev.py.
+        # Standard tier covers decode/threshold/prefill boundaries and pin assertions; full 9-capacity recipe-parity sweep is in *_dev.py.
         capacities = (1, 80, 128, 256, 2752)
         profiles = ('tp1-width512', 'tp2-width256', 'tp4-width128')
 
@@ -2597,7 +2597,7 @@ class PackageProfileTests(unittest.TestCase):
                     package.check_codebook(bad_geom, bad_cb, bad_bits, 'coordinator')
 
     def test_v41_mul1_k2p53_ships_int8_prefill_siblings_at_the_widths_with_the_kernel(self):
-        # Standard tier covers decode/threshold/prefill boundaries; full 9-capacity sweep is in *_dev.py.
+        # Standard tier covers decode/threshold/prefill boundaries, coordinator, and tamper refusals; full 9-capacity spark sweep is in *_dev.py.
         capacities = (1, 80, 128, 256, 1024, 4096)
         prefill = {c for c in capacities if c > 128}
         for role, kw, layouts in (

@@ -300,7 +300,6 @@ mod tests {
             };
             admission::spark_owners(&catalog, &probe)?
         };
-        let mut checked_planned_refusal = false;
         // Boundary matrix: both Bf16 and Fp8 on 262k fit and 1M auto-pool
         // (covering nvfp4 1M Bf16 refusal vs Fp8 fit), plus Fp8 on explicit
         // pool < context, host=0 retention pressure, and entries=0.
@@ -314,6 +313,7 @@ mod tests {
             ((1_048_576, None, full_context_fits, None, 0), cuteafd_core::GqaPlaneKvLayout::Fp8),
         ];
         for &budget in budgets {
+            let mut checked_planned_refusal = false;
             let sequences = if budget == Some(1) { 1 } else { 16 };
             for ((context, pool, launchable, host, entries), kv_format) in cases {
                 if budget.is_some() && !(context == 262_144 && matches!(kv_format, cuteafd_core::GqaPlaneKvLayout::Fp8)) {

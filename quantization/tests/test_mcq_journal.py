@@ -300,9 +300,9 @@ def test_a_batch_that_never_ends_ends_the_process(tmp_path):
 
 
 def test_a_slow_batch_that_ends_does_not_end_the_process(tmp_path):
-    """Three times the usual time per matrix, and longer than the shortest limit: 8 matrices may take 0.96 s (at 0.03 s/matrix
-    baseline and 0.25 s floor). The first batch of another width has no limit yet, nor has the first of another kind at the
-    same width (another codebook or shape)."""
+    """Over twice (~2.3x) the usual time per matrix, and longer than the shortest limit: 8 matrices sleep 0.55 s against a
+    0.96 s limit (at 0.03 s/matrix baseline and 0.25 s floor, ~0.4 s margin). The first batch of another width has no limit
+    yet, nor has the first of another kind at the same width (another codebook or shape)."""
     child = batches(
         tmp_path,
         "batch(8, lambda: time.sleep(0.55)); exec('with encode._open_encode([], 3, batch=1): time.sleep(0.35)'); "

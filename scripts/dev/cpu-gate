@@ -54,7 +54,9 @@ or Python `path/to/test_*_dev.py[::node]` / `@pytest.mark.dev` targets under
 is individually validated against the dev-tier inventory (`*_dev_tests::` modules
 matched strictly on `::` boundaries with exact test IDs for Rust; per-target
 `--collect-only` with `-m dev` for marker-based Python/MCQ targets) before running.
-Default, --full, and --slow runs automatically exclude dev-tier suites.
+Default, --full, and --slow runs automatically exclude dev-tier suites from execution
+while running a fast `--collect-only -q` import/collection check over `*_dev.py` files
+in the standard `scripts` and `mcq` lanes so helper renames never silently break dev suites.
 Blanket/wildcard --dev invocations and combining --dev with --full, --slow, or
 other suites fail closed with no override flag. Install cargo-nextest
 without root into the persistent architecture Cargo home (see AGENTS.md).
@@ -3732,6 +3734,86 @@ def script_pytest_targets(source, target=DEFAULT_PYTEST_TARGET):
             if path == DEFAULT_PYTEST_TARGET or (source / path).is_dir()]
 
 
+def _script_dev_test_files(source, targets):
+    """All dedicated test_*_dev.py files under directory pytest targets (excluding __pycache__ and hidden dirs)."""
+    found = []
+    for target in targets:
+        if '::' in target:
+            continue
+        base = source / target
+        if not base.is_dir():
+            continue
+        for path in base.rglob('test_*_dev.py'):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(source).as_posix()
+            parts = rel.split('/')
+            if '__pycache__' not in parts and not any(part.startswith('.') for part in parts):
+                found.append(rel)
+    return sorted(set(found))
+
+
+def _check_dev_pytest_collection(dev_files, run_collect, collect_log, timeout):
+    """Run a fast `--collect-only -q` check over dedicated `*_dev.py` files to catch broken imports."""
+    if not dev_files:
+        return None, 0.0
+    code, seconds = run_collect(dev_files, collect_log)
+    text = collect_log.read_text(errors='replace')
+    status, _ = _parse_pytest_dev_collect(code, text)
+    if status == 'ok':
+        return None, seconds
+    if status == 'timeout':
+        return dict(
+            exit=124,
+            failing=[],
+            ids_certain=False,
+            error=f'dev-tier collect-only timed out after {timeout} s (private log {collect_log})',
+        ), seconds
+    broken = sorted({
+        module for module in dev_files
+        for line in text.splitlines()
+        if (line == f'ERROR {module}' or line.startswith(f'ERROR {module} - ')
+            or line == f'ERROR collecting {module}' or line.startswith(f'ERROR collecting {module} '))
+    })
+    if status == 'empty':
+        return dict(
+            exit=code or 5,
+            failing=list(dev_files),
+            ids_certain=True,
+            error=f'dev-tier collect-only matched 0 tests across {len(dev_files)} *_dev.py file(s) (private log {collect_log})',
+        ), seconds
+    names = ', '.join(broken) if broken else f'{len(dev_files)} *_dev.py file(s)'
+    return dict(
+        exit=code or 2,
+        failing=broken,
+        ids_certain=bool(broken),
+        error=f'dev-tier collect-only failed for {names} (exit {code}; private log {collect_log})',
+    ), seconds
+
+
+def _apply_dev_collect_check(result, run_seconds, dev_failure, dev_collect_s, dev_collect_log):
+    """Fold dev-tier `--collect-only` timing and any failure into a standard suite result."""
+    merged = dict(result)
+    merged['test_s'] = round(run_seconds + dev_collect_s)
+    if dev_failure is None:
+        return merged
+    merged['status'] = 'failed'
+    if not merged.get('exit'):
+        merged['exit'] = dev_failure['exit']
+    merged['failed'] = merged.get('failed', 0) + max(1, len(dev_failure['failing']))
+    merged['failing'] = sorted(set(merged.get('failing') or ()) | set(dev_failure['failing']))
+    if not dev_failure.get('ids_certain', False):
+        merged['ids_certain'] = False
+    merged['error'] = (
+        f"{merged['error']}; {dev_failure['error']}" if merged.get('error') else dev_failure['error']
+    )
+    logs = list(merged.get('logs') or ([merged['log']] if merged.get('log') else []))
+    if str(dev_collect_log) not in logs:
+        logs.append(str(dev_collect_log))
+    merged['logs'] = logs
+    return merged
+
+
 def scripts(source, root, args, env):
     env, scrubbed_env = scrub_compiler_cache_env(env)
     env, scrubbed_lease = scrub_lease_env(env)
@@ -3813,6 +3895,23 @@ def scripts(source, root, args, env):
     code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
     result = pytest_result(source, root, args, env, python, 'scripts', code, seconds,
                            test_log, scrubbed_env, marker_args=std_marker_args)
+    dev_files = _script_dev_test_files(source, targets)
+    if dev_files and result.get('exit') != 124:
+        log(f"scripts: dev-tier collect-only ({len(dev_files)} *_dev.py file(s))")
+        dev_collect_log = private_logs(root) / 'pytest-dev-collect-check.log'
+        dev_failure, dev_collect_s = _check_dev_pytest_collection(
+            dev_files,
+            lambda files, log_path: run_logged(
+                ['nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q',
+                 '-p', 'no:cacheprovider', '--rootdir', '.',
+                 '--basetemp', str(run_tmp / 'pytest-dev-collect-check'),
+                 '-p', 'no:randomly', *files],
+                log_path, env, source, args.scripts_timeout,
+            ),
+            dev_collect_log,
+            args.scripts_timeout,
+        )
+        result = _apply_dev_collect_check(result, seconds, dev_failure, dev_collect_s, dev_collect_log)
     if target == DEFAULT_PYTEST_TARGET and not getattr(args, 'mcq', False):
         result['note'] = 'quantization tests not run (use --mcq)'
     return result
@@ -3897,6 +3996,21 @@ def _mcq_test_files(source):
             continue
         rel = path.relative_to(source).as_posix()
         if '__pycache__' not in rel.split('/') and MCQ_TEST_RE.fullmatch(rel) and not _is_dev_python_path(rel):
+            found.append(rel)
+    return sorted(found)
+
+
+def _mcq_dev_test_files(source):
+    """All dedicated test_*_dev.py modules under quantization/tests (excluding hidden dirs and __pycache__)."""
+    tests_dir = source / 'quantization/tests'
+    if not tests_dir.is_dir():
+        return []
+    found = []
+    for path in tests_dir.rglob('test_*_dev.py'):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(source).as_posix()
+        if '__pycache__' not in rel.split('/') and MCQ_TEST_RE.fullmatch(rel) and _is_dev_python_path(rel):
             found.append(rel)
     return sorted(found)
 
@@ -4063,6 +4177,19 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
                 collect=lambda t, p: run_container(t, p, collecting=True),
                 timeout=mcq_timeout,
             )
+            dev_files = _mcq_dev_test_files(source)
+            if dev_files and parsed.get('exit') != 124:
+                log(f'MCQ: dev-tier collect-only ({len(dev_files)} *_dev.py file(s)) in {image}')
+                dev_collect_log = logs_dir / 'mcq-dev-collect-check.log'
+                dev_failure, dev_collect_s = _check_dev_pytest_collection(
+                    dev_files,
+                    lambda files, log_path: run_container(
+                        files, log_path, collecting=True, active_marker_args=[],
+                    ),
+                    dev_collect_log,
+                    mcq_timeout,
+                )
+                parsed = _apply_dev_collect_check(parsed, seconds, dev_failure, dev_collect_s, dev_collect_log)
     except (OSError, subprocess.SubprocessError, RuntimeError) as error:
         return {**result, 'error': f'MCQ container execution failed ({error_kind(error)})',
                 'log': str(test_log)}

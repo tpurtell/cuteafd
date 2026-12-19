@@ -258,15 +258,13 @@ def test_the_sidecar_is_the_stand_alone_pass_s_byte_for_byte(reference, snapshot
     assert receipts[0] == receipts[1]
 
 
-@pytest.mark.parametrize("unit,groups,workers", [("layer-05", 1, 1)])
-def test_kill_mid_layer_then_restart_through_the_writer_is_byte_identical(reference, snapshot, tmp_path, monkeypatch,
+@pytest.mark.parametrize("unit,groups,workers", [("layer-05", 1, 2)])
+def test_kill_mid_layer_then_restart_through_the_writer_is_byte_identical(reference, snapshot, tmp_path,
                                                                          unit, groups, workers):
-    import shutil
     _, reference_root, reference_output, _ = reference
     recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output")
     run_root = tmp_path / "root"
     run_root.mkdir()
-    shutil.copy(reference_root / "probe.json", run_root / "probe.json")
     command = [sys.executable, str(Path(tiny.__file__)), "--recipe", str(recipe), "--root", str(run_root),
                "--workers", str(workers)]
     environment = dict(minimal_env(), PYTHONPATH=os.pathsep.join(sys.path))
@@ -281,10 +279,8 @@ def test_kill_mid_layer_then_restart_through_the_writer_is_byte_identical(refere
         filename = next(name for name in frontier["files"] if name.startswith(f"{NAME}/{stack}-"))
         assert (tmp_path / "output" / filename).stat().st_size > frontier["files"][filename]
     assert not (tmp_path / "output" / NAME / "cuteafd-mc.json").exists() and not (tmp_path / "root/run.json").exists()
-    tiny.prepare(tmp_path / "root", monkeypatch.setattr)
-    resumed = cli.run(cli.Recipe.load(recipe), tmp_path / "root", device="cpu", workers=workers, witness=True,
-                      budgets=tiny.BUDGETS)
-    assert resumed["status"] == "complete"
+    resumed = subprocess.run(command, capture_output=True, env=environment)
+    assert resumed.returncode == 0, resumed.stderr.decode()
     assert package_files(tmp_path / "output" / NAME) == package_files(reference_output)
     layers = lambda r: [json.loads(path.read_text()) | dict(evidence=None)
                         for path in sorted((r / "journal/layers").iterdir())]

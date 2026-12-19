@@ -2117,10 +2117,15 @@ mod prefill_plan_tests {
     #[test]
     fn planned_840_local_and_control_layouts_match_engine_resolve_prefill() {
         let (dir, manifest, manifest_json) = build_k4_glmf_fixture(4096 * 64);
-        let plan_input = cuteafd_loader_plan::plan::PlanInput::open_with_families(
-            dir.path(),
-            cuteafd_loader_glm5_flash::FAMILIES,
-        ).unwrap();
+        let plan_input = testing::within_cpu_limit(testing::PLAN_CPU_LIMIT, "open", || {
+            cuteafd_loader_plan::plan::PlanInput::open_with_families(
+                dir.path(),
+                cuteafd_loader_glm5_flash::FAMILIES,
+            )
+        }).unwrap();
+        let plan = |opts: &PlanOptions| {
+            testing::within_cpu_limit(testing::PLAN_CPU_LIMIT, "plan", || plan_input.plan(opts)).unwrap()
+        };
         let base = PlanOptions {
             placement: ExpertPlacement::Sparks { ranks: 2 },
             vision: MediaMode::Auto,
@@ -2141,7 +2146,7 @@ mod prefill_plan_tests {
         let deploy_opts = DeploymentOptions { rtx_gpus: 2, peers: peers.clone(), ..Default::default() };
 
         // 1. Exact #840: all 42 layers onboard, 1 Vision-only Spark, 0 expert peers -> 1 x 4096.
-        let report = plan_input.plan(&base).unwrap();
+        let report = plan(&base);
         assert!(report.executable(), "{}", cuteafd_loader_plan::plan::render(&report));
         assert_eq!(report.onboard_layers, Some(42));
         assert_eq!(report.spark_expert_world(), 0);
@@ -2157,7 +2162,7 @@ mod prefill_plan_tests {
         //    `local_tp2_exl3` on 2 RTX, local step workspaces, and exact RTX items/KV parity with 0-Spark local.
         let mut explicit_all_opts = base.clone();
         explicit_all_opts.layout.as_mut().unwrap().onboard = Some(OnboardSetting::Layers(42));
-        let explicit_all = plan_input.plan(&explicit_all_opts).unwrap();
+        let explicit_all = plan(&explicit_all_opts);
         assert!(explicit_all.executable(), "{}", cuteafd_loader_plan::plan::render(&explicit_all));
         assert_eq!((explicit_all.onboard_layers, explicit_all.spark_expert_world()), (Some(42), 0));
         assert_eq!(explicit_all.encoder.as_ref().map(|e| &e.kind), Some(&EncoderKind::Spark { rank: 0 }));
@@ -2165,11 +2170,11 @@ mod prefill_plan_tests {
             (explicit_all.prefill_unit_rows, explicit_all.prefill_waves, explicit_all.prefill_span_rows, explicit_all.prefill_transports),
             (Some(4096), Some(1), Some(4096), Some(0))
         );
-        let local_only = plan_input.plan(&PlanOptions {
+        let local_only = plan(&PlanOptions {
             placement: ExpertPlacement::Local,
             vision: MediaMode::Off,
             ..base.clone()
-        }).unwrap();
+        });
         assert!(local_only.executable(), "{}", cuteafd_loader_plan::plan::render(&local_only));
         assert_eq!(explicit_all.solver_placement.as_ref().unwrap().pool_tokens,
             local_only.solver_placement.as_ref().unwrap().pool_tokens);
@@ -2181,7 +2186,7 @@ mod prefill_plan_tests {
         let mut auto_3w = base.clone();
         auto_3w.layout.as_mut().unwrap().prefill_lanes = 3;
         auto_3w.layout.as_mut().unwrap().prefill_waves = 3;
-        let auto_3w_report = plan_input.plan(&auto_3w).unwrap();
+        let auto_3w_report = plan(&auto_3w);
         assert!(auto_3w_report.executable(), "auto+3w: {}", cuteafd_loader_plan::plan::render(&auto_3w_report));
         assert_eq!((auto_3w_report.onboard_layers, auto_3w_report.spark_expert_world()), (Some(41), 2));
         let auto_3w_deploy = DeploymentSpec::from_report(&auto_3w_report, &deploy_opts).unwrap();
@@ -2201,7 +2206,7 @@ mod prefill_plan_tests {
         bad_all.layout.as_mut().unwrap().onboard = Some(OnboardSetting::Layers(42));
         bad_all.layout.as_mut().unwrap().prefill_lanes = 3;
         bad_all.layout.as_mut().unwrap().prefill_waves = 3;
-        let refused = plan_input.plan(&bad_all).unwrap();
+        let refused = plan(&bad_all);
         assert!(!refused.placement_supported && !refused.executable(), "{:?}", refused.hints);
         assert!(
             refused.hints.iter().any(|h| h.what.contains("unsupported prefill shape: 3 waves")
@@ -2232,7 +2237,7 @@ mod prefill_plan_tests {
         for layers in [0usize, 21] {
             let mut control = base.clone();
             control.layout.as_mut().unwrap().onboard = Some(OnboardSetting::Layers(layers));
-            let control_report = plan_input.plan(&control).unwrap();
+            let control_report = plan(&control);
             assert!(control_report.executable(), "layers={layers}: {}", cuteafd_loader_plan::plan::render(&control_report));
             assert_eq!((control_report.onboard_layers, control_report.spark_expert_world()), (Some(layers), 2));
             let control_deploy = DeploymentSpec::from_report(&control_report, &deploy_opts).unwrap();

@@ -184,9 +184,11 @@ def triple(triple_with_calls):
 
 @pytest.fixture(scope="module")
 def singles(snapshot, tmp_path_factory):
-    """Representative single-codebook run for standard parity checks (all-3-codebook parity + multi-package
+    """Representative single-codebook runs for standard parity checks (mul1 + fitq, keeping FITQ frontier
+    evidence, refit, and rotation byte parity gated; all-3-codebook parity including mcg + multi-package
     SIGKILL subprocess restart live in ``test_mcq_codebooks_dev.py``)."""
-    return {"mul1": complete(tmp_path_factory.mktemp("mul1"), snapshot, ("mul1",), workers=1, fast_probe=True)}
+    return {codebook: complete(tmp_path_factory.mktemp(codebook), snapshot, (codebook,), workers=1, fast_probe=True)
+            for codebook in ("mul1", "fitq")}
 
 
 def files(directory):

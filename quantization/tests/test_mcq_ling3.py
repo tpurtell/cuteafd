@@ -704,36 +704,31 @@ def test_the_package_keeps_every_native_byte_and_drops_the_routed_fp8_scales(ref
     assert all(0 < row["heldout_nmse"] <= row["heldout_bar"] for row in report["heldout"])
 
 
-def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_path, monkeypatch):
-    """Mid-layer interruption + restart preserves byte-identical package and grouped-contract provenance
-    (the full multi-layer/multi-worker SIGKILL subprocess matrix lives in ``test_mcq_ling3_dev.py``)."""
+def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_path):
+    """Mid-layer SIGKILL + fresh-process restart preserves byte-identical package and grouped-contract provenance
+    (reusing reference probe.json; the multi-layer/multi-worker SIGKILL matrix lives in ``test_mcq_ling3_dev.py``)."""
     import shutil
-
-    class Stop(RuntimeError):
-        pass
 
     target_unit, groups, workers = "layer-05", 1, 1
     _, reference_root, reference_output, _ = reference
     name = reference_output.name
     root = tmp_path / "root"
-    recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output"))
-    tiny.prepare(root, monkeypatch.setattr)
+    root.mkdir()
     shutil.copy(reference_root / "probe.json", root / "probe.json")
-
-    def stop(unit, done):
-        if (unit, done) == (target_unit, groups):
-            raise Stop(unit)
-
-    with pytest.raises(Stop):
-        cli.run(recipe, root, device="cpu", workers=workers, witness=True, budgets=tiny.BUDGETS,
-                hooks=dict(group=stop))
+    recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output")
+    command = [sys.executable, str(Path(tiny.__file__)), "--recipe", str(recipe), "--root", str(root),
+               "--workers", str(workers)]
+    environment = dict(minimal_env(), PYTHONPATH=os.pathsep.join(sys.path))
+    killed = subprocess.run([*command, "--kill-unit", target_unit, "--kill-groups", str(groups)],
+                            capture_output=True, env=environment)
+    assert killed.returncode == 137, killed.stderr.decode()
     frontier = json.loads((root / "journal/frontier.json").read_text())
     units = ling3.Adapter(sourcing.SnapshotSource(snapshot), []).units()
     assert frontier["units"] == units[:units.index(target_unit)]
     assert not (tmp_path / "output" / name / "quantize_config.json").exists()
     assert not (root / "run.json").exists()
-    resumed = cli.run(recipe, root, device="cpu", workers=workers, witness=True, budgets=tiny.BUDGETS)
-    assert resumed["status"] == "complete"
+    resumed = subprocess.run(command, capture_output=True, env=environment)
+    assert resumed.returncode == 0, resumed.stderr.decode()
     assert package_files(tmp_path / "output" / name) == package_files(reference_output)
     layers = lambda r: [json.loads(path.read_text()) | dict(evidence=None)
                         for path in sorted((r / "journal/layers").iterdir())]

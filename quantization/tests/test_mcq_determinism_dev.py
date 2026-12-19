@@ -60,5 +60,15 @@ def test_kill_mid_layer_then_restart_is_byte_identical_single_codec_matrix(
     assert (tmp_path / "journal" / "scratch").exists()
     resumed = subprocess.run(command, capture_output=True)
     assert resumed.returncode == 0, resumed.stderr.decode()
+    events = map(json.loads, (tmp_path / "journal/events.jsonl").read_text().splitlines())
+    first, retry = (row["pre_group"] for row in events
+                    if row["event"] == "group" and row["unit"] == unit and row["done"] == 1)
+    assert first["after_seal"] is True
+    assert retry["after_seal"] is False and retry["transition_ns"] == 0
     assert outputs(tmp_path, codecs) == outputs(reference, codecs)
     assert evidence(tmp_path) == evidence(reference)
+    assert json.loads((tmp_path / "journal" / "frontier.json").read_text())["files"] == \
+        json.loads((reference / "journal" / "frontier.json").read_text())["files"]
+    # Bounded rolling edge: one committed boundary, no scratch, no prefetch leftovers.
+    assert len(list((tmp_path / "journal" / "edge").iterdir())) == 1
+    assert not (tmp_path / "journal" / "scratch").exists() and list((tmp_path / "prefetch").iterdir()) == []
