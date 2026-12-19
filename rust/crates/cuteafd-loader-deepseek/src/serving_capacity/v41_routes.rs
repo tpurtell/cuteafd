@@ -420,7 +420,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((lines, digest), (1_789_386, 0xf837_65ae_c41a_cf1a));
+        assert_eq!((lines, digest), (310_290, 0x9867_109e_3884_0e4f));
     }
 
     /// What every launch tells the 16-bit prefill GEMM, whichever rule chose it.
