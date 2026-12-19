@@ -1537,10 +1537,11 @@ pub(crate) mod tests {
         // Full real manifest passes manifest-level V4.1 validation verbatim.
         validate_manifest_v41_programs(&manifest)?;
 
+        // V4.1's 44 (25 fused decode, 19 core) and the 12 MUL1 prefill programs only GLM Flash and Qwen4 MoE bind (#1025).
         let stated = cuteafd_ffi::v41_core::only_v41(&manifest["families"]["dense_trellis_k6"])?;
         ensure!(
-            stated.len() == 44,
-            "expected 44 real v41_programs in {}, got {}",
+            stated.len() == 56,
+            "expected 56 real v41_programs in {}, got {}",
             path.display(),
             stated.len(),
         );
@@ -1552,8 +1553,8 @@ pub(crate) mod tests {
             .cloned()
             .collect();
         ensure!(
-            real_entries.len() == 44,
-            "expected 44 real dense_trellis_k6_v41_* program entries in {}, got {}",
+            real_entries.len() == 56,
+            "expected 56 real dense_trellis_k6_v41_* program entries in {}, got {}",
             path.display(),
             real_entries.len(),
         );
@@ -1568,7 +1569,7 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(real_fused_entries.len(), 25, "expected 25 real exported fused-decode entries");
-        assert_eq!(real_entries.len() - real_fused_entries.len(), 19, "expected 19 real exported core entries");
+        assert_eq!(real_entries.len() - real_fused_entries.len(), 31, "expected 31 real exported core entries");
 
         let real_stems: Vec<String> = manifest["families"]["dense_trellis_k6"]["v41_programs"]
             .as_array()
