@@ -75,6 +75,14 @@ impl<'a> Graphs<'a> {
     pub(super) fn prefill(&self) { self.bank.borrow_mut().cache_cycle(Cycle::Prefill); }
 }
 
+// Traces cover the compiled envelope. Only prewarm exact keys that the
+// scheduler can submit under this launch's (possibly narrower) row budget.
+fn prewarm_entries(variant: &str, decode: DecodeShape) -> impl Iterator<Item = Geometry> + use<> {
+    qwen35_graphs::layout(variant).into_iter()
+        .flat_map(|layout| layout.entries.iter().copied())
+        .filter(move |entry| decode.exact_graph_rows().contains(&entry.rows))
+}
+
 fn logits_sha256(digest: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -98,6 +106,19 @@ mod tests {
                 assert_eq!(step.validate().is_ok(), budget == 64);
             }
             assert_eq!(keys.len(), budget);
+        }
+    }
+
+    #[test]
+    fn dense_prewarm_skips_unreachable_trace_rows_without_rounding_the_budget() {
+        let variant = "h5120-l64-bf16-kvfp8-rtx1";
+        let trace = &qwen35_graphs::layout(variant).unwrap().entries;
+        assert!(trace.iter().any(|entry| entry.rows == 17));
+        assert!(trace.iter().any(|entry| entry.rows > 17));
+        for budget in [1, 17, 64] {
+            let decode = DecodeShape::for_rows(budget).unwrap();
+            let expected = trace.iter().copied().filter(|entry| entry.rows <= budget);
+            assert!(prewarm_entries(variant, decode).eq(expected));
         }
     }
 
@@ -350,7 +371,7 @@ impl DenseEngine<'_> {
             if let Some(peer) = &self.peer { peer.graphs.capture_ready.set(true); }
             return Ok(());
         };
-        let entries = qwen35_graphs::layout(&self.graphs.variant).map_or_else(Vec::new, |layout| layout.entries.clone());
+        let entries = prewarm_entries(&self.graphs.variant, self.decode);
         self.graphs.warming.set(true);
         if let Some(peer) = &self.peer { peer.graphs.warming.set(true); }
         let result = (|| {
@@ -365,7 +386,7 @@ impl DenseEngine<'_> {
             self.graphs.capture_ready.set(true);
             if let Some(peer) = &self.peer { peer.graphs.capture_ready.set(true); }
             for Geometry { rows, table_stride, spec, .. } in entries {
-                if table_stride * 64 > self.cfg.max_context || rows > 64 { continue; }
+                if table_stride * 64 > self.cfg.max_context { continue; }
                 let position = (table_stride - 1) * 64;
                 if position + rows > self.cfg.max_context || position + rows > self.pool_tokens { continue; }
                 // Prewarm through real device lengths; restore all recurrence
