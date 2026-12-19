@@ -152,7 +152,15 @@ def resolve_compiled(store, fingerprint):
     return None
 
 
-def grouped(builds, fingerprints, pinned=None):
+class PlacementMismatch(ValueError):
+    """Valid release from a different checkout."""
+
+
+class PlacementPending(ValueError):
+    """A new reader may not enter between promotion barriers."""
+
+
+def grouped(builds, fingerprints, pinned=None, *, requested=None):
     """Resolve both views from one generation. An in-flight gate keeps its immutable pins."""
     if __package__:
         from .placement_switch import install, state
@@ -161,14 +169,14 @@ def grouped(builds, fingerprints, pinned=None):
 
     if pinned is None:
         active = state(builds)
-        if active is None:
+        if active is None and requested is None:
             return None
-        if active['phase'] != 'ready':
-            raise ValueError('placement switch in progress')
-        pinned = active['release']
+        if active is not None and active['phase'] != 'ready':
+            raise PlacementPending('placement switch in progress')
+        pinned = requested if requested is not None else active['release']
     doc = install(builds, pinned)
     if doc['fingerprints'] != fingerprints:
-        raise ValueError('paired placement differs from this checkout')
+        raise PlacementMismatch('paired placement differs from this checkout')
     root = builds / 'placement-sets/sets' / doc['set']
     return {kind: dict(key=inputs_key(fingerprints[kind]), how='grouped', release=pinned,
                        path=str(root / member), matches=True)
