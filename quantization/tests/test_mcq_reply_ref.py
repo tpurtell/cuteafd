@@ -198,20 +198,6 @@ def test_the_encode_writes_the_stand_alone_pass_s_file(tmp_path, snapshot, whole
     assert any(augmented for _, augmented, _ in rows) and any(missing for _, _, missing in rows)
 
 
-def test_held_out_records_stay_out_of_the_reply_reference(tmp_path, snapshot, whole):
-    """They are replayed after the calibration records, so an expert's last chunk may hold rows of both."""
-    g = torch.Generator().manual_seed(3)
-    extra = [torch.randint(0, synthetic.VOCAB, (count,), generator=g) for count in (35, 28)]
-    encode(tmp_path, snapshot, held_out=extra, cache=False)
-    ours, theirs = sidecar(tmp_path / "reply-ref")[0], sidecar(whole[0])[0]
-    assert ours.keys() == theirs.keys()
-    for name, value in theirs.items():
-        if name.endswith(".rows"):
-            assert torch.equal(ours[name], value)
-        else:
-            torch.testing.assert_close(ours[name], value, rtol=1e-6, atol=1e-7)
-
-
 @pytest.mark.parametrize("unit,groups", [("layer-0", 2), ("layer-2", 5)])
 def test_a_killed_encode_resumes_to_the_same_file(tmp_path, snapshot, whole, unit, groups):
     command = [sys.executable, str(Path(synthetic.__file__)), "--root", str(tmp_path), "--snapshot", str(snapshot),

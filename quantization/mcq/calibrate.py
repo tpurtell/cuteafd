@@ -97,29 +97,6 @@ def raw_hessian(accumulator, identity_rows=0):
     return dict(H=raw, count=accumulator.count + identity_rows, identity_rows=identity_rows, finalized=False)
 
 
-HELD_OUT_ROWS = 32768    # held-out input rows kept per core capture
-
-
-class HeldOutRows:
-    """A covariance accumulator for the first ``records`` records of a capture. Of the records after them it keeps
-    every ``stride``-th input row instead, for ``Codec.encode_gated``: the Hessian never sees a held-out record."""
-
-    def __init__(self, accumulator, records, stride):
-        self.accumulator, self.records, self.stride, self.kept = accumulator, records, stride, []
-
-    def add(self, rows):
-        if self.records:
-            self.records -= 1
-            self.accumulator.add(rows)
-        else:
-            self.kept.append(rows.reshape(-1, rows.shape[-1])[::self.stride].clone())
-
-    def rows(self):
-        if self.records or not self.kept:
-            raise ValueError("the capture ended before its held-out records")
-        return torch.cat(self.kept)
-
-
 def hessian_witness(raw):
     """Determinism-matrix evidence: the raw Hessian bytes and its row counts."""
     return dict(xxh3_128=tensor_digest(raw["H"]), count=raw["count"], identity_rows=raw["identity_rows"])
@@ -221,8 +198,7 @@ class ExpertBank:
 
     Low-row recovery is generic in ``top_k``: natural routes in corpus order,
     then candidates of rank k+1..2k (rank-major, then corpus row) up to the
-    deficit, then identity rows up to ``minimum`` effective rows. With ``calibration_batches`` the
-    later batches are held out: ``selection`` never returns their rows, only ``natural`` (the replay) does.
+    deficit, then identity rows up to ``minimum`` effective rows.
     """
 
     @staticmethod
@@ -233,7 +209,7 @@ class ExpertBank:
 
     @torch.inference_mode()
     def __init__(self, batches, *, tokens, width, experts, top_k, device, input_dtype=torch.float32,
-                 minimum=MINIMUM_EXPERT_ROWS, calibration_batches=None, inputs=None):
+                 minimum=MINIMUM_EXPERT_ROWS, inputs=None):
         """``inputs`` (``RoutedInputs.rows``): the bank's rows, already in place; the batches then are views of them."""
         if tokens <= 0 or width <= 0 or top_k <= 0 or experts < 2 * top_k:
             raise ValueError("invalid expert bank dimensions")
@@ -248,10 +224,8 @@ class ExpertBank:
         near_gamma = torch.empty_like(gamma)
         # The value checks of every batch reduce into one device flag, read once after the last batch.
         valid = torch.ones((), dtype=torch.bool, device=device)
-        offset, calibration = 0, tokens
-        for index, (hidden, native, scales, candidates, recovery_scales) in enumerate(batches):
-            if index == calibration_batches:
-                calibration = offset
+        offset = 0
+        for hidden, native, scales, candidates, recovery_scales in batches:
             if input_dtype == torch.bfloat16 and hidden.dtype != torch.bfloat16:
                 raise ValueError("native BF16 expert bank cannot narrow higher precision activations")
             n = len(hidden)
@@ -284,29 +258,22 @@ class ExpertBank:
         if offset != tokens:
             raise ValueError("incomplete routed layer")
         self.native, _ = _group(ids, gamma, experts)
-        # Natural rows ascend within an expert, so its calibration rows lead its natural ones.
-        counts = torch.bincount(ids[:calibration].reshape(-1), minlength=experts)
+        counts = torch.bincount(ids.reshape(-1), minlength=experts)
         del ids, gamma
-        self.recovery, _ = _group(near[:calibration], near_gamma[:calibration], experts,
-                                  deficits=(minimum - counts).clamp(min=0))
-        self.calibrated = counts.tolist()
+        self.recovery, _ = _group(near, near_gamma, experts, deficits=(minimum - counts).clamp(min=0))
         self.experts, self.top_k, self.minimum = experts, top_k, minimum
 
     def selection(self, expert):
         """(rows, gamma, natural row count, identity rows) in the pinned row order."""
         if not 0 <= expert < self.experts:
             raise IndexError("expert outside layer")
-        n, r = self._calibration_part(expert), self.recovery.part(expert)
+        n, r = self.native.part(expert), self.recovery.part(expert)
         rows, gamma = self.native.rows[n], self.native.gamma[n]
         natural = len(rows)
         if r.stop != r.start:
             rows = torch.cat((rows, self.recovery.rows[r]))
             gamma = torch.cat((gamma, self.recovery.gamma[r]))
         return rows, gamma, natural, max(0, self.minimum - len(rows))
-
-    def _calibration_part(self, expert):
-        start = self.native.bounds[expert]
-        return slice(start, start + self.calibrated[expert])
 
     def natural(self, expert):
         part = self.native.part(expert)
@@ -340,7 +307,7 @@ class ExpertBank:
             tensor.cpu().numpy() for tensor in (n.rows, n.gamma, r.rows, r.gamma, r.ranks)]
         first_rank = self.top_k + 1
         for expert in range(self.experts):
-            first, extra = self._calibration_part(expert), r.part(expert)
+            first, extra = n.part(expert), r.part(expert)
             fields = natural[first], scales[first], near[extra], near_scales[extra], ranks[extra]
             digest = xxhash.xxh3_128()
             for value in fields:
@@ -808,10 +775,6 @@ class CausalPass:
     each Hessian is accumulated once and encoded once per codebook. With no outputs the pass is
     the source forward alone: no Hessian is accumulated and nothing is encoded.
 
-    ``held_out`` (``(calibration records, row stride)``) marks the adapter's records after the first ones as held out:
-    they are replayed, but enter no Hessian and no expert's selection, and every stride-th of their core input rows
-    goes to the codecs that choose their core input scales there (``encode.gates_input_scales``).
-
     ``reply_ref`` (a ``reply_ref.LayerSums``) takes each routed decoder layer's ``DownInputMean``, accumulated as the
     experts are replayed and saved before the layer seals.
 
@@ -830,7 +793,7 @@ class CausalPass:
     """
 
     def __init__(self, adapter, prefetcher, journal, outputs, *, contract, profile, device,
-                 workers=None, cache=None, witness=False, hooks=None, held_out=None, reply_ref=None, carried=None,
+                 workers=None, cache=None, witness=False, hooks=None, reply_ref=None, carried=None,
                  mix_room=0, attention_in_memory=False, beside_encode=False):
         self.adapter, self.prefetcher, self.journal = adapter, prefetcher, journal
         self.outputs, self.mix_room = tuple(outputs), mix_room
@@ -858,11 +821,7 @@ class CausalPass:
                 raise ValueError(f"packages of one codebook and width must differ in their scales: {group}")
         self.targets = tuple(encoding.ExpertTarget(output.key, output.codec, output.expert_bits)
                              for output in self.outputs if self.encodes[output.key] == output.key)
-        if held_out is None and any(map(encoding.gates_input_scales, self.codecs)):
-            raise ValueError("a codebook that chooses its core input scales needs held-out records")
-        if held_out is not None and cache is not None:
-            raise ValueError("the Hessian cache holds no held-out rows")
-        self.held_out, self.reply_ref, self.carried = held_out, reply_ref, carried
+        self.reply_ref, self.carried = reply_ref, carried
         self.contract, self.profile = contract, profile
         self.device = torch.device(device)
         self.workers = profile.workers if workers is None else workers
@@ -877,8 +836,7 @@ class CausalPass:
             torch.cuda.empty_cache()
 
     def _accumulator(self, width):
-        accumulator = self.contract.accumulator(width, self.device)
-        return accumulator if self.held_out is None else HeldOutRows(accumulator, *self.held_out)
+        return self.contract.accumulator(width, self.device)
 
     def _hook(self, name, **fields):
         if name in self.hooks:
@@ -925,7 +883,7 @@ class CausalPass:
         evidence["modules"][f"{codec}:{name}"] = self.journal.packed(f"{codec}:{name}", tensors)
 
     def captures(self, module, context, evidence):
-        """Run the unit's core forward: ``CoreEncodes``'s captures, each ``(modules, raw Hessian, widths, held-out rows)``."""
+        """Run the unit's core forward: ``CoreEncodes``'s captures, each ``(modules, raw Hessian, widths)``."""
         captures = []
         for capture in self.adapter.stages(module, context):
             if not self.outputs:
@@ -934,15 +892,12 @@ class CausalPass:
             width = next(iter(capture.modules.values())).shape[1]
             key = self.journal.upstream_key("+".join(names))
             raw = self.cache.get(key, width, self.device) if self.cache else None
-            rows = None
             if raw is None:
                 accumulator = capture.hessian
                 if accumulator is None:
                     accumulator = self._accumulator(width)
                     for record in capture.rows():
                         accumulator.add(record)
-                if self.held_out is not None:
-                    rows, accumulator = accumulator.rows(), accumulator.accumulator
                 raw = raw_hessian(accumulator)
                 del accumulator
                 if self.cache:
@@ -951,8 +906,8 @@ class CausalPass:
                 raise ValueError("core projections cannot use expert recovery rows")
             if self.witness:
                 evidence["hessians"]["+".join(names)] = hessian_witness(raw)
-            captures.append((capture.modules, raw, tuple(capture.widths), rows))
-            del capture, raw, rows
+            captures.append((capture.modules, raw, tuple(capture.widths)))
+            del capture, raw
         return captures
 
     @torch.inference_mode()
@@ -1043,7 +998,6 @@ class CausalPass:
                     self._release_cached()
                 bank = ExpertBank(adapter.routes(module, context), experts=spec.count, device=self.device,
                                   minimum=self.contract.min_expert_rows if self.outputs else 0,
-                                  calibration_batches=None if self.held_out is None else self.held_out[0],
                                   inputs=placed, **routed)
             timing.mark("routes_ns")
             if core is not None:

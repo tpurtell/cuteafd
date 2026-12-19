@@ -156,14 +156,13 @@ def prompts(counts=PROMPTS, seed=3):
 # the codebook (``OFFSETS``). MCG and MUL1 store their multiplier; FITQ stores its width as its marker
 # and a per-row ``fitq_srow``, as the MC format defines them. ``refit_scales`` (not for FITQ, as in the fork) changes
 # only ``svh`` and lowers the reported error; ``plain_scales`` also returns the plain tensor and error fields, as the
-# fork does. FITQ's ``fitq_input_scales`` shows in ``suh``; ``held_out_errors`` prefers it for a weight whose first
-# entry is positive. ``CALLS`` counts the encodes.
+# fork does. FITQ's ``suh`` holds signs alone. ``CALLS`` counts the encodes.
 
 CALLS = collections.Counter()
 
 
 def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, refit_scales=0, plain_scales=False,
-                        fitq_input_scales=False, rotation=None, fitq_keep=None):
+                        rotation=None, fitq_keep=None):
     CALLS[codebook, bits] += 1
     if refit_scales and codebook == "fitq":
         raise ValueError("FITQ always refits its row scales")
@@ -185,7 +184,7 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, ref
         inputs // 16, stored // 16, bits * 16)
     svh = torch.zeros(stored, dtype=torch.float16)
     svh[:outputs] = scale
-    suh = torch.full((inputs,), 2.0 if fitq_input_scales else 1.0, dtype=torch.float16)
+    suh = torch.ones(inputs, dtype=torch.float16)
     packed = dict(trellis=trellis, suh=suh, svh=svh)
     if codebook == "fitq":           # sign records carry the rotation block widths
         packed.update(suh=suh.reshape(-1, rotation[0]), svh=svh.reshape(-1, rotation[1]))
@@ -207,13 +206,6 @@ def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, ref
 def quantize_projections(items, *, bits, seed, sigma, device, codebook, max_batch, **options):
     return [quantize_projection(weight, raw, bits=bits, seed=seed, sigma=sigma, device=device, codebook=codebook,
                                 **options) for weight, raw in items]
-
-
-def held_out_errors(weight, packed, rows):
-    if rows.ndim != 2 or rows.shape[1] != weight.shape[1]:
-        raise ValueError("held-out rows of another projection")
-    gain = packed["suh"].flatten()[0] == 2 and weight.flatten()[0] > 0
-    return (.5, .5) if gain else (1.0, 1.0)
 
 
 def reconstruct(packed, shape, *, device="cpu", dtype=torch.bfloat16, codebook="mul1"):
@@ -253,7 +245,6 @@ def install(set_attribute=setattr):
     stubs = {"utils.glm5_core": SimpleNamespace(quantize_projection=quantize_projection,
                                                 quantize_projections=quantize_projections),
              "utils.kimi_k3_core_format": SimpleNamespace(reconstruct_core_projection=reconstruct)}
-    set_attribute(real("exllamav3.modules.quant.exl3_lib.fitq"), "held_out_errors", held_out_errors)
     set_attribute(fork, "fork_module", lambda name: stubs.get(name) or real(name))
     set_attribute(fork, "codebook", Codebook)
 
@@ -269,15 +260,13 @@ MANIFEST = dict(dataset=dict(repo_id="wrldsuksgo2mars/agentic-quant-panel-v3", r
                 components=dict(agentic=dict(count=len(PROMPTS), tokens=sum(PROMPTS))))
 
 
-def write_recipe(path, snapshot, output, *, codebook="mul1", codebooks=None, minimum=64, refit_scales=0, rotation=None,
-                 input_scales=None):
+def write_recipe(path, snapshot, output, *, codebook="mul1", codebooks=None, minimum=64, refit_scales=0, rotation=None):
     # A codebook name, or a {codebook, expert_bits} table (TOML inline table) for another expert width.
     codebooks = "[" + ", ".join(json.dumps(entry) if isinstance(entry, str) else
                                 "{" + ", ".join(f"{key} = {json.dumps(value)}" for key, value in entry.items()) + "}"
                                 for entry in (codebooks or [codebook])) + "]"
     path.write_text((f"refit_scales = {refit_scales}\n" if refit_scales else "")
-                    + (f"rotation = {json.dumps(rotation)}\n" if rotation is not None else "")
-                    + (f"input_scales = {json.dumps(input_scales)}\n" if input_scales is not None else "") + f"""adapter = "glm5_flash"
+                    + (f"rotation = {json.dumps(rotation)}\n" if rotation is not None else "") + f"""adapter = "glm5_flash"
 source = "{snapshot}"
 codebooks = {codebooks}
 expert_bits = 4

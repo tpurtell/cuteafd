@@ -22,7 +22,7 @@ Quants are made by **MCQ** (`quantization/mcq/`), one streaming pipeline for eve
 
 ## 1. Recipe file
 
-One TOML file decides the output. It has exactly these keys, plus the optional `refit_scales`, `long_context`, `rotation`, `input_scales`, `expert_widths` and `expert_target` (`quantization/README.md`, `mcq/cli.py`); anything else is refused
+One TOML file decides the output. It has exactly these keys, plus the optional `refit_scales`, `long_context`, `rotation`, `expert_widths` and `expert_target` (`quantization/README.md`, `mcq/cli.py`); anything else is refused
 (`cli.py` `Recipe`).
 
 | Key | Meaning |
@@ -39,7 +39,6 @@ One TOML file decides the output. It has exactly these keys, plus the optional `
 | `refit_scales` | Optional, default 0 (off). Rounds of the fork's refit of the stored scales once the codes are fixed, for `mcg` and `mul1` (`fitq` always refits and is written once). When set, each of their packages is written twice from the same encodes: without the refit (the package an off run writes, byte for byte outside its provenance) and with it, named `...-K<bits>-REFIT-MC`. Only the scale tensors differ |
 | `long_context` | Optional, default `"full"`: long-context records whole. Refused for an adapter that does not declare `whole_documents`. `"windowed"` (2,048-token windows) only reproduces an older quant from its pinned recipe |
 | `rotation` | Optional, `fitq` only, default `"128"`. `"wide"` rotates each input over the largest power of two in its width, at most 4,096, except the inputs a tensor-parallel layout would split, which the adapter names (`split_inputs`). Refused for an adapter that does not declare them |
-| `input_scales` | Optional, `fitq` only, default `"gated"`: a core matrix stores its own input-channel scales where they help on held-out rows. `"signs"` stores signs alone in the core too |
 | `[numerics]` | `covariance` and `host_class` are required. `covariance = "fp32-products-k128-fp64-sum-fp32-storage-v1"`; `host_class` is `gb10` or `rtx` |
 
 The MC contract the recipe selects:

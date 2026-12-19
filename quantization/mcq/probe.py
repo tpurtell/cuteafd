@@ -122,8 +122,7 @@ class _Memory:
 
 
 class _Probe:
-    def __init__(self, adapter_class, source, records, work, *, outputs, contract, profile, device, workers, held_out,
-                 options):
+    def __init__(self, adapter_class, source, records, work, *, outputs, contract, profile, device, workers, options):
         self.source, self.work, self.device = source, Path(work), torch.device(device)
         self.contract, self.workers = contract, workers
         rows = [torch.as_tensor(row, dtype=torch.int64).reshape(-1) for row in records]
@@ -135,11 +134,9 @@ class _Probe:
         reference = adapter_class(source, [], **options).reference_tokens
         self.short = adapter_class(source, [made_up(reference)], **options)
         self.long = adapter_class(source, [made_up(length) for length in lengths], **options)
-        # One of the two long records stands for the held-out ones, whose core inputs a codebook may keep.
-        marks = None if held_out is None else (len(lengths) - 1, held_out[1])
         journal = journaling.Journal(self.work / "journal", self.work / "output", dict(probe=source.identity()), [])
         self.causal = calibrate.CausalPass(self.long, None, journal, outputs, contract=contract, profile=profile,
-                                           device=self.device, workers=workers, held_out=marks)
+                                           device=self.device, workers=workers)
         self.units = first_units(self.long)
         self.decoder = self.long.units()[1:1 + self.long.layers]
         routed = [unit for unit in self.units if self.long.expert_groups(unit) is not None]
@@ -285,8 +282,8 @@ class _Probe:
                           for name, weight in modules.items()), reverse=True)[:2]
         jobs = []
         for _, index, name in largest:
-            modules, raw, widths, rows = captures[-index]
-            jobs.append(({name: modules[name]}, raw, widths, rows))
+            modules, raw, widths = captures[-index]
+            jobs.append(({name: modules[name]}, raw, widths))
         if not jobs:
             return None
         reserve = (calibrate.ExpertBank.device_bytes(**self._bank_geometry(self.long.expert_groups(self.widest)))
@@ -328,12 +325,12 @@ class _Probe:
 
 
 @torch.inference_mode()
-def run(adapter_class, source, records, root, *, outputs, contract, profile, device, workers, held_out=None,
-        options=None, binding=None):
+def run(adapter_class, source, records, root, *, outputs, contract, profile, device, workers, options=None,
+        binding=None):
     """Probe every layer kind and write ``ROOT/probe.json``; a refusal raises and leaves no receipt.
 
-    ``records`` are the token rows of the whole pass, held-out ones included; ``outputs`` and ``held_out`` are the run's
-    (``calibrate.CausalPass``; the sinks are not used). ``binding`` is what the caller requires to be unchanged for the
+    ``records`` are the token rows of the whole pass; ``outputs`` are the run's (``calibrate.CausalPass``; the sinks
+    are not used). ``binding`` is what the caller requires to be unchanged for the
     receipt to stay valid."""
     root, device, started = Path(root), torch.device(device), time.monotonic()
     work = root / "probe"
@@ -342,7 +339,7 @@ def run(adapter_class, source, records, root, *, outputs, contract, profile, dev
     probe, rows = None, []
     try:
         probe = _Probe(adapter_class, source, records, work, outputs=outputs, contract=contract, profile=profile,
-                       device=device, workers=workers, held_out=held_out, options=options or {})
+                       device=device, workers=workers, options=options or {})
         for unit in probe.units:
             rows.append(probe.unit(unit))
             print(f"mcq: probe {json.dumps(rows[-1], sort_keys=True)}", file=sys.stderr, flush=True)

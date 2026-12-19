@@ -38,16 +38,9 @@ writes each of their packages twice from the same encodes: as an off run writes 
 `<Model>-<CODEBOOK>-K<bits>-REFIT-MC` with the refitted scales. The codes are the same bytes in both. `fitq` always
 refits its row scales and is written once.
 
-With `fitq` in the recipe, `run` also replays the panel's held-out records after the calibration records. They enter no
-Hessian and no expert's selection. Each core matrix is encoded with input signs alone and with its own input-channel
-scales in `suh`, and up to about 32,000 held-out input rows score both encodes, with exact inputs and with the engine's
-int8 prefill step. The scales stay only if they lower the exact error and do not raise the int8 one.
-`per-module-errors.csv` records both encodes' errors (`input_scale_gate`) and the choice (`fitq_input_scales`).
-Routed experts always store signs alone.
-
-`input_scales = "signs"` (`fitq` only; the default is `"gated"`, as above) stores the input signs alone in the core too: one
-encode per core matrix, and `run` replays no held-out records for this choice. The few it carries for its check of the first
-layers ("GPU memory", below) stay.
+`fitq` stores the input signs alone in `suh` (exactly +-1) in every matrix, core and routed experts: FITQ has no
+per-channel input scales, and the pinned fork refuses a `suh` that is not +-1. A recipe that still sets the removed
+`input_scales` key is refused as an unknown key.
 
 `rotation = "wide"` (`fitq` only; the default is `"128"`) rotates each matrix's input over the largest power of two that
 divides its width, at most 4,096, instead of in blocks of 128. Inputs that a tensor-parallel layout would split across GPUs stay at

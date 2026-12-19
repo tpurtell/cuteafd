@@ -103,20 +103,16 @@ class ForkCodec:
     The marker, the code name for a width and any extra tensors come from the registry entry. With ``refit_scales``
     (rounds of the fork's scale refit once the codes are fixed) every encode also returns the plain scales, so that one
     encode writes the package with the refit and the one without it (``package_tensors``). FITQ always refits its row
-    scales and takes no rounds (``always_refits``): it has one package. Its ``suh`` holds the input signs alone, the
-    same for every routed expert of a layer. A core projection may store its own input-channel scales in ``suh``:
-    ``encode_gated`` keeps them only where held-out rows show a gain (``gates_input_scales``), and never with
-    ``input_scales="signs"``.
+    scales and takes no rounds (``always_refits``): it has one package. Its ``suh`` holds the input signs alone in every
+    matrix (FITQ has no input-channel scales), the same for every routed expert of a layer.
 
     A codebook that states its rotation (``states_rotation``: FITQ) encodes each projection at the block widths the
     pass's ``rotation`` policy gives it (``rotation.py``, by name and geometry); the others take none.
     """
 
-    def __init__(self, name, *, seed=SEED, sigma=SIGMA, refit_scales=0, rotation=rotating.NARROW,
-                 input_scales="gated"):
+    def __init__(self, name, *, seed=SEED, sigma=SIGMA, refit_scales=0, rotation=rotating.NARROW):
         self.name, self.seed, self.sigma = name, seed, sigma
         self.codebook = fork.codebook(name)
-        self.gates_input_scales = self.codebook.marker_suffix == "fitq" and input_scales == "gated"
         self.options = {"refit_scales": refit_scales, "plain_scales": True} if refit_scales else {}
         if self.codebook.marker_suffix == "fitq":
             self.options["fitq_keep"] = FITQ_BEAM
@@ -139,25 +135,12 @@ class ForkCodec:
         outputs, inputs = weight.shape
         return self.rotation("" if name is None else name, inputs, (outputs + 127) // 128 * 128)
 
-    def encode(self, weight, raw, bits, device, *, name=None, **options):
+    def encode(self, weight, raw, bits, device, *, name=None):
         with _open_encode([name], bits):
             packed, metrics, evidence = fork.fork_module("utils.glm5_core").quantize_projection(
                 weight, raw, bits=bits, seed=self.seed, sigma=self.sigma, device=str(device), codebook=self.name,
-                rotation=self.widths(name, weight), **self.options, **options)
+                rotation=self.widths(name, weight), **self.options)
         return packed, self._record(metrics, evidence, bits)
-
-    def encode_gated(self, weight, raw, bits, device, rows, *, name=None):
-        """One core projection with signs alone and with its own input scales, both scored on the same held-out input
-        ``rows`` with exact inputs and with the engine's int8 prefill step. The scales stay only if they lower the
-        exact error and do not raise the int8 one."""
-        score = fork.fork_module("exllamav3.modules.quant.exl3_lib.fitq").held_out_errors
-        signs, own = (self.encode(weight, raw, bits, device, name=name, **options)
-                      for options in ({}, {"fitq_input_scales": True}))
-        errors = [score(weight, packed, rows) for packed, _ in (signs, own)]
-        packed, record = own if errors[1][0] < errors[0][0] and errors[1][1] <= errors[0][1] else signs
-        record["input_scale_gate"] = dict(rows=len(rows), **{name: dict(zip(("exact", "int8"), pair))
-                                                            for name, pair in zip(("signs", "own"), errors)})
-        return packed, record
 
     def encode_many(self, items, bits, device, *, names=None):
         """The fork's ``quantize_projections``: bit-identical to ``encode`` in order; a codebook with a
@@ -200,19 +183,10 @@ class ProjectionEncoding:
     metrics: dict[int, dict]
 
 
-def gates_input_scales(codec):
-    return getattr(codec, "gates_input_scales", False)
-
-
-def _encode_width(name, weight, raw, device, codec, width, rows=None):
+def _encode_width(name, weight, raw, device, codec, width):
     if not codec.supports(width):
         raise ValueError(f"codebook {codec.name} does not support K{width}")
-    if gates_input_scales(codec):
-        if rows is None:
-            raise ValueError(f"{name}: codebook {codec.name} chooses its core input scales on held-out rows")
-        packed, record = codec.encode_gated(weight, raw, width, device, rows, name=name)
-    else:
-        packed, record = codec.encode(weight, raw, width, device, name=name)
+    packed, record = codec.encode(weight, raw, width, device, name=name)
     return _checked(name, weight, codec, width, packed, record)
 
 
@@ -300,8 +274,7 @@ _COST = {"fitq": 3.0}
 class CoreEncodes:
     """Every encode of a unit's core captures, started together.
 
-    ``captures`` is ``[(modules, raw, widths, rows)]``: each capture's modules share its raw Hessian and its held-out
-    input rows (None without a codec that ``gates_input_scales``). Each
+    ``captures`` is ``[(modules, raw, widths)]``: each capture's modules share its raw Hessian. Each
     (codebook, module, width) is one encode of the source weight and that Hessian, independent of
     every other, so the schedule never changes a byte. On a device that admits two at once they run on two
     slot threads and CUDA streams from construction, largest first onto the less loaded slot, while the
@@ -314,9 +287,9 @@ class CoreEncodes:
 
     def __init__(self, captures, device, *, codecs, parallel=None, reserve=0):
         self.device = device = torch.device(device)
-        self.captures = [(modules, tuple(widths)) for modules, _, widths, _ in captures]
-        self.jobs = [(index, (name, weight, raw, device, codec, width, rows))
-                     for index, (modules, raw, widths, rows) in enumerate(captures)
+        self.captures = [(modules, tuple(widths)) for modules, _, widths in captures]
+        self.jobs = [(index, (name, weight, raw, device, codec, width))
+                     for index, (modules, raw, widths) in enumerate(captures)
                      for codec in codecs for name, weight in modules.items() for width in widths]
         self.codecs = tuple(codecs)
         if parallel is None:
@@ -352,7 +325,7 @@ class CoreEncodes:
             self.jobs = self._out = None       # no result is wanted: drop the Hessians
 
     def _cost(self, job):
-        _, (_, weight, _, _, codec, _, _) = self.jobs[job]
+        _, (_, weight, _, _, codec, _) = self.jobs[job]
         return weight.numel() * _COST.get(codec.name, 1.0)
 
     def _lane(self, lane, ready):
@@ -386,8 +359,8 @@ class CoreEncodes:
                     raise value
             encoded = [{codec.name: {name: ProjectionEncoding({}, {}) for name in modules} for codec in self.codecs}
                        for modules, _ in self.captures]
-            for (index, (name, _, _, _, codec, width, _)), (_, (packed, record)) in zip(self.jobs, self._out,
-                                                                                      strict=True):
+            for (index, (name, _, _, _, codec, width)), (_, (packed, record)) in zip(self.jobs, self._out,
+                                                                                   strict=True):
                 encoded[index][codec.name][name].packed[width] = packed
                 encoded[index][codec.name][name].metrics[width] = record
         finally:
@@ -397,21 +370,21 @@ class CoreEncodes:
 
 
 @torch.inference_mode()
-def encode_projections(modules, raw, device, *, codecs, widths, parallel=None, rows=None):
+def encode_projections(modules, raw, device, *, codecs, widths, parallel=None):
     """Every projection of one capture, at every width, in every codebook, from one raw Hessian.
 
     ``modules`` maps names to source weights that share the Hessian's input. Returns
     ``{codebook: {name: ProjectionEncoding}}`` (``CoreEncodes`` of one capture: on a device that admits
     two at once, two CUDA streams, bit-exact with serial).
     """
-    return next(CoreEncodes([(modules, raw, widths, rows)], device, codecs=codecs, parallel=parallel).results())[1]
+    return next(CoreEncodes([(modules, raw, widths)], device, codecs=codecs, parallel=parallel).results())[1]
 
 
-def encode_capture(modules, raw, device, *, codecs, widths=(8, 6), parallel=None, rows=None):
+def encode_capture(modules, raw, device, *, codecs, widths=(8, 6), parallel=None):
     """A core capture: every width of every module and codebook from one raw Hessian."""
     if raw.get("identity_rows", 0) != 0:
         raise ValueError("core projections cannot use expert recovery rows")
-    return encode_projections(modules, raw, device, codecs=codecs, widths=tuple(widths), parallel=parallel, rows=rows)
+    return encode_projections(modules, raw, device, codecs=codecs, widths=tuple(widths), parallel=parallel)
 
 
 @dataclass
@@ -560,16 +533,14 @@ def fit_group(bank, experts, weights, *, spec, math, codecs, contract, buffers, 
 @torch.inference_mode()
 def replay_expert(bank, expert, weights, *, math, buffers, workspace, means=None):
     """The source expert's outputs on its natural rows, for the ordered routed sum. ``means`` (a
-    ``calibrate.DownInputMean``) takes the down_proj input of the calibration rows, which lead the natural ones."""
+    ``calibrate.DownInputMean``) takes the down_proj input of those rows."""
     rows, _ = bank.natural(expert)
     if not len(rows):
         return
-    left = bank.calibrated[expert]
     for chunk in bank.chunks(rows, buffers.gather, native_buffer=buffers.native):
         activation = math.down_input(chunk, weights, workspace)
-        if means is not None and left > 0:
-            means.add(expert, activation[:left])
-            left -= len(activation)
+        if means is not None:
+            means.add(expert, activation)
         yield math.down(activation, weights, workspace)
 
 

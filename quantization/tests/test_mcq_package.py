@@ -791,7 +791,7 @@ def test_every_command_resolves_a_bare_cuda_to_an_indexed_device(tmp_path, monke
 
         def read_plan(self, unit):
             return []
-    for name, value in (("_source", None), ("_pass", (None, None, [], {}, None, Adapter(None, []))), ("_identity", {}),
+    for name, value in (("_source", None), ("_pass", (None, None, [], {}, Adapter(None, []))), ("_identity", {}),
                         ("_options", {}), ("_admit_memory", None)):
         monkeypatch.setattr(cli, name, lambda *args, value=value, **options: value)
     monkeypatch.setattr(cli.profiles, "limit_gpu", lambda device, share: seen.append((str(device), share)))

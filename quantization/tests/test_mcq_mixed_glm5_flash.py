@@ -47,7 +47,7 @@ def start(base, name, snapshot, widths, **options):
     root, output = base / name, base / f"{name}-output"
     (root / "corpus").mkdir(parents=True, exist_ok=True)
     (root / "corpus/manifest.json").write_text(json.dumps(tiny.MANIFEST, sort_keys=True))
-    path = tiny.write_recipe(base / f"{name}.toml", snapshot, output, codebook="fitq", rotation="wide", input_scales="signs")
+    path = tiny.write_recipe(base / f"{name}.toml", snapshot, output, codebook="fitq", rotation="wide")
     text = path.read_text()
     path.write_text(f"expert_widths = {json.dumps(widths)}\nexpert_target = 3.25\n" + text)
     recipe = cli.Recipe.load(path)

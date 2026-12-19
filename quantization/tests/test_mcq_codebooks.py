@@ -151,12 +151,12 @@ def test_the_recipe_lists_its_codebooks(snapshot, tmp_path):
 
 # One pass, three packages, through the CLI functions.
 
-def complete(base, snapshot, codebooks, workers, refit_scales=0, input_scales=None):
+def complete(base, snapshot, codebooks, workers, refit_scales=0):
     """A complete run: (recipe, root, output parent, result, the tool record it ran under). The probe's encodes are made
     before it, and ``tiny.CALLS`` counts the run's alone."""
     root, output = base / "root", base / "output"
     recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, output, codebooks=list(codebooks),
-                                               refit_scales=refit_scales, input_scales=input_scales))
+                                               refit_scales=refit_scales))
     with pytest.MonkeyPatch.context() as patch:
         # The container sees no Git metadata of a worktree: the run records the commit it is told.
         patch.setenv("MCQ_TOOL_COMMIT", TOOL_COMMIT)
@@ -322,74 +322,33 @@ def normalized(document, *, files=()):
     return document
 
 
-def test_the_fitq_core_keeps_input_scales_per_matrix_and_routed_experts_store_signs(triple, snapshot):
-    """The run takes the panel's held-out records for the gate: each core projection stores its own scales where the
-    held-out errors favour them (the stand-in's rule), signs elsewhere; routed experts always store signs."""
-    _, root, output, _, _ = triple
-    adapter, plan = plan_of(snapshot, "fitq")
-    units = {module.name: unit for unit in adapter.units() for module in adapter.modules(unit)}
-    with (output / NAMES["fitq"] / "per-module-errors.csv").open(newline="") as file:
-        gates = {(row["module"], int(row["bits"])): row["input_scale_gate"] for row in csv.DictReader(file)}
-    kept = collections.Counter()
+def test_every_fitq_matrix_stores_signs_alone_and_the_errors_name_no_input_scales(triple, snapshot):
+    """FITQ has no input-channel scales: every ``suh`` of the package, core and routed experts, is +-1, and the
+    per-module errors carry no input-scale field."""
+    _, _, output, _, _ = triple
+    _, plan = plan_of(snapshot, "fitq")
+    seen = collections.Counter()
     for entry in plan.entries.values():
         module, suffix = entry.name.rsplit(".", 1)
         if suffix != "suh" or module not in plan.modules:
             continue
         values = np.frombuffer(stored_bytes(output / NAMES["fitq"], plan, entry), dtype="<f2")
-        expert = plan.modules[module].expert
-        kept[expert, float(values[0])] += 1
-        assert (values == values[0]).all()
-        for bits in plan.modules[module].bits:
-            assert bool(gates[module, bits]) is not expert
-            if not expert:
-                gate = json.loads(gates[module, bits])
-                # The drafter pairs each position with the next token: one row fewer per prompt.
-                shifted = sum(tiny.PROMPTS) - adapter.tokens(units[module])
-                assert shifted in (0, len(tiny.PROMPTS))
-                assert gate["rows"] == sum(tiny.HELDOUT) - (len(tiny.HELDOUT) if shifted else 0)
-                assert (gate["own"]["exact"] < 1) == (values[0] == 2)
-    assert kept[False, 2.0] and kept[False, 1.0] and kept[True, 1.0] and not kept[True, 2.0]
-
-
-def test_the_recipe_names_signs_only_in_its_identity_and_takes_it_for_fitq_alone(tmp_path, snapshot):
-    path = tmp_path / "recipe.toml"
-
-    def load(**options):
-        return cli.Recipe.load(tiny.write_recipe(path, snapshot, tmp_path / "output", **options))
-    gated = load(codebook="fitq")
-    assert gated.input_scales == "gated" and "input_scales" not in gated.identity()
-    assert load(codebook="fitq", input_scales="gated").identity() == gated.identity()
-    signs = load(codebook="fitq", input_scales="signs")
-    assert signs.identity() == dict(gated.identity(), input_scales="signs")
-    source = sourcing.SnapshotSource(snapshot)
-    assert [cli.packages(recipe, source, tmp_path)[0].codec().gates_input_scales for recipe in (gated, signs)] == [True, False]
-    with pytest.raises(ValueError, match="input_scales is one of"):
-        load(codebook="fitq", input_scales="own")
-    with pytest.raises(ValueError, match="mul1 has no input scales"):
-        cli.packages(load(codebooks=["fitq", "mul1"], input_scales="signs"), source, tmp_path)
-
-
-def test_a_signs_only_pass_stores_signs_everywhere_and_encodes_the_core_once(snapshot, singles, tmp_path):
-    """No held-out record is replayed, the Hessians are the gated pass's, and only the core ``suh`` differ."""
-    _, root, output, _, _ = complete(tmp_path, snapshot, ("fitq",), workers=1, input_scales="signs")
-    calls = collections.Counter(tiny.CALLS)
-    _, gated_root, gated_output, _, _ = singles["fitq"]
-    _, plan = plan_of(snapshot, "fitq")
-    core = [module for module in plan.modules.values() if not module.expert]
-    assert [calls["fitq", bits] for bits in (8, 6)] == [sum(bits in module.bits for module in core) for bits in (8, 6)]
-    changed = set()
-    for entry in plan.entries.values():
-        ours, theirs = (stored_bytes(base / NAMES["fitq"], plan, entry) for base in (output, gated_output))
-        if entry.name.endswith(".suh"):
-            assert (np.frombuffer(ours, dtype="<f2") == 1).all(), entry.name
-        if ours != theirs:
-            changed.add(entry.name)
-    assert changed and all(name.endswith(".suh") and not plan.modules[name[:-4]].expert for name in changed)
+        assert (np.abs(values) == 1).all(), entry.name
+        seen[plan.modules[module].expert] += 1
+    assert seen[False] and seen[True]
     with (output / NAMES["fitq"] / "per-module-errors.csv").open(newline="") as file:
-        assert not any(row.get("input_scale_gate") for row in csv.DictReader(file))
-    for path in sorted((root / "journal/layers").iterdir()):
-        ours, theirs = (json.loads((base / "journal/layers" / path.name).read_text())["evidence"] for base in (root, gated_root))
-        assert all(ours.get(key) == theirs.get(key) for key in ("hessians", "routes", "route_rows"))
+        assert not any("input_scale" in field for field in csv.DictReader(file).fieldnames)
+
+
+def test_a_recipe_that_still_sets_input_scales_is_refused_as_an_unknown_key(tmp_path, snapshot):
+    path = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebook="fitq")
+    recipe = cli.Recipe.load(path)
+    assert "input_scales" not in recipe.identity() and not hasattr(recipe, "input_scales")
+    base = path.read_text()
+    for value in ('"signs"', '"gated"'):
+        path.write_text(f"input_scales = {value}\n" + base)
+        with pytest.raises(ValueError, match="unknown recipe key input_scales"):
+            cli.Recipe.load(path)
 
 
 def test_each_package_is_what_a_single_codebook_run_writes(triple, singles):

@@ -117,9 +117,9 @@ class Math:
 class Adapter:
     name = "synthetic"
 
-    def __init__(self, source, taps=False, held_out=()):
+    def __init__(self, source, taps=False):
         self.inventory = source.inventory()
-        self.prompts = [*tokens(), *held_out]
+        self.prompts = tokens()
         self.taps = taps       # feed the core Hessian during the forward (``Capture.hessian``)
 
     def units(self):
@@ -248,14 +248,14 @@ def identity(source, contract, codecs=(Codec(),)):
 
 
 def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hooks=None, codecs=(Codec(),),
-        taps=False, held_out=(), stride=1, reply_ref=False, carried=False):
+        taps=False, reply_ref=False, carried=False):
     """Run or resume the synthetic quant under ``root``, one output per codec in ``root/output/<name>``.
-    ``held_out`` prompts follow the calibration prompts. ``reply_ref`` saves the reply-reference sums under
+    ``reply_ref`` saves the reply-reference sums under
     ``root/reply-ref/layers``, as the CLI does. ``carried`` takes ``CARRIED`` beside the pass (``heldout.Carried``).
     ``kill=(unit, groups)`` dies mid-layer."""
     root = Path(root)
     source = sourcing.SnapshotSource(snapshot)
-    adapter = Adapter(source, taps=taps, held_out=held_out)
+    adapter = Adapter(source, taps=taps)
     contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=64)
     journal = journaling.Journal(root / "journal", root / "output", identity(source, contract, codecs),
                                  files(codecs))
@@ -277,7 +277,7 @@ def run(root, snapshot, *, workers=1, kill=None, ram_bytes=None, cache=True, hoo
             contract=contract,
             profile=profiles.profile("gb10"), device="cpu", workers=workers, witness=True, hooks=hooks,
             cache=calibrate.CoreHessianCache(root / "hessians") if cache else None,
-            held_out=(len(PROMPTS), stride) if held_out else None, reply_ref=sums,
+            reply_ref=sums,
             carried=heldout.Carried(carried_adapter(source), journal, root / "heldout", "cpu") if carried else None).run()
         stats = prefetcher.stats()
     journal.close()

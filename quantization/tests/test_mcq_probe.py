@@ -36,8 +36,8 @@ def test_it_holds_the_full_input_bank_and_a_few_expert_groups_whatever_the_numbe
         return stages(self, module, context, evidence)
     monkeypatch.setattr(calibrate.CausalPass, "captures", captures)
     report = cli.probe(recipe, root, device="cpu", workers=1, budgets=tiny.BUDGETS)
-    # The corpus as the run holds it: FITQ keeps the held-out records in the same bank.
-    rows = [len(row["input_ids"]) for split in ("calibration", "heldout") for row in tiny.records(root, recipe, split)[0]]
+    # The corpus as the run holds it: the calibration records alone.
+    rows = [len(row["input_ids"]) for row in tiny.records(root, recipe, "calibration")[0]]
     minimum = recipe.contract().min_expert_rows
     assert [row for row in banks if row[1]] == [(sum(rows), minimum)]
     count = -(-tiny.EXPERTS // 16)

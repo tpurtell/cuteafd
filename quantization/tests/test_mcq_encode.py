@@ -35,18 +35,16 @@ def raw_hessian(width, seed=1, rows=256):
     return calibrate.raw_hessian(accumulator)
 
 
-def stub_fork(monkeypatch, errors=None, held_out=None):
-    """The fork's projection entry points with a recording, deterministic stand-in. ``held_out(weight, scaled)`` is the
-    (exact, int8) error of an encode without or with its own input scales; by default they tie, so signs stay."""
+def stub_fork(monkeypatch, errors=None):
+    """The fork's projection entry points with a recording, deterministic stand-in."""
     calls = []
 
-    def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, fitq_input_scales=False,
-                            rotation=None, fitq_keep=None):
+    def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, rotation=None, fitq_keep=None):
         assert (rotation is not None) == (codebook == "fitq")      # FITQ states its rotation, the others take none
         assert fitq_keep == (1024 if codebook == "fitq" else None)                         # and one beam at every width
-        calls.append((bits, seed, sigma, device, codebook, id(raw), fitq_input_scales))
+        calls.append((bits, seed, sigma, device, codebook, id(raw)))
         packed = dict(trellis=(weight.float() * bits).to(torch.int16), svh=raw["H"].diagonal().to(torch.float16),
-                      suh=torch.full((weight.shape[1],), 2.0 if fitq_input_scales else 1.0))
+                      suh=torch.ones(weight.shape[1]))
         if codebook == "fitq":
             packed["fitq_srow"] = weight.float().abs().amax(dim=1).to(torch.float16)
         return packed, {"hessian_weighted_relative_error": (errors or {}).get(bits, 1e-5)}, {"rows": raw["count"]}
@@ -62,9 +60,7 @@ def stub_fork(monkeypatch, errors=None, held_out=None):
 
     modules = {"utils.glm5_core": SimpleNamespace(quantize_projection=quantize_projection,
                                                   quantize_projections=quantize_projections),
-               "utils.kimi_k3_core_format": SimpleNamespace(reconstruct_core_projection=reconstruct_core_projection),
-               "exllamav3.modules.quant.exl3_lib.fitq": SimpleNamespace(held_out_errors=lambda weight, packed, rows: (
-                   held_out(weight, bool(packed["suh"][0] == 2)) if held_out else (1.0, 1.0)))}
+               "utils.kimi_k3_core_format": SimpleNamespace(reconstruct_core_projection=reconstruct_core_projection)}
     monkeypatch.setattr(fork, "fork_module", lambda name: modules[name])
     monkeypatch.setattr(fork, "codebook", lambda name: SimpleNamespace(
         name=name, supports=lambda bits: bits in (4, 6, 8), code=lambda bits: f"{name}_t{bits}",
@@ -94,10 +90,8 @@ def test_fork_codec_is_generic_over_registered_codebooks(monkeypatch, name):
     codec = encode.ForkCodec(name)
     weight = torch.randn(8, 128, generator=torch.Generator().manual_seed(2)).to(torch.bfloat16)
     raw = raw_hessian(128)
-    result = encode.encode_capture({"m": weight}, raw, "cpu", codecs=(codec,), rows=torch.ones(3, 128))[name]["m"]
-    kept = [call for call in calls if not call[6]]
-    assert len(calls) == (4 if name == "fitq" else 2)                # FITQ also tries the projection's own scales
-    assert [call[:5] for call in kept] == [(8, 787, .025, "cpu", name), (6, 787, .025, "cpu", name)]
+    result = encode.encode_capture({"m": weight}, raw, "cpu", codecs=(codec,))[name]["m"]
+    assert [call[:5] for call in calls] == [(8, 787, .025, "cpu", name), (6, 787, .025, "cpu", name)]  # one encode each
     assert {call[5] for call in calls} == {id(raw)}                  # both widths from one Hessian
     assert ("fitq_srow" in result.packed[8]) == (name == "fitq")     # extra tensors pass through untouched
     record = result.metrics[6]
@@ -125,46 +119,30 @@ def test_the_scale_refit_reaches_the_fork_only_when_it_is_on(monkeypatch):
         encode.ForkCodec("fitq", refit_scales=4)
 
 
-@pytest.mark.parametrize("own,kept", [((.9, .95), True), ((.9, 1.0), True), ((.9, 1.01), False), ((1.0, .9), False),
-                                      ((1.1, .9), False)])
-def test_core_input_scales_stay_only_where_held_out_rows_show_a_gain(monkeypatch, own, kept):
-    """A projection keeps its own input scales if they lower the exact error and do not raise the int8 one, each
-    projection for itself; the record names both encodes' errors."""
-    stub_fork(monkeypatch, held_out=lambda weight, scaled: own if scaled and weight.shape[0] == 8 else (1.0, 1.0))
-    modules = {"q": torch.ones(8, 128), "k": torch.ones(16, 128)}
-    encoded = encode.encode_capture(modules, raw_hessian(128), "cpu", codecs=(encode.ForkCodec("fitq"),),
-                                    rows=torch.ones(5, 128))["fitq"]
-    for bits in (8, 6):
-        assert bool(encoded["q"].packed[bits]["suh"][0] == 2) is kept
-        assert bool((encoded["k"].packed[bits]["suh"] == 1).all())
-        assert encoded["q"].metrics[bits]["input_scale_gate"] == dict(
-            rows=5, signs=dict(exact=1.0, int8=1.0), own=dict(exact=own[0], int8=own[1]))
-    with pytest.raises(ValueError, match="on held-out rows"):
-        encode.encode_capture(modules, raw_hessian(128), "cpu", codecs=(encode.ForkCodec("fitq"),))
-
-
-def test_routed_experts_take_no_input_scales(monkeypatch):
+def test_fitq_core_and_routed_experts_pass_the_fork_no_input_scale_option(monkeypatch):
+    """FITQ stores signs alone everywhere: the codec hands the fork its beam and rotation, nothing else."""
     calls = stub_fork(monkeypatch)
     encode.ForkCodec("fitq").encode_many([(torch.ones(8, 128), raw_hessian(128))], 4, "cpu")
-    assert calls[0] == ("many", 1, encode.EXPERT_BATCH, ("fitq_keep", 1024), ("rotation", (128, 128))) and calls[1][6] is False
+    assert calls[0] == ("many", 1, encode.EXPERT_BATCH, ("fitq_keep", 1024), ("rotation", (128, 128)))
+    encoded = encode.encode_capture({"q": torch.ones(8, 128)}, raw_hessian(128), "cpu", codecs=(encode.ForkCodec("fitq"),))
+    assert len(calls) == 4 and all(bool((encoded["fitq"]["q"].packed[bits]["suh"] == 1).all()) for bits in (8, 6))
+    assert not any("input_scale" in key for bits in (8, 6) for key in encoded["fitq"]["q"].metrics[bits])
 
 
 def test_one_hessian_feeds_every_codebook_module_and_width(monkeypatch):
     calls = stub_fork(monkeypatch)
     codecs = tuple(encode.ForkCodec(name) for name in ("mcg", "mul1", "fitq"))
-    rows = torch.ones(3, 128)
     g = torch.Generator().manual_seed(3)
     modules = {name: torch.randn(8, 128, generator=g).to(torch.bfloat16) for name in ("q", "k")}
     raw = raw_hessian(128)
-    result = encode.encode_capture(modules, raw, "cpu", codecs=codecs, parallel=False, rows=rows)
-    calls = [call for call in calls if not call[6]]
+    result = encode.encode_capture(modules, raw, "cpu", codecs=codecs, parallel=False)
     assert [call[4] for call in calls] == ["mcg"] * 4 + ["mul1"] * 4 + ["fitq"] * 4
     assert [call[0] for call in calls] == [8, 6] * 6 and {call[5] for call in calls} == {id(raw)}
     assert {codebook: {name: sorted(entry.packed) for name, entry in rows.items()}
             for codebook, rows in result.items()} == {name: dict(q=[6, 8], k=[6, 8]) for name in ("mcg", "mul1", "fitq")}
     # Each codebook's result is the one it gets alone.
     for codec in codecs:
-        alone = encode.encode_capture(modules, raw, "cpu", codecs=(codec,), parallel=False, rows=rows)[codec.name]
+        alone = encode.encode_capture(modules, raw, "cpu", codecs=(codec,), parallel=False)[codec.name]
         for name in modules:
             for bits in (8, 6):
                 assert all(same_bits(alone[name].packed[bits][k], result[codec.name][name].packed[bits][k])
@@ -249,7 +227,7 @@ def test_core_encodes_of_many_captures_match_each_capture_alone():
     codecs = (synthetic.Codec(), synthetic.Codec("other", -0.3))
     g = torch.Generator().manual_seed(7)
     captures = [({f"c{index}.{name}": (torch.randn(rows, 32, generator=g) / 5).to(torch.bfloat16)
-                  for name in names}, raw_hessian(32), widths, None)
+                  for name in names}, raw_hessian(32), widths)
                 for index, (names, rows, widths) in enumerate([(("a", "b"), 24, (8, 6)), (("o",), 8, (8, 6)),
                                                                (("d",), 40, (6,))])]
     threads = set()
@@ -260,7 +238,7 @@ def test_core_encodes_of_many_captures_match_each_capture_alone():
     together = list(encode.CoreEncodes(captures, "cpu", codecs=codecs, parallel=True).results())
     assert threads == {"mcq-slot-0", "mcq-slot-1"}
     assert [list(modules) for modules, _ in together] == [list(modules) for modules, *_ in captures]
-    for (modules, raw, widths, _), (_, encoded) in zip(captures, together):
+    for (modules, raw, widths), (_, encoded) in zip(captures, together):
         alone = encode.encode_capture(modules, raw, "cpu", codecs=codecs, widths=widths, parallel=False)
         for codec in codecs:
             for name in modules:
@@ -287,7 +265,7 @@ def test_core_encodes_schedule_the_largest_first_and_raise_in_capture_order():
                 raise ValueError(f"rows {weight.shape[0]}")
             return {"w": weight.float()}, dict(hessian_weighted_relative_error=0.0)
     codec = Slow()
-    captures = [({f"m{rows}": torch.zeros(rows, 32)}, raw_hessian(32), (8,), None) for rows in (16, 64, 48, 40)]
+    captures = [({f"m{rows}": torch.zeros(rows, 32)}, raw_hessian(32), (8,)) for rows in (16, 64, 48, 40)]
     core = encode.CoreEncodes(captures, "cpu", codecs=(codec,), parallel=True)
     core.wait()
     lanes = {}
@@ -301,7 +279,7 @@ def test_core_encodes_schedule_the_largest_first_and_raise_in_capture_order():
 
 def test_core_encodes_release_their_hessians_and_slots_after_any_failure(monkeypatch):
     codec = synthetic.Codec()
-    captures = [({f"m{rows}": torch.randn(rows, 32)}, raw_hessian(32), (8,), None) for rows in (16, 64)]
+    captures = [({f"m{rows}": torch.randn(rows, 32)}, raw_hessian(32), (8,)) for rows in (16, 64)]
     # A failed encode: results() raises it and keeps no Hessian.
     failing = synthetic.Codec("failing")
     failing.encode = lambda *a, **k: (_ for _ in ()).throw(ValueError("encode"))
