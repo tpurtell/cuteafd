@@ -142,6 +142,13 @@ pub struct ContextLayout {
     dsa: bool,
 }
 
+/// Gather copies complete pages, including the BMS headers following the token records.
+/// The planner and linked program binder must accept the same physical stride.
+pub fn gather_geometry_matches(format: MlaKvLayout, geometry: &serde_json::Value) -> bool {
+    geometry["row_bytes"] == format.record_bytes() && geometry["page_rows"] == ROWS
+        && geometry["page_bytes"] == format.page_bytes(64, ROWS)
+}
+
 /// Required names are format-specific: a BF16 package cannot admit FP8 context.
 pub fn program_names(format: MlaKvLayout) -> Vec<String> {
     program_names_rows(format, ROWS)
@@ -228,9 +235,7 @@ impl ContextLayout {
                     && entries[0]["geometry"]["unit_rows"] == ROWS, "Kimi DSA context merge geometry differs");
             }
             if name.contains("paged_staging_gather") {
-                let geometry = &entries[0]["geometry"];
-                ensure!(geometry["row_bytes"] == format.record_bytes() && geometry["page_rows"] == ROWS
-                    && geometry["page_bytes"] == ROWS * format.record_bytes(),
+                ensure!(gather_geometry_matches(format, &entries[0]["geometry"]),
                     "Kimi context {name} gather geometry differs");
             }
             if name.contains("_partial") {
@@ -306,7 +311,7 @@ impl ContextLayout {
         }
         let workspace_bytes = workspace.iter().try_fold(0u64, |sum, (_, bytes)|
             sum.checked_add(*bytes as u64).context("Kimi context workspace overflow"))?;
-        let buffers = ContextBuffers { staging_unit_bytes: (ROWS * format.record_bytes()) as u64,
+        let buffers = ContextBuffers { staging_unit_bytes: format.page_bytes(64, ROWS) as u64,
             staging_unit_rows: ROWS as u64, compiled_extent: max_context as u64,
             query_row_bytes: (HEADS * 576 * 2) as u64, partial_row_bytes: (HEADS * (512 * 2 + 4)) as u64,
             candidate_row_bytes: if dsa { 2048 * 8 } else { 0 },
@@ -375,7 +380,7 @@ fn add_manifest_programs_for(manifest: &mut serde_json::Value, format: MlaKvLayo
         let programs = manifest["programs"].as_array_mut().unwrap();
         if !programs.iter().any(|p| p["name"] == name) {
             let mut geometry = if name.contains("paged_staging_gather") {
-                serde_json::json!({"row_bytes":format.record_bytes(),"page_rows":ROWS,"page_bytes":ROWS * format.record_bytes()})
+                serde_json::json!({"row_bytes":format.record_bytes(),"page_rows":ROWS,"page_bytes":format.page_bytes(64, ROWS)})
             } else {
                 serde_json::json!({"num_splits":16,"runtime_splits":true,"device_splits":true,"fixed_split_grid":16,"lse_base":2,
                     "heads_per_tile":if name.contains("_t8_") {8} else {16},
@@ -485,6 +490,40 @@ mod tests {
         let mut broken = manifest;
         broken["programs"][index]["geometry"]["heads_per_tile"] = 16.into();
         assert!(ContextLayout::from_manifest(&broken, MlaKvLayout::Bf16, 8192, 128, 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bms_gather_stages_native_pages_in_both_parity_slots() -> Result<()> {
+        let native: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-ffi/tests/fixtures/kimi_bms_wave_d_sm120.json"))?;
+        for format in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+            let mut manifest = native_manifest(serde_json::json!([8, 16, 32, 48]));
+            add_manifest_programs_for(&mut manifest, format);
+            for family in ["kimik3", "kimik31"] {
+                let name = format!("{family}_paged_staging_gather{}", format.program_suffix());
+                let gather = native["programs"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap();
+                let geometry = &gather["geometry"];
+                assert!(gather_geometry_matches(format, geometry));
+                let mut truncated = geometry.clone();
+                truncated["page_bytes"] = (ROWS * format.record_bytes()).into();
+                assert!(!gather_geometry_matches(format, &truncated));
+                if family == "kimik3" {
+                    let index = manifest["programs"].as_array().unwrap().iter().position(|p| p["name"] == name).unwrap();
+                    manifest["programs"][index] = gather.clone();
+                    let layout = ContextLayout::from_manifest(&manifest, format, 8192, 128, 3)?;
+                    let stride = geometry["page_bytes"].as_u64().unwrap();
+                    assert_eq!(layout.buffers().staging_unit_bytes, stride);
+                    let demands = layout.with_served_context(129)?.buffers().demands()?;
+                    for gpu in 0..2 {
+                        let staging = demands.iter().find(|d| d.gpu == gpu && d.group == "context staging").unwrap();
+                        assert_eq!(staging.bytes, 2 * 3 * stride);
+                    }
+                    manifest["programs"][index]["geometry"] = truncated;
+                    assert!(ContextLayout::from_manifest(&manifest, format, 8192, 128, 3).is_err());
+                }
+            }
+        }
         Ok(())
     }
 

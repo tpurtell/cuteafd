@@ -3,7 +3,7 @@
 use crate::shared::{memory::{device::{Allocation, Stream}, Tag}, peer_split::{context::ContextExchange, RankDevice}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader_kimi_k3::families::kimi_k3::context::ContextLayout;
+use cuteafd_loader_kimi_k3::families::kimi_k3::context::{gather_geometry_matches, ContextLayout};
 use std::{collections::BTreeMap, rc::Rc};
 
 #[cfg(test)]
@@ -100,8 +100,7 @@ impl<'a> Programs<'a> {
                 && combine.geometry["has_sink"] == false, "Kimi DSA context combine ABI differs");
             let name = format!("kimik31_paged_staging_gather{}", format.program_suffix());
             let gather = programs.spec(&name)?;
-            ensure!(gather.scalar_kinds == b"iii" && gather.geometry["row_bytes"] == format.record_bytes()
-                && gather.geometry["page_rows"] == 64 && gather.geometry["page_bytes"] == 64 * format.record_bytes(),
+            ensure!(gather.scalar_kinds == b"iii" && gather_geometry_matches(format, &gather.geometry),
                 "Kimi DSA context gather ABI differs");
             return Ok(Self { partial: None,
                 combine: programs.bound("kimik31_lse_combine2", &["o0", "l0", "o1", "l1", "sink", "out"] )?,
@@ -116,8 +115,7 @@ impl<'a> Programs<'a> {
         ensure!(combine.scalar_kinds == b"i" && combine.geometry["heads"] == 48
             && combine.geometry["has_sink"] == false, "Kimi context combine ABI differs");
         let gather = programs.spec(&format!("kimik3_paged_staging_gather{tag}"))?;
-        ensure!(gather.scalar_kinds == b"iii" && gather.geometry["row_bytes"] == format.record_bytes()
-            && gather.geometry["page_rows"] == 64 && gather.geometry["page_bytes"] == 64 * format.record_bytes(),
+        ensure!(gather.scalar_kinds == b"iii" && gather_geometry_matches(format, &gather.geometry),
             "Kimi context gather ABI differs");
         let mut tiles = None;
         let partial = [8, 16].map(|tile| -> Result<_> {
