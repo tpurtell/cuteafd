@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sqlite3
@@ -4039,6 +4040,12 @@ def test_dev_image_overlay_and_sdist_reproducibility_contract():
     assert '-r /tmp/qwen4_moe.requirements.txt' in dockerfile
     assert 'rm -f /tmp/qwen4_moe.requirements.txt' in dockerfile
     assert '--exclude-newer' in dockerfile
+
+    # pypcre builds from source with -march=native unless told otherwise (SIGILL on maxq,
+    # no AVX-512), and uv would reuse a cached native build: its own uncached, portable step.
+    pypcre = [step for step in re.split(r'\n(?=[A-Z]+ )', dockerfile) if '"pypcre==' in step]
+    assert len(pypcre) == 1 and pypcre[0].startswith('RUN PYPCRE_DISABLE_NATIVE_FLAGS=1 uv pip install ')
+    assert '--no-cache' in pypcre[0] and '"pypcre==0.6.6"' in pypcre[0] and '--mount=type=cache' not in pypcre[0]
 
     # Every pinned pkg==ver in qwen4_moe.requirements.txt must come from the file, never hand-copied in Dockerfile.dev.
     req_text = (ROOT / req_rel).read_text(encoding='utf-8')

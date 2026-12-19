@@ -34,10 +34,10 @@
     "distributions": 246,
     "exceptions_sha256": "6d6b9cc830d8aee6bfa8cee093830dc34ffbc036d2da8af6908a3bdac2c9355c",
     "files": 62884,
-    "installed_sha256": "6ddaf4437ef97db1c1d9c89f401b3cc6b7a0055ee76058755c3c3bcad56dd002",
+    "installed_sha256": "b18276ea6670b497ce5fc9cd301b93376d9faa0c6c491321d044d20aff29211f",
     "modified": 7,
     "no_RECORD": 5,
-    "records_sha256": "99a1ff4fe85f203185e0c983eb020b69f4c48f5abc02164bc72f1065846b31e5",
+    "records_sha256": "266f2bb0bafaf7c4d0c8d85ee8031c9e041152d30e0e5d8b92299806e327fa02",
     "unhashed": 241
   },
   "python_abi": "cpython-312-x86_64-linux-gnu",
@@ -46,9 +46,9 @@
   "source": {
     "arch": "amd64",
     "base": "nvcr.io/nvidia/pytorch:26.05-py3@sha256:ca73b4795f0d3ae27e9cd81b1b1f1b7fc6c0a129f7d51a359d2326e95af48a3d",
-    "dev_toolchain": "e924c1049d11a587",
+    "dev_toolchain": "df1d230c237fd414",
     "inputs_sha256": {
-      "docker/Dockerfile.dev": "cf7a423f3eda61a47b037d7fe581ba0c3ed75f1ccd2336dad8d263752bf9e63a",
+      "docker/Dockerfile.dev": "d83edbfb0b8ee092ca79091a4edaa8625fe73e748211ec3c24634e3d889a54f5",
       "docker/entrypoint.sh": "3fd18cc8f77d77cdda0c40e2c2a3bab6e99dfe625e58286e196244729f53bcef",
       "quantization/mcq/adapters/qwen4_moe.requirements.txt": "8ad73c5908d509cd689b41bc5383f1568883eac12945e0ed57bf490317d0ff84",
       "scripts/build/dev-toolchain.py": "f0f01f1c90c0fdabcb52cb4504bb7d8209224d8104ec9e500586cb87343e7bfb",
