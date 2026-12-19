@@ -1,5 +1,6 @@
 //! Shared native K6 resident weights and serialized-lane projection owners.
 pub mod mul1;
+pub mod mul1_prefill;
 
 use crate::shared::memory::device::{Allocation, Device};
 use anyhow::{ensure, Context, Result};

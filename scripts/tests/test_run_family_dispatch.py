@@ -3034,7 +3034,7 @@ def _deployment_plans(result: subprocess.CompletedProcess[str]) -> list[list[str
             if " plan " in line and "--deployment" in line and line.startswith("docker ")]
 
 
-@pytest.mark.parametrize("value", [None, "auto", "int8", "exact"])
+@pytest.mark.parametrize("value", [None, "auto", "int8", "exact", "core:int8,rtx:exact"])
 def test_glmf_exl3_prefill_reaches_the_plan_and_the_coordinator_alone(tmp_path, value):
     # The plan prices and refuses what the engine will run, so it gets the same value (#898). The coordinator's
     # plan seals the resolved mode into the Spark workers' selection (#830); a worker setting would be a second
@@ -3054,6 +3054,14 @@ def test_glmf_exl3_prefill_reaches_the_plan_and_the_coordinator_alone(tmp_path, 
     for launch, expected in [(serve, [f"CUTEAFD_EXL3_PREFILL={value or 'auto'}"]), *((worker, []) for worker in workers)]:
         assert [word for word in launch.replace("\\", "").split() if "CUTEAFD_EXL3_PREFILL=" in word] == expected, launch
 
+
+
+@pytest.mark.parametrize("value", ["core:int8;rtx:exact", "gpu:int8", "core:int8,"])
+def test_malformed_exl3_prefill_parts_are_refused_before_launch(tmp_path, value):
+    # The launcher checks the shape of part:mode items; the engine checks the rest.
+    result = _family_launch_result(tmp_path, GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + f"EXL3_PREFILL={value}\n")
+    assert result.returncode != 0 and "EXL3_PREFILL must be auto, int8 or exact, or part:mode items" in result.stderr, result.stderr
+    assert "cuteafd serve-glmf" not in result.stderr and "expertd-native" not in result.stderr, result.stderr
 
 @pytest.mark.parametrize("codebook,value", [("mul1", None), ("mul1", "auto"), ("mul1", "int8"), ("mul1", "exact"), (None, "int8")])
 def test_v41_exl3_prefill_reaches_the_plan_and_the_coordinator(tmp_path, codebook, value):

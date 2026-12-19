@@ -215,7 +215,8 @@ pub fn exl3_routed_prefill(catalog: &crate::OfficialV41Catalog, manifest: Option
     request: crate::plan::fitq_prefill::Request) -> Result<crate::plan::fitq_prefill::Policy> {
     use crate::plan::fitq_prefill::{Request, AUTO_INT8};
     let codebook = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?.codebook();
-    let ships_a8 = (request == Request::Int8 || request == Request::Auto && AUTO_INT8.contains(&codebook.marker_book()))
+    let routed = request.routed();
+    let ships_a8 = (routed == Request::Int8 || routed == Request::Auto && AUTO_INT8.contains(&codebook.marker_book()))
         && package_ships_a8(&exl3_rank_package(catalog, manifest, tp)?)?;
     catalog.routed_prefill(request, ships_a8)
 }

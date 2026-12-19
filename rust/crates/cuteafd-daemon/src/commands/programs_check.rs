@@ -404,7 +404,7 @@ mod tests {
 
     fn build_full_v41_manifest() -> Result<serde_json::Value> {
         let abi: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_str(include_str!(
-            "../../../cuteafd-family-deepseek-v41/src/families/deepseek_v41/testdata/v41_core_abi.json"
+            "../../../cuteafd-daemon-shared/src/shared/dense_trellis/v41_core_abi.json"
         ))?;
         let mut stems = Vec::new();
         let mut programs = Vec::new();
@@ -422,7 +422,8 @@ mod tests {
         let (fused_stems, fused_entries) = build_v41_fused_decode_entries();
         stems.extend(fused_stems);
         programs.extend(fused_entries);
-        assert_eq!(stems.len(), 44);
+        // 19 V4.1 Duel C and 63 generic MUL1 prefill (#1025) core programs, and 25 fused decode ones.
+        assert_eq!(stems.len(), 107);
         Ok(serde_json::json!({
             "families": {
                 "dense_trellis_k6": {

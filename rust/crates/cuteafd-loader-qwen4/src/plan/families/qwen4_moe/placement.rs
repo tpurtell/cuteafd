@@ -281,6 +281,8 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             source: "SM120 context forecast".into(), assumed: true };
         arches.push(arch);
     }
+    // The MUL1 prefill routes of each coordinator GPU depend on its SM count.
+    let rank_sms = (0..arches.len()).map(|rank| opts.coordinator_sms(rank) as usize).collect::<Vec<_>>();
     for budget in &mut budgets[1 + gpus..] {
         if let Some(cap) = policy.spark_cap {
             if cap == 0 || cap > budget.physical_bytes {
@@ -367,7 +369,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         let draft_rows = drafter_config.as_ref().map(|config|
             crate::placement::families::qwen4::moe_plan::draft_head_rows(config.config().block, shape.sequences))
             .transpose()?;
-        let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.fitq_core(), draft_rows)?;
+        let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.core_prefill(), rank_sms.clone(), draft_rows)?;
         let code = arches.iter().enumerate().map(|(rank, arch)| {
             let selected = rank_programs(&model, &shape, &expert, &core, rank, drafter_config.as_ref(),
                 compact.as_ref())?;
@@ -389,7 +391,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
     };
     let solve_recipe = |spark_engram: bool| -> anyhow::Result<_> {
         use crate::placement::families::qwen4::moe_plan::MoeDrafter;
-        let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.fitq_core(), draft_rows)?;
+        let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.core_prefill(), rank_sms.clone(), draft_rows)?;
         let recipe = QwenMoe::new(&model, &shape, budgets.clone(), &expert, &core, code.clone(), opts.bf16_target_head)?
             .with_encoders(encoders.clone())
             .with_spark_engram(spark_engram);

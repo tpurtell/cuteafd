@@ -15,6 +15,7 @@ prefill decodes exact FP16 weights in shared memory, never into global scratch.
 from __future__ import annotations
 
 import argparse
+import re
 from functools import partial
 import importlib
 from pathlib import Path
@@ -414,21 +415,79 @@ V41_PROGRAMS = {
 }
 
 
-def v41_program_names(families, arch):
-    """The stems `families.dense_trellis_k6.v41_programs` states: the prefill and `wo_a` programs, then the fused decode ones.
-    Empty without V4.1 and on other GPUs; an older pin states those it has."""
-    if "v41" not in families or arch != V41_ARCH:
+# The same programs prefill the plain MUL1 matrices of other families on SM120 (#912 Track 2, #1025): they take K and N
+# as scalars, so one per (bits, side, output) serves every geometry, 16-bit (A16) or INT8 (A8) activations. Side-1
+# matrices write BF16 rows with the output transform applied; the input half of a TP2 split writes the raw F32
+# accumulator its peers reduce before the output transform. The LM heads prefill in decode-width spans through the
+# fused decode programs and take none of these.
+MUL1_PREFILL_FAMILIES = ("glmf", "qwen4moe")
+MUL1_PREFILL_BITS = (3, 4, 5, 6, 8)
+
+
+def _mul1_prefill_program(name):
+    """`(module, function, arguments)` of a generic MUL1 prefill program stem, or None."""
+    if name in V41_PROGRAMS:
+        return V41_PROGRAMS[name]
+    if name == "v41_h128_quant_a8":
+        return ("_v41_prefill_a8", "compile_v41_h128_quant_a8_aot", {})
+    output = lambda dtype: {"f32": dict(out_f32=True), "raw_f32": dict(out_raw_f32=True)}.get(dtype, dict(out_f32=False))
+    if found := re.fullmatch(r"v41_prefill_unpacked_(f32|raw_f32)", name):
+        return ("_v41_prefill_unpacked", "compile_v41_prefill_unpacked_aot", output(found[1]))
+    if found := re.fullmatch(r"v41_mul1_unpack_k(\d)_s([12])", name):
+        return ("_v41_prefill_unpacked", "compile_v41_mul1_unpack_aot", dict(bits=int(found[1]), side=int(found[2])))
+    if found := re.fullmatch(r"v41_prefill_(a16|a8)_k(\d)_s([12])_(bf16|f32|raw_f32)", name):
+        return (f"_v41_prefill_{found[1]}", f"compile_v41_prefill_{found[1]}_aot",
+                dict(bits=int(found[2]), side=int(found[3]), **output(found[4])))
+    return None
+
+
+def mul1_prefill_program_names(families):
+    """Every generic MUL1 prefill program the selected families' plain matrices can run (both precisions). The engine
+    binds those its launch lists name (`formats::mul1_prefill`) and refuses a package that lacks one."""
+    widths = sorted({(_bits(item), item[3], "raw_f32" if item[3] == 2 else output_dtype(*item[1:4]))
+                     for family in MUL1_PREFILL_FAMILIES if family in families
+                     for item in shapes_for((family,)) if "lm_head" not in item[0]})
+    if not widths:
         return []
-    return [*(V41_PROGRAMS if _probed("supports_v41_core") else ()),
-            *(v41_mul1_decode_stem(*spec) for spec in (_v41_mul1_decode_specs() if _v41_mul1_decode() else ()))]
+    names = ["v41_h128_ingress_bf16", "v41_staged_ingress", "v41_h128_quant_a8"]
+    for bits, side, dtype in widths:
+        names += [f"v41_mul1_unpack_k{bits}_s{side}", f"v41_prefill_unpacked_{dtype}",
+                  f"v41_prefill_a16_k{bits}_s{side}_{dtype}", f"v41_prefill_a8_k{bits}_s{side}_{dtype}"]
+    return list(dict.fromkeys(names))
+
+
+def mul1_prefill_abi_names():
+    """Every generic MUL1 prefill stem a build can state, whichever families it holds: the engine's ABI table
+    (`v41_core_abi.json`) lists each, as SparkInfer's compile calls name their operands."""
+    dtypes = ("bf16", "f32", "raw_f32")
+    return ["v41_h128_ingress_bf16", "v41_staged_ingress", "v41_h128_quant_a8",
+            *(f"v41_prefill_unpacked_{dtype}" for dtype in dtypes),
+            *(f"v41_mul1_unpack_k{bits}_s{side}" for bits in MUL1_PREFILL_BITS for side in (1, 2)),
+            *(f"v41_prefill_{acts}_k{bits}_s{side}_{dtype}" for acts in ("a16", "a8")
+              for bits in MUL1_PREFILL_BITS for side in (1, 2) for dtype in dtypes)]
+
+
+def v41_program_names(families, arch):
+    """The stems `families.dense_trellis_k6.v41_programs` states: V4.1's prefill and `wo_a` programs, then its fused
+    decode ones, then the MUL1 prefill programs other families' matrices need. Empty on other GPUs; an older pin
+    states those it has."""
+    if arch != V41_ARCH:
+        return []
+    names = []
+    if "v41" in families:
+        names += [*(V41_PROGRAMS if _probed("supports_v41_core") else ()),
+                  *(v41_mul1_decode_stem(*spec) for spec in (_v41_mul1_decode_specs() if _v41_mul1_decode() else ()))]
+    if _probed("supports_v41_core"):
+        names += [name for name in mul1_prefill_program_names(families) if name not in names]
+    return names
 
 
 def v41_programs(families, arch):
     result = []
     for name in v41_program_names(families, arch):
-        if name not in V41_PROGRAMS:
+        if (program := _mul1_prefill_program(name)) is None:
             continue  # a fused decode program; `programs` compiles it
-        module, function, params = V41_PROGRAMS[name]
+        module, function, params = program
         compile_aot = getattr(importlib.import_module(f"b12x.gemm.trellis_linear.{module}"), function)
         # `max_rows` only tells the package's readers: one decode launch takes at most 128 rows.
         stated = {**params, "max_rows": 128} if "_decode_" in name else params

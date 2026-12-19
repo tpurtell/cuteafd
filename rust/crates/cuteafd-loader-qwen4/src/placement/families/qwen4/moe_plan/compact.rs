@@ -6,6 +6,7 @@
 //! scratch and stage planes, rank 0's LM head scratch, and an external drafter's own head
 //! scratch. Each request is one named allocation, charged once with its request tail.
 use super::{Shape, DRAFT};
+use cuteafd_loader_placement::plan::fitq_prefill::CorePrefill;
 use crate::{families::qwen4::core_admission::CoreCharges, families::qwen4::core_admission::SplitCore, families::qwen4::Qwen4Config};
 use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
 use cuteafd_loader_placement::{placement::planner::Activation, placement::planner::Allocation, placement::planner::ByteCurve, placement::planner::Component, placement::planner::Contract, placement::planner::Lifetime, placement::planner::Location, placement::planner::ResolvedPlan};
@@ -34,7 +35,9 @@ enum Keep {
 pub struct CompactCore {
     core: Keep,
     manifest: serde_json::Value,
-    fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    prefill: CorePrefill,
+    /// Each coordinator GPU's SM count, by rank (the MUL1 prefill routes depend on it).
+    sms: Vec<usize>,
     /// The external drafter's head rows (block x drafting sequences), when one is attached.
     draft_rows: Option<usize>,
 }
@@ -42,7 +45,7 @@ pub struct CompactCore {
 impl CompactCore {
     /// The split core of `model`'s view (`None` at the original view), priced from the dense
     /// trellis or native FP8 programs of `manifest` (PROGRAMS.json).
-    pub fn read(model: &super::Model, manifest: &std::path::Path, fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    pub fn read(model: &super::Model, manifest: &std::path::Path, prefill: CorePrefill, sms: Vec<usize>,
         draft_rows: Option<usize>) -> Result<Option<Self>> {
         let core = match model.split_core() {
             None => return Ok(None),
@@ -51,7 +54,7 @@ impl CompactCore {
         };
         let manifest = serde_json::from_slice(&std::fs::read(manifest)
             .with_context(|| format!("read {}", manifest.display()))?)?;
-        Ok(Some(Self { core, manifest, fitq_prefill, draft_rows }))
+        Ok(Some(Self { core, manifest, prefill, sms, draft_rows }))
     }
 
     fn split(&self) -> SplitCore<'_> {
@@ -64,6 +67,13 @@ impl CompactCore {
             && projection.codebook.is_fitq()))
     }
 
+    /// The kept body is all MUL1 over 128-wide rotations: `EXL3_PREFILL`'s core part chooses its prefill activations.
+    pub fn runs_mul1(&self) -> bool {
+        matches!(&self.core, Keep::Trellis(core) if core.iter().any(|(stem, _)| !stem.ends_with("lm_head"))
+            && core.iter().filter(|(stem, _)| !stem.ends_with("lm_head")).all(|(_, projection)| projection.codebook
+                == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1 && projection.rotation == 128))
+    }
+
     /// The program family the bound projections load from (`pending_code` charges it).
     pub fn program_family(&self) -> &'static str {
         match self.core { Keep::Trellis(_) => "dense_trellis_k6", Keep::Fp8(_) => "native_attention" }
@@ -72,13 +82,13 @@ impl CompactCore {
     /// The owners for one whole-layer placement.
     pub fn charges(&self, cfg: &Qwen4Config, s: &Shape, owners: &[usize]) -> Result<CoreCharges> {
         CoreCharges::from_package(cfg, self.split(), owners, s.rtx, s.decode_rows, s.prefill_rows, self.draft_rows,
-            self.fitq_prefill, &self.manifest)
+            self.prefill, &self.sms, &self.manifest)
     }
 
     /// The projection programs every rank loads (all of the view's geometries).
     pub fn programs(&self, cfg: &Qwen4Config, s: &Shape) -> Result<Vec<String>> {
         Ok(CoreCharges::from_package(cfg, self.split(), &vec![0; cfg.layers], 1, s.decode_rows, s.prefill_rows,
-            self.draft_rows, self.fitq_prefill, &self.manifest)?.programs)
+            self.draft_rows, self.prefill, &self.sms, &self.manifest)?.programs)
     }
 
     fn id(rank: usize, name: &str) -> String {

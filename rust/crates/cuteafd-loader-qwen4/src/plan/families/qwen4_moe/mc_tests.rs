@@ -474,7 +474,7 @@ pub(super) fn check_mc_compact_layout_for_quant(quant: &Quant) -> anyhow::Result
                 let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
                 let charges = crate::families::qwen4::core_admission::CoreCharges::from_package(&mc.geometry,
                     crate::families::qwen4::core_admission::SplitCore::Trellis(core), &vec![0; 40], 1, 64, 2048,
-                    None, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact, &manifest)?;
+                    None, cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT, &[188, 188], &manifest)?;
                 let expected = charges.ranks[0].requests()?.iter().map(|(_, bytes)| bytes).sum::<u64>();
                 let charged = layout.devices[0].items.iter().filter(|item| item.group == "compact core")
                     .map(|item| item.bytes).sum::<u64>();
@@ -545,7 +545,7 @@ fn mc_k6_core_runs_the_code_its_storage_map_names() -> anyhow::Result<()> {
         .plan(&PlanOptions::default())?;
     assert!(report.unclassified.is_empty(), "{:?}", report.unclassified);
     let charge = |core, manifest: &serde_json::Value| CoreCharges::from_package(&mc.geometry, SplitCore::Trellis(core),
-        &vec![0; 40], 1, 64, 2048, None, Policy::Exact, manifest);
+        &vec![0; 40], 1, 64, 2048, None, cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT, &[188, 188], manifest);
     let own = testing::qwen4_moe_compact_programs(&mc.core);
     let other = testing::qwen4_moe_compact_programs(&open(CoreView::K8Compact)?.core);
     let charges = charge(&mc.core, &own)?;
@@ -834,8 +834,8 @@ fn check_mc_fp8_compact_layout(codebook: &'static str) -> anyhow::Result<()> {
         // Each rank's loaded-code forecast counts the native FP8 projections it loads beside
         // the selected stage programs (the daemon's pending code adds the same names).
         let shape = super::placement::build_shape(model.geometry(), opts.layout.as_ref().unwrap(), 0, 2048, 1);
-        let compact = CompactCore::read(&model, &kit_handle.manifest()?, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
-            None)?.expect("fp8-compact split core");
+        let compact = CompactCore::read(&model, &kit_handle.manifest()?, cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT,
+            vec![188, 188], None)?.expect("fp8-compact split core");
         let names = compact.programs(model.geometry(), &shape)?;
         assert_eq!((compact.program_family(), names.len()), ("native_attention", 13));
         for (rank, device) in layout.devices.iter().take(rtx).enumerate() {
@@ -851,7 +851,7 @@ fn check_mc_fp8_compact_layout(codebook: &'static str) -> anyhow::Result<()> {
         }
         let owners = if rtx == 1 { vec![0; 40] } else { (0..40).map(|layer| usize::from(layer >= 20)).collect() };
         let charges = CoreCharges::from_package(model.geometry(), SplitCore::Fp8(fp8), &owners, rtx, 64, 2048,
-            None, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact, &installed)?;
+            None, cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT, &[188, 188], &installed)?;
         assert!(charges.fp8() && charges.ranks.iter().all(|rank| rank.body.iter().all(|w| matches!(w, CoreWeight::Fp8(_)))));
         // Six BF16 shapes at m64 + m4096 and the F32 head at m64.
         assert_eq!(charges.programs.len(), 13, "{:?}", charges.programs);
@@ -912,7 +912,7 @@ fn mc_fp8_compact_wide_decode_binds_the_m128_gemv_stage() -> anyhow::Result<()> 
     let model = crate::placement::families::qwen4::moe_plan::Model::open_view(dir.path(), CoreView::Fp8Compact)?;
     let fp8 = model.fp8_core().unwrap();
     let charge = |programs: &serde_json::Value, decode| CoreCharges::from_package(model.geometry(),
-        SplitCore::Fp8(fp8), &vec![0; 40], 1, decode, 2048, Some(128), cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
+        SplitCore::Fp8(fp8), &vec![0; 40], 1, decode, 2048, Some(128), cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT, &[188, 188],
         programs);
     let narrow = testing::qwen4_moe_fp8_programs(fp8, false);
     assert!(format!("{:#}", charge(&narrow, 128).unwrap_err()).contains("native FP8 decode"));

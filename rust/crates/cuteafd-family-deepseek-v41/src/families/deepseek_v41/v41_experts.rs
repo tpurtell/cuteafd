@@ -76,7 +76,7 @@ pub fn publish_routed_prefill(args: &crate::cli::NativeServeArgs, catalog: &cute
     cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &value, &default);
     if catalog.exl3().is_some() {
         let package = rtx_onboard::exl3_rank_package(catalog, Some(&args.native_lib), args.rtx_gpus as usize)?;
-        let unused = resolved == Policy::Exact && args.fitq_prefill == Request::Auto && rtx_onboard::package_ships_a8(&package)?;
+        let unused = resolved == Policy::Exact && args.fitq_prefill.routed() == Request::Auto && rtx_onboard::package_ships_a8(&package)?;
         tracing::info!(requested = %args.fitq_prefill, %resolved, package = %package.display(),
             "V4.1 routed expert prefill{}", routed_prefill_note(resolved, unused));
     }

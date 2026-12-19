@@ -10,6 +10,8 @@ use super::Qwen4Config;
 use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
 use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::trellis_core::CoreWeightLayout, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_loader_placement::formats::native_attention::NativeLayout;
+use cuteafd_loader_placement::formats::mul1_prefill::{self, Dense, OwnerLayout, Output, Precision};
+use cuteafd_loader_placement::plan::fitq_prefill::{CorePrefill, Policy};
 use cuteafd_ffi::draft_projection::ProjectionOutput;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -117,6 +119,23 @@ impl CoreStageLayout {
     }
 }
 
+/// What a slot's projections run on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotScratch {
+    /// The exact chain (input, core, output program) of every projection over one merged scratch.
+    Chain(ProjectionScratchLayout),
+    /// SM120 MUL1 prefill (#912 Track 2): one scratch and one counter buffer serve every matrix of the slot. Prefill
+    /// slots of a body that is all MUL1 over 128-wide rotations, when the package has the programs.
+    Mul1(OwnerLayout),
+}
+
+impl SlotScratch {
+    /// The chain's merged projection scratch (`None` for a MUL1 prefill slot).
+    pub fn chain(&self) -> Option<&ProjectionScratchLayout> {
+        match self { Self::Chain(layout) => Some(layout), Self::Mul1(_) => None }
+    }
+}
+
 /// One coordinator rank's split-core owners: its whole keep-list projections (all trellis or
 /// all block FP8), and the decode (`[0]`) and prefill (`[1]`) slots' stage planes and
 /// projection scratch.
@@ -124,7 +143,7 @@ impl CoreStageLayout {
 pub struct CoreRankLayout {
     pub body: Vec<CoreWeight>,
     pub stages: [CoreStageLayout; 2],
-    pub projections: [ProjectionScratchLayout; 2],
+    pub projections: [SlotScratch; 2],
     /// The LM head's target scratch (rank 0 only): the trellis head at the decode width, the
     /// block-FP8 head at its span ([`fp8_head_rows`]).
     pub target_head: Option<ProjectionScratchLayout>,
@@ -137,8 +156,13 @@ impl CoreRankLayout {
         let mut out = Vec::new();
         for (phase, (stages, projection)) in ["decode", "prefill"].into_iter()
             .zip(self.stages.iter().zip(&self.projections)) {
-            for (owner, bytes) in projection.storage()?.owners {
-                out.push((format!("{phase}.projection.{}", owner.replace(' ', "-")), bytes as u64));
+            match projection {
+                SlotScratch::Chain(projection) => for (owner, bytes) in projection.storage()?.owners {
+                    out.push((format!("{phase}.projection.{}", owner.replace(' ', "-")), bytes as u64));
+                },
+                SlotScratch::Mul1(owner) => for (owner, bytes) in owner.bytes()? {
+                    out.push((format!("{phase}.{owner}"), bytes as u64));
+                },
             }
             for (&stage, &bytes) in &stages.extents {
                 out.push((format!("{phase}.stage.{stage}"), bytes as u64));
@@ -169,11 +193,14 @@ impl CoreCharges {
     /// `core` is the view's split keep-list (`super::core::compact_projections` or
     /// `super::core::fp8_projections`), `owners` the whole-layer owner of each loaded target
     /// layer. Decode slots hold `decode_rows`, prefill slots `prefill_rows`; `draft_rows` is
-    /// the external drafter's head capacity.
+    /// the external drafter's head capacity. `prefill` says what the FITQ and the MUL1 dense cores prefill with, and
+    /// `sms` holds each rank's GPU SM count (the MUL1 prefill routes depend on it).
     #[allow(clippy::too_many_arguments)]
     pub fn from_package(cfg: &Qwen4Config, core: SplitCore<'_>, owners: &[usize],
         ranks: usize, decode_rows: usize, prefill_rows: usize, draft_rows: Option<usize>,
-        fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy, manifest: &serde_json::Value) -> Result<Self> {
+        prefill: CorePrefill, sms: &[usize], manifest: &serde_json::Value) -> Result<Self> {
+        let fitq_prefill = prefill.fitq;
+        ensure!(sms.len() >= ranks && sms[..ranks].iter().all(|&sms| sms > 0), "Qwen4 MoE split core needs each rank's SM count");
         ensure!(matches!(ranks, 1 | 2) && !owners.is_empty() && owners.len() <= cfg.layers
             && owners.iter().all(|&rank| rank < ranks) && (0..ranks).all(|rank| owners.contains(&rank))
             && (1..=128).contains(&decode_rows) && (1..=4096).contains(&prefill_rows),
@@ -280,15 +307,37 @@ impl CoreCharges {
                 }
             })
             .transpose();
+        // A body all MUL1 over 128-wide rotations prefills on the shared MUL1 programs where the package has them. A
+        // package without them keeps the exact chain at 16 bits; INT8 has no such fallback.
+        let mut mul1_programs = BTreeSet::new();
+        let mut mul1_route = |body: &[CoreWeightLayout], sms: usize| -> Result<Option<OwnerLayout>> {
+            if body.iter().any(|w| w.codebook != Exl3Codebook::Mul1 || w.rotation != 128) { return Ok(None); }
+            let matrices = body.iter().map(|w| Dense::new(w.shape[1], w.shape[0], w.width(), 1, Output::Bf16))
+                .collect::<Result<Vec<_>>>()?;
+            let precision = if prefill.mul1 == Policy::Int8 { Precision::A8 } else { Precision::A16 };
+            let layout = OwnerLayout::new(matrices, prefill_rows, sms, precision)?;
+            if !mul1_prefill::package_has(manifest, &layout) {
+                ensure!(precision == Precision::A16, "int8 prefill: the dense trellis package has no MUL1 A8 prefill \
+                    programs for this core; use placement inputs exported with them or set EXL3_PREFILL=exact");
+                return Ok(None);
+            }
+            mul1_programs.extend(layout.programs().into_iter().map(|name| format!("{}{name}", cuteafd_ffi::v41_core::PREFIX)));
+            Ok(Some(layout))
+        };
         let ranks = bodies.into_iter().enumerate().map(|(rank, body)| -> Result<CoreRankLayout> {
+            let prefill = match mul1_route(&body, sms[rank])? {
+                Some(owner) => SlotScratch::Mul1(owner),
+                None => SlotScratch::Chain(projection(&body, prefill_rows, true)?),
+            };
             Ok(CoreRankLayout {
                 stages: [CoreStageLayout::new(cfg, decode_rows)?, CoreStageLayout::new(cfg, prefill_rows)?],
-                projections: [projection(&body, decode_rows, false)?, projection(&body, prefill_rows, true)?],
+                projections: [SlotScratch::Chain(projection(&body, decode_rows, false)?), prefill],
                 target_head: if rank == 0 { head_scratch(decode_rows)? } else { None },
                 body: body.into_iter().map(CoreWeight::Trellis).collect(),
             })
         }).collect::<Result<Vec<_>>>()?;
         let draft_head = draft_rows.map(head_scratch).transpose()?.flatten();
+        programs.extend(mul1_programs);
         Ok(Self { ranks, draft_head, head: head.map(CoreWeight::Trellis), programs: programs.into_iter().collect() })
     }
 
@@ -338,7 +387,7 @@ impl CoreCharges {
         let ranks = bodies.into_iter().enumerate().map(|(rank, body)| -> Result<CoreRankLayout> {
             Ok(CoreRankLayout {
                 stages: [CoreStageLayout::new(cfg, decode_rows)?, CoreStageLayout::new(cfg, prefill_rows)?],
-                projections: [fp8_scratch(decode_rows), fp8_scratch(prefill_rows)],
+                projections: [SlotScratch::Chain(fp8_scratch(decode_rows)), SlotScratch::Chain(fp8_scratch(prefill_rows))],
                 target_head: (rank == 0).then(|| fp8_scratch(head_rows)),
                 body: body.into_iter().map(CoreWeight::Fp8).collect(),
             })
@@ -517,9 +566,9 @@ mod tests {
             let fused_m = build_manifest(bits, "mul1", true);
             for (decode_rows, min_saving_mib) in [(64usize, 181.8), (128, 363.7)] {
                 let before = CoreCharges::from_package(&cfg, SplitCore::Trellis(&core), &owners, 1,
-                    decode_rows, 2048, Some(decode_rows), exact, &legacy_m)?;
+                    decode_rows, 2048, Some(decode_rows), CorePrefill::EXACT, &[188], &legacy_m)?;
                 let after = CoreCharges::from_package(&cfg, SplitCore::Trellis(&core), &owners, 1,
-                    decode_rows, 2048, Some(decode_rows), exact, &fused_m)?;
+                    decode_rows, 2048, Some(decode_rows), CorePrefill::EXACT, &[188], &fused_m)?;
                 assert!(after.ranks[0].target_head.as_ref().unwrap().is_mul1_fused());
                 assert!(after.draft_head.as_ref().unwrap().is_mul1_fused());
                 assert!(after.programs.contains(&mul1_decode_full_name(k, n, bits, 1, Mul1Output::F32)));
@@ -541,14 +590,69 @@ mod tests {
             // MCG head stays strictly on the legacy path even when mul1_programs is present.
             let mcg_core = build_core(bits, Exl3Codebook::Mcg);
             let mcg_m = build_manifest(bits, "mcg", true);
-            let mcg = CoreCharges::from_package(&cfg, SplitCore::Trellis(&mcg_core), &owners, 1, 64, 2048, None, exact, &mcg_m)?;
+            let mcg = CoreCharges::from_package(&cfg, SplitCore::Trellis(&mcg_core), &owners, 1, 64, 2048, None, CorePrefill::EXACT, &[188], &mcg_m)?;
             assert!(!mcg.ranks[0].target_head.as_ref().unwrap().is_mul1_fused());
 
             // Drifted mul1_programs entry fails closed.
             let mut bad = fused_m.clone();
             bad["programs"].as_array_mut().unwrap().last_mut().unwrap()["scratch_bytes_at_capacity"]["x_rot"] = json!(0);
-            assert!(CoreCharges::from_package(&cfg, SplitCore::Trellis(&core), &owners, 1, 64, 2048, None, exact, &bad).is_err());
+            assert!(CoreCharges::from_package(&cfg, SplitCore::Trellis(&core), &owners, 1, 64, 2048, None, CorePrefill::EXACT, &[188], &bad).is_err());
         }
+        Ok(())
+    }
+    /// A MUL1 body prefills on the shared MUL1 programs where the package states them: one owner per rank replaces the
+    /// prefill slot's exact-chain scratch, and its programs join the loaded code. Without them the chain stays at 16
+    /// bits; INT8 (`core:int8`) without its programs is refused. Decode slots and the head never change.
+    #[test]
+    fn mul1_bodies_prefill_on_the_shared_programs_where_the_package_has_them() -> Result<()> {
+        use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
+        use cuteafd_loader_placement::plan::fitq_prefill::Request;
+        let cfg = cfg()?;
+        let projection = |stem: &str, [n, k]: [usize; 2]| (stem.to_owned(), CoreProjection { stem: stem.to_owned(), bits: 6,
+            codebook: Exl3Codebook::Mul1, shape: [n, k], stored_outputs: n, split: CoreSplit::Whole, source_bytes: 0, rotation: 128 });
+        let core = BTreeMap::from([
+            projection("model.language_model.layers.0.linear_attn.in_proj_qkv", [8192, 2048]),
+            projection("model.language_model.layers.0.linear_attn.out_proj", [2048, 4096]),
+            projection("model.language_model.layers.0.mlp.shared_expert.down_proj", [2048, 512]),
+            projection("lm_head", [cfg.vocab_size, 2048]),
+        ]);
+        let chain = cuteafd_loader_placement::plan::testing::qwen4_moe_compact_programs(&core);
+        let mut routed = chain.clone();
+        let names = ["v41_h128_ingress_bf16", "v41_staged_ingress", "v41_h128_quant_a8", "v41_mul1_unpack_k6_s1",
+            "v41_prefill_unpacked_bf16", "v41_prefill_a16_k6_s1_bf16", "v41_prefill_a8_k6_s1_bf16"];
+        routed["families"]["dense_trellis_k6"]["v41_programs"] = serde_json::json!(names);
+        let charge = |manifest: &serde_json::Value, request: Request, prefill_rows: usize| CoreCharges::from_package(&cfg,
+            SplitCore::Trellis(&core), &[0], 1, 64, prefill_rows, None, request.core_prefill(), &[188], manifest);
+        let a16_owner = OwnerLayout::new(vec![Dense::new(2048, 8192, 6, 1, Output::Bf16)?, Dense::new(4096, 2048, 6, 1, Output::Bf16)?,
+            Dense::new(512, 2048, 6, 1, Output::Bf16)?], 4096, 188, Precision::A16)?;
+        for prefill_rows in [2048, 4096] {
+            let before = charge(&chain, Request::Auto, prefill_rows)?;
+            let after = charge(&routed, Request::Auto, prefill_rows)?;
+            assert!(matches!(before.ranks[0].projections[1], SlotScratch::Chain(_)));
+            let SlotScratch::Mul1(owner) = &after.ranks[0].projections[1] else { panic!("the prefill slot keeps the chain") };
+            assert_eq!(*owner, OwnerLayout { capacity: prefill_rows, ..a16_owner.clone() });
+            assert_eq!((&after.ranks[0].projections[0], &after.ranks[0].target_head), (&before.ranks[0].projections[0], &before.ranks[0].target_head));
+            assert!(owner.programs().iter().all(|name| after.programs.contains(&format!("dense_trellis_k6_{name}"))));
+            assert!(!after.programs.iter().any(|name| name.contains("_a8_")), "A16 binds no INT8 program");
+            let bytes = |charges: &CoreCharges| charges.ranks[0].requests().map(|requests| requests.iter()
+                .filter(|(name, _)| name.starts_with("prefill.") && !name.starts_with("prefill.stage")).map(|(_, bytes)| *bytes).sum::<u64>());
+            let (chain_bytes, route_bytes) = (bytes(&before)?, bytes(&after)?);
+            assert!(route_bytes < chain_bytes, "{prefill_rows} rows: route {route_bytes} B, chain {chain_bytes} B");
+            assert!(after.ranks[0].requests()?.iter().any(|(name, _)| name == "prefill.mul1-prefill.counters"));
+            // INT8 on the dense core only, as the cards report it; exact keeps the 16-bit route.
+            let a8 = charge(&routed, "core:int8,rtx:exact".parse().map_err(anyhow::Error::msg)?, prefill_rows)?;
+            let SlotScratch::Mul1(owner) = &a8.ranks[0].projections[1] else { panic!("INT8 prefill runs the MUL1 route") };
+            assert_eq!(owner.precision, Precision::A8);
+            assert!(a8.programs.contains(&"dense_trellis_k6_v41_prefill_a8_k6_s1_bf16".to_owned()));
+            assert_eq!(charge(&routed, Request::Exact, prefill_rows)?.ranks[0].projections[1], after.ranks[0].projections[1]);
+            let refused = charge(&chain, "core:int8".parse().map_err(anyhow::Error::msg)?, prefill_rows).unwrap_err();
+            assert!(format!("{refused:#}").contains("no MUL1 A8 prefill programs"), "{refused:#}");
+        }
+        // A package that misses one program the routes name keeps the chain.
+        let mut partial = routed.clone();
+        partial["families"]["dense_trellis_k6"]["v41_programs"] =
+            serde_json::json!(names.iter().filter(|name| **name != "v41_prefill_a16_k6_s1_bf16").collect::<Vec<_>>());
+        assert!(matches!(charge(&partial, Request::Auto, 4096)?.ranks[0].projections[1], SlotScratch::Chain(_)));
         Ok(())
     }
 }
