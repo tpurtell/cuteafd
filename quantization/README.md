@@ -155,6 +155,9 @@ Measured on an RTX PRO 6000 (95 GiB, cap 76 GiB, 4 workers), peaks as allocated 
 
 The calculated working sets, which refuse a run before anything is allocated, are 28.8 GiB (Qwen4) and 71.8 GiB (GLM Flash).
 
+Ling-3.2-flash on a GB10 (cap 95.8 GiB, 1.95 million tokens), expert bank and groups, the larger of MUL1 and FITQ: 69.3 GiB
+with 1 worker (the `gb10` default), 75.9 with 2, 84.9 with 4; calculated 71.8, 78.7 and 92.6 GiB (#873).
+
 It does not replace real text: made-up input has flat Hessians and no real routing. For that the run carries a few held-out records beside the calibration ones, in forwards, expert banks and expert chunks of their own, so no calibration byte changes. At the first layer of each kind it saves what every quantized matrix sees of them (`heldout/<unit>`), checks the packed bytes against the bars before the layer is sealed, and stops on a miss. `verify` measures against the same rows without another forward.
 
 A probe of single layers cannot promise that no later layer runs out of memory. The restart covers that.

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -118,7 +119,7 @@ def test_read_plan_reads_every_tensor_once_and_expert_scales_with_their_weights(
     tokens = sum(tiny.PROMPTS)
     assert owners["device"]["input_bank"] == owners["device"]["output_sum"] == tokens * 128 * 4
     assert owners["disk"] == dict(edge=2 * tokens * 128 * 4, scratch=tokens * 128 * 4)
-    assert owners["device"]["core"] > 0 and owners["device"]["weights"] == 2 * 16 * 3 * 128 * 128 * 4
+    assert owners["device"]["core"] > 0 and owners["device"]["weights"] == 2 * 2 * 16 * 3 * 128 * 128 * 4
 
 
 def test_the_contract_states_the_release_inventory():
@@ -768,3 +769,16 @@ def test_a_pilot_over_the_leading_layers_is_not_a_package_and_an_mc_recipe_is_re
     mc = cli.Recipe.load(tiny.write_recipe(tmp_path / "mc.toml", snapshot, tmp_path / "mc", core_widths="[8, 6]"))
     with pytest.raises(ValueError, match="plain package"):
         cli.audit(mc, root)
+
+
+def test_the_calculated_working_set_covers_the_measured_peaks():
+    """Ling-3.2-flash on a GB10 (#873, cap 95.8 GiB): 1,949,098 rows; peak bytes allocated by the probe's expert bank and
+    groups per worker count, the larger of MUL1 and FITQ. The core is the widest decoder layer's, in FP32."""
+    measured = {1: 74_449_203_200, 2: 81_532_498_944, 4: 91_125_671_424}
+    layer = SimpleNamespace(tokens=lambda unit: 1_949_098, width=4096, _core_bytes=lambda: 1_310_130_944,
+                            config=SimpleNamespace(moe_intermediate_size=1280, num_experts_per_tok=8))
+    for workers, peak in measured.items():
+        device = ling3.Adapter.working_set(layer, workers)["device"]
+        assert 1 <= sum(device.values()) / peak < 1.1, workers
+    # Per slot what the encoder can hold: two groups' FP32 weights and two stages' Hessians.
+    assert (device["weights"], device["hessians"]) == (int(7.5 * 2**30), 8 << 30)

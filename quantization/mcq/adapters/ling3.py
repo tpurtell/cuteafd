@@ -26,7 +26,7 @@ import re
 import torch
 import torch.nn.functional as F
 
-from .. import calibrate, grouped, kda, ling3_ops as ops, source as sourcing
+from .. import calibrate, encode, grouped, kda, ling3_ops as ops, source as sourcing
 from ..fork import REPOSITORY
 from . import Module
 
@@ -376,21 +376,30 @@ class Adapter:
                     tensors=counts, source_bytes=sizes, prompts=len(self.prompts),
                     tokens=sum(ids.numel() for ids in self.prompts), numerics=self.numerics.as_dict())
 
-    def working_set(self, workers):
-        """Peak owners by name, from geometry: device bytes of a routed layer and local disk bytes."""
-        c, tokens, width = self.config, self.tokens("embed"), self.width
-        intermediate = c.moe_intermediate_size
-        widen = {"F8_E4M3": 4, "BF16": 2, "F32": 1}        # a layer's core is held in FP32
-        core = max((sum(widen[self.inventory[name].dtype] * self.inventory[name].nbytes
+    def _core_bytes(self):
+        """The widest decoder layer's core on the device: held in FP32."""
+        widen = {"F8_E4M3": 4, "BF16": 2, "F32": 1}
+        return max((sum(widen[self.inventory[name].dtype] * self.inventory[name].nbytes
                         for name in self._owned[unit] if self._roles[name] == "native" and not name.endswith(SCALE))
                     for unit in self._units if unit.startswith("layer-") and self._index(unit) < self.layers),
                    default=0)
-        chunk = CHUNK_ROWS * 4 * (2 * width + 4 * intermediate)
-        trellis = 2 * 4 * width * intermediate + 4 * 8 * width * width
+
+    def working_set(self, workers):
+        """Peak owners by name, from geometry: device bytes of a routed layer and local disk bytes. The expert encodes'
+        share is ``encode.group_bytes`` for experts widened to FP32 when read, FP32 SwiGLU rows, and per slot and the
+        committer gate_proj and up_proj fused once per expert (``_Workspace``). One slot alone encodes a whole two-part
+        stage at once, ``encode.EXPERT_BATCH`` matrices where group_bytes counts 16 a slot: on a GB10 one stage measured
+        5.3 GiB with MUL1 and 4.4 with FITQ; with 4 workers the probe's peak rose 5.5 GiB a worker, not the 7.4 of one
+        alone, as the slots do not all encode at once (#873)."""
+        c, tokens, width = self.config, self.tokens("embed"), self.width
+        intermediate = c.moe_intermediate_size
+        experts = encode.group_bytes(width, intermediate, workers=workers, group_size=GROUP_SIZE, chunk_rows=CHUNK_ROWS,
+                                     source_bytes=4, row_bytes=4 * (2 * width + 4 * intermediate))
+        experts["workspace"] += ((workers + 1) * 2 * width * intermediate * 4
+                                 + encode.batch_bytes(width, intermediate, encode.EXPERT_BATCH - 16))
         device = dict(input_bank=tokens * width * 4, output_sum=tokens * width * 4,
                       routes=tokens * 2 * c.num_experts_per_tok * (4 + 8 + 8 + 8 + 4 + 4),
-                      core=core, weights=workers * GROUP_SIZE * 3 * width * intermediate * 4,
-                      hessians=workers * width * width * 16, workspace=(workers + 1) * chunk + workers * trellis)
+                      core=self._core_bytes(), **experts)
         return dict(device=device, disk=dict(edge=2 * tokens * width * 4, scratch=tokens * width * 4))
 
     # Reading.

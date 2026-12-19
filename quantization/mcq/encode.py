@@ -580,16 +580,23 @@ def replay_expert(bank, expert, weights, *, math, buffers, workspace, means=None
         yield math.down(activation, weights, workspace)
 
 
-def group_bytes(width, intermediate, *, workers, group_size, chunk_rows):
-    """Device bytes of ``fit_groups`` on ``workers`` slots by owner, for an adapter's ``working_set``: BF16 experts of
-    three parts, the batched encode. Per slot two groups' source weights, two stages' Hessians (one encoding, one
-    capturing) and one lockstep encode: at most 16 matrices' rotated weight, reconstruction and product cache, Hessian and
-    factor. The committer's replay has gather buffers of its own."""
-    chunk = chunk_rows * (width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 2 + 4))
-    batch = 16 * (3 * 4 * width * intermediate + 2 * 4 * width * width)
-    return dict(weights=2 * workers * group_size * 3 * width * intermediate * 2,
+def batch_bytes(width, intermediate, matrices):
+    """Device bytes of one batched encode of ``matrices`` expert projections: each one's rotated weight, reconstruction and
+    product cache, Hessian and factor."""
+    return matrices * (3 * 4 * width * intermediate + 2 * 4 * width * width)
+
+
+def group_bytes(width, intermediate, *, workers, group_size, chunk_rows, source_bytes=2, row_bytes=None):
+    """Device bytes of ``fit_groups`` on ``workers`` slots by owner, for an adapter's ``working_set``: experts of three
+    parts, the batched encode. Per slot two groups' source weights, two stages' Hessians (one encoding, one capturing) and
+    one lockstep encode: at most 16 matrices (``batch_bytes``). The committer's replay has gather buffers of its own.
+    ``source_bytes``: of one source weight on the device (BF16 by default). ``row_bytes``: of one chunk row of a slot's
+    gather buffers and math workspace, by default a BF16 bank's SwiGLU."""
+    if row_bytes is None:
+        row_bytes = width * (4 + 2 + 2 + 2) + intermediate * (4 + 2 + 2 + 4)
+    return dict(weights=2 * workers * group_size * 3 * width * intermediate * source_bytes,
                 hessians=2 * workers * group_size * width * width * 4,
-                workspace=(workers + 1) * chunk + workers * batch)
+                workspace=(workers + 1) * chunk_rows * row_bytes + workers * batch_bytes(width, intermediate, 16))
 
 
 def fit_groups(bank, spec, math, units, prefetcher, *, codecs, contract, workers, commit, reducer, device,
