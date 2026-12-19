@@ -23,7 +23,7 @@ import mcq_glm5_flash_tiny as glm_tiny
 PATTERN = "M-M*EMEM-"
 BLOCKS, EXPERTS, WIDTH, VOCAB, TOP_K, TOPK = 5, 8, 128, 64, 2, 4
 PROMPTS = [23, 9, 31, 17]
-HELDOUT = [40, 12, 21]
+HELDOUT = [40, 12, 2050]              # the last reaches the DSA witness: a query block and the top-k, +1 for the drafter
 PANEL = glm_tiny.PANEL
 BUDGETS = glm_tiny.BUDGETS
 MANIFEST = dict(dataset=glm_tiny.MANIFEST["dataset"], components=dict(agentic=dict(count=len(PROMPTS),

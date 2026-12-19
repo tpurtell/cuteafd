@@ -190,6 +190,25 @@ def test_the_probe_fails_closed_when_the_staged_path_leaves_the_reference(snapsh
         probed(source, tmp_path / "blocks")
 
 
+def test_the_head_is_held_to_the_drafter_s_own_forward(snapshot, tmp_path, monkeypatch):
+    """The head's reference is ``NemoChonkMTP.forward`` itself, not the ``_envelope`` its finish uses."""
+    envelope = nemochonk.Adapter._envelope
+    monkeypatch.setattr(nemochonk.Adapter, "_envelope",
+                        lambda self, module, streams, ids: envelope(self, module, streams, ids) * 1.01)
+    with pytest.raises(ValueError, match="head differs from the vendor forward"):
+        probed(sourcing.SnapshotSource(snapshot), tmp_path)
+
+
+def test_the_held_out_witness_selects_sparsely_across_query_blocks_in_the_drafter_too(snapshot):
+    adapter = nemochonk.Adapter(sourcing.SnapshotSource(snapshot), [])
+    records, _ = tiny.records(None, None, "heldout")
+    witness = adapter.probes(records)[-1]
+    assert len(witness) - 1 > max(tiny.TOPK, nemochonk.QUERY_BLOCK)          # the drafter sees one row fewer
+    cutoff = max(tiny.TOPK, nemochonk.QUERY_BLOCK) + 2
+    with pytest.raises(ValueError, match=f"no held-out record reaches the {cutoff}-token DSA witness"):
+        adapter.probes([dict(record, input_ids=record["input_ids"][:cutoff - 1]) for record in records])
+
+
 def test_a_scope_must_be_a_causal_prefix_and_a_plain_recipe_is_refused(snapshot):
     source = sourcing.SnapshotSource(snapshot)
     for units in (["embed", "layer-01"], ["layer-00"], [], ["embed", "layer-00", "head"]):

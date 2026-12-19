@@ -617,6 +617,26 @@ class Adapter:
         h = ops.rms_norm(target[:-1], module.norm_h, eps)
         return module.envelope(torch.cat([e, h], dim=-1))
 
+    def _drafter_input(self, module, streams, ids):
+        """The head's reference, apart from ``_envelope``: the target's own readout, then ``NemoChonkMTP.forward`` itself
+        over no decoder layer, read at its ``mtp_linear`` output."""
+        m = self._r.model
+        with torch.device("meta"):
+            drafter = m.NemoChonkMTP(self.config)
+        drafter.layers = torch.nn.ModuleList()
+        if drafter.norm_e_weight is not None:          # its norm strategy decides whether the inputs are normed
+            drafter.norm_e_weight, drafter.norm_h_weight = module.norm_e, module.norm_h
+        drafter.mtp_linear = module.envelope
+        drafter.mtp_norm_weight = torch.nn.Parameter(torch.ones_like(module.norm), requires_grad=False)
+        seen = []
+        hook = drafter.mtp_linear.register_forward_hook(lambda _, __, output: seen.append(output))
+        try:
+            target = module.readout.read_normed(streams, module.norm, self.config.norm_eps)
+            drafter(F.embedding(ids[1:], module.embedding), target[:-1])
+        finally:
+            hook.remove()
+        return seen[0]
+
     def finish(self, module, context, combined, bank):
         unit, device = context.unit, context.device
         if unit == "embed":
@@ -679,8 +699,9 @@ class Adapter:
         return max(REFERENCE_BUDGETS * topk, QUERY_BLOCK + topk)
 
     def probes(self, records):
-        """Real held-out prompt tails; one is longer than the indexer's top-k, so it selects a sparse subset."""
-        cutoff = self.config.dsa.topk + 1
+        """Real held-out prompt tails; one is longer than the indexer's top-k and a query block even in the drafter, which
+        sees one row fewer, so every DSA block selects a sparse subset across query blocks."""
+        cutoff = max(self.config.dsa.topk, QUERY_BLOCK) + 2
         rows = [torch.tensor(record["input_ids"][-PROBE_TOKENS:]) for record in records[:PROBES]]
         witness = next((record["input_ids"] for record in records if len(record["input_ids"]) >= cutoff), None)
         if witness is None:
@@ -708,7 +729,7 @@ class Adapter:
             return None
         device = context.device
         if unit == "head":
-            return (dict(hidden=self._envelope(module, record["hidden"], ids.to(device)))
+            return (dict(hidden=self._drafter_input(module, record["hidden"], ids.to(device)))
                     for (_, record), ids in zip(context.edge("hidden"), self.prompts, strict=True))
         block = module.block
         if module.index == self.layers:
