@@ -30,7 +30,7 @@ use cuteafd_loader_plan::plan::{
 /// Maximum native MTP chain depth (`mtp_layers.0` sequential drafting).
 pub const MAX_MTP_DEPTH: usize = 3;
 /// Maximum prefill wave slots admitted for NemoChonk.
-pub const MAX_WAVES: u64 = 3;
+pub use recipe::MAX_WAVES;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct Args {
@@ -65,7 +65,7 @@ pub struct Args {
     #[arg(long)]
     pub prefill_rows: Option<usize>,
     /// Prefill wave slots in flight (1..=3).
-    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=MAX_WAVES as i64))]
     pub prefill_waves: Option<u8>,
     /// `PREFILL_PACKING`: `unrestricted` (default multi-wave segmented packing) or `exact` (singletons for strict `C1 == C4`).
     #[arg(long, value_enum, default_value_t = PackingMode::Unrestricted)]
@@ -444,6 +444,10 @@ pub fn resolve_for_checkpoint(
         }
     };
     let has_vision = vision != MediaMode::Off;
+    let spark_replies = cuteafd_core::spark_reply::requested();
+    if spark_ranks > 0 {
+        recipe::check_spark_reply_backend(routed, spark_replies)?;
+    }
     check_serving_capabilities(&ServingRequest {
         gpus: devices.len(),
         sparks: spark_ranks,
@@ -452,7 +456,7 @@ pub fn resolve_for_checkpoint(
         decode_rows: u64::from(requested),
         decode_graphs: args.decode_graphs,
         host_prefix_enabled: host_prefix,
-        spark_replies: cuteafd_core::spark_reply::SparkReplyFormats::default(),
+        spark_replies,
         prefill_waves: prefill.waves,
     })?;
     let core_mode = CoreNumericsMode::from_checkpoint(cfg, is_mc, args.core_view)

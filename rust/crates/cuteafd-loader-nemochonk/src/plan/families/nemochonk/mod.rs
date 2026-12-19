@@ -119,7 +119,10 @@ pub fn exl3_package_family(cfg: &NemoChonkConfig) -> Option<&'static str> {
 }
 
 pub fn prefill_limits() -> PrefillLimits {
-    PrefillLimits::default()
+    PrefillLimits {
+        max_waves: crate::placement::families::nemochonk::MAX_WAVES,
+        ..PrefillLimits::default()
+    }
 }
 
 /// Expected storage contract of one logical tensor stem.

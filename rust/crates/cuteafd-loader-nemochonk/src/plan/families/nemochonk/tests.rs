@@ -1666,6 +1666,19 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         ok.hints
     );
 
+    // MXFP4 uses the shared combined-reply producer. Each phase can
+    // independently request compression, including short decode waves.
+    for (prefill, decode) in [
+        (Some(SparkReplyFormat::Fp8), None),
+        (None, Some(SparkReplyFormat::Nvfp4)),
+        (Some(SparkReplyFormat::Nvfp4), Some(SparkReplyFormat::Fp8)),
+    ] {
+        let mut opts = serveable_opts();
+        opts.layout.as_mut().unwrap().spark_reply_formats = SparkReplyFormats { prefill, decode };
+        let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+        assert!(report.native_serving_admitted, "{prefill:?}/{decode:?}: {:?}", report.hints);
+    }
+
     // Every unsupported capability must mark `native_serving_admitted = false` & `wip_launchable = false`.
     let cases: Vec<(&str, Box<dyn FnOnce(&mut PlanOptions)>)> = vec![
         (
@@ -1677,7 +1690,7 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         (
             "compressed Spark decode reply",
             Box::new(|o| {
-                o.layout.as_mut().unwrap().spark_reply_formats.decode = Some(SparkReplyFormat::I8);
+                o.layout.as_mut().unwrap().spark_reply_formats.decode = Some(SparkReplyFormat::I6);
             }),
         ),
         (
@@ -1775,6 +1788,16 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
             report.hints
         );
     }
+
+    use cuteafd_loader_placement::serving_capacity::prefill_waves::{
+        prefill_shape, PrefillError, PrefillOverrides,
+    };
+    let limits = super::prefill_limits();
+    assert_eq!(prefill_shape(2, limits, PrefillOverrides::default()).unwrap().waves, 3);
+    assert!(matches!(
+        prefill_shape(2, limits, PrefillOverrides { waves: Some(4), ..Default::default() }),
+        Err(PrefillError::ExecutorCapacity { max_waves: 3, .. })
+    ));
 
     // Direct check_serving_capabilities coverage for >8 Sparks, >3 waves, and decode_rows != 64|128.
     let base = recipe::ServingRequest {
@@ -3080,6 +3103,16 @@ mod mc_fitqp_tests {
             tiers: tiers.to_vec(),
             input_rotation: 512,
         };
+        recipe::check_spark_reply_backend(&backend, SparkReplyFormats::default()).unwrap();
+        for replies in [
+            SparkReplyFormats { prefill: Some(cuteafd_core::SparkReplyFormat::Fp8), decode: None },
+            SparkReplyFormats { prefill: None, decode: Some(cuteafd_core::SparkReplyFormat::Nvfp4) },
+        ] {
+            assert_eq!(
+                recipe::check_spark_reply_backend(&backend, replies),
+                Err(recipe::ServingRefusal::Exl3SparkReplies)
+            );
+        }
         let executions = recipe::spark_executions_for(&flash_cfg, &backend, 64, 2752, 3).unwrap();
         let geometry = recipe::geometry(&flash_cfg);
         assert!(geometry.exl3_bf16_input());

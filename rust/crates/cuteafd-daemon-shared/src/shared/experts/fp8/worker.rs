@@ -600,14 +600,17 @@ mod tests {
     #[test]
     #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
     fn selected_compressed_replies_dispatch_core_then_epilogue_including_staged_pairs() -> Result<()> {
+        check_compressed_dispatch(cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?)
+    }
+
+    fn check_compressed_dispatch(fixture: cuteafd_ffi::native_library_lifetime_fixture::Fixture) -> Result<()> {
         use crate::shared::memory::HostAllocation;
-        use cuteafd_ffi::{fp8_moe::Fp8MoeModule, native_library_lifetime_fixture::Fixture};
+        use cuteafd_ffi::fp8_moe::{Fp8MoeModule, FP8_MOE_ABI};
         use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2RequestView,
             ExpertProtocolV2RowDescriptor, ExpertProtocolV2RouteEntry, ExpertV2SourceKind,
             ProtocolV2RequestDevicePayload, EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32,
             EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3};
         let _ledger = FIXTURE_LEDGER.lock().unwrap_or_else(|error| error.into_inner());
-        let fixture = Fixture::build()?;
         let library = fixture.load()?;
         library.cuda_set_device(7)?;
         fixture.configure_memory(&library, 7, 1 << 30)?;
@@ -615,15 +618,19 @@ mod tests {
         std::fs::hard_link(fixture.directory().join("liblifetime_fixture.so"),
             fixture.directory().join("libcuteafd_fp8moe.so"))?;
         let geometry = cuteafd_core::expert_geometry();
-        let words = [7 | 1 << 8 | 1 << 16 | 1 << 24, geometry.hidden,
-            128, geometry.experts, geometry.topk, 256, 2, 7, 0,
+        let ungated = geometry == cuteafd_core::ExpertGeometry::NEMOCHONK_NANO;
+        let (kind, activation, width, clamp) = if ungated {
+            (2, 7, geometry.intermediate / 2, 16.0f32.to_bits())
+        } else { (1, 1, 128, 0) };
+        let words = [u32::from(FP8_MOE_ABI) | kind << 8 | activation << 16 | 1 << 24, geometry.hidden,
+            width, geometry.experts, geometry.topk, width * 2, 2, 7, clamp,
             4, 1, 16, 128, 4096, 0, 0, 0, 0, 1.0f32.to_bits(), 0];
         let scratch_bytes = (1 << 20) + 2 * 769 * geometry.topk as u64 * geometry.hidden as u64 * 2;
         fixture.configure_fp8(&library, &words, &[scratch_bytes, scratch_bytes, scratch_bytes, scratch_bytes, 0, 0, 0, 0])?;
         let replies = (0..4).map(|index| serde_json::json!({
             "name": format!("expert_reply_fp8_h{}_k{}_{}{}", geometry.hidden, geometry.topk,
                 index % 2 + 1, if index >= 2 { "_segmented" } else { "" }),
-            "pointers": ["y", "positions", "routes", "reply"],
+            "pointers": ["y", "pair_pos", "weights", "out"],
             "scalars": [{"type": "int32"}]
         })).collect::<Vec<_>>();
         fixture.register_programs(&library, &replies)?;
@@ -641,8 +648,8 @@ mod tests {
         let weights = Rc::new(Fp8Weights {
             layers: vec![super::super::Fp8Layer { layer: 3,
                 slice: cuteafd_core::SparkSlice { unit_map: None, layer: 3, first: 0,
-                    width: 128, stored_width: 128, tiers: vec![], projection_counts: vec![] },
-                regions: vec![None, None, None, None, None, None] }],
+                    width, stored_width: width, tiers: vec![], projection_counts: vec![] },
+                regions: (0..if ungated { 4 } else { 6 }).map(|_| None).collect() }],
             module, bf16_module: None, tp: 2, rank: 0, weight_read_bytes: 256, explicit_capacity: None,
         });
         for (format, flag) in [EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32,
@@ -1212,6 +1219,9 @@ mod tests {
         };
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::NEMOCHONK_NANO)
             .map_err(|prev| anyhow::anyhow!("NemoChonk Nano worker test requires clean geometry, found {prev:?}"))?;
+        // Exercise both release reply formats with Nano's four ungated weight regions
+        // and 792-byte ingress before testing ordinary BF16 replies.
+        check_compressed_dispatch(Fixture::build_for_tests()?)?;
         let _ledger = FIXTURE_LEDGER.lock().unwrap_or_else(|error| error.into_inner());
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;

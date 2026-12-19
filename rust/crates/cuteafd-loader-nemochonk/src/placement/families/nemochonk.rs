@@ -54,6 +54,9 @@ pub const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
 /// while assigning each DSA block whole to an alternating GPU owner.
 pub use cuteafd_loader_placement::placement::executor_modes::NEMOCHONK as EXECUTOR;
 
+/// Number of prefill slots supported by the NemoChonk executor.
+pub const MAX_WAVES: u64 = 3;
+
 /// Capability surface validated identically by the planner (`cuteafd plan`) and runtime
 /// launch (`options::resolve` + `startup::check`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,8 +86,10 @@ pub enum ServingRefusal {
     UnsupportedDecodeRows { decode_rows: u64 },
     #[error("NemoChonk does not serve host prefix cache yet (pass --host-cache-bytes 0 / HOST_CACHE_BYTES=0 until #990)")]
     HostPrefixDeferred,
-    #[error("NemoChonk Spark W4A8 MXFP4 workers reply BF16 latent sums only: compressed Spark reply formats are refused")]
+    #[error("NemoChonk Spark replies do not support Ergo per-expert i8 or i6 formats")]
     CompressedSparkReplies,
+    #[error("NemoChonk EXL3/FITQ Spark experts require BF16 prefill and decode replies")]
+    Exl3SparkReplies,
     #[error("NemoChonk admits 1..=3 prefill waves, not {waves}")]
     PrefillWaves { waves: u64 },
 }
@@ -130,13 +135,25 @@ pub fn check_serving_capabilities(req: &ServingRequest) -> Result<(), ServingRef
     if req.host_prefix_enabled {
         return Err(ServingRefusal::HostPrefixDeferred);
     }
-    if req.sparks > 0 && req.spark_replies.can_compress() {
+    if req.sparks > 0 && req.spark_replies.selects_ergo_format() {
         return Err(ServingRefusal::CompressedSparkReplies);
     }
-    if !(1..=3).contains(&req.prefill_waves) {
+    if !(1..=MAX_WAVES).contains(&req.prefill_waves) {
         return Err(ServingRefusal::PrefillWaves {
             waves: req.prefill_waves,
         });
+    }
+    Ok(())
+}
+
+/// Only release MXFP4 workers have combined-reply producers for both
+/// latent widths at top-k 10. EXL3/FITQ uses a different FC2 layout.
+pub fn check_spark_reply_backend(
+    routed: &RoutedBackend,
+    replies: cuteafd_core::spark_reply::SparkReplyFormats,
+) -> Result<(), ServingRefusal> {
+    if routed.is_exl3() && replies.can_compress() {
+        return Err(ServingRefusal::Exl3SparkReplies);
     }
     Ok(())
 }
@@ -979,6 +996,8 @@ pub fn contract(
     // Validate EXL3_PREFILL contract (#31367) before pricing Spark or RTX experts.
     let _ = check_exl3_prefill(s.fitq_prefill, &inv.routed_backend).map_err(refusal)?;
     if inv.sparks > 0 {
+        check_spark_reply_backend(&inv.routed_backend, s.replies)
+            .map_err(|error| invalid(error.to_string()))?;
         fitq_prefill::check_spark_replies(
             s.fitq_prefill,
             inv.routed_backend.codebook(),
