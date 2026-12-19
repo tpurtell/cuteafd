@@ -97,7 +97,9 @@ else:
 
 
     def widths(package):
-        storage = json.loads((package / "quantize_config.json").read_text())["tensor_storage"]
+        """Every routed expert's width, the drafter's too: a compact view lists them all (``original`` keeps the drafter's
+        source)."""
+        storage = json.loads((package / "quantize_config.k8.json").read_text())["tensor_storage"]
         return {name: entry["bits_per_weight"] for name, entry in storage.items() if ".mlp.experts." in name}
 
 
@@ -132,21 +134,24 @@ else:
         return case, package
 
 
-    def layer(name):
-        return int(name.split(".layers.")[1].split(".")[0])
+    def unit(name):
+        """The pass unit of a routed-expert matrix: a decoder layer, or the drafter's ``mtp``."""
+        return "mtp" if name.startswith("mtp.") else f"layer-{int(name.split('.layers.')[1].split('.')[0]):02d}"
 
 
     def test_a_mix_is_the_fixed_packages_matrices_byte_for_byte(fixed, mixed):
         _, package = mixed
         got, bits = tensors(package), widths(package)
-        assert package.name.endswith("-FITQp-K3-4M3P5-MC") and len(bits) == 480 and set(bits.values()) == {3, 4}
-        assert all(sum(width for name, width in bits.items() if layer(name) == index) == 3.5 * 96 for index in range(5))
+        assert package.name.endswith("-FITQp-K3-4M3P5-MC") and len(bits) == 576 and set(bits.values()) == {3, 4}
+        # Every layer takes the same share, the drafter too, from its own Hessians.
+        units = [*(f"layer-{index:02d}" for index in range(5)), "mtp"]
+        assert all(sum(width for name, width in bits.items() if unit(name) == each) == 3.5 * 96 for each in units)
         assert all(bits[name] == bits[name.replace("gate_proj", "up_proj")] for name in bits)
         source, checked = {width: tensors(path) for width, path in fixed.items()}, 0
         assert {name for _, name in got} == {name for _, name in source[4]}
         for (view, name), value in got.items():
             module = name.rpartition(".")[0]
-            assert torch.equal(value, source[bits.get(module, 4)][view, name]), name      # the drafter's stay at expert_bits
+            assert torch.equal(value, source[bits.get(module, 4)][view, name]), name
             checked += module in bits
         assert checked >= 3 * 4 * 480
         recorded = {width: errors(path) for width, path in fixed.items()}
@@ -274,7 +279,7 @@ else:
             moments[name] = copy
 
         choose, next_edge, append = predict.Mix.choose, journal.Journal.next_edge, journal.RecordStore.append
-        monkeypatch.setattr(predict.Mix, "choose", lambda self: (crash("chosen") if self.layer == 1 else None, choose(self))[1])
+        monkeypatch.setattr(predict.Mix, "choose", lambda self: (crash("chosen") if self.unit == "layer-01" else None, choose(self))[1])
 
         def opened(self, name):
             unit[0], store[0] = name, next_edge(self, name)

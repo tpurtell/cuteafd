@@ -23,9 +23,10 @@ _EXPERT = re.compile(r"(?:^|\.)experts\.(\d+)\.(\w+)$")
 
 @dataclass(frozen=True)
 class Matrix:
-    """One routed-expert matrix. ``part``: its role in the expert, ``PAIR`` or ``DOWN``."""
+    """One routed-expert matrix. ``unit``: the pass unit whose experts it is, a decoder layer's or a drafter's, whatever
+    the family names it. ``part``: its role in the expert, ``PAIR`` or ``DOWN``."""
     name: str
-    layer: int
+    unit: str
     expert: int
     part: str
     weights: int
@@ -49,9 +50,9 @@ def matrices(adapter):
         role = roles(adapter.expert_groups(unit).stages)
         for module in experts:
             found = _EXPERT.search(module.name)
-            if found is None or not unit.startswith("layer-") or found[2] not in role:
-                raise ValueError(f"not a layer's routed-expert matrix: {module.name} in {unit}")
-            rows.append(Matrix(module.name, int(unit.removeprefix("layer-")), int(found[1]), role[found[2]],
+            if found is None or found[2] not in role:
+                raise ValueError(f"not a routed-expert matrix: {module.name} in {unit}")
+            rows.append(Matrix(module.name, unit, int(found[1]), role[found[2]],
                                module.in_features * module.stored_out_features))
     return rows
 
@@ -61,7 +62,7 @@ def units(rows):
     alone."""
     experts = {}
     for row in rows:
-        if experts.setdefault((row.layer, row.expert), {}).setdefault(row.part, row) is not row:
+        if experts.setdefault((row.unit, row.expert), {}).setdefault(row.part, row) is not row:
             raise ValueError(f"{row.name} is planned twice")
     out = []
     for parts in experts.values():
@@ -111,7 +112,8 @@ def worst(rows, score, count):
 
 
 class Split:
-    """One model's routed experts at two widths: ``layers`` maps each decoder layer to its matrices."""
+    """One model's routed experts at two widths: ``layers`` maps each unit with routed experts (a decoder layer or a
+    drafter, by its unit name) to its matrices."""
 
     def __init__(self, widths, target, rows, codebook):
         """``target``: the mean bits per weight of every layer."""
@@ -124,12 +126,12 @@ class Split:
         self.share = (mean - lower) / (upper - lower)
         self.layers = {}
         for row in rows:
-            self.layers.setdefault(row.layer, []).append(row)
+            self.layers.setdefault(row.unit, []).append(row)
         if not self.layers:
             raise ValueError("the model has no routed experts")
-        for layer, rows in self.layers.items():
+        for unit, rows in self.layers.items():
             if len({row.weights for row in rows}) != 1:
-                raise ValueError(f"layer {layer}: the routed-expert matrices must be of one size")
+                raise ValueError(f"{unit}: the routed-expert matrices must be of one size")
         # A layer of pairs only raises whole pairs.
         steps = math.gcd(*(len(rows) // min(map(len, units(rows))) for rows in self.layers.values()))
         if not (self.share * steps).is_integer():
@@ -140,30 +142,30 @@ class Split:
             raise ValueError(f"a target of {target} bits does not raise a whole number of matrices in every layer; the "
                              f"nearest that do: {' and '.join(str(float(bits)) for bits in near if bits) or 'none'}")
 
-    def raised(self, layer):
-        """How many matrices of the layer take the upper width."""
-        return int(self.share * len(self.layers[layer]))
+    def raised(self, unit):
+        """How many matrices of the unit take the upper width."""
+        return int(self.share * len(self.layers[unit]))
 
     def _widths(self, rows, upper):
         return {row.name: self.upper if row.name in upper else self.lower for row in rows}
 
     def layout(self):
         """``{name: bits}`` with every layer's final number of matrices at each width, not yet the chosen ones."""
-        return {name: bits for layer, rows in self.layers.items()
-                for name, bits in self._widths(rows, {row.name for row in rows[:self.raised(layer)]}).items()}
+        return {name: bits for unit, rows in self.layers.items()
+                for name, bits in self._widths(rows, {row.name for row in rows[:self.raised(unit)]}).items()}
 
-    def choose(self, layer, relative, energy, uses):
-        """``{name: bits}`` of one layer."""
-        rows = self.layers[layer]
-        return self._widths(rows, worst(rows, scores(rows, relative, energy, uses), self.raised(layer)))
+    def choose(self, unit, relative, energy, uses):
+        """``{name: bits}`` of one unit."""
+        rows = self.layers[unit]
+        return self._widths(rows, worst(rows, scores(rows, relative, energy, uses), self.raised(unit)))
 
-    def check(self, layer, widths):
+    def check(self, unit, widths):
         """One layer's widths read back from a run, refused unless they are whole, raise the layer's number of matrices, and
         share gate and up."""
-        rows = self.layers[layer]
+        rows = self.layers[unit]
         if (widths.keys() != {row.name for row in rows} or set(widths.values()) - {self.lower, self.upper}
-                or sum(bits == self.upper for bits in widths.values()) != self.raised(layer)
+                or sum(bits == self.upper for bits in widths.values()) != self.raised(unit)
                 or any(len({widths[row.name] for row in unit}) != 1 for unit in units(rows))):
-            raise ValueError(f"the stored widths of layer {layer} are not {self.raised(layer)} of {len(rows)} matrices at "
+            raise ValueError(f"the stored widths of {unit} are not {self.raised(unit)} of {len(rows)} matrices at "
                              f"{self.upper} and the others at {self.lower}")
         return widths

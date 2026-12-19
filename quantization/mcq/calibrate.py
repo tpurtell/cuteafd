@@ -779,11 +779,10 @@ def h2d_event(device):
     return event
 
 
-def mixed_layer(mix, unit):
-    """The layer whose experts ``mix`` (``allocate.Split``) gives their widths, a drafter's too, or None: no routed
-    experts."""
-    layer = int(unit.removeprefix("layer-")) if unit.startswith("layer-") else None
-    return layer if mix is not None and layer in mix.layers else None
+def mixed(mix, unit):
+    """Whether ``mix`` (``allocate.Split``) gives the unit's routed experts their widths: any unit with routed experts, a
+    drafter's too, by its unit name."""
+    return mix is not None and unit in mix.layers
 
 
 def read_plan(adapter, unit, *, mix=None):
@@ -791,7 +790,7 @@ def read_plan(adapter, unit, *, mix=None):
     for the choice of their widths (``predict`` units), then as usual. Both reads go through the prefetcher, so the
     plan and the pass must agree on it."""
     plan = adapter.read_plan(unit)
-    if mixed_layer(mix, unit) is None:
+    if not mixed(mix, unit):
         return plan
     groups = [read for read in plan[1:] if not read.native]
     first = next((index for index, read in enumerate(plan) if index and not read.native), len(plan))
@@ -896,12 +895,11 @@ class CausalPass:
             sys.setswitchinterval(interval)
 
     def _mix(self, unit):
-        """The unit's chooser, for a decoder layer at two widths."""
-        layer = mixed_layer(self.mix, unit)
-        if layer is None:
+        """The unit's chooser, for routed experts at two widths."""
+        if not mixed(self.mix, unit):
             return None
         from . import predict
-        return predict.Mix(self.mixes, layer, self.outputs[0].codec, self.mix_room)
+        return predict.Mix(self.mixes, unit, self.outputs[0].codec, self.mix_room)
 
     def _boundary(self, unit, module, context, combined, bank, evidence):
         """Writes the unit's output, the next unit's input. It becomes the edge when the unit seals."""

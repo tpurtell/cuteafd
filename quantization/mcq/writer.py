@@ -479,14 +479,13 @@ def plain_metadata(document, codebook, *, bits, tensor_storage, retained, proven
 
 def decide_stored(plan, metrics, units):
     """The widths of sealed ``units`` from their metric rows."""
-    from .calibrate import mixed_layer
+    from .calibrate import mixed
     for unit in units:
-        layer = mixed_layer(plan.mix, unit)
-        if layer is None:
+        if not mixed(plan.mix, unit):
             continue
         bits = {row["module"]: row["bits"] for row in json.loads((Path(metrics) / f"{unit}.json").read_text())
                 if row["module"] in plan.undecided}
-        plan.decide(plan.mix.check(layer, bits))
+        plan.decide(plan.mix.check(unit, bits))
 
 
 class Writer:

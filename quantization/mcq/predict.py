@@ -81,10 +81,10 @@ class Mix:
     encoded. A Hessian waits on the device for its encode while ``room`` bytes hold; the others leave a fingerprint, are
     built again, and must come out the same."""
 
-    def __init__(self, splits, layer, codec, room):
+    def __init__(self, splits, unit, codec, room):
         """``splits``: every package's ``allocate.Split`` by its key. They all choose from the same predictions, which do
         not depend on a width."""
-        self.splits, self.layer, self.codec, self.room = splits, layer, codec, room
+        self.splits, self.unit, self.codec, self.room = splits, unit, codec, room
         self._bits = min(split.lower for split in splits.values())
         self.predicted, self.widths, self.kept, self.rebuilt = {}, None, 0, 0
         self._held, self._marks, self._energy, self._uses, self._lock = {}, {}, {}, {}, threading.Lock()
@@ -120,7 +120,7 @@ class Mix:
 
     def choose(self):
         """``{package key: {module: bits}}`` of the layer."""
-        self.widths = {key: split.choose(self.layer, self.predicted, self._energy, self._uses)
+        self.widths = {key: split.choose(self.unit, self.predicted, self._energy, self._uses)
                        for key, split in self.splits.items()}
         self.predicted = {name: self.predicted[name] for name in next(iter(self.widths.values()))}
         return self.widths

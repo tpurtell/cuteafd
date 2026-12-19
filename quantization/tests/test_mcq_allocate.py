@@ -7,6 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from mcq import allocate
+from mcq.adapters import Module
 from mcq.allocate import Matrix, Split
 
 PARTS = ("gate_proj", "up_proj", "down_proj")
@@ -19,8 +20,12 @@ def book(*widths):
 WHOLE = book(1, 2, 3, 4, 5, 6, 7, 8)
 
 
+def unit(layer):
+    return f"layer-{layer:02d}"
+
+
 def rows(layers=2, experts=16, parts=PARTS, size=64):
-    return [Matrix(f"model.layers.{layer}.mlp.experts.{expert}.{part}", layer, expert, part, size)
+    return [Matrix(f"model.layers.{layer}.mlp.experts.{expert}.{part}", unit(layer), expert, part, size)
             for layer in range(layers) for expert in range(experts) for part in parts]
 
 
@@ -43,7 +48,7 @@ def test_half_of_every_layer_takes_the_upper_width(experts, widths):
     matrices = rows(experts=experts)
     got = raised(matrices, lambda row: 1.0 + (7 * row.expert + len(row.part)) % 97, widths=widths)
     for layer in range(2):
-        assert sum(row.name in got for row in matrices if row.layer == layer) == 3 * experts // 2
+        assert sum(row.name in got for row in matrices if row.unit == unit(layer)) == 3 * experts // 2
     assert all((row.name in got) == (row.name.replace("gate_proj", "up_proj") in got) for row in matrices)
 
 
@@ -53,7 +58,7 @@ def test_a_target_raises_the_same_whole_number_in_every_layer(widths, target, co
     matrices = rows(experts=256)
     got = raised(matrices, lambda row: 1.0 + (7 * row.expert + len(row.part)) % 97, widths=widths, target=target)
     for layer in range(2):
-        assert sum(row.name in got for row in matrices if row.layer == layer) == count
+        assert sum(row.name in got for row in matrices if row.unit == unit(layer)) == count
     assert widths[0] + (widths[1] - widths[0]) * count / 768 == target
 
 
@@ -67,7 +72,7 @@ def test_a_target_without_whole_numbers_is_refused_with_the_nearest_valid_ones()
             Split(widths, target, rows(experts=experts, parts=parts), book(*widths))
         for valid in near.split(" and ") if near != "none" else ():
             Split(widths, float(valid), rows(experts=experts, parts=parts), book(*widths))
-    uneven = [*rows(layers=1, experts=16), *[row for row in rows(experts=24) if row.layer == 1]]
+    uneven = [*rows(layers=1, experts=16), *[row for row in rows(experts=24) if row.unit == unit(1)]]
     with pytest.raises(ValueError, match="nearest that do: 3.125 and 3.25$"):     # 3.1875 is whole in the first layer only
         Split((3, 4), 3.1875, uneven, WHOLE)
 
@@ -75,7 +80,7 @@ def test_a_target_without_whole_numbers_is_refused_with_the_nearest_valid_ones()
 def test_the_worst_units_of_each_layer_whatever_the_layers_scale():
     matrices = rows()
     bad = {row.name for row in matrices if row.part == "down_proj" or row.expert < 4}
-    assert raised(matrices, lambda row: 3.0 if row.name in bad else 1.0, lambda layer, expert: 10.0 ** layer) == bad
+    assert raised(matrices, lambda row: 3.0 if row.name in bad else 1.0, lambda name, expert: 10.0 ** int(name[-2:])) == bad
 
 
 def test_one_loud_expert_does_not_change_the_others_scores():
@@ -131,7 +136,7 @@ def test_impossible_splits_are_refused():
     with pytest.raises(ValueError, match="no routed experts"):
         Split((3, 4), 3.5, [], WHOLE)
     with pytest.raises(ValueError, match="of one size"):
-        Split((3, 4), 3.5, [*rows()[:-1], Matrix("x", 1, 15, "down_proj", 65)], WHOLE)
+        Split((3, 4), 3.5, [*rows()[:-1], Matrix("x", unit(1), 15, "down_proj", 65)], WHOLE)
     with pytest.raises(ValueError, match="an expert's widths are for"):
         Split((3, 4), 3.5, rows(parts=("gate_proj", "down_proj")), WHOLE)
     with pytest.raises(ValueError, match="planned twice"):
@@ -141,11 +146,30 @@ def test_impossible_splits_are_refused():
 def test_stored_widths_are_held_to_the_split():
     split = Split((3, 4), 3.5, rows(), WHOLE)
     widths = {name: bits for name, bits in split.layout().items() if ".layers.1." in name}
-    assert split.check(1, widths) == widths
+    assert split.check(unit(1), widths) == widths
     name = lambda expert, part: f"model.layers.1.mlp.experts.{expert}.{part}"
     for changed in ({key: bits for key, bits in widths.items() if key != name(0, "gate_proj")},
                     widths | {name(0, "down_proj"): 3},                                            # too few
                     widths | {name(0, "gate_proj"): 3, name(15, "gate_proj"): 4},                  # split pairs
                     widths | {name(0, "down_proj"): 5}):
         with pytest.raises(ValueError, match="are not 24 of 48 matrices at 4"):
-            split.check(1, changed)
+            split.check(unit(1), changed)
+
+
+def test_a_drafter_takes_the_mix_under_its_own_unit_name_and_roles_come_from_the_stages():
+    """A drafter unit is a layer like any other, whatever the family names it (Qwen4's ``mtp``); NemoChonk's w1 and w2 are
+    up_proj and down_proj."""
+    def module(prefix, expert, part, drafter=False):
+        return Module(f"{prefix}.experts.{expert}.{part}", 64, 64, (4,), expert=True, drafter=drafter)
+    layout = {"embed": [], "layer-00": [module("model.layers.0.mlp", e, p) for e in range(4) for p in PARTS],
+              "head": [], "mtp": [module("mtp.layers.0.mlp", e, p, drafter=True) for e in range(4) for p in PARTS],
+              "layer-01": [module("layers.1", e, p) for e in range(4) for p in ("w1", "w2")]}
+    stages = {"layer-00": (("gate_proj", "up_proj"), ("down_proj",)), "mtp": (("gate_proj", "up_proj"), ("down_proj",)),
+              "layer-01": (("w1",), ("w2",))}
+    adapter = SimpleNamespace(units=lambda: list(layout), modules=lambda name: layout[name],
+                              expert_groups=lambda name: SimpleNamespace(stages=stages[name]) if name in stages else None)
+    matrices = allocate.matrices(adapter)
+    assert [row.unit for row in matrices] == ["layer-00"] * 12 + ["mtp"] * 12 + ["layer-01"] * 8
+    assert {row.part for row in matrices if row.unit == "layer-01"} == {"up_proj", "down_proj"}
+    split = Split((3, 4), 3.5, matrices, WHOLE)
+    assert list(split.layers) == ["layer-00", "mtp", "layer-01"] and split.raised("mtp") == 6
