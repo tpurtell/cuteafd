@@ -33,7 +33,7 @@ use cuteafd_ffi::{dense_trellis::{DispatchStep, InputStep, TrellisDType}, draft_
     native_attention::Fp8Projections, CuteafdDeviceBuffer as Buffer};
 use cuteafd_loader_qwen4::{families::qwen4::core_admission::fp8_scratch, families::qwen4::core_admission::CoreCharges, families::qwen4::core_admission::CoreStageLayout, families::qwen4::core_admission::CoreWeight, families::qwen4::core_admission::SlotScratch};
 use crate::shared::dense_trellis::mul1_prefill::{self, Mul1Prefill, Mul1PrefillScratch};
-use cuteafd_loader_placement::formats::mul1_prefill::{Dense, OwnerLayout, Output};
+use cuteafd_loader_placement::formats::mul1_prefill::{Dense, OwnerLayout, Output, Precision};
 use cuteafd_loader_placement::plan::fitq_prefill::CorePrefill;
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
@@ -298,14 +298,16 @@ impl<'a> Qwen4Engine<'a> {
             "Qwen4 MoE rank {rank} compact projections differ from admission");
         let slot = |index: usize| -> Result<Slot<'a>> {
             let rows = sizing.slot_rows(index);
-            // A MUL1 prefill slot runs the matrices of shapes that route on its owner, the rest on the exact chain.
+            // A MUL1 prefill slot runs the matrices some unit routes on its owner; at 16 bits the exact chain serves every
+            // matrix in the other units, under INT8 none.
             let owner = admitted.projections[index].mul1();
             let routes = |&(k, n, _, bits, _): &Key| owner.is_some_and(|owner|
-                Dense::new(k, n, bits, 1, Output::Bf16).is_ok_and(|matrix| matrix.routes(owner.precision)));
+                Dense::new(k, n, bits, 1, Output::Bf16).is_ok_and(|matrix| matrix.routes(owner.precision, rows)));
+            let chain = owner.is_none_or(|owner| owner.precision == Precision::A16);
             let mul1 = owner.map(|owner| self.compact_mul1(rank, device, programs, rows,
                 projections.keys().filter(|key| routes(key)), owner)).transpose()?;
             let mut actual: Option<ProjectionScratchLayout> = None;
-            for (&(k, n, book, bits, _), projection) in projections.iter().filter(|(key, _)| !routes(key)) {
+            for (&(k, n, book, bits, _), projection) in projections.iter().filter(|_| chain) {
                 let program = &projection.program;
                 // The prefill slot carries the bound A8 programs' scratch (decode never runs them).
                 let next = match program.a8_scratch_bytes().filter(|_| index == 1) {
@@ -502,10 +504,10 @@ impl<'a> Qwen4Engine<'a> {
         let projection = projections.get(&key(weights)).with_context(|| format!("trellis {name} not bound"))?;
         let [n, k] = weights.shape;
         let (input, output) = (self.buffer(input, rows * k * 2), self.buffer(output, rows * n * 2));
-        // The shared MUL1 prefill programs: by phase (the prefill slot), never by row count. They rotate for themselves
-        // and leave no rows behind for the next matrix.
+        // The shared MUL1 prefill programs, in the prefill slot, for the units that route ([`Dense::routes`]). They rotate
+        // for themselves and leave no rows behind for the next matrix.
         let routed = slot.mul1.as_ref().filter(|_| !w.decode)
-            .and_then(|mul1| mul1_prefill::matrix(weights, Output::Bf16).filter(|&matrix| mul1.runs(matrix)).map(|matrix| (mul1, matrix)));
+            .and_then(|mul1| mul1_prefill::matrix(weights, Output::Bf16).filter(|&matrix| mul1.runs(matrix, rows)).map(|matrix| (mul1, matrix)));
         if let Some((mul1, matrix)) = routed {
             ensure!(mix.is_none(), "{name}: MUL1 prefill stores no input mix");
             // SAFETY: `input` holds `rows` BF16 rows of K and `output` `rows` BF16 rows of N on this rank's device for

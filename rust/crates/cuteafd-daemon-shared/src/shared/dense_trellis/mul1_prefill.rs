@@ -117,8 +117,10 @@ impl<'a> Mul1Prefill<'a> {
     pub fn scratch(&self) -> &Mul1PrefillScratch<'a> { &self.scratch }
     pub fn precision(&self) -> Precision { self.scratch.layout.precision }
 
-    /// Whether this owner runs `matrix`.
-    pub fn runs(&self, matrix: Dense) -> bool { self.scratch.layout.matrices.binary_search(&matrix).is_ok() }
+    /// Whether this owner runs `matrix` in a prefill unit of `rows` rows ([`Dense::routes`]); the exact chain otherwise.
+    pub fn runs(&self, matrix: Dense, rows: usize) -> bool {
+        self.scratch.layout.matrices.binary_search(&matrix).is_ok() && matrix.routes(self.scratch.layout.precision, rows)
+    }
 
     /// A prefill unit of `rows` rows of `input` through `weights` into `output`: rows with the output transform applied
     /// for [`Output::Bf16`]/[`Output::F32`], this rank's raw F32 partial for [`Output::RawF32`]. Enqueues only.
@@ -129,7 +131,7 @@ impl<'a> Mul1Prefill<'a> {
     /// meanwhile.
     pub unsafe fn launch(&self, matrix: Dense, rows: usize, input: Buffer, weights: &CoreWeights<'_>, output: Buffer,
         stream: *mut c_void) -> Result<()> {
-        ensure!(self.runs(matrix), "{matrix:?} is not a matrix of this MUL1 prefill owner");
+        ensure!(self.runs(matrix, rows), "{matrix:?} at {rows} rows does not run on this MUL1 prefill owner");
         ensure!(self::matrix(weights, matrix.output) == Some(matrix), "MUL1 weights are not a {matrix:?}");
         ensure!((1..=self.scratch.layout.capacity).contains(&rows), "a prefill unit of {rows} rows outside an owner of {}",
             self.scratch.layout.capacity);

@@ -1602,14 +1602,15 @@ Plain `int8` keeps its meaning. `core:int8` is how the MUL1 dense cores of GLM 5
 prefill: `auto` keeps them at 16 bits.
 
 On the RTX (SM120), a GLM 5.3 Flash or Qwen4 MoE dense core that is all MUL1 over 128-wide rotations prefills on the
-shared V4.1 MUL1 programs when its dense trellis package lists them (`v41_programs`; #912, #1025). At 16 bits the
-matrices with at least as many outputs as inputs take the A16 route (unpacked weights in 4096-row units), and the
-others keep the exact chain; with `core:int8` every matrix takes the INT8 route (192- or 128-row tiles). Every GEMM
-runs each tile's whole K range on one CTA, so a row's result never depends on the rows that share its launch (C1 and
-C4 outputs match); short prompts pay for it, since small units no longer split K across idle SMs. One 64 KiB-aligned
+shared V4.1 MUL1 programs when its dense trellis package lists them (`v41_programs`; #912, #1025). At 16 bits a prefill
+unit of at least 1536 rows runs the matrices with at least as many outputs as inputs on them (split-K packed GEMM,
+unpacked weights in 4096-row units); shorter units and the other matrices keep the exact chain, which stays faster
+there (measured on every Qwen4 MoE and GLM 5.3 Flash layer: never slower than the chain, 3% faster at 1536-2048 rows,
+5% at 3072, 11% at 4096). With `core:int8` every matrix takes the INT8 route at every width. One 64 KiB-aligned
 scratch and one counter buffer per GPU serve every routed matrix of the prefill slot, sized for its rows and the GPU's
-SM count, plus the raw F32 rows of the split matrices at TP2. Decode and the LM head keep their own programs. A
-package without the programs keeps the exact chain at 16 bits, and `core:int8` is refused for it.
+SM count, plus the raw F32 rows of the split matrices at TP2; at 16 bits they come on top of the exact chain's prefill
+scratch, under INT8 they replace it. Decode and the LM head keep their own programs. A package without the programs
+keeps the exact chain at 16 bits, and `core:int8` is refused for it.
 
 Benchmark cards report what ran as `exl3-prefill`: `int8`, `exact`, or each part by name when they differ, such as
 `core:int8,rtx:exact` for a compact FITQ core beside an expert package without INT8 programs. A card shows it as a

@@ -125,8 +125,9 @@ pub enum SlotScratch {
     /// The exact chain (input, core, output program) of every projection over one merged scratch.
     Chain(ProjectionScratchLayout),
     /// SM120 MUL1 prefill (#912 Track 2, #1025): one scratch and one counter buffer serve every matrix of the slot that
-    /// [`Dense::routes`]; the rest keep the exact chain over `chain`. Prefill slots of a body that is all MUL1 over
-    /// 128-wide rotations, when the package has the programs.
+    /// some prefill unit routes ([`Dense::routes`]). At 16 bits `chain` keeps every matrix's exact chain for the units
+    /// that don't route; INT8 routes every unit and has none. Prefill slots of a body that is all MUL1 over 128-wide
+    /// rotations, when the package has the programs.
     Mul1 { owner: OwnerLayout, chain: Option<ProjectionScratchLayout> },
 }
 
@@ -313,13 +314,13 @@ impl CoreCharges {
             })
             .transpose();
         // A body all MUL1 over 128-wide rotations prefills on the shared MUL1 programs where the package has them: the
-        // matrices of shapes that route ([`Dense::routes`]); the rest keep the exact chain. A package without the
-        // programs keeps the exact chain at 16 bits; INT8 has no such fallback.
+        // matrices some prefill unit routes ([`Dense::routes`]). At 16 bits the exact chain still serves every matrix in
+        // the other units. A package without the programs keeps the exact chain at 16 bits; INT8 has no such fallback.
         let mut mul1_programs = BTreeSet::new();
         let precision = if prefill.mul1 == Policy::Int8 { Precision::A8 } else { Precision::A16 };
         let routed = |w: &CoreWeightLayout| -> Result<Option<Dense>> {
             let matrix = Dense::new(w.shape[1], w.shape[0], w.width(), 1, Output::Bf16)?;
-            Ok(matrix.routes(precision).then_some(matrix))
+            Ok(matrix.routes(precision, prefill_rows).then_some(matrix))
         };
         let mut mul1_route = |body: &[CoreWeightLayout], sms: usize| -> Result<Option<OwnerLayout>> {
             if body.iter().any(|w| w.codebook != Exl3Codebook::Mul1 || w.rotation != 128) { return Ok(None); }
@@ -336,11 +337,8 @@ impl CoreCharges {
         };
         let ranks = bodies.into_iter().enumerate().map(|(rank, body)| -> Result<CoreRankLayout> {
             let prefill = match mul1_route(&body, sms[rank])? {
-                Some(owner) => {
-                    let chain = body.iter().filter_map(|w| match routed(w) { Ok(Some(_)) => None, Ok(None) => Some(Ok(w.clone())),
-                        Err(error) => Some(Err(error)) }).collect::<Result<Vec<_>>>()?;
-                    SlotScratch::Mul1 { owner, chain: (!chain.is_empty()).then(|| projection(&chain, prefill_rows, true)).transpose()? }
-                }
+                Some(owner) => SlotScratch::Mul1 { chain: (owner.precision == Precision::A16)
+                    .then(|| projection(&body, prefill_rows, true)).transpose()?, owner },
                 None => SlotScratch::Chain(projection(&body, prefill_rows, true)?),
             };
             Ok(CoreRankLayout {
@@ -637,23 +635,28 @@ mod tests {
         routed["families"]["dense_trellis_k6"]["v41_programs"] = serde_json::json!(names);
         let charge = |manifest: &serde_json::Value, request: Request, prefill_rows: usize| CoreCharges::from_package(&cfg,
             SplitCore::Trellis(&core), &[0], 1, 64, prefill_rows, None, request.core_prefill(), &[188], manifest);
-        // At 16 bits the tall out_proj (K 4096 > N 2048) keeps the exact chain; INT8 routes every matrix.
+        // At 16 bits the wide matrices route from 1536 rows and the exact chain keeps every matrix for shorter units
+        // (and the tall out_proj, K 4096 > N 2048, always); INT8 routes every matrix at every width.
         let a16_owner = OwnerLayout::new(vec![Dense::new(2048, 8192, 6, 1, Output::Bf16)?, Dense::new(512, 2048, 6, 1, Output::Bf16)?],
             4096, 188, Precision::A16)?;
+        // A prefill unit narrower than [`mul1_prefill::ROUTE_MIN_ROWS`] never routes at 16 bits.
+        assert!(matches!(charge(&routed, Request::Auto, 1024)?.ranks[0].projections[1], SlotScratch::Chain(_)));
         for prefill_rows in [2048, 4096] {
             let before = charge(&chain, Request::Auto, prefill_rows)?;
             let after = charge(&routed, Request::Auto, prefill_rows)?;
             assert!(matches!(before.ranks[0].projections[1], SlotScratch::Chain(_)));
             let SlotScratch::Mul1 { owner, chain: rest } = &after.ranks[0].projections[1] else { panic!("the prefill slot keeps the chain") };
             assert_eq!(*owner, OwnerLayout { capacity: prefill_rows, ..a16_owner.clone() });
-            assert_eq!(rest.as_ref(), Some(&ProjectionScratchLayout::for_exact_core(4096, 2048, prefill_rows, false, "mul1", 6)?));
+            let SlotScratch::Chain(whole) = &before.ranks[0].projections[1] else { unreachable!() };
+            assert_eq!(rest.as_ref(), Some(whole));
             assert_eq!((&after.ranks[0].projections[0], &after.ranks[0].target_head), (&before.ranks[0].projections[0], &before.ranks[0].target_head));
             assert!(owner.programs().iter().all(|name| after.programs.contains(&format!("dense_trellis_k6_{name}"))));
             assert!(!after.programs.iter().any(|name| name.contains("_a8_")), "A16 binds no INT8 program");
             let bytes = |charges: &CoreCharges| charges.ranks[0].requests().map(|requests| requests.iter()
                 .filter(|(name, _)| name.starts_with("prefill.") && !name.starts_with("prefill.stage")).map(|(_, bytes)| *bytes).sum::<u64>());
+            // The owner comes on top of the chain.
             let (chain_bytes, route_bytes) = (bytes(&before)?, bytes(&after)?);
-            assert!(route_bytes < chain_bytes, "{prefill_rows} rows: route {route_bytes} B, chain {chain_bytes} B");
+            assert!(route_bytes > chain_bytes, "{prefill_rows} rows: route {route_bytes} B, chain {chain_bytes} B");
             assert!(after.ranks[0].requests()?.iter().any(|(name, _)| name == "prefill.mul1-prefill.counters"));
             // INT8 on the dense core only, as the cards report it; exact keeps the 16-bit route.
             let a8 = charge(&routed, "core:int8,rtx:exact".parse().map_err(anyhow::Error::msg)?, prefill_rows)?;

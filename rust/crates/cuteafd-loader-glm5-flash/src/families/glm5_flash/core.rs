@@ -1336,10 +1336,11 @@ mod tests {
                     assert!(old.mul1_prefill.is_none() && old.prefill.is_some());
                     let owner = new.mul1_prefill.as_ref().expect("a MUL1 body prefills on the shared programs");
                     assert!(owner.precision == Precision::A16 && owner.capacity == 4096);
-                    // The owner runs the shapes that route; the exact chain keeps the tall ones (o, down, q_a, kv_a).
-                    assert!(owner.matrices.iter().all(|m| m.routes(Precision::A16)) && !owner.matrices.is_empty());
-                    let tall = new.body.iter().any(|w| w.shape[1] > w.shape[0]);
-                    assert_eq!(new.prefill.is_some(), tall, "{bits} {ranks} RTX");
+                    // The owner runs the wide shapes from 1536 rows; the exact chain keeps every matrix for shorter
+                    // units and the tall ones (o, down, q_a, kv_a) always.
+                    assert!(owner.matrices.iter().all(|m| m.routes(Precision::A16, 4096) && !m.routes(Precision::A16, 1535))
+                        && !owner.matrices.is_empty());
+                    assert_eq!(new.prefill, old.prefill, "{bits} {ranks} RTX");
                     assert_eq!((&new.decode, &new.stages, &new.target_head), (&old.decode, &old.stages, &old.target_head));
                     let split = new.body.iter().any(|w| w.side == TrellisSide::Input);
                     assert_eq!(split, ranks == 2, "{bits} {ranks} RTX");

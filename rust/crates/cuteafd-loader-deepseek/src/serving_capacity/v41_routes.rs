@@ -16,10 +16,10 @@ pub const DECODE_ROWS: usize = 128;
 /// beside it; wider decode steps (`129..=256`) run in bounded `<=128`-row pieces.
 pub const FUSED_DECODE_ROWS: usize = 128;
 pub use cuteafd_loader_placement::formats::mul1_prefill::{Launch, MAX_ROWS};
-use cuteafd_loader_placement::formats::mul1_prefill::{self, align, gemm as prefill, launch, pack, prefill_tiles, Dense, KRange, Output, Precision, ALIGN};
-/// How V4.1's prefill GEMMs spread K: split-K on every SM, as before #1025, so small units stay fast and a row's result
-/// still depends on its batch. TJ (Ask #323 B) keeps V4.1 here until a fixed-split kernel gives both.
-const K_RANGE: KRange = KRange::Split;
+use cuteafd_loader_placement::formats::mul1_prefill::{self, align, gemm as prefill, launch, pack, prefill_tiles, Dense, Output, Precision, ALIGN};
+/// V4.1's plain matrices take unpacked weights from here (`_v41_routes.UNPACKED_MIN_ROWS`); the cross-family cores wait
+/// for 4096 ([`mul1_prefill::UNPACKED_MIN_ROWS`]).
+const UNPACKED_MIN_ROWS: usize = 1024;
 const WO_A_CHUNK_ROWS: usize = 768;
 const WO_A_UNPACKED_MIN_ROWS: usize = 2048;
 /// Alignment of fused-decode scratch planes (`x_rot` and `partial`) inside the 64 KiB-aligned shared scratch (`#727`).
@@ -252,11 +252,10 @@ impl Matrix {
         ))
     }
 
-    /// The launches of a `step` of `rows` rows, in order: a prefill unit, or a decode piece of `wo_a` (up to
-    /// [`DECODE_ROWS`]; plain matrices decode through [`Self::fused_decode_launch`] or the exact programs).
-    pub fn launches(self, rows: usize, sms: usize, step: Step) -> Vec<Launch> {
+    /// The launches of a prefill unit of `rows` rows, in order. Those of `wo_a` up to [`DECODE_ROWS`] also decode.
+    pub fn launches(self, rows: usize, sms: usize) -> Vec<Launch> {
         match self {
-            Self::WoA { bits } => wo_a_launches(bits, rows, sms, step),
+            Self::WoA { bits } => wo_a_launches(bits, rows, sms),
             Self::Dense { k, n, bits, side, f32 } => dense_launches(k, n, bits, side, rows, sms, f32),
         }
     }
@@ -266,12 +265,11 @@ impl Matrix {
     }
     /// Every V4.1-own launch of an owner of `rows`: its decode pieces, unless the exact programs run them, and its units.
     pub fn all_launches(self, rows: Rows, sms: usize) -> impl Iterator<Item = Launch> {
-        let wo_a_max = if matches!(self, Self::WoA { .. }) { self.piece(rows) } else { 0 };
+        let prefill_max = if matches!(self, Self::WoA { .. }) { rows.prefill.max(self.piece(rows)) } else { rows.prefill };
         let fused_max = if self.uses_fused_decode(rows) { self.piece(rows) } else { 0 };
-        let prefill = (1..=rows.prefill).flat_map(move |r| self.launches(r, sms, Step::Prefill));
-        let wo_a = (1..=wo_a_max).flat_map(move |r| self.launches(r, sms, Step::Decode));
+        let prefill = (1..=prefill_max).flat_map(move |r| self.launches(r, sms));
         let fused = (1..=fused_max).flat_map(move |r| self.fused_decode_launch(r, sms));
-        prefill.chain(wo_a).chain(fused)
+        prefill.chain(fused)
     }
 
     /// Every V4.1-own program an owner of `rows` binds.
@@ -356,12 +354,9 @@ pub fn owner_bytes(matrices: &[Matrix], rows: Rows, sms: usize) -> Result<[usize
     ])
 }
 
-/// `_v41_routes.wo_a_launches`: decode steps of up to [`DECODE_ROWS`] take the fused decode program, and so do prefill
-/// units under [`KRange::Split`]; with [`KRange::Whole`] prefill units run the prefill GEMM at every row count, since
-/// the decode program rounds differently (#1025).
-fn wo_a_launches(bits: usize, rows: usize, sms: usize, step: Step) -> Vec<Launch> {
+fn wo_a_launches(bits: usize, rows: usize, sms: usize) -> Vec<Launch> {
     let (limit, [slice_n, slice_k]) = (4 * sms, SLICE);
-    if rows <= DECODE_ROWS && (step == Step::Decode || K_RANGE == KRange::Split) {
+    if rows <= DECODE_ROWS {
         let scratch = if rows <= 16 { vec![("rot", 0, 0), ("partial", 0, 64 * 8 * rows * 128 * 4)] } else {
             pack([("rot", SLICES * rows * slice_k * 2), ("partial", rows.div_ceil(64) * 64 * 4 * 64 * 128 * 4)])
         };
@@ -384,17 +379,16 @@ fn wo_a_launches(bits: usize, rows: usize, sms: usize, step: Step) -> Vec<Launch
     }
     for first in (0..rows).step_by(WO_A_CHUNK_ROWS) {
         let chunk = WO_A_CHUNK_ROWS.min(rows - first);
-        let (mode, swizzle, ctas, partial) = prefill_tiles(slice_k, SLICES * slice_n / 128, chunk, sms, true, K_RANGE);
-        let scratch = pack([("rot", SLICES * chunk * slice_k * 2), ("partial", partial)]);
+        let tiles = prefill_tiles(slice_k, SLICES * slice_n / 128, chunk, sms, true);
+        let scratch = pack([("rot", SLICES * chunk * slice_k * 2), ("partial", tiles.2)]);
         out.push(launch("v41_wo_a_ingress_bf16", &[first, chunk, limit], vec![("rot", scratch[0].1, scratch[0].2)]));
-        out.push(prefill(format!("v41_prefill_a16_k{bits}_wo_a"), [slice_k, SLICES * slice_n], first, chunk, sms,
-            (mode, swizzle, ctas), scratch));
+        out.push(prefill(format!("v41_prefill_a16_k{bits}_wo_a"), [slice_k, SLICES * slice_n], first, chunk, sms, tiles, scratch));
     }
     out
 }
 
 fn dense_launches(k: usize, n: usize, bits: usize, side: usize, rows: usize, sms: usize, f32: bool) -> Vec<Launch> {
-    Dense { k, n, bits, side, output: if f32 { Output::F32 } else { Output::Bf16 } }.launches_a16(rows, sms, K_RANGE)
+    Dense { k, n, bits, side, output: if f32 { Output::F32 } else { Output::Bf16 } }.launches_a16(rows, sms, UNPACKED_MIN_ROWS)
 }
 
 #[cfg(test)]
@@ -408,14 +402,14 @@ mod tests {
         [2304, 5120, 5, 1], [1152, 5120, 5, 2], [15360, 5120, 4, 1], [15360, 5120, 3, 1]];
 
     /// Programs, scalars and scratch of every launch at every row count: one digest, matching SparkInfer's Python rule
-    /// (`_v41_routes.py`) verbatim (`#938` removed tile mode 2 from `_prefill_tiles`; #1025 runs the GEMMs with no split-K).
+    /// (`_v41_routes.py`) verbatim (`#938` removed tile mode 2 from `_prefill_tiles`).
     #[test]
     fn the_port_launches_what_sparkinfer_does() {
         let (mut digest, mut lines) = (0xcbf2_9ce4_8422_2325u64, 0);
         for sms in [188, 170] {
             for rows in 1..=MAX_ROWS {
                 let plain = DENSE.iter().filter(|_| rows > DECODE_ROWS).map(|&[k, n, bits, side]| dense(k, n, bits, side));
-                for launch in std::iter::once(Matrix::WoA { bits: 5 }).chain(plain).flat_map(|matrix| matrix.launches(rows, sms, Step::Decode)) {
+                for launch in std::iter::once(Matrix::WoA { bits: 5 }).chain(plain).flat_map(|matrix| matrix.launches(rows, sms)) {
                     let mut line = launch.program.clone();
                     for scalar in &launch.scalars { line += &format!(" {scalar}"); }
                     for (name, at, bytes) in &launch.scratch { line += &format!(" {name}@{at}+{bytes}"); }
@@ -425,7 +419,6 @@ mod tests {
                 }
             }
         }
-        // SparkInfer ecea94ef37fd, the split-K rule V4.1 keeps ([`K_RANGE`]).
         assert_eq!((lines, digest), (1_789_386, 0xdaef_1957_0486_9b73));
     }
 
@@ -439,7 +432,7 @@ mod tests {
             .map(|blocks| Matrix::Dense { k, n: blocks * 128, bits: 5, side: 1, f32: false }));
         for matrix in wo_a.into_iter().chain(DENSE.map(|[k, n, bits, side]| dense(k, n, bits, side))).chain(plain) {
             for (sms, rows) in [188, 170].into_iter().flat_map(|sms| (1..=MAX_ROWS).map(move |rows| (sms, rows))) {
-                for launch in matrix.launches(rows, sms, Step::Prefill).iter().filter(|launch| launch.program.starts_with("v41_prefill_a16_")) {
+                for launch in matrix.launches(rows, sms).iter().filter(|launch| launch.program.starts_with("v41_prefill_a16_")) {
                     assert!(matches!(launch.scalars[6], 0 | 1), "{matrix:?} at {rows} rows on {sms} SMs: {launch:?}");
                     seen.insert(launch.scalars[6]);
                 }
@@ -452,7 +445,6 @@ mod tests {
     fn one_scratch_serves_every_matrix_of_an_owner() -> Result<()> {
         let query = [dense(5120, 1280, 5, 1), dense(1280, 32768, 5, 1)];
         let output = [Matrix::WoA { bits: 5 }, dense(8192, 5120, 5, 1)];
-        // Split-K ([`K_RANGE`]): prefill units of up to 128 rows run the fused decode program, as decode steps do.
         for (rows, bytes) in [(64, 12582912), (128, 25165824), (2048, 66519040), (2752, 78659584), (4096, 78659584)] {
             assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Prefill), 188)?, bytes, "wo_a at {rows} rows");
             assert_eq!(output[0].scratch_bytes(Rows::lane(rows, Step::Decode), 188)?, bytes.min(25165824), "wo_a decoding {rows} rows");

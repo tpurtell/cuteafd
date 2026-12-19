@@ -5,7 +5,7 @@ use crate::shared::{dense_trellis::{CoreHead, CoreWeights, Projection, Projectio
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, dense_trellis::{DispatchStep, InputStep, TrellisDType}, Bf16F32Add, F32Bf16Narrow};
 use cuteafd_loader_glm5_flash::{families::glm5_flash::core_admission::CoreCharges, families::glm5_flash::core_admission::CoreRankLayout, families::glm5_flash::core_admission::CoreStageLayout, families::glm5_flash::core_admission::route_stage_names, families::glm5_flash::core_admission::fp8_projection_name, families::glm5_flash::core_admission::fp8_projection_prefix};
 use crate::shared::dense_trellis::mul1_prefill::{self, Mul1Prefill, Mul1PrefillScratch};
-use cuteafd_loader_placement::formats::mul1_prefill::{Dense, OwnerLayout, Output};
+use cuteafd_loader_placement::formats::mul1_prefill::{Dense, OwnerLayout, Output, Precision};
 use std::collections::BTreeMap;
 
 /// Input and output features, sharded side, codebook, width, input rotation.
@@ -99,8 +99,10 @@ impl<'a> Rank<'a> {
             };
             let rows = if index == 0 { engine.decode_rows } else { engine.prefill_rows };
             let owner = admission.mul1_prefill.as_ref().filter(|_| index == 1);
-            // The owner runs the matrices of shapes that route; the exact chain the rest.
-            let routed = |weights: &CoreWeights<'_>| owner.and_then(|owner| route_matrix(weights).filter(|m| m.routes(owner.precision)));
+            // The owner runs the matrices some unit routes; the exact chain serves every matrix in the other units, and
+            // no matrix under INT8.
+            let routed = |weights: &CoreWeights<'_>| owner.and_then(|owner| route_matrix(weights).filter(|m| m.routes(owner.precision, rows)));
+            let chain = owner.is_none_or(|owner| owner.precision != Precision::A8);
             let mul1 = owner.map(|owner| -> Result<Mul1Prefill<'a>> {
                 // The matrices, this GPU's SM count and the activations must make the admitted owner, byte for byte.
                 ensure!(layers.iter().flat_map(|l| l.core.values()).all(|weights| route_matrix(weights).is_some()),
@@ -113,7 +115,7 @@ impl<'a> Rank<'a> {
             }).transpose()?;
             let expected = if index == 0 { admission.decode.as_ref() } else { admission.prefill.as_ref() };
             let mut actual: Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout> = None;
-            for weights in layers.iter().flat_map(|l| l.core.values()).filter(|weights| routed(weights).is_none()) {
+            for weights in layers.iter().flat_map(|l| l.core.values()).filter(|_| chain) {
                 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
                 let program = &projections[&key(weights)].program;
                 // The prefill slot carries the bound A8 programs' capacity scratch (decode never
@@ -449,7 +451,7 @@ impl<'a> GlmfEngine<'a> {
         for &(name, output) in matrices {
             // A matrix on the MUL1 prefill programs rotates its own rows and leaves none for a neighbour.
             let routed = self.active_step_header(rank).is_none() && w.core.as_ref().and_then(|slot| slot.scratch.mul1.as_ref())
-                .zip(layer.core.get(name).and_then(route_matrix)).is_some_and(|(mul1, matrix)| mul1.runs(matrix));
+                .zip(layer.core.get(name).and_then(route_matrix)).is_some_and(|(mul1, matrix)| mul1.runs(matrix, rows));
             let class = if routed { None } else { self.rotated_class(rank, layer, name, rows, cap)? };
             let step = match mix.take() {
                 Some(mix) => InputStep::RotateAndMix(mix),
@@ -531,7 +533,7 @@ impl<'a> GlmfEngine<'a> {
         // The shared MUL1 prefill programs, by phase too: the prefill slot holds their owner. They rotate for themselves
         // and leave no rows behind for the next matrix.
         let routed = slot.scratch.mul1.as_ref().filter(|_| step_header.is_none())
-            .filter(|mul1| route_matrix(weights).is_some_and(|matrix| mul1.runs(matrix)));
+            .filter(|mul1| route_matrix(weights).is_some_and(|matrix| mul1.runs(matrix, rows)));
         if let Some(mul1) = routed {
             ensure!(!matches!(step, InputStep::RotateAndMix(_)), "{name}: MUL1 prefill stores no input mix");
             return self.on(rank, || {

@@ -418,7 +418,7 @@ fn exl3_target_owners_pass_the_start_check() -> Result<()> {
 /// and decode the fused dense programs (in bounded `<=128`-row pieces up to 256 rows).
 fn route(matrices: &[Matrix], step: Step, _server: u32, rows: u32, _manifest: &Value) -> BTreeSet<String> {
     matrices.iter().flat_map(|&matrix| match (step, matrix) {
-        (Step::Prefill, _) => matrix.launches(rows as usize, 188, Step::Prefill).into_iter().map(|launch| launch.program).collect::<Vec<_>>(),
+        (Step::Prefill, _) => matrix.launches(rows as usize, 188).into_iter().map(|launch| launch.program).collect::<Vec<_>>(),
         (Step::Decode, Matrix::WoA { bits }) => vec![format!("v41_wo_a_decode_k{bits}_s8")],
         (Step::Decode, _) => vec![matrix.fused_decode_program().unwrap()],
     }).collect()

@@ -654,7 +654,7 @@ impl<'a> CoreMatrix<'a> {
                 else { projection.local(rows, input, weights, scratch, output, stream) }
             });
         }
-        unsafe { self.run(rows, step, &Operands { input, output, frequencies: None, weights: planes, slices: None }, stream) }
+        unsafe { self.run(rows, &Operands { input, output, frequencies: None, weights: planes, slices: None }, stream) }
     }
     /// The inverse RoPE of `input` (`[rows, 32768]`), then the eight slices, concatenated into `output` (`[rows, 8192]`).
     /// `input` stays as it is, so a replay over it repeats the result.
@@ -669,12 +669,11 @@ impl<'a> CoreMatrix<'a> {
         let table = |plane: usize| crate::shared::prefix::view(weights.tables.buffer, plane * WO_A_SLICES * 8, WO_A_SLICES * 8);
         let tables = [table(0)?, table(1)?, table(2)?];
         let slices = weights.slices.each_ref().map(|slice| slice.payload.buffer);
-        let launch = |rows, step, [input, frequencies, output]: [CuteafdDeviceBuffer; 3]| unsafe {
-            self.run(rows, step, &Operands { input, output, frequencies: Some(frequencies), weights: tables, slices: Some(slices) }, stream)
+        let launch = |rows, [input, frequencies, output]: [CuteafdDeviceBuffer; 3]| unsafe {
+            self.run(rows, &Operands { input, output, frequencies: Some(frequencies), weights: tables, slices: Some(slices) }, stream)
         };
-        if step == Step::Prefill { return launch(rows, step, [input, frequencies, output]); }
-        pieces(rows, self.matrix.piece(self.shared.rows), [(input, 65536), (frequencies, 256), (output, 16384)],
-            |rows, planes| launch(rows, Step::Decode, planes))
+        if step == Step::Prefill { return launch(rows, [input, frequencies, output]); }
+        pieces(rows, self.matrix.piece(self.shared.rows), [(input, 65536), (frequencies, 256), (output, 16384)], launch)
     }
     /// [`CoreScratch::step`], and that the rows fit their planes.
     fn check(&self, rows: usize, input: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer, stream: *mut c_void) -> Result<Step> {
@@ -687,8 +686,8 @@ impl<'a> CoreMatrix<'a> {
             .all(|plane| plane.device_id == self.shared.device.id), "{:?}: input or output too small for {rows} rows, or on another GPU", self.matrix);
         Ok(step)
     }
-    unsafe fn run(&self, rows: usize, step: Step, operands: &Operands, stream: *mut c_void) -> Result<()> {
-        let launches = self.matrix.launches(rows, self.shared.sms, step);
+    unsafe fn run(&self, rows: usize, operands: &Operands, stream: *mut c_void) -> Result<()> {
+        let launches = self.matrix.launches(rows, self.shared.sms);
         unsafe { self.run_launches(&launches, operands, stream) }
     }
     unsafe fn run_launches(&self, launches: &[v41_routes::Launch], operands: &Operands, stream: *mut c_void) -> Result<()> {
@@ -885,8 +884,8 @@ pub(crate) mod tests {
             fixture.record_program_launches(&library)?;
             first.begin_step(streams[0], if decode { Step::Decode } else { Step::Prefill });
             launch(&first, rows, 0)?;
-            let wanted = if !decode { matrix.launches(rows, sms, Step::Prefill).into_iter().map(|launch| (0, launch)).collect::<Vec<_>>() }
-                else { (0..rows).step_by(128).flat_map(|at| matrix.launches(128.min(rows - at), sms, Step::Decode).into_iter().map(move |launch| (at, launch))).collect() };
+            let wanted = if !decode { matrix.launches(rows, sms).into_iter().map(|launch| (0, launch)).collect::<Vec<_>>() }
+                else { (0..rows).step_by(128).flat_map(|at| matrix.launches(128.min(rows - at), sms).into_iter().map(move |launch| (at, launch))).collect() };
             let recorded = fixture.program_launches(&library)?;
             assert_eq!(recorded.len(), wanted.len());
             for (recorded, (at, wanted)) in recorded.iter().zip(&wanted) {

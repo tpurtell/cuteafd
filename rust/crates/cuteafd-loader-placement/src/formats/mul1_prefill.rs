@@ -14,11 +14,11 @@ use std::sync::Mutex;
 
 /// The widest prefill unit.
 pub const MAX_ROWS: usize = 4096;
-/// From here a matrix may run on unpacked weights: only whole 4096-row units, since below that the packed GEMM is as
-/// fast or faster on every measured shape (#1025 rule study, job #28755).
+/// From here a matrix of these cores may run on unpacked weights: only whole 4096-row units, since below that the
+/// packed GEMM is as fast or faster on their shapes (#1025, jobs #28755 and #28891). V4.1 keeps its own 1024.
 pub const UNPACKED_MIN_ROWS: usize = 4096;
-/// The same for [`KRange::Split`] (the rule before #1025).
-pub const SPLIT_UNPACKED_MIN_ROWS: usize = 1024;
+/// The narrowest 16-bit prefill unit a matrix takes these programs for ([`Dense::routes`]).
+pub const ROUTE_MIN_ROWS: usize = 1536;
 /// Unpacked weights of one launch, to stay inside L2 with the input.
 pub const UNPACKED_BAND_BYTES: usize = 64 << 20;
 /// Placement of every scratch operand.
@@ -67,40 +67,16 @@ pub fn launch(program: impl Into<String>, scalars: &[usize], scratch: Vec<(&'sta
     Launch { program: program.into(), scalars: scalars.iter().map(|&value| value as i32).collect(), scratch, slice: None }
 }
 
-/// How a prefill GEMM spreads each output tile's K range over CTAs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum KRange {
-    /// One CTA a tile, whole K in order ([`unsplit_sms`]): a row's result never depends on the rows beside it.
-    Whole,
-    /// The GEMM's Stream-K rule on every SM: a split last wave keeps small units fast, but which tiles split depends on
-    /// the row count, so a row's result depends on its batch (#1025). Unpacked weights from 1024 rows.
-    Split,
-}
-
-/// Split-K slots the prefill GEMM writes on `sms` CTAs: two per CTA that works on the split last wave.
+/// Split-K slots the prefill GEMM writes: two per CTA that works on the split last wave (`_v41_routes._split_slots`, the
+/// rule of its run()).
 pub fn partial_bytes(k: usize, blocks: usize, rows: usize, tile: usize, sms: usize) -> usize {
     let (inputs, total) = (k / 128, rows.div_ceil(tile) * blocks);
     let (waves, tail) = (total / sms, total % sms);
-    let split = if !splits(inputs, total, sms) { 0 } else if waves == 0 { total } else { tail };
+    let split = if tail == 0 || inputs < 2 { 0 }
+        else if waves == 0 { if 4 * tail < 3 * sms { total } else { 0 } }
+        else if (inputs >= 32 && waves <= 4 && 4 * tail < 3 * sms) || (inputs >= 24 && 2 * tail < sms) { tail }
+        else { 0 };
     2 * sms.min(split * inputs.min(6)) * tile * 128 * 4
-}
-
-/// Whether the prefill GEMM splits the K range of its last wave's tiles over `total` tiles on `ctas` CTAs
-/// (`_v41_routes._splits`, the rule of its run()). `inputs` is K / 128.
-pub fn splits(inputs: usize, total: usize, ctas: usize) -> bool {
-    let (waves, tail) = (total / ctas, total % ctas);
-    if tail == 0 || inputs < 2 { return false; }
-    if waves == 0 { return 4 * tail < 3 * ctas; }
-    inputs >= 24 && ((waves <= 4 && inputs >= 32 && 4 * tail < 3 * ctas) || 2 * tail < ctas)
-}
-
-/// The prefill GEMM's `sms` scalar (`_v41_routes._unsplit_sms`): the most CTAs, at most `sms`, on which it splits no
-/// tile's K range. Every tile then accumulates its whole K in order whatever the row count, so a row's result never
-/// depends on the rows that share its launch (a split last wave rounds differently, #1025), and no split-K slot is
-/// written.
-pub fn unsplit_sms(inputs: usize, blocks: usize, rows: usize, tile: usize, sms: usize) -> usize {
-    let total = rows.div_ceil(tile) * blocks;
-    (1..=sms.min(total)).rev().find(|&ctas| !splits(inputs, total, ctas)).unwrap_or(1)
 }
 
 /// The swizzle magnitude; the GEMM takes it negated for block-major order.
@@ -108,35 +84,30 @@ fn swizzle(blocks: usize, tiles: usize, sms: usize) -> usize {
     if blocks <= 12 { blocks.clamp(1, 4) } else { (sms / tiles).clamp(4, 16) }
 }
 
-/// Tile mode (0: 256 rows a tile, 1: 128), swizzle, `sms` scalar and split-K bytes of the 16-bit prefill GEMM
-/// (`_v41_routes._prefill_tiles`; [`KRange::Split`]: its rule before #1025).
-pub fn prefill_tiles(k: usize, blocks: usize, rows: usize, sms: usize, wo_a: bool, range: KRange) -> (usize, i64, usize, usize) {
+/// Tile mode (0: 256 rows a tile, 1: 128), swizzle and split-K bytes of the 16-bit prefill GEMM
+/// (`_v41_routes._prefill_tiles`).
+pub fn prefill_tiles(k: usize, blocks: usize, rows: usize, sms: usize, wo_a: bool) -> (usize, i64, usize) {
     let (wide, narrow) = (rows.div_ceil(256), rows.div_ceil(128));
+    let partial = partial_bytes(k, blocks, rows, 256, sms);
     let order = |tiles| -(if wo_a { 8 } else { swizzle(blocks, tiles, sms) } as i64);
-    let tiles = |tile| match range {
-        KRange::Whole => (unsplit_sms(k / 128, blocks, rows, tile, sms), 0),
-        KRange::Split => (sms, partial_bytes(k, blocks, rows, tile, sms)),
-    };
     if rows >= 256 && 5 * (256 * wide - rows) <= rows && wide * blocks >= sms
         && (k >= 2304 || wo_a || wide * blocks >= 4 * sms)
         // Never more split-K scratch than tiles of 128 rows can take.
-        && tiles(256).1 <= 2 * sms * 128 * 128 * 4 {
-        let (ctas, partial) = tiles(256);
-        return (0, order(wide), ctas, partial);
+        && partial <= 2 * sms * 128 * 128 * 4 {
+        return (0, order(wide), partial);
     }
-    let (ctas, partial) = tiles(128);
-    (1, order(narrow), ctas, partial)
+    (1, order(narrow), partial_bytes(k, blocks, rows, 128, sms))
 }
 
-/// Tile mode (0: 192 rows a tile, the fixed `192x128_sk`; 1: 128; 2: 64 below 128 rows, which never splits), swizzle
-/// and `sms` scalar ([`unsplit_sms`]) of the INT8 prefill GEMM (`_v41_routes._prefill_tiles_a8`).
+/// Tile mode (0: 192 rows a tile, the fixed `192x128_sk`; 1: 128; 2: 64 below 128 rows), swizzle and split-K bytes of
+/// the INT8 prefill GEMM (`_v41_routes._prefill_tiles_a8`).
 pub fn prefill_tiles_a8(k: usize, blocks: usize, rows: usize, bits: usize, sms: usize, wo_a: bool) -> (usize, i64, usize) {
-    if rows < 128 { return (2, 4, sms); }
+    if rows < 128 { return (2, 4, 0); }
     let (m192, m128) = (rows.div_ceil(192), rows.div_ceil(128));
     let wide = !wo_a && bits >= 5 && rows >= 192 && 100 * (192 * m192 - rows) <= 8 * rows
         && m192 * blocks >= 2 * sms && (k >= 4096 || m192 * blocks >= 4 * sms);
     let (mode, tiles, tile) = if wide { (0, m192, 192) } else { (1, m128, 128) };
-    (mode, -(if wo_a { 8 } else { swizzle(blocks, tiles, sms) } as i64), unsplit_sms(k / 128, blocks, rows, tile, sms))
+    (mode, -(if wo_a { 8 } else { swizzle(blocks, tiles, sms) } as i64), partial_bytes(k, blocks, rows, tile, sms))
 }
 
 /// `(first output block, blocks)` per launch: equal bands, each at most one wave of tiles and the weight budget.
@@ -147,10 +118,10 @@ pub fn unpacked_bands(k: usize, n: usize, rows: usize, sms: usize) -> Vec<(usize
     (0..blocks).step_by(count).map(|first| (first, count.min(blocks - first))).collect()
 }
 
-/// The GEMM over rows its input program prepared, on the CTAs of its tile choice (`ctas`, at most `sms`).
-pub fn gemm(program: String, [k, n]: [usize; 2], first: usize, rows: usize, sms: usize, (mode, swizzle, ctas): (usize, i64, usize),
+/// The GEMM over rows its input program prepared.
+pub fn gemm(program: String, [k, n]: [usize; 2], first: usize, rows: usize, sms: usize, (mode, swizzle, _): (usize, i64, usize),
     scratch: Vec<(&'static str, usize, usize)>) -> Launch {
-    let mut out = launch(program, &[rows, k, n, first, ctas, 4 * sms, mode], scratch);
+    let mut out = launch(program, &[rows, k, n, first, sms, 4 * sms, mode], scratch);
     out.scalars.push(swizzle as i32);
     out
 }
@@ -162,25 +133,29 @@ impl Dense {
         Ok(Self { k, n, bits, side, output })
     }
 
-    /// Whether this matrix prefills on these programs rather than on the exact chain: one fixed choice per shape and
-    /// precision, never by row count, because the two never agree bit for bit (each is invariant to the rows beside a
-    /// row on its own). INT8 always wins (#1025: 28-42% a layer at 4096 rows on the RTX PRO 6000). At 16 bits the
-    /// programs win where the output is at least as wide as the input; the exact chain's split-K wins on the tall
-    /// matrices (o, down, q_a, kv_a: up to 21% slower here at 4096 rows), measured with no split-K on 188 SMs.
-    pub fn routes(self, precision: Precision) -> bool {
-        precision == Precision::A8 || self.n >= self.k
+    /// Whether a prefill unit of `rows` rows runs this matrix on these programs rather than on the exact chain. INT8 always
+    /// does (#1025: 28-42% a layer at 4096 rows on the RTX PRO 6000). At 16 bits the chain stays faster on short units
+    /// and on matrices with fewer outputs than inputs; from [`ROUTE_MIN_ROWS`] the programs win on the others (#1025,
+    /// job #28891, 188 SMs: no layer of Qwen4 MoE or GLM 5.3 Flash slower than the chain at any row count; 3% faster
+    /// at 1536-2048 rows, 5% at 3072, 11% at 4096).
+    pub fn routes(self, precision: Precision, rows: usize) -> bool {
+        precision == Precision::A8 || (self.n >= self.k && rows >= ROUTE_MIN_ROWS)
+    }
+    /// The row counts of `1..=capacity` this matrix runs on these programs.
+    fn routed_rows(self, precision: Precision, capacity: usize) -> impl Iterator<Item = usize> {
+        (1..=capacity).filter(move |&rows| self.routes(precision, rows))
     }
 
     /// The launches of a prefill unit of `rows` rows, in order.
     pub fn launches(self, rows: usize, sms: usize, precision: Precision) -> Vec<Launch> {
-        match precision { Precision::A16 => self.launches_a16(rows, sms, KRange::Whole), Precision::A8 => self.launches_a8(rows, sms) }
+        match precision { Precision::A16 => self.launches_a16(rows, sms, UNPACKED_MIN_ROWS), Precision::A8 => self.launches_a8(rows, sms) }
     }
 
-    /// The 16-bit launches of a prefill unit with the GEMM's K ranges spread as `range` says.
-    pub fn launches_a16(self, rows: usize, sms: usize, range: KRange) -> Vec<Launch> {
+    /// The 16-bit launches of a prefill unit, on unpacked weights from `unpacked_min_rows` where they fill the card.
+    pub fn launches_a16(self, rows: usize, sms: usize, unpacked_min_rows: usize) -> Vec<Launch> {
         let Self { k, n, bits, side, output } = self;
         let (limit, dtype, blocks) = (4 * sms, output.as_str(), n / 128);
-        if rows >= if range == KRange::Split { SPLIT_UNPACKED_MIN_ROWS } else { UNPACKED_MIN_ROWS } {
+        if rows >= unpacked_min_rows {
             let bands = unpacked_bands(k, n, rows, sms);
             // At least 0.6 of the SMs busy per launch.
             if 5 * blocks * rows.div_ceil(256) >= 3 * sms * bands.len() {
@@ -194,33 +169,33 @@ impl Dense {
                 return out;
             }
         }
-        let (mode, swizzle, ctas, partial) = prefill_tiles(k, blocks, rows, sms, false, range);
-        let scratch = pack([("rot", rows * k * 2), ("partial", partial)]);
+        let tiles = prefill_tiles(k, blocks, rows, sms, false);
+        let scratch = pack([("rot", rows * k * 2), ("partial", tiles.2)]);
         vec![launch("v41_h128_ingress_bf16", &[rows, k, limit], vec![scratch[0]]),
-            gemm(format!("v41_prefill_a16_k{bits}_s{side}_{dtype}"), [k, n], 0, rows, sms, (mode, swizzle, ctas), scratch)]
+            gemm(format!("v41_prefill_a16_k{bits}_s{side}_{dtype}"), [k, n], 0, rows, sms, tiles, scratch)]
     }
 
     fn launches_a8(self, rows: usize, sms: usize) -> Vec<Launch> {
         let Self { k, n, bits, side, output } = self;
         let tiles = prefill_tiles_a8(k, n / 128, rows, bits, sms, false);
-        let scratch = pack([("aq", rows * k), ("asc", rows * k / 128 * 4), ("partial", 0)]);
+        let scratch = pack([("aq", rows * k), ("asc", rows * k / 128 * 4), ("partial", tiles.2)]);
         vec![launch("v41_h128_quant_a8", &[rows, k, 4 * sms], scratch[..2].to_vec()),
             gemm(format!("v41_prefill_a8_k{bits}_s{side}_{}", output.as_str()), [k, n], 0, rows, sms, tiles, scratch)]
     }
 
     /// Every program a prefill owner of up to `capacity` rows binds for this matrix.
     pub fn programs(self, capacity: usize, sms: usize, precision: Precision) -> BTreeSet<String> {
-        (1..=capacity).flat_map(|rows| self.launches(rows, sms, precision)).map(|launch| launch.program).collect()
+        self.routed_rows(precision, capacity).flat_map(|rows| self.launches(rows, sms, precision)).map(|launch| launch.program).collect()
     }
 
-    /// Scratch that serves every prefill unit of `1..=capacity` rows.
+    /// Scratch that serves every prefill unit of `1..=capacity` rows that runs on these programs.
     pub fn scratch_bytes(self, capacity: usize, sms: usize, precision: Precision) -> Result<usize> {
         ensure!((1..=MAX_ROWS).contains(&capacity) && sms > 0, "{self:?}: prefill scratch for {capacity} rows on {sms} SMs");
         // Plans ask for the same few matrices over and over.
         static SEEN: Mutex<BTreeMap<(Dense, usize, usize, Precision), usize>> = Mutex::new(BTreeMap::new());
         let key = (self, capacity, sms, precision);
         if let Some(&bytes) = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) { return Ok(bytes); }
-        let bytes = (1..=capacity).flat_map(|rows| self.launches(rows, sms, precision))
+        let bytes = self.routed_rows(precision, capacity).flat_map(|rows| self.launches(rows, sms, precision))
             .flat_map(|launch| launch.scratch).map(|(_, at, bytes)| at + align(bytes)).max().unwrap_or(0);
         SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, bytes);
         Ok(bytes)
@@ -234,7 +209,8 @@ pub fn counter_bytes(sms: usize) -> usize { align(counter_words(sms) * 4) }
 
 /// The one scratch buffer of an owner whose `matrices` run one after another on one stream.
 pub fn scratch_bytes(matrices: &[Dense], capacity: usize, sms: usize, precision: Precision) -> Result<usize> {
-    ensure!(!matrices.is_empty(), "a MUL1 prefill owner without matrices");
+    ensure!(matrices.iter().any(|matrix| matrix.routes(precision, capacity)),
+        "a MUL1 prefill owner of {capacity} rows ({precision:?}) without a matrix that routes");
     matrices.iter().try_fold(0, |most, matrix| Ok(most.max(matrix.scratch_bytes(capacity, sms, precision)?)))
 }
 
@@ -328,7 +304,7 @@ mod tests {
         (4096, 1536, 6, 1, Output::F32), (4096, 4096, 6, 2, Output::Bf16)];
 
     /// Programs, scalars and scratch of every launch at every row count on both SM counts, A16 and A8: digests of
-    /// SparkInfer's Python rule (`_v41_routes.dense_launches` / `dense_launches_a8` with no split-K, SparkInfer 595f6e0453), same line format.
+    /// SparkInfer's Python rule (`_v41_routes.dense_launches(..., unpacked_min_rows=4096)` / `dense_launches_a8`, SparkInfer 6eae0d6532), same line format.
     #[test]
     fn the_port_launches_what_sparkinfer_does() {
         for (precision, expected) in [(Precision::A16, PYTHON_A16), (Precision::A8, PYTHON_A8)] {
@@ -337,17 +313,22 @@ mod tests {
             assert_eq!(digest(launches), expected, "{precision:?}");
         }
     }
-    const PYTHON_A16: (usize, u64) = (229_592, 0x3a22_0993_91a0_d843);
-    const PYTHON_A8: (usize, u64) = (229_376, 0xea9b_3a46_2515_0f22);
+    const PYTHON_A16: (usize, u64) = (229_592, 0x6e64_d172_8ffe_c357);
+    const PYTHON_A8: (usize, u64) = (229_376, 0xd30f_6f32_bc74_e767);
 
     #[test]
     fn one_scratch_serves_every_launch_of_every_matrix_of_an_owner() -> Result<()> {
         let owner: Vec<Dense> = MATRICES.iter().map(|&(k, n, bits, side, output)| Dense::new(k, n, bits, side, output)).collect::<Result<_>>()?;
         for precision in [Precision::A16, Precision::A8] {
-            for capacity in [1, 127, 128, 129, 1023, 1024, 2048, 2752, 4096] {
+            for capacity in [1, 127, 128, 129, 1023, 1024, 1535, 1536, 2048, 2752, 4096] {
+                if precision == Precision::A16 && capacity < ROUTE_MIN_ROWS {
+                    assert!(scratch_bytes(&owner, capacity, 188, precision).is_err(), "nothing routes below {ROUTE_MIN_ROWS} rows");
+                    continue;
+                }
                 let whole = scratch_bytes(&owner, capacity, 188, precision)?;
                 for matrix in &owner {
-                    for rows in 1..=capacity {
+                    // Only the units that route run these launches ([`Dense::routes`]).
+                    for rows in (1..=capacity).filter(|&rows| matrix.routes(precision, rows)) {
                         for launch in matrix.launches(rows, 188, precision) {
                             for (_, at, bytes) in launch.scratch {
                                 assert!(at % ALIGN == 0 && at + bytes <= whole, "{matrix:?} {rows} {precision:?}");

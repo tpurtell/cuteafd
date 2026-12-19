@@ -240,7 +240,7 @@ fn a_prefill_unit_is_right_and_repeats() -> Result<()> {
         let decoded = values(&card.read(bench.output.buffer, 0, widest * n * 2)?, false);
         for rows in units {
             let scratch = bench.shared.scratch();
-            let end = owner.launches(rows, sms, Step::Prefill).iter().flat_map(|launch| &launch.scratch).map(|plane| plane.1 + plane.2).max().unwrap_or(0);
+            let end = owner.launches(rows, sms).iter().flat_map(|launch| &launch.scratch).map(|plane| plane.1 + plane.2).max().unwrap_or(0);
             let behind = (scratch.bytes - end).min(1 << 20);
             let mut first = Vec::new();
             let mut other = 0;

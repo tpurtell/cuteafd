@@ -259,7 +259,8 @@ impl CoreCharges {
         };
         // A body all MUL1 over 128-wide rotations prefills on the shared MUL1 programs where the package has them. A
         // package without them keeps the exact chain at 16 bits; INT8 has no such fallback.
-        // Of those, the matrices of shapes that route ([`Dense::routes`]); the rest keep the exact chain.
+        // Of those, the matrices some prefill unit routes ([`Dense::routes`]). At 16 bits the exact chain still serves
+        // every matrix in the shorter units, so the slot keeps its whole chain; INT8 routes every matrix at every width.
         let precision = if prefill.mul1 == Policy::Int8 { Precision::A8 } else { Precision::A16 };
         let routed = |w: &CoreWeightLayout| -> Result<Option<Dense>> {
             let matrix = if w.side == TrellisSide::Input {
@@ -267,7 +268,7 @@ impl CoreCharges {
             } else {
                 Dense::new(w.shape[1], w.shape[0], w.width(), 1, Output::Bf16)?
             };
-            Ok(matrix.routes(precision).then_some(matrix))
+            Ok(matrix.routes(precision, unit).then_some(matrix))
         };
         let mut mul1_route = |body: &[CoreWeightLayout], sms: usize| -> Result<Option<OwnerLayout>> {
             if body.is_empty() || body.iter().any(|w| w.codebook != cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
@@ -291,10 +292,8 @@ impl CoreCharges {
                 CoreStageLayout::new(cfg, unit, ranks, owned, scratch(rank, false)?)?]) };
             let mul1_prefill = mul1_route(&body, sms[rank])?;
             let decode = projection(&body, decode_rows, false)?;
-            let prefill = if mul1_prefill.is_some() {
-                let chain = body.iter().filter_map(|w| match routed(w) { Ok(Some(_)) => None, Ok(None) => Some(Ok(w.clone())),
-                    Err(error) => Some(Err(error)) }).collect::<Result<Vec<_>>>()?;
-                projection(&chain, unit, true)?
+            let prefill = if mul1_prefill.as_ref().is_some_and(|owner| owner.precision == Precision::A8) {
+                None
             } else { projection(&body, unit, true)? };
             let target_head = if rank == 0 { head_scratch(decode_rows)? } else { None };
             let draft_head = if rank == 0 { draft_rows.map(head_scratch).transpose()?.flatten() } else { None };
