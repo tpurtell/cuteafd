@@ -903,9 +903,6 @@ def _export_exl3(extra, output, compute=None):
                     else package.profiles_for_role(role, geometry))
     schedule_params = inspect.signature(package.default_decode_schedule).parameters
     schedule_kwargs = {k: v for k, v in dict(codebook=codebook, compute=compute).items() if k in schedule_params}
-    decode_tile_params = (inspect.signature(package.decode_tile).parameters
-                          if hasattr(package, "decode_tile") else {})
-    decode_tile_kwargs = {k: v for k, v in dict(codebook=codebook, bits=bits).items() if k in decode_tile_params}
     for profile, width, experts, topk, dtype, _ in profiles:
         for rows in capacities:
             cooperative_only = cooperative_cell(width, rows)
@@ -915,8 +912,7 @@ def _export_exl3(extra, output, compute=None):
             if compact:
                 options["compact_weights"] = True
             tile = ((64, 128, 64, 128) if compact else
-                    package.decode_tile(geometry, width, rows, **decode_tile_kwargs)
-                    if hasattr(package, "decode_tile") else None)
+                    package.decode_tile(geometry, width, rows, codebook=codebook, bits=bits))
             if tile is not None:
                 options["tile"] = tile
             options["hidden"] = package.GEOMETRIES[geometry][0]
@@ -1769,9 +1765,14 @@ def main():
             env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_SOURCE_ROOT=str(source),
                        CUTEAFD_SPARKINFER_SOURCE_DIR=str(source / "third_party/sparkinfer"),
                        CUTEAFD_SPARKINFER_LOCK_FILE=str(source / "third_party/sparkinfer.lock.json"))
+            # The EXL3 worker calls its own package's decode_tile API. A
+            # baseline from before #929 has a different call signature.
+            worker_script = (source / "scripts/build/compare-sm-exports.py"
+                             if source != ROOT and exporter == "package_exl3_aot.py"
+                             else Path(__file__).resolve())
             with (directory / "export.log").open("w") as log:
                 try:
-                    subprocess.run([sys.executable, str(Path(__file__).resolve()), "--_worker", json.dumps(payload)],
+                    subprocess.run([sys.executable, str(worker_script), "--_worker", json.dumps(payload)],
                                    env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=args.timeout)
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                     log.flush()

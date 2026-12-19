@@ -369,6 +369,18 @@ fn check_gptqmodel_manifest_with_role(
     ensure!(compact.get("native_quantization_config") == manifest.get("native_quantization_config"),
         "compact/full EXL3 metadata disagree at native_quantization_config");
     check_header_widths_with_role(manifest, derived, backbone_layers, routed_only)?;
+    // MCQ writes the lowest routed width as base bits. Mixed packages may also
+    // declare a target average. Only a uniform inventory fixes a unique rate.
+    if format.and_then(Value::as_u64) == Some(super::exl3_storage::FITQ_FORMAT_F32)
+        && manifest.get("expert_bits").is_none() && manifest.get("expert_bits_by_layer").is_none()
+    {
+        let mut rates = derived.iter().filter(|(name, _)| routed(name))
+            .map(|(_, module)| super::exl3_storage::bits_per_weight(module.bits));
+        if let Some(rate) = rates.next() {
+            ensure!(!rates.all(|other| other == rate) || manifest["bits"].as_f64() == Some(rate),
+                "EXL3 FITQ base bits {} disagree with uniform routed width K{rate}", manifest["bits"]);
+        }
+    }
     let compact = compact.as_object().context("missing compact EXL3 config")?;
     ensure!(compact.get("quant_method") == Some(&Value::from("exl3")), "config must declare EXL3 quantization");
     for (key, value) in compact {
@@ -565,6 +577,37 @@ mod tests {
             let error = check_gptqmodel_manifest(&compact, &manifest, &wrong, 2).unwrap_err().to_string();
             assert!(error.contains(stem) && error.contains(key), "{error}");
             assert!(check_header_widths(&compact, &wrong, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn fitq_uniform_base_rate_tracks_routed_markers_but_mixed_rates_can_be_targets() {
+        use crate::formats::exl3_storage::{FITQ_FORMAT_F32, FITQ_Q3K4P5};
+        let (mut compact, mut manifest) = publication();
+        let mut modules = storage();
+        for config in [&mut compact, &mut manifest] {
+            config.as_object_mut().unwrap().remove("mtp_bits");
+            config["codebook"] = "fitq".into();
+            config["fitq_format"] = FITQ_FORMAT_F32.into();
+            config["bits"] = 3.into();
+        }
+        for (name, module) in &mut modules {
+            module.codebook = Exl3Codebook::FitqF32;
+            module.bits = if routed(name) { FITQ_Q3K4P5 } else { 6 };
+        }
+        for reader in [check_gptqmodel_manifest, check_routed_gptqmodel_manifest] {
+            let error = reader(&compact, &manifest, &modules, 3).unwrap_err();
+            assert!(error.to_string().contains("uniform routed width K4.5"), "{error}");
+        }
+        compact["bits"] = 4.5.into();
+        manifest["bits"] = 4.5.into();
+        check_gptqmodel_manifest(&compact, &manifest, &modules, 3).unwrap();
+        modules.get_mut("model.layers.1.mlp.experts.0.gate_proj").unwrap().bits = 4;
+        for declared in [4.0, 4.25] {
+            compact["bits"] = declared.into();
+            manifest["bits"] = declared.into();
+            check_gptqmodel_manifest(&compact, &manifest, &modules, 3).unwrap();
+            check_routed_gptqmodel_manifest(&compact, &manifest, &modules, 3).unwrap();
         }
     }
 

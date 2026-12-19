@@ -844,6 +844,27 @@ def test_expected_removals_main_gates_exact_aggregate_and_baseline(tmp_path, mon
     assert error.value.code == 2
 
 
+def test_exl3_source_comparison_pairs_each_worker_with_its_package(tmp_path, monkeypatch):
+    baseline = tmp_path / "baseline"
+    (baseline / "third_party").mkdir(parents=True)
+    (baseline / "third_party/sparkinfer.lock.json").write_text("{}")
+    calls = []
+
+    def capture(argv, *, env, **kwargs):
+        payload = json.loads(argv[-1])
+        calls.append((Path(argv[1]), Path(env["CUTEAFD_SOURCE_ROOT"]), payload.get("baseline_source", False)))
+
+    monkeypatch.setattr(compare_sm.subprocess, "run", capture)
+    monkeypatch.setattr(compare_sm, "jobs", lambda _: [("group", "package_exl3_aot.py", [])])
+    monkeypatch.setattr(compare_sm, "compare", lambda *args, **kwargs: dict(programs=[], added_programs=[], removed_programs=[]))
+    monkeypatch.setattr(compare_sm, "load_file", lambda *_: SimpleNamespace(check_path=lambda _: None))
+    monkeypatch.setattr(sys, "argv", ["compare-sm-exports.py", "--output-dir", str(tmp_path / "out"),
+                                      "--baseline-source", str(baseline)])
+    assert compare_sm.main() == 0
+    assert calls == [(root / "scripts/build/compare-sm-exports.py", root, root == baseline)
+                     for root in (baseline, ROOT)]
+
+
 def test_main_reports_additions_without_changing_source_gate(tmp_path, monkeypatch, capsys):
     group = tmp_path / "group"
     group.mkdir()
@@ -1098,7 +1119,7 @@ def test_multitier_exports_do_not_use_two_tier_only_schedules(tmp_path, monkeypa
         route_block=lambda *_: 8, swiglu_limit=lambda *_: 10.0,
         wire_input=lambda *_: False, ws_input_stages=lambda *_: None,
         ws_dynamic_tiles=lambda *_: False, ws_tile=lambda *_: None,
-        decode_tile=lambda *_: None, activation=lambda *_: "silu",
+        decode_tile=lambda *_, codebook, bits: None, activation=lambda *_: "silu",
         default_decode_schedule=lambda *_: None,
         decode_schedule_variants=lambda *_: [],
     )
