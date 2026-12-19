@@ -1578,15 +1578,17 @@ def factory_for_descriptor(desc: ProgramDescriptor) -> partial:
     raise ValueError(f"unrecognized NemoChonk op {op!r} for {desc.name!r}")
 
 
-def _compile_serving_decode_topk(**kwargs):
+def _compile_serving_decode_topk(*, expected_heads: int, **kwargs):
     from b12x.integration.cuteafd.nemochonk_attn import compile_nemochonk_index_topk_aot
 
+    heads = kwargs["num_heads"]
+    if heads != expected_heads:
+        raise ValueError(f"NemoChonk indexer requires {expected_heads} heads, got {heads}")
     program = compile_nemochonk_index_topk_aot(**kwargs)
     g = program.geometry
     # SparkInfer uses "paged_fused" for two different algorithms. NemoChonk uses
     # _narrow_fused.py (rank64 ties, last CTA merges, no grid barrier). Only
     # identify that specific ABI here; the shared guards reject generic fused.
-    heads = kwargs["num_heads"]
     if (heads not in (4, 8) or program.name != f"nemochonk_index_topk_decode_h{heads}_logical"
             or g.get("route") != "paged_fused" or g.get("mode") != "decode"
             or g.get("num_heads") != heads or g.get("topk") != INDEX_TOPK
@@ -1599,9 +1601,19 @@ def _compile_serving_decode_topk(**kwargs):
 
 
 def serving_programs(geometries: Sequence[str]):
-    for family, suffix, op, params, factory in programs(geometries=geometries, include_live=False):
+    selected = normalize_geometries(geometries)
+    # A mixed Nano/Flash table carries both head counts. Bind each factory to
+    # the geometry behind its exact symbol, including the TP2-only Flash case.
+    heads_by_suffix = {
+        index_topk_suffix(spec.index_heads, "decode", cap): spec.index_heads
+        for spec in (GEOMETRY_SPECS[name] for name in selected)
+        for cap in SUPPORTED_DECODE_ROWS
+    }
+    for family, suffix, op, params, factory in programs(geometries=selected, include_live=False):
         if op == "index_topk" and params["mode"] == "decode":
-            factory = partial(_compile_serving_decode_topk, **factory.keywords)
+            if suffix not in heads_by_suffix or params["num_heads"] != heads_by_suffix[suffix]:
+                raise ValueError(f"unexpected NemoChonk indexer {suffix} for {selected}")
+            factory = partial(_compile_serving_decode_topk, expected_heads=heads_by_suffix[suffix], **factory.keywords)
         yield family, suffix, op, params, factory
 
 

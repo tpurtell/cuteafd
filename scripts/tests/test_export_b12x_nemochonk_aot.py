@@ -1176,7 +1176,7 @@ def test_live_sparkinfer_offline_aot_compile_and_rust_abi_parity(tmp_path: Path)
 
 
 @pytest.mark.parametrize("geometries,heads", [
-    (("nano",), {4}), (("flash", "flash2"), {8}), (("nano", "flash", "flash2"), {4, 8}),
+    (("nano",), {4}), (("flash2",), {8}), (("flash", "flash2"), {8}), (("nano", "flash", "flash2"), {4, 8}),
 ])
 def test_serving_identifies_only_deterministic_narrow_decode(stubbed_sparkinfer, monkeypatch, geometries, heads):
     from dataclasses import dataclass
@@ -1201,6 +1201,13 @@ def test_serving_identifies_only_deterministic_narrow_decode(stubbed_sparkinfer,
         d.name for d in exporter.plan_programs(geometries=geometries, include_live=False)
     ]
     work += live_nemochonk.nemochonk_live_twins(work)
+    if geometries == ("flash2",):
+        names = [f"{family}_{suffix}" for family, suffix, *_ in work]
+        assert len(names) == len(set(names))
+        assert set(names) == {d.name for d in exporter.plan_programs(geometries="flash2")}
+        assert "nemochonk_flash_gdp_core_h20_m128_live" in names
+        assert not any("_gdp_core_h40_" in name for name in names)
+        assert {params["num_q_heads"] for _, _, op, params, _ in work if op == "sparse_mqa"} == {16, 32}
     seen = set()
     for _, _, op, params, factory in work:
         if op != "index_topk":
@@ -1210,6 +1217,8 @@ def test_serving_identifies_only_deterministic_narrow_decode(stubbed_sparkinfer,
             continue
         g = factory().geometry
         assert g["route"] == "narrow_fused"
+        with pytest.raises(ValueError, match="NemoChonk indexer requires"):
+            factory(num_heads=8 if g["num_heads"] == 4 else 4)
         seen.add((g["num_heads"], g["max_rows"], g["live_rows"]))
         for override in ({"num_heads": 64}, {"minimum_sms": 48}, {"deterministic": False},
                          {"runtime_sm_count": True}, {"max_rows": 256}, {"supertile_tokens": 128}):
