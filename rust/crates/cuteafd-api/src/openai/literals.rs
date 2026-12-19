@@ -2427,8 +2427,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn real_tokenizers_shield_tool_schemas_and_arguments_across_shield_families() {
+    struct FamilyCase {
+        name: &'static str,
+        snapshot: &'static str,
+        profile: fn(&std::path::Path) -> ModelProfile,
+        tokens: &'static [&'static str],
+        schema_grammar: bool,
+        assistant_content_preserves_control: bool,
+        check_extra_part_keys: bool,
+    }
+
+    fn real_tokenizer_shield_cases() -> [FamilyCase; 20] {
         use crate::openai::chat::{
             deepseek::v41_turns::{
                 V41Turns, V41_1017_MODEL_ID, V41_1214_MODEL_ID, V41_ORIGINAL_MODEL_ID,
@@ -2436,26 +2445,7 @@ mod tests {
             ergo, ernie55_flash, hy4_flash, inkling2, kimi, lfm3, ling3, minimax, mistral, muse,
             qwen4_moe, step5,
         };
-        let Some(hf_home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") else {
-            eprintln!(
-                "SKIP real_tokenizers_shield_tool_schemas_and_arguments_across_shield_families: \
-                 CUTEAFD_DEPLOYMENT_TEST_HF_HOME is unset"
-            );
-            return;
-        };
-        let hub = std::path::PathBuf::from(hf_home).join("hub");
-
-        struct FamilyCase {
-            name: &'static str,
-            snapshot: &'static str,
-            profile: fn(&std::path::Path) -> ModelProfile,
-            tokens: &'static [&'static str],
-            schema_grammar: bool,
-            assistant_content_preserves_control: bool,
-            check_extra_part_keys: bool,
-        }
-
-        let families = [
+        [
             FamilyCase {
                 name: "deepseek_v41_1214",
                 snapshot: "models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe",
@@ -2644,14 +2634,28 @@ mod tests {
                 assistant_content_preserves_control: false, // Ergo render_literals shields assistant content too
                 check_extra_part_keys: false,
             },
-        ];
+        ]
+    }
 
+    fn run_real_tokenizer_shield_slice(range: std::ops::Range<usize>) {
+        let Some(hf_home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") else {
+            eprintln!(
+                "SKIP real_tokenizers_shield_tool_schemas_and_arguments_across_shield_families: \
+                 CUTEAFD_DEPLOYMENT_TEST_HF_HOME is unset"
+            );
+            return;
+        };
+        let hub = std::path::PathBuf::from(hf_home).join("hub");
+        let families = real_tokenizer_shield_cases();
         assert_eq!(families.len(), 20, "all 16 ModelEncoding variants (20 profiles) must be tested");
+        let mut tokenizers = std::collections::HashMap::<&str, LoadedTokenizer>::new();
 
-        for case in &families {
+        for case in &families[range] {
             let snap = hub.join(case.snapshot);
             assert!(snap.is_dir(), "{}: missing snapshot {}", case.name, snap.display());
-            let tok = LoadedTokenizer::from_snapshot(&snap).unwrap();
+            let tok = tokenizers
+                .entry(case.snapshot)
+                .or_insert_with(|| LoadedTokenizer::from_snapshot(&snap).unwrap());
             let ids_map: Vec<(&str, u32)> = case
                 .tokens
                 .iter()
@@ -3023,6 +3027,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn real_tokenizers_shield_tool_schemas_and_arguments_across_shield_families() {
+        run_real_tokenizer_shield_slice(0..5);
+    }
+
+    #[test]
+    fn real_tokenizers_shield_tool_schemas_and_arguments_qwen_to_step5() {
+        run_real_tokenizer_shield_slice(5..10);
+    }
+
+    #[test]
+    fn real_tokenizers_shield_tool_schemas_and_arguments_muse_to_hy4_flash() {
+        run_real_tokenizer_shield_slice(10..15);
+    }
+
+    #[test]
+    fn real_tokenizers_shield_tool_schemas_and_arguments_hy4_to_ergo() {
+        run_real_tokenizer_shield_slice(15..20);
     }
 
     #[test]

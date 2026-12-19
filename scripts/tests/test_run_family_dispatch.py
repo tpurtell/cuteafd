@@ -1975,7 +1975,7 @@ print(json.dumps(deployment))
         active_count = len(encoder_plan.get("spark_roles", range(exact_count)))
     else:
         active_count = exact_count
-    expected = 0 if native_v41 or completed.returncode else active_count
+    expected = 0 if native_v41 or completed.returncode or "--dry-run" in extra_args else active_count
     deadline = time.monotonic() + 10
     while True:
         text = read(stderr_path)

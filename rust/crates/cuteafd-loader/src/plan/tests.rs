@@ -8039,25 +8039,14 @@ fn kimi_and_muse_refuse_host_embedding_before_placement() {
 
 /// `EXL3_PREFILL=int8` is refused by one check in front of every family's layout (#898): a family without an int8
 /// prefill path cannot plan as if nothing had been asked, with Sparks or without. The other values change no plan.
-#[test]
-fn every_family_without_int8_prefill_refuses_it_by_model_name() {
+fn check_families_without_int8_prefill_refuse_it(cases: &[(&str, &dyn Fn(&std::path::Path))]) {
     use cuteafd_loader_placement::plan::fitq_prefill::Request;
     let hub = tempfile::tempdir().unwrap();
-    let write: [(&str, &dyn Fn(&std::path::Path)); 8] = [
-        ("qwen4", &|dir| testing::write_snapshot(dir, &qwen4_config(4), &qwen4_coordinator(&qwen4_config(4), false), None)),
-        ("kimi_k3", &|dir| write_kimi_snapshot(dir, true)),
-        ("mimo_v2", &|dir| testing::write_snapshot(dir, &mimo_flash_config(), &mimo_flash_tensors(), Some(1))),
-        ("muse_spark", &|dir| write_muse_spark_snapshot(dir, &[4])),
-        ("deepseek_v4", &|dir| write_v4_snapshot(dir)),
-        // V4.1 has one for its MUL1 experts, which this FP8 checkpoint does not have.
-        ("deepseek_v41", &|dir| write_v41_snapshot(dir)),
-        ("mistral_large4", &|dir| write_mistral_large4_snapshot(dir, None, true)),
-        ("ergo", &|dir| write_ergo_mc_snapshot(dir)),
-    ];
-    for (family, write) in write {
+    for &(family, write) in cases {
         let dir = hub.path().join(format!("models--org--{family}/snapshots/0123"));
         std::fs::create_dir_all(&dir).unwrap();
         write(&dir);
+        let input = BudgetedPlanInput::open(&dir).unwrap();
         let why = if family == "deepseek_v41" { "this launch runs no EXL3 experts".into() } else { format!("CuteAFD has none for {family}") };
         for ranks in [0, 2] {
             let report = |request| {
@@ -8065,7 +8054,7 @@ fn every_family_without_int8_prefill_refuses_it_by_model_name() {
                     layout: Some(layout::LayoutOptions { rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES],
                         host_memory: Some(SimulatedHost::raptor().host_ram), fitq_prefill: request, ..Default::default() }),
                     ..Default::default() };
-                plan(&dir, &options).unwrap()
+                input.plan(&options).unwrap()
             };
             let asked = report(Request::Int8);
             assert_eq!(asked.family.as_deref(), Some(family));
@@ -8076,6 +8065,39 @@ fn every_family_without_int8_prefill_refuses_it_by_model_name() {
             assert!(auto == exact && !auto.contains("EXL3_PREFILL"), "{family}, {ranks} Sparks: {auto}");
         }
     }
+}
+
+#[test]
+fn every_family_without_int8_prefill_refuses_it_by_model_name() {
+    check_families_without_int8_prefill_refuse_it(&[
+        ("qwen4", &|dir| testing::write_snapshot(dir, &qwen4_config(4), &qwen4_coordinator(&qwen4_config(4), false), None)),
+        ("kimi_k3", &|dir| write_kimi_snapshot(dir, true)),
+    ]);
+}
+
+#[test]
+fn every_family_without_int8_prefill_refuses_it_mimo_and_muse() {
+    check_families_without_int8_prefill_refuse_it(&[
+        ("mimo_v2", &|dir| testing::write_snapshot(dir, &mimo_flash_config(), &mimo_flash_tensors(), Some(1))),
+        ("muse_spark", &|dir| write_muse_spark_snapshot(dir, &[4])),
+    ]);
+}
+
+#[test]
+fn every_family_without_int8_prefill_refuses_it_deepseek() {
+    check_families_without_int8_prefill_refuse_it(&[
+        ("deepseek_v4", &|dir| write_v4_snapshot(dir)),
+        // V4.1 has one for its MUL1 experts, which this FP8 checkpoint does not have.
+        ("deepseek_v41", &|dir| write_v41_snapshot(dir)),
+    ]);
+}
+
+#[test]
+fn every_family_without_int8_prefill_refuses_it_ml4_and_ergo() {
+    check_families_without_int8_prefill_refuse_it(&[
+        ("mistral_large4", &|dir| write_mistral_large4_snapshot(dir, None, true)),
+        ("ergo", &|dir| write_ergo_mc_snapshot(dir)),
+    ]);
 }
 
 #[test]

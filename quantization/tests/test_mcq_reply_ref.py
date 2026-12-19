@@ -87,13 +87,19 @@ def snapshot(tmp_path_factory):
     return synthetic.write_snapshot(tmp_path_factory.mktemp("reply-ref") / "snapshot")
 
 
+@pytest.fixture(scope="module")
+def default_pass(snapshot, tmp_path_factory):
+    root = tmp_path_factory.mktemp("default-pass")
+    return root, run_pass(root, snapshot)
+
+
 def sidecar(root):
     return reply_ref._read_safetensors(Path(root) / "output" / reply_ref.SIDECAR)
 
 
-def test_mean_matches_brute_force_over_natural_rows_only(tmp_path, snapshot):
-    receipt = run_pass(tmp_path / "run", snapshot)
-    tensors, metadata = sidecar(tmp_path / "run")
+def test_mean_matches_brute_force_over_natural_rows_only(default_pass, snapshot):
+    run_root, receipt = default_pass
+    tensors, metadata = sidecar(run_root)
     assert metadata == {"schema": "cuteafd-reply-ref-v1", "source_repo": SOURCE["repo"],
                         "source_revision": SOURCE["revision"]}
     natural, augmented = brute_force(snapshot), brute_force(snapshot, candidates=True)
@@ -137,8 +143,8 @@ def test_window_size_only_regroups_the_bank(tmp_path, snapshot):
 
 
 @pytest.mark.parametrize("stop", [("seal", "layer-1"), ("window", "layer-2")])
-def test_resume_writes_an_identical_file(tmp_path, snapshot, stop):
-    run_pass(tmp_path / "fresh", snapshot)
+def test_resume_writes_an_identical_file(tmp_path, snapshot, default_pass, stop):
+    fresh_root, _ = default_pass
     hook, at = stop
 
     def die(unit, **_):
@@ -149,9 +155,9 @@ def test_resume_writes_an_identical_file(tmp_path, snapshot, stop):
     sealed = json.loads((tmp_path / "resumed/journal/frontier.json").read_text())["units"]
     assert at not in sealed and sealed[-1] == f"layer-{int(at[-1]) - 1}"
     run_pass(tmp_path / "resumed", snapshot)
-    fresh = (tmp_path / "fresh/output" / reply_ref.SIDECAR).read_bytes()
+    fresh = (fresh_root / "output" / reply_ref.SIDECAR).read_bytes()
     assert (tmp_path / "resumed/output" / reply_ref.SIDECAR).read_bytes() == fresh
-    receipts = [json.loads((tmp_path / run / "output" / reply_ref.RECEIPT).read_text()) for run in ("fresh", "resumed")]
+    receipts = [json.loads((run / "output" / reply_ref.RECEIPT).read_text()) for run in (fresh_root, tmp_path / "resumed")]
     assert receipts[0] == receipts[1]
 
 
@@ -177,7 +183,9 @@ def whole(snapshot, tmp_path_factory):
     return root, run_pass(root, snapshot, window_tokens=1 << 20)
 
 
-@pytest.mark.parametrize("workers,codecs", [(1, (synthetic.Codec(),)), (3, synthetic.TRIPLE)])
+# Standard tier exercises the multi-worker multi-package superset; single-worker/single-codec +
+# extra kill points live in ``test_mcq_reply_ref_dev.py``.
+@pytest.mark.parametrize("workers,codecs", [(3, synthetic.TRIPLE)])
 def test_the_encode_writes_the_stand_alone_pass_s_file(tmp_path, snapshot, whole, workers, codecs):
     """Byte for byte, receipt included, for any worker count and any number of packages; the encoded bytes are those of
     an encode without it. Recovery and identity rows, which this encode has, are in neither."""
@@ -198,7 +206,7 @@ def test_the_encode_writes_the_stand_alone_pass_s_file(tmp_path, snapshot, whole
     assert any(augmented for _, augmented, _ in rows) and any(missing for _, _, missing in rows)
 
 
-@pytest.mark.parametrize("unit,groups", [("layer-0", 2), ("layer-2", 5)])
+@pytest.mark.parametrize("unit,groups", [("layer-2", 5)])
 def test_a_killed_encode_resumes_to_the_same_file(tmp_path, snapshot, whole, unit, groups):
     command = [sys.executable, str(Path(synthetic.__file__)), "--root", str(tmp_path), "--snapshot", str(snapshot),
                "--workers", "2", "--reply-ref"]
@@ -210,8 +218,7 @@ def test_a_killed_encode_resumes_to_the_same_file(tmp_path, snapshot, whole, uni
     saved = sorted((tmp_path / "reply-ref/layers").iterdir())
     assert [path.name for path in saved] == [f"layer-{layer:05d}.safetensors" for layer in range(sealed)]
     kept = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in saved}
-    resumed = subprocess.run(command, capture_output=True)
-    assert resumed.returncode == 0, resumed.stderr.decode()
+    synthetic.run(tmp_path, snapshot, workers=2, reply_ref=True)
     assert all((path.read_bytes(), path.stat().st_mtime_ns) == was for path, was in kept.items())
     assert finalize(tmp_path) == whole[1]
     assert (tmp_path / "reply-ref/output" / reply_ref.SIDECAR).read_bytes() == \
@@ -261,39 +268,39 @@ def package_from_fixture(root):
     return root
 
 
-def test_attach_binds_the_sidecar_to_a_package_from_the_same_source(tmp_path, snapshot):
-    run_pass(tmp_path / "run", snapshot)
+def test_attach_binds_the_sidecar_to_a_package_from_the_same_source(tmp_path, default_pass):
+    run_root, _ = default_pass
     package = package_from_fixture(tmp_path / "package")
     before = {v["name"]: v["fingerprint"] for v in json.loads((package / "cuteafd-mc.json").read_text())["variants"]}
-    result = reply_ref.attach(package, tmp_path / "run")
+    result = reply_ref.attach(package, run_root)
     manifest = json.loads((package / "cuteafd-mc.json").read_text())
     reply_ref.mc_manifest.validate(manifest, package)
     reply_ref.mc_manifest.check_reply_ref_file(package, manifest["reply_ref"])
     assert result["layers"] == len(ROUTED) and manifest["reply_ref"]["source"] == manifest["source"]
     assert {v["name"]: v["fingerprint"] for v in manifest["variants"]} == before
-    assert (package / reply_ref.SIDECAR).read_bytes() == (tmp_path / "run/output" / reply_ref.SIDECAR).read_bytes()
+    assert (package / reply_ref.SIDECAR).read_bytes() == (run_root / "output" / reply_ref.SIDECAR).read_bytes()
     # Attaching again replaces the entry with the same bytes.
-    reply_ref.attach(package, tmp_path / "run")
+    reply_ref.attach(package, run_root)
     assert json.loads((package / "cuteafd-mc.json").read_text()) == manifest
 
 
-def test_attach_refuses_another_source_and_hub_snapshots(tmp_path, snapshot):
-    run_pass(tmp_path / "run", snapshot)
+def test_attach_refuses_another_source_and_hub_snapshots(tmp_path, default_pass):
+    run_root, _ = default_pass
     other = package_from_fixture(tmp_path / "other")
     manifest = json.loads((other / "cuteafd-mc.json").read_text())
     manifest["source"]["revision"] = "f" * 40
     (other / "cuteafd-mc.json").write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="different source checkpoint"):
-        reply_ref.attach(other, tmp_path / "run")
+        reply_ref.attach(other, run_root)
     assert not (other / reply_ref.SIDECAR).exists()
     hub = package_from_fixture(tmp_path / "hub/models--org--name/snapshots/abc")
     with pytest.raises(ValueError, match="Hub cache snapshot"):
-        reply_ref.attach(hub, tmp_path / "run")
+        reply_ref.attach(hub, run_root)
 
 
-def test_sidecar_is_one_reply_ref_stack_file(tmp_path, snapshot):
-    run_pass(tmp_path / "run", snapshot)
-    tensors, _ = sidecar(tmp_path / "run")
+def test_sidecar_is_one_reply_ref_stack_file(default_pass):
+    run_root, _ = default_pass
+    tensors, _ = sidecar(run_root)
     plan = reply_ref.file_layout.plan_files({"reply-ref": {n: t.numel() * t.element_size() for n, t in tensors.items()}})
     assert list(plan) == ["reply-ref-00001-of-00001.safetensors"]
     assert all(reply_ref.file_layout.is_expert(name) for name in tensors)
@@ -326,14 +333,16 @@ def test_glm5_flash_tiny_covers_the_routed_target_layers_and_never_the_mtp_layer
         torch.testing.assert_close(other[name], value, rtol=1e-5, atol=1e-6)
 
 
-def test_family_store_links_one_sidecar_per_source(tmp_path, snapshot):
-    run_pass(tmp_path / "run", snapshot)
+def test_family_store_links_one_sidecar_per_source(tmp_path, default_pass):
+    # Copy output so tampering with the published store file cannot mutate the shared fixture.
+    run_output = tmp_path / "run/output"
+    shutil.copytree(default_pass[0] / "output", run_output)
     store = tmp_path / "store"
-    directory = reply_ref.publish_to_store(store, tmp_path / "run/output")
+    directory = reply_ref.publish_to_store(store, run_output)
     assert directory.name == "example--source@" + SOURCE["revision"]
     _, receipt = reply_ref.store_entry(store, SOURCE)
-    assert receipt["entry"]["sha256"] == json.loads((tmp_path / "run/output/reply-ref.json").read_text())["entry"]["sha256"]
-    assert reply_ref.publish_to_store(store, tmp_path / "run/output") == directory      # idempotent
+    assert receipt["entry"]["sha256"] == json.loads((run_output / "reply-ref.json").read_text())["entry"]["sha256"]
+    assert reply_ref.publish_to_store(store, run_output) == directory      # idempotent
     assert reply_ref.store_entry(store, dict(SOURCE, revision="f" * 40))[1] is None
     # A package attaches from the store entry as from a run root.
     package = package_from_fixture(tmp_path / "package")

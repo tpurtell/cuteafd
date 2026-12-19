@@ -18,8 +18,7 @@ CHILD = textwrap.dedent("""
     import json, os, signal, sys
     from pathlib import Path
     sys.path.insert(0, sys.argv[1])
-    import torch
-    from mcq import journal, profiles, source, supervise
+    from mcq import supervise
     root = Path(sys.argv[2])
     sealed, ending = json.loads((root / "plan.json").read_text())[int(os.environ[supervise.ATTEMPT]) - 1]
     (root / "journal").mkdir(exist_ok=True)
@@ -29,14 +28,18 @@ CHILD = textwrap.dedent("""
         if ending == "kill":
             os.kill(os.getpid(), signal.SIGKILL)
         if ending == "memory":
+            import torch
             raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 3.00 GiB")
         if ending == "refuse":
             raise ValueError("a held-out miss")
         if ending == "identity":
+            from mcq import journal
             raise journal.IdentityMismatch("another numeric identity")
         if ending == "corrupt":
+            from mcq import journal
             raise journal.JournalCorrupt("committed bytes differ")
         if ending == "disk":
+            from mcq import source
             raise source.InsufficientDisk("the disk cannot hold the package")
         if ending == "read":
             raise OSError("a failed read")

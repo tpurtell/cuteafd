@@ -12,7 +12,9 @@ import inspect
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 from types import SimpleNamespace
 
 import numpy as np
@@ -80,7 +82,19 @@ def snapshot_path(directory):
     return Path(directory) / "hub/models--test--glm5-flash-tiny/snapshots/0123456789abcdef0123456789abcdef01234567"
 
 
+_SNAPSHOT_CACHE_DIR = None
+_SNAPSHOT_CACHE = {}
+
+
 def write_snapshot(root, seed=11):
+    global _SNAPSHOT_CACHE_DIR
+    cache_key = (seed, LAYERS, EXPERTS, WIDTH, VOCAB, json.dumps(VISION, sort_keys=True))
+    cached = _SNAPSHOT_CACHE.get(cache_key)
+    if cached is not None and cached.is_dir():
+        root.mkdir(parents=True)
+        for src in cached.iterdir():
+            shutil.copyfile(src, root / src.name)
+        return root
     from transformers.models.glm5_next.configuration_glm5_next import Glm5NextTextConfig
     from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextDecoderLayer
     flash, mtp = fork_module("utils.glm5_flash_core"), fork_module("utils.glm5_flash_mtp")
@@ -143,6 +157,13 @@ def write_snapshot(root, seed=11):
     (root / "model.safetensors.index.json").write_text(json.dumps(dict(
         metadata=dict(total_size=sum(t.numel() * t.element_size() for t in tensors.values())),
         weight_map={name: shard for shard, members in shards.items() for name in members})))
+    if _SNAPSHOT_CACHE_DIR is None:
+        _SNAPSHOT_CACHE_DIR = tempfile.TemporaryDirectory(prefix="mcq-glm5-tiny-cache-")
+    slot = Path(_SNAPSHOT_CACHE_DIR.name) / f"snap-{len(_SNAPSHOT_CACHE)}"
+    slot.mkdir(parents=True)
+    for src in root.iterdir():
+        shutil.copyfile(src, slot / src.name)
+    _SNAPSHOT_CACHE[cache_key] = slot
     return root
 
 

@@ -259,7 +259,7 @@ import json, sys, threading, time
 sys.path.insert(0, {tool!r})
 from pathlib import Path
 from mcq import cli, encode, journal
-encode.BATCH_SECONDS = 1
+encode.BATCH_SECONDS = {batch_seconds!r}
 root = Path({root!r}); (root / "edge").mkdir(parents=True)
 class Journal:
     _progress, _beat = dict(phase="experts", unit="layer-07", groups_done=3), 0
@@ -268,7 +268,7 @@ class Journal:
 book = Journal(); book.root = root
 def batch(matrices, work):
     with encode._open_encode([f"expert.{{n}}" for n in range(matrices)], 3.5, batch=matrices): work()
-for _ in range(3): batch(2, lambda: time.sleep(.2))                             # 0.1 s per matrix
+for _ in range(3): batch(2, lambda: time.sleep({pace_sleep!r}))
 dog = journal.Watchdog(book, None, None, interval=.05, overdue=encode.overdue, on_overdue=lambda p, late: cli._stop_overdue(book, p, late))
 forever = threading.Lock(); forever.acquire()
 {what}
@@ -276,10 +276,13 @@ dog.close(); print("finished")
 """
 
 
-def batches(tmp_path, what):
+def batches(tmp_path, what, *, batch_seconds=1, pace_sleep=0.2):
     tool = str(Path(__file__).resolve().parents[1])
-    return subprocess.run([sys.executable, "-c", BATCHES.format(tool=tool, root=str(tmp_path / "journal"), what=what)], timeout=120,
-                          capture_output=True, text=True)
+    return subprocess.run(
+        [sys.executable, "-c", BATCHES.format(tool=tool, root=str(tmp_path / "journal"), what=what,
+                                              batch_seconds=batch_seconds, pace_sleep=pace_sleep)],
+        timeout=120, capture_output=True, text=True,
+    )
 
 
 def test_a_batch_that_never_ends_ends_the_process(tmp_path):
@@ -297,10 +300,16 @@ def test_a_batch_that_never_ends_ends_the_process(tmp_path):
 
 
 def test_a_slow_batch_that_ends_does_not_end_the_process(tmp_path):
-    """Three times the usual time per matrix, and longer than the shortest limit: 8 matrices may take 3.2 s. The first batch of
-    another width has no limit yet, nor has the first of another kind at the same width (another codebook or shape)."""
-    child = batches(tmp_path, "batch(8, lambda: time.sleep(2.4)); exec('with encode._open_encode([], 3, batch=1): time.sleep(1.5)'); "
-                              "exec('with encode._open_encode([], 3.5, batch=1, kind=(\"fitq\", 0, ((7168, 1536),))): time.sleep(1.5)')")
+    """Three times the usual time per matrix, and longer than the shortest limit: 8 matrices may take 0.96 s (at 0.03 s/matrix
+    baseline and 0.25 s floor). The first batch of another width has no limit yet, nor has the first of another kind at the
+    same width (another codebook or shape)."""
+    child = batches(
+        tmp_path,
+        "batch(8, lambda: time.sleep(0.55)); exec('with encode._open_encode([], 3, batch=1): time.sleep(0.35)'); "
+        "exec('with encode._open_encode([], 3.5, batch=1, kind=(\"fitq\", 0, ((7168, 1536),))): time.sleep(0.35)')",
+        batch_seconds=0.25,
+        pace_sleep=0.06,
+    )
     assert child.returncode == 0 and "finished" in child.stdout and "mcq: stopped" not in child.stderr, child
 
 

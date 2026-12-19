@@ -11,7 +11,7 @@ from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import cli, encode, journal as journaling, rotation as rotating, source as sourcing, verify, writer
+from mcq import cli, encode, journal as journaling, probe, rotation as rotating, source as sourcing, verify, writer
 from mcq.adapters import Module, glm5_flash, qwen4_moe
 import mc_package
 import mcq_glm5_flash_tiny as tiny
@@ -125,10 +125,9 @@ def test_glm5_flash_rotates_wide_except_on_tensor_parallel_inputs(name):
         assert entry["stored_tensors"][name + ".svh"]["shape"] == [outputs // 128, 128]
 
 
-def test_the_glm5_flash_table_names_every_quantized_matrix_type(tmp_path):
+def test_the_glm5_flash_table_names_every_quantized_matrix_type(wide):
     """The adapter's own module list has no type that the table above misses."""
-    tiny.cpu_kda()
-    adapter = glm5_flash.Adapter(sourcing.SnapshotSource(tiny.write_snapshot(tiny.snapshot_path(tmp_path))), [])
+    adapter = glm5_flash.Adapter(sourcing.SnapshotSource(wide.snapshot), [])
 
     def leaf(name):
         return name if name == "lm_head" else ".".join(
@@ -206,6 +205,8 @@ def wide(tmp_path_factory):
     recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, output, codebook="fitq", rotation="wide"))
     with pytest.MonkeyPatch.context() as patch:
         tiny.prepare(root, patch.setattr)
+        patch.setattr(probe, "ROUNDS", 1)
+        patch.setattr(probe, "EXPERT_ROUNDS", 1)
         patch.setattr(glm5_flash.Adapter, "split_inputs", (), raising=False)
         result = cli.run(recipe, root, device="cpu", workers=1, budgets=tiny.BUDGETS)
         name, = result["packages"]
@@ -260,7 +261,13 @@ def test_the_verifier_refuses_a_package_without_its_widths(wide, tmp_path, monke
     import shutil
     monkeypatch.setattr(glm5_flash.Adapter, "split_inputs", (), raising=False)
     copy = tmp_path / wide.output.name
-    shutil.copytree(wide.output, copy)
+    copy.mkdir()
+    for src in wide.output.iterdir():
+        dst = copy / src.name
+        if src.suffix == ".safetensors":
+            dst.symlink_to(src)
+        elif src.is_file():
+            shutil.copyfile(src, dst)
     view = wide.plan.views[-1]
     path, document = _storage(copy, view)
     name = next(name for name, entry in document["tensor_storage"].items()
@@ -334,7 +341,13 @@ def test_the_verifier_refuses_a_view_without_its_format(wide, tmp_path, monkeypa
     import shutil
     monkeypatch.setattr(glm5_flash.Adapter, "split_inputs", (), raising=False)
     copy = tmp_path / wide.output.name
-    shutil.copytree(wide.output, copy)
+    copy.mkdir()
+    for src in wide.output.iterdir():
+        dst = copy / src.name
+        if src.suffix == ".safetensors":
+            dst.symlink_to(src)
+        elif src.is_file():
+            shutil.copyfile(src, dst)
     for view in wide.plan.views:
         for path in (copy / name for name in mc_package.mc_manifest.FILES[view][1:3]):
             stored = path.read_text()

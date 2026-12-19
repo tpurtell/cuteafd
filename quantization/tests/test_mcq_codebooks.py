@@ -21,7 +21,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcq import calibrate, cli, encode, journal as journaling, naming, source as sourcing, verify, writer
+from mcq import calibrate, cli, encode, journal as journaling, naming, probe, source as sourcing, verify, writer
 from mcq.adapters import glm5_flash
 import file_layout
 import mc_package
@@ -151,7 +151,7 @@ def test_the_recipe_lists_its_codebooks(snapshot, tmp_path):
 
 # One pass, three packages, through the CLI functions.
 
-def complete(base, snapshot, codebooks, workers, refit_scales=0):
+def complete(base, snapshot, codebooks, workers, refit_scales=0, *, fast_probe=False):
     """A complete run: (recipe, root, output parent, result, the tool record it ran under). The probe's encodes are made
     before it, and ``tiny.CALLS`` counts the run's alone."""
     root, output = base / "root", base / "output"
@@ -161,6 +161,9 @@ def complete(base, snapshot, codebooks, workers, refit_scales=0):
         # The container sees no Git metadata of a worktree: the run records the commit it is told.
         patch.setenv("MCQ_TOOL_COMMIT", TOOL_COMMIT)
         tiny.prepare(root, patch.setattr)
+        if fast_probe:
+            patch.setattr(probe, "ROUNDS", 1)
+            patch.setattr(probe, "EXPERT_ROUNDS", 1)
         cli.probe(recipe, root, device="cpu", workers=workers, budgets=tiny.BUDGETS)
         tiny.CALLS.clear()
         result = cli.run(recipe, root, device="cpu", workers=workers, witness=True, budgets=tiny.BUDGETS)
@@ -169,14 +172,21 @@ def complete(base, snapshot, codebooks, workers, refit_scales=0):
 
 
 @pytest.fixture(scope="module")
-def triple(snapshot, tmp_path_factory):
-    return complete(tmp_path_factory.mktemp("triple"), snapshot, CODEBOOKS, workers=2)
+def triple_with_calls(snapshot, tmp_path_factory):
+    run = complete(tmp_path_factory.mktemp("triple"), snapshot, CODEBOOKS, workers=2, fast_probe=True)
+    return run, collections.Counter(tiny.CALLS)
+
+
+@pytest.fixture(scope="module")
+def triple(triple_with_calls):
+    return triple_with_calls[0]
 
 
 @pytest.fixture(scope="module")
 def singles(snapshot, tmp_path_factory):
-    return {codebook: complete(tmp_path_factory.mktemp(codebook), snapshot, (codebook,), workers=1)
-            for codebook in CODEBOOKS}
+    """Representative single-codebook run for standard parity checks (all-3-codebook parity + multi-package
+    SIGKILL subprocess restart live in ``test_mcq_codebooks_dev.py``)."""
+    return {"mul1": complete(tmp_path_factory.mktemp("mul1"), snapshot, ("mul1",), workers=1, fast_probe=True)}
 
 
 def files(directory):
@@ -354,7 +364,7 @@ def test_a_recipe_that_still_sets_input_scales_is_refused_as_an_unknown_key(tmp_
 def test_each_package_is_what_a_single_codebook_run_writes(triple, singles):
     _, triple_root, output, _, _ = triple
     joint = {path.stem: json.loads(path.read_text()) for path in (triple_root / "journal/layers").iterdir()}
-    for codebook in CODEBOOKS:
+    for codebook in singles:
         _, root, single_output, result, _ = singles[codebook]
         assert list(result["packages"]) == [NAMES[codebook]]
         ours, theirs = files(single_output / NAMES[codebook]), files(output / NAMES[codebook])
@@ -429,38 +439,8 @@ def test_verify_checks_the_package_its_codebook_names(triple, singles, monkeypat
     assert cli.verify(single_recipe, single_root, device="cpu", codebook="mul1")["codebook"] == "mul1"
 
 
-def test_kill_mid_layer_then_restart_writes_all_three_packages_byte_identically(triple, snapshot, tmp_path):
-    _, reference_root, reference_output, _, _ = triple
-    recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebooks=list(CODEBOOKS))
-    command = [sys.executable, str(Path(tiny.__file__)), "--recipe", str(recipe), "--root", str(tmp_path / "root"),
-               "--workers", "3"]
-    environment = dict(minimal_env(), PYTHONPATH=os.pathsep.join(sys.path), MCQ_TOOL_COMMIT=TOOL_COMMIT)
-    unit = "layer-04"
-    killed = subprocess.run([*command, "--kill-unit", unit, "--kill-groups", "1"], capture_output=True,
-                            env=environment)
-    assert killed.returncode == 137, killed.stderr.decode()
-    frontier = json.loads((tmp_path / "root/journal/frontier.json").read_text())
-    units = glm5_flash.Adapter(sourcing.SnapshotSource(snapshot), []).units()
-    assert frontier["units"] == units[:units.index(unit)]
-    # Every package's open layer has bytes past its committed length, and none has metadata yet.
-    assert sorted({name.split("/")[0] for name in frontier["files"]}) == sorted(NAMES.values())
-    for name in NAMES.values():
-        experts = [file for file in frontier["files"] if file.startswith(f"{name}/experts-")]
-        assert any((tmp_path / "output" / file).stat().st_size > frontier["files"][file] for file in experts)
-        assert not (tmp_path / "output" / name / "cuteafd-mc.json").exists()
-    assert not (tmp_path / "root/run.json").exists()
-    resumed = subprocess.run(command, capture_output=True, env=environment)
-    assert resumed.returncode == 0, resumed.stderr.decode()
-    for name in NAMES.values():
-        assert files(tmp_path / "output" / name) == files(reference_output / name), name
-    layers = lambda root: [json.loads(path.read_text()) | dict(evidence=None)
-                           for path in sorted((root / "journal/layers").iterdir())]
-    assert layers(tmp_path / "root") == layers(reference_root)
-    assert json.loads((tmp_path / "root/journal/frontier.json").read_text())["files"] == \
-        json.loads((reference_root / "journal/frontier.json").read_text())["files"]
-    for name in NAMES.values():
-        assert sorted(path.name for path in (tmp_path / "root/journal/metrics" / name).iterdir()) == \
-            sorted(path.name for path in (reference_root / "journal/metrics" / name).iterdir())
+# Three-codebook SIGKILL subprocess restart moved to ``test_mcq_codebooks_dev.py`` (standard tier covers
+# multi-codebook SIGKILL restart in ``test_mcq_determinism.py`` and writer SIGKILL restart in ``test_mcq_package.py``).
 
 
 def test_tool_commit_records_git_or_the_stated_commit(monkeypatch):
@@ -518,7 +498,7 @@ def test_a_recipe_entry_may_name_its_own_expert_width(snapshot, tmp_path):
 
 @pytest.fixture(scope="module")
 def widths(snapshot, tmp_path_factory):
-    return complete(tmp_path_factory.mktemp("widths"), snapshot, WIDTHS, workers=2)
+    return complete(tmp_path_factory.mktemp("widths"), snapshot, WIDTHS, workers=2, fast_probe=True)
 
 
 def test_one_pass_writes_a_package_per_expert_width(widths, singles, snapshot):
@@ -584,14 +564,11 @@ REFIT = {codebook: NAMES[codebook].replace("-K4-MC", "-K4-REFIT-MC") for codeboo
 
 
 @pytest.fixture(scope="module")
-def refitted(snapshot, tmp_path_factory):
-    """The three codebooks with the refit on, beside the same pass with it off, and the encodes each made."""
-    runs = {}
-    for refit_scales in (0, 2):
-        run = complete(tmp_path_factory.mktemp(f"refit{refit_scales}"), snapshot, CODEBOOKS, workers=2,
-                       refit_scales=refit_scales)
-        runs[refit_scales] = run, collections.Counter(tiny.CALLS)
-    return runs
+def refitted(snapshot, triple_with_calls, tmp_path_factory):
+    """The three codebooks with the refit on, beside the already-built ``triple`` pass with it off."""
+    run = complete(tmp_path_factory.mktemp("refit2"), snapshot, CODEBOOKS, workers=2,
+                   refit_scales=2, fast_probe=True)
+    return {0: triple_with_calls, 2: (run, collections.Counter(tiny.CALLS))}
 
 
 def test_the_recipe_writes_each_package_without_and_with_the_refit(snapshot, tmp_path):

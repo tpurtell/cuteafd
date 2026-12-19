@@ -95,7 +95,9 @@ def test_original_view_is_the_source_bytes(reference, snapshot):
     assert outputs(reference)["synthetic/original/core.bin"] == expected
 
 
-@pytest.mark.parametrize("workers", [2, 3, 6])
+# Standard tier checks representative multi-worker determinism (workers=3 vs reference workers=1);
+# the full worker-count sweep ([2, 3, 6]) lives in ``test_mcq_determinism_dev.py``.
+@pytest.mark.parametrize("workers", [3])
 def test_worker_count_does_not_change_any_byte(reference, snapshot, tmp_path, workers):
     synthetic.run(tmp_path, snapshot, workers=workers)
     assert outputs(tmp_path) == outputs(reference)
@@ -126,7 +128,8 @@ def test_core_encodes_overlapping_the_routes_write_the_same_bytes(reference, sna
     assert started[-1]._handles == [] and started[-1].jobs is None
 
 
-@pytest.mark.parametrize("codecs", [(synthetic.Codec(),), (synthetic.Codec(), synthetic.Codec("other", -0.3))])
+# Standard tier runs the multi-codec superset; single-codec variant lives in ``test_mcq_determinism_dev.py``.
+@pytest.mark.parametrize("codecs", [(synthetic.Codec(), synthetic.Codec("other", -0.3))])
 def test_hessian_fed_during_the_forward_is_the_scratch_round_trip(snapshot, tmp_path, codecs):
     """``Capture.hessian`` (one add per record during the forward) against ``rows()`` read back from
     scratch: the same raw Hessian bytes, packed bytes and evidence, one codebook or two."""
@@ -153,8 +156,9 @@ def triple(snapshot, tmp_path_factory):
     return root
 
 
-@pytest.mark.parametrize("unit,groups,workers,three", [("layer-0", 1, 3, False), ("layer-2", 5, 2, False),
-                                                       ("layer-1", 3, 2, True)])
+# Standard tier keeps the mid-layer multi-worker triple-codebook SIGKILL subprocess restart;
+# additional single-codebook kill points live in ``test_mcq_determinism_dev.py``.
+@pytest.mark.parametrize("unit,groups,workers,three", [("layer-1", 3, 2, True)])
 def test_kill_mid_layer_then_restart_is_byte_identical(reference, triple, snapshot, tmp_path, unit, groups, workers,
                                                        three):
     command = [sys.executable, str(Path(synthetic.__file__)), "--root", str(tmp_path), "--snapshot", str(snapshot),

@@ -49,17 +49,24 @@ def _position(root):
 @contextmanager
 def report(root, device):
     """In the child: out of memory is logged with its numbers, a refusal exits with ``REFUSED``."""
-    import torch
-    from . import profiles, source
     try:
         yield
-    except torch.OutOfMemoryError as error:
-        _log(root, event="out of memory", unit=_position(root)[1], memory=profiles.gpu_usage(device),
-             error=str(error).splitlines()[0])
+    except BaseException as error:
+        torch = sys.modules.get("torch")
+        if torch is not None and isinstance(error, torch.OutOfMemoryError):
+            from . import profiles
+            _log(root, event="out of memory", unit=_position(root)[1], memory=profiles.gpu_usage(device),
+                 error=str(error).splitlines()[0])
+            raise
+        if isinstance(error, (ValueError, MemoryError)):  # the journal's refusals are ValueErrors
+            traceback.print_exc()
+            raise SystemExit(REFUSED)
+        if isinstance(error, OSError):
+            from . import source
+            if isinstance(error, source.InsufficientDisk):
+                traceback.print_exc()
+                raise SystemExit(REFUSED)
         raise
-    except (ValueError, MemoryError, source.InsufficientDisk):       # the journal's refusals are ValueErrors
-        traceback.print_exc()
-        raise SystemExit(REFUSED)
 
 
 def run(arguments, root, *, command=(sys.executable, "-m", "quantization.mcq")):

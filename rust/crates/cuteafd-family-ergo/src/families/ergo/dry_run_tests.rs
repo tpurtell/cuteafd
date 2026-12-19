@@ -927,6 +927,7 @@ struct ReplyRow {
 fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -> Result<()> {
     use cuteafd_core::{SparkReplyFormat::*, spark_reply::{ReplyTransformRefusal as R, SparkReplyTransform as T}};
     const ROW: &str = "CUTEAFD_ERGO_REPLY_ROW";
+    const SNAPSHOT: &str = "CUTEAFD_ERGO_REPLY_SNAPSHOT";
     let rows = [
         // The resolvable transform: EXL3 i8 or i6 prefill with the sidecar.
         ReplyRow { package: Package::Exl3K4Mc, prefill: Some(I8), decode: Some(I8), transform: Some(T::Mean), sidecar: true, grouped: false, refusal: None },
@@ -954,18 +955,54 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
     ];
     let Ok(index) = std::env::var(ROW) else {
         let test = std::thread::current().name().context("test name")?.to_owned();
-        for index in 0..rows.len() {
-            let mut cmd = self_test_command(&test)?;
-            cmd.env(ROW, index.to_string()).env_remove(CHILD)
-                .env_remove("CUTEAFD_SPARK_REPLY_FORMAT")
-                .env_remove("CUTEAFD_SPARK_PREFILL_REPLY_FORMAT")
-                .env_remove("CUTEAFD_SPARK_DECODE_REPLY_FORMAT")
-                .env_remove("CUTEAFD_SPARK_REPLY_TRANSFORM")
-                .env_remove("CUTEAFD_ERGO_SPARK_EXL3");
-            let output = run_command_with_timeout(&format!("reply row {index}"), &mut cmd, CHILD_CASE_TIMEOUT)?;
-            ensure!(output.status.success(), "reply row {index} failed ({}):\n{}{}", output.status,
-                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        }
+        // Write the 3 immutable snapshot variants once in /dev/shm and run the lightweight
+        // resolver children concurrently (4 workers) instead of rebuilding 19 snapshots serially.
+        let shm = Path::new("/dev/shm");
+        let shared = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir()? };
+        let exl3_plain = shared.path().join("exl3-plain/models--test--ergo/snapshots/rev");
+        Package::Exl3K4Mc.write_snapshot(&exl3_plain)?;
+        let exl3_sidecar = shared.path().join("exl3-sidecar/models--test--ergo/snapshots/rev");
+        Package::Exl3K4Mc.write_snapshot(&exl3_sidecar)?;
+        cuteafd_loader::plan::testing::add_ergo_reply_ref(&exl3_sidecar);
+        let mxfp4 = shared.path().join("mxfp4/models--test--ergo/snapshots/rev");
+        Package::Mxfp4.write_snapshot(&mxfp4)?;
+        let snapshot_for = |row: &ReplyRow| match (row.package, row.sidecar) {
+            (Package::Exl3K4Mc, true) => &exl3_sidecar,
+            (Package::Exl3K4Mc, false) => &exl3_plain,
+            (Package::Mxfp4, _) => &mxfp4,
+        };
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let errors = std::sync::Mutex::new(Vec::<String>::new());
+        let workers = 4.min(rows.len());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let index = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if index >= rows.len() { break; }
+                    let snap = snapshot_for(&rows[index]);
+                    let res = (|| -> Result<()> {
+                        let mut cmd = self_test_command(&test)?;
+                        cmd.env(ROW, index.to_string())
+                            .env(SNAPSHOT, snap)
+                            .env_remove(CHILD)
+                            .env_remove("CUTEAFD_SPARK_REPLY_FORMAT")
+                            .env_remove("CUTEAFD_SPARK_PREFILL_REPLY_FORMAT")
+                            .env_remove("CUTEAFD_SPARK_DECODE_REPLY_FORMAT")
+                            .env_remove("CUTEAFD_SPARK_REPLY_TRANSFORM")
+                            .env_remove("CUTEAFD_ERGO_SPARK_EXL3");
+                        let output = run_command_with_timeout(&format!("reply row {index}"), &mut cmd, CHILD_CASE_TIMEOUT)?;
+                        ensure!(output.status.success(), "reply row {index} failed ({}):\n{}{}", output.status,
+                            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                        Ok(())
+                    })();
+                    if let Err(err) = res {
+                        errors.lock().unwrap().push(format!("{err:#}"));
+                    }
+                });
+            }
+        });
+        let errors = errors.into_inner().unwrap();
+        ensure!(errors.is_empty(), "{}", errors.join("\n"));
         return Ok(());
     };
     let row = &rows[index.parse::<usize>()?];
@@ -975,13 +1012,19 @@ fn ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup() -
     cuteafd_core::spark_reply::set_requested_transform(row.transform).map_err(anyhow::Error::msg)?;
     cuteafd_core::set_ergo_spark_exl3_mode(if row.grouped { cuteafd_core::ErgoSparkExl3Mode::Grouped }
         else { cuteafd_core::ErgoSparkExl3Mode::Rank }).map_err(anyhow::Error::msg)?;
-    let shm = Path::new("/dev/shm");
-    let snapshots = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir()? };
-    let snapshot = snapshots.path().join("models--test--ergo/snapshots/rev");
-    row.package.write_snapshot(&snapshot)?;
-    if row.sidecar {
-        cuteafd_loader::plan::testing::add_ergo_reply_ref(&snapshot);
-    }
+    let _local_snapshots;
+    let snapshot = if let Ok(path) = std::env::var(SNAPSHOT) {
+        std::path::PathBuf::from(path)
+    } else {
+        let shm = Path::new("/dev/shm");
+        _local_snapshots = if shm.is_dir() { tempfile::tempdir_in(shm)? } else { tempfile::tempdir()? };
+        let snapshot = _local_snapshots.path().join("models--test--ergo/snapshots/rev");
+        row.package.write_snapshot(&snapshot)?;
+        if row.sidecar {
+            cuteafd_loader::plan::testing::add_ergo_reply_ref(&snapshot);
+        }
+        snapshot
+    };
     let refused = |result: Result<()>, role: &str| -> Result<()> {
         match (row.refusal, result) {
             (Some(refusal), Err(error)) => ensure!(format!("{error:#}").contains(&refusal.to_string()),

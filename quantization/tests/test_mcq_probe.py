@@ -13,10 +13,14 @@ import mcq_glm5_flash_tiny as tiny
 from mcq import calibrate, cli, encode, probe, source as sourcing
 
 
-@pytest.fixture
-def prepared(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def snapshot(tmp_path_factory):
     tiny.cpu_kda()
-    snapshot = tiny.write_snapshot(tiny.snapshot_path(tmp_path / "source"))
+    return tiny.write_snapshot(tiny.snapshot_path(tmp_path_factory.mktemp("source")))
+
+
+@pytest.fixture
+def prepared(snapshot, tmp_path, monkeypatch):
     root = tmp_path / "root"
     tiny.prepare(root, monkeypatch.setattr)
     return cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output", codebook="fitq")), root

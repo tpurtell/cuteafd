@@ -872,14 +872,13 @@ fn mc_fp8_compact_classifier_accepts_the_bf16_keep_list_only() -> anyhow::Result
     Ok(())
 }
 
-/// fp8-compact (#613) end to end through the offline `--layout` plan on 1 and 2 RTX for every
+/// fp8-compact (#613) end to end through the offline `--layout` plan on 1 and 2 RTX for one
 /// codebook: the converted keep-list prices E4M3 values plus 128x128 block scales in the core
 /// arenas (smaller than the original BF16 core, larger than K6), and the split core's owners
 /// (each rank's 256-byte FP8 scratch plane and stage planes per slot, rank 0's head plane) come
 /// from the installed native FP8 projections beside a kit carrying the stage programs. Without
 /// those projections the plan refuses by name.
-#[test]
-fn mc_fp8_compact_layouts_price_the_block_fp8_core_on_one_and_two_rtx() -> anyhow::Result<()> {
+fn check_mc_fp8_compact_layout(codebook: &'static str) -> anyhow::Result<()> {
     use crate::{families::qwen4::core_admission::CoreCharges, families::qwen4::core_admission::CoreWeight, families::qwen4::core_admission::SplitCore};
     use crate::{placement::families::qwen4::moe_plan::tests::build_union_program_kit_with, placement::families::qwen4::moe_plan::CompactCore, placement::families::qwen4::moe_plan::Model};
     use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::MediaMode};
@@ -901,88 +900,105 @@ fn mc_fp8_compact_layouts_price_the_block_fp8_core_on_one_and_two_rtx() -> anyho
     let core_arena = |report: &cuteafd_loader_plan::plan::PlanReport| report.memory_layout.as_ref().unwrap().devices[0].items.iter()
         .filter(|item| item.group == "weight arena" && item.category != Category::Experts).map(|item| item.bytes)
         .sum::<u64>();
-    for codebook in CODEBOOKS {
-        let dir = snapshot(codebook, 4);
-        let model = Model::open_view(dir.path(), CoreView::Fp8Compact)?;
-        let fp8 = model.fp8_core().expect("fp8-compact keep-list");
-        assert!(model.compact_core().is_none() && matches!(model.split_core(), Some(SplitCore::Fp8(_))));
-        let input = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::Fp8Compact)?, crate::FAMILIES)?;
-        // A kit with the stage programs but without the native FP8 projections refuses by name.
-        let bare = tempfile::tempdir()?;
-        let (manifest, _) = build_union_program_kit_with(bare.path(), false,
-            Some(&serde_json::json!({"families": {}, "programs": []})))?;
-        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
-        let refused = input.plan(&options(1, &manifest))?;
-        assert!(!refused.native_serving_admitted && refused.hints.iter().any(|h| h.what.contains("native FP8")),
-            "{codebook}: {:?}", refused.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
-        let kit = tempfile::tempdir()?;
-        let programs = testing::qwen4_moe_fp8_programs(fp8, false);
-        let (manifest, _) = build_union_program_kit_with(kit.path(), false, Some(&programs))?;
-        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
-        let installed: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-        let kit_handle = super::placement::program_kit(Some(&manifest)).expect("installed kit");
-        let (expert, core) = kit_handle.open(false)?;
-        for rtx in [1usize, 2] {
-            let opts = options(rtx, &manifest);
-            let report = input.plan(&opts)?;
-            assert!(report.fits && report.native_serving_admitted, "{codebook} {rtx} RTX: {:?}", report.hints);
-            let layout = report.memory_layout.as_ref().unwrap();
-            // Each rank's loaded-code forecast counts the native FP8 projections it loads beside
-            // the selected stage programs (the daemon's pending code adds the same names).
-            let shape = super::placement::build_shape(model.geometry(), opts.layout.as_ref().unwrap(), 0, 2048, 1);
-            let compact = CompactCore::read(&model, &kit_handle.manifest()?, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
-                None)?.expect("fp8-compact split core");
-            let names = compact.programs(model.geometry(), &shape)?;
-            assert_eq!((compact.program_family(), names.len()), ("native_attention", 13));
-            for (rank, device) in layout.devices.iter().take(rtx).enumerate() {
-                let bare = super::placement::rank_programs(&model, &shape, &expert, &core, rank, None, None)?;
-                let set = super::placement::rank_programs(&model, &shape, &expert, &core, rank, None, Some(&compact))?;
-                assert!(names.iter().all(|name| set.names.contains(name)) && set.families.iter().any(|f| f == "native_attention"));
-                assert_eq!(set.names.len(), bare.names.len() + names.len());
-                assert!(set.module_bytes() > bare.module_bytes(), "{codebook} {rtx} RTX rank {rank}: the projections change the forecast");
-                let pending = device.items.iter()
-                    .filter(|item| item.group == format!("qwen4moe.rtx{rank}.pending-code (selected module forecast)"))
-                    .map(|item| item.bytes).collect::<Vec<_>>();
-                assert_eq!(pending, [set.module_bytes()], "{codebook} {rtx} RTX rank {rank}");
-            }
-            let owners = if rtx == 1 { vec![0; 40] } else { (0..40).map(|layer| usize::from(layer >= 20)).collect() };
-            let charges = CoreCharges::from_package(model.geometry(), SplitCore::Fp8(fp8), &owners, rtx, 64, 2048,
-                None, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact, &installed)?;
-            assert!(charges.fp8() && charges.ranks.iter().all(|rank| rank.body.iter().all(|w| matches!(w, CoreWeight::Fp8(_)))));
-            // Six BF16 shapes at m64 + m4096 and the F32 head at m64.
-            assert_eq!(charges.programs.len(), 13, "{:?}", charges.programs);
-            assert!(charges.programs.contains(&"native_attention_n248320_k2048_m64_f32".to_owned()));
-            for (rank, device) in layout.devices.iter().enumerate() {
-                let charged = device.items.iter().filter(|item| item.group == "compact core").map(|item| item.bytes)
-                    .sum::<u64>();
-                let expected = charges.ranks.get(rank).map_or(0, |rank| rank.requests().unwrap().iter()
-                    .map(|(_, bytes)| bytes).sum::<u64>());
-                assert!(expected > 0 && charged >= expected, "{codebook} {rtx} RTX rank {rank}: {charged} < {expected}");
-                let projection = charges.ranks[rank].requests()?.into_iter()
-                    .filter(|(name, _)| name.contains(".projection.")).collect::<Vec<_>>();
-                assert_eq!(projection, vec![("decode.projection.fp8".into(), 256), ("prefill.projection.fp8".into(), 256)]);
-            }
+    let dir = snapshot(codebook, 4);
+    let model = Model::open_view(dir.path(), CoreView::Fp8Compact)?;
+    let fp8 = model.fp8_core().expect("fp8-compact keep-list");
+    assert!(model.compact_core().is_none() && matches!(model.split_core(), Some(SplitCore::Fp8(_))));
+    let input = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::Fp8Compact)?, crate::FAMILIES)?;
+    // A kit with the stage programs but without the native FP8 projections refuses by name.
+    let bare = tempfile::tempdir()?;
+    let (manifest, _) = build_union_program_kit_with(bare.path(), false,
+        Some(&serde_json::json!({"families": {}, "programs": []})))?;
+    testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+    let refused = input.plan(&options(1, &manifest))?;
+    assert!(!refused.native_serving_admitted && refused.hints.iter().any(|h| h.what.contains("native FP8")),
+        "{codebook}: {:?}", refused.hints.iter().map(|h| &h.what).collect::<Vec<_>>());
+    let kit = tempfile::tempdir()?;
+    let programs = testing::qwen4_moe_fp8_programs(fp8, false);
+    let (manifest, _) = build_union_program_kit_with(kit.path(), false, Some(&programs))?;
+    testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, k4_tiers(codebook));
+    let installed: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+    let kit_handle = super::placement::program_kit(Some(&manifest)).expect("installed kit");
+    let (expert, core) = kit_handle.open(false)?;
+    let mut fp8_arena = None;
+    for rtx in [1usize, 2] {
+        let opts = options(rtx, &manifest);
+        let report = input.plan(&opts)?;
+        assert!(report.fits && report.native_serving_admitted, "{codebook} {rtx} RTX: {:?}", report.hints);
+        if rtx == 1 {
+            fp8_arena = Some(core_arena(&report));
         }
-        // The converted keep-list: smaller than the original BF16 core, larger than K6 trellis.
-        let fp8_arena = core_arena(&input.plan(&options(1, &manifest))?);
-        let original_report = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::Original)?, crate::FAMILIES)?
-            .plan(&options(1, &manifest))?;
-        let k6_model = Model::open_view(dir.path(), CoreView::K6Compact)?;
-        let k6_kit = tempfile::tempdir()?;
-        let (k6_manifest, _) = build_union_program_kit_with(k6_kit.path(), false,
-            k6_model.compact_core().map(testing::qwen4_moe_compact_programs).as_ref())?;
-        testing::install_qwen4_moe_exl3_rtx_package(&k6_manifest, codebook, k4_tiers(codebook));
-        let k6_report = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::K6Compact)?, crate::FAMILIES)?
-            .plan(&options(1, &k6_manifest))?;
-        let (original, k6) = (core_arena(&original_report), core_arena(&k6_report));
-        // E4M3 halves each keep-list projection's BF16 bytes, plus its FP32 block scales.
-        let bf16 = fp8.values().map(|[n, k]| (n * k * 2) as u64).sum::<u64>();
-        let converted = fp8.values().map(|[n, k]| (n * k + n / 128 * (k / 128) * 4) as u64).sum::<u64>();
-        assert!(original > fp8_arena && fp8_arena > k6, "{codebook}: {original} {fp8_arena} {k6}");
-        let saved = original - fp8_arena;
-        assert!(saved.abs_diff(bf16 - converted) < 64 << 20, "{codebook}: saved {saved}, expected {}", bf16 - converted);
+        let layout = report.memory_layout.as_ref().unwrap();
+        // Each rank's loaded-code forecast counts the native FP8 projections it loads beside
+        // the selected stage programs (the daemon's pending code adds the same names).
+        let shape = super::placement::build_shape(model.geometry(), opts.layout.as_ref().unwrap(), 0, 2048, 1);
+        let compact = CompactCore::read(&model, &kit_handle.manifest()?, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
+            None)?.expect("fp8-compact split core");
+        let names = compact.programs(model.geometry(), &shape)?;
+        assert_eq!((compact.program_family(), names.len()), ("native_attention", 13));
+        for (rank, device) in layout.devices.iter().take(rtx).enumerate() {
+            let bare = super::placement::rank_programs(&model, &shape, &expert, &core, rank, None, None)?;
+            let set = super::placement::rank_programs(&model, &shape, &expert, &core, rank, None, Some(&compact))?;
+            assert!(names.iter().all(|name| set.names.contains(name)) && set.families.iter().any(|f| f == "native_attention"));
+            assert_eq!(set.names.len(), bare.names.len() + names.len());
+            assert!(set.module_bytes() > bare.module_bytes(), "{codebook} {rtx} RTX rank {rank}: the projections change the forecast");
+            let pending = device.items.iter()
+                .filter(|item| item.group == format!("qwen4moe.rtx{rank}.pending-code (selected module forecast)"))
+                .map(|item| item.bytes).collect::<Vec<_>>();
+            assert_eq!(pending, [set.module_bytes()], "{codebook} {rtx} RTX rank {rank}");
+        }
+        let owners = if rtx == 1 { vec![0; 40] } else { (0..40).map(|layer| usize::from(layer >= 20)).collect() };
+        let charges = CoreCharges::from_package(model.geometry(), SplitCore::Fp8(fp8), &owners, rtx, 64, 2048,
+            None, cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact, &installed)?;
+        assert!(charges.fp8() && charges.ranks.iter().all(|rank| rank.body.iter().all(|w| matches!(w, CoreWeight::Fp8(_)))));
+        // Six BF16 shapes at m64 + m4096 and the F32 head at m64.
+        assert_eq!(charges.programs.len(), 13, "{:?}", charges.programs);
+        assert!(charges.programs.contains(&"native_attention_n248320_k2048_m64_f32".to_owned()));
+        for (rank, device) in layout.devices.iter().enumerate() {
+            let charged = device.items.iter().filter(|item| item.group == "compact core").map(|item| item.bytes)
+                .sum::<u64>();
+            let expected = charges.ranks.get(rank).map_or(0, |rank| rank.requests().unwrap().iter()
+                .map(|(_, bytes)| bytes).sum::<u64>());
+            assert!(expected > 0 && charged >= expected, "{codebook} {rtx} RTX rank {rank}: {charged} < {expected}");
+            let projection = charges.ranks[rank].requests()?.into_iter()
+                .filter(|(name, _)| name.contains(".projection.")).collect::<Vec<_>>();
+            assert_eq!(projection, vec![("decode.projection.fp8".into(), 256), ("prefill.projection.fp8".into(), 256)]);
+        }
     }
+    // The converted keep-list: smaller than the original BF16 core, larger than K6 trellis.
+    let fp8_arena = fp8_arena.expect("1 RTX fp8-compact arena");
+    let original_report = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::Original)?, crate::FAMILIES)?
+        .plan(&options(1, &manifest))?;
+    let k6_input = PlanInput::open_view_with_families(&CheckpointView::select(dir.path(), CoreView::K6Compact)?, crate::FAMILIES)?;
+    let k6_mc = Qwen4MoeMc::from_checkpoint(k6_input.checkpoint())?;
+    let k6_kit = tempfile::tempdir()?;
+    let (k6_manifest, _) = build_union_program_kit_with(k6_kit.path(), false,
+        (!k6_mc.core.is_empty()).then_some(&k6_mc.core).map(testing::qwen4_moe_compact_programs).as_ref())?;
+    testing::install_qwen4_moe_exl3_rtx_package(&k6_manifest, codebook, k4_tiers(codebook));
+    let k6_report = k6_input.plan(&options(1, &k6_manifest))?;
+    let (original, k6) = (core_arena(&original_report), core_arena(&k6_report));
+    // E4M3 halves each keep-list projection's BF16 bytes, plus its FP32 block scales.
+    let bf16 = fp8.values().map(|[n, k]| (n * k * 2) as u64).sum::<u64>();
+    let converted = fp8.values().map(|[n, k]| (n * k + n / 128 * (k / 128) * 4) as u64).sum::<u64>();
+    assert!(original > fp8_arena && fp8_arena > k6, "{codebook}: {original} {fp8_arena} {k6}");
+    let saved = original - fp8_arena;
+    assert!(saved.abs_diff(bf16 - converted) < 64 << 20, "{codebook}: saved {saved}, expected {}", bf16 - converted);
     Ok(())
+}
+
+#[test]
+fn mc_fp8_compact_layouts_price_the_block_fp8_core_on_one_and_two_rtx() -> anyhow::Result<()> {
+    check_mc_fp8_compact_layout(CODEBOOKS[0])
+}
+
+#[test]
+fn mc_fp8_compact_layouts_price_the_block_fp8_core_on_one_and_two_rtx_mul1() -> anyhow::Result<()> {
+    check_mc_fp8_compact_layout(CODEBOOKS[1])
+}
+
+#[test]
+fn mc_fp8_compact_layouts_price_the_block_fp8_core_on_one_and_two_rtx_fitq() -> anyhow::Result<()> {
+    check_mc_fp8_compact_layout(CODEBOOKS[2])
 }
 
 /// DECODE_ROWS above 64 binds the canonical m128 GEMV stage for decode and the head (never the

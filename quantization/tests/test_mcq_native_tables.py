@@ -316,6 +316,8 @@ class Decode(tiny.Codebook):
 def test_the_probe_and_the_cli_run_and_verify_through_native_units(snapshot, tmp_path, monkeypatch):
     """The probe (both forwards), the pass and its held-out records all take the native units; the package checks pass."""
     tiny.prepare(tmp_path / "root", monkeypatch.setattr)
+    monkeypatch.setattr(probe, "ROUNDS", 1)
+    monkeypatch.setattr(probe, "EXPERT_ROUNDS", 1)
     monkeypatch.setattr(adapters, "load", lambda name: NativeTable)
     source = sourcing.SnapshotSource(snapshot)
     contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=1)

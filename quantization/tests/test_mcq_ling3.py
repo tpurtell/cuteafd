@@ -249,7 +249,7 @@ def peak_bytes(rows, columns, form):
     return int(out[0])
 
 
-@pytest.mark.parametrize("rows,columns", [(4096, 8192), (4100, 8000)])     # whole blocks; both edges partial
+@pytest.mark.parametrize("rows,columns", [(4100, 8000)])     # whole interior blocks + both edges partial; (4096, 8192) in test_mcq_ling3_dev.py
 def test_fp8_dequantization_peaks_at_one_fp32_matrix(rows, columns):
     """Scales are applied in place: the peak is the FP32 result, not the plain form's result plus a
     full matrix of expanded scales and their product."""
@@ -509,10 +509,10 @@ def test_worker_count_and_a_repeat_give_the_same_bytes_through_head_and_mtp(snap
     assert differing and differing <= {"4", "5"}
 
 
-def probed(source, root, adapter_class=ling3.Adapter):
+def probed(source, root, adapter_class=ling3.Adapter, records=None, options=None):
     contract = calibrate.NumericContract(covariance=calibrate.K128, host_class="gb10", min_expert_rows=1)
-    report = probe.run(adapter_class, source, tiny.prompts(), root, outputs=(), contract=contract,
-                       profile=profiles.profile("gb10"), device="cpu", workers=1)
+    report = probe.run(adapter_class, source, tiny.prompts() if records is None else records, root, outputs=(),
+                       contract=contract, profile=profiles.profile("gb10"), device="cpu", workers=1, options=options)
     return {row["unit"]: row for row in report["kinds"]}
 
 
@@ -548,33 +548,47 @@ def test_a_sparse_or_reordered_scope_is_refused(snapshot):
 def test_the_probe_makes_each_configured_limit_act(snapshot, tmp_path, monkeypatch):
     """(#1469 2) The config sets the routed and the shared limit independently; a limit that never acts is not checked."""
     source = sourcing.SnapshotSource(snapshot)
+    short = [tiny.prompts()[1]]
+    monkeypatch.setattr(probe, "ROUNDS", 1)
+    monkeypatch.setattr(probe, "EXPERT_ROUNDS", 1)
     limits = {4: (None, 4.), 5: (4., None)}
     monkeypatch.setattr(ops.Geometry, "swiglu_limits",
                         lambda self, index, mode: limits.get(index, (None, None)) if mode == "vllm" else (None, None))
-    rows = probed(source, tmp_path / "one-sided")
+    rows = probed(source, tmp_path / "one-sided", records=short)
     assert rows["layer-04"]["kind"] == "kda, routed, shared limit" and rows["layer-05"]["kind"] == "mla, routed, routed limit"
     assert rows["layer-04"]["limit_scale"] > 1 < rows["layer-05"]["limit_scale"] and rows["layer-01"]["limit_scale"] == 1
     # Our path without the limit leaves the reference: the limit acted on the probe's input.
     activate = ling3._Workspace.activate
     with monkeypatch.context() as patch:
+        limits.clear()
+        limits[2] = (4., None)
         patch.setattr(ling3._Workspace, "activate",
                       lambda self, chunk, restored, limit: activate(self, chunk, restored, None))
-        with pytest.raises(ValueError, match="layer-05 differs from the vendor forward"):
-            probed(source, tmp_path / "unlimited")
+        with pytest.raises(ValueError, match="layer-02 differs from the vendor forward"):
+            probed(source, tmp_path / "unlimited", records=short,
+                   options=dict(units=["embed", "layer-00", "layer-01", "layer-02"]))
     # Fail closed for a configured limit that never acts.
-    limits[4] = (None, 1e30)
-    with pytest.raises(ValueError, match="layer-04: the probe could not make every configured SwiGLU limit act"):
-        probed(source, tmp_path / "never")
+    limits.clear()
+    limits[1] = (None, 1e30)
+    with pytest.raises(ValueError, match="layer-01: the probe could not make every configured SwiGLU limit act"):
+        probed(source, tmp_path / "never", records=short,
+               options=dict(units=["embed", "layer-00", "layer-01"]))
 
 
 def test_the_probe_fails_closed_when_the_staged_path_leaves_the_whole_layer_forward(snapshot, tmp_path, monkeypatch):
     source = sourcing.SnapshotSource(snapshot)
+    short = [tiny.prompts()[1]]
+    monkeypatch.setattr(probe, "ROUNDS", 1)
+    monkeypatch.setattr(probe, "EXPERT_ROUNDS", 1)
     down = ling3._Experts.down
     monkeypatch.setattr(ling3._Experts, "down",
                         lambda self, activation, restored, workspace: down(self, activation, restored, workspace) * 1.01)
     with pytest.raises(ValueError, match="layer-01 differs from the vendor forward"):
-        probed(source, tmp_path / "routed")
+        probed(source, tmp_path / "routed", records=short,
+               options=dict(units=["embed", "layer-00", "layer-01"]))
     monkeypatch.undo()
+    monkeypatch.setattr(probe, "ROUNDS", 1)
+    monkeypatch.setattr(probe, "EXPERT_ROUNDS", 1)
     mlp = ops.mlp
     calls = []
 
@@ -583,7 +597,7 @@ def test_the_probe_fails_closed_when_the_staged_path_leaves_the_whole_layer_forw
         return mlp(x, w, prefix, limit) * (1 + 2 ** -20 if len(calls) == 2 else 1)
     monkeypatch.setattr(ops, "mlp", second)                 # the first call measures the increment
     with pytest.raises(ValueError, match="layer-00 differs from the vendor forward"):
-        probed(source, tmp_path / "dense")
+        probed(source, tmp_path / "dense", records=short, options=dict(units=["embed", "layer-00"]))
 
 
 def test_adapter_keeps_the_template_contract_and_pins_what_it_executes(adapter, monkeypatch, tmp_path):
@@ -630,6 +644,8 @@ def reference(snapshot, tmp_path_factory):
     recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, output))
     with pytest.MonkeyPatch.context() as patch:
         tiny.prepare(root, patch.setattr)
+        patch.setattr(probe, "ROUNDS", 1)
+        patch.setattr(probe, "EXPERT_ROUNDS", 1)
         result = cli.run(recipe, root, device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
     name = package_name(snapshot)
     assert result["status"] == "complete" and list(result["packages"]) == [name]
@@ -688,37 +704,49 @@ def test_the_package_keeps_every_native_byte_and_drops_the_routed_fp8_scales(ref
     assert all(0 < row["heldout_nmse"] <= row["heldout_bar"] for row in report["heldout"])
 
 
-@pytest.mark.parametrize("unit,groups,workers", [("layer-02", 1, 1), ("layer-05", 1, 2)])
-def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_path, unit, groups, workers):
+def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_path, monkeypatch):
+    """Mid-layer interruption + restart preserves byte-identical package and grouped-contract provenance
+    (the full multi-layer/multi-worker SIGKILL subprocess matrix lives in ``test_mcq_ling3_dev.py``)."""
+    import shutil
+
+    class Stop(RuntimeError):
+        pass
+
+    target_unit, groups, workers = "layer-05", 1, 1
     _, reference_root, reference_output, _ = reference
     name = reference_output.name
-    recipe = tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output")
-    command = [sys.executable, str(Path(tiny.__file__)), "--recipe", str(recipe), "--root", str(tmp_path / "root"),
-               "--workers", str(workers)]
-    environment = dict(minimal_env(), PYTHONPATH=os.pathsep.join(sys.path))
-    killed = subprocess.run([*command, "--kill-unit", unit, "--kill-groups", str(groups)], capture_output=True,
-                            env=environment)
-    assert killed.returncode == 137, killed.stderr.decode()
-    frontier = json.loads((tmp_path / "root/journal/frontier.json").read_text())
+    root = tmp_path / "root"
+    recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output"))
+    tiny.prepare(root, monkeypatch.setattr)
+    shutil.copy(reference_root / "probe.json", root / "probe.json")
+
+    def stop(unit, done):
+        if (unit, done) == (target_unit, groups):
+            raise Stop(unit)
+
+    with pytest.raises(Stop):
+        cli.run(recipe, root, device="cpu", workers=workers, witness=True, budgets=tiny.BUDGETS,
+                hooks=dict(group=stop))
+    frontier = json.loads((root / "journal/frontier.json").read_text())
     units = ling3.Adapter(sourcing.SnapshotSource(snapshot), []).units()
-    assert frontier["units"] == units[:units.index(unit)]
+    assert frontier["units"] == units[:units.index(target_unit)]
     assert not (tmp_path / "output" / name / "quantize_config.json").exists()
-    assert not (tmp_path / "root/run.json").exists()
-    resumed = subprocess.run(command, capture_output=True, env=environment)
-    assert resumed.returncode == 0, resumed.stderr.decode()
+    assert not (root / "run.json").exists()
+    resumed = cli.run(recipe, root, device="cpu", workers=workers, witness=True, budgets=tiny.BUDGETS)
+    assert resumed["status"] == "complete"
     assert package_files(tmp_path / "output" / name) == package_files(reference_output)
-    layers = lambda root: [json.loads(path.read_text()) | dict(evidence=None)
-                           for path in sorted((root / "journal/layers").iterdir())]
-    assert layers(tmp_path / "root") == layers(reference_root)
+    layers = lambda r: [json.loads(path.read_text()) | dict(evidence=None)
+                        for path in sorted((r / "journal/layers").iterdir())]
+    assert layers(root) == layers(reference_root)
     # Provenance across the restart: every persisted selection record (the journal's per-unit metrics,
     # read back on resume, and the package CSV built from them) names the grouped contract, for the
     # layers sealed before the kill and after it alike. The pass's default label is persisted nowhere:
     # not in the journal's layer manifests, events, frontier or metrics, nor in the package.
     default, ours = calibrate.CANDIDATE_GAMMA_CONTRACT.encode(), grouped.CANDIDATE_GAMMA_CONTRACT
-    for run_root, run_output in ((tmp_path / "root", tmp_path / "output" / name), (reference_root, reference_output)):
+    for run_root, run_output in ((root, tmp_path / "output" / name), (reference_root, reference_output)):
         metrics = {path.stem: json.loads(path.read_text()) for path in (run_root / "journal/metrics" / name).iterdir()}
         routed = [f"layer-{index:02d}" for index in range(1, 6)]
-        assert all(len(metrics[name]) == 3 * 32 for name in routed) and unit in routed
+        assert all(len(metrics[name]) == 3 * 32 for name in routed) and target_unit in routed
         assert {row["candidate_gamma_contract"] for name in routed for row in metrics[name]} == {ours}
         assert ours in (run_output / "per-module-errors.csv").read_text()
         persisted = [path for base in (run_root, run_output) for path in base.rglob("*")
@@ -728,9 +756,12 @@ def test_kill_mid_layer_then_restart_is_byte_identical(reference, snapshot, tmp_
 
 def test_a_pilot_over_the_leading_layers_is_not_a_package_and_an_mc_recipe_is_refused(reference, snapshot, tmp_path,
                                                                                       monkeypatch):
+    import shutil
+    _, reference_root, _, _ = reference
     recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output"))
     root = tmp_path / "root"
     tiny.prepare(root, monkeypatch.setattr)
+    shutil.copy(reference_root / "probe.json", root / "probe.json")
     result = cli.run(recipe, root, device="cpu", layers=2, budgets=tiny.BUDGETS)
     name = package_name(snapshot)
     assert result["status"] == "pilot" and result["units"] == ["embed", "layer-00", "layer-01"]

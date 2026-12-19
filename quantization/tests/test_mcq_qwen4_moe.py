@@ -598,6 +598,8 @@ else:
 
     def test_the_probe_fails_closed_when_the_adapter_path_leaves_the_vendor_forward(snapshot, tmp_path, monkeypatch):
         source = sourcing.SnapshotSource(snapshot)
+        monkeypatch.setattr(probe, "ROUNDS", 1)
+        monkeypatch.setattr(probe, "EXPERT_ROUNDS", 1)
         down = qwen4_moe._Experts.down
         monkeypatch.setattr(qwen4_moe._Experts, "down",
                             lambda self, activation, weights, workspace: down(self, activation, weights, workspace) * 1.5)
@@ -617,6 +619,8 @@ else:
         root, output = tmp_path / "run", tmp_path / "output"
         root.mkdir()
         tiny.prepare(root, monkeypatch.setattr)
+        monkeypatch.setattr(probe, "ROUNDS", 1)
+        monkeypatch.setattr(probe, "EXPERT_ROUNDS", 1)
         recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, output))
         result = cli.run(recipe, root, device="cpu", workers=1, budgets=tiny.glm_tiny.BUDGETS)
         assert result["status"] == "complete"

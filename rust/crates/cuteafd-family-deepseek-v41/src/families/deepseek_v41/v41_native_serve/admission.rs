@@ -4669,8 +4669,7 @@ mod admission_tests {
     fn engram_warm_planner_and_daemon_admission_parity_on_1xrtx_4xspark() -> Result<()> {
         use cuteafd_core::remote_arena::{EngramPlacementMode, ResolvedEngramPlacement};
         use cuteafd_loader_placement::placement::OnboardSetting;
-        use cuteafd_loader::plan::plan as run_plan;
-        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanInput, plan::PlanOptions};
 
         let dir = tempfile::tempdir()?;
         cuteafd_loader_placement::plan::testing::write_v41_snapshot(dir.path());
@@ -4748,7 +4747,7 @@ mod admission_tests {
                 }),
                 ..Default::default()
             };
-            run_plan(dir.path(), &opts)
+            cuteafd_loader::plan::plan(dir.path(), &opts)
         };
 
         // 2. `cuteafd plan` layout with `engram_warm: true` on the identical 1xRTX + 4xSpark
@@ -4818,8 +4817,7 @@ mod admission_tests {
         };
         use cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::UNVERIFIED_AUTO_ENGRAM_DETAIL;
         use cuteafd_loader_placement::placement::OnboardSetting;
-        use cuteafd_loader::plan::plan as run_plan;
-        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
+        use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanInput, plan::PlanOptions};
         use std::collections::BTreeMap;
         use std::sync::{Arc, Mutex};
         use tracing::field::{Field, Visit};
@@ -4880,17 +4878,20 @@ mod admission_tests {
         cuteafd_loader_placement::plan::testing::write_v41_snapshot(fp8_dir.path());
         let fp8_manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(fp8_dir.path());
         let fp8_catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(fp8_dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
+        let fp8_plan_input = cuteafd_loader::plan::open(fp8_dir.path())?;
 
         let strided_dir = tempfile::tempdir()?;
         write_v41_strided_snapshot(strided_dir.path())?;
         let strided_manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(strided_dir.path());
         let strided_catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(strided_dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
         assert!(strided_catalog.config().strided_engram());
+        let strided_plan_input = cuteafd_loader::plan::open(strided_dir.path())?;
 
         let nvfp4_dir = tempfile::tempdir()?;
         cuteafd_loader_placement::plan::testing::write_v41_nvfp4_snapshot(nvfp4_dir.path());
         let nvfp4_manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(nvfp4_dir.path());
         let nvfp4_catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(nvfp4_dir.path(), cuteafd_loader_deepseek::FAMILIES)?;
+        let nvfp4_plan_input = cuteafd_loader::plan::open(nvfp4_dir.path())?;
         // Prove the real Spark Remote Engram load-plan & worker catalog path works on ModelOpt NVFP4
         // checkpoints (which store standard paired 264 B/row FP8 Engram tables).
         let nvfp4_worker_engram_catalog =
@@ -4972,7 +4973,7 @@ mod admission_tests {
             Ok((out.unwrap()?, events))
         };
 
-        let run_plan_auto = |snapshot: &std::path::Path,
+        let run_plan_auto = |plan_input: &PlanInput,
                              manifest: &std::path::Path,
                              rtx_gpus: usize,
                              rtx_card_bytes: u64,
@@ -5033,7 +5034,7 @@ mod admission_tests {
             };
             let mut out = None;
             let events = capture(&mut || {
-                out = Some(policy.scoped(|| run_plan(snapshot, &opts)));
+                out = Some(policy.scoped(|| plan_input.plan(&opts)));
             });
             Ok((out.unwrap()?, events))
         };
@@ -5044,9 +5045,9 @@ mod admission_tests {
         // 1. Hardware-verified Cell 1 (1xRTX 96 GB + 4xSpark, FP8 and StridedPLE): default build
         //    promotes ENGRAM_PLACEMENT=auto -> Spark silently (0 [UNQUALIFIED_WORK] warnings) in
         //    BOTH daemon and offline `cuteafd plan`!
-        for (label, dir, manifest, catalog) in [
-            ("cell1-fp8-1x4", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog),
-            ("cell1-strided-1x4", strided_dir.path(), strided_manifest.as_path(), &strided_catalog),
+        for (label, dir, manifest, catalog, plan_input) in [
+            ("cell1-fp8-1x4", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, &fp8_plan_input),
+            ("cell1-strided-1x4", strided_dir.path(), strided_manifest.as_path(), &strided_catalog, &strided_plan_input),
         ] {
             let (daemon, daemon_evs) =
                 run_daemon_auto(label, dir, catalog, 1, card_96g, 4, host_128g, 0.0, None)?;
@@ -5064,7 +5065,7 @@ mod admission_tests {
             assert!(daemon.host_ledger.items.iter().any(|i| i.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH));
 
             let (plan_report, plan_evs) =
-                run_plan_auto(dir, manifest, 1, card_96g as u64, 4, 0, EngramPlacementMode::Auto, None)?;
+                run_plan_auto(plan_input, manifest, 1, card_96g as u64, 4, 0, EngramPlacementMode::Auto, None)?;
             let planned = plan_report
                 .engram_placement
                 .as_ref()
@@ -5094,16 +5095,16 @@ mod admission_tests {
         //    ENGRAM_PLACEMENT=auto -> Spark in BOTH daemon and `cuteafd plan`, carrying a
         //    structured [UNQUALIFIED_WORK] warning emitted ONLY by the final caller (0 speculative
         //    events during admission/planning, 1 event when emitted)!
-        for (label, dir, manifest, catalog, rtx, card_bytes, sparks, spark_cap, expected_cell) in [
-            ("fp8-2x4", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 2, card_96g, 4, None, "2xRTX+4xSpark/fp8"),
-            ("strided-2x4", strided_dir.path(), strided_manifest.as_path(), &strided_catalog, 2, card_96g, 4, None, "2xRTX+4xSpark/strided-ple"),
-            ("fp8-1x6", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 1, card_96g, 6, None, "1xRTX+6xSpark/fp8"),
-            ("fp8-2x6-max", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 2, card_96g, 6, None, "2xRTX+6xSpark/fp8"),
-            ("strided-2x6-max", strided_dir.path(), strided_manifest.as_path(), &strided_catalog, 2, card_96g, 6, None, "2xRTX+6xSpark/strided-ple"),
-            ("fp8-1x3-spacious", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 1, card_96g, 3, Some(170u64 << 30), "1xRTX+3xSpark/fp8"),
-            ("nvfp4-1x4-spacious", nvfp4_dir.path(), nvfp4_manifest.as_path(), &nvfp4_catalog, 1, card_96g, 4, Some(140u64 << 30), "1xRTX+4xSpark/nvfp4"),
-            ("nvfp4-2x6-real", nvfp4_dir.path(), nvfp4_manifest.as_path(), &nvfp4_catalog, 2, card_96g, 6, None, "2xRTX+6xSpark/nvfp4"),
-            ("fp8-1x4-32gb", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 1, card_32g, 4, None, "1xRTX-32gb+4xSpark/fp8"),
+        for (label, dir, manifest, catalog, plan_input, rtx, card_bytes, sparks, spark_cap, expected_cell) in [
+            ("fp8-2x4", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, &fp8_plan_input, 2, card_96g, 4, None, "2xRTX+4xSpark/fp8"),
+            ("strided-2x4", strided_dir.path(), strided_manifest.as_path(), &strided_catalog, &strided_plan_input, 2, card_96g, 4, None, "2xRTX+4xSpark/strided-ple"),
+            ("fp8-1x6", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, &fp8_plan_input, 1, card_96g, 6, None, "1xRTX+6xSpark/fp8"),
+            ("fp8-2x6-max", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, &fp8_plan_input, 2, card_96g, 6, None, "2xRTX+6xSpark/fp8"),
+            ("strided-2x6-max", strided_dir.path(), strided_manifest.as_path(), &strided_catalog, &strided_plan_input, 2, card_96g, 6, None, "2xRTX+6xSpark/strided-ple"),
+            ("fp8-1x3-spacious", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, &fp8_plan_input, 1, card_96g, 3, Some(170u64 << 30), "1xRTX+3xSpark/fp8"),
+            ("nvfp4-1x4-spacious", nvfp4_dir.path(), nvfp4_manifest.as_path(), &nvfp4_catalog, &nvfp4_plan_input, 1, card_96g, 4, Some(140u64 << 30), "1xRTX+4xSpark/nvfp4"),
+            ("nvfp4-2x6-real", nvfp4_dir.path(), nvfp4_manifest.as_path(), &nvfp4_catalog, &nvfp4_plan_input, 2, card_96g, 6, None, "2xRTX+6xSpark/nvfp4"),
+            ("fp8-1x4-32gb", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, &fp8_plan_input, 1, card_32g, 4, None, "1xRTX-32gb+4xSpark/fp8"),
         ] {
             let expected_msg = format_unqualified_work(
                 "engram_placement",
@@ -5135,7 +5136,7 @@ mod admission_tests {
             assert_eq!(daemon_warn.format(), expected_msg, "{label}");
 
             let (plan_report, plan_speculative_evs) =
-                run_plan_auto(dir, manifest, rtx, card_bytes as u64, sparks, 0, EngramPlacementMode::Auto, spark_cap)?;
+                run_plan_auto(plan_input, manifest, rtx, card_bytes as u64, sparks, 0, EngramPlacementMode::Auto, spark_cap)?;
             let planned = plan_report
                 .engram_placement
                 .as_ref()
@@ -5175,9 +5176,9 @@ mod admission_tests {
         //      does not fit alongside 36 routed MXFP4 layers).
         //    - `1xRTX + 4xSpark` (ModelOpt NVFP4) on real 121 GiB Sparks (36 NVFP4 routed layers
         //      leave < 47.21 GiB/Spark).
-        for (label, dir, manifest, catalog, rtx, sparks) in [
-            ("fp8-1x3-min", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, 1, 3),
-            ("nvfp4-1x4-tight", nvfp4_dir.path(), nvfp4_manifest.as_path(), &nvfp4_catalog, 1, 4),
+        for (label, dir, manifest, catalog, plan_input, rtx, sparks) in [
+            ("fp8-1x3-min", fp8_dir.path(), fp8_manifest.as_path(), &fp8_catalog, &fp8_plan_input, 1, 3),
+            ("nvfp4-1x4-tight", nvfp4_dir.path(), nvfp4_manifest.as_path(), &nvfp4_catalog, &nvfp4_plan_input, 1, 4),
         ] {
             let (daemon, daemon_evs) =
                 run_daemon_auto(label, dir, catalog, rtx, card_96g, sparks, host_128g, 0.0, None)?;
@@ -5195,7 +5196,7 @@ mod admission_tests {
             assert!(daemon_evs.is_empty(), "{label} Local shortfall must emit 0 warnings: {daemon_evs:?}");
 
             let (plan_report, plan_evs) =
-                run_plan_auto(dir, manifest, rtx, card_96g as u64, sparks, 0, EngramPlacementMode::Auto, None)?;
+                run_plan_auto(plan_input, manifest, rtx, card_96g as u64, sparks, 0, EngramPlacementMode::Auto, None)?;
             let planned = plan_report
                 .engram_placement
                 .as_ref()
@@ -5269,7 +5270,7 @@ mod admission_tests {
         }
         //    (e) Explicit ENGRAM_PLACEMENT=spark + nonzero MAPPED_SCALE_PRELOAD_GIB refuses in `cuteafd plan`!
         let (plan_conflict, _) = run_plan_auto(
-            fp8_dir.path(),
+            &fp8_plan_input,
             fp8_manifest.as_path(),
             1,
             card_96g as u64,

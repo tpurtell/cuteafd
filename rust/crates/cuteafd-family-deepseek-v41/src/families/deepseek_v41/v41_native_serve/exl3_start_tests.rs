@@ -615,7 +615,10 @@ fn the_lanes_of_max_on_two_rtx_run_their_step_in_the_memory_of_the_plan() -> Res
 fn the_lane_of_min_on_one_rtx_runs_its_step_in_the_memory_of_the_plan() -> Result<()> { check_lanes(V41_EXL3_MIN, 1, 2752, 2752, 1) }
 #[test]
 fn two_prefill_slots_with_double_reserve_match_the_plan() -> Result<()> {
-    check_lanes(V41_EXL3_MAX, 2, 4096, 2048, 2)?;
+    check_lanes(V41_EXL3_MAX, 2, 4096, 2048, 2)
+}
+#[test]
+fn two_prefill_slots_with_double_reserve_match_the_plan_min() -> Result<()> {
     check_lanes(V41_EXL3_MIN, 1, 5504, 2752, 2)
 }
 
@@ -671,11 +674,10 @@ fn for_each_main_context(check: impl Fn(&Fixture, &NativeLibrary, &[Value], &Val
     Ok(())
 }
 
-/// Every dSpark dense owner (`DsparkMainContext`, `Chain`, and `Terminal`) on both 1 RTX and 2 RTX,
-/// for both published quants and every server decode width: exact ledger bytes against `owners.rs`
+/// Every dSpark dense owner (`DsparkMainContext`, `Chain`, and `Terminal`) on 1 RTX or 2 RTX,
+/// for one published quant and every server decode width: exact ledger bytes against `owners.rs`
 /// (`dspark_over`) and exact program names against `route()`.
-#[test]
-fn the_drafter_owners_run_their_step_in_the_memory_of_the_plan() -> Result<()> {
+fn check_drafter_owners(quant: V41Exl3Quant, ranks: usize) -> Result<()> {
     use crate::families::deepseek_v41::{
         v41_experts::dspark::{DistributedDsparkTerminal, DsparkTerminal},
         v41_tensors::{VocabularyHead, VocabularyShard},
@@ -683,8 +685,8 @@ fn the_drafter_owners_run_their_step_in_the_memory_of_the_plan() -> Result<()> {
     let fp8 = json!({"variants": cuteafd_core::V41_TARGET_CAPACITIES.map(|capacity| json!({"capacity": capacity,
         "input_dim": 6144, "output_dim": 25600, "plan_sms": 0, "label": format!("engram_m{capacity}"), "scratch_bytes": 256}))});
     let mut report = Report(Vec::new());
-    for quant in [V41_EXL3_MIN, V41_EXL3_MAX] {
-        for ranks in [1usize, 2] {
+    {
+        {
             let fixture = Fixture::build_for_tests()?;
             let library = &fixture.load()?;
             fixture.configure_device_identity(library, 188, 12, 0, "fixture")?;
@@ -835,6 +837,23 @@ fn the_drafter_owners_run_their_step_in_the_memory_of_the_plan() -> Result<()> {
     }
     report.check();
     Ok(())
+}
+
+#[test]
+fn the_drafter_owners_run_their_step_in_the_memory_of_the_plan() -> Result<()> {
+    check_drafter_owners(V41_EXL3_MIN, 1)
+}
+#[test]
+fn the_drafter_owners_run_their_step_in_the_memory_of_the_plan_min_2rtx() -> Result<()> {
+    check_drafter_owners(V41_EXL3_MIN, 2)
+}
+#[test]
+fn the_drafter_owners_run_their_step_in_the_memory_of_the_plan_max_1rtx() -> Result<()> {
+    check_drafter_owners(V41_EXL3_MAX, 1)
+}
+#[test]
+fn the_drafter_owners_run_their_step_in_the_memory_of_the_plan_max_2rtx() -> Result<()> {
+    check_drafter_owners(V41_EXL3_MAX, 2)
 }
 
 /// The steps lane `lane` of a server of `server` decode rows commits to the drafter: decode steps up to the server's rows and,
@@ -1449,8 +1468,44 @@ fn int8_prefill_on_sparks_without_its_kernels_is_refused_before_loading() -> Res
     use cuteafd_loader_placement::plan::fitq_prefill::Request;
     let home = tempfile::tempdir()?;
     let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MIN);
-    let start = |sparks: u8, request| admit_start_with(V41_EXL3_MIN, &snapshot, true, 101_970_345_984, |args| crate::cli::NativeServeArgs {
-        peers: (1..=sparks).map(|rank| format!("10.55.0.{rank}:19441").parse().unwrap()).collect(), fitq_prefill: request, ..args });
+    // The mock library, catalog, and on-disk packages are identical across all 21 (sparks, request) checks;
+    // hoist them once so every admission call exercises `admit_startup` without re-reading the snapshot 21 times.
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let root = library.artifact_root().to_owned();
+    let card = 101_970_345_984usize;
+    fixture.configure_memory(&library, 0, card)?;
+    let lib_path = root.join("libcuteafd_native.so");
+    let mut catalog = super::open_catalog(&start_args(V41_EXL3_MIN, &snapshot, &lib_path, true)?)?;
+    cuteafd_loader_plan::plan::expert_catalog::select_catalog_draft_with_family(
+        &mut catalog,
+        &cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41,
+        cuteafd_loader_plan::plan::spec::DraftOwnership::selected("deepseek_v41", "dspark"),
+    )?;
+    let fp8 = json!({"variants": cuteafd_core::V41_TARGET_CAPACITIES.map(|capacity| json!({"capacity": capacity,
+        "input_dim": 6144, "output_dim": 25600, "plan_sms": 0, "label": format!("engram_m{capacity}"), "scratch_bytes": 256}))});
+    for (file, value) in [("PROGRAMS.json", programs(&catalog)?.0), ("V41_FP8_AOT.json", fp8)] {
+        std::fs::write(root.join(file), serde_json::to_vec(&value)?)?;
+    }
+    for cards in [1, 2] {
+        let package = exl3_package(&root, &catalog, cards)?;
+        write_package(&package, [25, 3], 384, 6, if cards == 1 { 2304 } else { 1152 })?;
+        write_a8_siblings(&package)?;
+        write_package(&exl3_draft_package(&root, &catalog, cards)?, [3, 4], 128, 3, if cards == 1 { 2304 } else { 1152 })?;
+    }
+    let start = |sparks: u8, request| -> Result<admission::Admitted> {
+        let base = start_args(V41_EXL3_MIN, &snapshot, &lib_path, true)?;
+        let args = crate::cli::NativeServeArgs {
+            peers: (1..=sparks).map(|rank| format!("10.55.0.{rank}:19441").parse().unwrap()).collect(),
+            fitq_prefill: request,
+            ..base
+        };
+        cuteafd_core::memory_policy::MemoryPolicy { spark_cap: Some(115 << 30), ..Default::default() }
+            .scoped(|| crate::shared::memory::budget::with_resident_weight_limit(
+                cuteafd_loader_placement::placement::ResidentWeights(card as u64),
+                || admission::admit_startup(&library, &catalog, &args, &[650 << 20]),
+            ))
+    };
     for sparks in 2..=8 {
         for request in [Request::Auto, Request::Exact] { start(sparks, request).with_context(|| format!("{request} on {sparks} Sparks"))?; }
         let int8 = start(sparks, Request::Int8);

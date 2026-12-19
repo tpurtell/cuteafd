@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mcq_glm5_flash_tiny as tiny
 import mcq_synthetic as synthetic
-from mcq import calibrate, cli, encode, heldout, journal as journaling, profiles, source as sourcing
+from mcq import calibrate, cli, encode, heldout, journal as journaling, probe, profiles, source as sourcing
 from test_mcq_determinism import evidence, outputs
 
 
@@ -31,7 +31,8 @@ def files(root):
     return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
 
 
-@pytest.mark.parametrize("workers", [1, 3])
+# Standard tier checks multi-worker parity (workers=3 vs carried workers=1); workers=1 lives in test_mcq_heldout_dev.py.
+@pytest.mark.parametrize("workers", [3])
 def test_a_pass_writes_the_same_bytes_with_and_without_them(carried, snapshot, tmp_path, workers):
     """Packed bytes, Hessians, route selections, boundaries and the reply-reference sums."""
     synthetic.run(tmp_path, snapshot, cache=False, reply_ref=True, workers=workers)
@@ -77,7 +78,8 @@ def test_the_saved_rows_are_the_source_forward_of_the_records_alone(carried, sna
         assert up_name.removesuffix("up") == down_name.removesuffix("down") and 0 < len(up[0]) == len(down[0])
 
 
-@pytest.mark.parametrize("unit, groups", [("layer-0", 2), ("layer-2", 3)])
+# Standard tier checks late-layer SIGKILL restart with carried held-out records; layer-0 lives in test_mcq_heldout_dev.py.
+@pytest.mark.parametrize("unit, groups", [("layer-2", 3)])
 def test_a_killed_run_goes_on_with_them(carried, snapshot, tmp_path, unit, groups):
     command = [sys.executable, str(Path(synthetic.__file__)), "--root", str(tmp_path), "--snapshot", str(snapshot), "--carried"]
     assert subprocess.run([*command, "--kill-unit", unit, "--kill-groups", str(groups)]).returncode == 137
@@ -91,6 +93,8 @@ def test_a_held_out_miss_stops_the_run_with_the_layer_open(tmp_path, monkeypatch
     snapshot = tiny.write_snapshot(tiny.snapshot_path(tmp_path / "source"))
     root = tmp_path / "root"
     tiny.prepare(root, monkeypatch.setattr)
+    monkeypatch.setattr(probe, "ROUNDS", 1)
+    monkeypatch.setattr(probe, "EXPERT_ROUNDS", 1)
     recipe = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output"))
     with monkeypatch.context() as patch:
         patch.setitem(encode.ERROR_BARS, 4, 1e-12)

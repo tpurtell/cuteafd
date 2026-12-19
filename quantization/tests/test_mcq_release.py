@@ -79,6 +79,46 @@ else:
 '''
 
 
+def _run_fake_nest(args, env):
+    """In-process equivalent of ``FAKE_NEST`` so unit tests avoid spawning 1000+ Python subprocesses."""
+    hub, state = Path(env["FAKE_NEST_HUB"]), Path(env["FAKE_NEST_STATE"])
+    log = json.loads(state.read_text()) if state.exists() else dict(imports=[], waits=[])
+
+    def save():
+        state.write_text(json.dumps(log))
+
+    if args[:2] == ["hf", "import"]:
+        assert "--offline" in args and "--no-copy" in args
+        source = Path(args[2])
+        target = hub / source.name
+        for path in sorted(source.rglob("*")):
+            relative = path.relative_to(source)
+            if relative.parts[:2] == ("refs", "keep") and env.get("FAKE_NEST_DROP_KEEP"):
+                continue
+            destination = target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_symlink():
+                destination.symlink_to(os.readlink(path))
+            elif path.is_file():
+                shutil.copyfile(path, destination)
+        log["imports"].append(str(source))
+        save()
+        return 0, json.dumps(dict(job=len(log["imports"]))) + "\n", ""
+    if args[0] == "jobs":
+        if env.get("FAKE_NEST_FAIL_WAIT"):
+            return 1, "", "killed while waiting\n"
+        log["waits"].append(int(args[1]))
+        save()
+        return 0, json.dumps(dict(job=dict(finished=True, cancelled=False, error=None),
+                                  **{"import": dict(copied_bytes=0, errors=[], cancelled=False)})) + "\n", ""
+    if args[:2] == ["--json", "ls"]:
+        path = Path(args[2])
+        sealed = path.name != env.get("FAKE_NEST_UNSEALED")
+        return 0, json.dumps(dict(entries=[dict(kind="regular", name=path.name, sealed=sealed, hosts=["testhost"],
+                                                size=path.stat().st_size, writing_on=env.get("FAKE_NEST_WRITING"))])) + "\n", ""
+    return 1, "", "fake nest: unexpected " + " ".join(args) + "\n"
+
+
 def blob(data):
     return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
 
@@ -170,10 +210,23 @@ def world(tmp_path, monkeypatch):
         subject.receipts.mkdir(parents=True, exist_ok=True)
         (subject.receipts / "verification.json").write_text(json.dumps(report))
 
+    real_subprocess_run = subprocess.run
+
+    def dispatch_subprocess(command, *args, **kwargs):
+        if isinstance(command, (list, tuple)) and command and str(command[0]) == str(nest):
+            env = kwargs.get("env") or os.environ
+            rc, out, err = _run_fake_nest([str(part) for part in command[1:]], env)
+            if kwargs.get("check") and rc != 0:
+                raise subprocess.CalledProcessError(rc, command, output=out, stderr=err)
+            return subprocess.CompletedProcess(command, rc, stdout=out, stderr=err)
+        return real_subprocess_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", dispatch_subprocess)
     hub_api = FakeHub()
     ns = SimpleNamespace(tmp=tmp_path, scratch=scratch, output=output, root=root, package=package, other=other,
                          card=kit / "README.md", recipe=kit / "recipe.toml", nest=str(nest), hub=hub, api=hub_api,
                          verifies=verifies, run_verify=run_verify,
+                         use_real_nest=lambda: monkeypatch.setattr(subprocess, "run", real_subprocess_run),
                          record=tmp_path / f"Developer/cuteafd/peerswarm.state/work/data/mcq-releases/{NAME}")
 
     def make(**changes):
@@ -220,6 +273,7 @@ def assert_released(world):
 
 
 def test_one_command_takes_a_finished_package_to_a_released_one(world):
+    world.use_real_nest()      # keep one full end-to-end test invoking the real nest shell wrapper subprocess
     result = world.make().run()
     assert result["status"] == "released" and result["kept"] == []
     record = assert_released(world)

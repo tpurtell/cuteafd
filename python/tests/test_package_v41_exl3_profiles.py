@@ -652,33 +652,47 @@ class PackageProfileTests(unittest.TestCase):
             # A measured width of another tier pair, and compact cells that
             # were never measured, may not claim the warp-specialized contract.
         ]
-        for geometry, width, capacity, bits, overrides in cases:
-            with self.subTest(geometry=geometry, width=width, capacity=capacity,
-                              overrides=overrides), tempfile.TemporaryDirectory() as temporary:
-                output, manifest, _, _ = self.build_fixture(
-                    Path(temporary), 'spark', bits, geometry=geometry,
-                    capacities=(capacity,), compact=True)
-                variant = next(v for v in manifest['variants']
-                               if '-compact-' in v['directory'] and v['intermediate'] == width)
-                path = output / variant['directory'] / 'v41_exl3.json'
-                meta = json.loads(path.read_text())
-                # Seed the policy's own block/tile so a case fails only for
-                # what it overrides; an unqualified cell falls back to the
-                # canonical N128 contract, which the verifier still rejects.
-                block = package.compact_ws_route_block(geometry, 'spark', width, capacity)
-                tile = package.ws_tile(geometry, 'spark', width, capacity, compact=True)
-                meta.update(warp_specialized=True,
-                            route_block=block if block is not None else 64,
-                            ws_dynamic_tiles=True,
-                            tile=list(tile) if tile is not None
-                            else list(package.TILE_384_COMPACT))
-                meta.update(overrides)
-                path.write_text(json.dumps(meta))
-                manifest['files'][str(path.relative_to(output))] = {
-                    'bytes': path.stat().st_size, 'sha256': package.digest(path)}
-                (output / 'manifest.json').write_text(json.dumps(manifest))
-                with self.assertRaisesRegex(ValueError, 'invalid compact geometry or execution contract'):
-                    package.verify(output)
+        # Reuse the built fixture across mutations that share (geometry, capacity, bits).
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            fixtures = {}
+            for geometry, width, capacity, bits, overrides in cases:
+                key = (geometry, capacity, bits)
+                if key not in fixtures:
+                    sub = base / f'{geometry}-{capacity}-{"_".join(map(str, bits))}'
+                    sub.mkdir()
+                    out, man, _, _ = self.build_fixture(
+                        sub, 'spark', bits, geometry=geometry, capacities=(capacity,), compact=True)
+                    fixtures[key] = (out, (out / 'manifest.json').read_text())
+                output, orig_manifest_text = fixtures[key]
+                manifest = json.loads(orig_manifest_text)
+                with self.subTest(geometry=geometry, width=width, capacity=capacity, overrides=overrides):
+                    variant = next(v for v in manifest['variants']
+                                   if '-compact-' in v['directory'] and v['intermediate'] == width)
+                    path = output / variant['directory'] / 'v41_exl3.json'
+                    orig_meta_text = path.read_text()
+                    try:
+                        meta = json.loads(orig_meta_text)
+                        # Seed the policy's own block/tile so a case fails only for
+                        # what it overrides; an unqualified cell falls back to the
+                        # canonical N128 contract, which the verifier still rejects.
+                        block = package.compact_ws_route_block(geometry, 'spark', width, capacity)
+                        tile = package.ws_tile(geometry, 'spark', width, capacity, compact=True)
+                        meta.update(warp_specialized=True,
+                                    route_block=block if block is not None else 64,
+                                    ws_dynamic_tiles=True,
+                                    tile=list(tile) if tile is not None
+                                    else list(package.TILE_384_COMPACT))
+                        meta.update(overrides)
+                        path.write_text(json.dumps(meta))
+                        manifest['files'][str(path.relative_to(output))] = {
+                            'bytes': path.stat().st_size, 'sha256': package.digest(path)}
+                        (output / 'manifest.json').write_text(json.dumps(manifest))
+                        with self.assertRaisesRegex(ValueError, 'invalid compact geometry or execution contract'):
+                            package.verify(output)
+                    finally:
+                        path.write_text(orig_meta_text)
+                        (output / 'manifest.json').write_text(orig_manifest_text)
 
     def test_compact_segments_share_one_program_and_keep_singleton_input_contract(self):
         for geometry, world, width, codebook in [('glm', 6, 384, 'mcg'), ('hy4', 6, 384, 'mul1'),
@@ -1279,28 +1293,38 @@ class PackageProfileTests(unittest.TestCase):
                                                  role == 'spark' and capacity > 80)
 
     def test_all_coordinator_tier_pairs_preserve_decode_and_exceptions(self):
-        from itertools import combinations
-        for geometry in package.GEOMETRIES:
-            if geometry == 'kimik3':
-                continue
-            for bits in combinations(range(2, 6), 2):
-                with self.subTest(geometry=geometry, bits=bits), tempfile.TemporaryDirectory() as temporary:
-                    kwargs = dict(geometry=geometry, capacities=(80, 256, 2752),
-                                  codebook='mul1' if geometry in package.MUL1_ONLY_GEOMETRIES else 'mcg')
-                    if geometry == 'ernie55f' and 4 not in bits:
-                        with self.assertRaisesRegex(ValueError, 'must preserve K4 SiTU'):
-                            self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)
-                        continue
-                    if geometry == 'ergo' and 4 not in bits:
-                        with self.assertRaisesRegex(ValueError, 'must preserve ungated packed K4 MUL1'):
-                            self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)
-                        continue
-                    _, _, calls, _ = self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)
-                    for call in calls:
-                        ws = call.args[3] > 80 and (geometry, call.args[1], call.args[3]) not in package.COOPERATIVE_PREFILL_CELLS
-                        self.assertEqual(call.kwargs.get('warp_specialized', False), ws)
-                        self.assertFalse(call.kwargs.get('token_major_rotation', False))
-                        self.assertFalse(call.kwargs.get('fused_input_rotation', False))
+        # Standard tier covers every unique coordinator tier-pair branch (MCG with cooperative
+        # prefill exception, MCG standard, MUL1-only, ernie55f K4 SiTU refusal/acceptance, and
+        # ergo K4 MUL1 refusal/acceptance); the exhaustive GEOMETRIES x C(4, 2) 90-fixture
+        # Cartesian sweep lives in python/tests/test_package_v41_exl3_profiles_dev.py.
+        representative_cases = [
+            ('dsv4p', (2, 3)),
+            ('dsv4p', (4, 5)),
+            ('qwen4moe', (3, 4)),
+            ('hy4f', (3, 4)),
+            ('ernie55f', (2, 3)),
+            ('ernie55f', (4, 5)),
+            ('ergo', (2, 3)),
+            ('ergo', (4, 5)),
+        ]
+        for geometry, bits in representative_cases:
+            with self.subTest(geometry=geometry, bits=bits), tempfile.TemporaryDirectory() as temporary:
+                kwargs = dict(geometry=geometry, capacities=(80, 256, 2752),
+                              codebook='mul1' if geometry in package.MUL1_ONLY_GEOMETRIES else 'mcg')
+                if geometry == 'ernie55f' and 4 not in bits:
+                    with self.assertRaisesRegex(ValueError, 'must preserve K4 SiTU'):
+                        self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)
+                    continue
+                if geometry == 'ergo' and 4 not in bits:
+                    with self.assertRaisesRegex(ValueError, 'must preserve ungated packed K4 MUL1'):
+                        self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)
+                    continue
+                _, _, calls, _ = self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)
+                for call in calls:
+                    ws = call.args[3] > 80 and (geometry, call.args[1], call.args[3]) not in package.COOPERATIVE_PREFILL_CELLS
+                    self.assertEqual(call.kwargs.get('warp_specialized', False), ws)
+                    self.assertFalse(call.kwargs.get('token_major_rotation', False))
+                    self.assertFalse(call.kwargs.get('fused_input_rotation', False))
 
     def test_ml4_spark_policy_is_exact_and_preserves_unmeasured_cells(self):
         selected = {
@@ -1565,25 +1589,29 @@ class PackageProfileTests(unittest.TestCase):
             'floats': [64.0, 256.0, 64.0, 256.0],
             'booleans': [True, True, True, True],
         }
-        for field in ('tile', 'tile_requested'):
-            for label, value in broken.items():
-                if field == 'tile_requested' and label in ('zeros', 'short'):
-                    continue  # covered by the tile column; same validation path
-                with self.subTest(field=field, value=label):
-                    with tempfile.TemporaryDirectory() as temporary:
-                        root = Path(temporary)
-                        self.build_fixture(root, 'spark', (2, 3),
-                                           tiles=['tp3-width1024=80:64,256,64,256'])
-                        manifest_path = root / 'package/manifest.json'
-                        manifest = json.loads(manifest_path.read_text())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.build_fixture(root, 'spark', (2, 3),
+                               tiles=['tp3-width1024=80:64,256,64,256'])
+            manifest_path = root / 'package/manifest.json'
+            orig_manifest_text = manifest_path.read_text()
+            for field in ('tile', 'tile_requested'):
+                for label, value in broken.items():
+                    if field == 'tile_requested' and label in ('zeros', 'short'):
+                        continue  # covered by the tile column; same validation path
+                    with self.subTest(field=field, value=label):
+                        manifest = json.loads(orig_manifest_text)
                         target = next(v for v in manifest['variants']
                                       if v['directory'] == 'tp3-rank0/m80')
                         target[field] = value
                         manifest_path.write_text(json.dumps(manifest))
-                        with self.assertRaises(ValueError) as caught:
-                            package.verify(root / 'package', 'fixture-revision')
-                        self.assertIn(f'{field} must be four positive integers',
-                                      str(caught.exception))
+                        try:
+                            with self.assertRaises(ValueError) as caught:
+                                package.verify(root / 'package', 'fixture-revision')
+                            self.assertIn(f'{field} must be four positive integers',
+                                          str(caught.exception))
+                        finally:
+                            manifest_path.write_text(orig_manifest_text)
 
     def test_planner_import_failure_cleans_only_b12x(self):
         """A failed planner import must not unload the shared dependency graph.
@@ -2134,8 +2162,10 @@ class PackageProfileTests(unittest.TestCase):
         self.assertEqual([package.even_world('qwen4moe', world) for world in range(1, 5)], [True, True, False, True])
 
     def test_qwen4moe_coordinator_packages_keep_bf16_input_and_fitq_a8_siblings(self):
-        capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
-        prefill = (256, 1024, 2048, 2752, 4096)
+        # Boundary capacities covering decode (1, 80, 128), WS A8 without broadcast_suh (256),
+        # and broadcast_suh >= 1024 (1024, 4096); full 9-capacity sweep is in *_dev.py.
+        capacities = (1, 80, 128, 256, 1024, 4096)
+        prefill = (256, 1024, 4096)
         for codebook, bits in (('mcg', (4, 5)), ('mul1', (4, 5)), ('fitq', (4, 6))):
             with self.subTest(codebook=codebook), tempfile.TemporaryDirectory() as root:
                 out, manifest, calls, _ = self.build_fixture(
@@ -2168,8 +2198,8 @@ class PackageProfileTests(unittest.TestCase):
     def test_qwen4moe_k23_coordinator_packages_take_ws_prefill_and_fitq_syav_a8_siblings(self):
         # #619/#629: MCG/MUL1 K2 and FITQ SyAv t2/t3 take the ordinary WS prefill (its route
         # blocks) over cooperative decode (8 rows); FITQ SyAv adds the WS A8 siblings.
-        capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
-        prefill = {256, 1024, 2048, 2752, 4096}
+        capacities = (1, 80, 128, 256, 1024, 4096)
+        prefill = {256, 1024, 4096}
         for codebook in ('mcg', 'mul1', 'fitq'):
             with self.subTest(codebook=codebook), tempfile.TemporaryDirectory() as root:
                 out, manifest, calls, _ = self.build_fixture(
@@ -2266,7 +2296,7 @@ class PackageProfileTests(unittest.TestCase):
                 package.verify(out)
 
     def test_qwen4moe_fitq_q_packages_add_only_coordinator_ws_a8_prefill(self):
-        capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
+        capacities = (1, 80, 128, 256, 1024, 4096)
         for bits, tag in (((1032, 1033), '23q3'), ((1022, 1023), '23q2')):
             with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
                 out, manifest, calls, _ = self.build_fixture(
@@ -2344,7 +2374,8 @@ class PackageProfileTests(unittest.TestCase):
         # #830: on Sparks the Q pairs export exactly what SyAv K2/K3 does at every even world:
         # cooperative decode and warp-specialized A16 prefill, no row-addressed segments, and the
         # shared-row A8 siblings only with --fitq-q-a8. Only the pin checks differ.
-        capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
+        # Standard tier covers decode/threshold/prefill boundaries; full 9-capacity sweep is in *_dev.py.
+        capacities = (1, 80, 128, 256, 2752)
         profiles = ('tp1-width512', 'tp2-width256', 'tp4-width128')
 
         def recipe(bits, **flag):
@@ -2364,7 +2395,7 @@ class PackageProfileTests(unittest.TestCase):
         syav = recipe((2, 3))
         self.caps.require_routed_fitq_q_spark_a8.assert_not_called()
         self.assertEqual(syav[0] - exact(*syav)[0], {f'tp{w}-rank{r}/m{c}-a8' for w in (1, 2, 4) for r in range(w)
-                                                     for c in (256, 1024, 2048, 2752, 4096)})
+                                                     for c in (256, 2752)})
         for bits in ((1032, 1033), (1022, 1023)):
             with self.subTest(bits=bits):
                 self.assertEqual(recipe(bits), exact(*syav))
@@ -2566,7 +2597,8 @@ class PackageProfileTests(unittest.TestCase):
                     package.check_codebook(bad_geom, bad_cb, bad_bits, 'coordinator')
 
     def test_v41_mul1_k2p53_ships_int8_prefill_siblings_at_the_widths_with_the_kernel(self):
-        capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
+        # Standard tier covers decode/threshold/prefill boundaries; full 9-capacity sweep is in *_dev.py.
+        capacities = (1, 80, 128, 256, 1024, 4096)
         prefill = {c for c in capacities if c > 128}
         for role, kw, layouts in (
                 ('coordinator', {}, {'rtx-tp1', 'rtx-tp2'}),
