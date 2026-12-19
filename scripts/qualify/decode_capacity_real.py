@@ -36,7 +36,10 @@ packages, for example::
     python3 -I decode_capacity_real.py --package /opt/cuteafd/lib/fp8/fp8-glm/tp4 \\
     --snapshot $HUB/models--zai-org--GLM-5.3/snapshots/REV --layer 40 --out $OUT/glm.jsonl
 
-Exit status 0 when every row matches and every control is seen, 4 otherwise.
+Exit status 0 when every row matches and every check is seen; 4 when the qualification ran and
+failed (a row differs, the oracle or one of its controls fails, a control is missed, degenerate
+reference rows), each after a ``FAIL`` event in the log; 1 (or 2 for bad arguments) when it could
+not run (package, checkpoint, CUDA).
 """
 from __future__ import annotations
 
@@ -58,6 +61,11 @@ SUPPORTED = ("fp8", "mxfp4", "mxfp8", "nvfp4", "nvfp4dyn", "nvfp4div")
 BATCHES = (2, 3, 4, 8, 15, 16, 17, 32, 63, 64, 79, 80, 81, 100, 127, 128)
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 ORACLE_ROWS = 8
+FAILED = 4  # the qualification ran and failed; infrastructure errors exit 1
+
+
+class QualificationFailed(Exception):
+    """A verification failure: the package or the comparison does not hold."""
 
 
 def parse_args(argv=None):
@@ -120,11 +128,18 @@ class Geometry:
 
     def rows(self):
         """Rows of the widest decode wave."""
-        return min(DECODE_MAX_ROWS, max(self.decode_capacities()))
+        decode = self.decode_capacities()
+        if not decode:
+            raise ValueError(f"package reports no decode capacity (capacities {list(self.capacities)})")
+        return min(DECODE_MAX_ROWS, max(decode))
 
 
 def first_fit(capacities, rows):
-    return next(c for c in sorted(capacities) if c >= rows)
+    """The capacity the engine launches ``rows`` rows in: the first that holds them."""
+    fit = [c for c in sorted(capacities) if c >= rows]
+    if not fit:
+        raise ValueError(f"no capacity holds {rows} rows (package capacities {sorted(capacities)})")
+    return fit[0]
 
 
 # ---------------------------------------------------------------- checkpoint reading (engine slicing)
@@ -187,6 +202,11 @@ def load_layer(ckpt, layer, g, first=0, width=0):
     """
     width = width or g.slice
     lo, hi, E, H, I = first, first + width, g.experts, g.hidden, g.slice
+    # The engine slices at whole scale blocks; elsewhere weights would pair with the wrong scale
+    # block, and the oracle (reading the same slice) would agree with it.
+    align = 128 if g.kind == "fp8" else g.group
+    if lo % align or width % align:
+        raise ValueError(f"--first and --width must be multiples of {align} for {g.kind} (got first={lo}, width={width})")
     if not 0 < width <= I or hi > lo + I:
         raise ValueError(f"rank rows {lo}..{hi} do not fit the stored slice {I}")
     name, fused = expert_names(ckpt, layer)
@@ -534,24 +554,38 @@ class Package:
 
 # ---------------------------------------------------------------- run
 
-def qualify(args):
-    log = open(args.out, "a")
+def qualify(args, package=None, weights=None, device="cuda"):
+    """Run the qualification; returns 0, or FAILED after a FAIL event. ``package`` and ``weights``
+    stand in for the released library and the checkpoint layer (CPU tests)."""
+    with open(args.out, "a") as log:
+        def say(**kw):
+            line = json.dumps(dict(package=args.package, layer=args.layer, **kw))
+            print(line, flush=True)
+            log.write(line + "\n")
+            log.flush()
 
-    def say(**kw):
-        line = json.dumps(dict(package=args.package, layer=args.layer, **kw))
-        print(line, flush=True)
-        log.write(line + "\n")
-        log.flush()
+        try:
+            return _qualify(args, package, weights, device, say)
+        except QualificationFailed as failure:
+            say(event="FAIL", reason=str(failure))
+            print("FAILED", args.package, "layer", args.layer, failure, flush=True)
+            return FAILED
 
-    torch.cuda.set_per_process_memory_fraction(args.memory_fraction)
-    torch.zeros(1, device="cuda")
-    pk = Package(args.package)
-    g, dev = pk.g, "cuda"
+
+def _qualify(args, pk, weights, dev, say):
+    if pk is None:
+        torch.cuda.set_per_process_memory_fraction(args.memory_fraction)
+        torch.zeros(1, device=dev)
+        pk = Package(args.package)
+    g = pk.g
     if g.kind not in SUPPORTED:
         raise SystemExit(f"{g.kind} packages are not covered by this qualification")
     t0 = time.time()
-    W = [t.to(dev).contiguous() for t in load_layer(Checkpoint(args.snapshot), args.layer, g, args.first, args.width)]
-    torch.cuda.synchronize()
+    if weights is None:
+        weights = load_layer(Checkpoint(args.snapshot), args.layer, g, args.first, args.width)
+    W = [t.to(dev).contiguous() for t in weights]
+    if dev == "cuda":
+        torch.cuda.synchronize()
     say(event="start", kind=g.kind, hidden=g.hidden, slice=g.slice, rank_rows=[args.first, args.first + (args.width or g.slice)],
         experts=g.experts, topk=g.topk, wire=g.wire, input_amax=calibrated_amax(W, g), capacities=list(g.capacities),
         decode_capacities=list(g.decode_capacities()), seeds=args.seeds, snapshot=args.snapshot,
@@ -571,12 +605,13 @@ def qualify(args):
     say(event="oracle", rows=ORACLE_ROWS, cosine=c, relative_l2=float((got.float() - want).norm() / want.norm()),
         floor=floor, ok=c >= floor)
     if c < floor:
-        raise SystemExit("the kernel does not compute the checkpoint's experts: slicing or order is wrong")
+        raise QualificationFailed(f"oracle cosine {c} below {floor}: the kernel does not compute the "
+                                  "checkpoint's experts (slicing, scales or gate/up order)")
     for label, wrong in wrong_readings(W, g).items():
         c = cosine(pk.launch(x, ids, gamma, wrong))
         say(event="oracle control", reading=label, cosine=c, ok=c < floor)
         if c >= floor:
-            raise SystemExit(f"the oracle does not notice {label}")
+            raise QualificationFailed(f"the oracle does not notice {label} (cosine {c})")
 
     R, plan = g.rows(), runs(g)
     total, controls_ok = [0, 0], True
@@ -591,7 +626,7 @@ def qualify(args):
                     gw = gamma if weight == "full" else one_route(gamma, seed, g)
                     ref = torch.cat([pk.launch(x[i:i + 1], ids[i:i + 1], gw[i:i + 1], W, 1) for i in range(R)])
                     if not bool(ref.isfinite().all()) or float((ref == 0).float().mean()) >= 0.7:
-                        raise SystemExit("degenerate reference rows")
+                        raise QualificationFailed(f"degenerate reference rows ({data}, seed {seed}, {mode}, {weight})")
                     for label, n, cap, rev in plan:
                         sel = torch.arange(n, device=dev)
                         sel = sel.flip(0) if rev else sel
@@ -626,7 +661,10 @@ def qualify(args):
     say(event="summary", differ=total[0], elements=total[1], controls_ok=bool(controls_ok), seconds=round(time.time() - t0, 1))
     print("SUMMARY", args.package, "layer", args.layer, "differ", total[0], "of", total[1],
           "controls", "ok" if controls_ok else "FAILED", flush=True)
-    return 0 if total[0] == 0 and controls_ok else 4
+    if total[0] or not controls_ok:
+        raise QualificationFailed(f"{total[0]} of {total[1]} values differ from m1" if total[0]
+                                  else "a control was not seen: the comparison cannot tell a difference")
+    return 0
 
 
 def main(argv=None):

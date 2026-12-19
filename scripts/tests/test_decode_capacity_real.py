@@ -271,3 +271,63 @@ def test_static_nvfp4_activation_rounding():
     assert torch.equal(dcr.nvfp4_activation(block, 1.0), block)
     # A global scale of 2 halves the representable range: values are quantized in the scaled domain.
     assert torch.equal(dcr.nvfp4_activation(block / 2, 2.0), block / 2)
+
+
+def test_misaligned_rank_rows_are_refused(tmp_path):
+    ckpt = write(tmp_path, per_expert("model.", 1, "fp8"))
+    with pytest.raises(ValueError, match="multiples of 128"):
+        dcr.load_layer(ckpt, 1, geometry("fp8"), first=4, width=124)
+    with pytest.raises(ValueError, match="multiples of 128"):
+        dcr.load_layer(ckpt, 1, geometry("fp8"), first=0, width=96)
+    (tmp_path / "mx").mkdir()
+    mx = write(tmp_path / "mx", per_expert("model.", 1, "mxfp4"))
+    with pytest.raises(ValueError, match="multiples of 32"):
+        dcr.load_layer(mx, 1, geometry("mxfp4"), first=16, width=96)
+
+
+def test_capacity_errors_name_the_package_capacities():
+    with pytest.raises(ValueError, match=r"no capacity holds 17 rows \(package capacities \[1, 16\]\)"):
+        dcr.first_fit((16, 1), 17)
+    with pytest.raises(ValueError, match=r"no decode capacity \(capacities \[\]\)"):
+        geometry("fp8", capacities=()).rows()
+
+
+class OraclePackage:
+    """Stands in for a released package on the CPU: every launch returns the oracle's rows, and
+    ``skew`` flips one bit of the first row of every batch of more than one row."""
+
+    def __init__(self, g, skew):
+        self.g, self.skew = g, skew
+
+    def launch(self, x, ids, gamma, W, capacity=None):
+        out = dcr.oracle(x, ids, gamma, W, self.g).bfloat16()
+        if self.skew and x.shape[0] > 1:
+            out.view(torch.int16)[0, 0] ^= 1
+        return out
+
+    def close(self):
+        pass
+
+
+def fp8_layer(g):
+    gen = torch.Generator().manual_seed(5)
+    W = []
+    for rows, cols in ((g.slice, g.hidden), (g.slice, g.hidden), (g.hidden, g.slice)):
+        codes = (torch.randn((g.experts, rows, cols), generator=gen) * 64).clamp(-448, 448).to(torch.float8_e4m3fn)
+        W += [codes.view(torch.uint8), torch.rand((g.experts, rows // 128, cols // 128), generator=gen) * 0.01 + 0.005]
+    return W
+
+
+@pytest.mark.parametrize("skew,status", [(False, 0), (True, dcr.FAILED)])
+def test_a_differing_row_fails_the_qualification_with_status_4(tmp_path, skew, status):
+    g = geometry("fp8", wire=True, capacities=(1, 16))
+    out = tmp_path / "q.jsonl"
+    args = dcr.parse_args(["--package", "fake", "--snapshot", "none", "--layer", "0", "--seeds", "1", "--out", str(out)])
+    assert dcr.qualify(args, package=OraclePackage(g, skew), weights=fp8_layer(g), device="cpu") == status
+    events = [json.loads(line) for line in out.read_text().splitlines()]
+    kinds = [e["event"] for e in events]
+    assert kinds.count("oracle control") == 1 and "summary" in kinds
+    if skew:
+        assert "DIFF" in kinds and kinds[-1] == "FAIL" and "differ from m1" in events[-1]["reason"]
+    else:
+        assert "DIFF" not in kinds and "FAIL" not in kinds and events[-1]["differ"] == 0
