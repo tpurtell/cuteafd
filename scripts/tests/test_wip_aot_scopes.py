@@ -86,3 +86,18 @@ include("{shared / 'dsv4_programs.cmake'}")
         "nemochonk_flash", "nemochonk_flash2", "dense_trellis_k6", "expert_reply",
     ]
     assert argv[argv.index("--live-rows") + 1] == "nemochonk"
+
+
+def test_nemochonk_flash_configs_resolve_without_local_checkpoint(tmp_path: Path, monkeypatch):
+    # Placement export reads example configs directly, without the gate matrix's family tag.
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(tmp_path / "namespace"))
+    for size in ("min", "max"):
+        config = ROOT / f"examples/configs/nemochonk-flash-mxfp4-{size}.config"
+        result = _run_cli("--config", str(config))
+        assert result.returncode == 0, result.stderr
+        scopes = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        assert scopes["CUTEAFD_WIP_PROGRAM_FAMILY"] == "nemochonk"
+        assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == "nemochonk_flash:mxfp4"
+        assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == "nemochonk_flash:mxfp4"
+        assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "nemochonk_flash=2"
