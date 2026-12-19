@@ -1114,12 +1114,12 @@ fn mc_native_mtp_rejects_incomplete_packed_experts() -> anyhow::Result<()> {
 pub(super) fn check_mc_fitq_wide_inputs(bits: usize, tiers: [usize; 2], views: &[CoreView]) -> anyhow::Result<()> {
     use crate::placement::families::qwen4::moe_plan::tests::{build_union_program_kit_with, build_union_program_kit_without};
     use cuteafd_loader_placement::{V41Exl3Layer, INPUT_MIX_SIGNS};
-    let (wide, flat) = (snapshot("fitq-wide", bits), snapshot("fitq", bits));
+    let (wide, narrow) = (snapshot("fitq-wide", bits), snapshot("fitq", bits));
     for &view in views {
-        let flat_input = PlanInput::open_view_with_families(&CheckpointView::select(flat.path(), view)?, crate::FAMILIES)?;
+        let narrow_input = PlanInput::open_view_with_families(&CheckpointView::select(narrow.path(), view)?, crate::FAMILIES)?;
         let wide_input = PlanInput::open_view_with_families(&CheckpointView::select(wide.path(), view)?, crate::FAMILIES)?;
         let mut programs = Vec::new();
-        for (input, rotation) in [(&flat_input, 128), (&wide_input, 2048)] {
+        for (input, rotation) in [(&narrow_input, 128), (&wide_input, 2048)] {
             let mc = Qwen4MoeMc::from_checkpoint(input.checkpoint())?;
             let core = &mc.core;
             assert!(!core.is_empty());
@@ -1150,7 +1150,7 @@ pub(super) fn check_mc_fitq_wide_inputs(bits: usize, tiers: [usize; 2], views: &
                 }
             }
         }
-        for (input, kit_programs, fits) in [(&flat_input, &programs[0], true), (&wide_input, &programs[1], true), (&wide_input, &programs[0], false)] {
+        for (input, kit_programs, fits) in [(&narrow_input, &programs[0], true), (&wide_input, &programs[1], true), (&wide_input, &programs[0], false)] {
             let kit = tempfile::tempdir()?;
             let (manifest, _) = build_union_program_kit_with(kit.path(), false, Some(kit_programs))?;
             testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", tiers);
@@ -1161,9 +1161,9 @@ pub(super) fn check_mc_fitq_wide_inputs(bits: usize, tiers: [usize; 2], views: &
             }
         }
         // A kit with the wide core but without the routed input mix is refused when planning, by the
-        // program's name; format 1.0 does not ask for it.
+        // program's name; 128-wide inputs do not ask for it.
         let name = cuteafd_loader_placement::input_mix_program(2048, 2048);
-        for (input, kit_programs, wide) in [(&flat_input, &programs[0], false), (&wide_input, &programs[1], true)] {
+        for (input, kit_programs, wide) in [(&narrow_input, &programs[0], false), (&wide_input, &programs[1], true)] {
             let kit = tempfile::tempdir()?;
             let (manifest, _) = build_union_program_kit_without(kit.path(), false, Some(kit_programs), Some(&name))?;
             testing::install_qwen4_moe_exl3_rtx_package(&manifest, "fitq", tiers);
@@ -1187,7 +1187,7 @@ pub(super) fn check_mc_fitq_wide_inputs(bits: usize, tiers: [usize; 2], views: &
 /// FITQ format 2 (#843): the core's 2048-wide inputs and the routed gate / up inputs rotate in one block.
 /// The core plan takes each matrix's width from the package and asks for that width's programs; a whole
 /// routed layer carries its mix signs on every rank of every layout, and a 128-wide layer beside it none; a
-/// kit without the wide programs is refused; and the same package in format 1.0 plans as before.
+/// kit without the wide programs is refused; and the same package in rows of 128 plans as before.
 #[test]
 fn mc_fitq_wide_inputs_plan_on_one_and_two_rtx_with_their_own_programs() -> anyhow::Result<()> {
     check_mc_fitq_wide_inputs(4, [4, 1046], &[CoreView::K8Compact, CoreView::K6Compact])

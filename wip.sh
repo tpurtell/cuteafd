@@ -271,10 +271,6 @@ wip_config_scopes() (
       reason="cannot derive Qwen4 MoE EXL3 width: checkpoint config.json is missing; download its metadata" ;;
     "WIP AOT: Qwen4 MoE MC EXL3 experts are K2, K3 or K4, not bits="*)
       reason="Qwen4 MoE MC EXL3 experts must be K2, K3 or K4" ;;
-    "WIP AOT: cannot tell the FITQ K2/K3 code of "*": quantize_config.json is missing; download the checkpoint's metadata")
-      reason="cannot tell the FITQ K2/K3 code: quantize_config.json is missing; download the checkpoint's metadata" ;;
-    "WIP AOT: Qwen4 MoE MC routed experts must all store one FITQ Q pair"*)
-      reason="Qwen4 MoE MC routed experts must all store one FITQ Q pair (fitq_q3k2/fitq_q3k3 or fitq_q2k2/fitq_q2k3)" ;;
     "WIP AOT: dense Qwen has no Spark layout or dense-FFN offboarding")
       reason="dense Qwen has no Spark layout or dense-FFN offboarding" ;;
     "WIP AOT: dense Qwen WIP AOT scopes require checkpoint config.json")

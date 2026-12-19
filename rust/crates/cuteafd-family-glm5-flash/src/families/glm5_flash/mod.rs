@@ -1786,25 +1786,18 @@ mod prefill_plan_tests {
 
     /// A two-layer checkpoint with official FP8 (`None`) or EXL3 K4 routed experts of `codebook`.
     fn write_routed_snapshot(codebook: Option<&str>) -> Result<tempfile::TempDir> {
-        use anyhow::Context as _;
         let mut cfg = testing::glm5_flash_config(2);
         let mut tensors = cuteafd_loader_glm5_flash::plan::testing::glm5_flash_tensors(&cfg);
         if let Some(codebook) = codebook {
             cfg["quantization_config"] = json!({"quant_method": "exl3", "version": "0.0.43", "bits": 4, "head_bits": 16,
                 "codebook": codebook, "scope": "glm53_routed_experts_only", "non_routed_dtype_policy": "official_source_native",
                 "serving_reader_qualified": false});
+            if codebook == "fitq" { cfg["quantization_config"]["fitq_format"] = json!(2); }
             tensors.retain(|(name, ..)| !name.contains(".mlp.experts."));
             for expert in 0..288 {
                 for (proj, n, k) in [("gate_proj", 2048, 4096), ("up_proj", 2048, 4096), ("down_proj", 4096, 2048)] {
                     let stem = format!("model.language_model.layers.1.mlp.experts.{expert}.{proj}");
-                    let mut projection = testing::exl3(&stem, n, k, 4);
-                    if codebook == "fitq" {
-                        let (_, dtype, shape) = projection.iter().find(|(name, ..)| name.ends_with(".svh")).context("svh")?.clone();
-                        projection.push((format!("{stem}.fitq_srow"), dtype, shape));
-                        let marker = projection.iter_mut().find(|(name, ..)| name.ends_with(".mcg")).context("marker")?;
-                        (marker.0, marker.2) = (format!("{stem}.fitq"), vec![]);
-                    }
-                    tensors.extend(projection);
+                    tensors.extend(testing::exl3_codebook(&stem, n, k, 4, codebook));
                 }
             }
         }
@@ -1932,7 +1925,7 @@ mod prefill_plan_tests {
     }
 
     /// Admission on two RTX refuses a kit without the routed experts' input mix by the program's name, before any upload
-    /// (#879), whatever `EXL3_PREFILL` asks for and the package ships; format 1.0 does not ask for the program. A kit
+    /// (#879), whatever `EXL3_PREFILL` asks for and the package ships; 128-wide inputs do not ask for the program. A kit
     /// that lists it is charged for what the launch runs: int8 under `auto` where the package has the programs, else 16 bits.
     #[test]
     fn two_rtx_admission_refuses_a_kit_without_the_input_mix() -> Result<()> {
@@ -1945,7 +1938,7 @@ mod prefill_plan_tests {
             cfg["quantization_config"] = json!({"quant_method": "exl3", "version": "0.0.43", "bits": 4, "head_bits": 16,
                 "codebook": "fitq", "scope": "glm53_routed_experts_only", "non_routed_dtype_policy": "official_source_native",
                 "serving_reader_qualified": false});
-            if wide { cfg["quantization_config"][FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION); }
+            cfg["quantization_config"][FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION);
             let mut tensors = cuteafd_loader_glm5_flash::plan::testing::glm5_flash_tensors(&cfg);
             tensors.retain(|(name, ..)| !name.contains(".mlp.experts."));
             for expert in 0..288 { for (proj, n, k, rotation) in [("gate_proj", 2048, 4096, 4096), ("up_proj", 2048, 4096, 4096),
@@ -1953,7 +1946,6 @@ mod prefill_plan_tests {
                 let stem = format!("model.language_model.layers.1.mlp.experts.{expert}.{proj}");
                 for mut tensor in testing::exl3_codebook(&stem, n, k, 4, "fitq") {
                     if wide && tensor.0.ends_with(".suh") { tensor.2 = vec![k / rotation, rotation]; }
-                    if wide && tensor.0.ends_with(".svh") { tensor.2 = vec![n / 128, 128]; }
                     tensors.push(tensor);
                 }
             } }

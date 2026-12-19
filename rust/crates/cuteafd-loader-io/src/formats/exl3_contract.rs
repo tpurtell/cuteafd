@@ -339,7 +339,7 @@ fn check_gptqmodel_manifest_with_role(
         ensure!(multiplier.as_u64() == Some(expected),
             "EXL3 codebook_multiplier {multiplier} disagrees with codebook {} ({expected})", manifest["codebook"]);
     }
-    // Both files state the same FITQ format: a config alone must not read as format 1.0 (`check_fitq_format`).
+    // Both files state the same FITQ format (`check_fitq_format` refuses a FITQ package that states none).
     let format = manifest.get(super::exl3_storage::FITQ_FORMAT_KEY);
     ensure!(format == compact.get(super::exl3_storage::FITQ_FORMAT_KEY),
         "compact/full EXL3 metadata disagree at {}", super::exl3_storage::FITQ_FORMAT_KEY);

@@ -2075,16 +2075,17 @@ mod tests {
     }
 
     /// A FITQ package in format 2 with every rotation 128 wide, from its files to the launches of a whole engine over the
-    /// stub library: a K6 and a K8 matrix load the bytes of format 1.0 and run the same programs on them, exact, INT8
+    /// stub library: a K6 and a K8 matrix load the same bytes on every run and launch their programs, exact, INT8
     /// and as a live decode graph.
     #[test]
-    fn fitq_signs_in_rows_of_128_load_and_launch_like_flat_signs() -> Result<()> {
+    fn fitq_signs_in_rows_of_128_load_and_launch() -> Result<()> {
         use crate::shared::{dense_trellis::CoreWeightLayout, experts::rtx::dense::DenseLoad, memory::{device::Stream, TEST},
             placement::layers::AttentionShare, token_io::{EmbedPlacement, EmbedSource}};
         use cuteafd_loader_glm5_flash::{families::glm5_flash::{core::CoreInventory, GlmNextConfig},
             serving_capacity::{GlmfCoreScratch, GlmfScratchOptions, GlmfStepShape}};
         use cuteafd_loader_io::formats::{dense_trellis::TrellisSide,
             exl3_storage::{Exl3Codebook, FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION, FITQ_Q4K6}};
+        // `testing::exl3_codebook` stores FITQ signs in rows of 128.
         use cuteafd_loader_placement::{formats::trellis_core::ProjectionScratchLayout, placement::*,
             plan::{testing, Checkpoint}};
         use serde_json::json;
@@ -2175,14 +2176,9 @@ mod tests {
                 let label = format!("{} rows={rows}", Exl3Codebook::Fitq.native_name(key));
                 let mut hf = testing::glm5_flash_config(1);
                 hf["text_config"]["layer_types"] = json!(["linear_attention"]);
-                hf["quantization_config"] = json!({"quant_method": "exl3", "bits": 4, "codebook": "fitq"});
-                let mut tensors = group.iter().flat_map(|(stem, n, k)| testing::exl3_codebook(stem, *n, *k, key, "fitq")).collect::<Vec<_>>();
-                if rows {
-                    hf["quantization_config"][FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION);
-                    for (name, _, shape) in &mut tensors {
-                        if name.ends_with(".suh") || name.ends_with(".svh") { *shape = vec![shape[0] / 128, 128]; }
-                    }
-                }
+                hf["quantization_config"] = json!({"quant_method": "exl3", "bits": 4, "codebook": "fitq",
+                    (FITQ_FORMAT_KEY): FITQ_FORMAT_ROTATION});
+                let tensors = group.iter().flat_map(|(stem, n, k)| testing::exl3_codebook(stem, *n, *k, key, "fitq")).collect::<Vec<_>>();
                 let root = tempfile::tempdir()?;
                 testing::write_snapshot(root.path(), &hf, &tensors, None);
                 let mut checkpoint = Checkpoint::open(root.path())?;
@@ -2276,10 +2272,10 @@ mod tests {
                     seen.push((rows, bytes.clone(), all));
                 }
             }
-            let (flat, stated) = seen.split_at(2);
-            for (flat, stated) in flat.iter().zip(stated) {
-                assert!(!flat.0 && stated.0 && flat.1 == stated.1, "K{key}: loaded bytes differ");
-                assert_eq!(flat.2, stated.2, "K{key}");
+            let (first, second) = seen.split_at(2);
+            for (first, second) in first.iter().zip(second) {
+                assert!(!first.0 && second.0 && first.1 == second.1, "K{key}: loaded bytes differ");
+                assert_eq!(first.2, second.2, "K{key}");
             }
         }
         Ok(())

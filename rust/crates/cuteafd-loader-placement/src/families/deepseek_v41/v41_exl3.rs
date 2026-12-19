@@ -97,8 +97,8 @@ impl V41Exl3Projection {
                 self.trellis_shape().to_vec(),
                 self.trellis_bytes(),
             ),
-            // FITQ format 2 signs carry their rotation width in their shape ([`Exl3Module::rotation`]);
-            // format 1.0's flat ones take the arms below.
+            // FITQ signs carry their rotation width in their shape ([`Exl3Module::rotation`]); only MCG and
+            // MUL1 take the flat arms below (flat FITQ signs were format 1.0, retired).
             "suh" if tensor.shape.len() == 2 && self.codebook.is_fitq() => (
                 DType::F16,
                 vec![self.input_features / self.input_rotation, self.input_rotation],
@@ -109,12 +109,12 @@ impl V41Exl3Projection {
                 vec![self.output_features / 128, 128],
                 self.output_features * 2,
             ),
-            "suh" if self.input_rotation == 128 => (
+            "suh" if self.input_rotation == 128 && !self.codebook.is_fitq() => (
                 DType::F16,
                 vec![self.input_features],
                 self.input_features * 2,
             ),
-            "svh" if self.input_rotation == 128 => (
+            "svh" if self.input_rotation == 128 && !self.codebook.is_fitq() => (
                 DType::F16,
                 vec![self.output_features],
                 self.output_features * 2,
@@ -1423,6 +1423,8 @@ mod tests {
         headers.iter().flat_map(|h| {
             let mut out = vec![h.clone()];
             if let Some(stem) = h.name.strip_suffix(".mcg") { out[0].name = format!("{stem}.fitq"); }
+            // FITQ signs state their 128-wide rotation in their shape.
+            if h.name.ends_with(".suh") || h.name.ends_with(".svh") { out[0].shape = vec![h.shape[0] / 128, 128]; }
             if let Some(stem) = h.name.strip_suffix(".svh") {
                 out.push(SafetensorsTensorMetadata { name: format!("{stem}.fitq_srow"), ..h.clone() });
             }
@@ -1430,10 +1432,10 @@ mod tests {
         }).collect()
     }
 
-    /// A wide input rotation states its width in the sign shapes of both records: the tensor contract of such a
-    /// projection takes neither flat `suh` nor flat `svh`; a 128-wide one takes both spellings of 128.
+    /// FITQ sign records state their rotation width in their shape: the tensor contract of a FITQ projection takes
+    /// no flat `suh` or `svh` (format 1.0, retired), whatever its input rotation.
     #[test]
-    fn wide_projections_take_no_flat_sign_record() {
+    fn fitq_projections_take_no_flat_sign_record() {
         let (_, _, _, headers) = deepseek_v4_publication_with(|_| 4, &[]);
         let header = |suffix: &str, shape: &[usize]| {
             let mut tensor = fitq_headers(&headers).into_iter().find(|h| h.name.ends_with(&format!("gate_proj.{suffix}"))).unwrap();
@@ -1444,7 +1446,7 @@ mod tests {
         let flat = V41Exl3Projection { name, kind: V41Exl3ProjectionKind::Gate, input_features: 256, output_features: 384,
             bits: 4, input_rotation: 128, codebook: cuteafd_loader_io::Exl3Codebook::Fitq };
         let wide = V41Exl3Projection { input_rotation: 256, ..flat.clone() };
-        for (suffix, shape, takes) in [("suh", &[256][..], [true, false]), ("svh", &[384], [true, false]),
+        for (suffix, shape, takes) in [("suh", &[256][..], [false, false]), ("svh", &[384], [false, false]),
             ("suh", &[1, 256], [false, true]), ("suh", &[2, 128], [true, false]), ("svh", &[3, 128], [true, true])] {
             let tensor = header(suffix, shape);
             assert_eq!([flat.validate_tensor(&tensor).is_ok(), wide.validate_tensor(&tensor).is_ok()], takes, "{suffix} {shape:?}");
@@ -1485,7 +1487,7 @@ mod tests {
             for header in &mut headers {
                 let Some((stem, suffix @ ("suh" | "svh"))) = header.name.rsplit_once('.') else { continue };
                 let rotation = if suffix == "svh" || stem.ends_with("down_proj") { 128 } else { width };
-                header.shape = vec![header.shape[0] / rotation, rotation];
+                header.shape = vec![header.shape.iter().product::<usize>() / rotation, rotation];
             }
             read_publication(&config, &[], shape, &headers, &[4, 6]).map_err(|error| format!("{error:#}"))
         };
@@ -1501,7 +1503,7 @@ mod tests {
     #[test]
     fn fitq_routed_experts_resolve_k4_q4k6_and_validate_row_scales() {
         let config = serde_json::json!({"quantization_config": {"quant_method": "exl3", "version": "0.0.43",
-            "bits": 4, "head_bits": 16, "codebook": "fitq", "scope": "routed_experts_only"}});
+            "bits": 4, "head_bits": 16, "codebook": "fitq", "scope": "routed_experts_only", "fitq_format": 2}});
         for (bits, preferred) in [(4, &[3, 4][..]), (4, &[4, 5]), (4, &[])] {
             let (_, _, shape, mcg) = deepseek_v4_publication_with(|_| bits, &[]);
             let parsed = read_publication(&config, &[], shape, &fitq_headers(&mcg), preferred).unwrap();

@@ -341,8 +341,8 @@ def seed_exl3_index(hf, model, revision="fixture", codebook="mcg", stem="model.l
         }
     }))
     if codebook == "fitq" and model.endswith("-FITQp-K4-MC"):
-        # Both published K4 checkpoints store t4 experts with FP16 scales.
-        (snapshot / "quantize_config.json").write_text(json.dumps({"tensor_storage": {
+        # Both published K4 checkpoints are FITQ format 2: t4 experts with FP16 scales.
+        (snapshot / "quantize_config.json").write_text(json.dumps({"fitq_format": 2, "tensor_storage": {
             stem: {"codebook": "fitq_t4", "stored_tensors": {
                 f"{stem}.fitq_srow": {"torch_dtype": "float16"}}}}}))
     if not (root / "refs/main").is_file():
@@ -433,6 +433,11 @@ def seed_checkpoint_metadata(hf):
             config["quantization_config"] = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
         if "EXL3" in name and config.get("model_type") != "ernie5_5_moe":
             config["quantization_config"] = {"quant_method": "exl3"}
+        if name.endswith("-FITQp-K4-MC"):
+            # Published FITQ packages state their format in every declaration (#874: 1.0 is retired).
+            for block in (config, config.get("text_config") or {}):
+                if "quantization_config" in block:
+                    block["quantization_config"] = {**block["quantization_config"], "fitq_format": 2}
         if config.get("model_type") == "qwen3_5":
             wide = "3.8" in name
             text = config["text_config"]

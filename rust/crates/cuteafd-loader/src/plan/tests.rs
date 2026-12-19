@@ -3039,9 +3039,8 @@ fn glm5_flash_mixed_exl3_tiers_share_one_package() {
 
 fn fitq_f32_projection(stem: &str, n: usize, k: usize, key: usize) -> Vec<Tensor> {
     let mut tensors = exl3_codebook(stem, n, k, key, "fitq");
-    for (name, dtype, shape) in &mut tensors {
+    for (name, dtype, _) in &mut tensors {
         if name.ends_with(".fitq_srow") { *dtype = "F32"; }
-        if name.ends_with(".suh") || name.ends_with(".svh") { *shape = vec![shape[0] / 128, 128]; }
     }
     tensors
 }
@@ -3191,13 +3190,14 @@ fn fitq_catalog_isolates_glm_mtp_and_refuses_missing_spark_census() -> anyhow::R
     Ok(())
 }
 
-/// The MC-FITQ form of `tensors`' routed EXL3 experts: `.mcg` becomes `.fitq`
-/// and each projection gains `fitq_srow` F16 `[N]` beside its `svh`.
+/// The MC-FITQ form of `tensors`' routed EXL3 experts: `.mcg` becomes `.fitq`, the signs are stored in rows
+/// of 128 (FITQ format 2) and each projection gains `fitq_srow` F16 `[N]` beside its `svh`.
 fn fitq_routed(tensors: &[Tensor]) -> Vec<Tensor> {
     tensors.iter().flat_map(|(name, dtype, shape)| {
         if !name.contains(".mlp.experts.") { return vec![(name.clone(), *dtype, shape.clone())]; }
         if let Some(stem) = name.strip_suffix(".mcg") { return vec![(format!("{stem}.fitq"), *dtype, vec![])]; }
-        let mut members = vec![(name.clone(), *dtype, shape.clone())];
+        let signs = name.ends_with(".suh") || name.ends_with(".svh");
+        let mut members = vec![(name.clone(), *dtype, if signs { vec![shape[0] / 128, 128] } else { shape.clone() })];
         if let Some(stem) = name.strip_suffix(".svh") { members.push((format!("{stem}.fitq_srow"), *dtype, shape.clone())); }
         members
     }).collect()
@@ -3210,6 +3210,7 @@ fn glm5_refuses_fitq_routed_experts() {
     let mut config = glm5_config();
     config["quantization_config"] = exl3_compact(4);
     config["quantization_config"]["codebook"] = json!("fitq");
+    config["quantization_config"]["fitq_format"] = json!(2);
     let mut tensors = glm5_tensors(|_, _, _| Vec::new());
     for expert in 0..256 {
         for (projection, n, k) in [("gate_proj", 2048, 6144), ("up_proj", 2048, 6144), ("down_proj", 6144, 2048)] {
@@ -3348,6 +3349,7 @@ fn glm5_flash_standard_exllamav3_checkpoint_is_ready() {
     // Sparks host them at the even worlds (no compact FITQ storage), as the card layouts do.
     let mut fitq = config.clone();
     fitq["quantization_config"]["codebook"] = json!("fitq");
+    fitq["quantization_config"]["fitq_format"] = json!(2);
     let fitq_dir = snapshot(fitq.clone(), &fitq_routed(&tensors));
     let fitq_report = plan(fitq_dir.path(), &quant_options(4)).unwrap();
     assert_eq!(component(&fitq_report, Component::RoutedExpert).status, Status::Ready, "{}", render(&fitq_report));

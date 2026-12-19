@@ -51,7 +51,7 @@ EXTRA_TENSOR_SPECS = {
 # MCQ writes FITQ format 3 and declares ``"fitq_format": 3`` beside ``"codebook": "fitq"`` in every quantization
 # declaration: each FITQ storage entry has a ``rotation`` record and block-shaped sign records (as in format 2), and
 # every ``fitq_srow`` is F32, FITQ 2.0's row scale. Format 2 is the same with F16 row scales (the published packages);
-# a package without the field is format 1: flat sign records, no rotation records, 128 x 128 throughout.
+# format 1.0 (no field, flat sign records) is retired and engines refuse it (#874).
 FITQ_FORMAT = 3
 
 

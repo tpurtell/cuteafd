@@ -1044,7 +1044,7 @@ def test_fitq_wip_uses_stored_row_scale_dtype_and_native_codebook_tags(tmp_path,
         aot.fitq_native_scope(values, {})
     (snap / "config.json").write_text("{}")
     (snap / "quantize_config.json").write_text(json.dumps({"tensor_storage": storage}))
-    with pytest.raises(ValueError, match="fitq_format 1 requires float16"):
+    with pytest.raises(ValueError, match="declares no fitq_format: format 1.0 is retired"):
         aot.fitq_native_scope(values, {})
     for version, dtype in ((2, 'float32'), (3, 'float16')):
         (snap / 'config.json').write_text(json.dumps({'quantization_config': {'fitq_format': version}}))
@@ -1064,17 +1064,20 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
     monkeypatch.setenv('HF_HOME', str(tmp_path))
     routed = 'model.language_model.layers.1.mlp.experts.0.gate_proj'
 
-    def scopes(codebook, sparks, bits=4, codes=None, storage=True):
+    def scopes(codebook, sparks, bits=4, codes=None, storage=True, fitq_format=2):
         if codes is None and storage and codebook == 'fitq' and bits in (2, 3):
             codes = (f'fitq_t{bits}',)
-        model = f'test/Qwen4-35B-A3B-{codebook.upper()}-K{bits}-MC' + (f'-{codes[0]}' if codes else '')
+        model = (f'test/Qwen4-35B-A3B-{codebook.upper()}-K{bits}-MC' + (f'-{codes[0]}' if codes else '')
+                 + ('' if fitq_format else '-unstated'))
         snap = tmp_path / ('hub/models--' + model.replace('/', '--') + '/snapshots/rev')
         snap.mkdir(parents=True, exist_ok=True)
+        # FITQ packages state their format in every declaration; format 1.0 states none (#874: retired).
+        stated = {'fitq_format': fitq_format} if codebook == 'fitq' and fitq_format else {}
         (snap / 'config.json').write_text(json.dumps(
-            {'quantization_config': {'quant_method': 'exl3', 'codebook': codebook, 'bits': bits}}))
+            {'quantization_config': {'quant_method': 'exl3', 'codebook': codebook, 'bits': bits, **stated}}))
         if codes is not None:
             # quantize_config.json names each routed module's storage code (FITQ Q codes, #796).
-            (snap / 'quantize_config.json').write_text(json.dumps({'tensor_storage': {
+            (snap / 'quantize_config.json').write_text(json.dumps({**stated, 'tensor_storage': {
                 f'model.language_model.layers.1.mlp.experts.{expert}.down_proj': {'codebook': code}
                 for expert, code in enumerate(codes)} | {
                 'mtp.layers.0.mlp.experts.0.down_proj': {'codebook': 'fitq_t4'},
@@ -1120,6 +1123,8 @@ def test_qwen4_moe_mc_scopes_select_the_codebook_package_at_even_spark_worlds(tm
         with pytest.raises(ValueError, match='supported FITQ 2.0 expert pair'):
             scopes('fitq', 0, bits, storage=False)
     assert scopes('fitq', 0, 4, storage=False)['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] == 'qwen4moe:exl3-k4q4k6-fitq'
+    with pytest.raises(ValueError, match='declares no fitq_format: format 1.0 is retired'):
+        scopes('fitq', 0, 4, ('fitq_t4',), fitq_format=None)
 
 
 def test_qwen4_moe_release_scopes_without_local_config_use_recorded_bits(tmp_path, monkeypatch):

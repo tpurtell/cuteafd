@@ -999,12 +999,12 @@ fn independent_expert_sets_share_one_ring_and_retire_separately() -> Result<()> 
 }
 
 /// Routed FITQ experts through every loader, from files (#843): format 2 stores signs in rows of their rotation
-/// width, format 1.0 flat. Mounted whole, as a TP2 pair, as a Spark share, as a draft stage and pushed, the same
+/// width, 128 or wide. Mounted whole, as a TP2 pair, as a Spark share, as a draft stage and pushed, the same
 /// bytes land from both; a wide layer adds only its mix signs. A sign record of another shape is refused by name.
 /// Only real geometries may state a wide input, so the experts are Qwen4 MoE's (K2, two layers and a draft stage).
 #[cfg(test)]
 #[test]
-fn routed_fitq_loads_are_the_same_bytes_for_flat_and_rowed_signs() -> Result<()> {
+fn routed_fitq_loads_are_the_same_bytes_for_narrow_and_wide_signs() -> Result<()> {
     use crate::shared::experts::{exl3::Exl3Weights, layer::ExpertLayer};
     use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_FORMAT_KEY, FITQ_FORMAT_ROTATION};
     use cuteafd_loader_placement::plan::testing::{exl3_codebook, t};
@@ -1016,7 +1016,7 @@ fn routed_fitq_loads_are_the_same_bytes_for_flat_and_rowed_signs() -> Result<()>
     let library = fixture.load()?;
     fixture.immediate_copies(&library)?;
     for device in 0..2 { fixture.configure_memory(&library, device, 64 << 30)?; }
-    let write = |format2: bool, bad: Option<(&str, Vec<usize>)>| -> Result<tempfile::TempDir> {
+    let write = |wide: bool, bad: Option<(&str, Vec<usize>)>| -> Result<tempfile::TempDir> {
         let root = tempfile::tempdir_in(fixture.directory())?;
         let mut config = qwen4_config(2);
         for (key, value) in [("hidden_size", hidden), ("num_experts", experts), ("num_experts_per_tok", shape.topk as usize),
@@ -1025,17 +1025,14 @@ fn routed_fitq_loads_are_the_same_bytes_for_flat_and_rowed_signs() -> Result<()>
         }
         config["quantization_config"]["codebook"] = serde_json::json!("fitq");
         config["quantization_config"]["bits"] = serde_json::json!(4);
-        if format2 { config["quantization_config"][FITQ_FORMAT_KEY] = serde_json::json!(FITQ_FORMAT_ROTATION); }
+        config["quantization_config"][FITQ_FORMAT_KEY] = serde_json::json!(FITQ_FORMAT_ROTATION);
         let mut tensors = Vec::new();
         for prefix in ["model.language_model.layers.0", "model.language_model.layers.1", "mtp.layers.0"] {
             tensors.push(t(format!("{prefix}.mlp.gate.weight"), "BF16", &[experts, hidden]));
             for expert in 0..experts { for (stem, n, k, rotation) in [("gate_proj", inner, hidden, wide_input),
                 ("up_proj", inner, hidden, wide_input), ("down_proj", hidden, inner, 128)] {
                 for mut tensor in exl3_codebook(&format!("{prefix}.mlp.experts.{expert}.{stem}"), n, k, 4, "fitq") {
-                    if format2 {
-                        if tensor.0.ends_with(".suh") { tensor.2 = vec![k / rotation, rotation]; }
-                        if tensor.0.ends_with(".svh") { tensor.2 = vec![n / 128, 128]; }
-                    }
+                    if wide && tensor.0.ends_with(".suh") { tensor.2 = vec![k / rotation, rotation]; }
                     if let Some((name, shape)) = &bad { if tensor.0 == *name { tensor.2 = shape.clone(); } }
                     tensors.push(tensor);
                 }
@@ -1099,11 +1096,11 @@ fn routed_fitq_loads_are_the_same_bytes_for_flat_and_rowed_signs() -> Result<()>
         }
         Ok(all)
     };
-    let (flat, rows) = (write(false, None)?, write(true, None)?);
-    let catalogs = [cuteafd_loader::read_expert_catalog(flat.path())?, cuteafd_loader::read_expert_catalog(rows.path())?];
+    let (narrow, rows) = (write(false, None)?, write(true, None)?);
+    let catalogs = [cuteafd_loader::read_expert_catalog(narrow.path())?, cuteafd_loader::read_expert_catalog(rows.path())?];
     let mut checked = 0;
     for step in 0..mounts.len() + 2 {
-        let (flat, rows) = (load(flat.path(), &catalogs[0], step)?, load(rows.path(), &catalogs[1], step)?);
+        let (flat, rows) = (load(narrow.path(), &catalogs[0], step)?, load(rows.path(), &catalogs[1], step)?);
         assert_eq!(flat.len(), rows.len());
         for ((label, rotation, flat), (_, wide, mut rows)) in flat.into_iter().zip(rows) {
             assert_eq!((rotation, wide), (128, wide_input), "{label}");

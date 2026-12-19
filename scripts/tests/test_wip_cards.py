@@ -2101,6 +2101,8 @@ def test_build_records_the_seed_wip_sh_sealed_on(monkeypatch, tmp_path, status):
 def _make_qwen4_moe_snapshot(hf_home: Path, model_id: str, revision: str, *, bits: int, codebook: str, storage_code: str | None = None) -> Path:
     snap = hf_home / 'hub' / ('models--' + model_id.replace('/', '--')) / 'snapshots' / revision
     snap.mkdir(parents=True, exist_ok=True)
+    # FITQ packages state their format in every declaration (#874: format 1.0 is retired).
+    stated = {'fitq_format': 2} if codebook == 'fitq' else {}
     (snap / 'config.json').write_text(json.dumps({
         'model_type': 'qwen4_moe',
         'architectures': ['Qwen4MoeForConditionalGeneration'],
@@ -2113,12 +2115,13 @@ def _make_qwen4_moe_snapshot(hf_home: Path, model_id: str, revision: str, *, bit
             'num_experts_per_tok': 8,
             'moe_intermediate_size': 512,
             'shared_expert_intermediate_size': 512,
-            'quantization_config': {'quant_method': 'exl3', 'bits': bits},
+            'quantization_config': {'quant_method': 'exl3', 'bits': bits, **stated},
         },
-        'quantization_config': {'quant_method': 'exl3', 'bits': bits},
+        'quantization_config': {'quant_method': 'exl3', 'bits': bits, **stated},
     }))
     if storage_code is not None:
         (snap / 'quantize_config.json').write_text(json.dumps({
+            **stated,
             'tensor_storage': {
                 'model.language_model.layers.1.mlp.experts.0.down_proj': {'codebook': storage_code},
             },

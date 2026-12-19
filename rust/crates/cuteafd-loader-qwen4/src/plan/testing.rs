@@ -155,6 +155,7 @@ pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, b
     let mut compact_draft = Vec::new();
     use crate::{families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
     let config = qwen4_moe_mc_config(codebook, bits);
+    let wide = codebook == "fitq-wide";
     let codebook = config["quantization_config"]["codebook"].as_str().unwrap();
     let cfg = Qwen4Config::from_moe_hf(&config).expect("qwen4_moe geometry");
     let (h, i, hc, shared) = (cfg.hidden, cfg.moe_intermediate, cfg.hc_width(), cfg.shared_intermediate);
@@ -258,7 +259,7 @@ pub(crate) fn write_qwen4_moe_mc_snapshot_uncached(dir: &Path, codebook: &str, b
             tensors.push(t(format!("{root}.{norm}.bias"), "BF16", &[1152]));
         }
     }
-    write_mc_views(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft);
+    write_mc_views_rotated(dir, &config, &tensors, &core, &Default::default(), &native_draft, &compact_draft, wide);
     // The manifest's codebook declaration (#607 contract 5.1): MCG/MUL1 name their multiplier,
     // FITQ requires its feature and declares none.
     let path = dir.join(cuteafd_loader_placement::plan::checkpoint::mc::MC_MANIFEST);

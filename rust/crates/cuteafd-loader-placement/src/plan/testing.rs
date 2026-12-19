@@ -642,14 +642,21 @@ pub fn exl3_manifest(compact: &Value, projections: &[(String, usize, usize, usiz
                 format!("{name}.svh"): {"torch_dtype": "float16", "shape": [n]},
                 format!("{name}.{marker}"): {"torch_dtype": "int32", "shape": []}}});
             // FITQ entries name their width's code and store the per-output row scale.
+            // FITQ formats 2 and 3 store the signs in rows of their rotation width (128 here) and repeat it.
             if marker == "fitq" {
                 entry["codebook"] = json!(cuteafd_loader_io::Exl3Codebook::Fitq.native_name(*bits));
                 entry["stored_tensors"][format!("{name}.fitq_srow")] = json!({"torch_dtype": "float16", "shape": [n]});
+                entry["stored_tensors"][format!("{name}.suh")]["shape"] = json!([k / 128, 128]);
+                entry["stored_tensors"][format!("{name}.svh")]["shape"] = json!([n / 128, 128]);
+                entry["rotation"] = json!({"input": 128, "output": 128});
             }
             (name.clone(), entry)
         })
         .collect();
     manifest["tensor_storage"] = Value::Object(storage);
+    if marker == "fitq" && manifest.get(FITQ_FORMAT_KEY).is_none() {
+        manifest[FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION);
+    }
     manifest
 }
 
@@ -1483,10 +1490,20 @@ pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
     target: &std::collections::BTreeMap<String, Vec<usize>>,
     mtp: &std::collections::BTreeMap<String, Vec<usize>>,
     native_draft: &[Tensor], compact_draft: &[Tensor]) {
+    write_mc_views_rotated(dir, config, tensors, target, mtp, native_draft, compact_draft, false);
+}
+
+/// [`write_mc_views`]; a FITQ package (always format 2) stores its signs in rows of 128, or with `wide` in the
+/// widths of [`fitq_wide_rotation`].
+#[allow(clippy::too_many_arguments)]
+pub fn write_mc_views_rotated(dir: &Path, config: &Value, tensors: &[Tensor],
+    target: &std::collections::BTreeMap<String, Vec<usize>>,
+    mtp: &std::collections::BTreeMap<String, Vec<usize>>,
+    native_draft: &[Tensor], compact_draft: &[Tensor], wide: bool) {
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     let shapes = target.iter().chain(mtp).map(|(name, shape)| (name.clone(), shape.clone())).collect::<BTreeMap<_, _>>();
-    let format2 = config["quantization_config"][FITQ_FORMAT_KEY] == FITQ_FORMAT_ROTATION;
+    let format2 = wide;
     let stored = |tensors: &[Tensor]| tensors.iter().cloned().map(|t| if format2 { fitq_wide_tensor(t) } else { t }).collect::<Vec<_>>();
     let (native_draft, compact_draft) = (&stored(native_draft)[..], &stored(compact_draft)[..]);
     fs::create_dir_all(dir).unwrap();
@@ -1562,6 +1579,9 @@ pub fn write_mc_views(dir: &Path, config: &Value, tensors: &[Tensor],
             compact.as_object_mut().unwrap().extend(source.clone());
         }
         compact["per_module_metadata"] = json!(format!("{quant_name}:tensor_storage"));
+        if codebook == "fitq" && compact.get(FITQ_FORMAT_KEY).is_none() {
+            compact[FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION);
+        }
         if bits == 16 && !mtp.is_empty() { compact.as_object_mut().unwrap().remove("mtp_bits"); }
         cfg["quantization_config"] = compact.clone();
         cfg["transformers_weights"] = json!(index_name);
@@ -1771,7 +1791,7 @@ pub fn qwen4_moe_mc_config(codebook: &str, bits: usize) -> Value {
     let declared = if rate.fract() == 0.0 { json!(rate as usize) } else { json!(rate) };
     let mut declaration = json!({"quant_method": "exl3", "format": "exl3", "checkpoint_format": "exl3", "bits": declared,
         "codebook": if codebook == "fitq-wide" { "fitq" } else { codebook }});
-    if codebook == "fitq-wide" { declaration[FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION); }
+    if codebook.starts_with("fitq") { declaration[FITQ_FORMAT_KEY] = json!(FITQ_FORMAT_ROTATION); }
     if let Some(multiplier) = match codebook { "mul1" => Some(0x83DC_D12Du64), _ => None } {
         declaration["codebook_multiplier"] = json!(multiplier);
     }
@@ -1791,25 +1811,26 @@ fn fitq_wide_rotation(stem: &str, k: usize) -> usize {
     if k == 2048 && !stem.contains(&format!("layers.{FITQ_WIDE_NARROW_LAYER}.mlp.experts.")) { 2048 } else { 128 }
 }
 
-/// `tensor` as FITQ format 2 stores it: the sign records in rows of their rotation width.
+/// `tensor` with its sign records in rows of the wide test rotation ([`fitq_wide_rotation`]).
 fn fitq_wide_tensor(mut tensor: Tensor) -> Tensor {
+    let features = tensor.2.iter().product::<usize>();
     let width = match tensor.0.rsplit_once('.') {
-        Some((stem, "suh")) => fitq_wide_rotation(stem, tensor.2[0]),
+        Some((stem, "suh")) => fitq_wide_rotation(stem, features),
         Some((_, "svh")) => 128,
         _ => return tensor,
     };
-    tensor.2 = vec![tensor.2[0] / width, width];
+    tensor.2 = vec![features / width, width];
     tensor
 }
 
-/// The storage records of a format 1.0 manifest rewritten to format 2.
+/// The storage records of a FITQ manifest rewritten to the wide test rotations.
 fn fitq_wide_manifest(manifest: &mut Value) {
     for (stem, entry) in manifest["tensor_storage"].as_object_mut().unwrap() {
         let stored = entry["stored_tensors"].as_object_mut().unwrap();
         let mut widths = [0, 0];
         for (at, suffix) in ["suh", "svh"].into_iter().enumerate() {
             let record = &mut stored.get_mut(&format!("{stem}.{suffix}")).unwrap()["shape"];
-            let features = record[0].as_u64().unwrap() as usize;
+            let features = record.as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).product::<usize>();
             widths[at] = if at == 0 { fitq_wide_rotation(stem, features) } else { 128 };
             *record = json!([features / widths[at], widths[at]]);
         }
@@ -1818,15 +1839,15 @@ fn fitq_wide_manifest(manifest: &mut Value) {
 }
 
 /// One EXL3 projection `[n, k]` at `bits` in `codebook` (mcg, mul1 or fitq: FITQ's
-/// `.fitq` marker plus its `fitq_srow` F16 `[n]` row scale).
+/// `.fitq` marker plus its `fitq_srow` F16 `[n]` row scale, its signs in rows of 128 as formats 2 and 3 store them).
 pub fn exl3_codebook(name: &str, n: usize, k: usize, bits: usize, codebook: &str) -> Vec<Tensor> {
     match codebook {
         "mcg" => exl3(name, n, k, bits),
         "mul1" => exl3_mul1(name, n, k, bits),
         "fitq" => vec![
             t(format!("{name}.trellis"), "I16", &[k / 16, n / 16, cuteafd_loader_io::formats::exl3_storage::trellis_width(bits)]),
-            t(format!("{name}.suh"), "F16", &[k]),
-            t(format!("{name}.svh"), "F16", &[n]),
+            t(format!("{name}.suh"), "F16", &[k / 128, 128]),
+            t(format!("{name}.svh"), "F16", &[n / 128, 128]),
             t(format!("{name}.fitq_srow"), "F16", &[n]),
             t(format!("{name}.fitq"), "I32", &[]),
         ],

@@ -24,6 +24,7 @@ pub fn snapshot_with_source(destination: &Path, key: &str, source_bytes: &[u8], 
     static SOURCE_HASH: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
         let mut source = Sha256::new();
         source.update(include_bytes!("../../../../cuteafd-loader-plan/src/plan/testing.rs"));
+        source.update(include_bytes!("../testing.rs"));
         source.update(include_bytes!("header_templates.rs"));
         source.update(include_bytes!("../../../../cuteafd-loader/src/plan/families/step5/fixtures/official-fp8.json"));
         source.update(include_bytes!("../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"));

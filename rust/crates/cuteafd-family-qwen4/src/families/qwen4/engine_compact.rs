@@ -663,7 +663,7 @@ mod tests {
         let wide = InputRotations::new(&core, reuse(Some(0)), &[2048; 40], 40);
         assert_eq!((wide.widths.iter().copied().collect::<Vec<_>>(), wide.core_matrices, wide.wide_core_matrices,
             wide.premix_layers, wide.reused, wide.premix_shared, wide.sharing()), (vec![128, 2048], 261, 181, 40, 100, 40, "on"));
-        // FITQ 1.0 shares too, with nothing wide; an all-fused core shares nothing.
+        // A 128-wide FITQ core shares too, with nothing wide; an all-fused core shares nothing.
         let flat = InputRotations::new(&[128; 261], reuse(Some(0)), &[128; 40], 0);
         assert_eq!((flat.widths.len(), flat.wide_core_matrices, flat.premix_layers, flat.sharing()), (1, 0, 0, "on"));
         assert_eq!(InputRotations::new(&core, reuse(None), &[2048; 40], 0).sharing(), "off");

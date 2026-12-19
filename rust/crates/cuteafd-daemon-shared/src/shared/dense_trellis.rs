@@ -1183,10 +1183,10 @@ mod upload_tests {
         Ok(())
     }
 
-    /// Compare recorded loads to the host loader, whole and split, by mount and as pushed records.
-    /// Stream codes require explicit rotations. Other codes also accept the same sign bytes flat.
+    /// Compare recorded loads to the host loader, whole and split, by mount and as pushed records, for signs in
+    /// rows of 128 and of each matrix's wide input rotation.
     #[test]
-    fn recorded_fitq_loads_are_the_same_bytes_for_flat_and_rowed_signs() -> Result<()> {
+    fn recorded_fitq_loads_are_the_same_bytes_for_narrow_and_wide_signs() -> Result<()> {
         use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6};
         use cuteafd_loader_placement::{formats::trellis_core::{CoreProjection, CoreSplit}, plan::{testing, Checkpoint}};
         use crate::shared::experts::rtx::dense::DenseLoad;
@@ -1200,7 +1200,6 @@ mod upload_tests {
             ("a.q_b", 512, 1536, CoreSplit::Output, 512), ("a.gate", 256, 4096, CoreSplit::Output, 4096),
             ("lm_head", 1920, 2048, CoreSplit::Whole, 2048)];
         for bits in [4, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6, 8] {
-            let stream = matches!(bits, FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5);
             let write = |shape: &dyn Fn(&str, &str, usize, usize) -> Vec<usize>| -> Result<(tempfile::TempDir, Checkpoint)> {
                 let dir = tempfile::tempdir()?;
                 let mut tensors = Vec::new();
@@ -1233,20 +1232,14 @@ mod upload_tests {
                 CoreWeightLayout::new(&CoreProjection { rotation, stem: stem.into(), bits, codebook: Exl3Codebook::Fitq,
                     shape: [n, k], stored_outputs: n, split, source_bytes: 0 }, side, rank, ranks)
             };
-            let (_flat_dir, flat) = write(&|_, _, features, _| vec![features])?;
+            let (_narrow_dir, narrow) = write(&|_, _, features, _| vec![features / 128, 128])?;
             let (_rows_dir, rows) = write(&|_, _, features, width| vec![features / width, width])?;
             for (stem, _, _, split, rotation) in matrices {
                 for (rank, ranks) in if split == CoreSplit::Whole { vec![(0, 1)] } else { vec![(0, 1), (0, 2), (1, 2)] } {
                     let side = if split == CoreSplit::Input && ranks == 2 { TrellisSide::Input } else { TrellisSide::Output };
                     let device = Device { library: &library, id: rank as i32 };
                     let mut landed = Vec::new();
-                    if stream {
-                        let error = layout(stem, side, rank, ranks, 128)?
-                            .read(|name| crate::shared::checkpoint_read::read_tensor(&flat, name))
-                            .err().context("stream loaded without rotation widths")?;
-                        assert!(format!("{error:#}").contains("requires stated rotations"), "{error:#}");
-                    }
-                    for (checkpoint, rotation) in [(&flat, 128), (&rows, rotation)].into_iter().skip(usize::from(stream)) {
+                    for (checkpoint, rotation) in [(&narrow, 128), (&rows, rotation)] {
                         let label = format!("{stem} K{bits} rank {rank}/{ranks} rotation {rotation}");
                         let layout = layout(stem, side, rank, ranks, rotation)?;
                         let host = layout.read(|name| crate::shared::checkpoint_read::read_tensor(checkpoint, name))?.shard;
@@ -1272,7 +1265,7 @@ mod upload_tests {
                         }
                         landed.push(got);
                     }
-                    if !stream { assert!(landed[0] == landed[1], "{stem} K{bits} rank {rank}/{ranks}: formats differ"); }
+                    assert!(landed[0] == landed[1], "{stem} K{bits} rank {rank}/{ranks}: widths differ");
                 }
             }
             // Sign records whose shape is not the matrix's: refused by the matrix's name, whichever vector it is.

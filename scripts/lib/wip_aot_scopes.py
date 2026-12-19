@@ -667,11 +667,14 @@ def fitq_native_scope(values, env):
             or len(set(formats)) > 1
             or (formats and any(record and 'fitq_format' not in record for record in declarations))):
         raise ValueError(f'unsupported or conflicting fitq_format declarations in {snapshot}: {formats}')
+    # FITQ storage without a declaration is format 1.0, which is retired (#874).
+    if storage and not formats:
+        raise ValueError(f'FITQ storage in {path} declares no fitq_format: format 1.0 is retired (2 or 3 only)')
     # An index alone may identify a published FP16 K4 release. An explicit
     # declaration must agree with the stored rows, including compact cores.
     expected = 'float32' if formats and formats[0] == 3 else 'float16'
     if dtypes and dtypes != {expected}:
-        raise ValueError(f'fitq_format {formats[0] if formats else 1} requires {expected} FITQ row scales in {path}')
+        raise ValueError(f'fitq_format {formats[0]} requires {expected} FITQ row scales in {path}')
     width = '4' if expected == 'float32' else '2'
     if env.setdefault('CUTEAFD_WIP_FITQ_SROW_BYTES', width) != width:
         raise ValueError('FITQ checkpoints with different row-scale widths need separate WIP slots')
