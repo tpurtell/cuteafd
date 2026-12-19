@@ -1874,7 +1874,7 @@ mod prefill_plan_tests {
                             assert_eq!((policy, planned.with_context(|| label.clone())?), (runs, bound + output), "{label}, {tp} RTX");
                             // With nothing set the reported setting is its own default, so it is no changed option.
                             let auto = if a8 == "all" { "int8" } else { "exact" };
-                            let reported = super::reported_prefill(&args, false, Some(&catalog), Some(tp), false)?;
+                            let reported = super::reported_prefill(&args, &Default::default(), Some(&catalog), Some(tp), false)?;
                             assert_eq!(reported.0, runs.to_string(), "{label}, {tp} RTX");
                             if a8 != "some" { assert_eq!(reported.1, auto, "{label}, {tp} RTX"); }
                         }
@@ -2830,13 +2830,14 @@ fn rtx_prefill(args: &EngineArgs, catalog: &cuteafd_loader_placement::OfficialV4
     cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill(catalog, Some(&args.manifest), tp, args.fitq_prefill)
 }
 
-/// The reported `exl3-prefill` setting and its default: what the FITQ core, the RTX experts (`tp` ranks; `None`:
-/// no routed layer there) and the Spark workers of this launch run.
-fn reported_prefill(args: &EngineArgs, fitq_core: bool, catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
-    tp: Option<usize>, sparks: bool) -> Result<(String, String)> {
+/// The reported `exl3-prefill` setting and its default: what the FITQ or MUL1 core, the RTX experts (`tp` ranks;
+/// `None`: no routed layer there) and the Spark workers of this launch run.
+fn reported_prefill(args: &EngineArgs, core: &cuteafd_loader_glm5_flash::families::glm5_flash::core::CoreInventory,
+    catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>, tp: Option<usize>, sparks: bool) -> Result<(String, String)> {
     cuteafd_loader_placement::plan::fitq_prefill::reported(args.fitq_prefill, |request| {
         let mut parts = Vec::new();
-        if fitq_core { parts.push(("core", request.fitq_core())); }
+        if core.runs_fitq() { parts.push(("core", request.fitq_core())); }
+        else if core.runs_mul1() { parts.push(("core", request.mul1_core())); }
         if let Some(catalog) = catalog.filter(|catalog| catalog.exl3().is_some()) {
             if let Some(tp) = tp {
                 parts.push(("rtx", rtx_prefill(&EngineArgs { fitq_prefill: request, ..args.clone() }, catalog, tp)?));
@@ -3035,7 +3036,8 @@ fn check_native_record(record: cuteafd_core::MlaKvLayout) -> Result<()> {
 }
 
 impl Opened {
-    fn core_admission(&self, args: &EngineArgs, layers: usize, ranks: usize,
+    /// The selected native core's charges on `devices` (rank order); their SM counts size its MUL1 prefill owners.
+    fn core_admission(&self, args: &EngineArgs, layers: usize, devices: &[i32],
         attention: engine::GlmfAttention, manifest: &serde_json::Value) -> Result<Option<cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::CoreCharges>> {
         use cuteafd_loader_glm5_flash::{families::glm5_flash::core::CoreInventory, families::glm5_flash::core_admission::CoreCharges, families::glm5_flash::GlmNextAttention};
         if self.native { return Ok(None); }
@@ -3056,9 +3058,11 @@ impl Opened {
             Ok(cuteafd_loader_plan::draft_representation::flash_draft_capacity(&config,
                 args.draft_context_slots, args.draft_sequences)?.block_rows)
         }).transpose()?;
-        Ok(Some(CoreCharges::from_package(&self.cfg, &core, layers, ranks, owners.as_deref(),
+        let sms = devices.iter().map(|&id| crate::shared::memory::device::Device { library: &self.library, id }
+            .run(|| self.library.sm_count())).collect::<Result<Vec<_>>>()?;
+        Ok(Some(CoreCharges::from_package(&self.cfg, &core, layers, devices.len(), owners.as_deref(),
             args.prefill_rows, args.prefill_waves, args.program_decode_rows(), draft_rows, args.kda_output_shard,
-            args.fitq_prefill.fitq_core(), manifest)?))
+            args.fitq_prefill.core_prefill(), &sms, manifest)?))
     }
 
     fn admission_inventory(&self, args: &EngineArgs, programs: &cuteafd_ffi::programs::Programs<'_>,
@@ -3068,7 +3072,7 @@ impl Opened {
         -> Result<crate::shared::inventory::RuntimeInventory> {
         let devices: Vec<_> = std::iter::once(args.device).chain(peer).collect();
         let split = devices.len() == 2;
-        let core_charge = self.core_admission(args, layers, devices.len(), attention, selected.manifest())?;
+        let core_charge = self.core_admission(args, layers, &devices, attention, selected.manifest())?;
         let mut native_code = native_admission.map(|c| c.charges.programs.clone()).unwrap_or_default();
         if self.native {
             native_code.extend(cuteafd_loader_placement::plan::exlr8::dense::programs::vocabulary(
@@ -3118,7 +3122,7 @@ impl Opened {
         ensure!(args.expert_window.is_none(), "solver admission does not support diagnostic expert paging");
         let devices: Vec<_> = std::iter::once(args.device).chain(peer).collect();
         let split = devices.len() == 2;
-        let core_charge = self.core_admission(args, layers, devices.len(), attention, selected.manifest())?;
+        let core_charge = self.core_admission(args, layers, &devices, attention, selected.manifest())?;
         let mut native_code = native_admission.map(|c| c.charges.programs.clone()).unwrap_or_default();
         if self.native {
             native_code.extend(cuteafd_loader_placement::plan::exlr8::dense::programs::vocabulary(
@@ -3732,7 +3736,7 @@ impl Opened {
         ensure!(whole_layers.iter().skip(1).all(Vec::is_empty),
             "GLM Flash executor only binds whole experts on coordinator rank zero");
         let rtx_tp = if !tp2_layers.is_empty() { Some(2) } else { whole_layers.iter().any(|layers| !layers.is_empty()).then_some(1) };
-        let (prefill, prefill_default) = reported_prefill(args, core.runs_fitq(), self.experts.as_ref(), rtx_tp,
+        let (prefill, prefill_default) = reported_prefill(args, &core, self.experts.as_ref(), rtx_tp,
             !spark_layers.is_empty())?;
         cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &prefill, &prefill_default);
         let devices: Vec<_> = std::iter::once(args.device).chain(peer_stream.map(|(d, _)| d))
@@ -4123,8 +4127,8 @@ impl Opened {
             engine.bind_native(launch.raw(), &native.charges, shared)?;
         } else {
             engine.fitq_prefill = args.fitq_prefill.fitq_core();
-            engine.bind_core(self.core_admission(args, layers, 1 + usize::from(split_device.is_some()), attention,
-                launch.manifest())?)?;
+            let devices = std::iter::once(args.device).chain(split_device).collect::<Vec<_>>();
+            engine.bind_core(self.core_admission(args, layers, &devices, attention, launch.manifest())?)?;
         }
         probe("core-bind")?;
         engine.validate_attention_homes(&execution)?;

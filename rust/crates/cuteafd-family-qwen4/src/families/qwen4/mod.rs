@@ -2025,7 +2025,9 @@ impl Opened {
         // native FP8 programs in this manifest, and every rank loads them (counted as pending code).
         let draft_rows = draft_config.as_deref().map(|config|
             moe_plan::draft_head_rows(config.config().block, plan.shape.sequences)).transpose()?;
-        let compact = moe_plan::CompactCore::read(&model, &kit.manifest()?, args.fitq_prefill.fitq_core(), draft_rows)?;
+        let rank_sms = devices.iter().map(|device| device.run(|| self.library.sm_count())).collect::<Result<Vec<_>>>()?;
+        let compact = moe_plan::CompactCore::read(&model, &kit.manifest()?,
+            args.fitq_prefill.core_prefill(), rank_sms, draft_rows)?;
         let compact_programs = compact.as_ref().map(|core| core.programs(&self.cfg, &plan.shape)).transpose()?
             .unwrap_or_default();
         let compact_family = compact.as_ref().map_or("dense_trellis_k6", moe_plan::CompactCore::program_family);
@@ -2407,6 +2409,7 @@ impl Opened {
         let (prefill, prefill_default) = cuteafd_loader_placement::plan::fitq_prefill::reported(args.fitq_prefill, |request| {
             let mut parts = Vec::new();
             if compact.as_ref().is_some_and(moe_plan::CompactCore::runs_fitq) { parts.push(("core", request.fitq_core())); }
+            else if compact.as_ref().is_some_and(moe_plan::CompactCore::runs_mul1) { parts.push(("core", request.mul1_core())); }
             if let Some(catalog) = &self.experts {
                 let experts = mc_experts(catalog, args, &plan.shape, request)?;
                 if !exec.onboard_layers.is_empty() { parts.push(("rtx", experts.fitq_prefill)); }
@@ -2529,7 +2532,8 @@ impl Opened {
             )?);
         }
         engine.configure_packing(args.prefill_packing)?;
-        engine.bind_compact_core(exec.compact.clone(), &compact_programs, args.fitq_prefill.fitq_core())?;
+        engine.bind_compact_core(exec.compact.clone(), &compact_programs,
+            args.fitq_prefill.core_prefill())?;
         engine.log_input_rotations(&self.experts.as_ref().and_then(|catalog| catalog.exl3())
             .map_or_else(Vec::new, |manifest| manifest.target_input_rotations()));
         engine.admitted_host = Some(exec.host);

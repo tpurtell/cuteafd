@@ -7,6 +7,8 @@
 //! the Spark workers' selection and bound ([`Request::routed_for`]). The package, not a width list, decides:
 //! `auto` runs int8 where the codebook's quality check has passed ([`AUTO_INT8`]) and the package has the
 //! programs, else A16; `int8` refuses a package without them; `exact` is always A16.
+//! `core:<mode>,rtx:<mode>` asks for the dense core and the routed experts apart ([`Request::Parts`]); MUL1's dense
+//! core runs int8 only when asked for ([`Request::mul1_core`]).
 use std::{fmt, str::FromStr};
 
 pub const ENV: &str = "CUTEAFD_EXL3_PREFILL";
@@ -17,42 +19,117 @@ pub const KEY: &str = "EXL3_PREFILL";
 pub const AUTO_INT8: &[cuteafd_loader_io::Exl3Codebook] =
     &[cuteafd_loader_io::Exl3Codebook::Fitq, cuteafd_loader_io::Exl3Codebook::Mul1];
 
-/// What a launch asks for.
+/// What a launch asks for: one mode for every part, or `core:<mode>,rtx:<mode>` ([`Request::Parts`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Request {
     #[default]
     Auto,
     Int8,
     Exact,
+    /// The dense core and the routed experts asked for apart. Never two equal modes: those are the plain request
+    /// ([`Request::of`]).
+    Parts { core: Mode, routed: Mode },
 }
-impl FromStr for Request {
-    type Err = String;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "auto" => Ok(Self::Auto),
-            "int8" => Ok(Self::Int8),
-            "exact" => Ok(Self::Exact),
-            _ => Err(format!("{KEY} must be auto, int8 or exact, got {value:?}")),
-        }
+
+/// The mode of one part of a [`Request::Parts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Auto,
+    Int8,
+    Exact,
+}
+impl Mode {
+    fn parse(value: &str) -> Option<Self> {
+        match value { "auto" => Some(Self::Auto), "int8" => Some(Self::Int8), "exact" => Some(Self::Exact), _ => None }
     }
 }
-impl fmt::Display for Request {
+impl fmt::Display for Mode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self { Self::Auto => "auto", Self::Int8 => "int8", Self::Exact => "exact" })
     }
 }
+
+impl FromStr for Request {
+    type Err = String;
+    /// `auto`, `int8` or `exact`, or `part:mode` items separated by commas: parts `core`, `rtx` and `sparks`, a part
+    /// not named is `auto`. The RTX and Spark routed experts run one mode.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let refused = |why: String| format!("{KEY} must be auto, int8 or exact, or part:mode items separated by commas \
+            (parts core, rtx and sparks; modes auto, int8 and exact), got {value:?}{why}");
+        if let Some(mode) = Mode::parse(value) { return Ok(Self::of(mode, mode)); }
+        if !value.contains(':') { return Err(refused(String::new())); }
+        let (mut core, mut rtx, mut sparks) = (None, None, None);
+        for item in value.split(',') {
+            let (part, mode) = item.split_once(':').ok_or_else(|| refused(if item.is_empty() { ": an empty item".into() }
+                else { format!(": {item:?} is not part:mode") }))?;
+            let mode = Mode::parse(mode).ok_or_else(|| refused(format!(": unknown mode {mode:?}")))?;
+            let slot = match part {
+                "core" => &mut core,
+                "rtx" => &mut rtx,
+                "sparks" => &mut sparks,
+                _ => return Err(refused(format!(": unknown part {part:?}"))),
+            };
+            if slot.replace(mode).is_some() { return Err(refused(format!(": {part} given twice"))); }
+        }
+        match (rtx, sparks) {
+            (Some(rtx), Some(sparks)) if rtx != sparks => return Err(refused(format!(": rtx:{rtx} and sparks:{sparks} \
+                differ, and the routed experts on RTX and Sparks run one mode"))),
+            _ => {}
+        }
+        Ok(Self::of(core.unwrap_or(Mode::Auto), rtx.or(sparks).unwrap_or(Mode::Auto)))
+    }
+}
+impl fmt::Display for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Int8 => f.write_str("int8"),
+            Self::Exact => f.write_str("exact"),
+            Self::Parts { core, routed } => write!(f, "core:{core},rtx:{routed}"),
+        }
+    }
+}
+impl From<Mode> for Request {
+    fn from(mode: Mode) -> Self {
+        match mode { Mode::Auto => Self::Auto, Mode::Int8 => Self::Int8, Mode::Exact => Self::Exact }
+    }
+}
 impl Request {
+    /// The request of a `core` and a `routed` mode: the plain request when they are equal.
+    pub fn of(core: Mode, routed: Mode) -> Self {
+        if core == routed { core.into() } else { Self::Parts { core, routed } }
+    }
+    /// The modes of the dense core and of the routed experts.
+    fn modes(self) -> (Mode, Mode) {
+        match self {
+            Self::Auto => (Mode::Auto, Mode::Auto),
+            Self::Int8 => (Mode::Int8, Mode::Int8),
+            Self::Exact => (Mode::Exact, Mode::Exact),
+            Self::Parts { core, routed } => (core, routed),
+        }
+    }
+    /// The plain request of the dense core.
+    pub fn core(self) -> Self { self.modes().0.into() }
+    /// The plain request of the routed experts, on the RTX lanes and the Sparks alike.
+    pub fn routed(self) -> Self { self.modes().1.into() }
     /// What a FITQ dense core runs. No other core has int8 programs.
     pub fn fitq_core(self) -> Policy {
-        if self == Self::Exact { Policy::Exact } else { Policy::Int8 }
+        if self.modes().0 == Mode::Exact { Policy::Exact } else { Policy::Int8 }
     }
+    /// What a MUL1 dense core runs: int8 only when asked for, `auto` keeps it at 16 bits on every device.
+    pub fn mul1_core(self) -> Policy {
+        if self.modes().0 == Mode::Int8 { Policy::Int8 } else { Policy::Exact }
+    }
+    /// What the dense core's FITQ and MUL1 projections prefill with.
+    pub fn core_prefill(self) -> CorePrefill { CorePrefill { fitq: self.fitq_core(), mul1: self.mul1_core() } }
     /// The request of a launch whose decode lanes are `rows` wide. A package's int8 programs replace its
     /// 16-bit ones above [`ROUTED_DECODE_ROWS`], for every lane on the same weights, and decode always runs at
-    /// 16 bits. So a launch with wider decode lanes (V4.1 allows 256 rows) has no int8 prefill.
+    /// 16 bits. So a launch with wider decode lanes (V4.1 allows 256 rows) has no int8 prefill, in any part.
     pub fn for_decode_rows(self, rows: u32) -> anyhow::Result<Self> {
         if rows <= ROUTED_DECODE_ROWS { return Ok(self); }
-        anyhow::ensure!(self != Self::Int8, "{KEY}=int8 needs DECODE_ROWS of at most {ROUTED_DECODE_ROWS}, got {rows}: \
-            above that, decode would run the int8 programs");
+        let (core, routed) = self.modes();
+        anyhow::ensure!(core != Mode::Int8 && routed != Mode::Int8, "{KEY}={self} needs DECODE_ROWS of at most \
+            {ROUTED_DECODE_ROWS}, got {rows}: above that, decode would run the int8 programs");
         Ok(Self::Exact)
     }
     /// What the routed experts of a checkpoint run: `codebook` of its EXL3 experts (`None`: it has none), from a
@@ -61,12 +138,12 @@ impl Request {
         use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
         // MCG has no int8 form, whatever a package claims.
         let runs = ships_a8 && codebook.is_some_and(|codebook| matches!(codebook.marker_book(), Fitq | Mul1));
-        match self {
-            Self::Exact => Ok(Policy::Exact),
-            Self::Auto if runs && codebook.is_some_and(|codebook| AUTO_INT8.contains(&codebook.marker_book())) => Ok(Policy::Int8),
-            Self::Auto => Ok(Policy::Exact),
-            Self::Int8 if runs => Ok(Policy::Int8),
-            Self::Int8 => Err(no_int8(&match codebook {
+        match self.modes().1 {
+            Mode::Exact => Ok(Policy::Exact),
+            Mode::Auto if runs && codebook.is_some_and(|codebook| AUTO_INT8.contains(&codebook.marker_book())) => Ok(Policy::Int8),
+            Mode::Auto => Ok(Policy::Exact),
+            Mode::Int8 if runs => Ok(Policy::Int8),
+            Mode::Int8 => Err(no_int8(&match codebook {
                 Some(codebook) => format!("the {} expert package this layout runs has none", codebook.marker().to_uppercase()),
                 None => "this launch runs no EXL3 experts".into(),
             })),
@@ -88,23 +165,20 @@ impl Request {
     ) -> anyhow::Result<Policy> {
         use cuteafd_loader_io::formats::exl3_storage::{fitq_supports_spark_a8, tier_tag};
         use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
-        if self == Self::Exact {
-            return Ok(Policy::Exact);
-        }
         let fitq_a8_eligible = !codebook.is_some_and(cuteafd_loader_io::Exl3Codebook::is_fitq)
             || fitq_supports_spark_a8(tiers);
         let runs = ships_a8
             && is_gated
             && fitq_a8_eligible
             && codebook.is_some_and(|c| matches!(c.marker_book(), Fitq | Mul1));
-        match self {
-            Self::Exact => Ok(Policy::Exact),
-            Self::Auto if runs && codebook.is_some_and(|c| AUTO_INT8.contains(&c.marker_book())) => {
+        match self.modes().1 {
+            Mode::Exact => Ok(Policy::Exact),
+            Mode::Auto if runs && codebook.is_some_and(|c| AUTO_INT8.contains(&c.marker_book())) => {
                 Ok(Policy::Int8)
             }
-            Self::Auto => Ok(Policy::Exact),
-            Self::Int8 if runs => Ok(Policy::Int8),
-            Self::Int8 => {
+            Mode::Auto => Ok(Policy::Exact),
+            Mode::Int8 if runs => Ok(Policy::Int8),
+            Mode::Int8 => {
                 let why = match codebook.map(cuteafd_loader_io::Exl3Codebook::marker_book) {
                     None => "this launch runs no EXL3 experts".into(),
                     Some(Fitq) if !is_gated => format!(
@@ -132,24 +206,44 @@ impl Request {
     /// until end-to-end speed and generated-row fidelity qualify INT8 (#961). The GB10 kernel
     /// benchmark alone (#935) measured a 1.0435× geometric mean speedup and a 0.9914× minimum.
     /// `int8` is refused on a number of Sparks without an int8 kernel for every slice ([`V41_INT8_SPARKS`]).
+    /// The core part is dropped: V4.1's dense core has no int8 path ([`Self::check_checkpoint`] refuses `core:int8`).
     pub fn for_v41_sparks(self, sparks: usize) -> anyhow::Result<Self> {
-        if self == Self::Auto && sparks > 0 { return Ok(Self::Exact); }
-        if self != Self::Int8 || sparks == 0 || V41_INT8_SPARKS.contains(&sparks) { return Ok(self); }
-        Err(no_int8(&format!("DeepSeek V4.1 has them for 2, 3 or 6 Sparks, not for {sparks} (the compact expert \
-            slices of 4, 5, 7 and 8 Sparks have no int8 kernel)")))
+        match self.routed() {
+            Self::Auto if sparks > 0 => Ok(Self::Exact),
+            Self::Int8 if sparks > 0 && !V41_INT8_SPARKS.contains(&sparks) => Err(no_int8(&format!(
+                "DeepSeek V4.1 has them for 2, 3 or 6 Sparks, not for {sparks} (the compact expert slices of 4, 5, 7 \
+                 and 8 Sparks have no int8 kernel)"))),
+            routed => Ok(routed),
+        }
     }
     /// The check every plan and every engine makes before anything else (#898): `int8` is refused, with the name of
     /// the model at `snapshot`, where no package could have the programs for it. That is any family without an int8
     /// prefill path and any other `codebook` than the one it has the path for (`None`: no EXL3 experts). Whether the
-    /// installed package has them is checked where its programs are read ([`Self::routed_for`]).
+    /// installed package has them is checked where its programs are read ([`Self::routed_for`]). Of a
+    /// [`Request::Parts`], the routed part is checked so, and a `core:int8` needs a dense int8 path
+    /// ([`dense_int8`]).
     pub fn check_checkpoint(self, snapshot: &std::path::Path, family: &str,
         codebook: Option<cuteafd_loader_io::Exl3Codebook>) -> anyhow::Result<()> {
+        let routed = self.routed();
         match int8_codebook(family) {
-            _ if self != Self::Int8 => Ok(()),
+            _ if routed != Self::Int8 => Ok(()),
             None => Err(no_int8(&format!("CuteAFD has none for {family}"))),
-            Some(has) => self.routed_for(codebook, codebook.is_some_and(|book| book.marker_book() == has)).map(drop),
-        }.map_err(|error| anyhow::anyhow!("{}: {error}", super::checkpoint::model_name(snapshot)))
+            Some(has) => routed.routed_for(codebook, codebook.is_some_and(|book| book.marker_book() == has)).map(drop),
+        }.and_then(|()| match self {
+            Self::Parts { core: Mode::Int8, .. } if !dense_int8(family, codebook) => Err(anyhow::anyhow!(
+                "{KEY}={self} needs an int8 dense core, and CuteAFD has one only for the FITQ and MUL1 checkpoints of \
+                 glm5_flash and qwen4_moe, not for this {} checkpoint of {family}; leave the core part at auto or set \
+                 it to exact", codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()))),
+            _ => Ok(()),
+        }).map_err(|error| anyhow::anyhow!("{}: {error}", super::checkpoint::model_name(snapshot)))
     }
+}
+
+/// Whether `family` runs a dense core of a checkpoint in `codebook` with int8 prefill: FITQ's core and MUL1's dense
+/// core, of GLM 5.3 Flash and Qwen4 MoE.
+pub fn dense_int8(family: &str, codebook: Option<cuteafd_loader_io::Exl3Codebook>) -> bool {
+    use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
+    matches!(family, "glm5_flash" | "qwen4_moe") && codebook.is_some_and(|book| matches!(book.marker_book(), Fitq | Mul1))
 }
 
 /// The Spark counts on which every expert slice of DeepSeek V4.1 has an int8 prefill kernel (#898): they cut the
@@ -203,6 +297,19 @@ pub enum Policy {
     Int8,
     /// Exact A16 prefill.
     Exact,
+}
+
+/// What a dense core prefills with: its FITQ projections ([`Request::fitq_core`]) and its MUL1 ones
+/// ([`Request::mul1_core`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorePrefill {
+    pub fitq: Policy,
+    pub mul1: Policy,
+}
+
+impl CorePrefill {
+    /// 16 bits everywhere.
+    pub const EXACT: Self = Self { fitq: Policy::Exact, mul1: Policy::Exact };
 }
 impl fmt::Display for Policy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -322,6 +429,102 @@ mod tests {
         }
     }
 
+    /// `EXL3_PREFILL` takes the per-part grammar that servers report: a part not named is `auto`, `rtx` and `sparks`
+    /// set the one routed mode, and equal modes are the plain request.
+    #[test]
+    fn parts_parse_display_and_resolve_each_part() {
+        use Mode as M;
+        let parse = |value: &str| value.parse::<Request>();
+        for (value, request, shown) in [
+            ("core:int8,rtx:exact", Request::Parts { core: M::Int8, routed: M::Exact }, "core:int8,rtx:exact"),
+            ("rtx:exact,core:int8", Request::Parts { core: M::Int8, routed: M::Exact }, "core:int8,rtx:exact"),
+            ("core:int8,sparks:exact", Request::Parts { core: M::Int8, routed: M::Exact }, "core:int8,rtx:exact"),
+            ("core:int8,rtx:exact,sparks:exact", Request::Parts { core: M::Int8, routed: M::Exact }, "core:int8,rtx:exact"),
+            ("core:int8", Request::Parts { core: M::Int8, routed: M::Auto }, "core:int8,rtx:auto"),
+            ("rtx:int8", Request::Parts { core: M::Auto, routed: M::Int8 }, "core:auto,rtx:int8"),
+            ("core:exact,rtx:auto", Request::Parts { core: M::Exact, routed: M::Auto }, "core:exact,rtx:auto"),
+            ("core:int8,rtx:int8", Request::Int8, "int8"),
+            ("core:exact,sparks:exact", Request::Exact, "exact"),
+            ("core:auto", Request::Auto, "auto"),
+            ("sparks:auto", Request::Auto, "auto"),
+        ] {
+            assert_eq!(parse(value).unwrap(), request, "{value}");
+            assert_eq!(request.to_string(), shown, "{value}");
+            assert_eq!(parse(shown).unwrap(), request, "{shown} round trips");
+        }
+        for (value, why) in [("core:int8,", "an empty item"), (",core:int8", "an empty item"), ("core:int8,,rtx:exact", "an empty item"),
+            ("core", "must be auto, int8 or exact"), ("core:int8,rtx", "\"rtx\" is not part:mode"),
+            ("gpu:int8", "unknown part \"gpu\""), ("Core:int8", "unknown part \"Core\""), ("core:on", "unknown mode \"on\""),
+            ("core:", "unknown mode \"\""), ("core:int8,core:exact", "core given twice"), ("rtx:exact,rtx:exact", "rtx given twice"),
+            ("core:int8, rtx:exact", "unknown part \" rtx\""),
+            ("rtx:int8,sparks:exact", "rtx:int8 and sparks:exact differ, and the routed experts on RTX and Sparks run one mode")] {
+            let error = parse(value).unwrap_err();
+            assert!(error.starts_with("EXL3_PREFILL must be auto, int8 or exact, or part:mode items separated by commas \
+                (parts core, rtx and sparks; modes auto, int8 and exact)") && error.contains(why), "{value}: {error}");
+        }
+
+        // Each projection is the plain request of its part; plain requests are both.
+        let parts = Request::Parts { core: M::Int8, routed: M::Exact };
+        assert_eq!((parts.core(), parts.routed()), (Request::Int8, Request::Exact));
+        for request in [Request::Auto, Request::Int8, Request::Exact] { assert_eq!((request.core(), request.routed()), (request, request)); }
+        // The cores take the core part, the routed experts the routed part.
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, Mul1};
+        assert_eq!((parts.fitq_core(), parts.mul1_core()), (Policy::Int8, Policy::Int8));
+        assert_eq!(parts.routed_for(Some(Mul1), true).unwrap(), Policy::Exact);
+        assert_eq!(parts.routed_for_spark_tiers(Some(Mul1), &[4, 5], true, true).unwrap(), Policy::Exact);
+        let routed_only = Request::Parts { core: M::Exact, routed: M::Int8 };
+        assert_eq!((routed_only.fitq_core(), routed_only.mul1_core()), (Policy::Exact, Policy::Exact));
+        assert_eq!(routed_only.routed_for(Some(Fitq), true).unwrap(), Policy::Int8);
+        assert!(routed_only.routed_for(Some(Fitq), false).unwrap_err().to_string().contains("needs int8 prefill programs"));
+        // A MUL1 dense core runs int8 only when asked: `auto` keeps it at 16 bits.
+        for (request, core) in [(Request::Auto, Policy::Exact), (Request::Exact, Policy::Exact), (Request::Int8, Policy::Int8),
+            (Request::Parts { core: M::Auto, routed: M::Int8 }, Policy::Exact)] {
+            assert_eq!(request.mul1_core(), core, "{request}");
+        }
+
+        // Wide decode lanes: every part follows the plain rule, and an int8 part is refused.
+        assert_eq!(parts.for_decode_rows(128).unwrap(), parts);
+        assert_eq!(Request::Parts { core: M::Exact, routed: M::Auto }.for_decode_rows(256).unwrap(), Request::Exact);
+        for request in [parts, routed_only] {
+            let error = request.for_decode_rows(256).unwrap_err().to_string();
+            assert!(error.starts_with(&format!("EXL3_PREFILL={request} needs DECODE_ROWS of at most 128, got 256")), "{error}");
+        }
+        // V4.1 runs the routed part alone.
+        assert_eq!(Request::Parts { core: M::Exact, routed: M::Auto }.for_v41_sparks(2).unwrap(), Request::Exact);
+        assert_eq!(Request::Parts { core: M::Exact, routed: M::Auto }.for_v41_sparks(0).unwrap(), Request::Auto);
+        assert_eq!(routed_only.for_v41_sparks(3).unwrap(), Request::Int8);
+        assert!(routed_only.for_v41_sparks(4).unwrap_err().to_string().contains("not for 4"));
+    }
+
+    /// Of a per-part request, the routed part takes the plain check and `core:int8` needs a dense int8 core: FITQ's or
+    /// MUL1's, of GLM 5.3 Flash and Qwen4 MoE.
+    #[test]
+    fn parts_are_checked_against_the_checkpoint_each() {
+        use cuteafd_loader_io::Exl3Codebook::{Fitq, FitqF32, Mcg, Mul1};
+        use Mode as M;
+        let snapshot = std::path::Path::new("/hub/models--org--Model/snapshots/abc");
+        for family in ["glm5_flash", "qwen4_moe", "deepseek_v41", "kimi_k3"] {
+            for codebook in [None, Some(Fitq), Some(FitqF32), Some(Mcg), Some(Mul1)] {
+                let dense = matches!(family, "glm5_flash" | "qwen4_moe") && matches!(codebook, Some(Fitq | FitqF32 | Mul1));
+                assert_eq!(dense_int8(family, codebook), dense, "{family} {codebook:?}");
+                for routed in [M::Auto, M::Exact] {
+                    let asked = Request::Parts { core: M::Int8, routed }.check_checkpoint(snapshot, family, codebook);
+                    if dense { asked.unwrap(); continue; }
+                    let error = asked.unwrap_err().to_string();
+                    assert!(error.starts_with(&format!("org/Model: EXL3_PREFILL=core:int8,rtx:{routed} needs an int8 dense core"))
+                        && error.contains(&format!("of {family}")) && error.contains("leave the core part at auto"), "{error}");
+                    Request::Parts { core: M::Exact, routed }.check_checkpoint(snapshot, family, codebook).unwrap();
+                }
+                // The routed part answers as the plain request does.
+                for core in [M::Auto, M::Exact] {
+                    let parts = Request::Parts { core, routed: M::Int8 }.check_checkpoint(snapshot, family, codebook);
+                    let plain = Request::Int8.check_checkpoint(snapshot, family, codebook);
+                    assert_eq!(parts.map_err(|error| error.to_string()), plain.map_err(|error| error.to_string()), "{family} {codebook:?}");
+                }
+            }
+        }
+    }
+
     /// No family may ignore `int8`: the shared check refuses it by model name for every family without an int8 path
     /// and for every checkpoint of the others without experts in their codebook. `auto` and `exact` pass everywhere.
     #[test]
@@ -384,6 +587,10 @@ mod tests {
         }
         assert_eq!(reported(Request::Int8, launch(true, Some(true), None)).unwrap(), pair("int8", "int8"));
         assert!(reported(Request::Int8, launch(true, Some(false), None)).is_err());
+        // A per-part request reports each part, beside what `auto` runs.
+        let parts = Request::Parts { core: Mode::Int8, routed: Mode::Exact };
+        assert_eq!(reported(parts, launch(true, Some(true), Some(true))).unwrap(), pair("core:int8,rtx:exact,sparks:exact", "int8"));
+        assert_eq!(reported(parts, launch(true, Some(false), None)).unwrap(), pair("core:int8,rtx:exact", "core:int8,rtx:exact"));
         // A package `auto` refuses, served with `exact`.
         let refused = |request| if request == Request::Exact { Ok(vec![("rtx", Policy::Exact)]) } else { anyhow::bail!("refused") };
         assert_eq!(reported(Request::Exact, refused).unwrap(), pair("exact", "int8"));

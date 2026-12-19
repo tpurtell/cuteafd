@@ -4,6 +4,8 @@ use crate::shared::{dense_trellis::{CoreHead, CoreWeights, Projection, Projectio
     memory::{device::{Allocation, Device}, Tag}};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, dense_trellis::{DispatchStep, InputStep, TrellisDType}, Bf16F32Add, F32Bf16Narrow};
 use cuteafd_loader_glm5_flash::{families::glm5_flash::core_admission::CoreCharges, families::glm5_flash::core_admission::CoreRankLayout, families::glm5_flash::core_admission::CoreStageLayout, families::glm5_flash::core_admission::route_stage_names, families::glm5_flash::core_admission::fp8_projection_name, families::glm5_flash::core_admission::fp8_projection_prefix};
+use crate::shared::dense_trellis::mul1_prefill::{self, Mul1Prefill, Mul1PrefillScratch};
+use cuteafd_loader_placement::formats::mul1_prefill::{Dense, OwnerLayout, Output};
 use std::collections::BTreeMap;
 
 /// Input and output features, sharded side, codebook, width, input rotation.
@@ -41,7 +43,9 @@ fn retained_bytes(rows: usize, hidden: usize) -> Result<usize> {
     rows.checked_mul(hidden).and_then(|n| n.checked_mul(2)).context("Flash K6 retained extent overflow")
 }
 
-struct Scratch<'a> { projection: Option<ProjectionScratch<'a>>, rows: usize, stages: BTreeMap<&'static str, Allocation<'a>> }
+/// A slot's projection scratch: the exact chain's, or for a prefill slot on the shared MUL1 programs their owner.
+struct Scratch<'a> { projection: Option<ProjectionScratch<'a>>, mul1: Option<Mul1Prefill<'a>>, rows: usize,
+    stages: BTreeMap<&'static str, Allocation<'a>> }
 impl Scratch<'_> {
     fn stage(&self, name: &str) -> Result<Buffer> { Ok(self.stages.get(name).context("Flash K6 stage")?.buffer) }
 }
@@ -88,9 +92,22 @@ impl<'a> Rank<'a> {
                 ensure!(projections.is_empty(), "Flash native body not admitted"); return Ok(None);
             };
             let rows = if index == 0 { engine.decode_rows } else { engine.prefill_rows };
+            let owner = admission.mul1_prefill.as_ref().filter(|_| index == 1);
+            let mul1 = owner.map(|owner| -> Result<Mul1Prefill<'a>> {
+                // The matrices, this GPU's SM count and the activations must make the admitted owner, byte for byte.
+                let matrices = layers.iter().flat_map(|l| l.core.values()).map(|weights| {
+                    let output = if weights.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input
+                        { Output::RawF32 } else { Output::Bf16 };
+                    mul1_prefill::matrix(weights, output).context("Flash MUL1 prefill slot holds a matrix of another codebook")
+                }).collect::<Result<Vec<Dense>>>()?;
+                let actual = OwnerLayout::new(matrices, rows, device.run(|| engine.library.sm_count())?, owner.precision)?;
+                ensure!(actual == *owner, "Flash loaded/admitted MUL1 prefill owner differs: {actual:?} vs {owner:?}");
+                Mul1Prefill::new(engine.programs, Mul1PrefillScratch::allocate(device, &actual,
+                    Tag::workspace("glmf/mul1-prefill"))?)
+            }).transpose()?;
             let expected = if index == 0 { admission.decode.as_ref() } else { admission.prefill.as_ref() };
             let mut actual: Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout> = None;
-            for weights in layers.iter().flat_map(|l| l.core.values()) {
+            for weights in layers.iter().flat_map(|l| l.core.values()).filter(|_| mul1.is_none()) {
                 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
                 let program = &projections[&key(weights)].program;
                 // The prefill slot carries the bound A8 programs' capacity scratch (decode never
@@ -131,7 +148,7 @@ impl<'a> Rank<'a> {
             let stages = actual_stage.extents.iter()
                 .map(|(&n, &b)| Ok((n, Allocation::new(device, b, Tag::workspace("glmf/core-stages"))?)))
                 .collect::<Result<_>>()?;
-            Ok(Some(Rc::new(Scratch { projection, stages, rows })))
+            Ok(Some(Rc::new(Scratch { projection, mul1, stages, rows })))
         };
         let shapes = layers.iter().flat_map(|l| l.attention_native.values())
             .filter(|w| !w.layout.fp8).map(|w| (w.layout.shape[1], w.layout.shape[0])).collect::<Vec<_>>();
@@ -502,6 +519,29 @@ impl<'a> GlmfEngine<'a> {
         // FITQ A8 prefill: chosen by phase (the prefill program capacity), never by row count;
         // decode, verify and live graphs keep the exact route.
         let a8 = !is_decode(cap) && step_header.is_none() && projection.has_a8();
+        // The shared MUL1 prefill programs, by phase too: the prefill slot holds their owner. They rotate for themselves
+        // and leave no rows behind for the next matrix.
+        if let Some(mul1) = slot.scratch.mul1.as_ref().filter(|_| step_header.is_none()) {
+            ensure!(!matches!(step, InputStep::RotateAndMix(_)), "{name}: MUL1 prefill stores no input mix");
+            return self.on(rank, || {
+                if weights.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input {
+                    ensure!(plane < 2 && weights.shape[0] == self.cfg.hidden, "Flash K6 retained projection extent");
+                    ensure!(retained_bytes(rows, self.cfg.hidden)? <= slot.retained[plane].buffer.bytes,
+                        "Flash K6 retained rows exceed slot");
+                    let matrix = mul1_prefill::matrix(weights, Output::RawF32).context("Flash MUL1 split matrix")?;
+                    // SAFETY: `input` holds `rows` BF16 rows of K on this rank's device for the step; the result rows
+                    // are consumed by the narrow below on this stream before the owner's next launch.
+                    let result = unsafe { mul1.launch_raw(matrix, rows, input, weights, self.stream_of(rank))? };
+                    retain_partial(&self.core_rank(rank)?.narrow, result, slot.retained[plane].buffer,
+                        rows * self.cfg.hidden, self.stream_of(rank))
+                } else {
+                    let matrix = mul1_prefill::matrix(weights, Output::Bf16).context("Flash MUL1 matrix")?;
+                    // SAFETY: `input` and `output` hold `rows` BF16 rows of K and N on this rank's device for the
+                    // step; the weights and the slot outlive it, and the slot's matrices run on this one stream.
+                    unsafe { mul1.launch(matrix, rows, input, weights, output, self.stream_of(rank)) }
+                }
+            });
+        }
         self.on(rank, || {
             if weights.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input {
                 ensure!(matches!(step, InputStep::Rotate), "{name}: a split input has no input step to share");
@@ -964,7 +1004,7 @@ mod tests {
             let mut w = plan.slots(0, ROWS, 1)?.pop().unwrap();
             let retained = || Allocation::new(devices[0], 256, TEST);
             let projection = engine.core_rank(0)?.projections.values().next().unwrap();
-            w.core = Some(Slot { scratch: Rc::new(Scratch { projection: Some(ProjectionLayout::new(&projection.program, ROWS)?.allocate(devices[0], TEST)?),
+            w.core = Some(Slot { scratch: Rc::new(Scratch { mul1: None, projection: Some(ProjectionLayout::new(&projection.program, ROWS)?.allocate(devices[0], TEST)?),
                 rows: ROWS, stages: BTreeMap::new() }), retained: [retained()?, retained()?, retained()?], lane: 0 });
             let input = Allocation::new(devices[0], ROWS * K * 2, TEST)?;
             let outputs = [0, 1, 2].map(|_| Allocation::new(devices[0], ROWS * N * 2, TEST).unwrap());
@@ -1108,7 +1148,10 @@ mod tests {
         let allocate = source.split("fn slot(&self").nth(1).unwrap().split("impl<'a> GlmfEngine").next().unwrap();
         assert!(allocate.contains("retained: [allocate(1)?, allocate(1)?, allocate(2)?]"));
         let linear = source.split("fn core_linear(").nth(1).unwrap().split("fn core_stage(").next().unwrap();
-        assert!(linear.find("projection.core(").unwrap() < linear.find("retain_partial(").unwrap());
+        // Both producers of a split matrix's partial, the MUL1 prefill owner and the exact chain, narrow it into the slot.
+        let (route, chain) = linear.split_at(linear.find("if a8 { projection.core_a8(").unwrap());
+        assert!(route.find("mul1.launch_raw(").unwrap() < route.find("retain_partial(").unwrap());
+        assert!(chain.find("projection.core(").unwrap() < chain.find("retain_partial(").unwrap());
         assert!(linear.contains("slot.retained[plane].buffer"));
         let reduce = source.split("fn core_reduce(").nth(1).unwrap().split("fn core_attention_meet(").next().unwrap();
         assert!(reduce.contains("rank_order(rank, local, peer)") && reduce.contains("slot.retained[2].buffer"));
@@ -2239,7 +2282,7 @@ mod tests {
                         Exl3Codebook::Fitq.native_name(key), cuteafd_loader_io::formats::exl3_storage::core_width(key))?
                         .with_a8(cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(4096, K)?)?;
                     let retained = || Allocation::new(device, 256, TEST);
-                    w.core = Some(Slot { scratch: Rc::new(Scratch { rows: ROWS, stages: BTreeMap::new(),
+                    w.core = Some(Slot { scratch: Rc::new(Scratch { mul1: None, rows: ROWS, stages: BTreeMap::new(),
                         projection: Some(ProjectionLayout { rows: layout.rows, extents: layout.extents }.allocate(device, TEST)?) }),
                         retained: [retained()?, retained()?, retained()?], lane: 0 });
                     engine.core.clear();

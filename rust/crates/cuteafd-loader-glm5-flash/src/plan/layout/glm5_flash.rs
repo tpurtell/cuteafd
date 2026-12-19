@@ -240,7 +240,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         // An RTX package that only lacks int8 programs this launch runs is refused, as the engine refuses it, also
         // when it has some of them under `auto`. Falling through would move every routed layer to the Sparks.
         let exact = cuteafd_loader_placement::plan::fitq_prefill::Request::Exact;
-        let needed = needed || (options.fitq_prefill != exact && scratch.is_err() && exlr8.is_none()
+        let needed = needed || (options.fitq_prefill.routed() != exact && scratch.is_err() && exlr8.is_none()
             && glmf::expert_workspace(&catalog, options.workspace_manifest.as_deref(), max_rows, tp).is_ok());
         let available = match scratch { Ok(bytes) => Some(bytes), Err(error) if needed => return Err(error), Err(error) => {
             notes.push(format!("RTX expert onboarding unavailable: {error}")); None } };
@@ -338,7 +338,8 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             });
             Some(crate::families::glm5_flash::core_admission::CoreCharges::from_package(&cfg, &core,
                 cfg.layers, ranks, owners.as_deref(), rows as usize, lanes as usize,
-                decode_rows as usize, draft_rows, ranks == 2 && representation.output_shard, options.fitq_prefill.fitq_core(),
+                decode_rows as usize, draft_rows, ranks == 2 && representation.output_shard, options.fitq_prefill.core_prefill(),
+                &(0..ranks).map(|rank| options.coordinator_sms(rank) as usize).collect::<Vec<_>>(),
                 manifest.ok_or_else(|| anyhow::anyhow!("Flash K6 requires PROGRAMS.json with native exports"))?)?)
         } else { None };
         if let Some(charge) = &core_charge {

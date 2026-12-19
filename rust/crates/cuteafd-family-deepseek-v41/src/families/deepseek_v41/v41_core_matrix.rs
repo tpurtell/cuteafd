@@ -162,23 +162,9 @@ pub const FUSED_DECODE_POINTERS: [&str; 8] = [
 /// Expected ordered scalar names for every V4.1 fused-decode program (ABI v16, all `int32`).
 pub const FUSED_DECODE_SCALARS: [&str; 2] = ["rows", "cta_limit"];
 
-#[derive(Debug, serde::Deserialize)]
-struct CoreProgramAbi {
-    pointers: Vec<String>,
-    scalars: Vec<String>,
-}
-
-/// Operands and scalars of every exported V4.1 core program (`v41_core`, Duel C) as the SparkInfer
-/// kernels declare them. `python/tests/test_dense_trellis_k6_exports.py::test_v41s_abi_tables_are_what_the_engines_tests_run_on`
-/// pins `testdata/v41_core_abi.json` directly to SparkInfer's source, and
-/// `tests::every_launch_names_the_operands_the_kernels_declare` pins it to `v41_routes`.
-fn core_abi() -> &'static BTreeMap<String, CoreProgramAbi> {
-    static ABI: OnceLock<BTreeMap<String, CoreProgramAbi>> = OnceLock::new();
-    ABI.get_or_init(|| {
-        serde_json::from_str(include_str!("testdata/v41_core_abi.json"))
-            .expect("embedded v41_core_abi.json must be valid JSON")
-    })
-}
+/// The ABI table every V4.1-ABI core program is checked against, shared with the other families' MUL1 prefill
+/// (`dense_trellis/v41_core_abi.json`).
+use crate::shared::dense_trellis::mul1_prefill::core_abi;
 
 fn scalar_kind_name(kind: u8) -> &'static str {
     match kind {
@@ -396,7 +382,7 @@ fn parse_manifest_scratch(full: &str, entry: &serde_json::Value) -> Result<HashM
 
 /// Validate every V4.1 dense EXL3 program (`families.dense_trellis_k6.v41_programs`) in a
 /// packaged `PROGRAMS.json` against the engine's own ABI contracts (both `v41_core` Duel C
-/// programs from `testdata/v41_core_abi.json` and `v41_mul1_decode` Duel B fused-decode
+/// programs from `dense_trellis/v41_core_abi.json` and `v41_mul1_decode` Duel B fused-decode
 /// programs from `v41_routes::fused_decode_policy`).
 ///
 /// Manifests without `v41_programs` (and with no `dense_trellis_k6_v41_*` entries) pass through
@@ -821,7 +807,10 @@ pub(crate) mod tests {
                 seen.insert(launch.program);
             }
         }
-        assert_eq!(seen.into_iter().collect::<Vec<_>>(), abi.keys().cloned().collect::<Vec<_>>());
+        // V4.1 runs every program of its own (wo_a) and a subset of the generic MUL1 prefill ones; the shared owner's
+        // test (`shared::dense_trellis::mul1_prefill`) runs every generic one.
+        assert!(seen.iter().all(|program| abi.contains_key(program)), "{seen:?}");
+        assert!(abi.keys().filter(|name| name.contains("wo_a")).all(|name| seen.contains(name)), "{seen:?}");
         // Verify fused-decode launches across 1..=FUSED_DECODE_ROWS match FUSED_DECODE_POINTERS and FUSED_DECODE_SCALARS.
         for matrix in matrices.into_iter().filter(|m| m.fused_decode_policy().is_some()) {
             for rows in [1, 64, 65, v41_routes::FUSED_DECODE_ROWS] {
@@ -1383,7 +1372,9 @@ pub(crate) mod tests {
             Matrix::Dense { k: 2304, n: 5120, bits: 3, side: 1, f32: false },
         ];
         let mut all_entries = entries(&all_matrices, Rows { prefill: 4096, ..Rows::lane(64, Step::Decode) }, 188);
-        assert_eq!(all_entries.len(), 44, "expected 19 Duel C + 25 Duel B V4.1 entries");
+        // 19 Duel C + 25 Duel B entries, and the F32 heads' two generic prefill programs (#1025) the shared table
+        // declares now.
+        assert_eq!(all_entries.len(), 46, "expected 19 Duel C + 25 Duel B V4.1 entries and 2 F32 prefill programs");
         let stems: Vec<String> = all_entries.iter()
             .map(|e| e["name"].as_str().unwrap().strip_prefix(cuteafd_ffi::v41_core::PREFIX).unwrap().to_owned())
             .collect();

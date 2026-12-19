@@ -2,6 +2,8 @@
 use super::{core::CoreInventory, GlmNextConfig};
 use cuteafd_loader_io::{formats::dense_trellis::TrellisSide};
 use cuteafd_loader_placement::{formats::trellis_core::CoreWeightLayout, formats::trellis_core::ProjectionScratchLayout};
+use cuteafd_loader_placement::formats::mul1_prefill::{self, Dense, OwnerLayout, Output, Precision};
+use cuteafd_loader_placement::plan::fitq_prefill::{CorePrefill, Policy};
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,7 +34,12 @@ pub struct CoreRankLayout {
     pub body: Vec<CoreWeightLayout>,
     pub stages: Option<[CoreStageLayout; 2]>,
     pub decode: Option<ProjectionScratchLayout>,
+    /// The prefill slot's exact-chain scratch; `None` where [`Self::mul1_prefill`] runs its matrices.
     pub prefill: Option<ProjectionScratchLayout>,
+    /// SM120 MUL1 prefill (#912 Track 2): one owner runs every matrix of a prefill slot whose body is all MUL1 over
+    /// 128-wide rotations, when the package has the programs. Split-input matrices leave their raw F32 partial in the
+    /// owner's result rows for the exchange.
+    pub mul1_prefill: Option<OwnerLayout>,
     pub target_head: Option<ProjectionScratchLayout>,
     pub draft_head: Option<ProjectionScratchLayout>,
     pub retained_rows: usize,
@@ -56,6 +63,9 @@ impl CoreRankLayout {
         let mut bytes = self.receive_suffix;
         for layout in self.decode.iter().chain(&self.prefill).chain(&self.target_head).chain(&self.draft_head) {
             bytes = bytes.checked_add(layout.bytes()?).context("Flash K6 scratch sum overflow")?;
+        }
+        for owner in &self.mul1_prefill {
+            for (_, owned) in owner.bytes()? { bytes = bytes.checked_add(owned).context("Flash K6 scratch sum overflow")?; }
         }
         if let Some(stages) = &self.stages { for stage in stages {
             bytes = bytes.checked_add(stage.bytes()?).context("Flash K6 stage sum overflow")?;
@@ -83,8 +93,10 @@ impl CoreCharges {
     #[allow(clippy::too_many_arguments)]
     pub fn from_package(cfg: &GlmNextConfig, core: &CoreInventory, layers: usize, ranks: usize,
         owners: Option<&[u8]>, unit: usize, slots: usize, decode_rows: usize,
-        draft_rows: Option<usize>, output_shard: bool, fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+        draft_rows: Option<usize>, output_shard: bool, prefill: CorePrefill, sms: &[usize],
         manifest: &serde_json::Value) -> Result<Self> {
+        let fitq_prefill = prefill.fitq;
+        ensure!(sms.len() >= ranks && sms[..ranks].iter().all(|&sms| sms > 0), "Flash K6 admission needs each rank's SM count");
         ensure!(layers > 0 && layers <= cfg.layers && matches!(ranks, 1 | 2)
             && (1..=4096).contains(&unit) && (1..=4).contains(&slots)
             && (1..=128).contains(&decode_rows)
@@ -245,18 +257,43 @@ impl CoreCharges {
                 .context("Flash K6 retained row overflow")? as u64;
             Ok(vec![row, row, row.checked_mul(2).context("Flash K6 retained row overflow")?])
         };
+        // A body all MUL1 over 128-wide rotations prefills on the shared MUL1 programs where the package has them. A
+        // package without them keeps the exact chain at 16 bits; INT8 has no such fallback.
+        let mut mul1_route = |body: &[CoreWeightLayout], sms: usize| -> Result<Option<OwnerLayout>> {
+            if body.is_empty() || body.iter().any(|w| w.codebook != cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mul1
+                || w.rotation != 128) { return Ok(None); }
+            let matrices = body.iter().map(|w| if w.side == TrellisSide::Input {
+                Dense::new(w.shape[1], w.shape[0], w.width(), 2, Output::RawF32)
+            } else {
+                Dense::new(w.shape[1], w.shape[0], w.width(), 1, Output::Bf16)
+            }).collect::<Result<Vec<_>>>()?;
+            let precision = if prefill.mul1 == Policy::Int8 { Precision::A8 } else { Precision::A16 };
+            let layout = OwnerLayout::new(matrices, unit, sms, precision)?;
+            if !mul1_prefill::package_has(manifest, &layout) {
+                ensure!(precision == Precision::A16, "int8 prefill: the dense trellis package has no MUL1 A8 prefill \
+                    programs for this core; use placement inputs exported with them or set EXL3_PREFILL=exact");
+                return Ok(None);
+            }
+            programs.extend(layout.programs().into_iter().map(|name| format!("dense_trellis_k6_{name}")));
+            Ok(Some(layout))
+        };
         let mut layouts = Vec::new();
         for (rank, body) in bodies.into_iter().enumerate() {
             let active = !body.is_empty() || native_bodies[rank];
             let stages = if !active { None } else { Some([
                 CoreStageLayout::new(cfg, decode_rows, ranks, owned, scratch(rank, true)?)?,
                 CoreStageLayout::new(cfg, unit, ranks, owned, scratch(rank, false)?)?]) };
-            let (decode, prefill) = (projection(&body, decode_rows, false)?, projection(&body, unit, true)?);
+            let mul1_prefill = mul1_route(&body, sms[rank])?;
+            let decode = projection(&body, decode_rows, false)?;
+            let prefill = if mul1_prefill.is_some() { None } else { projection(&body, unit, true)? };
             let target_head = if rank == 0 { head_scratch(decode_rows)? } else { None };
             let draft_head = if rank == 0 { draft_rows.map(head_scratch).transpose()?.flatten() } else { None };
             let mut allocations = Vec::new();
             for layout in decode.iter().chain(&prefill).chain(&target_head).chain(&draft_head) {
                 allocations.extend(layout.storage()?.owners.values().map(|&bytes| bytes as u64));
+            }
+            for owner in &mul1_prefill {
+                allocations.extend(owner.bytes()?.into_iter().map(|(_, bytes)| bytes as u64));
             }
             if let Some(stages) = &stages {
                 allocations.extend(stages.iter().flat_map(|stage|
@@ -267,7 +304,7 @@ impl CoreCharges {
                 for _ in 0..slots { allocations.extend(retained(unit)?); }
             }
             layouts.push(CoreRankLayout {
-                stages, decode, prefill, target_head, draft_head,
+                stages, decode, prefill, mul1_prefill, target_head, draft_head,
                 retained_rows: if !active { 0 } else { retained_rows },
                 allocations, receive_suffix: if split { receive } else { 0 }, body,
             });
@@ -410,7 +447,7 @@ mod tests {
         let p = ProjectionScratchLayout::new(4096, 8192, 64)?;
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(45))?;
         let stage = CoreStageLayout::new(&cfg, 64, 2, false, 4096)?;
-        let rank = CoreRankLayout { body: vec![], stages: Some([stage.clone(), stage.clone()]),
+        let rank = CoreRankLayout { body: vec![], mul1_prefill: None, stages: Some([stage.clone(), stage.clone()]),
             decode: Some(p.clone()), prefill: Some(p.clone()), target_head: Some(p.clone()), draft_head: Some(p.clone()),
             retained_rows: 64 + 3 * 4096, allocations: vec![], receive_suffix: 4 * 3 * 4096 * 4096 * 2 };
         assert_eq!(rank.bytes(4096)?, (4 * p.bytes()? + 2 * stage.bytes()? + rank.receive_suffix
@@ -525,14 +562,14 @@ mod tests {
             manifest
         };
 
-        let exact = cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact;
+        let exact = CorePrefill::EXACT;
         for bits in [6usize, 8] {
             let mul1_core = head_core(bits, Exl3Codebook::Mul1);
             let base = legacy_manifest(bits, "mul1");
             let fused_manifest = with_mul1(base.clone(), bits);
             for (decode_rows, min_saving_mib) in [(64usize, 189.0), (128, 378.0)] {
-                let before = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, 1, None, 4096, 1, decode_rows, None, false, exact, &base)?;
-                let after = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, 1, None, 4096, 1, decode_rows, None, false, exact, &fused_manifest)?;
+                let before = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, 1, None, 4096, 1, decode_rows, None, false, exact, &[188, 188], &base)?;
+                let after = CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, 1, None, 4096, 1, decode_rows, None, false, exact, &[188, 188], &fused_manifest)?;
                 let head = after.ranks[0].target_head.as_ref().unwrap();
                 assert!(head.is_mul1_fused());
                 assert_eq!(after.programs, vec![mul1_decode_full_name(k, n, bits, 1, Mul1Output::F32)]);
@@ -548,13 +585,13 @@ mod tests {
             // MCG head stays strictly on the legacy path even when mul1_programs is present.
             let mcg_core = head_core(bits, Exl3Codebook::Mcg);
             let mcg_manifest = with_mul1(legacy_manifest(bits, "mcg"), bits);
-            let mcg = CoreCharges::from_package(&cfg, &mcg_core, cfg.layers, 1, None, 4096, 1, 64, None, false, exact, &mcg_manifest)?;
+            let mcg = CoreCharges::from_package(&cfg, &mcg_core, cfg.layers, 1, None, 4096, 1, 64, None, false, exact, &[188, 188], &mcg_manifest)?;
             assert!(!mcg.ranks[0].target_head.as_ref().unwrap().is_mul1_fused());
 
             // Drifted mul1_programs entry fails closed (never disguised as a miss).
             let mut bad = fused_manifest.clone();
             bad["programs"].as_array_mut().unwrap().last_mut().unwrap()["geometry"]["mma_mode"] = json!("f16_f16_k128");
-            assert!(CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, 1, None, 4096, 1, 64, None, false, exact, &bad).is_err());
+            assert!(CoreCharges::from_package(&cfg, &mul1_core, cfg.layers, 1, None, 4096, 1, 64, None, false, exact, &[188, 188], &bad).is_err());
         }
         Ok(())
     }

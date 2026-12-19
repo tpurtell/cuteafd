@@ -15,13 +15,10 @@ pub const DECODE_ROWS: usize = 128;
 /// The widest launch of a fused decode program (`v41_mul1_decode`, ABI v16): up to here a row does not depend on the rows
 /// beside it; wider decode steps (`129..=256`) run in bounded `<=128`-row pieces.
 pub const FUSED_DECODE_ROWS: usize = 128;
-pub const MAX_ROWS: usize = 4096;
+pub use cuteafd_loader_placement::formats::mul1_prefill::{Launch, MAX_ROWS};
+use cuteafd_loader_placement::formats::mul1_prefill::{self, align, gemm as prefill, launch, pack, prefill_tiles, Dense, Output, Precision, ALIGN};
 const WO_A_CHUNK_ROWS: usize = 768;
 const WO_A_UNPACKED_MIN_ROWS: usize = 2048;
-const UNPACKED_MIN_ROWS: usize = 1024;
-/// Unpacked weights of one launch, to stay inside L2 with the input.
-const UNPACKED_BAND_BYTES: usize = 64 << 20;
-const ALIGN: usize = 256;
 /// Alignment of fused-decode scratch planes (`x_rot` and `partial`) inside the 64 KiB-aligned shared scratch (`#727`).
 pub const FUSED_DECODE_SCRATCH_ALIGN: usize = cuteafd_core::aligned_device::DEVICE_ALIGN_64K;
 /// Stride per output block in fused decode's `counters` buffer (`_COUNTER_STRIDE_INTS = 64` int32 words = 256 B).
@@ -129,16 +126,6 @@ pub const fn fused_decode_policy(k: usize, n: usize, bits: usize, side: usize, f
     }
 }
 
-/// One program launch. `scratch` places its scratch operands: name, byte offset, bytes. `slice` names the `wo_a` slice
-/// whose payload it reads by itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Launch {
-    pub program: String,
-    pub scalars: Vec<i32>,
-    pub scratch: Vec<(&'static str, usize, usize)>,
-    pub slice: Option<usize>,
-}
-
 pub use cuteafd_loader_placement::families::deepseek_v41::Step;
 
 /// What an owner runs: decode steps of up to `decode` rows with the server's `programs`, and prefill units of up to `prefill`
@@ -157,53 +144,6 @@ impl Rows {
     }
     /// An owner as wide as its server's decode steps, or one that only prefills.
     pub fn lane(rows: usize, step: Step) -> Self { Self::of(rows, step, DecodePrograms::of_server(rows)) }
-}
-
-fn align(bytes: usize) -> usize { bytes.next_multiple_of(ALIGN) }
-
-fn pack<const N: usize>(operands: [(&'static str, usize); N]) -> Vec<(&'static str, usize, usize)> {
-    let mut at = 0;
-    operands.into_iter().map(|(name, bytes)| { let start = at; at += align(bytes); (name, start, bytes) }).collect()
-}
-
-/// Split-K slots the prefill GEMM writes: two per CTA that works on the split last wave.
-fn partial_bytes(k: usize, blocks: usize, rows: usize, tile: usize, sms: usize) -> usize {
-    let (inputs, total) = (k / 128, rows.div_ceil(tile) * blocks);
-    let (waves, tail) = (total / sms, total % sms);
-    let split = if tail == 0 || inputs < 2 { 0 }
-        else if waves == 0 { if 4 * tail < 3 * sms { total } else { 0 } }
-        else if (inputs >= 32 && waves <= 4 && 4 * tail < 3 * sms) || (inputs >= 24 && 2 * tail < sms) { tail }
-        else { 0 };
-    2 * sms.min(split * inputs.min(6)) * tile * 128 * 4
-}
-
-/// The scalar is negative for block-major order.
-fn swizzle(blocks: usize, tiles: usize, sms: usize) -> usize {
-    if blocks <= 12 { blocks.clamp(1, 4) } else { (sms / tiles).clamp(4, 16) }
-}
-
-/// Tile mode (0: 256 rows a tile, 1: 128), swizzle and split-K bytes of the 16-bit prefill GEMM.
-///
-/// Matches SparkInfer's `_v41_routes._prefill_tiles` verbatim (tile mode 2 was removed in `#938`).
-fn prefill_tiles(k: usize, blocks: usize, rows: usize, sms: usize, wo_a: bool) -> (usize, i64, usize) {
-    let (wide, narrow) = (rows.div_ceil(256), rows.div_ceil(128));
-    let partial = partial_bytes(k, blocks, rows, 256, sms);
-    let order = |tiles| -(if wo_a { 8 } else { swizzle(blocks, tiles, sms) } as i64);
-    if rows >= 256 && 5 * (256 * wide - rows) <= rows && wide * blocks >= sms
-        && (k >= 2304 || wo_a || wide * blocks >= 4 * sms)
-        // Never more split-K scratch than tiles of 128 rows can take.
-        && partial <= 2 * sms * 128 * 128 * 4 {
-        return (0, order(wide), partial);
-    }
-    (1, order(narrow), partial_bytes(k, blocks, rows, 128, sms))
-}
-
-/// `(first output block, blocks)` per launch: equal bands, each at most one wave of tiles and the weight budget.
-fn unpacked_bands(k: usize, n: usize, rows: usize, sms: usize) -> Vec<(usize, usize)> {
-    let blocks = n / 128;
-    let most = (sms / rows.div_ceil(256)).min(UNPACKED_BAND_BYTES / (320 * k)).max(1);
-    let count = blocks.div_ceil(blocks.div_ceil(most));
-    (0..blocks).step_by(count).map(|first| (first, count.min(blocks - first))).collect()
 }
 
 /// `wo_a` slices per launch on unpacked weights: two if their tiles fit one wave, else one. 0: another route.
@@ -383,7 +323,7 @@ pub fn scratch_bytes(matrices: &[Matrix], rows: Rows, sms: usize) -> Result<usiz
 }
 
 /// Int32 counters of one owner for `wo_a` and prefill programs. Zeroed once; every launch list leaves them zero.
-pub fn counter_words(sms: usize) -> usize { DECODE_ROWS.max(sms) }
+pub fn counter_words(sms: usize) -> usize { mul1_prefill::counter_words(sms) }
 /// Where the exact programs' pointer table starts behind the prefill/`wo_a` counters.
 pub fn table_offset(sms: usize) -> usize { align(counter_words(sms) * 4) }
 /// Where fused decode's dedicated `zero_on_create`, non-aliased `counters` region starts behind the pointer table.
@@ -409,19 +349,6 @@ pub fn owner_bytes(matrices: &[Matrix], rows: Rows, sms: usize) -> Result<[usize
         cuteafd_core::aligned_device::aligned_64k_raw_bytes(scratch_bytes(matrices, rows, sms)?)?,
         fixed_bytes(matrices, rows, sms),
     ])
-}
-
-fn launch(program: impl Into<String>, scalars: &[usize], scratch: Vec<(&'static str, usize, usize)>) -> Launch {
-    Launch { program: program.into(), scalars: scalars.iter().map(|&value| value as i32).collect(), scratch, slice: None }
-}
-
-/// The 16-bit prefill GEMM over rows its input program just rotated.
-#[allow(clippy::too_many_arguments)]
-fn prefill(program: String, [k, n]: [usize; 2], first: usize, rows: usize, sms: usize, (mode, swizzle, _): (usize, i64, usize),
-    scratch: Vec<(&'static str, usize, usize)>) -> Launch {
-    let mut gemm = launch(program, &[rows, k, n, first, sms, 4 * sms, mode], scratch);
-    gemm.scalars.push(swizzle as i32);
-    gemm
 }
 
 fn wo_a_launches(bits: usize, rows: usize, sms: usize) -> Vec<Launch> {
@@ -458,25 +385,7 @@ fn wo_a_launches(bits: usize, rows: usize, sms: usize) -> Vec<Launch> {
 }
 
 fn dense_launches(k: usize, n: usize, bits: usize, side: usize, rows: usize, sms: usize, f32: bool) -> Vec<Launch> {
-    let (limit, dtype, blocks) = (4 * sms, if f32 { "f32" } else { "bf16" }, n / 128);
-    if rows >= UNPACKED_MIN_ROWS {
-        let bands = unpacked_bands(k, n, rows, sms);
-        // At least 0.6 of the SMs busy per launch.
-        if 5 * blocks * rows.div_ceil(256) >= 3 * sms * bands.len() {
-            let scratch = pack([("a", rows.div_ceil(256) * 640 * k), ("w", bands[0].1 * 320 * k)]);
-            let mut out = vec![launch("v41_staged_ingress", &[rows, k, limit], vec![scratch[0]])];
-            for (first, count) in bands {
-                out.push(launch(format!("v41_mul1_unpack_k{bits}_s{side}"), &[k, n, first, count, 0, limit], vec![scratch[1]]));
-                out.push(launch(format!("v41_prefill_unpacked_{dtype}"),
-                    &[rows, k, first, count, first, blocks, 1, n, limit], scratch.clone()));
-            }
-            return out;
-        }
-    }
-    let tiles = prefill_tiles(k, blocks, rows, sms, false);
-    let scratch = pack([("rot", rows * k * 2), ("partial", tiles.2)]);
-    vec![launch("v41_h128_ingress_bf16", &[rows, k, limit], vec![scratch[0]]),
-        prefill(format!("v41_prefill_a16_k{bits}_s{side}_{dtype}"), [k, n], 0, rows, sms, tiles, scratch)]
+    Dense { k, n, bits, side, output: if f32 { Output::F32 } else { Output::Bf16 } }.launches(rows, sms, Precision::A16)
 }
 
 #[cfg(test)]

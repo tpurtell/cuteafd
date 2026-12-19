@@ -935,13 +935,25 @@ def _abi_names(source, function, arguments):
     defaults = dict(zip([a.arg for a in tree.args.args][::-1], [ast.literal_eval(d) for d in tree.args.defaults][::-1]))
     assigned = {node.targets[0].id: node.value for node in tree.body
                 if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)}
-    call = next(node for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "compile_program")
+    values = {**defaults, **arguments}
+
+    def returned(statements):
+        """The `compile_program` call these arguments reach: through `if` branches on arguments, to the first return."""
+        for node in statements:
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name):
+                if (call := returned(node.body if values.get(node.test.id) else node.orelse)) is not None:
+                    return call
+            elif isinstance(node, ast.Return) and isinstance(node.value, ast.Call):
+                return node.value
+        return None
+
+    call = returned(tree.body)
 
     def name(node):
         if isinstance(node, ast.Name):
             return name(assigned[node.id])
         if isinstance(node, ast.IfExp):
-            return name(node.body if {**defaults, **arguments}[node.test.id] else node.orelse)
+            return name(node.body if values[node.test.id] else node.orelse)
         return node.args[0].value
 
     tables = {keyword.arg: keyword.value.elts for keyword in call.keywords if keyword.arg in ("operands", "scalars")}
@@ -951,16 +963,39 @@ def _abi_names(source, function, arguments):
 def test_v41s_abi_tables_are_what_the_engines_tests_run_on(monkeypatch):
     """The engine's tests build their package from `v41_core_abi.json`. Were it written from the engine's own names, they
     could not see an operand the kernels call something else. CUTEAFD_SPARKINFER_SOURCE_DIR picks another tree than the pin."""
-    table = json.loads((ROOT / "rust/crates/cuteafd-family-deepseek-v41/src/families/deepseek_v41/testdata/v41_core_abi.json")
+    table = json.loads((ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/dense_trellis/v41_core_abi.json")
                        .read_text(encoding="utf-8"))
     kernels = (Path(os.environ.get("CUTEAFD_SPARKINFER_SOURCE_DIR", ROOT / "third_party/sparkinfer"))
                / "b12x/gemm/trellis_linear")
-    programs = load_exporter(monkeypatch)["V41_PROGRAMS"]
-    assert sorted(table) == sorted(programs)
+    exporter = load_exporter(monkeypatch)
+    names = [*exporter["V41_PROGRAMS"], *exporter["mul1_prefill_abi_names"]()]
+    assert sorted(table) == sorted(set(names))
     if not (kernels / "_v41_routes.py").is_file():
         pytest.skip("the pinned SparkInfer has no V4.1 core programs yet")
-    for name, (module, function, arguments) in programs.items():
+    for name in names:
+        module, function, arguments = exporter["_mul1_prefill_program"](name)
         assert _abi_names(kernels / f"{module}.py", function, arguments) == table[name], name
+
+
+def test_mul1_prefill_programs_cover_every_plain_matrix_of_the_wired_families(monkeypatch):
+    """GLM 5.3 Flash and Qwen4 MoE state the generic MUL1 prefill programs their plain matrices run (both precisions; the
+    LM heads take the fused decode programs), on SM120 only; V4.1's own list keeps its order in front."""
+    module = load_exporter(monkeypatch)
+    names, build = module["v41_program_names"], module["v41_programs"]
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", capability_stub(supports_v41_core=True))
+    assert names(("glmf",), 121) == names(("kimik3", "hy4f"), 120) == []
+    qwen = names(("qwen4moe",), 120)
+    assert qwen == module["mul1_prefill_program_names"](("qwen4moe",))
+    assert set(qwen) == {"v41_h128_ingress_bf16", "v41_staged_ingress", "v41_h128_quant_a8", "v41_prefill_unpacked_bf16",
+                         *(f"v41_{kind}_k{bits}_s1{tail}" for bits in (6, 8) for kind, tail in
+                           (("mul1_unpack", ""), ("prefill_a16", "_bf16"), ("prefill_a8", "_bf16")))}
+    glmf = set(names(("glmf",), 120))
+    assert {"v41_prefill_a16_k6_s2_raw_f32", "v41_prefill_a8_k8_s2_raw_f32", "v41_prefill_unpacked_raw_f32",
+            "v41_mul1_unpack_k8_s2"} <= glmf and not any("_f32" in name and "raw" not in name for name in glmf)
+    both = names(("v41", "glmf", "qwen4moe"), 120)
+    assert both[:len(module["V41_PROGRAMS"])] == list(module["V41_PROGRAMS"]) and len(both) == len(set(both))
+    assert set(both) == set(module["V41_PROGRAMS"]) | glmf | set(qwen)
+    assert all(module["_mul1_prefill_program"](name) is not None for name in both)
 
 
 def test_v41_fused_decode_source_abi_matches_engine_contract():

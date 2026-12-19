@@ -181,10 +181,13 @@ export CUTEAFD_FP8_PREFILL="$fp8_prefill"
 # EXL3_PREFILL (GLM Flash, Qwen4 MoE and V4.1 EXL3 checkpoints): auto (default) runs int8 prefill where its
 # quality is checked, which is FITQ: the dense core of the compact trellis views, and the routed experts'
 # prefill units above 128 rows on the package's A8 exports. int8 asks for it, also for V4.1's MUL1 experts, and
-# refuses a package without those exports; exact prefills at 16 bits. The coordinator's plan seals the mode into
-# the Spark workers' selection. Decode stays exact.
+# refuses a package without those exports; exact prefills at 16 bits. part:mode items (parts core, rtx, sparks)
+# ask for the dense core and the routed experts apart, e.g. core:int8,rtx:exact; the engine checks them. The
+# coordinator's plan seals the mode into the Spark workers' selection. Decode stays exact.
 fitq_prefill="$(get EXL3_PREFILL auto)"
-case "$fitq_prefill" in auto|int8|exact) ;; *) release_die "EXL3_PREFILL must be auto, int8 or exact" ;; esac
+exl3_prefill_part='(core|rtx|sparks):(auto|int8|exact)'
+[[ "$fitq_prefill" =~ ^(auto|int8|exact)$ || "$fitq_prefill" =~ ^$exl3_prefill_part(,$exl3_prefill_part)*$ ]] ||
+  release_die "EXL3_PREFILL must be auto, int8 or exact, or part:mode items separated by commas (parts core, rtx and sparks; modes auto, int8 and exact)"
 # The plan gets the same value, so that it refuses and prices what the server will run. auto is its default too.
 exl3_prefill_plan_args=()
 [[ "$fitq_prefill" == auto ]] || exl3_prefill_plan_args=(--exl3-prefill "$fitq_prefill")
@@ -1044,12 +1047,12 @@ done
 ((${#deployment_peers[@]} == 0)) || count_args+=(--deployment-peers "$(IFS=,; echo "${deployment_peers[*]}")")
 spark_memory_samples=""
 restart_stopped=""
-# A checkpoint without int8 prefill is refused before --restart stops anything. The full plan below, which needs
-# the old workers gone, refuses a package without the programs.
-if ((restart)) && [[ "$fitq_prefill" == int8 ]]; then
+# A checkpoint without int8 prefill for a part asked int8 is refused before --restart stops anything. The full
+# plan below, which needs the old workers gone, refuses a package without the programs.
+if ((restart)) && [[ "$fitq_prefill" == *int8* ]]; then
   docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" "${count_command[@]}" plan "$v41_snapshot" \
     --resolve-settings-only --speculator off "${exl3_prefill_plan_args[@]}" >/dev/null ||
-    release_die "EXL3_PREFILL=int8: refused by the plan above; nothing was stopped"
+    release_die "EXL3_PREFILL=$fitq_prefill: refused by the plan above; nothing was stopped"
 fi
 if ((restart && !dry_run)); then
   release_stop_services "$coordinator" "$spark_prefix"
@@ -3711,9 +3714,9 @@ audio_encoder_hash=""
   ((${#deployment_peers[@]} == 0)) || deployment_args+=(--deployment-peers "$(IFS=,; printf '%s' "${deployment_peers[*]}")")
   restart_stopped=""
   previous_csv=""
-  # A checkpoint without int8 prefill is refused before --restart stops anything. The full plan below, which needs
-  # the old workers gone, refuses a package without the programs.
-  if ((restart)) && [[ "$fitq_prefill" == int8 ]]; then release_kv_record_check "EXL3_PREFILL=int8"; fi
+  # A checkpoint without int8 prefill for a part asked int8 is refused before --restart stops anything. The full
+  # plan below, which needs the old workers gone, refuses a package without the programs.
+  if ((restart)) && [[ "$fitq_prefill" == *int8* ]]; then release_kv_record_check "EXL3_PREFILL=$fitq_prefill"; fi
   if ((restart && !dry_run)); then
     if ((configured_ranks > 0)); then
       # Capture the previous coordinator's --peers and --engram-peers BEFORE removing the
