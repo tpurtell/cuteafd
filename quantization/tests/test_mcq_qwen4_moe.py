@@ -298,12 +298,15 @@ else:
                 run()
         assert run()["status"] == "pilot"
 
-    def test_the_calculated_working_set_covers_the_measured_peak():
-        """Qwen4-35B-A3B on an RTX PRO 6000 (#853): 1,898,800 rows, 4 workers, 29,157,890,560 bytes allocated."""
+    def test_the_calculated_working_set_covers_the_measured_peaks():
+        """Qwen4-35B-A3B, 1,898,800 rows. Larger of GB10 and Max-Q (#1012), then four-worker RTX (#853)."""
+        measured = {1: 26_377_775_104, 2: 28_066_246_144, 4: 29_157_890_560}
         layer = SimpleNamespace(tokens=lambda unit: 1_898_800, width=2048, ple=None, config=SimpleNamespace(
             moe_intermediate_size=512, hc_count=4, num_experts_per_tok=8, ngram_size=3, heads_per_ngram=8))
-        calculated = sum(qwen4_moe.Adapter.working_set(layer, 4)["device"].values())
-        assert 1 <= calculated / 29_157_890_560 < 1.1
+        for workers, peak in measured.items():
+            device = qwen4_moe.Adapter.working_set(layer, workers)["device"]
+            assert 1 <= sum(device.values()) / peak < 1.1, workers
+            assert device["gate_up"] == (workers + 1) * (8 << 20)
 
     # 1. What the checkpoint holds.
     def test_units_modules_and_the_core_keep_list_follow_the_engine_contract(adapter):

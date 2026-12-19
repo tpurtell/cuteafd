@@ -408,9 +408,27 @@ def test_the_dsa_witness_joins_consecutive_windows_of_one_heldout_record():
     assert glm5_flash._joined_windows(skipped, 2052) is None
 
 
-def test_the_calculated_working_set_covers_the_measured_peak():
-    """GLM-5.3-Flash on an RTX PRO 6000 (#853): 1,842,467 rows, 4 workers, 74,887,126,528 bytes allocated."""
-    layer = SimpleNamespace(tokens=lambda unit: 1_842_467, width=4096,
-                                  config=dict(hc_mult=4, moe_intermediate_size=2048))
-    calculated = sum(glm5_flash.Adapter.working_set(layer, 4)["device"].values())
-    assert 1 <= calculated / 74_887_126_528 < 1.1
+def test_routed_core_bytes_match_the_materialized_blocks(adapter, tmp_path):
+    sizes = []
+    for unit in adapter.units():
+        if adapter.expert_groups(unit) is None:
+            continue
+        core = adapter.read_plan(unit)[0]
+        with adapter.source.open([core], tmp_path / unit) as prefetcher:
+            with prefetcher.take(core.id) as lease:
+                block = adapter.build(unit, lease.tensors, SimpleNamespace(device=torch.device("cpu")))
+                sizes.append(sum(t.nbytes for t in block.state_dict().values() if not t.is_meta))
+    assert adapter._routed_core_bytes() == max(sizes)
+
+
+def test_the_calculated_working_set_covers_the_measured_peaks():
+    """GLM-5.3-Flash, 1,842,467 rows. Larger of GB10 and Max-Q (#1012), then four-worker RTX (#853)."""
+    measured = {1: 57_610_224_128, 2: 66_011_411_456, 4: 74_887_126_528}
+    layer = SimpleNamespace(tokens=lambda unit: 1_842_467, width=4096, _routed_core_bytes=lambda: 329_959_256,
+                            config=dict(hc_mult=4, moe_intermediate_size=2048))
+    for workers, peak in measured.items():
+        device = glm5_flash.Adapter.working_set(layer, workers)["device"]
+        assert 1 <= sum(device.values()) / peak < 1.1, workers
+        assert device["gate_up"] == (workers + 1) * (64 << 20)
+    # At four workers the default 80% share of the RTX in #853 must still admit the layer.
+    assert sum(device.values()) <= 81_576_276_787

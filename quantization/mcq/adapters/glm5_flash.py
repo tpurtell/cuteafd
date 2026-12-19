@@ -25,9 +25,10 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
-from .. import calibrate, encode, kda, source as sourcing
+from .. import calibrate, kda, source as sourcing
 from ..fork import REPOSITORY, fork_module
 from . import Module
+from ._working_set import bf16_swiglu_bytes
 
 PREFIX = "model.language_model."
 PARTS = ("gate_proj", "up_proj", "down_proj")
@@ -396,6 +397,19 @@ class Adapter:
                              f"missing={sorted(expected.keys() - actual.keys())[:4]} "
                              f"extra={sorted(actual.keys() - expected.keys())[:4]} shape={wrong[:4]}")
 
+    def _routed_core_bytes(self):
+        """Largest resident block during expert fitting. The probe visits all kinds even for a pilot."""
+        sizes = {unit: 0 for unit in self._all if self.expert_groups(unit) is not None}
+        for name, unit in self._owners.items():
+            if unit not in sizes or self._roles[name] in ("expert", "drafter") or name.endswith(".shared_head.norm.weight"):
+                continue
+            # Match GlmFlashBF16Source.materialize_block's keep-in-FP32 policy.
+            extent = self.inventory[name]
+            widen = extent.dtype == "BF16" and any(key in name for key in (
+                "conv1d", "dt_bias", "A_log", "e_score_correction_bias"))
+            sizes[unit] += extent.nbytes * (2 if widen else 1)
+        return max(sizes.values(), default=0)
+
     def working_set(self, workers):
         """Peak owners by name, from geometry: device bytes of a routed layer and local disk bytes."""
         tokens, width, streams = self.tokens("embed"), self.width, self.config["hc_mult"]
@@ -403,8 +417,9 @@ class Adapter:
         edge = tokens * streams * width * 2
         device = dict(input_bank=tokens * width * 2, output_sum=tokens * width * 4,
                       routes=tokens * 2 * 8 * (4 + 8 + 8 + 8 + 4 + 4),
-                      **encode.group_bytes(width, intermediate, workers=workers, group_size=GROUP_SIZE,
-                                           chunk_rows=CHUNK_ROWS))
+                      core=self._routed_core_bytes(),
+                      **bf16_swiglu_bytes(width, intermediate, workers=workers, group_size=GROUP_SIZE,
+                                         chunk_rows=CHUNK_ROWS))
         # A dense layer's attention output and MLP input of every record (a routed one's MLP input is the input bank, and its
         # attention output waits in host memory where that fits); the core Hessians are fed during the forward.
         disk = dict(edge=2 * edge, scratch=2 * tokens * width * 2)

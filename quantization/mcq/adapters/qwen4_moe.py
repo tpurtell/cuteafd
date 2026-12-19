@@ -45,9 +45,10 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
-from .. import calibrate, encode, source as sourcing
+from .. import calibrate, source as sourcing
 from ..fork import REPOSITORY
 from . import Module, Stored
+from ._working_set import bf16_swiglu_bytes
 
 PREFIX = "model.language_model."
 MTP = "mtp."
@@ -769,8 +770,8 @@ class Adapter:
                       # each record's routes from its recording forward (int64 ids, FP32 weights, int32
                       # candidates, FP32 candidate weights), held until the bank takes them
                       recorded_routes=tokens * c.num_experts_per_tok * (8 + 4 + 4 + 4),
-                      **encode.group_bytes(width, intermediate, workers=workers, group_size=GROUP_SIZE,
-                                           chunk_rows=CHUNK_ROWS))
+                      **bf16_swiglu_bytes(width, intermediate, workers=workers, group_size=GROUP_SIZE,
+                                         chunk_rows=CHUNK_ROWS))
         heads = (c.ngram_size - 1) * c.heads_per_ngram
         host = {} if self.ple is None else dict(
             ple_rows=tokens * heads * (c.ple_embed_dim // heads * 2 + 2 * 8))
