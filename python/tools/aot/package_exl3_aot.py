@@ -132,7 +132,9 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 spark = manifest['role'] == 'spark'
                 act = meta.get('activation', 'silu')
                 valid_act = (
-                    (act == 'silu' and meta.get('swiglu_limit') is None)
+                    (act == 'silu' and meta.get('swiglu_limit') == swiglu_limit(manifest['geometry'])
+                     and (manifest['geometry'] == 'qwen4moe' or (
+                         manifest['geometry'] == 'glmf' and not spark and srow == 4)))
                     or (
                         not spark
                         and act == 'clamped_relu2'
@@ -155,6 +157,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             if q and meta['capacity'] > 128:
                 layout = directory.rsplit('/', 1)[0]
                 identity = tuple(meta[k] for k in ('bits', 'intermediate', 'experts', 'top_k', 'output_dtype'))
+                identity += (meta.get('activation', 'silu'), meta.get('swiglu_limit'))
                 q_twins.setdefault((layout, meta['capacity']), {})[meta.get('activations', 'a16')] = identity
             if q and (
                     meta.get('input_format', 'bf16') != 'bf16'):
@@ -2108,6 +2111,8 @@ def build(args: argparse.Namespace) -> None:
     q_a8 = getattr(args, 'fitq_q_a8', False)
     if q_a8 and not q:
         raise ValueError('--fitq-q-a8 requires a FITQ Q pair')
+    if q_a8 and geometry == 'glmf' and (args.role != 'coordinator' or srow != 4):
+        raise ValueError('--fitq-q-a8 for GLM Flash requires SM120 coordinator and FP32 row scales')
     if q_a8 and args.role == 'spark' and activation(geometry) in UNGATED_ACTIVATIONS:
         raise ValueError(
             f'--fitq-q-a8 is unsupported on Spark for ungated {geometry} '

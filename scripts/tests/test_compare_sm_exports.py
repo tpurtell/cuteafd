@@ -2665,6 +2665,22 @@ def test_fitq_q_exports_a8_only_with_its_flag(monkeypatch, tmp_path, bits, q_a8,
     assert sorted(construction for _, construction in recorded) == sorted(shipped)
 
 
+@pytest.mark.parametrize("q_a8", [False, True])
+def test_glmf_fitq_q_prefill_preserves_clamp_in_both_exporters(monkeypatch, tmp_path, q_a8):
+    extra = ["--geometry", "glmf", "--bits", "2020,2030", "--capacities", "128,1024,4096",
+             "--role", "coordinator", "--codebook", "fitq", "--fitq-srow-bytes", "4",
+             *(["--fitq-q-a8"] if q_a8 else [])]
+    package = _fitq_package()
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+    assert sorted(spec for _, spec in recorded) == sorted(_shipped_exl3(monkeypatch, package, extra, tmp_path))
+    siblings = [json.loads(spec) for target, spec in recorded if target.endswith("-a8")]
+    assert len(siblings) == (4 if q_a8 else 0)
+    for width, experts, rows, topk, dtype, bits, options in siblings:
+        assert width in (1024, 2048) and rows in (1024, 4096)
+        assert (experts, topk, dtype) == (288, 8, "fp32")
+        assert options["swiglu_limit"] == 10.0 and options["broadcast_suh"] is True
+
+
 def test_fitq_q_a8_needs_a_q_pair(monkeypatch, tmp_path):
     extra = [*_placement_extra("exl3/exl3-qwen4moe-k4q4k6-fitq"), "--fitq-q-a8"]
     with pytest.raises(ValueError, match="requires a FITQ Q pair"):

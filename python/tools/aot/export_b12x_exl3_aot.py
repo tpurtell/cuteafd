@@ -558,10 +558,16 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                     caps.require_routed_ungated_clamped_relu2_fitq()
                 if not broadcast_suh:
                     raise ValueError("FITQ Q WS A8 requires one SUH for every expert (no PerExpertGU)")
-                valid_act = (
-                    (activation == "silu" and swiglu_limit is None)
-                    or (activation == "clamped_relu2" and swiglu_limit is not None)
-                )
+                # GLM Flash uses the same gated WS kernel as Qwen4, with
+                # the gate/up input clamp enabled before SiLU (#828).
+                glm_flash = (hidden, experts, topk) == (4096, 288, 8) and intermediate in (2048, 1024)
+                if glm_flash:
+                    valid_act = activation == "silu" and swiglu_limit == 10.0 and fitq_srow_bytes == 4
+                else:
+                    valid_act = (
+                        (activation == "silu" and swiglu_limit is None)
+                        or (activation == "clamped_relu2" and swiglu_limit is not None)
+                    )
                 if capacity <= 128 or output_dtype != "fp32" or route_block != 64 or not valid_act:
                     raise ValueError(
                         "FITQ Q WS A8 requires FP32 SiLU or clamped_relu2 coordinator prefill with route block 64"

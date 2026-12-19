@@ -241,8 +241,7 @@ class PackageProfileTests(unittest.TestCase):
                                  'unexpected option consumed by the fake export')
             if 'fitq_srow_bytes' in options:
                 meta['fitq_srow_bytes'] = options['fitq_srow_bytes']
-            if 'swiglu_limit' in options:
-                meta['swiglu_limit'] = options['swiglu_limit']
+            meta['swiglu_limit'] = options.get('swiglu_limit', 10.0)
             if 'activation' in options:
                 meta['activation'] = options['activation']
             if 'fc2_dtype' in options:
@@ -2290,6 +2289,40 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertFalse(any(call.kwargs.get('warp_specialized') for call in calls))
                 self.caps.require_routed_fitq_q_a8.assert_not_called()
                 package.verify(out)
+
+    def test_glmf_fitq_q_a8_requires_the_coordinator_clamp_and_fp32_scales(self):
+        for bits in ((2020, 2030), (2030, 4), (2030, 10235)):
+            with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
+                out, manifest, calls, _ = self.build_fixture(
+                    Path(root), 'coordinator', bits, geometry='glmf', capacities=(128, 1024, 4096),
+                    codebook='fitq', fitq_q_a8=True)
+                self.assertEqual(package.verify(out)['fitq_srow_bytes'], 4)
+                self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
+                                 {f'rtx-tp{tp}/m{m}-a8' for tp in (1, 2) for m in (1024, 4096)})
+                for call in calls:
+                    self.assertEqual(call.kwargs.get('swiglu_limit', 10.0), 10.0)
+                    if call.kwargs.get('activations') == 'a8':
+                        self.assertTrue(call.kwargs['broadcast_suh'])
+                        self.assertEqual(call.kwargs['route_block'], 64)
+                for suffix, limit, error in (('-a8', None, 'in its coordinator form'),
+                                             ('-a8', 7.0, 'in its coordinator form'),
+                                             ('', None, 'matched A16 and A8 siblings')):
+                    path = out / f'rtx-tp2/m1024{suffix}/v41_exl3.json'
+                    original = path.read_bytes()
+                    path.write_text(json.dumps({**json.loads(original), 'swiglu_limit': limit}))
+                    manifest['files'][str(path.relative_to(out))] = {
+                        'bytes': path.stat().st_size, 'sha256': package.digest(path)}
+                    (out / 'manifest.json').write_text(json.dumps(manifest))
+                    with self.assertRaisesRegex(ValueError, error):
+                        package.verify(out)
+                    path.write_bytes(original)
+                    manifest['files'][str(path.relative_to(out))] = {
+                        'bytes': path.stat().st_size, 'sha256': package.digest(path)}
+        for role, scale_bytes in (('coordinator', 2), ('spark', 4)):
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as root:
+                with self.assertRaisesRegex(ValueError, 'SM120 coordinator and FP32 row scales'):
+                    self.build_fixture(Path(root), role, (2020, 2030), geometry='glmf', capacities=(1024,),
+                                       codebook='fitq', fitq_q_a8=True, fitq_srow_bytes=scale_bytes)
 
     def test_qwen4moe_fitq_q_packages_add_only_coordinator_ws_a8_prefill(self):
         capacities = (1, 16, 80, 128, 256, 1024, 4096)
