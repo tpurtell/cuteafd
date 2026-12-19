@@ -9,9 +9,9 @@ use crate::shared::{
     prefix::{cuda_copy::range, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle},
     qwen::scheduler,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
-    prefix::OpenPageRows, GqaRowKvLayout, GqaRowServingLayout, KvRecords, KvSplit, PrefixIdentity,
+    prefix::OpenPageRows, KvRecords, KvSplit, PrefixIdentity,
 };
 use cuteafd_engine::prefix::{
     BoxError, DraftPageAttachment, DraftPageId, FamilyLayout, MarkSlot, MarkStore, PrefixCache,
@@ -52,14 +52,6 @@ impl scheduler::Placement for Placement {
     }
     fn spans(&self) -> &[cuteafd_core::MediaSpan] {
         &self.media_spans
-    }
-}
-
-fn dsa_kv_record(layout: GqaRowServingLayout) -> Result<GqaRowKvLayout> {
-    match layout {
-        GqaRowServingLayout::Fp8 => Ok(GqaRowKvLayout::Fp8),
-        GqaRowServingLayout::Bf16 => Ok(GqaRowKvLayout::Bf16),
-        other => bail!("NemoChonk DSA KV layout {} unsupported in prefix identity", other.label()),
     }
 }
 
@@ -132,11 +124,7 @@ pub fn family_layout(
     };
     let identity = PrefixIdentity::new(
         "nemochonk_gdp_f32_v1",
-        KvRecords::GqaRows {
-            layout: dsa_kv_record(dsa_kv)?,
-            kv_heads: cfg.n_kv_heads,
-            head_dim: cfg.head_dim,
-        },
+        KvRecords::gqa_serving_rows(dsa_kv, cfg.n_kv_heads, cfg.head_dim),
     )
     .with_split(split)
     .with_geometry(&[mode_tag, cfg.dsa.topk as u64]);
@@ -250,7 +238,7 @@ impl<'a> NemoChonkPrefix<'a> {
                 "NemoChonk MTP pages differ from target DSA pool"
             );
             layout.draft_page_bytes = mtp.page_bytes();
-            identity = identity.with_draft(Some(mtp.draft_records(cfg)));
+            identity = identity.with_draft(Some(mtp.draft_records()));
         }
         let library = gdp[0].stream.device.library;
         let copies = PrefixCopies::new(library, readers)?;
@@ -547,7 +535,10 @@ mod tests {
     #[test]
     fn family_layout_matches_planned_rank_geometry() -> Result<()> {
         let cfg = nano_config();
-        for dsa_kv in [GqaRowServingLayout::Fp8, GqaRowServingLayout::Bf16] {
+        for dsa_kv in [
+            GqaRowServingLayout::Fp8, GqaRowServingLayout::Bf16, GqaRowServingLayout::I8,
+            GqaRowServingLayout::I8I4, GqaRowServingLayout::I4,
+        ] {
             let kv = NemoChonkKvFormats {
                 dsa: dsa_kv,
                 draft: GqaPlaneKvLayout::Bf16,
@@ -564,11 +555,18 @@ mod tests {
             let with_bf16_draft = id_orig.with_draft(Some(super::super::mtp::draft_records_for(
                 &cfg,
                 GqaPlaneKvLayout::Bf16,
-            )?));
+            )));
             let with_fp8_draft = id_orig.with_draft(Some(super::super::mtp::draft_records_for(
                 &cfg,
                 GqaPlaneKvLayout::Fp8,
-            )?));
+            )));
+            let with_i8_draft = id_orig.with_draft(Some(super::super::mtp::draft_records_for(
+                &cfg,
+                GqaPlaneKvLayout::I8,
+            )));
+            assert!(id_orig.to_string().contains(&format!("gqa_rows-{}-v1[1x256]", dsa_kv.label())));
+            assert_ne!(with_i8_draft, with_bf16_draft);
+            assert_ne!(with_i8_draft, with_fp8_draft);
             assert_ne!(id_orig, with_bf16_draft);
             assert_ne!(with_bf16_draft, with_fp8_draft);
             assert!(

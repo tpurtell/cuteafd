@@ -42,7 +42,7 @@ use crate::shared::{
     token_io::{DeviceLogits, TokenEmbedding},
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{DraftRecords, DraftSpecies, GqaPlaneKvLayout, GqaRowKvLayout, KvRecords};
+use cuteafd_core::{DraftRecords, DraftSpecies, GqaPlaneKvLayout, GqaRowServingLayout, KvRecords};
 use cuteafd_engine::{
     media::{MediaChunk, RequestMedia},
     prefix::{DraftPageAttachment, DraftPageId, TailCopy},
@@ -209,36 +209,18 @@ impl PageOrder for Backing<'_> {
     }
 }
 
-/// Map the NemoChonk draft KV CLI option (`GqaPlaneKvLayout`) onto the row-packed
-/// DSA KV layout (`GqaRowKvLayout`) actually written by `NemoChonkKvCacheWrite` and
-/// copied as contiguous row prefixes in `Backing::enqueue`.
-pub fn draft_kv_row_layout(draft_kv: GqaPlaneKvLayout) -> Result<GqaRowKvLayout> {
-    match draft_kv {
-        GqaPlaneKvLayout::Bf16 => Ok(GqaRowKvLayout::Bf16),
-        GqaPlaneKvLayout::Fp8 => Ok(GqaRowKvLayout::Fp8),
-        other => anyhow::bail!(
-            "NemoChonk MTP draft KV layout {} unsupported in prefix identity (expected bf16 or fp8)",
-            other.label()
-        ),
-    }
-}
-
-/// Published prefix-cache draft identity for NemoChonk native MTP (row-packed DSA KV).
-pub fn draft_records_for(cfg: &NemoChonkConfig, draft_kv: GqaPlaneKvLayout) -> Result<DraftRecords> {
-    Ok(DraftRecords::new(
+/// Published prefix identity uses the same row layout as the draft loader.
+pub fn draft_records_for(cfg: &NemoChonkConfig, draft_kv: GqaPlaneKvLayout) -> DraftRecords {
+    DraftRecords::new(
         DraftSpecies::NativeMtp,
-        KvRecords::GqaRows {
-            layout: draft_kv_row_layout(draft_kv)?,
-            kv_heads: cfg.n_kv_heads,
-            head_dim: cfg.head_dim,
-        },
-    ))
+        KvRecords::gqa_serving_rows(cache::mtp_kv_row_layout(draft_kv), cfg.n_kv_heads, cfg.head_dim),
+    )
 }
 
 /// Shared NextN draft page pool over `Backing<'a>` (shared between `NemoChonkMtp` and `NemoChonkPrefix`).
 pub struct MtpPages<'a> {
     cache: NextnCache<Backing<'a>>,
-    draft_row: GqaRowKvLayout,
+    records: DraftRecords,
 }
 
 impl<'a> MtpPages<'a> {
@@ -252,10 +234,16 @@ impl<'a> MtpPages<'a> {
         step_rows: usize,
         stream: Rc<Stream<'a>>,
     ) -> Result<Self> {
-        let draft_row = draft_kv_row_layout(draft_kv)?;
+        let draft_row = cache::mtp_kv_row_layout(draft_kv);
         let planned = cache::MtpPages::new(cfg, draft_kv)?
             .context("NemoChonk MTP pages requested without mtp config in params.json")?;
         let kv_page = usize::try_from(planned.kv_page_bytes())?;
+        let program = super::programs::kv_format_draft(draft_kv)?;
+        ensure!(
+            kv_page == program.page_bytes(PAGE)?,
+            "NemoChonk MTP loader page {kv_page} B differs from {} writer/reader ABI",
+            program.as_str()
+        );
         let indexer_page = usize::try_from(planned.indexer_page_bytes())?;
         let sidecar = usize::try_from(planned.sidecar_bytes)?;
         let page = usize::try_from(planned.page_bytes())?;
@@ -296,7 +284,7 @@ impl<'a> MtpPages<'a> {
         };
         Ok(Self {
             cache: NextnCache::new(table, backing),
-            draft_row,
+            records: draft_records_for(cfg, draft_kv),
         })
     }
 
@@ -348,15 +336,8 @@ impl<'a> MtpPages<'a> {
         self.backing().sidecar(page)
     }
 
-    pub fn draft_records(&self, cfg: &NemoChonkConfig) -> DraftRecords {
-        DraftRecords::new(
-            DraftSpecies::NativeMtp,
-            KvRecords::GqaRows {
-                layout: self.draft_row,
-                kv_heads: cfg.n_kv_heads,
-                head_dim: cfg.head_dim,
-            },
-        )
+    pub fn draft_records(&self) -> DraftRecords {
+        self.records
     }
 
     pub fn reset(&self, slot: usize) -> Result<()> {
@@ -389,7 +370,7 @@ impl<'a> MtpPages<'a> {
     }
 }
 
-fn layout_identity(cfg: &NemoChonkConfig, draft_row: GqaRowKvLayout, pool_pages: usize) -> u64 {
+fn layout_identity(cfg: &NemoChonkConfig, draft_row: GqaRowServingLayout, pool_pages: usize) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (
@@ -1696,8 +1677,9 @@ mod tests {
 
     #[test]
     fn draft_records_publish_row_packed_gqa_rows_identity() -> Result<()> {
+        use cuteafd_core::GqaRowKvLayout;
         let cfg = crate::families::nemochonk::options::tests::nano_config();
-        let bf16 = draft_records_for(&cfg, GqaPlaneKvLayout::Bf16)?;
+        let bf16 = draft_records_for(&cfg, GqaPlaneKvLayout::Bf16);
         assert_eq!(
             bf16,
             DraftRecords::new(
@@ -1709,7 +1691,7 @@ mod tests {
                 },
             )
         );
-        let fp8 = draft_records_for(&cfg, GqaPlaneKvLayout::Fp8)?;
+        let fp8 = draft_records_for(&cfg, GqaPlaneKvLayout::Fp8);
         assert_eq!(
             fp8,
             DraftRecords::new(
@@ -1725,10 +1707,10 @@ mod tests {
         assert_eq!(bf16.to_string(), "native_mtp:gqa_rows-bf16-v1[1x256]");
         assert_eq!(fp8.to_string(), "native_mtp:gqa_rows-fp8-v1[1x256]");
         assert!(!bf16.to_string().contains("gqa_planes"), "got {bf16}");
-        assert!(
-            draft_records_for(&cfg, GqaPlaneKvLayout::I8).is_err(),
-            "unsupported i8 draft KV must fail closed"
-        );
+        let i8 = draft_records_for(&cfg, GqaPlaneKvLayout::I8);
+        assert_eq!(i8.to_string(), "native_mtp:gqa_rows-i8-v1[1x256]");
+        assert_ne!(i8, fp8);
+        assert_ne!(i8, bf16);
         Ok(())
     }
 

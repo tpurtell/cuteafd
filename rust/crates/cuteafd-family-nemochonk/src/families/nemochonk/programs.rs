@@ -31,7 +31,7 @@ use cuteafd_ffi::{
 };
 use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
 use cuteafd_loader_nemochonk::families::nemochonk::{
-    config::{CoreNumericsMode, NemoChonkConfig},
+    cache, config::{CoreNumericsMode, NemoChonkConfig},
     core, weights, workspace,
 };
 use cuteafd_loader_placement::{
@@ -69,10 +69,14 @@ pub fn geometry(cfg: &NemoChonkConfig, ranks: usize) -> Result<NemoChonkGeometry
     Ok(geom)
 }
 
+/// Physical program ABI only. The serving capability gate remains independent.
 pub fn kv_format_dsa(layout: GqaRowServingLayout) -> Result<NemoChonkKvFormat> {
     match layout {
         GqaRowServingLayout::Fp8 => Ok(NemoChonkKvFormat::Fp8),
         GqaRowServingLayout::Bf16 => Ok(NemoChonkKvFormat::Bf16),
+        GqaRowServingLayout::I8 => Ok(NemoChonkKvFormat::I8),
+        GqaRowServingLayout::I8I4 => Ok(NemoChonkKvFormat::I8I4),
+        GqaRowServingLayout::I4 => Ok(NemoChonkKvFormat::I4),
         other => bail!(
             "NemoChonk DSA KV format {} has no AOT writer/attention program yet",
             other.label()
@@ -81,14 +85,7 @@ pub fn kv_format_dsa(layout: GqaRowServingLayout) -> Result<NemoChonkKvFormat> {
 }
 
 pub fn kv_format_draft(layout: GqaPlaneKvLayout) -> Result<NemoChonkKvFormat> {
-    match layout {
-        GqaPlaneKvLayout::Fp8 => Ok(NemoChonkKvFormat::Fp8),
-        GqaPlaneKvLayout::Bf16 => Ok(NemoChonkKvFormat::Bf16),
-        other => bail!(
-            "NemoChonk MTP KV format {} has no AOT writer/attention program yet",
-            other.label()
-        ),
-    }
+    kv_format_dsa(cache::mtp_kv_row_layout(layout))
 }
 
 pub fn ffi_core_view(mode: CoreNumericsMode) -> NemoChonkCoreView {
@@ -1000,6 +997,40 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: options::Args,
+    }
+
+    #[test]
+    fn k1_programs_pair_each_writer_with_the_native_sparse_reader() -> Result<()> {
+        let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])?.args;
+        for (cfg, heads, sparks) in [(nano_config(), 16, 0), (options::tests::flash_config(), 32, 2)] {
+            let mut resolved = options::resolve(&args, &cfg, true, sparks)?;
+            // Exercise internal binding below the public capability check.
+            resolved.kv.draft = GqaPlaneKvLayout::I8;
+            let pages = cache::MtpPages::new(&cfg, resolved.kv.draft)?.unwrap();
+            assert_eq!(pages.kv_page_bytes(), 544 * 64);
+            for (layout, tag, bytes) in [
+                (GqaRowServingLayout::I8, "i8", 544),
+                (GqaRowServingLayout::I8I4, "i8_i4", 416),
+                (GqaRowServingLayout::I4, "i4", 288),
+            ] {
+                resolved.kv.dsa = layout;
+                assert_eq!(kv_format_dsa(layout)?.row_bytes(), bytes);
+                for rows in [64, 128] {
+                    resolved.decode_rows = rows;
+                    let names = required_program_names(&cfg, &resolved)?;
+                    for format in [tag, "i8"] {
+                        assert!(names.contains(&format!("nemochonk_kv_cache_write_{format}_p64_i64")));
+                        assert!(names.contains(&format!("nemochonk_sparse_mqa_{format}_decode_h{heads}_m{rows}")));
+                    }
+                    assert!(names.contains(&format!("nemochonk_sparse_mqa_{tag}_prefill_h{heads}_m4096")));
+                    assert_eq!(names.iter().filter(|n| n.starts_with("nemochonk_sparse_mqa_")).count(),
+                        if tag == "i8" { 2 } else { 3 });
+                }
+            }
+            resolved.kv.dsa = GqaRowServingLayout::I8I4m;
+            assert!(required_program_names(&cfg, &resolved).is_err());
+        }
+        Ok(())
     }
 
     #[test]

@@ -400,7 +400,13 @@ impl DsaPageLayout {
         );
         let dsa = DsaPages::new(cfg, rank, ranks, kv_layout)?;
         let kv_row_bytes = usize::try_from(dsa.kv_record_bytes)?;
-        let kv_page_bytes = kv_row_bytes * PAGE_SIZE;
+        let program = super::programs::kv_format_dsa(kv_layout)?;
+        ensure!(
+            kv_row_bytes == program.row_bytes(),
+            "NemoChonk DSA loader row {kv_row_bytes} B differs from {} writer/reader ABI",
+            program.as_str()
+        );
+        let kv_page_bytes = program.page_bytes(PAGE_SIZE)?;
         let idx_page_bytes = usize::try_from(dsa.indexer_record_bytes)? * PAGE_SIZE;
         ensure!(
             idx_page_bytes == INDEX_PAGE_BYTES,

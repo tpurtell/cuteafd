@@ -143,6 +143,15 @@ pub fn dsa_kv_record_bytes(
     }
 }
 
+/// Native MTP accepts a plane-format option but writes contiguous DSA rows.
+pub const fn mtp_kv_row_layout(layout: GqaPlaneKvLayout) -> GqaRowServingLayout {
+    match layout {
+        GqaPlaneKvLayout::Bf16 => GqaRowServingLayout::Bf16,
+        GqaPlaneKvLayout::Fp8 => GqaRowServingLayout::Fp8,
+        GqaPlaneKvLayout::I8 => GqaRowServingLayout::I8,
+    }
+}
+
 /// Bytes per token of one MTP drafter DSA KV row (excluding the FP8 indexer key):
 /// `bf16` default = 1,024 B, `fp8` = 528 B, `i8` = 544 B for `1 x 256`.
 pub fn mtp_kv_record_bytes(
@@ -150,12 +159,7 @@ pub fn mtp_kv_record_bytes(
     kv_heads: usize,
     head_dim: usize,
 ) -> Result<u64> {
-    let row_layout = match layout {
-        GqaPlaneKvLayout::Bf16 => GqaRowServingLayout::Bf16,
-        GqaPlaneKvLayout::Fp8 => GqaRowServingLayout::Fp8,
-        GqaPlaneKvLayout::I8 => GqaRowServingLayout::I8,
-    };
-    dsa_kv_record_bytes(row_layout, kv_heads, head_dim)
+    dsa_kv_record_bytes(mtp_kv_row_layout(layout), kv_heads, head_dim)
 }
 
 /// Bytes per token of one FP8 DSA indexer key record: `head_dim` E4M3 bytes + 4 B FP32 scale (= 132 B).
