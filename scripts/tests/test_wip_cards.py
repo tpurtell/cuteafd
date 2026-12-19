@@ -2639,8 +2639,11 @@ def test_wip_sh_direct_1spark_and_multispark_across_families(tmp_path):
     )
 
 
-def test_nemochonk_qualification_cards():
-    names = ['nemochonk-nano-mxfp4-min', 'nemochonk-nano-mxfp4-max']
+@pytest.mark.parametrize('variant', ['nano', 'flash'])
+def test_nemochonk_qualification_cards(variant, tmp_path, monkeypatch):
+    monkeypatch.setenv('HF_HOME', str(tmp_path))
+    monkeypatch.setenv('CUTEAFD_NAMESPACE_ROOT', str(tmp_path / 'namespace'))
+    names = [f'nemochonk-{variant}-mxfp4-{size}' for size in ('min', 'max')]
     entries = cards.load_cards(ROOT / 'scripts/bench/kits/gate', names)
     for entry, name in zip(entries, names):
         assert entry['family'] == 'nemochonk'
@@ -2648,14 +2651,25 @@ def test_nemochonk_qualification_cards():
         panels = set(entry['profile'].removeprefix('panels:').split(','))
         assert {'baseline', 'spec_lossless_set', 'structured', 'tool_eval'} <= panels
         assert ('concurrency' in panels) == name.endswith('-max')
-        assert cards.card_layout(entry, {}) == ([1], [])
+        flash = variant == 'flash'
+        maximum = name.endswith('-max')
+        gpus = [0, 1] if flash and maximum else [1]
+        assert cards.card_layout(entry, {}) == (gpus, ['ostrich', 'dodo'] if flash else [])
+        cfg = cards.config(entry['config'])
+        assert (cfg['RTX_GPUS'], cfg['SPARK_COUNT']) == (str(len(gpus)), '2' if flash else '0')
+        assert cfg['EXPERT_BACKEND'] == ('spark' if flash else 'local')
+        assert (cfg['CONCURRENCY'], cfg['DECODE_ROWS']) == (('64', '128') if maximum else ('16', '64'))
+        needs = cards.slot_needs(entry)
+        assert needs['coordinator'] == [f'fp8/fp8-nemochonk_{variant}']
+        assert needs['spark'] == (needs['coordinator'] if flash else [])
     for key, default, alternative in [('GQA_KV_CACHE', 'fp8', 'bf16'), ('DRAFT_KV_CACHE', 'bf16', 'fp8')]:
         assert not cards.opt_in_kv_format('nemochonk', key, default, 'mtp')
         assert cards.opt_in_kv_format('nemochonk', key, alternative, 'mtp')
 
 
-def test_nemochonk_max_requires_measured_c64_and_resolved_128_rows():
-    entry, = cards.load_cards(ROOT / 'scripts/bench/kits/gate', ['nemochonk-nano-mxfp4-max'])
+@pytest.mark.parametrize('variant', ['nano', 'flash'])
+def test_nemochonk_max_requires_measured_c64_and_resolved_128_rows(variant):
+    entry, = cards.load_cards(ROOT / 'scripts/bench/kits/gate', [f'nemochonk-{variant}-mxfp4-max'])
     rows = entry['require_c64']['decode_rows']
     assert rows == 128
     settings = [dict(name='max-sequences', value='64', source='resolved'),
