@@ -22,14 +22,15 @@ LOCK = 'third_party/sparkinfer.lock.json'
 MANIFEST = 'scripts/build/placement-parity-archives.json'
 PATHS = (
     'scripts/lib/placement_groups/', 'scripts/build/placement-offline.py',
+    'scripts/lib/placement_switch.py', 'scripts/lib/placement_activation.py', 'scripts/tests/test_placement_activation.py',
     'scripts/build/placement-discovery-inputs.py', 'scripts/build/placement-produce.py',
     'scripts/build/placement-toolchain.lock.json', 'scripts/tests/test_placement_discovery.py',
     'scripts/dev/placement-seed', 'scripts/lib/placement_journal.py', 'scripts/lib/placement_seed.py',
     'scripts/tests/test_placement_journal.py', 'scripts/tests/test_placement_seed_dispatch.py',
     'scripts/dev/placement-parity', 'scripts/lib/placement_parity_receipt.py',
     'scripts/tests/test_kernel_records.py', 'scripts/tests/test_placement_groups.py', 'scripts/tests/test_placement_parity.py',
-    'rust/crates/cuteafd-loader/src/plan/inputs/grouped.rs',
-    'rust/crates/cuteafd-loader/src/plan/inputs/grouped/',
+    'rust/crates/cuteafd-loader-placement/src/plan/inputs/grouped.rs',
+    'rust/crates/cuteafd-loader-placement/src/plan/inputs/grouped/',
     MANIFEST, JOBS, *PMUL_MODULES, 'scripts/build/export-placement-inputs.py',
     'python/tools/aot/export_b12x_dense_trellis_k6_aot.py', 'rust/Cargo.lock',
 )

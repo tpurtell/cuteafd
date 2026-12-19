@@ -1630,7 +1630,6 @@ name = "cuteafd-loader"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "cuteafd-core",
  "cuteafd-ffi",
  "cuteafd-loader-deepseek",
@@ -1967,6 +1966,7 @@ name = "cuteafd-loader-placement"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "cuteafd-core",
  "cuteafd-ffi",
  "cuteafd-loader-io",

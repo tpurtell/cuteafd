@@ -421,22 +421,42 @@ pub fn allowed_build_roots() -> Vec<PathBuf> {
     )
 }
 
+/// The paired activation record is never a directory symlink. Once it exists
+/// an invalid or interrupted promotion cannot select a legacy publication.
+fn placement_view(builds: &Path, view: &str, legacy: &str) -> Option<PathBuf> {
+    let store = builds.join("placement-sets");
+    let state = store.join("ACTIVE.json");
+    match state.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(builds.join(legacy)),
+        Ok(meta) if meta.is_file() => (),
+        _ => return None,
+    }
+    let valid = |name: &str| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    let active: serde_json::Value = serde_json::from_slice(&std::fs::read(state).ok()?).ok()?;
+    if active["schema"] != 1 || active["phase"] != "ready" { return None; }
+    let id = active["release"].as_str().filter(|id| valid(id))?;
+    let release: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(store.join("releases").join(id)).ok()?).ok()?;
+    let set = release["set"].as_str().filter(|set| valid(set))?;
+    Some(store.join("sets").join(set).join(view))
+}
+
 /// Resolve the published all-family `PROGRAMS.json` manifest path:
-/// `CUTEAFD_DEPLOYMENT_TEST_PROGRAMS` if set, else `<builds_root>/placement-inputs/current/share/PROGRAMS.json`.
+/// `CUTEAFD_DEPLOYMENT_TEST_PROGRAMS` if set, else the active all-family view.
 pub fn placement_inputs_manifest() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(explicit));
     }
-    builds_root().map(|builds| builds.join("placement-inputs/current/share/PROGRAMS.json"))
+    placement_view(&builds_root()?, "all", "placement-inputs/current").map(|path| path.join("share/PROGRAMS.json"))
 }
 
 /// Resolve the published V4 placement-inputs directory:
-/// `CUTEAFD_V4_PLACEMENT_INPUTS` if set, else `<builds_root>/v4-placement-inputs/current`.
+/// `CUTEAFD_V4_PLACEMENT_INPUTS` if set, else the active V4 view.
 pub fn v4_placement_inputs_root() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("CUTEAFD_V4_PLACEMENT_INPUTS").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(explicit));
     }
-    builds_root().map(|builds| builds.join("v4-placement-inputs/current"))
+    placement_view(&builds_root()?, "v4", "v4-placement-inputs/current")
 }
 
 #[cfg(test)]

@@ -239,7 +239,7 @@ fn check_views(checkout: &Path, pins: &ReaderPins, other: &ReaderPins) {
 fn inventory_enforces_exact_tree_even_over_publication_budget() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let data = include_bytes!("../../fixtures/ergo-sm120-exl3-grouped.json");
+    let data = include_bytes!("../../../../../cuteafd-loader/src/plan/fixtures/ergo-sm120-exl3-grouped.json");
     let marker = canonical(json!({
         "schema":1,"required_features":[],"empty":["views/empty"],
         "files":{"views/manifest.json":[data.len(),digest(data)]}

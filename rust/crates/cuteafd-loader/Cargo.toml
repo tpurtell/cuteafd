@@ -28,7 +28,6 @@ bms-rht128-candidate = ["cuteafd-loader-qwen3-5/bms-rht128-candidate"]
 
 [dependencies]
 anyhow.workspace = true
-base64 = "=0.22.1"
 cuteafd-core = { path = "../cuteafd-core" }
 cuteafd-ffi = { path = "../cuteafd-ffi" }
 cuteafd-loader-io = { path = "../cuteafd-loader-io" }

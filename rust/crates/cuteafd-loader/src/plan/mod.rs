@@ -4,7 +4,7 @@ pub mod exlr8_dispatch;
 pub mod experts;
 pub mod family_registry;
 pub mod files;
-pub mod inputs;
+pub use cuteafd_loader_placement::plan::inputs;
 pub mod launch;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

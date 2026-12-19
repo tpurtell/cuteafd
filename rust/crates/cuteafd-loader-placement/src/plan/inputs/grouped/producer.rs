@@ -258,7 +258,7 @@ fn source_changes_distinguish_assembly_from_normalization() {
 #[test]
 fn recipe_matches_catalog_only_names_and_labels() {
     let entries: Vec<Value> =
-        serde_json::from_slice(include_bytes!("../../fixtures/ergo-sm120-static-fp8.json"))
+        serde_json::from_slice(include_bytes!("../../../../../cuteafd-loader/src/plan/fixtures/ergo-sm120-static-fp8.json"))
             .unwrap();
     let names: Vec<_> = entries
         .iter()

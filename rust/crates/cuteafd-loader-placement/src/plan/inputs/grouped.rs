@@ -415,3 +415,68 @@ pub fn read(root: &Path, request: &Request<'_>) -> Result<Snapshot> {
         receipt_bytes,
     })
 }
+
+/// Open the immutable pair selected at gate preflight. A direct planner
+/// resolves ACTIVE only when it hasn't already received an explicit pin.
+pub(super) fn activated(view: &Path, kind: &str) -> Result<Option<Files>> {
+    let Some(set) = view.parent() else {
+        return Ok(None);
+    };
+    let Some(sets) = set.parent() else {
+        return Ok(None);
+    };
+    let Some(store) = sets.parent() else {
+        return Ok(None);
+    };
+    if !sets.ends_with("sets") || !store.ends_with("placement-sets") {
+        return Ok(None);
+    }
+    ensure!(view.ends_with(kind), "wrong grouped placement view");
+    let root = store.parent().context("missing placement root")?;
+    let token = match std::env::var_os("CUTEAFD_PLACEMENT_RELEASE") {
+        Some(token) => token.into_string().map_err(|_| anyhow::anyhow!("invalid release"))?,
+        None => {
+            let state = decode(&fs::read(store.join("ACTIVE.json"))?)?;
+            ensure!(state["schema"] == 1 && state["phase"] == "ready", "placement switch incomplete");
+            state["release"].as_str().context("missing release")?.to_owned()
+        }
+    };
+    hex(&token, 32)?;
+    directory(&store.join("releases"))?;
+    let path = store.join("releases").join(&token);
+    ensure!(path.symlink_metadata()?.is_file(), "invalid placement release");
+    let raw = fs::read(path)?;
+    ensure!(digest(&raw) == token, "placement release changed");
+    let doc = decode(&raw)?;
+    let set_id = doc["set"].as_str().context("missing set key")?;
+    ensure!(doc["schema"] == 1 && set == sets.join(set_id), "crossed grouped placement");
+    let source = cuteafd_core::paths::try_repo_root().map_err(anyhow::Error::msg)?;
+    let fork: Value = serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))?;
+    for scope in ["all", "v4"] {
+        let fingerprint = &doc["fingerprints"][scope];
+        ensure!(fingerprint["sparkinfer_revision"] == fork["revision"]
+            && fingerprint["source_tree_sha256"] == fork["source_tree_sha256"], "stale grouped fork");
+        super::validate_sources(fingerprint, &source, scope, "stale grouped placement")?;
+    }
+    let pmul = &doc["pmul"];
+    let request = Request {
+        checkout: &source,
+        set_xxh128: set_id,
+        receipt_xxh128: doc["receipt"].as_str().context("missing receipt")?,
+        revision: fork["revision"].as_str().context("missing fork pin")?,
+        source_tree_sha256: fork["source_tree_sha256"].as_str().context("missing tree")?,
+        selection_xxh128: doc["selection"].as_str().context("missing selection")?,
+        toolchain_xxh128: doc["toolchain"].as_str().context("missing toolchain")?,
+        build_kind: "development",
+        pmul_aot_inputs: Some(Pmul {
+            sm120: pmul["sm120"].as_str().context("missing SM120 PMUL")?,
+            sm121: pmul["sm121"].as_str().context("missing SM121 PMUL")?,
+            worker_union: pmul["worker_union"].as_str().context("missing PMUL union")?,
+        }),
+    };
+    let pair = read(root, &request)?;
+    let prefix = format!("{kind}/");
+    Ok(Some(pair.files.into_iter().filter_map(|(path, bytes)| {
+        path.strip_prefix(&prefix).map(|name| (name.to_owned(), bytes))
+    }).collect()))
+}

@@ -2314,6 +2314,23 @@ def placement_inputs(source, env, args):
         return {}, f'cannot compute placement inputs key for {source} ({error_kind(error)})'
     builds = cuteafd_paths.builds_root(source, lookup_env(env))
 
+    # The current host record is the cutover boundary. Never mix grouped
+    # and legacy views, even while a promotion is being recovered.
+    pins = vars(args).setdefault('grouped_pins', {})
+    pin_key = (source.resolve(), builds.resolve())
+    if pin_key in pins or os.path.lexists(builds / 'placement-sets/ACTIVE.json'):
+        try:
+            selected = publications.grouped(builds, fingerprints, pins.get(pin_key))
+            if selected is None:
+                raise ValueError('grouped placement disappeared')
+            for kind, variable in PLACEMENT_VARIABLES.items():
+                if env.get(variable) and Path(env[variable]).resolve() != Path(selected[kind]['path']):
+                    raise ValueError(f'explicit {variable} conflicts with paired placement')
+            pins[pin_key] = selected['all']['release']
+            return selected, None
+        except (OSError, ValueError, KeyError, AttributeError, TypeError, RuntimeError) as error:
+            return {}, f'cannot pin grouped placement for {source} ({error_kind(error)})'
+
     def differences(kind, recorded):
         """Names this checkout's own fingerprint has; a publication's other names are only counted."""
         names = publications.differing(fingerprints[kind], recorded)
@@ -2382,6 +2399,9 @@ def apply_placement_inputs(env, record):
 
     An inherited value is replaced as well. It is used only as its entry's own path, which
     placement_inputs() checked; with no key to check it against, it is not used."""
+    env.pop('CUTEAFD_PLACEMENT_RELEASE', None)
+    if record.get('all', {}).get('release'):
+        env['CUTEAFD_PLACEMENT_RELEASE'] = record['all']['release']
     for kind, variable in PLACEMENT_VARIABLES.items():
         entry = record.get(kind)
         if entry:

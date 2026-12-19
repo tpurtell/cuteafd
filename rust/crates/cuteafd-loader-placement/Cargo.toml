@@ -11,6 +11,7 @@ dev-fault-hooks = []
 
 [dependencies]
 anyhow.workspace = true
+base64 = "=0.22.1"
 cuteafd-core = { path = "../cuteafd-core" }
 cuteafd-ffi = { path = "../cuteafd-ffi" }
 cuteafd-loader-io = { path = "../cuteafd-loader-io" }

@@ -9,10 +9,16 @@ PR mode (GitHub API merge):
 Local-branch mode (best-effort GitHub PR + direct local push to origin/dev):
   scripts/dev/land-pr --branch BRANCH [--sha SHA] [--pr-title TITLE] [--pr-body BODY] [--no-pr]
       [--resume-promotion]
+      [--placement-plan FILE --plan-xxh128 HEX --receipt-xxh128 HEX --discovery-sha256 HEX --pmul-root DIR --pmul-worker FILE]
       [--publication DIR --inputs-sha256 HEX] [--v4-publication DIR --v4-inputs-sha256 HEX]
       [--host maxq ...] [--dry-run]
 
-Only this command flips placement-inputs/current and v4-placement-inputs/current;
+Grouped activation requires a clean branch checkout on raptor, a pinned production
+plan beside placement-offline/ and discovery/, and both PMUL role packets plus the worker union.
+A confirmed push is followed by prepare, commit and ready barriers on raptor and
+maxq. Resume with the same inputs after a transport failure.
+
+Before the first grouped activation, only this command flips placement-inputs/current and v4-placement-inputs/current;
 the exporters refuse to write them. Before landing it verifies, and refuses on
 any failure:
 
@@ -259,6 +265,8 @@ class Plan:
     mutation: dict | None = None
     mutation_started: str | None = None
     mutation_finished: str | None = None
+    grouped: object = None
+    retained: object = None
 
 
 def pr_view(number):
@@ -803,6 +811,16 @@ def plan(args, local, fingerprints=head_fingerprints, view=pr_view, cleanup_refs
             raise Refused(f'{head[:12]} does not contain origin/{BASE} {base[:12]}; rebase or merge {BASE} first')
         result = Plan(args.pr, head, base)
     expected = fingerprints(head)
+    if getattr(args, 'placement_plan', None):
+        if git('rev-parse', 'HEAD') != head or git('status', '--porcelain', '--untracked-files=all'):
+            raise Refused('grouped activation requires a clean checkout of the proposed branch head')
+        result.grouped = expected
+        return result
+    if os.path.lexists(local.builds / 'placement-sets/ACTIVE.json'):
+        if args.publication or args.v4_publication:
+            raise Refused('cannot flip legacy publications after grouped activation')
+        result.retained = expected
+        return result
     for kind, given, digest in (('all', args.publication, args.inputs_sha256),
                                 ('v4', args.v4_publication, args.v4_inputs_sha256)):
         store = local.store(kind)
@@ -966,6 +984,10 @@ def resume_command_hint(planned, args):
         parts += ['--publication', str(args.publication), '--inputs-sha256', str(args.inputs_sha256)]
     if getattr(args, 'v4_publication', None):
         parts += ['--v4-publication', str(args.v4_publication), '--v4-inputs-sha256', str(args.v4_inputs_sha256)]
+    if getattr(args, 'placement_plan', None):
+        from placement_activation import OPTIONS
+        for name in OPTIONS:
+            parts += ['--' + name.replace('_', '-'), str(getattr(args, name))]
     hosts = getattr(args, 'host', None)
     if hosts is not None and list(hosts) != ['maxq']:
         for host in hosts:
@@ -978,8 +1000,8 @@ def resume_command_hint(planned, args):
 def check_placement_parity(planned, *, before_pr_merge=False):
     # Compare immutable commits, independent of the coordinator working tree.
     # A promotion retry has no new commits and no remaining ref mutation.
-    if planned.resume_promotion or not git('diff', '--no-renames', '--name-only',
-                                           planned.base, planned.head, '--', *parity.PATHS):
+    if planned.resume_promotion or (planned.grouped is None and not git(
+            'diff', '--no-renames', '--name-only', planned.base, planned.head, '--', *parity.PATHS)):
         return
     if not parity.coordinator():
         raise Refused('grouped placement changes must land on raptor')
@@ -988,6 +1010,8 @@ def check_placement_parity(planned, *, before_pr_merge=False):
     try:
         receipt = json.loads(parity.authoritative(git, planned.head))
         if receipt['archive_revision'] != receipt['active_revision']:
+            if planned.grouped is not None:
+                raise Refused('activation requires paired parity evidence on the selected fork revision')
             log(f"Historical staging replay on {receipt['archive_revision']}. "
                 f"Cutover requires measurements on {receipt['active_revision']}.")
     except parity.AUTHORITY_ERRORS:
@@ -1014,7 +1038,22 @@ def land(args, hosts, fingerprints, view, merge_pr,
         for target in planned.targets:
             log(f'{STORES[target.kind]}: {target.name} ({"named" if target.named else "current, unchanged"}) '
                 f'INPUTS.json {target.inputs_sha256[:12]}')
-        stage(hosts, planned.targets, args.dry_run)
+        transition = None
+        if planned.retained is not None:
+            try:
+                from placement_activation import unchanged
+                log(f"retaining paired placement {unchanged(hosts, planned.retained)}")
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+                raise Refused(f'grouped placement refused: {exc}') from exc
+        elif planned.grouped is not None:
+            try:
+                from placement_activation import prepare
+                transition = prepare(hosts, args, planned.head, planned.grouped)
+                log(f"paired placement release {transition.tx['release']}")
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+                raise Refused(f'grouped placement refused: {exc}') from exc
+        else:
+            stage(hosts, planned.targets, args.dry_run)
         if args.dry_run:
             if planned.branch is not None:
                 if planned.resume_promotion:
@@ -1086,7 +1125,13 @@ def land(args, hosts, fingerprints, view, merge_pr,
     observation = None
     try:
         try:
-            links, problems = promote(hosts, planned.targets)
+            if transition is None:
+                links, problems = promote(hosts, planned.targets)
+            else:
+                try:
+                    links, problems = transition.finish()
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+                    raise Refused(f'grouped placement switch interrupted: {exc}') from exc
         finally:
             if pending_receipt is not None and pending_receipt[-1]['kind'] == 'cas_push':
                 deadline = time.monotonic() + pr_proof.CAS_OBSERVATION_SECONDS
@@ -1142,6 +1187,9 @@ def parse_args(argv=None):
     parser.add_argument('--no-pr', action='store_true', help='skip best-effort GitHub PR creation in --branch mode')
     parser.add_argument('--resume-promotion', action='store_true',
                         help='resume staging/promotion in --branch mode when origin/dev is already at branch HEAD')
+    from placement_activation import OPTIONS
+    for name in OPTIONS:
+        parser.add_argument('--' + name.replace('_', '-'))
     parser.add_argument('--publication', help='all-family publication directory (name or path in the store)')
     parser.add_argument('--inputs-sha256', help="sha256 of the publication's INPUTS.json")
     parser.add_argument('--v4-publication', help='V4 publication directory (name or path in the store)')
@@ -1176,6 +1224,12 @@ def parse_args(argv=None):
         if args.sha is not None and args.match_head_commit is not None and args.sha != args.match_head_commit:
             parser.error('--sha and --match-head-commit must match when both are given')
 
+    if any(getattr(args, name) is not None for name in OPTIONS):
+        if (not args.branch or not all(getattr(args, name) for name in OPTIONS)
+                or args.publication or args.v4_publication or args.host != ['maxq'] or args.remote_builds
+                or not HEX.fullmatch(args.discovery_sha256)
+                or not all(re.fullmatch('[0-9a-f]{32}', token) for token in (args.plan_xxh128, args.receipt_xxh128))):
+            parser.error('grouped placement requires branch mode, both XXH3-128 pins and both PMUL paths on raptor/maxq')
     for given, digest, flag in ((args.publication, args.inputs_sha256, '--inputs-sha256'),
                                 (args.v4_publication, args.v4_inputs_sha256, '--v4-inputs-sha256')):
         if bool(given) != bool(digest):

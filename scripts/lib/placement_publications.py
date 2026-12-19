@@ -150,3 +150,26 @@ def resolve_compiled(store, fingerprint):
         if compiled_matches(fingerprint, recorded_fingerprint(path)):
             return path
     return None
+
+
+def grouped(builds, fingerprints, pinned=None):
+    """Resolve both views from one generation. An in-flight gate keeps its immutable pins."""
+    if __package__:
+        from .placement_switch import install, state
+    else:
+        from placement_switch import install, state
+
+    if pinned is None:
+        active = state(builds)
+        if active is None:
+            return None
+        if active['phase'] != 'ready':
+            raise ValueError('placement switch in progress')
+        pinned = active['release']
+    doc = install(builds, pinned)
+    if doc['fingerprints'] != fingerprints:
+        raise ValueError('paired placement differs from this checkout')
+    root = builds / 'placement-sets/sets' / doc['set']
+    return {kind: dict(key=inputs_key(fingerprints[kind]), how='grouped', release=pinned,
+                       path=str(root / member), matches=True)
+            for kind, member in [('all', 'all/share/PROGRAMS.json'), ('v4', 'v4')]}

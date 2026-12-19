@@ -190,9 +190,9 @@ def verify(env, python=sys.executable, checkout=ROOT):
         if (sorted(case.get("name", "") for case in cases) != sorted(ARCHIVE_TESTS)
                 or any(case.find(tag) is not None for case in cases for tag in ("skipped", "error", "failure"))):
             raise ValueError("both placement archive tests must pass")
-        result = run(["cargo", "test", "--config", "profile.test.package.cuteafd-loader.opt-level=0",
+        result = run(["cargo", "test", "--config", "profile.test.package.cuteafd-loader-placement.opt-level=0",
                       "--manifest-path", "rust/Cargo.toml", "--locked", "--offline",
-                      "-p", "cuteafd-loader", "--lib", RUST_TEST, "--", "--ignored", "--format", "pretty",
+                      "-p", "cuteafd-loader-placement", "--lib", RUST_TEST, "--", "--ignored", "--format", "pretty",
                       "--color", "never"], env)
         for name in parity.RUST_CASES:
             test = RUST_TEST + name

@@ -1,0 +1,235 @@
+"""Single-host placement switch. land-pr sends this module and identity.py over stdin.
+
+The only mutable record is placement-sets/ACTIVE.json. Each generation names
+one sealed pair. Until both hosts have committed, a prepared or committed
+host admits no new readers. Existing readers use immutable release keys.
+"""
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+import tempfile
+
+if __name__ != "__main__":
+    if __package__:
+        from .placement_groups.identity import canonical, hexdigest, parse, relative, xxh128
+    else:
+        from placement_groups.identity import canonical, hexdigest, parse, relative, xxh128
+
+
+def directory(root, name, create=False):
+    path = Path(root)
+    for part in relative(name).split("/"):
+        path /= part
+        if create:
+            try:
+                path.mkdir()
+            except FileExistsError:
+                pass
+            else:
+                sync(path.parent)
+        if not stat.S_ISDIR(path.lstat().st_mode):
+            raise ValueError(f"invalid placement directory {path}")
+    return path
+
+
+def sync(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read(path, digest=None):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"invalid placement file {path}")
+    raw = path.read_bytes()
+    if digest is not None and xxh128(raw) != hexdigest(digest):
+        raise ValueError(f"incorrect placement digest for {path}")
+    doc = parse(raw)
+    if canonical(doc) != raw:
+        raise ValueError(f"noncanonical placement file {path}")
+    return doc
+
+
+def replace(path, record):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".writing-", delete=False) as out:
+        temporary = Path(out.name)
+        try:
+            out.write(canonical(record))
+            out.flush()
+            os.fsync(out.fileno())
+            os.replace(temporary, path)
+            sync(path.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def state(root):
+    try:
+        store = directory(root, "placement-sets")
+        record = read(store / "ACTIVE.json")
+    except FileNotFoundError:
+        return None
+    if (set(record) != {"schema", "phase", "head", "prior", "release"}
+            or type(record["schema"]) is not int or record["schema"] != 1
+            or record["phase"] not in ("prepare", "commit", "ready")):
+        raise ValueError("invalid placement transaction")
+    hexdigest(record["head"], 40)
+    hexdigest(record["release"])
+    if record["prior"] is not None:
+        hexdigest(record["prior"])
+    return record
+
+
+def release(root, token):
+    doc = read(directory(root, "placement-sets/releases") / hexdigest(token), token)
+    if (set(doc) != {"schema", "head", "set", "receipt", "selection", "toolchain", "pmul", "plan", "discovery", "fingerprints"}
+            or type(doc["schema"]) is not int or doc["schema"] != 1
+            or set(doc["pmul"]) != {"sm120", "sm121", "worker_union"}
+            or set(doc["fingerprints"]) != {"all", "v4"}):
+        raise ValueError("incomplete grouped placement release")
+    for name in ("set", "receipt", "selection", "toolchain", "plan"):
+        hexdigest(doc[name])
+    hexdigest(doc["head"], 40)
+    hexdigest(doc["discovery"], 64)
+    for digest in doc["pmul"].values():
+        hexdigest(digest, 64)
+    return doc
+
+
+def inventory(path, marker, digest, durable=False):
+    header = read(path / marker, digest)
+    expected = {marker, *map(relative, header["files"])}
+    directories = set(map(relative, header["empty"]))
+    for name in expected | directories.copy():
+        directories.update(str(p) for p in Path(name).parents if p.parts)
+    found = set()
+    children = set()
+
+    def visit(folder):
+        for child in folder.iterdir():
+            name = child.relative_to(path).as_posix()
+            mode = child.lstat().st_mode
+            if stat.S_ISDIR(mode) and name in directories:
+                children.add(name)
+                visit(child)
+            elif stat.S_ISREG(mode) and name in expected:
+                found.add(name)
+                with child.open("rb") as stream:
+                    if name != marker:
+                        data = stream.read()
+                        if header["files"][name] != [len(data), xxh128(data)]:
+                            raise ValueError(f"corrupt placement file {child}")
+                    if durable:
+                        os.fsync(stream.fileno())
+            else:
+                raise ValueError(f"unexpected placement entry {child}")
+        if durable:
+            sync(folder)
+
+    visit(path)
+    if found != expected or children != directories:
+        raise ValueError("incomplete placement tree")
+    return header
+
+
+def members(header):
+    for owner, _, identity, digest in header["groups"]:
+        if "/" in relative(owner):
+            raise ValueError("invalid placement owner")
+        yield f"placement-groups/{owner}/{hexdigest(identity)}", "GROUP.json", hexdigest(digest)
+
+
+def install(root, token, stage=None):
+    """Install groups first, then the set, then its release. Conflicts never replace a winner."""
+    source = stage or root
+    doc = release(source, token)
+    name = "placement-sets/sets/" + doc["set"]
+    header = read(directory(source, name) / "SET.json", doc["receipt"])
+    if (header["set_xxh128"] != doc["set"] or header["pmul_aot_inputs"] != doc["pmul"]
+            or "all/share/PROGRAMS.spark.json" not in header["files"]
+            or header["selection_xxh128"] != doc["selection"] or not header["groups"]):
+        raise ValueError("placement release and set disagree")
+    for path, marker, digest in [*members(header), (name, "SET.json", doc["receipt"])]:
+        parent, leaf = path.rsplit("/", 1)
+        dest = directory(root, parent, create=bool(stage)) / leaf
+        if stage and not os.path.lexists(dest):
+            src = directory(stage, path)
+            inventory(src, marker, digest, durable=True)
+            # Serialized by the host transaction lock. No other writer owns live roots.
+            os.rename(src, dest)
+            sync(dest.parent)
+        inventory(directory(root, path), marker, digest)
+    if stage:
+        target = directory(root, "placement-sets/releases", create=True) / token
+        if not os.path.lexists(target):
+            replace(target, doc)
+        if release(root, token) != doc:
+            raise ValueError("conflicting placement release")
+    return doc
+
+
+def successor(current, transaction, phase):
+    """Compare and swap. A stale, crossed or skipped transition cannot advance a host."""
+    target = dict(transaction, phase=phase)
+    if state_identity(current) == transaction:
+        order = ("prepare", "commit", "ready")
+        distance = order.index(phase) - order.index(current["phase"])
+        if distance <= 0:
+            return current
+        if distance == 1:
+            return target
+    elif phase == "prepare":
+        if (current is None and transaction["prior"] is None
+                or current and current["phase"] == "ready" and current["release"] == transaction["prior"]):
+            return target
+    raise ValueError("stale or out-of-order placement transaction")
+
+
+def state_identity(record):
+    return None if record is None else {k: v for k, v in record.items() if k != "phase"}
+
+
+def host_op(root, operation, request):
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise ValueError("placement switch requires a real builds root")
+    if operation == "inspect":
+        return state(root)
+    if operation == "verify":
+        return install(root, request)
+    if operation == "scratch":
+        directory(root, "placement-sets/sets", create=True)
+        return tempfile.mkdtemp(prefix=".incoming-", dir=directory(root, "placement-sets", create=True))
+    store = directory(root, "placement-sets", create=True)
+    with open_lock(store / ".activation.lock") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if operation in ("install", "discard"):
+            stage = Path(request["stage"])
+            if stage.parent != store or not stage.name.startswith(".incoming-") or stage.is_symlink():
+                raise ValueError("unsafe placement staging path")
+            if operation == "discard":
+                shutil.rmtree(stage)
+                return None
+            return install(root, request["release"], directory(stage, "bundle"))
+        if operation not in ("prepare", "commit", "ready"):
+            raise ValueError("unknown placement operation")
+        current = state(root)
+        updated = successor(current, request, operation)
+        if install(root, updated["release"])["head"] != updated["head"]:
+            raise ValueError("release was prepared for a different branch head")
+        if current != updated:
+            replace(store / "ACTIVE.json", updated)
+        return state(root)
+
+
+def open_lock(path):
+    return os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "r+b")
+
+
+if __name__ == "__main__":
+    # identity.py is prepended by the coordinator, identical on both hosts.
+    print(canonical(host_op(Path(sys.argv[1]), sys.argv[2], parse(sys.argv[3].encode()))).decode())

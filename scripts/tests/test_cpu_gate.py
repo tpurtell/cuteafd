@@ -4453,8 +4453,8 @@ def parity_job(checkout, *, during=lambda: None):
 
 @pytest.mark.parametrize('name', [
     'scripts/lib/placement_groups/store.py', 'scripts/build/placement-offline.py',
-    'scripts/dev/placement-parity', 'rust/crates/cuteafd-loader/src/plan/inputs/grouped.rs',
-    'rust/crates/cuteafd-loader/src/plan/inputs/grouped/tests.rs', 'scripts/tests/test_kernel_records.py',
+    'scripts/dev/placement-parity', 'rust/crates/cuteafd-loader-placement/src/plan/inputs/grouped.rs',
+    'rust/crates/cuteafd-loader-placement/src/plan/inputs/grouped/tests.rs', 'scripts/tests/test_kernel_records.py',
 ])
 def test_parity_only_for_placement_deltas(parity_checkout, name):
     args, git, commit, builds, db = parity_checkout

@@ -1,4 +1,6 @@
 //! Published placement-input provenance and checksum validation.
+pub mod grouped;
+
 use serde_json::Value;
 use std::fs;
 
@@ -140,6 +142,16 @@ pub fn validate_placement_inputs(manifest: &std::path::Path) -> anyhow::Result<P
         anyhow::ensure!(share.file_name().is_some_and(|name| name == "share"),
             "placement manifest must use share/PROGRAMS.json");
         let root = share.parent().context("placement publication root")?;
+        if let Some(files) = grouped::activated(root, "all")? {
+            anyhow::ensure!(manifest == share.join("PROGRAMS.json") && files.contains_key("share/PROGRAMS.json"),
+                "missing grouped placement manifest");
+            // Runtime memory evidence still binds native files by SHA-256.
+            let checksums = files.into_iter().map(|(name, bytes)| (name, format!("{:x}", Sha256::digest(bytes)))).collect();
+            let lock: Value = serde_json::from_str(include_str!("../../../../../third_party/sparkinfer.lock.json"))?;
+            return Ok(PublishedPlacementInputs { root: root.into(), files: checksums,
+                fork_revision: lock["revision"].as_str().context("fork revision")?.into(),
+                fork_tree_sha256: lock["source_tree_sha256"].as_str().context("fork tree hash")?.into() });
+        }
         let metadata: Value = serde_json::from_slice(&fs::read(root.join("INPUTS.json"))
             .with_context(|| format!("missing placement provenance {}", root.join("INPUTS.json").display()))?)?;
         let lock: Value = serde_json::from_str(include_str!("../../../../../third_party/sparkinfer.lock.json"))?;
@@ -180,6 +192,11 @@ fn validate_v4_placement_sources(metadata: &Value, root: &std::path::Path) -> an
 fn validate_v4_placement_inputs(root: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context;
     use sha2::{Digest, Sha256};
+    if let Some(files) = grouped::activated(root, "v4")? {
+        return validate_v4_inventory(|name| files.contains_key(name), |name| {
+            Ok(serde_json::from_slice(files.get(name).context("missing grouped V4 manifest")?)?)
+        });
+    }
     let metadata: Value = serde_json::from_slice(&fs::read(root.join("INPUTS.json"))
         .with_context(|| format!("missing live V4 inputs at {}; regenerate with scripts/build/compare-sm-exports.py --v4-placement-inputs", root.display()))?)?;
     let lock: Value = serde_json::from_str(include_str!("../../../../../third_party/sparkinfer.lock.json"))?;
@@ -197,31 +214,38 @@ fn validate_v4_placement_inputs(root: &std::path::Path) -> anyhow::Result<()> {
         && export["source_tree_sha256"] == lock["source_tree_sha256"]
         && export["cuda_initialized"] == false), "V4 worker provenance mismatch");
     let files = metadata["files"].as_object().ok_or_else(|| anyhow::anyhow!("V4 input file inventory missing"))?;
-    for context in [131072, 1048576] {
-        for model in ["flash", "pro"] {
-            for rtx in [1, 2] {
-                let manifest = format!("{model}-{rtx}-{context}/PROGRAMS.json");
-                anyhow::ensure!(files.contains_key(&manifest), "missing required V4 manifest {manifest}");
-                let document: Value = serde_json::from_slice(&fs::read(root.join(&manifest))
-                    .with_context(|| format!("missing V4 manifest {manifest}"))?)?;
-                validate_v4_native_experts(&manifest, &document)?;
-                if model == "pro" {
-                    for tp in [1, 2] {
-                        for rows in cuteafd_core::EXL3_CAPACITIES {
-                            let path = format!("{model}-{rtx}-{context}/exl3/exl3-dsv4p-k23/rtx-tp{tp}/m{rows}/v41_exl3.json");
-                            anyhow::ensure!(files.contains_key(&path), "missing required V4 package {path}");
-                        }
-                    }
-                }
-            }
-        }
-    }
+    validate_v4_inventory(|name| files.contains_key(name), |name| {
+        Ok(serde_json::from_slice(&fs::read(root.join(name))
+            .with_context(|| format!("missing V4 manifest {name}"))?)?)
+    })?;
     for (path, expected) in files {
         anyhow::ensure!(std::path::Path::new(path).components().all(|p| matches!(p, std::path::Component::Normal(_))),
             "invalid V4 input path {path}");
         let actual = format!("{:x}", Sha256::digest(fs::read(root.join(path))
             .with_context(|| format!("missing V4 placement input {path}"))?));
         anyhow::ensure!(expected.as_str() == Some(&actual), "V4 placement input checksum mismatch: {path}");
+    }
+    Ok(())
+}
+
+fn validate_v4_inventory(contains: impl Fn(&str) -> bool, read: impl Fn(&str) -> anyhow::Result<Value>) -> anyhow::Result<()> {
+    for context in [131072, 1048576] {
+        for model in ["flash", "pro"] {
+            for rtx in [1, 2] {
+                let manifest = format!("{model}-{rtx}-{context}/PROGRAMS.json");
+                anyhow::ensure!(contains(&manifest), "missing required V4 manifest {manifest}");
+                let document = read(&manifest)?;
+                validate_v4_native_experts(&manifest, &document)?;
+                if model == "pro" {
+                    for tp in [1, 2] {
+                        for rows in cuteafd_core::EXL3_CAPACITIES {
+                            let path = format!("{model}-{rtx}-{context}/exl3/exl3-dsv4p-k23/rtx-tp{tp}/m{rows}/v41_exl3.json");
+                            anyhow::ensure!(contains(&path), "missing required V4 package {path}");
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

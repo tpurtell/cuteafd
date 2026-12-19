@@ -8845,6 +8845,8 @@ def _sealed_set_references(builds: Path, warn=log) -> tuple[set[str], dict[str, 
             raise ValueError(f'unknown set identity in {entry}')
         revisions.add(data['revision'])
         pmul = data['pmul_aot_inputs']
+        if not pending and entry.name in pinned and pinned.pop(entry.name) != pmul:
+            raise ValueError(f'PMUL activation disagrees with {entry}')
         if not isinstance(pmul, dict) or (pmul and set(pmul) != {'sm120', 'sm121', 'worker_union'}):
             raise ValueError(f'incomplete PMUL identity in {entry}')
         for role, digest in pmul.items():
@@ -8862,6 +8864,29 @@ def _sealed_set_references(builds: Path, warn=log) -> tuple[set[str], dict[str, 
                 return revisions, evidence
             if not stat.S_ISDIR(mode):
                 raise ValueError(f'invalid directory {directory}')
+        # All sets stay frozen during migration. A broken transaction must
+        # also stop cleanup of external PMUL evidence and checkout roots.
+        pinned = {}
+        if _lstat_mode(store / 'ACTIVE.json') is not None:
+            def read_pin(path):
+                return json.loads(_read_regular_bytes_file(path), object_pairs_hook=unique)
+            active = read_pin(store / 'ACTIVE.json')
+            if (not isinstance(active, dict) or active['schema'] != 1
+                    or active['phase'] not in ('prepare', 'commit', 'ready')
+                    or not stat.S_ISDIR((store / 'releases').lstat().st_mode)):
+                raise ValueError('invalid placement activation')
+            tokens = [active['release']]
+            if active['prior'] is not None:
+                tokens.append(active['prior'])
+            for token in tokens:
+                if not re.fullmatch('[0-9a-f]{32}', token):
+                    raise ValueError('invalid activation release name')
+                release = read_pin(store / 'releases' / token)
+                if (not isinstance(release, dict) or release['schema'] != 1
+                        or not re.fullmatch('[0-9a-f]{32}', release['set'])
+                        or set(release['pmul']) != {'sm120', 'sm121', 'worker_union'}):
+                    raise ValueError('invalid activation release')
+                pinned[release['set']] = release['pmul']
         # _install writes SET.json last, then renames .pending-* to its key.
         # List sealed names afresh after staging so a concurrent rename cannot
         # hide the set between enumeration and opening its marker.
@@ -8889,6 +8914,8 @@ def _sealed_set_references(builds: Path, warn=log) -> tuple[set[str], dict[str, 
             if not stat.S_ISDIR(mode) or not re.fullmatch('[0-9a-f]{32}', entry.name):
                 raise ValueError(f'unsealed or unexpected set {entry}')
             read_identity(entry, pending=False)
+        if pinned:
+            raise ValueError('missing active, pending or previous placement set')
     except (OSError, KeyError, TypeError, ValueError, RecursionError) as error:
         raise LivenessError(f'cannot establish frozen placement references ({store}): {error}') from error
     return revisions, evidence
