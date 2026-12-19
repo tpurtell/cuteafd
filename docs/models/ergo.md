@@ -192,11 +192,14 @@ The cards run through `scripts/bench/wip-cards.py` from the in-repo gate kit
 | `ergo-mxfp4-max` | vendor MXFP4, 2 RTX PRO 6000 + 6 Sparks | [Max](../../examples/configs/ergo-mxfp4-max.config) |
 | `ergo-mc-k6-compact-min` | EXL3-K4-MC `k6-compact`, 1 RTX + 6 Sparks | [Min](../../examples/configs/ergo-exl3-k4-mc-min.config) |
 | `ergo-mc-k6-compact-max` | EXL3-K4-MC `k6-compact`, 2 RTX + 6 Sparks | [Max](../../examples/configs/ergo-exl3-k4-mc-max.config) |
-| `ergo-mc-original-max`, `ergo-mc-k8-compact-max`, `ergo-mc-fp8-compact-max` | the other `CORE_VIEW`s on the max layout | [Max](../../examples/configs/ergo-exl3-k4-mc-max.config) with `CORE_VIEW` set |
+| `ergo-mc-original-max`, `ergo-mc-k8-compact-max`, `ergo-mc-fp8-compact-max` | the other `CORE_VIEW`s on the max layout (retired from the active multi-core views matrix) | [Max](../../examples/configs/ergo-exl3-k4-mc-max.config) with `CORE_VIEW` set |
 
 MXFP4 has no 1 RTX + 4 Spark fit and no TP5 recipe, so its natural minimum
 is six Sparks; the v9 card set schedules both min and max for vendor MXFP4 and
-EXL3-K4-MC.
+EXL3-K4-MC. The 4-view `2× RTX + 6 Sparks` multi-core comparison on
+`Ergo-EXL3-K4-MC` is retired from the active published matrix (#1008); all four
+`CORE_VIEW`s remain supported, and the archived v9 view reports stay in the
+[benchmarks index](../../benchmarks/README.md#ergo).
 
 ## What has been measured
 

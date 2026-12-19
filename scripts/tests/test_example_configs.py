@@ -894,8 +894,14 @@ def test_v7_release_cards_match_live_and_retired_inventory():
     assert primary == {(row["family"], row["checkpoint"], g) for row in published["cells"]
                        if (row["family"], row["checkpoint"]) not in POST_V7
                        for g in (1, 2) if row[f"{g}rtx"]["status"] != "na"}
-    assert {(row["family"], row["checkpoint"], row["spark_ranks"], row["1rtx"]["status"])
-            for row in published["supplemental"]} == {("hy4_flash", HY4_MC, n, "current") for n in (1, 4)}
+    # #1008: Hy4-flash 1x RTX + 1/4 Sparks supplemental layouts retired from the active published matrix;
+    # historical v7/v9 reports and starting configs remain intact.
+    assert published["supplemental"] == []
+    for report in (
+        "benchmarks/hy4_flash/2026-12-16-smoke-hy4-flash-exl3-k4-mc-1rtx-1spark-hy4-flash-1rtx-1spark",
+        "benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark",
+    ):
+        assert (ROOT / report / "report.json").is_file(), report
     hy4, = [row for row in published["cells"] if row["checkpoint"] == HY4_MC]
     assert hy4["1rtx"]["status"] == hy4["2rtx"]["status"] == "current"
     hy4_full, = [row for row in published["cells"] if row["checkpoint"] == HY4_FULL_MC]
@@ -954,9 +960,10 @@ def test_v7_comparisons_change_only_view_and_endpoints_from_the_k8_max():
         assert entry["name"].split("-mc-")[1].removesuffix("-max") == settings["core-view"]
         assert keys(ROOT / entry["config"])["MODEL_ID"] not in V7_COMPARED
     assert len(compact["retired"]) == 18
-    # TJ 2026-12-13 (#719): the v7 and ERNIE max studies are retired from the published matrix;
-    # the v9 Ergo max and Qwen4 MoE MUL1 min studies are the current core-view comparisons.
+    # TJ 2026-12-13 (#719): the v7 and ERNIE max studies retired from the published matrix;
+    # #1008 retired the v9 Ergo max and Qwen4 MoE MUL1 min studies as well.
     assert all((study["family"], study["checkpoint"]) in POST_V7 for study in published["mc_views"])
+    assert published["mc_views"] == []
 
 
 def test_ergo_gate_cards_match_the_matrix_rows():
@@ -1004,10 +1011,12 @@ def test_ergo_gate_cards_match_the_matrix_rows():
         assert cell["status"] == "current" and cell["report"].endswith(f"-{column}-6spark-{published_suffix}")
         assert (ROOT / cell["report"] / "report.json").is_file()
         assert len(entries[gate_name]["gpus"]) == int(column[0])
-    study, = [study for study in published["mc_views"] if study["family"] == "ergo"]
-    assert study["checkpoint"] == ERGO_MC and set(study["views"]) == {"k8-compact", "original", "k6-compact", "fp8-compact"}
-    for view, report in study["views"].items():
-        assert report.endswith(f"-2rtx-6spark-ergo-mc-{view}-max") and (ROOT / report / "report.json").is_file()
+    # #1008: Ergo max mc_views study retired from the active published matrix; main K6 cards
+    # remain current and the archived v9 view reports stay on disk under benchmarks/ergo/.
+    assert not [study for study in published["mc_views"] if study["family"] == "ergo"]
+    for view in ("original", "k8-compact", "fp8-compact"):
+        archived = f"benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-{view}-max"
+        assert (ROOT / archived / "report.json").is_file(), archived
 
 
 def test_ernie_cards_pin_the_k8_main_cards_and_archive_core_view_study():
@@ -1636,8 +1645,9 @@ def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, 
 
 
 def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
-    # #658 (FP8) + #719/#855/#869 (MUL1-K4, FITQp-K4 current K6 + MUL1 1rtx mc_views);
-    # #735 retired the 4 one-time v9 rtx_vs_spark comparison pairs from the active matrix.
+    # #658 (FP8) + #719/#855/#869 (MUL1-K4, FITQp-K4 current K6);
+    # #735 retired the 4 one-time v9 rtx_vs_spark comparison pairs from the active matrix;
+    # #1008 retired the MUL1 1rtx mc_views comparison row from the active matrix.
     # The FITQp-K3 cards left with their checkpoint (TJ 2026-12-18).
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     rows = [row for row in matrix["cells"] if row["family"] == "qwen4_moe"]
@@ -1649,14 +1659,7 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
         assert rows[0][column]["report"].startswith("benchmarks/qwen4_moe/") and rows[0][column]["report"].endswith(suffix)
     for row in rows[1:]:
         assert row["1rtx"]["status"] == row["2rtx"]["status"] == "current"
-    study, = [study for study in matrix["mc_views"] if study["family"] == "qwen4_moe"]
-    assert study["checkpoint"] == QWEN4_MOE_MUL1_K4 and study["column"] == "1rtx"
-    assert study["views"] == {
-        "k8-compact": None,
-        "original": None,
-        "k6-compact": rows[1]["1rtx"]["report"],
-        "fp8-compact": None,
-    }
+    assert not [study for study in matrix["mc_views"] if study["family"] == "qwen4_moe"]
     assert "rtx_vs_spark" not in matrix
     readme = (EXAMPLES / "README.md").read_text()
     qual_section = readme.split("## Families under qualification", 1)[1]
@@ -2137,12 +2140,9 @@ def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
     assert kimi_mc_k1p5["1rtx"]["status"] == kimi_mc_k1p5["2rtx"]["status"] == "current"
     assert kimi_mc_k1p5["1rtx"]["report"].endswith("-kimi-k31-mc-exlr8-k1p5-min")
     assert kimi_mc_k1p5["2rtx"]["report"].endswith("-kimi-k31-mc-exlr8-k1p5-max")
-    assert [(s["family"], s["checkpoint"], s.get("column", "2rtx")) for s in published["mc_views"]] == [
-        ("ergo", ERGO_MC, "2rtx"),
-        ("qwen4_moe", QWEN4_MOE_MUL1_K4, "1rtx"),
-    ]
+    assert published["mc_views"] == []
     assert "rtx_vs_spark" not in published
-    assert len(published["supplemental"]) == 2
+    assert published["supplemental"] == []
 
 
 @pytest.mark.parametrize("name,model,revision,manifest,view,rtx,gpus,sparks,vision", [

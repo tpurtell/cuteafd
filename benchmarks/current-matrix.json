@@ -338,29 +338,7 @@
       }
     }
   ],
-  "mc_views": [
-    {
-      "family": "ergo",
-      "checkpoint": "wrldsuksgo2mars/Ergo-EXL3-K4-MC",
-      "views": {
-        "k8-compact": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max",
-        "original": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max",
-        "k6-compact": "benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max",
-        "fp8-compact": "benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max"
-      }
-    },
-    {
-      "family": "qwen4_moe",
-      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC",
-      "column": "1rtx",
-      "views": {
-        "k8-compact": null,
-        "original": null,
-        "k6-compact": "benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min",
-        "fp8-compact": null
-      }
-    }
-  ],
+  "mc_views": [],
   "retired": [
     {
       "name": "glm53-nvfp4-max",
@@ -797,24 +775,5 @@
       "release_note": "Untagged v9 development build; date is the smoke report date. Retired from the v9 card set (TJ 2026-12-15); K4 MUL1 and K4 FITQp carry GLM 5.3 Flash's v9 cards. Checkpoint and configs retired 2026-12-19 (#1007): FITQ 1.0 codes."
     }
   ],
-  "supplemental": [
-    {
-      "family": "hy4_flash",
-      "checkpoint": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
-      "spark_ranks": 1,
-      "1rtx": {
-        "status": "current",
-        "report": "benchmarks/hy4_flash/2026-12-16-smoke-hy4-flash-exl3-k4-mc-1rtx-1spark-hy4-flash-1rtx-1spark"
-      }
-    },
-    {
-      "family": "hy4_flash",
-      "checkpoint": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
-      "spark_ranks": 4,
-      "1rtx": {
-        "status": "current",
-        "report": "benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark"
-      }
-    }
-  ]
+  "supplemental": []
 }

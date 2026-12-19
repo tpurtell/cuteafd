@@ -141,29 +141,6 @@ Dense Qwen cards admit 4 concurrent requests (8 for the 9B), so their widest
 concurrency point is that limit.
 
 <!-- results:begin -->
-
-### Multi-core views
-
-Each multi-core checkpoint shares one set of routed experts across four core precisions selectable via `CORE_VIEW`. Each row's `k6-compact` main card is the comparison base.
-
-<table>
-<tr><th>Model · quant</th><th>k6-compact</th><th>original</th><th>k8-compact</th><th>fp8-compact</th></tr>
-<tr>
-<td width="20%" valign="top"><b>wrldsuksgo2mars/Ergo-EXL3-K4-MC</b><br><sub>2× RTX + 6× Spark</sub></td>
-<td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (k6-compact) on 2× RTX + 6× Spark"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-original-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (original) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0633 over 0.05; confident top-1 95.92% under 96%)</sub></td>
-<td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (k8-compact) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0566 over 0.05)</sub></td>
-<td width="20%" valign="top"><a href="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-13-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-fp8-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC (fp8-compact) on 2× RTX + 6× Spark"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0599 over 0.05)</sub></td>
-</tr>
-<tr>
-<td width="20%" valign="top"><b>wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC</b><br><sub>1× RTX</sub></td>
-<td width="20%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min/card.svg"><img src="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-mul1-k4-mc-1rtx-qwen4-35b-a3b-mul1-k4-mc-min/card.svg" alt="wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC (k6-compact) on 1× RTX"></a></td>
-<td width="20%" valign="top">pending</td>
-<td width="20%" valign="top">pending</td>
-<td width="20%" valign="top">pending</td>
-</tr>
-</table>
-
 <table>
 <tr><th>Model · quant</th><th>1× RTX</th><th>2× RTX</th></tr>
 <tr>
@@ -306,14 +283,6 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k6-compact-min/card.svg"><img src="benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k6-compact-min/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 435 W (425–600) + 6× DGX Spark"></a><br><sub>1× RTX + 6× Spark</sub><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0506 over 0.05)</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
 </tr>
-</table>
-
-### Supplemental layouts
-
-<table>
-<tr><th>Model · quant</th><th>Layout</th><th>Card</th></tr>
-<tr><td>wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC</td><td>1× RTX + 1× Spark</td><td width="27%" valign="top"><a href="benchmarks/hy4_flash/2026-12-16-smoke-hy4-flash-exl3-k4-mc-1rtx-1spark-hy4-flash-1rtx-1spark/card.svg"><img src="benchmarks/hy4_flash/2026-12-16-smoke-hy4-flash-exl3-k4-mc-1rtx-1spark-hy4-flash-1rtx-1spark/card.svg" alt="wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 410 W (250–425) + 1× DGX Spark"></a><br><sub>1× RTX + 1× Spark</sub></td></tr>
-<tr><td>wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC</td><td>1× RTX + 4× Sparks</td><td width="27%" valign="top"><a href="benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark/card.svg"><img src="benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark/card.svg" alt="wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 4× DGX Spark"></a><br><sub>1× RTX + 4× Spark</sub></td></tr>
 </table>
 
 Each card is one launch of the basic profile: tok/s for C1 decode and concurrent decode with thinking off (each stream its own prompt; earlier cards sent one code prompt to every stream, which shares experts and drafts and reads higher), cold exactly-8,192-token prefill, logit fidelity against the family golden reference, prefix-cache restore exactness and lossless speculation. Older releases, other profiles and every report: [benchmarks](benchmarks/README.md).

@@ -1782,6 +1782,62 @@ mod tests {
     }
 
     #[test]
+    fn empty_mc_views_and_supplemental_omit_their_sections_while_nonempty_supplemental_renders() {
+        let mut main = marked("hy4-min", 1, None);
+        main.dir = PathBuf::from("benchmarks/hy4_flash/hy4-min");
+        main.report.server.family = Some("hy4_flash".into());
+        main.report.server.model = "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC".into();
+        main.report.server.configuration.snapshot = None;
+        main.report.server.hardware.sparks.clear();
+        let mut supp = marked("hy4-1spark", 1, None);
+        supp.dir = PathBuf::from("benchmarks/hy4_flash/hy4-1spark");
+        supp.report.server.family = Some("hy4_flash".into());
+        supp.report.server.model = "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC".into();
+        supp.report.server.configuration.snapshot = None;
+        supp.report.server.hardware.sparks.truncate(1);
+
+        for doc in [
+            serde_json::json!({
+                "schema": MATRIX_SCHEMA,
+                "cells": [{"family": "hy4_flash", "checkpoint": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
+                    "1rtx": {"status": "current", "report": main.dir},
+                    "2rtx": {"status": "na", "reason": "not measured"}}],
+                "mc_views": [],
+                "supplemental": [],
+            }),
+            serde_json::json!({
+                "schema": MATRIX_SCHEMA,
+                "cells": [{"family": "hy4_flash", "checkpoint": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
+                    "1rtx": {"status": "current", "report": main.dir},
+                    "2rtx": {"status": "na", "reason": "not measured"}}],
+            }),
+        ] {
+            let matrix = Matrix::parse(&doc.to_string()).unwrap();
+            assert!(matrix.mc_views.is_empty());
+            assert!(matrix.supplemental.is_empty());
+            let html = results(&[main.clone()], &matrix).unwrap();
+            assert!(html.starts_with("<table>\n<tr><th>Model · quant</th><th>1× RTX</th>"), "{html}");
+            assert!(!html.contains("### Multi-core views"), "{html}");
+            assert!(!html.contains("### Supplemental layouts"), "{html}");
+        }
+
+        let with_supp = serde_json::json!({
+            "schema": MATRIX_SCHEMA,
+            "cells": [{"family": "hy4_flash", "checkpoint": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
+                "1rtx": {"status": "current", "report": main.dir},
+                "2rtx": {"status": "na", "reason": "not measured"}}],
+            "mc_views": [],
+            "supplemental": [{"family": "hy4_flash", "checkpoint": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
+                "spark_ranks": 1, "1rtx": {"status": "current", "report": supp.dir}}],
+        });
+        let html = results(&[main, supp], &Matrix::parse(&with_supp.to_string()).unwrap()).unwrap();
+        assert!(!html.contains("### Multi-core views"), "{html}");
+        assert!(html.contains("### Supplemental layouts"), "{html}");
+        assert!(html.contains("1× RTX + 1× Spark"), "{html}");
+        assert!(html.contains("benchmarks/hy4_flash/hy4-1spark/card.svg"), "{html}");
+    }
+
+    #[test]
     fn retired_rtx_vs_spark_matrix_field_is_rejected() {
         let doc = serde_json::json!({
             "schema": MATRIX_SCHEMA,
@@ -1872,22 +1928,13 @@ mod tests {
             assert!(rendered.contains(&format!("<a href=\"docs/models/ergo.md\"><b>Ergo</b></a><br><sub>{checkpoint}</sub>")),
                 "{checkpoint} row missing");
         }
-        let (mc, rest) = rendered.split_once("</table>\n\n<table>\n<tr><th>Model · quant</th><th>1× RTX</th>").unwrap();
-        assert!(mc.trim_start().starts_with("### Multi-core views"));
-        let measured: BTreeSet<_> = matrix.mc_views.iter().flat_map(|entry| entry.views.ordered())
-            .filter_map(|(_, path)| path).collect();
-        let pending = matrix.mc_views.iter().flat_map(|entry| entry.views.ordered())
-            .filter(|(_, path)| path.is_none()).count();
-        assert_eq!(mc.matches("<img ").count(), measured.len());
-        assert_eq!(mc.matches(">pending</td>").count(), pending);
-        assert!(rest.contains("### Supplemental layouts"));
-        assert!(!rest.contains("### RTX vs Spark expert comparison"));
-        let index = std::fs::read_to_string(root.join("benchmarks/README.md")).unwrap();
-        for dir in measured {
-            assert!(root.join(dir).join("card.svg").is_file());
-            assert!(index.contains(&link(dir.strip_prefix("benchmarks").unwrap(), "report.svg")));
-        }
-        let retired = rest.split_once("\n### Retired").unwrap().1;
+        assert!(matrix.mc_views.is_empty());
+        assert!(matrix.supplemental.is_empty());
+        assert!(rendered.starts_with("<table>\n<tr><th>Model · quant</th><th>1× RTX</th>"));
+        assert!(!rendered.contains("### Multi-core views"));
+        assert!(!rendered.contains("### Supplemental layouts"));
+        assert!(!rendered.contains("### RTX vs Spark expert comparison"));
+        let retired = rendered.split_once("\n### Retired").unwrap().1;
         assert_eq!(retired.matches("<tr><td>").count(), matrix.retired.len());
         let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
         let version = |s: &str| -> Option<Vec<String>> {

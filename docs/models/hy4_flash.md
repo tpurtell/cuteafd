@@ -24,7 +24,11 @@ layers for BF16/FP8 KV; single-GPU layouts keep whole layers.
 The v7 [MC comparison](../../scripts/bench/release-smoke-v7-mc-compact.json)
 ran `original`, `k6-compact` and `fp8-compact` on the same two-RTX layout as
 the K8 base. That comparison is retired (TJ 2026-12-05); its last cards stay in
-the [benchmarks index](../../benchmarks/README.md#hy4-flash).
+the [benchmarks index](../../benchmarks/README.md#hy4-flash). The
+`1 RTX + 1 Spark` and `1 RTX + 4 Sparks` supplemental matrix cards are retired
+from the active published matrix (#1008); Spark serving support, starting
+configs, and archived reports stay in the
+[benchmarks index](../../benchmarks/README.md#hy4-flash).
 
 ## Vision
 

@@ -105,14 +105,14 @@ adds is not known.
 
 The README shows quality and speed of the release cards.
 
-**Release card matrix (#327, #719, #735, #875):** 1× RTX and 2× RTX, both with zero Sparks,
+**Release card matrix (#327, #719, #735, #875, #1008):** 1× RTX and 2× RTX, both with zero Sparks,
 across official FP8 (`Qwen/Qwen4-35B-A3B-FP8`) and two `CORE_VIEW=k6-compact`
-multi-core EXL3 checkpoints (`MUL1-K4-MC` and `FITQp-K4-MC`), plus
-a 4-view `1× RTX` multi-core comparison on `MUL1-K4-MC`. The one-time v9
+multi-core EXL3 checkpoints (`MUL1-K4-MC` and `FITQp-K4-MC`). Both the
+4-view `1× RTX` multi-core comparison on `MUL1-K4-MC` (#1008) and the one-time v9
 RTX-vs-Spark expert quality comparison (`1× RTX` local vs `1× RTX + 1 Spark`,
-`RTX_EXPERT_LAYERS=0`) was published in v9.0.0 and
-retired from the current matrix (#735); `1× RTX + 1 Spark` serving support,
-starting configs, and archived v9.0.0 reports remain.
+`RTX_EXPERT_LAYERS=0`, #735) are retired from the current matrix; all four
+`CORE_VIEW`s, `1× RTX + 1 Spark` serving support, starting configs, and
+archived v9.0.0 reports remain.
 The [min](../../examples/configs/qwen4-35b-a3b-fp8-min.config) and
 [max](../../examples/configs/qwen4-35b-a3b-fp8-max.config) configurations
 are the release configurations for FP8. Their first release-smoke cards (dev
