@@ -1650,3 +1650,108 @@ def test_nano_header_and_capacity_stay_with_nemochonk_programs(monkeypatch):
     selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout, identity.key("selection", []), {})
     rebuilt = assembly.join("all", layout, {k: {"catalog.json": v} for k, v in fragments.items()}, selection)
     assert normalizer.payload(rebuilt) == normalizer.payload(manifest)
+
+
+def test_native_bootstrap_reads_bound_before_reuse(tmp_path):
+    from scripts.lib.placement_groups import queries, sources
+
+    # Use a fresh interpreter with the real pin and compiler imports. Stop
+    # before any CUDA or CuTe setup, just as the bootstrap does in discovery.
+    inputs = _module("placement_inputs", "scripts/build/placement-discovery-inputs.py")
+    local, exporter, args = JOBS["all"][1]
+    request = dict(name="all/" + local, owner=catalog.package_owner(JOBS["all"][1]),
+                   recipe=[exporter, args, local])
+    payload = dict(request=request, sms=170)
+    (tmp_path / "payload.json").write_bytes(identity.canonical(payload))
+    (tmp_path / "output").mkdir()
+    command = """
+from scripts.lib.placement_groups import native_discovery as nd
+import sys
+directory = nd.Path(sys.argv[1])
+nd.dispatcher.bootstrap()
+with nd.dispatcher._worker_trace(None) as trace:
+    from scripts.lib.placement_groups import compiler
+    nd.dispatcher._probe_loaded_paths(trace)
+nd._write_reads(directory, nd.parse((directory / 'payload.json').read_bytes()), trace.result())
+"""
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_BUILD_KIND="development",
+               CUTEAFD_SPARKINFER_SOURCE_DIR=str(ROOT / sources.FORK),
+               CUTEAFD_SPARKINFER_LOCK_FILE=str(ROOT / sources.LOCK))
+    subprocess.run([sys.executable, "-B", "-X", f"pycache_prefix={tmp_path}/cache", "-c", command, tmp_path],
+                   env=env, cwd=ROOT, check=True, timeout=60)
+    raw = (tmp_path / "reads.json").read_bytes()
+    names = queries.read_names(identity.parse(raw)["queries"])
+    files = {"engine": {}, "fork": {}}
+    for name, (repo, path) in names.items():
+        files[repo][path] = sources.File("100644", (ROOT / name).read_bytes())
+    trees = {repo: sources.Tree(items) for repo, items in files.items()}
+    rows = inputs.reads(trees, tmp_path, payload, identity.xxh128(raw))
+    phases = dict(catalog=rows, sm170=rows, sm188=rows)
+    before = queries.bind_job(trees, phases, request, {})
+    assert before.reads_xxh128 == identity.key("read-results", identity.parse(raw)["sha256"])
+    for repo, path in [("fork", "b12x/_lib/aot_host.py"), ("fork", "b12x/_lib/runtime_patches.py"),
+                       ("engine", "scripts/lib/placement_groups/catalog.py"),
+                       ("engine", "scripts/build/verify-sparkinfer-source.py")]:
+        row = ["bootstrap", repo, path]
+        assert row in rows
+        edited = sources.File("100644", files[repo][path].data + b"\n")
+        changed = {**trees, repo: sources.Tree({**files[repo], path: edited})}
+        after = queries.bind_job(changed, phases, request, {})
+        assert before.reads_xxh128 != after.reads_xxh128
+        assert before.closure_xxh128 != after.closure_xxh128
+        assert before.identity() != after.identity()
+        with pytest.raises(ValueError, match="discovery source changed"):
+            inputs.reads(changed, tmp_path, payload, identity.xxh128(raw))
+        with pytest.raises(ValueError, match="inconsistent native bootstrap"):
+            queries.closure(trees, dict(phases, catalog=[q for q in rows if q != row]))
+    legacy = [q for q in rows if q[0] != "bootstrap"]
+    with pytest.raises(ValueError, match="missing or inconsistent native bootstrap"):
+        queries.closure(trees, dict(catalog=legacy, sm170=legacy, sm188=legacy))
+
+
+def test_native_trace_requires_exact_preloaded_set(monkeypatch):
+    from scripts.lib.placement_groups.native_trace import Trace
+
+    with Trace() as before:
+        pass
+    with monkeypatch.context() as edit:
+        edit.delitem(sys.modules, Trace.__module__)
+        with pytest.raises(ValueError, match="bootstrap differs"):
+            with Trace(before.result()):
+                pytest.fail("missing module admitted")
+        with Trace() as after:
+            pass
+    with pytest.raises(ValueError, match="bootstrap differs"):
+        with Trace(after.result()):
+            pytest.fail("unexpected module admitted")
+
+
+def test_native_target_planner_parity(pair, tmp_path):
+    from copy import deepcopy
+    from scripts.lib.placement_groups import compiler
+
+    produce = _module("placement_produce", "scripts/build/placement-produce.py")
+    selection, workers = pair
+    job, (context, measured, fragments) = next(iter(workers.items()))
+    recipe = normalizer.recipe(identity.parse(fragments["catalog.json"]), context["exporter"], context["args"])
+    request = dict(name=job.name, labels=list(measured), recipe=recipe)
+    records, actual = compiler._generic(request, context, tmp_path / "stage/programs", deepcopy(measured))
+    assert actual == fragments
+    target = (context, records, actual)
+    previous = deepcopy((dict(context, sms=170), records, actual))
+    label = next(iter(records))
+    previous[1][label]["planner_metadata"]["capacity_rows"] += 1
+    with pytest.raises(ValueError, match="planner_metadata mismatch"):
+        produce.combine(job, selection, {}, [previous, target])
+    previous = deepcopy((dict(context, sms=170), records, actual))
+    previous[2]["catalog.json"] = normalizer.payload(dict(identity.parse(actual["catalog.json"]), programs=[]))
+    with pytest.raises(ValueError, match="planner fragments differ"):
+        produce.combine(job, selection, {}, [previous, target])
+    previous[2].update(actual)
+    assert produce.combine(job, selection, {}, [previous, target])[2] == fragments
+    # Only the top-level hardware stamp may vary, and it must match the worker.
+    def stamped(sms):
+        return {"v41_fp8.json": normalizer.payload(dict(capability=context["capability"], physical_sms=sms))}
+    assert dict(produce._fragments(stamped(170), 170)) == dict(produce._fragments(stamped(188), 188))
+    with pytest.raises(ValueError, match="incorrect physical_sms"):
+        dict(produce._fragments(stamped(188), 170))

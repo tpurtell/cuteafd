@@ -213,11 +213,19 @@ def _capture(stack, output):
 
     def generate(dsl, *args, **kwargs):
         result = frontend(dsl, *args, **kwargs)
-        modules[id(result[0])] = _sha(str(result[0]).encode())
+        module = result[0]
+        try:
+            ref = weakref.ref(module)
+        except TypeError:
+            # For bindings without weakref support retain the module until compile.
+            def ref():
+                return module
+        modules[id(module)] = ref, _sha(str(module).encode())
         return result
 
     def compile_module(dsl, module, *args, **kwargs):
-        digest = modules.pop(id(module), None)
+        entry = modules.pop(id(module), None)
+        digest = entry[1] if entry and entry[0]() is module else None
         result = backend(dsl, module, *args, **kwargs)
         executors[id(result)] = weakref.ref(result), digest
         return result

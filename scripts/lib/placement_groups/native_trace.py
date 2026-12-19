@@ -11,6 +11,7 @@ import importlib._bootstrap_external as imports
 import os
 from pathlib import Path
 import sys
+from types import ModuleType
 
 from . import queries, sources
 from .identity import canonical
@@ -19,6 +20,7 @@ from .identity import canonical
 class Trace:
     def __init__(self, expected=None):
         self.allowed = None if expected is None else set(map(canonical, expected))
+        self.expected_bootstrap = None if expected is None else [q for q in expected if q[0] == "bootstrap"]
         self.active = False
         self.failure = None
         self.rows = {}
@@ -60,7 +62,25 @@ class Trace:
         else:
             self.record("glob", *source, "*")
 
+    def _bootstrap(self):
+        # A cached import does not reopen its source. Capture all modules from
+        # the selected trees, including the verifier loaded outside sys.modules.
+        loaded = set()
+        for module in (*sys.modules.copy().values(), sources._verifier):
+            if isinstance(module, ModuleType) and (path := vars(module).get("__file__")):
+                if source := self.address(path):
+                    loaded.add(source)
+        if "_pinned_sparkinfer" in sys.modules:
+            # The pin reads the package version directly, outside importlib.
+            loaded.add(("fork", "pyproject.toml"))
+        return [["bootstrap", *source] for source in loaded]
+
     def __enter__(self):
+        bootstrap = sorted(self._bootstrap(), key=canonical)
+        if self.expected_bootstrap is not None and bootstrap != self.expected_bootstrap:
+            raise ValueError("native bootstrap differs from declared dependencies")
+        for query in bootstrap:
+            self.record(*query)
         self.record("env", "CUTEAFD_BUILD_KIND")
         self.originals = []
         def wrap(module, name, op):

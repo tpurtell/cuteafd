@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import json
 import os
 from pathlib import Path
 import runpy
@@ -24,6 +25,18 @@ from scripts.lib.placement_groups import discovery, queries, sources, store, too
 from scripts.lib.placement_groups.identity import canonical, key, parse, xxh128
 
 
+def _fragments(fragments, sms):
+    # EXL3 and V4.1 stamp the actual comparison target. No other differences,
+    # including JSON member order used by the catalog, are permitted.
+    for name, raw in fragments.items():
+        doc = parse(raw)
+        if "physical_sms" in doc:
+            if type(doc["physical_sms"]) is not int or doc["physical_sms"] != sms:
+                raise ValueError(f"incorrect physical_sms in {name}")
+            doc["physical_sms"] = 188
+        yield name, json.dumps(doc, allow_nan=False)
+
+
 def combine(job, selection, lock, results):
     """Keep SM188 planner metadata and prove object parity on independent targets."""
     for sms, (context, records, _) in zip((170, 188), results, strict=True):
@@ -34,12 +47,19 @@ def combine(job, selection, lock, results):
                 or key("read-results", context["source_reads_sha256"]) != job.reads_xxh128
                 or not job.accepts_labels(records)):
             raise ValueError(f"wrong worker target, pin, source reads or labels for {job.name}")
-    (other, earlier, _), (context, records, fragments) = results
+    (other, earlier, previous), (context, records, fragments) = results
     if other | {"sms": 188} != context or list(earlier) != list(records):
         raise ValueError("worker provenance or object inventory differs across targets")
+    if dict(_fragments(previous, 170)) != dict(_fragments(fragments, 188)):
+        raise ValueError("planner fragments differ across targets")
     for label, record in records.items():
         if earlier[label]["object_sha256"] != record["object_sha256"]:
             raise ValueError(f"SM170 object mismatch for {label}")
+        for field in ("plan", "planner_metadata", "scratch_bytes_at_capacity", "abi_sha256"):
+            if ((field in earlier[label]) != (field in record)
+                    or json.dumps(earlier[label].get(field), allow_nan=False, sort_keys=True)
+                    != json.dumps(record.get(field), allow_nan=False, sort_keys=True)):
+                raise ValueError(f"SM170 {field} mismatch for {label}")
         record["sm170_object_sha256"] = earlier[label]["object_sha256"]
     return context | {"toolchain": lock}, records, fragments
 

@@ -59,6 +59,11 @@ def inspect_job(request, sms, output, expected=None):
     return trace.result()
 
 
+def source_hashes(rows):
+    return {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
+            for name in queries.read_names(rows)}
+
+
 def execute_checked(request, sms, output, phases):
     """Fresh CPU worker entry. Caller checks the toolchain and source snapshot."""
     bootstrap()
@@ -68,14 +73,13 @@ def execute_checked(request, sms, output, phases):
     with _worker_trace(expected) as trace:
         from . import compiler
         summary, records, fragments = compiler.execute(request, sms, output)
-    files = {}
-    for query in trace.result():
-        if query[0] == "file":
-            _, repo, path = query
-            name = f"{sources.FORK}/{path}" if repo == "fork" else path
-            files[name] = hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
-    if not files or queries.from_reads(files) != [q for q in expected if q[0] == "file"]:
+    observed = trace.result()
+    # A preloaded module may also be opened explicitly by a recipe. Require
+    # that second observation even when both map to the same source hash.
+    opened = [q for q in observed if q[0] == "file"]
+    if not opened or opened != [q for q in expected if q[0] == "file"]:
         raise ValueError("missing declared native file reads")
+    files = source_hashes(observed)
     for row in [summary, *records.values()]:
         if not row.get("source_reads_sha256", {}).items() <= files.items():
             raise ValueError("compiler reported an unobserved source")

@@ -65,12 +65,11 @@ def _worker(directory):
     output = directory / "output"
     output.mkdir()
     rows = dispatcher.inspect_job(output=output, **payload) if payload else _catalog(output)
-    hashes = {}
-    for row in rows:
-        if row[0] == "file":
-            _, repo, path = row
-            name = sources.FORK + "/" + path if repo == "fork" else path
-            hashes[name] = hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
+    _write_reads(directory, payload, rows)
+
+
+def _write_reads(directory, payload, rows):
+    hashes = dispatcher.source_hashes(rows)
     _write(directory / "reads.json", dict(payload=key("payload", payload), queries=rows, sha256=hashes))
 
 

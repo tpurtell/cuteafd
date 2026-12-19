@@ -42,7 +42,8 @@ def reads(trees, directory, payload, digest):
         raise ValueError(f"unexpected discovery payload at {directory}")
     selectors = row["queries"]
     names = row["sha256"]
-    if not names or queries.from_reads(names) != [q for q in selectors if q[0] == "file"]:
+    dependencies = queries.read_names(selectors)
+    if not names or dependencies.keys() != names.keys():
         raise ValueError(f"missing or inconsistent discovery reads at {directory}")
     # -B prevents bytecode writes, but CPython can still load an existing
     # cache. The V4.1 capacity module resolves its own file and then parses
@@ -50,14 +51,11 @@ def reads(trees, directory, payload, digest):
     capacity = "python/tools/lib/v41_capacities.py"
     if (["stat", "engine", capacity, "lstat"] in selectors and capacity not in names):
         raise ValueError(f"discovery lacks {capacity} source read at {directory}; recollect in a clean checkout")
-    for op, *fields in selectors:
-        if op == "file":
-            repo, path = fields
-            name = f"{sources.FORK}/{path}" if repo == "fork" else path
-            resolved, kind, _ = trees[repo].resolve(path)
-            if kind != "file" or trees[repo].files[resolved].sha256 != names[name]:
-                raise ValueError(f"discovery source changed at {name}")
-    if payload and "scripts/lib/placement_groups/compiler.py" not in names:
+    for name, (repo, path) in dependencies.items():
+        resolved, kind, _ = trees[repo].resolve(path)
+        if kind != "file" or trees[repo].files[resolved].sha256 != names[name]:
+            raise ValueError(f"discovery source changed at {name}")
+    if payload and ["file", "engine", "scripts/lib/placement_groups/compiler.py"] not in selectors:
         raise ValueError("native worker did not observe its compiler source")
     return selectors
 

@@ -48,7 +48,7 @@ def evaluate(trees, queries, build_kind="development"):
         match query:
             case ["env", name] if re.fullmatch("[A-Za-z_][A-Za-z0-9_]*", name):
                 return env.get(name)
-            case ["file", repo, path]:
+            case ["file" | "bootstrap", repo, path]:
                 result = resolve(repo, path, content=True)
                 if result[0] != "file":
                     raise ValueError(f"missing declared file {repo}:{path}")
@@ -98,6 +98,18 @@ def from_reads(reads):
                           else ["file", "engine", _path(name)] for name in reads])
 
 
+def read_names(selectors):
+    """Union preloaded sources and recorded opens in the worker's read namespace."""
+    names = {}
+    for row in selectors:
+        if row[0] in ("bootstrap", "file"):
+            _, repo, path = row
+            name = FORK + "/" + path if repo == "fork" else path
+            if repo not in ("engine", "fork") or names.setdefault(name, (repo, path)) != (repo, path):
+                raise ValueError(f"ambiguous source address {name}")
+    return names
+
+
 def _implementation():
     base = Path(__file__).parent
     return {name: xxh128((base / name).read_bytes()) for name in
@@ -108,23 +120,19 @@ def _implementation():
 def closure(trees, phases, build_kind="development"):
     if set(phases) != {"catalog", "sm170", "sm188"} or phases["sm170"] != phases["sm188"]:
         raise ValueError("incomplete or inconsistent placement phase declarations")
+    orchestration = ("scripts/build/compare-sm-exports.py", "scripts/build/export-placement-inputs.py", recipes.JOBS)
     for declarations in phases.values():
         for query in declarations:
-            if (query[:2] == ["file", "engine"] and query[2] in ("scripts/build/compare-sm-exports.py",
-                    "scripts/build/export-placement-inputs.py", "scripts/build/kernel-records.py", recipes.JOBS)):
+            if (query == ["file", "engine", "scripts/build/kernel-records.py"]
+                    or query[:2] in (["file", "engine"], ["bootstrap", "engine"]) and query[2] in orchestration):
                 raise ValueError("worker closure includes placement orchestration")
     observed = {phase: evaluate(trees, queries, build_kind)[0] for phase, queries in phases.items()}
-    # These modules execute before native tracing begins. Bind the actual
-    # snapshot, including on host-side verification of a different checkout.
     if ["file", "engine", "scripts/lib/placement_groups/compiler.py"] in phases["sm188"]:
-        observed["bootstrap"] = {
-            path: trees[repo].files[path].xxh128 for repo, path in (
-                ("engine", "python/tools/lib/_pinned_sparkinfer.py"),
-                ("engine", "scripts/build/kernel-records.py"),
-                ("engine", "scripts/build/verify-sparkinfer-source.py"),
-                ("fork", "b12x/_lib/compiler.py"),
-            )
-        }
+        # Both fresh worker modes use the same bootstrap. Reject legacy
+        # declarations that omitted it, even on a pinned-receipt cache hit.
+        bootstrap = [q for q in phases["sm188"] if q[0] == "bootstrap"]
+        if (not bootstrap or bootstrap != [q for q in phases["catalog"] if q[0] == "bootstrap"]):
+            raise ValueError("missing or inconsistent native bootstrap declarations")
     observed["implementation_xxh128"] = _implementation()
     return observed
 
@@ -153,7 +161,7 @@ def bind_job(trees, phases, request, toolchain, build_kind="development"):
         raise ValueError("package requests cannot contain measured labels")
     reads = {}
     for q, value in zip(observed["sm188"]["queries"], observed["sm188"]["results"], strict=True):
-        if q[0] == "file":
+        if q[0] in ("file", "bootstrap"):
             _, repo, path = q
             name = FORK + "/" + path if repo == "fork" else path
             reads[name] = trees[repo].files[value[1]].sha256
