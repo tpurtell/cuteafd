@@ -479,6 +479,18 @@ impl FamilyModel for Model {
         self.core.validate_runtime_groups(&self.cfg).map_err(ConfigError::from_anyhow)
     }
     fn native_serving_admission(&self) -> bool { true }
+    fn check_target_cache(&self, options: cuteafd_loader_placement::serving_capacity::CacheOptions) -> Result<(), ConfigError> {
+        use crate::families::kimi_k3::{records::{DraftKv, IntegerKvSetup, KvFormats}, resolve_attention};
+        let gpus = options.coordinator_ranks;
+        let formats = KvFormats::new(options.mla_kv, DraftKv::Absent).map_err(ConfigError::from_anyhow)?;
+        formats.require_qualified_setup(IntegerKvSetup {
+            is_k31: self.cfg.dsa.is_some(),
+            has_split_core: self.core.has_split_core(),
+            gpus,
+            attention: resolve_attention(options.attention_placement, gpus),
+            decode_rows: usize::try_from(options.decode_rows).map_err(|_| ConfigError("Kimi decode rows overflow".into()))?,
+        }).map_err(ConfigError::from_anyhow)
+    }
     fn cache_geometry(&self, options: cuteafd_loader_placement::serving_capacity::CacheOptions)
         -> Result<Option<cuteafd_loader_placement::serving_capacity::FamilyCacheGeometry>, cuteafd_loader_placement::serving_capacity::CacheGeometryError> {
         use cuteafd_loader_placement::{placement::AttentionPlacement, serving_capacity::CacheGeometryError};

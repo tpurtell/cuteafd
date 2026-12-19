@@ -709,6 +709,15 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv(
             // 1. DECODE_ROWS > 64 (even with auto attention on qualified K3 compact core and missing manifest).
             let report = plan_with(k6_input, 2, None, 128, mla_kv, draft_kv, drafter, &missing_manifest);
             assert!(!report.placement_supported, "{kv_marker} decode_rows=128");
+            let cache = report.cache_requirements.as_ref().unwrap();
+            if mla_kv == I8 {
+                assert!(cache.target_only_layouts.is_empty());
+                assert_eq!(cache.unavailable_layouts.len(), 2);
+                assert!(cache.unavailable_layouts.iter().all(|failure| failure.reason.contains("DECODE_ROWS=128")));
+            } else {
+                // The target cache does not include an active integer drafter.
+                assert_eq!(cache.target_only_layouts.len(), 2);
+            }
             let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
             assert!(text.contains("has not been tested") && text.contains("DECODE_ROWS=128")
                 && text.contains(kv_marker) && !text.contains("missing"), "{text}");
@@ -719,6 +728,11 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv(
             for (att, marker) in [(Heads, "ATTENTION_PLACEMENT=heads"), (Layers, "ATTENTION_PLACEMENT=layers")] {
                 let report = plan_with(k6_input, 2, Some(att), 64, mla_kv, draft_kv, drafter, &installed);
                 assert!(!report.placement_supported, "{kv_marker} {marker}");
+                if mla_kv == I8 {
+                    let cache = report.cache_requirements.as_ref().unwrap();
+                    assert!(cache.unavailable_layouts.iter().any(|failure|
+                        failure.coordinator_ranks == 2 && failure.reason.contains(marker)));
+                }
                 let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
                 assert!(text.contains("has not been tested") && text.contains(marker)
                     && text.contains(kv_marker) && !text.contains("missing"), "{text}");
@@ -728,6 +742,15 @@ fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv(
         // 3. 1-RTX K3 dense (covers I8, sub-byte I4:I8, and active draft I8).
         let report = plan_with(k6_input, 1, None, 64, mla_kv, draft_kv, drafter, &installed);
         assert!(!report.placement_supported, "{kv_marker} 1-rtx k3");
+        if mla_kv != Fp8 {
+            let cache = report.cache_requirements.as_ref().unwrap();
+            assert_eq!(cache.target_only_layouts.len(), 1);
+            let layout = &cache.target_only_layouts[0];
+            assert_eq!(layout.ranks.len(), 2);
+            assert_eq!(layout.ranks[0].persistent_unit_bytes, (24 * 64 * mla_kv.record_bytes() / 2) as u64);
+            assert!(cache.unavailable_layouts.iter().any(|failure|
+                failure.coordinator_ranks == 1 && failure.reason.contains("RTX_GPUS=1")));
+        }
         let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
         assert!(text.contains("has not been tested") && text.contains("RTX_GPUS=1")
             && text.contains(kv_marker) && !text.contains("missing"), "{text}");

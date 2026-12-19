@@ -40,10 +40,12 @@ pub fn cache_requirements_with(
     let mut layouts = Vec::new();
     let mut failures = Vec::new();
     for coordinator_ranks in [1, 2] {
-        match model.cache_geometry(CacheOptions {
-            coordinator_ranks,
-            ..options
-        }) {
+        let selected = CacheOptions { coordinator_ranks, ..options };
+        if let Err(error) = model.check_target_cache(selected) {
+            failures.push(CacheLayoutFailure { coordinator_ranks, reason: error.to_string() });
+            continue;
+        }
+        match model.cache_geometry(selected) {
             Ok(Some(layout)) => layouts.push(layout),
             Ok(None) => return Ok(None),
             Err(error) => failures.push(CacheLayoutFailure {

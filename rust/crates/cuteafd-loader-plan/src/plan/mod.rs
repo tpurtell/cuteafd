@@ -1677,6 +1677,13 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         nemochonk_kv: options.layout.as_ref().map_or_default(|layout| layout.nemochonk_kv),
         ..Default::default()
     };
+    if family.id() == "kimi_k3" {
+        cache_options.attention_placement = report.requested_attention;
+        cache_options.decode_rows = u64::from(report.decode_rows);
+        if let Some(layout) = &options.layout {
+            cache_options.mla_kv = layout.mla_kv;
+        }
+    }
     if family.id() == "ling3" {
         // Match placement's MLA pages, KDA state slots and verify replay width.
         cache_options.decode_rows = u64::from(report.decode_rows);
