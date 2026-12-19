@@ -7,6 +7,8 @@ use crate::shared::memory::Tag;
 
 pub struct Projection {
     pub name: String,
+    /// The EXL3 codebook of the projection's tensors; None for native (non-EXL3) projections.
+    pub codebook: Option<cuteafd_loader_io::Exl3Codebook>,
     /// A trellis job's codebook marker tensor and the four bytes it must hold.
     pub marker: Option<(String, u32)>,
     pub offset: usize,
@@ -15,12 +17,12 @@ pub struct Projection {
 }
 
 impl Projection {
-    pub fn new(catalog: &OfficialV41Catalog, name: String, marker: Option<(String, u32)>,
-        offset: usize, slices: [V41Exl3TensorSlice; 2]) -> Result<Self> {
+    pub fn new(catalog: &OfficialV41Catalog, name: String, codebook: Option<cuteafd_loader_io::Exl3Codebook>,
+        marker: Option<(String, u32)>, offset: usize, slices: [V41Exl3TensorSlice; 2]) -> Result<Self> {
         let bytes = usize::try_from(catalog.tensor(&name)?.metadata.byte_length)?;
         V41Exl3TensorSlice::validate_pair(slices, bytes)?;
         ensure!(marker.is_some() == name.ends_with(".trellis"), "EXL3 marker check belongs to trellis jobs only");
-        Ok(Self { name, marker, offset, bytes, slices })
+        Ok(Self { name, codebook, marker, offset, bytes, slices })
     }
 
     pub fn read(&self, catalog: &OfficialV41Catalog, destination: &mut [u8]) -> Result<usize> {
@@ -31,12 +33,7 @@ impl Projection {
             ensure!(u32::from_le_bytes(marker) == *expected, "unsupported EXL3 codebook marker {name}");
         }
         read += catalog.read_projection_once(&self.name, destination)?;
-        let finite = |values: &[u8]| values.chunks_exact(2).all(|v| u16::from_le_bytes([v[0], v[1]]) & 0x7c00 != 0x7c00);
-        if [".suh", ".svh"].iter().any(|suffix| self.name.ends_with(suffix)) {
-            ensure!(finite(destination), "non-finite EXL3 rotation in {}", self.name);
-        } else if self.name.ends_with(".fitq_srow") {
-            ensure!(finite(destination), "non-finite EXL3 FITQ row scale in {}", self.name);
-        }
+        check_read(self.codebook, &self.name, destination)?;
         Ok(read)
     }
 
@@ -55,6 +52,23 @@ impl Projection {
                 slice.selected_row_bytes, slice.rows, stream.raw)
         })
     }
+}
+
+/// What a paired read checks of a projection's source bytes, before either rank's upload: FITQ input signs are
+/// exactly +-1 (FITQ stores no input-channel scales), every sign record and FITQ row scale is finite F16.
+fn check_read(codebook: Option<cuteafd_loader_io::Exl3Codebook>, name: &str, bytes: &[u8]) -> Result<()> {
+    if codebook == Some(cuteafd_loader_io::Exl3Codebook::Fitq) {
+        if let Some(stem) = name.strip_suffix(".suh") {
+            cuteafd_loader_io::formats::dense_trellis::validate_fitq_input_signs(stem, bytes)?;
+        }
+    }
+    let finite = |values: &[u8]| values.chunks_exact(2).all(|v| u16::from_le_bytes([v[0], v[1]]) & 0x7c00 != 0x7c00);
+    if [".suh", ".svh"].iter().any(|suffix| name.ends_with(suffix)) {
+        ensure!(finite(bytes), "non-finite EXL3 rotation in {name}");
+    } else if name.ends_with(".fitq_srow") {
+        ensure!(finite(bytes), "non-finite EXL3 FITQ row scale in {name}");
+    }
+    Ok(())
 }
 
 fn admit_banks(lanes: usize, bytes: usize, admitted: usize) -> Result<usize> {
@@ -195,6 +209,28 @@ pub fn read_group(catalog: &OfficialV41Catalog, plans: &[Vec<Projection>],
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_loader_io::Exl3Codebook;
+
+    #[test]
+    fn a_paired_fitq_read_refuses_input_scales_and_other_codebooks_keep_theirs() {
+        let half = |values: &[u16]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let suh = "model.layers.3.mlp.experts.7.up_proj.suh";
+        check_read(Some(Exl3Codebook::Fitq), suh, &half(&[0x3c00, 0xbc00, 0x3c00])).unwrap();
+        for bad in [0x4000u16, 0x3800, 0x0000] {
+            let error = check_read(Some(Exl3Codebook::Fitq), suh, &half(&[0x3c00, 0xbc00, bad])).unwrap_err().to_string();
+            assert!(error.contains("up_proj.suh[2]") && error.contains("not +-1"), "{error}");
+        }
+        // MCG / MUL1 and native projections store real input scales: finite is all they must be.
+        for codebook in [Some(Exl3Codebook::Mcg), Some(Exl3Codebook::Mul1), None] {
+            check_read(codebook, suh, &half(&[0x4000, 0x3800, 0x3c00])).unwrap();
+            assert!(check_read(codebook, suh, &half(&[0x7c00])).is_err());
+        }
+        // FITQ's other tensors are no signs; their own checks stay.
+        check_read(Some(Exl3Codebook::Fitq), "x.svh", &half(&[0x3c00, 0])).unwrap();
+        check_read(Some(Exl3Codebook::Fitq), "x.fitq_srow", &half(&[0x4000, 0x3800])).unwrap();
+        assert!(check_read(Some(Exl3Codebook::Fitq), "x.fitq_srow", &half(&[0x7e00])).is_err());
+    }
+
     #[test]
     fn double_banks_fit_existing_pair_admission() {
         // Native: two ranks x 16 half projections = two banks x 8 full.
@@ -225,16 +261,16 @@ mod tests {
     fn projection_slots_are_disjoint_and_preserve_padding() -> Result<()> {
         let slice = V41Exl3TensorSlice { rows: 1, source_row_bytes: 4,
             column_start_bytes: 0, selected_row_bytes: 4 };
-        let plans = [Projection { name: "a".into(), marker: None, offset: 0, bytes: 4, slices: [slice; 2] },
-            Projection { name: "b".into(), marker: None, offset: 8, bytes: 4, slices: [slice; 2] }];
+        let plans = [Projection { name: "a".into(), codebook: None, marker: None, offset: 0, bytes: 4, slices: [slice; 2] },
+            Projection { name: "b".into(), codebook: None, marker: None, offset: 8, bytes: 4, slices: [slice; 2] }];
         let mut bank = [7; 16];
         for (job, destination) in projection_slots(&plans, &mut bank)? {
             destination.fill(if job.offset == 0 { 1 } else { 2 });
         }
         assert_eq!(bank, [1,1,1,1,7,7,7,7,2,2,2,2,7,7,7,7]);
         assert!(projection_slots(&plans, &mut [0; 11]).is_err());
-        let overlap = [Projection { name: "a".into(), marker: None, offset: 0, bytes: 8, slices: [slice; 2] },
-            Projection { name: "b".into(), marker: None, offset: 4, bytes: 4, slices: [slice; 2] }];
+        let overlap = [Projection { name: "a".into(), codebook: None, marker: None, offset: 0, bytes: 8, slices: [slice; 2] },
+            Projection { name: "b".into(), codebook: None, marker: None, offset: 4, bytes: 4, slices: [slice; 2] }];
         assert!(projection_slots(&overlap, &mut bank).is_err());
         Ok(())
     }

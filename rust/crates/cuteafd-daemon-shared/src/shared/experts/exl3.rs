@@ -476,7 +476,8 @@ impl<'a> Exl3Weights<'a> {
                         let marker = weights[0][index].layout.trellis_marker(&weights[0][index].layout.loads[job])?;
                         ensure!(marker == weights[1][index].layout.trellis_marker(&weights[1][index].layout.loads[job])?,
                             "paired EXL3 codebook marker mismatch");
-                        let projection = Projection::new(catalog, name.clone(), marker, offset,
+                        let projection = Projection::new(catalog, name.clone(),
+                            Some(weights[0][index].layout.codebook), marker, offset,
                             [catalog.exl3_tensor_slice(name, 2, 0)?, catalog.exl3_tensor_slice(name, 2, 1)?])?;
                         offset += projection.bytes;
                         Ok(projection)

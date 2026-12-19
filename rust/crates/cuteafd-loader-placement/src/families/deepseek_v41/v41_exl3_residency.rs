@@ -242,33 +242,48 @@ impl V41Exl3Residency {
                 self.codebook.marker().to_ascii_uppercase()
             );
         }
-        let bytes = if let Some(map) = &self.unit_map {
+        let source = if let Some(map) = &self.unit_map {
             ensure!(staging.len() >= load.bytes, "compact EXL3 staging too small");
-            let bytes = catalog.read_exl3_tensor_units_into(&load.tensor, map,
-                load.expert.context("compact EXL3 load lacks expert")?, staging, scratch)?;
-            ensure!(bytes <= load.bytes, "compact EXL3 source exceeds admitted load");
-            // Rotations retain the compiled maximum width, while compressed
-            // weights have no padding. Zero scales make missing H128 blocks inert.
-            staging[bytes..load.bytes].fill(0);
-            load.bytes
+            catalog.read_exl3_tensor_units_into(&load.tensor, map,
+                load.expert.context("compact EXL3 load lacks expert")?, staging, scratch)?
         } else if let Some(slice) = self.ling_slice {
             self.validate_ling_slice(slice)?;
             catalog.read_exl3_tensor_into_slice(&load.tensor, slice, staging, scratch)?
         } else {
             catalog.read_exl3_tensor_into(&load.tensor, self.world, self.rank, staging, scratch)?
         };
-        ensure!(bytes == load.bytes, "EXL3 residency/read size mismatch");
-        if !load.tensor.ends_with(".trellis") {
-            ensure!(
-                staging[..bytes]
-                    .chunks_exact(2)
-                    .all(|v| u16::from_le_bytes([v[0], v[1]]) & 0x7c00 != 0x7c00),
-                "non-finite EXL3 rotation in {}",
-                load.tensor
-            );
-        }
-        Ok(bytes)
+        // Only a compact load is padded: the others must read exactly the admitted bytes.
+        let padded = if self.unit_map.is_some() { load.bytes } else { source };
+        ensure!(padded == load.bytes, "EXL3 residency/read size mismatch");
+        finish_exl3_load(self.codebook, &load.tensor, staging, source, padded)
     }
+}
+
+/// Checks the source bytes of one EXL3 load in `staging[..source]`, then zero-pads a compact load up to `padded`.
+/// FITQ input signs (`.suh`) are checked as read, before the padding: FITQ stores no input-channel scales, so each
+/// is exactly +-1. Every sign record and row scale must then be finite F16. Returns `padded`.
+pub fn finish_exl3_load(codebook: cuteafd_loader_io::Exl3Codebook, tensor: &str, staging: &mut [u8], source: usize,
+    padded: usize) -> Result<usize> {
+    ensure!(source <= padded, "compact EXL3 source exceeds admitted load");
+    ensure!(padded <= staging.len(), "compact EXL3 staging too small");
+    if codebook == cuteafd_loader_io::Exl3Codebook::Fitq {
+        if let Some(stem) = tensor.strip_suffix(".suh") {
+            cuteafd_loader_io::formats::dense_trellis::validate_fitq_input_signs(stem, &staging[..source])?;
+        }
+    }
+    // Rotations retain the compiled maximum width, while compressed
+    // weights have no padding. Zero scales make missing H128 blocks inert.
+    staging[source..padded].fill(0);
+    if !tensor.ends_with(".trellis") {
+        ensure!(
+            staging[..padded]
+                .chunks_exact(2)
+                .all(|v| u16::from_le_bytes([v[0], v[1]]) & 0x7c00 != 0x7c00),
+            "non-finite EXL3 rotation in {}",
+            tensor
+        );
+    }
+    Ok(padded)
 }
 
 /// Checkpoint descriptor for per-expert output RMSNorm applied before routing weights.
@@ -891,6 +906,38 @@ pub(super) mod tests {
     use super::*;
     use crate::{OfficialV41Config, V41Exl3Projection};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn fitq_input_signs_are_checked_as_read_before_the_compact_padding() {
+        use cuteafd_loader_io::Exl3Codebook;
+        let half = |values: &[u16], room: usize| {
+            let mut bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+            bytes.resize(room, 0xff);
+            bytes
+        };
+        let signs = [0x3c00u16, 0xbc00, 0x3c00, 0xbc00];
+        let tensor = "model.layers.0.mlp.experts.0.gate_proj.suh";
+        // Valid signs, padded with zeros up to the admitted width.
+        let mut staging = half(&signs, 16);
+        assert_eq!(finish_exl3_load(Exl3Codebook::Fitq, tensor, &mut staging, 8, 16).unwrap(), 16);
+        assert_eq!(staging, half(&signs, 8).into_iter().chain([0; 8]).collect::<Vec<_>>());
+        // An input-channel scale (2.0, or a finite 0.5) refuses the load.
+        for bad in [0x4000u16, 0x3800] {
+            let mut staging = half(&[0x3c00, bad, 0x3c00, 0xbc00], 16);
+            let error = finish_exl3_load(Exl3Codebook::Fitq, tensor, &mut staging, 8, 16).unwrap_err().to_string();
+            assert!(error.contains("gate_proj.suh[1]") && error.contains("not +-1"), "{error}");
+        }
+        // Other codebooks store real input scales; other FITQ tensors are not signs.
+        for codebook in [Exl3Codebook::Mcg, Exl3Codebook::Mul1] {
+            let mut staging = half(&[0x4000, 0x3800, 0x3c00, 0xbc00], 8);
+            assert_eq!(finish_exl3_load(codebook, tensor, &mut staging, 8, 8).unwrap(), 8);
+        }
+        let mut staging = half(&[0x4000, 0x3800], 4);
+        finish_exl3_load(Exl3Codebook::Fitq, "model.layers.0.mlp.experts.0.gate_proj.fitq_srow", &mut staging, 4, 4).unwrap();
+        // Still refused: a source longer than the admitted load and a non-finite rotation.
+        assert!(finish_exl3_load(Exl3Codebook::Mcg, tensor, &mut half(&signs, 16), 10, 8).is_err());
+        assert!(finish_exl3_load(Exl3Codebook::Mcg, tensor, &mut half(&[0x7c00], 2), 2, 2).is_err());
+    }
 
     #[test]
     fn memoized_arena_bytes_match_native_plans_and_mutated_headers() -> Result<()> {
