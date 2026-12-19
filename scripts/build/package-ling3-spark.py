@@ -116,10 +116,21 @@ def package(manifest, worlds, build_dir):
         staged.replace(manifest)
 
 
+def read_rtx_pin(manifest: Path):
+    """Require the coordinator programs and adjoining class banks to share a fork."""
+    programs = json.loads(manifest.read_text())
+    lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
+    if (not isinstance(programs, dict) or type(programs.get("schema")) is not int or programs["schema"] != 1
+            or programs.get("capability") != [12, 0] or programs.get("sparkinfer_revision") != lock["revision"]
+            or not isinstance(programs.get("programs"), list)
+            or not any(isinstance(p, dict) and p.get("family") == "ling3" for p in programs["programs"])):
+        raise ValueError("expected an SM120 Ling PROGRAMS.json at the pinned SparkInfer revision")
+    return lock["revision"], lock["source_tree_sha256"]
+
+
 def verify_rtx(manifest: Path):
     root, banks = manifest.resolve().parent / "ling3", rtx_banks()
-    lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
-    revision, tree = lock["revision"], lock["source_tree_sha256"]
+    revision, tree = read_rtx_pin(manifest)
     expected = ling.kit_document("rtx", revision, tree, [
         ling.kit_entry(bank, ling._sealed_bank_files(root, bank, revision, tree)) for bank in banks])
     if json.loads((root / "rtx" / ling.KIT_FILE).read_text()) != expected:
@@ -128,14 +139,14 @@ def verify_rtx(manifest: Path):
 
 
 def package_rtx(manifest, build_dir):
-    lock = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_text())
+    revision, tree = read_rtx_pin(manifest)
     links, banks = link_args(build_dir), rtx_banks()
     output = ling.candidate_root(manifest.parent) / "ling3"
     with tempfile.TemporaryDirectory(dir=build_dir.resolve(), prefix="ling3-") as work, \
             tempfile.TemporaryDirectory(dir=output.parent, prefix=".ling3-") as stage:
         root = Path(stage) / "ling3"
         for bank in banks:
-            build_bank(bank, Path(work), root, links, lock["revision"], lock["source_tree_sha256"])
+            build_bank(bank, Path(work), root, links, revision, tree)
         ling.publish_kit("rtx", root, banks)
         if output.exists():
             shutil.rmtree(output)

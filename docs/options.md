@@ -16,8 +16,10 @@ and packages RTX onboarding/NextN banks alongside Spark TP2, TP3, TP4 and TP6
 (EXL3 K4 and official FP8) together. The family scope checks both the one-RTX
 K4 and two-RTX FP8 inventories. Select `--scope ling3-export` or
 `--scope ling3-fp8-2x-export` to check just one. The default shipping matrix leaves it off.
-Ling remains planned pending qualification (2× RTX TP2 is opt-in via `RTX_GPUS=2`
-until hardware-qualified).
+The coordinator checks that its SM120 `PROGRAMS.json` and RTX banks use the
+same pinned SparkInfer revision. Ling remains planned pending release qualification.
+Use `RTX_GPUS=2` for TP2. The official FP8 golden passed on one and two RTX
+with four Sparks, and the EXL3 K4 golden passed on one RTX with four Sparks.
 
 `CUTEAFD_EXPORT_MEMORY` (unset by default; no behavior change when unset outside managed durable jobs) is an
 opt-in coordinator-only hard memory cap for `./build.sh`'s CPU-only AOT export

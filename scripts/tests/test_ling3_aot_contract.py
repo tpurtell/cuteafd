@@ -957,11 +957,12 @@ def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path, m
         symbols.update((entry, prefix + "cuda_init", prefix + "cuda_load_to_device"))
         programs.append(dict(family=family, name=name, entry=entry))
     assert {p["name"] for p in programs} == release.ling_coordinator_names(dual=True)
-    from test_ling3_routed_decode_worklist import _script, ling, sealed_banks
+    from test_ling3_routed_decode_worklist import REV, _script, ling, sealed_banks
 
     manifest = tmp_path / "share/PROGRAMS.json"
     manifest.parent.mkdir()
-    manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs)))
+    coordinator = dict(schema=1, capability=[12, 0], sparkinfer_revision=REV, programs=programs)
+    manifest.write_text(json.dumps(coordinator))
     spark = _script("scripts/build/package-ling3-spark.py", "_ling_rtx_release")
     rtx = spark.rtx_banks()
     ling.publish_kit("rtx", sealed_banks(manifest.parent, rtx), rtx)
@@ -981,6 +982,10 @@ def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path, m
     release.check_inventory(tmp_path, "coordinator", wanted)
     wanted_2x = release.requirements(ROOT, matrix, "ling3-fp8-2x-export")
     release.check_inventory(tmp_path, "coordinator", wanted_2x)
+    manifest.write_text(json.dumps(dict(coordinator, sparkinfer_revision="1" * 40)))
+    with pytest.raises(ValueError, match="pinned SparkInfer revision"):
+        release.check_inventory(tmp_path, "coordinator", wanted)
+    manifest.write_text(json.dumps(coordinator))
     api.remove("cuteafd_kernels_program_launch")
     with pytest.raises(ValueError, match="kernels program API"):
         release.check_inventory(tmp_path, "coordinator", wanted)
@@ -996,14 +1001,14 @@ def test_ling_release_installed_coordinator(ling_release, ling3_env, tmp_path, m
     symbols.add(programs[0]["entry"])
     tp1_names = release.ling_coordinator_names()
     tp1 = [program for program in programs if program["name"] in tp1_names]
-    manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=tp1)))
+    manifest.write_text(json.dumps(dict(coordinator, programs=tp1)))
     release.check_inventory(tmp_path, "coordinator", release.requirements(ROOT, matrix, "ling3-export"))
     with pytest.raises(ValueError, match="missing program families .*ling32"):
         release.check_inventory(tmp_path, "coordinator", wanted)
-    manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs[:-1])))
+    manifest.write_text(json.dumps(dict(coordinator, programs=programs[:-1])))
     with pytest.raises(ValueError, match="missing Ling programs"):
         release.check_inventory(tmp_path, "coordinator", wanted_2x)
-    manifest.write_text(json.dumps(dict(schema=1, capability=[12, 0], programs=programs)))
+    manifest.write_text(json.dumps(coordinator))
     (manifest.parent / "ling3/rtx/kit.json").write_text("{}")
     with pytest.raises(ValueError, match="RTX kit"):
         release.check_inventory(tmp_path, "coordinator", wanted)
