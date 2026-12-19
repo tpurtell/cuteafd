@@ -1642,12 +1642,12 @@ fn check_mc_fitq2_f32_full_matrix(stored: [usize; 2], canonical: [usize; 2], rat
             let mut f32_manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
             CoreCharges::from_package(
                 &mc.geometry, SplitCore::Trellis(&mc.core), &vec![0; 40], 1, 64, 2048,
-                None, Policy::Exact, &f32_manifest,
+                None, cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT, &[188], &f32_manifest,
             )?;
             f32_manifest["families"]["dense_trellis_k6"]["fitq_srow_bytes"] = serde_json::json!(2);
             let err = CoreCharges::from_package(
                 &mc.geometry, SplitCore::Trellis(&mc.core), &vec![0; 40], 1, 64, 2048,
-                None, Policy::Exact, &f32_manifest,
+                None, cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT, &[188], &f32_manifest,
             ).unwrap_err();
             assert!(format!("{err:#}").contains("FITQ row-scale width differs from checkpoint"), "{err:#}");
         }
@@ -1733,7 +1733,8 @@ fn check_mc_fitq2_f32_full_matrix(stored: [usize; 2], canonical: [usize; 2], rat
             for rtx in [1usize, 2] {
                 let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, rtx, 2048, Request::Auto)?;
                 assert_eq!(experts.fitq_prefill, Policy::Int8);
-                let compact = CompactCore::read(&model, &kit_handle.manifest()?, Policy::Exact, None)?;
+                let compact = CompactCore::read(&model, &kit_handle.manifest()?,
+                    cuteafd_loader_placement::plan::fitq_prefill::CorePrefill::EXACT, vec![188; rtx], None)?;
                 for kv in [GqaRowServingLayout::I4m, GqaRowServingLayout::I4mr] {
                     for with_draft in [false, true] {
                         let shape = Shape {
