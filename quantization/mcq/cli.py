@@ -197,7 +197,9 @@ def packages(recipe, source, root):
     codebook that always refits."""
     from . import adapters, encode, fork
     mc = bool(recipe.core_widths)
-    policy = rotating.for_recipe(recipe.rotation, adapters.load(recipe.adapter)(source, [], **_options(recipe)))
+    # Only a wide rotation reads the adapter's split inputs, which some adapters take from the checkpoint.
+    policy = rotating.NARROW if recipe.rotation == rotating.NARROW.mode else rotating.for_recipe(
+        recipe.rotation, adapters.load(recipe.adapter)(source, [], **_options(recipe)))
     rows = []
     for codebook, bits in recipe.variants():
         if policy != rotating.NARROW and not fork.codebook(codebook).states_rotation:
