@@ -68,9 +68,8 @@ pub struct DsaSegment {
 /// Per-layer DSA KV + FP8 indexer operands passed into `run_mixer` or MTP DSA.
 #[derive(Debug, Clone, Copy)]
 pub struct DsaBatch<'s> {
-    pub kv_cache: Buffer,
+    pub kv: super::state::KvRows,
     pub indexer_cache: Option<Buffer>,
-    pub pool_pages: usize,
     /// `1` for single-sequence prefill unit, `rows` for per-row independent decode/verify/MTP.
     pub table_batch: usize,
     pub table_width: usize,
@@ -540,6 +539,7 @@ pub unsafe fn run_dsa_records_only(
     sm_count: usize,
     stream: *mut c_void,
 ) -> Result<()> {
+    let kv_cache = dsa_batch.kv.operand(kv_write.layout.kv_format, None)?;
     let d = cfg.dim;
     let x = ws.rows("x", 0, rows, d, 2)?;
     let st = carve_dsa_stage(ws, cfg, idx_heads, rows)?;
@@ -553,11 +553,11 @@ pub unsafe fn run_dsa_records_only(
         kv_write.launch(
             KvCacheWriteBatch {
                 rows,
-                pool_pages: dsa_batch.pool_pages,
+                pool_pages: dsa_batch.kv.pages(),
                 scale_floor: 0.0,
                 key: k,
                 value: v,
-                kv_cache: dsa_batch.kv_cache,
+                kv_cache,
                 slot_mapping: slots,
             },
             stream,
@@ -570,7 +570,7 @@ pub unsafe fn run_dsa_records_only(
             wk_prog.launch(rows, x, idx_w.wk, idx_k, stream)?;
             phase.index_k_write.launch(
                 rows,
-                dsa_batch.pool_pages,
+                dsa_batch.kv.pages(),
                 index_norm_eps,
                 0.0,
                 idx_k,
@@ -638,6 +638,7 @@ pub unsafe fn run_dsa_attention(
     out: Buffer,
     stream: *mut c_void,
 ) -> Result<()> {
+    let kv_cache = dsa_batch.kv.operand(kv_write.layout.kv_format, Some(sparse_mqa.layout.kv_format))?;
     let d = cfg.dim;
     let x = ws.rows("x", 0, rows, d, 2)?;
     let st = carve_dsa_stage(ws, cfg, idx_heads, rows)?;
@@ -671,11 +672,11 @@ pub unsafe fn run_dsa_attention(
         kv_write.launch(
             KvCacheWriteBatch {
                 rows,
-                pool_pages: dsa_batch.pool_pages,
+                pool_pages: dsa_batch.kv.pages(),
                 scale_floor: 0.0,
                 key: k,
                 value: v,
-                kv_cache: dsa_batch.kv_cache,
+                kv_cache,
                 slot_mapping: slots,
             },
             stream,
@@ -714,7 +715,7 @@ pub unsafe fn run_dsa_attention(
             )?;
             phase.index_k_write.launch(
                 rows,
-                dsa_batch.pool_pages,
+                dsa_batch.kv.pages(),
                 index_norm_eps,
                 0.0,
                 idx_k,
@@ -728,7 +729,7 @@ pub unsafe fn run_dsa_attention(
                 phase.index_topk.launch(
                     IndexTopKBatch {
                         rows,
-                        pool_pages: dsa_batch.pool_pages,
+                        pool_pages: dsa_batch.kv.pages(),
                         table_width: dsa_batch.table_width,
                         table_stride: dsa_batch.table_stride,
                         device_sm_count: Some(sm_count),
@@ -761,7 +762,7 @@ pub unsafe fn run_dsa_attention(
                     phase.index_topk.launch(
                         IndexTopKBatch {
                             rows: seg.rows,
-                            pool_pages: dsa_batch.pool_pages,
+                            pool_pages: dsa_batch.kv.pages(),
                             table_width: seg.table_width,
                             table_stride: 0,
                             device_sm_count: Some(sm_count),
@@ -787,13 +788,13 @@ pub unsafe fn run_dsa_attention(
             sparse_mqa.launch(
                 SparseMqaBatch {
                     rows,
-                    num_cache_pages: dsa_batch.pool_pages,
+                    num_cache_pages: dsa_batch.kv.pages(),
                     table_batch: dsa_batch.table_batch,
                     table_width: dsa_batch.table_width,
                     topk_width: topk,
                     sm_scale: NemoChonkSparseMqa::default_sm_scale(),
                     query: q,
-                    kv_cache: dsa_batch.kv_cache,
+                    kv_cache,
                     block_table: page_table.expect("singleton page_table"),
                     request_ids,
                     topk_indices: Some(topk_indices),
@@ -815,13 +816,13 @@ pub unsafe fn run_dsa_attention(
                 sparse_mqa.launch(
                     SparseMqaBatch {
                         rows: seg.rows,
-                        num_cache_pages: dsa_batch.pool_pages,
+                        num_cache_pages: dsa_batch.kv.pages(),
                         table_batch: 1,
                         table_width: seg.table_width,
                         topk_width: topk,
                         sm_scale: NemoChonkSparseMqa::default_sm_scale(),
                         query: seg_q,
-                        kv_cache: dsa_batch.kv_cache,
+                        kv_cache,
                         block_table: seg.page_table,
                         request_ids: seg_request_ids,
                         topk_indices: Some(seg_topk),

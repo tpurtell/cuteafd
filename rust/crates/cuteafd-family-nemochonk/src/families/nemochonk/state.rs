@@ -25,7 +25,7 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::GqaRowServingLayout;
 use cuteafd_ffi::{
-    nemochonk::{self, INDEX_HEAD_DIM, INDEX_PAGE_BYTES, PAGE_SIZE},
+    nemochonk::{self, NemoChonkKvFormat, INDEX_HEAD_DIM, INDEX_PAGE_BYTES, PAGE_SIZE},
     CuteafdDeviceBuffer as Buffer,
 };
 use cuteafd_loader_nemochonk::families::nemochonk::{
@@ -373,6 +373,60 @@ pub fn indexer_page_slices(page_buf: Buffer, rows: usize) -> Result<Vec<Buffer>>
         .collect()
 }
 
+/// One layer's contiguous KV operand. Target and MTP both use the native
+/// row stride, including K1 scale and zero-point bytes. Indexer pages and
+/// draft sidecars must never be part of this view.
+#[derive(Debug, Clone, Copy)]
+pub struct KvRows {
+    format: NemoChonkKvFormat,
+    pages: usize,
+    buffer: Buffer,
+}
+
+impl KvRows {
+    pub fn new(format: NemoChonkKvFormat, pages: usize, buffer: Buffer) -> Result<Self> {
+        let page_bytes = format.page_bytes(PAGE_SIZE)?;
+        ensure!(
+            pages > 0 && pages.checked_mul(page_bytes) == Some(buffer.bytes),
+            "NemoChonk {} KV extent {} B differs from {pages} pages of {page_bytes} B",
+            format.as_str(), buffer.bytes
+        );
+        Ok(Self { format, pages, buffer })
+    }
+
+    pub fn pages(self) -> usize {
+        self.pages
+    }
+
+    pub fn page_bytes(self) -> usize {
+        PAGE_SIZE * self.format.row_bytes()
+    }
+
+    pub fn bytes(self) -> usize {
+        self.buffer.bytes
+    }
+
+    /// The FFI accepts larger allocations. A narrower writer on such a pool
+    /// would use the wrong stride, so check both programs before the first write.
+    pub fn operand(self, writer: NemoChonkKvFormat, reader: Option<NemoChonkKvFormat>) -> Result<Buffer> {
+        ensure!(
+            writer == self.format && reader.is_none_or(|r| r == self.format),
+            "NemoChonk KV program mismatch: pool {:?}, writer {writer:?}, reader {reader:?}",
+            self.format
+        );
+        Ok(self.buffer)
+    }
+
+    pub fn prefix(self, page: usize, rows: usize) -> Result<Buffer> {
+        ensure!(
+            page < self.pages && (1..=PAGE_SIZE).contains(&rows),
+            "NemoChonk KV page {page} rows {rows} outside pool"
+        );
+        let stride = self.format.row_bytes();
+        view(self.buffer, page * self.page_bytes(), rows * stride)
+    }
+}
+
 /// One rank's DSA KV + FP8 indexer page geometry (`nemochonk.r{g}.dsa.pages`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DsaPageLayout {
@@ -380,7 +434,7 @@ pub struct DsaPageLayout {
     owned_idx: Vec<Option<usize>>,
     pages: usize,
     kv_layout: GqaRowServingLayout,
-    kv_row_bytes: usize,
+    program: NemoChonkKvFormat,
     kv_page_bytes: usize,
     idx_page_bytes: usize,
     total_page_bytes: usize,
@@ -442,7 +496,7 @@ impl DsaPageLayout {
             owned_idx,
             pages,
             kv_layout,
-            kv_row_bytes,
+            program,
             kv_page_bytes,
             idx_page_bytes,
             total_page_bytes,
@@ -502,7 +556,11 @@ impl DsaPageLayout {
         let idx_bytes = self.idx_backing_bytes()?;
         let kv_backings = self
             .owned_kv_blocks()
-            .map(|_| Ok(Rc::new(Allocation::new(device, kv_bytes, kv_tag)?)))
+            .map(|_| {
+                let allocation = Rc::new(Allocation::new(device, kv_bytes, kv_tag)?);
+                let rows = KvRows::new(self.program, self.pages, allocation.buffer)?;
+                Ok((allocation, rows))
+            })
             .collect::<Result<Vec<_>>>()?;
         let idx_backings = self
             .owned_indexer_blocks()
@@ -518,12 +576,12 @@ impl DsaPageLayout {
 
 #[derive(Debug, Clone, Copy)]
 pub struct DsaLayerPages {
-    pub kv: Buffer,
+    pub kv: KvRows,
     pub indexer: Option<Buffer>,
 }
 
 pub struct DsaBank<'a> {
-    kv_backings: Vec<Rc<Allocation<'a>>>,
+    kv_backings: Vec<(Rc<Allocation<'a>>, KvRows)>,
     idx_backings: Vec<Rc<Allocation<'a>>>,
     layout: DsaPageLayout,
 }
@@ -545,7 +603,7 @@ impl<'a> DsaBank<'a> {
         Ok(DsaLayerPages { kv, indexer })
     }
 
-    pub fn kv_layer(&self, block: usize) -> Result<Buffer> {
+    pub fn kv_layer(&self, block: usize) -> Result<KvRows> {
         let ord = self
             .layout
             .owned_kv
@@ -553,7 +611,7 @@ impl<'a> DsaBank<'a> {
             .copied()
             .flatten()
             .with_context(|| format!("NemoChonk DSA KV block {block} not owned here"))?;
-        Ok(self.kv_backings[ord].buffer)
+        Ok(self.kv_backings[ord].1)
     }
 
     pub fn indexer_layer(&self, block: usize) -> Result<Buffer> {
@@ -575,10 +633,8 @@ impl<'a> DsaBank<'a> {
             "NemoChonk DSA page {page} rows {rows} outside pool"
         );
         let mut out = Vec::with_capacity(self.kv_backings.len() + self.idx_backings.len() * 2);
-        let kv_offset = page * self.layout.kv_page_bytes;
-        let kv_len = rows * self.layout.kv_row_bytes;
-        for b in &self.kv_backings {
-            out.push(view(b.buffer, kv_offset, kv_len)?);
+        for (_, kv) in &self.kv_backings {
+            out.push(kv.prefix(page, rows)?);
         }
         let idx_offset = page * self.layout.idx_page_bytes;
         for b in &self.idx_backings {
@@ -591,6 +647,7 @@ impl<'a> DsaBank<'a> {
     pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> {
         self.kv_backings
             .iter()
+            .map(|(allocation, _)| allocation)
             .chain(&self.idx_backings)
             .cloned()
             .collect()
@@ -601,6 +658,37 @@ impl<'a> DsaBank<'a> {
 mod tests {
     use super::*;
     use crate::families::nemochonk::options::tests::nano_config;
+
+    #[test]
+    fn k1_target_launch_and_prefix_use_the_same_typed_pool() -> Result<()> {
+        let cfg = nano_config();
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        for (layout, fmt, row) in [
+            (GqaRowServingLayout::I8, NemoChonkKvFormat::I8, 544),
+            (GqaRowServingLayout::I8I4, NemoChonkKvFormat::I8I4, 416),
+            (GqaRowServingLayout::I4, NemoChonkKvFormat::I4, 288),
+        ] {
+            let plan = DsaPageLayout::new(&cfg, 0, 1, layout, 3)?;
+            let pool = plan.allocate(0, device)?;
+            let layer = pool.layer(plan.owned_kv_blocks().next().unwrap())?;
+            let cache = layer.kv.operand(fmt, Some(fmt))?;
+            assert_eq!(cache.bytes, 3 * PAGE_SIZE * row);
+            assert!(KvRows::new(fmt, 2, cache).is_err());
+            assert!(layer.kv.operand(NemoChonkKvFormat::Bf16, Some(fmt)).is_err());
+            assert!(layer.kv.operand(fmt, Some(NemoChonkKvFormat::Fp8)).is_err());
+            assert!(layer.kv.prefix(3, 1).is_err());
+            assert!(layer.kv.prefix(0, PAGE_SIZE + 1).is_err());
+            for rows in [1, 13, PAGE_SIZE] {
+                let views = pool.page_copy_views(2, rows)?;
+                assert_eq!(views[0].ptr as usize, cache.ptr as usize + 2 * PAGE_SIZE * row);
+                assert_eq!(views[0].bytes, rows * row);
+                assert_eq!(views.iter().map(|v| v.bytes).sum::<usize>(), 8 * rows * (row + 132));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn gdp_and_dsa_layouts_match_placement_and_planar_indexer_slicing() -> Result<()> {

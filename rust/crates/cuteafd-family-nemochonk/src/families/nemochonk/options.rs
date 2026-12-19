@@ -603,6 +603,23 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn k1_public_cli_refuses_unqualified_target_and_active_draft() {
+        for (cfg, sparks) in [(nano_config(), 0), (flash_config(), 2)] {
+            for (target, draft) in [("i8", "bf16"), ("i8:i4", "bf16"), ("i4", "bf16"), ("fp8", "i8")] {
+                let args = parse(&[
+                    "--host-cache-bytes", "0", "--mtp", "3",
+                    "--gqa-kv-cache", target, "--draft-kv-cache", draft,
+                ]);
+                assert!(
+                    matches!(resolve(&args, &cfg, true, sparks),
+                        Err(OptionError::Kv(KvFormatError::Unsupported { .. }))),
+                    "target={target}, draft={draft}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn kv_options_match_planner_and_reject_integer_rows_even_with_mtp_off() {
         let nano = nano_config();
         for target in ["fp8", "bf16:bf16", "i8", "i8:i4", "i4", "i8:i4m", "i4m", "i8:i4mr", "i4mr"] {

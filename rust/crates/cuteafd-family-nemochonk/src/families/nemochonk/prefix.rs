@@ -237,6 +237,10 @@ impl<'a> NemoChonkPrefix<'a> {
                 mtp.pages() == layout.pages,
                 "NemoChonk MTP pages differ from target DSA pool"
             );
+            ensure!(
+                mtp.draft_records() == super::mtp::draft_records_for(cfg, kv.draft),
+                "NemoChonk draft page records differ from the selected KV format"
+            );
             layout.draft_page_bytes = mtp.page_bytes();
             identity = identity.with_draft(Some(mtp.draft_records()));
         }

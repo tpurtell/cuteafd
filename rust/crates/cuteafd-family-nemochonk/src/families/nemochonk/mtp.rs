@@ -26,7 +26,7 @@ use super::{
         run_dsa_records_only, CompactOverrides, DsaBatch, LocalLatentCoord, SLOT_EH_IN,
     },
     programs::{MtpPrograms, PhasePrograms},
-    state::indexer_page_slices,
+    state::{indexer_page_slices, KvRows},
     weights::{LinearWeight, MtpCoreWeights, RankWeights},
     workspace::{MtpDraftStaging, Workspace},
 };
@@ -136,8 +136,7 @@ impl MtpTables {
 /// `[pages * kv_page_bytes | pages * indexer_page_bytes | pages * sidecar_bytes]`.
 pub struct Backing<'a> {
     allocation: Rc<Allocation<'a>>,
-    pages: usize,
-    kv_page: usize,
+    kv: KvRows,
     indexer_page: usize,
     sidecar: usize,
     library: &'a NativeLibrary,
@@ -145,23 +144,9 @@ pub struct Backing<'a> {
 }
 
 impl Backing<'_> {
-    fn kv_page(&self, page: usize) -> Result<Buffer> {
-        ensure!(page < self.pages, "NemoChonk MTP KV page {page} outside pool");
-        view(self.allocation.buffer, page * self.kv_page, self.kv_page)
-    }
-
-    fn kv_page_rows(&self, page: usize, rows: usize) -> Result<Buffer> {
-        ensure!(
-            (1..=PAGE).contains(&rows),
-            "NemoChonk MTP KV page {page} rows {rows} outside 1..={PAGE}"
-        );
-        let kv_row = self.kv_page / PAGE;
-        view(self.kv_page(page)?, 0, rows * kv_row)
-    }
-
     fn indexer_page(&self, page: usize) -> Result<Buffer> {
-        ensure!(page < self.pages, "NemoChonk MTP indexer page {page} outside pool");
-        let base = self.pages * self.kv_page + page * self.indexer_page;
+        ensure!(page < self.kv.pages(), "NemoChonk MTP indexer page {page} outside pool");
+        let base = self.kv.bytes() + page * self.indexer_page;
         view(self.allocation.buffer, base, self.indexer_page)
     }
 
@@ -170,8 +155,8 @@ impl Backing<'_> {
     }
 
     fn sidecar(&self, page: usize) -> Result<Buffer> {
-        ensure!(page < self.pages, "NemoChonk MTP sidecar page {page} outside pool");
-        let base = self.pages * (self.kv_page + self.indexer_page) + page * self.sidecar;
+        ensure!(page < self.kv.pages(), "NemoChonk MTP sidecar page {page} outside pool");
+        let base = self.kv.bytes() + self.kv.pages() * self.indexer_page + page * self.sidecar;
         view(self.allocation.buffer, base, self.sidecar)
     }
 }
@@ -186,8 +171,8 @@ impl PageOrder for Backing<'_> {
                 "NemoChonk MTP tail copy {copy:?}"
             );
             let (from, to) = (copy.from as usize, copy.to as usize);
-            let kv_src = self.kv_page_rows(from, copy.rows)?;
-            let kv_dst = self.kv_page_rows(to, copy.rows)?;
+            let kv_src = self.kv.prefix(from, copy.rows)?;
+            let kv_dst = self.kv.prefix(to, copy.rows)?;
             let idx_src = self.indexer_page_rows(from, copy.rows)?;
             let idx_dst = self.indexer_page_rows(to, copy.rows)?;
             let sc_src = self.sidecar(from)?;
@@ -274,9 +259,8 @@ impl<'a> MtpPages<'a> {
             table.capacity()
         );
         let backing = Backing {
+            kv: KvRows::new(program, pool_pages, view(allocation.buffer, 0, pool_pages * kv_page)?)?,
             allocation,
-            pages: pool_pages,
-            kv_page,
             indexer_page,
             sidecar,
             library: device.library,
@@ -298,17 +282,11 @@ impl<'a> MtpPages<'a> {
         &self.backing().stream
     }
     pub fn pages(&self) -> usize {
-        self.backing().pages
+        self.backing().kv.pages()
     }
     pub fn page_bytes(&self) -> usize {
         let b = self.backing();
-        b.kv_page + b.indexer_page + b.sidecar
-    }
-
-    /// Contiguous KV cache operand (`[pages, kv_page]`).
-    pub fn kv_cache(&self) -> Result<Buffer> {
-        let b = self.backing();
-        view(b.allocation.buffer, 0, b.pages * b.kv_page)
+        b.kv.page_bytes() + b.indexer_page + b.sidecar
     }
 
     /// Contiguous planar FP8 indexer cache operand (`[pages, 8448]`).
@@ -316,14 +294,14 @@ impl<'a> MtpPages<'a> {
         let b = self.backing();
         view(
             b.allocation.buffer,
-            b.pages * b.kv_page,
-            b.pages * b.indexer_page,
+            b.kv.bytes(),
+            b.kv.pages() * b.indexer_page,
         )
     }
 
     /// Leading `rows` (`1..=64`) KV rows in draft physical `page`.
     pub fn kv_page_rows(&self, page: usize, rows: usize) -> Result<Buffer> {
-        self.backing().kv_page_rows(page, rows)
+        self.backing().kv.prefix(page, rows)
     }
 
     /// Leading `rows` (`1..=64`) planar FP8 indexer views (`[0..rows*128]` E4M3 keys +
@@ -359,7 +337,7 @@ impl<'a> MtpPages<'a> {
     pub fn segments(&self, page: DraftPageId) -> Result<Vec<DeviceRange>> {
         let p = page.index as usize;
         Ok(vec![
-            crate::shared::prefix::cuda_copy::range(self.backing().kv_page(p)?),
+            crate::shared::prefix::cuda_copy::range(self.backing().kv.prefix(p, PAGE)?),
             crate::shared::prefix::cuda_copy::range(self.backing().indexer_page(p)?),
             crate::shared::prefix::cuda_copy::range(self.sidecar(p)?),
         ])
@@ -845,9 +823,8 @@ impl<'a> NemoChonkMtp<'a> {
 
     fn dsa_batch(&self, rows: usize, width: usize) -> Result<DsaBatch<'static>> {
         Ok(DsaBatch {
-            kv_cache: self.pages.kv_cache()?,
+            kv: self.pages.backing().kv,
             indexer_cache: Some(self.pages.indexer_cache()?),
-            pool_pages: self.pages.pages(),
             table_batch: rows,
             table_width: width,
             table_stride: width,
@@ -1673,6 +1650,49 @@ mod tests {
             gather(&[Sidecar(4), Source(0), Source(1), Feedback(3), Feedback(4)]),
             [(Sidecar(4), 0, 1), (Source(0), 1, 2), (Feedback(3), 3, 2)]
         );
+    }
+
+    #[test]
+    fn k1_draft_tail_copy_retains_row_metadata_and_planar_indexer_boundaries() -> Result<()> {
+        use cuteafd_ffi::nemochonk::NemoChonkKvFormat;
+        let cfg = crate::families::nemochonk::options::tests::nano_config();
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Rc::new(Stream::new(device)?);
+        let pages = MtpPages::new(&cfg, GqaPlaneKvLayout::I8, 16, 4, 4 * PAGE, 64, stream.clone())?;
+        let backing = pages.backing();
+        let kv = backing.kv.operand(NemoChonkKvFormat::I8, None)?;
+        assert_eq!(kv.bytes, 16 * PAGE * 544);
+        assert_eq!(pages.indexer_cache()?.ptr as usize, kv.ptr as usize + kv.bytes);
+        assert!(backing.kv.operand(NemoChonkKvFormat::Fp8, None).is_err());
+        let rows = 13;
+        let kv_full = PAGE * 544;
+        let idx_full = PAGE * 132;
+        let sidecar = cfg.dim * 2;
+        let regions = [
+            (pages.kv_page_rows(0, PAGE)?, pages.kv_page_rows(15, PAGE)?, kv_full, vec![0..rows * 544]),
+            (backing.indexer_page(0)?, backing.indexer_page(15)?, idx_full,
+                vec![0..rows * 128, PAGE * 128..PAGE * 128 + rows * 4]),
+            (pages.sidecar(0)?, pages.sidecar(15)?, sidecar, vec![0..sidecar]),
+        ];
+        for (src, dst, bytes, _) in &regions {
+            assert_eq!((src.bytes, dst.bytes), (*bytes, *bytes));
+            library.copy_h2d(*src, &vec![0x35; *bytes])?;
+            library.copy_h2d(*dst, &vec![0xac; *bytes])?;
+        }
+        backing.enqueue(&[TailCopy { from: 0, to: 15, rows, owner: None }])?;
+        for (_, dst, bytes, copied) in regions {
+            let mut actual = vec![0; bytes];
+            stream.copy_d2h(&mut actual, dst)?;
+            let mut expected = vec![0xac; bytes];
+            for range in copied {
+                expected[range].fill(0x35);
+            }
+            assert!(actual == expected, "incorrect tail copy for {bytes}-byte region");
+        }
+        Ok(())
     }
 
     #[test]

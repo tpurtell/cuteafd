@@ -963,9 +963,8 @@ impl<'a> NemoChonkExecution<'a> {
         let rank = &self.ranks[rank_idx];
         let layer = rank.dsa.layer(block_idx)?;
         Ok(DsaBatch {
-            kv_cache: layer.kv,
+            kv: layer.kv,
             indexer_cache: has_indexer.then_some(layer.indexer).flatten(),
-            pool_pages: rank.dsa.layout().pages(),
             table_batch,
             table_width,
             table_stride,
@@ -1695,9 +1694,8 @@ impl<'a> NemoChonkExecution<'a> {
             } => {
                 let layer = rank.dsa.layer(block)?;
                 let dsa = DsaBatch {
-                    kv_cache: layer.kv,
+                    kv: layer.kv,
                     indexer_cache: has_indexer.then_some(layer.indexer).flatten(),
-                    pool_pages: rank.dsa.layout().pages(),
                     table_batch: rows,
                     table_width: width,
                     table_stride: width,
