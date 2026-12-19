@@ -895,13 +895,20 @@ fn check_hy4_flash_cache_geometry_auto_and_records(model: &Model) -> anyhow::Res
         }
     }
 
-    let bms_layers = model.cache_geometry(CacheOptions {
-        coordinator_ranks: 2,
-        attention_placement: Some(AttentionPlacement::Layers),
-        hy4_flash_kv: KvFormats { dsa: I4m, swa: I8 },
-        ..CacheOptions::default()
-    });
-    assert!(matches!(bms_layers, Err(CacheGeometryError::Unsupported { .. })));
+    for (dsa, swa) in [(I4m, I8), (I8, I8), (Fp8, I8), (I8, Bf16), (Fp8, Fp8), (Bf16, Bf16)] {
+        let layers = model.cache_geometry(CacheOptions {
+            coordinator_ranks: 2,
+            attention_placement: Some(AttentionPlacement::Layers),
+            hy4_flash_kv: KvFormats { dsa, swa },
+            ..CacheOptions::default()
+        });
+        if dsa.int().is_some() || swa.int().is_some() {
+            assert!(matches!(layers, Err(CacheGeometryError::Unsupported { .. })),
+                "2-GPU layers must refuse integer KV {dsa}/{swa}");
+        } else {
+            assert_eq!(layers?.expect("2-GPU layers cache geometry").placement, KvPlacement::PartitionedLayers);
+        }
+    }
 
     let one_auto = model
         .cache_geometry(CacheOptions {

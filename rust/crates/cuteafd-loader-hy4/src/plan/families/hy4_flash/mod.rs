@@ -558,6 +558,13 @@ impl FamilyModel for Model {
                 family: "hy4_flash",
                 what: "unsupported 2-GPU KV placement; use ATTENTION_PLACEMENT=auto/context",
             })?;
+        // The record-level check also serves golden runs, which allow non-BMS layer splits.
+        if gpus == 2 && attention == AttentionPlacement::Layers && options.hy4_flash_kv.has_int() {
+            return Err(CacheGeometryError::Unsupported {
+                family: "hy4_flash",
+                what: "2-GPU integer KV does not support ATTENTION_PLACEMENT=layers; use auto/context",
+            });
+        }
         let modes = placement_hy4::layer_modes(&self.cfg, gpus, attention);
         let kv_format = options.hy4_flash_kv.dsa;
         let swa_format = options.hy4_flash_kv.swa;
