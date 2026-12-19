@@ -232,8 +232,8 @@ def test_one_pass_writes_one_named_package_per_codebook(triple, snapshot):
     # Each package's own provenance is the run's with its codebook.
     for codebook in CODEBOOKS:
         directory = output / NAMES[codebook]
-        for view in mc_package.mc_manifest.FILES.values():
-            metadata = json.loads((directory / view[2]).read_text())
+        for name in ("original", "k8-compact", "k6-compact"):
+            metadata = json.loads((directory / mc_package.mc_manifest.FILES[name][2]).read_text())
             assert metadata["meta"]["provenance"] == dict(provenance, codebook=codebook, expert_bits=4, **beam(codebook))
 
 
@@ -510,8 +510,8 @@ def test_one_pass_writes_a_package_per_expert_width(widths, singles, snapshot):
     for directory, bits in ((narrow, 4), (wide, 8)):
         manifest = json.loads((directory / "cuteafd-mc.json").read_text())
         assert mc_package.mc_manifest.validate(manifest, directory) == manifest
-        for view in mc_package.mc_manifest.FILES.values():
-            metadata = json.loads((directory / view[2]).read_text())
+        for name in ("original", "k8-compact", "k6-compact"):
+            metadata = json.loads((directory / mc_package.mc_manifest.FILES[name][2]).read_text())
             assert metadata["meta"]["provenance"]["expert_bits"] == bits
     # The K4 package is the single MUL1 run's, byte for byte outside the provenance metadata.
     _, _, single_output, _, _ = singles["mul1"]

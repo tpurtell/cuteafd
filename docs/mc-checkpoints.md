@@ -29,7 +29,7 @@ unreferenced bytes in such shared shards are allowed.
 | fp8-compact | original index | original config | original quantization metadata |
 
 The original core is restored byte for byte from the pinned source checkpoint.
-Each compact view contains the complete K8 or K6 trellis representation of every
+Each compact view contains the complete trellis representation of every
 quantized core module, including the head when that family's quantizer includes
 it. Per-view config references name that view's own index and metadata. No index
 aliases or fallback to another compact width are supported.
@@ -99,7 +99,13 @@ shape (hash values here are illustrative placeholders, not publication data):
 }
 ```
 
-Required variants: `original`, plus one or both of `k8-compact`, `k6-compact`.
+Every package has `original` and at least one compact view. Standard compact views are
+`k8-compact` and `k6-compact`. MCQ also supports FITQ packages with `k5p5-compact`,
+`k5-compact`, `k4p5-compact` and `k4-compact`. These use the same filename pattern
+with the corresponding width tag (for example, `config.k4p5.json`). Their `core_bits`
+values are JSON numbers 5.5, 5, 4.5 and 4 respectively. Packages with any of these
+views require both `exl3-codebook-fitq` and `fitq-compact-core-v1`. The current
+engine lacks the latter feature and must refuse the whole package.
 `fp8-compact` is a runtime-derived selector and never a manifest variant.
 Readers ignore unknown fields in the manifest, source and variants, logging their
 names at debug level. Writers and publication validators accept only defined

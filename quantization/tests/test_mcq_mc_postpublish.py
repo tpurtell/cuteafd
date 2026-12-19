@@ -300,9 +300,12 @@ def test_verify_uses_qualified_budget_and_rejects_hints(staged_inputs, monkeypat
     root = staged_inputs['receipt_path'].parent
     imported = dump(root / 'import.json', dict(status='offline-no-copy-imported',
         stage_sha256=post.sha256_file(staged_inputs['receipt_path'])))
-    (Path(staged['repo']) / 'snapshots' / ('a' * 40) / 'cuteafd-mc.json').write_text('{}')
-    # The extra fixture marker is itself part of this test's verified inventory.
-    staged['files']['cuteafd-mc.json'] = dict(bytes=2, sha256=hashlib.sha256(b'{}').hexdigest())
+    fixture = Path(__file__).resolve().parents[2] / 'scripts/tests/fixtures/mc-v1/cuteafd-mc.json'
+    manifest = post.load(fixture)
+    manifest['variants'] = [v for v in manifest['variants'] if v['name'] != 'k6-compact']
+    data = json.dumps(manifest).encode()
+    (Path(staged['repo']) / 'snapshots' / ('a' * 40) / 'cuteafd-mc.json').write_bytes(data)
+    staged['files']['cuteafd-mc.json'] = dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
     dump(staged_inputs['receipt_path'], staged)
     dump(imported, dict(status='offline-no-copy-imported',
         stage_sha256=post.sha256_file(staged_inputs['receipt_path'])))
@@ -319,7 +322,7 @@ def test_verify_uses_qualified_budget_and_rejects_hints(staged_inputs, monkeypat
             post.verify(*args, coordinator_weight_budget_gib=budget)
     else:
         assert post.verify(*args, coordinator_weight_budget_gib=budget)['verified_files'] == 3
-        assert len(calls) == 3
+        assert [cmd[cmd.index('--core-view') + 1] for cmd in calls] == ['original', 'k8-compact']
     for command in calls:
         assert '--require-ready' in command
         if budget is None:

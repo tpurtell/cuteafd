@@ -418,7 +418,7 @@ class Capture:
     """
     modules: dict[str, torch.Tensor]
     rows: Callable[[], Iterable[torch.Tensor]] | None = None
-    widths: tuple[int, ...] = (8, 6)
+    widths: tuple[int | float, ...] = (8, 6)
     hessian: Any = None
 
 

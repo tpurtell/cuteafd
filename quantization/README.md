@@ -52,6 +52,11 @@ whole records as the engine does. An adapter that does not declare `whole_docume
 message saying what to update; adapters are brought up to it when their family is next quantized.
 `long_context = "windowed"` (2,048-token windows) only reproduces an older quant from its pinned recipe.
 
+A FITQ recipe can request `core_widths = [8, 6, 5.5, 5, 4.5, 4]` or a subset. Each width adds a separate
+packed core to the package. Widths below K6 require a reader supporting `fitq-compact-core-v1`.
+The current serving engine cannot load these extended packages. Use a separate output directory
+because package names identify the expert widths and omit the core widths.
+
 `core_widths = []` makes plain packages (routed experts in EXL3, the source's core byte for byte, no MC views).
 
 `refit_scales = N` (optional, off by default) refits the stored scales of `mcg` and `mul1` to the finished codes and

@@ -21,6 +21,14 @@ MUL1 = 0x83DCD12D
 CODEBOOK_MULTIPLIERS = {"mcg": MCG, "mul1": MUL1}
 
 
+def check_core_widths(widths, codebook):
+    """Validate compact widths both at recipe load and for direct adapter plans."""
+    if set(widths) - mc_manifest.COMPACT_VIEWS.keys():
+        raise ValueError(f"unsupported compact core widths: {widths}")
+    if codebook != "fitq" and set(widths).intersection(mc_manifest.FITQ_CORE_BITS):
+        raise ValueError(f"only FITQ supports compact core widths below K6: {widths}")
+
+
 def tensor_storage_entry(geometry, stored_tensors, *, mcg_multiplier=MCG,
                          mul1_multiplier=None, **extra):
     """Build the common EXL3 record without discarding family-specific fields."""

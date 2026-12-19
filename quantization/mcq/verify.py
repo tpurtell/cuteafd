@@ -19,7 +19,7 @@
 - ``golden_decode``: sampled real tiles decoded by the codebook plugin against
   the engine's independent decode reference, bit for bit.
 - ``loader_views``: ``cuteafd plan --require-ready`` with the real loader on all
-  four views; ``fp8-compact`` is derived from ``original`` at load.
+  views; ``fp8-compact`` is derived from ``original`` at load.
 - ``plain_package`` / ``loader_plain``: a plain package (``plain.py``) against
   the plan, the source (every native byte) and the writer's metadata, then one
   ``cuteafd plan --require-ready``.
@@ -186,7 +186,7 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
     if "reply_ref" in manifest:
         mc_package.mc_manifest.check_reply_ref_file(output, manifest["reply_ref"])
         sidecars.add(manifest["reply_ref"]["file"])
-    if manifest.get("required_features", []) != required_features(codebook):
+    if manifest.get("required_features", []) != required_features(codebook, plan.views):
         raise ValueError("required_features differ from the codebook")
     if [variant["name"] for variant in manifest["variants"]] != sorted(plan.views):
         raise ValueError("manifest variants differ from the planned views")
@@ -232,7 +232,7 @@ def package(adapter, plan, codebook, output, *, exhaustive=False):
         reader.close()
     return dict(layout=layout, views=list(plan.views), modules=len(plan.modules), weight_files=len(plan.files),
                 source_bytes_compared=compared, source_comparison="exhaustive" if exhaustive else "sampled",
-                required_features=required_features(codebook), fp8_source="original")
+                required_features=required_features(codebook, plan.views), fp8_source="original")
 
 
 def _planned_files(output, plan, reader):
@@ -470,7 +470,7 @@ def golden_modules(plan):
 
 
 def loader_views(plan, output, planner, arguments=()):
-    """``cuteafd plan --require-ready`` on all four views with the real loader."""
+    """``cuteafd plan --require-ready`` on every stored view and derived FP8 with the real loader."""
     return {view: plain.ready([str(planner), "plan", str(output), *arguments, "--json", "--require-ready",
                                "--core-view", view], f"{view} view")
             for view in (*plan.views, "fp8-compact")}

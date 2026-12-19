@@ -236,7 +236,7 @@ def test_no_weight_byte_is_hashed_with_sha256(reference, snapshot, tmp_path, mon
     tiny.prepare(tmp_path / "root", monkeypatch.setattr)
     other = cli.Recipe.load(tiny.write_recipe(tmp_path / "recipe.toml", snapshot, tmp_path / "output"))
     cli.run(other, tmp_path / "root", device="cpu", workers=2, budgets=tiny.BUDGETS)
-    metadata = {name for view in VIEW_FILES.values() for name in view[:3]}
+    metadata = {name for view in ("original", "k8-compact", "k6-compact") for name in VIEW_FILES[view][:3]}
     sidecar = (output / SIDECAR).stat().st_size
     assert sorted(size for size in hashed if size > 1024 and size != sidecar) == sorted(
         (output / name).stat().st_size for name in metadata)

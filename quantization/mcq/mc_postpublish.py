@@ -444,9 +444,12 @@ def verify(stage_receipt, import_receipt, hub, planner=None, programs=None, v4=N
         path = snapshot / name
         if path.stat().st_size != row['bytes'] or sha256_file(path) != row['sha256']:
             raise ValueError('imported snapshot differs: ' + name)
-    views = ['original', 'k8-compact', 'k6-compact'] if (snapshot / 'cuteafd-mc.json').exists() else [None]
-    if planner is None:
-        views = []
+    views = [] if planner is None else [None]
+    if planner is not None and (snapshot / 'cuteafd-mc.json').is_file():
+        from .mc_package import mc_manifest
+        manifest = mc_manifest.validate(load(snapshot / mc_manifest.MANIFEST))
+        names = {variant['name'] for variant in manifest['variants']}
+        views = [view for view in mc_manifest.FILES if view in names]
     env = dict(os.environ, HF_HOME=str(hub.parent), CUTEAFD_DEPLOYMENT_TEST_PROGRAMS=str(programs),
                CUTEAFD_V4_PLACEMENT_INPUTS=str(v4))
     plans = {}

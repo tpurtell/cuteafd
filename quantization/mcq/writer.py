@@ -56,7 +56,7 @@ from . import file_layout, mc_package as package, rotation as rotating
 from .journal import atomic_json, canonical, fsync_directory, tensor_bytes
 from .source import ITEM_BYTES
 
-VIEW_BITS = {8: "k8-compact", 6: "k6-compact"}
+VIEW_BITS = package.mc_manifest.COMPACT_VIEWS
 DTYPE_CODES = {"int16": "I16", "float16": "F16", "int32": "I32", "float32": "F32", "bfloat16": "BF16",
                "float8_e4m3fn": "F8_E4M3"}
 ERROR_CSV = "per-module-errors.csv"
@@ -169,9 +169,8 @@ class Plan:
         self.rotation = rotation
         if self.plain:
             self.views, self.upstream = (), None
-        elif set(widths) - VIEW_BITS.keys():
-            raise ValueError(f"core widths must be drawn from {sorted(VIEW_BITS)}: {widths}")
         else:
+            package.check_core_widths(widths, codebook.name)
             self.views = ("original", *(VIEW_BITS[bits] for bits in sorted(widths, reverse=True)))
             self.upstream = VIEW_BITS[widths[0]]
         entries, self.modules, native = [], {}, []
@@ -378,12 +377,17 @@ def codebook_fields(codebook, bits):
     return {"codebook": codebook.code(bits)}
 
 
-def required_features(codebook):
-    """A codebook the base decode does not cover changes how weights are read: engines must opt in. Every
-    codebook of the MC-FITQ layout (``.fitq`` marker) is read by the one FITQ feature."""
+def required_features(codebook, views=()):
+    """A codebook the base decode does not cover changes how weights are read: engines must opt in. Extended
+    core widths are an extra opt-in even when the reader knows the FITQ marker."""
     if codebook.name in package.CODEBOOK_MULTIPLIERS:
         return []
-    return ["exl3-codebook-fitq" if codebook.marker_suffix == "fitq" else f"exl3-codebook-{codebook.name}"]
+    if codebook.marker_suffix != "fitq":
+        return [f"exl3-codebook-{codebook.name}"]
+    features = [package.mc_manifest.FITQ_FEATURE]
+    if any(VIEW_BITS[bits] in views for bits in package.mc_manifest.FITQ_CORE_BITS):
+        features.append(package.mc_manifest.FITQ_CORE_FEATURE)
+    return features
 
 
 def view_widths(plan, view, bits):
@@ -657,7 +661,7 @@ class Writer:
                         source=dict(repo=self.adapter.source.repo, revision=self.adapter.source.revision),
                         original_core_dtype=self.adapter.original_core_dtype, shared_inventory_sha256=shared,
                         variants=sorted(variants, key=lambda variant: variant["name"]))
-        features = required_features(self.codebook)
+        features = required_features(self.codebook, plan.views)
         if features:
             manifest["required_features"] = features
         if multiplier is not None:

@@ -4,7 +4,7 @@ TJ's rule (ask #132, 2026-12-07) for every published quant:
 - routed experts: at most one file per layer;
 - core (everything that is not a routed expert): at most one file per layer;
 - files ideally hold several layers and land between 2 and 5 GB;
-- each stack (shared experts, shared native core, original core, each K8/K6
+- each stack (shared experts, shared native core, original core, each stored
   compact core, PLE/Engram tables) has its own files and never mixes with
   another stack in one file.
 
@@ -20,13 +20,13 @@ import math
 from pathlib import Path
 import re
 
+from .mc_package import mc_manifest
+
 MIN_FILE_BYTES = 2_000_000_000
 MAX_FILE_BYTES = 5_000_000_000
-VIEWS = ('original', 'k8-compact', 'k6-compact')
-INDEXES = {'original': 'model.safetensors.index.json',
-           'k8-compact': 'model.k8.safetensors.index.json',
-           'k6-compact': 'model.k6.safetensors.index.json'}
-MC_MANIFEST = 'cuteafd-mc.json'
+VIEWS = tuple(mc_manifest.FILES)
+INDEXES = {view: files[0] for view, files in mc_manifest.FILES.items()}
+MC_MANIFEST = mc_manifest.MANIFEST
 
 # The first `<container>.<n>.` segment names the layer: decoder `layers`,
 # vision `blocks`, GPT-style `h`, and drafter `mtp`/`mtp_layers` containers.
@@ -155,7 +155,7 @@ def plan_files(stacks, *, min_bytes=MIN_FILE_BYTES, max_bytes=MAX_FILE_BYTES):
 def mc_tensor_stacks(weight_maps):
     """Assign each physical tensor ``(file, name)`` of an MC package to its stack.
 
-    K8 and K6 reuse tensor names, so a tensor is identified by its file too.
+    Compact views reuse tensor names, so a tensor is identified by its file too.
     Tensors that every view maps to the same file are shared (experts, native
     core, tables). Others belong to the lowest view that maps them there, so a
     K6 drafter fallback that aliases K8 bytes stays in the K8 stack.

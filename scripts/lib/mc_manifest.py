@@ -16,7 +16,8 @@ MANIFEST = "cuteafd-mc.json"
 # MC-FITQ packages opt in: FITQ markers hold the width and every module stores
 # a fitq_srow row scale (GPTQModel docs/exl3-fitq-layout.md).
 FITQ_FEATURE = "exl3-codebook-fitq"
-SUPPORTED_FEATURES: frozenset[str] = frozenset({FITQ_FEATURE})
+FITQ_CORE_FEATURE = "fitq-compact-core-v1"
+SUPPORTED_FEATURES: frozenset[str] = frozenset({FITQ_FEATURE, FITQ_CORE_FEATURE})
 MAX_JSON_BYTES = 512 * 1024 * 1024
 ENGRAM_LAYOUT = "fp8_e4m3_f32scale_row_interleaved_v1"
 ENGRAM_ROW_BYTES = 100
@@ -35,11 +36,13 @@ REPLY_REF_FIELDS = ("schema", "file", "sha256", "source", "layers", "experts", "
 REPLY_REF_CALIBRATION = ("dataset", "tokens", "method", "producer")
 REPLY_REF_DATASET = ("repo_id", "revision", "sha256sums_sha256")
 REPLY_REF_PRODUCER = ("commit",)
-FILES = {
-    "original": ("model.safetensors.index.json", "config.json", "quantize_config.json", 16),
-    "k8-compact": ("model.k8.safetensors.index.json", "config.k8.json", "quantize_config.k8.json", 8),
-    "k6-compact": ("model.k6.safetensors.index.json", "config.k6.json", "quantize_config.k6.json", 6),
-}
+# Preserve K8/K6 packages byte for byte. Extra FITQ views are explicit opt-ins.
+FITQ_CORE_BITS = (5.5, 5, 4.5, 4)
+COMPACT_VIEWS = {bits: "k" + str(bits).replace(".", "p") + "-compact" for bits in (8, 6, *FITQ_CORE_BITS)}
+FILES = {"original": ("model.safetensors.index.json", "config.json", "quantize_config.json", 16)}
+for bits, view in COMPACT_VIEWS.items():
+    tag = view.removesuffix("-compact")
+    FILES[view] = (f"model.{tag}.safetensors.index.json", f"config.{tag}.json", f"quantize_config.{tag}.json", bits)
 
 
 def _require(ok, message):
@@ -263,7 +266,7 @@ def validate(manifest, root=None, view=None):
     shared = manifest["shared_inventory_sha256"]
     _require(_digest(shared), "invalid shared inventory digest")
     variants = manifest["variants"]
-    _require(isinstance(variants, list) and 2 <= len(variants) <= 3, "MC requires original and compact variants")
+    _require(isinstance(variants, list) and 2 <= len(variants) <= len(FILES), "MC requires original and compact variants")
     names = set()
     for variant in variants:
         _fields(variant, ("name", "index", "config", "quantize", "core_bits", "core_tensors", "metadata_sha256", "fingerprint"))
@@ -272,7 +275,7 @@ def validate(manifest, root=None, view=None):
         names.add(name)
         index, config, quantize, bits = FILES[name]
         _require((variant["index"], variant["config"], variant["quantize"]) == (index, config, quantize), "noncanonical MC filenames")
-        _require(type(variant["core_bits"]) is int and variant["core_bits"] == bits, "MC core_bits mismatch")
+        _require(type(variant["core_bits"]) is type(bits) and variant["core_bits"] == bits, "MC core_bits mismatch")
         core = variant["core_tensors"]
         _require(isinstance(core, list) and bool(core) and all(_text(t) for t in core)
                  and core == sorted(set(core)), "core_tensors must be sorted, nonempty and unique")
@@ -291,6 +294,9 @@ def validate(manifest, root=None, view=None):
             _check_engram_index(engram, weights, core)
             _check_reply_ref_index(reply_ref, weights)
     _require("original" in names, "MC requires original view")
+    extended = any(FILES[name][3] in FITQ_CORE_BITS for name in names)
+    _require(extended == (FITQ_CORE_FEATURE in features) and (not extended or FITQ_FEATURE in features),
+             "extended compact views require the FITQ codebook and matching compact core feature")
     if view is not None:
         _require(("original" if view == "fp8-compact" else view) in names, f"CORE_VIEW={view} is absent")
     return manifest

@@ -26,7 +26,7 @@ class Module:
     name: str
     in_features: int
     out_features: int
-    bits: tuple[int, ...]
+    bits: tuple[int | float, ...]
     expert: bool = False
     drafter: bool = False
 

@@ -81,6 +81,7 @@ class Recipe:
     @classmethod
     def load(cls, path):
         from .calibrate import NumericContract
+        from .mc_package import check_core_widths
         document = tomllib.loads(Path(path).read_text())
         refit, mix = document.pop("refit_scales", 0), document.pop("expert_widths", None)
         target = document.pop("expert_target", None)
@@ -110,12 +111,14 @@ class Recipe:
                 and isinstance(entry["codebook"], str) and entry["codebook"] and naming.is_width(entry["expert_bits"]))
             for entry in codebooks)
         variants = [_variant(entry, bits) for entry in codebooks] if valid else []
-        if (not isinstance(widths, list) or any(type(width) is not int for width in widths)
+        if (not isinstance(widths, list) or not all(map(naming.is_width, widths))
                 or len(set(widths)) != len(widths) or not naming.is_width(bits)
                 or not valid or len(set(variants)) != len(variants)
                 or not all(isinstance(document[key], str) and document[key]
                            for key in ("adapter", "source", "panel_revision", "output"))):
             raise ValueError("invalid recipe field types")
+        for name, _ in variants:
+            check_core_widths(widths, name)
         allowed = {field.name for field in fields(NumericContract)}
         if not isinstance(numerics, dict) or not {"covariance", "host_class"} <= numerics.keys() <= allowed:
             raise ValueError(f"[numerics] pins covariance and host_class, and may pin {sorted(allowed)}")
