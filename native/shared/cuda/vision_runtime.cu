@@ -220,7 +220,7 @@ bool valid_tower(const cuteafd_vision_spec& s) {
 #endif
   if(s.abi_version==1)return valid_spec(s);
 #ifdef CUTEAFD_HAVE_VISION_ATTENTION_AOT
-  if(s.reserved==2)return valid_qwen(s);
+  if(qwen_style(s))return valid_qwen(s);
   if(s.reserved==5)return valid_muse(s);
 #ifdef CUTEAFD_HAVE_GLM_VISION
   if(s.reserved==3)return valid_glm(s);
@@ -234,7 +234,7 @@ size_t scratch_tower(Owner* o) {
   if(s.perception)return scratch_perception(o);
   if(s.tower && s.tower->absolute_kind==2)return scratch_hy4_tower(s,o->arena,o->generic_storage);
   if(s.tower)return scratch_generic_tower(s,o->arena,o->generic_storage);
-  if(s.abi_version==2 && s.reserved==2)return scratch_qwen(o,s.max_tokens,s.output_width);
+  if(qwen_style(s))return scratch_qwen(o);
   if(s.abi_version==2 && s.reserved==5)return scratch_muse(o,s.max_tokens,s.output_width);
 #ifdef CUTEAFD_HAVE_GLM_VISION
   if(s.abi_version==2 && s.reserved==3)return scratch_glm(o,s.max_tokens,s.output_width);
@@ -405,7 +405,7 @@ extern "C" int32_t cuteafd_vision_encode(void* owner, const uint8_t* rgb, uint64
       0,0,gw*s.patch_size,gh*s.patch_size,output,output_bytes,cb,ctx);
   if(s.perception)return encode_perception(o,rgb,rgb_bytes,lut,gh,gw,gh*s.patch_size,gw*s.patch_size,
       0,0,gw*s.patch_size,gh*s.patch_size,output,output_bytes,cb,ctx);
-  if(s.abi_version==2 && s.reserved==2)return encode_qwen(o,rgb,rgb_bytes,lut,gh,gw,output,output_bytes,cb,ctx);
+  if(qwen_style(s))return encode_qwen(o,rgb,rgb_bytes,lut,gh,gw,output,output_bytes,cb,ctx);
   if(s.abi_version==2 && s.reserved==5)return encode_muse(o,rgb,rgb_bytes,lut,gh,gw,output,output_bytes,cb,ctx);
 #ifdef CUTEAFD_HAVE_GLM_VISION
   if(s.abi_version==2 && s.reserved==3)return encode_glm(o,rgb,rgb_bytes,lut,gh,gw,output,output_bytes,cb,ctx);

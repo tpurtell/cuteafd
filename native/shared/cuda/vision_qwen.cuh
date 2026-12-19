@@ -1,13 +1,25 @@
 // Qwen's BF16 tower arithmetic; the legacy MiMo path is deliberately separate.
+// Ling shares the ViT through the per-patch merger LayerNorm. Its external
+// linear_proj uses exact GELU like Qwen's merger, with a narrower hidden layer.
+constexpr uint32_t LING_STILL = 8;
+bool qwen_style(const cuteafd_vision_spec& s) {
+  return s.abi_version==2 && (s.reserved==2 || s.reserved==LING_STILL);
+}
+int projector_hidden(const cuteafd_vision_spec& s) {
+  return s.reserved==LING_STILL ? 4096 : 4608;
+}
 bool valid_qwen(const cuteafd_vision_spec& s) {
-  if(s.abi_version!=2 || s.reserved!=2 || s.max_tokens==0 || s.max_tokens>4096 ||
+  const bool output_ok=s.reserved==LING_STILL ? s.output_width==4096 :
+      (s.output_width==2560 || s.output_width==2048);
+  if(!qwen_style(s) || !output_ok || s.max_tokens==0 || s.max_tokens>4096 ||
      s.hidden!=1152 || s.depth!=27 || s.heads!=16 || s.kv_heads!=16 || s.head_dim!=72 ||
-     s.intermediate!=4304 || s.patch_size!=16 || s.merger_width!=4608 || (s.output_width!=2560 && s.output_width!=2048) ||
+     s.intermediate!=4304 || s.patch_size!=16 || s.merger_width!=4608 ||
      s.norm_eps!=1e-6f || s.geometry_reserved || !s.weight_bytes || s.weight_bytes>(2ULL<<30)) return false;
   const uint64_t offsets[]={s.patch,s.patch_bias,s.pos_embed,s.merger_norm,s.merger_norm_bias,
     s.merger_fc1,s.merger_fc1_bias,s.merger_fc2,s.merger_fc2_bias,s.inv_freq};
+  const size_t mid=projector_hidden(s);
   const size_t bytes[]={1152ULL*1536*2,1152*4,2304ULL*1152*2,1152*4,1152*4,
-    4608ULL*4608*2,4608*4,size_t(s.output_width)*4608*2,size_t(s.output_width)*4,18*4};
+    mid*4608*2,mid*4,size_t(s.output_width)*mid*2,size_t(s.output_width)*4,18*4};
   for(int i=0;i<10;++i)if(!extent(s,offsets[i],bytes[i]))return false;
   for(int i=0;i<27;++i) {
     const auto& b=s.blocks[i];
@@ -20,7 +32,9 @@ bool valid_qwen(const cuteafd_vision_spec& s) {
   }
   return true;
 }
-size_t scratch_qwen(Owner* o,size_t max_tokens,int output_width) {
+size_t scratch_qwen(Owner* o) {
+  const size_t max_tokens=o->spec.max_tokens,output_width=o->spec.output_width;
+  const size_t mid=projector_hidden(o->spec);
   size_t cursor=0,n=max_tokens*4;
   auto take=[&](auto& ptr,size_t bytes) {
     using P=typename std::remove_reference<decltype(ptr)>::type;
@@ -31,7 +45,7 @@ size_t scratch_qwen(Owner* o,size_t max_tokens,int output_width) {
   take(o->patches,n*1536*2);take(o->q,n*1152*2);take(o->k,n*1152*2);
   take(o->v,n*1152*2);take(o->attn,n*1152*2);take(o->output,max_tokens*output_width*2);
   take(o->qkv,CHUNK*3456ULL*4);take(o->proj,CHUNK*1152ULL*4);take(o->gu,CHUNK*4304ULL*4);
-  take(o->mlp,CHUNK*4304ULL*2);take(o->fc1,CHUNK*4608ULL*4);take(o->gelu,CHUNK*4608ULL*2);
+  take(o->mlp,CHUNK*4304ULL*2);take(o->fc1,CHUNK*mid*4);take(o->gelu,CHUNK*mid*2);
   take(o->fc2,CHUNK*output_width*4ULL);take(o->rgb,n*16*16*3);take(o->lut,3*256*4);
   take(o->hw_row,n*2*4);take(o->pos_indices,n*4*4);take(o->pos_weights,n*4*4);
   // AOT strides are capacity-based, even when the admission cap is smaller.
@@ -107,7 +121,7 @@ __global__ void qwen_cast_float(const uint16_t* x,float* y,size_t count) {
 int encode_qwen(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,int gh,int gw,
   uint16_t* output,uint64_t output_bytes,cuteafd_vision_observer cb,void* ctx) {
   const auto& s=o->spec;int64_t count=int64_t(gh)*gw;
-  const int width=s.output_width;
+  const int width=s.output_width,mid=projector_hidden(s);
   if(!o->uploaded || gh<2 || gw<2 || gh%2 || gw%2 || count>int64_t(s.max_tokens)*4 ||
      rgb_bytes!=uint64_t(count)*16*16*3 || output_bytes!=uint64_t(count/4)*width*2)return cudaErrorInvalidValue;
   int e=device_ok(o);if(e)return e;
@@ -154,9 +168,9 @@ int encode_qwen(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   }
   for(int u=0;u<units;u+=CHUNK) {
     int rows=std::min(CHUNK,units-u);
-    Q_RUN(gemm(o,o->norm+size_t(u)*4608,s.merger_fc1,rows,4608,4608,o->fc1));
-    Q_LAUNCH((qwen_biased_gelu<<<grid_for(long(rows)*4608),256,0,stream>>>(o->fc1,w(s.merger_fc1_bias),o->gelu,size_t(rows)*4608,4608,false)));
-    Q_RUN(gemm(o,o->gelu,s.merger_fc2,rows,width,4608,o->fc2));
+    Q_RUN(gemm(o,o->norm+size_t(u)*4608,s.merger_fc1,rows,mid,4608,o->fc1));
+    Q_LAUNCH((qwen_biased_gelu<<<grid_for(long(rows)*mid),256,0,stream>>>(o->fc1,w(s.merger_fc1_bias),o->gelu,size_t(rows)*mid,mid,false)));
+    Q_RUN(gemm(o,o->gelu,s.merger_fc2,rows,width,mid,o->fc2));
     Q_LAUNCH((qwen_biased_cast<<<grid_for(long(rows)*width),256,0,stream>>>(o->fc2,w(s.merger_fc2_bias),o->output+size_t(u)*width,size_t(rows)*width,width)));
   }
   Q_RUN(observe(o,cb,ctx,30,o->output,units,width,false));

@@ -1,13 +1,14 @@
-//! CPU-only, header-native Ling still tower inventory. The proposed Qwen-style
-//! layout is not an execution route or a measured memory-admission receipt.
-//! Keep it out of StillTowerInventory/serve until the native required contract
-//! and D3 media positioning have been qualified (#510).
+//! Header-native Ling still tower and native descriptor. The required-byte
+//! query verifies the planned arenas without running CUDA. Keep serve disabled
+//! until media positions, runtime ownership and fidelity are qualified (#510).
 use super::Ling3Config;
-use cuteafd_loader_io::SafetensorsTensorMetadata;
-use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::DType;
-use cuteafd_ffi::vision::{TowerNorm, TowerProjector};
+use cuteafd_ffi::vision::{
+    NO_VISION_OFFSET, NativeVision, TowerNorm, TowerProjector, VisionBlock, VisionSpec,
+};
+use cuteafd_loader_io::SafetensorsTensorMetadata;
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -20,7 +21,7 @@ const CHUNK: usize = 4096;
 const BLAS_BYTES: usize = 4 * 1024 * 1024;
 
 /// A source region stays BF16, except a bias/LN vector may be widened exactly
-/// to F32 for the proposed Qwen-style helpers. No matrix conversion.
+/// to F32 for the Qwen-style helpers. No matrix conversion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VisionReadTransform {
     DirectBf16,
@@ -49,6 +50,98 @@ pub struct LingVisionPlan {
 }
 
 impl LingVisionPlan {
+    /// Bind the tower only if the installed native validator accepts this
+    /// profile and agrees on both allocations, including the BLAS subregion.
+    pub fn native_spec(&self, library: &std::path::Path) -> Result<VisionSpec> {
+        let spec = self.descriptor()?;
+        let ledger = NativeVision::required(library, &spec)?;
+        let blas = self
+            .scratch
+            .view("blas")
+            .context("missing vision BLAS region")?;
+        ensure!(
+            ledger.weights == spec.weight_bytes
+                && ledger.scratch == blas.offset() as u64
+                && ledger.blas_workspace == blas.bytes() as u64
+                && blas.offset() + blas.bytes() == self.scratch.bytes(),
+            "Ling vision native arena mismatch: {ledger:?}, planned weights={} scratch={} BLAS={}",
+            self.weights.bytes(),
+            self.scratch.bytes(),
+            blas.bytes()
+        );
+        Ok(spec)
+    }
+
+    fn descriptor(&self) -> Result<VisionSpec> {
+        // The fixed native profile implies these operations without a generic
+        // tower extension. Reject a plan whose semantics would be lost.
+        ensure!(
+            self.merger_norm.kind == 1
+                && self.projector.kind == 1
+                && self.projector.activation == 1
+                && self.projector.hidden_width == OUTPUT_WIDTH as u32
+                && self.projector.reserved == 0,
+            "Ling still tower requires LayerNorm and a 4096-wide exact GELU projector"
+        );
+        let offset = |name: &str| -> Result<u64> {
+            let region = self
+                .weights
+                .view(name)
+                .with_context(|| format!("missing {name}"))?;
+            Ok(u64::try_from(region.offset())?)
+        };
+        let mut spec = VisionSpec {
+            abi_version: 2,
+            reserved: 8, // LING_STILL in vision_qwen.cuh
+            max_tokens: u32::try_from(self.max_output_rows)?,
+            output_width: self.projector.output_width,
+            weight_bytes: u64::try_from(self.weights.bytes())?,
+            hidden: HIDDEN as u32,
+            heads: 16,
+            kv_heads: 16,
+            head_dim: 72,
+            intermediate: INTERMEDIATE as u32,
+            patch_size: 16,
+            merger_width: self.projector.input_width,
+            norm_eps: self.merger_norm.epsilon,
+            patch: offset("model.visual.patch_embed.proj.weight")?,
+            patch_bias: offset("model.visual.patch_embed.proj.bias")?,
+            pos_embed: offset("model.visual.pos_embed.weight")?,
+            inv_freq: offset("rotary.inv_freq")?,
+            merger_norm: self.merger_norm.weight,
+            merger_norm_bias: self.merger_norm.bias,
+            merger_fc1: self.projector.fc1,
+            merger_fc1_bias: self.projector.fc1_bias,
+            merger_fc2: self.projector.fc2,
+            merger_fc2_bias: self.projector.fc2_bias,
+            merger_extra: [NO_VISION_OFFSET; 8],
+            q_norm: vec![NO_VISION_OFFSET; 27],
+            k_norm: vec![NO_VISION_OFFSET; 27],
+            ..Default::default()
+        }
+        .with_depth(27);
+        for (i, block) in spec.blocks.iter_mut().enumerate() {
+            let field = |tail: &str| offset(&format!("model.visual.blocks.{i}.{tail}"));
+            *block = VisionBlock {
+                qkv: field("attn.qkv.weight")?,
+                qkv_bias: field("attn.qkv.bias")?,
+                proj: field("attn.proj.weight")?,
+                proj_bias: field("attn.proj.bias")?,
+                gate_up: field("mlp.linear_fc1.weight")?,
+                gate_up_bias: field("mlp.linear_fc1.bias")?,
+                down: field("mlp.linear_fc2.weight")?,
+                down_bias: field("mlp.linear_fc2.bias")?,
+                norm1: field("norm1.weight")?,
+                norm2: field("norm2.weight")?,
+                key0_bias: NO_VISION_OFFSET,
+                ..Default::default()
+            };
+            spec.norm1_bias[i] = field("norm1.bias")?;
+            spec.norm2_bias[i] = field("norm2.bias")?;
+        }
+        Ok(spec)
+    }
+
     /// Consume header metadata from the loader's validated safetensors reader.
     /// Both tower prefixes are mandatory and exhaustive. Non-media tensor names
     /// belong to the text loader; source byte offsets are not arena offsets.
@@ -83,7 +176,7 @@ impl LingVisionPlan {
                     .is_some_and(Vec::is_empty),
             "unsupported Ling vision geometry, activation or merger"
         );
-        let scratch = proposed_scratch(max_output_rows)?;
+        let scratch = tower_scratch(max_output_rows)?;
         let mut by_name = BTreeMap::new();
         for metadata in headers.into_iter().filter(|m| is_vision_tensor(&m.name)) {
             ensure!(
@@ -228,11 +321,10 @@ fn tensor_shapes() -> Vec<(String, Vec<usize>)> {
     out
 }
 
-/// Proposed scratch_qwen layout with the external projector width, not a
-/// claim that the existing Qwen or generic native validator accepts Ling.
+/// Native scratch_qwen layout with the narrower external projector.
 /// The finite still cap bounds every product below; the arena computes all
 /// alignments and cumulative extents with checked arithmetic.
-fn proposed_scratch(rows: usize) -> Result<WeightArenaLayout> {
+fn tower_scratch(rows: usize) -> Result<WeightArenaLayout> {
     ensure!(
         (1..=MAX_MERGED_ROWS).contains(&rows),
         "Ling still rows outside 1..={MAX_MERGED_ROWS}"
@@ -277,10 +369,13 @@ mod tests {
     use serde::Deserialize;
     use sha2::{Digest, Sha256};
 
-    const CONFIG: &str = include_str!("../../../../cuteafd-loader/src/families/ling3/fixtures/config.json");
+    const CONFIG: &str =
+        include_str!("../../../../cuteafd-loader/src/families/ling3/fixtures/config.json");
     // Exact subset of the official shard header extracted from the sealed
     // 2026-12-09 header audit, not generated tensor shapes or zero weights.
-    const HEADERS: &str = include_str!("../../../../cuteafd-loader/src/families/ling3/fixtures/official-vision-headers.json");
+    const HEADERS: &str = include_str!(
+        "../../../../cuteafd-loader/src/families/ling3/fixtures/official-vision-headers.json"
+    );
 
     #[derive(Deserialize)]
     struct HeaderFixture {
@@ -439,6 +534,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires CUTEAFD_VISION_LIBRARY with vision attention AOT, no GPU"]
+    fn ling_vision_native_required_matches_header_arenas() -> Result<()> {
+        let library = std::path::PathBuf::from(
+            std::env::var_os("CUTEAFD_VISION_LIBRARY")
+                .context("set CUTEAFD_VISION_LIBRARY to the native kernels library")?,
+        );
+        let (config, _, headers) = fixture()?;
+        for rows in [1, 257, 1024, MAX_MERGED_ROWS] {
+            let mut plan = LingVisionPlan::from_headers(&config, &headers, rows)?;
+            let spec = plan.native_spec(&library)?;
+            let mut bad = spec.clone();
+            bad.reserved = 2;
+            assert!(NativeVision::required(&library, &bad).is_err());
+            bad = spec.clone();
+            bad.output_width = 2560;
+            assert!(NativeVision::required(&library, &bad).is_err());
+            bad = spec;
+            bad.merger_fc2 = bad.weight_bytes - 72;
+            assert!(NativeVision::required(&library, &bad).is_err());
+            plan.scratch = tower_scratch(rows % MAX_MERGED_ROWS + 1)?;
+            assert!(
+                plan.native_spec(&library)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("arena mismatch")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ling_vision_cpu_plan_matches_authentic_header_and_proposed_owner_extents() -> Result<()> {
         let (config, fixture, mut headers) = fixture()?;
         // Header discovery order is irrelevant to the canonical arena layout.
@@ -446,7 +572,49 @@ mod tests {
         for rows in [1024, 4096] {
             let plan = LingVisionPlan::from_headers(&config, &headers, rows)?;
             assert_plan(&plan, &fixture);
+            let spec = plan.descriptor()?;
+            assert_eq!(
+                (spec.reserved, spec.output_width, spec.merger_width),
+                (8, 4096, 4608)
+            );
+            let mut offsets = vec![spec.patch, spec.patch_bias, spec.pos_embed];
+            for (i, b) in spec.blocks.iter().enumerate() {
+                offsets.extend([
+                    b.qkv,
+                    b.qkv_bias,
+                    b.proj,
+                    b.proj_bias,
+                    b.gate_up,
+                    b.gate_up_bias,
+                    b.down,
+                    b.down_bias,
+                    b.norm1,
+                    b.norm2,
+                    spec.norm1_bias[i],
+                    spec.norm2_bias[i],
+                ]);
+            }
+            offsets.extend([
+                spec.merger_norm,
+                spec.merger_norm_bias,
+                spec.merger_fc1,
+                spec.merger_fc1_bias,
+                spec.merger_fc2,
+                spec.merger_fc2_bias,
+            ]);
+            assert!(
+                offsets
+                    .iter()
+                    .copied()
+                    .eq(fixture.regions.iter().map(|r| r.proposed_offset as u64))
+            );
         }
+        let mut unsupported = LingVisionPlan::from_headers(&config, &headers, 1)?;
+        unsupported.projector.activation = 2;
+        assert!(unsupported.descriptor().is_err());
+        unsupported.projector.activation = 1;
+        unsupported.projector.hidden_width = 4608;
+        assert!(unsupported.descriptor().is_err());
         // Independent tower tensors never appear in the text target arena.
         use crate::families::ling3::weights;
         let cfg = Ling3Config::from_hf(&config)?;

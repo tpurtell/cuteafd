@@ -69,7 +69,7 @@ typedef struct {
   uint32_t abi_version, max_tokens, output_width, reserved;
   uint64_t weight_bytes, patch, merger_norm, merger_fc1, merger_fc2, inv_freq;
   const cuteafd_vision_block* blocks;
-  /* Numerics 1 = MiMo; numerics 2: reserved Qwen=2 or GLM Flash=3.
+  /* Numerics 1 = MiMo; numerics 2: reserved Qwen=2, GLM Flash=3, Pixtral=4, Muse=5, Ling still=8.
    * Every array below contains exactly depth host entries. */
   uint32_t hidden, depth, heads, kv_heads, head_dim, intermediate, patch_size, merger_width;
   float norm_eps; /* Muse: public feature RMS epsilon, internal LayerNorm stays 1e-5. */
