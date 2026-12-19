@@ -154,14 +154,16 @@ pub fn fp8_bank_key(info: &Fp8MoeInfo, role: LingRoutedRole) -> Result<LingBankK
 }
 
 /// Check the opened packages against the rank's required bank table before
-/// allocating: same order, same keys, one weight layout.
+/// allocating: same order, same keys, one weight layout. The slice width is part
+/// of each key: an uneven split (1280 over 4 ranks is 384/384/256/256, rotated
+/// by layer) gives one rank banks of two widths.
 pub fn verify_fp8_banks(required: &[LingBankKey], infos: &[&Fp8MoeInfo], role: LingRoutedRole)
     -> Result<()> {
     let bound = infos.iter().map(|info| fp8_bank_key(info, role)).collect::<Result<Vec<_>>>()?;
     ensure!(bound == required, "Ling FP8 banks {bound:?} differ from the rank's required banks {required:?}");
     let first = infos.first().context("Ling rank has no FP8 banks")?;
     for info in infos {
-        ensure!(info.hidden == first.hidden && info.slice == first.slice && info.experts == first.experts
+        ensure!(info.hidden == first.hidden && info.experts == first.experts
             && info.topk == first.topk && info.intermediate == first.intermediate && info.tp == first.tp
             && info.wire_input == first.wire_input && info.nvfp4_input == first.nvfp4_input
             && info.weights == first.weights && info.projection == first.projection
@@ -221,6 +223,18 @@ pub mod tests {
         Ling3Config::from_hf(&serde_json::from_str(include_str!("../../../../cuteafd-loader/src/families/ling3/fixtures/config.json")).unwrap()).unwrap()
     }
 
+    /// Every rank's bank table of a home that owns every routed layer.
+    fn all_rank_banks(role: LingRoutedRole, format: LingRoutedFormat, world: usize) -> Vec<LingRankBanks> {
+        let cfg = official();
+        let layers = cfg.routed_layers();
+        let home = LingHome { world, layers: &layers };
+        let recipe = match role {
+            LingRoutedRole::Rtx => ling_bank_recipe(&cfg, format, home, LingHome::default()),
+            LingRoutedRole::Spark => ling_bank_recipe(&cfg, format, LingHome::default(), home),
+        }.unwrap();
+        recipe.ranks(role).to_vec()
+    }
+
     /// The rank-0 bank table of a home that owns every routed layer.
     pub fn all_layers(role: LingRoutedRole, format: LingRoutedFormat, world: usize) -> LingRankBanks {
         let cfg = official();
@@ -244,6 +258,21 @@ pub mod tests {
             wire_input: false, nvfp4_input: false, swiglu_limit: limit, swiglu_alpha: 1.0, swiglu_beta: 0.0,
             activation, projection: Fp8MoeProjection::Bf16, capacities: vec![1, 64],
             weights: Fp8MoeWeights::Fp8, scale_convention: Fp8MoeScaleConvention::Multiplier }
+    }
+
+    #[test]
+    fn fp8_spark_ranks_of_an_uneven_split_bind_banks_of_both_widths() {
+        for world in [3, 4, 6] {
+            for (rank, banks) in all_rank_banks(LingRoutedRole::Spark, LingRoutedFormat::Fp8, world).iter().enumerate() {
+                let infos = banks.required().iter().map(|key| fp8_info(key.class(), world, key.width()))
+                    .collect::<Vec<_>>();
+                verify_fp8_banks(banks.required(), &infos.iter().collect::<Vec<_>>(), LingRoutedRole::Spark)
+                    .unwrap_or_else(|error| panic!("world {world} rank {rank}: {error:#}"));
+            }
+        }
+        let widths = all_rank_banks(LingRoutedRole::Spark, LingRoutedFormat::Fp8, 4)[0].required().iter()
+            .map(|key| key.width()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(widths.len(), 2, "1280 over 4 Spark ranks rotates two widths through each rank");
     }
 
     #[test]
