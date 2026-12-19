@@ -419,6 +419,19 @@ pub fn read(root: &Path, request: &Request<'_>) -> Result<Snapshot> {
 /// Open the immutable pair selected at gate preflight. A direct planner
 /// resolves ACTIVE only when it hasn't already received an explicit pin.
 pub(super) fn activated(view: &Path, kind: &str) -> Result<Option<Files>> {
+    activated_with(view, kind, std::env::var_os("CUTEAFD_PLACEMENT_RELEASE"), || {
+        let source = cuteafd_core::paths::try_repo_root().map_err(anyhow::Error::msg)?;
+        let fork = serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))?;
+        Ok((source, fork))
+    })
+}
+
+fn activated_with(
+    view: &Path,
+    kind: &str,
+    pin: Option<std::ffi::OsString>,
+    checkout: impl FnOnce() -> Result<(std::path::PathBuf, Value)>,
+) -> Result<Option<Files>> {
     let Some(set) = view.parent() else {
         return Ok(None);
     };
@@ -433,7 +446,7 @@ pub(super) fn activated(view: &Path, kind: &str) -> Result<Option<Files>> {
     }
     ensure!(view.ends_with(kind), "wrong grouped placement view");
     let root = store.parent().context("missing placement root")?;
-    let token = match std::env::var_os("CUTEAFD_PLACEMENT_RELEASE") {
+    let token = match pin {
         Some(token) => token.into_string().map_err(|_| anyhow::anyhow!("invalid release"))?,
         None => {
             let state = decode(&fs::read(store.join("ACTIVE.json"))?)?;
@@ -450,8 +463,7 @@ pub(super) fn activated(view: &Path, kind: &str) -> Result<Option<Files>> {
     let doc = decode(&raw)?;
     let set_id = doc["set"].as_str().context("missing set key")?;
     ensure!(doc["schema"] == 1 && set == sets.join(set_id), "crossed grouped placement");
-    let source = cuteafd_core::paths::try_repo_root().map_err(anyhow::Error::msg)?;
-    let fork: Value = serde_json::from_str(include_str!("../../../../../../third_party/sparkinfer.lock.json"))?;
+    let (source, fork) = checkout()?;
     for scope in ["all", "v4"] {
         let fingerprint = &doc["fingerprints"][scope];
         ensure!(fingerprint["sparkinfer_revision"] == fork["revision"]

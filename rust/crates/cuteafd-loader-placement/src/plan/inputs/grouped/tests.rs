@@ -152,6 +152,147 @@ fn archived_both_views() {
     for (pins, other) in [(first, second), (second, first)] {
         check_views(Path::new(&checkout), pins, other);
     }
+    check_activated_views(Path::new(&checkout), first, second);
+}
+
+#[test]
+fn activation_rejects_pending_missing_and_crossed_pins() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("placement-sets");
+    let releases = store.join("releases");
+    fs::create_dir_all(&releases).unwrap();
+    let [first, second] = &spec().batches;
+    let view = store.join("sets").join(&first.selection).join("all");
+    let raw = canonical(json!({"schema":1, "set":second.selection})).unwrap();
+    let token = digest(&raw);
+    let path = releases.join(&token);
+    let read = |pin| activated_with(&view, "all", pin, || panic!("unvalidated checkout"));
+    assert!(
+        activated(&temp.path().join("placement-inputs/current"), "all")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        activated(&view, "v4").unwrap_err().to_string(),
+        "wrong grouped placement view"
+    );
+    assert!(
+        read(None).is_err(),
+        "missing ACTIVE accepted for a grouped path"
+    );
+    assert!(read(Some(token.clone().into())).is_err(), "missing release");
+    fs::write(&path, &raw).unwrap();
+    for phase in ["prepare", "commit"] {
+        fs::write(
+            store.join("ACTIVE.json"),
+            canonical(json!({
+                "schema":1, "phase":phase, "release":token
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read(None).unwrap_err().to_string(),
+            "placement switch incomplete"
+        );
+        assert_eq!(
+            read(Some(token.clone().into())).unwrap_err().to_string(),
+            "crossed grouped placement"
+        );
+    }
+    fs::write(&path, b"{}").unwrap();
+    assert_eq!(
+        read(Some(token.into())).unwrap_err().to_string(),
+        "placement release changed"
+    );
+}
+
+fn check_activated_views(checkout: &Path, pins: &ReaderPins, other: &ReaderPins) {
+    // Mirror the real Python-built archive under a private root so installing
+    // test transaction records cannot modify the supplied store.
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("placement-sets");
+    let sets = store.join("sets");
+    let releases = store.join("releases");
+    fs::create_dir_all(&sets).unwrap();
+    fs::create_dir(&releases).unwrap();
+    for dir in [
+        "placement-groups".to_owned(),
+        format!("placement-sets/sets/{}", pins.set),
+    ] {
+        assert!(
+            std::process::Command::new("cp")
+                .args(["-al", "--"])
+                .arg(pins.root.join(&dir))
+                .arg(temp.path().join(dir))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let fork: Value = serde_json::from_slice(
+        &fs::read(checkout.join("third_party/sparkinfer.lock.json")).unwrap(),
+    )
+    .unwrap();
+    let source = || Ok((checkout.to_owned(), fork.clone()));
+    let fingerprint = |kind| {
+        json!({
+            "sparkinfer_revision":fork["revision"], "source_tree_sha256":fork["source_tree_sha256"],
+            "engine_sources_sha256":super::super::compiled_source_hashes(checkout, kind).unwrap(),
+            "selection_sources_sha256":super::super::selection_source_hashes(checkout, kind).unwrap()
+        })
+    };
+    let raw = canonical(json!({
+        "schema":1, "set":pins.set, "receipt":pins.receipt, "selection":pins.selection,
+        "toolchain":spec().toolchain_xxh128, "pmul":spec().pmul,
+        "fingerprints":{"all":fingerprint("all"), "v4":fingerprint("v4")}
+    }))
+    .unwrap();
+    let token = digest(&raw);
+    fs::write(releases.join(&token), raw).unwrap();
+    let state = store.join("ACTIVE.json");
+    fs::write(
+        &state,
+        canonical(json!({"schema":1,"phase":"ready","release":token})).unwrap(),
+    )
+    .unwrap();
+    let root = sets.join(&pins.set);
+    let crossed = sets.join(&other.set).join("v4");
+    assert_eq!(
+        activated_with(&crossed, "v4", Some(token.clone().into()), source)
+            .unwrap_err()
+            .to_string(),
+        "crossed grouped placement"
+    );
+
+    for (kind, pin) in [("all", None), ("v4", Some(token.clone().into()))] {
+        if pin.is_some() {
+            // The gate pinned this release before the next promotion started.
+            fs::write(
+                &state,
+                canonical(json!({"schema":1,"phase":"prepare","release":other.receipt})).unwrap(),
+            )
+            .unwrap();
+        }
+        let files = activated_with(&root.join(kind), kind, pin, source)
+            .unwrap()
+            .unwrap();
+        let hashes: BTreeMap<_, _> = files
+            .into_iter()
+            .map(|(name, data)| {
+                (
+                    format!("{kind}/{name}"),
+                    format!("{:x}", Sha256::digest(&data)),
+                )
+            })
+            .collect();
+        let bytes = canonical(json!(hashes)).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(bytes)),
+            pins.views_sha256[kind]
+        );
+    }
 }
 
 fn check_views(checkout: &Path, pins: &ReaderPins, other: &ReaderPins) {
