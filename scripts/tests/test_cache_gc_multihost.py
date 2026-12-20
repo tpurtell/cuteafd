@@ -15128,3 +15128,32 @@ def test_g9_stopped_container_does_not_block_build_caches_and_kept_bytes_are_mea
     assert kept_scraps['builds/fresh-keep']['bytes'] >= 32768
     assert rep_s['totals']['kept_bytes'] >= 32768
     assert fresh_build.is_file()
+
+
+def test_content_marker_scan_fails_closed_at_max_depth_with_depth6_weights(tmp_path):
+    """Review #3648 R2 IMPORTANT: _scan_protected_content_markers MUST fail closed whenever a
+    directory exceeds max_depth so deep HF hub snapshots / depth-6 weight files are never missed."""
+    # 1. Weight file at depth 6 (exceeding default _CONTENT_MARKER_SCAN_MAX_DEPTH = 4).
+    deep_dir = tmp_path / 'adhoc-closed-409'
+    wt_depth6 = deep_dir / 'x' / 'a' / 'b' / 'c' / 'd' / 'e' / 'model.safetensors'
+    wt_depth6.parent.mkdir(parents=True)
+    wt_depth6.write_bytes(b'weights')
+
+    reason_adhoc = agent._scan_protected_content_markers(deep_dir, kind='ad_hoc_cache')
+    assert reason_adhoc == 'protected: content_marker_scan_depth_exceeded', reason_adhoc
+    reason_snap = agent._scan_protected_content_markers(deep_dir, kind='remote_task_snapshot')
+    assert reason_snap == 'protected: content_marker_scan_depth_exceeded', reason_snap
+
+    # 2. Realistic HF hub layout (depth 5): hub/models--org--name/snapshots/<sha>/model.safetensors.
+    hf_dir = tmp_path / 'hf-cache-409'
+    hf_wt = hf_dir / 'hub' / 'models--org--name' / 'snapshots' / 'deadbeef' / 'sub' / 'model.safetensors'
+    hf_wt.parent.mkdir(parents=True)
+    hf_wt.write_bytes(b'hf-weights')
+    reason_hf = agent._scan_protected_content_markers(hf_dir, kind='ad_hoc_cache')
+    assert reason_hf == 'protected: content_marker_scan_depth_exceeded', reason_hf
+
+    # 3. Shallow benign tree (depth <= max_depth, no protected markers) still clears cleanly.
+    shallow = tmp_path / 'remote-arena-409'
+    (shallow / 'carry').mkdir(parents=True)
+    (shallow / 'carry' / 'observer.py').write_text('print("ok")\n', encoding='utf-8')
+    assert agent._scan_protected_content_markers(shallow, kind='ad_hoc_cache') == ''

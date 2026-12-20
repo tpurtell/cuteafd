@@ -6637,7 +6637,9 @@ def _scan_protected_content_markers(
                         is_dir = (not is_link) and de.is_dir(follow_symlinks=False)
                     except OSError as error:
                         return f'protected: content_marker_unreadable:{error}'
-                    if is_dir and depth < max_depth:
+                    if is_dir:
+                        if depth >= max_depth:
+                            return 'protected: content_marker_scan_depth_exceeded'
                         try:
                             child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
                         except OSError as error:
@@ -6649,7 +6651,7 @@ def _scan_protected_content_markers(
                             return f'protected: content_marker_unreadable:{error}'
                         if cst.st_dev != root_dev:
                             os.close(child_fd)
-                            continue
+                            return 'protected: content_marker_cross_device_mount'
                         stack.append((child_fd, depth + 1))
             finally:
                 os.close(cur_fd)
