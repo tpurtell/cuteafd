@@ -258,6 +258,7 @@ pub struct KdaBatch {
 /// MLA page backing and the step's attention tables.
 #[derive(Debug, Clone, Copy)]
 pub struct MlaBatch {
+    pub bms: Option<super::bms::Binding>,
     pub cache: Buffer,
     pub cache_pages: usize,
     pub batch: usize,
@@ -600,10 +601,16 @@ impl Layer<'_, '_> {
         unsafe {
             if live.is_null() {
                 k.qkv_a.launch(qkv, stream)?;
-                k.pack.launch(pack, stream)?;
+                match batch.bms {
+                    Some(binding) => k.pack.launch_bms(binding.writer(pack)?, stream)?,
+                    None => k.pack.launch(pack, stream)?,
+                }
             } else {
                 k.qkv_a.launch_live(qkv, live, stream)?;
-                k.pack.launch_live(pack, live, stream)?;
+                match batch.bms {
+                    Some(binding) => k.pack.launch_bms_live(binding.writer(pack)?, live, stream)?,
+                    None => k.pack.launch_live(pack, live, stream)?,
+                }
             }
         }
         self.project(s[1], q_b, s[2], cfg.q_lora_rank, MLA_HEADS * cfg.q_head_dim())?;

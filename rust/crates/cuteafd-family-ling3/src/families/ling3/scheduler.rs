@@ -54,8 +54,9 @@ use crate::shared::speculation::nextn::Execution as NextnExecution;
 /// observation boundary.
 pub trait Execution<'a>: NextnExecution<'a, Placement> {
     fn poll_idle(&mut self) -> Result<()> { Ok(()) }
-    /// Embed `tokens` (the unit's rows) at positions from `p.len + unit.rows.start`.
-    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()>;
+    /// Embed `tokens` at positions from `p.len + unit.rows.start`. `end` is
+    /// the absolute frontier of the whole call, including subsequent waves.
+    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32], end: usize) -> Result<()>;
     /// Number of full-context MLA table rows admitted per unit for unrestricted
     /// packing. Only opt in with qualified per-segment KDA and MLA programs.
     fn packed_members(&self) -> usize { 1 }
@@ -123,11 +124,8 @@ impl Shape {
         Ok(())
     }
 
-    fn units(self, rows: usize, layers: usize) -> Result<Vec<Unit>> {
-        Ok(prefill_pipeline::prefill_units(rows, self.unit_rows, self.waves, PAGE_ROWS)?.into_iter().enumerate()
-            .map(|(index, rows)| Unit { index, sequence: 0, segments: Vec::new(), rows, layers: 0..layers,
-                slot: index % self.waves, barrier: false })
-            .collect())
+    fn units(self, start: usize, rows: usize, layers: usize) -> Result<Vec<Unit>> {
+        crate::shared::bms_seal::call_units(self.record.is_bms(), start, rows, self.unit_rows, self.waves, layers)
     }
 }
 
@@ -201,7 +199,8 @@ impl<'a, E: Execution<'a>> PrefillHooks for Hooks<'a, '_, '_, '_, E> {
     fn route(&self, layer: usize) -> FfnRoute { self.execution.route(layer) }
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
         match self.input {
-            Input::Single(p) => self.execution.begin_prefill_unit(unit, p, &self.tokens[unit.rows.clone()]),
+            Input::Single(p) => self.execution.begin_prefill_unit(unit, p, &self.tokens[unit.rows.clone()],
+                p.len.checked_add(self.tokens.len()).context("Ling prefill frontier overflow")?),
             Input::Packed(tables) => self.execution.begin_packed(unit, tables, self.tokens),
         }
     }
@@ -301,7 +300,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         if tokens.is_empty() { return Ok(None); }
         ensure!((1..=self.shape.waves).contains(&waves), "Ling prefill of {waves} units in flight, {} admitted",
             self.shape.waves);
-        let units = Shape { waves, ..self.shape }.units(tokens.len(), self.cfg.layers)?;
+        let units = Shape { waves, ..self.shape }.units(p.len, tokens.len(), self.cfg.layers)?;
         let logits = self.submit(|execution| {
             let mut hooks = Hooks { execution, input: Input::Single(p), tokens, logit_rows, head_rows: self.shape.decode_rows,
                 sink, logits: None, library: self.library };
@@ -731,7 +730,7 @@ mod tests {
 
     impl<'a> Execution<'a> for Recorder<'a> {
         fn poll_idle(&mut self) -> Result<()> { self.calls.push(Call::PollIdle); Ok(()) }
-        fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
+        fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32], _: usize) -> Result<()> {
             self.calls.push(Call::Begin { unit: unit.index, rows: unit.rows.clone(), start: p.len, tokens: tokens.len() });
             if unit.index == 0 { self.prefill_plane.clear(); }
             self.prefill_plane.resize(self.prefill_plane.len().max(unit.rows.end), None);
@@ -770,6 +769,17 @@ mod tests {
 
     const SHAPE: Shape = Shape { unit_rows: 1024, waves: 3, context: 1 << 18, slots: 16, decode_rows: 64,
         host_prefix_bytes: 0, mtp: 0, record: cuteafd_core::MlaKvLayout::Fp8, kda_state: cache::KdaState::F32, rope: None };
+
+    #[test]
+    fn bms_prefill_cuts_the_resumed_page_before_interleaving() -> Result<()> {
+        let shape = Shape { record: cuteafd_core::MlaKvLayout::I4m, ..SHAPE };
+        assert!(shape.validate().is_err(), "public BMS launches stay disabled");
+        let units = shape.units(61, 2112, 72)?;
+        assert_eq!(units.iter().map(|u| (u.rows.clone(), u.slot)).collect::<Vec<_>>(),
+            [(0..3, 0), (3..1027, 1), (1027..2051, 2), (2051..2112, 0)]);
+        assert_eq!(SHAPE.units(61, 2112, 72)?[0].rows, 0..1024);
+        Ok(())
+    }
 
     #[test]
     fn idle_does_not_start_or_complete_a_step() -> Result<()> {

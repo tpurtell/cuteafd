@@ -316,7 +316,7 @@ impl<'a> LingMtp<'a> {
     fn layer(&self, library: &'a NativeLibrary, rows: usize, width: usize) -> Result<Layer<'_, 'a>> {
         Ok(Layer { cfg: &self.cfg, k: &self.kernels, w: &self.weights, ws: &self.ws, library,
             stream: self.pages.stream().raw, rows, live: std::ptr::null(), kda: None,
-            mla: Some(MlaBatch { cache: self.pages.records()?, cache_pages: self.pages.pages(), batch: rows,
+            mla: Some(MlaBatch { bms: None, cache: self.pages.records()?, cache_pages: self.pages.pages(), batch: rows,
                 page_table_width: width, rope_mscale: self.rope_mscale }), peer: None })
     }
 

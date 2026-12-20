@@ -275,6 +275,32 @@ impl Tables {
         })
     }
 
+    /// Decode stages every live row, including speculative rows. A prefill
+    /// stages only the resumed and final pages. Whole interior pages seal
+    /// from this wave's launch rows. Packed BMS prefill remains unsupported.
+    fn bms_slots(&self, slots: usize, live: usize, prefill_end: Option<usize>) -> Result<Vec<i32>> {
+        ensure!(live > 0 && live <= self.rows(), "Ling BMS invalid live rows");
+        let active = &self.kda_slots[..live];
+        ensure!(active.iter().all(|&s| s >= 0 && (s as usize) < slots), "Ling BMS slot outside staging");
+        if let Some(end) = prefill_end {
+            ensure!(self.batch() == 1 && live == self.rows() && active.iter().all(|&s| s == active[0]),
+                "Ling BMS needs a singleton prefill unit");
+            let stop = usize::try_from(self.seqlens[0])?;
+            let start = stop.checked_sub(live).context("Ling BMS prefill starts before zero")?;
+            let unit = start..stop;
+            cuteafd_core::prefill_seals(unit.clone(), end)?;
+            return crate::shared::bms_kernels::mla_staging_slots([(active[0] as usize, unit, Some(end))]);
+        }
+        ensure!(self.batch() == self.rows(), "Ling BMS decode requires one frontier per row");
+        for row in 1..live {
+            ensure!(active[row] != active[row - 1] || (self.seqlens[row] - 1) as usize % PAGE != 0,
+                "Ling BMS verify crosses an open page");
+        }
+        let mut ids = active.to_vec();
+        ids.resize(self.rows(), -1);
+        Ok(ids)
+    }
+
     /// Check the unaligned plane extents before any rank queues a write.
     fn check_uploads(encoded: &[(&'static str, Vec<u8>)],
         mut capacity: impl FnMut(&'static str) -> Result<usize>) -> Result<()> {
@@ -511,6 +537,13 @@ impl<'a> LingExecution<'a> {
             let kda_scratch = workspace::kda_scratch(device, rank, &step, decode_rows, decode.kda.layout.scratch)?;
             let inv_freq = le_bytes(&resolved.rope.inv_freq(cfg)?, f32::to_le_bytes);
             device.run(|| {
+                if let Some(bank) = &mla.bms {
+                    for wave in std::iter::once(None).chain((0..waves).map(Some)) {
+                        // SAFETY: this wave's table lives in the rank bank and is only
+                        // uploaded and read on the rank stream, including graph replay.
+                        unsafe { library.reserve_h2d_ordered(bank.table(wave)?, stream.raw)? };
+                    }
+                }
                 for ws in std::iter::once(&decode_ws).chain(&units) {
                     library.copy_h2d(ws.plane("inv_freq")?, &inv_freq)?;
                     // SAFETY: the lane stream is live and idle on this device.
@@ -585,12 +618,12 @@ impl<'a> LingExecution<'a> {
         Ok(())
     }
 
-    fn start_unit(&mut self, unit: &Unit, scope: Scope, tables: &Tables, tokens: &[u32]) -> Result<()> {
+    fn start_unit(&mut self, unit: &Unit, scope: Scope, tables: &Tables, tokens: &[u32], end: Option<usize>) -> Result<()> {
         // Mark the slot busy before the first rank can enqueue a write.
         // On failure a rank may already have mutated device state. Leave
         // the slot busy. Submission must shut down and rebuild the execution.
         self.unit_scopes[unit.slot] = Some(ActiveUnit::new(unit, scope)?);
-        self.core.upload(scope, tables)?;
+        self.core.upload(scope, tables, end)?;
         self.core.embed(scope, tokens)?;
         self.hook(unit, 0, plan::Phase::Entry, &mut None)
     }
@@ -757,7 +790,12 @@ impl<'a> Core<'a> {
 
     /// Upload `tables` (and a bucketed step's header) into every rank's workspace on its lane
     /// stream and zero fresh sequences' KDA slots.
-    fn upload(&self, scope: Scope, tables: &Tables) -> Result<()> {
+    fn upload(&self, scope: Scope, tables: &Tables, prefill_end: Option<usize>) -> Result<()> {
+        let staging = if self.resolved.record.is_bms() {
+            ensure!(scope.unit.is_some() == prefill_end.is_some(), "Ling BMS requires the full prefill frontier");
+            let ids = tables.bms_slots(self.resolved.concurrency, scope.live, prefill_end)?;
+            Some(le_bytes(&ids, i32::to_le_bytes))
+        } else { None };
         let lib = self.library;
         // Encoded once and shared by every rank's upload.
         let encoded = tables.encoded();
@@ -774,6 +812,10 @@ impl<'a> Core<'a> {
             // SAFETY: the plane is this workspace's, ordered on the lane stream behind its readers.
             let put = |plane: &'static str, data: &[u8]| unsafe { ws.upload(lib, plane, data, s) };
             rank.stream.device.run(|| {
+                if let (Some(bank), Some(bytes)) = (&rank.mla.bms, &staging) {
+                    // SAFETY: reserved for this wave on this same rank stream at startup.
+                    unsafe { lib.copy_h2d_reserved(bank.table(scope.unit)?, bytes, s)? };
+                }
                 for (plane, data) in &encoded { put(plane, data)?; }
                 if let Some(header) = &header { put("step_header", header.as_bytes())?; }
                 for &slot in &tables.fresh {
@@ -820,6 +862,7 @@ impl<'a> Core<'a> {
                     state_slots: rank.kda.layout().slots(), speculative: scope.speculative }), None)
             }
             Some(Ling3Attention::Mla) if rank.mla.layout().owns(layer) => (None, Some(MlaBatch {
+                bms: self.resolved.record.is_bms().then(|| rank.mla.bms_binding(layer, scope.unit)).transpose()?,
                 cache: rank.mla.layer(layer)?, cache_pages: rank.mla.layout().pages(), batch: scope.batch,
                 page_table_width: scope.width, rope_mscale: self.resolved.rope.mscale()? })),
             // The other rank's whole MLA layer, or the final norm past the last layer.
@@ -1112,19 +1155,19 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         Ok(())
     }
 
-    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
+    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32], end: usize) -> Result<()> {
         self.check_unit_slot(unit, tokens)?;
         ensure!(unit.segments.is_empty(), "Ling singleton prefill cannot accept packed segments");
         let start = p.len.checked_add(unit.rows.start).context("Ling unit frontier overflow")?;
         let tables = Tables::build(&[(p.slot, start, &p.pages, tokens.len())])?;
-        self.start_unit(unit, Scope::prefill(unit, &tables)?, &tables, tokens)
+        self.start_unit(unit, Scope::prefill(unit, &tables)?, &tables, tokens, Some(end))
     }
 
     fn begin_packed(&mut self, unit: &Unit, tables: &Tables, tokens: &[u32]) -> Result<()> {
         self.check_unit_slot(unit, tokens)?;
         ensure!(self.mtp.is_none() && self.core.resolved.mtp == 0, "Ling packed prefill cannot capture NextN");
         let scope = Scope::packed(unit, tables, self.packed_members())?;
-        self.start_unit(unit, scope, tables, tokens)
+        self.start_unit(unit, scope, tables, tokens, None)
     }
 
     fn verify(&mut self, sequences: &[(&mut Placement, &[u32])], step: Step) -> Result<DeviceLogits> {
@@ -1147,7 +1190,7 @@ impl<'a> Execution<'a> for LingExecution<'a> {
         let scope = Scope { unit: None, lane: self.unit_scopes.len(), rows: launch, live: step.rows, sequences: sequences.len(),
             batch: tables.batch(),
             width: tables.width, speculative, bucketed, kind: step.mode.source_kind() };
-        self.core.upload(scope, &tables)?;
+        self.core.upload(scope, &tables, None)?;
         self.core.embed(scope, &tokens)?;
         if let Some(cycle) = cycle {
             // SAFETY: the lane streams and banks are live and this execution's alone.
@@ -1199,6 +1242,32 @@ impl Drop for LingExecution<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bms_writer_stages_resumed_and_call_final_pages_only() -> Result<()> {
+        let pages = [4, 1, 3, 7];
+        let unit = |start, rows| Tables::build(&[(2, start, &pages, rows)]);
+        assert_eq!(unit(60, 4)?.bms_slots(3, 4, Some(192))?, [2; 4]);
+        assert_eq!(unit(64, 64)?.bms_slots(3, 64, Some(192))?, [-1; 64]);
+        assert_eq!(unit(128, 64)?.bms_slots(3, 64, Some(192))?, [2; 64]);
+        let tail = unit(64, 67)?.bms_slots(3, 67, Some(131))?;
+        assert_eq!(tail[..64], [-1; 64]);
+        assert_eq!(tail[64..], [2; 3]);
+        assert!(unit(60, 5)?.bms_slots(3, 5, Some(192)).is_err());
+        assert!(unit(64, 63)?.bms_slots(3, 63, Some(192)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bms_writer_masks_graph_padding_and_bounds_verify() -> Result<()> {
+        let pages = [4, 1];
+        let verify = Tables::decode(&[(2, 62, &pages, 2), (1, 64, &[7, 5], 1)], 16, 8)?.padded(8)?;
+        assert_eq!(verify.bms_slots(3, 3, None)?, [2, 2, 1, -1, -1, -1, -1, -1]);
+        assert!(verify.bms_slots(2, 3, None).is_err());
+        let crossing = Tables::decode(&[(2, 63, &pages, 2)], 16, 8)?;
+        assert!(crossing.bms_slots(3, 2, None).is_err());
+        Ok(())
+    }
 
     #[test]
     fn prefill_norm_covers_only_the_scored_rows_once() -> Result<()> {

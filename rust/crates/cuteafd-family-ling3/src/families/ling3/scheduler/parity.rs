@@ -228,7 +228,7 @@ impl<'a> NextnExecution<'a, Placement> for HostLing<'a> {
 }
 
 impl<'a> Execution<'a> for HostLing<'a> {
-    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32]) -> Result<()> {
+    fn begin_prefill_unit(&mut self, unit: &Unit, p: &Placement, tokens: &[u32], _: usize) -> Result<()> {
         let tables = Tables::build(&[(p.slot, p.len + unit.rows.start, &p.pages, tokens.len())])?;
         let x = self.run(&tables, tokens, false);
         self.capture.resize(self.capture.len().max(unit.rows.end), 0);

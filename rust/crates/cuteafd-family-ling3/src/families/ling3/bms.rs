@@ -20,6 +20,7 @@ pub(super) struct Bank<'a> {
 
 /// A layer's open pages and the writer operands for one launch. The seal list is shared
 /// across waves, so prepare and consume each list in order on the rank stream.
+#[derive(Clone, Copy, Debug)]
 pub struct Binding {
     pub staging: Buffer,
     pub staging_slots: Buffer,
@@ -76,6 +77,12 @@ impl<'a> Bank<'a> {
             tables: allocate(BmsOwner::StagingSlots, charges.slot_bytes()?)?,
             charges, unit, waves,
         })
+    }
+
+    /// One table for decode and one per interleaved wave. Every MLA layer on
+    /// this rank consumes the same row-to-request mapping for a given launch.
+    pub(super) fn table(&self, wave: Option<usize>) -> Result<Buffer> {
+        Ok(self.bind(0, wave)?.staging_slots)
     }
 
     /// `wave=None` selects the independent decode table and disables launch-row writes.
