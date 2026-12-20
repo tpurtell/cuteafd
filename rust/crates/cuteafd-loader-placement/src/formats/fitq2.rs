@@ -225,10 +225,7 @@ mod tests {
     use crate::plan::checkpoint::{Checkpoint, CoreView};
     use cuteafd_loader_io::formats::{
         dense_trellis::TrellisSide,
-        fitq2::{
-            fixture::{generate, seal},
-            MANIFEST,
-        },
+        fitq2::{fixture::generate, MANIFEST},
     };
     use serde_json::Value;
     use std::fs;
@@ -298,11 +295,9 @@ mod tests {
     }
 
     fn rename(root: &mut Value, from: &str, to: &str) {
-        for path in ["/tensors", "/meta/tensor_sha256"] {
-            let obj = root.pointer_mut(path).unwrap().as_object_mut().unwrap();
-            let value = obj.remove(from).unwrap();
-            obj.insert(to.into(), value);
-        }
+        let obj = root["tensors"].as_object_mut().unwrap();
+        let value = obj.remove(from).unwrap();
+        obj.insert(to.into(), value);
     }
 
     #[test]
@@ -321,7 +316,7 @@ mod tests {
             "mtp.layers.0.mlp.experts.0.up_proj.weight",
         );
         root["meta"]["a8_block_size"] = Value::Null;
-        fs::write(d.join(MANIFEST), seal(&mut root))?;
+        fs::write(d.join(MANIFEST), serde_json::to_vec(&root)?)?;
         let view = CheckpointView::select(d, CoreView::Original)?;
         assert!(routed_plan(&view, 1, false, true).is_err());
         assert!(routed_plan(&view, 3, true, false).is_err());

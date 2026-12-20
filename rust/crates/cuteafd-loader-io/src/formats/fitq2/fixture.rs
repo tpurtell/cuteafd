@@ -1,23 +1,11 @@
 //! Metadata fixture generator. Sparse files provide extents only, never numeric references.
 use super::*;
 use serde_json::json;
-use sha2::{Digest, Sha256};
+pub const VERSION: &str = "2.0";
 use std::{
     fs::{self, File},
     io::Write,
 };
-
-pub fn sign(root: &mut Value) -> Vec<u8> {
-    root["meta"]["signature"] = "0".repeat(64).into();
-    let hash = Sha256::digest(integrity::canonical(root).unwrap());
-    root["meta"]["signature"] = format!("{hash:x}").into();
-    integrity::canonical(root).unwrap()
-}
-
-pub fn seal(root: &mut Value) -> Vec<u8> {
-    root["meta"]["weights_sha256"] = integrity::weights(root).unwrap().into();
-    sign(root)
-}
 
 pub fn generate(dir: &Path, split: bool) -> Value {
     generate_with(dir, split, |_| {})
@@ -32,10 +20,6 @@ pub(super) fn generate_with(dir: &Path, split: bool, edit: impl Fn(&mut Value)) 
     });
     if split {
         tensors["model.norm.weight"]["shard"] = 1.into();
-    }
-    let mut hashes = json!({});
-    for k in tensors.as_object().unwrap().keys() {
-        hashes[k] = format!("{:x}", Sha256::digest(k.as_bytes())).into();
     }
     let mut shards = Vec::new();
     let mut map = json!({});
@@ -87,8 +71,8 @@ pub(super) fn generate_with(dir: &Path, split: bool, edit: impl Fn(&mut Value)) 
             break;
         }
     }
-    let mut root = json!({"format":"FITQ","version":2,"tile_order":"input_major","meta":{"snapshot":VERSION,"partial":null,"names":names,"shards":shards,"tensor_sha256":hashes},"tensors":tensors});
-    fs::write(dir.join(MANIFEST), seal(&mut root)).unwrap();
+    let root = json!({"format":"FITQ","version":2,"tile_order":"input_major","meta":{"snapshot":VERSION,"partial":null,"names":names,"shards":shards,"weights_sha256":"fixture-identity"},"tensors":tensors});
+    fs::write(dir.join(MANIFEST), serde_json::to_vec(&root).unwrap()).unwrap();
     fs::write(
         dir.join(INDEX),
         json!({"metadata":{},"weight_map":map}).to_string(),

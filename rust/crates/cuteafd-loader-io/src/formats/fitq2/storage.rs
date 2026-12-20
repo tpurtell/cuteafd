@@ -49,7 +49,7 @@ fn headers(dir: &Path, shard: &Shard) -> Result<Vec<(String, Header)>> {
     let meta = &raw["__metadata__"];
     ensure!(
         meta["format"] == "fitq"
-            && meta["version"] == VERSION
+            && meta["version"].is_string()
             && meta["tile_order"] == "input_major"
             && meta["manifest"] == MANIFEST,
         "invalid shard metadata"

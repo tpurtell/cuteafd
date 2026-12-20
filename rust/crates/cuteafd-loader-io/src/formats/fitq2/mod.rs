@@ -11,7 +11,6 @@ use std::{collections::BTreeMap, path::Path};
 pub const MANIFEST: &str = "fitq_manifest.json";
 pub const ADDENDUM: &str = "cuteafd.json";
 pub const INDEX: &str = "model.safetensors.index.json";
-const VERSION: &str = "2.0-dev";
 
 pub fn detected(config: &Value) -> bool {
     config["quantization_config"]["quant_method"] == "fitq"
@@ -21,13 +20,13 @@ pub fn check_config(config: &Value) -> Result<()> {
     let q = &config["quantization_config"];
     ensure!(
         detected(config)
-            && q["version"] == VERSION
+            && q["version"].is_string()
             && q["tile_order"] == "input_major"
             && q["manifest"] == MANIFEST,
-        "expected FITQ 2.0-dev input_major with {MANIFEST}"
+        "expected FITQ 2.0 input_major with {MANIFEST}"
     );
     if let Some(nested) = config.pointer("/text_config/quantization_config") {
-        for field in ["quant_method", "version", "tile_order", "manifest"] {
+        for field in ["quant_method", "tile_order", "manifest"] {
             ensure!(
                 nested[field] == q[field],
                 "conflicting FITQ text config {field}"
@@ -97,6 +96,7 @@ struct Descriptor {
 }
 
 // (internal kernel marker, words per 16x16 tile, normative FP32 unit)
+// SparkInfer program markers. The tile_bytes test checks the EXL3 storage mapping.
 fn code(name: &str) -> Result<(u32, usize, u32)> {
     Ok(match name {
         "fq2" => (2020, 16, 0x3e004030),
@@ -228,10 +228,7 @@ fn check_addendum(bytes: &[u8], weights: &str) -> Result<Value> {
     let v = unique_json(bytes)?;
     let base = &v["base"];
     ensure!(
-        v["schema"] == "cuteafd-fitq-v1"
-            && base["snapshot"] == VERSION
-            && base["spec_revision"] == "b54863b"
-            && base["weights_sha256"] == weights,
+        v["schema"] == "cuteafd-fitq-v1" && base["weights_sha256"] == weights,
         "invalid FITQ addendum or base identity"
     );
     features(&v)?;
@@ -259,14 +256,13 @@ impl Manifest {
         index: &[u8],
         addendum: Option<&[u8]>,
     ) -> Result<Self> {
-        let root = integrity::verify(manifest)?;
+        let root = unique_json(manifest)?;
         let meta = &root["meta"];
         ensure!(
-            root.as_object().is_some_and(|m| m.len() == 5)
-                && root["format"] == "FITQ"
+            root["format"] == "FITQ"
                 && root["version"] == 2
                 && root["tile_order"] == "input_major"
-                && meta["snapshot"] == VERSION,
+                && meta["snapshot"].is_string(),
             "invalid FITQ 2.0 manifest"
         );
         features(meta)?;

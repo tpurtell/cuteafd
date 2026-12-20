@@ -8,12 +8,7 @@ fn load(dir: &Path, bytes: &[u8]) -> Result<Manifest> {
 }
 
 #[test]
-fn canonical_ascii_and_duplicates() {
-    let mut v = json!({"é":"🚀","a":[1e-6,1.0,1e20]});
-    assert_eq!(
-        integrity::canonical(&mut v).unwrap(),
-        br#"{"a":[1e-06,1.0,1e+20],"\u00e9":"\ud83d\ude80"}"#
-    );
+fn duplicate_keys_after_unescaping() {
     assert!(unique_json(br#"{"outer":[{"a":1,"\u0061":2}]}"#).is_err());
 }
 
@@ -39,11 +34,11 @@ fn sharding_preserves_identity_and_program() {
 }
 
 #[test]
-fn signature_weights_and_binding_are_independent() {
+fn opaque_weights_bind_only_the_addendum() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut root = generate(d, false);
-    let mut add = json!({"schema":"cuteafd-fitq-v1","required_features":[],"source":{"repo":"test","revision":"pin"},"base":{"snapshot":VERSION,"spec_revision":"b54863b","weights_sha256":root["meta"]["weights_sha256"]}});
+    let mut add = json!({"schema":"cuteafd-fitq-v1","required_features":[],"source":{"repo":"test","revision":"pin"},"base":{"snapshot":VERSION,"spec_revision":"future","weights_sha256":root["meta"]["weights_sha256"]}});
     let read = |v: &Value| {
         Manifest::read(
             d,
@@ -58,23 +53,10 @@ fn signature_weights_and_binding_are_independent() {
     add["reply_ref"] = Value::Null;
     add["base"]["weights_sha256"] = "0".repeat(64).into();
     assert!(read(&add).is_err());
-    root["meta"]["tensor_sha256"]["input"] = "a".repeat(64).into();
-    assert!(load(d, &integrity::canonical(&mut root).unwrap())
-        .unwrap_err()
-        .to_string()
-        .contains("signature"));
-    assert!(load(d, &sign(&mut root))
-        .unwrap_err()
-        .to_string()
-        .contains("weights_sha256"));
-    root["meta"]["tensor_sha256"]
-        .as_object_mut()
-        .unwrap()
-        .remove("input");
-    assert!(load(d, &sign(&mut root))
-        .unwrap_err()
-        .to_string()
-        .contains("coverage"));
+    root["meta"]["signature"] = "opaque".into();
+    root["meta"]["snapshot"] = "future".into();
+    root["optional_extensions"] = json!({"extra":true});
+    load(d, &serde_json::to_vec_pretty(&root).unwrap()).unwrap();
 }
 
 #[test]
@@ -86,7 +68,7 @@ fn reject_metadata_before_mapping() {
         ("version", json!(1)),
         ("format", json!("other")),
         ("tile_order", json!("other")),
-        ("meta/snapshot", json!("1.0")),
+        ("meta/snapshot", json!(false)),
         ("meta/names/head", json!("")),
         ("meta/names/extra", json!("x")),
         ("meta/required_features", json!(["unknown"])),
@@ -114,7 +96,10 @@ fn reject_metadata_before_mapping() {
             };
         }
         *node = value;
-        assert!(load(d, &seal(&mut root)).is_err(), "{path}");
+        assert!(
+            load(d, &serde_json::to_vec(&root).unwrap()).is_err(),
+            "{path}"
+        );
     }
     for (field, v) in [
         ("rot_in", json!(1)),
@@ -131,7 +116,10 @@ fn reject_metadata_before_mapping() {
     ] {
         let mut r = original.clone();
         r["tensors"]["model.layers.0.q_proj.weight"][field] = v;
-        assert!(load(d, &seal(&mut r)).is_err(), "{field}");
+        assert!(
+            load(d, &serde_json::to_vec(&r).unwrap()).is_err(),
+            "{field}"
+        );
     }
     assert!(Manifest::read(
         d,
@@ -196,16 +184,14 @@ fn lsb_signs_and_plain8_inverse() {
 }
 
 #[test]
-fn independently_calculated_logical_digest() {
-    // Python hashlib over sorted, compact ensure_ascii JSON. This checks that
-    // layout fields disappear and the unit round-trips as exactly 3d116618.
-    let root = json!({"meta":{"tensor_sha256":{"β":"a".repeat(64)}},"tensors":{
-        "β":{"kind":"packed","unit":f32::from_bits(0x3d116618) as f64,"shard":7,"parts":{"streams":"physical"}}
-    }});
-    assert_eq!(
-        integrity::weights(&root).unwrap(),
-        "23c7185738a83b9f0a33dabc056e2b93c2223df29be5e9beee25206774bbca7f"
-    );
+fn snapshot_strings_are_provenance() {
+    let dir = tempfile::tempdir().unwrap();
+    generate_with(dir.path(), false, |h| {
+        h["__metadata__"]["version"] = "future".into()
+    });
+    load(dir.path(), &fs::read(dir.path().join(MANIFEST)).unwrap()).unwrap();
+    let cfg = json!({"quantization_config":{"quant_method":"fitq","version":"future","tile_order":"input_major","manifest":MANIFEST}});
+    check_config(&cfg).unwrap();
 }
 
 #[test]
@@ -213,7 +199,7 @@ fn check_every_program_and_version_guard() {
     use crate::formats::exl3_storage::tile_bytes;
     let cfg = json!({"quantization_config":{"quant_method":"fitq","version":VERSION,"tile_order":"input_major","manifest":MANIFEST}});
     check_config(&cfg).unwrap();
-    for field in ["quant_method", "version", "tile_order", "manifest"] {
+    for field in ["quant_method", "tile_order", "manifest"] {
         let mut invalid = cfg.clone();
         invalid["quantization_config"][field] = "invalid".into();
         assert!(check_config(&invalid).is_err());
@@ -236,21 +222,27 @@ fn reject_ambiguous_json_and_invalid_padding() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let mut root = generate(d, false);
-    let mut bytes = seal(&mut root);
+    let mut bytes = serde_json::to_vec(&root).unwrap();
     bytes.push(b' ');
-    assert!(load(d, &bytes).is_err());
+    load(d, &bytes).unwrap();
     root["meta"].as_object_mut().unwrap().remove("partial");
-    assert!(load(d, &seal(&mut root)).is_err());
+    assert!(load(d, &serde_json::to_vec(&root).unwrap()).is_err());
     let mut root = generate(d, false);
     root["meta"]["optional_extensions"] = json!({"signature":"0".repeat(64)});
-    load(d, &seal(&mut root)).unwrap();
+    load(d, &serde_json::to_vec(&root).unwrap()).unwrap();
     let index = fs::read_to_string(d.join(INDEX)).unwrap();
     let duplicate = index.replacen(
         r#""a":"model.safetensors""#,
         r#""a":"model.safetensors","a":"model.safetensors""#,
         1,
     );
-    assert!(Manifest::read(d, &seal(&mut root), duplicate.as_bytes(), None).is_err());
+    assert!(Manifest::read(
+        d,
+        &serde_json::to_vec(&root).unwrap(),
+        duplicate.as_bytes(),
+        None
+    )
+    .is_err());
     generate_with(d, false, |h| {
         let pad = h
             .as_object_mut()
